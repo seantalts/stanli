@@ -74,9 +74,9 @@ In the `fixtures` models `multi_gp_rectangular`, `propto_data_arguments` and
 hundredth of the largest entry. On Linux and Windows those entries are up to
 507 ULP of their own size from the arm64 CmdStan reference, and 4 ULP of the
 largest entry. CmdStan built on arm64 with Eigen's kernel changed to round
-each product gives the same values as stanli on Linux. The ULP gate counts a
-gradient entry in ULP of the largest entry
-([TESTING.md](../TESTING.md#the-ulp-gate)), so these entries pass.
+each product gives the same values as stanli on Linux. Counted in ULP of the
+largest entry ([TESTING.md](../TESTING.md#the-ulp-gate)), these entries are
+a few ULP apart, far inside the replay's 1e-9 limit.
 `lkj_corr_rng` in `gq_library_rng` depends on the platform's `tan` through
 Boost's gamma sampler. The macOS `tan` is 0.97 ULP from the true value at one
 draw, and Linux and Windows round it correctly, which moves a correlation near

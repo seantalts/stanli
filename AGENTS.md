@@ -1,22 +1,56 @@
+# How to work here
+
+Aim high. Performance comes first and code size second, and both are
+worth optimizing fully before a design is chosen: bring the fastest
+version and the smallest version with numbers for each, then decide.
+Prefer one general mechanism to several special ones. When a result
+suggests a pattern, name the pattern and test it; a new pass, matcher,
+threshold or fused kernel should be the exception, and replacing existing
+ones with something more general is the goal. Three patterns have held
+so far:
+
+- **Rate equals stage.** An op should run once per instance of the
+  earliest stage at which its inputs are known (build, preparation, each
+  gradient, each loop trip), and no more often.
+- **Storage follows lifetime.** A value lives in a register, on the tape,
+  in a cell or in a table built at preparation according to which of
+  those boundaries it crosses. Size thresholds should not decide this.
+- **The IR fixes meaning and engines choose a schedule.** How a loop or a
+  reduction is evaluated (blocks, a native loop, threads) is the
+  engine's choice. What it computes, including how a sum associates, is
+  stated in the IR, so the interpreter and the JIT give the same bits on
+  the same prepared program.
+- **One fact, one place.** State a threshold, a predicate or a function's meaning once. Passes share it, and C++ and Rust share it through `stanli_jit.h`.
+- **Remove the bug class.** When a bug appears twice, make it hard to write. Example: do not hold a reference into `Module::ops` across a call that can grow it.
+- **A check covers only what it runs.** Run sanitizers with the changed code switched on. Test accuracy in the tails. Report only runs that finished at the final commit.
+- **Fix the cause before adding a cap.** If a cutoff or a list of opcodes stays, put the measurement that justifies it next to it.
+- **No silent skips.** Do not hide a failing or missing test with `ctest -E` or a skip code. Say in the PR what does not run, and where.
+- **One PR per body of work.** Name any regression that you keep in the PR body.
+
+Earlier decisions are evidence about the code as it was. A result recorded
+before the StanLIR engine (#760) or under the strict tier does not bind a
+new design: measure again before treating a past rejection as current.
+
 # Project priorities
 
 Stanli should make real Stan models quick to install, load, and run while
 remaining faithful to Stan and useful to the surrounding ecosystem. Judge
 changes against all of these priorities:
 
-- **Numerical fidelity.** The contract has three tiers
-  ([TESTING.md](TESTING.md#three-tiers)). **Strict**: within **10 ULP** of
-  CmdStan, computed in CmdStan's order; CI enforces it on the shipped build
-  today. **Default**: within `max(20 * 2^-53 * S, |CmdStan - truth|)` of the
+- **Numerical fidelity.** The goal is to be accurate, not to match Stan
+  Math. The contract has two tiers ([TESTING.md](TESTING.md#three-tiers)).
+  **Default**: within `max(20 * 2^-53 * S, |CmdStan - truth|)` of the
   80-digit value from `tools/hp`, where `S` scales the value by its
-  condition (`tools/hp/contract.py`), or within 10 ULP of CmdStan, so the
-  strict tier is nested in it; it allows FMA, vectorized reductions
-  and reassociation. **Fast** (`--fast-math`): 1e-12 relative error plus the
-  sampling checks. A change that meets the default tier but not the strict
-  tier cannot merge until CI runs the default gate on every platform. Use
-  CmdStan as the independent oracle for semantics in every tier: preserve
-  rejection behavior, shapes, names, and non-finite classifications. Keep
-  existing tighter checks where practical. Measure and explain exceptions,
+  condition (`tools/hp/contract.py`), or within 10 ULP of CmdStan, wherever
+  the ledger stores that value; and within 1e-9 relative error of CmdStan
+  for every value. It allows FMA, vectorized reductions and reassociation,
+  and CI enforces it on the shipped build. **Fast** (`--fast-math`): 1e-12
+  relative error plus the sampling checks. The strict tier is gone, and
+  `STANLI_STRICT` is ignored. Use CmdStan as the independent oracle for
+  semantics in every tier: preserve rejection behavior, shapes, names, and
+  non-finite classifications. Order of operations, the form of a
+  partial derivative and the association of a sum are free wherever the
+  result is at least as close to the true value. Measure and explain exceptions,
   especially cancellation, ill-conditioned problems (condition number above
   2^19) and the method error of solvers and series; do not widen tolerances
   just to make a regression pass. A scaled-error gate is not proof of a
@@ -26,8 +60,9 @@ changes against all of these priorities:
 - **Speed and memory together.** Measure source compilation, preparation,
   first gradients, warm gradients, complete inference, and peak/retained
   memory separately. Check ordinary small and medium models as well as
-  stress cases. An improvement on a large model should not impose extra
-  preparation, runtime, or memory costs on normal models.
+  stress cases. When an improvement on some models costs others, state
+  the cost with numbers in the PR so that the trade is decided in the
+  open.
 - **Easy installation.** Favor prebuilt, self-contained packages and simple
   Python, R, and browser entry points. Users should not need a C++ or OCaml
   toolchain just to run a model. Test the installed artifacts, including
@@ -46,14 +81,18 @@ changes against all of these priorities:
   describe this experience. Present model collections as sources within
   the shared benchmark and numerical corpus; keep collection-specific
   coverage detail in provenance, fixture documentation, and historical reports.
-- **Reuse upstream Stan.** Prefer Stan's algorithms, Stan Math, and stanc3
-  over independent reimplementations. Keep source pins and artifact
-  provenance explicit. Custom kernels or compiler/runtime machinery should
-  have a measured purpose and preserve upstream semantics.
+- **Stan's language and semantics, our implementation.** stanc3 is the
+  front end and Stan's algorithms are the reference for what a program
+  means. Keep source pins and artifact provenance explicit. Stan Math is
+  one implementation of the functions: call it where it is the fastest
+  accurate choice, and replace it where a function written once and
+  lowered through StanLIR is faster, smaller or more accurate. New
+  machinery needs a measured purpose.
 
 Implement optimizations from general semantic proofs, never model names,
-source fingerprints, or fixture-specific special cases. Keep a correct
-fallback when the proof does not apply. Record exploratory work and deferred
+source fingerprints, or fixture-specific special cases. When the proof
+does not apply, leave the program as it was; do not keep a second
+implementation or engine as a fallback. Record exploratory work and deferred
 research under `notes/`; production code and executable test fixtures belong
 outside that documentation-only directory.
 
@@ -62,9 +101,10 @@ outside that documentation-only directory.
 Before considering research ideas, optimizations, or architectural changes,
 read [`docs/internal/README.md`](docs/internal/README.md), then only the relevant
 topic guide and linked decision/result record. Check what was tried, what
-shipped, what was rejected or deferred, and what remains uncertain before
-repeating an experiment. Historical plans are evidence, not current task
-instructions or authorization; confirm current behavior in code and tests.
+shipped, what was rejected or deferred, and what remains uncertain, so
+that a repeated experiment is a deliberate one. Historical plans and past
+rejections are evidence, not current task instructions, authorization or
+prohibitions; confirm current behavior in code and tests.
 Do not load entire archive directories or raw measurement logs into context.
 Use the [document catalog](docs/internal/catalog.md) to locate a specific record.
 
@@ -108,6 +148,11 @@ run both revisions with the shipped configuration, matched hardware/toolchains,
 and retained raw results. A focused benchmark or a passing numerical corpus
 replay does not substitute for this run.
 
+That run is for the pull request, once. While developing, time a handful of
+models that the change targets plus two controls, for two rounds, and trust
+effects of 5% or more; compare instruction or op counts for smaller ones.
+Do not rerun the corpus for every commit.
+
 A change to StanLIR passes, lowering, preparation or kernels (`runtime/`), or to
 the stanc3 pin (`STANC3_SRC_SHA` in `deps/pins.env`), may time a selected set
 of models instead of the full corpus.
@@ -143,14 +188,16 @@ The PR reports the selection evidence: the counts, each changed model with a
 one-line reason, the named opcodes, the controls, and the preparation
 comparison over all models.
 
-A model's slowdown is a major regression when its total sampling time
+A model's slowdown needs an explanation when its total sampling time
 (setup plus the gradients of a standard run, as
 [`docs/benchmarks.md`](docs/benchmarks.md#total-sampling-estimate) defines it)
 grows by **2% or 5 ms, whichever is greater**. Compare each model's source
-compilation, preparation and warm gradients to explain a change;
-aggregate gains must not hide an individual regression. Investigate apparent
-regressions with fresh, controlled measurements and fix confirmed regressions
-before merge. Preserve failures, timeouts, and noisy or incomplete evidence as
+compilation, preparation and warm gradients to explain a change, and list
+every such model in the PR; aggregate gains must not hide an individual
+regression. Investigate apparent regressions with fresh, controlled
+measurements. A confirmed regression blocks the merge unless the PR states
+it as the cost of a more general or simpler mechanism whose gain over the
+changed models is larger, and no model loses more than 10%. Preserve failures, timeouts, and noisy or incomplete evidence as
 unresolved; do not drop models, change the threshold, or silently rebaseline
 to make the result pass. Include baseline/candidate revisions, commands,
 coverage, raw-result links, and the comparison in the PR.
@@ -165,9 +212,9 @@ A PR that changes a file that can move a value of the corpus replay (the
 runtime, compiler, pins, build files, `stanli_check`, the replay script and
 its modules, the ULP ledger, the references or a local corpus model; the
 `changes` job in
-`wheels.yml` lists them) also replays the corpus on macOS arm64, the one
-platform where the ULP ledger applies. That job builds only `stanli_check`
-and restores main's arm64 compiler cache.
+`wheels.yml` lists them) also replays the corpus on macOS arm64, where most
+CmdStan references and true-value bounds were recorded. That job builds only
+`stanli_check` and restores main's arm64 compiler cache.
 Keep the required status present for documentation-only changes and fail it
 if a required source-change check fails or is unexpectedly skipped. A PR that
 changes only the R package (`r/`, except the bundled compiler in `r/inst/js`)
@@ -194,8 +241,10 @@ pull request body.
 
 Before pushing, run `tools/format.sh --check` with the clang-format version
 `lint.yml` pins, and the tests for what changed. R interface changes also
-need the relevant R tests with `STANLI_RUN`. Open the pull request with auto-merge on
-(`gh pr merge --auto --merge`): the required `manylinux_2_28_x86_64` gate
+need the relevant R tests with `STANLI_RUN`. Turn auto-merge on
+(`gh pr merge --auto --merge`) once the pull request body holds its
+evidence (the benchmark comparison and the gates run), not when the pull
+request is opened: the required `manylinux_2_28_x86_64` gate
 waits for the required build, interface and compiler checks, and branch
 protection also requires `format`.
 

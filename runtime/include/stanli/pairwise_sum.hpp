@@ -12,6 +12,8 @@
 #ifndef STANLI_PAIRWISE_SUM_HPP
 #define STANLI_PAIRWISE_SUM_HPP
 
+#include <stanli/stanli_jit.h>
+
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
@@ -28,7 +30,7 @@ inline constexpr int64_t kPairwiseBlock = 8;
 // speed. Measured on arm64, 181 independent sums of 32 terms take 4.4 ns each
 // plain and 10.1 ns compensated, and a model that adds 181 sums of 11 terms
 // had a 1.14x slower gradient with the cutoff at 8.
-inline constexpr int64_t kPlainSumMax = 32;
+inline constexpr int64_t kPlainSumMax = STANLI_SLR1_PLAIN_SUM_MAX;
 
 // The sum that pairwise_sum forms when log2(Blocks) halvings, and no fewer,
 // split every part of the range down to kPairwiseBlock terms or fewer. Each
@@ -83,6 +85,36 @@ inline double pairwise_sum(const double* x, int64_t n) {
   return pairwise_sum(0, n, [x](int64_t i) { return x[i]; });
 }
 
+// Knuth's two-sum: the exact rounding error of s = fl(a + b), without
+// Neumaier's comparison. Every compensated sum here is built on it.
+[[gnu::always_inline]] inline double two_sum_error(double a, double b,
+                                                   double s) {
+  const double b_part = s - a;
+  return (a - (s - b_part)) + (b - b_part);
+}
+
+// sum = fl(sum + b), and error += the exact rounding error.
+[[gnu::always_inline]] inline void two_sum_into(double& sum, double b,
+                                                double& error) {
+  const double next = sum + b;
+  error += two_sum_error(sum, b, next);
+  sum = next;
+}
+
+// The total of four lanes of a compensated sum and their errors, added
+// pairwise; an infinite or NaN total comes back without its correction.
+inline double combine_lanes(double (&sum)[4], double (&error)[4]) {
+  for (int width = 4; width > 1; width /= 2) {
+    for (int j = 0; j < width / 2; ++j) {
+      const double s = sum[2 * j] + sum[2 * j + 1];
+      const double e = two_sum_error(sum[2 * j], sum[2 * j + 1], s);
+      sum[j] = s;
+      error[j] = error[2 * j] + error[2 * j + 1] + e;
+    }
+  }
+  return std::isfinite(sum[0]) ? sum[0] + error[0] : sum[0];
+}
+
 // x[0] + ... + x[n - 1] with Neumaier's compensation, which keeps the exact
 // rounding error of every addition and adds the errors at the end. Knuth's
 // two-sum finds each error without Neumaier's comparison. Four lanes each
@@ -96,33 +128,13 @@ inline double pairwise_sum(const double* x, int64_t n) {
 // gives.
 inline double compensated_sum(const double* x, int64_t n) {
   constexpr int kLanes = 4;
-  const auto two_sum = [](double a, double b, double& sum, double& error) {
-    sum = a + b;
-    const double b_part = sum - a;
-    error = (a - (sum - b_part)) + (b - b_part);
-  };
   double sum[kLanes] = {}, error[kLanes] = {};
   int64_t i = 0;
   for (; i + kLanes <= n; i += kLanes) {
-    for (int j = 0; j < kLanes; ++j) {
-      double e;
-      two_sum(sum[j], x[i + j], sum[j], e);
-      error[j] += e;
-    }
+    for (int j = 0; j < kLanes; ++j) two_sum_into(sum[j], x[i + j], error[j]);
   }
-  for (int j = 0; i < n; ++i, ++j) {
-    double e;
-    two_sum(sum[j], x[i], sum[j], e);
-    error[j] += e;
-  }
-  for (int width = kLanes; width > 1; width /= 2) {
-    for (int j = 0; j < width / 2; ++j) {
-      double e;
-      two_sum(sum[2 * j], sum[2 * j + 1], sum[j], e);
-      error[j] = error[2 * j] + error[2 * j + 1] + e;
-    }
-  }
-  return std::isfinite(sum[0]) ? sum[0] + error[0] : sum[0];
+  for (int j = 0; i < n; ++i, ++j) two_sum_into(sum[j], x[i], error[j]);
+  return combine_lanes(sum, error);
 }
 
 // compensated_sum for terms that arrive one at a time: result() equals
@@ -132,27 +144,14 @@ class CompensatedSum {
  public:
   void add(double x) {
     const int j = static_cast<int>(n_ & 3);
-    const double s = sum_[j] + x;
-    const double x_part = s - sum_[j];
-    error_[j] += (sum_[j] - (s - x_part)) + (x - x_part);
-    sum_[j] = s;
+    two_sum_into(sum_[j], x, error_[j]);
     ++n_;
   }
   int64_t count() const { return n_; }
   double result() const {
     double sum[4] = {sum_[0], sum_[1], sum_[2], sum_[3]};
     double error[4] = {error_[0], error_[1], error_[2], error_[3]};
-    for (int width = 4; width > 1; width /= 2) {
-      for (int j = 0; j < width / 2; ++j) {
-        const double s = sum[2 * j] + sum[2 * j + 1];
-        const double b_part = s - sum[2 * j];
-        const double e =
-            (sum[2 * j] - (s - b_part)) + (sum[2 * j + 1] - b_part);
-        sum[j] = s;
-        error[j] = error[2 * j] + error[2 * j + 1] + e;
-      }
-    }
-    return std::isfinite(sum[0]) ? sum[0] + error[0] : sum[0];
+    return combine_lanes(sum, error);
   }
 
  private:
@@ -170,14 +169,6 @@ void add_sum(double& acc, int64_t n, const Term& term) {
     return;
   }
   acc += pairwise_sum(0, n, term);
-}
-
-// Knuth's two-sum: sum = fl(a + b), and error += the exact rounding error.
-[[gnu::always_inline]] inline void two_sum_into(double& sum, double b,
-                                                double& error) {
-  const double next = sum + b, b_part = next - sum;
-  error += (sum - (next - b_part)) + (b - b_part);
-  sum = next;
 }
 
 inline constexpr int kScatterLanes = 4;

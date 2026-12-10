@@ -41,6 +41,22 @@ enum class JitMode : uint8_t {
   Force,  // compile every module, whatever its size
 };
 
+// Where StanLirRunner compiles a program that has reached its run count
+// under JitMode::Auto. Background: a worker thread compiles it while the
+// runners keep interpreting, and each runner takes the code at the start of
+// a later evaluation. Inline: the thread that reached the count compiles it
+// before that run, so the run count alone decides which runs are native.
+// Both give the same bits (rust/stanli_jit/README.md). JitMode::Force,
+// solver callbacks and builds without background compiles (Windows,
+// WebAssembly, no JIT) always compile inline.
+enum class JitCompile : uint8_t { Background, Inline };
+
+// The JitCompile of programs whose first runner is built after the call.
+// Benchmarks that time compiled code set Inline; STANLI_JIT_SYNC=1 does the
+// same for a whole process.
+void set_jit_compile_default(JitCompile compile) noexcept;
+JitCompile jit_compile_default() noexcept;
+
 // Whether and when to compile. The decision depends only on the module, so
 // two runs of one model take the same path.
 struct JitPolicy {
@@ -69,10 +85,12 @@ struct JitPolicy {
   // Count the runs of each path (JitRunner::jit_runs, interp_runs). Always
   // on with `stats`.
   bool count_runs = false;
+  JitCompile compile = JitCompile::Background;
 
   // Applies the environment, in every build: STANLI_DISABLE_JIT turns the
-  // JIT off, STANLI_JIT_FORCE compiles every module and STANLI_JIT_STATS
-  // prints statistics. Each is on when set to 1, true, yes or on. They
+  // JIT off, STANLI_JIT_FORCE compiles every module, STANLI_JIT_SYNC
+  // compiles inline and STANLI_JIT_STATS prints statistics. Each is on when
+  // set to 1, true, yes or on. They
   // change speed, not results (but see "Known differences" in
   // rust/stanli_jit/README.md), so they are not developer switches. Call it
   // when preparing a model or binding an executor, never per evaluation.
@@ -87,6 +105,9 @@ struct JitEntries {
   uint32_t bwd = kNone;
   uint32_t write_array = kNone;
   uint32_t jvp = kNone;
+  // Also STANLI_JIT_ENTRY_JACOBIAN for the pair (fwd, bwd), which must be
+  // multi-sweep (InterpRunner::callback_jacobian).
+  bool jacobian = false;
 };
 
 // The static work of one run of a module's functions, read from the ops
@@ -123,6 +144,13 @@ uint32_t jit_compile_after(const WorkEstimate& w, const JitPolicy& policy);
 bool jit_compiled_in() noexcept;
 // True when it was, and this process can map executable memory.
 bool jit_available() noexcept;
+// A value that differs between this process and any process forked from
+// it (the crate's fork epoch, and the pid where that is not tracked).
+// Constant in a build without the crate.
+uint64_t jit_process_token() noexcept;
+// Registers the STANLI_JIT_STATS summary that prints at exit, if it is not
+// registered yet.
+void jit_register_stats_summary();
 
 class JitRunner {
  public:
@@ -154,7 +182,9 @@ class JitRunner {
   // throws.
   int32_t run(const Module& m, uint32_t fn, IrFrame& frame) const noexcept;
 
-  // Stores each site's idata and udata in frame.ctxs.
+  // Stores each site's idata and udata in its context in frame.ctxs, and in
+  // the context of each CallKernel and Rng op, which follow the sites'
+  // contexts in op order (kernel_call_ops).
   static void bind_sites(const Module& m, IrFrame& frame) noexcept;
 
   // The native entries of an AD pair (JitDirect). Empty when either

@@ -109,7 +109,7 @@ The same seed gives different draws in fast mode and in default mode.
 Rounding differences change the sampler's trajectories. The chains differ,
 but they sample the same posterior.
 
-The ULP gate of the CmdStan comparison does not apply to fast mode.
+The true values that the CmdStan comparison checks do not apply to fast mode.
 [TESTING.md](../TESTING.md#fast-mode) describes the check that fast mode has
 instead.
 

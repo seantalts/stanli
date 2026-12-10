@@ -11,9 +11,9 @@
 // The other half is the fallback: return paths with incompatible logical
 // shapes and malformed geometry still refuse, with a reason.
 #include "callback_oracle.hpp"
-#include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <limits>
 #include <stanli/callback.hpp>
 #include <stanli/callback_runner.hpp>
 #include <stanli/message_sink.hpp>
@@ -537,12 +537,45 @@ void test_callback_array_boundary() {
 
 }  // namespace
 
+// Data that the call site knows binds as the callback's constants: the
+// program takes no x_r, reads none of its elements, and gives the same bits.
+void test_known_x_r(const stanli::mir::FunDef& f, const Funs& funs,
+                    const std::vector<double>& x_r,
+                    const std::vector<int>& x_i) {
+  auto args = ode_args(4, (int)x_r.size(), x_i);
+  const Program runtime = compile(f, funs, 2, args);
+  args[1].reals = x_r;
+  const Program known = compile(f, funs, 2, args);
+  if (!runtime || !known) {
+    expect_true("known x_r: both compile", false);
+    return;
+  }
+  const auto extracts = [](const Program& p) {
+    int n = 0;
+    for (const stanli::ir::Op& op : p->module->ops)
+      n += op.kind == stanli::ir::OpKind::Extract;
+    return n;
+  };
+  expect_true("known x_r: no x_r input", known->callback.n_xr == 0);
+  expect_true("known x_r: its element reads fold",
+              extracts(known) + 2 <= extracts(runtime));
+  // A non-finite datum keeps travelling in x_r, where the solver checks it.
+  auto nan_args = args;
+  nan_args[1].reals[0] = std::numeric_limits<double>::quiet_NaN();
+  const Program nan_data = compile(f, funs, 2, nan_args);
+  expect_true("known x_r: a NaN datum stays an input",
+              nan_data && nan_data->callback.n_xr == (int64_t)x_r.size());
+  const std::vector<double> y{0.4, -1.1}, theta{0.8, 1.4, 0, 0}, seed{1, 0.5};
+  for (double t : {0.25, 0.75})
+    expect_true("known x_r: same bits",
+                run_compiled(known, t, y, theta, x_r, seed).values ==
+                        run_compiled(runtime, t, y, theta, x_r, seed).values &&
+                    run_compiled(known, t, y, theta, x_r, seed).gradient ==
+                        run_compiled(runtime, t, y, theta, x_r, seed).gradient);
+}
+
 int main() {
   using namespace stanli;
-  // The compiled callbacks must give the reference evaluator's bits (same
-  // ops, same order), which only the strict tier promises: the default
-  // tier contracts multiply-adds.
-  if (!std::getenv("STANLI_STRICT")) test_setenv("STANLI_STRICT", "1");
 
   mir::Program prog =
       stanli::decode_program(slurp("tests/fixtures/odefns.mir"));
@@ -583,6 +616,7 @@ int main() {
       {"f_bad_return_shape", 2, 4, false},
       {"f_early", 2, 4, true},
   };
+  test_known_x_r(*funs.at("f_branch"), funs, x_r, x_i);
   for (const Case& c : cases) {
     auto it = funs.find(c.name);
     if (it == funs.end()) {

@@ -12,6 +12,7 @@
 #include <stanli/function_registry.hpp>
 #include "lowering_digest.hpp"
 #include "stanlir_census.hpp"
+#include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
@@ -21,6 +22,7 @@
 #include <stan/io/dump.hpp>
 #include <stan/math.hpp>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -30,11 +32,45 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <new>
 #include <set>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+// Bytes that operator new hands out while g_count_allocations is set. The
+// replacement routes every form through malloc and free, so allocations made
+// inside the runtime library are counted too.
+static std::atomic<bool> g_count_allocations{false};
+static std::atomic<int64_t> g_allocated_bytes{0};
+static void* counted_alloc(std::size_t n) {
+  if (g_count_allocations.load(std::memory_order_relaxed))
+    g_allocated_bytes.fetch_add(static_cast<int64_t>(n),
+                                std::memory_order_relaxed);
+  if (void* p = std::malloc(n == 0 ? 1 : n)) return p;
+  throw std::bad_alloc();
+}
+void* operator new(std::size_t n) { return counted_alloc(n); }
+void* operator new[](std::size_t n) { return counted_alloc(n); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+  try {
+    return counted_alloc(n);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+void* operator new[](std::size_t n, const std::nothrow_t& tag) noexcept {
+  return operator new(n, tag);
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept {
+  std::free(p);
+}
 
 static int failures = 0;
 static void check(bool ok, const std::string& what) {
@@ -961,7 +997,7 @@ static void test_udf_packed_branch() {
   lp.grad();
   // The gradient sums 64 terms per parameter. The var loop adds them in
   // CmdStan's observation order, so it is the reference. a is within the
-  // project's 2 ULP. b is held to the strict tier's 10 ULP of CmdStan: it
+  // project's 2 ULP. b is held to 10 ULP: it
   // measured 6 ULP from the var loop, a difference in rounding that was not
   // traced to one op. A 60-digit mpmath evaluation at (a0, b0) gives
   // 351.17603325812319 and 50.908421919336608; the var loop is 14.8 and
@@ -1184,6 +1220,42 @@ static void test_call_matches_inlined(const std::string& name,
     check(grad[0].size() == grad[1].size(), name + " parameter count");
     for (size_t i = 0; i < grad[0].size() && i < grad[1].size(); ++i)
       expect_ulp(name + " grad", grad[0][i], grad[1][i], 0);
+  }
+}
+
+// The interpreter and generated code give the same bits on one prepared
+// program (P3), each engine pinned: a loop whose body branches on data and
+// adds to the target, kept as a call or inlined.
+static void test_engines_match_on_fixture(const std::string& name) {
+  using namespace stanli;
+  const std::string base = "tests/fixtures/" + name;
+  const DataMap data = DataMap::from_json(slurp(base + "_o0.json"));
+  for (const std::string mir : {base + "_o0.mir", base + "_inline_o0.mir"}) {
+    for (double q : {0.4, -1.3}) {
+      double lp[2];
+      std::vector<double> grad[2];
+      for (int jit = 0; jit < 2; ++jit) {
+        if (jit) {
+          test_unsetenv("STANLI_DISABLE_JIT");
+          test_setenv("STANLI_JIT_FORCE", "1");
+          test_setenv("STANLI_JIT_SYNC", "1");
+        } else {
+          test_setenv("STANLI_DISABLE_JIT", "1");
+        }
+        CompiledModel cm = compile_model(slurp(mir), data);
+        Executor ex(cm.program);
+        grad[jit].resize(ex.n_params());
+        for (int64_t i = 0; i < ex.n_params(); ++i)
+          ex.params_data()[i] = q * (1 + 0.5 * i);
+        lp[jit] = ex.gradient(grad[jit].data());
+        test_unsetenv("STANLI_DISABLE_JIT");
+        test_unsetenv("STANLI_JIT_FORCE");
+        test_unsetenv("STANLI_JIT_SYNC");
+      }
+      expect_ulp(mir + " engines lp", lp[1], lp[0], 0);
+      for (size_t i = 0; i < grad[0].size() && i < grad[1].size(); ++i)
+        expect_ulp(mir + " engines grad", grad[1][i], grad[0][i], 0);
+    }
   }
 }
 
@@ -2259,25 +2331,100 @@ static void test_udf_param_branch() {
 
 // A loop bound such as num_elements(seq) is evaluated on every trip. The
 // interpreter must read the size of a named array without copying it, or
-// brms's sequence(1, N) costs O(N^2) during preparation. At N = 10^6 a copy
-// on every trip would move 8 TB; reading the shape takes well under a second.
+// brms's sequence(1, N) costs O(N^2) during preparation. The test counts the
+// bytes allocated while preparing N and 2N elements: reading the shape makes
+// that about double, a copy on every trip makes it about four times. Counting
+// bytes instead of timing keeps the check independent of machine speed and of
+// sanitizers.
+static int64_t size_query_prep_bytes(const std::string& mir, int n) {
+  using namespace stanli;
+  DataMap data = DataMap::from_json("{\"N\":" + std::to_string(n) + "}");
+  g_allocated_bytes.store(0);
+  g_count_allocations.store(true);
+  CompiledModel cm = compile_model(mir, data);
+  g_count_allocations.store(false);
+  return g_allocated_bytes.load();
+}
+
 static void test_size_query_loop_is_linear() {
   using namespace stanli;
   const std::string mir = slurp("tests/fixtures/td_size_query_loop.mir");
-  const int n = 1000000;
-  const auto start = std::chrono::steady_clock::now();
+  const int n = 10000;
+  const int64_t small = size_query_prep_bytes(mir, n);
+  const int64_t large = size_query_prep_bytes(mir, 2 * n);
+  const double ratio = small > 0 ? double(large) / double(small) : 0.0;
+  std::printf(
+      "size-query loop: N=%d allocates %lld bytes, N=%d %lld, ratio %.2f\n", n,
+      (long long)small, 2 * n, (long long)large, ratio);
+  check(small > 0 && ratio < 3.0,
+        "size-query loop allocates linearly in N while preparing");
   CompiledModel cm = compile_model(
-      mir, DataMap::from_json("{\"N\":" + std::to_string(n) + "}"));
-  const double seconds =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-          .count();
-  std::printf("size-query loop: N=%d prepared in %.3f s\n", n, seconds);
-  check(seconds < 30.0, "size-query loop prepares in linear time");
+      mir, DataMap::from_json("{\"N\":" + std::to_string(2 * n) + "}"));
   Executor ex(std::move(cm.program));
-  ex.params_data()[0] = double(n);
+  ex.params_data()[0] = double(2 * n);
   double grad = 1.0;
   const double lp = ex.gradient(&grad);
   check(lp == 0.0 && grad == 0.0, "sequence() fills the last element");
+}
+
+// A block loop that reads an outer vector longer than a held chunk (4096
+// doubles) holds a buffer of that length per lane for the vector's adjoint.
+// The interpreter's thread-local Block keeps those buffers and reuses them,
+// so repeated gradients allocate nothing once the first has run.
+static void test_block_hold_reuses_long_buffers() {
+  using namespace stanli::ir;
+  constexpr int K = 5000, n = 64;
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId v = b.param(Type::vec(K));
+  KernelSite normal;
+  if (!bind_kernel_site(stanli::OP_NORMAL_LPDF,
+                        stanli::DensityMode::all_active(3).byte(), {K, 1, 1}, 1,
+                        {}, nullptr, &normal))
+    throw std::logic_error("no OP_NORMAL_LPDF kernel");
+  const uint32_t site = b.add_site(normal);
+  b.for_loop(
+      b.constant_i32(0), b.constant_i32(n - 1), {},
+      [&](ValueId i, const std::vector<ValueId>&) {
+        const ValueId x = b.extract(v, {i});
+        const auto term = b.if_else(
+            b.cmp(CmpOp::Le, x, b.constant(0.0)),
+            [&] { return std::vector<ValueId>{b.constant(-1.0)}; },
+            [&] { return b.call_kernel(site, {v, x, x}, {Type::scalar()}); });
+        b.target_add(term[0]);
+        return std::vector<ValueId>{};
+      });
+  PassOptions o;
+  o.vectorize_for_interp = true;
+  run_stanlir_passes(m, fn, o);
+  int blocks = 0;
+  for (const Op& op : m.ops)
+    if (op.kind == OpKind::For && (op.law & kForBlock)) ++blocks;
+  check(blocks == 1, "long held buffers: the loop runs in blocks");
+  InterpRunner r(m, build_reverse_ad(m, fn), fn);
+  std::vector<double> x(K, 0.5), g(K), g0;
+  std::vector<int64_t> bytes;
+  const uint64_t runs = interp_block_runs();
+  bool same = true;
+  for (int k = 0; k < 8; ++k) {
+    g_allocated_bytes.store(0);
+    g_count_allocations.store(true);
+    r.forward(x.data());
+    r.backward(g.data());
+    g_count_allocations.store(false);
+    bytes.push_back(g_allocated_bytes.load());
+    if (k == 0) g0 = g;
+    same = same && g == g0;
+  }
+  check(same, "long held buffers: the same gradient every time");
+  check(interp_block_runs() > runs, "long held buffers: blocks ran");
+  int64_t later = 0;
+  for (size_t k = 1; k < bytes.size(); ++k) later += bytes[k];
+  check(later == 0,
+        "long held buffers: no allocation after the first "
+        "gradient (" +
+            std::to_string(later) + " bytes)");
 }
 
 int main() {
@@ -2286,6 +2433,7 @@ int main() {
   test_write_array_shadowed_size();
   test_write_array_foreach_array();
   test_size_query_loop_is_linear();
+  test_block_hold_reuses_long_buffers();
 
   // Section A1's five reductions must lower in the autodiff log density, not
   // merely in the generated-quantities program. A zero product and tied maximum
@@ -2467,17 +2615,10 @@ int main() {
   }
 
   // For loops unroll: scalar-loop normal model vs per-term var reference.
-  // The strict tier keeps Stan's order, so it is held bitwise. The default
-  // tier vectorizes the loop, which sums the adjoint of mu, a scalar that
-  // every trip reads, in another grouping (pass_vectorize_for_interp), so
-  // the gradient is held to the project's ULP budget there.
-  const char* const strict_env = std::getenv("STANLI_STRICT");
-  const std::string strict_saved = strict_env ? strict_env : "";
-  for (const bool strict : {true, false}) {
-    if (strict)
-      test_setenv("STANLI_STRICT", "1", 1);
-    else
-      test_unsetenv("STANLI_STRICT");
+  // The program vectorizes the loop, which sums the adjoint of mu, a scalar
+  // that every trip reads, in another grouping (pass_vectorize_for_interp),
+  // so the gradient is held to the project's ULP budget.
+  {
     DataMap d;
     d.set_int("N", 3);
     d.set_real_array("y", {1.0, 2.0, 3.0});
@@ -2485,10 +2626,6 @@ int main() {
     Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.4;
     double g = 0, lp = lex.gradient(&g);
-    if (strict_env)
-      test_setenv("STANLI_STRICT", strict_saved.c_str(), 1);
-    else
-      test_unsetenv("STANLI_STRICT");
 
     using stan::math::var;
     var mu = 0.4;
@@ -2497,18 +2634,19 @@ int main() {
     for (int n = 0; n < 3; ++n)
       acc = acc + stan::math::normal_lpdf<true>(yv[n], mu, 1.0);
     acc.grad();
-    const std::string tier = strict ? " strict" : " default";
-    expect_eq("loopy lp" + tier, lp, acc.val());
-    if (strict)
-      expect_eq("loopy dmu" + tier, g, mu.adj());
-    else
-      expect_ulp("loopy dmu" + tier, g, mu.adj());
+    expect_eq("loopy lp", lp, acc.val());
+    expect_ulp("loopy dmu", g, mu.adj());
     stan::math::recover_memory();
   }
 
   // A target-only loop whose body does not read its iterator adds the same
   // density on every trip. The program adds the ten trips, as Stan does, so
-  // the references add one term per trip in loop order. The legacy engine
+  // the lp references add one term per trip in loop order. The gradient may
+  // take the loop-invariant parts out of the loop (LICM of active values),
+  // which sums the trips' adjoints before the partial: it must be at least
+  // as close to the true value as Stan Math's per-trip sum. The true values,
+  // d/dx = 10 * -x and 10 * (-4 x + 0.25) at x = 0.4, round to -4 and -13.5
+  // and lie within half an ULP of them. The legacy engine
   // multiplied one density by the trip count; its graph checks were removed
   // with it.
   {
@@ -2534,7 +2672,8 @@ int main() {
       reference += stan::math::normal_lpdf<true>(x, 0.0, 1.0);
     reference.grad();
     expect_eq("invariant loop lp", lp, reference.val());
-    expect_eq("invariant loop grad", grad, x.adj());
+    check(std::fabs(grad - (-4.0)) <= std::fabs(x.adj() - (-4.0)),
+          "invariant loop grad as close to the true value");
     stan::math::recover_memory();
 
     Executor local_ex(std::move(local_terms.program));
@@ -2550,7 +2689,8 @@ int main() {
     }
     reference.grad();
     expect_eq("invariant local terms lp", local_lp, reference.val());
-    expect_eq("invariant local terms grad", grad, x.adj());
+    check(std::fabs(grad - (-13.5)) <= std::fabs(x.adj() - (-13.5)),
+          "invariant local terms grad as close to the true value");
     stan::math::recover_memory();
   }
 
@@ -9190,6 +9330,7 @@ int main() {
   test_udf_call_int_index();
   test_call_matches_inlined("udf_data_actual_index", true);
   test_call_matches_inlined("udf_data_actual_branch", false);
+  test_engines_match_on_fixture("udf_data_actual_branch");
   test_call_matches_inlined("udf_call_while", false);
   test_write_array_call_matches_inlined("wa_call_branch");
   test_write_array_call_matches_inlined("wa_call_loop");

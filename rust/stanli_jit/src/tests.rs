@@ -7,7 +7,8 @@
 //! frame (values, adjoints, lp, tape and errors) to match bit for bit.
 
 use crate::slr1::{
-    op, FrameOffsets, ABI_VERSION, FRAME_OFFSET_WORDS, NONE, SLR1_MAGIC, SLR1_VERSION,
+    op, FrameOffsets, ABI_VERSION, ENTRY_JACOBIAN, FRAME_OFFSET_WORDS, NONE, SLR1_MAGIC,
+    SLR1_VERSION,
 };
 use crate::{fns, Code, Exec, Options};
 use std::mem::offset_of;
@@ -41,15 +42,20 @@ struct OpRec {
     first_out: u32,
     first_region: u32,
     aux: u32,
+    flags: u8,
 }
 
 struct FnRec {
     body: u32,
+    /// Function::params, all active.
+    params: Vec<u32>,
     /// Function::results.
     results: Vec<u32>,
     n_adj: i64,
     cells: Vec<i64>,
     val_to_cell: Vec<u32>,
+    /// Function::comp_cell (empty: no cell has a compensation).
+    comp: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -67,6 +73,10 @@ struct Builder {
     sites: Vec<SiteRec>,
     messages: Vec<Vec<u8>>,
     entries: [u32; 4],
+    /// The Jacobian request: the zero ranges, when the module asks for one.
+    jacobian: Option<Vec<(i64, i64)>>,
+    /// Function k is a multi-sweep backward when multi_sweep[k] is set.
+    multi_sweep: Vec<bool>,
     /// The region that new ops go to.
     cur: Vec<u32>,
 }
@@ -78,6 +88,8 @@ struct SiteRec {
     dyn_lengths: u8,
     dyn_extent_in: i8,
     dyn_capacity: i64,
+    variant: u8,
+    scratch_len: i64,
 }
 
 impl Builder {
@@ -129,6 +141,7 @@ impl Builder {
             first_out,
             first_region,
             aux,
+            flags: 0,
         });
         let oi = (self.ops.len() - 1) as u32;
         let r = *self.cur.last().unwrap();
@@ -143,15 +156,25 @@ impl Builder {
         self.emit(kind, sub, 0, ins, &[y], 0, 0, 0);
         y
     }
+    /// The CallKernel and Rng ops, each of which has a context of its own
+    /// after the per-site ones.
+    fn kernel_ops(&self) -> usize {
+        self.ops
+            .iter()
+            .filter(|o| o.kind == op::CALL_KERNEL || o.kind == op::RNG)
+            .count()
+    }
     fn begin_function(&mut self) -> u32 {
         let body = self.region(Vec::new());
         self.cur = vec![body];
         self.functions.push(FnRec {
             body,
+            params: Vec::new(),
             results: Vec::new(),
             n_adj: 0,
             cells: Vec::new(),
             val_to_cell: Vec::new(),
+            comp: Vec::new(),
         });
         (self.functions.len() - 1) as u32
     }
@@ -309,7 +332,7 @@ impl Builder {
             u16_(&mut w, o.kind);
             u16_(&mut w, o.sub);
             u8_(&mut w, o.law);
-            u8_(&mut w, 0);
+            u8_(&mut w, o.flags);
             u16_(&mut w, o.n_in);
             u16_(&mut w, o.n_out);
             u16_(&mut w, o.n_regions);
@@ -333,11 +356,17 @@ impl Builder {
             }
         }
         u32_(&mut w, self.functions.len() as u32);
-        for f in &self.functions {
+        for (fi, f) in self.functions.iter().enumerate() {
             u32_(&mut w, f.body);
             u8_(&mut w, 0);
-            u8_(&mut w, 0);
-            u32_(&mut w, 0); // params
+            u8_(&mut w, u8::from(self.multi_sweep.get(fi) == Some(&true)));
+            u32_(&mut w, f.params.len() as u32);
+            for &p in &f.params {
+                u32_(&mut w, p);
+            }
+            for _ in &f.params {
+                u8_(&mut w, 1); // active
+            }
             u32_(&mut w, f.results.len() as u32);
             for &r in &f.results {
                 u32_(&mut w, r);
@@ -359,13 +388,23 @@ impl Builder {
         u32_(&mut w, self.sites.len() as u32);
         for st in &self.sites {
             u16_(&mut w, 1); // opcode
-            for x in [0, 0, 6, 1, st.stateful as u8, 1, 0x3F, 3, st.adjoint_mask] {
+            for x in [
+                st.variant,
+                0,
+                6,
+                1,
+                st.stateful as u8,
+                1,
+                0x3F,
+                3,
+                st.adjoint_mask,
+            ] {
                 u8_(&mut w, x);
             }
             u8_(&mut w, st.dyn_lengths);
             u8_(&mut w, st.dyn_extent_in as u8);
             i64_(&mut w, st.dyn_capacity);
-            i64_(&mut w, 0); // scratch_len
+            i64_(&mut w, st.scratch_len);
             u32_(&mut w, 0); // idata
         }
         u32_(&mut w, self.messages.len() as u32);
@@ -378,6 +417,19 @@ impl Builder {
             u32_(&mut w, 0); // chunks
             u32_(&mut w, 0); // shapes
             u8_(&mut w, 0); // tuple
+        }
+        let zero = self.jacobian.clone().unwrap_or_default();
+        u8_(&mut w, u8::from(self.jacobian.is_some()));
+        u32_(&mut w, zero.len() as u32);
+        for (b, e) in zero {
+            i64_(&mut w, b);
+            i64_(&mut w, e);
+        }
+        for f in &self.functions {
+            u32_(&mut w, f.comp.len() as u32);
+            for &c in &f.comp {
+                u32_(&mut w, c);
+            }
         }
         w
     }
@@ -418,6 +470,8 @@ struct Frame {
     multi_sweep: u8,
     states: usize,
     module: usize,
+    ctx_bound: u64,
+    lp_comp: f64,
 }
 
 /// A frame and the buffers that it points to. `f` comes first so that a
@@ -490,7 +544,8 @@ fn offsets() -> FrameOffsets {
         ctx_unit_seed: 312,
         desc_size: 16,
         scratch_alignment: 8,
-        reserved: 0,
+        ctx_bound: o(offset_of!(Frame, ctx_bound)),
+        lp_comp: o(offset_of!(Frame, lp_comp)),
     }
 }
 
@@ -790,12 +845,14 @@ impl TestFrame {
         t.f.data = t.data.as_ptr() as usize;
         t.f.pool = b.pool.as_ptr() as usize;
         t.f.fns = fns_table.as_ptr() as usize;
+        // The per-site contexts, then one per kernel-call op.
         let n_sites = b.sites.len();
-        t.ctxs = vec![0; n_sites * CTX_SIZE as usize / 8];
+        let n_ctxs = n_sites + b.kernel_ops();
+        t.ctxs = vec![0; n_ctxs * CTX_SIZE as usize / 8];
         t.site_fns = vec![0; 2 * n_sites];
         t.states = (0..n_sites).map(|k| 0x1000 + 8 * k).collect();
         t.f.ctxs = t.ctxs.as_mut_ptr() as usize;
-        t.f.n_ctxs = n_sites as i64;
+        t.f.n_ctxs = n_ctxs as i64;
         t.f.site_fns = t.site_fns.as_ptr() as usize;
         t.f.states = t.states.as_ptr() as usize;
         t
@@ -1282,8 +1339,6 @@ fn abi_matches_the_header() {
             "include/stanli_jit.h differs from {runtime}"
         );
     }
-    assert!(ours.contains(&format!("#define STANLI_JIT_ABI_VERSION {ABI_VERSION}u")));
-    assert!(ours.contains(&format!("#define STANLI_SLR1_VERSION {SLR1_VERSION}u")));
 
     let fields = c_names(
         &ours,
@@ -1350,7 +1405,8 @@ fn abi_matches_the_header() {
             "scratch_alignment",
             offset_of!(FrameOffsets, scratch_alignment),
         ),
-        ("reserved", offset_of!(FrameOffsets, reserved)),
+        ("ctx_bound", offset_of!(FrameOffsets, ctx_bound)),
+        ("lp_comp", offset_of!(FrameOffsets, lp_comp)),
     ];
     for (k, (name, at)) in rust.iter().enumerate() {
         assert_eq!(fields[k], *name, "header word {k}");
@@ -1669,11 +1725,63 @@ fn kernel_sites_follow_their_contract() {
             "kernel".to_string()
         ]
     );
-    assert_eq!(t.ctx_u64(1, CTX_STATE as usize), 0x1000 + 8);
-    let in_adj = |k: usize| t.ctx_u64(1, CTX_IN_ADJ + 16 * k);
+    // The second kernel-call op's context follows the two per-site ones and
+    // the first op's.
+    let ctx = 3;
+    assert_eq!(t.ctx_u64(ctx, CTX_STATE as usize), 0x1000 + 8);
+    let in_adj = |k: usize| t.ctx_u64(ctx, CTX_IN_ADJ + 16 * k);
     assert_eq!(in_adj(0), 0, "input 0 is outside the adjoint mask");
     assert_ne!(in_adj(1), 0, "input 1 receives an adjoint");
-    assert_ne!(t.ctx_u64(1, CTX_IN), 0);
+    assert_ne!(t.ctx_u64(ctx, CTX_IN), 0);
+}
+
+extern "C" fn cb_kernel_in0(ctx: *mut u8, _: *mut u8, frame: *mut u8) -> i32 {
+    // SAFETY: ctx points to a test KernelCtx, whose first word is in[0].data.
+    let d = unsafe { *(ctx as *const u64) };
+    tf(frame).errors.push(format!("in0={d:#x}"));
+    0
+}
+
+/// A kernel call has a context of its own, whose call-invariant fields the
+/// entry stores on its first run in a frame. Later runs store only what
+/// changes from call to call, so the kernel sees what the first run left
+/// there until the runtime clears `ctx_bound`.
+#[test]
+fn bound_kernel_contexts_are_filled_once_per_frame() {
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let y = b.scalar();
+    b.emit(op::CALL_KERNEL, 1, 0, &[x], &[y], 0, 0, 0);
+    b.target_add(y);
+    b.entries[0] = fwd;
+    let slr = b.serialize(&offsets());
+    let mut table = callouts();
+    table[fns::CALL_KERNEL as usize] =
+        cb_kernel_in0 as extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32 as usize;
+    let j = jit(&slr, 2);
+    let n_adj = b.functions[0].n_adj;
+    let mut t = TestFrame::new(&b, n_adj, vec![2.0], &table);
+    // The op's context comes after the one per-site context.
+    let bound = 1;
+    let at = (bound * CTX_SIZE as usize + CTX_IN) / 8;
+    assert_eq!(t.run(&j, 0), 0);
+    let real = t.ctxs[at];
+    assert_ne!(real, 0);
+    assert_ne!(t.f.ctx_bound, 0);
+    t.ctxs[at] = 0xdead0;
+    assert_eq!(t.run(&j, 0), 0);
+    t.f.ctx_bound = 0;
+    assert_eq!(t.run(&j, 0), 0);
+    assert_eq!(
+        t.errors,
+        vec![
+            format!("in0={real:#x}"),
+            "in0=0xdead0".to_string(),
+            format!("in0={real:#x}")
+        ]
+    );
 }
 
 /// An entry from `stanli_jit_exec_entry`, called directly, leaves the same
@@ -1795,12 +1903,19 @@ fn immutable_consts_and_args_are_read_in_place() {
         let (r, _) = sourced(true);
         let slr = b.serialize(&offsets());
         let rslr = r.serialize(&offsets());
+        // Scalar Consts are read from the pool too; the rest are vectors.
+        let longer = |m: &crate::slr1::Module| -> Vec<u32> {
+            let mut v: Vec<u32> = crate::lower::sourced_values(m)
+                .into_iter()
+                .filter(|&v| m.ty(v).len >= 2)
+                .collect();
+            v.sort();
+            v
+        };
         let m = crate::slr1::decode(&slr).unwrap();
-        let mut aliased = crate::lower::sourced_values(&m);
-        aliased.sort();
-        assert_eq!(aliased, vs);
+        assert_eq!(longer(&m), vs);
         let rm = crate::slr1::decode(&rslr).unwrap();
-        assert!(crate::lower::sourced_values(&rm).is_empty());
+        assert!(longer(&rm).is_empty());
 
         // Every slot starts as NaN: a read of c or x from vals would show.
         let j = jit(&slr, level);
@@ -1834,7 +1949,8 @@ fn immutable_consts_and_args_are_read_in_place() {
     let j = jit(&b.serialize(&offsets()), 2);
     let mut t = TestFrame::new(&b, 0, Vec::new(), &table);
     assert_eq!(t.run(&j, 0), 1);
-    assert_eq!(t.ctx_u64(0, CTX_IN) as usize, b.pool.as_ptr() as usize);
+    // The op's own context follows the site's.
+    assert_eq!(t.ctx_u64(1, CTX_IN) as usize, b.pool.as_ptr() as usize);
 }
 
 /// A Const whose slots an Insert's result shares is copied on every run:
@@ -1854,7 +1970,8 @@ fn a_const_that_an_insert_overwrites_is_copied_every_run() {
     b.target_add(r);
     b.entries[0] = fwd;
     let slr = b.serialize(&offsets());
-    assert!(crate::lower::sourced_values(&crate::slr1::decode(&slr).unwrap()).is_empty());
+    let sourced = crate::lower::sourced_values(&crate::slr1::decode(&slr).unwrap());
+    assert!(!sourced.contains(&c) && !sourced.contains(&y));
     let table = callouts();
     for level in [0, 2] {
         let j = jit(&slr, level);
@@ -2073,15 +2190,16 @@ fn peeled(b: &Builder) -> Vec<usize> {
     crate::lower::PEELED.with(|p| p.borrow().clone())
 }
 
-/// Peeling copies a loop's body with the loops that it nests, so a loop
-/// is peeled only when its nested loops are small; the nested loops inside
-/// its fast copy are peeled as well. Every case computes the bits of the
-/// plain lowering.
+/// Peeling copies a loop's body, so only loops that nest no loop are
+/// peeled: a copy of an outer loop would copy the loops it nests. This
+/// holds inside and outside light regions (a kernel call makes a loop not
+/// light). Every case computes the bits of the plain lowering.
 #[test]
-fn loops_that_nest_large_loops_are_not_peeled() {
+fn only_loops_that_nest_no_loop_are_peeled() {
     let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
-    for (inner_extra, want) in [(0, vec![8, 4]), (16, vec![20])] {
+    for light in [true, false] {
         let mut b = Builder::new();
+        b.sites = vec![SiteRec::default()];
         let fwd = b.begin_function();
         let x = b.arg(xs.len() as i32, 0);
         let nb = b.arg(1, xs.len() as u32);
@@ -2089,57 +2207,855 @@ fn loops_that_nest_large_loops_are_not_peeled() {
         let hi = b.extract(nb, lo);
         let z = b.konst(0.0);
         let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
-            let xi = b.extract(x, iv);
+            let mut xi = b.extract(x, iv);
+            if !light {
+                let y = b.scalar();
+                b.emit(op::CALL_KERNEL, 0, 0, &[xi], &[y], 0, 0, 0);
+                xi = y;
+            }
             let inner = b.for_loop(lo, hi, &[c[0]], |b, jv, d| {
-                let mut p = b.extract(x, jv);
-                for _ in 0..inner_extra {
-                    p = b.binary(B_MUL, p, xi);
-                }
-                p = b.binary(B_MUL, xi, p);
+                let xj = b.extract(x, jv);
+                let p = b.binary(B_MUL, xi, xj);
                 vec![b.binary(B_ADD, d[0], p)]
             });
             vec![b.binary(B_ADD, inner[0], xi)]
         });
         b.target_add(out[0]);
         b.entries[0] = fwd;
-        let mut data = xs.to_vec();
-        data.push((xs.len() - 1) as f64);
-        // The inner body holds Extract, Mul, Add, Yield and the extra Muls;
-        // the outer body adds Extract, For, Add and Yield.
-        assert_eq!(peeled(&b), want, "{inner_extra} extra ops");
-        same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+        // The inner body: Extract, Mul, Add and Yield.
+        assert_eq!(peeled(&b), vec![4], "light {light}");
+        if light {
+            let mut data = xs.to_vec();
+            data.push((xs.len() - 1) as f64);
+            same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+        }
     }
 }
 
-/// Outside light loops, a loop that nests a large loop is still peeled:
-/// its fast copy defers Select arms, which the nested size does not bound.
-/// A kernel call makes the outer loop not light.
+// ---- the Jacobian entry ----------------------------------------------------
+
+const OP_ADJ_READ: u16 = 37;
+const OP_ADJ_ACCUM: u16 = 35;
+
+/// f(p) = [p0 * p1, p0 * p0, p1] over p = [p0, p1]: a forward without a
+/// tape and a multi-sweep backward that reads each result's adjoint. Its
+/// rows run through the Jacobian entry and, as the runtime ran them
+/// before, through one backward entry call per row from an all-zero
+/// adjoint array.
+fn jacobian_pair(zero: Option<Vec<(i64, i64)>>) -> (Builder, i64) {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let p = b.vec(2);
+    let i0 = b.konst(0.0);
+    let i1 = b.konst(1.0);
+    let p0 = b.extract(p, i0);
+    let p1 = b.extract(p, i1);
+    let y0 = b.binary(B_MUL, p0, p1);
+    let y1 = b.binary(B_MUL, p0, p0);
+    let y2 = b.emit1(op::COPY, 0, &[p1], 1);
+    b.functions[fwd as usize].params = vec![p];
+    b.functions[fwd as usize].results = vec![y0, y1, y2];
+    let bwd = b.begin_function();
+    let s0 = b.emit1(OP_ADJ_READ, 0, &[y0], 1);
+    let s1 = b.emit1(OP_ADJ_READ, 0, &[y1], 1);
+    let s2 = b.emit1(OP_ADJ_READ, 0, &[y2], 1);
+    // d/dp0 = s0 * p1 + 2 * s1 * p0, d/dp1 = s0 * p0 + s2.
+    let a = b.binary(B_MUL, s0, p1);
+    let two = b.konst(2.0);
+    let t = b.binary(B_MUL, s1, p0);
+    let c = b.binary(B_MUL, two, t);
+    let g0 = b.binary(B_ADD, a, c);
+    let d = b.binary(B_MUL, s0, p0);
+    let g1 = b.binary(B_ADD, d, s2);
+    b.emit(OP_ADJ_ACCUM, A_INDEX, 0, &[p, g0, i0], &[], 0, 0, 0);
+    b.emit(OP_ADJ_ACCUM, A_INDEX, 0, &[p, g1, i1], &[], 0, 0, 0);
+    b.functions[bwd as usize].params = vec![p];
+    b.cells(bwd, &[y2, p, y0, y1]);
+    let (cells, map, n_adj) = {
+        let f = &b.functions[bwd as usize];
+        (f.cells.clone(), f.val_to_cell.clone(), f.n_adj)
+    };
+    let fr = &mut b.functions[fwd as usize];
+    fr.cells = cells;
+    fr.val_to_cell = map;
+    fr.n_adj = n_adj;
+    b.multi_sweep = vec![false, true];
+    b.entries[0] = fwd;
+    b.entries[1] = bwd;
+    b.jacobian = zero;
+    (b, n_adj)
+}
+
 #[test]
-fn loops_outside_light_regions_keep_peeling() {
+fn jacobian_entry_matches_one_sweep_per_row() {
+    let (b, n_adj) = jacobian_pair(Some(vec![(0, 5)]));
+    let off = offsets();
+    let slr = b.serialize(&off);
+    let table = callouts();
+    let p = [0.75, -1.5];
+    let cell = |v: u32| b.functions[1].cells[b.functions[1].val_to_cell[v as usize] as usize];
+    let p_cell = cell(b.functions[0].params[0]);
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        // One backward per row, each from zero, through exec_run.
+        let mut t = TestFrame::new(&b, n_adj, Vec::new(), &table);
+        t.vals[0..2].copy_from_slice(&p);
+        assert_eq!(t.run(&j, 0), 0);
+        let mut want = Vec::new();
+        for &y in &b.functions[0].results.clone() {
+            t.adj.iter_mut().for_each(|a| *a = 0.0);
+            t.adj[cell(y) as usize] = 1.0;
+            assert_eq!(t.run(&j, 1), 0);
+            want.extend_from_slice(&t.adj[p_cell as usize..p_cell as usize + 2]);
+        }
+        assert_eq!(want, vec![-1.5, 0.75, 1.5, 0.0, 0.0, 1.0]);
+        // The entry refuses exec_run: it needs its io.
+        assert_eq!(t.run(&j, ENTRY_JACOBIAN as u32), crate::EXEC_ERR_INVALID);
+        // The Jacobian entry, from dirty values and adjoints, into padded
+        // rows with the results.
+        let mut u = TestFrame::new(&b, n_adj, Vec::new(), &table);
+        u.vals.iter_mut().for_each(|v| *v = 5.0);
+        u.adj.iter_mut().for_each(|a| *a = 9.0);
+        u.f.lp = 3.0;
+        let mut results = [0.0; 3];
+        let mut rows = [7.0; 9];
+        let cols = [rows.as_mut_ptr()];
+        let strides = [3i64];
+        let inputs = [p.as_ptr()];
+        let io = [
+            inputs.as_ptr() as usize,
+            results.as_mut_ptr() as usize,
+            cols.as_ptr() as usize,
+            strides.as_ptr() as usize,
+        ];
+        let (mut f, mut base) = (std::ptr::null(), std::ptr::null());
+        let rc = unsafe {
+            crate::stanli_jit_exec_entry(j.exec, ENTRY_JACOBIAN as u32, &mut f, &mut base)
+        };
+        assert_eq!(rc, 0);
+        let entry: extern "C" fn(*mut u8, *const u8, *const usize) -> i32 =
+            unsafe { std::mem::transmute(f) };
+        let rc = entry(&mut *u as *mut TestFrame as *mut u8, base, io.as_ptr());
+        assert_eq!(rc, 0);
+        assert_eq!(results, [-1.125, 0.5625, -1.5]);
+        assert_eq!(u.vals[0..2], p);
+        assert_eq!((u.f.lp, u.f.lp_adj, u.f.mode), (0.0, 0.0, 0));
+        for r in 0..3 {
+            assert_eq!(rows[3 * r..3 * r + 2], want[2 * r..2 * r + 2], "row {r}");
+            assert_eq!(rows[3 * r + 2], 7.0, "padding of row {r}");
+        }
+    }
+}
+
+#[test]
+fn jacobian_requests_are_checked() {
+    let off = offsets();
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: 0,
+        opt_level: 1,
+        reserved: 0,
+    };
+    let compile = |b: &Builder| {
+        let slr = b.serialize(&off);
+        let mut code: Code = crate::empty_code();
+        let rc = unsafe {
+            crate::stanli_jit_compile(
+                slr.as_ptr(),
+                slr.len(),
+                &opt,
+                &mut code,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let has = code.entry_offset[ENTRY_JACOBIAN] != crate::NO_ENTRY;
+        unsafe { crate::stanli_jit_code_free(&mut code) };
+        (rc, has)
+    };
+    assert_eq!(compile(&jacobian_pair(None).0), (0, false));
+    assert_eq!(compile(&jacobian_pair(Some(vec![(0, 5)])).0), (0, true));
+    for bad in [
+        vec![(0, 6)],
+        vec![(2, 2)],
+        vec![(3, 5), (0, 2)],
+        vec![(-1, 2)],
+    ] {
+        assert_eq!(compile(&jacobian_pair(Some(bad)).0).0, crate::ERR_BAD_IR);
+    }
+    let (mut single, _) = jacobian_pair(Some(vec![(0, 5)]));
+    single.multi_sweep = vec![false, false];
+    assert_eq!(compile(&single).0, crate::ERR_BAD_IR);
+}
+
+// ---- short log_sum_exp -----------------------------------------------------
+
+const R_LOG_SUM_EXP: u16 = 3;
+const A_REDUCE_RULE: u16 = 12;
+
+/// The interpreter's short_log_sum_exp (stanlir_interp.cpp), with the
+/// callouts' exp and log.
+fn short_lse(x: &[f64]) -> f64 {
+    let Some(&first) = x.first() else {
+        return f64::NEG_INFINITY;
+    };
+    let mut m = first;
+    for &v in &x[1..] {
+        if v > m {
+            m = v;
+        }
+    }
+    if !m.is_finite() {
+        return x.iter().copied().find(|v| v.is_nan()).unwrap_or(m);
+    }
+    let mut s = 0.0;
+    for &v in x {
+        s += (v - m).exp();
+    }
+    m + s.ln()
+}
+
+extern "C" fn cb_reduce_pullback(_: u32, _: *const f64, _: i64, _: f64, _: f64, _: *mut f64) {
+    // Records nothing it could report: a frame is not passed. The test
+    // detects the call by the adjoints it leaves unchanged.
+}
+
+/// A log_sum_exp of at most 8 elements runs inline, forward and pullback,
+/// with the interpreter's short_log_sum_exp and its rule c[k] += t * exp(x[k]
+/// - y), bit for bit, and without a reduction callout.
+#[test]
+fn short_log_sum_exp_runs_inline() {
+    let inf = f64::INFINITY;
+    let mut cases: Vec<Vec<f64>> = vec![
+        vec![0.3, -1.2, 2.5, 0.0],
+        vec![-inf, -inf, -inf, -inf],
+        vec![1.0, inf, 0.0, 2.0],
+        vec![f64::NAN, 1.0, 2.0, 3.0],
+        vec![1.0, f64::NAN, 2.0, 3.0],
+        vec![700.0, -700.0, 5.0, 1.0],
+        vec![inf, f64::NAN],
+        vec![-inf, f64::NAN],
+        vec![1.0, inf, f64::NAN],
+        vec![f64::NAN, inf],
+        vec![1.0, -inf, f64::NAN, 2.0],
+    ];
+    for n in [1, 2, 5, 8] {
+        cases.push(noise(n as u64, n).iter().map(|v| 30.0 * v).collect());
+    }
+    let mut table = callouts();
+    table[fns::REDUCE_PULLBACK as usize] =
+        cb_reduce_pullback as extern "C" fn(u32, *const f64, i64, f64, f64, *mut f64) as usize;
+    for xs in &cases {
+        let n = xs.len() as i32;
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(n, 0);
+        let y = b.scalar();
+        b.emit(op::REDUCE, R_LOG_SUM_EXP, 0, &[x], &[y], 0, 0, 0);
+        b.target_add(y);
+        let bwd = b.begin_function();
+        let t = b.konst(0.75);
+        b.emit(
+            op::ADJ_ACCUM,
+            A_REDUCE_RULE,
+            0,
+            &[x, x, y, t],
+            &[],
+            0,
+            0,
+            R_LOG_SUM_EXP as u32,
+        );
+        b.cells(bwd, &[x]);
+        b.entries[0] = fwd;
+        b.entries[1] = bwd;
+        let n_adj = b.functions[bwd as usize].n_adj;
+        let j = jit(&b.serialize(&offsets()), 2);
+        let mut f = TestFrame::new(&b, n_adj, xs.clone(), &table);
+        assert_eq!(f.run(&j, 0), 0);
+        assert_eq!(f.run(&j, 1), 0);
+        assert!(f.errors.is_empty(), "{xs:?}: {:?}", f.errors);
+        let want = short_lse(xs);
+        assert_eq!(
+            f.f.lp.is_nan(),
+            xs.iter().any(|v| v.is_nan()),
+            "{xs:?}: a NaN element gives a NaN value"
+        );
+        assert_eq!(f.f.lp.to_bits(), want.to_bits(), "{xs:?}");
+        for (k, &v) in xs.iter().enumerate() {
+            let c = 0.0 + 0.75 * (v - want).exp();
+            assert_eq!(f.adj[k].to_bits(), c.to_bits(), "{xs:?} adjoint {k}");
+        }
+    }
+}
+
+/// The process token is stable within a process and differs in a forked
+/// child, which is how the runtime tells that a compile started by the
+/// parent's worker thread will never finish in the child.
+#[test]
+fn process_token_changes_in_a_fork_child() {
+    let t = crate::stanli_jit_process_token();
+    assert_ne!(t, 0);
+    assert_eq!(crate::stanli_jit_process_token(), t);
+    #[cfg(unix)]
+    unsafe {
+        let pid = libc::fork();
+        assert!(pid >= 0);
+        if pid == 0 {
+            let child = crate::stanli_jit_process_token();
+            libc::_exit(if child != t && child != 0 { 0 } else { 1 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+}
+
+// ---- loops that call kernels -------------------------------------------------
+
+static mut SEEN_SLOT: usize = 0;
+
+extern "C" fn cb_kernel_peek(_: *mut u8, _: *mut u8, frame: *mut u8) -> i32 {
+    let t = tf(frame);
+    // SAFETY: the test sets SEEN_SLOT to a slot of the frame's vals.
+    let at = unsafe { SEEN_SLOT };
+    let v = t.vals[at];
+    t.errors.push(format!("{v}"));
+    0
+}
+
+/// A loop whose body calls a kernel keeps the scalars that no kernel reads
+/// in registers, as a light loop does: the kernel sees the slot of such a
+/// scalar as it was before the loop.
+#[test]
+fn a_loop_that_calls_a_kernel_keeps_scalars_in_registers() {
     let mut b = Builder::new();
     b.sites = vec![SiteRec::default()];
     let fwd = b.begin_function();
-    let x = b.arg(6, 0);
-    let nb = b.arg(1, 6);
+    let x = b.arg(1, 0);
+    let zero = b.konst(0.0);
+    let two = b.konst(2.0);
+    let three = b.konst(3.0);
+    let mut kept = 0;
+    let ys = b.for_loop(zero, two, &[zero], |b, i, carried| {
+        let s = b.binary(B_ADD, carried[0], i);
+        kept = s;
+        let y = b.scalar();
+        b.emit(op::CALL_KERNEL, 0, 0, &[x], &[y], 0, 0, 0);
+        let t = b.binary(B_MUL, s, three);
+        vec![t]
+    });
+    b.target_add(ys[0]);
+    b.entries[0] = fwd;
+    unsafe { SEEN_SLOT = b.types[kept as usize].2 as usize };
+    let mut table = callouts();
+    table[fns::CALL_KERNEL as usize] =
+        cb_kernel_peek as extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32 as usize;
+    let j = jit(&b.serialize(&offsets()), 2);
+    let mut t = TestFrame::new(&b, 0, vec![1.0], &table);
+    assert_eq!(t.run(&j, 0), 0);
+    assert_eq!(t.errors, vec!["0", "0", "0"]);
+    // s takes 0, 1 and 5 over the trips, and t is three times s.
+    assert_eq!(t.f.lp, 15.0);
+}
+
+// ---- compensated folds ---------------------------------------------------------
+
+const K_COMPENSATED: u8 = 1 << 5;
+
+/// The interpreter's fold_add (stanlir_interp.cpp).
+fn fold_add(c: &mut f64, x: f64, e: &mut f64) {
+    let s = *c + x;
+    let x_part = s - *c;
+    let err = (*c - (s - x_part)) + (x - x_part);
+    if s.is_finite() {
+        *e += err;
+    }
+    *c = s;
+}
+
+/// A kCompensated AdjAccum in a loop adds each term to the cell with Knuth's
+/// two-sum and the rounding error to the cell's compensation cell; a
+/// kCompensated TargetAdd does the same with lp and lp_comp, and the
+/// function adds lp_comp to lp when it returns, giving lp_comp back the
+/// value it had on entry.
+#[test]
+fn compensated_folds_match_the_interpreter() {
+    const N: usize = 64;
+    // A large first term and small ones that a plain sum drops.
+    let data: Vec<f64> = noise(5, N)
+        .iter()
+        .enumerate()
+        .map(|(k, v)| if k == 0 { 1e16 } else { 1.0 + 0.25 * v })
+        .collect();
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let d = b.arg(N as i32, 0);
+    let zero = b.konst(0.0);
+    let last = b.konst((N - 1) as f64);
+    b.for_loop(zero, last, &[], |b, i, _| {
+        let x = b.extract(d, i);
+        b.target_add(x);
+        b.ops.last_mut().unwrap().flags = K_COMPENSATED;
+        vec![]
+    });
+    let bwd = b.begin_function();
+    let s = b.scalar();
+    let sc = b.scalar();
+    let d2 = b.arg(N as i32, 0);
+    let z2 = b.konst(0.0);
+    let l2 = b.konst((N - 1) as f64);
+    b.for_loop(z2, l2, &[], |b, i, _| {
+        let x = b.extract(d2, i);
+        b.adj(A_WHOLE, &[s, x]);
+        b.ops.last_mut().unwrap().flags = K_COMPENSATED;
+        vec![]
+    });
+    b.cells(bwd, &[s, sc]);
+    b.functions[bwd as usize].comp = vec![1, NONE];
+    b.entries[0] = fwd;
+    b.entries[1] = bwd;
+    let n_adj = b.functions[bwd as usize].n_adj;
+    let (mut c, mut e) = (0.0, 0.0);
+    for &x in &data {
+        fold_add(&mut c, x, &mut e);
+    }
+    // The cell and its compensation enter the loop with values that an
+    // enclosing loop left there: a scalar compensation that lives in a
+    // register across the loop starts from memory.
+    let (c0, e0) = (2.0, 0.125);
+    let (mut cb, mut eb) = (c0, e0);
+    for &x in &data {
+        fold_add(&mut cb, x, &mut eb);
+    }
+    let j = jit(&b.serialize(&offsets()), 2);
+    let table = callouts();
+    let mut t = TestFrame::new(&b, n_adj, data.clone(), &table);
+    t.f.lp_comp = 0.25;
+    assert_eq!(t.run(&j, 0), 0);
+    assert_eq!(t.f.lp.to_bits(), (c + e).to_bits());
+    assert_eq!(t.f.lp_comp, 0.25);
+    t.adj[0] = c0;
+    t.adj[1] = e0;
+    assert_eq!(t.run(&j, 1), 0);
+    assert_eq!(t.adj[0].to_bits(), cb.to_bits());
+    assert_eq!(t.adj[1].to_bits(), eb.to_bits());
+    assert_ne!(c + e, data.iter().sum::<f64>(), "the data should round");
+}
+
+/// Parses perf map lines `START SIZE name` (hex START and SIZE).
+fn perf_map_lines(text: &str) -> Vec<(u64, u64, String)> {
+    text.lines()
+        .map(|l| {
+            let mut p = l.splitn(3, ' ');
+            let start = u64::from_str_radix(p.next().unwrap(), 16).unwrap();
+            let size = u64::from_str_radix(p.next().unwrap(), 16).unwrap();
+            (start, size, p.next().unwrap().to_string())
+        })
+        .collect()
+}
+
+/// Every placed function gets one line: the entries at their offsets, all
+/// inside the code, none overlapping, each with its own name.
+#[test]
+fn perf_map_names_every_function() {
+    let (b, _, _) = glm(64, 5, 7);
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: 0,
+        opt_level: 2,
+        reserved: 0,
+    };
+    let c = crate::lower::compile(&m, &opt).unwrap();
+    let base = 0x7f00_0000_0000u64;
+    let mut out = Vec::new();
+    crate::perf_map::write(&mut out, base, 3, &c.symbols).unwrap();
+    let mut lines = perf_map_lines(std::str::from_utf8(&out).unwrap());
+    assert!(lines.len() >= 2, "{lines:?}");
+    for (k, name) in [(0, "fwd"), (1, "bwd")] {
+        let at = base + c.entry_offset[k];
+        let l = lines.iter().find(|l| l.0 == at).expect("an entry line");
+        assert_eq!(l.2, format!("stanli_jit3_{name}"));
+    }
+    lines.sort();
+    for w in lines.windows(2) {
+        assert!(w[0].0 + w[0].1 <= w[1].0, "{w:?}");
+        assert_ne!(w[0].2, w[1].2);
+    }
+    let end = base + c.code.len() as u64;
+    assert!(lines.iter().all(|l| l.1 > 0 && l.0 + l.1 <= end));
+}
+
+/// With STANLI_JIT_PERF_MAP=1 an install appends its functions to
+/// /tmp/perf-<pid>.map at their executable addresses.
+#[cfg(target_os = "linux")]
+#[test]
+fn perf_map_file_is_written_on_install() {
+    let (b, _, _) = glm(3, 5, 7);
+    let slr = b.serialize(&offsets());
+    std::env::set_var("STANLI_JIT_PERF_MAP", "1");
+    let j = jit(&slr, 2);
+    std::env::remove_var("STANLI_JIT_PERF_MAP");
+    let e = unsafe { &*j.exec };
+    let base = e.mem.ptr() as u64;
+    let path = format!("/tmp/perf-{}.map", std::process::id());
+    let lines = perf_map_lines(&std::fs::read_to_string(path).unwrap());
+    let fwd = base + e.entry_offset[0];
+    let l = lines
+        .iter()
+        .find(|l| l.0 == fwd)
+        .expect("the forward entry");
+    assert!(l.1 > 0 && l.2.starts_with("stanli_jit") && l.2.ends_with("_fwd"));
+}
+
+/// Indices held by Const values are known when the module compiles: a
+/// Gather and an adjoint Scatter by a Const vector, and an AdjAccum Index
+/// by a Const scalar that the forward defined, take the pool's values. Overwriting the pool and the
+/// scalar's slot after compiling shows that no index is read at run time.
+#[test]
+fn constant_indices_are_folded_at_compile_time() {
+    let table = callouts();
+    for level in [0, 2] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(4, 0);
+        let at = b.pool.len();
+        let idx = b.konst_vec(&[2.0, 0.0, 3.0]);
+        let g = b.vec(3);
+        b.emit(op::GATHER, 0, 0, &[x, idx], &[g], 0, 0, 0);
+        b.target_add(g);
+        let k = b.konst(1.0);
+        let seed = b.konst(5.0);
+        let five = b.binary(B_MUL, seed, seed);
+        let r = b.pool.len();
+        let run = b.konst_vec(&[1.0, 2.0]);
+        let src = b.arg(2, 4);
+        let bwd = b.begin_function();
+        b.cells(bwd, &[x]);
+        b.adj(A_INDEX, &[x, five, k]);
+        b.adj(4, &[x, src, run]);
+        b.entries[0] = fwd;
+        b.entries[1] = bwd;
+        let n_adj = b.functions[bwd as usize].n_adj;
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, n_adj, vec![10.0, 20.0, 30.0, 40.0, 6.0, 7.0], &table);
+        let mut pool = b.pool.clone();
+        pool[at..at + 3].copy_from_slice(&[1.0, 1.0, 1.0]);
+        pool[r..r + 2].copy_from_slice(&[0.0, 0.0]);
+        t.f.pool = pool.as_ptr() as usize;
+        assert_eq!(t.run(&j, 0), 0);
+        assert_eq!(t.f.lp, 80.0, "level {level}: gather");
+        t.vals[b.types[k as usize].2 as usize] = 3.0;
+        assert_eq!(t.run(&j, 1), 0);
+        assert_eq!(t.adj, vec![0.0, 31.0, 7.0, 0.0], "level {level}: index");
+    }
+}
+
+/// A density pullback over a long input adds `seed * partial` two lanes at
+/// a time in a loop that counts elements, so both pairs of a trip address
+/// from one index (no trip count scaled by 4). The cell gets the products
+/// that one lane at a time gives.
+#[test]
+fn paired_loops_count_elements() {
+    const L: usize = 21;
+    let table = callouts();
+    for level in [0, 2] {
+        let mut b = Builder::new();
+        b.sites = vec![SiteRec {
+            variant: 1,
+            adjoint_mask: 1,
+            scratch_len: L as i64 + 1,
+            ..Default::default()
+        }];
+        let bwd = b.begin_function();
+        let x = b.vec(L as i32);
+        let y = b.scalar();
+        b.cells(bwd, &[x, y]);
+        b.emit(op::CALL_KERNEL, 4, 1, &[x, x, y, y], &[], 0, 0, 0);
+        b.entries[1] = bwd;
+        let n_adj = b.functions[bwd as usize].n_adj;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, bwd, 2).unwrap();
+        assert!(
+            !clif
+                .lines()
+                .any(|l| l.contains("= ishl") && l.ends_with("= 2")),
+            "a trip count is scaled to elements:\n{clif}"
+        );
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, n_adj, Vec::new(), &table);
+        let partials = noise(11, L);
+        t.tape = [partials.clone(), vec![1.0, 0.0]].concat();
+        t.f.f64_top = t.tape.len() as i64;
+        t.f.tape_f64 = t.tape.as_mut_ptr() as usize;
+        t.f.f64_cap = t.tape.len() as i64;
+        let start = noise(12, L);
+        t.adj[..L].copy_from_slice(&start);
+        t.adj[L] = 0.75;
+        assert_eq!(t.run(&j, 1), 0);
+        for i in 0..L {
+            let want = start[i] + 0.75 * partials[i];
+            assert_eq!(
+                t.adj[i].to_bits(),
+                want.to_bits(),
+                "level {level}: element {i}"
+            );
+        }
+        assert_eq!(t.f.f64_top, 0);
+    }
+}
+
+/// The replayed division pullback (div_partials_replay) computes the
+/// grouping that it returns and branches to the other, instead of dividing
+/// for both and selecting: `db` is `-(t * a) / (b * b)`, or
+/// `-(t / b) * (a / b)` when `b * b` is infinite or zero.
+#[test]
+fn division_pullback_divides_only_for_its_grouping() {
+    let table = callouts();
+    let (av, bv, tv) = ([3.0, 3.0, 5.0], [7.0, 1e200, 1e-200], [0.5, 2.0, 1.5]);
+    for level in [0, 2] {
+        let mut b = Builder::new();
+        let bwd = b.begin_function();
+        let x = b.arg(3, 0);
+        let z = b.arg(3, 3);
+        let y = b.arg(3, 6);
+        let seed = b.arg(3, 9);
+        b.cells(bwd, &[x, z]);
+        b.emit(
+            op::ADJ_ACCUM,
+            10,
+            0,
+            &[x, z, x, z, y, seed],
+            &[],
+            0,
+            0,
+            3 | 3 << 16,
+        );
+        b.entries[1] = bwd;
+        let n_adj = b.functions[bwd as usize].n_adj;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, bwd, 2).unwrap();
+        assert!(!clif.contains("select"), "both groupings:\n{clif}");
+        let j = jit(&slr, level);
+        let data = [&av[..], &bv[..], &[0.0; 3], &tv[..]].concat();
+        let mut t = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t.run(&j, 1), 0);
+        for i in 0..3 {
+            let (a, d, s) = (av[i], bv[i], tv[i]);
+            let b2 = d * d;
+            let db = if b2.abs() < f64::INFINITY && b2 != 0.0 {
+                -(s * a) / b2
+            } else {
+                -(s / d) * (a / d)
+            };
+            // Each cell starts at +0.0 and gets one addition.
+            let (da, db) = (0.0 + s / d, 0.0 + db);
+            assert_eq!(t.adj[i].to_bits(), da.to_bits(), "level {level}: da {i}");
+            assert_eq!(
+                t.adj[3 + i].to_bits(),
+                db.to_bits(),
+                "level {level}: db {i}"
+            );
+        }
+    }
+}
+
+/// A pullback whose scalar operand is broadcast over a vector adds into
+/// that operand's cell on every element. The loop carries the sum in a
+/// variable (a block parameter) and stores it once, in the same order of
+/// additions as one at a time.
+#[test]
+fn broadcast_adjoint_is_summed_in_a_variable() {
+    const N: usize = 9;
+    let table = callouts();
+    for level in [0, 2] {
+        let mut b = Builder::new();
+        b.messages = vec![b"m".to_vec()];
+        let bwd = b.begin_function();
+        let x = b.arg(1, 0);
+        let z = b.arg(N as i32, 1);
+        let y = b.arg(N as i32, 1 + N as u32);
+        let seed = b.arg(N as i32, 1 + 2 * N as u32);
+        b.cells(bwd, &[x, z]);
+        b.emit(
+            op::ADJ_ACCUM,
+            10,
+            0,
+            &[x, z, x, z, y, seed],
+            &[],
+            0,
+            0,
+            2 | 3 << 16,
+        );
+        // A print passes pointers to a callout, so the body is not light
+        // and promotes nothing (`light_body`).
+        b.emit(op::PRINT, 0, 0, &[x], &[], 0, 0, 0);
+        b.entries[1] = bwd;
+        let n_adj = b.functions[bwd as usize].n_adj;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, bwd, 2).unwrap();
+        assert!(
+            clif.lines()
+                .any(|l| l.starts_with("block") && l.contains(": f64")),
+            "no variable carries the sum:\n{clif}"
+        );
+        let j = jit(&slr, level);
+        let (zs, ts) = (noise(21, N), noise(22, N));
+        let data = [&[1.5][..], &zs, &[0.0; N], &ts].concat();
+        let mut t = TestFrame::new(&b, n_adj, data, &table);
+        t.adj[0] = 0.25;
+        assert_eq!(t.run(&j, 1), 0);
+        let mut want = 0.25f64;
+        for i in 0..N {
+            want += ts[i] * zs[i];
+        }
+        assert_eq!(t.adj[0].to_bits(), want.to_bits(), "level {level}");
+    }
+}
+
+/// A scalar Const that a light loop reads is a constant where it is read,
+/// as the pool is known when the module compiles: it is not a variable that
+/// the loop carries and every join in the body merges. Only the carried sum
+/// and the If's result remain block parameters.
+#[test]
+fn constants_are_not_carried_through_loops() {
+    let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
+    {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let lo = b.konst(0.0);
+        let nb = b.arg(1, xs.len() as u32);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let two = b.konst(2.0);
+        let one = b.konst(1.0);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let pos = b.cmp(C_GT, xi, z);
+            let r = b.if_else(
+                pos,
+                1,
+                |b| {
+                    let u = b.binary(B_MUL, xi, xi);
+                    let w = b.binary(B_MUL, u, two);
+                    let w2 = b.binary(B_ADD, w, u);
+                    vec![w2]
+                },
+                |b| {
+                    let v = b.binary(B_ADD, xi, one);
+                    let v2 = b.binary(B_MUL, v, v);
+                    vec![v2]
+                },
+            );
+            vec![b.binary(B_ADD, c[0], r[0])]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        let most = clif
+            .lines()
+            .filter(|l| l.starts_with("block"))
+            .map(|l| l.matches(": f64").count())
+            .max()
+            .unwrap_or(0);
+        assert!(most <= 2, "{most} f64 block parameters:\n{clif}");
+        let mut data = xs.to_vec();
+        data.push((xs.len() - 1) as f64);
+        let (rc, t) = run_once(&b, &data, &|_| {});
+        assert_eq!(rc, 0);
+        let mut acc = 0.0f64;
+        for xi in xs {
+            acc += if xi > 0.0 {
+                let u = xi * xi;
+                u * 2.0 + u
+            } else {
+                (xi + 1.0) * (xi + 1.0)
+            };
+        }
+        assert_eq!(t.f.lp.to_bits(), acc.to_bits());
+    }
+}
+
+/// A promoted slot that only values defined in If arms occupy is stored at
+/// the end of the arm that writes it, not at the end of the trip: only that
+/// arm can read it, so it needs no variable that every join merges and the
+/// loop carries. Another function reads it afterwards (here entry 1), and
+/// memory holds the last arm's write, as in the interpreter. Opt level 0
+/// keeps the last trip in the loop: a peeled loop's fast trips store
+/// nothing, so their arms defer to the last trip.
+#[test]
+fn arm_slots_are_stored_in_their_arm() {
+    let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
+    let mut b = Builder::new();
+    b.messages = vec![b"m".to_vec()];
+    let fwd = b.begin_function();
+    let x = b.arg(xs.len() as i32, 0);
     let lo = b.konst(0.0);
+    let nb = b.arg(1, xs.len() as u32);
     let hi = b.extract(nb, lo);
     let z = b.konst(0.0);
-    b.for_loop(lo, hi, &[z], |b, iv, c| {
+    let one = b.konst(1.0);
+    let mut arm = Vec::new();
+    let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
         let xi = b.extract(x, iv);
-        let y = b.scalar();
-        b.emit(op::CALL_KERNEL, 0, 0, &[xi], &[y], 0, 0, 0);
-        let inner = b.for_loop(lo, hi, &[c[0]], |b, jv, d| {
-            let mut p = b.extract(x, jv);
-            for _ in 0..16 {
-                p = b.binary(B_MUL, p, y);
-            }
-            vec![b.binary(B_ADD, d[0], p)]
-        });
-        vec![inner[0]]
+        let pos = b.cmp(C_GT, xi, z);
+        let (mut t, mut e) = (Vec::new(), Vec::new());
+        let r = b.if_else(
+            pos,
+            1,
+            |b| {
+                let u = b.binary(B_MUL, xi, xi);
+                let w = b.binary(B_ADD, u, one);
+                t.extend([u, w]);
+                vec![w]
+            },
+            |b| {
+                let v = b.binary(B_ADD, xi, one);
+                let v2 = b.binary(B_MUL, v, v);
+                e.extend([v, v2]);
+                vec![v2]
+            },
+        );
+        arm = [t, e].concat();
+        vec![b.binary(B_ADD, c[0], r[0])]
     });
+    b.target_add(out[0]);
+    let second = b.begin_function();
+    for &v in &arm {
+        b.target_add(v);
+    }
     b.entries[0] = fwd;
-    // The inner body: Extract, 16 Muls, Add and Yield. The outer body adds
-    // Extract, CallKernel, For and Yield. The inner loop is peeled in the
-    // outer's fast copy.
-    assert_eq!(peeled(&b), vec![23, 19]);
+    b.entries[1] = second;
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 0).unwrap();
+    let most = clif
+        .lines()
+        .filter(|l| l.starts_with("block"))
+        .map(|l| l.matches(": f64").count())
+        .max()
+        .unwrap_or(0);
+    assert!(most <= 2, "{most} f64 block parameters:\n{clif}");
+    let mut data = xs.to_vec();
+    data.push((xs.len() - 1) as f64);
+    let table = callouts();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, 0, data.clone(), &table);
+        assert_eq!(t.run(&j, 0), 0);
+        let (u, v) = (1.5f64 * 1.5, -0.75f64 + 1.0);
+        let at = |k: usize| t.vals[b.types[arm[k] as usize].2 as usize];
+        let want = [u, u + 1.0, v, v * v];
+        for (k, w) in want.iter().enumerate() {
+            assert_eq!(at(k).to_bits(), w.to_bits(), "level {level}: value {k}");
+        }
+    }
 }

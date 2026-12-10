@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Check that the JIT and the interpreter give the same bits on the corpus.
+
+A runner switches from the interpreter to compiled code at a point that can
+depend on timing, so the two must agree exactly. For each corpus model this
+runs stanli_check at five points with write_array values twice, once with
+STANLI_JIT_FORCE=1 (every program compiles before its first run) and once
+with STANLI_DISABLE_JIT=1, and compares the output text: lp, the gradient
+and the write_array values, each printed with 17 significant digits, and the
+error messages. NaN prints without its sign, which is the one documented
+difference (rust/stanli_jit/README.md). It does this in the default mode and
+again with --fast-math, since a fast-math program switches engines the same
+way.
+
+Both runs must exit with 0, and the forced run (with STANLI_JIT_STATS=1)
+must have compiled every program that it ran: at least one compiled, none
+fell back to the interpreter and none ran interpreted. A case that cannot
+meet this is named in check_jit_bits_expected.json, under "rejected" with
+the text that stanli_check prints after COMPILE_FAIL (both runs must exit
+with that text), or under "fallback" with the modes and the JIT's reason.
+A listed case that no longer fails that way fails the check too, so the
+list cannot go stale.
+
+On Linux the runs of one model share one CPU: on a CPU with performance and
+efficiency cores, a process that starts on the other kind of core can take
+other BLAS and Eigen blocking and round differently, whichever path runs
+(test_blas_determinism shows the same).
+
+    tools/check_jit_bits.py --check STANLI_CHECK [--pdb deps/posteriordb]
+                            [--models a,b] [--shard I/N] [--jobs N]
+                            [--no-fixtures] [--modes default,fast-math]
+
+The corpus is corpus_inventory's: posteriordb when --pdb holds a checkout,
+and the local collections under tests/ always. The MIR fixtures under
+tests/fixtures join it as fixtures/NAME (the programs that test_lower and
+the verify_refs fixtures corpus compile), each with its own data file, the
+data of the _o0 fixture it was inlined from, or empty data.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "tools"))
+from corpus_inventory import corpus_cases, materialize_data  # noqa: E402
+
+FIXTURES = REPO / "tests" / "fixtures"
+EMPTY_DATA = REPO / "tests" / "function_coverage" / "empty.json"
+EXPECTED = pathlib.Path(__file__).with_name("check_jit_bits_expected.json")
+
+
+class FixtureCase:
+    """A MIR fixture: stanli_check reads the .mir, not the Stan source."""
+
+    def __init__(self, mir):
+        self.name = "fixtures/" + mir.stem
+        self.mir = mir
+        stan = mir.with_suffix(".stan")
+        self.source = stan if stan.exists() else mir
+        self.data = fixture_data(mir)
+
+
+def fixture_data(mir):
+    stem, names = mir.stem, [mir.stem]
+    for suffix in ("_inline_o0", "_inline", "_o1", "_o0"):
+        if stem.endswith(suffix):
+            names += [stem[:-len(suffix)] + "_o0", stem[:-len(suffix)]]
+    for name in names:
+        if (FIXTURES / f"{name}.json").exists():
+            return FIXTURES / f"{name}.json"
+    return EMPTY_DATA
+
+
+def fixture_cases():
+    return {c.name: c for c in map(FixtureCase, sorted(FIXTURES.glob("*.mir")))}
+
+POINTS = "0,1,2,3,4"
+MODES = {"default": [], "fast-math": ["--fast-math"]}
+SWITCHES = ("STANLI_DISABLE_JIT", "STANLI_JIT_FORCE", "STANLI_JIT_STATS",
+            "STANLI_JIT_SYNC")
+SUMMARY = re.compile(r"stanli_jit summary: compiled=(\d+) fallback=(\d+) "
+                     r"jit_runs=\d+ interp_runs=(\d+)")
+FALLBACK = re.compile(r"stanli_jit: stanlir island fallback=(\w+)")
+COMPILE_FAIL = re.compile(r"^COMPILE_FAIL (.*)$", re.MULTILINE)
+TIMEOUT = 900
+
+
+def pin_to(cpu):
+    if cpu is None:
+        return None
+    return lambda: os.sched_setaffinity(0, {cpu})
+
+
+def run(check, case, data, env, mode, cpu):
+    base = {k: v for k, v in os.environ.items() if k not in SWITCHES}
+    base["STAN_NUM_THREADS"] = "1"
+    argv = [check, str(case.source), str(data), "--points", POINTS,
+            "--wa-values"] + MODES[mode]
+    if isinstance(case, FixtureCase):
+        argv += ["--mir", str(case.mir)]
+    try:
+        p = subprocess.run(argv, env={**base, **env}, capture_output=True,
+                           text=True, timeout=TIMEOUT, preexec_fn=pin_to(cpu))
+    except subprocess.TimeoutExpired:
+        return None
+    return p
+
+
+def check_mode(check, case, data, mode, expected, cpu):
+    """The problems of one case in one mode (empty: none)."""
+    at = f"{case.name} [{mode}]"
+    jit = run(check, case, data,
+              {"STANLI_JIT_FORCE": "1", "STANLI_JIT_STATS": "1"}, mode, cpu)
+    interp = run(check, case, data, {"STANLI_DISABLE_JIT": "1"}, mode, cpu)
+    if jit is None or interp is None:
+        return [f"{at}: timeout"]
+    if jit.returncode != interp.returncode or jit.stdout != interp.stdout:
+        a, b = jit.stdout.splitlines(), interp.stdout.splitlines()
+        first = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]),
+                     min(len(a), len(b)))
+        show = lambda lines: lines[first][:160] if first < len(lines) else "-"
+        return [f"{at}: the JIT and the interpreter differ "
+                f"(exit {jit.returncode} vs {interp.returncode}), line "
+                f"{first + 1}:\n  jit:    {show(a)}\n  interp: {show(b)}"]
+    rejected = expected["rejected"].get(case.name)
+    fail = COMPILE_FAIL.search(interp.stdout)
+    if rejected is not None:
+        if interp.returncode == 0 or not fail or fail.group(1) != rejected:
+            got = fail.group(1) if fail else f"exit {interp.returncode}"
+            return [f"{at}: expected COMPILE_FAIL {rejected!r}, got {got!r}; "
+                    "update check_jit_bits_expected.json"]
+        return []
+    if interp.returncode != 0:
+        why = fail.group(1) if fail else (interp.stderr.strip()[-160:] or "-")
+        return [f"{at}: exit {interp.returncode}: {why}"]
+    problems = []
+    stats = SUMMARY.search(jit.stderr)
+    if not stats:
+        return [f"{at}: the forced run printed no JIT summary"]
+    compiled, fallbacks, interp_runs = (int(x) for x in stats.groups())
+    reasons = sorted(set(FALLBACK.findall(jit.stderr)))
+    want = expected["fallback"].get(case.name, {}).get(mode)
+    if compiled == 0:
+        problems.append(f"{at}: nothing compiled, so nothing was compared")
+    if want is None and fallbacks:
+        problems.append(f"{at}: {fallbacks} programs fell back to the "
+                        f"interpreter ({', '.join(reasons)})")
+    if want is not None and (not fallbacks or reasons != [want]):
+        problems.append(f"{at}: expected a fallback for {want}, got "
+                        f"{reasons or 'none'}; update "
+                        "check_jit_bits_expected.json")
+    if interp_runs:
+        problems.append(f"{at}: {interp_runs} runs were interpreted")
+    return problems
+
+
+def check_model(check, case, modes, expected, tmp, cpu):
+    data = case.data if isinstance(case, FixtureCase) else \
+        materialize_data(case, tmp)
+    problems = []
+    for mode in modes:
+        problems += check_mode(check, case, data, mode, expected, cpu)
+    return problems
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--check", required=True)
+    ap.add_argument("--pdb", default=str(REPO / "deps" / "posteriordb"))
+    ap.add_argument("--models", default="")
+    ap.add_argument("--shard", default="1/1")
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--no-fixtures", action="store_true",
+                    help="leave out the MIR fixtures of tests/fixtures")
+    ap.add_argument("--modes", default=",".join(MODES),
+                    help="comma-separated: default, fast-math")
+    a = ap.parse_args()
+    cases = corpus_cases(a.pdb, "all")
+    if not a.no_fixtures:
+        cases.update(fixture_cases())
+    if a.models:
+        wanted = a.models.split(",")
+        missing = [m for m in wanted if m not in cases]
+        if missing:
+            sys.exit(f"unknown models: {missing}")
+        cases = {m: cases[m] for m in wanted}
+    modes = a.modes.split(",")
+    if any(m not in MODES for m in modes):
+        sys.exit(f"unknown modes: {modes}")
+    expected = json.loads(EXPECTED.read_text())
+    fixtures = fixture_cases()
+    unknown = sorted(k for kind in ("rejected", "fallback")
+                     for k in expected[kind]
+                     if k.startswith("fixtures/") and k not in fixtures)
+    if unknown:
+        sys.exit(f"check_jit_bits_expected.json names no fixture {unknown}")
+    i, n = (int(x) for x in a.shard.split("/"))
+    names = sorted(cases)[i - 1::n]
+    cpus = (sorted(os.sched_getaffinity(0))
+            if hasattr(os, "sched_setaffinity") else [None])
+    with tempfile.TemporaryDirectory() as tmp, \
+            concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+        results = list(pool.map(
+            lambda k: check_model(a.check, cases[names[k]], modes, expected,
+                                  tmp, cpus[k % len(cpus)]),
+            range(len(names))))
+    problems = [p for r in results for p in r]
+    rejected = sum(name in expected["rejected"] for name in names)
+    for p in problems:
+        print(p)
+    print(f"check_jit_bits: {len(names) - sum(bool(r) for r in results)} of "
+          f"{len(names)} cases pass in {', '.join(modes)} ({rejected} of them "
+          "are expected rejections)")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

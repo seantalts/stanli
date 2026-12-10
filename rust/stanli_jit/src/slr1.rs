@@ -27,10 +27,16 @@
 //! u32 n_messages, { u32 len, u8 bytes[len] } per message
 //! { u8 error; u32 n, { u32 len, u8 bytes[len] } chunks[n];
 //!   u32 n, { u8 flags; u32 n, i64 dims[n] } shapes[n]; u8 tuple } per message
+//! u8 jacobian, u32 n_zero, { i64 begin, end } per zeroed adjoint range
+//! { u32 n, u32 comp_cell[n] } per function (n is 0 or n_adj_cells)
 //! ```
 //!
 //! Version 2 added the parameter activity bytes, the site's adjoint mask
-//! and dynamic-length contract, and the message templates. The generator
+//! and dynamic-length contract, and the message templates. Version 3 added
+//! the request for the Jacobian entry of the pair in entries 0 and 1 (whose
+//! backward must be multi-sweep), with the adjoint cells that it zeroes
+//! before each sweep. Version 4 added each function's compensation cells
+//! (Function::comp_cell) for the kCompensated ops. The generator
 //! hands every message to the runtime's FN_MESSAGE_SPEC callout, so it
 //! checks the templates' structure and keeps none of them.
 //!
@@ -39,19 +45,25 @@
 //! value's storage against `n_vals`. Whether an op makes sense is checked
 //! when it is lowered, and only for ops that a compiled entry can reach.
 
+use crate::header::define;
 use crate::{ERR_BAD_ABI, ERR_BAD_IR, ERR_TOO_LARGE};
 
 pub type Fail = (i32, String);
 
-pub const SLR1_MAGIC: u32 = 0x3152_4C53;
-pub const SLR1_VERSION: u32 = 2;
-pub const ABI_VERSION: u32 = 2;
-pub const ENTRY_COUNT: usize = 4;
+pub const SLR1_MAGIC: u32 = define("STANLI_SLR1_MAGIC") as u32;
+pub const SLR1_VERSION: u32 = define("STANLI_SLR1_VERSION") as u32;
+pub const ABI_VERSION: u32 = define("STANLI_JIT_ABI_VERSION") as u32;
+/// The functions that the header names (STANLI_SLR1_ENTRY_COUNT).
+pub const SLR1_ENTRY_COUNT: usize = define("STANLI_SLR1_ENTRY_COUNT") as usize;
+/// Entry points of the compiled code (STANLI_JIT_ENTRY_COUNT): the four
+/// functions and the Jacobian driver.
+pub const ENTRY_COUNT: usize = define("STANLI_JIT_ENTRY_COUNT") as usize;
+pub const ENTRY_JACOBIAN: usize = define("STANLI_JIT_ENTRY_JACOBIAN") as usize;
 /// Reserved site opcodes (stanli_jit.h): runtime kernels whose contract
 /// generated code may compute inline.
-pub const SITE_TABLE_READ: u16 = 0xFFFF;
-pub const SITE_LOOP_BOUNDS: u16 = 0xFFFE;
-pub const MAX_IR_BYTES: usize = 16 * 1024 * 1024;
+pub const SITE_TABLE_READ: u16 = define("STANLI_JIT_SITE_TABLE_READ") as u16;
+pub const SITE_LOOP_BOUNDS: u16 = define("STANLI_JIT_SITE_LOOP_BOUNDS") as u16;
+pub const MAX_IR_BYTES: usize = define("STANLI_JIT_MAX_IR_BYTES") as usize;
 pub const NONE: u32 = u32::MAX;
 
 /// Largest element count of one value, and largest `n_vals`. A value slot
@@ -206,11 +218,16 @@ pub struct FrameOffsets {
     pub ctx_unit_seed: u32,
     pub desc_size: u32,
     pub scratch_alignment: u32,
-    pub reserved: u32,
+    /// IrFrame::ctx_bound (u64): bit `f` is set once function `f` has
+    /// filled its bound kernel contexts (`lower::bound_ctx`) in this frame.
+    pub ctx_bound: u32,
+    /// IrFrame::lp_comp (f64): the compensation of the function's
+    /// kCompensated TargetAdds.
+    pub lp_comp: u32,
 }
 
 pub const FRAME_OFFSET_WORDS: usize = std::mem::size_of::<FrameOffsets>() / 4;
-const _: () = assert!(FRAME_OFFSET_WORDS == 51);
+const _: () = assert!(FRAME_OFFSET_WORDS == 52);
 
 /// A value's type. Every element is stored as a double, whatever its
 /// `Elem`, so the generator needs only the shape and the storage.
@@ -230,6 +247,8 @@ pub struct Op {
     pub kind: u16,
     pub sub: u16,
     pub law: u8,
+    /// OpFlags (stanlir.hpp); generated code reads kCompensated.
+    pub flags: u8,
     pub n_in: u16,
     pub n_out: u16,
     pub n_regions: u16,
@@ -248,6 +267,9 @@ pub struct Region {
 #[derive(Debug, Default)]
 pub struct Func {
     pub body: u32,
+    /// A backward that reads its tape below cursors, so that it can run
+    /// any number of times after one forward.
+    pub multi_sweep: bool,
     /// The function's parameters and results (`Function::params` and
     /// `Function::results`), which the caller writes or reads in `vals`.
     pub params: Vec<u32>,
@@ -255,6 +277,9 @@ pub struct Func {
     pub n_adj: i64,
     pub adj_cell_offset: Vec<i64>,
     pub val_to_adj_cell: Vec<u32>,
+    /// Per adjoint cell, the cell that holds the compensation of the
+    /// kCompensated additions to it, or NONE (empty: none has one).
+    pub comp_cell: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -281,7 +306,10 @@ pub struct Site {
 
 #[derive(Debug)]
 pub struct Module {
-    pub entries: [u32; ENTRY_COUNT],
+    pub entries: [u32; SLR1_ENTRY_COUNT],
+    /// The adjoint ranges `[begin, end)` that the Jacobian entry zeroes
+    /// before each sweep, when the buffer asks for that entry.
+    pub jacobian: Option<Vec<(i64, i64)>>,
     pub off: FrameOffsets,
     pub types: Vec<Ty>,
     pub n_vals: i64,
@@ -367,7 +395,7 @@ impl<'a> Reader<'a> {
 /// can address: each field lies inside its struct with room for its width.
 fn check_offsets(o: &FrameOffsets) -> Result<(), Fail> {
     let abi = |m: String| -> Result<(), Fail> { Err((ERR_BAD_ABI, m)) };
-    let frame: [(&str, u32, u32); 30] = [
+    let frame: [(&str, u32, u32); 32] = [
         ("vals", o.vals, 8),
         ("n_vals", o.n_vals, 8),
         ("adj", o.adj, 8),
@@ -398,6 +426,8 @@ fn check_offsets(o: &FrameOffsets) -> Result<(), Fail> {
         ("multi_sweep", o.multi_sweep, 1),
         ("states", o.states, 8),
         ("module", o.module, 8),
+        ("ctx_bound", o.ctx_bound, 8),
+        ("lp_comp", o.lp_comp, 8),
     ];
     for (name, at, width) in frame {
         if at as u64 + width as u64 > o.frame_size as u64 || at % width != 0 {
@@ -483,12 +513,12 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         ));
     }
     let n_entries = r.u32("the entry count")?;
-    if n_entries as usize != ENTRY_COUNT {
+    if n_entries as usize != SLR1_ENTRY_COUNT {
         return abi(format!(
-            "{n_entries} entry points; the ABI has {ENTRY_COUNT}"
+            "{n_entries} entry points; the ABI has {SLR1_ENTRY_COUNT}"
         ));
     }
-    let mut entries = [NONE; ENTRY_COUNT];
+    let mut entries = [NONE; SLR1_ENTRY_COUNT];
     for e in entries.iter_mut() {
         *e = r.u32("the entry functions")?;
     }
@@ -565,7 +595,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         let kind = r.u16("an op")?;
         let sub = r.u16("an op")?;
         let law = r.u8("an op")?;
-        let _flags = r.u8("an op")?;
+        let flags = r.u8("an op")?;
         let n_in = r.u16("an op")?;
         let n_out = r.u16("an op")?;
         let n_regions = r.u16("an op")?;
@@ -577,6 +607,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
             kind,
             sub,
             law,
+            flags,
             n_in,
             n_out,
             n_regions,
@@ -628,7 +659,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
     for fi in 0..n_functions {
         let body = r.u32("a function")?;
         let _role = r.u8("a function")?;
-        let _multi_sweep = r.u8("a function")?;
+        let multi_sweep = r.u8("a function")? != 0;
         let params = r.u32s("function parameters")?;
         // Function::param_active. Activity is settled before AD: an
         // inactive parameter has no adjoint cell in the post-AD module, so
@@ -666,11 +697,13 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         }
         functions.push(Func {
             body,
+            multi_sweep,
             params,
             results,
             n_adj,
             adj_cell_offset,
             val_to_adj_cell,
+            comp_cell: Vec::new(),
         });
     }
     let mut any_entry = false;
@@ -767,6 +800,54 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         }
         let _tuple = r.u8("a message template")?;
     }
+    let wants_jacobian = r.u8("the Jacobian request")?;
+    let n_zero = r.count(16, "Jacobian zero ranges")?;
+    let mut zero = Vec::with_capacity(n_zero);
+    for _ in 0..n_zero {
+        zero.push((r.i64("a zero range")?, r.i64("a zero range")?));
+    }
+    let jacobian = match wants_jacobian {
+        0 if n_zero == 0 => None,
+        0 => return bad(format!("{n_zero} zero ranges without a Jacobian request")),
+        1 => {
+            let (fwd, bwd) = (entries[0], entries[1]);
+            if fwd == NONE || bwd == NONE || !functions[bwd as usize].multi_sweep {
+                return bad(
+                    "the Jacobian entry needs a multi-sweep pair in entries 0 and 1".into(),
+                );
+            }
+            let n_adj = functions[bwd as usize].n_adj;
+            let mut end = 0;
+            for &(b, e) in &zero {
+                if b < end || e <= b || e > n_adj {
+                    return bad(format!(
+                        "Jacobian zero range [{b}, {e}) is not sorted, disjoint and within {n_adj} adjoint cells"
+                    ));
+                }
+                end = e;
+            }
+            Some(zero)
+        }
+        _ => return bad(format!("Jacobian request byte {wants_jacobian}")),
+    };
+    for (fi, f) in functions.iter_mut().enumerate() {
+        let n = r.count(4, "compensation cells")?;
+        if n != 0 && n != f.adj_cell_offset.len() {
+            return bad(format!(
+                "function {fi}: {n} compensation entries for {} cells",
+                f.adj_cell_offset.len()
+            ));
+        }
+        for _ in 0..n {
+            let c = r.u32("a compensation cell")?;
+            if c != NONE && c as usize >= f.adj_cell_offset.len() {
+                return bad(format!(
+                    "function {fi}: compensation cell {c} does not exist"
+                ));
+            }
+            f.comp_cell.push(c);
+        }
+    }
     if r.at != buf.len() {
         return bad(format!(
             "{} trailing bytes after the SLR1 module",
@@ -775,6 +856,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
     }
     Ok(Module {
         entries,
+        jacobian,
         off,
         types,
         n_vals,

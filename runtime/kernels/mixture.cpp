@@ -11,14 +11,17 @@
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/row_kernel.hpp>
 #include <stanli/stanlir.hpp>
 
 #include <stan/math.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace stanli {
 namespace {
@@ -30,8 +33,7 @@ int64_t lse_scratch(const Op& op, const Slot* slots) {
 
 // Packet exp rounds up to a last bit away from the scalar-libm var reference.
 double lse_fwd_partials(const double* data, int64_t len, double* partials) {
-  const double value =
-      stan::math::log_sum_exp(Eigen::Map<const Eigen::VectorXd>(data, len));
+  const double value = log_sum_exp_value(data, len);
   Eigen::Map<Eigen::ArrayXd>(partials, len) =
       (Eigen::Map<const Eigen::ArrayXd>(data, len) - value).exp();
   return value;
@@ -78,29 +80,130 @@ void lse_rows_bwd(KernelCtx& ctx) {
   }
 }
 
-// ---- a StanLIR reduction over packed rows -----------------------------------
-// One flat row-major input of out.len rows, idata[0] = row width K; variant
-// = the ReduceOp (Sum in order, or LogSumExp). Each row takes the
-// interpreter's reduce_value and its pullback reduce_pullback, so a row has
-// the bits of the Reduce op that a loop trip ran on it.
+// ---- a StanLIR reduction over rows ---------------------------------------
+// variant = the ReduceOp; idata = {K, law, aux, row_stride, col_stride}:
+// out.len rows of K elements, element k of row r at r * row_stride +
+// k * col_stride, so the rows may be the rows of a row-major block
+// (row_stride K, col_stride 1) or of a column-major one (1, rows), where
+// each lane is one column. Each row takes the interpreter's reduce_value
+// and reduce_pullback, so a row has the bits of the Reduce op that a loop
+// trip ran on it. A strided row is copied to a buffer first.
+struct RowsOf {
+  ir::ReduceOp op;
+  uint8_t law;
+  uint32_t aux;
+  int64_t K, rs, cs;
+  explicit RowsOf(const KernelCtx& c)
+      : op((ir::ReduceOp)c.variant),
+        law((uint8_t)c.idata[1]),
+        aux((uint32_t)c.idata[2]),
+        K(c.idata[0]),
+        rs(c.idata[3]),
+        cs(c.idata[4]) {
+    assert(c.n_idata == 5 && K > 0 && c.in[0].len == c.out.len * K);
+  }
+};
+
+// Strided rows go through a row-major tile of kTileRows rows: one pass
+// copies the tile in, then every row is reduced from contiguous memory, so
+// no row is read back right after its own scattered stores (on x86 a
+// packet load of freshly stored scalars stalls).
+constexpr int64_t kTileRows = 64;
+
+// Kernel::row_cost: one row per output, about 6 ns per element (an
+// exponential for log_sum_exp, less for the others). Rows touch disjoint
+// elements, so chunks of them give the same bits in any order.
+RowCost reduce_rows_cost(const int* idata, int64_t, const int64_t* in_len,
+                         int) {
+  const int64_t K = std::max(1, idata[0]);
+  return {in_len[0] / K, 6.0 * (double)K, 1};
+}
+
+// f(lo, hi) over the call's rows, in chunks when they are many.
+template <typename F>
+void over_rows(KernelCtx& ctx, F&& f) {
+  // Without a team, or with little work, one pass (the common case, and
+  // the same bits).
+  if (ctx.eval_state == nullptr || ctx.eval_state->reduce == nullptr ||
+      6.0 * (double)ctx.in[0].len < kRowDispatchMinNs) {
+    f(0, ctx.out.len);
+    return;
+  }
+  const RowPlan plan = row_plan(
+      reduce_rows_cost(ctx.idata, ctx.n_idata, &ctx.in[0].len, ctx.n_in));
+  if (!row_dispatches(ctx, plan)) {
+    f(0, ctx.out.len);
+    return;
+  }
+  auto chunk = [&](int64_t c) { f(plan.begin(c), plan.end(c)); };
+  row_for(ctx, plan, chunk);
+}
+
+// Rows [lo, hi), with every operand in a local: a lambda's captures would
+// be loaded again after each store.
+void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
+              int64_t hi) {
+  if (w.cs == 1) {
+    for (int64_t r = lo; r < hi; ++r)
+      out[r] = ir::reduce_row_value(w.op, w.law, w.aux, in + r * w.rs, w.K);
+    return;
+  }
+  std::vector<double> tile((size_t)(kTileRows * w.K));
+  for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
+    const int64_t n = std::min(kTileRows, hi - r0);
+    for (int64_t k = 0; k < w.K; ++k) {
+      const double* col = in + r0 * w.rs + k * w.cs;
+      for (int64_t r = 0; r < n; ++r)
+        tile[(size_t)(r * w.K + k)] = col[r * w.rs];
+    }
+    for (int64_t r = 0; r < n; ++r)
+      out[r0 + r] =
+          ir::reduce_row_value(w.op, w.law, w.aux, tile.data() + r * w.K, w.K);
+  }
+}
+
+void rows_bwd(const RowsOf w, const double* in, const double* out,
+              const double* out_adj, double* in_adj, int64_t lo, int64_t hi) {
+  if (w.cs == 1) {
+    for (int64_t r = lo; r < hi; ++r)
+      ir::reduce_row_pullback(w.op, in + r * w.rs, w.K, out[r], out_adj[r],
+                              in_adj + r * w.rs);
+    return;
+  }
+  std::vector<double> xt((size_t)(kTileRows * w.K)), ct(xt.size());
+  for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
+    const int64_t n = std::min(kTileRows, hi - r0);
+    for (int64_t k = 0; k < w.K; ++k) {
+      const int64_t at = r0 * w.rs + k * w.cs;
+      for (int64_t r = 0; r < n; ++r) {
+        xt[(size_t)(r * w.K + k)] = in[at + r * w.rs];
+        ct[(size_t)(r * w.K + k)] = in_adj[at + r * w.rs];
+      }
+    }
+    for (int64_t r = 0; r < n; ++r)
+      ir::reduce_row_pullback(w.op, xt.data() + r * w.K, w.K, out[r0 + r],
+                              out_adj[r0 + r], ct.data() + r * w.K);
+    for (int64_t k = 0; k < w.K; ++k) {
+      double* col = in_adj + r0 * w.rs + k * w.cs;
+      for (int64_t r = 0; r < n; ++r) col[r * w.rs] = ct[(size_t)(r * w.K + k)];
+    }
+  }
+}
+
 void reduce_rows_fwd(KernelCtx& ctx) {
-  assert(ctx.n_idata == 1);
-  const int64_t K = ctx.idata[0];
-  assert(K > 0 && ctx.in[0].len == ctx.out.len * K);
-  const auto op = (ir::ReduceOp)ctx.variant;
-  for (int64_t r = 0; r < ctx.out.len; ++r)
-    ctx.out.data[r] = ir::reduce_row_value(op, ctx.in[0].data + r * K, K);
+  const RowsOf w(ctx);
+  over_rows(ctx, [&](int64_t lo, int64_t hi) {
+    rows_fwd(w, ctx.in[0].data, ctx.out.data, lo, hi);
+  });
 }
 
 void reduce_rows_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  assert(ctx.n_idata == 1);
-  const int64_t K = ctx.idata[0];
-  const auto op = (ir::ReduceOp)ctx.variant;
-  for (int64_t r = 0; r < ctx.out.len; ++r)
-    ir::reduce_row_pullback(op, ctx.in[0].data + r * K, K, ctx.out.data[r],
-                            ctx.out_adj_vec.data[r],
-                            ctx.in_adj[0].data + r * K);
+  const RowsOf w(ctx);
+  over_rows(ctx, [&](int64_t lo, int64_t hi) {
+    rows_bwd(w, ctx.in[0].data, ctx.out.data, ctx.out_adj_vec.data,
+             ctx.in_adj[0].data, lo, hi);
+  });
 }
 
 // ---- plain sum over packed rows -------------------------------------------
@@ -280,8 +383,9 @@ void register_mixture_kernels() {
   register_kernel(OP_LOG_SUM_EXP_ROWS,
                   Kernel{lse_rows_fwd, lse_rows_bwd, lse_scratch});
   register_kernel(OP_SUM_ROWS, Kernel{sum_rows_fwd, sum_rows_bwd, nullptr});
-  register_kernel(OP_REDUCE_ROWS,
-                  Kernel{reduce_rows_fwd, reduce_rows_bwd, nullptr});
+  Kernel reduce_rows{reduce_rows_fwd, reduce_rows_bwd, nullptr};
+  reduce_rows.row_cost = reduce_rows_cost;
+  register_kernel(OP_REDUCE_ROWS, reduce_rows);
   register_kernel(
       OP_LSE2, with_cached_micro(Kernel{lse2_fwd, mix_bwd<2>, mix_scratch<2>},
                                  mix_micro<2>));

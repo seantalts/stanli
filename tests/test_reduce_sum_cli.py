@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert 'on one thread' in one.stderr, 'the later --threads-per-chain wins'
     assert one.stdout == parallel.stdout, 'threads_per_chain changed draws'
     assert len(parallel.stdout.strip().splitlines()) == 11, 'missing header/draws'
-    assert '1 retained reductions; up to 8 active sampling threads' in parallel.stderr
+    assert '1 retained reductions, 0 chunked row kernels; up to 8 active sampling threads' in parallel.stderr
     invalid = subprocess.run(command + ['--threads-per-chain', '0'],
                              capture_output=True, text=True, timeout=60)
     assert invalid.returncode == 2 and 'must be positive' in invalid.stderr

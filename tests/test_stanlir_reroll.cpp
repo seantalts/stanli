@@ -185,12 +185,11 @@ void test_run_becomes_vector_call() {
   const int n = 40;
   const std::vector<std::vector<double>> pts = {point(n, 0.5, 0.0),
                                                 point(n, 1.5, 1.0)};
-  for (FpMode mode : {FpMode::Default, FpMode::Strict}) {
-    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+  {
+    const std::string tag = "default ";
     const Prog before = poisson_run(n, false);
     Prog p = before;
-    expect_count(tag + "runs rerolled", pass_reroll_densities(p.m, p.fn, mode),
-                 1);
+    expect_count(tag + "runs rerolled", pass_reroll_densities(p.m, p.fn), 1);
     expect_count(tag + "kernel calls", count(p, OpKind::CallKernel), 1);
     expect_count(tag + "target adds", count(p, OpKind::TargetAdd), 1);
     // The outcomes, in lane order, are the vector call's idata.
@@ -218,15 +217,14 @@ void test_recurrence_and_short_runs_stay() {
     // Each term is one level deeper than the one before: CmdStan's order
     // stays, as pass_sum_density_runs keeps it.
     Prog p = poisson_run(n, true);
-    expect_count("recurrence not rerolled",
-                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+    expect_count("recurrence not rerolled", pass_reroll_densities(p.m, p.fn),
+                 0);
     expect_count("recurrence target adds", count(p, OpKind::TargetAdd), n);
   }
   {
     // kPlainSumMax terms or fewer are added one by one, in CmdStan's order.
     Prog p = poisson_run(32, false);
-    expect_count("short run not rerolled",
-                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+    expect_count("short run not rerolled", pass_reroll_densities(p.m, p.fn), 0);
     expect_count("short run target adds", count(p, OpKind::TargetAdd), 32);
   }
 }
@@ -247,8 +245,7 @@ void test_print_ends_run() {
           b.call_kernel(s, {b.extract(th, {i32(b, k)})}, {Type::scalar()})[0]);
     }
   });
-  expect_count("print ends the run",
-               pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+  expect_count("print ends the run", pass_reroll_densities(p.m, p.fn), 0);
   expect_count("print target adds", count(p, OpKind::TargetAdd), n);
 }
 
@@ -275,24 +272,25 @@ void test_vector_argument() {
       },
       data);
   const Prog before = p;
-  expect_count("vector argument rerolled",
-               pass_reroll_densities(p.m, p.fn, FpMode::Default), 1);
+  expect_count("vector argument rerolled", pass_reroll_densities(p.m, p.fn), 1);
   expect_count("vector argument target adds", count(p, OpKind::TargetAdd), 1);
   int64_t elements = 0;
   expect_count("vector argument calls",
                kernel_calls(p, OP_NORMAL_LPDF, &elements), 1);
   expect_count("vector argument elements", (int)elements, n * len);
   expect_count("vector argument row sums", kernel_calls(p, OP_SUM_ROWS), 1);
+  // y and the lanes' locations spread over the rows: Gathers at constant
+  // indices in range, which cannot throw.
+  int gathers = 0, throwing = 0;
+  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+    const ir::Op& op = p.m.ops[oi];
+    gathers += op.kind == OpKind::Gather;
+    throwing += op.kind == OpKind::Gather && (op.flags & kMayThrow);
+  }
+  expect_true("vector argument spreads", gathers > 0);
+  expect_count("vector argument spreads that may throw", throwing, 0);
   check_parity("vector argument", before, p,
                {point(n, 0.5, 0.0), point(n, 1.5, 1.0)}, 1e-13, 1e-13);
-  {
-    // Strict keeps the lanes.
-    Prog q = before;
-    expect_count("strict vector argument not rerolled",
-                 pass_reroll_densities(q.m, q.fn, FpMode::Strict), 0);
-    expect_count("strict vector argument target adds",
-                 count(q, OpKind::TargetAdd), n);
-  }
 }
 
 // normal_lpdf(x_k | mu * w_k, sigma_k) with data x and w, a shared location
@@ -331,24 +329,13 @@ void test_shared_parameter() {
   {
     const Prog before = shared_parameter_run(n);
     Prog p = before;
-    expect_count("default shared rerolled",
-                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 1);
+    expect_count("default shared rerolled", pass_reroll_densities(p.m, p.fn),
+                 1);
     // mu * w is one vector multiply.
     expect_count("default concats", count(p, OpKind::Concat), 0);
     expect_count("default target adds", count(p, OpKind::TargetAdd), 1);
     // mu's adjoint is a sum of n terms in another order.
     check_parity("default shared", before, p, pts, 1e-14, 1e-14);
-  }
-  {
-    // Strict: mu's adjoint must come from each lane in turn, so the
-    // products stay scalar and only the density call is one vector call.
-    const Prog before = shared_parameter_run(n);
-    Prog p = before;
-    expect_count("strict shared rerolled",
-                 pass_reroll_densities(p.m, p.fn, FpMode::Strict), 1);
-    expect_count("strict concats", count(p, OpKind::Concat), 1);
-    expect_count("strict target adds", count(p, OpKind::TargetAdd), 1);
-    check_parity("strict shared", before, p, pts, 1e-14);
   }
 }
 
@@ -372,12 +359,11 @@ Prog insert_chain(int n) {
 void test_insert_chain() {
   const int n = 40;
   const std::vector<std::vector<double>> pts = {point(n, 0.75, 0.0)};
-  for (FpMode mode : {FpMode::Default, FpMode::Strict}) {
-    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+  {
+    const std::string tag = "default ";
     const Prog before = insert_chain(n);
     Prog p = before;
-    expect_count(tag + "chain rewritten",
-                 pass_reroll_densities(p.m, p.fn, mode), 1);
+    expect_count(tag + "chain rewritten", pass_reroll_densities(p.m, p.fn), 1);
     expect_count(tag + "inserts", count(p, OpKind::Insert), 0);
     // Each element is computed as before, and the density is the same call.
     check_parity(tag + "insert chain", before, p, pts, 0.0);
@@ -387,8 +373,7 @@ void test_insert_chain() {
 void test_repeated_lanes_stay() {
   // Every lane reads theta[0] and has one of two outcomes: two distinct
   // terms. Default mode leaves them to pass_cse, which adds each once,
-  // times its count. Strict mode merges nothing, so the run becomes one
-  // vector call.
+  // times its count.
   const int n = 40;
   const auto run = [&] {
     return build([&](Builder& b) {
@@ -405,15 +390,8 @@ void test_repeated_lanes_stay() {
   {
     Prog p = run();
     expect_count("repeated lanes not rerolled",
-                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+                 pass_reroll_densities(p.m, p.fn), 0);
     expect_count("repeated lanes target adds", count(p, OpKind::TargetAdd), n);
-  }
-  {
-    Prog p = run();
-    expect_count("strict repeated lanes rerolled",
-                 pass_reroll_densities(p.m, p.fn, FpMode::Strict), 1);
-    expect_count("strict repeated lanes target adds",
-                 count(p, OpKind::TargetAdd), 1);
   }
 }
 
@@ -483,7 +461,7 @@ int count_kernel(const Prog& p, uint16_t opcode, uint8_t variant_bit = 0) {
   return n;
 }
 
-// Outside Strict, the reroller batches the lanes of each width, across the
+// The reroller batches the lanes of each width, across the
 // interleaving of items, into one call of the categorical's rows form over
 // grouped cumsum (and softmax) calls. pass_fuse_categorical_glm then splits
 // those rows by their thresholds into one categorical_logit_glm per item,
@@ -511,8 +489,7 @@ void test_partial_credit_items() {
       const Prog before =
           partial_credit(n, persons, logit, sh.widths, sh.print);
       Prog p = before;
-      expect_count(tag + "rerolled",
-                   pass_reroll_densities(p.m, p.fn, FpMode::Default),
+      expect_count(tag + "rerolled", pass_reroll_densities(p.m, p.fn),
                    sh.rows_calls);
       expect_count(tag + "rows calls",
                    count_kernel(p, OP_CATEGORICAL, kCategoricalRows),
@@ -535,13 +512,6 @@ void test_partial_credit_items() {
       // The GLM computes each row's logits as alpha + x * beta and
       // normalizes them once, which rounds differently.
       check_parity(tag + "partial credit", before, p, pts, 1e-13, 1e-12);
-      // Strict keeps each response's own chain.
-      Prog s = before;
-      expect_count(tag + "strict items kept",
-                   pass_reroll_densities(s.m, s.fn, FpMode::Strict), 0);
-      expect_count(tag + "strict target adds", count(s, OpKind::TargetAdd), n);
-      expect_count(tag + "strict not fused",
-                   pass_fuse_categorical_glm(s.m, s.fn), 0);
     }
 }
 
@@ -622,7 +592,7 @@ void test_compound_terms() {
     const Prog before = occupancy(n, 0, bare, -1);
     Prog p = before;
     expect_count(tag + "compound shapes rewritten",
-                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 2);
+                 pass_reroll_densities(p.m, p.fn), 2);
     expect_count(tag + "compound target adds", count(p, OpKind::TargetAdd), 2);
     // bernoulli(1 | omega) once per shape, bernoulli(0 | omega) once.
     expect_count(tag + "bernoulli calls", kernel_calls(p, OP_BERNOULLI_LPMF),
@@ -641,18 +611,11 @@ void test_compound_terms() {
     check_parity(tag + "compound", before, p, pts, 1e-13, 1e-13);
   }
   {
-    // Strict keeps CmdStan's order of the terms and of omega's adjoint.
-    Prog p = occupancy(n, 0, false, -1);
-    expect_count("strict compound kept",
-                 pass_reroll_densities(p.m, p.fn, FpMode::Strict), 0);
-    expect_count("strict compound target adds", count(p, OpKind::TargetAdd), n);
-  }
-  {
     // 40 lanes on each side of a print: no shape has more than
     // kPlainSumMax lanes between barriers.
     Prog p = occupancy(n, 0, false, n / 2);
     expect_count("print splits compound lanes",
-                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+                 pass_reroll_densities(p.m, p.fn), 0);
     expect_count("print compound target adds", count(p, OpKind::TargetAdd), n);
   }
 }
@@ -663,8 +626,8 @@ void test_compound_repeated_lanes() {
   const int n = 80;
   const Prog before = occupancy(n, 6, false, -1);
   Prog p = before;
-  expect_count("repeated compound rewritten",
-               pass_reroll_densities(p.m, p.fn, FpMode::Default), 2);
+  expect_count("repeated compound rewritten", pass_reroll_densities(p.m, p.fn),
+               2);
   int64_t len = 0;
   expect_count("repeated binomial calls",
                kernel_calls(p, OP_BINOMIAL_LOGIT_LPMF, &len), 1);
@@ -687,7 +650,7 @@ void test_compound_without_density_stays() {
                             b.constant(2.0)));
   });
   expect_count("arithmetic terms not rerolled",
-               pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+               pass_reroll_densities(p.m, p.fn), 0);
   expect_count("arithmetic target adds", count(p, OpKind::TargetAdd), n);
 }
 

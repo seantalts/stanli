@@ -40,9 +40,11 @@ inline bool accelerated_kernels_enabled(bool thread_control_available) {
 // same in every run.
 bool blas_may_thread(bool parallel_blas, int parallel_chains,
                      int performance_cores);
-// hw.perflevel0.physicalcpu on Apple, else std::thread's
-// hardware_concurrency, read once. The developer switch
-// STANLI_PERFORMANCE_CORES replaces it for tests.
+// Physical performance cores, read once: hw.perflevel0.physicalcpu on
+// Apple; on Linux the logical CPUs of cpu_core on a hybrid Intel CPU (else
+// all of them) over the threads per core; on Windows the cores of the
+// highest efficiency class; else std::thread's hardware_concurrency. The
+// developer switch STANLI_PERFORMANCE_CORES replaces it for tests.
 int performance_cores();
 
 // While it lives, the evaluation on this thread belongs to a program

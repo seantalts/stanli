@@ -66,7 +66,9 @@ int32_t stanli_jit_exec_install(const stanli_jit_code* code,
 
 /* Calls entry `entry_idx` (STANLI_JIT_ENTRY_*) with `frame`. Returns the
  * entry's STANLI_JIT_OK or STANLI_JIT_ERR_RUNTIME, or a negative
- * STANLI_JIT_EXEC_ERR_* code without running anything. */
+ * STANLI_JIT_EXEC_ERR_* code without running anything. The Jacobian entry
+ * takes a sink, so it runs only through stanli_jit_exec_entry
+ * (STANLI_JIT_EXEC_ERR_INVALID here). */
 int32_t stanli_jit_exec_run(const stanli_jit_exec* exec, uint32_t entry_idx,
                             stanli_jit_frame* frame);
 
@@ -74,6 +76,18 @@ int32_t stanli_jit_exec_run(const stanli_jit_exec* exec, uint32_t entry_idx,
  * STANLI_JIT_OK or STANLI_JIT_ERR_RUNTIME, as stanli_jit_exec_run does. */
 typedef int32_t (*stanli_jit_entry_fn)(stanli_jit_frame* frame,
                                        const void* base);
+
+/* The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN). It copies io->inputs
+ * into the forward's parameters, empties the tape, sets lp and lp_adj to 0
+ * and mode to 0, and runs the forward entry once. Then, for each element r
+ * of the forward's results in order, it zeroes the adjoint cells that the
+ * SLR1 buffer lists, sets the element's cell (if it has one) to 1, rewinds
+ * the tape cursors, runs the backward entry and writes row r where `io`
+ * says. Returns what the entries return; on 1 the rows from the failure on
+ * are not written. */
+typedef int32_t (*stanli_jit_jacobian_fn)(stanli_jit_frame* frame,
+                                          const void* base,
+                                          const stanli_jit_jacobian_io* io);
 
 /* For a caller that runs one entry many times (a solver callback): the
  * address of entry `entry_idx` in *fn and the base that it takes in *base.
@@ -86,6 +100,11 @@ int32_t stanli_jit_exec_entry(const stanli_jit_exec* exec, uint32_t entry_idx,
 /* 1 when `exec` was installed in this process and fork epoch, else 0: the
  * check that stanli_jit_exec_run makes before every call. */
 int32_t stanli_jit_exec_current(const stanli_jit_exec* exec);
+
+/* A value that differs between this process and any process forked from
+ * it: the fork epoch, with the pid where fork tracking is unavailable.
+ * Never 0. */
+uint64_t stanli_jit_process_token(void);
 
 /* Unmaps the code. NULL is allowed. */
 void stanli_jit_exec_free(stanli_jit_exec* exec);

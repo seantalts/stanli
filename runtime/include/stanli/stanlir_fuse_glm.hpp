@@ -63,7 +63,43 @@ enum FusedGlmRole : int {
 enum FusedGlmFlag : int {
   // alpha = base + (t1 + t2) rather than (base + t1) + t2.
   kFusedGlmGroupedTerms = 1 << 0,
+  // J1 (J2) never decreases, as when the rows are sorted by group: the
+  // kernel then sums a gather's adjoint per group in its forward, finding
+  // each group's rows by binary search, which needs the order.
+  kFusedGlmSortedJ1 = 1 << 1,
+  kFusedGlmSortedJ2 = 1 << 2,
+  // The base, Z1 or Z2 is data (an Arg or a Const): it never gets an
+  // adjoint, so the forward need not keep d for it.
+  kFusedGlmBaseData = 1 << 3,
+  kFusedGlmZ1Data = 1 << 4,
+  kFusedGlmZ2Data = 1 << 5,
+  // Every integer outcome is one that the family accepts (0 or 1 for
+  // bernoulli, >= 0 for the counts): the outcomes are data, so the kernel
+  // need not check them again on every call.
+  kFusedGlmOutcomesValid = 1 << 6,
+  // The call has rows enough for row_plan to cut it (row_kernel.hpp),
+  // decided at preparation from its shapes. Without it the kernel runs in
+  // one piece and never asks row_plan.
+  kFusedGlmRowPlan = 1 << 7,
+  kFusedGlmFlagsAll = (1 << 8) - 1,
 };
+
+// kFusedGlmOutcomesValid when the integer outcomes y[0, n) of `family` are
+// all in its support, else 0. Normal has real outcomes: 0.
+inline int fused_glm_outcome_flag(GlmFamily family, const int* y, int64_t n) {
+  if (family == GlmFamily::NormalId || y == nullptr) return 0;
+  for (int64_t i = 0; i < n; ++i)
+    if (y[i] < 0 || (family == GlmFamily::BernoulliLogit && y[i] > 1)) return 0;
+  return kFusedGlmOutcomesValid;
+}
+
+// kFusedGlmSortedJ1 or kFusedGlmSortedJ2 (`bit`) when J[0, n) never
+// decreases, else 0.
+inline int fused_glm_sorted_flag(const int* J, int64_t n, int bit) {
+  for (int64_t i = 1; i < n; ++i)
+    if (J[i] < J[i - 1]) return 0;
+  return bit;
+}
 
 inline constexpr int64_t kFusedGlmHeader = 5;
 inline constexpr int64_t kFusedGlmTrailer =
@@ -132,9 +168,9 @@ struct FuseGlmOptions {
   FusedGlmForm form = FusedGlmForm::Kernel;
 };
 
-// The options the environment selects: STANLI_DISABLE_FUSED_GLM=1 (a
-// developer switch) and STANLI_STRICT=1 (read in every build) turn the pass
-// off; STANLI_FUSED_GLM_DIAG=1 (a developer switch) prints each site.
+// The options the environment selects: STANLI_DISABLE_FUSED_GLM=1 turns
+// this pass and pass_fuse_categorical_glm off; STANLI_FUSED_GLM_DIAG=1
+// prints each site. Both are developer switches.
 FuseGlmOptions fuse_glm_options_from_env();
 
 // ---- the StanLIR form ------------------------------------------------------
@@ -209,7 +245,7 @@ FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec);
 // whose alpha matches neither form fuses with no gathers, with
 // alpha as its base. The kernel form adds the terms in the fused kernel's
 // order and the loop form in build_fused_glm_module's, so neither gives the
-// GLM op's bits: neither form is for the strict tier. The loop form applies
+// GLM op's bits. The loop form applies
 // without propto, when the GLM's value goes only to a TargetAdd with no
 // effect between them, X is a matrix and Stan Math accepts the integer
 // outcomes. Like build_fused_glm_module it does not repeat Stan Math's
@@ -240,7 +276,7 @@ int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
 // its TargetAdd, and Q, V and the factors finite where they are data, so
 // that the categorical call would raise no error of its own that the GLM
 // does not. The GLM normalizes each row in its own order, so the value
-// moves by rounding: callers run it outside Strict only. Returns the
+// moves by rounding. Returns the
 // number of rows calls rewritten.
 int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx);
 

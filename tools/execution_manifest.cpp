@@ -19,6 +19,7 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -94,6 +95,24 @@ void print_region(std::ostringstream& o, const stanli::ir::Module& m,
   }
 }
 
+// With --messages, each message of the log density program as a line:
+// "message K error=E integer=0,1,... chunks=<JSON strings>" for a template,
+// "message K text=<JSON string>" for plain text.
+bool g_messages = false;
+
+std::string json_string(const std::string& s) {
+  std::string o = "\"";
+  for (char c : s) {
+    if (c == '"' || c == '\\')
+      o += '\\', o += c;
+    else if (c == '\n')
+      o += "\\n";
+    else
+      o += c;
+  }
+  return o + "\"";
+}
+
 std::string program_text(const char* name, const stanli::ModelProgram& mp) {
   using namespace stanli::ir;
   std::ostringstream o;
@@ -149,6 +168,25 @@ std::string program_text(const char* name, const stanli::ModelProgram& mp) {
   }
   o << "\ndata_pool " << m.data_pool.size() << " " << std::hex << h << std::dec
     << "\n";
+  for (size_t k = 0; g_messages && k < m.messages.size(); ++k) {
+    o << "message " << k;
+    if (k < m.message_specs.size() && !m.message_specs[k].chunks.empty()) {
+      const stanli::MessageSpec& spec = m.message_specs[k];
+      o << " error=" << (int)spec.error << " integer=";
+      for (size_t j = 0; j < spec.shapes.size(); ++j) {
+        const stanli::MessageShape& sh = spec.shapes[j];
+        if (!sh.dims.empty() || !spec.items.empty())
+          throw std::runtime_error("--messages: only scalar operands");
+        o << (j ? "," : "") << (int)sh.integer;
+      }
+      o << " chunks=[";
+      for (size_t j = 0; j < spec.chunks.size(); ++j)
+        o << (j ? "," : "") << json_string(spec.chunks[j]);
+      o << "]\n";
+    } else {
+      o << " text=" << json_string(m.messages[k]) << "\n";
+    }
+  }
   return o.str();
 }
 
@@ -173,7 +211,37 @@ int print_programs(const char* mir, const stanli::DataMap& data) {
 
 }  // namespace
 
+// The standard-library densities, for tools/stdlib_emit/gen_stdlib.py: a
+// line per STANLI_STDLIB_DENSITY_LIST entry, its row of
+// STANLI_STDLIB_DENSITY_ARGS, and a line per row that the list lacks.
+int print_stdlib_table() {
+  static const char* const kChecks[] = {"First", "AfterEmpty", "AfterBoth"};
+  std::vector<std::string> listed;
+#define STANLI_PRINT_STDLIB(code, fn, n, tier)                              \
+  {                                                                         \
+    const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);          \
+    listed.push_back(#fn);                                                  \
+    if (r)                                                                  \
+      std::printf("family %s opcode=%s arity=%d checks=%s args=%s\n", #fn,  \
+                  #code, n, kChecks[(int)r->checks], r->names);             \
+    else                                                                    \
+      std::printf("family %s opcode=%s arity=%d no-args-row\n", #fn, #code, \
+                  n);                                                       \
+  }
+  STANLI_STDLIB_DENSITY_LIST(STANLI_PRINT_STDLIB)
+#undef STANLI_PRINT_STDLIB
+  for (const stanli::StdlibDensityArgs& r : stanli::kStdlibDensityArgs)
+    if (std::find(listed.begin(), listed.end(), r.fn) == listed.end())
+      std::printf("unlisted %s\n", r.fn);
+  for (const stanli::StdlibCheckBoundFormat& r :
+       stanli::kStdlibCheckBoundFormats)
+    std::printf("bound %s check=%d format=ToString\n", r.fn, r.check);
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--stdlib-table")
+    return print_stdlib_table();
   if (argc < 3) {
     std::fprintf(stderr,
                  "usage: execution_manifest model.mir data.json "
@@ -183,6 +251,11 @@ int main(int argc, char** argv) {
   stanli::DataMap data = stanli::DataMap::from_json(slurp(argv[2]));
   if (argc == 4 && std::string(argv[3]) == "--program")
     return print_programs(slurp(argv[1]).c_str(), data);
+  if (argc == 5 && std::string(argv[3]) == "--program" &&
+      std::string(argv[4]) == "--messages") {
+    g_messages = true;
+    return print_programs(slurp(argv[1]).c_str(), data);
+  }
   stanli::ExecutionTrace trace;
   stanli::CompileOptions options;
   for (int i = 3; i < argc; ++i) {

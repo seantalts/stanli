@@ -10,26 +10,30 @@
 use std::ffi::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+mod header;
 mod lower;
 mod memory;
+mod perf_map;
 mod slr1;
 #[cfg(test)]
 mod tests;
 
 // ---- stanli_jit.h ----------------------------------------------------------
 
-pub const OK: i32 = 0;
-pub const ERR_RUNTIME: i32 = 1;
-pub const ERR_BAD_ABI: i32 = 2;
-pub const ERR_BAD_IR: i32 = 3;
-pub const ERR_TOO_LARGE: i32 = 4;
-pub const ERR_RELOC: i32 = 5;
-pub const ERR_UNSUPPORTED: i32 = 6;
-pub const ERR_INTERNAL: i32 = 7;
+use header::define;
 
-pub const FLAG_FAST_MODE: u32 = 1 << 0;
-pub const FLAG_VECTORIZE: u32 = 1 << 1;
-pub const FLAG_VERIFY_IR: u32 = 1 << 2;
+pub const OK: i32 = define("STANLI_JIT_OK") as i32;
+pub const ERR_RUNTIME: i32 = define("STANLI_JIT_ERR_RUNTIME") as i32;
+pub const ERR_BAD_ABI: i32 = define("STANLI_JIT_ERR_BAD_ABI") as i32;
+pub const ERR_BAD_IR: i32 = define("STANLI_JIT_ERR_BAD_IR") as i32;
+pub const ERR_TOO_LARGE: i32 = define("STANLI_JIT_ERR_TOO_LARGE") as i32;
+pub const ERR_RELOC: i32 = define("STANLI_JIT_ERR_RELOC") as i32;
+pub const ERR_UNSUPPORTED: i32 = define("STANLI_JIT_ERR_UNSUPPORTED") as i32;
+pub const ERR_INTERNAL: i32 = define("STANLI_JIT_ERR_INTERNAL") as i32;
+
+pub const FLAG_FAST_MODE: u32 = define("STANLI_JIT_FLAG_FAST_MODE") as u32;
+pub const FLAG_VECTORIZE: u32 = define("STANLI_JIT_FLAG_VECTORIZE") as u32;
+pub const FLAG_VERIFY_IR: u32 = define("STANLI_JIT_FLAG_VERIFY_IR") as u32;
 
 // stanli_jit_fn_id.
 pub mod fns {
@@ -158,9 +162,9 @@ fn empty_code() -> Code {
 #[no_mangle]
 pub extern "C" fn stanli_jit_version() -> *const c_char {
     #[cfg(target_arch = "aarch64")]
-    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 2, ABI 2, cranelift 0.138.1, aarch64)";
+    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 4, ABI 5, cranelift 0.138.1, aarch64)";
     #[cfg(target_arch = "x86_64")]
-    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 2, ABI 2, cranelift 0.138.1, x86_64)";
+    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 4, ABI 5, cranelift 0.138.1, x86_64)";
     guard_or(c"".as_ptr(), || S.as_ptr())
 }
 
@@ -236,6 +240,9 @@ pub unsafe extern "C" fn stanli_jit_compile(
         };
         let len = compiled.code.len();
         let ptr = Box::into_raw(compiled.code.into_boxed_slice()) as *mut u8;
+        if perf_map::enabled() {
+            perf_map::remember(ptr, compiled.symbols);
+        }
         unsafe {
             out.write(Code {
                 code: ptr,
@@ -270,6 +277,7 @@ pub unsafe extern "C" fn stanli_jit_code_free(code: *mut Code) {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         let c = &mut *code;
         if !c.code.is_null() {
+            perf_map::forget(c.code);
             drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 c.code, c.code_len,
             )));
@@ -333,6 +341,7 @@ pub unsafe extern "C" fn stanli_jit_exec_install(
         let bytes = unsafe { std::slice::from_raw_parts(c.code, c.code_len) };
         match memory::ExecMem::install(bytes) {
             Ok(mem) => {
+                perf_map::installed(c.code, mem.ptr());
                 let e = Box::new(Exec { mem, entry_offset });
                 unsafe { *out = Box::into_raw(e) };
                 OK
@@ -379,6 +388,10 @@ pub unsafe extern "C" fn stanli_jit_exec_run(
         };
         if off == NO_ENTRY {
             return EXEC_ERR_NO_ENTRY;
+        }
+        // The Jacobian entry takes its io as well (stanli_jit_exec_entry).
+        if entry_idx as usize == slr1::ENTRY_JACOBIAN {
+            return EXEC_ERR_INVALID;
         }
         // The generated code cannot panic, and the callouts that it makes
         // are noexcept C functions. Its second argument is the code's base
@@ -438,6 +451,13 @@ pub unsafe extern "C" fn stanli_jit_exec_current(exec: *const Exec) -> i32 {
     }
     let e = unsafe { &*exec };
     i32::from(e.mem.origin().is_current())
+}
+
+/// A value that differs between this process and any process forked from
+/// it (`memory::process_token`).
+#[no_mangle]
+pub extern "C" fn stanli_jit_process_token() -> u64 {
+    memory::process_token()
 }
 
 /// Frees an exec.

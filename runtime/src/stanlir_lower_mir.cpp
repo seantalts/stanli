@@ -1123,8 +1123,6 @@ class Lowerer {
 
   Module& m_;
   Builder b_;
-  // The strict tier (strict_math()), read once per lowering.
-  const bool strict_ = strict_math();
   const FunMap* funs_;
   std::vector<LiveIn> ins_;
   // An expression island's value, for its view.
@@ -3063,10 +3061,9 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     bool identity = whole;
     for (int64_t j = 0; identity && j < len; ++j)
       if (from[(size_t)j] != len + j) identity = false;
-    // Distinct offsets that write at most half of x: one multi-index Insert
-    // writes the cells, and coalesce_versions lets it update x in place, so
-    // the cost follows the slice, not the container. A larger slice keeps
-    // the gather, which copies x once.
+    // Distinct offsets: one multi-index Insert writes the cells, and
+    // coalesce_versions lets it update x in place, so the cost follows the
+    // slice, not the container.
     bool distinct = true;
     {
       std::vector<int64_t> at = sel.offsets;
@@ -3079,7 +3076,7 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     } else if (whole) {
       for (int32_t& f : from) f -= (int32_t)len;
       y = b_.gather(r, b_.constant_ivec(from));
-    } else if (distinct && 2 * cells <= len) {
+    } else if (distinct) {
       std::vector<int32_t> at;
       at.reserve((size_t)cells);
       for (int64_t k = 0; k < cells; ++k)
@@ -3880,6 +3877,24 @@ std::vector<long> Lowerer::ints_of(const mir::Expr& e) {
 
 Val Lowerer::indexed(const mir::Expr& e) {
   if (e.args.empty()) refuse("malformed index expression");
+  // x[i][j] where x[i] takes array axes with single indices reads what
+  // x[i, j] reads, checking the same indices in the same order with the
+  // same messages (each label depends only on the axis it checks): one
+  // element, not a copy of the row x[i] whose backward scatters its unread
+  // cells' zero adjoints back into x.
+  const mir::Expr& inner = e.args[0];
+  if (inner.kind == mir::Expr::Indexed && !inner.args.empty() &&
+      inner.args.size() - 1 <= (size_t)inner.args[0].unsized.depth &&
+      std::all_of(inner.args.begin() + 1, inner.args.end(),
+                  [](const mir::Expr& ix) {
+                    return ix.kind == mir::Expr::IndexSingle;
+                  })) {
+    mir::Expr merged = inner;
+    merged.args.insert(merged.args.end(), e.args.begin() + 1, e.args.end());
+    merged.unsized = e.unsized;
+    merged.data_only = e.data_only;
+    return indexed(merged);
+  }
   const mir::Expr& base_e = e.args[0];
   // The host evaluates the read only once the region has resolved its
   // indices: an index that reads a local the region assigns (a loop
@@ -5435,12 +5450,12 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
                                            : x / y;
     return known_scalar(z, false);
   }
-  // x + 0.0, 0.0 + x and x - 0.0 are x. The default tier does not keep the
-  // sign of a zero, so -0.0 + 0.0 may give -0.0; the strict tier does.
+  // x + 0.0, 0.0 + x and x - 0.0 are x. This does not keep the sign of a
+  // zero: -0.0 + 0.0 may give -0.0.
   const auto zero = [](const Val& v) {
     return v.known && v.scalar() && v.kv[0] == 0.0;
   };
-  if ((op == BinaryOp::Add || op == BinaryOp::Sub) && !strict_) {
+  if (op == BinaryOp::Add || op == BinaryOp::Sub) {
     if (zero(b)) return to_real(a);
     if (op == BinaryOp::Add && zero(a)) return to_real(b);
   }
@@ -5917,28 +5932,6 @@ Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
     if (plan.empty_result) return known_scalar(0.0, false);
     if (plan.data_term) args.push_back(known_scalar(*plan.data_term, false));
     std::vector<int32_t> idata(plan.idata.begin(), plan.idata.end());
-    // Stan Math sums bernoulli_logit's terms in one running sum (Eigen's
-    // select has no packets), where the summed kernel adds them pairwise.
-    // The strict tier keeps CmdStan's order: the kernel's elementwise form
-    // gives the same terms, and OP_SEGMENT_SUM over one segment adds them
-    // in order (sum and Reduce compensate a sum of more than kPlainSumMax
-    // terms).
-    const int64_t n = (int64_t)idata.size();
-    if (strict_ && spec->opcode == OP_BERNOULLI_LOGIT_LPMF && n > 1 &&
-        args.size() == 1 && (args[0].scalar() || args[0].len == n) &&
-        !DensityMode::of(plan.variant).elementwise) {
-      Val terms;
-      terms.kind = ViewKind::Vector;
-      terms.leaf = ViewKind::Vector;
-      terms.len = n;
-      terms.rows = n;
-      terms.cols = 1;
-      terms = kernel(spec->opcode, args, terms,
-                     (uint8_t)(plan.variant | DensityMode::kElementwiseBit),
-                     plan.activity_mask, std::move(idata), e->name);
-      return kernel(OP_SEGMENT_SUM, {terms}, known_scalar(0.0, false), 0, 0x1,
-                    {0, (int32_t)n}, e->name);
-    }
     return kernel(spec->opcode, args, Val{}, plan.variant, plan.activity_mask,
                   std::move(idata), e->name);
   } catch (const DensitySizeError& error) {
@@ -8004,7 +7997,8 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     opt.contract_fma = fma;
     p->ad = build_reverse_ad(*m, fn, opt);
   } else {
-    if (fma && !strict_math()) contract_fma(*m);
+    note_strict_env_ignored();
+    if (fma) contract_fma(*m);
     // A forward-only function lets dead container versions share storage
     // too, as build_reverse_ad does for the Fwd/Bwd pair.
     coalesce_versions(*m, fn);
@@ -8333,8 +8327,18 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
   try {
     L.begin(FunctionRole::Callback);
     int64_t n_th = 0, n_xr = 0;
+    // Data with known, finite values binds as constants, so that what the
+    // callback computes from data alone folds when it is lowered. A
+    // non-finite datum keeps travelling in x_r, where the solver checks it
+    // as Stan Math does.
+    const auto constant_data = [](const CallbackArg& a) {
+      if (a.is_param || a.reals.empty()) return false;
+      for (double x : a.reals)
+        if (!std::isfinite(x)) return false;
+      return true;
+    };
     for (const CallbackArg& a : args) {
-      if (a.is_int && !a.is_param) continue;
+      if ((a.is_int && !a.is_param) || constant_data(a)) continue;
       (a.is_param ? n_th : n_xr) += a.len;
     }
     Builder& b = L.builder();
@@ -8388,6 +8392,15 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
             refuse("an integer formal with several values");
           vals.push_back(known_scalar(a.ints[0], true));
         }
+        vars.push_back(false);
+        continue;
+      }
+      if (constant_data(a)) {
+        Val v = callback_view(view, a.len, &a);
+        if (v.scalar()) v = known_scalar(a.reals[0], false);
+        v.known = true;
+        v.kv = a.reals;
+        vals.push_back(v);
         vars.push_back(false);
         continue;
       }
@@ -8480,7 +8493,7 @@ LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
   return unrolled.ok ? unrolled : r;
 }
 
-// stanlir_passes.cpp: outside Strict, a long Gather of an active real
+// stanlir_passes.cpp: a long Gather of an active real
 // container at constant in-range indices becomes a call of OP_GATHER.
 int pass_gather_kernels(Module& m, uint32_t fn_idx);
 
@@ -8495,13 +8508,8 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   };
   stage("lower");
   PassOptions opt;
-  // Only --fast-math reassociates or contracts. The default mode keeps
-  // CmdStan's order of evaluation, as the strict tier does, except that it
-  // merges copies of a target term (FpMode::Default, pass_cse), and the
-  // strict tier (STANLI_STRICT=1) does not.
-  opt.fp_mode = passes.strict      ? FpMode::Strict
-                : passes.fast_math ? FpMode::Fast
-                                   : FpMode::Default;
+  // The floating-point modes are described in stanlir_passes.hpp.
+  opt.fp_mode = passes.fast_math ? FpMode::Fast : FpMode::Default;
   if (!forward_only && opt.fp_mode == FpMode::Fast) {
     pass_unroll_density_loops(m, fn, opt);
     stage("unroll_density_loops");
@@ -8518,7 +8526,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   // keeps the scalar calls for pass_collapse, which evaluates each distinct
   // row once.
   if (!forward_only && opt.fp_mode != FpMode::Fast) {
-    pass_reroll_densities(m, fn, opt.fp_mode);
+    pass_reroll_densities(m, fn);
     stage("reroll_densities");
   }
   run_stanlir_passes(m, fn, opt);
@@ -8538,7 +8546,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   // Collapse goes first: it evaluates a density once per distinct row and
   // only takes a term when that pays, and it does not read the fused GLM
   // kernel. The GLM fusion then takes the terms that collapse left.
-  if (passes.fast_math && !passes.strict) {
+  if (passes.fast_math) {
     pass_collapse(m, fn);
     stage("collapse");
   }
@@ -8551,25 +8559,21 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   }
   // The rows that pass_reroll_densities and the loop vectorizer batch from
   // the trips of a rating scale or partial credit model.
-  if (!passes.strict) {
+  const FuseGlmOptions glm = fuse_glm_options_from_env();
+  if (glm.enabled) {
     pass_fuse_categorical_glm(m, fn);
     stage("fuse_categorical_glm");
-  }
-  const FuseGlmOptions glm = fuse_glm_options_from_env();
-  if (glm.enabled && !passes.strict) {
     pass_fuse_glm_gather(m, fn, glm);
     stage("fuse_glm_gather");
   }
-  if (passes.fast_math && !passes.strict) {
+  if (passes.fast_math) {
     pass_fuse_fma(m, fn, true);
     stage("fuse_fma");
   }
   pass_fuse_run_dots(m, fn, true);
   stage("fuse_run_dots");
-  if (!passes.strict) {
-    pass_gather_kernels(m, fn);
-    stage("gather_kernels");
-  }
+  pass_gather_kernels(m, fn);
+  stage("gather_kernels");
 }
 
 LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
@@ -8628,7 +8632,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
       L.builder().set_results({L.materialize(*out)});
       mark_unread_ops(*m, L.fn_, false);
       run_model_passes(*m, L.fn_, chunk_passes, false);
-      auto p = finish_program(m, L.fn_, true, false, !passes.strict);
+      auto p = finish_program(m, L.fn_, true, false);
       p->kind = ProgramKind::Function;
       p->ins = std::move(ins);
       p->outs = {LiveOut{"value", 1, false}};
@@ -8754,9 +8758,7 @@ LowerResult lower_model_once(
     // which Stan evaluates; a pass may later leave its own ops unread.
     mark_unread_ops(*m, L.fn_, wa);
     run_model_passes(*m, L.fn_, passes, wa);
-    // The default tier contracts multiply-adds into FMA; the strict tier
-    // (STANLI_STRICT=1) keeps CmdStan's order of evaluation.
-    auto p = finish_program(m, L.fn_, !wa, false, !passes.strict);
+    auto p = finish_program(m, L.fn_, !wa, false);
     if (wa) p->wa_fn = L.fn_;
     p->kind = ProgramKind::Island;
     p->ins = L.ins_;

@@ -7,11 +7,13 @@
 
 #include <stanli/density_layout.hpp>
 #include <stanli/kernel_types.hpp>
+#include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -352,6 +354,289 @@ void test_multi_sweep_callback() {
 }
 
 // ---------------------------------------------------------------------------
+// touched_adjoint_ranges: a sweep that starts from zero in the ranges and
+// from a poison everywhere else gives the bits of a sweep from an all-zero
+// array, and leaves the poison where it was.
+
+// The forward's parameters and results, whose cells a caller seeds or reads.
+std::vector<ValueId> io_values(const Model& M) {
+  const Function& fwd = M.m.functions[M.ad.fwd_fn];
+  std::vector<ValueId> v = fwd.params;
+  v.insert(v.end(), fwd.results.begin(), fwd.results.end());
+  return v;
+}
+
+int64_t cell_offset(const Model& M, ValueId v) {
+  const Function& bwd = M.m.functions[M.ad.bwd_fn];
+  const uint32_t c =
+      v.v < bwd.val_to_adj_cell.size() ? bwd.val_to_adj_cell[v.v] : kNone;
+  return c == kNone ? -1 : bwd.adj_cell_offset[c];
+}
+
+// One sweep of `r`'s backward after its forward, seeded with `seeds` on the
+// results and `lp_adj`, starting from zero in `zero` and from the poison
+// elsewhere (`zero` null: everywhere zero). Returns the parameter adjoints
+// and leaves the adjoint array in `adj`.
+std::vector<double> sweep_from(const Model& M, InterpRunner& r,
+                               const std::vector<double>& seeds, double lp_adj,
+                               const std::vector<AdjRange>* zero,
+                               std::vector<double>* adj) {
+  IrFrame& f = r.frame();
+  const double poison = std::numeric_limits<double>::signaling_NaN();
+  for (int64_t k = 0; k < f.n_adj; ++k) f.adj[k] = zero ? poison : 0.0;
+  if (zero)
+    for (const AdjRange& z : *zero)
+      for (int64_t k = z.begin; k < z.end; ++k) f.adj[k] = 0.0;
+  const Function& fwd = M.m.functions[M.ad.fwd_fn];
+  size_t s = 0;
+  for (ValueId v : fwd.results) {
+    const int64_t off = cell_offset(M, v);
+    for (int64_t k = 0; k < M.m.type(v).size(); ++k, ++s)
+      if (off >= 0) f.adj[off + k] += seeds[s];
+  }
+  f.tape.rewind_cursors();
+  f.lp_adj = lp_adj;
+  f.mode = 0;
+  if (interpret(M.m, M.ad.bwd_fn, f) != 0) std::rethrow_exception(f.exception);
+  std::vector<double> g;
+  for (ValueId v : fwd.params) {
+    const int64_t off = cell_offset(M, v);
+    for (int64_t k = 0; k < M.m.type(v).size(); ++k)
+      g.push_back(off >= 0 ? f.adj[off + k] : 0.0);
+  }
+  adj->assign(f.adj, f.adj + f.n_adj);
+  return g;
+}
+
+void check_touched(const std::string& what, const Model& M,
+                   const std::vector<double>& x,
+                   const std::vector<std::vector<double>>& seeds,
+                   double lp_adj) {
+  const std::vector<AdjRange> z =
+      touched_adjoint_ranges(M.m, M.ad.bwd_fn, io_values(M));
+  const int64_t n_adj = M.m.functions[M.ad.bwd_fn].n_adj;
+  bool ordered = true;
+  for (size_t k = 0; k < z.size(); ++k) {
+    ordered &= z[k].begin >= 0 && z[k].begin < z[k].end && z[k].end <= n_adj;
+    if (k > 0) ordered &= z[k].begin > z[k - 1].end;
+  }
+  expect_true(what + " ranges sorted, disjoint and inside the array", ordered);
+  expect_true(what + " ranges not empty", !z.empty());
+  auto r = runner(M);
+  for (size_t s = 0; s < seeds.size(); ++s) {
+    std::vector<double> adj0, adj1;
+    // A single-sweep pair pops its tape, so each sweep gets a forward.
+    r->forward(x.data());
+    const std::vector<double> want =
+        sweep_from(M, *r, seeds[s], lp_adj, nullptr, &adj0);
+    r->forward(x.data());
+    const std::vector<double> got =
+        sweep_from(M, *r, seeds[s], lp_adj, &z, &adj1);
+    const std::string tag = what + " seed " + std::to_string(s);
+    bool same = want.size() == got.size();
+    for (size_t k = 0; same && k < want.size(); ++k)
+      same = same_bits(want[k], got[k]);
+    expect_true(tag + " gradient bits", same);
+    // Every cell outside the ranges keeps its poison.
+    bool kept = true;
+    size_t at = 0;
+    for (int64_t k = 0; k < n_adj; ++k) {
+      while (at < z.size() && z[at].end <= k) ++at;
+      const bool inside = at < z.size() && z[at].begin <= k;
+      if (!inside)
+        kept &= same_bits(adj1[(size_t)k],
+                          std::numeric_limits<double>::signaling_NaN());
+    }
+    expect_true(tag + " cells outside untouched", kept);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Adjoints as values: a scalar temporary has no adjoint cell.
+
+// The first For op directly in `region`, or kNone.
+uint32_t first_for(const Module& m, uint32_t region) {
+  for (uint32_t oi : m.regions[region].ops)
+    if (m.ops[oi].kind == OpKind::For) return oi;
+  return kNone;
+}
+
+// Doubles pushed on the f64 tape per run of `region` (not nested ones).
+int64_t pushed_doubles(const Module& m, uint32_t region) {
+  int64_t n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == OpKind::TapePushF64)
+      for (int k = 0; k < op.n_in; ++k) n += m.type(m.in(op, k)).size();
+  }
+  return n;
+}
+
+// Adjoint-cell ops (AdjAccum, AdjZero, AdjRead) directly in `region`.
+int adjoint_ops(const Module& m, uint32_t region) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const OpKind k = m.ops[oi].kind;
+    n += k == OpKind::AdjAccum || k == OpKind::AdjZero || k == OpKind::AdjRead;
+  }
+  return n;
+}
+
+// The gradient on the interpreter and, where this process can compile, on
+// native code: both must give the same bits.
+std::vector<double> gradient_both(const std::string& what, const Model& M,
+                                  const std::vector<double>& x) {
+  auto r = runner(M);
+  const std::vector<double> g = gradient(*r, x);
+  if (jit_available()) {
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = M.ad.fwd_fn;
+    e.bwd = M.ad.bwd_fn;
+    const auto code = JitRunner::compile(M.m, e, policy, what);
+    expect_true(what + " compiles", code->compiled());
+    auto n = runner(M);
+    n->set_jit(code);
+    const std::vector<double> gn = gradient(*n, x);
+    bool same = gn.size() == g.size();
+    for (size_t k = 0; same && k < g.size(); ++k) same = same_bits(g[k], gn[k]);
+    expect_true(what + " native gradient matches the interpreter", same);
+  }
+  return g;
+}
+
+void test_adjoints_as_values() {
+  // t = log(exp(x0) + x1 * x2) * x0 - x1: every temporary is a scalar that
+  // one straight-line region defines and uses up.
+  auto M = make([&](Builder& b) {
+    const ValueId x = b.param(Type::vec(3));
+    const ValueId x0 = b.extract(x, {b.constant_i32(0)});
+    const ValueId x1 = b.extract(x, {b.constant_i32(1)});
+    const ValueId x2 = b.extract(x, {b.constant_i32(2)});
+    const ValueId s = b.binary(BinaryOp::Add, b.unary(UnaryOp::Exp, x0),
+                               b.binary(BinaryOp::Mul, x1, x2));
+    const ValueId l = b.unary(UnaryOp::Log, s);
+    b.target_add(b.binary(BinaryOp::Sub, b.binary(BinaryOp::Mul, l, x0), x1));
+  });
+  const Function& bwd = M->m.functions[M->ad.bwd_fn];
+  // Cells for x and for the value that the target reads, nothing else.
+  expect_true("straight line: cells for x and the target only", bwd.n_adj == 4);
+  expect_true("straight line: no AdjZero",
+              count_kind(M->m, bwd.body, OpKind::AdjZero) == 0);
+  expect_true("straight line: one AdjRead",
+              count_kind(M->m, bwd.body, OpKind::AdjRead) == 1);
+  const std::vector<double> x = {0.3, 1.7, -0.25};
+  const std::vector<double> g = gradient_both("straight line", *M, x);
+  const long double e = expl(x[0]), s = e + (long double)x[1] * x[2];
+  const long double l = logl(s);
+  expect_ulp("straight line d/dx0", g[0], (double)(e / s * x[0] + l), 4);
+  expect_ulp("straight line d/dx1", g[1], (double)(x[0] * x[2] / s - 1), 4);
+  expect_ulp("straight line d/dx2", g[2], (double)(x[0] * x[1] / s), 4);
+}
+
+void test_loop_adjoints() {
+  // lp = sum_i log(exp(a x_i) + exp(b x_i)) over data x.
+  const std::vector<double> xs = {0.5, -1.25, 2.0, 0.75, -0.3};
+  auto M = make([&](Builder& b) {
+    b.module().data_pool = xs;
+    const ValueId a = b.param(Type::scalar());
+    const ValueId bb = b.param(Type::scalar());
+    const ValueId xd = b.data(Type::vec((int32_t)xs.size()), 0);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32((int32_t)xs.size() - 1),
+        {b.constant(0.0)}, [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId xi = b.extract(xd, {i});
+          const ValueId s =
+              b.binary(BinaryOp::Add,
+                       b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, a, xi)),
+                       b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, bb, xi)));
+          return std::vector<ValueId>{
+              b.binary(BinaryOp::Add, c[0], b.unary(UnaryOp::Log, s))};
+        });
+    b.target_add(out[0]);
+  });
+  const Module& m = M->m;
+  const uint32_t ff = first_for(m, m.functions[M->ad.fwd_fn].body);
+  const uint32_t bf = first_for(m, m.functions[M->ad.bwd_fn].body);
+  expect_true("loop: both sweeps loop", ff != kNone && bf != kNone);
+  if (ff == kNone || bf == kNone) return;
+  // The trip index, both exps and their sum, as before.
+  const int64_t pushed = pushed_doubles(m, m.ops[ff].first_region);
+  expect_true("loop: four doubles per trip, got " + std::to_string(pushed),
+              pushed == 4);
+  // The carried sum's cell (read, zeroed, added to) and the two parameters;
+  // no temporary has a cell.
+  const int adj = adjoint_ops(m, m.ops[bf].first_region);
+  expect_true(
+      "loop: at most 5 adjoint-cell ops per trip, got " + std::to_string(adj),
+      adj <= 5);
+  expect_true("loop: AdjZero only for the carried sum",
+              count_kind(m, m.ops[bf].first_region, OpKind::AdjZero) <= 1);
+  const std::vector<double> p = {0.4, -0.9};
+  const std::vector<double> g = gradient_both("loop", *M, p);
+  long double ga = 0, gb = 0;
+  for (double x : xs) {
+    const long double e1 = expl(p[0] * (long double)x),
+                      e2 = expl(p[1] * (long double)x);
+    ga += x * e1 / (e1 + e2);
+    gb += x * e2 / (e1 + e2);
+  }
+  expect_ulp("loop d/da", g[0], (double)ga, 8);
+  expect_ulp("loop d/db", g[1], (double)gb, 8);
+}
+
+void test_touched_adjoint_ranges() {
+  // A multi-sweep callback: a loop that updates its state in place.
+  AdOptions opt;
+  opt.multi_sweep = true;
+  auto cb = make(
+      [&](Builder& b) {
+        const ValueId p0 = b.param(Type::scalar());
+        const ValueId p1 = b.param(Type::scalar());
+        const ValueId zero = b.constant_i32(0), one = b.constant_i32(1);
+        const auto s = b.for_loop(
+            b.constant_i32(0), b.constant_i32(4), {b.concat({p0, p1})},
+            [&](ValueId, const std::vector<ValueId>& c) {
+              const ValueId a = b.extract(c[0], {zero});
+              const ValueId bb = b.extract(c[0], {one});
+              const ValueId na =
+                  b.binary(BinaryOp::Add, a, b.binary(BinaryOp::Mul, p0, bb));
+              const ValueId nb =
+                  b.binary(BinaryOp::Sub, bb, b.unary(UnaryOp::Sin, a));
+              return std::vector<ValueId>{
+                  b.insert(b.insert(c[0], {zero}, na), {one}, nb)};
+            });
+        const ValueId r0 = b.extract(s[0], {zero});
+        b.set_results({r0, b.binary(BinaryOp::Mul, r0, p1)});
+      },
+      opt, FunctionRole::Callback);
+  check_touched("callback", *cb, {0.7, 1.9}, {{1, 0}, {0, 1}, {0.5, -2}}, 0.0);
+  // A log density with a branch, a while loop and an inactive parameter.
+  auto lp = make([&](Builder& b) {
+    const ValueId x = b.param(Type::vec(3));
+    const ValueId d = b.param(Type::scalar(), true, false);
+    const ValueId x0 = b.extract(x, {b.constant_i32(0)});
+    const ValueId x1 = b.extract(x, {b.constant_i32(1)});
+    const auto y = b.if_else(
+        b.cmp(CmpOp::Gt, x0, d),
+        [&] { return std::vector<ValueId>{b.unary(UnaryOp::Exp, x1)}; },
+        [&] { return std::vector<ValueId>{b.unary(UnaryOp::Log, x1)}; });
+    const auto w = b.while_loop(
+        {y[0]},
+        [&](const std::vector<ValueId>& c) {
+          return std::make_pair(b.cmp(CmpOp::Lt, c[0], b.constant(20.0)),
+                                std::vector<ValueId>{c[0]});
+        },
+        [&](const std::vector<ValueId>& c) {
+          return std::vector<ValueId>{b.binary(BinaryOp::Mul, c[0], x0)};
+        });
+    b.target_add(b.binary(BinaryOp::Add, w[0], b.reduce(ReduceOp::Sum, x)));
+  });
+  check_touched("log density", *lp, {1.5, 0.25, -3, 0.5}, {{}}, 1.0);
+}
+
+// ---------------------------------------------------------------------------
 // 3. A kernel that runs a nested StanLIR log density on its own frame.
 
 struct Nested {
@@ -675,7 +960,10 @@ void test_expm1_pullback_reads_x() {
 //   y = th; three trips of { y = y*a + d; y = y - a*d; y = a*y - d }
 //   target += y
 // The plain and Fwd functions fuse the same three pairs, so a values-only
-// forward gives the gradient's bits. STANLI_STRICT=1 fuses none.
+// forward gives the gradient's bits. STANLI_STRICT, which selected a tier
+// without contraction, is ignored: the same bits, and one notice on the
+// diagnostic sink (none on the message sink, which takes print() output)
+// however many programs are built.
 void test_fma_contraction() {
   const auto build = [] {
     return make([&](Builder& b) {
@@ -728,19 +1016,31 @@ void test_fma_contraction() {
 #else
   const bool fuse = false;
 #endif
-  for (bool strict : {false, true}) {
-    if (strict)
-      test_setenv("STANLI_STRICT", "1");
+  // The notice comes once per process, so an STANLI_STRICT already set
+  // when the suite started may have used it up.
+  const bool ambient = std::getenv("STANLI_STRICT") != nullptr;
+  std::vector<std::string> notes, prints;
+  set_diagnostic_sink([&](const char* text, std::size_t len) {
+    notes.emplace_back(text, len);
+  });
+  set_message_sink([&](const char* text, std::size_t len) {
+    prints.emplace_back(text, len);
+  });
+  double lp_unset = 0;
+  std::vector<double> g_unset;
+  for (const char* env : {(const char*)nullptr, "1", "1"}) {
+    if (env)
+      test_setenv("STANLI_STRICT", env);
     else
       test_unsetenv("STANLI_STRICT");
     const auto M = build();
-    const std::string at = strict ? "strict fma " : "fma ";
-    const int want = strict ? 0 : 3;
-    expect_eq(at + "plain count", fmas(*M, M->lp), want);
-    expect_eq(at + "Fwd count", fmas(*M, M->ad.fwd_fn), want);
+    const std::string at =
+        std::string("fma ") + (env ? "STANLI_STRICT=1 " : "");
+    expect_eq(at + "plain count", fmas(*M, M->lp), 3);
+    expect_eq(at + "Fwd count", fmas(*M, M->ad.fwd_fn), 3);
     auto r = runner(*M);
     double g_want[3];
-    const double lp_want = reference(fuse && !strict, g_want);
+    const double lp_want = reference(fuse, g_want);
     double lp = 0;
     const std::vector<double> g = gradient(*r, x, &lp);
     expect_ulp(at + "lp", lp, lp_want, 0);
@@ -749,8 +1049,27 @@ void test_fma_contraction() {
       expect_close(at + "grad[" + std::to_string(k) + "]", g[k], g_want[k],
                    1e-13);
     check_fd(at + "fd", *r, x);
+    if (!env) {
+      lp_unset = lp;
+      g_unset = g;
+    } else {
+      expect_true(at + "same bits as unset", lp == lp_unset && g == g_unset);
+    }
   }
   test_unsetenv("STANLI_STRICT");
+  set_message_sink(nullptr);
+  set_diagnostic_sink(nullptr);
+  int strict_notes = 0, default_tier = 0;
+  for (const std::string& n : notes) {
+    strict_notes += n.find("STANLI_STRICT") != std::string::npos;
+    default_tier += n.find("held to the default tier") != std::string::npos;
+  }
+  if (!ambient) {
+    expect_eq("one STANLI_STRICT notice", strict_notes, 1);
+    expect_eq("the notice names the default tier", default_tier, 1);
+  }
+  expect_eq("no STANLI_STRICT notice among print() lines", (int)prints.size(),
+            0);
 }
 
 void test_select_negative_zero() {
@@ -1076,6 +1395,83 @@ void test_nested_loops() {
   // The data-dependent inner For pushes its trip count every outer trip.
   r->forward(std::vector<double>{0.7, 0.3}.data());
   expect_true("trip stack used", r->frame().tape.trip_top >= 6);
+}
+
+// AdjZero and AdjRead ops of a compensation cell of more than one element
+// that run inside a loop of `region`, and the kCompensated ops at any depth.
+void count_comp_ops(const Module& m, const Function& f, uint32_t region,
+                    int depth, int* big_in_loop, int* compensated) {
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.flags & kCompensated) ++*compensated;
+    if (depth > 0 &&
+        (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead)) {
+      const ValueId v = m.in(op, 0);
+      const uint32_t cell = f.val_to_adj_cell[v.v];
+      if (cell != kNone && m.type(v).size() > 1 &&
+          std::find(f.comp_cell.begin(), f.comp_cell.end(), cell) !=
+              f.comp_cell.end())
+        ++*big_in_loop;
+    }
+    for (int r = 0; r < op.n_regions; ++r)
+      count_comp_ops(
+          m, f, op.first_region + (uint32_t)r,
+          depth + (op.kind == OpKind::For || op.kind == OpKind::While),
+          big_in_loop, compensated);
+  }
+}
+
+// A ragged loop nest (posteriordb's bones_model): per outer trip, one inner
+// loop writes a few elements of a large carried array, and a second inner
+// loop, whose trip count preparation does not know, reads them back:
+//
+//   q = zeros(1024); n = 2
+//   for (i in 0:3) {
+//     for (k in 0:2) q[8i + k] = theta * (k + 1)
+//     for (k in 0:n) target += sin(q[8i + k]) * theta
+//   }
+//
+// The reverse of the second loop adds to q's cell. Compensating that fold
+// zeroes and flushes a 1024-element compensation cell on every outer trip,
+// work that grows with the array instead of the terms. theta's cell has one
+// element, so its fold across the nest stays compensated.
+void test_ragged_fold_cost() {
+  auto M = make([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId q0 = b.constant_vec(std::vector<double>(1024, 0.0));
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {q0, b.constant_i32(2)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId base = b.binary(BinaryOp::IMul, i, b.constant_i32(8));
+          const auto q = b.for_loop(
+              b.constant_i32(0), b.constant_i32(2), {c[0]},
+              [&](ValueId k, const std::vector<ValueId>& qc) {
+                const ValueId w =
+                    b.binary(BinaryOp::Mul, th,
+                             b.binary(BinaryOp::Add, b.cast(CastOp::ToF64, k),
+                                      b.constant(1.0)));
+                return std::vector<ValueId>{
+                    b.insert(qc[0], {b.binary(BinaryOp::IAdd, base, k)}, w)};
+              });
+          b.for_loop(b.constant_i32(0), c[1], {},
+                     [&](ValueId k, const std::vector<ValueId>&) {
+                       const ValueId x =
+                           b.extract(q[0], {b.binary(BinaryOp::IAdd, base, k)});
+                       b.target_add(b.binary(BinaryOp::Mul,
+                                             b.unary(UnaryOp::Sin, x), th));
+                       return std::vector<ValueId>{};
+                     });
+          return std::vector<ValueId>{q[0], c[1]};
+        });
+  });
+  int big_in_loop = 0, compensated = 0;
+  const Function& bwd = M->m.functions[M->ad.bwd_fn];
+  count_comp_ops(M->m, bwd, bwd.body, 0, &big_in_loop, &compensated);
+  expect_true("no large compensation cell zeroed or read inside a loop",
+              big_in_loop == 0);
+  expect_true("the one-element fold stays compensated", compensated > 0);
+  auto r = runner(*M);
+  check_fd("ragged fold", *r, {0.7}, 1e-6);
 }
 
 // ---------------------------------------------------------------------------
@@ -1776,7 +2172,7 @@ void test_cleanup_and_slr1() {
                                 std::memcmp(slr.data(), "SLR1", 4) == 0);
   expect_true("SLR1 version", read_u32(slr, 4) == STANLI_SLR1_VERSION);
   expect_true("SLR1 abi", read_u32(slr, 8) == STANLI_JIT_ABI_VERSION);
-  expect_true("SLR1 entries", read_u32(slr, 12) == STANLI_JIT_ENTRY_COUNT &&
+  expect_true("SLR1 entries", read_u32(slr, 12) == STANLI_SLR1_ENTRY_COUNT &&
                                   read_u32(slr, 16) == ad.fwd_fn &&
                                   read_u32(slr, 20) == ad.bwd_fn &&
                                   read_u32(slr, 24) == kNone &&
@@ -1795,6 +2191,23 @@ void test_cleanup_and_slr1() {
               read_u32(slr, 36 + 4 * n_words) == m.types.size());
   expect_true("SLR1 deterministic",
               serialize_slr1(m, ad.fwd_fn, ad.bwd_fn) == slr);
+  // SLR1 v3 adds the Jacobian request and its zero ranges; v4 then ends
+  // with each function's compensation cells.
+  size_t comp_bytes = 0;
+  for (const Function& f : m.functions)
+    comp_bytes += 4 + 4 * f.comp_cell.size();
+  const size_t n = slr.size() - comp_bytes;
+  expect_true("SLR1 no Jacobian request",
+              n > 5 && slr[n - 5] == 0 && read_u32(slr, n - 4) == 0);
+  const std::vector<AdjRange> zero{{0, 3}, {5, 6}};
+  const std::vector<uint8_t> jac =
+      serialize_slr1(m, ad.fwd_fn, ad.bwd_fn, kNone, kNone, &zero);
+  expect_true("SLR1 Jacobian request",
+              jac.size() == slr.size() + 32 &&
+                  std::equal(slr.begin(), slr.begin() + (n - 5), jac.begin()) &&
+                  jac[n - 5] == 1 && read_u32(jac, n - 4) == 2 &&
+                  read_u32(jac, n) == 0 && read_u32(jac, n + 8) == 3 &&
+                  read_u32(jac, n + 16) == 5 && read_u32(jac, n + 24) == 6);
   // The offsets address the real fields.
   IrFrame f;
   f.lp = 12.5;
@@ -1959,6 +2372,9 @@ int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
       {"multi_sweep_callback", test_multi_sweep_callback},
+      {"touched_adjoint_ranges", test_touched_adjoint_ranges},
+      {"adjoints_as_values", test_adjoints_as_values},
+      {"loop_adjoints", test_loop_adjoints},
       {"reentrant_nested_frame", test_reentrant_nested_frame},
       {"errors", test_errors},
       {"static_var_activity", test_static_var_activity},
@@ -1969,6 +2385,7 @@ int main() {
       {"kernel_scratch_in_loop", test_kernel_scratch_in_loop},
       {"modes", test_modes},
       {"nested_loops", test_nested_loops},
+      {"ragged_fold_cost", test_ragged_fold_cost},
       {"int_guards", test_int_guards},
       {"filled_values", test_filled_values},
       {"cleanup_and_slr1", test_cleanup_and_slr1},

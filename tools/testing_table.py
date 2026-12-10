@@ -1,7 +1,8 @@
 """The per-model tables and the counts in TESTING.md.
 
 Every cell comes from what the corpus replay reads: the recorded CmdStan
-references, tests/ulp_ledger.json and the limits in tools/verify_refs.py.
+references, the true values in tests/ulp_ledger.json and the limits in
+tools/verify_refs.py.
 Nothing here runs a model, so tools/gen_docs.py can check the tables without
 a build or a posteriordb checkout.
 """
@@ -14,8 +15,6 @@ from corpus_inventory import COLLECTIONS, local_cases
 LEDGER_PLATFORM = "Darwin arm64"
 CROSS_PATH_LEDGER = v.REPO / "tests" / "cross_path_ledger.json"
 ACCURACY = v.REPO / "docs" / "internal" / "artifacts" / "accuracy.json"
-CLOSER_TEXT = {"stanli": "stanli closer", "cmdstan": "CmdStan closer",
-               "unknown": "undecided"}
 KINDS = ("lp", "grad", "wa")
 
 
@@ -27,32 +26,18 @@ def _count(n):
     return f"{n:,}" if n < 1e6 else f"{n:.1e}".replace("e+", "e")
 
 
-def _cell(entries):
-    """One table cell for one ledger entry or more: the largest bound for
-    each verdict, or the default."""
-    if not entries:
-        return str(v.DEFAULT_ULP_BOUND)
-    worst = {}
-    for entry in entries:
-        worst[entry["closer"]] = max(worst.get(entry["closer"], 0), entry["bound"])
-    return ", ".join(f"{_count(worst[c])} ({CLOSER_TEXT[c]})"
-                     for c in ("cmdstan", "unknown", "stanli") if c in worst)
-
-
 KIND_NAME = {"lp": "lp", "grad": "gradient", "wa": "outputs"}
 
 
-def _limit(kinds, truth):
-    """The limits for one model: the default, or for each output kind the
-    largest ledger bound against CmdStan of the entries without true values,
-    and the largest limit from the true value of the entries with them, on
-    LEDGER_PLATFORM and on each platform with a larger one of its own."""
+def _limit(truth):
+    """The limits for one model: for each output kind with true values, the
+    largest limit from the true value, on LEDGER_PLATFORM and on each
+    platform with a larger one of its own, or 1e-9 for a model without
+    true values."""
     over = []
+    kinds = _by_kind(truth)
     for kind in KINDS:
-        cmdstan = [e["bound"] for label, e in kinds[kind] if label not in truth]
-        held = [truth[label] for label, _ in kinds[kind] if label in truth]
-        if cmdstan:
-            over.append(f"{KIND_NAME[kind]} {_count(max(cmdstan))}")
+        held = [e for _, e in kinds[kind]]
         if held:
             here = max(v.truth_bound(e, LEDGER_PLATFORM) for e in held)
             over.append(f"{KIND_NAME[kind]} {_count(here)} from the true value")
@@ -66,7 +51,7 @@ def _limit(kinds, truth):
             for there, platforms in sorted(elsewhere.items()):
                 over.append(f"{KIND_NAME[kind]} {_count(there)} from the "
                             f"true value on {' and '.join(platforms)}")
-    return ", ".join(over) or str(v.DEFAULT_ULP_BOUND)
+    return ", ".join(over) or "1e-9"
 
 
 def _mean(x):
@@ -131,9 +116,7 @@ def load_accuracy():
 
 def corpus_rows():
     refs = v.load_refs()[0]
-    loaded = v.load_ulp_ledger()
-    ledger = loaded["platforms"][LEDGER_PLATFORM]["main"]
-    truth = v.truth_section(loaded, "main")
+    truth = v.truth_section(v.load_ulp_ledger(), "main")
     accuracy = load_accuracy()["models"]
     collection = _collections(refs)
     order = {name: i for i, name in enumerate(COLLECTIONS)}
@@ -141,7 +124,6 @@ def corpus_rows():
     for model in sorted(refs, key=lambda m: (order[collection[m]], m.lower())):
         ref = refs[model]
         compared = [pt for pt in ref["points"].values() if "values" in pt]
-        kinds = _by_kind(ledger.get(model, {}))
         measured = accuracy.get(model, {})
         if compared:
             with_wa = [pt for pt in compared if "wa" in pt]
@@ -149,11 +131,11 @@ def corpus_rows():
                      str(len(with_wa[0]["wa"]["values"])) if with_wa else "0"]
             for kind in KINDS:
                 cells += _measured(measured.get(kind))
-            cells.append(_limit(kinds, truth.get(model, {})))
+            cells.append(_limit(truth.get(model, {})))
         else:
             cells = [""] * 9
         rows.append({"model": model, "collection": collection[model],
-                     "entries": ledger.get(model, {}), "cells": cells,
+                     "cells": cells,
                      "truth": truth.get(model, {}),
                      "has_wa": bool(compared and with_wa),
                      "measured": measured, "note": _note(model, ref)})
@@ -209,9 +191,8 @@ def accuracy_stats(rows):
 def render_collections(rows):
     count = collections.Counter(row["collection"] for row in rows)
     over = collections.Counter(row["collection"] for row in rows
-                               if row["entries"])
-    lines = ["| source | models | models with a value over "
-             f"{v.DEFAULT_ULP_BOUND} ULP |",
+                               if row["truth"])
+    lines = ["| source | models | models with true values |",
              "| --- | ---: | ---: |"]
     for name in COLLECTIONS:
         if count[name]:
@@ -220,28 +201,9 @@ def render_collections(rows):
     return "\n".join(lines)
 
 
-def render_local_ledger():
-    """The local-corpus values with a ledger entry, on every platform."""
-    platforms = v.load_ulp_ledger()["platforms"]
-    rows = collections.defaultdict(list)
-    for name, ledger in platforms.items():
-        for corpus in (c for c in ledger if c != "main"):
-            for model, entries in ledger[corpus].items():
-                for label, entry in entries.items():
-                    rows[corpus, model, label, _cell([entry])].append(name)
-    lines = ["| corpus | model | value | limit | platforms |",
-             "| --- | --- | --- | --- | --- |"]
-    for (corpus, model, label, cell), names in sorted(rows.items()):
-        lines.append(f"| `{corpus}` | `{model}` | `{label}` | {cell} | "
-                     f"{', '.join(sorted(names))} |")
-    return "\n".join(lines)
-
-
 def stats():
     rows = corpus_rows()
     refs = v.load_refs()[0]
-    entries = [entry for row in rows for entry in row["entries"].values()]
-    closer = collections.Counter(entry["closer"] for entry in entries)
     points = [pt for ref in refs.values() for pt in ref["points"].values()]
     values = sum(len(pt.get("values", ())) + len(pt.get("wa", {}).get("values", ()))
                  for pt in points)
@@ -255,17 +217,10 @@ def stats():
             "platform" not in entry for entry in unbounded)),
         "testing_corpus_table": render_corpus_table(rows),
         "testing_collections": render_collections(rows),
-        "testing_local_ledger": render_local_ledger(),
         "testing_models": str(len(rows)),
         "testing_points": str(len(points)),
         "testing_rejected_points": str(sum("values" not in pt for pt in points)),
         "testing_values": f"{values:,}",
-        "testing_models_within": str(sum(not row["entries"] for row in rows)),
-        "testing_models_over": str(sum(bool(row["entries"]) for row in rows)),
-        "testing_entries": str(len(entries)),
-        "testing_entries_stanli": str(closer["stanli"]),
-        "testing_entries_cmdstan": str(closer["cmdstan"]),
-        "testing_entries_unknown": str(closer["unknown"]),
         "testing_truth_entries": str(sum(len(row["truth"]) for row in rows)),
         "testing_truth_models": str(sum(bool(row["truth"]) for row in rows)),
         "testing_truth_over": str(sum(entry["bound"] > v.DEFAULT_ULP_BOUND

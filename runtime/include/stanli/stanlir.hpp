@@ -20,11 +20,15 @@
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -35,6 +39,25 @@ namespace stanli {
 namespace ir {
 
 inline constexpr uint32_t kNone = UINT32_MAX;
+
+// x as an integer of type T when T holds the same number (for a floating x:
+// a whole, finite number in T's range); nothing otherwise. A wider value
+// is narrowed through this, or .value() where it cannot fail.
+template <typename T, typename F>
+std::optional<T> narrow(F x) {
+  static_assert(std::is_integral_v<T> && std::is_arithmetic_v<F>);
+  if constexpr (std::is_floating_point_v<F>) {
+    // Both ends of T's range are powers of two, exact in F.
+    const F top = std::ldexp(F(1), std::numeric_limits<T>::digits);
+    const F bottom = std::is_signed_v<T> ? -top : F(0);
+    if (!(x >= bottom && x < top) || x != std::trunc(x)) return std::nullopt;
+    return static_cast<T>(x);
+  } else {
+    const T y = static_cast<T>(x);
+    if (static_cast<F>(y) != x || (y < T{}) != (x < F{})) return std::nullopt;
+    return y;
+  }
+}
 
 // Kernel scratch on the tape starts on a multiple of this many doubles
 // (64 bytes).
@@ -271,6 +294,10 @@ enum ForLaw : uint8_t {
   kForReverse = 1u << 0,
   // Push the trip count on the trip stack after the loop (For, While).
   kLoopPushTrip = 1u << 1,
+  // The trips are independent but for the target and adjoint sums: the
+  // interpreter may run the body over a block of trips at once
+  // (mark_block_loops). Generated code ignores it.
+  kForBlock = 1u << 2,
 };
 // Op::law of If: push the condition on the bit stack after the branch.
 inline constexpr uint8_t kIfPushBit = 1u << 1;
@@ -384,14 +411,24 @@ enum OpFlags : uint8_t {
   kEffect = 1u << 0,
   kMayThrow = 1u << 1,
   kNoAdjoint = 1u << 2,
-  kParallelSafe = 1u << 3,
   // The model computes this op's value but nothing reads it. Stan Math
   // still evaluates it, so it may reject its arguments, and runs its
   // pullback with a zero adjoint, which turns a non-finite partial into a
   // NaN gradient. mark_unread_ops sets it with kMayThrow, which keeps the
   // op where it is; its outputs are activity sinks (compute_activity).
   kKeepUnread = 1u << 4,
+  // An AdjAccum or a kernel's backward inside a loop: each addition that it
+  // makes to a cell with a compensation cell (Function::comp_cell) is a
+  // compensated (Knuth two-sum) addition into the pair. The fold across a
+  // loop's trips is then the same in every engine: trip by trip, each
+  // trip's additions in op order, each compensated; after the loop the
+  // compensation is added to the cell (an AdjAccum Whole) and zeroed.
+  kCompensated = STANLI_SLR1_OP_COMPENSATED,
 };
+
+// The fewest terms (per element of the cell) whose sum the reverse AD folds
+// compensated (kCompensated); see stanlir_ad.cpp.
+inline constexpr int64_t kFoldMinTerms = 256;
 
 struct Op {
   OpKind kind = OpKind::Const;
@@ -407,6 +444,24 @@ struct Op {
   uint32_t aux = 0;
 };
 
+// Whether operand k of an AdjAccum in `mode`, with the op's aux and law, is
+// a cell that it adds to: a rule's inactive operands have none.
+inline bool adj_writes(AdjMode mode, uint32_t aux, uint8_t law, int k) {
+  switch (mode) {
+    case AdjMode::BinaryRule:
+      return k < 2 && ((aux >> (16 + k)) & 1u);
+    case AdjMode::TernaryRule:
+      return k < 3 && ((aux >> (16 + k)) & 1u);
+    case AdjMode::DotRule:
+      return k < 2 && ((law >> k) & 1u);
+    default:
+      return k == 0;
+  }
+}
+inline bool adj_writes(const Op& op, int k) {
+  return adj_writes((AdjMode)op.sub, op.aux, op.law, k);
+}
+
 struct Region {
   std::vector<ValueId> args;
   std::vector<uint32_t> ops;
@@ -421,6 +476,23 @@ enum class FunctionRole : uint8_t {
   Bwd,
   Jvp
 };
+
+// Whether the reverse AD folds compensated (kCompensated) the adjoints that
+// a value of `size` elements, defined in a function of `role`, receives
+// from `terms` trips of the For loops that it is outside of (-1: a count
+// that preparation does not know); `in_loop`: it is defined inside a loop.
+// A cell of several elements spreads the terms over its elements, and its
+// compensation is zeroed and flushed once per trip of the loops that it is
+// defined in. LICM moves an active value out of a loop only when this holds.
+inline bool folds_compensated(FunctionRole role, int64_t terms, int64_t size,
+                              bool in_loop) {
+  // A callback (an ODE right-hand side, an algebraic system) runs its
+  // loops over a few state elements, many times per gradient: its sums
+  // stay sequential, the rule's cost without its accuracy.
+  if (role == FunctionRole::Callback) return false;
+  size = std::max<int64_t>(1, size);
+  return terms >= 0 ? terms >= kFoldMinTerms * size : size == 1 || !in_loop;
+}
 
 struct Function {
   uint32_t body = kNone;
@@ -439,6 +511,9 @@ struct Function {
   std::vector<uint32_t> val_to_adj_cell;
   std::vector<int64_t> adj_cell_offset;
   int64_t n_adj = 0;
+  // Per adjoint cell: the cell that holds the compensation of the additions
+  // that kCompensated ops make to it, or kNone (empty: none has one).
+  std::vector<uint32_t> comp_cell;
 };
 
 using MakeStateFn = KernelState* (*)(const stanli::Op&, const Slot*);
@@ -485,10 +560,25 @@ struct KernelSite {
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
 bool is_table_unary(uint32_t opcode);
 
-// The Reduce op `op` (law 0, aux 0) over x[0, n), and its pullback with
-// result y and seed t into c[0, n): the interpreter's own reduce_value and
-// reduce_pullback, which OP_REDUCE_ROWS applies to each row.
-double reduce_row_value(ReduceOp op, const double* x, int64_t n);
+// How many blocks of trips the interpreter has run (kForBlock), process-wide.
+uint64_t interp_block_runs();
+
+// The short log_sum_exp, of n <= kShortLogSumExp elements x[0, n), which the
+// interpreter (reduce_value, reduce_pullback) and generated code (lower.rs)
+// each compute, with the same bits: n == 0 gives -inf. Otherwise m is
+// x[0], replaced in order of k by each x[k] > m. When m is not finite,
+// the value y is the first NaN element, or m when there is none (a NaN m
+// means x[0] is one); else y = m + log(s), where s adds
+// exp(x[k] - m) in order of k starting from 0. The pullback with seed t
+// adds t * exp(x[k] - y) to element k, in order of k. Each exp and log is
+// one libm call. A longer log_sum_exp takes Stan Math's form.
+inline constexpr int64_t kShortLogSumExp = STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX;
+
+// The Reduce op `op` with law `law` and aux `aux` over x[0, n), and its
+// pullback with result y and seed t into c[0, n): the interpreter's own
+// reduce_value and reduce_pullback, which OP_REDUCE_ROWS applies to each row.
+double reduce_row_value(ReduceOp op, uint8_t law, uint32_t aux, const double* x,
+                        int64_t n);
 void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
                          double t, double* c);
 
@@ -644,6 +734,14 @@ struct IrFrame {
   KernelState* const* states = nullptr;
   // The Module being run; the message-template callout reads it.
   const void* module = nullptr;
+  // Bit f: function f's generated code has stored the call-invariant
+  // fields of its kernel calls' own contexts in ctxs. Cleared whenever an
+  // address that those fields hold changes.
+  uint64_t ctx_bound = 0;
+  // The compensation of the target's kCompensated additions (a TargetAdd in
+  // a loop, or of several terms): added to lp when the function that made
+  // them returns.
+  double lp_comp = 0.0;
 };
 
 static_assert(std::is_standard_layout<TapeArena>::value,
@@ -652,6 +750,9 @@ static_assert(std::is_standard_layout<IrFrame>::value,
               "the JIT reads IrFrame by offset");
 
 stanli_jit_frame_offsets make_frame_offsets();
+// The CallKernel and Rng ops of `m`. Each has a KernelCtx of its own in
+// IrFrame::ctxs, after the one per KernelSite, in op order.
+size_t kernel_call_ops(const Module& m);
 
 // ---------------------------------------------------------------------------
 // Construction
@@ -795,8 +896,7 @@ class Builder {
 struct AdOptions {
   bool multi_sweep = false;
   bool run_cleanup = true;
-  // Contract multiplies into their adds (contract_fma) unless
-  // strict_math(). A whole-model program contracts only under --fast-math.
+  // Contract multiplies into their adds (contract_fma).
   bool contract_fma = true;
 };
 struct AdResult {
@@ -818,25 +918,49 @@ void run_cleanup_passes(Module& m, uint32_t fn_idx);
 // does the same for the functions that it generates.
 void coalesce_versions(Module& m, uint32_t fn_idx);
 // Assigns IrFrame::vals offsets to every value of the module.
-// Whether the strict numeric tier is on (STANLI_STRICT=1): CmdStan's order
-// of evaluation, so no multiply-add contraction (TESTING.md, three tiers).
-bool strict_math();
+// STANLI_STRICT selected a numeric tier that no longer exists. When it is
+// set to anything but 0, the first call says once, through emit_diagnostic,
+// that it is ignored.
+// Called wherever a program is finished.
+void note_strict_env_ignored();
 // Turns each multiply whose only use is an add or subtract in the same
 // region into a contracted Fma (kFmaContracted). Every pipeline runs it
-// once, unless strict_math(), after cleanup and before AD, version
+// once, after cleanup and before AD, version
 // coalescing and layout, so a values-only forward fuses the same pairs as
 // the gradient's.
 void contract_fma(Module& m);
 // Lays out the values.
 void layout_values(Module& m);
+// A run [begin, end) of IrFrame::adj.
+struct AdjRange {
+  int64_t begin = 0;
+  int64_t end = 0;
+};
+// The adjoint cells that a run of function `fn` (a Bwd function) can read
+// or write: the cells of its parameters, its results, the values that its
+// ops name as inputs or outputs at any depth and its regions' arguments,
+// plus the cells of `also` (the values whose cells a caller seeds or reads,
+// such as the forward's parameters and results). Sorted, disjoint and
+// merged. A sweep that starts with these cells at zero gives the bits it
+// gives from an all-zero array, and leaves every other cell as it was.
+std::vector<AdjRange> touched_adjoint_ranges(
+    const Module& m, uint32_t fn, const std::vector<ValueId>& also = {});
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt = {});
-std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
-                                    uint32_t bwd_fn = kNone,
-                                    uint32_t wa_fn = kNone,
-                                    uint32_t jvp_fn = kNone);
+// `jacobian`, when not null, asks for STANLI_JIT_ENTRY_JACOBIAN of the pair
+// (fwd_fn, bwd_fn) and holds the adjoint cells that it zeroes before each
+// sweep (touched_adjoint_ranges).
+std::vector<uint8_t> serialize_slr1(
+    const Module& m, uint32_t fwd_fn, uint32_t bwd_fn = kNone,
+    uint32_t wa_fn = kNone, uint32_t jvp_fn = kNone,
+    const std::vector<AdjRange>* jacobian = nullptr);
 
 // Runs a function of `m` on `frame`: 0, or 1 with frame.exception set.
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
+// Runs op `oi` alone (a control op with its regions), as function fn_idx's
+// interpreter would, on `frame`: the compile-time evaluation of single ops.
+// Returns 0, or 1 with frame.exception set.
+int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
+                     uint32_t oi) noexcept;
 
 class JitRunner;
 
@@ -845,17 +969,24 @@ class JitRunner;
 // JitRunner::run's per-call entry search and fork check
 // (JitRunner::direct). Each entry takes the frame and `base` and returns
 // what JitRunner::run returns.
+using JacobianIo = stanli_jit_jacobian_io;
 struct JitDirect {
   using EntryFn = int32_t (*)(IrFrame* frame, const void* base);
+  using JacobianFn = int32_t (*)(IrFrame* frame, const void* base,
+                                 const JacobianIo* io);
   const void* exec = nullptr;
   EntryFn fwd = nullptr;
   EntryFn bwd = nullptr;
+  // The pair's Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN), when compiled.
+  JacobianFn jac = nullptr;
   const void* base = nullptr;
   explicit operator bool() const { return fwd != nullptr; }
 };
 
 // Owns one IrFrame and runs the functions of an AD pair (and, optionally,
 // the plain log density and a write_array function) on it.
+class OpProfile;
+
 class InterpRunner {
  public:
   InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn = kNone,
@@ -863,7 +994,10 @@ class InterpRunner {
   InterpRunner(const InterpRunner&) = delete;
   InterpRunner& operator=(const InterpRunner&) = delete;
 
-  void set_data(const double* data) { frame_.data = data; }
+  void set_data(const double* data) {
+    if (data != frame_.data) frame_.ctx_bound = 0;
+    frame_.data = data;
+  }
   void set_print_sink(std::string* sink) { frame_.print_sink = sink; }
 
   // LogProb: the Fwd, recording the tape; returns lp.
@@ -878,9 +1012,14 @@ class InterpRunner {
   // seed. Multi-sweep pairs allow any number of backward sweeps.
   void callback_forward(const double* params, double* results);
   void callback_backward(const double* seeds, double* grad);
-  // callback_forward, then the Jacobian rows: row r (n_params() wide, at
-  // jac + r * n_params()) from one reverse sweep seeded with output r.
-  void callback_jacobian(const double* params, double* results, double* jac);
+  // callback_forward on io.inputs, then the Jacobian rows, written where
+  // `io` says: row r from one reverse sweep with result element r's
+  // adjoint 1 and every other cell that the sweep can touch 0
+  // (touched_adjoint_ranges), which gives the bits of callback_backward
+  // seeded with that element. A single-sweep pair allows one result
+  // element. Native code runs it through the pair's Jacobian entry when
+  // there is one.
+  void callback_jacobian(const JacobianIo& io);
   // One reverse sweep seeded with `seeds` on the results (null: zero) and
   // `lp_adj` on the accumulated target; writes the parameter gradient.
   void reverse(const double* seeds, double lp_adj, double* grad);
@@ -907,21 +1046,27 @@ class InterpRunner {
   // compiled for it alone, instead of set_jit's code.
   void set_values_jit(std::shared_ptr<const JitRunner> code);
   const JitRunner* jit() const { return jit_ ? jit_.get() : values_jit_.get(); }
+  // Counts and times every op of every run in `prof` (stanlir_profile.hpp),
+  // which must come from profile_open for this runner's module. Generated
+  // code is not profiled: a profiled runner must not have set_jit's code.
+  void set_profile(std::shared_ptr<OpProfile> prof);
   int64_t n_params() const;
   int64_t n_results() const;
 
  private:
   void prepare(int32_t mode, bool values_only);
+  // The part of prepare outside the frame's tape, lp and mode, which the
+  // Jacobian entry sets itself.
+  void prepare_eval(int32_t mode, bool values_only);
   void load_params(const Function& fn, const double* params);
   // Fills the Args' slots of prefill_ when frame_.data is the module's
   // data, and records which data they hold (see Prefill).
   void fill_args();
   void run_or_throw(uint32_t fn);
+  // Records n adjoint elements zeroed outside any op, from tick `since`.
+  void note_zeroed(int64_t n, uint64_t since);
   void run_backward(const double* seeds, double lp_adj, double* grad,
                     bool continue_params = false);
-  // callback_jacobian through direct_: the same sweeps, without the
-  // per-run entry search and fork check.
-  void jacobian_direct(const double* params, double* results, double* jac);
   [[noreturn]] void throw_failure();
 
   const Module& m_;
@@ -948,13 +1093,19 @@ class InterpRunner {
   IrFrame frame_;
   std::shared_ptr<const JitRunner> jit_;
   std::shared_ptr<const JitRunner> values_jit_;
-  // jit_'s entries for the AD pair, which callback_jacobian calls directly;
-  // empty without native code for both functions.
+  // jit_'s entries for the AD pair, which forward, the reverse sweeps and
+  // callback_jacobian call directly; empty without native code for both
+  // functions.
   JitDirect direct_;
+  // The cells that callback_jacobian zeroes before each sweep, computed at
+  // its first call.
+  std::vector<AdjRange> jac_zero_;
+  bool jac_zero_ready_ = false;
   // The Const and Arg outputs that vals_ holds from construction on, whose
   // ops the interpreter skips (stanlir_interp.cpp); null for none.
   struct Prefill;
   std::shared_ptr<Prefill> prefill_;
+  std::shared_ptr<OpProfile> prof_;
 };
 
 }  // namespace ir

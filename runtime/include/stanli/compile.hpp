@@ -308,6 +308,10 @@ struct CompiledModel {
   // The number of chunks of each reduce_sum that runs as an OP_REDUCE_SUM
   // kernel over chunk programs, which a chain's team may run in parallel.
   std::vector<int64_t> reduce_sum_chunks;
+  // The number of chunks of each row-separable kernel call (row_kernel.hpp)
+  // that log_prob cuts into chunks, which a chain's team may run in
+  // parallel.
+  std::vector<int64_t> row_chunks;
   // Set when a serial compile has a reduce_sum that threads_per_chain > 1
   // might split.
   std::string reduce_sum_notice;

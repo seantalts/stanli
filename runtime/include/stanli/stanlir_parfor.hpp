@@ -25,8 +25,9 @@
 // a run before they sleep, because a gradient evaluation dispatches a
 // forward and a reverse run within microseconds of each other, and waking a
 // sleeping thread costs tens of microseconds on macOS. The caller runs
-// chunks too, and it waits only for the chunks, not for every worker to
-// wake: a worker that wakes after the last chunk is claimed does nothing.
+// chunks too, and it waits only for chunks that a worker has started: a
+// worker that wakes late, or that is busy elsewhere, holds nothing up, and
+// when no worker comes the caller runs every chunk itself.
 #ifndef STANLI_STANLIR_PARFOR_HPP
 #define STANLI_STANLIR_PARFOR_HPP
 
@@ -70,6 +71,37 @@ ParForPartition parfor_partition(int64_t n, int64_t grain,
                                  int64_t max_chunks = kParForMaxChunks,
                                  int64_t max_len = kParForMaxChunkLen);
 
+// The claim word of a ParForTeam: the generation of the last run that was
+// posted and how many of its chunks no thread has claimed yet. The state
+// machine that it follows is written out in stanlir_parfor.cpp; these two
+// functions are its only transitions, and the team does nothing to the word
+// but apply them.
+struct ParForClaim {
+  uint32_t gen = 0;
+  uint32_t left = 0;
+  static constexpr ParForClaim unpack(uint64_t word) {
+    return {static_cast<uint32_t>(word >> 32), static_cast<uint32_t>(word)};
+  }
+  constexpr uint64_t pack() const { return (uint64_t)gen << 32 | left; }
+};
+
+// Post: closed (left 0) -> the next generation with `count` chunks open.
+// The generation wraps around after 2^32 runs.
+constexpr ParForClaim parfor_post(ParForClaim w, uint32_t count) {
+  return {w.gen + 1, count};
+}
+
+// Claim: for a thread that runs chunks of generation `gen`, a word of that
+// generation with chunks left gives up chunk left - 1 and becomes `next`.
+// Returns false (claims nothing) for a closed word or another generation.
+constexpr bool parfor_claim(ParForClaim w, uint32_t gen, ParForClaim* next,
+                            uint32_t* chunk) {
+  if (w.gen != gen || w.left == 0) return false;
+  *next = {gen, w.left - 1};
+  *chunk = w.left - 1;
+  return true;
+}
+
 // A team of threads - 1 workers plus the calling thread.
 class ParForTeam {
  public:
@@ -79,11 +111,15 @@ class ParForTeam {
   ParForTeam& operator=(const ParForTeam&) = delete;
   int threads() const;
   // Runs work(state, i) exactly once for every i in [0, count), on the
-  // calling thread and the workers. Returns when every chunk has finished.
-  // If chunks throw, the other chunks still run, and run() then rethrows
-  // the exception of the lowest such i. A team runs one call at a time:
-  // reentry, from a chunk or from another thread, throws std::logic_error.
-  void run(size_t count, void* state, void (*work)(void*, size_t));
+  // calling thread and at most max_threads - 1 workers. Returns when every
+  // chunk has finished. Workers take chunks as they come; the caller runs
+  // whatever no worker has taken and waits only for chunks that a worker
+  // is running. If chunks throw, the other chunks still run, and run() then
+  // rethrows the exception of the lowest such i. A team runs one call at a
+  // time: reentry, from a chunk or from another thread, throws
+  // std::logic_error.
+  void run(size_t count, void* state, void (*work)(void*, size_t),
+           int max_threads = 1 << 20);
 
  private:
   struct Impl;

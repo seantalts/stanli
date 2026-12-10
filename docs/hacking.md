@@ -204,7 +204,8 @@ Step by step:
 5. **The passes rewrite each program, and AD differentiates it.**
    `run_model_passes` in `stanlir_lower_mir.cpp` sets the order. For
    `log_prob`, fast mode first unrolls small density loops, and every mode
-   then precomputes per-trip data tables (`pass_loop_data_tables`). Both
+   then records its loops once with data known and parameters unknown, and
+   replaces each by a loop over table rows (`pass_loop_data_tables`). Both
    programs then go through `run_stanlir_passes`: dead-code removal,
    splitting of target sums, store forwarding, constant folding and
    loop-invariant hoisting, common-subexpression elimination, the fusion
@@ -215,11 +216,10 @@ Step by step:
    observation collapse in fast mode
    ([`stanlir_collapse.cpp`](../runtime/src/stanlir_collapse.cpp)), and,
    when the build has no JIT or `STANLI_DISABLE_JIT` is set, a pass that
-   turns simple loops into vector ops for the interpreter. In the default
-   tier, stanli then turns a multiply whose only use is an add or a
-   subtract in the same region, together with that add, into one fused
-   multiply-add, in both programs; `STANLI_STRICT=1` keeps CmdStan's
-   order ([TESTING.md](../TESTING.md#three-tiers)). Last, reverse-mode AD
+   turns simple loops into vector ops for the interpreter. stanli then
+   turns a multiply whose only use is an add or a subtract in the same
+   region, together with that add, into one fused multiply-add, in both
+   programs ([TESTING.md](../TESTING.md#three-tiers)). Last, reverse-mode AD
    ([`stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp)) builds the forward
    and backward functions of `log_prob`.
 
@@ -231,8 +231,12 @@ Step by step:
    call. The runner interprets a program until the program has run a
    number of times that its static work decides: once for a long program
    or a loop of unknown length, 16 times for a short one. Then, in a
-   build with the JIT, it switches to the program's Cranelift code.
-   `STANLI_DISABLE_JIT=1` keeps the interpreter. Copies of an `Executor`
+   build with the JIT, a worker thread compiles the program while the
+   runners keep interpreting, and each runner switches to the Cranelift
+   code at the start of its next evaluation once the code is ready. Both
+   give the same bits. When the program has as many runners as the process
+   has cores (chains on every core), the runner that reaches the count
+   compiles instead, so that the worker does not take a core from them. `STANLI_DISABLE_JIT=1` keeps the interpreter. Copies of an `Executor`
    share the program and keep their own parameters, outputs and runner.
 
 7. **Forward, then reverse.** The forward function computes the log
@@ -259,8 +263,9 @@ To follow three small models through these layers, read
 | [`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp), [`callback_compile.cpp`](../runtime/src/callback_compile.cpp) | The one MIR-to-StanLIR lowerer, for whole models, solver callbacks and standalone functions. |
 | [`runtime/src/stanlir_passes.cpp`](../runtime/src/stanlir_passes.cpp), [`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp), [`stanlir_collapse.cpp`](../runtime/src/stanlir_collapse.cpp) | The StanLIR passes. |
 | [`runtime/src/stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp) | Reverse-mode AD on StanLIR, and the SLR1 serialization that the JIT reads. |
-| [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp), [`rust/stanli_jit/`](../rust/stanli_jit/README.md) | Running a program: the `Executor`, the runner, the interpreter, and the Cranelift JIT. |
+| [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp), [`rust/stanli_jit/`](../rust/stanli_jit/README.md), [`stanlir_profile.cpp`](../runtime/src/stanlir_profile.cpp) | Running a program: the `Executor`, the runner, the interpreter, the Cranelift JIT, and the interpreter's op profiler. |
 | [`runtime/src/reduce_sum.cpp`](../runtime/src/reduce_sum.cpp), [`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp), [`whiten.cpp`](../runtime/src/whiten.cpp) | `reduce_sum` child programs and their deterministic parallel loops; the change of variables for Laplace whitening (`whiten_program`). |
+| [`runtime/src/row_kernel.cpp`](../runtime/src/row_kernel.cpp) | The fixed row partition of row-separable kernels (`row_plan`, `Kernel::row_cost`) and the dispatch of their chunks to a chain's team (`row_for`). |
 | [`runtime/kernels/`](../runtime/kernels/) | The kernels: [`densities.cpp`](../runtime/kernels/densities.cpp), [`elementwise.cpp`](../runtime/kernels/elementwise.cpp), [`constrain.cpp`](../runtime/kernels/constrain.cpp), and friends. [`ode.cpp`](../runtime/kernels/ode.cpp) owns the canonical Stan Math solves and the direct all-double coupled RK path. [`matrix_fns.cpp`](../runtime/kernels/matrix_fns.cpp) and [`legacy_fns.cpp`](../runtime/kernels/legacy_fns.cpp) wrap stan-math functions that have no native kernel yet. |
 | [`runtime/include/stanli/mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp) | The MIR interpreter: runs MIR directly, without lowering it. stanli uses it for transformed data at load time, for constrained inits ([`init_interp.cpp`](../runtime/src/init_interp.cpp)), for standalone functions that return a tuple or that the lowerer refuses ([`function.cpp`](../runtime/src/function.cpp)), and in `stanli_check --interp`. |
 | [`runtime/src/rng_draw.cpp`](../runtime/src/rng_draw.cpp) | The RNG draws that the compiled `write_array` and transformed data share. `write_array` has no interpreter: generated quantities lower to StanLIR, or the model is refused. |
@@ -331,6 +336,53 @@ The tools you will reach for most:
   the stage `mir`. `stanli_check` takes the same two as
   `--dump-passes=<list>` and `--dump-dir=<dir>`, and hands them to the
   runtime as `CompileOptions::dump_passes` and `dump_stages`.
+- `STANLI_PROFILE=1`: a developer switch that profiles the interpreter op
+  by op ([`stanlir_profile.hpp`](../runtime/include/stanli/stanlir_profile.hpp)).
+  Every StanLIR runner built afterwards interprets, without the JIT, and
+  counts for each op of each function how often it ran (an op of a block
+  loop once per live lane), its time with and without the ops nested in it,
+  and the tape elements it pushed and popped, and for each loop its trips.
+  At exit it prints a table per function of each program through the
+  diagnostic sink: `forward`, `reverse`, `values` (`log_prob<double>`) and
+  `write_array`, and a solver callback as a program of its own. The tables
+  list the op keys (kind with sub-op, or kernel opcode and call) and the ops
+  with the most self time, the loops with their trips and the keys inside
+  them, the tape by key, the adjoint array zeroed before each sweep and the
+  `AdjZero` work, and the compensated folds: a key ends in ` folded` for a
+  `kCompensated` op and in ` comp` for an op on a compensation cell. When
+  [`stanlir_stage.hpp`](../runtime/include/stanli/stanlir_stage.hpp) is in
+  the build, each op of a forward function also shows its stage
+  (`data@1` is data stage, varying with a depth-1 loop), and the report
+  lists the build- and data-stage ops that run at gradient rate and the ops
+  in a loop deeper than their stage's. `STANLI_PROFILE_OUT=<file>` also
+  writes the profile as JSON lines. A runner without the switch runs the
+  code it ran before: the interpreter has a second instantiation of its
+  dispatch loop, which `InterpRunner::run_or_throw` picks once per
+  evaluation. Times come from the CPU's counter (the TSC on x86-64,
+  `cntvct_el0` on arm64, 1 GHz on an M3 Ultra), and each op's time
+  includes the profiler's own cost, which the first line of each table
+  states (about 5 ns on an M3 Ultra; a sub-microsecond model runs about
+  1.3x slower). `bench_grad MIR DATA [N] --profile [--points-file P]
+  [--profile-out F]` profiles N gradients (by default, a quarter of a
+  second of them) at the file's first point after one warm-up gradient, in
+  every build. [`tools/profile_report.py`](../tools/profile_report.py)
+  `run MODEL` does that for a corpus model at its reference point, `show`
+  prints a saved profile, and `diff` compares two profiles key by key,
+  which is how to find what a regression added. For example, at the parent
+  of ebb142870 bones_model zeroed, read and flushed a 1768-element
+  compensation cell on each of 442 outer trips:
+
+  ```
+  python3 tools/profile_report.py run bones_model --out base.jsonl
+  # rebuild with the change
+  python3 tools/profile_report.py run bones_model --out cand.jsonl
+  python3 tools/profile_report.py diff base.jsonl cand.jsonl --role reverse
+  island p0 reverse: base 608.604 us/run, candidate 272.202 us/run (2.24x faster)
+    key                                   base count  cand count   base us   cand us  delta us  base elems  cand elems
+    AdjZero comp                               886.0         2.0   124.869     0.069  -124.801     1562938          26
+    AdjAccum.Whole                             443.0         1.0   117.270     0.017  -117.253      781469          13
+    AdjRead comp                               443.0         1.0    86.931     0.012   -86.919      781469          13
+  ```
 - [`verify_refs.py`](../tools/verify_refs.py): replay the whole model
   corpus against recorded CmdStan values and report write_array coverage.
   Runs in CI; `--wa-headers` compares column names with a live CmdStan.
@@ -483,9 +535,19 @@ code after the number of runs described in
 [Life of a gradient](#life-of-a-gradient), and falls back to the
 interpreter, with a recorded reason, when the build, the process or the
 program rules generated code out. `STANLI_DISABLE_JIT=1` interprets every
-program, `STANLI_JIT_FORCE=1` compiles every program, and
-`STANLI_JIT_STATS=1` prints one line per compilation and a summary at exit.
-These three work in every build. The README of the crate lists where the
+program, `STANLI_JIT_FORCE=1` compiles every program before its first run,
+`STANLI_JIT_SYNC=1` compiles on the thread that reaches the run count
+instead of on the worker thread, and `STANLI_JIT_STATS=1` prints one line
+per compilation and a summary at exit. These four work in every build. A
+solver callback, and every program on Windows, compiles on the calling
+thread. On Windows the JIT is opt-in, and a worker thread has no safe end
+yet: FreeLibrary (R's `dyn.unload`) runs the DLL's exit handlers under the
+loader lock, and a thread needs that lock to exit, so joining the worker
+there deadlocks. The known way out is a worker that holds a reference to
+its own DLL and ends with `FreeLibraryAndExitThread`; it is not built or
+tested yet. At process exit Windows ends the other threads first, so only
+unloading is the problem. `bench_grad` compiles on the calling thread too, except with
+`--prep`, so that its warm timings measure compiled code. The README of the crate lists where the
 generated code and the interpreter can differ.
 
 ODE right-hand sides have two paths. For active sensitivities, the
@@ -787,7 +849,7 @@ read through `debug_env()` in
 are `STANLI_NO_COLLAPSE`, `STANLI_NO_DATA_PRELOAD`,
 `STANLI_NO_ODE_DIRECT_RK`, `STANLI_NO_QUADRATURE_DIRECT`,
 `STANLI_DISABLE_FUSED_GLM`, `STANLI_NO_ACCELERATE`, `STANLI_PARALLEL_WA`,
-`STANLI_DUMP_PASSES` and `STANLI_EXECUTION_REPORT`. Build and tool
+`STANLI_DUMP_PASSES`, `STANLI_EXECUTION_REPORT` and `STANLI_PROFILE`. Build and tool
 variables such as `STANLI_JOBS` are not. CMake's
 `STANLI_DEBUG_SWITCHES` compiles them in. It defaults to OFF, which is what
 the wheels, the R runtime and the browser builds ship: there a set switch is
@@ -795,10 +857,10 @@ ignored, with a one-time notice. `tools/dev_setup.sh` configures both of its
 builds ON. Tests that set a switch carry the CTest label `debug_switches`. In
 an OFF build a case that needs a switch skips itself and the rest of the test
 runs; tests where no case can run are disabled. `ctest -L debug_switches` runs
-them all in an ON build. See [Tests that need developer switches](#tests-that-need-developer-switches). `STANLI_NO_INTERPRETER`, `STANLI_ISA`, `STANLI_NO_FUSED_DENSITY`,
-`STANLI_STRICT` and the three JIT switches (`STANLI_DISABLE_JIT`,
-`STANLI_JIT_FORCE`, `STANLI_JIT_STATS`) are not developer switches and work
-in every build.
+them all in an ON build. See [Tests that need developer switches](#tests-that-need-developer-switches). `STANLI_NO_INTERPRETER`, `STANLI_ISA`, `STANLI_NO_FUSED_DENSITY`
+and the four JIT switches (`STANLI_DISABLE_JIT`,
+`STANLI_JIT_FORCE`, `STANLI_JIT_SYNC`, `STANLI_JIT_STATS`) are not developer
+switches and work in every build.
 
 `tools/build_jobs.sh` caps parallelism by CPU count and usable RAM: 4 GiB
 per concurrent Stan Math compile on macOS and Windows, 6 GiB elsewhere,
@@ -836,9 +898,10 @@ runs in CI on every push, and
 [`tools/wasm_check.sh`](../tools/wasm_check.sh) drives the same replay
 through the WASM build. A change that claims to be a pure refactor
 should leave the replay's worst-deviation line exactly as it found it.
-For kernel changes, see [the rule in `TESTING.md`](../TESTING.md#the-rule):
-every value within 10 ULP of CmdStan or listed in the ULP ledger, and no more
-than 2 ULP of movement from a change that does not reorder a sum.
+For kernel changes, see [the default tier in `TESTING.md`](../TESTING.md#the-default-tier):
+every value within the default gate of its true value, or within 10 ULP of
+CmdStan, and no more than 2 ULP of movement from a change that does not
+reorder a sum.
 
 To add a CRAN package, put its `.stan`/`.json` pairs, a README and
 `licenses/` in `tests/<package>/` and its generator in
@@ -953,86 +1016,39 @@ generated-quantities coverage, run the verifier with `--wa-report`.
 For a live CmdStan column-name comparison, use `--wa-headers deps/cmdstan`.
 Both modes default to `build-rel/stanli_check`. For any
 performance claim, measure before and after with `bench_grad` for
-evaluation work, or with `STANLI_PROFILE_PREP=1` for compilation;
+evaluation work, or with `STANLI_PROFILE_PREP=1` for compilation; to see
+where an evaluation's time goes, compare `bench_grad --profile` before and
+after (`tools/profile_report.py diff`);
 [`docs/benchmarks.md`](benchmarks.md) has the harnesses. When the question is
 what a pass did rather than what it cost, compare the output of
 `execution_manifest --program` before and after the change.
 
 ### Updating the ULP ledger
 
-[`tests/ulp_ledger.json`](../tests/ulp_ledger.json) lists every value that is
-more than 10 ULP from CmdStan ([TESTING.md](../TESTING.md#the-rule)). It is
-the only place that allows a value to be farther from CmdStan. Its keys
-are the platform, then the corpus, then the model. The corpus is `main` or the
-name of a local corpus, with ` --fixture-passes` added for a replay that
-compiles with the O1 passes of the MIR fixtures.
-
-An entry covers one value, such as `lp`, `grad[3]` or `wa mu.2`. When a model
-has more than 8 such values of one kind, one `grad` or `wa` entry covers every
-value of that kind that has no entry of its own.
-
-Each entry has three fields:
-
-- `bound` is the largest distance measured, in ULP.
-- `reason` is the cause.
-- `closer` says which engine is closer to the 80-digit value. It is `stanli`,
-  `cmdstan` or `unknown`.
-
-The ledger's `true_values` key holds the true values
-([TESTING.md](../TESTING.md#true-values)). They do not depend on the
-platform, so its keys are the corpus, then the model, then the label of a
-platform entry. Each entry has four fields, and may have a fifth:
+[`tests/ulp_ledger.json`](../tests/ulp_ledger.json) holds the true values
+([TESTING.md](../TESTING.md#true-values)) under its `true_values` key. They
+do not depend on the platform, so its keys are the corpus, then the model,
+then the label of an entry: one value, such as `lp`, `grad[3]` or `wa mu.2`,
+or a `grad` or `wa` entry that covers several values of that kind. Each
+entry has four fields, and may have a fifth:
 
 - `points` maps each point to the values that the entry covers there. Each
   value has the true value as a decimal string (`value`) and the scale `S`
-  of its distance (`scale`). An entry for one value has one value per point.
-  A `grad` or `wa` entry lists every value that it covered when the tool
-  wrote it. A point where `S` is 0 has no values, and the check against
-  CmdStan stays on for it.
+  of its distance (`scale`). A `grad` or `wa` entry lists every value that
+  it covered when the tool wrote it. A point where `S` is 0 has no values.
 - `bound` is the largest distance of stanli from the true value, in ULP of
   `S`, over the points.
 - `method` is `fd` for a gradient entry (a full finite-difference gradient)
   and `direct` for `lp` and outputs.
-- `platform` is where the bound was measured. It must have the platform
-  entry, with `closer` set to `stanli`.
+- `platform` is where the bound was measured.
 - `platform_bounds`, when present, maps a platform to the largest distance
   that a replay there measured, an integer over 10. That platform uses it
   in place of `bound`. It is for a value that amplifies one rounding of a
   libm function, which rounds differently on each platform.
 
 After you change the ledger, run `python3 tools/gen_docs.py` to rewrite the
-table in TESTING.md.
-
-The bounds come only from a tool run:
-
-    tools/verify_refs.py deps/posteriordb --update-ulp-ledger
-    tools/verify_refs.py --corpus NAME [--fixture-passes] --update-ulp-ledger
-
-The run writes nothing unless every model passes every gate, including the
-ledger's current bounds. It lowers an entry to the new measurement and
-deletes an entry that is back within 10. It never raises a bound: a value
-over its bound fails the replay, and raising it means editing the entry by
-hand in a commit that says why. A model that fails the ULP gate or the
-true-value gate lists every failing value of all three points, one per line,
-with stanli's value, the reference, the measured distance and the bound, so
-one run gives every number that the entries need. If more than 50 values
-fail, it lists the 50 worst and gives the largest distance of each entry.
-A replay that measures half the bound or less prints a `ULP LEDGER` note
-asking for a rerun to tighten it.
-
-The gate holds a model on the platform that recorded its CmdStan reference,
-and holds the `fixtures` corpus on every platform. A platform or corpus with
-no section has no exceptions, and the runs above write entries only for the
-models that the gate holds there. On Linux x86-64 one entry must hold for
-the Clang and the GCC references, so a run there never lowers or deletes an
-entry: run both builds and keep the larger bound.
-
-The run does not hold a value with a true value to CmdStan, so it never
-lowers, deletes or adds a platform entry for that value. It lowers the bound
-of a true value to the new measurement, but only on the platform in the
-entry's `platform` field. A replay that measures half that bound or less
-prints a `TRUE VALUE` note. To fill `true_values` from a set of 80-digit
-results, run
+tables in TESTING.md. To refresh the entries from a set of 80-digit results,
+run
 
     PYTHONPATH=... tools/hp/ledger_accuracy.py HP_DIR --write-true-values
 
@@ -1040,10 +1056,10 @@ on macOS arm64 ([tools/hp](../tools/hp/README.md#the-ulp-ledger)). It keeps
 the entries' `platform_bounds`.
 
 A replay prints one `TRUTH_MEASURED` line, a JSON object, for each entry
-that is farther from its true value than the bound on that platform allows.
-A replay that is over the 1e-9 limit at one point still runs the other
-points, so one run measures every value. To set the platform bounds from
-the logs of a CI run, give it the logs of every leg of one platform:
+that fails the default gate on that platform. A replay that is over the
+1e-9 limit at one point still runs the other points, so one run measures
+every value. To set the platform bounds from the logs of a CI run, give it
+the logs of every leg of one platform:
 
     tools/verify_refs.py --truth-bounds-from LOG...
 
@@ -1051,33 +1067,6 @@ It raises each bound to the largest distance over the logs, so a Linux
 x86-64 bound holds for the GCC and the Clang build, and it never lowers
 one. It writes nothing if a line names a value without a true value or a
 value that stanli gave no finite answer for.
-
-A value over 10 that no entry covers fails the gate, so a
-model that is new to the corpus, or a value that moved for a known reason,
-gets its entries from a separate run:
-
-    tools/verify_refs.py deps/posteriordb MODEL... --add-ulp-entries REASONS.json
-
-`REASONS.json` maps each named model to `{label: reason}`. The run replays
-those models without their ULP gate, and every other model with it, and
-replaces the named models' entries. The same run raises an entry of a model
-that has moved for a known reason, because the ledger cannot tell that from
-a regression: only the person who names the model can. A value over 10
-needs a reason in the file, unless the model has an entry for it that the
-value is within, which keeps its reason. The run writes nothing unless every
-model passes the other gates and every value over 10 has a reason, and no
-reason names a value within 10. A first run with an empty `{}` per model
-lists the values that need one.
-`--corpus NAME` takes the same flag.
-`REASONS.json` may also give `{"reason": ..., "closer": ...}` for a label. A
-plain string means `closer` is `unknown`. Score an entry against the 80-digit
-value with [`tools/hp/ledger_accuracy.py`](../tools/hp/README.md).
-
-On Linux x86-64 the 10 ULP rule against CmdStan holds for the brms models,
-which have CmdStan references recorded there, and for the `fixtures` corpus.
-Other platforms check only the `fixtures` corpus in ULP.
-The check against true values runs on every platform, with the platform's
-own bound where the entry has one.
 
 ### Tests that need developer switches
 

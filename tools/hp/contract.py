@@ -16,15 +16,15 @@ directional derivative along a unit vector. If S is 0 (t is exactly 0 and
 nothing is sensitive), y must be within K subnormal steps of 0.
 
 With A = 0 the bound is K * U * |t| = 20 * 2^-53 * |t|, between 10 and 20
-ULP of t: the strict tier's 10 ULP, measured from the true value.
+ULP of t.
 
-The second clause nests the strict tier in this one: a finite CmdStan value c
-that y is within STRICT_ULPS ULP of (the strict rule, measured from c) always
-passes, as `cmdstan`, even when c is itself farther from t than K * U * S.
-Without it, t = 1000, c = t * (1 + 25 U) and y = c + 8 ULP would fail a
-value that the strict tier accepts. The price of the nesting is that a y
-that matches CmdStan passes even where t is wrong, so the checks on the
-oracle itself (--dps-check and the 80-digit tests) carry that risk.
+By the second clause, a finite CmdStan value c that y is within CMDSTAN_ULPS
+ULP of always passes, as `cmdstan` with the reason "cmdstan_ulps", even when
+c is itself farther from t than K * U * S. Without it, t = 1000,
+c = t * (1 + 25 U) and y = c + 8 ULP would fail a value that differs from
+CmdStan only by rounding. The price is that a y that matches CmdStan passes
+even where t is wrong, so the checks on the oracle itself (--dps-check and
+the 80-digit tests) carry that risk.
 
 A value whose A exceeds KAPPA_CAP * B is ill-conditioned: the bound would be
 looser than the corpus benchmark's 1e-9 gate (K * U * KAPPA_CAP = 1.2e-9),
@@ -44,7 +44,7 @@ from fractions import Fraction
 U = 2.0 ** -53
 K = 20
 KAPPA_CAP = 2 ** 19
-STRICT_ULPS = 10
+CMDSTAN_ULPS = 10
 SUBNORMAL = 2.0 ** -1074
 
 VERDICTS = ("pass", "cmdstan", "method", "ill_conditioned", "fail")
@@ -124,10 +124,10 @@ def check(y, t, A=0.0, floor=0.0, cmdstan=None, method=False):
     if err <= tol:
         return dict(out, verdict="pass")
     if cmdstan is not None and _cls(cmdstan) == "finite":
-        # The strict tier is nested in this one: within 10 ULP of CmdStan.
+        # Within 10 ULP of CmdStan passes.
         sdist = abs(yf - to_fraction(cmdstan))
-        if sdist <= STRICT_ULPS * Fraction(math.ulp(float(cmdstan))):
-            return dict(out, verdict="cmdstan", reason="strict",
+        if sdist <= CMDSTAN_ULPS * Fraction(math.ulp(float(cmdstan))):
+            return dict(out, verdict="cmdstan", reason="cmdstan_ulps",
                         cmdstan_err=float(abs(to_fraction(cmdstan) - tf)))
         cerr = float(abs(to_fraction(cmdstan) - tf))
         out["cmdstan_err"] = cerr
