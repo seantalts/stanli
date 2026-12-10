@@ -2117,6 +2117,22 @@ int prune_carried(Module& m, uint32_t fn_idx) {
       set_ins(m, yb, keep_mask(ins_of(m, ybop), need_f, 1));
       set_ins(m, ya, keep_mask(ins_of(m, yaop), need_c));
       pruned += dead;
+    } else if (op.kind == OpKind::If && op.n_regions == 2 && op.n_out > 0) {
+      const RegionId rt = op.region_id(0), re = op.region_id(1);
+      if (m.region(rt).ops.empty() || m.region(re).ops.empty()) continue;
+      const OpId yt = m.region(rt).ops.back(), ye = m.region(re).ops.back();
+      const Op ytop = m.op(yt), yeop = m.op(ye);
+      if (ytop.kind != OpKind::Yield || yeop.kind != OpKind::Yield) continue;
+      const size_t n = op.n_out;
+      if (ytop.n_in != n || yeop.n_in != n) continue;
+      vector<uint8_t> need(n, 0);
+      for (size_t k = 0; k < n; ++k) need[k] = I.n_uses(m.out(op, (int)k)) > 0;
+      const int dead = (int)std::count(need.begin(), need.end(), 0);
+      if (dead == 0) continue;
+      set_outs(m, oi, keep_mask(outs_of(m, op), need));
+      set_ins(m, yt, keep_mask(ins_of(m, ytop), need));
+      set_ins(m, ye, keep_mask(ins_of(m, yeop), need));
+      pruned += dead;
     }
   }
   return pruned;
@@ -7684,7 +7700,7 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
 }
 
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
-  for (int round = 0; round < 4; ++round) {
+  for (int round = 0; round < 8; ++round) {
     int changed = fold_control(m, fn_idx, stats);
     const int pruned = prune_carried(m, fn_idx);
     if (stats) stats->carried_pruned += pruned;

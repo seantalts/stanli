@@ -3469,8 +3469,11 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
     throw std::logic_error(
         "StanLIR: a reverse sweep needs a successful forward first");
   const uint64_t zero_start = prof_ ? profile_ticks() : 0;
-  zero_values(adj_.data(), adj_.size());
-  if (prof_) note_zeroed((int64_t)adj_.size(), zero_start);
+  const Function& bwd = m_.functions[ad_.bwd_fn];
+  const int64_t n_zero =
+      bwd.n_adj_entry >= 0 ? bwd.n_adj_entry : (int64_t)adj_.size();
+  zero_values(adj_.data(), (size_t)n_zero);
+  if (prof_) note_zeroed(n_zero, zero_start);
   if (frame_.multi_sweep)
     frame_.tape.rewind_cursors();
   else

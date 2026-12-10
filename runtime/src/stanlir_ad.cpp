@@ -186,6 +186,9 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
   s.forward = k->forward;
   s.backward = k->backward;
   s.primal_reads = k->primal_reads;
+  if (s.primal_reads == nullptr &&
+      has_op_trait(opcode, op_trait::kBackwardValueFree))
+    s.primal_read_mask = 0;
   s.idata = std::move(idata);
   s.udata = std::move(udata);
   for (size_t j = 0; j < in_len.size(); ++j) s.in_len[j] = in_len[j];
@@ -2021,6 +2024,7 @@ bool ReverseAd::many(AdjMode mode, const std::vector<ValueId>& ins, int k) {
   if (comp.v == kNone) return false;
   for (const auto& p : pending_)
     if (p.second.v == comp.v) return true;
+  b_.emit(OpKind::AdjZero, 0, {comp}, {}, 0, 0, kEffect);
   pending_.push_back({dst, comp});
   return true;
 }
@@ -2430,23 +2434,53 @@ void ReverseAd::assign_cells() {
   class_id_.assign(m_.types.size(), kNone);
   fn.val_to_adj_cell.assign(m_.types.size(), kNone);
   fn.adj_cell_offset.clear();
+  auto lca = [&](RegionId a, RegionId b) {
+    while (a != b) {
+      if (info_.region_depth[a.v] > info_.region_depth[b.v])
+        a = info_.region_parent[a.v];
+      else if (info_.region_depth[b.v] > info_.region_depth[a.v])
+        b = info_.region_parent[b.v];
+      else {
+        a = info_.region_parent[a.v];
+        b = info_.region_parent[b.v];
+      }
+    }
+    return a;
+  };
+  // Compute each cell class's LCA owning region across all its values.
+  std::vector<uint32_t> roots;
   std::map<uint32_t, RegionId> class_owner;  // root -> owning region
-  int64_t offset = 0;
   for (size_t v = 0; v < m_.types.size(); ++v) {
     if (!info_.defined[v] || !active(m_, ValueId{(uint32_t)v}) || va_[v])
       continue;
     const uint32_t root = cell_class(ValueId{(uint32_t)v});
-    if (class_id_[root] == kNone) {
-      class_id_[root] = (uint32_t)fn.adj_cell_offset.size();
-      fn.adj_cell_offset.push_back(offset);
-      offset += m_.types[root].size();
-    }
-    fn.val_to_adj_cell[v] = class_id_[root];
     const RegionId r = info_.def_region[v];
     auto it = class_owner.find(root);
-    if (it == class_owner.end() ||
-        info_.region_depth[r.v] < info_.region_depth[it->second.v])
+    if (it == class_owner.end()) {
+      roots.push_back(root);
       class_owner[root] = r;
+    } else {
+      it->second = lca(it->second, r);
+    }
+  }
+  // Place top-level cells (owned by fn.body) first in [0, fn.n_adj_entry) so
+  // run_backward zeroes them in one contiguous pass; region-owned cells sit
+  // after and are zeroed lazily by AdjZero when their owning region runs.
+  int64_t offset = 0;
+  auto assign_root = [&](uint32_t root) {
+    class_id_[root] = (uint32_t)fn.adj_cell_offset.size();
+    fn.adj_cell_offset.push_back(offset);
+    offset += m_.types[root].size();
+  };
+  for (uint32_t root : roots)
+    if (class_owner[root] == fn.body) assign_root(root);
+  fn.n_adj_entry = offset;
+  for (uint32_t root : roots)
+    if (class_owner[root] != fn.body) assign_root(root);
+  for (size_t v = 0; v < m_.types.size(); ++v) {
+    if (!info_.defined[v] || !active(m_, ValueId{(uint32_t)v}) || va_[v])
+      continue;
+    fn.val_to_adj_cell[v] = class_id_[cell_class(ValueId{(uint32_t)v})];
   }
   fn.n_adj_cells = (uint32_t)fn.adj_cell_offset.size();
   fn.n_adj = offset;
@@ -2915,7 +2949,7 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
     if (active(m_, t.src) &&
         (!active(m_, t.dst) || cell_class(t.src) != cell_class(t.dst)))
       release(t.src);
-  if (repeated)
+  if (r != m_.functions[fn_idx_].body)
     for (ValueId v : owned_[r.v])
       if (!carried.count(cell_class(v)))
         b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
@@ -3516,6 +3550,7 @@ AdResult ReverseAd::run() {
     bwd.val_to_adj_cell = s.val_to_adj_cell;
     bwd.adj_cell_offset = s.adj_cell_offset;
     bwd.n_adj = s.n_adj;
+    bwd.n_adj_entry = s.n_adj_entry;
     bwd.comp_cell = s.comp_cell;
     bwd.val_to_adj_cell.resize(m_.types.size(), kNone);
     Function& fwd_fn = m_.functions[res.fwd_fn];

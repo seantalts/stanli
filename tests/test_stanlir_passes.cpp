@@ -5121,6 +5121,40 @@ void test_failed_block_loop_frame() {
   expect_match("failed block loop: lp_comp", a.lp_comp, b.lp_comp, 0.0);
 }
 
+void test_prune_dead_if_outputs() {
+  const Prog before = build([](Builder& b) {
+    const ValueId x = b.param(Type::vec(16));
+    const ValueId cond =
+        b.cmp(CmpOp::Gt, b.extract(x, {i32(b, 0)}), b.constant(0.0));
+    const auto r = b.if_else(
+        cond,
+        [&] {
+          const ValueId dead_vec = b.unary(UnaryOp::Exp, x);
+          return std::vector<ValueId>{b.reduce(ReduceOp::Sum, x), dead_vec};
+        },
+        [&] {
+          const ValueId dead_vec = b.unary(UnaryOp::Sin, x);
+          return std::vector<ValueId>{b.reduce(ReduceOp::Sum, x), dead_vec};
+        });
+    b.target_add(r[0]);
+  });
+  Prog after = before;
+  PassStats st;
+  pass_dce_and_cleanup(after.m, after.fn, &st);
+  expect_true("dead if output pruned", st.carried_pruned >= 1);
+  // Both unused Unary ops inside the If branches should also be removed.
+  expect_count("no remaining Unary ops", count(after, OpKind::Unary), 0);
+  int if_outs = 0;
+  for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops)
+    if (after.m.op(oi).kind == OpKind::If) if_outs += after.m.op(oi).n_out;
+  expect_count("If keeps only live output", if_outs, 1);
+  check_parity("prune_dead_if_outputs", before, after,
+               {{0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -0.1, 0.2,
+                 0.3, -0.4, 0.5, 0.6},
+                {-0.1, 0.2, -0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -0.1,
+                 0.2, 0.3, -0.4, 0.5, 0.6}});
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -5185,6 +5219,7 @@ int main() {
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},
       {"failed_block_loop_frame", test_failed_block_loop_frame},
+      {"prune_dead_if_outputs", test_prune_dead_if_outputs},
   };
   for (const auto& c : cases) {
     const int before = failures;

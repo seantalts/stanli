@@ -559,6 +559,37 @@ bool has_effect(const mir::Expr& e, const FunMap* funs,
   return false;
 }
 
+// Whether a statement or any user function it calls contains a While loop.
+// Unrolling a For around such a body duplicates the While loop (and its
+// state, containers, and code size) without enabling loop vectorization.
+bool has_while(const mir::Expr& e, const FunMap* funs,
+               std::set<std::string>* seen);
+bool has_while(const mir::Stmt& s, const FunMap* funs,
+               std::set<std::string>* seen) {
+  if (s.kind == mir::Stmt::While) return true;
+  bool found = false;
+  mir::for_each_expr(s, [&](const mir::Expr& e) {
+    found = found || has_while(e, funs, seen);
+  });
+  for (const mir::Stmt& child : s.body)
+    found = found || has_while(child, funs, seen);
+  return found;
+}
+bool has_while(const mir::Expr& e, const FunMap* funs,
+               std::set<std::string>* seen) {
+  if (e.kind == mir::Expr::FunApp && e.fn_lib == mir::Expr::Lib::UserDefined &&
+      funs) {
+    const std::string key = mir::function_key(e);
+    const auto f = funs->find(key);
+    if (f != funs->end() && seen->insert(key).second)
+      for (const mir::Stmt& st : f->second->body)
+        if (has_while(st, funs, seen)) return true;
+  }
+  for (const mir::Expr& a : e.args)
+    if (has_while(a, funs, seen)) return true;
+  return false;
+}
+
 struct Binding {
   Val val;
   // CmdStan holds the variable as a var.
@@ -1945,8 +1976,12 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
   if (known_trips) {
     const int64_t trips =
         std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1);
-    rolled_outcomes_ = !opts.in_write_array && carries_state(s) &&
-                       trips * mir_nodes(s) >= kRolledOutcomeMin;
+    std::set<std::string> seen_while;
+    const bool body_while = has_while(body, funs_, &seen_while);
+    rolled_outcomes_ =
+        !opts.in_write_array &&
+        (body_while ||
+         (carries_state(s) && trips * mir_nodes(s) >= kRolledOutcomeMin));
     t_rolled_loop = self;
     t_rolled_mark = t_int_loops.size();
     // A loop that may exit early leaves its flags and results unknown
