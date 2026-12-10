@@ -37,6 +37,7 @@ committed; --check fails if it differs from what this build would emit
 (the test_stdlib_generated ctest).
 """
 import argparse
+import os
 import json
 import pathlib
 import re
@@ -161,6 +162,9 @@ def parse_source(path, table):
 # ------------------------------------------------------- lowering a probe
 
 def probe_tool():
+    named = os.environ.get("STANLI_VECTORIZE_PROBE")
+    if named:
+        return pathlib.Path(named)
     out = subprocess.check_output(
         ["bash", "-c", "source tools/stanc_embed/provenance.sh && stanc_embed_dir"],
         cwd=REPO, text=True).strip()

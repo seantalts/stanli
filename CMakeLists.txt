@@ -2310,10 +2310,21 @@ if(Python3_Interpreter_FOUND)
   endif()
   # The committed C++ of the standard-library densities (runtime/stdlib/gen)
   # is what this build's pipeline emits from runtime/stdlib/*.stan.
-  add_test(NAME test_stdlib_generated
-           COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/gen_stdlib.py
-                   ${CMAKE_BINARY_DIR} --check
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # The emitter lowers each family with the vectorize probe built beside
+  # the embedded object. The generated text is the same on every platform,
+  # so the builds that have the probe check it; Windows does not build one.
+  if(NOT WIN32)
+    add_test(NAME test_stdlib_generated
+             COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/gen_stdlib.py
+                     ${CMAKE_BINARY_DIR} --check
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    if(STANLI_EMBED_OBJECT)
+      get_filename_component(_stanli_embed_dir "${STANLI_EMBED_OBJECT}"
+                             DIRECTORY)
+      set_tests_properties(test_stdlib_generated PROPERTIES ENVIRONMENT
+        "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
+    endif()
+  endif()
   add_test(NAME test_check_interp
            COMMAND ${Python3_EXECUTABLE} tests/test_check_interp.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
