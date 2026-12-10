@@ -3262,7 +3262,8 @@ void ReverseAd::clone_into(RegionId src, RegionId dst, bool emit_yield) {
       push_saves();
       yielded = true;
       if (emit_yield)
-        m_.region(dst).ops.push_back(opt_.joint ? clone_op_for_joint(op) : oi);
+        m_.region(dst).ops.push_back(
+            (opt_.joint && op.n_in > 0) ? clone_op_for_joint(op) : oi);
       continue;
     }
     if (op.kind == OpKind::For && fused_for_[oi.v]) {
@@ -3287,7 +3288,7 @@ void ReverseAd::clone_into(RegionId src, RegionId dst, bool emit_yield) {
       op.flags |= kEffect;
       changed = true;
     }
-    if (opt_.joint) {
+    if (opt_.joint && (changed || op.n_in > 0)) {
       m_.region(dst).ops.push_back(clone_op_for_joint(op));
     } else if (changed) {
       const OpId added = m_.add_op(op);
