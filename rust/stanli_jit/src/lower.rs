@@ -44,8 +44,7 @@ use crate::slr1_gen::{
     adj, bin, call, cast, cmp, special, ternary, un, DESCENDING, DIV_SAFE_GROUPING, DYN_FORWARD,
     DYN_RANGE, FMA_CONTRACTED, FMA_NEG_ADDEND, FMA_NEG_PRODUCT, FOR_REVERSE, GATHER_RUN,
     IF_PUSH_BIT, INSERT_RUN, INSERT_SAVE_OLD, K_COMPENSATED, LOG1P_CHECKED, LOOP_PUSH_TRIP,
-    RULE_NEG_ADDEND,
-    RULE_NEG_PRODUCT,
+    RULE_NEG_ADDEND, RULE_NEG_PRODUCT,
 };
 use crate::{fns, Options, ERR_BAD_IR, ERR_INTERNAL, ERR_RELOC, ERR_TOO_LARGE, ERR_UNSUPPORTED};
 use crate::{FLAG_VERIFY_IR, NO_ENTRY};
@@ -4384,7 +4383,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let dst = self.b.ins().iadd(dst, sh);
                         let f = self.fn_ptr(fns::BULK_ZERO);
                         let k = self.iconst(n);
-                        self.b.ins().call_indirect(self.sigs.bulk_zero, f, &[dst, k]);
+                        self.b
+                            .ins()
+                            .call_indirect(self.sigs.bulk_zero, f, &[dst, k]);
                     } else if n >= 2 * COPY_CHUNK && self.unpromoted(c, lv) {
                         let zeros = self.b.ins().splat(F64X2, zero);
                         self.each_x2(
@@ -6391,7 +6392,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     need(3)?;
                     let idx = self.m.input(o, 2);
                     if self.len(idx) != 1 || lv < 1 {
-                        return bad(oi, o, "a run insert pullback takes one start and non-empty value");
+                        return bad(
+                            oi,
+                            o,
+                            "a run insert pullback takes one start and non-empty value",
+                        );
                     }
                     let im = self.vm(idx);
                     let start = self.run_start_of(idx, im, lv, size)?;
@@ -6415,7 +6420,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let k = self.iconst(lv);
                         self.bulk2(fns::BULK_ADD_ADJ, dst, src, k);
                         let f = self.fn_ptr(fns::BULK_ZERO);
-                        self.b.ins().call_indirect(self.sigs.bulk_zero, f, &[src, k]);
+                        self.b
+                            .ins()
+                            .call_indirect(self.sigs.bulk_zero, f, &[src, k]);
                     } else if lv >= 2 * COPY_CHUNK
                         && disjoint
                         && self.unpromoted(cv, lv)
