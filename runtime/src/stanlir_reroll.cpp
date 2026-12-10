@@ -321,8 +321,8 @@ class Reroller {
     std::vector<Chain> chains;
     const auto insert_at = [&](size_t p) {
       const Op op = m_.op(body_ops_[p]);
-      return op.kind == OpKind::Insert && op.n_out == 1 &&
-             indexable(m_.type(m_.in(op, 0))) &&
+      return op.kind == OpKind::Insert && !(op.law & kInsertRun) &&
+             op.n_out == 1 && indexable(m_.type(m_.in(op, 0))) &&
              op.n_in == 2 + m_.type(m_.in(op, 0)).rank;
     };
     for (size_t p = 0; p < body_ops_.size(); ++p) {
@@ -719,17 +719,20 @@ class Reroller {
     // A gather of a gather by constant indices reads the first gather's
     // source once.
     if (const std::optional<Op> g = def(base))
-      if (g->kind == OpKind::Gather && g->law == 0 && g->n_in == 2)
-        if (const std::optional<Op> c = def(m_.in(*g, 1)))
+      if (g->kind == OpKind::Gather && (g->law == 0 || g->law == kGatherRun) &&
+          g->n_in == 2)
+        if (const std::optional<Op> c = def(m_.in(*g, 1))) {
+          const bool is_run = (g->law & kGatherRun) != 0;
           if (c->kind == OpKind::Const &&
-              m_.type(m_.in(*g, 1)).size() == bt.size()) {
+              m_.type(m_.in(*g, 1)).size() == (is_run ? 1 : bt.size())) {
             const ValueId src = m_.in(*g, 0);
             const int64_t src_len = m_.type(src).size();
             bool ok = m_.type(src).size_class == SizeClass::Static &&
                       m_.type(src).elem == Elem::F64;
             std::vector<int32_t> composed;
             for (int32_t i : idx) {
-              const double j = m_.pool[c->aux + (uint32_t)i];
+              const double j = is_run ? m_.pool[c->aux] + (double)i
+                                      : m_.pool[c->aux + (uint32_t)i];
               ok &= j >= 0 && j < (double)src_len;
               composed.push_back((int32_t)j);
             }
@@ -738,6 +741,7 @@ class Reroller {
               idx = std::move(composed);
             }
           }
+        }
     const Type st = m_.type(base);
     bool run = true;
     for (int64_t k = 1; k < n; ++k) run &= idx[(size_t)k] == idx[0] + k;
@@ -1222,7 +1226,8 @@ class Reroller {
     }
     if (const ValueId v = wide_op(xs, w, depth); v.valid()) return v;
     const std::optional<Op> g0 = def(xs[0]);
-    if (g0 && g0->kind == OpKind::Gather && g0->law == 0 && g0->n_in == 2) {
+    if (g0 && g0->kind == OpKind::Gather &&
+        (g0->law == 0 || g0->law == kGatherRun) && g0->n_in == 2) {
       const ValueId base = m_.in(*g0, 0);
       const Type bt = m_.type(base);
       bool ok = bt.size_class == SizeClass::Static && bt.elem == Elem::F64 &&
@@ -1230,13 +1235,16 @@ class Reroller {
       std::vector<int32_t> idx;
       for (size_t l = 0; ok && l < n; ++l) {
         const std::optional<Op> g = def(xs[l]);
-        ok = g && g->kind == OpKind::Gather && g->law == 0 && g->n_in == 2 &&
+        ok = g && g->kind == OpKind::Gather &&
+             (g->law == 0 || g->law == kGatherRun) && g->n_in == 2 &&
              m_.in(*g, 0) == base;
+        const bool is_run = ok && (g->law & kGatherRun) != 0;
         const std::optional<Op> c = ok ? def(m_.in(*g, 1)) : std::nullopt;
         ok = ok && c && c->kind == OpKind::Const &&
-             m_.type(m_.in(*g, 1)).size() == w;
+             m_.type(m_.in(*g, 1)).size() == (is_run ? 1 : w);
         for (int64_t j = 0; ok && j < w; ++j) {
-          const double i = m_.pool[c->aux + (uint32_t)j];
+          const double i = is_run ? m_.pool[c->aux] + (double)j
+                                  : m_.pool[c->aux + (uint32_t)j];
           ok = i >= 0 && i < (double)bt.size() && i == (double)(int32_t)i;
           idx.push_back((int32_t)i);
         }

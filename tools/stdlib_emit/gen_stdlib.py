@@ -88,17 +88,19 @@ def read_table(manifest):
         if line.startswith("unlisted "):
             die(f"{line.split()[1]} has an args row but is not in "
                 "STANLI_STDLIB_DENSITY_LIST")
-        m = re.match(r'family (\w+) opcode=\w+ arity=(\d+) '
-                     r'(?:checks=(\w+) args=(.*)|no-args-row)$', line)
+        m = re.match(r'family (\w+) opcode=(\w+) arity=(\d+) '
+                     r'(?:(inline-only )?checks=(\w+) args=(.*)|no-args-row)$',
+                     line)
         if not m:
             die(f"unexpected table line: {line}")
-        fn, arity = m.group(1), int(m.group(2))
-        if not m.group(3):
+        fn, opcode, arity = m.group(1), m.group(2), int(m.group(3))
+        if not m.group(5):
             die(f"{fn} has no row in STANLI_STDLIB_DENSITY_ARGS")
-        args = [a.strip() for a in m.group(4).split(",")]
+        args = [a.strip() for a in m.group(6).split(",")]
         if len(args) != arity:
             die(f"{fn}: {len(args)} argument names for arity {arity}")
-        table[fn] = dict(args=args, checks=m.group(3), bounds={})
+        table[fn] = dict(opcode=opcode, inline_only=bool(m.group(4)),
+                         args=args, checks=m.group(5), bounds={})
     for fn, check, fmt in bounds:
         # A row for a family not registered (its source in runtime/stdlib/
         # pending) waits for it.
@@ -152,7 +154,9 @@ def parse_source(path, table):
         if k not in checks:
             die(f"{path.name}: the table formats the bound of check {k}, which "
                 f"{base}_check{k} does not define")
-    return dict(base=base, name=name, args=args, checks_order=table[name]["checks"],
+    return dict(base=base, name=name, opcode=table[name]["opcode"],
+                inline_only=table[name]["inline_only"], args=args,
+                checks_order=table[name]["checks"],
                 bounds=table[name]["bounds"],
                 terms=[terms[k] for k in sorted(terms)],
                 checks=[checks[k] for k in sorted(checks)],
@@ -239,12 +243,14 @@ def parse_tree(body):
         ind = len(o.group(1))
         while stack[-1][0] >= ind:
             stack.pop()
-        for v in VAL.finditer(o.group(2)):
+        out_matches = list(VAL.finditer(o.group(2)))
+        for v in out_matches:
             if v.group(5) or v.group(3) != "0":
                 die(f"non-scalar value: {line.strip()}")
-        op = dict(outs=[int(v.group(1)) for v in VAL.finditer(o.group(2))],
+        op = dict(outs=[int(v.group(1)) for v in out_matches],
+                  out_elems=[int(v.group(2)) for v in out_matches],
                   kind=o.group(3), sub=int(o.group(4)), law=int(o.group(5)),
-                  aux=int(o.group(7)), opc=o.group(8),
+                  flags=int(o.group(6)), aux=int(o.group(7)), opc=o.group(8),
                   ins=[int(x) for x in re.findall(r'%(\d+)', o.group(9))],
                   regions=[])
         stack[-1][1].append(op)
@@ -509,7 +515,7 @@ def emit_check(fam, c, env, L):
     L.append("  }")
 
 
-def emit_support(fam, env, L):
+def lower_support(fam, env):
     fn, params = fam["support"]
     prog = lower(fam, "", f"  target += {fn}({', '.join(params)});\n", params,
                  None, env)
@@ -517,8 +523,17 @@ def emit_support(fam, env, L):
     consts, argat = param_map(ops, params, fam["args"])
     for op in ops:
         if op["kind"] == "Extract" and op["ins"][0] == 0:
-            argat[op["outs"][0]] = fam["args"].index(params[int(prog["pool"][consts[op["ins"][1]]])])
-    V = Code(prog["pool"], consts, argat, ops)
+            argat[op["outs"][0]] = fam["args"].index(
+                params[int(prog["pool"][consts[op["ins"][1]]])])
+    return dict(fn=fn, params=params, prog=prog, ops=ops, consts=consts,
+                argat=argat)
+
+
+def emit_support(fam, env, L, sup=None):
+    if sup is None:
+        sup = lower_support(fam, env)
+    fn, params, prog, ops = sup["fn"], sup["params"], sup["prog"], sup["ops"]
+    V = Code(prog["pool"], sup["consts"], sup["argat"], ops)
     L.append(f"  // {fn}({', '.join(params)})")
     L.append("  [[gnu::always_inline]] static double support(const double* x) {")
     body = []
@@ -689,7 +704,11 @@ def emit_variant(fam, el, vid, hoist, L):
             continue
         if k != "AdjAccum":
             die(f"{el['name']}: unsupported pullback op {k}")
-        if sub == 7:                          # Lp: the seed
+        if sub == 0:                          # Whole (dst, delta)
+            dst, delta = ins
+            grad.append(f"{cell(dst)} += {T(delta)};")
+            note(op, [dst])
+        elif sub == 7:                        # Lp: the seed
             grad.append(f"{cell(ins[0])} += 1.0;")
             note(op, [ins[0]])
         elif sub == 2:                        # Index into the parameters
@@ -1003,7 +1022,324 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
     L.append("  }")
 
 
-def emit_family(fam, env):
+# ------------------------------------------------ high-stage StanLIR inline
+
+
+def pure_inline(ops):
+    """Pure, non-throwing ops safe to evaluate speculatively in StanLIR."""
+    for op in ops:
+        if op["flags"] & 3:   # kEffect | kMayThrow
+            return False
+        k = op["kind"]
+        if k in ("Const", "Yield", "Extract", "Cmp", "Cast", "Select"):
+            continue
+        if k == "Unary" and op["sub"] in (0, 9, 10, 29):  # Neg, Square, Fabs, Not
+            continue
+        if k == "Binary" and op["sub"] not in (12, 13):   # not IDiv, IMod
+            continue
+        if k == "If" and all(pure_inline(r) for _, r in op["regions"]):
+            continue
+        return False
+    return True
+
+
+def used_values_inline(ops, acc):
+    for op in ops:
+        if op["kind"] == "Extract" and op["ins"][0] == 0:
+            continue
+        acc.update(op["ins"])
+        for _, rops in op["regions"]:
+            used_values_inline(rops, acc)
+    return acc
+
+
+def emit_inline_block(ops, argat, prog, fam, ind, sink, outer_used=None):
+    """Emit StanLIR Builder calls for `ops` into `sink`; returns operands of
+    its Yield or TargetAdd, if any."""
+    used = used_values_inline(ops, set(outer_used) if outer_used else set())
+    V = lambda i: f"args[{argat[i]}]" if i in argat else f"v{i}"
+    result = None
+    for op in ops:
+        k, ins = op["kind"], op["ins"]
+        o = op["outs"][0] if op["outs"] else None
+        if k == "Extract":
+            if ins[0] != 0:
+                die(f"{fam['name']}: Extract from a value other than the parameters")
+            continue
+        if k == "Const":
+            if o not in used:
+                continue
+            val = prog["pool"][op["aux"]]
+            elem = op["out_elems"][0]
+            if elem == 0:
+                sink.append(f"{ind}const ValueId v{o} = b.constant({lit(val)});")
+            elif elem == 1:
+                sink.append(f"{ind}const ValueId v{o} = b.constant_i32({int(val)});")
+            elif elem == 2:
+                sink.append(
+                    f"{ind}const ValueId v{o} = inline_const_i1(b, "
+                    f"{'true' if val != 0.0 else 'false'});")
+            else:
+                die(f"{fam['name']}: unsupported Const elem {elem}")
+            continue
+        if k not in ("If", "Reject", "Yield", "TargetAdd") and op["outs"] and \
+                not any(out in used for out in op["outs"]):
+            continue
+        may_throw = "kMayThrow" if (op["flags"] & 2) else "0u"
+        if k == "Unary":
+            aux_expr = op["opc"] if (op["sub"] == TABLE and op["opc"]) else f"{op['aux']}u"
+            sink.append(
+                f"{ind}const ValueId v{o} = inline_unary(b, (UnaryOp){op['sub']}, "
+                f"{V(ins[0])}, {aux_expr}, {op['law']}u, {may_throw});")
+        elif k == "Binary":
+            sink.append(
+                f"{ind}const ValueId v{o} = inline_binary(b, (BinaryOp){op['sub']}, "
+                f"{V(ins[0])}, {V(ins[1])}, {op['law']}u, {may_throw});")
+        elif k == "Ternary" and op["sub"] == 0:
+            a, x, c = V(ins[0]), V(ins[1]), V(ins[2])
+            if op["aux"] & 1:
+                neg_prod = bool(op["aux"] & 2)
+                neg_add = bool(op["aux"] & 4)
+                sink.append(
+                    f"{ind}const ValueId v{o}_p = b.binary(BinaryOp::Mul, {a}, {x});")
+                if neg_prod and neg_add:
+                    sink.append(
+                        f"{ind}const ValueId v{o} = b.binary(BinaryOp::Sub, "
+                        f"b.unary(UnaryOp::Neg, v{o}_p), {c});")
+                elif neg_prod:
+                    sink.append(
+                        f"{ind}const ValueId v{o} = b.binary(BinaryOp::Sub, {c}, v{o}_p);")
+                elif neg_add:
+                    sink.append(
+                        f"{ind}const ValueId v{o} = b.binary(BinaryOp::Sub, v{o}_p, {c});")
+                else:
+                    sink.append(
+                        f"{ind}const ValueId v{o} = b.binary(BinaryOp::Add, v{o}_p, {c});")
+            else:
+                sink.append(f"{ind}const ValueId v{o} = b.fma({a}, {x}, {c});")
+        elif k == "Cmp":
+            sink.append(
+                f"{ind}const ValueId v{o} = b.cmp((CmpOp){op['sub']}, "
+                f"{V(ins[0])}, {V(ins[1])});")
+        elif k == "Cast":
+            sink.append(
+                f"{ind}const ValueId v{o} = inline_cast(b, (CastOp){op['sub']}, "
+                f"{V(ins[0])}, {may_throw});")
+        elif k == "Select":
+            sink.append(
+                f"{ind}const ValueId v{o} = b.select({V(ins[0])}, {V(ins[1])}, "
+                f"{V(ins[2])});")
+        elif k == "If" and op["outs"] and all(pure_inline(r) for _, r in op["regions"]):
+            arms = [emit_inline_block(r, argat, prog, fam, ind, sink, used)
+                    for _, r in op["regions"]]
+            for j, out in enumerate(op["outs"]):
+                sink.append(
+                    f"{ind}const ValueId v{out} = b.select({V(ins[0])}, "
+                    f"{V(arms[0][j])}, {V(arms[1][j])});")
+        elif k == "If":
+            (_, then_ops), (_, else_ops) = op["regions"]
+            if op["outs"]:
+                sink.append(
+                    f"{ind}const std::vector<ValueId> if_{o} = b.if_else(")
+            else:
+                sink.append(f"{ind}b.if_else(")
+            sink.append(f"{ind}    {V(ins[0])},")
+            sink.append(f"{ind}    [&]() -> std::vector<ValueId> {{")
+            ty = emit_inline_block(then_ops, argat, prog, fam, ind + "      ", sink)
+            sink.append(
+                f"{ind}      return {{{', '.join(V(y) for y in (ty or []))}}};")
+            sink.append(f"{ind}    }},")
+            sink.append(f"{ind}    [&]() -> std::vector<ValueId> {{")
+            ey = emit_inline_block(else_ops, argat, prog, fam, ind + "      ", sink)
+            sink.append(
+                f"{ind}      return {{{', '.join(V(y) for y in (ey or []))}}};")
+            sink.append(f"{ind}    }});")
+            for j, out in enumerate(op["outs"]):
+                sink.append(f"{ind}const ValueId v{out} = if_{o}[{j}];")
+        elif k == "Reject":
+            msg = prog["messages"][op["aux"]]
+            if len(msg["chunks"]) != len(ins) + 1:
+                die(f"{fam['name']}: reject message {op['aux']} has no template")
+            sink.append(
+                f"{ind}inline_reject(b, MessageError::{MSG_ERROR[msg['error']]}, {{"
+                + ", ".join(cstr(c) for c in msg["chunks"]) + "}, {"
+                + ", ".join("true" if i else "false" for i in msg["integer"])
+                + "}, {" + ", ".join(V(i) for i in ins) + "});")
+        elif k in ("Yield", "TargetAdd"):
+            result = ins
+        else:
+            die(f"{fam['name']}: unsupported op {k} in scalar inline")
+    return result
+
+
+def lower_scalar_check(fam, c, env):
+    fn, params = fam["checks"][c]
+    prog = lower(fam, "", "  " + fn + "(" + ", ".join(params + ["0"]) + ");\n",
+                 params, None, env)
+    ops = prog["fns"][4]
+    consts, argat = param_map(ops, params, fam["args"])
+    for op in ops:
+        if op["kind"] == "Extract" and op["ins"][0] == 0:
+            argat[op["outs"][0]] = fam["args"].index(
+                params[int(prog["pool"][consts[op["ins"][1]]])])
+    return prog, ops, argat
+
+
+def emit_family_inline(fam, env, lowered, sup, L):
+    """Emit `emit_<name>_inline` for scalar (N == 1) calls."""
+    args, K = fam["args"], len(fam["args"])
+    name = fam["name"]
+    masks = [sum(1 << args.index(a) for a in ta) for _, ta in fam["terms"]]
+    keeps = set()
+    for active in range(1 << K):
+        keeps.add((1 << len(masks)) - 1)
+        keeps.add(sum(1 << t for t, m in enumerate(masks) if m & active))
+    keeps = sorted(k for k in keeps if k)
+    for keep in keeps:
+        if keep not in lowered:
+            lowered[keep] = lower_element(fam, keep, env)
+    L.append(f"// Scalar (N == 1) High-stage StanLIR inline builder for {name}.")
+    L.append(f"ValueId emit_{name}_inline(Builder& b, const std::vector<ValueId>& args,")
+    L.append("                          uint8_t active_mask, bool propto) {")
+    L.append(f"  static constexpr unsigned kTermArgs[{len(masks)}] = {{"
+             + ", ".join(hex(m) for m in masks) + "};")
+    L.append("  unsigned keep = 0;")
+    L.append(f"  for (int t = 0; t < {len(masks)}; ++t)")
+    L.append("    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;")
+    if fam["checks_order"] == "AfterBoth":
+        L.append("  if (keep == 0) return b.constant(0.0);")
+    for c in range(len(fam["checks"])):
+        fn, params = fam["checks"][c]
+        prog, ops, argat = lower_scalar_check(fam, c, env)
+        L.append(f"  // {fn}({', '.join(params)}, 0)")
+        L.append("  {")
+        emit_inline_block(ops, argat, prog, fam, "    ", L)
+        L.append("  }")
+    if fam["checks_order"] != "AfterBoth":
+        L.append("  if (keep == 0) return b.constant(0.0);")
+    L.append("  const auto emit_terms = [&]() -> ValueId {")
+    L.append("    switch (keep) {")
+    for keep in keeps:
+        el = lowered[keep]
+        L.append(f"      case {keep}u: {{")
+        res = emit_inline_block(el["fwd"], el["argat"], el["prog"], fam,
+                                "        ", L)
+        V = lambda i: f"args[{el['argat'][i]}]" if i in el["argat"] else f"v{i}"
+        L.append(f"        return {V(res[0])};")
+        L.append("      }")
+    L.append("      default:")
+    L.append("        return b.constant(0.0);")
+    L.append("    }")
+    L.append("  };")
+    if fam["support"]:
+        if sup is None:
+            sup = lower_support(fam, env)
+        ops, prog, consts, argat = sup["ops"], sup["prog"], sup["consts"], sup["argat"]
+        # Find TargetAdd's value; if it is Select(cond, -inf, finite) or a pure
+        # If(cond, yield -inf, yield finite), use cond directly as outside.
+        res_id = None
+        for op in ops:
+            if op["kind"] == "TargetAdd":
+                res_id = op["ins"][0]
+        def_by = {op["outs"][0]: op for op in ops if op["outs"]}
+        outside_expr = None
+        emit_ops = ops
+
+        def const_val_of_arm(arm_ops):
+            if not all(o["kind"] in ("Const", "Yield") for o in arm_ops):
+                return None
+            y = next((o for o in arm_ops if o["kind"] == "Yield"), None)
+            if not y or len(y["ins"]) != 1:
+                return None
+            vid = y["ins"][0]
+            return prog["pool"][consts[vid]] if vid in consts else None
+
+        if res_id in def_by:
+            rop = def_by[res_id]
+            sc, av, bv = None, None, None
+            if rop["kind"] == "Select":
+                sc, sa, sb = rop["ins"]
+                av = prog["pool"][consts[sa]] if sa in consts else None
+                bv = prog["pool"][consts[sb]] if sb in consts else None
+            elif rop["kind"] == "If" and len(rop["regions"]) == 2:
+                sc = rop["ins"][0]
+                av = const_val_of_arm(rop["regions"][0][1])
+                bv = const_val_of_arm(rop["regions"][1][1])
+            if sc is not None and av is not None and bv is not None:
+                if av == float("-inf") and bv != float("-inf"):
+                    emit_ops = [op for op in ops if op is not rop and op["kind"] != "TargetAdd"]
+                    emit_ops.append(dict(kind="Yield", sub=0, law=0, flags=0, aux=0,
+                                         opc=None, outs=[], out_elems=[], ins=[sc], regions=[]))
+                    outside_expr = ("direct", sc)
+                elif bv == float("-inf") and av != float("-inf"):
+                    emit_ops = [op for op in ops if op is not rop and op["kind"] != "TargetAdd"]
+                    emit_ops.append(dict(kind="Yield", sub=0, law=0, flags=0, aux=0,
+                                         opc=None, outs=[], out_elems=[], ins=[sc], regions=[]))
+                    outside_expr = ("not", sc)
+        L.append(f"  // {sup['fn']}({', '.join(sup['params'])})")
+        L.append("  ValueId outside;")
+        L.append("  {")
+        res = emit_inline_block(emit_ops, argat, prog, fam, "    ", L)
+        V = lambda i: f"args[{argat[i]}]" if i in argat else f"v{i}"
+        if outside_expr is None:
+            L.append(
+                f"    outside = b.cmp(CmpOp::Eq, {V(res[0])}, "
+                "b.constant(-std::numeric_limits<double>::infinity()));")
+        elif outside_expr[0] == "direct":
+            L.append(f"    outside = {V(outside_expr[1])};")
+        else:
+            L.append(
+                f"    outside = inline_unary(b, UnaryOp::Not, "
+                f"{V(outside_expr[1])}, 0u, 0u, 0u);")
+        L.append("  }")
+        L.append("  return b.if_else(")
+        L.append("      outside,")
+        L.append("      [&]() -> std::vector<ValueId> {")
+        L.append("        return {b.constant(-std::numeric_limits<double>::infinity())};")
+        L.append("      },")
+        L.append("      [&]() -> std::vector<ValueId> { return {emit_terms()}; })[0];")
+    else:
+        L.append("  return emit_terms();")
+    L.append("}")
+
+
+def emit_inline_file(inline_fams):
+    L = ["// Generated by tools/stdlib_emit/gen_stdlib.py from runtime/stdlib/*.stan.",
+         "// Do not edit; edit the .stan files and run the tool.",
+         ""]
+    for fam, body in inline_fams:
+        L.extend(body)
+        L.append("")
+    L.append("bool has_stdlib_density_inline(uint16_t opcode) {")
+    L.append("  switch (opcode) {")
+    for fam, _ in inline_fams:
+        L.append(f"    case {fam['opcode']}:")
+    if inline_fams:
+        L.append("      return true;")
+    L.append("    default:")
+    L.append("      return false;")
+    L.append("  }")
+    L.append("}")
+    L.append("")
+    L.append("ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,")
+    L.append("                                   const std::vector<ValueId>& args,")
+    L.append("                                   uint8_t active_mask, bool propto) {")
+    L.append("  switch (opcode) {")
+    for fam, _ in inline_fams:
+        L.append(f"    case {fam['opcode']}:")
+        L.append(f"      if (args.size() == {len(fam['args'])})")
+        L.append(
+            f"        return emit_{fam['name']}_inline(b, args, active_mask, propto);")
+        L.append("      break;")
+    L.append("    default:")
+    L.append("      break;")
+    L.append("  }")
+    L.append("  return ValueId{};")
+    L.append("}")
+    return "\n".join(L) + "\n"
+
+
+def emit_family(fam, env, lowered_out=None, sup_out=None):
     args, K = fam["args"], len(fam["args"])
     name = fam["name"]
     L = [f"// Generated by tools/stdlib_emit/gen_stdlib.py from runtime/stdlib/{fam['base']}.stan.",
@@ -1059,11 +1395,15 @@ def emit_family(fam, env):
     L.append("    (void)x;")
     L.append("    (void)idx;")
     L.append("  }")
+    sup = None
     if fam["support"]:
-        emit_support(fam, env, L)
+        sup = lower_support(fam, env)
+        emit_support(fam, env, L, sup)
     else:
         L.append("  static double support(const double*) { return 0.0; }")
         L.append("  static bool outside_support_block(const double* const*, int) { return false; }")
+    if sup_out is not None:
+        sup_out.append(sup)
     # The sets of terms that a call keeps: all of them, or with propto the
     # terms that read an autodiff argument, for every activity mask.
     keeps = set()
@@ -1184,6 +1524,8 @@ def emit_family(fam, env):
     L.append("    return nullptr;")
     L.append("  }")
     L.append("};")
+    if lowered_out is not None:
+        lowered_out.update(lowered)
     return "\n".join(L) + "\n"
 
 
@@ -1202,21 +1544,44 @@ def main():
             die(f"{fn} is in the table but runtime/stdlib has no "
                 f"{fn[:-len('_lpdf')]}.stan")
     fams = [p.resolve() for p in a.families] or found
+    full_run = not a.families
     bad = 0
+    inline_fams = []
     with tempfile.TemporaryDirectory() as tmp:
         env = (probe_tool(), manifest, pathlib.Path(tmp))
         for path in fams:
-            out = path.parent / "gen" / (path.stem + ".inc")
-            text = emit_family(parse_source(path, table), env)
+            fam = parse_source(path, table)
+            lowered = {}
+            sup_box = []
+            if not fam["inline_only"]:
+                out = path.parent / "gen" / (path.stem + ".inc")
+                text = emit_family(fam, env, lowered_out=lowered, sup_out=sup_box)
+                if a.check:
+                    if not out.is_file() or out.read_text() != text:
+                        print(f"gen_stdlib: {out.relative_to(REPO)} is out of date; "
+                              "run tools/stdlib_emit/gen_stdlib.py BUILD_DIR",
+                              file=sys.stderr)
+                        bad += 1
+                else:
+                    out.write_text(text)
+                    print(f"wrote {out.relative_to(REPO)}")
+            if full_run and not fam["bounds"]:
+                sup = sup_box[0] if sup_box else None
+                ibody = []
+                emit_family_inline(fam, env, lowered, sup, ibody)
+                inline_fams.append((fam, ibody))
+        if full_run:
+            iout = REPO / "runtime" / "stdlib" / "gen" / "stdlib_inline.inc"
+            itext = emit_inline_file(inline_fams)
             if a.check:
-                if not out.is_file() or out.read_text() != text:
-                    print(f"gen_stdlib: {out.relative_to(REPO)} is out of date; "
+                if not iout.is_file() or iout.read_text() != itext:
+                    print(f"gen_stdlib: {iout.relative_to(REPO)} is out of date; "
                           "run tools/stdlib_emit/gen_stdlib.py BUILD_DIR",
                           file=sys.stderr)
                     bad += 1
             else:
-                out.write_text(text)
-                print(f"wrote {out.relative_to(REPO)}")
+                iout.write_text(itext)
+                print(f"wrote {iout.relative_to(REPO)}")
     return 1 if bad else 0
 
 

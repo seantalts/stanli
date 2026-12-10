@@ -854,6 +854,13 @@ struct Verifier {
                             " operand 0 has no valid adjoint cell",
                         fn_id, r, oi);
           }
+          if (op.kind == OpKind::AdjZero && (op.law & kInsertRun)) {
+            if (op.n_in != 2 || m.type(m.in(op, 1)).size() != 1 ||
+                op.aux == 0 || (int64_t)op.aux > m.type(m.in(op, 0)).size()) {
+              pop_scope();
+              return fail("malformed kInsertRun AdjZero", fn_id, r, oi);
+            }
+          }
           break;
         case OpKind::AdjAccum: {
           if (op.sub >= static_cast<uint16_t>(AdjMode::Count_)) {
@@ -891,10 +898,23 @@ struct Verifier {
         case OpKind::TargetAdd:
           // kCompensated is legal on TargetAdd (uses IrFrame::lp_comp).
           break;
+        case OpKind::Insert:
+          if (compensated) {
+            pop_scope();
+            return fail("Insert cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.law & kInsertRun) {
+            if (op.n_in != 3 || m.type(m.in(op, 1)).size() != 1 ||
+                m.type(m.in(op, 2)).size() < 1 ||
+                m.type(m.in(op, 2)).size() > m.type(m.in(op, 0)).size()) {
+              pop_scope();
+              return fail("malformed kInsertRun Insert", fn_id, r, oi);
+            }
+          }
+          break;
         case OpKind::Arg:
         case OpKind::Select:
         case OpKind::Extract:
-        case OpKind::Insert:
         case OpKind::Gather:
         case OpKind::ScatterAdd:
         case OpKind::Broadcast:
@@ -1082,14 +1102,30 @@ struct Verifier {
       };
       std::unordered_map<uint32_t, CellUpdate> updates;
 
+      std::unordered_map<uint32_t, int> cell_zero_depth;
       auto walk_bwd = [&](auto&& self, RegionId r, int loop_depth) -> void {
+        std::vector<std::pair<uint32_t, std::optional<int>>> saved_zero;
         for (OpId oi : m.regions[r.v].ops) {
           const Op op = m.op(oi);
+          if (op.kind == OpKind::AdjZero && op.n_in >= 1 &&
+              has_adj_cell(bwd, m.in(op, 0))) {
+            const uint32_t c = bwd.val_to_adj_cell[m.in(op, 0).v];
+            if (req_cells.count(c)) {
+              auto it = cell_zero_depth.find(c);
+              saved_zero.push_back({c, it != cell_zero_depth.end()
+                                           ? std::optional<int>(it->second)
+                                           : std::nullopt});
+              cell_zero_depth[c] = loop_depth;
+            }
+          }
           if (loop_depth > 0) {
             auto note = [&](ValueId target) {
               if (!has_adj_cell(bwd, target)) return;
               const uint32_t c = bwd.val_to_adj_cell[target.v];
               if (!req_cells.count(c)) return;
+              auto zit = cell_zero_depth.find(c);
+              const int zdepth = zit != cell_zero_depth.end() ? zit->second : 0;
+              if (loop_depth <= zdepth) return;
               CellUpdate& u = updates[c];
               if ((op.flags & kCompensated) != 0 &&
                   has_comp_cell(bwd, target)) {
@@ -1116,6 +1152,12 @@ struct Verifier {
               ((op.kind == OpKind::For || op.kind == OpKind::While) ? 1 : 0);
           for (int k = 0; k < op.n_regions; ++k)
             self(self, op.region_id(k), next_depth);
+        }
+        for (auto it = saved_zero.rbegin(); it != saved_zero.rend(); ++it) {
+          if (it->second)
+            cell_zero_depth[it->first] = *it->second;
+          else
+            cell_zero_depth.erase(it->first);
         }
       };
       walk_bwd(walk_bwd, bwd.body, 0);

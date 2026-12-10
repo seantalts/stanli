@@ -43,8 +43,8 @@ use crate::slr1::{
 use crate::slr1_gen::{
     adj, bin, call, cast, cmp, special, ternary, un, DESCENDING, DIV_SAFE_GROUPING, DYN_FORWARD,
     DYN_RANGE, FMA_CONTRACTED, FMA_NEG_ADDEND, FMA_NEG_PRODUCT, FOR_REVERSE, GATHER_RUN,
-    IF_PUSH_BIT, INSERT_SAVE_OLD, K_COMPENSATED, LOG1P_CHECKED, LOOP_PUSH_TRIP, RULE_NEG_ADDEND,
-    RULE_NEG_PRODUCT,
+    IF_PUSH_BIT, INSERT_RUN, INSERT_SAVE_OLD, K_COMPENSATED, LOG1P_CHECKED, LOOP_PUSH_TRIP,
+    RULE_NEG_ADDEND, RULE_NEG_PRODUCT,
 };
 use crate::{fns, Options, ERR_BAD_IR, ERR_INTERNAL, ERR_RELOC, ERR_TOO_LARGE, ERR_UNSUPPORTED};
 use crate::{FLAG_VERIFY_IR, NO_ENTRY};
@@ -4363,6 +4363,43 @@ impl<'a, 'b> Lower<'a, 'b> {
                         l.st(c, i, zero);
                         Ok(())
                     })?;
+                } else if o.law & INSERT_RUN != 0 {
+                    need(2, 0)?;
+                    let idx = self.m.input(o, 1);
+                    let n = o.aux as i64;
+                    if self.len(idx) != 1 || n < 1 {
+                        return bad(oi, o, "a run AdjZero takes one start and positive length");
+                    }
+                    let im = self.vm(idx);
+                    let start = self.run_start_of(idx, im, n, lv)?;
+                    let mut one = |l: &mut Self, k: Ix| {
+                        let at = l.run_index(start, k);
+                        l.st(c, Ix::D(at), zero);
+                        Ok(())
+                    };
+                    if n >= BULK_MIN && self.unpromoted(c, lv) {
+                        let dst = self.mem_ptr(c);
+                        let sh = self.b.ins().ishl_imm_s(start, 3);
+                        let dst = self.b.ins().iadd(dst, sh);
+                        let f = self.fn_ptr(fns::BULK_ZERO);
+                        let k = self.iconst(n);
+                        self.b
+                            .ins()
+                            .call_indirect(self.sigs.bulk_zero, f, &[dst, k]);
+                    } else if n >= 2 * COPY_CHUNK && self.unpromoted(c, lv) {
+                        let zeros = self.b.ins().splat(F64X2, zero);
+                        self.each_x2(
+                            n,
+                            &mut |l, k| {
+                                let at = Ix::D(l.run_index(start, k));
+                                l.st2(c, at, zeros);
+                                Ok(())
+                            },
+                            &mut one,
+                        )?;
+                    } else {
+                        self.each(n, &mut one)?;
+                    }
                 } else if o.n_in == 2 && self.m.ty(self.m.input(o, 1)).rank >= 1 {
                     let idx = self.m.input(o, 1);
                     let im = self.vm(idx);
@@ -4809,6 +4846,69 @@ impl<'a, 'b> Lower<'a, 'b> {
         let same = self.m.ty(x).off == self.m.ty(y).off;
         let (xm, vm, ym) = (self.vm(x), self.vm(v), self.vm(y));
         let multi = n_idx == 1 && self.m.ty(self.m.input(o, 1)).rank >= 1;
+        if o.law & INSERT_RUN != 0 {
+            if n_idx != 1 || self.len(self.m.input(o, 1)) != 1 || lv < 1 {
+                return bad(oi, o, "a run insert takes one start and non-empty value");
+            }
+            let idx = self.m.input(o, 1);
+            let im = self.vm(idx);
+            let start = self.run_start_of(idx, im, lv, size)?;
+            if save {
+                if self.unpromoted(xm, size) {
+                    let p = self.run_ptr(x, start);
+                    self.push_f64(Mem::raw(p, 0), lv)?;
+                } else {
+                    let top = self.load_i64(self.o.tape_f64_top);
+                    let need = self.b.ins().iadd_imm_s(top, lv);
+                    self.reserve(0, need)?;
+                    let data = self.field_mut(self.o.tape_f64);
+                    let sh = self.b.ins().ishl_imm_s(top, 3);
+                    let base = self.b.ins().iadd(data, sh);
+                    let tm = Mem::raw(base, 0);
+                    self.each(lv, &mut |l, k| {
+                        let at = l.run_index(start, k);
+                        let old = l.ld(xm, Ix::D(at));
+                        l.st(tm, k, old);
+                        Ok(())
+                    })?;
+                    self.store_i64(need, self.o.tape_f64_top);
+                }
+            }
+            if !same {
+                self.copy(ym, xm, size)?;
+            }
+            let disjoint = Self::apart(ym, size, vm, lv);
+            let mut one = |l: &mut Self, k: Ix| {
+                let at = l.run_index(start, k);
+                let val = l.ld(vm, k);
+                l.st(ym, Ix::D(at), val);
+                Ok(())
+            };
+            if lv >= BULK_MIN && disjoint && self.unpromoted(ym, size) && self.unpromoted(vm, lv) {
+                let dst = self.run_ptr(y, start);
+                let src = self.mem_ptr(vm);
+                let k = self.iconst(lv);
+                self.bulk2(fns::BULK_COPY, dst, src, k);
+            } else if lv >= 2 * COPY_CHUNK
+                && disjoint
+                && self.unpromoted(ym, size)
+                && self.unpromoted(vm, lv)
+            {
+                self.each_x2(
+                    lv,
+                    &mut |l, k| {
+                        let at = Ix::D(l.run_index(start, k));
+                        let val = l.ld2(vm, k);
+                        l.st2(ym, at, val);
+                        Ok(())
+                    },
+                    &mut one,
+                )?;
+            } else {
+                self.each(lv, &mut one)?;
+            }
+            return Ok(());
+        }
         if multi {
             let idx = self.m.input(o, 1);
             let n = self.len(idx);
@@ -6288,7 +6388,64 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let cx = self.cell(oi, o, xp)?;
                 let (lv, size) = (self.len(dst), self.len(xp));
                 let zero = self.fconst(0.0);
-                if o.n_in == 3 && self.m.ty(self.m.input(o, 2)).rank >= 1 {
+                if o.law & INSERT_RUN != 0 {
+                    need(3)?;
+                    let idx = self.m.input(o, 2);
+                    if self.len(idx) != 1 || lv < 1 {
+                        return bad(
+                            oi,
+                            o,
+                            "a run insert pullback takes one start and non-empty value",
+                        );
+                    }
+                    let im = self.vm(idx);
+                    let start = self.run_start_of(idx, im, lv, size)?;
+                    let disjoint = Self::apart(cv, lv, cx, size);
+                    let mut one = |l: &mut Self, k: Ix| {
+                        let at = l.run_index(start, k);
+                        let x = l.ld(cx, Ix::D(at));
+                        l.acc(cv, k, x);
+                        l.st(cx, Ix::D(at), zero);
+                        Ok(())
+                    };
+                    if lv >= BULK_MIN
+                        && disjoint
+                        && self.unpromoted(cv, lv)
+                        && self.unpromoted(cx, size)
+                    {
+                        let src = self.mem_ptr(cx);
+                        let sh = self.b.ins().ishl_imm_s(start, 3);
+                        let src = self.b.ins().iadd(src, sh);
+                        let dst = self.mem_ptr(cv);
+                        let k = self.iconst(lv);
+                        self.bulk2(fns::BULK_ADD_ADJ, dst, src, k);
+                        let f = self.fn_ptr(fns::BULK_ZERO);
+                        self.b
+                            .ins()
+                            .call_indirect(self.sigs.bulk_zero, f, &[src, k]);
+                    } else if lv >= 2 * COPY_CHUNK
+                        && disjoint
+                        && self.unpromoted(cv, lv)
+                        && self.unpromoted(cx, size)
+                    {
+                        let zeros = self.b.ins().splat(F64X2, zero);
+                        self.each_x2(
+                            lv,
+                            &mut |l, k| {
+                                let at = Ix::D(l.run_index(start, k));
+                                let x = l.ld2(cx, at);
+                                let y = l.ld2(cv, k);
+                                let s = l.b.ins().fadd(y, x);
+                                l.st2(cv, k, s);
+                                l.st2(cx, at, zeros);
+                                Ok(())
+                            },
+                            &mut one,
+                        )?;
+                    } else {
+                        self.each(lv, &mut one)?;
+                    }
+                } else if o.n_in == 3 && self.m.ty(self.m.input(o, 2)).rank >= 1 {
                     let idx = self.m.input(o, 2);
                     let n_idx = self.len(idx);
                     if lv != 1 && lv < n_idx {

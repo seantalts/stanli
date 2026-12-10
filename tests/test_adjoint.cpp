@@ -119,6 +119,10 @@ void test_binary_ops() {
   const BinaryOp ops[] = {BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul,
                           BinaryOp::Div};
   for (int k = 0; k < 4; ++k) {
+    // Non-Callback Div uses the safe grouping -y * (u / b) (and reciprocal
+    // reuse) to avoid b*b overflow/underflow, which may differ by 1 ULP from
+    // Stan Math's -u * a / (b * b).
+    const uint64_t ulps = k == 3 ? 1 : 0;
     for (const std::vector<double>& x :
          {std::vector<double>{1.7, 0.6}, {-0.3, 1e-300}, {2.0, -0.0}}) {
       check(
@@ -133,7 +137,7 @@ void test_binary_ops() {
                                    : v[0] / v[1];
             return r * 2.5;
           },
-          x);
+          x, 1, {}, ulps);
     }
   }
 }
@@ -166,8 +170,11 @@ void test_unary_ops() {
        [](const var& v) { return stan::math::log1m(v); }, 0.37},
       {"tanh", UnaryOp::Tanh, [](const var& v) { return stan::math::tanh(v); },
        0.37},
+      // Non-Callback inv uses -(u * y) * y to avoid division and x*x
+      // overflow/underflow, differing by at most 1 ULP from Stan Math's
+      // -u / (x * x).
       {"inv", UnaryOp::Inv, [](const var& v) { return stan::math::inv(v); },
-       0.37},
+       0.37, 1},
       {"fabs", UnaryOp::Fabs, [](const var& v) { return stan::math::fabs(v); },
        0.37},
       {"fabs negative", UnaryOp::Fabs,

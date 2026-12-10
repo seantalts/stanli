@@ -576,6 +576,274 @@ void test_fold_compensation_contract() {
                  "kRequiresCompensatedAdjoint");
 }
 
+// ---------------------------------------------------------------------------
+// AD Reciprocal CSE & Safe Inv/Div Pullbacks (stanli-hqn.19)
+
+struct BwdDivCounts {
+  int inv = 0;
+  int div = 0;
+  int unary_rule_inv = 0;
+  int unary_rule_log = 0;
+  int binary_rule_div = 0;
+  int binary_rule_div_replay = 0;
+};
+
+BwdDivCounts count_div_ops(const Module& m, RegionId r) {
+  BwdDivCounts c;
+  auto walk = [&](auto&& self, RegionId reg) -> void {
+    for (OpId oi : m.region(reg).ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Unary &&
+          static_cast<UnaryOp>(op.sub) == UnaryOp::Inv)
+        ++c.inv;
+      if (op.kind == OpKind::Binary &&
+          static_cast<BinaryOp>(op.sub) == BinaryOp::Div)
+        ++c.div;
+      if (op.kind == OpKind::AdjAccum) {
+        const AdjMode mode = static_cast<AdjMode>(op.sub);
+        if (mode == AdjMode::UnaryRule) {
+          const UnaryOp uop = static_cast<UnaryOp>(op.aux & 0xFFFFu);
+          if (uop == UnaryOp::Inv) ++c.unary_rule_inv;
+          if (uop == UnaryOp::Log) ++c.unary_rule_log;
+        } else if (mode == AdjMode::BinaryRule) {
+          const BinaryOp bop = static_cast<BinaryOp>(op.aux & 0xFFFFu);
+          if (bop == BinaryOp::Div) {
+            ++c.binary_rule_div;
+            if (op.law == stanli::kDivReplayGrouping)
+              ++c.binary_rule_div_replay;
+          }
+        }
+      }
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+    }
+  };
+  walk(walk, r);
+  return c;
+}
+
+void test_ad_reciprocal_cse() {
+  // 1. Cross-forward/reverse CSE: log(y) before inv(y) in the same region
+  // (inv_gamma pattern) must emit 0 divisions in Bwd and 1 forward Inv.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId y = b.param(Type::scalar());
+    ValueId alpha = b.param(Type::scalar());
+    ValueId beta = b.param(Type::scalar());
+    // log(y) precedes inv(y) in straight-line code!
+    ValueId ly = b.unary(UnaryOp::Log, y);
+    ValueId t1 = b.binary(BinaryOp::Mul, b.unary(UnaryOp::Neg, alpha), ly);
+    ValueId iy = b.unary(UnaryOp::Inv, y);
+    ValueId t2 = b.binary(BinaryOp::Mul, b.unary(UnaryOp::Neg, beta), iy);
+    b.target_add(b.binary(BinaryOp::Add, t1, t2));
+
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "recip_cse: inv+log PostAD valid");
+
+    const BwdDivCounts fwd_c = count_div_ops(m, m.functions[ad.fwd_fn].body);
+    const BwdDivCounts bwd_c = count_div_ops(m, m.functions[ad.bwd_fn].body);
+    expect(fwd_c.inv == 1 && fwd_c.div == 0,
+           "recip_cse: inv+log Fwd has 1 Inv, 0 Div");
+    expect(bwd_c.inv == 0 && bwd_c.div == 0 && bwd_c.unary_rule_inv == 0 &&
+               bwd_c.unary_rule_log == 0,
+           "recip_cse: inv+log Bwd has 0 divisions");
+
+    InterpRunner run(m, ad);
+    const double p[3] = {1.5, 2.0, 3.0};
+    double g[3] = {};
+    const double lp = run.forward(p);
+    run.backward(g);
+    const double want_lp = -2.0 * std::log(1.5) - 3.0 / 1.5;
+    const double want_dy = -2.0 / 1.5 + 3.0 / (1.5 * 1.5);
+    expect(std::fabs(lp - want_lp) < 1e-14, "recip_cse: inv+log lp");
+    expect(std::fabs(g[0] - want_dy) < 1e-14, "recip_cse: inv+log dy");
+    expect(std::fabs(g[1] - (-std::log(1.5))) < 1e-14,
+           "recip_cse: inv+log dalpha");
+    expect(std::fabs(g[2] - (-1.0 / 1.5)) < 1e-14, "recip_cse: inv+log dbeta");
+
+    // Subnormal y = 1e-308: factoring (beta * inv_y - alpha) * inv_y must give
+    // +inf, not (+inf) + (-inf) = NaN.
+    const double psub[3] = {1e-308, 2.65, 1.65};
+    double gsub[3] = {};
+    run.forward(psub);
+    run.backward(gsub);
+    expect(std::isinf(gsub[0]) && gsub[0] > 0.0,
+           "recip_cse: inv+log subnormal y gives +inf (not NaN)");
+  }
+
+  // 2. Bwd per-region reciprocal CSE: a / b + log(b) for a non-param
+  // intermediate b must emit 1 Inv(b) in Bwd reused by both pullbacks and 0
+  // Div/UnaryRule(Log)/BinaryRule(Div).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId a = b.param(Type::scalar());
+    ValueId x = b.param(Type::scalar());
+    ValueId bv = b.unary(UnaryOp::Exp, x);
+    ValueId q = b.binary(BinaryOp::Div, a, bv);
+    ValueId lb = b.unary(UnaryOp::Log, bv);
+    b.target_add(b.binary(BinaryOp::Add, q, lb));
+
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "recip_cse: div+log PostAD valid");
+
+    const BwdDivCounts bwd_c = count_div_ops(m, m.functions[ad.bwd_fn].body);
+    expect(bwd_c.inv == 1, "recip_cse: div+log Bwd has 1 shared Inv");
+    expect(bwd_c.div == 0 && bwd_c.unary_rule_log == 0 &&
+               bwd_c.binary_rule_div == 0,
+           "recip_cse: div+log Bwd has 0 Div/Rule pullbacks");
+
+    InterpRunner run(m, ad);
+    const double p[2] = {2.5, 0.7};
+    double g[2] = {};
+    run.forward(p);
+    run.backward(g);
+    const double eb = std::exp(0.7);
+    expect(std::fabs(g[0] - 1.0 / eb) < 1e-14, "recip_cse: div+log da");
+    expect(std::fabs(g[1] - (-2.5 / eb + 1.0)) < 1e-14,
+           "recip_cse: div+log dx");
+  }
+
+  // 3. Control-flow scoping: reciprocal in an If branch must NOT escape, and
+  // loop-body inv(x)+log(x) must save the reciprocal on tape cleanly.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId c = b.cmp(CmpOp::Gt, x, b.constant(0.5));
+    auto res = b.if_else(
+        c, [&] { return std::vector<ValueId>{b.unary(UnaryOp::Inv, x)}; },
+        [&] { return std::vector<ValueId>{b.unary(UnaryOp::Square, x)}; });
+    ValueId lx = b.unary(UnaryOp::Log, x);
+    b.target_add(b.binary(BinaryOp::Add, res[0], lx));
+    ValueId lo = b.constant_i32(1);
+    ValueId hi = b.constant_i32(3);
+    b.for_loop(lo, hi, {}, [&](ValueId i, const std::vector<ValueId>&) {
+      ValueId fi = b.cast(CastOp::ToF64, i);
+      ValueId v = b.binary(BinaryOp::Add, x, fi);
+      ValueId lv = b.unary(UnaryOp::Log, v);
+      ValueId iv = b.unary(UnaryOp::Inv, v);
+      b.target_add(b.binary(BinaryOp::Add, lv, iv));
+      return std::vector<ValueId>{};
+    });
+
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "recip_cse: if+for PostAD valid");
+
+    InterpRunner run(m, ad);
+    for (double xv : {0.25, 1.5}) {
+      double g = 0.0;
+      run.forward(&xv);
+      run.backward(&g);
+      double want = (xv > 0.5 ? -1.0 / (xv * xv) : 2.0 * xv) + 1.0 / xv;
+      for (int i = 1; i <= 3; ++i) {
+        const double v = xv + i;
+        want += 1.0 / v - 1.0 / (v * v);
+      }
+      expect(std::fabs(g - want) < 1e-13 * std::max(1.0, std::fabs(want)),
+             "recip_cse: if+for grad at x=" + std::to_string(xv));
+    }
+  }
+
+  // 4. FunctionRole::Callback preserves kDivReplayGrouping and OP_INV table
+  // pullback verbatim.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    ValueId a = b.param(Type::scalar());
+    ValueId bv = b.param(Type::scalar());
+    ValueId q = b.binary(BinaryOp::Div, a, bv);
+    ValueId iv = b.unary(UnaryOp::Inv, bv);
+    b.set_results({b.binary(BinaryOp::Add, q, iv)});
+
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "recip_cse: Callback PostAD valid");
+
+    const BwdDivCounts bwd_c = count_div_ops(m, m.functions[ad.bwd_fn].body);
+    expect(bwd_c.binary_rule_div_replay == 1,
+           "recip_cse: Callback keeps kDivReplayGrouping");
+    expect(bwd_c.unary_rule_inv == 1,
+           "recip_cse: Callback keeps UnaryRule(Inv)");
+  }
+
+  // 5. Extreme magnitudes: x = 1e200 with seed = 1e300 (Inv) and b = 1e200
+  // (Div) stay finite and accurate without x*x or b*b overflow.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.unary(UnaryOp::Inv, x);
+    b.target_add(b.binary(BinaryOp::Mul, b.constant(1e300), y));
+
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "recip_cse: extreme Inv PostAD valid");
+
+    InterpRunner run(m, ad);
+    const double xv = 1e200;
+    double g = 0.0;
+    run.forward(&xv);
+    run.backward(&g);
+    expect(std::isfinite(g) && std::fabs(g - (-1e-100)) <= 1e-114,
+           "recip_cse: extreme Inv finite & accurate");
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId a = b.param(Type::scalar());
+    ValueId bv = b.param(Type::scalar());
+    ValueId q = b.binary(BinaryOp::Div, a, bv);
+    b.target_add(b.binary(BinaryOp::Mul, b.constant(1e200), q));
+
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "recip_cse: extreme Div PostAD valid");
+
+    InterpRunner run(m, ad);
+    const double p[2] = {1e200, 1e200};
+    double g[2] = {};
+    run.forward(p);
+    run.backward(g);
+    expect(std::isfinite(g[0]) && std::fabs(g[0] - 1.0) <= 1e-14,
+           "recip_cse: extreme Div da finite & accurate");
+    expect(std::isfinite(g[1]) && std::fabs(g[1] - (-1.0)) <= 1e-14,
+           "recip_cse: extreme Div db finite & accurate");
+  }
+
+  // 6. Vector / broadcast / empty-vector shapes pass verify_module & match.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId a = b.param(Type::vec(4));
+    ValueId s = b.param(Type::scalar());
+    ValueId q = b.binary(BinaryOp::Div, a, s);
+    ValueId e = b.param(Type::vec(0));
+    ValueId eq = b.binary(BinaryOp::Div, e, s);
+    b.target_add(b.binary(BinaryOp::Add, b.reduce(ReduceOp::Sum, q),
+                          b.reduce(ReduceOp::Sum, eq)));
+
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "recip_cse: vec/empty Div PostAD valid");
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "recip_cse: vec/empty Div Core valid");
+
+    InterpRunner run(m, ad);
+    const double p[5] = {1.0, 2.0, 3.0, 4.0, 2.5};
+    double g[5] = {};
+    run.forward(p);
+    run.backward(g);
+    for (int i = 0; i < 4; ++i)
+      expect(std::fabs(g[i] - 1.0 / 2.5) < 1e-14, "recip_cse: vec Div da");
+    expect(std::fabs(g[4] - (-10.0 / (2.5 * 2.5))) < 1e-13,
+           "recip_cse: vec Div ds");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -587,6 +855,7 @@ int main() {
   test_postad_invariants();
   test_ssa_chained_check_index_blocks_licm();
   test_fold_compensation_contract();
+  test_ad_reciprocal_cse();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

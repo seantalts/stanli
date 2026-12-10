@@ -2095,7 +2095,10 @@ void test_layout_materialization_boundaries() {
   }
   const int scalar_extrema = testutil::count_direct_reductions(
       cm.write_array->program, ir::ReduceOp::Min, (int)SumGrouping::InOrder);
-  if (packet_products != 4 || phased_products != 1 || scalar_extrema != 1) {
+  // CSE merges the three identical prod(x[idx]) calls (initialized, assigned,
+  // returned) into one OP_PROD_VEC variant 0 alongside prod(av[2]), leaving 2
+  // packet products, 1 phased product (av[2, 2:5]), and 1 in-order minimum.
+  if (packet_products != 2 || phased_products != 1 || scalar_extrema != 1) {
     ++failures;
     std::printf(
         "FAIL materialization variants: packet=%d phased=%d scalar_min=%d\n",

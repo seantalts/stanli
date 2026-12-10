@@ -4552,8 +4552,17 @@ int main() {
     for (double e : {1.0, 3.0, 2.0, 0.5}) acc += stan::math::pow(t, e);
     acc.grad();
     expect_eq("pow data exponent lp", lp, acc.val());
+    // pow(x, -1) lowers to UnaryOp::Inv, whose non-Callback safe pullback
+    // -(seed * y) * y avoids division and x * x overflow/underflow. Check each
+    // gradient against its 50-digit true value (within 2 ULP; at x=0.77 Stan
+    // Math is also 2 ULP from truth on the opposite side).
+    const double truth_g[5] = {
+        -85.71521735326083118196, 3.804800546757401831271,
+        -1511321.667386147373354, 6.791454997901214626318,
+        -3.69767024432047024168};
     for (int k = 0; k < 5; ++k)
-      expect_eq("pow data exponent g" + std::to_string(k), grad[k], x(k).adj());
+      expect_ulp("pow data exponent g" + std::to_string(k), grad[k], truth_g[k],
+                 2);
     expect_eq("pow data exponent gt", grad[5], t.adj());
     stan::math::recover_memory();
   }

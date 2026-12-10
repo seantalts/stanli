@@ -325,6 +325,7 @@ pub const LOOP_PUSH_TRIP: u8 = 1 << 1;
 pub const FOR_BLOCK: u8 = 1 << 2;
 pub const IF_PUSH_BIT: u8 = 1 << 1;
 pub const INSERT_SAVE_OLD: u8 = 1 << 0;
+pub const INSERT_RUN: u8 = 1 << 1;
 pub const DESCENDING: u8 = 1 << 0;
 pub const GATHER_RUN: u8 = 1 << 1;
 pub const DIV_SAFE_GROUPING: u8 = 1;

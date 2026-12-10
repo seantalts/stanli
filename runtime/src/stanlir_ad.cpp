@@ -81,7 +81,8 @@ ValueId Builder::param(Type t, bool static_var, bool active) {
   if (!active && f.param_active.empty())
     f.param_active.assign(f.params.size(), 1);
   f.params.push_back(v);
-  if (!f.param_active.empty()) f.param_active.push_back(active ? 1 : 0);
+  if (!f.param_active.empty() || !active)
+    f.param_active.push_back(active ? 1 : 0);
   return v;
 }
 
@@ -186,6 +187,9 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
   s.forward = k->forward;
   s.backward = k->backward;
   s.primal_reads = k->primal_reads;
+  if (s.primal_reads == nullptr &&
+      has_op_trait(opcode, op_trait::kBackwardValueFree))
+    s.primal_read_mask = 0;
   s.idata = std::move(idata);
   s.udata = std::move(udata);
   for (size_t j = 0; j < in_len.size(); ++j) s.in_len[j] = in_len[j];
@@ -428,6 +432,15 @@ ValueId Builder::insert(ValueId x, const std::vector<ValueId>& idx, ValueId v) {
   const Type& t = m_.type(x);
   return emit1(OpKind::Insert, 0, ins, plain(t, t.elem, static_var_of({x, v})),
                0, 0, kMayThrow);
+}
+
+ValueId Builder::insert_run(ValueId x, ValueId start, ValueId v) {
+  if (m_.type(start).size() != 1)
+    throw std::logic_error("StanLIR: a run insert takes one start");
+  const Type& t = m_.type(x);
+  return emit1(OpKind::Insert, 0, {x, start, v},
+               plain(t, t.elem, static_var_of({x, v})), 0, kInsertRun,
+               kMayThrow);
 }
 
 ValueId Builder::gather(ValueId x, ValueId idx) {
@@ -1794,10 +1807,24 @@ class ReverseAd {
   void assign_cells();
   void release_defs(OpId oi);
   void release(ValueId v) {
+    flush_recip_cell(v);
     if (versioned_[v.v]) b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
   }
+  bool is_callback() const {
+    return m_.functions[fn_idx_].role == FunctionRole::Callback;
+  }
+  bool is_scalar_one(ValueId v) const;
+  bool is_param_scalar(ValueId v) const;
+  void plan_reciprocals();
+  void plan_reciprocals_region(
+      RegionId r, const std::unordered_map<uint32_t, ValueId>& ancestor_inv);
+  ValueId get_bwd_recip(OpId oi, ValueId denom, ValueId y, ValueMap& map);
+  void add_recip_coeff(ValueId x, ValueId r, ValueId coeff);
+  void flush_recip(ValueId x);
+  void flush_recip_cell(ValueId v);
+  void flush_all_recips();
   bool pullback(const Op& op) const;
-  void mark_reads(const Op& op);
+  void mark_reads(OpId oi);
   bool remat_op(OpId oi) const;
   bool plan_remat();
   bool has_reverse(OpId oi) const;
@@ -1819,6 +1846,7 @@ class ReverseAd {
   // The adjoint of y: its cell, or the sum of its contributions (0 when
   // nothing used it).
   ValueId seed_of(ValueId y) {
+    flush_recip_cell(y);
     if (!va_[y.v]) return adj_read(y);
     auto it = adjv_.find(y.v);
     return it != adjv_.end() ? it->second : b_.constant(0.0);
@@ -1862,6 +1890,7 @@ class ReverseAd {
     return b_.new_value(t);
   }
   ValueId adj_read(ValueId v) {
+    flush_recip_cell(v);
     settle(v);
     return b_.emit1(OpKind::AdjRead, 0, {v}, [&] {
       Type t = m_.type(v);
@@ -1872,7 +1901,10 @@ class ReverseAd {
   void accum(AdjMode mode, const std::vector<ValueId>& ins, uint32_t aux = 0,
              uint8_t law = 0) {
     uint8_t flags = kEffect;
-    if (mode == AdjMode::InsertPull) settle(ins[1]);  // it reads that cell
+    if (mode == AdjMode::InsertPull) {
+      flush_recip_cell(ins[1]);
+      settle(ins[1]);  // it reads that cell
+    }
     if (mode != AdjMode::Assign)
       for (int k = 0; k < 3 && k < (int)ins.size(); ++k)
         if (adj_writes(mode, aux, law, k) &&
@@ -1948,6 +1980,19 @@ class ReverseAd {
   std::vector<uint32_t> class_id_;           // per value
   std::vector<uint8_t> va_;                  // adjoint as a value
   ValueMap adjv_;  // value -> its adjoint so far in the Bwd being emitted
+  // Cross-forward/reverse reciprocal CSE (non-Callback only).
+  std::vector<ValueId> op_recip_;
+  std::unordered_map<uint32_t, uint32_t> region_div_count_;
+  std::unordered_map<uint32_t, ValueId> bwd_recip_;
+  struct PendingRecip {
+    ValueId r;
+    ValueId coeff;
+  };
+  // Deferred scalar contributions of the form coeff * r (r = 1/x) in the
+  // current region, factored as (sum_i coeff_i) * r on flush to avoid
+  // (+inf)+(-inf)=NaN cancellation and redundant multiplications.
+  std::unordered_map<uint32_t, PendingRecip> pending_recip_;
+  RegionId cur_bwd_region_;
 };
 
 ValueId ReverseAd::comp_value(ValueId v) {
@@ -2012,6 +2057,7 @@ bool ReverseAd::many(AdjMode mode, const std::vector<ValueId>& ins, int k) {
   if (comp.v == kNone) return false;
   for (const auto& p : pending_)
     if (p.second.v == comp.v) return true;
+  b_.emit(OpKind::AdjZero, 0, {comp}, {}, 0, 0, kEffect);
   pending_.push_back({dst, comp});
   return true;
 }
@@ -2055,7 +2101,11 @@ bool ReverseAd::fold(ValueId v) {
           std::min<int64_t>(terms * std::max<int64_t>(l.trips, 0), INT32_MAX);
     }
   }
-  if (!folds_compensated(fn.role, terms, m_.type(v).size(),
+  const bool req_comp =
+      fn.role != FunctionRole::Callback && info_.def_op[v.v].valid() &&
+      (m_.op(info_.def_op[v.v]).flags & kRequiresCompensatedAdjoint) != 0;
+  if (!req_comp &&
+      !folds_compensated(fn.role, terms, m_.type(v).size(),
                          inside(info_.def_region[v.v], loops_.front().body)))
     return false;
   comp_value(v);
@@ -2355,6 +2405,8 @@ bool ReverseAd::value_rule(OpId oi, int k) const {
         case UnaryOp::Log1p:
         case UnaryOp::Square:
           return true;
+        case UnaryOp::Inv:
+          return !is_callback();
         default:
           return false;
       }
@@ -2365,7 +2417,7 @@ bool ReverseAd::value_rule(OpId oi, int k) const {
         case BinaryOp::Mul:
           return true;
         case BinaryOp::Div:
-          return k == 0 || op.law == kDivSafeGrouping;
+          return !is_callback() || k == 0 || op.law == kDivSafeGrouping;
         default:
           return false;
       }
@@ -2421,23 +2473,53 @@ void ReverseAd::assign_cells() {
   class_id_.assign(m_.types.size(), kNone);
   fn.val_to_adj_cell.assign(m_.types.size(), kNone);
   fn.adj_cell_offset.clear();
+  auto lca = [&](RegionId a, RegionId b) {
+    while (a != b) {
+      if (info_.region_depth[a.v] > info_.region_depth[b.v])
+        a = info_.region_parent[a.v];
+      else if (info_.region_depth[b.v] > info_.region_depth[a.v])
+        b = info_.region_parent[b.v];
+      else {
+        a = info_.region_parent[a.v];
+        b = info_.region_parent[b.v];
+      }
+    }
+    return a;
+  };
+  // Compute each cell class's LCA owning region across all its values.
+  std::vector<uint32_t> roots;
   std::map<uint32_t, RegionId> class_owner;  // root -> owning region
-  int64_t offset = 0;
   for (size_t v = 0; v < m_.types.size(); ++v) {
     if (!info_.defined[v] || !active(m_, ValueId{(uint32_t)v}) || va_[v])
       continue;
     const uint32_t root = cell_class(ValueId{(uint32_t)v});
-    if (class_id_[root] == kNone) {
-      class_id_[root] = (uint32_t)fn.adj_cell_offset.size();
-      fn.adj_cell_offset.push_back(offset);
-      offset += m_.types[root].size();
-    }
-    fn.val_to_adj_cell[v] = class_id_[root];
     const RegionId r = info_.def_region[v];
     auto it = class_owner.find(root);
-    if (it == class_owner.end() ||
-        info_.region_depth[r.v] < info_.region_depth[it->second.v])
+    if (it == class_owner.end()) {
+      roots.push_back(root);
       class_owner[root] = r;
+    } else {
+      it->second = lca(it->second, r);
+    }
+  }
+  // Place top-level cells (owned by fn.body) first in [0, fn.n_adj_entry) so
+  // run_backward zeroes them in one contiguous pass; region-owned cells sit
+  // after and are zeroed lazily by AdjZero when their owning region runs.
+  int64_t offset = 0;
+  auto assign_root = [&](uint32_t root) {
+    class_id_[root] = (uint32_t)fn.adj_cell_offset.size();
+    fn.adj_cell_offset.push_back(offset);
+    offset += m_.types[root].size();
+  };
+  for (uint32_t root : roots)
+    if (class_owner[root] == fn.body) assign_root(root);
+  fn.n_adj_entry = offset;
+  for (uint32_t root : roots)
+    if (class_owner[root] != fn.body) assign_root(root);
+  for (size_t v = 0; v < m_.types.size(); ++v) {
+    if (!info_.defined[v] || !active(m_, ValueId{(uint32_t)v}) || va_[v])
+      continue;
+    fn.val_to_adj_cell[v] = class_id_[cell_class(ValueId{(uint32_t)v})];
   }
   fn.n_adj_cells = (uint32_t)fn.adj_cell_offset.size();
   fn.n_adj = offset;
@@ -2519,8 +2601,123 @@ bool ReverseAd::pullback(const Op& op) const {
   return false;
 }
 
-void ReverseAd::mark_reads(const Op& op) {
+bool ReverseAd::is_scalar_one(ValueId v) const {
+  if (!v.valid() || v.v >= info_.def_op.size()) return false;
+  const OpId def = info_.def_op[v.v];
+  if (!def.valid()) return false;
+  const Op op = m_.op(def);
+  if (op.kind != OpKind::Const) return false;
+  const Type& t = m_.type(v);
+  return t.elem == Elem::F64 && t.size() == 1 && m_.pool[op.aux] == 1.0;
+}
+
+bool ReverseAd::is_param_scalar(ValueId v) const {
+  if (!v.valid() || m_.type(v).size() != 1 || m_.type(v).elem != Elem::F64)
+    return false;
+  const Function& fn = m_.functions[fn_idx_];
+  for (ValueId p : fn.params)
+    if (p == v) return true;
+  if (v.v >= info_.def_op.size()) return false;
+  const OpId d = info_.def_op[v.v];
+  if (!d.valid()) return false;
+  const Op op = m_.op(d);
+  if (op.kind != OpKind::Extract || op.n_in != 2) return false;
+  const ValueId src = m_.in(op, 0), idx = m_.in(op, 1);
+  bool from_param = false;
+  for (ValueId p : fn.params)
+    if (p == src) from_param = true;
+  if (!from_param) return false;
+  const OpId id = idx.v < info_.def_op.size() ? info_.def_op[idx.v] : OpId{};
+  return id.valid() && m_.op(id).kind == OpKind::Const;
+}
+
+void ReverseAd::plan_reciprocals() {
+  op_recip_.assign(m_.num_ops(), ValueId{});
+  if (is_callback()) return;
+  const Function& fn = m_.functions[fn_idx_];
+  std::unordered_map<uint32_t, ValueId> empty;
+  plan_reciprocals_region(fn.body, empty);
+}
+
+void ReverseAd::plan_reciprocals_region(
+    RegionId r, const std::unordered_map<uint32_t, ValueId>& ancestor_inv) {
+  auto recip_of = [&](OpId oi) -> std::pair<ValueId, ValueId> {
+    const Op op = m_.op(oi);
+    if (op.n_out != 1) return {ValueId{}, ValueId{}};
+    const ValueId y = m_.out(op);
+    if (overwriter_[y.v].valid()) return {ValueId{}, ValueId{}};
+    if (m_.type(y).elem != Elem::F64) return {ValueId{}, ValueId{}};
+    if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Inv) {
+      const ValueId x = m_.in(op, 0);
+      if (m_.type(x).elem == Elem::F64) return {x, y};
+    } else if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Div &&
+               is_scalar_one(m_.in(op, 0))) {
+      const ValueId x = m_.in(op, 1);
+      if (m_.type(x).elem == Elem::F64) return {x, y};
+    }
+    return {ValueId{}, ValueId{}};
+  };
+
+  // A reciprocal defined in an ancestor before the enclosing control op, or
+  // anywhere in this region (Fwd runs the full region and saves needed values
+  // at region exit before Bwd runs in reverse), is available throughout this
+  // region's reverse sweep. Prefer ancestor entries to avoid extra tape saves.
+  std::unordered_map<uint32_t, ValueId> region_inv = ancestor_inv;
+  const std::vector<OpId>& ops = m_.region(r).ops;
+  for (OpId oi : ops) {
+    auto [x, y] = recip_of(oi);
+    if (x.valid()) region_inv.emplace(x.v, y);
+  }
+
+  auto compatible = [&](ValueId rv, ValueId denom) {
+    const int64_t sr = m_.type(rv).size(), sd = m_.type(denom).size();
+    return sr == sd || sr == 1;
+  };
+
+  std::unordered_map<uint32_t, ValueId> before_ctrl = ancestor_inv;
+  for (OpId oi : ops) {
+    const Op op = m_.op(oi);
+    auto [rx, ry] = recip_of(oi);
+    if (rx.valid()) before_ctrl.emplace(rx.v, ry);
+    if (pb_[oi.v]) {
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Inv) {
+        op_recip_[oi.v] = m_.out(op);
+      } else if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log) {
+        const ValueId x = m_.in(op, 0);
+        auto it = region_inv.find(x.v);
+        if (it != region_inv.end() && compatible(it->second, x))
+          op_recip_[oi.v] = it->second;
+      } else if (op.kind == OpKind::Binary &&
+                 (BinaryOp)op.sub == BinaryOp::Div) {
+        const ValueId b = m_.in(op, 1);
+        auto it = region_inv.find(b.v);
+        if (it != region_inv.end() && compatible(it->second, b))
+          op_recip_[oi.v] = it->second;
+      }
+    }
+    if (is_control(op.kind)) {
+      for (int k = 0; k < op.n_regions; ++k)
+        plan_reciprocals_region(op.region_id(k), before_ctrl);
+    }
+  }
+}
+
+void ReverseAd::mark_reads(OpId oi) {
+  const Op op = m_.op(oi);
   auto need = [&](ValueId v) { needed_[v.v] = 1; };
+  if (!is_callback()) {
+    const ValueId r = op_recip_[oi.v];
+    if (op.kind == OpKind::Unary) {
+      if (r.valid()) {
+        need(r);
+        return;
+      }
+    } else if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Div) {
+      need(r.valid() ? r : m_.in(op, 1));
+      if (active(m_, m_.in(op, 1))) need(m_.out(op));
+      return;
+    }
+  }
   switch (op.kind) {
     case OpKind::Unary:
     case OpKind::Binary:
@@ -2717,7 +2914,7 @@ bool ReverseAd::has_reverse(OpId oi) const {
 // the elements they overwrite.
 void ReverseAd::plan_saves() {
   for (OpId oi : info_.ops)
-    if (pb_[oi.v]) mark_reads(m_.op(oi));
+    if (pb_[oi.v]) mark_reads(oi);
   // A branch inside a loop whose condition is a rematerializable read
   // recomputes it in the Bwd rather than pushing a bit. Only a branch with
   // a reverse sweep needs its condition: the Fwd pushes every needed value
@@ -2855,9 +3052,105 @@ void ReverseAd::clone_into(RegionId src, RegionId dst) {
   if (!yielded) push_saves();
 }
 
+ValueId ReverseAd::get_bwd_recip(OpId oi, ValueId denom, ValueId y,
+                                 ValueMap& map) {
+  if (op_recip_[oi.v].valid()) return pv(map, op_recip_[oi.v]);
+  auto it = bwd_recip_.find(denom.v);
+  if (it != bwd_recip_.end()) return it->second;
+  auto cnt = region_div_count_.find(denom.v);
+  const bool want_recip =
+      (cnt != region_div_count_.end() && cnt->second >= 2) ||
+      (m_.type(denom).size() == 1 && m_.type(y).size() > 1) ||
+      (!info_.region_repeated[cur_bwd_region_.v] && is_param_scalar(denom));
+  if (!want_recip) return ValueId{};
+  const ValueId r = b_.unary(UnaryOp::Inv, pv(map, denom));
+  bwd_recip_[denom.v] = r;
+  return r;
+}
+
+void ReverseAd::add_recip_coeff(ValueId x, ValueId r, ValueId coeff) {
+  auto it = pending_recip_.find(x.v);
+  if (it != pending_recip_.end()) {
+    if (it->second.r == r) {
+      it->second.coeff = b_.binary(BinaryOp::Add, it->second.coeff, coeff);
+      return;
+    }
+    flush_recip(x);
+  }
+  pending_recip_[x.v] = {r, coeff};
+}
+
+void ReverseAd::flush_recip(ValueId x) {
+  auto it = pending_recip_.find(x.v);
+  if (it == pending_recip_.end()) return;
+  const PendingRecip pr = it->second;
+  pending_recip_.erase(it);
+  const ValueId c = b_.binary(BinaryOp::Mul, pr.coeff, pr.r);
+  if (va(x))
+    contribute(x, c);
+  else
+    accum(AdjMode::Whole, {x, c});
+}
+
+void ReverseAd::flush_recip_cell(ValueId v) {
+  if (pending_recip_.empty()) return;
+  std::vector<uint32_t> hits;
+  for (const auto& kv : pending_recip_) {
+    const ValueId k{kv.first};
+    if (k == v || same_cell(k, v)) hits.push_back(kv.first);
+  }
+  std::sort(hits.begin(), hits.end());
+  for (uint32_t k : hits) flush_recip(ValueId{k});
+}
+
+void ReverseAd::flush_all_recips() {
+  if (pending_recip_.empty()) return;
+  std::vector<uint32_t> keys;
+  keys.reserve(pending_recip_.size());
+  for (const auto& kv : pending_recip_) keys.push_back(kv.first);
+  std::sort(keys.begin(), keys.end());
+  for (uint32_t k : keys) flush_recip(ValueId{k});
+}
+
 void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
                            ValueMap map) {
   const bool repeated = info_.region_repeated[r.v] != 0;
+  // Save and restore per-region Bwd reciprocal CSE state across nested
+  // regions so reciprocals emitted in an inner branch/loop never escape,
+  // while reciprocals already emitted in an enclosing region can be reused.
+  struct RecipScope {
+    ReverseAd& ad;
+    std::unordered_map<uint32_t, uint32_t> prev_counts;
+    std::unordered_map<uint32_t, ValueId> prev_recip;
+    RegionId prev_region;
+    RecipScope(ReverseAd& a, RegionId cur)
+        : ad(a),
+          prev_counts(std::move(a.region_div_count_)),
+          prev_recip(a.bwd_recip_),
+          prev_region(a.cur_bwd_region_) {
+      a.region_div_count_.clear();
+      a.cur_bwd_region_ = cur;
+    }
+    ~RecipScope() {
+      ad.region_div_count_ = std::move(prev_counts);
+      ad.bwd_recip_ = std::move(prev_recip);
+      ad.cur_bwd_region_ = prev_region;
+    }
+  } recip_scope(*this, r);
+  if (!is_callback()) {
+    for (OpId oi : m_.region(r).ops) {
+      if (!pb_[oi.v] || op_recip_[oi.v].valid()) continue;
+      const Op op = m_.op(oi);
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log) {
+        const ValueId d = m_.in(op, 0);
+        if (!bwd_recip_.count(d.v)) ++region_div_count_[d.v];
+      } else if (op.kind == OpKind::Binary &&
+                 (BinaryOp)op.sub == BinaryOp::Div) {
+        const ValueId d = m_.in(op, 1);
+        if (!bwd_recip_.count(d.v)) ++region_div_count_[d.v];
+      }
+    }
+  }
   // A region's reverse may be emitted twice (a While's before region): its
   // values' adjoints start over each time.
   for (OpId oi : m_.region(r).ops) {
@@ -2906,7 +3199,7 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
     if (active(m_, t.src) &&
         (!active(m_, t.dst) || cell_class(t.src) != cell_class(t.dst)))
       release(t.src);
-  if (repeated)
+  if (r != m_.functions[fn_idx_].body)
     for (ValueId v : owned_[r.v])
       if (!carried.count(cell_class(v)))
         b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
@@ -2917,6 +3210,7 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
     if (rev_[ops[k].v]) gen_op(ops[k], map);
     release_defs(ops[k]);
   }
+  flush_all_recips();
 }
 
 void ReverseAd::gen_op(OpId oi, ValueMap& map) {
@@ -2926,15 +3220,19 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   auto P = [&](ValueId v) { return pv(map, v); };
   switch (op.kind) {
     case OpKind::For:
+      flush_all_recips();
       gen_for(oi, map);
       return;
     case OpKind::While:
+      flush_all_recips();
       gen_while(oi, map);
       return;
     case OpKind::If:
+      flush_all_recips();
       gen_if(oi, map);
       return;
     case OpKind::CallKernel:
+      flush_all_recips();
       gen_kernel(op, map);
       return;
     case OpKind::TargetAdd:
@@ -2982,6 +3280,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   const ValueId y = m_.out(op);
   if (op.kind == OpKind::Insert) {
     const ValueId x = in(0), v = in(op.n_in - 1);
+    const bool is_run = (op.law & kInsertRun) != 0;
     std::vector<ValueId> idx;
     for (int k = 1; k + 1 < op.n_in; ++k) idx.push_back(P(in(k)));
     if (pb_[oi.v]) {
@@ -2989,29 +3288,36 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       if (act(v)) {
         std::vector<ValueId> ins{v, y};
         ins.insert(ins.end(), idx.begin(), idx.end());
-        accum(AdjMode::InsertPull, ins);
+        accum(AdjMode::InsertPull, ins, 0, is_run ? kInsertRun : 0);
       } else if (shared || act(x)) {
         std::vector<ValueId> ins{y};
         ins.insert(ins.end(), idx.begin(), idx.end());
-        b_.emit(OpKind::AdjZero, 0, ins, {}, 0, 0, kEffect);
+        b_.emit(OpKind::AdjZero, 0, ins, {},
+                is_run ? (uint32_t)m_.type(v).size() : 0,
+                is_run ? kInsertRun : 0, kEffect);
       }
       if (act(x) && !shared) accum(AdjMode::Whole, {x, adj_read(y)});
     }
     if (save_old_[oi.v]) {
-      const bool multi = idx.size() == 1 && m_.type(idx[0]).rank >= 1;
-      const Type old_t =
-          multi ? Type::vec((int32_t)m_.type(idx[0]).size()) : Type::scalar();
+      const bool multi =
+          !is_run && idx.size() == 1 && m_.type(idx[0]).rank >= 1;
+      const Type old_t = is_run  ? Type::vec((int32_t)m_.type(v).size())
+                         : multi ? Type::vec((int32_t)m_.type(idx[0]).size())
+                                 : Type::scalar();
       const ValueId old = b_.new_value(old_t);
       b_.emit(pop_kind(OpKind::TapePopF64, OpKind::TapeReadF64), 0, {}, {old},
               0, 0, kEffect);
       std::vector<ValueId> ins{P(y)};
       ins.insert(ins.end(), idx.begin(), idx.end());
       ins.push_back(old);
-      map[x.v] = b_.emit1(OpKind::Insert, 0, ins, [&] {
-        Type t = m_.type(x);
-        t.flags = 0;
-        return t;
-      }());
+      map[x.v] = b_.emit1(
+          OpKind::Insert, 0, ins,
+          [&] {
+            Type t = m_.type(x);
+            t.flags = 0;
+            return t;
+          }(),
+          0, is_run ? kInsertRun : 0);
     }
     return;
   }
@@ -3024,11 +3330,42 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   };
   auto neg = [&](ValueId a) { return b_.unary(UnaryOp::Neg, a); };
   switch (op.kind) {
-    case OpKind::Unary:
+    case OpKind::Unary: {
+      const UnaryOp uop = (UnaryOp)op.sub;
+      if (!is_callback() && uop == UnaryOp::Inv) {
+        if (m_.type(y).size() == 0) return;
+        const ValueId py = P(y);
+        if (m_.type(in(0)).size() == 1 && m_.type(py).size() == 1) {
+          add_recip_coeff(in(0), py, neg(mul(seed, py)));
+          return;
+        }
+        const ValueId c = neg(mul(mul(seed, py), py));
+        if (va(in(0)))
+          contribute(in(0), c);
+        else
+          accum(AdjMode::Whole, {in(0), c});
+        return;
+      }
+      if (!is_callback() && uop == UnaryOp::Log) {
+        if (m_.type(y).size() == 0) return;
+        const ValueId r = get_bwd_recip(oi, in(0), y, map);
+        if (r.valid()) {
+          if (m_.type(in(0)).size() == 1 && m_.type(r).size() == 1) {
+            add_recip_coeff(in(0), r, seed);
+            return;
+          }
+          const ValueId c = mul(seed, r);
+          if (va(in(0)))
+            contribute(in(0), c);
+          else
+            accum(AdjMode::Whole, {in(0), c});
+          return;
+        }
+      }
       if (va(in(0))) {
         // The interpreter's unary_pullback, as plain ops.
         ValueId c;
-        switch ((UnaryOp)op.sub) {
+        switch (uop) {
           case UnaryOp::Neg:
             c = neg(seed);
             break;
@@ -3056,8 +3393,29 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
              seed},
             (uint32_t)op.sub | (op.aux << 16));
       return;
+    }
     case OpKind::Binary: {
       const BinaryOp vop = (BinaryOp)op.sub;
+      if (!is_callback() && vop == BinaryOp::Div) {
+        if (m_.type(y).size() == 0) return;
+        const ValueId r = get_bwd_recip(oi, in(1), y, map);
+        const ValueId q =
+            r.valid() ? mul(seed, r) : b_.binary(BinaryOp::Div, seed, P(in(1)));
+        if (act(in(0))) {
+          if (va(in(0)))
+            contribute(in(0), q);
+          else
+            accum(AdjMode::Whole, {in(0), q});
+        }
+        if (act(in(1))) {
+          const ValueId db = mul(neg(P(y)), q);
+          if (va(in(1)))
+            contribute(in(1), db);
+          else
+            accum(AdjMode::Whole, {in(1), db});
+        }
+        return;
+      }
       if (act(in(0)) && va(in(0))) {
         const ValueId c = vop == BinaryOp::Mul ? mul(seed, P(in(1)))
                           : vop == BinaryOp::Div
@@ -3468,6 +3826,7 @@ AdResult ReverseAd::run() {
   plan_in_place();
   plan_cells();
   for (OpId oi : info_.ops) pb_[oi.v] = pullback(m_.op(oi)) ? 1 : 0;
+  plan_reciprocals();
   plan_values();
   plan_saves();
   plan_versions();
@@ -3499,6 +3858,7 @@ AdResult ReverseAd::run() {
     bwd.val_to_adj_cell = s.val_to_adj_cell;
     bwd.adj_cell_offset = s.adj_cell_offset;
     bwd.n_adj = s.n_adj;
+    bwd.n_adj_entry = s.n_adj_entry;
     bwd.comp_cell = s.comp_cell;
     bwd.val_to_adj_cell.resize(m_.types.size(), kNone);
     Function& fwd_fn = m_.functions[res.fwd_fn];

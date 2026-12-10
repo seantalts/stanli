@@ -559,6 +559,37 @@ bool has_effect(const mir::Expr& e, const FunMap* funs,
   return false;
 }
 
+// Whether a statement or any user function it calls contains a While loop.
+// Unrolling a For around such a body duplicates the While loop (and its
+// state, containers, and code size) without enabling loop vectorization.
+bool has_while(const mir::Expr& e, const FunMap* funs,
+               std::set<std::string>* seen);
+bool has_while(const mir::Stmt& s, const FunMap* funs,
+               std::set<std::string>* seen) {
+  if (s.kind == mir::Stmt::While) return true;
+  bool found = false;
+  mir::for_each_expr(s, [&](const mir::Expr& e) {
+    found = found || has_while(e, funs, seen);
+  });
+  for (const mir::Stmt& child : s.body)
+    found = found || has_while(child, funs, seen);
+  return found;
+}
+bool has_while(const mir::Expr& e, const FunMap* funs,
+               std::set<std::string>* seen) {
+  if (e.kind == mir::Expr::FunApp && e.fn_lib == mir::Expr::Lib::UserDefined &&
+      funs) {
+    const std::string key = mir::function_key(e);
+    const auto f = funs->find(key);
+    if (f != funs->end() && seen->insert(key).second)
+      for (const mir::Stmt& st : f->second->body)
+        if (has_while(st, funs, seen)) return true;
+  }
+  for (const mir::Expr& a : e.args)
+    if (has_while(a, funs, seen)) return true;
+  return false;
+}
+
 struct Binding {
   Val val;
   // CmdStan holds the variable as a var.
@@ -1945,8 +1976,12 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
   if (known_trips) {
     const int64_t trips =
         std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1);
-    rolled_outcomes_ = !opts.in_write_array && carries_state(s) &&
-                       trips * mir_nodes(s) >= kRolledOutcomeMin;
+    std::set<std::string> seen_while;
+    const bool body_while = has_while(body, funs_, &seen_while);
+    rolled_outcomes_ =
+        !opts.in_write_array &&
+        (body_while ||
+         (carries_state(s) && trips * mir_nodes(s) >= kRolledOutcomeMin));
     t_rolled_loop = self;
     t_rolled_mark = t_int_loops.size();
     // A loop that may exit early leaves its flags and results unknown
@@ -3045,56 +3080,101 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
   if (base.scalar()) refuse("indexed assignment to a scalar");
   ValueId x = materialize(base);
   const ValueId r = sel.collapsed ? ValueId{} : materialize(rhs);
-  // A slice of many cells at static offsets: one op instead of an insert
-  // per cell. Repeated offsets take a gather from the old values followed
-  // by the new ones, where a later cell wins over an earlier one at the same
-  // offset, as it does when the inserts run in order.
-  if (!sel.collapsed && !sel.shift.valid() && !sel.cell_shift.valid() &&
-      !base.is_int && cells >= kSliceGatherMin) {
-    const int64_t len = base.len;
-    std::vector<int32_t> from((size_t)len);
-    for (int64_t j = 0; j < len; ++j) from[(size_t)j] = (int32_t)j;
-    bool whole = cells == len;
-    for (int64_t k = 0; k < cells; ++k) {
-      const int64_t at = sel.offsets[(size_t)k];
-      if (at < 0 || at >= len) refuse("internal: slice offset out of range");
-      from[(size_t)at] = (int32_t)(len + k);
+  // Consecutive cells from a static or runtime start: one run Insert instead
+  // of an insert per cell (and no index vector).
+  if (!sel.collapsed && !sel.cell_shift.valid() && cells >= 2 &&
+      m_.type(r).size() == cells && cells <= m_.type(x).size()) {
+    bool run = true;
+    for (int64_t k = 1; run && k < cells; ++k)
+      run = sel.offsets[(size_t)k] == sel.offsets[0] + k;
+    if (run && !sel.shift.valid() && cells == base.len && sel.offsets[0] == 0) {
+      Val v = base;
+      v.known = false;
+      v.kv.clear();
+      v.v = r;
+      target->val = v;
+      return;
     }
-    for (int64_t j = 0; whole && j < len; ++j)
-      if (from[(size_t)j] < len) whole = false;
-    bool identity = whole;
-    for (int64_t j = 0; identity && j < len; ++j)
-      if (from[(size_t)j] != len + j) identity = false;
-    // Distinct offsets: one multi-index Insert writes the cells, and
-    // coalesce_versions lets it update x in place, so the cost follows the
-    // slice, not the container.
+    if (run &&
+        (sel.shift.valid() || (!base.is_int && cells >= kSliceGatherMin))) {
+      ValueId start;
+      if (!sel.shift.valid()) {
+        start = b_.constant_i32((int32_t)sel.offsets[0]);
+      } else if (sel.offsets[0] == 0) {
+        start = sel.shift;
+      } else {
+        start = b_.binary(BinaryOp::IAdd,
+                          b_.constant_i32((int32_t)sel.offsets[0]), sel.shift);
+      }
+      Val v = base;
+      v.known = false;
+      v.kv.clear();
+      v.v = b_.insert_run(x, start, r);
+      target->val = v;
+      return;
+    }
+  }
+  // A slice of many cells at static or uniformly-shifted offsets: one op
+  // instead of an insert per cell. Repeated static offsets take a gather from
+  // the old values followed by the new ones, where a later cell wins over an
+  // earlier one at the same offset, as it does when the inserts run in order.
+  if (!sel.collapsed && !sel.cell_shift.valid() && !base.is_int &&
+      cells >= kSliceGatherMin) {
     bool distinct = true;
     {
       std::vector<int64_t> at = sel.offsets;
       std::sort(at.begin(), at.end());
       distinct = std::adjacent_find(at.begin(), at.end()) == at.end();
     }
-    ValueId y;
-    if (identity) {
-      y = r;
-    } else if (whole) {
-      for (int32_t& f : from) f -= (int32_t)len;
-      y = b_.gather(r, b_.constant_ivec(from));
-    } else if (distinct) {
-      std::vector<int32_t> at;
-      at.reserve((size_t)cells);
-      for (int64_t k = 0; k < cells; ++k)
-        at.push_back((int32_t)sel.offsets[(size_t)k]);
-      y = b_.insert(x, {b_.constant_ivec(at)}, r);
+    if (sel.shift.valid()) {
+      if (distinct) {
+        Val v = base;
+        v.known = false;
+        v.kv.clear();
+        v.v = b_.insert(x, {offset_vector(sel)}, r);
+        target->val = v;
+        return;
+      }
     } else {
-      y = b_.gather(b_.concat({x, r}), b_.constant_ivec(from));
+      const int64_t len = base.len;
+      std::vector<int32_t> from((size_t)len);
+      for (int64_t j = 0; j < len; ++j) from[(size_t)j] = (int32_t)j;
+      bool whole = cells == len;
+      for (int64_t k = 0; k < cells; ++k) {
+        const int64_t at = sel.offsets[(size_t)k];
+        if (at < 0 || at >= len) refuse("internal: slice offset out of range");
+        from[(size_t)at] = (int32_t)(len + k);
+      }
+      for (int64_t j = 0; whole && j < len; ++j)
+        if (from[(size_t)j] < len) whole = false;
+      bool identity = whole;
+      for (int64_t j = 0; identity && j < len; ++j)
+        if (from[(size_t)j] != len + j) identity = false;
+      // Distinct offsets: one multi-index Insert writes the cells, and
+      // coalesce_versions lets it update x in place, so the cost follows the
+      // slice, not the container.
+      ValueId y;
+      if (identity) {
+        y = r;
+      } else if (whole) {
+        for (int32_t& f : from) f -= (int32_t)len;
+        y = b_.gather(r, b_.constant_ivec(from));
+      } else if (distinct) {
+        std::vector<int32_t> at;
+        at.reserve((size_t)cells);
+        for (int64_t k = 0; k < cells; ++k)
+          at.push_back((int32_t)sel.offsets[(size_t)k]);
+        y = b_.insert(x, {b_.constant_ivec(at)}, r);
+      } else {
+        y = b_.gather(b_.concat({x, r}), b_.constant_ivec(from));
+      }
+      Val v = base;
+      v.known = false;
+      v.kv.clear();
+      v.v = y;
+      target->val = v;
+      return;
     }
-    Val v = base;
-    v.known = false;
-    v.kv.clear();
-    v.v = y;
-    target->val = v;
-    return;
   }
   for (int64_t k = 0; k < cells; ++k) {
     ValueId at = b_.constant_i32((int32_t)sel.offsets[(size_t)k]);
@@ -3269,18 +3349,27 @@ void Lowerer::read_param(const mir::Stmt& s) {
       raw.v = b_.extract(params_in_, {b_.constant_i32(pr.gather[0])});
     } else {
       raw.kind = ViewKind::Vector;
-      raw.v = b_.gather(params_in_, b_.constant_ivec(pr.gather));
+      bool run = pr.raw_len > 1;
+      for (int64_t k = 1; run && k < pr.raw_len; ++k)
+        run = pr.gather[(size_t)k] == pr.gather[0] + (int32_t)k;
+      if (run) {
+        raw.v = b_.gather_run(params_in_, b_.constant_i32(pr.gather[0]),
+                              (int32_t)pr.raw_len);
+      } else {
+        raw.v = b_.gather(params_in_, b_.constant_ivec(pr.gather));
+      }
     }
   } else if (opts.params_len == 1) {
     raw.v = params_in_;
   } else if (pr.raw_len == 1 && pr.con.kind == ViewKind::Flat) {
     raw.v = b_.extract(params_in_, {b_.constant_i32((int32_t)pr.offset)});
+  } else if (pr.offset == 0 && pr.raw_len == opts.params_len) {
+    raw.kind = ViewKind::Vector;
+    raw.v = params_in_;
   } else {
     raw.kind = ViewKind::Vector;
-    std::vector<int32_t> idx;
-    for (int64_t k = 0; k < pr.raw_len; ++k)
-      idx.push_back((int32_t)(pr.offset + k));
-    raw.v = b_.gather(params_in_, b_.constant_ivec(idx));
+    raw.v = b_.gather_run(params_in_, b_.constant_i32((int32_t)pr.offset),
+                          (int32_t)pr.raw_len);
   }
   Val con = val_of(pr.con);
   const bool var_type = !opts.in_write_array;
@@ -8609,6 +8698,8 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   }
   pass_fuse_run_dots(m, fn, true);
   stage("fuse_run_dots");
+  pass_inline_stdlib_densities(m, fn, opt);
+  stage("inline_stdlib_densities");
   pass_gather_kernels(m, fn);
   stage("gather_kernels");
 }

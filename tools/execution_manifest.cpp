@@ -230,6 +230,21 @@ int print_stdlib_table() {
   }
   STANLI_STDLIB_DENSITY_LIST(STANLI_PRINT_STDLIB)
 #undef STANLI_PRINT_STDLIB
+#define STANLI_PRINT_STDLIB_INLINE(code, fn, n)                             \
+  {                                                                         \
+    const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);          \
+    listed.push_back(#fn);                                                  \
+    if (r)                                                                  \
+      std::printf(                                                          \
+          "family %s opcode=%s arity=%d inline-only checks=%s "             \
+          "args=%s\n",                                                      \
+          #fn, #code, n, kChecks[(int)r->checks], r->names);                \
+    else                                                                    \
+      std::printf("family %s opcode=%s arity=%d no-args-row\n", #fn, #code, \
+                  n);                                                       \
+  }
+  STANLI_STDLIB_INLINE_ONLY_LIST(STANLI_PRINT_STDLIB_INLINE)
+#undef STANLI_PRINT_STDLIB_INLINE
   for (const stanli::StdlibDensityArgs& r : stanli::kStdlibDensityArgs)
     if (std::find(listed.begin(), listed.end(), r.fn) == listed.end())
       std::printf("unlisted %s\n", r.fn);

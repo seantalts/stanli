@@ -171,8 +171,11 @@ void test_scalar_loop() {
   expect_true("reverse f64 pops", total(bwd, &ProfileRow::pop_f64) == 4 * f64);
   expect_true("reverse control pops",
               total(bwd, &ProfileRow::pop_ctl) == 4 * ctl);
+  const Function& bwd_fn = M->m.functions[M->ad.bwd_fn];
+  const int64_t expected_zero =
+      bwd_fn.n_adj_entry >= 0 ? bwd_fn.n_adj_entry : bwd_fn.n_adj;
   expect_true("reverse zeroes its adjoint array",
-              bwd->zeroed == 4 * M->m.functions[M->ad.bwd_fn].n_adj);
+              bwd->zeroed == 4 * expected_zero);
   // An op's own time leaves out the ops in its regions.
   for (const ProfileRow& r : fwd->ops)
     expect_true("self time within total", r.self_ns <= r.incl_ns);
