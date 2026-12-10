@@ -177,10 +177,8 @@ def lower(fam, extra, body, params, data, env):
                     "parameters {\n" + "".join(f"  real {a};\n" for a in params) +
                     "}\nmodel {\n" + body + "}\n")
     sexp = work / "probe.sexp"
-    # --allow-undefined: a function declared without a body is the
-    # runtime's primitive of that name (log_erfc).
-    subprocess.run([str(tool), "--vectorize-loops", "on", "--allow-undefined",
-                    "--output", str(sexp), str(stan)], check=True)
+    subprocess.run([str(tool), "--vectorize-loops", "on", "--output", str(sexp),
+                    str(stan)], check=True)
     dj = work / "probe.json"
     dj.write_text(json.dumps(data or {}))
     text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
