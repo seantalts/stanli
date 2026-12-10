@@ -3551,6 +3551,7 @@ class Recorder {
       bind_.assign(m_.types.size(), kUnbound);
       stamp_.assign(m_.types.size(), 0);
       for (ValueId p : m_.functions[fn_].params) bind_[p.v] = kSelf;
+      classify(body);
       outside(body);
       ev_.reset();
     }
@@ -3584,9 +3585,36 @@ class Recorder {
 
   // ---- outside every recorded loop ----
 
+  // What the walks ask of each op, once: whether it is a constant, which
+  // is evaluated here, or an op without regions that may be evaluated
+  // when its operands are known (known_op).
+  enum : uint8_t { kOther, kConst, kLeaf };
+  void classify(uint32_t body) {
+    class_.assign(m_.ops.size(), kOther);
+    walk_region(m_, body, [&](uint32_t oi, uint32_t) {
+      const Op& o = m_.ops[oi];
+      if (o.kind == OpKind::Const) {
+        if (ev_->run_one(oi)) {
+          class_[oi] = kConst;
+          set_known(m_.out(o, 0));
+        }
+        return;
+      }
+      if (o.n_regions) return;
+      bool leaf = o.kind == OpKind::Arg
+                      ? data_ && (int64_t)o.aux + len(m_, m_.out(o, 0)) <=
+                                     data_size_
+                      : pure_kind(m_, o) || o.kind == OpKind::CheckIndex;
+      for (int j = 0; leaf && j < o.n_out; ++j)
+        leaf = data_stage(m_.out(o, j));
+      if (leaf) class_[oi] = kLeaf;
+    });
+  }
+
   void outside(uint32_t r) {
     for (uint32_t oi : m_.regions[r].ops) {
       if (m_.ops[oi].kind == OpKind::Yield) return;
+      if (class_[oi] == kConst) continue;
       outside_op(oi, r);
     }
   }
@@ -3626,7 +3654,7 @@ class Recorder {
         }
         break;
       default:
-        if (known_op(o) && ev_->run_one(oi)) {
+        if (known_op(oi) && ev_->run_one(oi)) {
           // Data-stage work outside the recorded loops moves to prep: its
           // results become constants, and the op goes, an index check or an
           // op that may throw included, since it passed.
@@ -3683,17 +3711,13 @@ class Recorder {
     return true;
   }
   // An op without regions that the evaluator may run: pure (or an index
-  // check), on known operands. Data Args are known; there are none without
-  // data.
-  bool known_op(const Op& o) {
-    if (o.n_regions) return false;
-    if (o.kind == OpKind::Arg)
-      return data_ && (int64_t)o.aux + len(m_, m_.out(o, 0)) <= data_size_;
-    if (!pure_kind(m_, o) && o.kind != OpKind::CheckIndex) return false;
+  // check) with results staged before Gradient, on known operands. Data
+  // Args are known; there are none without data.
+  bool known_op(uint32_t oi) {
+    if (class_[oi] != kLeaf) return false;
+    const Op& o = m_.ops[oi];
     for (int j = 0; j < o.n_in; ++j)
       if (bind_[m_.in(o, j).v] != kKnown) return false;
-    for (int j = 0; j < o.n_out; ++j)
-      if (!data_stage(m_.out(o, j))) return false;
     return true;
   }
   // Whether v may be evaluated at prep: its stage (StageMap) is before
@@ -3704,8 +3728,10 @@ class Recorder {
   // A control op whose subtree is pure and reads only known values: the
   // evaluator runs it whole.
   bool known_whole(uint32_t oi) {
-    const Op& o = m_.ops[oi];
-    if (!pure_subtree(m_, o, true)) return false;
+    auto it = pure_.find(oi);
+    if (it == pure_.end())
+      it = pure_.emplace(oi, pure_subtree(m_, m_.ops[oi], true)).first;
+    if (!it->second) return false;
     for (ValueId v : reads(oi))
       if (bind_[v.v] != kKnown) return false;
     return true;
@@ -3917,8 +3943,8 @@ class Recorder {
   }
 
   // Binds each to[j] as from[j] is bound, all at once.
-  bool bind_all(const vector<ValueId>& to, const vector<ValueId>& from) {
-    if (to.size() != from.size()) return fail(Fail::Stop);
+  bool bind_all(const ValueId* to, size_t n_to, const vector<ValueId>& from) {
+    if (n_to != from.size()) return fail(Fail::Stop);
     binds_.resize(from.size());
     snap_.clear();
     snap_at_.resize(from.size());
@@ -3932,18 +3958,29 @@ class Recorder {
       const double* p = ev_->value(from[j]);
       snap_.insert(snap_.end(), p, p + len(m_, from[j]));
     }
-    for (size_t j = 0; j < to.size(); ++j) {
+    for (size_t j = 0; j < n_to; ++j) {
       if (binds_[j] == kKnown) ev_->set(to[j], snap_.data() + snap_at_[j]);
       set_bind(to[j], binds_[j]);
     }
     return true;
+  }
+  bool bind_all(const vector<ValueId>& to, const vector<ValueId>& from) {
+    return bind_all(to.data(), to.size(), from);
+  }
+  // Binds the results of op `o` to `from`.
+  bool bind_outs(const Op& o, const vector<ValueId>& from) {
+    return bind_all(&m_.operands[o.first_out], (size_t)o.n_out, from);
   }
 
   bool begin_block(const Region& body) {
     block_ = (int32_t)plan_.shape.size();
     plan_.known_at.push_back((uint32_t)plan_.known.size());
     n_known_ = 0;
-    cur_ = RecShape{};
+    cur_.insts.clear();
+    cur_.ins.clear();
+    cur_.ends.clear();
+    cur_.n_known = 0;
+    cur_.weight = cur_.inner = 0;
     start_.clear();
     for (size_t k = 1; k < body.args.size(); ++k) {
       const ValueId a = body.args[k];
@@ -4013,7 +4050,7 @@ class Recorder {
         if ((body_ += cur_.weight) > max_body_) return fail();
         shape = (int32_t)plan_.shapes.size();
         shape_of_[h].push_back(shape);
-        plan_.shapes.push_back(std::move(cur_));
+        plan_.shapes.push_back(cur_);
       }
       plan_.shape.push_back(shape);
     }
@@ -4029,6 +4066,17 @@ class Recorder {
       if (o.kind == OpKind::Yield) {
         *yield = &o;
         return true;
+      }
+      // A constant is known from the start and costs a loop nothing.
+      if (class_[oi] == kConst) {
+        stamp_[m_.out(o, 0).v] = epoch_;
+        continue;
+      }
+      // The common case, without op()'s cases: a known op that runs.
+      if (o.kind != OpKind::Arg && known_op(oi) && visits_ < limit_ &&
+          eval(oi)) {
+        ++visits_;
+        continue;
       }
       if (!op(oi, depth)) return false;
     }
@@ -4104,24 +4152,28 @@ class Recorder {
       default:
         break;
     }
-    if (known_op(o)) {
-      // A constant costs a loop nothing: it is not counted as work.
-      if (o.n_in == 0 && bind_[m_.out(o, 0).v] == kKnown &&
-          (o.kind == OpKind::Const || o.kind == OpKind::Arg)) {
+    if (known_op(oi)) {
+      // A data argument that the walk evaluated costs a loop nothing.
+      if (o.kind == OpKind::Arg && bind_[m_.out(o, 0).v] == kKnown) {
         stamp_[m_.out(o, 0).v] = epoch_;
         --visits_;
         return true;
       }
-      if (ev_->run_one(oi)) {
-        for (int j = 0; j < o.n_out; ++j) set_known(m_.out(o, j));
-        resolved_ += computes(o);
-        return true;
-      }
+      if (eval(oi)) return true;
       // It throws: on a known path the loop throws too; in an arm that may
       // not run, the op is recorded.
       if (arm_ < 0) return fail(Fail::Stop);
     }
     return instance(oi) >= 0;
+  }
+
+  // Runs known op `oi`; false when it throws.
+  bool eval(uint32_t oi) {
+    if (!ev_->run_one(oi)) return false;
+    const Op& o = m_.ops[oi];
+    for (int j = 0; j < o.n_out; ++j) set_known(m_.out(o, j));
+    resolved_ += computes(o);
+    return true;
   }
 
   bool run_known(uint32_t oi) {
@@ -4145,8 +4197,8 @@ class Recorder {
     const size_t k = body.args.size() - 1;
     if ((size_t)o.n_in != k + 2 || (size_t)o.n_out != k)
       return fail(Fail::Stop);
-    vector<ValueId> cur(k), args(body.args.begin() + 1, body.args.end());
-    for (size_t j = 0; j < k; ++j) cur[j] = m_.in(o, (int)j + 2);
+    vector<ValueId> cur(&m_.operands[o.first_in + 2],
+                        &m_.operands[o.first_in + 2] + k);
     const bool cut = depth == target_ && arm_ < 0;
     for (double t = lo; t <= hi; t += 1.0) {
       // Two trips that resolve nothing, or record more than half of what
@@ -4154,7 +4206,7 @@ class Recorder {
       // record the rest.
       if (depth == 0 && t > lo + 1 && (!resolved_ || 2 * recorded_ > visits_))
         return fail(Fail::Stop);
-      if (!bind_all(args, cur)) return false;
+      if (!bind_all(body.args.data() + 1, k, cur)) return false;
       ev_->set(body.args[0], &t);
       set_known(body.args[0]);
       if (cut && !begin_block(body)) return false;
@@ -4164,7 +4216,7 @@ class Recorder {
       if (cut && !end_block(body, *y)) return false;
       for (size_t j = 0; j < k; ++j) cur[j] = m_.in(*y, (int)j);
     }
-    return bind_all(outs_of(m_, o), cur);
+    return bind_outs(o, cur);
   }
 
   bool op_while(uint32_t oi, int depth) {
@@ -4188,7 +4240,7 @@ class Recorder {
       }
       from.clear();
       for (int j = 1; j < yb->n_in; ++j) from.push_back(m_.in(*yb, j));
-      if (c == 0.0) return bind_all(outs_of(m_, o), from);
+      if (c == 0.0) return bind_outs(o, from);
       if (!bind_all(after.args, from)) return false;
       const Op* ya = nullptr;
       if (!region(o.first_region + 1, depth, &ya)) return false;
@@ -4199,7 +4251,8 @@ class Recorder {
 
   // Appends op `oi` to the current block with the operands `vals` reads;
   // returns its index, or -1.
-  int32_t add_inst(uint32_t oi, const vector<ValueId>& vals, bool opaque) {
+  int32_t add_inst(uint32_t oi, const ValueId* vals, uint32_t n_vals,
+                   bool opaque) {
     rec_depth_ = std::min(rec_depth_, depth_);
     cur_.weight += opaque ? weight(oi) : 1 + out_len(m_.ops[oi]);
     if (block_ < 0 || cur_.weight > max_body_) {
@@ -4212,10 +4265,10 @@ class Recorder {
     x.arm = (uint8_t)(arm_ < 0 ? 0 : arm_ % 2);
     x.opaque = opaque;
     x.in_at = (uint32_t)cur_.ins.size();
-    x.n_in = (uint32_t)vals.size();
-    for (ValueId v : vals) {
+    x.n_in = n_vals;
+    for (uint32_t j = 0; j < n_vals; ++j) {
       RecIn in;
-      if (!read(v, &in)) return -1;
+      if (!read(vals[j], &in)) return -1;
       cur_.ins.push_back(in);
     }
     cur_.insts.push_back(x);
@@ -4235,16 +4288,16 @@ class Recorder {
 
   int32_t instance(uint32_t oi) {
     const Op& o = m_.ops[oi];
-    vector<ValueId> vals = ins_of(m_, o);
-    if (o.kind == OpKind::If) vals.resize(1);
-    return add_inst(oi, vals, false);
+    const uint32_t n = o.kind == OpKind::If ? 1u : (uint32_t)o.n_in;
+    return add_inst(oi, n ? &m_.operands[o.first_in] : nullptr, n, false);
   }
 
   // A control op copied whole: its ops run as they did, so they count on
   // both sides of accept's comparison, by weight (their values' elements
   // measure their work), though the recording does not visit them.
   bool opaque(uint32_t oi) {
-    if (add_inst(oi, reads(oi), true) < 0) return false;
+    const vector<ValueId>& r = reads(oi);
+    if (add_inst(oi, r.data(), (uint32_t)r.size(), true) < 0) return false;
     cur_.inner += weight(oi);
     return true;
   }
@@ -4713,7 +4766,8 @@ class Recorder {
   vector<uint32_t> stamp_;  // the recording that bound each value
   uint32_t epoch_ = 0;
   std::unordered_map<uint32_t, vector<ValueId>> reads_;
-  std::unordered_map<uint32_t, bool> loops_in_;
+  std::unordered_map<uint32_t, bool> loops_in_, pure_;
+  vector<uint8_t> class_;
   std::unordered_map<uint32_t, int64_t> weight_;
   bool vec_done_ = false;
   std::unordered_set<uint32_t> vec_;
