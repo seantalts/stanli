@@ -343,8 +343,8 @@ at least 10 ULP of the true value.**
   entry got true values where stanli was closer to the true value than
   CmdStan. A gradient entry also needed a full finite-difference gradient
   from the 80-digit evaluation at every point that CmdStan accepts.
-- <!--gen:testing_truth_entries-->455<!--/gen--> entries of <!--gen:testing_truth_models-->89<!--/gen--> models store true
-  values. The bounds of <!--gen:testing_truth_over-->15<!--/gen--> of them are over 10.
+- <!--gen:testing_truth_entries-->534<!--/gen--> entries of <!--gen:testing_truth_models-->96<!--/gen--> models store true
+  values. The bounds of <!--gen:testing_truth_over-->36<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` refreshes the existing
   entries ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)). It never raises
   a bound, and it adds no entries.
@@ -439,14 +439,14 @@ answers at 3 points for each model. That makes <!--gen:testing_points-->1248<!--
 and <!--gen:testing_values-->1,504,551<!--/gen--> values. CmdStan rejects <!--gen:testing_rejected_points-->9<!--/gen-->
 of the points.
 
-The ledger stores [true values](#true-values) for <!--gen:testing_truth_entries-->455<!--/gen-->
-entries of <!--gen:testing_truth_models-->89<!--/gen--> models, and the run checks those values
+The ledger stores [true values](#true-values) for <!--gen:testing_truth_entries-->534<!--/gen-->
+entries of <!--gen:testing_truth_models-->96<!--/gen--> models, and the run checks those values
 against them.
 
 <!--gen:testing_collections-->
 | source | models | models with true values |
 | --- | ---: | ---: |
-| posteriordb | 120 | 40 |
+| posteriordb | 120 | 45 |
 | educational | 13 | 1 |
 | brms | 124 | 5 |
 | rethinking | 62 | 20 |
@@ -455,7 +455,7 @@ against them.
 | examplemodels | 23 | 7 |
 | stanguide | 6 | 0 |
 | oncobayes2 | 3 | 1 |
-| rstanarm | 4 | 0 |
+| rstanarm | 4 | 1 |
 | multinma | 2 | 0 |
 | epinow2 | 2 | 1 |
 | mlumr | 2 | 1 |
@@ -463,12 +463,12 @@ against them.
 | beeguts | 1 | 0 |
 | hdbayes | 2 | 0 |
 | ecoensemble | 2 | 0 |
-| hbayesdm | 4 | 1 |
+| hbayesdm | 4 | 2 |
 | bmgarch | 2 | 0 |
 | walker | 2 | 0 |
 | bayesdfa | 2 | 1 |
 | regressions | 14 | 0 |
-| all | 416 | 89 |
+| all | 416 | 96 |
 <!--/gen-->
 
 The models come from posteriordb, brms formulas, the code of Statistical
@@ -535,7 +535,7 @@ table and those files disagree.
 <!--gen:testing_corpus_table-->
 | model | source | parameters | outputs | lp: CmdStan | lp: stanli | gradient: CmdStan | gradient: stanli | outputs: CmdStan | outputs: stanli | limit | also |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| `2pl_latent_reg_irt` | posteriordb | 531 | 549 | 226 | 0.55 |  |  | 0.01 | 0.01 | lp 10 from the true value |  |
+| `2pl_latent_reg_irt` | posteriordb | 531 | 549 | 226 | 0.55 |  |  | 0.01 | 0.01 | lp 10 from the true value, gradient 10 from the true value |  |
 | `accel_gp` | posteriordb | 66 | 72 | 1.51 | 0.29 | 0.06 | 0.02 | 0.02 | 0.02 | 1e-9 |  |
 | `accel_splines` | posteriordb | 82 | 160 | 0.58 | 0.21 | 0.09 | 0.07 | 0.06 | 0.06 | 1e-9 |  |
 | `arK` | posteriordb | 7 | 7 | 3.76 | 1.76 | 0.56 | 0.18 | 0.02 | 0.02 | 1e-9 |  |
@@ -559,12 +559,12 @@ table and those files disagree.
 | `GLM_Binomial_model` | posteriordb | 3 | 83 | 2.52 | 0.23 | 0.46 | 0.16 | 0.29 | 0.29 | 1e-9 |  |
 | `GLM_Poisson_model` | posteriordb | 4 | 84 | 14.5 | 0.51 | 0.51 | 0.21 | 1.1e305 | 7.2e270 | lp 10 from the true value, outputs 78 from the true value, outputs 590 from the true value on Linux aarch64 and Linux x86_64 |  |
 | `GLMM1_model` | posteriordb | 237 | 2395 | 16.9 | 0.52 | 0.07 | 0.07 | <0.01 | <0.01 | lp 10 from the true value |  |
-| `GLMM_Poisson_model` | posteriordb | 45 | 125 | 13.2 | 10.2 | 1.03 | 0.55 | 7.5e304 | 4.8e270 | gradient 16 from the true value, gradient 37 from the true value on Linux aarch64 and Linux x86_64, outputs 19 from the true value, outputs 20 from the true value on Linux aarch64 and Linux x86_64 |  |
+| `GLMM_Poisson_model` | posteriordb | 45 | 125 | 13.2 | 10.2 | 1.03 | 0.55 | 7.5e304 | 4.8e270 | lp 14 from the true value, gradient 16 from the true value, gradient 37 from the true value on Linux aarch64 and Linux x86_64, outputs 19 from the true value, outputs 20 from the true value on Linux aarch64 and Linux x86_64 |  |
 | `gp_pois_regr` | posteriordb | 13 | 24 | 0.73 | 0.73 | 0.21 | 0.21 | 0.28 | 0.28 | 1e-9 |  |
 | `gp_regr` | posteriordb | 3 | 3 | 0.80 | 0.80 | 0.69 | 0.69 | 0.17 | 0.17 | 1e-9 |  |
-| `gpcm_latent_reg_irt` | posteriordb | 530 | 550 | 56.2 | 0.94 |  |  | 0.03 | 0.04 | lp 10 from the true value |  |
-| `grsm_latent_reg_irt` | posteriordb | 408 | 418 | 182 | 1.55 |  |  | <0.01 | <0.01 | lp 10 from the true value |  |
-| `hier_2pl` | posteriordb | 669 | 804 | 602 | 0.67 |  |  | 0.01 | 0.01 | lp 10 from the true value |  |
+| `gpcm_latent_reg_irt` | posteriordb | 530 | 550 | 56.2 | 0.94 |  |  | 0.03 | 0.04 | lp 10 from the true value, gradient 16 from the true value |  |
+| `grsm_latent_reg_irt` | posteriordb | 408 | 418 | 182 | 1.55 |  |  | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
+| `hier_2pl` | posteriordb | 669 | 804 | 602 | 0.67 |  |  | 0.01 | 0.01 | lp 10 from the true value, gradient 10 from the true value |  |
 | `hierarchical_gp` | posteriordb | 933 | 3279 | 0.33 | 0.44 |  |  | 6.41 | 6.41 | 1e-9 |  |
 | `hmm_drive_0` | posteriordb | 6 | 429 | 32.6 | 32.9 | 10,568 | 10,568 | 0.09 | 0.09 | 1e-9 |  |
 | `hmm_drive_1` | posteriordb | 6 | 429 | 36.7 | 37.0 | 55,945 | 55,945 | 0.09 | 0.09 | 1e-9 |  |
@@ -583,14 +583,14 @@ table and those files disagree.
 | `kilpisjarvi` | posteriordb | 3 | 3 | 0.74 | 1.08 | 0.29 | 0.29 | 0.04 | 0.04 | 1e-9 |  |
 | `kronecker_gp` | posteriordb | 438 | 0 | 5.35 | 6.68 |  |  |  |  | 1e-9 | known mismatch in grad[1], grad[2], which have their own relative limit |
 | `ldaK2` | posteriordb | 7 | 12 | 105 | 0.68 | 113 | 3.08 | 0.37 | 0.37 | lp 10 from the true value, gradient 13 from the true value |  |
-| `ldaK5` | posteriordb | 7714 | 7780 | 290 | 2.18 |  |  | 3.88 | 3.88 | lp 10 from the true value |  |
+| `ldaK5` | posteriordb | 7714 | 7780 | 290 | 2.18 |  |  | 3.88 | 3.88 | lp 10 from the true value, gradient 10 from the true value |  |
 | `log10earn_height` | posteriordb | 3 | 3 | 0.86 | 0.81 | 3.43 | 0.32 | 0.04 | 0.04 | gradient 10 from the true value |  |
 | `logearn_height` | posteriordb | 3 | 3 | 1.31 | 0.80 | 3.70 | 0.43 | 0.04 | 0.04 | gradient 10 from the true value |  |
 | `logearn_height_male` | posteriordb | 4 | 4 | 1.51 | 0.84 | 1.47 | 0.18 | 0.05 | 0.05 | 1e-9 |  |
 | `logearn_interaction` | posteriordb | 5 | 5 | 2.88 | 1.12 | 2.89 | 0.47 | 0.04 | 0.04 | gradient 10 from the true value |  |
 | `logearn_interaction_z` | posteriordb | 5 | 5 | 2.70 | 1.00 | 0.61 | 0.47 | 0.04 | 0.04 | 1e-9 |  |
 | `logearn_logheight_male` | posteriordb | 4 | 4 | 2.09 | 0.84 | 1.09 | 0.63 | 0.05 | 0.05 | 1e-9 |  |
-| `logistic_regression_rhs` | posteriordb | 3075 | 4719 | 3,219 | 3,102 |  |  | 147 | 147 | 1e-9 |  |
+| `logistic_regression_rhs` | posteriordb | 3075 | 4719 | 3,219 | 3,102 |  |  | 147 | 147 | lp 10 from the true value |  |
 | `logmesquite` | posteriordb | 8 | 8 | 1.12 | 0.79 | 0.22 | 0.19 | <0.01 | <0.01 | 1e-9 |  |
 | `logmesquite_logva` | posteriordb | 5 | 5 | 0.50 | 0.66 | 0.20 | 0.16 | 0.04 | 0.04 | 1e-9 |  |
 | `logmesquite_logvas` | posteriordb | 8 | 8 | 0.39 | 0.72 | 0.14 | 0.12 | <0.01 | <0.01 | 1e-9 |  |
@@ -600,37 +600,37 @@ table and those files disagree.
 | `lotka_volterra` | posteriordb | 8 | 90 |  |  |  |  |  |  | 1e-9 |  |
 | `low_dim_gauss_mix` | posteriordb | 5 | 5 | 6.35 | 0.08 | 1.80 | 0.68 | 0.19 | 0.18 | lp 10 from the true value, gradient 10 from the true value |  |
 | `low_dim_gauss_mix_collapse` | posteriordb | 5 | 5 | 7.00 | 0.33 | 1.52 | 0.60 | 0.12 | 0.11 | 1e-9 |  |
-| `lsat_model` | posteriordb | 1006 | 1012 | 55.7 | 0.58 |  |  | <0.01 | <0.01 | lp 10 from the true value |  |
+| `lsat_model` | posteriordb | 1006 | 1012 | 55.7 | 0.58 |  |  | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
 | `M0_model` | posteriordb | 2 | 4 | 49.0 | 0.29 | 73.2 | 3.78 | 0.69 | 0.69 | lp 10 from the true value, gradient 10 from the true value |  |
 | `Mb_model` | posteriordb | 3 | 1596 | 27.8 | 0.47 | 21.0 | 6.74 | 0.21 | 0.21 | lp 10 from the true value, gradient 22 from the true value |  |
 | `mesquite` | posteriordb | 8 | 8 | 0.91 | 0.58 | 0.12 | 0.12 | <0.01 | <0.01 | 1e-9 |  |
-| `Mh_model` | posteriordb | 388 | 1159 | 24.2 | 2.43 |  |  | 2.6e13 | 2.6e13 | lp 10 from the true value |  |
+| `Mh_model` | posteriordb | 388 | 1159 | 24.2 | 2.43 |  |  | 2.6e13 | 2.6e13 | lp 10 from the true value, gradient 10 from the true value |  |
 | `Mt_model` | posteriordb | 4 | 7 | 15.7 | 0.99 | 11.9 | 0.54 | 0.53 | 0.39 | lp 10 from the true value, gradient 10 from the true value |  |
 | `Mtbh_model` | posteriordb | 154 | 1912 | 21.3 | 0.10 | 0.08 | 0.05 | 1.1e303 | 1.1e303 | lp 10 from the true value |  |
-| `Mth_model` | posteriordb | 394 | 5044 | 19.1 | 0.56 |  |  | 4.0e302 | 4.0e302 | lp 10 from the true value |  |
+| `Mth_model` | posteriordb | 394 | 5044 | 19.1 | 0.56 |  |  | 4.0e302 | 4.0e302 | lp 10 from the true value, gradient 10 from the true value |  |
 | `multi_occupancy` | posteriordb | 106 | 312 | 14.2 | 2.44 | 0.02 | 0.01 | 0.07 | 0.03 | lp 10 from the true value, outputs 10 from the true value |  |
 | `nes` | posteriordb | 10 | 10 | 2.64 | 0.97 | 1.51 | 0.21 | <0.01 | <0.01 | 1e-9 |  |
 | `nes_logit_model` | posteriordb | 2 | 2 | 17.8 | 17.8 | 4.04 | 4.04 | <0.01 | <0.01 | 1e-9 |  |
-| `nn_rbm1bJ10` | posteriordb | 7951 | 7951 | 21.1 | 16.1 |  |  | <0.01 | <0.01 | 1e-9 |  |
-| `nn_rbm1bJ100` | posteriordb | 79411 | 79411 |  |  |  |  |  |  | 1e-9 |  |
+| `nn_rbm1bJ10` | posteriordb | 7951 | 7951 | 21.1 | 16.1 |  |  | <0.01 | <0.01 | lp 10 from the true value |  |
+| `nn_rbm1bJ100` | posteriordb | 79411 | 79411 |  |  |  |  |  |  | lp 10 from the true value |  |
 | `normal_mixture` | posteriordb | 3 | 3 | 4.11 | 0.26 | 7.44 | 6.98 | 0.11 | 0.11 | 1e-9 |  |
-| `normal_mixture_k` | posteriordb | 14 | 15 | 7.20 | 6.53 | 14.9 | 15.3 | 0.21 | 0.21 | 1e-9 |  |
+| `normal_mixture_k` | posteriordb | 14 | 15 | 7.20 | 6.53 | 14.9 | 15.3 | 0.21 | 0.21 | gradient 15 from the true value |  |
 | `one_comp_mm_elim_abs` | posteriordb | 4 | 44 |  |  |  |  |  |  | 1e-9 |  |
 | `pilots` | posteriordb | 18 | 58 | 0.69 | 0.64 | 0.05 | 0.06 | 0.05 | 0.05 | 1e-9 |  |
 | `prophet` | posteriordb | 62 | 62 | 0.78 | 0.53 | 0.41 | 0.37 | <0.01 | <0.01 | 1e-9 |  |
 | `radon_county` | posteriordb | 389 | 389 | 0.38 | 0.42 |  |  | <0.01 | <0.01 | 1e-9 |  |
-| `radon_county_intercept` | posteriordb | 388 | 388 | 53.8 | 0.29 |  |  | <0.01 | <0.01 | lp 10 from the true value |  |
-| `radon_hierarchical_intercept_centered` | posteriordb | 391 | 391 | 31.7 | 0.48 |  |  | <0.01 | <0.01 | lp 10 from the true value |  |
-| `radon_hierarchical_intercept_noncentered` | posteriordb | 391 | 777 | 52.6 | 0.40 |  |  | 7.3e12 | 7.3e12 | lp 10 from the true value |  |
-| `radon_partially_pooled_centered` | posteriordb | 389 | 389 | 55.8 | 0.43 |  |  | <0.01 | <0.01 | lp 10 from the true value |  |
-| `radon_partially_pooled_noncentered` | posteriordb | 389 | 775 | 43.3 | 0.75 |  |  | 0.11 | 0.11 | lp 10 from the true value |  |
+| `radon_county_intercept` | posteriordb | 388 | 388 | 53.8 | 0.29 |  |  | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
+| `radon_hierarchical_intercept_centered` | posteriordb | 391 | 391 | 31.7 | 0.48 |  |  | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
+| `radon_hierarchical_intercept_noncentered` | posteriordb | 391 | 777 | 52.6 | 0.40 |  |  | 7.3e12 | 7.3e12 | lp 10 from the true value, gradient 10 from the true value |  |
+| `radon_partially_pooled_centered` | posteriordb | 389 | 389 | 55.8 | 0.43 |  |  | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
+| `radon_partially_pooled_noncentered` | posteriordb | 389 | 775 | 43.3 | 0.75 |  |  | 0.11 | 0.11 | lp 10 from the true value, gradient 10 from the true value |  |
 | `radon_pooled` | posteriordb | 3 | 3 | 136 | 0.26 | 54.3 | 5.75 | 0.04 | 0.04 | lp 10 from the true value, gradient 29 from the true value |  |
-| `radon_variable_intercept_centered` | posteriordb | 390 | 390 | 73.1 | 0.86 |  |  | <0.01 | <0.01 | lp 10 from the true value |  |
-| `radon_variable_intercept_noncentered` | posteriordb | 390 | 776 | 79.2 | 0.65 |  |  | 0.14 | 0.14 | lp 10 from the true value |  |
-| `radon_variable_intercept_slope_centered` | posteriordb | 777 | 777 | 55.9 | 0.54 |  |  | <0.01 | <0.01 | lp 10 from the true value |  |
-| `radon_variable_intercept_slope_noncentered` | posteriordb | 777 | 1549 | 63.3 | 0.30 |  |  | 4.4e303 | 4.4e303 | lp 10 from the true value |  |
-| `radon_variable_slope_centered` | posteriordb | 390 | 390 | 78.7 | 0.60 |  |  | <0.01 | <0.01 | lp 10 from the true value |  |
-| `radon_variable_slope_noncentered` | posteriordb | 390 | 776 | 80.7 | 0.38 |  |  | 0.14 | 0.14 | lp 10 from the true value |  |
+| `radon_variable_intercept_centered` | posteriordb | 390 | 390 | 73.1 | 0.86 |  |  | <0.01 | <0.01 | lp 10 from the true value, gradient 11 from the true value |  |
+| `radon_variable_intercept_noncentered` | posteriordb | 390 | 776 | 79.2 | 0.65 |  |  | 0.14 | 0.14 | lp 10 from the true value, gradient 10 from the true value |  |
+| `radon_variable_intercept_slope_centered` | posteriordb | 777 | 777 | 55.9 | 0.54 |  |  | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
+| `radon_variable_intercept_slope_noncentered` | posteriordb | 777 | 1549 | 63.3 | 0.30 |  |  | 4.4e303 | 4.4e303 | lp 10 from the true value, gradient 12 from the true value |  |
+| `radon_variable_slope_centered` | posteriordb | 390 | 390 | 78.7 | 0.60 |  |  | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
+| `radon_variable_slope_noncentered` | posteriordb | 390 | 776 | 80.7 | 0.38 |  |  | 0.14 | 0.14 | lp 10 from the true value, gradient 10 from the true value |  |
 | `Rate_1_model` | posteriordb | 1 | 1 | 0.53 | 0.53 | 24.2 | 24.2 | 0.33 | 0.33 | 1e-9 |  |
 | `Rate_2_model` | posteriordb | 2 | 3 | 0.23 | 0.23 | 0.47 | 0.47 | 10.5 | 10.5 | 1e-9 |  |
 | `Rate_3_model` | posteriordb | 1 | 1 | 0.57 | 0.57 | 1.87 | 1.87 | 0.33 | 0.33 | 1e-9 |  |
@@ -642,7 +642,7 @@ table and those files disagree.
 | `seeds_stanified_model` | posteriordb | 26 | 26 | 0.38 | 0.66 | 0.21 | 0.20 | 0.01 | 0.01 | 1e-9 |  |
 | `sesame_one_pred_a` | posteriordb | 3 | 3 | 6.58 | 0.58 | 7.17 | 0.64 | 0.04 | 0.04 | lp 10 from the true value, gradient 10 from the true value |  |
 | `sir` | posteriordb |  |  |  |  |  |  |  |  |  | CmdStan rejects every point, and stanli must too |
-| `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | 1e-9 |  |
+| `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | lp 10 from the true value, gradient 10 from the true value, outputs 10 from the true value |  |
 | `state_space_stochastic_level_stochastic_seasonal` | posteriordb | 389 | 581 | 6.01 | 1.01 |  |  | 0.16 | 0.16 | 1e-9 |  |
 | `surgical_model` | posteriordb | 14 | 28 | 0.37 | 0.32 | 0.09 | 0.09 | 0.12 | 0.12 | 1e-9 |  |
 | `Survey_model` | posteriordb | 1 | 1002 | 2.58 | 2.58 | 57.9 | 72.2 | 85.1 | 85.1 | 1e-9 |  |
@@ -838,7 +838,7 @@ table and those files disagree.
 | `ch14_m14_5` | rethinking | 4 | 4 | 1.41 | 0.53 | 1.20 | 0.46 | 0.05 | 0.05 | 1e-9 |  |
 | `ch14_m14_6` | rethinking | 7 | 10 | 3.08 | 2.75 | 2.45 | 1.86 | 0.08 | 0.08 | 1e-9 |  |
 | `ch14_m14_6x` | rethinking | 7 | 10 | 3.08 | 2.75 | 2.45 | 1.86 | 0.08 | 0.08 | 1e-9 |  |
-| `ch14_m14_7` | rethinking | 656 | 1266 | 3.79 | 0.75 |  |  | 0.21 | 0.21 | lp 10 from the true value |  |
+| `ch14_m14_7` | rethinking | 656 | 1266 | 3.79 | 0.75 |  |  | 0.21 | 0.21 | lp 10 from the true value, gradient 10 from the true value |  |
 | `ch14_m14_8` | rethinking | 15 | 15 | 4.08 | 3.64 | 0.27 | 0.29 | 0.06 | 0.06 | 1e-9 |  |
 | `ch14_m14_8nc` | rethinking | 15 | 225 | 2.24 | 2.40 | 0.39 | 0.32 | 3.42 | 3.42 | 1e-9 |  |
 | `ch14_m14_9` | rethinking | 4 | 4 | 0.37 | 0.56 | 0.71 | 0.33 | 0.05 | 0.05 | 1e-9 |  |
@@ -912,7 +912,7 @@ table and those files disagree.
 | `oncobayes2_blrm_exnex_combo3` | oncobayes2 | 99 | 271 | 1.37 | 1.07 | 0.53 | 0.49 | 0.41 | 0.35 | outputs 14 from the true value |  |
 | `oncobayes2_blrm_exnex_sa` | oncobayes2 | 9 | 23 |  |  |  |  |  |  | 1e-9 |  |
 | `rstanarm_glm_gaussian` | rstanarm | 4 | 9 |  |  |  |  |  |  | 1e-9 |  |
-| `rstanarm_glmer_bernoulli` | rstanarm | 71 | 142 |  |  |  |  |  |  | 1e-9 |  |
+| `rstanarm_glmer_bernoulli` | rstanarm | 71 | 142 |  |  |  |  |  |  | outputs 10 from the true value |  |
 | `rstanarm_glmer_nb_count` | rstanarm | 25 | 51 |  |  |  |  |  |  | 1e-9 |  |
 | `rstanarm_polr` | rstanarm | 9 | 113 |  |  |  |  |  |  | 1e-9 | CmdStan rejects point 2, and stanli must too |
 | `multinma_ndmm_mspline` | multinma | 62 | 956 |  |  |  |  |  |  | 1e-9 |  |
@@ -928,7 +928,7 @@ table and those files disagree.
 | `ecoensemble_hierarchical_withdrivers` | ecoensemble | 63 | 612 |  |  |  |  |  |  | 1e-9 |  |
 | `ecoensemble_hierarchical_withdrivers_conj` | ecoensemble | 63 | 612 |  |  |  |  |  |  | 1e-9 |  |
 | `hbayesdm_dd_hyperbolic` | hbayesdm | 44 | 2266 | 42,015 | 0.37 | 39,048 | 0.03 | 8,537 | 0.42 | lp 10 from the true value, gradient 10 from the true value, outputs 10 from the true value |  |
-| `hbayesdm_gng_m4` | hbayesdm | 72 | 14548 | 9.66 | 9.66 | 0.18 | 0.16 | 1.32 | 2.55 | 1e-9 |  |
+| `hbayesdm_gng_m4` | hbayesdm | 72 | 14548 | 9.66 | 9.66 | 0.18 | 0.16 | 1.32 | 2.55 | outputs 19 from the true value |  |
 | `hbayesdm_igt_pvl_delta` | hbayesdm | 24 | 448 | 1.81 | 1.81 | 0.32 | 0.28 | 0.27 | 0.29 | 1e-9 |  |
 | `hbayesdm_prl_rp` | hbayesdm | 66 | 8149 | 3.02 | 3.02 | 0.06 | 0.06 | 2.26 | 2.26 | 1e-9 |  |
 | `bmgarch_bekk_arma` | bmgarch | 27 | 0 |  |  |  |  |  |  | 1e-9 |  |
@@ -1317,7 +1317,7 @@ the tests.
 ### Most values have no true value
 
 The replay holds a value to its true value only where the ledger stores
-one: <!--gen:testing_truth_entries-->455<!--/gen--> entries of <!--gen:testing_truth_models-->89<!--/gen--> models. Every other value is held
+one: <!--gen:testing_truth_entries-->534<!--/gen--> entries of <!--gen:testing_truth_models-->96<!--/gen--> models. Every other value is held
 only to 1e-9 relative error against CmdStan, which is far looser than
 10 ULP. When we removed the strict tier, we counted 3,921 of the 1,504,551
 values that the replay compares that were more than 10 scaled ULP from
