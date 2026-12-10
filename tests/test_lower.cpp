@@ -1222,6 +1222,42 @@ static void test_call_matches_inlined(const std::string& name,
   }
 }
 
+// The interpreter and generated code give the same bits on one prepared
+// program (P3), each engine pinned: a loop whose body branches on data and
+// adds to the target, kept as a call or inlined.
+static void test_engines_match_on_fixture(const std::string& name) {
+  using namespace stanli;
+  const std::string base = "tests/fixtures/" + name;
+  const DataMap data = DataMap::from_json(slurp(base + "_o0.json"));
+  for (const std::string mir : {base + "_o0.mir", base + "_inline_o0.mir"}) {
+    for (double q : {0.4, -1.3}) {
+      double lp[2];
+      std::vector<double> grad[2];
+      for (int jit = 0; jit < 2; ++jit) {
+        if (jit) {
+          test_unsetenv("STANLI_DISABLE_JIT");
+          test_setenv("STANLI_JIT_FORCE", "1");
+          test_setenv("STANLI_JIT_SYNC", "1");
+        } else {
+          test_setenv("STANLI_DISABLE_JIT", "1");
+        }
+        CompiledModel cm = compile_model(slurp(mir), data);
+        Executor ex(cm.program);
+        grad[jit].resize(ex.n_params());
+        for (int64_t i = 0; i < ex.n_params(); ++i)
+          ex.params_data()[i] = q * (1 + 0.5 * i);
+        lp[jit] = ex.gradient(grad[jit].data());
+        test_unsetenv("STANLI_DISABLE_JIT");
+        test_unsetenv("STANLI_JIT_FORCE");
+        test_unsetenv("STANLI_JIT_SYNC");
+      }
+      expect_ulp(mir + " engines lp", lp[1], lp[0], 0);
+      for (size_t i = 0; i < grad[0].size() && i < grad[1].size(); ++i)
+        expect_ulp(mir + " engines grad", grad[1][i], grad[0][i], 0);
+    }
+  }
+}
+
 // The same for generated quantities: write_array lowers a kept call's body
 // as it lowers the body inlined, for a branch on a parameter inside the
 // function and for a loop sized from the argument.
@@ -9232,6 +9268,7 @@ int main() {
   test_udf_call_int_index();
   test_call_matches_inlined("udf_data_actual_index", true);
   test_call_matches_inlined("udf_data_actual_branch", false);
+  test_engines_match_on_fixture("udf_data_actual_branch");
   test_call_matches_inlined("udf_call_while", false);
   test_write_array_call_matches_inlined("wa_call_branch");
   test_write_array_call_matches_inlined("wa_call_loop");

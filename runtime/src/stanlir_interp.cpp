@@ -608,9 +608,10 @@ struct BlockRun {
   // The block's target terms, added after it trip by trip as the scalar
   // loop adds them.
   struct Target {
-    const double* value;
-    size_t mask;  // offset in target_masks
-    bool fold;    // kCompensated
+    const double* value;  // a lane each, or (`len` > 0) every trip's terms
+    size_t mask;          // offset in target_masks
+    bool fold;            // kCompensated
+    int64_t len;          // 0: one term per lane (a value of the block)
   };
   std::vector<Target> targets;
   std::vector<uint8_t> target_masks;
@@ -2141,14 +2142,14 @@ const Op* ExecT<kBlk, kProf>::run_block(const Region& r, const uint8_t* mask) {
     uint8_t& plan = b.plan[oi];
     if (plan == kUnplanned) {
       b.planned.push_back(oi);
-      plan = op.kind == OpKind::If                                    ? kIf
-             : op.kind == OpKind::Const && block_local(out(op))       ? kConst
-             : op.kind == OpKind::TargetAdd && block_local(in(op, 0)) ? kTarget
-             : block_tape_ok(op)                                      ? kTape
-             : op.kind == OpKind::Extract && block_extract_ok(op)     ? kExtract
-             : block_later(op)                                        ? kLater
-             : block_vector(op)                                       ? kVector
-                                                                      : kLanes;
+      plan = op.kind == OpKind::If                                ? kIf
+             : op.kind == OpKind::Const && block_local(out(op))   ? kConst
+             : op.kind == OpKind::TargetAdd                       ? kTarget
+             : block_tape_ok(op)                                  ? kTape
+             : op.kind == OpKind::Extract && block_extract_ok(op) ? kExtract
+             : block_later(op)                                    ? kLater
+             : block_vector(op)                                   ? kVector
+                                                                  : kLanes;
     }
     const size_t dead_before = b.ndead;
     // The profile times the op around this; the plain instantiation runs
@@ -2163,8 +2164,11 @@ const Op* ExecT<kBlk, kProf>::run_block(const Region& r, const uint8_t* mask) {
           std::fill_n(V(out(op)), b.n, m_.pool[op.aux]);
           break;
         case kTarget:
+          // A value from outside the loop (a constant that the recorder
+          // shares) adds all its elements on each live trip.
           b.targets.push_back({V(in(op, 0)), b.target_masks.size(),
-                               (op.flags & kCompensated) != 0});
+                               (op.flags & kCompensated) != 0,
+                               block_local(in(op, 0)) ? 0 : L(in(op, 0))});
           b.target_masks.insert(b.target_masks.end(), mask, mask + b.n);
           break;
         case kTape:
@@ -2452,10 +2456,13 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(const Op& op) {
       if (!b.dead[(size_t)l])
         for (const auto& t : b.targets)
           if (b.target_masks[t.mask + (size_t)l]) {
-            if (t.fold)
-              fold_add(f_.lp, t.value[l], f_.lp_comp);
-            else
-              f_.lp += t.value[l];
+            const double* x = t.len ? t.value : t.value + l;
+            for (int64_t n = 0, len = t.len ? t.len : 1; n < len; ++n) {
+              if (t.fold)
+                fold_add(f_.lp, x[n], f_.lp_comp);
+              else
+                f_.lp += x[n];
+            }
           }
     if (!b.recs.empty()) flush_block(lanes);
     // The first failing trip in the scalar loop's order.
