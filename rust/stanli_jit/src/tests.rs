@@ -2401,12 +2401,12 @@ fn short_lse(x: &[f64]) -> f64 {
     };
     let mut m = first;
     for &v in &x[1..] {
-        if v > m || v.is_nan() {
+        if v > m {
             m = v;
         }
     }
     if !m.is_finite() {
-        return m;
+        return x.iter().copied().find(|v| v.is_nan()).unwrap_or(m);
     }
     let mut s = 0.0;
     for &v in x {

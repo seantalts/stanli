@@ -424,8 +424,12 @@ double short_log_sum_exp(const double* x, int64_t n) {
   if (n == 0) return -std::numeric_limits<double>::infinity();
   double m = x[0];
   for (int64_t k = 1; k < n; ++k)
-    if (x[k] > m || std::isnan(x[k])) m = x[k];
-  if (!std::isfinite(m)) return m;
+    if (x[k] > m) m = x[k];
+  if (!std::isfinite(m)) [[unlikely]] {
+    for (int64_t k = 0; k < n; ++k)
+      if (std::isnan(x[k])) return x[k];
+    return m;
+  }
   double s = 0;
   for (int64_t k = 0; k < n; ++k) s += std::exp(x[k] - m);
   return m + std::log(s);

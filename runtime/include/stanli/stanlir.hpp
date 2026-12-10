@@ -566,8 +566,9 @@ uint64_t interp_block_runs();
 // The short log_sum_exp, of n <= kShortLogSumExp elements x[0, n), which the
 // interpreter (reduce_value, reduce_pullback) and generated code (lower.rs)
 // each compute, with the same bits: n == 0 gives -inf. Otherwise m is
-// x[0], replaced in order of k by each x[k] with x[k] > m or x[k] a NaN.
-// When m is not finite the value y is m; else y = m + log(s), where s adds
+// x[0], replaced in order of k by each x[k] > m. When m is not finite,
+// the value y is the first NaN element, or m when there is none (a NaN m
+// means x[0] is one); else y = m + log(s), where s adds
 // exp(x[k] - m) in order of k starting from 0. The pullback with seed t
 // adds t * exp(x[k] - y) to element k, in order of k. Each exp and log is
 // one libm call. A longer log_sum_exp takes Stan Math's form.

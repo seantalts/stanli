@@ -2155,10 +2155,11 @@ void test_log_sum_exp_nan() {
   const double inf = std::numeric_limits<double>::infinity();
   const double nan = std::numeric_limits<double>::quiet_NaN();
   std::vector<std::vector<double>> cases = {
-      {inf, nan},       {-inf, nan},      {1.0, inf, nan}, {nan, inf},
-      {nan, 1.0},       {1.0, nan, 2.0},  {nan, -inf},     {1.0, inf},
-      {inf, 1.0},       {-inf, -inf},     {inf, -inf},     {0.3, -1.2, 2.5},
-      {-inf, 0.5, inf}, {2.0, -inf, -0.5}};
+      {inf, nan},       {-inf, nan},       {1.0, inf, nan}, {nan, inf},
+      {nan, 1.0},       {1.0, nan, 2.0},   {nan, -inf},     {1.0, inf},
+      {inf, 1.0},       {-inf, -inf},      {inf, -inf},     {0.3, -1.2, 2.5},
+      {-inf, 0.5, inf}, {2.0, -inf, -0.5}, {nan, nan},      {-inf, -inf, nan},
+      {nan, -inf, inf}};
   const std::vector<double> ten = {1, 2, 3, 4, 5, 6, 7, 8, 9};
   for (const std::vector<double>& tail : std::vector<std::vector<double>>{
            {inf, nan}, {-inf, nan}, {nan, inf}, {inf, -inf}, {0.5, -inf}}) {
