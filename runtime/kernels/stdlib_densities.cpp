@@ -16,6 +16,10 @@ namespace stdlib {
                 fn##_family::kArgs == n);
 STANLI_STDLIB_DENSITY_LIST(STANLI_CHECK_STDLIB)
 #undef STANLI_CHECK_STDLIB
+#define STANLI_CHECK_STDLIB_INLINE(code, fn, n) \
+  static_assert(stdlib_args(#fn) && stdlib_args(#fn)->count() == n);
+STANLI_STDLIB_INLINE_ONLY_LIST(STANLI_CHECK_STDLIB_INLINE)
+#undef STANLI_CHECK_STDLIB_INLINE
 
 }  // namespace stdlib
 

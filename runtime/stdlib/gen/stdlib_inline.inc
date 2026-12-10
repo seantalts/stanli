@@ -159,6 +159,153 @@ ValueId emit_inv_gamma_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
       [&]() -> std::vector<ValueId> { return {emit_terms()}; })[0];
 }
 
+// Scalar (N == 1) High-stage StanLIR inline builder for normal_lpdf.
+ValueId emit_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[3] = {0x0, 0x4, 0x7};
+  unsigned keep = 0;
+  for (int t = 0; t < 3; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  // normal_check1(y, 0)
+  {
+    const ValueId v1 = b.cmp((CmpOp)5, args[0], args[0]);
+    b.if_else(
+        v1,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"normal_lpdf: Random variable is ", ", but must be not nan!"}, {false}, {args[0]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // normal_check2(mu, 0)
+  {
+    const ValueId v1 = inline_unary(b, (UnaryOp)10, args[1], 0u, 0u, 0u);
+    const ValueId v2 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v3 = b.cmp((CmpOp)4, v1, v2);
+    const ValueId v7 = b.constant_i32(1);
+    const ValueId v8 = b.cmp((CmpOp)5, args[1], args[1]);
+    const ValueId v12 = inline_cast(b, (CastOp)1, v8, 0u);
+    const ValueId v13 = b.select(v3, v7, v12);
+    const ValueId v14 = b.constant_i32(0);
+    const ValueId v15 = b.cmp((CmpOp)5, v13, v14);
+    b.if_else(
+        v15,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"normal_lpdf: Location parameter is ", ", but must be finite!"}, {false}, {args[1]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // normal_check3(sigma, 0)
+  {
+    const ValueId v1 = b.constant(0x0.0p+0);
+    const ValueId v2 = b.cmp((CmpOp)2, args[2], v1);
+    const ValueId v3 = inline_cast(b, (CastOp)1, v2, 0u);
+    const ValueId v4 = b.constant_i32(0);
+    const ValueId v5 = b.cmp((CmpOp)4, v3, v4);
+    b.if_else(
+        v5,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"normal_lpdf: Scale parameter is ", ", but must be positive!"}, {false}, {args[2]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  if (keep == 0) return b.constant(0.0);
+  const auto emit_terms = [&]() -> ValueId {
+    switch (keep) {
+      case 4u: {
+        const ValueId v7 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v8 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v9 = inline_binary(b, (BinaryOp)2, v7, v8, 0u, 0u);
+        const ValueId v10 = inline_unary(b, (UnaryOp)9, v9, 0u, 0u, 0u);
+        const ValueId v11 = b.constant(-0x1.0000000000000p-1);
+        const ValueId v12 = inline_binary(b, (BinaryOp)2, v11, v10, 0u, 0u);
+        return v12;
+      }
+      case 6u: {
+        const ValueId v7 = inline_unary(b, (UnaryOp)2, args[2], 0u, 0u, 0u);
+        const ValueId v8 = inline_unary(b, (UnaryOp)0, v7, 0u, 0u, 0u);
+        const ValueId v9 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v10 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v11 = inline_binary(b, (BinaryOp)2, v9, v10, 0u, 0u);
+        const ValueId v12 = inline_unary(b, (UnaryOp)9, v11, 0u, 0u, 0u);
+        const ValueId v13 = b.constant(-0x1.0000000000000p-1);
+        const ValueId v15_p = b.binary(BinaryOp::Mul, v13, v12);
+        const ValueId v15 = b.binary(BinaryOp::Add, v15_p, v8);
+        return v15;
+      }
+      case 7u: {
+        const ValueId v7 = inline_unary(b, (UnaryOp)2, args[2], 0u, 0u, 0u);
+        const ValueId v8 = inline_unary(b, (UnaryOp)0, v7, 0u, 0u, 0u);
+        const ValueId v9 = b.constant(-0x1.d67f1c864beb5p-1);
+        const ValueId v10 = inline_binary(b, (BinaryOp)0, v9, v8, 0u, 0u);
+        const ValueId v11 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v12 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v13 = inline_binary(b, (BinaryOp)2, v11, v12, 0u, 0u);
+        const ValueId v14 = inline_unary(b, (UnaryOp)9, v13, 0u, 0u, 0u);
+        const ValueId v15 = b.constant(-0x1.0000000000000p-1);
+        const ValueId v17_p = b.binary(BinaryOp::Mul, v15, v14);
+        const ValueId v17 = b.binary(BinaryOp::Add, v17_p, v10);
+        return v17;
+      }
+      default:
+        return b.constant(0.0);
+    }
+  };
+  return emit_terms();
+}
+
+// Scalar (N == 1) High-stage StanLIR inline builder for std_normal_lpdf.
+ValueId emit_std_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[2] = {0x0, 0x1};
+  unsigned keep = 0;
+  for (int t = 0; t < 2; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  // std_normal_check1(y, 0)
+  {
+    const ValueId v1 = b.cmp((CmpOp)5, args[0], args[0]);
+    b.if_else(
+        v1,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"std_normal_lpdf: Random variable is ", ", but must be not nan!"}, {false}, {args[0]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  if (keep == 0) return b.constant(0.0);
+  const auto emit_terms = [&]() -> ValueId {
+    switch (keep) {
+      case 2u: {
+        const ValueId v1 = inline_unary(b, (UnaryOp)9, args[0], 0u, 0u, 0u);
+        const ValueId v2 = b.constant(-0x1.0000000000000p-1);
+        const ValueId v3 = inline_binary(b, (BinaryOp)2, v2, v1, 0u, 0u);
+        return v3;
+      }
+      case 3u: {
+        const ValueId v1 = inline_unary(b, (UnaryOp)9, args[0], 0u, 0u, 0u);
+        const ValueId v2 = b.constant(-0x1.0000000000000p-1);
+        const ValueId v4 = b.constant(-0x1.d67f1c864beb5p-1);
+        const ValueId v5_p = b.binary(BinaryOp::Mul, v2, v1);
+        const ValueId v5 = b.binary(BinaryOp::Add, v5_p, v4);
+        return v5;
+      }
+      default:
+        return b.constant(0.0);
+    }
+  };
+  return emit_terms();
+}
+
 // Scalar (N == 1) High-stage StanLIR inline builder for weibull_lpdf.
 ValueId emit_weibull_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
                           uint8_t active_mask, bool propto) {
@@ -366,6 +513,8 @@ ValueId emit_weibull_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
 bool has_stdlib_density_inline(uint16_t opcode) {
   switch (opcode) {
     case OP_INV_GAMMA_LPDF:
+    case OP_NORMAL_LPDF:
+    case OP_STD_NORMAL_LPDF:
     case OP_WEIBULL_LPDF:
       return true;
     default:
@@ -380,6 +529,14 @@ ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,
     case OP_INV_GAMMA_LPDF:
       if (args.size() == 3)
         return emit_inv_gamma_lpdf_inline(b, args, active_mask, propto);
+      break;
+    case OP_NORMAL_LPDF:
+      if (args.size() == 3)
+        return emit_normal_lpdf_inline(b, args, active_mask, propto);
+      break;
+    case OP_STD_NORMAL_LPDF:
+      if (args.size() == 1)
+        return emit_std_normal_lpdf_inline(b, args, active_mask, propto);
       break;
     case OP_WEIBULL_LPDF:
       if (args.size() == 3)

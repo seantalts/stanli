@@ -9178,6 +9178,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       role == FunctionRole::Jvp)
     return 0;
 
+  const FnInfo I = analyze(m, fn_idx);
   auto eligible = [&](const Op& op) -> bool {
     if (op.kind != OpKind::CallKernel ||
         (KernelCall)op.sub != KernelCall::Forward ||
@@ -9194,10 +9195,15 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         !has_stdlib_density_inline(site.opcode))
       return false;
     for (int k = 0; k < op.n_in; ++k) {
-      const Type& it = m.type(m.in(op, k));
+      const ValueId in_v = m.in(op, k);
+      const Type& it = m.type(in_v);
       if (it.size_class != SizeClass::Static || it.size() != 1 ||
           it.elem != Elem::F64)
         return false;
+      // Do not inline if the kernel site intentionally suppresses adjoint flow
+      // into an active argument: inlined ops propagate adjoints through all
+      // active operands.
+      if (I.act(in_v) && ((site.adjoint_mask >> k) & 1u) == 0) return false;
     }
     return true;
   };

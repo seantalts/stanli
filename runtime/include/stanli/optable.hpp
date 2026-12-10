@@ -329,6 +329,13 @@ namespace stanli {
   X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3) \
   X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)
 
+// Densities whose scalar (N == 1) calls inline into High-stage StanLIR from
+// runtime/stdlib/<base>.stan while N > 1 calls keep their existing kernels
+// (e.g. hand-fused SIMD kernels).
+#define STANLI_STDLIB_INLINE_ONLY_LIST(X) \
+  X(OP_NORMAL_LPDF, normal_lpdf, 3)       \
+  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1)
+
 // For each standard-library density: where Stan Math runs its argument
 // checks relative to its early returns of 0, for an empty argument and for
 // a propto call with no autodiff argument (StdlibChecks), and the arguments
@@ -336,9 +343,11 @@ namespace stanli {
 // tools/stdlib_emit/gen_stdlib.py reads this table (execution_manifest
 // --stdlib-table) and fails on any mismatch with the functions in the
 // source.
-#define STANLI_STDLIB_DENSITY_ARGS(X)     \
-  X(weibull_lpdf, First, y, alpha, sigma) \
-  X(inv_gamma_lpdf, First, y, alpha, beta)
+#define STANLI_STDLIB_DENSITY_ARGS(X)      \
+  X(weibull_lpdf, First, y, alpha, sigma)  \
+  X(inv_gamma_lpdf, First, y, alpha, beta) \
+  X(normal_lpdf, First, y, mu, sigma)      \
+  X(std_normal_lpdf, First, y)
 
 // First: before both returns. AfterEmpty: after the return for an empty
 // argument, before the propto one. AfterBoth: after both.

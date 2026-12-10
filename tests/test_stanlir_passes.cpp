@@ -5121,6 +5121,291 @@ void test_failed_block_loop_frame() {
   expect_match("failed block loop: lp_comp", a.lp_comp, b.lp_comp, 0.0);
 }
 
+// Helper: build a scalar or vector density call program for
+// pass_inline_stdlib_densities tests.
+Prog stdlib_density_prog(uint16_t opcode, int n_args, int64_t vec_len,
+                         DensityMode mode) {
+  return build([&](Builder& b) {
+    std::vector<ValueId> ins;
+    std::vector<int64_t> lens;
+    for (int k = 0; k < n_args; ++k) {
+      const Type t =
+          vec_len == 1 ? Type::scalar() : Type::vec((int32_t)vec_len);
+      const bool act = mode.is_active(k);
+      ins.push_back(b.param(t, act, act));
+      lens.push_back(vec_len);
+    }
+    KernelSite site;
+    const int64_t out_len = mode.elementwise ? vec_len : 1;
+    if (!bind_kernel_site(opcode, mode.byte(), lens, out_len, {}, nullptr,
+                          &site))
+      throw std::logic_error("missing stdlib density kernel");
+    site.adjoint_mask = mode.active;
+    const uint32_t s = b.add_site(site);
+    const Type out_t =
+        out_len == 1 ? Type::scalar() : Type::vec((int32_t)out_len);
+    ValueId res = b.call_kernel(s, ins, {out_t})[0];
+    if (out_len > 1) res = b.reduce(ReduceOp::Sum, res);
+    b.target_add(res);
+  });
+}
+
+void test_inline_stdlib_scalar_and_vector() {
+  struct Fam {
+    const char* name;
+    uint16_t op;
+    int arity;
+    std::vector<std::vector<double>> pts;
+  };
+  const std::vector<Fam> fams = {
+      {"weibull", OP_WEIBULL_LPDF, 3, {{1.2, 1.5, 2.0}, {0.4, 3.0, 0.7}}},
+      {"inv_gamma", OP_INV_GAMMA_LPDF, 3, {{1.2, 2.5, 1.8}, {0.5, 0.8, 3.0}}},
+      {"normal", OP_NORMAL_LPDF, 3, {{1.2, -0.3, 1.7}, {-2.5, 0.4, 0.5}}},
+      {"std_normal", OP_STD_NORMAL_LPDF, 1, {{1.2}, {-2.5}, {0.0}}},
+  };
+  for (const Fam& f : fams) {
+    const uint8_t all = (uint8_t)((1u << f.arity) - 1u);
+    for (bool propto : {false, true}) {
+      for (uint8_t act = 0; act <= all; ++act) {
+        const std::string tag = std::string(f.name) +
+                                " act=" + std::to_string(act) +
+                                (propto ? " propto" : "");
+        const Prog before = stdlib_density_prog(
+            f.op, f.arity, 1, DensityMode{act, false, propto});
+        Prog after = before;
+        PassStats st;
+        const int n =
+            pass_inline_stdlib_densities(after.m, after.fn, PassOptions{}, &st);
+        expect_count(tag + " inlined", n, 1);
+        expect_count(tag + " CallKernel removed",
+                     count(after, OpKind::CallKernel), 0);
+        check_parity(tag, before, after, f.pts, 1e-13, false);
+        check_parity(tag + " jit", before, after, f.pts, 1e-13, true);
+        // Bit-identity between interpreter and JIT on the inlined program.
+        check_parity(tag + " interp==jit", after, after, f.pts, 0.0, true);
+      }
+    }
+    // Vector (N > 1) calls must STAY on CallKernel (keep SIMD kernels).
+    {
+      const Prog vec_before =
+          stdlib_density_prog(f.op, f.arity, 8, DensityMode{all, false, false});
+      Prog vec_after = vec_before;
+      const int n = pass_inline_stdlib_densities(vec_after.m, vec_after.fn,
+                                                 PassOptions{});
+      expect_count(std::string(f.name) + " vector stays on kernel", n, 0);
+      expect_count(std::string(f.name) + " vector CallKernel kept",
+                   count(vec_after, OpKind::CallKernel), 1);
+    }
+    // Elementwise calls must STAY on CallKernel.
+    {
+      const Prog elt_before =
+          stdlib_density_prog(f.op, f.arity, 1, DensityMode{all, true, false});
+      Prog elt_after = elt_before;
+      const int n = pass_inline_stdlib_densities(elt_after.m, elt_after.fn,
+                                                 PassOptions{});
+      expect_count(std::string(f.name) + " elementwise stays on kernel", n, 0);
+      expect_count(std::string(f.name) + " elementwise CallKernel kept",
+                   count(elt_after, OpKind::CallKernel), 1);
+    }
+  }
+}
+
+void test_inline_stdlib_constant_folding() {
+  for (bool propto : {false, true}) {
+    const std::string tag =
+        std::string("normal(y | 0, 1)") + (propto ? " propto" : "");
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::scalar(), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF,
+                            DensityMode{0x1, false, propto}.byte(), {1, 1, 1},
+                            1, {}, nullptr, &site))
+        throw std::logic_error("missing OP_NORMAL_LPDF");
+      site.adjoint_mask = 0x1;
+      const uint32_t s = b.add_site(site);
+      b.target_add(b.call_kernel(s, {y, b.constant(0.0), b.constant(1.0)},
+                                 {Type::scalar()})[0]);
+    });
+    Prog after = before;
+    const int n =
+        pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+    expect_count(tag + " inlined", n, 1);
+    expect_count(tag + " no CallKernel", count(after, OpKind::CallKernel), 0);
+    expect_count(tag + " only y check remains", count(after, OpKind::Reject),
+                 1);
+    expect_count(tag + " no log", count(after, OpKind::Unary, UnaryOp::Log), 0);
+    expect_count(tag + " no inv", count(after, OpKind::Unary, UnaryOp::Inv), 0);
+    check_parity(tag, before, after, {{-2.0}, {0.0}, {1.5}}, 1e-13, true);
+  }
+}
+
+void test_inline_stdlib_loop_hoisting() {
+  constexpr int N = 300;
+  std::vector<double> y_data((size_t)N);
+  for (int i = 0; i < N; ++i) y_data[(size_t)i] = 0.25 + 0.01 * i;
+
+  const Prog before = build(
+      [&](Builder& b) {
+        const ValueId mu = b.param(Type::scalar(), true, true);
+        const ValueId sigma = b.param(Type::scalar(), true, true);
+        const ValueId y = b.data(Type::vec(N), 0);
+        KernelSite site;
+        if (!bind_kernel_site(OP_NORMAL_LPDF,
+                              DensityMode{0x6, false, false}.byte(), {1, 1, 1},
+                              1, {}, nullptr, &site))
+          throw std::logic_error("missing OP_NORMAL_LPDF");
+        site.adjoint_mask = 0x6;
+        const uint32_t s = b.add_site(site);
+        b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                   [&](ValueId idx, const std::vector<ValueId>&) {
+                     const ValueId yi = b.extract(y, {idx});
+                     b.target_add(b.call_kernel(s, {yi, mu, sigma},
+                                                {Type::scalar()})[0]);
+                     return std::vector<ValueId>{};
+                   });
+      },
+      y_data);
+  Prog after = before;
+  PassOptions opt;
+  const int n = pass_inline_stdlib_densities(after.m, after.fn, opt);
+  expect_count("normal loop inlined", n, 1);
+  expect_count("normal loop no CallKernel", count(after, OpKind::CallKernel),
+               0);
+  const auto loop = find_op(after, OpKind::For);
+  expect_true("normal loop still exists", loop.has_value());
+  if (loop) {
+    const RegionId body = loop->region_id(0);
+    expect_count(
+        "no inv inside loop",
+        count_in(after.m, body, OpKind::Unary, (int)UnaryOp::Inv, true), 0);
+    expect_count(
+        "no log inside loop",
+        count_in(after.m, body, OpKind::Unary, (int)UnaryOp::Log, true), 0);
+    expect_count("no Reject inside loop",
+                 count_in(after.m, body, OpKind::Reject, -1, true), 0);
+    expect_count("no If inside loop",
+                 count_in(after.m, body, OpKind::If, -1, true), 0);
+  }
+  expect_count("hoisted inv outside loop",
+               count(after, OpKind::Unary, UnaryOp::Inv), 1);
+  expect_count("hoisted log outside loop",
+               count(after, OpKind::Unary, UnaryOp::Log), 1);
+  // Checks on mu and sigma hoisted outside the loop (2 Rejects at top level).
+  expect_count("hoisted checks outside loop", count(after, OpKind::Reject), 2);
+  check_parity("normal loop hoisting", before, after,
+               {{0.5, 1.3}, {-1.0, 2.5}, {kInf, 1.0}, {0.5, -1.0}}, 1e-12,
+               true);
+}
+
+void test_inline_stdlib_support_boundary() {
+  // weibull at y = -1.0 and inv_gamma at y = 0.0, -1.0 must return -inf with
+  // exact 0.0 gradients (no NaN from log(y) in reverse AD).
+  {
+    const Prog before = stdlib_density_prog(OP_WEIBULL_LPDF, 3, 1,
+                                            DensityMode{0x7, false, false});
+    Prog after = before;
+    pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+    const std::vector<std::vector<double>> pts = {{-1.0, 1.5, 2.0}};
+    check_parity("weibull outside support", before, after, pts, 0.0, false);
+    check_parity("weibull outside support jit", before, after, pts, 0.0, true);
+    auto c = compile(after, true);
+    const Outcome o = evaluate(*c, pts[0]);
+    expect_true("weibull outside support -inf",
+                !o.threw && o.lp == -kInf && o.lp_double == -kInf);
+    for (int k = 0; k < 3; ++k)
+      expect_true("weibull outside support grad[" + std::to_string(k) + "]==0",
+                  o.grad[(size_t)k] == 0.0);
+  }
+  {
+    const Prog before = stdlib_density_prog(OP_INV_GAMMA_LPDF, 3, 1,
+                                            DensityMode{0x7, false, false});
+    Prog after = before;
+    pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+    const std::vector<std::vector<double>> pts = {{0.0, 1.5, 2.0},
+                                                  {-1.0, 1.5, 2.0}};
+    check_parity("inv_gamma outside support", before, after, pts, 0.0, false);
+    check_parity("inv_gamma outside support jit", before, after, pts, 0.0,
+                 true);
+    auto c = compile(after, true);
+    for (const auto& pt : pts) {
+      const Outcome o = evaluate(*c, pt);
+      expect_true("inv_gamma outside support -inf",
+                  !o.threw && o.lp == -kInf && o.lp_double == -kInf);
+      for (int k = 0; k < 3; ++k)
+        expect_true(
+            "inv_gamma outside support grad[" + std::to_string(k) + "]==0",
+            o.grad[(size_t)k] == 0.0);
+    }
+  }
+}
+
+void test_inline_stdlib_domain_errors() {
+  struct ErrCase {
+    const char* name;
+    uint16_t op;
+    int arity;
+    std::vector<std::vector<double>> pts;
+  };
+  const std::vector<ErrCase> cases = {
+      {"weibull",
+       OP_WEIBULL_LPDF,
+       3,
+       {{kNaN, 1.5, 2.0},
+        {kInf, 1.5, 2.0},
+        {-kInf, 1.5, 2.0},
+        {1.0, 0.0, 2.0},
+        {1.0, -1.0, 2.0},
+        {1.0, kInf, 2.0},
+        {1.0, kNaN, 2.0},
+        {1.0, 1.5, 0.0},
+        {1.0, 1.5, -2.0},
+        {1.0, 1.5, kInf},
+        {1.0, 1.5, kNaN}}},
+      {"inv_gamma",
+       OP_INV_GAMMA_LPDF,
+       3,
+       {{kNaN, 1.5, 2.0},
+        {1.0, 0.0, 2.0},
+        {1.0, -1.0, 2.0},
+        {1.0, kInf, 2.0},
+        {1.0, kNaN, 2.0},
+        {1.0, 1.5, 0.0},
+        {1.0, 1.5, -2.0},
+        {1.0, 1.5, kInf},
+        {1.0, 1.5, kNaN}}},
+      {"normal",
+       OP_NORMAL_LPDF,
+       3,
+       {{kNaN, 0.0, 1.0},
+        {1.0, kInf, 1.0},
+        {1.0, -kInf, 1.0},
+        {1.0, kNaN, 1.0},
+        {1.0, 0.0, 0.0},
+        {1.0, 0.0, -1.0},
+        {1.0, 0.0, kNaN},
+        // sigma = +inf passes check_positive in Stan Math and returns -inf!
+        {1.0, 0.0, kInf},
+        // y = +-inf passes check_not_nan in Stan Math and returns -inf!
+        {kInf, 0.0, 1.0},
+        {-kInf, 0.0, 1.0}}},
+      {"std_normal", OP_STD_NORMAL_LPDF, 1, {{kNaN}, {kInf}, {-kInf}}},
+  };
+  for (const ErrCase& c : cases) {
+    const uint8_t all = (uint8_t)((1u << c.arity) - 1u);
+    for (bool propto : {false, true}) {
+      const std::string tag =
+          std::string(c.name) + " errors" + (propto ? " propto" : "");
+      const Prog before = stdlib_density_prog(c.op, c.arity, 1,
+                                              DensityMode{all, false, propto});
+      Prog after = before;
+      pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+      // Exact error class, message, and edge values/gradients vs Stan Math.
+      check_parity(tag, before, after, c.pts, 1e-13, false);
+      check_parity(tag + " jit", before, after, c.pts, 1e-13, true);
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -5185,6 +5470,11 @@ int main() {
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},
       {"failed_block_loop_frame", test_failed_block_loop_frame},
+      {"inline_stdlib_scalar_and_vector", test_inline_stdlib_scalar_and_vector},
+      {"inline_stdlib_constant_folding", test_inline_stdlib_constant_folding},
+      {"inline_stdlib_loop_hoisting", test_inline_stdlib_loop_hoisting},
+      {"inline_stdlib_support_boundary", test_inline_stdlib_support_boundary},
+      {"inline_stdlib_domain_errors", test_inline_stdlib_domain_errors},
   };
   for (const auto& c : cases) {
     const int before = failures;

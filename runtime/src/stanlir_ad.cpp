@@ -81,7 +81,8 @@ ValueId Builder::param(Type t, bool static_var, bool active) {
   if (!active && f.param_active.empty())
     f.param_active.assign(f.params.size(), 1);
   f.params.push_back(v);
-  if (!f.param_active.empty()) f.param_active.push_back(active ? 1 : 0);
+  if (!f.param_active.empty() || !active)
+    f.param_active.push_back(active ? 1 : 0);
   return v;
 }
 
