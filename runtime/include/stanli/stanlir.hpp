@@ -852,8 +852,8 @@ void run_cleanup_passes(Module& m, uint32_t fn_idx);
 void coalesce_versions(Module& m, uint32_t fn_idx);
 // Assigns IrFrame::vals offsets to every value of the module.
 // STANLI_STRICT selected a numeric tier that no longer exists. When it is
-// set to anything but 0, the first call says once, through emit_message
-// (the sink that a host's print() output takes), that it is ignored.
+// set to anything but 0, the first call says once, through emit_diagnostic,
+// that it is ignored.
 // Called wherever a program is finished.
 void note_strict_env_ignored();
 // Turns each multiply whose only use is an add or subtract in the same

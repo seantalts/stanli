@@ -962,7 +962,8 @@ void test_expm1_pullback_reads_x() {
 // The plain and Fwd functions fuse the same three pairs, so a values-only
 // forward gives the gradient's bits. STANLI_STRICT, which selected a tier
 // without contraction, is ignored: the same bits, and one notice on the
-// message sink however many programs are built.
+// diagnostic sink (none on the message sink, which takes print() output)
+// however many programs are built.
 void test_fma_contraction() {
   const auto build = [] {
     return make([&](Builder& b) {
@@ -1018,9 +1019,12 @@ void test_fma_contraction() {
   // The notice comes once per process, so an STANLI_STRICT already set
   // when the suite started may have used it up.
   const bool ambient = std::getenv("STANLI_STRICT") != nullptr;
-  std::vector<std::string> notes;
-  set_message_sink([&](const char* text, std::size_t len) {
+  std::vector<std::string> notes, prints;
+  set_diagnostic_sink([&](const char* text, std::size_t len) {
     notes.emplace_back(text, len);
+  });
+  set_message_sink([&](const char* text, std::size_t len) {
+    prints.emplace_back(text, len);
   });
   double lp_unset = 0;
   std::vector<double> g_unset;
@@ -1054,10 +1058,18 @@ void test_fma_contraction() {
   }
   test_unsetenv("STANLI_STRICT");
   set_message_sink(nullptr);
-  int strict_notes = 0;
-  for (const std::string& n : notes)
+  set_diagnostic_sink(nullptr);
+  int strict_notes = 0, default_tier = 0;
+  for (const std::string& n : notes) {
     strict_notes += n.find("STANLI_STRICT") != std::string::npos;
-  if (!ambient) expect_eq("one STANLI_STRICT notice", strict_notes, 1);
+    default_tier += n.find("held to the default tier") != std::string::npos;
+  }
+  if (!ambient) {
+    expect_eq("one STANLI_STRICT notice", strict_notes, 1);
+    expect_eq("the notice names the default tier", default_tier, 1);
+  }
+  expect_eq("no STANLI_STRICT notice among print() lines", (int)prints.size(),
+            0);
 }
 
 void test_select_negative_zero() {
