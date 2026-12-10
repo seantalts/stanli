@@ -208,6 +208,58 @@ void test_order_and_pinned() {
   expect_true("add free", !s.pinned(add));
 }
 
+// 66 nested loops, one past the 64 levels of the loop tables: the
+// indices of the loops below the 64th vary, at the deepest level.
+void test_deep_nest() {
+  constexpr int kLoops = 66;
+  std::vector<ValueId> idx(kLoops);
+  std::function<ValueId(Builder&, int, ValueId)> nest = [&](Builder& b, int d,
+                                                            ValueId acc) {
+    if (d == kLoops) return acc;
+    return b.for_loop(i32(b, 0), i32(b, 1), {acc},
+                      [&](ValueId i, const std::vector<ValueId>& c) {
+                        idx[(size_t)d] = i;
+                        return std::vector<ValueId>{nest(b, d + 1, c[0])};
+                      })[0];
+  };
+  const Prog p = build([&](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    b.target_add(nest(b, 0, th));
+  });
+  const StageMap s(p.m, p.fn);
+  expect_stage("index at depth 1", s.of(idx[0]), Stage::Build, 1);
+  expect_stage("index at depth 64", s.of(idx[63]), Stage::Build, 64);
+  expect_stage("index at depth 65", s.of(idx[64]), Stage::Build, 64);
+  expect_stage("index at depth 66", s.of(idx[65]), Stage::Build, 64);
+}
+
+// for (i) { x = normal_rng(0, 1); y = x + 1 }: a draw differs on every
+// call and every trip, whatever its operands.
+void test_rng() {
+  ValueId x, y, top, out;
+  const Prog p = build([&](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto draw = [&] {
+      return b.emit1(OpKind::Rng, 0, {b.constant(0.0), b.constant(1.0)},
+                     Type::scalar(), 0, 0, kEffect);
+    };
+    top = draw();
+    const auto r = b.for_loop(
+        i32(b, 0), i32(b, 2), {th}, [&](ValueId, const std::vector<ValueId>& c) {
+          x = draw();
+          y = b.binary(BinaryOp::Add, x, b.constant(1.0));
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], y)};
+        });
+    out = r[0];
+    b.target_add(b.binary(BinaryOp::Add, r[0], top));
+  });
+  const uint32_t loop = def(p, out);
+  const StageMap s(p.m, p.fn);
+  expect_stage("draw outside loops", s.of(top), Stage::Gradient, 0);
+  expect_stage("draw in a loop", s.of(x), Stage::Gradient, 1, loop);
+  expect_stage("draw + 1", s.of(y), Stage::Gradient, 1, loop);
+}
+
 }  // namespace
 
 int main() {
@@ -216,5 +268,7 @@ int main() {
   test_carried_fixpoint();
   test_if_and_while();
   test_order_and_pinned();
+  test_deep_nest();
+  test_rng();
   return finish("test_stanlir_stage");
 }
