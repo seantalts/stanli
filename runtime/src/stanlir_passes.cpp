@@ -8884,6 +8884,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
   // outside loops; a few hundred long gathers are far below it.
   constexpr int kMaxCalls = 256;
   const FnInfo I = analyze(m, fn_idx);
+  std::unordered_map<uint32_t, vector<OpId>> before;
   int n = 0;
   for (OpId oi : I.ops) {
     if (n >= kMaxCalls) break;
@@ -8905,9 +8906,24 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       ok = j && *j >= 0 && *j < size;
       if (ok) at[(size_t)k] = *j;
     }
+    if (!ok) continue;
+    // A contiguous ascending run stays a Gather with kGatherRun (memcpy in
+    // Fwd, contiguous add in Bwd) instead of paying indirect OP_GATHER.
+    bool run = true;
+    for (int64_t k = 1; run && k < ny; ++k) run = at[(size_t)k] == at[0] + k;
+    if (run) {
+      const double start_val = (double)at[0];
+      const auto c = new_const(m, Type::scalar(Elem::I32), &start_val);
+      before[oi.v].push_back(c.first);
+      set_ins(m, oi, {x, c.second});
+      Op g = m.op(oi);
+      g.law |= kGatherRun;
+      g.flags = (uint8_t)(g.flags & ~kMayThrow);
+      m.replace_op(oi, g);
+      continue;
+    }
     KernelSite s;
-    if (!ok ||
-        !bind_kernel_site(OP_GATHER, 0, {size}, ny, std::move(at), nullptr, &s))
+    if (!bind_kernel_site(OP_GATHER, 0, {size}, ny, std::move(at), nullptr, &s))
       continue;
     s.adjoint_mask = 0x1;
     s.may_throw = false;
@@ -8921,6 +8937,19 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
     g.flags = (uint8_t)(g.flags & ~kMayThrow);
     m.replace_op(oi, g);
     ++n;
+  }
+  if (!before.empty()) {
+    for (RegionId r : I.regions) {
+      vector<OpId> out;
+      out.reserve(m.region(r).ops.size());
+      for (OpId oi : m.region(r).ops) {
+        const auto it = before.find(oi.v);
+        if (it != before.end())
+          out.insert(out.end(), it->second.begin(), it->second.end());
+        out.push_back(oi);
+      }
+      m.region(r).ops = std::move(out);
+    }
   }
   return n;
 }

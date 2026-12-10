@@ -2003,12 +2003,13 @@ void test_gather_kernels() {
         [bad](Builder& b) {
           const ValueId th = b.param(Type::vec(20));
           const ValueId xd = b.data(Type::vec(40), 0);
-          std::vector<int32_t> sorted, mixed, small, inactive;
+          std::vector<int32_t> sorted, mixed, small, inactive, contig;
           for (int k = 0; k < 40; ++k) {
             sorted.push_back(k * 20 / 40);
             mixed.push_back((k * 7 + 3) % 20);
             inactive.push_back((k * 3) % 40);
           }
+          for (int k = 0; k < 18; ++k) contig.push_back(2 + k);
           if (bad) mixed[17] = 20;
           for (int k = 0; k < 5; ++k) small.push_back(19 - 2 * k);
           const auto term = [&](ValueId v, ValueId w) {
@@ -2021,7 +2022,7 @@ void test_gather_kernels() {
           term(b.gather(th, b.constant_ivec(small)),
                b.gather_run(th, i32(b, 3), 5));
           term(b.gather_run(th, i32(b, 1), 18),
-               b.gather_run(th, i32(b, 2), 18));
+               b.gather(th, b.constant_ivec(contig)));
         },
         x);
     std::vector<std::vector<double>> pts;

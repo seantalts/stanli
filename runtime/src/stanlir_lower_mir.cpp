@@ -3348,18 +3348,27 @@ void Lowerer::read_param(const mir::Stmt& s) {
       raw.v = b_.extract(params_in_, {b_.constant_i32(pr.gather[0])});
     } else {
       raw.kind = ViewKind::Vector;
-      raw.v = b_.gather(params_in_, b_.constant_ivec(pr.gather));
+      bool run = pr.raw_len > 1;
+      for (int64_t k = 1; run && k < pr.raw_len; ++k)
+        run = pr.gather[(size_t)k] == pr.gather[0] + (int32_t)k;
+      if (run) {
+        raw.v = b_.gather_run(params_in_, b_.constant_i32(pr.gather[0]),
+                              (int32_t)pr.raw_len);
+      } else {
+        raw.v = b_.gather(params_in_, b_.constant_ivec(pr.gather));
+      }
     }
   } else if (opts.params_len == 1) {
     raw.v = params_in_;
   } else if (pr.raw_len == 1 && pr.con.kind == ViewKind::Flat) {
     raw.v = b_.extract(params_in_, {b_.constant_i32((int32_t)pr.offset)});
+  } else if (pr.offset == 0 && pr.raw_len == opts.params_len) {
+    raw.kind = ViewKind::Vector;
+    raw.v = params_in_;
   } else {
     raw.kind = ViewKind::Vector;
-    std::vector<int32_t> idx;
-    for (int64_t k = 0; k < pr.raw_len; ++k)
-      idx.push_back((int32_t)(pr.offset + k));
-    raw.v = b_.gather(params_in_, b_.constant_ivec(idx));
+    raw.v = b_.gather_run(params_in_, b_.constant_i32((int32_t)pr.offset),
+                          (int32_t)pr.raw_len);
   }
   Val con = val_of(pr.con);
   const bool var_type = !opts.in_write_array;
