@@ -245,7 +245,8 @@ void test_rng() {
     };
     top = draw();
     const auto r = b.for_loop(
-        i32(b, 0), i32(b, 2), {th}, [&](ValueId, const std::vector<ValueId>& c) {
+        i32(b, 0), i32(b, 2), {th},
+        [&](ValueId, const std::vector<ValueId>& c) {
           x = draw();
           y = b.binary(BinaryOp::Add, x, b.constant(1.0));
           return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], y)};

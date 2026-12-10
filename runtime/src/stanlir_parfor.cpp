@@ -214,8 +214,7 @@ struct ParForTeam::Impl {
     for (;;) {
       ParForClaim next;
       uint32_t chunk;
-      if (!parfor_claim(ParForClaim::unpack(c), gen, &next, &chunk))
-        return ran;
+      if (!parfor_claim(ParForClaim::unpack(c), gen, &next, &chunk)) return ran;
       if (!claim_.compare_exchange_weak(c, next.pack(),
                                         std::memory_order_acq_rel,
                                         std::memory_order_acquire))

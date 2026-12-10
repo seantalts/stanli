@@ -222,23 +222,31 @@ using ir::ParForClaim;
 constexpr int kRuns = 2, kThreads = 3;  // thread 0 is the caller
 constexpr uint32_t kCount[kRuns] = {2, 3};
 enum Pc : uint8_t {
-  kWriteFirst,     // caller: the first half of the run's fields
-  kZeroFinished,   // caller: finished = 0
-  kWriteSecond,    // caller: the second half
-  kPost,           // caller: word = parfor_post(word, count)
-  kLoad,           // c = word; claim if it can
-  kCas,            // word == c ? word = next : c = word
-  kReadFirst,      // the chunk reads the run's fields
-  kReadSecond,     //
-  kFinish,         // finished += 1
-  kWait,           // caller: until finished == count, then return
-  kDone,           // caller: both runs returned
-  kIdle,           // worker: until the word's generation changes
+  kWriteFirst,    // caller: the first half of the run's fields
+  kZeroFinished,  // caller: finished = 0
+  kWriteSecond,   // caller: the second half
+  kPost,          // caller: word = parfor_post(word, count)
+  kLoad,          // c = word; claim if it can
+  kCas,           // word == c ? word = next : c = word
+  kReadFirst,     // the chunk reads the run's fields
+  kReadSecond,    //
+  kFinish,        // finished += 1
+  kWait,          // caller: until finished == count, then return
+  kDone,          // caller: both runs returned
+  kIdle,          // worker: until the word's generation changes
 };
-const char* const kPcNames[] = {
-    "write first half", "zero finished", "write second half", "post",
-    "load",             "cas",           "read first half",   "read second half",
-    "finish",           "wait",          "done",              "idle"};
+const char* const kPcNames[] = {"write first half",
+                                "zero finished",
+                                "write second half",
+                                "post",
+                                "load",
+                                "cas",
+                                "read first half",
+                                "read second half",
+                                "finish",
+                                "wait",
+                                "done",
+                                "idle"};
 
 struct Thread {
   uint8_t pc = kIdle;
@@ -421,9 +429,9 @@ void check_claim_protocol() {
   uint32_t chunk = 0;
   expect_true("claim protocol: the generation wraps",
               wrapped.gen == 0 && wrapped.left == 3);
-  expect_true("claim protocol: a claim after the wrap",
-              parfor_claim(wrapped, 0, &next, &chunk) && chunk == 2 &&
-                  next.left == 2);
+  expect_true(
+      "claim protocol: a claim after the wrap",
+      parfor_claim(wrapped, 0, &next, &chunk) && chunk == 2 && next.left == 2);
   expect_true("claim protocol: no claim from the generation before",
               !parfor_claim(wrapped, 0xffffffffu, &next, &chunk));
   expect_true("claim protocol: the word round-trips",

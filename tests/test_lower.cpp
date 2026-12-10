@@ -2380,23 +2380,21 @@ static void test_block_hold_reuses_long_buffers() {
   const ValueId v = b.param(Type::vec(K));
   KernelSite normal;
   if (!bind_kernel_site(stanli::OP_NORMAL_LPDF,
-                        stanli::DensityMode::all_active(3).byte(),
-                        {K, 1, 1}, 1, {}, nullptr, &normal))
+                        stanli::DensityMode::all_active(3).byte(), {K, 1, 1}, 1,
+                        {}, nullptr, &normal))
     throw std::logic_error("no OP_NORMAL_LPDF kernel");
   const uint32_t site = b.add_site(normal);
-  b.for_loop(b.constant_i32(0), b.constant_i32(n - 1), {},
-             [&](ValueId i, const std::vector<ValueId>&) {
-               const ValueId x = b.extract(v, {i});
-               const auto term = b.if_else(
-                   b.cmp(CmpOp::Le, x, b.constant(0.0)),
-                   [&] { return std::vector<ValueId>{b.constant(-1.0)}; },
-                   [&] {
-                     return b.call_kernel(site, {v, x, x},
-                                          {Type::scalar()});
-                   });
-               b.target_add(term[0]);
-               return std::vector<ValueId>{};
-             });
+  b.for_loop(
+      b.constant_i32(0), b.constant_i32(n - 1), {},
+      [&](ValueId i, const std::vector<ValueId>&) {
+        const ValueId x = b.extract(v, {i});
+        const auto term = b.if_else(
+            b.cmp(CmpOp::Le, x, b.constant(0.0)),
+            [&] { return std::vector<ValueId>{b.constant(-1.0)}; },
+            [&] { return b.call_kernel(site, {v, x, x}, {Type::scalar()}); });
+        b.target_add(term[0]);
+        return std::vector<ValueId>{};
+      });
   PassOptions o;
   o.vectorize_for_interp = true;
   run_stanlir_passes(m, fn, o);
@@ -2423,8 +2421,10 @@ static void test_block_hold_reuses_long_buffers() {
   check(interp_block_runs() > runs, "long held buffers: blocks ran");
   int64_t later = 0;
   for (size_t k = 1; k < bytes.size(); ++k) later += bytes[k];
-  check(later == 0, "long held buffers: no allocation after the first "
-                    "gradient (" + std::to_string(later) + " bytes)");
+  check(later == 0,
+        "long held buffers: no allocation after the first "
+        "gradient (" +
+            std::to_string(later) + " bytes)");
 }
 
 int main() {

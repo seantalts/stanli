@@ -819,8 +819,7 @@ std::vector<DD> licm_active_truth(const Prog& p, double th, double sg) {
 // An active invariant w = th * c of `size` elements in a loop of `trips`
 // trips (a For, or a While whose before region holds w), each trip adding
 // w[i % size] * w[i % size]; `nested` puts the loop in a For of 2 trips.
-Prog fold_program(bool is_while, bool nested, int trips, int size,
-                  ValueId* w) {
+Prog fold_program(bool is_while, bool nested, int trips, int size, ValueId* w) {
   return build([=](Builder& b) {
     const ValueId th = b.param(Type::scalar());
     const ValueId cv = b.constant_vec(std::vector<double>((size_t)size, 1.5));
@@ -839,13 +838,12 @@ Prog fold_program(bool is_while, bool nested, int trips, int size,
       return b.while_loop(
           {i32(b, 0), acc},
           [&](const std::vector<ValueId>& c) {
-            return std::make_pair(
-                b.cmp(CmpOp::Lt, c[0], i32(b, trips)),
-                std::vector<ValueId>{c[0], term(c[0], c[1])});
+            return std::make_pair(b.cmp(CmpOp::Lt, c[0], i32(b, trips)),
+                                  std::vector<ValueId>{c[0], term(c[0], c[1])});
           },
           [&](const std::vector<ValueId>& c) {
-            return std::vector<ValueId>{b.binary(BinaryOp::IAdd, c[0], i32(b, 1)),
-                                        c[1]};
+            return std::vector<ValueId>{
+                b.binary(BinaryOp::IAdd, c[0], i32(b, 1)), c[1]};
           })[1];
     };
     ValueId r = b.constant(0.0);
@@ -4750,7 +4748,8 @@ void test_loop_record_growth() {
                               add(b, w[0], b.constant(2.0))};
                         });
                   })[0];
-              return std::vector<ValueId>{add(b, add(b, c[0], mul(b, th, g)), s)};
+              return std::vector<ValueId>{
+                  add(b, add(b, c[0], mul(b, th, g)), s)};
             });
         b.target_add(acc[0]);
       },
@@ -4785,28 +4784,28 @@ void test_loop_record_linear_range() {
           const ValueId fv = b.data(Type::vec(T, Elem::I32), T);
           const ValueId nv = b.data(Type::vec(T, Elem::I32), 2 * T);
           const ValueId u = b.cast(CastOp::ToI32, th);
-          const auto acc = b.for_loop(
-              i32(b, 0), i32(b, T - 1), {b.constant(0.0)},
-              [&](ValueId i, const std::vector<ValueId>& c) {
-                const ValueId g = known_chain(b, b.extract(yv, {i}));
-                const ValueId s = add(b, c[0], mul(b, th, g));
-                return b.if_else(
-                    b.cmp(CmpOp::Ne, b.extract(fv, {i}), i32(b, 0)),
-                    [&] { return std::vector<ValueId>{s}; },
-                    [&] {
-                      const ValueId di =
-                          b.binary(BinaryOp::ISub, b.extract(nv, {i}), u);
-                      return std::vector<ValueId>{
-                          add(b, s, b.cast(CastOp::ToF64, di))};
-                    });
-              });
+          const auto acc =
+              b.for_loop(i32(b, 0), i32(b, T - 1), {b.constant(0.0)},
+                         [&](ValueId i, const std::vector<ValueId>& c) {
+                           const ValueId g = known_chain(b, b.extract(yv, {i}));
+                           const ValueId s = add(b, c[0], mul(b, th, g));
+                           return b.if_else(
+                               b.cmp(CmpOp::Ne, b.extract(fv, {i}), i32(b, 0)),
+                               [&] { return std::vector<ValueId>{s}; },
+                               [&] {
+                                 const ValueId di = b.binary(
+                                     BinaryOp::ISub, b.extract(nv, {i}), u);
+                                 return std::vector<ValueId>{
+                                     add(b, s, b.cast(CastOp::ToF64, di))};
+                               });
+                         });
           b.target_add(acc[0]);
         },
         d);
   };
   for (const auto& [f, nv] :
        {std::pair<std::vector<double>, std::vector<double>>{{0, 0},
-                                                             {-2e9, 2e9}},
+                                                            {-2e9, 2e9}},
         {{1, 1, 0, 0}, {0, 0, 0, 2e9}}}) {
     const Prog before = program(f, nv);
     int n = 0;
@@ -4819,7 +4818,8 @@ void test_loop_record_linear_range() {
 
 // The recorder's visit budget (max_evals) covers every trip that it walks
 // or runs: a loop of 10^6 trips costs more than a budget of 10^4.
-//  - for (i in 0:2) { s = th; for (j in 0:999999) {}; acc += th * g(y[i]) + s }:
+//  - for (i in 0:2) { s = th; for (j in 0:999999) {}; acc += th * g(y[i]) + s
+//  }:
 //    the inner loop's trips do nothing, but the walk visits each.
 //  - if (th > 0) { s = sum of k over a For or While of 10^6 trips }: data
 //    alone decide the loop, in an arm that may not run.

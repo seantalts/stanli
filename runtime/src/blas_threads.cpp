@@ -94,7 +94,8 @@ int linux_performance_cores() {
   }
   int cores = std::max(1, logical / smt);
   // sysfs counts every CPU; a CPU mask (taskset, a container) may allow fewer.
-  // The wasm build defines __linux__ for TBB, and its libc has no affinity call.
+  // The wasm build defines __linux__ for TBB, and its libc has no affinity
+  // call.
 #ifndef __EMSCRIPTEN__
   cpu_set_t mask;
   if (sched_getaffinity(0, sizeof mask, &mask) == 0)
