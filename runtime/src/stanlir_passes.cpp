@@ -140,10 +140,13 @@ void set_outs(Module& m, uint32_t oi, const vector<ValueId>& outs) {
   op.n_out = (uint16_t)outs.size();
 }
 
-// A Const op that defines `y` (an existing value) from x[0, size(y)).
+// A Const op that defines `y` (an existing value) from x[0, size(y)). x
+// may point into the pool, which the insertion may move: it is copied
+// first.
 uint32_t const_op_for(Module& m, ValueId y, const double* x) {
   const uint32_t at = (uint32_t)m.pool.size();
-  m.pool.insert(m.pool.end(), x, x + m.type(y).size());
+  const vector<double> v(x, x + m.type(y).size());
+  m.pool.insert(m.pool.end(), v.begin(), v.end());
   return add_op(m, OpKind::Const, 0, {}, {y}, at);
 }
 
