@@ -2142,6 +2142,124 @@ void test_runtime_range_kernels() {
               std::isinf(e.out[1]) && e.out[1] < 0);
 }
 
+// l = log_sum_exp(v) for short and long v holding NaN or infinities, on both
+// engines. A NaN anywhere gives a NaN value and NaN partials. Stan Math's
+// own answer depends on where the NaN sits (Eigen's maxCoeff does not
+// propagate NaN past a packet), so the classification is written out here.
+// Without a NaN, the value is Stan Math's and the partials are Stan Math's
+// exp(v[k] - l), NaN for an infinite element of an infinite result.
+void test_log_sum_exp_nan() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  std::vector<std::vector<double>> cases = {
+      {inf, nan},       {-inf, nan},      {1.0, inf, nan}, {nan, inf},
+      {nan, 1.0},       {1.0, nan, 2.0},  {nan, -inf},     {1.0, inf},
+      {inf, 1.0},       {-inf, -inf},     {inf, -inf},     {0.3, -1.2, 2.5},
+      {-inf, 0.5, inf}, {2.0, -inf, -0.5}};
+  const std::vector<double> ten = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  for (const std::vector<double>& tail : std::vector<std::vector<double>>{
+           {inf, nan}, {-inf, nan}, {nan, inf}, {inf, -inf}, {0.5, -inf}}) {
+    std::vector<double> v = ten;
+    v.insert(v.end(), tail.begin(), tail.end());
+    cases.push_back(v);
+    std::vector<double> w = tail;
+    w.insert(w.end(), ten.begin(), ten.end());
+    cases.push_back(w);
+  }
+  if (jit_available()) {
+    test_setenv("STANLI_JIT_FORCE", "1");
+    test_setenv("STANLI_JIT_STATS", "1");
+  }
+  for (const std::vector<double>& x : cases) {
+    const int64_t n = (int64_t)x.size();
+    std::string tag = "log_sum_exp {";
+    for (double v : x) tag += " " + std::to_string(v);
+    tag += " }";
+    bool any_nan = false;
+    for (double v : x) any_nan |= std::isnan(v);
+    const Eigen::Map<const Eigen::VectorXd> xm(x.data(), (Eigen::Index)n);
+    const double sm_value = stan::math::log_sum_exp(xm);
+    // v whole (a Reduce) and v[k:n] with a runtime k = 1 (OP_LOG_SUM_EXP
+    // over a runtime range).
+    Expr ix;
+    ix.kind = Expr::IndexBetween;
+    ix.args = {var("k", kInt), lit_int((int)n)};
+    for (int ranged = 0; ranged < 2; ++ranged) {
+      const Stmt s = assign(
+          "l", fun("log_sum_exp", {ranged ? index(var("v", kVec), {ix}, kVec)
+                                          : var("v", kVec)}));
+      const std::map<std::string, OuterValue> ext{
+          {"v", vector_in(n)}, {"k", int_in()}, {"l", scalar_in()}};
+      std::vector<double> by_engine[2], grad_by_engine[2];
+      for (int native = 0; native < 2; ++native) {
+        if (native && !jit_available()) break;
+        const std::string at =
+            tag + (ranged ? " ranged" : "") + (native ? " native" : " interp");
+        Island is = lower(s, ext, {{"v", x}, {"k", {1}}, {"l", {0}}}, {"l"});
+        if (!lowered(at, is)) return;
+        StanLirRunner r(is.res.program, native != 0);
+        const std::vector<double> in = is.inputs();
+        std::vector<double> out(1), all(in.size(), 0.0);
+        const double w = 0.75;
+        r.forward(in.data(), out.data());
+        r.reverse(&w, 0.0, all.data());
+        std::vector<double> grad((size_t)n);
+        size_t at_v = 0;
+        for (const LiveIn& li : is.res.program->ins) {
+          if (li.name == "v") break;
+          at_v += (size_t)li.len;
+        }
+        for (int64_t k = 0; k < n; ++k) grad[(size_t)k] = all[at_v + (size_t)k];
+        if (native)
+          expect_true(at + " runs generated code",
+                      r.engine() == Engine::Native);
+        const double y = out[0];
+        if (any_nan) {
+          expect_true(at + " value is NaN", std::isnan(y));
+          for (int64_t k = 0; k < n; ++k)
+            expect_true(at + " partial " + std::to_string(k) + " is NaN",
+                        std::isnan(grad[(size_t)k]));
+        } else {
+          if (std::isfinite(sm_value))
+            close(at + " value", y, sm_value, 1e-15);
+          else
+            expect_true(at + " value " + std::to_string(y), y == sm_value);
+          for (int64_t k = 0; k < n; ++k) {
+            const double want = w * std::exp(x[(size_t)k] - sm_value);
+            const std::string pk = at + " partial " + std::to_string(k);
+            if (std::isnan(want))
+              expect_true(pk + " is NaN", std::isnan(grad[(size_t)k]));
+            else
+              close(pk, grad[(size_t)k], want, 1e-14);
+          }
+        }
+        by_engine[native] = out;
+        grad_by_engine[native] = grad;
+      }
+      if (!by_engine[1].empty()) {
+        // The same bits on both engines; a NaN's sign and payload are the
+        // one documented difference.
+        const auto same = [](const std::vector<double>& a,
+                             const std::vector<double>& b) {
+          for (size_t k = 0; k < a.size(); ++k)
+            if (!(std::isnan(a[k]) && std::isnan(b[k])) &&
+                std::memcmp(&a[k], &b[k], sizeof(double)) != 0)
+              return false;
+          return a.size() == b.size();
+        };
+        expect_true(tag + " engines agree on the value",
+                    same(by_engine[0], by_engine[1]));
+        expect_true(tag + " engines agree on the partials",
+                    same(grad_by_engine[0], grad_by_engine[1]));
+      }
+    }
+  }
+  if (jit_available()) {
+    test_unsetenv("STANLI_JIT_FORCE");
+    test_unsetenv("STANLI_JIT_STATS");
+  }
+}
+
 // w = v; w[3:10] = u: a slice assignment writes its 8 cells with one
 // multi-index Insert that may update w in place, instead of gathering a new
 // 40-element container from w and u.
@@ -2292,6 +2410,7 @@ int main() {
       {"values_compile_lazily", test_values_compile_lazily},
       {"kernel_call", test_kernel_call},
       {"runtime_range_kernels", test_runtime_range_kernels},
+      {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},
   };
   for (const auto& c : cases) {

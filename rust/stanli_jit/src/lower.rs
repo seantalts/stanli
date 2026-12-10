@@ -5037,8 +5037,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         if o.sub == REDUCE_LOG_SUM_EXP {
             // The interpreter's short_log_sum_exp: the first largest
-            // element m, m itself when it is not finite, else m + log of the
-            // in-order sum of exp(x - m).
+            // element m (the last NaN, if any), m itself when it is not
+            // finite, else m + log of the in-order sum of exp(x - m).
             let r = if n == 0 {
                 self.fconst(f64::NEG_INFINITY)
             } else {
@@ -5049,7 +5049,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let xk = self.ld(xm, Ix::C(k));
                     let cur = self.b.use_var(mv);
                     let gt = self.b.ins().fcmp(FloatCC::GreaterThan, xk, cur);
-                    let nx = self.b.ins().select(gt, xk, cur);
+                    let nan = self.is_nan(xk);
+                    let take = self.b.ins().bor(gt, nan);
+                    let nx = self.b.ins().select(take, xk, cur);
                     self.b.def_var(mv, nx);
                 }
                 let m = self.b.use_var(mv);

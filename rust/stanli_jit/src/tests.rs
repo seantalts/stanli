@@ -2410,7 +2410,7 @@ fn short_lse(x: &[f64]) -> f64 {
     };
     let mut m = first;
     for &v in &x[1..] {
-        if v > m {
+        if v > m || v.is_nan() {
             m = v;
         }
     }
@@ -2442,6 +2442,11 @@ fn short_log_sum_exp_runs_inline() {
         vec![f64::NAN, 1.0, 2.0, 3.0],
         vec![1.0, f64::NAN, 2.0, 3.0],
         vec![700.0, -700.0, 5.0, 1.0],
+        vec![inf, f64::NAN],
+        vec![-inf, f64::NAN],
+        vec![1.0, inf, f64::NAN],
+        vec![f64::NAN, inf],
+        vec![1.0, -inf, f64::NAN, 2.0],
     ];
     for n in [1, 2, 5, 8] {
         cases.push(noise(n as u64, n).iter().map(|v| 30.0 * v).collect());
@@ -2479,6 +2484,11 @@ fn short_log_sum_exp_runs_inline() {
         assert_eq!(f.run(&j, 1), 0);
         assert!(f.errors.is_empty(), "{xs:?}: {:?}", f.errors);
         let want = short_lse(xs);
+        assert_eq!(
+            f.f.lp.is_nan(),
+            xs.iter().any(|v| v.is_nan()),
+            "{xs:?}: a NaN element gives a NaN value"
+        );
         assert_eq!(f.f.lp.to_bits(), want.to_bits(), "{xs:?}");
         for (k, &v) in xs.iter().enumerate() {
             let c = 0.0 + 0.75 * (v - want).exp();
