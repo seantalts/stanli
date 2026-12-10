@@ -1596,7 +1596,7 @@ using ValueMap = std::unordered_map<uint32_t, ValueId>;
 // and 210 at 1000; a compensated one stays within 4. The line sits where
 // the LDA loop (400 terms per element, 4110 ULP sequential) and the pilots
 // (1000) fold, and where the cost of folding a sum stays under 1%.
-constexpr int64_t kFoldMinTerms = 256;
+// kFoldMinTerms (stanlir.hpp) is 256.
 
 // A For loop's trip count, or a bound on it, from what preparation knows:
 // constant and data bounds, and a bound that reads an element of a

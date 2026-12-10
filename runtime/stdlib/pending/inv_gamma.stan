@@ -36,6 +36,8 @@ functions {
     return -(alpha + 1) * log(y);
   }
   real inv_gamma_t4(real y, real beta) {
-    return -beta / y;
+    // beta * (1 / y), as Stan Math: the partial of beta is the same 1 / y,
+    // so an element divides once.
+    return -beta * inv(y);
   }
 }

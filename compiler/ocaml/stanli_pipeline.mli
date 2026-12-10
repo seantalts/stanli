@@ -47,6 +47,7 @@ val compile_mir :
 
 val compile_mir_with_passes :
      ?include_source:Frontend.Include_files.t
+  -> ?allow_undefined:bool
   -> ?cache_signatures:bool
   -> ?prune_unused_sections:bool
   -> ?model_only:bool
@@ -55,7 +56,9 @@ val compile_mir_with_passes :
   -> string
   -> Middle.Program.Typed.t compilation
 (** Internal pass-selection entrypoint. It obtains backend-transformed MIR at
-    O0, then applies the stability-preserving O1 selection described above. *)
+    O0, then applies the stability-preserving O1 selection described above.
+    [allow_undefined] accepts functions declared without a body, which the
+    runtime must provide (the standard library's sources use it). *)
 
 val compile_portable :
      ?include_source:Frontend.Include_files.t
