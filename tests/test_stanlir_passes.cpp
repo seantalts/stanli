@@ -5625,6 +5625,193 @@ void test_post_ad_cse_and_licm() {
   }
 }
 
+void test_remat_tape() {
+  auto tape_push_slots = [](const Module& m, RegionId r) {
+    int slots = 0;
+    std::function<void(RegionId)> walk = [&](RegionId reg) {
+      for (OpId oi : m.region(reg).ops) {
+        const stanli::ir::Op op = m.op(oi);
+        if (op.kind == OpKind::TapePushF64) slots += op.n_in;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(r);
+    return slots;
+  };
+  auto tape_pop_slots = [](const Module& m, RegionId r) {
+    int slots = 0;
+    std::function<void(RegionId)> walk = [&](RegionId reg) {
+      for (OpId oi : m.region(reg).ops) {
+        const stanli::ir::Op op = m.op(oi);
+        if (op.kind == OpKind::TapePopF64) slots += op.n_out;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(r);
+    return slots;
+  };
+  auto check_bits_eq = [](const std::string& tag, const Prog& p,
+                          const std::vector<std::vector<double>>& pts) {
+    Module ms = p.m;
+    const AdResult ads = build_reverse_ad(ms, p.fn);
+    lower_to_core(ms);
+    InterpRunner rs(ms, ads, p.fn);
+
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    lower_to_core(mj);
+    InterpRunner rj(mj, adj, p.fn);
+
+    std::unique_ptr<InterpRunner> rjit;
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = adj.fwdbwd_fn;
+      auto code = JitRunner::compile(mj, e, pol, "remat_tape");
+      expect_true(tag + " JIT compiles", code && code->compiled());
+      if (code && code->compiled()) {
+        rjit = std::make_unique<InterpRunner>(mj, adj, p.fn);
+        rjit->set_jit(code);
+      }
+    }
+    for (size_t k = 0; k < pts.size(); ++k) {
+      const auto& x = pts[k];
+      std::vector<double> gs(x.size()), gj(x.size());
+      const double lps = rs.forward(x.data());
+      rs.backward(gs.data());
+      const double lpj = rj.gradient(x.data(), 1.0, gj.data());
+      expect_true(tag + " pt " + std::to_string(k) + " interp bits",
+                  std::memcmp(&lps, &lpj, sizeof(double)) == 0 &&
+                      std::memcmp(gs.data(), gj.data(),
+                                  x.size() * sizeof(double)) == 0);
+      if (rjit) {
+        std::vector<double> gjit(x.size());
+        const double lpjit = rjit->gradient(x.data(), 1.0, gjit.data());
+        expect_true(tag + " pt " + std::to_string(k) + " JIT bits",
+                    std::memcmp(&lps, &lpjit, sizeof(double)) == 0 &&
+                        std::memcmp(gs.data(), gjit.data(),
+                                    x.size() * sizeof(double)) == 0);
+      }
+    }
+  };
+
+  // Stateful For loop: state s carried across trips, y = s * b + c (or FMA),
+  // next_s = s * s + y * y. Both s and y are read by Square's pullback, so
+  // split Fwd/Bwd saves both s and y on TapePushF64. pass_remat_tape sees that
+  // y = s * b + c is pure noexcept ALU from kept s and outer (b, c), drops y
+  // from TapePushF64 and TapePopF64, and matches split bit-for-bit (0 ULP)!
+  {
+    Prog p = build([](Builder& b) {
+      ValueId a = b.param(Type::scalar());
+      ValueId bb = b.param(Type::scalar());
+      ValueId c = b.param(Type::scalar());
+      auto out = b.for_loop(i32(b, 0), i32(b, 4), {a},
+                            [&](ValueId, const std::vector<ValueId>& cur) {
+                              ValueId s = cur[0];
+                              ValueId y = add(b, mul(b, s, bb), c);
+                              ValueId next_s =
+                                  add(b, b.unary(UnaryOp::Square, s),
+                                      b.unary(UnaryOp::Square, y));
+                              return std::vector<ValueId>{next_s};
+                            });
+      b.target_add(out[0]);
+    });
+    Module ms = p.m;
+    const AdResult ads = build_reverse_ad(ms, p.fn);
+    const int split_push = tape_push_slots(ms, ms.functions[ads.fwd_fn].body);
+    const int split_pop = tape_pop_slots(ms, ms.functions[ads.bwd_fn].body);
+    expect_count("split stateful loop saves both s and y", split_push, 2);
+    expect_count("split stateful loop pops both s and y", split_pop, 2);
+
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    const int joint_push = tape_push_slots(mj, fb_body);
+    const int joint_pop = tape_pop_slots(mj, fb_body);
+    expect_count("pass_remat_tape drops y from TapePushF64", joint_push, 1);
+    expect_count("pass_remat_tape drops y from TapePopF64", joint_pop, 1);
+
+    check_bits_eq("remat_tape alu", p,
+                  {{0.3, 0.7, -0.2}, {-0.5, 1.1, 0.4}, {0.8, -0.6, 0.9}});
+  }
+
+  // Rematerializable closure with Extract + FMA: y = a * d[i] + b; split saves
+  // both i and y (2 slots), pass_remat_tape drops y and keeps only i (1 slot).
+  {
+    Prog p = build(
+        [](Builder& b) {
+          ValueId a = b.param(Type::scalar());
+          ValueId bb = b.param(Type::scalar());
+          ValueId d = b.data(Type::vec(5), 0);
+          auto out =
+              b.for_loop(i32(b, 0), i32(b, 4), {b.constant(0.0)},
+                         [&](ValueId i, const std::vector<ValueId>& cur) {
+                           ValueId di = b.extract(d, {i});
+                           ValueId y = add(b, mul(b, a, di), bb);
+                           ValueId sq = b.unary(UnaryOp::Square, y);
+                           return std::vector<ValueId>{add(b, cur[0], sq)};
+                         });
+          b.target_add(out[0]);
+        },
+        {0.5, -1.2, 0.8, 2.1, -0.3});
+    Module ms = p.m;
+    const AdResult ads = build_reverse_ad(ms, p.fn);
+    expect_count("split data-index loop pushes i and y",
+                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 2);
+
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    expect_count("pass_remat_tape drops y leaving only i in TapePushF64",
+                 tape_push_slots(mj, fb_body), 1);
+    expect_count("pass_remat_tape drops y leaving only i in TapePopF64",
+                 tape_pop_slots(mj, fb_body), 1);
+    check_bits_eq("remat_tape extract+fma", p,
+                  {{0.4, -0.7}, {1.5, 0.2}, {-0.9, 2.3}});
+  }
+
+  // Fully rematerializable stateful loop (outer operands only): y = a * b + c
+  // inside carried loop -> 0 remaining tape slots, deleting TapePushF64 and
+  // TapePopF64 completely!
+  {
+    Prog p = build([](Builder& b) {
+      ValueId a = b.param(Type::scalar());
+      ValueId bb = b.param(Type::scalar());
+      ValueId cc = b.param(Type::scalar());
+      auto out = b.for_loop(i32(b, 0), i32(b, 4), {b.constant(0.0)},
+                            [&](ValueId, const std::vector<ValueId>& cur) {
+                              ValueId y = add(b, mul(b, a, bb), cc);
+                              ValueId sq = b.unary(UnaryOp::Square, y);
+                              return std::vector<ValueId>{add(b, cur[0], sq)};
+                            });
+      b.target_add(out[0]);
+    });
+    Module ms = p.m;
+    const AdResult ads = build_reverse_ad(ms, p.fn);
+    expect_count("split outer-alu loop pushes y",
+                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 1);
+
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    expect_count("pass_remat_tape deletes empty TapePushF64",
+                 tape_push_slots(mj, fb_body), 0);
+    expect_count("pass_remat_tape deletes empty TapePopF64",
+                 tape_pop_slots(mj, fb_body), 0);
+    check_bits_eq("remat_tape full drop", p,
+                  {{0.4, -0.7, 0.3}, {1.5, 0.2, -1.1}, {-0.9, 2.3, 0.5}});
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -5696,6 +5883,7 @@ int main() {
       {"inline_stdlib_domain_errors", test_inline_stdlib_domain_errors},
       {"prune_dead_if_outputs", test_prune_dead_if_outputs},
       {"post_ad_cse_and_licm", test_post_ad_cse_and_licm},
+      {"remat_tape", test_remat_tape},
   };
   for (const auto& c : cases) {
     const int before = failures;

@@ -5793,6 +5793,509 @@ int64_t compact_pool(Module& m) {
   return removed;
 }
 
+int pass_remat_tape(Module& m, uint32_t fn_idx) {
+  if (fn_idx >= m.functions.size() ||
+      m.functions[fn_idx].role != FunctionRole::FwdBwd)
+    return 0;
+
+  const RegionId fn_body = m.functions[fn_idx].body;
+  const vector<uint8_t> aliased = aliased_storage_values(m);
+
+  // Collect definition sites and value use counts across fn_idx.
+  vector<OpId> def_op(m.types.size());
+  vector<RegionId> def_region(m.types.size());
+  vector<uint32_t> def_pos(m.types.size(), 0);
+  vector<uint8_t> is_arg(m.types.size(), 0);
+  vector<uint32_t> uses(m.types.size(), 0);
+  for (ValueId p : m.functions[fn_idx].params) {
+    def_region[p.v] = fn_body;
+    is_arg[p.v] = 1;
+  }
+  for (ValueId res : m.functions[fn_idx].results) ++uses[res.v];
+  std::function<void(RegionId)> scan = [&](RegionId r) {
+    for (ValueId a : m.region(r).args) {
+      def_region[a.v] = r;
+      is_arg[a.v] = 1;
+    }
+    const auto& ops = m.region(r).ops;
+    for (uint32_t pos = 0; pos < ops.size(); ++pos) {
+      const OpId oi = ops[pos];
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) ++uses[m.in(op, k).v];
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId y = m.out(op, k);
+        def_op[y.v] = oi;
+        def_region[y.v] = r;
+        def_pos[y.v] = pos;
+      }
+      for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+    }
+  };
+  scan(fn_body);
+
+  auto region_pushes_f64 = [&](RegionId root) {
+    bool found = false;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        if (found) return;
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::TapePushF64 ||
+            (op.kind == OpKind::Insert && (op.law & kInsertSaveOld))) {
+          found = true;
+          return;
+        }
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(root);
+    return found;
+  };
+  auto is_fused_for = [&](OpId oi) {
+    const Op op = m.op(oi);
+    if (op.kind != OpKind::For || (op.law & kForReverse)) return false;
+    bool has_adj = false;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId sub : m.region(r).ops) {
+        if (has_adj) return;
+        const Op sop = m.op(sub);
+        if (sop.kind == OpKind::AdjZero || sop.kind == OpKind::AdjRead ||
+            sop.kind == OpKind::AdjAccum ||
+            (sop.kind == OpKind::CallKernel &&
+             is_backward_kernel_call(sop.sub))) {
+          has_adj = true;
+          return;
+        }
+        for (int k = 0; k < sop.n_regions; ++k) walk(sop.region_id(k));
+      }
+    };
+    walk(op.region_id(0));
+    return has_adj;
+  };
+
+  auto remat_alu_op = [&](const Op& op,
+                          const std::unordered_map<uint32_t, ValueId>& outer) {
+    if (op.n_out != 1 || op.n_regions != 0 || (op.flags & kEffect))
+      return false;
+    const ValueId y = m.out(op, 0);
+    if (y.v < aliased.size() && aliased[y.v]) return false;
+    switch (op.kind) {
+      case OpKind::Const:
+        return true;
+      case OpKind::Unary:
+        switch ((UnaryOp)op.sub) {
+          case UnaryOp::Neg:
+          case UnaryOp::Fabs:
+          case UnaryOp::Square:
+          case UnaryOp::Not:
+            return !(op.flags & kMayThrow);
+          default:
+            return false;
+        }
+      case OpKind::Binary:
+        switch ((BinaryOp)op.sub) {
+          case BinaryOp::Add:
+          case BinaryOp::Sub:
+          case BinaryOp::Mul:
+          case BinaryOp::IAdd:
+          case BinaryOp::ISub:
+          case BinaryOp::IMul:
+          case BinaryOp::Fmax:
+          case BinaryOp::Fmin:
+            return !(op.flags & kMayThrow);
+          default:
+            return false;
+        }
+      case OpKind::Ternary:
+        return op.sub == (uint16_t)TernaryOp::Fma && !(op.flags & kMayThrow);
+      case OpKind::Cmp:
+      case OpKind::Select:
+      case OpKind::Broadcast:
+      case OpKind::Reshape:
+      case OpKind::Concat:
+        return !(op.flags & kMayThrow);
+      case OpKind::Cast:
+        return (op.sub == (uint16_t)CastOp::ToF64 ||
+                op.sub == (uint16_t)CastOp::ToI1) &&
+               !(op.flags & kMayThrow);
+      case OpKind::Extract:
+      case OpKind::Gather: {
+        if (op.n_in < 2) return false;
+        const ValueId base = m.in(op, 0);
+        if (base.v < aliased.size() && aliased[base.v]) return false;
+        if (!outer.count(base.v) || base.v >= def_op.size() ||
+            !def_op[base.v].valid())
+          return false;
+        const OpKind bk = m.op(def_op[base.v]).kind;
+        return bk == OpKind::Const || bk == OpKind::Arg;
+      }
+      case OpKind::Arg:
+      case OpKind::Copy:
+      case OpKind::Insert:
+      case OpKind::ScatterAdd:
+      case OpKind::Reduce:
+      case OpKind::DotRun:
+      case OpKind::CallKernel:
+      case OpKind::Rng:
+      case OpKind::TargetAdd:
+      case OpKind::Reject:
+      case OpKind::FatalError:
+      case OpKind::Print:
+      case OpKind::For:
+      case OpKind::While:
+      case OpKind::If:
+      case OpKind::Yield:
+      case OpKind::TapePushF64:
+      case OpKind::TapePopF64:
+      case OpKind::TapeReadF64:
+      case OpKind::TapePushTrip:
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadTrip:
+      case OpKind::TapePushBit:
+      case OpKind::TapePopBit:
+      case OpKind::TapeReadBit:
+      case OpKind::AdjZero:
+      case OpKind::AdjRead:
+      case OpKind::AdjAccum:
+      case OpKind::CheckIndex:
+      case OpKind::Count_:
+        return false;
+    }
+    return false;
+  };
+
+  auto remap_region = [&](RegionId root, const Remap& rm) {
+    if (rm.empty()) return;
+    walk_region(m, root, [&](OpId oi, RegionId) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) {
+        if (is_cell_operand(op, k)) continue;
+        ValueId& v = m.operands[op.first_in + (uint32_t)k];
+        v = rm.get(v);
+      }
+    });
+  };
+
+  int total_dropped = 0;
+
+  using VMap = std::unordered_map<uint32_t, ValueId>;
+
+  auto optimize_pair = [&](RegionId fwd_body, RegionId rev_body,
+                           const VMap& outer_map) -> VMap {
+    VMap child_map = outer_map;
+    const auto& fops = m.region(fwd_body).ops;
+    const auto& rops = m.region(rev_body).ops;
+    if (fops.size() < 2 || rops.size() < 2) return child_map;
+    if (m.op(fops.back()).kind != OpKind::Yield) return child_map;
+    const OpId push_id = fops[fops.size() - 2];
+    const OpId pop_id = rops[0];
+    const Op push_op = m.op(push_id);
+    const Op pop_op = m.op(pop_id);
+    if (push_op.kind != OpKind::TapePushF64 ||
+        pop_op.kind != OpKind::TapePopF64)
+      return child_map;
+    // Reject any direct extra TapePushF64 in fwd_body.
+    for (size_t i = 0; i + 2 < fops.size(); ++i)
+      if (m.op(fops[i]).kind == OpKind::TapePushF64) return child_map;
+    // Reject a save_old_ rebuild pop (1 output fed into immediately following
+    // Insert as its value operand).
+    if (pop_op.n_out == 1 && rops.size() >= 2) {
+      const Op next = m.op(rops[1]);
+      if (next.kind == OpKind::Insert && next.n_in >= 3 &&
+          m.in(next, next.n_in - 1) == m.out(pop_op, 0))
+        return child_map;
+    }
+    if (push_op.n_in == 0 || push_op.n_in != pop_op.n_out) return child_map;
+    const int n = push_op.n_in;
+    vector<ValueId> fvals(n), pvals(n);
+    for (int j = 0; j < n; ++j) {
+      fvals[j] = m.in(push_op, j);
+      pvals[j] = m.out(pop_op, j);
+      const Type& ft = m.type(fvals[j]);
+      const Type& pt = m.type(pvals[j]);
+      if (ft.elem != pt.elem || ft.size() != pt.size()) return child_map;
+    }
+
+    // Step 4b: dead-tape pruning (0-use TapePopF64 outputs after CSE/DCE).
+    vector<uint8_t> drop(n, 0);
+    for (int j = 0; j < n; ++j) {
+      if (pvals[j].v < uses.size() && uses[pvals[j].v] == 0) drop[j] = 1;
+    }
+
+    // Build availability map for reverse body: outer values + kept slots.
+    VMap avail = outer_map;
+    for (int j = 0; j < n; ++j) {
+      if (!drop[j]) avail[fvals[j].v] = pvals[j];
+    }
+
+    // Step 4c: cost-based ALU rematerialization in topological def order.
+    vector<int> order;
+    for (int j = 0; j < n; ++j)
+      if (!drop[j]) order.push_back(j);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+      const uint32_t pa = fvals[a].v < def_pos.size() ? def_pos[fvals[a].v] : 0;
+      const uint32_t pb = fvals[b].v < def_pos.size() ? def_pos[fvals[b].v] : 0;
+      return pa < pb || (pa == pb && a < b);
+    });
+
+    Remap rm;
+    vector<OpId> cloned_ops;
+    constexpr size_t kMaxRematClosure = 4;
+
+    for (int j : order) {
+      const ValueId fv = fvals[j];
+      const ValueId pv = pvals[j];
+      // Case 1: fv is already available in outer scope (e.g. hoisted by LICM)
+      // or duplicated by an earlier slot!
+      if (!(fv.v < aliased.size() && aliased[fv.v]) && outer_map.count(fv.v)) {
+        rm.set(pv, outer_map.at(fv.v));
+        drop[j] = 1;
+        avail[fv.v] = outer_map.at(fv.v);
+        continue;
+      }
+      auto prev_it = avail.find(fv.v);
+      if (prev_it != avail.end() && prev_it->second != pv) {
+        rm.set(pv, prev_it->second);
+        drop[j] = 1;
+        continue;
+      }
+
+      // Temporarily remove fv -> pv so collect() must build fv from other
+      // already-available operands without self-reference.
+      avail.erase(fv.v);
+
+      const int64_t saved_words = m.type(fv).size();
+      vector<OpId> closure;
+      std::unordered_set<uint32_t> visited;
+      std::function<bool(ValueId)> collect = [&](ValueId v) -> bool {
+        if (avail.count(v.v) || visited.count(v.v)) return true;
+        if (v.v >= def_op.size() || !def_op[v.v].valid() ||
+            def_region[v.v] != fwd_body || is_arg[v.v])
+          return false;
+        if (closure.size() >= kMaxRematClosure) return false;
+        const OpId doi = def_op[v.v];
+        const Op dop = m.op(doi);
+        if (!remat_alu_op(dop, outer_map)) return false;
+        if (m.type(v).size() > saved_words) return false;
+        for (int k = 0; k < dop.n_in; ++k) {
+          const ValueId inp = m.in(dop, k);
+          if (inp.v < aliased.size() && aliased[inp.v]) return false;
+          if (!collect(inp)) return false;
+        }
+        if (closure.size() >= kMaxRematClosure) return false;
+        visited.insert(v.v);
+        closure.push_back(doi);
+        return true;
+      };
+
+      if (saved_words > 0 && collect(fv) && !closure.empty()) {
+        for (OpId doi : closure) {
+          const Op dop = m.op(doi);
+          const ValueId orig_out = m.out(dop, 0);
+          if (avail.count(orig_out.v)) continue;
+          Type t = m.type(orig_out);
+          t.flags = 0;
+          const ValueId ny{(uint32_t)m.types.size()};
+          m.types.push_back(t);
+          Op clone = dop;
+          clone.first_in = (uint32_t)m.operands.size();
+          for (int k = 0; k < dop.n_in; ++k)
+            m.operands.push_back(avail.at(m.in(dop, k).v));
+          clone.first_out = (uint32_t)m.operands.size();
+          m.operands.push_back(ny);
+          const OpId new_id = m.add_op(clone);
+          cloned_ops.push_back(new_id);
+          avail[orig_out.v] = ny;
+        }
+        const ValueId remat_v = avail.at(fv.v);
+        rm.set(pv, remat_v);
+        drop[j] = 1;
+      } else {
+        avail[fv.v] = pv;
+      }
+    }
+
+    int dropped_here = 0;
+    vector<ValueId> kept_in, kept_out;
+    for (int j = 0; j < n; ++j) {
+      if (drop[j]) {
+        ++dropped_here;
+      } else {
+        kept_in.push_back(fvals[j]);
+        kept_out.push_back(pvals[j]);
+      }
+    }
+    if (dropped_here > 0) {
+      total_dropped += dropped_here;
+      if (kept_in.empty()) {
+        auto& fvec = m.region(fwd_body).ops;
+        fvec.erase(fvec.begin() + (ptrdiff_t)(fvec.size() - 2));
+        auto& rvec = m.region(rev_body).ops;
+        rvec.erase(rvec.begin());
+        if (!cloned_ops.empty())
+          rvec.insert(rvec.begin(), cloned_ops.begin(), cloned_ops.end());
+      } else {
+        Op new_push = m.op(push_id);
+        new_push.first_in = (uint32_t)m.operands.size();
+        new_push.n_in = (uint16_t)kept_in.size();
+        m.operands.insert(m.operands.end(), kept_in.begin(), kept_in.end());
+        m.replace_op(push_id, new_push);
+
+        Op new_pop = m.op(pop_id);
+        new_pop.first_out = (uint32_t)m.operands.size();
+        new_pop.n_out = (uint16_t)kept_out.size();
+        m.operands.insert(m.operands.end(), kept_out.begin(), kept_out.end());
+        m.replace_op(pop_id, new_pop);
+
+        if (!cloned_ops.empty()) {
+          auto& rvec = m.region(rev_body).ops;
+          rvec.insert(rvec.begin() + 1, cloned_ops.begin(), cloned_ops.end());
+        }
+      }
+      remap_region(rev_body, rm);
+    }
+
+    // Export all values that now live in rev_body's scope to nested pairs.
+    for (const auto& kv : avail) child_map[kv.first] = kv.second;
+    return child_map;
+  };
+
+  std::function<void(RegionId, RegionId, const VMap&)> pair_regions =
+      [&](RegionId fwd_r, RegionId rev_r, const VMap& outer_map) {
+        const vector<OpId> fops = m.region(fwd_r).ops;
+        const vector<OpId> rops = m.region(rev_r).ops;
+        const bool same = (fwd_r == rev_r);
+
+        // If fwd_r has a While loop, skip pairing loops at this level (While
+        // emits a reverse For(kForReverse) that could shift pairing indices).
+        bool has_while = false;
+        for (OpId oi : fops)
+          if (m.op(oi).kind == OpKind::While) has_while = true;
+
+        VMap prefix = outer_map;
+        if (same) {
+          for (ValueId a : m.region(fwd_r).args)
+            if (!(a.v < aliased.size() && aliased[a.v])) prefix[a.v] = a;
+        }
+
+        // First recurse into any fused For loops in fwd_r (when same).
+        if (same) {
+          VMap cur = prefix;
+          for (OpId oi : fops) {
+            const Op op = m.op(oi);
+            if (is_fused_for(oi)) {
+              const RegionId fb = op.region_id(0);
+              pair_regions(fb, fb, cur);
+            }
+            for (int k = 0; k < op.n_out; ++k) {
+              const ValueId y = m.out(op, k);
+              if (!(y.v < aliased.size() && aliased[y.v])) cur[y.v] = y;
+            }
+          }
+        }
+
+        if (has_while) return;
+
+        auto region_pops_f64 = [&](RegionId root) {
+          bool found = false;
+          std::function<void(RegionId)> walk = [&](RegionId r) {
+            for (OpId oi : m.region(r).ops) {
+              if (found) return;
+              const Op op = m.op(oi);
+              if (op.kind == OpKind::TapePopF64) {
+                found = true;
+                return;
+              }
+              for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+            }
+          };
+          walk(root);
+          return found;
+        };
+
+        vector<std::pair<OpId, VMap>> fwd_loops;
+        VMap cur = prefix;
+        for (OpId oi : fops) {
+          const Op op = m.op(oi);
+          if (op.kind == OpKind::For && !(op.law & kForReverse) &&
+              !is_fused_for(oi) && region_pushes_f64(op.region_id(0))) {
+            fwd_loops.push_back({oi, cur});
+          }
+          if (same) {
+            for (int k = 0; k < op.n_out; ++k) {
+              const ValueId y = m.out(op, k);
+              if (!(y.v < aliased.size() && aliased[y.v])) cur[y.v] = y;
+            }
+          }
+        }
+        vector<OpId> rev_loops;
+        for (OpId oi : rops) {
+          const Op op = m.op(oi);
+          if (op.kind == OpKind::For && (op.law & kForReverse) &&
+              region_pops_f64(op.region_id(0))) {
+            rev_loops.push_back(oi);
+          }
+        }
+        if (fwd_loops.size() == rev_loops.size()) {
+          for (size_t i = 0; i < fwd_loops.size(); ++i) {
+            const OpId foi = fwd_loops[i].first;
+            const OpId roi = rev_loops[rev_loops.size() - 1 - i];
+            const RegionId fb = m.op(foi).region_id(0);
+            const RegionId rb = m.op(roi).region_id(0);
+            const VMap child_map = optimize_pair(fb, rb, fwd_loops[i].second);
+            pair_regions(fb, rb, child_map);
+          }
+        }
+
+        // Pair If branches inside paired non-fused loops (fwd_r != rev_r):
+        // forward Ifs with tape pushes in either branch match reverse Ifs with
+        // tape pops in exact reverse order.
+        if (!same) {
+          vector<OpId> fwd_ifs, rev_ifs;
+          for (OpId oi : fops) {
+            const Op op = m.op(oi);
+            if (op.kind == OpKind::If && (region_pushes_f64(op.region_id(0)) ||
+                                          region_pushes_f64(op.region_id(1))))
+              fwd_ifs.push_back(oi);
+          }
+          for (OpId oi : rops) {
+            const Op op = m.op(oi);
+            if (op.kind == OpKind::If && (region_pops_f64(op.region_id(0)) ||
+                                          region_pops_f64(op.region_id(1))))
+              rev_ifs.push_back(oi);
+          }
+          if (fwd_ifs.size() == rev_ifs.size()) {
+            for (size_t i = 0; i < fwd_ifs.size(); ++i) {
+              const Op fop = m.op(fwd_ifs[i]);
+              const Op rop = m.op(rev_ifs[rev_ifs.size() - 1 - i]);
+              for (int br = 0; br < 2; ++br) {
+                const RegionId fb = fop.region_id(br);
+                const RegionId rb = rop.region_id(br);
+                const VMap br_map = optimize_pair(fb, rb, outer_map);
+                pair_regions(fb, rb, br_map);
+              }
+            }
+          }
+        }
+      };
+
+  VMap init_map;
+  for (ValueId p : m.functions[fn_idx].params) init_map[p.v] = p;
+  pair_regions(fn_body, fn_body, init_map);
+
+  if (total_dropped > 0) {
+    Function& fn = m.functions[fn_idx];
+    if (fn.val_to_adj_cell.size() < m.types.size())
+      fn.val_to_adj_cell.resize(m.types.size(), kNone);
+    if (!m.storage_of.empty()) {
+      for (size_t v = m.storage_of.size(); v < m.types.size(); ++v)
+        m.storage_of.push_back((uint32_t)v);
+    }
+    dead_code(m, fn_idx);
+    assert_function_valid(m, FuncId{fn_idx}, IrStage::PostAD, "remat_tape");
+  }
+  return total_dropped;
+}
+
 void run_post_ad_passes(Module& m, uint32_t fn_idx, FpMode mode) {
   if (fn_idx >= m.functions.size() ||
       m.functions[fn_idx].role != FunctionRole::FwdBwd)
@@ -5813,6 +6316,7 @@ void run_post_ad_passes(Module& m, uint32_t fn_idx, FpMode mode) {
     cse.run();
   }
   dead_code(m, fn_idx);
+  pass_remat_tape(m, fn_idx);
   assert_function_valid(m, FuncId{fn_idx}, IrStage::PostAD, "post_ad_passes");
 }
 
