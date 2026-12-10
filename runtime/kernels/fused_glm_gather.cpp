@@ -57,9 +57,27 @@
 #include <type_traits>
 #include <vector>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#if defined(__FMA__)
+#include <immintrin.h>
+#endif
+#endif
+
 namespace stanli {
 
 namespace {
+
+#if defined(__SSE2__)
+[[gnu::always_inline]] inline __m128d sse2_madd(__m128d a, __m128d b,
+                                                __m128d c) {
+#ifdef __FMA__
+  return _mm_fmadd_pd(a, b, c);
+#else
+  return _mm_add_pd(_mm_mul_pd(a, b), c);
+#endif
+}
+#endif
 
 // Rows per block: the block arrays below take 10 KiB.
 constexpr int64_t kBlock = 256;
@@ -194,10 +212,73 @@ Site site_of(const KernelCtx& ctx) {
 }
 
 // eta for rows [b, b + m) into eta: columns in order, x0 * b0 first and the
-// others by fused multiply-adds, four columns per pass over the block.
+// others by fused multiply-adds.
 [[gnu::always_inline]] inline void block_eta(const Site& s, int64_t b,
                                              int64_t m, double* eta) {
   const int64_t N = s.N, K = s.K;
+#if defined(__SSE2__)
+  // Tile columns in panels of 32 so 8-row strips (4 independent __m128d
+  // accumulators = 64 B per column) saturate SSE2 FP pipelines and avoid
+  // reloading/storing eta every 4 columns while keeping active column streams
+  // inside L1d and L1 dTLB even for wide K (e.g. K = 1536).
+  constexpr int64_t kColPanel = 32;
+  for (int64_t k0 = 0; k0 < K; k0 += kColPanel) {
+    const int64_t k1 = std::min(K, k0 + kColPanel);
+    int64_t i = 0;
+    for (; i + 8 <= m; i += 8) {
+      __m128d e0, e1, e2, e3;
+      int64_t k = k0;
+      if (k0 == 0) {
+        const double* x0 = s.X + b + i;
+        const __m128d b0 = _mm_set1_pd(s.beta[0]);
+        e0 = _mm_mul_pd(_mm_loadu_pd(x0), b0);
+        e1 = _mm_mul_pd(_mm_loadu_pd(x0 + 2), b0);
+        e2 = _mm_mul_pd(_mm_loadu_pd(x0 + 4), b0);
+        e3 = _mm_mul_pd(_mm_loadu_pd(x0 + 6), b0);
+        k = 1;
+      } else {
+        e0 = _mm_loadu_pd(eta + i);
+        e1 = _mm_loadu_pd(eta + i + 2);
+        e2 = _mm_loadu_pd(eta + i + 4);
+        e3 = _mm_loadu_pd(eta + i + 6);
+      }
+      for (; k < k1; ++k) {
+        const double* xk = s.X + k * N + b + i;
+        const __m128d bk = _mm_set1_pd(s.beta[k]);
+        e0 = sse2_madd(_mm_loadu_pd(xk), bk, e0);
+        e1 = sse2_madd(_mm_loadu_pd(xk + 2), bk, e1);
+        e2 = sse2_madd(_mm_loadu_pd(xk + 4), bk, e2);
+        e3 = sse2_madd(_mm_loadu_pd(xk + 6), bk, e3);
+      }
+      _mm_storeu_pd(eta + i, e0);
+      _mm_storeu_pd(eta + i + 2, e1);
+      _mm_storeu_pd(eta + i + 4, e2);
+      _mm_storeu_pd(eta + i + 6, e3);
+    }
+    for (; i + 2 <= m; i += 2) {
+      __m128d e0;
+      int64_t k = k0;
+      if (k0 == 0) {
+        e0 = _mm_mul_pd(_mm_loadu_pd(s.X + b + i), _mm_set1_pd(s.beta[0]));
+        k = 1;
+      } else {
+        e0 = _mm_loadu_pd(eta + i);
+      }
+      for (; k < k1; ++k) {
+        const double* xk = s.X + k * N + b + i;
+        e0 = sse2_madd(_mm_loadu_pd(xk), _mm_set1_pd(s.beta[k]), e0);
+      }
+      _mm_storeu_pd(eta + i, e0);
+    }
+    if (i < m) {
+      int64_t k = k0;
+      double e = (k0 == 0) ? (s.X[b + i] * s.beta[0]) : eta[i];
+      if (k0 == 0) k = 1;
+      for (; k < k1; ++k) e = fglm::madd(s.X[k * N + b + i], s.beta[k], e);
+      eta[i] = e;
+    }
+  }
+#else
   int64_t k = 0;
   {
     const double* x0 = s.X + b;
@@ -231,6 +312,7 @@ Site site_of(const KernelCtx& ctx) {
     const double bk = s.beta[k];
     for (int64_t i = 0; i < m; ++i) eta[i] = fglm::madd(xk[i], bk, eta[i]);
   }
+#endif
   // Eigen's GEMV takes the rows in pairs; an odd last row is its scalar
   // tail, which adds the rounded products without fused multiply-adds.
   if ((N & 1) && b + m == N) {
@@ -346,6 +428,14 @@ struct Redux4 {
     }
     vst1q_f64(a, a01);
     vst1q_f64(a + 2, a23);
+#elif defined(__SSE2__)
+    __m128d a01 = _mm_loadu_pd(a), a23 = _mm_loadu_pd(a + 2);
+    for (; i < m; i += 4) {
+      a01 = _mm_add_pd(a01, _mm_loadu_pd(v + i));
+      a23 = _mm_add_pd(a23, _mm_loadu_pd(v + i + 2));
+    }
+    _mm_storeu_pd(a, a01);
+    _mm_storeu_pd(a + 2, a23);
 #else
     for (; i < m; i += 4)
       for (int l = 0; l < 4; ++l) a[l] += v[i + l];
@@ -405,6 +495,15 @@ template <int Cols>
       v[c] = vfmaq_f64(v[c], vld1q_f64(x[c] + i), dv);
   }
   for (int c = 0; c < Cols; ++c) vst1q_f64(acc[c].a, v[c]);
+#elif defined(__SSE2__)
+  __m128d v[Cols];
+  for (int c = 0; c < Cols; ++c) v[c] = _mm_loadu_pd(acc[c].a);
+  for (; i + 2 <= m; i += 2) {
+    const __m128d dv = _mm_loadu_pd(d + i);
+    for (int c = 0; c < Cols; ++c)
+      v[c] = sse2_madd(_mm_loadu_pd(x[c] + i), dv, v[c]);
+  }
+  for (int c = 0; c < Cols; ++c) _mm_storeu_pd(acc[c].a, v[c]);
 #else
   double v[Cols][2];
   for (int c = 0; c < Cols; ++c) {
@@ -456,6 +555,33 @@ template <int Cols>
   vst1q_f64(ds.a, da01);
   vst1q_f64(ds.a + 2, da23);
   for (int c = 0; c < Cols; ++c) vst1q_f64(cols[c].a, v[c]);
+#elif defined(__SSE2__)
+  __m128d la01 = _mm_loadu_pd(lps.a), la23 = _mm_loadu_pd(lps.a + 2);
+  __m128d da01 = _mm_loadu_pd(ds.a), da23 = _mm_loadu_pd(ds.a + 2);
+  __m128d v[Cols > 0 ? Cols : 1];
+  for (int c = 0; c < Cols; ++c) v[c] = _mm_loadu_pd(cols[c].a);
+  int64_t i = 0;
+  for (; i + 4 <= m; i += 4) {
+    const __m128d d0 = _mm_loadu_pd(d + i), d1 = _mm_loadu_pd(d + i + 2);
+    la01 = _mm_add_pd(la01, _mm_loadu_pd(lp + i));
+    la23 = _mm_add_pd(la23, _mm_loadu_pd(lp + i + 2));
+    da01 = _mm_add_pd(da01, d0);
+    da23 = _mm_add_pd(da23, d1);
+    for (int c = 0; c < Cols; ++c) {
+      v[c] = sse2_madd(_mm_loadu_pd(x[c] + i), d0, v[c]);
+      v[c] = sse2_madd(_mm_loadu_pd(x[c] + i + 2), d1, v[c]);
+    }
+  }
+  if (i + 2 <= m) {
+    const __m128d d0 = _mm_loadu_pd(d + i);
+    for (int c = 0; c < Cols; ++c)
+      v[c] = sse2_madd(_mm_loadu_pd(x[c] + i), d0, v[c]);
+  }
+  _mm_storeu_pd(lps.a, la01);
+  _mm_storeu_pd(lps.a + 2, la23);
+  _mm_storeu_pd(ds.a, da01);
+  _mm_storeu_pd(ds.a + 2, da23);
+  for (int c = 0; c < Cols; ++c) _mm_storeu_pd(cols[c].a, v[c]);
 #else
   const int64_t mq = m / 4 * 4;
   lps.add(lp, 0, mq);
@@ -528,10 +654,25 @@ struct Inner8 {
                                          int64_t b, int64_t m, int64_t N) {
     if (N < 8) return;
     const int64_t end = std::min(m, N / 8 * 8 - b);
+#if defined(__SSE2__)
+    __m128d p0 = _mm_loadu_pd(p[0]), p1 = _mm_loadu_pd(p[1]),
+            p2 = _mm_loadu_pd(p[2]), p3 = _mm_loadu_pd(p[3]);
+    for (int64_t i = 0; i + 8 <= end; i += 8) {
+      p0 = sse2_madd(_mm_loadu_pd(x + i), _mm_loadu_pd(d + i), p0);
+      p1 = sse2_madd(_mm_loadu_pd(x + i + 2), _mm_loadu_pd(d + i + 2), p1);
+      p2 = sse2_madd(_mm_loadu_pd(x + i + 4), _mm_loadu_pd(d + i + 4), p2);
+      p3 = sse2_madd(_mm_loadu_pd(x + i + 6), _mm_loadu_pd(d + i + 6), p3);
+    }
+    _mm_storeu_pd(p[0], p0);
+    _mm_storeu_pd(p[1], p1);
+    _mm_storeu_pd(p[2], p2);
+    _mm_storeu_pd(p[3], p3);
+#else
     for (int64_t i = 0; i + 8 <= end; i += 8)
       for (int q = 0; q < 4; ++q)
         for (int l = 0; l < 2; ++l)
           p[q][l] = fglm::madd(x[i + 2 * q + l], d[i + 2 * q + l], p[q][l]);
+#endif
   }
 
   // x and d are the whole column and d.
