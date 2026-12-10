@@ -6994,6 +6994,18 @@ Val Lowerer::call(const mir::Expr& e) {
     if (!funs_) refuse("user function " + e.name + " without bodies");
     auto it = funs_->find(mir::function_key(e));
     if (it == funs_->end()) refuse("unknown function " + e.name);
+    // A function that returns a value and has no body was declared without
+    // a definition (stanc's --allow-undefined, as the standard library's
+    // sources use it): the runtime's function of that name and signature.
+    if (it->second->body.empty() && !it->second->results.empty()) {
+      mir::Expr lib = e;
+      lib.fn_lib = mir::Expr::Lib::StanLib;
+      const FunctionSpec* spec = function_spec(lib);
+      if (spec == nullptr || spec->builtin() == nullptr)
+        refuse("function " + e.name +
+               " is declared without a body and the runtime has none");
+      return expr(lib);
+    }
     if (opts.extern_real && e.data_only &&
         mir::is_unsized(e, mir::UnsizedLeaf::Real)) {
       mir::Expr literal = e;

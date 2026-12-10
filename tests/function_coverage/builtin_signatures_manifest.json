@@ -2829,6 +2829,7 @@
     "Transpose__",
     "binomial_coefficient_log",
     "fabs",
+    "log_erfc",
     "multiply_log"
   ],
   "models": [
@@ -3372,7 +3373,7 @@
       "source_sha256": "61f255e107c36f9c6c6016eb295cc5112a38765aa6b97de9e5b2977b20462954"
     }
   ],
-  "registry_name_count": 282,
+  "registry_name_count": 283,
   "signature_dump_sha256": "e9d528c1e275a200679eee49cf7bd132c0b9be1574b50da891b2bf8d6cd49234",
   "stanc_build_id": "stanc3 v2.40.0-192-g6909f36",
   "tested_case_count": 12754,

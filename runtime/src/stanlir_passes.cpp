@@ -1375,10 +1375,17 @@ class Licm {
           for (int j = 0; j < x.n_out; ++j) inside.insert(m_.out(x, j).v);
         }
       });
-    bool runs_once = false;
+    bool runs_once = false, folds = true;
     if (loop.kind == OpKind::For) {
       int64_t lo, hi;
       runs_once = for_bounds(m_, I_, loop, &lo, &hi) && lo <= hi;
+      // An active value leaves only a loop whose trips' adjoints the
+      // reverse AD folds compensated (at least kFoldMinTerms trips; a While
+      // has an unknown count, which folds). Below that, the hoisted value's
+      // adjoint would be a plain sum of the trips' adjoints, measured
+      // beyond the default tier from about 100 trips (test_stanlir_passes,
+      // licm_active_trips_*), where the loop's per-trip products are not.
+      folds = runs_once && hi - lo + 1 >= kFoldMinTerms;
     }
     vector<uint32_t> up;
     for (int k = 0; k < loop.n_regions; ++k) {
@@ -1386,11 +1393,13 @@ class Licm {
       // A While's before region runs at least once; its after region and
       // a For body with unknown or empty bounds may not run.
       const bool first_runs = loop.kind == OpKind::While ? k == 0 : runs_once;
+      const bool active_out = loop.kind == OpKind::While ? k == 0 : folds;
       bool barrier = !first_runs;
       vector<uint32_t> keep;
       for (uint32_t oi : m_.regions[r].ops) {
         const Op& op = m_.ops[oi];
-        if (op.kind != OpKind::Yield && can_hoist(op, inside, barrier)) {
+        if (op.kind != OpKind::Yield &&
+            can_hoist(op, inside, barrier, active_out)) {
           up.push_back(oi);
           for (int j = 0; j < op.n_out; ++j) inside.erase(m_.out(op, j).v);
           ++hoisted_;
@@ -1436,8 +1445,27 @@ class Licm {
     }
   }
 
+  // An active value (one that depends on a parameter) may leave the loop.
+  // Its value keeps its bits: the op reads the same operands. Its adjoint
+  // changes grouping: the reverse loop adds each trip's adjoint to the
+  // hoisted value's cell, and the op's pullback then multiplies that sum by
+  // its partial once, where the loop multiplied each trip's adjoint by the
+  // partial and added the products to the operand's adjoint. In real
+  // arithmetic the two are equal; in floating point the hoisted form rounds
+  // n products fewer, and the sum over the trips is compensated (the fold
+  // association, stanlir_ad.cpp: `runs` holds only for a loop of at least
+  // kFoldMinTerms trips), so it is as close to the true value or closer
+  // (the default tier, TESTING.md). It leaves only a region that runs at
+  // least once: out of a loop that runs zero times, its pullback would
+  // multiply a zero adjoint by its partial, which is NaN when the partial
+  // is infinite (log at 0), where the loop leaves the gradient alone. Fast
+  // keeps its regrouping rules.
+  bool active_may_leave(ValueId v, bool runs) const {
+    return !I_.act(v) || mode_ == FpMode::Fast || runs;
+  }
+
   bool can_hoist(const Op& op, const std::unordered_set<uint32_t>& inside,
-                 bool barrier) const {
+                 bool barrier, bool runs) const {
     bool throws = (op.flags & kMayThrow) != 0;
     if (op.kind == OpKind::CheckIndex) {
       throws = true;
@@ -1448,8 +1476,20 @@ class Licm {
       return false;
     }
     if (throws && barrier) return false;
+    // A static read of an active container (an Extract at constant
+    // indices) is a load: moving it saves nothing, and the vectorizer reads
+    // such Extracts in the loop as elements at known indices, for a lane
+    // Gather or an interleaved chain. As in Cse (PR #755), it stays next
+    // to its reader outside Fast.
+    if (mode_ != FpMode::Fast && op.kind == OpKind::Extract && op.n_out == 1 &&
+        I_.act(m_.out(op, 0))) {
+      bool static_read = true;
+      for (int k = 1; static_read && k < op.n_in; ++k)
+        static_read = const_data(m_, I_, m_.in(op, k)) != nullptr;
+      if (static_read) return false;
+    }
     for (int j = 0; j < op.n_out; ++j)
-      if (!may_regroup(I_, mode_, m_.out(op, j))) return false;
+      if (!active_may_leave(m_.out(op, j), runs)) return false;
     for (ValueId v : all_reads(m_, op))
       if (inside.count(v.v)) return false;
     return true;

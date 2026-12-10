@@ -1596,7 +1596,7 @@ using ValueMap = std::unordered_map<uint32_t, ValueId>;
 // and 210 at 1000; a compensated one stays within 4. The line sits where
 // the LDA loop (400 terms per element, 4110 ULP sequential) and the pilots
 // (1000) fold, and where the cost of folding a sum stays under 1%.
-constexpr int64_t kFoldMinTerms = 256;
+// kFoldMinTerms (stanlir.hpp) is 256.
 
 // A For loop's trip count, or a bound on it, from what preparation knows:
 // constant and data bounds, and a bound that reads an element of a
@@ -1950,6 +1950,13 @@ bool ReverseAd::fold(ValueId v) {
   // kFoldMinTerms per element.
   const int64_t size = std::max<int64_t>(1, m_.type(v).size());
   if (terms >= 0 && terms < kFoldMinTerms * size) return false;
+  // The compensation cell is zeroed and flushed, every element, once per
+  // trip of the loops that v is defined in. Known terms pay for that (at
+  // least kFoldMinTerms per element); unknown ones need not, so a cell of
+  // several elements folds compensated only when v is outside every loop.
+  if (terms < 0 && size > 1 &&
+      inside(info_.def_region[v.v], loops_.front().body))
+    return false;
   comp_value(v);
   const auto note = [](std::vector<uint32_t>& cells, uint32_t c) {
     if (std::find(cells.begin(), cells.end(), c) == cells.end())

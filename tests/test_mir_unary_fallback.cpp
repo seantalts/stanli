@@ -321,7 +321,7 @@ void test_manifest_and_rows() {
       "OP_LAMBERT_W0:lambert_w0;OP_LAMBERT_WM1:lambert_wm1;"
       "OP_STD_NORMAL_LOG_QF:std_normal_log_qf;OP_TGAMMA:tgamma;"
       "OP_ABS:abs;OP_FLOOR:floor;OP_CEIL:ceil;OP_ROUND:round;OP_TRUNC:trunc;"
-      "OP_STEP:step;";
+      "OP_STEP:step;OP_LOG_ERFC:log_erfc;";
   if (manifest != expected) {
     ++failures;
     std::printf("FAIL shared unary manifest\n");
@@ -333,7 +333,7 @@ void test_manifest_and_rows() {
   if (stanli::topology != stanli::UnaryTopology::Disconnected)           \
     check_row(#fn, stanli::code, probe(#fn), 0.7,                        \
               [](const stan::math::var& x) { return stan::math::fn(x); });
-  STANLI_SCALAR_UNARY_LIST(CHECK_ROW)
+  STANLI_STAN_SCALAR_UNARY_LIST(CHECK_ROW)
 #undef CHECK_ROW
 }
 

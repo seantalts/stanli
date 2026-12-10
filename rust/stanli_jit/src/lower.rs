@@ -46,8 +46,8 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::{
-    types, AbiParam, Block, Function, InstBuilder, MemFlagsData, SigRef, Signature, StackSlotData,
-    StackSlotKind, Type, UserFuncName, Value,
+    types, AbiParam, Block, Function, InstBuilder, InstructionData, MemFlagsData, Opcode, SigRef,
+    Signature, StackSlotData, StackSlotKind, Type, UserFuncName, Value, ValueDef,
 };
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -320,7 +320,13 @@ fn unsupported<T>(oi: u32, o: &Op, msg: impl std::fmt::Display) -> Result<T, Fai
 pub struct Compiled {
     pub code: Vec<u8>,
     pub entry_offset: [u64; ENTRY_COUNT],
+    /// Each placed function: offset, length and a name for profilers
+    /// (`perf_map`).
+    pub symbols: Vec<(u64, u64, String)>,
 }
+
+/// The role of an entry slot, in symbol names.
+const ENTRY_NAMES: [&str; ENTRY_COUNT] = ["fwd", "bwd", "write_array", "jvp", "jacobian"];
 
 /// UnaryOp::Log1p's aux for Stan Math's log1p (stanlir.hpp kLog1pChecked).
 const LOG1P_CHECKED: u32 = 1;
@@ -490,16 +496,18 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
         }
         let bytes =
             compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts, &plans).map_err(ctx)?;
-        entry_offset[k] = code.place(bytes)?;
+        entry_offset[k] = code.place(bytes, ENTRY_NAMES[k].into())?;
     }
     if let Some(zero) = &m.jacobian {
         let bytes = jacobian_driver(m, &target, zero, entry_offset[0], entry_offset[1])
             .map_err(|(rc, msg)| (rc, format!("the Jacobian entry: {msg}")))?;
-        entry_offset[ENTRY_JACOBIAN] = code.place(bytes)?;
+        entry_offset[ENTRY_JACOBIAN] = code.place(bytes, ENTRY_NAMES[ENTRY_JACOBIAN].into())?;
     }
+    let symbols = code.symbols();
     Ok(Compiled {
         code: code.join(),
         entry_offset,
+        symbols,
     })
 }
 
@@ -717,14 +725,14 @@ fn jacobian_driver(
 /// keeps a growing buffer's spare capacity out of the compile's peak.
 #[derive(Default)]
 struct Pieces {
-    parts: Vec<(usize, Vec<u8>)>,
+    parts: Vec<(usize, Vec<u8>, String)>,
     len: usize,
 }
 
 impl Pieces {
     /// Places a function's code at the next entry alignment; returns its
     /// offset.
-    fn place(&mut self, bytes: Vec<u8>) -> Result<u64, Fail> {
+    fn place(&mut self, bytes: Vec<u8>, name: String) -> Result<u64, Fail> {
         let at = self.len.next_multiple_of(ENTRY_ALIGN);
         self.len = at + bytes.len();
         if self.len > MAX_CODE {
@@ -733,14 +741,20 @@ impl Pieces {
                 format!("generated code exceeds {MAX_CODE} bytes"),
             ));
         }
-        self.parts.push((at, bytes));
+        self.parts.push((at, bytes, name));
         Ok(at as u64)
+    }
+
+    fn symbols(&self) -> Vec<(u64, u64, String)> {
+        let at =
+            |&(at, ref b, ref n): &(usize, Vec<u8>, String)| (at as u64, b.len() as u64, n.clone());
+        self.parts.iter().map(at).collect()
     }
 
     /// The code, each piece at its offset and zeros between.
     fn join(self) -> Vec<u8> {
         let mut code = Vec::with_capacity(self.len);
-        for (at, bytes) in self.parts {
+        for (at, bytes, _) in self.parts {
             code.resize(at, 0);
             code.extend_from_slice(&bytes);
         }
@@ -861,7 +875,9 @@ impl Planner<'_> {
                 false,
             )?;
             let bytes = finish_fn(func, self.target)?;
-            let offset = self.code.place(bytes)?;
+            let role = (0..SLR1_ENTRY_COUNT).find(|&k| m.entries[k] == self.fi);
+            let role = role.map_or("fn", |k| ENTRY_NAMES[k]);
+            let offset = self.code.place(bytes, format!("{role}_r{r}_ops{a}_{b}"))?;
             self.chunks.entry(r).or_default().push(Chunk {
                 start: a,
                 end: b,
@@ -1053,6 +1069,7 @@ fn build(
             uses: None,
             lazy_plans: Default::default(),
             light_depth: 0,
+            held: Vec::new(),
             light_base: 0,
             chunks,
             facts,
@@ -1257,6 +1274,9 @@ struct SlotFacts {
     /// (`Sp::Pool`) or the data (`Sp::Data`) at the given offset, instead
     /// of from `vals` (see `sources`).
     sources: HashMap<u32, (Sp, i64)>,
+    /// Const values of any length that hold their pool elements wherever
+    /// they are read, by the same rules as `sources`: value -> pool offset.
+    consts: HashMap<u32, i64>,
     /// Per op, the index of its own KernelCtx among the frame's contexts
     /// after the per-site ones: CallKernel and Rng ops count from 0 in op
     /// order, as the runtime lays them out (`IrFrame::ctxs`).
@@ -1278,6 +1298,13 @@ struct SlotFacts {
 /// fills the same slots of its own `vals` once (stanlir_interp.cpp), for
 /// readers outside generated code.
 fn sources(m: &Module) -> HashMap<u32, (Sp, i64)> {
+    let mut out = fixed_values(m);
+    out.retain(|&v, _| m.ty(v).len >= 2);
+    out
+}
+
+/// The Const and Arg outputs that `sources` describes, of any length.
+fn fixed_values(m: &Module) -> HashMap<u32, (Sp, i64)> {
     let nv = m.types.len();
     let mut writers = vec![0u32; nv];
     let mut bump = |v: u32| {
@@ -1322,7 +1349,7 @@ fn sources(m: &Module) -> HashMap<u32, (Sp, i64)> {
         }
         let y = m.output(o, 0);
         let (yi, t) = (y as usize, m.ty(y));
-        if t.len < 2 || writers[yi] != 1 || overlaps[yi] {
+        if t.len < 1 || writers[yi] != 1 || overlaps[yi] {
             continue;
         }
         let at = o.aux as i64;
@@ -1336,6 +1363,32 @@ fn sources(m: &Module) -> HashMap<u32, (Sp, i64)> {
         }
     }
     out
+}
+
+/// Function `fi` as built for a whole-function compile, in Cranelift's
+/// text form, for tests of the code's shape.
+#[cfg(test)]
+pub(crate) fn function_clif(m: &Module, fi: u32) -> Result<String, Fail> {
+    let target = make_isa(&crate::Options {
+        abi_version: crate::slr1::ABI_VERSION,
+        flags: 0,
+        opt_level: 2,
+        reserved: 0,
+    })?;
+    let f = &m.functions[fi as usize];
+    let plans = Plans::of(m, f, &multi_vals(m));
+    let facts = slot_facts(m);
+    let (func, _) = build(
+        m,
+        fi,
+        &target,
+        FnBody::Whole,
+        &Chunks::default(),
+        &facts,
+        &plans,
+        false,
+    )?;
+    Ok(func.display().to_string())
 }
 
 /// The values that `sources` reads in place, for tests.
@@ -1414,10 +1467,15 @@ fn slot_facts(m: &Module) -> SlotFacts {
             n_op_ctxs += 1;
         }
     }
+    let consts = fixed_values(m)
+        .into_iter()
+        .filter_map(|(v, (sp, at))| (sp == Sp::Pool).then_some((v, at)))
+        .collect();
     SlotFacts {
         escapes: w.escapes,
         in_slot,
         sources: sources(m),
+        consts,
         op_ctx,
         n_op_ctxs,
     }
@@ -2034,6 +2092,9 @@ struct Lower<'a, 'b> {
     lazy_plans: HashMap<u32, std::rc::Rc<LazyPlan>>,
     /// Light loops around the current point (see `Promo`).
     light_depth: u32,
+    /// One-element cells that a loop of `each_holding` keeps in variables,
+    /// as a light loop keeps its promoted slots.
+    held: Vec<(Sp, i64)>,
     /// The length of `scopes` when the outermost light loop was entered.
     /// Only the scopes above it defer the stores of promoted slots: code
     /// after that loop reads its slots from memory, even when a loop that
@@ -2197,8 +2258,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         let (base, bytes) = match i {
             Ix::C(c) => (m.base, (m.off + c) * 8),
             Ix::D(v) => {
-                let sh = self.b.ins().ishl_imm_s(v, 3);
-                (self.b.ins().iadd(m.base, sh), m.off * 8)
+                // `x + c` addresses as `x` with c in the offset, so the
+                // elements near one index share its address arithmetic.
+                let (x, c) = self.split_offset(v);
+                let sh = self.b.ins().ishl_imm_s(x, 3);
+                (self.b.ins().iadd(m.base, sh), (m.off + c) * 8)
             }
         };
         match i32::try_from(bytes) {
@@ -2206,11 +2270,34 @@ impl<'a, 'b> Lower<'a, 'b> {
             Err(_) => (self.b.ins().iadd_imm_s(base, bytes), 0),
         }
     }
+    /// `v` as `(x, c)` with `v = x + c`, when an iadd of a constant
+    /// defines it; otherwise `(v, 0)`.
+    fn split_offset(&self, v: Value) -> (Value, i64) {
+        let dfg = &self.b.func.dfg;
+        let def = |v: Value| match dfg.value_def(v) {
+            ValueDef::Result(inst, 0) => Some(dfg.insts[inst]),
+            _ => None,
+        };
+        if let Some(InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [x, k],
+        }) = def(v)
+        {
+            if let Some(InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            }) = def(k)
+            {
+                return (x, imm.bits());
+            }
+        }
+        (v, 0)
+    }
     /// The slot that element `i` of `m` names, when it is a promoted one.
     /// A dynamic index into a one-element extent can only be 0: every
     /// dynamic index is checked against its extent before use.
     fn slot_of(&self, m: Mem, i: Ix) -> Option<(Sp, i64)> {
-        if !matches!(m.sp, Sp::Vals | Sp::Adj) || self.light_depth == 0 {
+        if !matches!(m.sp, Sp::Vals | Sp::Adj) || (self.light_depth == 0 && self.held.is_empty()) {
             return None;
         }
         let slot = match i {
@@ -2219,7 +2306,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             Ix::D(_) => return None,
         };
         let key = (m.sp, slot);
-        self.promo.slots.contains(&key).then_some(key)
+        let promoted = self.light_depth > 0 && self.promo.slots.contains(&key);
+        (promoted || self.held.contains(&key)).then_some(key)
     }
     fn var_of(&mut self, key: (Sp, i64)) -> Variable {
         if let Some(&v) = self.vars.get(&key) {
@@ -2286,7 +2374,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         if let Some(key) = self.slot_of(m, i) {
             let v = self.var_of(key);
             self.b.def_var(v, x);
-            if self.ghost {
+            // A held cell is stored once, after its loop (`each_holding`).
+            if self.ghost || self.held.contains(&key) {
                 return;
             }
             let base = self.light_base;
@@ -2522,8 +2611,27 @@ impl<'a, 'b> Lower<'a, 'b> {
         let x = self.ld(vm, Ix::C(0));
         (self.b.ins().fcvt_to_sint_sat(I32, x), FULL_I32)
     }
+    /// The elements of Const `v` as indices into `size` elements, when each
+    /// passes the interpreter's checked_index (`SlotFacts::consts`).
+    fn const_indices(&self, v: u32, size: i64) -> Option<Vec<i64>> {
+        let &at = self.facts.consts.get(&v)?;
+        let xs = self.m.pool.get(at as usize..(at + self.len(v)) as usize)?;
+        let ok = |x: f64| x == x.trunc() && x >= 0.0 && x < size as f64;
+        xs.iter().map(|&x| ok(x).then_some(x as i64)).collect()
+    }
+    /// The first of `n` Const indices into `size` elements that run up by
+    /// one from it; a gather or scatter by them is a run.
+    fn const_run(&self, v: u32, n: i64, size: i64) -> Option<i64> {
+        let ks = self.const_indices(v, size)?;
+        let k0 = *ks.first()?;
+        let run = ks.len() as i64 >= n && (0..n).all(|i| ks[i as usize] == k0 + i);
+        run.then_some(k0)
+    }
     /// The interpreter's checked_index of scalar `v` into `size` elements.
     fn index_of(&mut self, v: u32, size: i64) -> Result<Ix, Fail> {
+        if let Some(&[k]) = self.const_indices(v, size).as_deref() {
+            return Ok(Ix::C(k));
+        }
         if let Some((s, r)) = self.shadow(v) {
             if r.0 >= 0 && r.1 < size {
                 return Ok(if r.0 == r.1 { Ix::C(r.0) } else { Ix::D(s) });
@@ -2730,6 +2838,11 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// for i in 0..n (n an i64 value; nothing when n <= 0), tested at the
     /// bottom: one branch per trip.
     fn count_loop(&mut self, n: Value, body: &mut Body<'_, 'a, 'b>) -> Result<(), Fail> {
+        self.step_loop(n, 1, body)
+    }
+
+    /// for (i = 0; i < n; i += step).
+    fn step_loop(&mut self, n: Value, step: i64, body: &mut Body<'_, 'a, 'b>) -> Result<(), Fail> {
         let var: Variable = self.b.declare_var(I64);
         let zero = self.iconst(0);
         self.b.def_var(var, zero);
@@ -2740,7 +2853,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.switch_to_block(bodyb);
         let i = self.b.use_var(var);
         body(self, Ix::D(i))?;
-        let next = self.b.ins().iadd_imm_s(i, 1);
+        let next = self.b.ins().iadd_imm_s(i, step);
         self.b.def_var(var, next);
         let more = self.b.ins().icmp(IntCC::SignedLessThan, next, n);
         self.b.ins().brif(more, bodyb, &[], exit, &[]);
@@ -2758,6 +2871,47 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let n = self.iconst(len);
         self.count_loop(n, body)
+    }
+
+    /// `each`, with the one-element cells of `cells` in variables for the
+    /// loop: a cell that every trip adds into otherwise carries each sum
+    /// through memory to the next trip (a store, then a load of it). The
+    /// additions keep their order, so the sum is the same bit for bit. A
+    /// cell must not be reached through another `Mem` of a different
+    /// length in the loop; promoted and folded cells stay as they are.
+    fn each_holding(
+        &mut self,
+        len: i64,
+        cells: &[Mem],
+        body: &mut Body<'_, 'a, 'b>,
+    ) -> Result<(), Fail> {
+        let mut held = Vec::new();
+        if len > UNROLL {
+            for &c in cells {
+                let key = (c.sp, c.off);
+                let ok = c.len == 1 && matches!(c.sp, Sp::Vals | Sp::Adj);
+                if ok
+                    && !held.iter().any(|h: &(Mem, (Sp, i64))| h.1 == key)
+                    && self.slot_of(c, Ix::C(0)).is_none()
+                    && self.fold_comp(c).is_none()
+                {
+                    let x = self.ld(c, Ix::C(0));
+                    self.held.push(key);
+                    let v = self.var_of(key);
+                    self.b.def_var(v, x);
+                    held.push((c, key));
+                }
+            }
+        }
+        let r = self.each(len, body);
+        for (c, key) in held {
+            let v = self.var_of(key);
+            let x = self.b.use_var(v);
+            self.held.retain(|&h| h != key);
+            self.vars.remove(&key);
+            self.st(c, Ix::C(0), x);
+        }
+        r
     }
 
     /// Whether no element of `m[0..n]` lives in a promoted slot, so that
@@ -2793,10 +2947,11 @@ impl<'a, 'b> Lower<'a, 'b> {
     ) -> Result<(), Fail> {
         let quads = len / 4;
         if quads > 0 {
-            let n = self.iconst(quads);
-            self.count_loop(n, &mut |l, q| {
-                let Ix::D(q) = q else { unreachable!() };
-                let i = l.b.ins().ishl_imm_s(q, 2);
+            // The loop counts elements, so that `addr` takes both pairs
+            // from one scaled index.
+            let n = self.iconst(quads * 4);
+            self.step_loop(n, 4, &mut |l, i| {
+                let Ix::D(i) = i else { unreachable!() };
                 two(l, Ix::D(i))?;
                 let j = l.b.ins().iadd_imm_s(i, 2);
                 two(l, Ix::D(j))
@@ -3054,6 +3209,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.ins().jump(cont, &[]);
         self.b.switch_to_block(cont);
         Ok(i)
+    }
+
+    /// `run_start` of the start held by `idx`, a constant when it is a
+    /// Const whose run fits.
+    fn run_start_of(&mut self, idx: u32, im: Mem, n: i64, size: i64) -> Result<Value, Fail> {
+        match self.const_indices(idx, size).as_deref() {
+            Some(&[k]) if k + n <= size => Ok(self.iconst(k)),
+            _ => self.run_start(im, n, size),
+        }
     }
 
     /// The start of a run of `n` elements of a value of `size` (kGatherRun),
@@ -3861,70 +4025,83 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.st(ym, Ix::C(0), v);
             }
             op::INSERT => self.insert(oi, o)?,
-            op::GATHER if o.law & GATHER_RUN != 0 => {
-                need(2, 1)?;
-                let (x, idx, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
-                if self.len(idx) != 1 {
-                    return bad(oi, o, "a run gather takes one start");
-                }
-                let (n, size) = (self.len(y), self.len(x));
-                let (xm, im, ym) = (self.vm(x), self.vm(idx), self.vm(y));
-                let start = self.run_start(im, n, size)?;
-                let mut one = |l: &mut Self, i: Ix| {
-                    let at = l.run_index(start, i);
-                    let v = l.ld(xm, Ix::D(at));
-                    l.st(ym, i, v);
-                    Ok(())
-                };
-                let disjoint = Self::apart(xm, size, ym, n);
-                if n >= BULK_MIN && disjoint && self.unpromoted(xm, size) && self.unpromoted(ym, n)
-                {
-                    let src = self.run_ptr(x, start);
-                    let dst = self.mem_ptr(ym);
-                    let k = self.iconst(n);
-                    self.bulk2(fns::BULK_COPY, dst, src, k);
-                } else if n >= 2 * COPY_CHUNK && self.unpromoted(xm, size) && self.unpromoted(ym, n)
-                {
-                    self.each_x2(
-                        n,
-                        &mut |l, i| {
-                            let at = l.run_index(start, i);
-                            let v = l.ld2(xm, Ix::D(at));
-                            l.st2(ym, i, v);
-                            Ok(())
-                        },
-                        &mut one,
-                    )?;
-                } else {
-                    self.each(n, &mut one)?;
-                }
-            }
             op::GATHER => {
                 need(2, 1)?;
                 let (x, idx, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
-                let n = self.len(y);
-                if self.len(idx) < n {
-                    return bad(oi, o, "fewer indices than outputs");
-                }
-                let size = self.len(x);
+                let (n, size) = (self.len(y), self.len(x));
                 let (xm, im, ym) = (self.vm(x), self.vm(idx), self.vm(y));
-                if n >= BULK_MIN
-                    && Self::apart(ym, n, xm, size)
-                    && Self::apart(ym, n, im, n)
-                    && self.unpromoted(xm, size)
-                    && self.unpromoted(im, n)
-                    && self.unpromoted(ym, n)
-                {
-                    let (d, p) = (self.mem_ptr(ym), self.mem_ptr(xm));
-                    self.bulk_index(fns::BULK_GATHER, d, p, size, im, n)?;
+                // A run by its start (kGatherRun), or by Const indices that
+                // run up by one (`const_run`).
+                let start = if o.law & GATHER_RUN != 0 {
+                    if self.len(idx) != 1 {
+                        return bad(oi, o, "a run gather takes one start");
+                    }
+                    Some(self.run_start_of(idx, im, n, size)?)
                 } else {
-                    self.each(n, &mut |l, i| {
-                        let raw = l.ld(im, i);
-                        let k = l.checked_index(raw, size)?;
-                        let v = l.ld(xm, Ix::D(k));
+                    if self.len(idx) < n {
+                        return bad(oi, o, "fewer indices than outputs");
+                    }
+                    self.const_run(idx, n, size).map(|k| self.iconst(k))
+                };
+                if let Some(start) = start {
+                    let mut one = |l: &mut Self, i: Ix| {
+                        let at = l.run_index(start, i);
+                        let v = l.ld(xm, Ix::D(at));
                         l.st(ym, i, v);
                         Ok(())
-                    })?;
+                    };
+                    let disjoint = Self::apart(xm, size, ym, n);
+                    if n >= BULK_MIN
+                        && disjoint
+                        && self.unpromoted(xm, size)
+                        && self.unpromoted(ym, n)
+                    {
+                        let src = self.run_ptr(x, start);
+                        let dst = self.mem_ptr(ym);
+                        let k = self.iconst(n);
+                        self.bulk2(fns::BULK_COPY, dst, src, k);
+                    } else if n >= 2 * COPY_CHUNK
+                        && self.unpromoted(xm, size)
+                        && self.unpromoted(ym, n)
+                    {
+                        self.each_x2(
+                            n,
+                            &mut |l, i| {
+                                let at = l.run_index(start, i);
+                                let v = l.ld2(xm, Ix::D(at));
+                                l.st2(ym, i, v);
+                                Ok(())
+                            },
+                            &mut one,
+                        )?;
+                    } else {
+                        self.each(n, &mut one)?;
+                    }
+                } else {
+                    let ks = self.const_indices(idx, size);
+                    if let Some(ks) = ks.filter(|_| n <= UNROLL) {
+                        for (i, k) in (0..n).zip(ks) {
+                            let v = self.ld(xm, Ix::C(k));
+                            self.st(ym, Ix::C(i), v);
+                        }
+                    } else if n >= BULK_MIN
+                        && Self::apart(ym, n, xm, size)
+                        && Self::apart(ym, n, im, n)
+                        && self.unpromoted(xm, size)
+                        && self.unpromoted(im, n)
+                        && self.unpromoted(ym, n)
+                    {
+                        let (d, p) = (self.mem_ptr(ym), self.mem_ptr(xm));
+                        self.bulk_index(fns::BULK_GATHER, d, p, size, im, n)?;
+                    } else {
+                        self.each(n, &mut |l, i| {
+                            let raw = l.ld(im, i);
+                            let k = l.checked_index(raw, size)?;
+                            let v = l.ld(xm, Ix::D(k));
+                            l.st(ym, i, v);
+                            Ok(())
+                        })?;
+                    }
                 }
             }
             op::SCATTER_ADD => {
@@ -6117,7 +6294,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                         })?;
                     }
                 } else if ld == 1 {
-                    self.each(ls, &mut |l, i| {
+                    self.each_holding(ls, &[c], &mut |l, i| {
                         let x = l.ld(s, i);
                         l.acc(c, Ix::C(0), x);
                         Ok(())
@@ -6169,85 +6346,97 @@ impl<'a, 'b> Lower<'a, 'b> {
                     })?;
                 }
             }
-            adj::SCATTER if o.law & GATHER_RUN != 0 => {
-                need(3)?;
-                let (dst, src, idx) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
-                if self.len(idx) != 1 {
-                    return bad(oi, o, "a run scatter takes one start");
-                }
-                let (ls, size) = (self.len(src), self.len(dst));
-                let c = self.cell(oi, o, dst)?;
-                let (sm, im) = (self.vm(src), self.vm(idx));
-                let start = self.run_start(im, ls, size)?;
-                // Distinct cells: the order of the additions does not matter.
-                let mut one = |l: &mut Self, n: Ix| {
-                    let at = l.run_index(start, n);
-                    let x = l.ld(sm, n);
-                    l.acc(c, Ix::D(at), x);
-                    Ok(())
-                };
-                if ls >= BULK_MIN && self.unpromoted(c, size) && self.unpromoted(sm, ls) {
-                    let dst = self.b.ins().iadd_imm_s(c.base, c.off * 8);
-                    let sh = self.b.ins().ishl_imm_s(start, 3);
-                    let dst = self.b.ins().iadd(dst, sh);
-                    let src = self.mem_ptr(sm);
-                    let k = self.iconst(ls);
-                    self.bulk2(fns::BULK_ADD_ADJ, dst, src, k);
-                } else if ls >= 2 * COPY_CHUNK
-                    && self.unpromoted(c, size)
-                    && self.unpromoted(sm, ls)
-                {
-                    self.each_x2(
-                        ls,
-                        &mut |l, n| {
-                            let at = Ix::D(l.run_index(start, n));
-                            let x = l.ld2(sm, n);
-                            let y = l.ld2(c, at);
-                            let s = l.b.ins().fadd(y, x);
-                            l.st2(c, at, s);
-                            Ok(())
-                        },
-                        &mut one,
-                    )?;
-                } else {
-                    self.each(ls, &mut one)?;
-                }
-            }
             adj::SCATTER => {
                 need(3)?;
                 let (dst, src, idx) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
                 let (n_idx, ls, size) = (self.len(idx), self.len(src), self.len(dst));
-                if ls != 1 && ls < n_idx {
-                    return bad(oi, o, "source shorter than the indices");
-                }
                 let c = self.cell(oi, o, dst)?;
                 let (sm, im) = (self.vm(src), self.vm(idx));
-                let desc = o.law & DESCENDING != 0;
-                if !desc
-                    && n_idx >= BULK_MIN
-                    && ls >= n_idx
-                    && self.unpromoted(c, size)
-                    && self.unpromoted(sm, n_idx)
-                    && self.unpromoted(im, n_idx)
-                {
-                    let (d, p) = (self.mem_ptr(c), self.mem_ptr(sm));
-                    self.bulk_index(fns::BULK_SCATTER_ADD, d, p, size, im, n_idx)?;
-                } else if n_idx > UNROLL
-                    && self.unpromoted(c, size)
-                    && self.unpromoted(sm, ls)
-                    && self.unpromoted(im, n_idx)
-                    && Self::apart(c, size, sm, ls)
-                {
-                    self.scatter_runs(c, sm, im, ls, n_idx, size, desc)?;
+                // A run by its start (kGatherRun), or by Const indices that
+                // run up by one (`const_run`).
+                let start = if o.law & GATHER_RUN != 0 {
+                    if n_idx != 1 {
+                        return bad(oi, o, "a run scatter takes one start");
+                    }
+                    Some(self.run_start_of(idx, im, ls, size)?)
                 } else {
-                    self.each(n_idx, &mut |l, k| {
-                        let n = if desc { l.rev(n_idx, k) } else { k };
-                        let raw = l.ld(im, n);
-                        let at = l.checked_index(raw, size)?;
-                        let x = l.ld(sm, bix(ls, n));
+                    if ls != 1 && ls < n_idx {
+                        return bad(oi, o, "source shorter than the indices");
+                    }
+                    let run = self.const_run(idx, n_idx, size).filter(|_| ls >= n_idx);
+                    run.map(|k| self.iconst(k))
+                };
+                let ks = self.const_indices(idx, size).filter(|_| n_idx <= UNROLL);
+                if let Some(start) = start {
+                    let ls = if o.law & GATHER_RUN != 0 { ls } else { n_idx };
+                    // Distinct cells: the order of the additions does not matter.
+                    let mut one = |l: &mut Self, n: Ix| {
+                        let at = l.run_index(start, n);
+                        let x = l.ld(sm, n);
                         l.acc(c, Ix::D(at), x);
                         Ok(())
-                    })?;
+                    };
+                    if ls >= BULK_MIN && self.unpromoted(c, size) && self.unpromoted(sm, ls) {
+                        let dst = self.b.ins().iadd_imm_s(c.base, c.off * 8);
+                        let sh = self.b.ins().ishl_imm_s(start, 3);
+                        let dst = self.b.ins().iadd(dst, sh);
+                        let src = self.mem_ptr(sm);
+                        let k = self.iconst(ls);
+                        self.bulk2(fns::BULK_ADD_ADJ, dst, src, k);
+                    } else if ls >= 2 * COPY_CHUNK
+                        && self.unpromoted(c, size)
+                        && self.unpromoted(sm, ls)
+                    {
+                        self.each_x2(
+                            ls,
+                            &mut |l, n| {
+                                let at = Ix::D(l.run_index(start, n));
+                                let x = l.ld2(sm, n);
+                                let y = l.ld2(c, at);
+                                let s = l.b.ins().fadd(y, x);
+                                l.st2(c, at, s);
+                                Ok(())
+                            },
+                            &mut one,
+                        )?;
+                    } else {
+                        self.each(ls, &mut one)?;
+                    }
+                } else if let Some(ks) = ks {
+                    let desc = o.law & DESCENDING != 0;
+                    for k in 0..n_idx {
+                        let n = if desc { n_idx - 1 - k } else { k };
+                        let x = self.ld(sm, bix(ls, Ix::C(n)));
+                        self.acc(c, Ix::C(ks[n as usize]), x);
+                    }
+                } else {
+                    let desc = o.law & DESCENDING != 0;
+                    if !desc
+                        && n_idx >= BULK_MIN
+                        && ls >= n_idx
+                        && self.unpromoted(c, size)
+                        && self.unpromoted(sm, n_idx)
+                        && self.unpromoted(im, n_idx)
+                    {
+                        let (d, p) = (self.mem_ptr(c), self.mem_ptr(sm));
+                        self.bulk_index(fns::BULK_SCATTER_ADD, d, p, size, im, n_idx)?;
+                    } else if n_idx > UNROLL
+                        && self.unpromoted(c, size)
+                        && self.unpromoted(sm, ls)
+                        && self.unpromoted(im, n_idx)
+                        && Self::apart(c, size, sm, ls)
+                    {
+                        self.scatter_runs(c, sm, im, ls, n_idx, size, desc)?;
+                    } else {
+                        self.each(n_idx, &mut |l, k| {
+                            let n = if desc { l.rev(n_idx, k) } else { k };
+                            let raw = l.ld(im, n);
+                            let at = l.checked_index(raw, size)?;
+                            let x = l.ld(sm, bix(ls, n));
+                            l.acc(c, Ix::D(at), x);
+                            Ok(())
+                        })?;
+                    }
                 }
             }
             adj::GATHER_FROM => {
@@ -6835,7 +7024,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         let law = o.law;
         let (am, bm, ym, sm) = (self.vm(a), self.vm(b), self.vm(y), self.vm(seed));
-        self.each(n, &mut |l, i| {
+        // A broadcast operand's cell takes an addition on every trip.
+        let clear = |c: Mem, other: Option<Mem>, lo: i64| {
+            other.is_none_or(|d| (d.sp, d.off) == (c.sp, c.off) || Self::apart(c, 1, d, lo))
+        };
+        let held: Vec<Mem> = [(ca, la, cb, lb), (cb, lb, ca, la)]
+            .iter()
+            .filter_map(|&(c, l, d, ld)| c.filter(|&c| l == 1 && clear(c, d, ld)))
+            .collect();
+        self.each_holding(n, &held, &mut |l, i| {
             let (ia, ib) = (bix(la, i), bix(lb, i));
             let av = l.ld(am, ia);
             let bv = l.ld(bm, ib);
@@ -6908,7 +7105,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let ny = l.b.ins().fneg(yv);
                         (ret, l.b.ins().fmul(ny, ret))
                     } else {
-                        // div_partials_replay.
+                        // div_partials_replay. Only the grouping that it
+                        // returns is computed: the other costs a division.
                         let da_ = l.b.ins().fdiv(t, bv);
                         let b2 = l.b.ins().fmul(bv, bv);
                         let ab2 = l.b.ins().fabs(b2);
@@ -6917,14 +7115,23 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let z = l.fconst(0.0);
                         let nz = l.b.ins().fcmp(FloatCC::NotEqual, b2, z);
                         let ok = l.b.ins().band(fin, nz);
+                        let (usual, other) = (l.b.create_block(), l.b.create_block());
+                        let join = l.b.create_block();
+                        let pb = l.b.append_block_param(join, F64);
+                        l.b.set_cold_block(other);
+                        l.b.ins().brif(ok, usual, &[], other, &[]);
+                        l.b.switch_to_block(usual);
                         let ua = l.b.ins().fmul(t, av);
                         let nua = l.b.ins().fneg(ua);
                         let p1 = l.b.ins().fdiv(nua, b2);
-                        let ub = l.b.ins().fdiv(t, bv);
-                        let nub = l.b.ins().fneg(ub);
+                        l.b.ins().jump(join, &[p1.into()]);
+                        l.b.switch_to_block(other);
+                        let nub = l.b.ins().fneg(da_);
                         let ab = l.b.ins().fdiv(av, bv);
                         let p2 = l.b.ins().fmul(nub, ab);
-                        (da_, l.b.ins().select(ok, p1, p2))
+                        l.b.ins().jump(join, &[p2.into()]);
+                        l.b.switch_to_block(join);
+                        (da_, pb)
                     };
                     add_a(l, pa);
                     add_b(l, pb);

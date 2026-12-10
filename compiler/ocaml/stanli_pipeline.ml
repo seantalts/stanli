@@ -71,10 +71,11 @@ let prune_portable_procedures (mir : Middle.Program.Typed.t) =
         mir.functions_block }
 
 let compile_mir_at_level
-    ?(include_source = Driver.Flags.default.include_source) ~optimization_level
-    ~model_name (code : string) =
+    ?(include_source = Driver.Flags.default.include_source)
+    ?(allow_undefined = false) ~optimization_level ~model_name (code : string) =
   let flags =
-    {Driver.Flags.default with optimization_level; include_source} in
+    {Driver.Flags.default with optimization_level; include_source; allow_undefined}
+  in
   let warnings = ref [] in
   let output : Driver.Entry.other_output -> unit = function
     | Warnings emitted -> warnings := !warnings @ emitted
@@ -121,10 +122,11 @@ let production_settings passes =
   ; block_fixing= false }
 
 (* [settings = None] returns the transformed O0 MIR. *)
-let compile_with_settings ?include_source ?(prune_unused_sections = true)
-    ?(model_only = false) ~settings ~model_name code =
+let compile_with_settings ?include_source ?allow_undefined
+    ?(prune_unused_sections = true) ?(model_only = false) ~settings ~model_name
+    code =
   let compiled =
-    compile_mir_at_level ?include_source
+    compile_mir_at_level ?include_source ?allow_undefined
       ~optimization_level:Analysis_and_optimization.Optimize.O0 ~model_name code
   in
   let result =
@@ -151,17 +153,17 @@ let compile_with_settings ?include_source ?(prune_unused_sections = true)
           | Ok optimized -> Ok optimized ) ) in
   {result; warnings= compiled.warnings}
 
-let compile_mir_with_passes_uncached ?include_source ?prune_unused_sections
-    ?model_only ~passes ~model_name code =
-  compile_with_settings ?include_source ?prune_unused_sections ?model_only
-    ~settings:(Some (production_settings passes)) ~model_name code
+let compile_mir_with_passes_uncached ?include_source ?allow_undefined
+    ?prune_unused_sections ?model_only ~passes ~model_name code =
+  compile_with_settings ?include_source ?allow_undefined ?prune_unused_sections
+    ?model_only ~settings:(Some (production_settings passes)) ~model_name code
 
-let compile_mir_with_passes ?include_source ?(cache_signatures = true)
-    ?prune_unused_sections ?model_only
-    ~passes ~model_name code =
+let compile_mir_with_passes ?include_source ?allow_undefined
+    ?(cache_signatures = true) ?prune_unused_sections ?model_only ~passes
+    ~model_name code =
   let compile () =
-    compile_mir_with_passes_uncached ?include_source ?prune_unused_sections ?model_only
-      ~passes ~model_name code in
+    compile_mir_with_passes_uncached ?include_source ?allow_undefined
+      ?prune_unused_sections ?model_only ~passes ~model_name code in
   if cache_signatures then
     Frontend.SignatureMismatch.with_stanlib_cache compile
   else compile ()

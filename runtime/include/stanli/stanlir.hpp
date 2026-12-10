@@ -403,6 +403,12 @@ enum OpFlags : uint8_t {
   kCompensated = 1u << 5,
 };
 
+// The fewest terms (per element of the cell) whose sum the reverse AD folds
+// compensated (kCompensated); see stanlir_ad.cpp. LICM hoists a loop-
+// invariant active value only out of a loop of at least this many trips,
+// where the sum of its trips' adjoints is folded.
+inline constexpr int64_t kFoldMinTerms = 256;
+
 struct Op {
   OpKind kind = OpKind::Const;
   uint16_t sub = 0;

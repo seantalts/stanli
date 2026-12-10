@@ -1385,6 +1385,83 @@ void test_nested_loops() {
   expect_true("trip stack used", r->frame().tape.trip_top >= 6);
 }
 
+// AdjZero and AdjRead ops of a compensation cell of more than one element
+// that run inside a loop of `region`, and the kCompensated ops at any depth.
+void count_comp_ops(const Module& m, const Function& f, uint32_t region,
+                    int depth, int* big_in_loop, int* compensated) {
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.flags & kCompensated) ++*compensated;
+    if (depth > 0 &&
+        (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead)) {
+      const ValueId v = m.in(op, 0);
+      const uint32_t cell = f.val_to_adj_cell[v.v];
+      if (cell != kNone && m.type(v).size() > 1 &&
+          std::find(f.comp_cell.begin(), f.comp_cell.end(), cell) !=
+              f.comp_cell.end())
+        ++*big_in_loop;
+    }
+    for (int r = 0; r < op.n_regions; ++r)
+      count_comp_ops(
+          m, f, op.first_region + (uint32_t)r,
+          depth + (op.kind == OpKind::For || op.kind == OpKind::While),
+          big_in_loop, compensated);
+  }
+}
+
+// A ragged loop nest (posteriordb's bones_model): per outer trip, one inner
+// loop writes a few elements of a large carried array, and a second inner
+// loop, whose trip count preparation does not know, reads them back:
+//
+//   q = zeros(1024); n = 2
+//   for (i in 0:3) {
+//     for (k in 0:2) q[8i + k] = theta * (k + 1)
+//     for (k in 0:n) target += sin(q[8i + k]) * theta
+//   }
+//
+// The reverse of the second loop adds to q's cell. Compensating that fold
+// zeroes and flushes a 1024-element compensation cell on every outer trip,
+// work that grows with the array instead of the terms. theta's cell has one
+// element, so its fold across the nest stays compensated.
+void test_ragged_fold_cost() {
+  auto M = make([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId q0 = b.constant_vec(std::vector<double>(1024, 0.0));
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {q0, b.constant_i32(2)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId base = b.binary(BinaryOp::IMul, i, b.constant_i32(8));
+          const auto q = b.for_loop(
+              b.constant_i32(0), b.constant_i32(2), {c[0]},
+              [&](ValueId k, const std::vector<ValueId>& qc) {
+                const ValueId w =
+                    b.binary(BinaryOp::Mul, th,
+                             b.binary(BinaryOp::Add, b.cast(CastOp::ToF64, k),
+                                      b.constant(1.0)));
+                return std::vector<ValueId>{
+                    b.insert(qc[0], {b.binary(BinaryOp::IAdd, base, k)}, w)};
+              });
+          b.for_loop(b.constant_i32(0), c[1], {},
+                     [&](ValueId k, const std::vector<ValueId>&) {
+                       const ValueId x =
+                           b.extract(q[0], {b.binary(BinaryOp::IAdd, base, k)});
+                       b.target_add(b.binary(BinaryOp::Mul,
+                                             b.unary(UnaryOp::Sin, x), th));
+                       return std::vector<ValueId>{};
+                     });
+          return std::vector<ValueId>{q[0], c[1]};
+        });
+  });
+  int big_in_loop = 0, compensated = 0;
+  const Function& bwd = M->m.functions[M->ad.bwd_fn];
+  count_comp_ops(M->m, bwd, bwd.body, 0, &big_in_loop, &compensated);
+  expect_true("no large compensation cell zeroed or read inside a loop",
+              big_in_loop == 0);
+  expect_true("the one-element fold stays compensated", compensated > 0);
+  auto r = runner(*M);
+  check_fd("ragged fold", *r, {0.7}, 1e-6);
+}
+
 // ---------------------------------------------------------------------------
 // 12. A While's carried container shares one storage and one adjoint cell
 // across its versions (VersionCoalescer), with n_in != n_out and the
@@ -2296,6 +2373,7 @@ int main() {
       {"kernel_scratch_in_loop", test_kernel_scratch_in_loop},
       {"modes", test_modes},
       {"nested_loops", test_nested_loops},
+      {"ragged_fold_cost", test_ragged_fold_cost},
       {"int_guards", test_int_guards},
       {"filled_values", test_filled_values},
       {"cleanup_and_slr1", test_cleanup_and_slr1},
