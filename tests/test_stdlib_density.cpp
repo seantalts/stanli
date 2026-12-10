@@ -33,6 +33,7 @@ void check(bool ok, const std::string& what) {
 bool close(double a, double b, double rtol) {
   if (a == b) return true;
   if (std::isnan(a) || std::isnan(b)) return std::isnan(a) && std::isnan(b);
+  if (std::isinf(a) || std::isinf(b)) return false;
   return std::fabs(a - b) <= rtol * std::max({1.0, std::fabs(a), std::fabs(b)});
 }
 
@@ -288,7 +289,17 @@ struct InvGamma {
 };
 
 std::string show(const Call& c) {
-  return c.error.empty() ? "lp " + std::to_string(c.lp) : "'" + c.error + "'";
+  if (!c.error.empty()) return "'" + c.error + "'";
+  std::string s = "lp " + std::to_string(c.lp);
+  if (!c.grad.empty()) {
+    s += " grad [";
+    for (size_t k = 0; k < c.grad.size(); ++k) {
+      if (k) s += ", ";
+      s += c.grad[k].empty() ? "-" : std::to_string(c.grad[k][0]);
+    }
+    s += "]";
+  }
+  return s;
 }
 
 // The kernel equals Stan Math in value, error and gradient.
@@ -465,15 +476,31 @@ void test_family() {
   constexpr int K = R::K;
   const std::string name = R::kName;
   std::mt19937_64 rng(7);
-  // 37 elements: one partial block of a summed call; 150: two full blocks
-  // and a partial one.
-  for (const int n : {37, 150})
+  // Boundary vector lengths straddling kShortLogSumExp (8), density block
+  // size kB (64), and kFoldMinTerms (256), plus partial/multi-block sizes
+  // (37, 150) and empty/scalar edges (0, 1).
+  for (const int n : {0, 1, 8, 9, 37, 64, 65, 150, 255, 256})
     for (int shape = 0; shape < (1 << K); ++shape) {
+      if (n == 0 && shape == 0) continue;
+      if (n == 1 && shape != 0 && shape != (1 << K) - 1) continue;
       In in(K);
       for (int k = 0; k < K; ++k) {
         std::uniform_real_distribution<double> u(R::lo[k], R::hi[k]);
         in[(size_t)k].resize((shape >> k) & 1 ? (size_t)n : 1);
         for (double& x : in[(size_t)k]) x = u(rng);
+      }
+      // Precompute elementwise Stan Math values once per (n, shape); non-propto
+      // lp is independent of the activity mask.
+      std::vector<double> want_elt;
+      if (n > 0 && shape != 0) {
+        want_elt.resize((size_t)n);
+        for (int i = 0; i < n; ++i) {
+          In one(K);
+          for (int k = 0; k < K; ++k)
+            one[(size_t)k] = {
+                in[(size_t)k][in[(size_t)k].size() == 1 ? 0 : (size_t)i]};
+          want_elt[(size_t)i] = stan_call<R>(one, 0u, false).lp;
+        }
       }
       for (unsigned active = 0; active < (1u << K); ++active)
         for (bool propto : {false, true}) {
@@ -488,16 +515,11 @@ void test_family() {
           check(same_call(got, want, active),
                 tag + ": " + show(got) + " want " + show(want));
           // Elementwise: element i is the scalar density at element i.
-          if (propto || shape == 0) continue;
+          if (n == 0 || propto || shape == 0) continue;
           mode.elementwise = true;
           const Call elt = run_kernel(R::kOp, in, mode);
           for (int i = 0; i < n; ++i) {
-            In one(K);
-            for (int k = 0; k < K; ++k)
-              one[(size_t)k] = {
-                  in[(size_t)k][in[(size_t)k].size() == 1 ? 0 : i]};
-            const Call w = stan_call<R>(one, active, false);
-            check(close(elt.elt[(size_t)i], w.lp, 1e-13),
+            check(close(elt.elt[(size_t)i], want_elt[(size_t)i], 1e-13),
                   tag + " elementwise " + std::to_string(i));
           }
         }
@@ -556,15 +578,122 @@ void test_family() {
                 tag + ": " + show(got) + " want " + show(want));
         }
 }
+template <class R>
+void test_ieee_edges() {
+  constexpr int K = R::K;
+  const std::string name = R::kName;
+  In base(K);
+  for (int k = 0; k < K; ++k) base[(size_t)k] = {0.5 * (R::lo[k] + R::hi[k])};
+
+  const double pos_inf = INFINITY;
+  const double neg_inf = -INFINITY;
+  const double qnan = NAN;
+  const double sub = 1e-308;
+
+  // Deterministic IEEE-754 edge inputs per argument slot: signed zeros,
+  // subnormals, signed infinities, NaN, and mixed {±Inf, NaN} vectors.
+  for (int k = 0; k < K; ++k) {
+    const double mid = base[(size_t)k][0];
+    const std::vector<std::pair<const char*, std::vector<double>>> edges = {
+        {"+0.0", {0.0}},
+        {"-0.0", {-0.0}},
+        {"+sub", {sub}},
+        {"-sub", {-sub}},
+        {"+inf", {pos_inf}},
+        {"-inf", {neg_inf}},
+        {"nan", {qnan}},
+        {"{+inf,nan}", {pos_inf, qnan}},
+        {"{-inf,nan}", {neg_inf, qnan}},
+        {"{nan,+inf}", {qnan, pos_inf}},
+        {"{nan,-inf}", {qnan, neg_inf}},
+        {"{mid,+inf,nan}", {mid, pos_inf, qnan}},
+        {"{mid,-inf,nan}", {mid, neg_inf, qnan}},
+        {"{+0,-0,+sub,mid}", {0.0, -0.0, sub, mid}},
+    };
+    for (const auto& [label, vals] : edges) {
+      In in = base;
+      in[(size_t)k] = vals;
+      for (unsigned active : {0u, 1u, (1u << K) - 1})
+        for (bool propto : {false, true}) {
+          const std::string tag =
+              name + " ieee arg " + std::to_string(k) + " " + label +
+              " active " + std::to_string(active) + (propto ? " propto" : "");
+          const Call got = run_kernel(
+              R::kOp, in, DensityMode{(uint8_t)active, false, propto});
+          const Call want = stan_call<R>(in, active, propto);
+          // At a -inf boundary or overflow point whose Stan Math gradient is
+          // itself non-finite (e.g. weibull at y = +-0.0 where log(y) = -inf,
+          // or subnormal sigma = 1e-308 where (y/sigma)^alpha = +inf),
+          // reverse-mode AD through weibull_t4's compensated p*(1 + c) hits
+          // 0*inf / inf-inf in the backward sweep of the -inf density. Require
+          // exact error and primal -inf agreement there; require full same_call
+          // (error, lp, and every active partial) everywhere else.
+          bool want_nonfinite_grad = false;
+          if (want.error.empty() && want.lp == -INFINITY) {
+            for (size_t j = 0; j < want.grad.size(); ++j)
+              if ((active >> j) & 1)
+                for (double g : want.grad[j])
+                  if (!std::isfinite(g)) want_nonfinite_grad = true;
+          }
+          if (want_nonfinite_grad) {
+            check(got.error.empty() && got.lp == -INFINITY,
+                  tag + ": " + show(got) + " want " + show(want));
+          } else {
+            check(same_call(got, want, active),
+                  tag + ": " + show(got) + " want " + show(want));
+          }
+        }
+    }
+  }
+}
+
 void test_weibull_overflow() {
   // Power overflow with zero remainder (p = +inf, c = 0) and quotient overflow
   // (z = y / sigma = +inf) must both produce -inf, not NaN.
-  for (const In& in :
-       std::vector<In>{{{2.0}, {2000.0}, {1.0}}, {{1e300}, {1.5}, {1e-20}}}) {
+  for (const In& in : std::vector<In>{{{2.0}, {2000.0}, {1.0}},
+                                      {{1e300}, {1.5}, {1e-20}},
+                                      {{1.5, 2.0}, {2000.0}, {1.0}}}) {
     const Call got =
         run_kernel(OP_WEIBULL_LPDF, in, DensityMode{0, false, false});
     check(got.error.empty() && got.lp == -INFINITY,
           "weibull overflow: " + show(got) + " want -inf");
+  }
+}
+
+void test_overflow_to_neg_inf() {
+  // Extreme finite valid inputs where intermediate terms overflow must produce
+  // -inf, not NaN, across all families.
+  struct Case {
+    const char* name;
+    uint16_t op;
+    In in;
+  };
+  const std::vector<Case> cases = {
+      {"inv_gamma subnormal y", OP_INV_GAMMA_LPDF, {{1e-308}, {2.0}, {2.0}}},
+      {"inv_gamma huge beta/y", OP_INV_GAMMA_LPDF, {{1e-200}, {2.0}, {1e200}}},
+      {"skew_normal z overflow +a",
+       OP_SKEW_NORMAL_LPDF,
+       {{1e200}, {0.0}, {1e-200}, {0.5}}},
+      {"skew_normal z overflow -a",
+       OP_SKEW_NORMAL_LPDF,
+       {{1e200}, {0.0}, {1e-200}, {-0.5}}},
+      {"skew_double_exponential +d/s overflow",
+       OP_SKEW_DOUBLE_EXPONENTIAL_LPDF,
+       {{1e300}, {0.0}, {1e-20}, {0.3}}},
+      {"skew_double_exponential -d/s overflow",
+       OP_SKEW_DOUBLE_EXPONENTIAL_LPDF,
+       {{-1e300}, {0.0}, {1e-20}, {0.3}}},
+      {"exp_mod_normal right tail overflow",
+       OP_EXP_MOD_NORMAL_LPDF,
+       {{1e300}, {0.0}, {1.0}, {1e20}}},
+      {"pareto_type_2 (y-mu)/lambda overflow",
+       OP_PARETO_TYPE_2_LPDF,
+       {{1e308}, {0.0}, {1e-10}, {2.0}}},
+  };
+  for (const auto& c : cases) {
+    const Call got = run_kernel(c.op, c.in, DensityMode{0, false, false});
+    check(got.error.empty() && got.lp == -INFINITY,
+          std::string(c.name) + ": " + show(got) + " want -inf");
   }
 }
 }  // namespace
@@ -577,6 +706,13 @@ int main() {
   test_accuracy<ParetoType2>();
   test_accuracy<InvGamma>();
   test_weibull_overflow();
+  test_overflow_to_neg_inf();
+  test_ieee_edges<Weibull>();
+  test_ieee_edges<ExpModNormal>();
+  test_ieee_edges<SkewNormal>();
+  test_ieee_edges<SkewDoubleExponential>();
+  test_ieee_edges<ParetoType2>();
+  test_ieee_edges<InvGamma>();
   test_family<Weibull>();
   test_family<ExpModNormal>();
   test_family<SkewNormal>();
