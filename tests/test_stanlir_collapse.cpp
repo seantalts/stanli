@@ -12,6 +12,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_collapse.hpp>
+#include <stanli/stanlir_core.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -62,6 +63,7 @@ Result evaluate(const Module& src, uint32_t fn, const std::vector<double>& x) {
   AdResult ad;
   try {
     ad = build_reverse_ad(m, fn);
+    lower_to_core(m);
   } catch (const std::exception& e) {
     out.threw = true;
     out.what = std::string("reverse AD: ") + e.what();

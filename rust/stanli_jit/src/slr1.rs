@@ -63,6 +63,7 @@ pub const ENTRY_JACOBIAN: usize = define("STANLI_JIT_ENTRY_JACOBIAN") as usize;
 /// generated code may compute inline.
 pub const SITE_TABLE_READ: u16 = define("STANLI_JIT_SITE_TABLE_READ") as u16;
 pub const SITE_LOOP_BOUNDS: u16 = define("STANLI_JIT_SITE_LOOP_BOUNDS") as u16;
+pub const SITE_NOEXCEPT: u16 = define("STANLI_JIT_SITE_NOEXCEPT") as u16;
 pub const MAX_IR_BYTES: usize = define("STANLI_JIT_MAX_IR_BYTES") as usize;
 pub const NONE: u32 = u32::MAX;
 
@@ -555,6 +556,11 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
             return bad(format!(
                 "op {oi} ({}): not legal in Core stage",
                 op::name(o.kind)
+            ));
+        }
+        if o.kind == op::ADJ_ACCUM && o.sub == crate::slr1_gen::adj::REDUCE_RULE {
+            return bad(format!(
+                "op {oi} (AdjAccum): ReduceRule is not legal in Core stage"
             ));
         }
         let fits = |first: u32, n: u16, len: usize| first as u64 + n as u64 <= len as u64;

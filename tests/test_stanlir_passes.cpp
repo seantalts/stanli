@@ -14,6 +14,7 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
@@ -181,6 +182,7 @@ std::unique_ptr<Compiled> compile(const Prog& p, bool native = false,
   auto c = std::make_unique<Compiled>();
   c->m = std::make_unique<Module>(p.m);
   c->ad = build_reverse_ad(*c->m, p.fn);
+  lower_to_core(*c->m);
   c->r = std::make_unique<InterpRunner>(*c->m, c->ad, p.fn);
   c->r->set_print_sink(&c->sink);
   if (native_ran) *native_ran = false;

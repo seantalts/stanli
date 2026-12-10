@@ -7,6 +7,7 @@
 #include <stanli/density_layout.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
 
 #include <stan/math/prim/fun/constants.hpp>
@@ -471,6 +472,7 @@ std::shared_ptr<ir::StanLirProgram> build_fused_glm_stanlir_program(
   p->kind = ir::ProgramKind::Island;
   p->plain_fn = fm.fn;
   p->ad = ir::build_reverse_ad(*fm.module, fm.fn);
+  ir::lower_to_core(*fm.module);
   p->ins = std::move(fm.ins);
   p->has_target = true;
   for (uint32_t oi = 0; oi < fm.module->num_ops(); ++oi) {

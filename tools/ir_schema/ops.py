@@ -17,6 +17,7 @@ STAGES: Tuple[Tuple[str, str, int], ...] = (
 )
 
 ALL_STAGES = ("High", "PostAD", "Core")
+PRE_CORE_STAGES = ("High", "PostAD")
 POST_AD_STAGES = ("PostAD", "Core")
 
 # Semantic op traits (bit positions).
@@ -48,7 +49,7 @@ class OpDef:
 
 
 # Wire IDs 0..40 must stay stable for SLR1 binary compatibility.
-# Reduce and Copy remain legal in Core until Design 3's lower_to_core removes them.
+# Reduce and Copy are lowered away by lower_to_core and forbidden in Core.
 OPS: Tuple[OpDef, ...] = (
     OpDef(0, "Const", "CONST", ALL_STAGES, ("Pure",), 0, 0, 1, 1),
     OpDef(1, "Arg", "ARG", ALL_STAGES, ("Pure",), 0, 0, 1, 1),
@@ -65,7 +66,7 @@ OPS: Tuple[OpDef, ...] = (
     OpDef(12, "Broadcast", "BROADCAST", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
     OpDef(13, "Reshape", "RESHAPE", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
     OpDef(14, "Concat", "CONCAT", ALL_STAGES, ("Pure",), 0, None, 1, 1),
-    OpDef(15, "Reduce", "REDUCE", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
+    OpDef(15, "Reduce", "REDUCE", PRE_CORE_STAGES, ("Pure",), 1, 1, 1, 1),
     OpDef(16, "CallKernel", "CALL_KERNEL", ALL_STAGES, ("PassesPointers",), 0, None, 0, None),
     OpDef(17, "For", "FOR", ALL_STAGES, ("HasRegions",), 1, None, 0, None, regions=1),
     OpDef(18, "While", "WHILE", ALL_STAGES, ("HasRegions",), 0, None, 0, None, regions=2),
@@ -88,7 +89,7 @@ OPS: Tuple[OpDef, ...] = (
     OpDef(35, "AdjAccum", "ADJ_ACCUM", POST_AD_STAGES, ("WritesAdj", "SideEffect"), 1, 8, 0, 0),
     OpDef(36, "AdjZero", "ADJ_ZERO", POST_AD_STAGES, ("WritesAdj", "SideEffect"), 1, 5, 0, 0),
     OpDef(37, "AdjRead", "ADJ_READ", POST_AD_STAGES, (), 1, 5, 1, 1),
-    OpDef(38, "Copy", "COPY", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
+    OpDef(38, "Copy", "COPY", PRE_CORE_STAGES, ("Pure",), 1, 1, 1, 1),
     OpDef(39, "CheckIndex", "CHECK_INDEX", ALL_STAGES, ("MayThrow",), 1, 1, 1, 1),
     OpDef(40, "DotRun", "DOT_RUN", ALL_STAGES, ("Pure", "PassesPointers"), 4, 4, 1, 1),
 )
@@ -247,16 +248,14 @@ JIT_FNS: Tuple[Tuple[int, str], ...] = (
     (37, "UNARY_PULLBACK"),
     (38, "BINARY_VALUE"),
     (39, "BINARY_PULLBACK"),
-    (40, "REDUCE_VALUE"),
-    (41, "REDUCE_PULLBACK"),
-    (42, "DOT_VALUE"),
-    (43, "DOT_PULLBACK"),
-    (44, "BULK_ZERO"),
-    (45, "BULK_COPY"),
-    (46, "BULK_FILL"),
-    (47, "BULK_ADD_ADJ"),
-    (48, "BULK_GATHER"),
-    (49, "BULK_SCATTER_ADD"),
+    (40, "DOT_VALUE"),
+    (41, "DOT_PULLBACK"),
+    (42, "BULK_ZERO"),
+    (43, "BULK_COPY"),
+    (44, "BULK_FILL"),
+    (45, "BULK_ADD_ADJ"),
+    (46, "BULK_GATHER"),
+    (47, "BULK_SCATTER_ADD"),
 )
 
 # stanli_jit_special_id (stanli_jit.h).

@@ -15,6 +15,7 @@
 // (break, continue, return) are I32 pseudo-names in the same scopes, so the
 // If and loop merges carry them like any other variable.
 #include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/packet_unary.hpp>
 
@@ -8033,6 +8034,7 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     coalesce_versions(*m, fn);
     layout_values(*m);
   }
+  lower_to_core(*m);
   compact_pool(*m);
   assert_module_valid(*m, IrStage::Core, "finish_program");
   p->has_target = has_op(*m, {OpKind::TargetAdd});

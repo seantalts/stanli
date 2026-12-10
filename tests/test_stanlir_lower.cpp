@@ -10,6 +10,7 @@
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -1587,6 +1588,7 @@ void test_nested_runner() {
   auto prog = std::make_shared<StanLirProgram>();
   prog->plain_fn = fn;
   prog->ad = build_reverse_ad(*m, fn);
+  lower_to_core(*m);
   prog->ins = {LiveIn{"p", 3, true, true}};
   prog->module = m;
   StanLirRunner outer(prog, false);

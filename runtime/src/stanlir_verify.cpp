@@ -114,7 +114,8 @@ struct Verifier {
       if (f.role == FunctionRole::Bwd) continue;
       for (ValueId p : f.params)
         if (p.valid() && p.v < non_bwd_defs.size()) non_bwd_defs[p.v] = 1;
-      if (f.body.valid() && f.body.v < m.regions.size()) stack.push_back(f.body);
+      if (f.body.valid() && f.body.v < m.regions.size())
+        stack.push_back(f.body);
       while (!stack.empty()) {
         const RegionId r = stack.back();
         stack.pop_back();
@@ -136,7 +137,8 @@ struct Verifier {
           if (op.n_regions > 0 &&
               static_cast<size_t>(op.first_region) + op.n_regions <=
                   m.regions.size()) {
-            for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+            for (int k = 0; k < op.n_regions; ++k)
+              stack.push_back(op.region_id(k));
           }
         }
       }
@@ -268,9 +270,9 @@ struct Verifier {
       const Op op = m.op(oi);
       if (static_cast<size_t>(op.kind) >= kOpKindCount) {
         pop_scope();
-        return fail("invalid OpKind " +
-                        std::to_string(static_cast<uint16_t>(op.kind)),
-                    fn_id, r, oi);
+        return fail(
+            "invalid OpKind " + std::to_string(static_cast<uint16_t>(op.kind)),
+            fn_id, r, oi);
       }
       if (static_cast<size_t>(op.first_in) + op.n_in > m.operands.size()) {
         pop_scope();
@@ -298,8 +300,8 @@ struct Verifier {
       if (static_cast<int>(op.n_in) < tr.min_in ||
           (tr.max_in >= 0 && static_cast<int>(op.n_in) > tr.max_in)) {
         pop_scope();
-        return fail(std::string("op ") + op_kind_name(op.kind) + " has n_in=" +
-                        std::to_string(op.n_in) + " outside [" +
+        return fail(std::string("op ") + op_kind_name(op.kind) +
+                        " has n_in=" + std::to_string(op.n_in) + " outside [" +
                         std::to_string(tr.min_in) + ", " +
                         std::to_string(tr.max_in) + "]",
                     fn_id, r, oi);
@@ -307,9 +309,9 @@ struct Verifier {
       if (static_cast<int>(op.n_out) < tr.min_out ||
           (tr.max_out >= 0 && static_cast<int>(op.n_out) > tr.max_out)) {
         pop_scope();
-        return fail(std::string("op ") + op_kind_name(op.kind) + " has n_out=" +
-                        std::to_string(op.n_out) + " outside [" +
-                        std::to_string(tr.min_out) + ", " +
+        return fail(std::string("op ") + op_kind_name(op.kind) +
+                        " has n_out=" + std::to_string(op.n_out) +
+                        " outside [" + std::to_string(tr.min_out) + ", " +
                         std::to_string(tr.max_out) + "]",
                     fn_id, r, oi);
       }
@@ -346,7 +348,8 @@ struct Verifier {
           if (!in_scope[v.v]) {
             pop_scope();
             return fail("SSA dominance violation: ValueId " +
-                            std::to_string(v.v) + " used before definition or "
+                            std::to_string(v.v) +
+                            " used before definition or "
                             "out of lexical scope",
                         fn_id, r, oi);
           }
@@ -516,9 +519,10 @@ struct Verifier {
             }
             if (!any_comp) {
               pop_scope();
-              return fail("kCompensated backward CallKernel has no target "
-                          "with valid comp_cell",
-                          fn_id, r, oi);
+              return fail(
+                  "kCompensated backward CallKernel has no target "
+                  "with valid comp_cell",
+                  fn_id, r, oi);
             }
           }
           break;
@@ -562,7 +566,8 @@ struct Verifier {
             pop_scope();
             return fail("CheckIndex cannot carry kCompensated", fn_id, r, oi);
           }
-          if (op.sub != 0 && static_cast<size_t>(op.sub - 1) >= m.messages.size()) {
+          if (op.sub != 0 &&
+              static_cast<size_t>(op.sub - 1) >= m.messages.size()) {
             pop_scope();
             return fail("CheckIndex message index " +
                             std::to_string(op.sub - 1) +
@@ -638,9 +643,10 @@ struct Verifier {
             if ((op.law & kForBlock) != 0 && op.aux != 0 &&
                 op.aux - 1 >= m.regions.size()) {
               pop_scope();
-              return fail("kForReverse kForBlock forward body RegionId out of "
-                          "range",
-                          fn_id, r, oi);
+              return fail(
+                  "kForReverse kForBlock forward body RegionId out of "
+                  "range",
+                  fn_id, r, oi);
             }
           } else {
             if (op.n_in < 2) {
@@ -753,8 +759,7 @@ struct Verifier {
                                     m.in(op, k),
                                     rb.args[static_cast<size_t>(k)]) ||
                 !verify_yield_types(fn_id, ra_id, ra.ops.back(),
-                                    "While after-yield/before-arg",
-                                    m.in(ya, k),
+                                    "While after-yield/before-arg", m.in(ya, k),
                                     rb.args[static_cast<size_t>(k)])) {
               pop_scope();
               return false;
@@ -855,6 +860,12 @@ struct Verifier {
             return fail("invalid AdjMode sub " + std::to_string(op.sub), fn_id,
                         r, oi);
           }
+          if (stage == IrStage::Core &&
+              static_cast<AdjMode>(op.sub) == AdjMode::ReduceRule) {
+            pop_scope();
+            return fail("AdjMode::ReduceRule is illegal in stage Core", fn_id,
+                        r, oi);
+          }
           bool any_comp = false;
           for (int k = 0; k < op.n_in; ++k) {
             if (!adj_writes(op, k)) continue;
@@ -869,9 +880,10 @@ struct Verifier {
           }
           if (compensated && !any_comp) {
             pop_scope();
-            return fail("kCompensated AdjAccum has no target with valid "
-                        "comp_cell",
-                        fn_id, r, oi);
+            return fail(
+                "kCompensated AdjAccum has no target with valid "
+                "comp_cell",
+                fn_id, r, oi);
           }
           break;
         }
@@ -967,8 +979,7 @@ struct Verifier {
                           ") != n_adj_cells (" + std::to_string(f.n_adj_cells) +
                           ")",
                       fn_id, f.body);
-        if (f.n_adj < 0)
-          return fail("negative n_adj", fn_id, f.body);
+        if (f.n_adj < 0) return fail("negative n_adj", fn_id, f.body);
         for (uint32_t c : f.val_to_adj_cell) {
           if (c != kNone && c >= f.n_adj_cells)
             return fail("val_to_adj_cell entry " + std::to_string(c) +
@@ -978,9 +989,9 @@ struct Verifier {
         }
         for (uint32_t c = 0; c < f.n_adj_cells; ++c) {
           if (f.adj_cell_offset[c] < 0 || f.adj_cell_offset[c] > f.n_adj)
-            return fail("adj_cell_offset[" + std::to_string(c) +
-                            "] out of [0, n_adj]",
-                        fn_id, f.body);
+            return fail(
+                "adj_cell_offset[" + std::to_string(c) + "] out of [0, n_adj]",
+                fn_id, f.body);
         }
       }
       if (!f.comp_cell.empty()) {
@@ -1004,9 +1015,9 @@ struct Verifier {
     for (ValueId p : f.params) {
       if (!check_type(p, fn_id, f.body, {})) return false;
       if (defined[p.v])
-        return fail("duplicate function parameter ValueId " +
-                        std::to_string(p.v),
-                    fn_id, f.body);
+        return fail(
+            "duplicate function parameter ValueId " + std::to_string(p.v),
+            fn_id, f.body);
       defined[p.v] = 1;
       in_scope[p.v] = 1;
     }
@@ -1034,7 +1045,8 @@ struct Verifier {
     std::vector<RegionId> stack;
     for (const Function& f : m.functions) {
       if (f.role == FunctionRole::Bwd) continue;
-      if (f.body.valid() && f.body.v < m.regions.size()) stack.push_back(f.body);
+      if (f.body.valid() && f.body.v < m.regions.size())
+        stack.push_back(f.body);
     }
     while (!stack.empty()) {
       const RegionId r = stack.back();
@@ -1044,7 +1056,8 @@ struct Verifier {
       for (OpId oi : m.regions[r.v].ops) {
         const Op op = m.op(oi);
         if ((op.flags & kRequiresCompensatedAdjoint) != 0) {
-          for (int k = 0; k < op.n_out; ++k) required_vals.push_back(m.out(op, k));
+          for (int k = 0; k < op.n_out; ++k)
+            required_vals.push_back(m.out(op, k));
         }
         for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
       }
@@ -1077,7 +1090,8 @@ struct Verifier {
               const uint32_t c = bwd.val_to_adj_cell[target.v];
               if (!req_cells.count(c)) return;
               CellUpdate& u = updates[c];
-              if ((op.flags & kCompensated) != 0 && has_comp_cell(bwd, target)) {
+              if ((op.flags & kCompensated) != 0 &&
+                  has_comp_cell(bwd, target)) {
                 u.has_compensated = true;
               } else if (!u.uncomp_op.valid()) {
                 u.uncomp_op = oi;

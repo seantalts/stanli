@@ -66,13 +66,42 @@ inline std::vector<ir::Op> direct_ops(const ModelProgram& g) {
 }
 
 // Reduce ops of `op` (Sum, Min, Max, ...) with the grouping `grouping`
-// (Op::law), or any grouping when it is negative.
+// (Op::law), or any grouping when it is negative. Matches both pre-Core
+// OpKind::Reduce and post-Core CallKernel sites emitted by lower_to_core.
 inline int count_direct_reductions(const ModelProgram& g, ir::ReduceOp op,
                                    int grouping = -1) {
+  if (!g.program || !g.program->module) return 0;
+  const ir::Module& m = *g.program->module;
   int n = 0;
-  for (const ir::Op& o : direct_ops(g))
-    n += o.kind == ir::OpKind::Reduce && o.sub == (uint16_t)op &&
-         (grouping < 0 || o.law == grouping);
+  for (const ir::Op& o : direct_ops(g)) {
+    if (o.kind == ir::OpKind::Reduce) {
+      n += o.sub == (uint16_t)op && (grouping < 0 || o.law == grouping);
+      continue;
+    }
+    if (o.kind == ir::OpKind::CallKernel &&
+        o.sub == (uint16_t)ir::KernelCall::Forward && o.aux < m.sites.size()) {
+      const ir::KernelSite& s = m.sites[o.aux];
+      int site_op = -1, site_law = -1;
+      if (s.forward == &ir::reduce_short_lse_fwd_kernel) {
+        site_op = (int)ir::ReduceOp::LogSumExp;
+        site_law = 0;
+      } else if (s.forward == &ir::reduce_plain_sum_fwd_kernel) {
+        site_op = (int)ir::ReduceOp::Sum;
+        site_law = 0;
+      } else if (s.forward == &ir::reduce_plain_max_fwd_kernel) {
+        site_op = (int)ir::ReduceOp::Max;
+        site_law = 0;
+      } else if (s.forward == &ir::reduce_plain_min_fwd_kernel) {
+        site_op = (int)ir::ReduceOp::Min;
+        site_law = 0;
+      } else if (s.forward == &ir::reduce_generic_fwd_kernel &&
+                 s.idata.size() >= 2) {
+        site_op = s.idata[0];
+        site_law = s.idata[1];
+      }
+      if (site_op == (int)op && (grouping < 0 || site_law == grouping)) ++n;
+    }
+  }
   return n;
 }
 

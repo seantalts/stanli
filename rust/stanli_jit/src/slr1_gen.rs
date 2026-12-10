@@ -97,47 +97,47 @@ pub mod op {
 }
 
 pub const CORE_LEGAL: [bool; op::COUNT as usize] = [
-    true, // Const
-    true, // Arg
-    true, // Unary
-    true, // Binary
-    true, // Ternary
-    true, // Cmp
-    true, // Select
-    true, // Cast
-    true, // Extract
-    true, // Insert
-    true, // Gather
-    true, // ScatterAdd
-    true, // Broadcast
-    true, // Reshape
-    true, // Concat
-    true, // Reduce
-    true, // CallKernel
-    true, // For
-    true, // While
-    true, // If
-    true, // Yield
-    true, // TargetAdd
-    true, // Reject
-    true, // FatalError
-    true, // Print
-    true, // Rng
-    true, // TapePushF64
-    true, // TapePopF64
-    true, // TapePushBit
-    true, // TapePopBit
-    true, // TapePushTrip
-    true, // TapePopTrip
-    true, // TapeReadF64
-    true, // TapeReadBit
-    true, // TapeReadTrip
-    true, // AdjAccum
-    true, // AdjZero
-    true, // AdjRead
-    true, // Copy
-    true, // CheckIndex
-    true, // DotRun
+    true,  // Const
+    true,  // Arg
+    true,  // Unary
+    true,  // Binary
+    true,  // Ternary
+    true,  // Cmp
+    true,  // Select
+    true,  // Cast
+    true,  // Extract
+    true,  // Insert
+    true,  // Gather
+    true,  // ScatterAdd
+    true,  // Broadcast
+    true,  // Reshape
+    true,  // Concat
+    false, // Reduce
+    true,  // CallKernel
+    true,  // For
+    true,  // While
+    true,  // If
+    true,  // Yield
+    true,  // TargetAdd
+    true,  // Reject
+    true,  // FatalError
+    true,  // Print
+    true,  // Rng
+    true,  // TapePushF64
+    true,  // TapePopF64
+    true,  // TapePushBit
+    true,  // TapePopBit
+    true,  // TapePushTrip
+    true,  // TapePopTrip
+    true,  // TapeReadF64
+    true,  // TapeReadBit
+    true,  // TapeReadTrip
+    true,  // AdjAccum
+    true,  // AdjZero
+    true,  // AdjRead
+    false, // Copy
+    true,  // CheckIndex
+    true,  // DotRun
 ];
 
 pub mod un {
@@ -300,17 +300,15 @@ pub mod fns {
     pub const UNARY_PULLBACK: u32 = 37;
     pub const BINARY_VALUE: u32 = 38;
     pub const BINARY_PULLBACK: u32 = 39;
-    pub const REDUCE_VALUE: u32 = 40;
-    pub const REDUCE_PULLBACK: u32 = 41;
-    pub const DOT_VALUE: u32 = 42;
-    pub const DOT_PULLBACK: u32 = 43;
-    pub const BULK_ZERO: u32 = 44;
-    pub const BULK_COPY: u32 = 45;
-    pub const BULK_FILL: u32 = 46;
-    pub const BULK_ADD_ADJ: u32 = 47;
-    pub const BULK_GATHER: u32 = 48;
-    pub const BULK_SCATTER_ADD: u32 = 49;
-    pub const COUNT: u32 = 50;
+    pub const DOT_VALUE: u32 = 40;
+    pub const DOT_PULLBACK: u32 = 41;
+    pub const BULK_ZERO: u32 = 42;
+    pub const BULK_COPY: u32 = 43;
+    pub const BULK_FILL: u32 = 44;
+    pub const BULK_ADD_ADJ: u32 = 45;
+    pub const BULK_GATHER: u32 = 46;
+    pub const BULK_SCATTER_ADD: u32 = 47;
+    pub const COUNT: u32 = 48;
 }
 
 pub mod special {
@@ -347,12 +345,8 @@ pub const OP_FLAG_COMPENSATED: u8 = 1 << 5;
 pub const OP_FLAG_REQUIRES_COMPENSATED_ADJOINT: u8 = 1 << 6;
 pub const K_COMPENSATED: u8 = OP_FLAG_COMPENSATED;
 pub const FOLD_MIN_TERMS: i64 = 256;
-pub const PLAIN_SUM_MAX: i64 = 32;
-pub const SHORT_LSE_MAX: i64 = 8;
 pub const DYN_FORWARD: i64 = 1 << 16;
 pub const DYN_RANGE: u8 = 1 << 7;
 
 const _: () = assert!(K_COMPENSATED == define("STANLI_SLR1_OP_COMPENSATED") as u8);
-const _: () = assert!(PLAIN_SUM_MAX == define("STANLI_SLR1_PLAIN_SUM_MAX") as i64);
-const _: () = assert!(SHORT_LSE_MAX == define("STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX") as i64);
 const _: () = assert!(CORE_LEGAL.len() == op::COUNT as usize);

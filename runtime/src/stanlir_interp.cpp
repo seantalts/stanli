@@ -424,6 +424,16 @@ void run_message(const Module& m, int32_t kind, uint32_t aux,
 // call per element costs less than Eigen's array exp and redux on a few
 // elements.
 double short_log_sum_exp(const double* x, int64_t n) {
+  if (n == 2) {
+    const double a = x[0], b = x[1];
+    const bool b_gt = b > a;
+    const double m = b_gt ? b : a;
+    if (!std::isfinite(m)) [[unlikely]] {
+      return std::isnan(a) ? a : std::isnan(b) ? b : m;
+    }
+    const double lo = b_gt ? a : b;
+    return m + std::log(1.0 + std::exp(lo - m));
+  }
   if (n == 0) return -std::numeric_limits<double>::infinity();
   double m = x[0];
   for (int64_t k = 1; k < n; ++k)
@@ -830,6 +840,7 @@ class ExecT {
     return exec(oi, op);
   }
   [[gnu::always_inline]] int32_t exec_kernel(const Op& op);
+  [[gnu::noinline]] int32_t exec_kernel_noexcept(const Op& op);
   int32_t exec_block_for(OpId oi, const Op& op);
   OpId run_block(const Region& r, const uint8_t* mask);
   void block_if(const Op& op, const uint8_t* mask);
@@ -1100,13 +1111,14 @@ inline int32_t ExecT<kBlk, kProf>::exec(OpId oi, const Op& op) {
       std::fill(V(y), V(y) + L(y), V(x)[0]);
       return 0;
     }
-    case OpKind::Reshape:
-    case OpKind::Copy: {
+    case OpKind::Reshape: {
       const ValueId x = in(op, 0), y = out(op);
       if (L(x) != L(y)) throw std::logic_error("StanLIR: copy size mismatch");
       if (V(x) != V(y)) std::memcpy(V(y), V(x), (size_t)L(y) * sizeof(double));
       return 0;
     }
+    case OpKind::Copy:
+      throw std::logic_error("StanLIR: non-Core op Copy must be lowered");
     case OpKind::Concat: {
       double* yv = V(out(op));
       for (int k = 0; k < op.n_in; ++k) {
@@ -1116,14 +1128,8 @@ inline int32_t ExecT<kBlk, kProf>::exec(OpId oi, const Op& op) {
       }
       return 0;
     }
-    case OpKind::Reduce: {
-      const ValueId x = in(op, 0);
-      const double* xv = V(x);
-      const int64_t n = L(x);
-      const double r = reduce_value((ReduceOp)op.sub, op.law, op.aux, xv, n);
-      V(out(op))[0] = r;
-      return 0;
-    }
+    case OpKind::Reduce:
+      throw std::logic_error("StanLIR: non-Core op Reduce must be lowered");
     case OpKind::CallKernel:
     case OpKind::Rng: {
       if (op.flags & kCompensated) return exec_kernel_fold(op);
@@ -1335,7 +1341,9 @@ int32_t ExecT<kBlk, kProf>::exec_kernel_fold(const Op& op) {
   Saved saved[kMaxSaved];
   int n_saved = 0;
   int64_t total = 0;
+  const uint8_t adj_mask = m_.sites[op.aux].adjoint_mask;
   for (int k = 0; folds && k < op.law && k < op.n_in; ++k) {
+    if (((adj_mask >> k) & 1u) == 0) continue;
     const ValueId v = in(op, k);
     double* comp = comp_of(v);
     if (!comp) continue;
@@ -1586,16 +1594,9 @@ bool ExecT<kBlk, kProf>::fold_each(const Op& op) {
       }
       return true;
     }
-    case AdjMode::ReduceRule: {
-      const Acc c = acc(0);
-      const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2);
-      const int64_t n = L(dst);
-      std::vector<double> t((size_t)n, -0.0);
-      reduce_pullback((ReduceOp)op.aux, V(x), n, V(y)[0], V(in(op, 3))[0],
-                      t.data());
-      for (int64_t k = 0; k < n; ++k) c(k, t[(size_t)k]);
-      return true;
-    }
+    case AdjMode::ReduceRule:
+      throw std::logic_error(
+          "StanLIR: non-Core AdjMode::ReduceRule must be lowered");
     case AdjMode::DotRule: {
       const int64_t n = (int64_t)op.aux;
       const ValueId a = in(op, 2), b = in(op, 4);
@@ -1620,6 +1621,36 @@ bool ExecT<kBlk, kProf>::fold_each(const Op& op) {
 }
 
 template <bool kBlk, bool kProf>
+int32_t ExecT<kBlk, kProf>::exec_kernel_noexcept(const Op& op) {
+  const KernelSite& site = m_.sites[op.aux];
+  KernelCtx& ctx = f_.ctxs[op.aux];
+  ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
+  ctx.n_idata = (int64_t)site.idata.size();
+  const KernelCall call = (KernelCall)op.sub;
+  if (call == KernelCall::Forward) {
+    const int n = op.n_in;
+    for (int k = 0; k < n; ++k) ctx.in[k] = Desc{K(in(op, k)), L(in(op, k))};
+    ctx.n_in = n;
+    ctx.out = Desc{V(out(op, 0)), L(out(op, 0))};
+    site.forward(ctx);
+  } else {
+    const int n = op.law;
+    const int k_out = (op.n_in - 2 * n) / 2;
+    for (int k = 0; k < n; ++k) {
+      const ValueId orig = in(op, k), val = in(op, n + k);
+      ctx.in[k] = Desc{K(val), L(val)};
+      const bool receives = has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
+      ctx.in_adj[k] = Desc{receives ? adj_target(orig) : nullptr, L(orig)};
+    }
+    ctx.n_in = n;
+    const ValueId val0 = in(op, 2 * n + k_out);
+    ctx.out = Desc{V(val0), L(val0)};
+    site.backward(ctx);
+  }
+  return 0;
+}
+
+template <bool kBlk, bool kProf>
 inline int32_t ExecT<kBlk, kProf>::exec_kernel(const Op& op) {
   if (op.kind == OpKind::CallKernel &&
       op.sub >= (uint16_t)KernelCall::DensityBackwardPop) {
@@ -1627,6 +1658,7 @@ inline int32_t ExecT<kBlk, kProf>::exec_kernel(const Op& op) {
     return 0;
   }
   const KernelSite& site = m_.sites[op.aux];
+  if (site.opcode == STANLI_JIT_SITE_NOEXCEPT) return exec_kernel_noexcept(op);
   KernelCtx& ctx = f_.ctxs[op.aux];
   ctx.variant = site.variant;
   ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
@@ -2867,14 +2899,9 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
       }
       return;
     }
-    case AdjMode::ReduceRule: {
-      const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2);
-      const double t = V(in(op, 3))[0];
-      double* c = adj_target(dst);
-      const int64_t n = L(dst);
-      reduce_pullback((ReduceOp)op.aux, V(x), n, V(y)[0], t, c);
-      return;
-    }
+    case AdjMode::ReduceRule:
+      throw std::logic_error(
+          "StanLIR: non-Core AdjMode::ReduceRule must be lowered");
     case AdjMode::DotRule: {
       const int64_t n = (int64_t)op.aux;
       const ValueId a = in(op, 2), b = in(op, 4);
@@ -2903,6 +2930,92 @@ double reduce_row_value(ReduceOp op, uint8_t law, uint32_t aux, const double* x,
 void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
                          double t, double* c) {
   reduce_pullback(op, x, n, y, t, c);
+}
+
+void reduce_short_lse_fwd_kernel(KernelCtx& ctx) noexcept {
+  ctx.out.data[0] = short_log_sum_exp(ctx.in[0].data, ctx.in[0].len);
+}
+
+void reduce_short_lse_bwd_kernel(KernelCtx& ctx) noexcept {
+  double* c = ctx.in_adj[0].data;
+  if (!c) return;
+  const double* x = ctx.in[0].data;
+  const int64_t n = ctx.in_adj[0].len;
+  const double y = ctx.out.data[0];
+  const double t = ctx.in[1].data[0];
+  if (n == 2) {
+    c[0] += t * std::exp(x[0] - y);
+    c[1] += t * std::exp(x[1] - y);
+    return;
+  }
+  for (int64_t k = 0; k < n; ++k) c[k] += t * std::exp(x[k] - y);
+}
+
+void reduce_plain_sum_fwd_kernel(KernelCtx& ctx) noexcept {
+  const double* x = ctx.in[0].data;
+  const int64_t n = ctx.in[0].len;
+  double s = 0.0;
+  for (int64_t k = 0; k < n; ++k) s += x[k];
+  ctx.out.data[0] = s;
+}
+
+void reduce_sum_bwd_kernel(KernelCtx& ctx) noexcept {
+  double* c = ctx.in_adj[0].data;
+  if (!c) return;
+  const int64_t n = ctx.in_adj[0].len;
+  const double t = ctx.in[1].data[0];
+  for (int64_t k = 0; k < n; ++k) c[k] += t;
+}
+
+void reduce_plain_max_fwd_kernel(KernelCtx& ctx) noexcept {
+  const double* x = ctx.in[0].data;
+  const int64_t n = ctx.in[0].len;
+  double r = -std::numeric_limits<double>::infinity();
+  if (n > 0) r = x[0];
+  for (int64_t k = 1; k < n; ++k)
+    if (x[k] > r) r = x[k];
+  ctx.out.data[0] = r;
+}
+
+void reduce_plain_min_fwd_kernel(KernelCtx& ctx) noexcept {
+  const double* x = ctx.in[0].data;
+  const int64_t n = ctx.in[0].len;
+  double r = std::numeric_limits<double>::infinity();
+  if (n > 0) r = x[0];
+  for (int64_t k = 1; k < n; ++k)
+    if (x[k] < r) r = x[k];
+  ctx.out.data[0] = r;
+}
+
+void reduce_extrema_bwd_kernel(KernelCtx& ctx) noexcept {
+  double* c = ctx.in_adj[0].data;
+  if (!c) return;
+  const double* x = ctx.in[0].data;
+  const int64_t n = ctx.in_adj[0].len;
+  const double y = ctx.out.data[0];
+  const double t = ctx.in[1].data[0];
+  for (int64_t k = 0; k < n; ++k) {
+    const double xv = x[k];
+    if (xv == y || (std::isnan(xv) && std::isnan(y))) {
+      c[k] += t;
+      break;
+    }
+  }
+}
+
+void reduce_generic_fwd_kernel(KernelCtx& ctx) noexcept {
+  const auto op = static_cast<ReduceOp>(ctx.idata[0]);
+  const auto law = static_cast<uint8_t>(ctx.idata[1]);
+  const auto aux = static_cast<uint32_t>(ctx.idata[2]);
+  ctx.out.data[0] = reduce_value(op, law, aux, ctx.in[0].data, ctx.in[0].len);
+}
+
+void reduce_generic_bwd_kernel(KernelCtx& ctx) noexcept {
+  double* c = ctx.in_adj[0].data;
+  if (!c) return;
+  const auto op = static_cast<ReduceOp>(ctx.idata[0]);
+  reduce_pullback(op, ctx.in[0].data, ctx.in_adj[0].len, ctx.out.data[0],
+                  ctx.in[1].data[0], c);
 }
 
 namespace {
@@ -3071,9 +3184,9 @@ void InterpRunner::fill_args() {
 // InterpRunner
 
 InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
-                           uint32_t wa_fn)
+                           uint32_t wa_fn, bool verify_core)
     : m_(m), ad_(ad), lp_fn_(logprob_fn), wa_fn_(wa_fn) {
-  assert_module_valid(m_, IrStage::Core, "InterpRunner");
+  if (verify_core) assert_module_valid(m_, IrStage::Core, "InterpRunner");
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before running");
   vals_.assign((size_t)m.n_vals, 0.0);
@@ -3777,27 +3890,6 @@ extern "C" void jit_binary_pullback(uint32_t op, uint32_t law, double a,
     adj[0] = adj[1] = std::numeric_limits<double>::quiet_NaN();
   }
 }
-extern "C" int32_t jit_reduce_value(stanli_jit_frame* frame, uint32_t op,
-                                    uint32_t law, uint32_t aux, const double* x,
-                                    int64_t n, double* y) noexcept {
-  try {
-    *y = stanli::ir::reduce_value((stanli::ir::ReduceOp)op, (uint8_t)law, aux,
-                                  x, n);
-    return 0;
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-}
-extern "C" void jit_reduce_pullback(uint32_t op, const double* x, int64_t n,
-                                    double y, double seed,
-                                    double* adj) noexcept {
-  try {
-    stanli::ir::reduce_pullback((stanli::ir::ReduceOp)op, x, n, y, seed, adj);
-  } catch (...) {
-    for (int64_t k = 0; k < n; ++k)
-      adj[k] = std::numeric_limits<double>::quiet_NaN();
-  }
-}
 
 extern "C" double jit_dot_value(const double* a, const double* b, int64_t n,
                                 uint32_t variant) noexcept {
@@ -3903,8 +3995,6 @@ STANLI_JIT_CHECK_FN(jit_unary_value, stanli_jit_unary_value_fn);
 STANLI_JIT_CHECK_FN(jit_unary_pullback, stanli_jit_unary_pullback_fn);
 STANLI_JIT_CHECK_FN(jit_binary_value, stanli_jit_binary_value_fn);
 STANLI_JIT_CHECK_FN(jit_binary_pullback, stanli_jit_binary_pullback_fn);
-STANLI_JIT_CHECK_FN(jit_reduce_value, stanli_jit_reduce_value_fn);
-STANLI_JIT_CHECK_FN(jit_reduce_pullback, stanli_jit_reduce_pullback_fn);
 STANLI_JIT_CHECK_FN(jit_dot_value, stanli_jit_dot_value_fn);
 STANLI_JIT_CHECK_FN(jit_dot_pullback, stanli_jit_dot_pullback_fn);
 STANLI_JIT_CHECK_FN(jit_bulk_zero, stanli_jit_bulk_zero_fn);
@@ -3917,12 +4007,11 @@ STANLI_JIT_CHECK_FN(jit_bulk_scatter_add, stanli_jit_bulk_index_fn);
 static_assert(STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
                   STANLI_JIT_FN_MESSAGE_SPEC == 33 &&
                   STANLI_JIT_FN_CALL_KERNEL_DYN == 34 &&
-                  STANLI_JIT_FN_REDUCE_PULLBACK == 41 &&
-                  STANLI_JIT_FN_DOT_PULLBACK == 43 &&
-                  STANLI_JIT_FN_BULK_ZERO == 44 &&
-                  STANLI_JIT_FN_BULK_ADD_ADJ == 47 &&
-                  STANLI_JIT_FN_BULK_SCATTER_ADD == 49 &&
-                  STANLI_JIT_FN_COUNT == 50,
+                  STANLI_JIT_FN_DOT_PULLBACK == 41 &&
+                  STANLI_JIT_FN_BULK_ZERO == 42 &&
+                  STANLI_JIT_FN_BULK_ADD_ADJ == 45 &&
+                  STANLI_JIT_FN_BULK_SCATTER_ADD == 47 &&
+                  STANLI_JIT_FN_COUNT == 48,
               "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "frame offsets changed: update rust/stanli_jit/src/slr1.rs");
@@ -3979,8 +4068,6 @@ extern "C" const void* const* stanli_jit_default_fns() noexcept {
       fn_ptr(&jit_unary_pullback),
       fn_ptr(&jit_binary_value),
       fn_ptr(&jit_binary_pullback),
-      fn_ptr(&jit_reduce_value),
-      fn_ptr(&jit_reduce_pullback),
       fn_ptr(&jit_dot_value),
       fn_ptr(&jit_dot_pullback),
       fn_ptr(&jit_bulk_zero),

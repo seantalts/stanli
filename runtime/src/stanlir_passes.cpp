@@ -1223,7 +1223,8 @@ class FoldEvaluator {
     layout(ops);
     AdResult ad;
     ad.fwd_fn = fn_;
-    runner_ = std::make_unique<InterpRunner>(m, ad);
+    runner_ = std::make_unique<InterpRunner>(m, ad, kNone, kNone,
+                                             /*verify_core=*/false);
     runner_->set_print_sink(&sink_);
     if (data) runner_->set_data(data);
   }
@@ -1240,6 +1241,13 @@ class FoldEvaluator {
   // The gradient path (values_only off), whose bits the Fwd computes.
   bool run(const vector<OpId>& ops) {
     if (evals_) *evals_ += (int64_t)ops.size();
+    if (contains_non_core(ops)) {
+      IrFrame& f = runner_->frame();
+      f.tape.reset();
+      f.lp = 0.0;
+      f.exception = nullptr;
+      return run_high_ops(ops);
+    }
     m_.region(region_).ops = ops;
     const double none = 0.0;
     try {
@@ -1253,10 +1261,7 @@ class FoldEvaluator {
   // throws.
   bool run_one(OpId oi) {
     if (evals_) ++*evals_;
-    IrFrame& f = runner_->frame();
-    if (interpret_op(m_, fn_, f, oi) == 0) return true;
-    f.exception = nullptr;
-    return false;
+    return run_leaf(oi);
   }
   // Runs op `oi` as run_one does, a loop or an If op by op, each op run
   // taking one from *budget; false when an op throws or *budget runs out.
@@ -1316,6 +1321,155 @@ class FoldEvaluator {
   }
 
  private:
+  bool contains_non_core_op(OpId oi) const {
+    const Op o = m_.op(oi);
+    if (!op_legal_in(o.kind, kStageCore)) return true;
+    for (int r = 0; r < o.n_regions; ++r)
+      if (contains_non_core(m_.region(o, r).ops)) return true;
+    return false;
+  }
+  bool contains_non_core(const vector<OpId>& ops) const {
+    for (OpId oi : ops)
+      if (contains_non_core_op(oi)) return true;
+    return false;
+  }
+  bool run_leaf(OpId oi) {
+    const Op o = m_.op(oi);
+    IrFrame& f = runner_->frame();
+    if (o.kind == OpKind::Copy) {
+      const ValueId x = m_.in(o, 0), y = m_.out(o, 0);
+      const int64_t n = m_.types[y.v].size();
+      if (m_.types[x.v].size() != n) return false;
+      double* dst = f.vals + m_.val_offset[y.v];
+      const double* src = f.vals + m_.val_offset[x.v];
+      if (dst != src) std::memcpy(dst, src, (size_t)n * sizeof(double));
+      return true;
+    }
+    if (o.kind == OpKind::Reduce) {
+      const ValueId x = m_.in(o, 0), y = m_.out(o, 0);
+      const double* xv = f.vals + m_.val_offset[x.v];
+      const int64_t n = m_.types[x.v].size();
+      try {
+        f.vals[m_.val_offset[y.v]] =
+            reduce_row_value((ReduceOp)o.sub, o.law, o.aux, xv, n);
+        return true;
+      } catch (...) {
+        return false;
+      }
+    }
+    if (interpret_op(m_, fn_, f, oi) == 0) return true;
+    f.exception = nullptr;
+    return false;
+  }
+  void copy_val(ValueId dst, ValueId src) {
+    IrFrame& f = runner_->frame();
+    const int64_t n = m_.types[dst.v].size();
+    double* d = f.vals + m_.val_offset[dst.v];
+    const double* s = f.vals + m_.val_offset[src.v];
+    if (d != s) std::memcpy(d, s, (size_t)n * sizeof(double));
+  }
+  bool run_high_region(RegionId r, OpId& yield_id) {
+    yield_id = OpId{};
+    for (OpId oi : m_.region(r).ops) {
+      const Op o = m_.op(oi);
+      if (o.kind == OpKind::Yield) {
+        yield_id = oi;
+        return true;
+      }
+      if (!run_high_op(oi)) return false;
+    }
+    return true;
+  }
+  bool run_high_op(OpId oi) {
+    const Op o = m_.op(oi);
+    if (!is_control(o.kind)) return run_leaf(oi);
+    if (!contains_non_core_op(oi)) return run_leaf(oi);
+    IrFrame& f = runner_->frame();
+    if (o.kind == OpKind::If) {
+      const bool take_then = f.vals[m_.val_offset[m_.in(o, 0).v]] != 0.0;
+      OpId yid;
+      if (!run_high_region(o.region_id(take_then ? 0 : 1), yid)) return false;
+      if (o.n_out > 0) {
+        if (!yid.valid()) return false;
+        const Op y = m_.op(yid);
+        for (int k = 0; k < o.n_out; ++k) copy_val(m_.out(o, k), m_.in(y, k));
+      }
+      return true;
+    }
+    if (o.kind == OpKind::For) {
+      const int64_t lo = (int64_t)f.vals[m_.val_offset[m_.in(o, 0).v]];
+      const int64_t hi = (int64_t)f.vals[m_.val_offset[m_.in(o, 1).v]];
+      const int64_t trip = std::max<int64_t>(0, hi - lo + 1);
+      const Region& body = m_.region(o, 0);
+      const size_t n_carried = body.args.size() - 1;
+      for (size_t k = 0; k < n_carried; ++k)
+        copy_val(body.args[1 + k], m_.in(o, (int)(2 + k)));
+      vector<vector<double>> scratch(n_carried);
+      for (int64_t t = 0; t < trip; ++t) {
+        f.vals[m_.val_offset[body.args[0].v]] = (double)(lo + t);
+        OpId yid;
+        if (!run_high_region(o.region_id(0), yid)) return false;
+        if (n_carried > 0) {
+          if (!yid.valid()) return false;
+          const Op y = m_.op(yid);
+          for (size_t k = 0; k < n_carried; ++k) {
+            const ValueId src = m_.in(y, (int)k);
+            const double* p = f.vals + m_.val_offset[src.v];
+            scratch[k].assign(p, p + m_.types[src.v].size());
+          }
+          for (size_t k = 0; k < n_carried; ++k)
+            set(body.args[1 + k], scratch[k].data());
+        }
+      }
+      for (size_t k = 0; k < n_carried; ++k)
+        copy_val(m_.out(o, (int)k), body.args[1 + k]);
+      return true;
+    }
+    // While
+    const Region& before = m_.region(o, 0);
+    const Region& after = m_.region(o, 1);
+    for (int k = 0; k < o.n_in; ++k)
+      copy_val(before.args[(size_t)k], m_.in(o, k));
+    vector<vector<double>> scratch;
+    for (;;) {
+      OpId yb_id;
+      if (!run_high_region(o.region_id(0), yb_id) || !yb_id.valid())
+        return false;
+      const Op yb = m_.op(yb_id);
+      const bool go = f.vals[m_.val_offset[m_.in(yb, 0).v]] != 0.0;
+      if (!go) {
+        for (int j = 0; j < o.n_out; ++j)
+          copy_val(m_.out(o, j), m_.in(yb, 1 + j));
+        return true;
+      }
+      scratch.resize(after.args.size());
+      for (size_t j = 0; j < after.args.size(); ++j) {
+        const ValueId src = m_.in(yb, (int)(1 + j));
+        const double* p = f.vals + m_.val_offset[src.v];
+        scratch[j].assign(p, p + m_.types[src.v].size());
+      }
+      for (size_t j = 0; j < after.args.size(); ++j)
+        set(after.args[j], scratch[j].data());
+      OpId ya_id;
+      if (!run_high_region(o.region_id(1), ya_id) || !ya_id.valid())
+        return false;
+      const Op ya = m_.op(ya_id);
+      scratch.resize(before.args.size());
+      for (size_t k = 0; k < before.args.size(); ++k) {
+        const ValueId src = m_.in(ya, (int)k);
+        const double* p = f.vals + m_.val_offset[src.v];
+        scratch[k].assign(p, p + m_.types[src.v].size());
+      }
+      for (size_t k = 0; k < before.args.size(); ++k)
+        set(before.args[k], scratch[k].data());
+    }
+  }
+  bool run_high_ops(const vector<OpId>& ops) {
+    for (OpId oi : ops)
+      if (!run_high_op(oi)) return false;
+    return true;
+  }
+
   // Storage of its own for each value that `ops` (and the regions in them)
   // read or define, as layout_values gives every value; the others are
   // never run and share offset 0. A module's other values may be many and

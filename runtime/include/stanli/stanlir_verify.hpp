@@ -54,8 +54,7 @@ bool verify_function(const Module& m, FuncId fn_id, IrStage stage,
 // When verify_ir_enabled() is true, verifies `m` (or `fn_id`) and emits a
 // diagnostic and aborts loudly with the exact pass name, stage, function,
 // region, and OpId on any violation.
-void assert_module_valid(const Module& m, IrStage stage,
-                         const char* pass_name);
+void assert_module_valid(const Module& m, IrStage stage, const char* pass_name);
 void assert_function_valid(const Module& m, FuncId fn_id, IrStage stage,
                            const char* pass_name);
 

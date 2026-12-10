@@ -651,9 +651,6 @@ fn callouts() -> Vec<usize> {
         cb_unary_value as extern "C" fn(*mut u8, u32, f64, *mut f64) -> i32 as usize;
     t[fns::BINARY_VALUE as usize] =
         cb_binary_value as extern "C" fn(*mut u8, u32, f64, f64, *mut f64) -> i32 as usize;
-    t[fns::REDUCE_VALUE as usize] = cb_reduce_value
-        as extern "C" fn(*mut u8, u32, u32, u32, *const f64, i64, *mut f64) -> i32
-        as usize;
     t[fns::BULK_ZERO as usize] = cb_bulk_zero as extern "C" fn(*mut f64, i64) as usize;
     t[fns::BULK_COPY as usize] = cb_bulk_copy as extern "C" fn(*mut f64, *const f64, i64) as usize;
     t[fns::BULK_FILL as usize] = cb_bulk_fill as extern "C" fn(*mut f64, f64, i64) as usize;
@@ -775,23 +772,6 @@ extern "C" fn cb_unary_value(frame: *mut u8, op: u32, x: f64, y: *mut f64) -> i3
 extern "C" fn cb_binary_value(frame: *mut u8, op: u32, a: f64, b: f64, y: *mut f64) -> i32 {
     tf(frame).errors.push(format!("binary {op} {a} {b}"));
     unsafe { *y = a * 10.0 + b };
-    0
-}
-extern "C" fn cb_reduce_value(
-    frame: *mut u8,
-    op: u32,
-    law: u32,
-    aux: u32,
-    x: *const f64,
-    n: i64,
-    y: *mut f64,
-) -> i32 {
-    // SAFETY: x points at the reduced value's n slots.
-    let xs = unsafe { std::slice::from_raw_parts(x, n as usize) };
-    tf(frame)
-        .errors
-        .push(format!("reduce op={op} law={law} aux={aux} {xs:?}"));
-    unsafe { *y = xs.iter().rev().sum() };
     0
 }
 
@@ -1421,7 +1401,7 @@ fn abi_matches_the_header() {
         "} stanli_jit_fn_id;",
         "STANLI_JIT_FN_",
     );
-    let want: [(&str, u32); 51] = [
+    let want: [(&str, u32); 49] = [
         ("CALL_KERNEL", fns::CALL_KERNEL),
         ("TAPE_GROW", fns::TAPE_GROW),
         ("REJECT", fns::REJECT),
@@ -1462,8 +1442,6 @@ fn abi_matches_the_header() {
         ("UNARY_PULLBACK", fns::UNARY_PULLBACK),
         ("BINARY_VALUE", fns::BINARY_VALUE),
         ("BINARY_PULLBACK", fns::BINARY_PULLBACK),
-        ("REDUCE_VALUE", fns::REDUCE_VALUE),
-        ("REDUCE_PULLBACK", fns::REDUCE_PULLBACK),
         ("DOT_VALUE", fns::DOT_VALUE),
         ("DOT_PULLBACK", fns::DOT_PULLBACK),
         ("BULK_ZERO", fns::BULK_ZERO),
@@ -1646,7 +1624,7 @@ fn messages_pass_their_operands() {
 
 /// Ops whose bits come from the interpreter call its functions: a table
 /// unary passes its row in bits 16..31, a failing call stops the entry,
-/// and log_sum_exp and grouped reductions go to the runtime.
+/// and log_sum_exp goes to the runtime.
 #[test]
 fn runtime_values_are_called_out() {
     const U_TABLE: u16 = 31;
@@ -1658,13 +1636,9 @@ fn runtime_values_are_called_out() {
         let y = b.scalar();
         b.emit(op::UNARY, U_TABLE, 0, &[x], &[y], 0, 0, 40);
         let z = b.binary(B_LSE, y, x);
-        let v = b.arg(4, 0);
-        let r = b.scalar();
-        b.emit(op::REDUCE, 0, 2, &[v], &[r], 0, 0, 1); // grouped sum
         b.target_add(z);
-        b.target_add(r);
         b.entries[0] = fwd;
-        let (rc, t) = run_once(&b, &[1.0, 2.0, 3.0, 4.0], &|_| {});
+        let (rc, t) = run_once(&b, &[], &|_| {});
         if x0 < 0.0 {
             assert_eq!(rc, 1);
             assert_eq!(t.errors, vec![format!("unary {:#x} -2", 31 | (40 << 16))]);
@@ -1676,10 +1650,9 @@ fn runtime_values_are_called_out() {
             vec![
                 format!("unary {:#x} 2", 31 | (40 << 16)),
                 "binary 17 42 2".to_string(),
-                "reduce op=0 law=2 aux=1 [1.0, 2.0, 3.0, 4.0]".to_string(),
             ]
         );
-        assert_eq!(t.f.lp, (42.0 * 10.0 + 2.0) + 10.0);
+        assert_eq!(t.f.lp, 42.0 * 10.0 + 2.0);
     }
 }
 
@@ -1861,9 +1834,7 @@ fn sourced(pinned: bool) -> (Builder, Vec<u32>) {
     let x = b.arg(N, 0);
     let idx = b.arg(5, N as u32);
     let p = b.emit1(op::BINARY, B_MUL, &[c, x], N);
-    let s = b.scalar();
-    b.emit(op::REDUCE, 0, 0, &[p], &[s], 0, 0, 0);
-    b.target_add(s);
+    b.target_add(p);
     let i3 = b.konst(3.0);
     let e = b.extract(c, i3);
     b.target_add(e);
@@ -2257,7 +2228,7 @@ fn jacobian_pair(zero: Option<Vec<(i64, i64)>>) -> (Builder, i64) {
     let p1 = b.extract(p, i1);
     let y0 = b.binary(B_MUL, p0, p1);
     let y1 = b.binary(B_MUL, p0, p0);
-    let y2 = b.emit1(op::COPY, 0, &[p1], 1);
+    let y2 = b.emit1(op::RESHAPE, 0, &[p1], 1);
     b.functions[fwd as usize].params = vec![p];
     b.functions[fwd as usize].results = vec![y0, y1, y2];
     let bwd = b.begin_function();
@@ -2393,103 +2364,58 @@ fn jacobian_requests_are_checked() {
     assert_eq!(compile(&single).0, crate::ERR_BAD_IR);
 }
 
-// ---- short log_sum_exp -----------------------------------------------------
+// ---- Core stage decode enforcement -----------------------------------------
 
-const R_LOG_SUM_EXP: u16 = 3;
-const A_REDUCE_RULE: u16 = 12;
-
-/// The interpreter's short_log_sum_exp (stanlir_interp.cpp), with the
-/// callouts' exp and log.
-fn short_lse(x: &[f64]) -> f64 {
-    let Some(&first) = x.first() else {
-        return f64::NEG_INFINITY;
-    };
-    let mut m = first;
-    for &v in &x[1..] {
-        if v > m {
-            m = v;
-        }
-    }
-    if !m.is_finite() {
-        return x.iter().copied().find(|v| v.is_nan()).unwrap_or(m);
-    }
-    let mut s = 0.0;
-    for &v in x {
-        s += (v - m).exp();
-    }
-    m + s.ln()
-}
-
-extern "C" fn cb_reduce_pullback(_: u32, _: *const f64, _: i64, _: f64, _: f64, _: *mut f64) {
-    // Records nothing it could report: a frame is not passed. The test
-    // detects the call by the adjoints it leaves unchanged.
-}
-
-/// A log_sum_exp of at most 8 elements runs inline, forward and pullback,
-/// with the interpreter's short_log_sum_exp and its rule c[k] += t * exp(x[k]
-/// - y), bit for bit, and without a reduction callout.
 #[test]
-fn short_log_sum_exp_runs_inline() {
-    let inf = f64::INFINITY;
-    let mut cases: Vec<Vec<f64>> = vec![
-        vec![0.3, -1.2, 2.5, 0.0],
-        vec![-inf, -inf, -inf, -inf],
-        vec![1.0, inf, 0.0, 2.0],
-        vec![f64::NAN, 1.0, 2.0, 3.0],
-        vec![1.0, f64::NAN, 2.0, 3.0],
-        vec![700.0, -700.0, 5.0, 1.0],
-        vec![inf, f64::NAN],
-        vec![-inf, f64::NAN],
-        vec![1.0, inf, f64::NAN],
-        vec![f64::NAN, inf],
-        vec![1.0, -inf, f64::NAN, 2.0],
-    ];
-    for n in [1, 2, 5, 8] {
-        cases.push(noise(n as u64, n).iter().map(|v| 30.0 * v).collect());
-    }
-    let mut table = callouts();
-    table[fns::REDUCE_PULLBACK as usize] =
-        cb_reduce_pullback as extern "C" fn(u32, *const f64, i64, f64, f64, *mut f64) as usize;
-    for xs in &cases {
-        let n = xs.len() as i32;
+fn non_core_ops_rejected_at_decode() {
+    // OpKind::Copy must be rejected in Core stage.
+    {
         let mut b = Builder::new();
         let fwd = b.begin_function();
-        let x = b.arg(n, 0);
+        let x = b.arg(2, 0);
+        let _y = b.emit1(op::COPY, 0, &[x], 2);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let (code, msg) = crate::slr1::decode(&slr).expect_err("Copy must fail Core decode");
+        assert_eq!(code, crate::ERR_BAD_IR);
+        assert!(msg.contains("Core"), "got: {msg}");
+    }
+    // OpKind::Reduce must be rejected in Core stage.
+    {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(4, 0);
         let y = b.scalar();
-        b.emit(op::REDUCE, R_LOG_SUM_EXP, 0, &[x], &[y], 0, 0, 0);
-        b.target_add(y);
+        b.emit(op::REDUCE, 3, 0, &[x], &[y], 0, 0, 0);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let (code, msg) = crate::slr1::decode(&slr).expect_err("Reduce must fail Core decode");
+        assert_eq!(code, crate::ERR_BAD_IR);
+        assert!(msg.contains("Core"), "got: {msg}");
+    }
+    // AdjMode::ReduceRule must be rejected in Core stage.
+    {
+        let mut b = Builder::new();
         let bwd = b.begin_function();
-        let t = b.konst(0.75);
+        let x = b.arg(4, 0);
+        let y = b.konst(1.0);
+        let t = b.konst(0.5);
         b.emit(
             op::ADJ_ACCUM,
-            A_REDUCE_RULE,
+            crate::slr1_gen::adj::REDUCE_RULE,
             0,
             &[x, x, y, t],
             &[],
             0,
             0,
-            R_LOG_SUM_EXP as u32,
+            3,
         );
         b.cells(bwd, &[x]);
-        b.entries[0] = fwd;
         b.entries[1] = bwd;
-        let n_adj = b.functions[bwd as usize].n_adj;
-        let j = jit(&b.serialize(&offsets()), 2);
-        let mut f = TestFrame::new(&b, n_adj, xs.clone(), &table);
-        assert_eq!(f.run(&j, 0), 0);
-        assert_eq!(f.run(&j, 1), 0);
-        assert!(f.errors.is_empty(), "{xs:?}: {:?}", f.errors);
-        let want = short_lse(xs);
-        assert_eq!(
-            f.f.lp.is_nan(),
-            xs.iter().any(|v| v.is_nan()),
-            "{xs:?}: a NaN element gives a NaN value"
-        );
-        assert_eq!(f.f.lp.to_bits(), want.to_bits(), "{xs:?}");
-        for (k, &v) in xs.iter().enumerate() {
-            let c = 0.0 + 0.75 * (v - want).exp();
-            assert_eq!(f.adj[k].to_bits(), c.to_bits(), "{xs:?} adjoint {k}");
-        }
+        let slr = b.serialize(&offsets());
+        let (code, msg) = crate::slr1::decode(&slr).expect_err("ReduceRule must fail Core decode");
+        assert_eq!(code, crate::ERR_BAD_IR);
+        assert!(msg.contains("Core"), "got: {msg}");
     }
 }
 

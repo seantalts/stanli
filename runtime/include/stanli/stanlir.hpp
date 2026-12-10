@@ -453,6 +453,17 @@ double reduce_row_value(ReduceOp op, uint8_t law, uint32_t aux, const double* x,
 void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
                          double t, double* c);
 
+// Specialized noexcept Core kernels for lowered Reduce and ReduceRule ops.
+void reduce_short_lse_fwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_short_lse_bwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_plain_sum_fwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_sum_bwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_plain_max_fwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_plain_min_fwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_extrema_bwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_generic_fwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_generic_bwd_kernel(KernelCtx& ctx) noexcept;
+
 // log1m, log_sum_exp, log_diff_exp, multiply_log and log_mix by
 // STANLI_JIT_SPECIAL_* id: the value, and the partials times t added to
 // adj[0..2], as the interpreter and generated code compute them.
@@ -905,7 +916,7 @@ class OpProfile;
 class InterpRunner {
  public:
   InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn = kNone,
-               uint32_t wa_fn = kNone);
+               uint32_t wa_fn = kNone, bool verify_core = true);
   InterpRunner(const InterpRunner&) = delete;
   InterpRunner& operator=(const InterpRunner&) = delete;
 

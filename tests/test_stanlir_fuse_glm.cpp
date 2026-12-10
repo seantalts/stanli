@@ -24,6 +24,7 @@
 #include <stanli/row_kernel.hpp>
 #include <stanli/threading.hpp>
 #include "oplist.hpp"
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_model_runner.hpp>
@@ -1366,6 +1367,7 @@ std::shared_ptr<ir::StanLirProgram> program_of(const GlmFn& I) {
   p->kind = ir::ProgramKind::Island;
   p->plain_fn = I.fn;
   p->ad = ir::build_reverse_ad(*m, I.fn);
+  ir::lower_to_core(*m);
   p->ins = I.ins;
   p->has_target = true;
   for (uint32_t oi = 0; oi < m->num_ops(); ++oi) {

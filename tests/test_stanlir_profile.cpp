@@ -7,6 +7,7 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_profile.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -42,6 +43,7 @@ std::shared_ptr<Model> make(const std::function<void(Builder&)>& body,
       if (op.kind == OpKind::For) M->m.set_op_law(id, op.law | kForBlock);
     }
   M->ad = build_reverse_ad(M->m, M->lp);
+  lower_to_core(M->m);
   return M;
 }
 

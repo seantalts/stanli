@@ -30,7 +30,7 @@ inline constexpr int64_t kPairwiseBlock = 8;
 // speed. Measured on arm64, 181 independent sums of 32 terms take 4.4 ns each
 // plain and 10.1 ns compensated, and a model that adds 181 sums of 11 terms
 // had a 1.14x slower gradient with the cutoff at 8.
-inline constexpr int64_t kPlainSumMax = STANLI_SLR1_PLAIN_SUM_MAX;
+inline constexpr int64_t kPlainSumMax = 32;
 
 // The sum that pairwise_sum forms when log2(Blocks) halvings, and no fewer,
 // split every part of the range down to kPairwiseBlock terms or fewer. Each

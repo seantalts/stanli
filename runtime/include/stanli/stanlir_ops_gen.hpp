@@ -571,7 +571,7 @@ inline constexpr OpTraits kOpTraits[kOpKindCount] = {
     // Concat
     {kStageHigh | kStagePostAD | kStageCore, kTraitPure, 0, -1, 1, 1, 0},
     // Reduce
-    {kStageHigh | kStagePostAD | kStageCore, kTraitPure, 1, 1, 1, 1, 0},
+    {kStageHigh | kStagePostAD, kTraitPure, 1, 1, 1, 1, 0},
     // CallKernel
     {kStageHigh | kStagePostAD | kStageCore, kTraitPassesPointers, 0, -1, 0, -1,
      0},
@@ -631,7 +631,7 @@ inline constexpr OpTraits kOpTraits[kOpKindCount] = {
     // AdjRead
     {kStagePostAD | kStageCore, kTraitNone, 1, 5, 1, 1, 0},
     // Copy
-    {kStageHigh | kStagePostAD | kStageCore, kTraitPure, 1, 1, 1, 1, 0},
+    {kStageHigh | kStagePostAD, kTraitPure, 1, 1, 1, 1, 0},
     // CheckIndex
     {kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow, 1, 1, 1, 1, 0},
     // DotRun
@@ -653,11 +653,7 @@ inline constexpr bool op_legal_in(OpKind kind, StageMask stage) {
 
 static_assert(kCompensated == STANLI_SLR1_OP_COMPENSATED,
               "kCompensated must match stanli_jit.h");
-static_assert(STANLI_SLR1_PLAIN_SUM_MAX == 32,
-              "PLAIN_SUM_MAX must match stanli_jit.h");
-static_assert(kShortLogSumExp == STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX,
-              "kShortLogSumExp must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_COUNT == 50,
+static_assert(STANLI_JIT_FN_COUNT == 48,
               "JIT_FNS count must match stanli_jit.h");
 static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
               "JIT_SPECIAL must match stanli_jit.h");

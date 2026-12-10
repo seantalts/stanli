@@ -215,10 +215,6 @@ def gen_cpp() -> str:
       "",
       "static_assert(kCompensated == STANLI_SLR1_OP_COMPENSATED,",
       '              "kCompensated must match stanli_jit.h");',
-      f"static_assert(STANLI_SLR1_PLAIN_SUM_MAX == {ops.PLAIN_SUM_MAX},",
-      '              "PLAIN_SUM_MAX must match stanli_jit.h");',
-      "static_assert(kShortLogSumExp == STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX,",
-      '              "kShortLogSumExp must match stanli_jit.h");',
       f"static_assert(STANLI_JIT_FN_COUNT == {len(ops.JIT_FNS)},",
       '              "JIT_FNS count must match stanli_jit.h");',
       f"static_assert(STANLI_JIT_SPECIAL_LOG_MIX == {len(ops.JIT_SPECIAL) - 1},",
@@ -287,9 +283,13 @@ def gen_rust() -> str:
   parts.append("")
 
   parts.append("pub const CORE_LEGAL: [bool; op::COUNT as usize] = [")
+  has_false = any("Core" not in o.stages for o in ops.OPS)
   for o in ops.OPS:
-    legal = "true" if "Core" in o.stages else "false"
-    parts.append(f"    {legal}, // {o.name}")
+    if "Core" in o.stages:
+      tok = "true, " if has_false else "true,"
+    else:
+      tok = "false,"
+    parts.append(f"    {tok} // {o.name}")
   parts.append("];")
   parts.append("")
 
@@ -330,16 +330,12 @@ def gen_rust() -> str:
     parts.append(f"pub const OP_FLAG_{rust_name}: u8 = {_fmt_rs_bit(val)};")
   parts.append("pub const K_COMPENSATED: u8 = OP_FLAG_COMPENSATED;")
   parts.append(f"pub const FOLD_MIN_TERMS: i64 = {ops.FOLD_MIN_TERMS};")
-  parts.append(f"pub const PLAIN_SUM_MAX: i64 = {ops.PLAIN_SUM_MAX};")
-  parts.append(f"pub const SHORT_LSE_MAX: i64 = {ops.SHORT_LOG_SUM_EXP_MAX};")
   parts.append(f"pub const DYN_FORWARD: i64 = {_fmt_rs_bit(ops.DYN_FORWARD)};")
   parts.append(f"pub const DYN_RANGE: u8 = {_fmt_rs_bit(ops.DYN_RANGE)};")
   parts.append("")
 
   parts.extend([
       "const _: () = assert!(K_COMPENSATED == define(\"STANLI_SLR1_OP_COMPENSATED\") as u8);",
-      "const _: () = assert!(PLAIN_SUM_MAX == define(\"STANLI_SLR1_PLAIN_SUM_MAX\") as i64);",
-      "const _: () = assert!(SHORT_LSE_MAX == define(\"STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX\") as i64);",
       "const _: () = assert!(CORE_LEGAL.len() == op::COUNT as usize);",
       "",
   ])

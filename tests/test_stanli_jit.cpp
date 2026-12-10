@@ -49,7 +49,7 @@
 
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "52 offset words");
-static_assert(STANLI_JIT_FN_COUNT == 50, "50 callouts");
+static_assert(STANLI_JIT_FN_COUNT == 48, "48 callouts");
 static_assert(STANLI_JIT_ABI_VERSION == 5 && STANLI_SLR1_VERSION == 4,
               "ABI 5, SLR1 v4");
 
@@ -455,16 +455,6 @@ extern "C" void cb_binary_pullback(uint32_t op, uint32_t law, double a,
   binary_pullback_ref((uint16_t)op, (uint8_t)law, a, b, y, seed, adj[0],
                       adj[1]);
 }
-extern "C" int32_t cb_reduce_value(stanli_jit_frame* f, uint32_t, uint32_t,
-                                   uint32_t, const double*, int64_t,
-                                   double*) noexcept {
-  return store(f, std::make_exception_ptr(
-                      std::logic_error("no grouped reductions here")));
-}
-extern "C" void cb_reduce_pullback(uint32_t, const double*, int64_t n, double,
-                                   double, double* adj) noexcept {
-  for (int64_t k = 0; k < n; ++k) adj[k] = NAN;
-}
 extern "C" double cb_dot_value(const double* a, const double* b, int64_t n,
                                uint32_t) noexcept {
   double s = 0;
@@ -535,10 +525,10 @@ const void* const* test_fns() {
       fp(&cb_value_unused), fp(&cb_value_unused), fp(&cb_value_unused),
       fp(&cb_value_unused), fp(&cb_message_spec), fp(&cb_call_kernel_dyn),
       fp(&cb_check_index), fp(&cb_unary_value), fp(&cb_unary_pullback),
-      fp(&cb_binary_value), fp(&cb_binary_pullback), fp(&cb_reduce_value),
-      fp(&cb_reduce_pullback), fp(&cb_dot_value), fp(&cb_dot_pullback),
-      fp(&cb_bulk_zero), fp(&cb_bulk_copy), fp(&cb_bulk_fill),
-      fp(&cb_bulk_add_adj), fp(&cb_bulk_gather), fp(&cb_bulk_scatter_add)};
+      fp(&cb_binary_value), fp(&cb_binary_pullback), fp(&cb_dot_value),
+      fp(&cb_dot_pullback), fp(&cb_bulk_zero), fp(&cb_bulk_copy),
+      fp(&cb_bulk_fill), fp(&cb_bulk_add_adj), fp(&cb_bulk_gather),
+      fp(&cb_bulk_scatter_add)};
   return table;
 }
 
@@ -2462,8 +2452,7 @@ void test_tape() {
 
 void test_containers() {
   uint32_t e_col = 0, e_row = 0, e_flat = 0, ins1 = 0, insm = 0, gat = 0;
-  uint32_t sc_a = 0, sc_d = 0, bc = 0, cat = 0, rs = 0, rsum = 0, rmax = 0;
-  uint32_t rmin = 0, rempty = 0, x_in = 0;
+  uint32_t sc_a = 0, sc_d = 0, bc = 0, cat = 0, rs = 0, x_in = 0;
   Single s([&](Slr1Builder& b) {
     const uint32_t m = b.arg(mat(2, 3), 0);  // column-major 1..6
     TType row = mat(2, 3, 1);
@@ -2489,11 +2478,6 @@ void test_containers() {
     bc = b.emit1(kBroadcast, 0, {b.konst(-0.0)}, vec(5));
     cat = b.emit1(kConcat, 0, {v, b.konst(9.0), v}, vec(9));
     rs = b.emit1(kReshape, 0, {m}, vec(6));
-    rsum = b.emit1(kReduce, 0 /*Sum*/, {vals}, scalar());
-    rmax = b.emit1(kReduce, 1, {b.kvec({1, NAN, 5, 3})}, scalar());
-    rmin = b.emit1(kReduce, 2, {gat}, scalar());
-    TType empty = vec(0);
-    rempty = b.emit1(kReduce, 1, {b.emit1(kConst, 0, {}, empty, 0)}, scalar());
   });
   Jit j;
   CHECK_EQ_I(compile(j, s.b.serialize()), 0);
@@ -2531,12 +2515,6 @@ void test_containers() {
   const double cat_want[9] = {10, 20, 30, 40, 9, 10, 20, 30, 40};
   for (int k = 0; k < 9; ++k) CHECK_BITS(m.v(cat, k), cat_want[k]);
   for (int k = 0; k < 6; ++k) CHECK_BITS(m.v(rs, k), k + 1.0);
-  double sum = 0.0;
-  for (double x : vals) sum += x;
-  CHECK_BITS(m.v(rsum), sum);
-  CHECK_BITS(m.v(rmax), 5.0);  // NaN never compares greater
-  CHECK_BITS(m.v(rmin), 10.0);
-  CHECK_BITS(m.v(rempty), -INFINITY);
 }
 
 // The adjoint updates against the interpreter's formulas.
@@ -2567,7 +2545,6 @@ void test_adjoints() {
   b.adj(aSelectRoute, {dst[11], x, t}, 1);
   b.adj(aInsertPull, {dst[12], dst[13], idx});
   const uint32_t read = b.emit1(kAdjRead, 0, {dst[13], b.ki(1)}, scalar());
-  b.adj(aReduceRule, {dst[14], x, b.konst(3.0), s}, 1 /*Max*/);
   b.adj(aTernaryRule, {dst[15], ds, dst[15], x, s, y, b.konst(0.0), t},
         0 | (1u << 16) | (1u << 18));
   // The rules of a contracted c - a*b and a*b - c (kRuleNegProduct,
@@ -2622,11 +2599,6 @@ void test_adjoints() {
     C(dst[13], id[k]) = 0.0;
   }
   const double read_want = C(dst[13], 1);
-  for (int k = 0; k < 6; ++k)
-    if (xs[k] == 3.0) {
-      C(dst[14], k) += 1.5;
-      break;
-    }
   for (int n = 0; n < 6; ++n) {
     C(dst[15], n) += ts[n] * 1.5;  // a: t * b (b is inactive)
     C(dst[15], n) += ts[n];        // c

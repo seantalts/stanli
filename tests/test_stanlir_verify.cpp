@@ -1,6 +1,7 @@
 // Unit tests for MLIR-style inter-pass IR verification (stanlir_verify) and
 // explicit IR contracts (SSA-chained CheckIndex & kRequiresCompensatedAdjoint).
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 
@@ -17,7 +18,8 @@ namespace {
 
 int g_failed = 0;
 
-void expect(bool cond, const std::string& label, const std::string& detail = {}) {
+void expect(bool cond, const std::string& label,
+            const std::string& detail = {}) {
   if (!cond) {
     ++g_failed;
     std::fprintf(stderr, "FAIL: %s%s%s\n", label.c_str(),
@@ -78,8 +80,9 @@ void test_structural_bounds() {
     Builder b(m);
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
     ValueId c = b.cmp(CmpOp::Gt, b.param(Type::scalar()), b.constant(0.0));
-    b.if_else(c, [&] { return std::vector<ValueId>{}; },
-              [&] { return std::vector<ValueId>{}; });
+    b.if_else(
+        c, [&] { return std::vector<ValueId>{}; },
+        [&] { return std::vector<ValueId>{}; });
     const OpId if_oi = m.region(m.functions[fn].body).ops.back();
     m.set_op_region(if_oi, RegionId{9999}, 2);
     expect_invalid(m, IrStage::High, "bounds: bad region slice",
@@ -165,7 +168,8 @@ void test_stage_and_arity() {
     expect_invalid(m, IrStage::High, "stage: AdjAccum in High", "illegal");
   }
 
-  // CheckIndex with 0 outputs fails arity check (must have min_out=1, max_out=1).
+  // CheckIndex with 0 outputs fails arity check (must have min_out=1,
+  // max_out=1).
   {
     Module m;
     Builder b(m);
@@ -173,6 +177,55 @@ void test_stage_and_arity() {
     ValueId idx = b.constant_i32(1);
     b.emit(OpKind::CheckIndex, 0, {idx}, {}, 5u, 0, kEffect | kMayThrow);
     expect_invalid(m, IrStage::High, "arity: CheckIndex n_out=0", "n_out=0");
+  }
+
+  // OpKind::Copy legal in High/PostAD, rejected in Core, lowered by
+  // lower_to_core.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::vec(3));
+    ValueId c = b.copy(x);
+    b.target_add(c);
+    expect_valid(m, IrStage::High, "stage: Copy in High");
+    expect_valid(m, IrStage::PostAD, "stage: Copy in PostAD");
+    expect_invalid(m, IrStage::Core, "stage: Copy rejected in Core", "illegal");
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "stage: Copy lowered to Core");
+  }
+
+  // OpKind::Reduce and AdjMode::ReduceRule legal in High/PostAD, rejected in
+  // Core, lowered by lower_to_core.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::vec(4));
+    ValueId y = b.reduce(ReduceOp::LogSumExp, x);
+    b.target_add(y);
+    expect_valid(m, IrStage::High, "stage: Reduce in High");
+    expect_invalid(m, IrStage::Core, "stage: Reduce rejected in Core",
+                   "illegal");
+
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "stage: Reduce + ReduceRule in PostAD");
+    expect_invalid(m, IrStage::Core,
+                   "stage: Reduce + ReduceRule rejected in Core", "illegal");
+
+    // Verify AdjMode::ReduceRule specifically is rejected in Core even when
+    // checking Bwd alone (no OpKind::Reduce in Bwd).
+    VerifyError err;
+    const bool bwd_ok =
+        verify_function(m, FuncId{ad.bwd_fn}, IrStage::Core, &err, "bwd_core");
+    expect(!bwd_ok, "stage: ReduceRule in Bwd rejected in Core");
+    expect(err.message.find("ReduceRule") != std::string::npos,
+           "stage: ReduceRule error mentions ReduceRule",
+           "got: " + err.message);
+
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core,
+                 "stage: Reduce + ReduceRule lowered to Core");
   }
 }
 
@@ -296,8 +349,9 @@ void test_yield_wellformedness() {
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
     ValueId x = b.param(Type::scalar());
     ValueId c = b.cmp(CmpOp::Gt, x, b.constant(0.0));
-    b.if_else(c, [&] { return std::vector<ValueId>{x}; },
-              [&] { return std::vector<ValueId>{x}; });
+    b.if_else(
+        c, [&] { return std::vector<ValueId>{x}; },
+        [&] { return std::vector<ValueId>{x}; });
     const Op if_op = m.op(m.region(m.functions[fn].body).ops.back());
     m.region(if_op.region_id(0)).ops.pop_back();
     expect_invalid(m, IrStage::High, "yield: missing in If", "Yield");
@@ -310,8 +364,9 @@ void test_yield_wellformedness() {
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
     ValueId x = b.param(Type::scalar());
     ValueId c = b.cmp(CmpOp::Gt, x, b.constant(0.0));
-    b.if_else(c, [&] { return std::vector<ValueId>{x}; },
-              [&] { return std::vector<ValueId>{x}; });
+    b.if_else(
+        c, [&] { return std::vector<ValueId>{x}; },
+        [&] { return std::vector<ValueId>{x}; });
     const Op if_op = m.op(m.region(m.functions[fn].body).ops.back());
     const OpId y_oi = m.region(if_op.region_id(0)).ops.back();
     m.set_op_inputs(y_oi, m.op(y_oi).first_in, 0);
@@ -326,8 +381,9 @@ void test_yield_wellformedness() {
     ValueId x = b.param(Type::scalar());
     ValueId c = b.cmp(CmpOp::Gt, x, b.constant(0.0));
     ValueId k = b.constant_i32(1);
-    b.if_else(c, [&] { return std::vector<ValueId>{x}; },
-              [&] { return std::vector<ValueId>{k}; });
+    b.if_else(
+        c, [&] { return std::vector<ValueId>{x}; },
+        [&] { return std::vector<ValueId>{k}; });
     expect_invalid(m, IrStage::High, "yield: type mismatch", "type mismatch");
   }
 }
@@ -362,8 +418,9 @@ void test_postad_invariants() {
     pop.n_out = 1;
     bad.operands.push_back(tmp);
     const OpId pop_id = bad.add_op(pop);
-    bad.region(bad.functions[ad.bwd_fn].body).ops.insert(
-        bad.region(bad.functions[ad.bwd_fn].body).ops.begin(), pop_id);
+    bad.region(bad.functions[ad.bwd_fn].body)
+        .ops.insert(bad.region(bad.functions[ad.bwd_fn].body).ops.begin(),
+                    pop_id);
     expect_invalid(bad, IrStage::PostAD, "postad: MultiSweep TapePopF64",
                    "multi_sweep");
   }

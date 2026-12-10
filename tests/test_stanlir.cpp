@@ -11,6 +11,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 
 #include <algorithm>
@@ -52,6 +53,7 @@ std::unique_ptr<Model> make(const std::function<void(Builder&)>& body,
   body(b);
   if (pad) M->m.shrink_ops_to_fit();
   M->ad = build_reverse_ad(M->m, M->lp, opt);
+  lower_to_core(M->m);
   return M;
 }
 
@@ -1311,6 +1313,7 @@ void test_modes() {
     b.target_add(b.call_kernel(site, {th}, {Type::scalar()})[0]);
   }
   M->ad = build_reverse_ad(M->m, M->lp);
+  lower_to_core(M->m);
   auto r = runner(*M);
   const double th = 1.25;
   double g = 0;
@@ -2163,6 +2166,7 @@ void test_cleanup_and_slr1() {
   }
   expect_true("x - x not folded", sub_kept);
   const AdResult ad = build_reverse_ad(m, fn);
+  lower_to_core(m);
   InterpRunner r(m, ad, fn);
   std::string printed;
   r.set_print_sink(&printed);

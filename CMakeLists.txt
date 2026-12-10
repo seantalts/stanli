@@ -643,6 +643,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/stanlir_passes.cpp
   runtime/src/stanlir_stage.cpp
   runtime/src/stanlir_verify.cpp
+  runtime/src/stanlir_core.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
@@ -665,6 +666,7 @@ set(STANLI_STANLIR_SOURCES
   runtime/src/stanlir_passes.cpp
   runtime/src/stanlir_stage.cpp
   runtime/src/stanlir_verify.cpp
+  runtime/src/stanlir_core.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
@@ -681,6 +683,7 @@ else()
   set_source_files_properties(
     runtime/src/stanlir_stage.cpp
     runtime/src/stanlir_verify.cpp
+    runtime/src/stanlir_core.cpp
     runtime/src/stanlir_profile.cpp
     runtime/src/stanlir_reroll.cpp
     runtime/src/stanlir_fuse_glm.cpp

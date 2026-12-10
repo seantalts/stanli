@@ -11,6 +11,7 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
 
@@ -78,6 +79,7 @@ std::unique_ptr<Compiled> compile(const Prog& p) {
   auto c = std::make_unique<Compiled>();
   c->m = std::make_unique<Module>(p.m);
   c->ad = build_reverse_ad(*c->m, p.fn);
+  lower_to_core(*c->m);
   c->r = std::make_unique<InterpRunner>(*c->m, c->ad, p.fn);
   return c;
 }

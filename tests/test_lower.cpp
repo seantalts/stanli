@@ -12,6 +12,7 @@
 #include <stanli/function_registry.hpp>
 #include "lowering_digest.hpp"
 #include "stanlir_census.hpp"
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
@@ -2403,7 +2404,9 @@ static void test_block_hold_reuses_long_buffers() {
     if (op.kind == OpKind::For && (op.law & kForBlock)) ++blocks;
   }
   check(blocks == 1, "long held buffers: the loop runs in blocks");
-  InterpRunner r(m, build_reverse_ad(m, fn), fn);
+  const AdResult ad = build_reverse_ad(m, fn);
+  lower_to_core(m);
+  InterpRunner r(m, ad, fn);
   std::vector<double> x(K, 0.5), g(K), g0;
   std::vector<int64_t> bytes;
   const uint64_t runs = interp_block_runs();
