@@ -1940,9 +1940,12 @@ jobs:
           # Linux UBSan reports a file and line but no stack by default.
           UBSAN_OPTIONS: print_stacktrace=1
 
-  # The tests that run chains, or lower write_array, on worker threads, under
-  # ThreadSanitizer. Six binaries rather than the suite: the instrumentation
-  # is only informative where a second thread exists.
+  # The tests that run chains, lower write_array, compile StanLIR in the
+  # background, or split rows and reduce_sum slices across a team, under
+  # ThreadSanitizer. Ten binaries (eleven ctest entries) rather than the suite:
+  # the instrumentation is only informative where a second thread exists.
+  # (test_jit_unload requires STANLI_EMBED_STANC=ON and is run locally; this
+  # job uses the portable compiler without the embedded OCaml runtime.)
   tsan:
     name: threaded tests under ThreadSanitizer
     needs: [stanc-linux, browser-compiler]
@@ -1984,6 +1987,21 @@ jobs:
           key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
+      # The JIT is on: the background compile thread and the generated code's
+      # calls into the runtime are among the threaded paths this job is for.
+      # Cranelift and the generated code are not instrumented; TSan sees their
+      # memory accesses only through the instrumented C++ they call.
+      - name: Set up Rust toolchain for Cranelift JIT
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo crates
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-tsan-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
+          restore-keys: cargo-tsan-
       - name: Install the pinned compiler from the native build
         uses: actions/download-artifact@v4
         with:
@@ -2016,14 +2034,16 @@ jobs:
           cmake -B build-tsan -DCMAKE_BUILD_TYPE=None \
             -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
             -DSTANLI_SANITIZE=thread -DSTANLI_DEBUG_SWITCHES=ON \
-            -DSTANLI_ENABLE_JIT=OFF \
+            -DSTANLI_ENABLE_JIT=ON \
             -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
           cmake --build build-tsan -j4 \
             --target test_capi test_pool test_multichain \
-            test_wa_parallel test_wa_parallel_abi test_bridgestan
+            test_wa_parallel test_wa_parallel_abi test_bridgestan \
+            test_stanlir_background_jit test_row_kernel test_reduce_sum \
+            test_stanlir_fuse_glm
           ccache -s
       - name: Save the completed compiler cache
         if: steps.tsan-cache.outputs.cache-hit != 'true'
@@ -2034,7 +2054,7 @@ jobs:
       - name: ctest
         run: >-
           ctest --test-dir build-tsan --timeout 600 --output-on-failure
-          -R '^(test_capi|test_pool|test_multichain|test_wa_parallel|test_wa_parallel_switches|test_wa_parallel_abi|test_bridgestan)$'
+          -R '^(test_capi|test_pool|test_multichain|test_wa_parallel|test_wa_parallel_switches|test_wa_parallel_abi|test_bridgestan|test_stanlir_background_jit|test_row_kernel|test_reduce_sum|test_stanlir_fuse_glm)$'
 
   # Native build with STANLI_ENABLE_JIT=OFF so the portable StanLIR Region
   # Interpreter stays continuously tested on Linux x86-64 independently of
