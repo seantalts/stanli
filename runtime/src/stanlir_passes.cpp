@@ -3601,12 +3601,11 @@ class Recorder {
         return;
       }
       if (o.n_regions) return;
-      bool leaf = o.kind == OpKind::Arg
-                      ? data_ && (int64_t)o.aux + len(m_, m_.out(o, 0)) <=
-                                     data_size_
-                      : pure_kind(m_, o) || o.kind == OpKind::CheckIndex;
-      for (int j = 0; leaf && j < o.n_out; ++j)
-        leaf = data_stage(m_.out(o, j));
+      bool leaf =
+          o.kind == OpKind::Arg
+              ? data_ && (int64_t)o.aux + len(m_, m_.out(o, 0)) <= data_size_
+              : pure_kind(m_, o) || o.kind == OpKind::CheckIndex;
+      for (int j = 0; leaf && j < o.n_out; ++j) leaf = data_stage(m_.out(o, j));
       if (leaf) class_[oi] = kLeaf;
     });
   }
@@ -3725,12 +3724,21 @@ class Recorder {
   bool data_stage(ValueId v) const {
     return stage_->of(v).kind != Stage::Gradient;
   }
-  // A control op whose subtree is pure and reads only known values: the
-  // evaluator runs it whole.
+  // A control op whose subtree holds only ops that the walk may evaluate
+  // (known_op's class) and reads only known values: the evaluator runs it
+  // whole.
   bool known_whole(uint32_t oi) {
-    auto it = pure_.find(oi);
-    if (it == pure_.end())
-      it = pure_.emplace(oi, pure_subtree(m_, m_.ops[oi], true)).first;
+    auto it = whole_.find(oi);
+    if (it == whole_.end()) {
+      const Op& o = m_.ops[oi];
+      bool whole = !(o.kind == OpKind::For && (o.law & kForReverse));
+      for (int k = 0; whole && k < o.n_regions; ++k)
+        for (uint32_t x : m_.region(o, k).ops)
+          whole = whole &&
+                  (class_[x] != kOther || m_.ops[x].kind == OpKind::Yield ||
+                   (is_control(m_.ops[x].kind) && known_whole(x)));
+      it = whole_.emplace(oi, whole).first;
+    }
     if (!it->second) return false;
     for (ValueId v : reads(oi))
       if (bind_[v.v] != kKnown) return false;
@@ -3792,16 +3800,15 @@ class Recorder {
       for (uint32_t oi : m_.regions[r].ops) {
         const Op& o = m_.ops[oi];
         if (o.kind == OpKind::For) depth = std::max(depth, d + 1);
-        branches = branches || o.kind == OpKind::If ||
-                   o.kind == OpKind::While || computes(o);
+        branches = branches || is_control(o.kind) || computes(o);
         for (int k = 0; k < o.n_regions; ++k)
           scan(o.first_region + (uint32_t)k, d + (o.kind == OpKind::For));
       }
     };
     scan(fo.first_region, 0);
-    // Without a branch or arithmetic there is nothing for data to decide,
-    // unless the loop is known whole; a loop that the vectorizer takes
-    // stays for it.
+    // Without a branch, an inner loop or a call there is nothing for data
+    // to decide, unless the loop is known whole; a loop that the vectorizer
+    // takes stays for it.
     if ((!branches && !known_whole(nest)) || vector_loop(nest)) return false;
     // The emitted body may be at most about twice the loop's own code and
     // values (weight): a cut that unrolls more than that grows the program
@@ -3820,7 +3827,7 @@ class Recorder {
       slot_cur_.clear();
       shape_of_.clear();
       fail_ = Fail::None;
-      visits_ = resolved_ = recorded_ = body_ = 0;
+      visits_ = resolved_ = recorded_ = body_ = whole_ops_ = 0;
       rec_depth_ = INT_MAX;
       limit_ = budget_;
       block_ = -1;
@@ -4176,8 +4183,23 @@ class Recorder {
     return true;
   }
 
+  // A control op that data decide whole: its work moves to prep, and its
+  // ops count toward what the loop ran, inner loops for one trip.
   bool run_known(uint32_t oi) {
     if (!ev_->run_one(oi)) return fail(Fail::Stop);
+    ++resolved_;
+    const Op& w = m_.ops[oi];
+    double lo = 0, hi = 0;
+    const int64_t trips = w.kind == OpKind::For &&
+                                  known_scalar(m_.in(w, 0), &lo) &&
+                                  known_scalar(m_.in(w, 1), &hi)
+                              ? std::max<int64_t>(0, (int64_t)(hi - lo) + 1)
+                              : 1;
+    int64_t n = 0;
+    for (int k = 0; k < w.n_regions; ++k)
+      walk_region(m_, w.first_region + (uint32_t)k,
+                  [&](uint32_t, uint32_t) { ++n; });
+    whole_ops_ += trips * n;
     const Op& o = m_.ops[oi];
     for (int j = 0; j < o.n_out; ++j) set_known(m_.out(o, j));
     return true;
@@ -4204,7 +4226,8 @@ class Recorder {
       // Two trips that resolve nothing, or record more than half of what
       // they visit, show a table loop that does not pay: stop rather than
       // record the rest.
-      if (depth == 0 && t > lo + 1 && (!resolved_ || 2 * recorded_ > visits_))
+      if (depth == 0 && t > lo + 1 &&
+          (!resolved_ || 2 * recorded_ > visits_ + whole_ops_))
         return fail(Fail::Stop);
       if (!bind_all(body.args.data() + 1, k, cur)) return false;
       ev_->set(body.args[0], &t);
@@ -4461,8 +4484,8 @@ class Recorder {
     // must run fewer ops than the loop did (copied control ops run as
     // before, so neither side counts them), within the code and table
     // limits; copied control ops may not grow the program.
-    if ((!resolved_ && N > 0) || after >= visits_ || body > max_body_ ||
-        copies > max_copied_ || tables > cap_)
+    if ((!resolved_ && N > 0) || after >= visits_ + whole_ops_ ||
+        body > max_body_ || copies > max_copied_ || tables > cap_)
       return false;
     cap_ -= tables;
     p.cols = std::move(cols_);
@@ -4766,7 +4789,7 @@ class Recorder {
   vector<uint32_t> stamp_;  // the recording that bound each value
   uint32_t epoch_ = 0;
   std::unordered_map<uint32_t, vector<ValueId>> reads_;
-  std::unordered_map<uint32_t, bool> loops_in_, pure_;
+  std::unordered_map<uint32_t, bool> loops_in_, whole_;
   vector<uint8_t> class_;
   std::unordered_map<uint32_t, int64_t> weight_;
   bool vec_done_ = false;
@@ -4793,6 +4816,8 @@ class Recorder {
   // the control and work that the recording resolved, the ops it recorded
   // and the weight of its shapes.
   int64_t max_copied_ = 0, resolved_ = 0, recorded_ = 0, body_ = 0;
+  // The ops that the control ops run whole (run_known) would have run.
+  int64_t whole_ops_ = 0;
   Fail fail_ = Fail::None;
   vector<Sym> syms_;
   std::unordered_map<uint32_t, int32_t> alias_;

@@ -3921,6 +3921,58 @@ void test_loop_carried_tables() {
   }
 }
 
+// dogs' recurrence: for (i in 0:3) { n = 0; for (k in 1:2) n[k] = n[k - 1]
+// + y[i * 3 + k - 1] (with an index check); v = th[0] * n; p[i * 3 + k] =
+// v[k] for k < 3 } then target += sum(p .* p). The inner loop computes
+// only from data, so the recorder runs it whole for each trip, and the
+// outer loop keeps the products with th[0].
+Prog recurrence_program() {
+  constexpr int T = 4, L = 3, N = T * L;
+  std::vector<double> y(N);
+  for (int e = 0; e < N; ++e) y[(size_t)e] = (e * 5) % 2;
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::vec(2));
+        const ValueId yv = b.data(Type::vec(N), 0);
+        const ValueId sc = b.extract(th, {i32(b, 0)});
+        const auto out = b.for_loop(
+            i32(b, 0), i32(b, T - 1),
+            {b.constant_vec(std::vector<double>((size_t)N, 0.0))},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, L));
+              const auto n = b.for_loop(
+                  i32(b, 1), i32(b, L - 1),
+                  {b.constant_vec(std::vector<double>(L, 0.0))},
+                  [&](ValueId k, const std::vector<ValueId>& d) {
+                    const ValueId k0 = b.binary(BinaryOp::ISub, k, i32(b, 1));
+                    const ValueId e = b.binary(BinaryOp::IAdd, at, k0);
+                    b.check_index(b.binary(BinaryOp::IAdd, e, i32(b, 1)), N);
+                    const ValueId prev = b.extract(d[0], {k0});
+                    return std::vector<ValueId>{
+                        b.insert(d[0], {k}, add(b, prev, b.extract(yv, {e})))};
+                  });
+              const ValueId v = mul(b, sc, n[0]);
+              ValueId p = c[0];
+              for (int k = 0; k < L; ++k)
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, k))},
+                             b.extract(v, {i32(b, k)}));
+              return std::vector<ValueId>{p};
+            });
+        b.target_add(b.reduce(ReduceOp::Sum, mul(b, out[0], out[0])));
+      },
+      y);
+}
+
+void test_loop_record_recurrence() {
+  const Prog before = recurrence_program();
+  int n = 0;
+  const Prog p = recorded(before, &n);
+  expect_count("recurrence: recorded", n, 1);
+  expect_count("recurrence: one loop", count(p, OpKind::For), 1);
+  expect_count("recurrence: checks proved", count(p, OpKind::CheckIndex), 0);
+  check_bits("recurrence", before, p, {{0.3, 1.0}, {-2.5, 0.0}, {kNaN, kInf}});
+}
+
 // ---------------------------------------------------------------------------
 // Ifs that only choose, and ops on few distinct data values
 
@@ -4538,6 +4590,7 @@ int main() {
       {"loop_record_residual_control", test_loop_record_residual_control},
       {"loop_record_vector_loop", test_loop_record_vector_loop},
       {"loop_record_top_level", test_loop_record_top_level},
+      {"loop_record_recurrence", test_loop_record_recurrence},
       {"fuse_run_dots", test_fuse_run_dots},
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},
