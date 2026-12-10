@@ -36,10 +36,15 @@
 //! use FN_REJECT with the same text, so their exception type differs; they
 //! cannot happen for IR that build_reverse_ad produced.
 
-use crate::header::define;
 use crate::slr1::{
     op, Fail, FrameOffsets, Module, Op, ENTRY_COUNT, ENTRY_JACOBIAN, NONE, SITE_LOOP_BOUNDS,
     SITE_TABLE_READ, SLR1_ENTRY_COUNT,
+};
+use crate::slr1_gen::{
+    adj, bin, call, cast, cmp, reduce, special, ternary, un, DESCENDING, DIV_SAFE_GROUPING,
+    DYN_FORWARD, DYN_RANGE, FMA_CONTRACTED, FMA_NEG_ADDEND, FMA_NEG_PRODUCT, FOR_REVERSE,
+    GATHER_RUN, IF_PUSH_BIT, INSERT_SAVE_OLD, K_COMPENSATED, LOG1P_CHECKED, LOOP_PUSH_TRIP,
+    PLAIN_SUM_MAX, RULE_NEG_ADDEND, RULE_NEG_PRODUCT, SHORT_LSE_MAX,
 };
 use crate::{fns, Options, ERR_BAD_IR, ERR_INTERNAL, ERR_RELOC, ERR_TOO_LARGE, ERR_UNSUPPORTED};
 use crate::{FLAG_VERIFY_IR, NO_ENTRY};
@@ -167,137 +172,23 @@ pub(crate) const MAX_STRAIGHT_KERNEL_CALLS: usize = 16384;
 const MAX_STACK_BUF: i64 = 1 << 20;
 /// Largest code buffer that a compile may return.
 const MAX_CODE: usize = 256 << 20;
-/// `sum_grouped` sums at most this many elements in order (kPlainSumMax).
-const PLAIN_SUM_MAX: i64 = define("STANLI_SLR1_PLAIN_SUM_MAX") as i64;
 
-// Laws (stanlir.hpp).
-const FOR_REVERSE: u8 = 1 << 0;
-const LOOP_PUSH_TRIP: u8 = 1 << 1;
-const IF_PUSH_BIT: u8 = 1 << 1;
-const INSERT_SAVE_OLD: u8 = 1 << 0;
-const DESCENDING: u8 = 1 << 0;
-/// Op::law of Gather and AdjAccum Scatter (kGatherRun): the index operand
-/// is one start, and element n of the run is start + n.
-const GATHER_RUN: u8 = 1 << 1;
-const DIV_SAFE_GROUPING: u8 = 1;
-
-// UnaryOp.
-mod un {
-    pub const NEG: u16 = 0;
-    pub const EXP: u16 = 1;
-    pub const LOG: u16 = 2;
-    pub const LOG1P: u16 = 3;
-    pub const EXPM1: u16 = 4;
-    pub const SIN: u16 = 5;
-    pub const COS: u16 = 6;
-    pub const TAN: u16 = 7;
-    pub const SQRT: u16 = 8;
-    pub const SQUARE: u16 = 9;
-    pub const FABS: u16 = 10;
-    pub const TANH: u16 = 11;
-    pub const SINH: u16 = 12;
-    pub const COSH: u16 = 13;
-    pub const ATAN: u16 = 14;
-    pub const ASIN: u16 = 15;
-    pub const ACOS: u16 = 16;
-    pub const LGAMMA: u16 = 17;
-    pub const ERF: u16 = 18;
-    pub const ERFC: u16 = 19;
-    pub const FLOOR: u16 = 20;
-    pub const CEIL: u16 = 21;
-    pub const TRUNC: u16 = 22;
-    pub const ROUND: u16 = 23;
-    pub const INV: u16 = 24;
-    pub const INV_LOGIT: u16 = 25;
-    pub const LOGIT: u16 = 26;
-    pub const INEG: u16 = 27;
-    pub const NOT: u16 = 28;
-    pub const LOG1M: u16 = 29;
-    pub const IABS: u16 = 30;
-    pub const TABLE: u16 = 31;
-    pub const COUNT: u16 = 32;
-}
-
-// BinaryOp.
-mod bin {
-    pub const ADD: u16 = 0;
-    pub const SUB: u16 = 1;
-    pub const MUL: u16 = 2;
-    pub const DIV: u16 = 3;
-    pub const POW: u16 = 4;
-    pub const FMAX: u16 = 5;
-    pub const FMIN: u16 = 6;
-    pub const ATAN2: u16 = 7;
-    pub const HYPOT: u16 = 8;
-    pub const IADD: u16 = 9;
-    pub const ISUB: u16 = 10;
-    pub const IMUL: u16 = 11;
-    pub const IDIV: u16 = 12;
-    pub const IMOD: u16 = 13;
-    pub const AND: u16 = 14;
-    pub const OR: u16 = 15;
-    pub const TRIP_COUNT: u16 = 16;
-    pub const LOG_SUM_EXP: u16 = 17;
-    pub const LOG_DIFF_EXP: u16 = 18;
-    pub const MULTIPLY_LOG: u16 = 19;
-    pub const COUNT: u16 = 20;
-}
-
-// AdjMode.
-mod adj {
-    pub const WHOLE: u16 = 0;
-    pub const ASSIGN: u16 = 1;
-    pub const INDEX: u16 = 2;
-    pub const SLICE: u16 = 3;
-    pub const SCATTER: u16 = 4;
-    pub const GATHER_FROM: u16 = 5;
-    pub const INSERT_PULL: u16 = 6;
-    pub const LP: u16 = 7;
-    pub const SELECT_ROUTE: u16 = 8;
-    pub const UNARY_RULE: u16 = 9;
-    pub const BINARY_RULE: u16 = 10;
-    pub const TERNARY_RULE: u16 = 11;
-    pub const REDUCE_RULE: u16 = 12;
-    pub const DOT_RULE: u16 = 13;
-}
-
-// TernaryOp.
-const TERNARY_FMA: u16 = 0;
-/// Op::aux bits of a contracted Fma (stanlir.hpp kFmaContracted,
-/// kFmaNegProduct, kFmaNegAddend).
-const FMA_CONTRACTED: u32 = 1;
-const FMA_NEG_PRODUCT: u32 = 2;
-const FMA_NEG_ADDEND: u32 = 4;
-/// The same negations in a TernaryRule's aux (kRuleNegProduct,
-/// kRuleNegAddend).
-const RULE_NEG_PRODUCT: u32 = 1 << 19;
-const RULE_NEG_ADDEND: u32 = 1 << 20;
-const TERNARY_LOG_MIX: u16 = 1;
-/// stanli_jit_special_id
-const SPECIAL_LOG_MIX: i64 = 4;
-/// Bit 16 of FN_CALL_KERNEL_DYN's `dyn`: a forward call.
-const DYN_FORWARD: i64 = 1 << 16;
-/// KernelSite::dyn_lengths bit 7 (kDynamicRange): the flagged inputs are
-/// the range in[extent]..in[extent + 1] of their slots.
-const DYN_RANGE: u8 = 1 << 7;
-
-// ReduceOp, CastOp, KernelCall.
-/// OpFlags::kCompensated (stanlir.hpp): the op's additions to a cell that
-/// has a compensation cell are compensated (`Lower::fold_add`).
-const K_COMPENSATED: u8 = define("STANLI_SLR1_OP_COMPENSATED") as u8;
-const REDUCE_SUM: u16 = 0;
-const REDUCE_MAX: u16 = 1;
-const REDUCE_MIN: u16 = 2;
-const REDUCE_LOG_SUM_EXP: u16 = 3;
-const CAST_TO_F64: u16 = 0;
-const CAST_TO_I32: u16 = 1;
-const CAST_TO_I1: u16 = 2;
-const CALL_FORWARD: u16 = 0;
-const CALL_FORWARD_SAVE_SCRATCH: u16 = 1;
-const CALL_BACKWARD_POP: u16 = 2;
-const CALL_BACKWARD_READ: u16 = 3;
-const CALL_DENSITY_BACKWARD_POP: u16 = 4;
-const CALL_DENSITY_BACKWARD_READ: u16 = 5;
+const TERNARY_FMA: u16 = ternary::FMA;
+const TERNARY_LOG_MIX: u16 = ternary::LOG_MIX;
+const SPECIAL_LOG_MIX: i64 = special::LOG_MIX as i64;
+const REDUCE_SUM: u16 = reduce::SUM;
+const REDUCE_MAX: u16 = reduce::MAX;
+const REDUCE_MIN: u16 = reduce::MIN;
+const REDUCE_LOG_SUM_EXP: u16 = reduce::LOG_SUM_EXP;
+const CAST_TO_F64: u16 = cast::TO_F64;
+const CAST_TO_I32: u16 = cast::TO_I32;
+const CAST_TO_I1: u16 = cast::TO_I1;
+const CALL_FORWARD: u16 = call::FORWARD;
+const CALL_FORWARD_SAVE_SCRATCH: u16 = call::FORWARD_SAVE_SCRATCH;
+const CALL_BACKWARD_POP: u16 = call::BACKWARD_POP;
+const CALL_BACKWARD_READ: u16 = call::BACKWARD_READ;
+const CALL_DENSITY_BACKWARD_POP: u16 = call::DENSITY_BACKWARD_POP;
+const CALL_DENSITY_BACKWARD_READ: u16 = call::DENSITY_BACKWARD_READ;
 
 /// A density's summed pullback (KernelCall::DensityBackwardPop and
 /// DensityBackwardRead), which `density_backward` computes inline: it
@@ -328,9 +219,6 @@ pub struct Compiled {
 
 /// The role of an entry slot, in symbol names.
 const ENTRY_NAMES: [&str; ENTRY_COUNT] = ["fwd", "bwd", "write_array", "jvp", "jacobian"];
-
-/// UnaryOp::Log1p's aux for Stan Math's log1p (stanlir.hpp kLog1pChecked).
-const LOG1P_CHECKED: u32 = 1;
 
 // ---- ISA -------------------------------------------------------------------
 
@@ -1214,10 +1102,6 @@ fn pure_op(o: &Op) -> Option<bool> {
         _ => None,
     }
 }
-
-/// The longest log_sum_exp that runs inline, forward and pullback, in the
-/// short form that stanlir.hpp states (kShortLogSumExp).
-const SHORT_LSE_MAX: i64 = define("STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX") as i64;
 
 /// Whether Reduce `o` over `n` elements runs the interpreter's
 /// reduce_value through FN_REDUCE_VALUE rather than inline code.
@@ -3998,12 +3882,12 @@ impl<'a, 'b> Lower<'a, 'b> {
             op::CMP => {
                 need(2, 1)?;
                 let cc = match o.sub {
-                    0 => FloatCC::LessThan,
-                    1 => FloatCC::LessThanOrEqual,
-                    2 => FloatCC::GreaterThan,
-                    3 => FloatCC::GreaterThanOrEqual,
-                    4 => FloatCC::Equal,
-                    5 => FloatCC::NotEqual,
+                    cmp::LT => FloatCC::LessThan,
+                    cmp::LE => FloatCC::LessThanOrEqual,
+                    cmp::GT => FloatCC::GreaterThan,
+                    cmp::GE => FloatCC::GreaterThanOrEqual,
+                    cmp::EQ => FloatCC::Equal,
+                    cmp::NE => FloatCC::NotEqual,
                     s => return bad(oi, o, format!("unknown comparison {s}")),
                 };
                 let (a, b, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));

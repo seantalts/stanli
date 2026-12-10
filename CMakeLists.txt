@@ -2315,6 +2315,9 @@ if(Python3_Interpreter_FOUND)
                      rust/stanli_jit/include/stanli_jit.h
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
+  add_test(NAME test_ir_schema_generated
+           COMMAND ${Python3_EXECUTABLE} tools/ir_schema/gen_ir.py --check
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # The committed C++ of the standard-library densities (runtime/stdlib/gen)
   # is what this build's pipeline emits from runtime/stdlib/*.stan.
   # The emitter lowers each family with the vectorize probe built beside

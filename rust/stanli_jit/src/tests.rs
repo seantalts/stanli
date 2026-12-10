@@ -13,20 +13,22 @@ use crate::slr1::{
 use crate::{fns, Code, Exec, Options};
 use std::mem::offset_of;
 
-// UnaryOp, BinaryOp, CmpOp and AdjMode values (stanlir.hpp).
-const U_NEG: u16 = 0;
-const U_EXP: u16 = 1;
-const U_LOG1P: u16 = 3;
-const U_INV: u16 = 24;
-const B_ADD: u16 = 0;
-const B_SUB: u16 = 1;
-const B_MUL: u16 = 2;
-const B_IADD: u16 = 9;
-const B_ISUB: u16 = 10;
-const B_IMUL: u16 = 11;
-const C_GT: u16 = 2;
-const A_WHOLE: u16 = 0;
-const A_INDEX: u16 = 2;
+use crate::slr1_gen::{adj, bin, cmp, un};
+
+// Short aliases for generated sub-op constants (tools/ir_schema/ops.py).
+const U_NEG: u16 = un::NEG;
+const U_EXP: u16 = un::EXP;
+const U_LOG1P: u16 = un::LOG1P;
+const U_INV: u16 = un::INV;
+const B_ADD: u16 = bin::ADD;
+const B_SUB: u16 = bin::SUB;
+const B_MUL: u16 = bin::MUL;
+const B_IADD: u16 = bin::IADD;
+const B_ISUB: u16 = bin::ISUB;
+const B_IMUL: u16 = bin::IMUL;
+const C_GT: u16 = cmp::GT;
+const A_WHOLE: u16 = adj::WHOLE;
+const A_INDEX: u16 = adj::INDEX;
 
 // ---- SLR1 writer -----------------------------------------------------------
 

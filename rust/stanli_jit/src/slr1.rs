@@ -71,98 +71,8 @@ pub const NONE: u32 = u32::MAX;
 /// small enough that byte offsets never overflow an i64.
 const MAX_ELEMS: i64 = 1 << 31;
 
-// OpKind, in the order of stanlir.hpp.
-pub mod op {
-    pub const CONST: u16 = 0;
-    pub const ARG: u16 = 1;
-    pub const UNARY: u16 = 2;
-    pub const BINARY: u16 = 3;
-    pub const TERNARY: u16 = 4;
-    pub const CMP: u16 = 5;
-    pub const SELECT: u16 = 6;
-    pub const CAST: u16 = 7;
-    pub const EXTRACT: u16 = 8;
-    pub const INSERT: u16 = 9;
-    pub const GATHER: u16 = 10;
-    pub const SCATTER_ADD: u16 = 11;
-    pub const BROADCAST: u16 = 12;
-    pub const RESHAPE: u16 = 13;
-    pub const CONCAT: u16 = 14;
-    pub const REDUCE: u16 = 15;
-    pub const CALL_KERNEL: u16 = 16;
-    pub const FOR: u16 = 17;
-    pub const WHILE: u16 = 18;
-    pub const IF: u16 = 19;
-    pub const YIELD: u16 = 20;
-    pub const TARGET_ADD: u16 = 21;
-    pub const REJECT: u16 = 22;
-    pub const FATAL_ERROR: u16 = 23;
-    pub const PRINT: u16 = 24;
-    pub const RNG: u16 = 25;
-    pub const TAPE_PUSH_F64: u16 = 26;
-    pub const TAPE_POP_F64: u16 = 27;
-    pub const TAPE_PUSH_BIT: u16 = 28;
-    pub const TAPE_POP_BIT: u16 = 29;
-    pub const TAPE_PUSH_TRIP: u16 = 30;
-    pub const TAPE_POP_TRIP: u16 = 31;
-    pub const TAPE_READ_F64: u16 = 32;
-    pub const TAPE_READ_BIT: u16 = 33;
-    pub const TAPE_READ_TRIP: u16 = 34;
-    pub const ADJ_ACCUM: u16 = 35;
-    pub const ADJ_ZERO: u16 = 36;
-    pub const ADJ_READ: u16 = 37;
-    pub const COPY: u16 = 38;
-    pub const CHECK_INDEX: u16 = 39;
-    pub const DOT_RUN: u16 = 40;
-    pub const COUNT: u16 = 41;
-
-    pub fn name(kind: u16) -> &'static str {
-        const NAMES: [&str; COUNT as usize] = [
-            "Const",
-            "Arg",
-            "Unary",
-            "Binary",
-            "Ternary",
-            "Cmp",
-            "Select",
-            "Cast",
-            "Extract",
-            "Insert",
-            "Gather",
-            "ScatterAdd",
-            "Broadcast",
-            "Reshape",
-            "Concat",
-            "Reduce",
-            "CallKernel",
-            "For",
-            "While",
-            "If",
-            "Yield",
-            "TargetAdd",
-            "Reject",
-            "FatalError",
-            "Print",
-            "Rng",
-            "TapePushF64",
-            "TapePopF64",
-            "TapePushBit",
-            "TapePopBit",
-            "TapePushTrip",
-            "TapePopTrip",
-            "TapeReadF64",
-            "TapeReadBit",
-            "TapeReadTrip",
-            "AdjAccum",
-            "AdjZero",
-            "AdjRead",
-            "Copy",
-            "CheckIndex",
-            "DotRun",
-        ];
-        NAMES.get(kind as usize).copied().unwrap_or("?")
-    }
-}
+// OpKind (generated from tools/ir_schema/ops.py).
+pub use crate::slr1_gen::op;
 
 /// `stanli_jit_frame_offsets`, word for word.
 #[repr(C)]
@@ -640,6 +550,12 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
     for (oi, o) in ops.iter().enumerate() {
         if o.kind >= op::COUNT {
             return bad(format!("op {oi}: unknown kind {}", o.kind));
+        }
+        if !crate::slr1_gen::CORE_LEGAL[o.kind as usize] {
+            return bad(format!(
+                "op {oi} ({}): not legal in Core stage",
+                op::name(o.kind)
+            ));
         }
         let fits = |first: u32, n: u16, len: usize| first as u64 + n as u64 <= len as u64;
         if !fits(o.first_in, o.n_in, operands.len())

@@ -85,44 +85,9 @@ double scope_overhead_ns() {
   return ns;
 }
 
-constexpr const char* kKindNames[] = {
-    "Const",        "Arg",         "Unary",       "Binary",      "Ternary",
-    "Cmp",          "Select",      "Cast",        "Extract",     "Insert",
-    "Gather",       "ScatterAdd",  "Broadcast",   "Reshape",     "Concat",
-    "Reduce",       "CallKernel",  "For",         "While",       "If",
-    "Yield",        "TargetAdd",   "Reject",      "FatalError",  "Print",
-    "Rng",          "TapePushF64", "TapePopF64",  "TapePushBit", "TapePopBit",
-    "TapePushTrip", "TapePopTrip", "TapeReadF64", "TapeReadBit", "TapeReadTrip",
-    "AdjAccum",     "AdjZero",     "AdjRead",     "Copy",        "CheckIndex",
-    "DotRun"};
-static_assert(std::size(kKindNames) == (size_t)OpKind::Count_);
-constexpr const char* kUnaryNames[] = {
-    "Neg",  "Exp",      "Log",   "Log1p", "Expm1", "Sin",   "Cos",   "Tan",
-    "Sqrt", "Square",   "Fabs",  "Tanh",  "Sinh",  "Cosh",  "Atan",  "Asin",
-    "Acos", "Lgamma",   "Erf",   "Erfc",  "Floor", "Ceil",  "Trunc", "Round",
-    "Inv",  "InvLogit", "Logit", "INeg",  "Not",   "Log1m", "IAbs",  "Table"};
-static_assert(std::size(kUnaryNames) == (size_t)UnaryOp::Count_);
-constexpr const char* kBinaryNames[] = {
-    "Add",  "Sub",       "Mul",       "Div",        "Pow",
-    "Fmax", "Fmin",      "Atan2",     "Hypot",      "IAdd",
-    "ISub", "IMul",      "IDiv",      "IMod",       "And",
-    "Or",   "TripCount", "LogSumExp", "LogDiffExp", "MultiplyLog"};
-static_assert(std::size(kBinaryNames) == (size_t)BinaryOp::Count_);
-constexpr const char* kTernaryNames[] = {"Fma", "LogMix"};
-static_assert(std::size(kTernaryNames) == (size_t)TernaryOp::Count_);
-constexpr const char* kCmpNames[] = {"Lt", "Le", "Gt", "Ge", "Eq", "Ne"};
-static_assert(std::size(kCmpNames) == (size_t)CmpOp::Count_);
-constexpr const char* kReduceNames[] = {"Sum", "Max", "Min", "LogSumExp"};
-static_assert(std::size(kReduceNames) == (size_t)ReduceOp::Count_);
-constexpr const char* kCastNames[] = {"ToF64", "ToI32", "ToI1"};
-static_assert(std::size(kCastNames) == (size_t)CastOp::Count_);
-constexpr const char* kAdjNames[] = {
-    "Whole",      "Assign",      "Index",      "Slice",       "Scatter",
-    "GatherFrom", "InsertPull",  "Lp",         "SelectRoute", "UnaryRule",
-    "BinaryRule", "TernaryRule", "ReduceRule", "DotRule"};
-static_assert(std::size(kAdjNames) == (size_t)AdjMode::Count_);
 constexpr const char* kCallNames[] = {"fwd",      "fwd_save", "bwd",
                                       "bwd_read", "dens_bwd", "dens_bwd_read"};
+static_assert(std::size(kCallNames) == kKernelCallCount);
 
 template <size_t N>
 const char* name_of(const char* const (&names)[N], uint32_t k) {
@@ -132,40 +97,40 @@ const char* name_of(const char* const (&names)[N], uint32_t k) {
 // A UnaryOp's name; a Table row's is its graph opcode's (in aux).
 const char* unary_name(uint32_t sub, uint32_t aux) {
   if ((UnaryOp)sub == UnaryOp::Table) return opcode_name((uint16_t)aux);
-  return name_of(kUnaryNames, sub);
+  return unary_op_name((UnaryOp)sub);
 }
 
 // What an op's report row is called: its kind, then its sub-op, kernel or
 // adjoint mode, with " comp" for an op on a compensation cell and
 // " folded" for a kCompensated op.
 std::string op_key(const Module& m, const Op& op, bool comp_cell) {
-  std::string k = kKindNames[(size_t)op.kind];
+  std::string k = op_kind_name(op.kind);
   switch (op.kind) {
     case OpKind::Unary:
       k += std::string(".") + unary_name(op.sub, op.aux);
       break;
     case OpKind::Binary:
-      k += std::string(".") + name_of(kBinaryNames, op.sub);
+      k += std::string(".") + binary_op_name((BinaryOp)op.sub);
       break;
     case OpKind::Ternary:
-      k += std::string(".") + name_of(kTernaryNames, op.sub);
+      k += std::string(".") + ternary_op_name((TernaryOp)op.sub);
       break;
     case OpKind::Cmp:
-      k += std::string(".") + name_of(kCmpNames, op.sub);
+      k += std::string(".") + cmp_op_name((CmpOp)op.sub);
       break;
     case OpKind::Reduce:
-      k += std::string(".") + name_of(kReduceNames, op.sub);
+      k += std::string(".") + reduce_op_name((ReduceOp)op.sub);
       break;
     case OpKind::Cast:
-      k += std::string(".") + name_of(kCastNames, op.sub);
+      k += std::string(".") + cast_op_name((CastOp)op.sub);
       break;
     case OpKind::AdjAccum: {
       const AdjMode mode = (AdjMode)op.sub;
-      k += std::string(".") + name_of(kAdjNames, op.sub);
+      k += std::string(".") + adj_mode_name(mode);
       if (mode == AdjMode::UnaryRule)
         k += std::string(".") + unary_name(op.aux & 0xFFFFu, op.aux >> 16);
       else if (mode == AdjMode::BinaryRule)
-        k += std::string(".") + name_of(kBinaryNames, op.aux & 0xFFFFu);
+        k += std::string(".") + binary_op_name((BinaryOp)(op.aux & 0xFFFFu));
       break;
     }
     case OpKind::AdjZero:

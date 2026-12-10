@@ -19,6 +19,7 @@
 #include <stanli/message.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
+#include <stanli/stanlir_ops_gen.hpp>
 
 #include <algorithm>
 #include <array>
@@ -125,220 +126,9 @@ struct ValueId {
   bool operator!=(ValueId o) const { return v != o.v; }
 };
 
-enum class OpKind : uint16_t {
-  Const,       // aux: offset in Module::pool
-  Arg,         // aux: offset in IrFrame::data
-  Unary,       // sub: UnaryOp; elementwise
-  Binary,      // sub: BinaryOp; elementwise, a scalar side broadcasts
-  Ternary,     // sub: TernaryOp
-  Cmp,         // sub: CmpOp -> I1
-  Select,      // (c, a, b): elementwise c ? a : b
-  Cast,        // sub: CastOp
-  Extract,     // (x, i0[, i1..]) -> scalar x[i0, i1, ..]
-  Insert,      // (x, idx.., v) -> x'; law: kInsertSaveOld
-  Gather,      // (x, idx) -> y[n] = x[idx[n]]; law: kGatherRun
-  ScatterAdd,  // (base, idx, v) -> y = base; y[idx[n]] += v[n]
-  Broadcast,   // (scalar) -> container of the output type
-  Reshape,     // (x) -> same elements, new type
-  Concat,      // (a, b, ..) -> elements of a, then b, ..
-  Reduce,      // sub: ReduceOp; law: SumGrouping; aux: phase offset
-  CallKernel,  // sub: KernelCall; aux: site index
-  For,         // see ForLaw
-  While,       // (init..) regions [before, after]
-  If,          // (c) regions [then, else]
-  Yield,       // region terminator
-  TargetAdd,   // lp += x[0]; lp += x[1]; ... (one addition per element)
-  Reject,      // aux: message; operands are printed after it
-  FatalError,  // aux: message
-  Print,       // aux: message
-  Rng,         // like CallKernel, forward only (write_array)
-  TapePushF64,
-  TapePopF64,
-  TapePushBit,
-  TapePopBit,
-  TapePushTrip,
-  TapePopTrip,
-  TapeReadF64,
-  TapeReadBit,
-  TapeReadTrip,
-  AdjAccum,  // sub: AdjMode
-  AdjZero,   // (v[, idx..]): the whole cell or indexed elements
-  AdjRead,   // (v[, idx..]) -> the cell or one indexed element
-  Copy,
-  // (i): Stan's 1-based index i must lie in [1, aux]; otherwise throws
-  // std::out_of_range with Stan Math's message. No result.
-  CheckIndex,
-  // (a, a_start, b, b_start) -> the dot product of the runs
-  // a[a_start, a_start + aux) and b[b_start, b_start + aux), each start an
-  // I32 that is checked as a Gather of kGatherRun checks it, a's run first.
-  // sub: OP_DOT's variant (0, or kDotEigen). The value is dot_value's on
-  // the runs, which is OP_DOT's on the gathered copies, bit for bit.
-  // pass_fuse_run_dots makes it from a run Gather and OP_DOT.
-  DotRun,
-  Count_
-};
-
-// UnaryOp::Log1p's aux: Stan Math's log1p, which throws a domain error for
-// x < -1. Without it (aux 0) the op is std::log1p.
-inline constexpr uint32_t kLog1pChecked = 1;
-// Op::aux of a Ternary Fma that contract_fma made from a multiply and an
-// add. An explicit fma() (aux 0) is always exactly rounded; a contracted
-// one is fused where the hardware has a fused multiply-add and computed as
-// (a * b) + c where it has none.
-inline constexpr uint32_t kFmaContracted = 1;
-// With kFmaContracted: the op is -(a * b) + c (from c - a * b) ...
-inline constexpr uint32_t kFmaNegProduct = 2;
-// ... or a * b - c (from a * b - c).
-inline constexpr uint32_t kFmaNegAddend = 4;
-// The same negations in a TernaryRule's aux (above its active bits).
-inline constexpr uint32_t kRuleNegProduct = 1u << 19;
-inline constexpr uint32_t kRuleNegAddend = 1u << 20;
-
-enum class UnaryOp : uint16_t {
-  Neg,
-  Exp,
-  Log,
-  Log1p,
-  Expm1,
-  Sin,
-  Cos,
-  Tan,
-  Sqrt,
-  Square,
-  Fabs,
-  Tanh,
-  Sinh,
-  Cosh,
-  Atan,
-  Asin,
-  Acos,
-  Lgamma,
-  Erf,
-  Erfc,
-  Floor,
-  Ceil,
-  Trunc,
-  Round,
-  Inv,
-  InvLogit,
-  Logit,
-  INeg,  // I32
-  Not,   // I1
-  Log1m,
-  IAbs,  // I32
-  // aux: a graph opcode of STANLI_SCALAR_UNARY_LIST (optable.hpp); value
-  // and pullback are that table's row, so they match the graph kernel.
-  Table,
-  Count_
-};
-
-enum class BinaryOp : uint16_t {
-  Add,
-  Sub,
-  Mul,
-  Div,   // law: DivLaw
-  Pow,   // law: PowZeroBaseLaw
-  Fmax,  // law: bit 0 a is a static var, bit 1 b is (extremum_rule)
-  Fmin,
-  Atan2,
-  Hypot,
-  IAdd,  // I32, int_arith
-  ISub,
-  IMul,
-  IDiv,
-  IMod,
-  And,  // I1
-  Or,
-  TripCount,    // (lo, hi) -> max(0, hi - lo + 1), exact in int64
-  LogSumExp,    // stan::math::log_sum_exp(a, b)
-  LogDiffExp,   // stan::math::log_diff_exp(a, b)
-  MultiplyLog,  // stan::math::multiply_log(a, b)
-  Count_
-};
-
-enum class TernaryOp : uint16_t {
-  Fma,
-  LogMix,  // stan::math::log_mix(theta, lambda1, lambda2)
-  Count_
-};
-enum class CmpOp : uint16_t { Lt, Le, Gt, Ge, Eq, Ne, Count_ };
-enum class ReduceOp : uint16_t { Sum, Max, Min, LogSumExp, Count_ };
-// ToI32 rejects NaN and values outside int's range; it truncates.
-enum class CastOp : uint16_t { ToF64, ToI32, ToI1, Count_ };
-
-enum class KernelCall : uint16_t {
-  Forward = 0,
-  // Forward whose scratch stays on the f64 tape for the backward:
-  // [pad][scratch_len doubles][pad as a double].
-  ForwardSaveScratch = 1,
-  // operands: orig inputs (law of them), primal inputs, orig outputs,
-  // primal outputs. Pops (or, Read, reads) the scratch block.
-  BackwardPop = 2,
-  BackwardRead = 3,
-  // The summed pullback of dens::density_bwd, without the kernel call;
-  // operands and scratch as BackwardPop's and BackwardRead's, one scalar
-  // output. The scratch holds the partials of the inputs in order, then a
-  // flag that is 0 when the result does not depend on any active input.
-  // When the flag is not 0, every input that is active in the site's
-  // variant and adjoint mask, and has a cell, gets cell[i] += seed *
-  // partial[i], where seed is the output's adjoint (0 without a cell).
-  // Only ReverseAd emits these, for a site whose backward it has
-  // identified as that function (summed_density_pullback).
-  DensityBackwardPop = 4,
-  DensityBackwardRead = 5,
-};
-
-// Op::law of For.
-enum ForLaw : uint8_t {
-  // Reverse: inputs (trip); the body runs trip times with no arguments.
-  kForReverse = 1u << 0,
-  // Push the trip count on the trip stack after the loop (For, While).
-  kLoopPushTrip = 1u << 1,
-  // The trips are independent but for the target and adjoint sums: the
-  // interpreter may run the body over a block of trips at once
-  // (mark_block_loops). Generated code ignores it.
-  kForBlock = 1u << 2,
-};
-// Op::law of If: push the condition on the bit stack after the branch.
-inline constexpr uint8_t kIfPushBit = 1u << 1;
-// Op::law of Insert: push the elements it overwrites (all read before any
-// write) on the f64 tape before writing.
-inline constexpr uint8_t kInsertSaveOld = 1u << 0;
-// Op::law of AdjAccum Scatter and of ScatterAdd: visit n in descending order.
-inline constexpr uint8_t kDescending = 1u << 0;
-// Op::law of Gather and of AdjAccum Scatter: idx is one I32 start s, and
-// element n of the run is s + n (y[n] = x[s + n]; adj[dst][s + n] +=
-// src[n]). A slice at a runtime offset reads a contiguous run, which this
-// copies without an index per element.
-inline constexpr uint8_t kGatherRun = 1u << 1;
-
-// AdjAccum's sub. Operand 0 (and 1, 2 for the rules) name the values whose
-// adjoint cells receive the update; the remaining operands are values.
-enum class AdjMode : uint16_t {
-  Whole,       // (dst, src): adj[dst] += src; a scalar dst sums src in order, a
-               // scalar src broadcasts
-  Assign,      // (dst, src): adj[dst] = src
-  Index,       // (dst, src, i0[, i1..]): adj[dst][i] += src
-  Slice,       // (dst, src): adj[dst][k] += src[aux + k]
-  Scatter,     // (dst, src, idx): adj[dst][idx[n]] += src[n]; law
-               // kDescending, kGatherRun
-  GatherFrom,  // (dst, src, idx): adj[dst][n] += src[idx[n]]
-  InsertPull,  // (dst_v, cell_x', idx): for k descending,
-               // adj[v][k] += adj[x'][idx[k]], then adj[x'][idx[k]] = 0
-  Lp,          // (dst): adj[dst] += IrFrame::lp_adj
-  SelectRoute,  // (dst, c, seed): adj[dst] += seed where (c != 0) == aux
-  UnaryRule,    // (dst, x, y, seed); aux: UnaryOp
-  BinaryRule,   // (dst_a, dst_b, a, b, y, seed); aux: BinaryOp |
-                // a_active << 16 | b_active << 17; law: the op's law
-  TernaryRule,  // (dst_a, dst_b, dst_c, a, b, c, y, seed); aux: TernaryOp |
-                // active bits << 16..18 | kRuleNegProduct | kRuleNegAddend
-  ReduceRule,   // (dst, x, y, seed); aux: ReduceOp
-  // DotRun's pullback: (dst_a, dst_b, a, a_start, b, b_start, seed); aux:
-  // the run length; law bit 0: adj[dst_a][a_start + k] += 0.0 + seed *
-  // b[b_start + k], bit 1: the same for b (dot_pullback).
-  DotRule,
-  Count_
-};
+// OpKind, UnaryOp, BinaryOp, TernaryOp, CmpOp, ReduceOp, CastOp, KernelCall,
+// AdjMode, ForLaw, OpFlags, kOpTraits, and shared law/aux/threshold constants
+// are generated from tools/ir_schema/ops.py into stanlir_ops_gen.hpp.
 
 // The primal values that a pullback reads: bit 0 the first operand (x or
 // a), bit 1 the second (b), bit 2 the result.
@@ -405,30 +195,6 @@ inline uint8_t binary_reads(BinaryOp op) {
 inline uint8_t reduce_reads(ReduceOp op) {
   return op == ReduceOp::Sum ? 0 : (uint8_t)(kReadsA | kReadsY);
 }
-
-enum OpFlags : uint8_t {
-  kNoOpFlags = 0,
-  kEffect = 1u << 0,
-  kMayThrow = 1u << 1,
-  kNoAdjoint = 1u << 2,
-  // The model computes this op's value but nothing reads it. Stan Math
-  // still evaluates it, so it may reject its arguments, and runs its
-  // pullback with a zero adjoint, which turns a non-finite partial into a
-  // NaN gradient. mark_unread_ops sets it with kMayThrow, which keeps the
-  // op where it is; its outputs are activity sinks (compute_activity).
-  kKeepUnread = 1u << 4,
-  // An AdjAccum or a kernel's backward inside a loop: each addition that it
-  // makes to a cell with a compensation cell (Function::comp_cell) is a
-  // compensated (Knuth two-sum) addition into the pair. The fold across a
-  // loop's trips is then the same in every engine: trip by trip, each
-  // trip's additions in op order, each compensated; after the loop the
-  // compensation is added to the cell (an AdjAccum Whole) and zeroed.
-  kCompensated = STANLI_SLR1_OP_COMPENSATED,
-};
-
-// The fewest terms (per element of the cell) whose sum the reverse AD folds
-// compensated (kCompensated); see stanlir_ad.cpp.
-inline constexpr int64_t kFoldMinTerms = 256;
 
 struct Op {
   OpKind kind = OpKind::Const;
@@ -563,16 +329,15 @@ bool is_table_unary(uint32_t opcode);
 // How many blocks of trips the interpreter has run (kForBlock), process-wide.
 uint64_t interp_block_runs();
 
-// The short log_sum_exp, of n <= kShortLogSumExp elements x[0, n), which the
-// interpreter (reduce_value, reduce_pullback) and generated code (lower.rs)
-// each compute, with the same bits: n == 0 gives -inf. Otherwise m is
-// x[0], replaced in order of k by each x[k] > m. When m is not finite,
-// the value y is the first NaN element, or m when there is none (a NaN m
-// means x[0] is one); else y = m + log(s), where s adds
+// The short log_sum_exp, of n <= kShortLogSumExp (stanlir_ops_gen.hpp)
+// elements x[0, n), which the interpreter (reduce_value, reduce_pullback) and
+// generated code (lower.rs) each compute, with the same bits: n == 0 gives
+// -inf. Otherwise m is x[0], replaced in order of k by each x[k] > m. When m
+// is not finite, the value y is the first NaN element, or m when there is none
+// (a NaN m means x[0] is one); else y = m + log(s), where s adds
 // exp(x[k] - m) in order of k starting from 0. The pullback with seed t
 // adds t * exp(x[k] - y) to element k, in order of k. Each exp and log is
 // one libm call. A longer log_sum_exp takes Stan Math's form.
-inline constexpr int64_t kShortLogSumExp = STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX;
 
 // The Reduce op `op` with law `law` and aux `aux` over x[0, n), and its
 // pullback with result y and seed t into c[0, n): the interpreter's own

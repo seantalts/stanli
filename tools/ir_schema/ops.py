@@ -1,0 +1,353 @@
+"""Declarative single source of truth for StanLIR ops, sub-ops, traits, and
+shared C++/Rust constants (TableGen-lite).
+
+Run `python3 tools/ir_schema/gen_ir.py` to regenerate:
+  - runtime/include/stanli/stanlir_ops_gen.hpp
+  - rust/stanli_jit/src/slr1_gen.rs
+"""
+
+from dataclasses import dataclass
+from typing import Optional, Sequence, Tuple
+
+# Pipeline legality stages (bit positions).
+STAGES: Tuple[Tuple[str, str, int], ...] = (
+    ("High", "kStageHigh", 0),
+    ("PostAD", "kStagePostAD", 1),
+    ("Core", "kStageCore", 2),
+)
+
+ALL_STAGES = ("High", "PostAD", "Core")
+POST_AD_STAGES = ("PostAD", "Core")
+
+# Semantic op traits (bit positions).
+TRAITS: Tuple[Tuple[str, str, int], ...] = (
+    ("Pure", "kTraitPure", 0),
+    ("MayThrow", "kTraitMayThrow", 1),
+    ("NonDet", "kTraitNonDet", 2),
+    ("Terminator", "kTraitTerminator", 3),
+    ("HasRegions", "kTraitHasRegions", 4),
+    ("WritesAdj", "kTraitWritesAdj", 5),
+    ("ReadsTape", "kTraitReadsTape", 6),
+    ("PassesPointers", "kTraitPassesPointers", 7),
+    ("SideEffect", "kTraitSideEffect", 8),
+)
+
+
+@dataclass(frozen=True)
+class OpDef:
+  id: int
+  name: str        # C++ OpKind enumerator & display name
+  rust: str        # Rust slr1_gen::op constant name
+  stages: Tuple[str, ...]
+  traits: Tuple[str, ...]
+  min_in: int
+  max_in: Optional[int]   # None = unbounded (-1 in C++)
+  min_out: int
+  max_out: Optional[int]  # None = unbounded (-1 in C++)
+  regions: int = 0
+
+
+# Wire IDs 0..40 must stay stable for SLR1 binary compatibility.
+# Reduce and Copy remain legal in Core until Design 3's lower_to_core removes them.
+OPS: Tuple[OpDef, ...] = (
+    OpDef(0, "Const", "CONST", ALL_STAGES, ("Pure",), 0, 0, 1, 1),
+    OpDef(1, "Arg", "ARG", ALL_STAGES, ("Pure",), 0, 0, 1, 1),
+    OpDef(2, "Unary", "UNARY", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
+    OpDef(3, "Binary", "BINARY", ALL_STAGES, ("Pure",), 2, 2, 1, 1),
+    OpDef(4, "Ternary", "TERNARY", ALL_STAGES, ("Pure",), 3, 3, 1, 1),
+    OpDef(5, "Cmp", "CMP", ALL_STAGES, ("Pure",), 2, 2, 1, 1),
+    OpDef(6, "Select", "SELECT", ALL_STAGES, ("Pure",), 3, 3, 1, 1),
+    OpDef(7, "Cast", "CAST", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
+    OpDef(8, "Extract", "EXTRACT", ALL_STAGES, ("Pure",), 2, 5, 1, 1),
+    OpDef(9, "Insert", "INSERT", ALL_STAGES, ("Pure",), 3, 6, 1, 1),
+    OpDef(10, "Gather", "GATHER", ALL_STAGES, ("Pure",), 2, 2, 1, 1),
+    OpDef(11, "ScatterAdd", "SCATTER_ADD", ALL_STAGES, ("Pure",), 3, 3, 1, 1),
+    OpDef(12, "Broadcast", "BROADCAST", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
+    OpDef(13, "Reshape", "RESHAPE", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
+    OpDef(14, "Concat", "CONCAT", ALL_STAGES, ("Pure",), 0, None, 1, 1),
+    OpDef(15, "Reduce", "REDUCE", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
+    OpDef(16, "CallKernel", "CALL_KERNEL", ALL_STAGES, ("PassesPointers",), 0, None, 0, None),
+    OpDef(17, "For", "FOR", ALL_STAGES, ("HasRegions",), 1, None, 0, None, regions=1),
+    OpDef(18, "While", "WHILE", ALL_STAGES, ("HasRegions",), 0, None, 0, None, regions=2),
+    OpDef(19, "If", "IF", ALL_STAGES, ("HasRegions",), 1, 1, 0, None, regions=2),
+    OpDef(20, "Yield", "YIELD", ALL_STAGES, ("Terminator",), 0, None, 0, 0),
+    OpDef(21, "TargetAdd", "TARGET_ADD", ALL_STAGES, ("SideEffect",), 1, 1, 0, 0),
+    OpDef(22, "Reject", "REJECT", ALL_STAGES, ("MayThrow", "PassesPointers", "SideEffect"), 0, None, 0, 0),
+    OpDef(23, "FatalError", "FATAL_ERROR", ALL_STAGES, ("MayThrow", "PassesPointers", "SideEffect"), 0, None, 0, 0),
+    OpDef(24, "Print", "PRINT", ALL_STAGES, ("PassesPointers", "SideEffect"), 0, None, 0, 0),
+    OpDef(25, "Rng", "RNG", ALL_STAGES, ("MayThrow", "NonDet", "PassesPointers", "SideEffect"), 0, None, 0, None),
+    OpDef(26, "TapePushF64", "TAPE_PUSH_F64", POST_AD_STAGES, ("SideEffect",), 1, None, 0, 0),
+    OpDef(27, "TapePopF64", "TAPE_POP_F64", POST_AD_STAGES, ("ReadsTape", "SideEffect"), 0, 0, 1, None),
+    OpDef(28, "TapePushBit", "TAPE_PUSH_BIT", POST_AD_STAGES, ("SideEffect",), 1, 1, 0, 0),
+    OpDef(29, "TapePopBit", "TAPE_POP_BIT", POST_AD_STAGES, ("ReadsTape", "SideEffect"), 0, 0, 1, 1),
+    OpDef(30, "TapePushTrip", "TAPE_PUSH_TRIP", POST_AD_STAGES, ("SideEffect",), 1, 1, 0, 0),
+    OpDef(31, "TapePopTrip", "TAPE_POP_TRIP", POST_AD_STAGES, ("ReadsTape", "SideEffect"), 0, 0, 1, 1),
+    OpDef(32, "TapeReadF64", "TAPE_READ_F64", POST_AD_STAGES, ("ReadsTape", "SideEffect"), 0, 0, 1, None),
+    OpDef(33, "TapeReadBit", "TAPE_READ_BIT", POST_AD_STAGES, ("ReadsTape", "SideEffect"), 0, 0, 1, 1),
+    OpDef(34, "TapeReadTrip", "TAPE_READ_TRIP", POST_AD_STAGES, ("ReadsTape", "SideEffect"), 0, 0, 1, 1),
+    OpDef(35, "AdjAccum", "ADJ_ACCUM", POST_AD_STAGES, ("WritesAdj", "SideEffect"), 1, 8, 0, 0),
+    OpDef(36, "AdjZero", "ADJ_ZERO", POST_AD_STAGES, ("WritesAdj", "SideEffect"), 1, 5, 0, 0),
+    OpDef(37, "AdjRead", "ADJ_READ", POST_AD_STAGES, (), 1, 5, 1, 1),
+    OpDef(38, "Copy", "COPY", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
+    OpDef(39, "CheckIndex", "CHECK_INDEX", ALL_STAGES, ("MayThrow",), 1, 1, 0, 0),
+    OpDef(40, "DotRun", "DOT_RUN", ALL_STAGES, ("Pure", "PassesPointers"), 4, 4, 1, 1),
+)
+
+# Sub-op enumerations: (id, C++ name, Rust const name).
+UNARY_OPS: Tuple[Tuple[int, str, str], ...] = (
+    (0, "Neg", "NEG"),
+    (1, "Exp", "EXP"),
+    (2, "Log", "LOG"),
+    (3, "Log1p", "LOG1P"),
+    (4, "Expm1", "EXPM1"),
+    (5, "Sin", "SIN"),
+    (6, "Cos", "COS"),
+    (7, "Tan", "TAN"),
+    (8, "Sqrt", "SQRT"),
+    (9, "Square", "SQUARE"),
+    (10, "Fabs", "FABS"),
+    (11, "Tanh", "TANH"),
+    (12, "Sinh", "SINH"),
+    (13, "Cosh", "COSH"),
+    (14, "Atan", "ATAN"),
+    (15, "Asin", "ASIN"),
+    (16, "Acos", "ACOS"),
+    (17, "Lgamma", "LGAMMA"),
+    (18, "Erf", "ERF"),
+    (19, "Erfc", "ERFC"),
+    (20, "Floor", "FLOOR"),
+    (21, "Ceil", "CEIL"),
+    (22, "Trunc", "TRUNC"),
+    (23, "Round", "ROUND"),
+    (24, "Inv", "INV"),
+    (25, "InvLogit", "INV_LOGIT"),
+    (26, "Logit", "LOGIT"),
+    (27, "INeg", "INEG"),
+    (28, "Not", "NOT"),
+    (29, "Log1m", "LOG1M"),
+    (30, "IAbs", "IABS"),
+    (31, "Table", "TABLE"),
+)
+
+BINARY_OPS: Tuple[Tuple[int, str, str], ...] = (
+    (0, "Add", "ADD"),
+    (1, "Sub", "SUB"),
+    (2, "Mul", "MUL"),
+    (3, "Div", "DIV"),
+    (4, "Pow", "POW"),
+    (5, "Fmax", "FMAX"),
+    (6, "Fmin", "FMIN"),
+    (7, "Atan2", "ATAN2"),
+    (8, "Hypot", "HYPOT"),
+    (9, "IAdd", "IADD"),
+    (10, "ISub", "ISUB"),
+    (11, "IMul", "IMUL"),
+    (12, "IDiv", "IDIV"),
+    (13, "IMod", "IMOD"),
+    (14, "And", "AND"),
+    (15, "Or", "OR"),
+    (16, "TripCount", "TRIP_COUNT"),
+    (17, "LogSumExp", "LOG_SUM_EXP"),
+    (18, "LogDiffExp", "LOG_DIFF_EXP"),
+    (19, "MultiplyLog", "MULTIPLY_LOG"),
+)
+
+TERNARY_OPS: Tuple[Tuple[int, str, str], ...] = (
+    (0, "Fma", "FMA"),
+    (1, "LogMix", "LOG_MIX"),
+)
+
+CMP_OPS: Tuple[Tuple[int, str, str], ...] = (
+    (0, "Lt", "LT"),
+    (1, "Le", "LE"),
+    (2, "Gt", "GT"),
+    (3, "Ge", "GE"),
+    (4, "Eq", "EQ"),
+    (5, "Ne", "NE"),
+)
+
+REDUCE_OPS: Tuple[Tuple[int, str, str], ...] = (
+    (0, "Sum", "SUM"),
+    (1, "Max", "MAX"),
+    (2, "Min", "MIN"),
+    (3, "LogSumExp", "LOG_SUM_EXP"),
+)
+
+CAST_OPS: Tuple[Tuple[int, str, str], ...] = (
+    (0, "ToF64", "TO_F64"),
+    (1, "ToI32", "TO_I32"),
+    (2, "ToI1", "TO_I1"),
+)
+
+KERNEL_CALLS: Tuple[Tuple[int, str, str], ...] = (
+    (0, "Forward", "FORWARD"),
+    (1, "ForwardSaveScratch", "FORWARD_SAVE_SCRATCH"),
+    (2, "BackwardPop", "BACKWARD_POP"),
+    (3, "BackwardRead", "BACKWARD_READ"),
+    (4, "DensityBackwardPop", "DENSITY_BACKWARD_POP"),
+    (5, "DensityBackwardRead", "DENSITY_BACKWARD_READ"),
+)
+
+ADJ_MODES: Tuple[Tuple[int, str, str], ...] = (
+    (0, "Whole", "WHOLE"),
+    (1, "Assign", "ASSIGN"),
+    (2, "Index", "INDEX"),
+    (3, "Slice", "SLICE"),
+    (4, "Scatter", "SCATTER"),
+    (5, "GatherFrom", "GATHER_FROM"),
+    (6, "InsertPull", "INSERT_PULL"),
+    (7, "Lp", "LP"),
+    (8, "SelectRoute", "SELECT_ROUTE"),
+    (9, "UnaryRule", "UNARY_RULE"),
+    (10, "BinaryRule", "BINARY_RULE"),
+    (11, "TernaryRule", "TERNARY_RULE"),
+    (12, "ReduceRule", "REDUCE_RULE"),
+    (13, "DotRule", "DOT_RULE"),
+)
+
+# stanli_jit_fn_id table (stanli_jit.h). Must match the C enum order exactly.
+JIT_FNS: Tuple[Tuple[int, str], ...] = (
+    (0, "CALL_KERNEL"),
+    (1, "TAPE_GROW"),
+    (2, "REJECT"),
+    (3, "PRINT"),
+    (4, "DIV_ZERO"),
+    (5, "INDEX_ERR"),
+    (6, "EXP"),
+    (7, "LOG"),
+    (8, "LOG1P"),
+    (9, "EXPM1"),
+    (10, "SIN"),
+    (11, "COS"),
+    (12, "TAN"),
+    (13, "SQRT"),
+    (14, "POW"),
+    (15, "LGAMMA"),
+    (16, "ERF"),
+    (17, "ERFC"),
+    (18, "FLOOR"),
+    (19, "CEIL"),
+    (20, "TRUNC"),
+    (21, "ROUND"),
+    (22, "FABS"),
+    (23, "TANH"),
+    (24, "SINH"),
+    (25, "COSH"),
+    (26, "ATAN"),
+    (27, "ASIN"),
+    (28, "ACOS"),
+    (29, "TABLE_VALUE"),
+    (30, "TABLE_PULLBACK"),
+    (31, "SPECIAL_VALUE"),
+    (32, "SPECIAL_PULLBACK"),
+    (33, "MESSAGE_SPEC"),
+    (34, "CALL_KERNEL_DYN"),
+    (35, "CHECK_INDEX"),
+    (36, "UNARY_VALUE"),
+    (37, "UNARY_PULLBACK"),
+    (38, "BINARY_VALUE"),
+    (39, "BINARY_PULLBACK"),
+    (40, "REDUCE_VALUE"),
+    (41, "REDUCE_PULLBACK"),
+    (42, "DOT_VALUE"),
+    (43, "DOT_PULLBACK"),
+    (44, "BULK_ZERO"),
+    (45, "BULK_COPY"),
+    (46, "BULK_FILL"),
+    (47, "BULK_ADD_ADJ"),
+    (48, "BULK_GATHER"),
+    (49, "BULK_SCATTER_ADD"),
+)
+
+# stanli_jit_special_id (stanli_jit.h).
+JIT_SPECIAL: Tuple[Tuple[int, str], ...] = (
+    (0, "LOG1M"),
+    (1, "LOG_SUM_EXP"),
+    (2, "LOG_DIFF_EXP"),
+    (3, "MULTIPLY_LOG"),
+    (4, "LOG_MIX"),
+)
+
+# Shared Op::law, Op::aux, Op::flags, and algorithmic threshold constants.
+FOR_LAW: Tuple[Tuple[str, str, int], ...] = (
+    ("kForReverse", "FOR_REVERSE", 1 << 0),
+    ("kLoopPushTrip", "LOOP_PUSH_TRIP", 1 << 1),
+    ("kForBlock", "FOR_BLOCK", 1 << 2),
+)
+
+LAW_CONSTS: Tuple[Tuple[str, str, int], ...] = (
+    ("kIfPushBit", "IF_PUSH_BIT", 1 << 1),
+    ("kInsertSaveOld", "INSERT_SAVE_OLD", 1 << 0),
+    ("kDescending", "DESCENDING", 1 << 0),
+    ("kGatherRun", "GATHER_RUN", 1 << 1),
+)
+
+AUX_CONSTS: Tuple[Tuple[str, str, int], ...] = (
+    ("kLog1pChecked", "LOG1P_CHECKED", 1),
+    ("kFmaContracted", "FMA_CONTRACTED", 1),
+    ("kFmaNegProduct", "FMA_NEG_PRODUCT", 2),
+    ("kFmaNegAddend", "FMA_NEG_ADDEND", 4),
+    ("kRuleNegProduct", "RULE_NEG_PRODUCT", 1 << 19),
+    ("kRuleNegAddend", "RULE_NEG_ADDEND", 1 << 20),
+)
+
+OP_FLAGS: Tuple[Tuple[str, str, int], ...] = (
+    ("kNoOpFlags", "NO_OP_FLAGS", 0),
+    ("kEffect", "EFFECT", 1 << 0),
+    ("kMayThrow", "MAY_THROW", 1 << 1),
+    ("kNoAdjoint", "NO_ADJOINT", 1 << 2),
+    ("kKeepUnread", "KEEP_UNREAD", 1 << 4),
+    ("kCompensated", "COMPENSATED", 1 << 5),
+)
+
+# Shared numeric thresholds & ABI flags verified against stanli_jit.h / optable.hpp / kernel_types.hpp.
+FOLD_MIN_TERMS = 256
+PLAIN_SUM_MAX = 32
+SHORT_LOG_SUM_EXP_MAX = 8
+DIV_SAFE_GROUPING = 1
+DYN_FORWARD = 1 << 16
+DYN_RANGE = 1 << 7
+
+
+def validate_schema() -> None:
+  """Sanity-check contiguous IDs, unique names, and valid stage/trait refs."""
+  stage_names = {s[0] for s in STAGES}
+  trait_names = {t[0] for t in TRAITS}
+
+  def check_seq(seq: Sequence, kind: str) -> None:
+    seen = set()
+    for idx, item in enumerate(seq):
+      item_id = item.id if isinstance(item, OpDef) else item[0]
+      if item_id != idx:
+        raise ValueError(f"{kind}: expected id {idx}, got {item_id}")
+      name = item.name if isinstance(item, OpDef) else item[1]
+      if name in seen:
+        raise ValueError(f"{kind}: duplicate name {name}")
+      seen.add(name)
+
+  check_seq(OPS, "OPS")
+  for op in OPS:
+    for s in op.stages:
+      if s not in stage_names:
+        raise ValueError(f"Op {op.name}: unknown stage {s}")
+    for t in op.traits:
+      if t not in trait_names:
+        raise ValueError(f"Op {op.name}: unknown trait {t}")
+    if op.max_in is not None and op.max_in < op.min_in:
+      raise ValueError(f"Op {op.name}: max_in < min_in")
+    if op.max_out is not None and op.max_out < op.min_out:
+      raise ValueError(f"Op {op.name}: max_out < min_out")
+
+  for name, seq in (
+      ("UNARY_OPS", UNARY_OPS),
+      ("BINARY_OPS", BINARY_OPS),
+      ("TERNARY_OPS", TERNARY_OPS),
+      ("CMP_OPS", CMP_OPS),
+      ("REDUCE_OPS", REDUCE_OPS),
+      ("CAST_OPS", CAST_OPS),
+      ("KERNEL_CALLS", KERNEL_CALLS),
+      ("ADJ_MODES", ADJ_MODES),
+      ("JIT_FNS", JIT_FNS),
+      ("JIT_SPECIAL", JIT_SPECIAL),
+  ):
+    check_seq(seq, name)
