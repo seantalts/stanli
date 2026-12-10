@@ -65,8 +65,8 @@ struct FwdKeyHash {
     const uint64_t h1 = (static_cast<uint64_t>(k.sub) << 40) |
                         (static_cast<uint64_t>(k.law) << 32) |
                         static_cast<uint64_t>(k.aux);
-    const size_t h2 = std::hash<const void*>{}(
-        reinterpret_cast<const void*>(k.fn));
+    const size_t h2 =
+        std::hash<const void*>{}(reinterpret_cast<const void*>(k.fn));
     return std::hash<uint64_t>{}(h1) ^ (h2 * 0x9e3779b97f4a7c15ULL);
   }
 };
@@ -81,8 +81,8 @@ struct BwdKey {
 
 struct BwdKeyHash {
   size_t operator()(const BwdKey& k) const noexcept {
-    const size_t h1 = std::hash<const void*>{}(
-        reinterpret_cast<const void*>(k.fn));
+    const size_t h1 =
+        std::hash<const void*>{}(reinterpret_cast<const void*>(k.fn));
     return h1 ^ (std::hash<uint32_t>{}(k.reduce_op) * 0x9e3779b97f4a7c15ULL);
   }
 };
@@ -174,7 +174,8 @@ void lower_to_core(Module& m) {
         }
         case OpKind::Reduce: {
           if (op.n_in < 1 || op.n_out < 1)
-            throw std::logic_error("StanLIR: Reduce needs 1 input and 1 output");
+            throw std::logic_error(
+                "StanLIR: Reduce needs 1 input and 1 output");
           const int64_t n = m.type(m.in(op, 0)).size();
           const uint32_t site_id = get_fwd_site(op.sub, op.law, op.aux, n);
           Op repl = op;
@@ -272,10 +273,9 @@ void lower_to_core(Module& m) {
   for (uint32_t oi = 0; oi < static_cast<uint32_t>(m.num_ops()); ++oi) {
     if (visited_op[oi]) continue;
     const Op op = m.op(OpId{oi});
-    const bool non_core =
-        !op_legal_in(op.kind, kStageCore) ||
-        (op.kind == OpKind::AdjAccum &&
-         static_cast<AdjMode>(op.sub) == AdjMode::ReduceRule);
+    const bool non_core = !op_legal_in(op.kind, kStageCore) ||
+                          (op.kind == OpKind::AdjAccum &&
+                           static_cast<AdjMode>(op.sub) == AdjMode::ReduceRule);
     if (non_core) {
       Op nop;
       nop.kind = OpKind::Yield;
