@@ -383,6 +383,11 @@ struct Function {
   std::vector<uint32_t> val_to_adj_cell;
   std::vector<int64_t> adj_cell_offset;
   int64_t n_adj = 0;
+  // Prefix [0, n_adj_entry) of the adjoint array zeroed before a reverse
+  // sweep; cells at [n_adj_entry, n_adj) are owned by nested regions (If, For,
+  // While) or compensation cells and zeroed lazily when their region runs.
+  // -1 means all n_adj elements are zeroed at entry.
+  int64_t n_adj_entry = -1;
   // Per adjoint cell: the cell that holds the compensation of the additions
   // that kCompensated ops make to it, or kNone (empty: none has one).
   std::vector<uint32_t> comp_cell;
@@ -717,6 +722,9 @@ class Builder {
   ValueId copy(ValueId x);
   ValueId extract(ValueId x, const std::vector<ValueId>& idx);
   ValueId insert(ValueId x, const std::vector<ValueId>& idx, ValueId v);
+  // An Insert of kInsertRun: writes v into the contiguous run starting at the
+  // I32 scalar start.
+  ValueId insert_run(ValueId x, ValueId start, ValueId v);
   ValueId gather(ValueId x, ValueId idx);
   // A Gather of kGatherRun: the n elements of x from the I32 start on.
   ValueId gather_run(ValueId x, ValueId start, int32_t n);

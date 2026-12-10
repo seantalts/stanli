@@ -12,6 +12,7 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -2314,24 +2315,23 @@ void test_slice_assign_in_place() {
   Island is = lower(s, ext, {{"v", v}, {"u", u}, {"a", {0}}}, {"a"});
   if (!lowered("slice_assign_in_place", is)) return;
   const Module& m = *is.res.program->module;
-  int gathers = 0, concats = 0, multi = 0;
+  int gathers = 0, concats = 0, runs = 0;
   for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
     const ir::Op op = m.op(OpId{oi});
     gathers += op.kind == OpKind::Gather;
     concats += op.kind == OpKind::Concat;
-    multi += op.kind == OpKind::Insert && op.n_in == 3 &&
-             m.type(m.in(op, 1)).rank >= 1;
+    runs += op.kind == OpKind::Insert && (op.law & ir::kInsertRun) != 0;
   }
   expect_eq("no gather rebuild", gathers, 0);
   expect_eq("no concat rebuild", concats, 0);
-  expect_eq("one multi-index insert", multi, 1);
+  expect_eq("one run insert", runs, 1);
   double want = 0;
   for (int k = 0; k < 40; ++k)
     want += std::exp(k >= 2 && k < 10 ? u[(size_t)(k - 2)] : v[(size_t)k]);
   const Run r = run(is, is.inputs(), {1.0});
   close("slice assign value", r.out[0], want);
   check_fd("slice_assign_in_place", is, is.inputs(), {1.0});
-  // A slice of most of the container takes the Insert too.
+  // A slice of most of the container takes the run Insert too.
   Stmt big =
       block({decl("w", "SVector", {lit_int(40)}), assign("w", var("v", kVec)),
              assign("w", var("u", kVec), {between(3, 32)}),
@@ -2342,16 +2342,112 @@ void test_slice_assign_in_place() {
       big, {{"v", vector_in(40)}, {"u", vector_in(30)}, {"a", scalar_in()}},
       {{"v", v}, {"u", u30}, {"a", {0}}}, {"a"});
   if (!lowered("slice_assign_most", bis)) return;
-  int big_multi = 0;
+  int big_runs = 0;
   for (uint32_t oi = 0; oi < bis.res.program->module->num_ops(); ++oi) {
     const ir::Op op = bis.res.program->module->op(OpId{oi});
-    big_multi +=
-        op.kind == OpKind::Insert && op.n_in == 3 &&
-        bis.res.program->module->type(bis.res.program->module->in(op, 1))
-                .rank >= 1;
+    big_runs += op.kind == OpKind::Insert && (op.law & ir::kInsertRun) != 0;
   }
-  expect_eq("most of the container: one multi-index insert", big_multi, 1);
+  expect_eq("most of the container: one run insert", big_runs, 1);
   check_fd("slice_assign_most", bis, bis.inputs(), {1.0});
+}
+
+void test_shifted_column_slice_insert() {
+  // Rolled loop assigning dynamic matrix columns: for (j in 1:4) mat[:, j] =
+  // ... Must emit ONE kInsertRun Insert per column assignment, not M scalar
+  // ops, and cover active RHS (InsertPull), inactive RHS (AdjZero), and
+  // save_old_.
+  constexpr int M = 12, K = 4;
+  auto mat_in = [](int r, int c, bool active = true) {
+    OuterValue ov;
+    ov.kind = ViewKind::Matrix;
+    ov.rows = r;
+    ov.cols = c;
+    ov.len = r * c;
+    ov.static_var = active;
+    return ov;
+  };
+  auto vec_data = [](int n) {
+    OuterValue ov = vector_in(n);
+    ov.static_var = false;
+    return ov;
+  };
+  auto all_ix = []() {
+    Expr ix;
+    ix.kind = Expr::IndexAll;
+    return ix;
+  };
+  Stmt s = block({
+      decl("mat", "SMatrix", {lit_int(M), lit_int(K)}),
+      assign("mat", var("m0", kMat)),
+      for_("j", lit_int(1), lit_int(K),
+           {assign("mat",
+                   add(var("v", kVec),
+                       index(var("c", kVec), {single(var("j", kInt))})),
+                   {all_ix(), single(var("j", kInt))})}),
+      // Read mat before overwriting column j with inactive data (triggers
+      // both save_old_ and AdjZero with kInsertRun).
+      assign("a", fun("sum", {fun("exp", {var("mat", kMat)}, kMat)})),
+      for_("j", lit_int(1), lit_int(2),
+           {assign("mat", var("d", kVec), {all_ix(), single(var("j", kInt))})}),
+      assign("a", add(var("a"),
+                      fun("sum", {fun("square", {var("mat", kMat)}, kMat)}))),
+  });
+  std::vector<double> m0((size_t)(M * K)), v(M), c(K), d(M);
+  for (int i = 0; i < M * K; ++i) m0[(size_t)i] = 0.02 * i - 0.3;
+  for (int i = 0; i < M; ++i) {
+    v[(size_t)i] = 0.05 * i - 0.1;
+    d[(size_t)i] = 0.1 * (i + 1);
+  }
+  for (int j = 0; j < K; ++j) c[(size_t)j] = 0.2 * (j + 1);
+  std::map<std::string, OuterValue> ext{{"m0", mat_in(M, K)},
+                                        {"v", vector_in(M)},
+                                        {"c", vector_in(K)},
+                                        {"d", vec_data(M)},
+                                        {"a", scalar_in()}};
+  MirIslandOptions o;
+  o.roll_loops = true;
+  o.bind_extern = [ext](const std::string& name, OuterValue* ov) {
+    auto it = ext.find(name);
+    if (it == ext.end()) return false;
+    *ov = it->second;
+    return true;
+  };
+  o.live_out_names = {"a"};
+  Island is;
+  is.res = lower_mir_island(&s, nullptr, o);
+  is.values = {{"m0", m0}, {"v", v}, {"c", c}, {"d", d}, {"a", {0}}};
+  if (!lowered("shifted_column_slice_insert", is)) return;
+  const Module& m = *is.res.program->module;
+  ir::VerifyError verr;
+  expect_true("shifted_column_slice_insert verify: " + verr.message,
+              ir::verify_module(m, ir::IrStage::Core, &verr));
+  int run_inserts = 0, scalar_inserts = 0;
+  for (OpId oi : m.region(m.functions[0].body).ops) {
+    const ir::Op op = m.op(oi);
+    if (op.kind == OpKind::For) {
+      for (OpId boi : m.region(op, 0).ops) {
+        const ir::Op bop = m.op(boi);
+        if (bop.kind == OpKind::Insert) {
+          if (bop.law & ir::kInsertRun)
+            ++run_inserts;
+          else
+            ++scalar_inserts;
+        }
+      }
+    }
+  }
+  expect_eq("one run insert per rolled loop", run_inserts, 2);
+  expect_eq("no scalar unrolled inserts", scalar_inserts, 0);
+  double want = 0;
+  for (int j = 0; j < K; ++j)
+    for (int i = 0; i < M; ++i) {
+      const double x1 = v[(size_t)i] + c[(size_t)j];
+      const double x2 = j < 2 ? d[(size_t)i] : x1;
+      want += std::exp(x1) + x2 * x2;
+    }
+  const Run r = run(is, is.inputs(), {1.0});
+  close("shifted_column_slice_insert value", r.out[0], want);
+  check_fd("shifted_column_slice_insert", is, is.inputs(), {1.0});
 }
 }  // namespace
 
@@ -2453,6 +2549,7 @@ int main() {
       {"runtime_range_kernels", test_runtime_range_kernels},
       {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},
+      {"shifted_column_slice_insert", test_shifted_column_slice_insert},
   };
   for (const auto& c : cases) {
     const int before = failures;

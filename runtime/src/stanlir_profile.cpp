@@ -233,6 +233,7 @@ int64_t op_elems(const Module& m, const Op& op) {
       return ins() + outs();
     case OpKind::AdjZero:
       if (op.n_in == 1) return size(m.in(op, 0));
+      if (op.law & kInsertRun) return (int64_t)op.aux;
       return op.n_in == 2 && m.type(m.in(op, 1)).rank >= 1 ? size(m.in(op, 1))
                                                            : 1;
     case OpKind::AdjRead:
@@ -254,6 +255,7 @@ int64_t op_elems(const Module& m, const Op& op) {
         case AdjMode::GatherFrom:
           return size(m.in(op, 2));
         case AdjMode::InsertPull:
+          if (op.law & kInsertRun) return size(m.in(op, 0));
           return op.n_in == 3 && m.type(m.in(op, 2)).rank >= 1
                      ? size(m.in(op, 2))
                      : 1;

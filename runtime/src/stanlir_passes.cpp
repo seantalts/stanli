@@ -790,7 +790,13 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
         const Type& t = m.type(m.in(op, 0));
         const int n_idx = op.n_in - 2;
         const ValueId v = m.in(op, op.n_in - 1);
-        if (n_idx == 1 && m.type(m.in(op, 1)).rank >= 1) {
+        if (op.law & kInsertRun) {
+          const double* p = const_data(m, I, m.in(op, 1));
+          const int64_t lv = len(m, v);
+          if (!p || lv < 1 || p[0] != std::trunc(p[0]) || p[0] < 0 ||
+              p[0] + (double)lv > (double)t.size())
+            break;
+        } else if (n_idx == 1 && m.type(m.in(op, 1)).rank >= 1) {
           // Several elements: a constant index vector in range, and a value
           // of matching length.
           const double* p = const_data(m, I, m.in(op, 1));
@@ -2304,6 +2310,22 @@ int prune_carried(Module& m, uint32_t fn_idx) {
       set_ins(m, yb, keep_mask(ins_of(m, ybop), need_f, 1));
       set_ins(m, ya, keep_mask(ins_of(m, yaop), need_c));
       pruned += dead;
+    } else if (op.kind == OpKind::If && op.n_regions == 2 && op.n_out > 0) {
+      const RegionId rt = op.region_id(0), re = op.region_id(1);
+      if (m.region(rt).ops.empty() || m.region(re).ops.empty()) continue;
+      const OpId yt = m.region(rt).ops.back(), ye = m.region(re).ops.back();
+      const Op ytop = m.op(yt), yeop = m.op(ye);
+      if (ytop.kind != OpKind::Yield || yeop.kind != OpKind::Yield) continue;
+      const size_t n = op.n_out;
+      if (ytop.n_in != n || yeop.n_in != n) continue;
+      vector<uint8_t> need(n, 0);
+      for (size_t k = 0; k < n; ++k) need[k] = I.n_uses(m.out(op, (int)k)) > 0;
+      const int dead = (int)std::count(need.begin(), need.end(), 0);
+      if (dead == 0) continue;
+      set_outs(m, oi, keep_mask(outs_of(m, op), need));
+      set_ins(m, yt, keep_mask(ins_of(m, ytop), need));
+      set_ins(m, ye, keep_mask(ins_of(m, yeop), need));
+      pruned += dead;
     }
   }
   return pruned;
@@ -2934,7 +2956,9 @@ IndexRel compare_index(const Module& m, const FnInfo& I, const Op& a, int fa,
 }
 
 bool single_element_insert(const Module& m, const Op& op) {
-  if (op.kind != OpKind::Insert || op.n_in < 3 || op.n_out != 1) return false;
+  if (op.kind != OpKind::Insert || op.n_in < 3 || op.n_out != 1 ||
+      (op.law & kInsertRun))
+    return false;
   return !(op.n_in == 3 && m.type(m.in(op, 1)).rank >= 1);
 }
 
@@ -7869,7 +7893,7 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
 }
 
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
-  for (int round = 0; round < 4; ++round) {
+  for (int round = 0; round < 8; ++round) {
     int changed = fold_control(m, fn_idx, stats);
     const int pruned = prune_carried(m, fn_idx);
     if (stats) stats->carried_pruned += pruned;
@@ -9053,6 +9077,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
   // outside loops; a few hundred long gathers are far below it.
   constexpr int kMaxCalls = 256;
   const FnInfo I = analyze(m, fn_idx);
+  std::unordered_map<uint32_t, vector<OpId>> before;
   int n = 0;
   for (OpId oi : I.ops) {
     if (n >= kMaxCalls) break;
@@ -9074,9 +9099,24 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       ok = j && *j >= 0 && *j < size;
       if (ok) at[(size_t)k] = *j;
     }
+    if (!ok) continue;
+    // A contiguous ascending run stays a Gather with kGatherRun (memcpy in
+    // Fwd, contiguous add in Bwd) instead of paying indirect OP_GATHER.
+    bool run = true;
+    for (int64_t k = 1; run && k < ny; ++k) run = at[(size_t)k] == at[0] + k;
+    if (run) {
+      const double start_val = (double)at[0];
+      const auto c = new_const(m, Type::scalar(Elem::I32), &start_val);
+      before[oi.v].push_back(c.first);
+      set_ins(m, oi, {x, c.second});
+      Op g = m.op(oi);
+      g.law |= kGatherRun;
+      g.flags = (uint8_t)(g.flags & ~kMayThrow);
+      m.replace_op(oi, g);
+      continue;
+    }
     KernelSite s;
-    if (!ok ||
-        !bind_kernel_site(OP_GATHER, 0, {size}, ny, std::move(at), nullptr, &s))
+    if (!bind_kernel_site(OP_GATHER, 0, {size}, ny, std::move(at), nullptr, &s))
       continue;
     s.adjoint_mask = 0x1;
     s.may_throw = false;
@@ -9090,6 +9130,19 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
     g.flags = (uint8_t)(g.flags & ~kMayThrow);
     m.replace_op(oi, g);
     ++n;
+  }
+  if (!before.empty()) {
+    for (RegionId r : I.regions) {
+      vector<OpId> out;
+      out.reserve(m.region(r).ops.size());
+      for (OpId oi : m.region(r).ops) {
+        const auto it = before.find(oi.v);
+        if (it != before.end())
+          out.insert(out.end(), it->second.begin(), it->second.end());
+        out.push_back(oi);
+      }
+      m.region(r).ops = std::move(out);
+    }
   }
   return n;
 }

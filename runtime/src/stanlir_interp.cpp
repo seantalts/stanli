@@ -1226,6 +1226,11 @@ inline int32_t ExecT<kBlk, kProf>::exec(OpId oi, const Op& op) {
       double* c = C(v);
       if (op.n_in == 1) {
         std::fill(c, c + LC(v), 0.0);
+      } else if (op.law & kInsertRun) {
+        const int64_t size = L(v), n = (int64_t)op.aux;
+        const int64_t start = checked_index(V(in(op, 1))[0], size);
+        if (n > size - start) checked_index((double)size, size);
+        std::fill(c + start, c + start + n, 0.0);
       } else if (op.n_in == 2 && m_.type(in(op, 1)).rank >= 1) {
         const ValueId idx = in(op, 1);
         for (int64_t k = 0, n = L(idx); k < n; ++k)
@@ -1263,6 +1268,14 @@ void ExecT<kBlk, kProf>::exec_insert(const Op& op) {
   const ValueId x = in(op, 0), v = in(op, op.n_in - 1), y = out(op);
   const int n_idx = op.n_in - 2;
   const int64_t size = L(x), lv = L(v);
+  if (op.law & kInsertRun) {
+    const int64_t start = checked_index(V(in(op, 1))[0], size);
+    if (lv > size - start) checked_index((double)size, size);
+    if (op.law & kInsertSaveOld) f_.tape.push_f64(V(x) + start, lv);
+    if (V(y) != V(x)) std::memcpy(V(y), V(x), (size_t)size * sizeof(double));
+    std::memmove(V(y) + start, V(v), (size_t)lv * sizeof(double));
+    return;
+  }
   const bool multi = n_idx == 1 && m_.type(in(op, 1)).rank >= 1;
   if (multi) {
     const ValueId idx = in(op, 1);
@@ -1468,7 +1481,14 @@ bool ExecT<kBlk, kProf>::fold_each(const Op& op) {
       const ValueId dst = in(op, 0), xp = in(op, 1);
       double* cx = C(xp);
       const int64_t lv = L(dst), size = L(xp);
-      if (op.n_in == 3 && m_.type(in(op, 2)).rank >= 1) {
+      if (op.law & kInsertRun) {
+        const int64_t start = checked_index(V(in(op, 2))[0], size);
+        if (lv > size - start) checked_index((double)size, size);
+        for (int64_t k = 0; k < lv; ++k) {
+          cv(k, cx[start + k]);
+          cx[start + k] = 0.0;
+        }
+      } else if (op.n_in == 3 && m_.type(in(op, 2)).rank >= 1) {
         const ValueId idx = in(op, 2);
         for (int64_t k = L(idx) - 1; k >= 0; --k) {
           const int64_t at = checked_index(V(idx)[k], size);
@@ -2754,7 +2774,14 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
       double* cv = adj_target(dst);
       double* cx = C(xp);
       const int64_t lv = L(dst), size = L(xp);
-      if (op.n_in == 3 && m_.type(in(op, 2)).rank >= 1) {
+      if (op.law & kInsertRun) {
+        const int64_t start = checked_index(V(in(op, 2))[0], size);
+        if (lv > size - start) checked_index((double)size, size);
+        for (int64_t k = 0; k < lv; ++k) {
+          cv[k] += cx[start + k];
+          cx[start + k] = 0.0;
+        }
+      } else if (op.n_in == 3 && m_.type(in(op, 2)).rank >= 1) {
         const ValueId idx = in(op, 2);
         for (int64_t k = L(idx) - 1; k >= 0; --k) {
           const int64_t at = checked_index(V(idx)[k], size);
@@ -3442,8 +3469,11 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
     throw std::logic_error(
         "StanLIR: a reverse sweep needs a successful forward first");
   const uint64_t zero_start = prof_ ? profile_ticks() : 0;
-  zero_values(adj_.data(), adj_.size());
-  if (prof_) note_zeroed((int64_t)adj_.size(), zero_start);
+  const Function& bwd = m_.functions[ad_.bwd_fn];
+  const int64_t n_zero =
+      bwd.n_adj_entry >= 0 ? bwd.n_adj_entry : (int64_t)adj_.size();
+  zero_values(adj_.data(), (size_t)n_zero);
+  if (prof_) note_zeroed(n_zero, zero_start);
   if (frame_.multi_sweep)
     frame_.tape.rewind_cursors();
   else

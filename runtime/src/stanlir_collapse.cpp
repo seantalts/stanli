@@ -794,6 +794,18 @@ std::vector<std::vector<Ex>> eval_op(Ctx& c, const Op& op, Env* env, Eval& ev) {
     case OpKind::Gather: {
       const std::vector<Ex>& x = get(m.in(op, 0));
       const std::vector<Ex>& idx = get(m.in(op, 1));
+      if (op.law & kGatherRun) {
+        if (idx.size() != 1) return opaque_all();
+        const Node& n = c.ex.nodes[idx[0]];
+        const int64_t s =
+            n.kind == NodeKind::Data ? checked(n.value, (int64_t)x.size()) : -1;
+        if (s < 0 || len > (int64_t)x.size() - s) {
+          ev.may_throw = true;
+          return opaque_all();
+        }
+        out.assign(x.begin() + s, x.begin() + s + len);
+        return outs;
+      }
       if ((int64_t)idx.size() != len) return opaque_all();
       out.resize((size_t)len);
       for (int64_t k = 0; k < len; ++k) {
@@ -815,7 +827,8 @@ std::vector<std::vector<Ex>> eval_op(Ctx& c, const Op& op, Env* env, Eval& ev) {
       out = get(xv);
       const std::vector<Ex>& v = get(m.in(op, op.n_in - 1));
       int64_t flat = -1;
-      if (v.size() == 1 && (count == tx.rank || (count == 1 && tx.rank != 1))) {
+      if (!(op.law & kInsertRun) && v.size() == 1 &&
+          (count == tx.rank || (count == 1 && tx.rank != 1))) {
         std::vector<double> idx;
         bool known = true;
         for (int j = 0; j < count; ++j) {
@@ -2958,8 +2971,14 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
       if (removable(op)) return true;
       switch (op.kind) {
         case OpKind::Gather:
-          return !(op.law & kGatherRun) &&
-                 in_range(m.in(op, 1), m.type(m.in(op, 0)).size());
+          if (op.law & kGatherRun) {
+            const auto it = const_of.find(m.in(op, 1).v);
+            if (it == const_of.end()) return false;
+            const int64_t size = m.type(m.in(op, 0)).size();
+            const int64_t s = checked(it->second[0], size);
+            return s >= 0 && m.type(m.out(op, 0)).size() <= size - s;
+          }
+          return in_range(m.in(op, 1), m.type(m.in(op, 0)).size());
         case OpKind::Extract:
           return op.n_in == 2 &&
                  in_range(m.in(op, 1), m.type(m.in(op, 0)).size());

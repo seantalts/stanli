@@ -2378,6 +2378,55 @@ void test_ordered_logistic_glm_location_scratch() {
   }
 }
 
+void test_lazy_branch_adjoint_zeroing() {
+  // A large active vector defined only inside an If branch should live past
+  // n_adj_entry so untaken branches pay zero entry memset cost, while taken
+  // branches zero it lazily via AdjZero and match exact gradients.
+  auto M = make([](Builder& b) {
+    const ValueId x = b.param(Type::vec(64));
+    const ValueId flag = b.param(Type::scalar());
+    const auto r = b.if_else(
+        b.cmp(CmpOp::Gt, flag, b.constant(0.0)),
+        [&] {
+          const ValueId v = b.unary(UnaryOp::Exp, x);
+          const ValueId w = b.unary(UnaryOp::Square, v);
+          return std::vector<ValueId>{b.reduce(ReduceOp::Sum, w)};
+        },
+        [&] {
+          return std::vector<ValueId>{b.binary(BinaryOp::Mul, flag, flag)};
+        });
+    b.target_add(r[0]);
+  });
+  const Function& bwd = M->m.functions[M->ad.bwd_fn];
+  expect_true("n_adj_entry excludes branch-local vector",
+              bwd.n_adj_entry >= 0 && bwd.n_adj_entry + 64 <= bwd.n_adj);
+  std::vector<double> x_untaken(65, 0.1);
+  x_untaken[64] = -1.5;
+  std::vector<double> x_taken(65, 0.1);
+  x_taken[64] = 1.5;
+  auto r = runner(*M);
+  // Poison the lazy-zeroed region [n_adj_entry, n_adj); untaken branch must
+  // leave it completely untouched and still produce exact gradients.
+  const double poison = 123456.789;
+  for (int64_t k = bwd.n_adj_entry; k < bwd.n_adj; ++k)
+    r->frame().adj[k] = poison;
+  double lp = 0;
+  std::vector<double> g = gradient(*r, x_untaken, &lp);
+  expect_close("untaken lp", lp, 2.25, 1e-13);
+  expect_close("untaken g[flag]", g[64], -3.0, 1e-13);
+  for (int k = 0; k < 64; ++k) expect_close("untaken g[x]", g[k], 0.0, 1e-13);
+  bool untouched = true;
+  for (int64_t k = bwd.n_adj_entry; k < bwd.n_adj; ++k)
+    untouched &= r->frame().adj[k] == poison;
+  expect_true("untaken branch did not memset lazy cells", untouched);
+  // Now take the branch with poison still in [n_adj_entry, n_adj); AdjZero
+  // inside the taken branch must clear it before accumulating.
+  g = gradient(*r, x_taken, &lp);
+  expect_close("taken lp", lp, 64.0 * std::exp(0.2), 1e-12);
+  expect_close("taken g[0]", g[0], 2.0 * std::exp(0.2), 1e-12);
+  expect_close("taken g[flag]", g[64], 0.0, 1e-13);
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -2406,6 +2455,7 @@ int main() {
       {"density_pullback_long", test_density_pullback_long},
       {"ordered_logistic_glm_location_scratch",
        test_ordered_logistic_glm_location_scratch},
+      {"lazy_branch_adjoint_zeroing", test_lazy_branch_adjoint_zeroing},
   };
   for (const auto& c : cases) {
     const int before = failures;
