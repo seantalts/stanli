@@ -1950,6 +1950,13 @@ bool ReverseAd::fold(ValueId v) {
   // kFoldMinTerms per element.
   const int64_t size = std::max<int64_t>(1, m_.type(v).size());
   if (terms >= 0 && terms < kFoldMinTerms * size) return false;
+  // The compensation cell is zeroed and flushed, every element, once per
+  // trip of the loops that v is defined in. Known terms pay for that (at
+  // least kFoldMinTerms per element); unknown ones need not, so a cell of
+  // several elements folds compensated only when v is outside every loop.
+  if (terms < 0 && size > 1 &&
+      inside(info_.def_region[v.v], loops_.front().body))
+    return false;
   comp_value(v);
   const auto note = [](std::vector<uint32_t>& cells, uint32_t c) {
     if (std::find(cells.begin(), cells.end(), c) == cells.end())
