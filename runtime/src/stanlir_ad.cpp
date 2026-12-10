@@ -976,9 +976,9 @@ void note_strict_env_ignored() {
   static std::atomic<bool> said{false};
   const char* v = std::getenv("STANLI_STRICT");
   if (!v || !*v || std::strcmp(v, "0") == 0 || said.exchange(true)) return;
-  emit_message(
+  emit_diagnostic(
       "stanli: STANLI_STRICT is ignored: the strict numeric tier was "
-      "removed, and every result is held to the true value (TESTING.md)");
+      "removed, and results are held to the default tier (TESTING.md)");
 }
 
 void contract_fma(Module& m) {

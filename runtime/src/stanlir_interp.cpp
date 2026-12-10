@@ -4,6 +4,7 @@
 #include <stanli/builtin_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/int_arith.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/rejection.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_semantics.hpp>
@@ -582,16 +583,24 @@ struct BlockRun {
   std::vector<uint8_t> rec_masks;
   std::vector<size_t> ranges;
   std::vector<Held> held;
-  // Storage for held additions that stays put while an op runs.
+  // Storage for held additions that stays put while an op runs. A block
+  // reuses it from the start (chunk, used and n_long back at 0).
   std::vector<std::unique_ptr<double[]>> chunks;
   size_t chunk = 0, used = 0;
   static constexpr size_t kChunk = 4096;
+  // Buffers for holds longer than kChunk, each with its length.
+  std::vector<std::pair<std::unique_ptr<double[]>, size_t>> longs;
+  size_t n_long = 0;
   // Inlined, as when the plain interpreter was its only caller.
   [[gnu::always_inline]] double* hold(int64_t len) {
     if (len > (int64_t)kChunk) {
-      chunks.insert(chunks.begin() + (ptrdiff_t)chunk,
-                    std::make_unique<double[]>((size_t)len));
-      return chunks[chunk++].get();
+      if (n_long == longs.size()) longs.emplace_back(nullptr, 0);
+      auto& [buffer, size] = longs[n_long++];
+      if (size < (size_t)len) {
+        buffer = std::make_unique<double[]>((size_t)len);
+        size = (size_t)len;
+      }
+      return buffer.get();
     }
     if (chunk < chunks.size() && used + (size_t)len > kChunk) {
       ++chunk;
@@ -631,9 +640,8 @@ bool adj_writes(const Op& op, int k);
 // that the fold gives what a plain sum gives (an infinite c stays infinite
 // instead of picking up the NaN of inf - inf).
 inline void fold_add(double& c, double x, double& e) {
-  const double s = c + x, x_part = s - c;
-  const double err = (c - (s - x_part)) + (x - x_part);
-  if (std::isfinite(s)) e += err;
+  const double s = c + x;
+  if (std::isfinite(s)) e += two_sum_error(c, x, s);
   c = s;
 }
 
@@ -2440,6 +2448,7 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(const Op& op) {
     b.held.clear();
     b.chunk = 0;
     b.used = 0;
+    b.n_long = 0;
     b.targets.clear();
     b.target_masks.clear();
     if (!b.reverse) {
@@ -2810,8 +2819,10 @@ int32_t run_function(const Module& m, uint32_t fn_idx, IrFrame& frame,
   } else {
     rc = e.run_region(m.regions[fn.body], y);
   }
-  frame.lp += frame.lp_comp;
-  frame.lp_comp = outer_comp;
+  // A failure leaves lp as it is and zeroes the compensation, as generated
+  // code does.
+  if (rc == 0) frame.lp += frame.lp_comp;
+  frame.lp_comp = rc == 0 ? outer_comp : 0.0;
   return rc;
 }
 

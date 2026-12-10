@@ -5062,6 +5062,55 @@ void test_unswitch_loops() {
   expect_count("unswitch off", st.loops_unswitched, 0);
 }
 
+// An evaluation that fails in a block loop with a compensated target
+// leaves lp and its compensation as generated code leaves them: the
+// function's compensation is not added to lp on the way out.
+void test_failed_block_loop_frame() {
+  const int n = 300;
+  const Prog before = branching_loop_program(n);
+  Prog p = before;
+  PassOptions o = mode_options(FpMode::Default);
+  o.vectorize_for_interp = true;
+  run_stanlir_passes(p.m, p.fn, o);
+  int blocks = 0;
+  for (const ir::Op& op : p.m.ops)
+    if (op.kind == OpKind::For && (op.law & kForBlock)) ++blocks;
+  expect_count("failed block loop: block loops", blocks, 1);
+  std::vector<double> x(3 * (size_t)n);
+  for (int k = 0; k < n; ++k) {
+    x[(size_t)k] = 0.3 * std::sin(1.3 * k);
+    x[(size_t)(n + k)] = 0.5 + 0.002 * k;
+    x[(size_t)(2 * n + k)] = 0.4;
+  }
+  // log1p(-5) fails on the last trip, so that both engines have added the
+  // same terms when it fails.
+  x[(size_t)n - 1] = -50.0;
+  bool native = false;
+  auto interp = compile(p);
+  auto jit = compile(p, true, &native);
+  int folds = 0;
+  for (const ir::Op& op : interp->m->ops)
+    folds += op.kind == OpKind::TargetAdd && (op.flags & kCompensated);
+  expect_count("failed block loop: compensated targets", folds, 1);
+  if (!native) return;
+  const auto failed = [&](Compiled& c) {
+    try {
+      c.r->forward(x.data());
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
+  const uint64_t runs = interp_block_runs();
+  expect_true("failed block loop: the interpreter fails", failed(*interp));
+  expect_true("failed block loop: blocks ran", interp_block_runs() > runs);
+  expect_true("failed block loop: generated code fails", failed(*jit));
+  const IrFrame& a = interp->r->frame();
+  const IrFrame& b = jit->r->frame();
+  expect_match("failed block loop: lp", a.lp, b.lp, 0.0);
+  expect_match("failed block loop: lp_comp", a.lp_comp, b.lp_comp, 0.0);
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -5125,6 +5174,7 @@ int main() {
       {"fuse_run_dots", test_fuse_run_dots},
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},
+      {"failed_block_loop_frame", test_failed_block_loop_frame},
   };
   for (const auto& c : cases) {
     const int before = failures;

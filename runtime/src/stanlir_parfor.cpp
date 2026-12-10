@@ -87,13 +87,38 @@ bool spin_until(const Ready& ready) {
 
 }  // namespace
 
-// A run posts its chunks by publishing (generation << 32 | 0) in claim_.
-// Every thread, the caller included, claims the next index with a
-// compare-and-swap that also checks the generation, so a worker that wakes
-// after the run is over (or while a later one runs) claims nothing and
-// touches nothing. The caller waits only for chunks that some thread has
-// claimed and is running: a worker that has not woken, or that the run
-// leaves out (max_threads), never holds it up.
+// The claim word (claim_, a ParForClaim) and who may change it.
+//
+// States, for the generation g of the last run that the caller posted:
+//   Closed(g)   left == 0: no chunk of run g can be claimed. The team
+//               starts in Closed(0).
+//   Open(g, r)  0 < r: chunks 0 .. r - 1 of run g are not claimed yet.
+// Transitions, the only writes to the word:
+//   post   Closed(g) -> Open(g + 1, count), parfor_post. The caller only,
+//          after every chunk of run g has finished and after it has written
+//          the fields of the new run; a release store publishes them.
+//   claim  Open(g, r) -> Open(g, r - 1), or Closed(g) when r == 1, giving
+//          chunk r - 1 to the thread, parfor_claim. Any thread that runs
+//          chunks of run g: a compare-and-swap from the word it loaded.
+// Invariants:
+//   - A chunk is claimed at most once: within a generation `left` only
+//     falls, and a post starts a new generation. A thread that loaded
+//     Open(g, r) and stalls can claim again only if the word comes back to
+//     the same value, 2^32 runs later.
+//   - Every chunk runs: run() returns when the finished count reaches
+//     count, and a thread adds to that count only for a chunk it claimed.
+//   - No thread touches a run after run() returns: a thread reads the
+//     run's fields (state_, work_, errors_) and adds to finished_ only
+//     between claiming a chunk and finishing it, and run() waits for every
+//     claimed chunk. When run() writes the next run's fields the word is
+//     Closed, so no thread can claim until the post publishes them.
+// Liveness: the caller claims chunks too, so it waits only for chunks that
+// a worker claimed and is running; a worker that sleeps, wakes late, or
+// that the run leaves out never holds it up. helpers_ only tells a worker
+// whether to take part in a run and which ones to wake; a stale value
+// makes a worker join a run that did not ask for it, or sit one out, and
+// has no part in the invariants. test_row_kernel walks every interleaving
+// of these steps for one caller and two workers over two runs.
 struct ParForTeam::Impl {
   explicit Impl(int threads) : threads_(threads) {
     if (threads < 1)
@@ -141,22 +166,25 @@ struct ParForTeam::Impl {
     const auto start = std::chrono::steady_clock::now();
     if (count >= (size_t(1) << 32))
       throw std::invalid_argument("parallel run has too many chunks");
-    // The fields of this run, published by the release store of claim_.
+    // Closed: the fields are the caller's until the post.
+    const ParForClaim closed =
+        ParForClaim::unpack(claim_.load(std::memory_order_relaxed));
+    if (closed.left != 0)
+      throw std::logic_error("parallel team posted while a run is open");
     errors_.assign(count, nullptr);
-    count_.store(count, std::memory_order_relaxed);
     state_ = state;
     work_ = work;
     helpers_.store(helpers, std::memory_order_relaxed);
     finished_.store(0, std::memory_order_relaxed);
-    const uint64_t gen = ++generation_;
+    const ParForClaim open = parfor_post(closed, (uint32_t)count);
     {
       // Wake only the sleeping workers that this run takes.
       std::lock_guard<std::mutex> lock(mu_);
-      claim_.store(gen << 32, std::memory_order_release);
+      claim_.store(open.pack(), std::memory_order_release);
       for (int w = 1; w <= helpers; ++w)
         if (sleeping_[(size_t)w]) wake_[(size_t)w]->notify_one();
     }
-    const size_t own = consume(gen);
+    const size_t own = consume(open.gen);
     // Every chunk is claimed; wait for those that others are running.
     const auto claimed_all = std::chrono::steady_clock::now();
     const auto finished = [&] {
@@ -180,28 +208,28 @@ struct ParForTeam::Impl {
   // Claims and runs chunks of run `gen` until none is left. Returns at once
   // when another run has been posted since.
   // Returns the number of chunks this thread ran.
-  size_t consume(uint64_t gen) {
+  size_t consume(uint32_t gen) {
     size_t ran = 0;
+    uint64_t c = claim_.load(std::memory_order_acquire);
     for (;;) {
-      uint64_t c = claim_.load(std::memory_order_acquire);
-      for (;;) {
-        if ((c >> 32) != gen ||
-            (c & 0xffffffffu) >= count_.load(std::memory_order_relaxed))
-          return ran;
-        if (claim_.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel,
-                                         std::memory_order_acquire))
-          break;
-      }
+      ParForClaim next;
+      uint32_t chunk;
+      if (!parfor_claim(ParForClaim::unpack(c), gen, &next, &chunk))
+        return ran;
+      if (!claim_.compare_exchange_weak(c, next.pack(),
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire))
+        continue;
       // The chunk is ours, so the run cannot finish before it does: its
       // fields stay put.
-      const size_t i = (size_t)(c & 0xffffffffu);
       try {
-        run_chunk(work_, state_, i);
+        run_chunk(work_, state_, chunk);
       } catch (...) {
-        errors_[i] = std::current_exception();
+        errors_[chunk] = std::current_exception();
       }
       finished_.fetch_add(1, std::memory_order_acq_rel);
       ++ran;
+      c = claim_.load(std::memory_order_acquire);
     }
   }
 
@@ -217,15 +245,17 @@ struct ParForTeam::Impl {
       done_cv_.notify_all();
       return;
     }
-    uint64_t seen = 0;
+    uint32_t seen = 0;
     {
       std::lock_guard<std::mutex> lock(mu_);
       ++ready_;
       done_cv_.notify_all();
     }
+    const auto generation = [&] {
+      return ParForClaim::unpack(claim_.load(std::memory_order_acquire)).gen;
+    };
     const auto posted = [&] {
-      return stopping_.load(std::memory_order_acquire) ||
-             (claim_.load(std::memory_order_acquire) >> 32) != seen;
+      return stopping_.load(std::memory_order_acquire) || generation() != seen;
     };
     // A worker that the last run left out sleeps at once rather than
     // spinning on cores that the run did not give it.
@@ -237,13 +267,13 @@ struct ParForTeam::Impl {
         // Woken by a run that takes this worker, or by stop().
         wake_[(size_t)id]->wait(lock, [&] {
           return stopping_.load(std::memory_order_acquire) ||
-                 ((claim_.load(std::memory_order_acquire) >> 32) != seen &&
+                 (generation() != seen &&
                   id <= helpers_.load(std::memory_order_relaxed));
         });
         sleeping_[(size_t)id] = 0;
       }
       if (stopping_.load(std::memory_order_acquire)) return;
-      seen = claim_.load(std::memory_order_acquire) >> 32;
+      seen = generation();
       left_out = id > helpers_.load(std::memory_order_relaxed);
       if (!left_out) consume(seen);
     }
@@ -264,8 +294,6 @@ struct ParForTeam::Impl {
   // The current run; see run().
   void* state_ = nullptr;
   void (*work_)(void*, size_t) = nullptr;
-  std::atomic<size_t> count_{0};
-  uint64_t generation_ = 0;
   // How many workers a run may take, adapted to how runs went: two runs in
   // a row in which the workers did not help (the machine is busy with
   // other work) take one fewer, and after kProbe runs that went well, or
