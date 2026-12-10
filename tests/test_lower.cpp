@@ -12,6 +12,7 @@
 #include <stanli/function_registry.hpp>
 #include "lowering_digest.hpp"
 #include "stanlir_census.hpp"
+#include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
@@ -2366,12 +2367,73 @@ static void test_size_query_loop_is_linear() {
   check(lp == 0.0 && grad == 0.0, "sequence() fills the last element");
 }
 
+// A block loop that reads an outer vector longer than a held chunk (4096
+// doubles) holds a buffer of that length per lane for the vector's adjoint.
+// The interpreter's thread-local Block keeps those buffers and reuses them,
+// so repeated gradients allocate nothing once the first has run.
+static void test_block_hold_reuses_long_buffers() {
+  using namespace stanli::ir;
+  constexpr int K = 5000, n = 64;
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId v = b.param(Type::vec(K));
+  KernelSite normal;
+  if (!bind_kernel_site(stanli::OP_NORMAL_LPDF,
+                        stanli::DensityMode::all_active(3).byte(),
+                        {K, 1, 1}, 1, {}, nullptr, &normal))
+    throw std::logic_error("no OP_NORMAL_LPDF kernel");
+  const uint32_t site = b.add_site(normal);
+  b.for_loop(b.constant_i32(0), b.constant_i32(n - 1), {},
+             [&](ValueId i, const std::vector<ValueId>&) {
+               const ValueId x = b.extract(v, {i});
+               const auto term = b.if_else(
+                   b.cmp(CmpOp::Le, x, b.constant(0.0)),
+                   [&] { return std::vector<ValueId>{b.constant(-1.0)}; },
+                   [&] {
+                     return b.call_kernel(site, {v, x, x},
+                                          {Type::scalar()});
+                   });
+               b.target_add(term[0]);
+               return std::vector<ValueId>{};
+             });
+  PassOptions o;
+  o.vectorize_for_interp = true;
+  run_stanlir_passes(m, fn, o);
+  int blocks = 0;
+  for (const Op& op : m.ops)
+    if (op.kind == OpKind::For && (op.law & kForBlock)) ++blocks;
+  check(blocks == 1, "long held buffers: the loop runs in blocks");
+  InterpRunner r(m, build_reverse_ad(m, fn), fn);
+  std::vector<double> x(K, 0.5), g(K), g0;
+  std::vector<int64_t> bytes;
+  const uint64_t runs = interp_block_runs();
+  bool same = true;
+  for (int k = 0; k < 8; ++k) {
+    g_allocated_bytes.store(0);
+    g_count_allocations.store(true);
+    r.forward(x.data());
+    r.backward(g.data());
+    g_count_allocations.store(false);
+    bytes.push_back(g_allocated_bytes.load());
+    if (k == 0) g0 = g;
+    same = same && g == g0;
+  }
+  check(same, "long held buffers: the same gradient every time");
+  check(interp_block_runs() > runs, "long held buffers: blocks ran");
+  int64_t later = 0;
+  for (size_t k = 1; k < bytes.size(); ++k) later += bytes[k];
+  check(later == 0, "long held buffers: no allocation after the first "
+                    "gradient (" + std::to_string(later) + " bytes)");
+}
+
 int main() {
   using namespace stanli;
 
   test_write_array_shadowed_size();
   test_write_array_foreach_array();
   test_size_query_loop_is_linear();
+  test_block_hold_reuses_long_buffers();
 
   // Section A1's five reductions must lower in the autodiff log density, not
   // merely in the generated-quantities program. A zero product and tied maximum

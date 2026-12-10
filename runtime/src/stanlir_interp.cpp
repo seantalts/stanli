@@ -582,16 +582,24 @@ struct BlockRun {
   std::vector<uint8_t> rec_masks;
   std::vector<size_t> ranges;
   std::vector<Held> held;
-  // Storage for held additions that stays put while an op runs.
+  // Storage for held additions that stays put while an op runs. A block
+  // reuses it from the start (chunk, used and n_long back at 0).
   std::vector<std::unique_ptr<double[]>> chunks;
   size_t chunk = 0, used = 0;
   static constexpr size_t kChunk = 4096;
+  // Buffers for holds longer than kChunk, each with its length.
+  std::vector<std::pair<std::unique_ptr<double[]>, size_t>> longs;
+  size_t n_long = 0;
   // Inlined, as when the plain interpreter was its only caller.
   [[gnu::always_inline]] double* hold(int64_t len) {
     if (len > (int64_t)kChunk) {
-      chunks.insert(chunks.begin() + (ptrdiff_t)chunk,
-                    std::make_unique<double[]>((size_t)len));
-      return chunks[chunk++].get();
+      if (n_long == longs.size()) longs.emplace_back(nullptr, 0);
+      auto& [buffer, size] = longs[n_long++];
+      if (size < (size_t)len) {
+        buffer = std::make_unique<double[]>((size_t)len);
+        size = (size_t)len;
+      }
+      return buffer.get();
     }
     if (chunk < chunks.size() && used + (size_t)len > kChunk) {
       ++chunk;
@@ -2440,6 +2448,7 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(const Op& op) {
     b.held.clear();
     b.chunk = 0;
     b.used = 0;
+    b.n_long = 0;
     b.targets.clear();
     b.target_masks.clear();
     if (!b.reverse) {
