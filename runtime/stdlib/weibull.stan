@@ -41,8 +41,13 @@ functions {
     return -alpha * log(sigma);
   }
   real weibull_t4(real y, real alpha, real sigma) {
-    // (y / sigma)^alpha from the logs that the other terms take: an element
-    // takes three logs and one exp, and its pullback no more.
-    return -exp(alpha * (log(y) - log(sigma)));
+    // (y / sigma)^alpha. The quotient z rounds, and the power multiplies
+    // that rounding by alpha. dz is the rounding error: y - z sigma is
+    // exact in one fma. (z + dz)^alpha = z^alpha exp(alpha dz / z), to
+    // within a rounding. At y = 0, dz is 0 and fmax keeps it from being
+    // divided by 0.
+    real z = y / sigma;
+    real dz = fma(-z, sigma, y) / sigma;
+    return -pow(z, alpha) * exp(alpha * dz / fmax(z, 4.9406564584124654e-324));
   }
 }
