@@ -2810,8 +2810,10 @@ int32_t run_function(const Module& m, uint32_t fn_idx, IrFrame& frame,
   } else {
     rc = e.run_region(m.regions[fn.body], y);
   }
-  frame.lp += frame.lp_comp;
-  frame.lp_comp = outer_comp;
+  // A failure leaves lp as it is and zeroes the compensation, as generated
+  // code does.
+  if (rc == 0) frame.lp += frame.lp_comp;
+  frame.lp_comp = rc == 0 ? outer_comp : 0.0;
   return rc;
 }
 
