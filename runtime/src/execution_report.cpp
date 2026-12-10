@@ -66,7 +66,7 @@ struct Report {
                int depth) {
     const ir::Module& m = *p.module;
     number("values", m.n_vals);
-    number("instructions", m.ops.size());
+    number("instructions", m.num_ops());
     w.Key("kernel_calls");
     w.StartArray();
     for (size_t i = 0; i < m.sites.size(); ++i) {

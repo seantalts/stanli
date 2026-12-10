@@ -121,9 +121,41 @@ struct Type {
 
 struct ValueId {
   uint32_t v = kNone;
-  bool valid() const { return v != kNone; }
-  bool operator==(ValueId o) const { return v == o.v; }
-  bool operator!=(ValueId o) const { return v != o.v; }
+  constexpr bool valid() const { return v != kNone; }
+  constexpr bool operator==(ValueId o) const { return v == o.v; }
+  constexpr bool operator!=(ValueId o) const { return v != o.v; }
+};
+
+struct OpId {
+  uint32_t v = kNone;
+  constexpr bool valid() const { return v != kNone; }
+  constexpr bool operator==(OpId o) const { return v == o.v; }
+  constexpr bool operator!=(OpId o) const { return v != o.v; }
+  constexpr bool operator<(OpId o) const { return v < o.v; }
+};
+
+struct RegionId {
+  uint32_t v = kNone;
+  constexpr bool valid() const { return v != kNone; }
+  constexpr bool operator==(RegionId o) const { return v == o.v; }
+  constexpr bool operator!=(RegionId o) const { return v != o.v; }
+  constexpr bool operator<(RegionId o) const { return v < o.v; }
+};
+
+struct FuncId {
+  uint32_t v = kNone;
+  constexpr bool valid() const { return v != kNone; }
+  constexpr bool operator==(FuncId o) const { return v == o.v; }
+  constexpr bool operator!=(FuncId o) const { return v != o.v; }
+  constexpr bool operator<(FuncId o) const { return v < o.v; }
+};
+
+struct SiteId {
+  uint32_t v = kNone;
+  constexpr bool valid() const { return v != kNone; }
+  constexpr bool operator==(SiteId o) const { return v == o.v; }
+  constexpr bool operator!=(SiteId o) const { return v != o.v; }
+  constexpr bool operator<(SiteId o) const { return v < o.v; }
 };
 
 // OpKind, UnaryOp, BinaryOp, TernaryOp, CmpOp, ReduceOp, CastOp, KernelCall,
@@ -154,9 +186,27 @@ inline uint8_t unary_reads(UnaryOp op) {
     case UnaryOp::Not:
     case UnaryOp::Count_:
       return 0;
-    default:
+    case UnaryOp::Log:
+    case UnaryOp::Log1p:
+    case UnaryOp::Sin:
+    case UnaryOp::Cos:
+    case UnaryOp::Square:
+    case UnaryOp::Fabs:
+    case UnaryOp::Tanh:
+    case UnaryOp::Sinh:
+    case UnaryOp::Cosh:
+    case UnaryOp::Atan:
+    case UnaryOp::Asin:
+    case UnaryOp::Acos:
+    case UnaryOp::Lgamma:
+    case UnaryOp::Erf:
+    case UnaryOp::Erfc:
+    case UnaryOp::Inv:
+    case UnaryOp::Logit:
+    case UnaryOp::Log1m:
       return kReadsA;
   }
+  return kReadsA;
 }
 // Floor, ceil, trunc and round have no pullback (Stan's derivative is 0 and
 // a disconnected operand must not turn an infinite adjoint into NaN).
@@ -171,9 +221,34 @@ inline bool unary_has_pullback(UnaryOp op) {
     case UnaryOp::Not:
     case UnaryOp::Count_:
       return false;
-    default:
+    case UnaryOp::Neg:
+    case UnaryOp::Exp:
+    case UnaryOp::Log:
+    case UnaryOp::Log1p:
+    case UnaryOp::Expm1:
+    case UnaryOp::Sin:
+    case UnaryOp::Cos:
+    case UnaryOp::Tan:
+    case UnaryOp::Sqrt:
+    case UnaryOp::Square:
+    case UnaryOp::Fabs:
+    case UnaryOp::Tanh:
+    case UnaryOp::Sinh:
+    case UnaryOp::Cosh:
+    case UnaryOp::Atan:
+    case UnaryOp::Asin:
+    case UnaryOp::Acos:
+    case UnaryOp::Lgamma:
+    case UnaryOp::Erf:
+    case UnaryOp::Erfc:
+    case UnaryOp::Inv:
+    case UnaryOp::InvLogit:
+    case UnaryOp::Logit:
+    case UnaryOp::Log1m:
+    case UnaryOp::Table:
       return true;
   }
+  return true;
 }
 inline uint8_t binary_reads(BinaryOp op) {
   switch (op) {
@@ -188,9 +263,21 @@ inline uint8_t binary_reads(BinaryOp op) {
     case BinaryOp::LogDiffExp:
     case BinaryOp::MultiplyLog:
       return kReadsA | kReadsB;
-    default:
+    case BinaryOp::Div:
+    case BinaryOp::Pow:
+    case BinaryOp::Hypot:
+    case BinaryOp::IAdd:
+    case BinaryOp::ISub:
+    case BinaryOp::IMul:
+    case BinaryOp::IDiv:
+    case BinaryOp::IMod:
+    case BinaryOp::And:
+    case BinaryOp::Or:
+    case BinaryOp::TripCount:
+    case BinaryOp::Count_:
       return kReadsA | kReadsB | kReadsY;
   }
+  return kReadsA | kReadsB | kReadsY;
 }
 inline uint8_t reduce_reads(ReduceOp op) {
   return op == ReduceOp::Sum ? 0 : (uint8_t)(kReadsA | kReadsY);
@@ -208,7 +295,14 @@ struct Op {
   uint32_t first_out = 0;  // in Module::operands
   uint32_t first_region = 0;
   uint32_t aux = 0;
+
+  constexpr RegionId region_id(int k) const {
+    return RegionId{first_region + static_cast<uint32_t>(k)};
+  }
+  constexpr SiteId site_id() const { return SiteId{aux}; }
 };
+static_assert(std::is_trivially_copyable_v<Op>,
+              "Op is returned by value from Module::op(OpId)");
 
 // Whether operand k of an AdjAccum in `mode`, with the op's aux and law, is
 // a cell that it adds to: a rule's inactive operands have none.
@@ -220,9 +314,21 @@ inline bool adj_writes(AdjMode mode, uint32_t aux, uint8_t law, int k) {
       return k < 3 && ((aux >> (16 + k)) & 1u);
     case AdjMode::DotRule:
       return k < 2 && ((law >> k) & 1u);
-    default:
+    case AdjMode::Whole:
+    case AdjMode::Assign:
+    case AdjMode::Index:
+    case AdjMode::Slice:
+    case AdjMode::Scatter:
+    case AdjMode::GatherFrom:
+    case AdjMode::InsertPull:
+    case AdjMode::Lp:
+    case AdjMode::SelectRoute:
+    case AdjMode::UnaryRule:
+    case AdjMode::ReduceRule:
+    case AdjMode::Count_:
       return k == 0;
   }
+  return k == 0;
 }
 inline bool adj_writes(const Op& op, int k) {
   return adj_writes((AdjMode)op.sub, op.aux, op.law, k);
@@ -230,7 +336,7 @@ inline bool adj_writes(const Op& op, int k) {
 
 struct Region {
   std::vector<ValueId> args;
-  std::vector<uint32_t> ops;
+  std::vector<OpId> ops;
 };
 
 enum class FunctionRole : uint8_t {
@@ -261,7 +367,7 @@ inline bool folds_compensated(FunctionRole role, int64_t terms, int64_t size,
 }
 
 struct Function {
-  uint32_t body = kNone;
+  RegionId body;
   std::vector<ValueId> params;
   std::vector<ValueId> results;
   FunctionRole role = FunctionRole::LogProb;
@@ -373,7 +479,6 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
 
 struct Module {
   std::vector<Type> types;  // one per value
-  std::vector<Op> ops;
   std::vector<ValueId> operands;
   std::vector<Region> regions;
   std::vector<Function> functions;
@@ -393,6 +498,39 @@ struct Module {
   std::vector<int64_t> val_offset;
   int64_t n_vals = 0;
 
+  // Ops are encapsulated and returned by value so callers can never hold a
+  // dangling `const Op&` across `add_op(...)` reallocations.
+  Op op(OpId id) const { return ops_[id.v]; }
+  size_t num_ops() const { return ops_.size(); }
+  OpId add_op(const Op& o) {
+    const OpId id{static_cast<uint32_t>(ops_.size())};
+    ops_.push_back(o);
+    return id;
+  }
+  void replace_op(OpId id, const Op& o) { ops_[id.v] = o; }
+  void truncate_ops(size_t n) { ops_.resize(n); }
+  void reserve_ops(size_t n) { ops_.reserve(n); }
+  void shrink_ops_to_fit() { ops_.shrink_to_fit(); }
+  void set_op_flags(OpId id, uint8_t flags) { ops_[id.v].flags = flags; }
+  void or_op_flags(OpId id, uint8_t flags) { ops_[id.v].flags |= flags; }
+  void clear_op_flags(OpId id, uint8_t mask) { ops_[id.v].flags &= ~mask; }
+  void set_op_law(OpId id, uint8_t law) { ops_[id.v].law = law; }
+  void or_op_law(OpId id, uint8_t law) { ops_[id.v].law |= law; }
+  void set_op_aux(OpId id, uint32_t aux) { ops_[id.v].aux = aux; }
+  void set_op_sub(OpId id, uint16_t sub) { ops_[id.v].sub = sub; }
+  void set_op_inputs(OpId id, uint32_t first_in, uint16_t n_in) {
+    ops_[id.v].first_in = first_in;
+    ops_[id.v].n_in = n_in;
+  }
+  void set_op_outputs(OpId id, uint32_t first_out, uint16_t n_out) {
+    ops_[id.v].first_out = first_out;
+    ops_[id.v].n_out = n_out;
+  }
+  void set_op_region(OpId id, RegionId first_region, uint16_t n_regions) {
+    ops_[id.v].first_region = first_region.v;
+    ops_[id.v].n_regions = n_regions;
+  }
+
   const Type& type(ValueId v) const { return types[v.v]; }
   ValueId in(const Op& op, int k) const {
     return operands[op.first_in + (uint32_t)k];
@@ -400,9 +538,19 @@ struct Module {
   ValueId out(const Op& op, int k = 0) const {
     return operands[op.first_out + (uint32_t)k];
   }
+  RegionId region_id(const Op& op, int k) const { return op.region_id(k); }
+  const Region& region(RegionId r) const { return regions[r.v]; }
+  Region& region(RegionId r) { return regions[r.v]; }
   const Region& region(const Op& op, int k) const {
     return regions[op.first_region + (uint32_t)k];
   }
+  const Function& func(FuncId f) const { return functions[f.v]; }
+  Function& func(FuncId f) { return functions[f.v]; }
+  const KernelSite& site(SiteId s) const { return sites[s.v]; }
+  KernelSite& site(SiteId s) { return sites[s.v]; }
+
+ private:
+  std::vector<Op> ops_;
 };
 
 // Value-only stacks for the reverse sweep. Bwd pops (single sweep) or
@@ -614,14 +762,14 @@ class Builder {
                                const Branch& else_branch);
 
   // Low level: appends an op to the current region.
-  uint32_t emit(OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,
-                const std::vector<ValueId>& outs, uint32_t aux = 0,
-                uint8_t law = 0, uint8_t flags = 0, uint16_t n_regions = 0,
-                uint32_t first_region = 0);
+  OpId emit(OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,
+            const std::vector<ValueId>& outs, uint32_t aux = 0, uint8_t law = 0,
+            uint8_t flags = 0, uint16_t n_regions = 0,
+            RegionId first_region = {});
   ValueId emit1(OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,
                 Type out, uint32_t aux = 0, uint8_t law = 0, uint8_t flags = 0);
-  uint32_t current_region() const { return region_; }
-  void set_region(uint32_t r) { region_ = r; }
+  RegionId current_region() const { return region_; }
+  void set_region(RegionId r) { region_ = r; }
 
   // A point that rollback() returns the module and this builder to: the
   // sizes of the module's tables, the current function and region, and the
@@ -634,7 +782,8 @@ class Builder {
     size_t types = 0, ops = 0, operands = 0, regions = 0, functions = 0;
     size_t pool = 0, sites = 0, messages = 0, message_specs = 0, idata = 0;
     size_t data_pool = 0, storage_of = 0, region_ops = 0;
-    uint32_t fn = kNone, region = kNone;
+    uint32_t fn = kNone;
+    RegionId region;
     Function function;
   };
   Mark mark() const;
@@ -651,7 +800,7 @@ class Builder {
   uint8_t static_var_of(std::initializer_list<ValueId> ins) const;
   Module& m_;
   uint32_t fn_ = kNone;
-  uint32_t region_ = kNone;
+  RegionId region_;
   std::unordered_map<uint64_t, std::vector<uint32_t>> pooled_;
 };
 
@@ -725,7 +874,7 @@ int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
 // interpreter would, on `frame`: the compile-time evaluation of single ops.
 // Returns 0, or 1 with frame.exception set.
 int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
-                     uint32_t oi) noexcept;
+                     OpId oi) noexcept;
 
 class JitRunner;
 

@@ -494,7 +494,7 @@ constexpr double kNsPerElement = 0.8;
 double ops_work_ns(const Module& m, size_t begin, size_t end) {
   double ns = 0;
   for (size_t k = begin; k < end; ++k) {
-    const Op& op = m.ops[k];
+    const Op op = m.op(OpId{(uint32_t)k});
     if (op.kind == OpKind::Const || op.kind == OpKind::Yield) continue;
     ns += kNsPerInstruction;
     if (op.kind != OpKind::CallKernel || op.aux >= m.sites.size()) continue;
@@ -679,7 +679,7 @@ struct Frame {
   // shape that the caller expects, until the first return. A return there
   // replaces the stand-in, whatever its shape: the caller (a solver)
   // checks the size at run time, as Stan Math does.
-  uint32_t seeded_region = kNone;
+  RegionId seeded_region;
 };
 
 class Lowerer {
@@ -1059,7 +1059,7 @@ class Lowerer {
   size_t rejects_ = 0;
   // The text of the last deferred_error, which a refusal can name.
   std::string last_deferred_;
-  uint32_t reject_region_ = kNone;
+  RegionId reject_region_;
   // Whether a deferred error earlier in the current region always throws
   // before the code that is lowered now runs.
   bool unreachable() const {
@@ -1188,7 +1188,7 @@ class Lowerer {
     size_t rejects = 0, extent_versions = 0, value_set_log = 0;
     size_t reduce_sum_fallbacks = 0, reduce_sum_chunks = 0, param_vals = 0;
     size_t columns = 0, column_info = 0, ins = 0, rolled = 0;
-    uint32_t reject_region = kNone;
+    RegionId reject_region;
     int inline_depth = 0;
     bool track_target = false, compensate_next_loop = false;
     bool roll_next_loop = false, iter_terms = false, prebinding = false;
@@ -1428,8 +1428,9 @@ void Lowerer::undo_scopes(const ScopeMark& at, bool keep_outer) {
 // branch changes, and returns the scopes to their state before the If.
 void Lowerer::runtime_if(ValueId c, const std::function<void()>& then_branch,
                          const std::function<void()>& else_branch) {
-  const uint32_t parent = b_.current_region();
-  const uint32_t rt = (uint32_t)m_.regions.size();
+  const RegionId parent = b_.current_region();
+  const RegionId rt{(uint32_t)m_.regions.size()};
+  const RegionId re{rt.v + 1};
   m_.regions.emplace_back();
   m_.regions.emplace_back();
   RuntimeIfGuard in_if(runtime_ifs_);
@@ -1462,7 +1463,7 @@ void Lowerer::runtime_if(ValueId c, const std::function<void()>& then_branch,
   pop_scope();
   const Changes env1 = changes();
   undo_scopes(at, true);
-  b_.set_region(rt + 1);
+  b_.set_region(re);
   push_scope();
   else_branch();
   pop_scope();
@@ -1524,7 +1525,7 @@ void Lowerer::runtime_if(ValueId c, const std::function<void()>& then_branch,
     y1.push_back(materialize(mg.a));
   }
   b_.emit(OpKind::Yield, 0, y1, {});
-  b_.set_region(rt + 1);
+  b_.set_region(re);
   for (Merge& mg : merges) y2.push_back(materialize(mg.b));
   b_.emit(OpKind::Yield, 0, y2, {});
   b_.set_region(parent);
@@ -1553,8 +1554,9 @@ void Lowerer::runtime_if(ValueId c, const std::function<void()>& then_branch,
 // An expression whose two arms must not both run (?:, && and ||).
 Val Lowerer::value_if(ValueId c, const std::function<Val()>& then_value,
                       const std::function<Val()>& else_value) {
-  const uint32_t parent = b_.current_region();
-  const uint32_t rt = (uint32_t)m_.regions.size();
+  const RegionId parent = b_.current_region();
+  const RegionId rt{(uint32_t)m_.regions.size()};
+  const RegionId re{rt.v + 1};
   m_.regions.emplace_back();
   m_.regions.emplace_back();
   b_.set_region(rt);
@@ -1564,7 +1566,7 @@ Val Lowerer::value_if(ValueId c, const std::function<Val()>& then_value,
   b_.emit(OpKind::Yield, 0, {ya}, {});
   const bool then_rejects = rejects_ != rejects;
   const std::string then_error = last_deferred_;
-  b_.set_region(rt + 1);
+  b_.set_region(re);
   const Val e = else_value();
   if (!same_shape(a, e) || a.is_int != e.is_int) {
     // An arm whose own error (such as add's size check) gave it the wrong
@@ -1580,13 +1582,13 @@ Val Lowerer::value_if(ValueId c, const std::function<Val()>& then_value,
   // the value is known, and the If, which nothing reads, is left out.
   if (a.known && e.known && a.is_int == e.is_int && same_value(a, e)) {
     bool work = false;
-    for (uint32_t r : {rt, rt + 1})
-      for (uint32_t oi : m_.regions[r].ops)
-        work = work || (m_.ops[oi].kind != OpKind::Const &&
-                        m_.ops[oi].kind != OpKind::Yield);
+    for (RegionId r : {rt, re})
+      for (OpId oi : m_.region(r).ops)
+        work = work || (m_.op(oi).kind != OpKind::Const &&
+                        m_.op(oi).kind != OpKind::Yield);
     if (!work) {
-      m_.regions[rt].ops.clear();
-      m_.regions[rt + 1].ops.clear();
+      m_.region(rt).ops.clear();
+      m_.region(re).ops.clear();
       return a;
     }
   }
@@ -2070,7 +2072,7 @@ void Lowerer::restore_snapshot(LoopSnapshot& at) {
 
 void Lowerer::unroll(const mir::Stmt& s, long k, long hi) {
   for (; k <= hi; ++k) {
-    if (op_budget && m_.ops.size() > op_budget) refuse(kOverOpBudget);
+    if (op_budget && m_.num_ops() > op_budget) refuse(kOverOpBudget);
     push_scope();
     bind(s.loopvar, known_scalar((double)k, true), false);
     stmts(s.body);
@@ -2363,7 +2365,7 @@ void Lowerer::while_stmt(const mir::Stmt& s) {
       const Val c = expr(s.cond);
       if (!c.scalar() || !c.known) break;
       if (c.kv[0] == 0.0) return;
-      if (op_budget && m_.ops.size() > op_budget) refuse(kOverOpBudget);
+      if (op_budget && m_.num_ops() > op_budget) refuse(kOverOpBudget);
       push_scope();
       stmts(s.body);
       pop_scope();
@@ -2392,7 +2394,7 @@ void Lowerer::fold_exiting_while(const mir::Stmt& s, int64_t trip,
     const Val c = expr(s.cond);
     if (!c.scalar() || !c.known) break;
     if (c.kv[0] == 0.0) return;
-    if (op_budget && m_.ops.size() > op_budget) refuse(kOverOpBudget);
+    if (op_budget && m_.num_ops() > op_budget) refuse(kOverOpBudget);
     push_scope();
     stmts(s.body);
     pop_scope();
@@ -2647,7 +2649,7 @@ void Lowerer::stmt(const mir::Stmt& s) {
           refuse("function returns values of different types");
         scopes_[frame().scope_base][kResult] = Binding{v, false};
       }
-      frame().seeded_region = kNone;
+      frame().seeded_region = RegionId{};
       set_flag(kReturn, 1);
       return;
     }
@@ -4597,7 +4599,7 @@ Val Lowerer::reduce_sum(const mir::Expr& e) {
   args[2] = known_scalar((double)n, true);
   if (inline_too_deep()) refuse("function inlining too deep");
   ++inline_depth_;
-  const size_t first_op = m_.ops.size();
+  const size_t first_op = m_.num_ops();
   const std::optional<Val> out = function_body(f, args, vars, propto);
   --inline_depth_;
   if (!out || !out->scalar() || out->is_int)
@@ -4608,7 +4610,7 @@ Val Lowerer::reduce_sum(const mir::Expr& e) {
       reduce_sum_notice_.empty() &&
       b_.current_region() == m_.functions[fn_].body &&
       !observable_effects(f, funs_) &&
-      ops_work_ns(m_, first_op, m_.ops.size()) >=
+      ops_work_ns(m_, first_op, m_.num_ops()) >=
           2.0 * double(policy.min_chunk_ns))
     reduce_sum_notice_ = "reduce_sum over " + std::to_string(n) +
                          " elements runs on one thread; threads_per_chain "
@@ -5467,26 +5469,30 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
       a.kind == ViewKind::Matrix && b.kind == ViewKind::Matrix &&
       a.rows == a.cols && b.rows == a.rows && b.cols == a.cols && a.rows > 1 &&
       !a.known && !b.known && a.v.valid() && b.v.valid() &&
-      m_.type(a.v).has(kStaticVar) && !m_.ops.empty()) {
-    const Op& last = m_.ops.back();
+      m_.type(a.v).has(kStaticVar) && m_.num_ops() > 0) {
+    const Op last = m_.op(OpId{(uint32_t)m_.num_ops() - 1});
     const bool right = last.kind == OpKind::Gather && last.n_out == 1 &&
                        m_.out(last, 0) == b.v && m_.in(last, 0) == a.v;
     const bool left = last.kind == OpKind::Gather && last.n_out == 1 &&
                       m_.out(last, 0) == a.v && m_.in(last, 0) == b.v;
     const auto transposes = [&](const Op& g) {
       const ValueId idx = m_.in(g, 1);
-      const Op* def = nullptr;
-      for (size_t k = m_.ops.size(); k-- > 0;)
-        if (m_.ops[k].n_out == 1 && m_.out(m_.ops[k], 0) == idx) {
-          def = &m_.ops[k];
+      OpId def;
+      for (size_t k = m_.num_ops(); k-- > 0;) {
+        const Op cand = m_.op(OpId{(uint32_t)k});
+        if (cand.n_out == 1 && m_.out(cand, 0) == idx) {
+          def = OpId{(uint32_t)k};
           break;
         }
+      }
       const int64_t n = a.rows;
-      if (!def || def->kind != OpKind::Const || m_.type(idx).size() != n * n ||
-          def->aux + n * n > m_.pool.size())
+      if (!def.valid()) return false;
+      const Op d = m_.op(def);
+      if (d.kind != OpKind::Const || m_.type(idx).size() != n * n ||
+          d.aux + n * n > m_.pool.size())
         return false;
       for (int64_t k = 0; k < n * n; ++k)
-        if (m_.pool[def->aux + (size_t)k] != (double)((k % n) * n + k / n))
+        if (m_.pool[d.aux + (size_t)k] != (double)((k % n) * n + k / n))
           return false;
       return true;
     };
@@ -5520,11 +5526,12 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
     // The operands' lengths are fixed and agree, so the call cannot throw:
     // dead code removal may drop it once nothing reads it (as when the GLM
     // fusion takes the terms of mu).
-    if (!out.known && !m_.ops.empty()) {
-      Op& call = m_.ops.back();
+    if (!out.known && m_.num_ops() > 0) {
+      const OpId call_id{(uint32_t)m_.num_ops() - 1};
+      const Op call = m_.op(call_id);
       if (call.kind == OpKind::CallKernel && call.n_out == 1 &&
           m_.out(call, 0) == out.v) {
-        call.flags &= ~kMayThrow;
+        m_.clear_op_flags(call_id, kMayThrow);
         m_.sites[call.aux].may_throw = false;
       }
     }
@@ -7977,9 +7984,11 @@ std::optional<Val> Lowerer::extern_value(const mir::Expr& e) {
 // Programs
 
 bool has_op(const Module& m, std::initializer_list<OpKind> kinds) {
-  for (const ir::Op& op : m.ops)
+  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
+    const ir::Op op = m.op(OpId{oi});
     for (OpKind k : kinds)
       if (op.kind == k) return true;
+  }
   return false;
 }
 
@@ -8009,11 +8018,13 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
   // A Reject without kEffect is an unsupported-program check
   // (Builder::unsupported_check), which may throw but is not an effect.
   p->has_effect = false;
-  for (const ir::Op& op : m->ops)
+  for (uint32_t oi = 0; oi < (uint32_t)m->num_ops(); ++oi) {
+    const ir::Op op = m->op(OpId{oi});
     if ((op.kind == OpKind::Print || op.kind == OpKind::Reject ||
          op.kind == OpKind::FatalError) &&
         (op.flags & kEffect))
       p->has_effect = true;
+  }
   p->module = std::move(m);
   return p;
 }
@@ -8031,21 +8042,23 @@ std::vector<int64_t> window_live_ins(Module& m, uint32_t fn,
   windowed->assign(ins.size(), false);
   if (f.params.size() != ins.size()) return offsets;
   std::vector<uint32_t> uses(m.types.size(), 0);
-  std::vector<int64_t> def(m.types.size(), -1);
-  for (size_t k = 0; k < m.ops.size(); ++k) {
-    const Op& op = m.ops[k];
+  std::vector<OpId> def(m.types.size());
+  for (uint32_t k = 0; k < (uint32_t)m.num_ops(); ++k) {
+    const OpId id{k};
+    const Op op = m.op(id);
     for (int i = 0; i < op.n_in; ++i) ++uses[m.in(op, i).v];
-    for (int i = 0; i < op.n_out; ++i) def[m.out(op, i).v] = (int64_t)k;
+    for (int i = 0; i < op.n_out; ++i) def[m.out(op, i).v] = id;
   }
   for (const ValueId& r : f.results) ++uses[r.v];
   for (size_t k = 0; k < ins.size(); ++k) {
     const ValueId p = f.params[k];
     const Type t = m.type(p);
     if (t.rank != 1 || t.elem != Elem::F64 || t.size() < 2) continue;
-    std::vector<size_t> extracts;
+    std::vector<OpId> extracts;
     bool eligible = uses[p.v] > 0;
-    for (size_t j = 0; eligible && j < m.ops.size(); ++j) {
-      const Op& op = m.ops[j];
+    for (uint32_t j = 0; eligible && j < (uint32_t)m.num_ops(); ++j) {
+      const OpId jid{j};
+      const Op op = m.op(jid);
       bool reads = false;
       for (int i = 0; i < op.n_in; ++i) reads = reads || m.in(op, i) == p;
       if (!reads) continue;
@@ -8055,19 +8068,19 @@ std::vector<int64_t> window_live_ins(Module& m, uint32_t fn,
         break;
       }
       const ValueId at = m.in(op, 1);
-      const int64_t d = def[at.v];
-      if (d < 0 || m.ops[(size_t)d].kind != OpKind::Const || uses[at.v] != 1 ||
+      const OpId d = def[at.v];
+      if (!d.valid() || m.op(d).kind != OpKind::Const || uses[at.v] != 1 ||
           m.type(at).elem != Elem::I32) {
         eligible = false;
         break;
       }
-      extracts.push_back(j);
+      extracts.push_back(jid);
     }
     // Every use of the parameter is one of these Extracts.
     if (!eligible || extracts.size() != uses[p.v]) continue;
     int64_t lo = t.size(), hi = -1;
-    for (size_t j : extracts) {
-      const Op& c = m.ops[(size_t)def[m.in(m.ops[j], 1).v]];
+    for (OpId j : extracts) {
+      const Op c = m.op(def[m.in(m.op(j), 1).v]);
       const int64_t at = (int64_t)m.pool[c.aux];
       lo = std::min(lo, at);
       hi = std::max(hi, at);
@@ -8075,8 +8088,8 @@ std::vector<int64_t> window_live_ins(Module& m, uint32_t fn,
     if (lo < 0 || hi >= t.size()) continue;
     const int64_t width = hi - lo + 1;
     if (width >= t.size()) continue;
-    for (size_t j : extracts) {
-      const Op& c = m.ops[(size_t)def[m.in(m.ops[j], 1).v]];
+    for (OpId j : extracts) {
+      const Op c = m.op(def[m.in(m.op(j), 1).v]);
       m.pool[c.aux] -= (double)lo;
     }
     Type narrowed = t;
@@ -8195,9 +8208,9 @@ LowerResult lower_island_once(
     std::vector<bool> in_windowed(L.ins_.size(), false);
     if (kind == ProgramKind::Island)
       in_offsets = window_live_ins(*m, L.fn_, L.ins_, &in_windowed);
-    if (options.max_plain_ops != 0 && m->ops.size() > options.max_plain_ops)
-      return refused(
-          "body program too large: " + std::to_string(m->ops.size()) + " ops");
+    if (options.max_plain_ops != 0 && m->num_ops() > options.max_plain_ops)
+      return refused("body program too large: " + std::to_string(m->num_ops()) +
+                     " ops");
     // A region with no live-out and no target term (a check that may
     // reject) has no adjoint to carry: its program runs values only.
     const bool gradient = !options.in_write_array &&
@@ -8751,9 +8764,9 @@ LowerResult lower_model_once(
       views.push_back(outer_of(v));
     }
     b.set_results(results);
-    if (options.max_plain_ops != 0 && m->ops.size() > options.max_plain_ops)
-      return refused(
-          "body program too large: " + std::to_string(m->ops.size()) + " ops");
+    if (options.max_plain_ops != 0 && m->num_ops() > options.max_plain_ops)
+      return refused("body program too large: " + std::to_string(m->num_ops()) +
+                     " ops");
     // Before any pass: the ops that nothing reads now are the model's own,
     // which Stan evaluates; a pass may later leave its own ops unread.
     mark_unread_ops(*m, L.fn_, wa);
@@ -8956,14 +8969,13 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
   if (!program.module || program.plain_fn == kNone)
     return no("no plain function");
   const Module& m = *program.module;
-  std::vector<uint32_t> stack{m.functions[program.plain_fn].body};
+  std::vector<RegionId> stack{m.functions[program.plain_fn].body};
   while (!stack.empty()) {
-    const Region& r = m.regions[stack.back()];
+    const Region& r = m.region(stack.back());
     stack.pop_back();
-    for (uint32_t oi : r.ops) {
-      const ir::Op& op = m.ops[oi];
-      for (int k = 0; k < op.n_regions; ++k)
-        stack.push_back(op.first_region + (uint32_t)k);
+    for (OpId oi : r.ops) {
+      const ir::Op op = m.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
       switch (op.kind) {
         case OpKind::Const:
         case OpKind::Arg:
@@ -9026,7 +9038,26 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
           if ((SumGrouping)op.law != SumGrouping::InOrder)
             return no("a grouped reduction");
           break;
-        default:
+        case OpKind::ScatterAdd:
+        case OpKind::CallKernel:
+        case OpKind::TargetAdd:
+        case OpKind::Reject:
+        case OpKind::FatalError:
+        case OpKind::Rng:
+        case OpKind::TapePushF64:
+        case OpKind::TapePopF64:
+        case OpKind::TapePushBit:
+        case OpKind::TapePopBit:
+        case OpKind::TapePushTrip:
+        case OpKind::TapePopTrip:
+        case OpKind::TapeReadF64:
+        case OpKind::TapeReadBit:
+        case OpKind::TapeReadTrip:
+        case OpKind::AdjAccum:
+        case OpKind::AdjZero:
+        case OpKind::AdjRead:
+        case OpKind::DotRun:
+        case OpKind::Count_:
           return no("op kind " + std::to_string((int)op.kind));
       }
     }

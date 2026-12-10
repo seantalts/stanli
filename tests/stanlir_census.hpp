@@ -20,16 +20,15 @@
 namespace stanli {
 namespace testutil {
 
-inline void collect_ops(const ir::Module& m, uint32_t region,
-                        std::set<uint32_t>& sites,
-                        std::vector<const ir::Op*>* ops) {
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
-    if (ops) ops->push_back(&op);
+inline void collect_ops(const ir::Module& m, ir::RegionId region,
+                        std::set<uint32_t>& sites, std::vector<ir::Op>* ops) {
+  for (ir::OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
+    if (ops) ops->push_back(op);
     if (op.kind == ir::OpKind::CallKernel || op.kind == ir::OpKind::Rng)
       sites.insert(op.aux);
     for (uint16_t r = 0; r < op.n_regions; ++r)
-      collect_ops(m, op.first_region + r, sites, ops);
+      collect_ops(m, op.region_id(r), sites, ops);
   }
 }
 
@@ -55,8 +54,8 @@ inline std::vector<const ir::KernelSite*> direct_sites(const ModelProgram& g) {
 }
 
 // The ops that the entry function reaches, nested regions included.
-inline std::vector<const ir::Op*> direct_ops(const ModelProgram& g) {
-  std::vector<const ir::Op*> ops;
+inline std::vector<ir::Op> direct_ops(const ModelProgram& g) {
+  std::vector<ir::Op> ops;
   if (!g.program || !g.program->module) return ops;
   const ir::Module& m = *g.program->module;
   const uint32_t fn = direct_entry(*g.program);
@@ -71,16 +70,16 @@ inline std::vector<const ir::Op*> direct_ops(const ModelProgram& g) {
 inline int count_direct_reductions(const ModelProgram& g, ir::ReduceOp op,
                                    int grouping = -1) {
   int n = 0;
-  for (const ir::Op* o : direct_ops(g))
-    n += o->kind == ir::OpKind::Reduce && o->sub == (uint16_t)op &&
-         (grouping < 0 || o->law == grouping);
+  for (const ir::Op& o : direct_ops(g))
+    n += o.kind == ir::OpKind::Reduce && o.sub == (uint16_t)op &&
+         (grouping < 0 || o.law == grouping);
   return n;
 }
 
 // Ops of `kind`.
 inline int count_direct_ops(const ModelProgram& g, ir::OpKind kind) {
   int n = 0;
-  for (const ir::Op* o : direct_ops(g)) n += o->kind == kind;
+  for (const ir::Op& o : direct_ops(g)) n += o.kind == kind;
   return n;
 }
 
@@ -89,22 +88,24 @@ inline int count_direct_ops(const ModelProgram& g, ir::OpKind kind) {
 inline int count_dynamic_indexing(const ModelProgram& g) {
   if (!g.program || !g.program->module) return 0;
   const ir::Module& m = *g.program->module;
-  std::vector<const ir::Op*> def(m.types.size(), nullptr);
-  for (const ir::Op& op : m.ops)
+  std::vector<ir::OpId> def(m.types.size());
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+    const ir::OpId id{oi};
+    const ir::Op op = m.op(id);
     for (uint16_t k = 0; k < op.n_out; ++k) {
       const ir::ValueId v = m.out(op, k);
-      if (v.valid() && v.v < def.size()) def[v.v] = &op;
+      if (v.valid() && v.v < def.size()) def[v.v] = id;
     }
+  }
   int n = 0;
-  for (const ir::Op* o : direct_ops(g)) {
-    if (o->kind != ir::OpKind::Extract && o->kind != ir::OpKind::Insert)
-      continue;
+  for (const ir::Op& o : direct_ops(g)) {
+    if (o.kind != ir::OpKind::Extract && o.kind != ir::OpKind::Insert) continue;
     // Extract (x, i..); Insert (x, i.., v).
-    const int last = o->kind == ir::OpKind::Insert ? o->n_in - 1 : o->n_in;
+    const int last = o.kind == ir::OpKind::Insert ? o.n_in - 1 : o.n_in;
     for (int k = 1; k < last; ++k) {
-      const ir::ValueId i = m.in(*o, k);
-      const ir::Op* d = i.valid() && i.v < def.size() ? def[i.v] : nullptr;
-      if (!d || d->kind != ir::OpKind::Const) {
+      const ir::ValueId i = m.in(o, k);
+      const ir::OpId d = i.valid() && i.v < def.size() ? def[i.v] : ir::OpId{};
+      if (!d.valid() || m.op(d).kind != ir::OpKind::Const) {
         ++n;
         break;
       }
@@ -116,18 +117,18 @@ inline int count_dynamic_indexing(const ModelProgram& g) {
 // Calls of `opcode` (CallKernel and Rng ops) that the entry function
 // reaches: {outside every loop, inside a For or While}. A call inside a loop
 // runs once per trip.
-inline void count_calls_in(const ir::Module& m, uint32_t region,
+inline void count_calls_in(const ir::Module& m, ir::RegionId region,
                            uint16_t opcode, bool in_loop, int* outside,
                            int* inside) {
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (ir::OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     if ((op.kind == ir::OpKind::CallKernel || op.kind == ir::OpKind::Rng) &&
         m.sites[op.aux].opcode == opcode)
       ++*(in_loop ? inside : outside);
     const bool loop =
         in_loop || op.kind == ir::OpKind::For || op.kind == ir::OpKind::While;
     for (uint16_t r = 0; r < op.n_regions; ++r)
-      count_calls_in(m, op.first_region + r, opcode, loop, outside, inside);
+      count_calls_in(m, op.region_id(r), opcode, loop, outside, inside);
   }
 }
 

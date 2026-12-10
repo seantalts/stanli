@@ -658,6 +658,31 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/stanlir_collapse.cpp
   # The interpreter's op profiler, off the default path.
   runtime/src/stanlir_profile.cpp)
+set(STANLI_STANLIR_SOURCES
+  runtime/src/stanlir_ad.cpp
+  runtime/src/stanlir_interp.cpp
+  runtime/src/stanlir_passes.cpp
+  runtime/src/stanlir_stage.cpp
+  runtime/src/stanlir_lower_mir.cpp
+  runtime/src/stanlir_runner.cpp
+  runtime/src/stanlir_jit_runner.cpp
+  runtime/src/stanlir_fuse_glm.cpp
+  runtime/src/stanlir_reroll.cpp
+  runtime/src/stanlir_collapse.cpp
+  runtime/src/stanlir_profile.cpp)
+if(MSVC)
+  set_source_files_properties(${STANLI_STANLIR_SOURCES}
+    PROPERTIES COMPILE_OPTIONS "/we4062")
+else()
+  set_source_files_properties(${STANLI_STANLIR_SOURCES}
+    PROPERTIES COMPILE_OPTIONS "-Werror=switch")
+  set_source_files_properties(
+    runtime/src/stanlir_stage.cpp
+    runtime/src/stanlir_profile.cpp
+    runtime/src/stanlir_reroll.cpp
+    runtime/src/stanlir_fuse_glm.cpp
+    PROPERTIES COMPILE_OPTIONS "-Werror=switch;-Werror=switch-enum")
+endif()
 if(NOT EMSCRIPTEN)
   list(APPEND STANLI_RUNTIME_SOURCES runtime/src/bridgestan_abi.cpp)
 endif()

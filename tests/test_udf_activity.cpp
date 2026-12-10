@@ -172,8 +172,8 @@ void check_same_program(const std::string& name) {
   const auto want_ops = testutil::direct_ops(data.program);
   expect_true(name + ": same number of ops", got_ops.size() == want_ops.size());
   for (size_t k = 0; k < got_ops.size() && k < want_ops.size(); ++k) {
-    const ir::Op& x = *got_ops[k];
-    const ir::Op& y = *want_ops[k];
+    const ir::Op& x = got_ops[k];
+    const ir::Op& y = want_ops[k];
     expect_true(
         name + " op " + std::to_string(k) + ": kind " +
             std::to_string((int)x.kind) + " sub " + std::to_string(x.sub) +

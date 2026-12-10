@@ -36,8 +36,11 @@ std::shared_ptr<Model> make(const std::function<void(Builder&)>& body,
   M->lp = b.begin_function(FunctionRole::LogProb);
   body(b);
   if (block)
-    for (ir::Op& op : M->m.ops)
-      if (op.kind == OpKind::For) op.law |= kForBlock;
+    for (uint32_t oi = 0; oi < M->m.num_ops(); ++oi) {
+      const OpId id{oi};
+      const ir::Op op = M->m.op(id);
+      if (op.kind == OpKind::For) M->m.set_op_law(id, op.law | kForBlock);
+    }
   M->ad = build_reverse_ad(M->m, M->lp);
   return M;
 }

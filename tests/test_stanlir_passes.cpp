@@ -28,6 +28,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
@@ -79,15 +80,15 @@ ValueId mul(Builder& b, ValueId x, ValueId y) {
 }
 ValueId i32(Builder& b, int32_t k) { return b.constant_i32(k); }
 
-int count_in(const Module& m, uint32_t region, OpKind kind, int sub,
+int count_in(const Module& m, RegionId region, OpKind kind, int sub,
              bool nested) {
   int n = 0;
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     if (op.kind == kind && (sub < 0 || op.sub == sub)) ++n;
     if (nested)
       for (int r = 0; r < op.n_regions; ++r)
-        n += count_in(m, op.first_region + (uint32_t)r, kind, sub, true);
+        n += count_in(m, op.region_id(r), kind, sub, true);
   }
   return n;
 }
@@ -100,13 +101,12 @@ int count(const Prog& p, OpKind kind, E sub) {
   return count(p, kind, (int)sub);
 }
 
-int total_ops(const Module& m, uint32_t region) {
+int total_ops(const Module& m, RegionId region) {
   int n = 0;
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     if (op.kind != OpKind::Yield) ++n;
-    for (int r = 0; r < op.n_regions; ++r)
-      n += total_ops(m, op.first_region + (uint32_t)r);
+    for (int r = 0; r < op.n_regions; ++r) n += total_ops(m, op.region_id(r));
   }
   return n;
 }
@@ -114,18 +114,17 @@ int total_ops(const Prog& p) {
   return total_ops(p.m, p.m.functions[p.fn].body);
 }
 
-// The first op of `kind` in pre-order, or null.
-const ir::Op* find_op(const Module& m, uint32_t region, OpKind kind) {
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
-    if (op.kind == kind) return &op;
+// The first op of `kind` in pre-order, or empty.
+std::optional<ir::Op> find_op(const Module& m, RegionId region, OpKind kind) {
+  for (OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
+    if (op.kind == kind) return op;
     for (int r = 0; r < op.n_regions; ++r)
-      if (const ir::Op* x = find_op(m, op.first_region + (uint32_t)r, kind))
-        return x;
+      if (const auto x = find_op(m, op.region_id(r), kind)) return x;
   }
-  return nullptr;
+  return std::nullopt;
 }
-const ir::Op* find_op(const Prog& p, OpKind kind) {
+std::optional<ir::Op> find_op(const Prog& p, OpKind kind) {
   return find_op(p.m, p.m.functions[p.fn].body, kind);
 }
 
@@ -137,10 +136,10 @@ void expect_count(const std::string& what, int got, int want) {
 }
 
 // A readable listing of a function, for diagnosing a failing case.
-void dump_region(const Module& m, uint32_t r, int depth, std::string& out) {
-  for (uint32_t oi : m.regions[r].ops) {
-    const ir::Op& op = m.ops[oi];
-    out += std::string((size_t)depth * 2, ' ') + "op" + std::to_string(oi) +
+void dump_region(const Module& m, RegionId r, int depth, std::string& out) {
+  for (OpId oi : m.region(r).ops) {
+    const ir::Op op = m.op(oi);
+    out += std::string((size_t)depth * 2, ' ') + "op" + std::to_string(oi.v) +
            " kind=" + std::to_string((int)op.kind) +
            " sub=" + std::to_string(op.sub) +
            " flags=" + std::to_string(op.flags) + " in:";
@@ -151,11 +150,11 @@ void dump_region(const Module& m, uint32_t r, int depth, std::string& out) {
       out += " v" + std::to_string(m.out(op, k).v);
     out += "\n";
     for (int k = 0; k < op.n_regions; ++k) {
-      const Region& reg = m.regions[op.first_region + (uint32_t)k];
+      const Region& reg = m.region(op, k);
       out += std::string((size_t)depth * 2 + 2, ' ') + "region args:";
       for (ValueId a : reg.args) out += " v" + std::to_string(a.v);
       out += "\n";
-      dump_region(m, op.first_region + (uint32_t)k, depth + 2, out);
+      dump_region(m, op.region_id(k), depth + 2, out);
     }
   }
 }
@@ -624,13 +623,13 @@ Prog licm_program() {
       {0.0});
 }
 
-const ir::Op* nth_loop(const Prog& p, OpKind kind, int k) {
+std::optional<ir::Op> nth_loop(const Prog& p, OpKind kind, int k) {
   int seen = 0;
-  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
-    const ir::Op& op = p.m.ops[oi];
-    if (op.kind == kind && seen++ == k) return &op;
+  for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+    const ir::Op op = p.m.op(oi);
+    if (op.kind == kind && seen++ == k) return op;
   }
-  return nullptr;
+  return std::nullopt;
 }
 
 void test_licm_for_and_while() {
@@ -640,24 +639,24 @@ void test_licm_for_and_while() {
   Prog p = before;
   PassStats st;
   pass_const_fold_and_licm(p.m, p.fn, opt, &st);
-  const ir::Op* f = nth_loop(p, OpKind::For, 0);
-  const ir::Op* w = nth_loop(p, OpKind::While, 0);
-  const ir::Op* z = nth_loop(p, OpKind::For, 1);
+  const auto f = nth_loop(p, OpKind::For, 0);
+  const auto w = nth_loop(p, OpKind::While, 0);
+  const auto z = nth_loop(p, OpKind::For, 1);
   expect_true("loops present", f && w && z);
   if (!f || !w || !z) return;
-  const uint32_t fb = f->first_region;
+  const RegionId fb = f->region_id(0);
   expect_count("exp hoisted",
                count_in(p.m, fb, OpKind::Unary, (int)UnaryOp::Exp, true), 0);
   expect_count("log hoisted",
                count_in(p.m, fb, OpKind::Unary, (int)UnaryOp::Log, true), 0);
   expect_count("for body: cast, mul, add", total_ops(p.m, fb), 3);
-  expect_count("sin hoisted out of the after region",
-               count_in(p.m, w->first_region + 1, OpKind::Unary,
-                        (int)UnaryOp::Sin, true),
-               0);
+  expect_count(
+      "sin hoisted out of the after region",
+      count_in(p.m, w->region_id(1), OpKind::Unary, (int)UnaryOp::Sin, true),
+      0);
   expect_count(
       "idiv stays in a loop that may not run",
-      count_in(p.m, z->first_region, OpKind::Binary, (int)BinaryOp::IDiv, true),
+      count_in(p.m, z->region_id(0), OpKind::Binary, (int)BinaryOp::IDiv, true),
       1);
   expect_true("hoists counted", st.licm_hoisted >= 5);
   // Hoisting exp(theta) sums its 100 adjoint contributions before one
@@ -669,12 +668,12 @@ void test_licm_for_and_while() {
   PassOptions so = mode_options(FpMode::Default);
   so.const_fold = false;
   pass_const_fold_and_licm(s.m, s.fn, so);
-  const ir::Op* sf = nth_loop(s, OpKind::For, 0);
-  expect_true("default loop present", sf != nullptr);
+  const auto sf = nth_loop(s, OpKind::For, 0);
+  expect_true("default loop present", sf.has_value());
   if (sf)
     expect_count(
         "default exp stays",
-        count_in(s.m, sf->first_region, OpKind::Unary, (int)UnaryOp::Exp, true),
+        count_in(s.m, sf->region_id(0), OpKind::Unary, (int)UnaryOp::Exp, true),
         1);
   check_parity("licm default", before, s, {{0.3, 1.7}, {-1.1, 0.2}});
 
@@ -691,11 +690,11 @@ void test_licm_for_and_while() {
   });
   Prog t = thr;
   pass_const_fold_and_licm(t.m, t.fn, mode_options(FpMode::Default));
-  const ir::Op* tf = nth_loop(t, OpKind::For, 0);
-  expect_true("throwing loop present", tf != nullptr);
+  const auto tf = nth_loop(t, OpKind::For, 0);
+  expect_true("throwing loop present", tf.has_value());
   if (tf)
     expect_count("may-throw cast hoisted from a loop that runs",
-                 count_in(t.m, tf->first_region, OpKind::Cast, -1, true), 0);
+                 count_in(t.m, tf->region_id(0), OpKind::Cast, -1, true), 0);
   check_parity("licm may-throw", thr, t, {{2.5}, {kNaN}, {1e300}}, 1e-15);
 
   // Constants in the branches of Ifs in a loop body (here a 20-element
@@ -737,11 +736,11 @@ void test_licm_for_and_while() {
   Prog tl = tab;
   PassStats tst;
   pass_const_fold_and_licm(tl.m, tl.fn, mode_options(FpMode::Default), &tst);
-  const ir::Op* tlf = nth_loop(tl, OpKind::For, 0);
-  expect_true("table loop present", tlf != nullptr);
+  const auto tlf = nth_loop(tl, OpKind::For, 0);
+  expect_true("table loop present", tlf.has_value());
   if (tlf)
     expect_count("constants in branches leave the loop",
-                 count_in(tl.m, tlf->first_region, OpKind::Const, -1, true), 0);
+                 count_in(tl.m, tlf->region_id(0), OpKind::Const, -1, true), 0);
   check_parity("licm branch constants", tab, tl, {{0.3}, {-1.7}, {kNaN}});
 }
 
@@ -879,20 +878,22 @@ void test_licm_fold_agree() {
                               ? bwd.val_to_adj_cell[w.v]
                               : kNone;
     int folded = 0;
-    for (const ir::Op& op : c->m->ops)
+    for (uint32_t oi = 0; oi < c->m->num_ops(); ++oi) {
+      const ir::Op op = c->m->op(OpId{oi});
       if ((op.flags & kCompensated) && op.n_in > 0 && cell != kNone &&
           bwd.val_to_adj_cell[c->m->in(op, 0).v] == cell)
         ++folded;
+    }
     // Whether w is still defined in the innermost loop.
     bool kept = false;
-    std::function<void(uint32_t, bool)> walk = [&](uint32_t r, bool inner) {
-      for (uint32_t oi : p.m.regions[r].ops) {
-        const ir::Op& op = p.m.ops[oi];
+    std::function<void(RegionId, bool)> walk = [&](RegionId r, bool inner) {
+      for (OpId oi : p.m.region(r).ops) {
+        const ir::Op op = p.m.op(oi);
         for (int j = 0; j < op.n_out; ++j)
           kept = kept || (inner && p.m.out(op, j) == w);
         const bool loop = op.kind == OpKind::For || op.kind == OpKind::While;
         for (int q = 0; q < op.n_regions; ++q)
-          walk(op.first_region + (uint32_t)q,
+          walk(op.region_id(q),
                loop && (!k.nested || r != p.m.functions[p.fn].body));
       }
     };
@@ -934,20 +935,20 @@ void test_licm_active_values() {
     Prog p = before;
     PassStats st;
     pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default), &st);
-    const ir::Op* f = nth_loop(p, OpKind::For, 0);
-    expect_true(tag + "loop present", f != nullptr);
+    const auto f = nth_loop(p, OpKind::For, 0);
+    expect_true(tag + "loop present", f.has_value());
     if (f) {
       // The invariant exp, log and division leave the loop.
       expect_count(tag + "exp in the loop",
-                   count_in(p.m, f->first_region, OpKind::Unary,
+                   count_in(p.m, f->region_id(0), OpKind::Unary,
                             (int)UnaryOp::Exp, true),
                    0);
       expect_count(tag + "log in the loop",
-                   count_in(p.m, f->first_region, OpKind::Unary,
+                   count_in(p.m, f->region_id(0), OpKind::Unary,
                             (int)UnaryOp::Log, true),
                    0);
       expect_count(tag + "division in the loop",
-                   count_in(p.m, f->first_region, OpKind::Binary,
+                   count_in(p.m, f->region_id(0), OpKind::Binary,
                             (int)BinaryOp::Div, true),
                    0);
     }
@@ -1024,12 +1025,12 @@ void test_licm_active_values() {
   PassOptions zo = mode_options(FpMode::Default);
   zo.const_fold = false;  // keep n a run-time value
   pass_const_fold_and_licm(z.m, z.fn, zo);
-  const ir::Op* zf = nth_loop(z, OpKind::For, 0);
-  expect_true("zero-trip loop present", zf != nullptr);
+  const auto zf = nth_loop(z, OpKind::For, 0);
+  expect_true("zero-trip loop present", zf.has_value());
   if (zf)
     expect_count(
         "log stays in a loop that may not run",
-        count_in(z.m, zf->first_region, OpKind::Unary, (int)UnaryOp::Log, true),
+        count_in(z.m, zf->region_id(0), OpKind::Unary, (int)UnaryOp::Log, true),
         1);
   check_parity("licm active zero trips", zero, z, {{0.5, 0.0}, {0.5, 2.0}});
 
@@ -1075,11 +1076,11 @@ void test_licm_active_values() {
         }());
     Prog t = thr;
     pass_const_fold_and_licm(t.m, t.fn, mode_options(FpMode::Default));
-    const ir::Op* tf = nth_loop(t, OpKind::For, 0);
-    expect_true(tag + "throwing loop present", tf != nullptr);
+    const auto tf = nth_loop(t, OpKind::For, 0);
+    expect_true(tag + "throwing loop present", tf.has_value());
     if (tf)
       expect_count(tag + "invariant log1p in the loop",
-                   count_in(t.m, tf->first_region, OpKind::Unary,
+                   count_in(t.m, tf->region_id(0), OpKind::Unary,
                             (int)UnaryOp::Log1p, true),
                    first ? 1 : 2);
     check_parity(tag + "licm active throwing", thr, t,
@@ -1164,13 +1165,13 @@ void test_cse_nested_scopes_and_pr755() {
   // its own log.
   expect_count("log: then, else, while-before, while-after",
                count(p, OpKind::Unary, UnaryOp::Log), 4);
-  const ir::Op* w = find_op(p, OpKind::While);
-  expect_true("while present", w != nullptr);
+  const auto w = find_op(p, OpKind::While);
+  expect_true("while present", w.has_value());
   if (w)
-    expect_count("after region keeps its own log",
-                 count_in(p.m, w->first_region + 1, OpKind::Unary,
-                          (int)UnaryOp::Log, true),
-                 1);
+    expect_count(
+        "after region keeps its own log",
+        count_in(p.m, w->region_id(1), OpKind::Unary, (int)UnaryOp::Log, true),
+        1);
   expect_count("fmax with other operand order or law stays",
                count(p, OpKind::Binary, BinaryOp::Fmax), 2);
   expect_count("active static reads stay apart (PR #755)",
@@ -1246,9 +1247,9 @@ void test_eigen_share_flat_and_nested() {
   auto solves = [](const Prog& p, int* readers) {
     int s = 0;
     *readers = 0;
-    std::function<void(uint32_t)> walk = [&](uint32_t r) {
-      for (uint32_t oi : p.m.regions[r].ops) {
-        const ir::Op& op = p.m.ops[oi];
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : p.m.region(r).ops) {
+        const ir::Op op = p.m.op(oi);
         if (op.kind == OpKind::CallKernel) {
           const KernelSite& site = p.m.sites[op.aux];
           if (site.opcode == OP_EIGENVALUES_SYM ||
@@ -1259,8 +1260,7 @@ void test_eigen_share_flat_and_nested() {
               ++s;
           }
         }
-        for (int k = 0; k < op.n_regions; ++k)
-          walk(op.first_region + (uint32_t)k);
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
       }
     };
     walk(p.m.functions[p.fn].body);
@@ -1700,7 +1700,7 @@ void test_gp_cov_fusion() {
       expect_count(tag + "fused", st.gp_diag_fused, 1);
       expect_count(tag + "no loop", count(p, OpKind::For), 0);
       expect_count(tag + "no inserts", count(p, OpKind::Insert), 0);
-      const ir::Op* kop = find_op(p, OpKind::CallKernel);
+      const auto kop = find_op(p, OpKind::CallKernel);
       expect_true(tag + "kernel takes the jitter", kop && kop->n_in == 4);
       std::vector<std::vector<double>> pts = {{1.2, 0.7}, {0.5, 2.0}};
       if (jp)
@@ -2100,9 +2100,9 @@ void test_dce_constant_if_zero_for_dead_carried() {
                st.branches_folded, 3);
   expect_count("one If left", count(p, OpKind::If), 1);
   expect_count("one For left", count(p, OpKind::For), 1);
-  const ir::Op* f = find_op(p, OpKind::For);
+  const auto f = find_op(p, OpKind::For);
   expect_true("dead carried value pruned", f && f->n_out == 1);
-  const ir::Op* w = find_op(p, OpKind::While);
+  const auto w = find_op(p, OpKind::While);
   expect_true("dead while carry pruned", w && w->n_out == 2 && w->n_in == 2);
   expect_count("carried_pruned", st.carried_pruned, 3);
   expect_count("dead sin removed", count(p, OpKind::Unary, UnaryOp::Sin), 0);
@@ -2233,11 +2233,11 @@ void test_collapse_idempotent_loops() {
       run_stanlir_passes(t.m, t.fn, mode_options(FpMode::Default));
   expect_count("both loops collapsed", ts.loops_collapsed, 2);
   check_parity("two loops", two, t, tpts);
-  const size_t ops_once = t.m.ops.size(), pool_once = t.m.pool.size();
+  const size_t ops_once = t.m.num_ops(), pool_once = t.m.pool.size();
   const PassStats again =
       run_stanlir_passes(t.m, t.fn, mode_options(FpMode::Default));
   expect_count("second run collapses nothing", again.loops_collapsed, 0);
-  expect_count("second run adds no ops", (int)t.m.ops.size(), (int)ops_once);
+  expect_count("second run adds no ops", (int)t.m.num_ops(), (int)ops_once);
   expect_count("second run adds no constants", (int)t.m.pool.size(),
                (int)pool_once);
   check_parity("two loops, passes twice", two, t, tpts);
@@ -2644,14 +2644,13 @@ void test_vectorize_interleaved_store() {
 int count_kernel(const Prog& p, uint16_t opcode, int* elementwise = nullptr) {
   int n = 0;
   if (elementwise) *elementwise = 0;
-  std::vector<uint32_t> stack{p.m.functions[p.fn].body};
+  std::vector<RegionId> stack{p.m.functions[p.fn].body};
   while (!stack.empty()) {
-    const Region& r = p.m.regions[stack.back()];
+    const Region& r = p.m.region(stack.back());
     stack.pop_back();
-    for (uint32_t oi : r.ops) {
-      const ir::Op& op = p.m.ops[oi];
-      for (int k = 0; k < op.n_regions; ++k)
-        stack.push_back(op.first_region + (uint32_t)k);
+    for (OpId oi : r.ops) {
+      const ir::Op op = p.m.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
       if (op.kind != OpKind::CallKernel || p.m.sites[op.aux].opcode != opcode)
         continue;
       ++n;
@@ -2937,8 +2936,10 @@ void test_block_loops() {
   o.vectorize_for_interp = true;
   run_stanlir_passes(p.m, p.fn, o);
   int marked = 0;
-  for (const ir::Op& op : p.m.ops)
+  for (uint32_t oi = 0; oi < p.m.num_ops(); ++oi) {
+    const ir::Op op = p.m.op(OpId{oi});
     if (op.kind == OpKind::For && (op.law & kForBlock)) ++marked;
+  }
   expect_count("block loops", marked, 1);
   const uint64_t runs = interp_block_runs();
   check_parity("block loop", before, p, pts);
@@ -3272,8 +3273,8 @@ Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad,
 // The calls of OP_CATEGORICAL's rows form.
 int count_categorical_rows(const Prog& p) {
   int n = 0;
-  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
-    const ir::Op& op = p.m.ops[oi];
+  for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+    const ir::Op op = p.m.op(oi);
     if (op.kind == OpKind::CallKernel &&
         p.m.sites[op.aux].opcode == OP_CATEGORICAL &&
         (p.m.sites[op.aux].variant & kCategoricalRows))
@@ -3420,8 +3421,8 @@ void test_vectorize_row_reductions() {
       // The rows stay column-major, the elements' lanes end to end: no
       // index table reorders them.
       int row_gathers = 0;
-      for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
-        const ir::Op& op = p.m.ops[oi];
+      for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+        const ir::Op op = p.m.op(oi);
         row_gathers += op.kind == OpKind::Gather &&
                        p.m.type(p.m.out(op, 0)).size() == (int64_t)n * 3;
       }
@@ -3462,7 +3463,7 @@ void test_vectorize_attempt_leaves_nothing() {
   Prog p = before;
   pass_vectorize_for_interp(p.m, p.fn);
   expect_count("loop kept", count(p, OpKind::For), 1);
-  expect_count("no ops left", (int)p.m.ops.size(), (int)before.m.ops.size());
+  expect_count("no ops left", (int)p.m.num_ops(), (int)before.m.num_ops());
   expect_count("no constants left", (int)p.m.pool.size(),
                (int)before.m.pool.size());
 }
@@ -3558,24 +3559,26 @@ Prog rows_program(const RowsCase& c) {
 // The most elements of a value that only ops outside every function body
 // define.
 int largest_unreached_value(const Module& m) {
-  std::vector<uint8_t> reached(m.ops.size(), 0), live(m.types.size(), 0);
-  std::function<void(uint32_t)> mark = [&](uint32_t r) {
-    for (ValueId a : m.regions[r].args) live[a.v] = 1;
-    for (uint32_t oi : m.regions[r].ops) {
-      const ir::Op& op = m.ops[oi];
-      reached[oi] = 1;
+  std::vector<uint8_t> reached(m.num_ops(), 0), live(m.types.size(), 0);
+  std::function<void(RegionId)> mark = [&](RegionId r) {
+    for (ValueId a : m.region(r).args) live[a.v] = 1;
+    for (OpId oi : m.region(r).ops) {
+      const ir::Op op = m.op(oi);
+      reached[oi.v] = 1;
       for (int k = 0; k < op.n_in; ++k) live[m.in(op, k).v] = 1;
       for (int k = 0; k < op.n_out; ++k) live[m.out(op, k).v] = 1;
-      for (int k = 0; k < op.n_regions; ++k) mark(op.first_region + k);
+      for (int k = 0; k < op.n_regions; ++k) mark(op.region_id(k));
     }
   };
   for (const ir::Function& f : m.functions)
-    if (f.body != kNone) mark(f.body);
+    if (f.body.valid()) mark(f.body);
   int64_t most = 0;
-  for (size_t oi = 0; oi < m.ops.size(); ++oi)
-    for (int k = 0; !reached[oi] && k < m.ops[oi].n_out; ++k)
-      if (!live[m.out(m.ops[oi], k).v])
-        most = std::max(most, m.type(m.out(m.ops[oi], k)).size());
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+    const ir::Op op = m.op(OpId{oi});
+    for (int k = 0; !reached[oi] && k < op.n_out; ++k)
+      if (!live[m.out(op, k).v])
+        most = std::max(most, m.type(m.out(op, k)).size());
+  }
   return (int)most;
 }
 
@@ -3964,9 +3967,9 @@ void test_full_pipeline_complex_model() {
   // Differentiated functions are left alone.
   Prog d = before;
   const AdResult ad = build_reverse_ad(d.m, d.fn);
-  const size_t ops = d.m.ops.size();
+  const size_t ops = d.m.num_ops();
   const PassStats none = run_stanlir_passes(d.m, ad.fwd_fn);
-  expect_true("fwd untouched", d.m.ops.size() == ops && none.ops_removed == 0);
+  expect_true("fwd untouched", d.m.num_ops() == ops && none.ops_removed == 0);
 
   // The stats pointer only counts: each pass makes the same program with
   // and without one.
@@ -4211,12 +4214,11 @@ std::vector<std::vector<double>> carried_points() {
 // The For ops of a function, and the number of values that they carry.
 int carried_slots(const Prog& p) {
   int n = 0;
-  std::function<void(uint32_t)> walk = [&](uint32_t r) {
-    for (uint32_t oi : p.m.regions[r].ops) {
-      const ir::Op& op = p.m.ops[oi];
+  std::function<void(RegionId)> walk = [&](RegionId r) {
+    for (OpId oi : p.m.region(r).ops) {
+      const ir::Op op = p.m.op(oi);
       if (op.kind == OpKind::For) n += op.n_out;
-      for (int k = 0; k < op.n_regions; ++k)
-        walk(op.first_region + (uint32_t)k);
+      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
     }
   };
   walk(p.m.functions[p.fn].body);
@@ -4384,9 +4386,9 @@ Prog few_values_program(BinaryOp op, int distinct) {
 
 // The length of the first Binary `op` of p.
 int64_t binary_len(const Prog& p, BinaryOp op) {
-  std::function<int64_t(uint32_t)> walk = [&](uint32_t r) -> int64_t {
-    for (uint32_t oi : p.m.regions[r].ops) {
-      const ir::Op& o = p.m.ops[oi];
+  std::function<int64_t(RegionId)> walk = [&](RegionId r) -> int64_t {
+    for (OpId oi : p.m.region(r).ops) {
+      const ir::Op o = p.m.op(oi);
       if (o.kind == OpKind::Binary && o.sub == (uint16_t)op)
         return p.m.type(p.m.out(o, 0)).size();
     }
@@ -4512,16 +4514,18 @@ Prog keyed_program() {
 }
 
 // The constant upper bound of the first For in region r, or -1.
-double first_for_hi(const Module& m, uint32_t r) {
-  for (uint32_t oi : m.regions[r].ops) {
-    const ir::Op& op = m.ops[oi];
+double first_for_hi(const Module& m, RegionId r) {
+  for (OpId oi : m.region(r).ops) {
+    const ir::Op op = m.op(oi);
     if (op.kind == OpKind::For)
-      for (const ir::Op& c : m.ops)
+      for (uint32_t ci = 0; ci < m.num_ops(); ++ci) {
+        const ir::Op c = m.op(OpId{ci});
         if (c.kind == OpKind::Const && c.n_out == 1 &&
             m.out(c, 0) == m.in(op, 1))
           return m.pool[c.aux];
+      }
     for (int k = 0; k < op.n_regions; ++k) {
-      const double hi = first_for_hi(m, op.first_region + (uint32_t)k);
+      const double hi = first_for_hi(m, op.region_id(k));
       if (hi >= 0) return hi;
     }
   }
@@ -4756,8 +4760,8 @@ void test_loop_record_growth() {
       y);
   for (size_t extra = 1; extra <= 300; ++extra) {
     Prog p = before;
-    p.m.ops.shrink_to_fit();
-    p.m.ops.reserve(p.m.ops.size() + extra);
+    p.m.shrink_ops_to_fit();
+    p.m.reserve_ops(p.m.num_ops() + extra);
     const int n = pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, nullptr);
     if (extra > 1) continue;
     expect_count("growth: recorded", n, 1);
@@ -5019,18 +5023,18 @@ Prog unswitch_program() {
 }
 
 // Whether every innermost For body of region `r` holds exactly `n_if` Ifs.
-bool innermost_ifs(const Module& m, uint32_t r, int n_if, int* loops) {
+bool innermost_ifs(const Module& m, RegionId r, int n_if, int* loops) {
   bool ok = true;
-  for (uint32_t oi : m.regions[r].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(r).ops) {
+    const ir::Op op = m.op(oi);
     if (op.kind == OpKind::For &&
-        count_in(m, op.first_region, OpKind::For, -1, true) == 0) {
+        count_in(m, op.region_id(0), OpKind::For, -1, true) == 0) {
       ++*loops;
-      ok = ok && count_in(m, op.first_region, OpKind::If, -1, true) == n_if;
+      ok = ok && count_in(m, op.region_id(0), OpKind::If, -1, true) == n_if;
       continue;
     }
     for (int k = 0; k < op.n_regions; ++k)
-      ok = innermost_ifs(m, op.first_region + (uint32_t)k, n_if, loops) && ok;
+      ok = innermost_ifs(m, op.region_id(k), n_if, loops) && ok;
   }
   return ok;
 }
@@ -5073,8 +5077,10 @@ void test_failed_block_loop_frame() {
   o.vectorize_for_interp = true;
   run_stanlir_passes(p.m, p.fn, o);
   int blocks = 0;
-  for (const ir::Op& op : p.m.ops)
+  for (uint32_t oi = 0; oi < p.m.num_ops(); ++oi) {
+    const ir::Op op = p.m.op(OpId{oi});
     if (op.kind == OpKind::For && (op.law & kForBlock)) ++blocks;
+  }
   expect_count("failed block loop: block loops", blocks, 1);
   std::vector<double> x(3 * (size_t)n);
   for (int k = 0; k < n; ++k) {
@@ -5089,8 +5095,10 @@ void test_failed_block_loop_frame() {
   auto interp = compile(p);
   auto jit = compile(p, true, &native);
   int folds = 0;
-  for (const ir::Op& op : interp->m->ops)
+  for (uint32_t oi = 0; oi < interp->m->num_ops(); ++oi) {
+    const ir::Op op = interp->m->op(OpId{oi});
     folds += op.kind == OpKind::TargetAdd && (op.flags & kCompensated);
+  }
   expect_count("failed block loop: compensated targets", folds, 1);
   if (!native) return;
   const auto failed = [&](Compiled& c) {

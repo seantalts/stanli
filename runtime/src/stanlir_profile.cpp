@@ -144,7 +144,37 @@ std::string op_key(const Module& m, const Op& op, bool comp_cell) {
       if (op.kind == OpKind::CallKernel)
         k += std::string(" ") + name_of(kCallNames, op.sub);
       break;
-    default:
+    case OpKind::Const:
+    case OpKind::Arg:
+    case OpKind::Select:
+    case OpKind::Extract:
+    case OpKind::Insert:
+    case OpKind::Gather:
+    case OpKind::ScatterAdd:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+    case OpKind::Concat:
+    case OpKind::For:
+    case OpKind::While:
+    case OpKind::If:
+    case OpKind::Yield:
+    case OpKind::TargetAdd:
+    case OpKind::Reject:
+    case OpKind::FatalError:
+    case OpKind::Print:
+    case OpKind::TapePushF64:
+    case OpKind::TapePopF64:
+    case OpKind::TapePushBit:
+    case OpKind::TapePopBit:
+    case OpKind::TapePushTrip:
+    case OpKind::TapePopTrip:
+    case OpKind::TapeReadF64:
+    case OpKind::TapeReadBit:
+    case OpKind::TapeReadTrip:
+    case OpKind::Copy:
+    case OpKind::CheckIndex:
+    case OpKind::DotRun:
+    case OpKind::Count_:
       break;
   }
   if (comp_cell) k += " comp";
@@ -229,12 +259,32 @@ int64_t op_elems(const Module& m, const Op& op) {
                      : 1;
         case AdjMode::DotRule:
           return (int64_t)op.aux;
-        default:  // a rule: its seed, the last operand
+        case AdjMode::SelectRoute:
+        case AdjMode::UnaryRule:
+        case AdjMode::BinaryRule:
+        case AdjMode::TernaryRule:
+        case AdjMode::Count_:  // a rule: its seed, the last operand
           return size(m.in(op, op.n_in - 1));
       }
-    default:
+      return 0;
+    case OpKind::Const:
+    case OpKind::Arg:
+    case OpKind::Unary:
+    case OpKind::Binary:
+    case OpKind::Ternary:
+    case OpKind::Cmp:
+    case OpKind::Select:
+    case OpKind::Cast:
+    case OpKind::Gather:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+    case OpKind::Concat:
+    case OpKind::Copy:
       return outs();
+    case OpKind::Count_:
+      return 0;
   }
+  return 0;
 }
 
 const char* role_of(const Entry& e, uint32_t fn) {
@@ -247,22 +297,21 @@ const char* role_of(const Entry& e, uint32_t fn) {
 
 struct Walk {
   const Module& m;
-  std::vector<uint32_t> order, loop;  // ops in program order; innermost loop
+  std::vector<OpId> order, loop;  // ops in program order; innermost loop
   std::vector<int> depth;
-  explicit Walk(const Module& mod, uint32_t body)
-      : m(mod), loop(mod.ops.size(), kNone), depth(mod.ops.size(), 0) {
-    region(body, kNone, 0);
+  explicit Walk(const Module& mod, RegionId body)
+      : m(mod), loop(mod.num_ops()), depth(mod.num_ops(), 0) {
+    region(body, OpId{}, 0);
   }
-  void region(uint32_t r, uint32_t in_loop, int d) {
-    for (uint32_t oi : m.regions[r].ops) {
-      const Op& op = m.ops[oi];
+  void region(RegionId r, OpId in_loop, int d) {
+    for (OpId oi : m.region(r).ops) {
+      const Op op = m.op(oi);
       order.push_back(oi);
-      loop[oi] = in_loop;
-      depth[oi] = d;
+      loop[oi.v] = in_loop;
+      depth[oi.v] = d;
       const bool is_loop = op.kind == OpKind::For || op.kind == OpKind::While;
       for (int k = 0; k < op.n_regions; ++k)
-        region(op.first_region + (uint32_t)k, is_loop ? oi : in_loop,
-               is_loop ? d + 1 : d);
+        region(op.region_id(k), is_loop ? oi : in_loop, is_loop ? d + 1 : d);
     }
   }
 };
@@ -272,7 +321,7 @@ struct Walk {
 void fill_stages(const Module& m, uint32_t fn, std::vector<ProfileRow>& rows) {
   const StageMap sm(m, fn);
   for (ProfileRow& r : rows) {
-    const Op& op = m.ops[r.op];
+    const Op op = m.op(OpId{r.op});
     if (op.kind == OpKind::For || op.kind == OpKind::While) continue;
     Stage s;
     const auto join = [&](ValueId v) {
@@ -301,7 +350,7 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
   pf.program_id = program_id;
   pf.role = role_of(e, fn);
   pf.fn = fn;
-  std::vector<OpStat> sum(m.ops.size());
+  std::vector<OpStat> sum(m.num_ops());
   uint64_t ticks = 0, zero_ticks = 0;
   for (const Entry* g : group) {
     const FnStat& f = g->acc->fn[fn];
@@ -339,18 +388,18 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
            comp_cells.count(f.val_to_adj_cell[v.v]) > 0;
   };
   const Walk w(m, f.body);
-  std::vector<int32_t> row_of(m.ops.size(), -1);
-  for (uint32_t oi : w.order) {
-    const OpStat& s = sum[oi];
+  std::vector<int32_t> row_of(m.num_ops(), -1);
+  for (OpId oi : w.order) {
+    const OpStat& s = sum[oi.v];
     if (s.count == 0) continue;
-    const Op& op = m.ops[oi];
+    const Op op = m.op(oi);
     ProfileRow r;
-    r.op = oi;
+    r.op = oi.v;
     r.comp_cell = on_comp_cell(op);
     r.compensated = (op.flags & kCompensated) != 0;
     r.key = op_key(m, op, r.comp_cell);
-    r.loop = w.loop[oi];
-    r.depth = w.depth[oi];
+    r.loop = w.loop[oi.v].v;
+    r.depth = w.depth[oi.v];
     r.count = s.count;
     r.trips = s.trips;
     r.incl_ns = (double)s.ticks * tick;
@@ -360,7 +409,7 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
     r.pop_f64 = s.pop_f64;
     r.push_ctl = s.push_ctl;
     r.pop_ctl = s.pop_ctl;
-    row_of[oi] = (int32_t)pf.ops.size();
+    row_of[oi.v] = (int32_t)pf.ops.size();
     pf.ops.push_back(std::move(r));
   }
   if (f.role != FunctionRole::Bwd) {
@@ -400,7 +449,7 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
   pf.keys = by_key(all);
   // Loops, each with the ops nested in it at any depth.
   for (const ProfileRow& r : pf.ops) {
-    const Op& op = m.ops[r.op];
+    const Op op = m.op(OpId{r.op});
     if (op.kind != OpKind::For && op.kind != OpKind::While) continue;
     ProfileLoop l;
     l.op = r.op;
@@ -411,8 +460,8 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
     l.incl_ns = r.incl_ns;
     std::vector<const ProfileRow*> inside;
     for (const ProfileRow& q : pf.ops) {
-      for (uint32_t up = q.loop; up != kNone; up = w.loop[up])
-        if (up == r.op) {
+      for (OpId up{q.loop}; up.valid(); up = w.loop[up.v])
+        if (up.v == r.op) {
           inside.push_back(&q);
           l.ops += q.count;
           break;
@@ -488,7 +537,7 @@ std::shared_ptr<OpProfile> profile_open(std::shared_ptr<const Module> module,
                                         const AdResult& ad, uint32_t plain_fn,
                                         uint32_t wa_fn) {
   auto acc =
-      std::make_shared<OpProfile>(module->ops.size(), module->functions.size());
+      std::make_shared<OpProfile>(module->num_ops(), module->functions.size());
   (void)profile_tick_ns();
   static std::once_flag once;
   std::call_once(once, [] { std::atexit(report_at_exit); });

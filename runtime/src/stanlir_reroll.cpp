@@ -96,11 +96,11 @@ bool has_int_groups(uint16_t opcode) {
          opcode == OP_BETA_BINOMIAL_LPMF;
 }
 
-void walk(const Module& m, uint32_t r, const std::function<void(uint32_t)>& f) {
-  for (uint32_t oi : m.regions[r].ops) {
+void walk(const Module& m, RegionId r, const std::function<void(OpId)>& f) {
+  for (OpId oi : m.region(r).ops) {
     f(oi);
-    const Op& op = m.ops[oi];
-    for (uint16_t k = 0; k < op.n_regions; ++k) walk(m, op.first_region + k, f);
+    const Op op = m.op(oi);
+    for (uint16_t k = 0; k < op.n_regions; ++k) walk(m, op.region_id(k), f);
   }
 }
 
@@ -164,7 +164,7 @@ class Reroller {
   // New ops by the body position that they go before, and the body
   // positions that go.
   struct Splice {
-    std::unordered_map<size_t, std::vector<uint32_t>> before;
+    std::unordered_map<size_t, std::vector<OpId>> before;
     std::unordered_set<size_t> gone;
   };
 
@@ -177,17 +177,17 @@ class Reroller {
     memo_.clear();
     gather_memo_.clear();
     leaves_ = gathers_ = vector_ops_ = 0;
-    return Pending{m_.regions[body_].ops.size(), b_.mark()};
+    return Pending{m_.region(body_).ops.size(), b_.mark()};
   }
   void finish(const Pending& p, size_t at, Splice& splice) {
-    std::vector<uint32_t>& ops = m_.regions[body_].ops;
-    std::vector<uint32_t>& slot = splice.before[at];
+    std::vector<OpId>& ops = m_.region(body_).ops;
+    std::vector<OpId>& slot = splice.before[at];
     slot.insert(slot.end(), ops.begin() + (ptrdiff_t)p.region_ops, ops.end());
     ops.resize(p.region_ops);
   }
 
   void apply(const Splice& splice) {
-    std::vector<uint32_t> out;
+    std::vector<OpId> out;
     out.reserve(body_ops_.size());
     for (size_t p = 0; p < body_ops_.size(); ++p) {
       const auto it = splice.before.find(p);
@@ -195,7 +195,7 @@ class Reroller {
         out.insert(out.end(), it->second.begin(), it->second.end());
       if (!splice.gone.count(p)) out.push_back(body_ops_[p]);
     }
-    m_.regions[body_].ops = std::move(out);
+    m_.region(body_).ops = std::move(out);
   }
 
   int rewrite(const Run& run, Splice& splice) {
@@ -214,7 +214,7 @@ class Reroller {
     finish(p, run.at.back(), splice);
     for (size_t q : run.at) {
       splice.gone.insert(q);
-      splice.gone.insert((size_t)def_pos_[m_.in(m_.ops[body_ops_[q]], 0).v]);
+      splice.gone.insert((size_t)def_pos_[m_.in(m_.op(body_ops_[q]), 0).v]);
     }
     if (trace_)
       ::stanli::emit_diagnosticf(
@@ -231,7 +231,7 @@ class Reroller {
       b_.rollback(p.mark);
       return 0;
     }
-    const ValueId last = m_.out(m_.ops[body_ops_[chain.at.back()]]);
+    const ValueId last = m_.out(m_.op(body_ops_[chain.at.back()]));
     Type t = m_.type(last);
     ValueId v = l.v;
     if (l.invariant)
@@ -247,7 +247,7 @@ class Reroller {
       splice.gone.insert(q);
       // layout_values gives every value of the module storage, read or
       // not: a removed version keeps one element, not the container.
-      Type& t = m_.types[m_.out(m_.ops[body_ops_[q]]).v];
+      Type& t = m_.types[m_.out(m_.op(body_ops_[q])).v];
       t = Type::scalar(t.elem);
     }
     if (trace_)
@@ -268,7 +268,7 @@ class Reroller {
     std::set<std::vector<int64_t>> distinct;
     std::vector<int64_t> key;
     for (size_t q : run.at) {
-      const Op& call = *def(m_.in(m_.ops[body_ops_[q]], 0));
+      const Op call = *def(m_.in(m_.op(body_ops_[q]), 0));
       const KernelSite& s = m_.sites[call.aux];
       key.assign(s.idata.begin(), s.idata.end());
       for (int k = 0; k < call.n_in; ++k) {
@@ -285,8 +285,8 @@ class Reroller {
 
   // Every reader of `from` reads `to` instead.
   void replace_uses(ValueId from, ValueId to) {
-    walk(m_, body_, [&](uint32_t oi) {
-      const Op& op = m_.ops[oi];
+    walk(m_, body_, [&](OpId oi) {
+      const Op op = m_.op(oi);
       for (int k = 0; k < op.n_in; ++k)
         if (m_.operands[op.first_in + (uint32_t)k] == from)
           m_.operands[op.first_in + (uint32_t)k] = to;
@@ -320,7 +320,7 @@ class Reroller {
   std::vector<Chain> find_chains() const {
     std::vector<Chain> chains;
     const auto insert_at = [&](size_t p) {
-      const Op& op = m_.ops[body_ops_[p]];
+      const Op op = m_.op(body_ops_[p]);
       return op.kind == OpKind::Insert && op.n_out == 1 &&
              indexable(m_.type(m_.in(op, 0))) &&
              op.n_in == 2 + m_.type(m_.in(op, 0)).rank;
@@ -329,18 +329,18 @@ class Reroller {
       if (!insert_at(p)) continue;
       // A chain starts at an Insert whose container no chain Insert made.
       {
-        const ValueId x = m_.in(m_.ops[body_ops_[p]], 0);
+        const ValueId x = m_.in(m_.op(body_ops_[p]), 0);
         const int32_t q = def_pos_[x.v];
         if (q >= 0 && insert_at((size_t)q) && uses_[x.v] == 1) continue;
       }
       Chain c;
-      const Type bt = m_.type(m_.in(m_.ops[body_ops_[p]], 0));
+      const Type bt = m_.type(m_.in(m_.op(body_ops_[p]), 0));
       const int64_t n = bt.size();
       std::vector<ValueId> by_index((size_t)n);
       size_t q = p;
       bool ok = true;
       while (true) {
-        const Op& op = m_.ops[body_ops_[q]];
+        const Op op = m_.op(body_ops_[q]);
         int32_t i;
         const ValueId v = m_.in(op, op.n_in - 1);
         if (!linear_index(op, 1, bt, &i) || by_index[(size_t)i].valid() ||
@@ -365,20 +365,20 @@ class Reroller {
   }
 
   void index() {
-    body_ops_ = m_.regions[body_].ops;
+    body_ops_ = m_.region(body_).ops;
     const size_t n = m_.types.size();
-    def_op_.assign(n, kNone);
+    def_op_.assign(n, OpId{});
     def_pos_.assign(n, -1);
     uses_.assign(n, 0);
-    walk(m_, body_, [&](uint32_t oi) {
-      const Op& op = m_.ops[oi];
+    walk(m_, body_, [&](OpId oi) {
+      const Op op = m_.op(oi);
       for (int k = 0; k < op.n_in; ++k) ++uses_[m_.in(op, k).v];
       for (int k = 0; k < op.n_out; ++k) def_op_[m_.out(op, k).v] = oi;
     });
     for (ValueId v : m_.functions[fn_].results) ++uses_[v.v];
     consumer_.assign(n, -1);
     for (size_t p = 0; p < body_ops_.size(); ++p) {
-      const Op& op = m_.ops[body_ops_[p]];
+      const Op op = m_.op(body_ops_[p]);
       for (int k = 0; k < op.n_out; ++k) def_pos_[m_.out(op, k).v] = (int32_t)p;
       if (op.kind == OpKind::Insert) consumer_[m_.in(op, 0).v] = (int32_t)p;
     }
@@ -396,7 +396,7 @@ class Reroller {
     if (ta.kind != OpKind::TargetAdd || ta.n_in != 1) return false;
     const ValueId x = m_.in(ta, 0);
     if (!scalar_f64(x) || uses_[x.v] != 1 || def_pos_[x.v] < 0) return false;
-    const Op& call = m_.ops[def_op_[x.v]];
+    const Op call = m_.op(def_op_[x.v]);
     if (call.kind != OpKind::CallKernel ||
         call.sub != (uint16_t)KernelCall::Forward || call.n_out != 1)
       return false;
@@ -442,13 +442,13 @@ class Reroller {
 
   // An op that a run's density calls must not move past: one that prints
   // or stops the program, or whose regions add to the target or do so.
-  bool barrier(uint32_t oi) const {
-    const Op& op = m_.ops[oi];
+  bool barrier(OpId oi) const {
+    const Op op = m_.op(oi);
     if (observable(op)) return true;
     bool found = false;
     for (uint16_t k = 0; k < op.n_regions; ++k)
-      walk(m_, op.first_region + k, [&](uint32_t x) {
-        const Op& inner = m_.ops[x];
+      walk(m_, op.region_id(k), [&](OpId x) {
+        const Op inner = m_.op(x);
         if (inner.kind == OpKind::TargetAdd || observable(inner)) found = true;
       });
     return found;
@@ -460,7 +460,7 @@ class Reroller {
   std::vector<int64_t> depths() const {
     std::vector<int64_t> depth(body_ops_.size(), 0);
     for (size_t p = 0; p < body_ops_.size(); ++p) {
-      const Op& op = m_.ops[body_ops_[p]];
+      const Op op = m_.op(body_ops_[p]);
       int64_t d = 0;
       for (int k = 0; k < op.n_in; ++k) {
         const int32_t q = def_pos_[m_.in(op, k).v];
@@ -491,7 +491,7 @@ class Reroller {
       open.clear();
     };
     for (size_t p = 0; p < body_ops_.size(); ++p) {
-      const Op& op = m_.ops[body_ops_[p]];
+      const Op op = m_.op(body_ops_[p]);
       if (op.kind == OpKind::TargetAdd) {
         uint32_t site = 0;
         bool rows = false;
@@ -524,12 +524,13 @@ class Reroller {
     return runs;
   }
 
-  const Op* def(ValueId v) const {
-    return def_op_[v.v] == kNone ? nullptr : &m_.ops[def_op_[v.v]];
+  std::optional<Op> def(ValueId v) const {
+    if (!def_op_[v.v].valid()) return std::nullopt;
+    return m_.op(def_op_[v.v]);
   }
 
   bool const_scalar(ValueId v, double* x) const {
-    const Op* op = def(v);
+    const std::optional<Op> op = def(v);
     if (!op || op->kind != OpKind::Const || m_.type(v).size() != 1)
       return false;
     *x = m_.pool[op->aux];
@@ -573,7 +574,7 @@ class Reroller {
                              (int64_t)(t.flags & kStaticVar),
                              (int64_t)t.size_class};
     for (int k = 0; k < 4; ++k) key.push_back(t.dims[(size_t)k]);
-    const Op* op = def(v);
+    const std::optional<Op> op = def(v);
     const auto itself = [&] {
       key.push_back(-1);
       key.push_back(v.v);
@@ -615,8 +616,36 @@ class Reroller {
             key.push_back(x);
           }
           break;
-        default:
+        case OpKind::Insert:
+        case OpKind::ScatterAdd:
+        case OpKind::CallKernel:
+        case OpKind::For:
+        case OpKind::While:
+        case OpKind::If:
+        case OpKind::Yield:
+        case OpKind::TargetAdd:
+        case OpKind::Reject:
+        case OpKind::FatalError:
+        case OpKind::Print:
+        case OpKind::Rng:
+        case OpKind::TapePushF64:
+        case OpKind::TapePopF64:
+        case OpKind::TapePushBit:
+        case OpKind::TapePopBit:
+        case OpKind::TapePushTrip:
+        case OpKind::TapePopTrip:
+        case OpKind::TapeReadF64:
+        case OpKind::TapeReadBit:
+        case OpKind::TapeReadTrip:
+        case OpKind::AdjAccum:
+        case OpKind::AdjZero:
+        case OpKind::AdjRead:
+        case OpKind::Copy:
+        case OpKind::CheckIndex:
+        case OpKind::DotRun:
+        case OpKind::Count_:
           itself();
+          break;
       }
     }
     const auto it = names_.emplace(std::move(key), (uint32_t)names_.size());
@@ -649,7 +678,7 @@ class Reroller {
   // The container that x reads one element of, at a constant linear index:
   // an Extract, or a Gather of one element.
   bool element_of(ValueId x, ValueId* base, int32_t* i) const {
-    const Op* op = def(x);
+    const std::optional<Op> op = def(x);
     if (!op || def_pos_[x.v] < 0) return false;
     *base = m_.in(*op, 0);
     const Type bt = m_.type(*base);
@@ -689,9 +718,9 @@ class Reroller {
     ++gathers_;
     // A gather of a gather by constant indices reads the first gather's
     // source once.
-    if (const Op* g = def(base))
+    if (const std::optional<Op> g = def(base))
       if (g->kind == OpKind::Gather && g->law == 0 && g->n_in == 2)
-        if (const Op* c = def(m_.in(*g, 1)))
+        if (const std::optional<Op> c = def(m_.in(*g, 1)))
           if (c->kind == OpKind::Const &&
               m_.type(m_.in(*g, 1)).size() == bt.size()) {
             const ValueId src = m_.in(*g, 0);
@@ -778,18 +807,15 @@ class Reroller {
     }
     Lanes out;
     if (extract_lanes(xs, &out)) return out;
-    // Copies: emitting ops below may move m_.ops.
-    const Op* first_def = def(xs[0]);
-    if (!first_def) return leaf(xs);
-    const Op first_op = *first_def;
-    const Op* const first = &first_op;
+    const std::optional<Op> first = def(xs[0]);
+    if (!first) return leaf(xs);
     if (depth >= kMaxDepth || def_pos_[xs[0].v] < 0 || first->n_out != 1 ||
         first->n_regions != 0 || !elementwise(*first))
       return leaf(xs);
     // Every lane must be the same op, and read only here: a lane value with
     // another reader would be computed twice.
     for (ValueId x : xs) {
-      const Op* op = def(x);
+      const std::optional<Op> op = def(x);
       if (!op || def_pos_[x.v] < 0 || uses_[x.v] != 1 ||
           op->kind != first->kind || op->sub != first->sub ||
           op->aux != first->aux || op->law != first->law ||
@@ -940,7 +966,7 @@ class Reroller {
 
   bool is_node(ValueId x) const {
     if (!scalar_f64(x) || uses_[x.v] != 1 || def_pos_[x.v] < 0) return false;
-    const Op& op = m_.ops[def_op_[x.v]];
+    const Op op = m_.op(def_op_[x.v]);
     int64_t w;
     return elementwise_node(m_, op) || density_node(op, &w);
   }
@@ -950,7 +976,7 @@ class Reroller {
   // than one element or reads integer groups.
   void shape(ValueId x, std::vector<int64_t>& key, std::vector<size_t>& own,
              int* densities, bool* wide) const {
-    const Op& op = m_.ops[def_op_[x.v]];
+    const Op op = m_.op(def_op_[x.v]);
     own.push_back((size_t)def_pos_[x.v]);
     int64_t w = 1;
     if (density_node(op, &w)) {
@@ -987,7 +1013,7 @@ class Reroller {
     std::vector<int64_t> key;
     std::vector<size_t> own;
     for (size_t p = 0; p < body_ops_.size(); ++p) {
-      const Op& op = m_.ops[body_ops_[p]];
+      const Op op = m_.op(body_ops_[p]);
       if (op.kind == OpKind::TargetAdd && op.n_in == 1 &&
           is_node(m_.in(op, 0))) {
         const ValueId x = m_.in(op, 0);
@@ -1023,7 +1049,7 @@ class Reroller {
   // outcomes and the numbers of its leaves. False when a leaf has no
   // number.
   bool lane_name(ValueId x, std::vector<int64_t>& key) {
-    const Op& op = m_.ops[def_op_[x.v]];
+    const Op op = m_.op(def_op_[x.v]);
     int64_t w = 1;
     if (density_node(op, &w)) {
       const KernelSite& s = m_.sites[op.aux];
@@ -1088,7 +1114,7 @@ class Reroller {
             ? terms
             : b_.reduce(ReduceOp::Sum, terms, SumGrouping::Pairwise);
     b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0,
-            m_.ops[body_ops_[c.at.back()]].flags);
+            m_.op(body_ops_[c.at.back()]).flags);
     finish(p, c.at.back(), splice);
     std::vector<int64_t> key;
     std::vector<size_t> own;
@@ -1186,7 +1212,7 @@ class Reroller {
       std::vector<double> c;
       bool all = true;
       for (size_t l = 0; all && l < n; ++l) {
-        const Op* d = def(xs[l]);
+        const std::optional<Op> d = def(xs[l]);
         all = d && d->kind == OpKind::Const;
         if (all)
           c.insert(c.end(), m_.pool.begin() + d->aux,
@@ -1195,7 +1221,7 @@ class Reroller {
       if (all) return b_.constant_vec(c);
     }
     if (const ValueId v = wide_op(xs, w, depth); v.valid()) return v;
-    const Op* g0 = def(xs[0]);
+    const std::optional<Op> g0 = def(xs[0]);
     if (g0 && g0->kind == OpKind::Gather && g0->law == 0 && g0->n_in == 2) {
       const ValueId base = m_.in(*g0, 0);
       const Type bt = m_.type(base);
@@ -1203,10 +1229,10 @@ class Reroller {
                 bt.rank == 1;
       std::vector<int32_t> idx;
       for (size_t l = 0; ok && l < n; ++l) {
-        const Op* g = def(xs[l]);
+        const std::optional<Op> g = def(xs[l]);
         ok = g && g->kind == OpKind::Gather && g->law == 0 && g->n_in == 2 &&
              m_.in(*g, 0) == base;
-        const Op* c = ok ? def(m_.in(*g, 1)) : nullptr;
+        const std::optional<Op> c = ok ? def(m_.in(*g, 1)) : std::nullopt;
         ok = ok && c && c->kind == OpKind::Const &&
              m_.type(m_.in(*g, 1)).size() == w;
         for (int64_t j = 0; ok && j < w; ++j) {
@@ -1233,13 +1259,12 @@ class Reroller {
   // (rows_site).
   ValueId wide_op(const std::vector<ValueId>& xs, int64_t w, int depth) {
     const size_t n = xs.size();
-    const Op* f = def(xs[0]);
+    const std::optional<Op> f = def(xs[0]);
     if (!f || depth >= kMaxDepth || f->n_out != 1 || f->n_regions != 0)
       return ValueId{};
-    // A copy: emitting ops below may move m_.ops.
     const Op first = *f;
     for (ValueId x : xs) {
-      const Op* op = def(x);
+      const std::optional<Op> op = def(x);
       if (!op || def_pos_[x.v] < 0 || uses_[x.v] != 1 ||
           op->kind != first.kind || op->sub != first.sub ||
           op->law != first.law || op->flags != first.flags ||
@@ -1266,7 +1291,7 @@ class Reroller {
       const ValueId in = wide_lanes(column(0), w, depth + 1);
       if (!in.valid()) return ValueId{};
       // The lanes' calls cannot throw either: dead code removal drops them.
-      for (ValueId x : xs) m_.ops[def_op_[x.v]].flags &= ~kMayThrow;
+      for (ValueId x : xs) m_.clear_op_flags(def_op_[x.v], kMayThrow);
       return rows_of(n).call(first, std::move(rows), {in},
                              vec_type((int64_t)n * w, static_var({in})));
     }
@@ -1311,7 +1336,7 @@ class Reroller {
     const size_t n = run.at.size();
     std::vector<ValueId> ys, zs;
     for (size_t p : run.at) {
-      const Op& call = *def(m_.in(m_.ops[body_ops_[p]], 0));
+      const Op call = *def(m_.in(m_.op(body_ops_[p]), 0));
       ys.push_back(m_.in(call, 0));
       zs.push_back(m_.in(call, 1));
     }
@@ -1324,12 +1349,12 @@ class Reroller {
         y.invariant
             ? b_.broadcast(y.v, vec_type((int64_t)n, m_.type(y.v).flags))
             : y.v;
-    const Op call0 = *def(m_.in(m_.ops[body_ops_[run.at[0]]], 0));
+    const Op call0 = *def(m_.in(m_.op(body_ops_[run.at[0]]), 0));
     Type term = Type::scalar();
     term.flags = static_var({yv, z});
     const ValueId lp = rows_of(n).call(call0, std::move(rows), {yv, z}, term);
     b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0,
-            m_.ops[body_ops_[run.at.back()]].flags);
+            m_.op(body_ops_[run.at.back()]).flags);
     return true;
   }
 
@@ -1417,10 +1442,9 @@ class Reroller {
 
   bool emit(const Run& run) {
     const size_t n = run.at.size();
-    // Copies: emitting ops and sites below may move m_.ops and m_.sites.
     std::vector<Op> calls;
     for (size_t p : run.at)
-      calls.push_back(*def(m_.in(m_.ops[body_ops_[p]], 0)));
+      calls.push_back(*def(m_.in(m_.op(body_ops_[p]), 0)));
     const KernelSite& first_site = m_.sites[run.site];
     const uint16_t opcode = first_site.opcode;
     const uint8_t variant = first_site.variant;
@@ -1460,18 +1484,18 @@ class Reroller {
     const uint32_t at = b_.add_site(std::move(s));
     const ValueId lp = b_.call_kernel(at, ins, {Type::scalar()})[0];
     m_.types[lp.v].flags = (uint8_t)(flags & kStaticVar);
-    const uint8_t last_flags = m_.ops[body_ops_[run.at.back()]].flags;
+    const uint8_t last_flags = m_.op(body_ops_[run.at.back()]).flags;
     b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0, last_flags);
     return true;
   }
 
   Module& m_;
   uint32_t fn_;
-  uint32_t body_;
+  RegionId body_;
   Builder b_;
   bool trace_ = false;
-  std::vector<uint32_t> body_ops_;
-  std::vector<uint32_t> def_op_;
+  std::vector<OpId> body_ops_;
+  std::vector<OpId> def_op_;
   std::vector<int32_t> def_pos_;
   std::vector<uint32_t> uses_;
   // The body position of the Insert that stores into each value.
@@ -1487,7 +1511,7 @@ class Reroller {
 }  // namespace
 
 int pass_reroll_densities(Module& m, uint32_t fn_idx) {
-  if (m.functions[fn_idx].body == kNone) return 0;
+  if (!m.functions[fn_idx].body.valid()) return 0;
   Reroller r(m, fn_idx);
   const int runs = r.run();
   if (runs) pass_dce_and_cleanup(m, fn_idx);

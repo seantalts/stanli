@@ -266,16 +266,16 @@ struct Ctx {
   const Module& m;
   uint32_t fn_idx;
   const Function& f;
-  uint32_t body;
+  RegionId body;
   const double* data;
   int64_t data_len;
 
-  std::vector<uint32_t> def_op;   // kNone for parameters and region args
+  std::vector<OpId> def_op;       // invalid for parameters and region args
   std::vector<int32_t> def_pos;   // position in the body region, or -1
   std::vector<int32_t> op_pos;    // per op: position in the body, or -1
   std::vector<int32_t> param_of;  // parameter index, or -1
   std::vector<int32_t> uses;
-  std::vector<uint32_t> user;  // the op reading it, when uses == 1
+  std::vector<OpId> user;  // the op reading it, when uses == 1
   std::vector<uint8_t> active;
   std::vector<uint8_t> in_fn;
 
@@ -290,14 +290,14 @@ struct Ctx {
         data(d),
         data_len(len) {
     const size_t nv = m.types.size();
-    def_op.assign(nv, kNone);
+    def_op.assign(nv, OpId{});
     def_pos.assign(nv, -1);
     param_of.assign(nv, -1);
     uses.assign(nv, 0);
-    user.assign(nv, kNone);
+    user.assign(nv, OpId{});
     active.assign(nv, 0);
     in_fn.assign(nv, 0);
-    op_pos.assign(m.ops.size(), -1);
+    op_pos.assign(m.num_ops(), -1);
     for (size_t p = 0; p < f.params.size(); ++p) {
       const uint32_t v = f.params[p].v;
       param_of[v] = (int32_t)p;
@@ -305,27 +305,27 @@ struct Ctx {
       active[v] = f.param_active.empty() || f.param_active[p] != 0;
     }
     walk(body, true);
-    for (ValueId r : f.results) count_use(r.v, kNone);
+    for (ValueId r : f.results) count_use(r.v, OpId{});
   }
 
-  void count_use(uint32_t v, uint32_t op) {
+  void count_use(uint32_t v, OpId op) {
     if (v >= uses.size()) return;
     ++uses[v];
-    user[v] = uses[v] == 1 ? op : kNone;
+    user[v] = uses[v] == 1 ? op : OpId{};
   }
 
   // Definitions, uses and activity, in program order. The values a loop or
   // branch produces, and its region arguments, are taken to be active.
-  void walk(uint32_t region, bool top) {
-    const Region& r = m.regions[region];
+  void walk(RegionId region, bool top) {
+    const Region& r = m.region(region);
     for (ValueId a : r.args) {
       in_fn[a.v] = 1;
       active[a.v] = 1;
     }
     for (size_t pos = 0; pos < r.ops.size(); ++pos) {
-      const uint32_t oi = r.ops[pos];
-      const Op& op = m.ops[oi];
-      if (top) op_pos[oi] = (int32_t)pos;
+      const OpId oi = r.ops[pos];
+      const Op op = m.op(oi);
+      if (top) op_pos[oi.v] = (int32_t)pos;
       bool any = false;
       for (int k = 0; k < op.n_in; ++k) {
         const uint32_t v = m.in(op, k).v;
@@ -334,8 +334,7 @@ struct Ctx {
       }
       const bool control = op.kind == OpKind::For || op.kind == OpKind::While ||
                            op.kind == OpKind::If;
-      for (int k = 0; k < op.n_regions; ++k)
-        walk(op.first_region + (uint32_t)k, false);
+      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k), false);
       for (int k = 0; k < op.n_out; ++k) {
         const uint32_t v = m.out(op, k).v;
         def_op[v] = oi;
@@ -351,9 +350,9 @@ struct Ctx {
 
   // The bind-time values of a Const or Arg, or null.
   const double* data_of(uint32_t v) const {
-    const uint32_t d = def_op[v];
-    if (d == kNone) return nullptr;
-    const Op& op = m.ops[d];
+    const OpId d = def_op[v];
+    if (!d.valid()) return nullptr;
+    const Op op = m.op(d);
     const int64_t n = len(v);
     if (op.kind == OpKind::Const)
       return (int64_t)op.aux + n <= (int64_t)m.pool.size()
@@ -600,7 +599,43 @@ Ex make_op(Ctx& c, const Op& op, const Type& out, const std::vector<Ex>& args,
             break;
         }
         break;
-      default:
+      case OpKind::Const:
+      case OpKind::Arg:
+      case OpKind::Ternary:
+      case OpKind::Extract:
+      case OpKind::Insert:
+      case OpKind::Gather:
+      case OpKind::ScatterAdd:
+      case OpKind::Broadcast:
+      case OpKind::Reshape:
+      case OpKind::Concat:
+      case OpKind::Reduce:
+      case OpKind::CallKernel:
+      case OpKind::For:
+      case OpKind::While:
+      case OpKind::If:
+      case OpKind::Yield:
+      case OpKind::TargetAdd:
+      case OpKind::Reject:
+      case OpKind::FatalError:
+      case OpKind::Print:
+      case OpKind::Rng:
+      case OpKind::TapePushF64:
+      case OpKind::TapePopF64:
+      case OpKind::TapePushBit:
+      case OpKind::TapePopBit:
+      case OpKind::TapePushTrip:
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadF64:
+      case OpKind::TapeReadBit:
+      case OpKind::TapeReadTrip:
+      case OpKind::AdjAccum:
+      case OpKind::AdjZero:
+      case OpKind::AdjRead:
+      case OpKind::Copy:
+      case OpKind::CheckIndex:
+      case OpKind::DotRun:
+      case OpKind::Count_:
         break;
     }
   } else if ((op.kind == OpKind::Binary &&
@@ -912,10 +947,36 @@ std::vector<std::vector<Ex>> eval_op(Ctx& c, const Op& op, Env* env, Eval& ev) {
       ev.may_throw |= s.may_throw;
       return opaque_all();
     }
-    default:
+    case OpKind::ScatterAdd:
+    case OpKind::Reduce:
+    case OpKind::For:
+    case OpKind::While:
+    case OpKind::If:
+    case OpKind::Yield:
+    case OpKind::TargetAdd:
+    case OpKind::Reject:
+    case OpKind::FatalError:
+    case OpKind::Print:
+    case OpKind::Rng:
+    case OpKind::TapePushF64:
+    case OpKind::TapePopF64:
+    case OpKind::TapePushBit:
+    case OpKind::TapePopBit:
+    case OpKind::TapePushTrip:
+    case OpKind::TapePopTrip:
+    case OpKind::TapeReadF64:
+    case OpKind::TapeReadBit:
+    case OpKind::TapeReadTrip:
+    case OpKind::AdjAccum:
+    case OpKind::AdjZero:
+    case OpKind::AdjRead:
+    case OpKind::CheckIndex:
+    case OpKind::DotRun:
+    case OpKind::Count_:
       ev.may_throw |= (op.flags & kMayThrow) != 0;
       return opaque_all();
   }
+  return opaque_all();
 }
 
 const std::vector<Ex>& Ctx::elems(uint32_t v) {
@@ -923,11 +984,11 @@ const std::vector<Ex>& Ctx::elems(uint32_t v) {
   if (hit != memo.end()) return hit->second;
   std::vector<std::vector<Ex>> outs;
   std::vector<uint32_t> vals;
-  if (param_of[v] >= 0 || def_op[v] == kNone || def_pos[v] < 0) {
+  if (param_of[v] >= 0 || !def_op[v].valid() || def_pos[v] < 0) {
     outs.push_back(opaque(v, top_level(v)));
     vals.push_back(v);
   } else {
-    const Op& op = m.ops[def_op[v]];
+    const Op op = m.op(def_op[v]);
     Eval ev;
     outs = eval_op(*this, op, nullptr, ev);
     for (int k = 0; k < op.n_out; ++k) vals.push_back(m.out(op, k).v);
@@ -1054,9 +1115,48 @@ struct Affine {
           if (!product(r, arg(0), arg(1))) return leaf(e);
           axpy(r, 1.0, arg(2));
           return r;
-        default:
+        case OpKind::Const:
+        case OpKind::Arg:
+        case OpKind::Cmp:
+        case OpKind::Select:
+        case OpKind::Cast:
+        case OpKind::Extract:
+        case OpKind::Insert:
+        case OpKind::Gather:
+        case OpKind::ScatterAdd:
+        case OpKind::Broadcast:
+        case OpKind::Reshape:
+        case OpKind::Concat:
+        case OpKind::Reduce:
+        case OpKind::CallKernel:
+        case OpKind::For:
+        case OpKind::While:
+        case OpKind::If:
+        case OpKind::Yield:
+        case OpKind::TargetAdd:
+        case OpKind::Reject:
+        case OpKind::FatalError:
+        case OpKind::Print:
+        case OpKind::Rng:
+        case OpKind::TapePushF64:
+        case OpKind::TapePopF64:
+        case OpKind::TapePushBit:
+        case OpKind::TapePopBit:
+        case OpKind::TapePushTrip:
+        case OpKind::TapePopTrip:
+        case OpKind::TapeReadF64:
+        case OpKind::TapeReadBit:
+        case OpKind::TapeReadTrip:
+        case OpKind::AdjAccum:
+        case OpKind::AdjZero:
+        case OpKind::AdjRead:
+        case OpKind::Copy:
+        case OpKind::CheckIndex:
+        case OpKind::DotRun:
+        case OpKind::Count_:
           return leaf(e);
       }
+      return leaf(e);
     }
     if (n.kind == NodeKind::MatRow) {
       const double* x = c.data_of(n.v);
@@ -1654,12 +1754,49 @@ bool is_effect(const Module& m, const Op& op) {
     case OpKind::Print:
     case OpKind::Rng:
       return true;
-    default:
+    case OpKind::Const:
+    case OpKind::Arg:
+    case OpKind::Unary:
+    case OpKind::Binary:
+    case OpKind::Ternary:
+    case OpKind::Cmp:
+    case OpKind::Select:
+    case OpKind::Cast:
+    case OpKind::Extract:
+    case OpKind::Insert:
+    case OpKind::Gather:
+    case OpKind::ScatterAdd:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+    case OpKind::Concat:
+    case OpKind::Reduce:
+    case OpKind::CallKernel:
+    case OpKind::For:
+    case OpKind::While:
+    case OpKind::If:
+    case OpKind::Yield:
+    case OpKind::TargetAdd:
+    case OpKind::TapePushF64:
+    case OpKind::TapePopF64:
+    case OpKind::TapePushBit:
+    case OpKind::TapePopBit:
+    case OpKind::TapePushTrip:
+    case OpKind::TapePopTrip:
+    case OpKind::TapeReadF64:
+    case OpKind::TapeReadBit:
+    case OpKind::TapeReadTrip:
+    case OpKind::AdjAccum:
+    case OpKind::AdjZero:
+    case OpKind::AdjRead:
+    case OpKind::Copy:
+    case OpKind::CheckIndex:
+    case OpKind::DotRun:
+    case OpKind::Count_:
       break;
   }
   for (int r = 0; r < op.n_regions; ++r)
-    for (uint32_t oi : m.regions[op.first_region + (uint32_t)r].ops)
-      if (is_effect(m, m.ops[oi])) return true;
+    for (OpId oi : m.region(op, r).ops)
+      if (is_effect(m, m.op(oi))) return true;
   return false;
 }
 
@@ -1675,9 +1812,9 @@ bool readable_density(const Module& m, const Op& op) {
 // The loop body's terms, trip by trip; false when the loop must stay.
 bool analyze_loop(Ctx& c, Analysis& a, uint32_t pos, const char** why) {
   const Module& m = c.m;
-  const Region& body = m.regions[c.body];
-  const uint32_t oi = body.ops[pos];
-  const Op& op = m.ops[oi];
+  const Region& body = m.region(c.body);
+  const OpId oi = body.ops[pos];
+  const Op op = m.op(oi);
   *why = "a loop this pass cannot evaluate";
   if (op.law != 0 || op.n_regions != 1 || op.n_in < 2) return false;
   for (int k = 0; k < op.n_out; ++k)
@@ -1691,16 +1828,18 @@ bool analyze_loop(Ctx& c, Analysis& a, uint32_t pos, const char** why) {
   const int64_t first = (int64_t)c.ex.nodes[lo[0]].value;
   const int64_t last = (int64_t)c.ex.nodes[hi[0]].value;
   const int64_t trips = std::max<int64_t>(0, last - first + 1);
-  const Region& r = m.regions[op.first_region];
+  const Region& r = m.region(op, 0);
   if (r.args.size() != (size_t)op.n_in - 1) return false;
   // The body: only ops this pass evaluates, densities each added to the
   // target once, and no effects.
-  std::vector<uint32_t> densities;
+  std::vector<OpId> densities;
   std::unordered_map<uint32_t, int> body_uses;
-  for (uint32_t bi : r.ops)
-    for (int k = 0; k < m.ops[bi].n_in; ++k) ++body_uses[m.in(m.ops[bi], k).v];
-  for (uint32_t bi : r.ops) {
-    const Op& b = m.ops[bi];
+  for (OpId bi : r.ops) {
+    const Op bo = m.op(bi);
+    for (int k = 0; k < bo.n_in; ++k) ++body_uses[m.in(bo, k).v];
+  }
+  for (OpId bi : r.ops) {
+    const Op b = m.op(bi);
     switch (b.kind) {
       case OpKind::Const:
       case OpKind::Arg:
@@ -1725,8 +1864,8 @@ bool analyze_loop(Ctx& c, Analysis& a, uint32_t pos, const char** why) {
         const bool density = is_density(s.opcode) && readable_density(m, b);
         const uint32_t y = b.n_out == 1 ? m.out(b).v : kNone;
         if (density) {
-          if (y == kNone || c.uses[y] != 1 || c.user[y] == kNone ||
-              m.ops[c.user[y]].kind != OpKind::TargetAdd) {
+          if (y == kNone || c.uses[y] != 1 || !c.user[y].valid() ||
+              m.op(c.user[y]).kind != OpKind::TargetAdd) {
             *why = "a density in the loop is not a target term";
             return false;
           }
@@ -1739,9 +1878,9 @@ bool analyze_loop(Ctx& c, Analysis& a, uint32_t pos, const char** why) {
       }
       case OpKind::TargetAdd: {
         const uint32_t x = m.in(b, 0).v;
-        const uint32_t d = c.def_op[x];
-        if (d == kNone || m.ops[d].kind != OpKind::CallKernel ||
-            !is_density(m.sites[m.ops[d].aux].opcode)) {
+        const OpId d = c.def_op[x];
+        if (!d.valid() || m.op(d).kind != OpKind::CallKernel ||
+            !is_density(m.sites[m.op(d).aux].opcode)) {
           *why = "the loop adds a term that is not a density";
           return false;
         }
@@ -1753,7 +1892,25 @@ bool analyze_loop(Ctx& c, Analysis& a, uint32_t pos, const char** why) {
       case OpKind::Rng:
         *why = "the loop has an effect";
         return false;
-      default:
+      case OpKind::ScatterAdd:
+      case OpKind::Reduce:
+      case OpKind::For:
+      case OpKind::While:
+      case OpKind::If:
+      case OpKind::TapePushF64:
+      case OpKind::TapePopF64:
+      case OpKind::TapePushBit:
+      case OpKind::TapePopBit:
+      case OpKind::TapePushTrip:
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadF64:
+      case OpKind::TapeReadBit:
+      case OpKind::TapeReadTrip:
+      case OpKind::AdjAccum:
+      case OpKind::AdjZero:
+      case OpKind::AdjRead:
+      case OpKind::DotRun:
+      case OpKind::Count_:
         *why = "the loop has nested control flow";
         return false;
     }
@@ -1766,20 +1923,21 @@ bool analyze_loop(Ctx& c, Analysis& a, uint32_t pos, const char** why) {
     return false;
   }
   Loop loop;
-  loop.op = oi;
+  loop.op = oi.v;
   loop.pos = pos;
   std::unordered_map<uint32_t, size_t> term_of;
-  for (uint32_t d : densities) {
+  for (OpId d : densities) {
+    const Op dop = m.op(d);
     Term t;
     t.source = Source::Loop;
-    t.site = m.ops[d].aux;
+    t.site = dop.aux;
     const KernelSite& s = m.sites[t.site];
     t.opcode = s.opcode;
     t.variant = s.variant;
-    t.n_in = m.ops[d].n_in;
+    t.n_in = dop.n_in;
     t.at = pos;
     t.loop = (int)a.loops.size();
-    term_of[d] = a.terms.size();
+    term_of[d.v] = a.terms.size();
     loop.terms.push_back(a.terms.size());
     a.terms.push_back(std::move(t));
   }
@@ -1794,8 +1952,8 @@ bool analyze_loop(Ctx& c, Analysis& a, uint32_t pos, const char** why) {
     env[r.args[0].v] = {c.ex.data((double)i, m.type(r.args[0]).elem)};
     for (size_t k = 0; k < carried.size(); ++k)
       env[r.args[k + 1].v] = carried[k];
-    for (uint32_t bi : r.ops) {
-      const Op& b = m.ops[bi];
+    for (OpId bi : r.ops) {
+      const Op b = m.op(bi);
       if (b.kind == OpKind::Yield) {
         for (int k = 0; k < b.n_in; ++k) {
           const auto it = env.find(m.in(b, k).v);
@@ -1817,13 +1975,13 @@ bool analyze_loop(Ctx& c, Analysis& a, uint32_t pos, const char** why) {
         }
         continue;
       }
-      if (b.kind == OpKind::CallKernel && term_of.count(bi)) {
+      if (b.kind == OpKind::CallKernel && term_of.count(bi.v)) {
         std::vector<std::vector<Ex>> args;
         for (int k = 0; k < b.n_in; ++k) {
           const auto it = env.find(m.in(b, k).v);
           args.push_back(it != env.end() ? it->second : c.elems(m.in(b, k).v));
         }
-        if (!observations(m.sites[b.aux], args, a.terms[term_of[bi]])) {
+        if (!observations(m.sites[b.aux], args, a.terms[term_of[bi.v]])) {
           *why = "argument shapes are not per observation";
           ok = false;
           break;
@@ -1851,7 +2009,7 @@ bool analyze_loop(Ctx& c, Analysis& a, uint32_t pos, const char** why) {
 Analysis analyze(Ctx& c) {
   Analysis a;
   const Module& m = c.m;
-  const Region& body = m.regions[c.body];
+  const Region& body = m.region(c.body);
   CollapseReport& report = a.report;
 
   // Scalar density terms that may form a family, by their contract.
@@ -1867,8 +2025,8 @@ Analysis analyze(Ctx& c) {
   std::map<FamilyKey, std::vector<uint32_t>> families;  // positions
 
   for (uint32_t pos = 0; pos < body.ops.size(); ++pos) {
-    const uint32_t oi = body.ops[pos];
-    const Op& op = m.ops[oi];
+    const OpId oi = body.ops[pos];
+    const Op op = m.op(oi);
     if (op.kind == OpKind::CallKernel && m.sites[op.aux].udata != nullptr)
       ++report.opaque_ops[m.sites[op.aux].opcode];
     if (op.kind == OpKind::For) {
@@ -1877,14 +2035,14 @@ Analysis analyze(Ctx& c) {
       const bool ok = analyze_loop(c, a, pos, &why);
       if (a.terms.size() == first) {
         // Refused before its terms were read: one entry for the loop.
-        const Region& lb = m.regions[op.first_region];
-        for (uint32_t bi : lb.ops) {
-          const Op& d = m.ops[bi];
+        const Region& lb = m.region(op, 0);
+        for (OpId bi : lb.ops) {
+          const Op d = m.op(bi);
           if (d.kind != OpKind::CallKernel ||
               !is_density(m.sites[d.aux].opcode))
             continue;
           CollapseTerm ct;
-          ct.op = (int)oi;
+          ct.op = (int)oi.v;
           ct.opcode = m.sites[d.aux].opcode;
           ct.ops = 1;
           refuse(ct, why != nullptr ? why : "a loop this pass cannot evaluate");
@@ -1898,7 +2056,7 @@ Analysis analyze(Ctx& c) {
       for (size_t t : loop.terms) {
         Term& term = a.terms[t];
         CollapseTerm ct;
-        ct.op = (int)oi;
+        ct.op = (int)oi.v;
         ct.opcode = term.opcode;
         ct.ops = 1;
         term.report = report.terms.size();
@@ -1937,19 +2095,19 @@ Analysis analyze(Ctx& c) {
     if (op.kind != OpKind::CallKernel || !readable_density(m, op)) continue;
     const KernelSite& s = m.sites[op.aux];
     const uint32_t y = m.out(op).v;
-    const bool sole_target = c.uses[y] == 1 && c.user[y] != kNone &&
-                             m.ops[c.user[y]].kind == OpKind::TargetAdd;
+    const bool sole_target = c.uses[y] == 1 && c.user[y].valid() &&
+                             m.op(c.user[y]).kind == OpKind::TargetAdd;
     bool op_active = false;
     for (int k = 0; k < op.n_in; ++k) op_active |= c.active[m.in(op, k).v] != 0;
     if (!op_active || !sole_target) continue;
     // The TargetAdd, in the same region.
-    if (c.op_pos[c.user[y]] < 0) continue;
-    const uint32_t add_pos = (uint32_t)c.op_pos[c.user[y]];
+    if (c.op_pos[c.user[y].v] < 0) continue;
+    const uint32_t add_pos = (uint32_t)c.op_pos[c.user[y].v];
 
     int glm_kind = -1;
     if (s.opcode == OP_NORMAL_ID_GLM_LPDF || count_glm(s.opcode, &glm_kind)) {
       CollapseTerm ct;
-      ct.op = (int)oi;
+      ct.op = (int)oi.v;
       ct.opcode = s.opcode;
       ct.ops = 1;
       Term term;
@@ -2009,7 +2167,7 @@ Analysis analyze(Ctx& c) {
       continue;
     }
     CollapseTerm ct;
-    ct.op = (int)oi;
+    ct.op = (int)oi.v;
     ct.opcode = s.opcode;
     ct.ops = 1;
     term.report = report.terms.size();
@@ -2037,26 +2195,26 @@ Analysis analyze(Ctx& c) {
     const uint32_t first = members.front(), last = members.back();
     bool clear = true;
     for (uint32_t p = first; clear && p <= last; ++p)
-      clear = !is_effect(m, m.ops[body.ops[p]]);
+      clear = !is_effect(m, m.op(body.ops[p]));
     Term term;
     term.source = Source::Family;
-    term.site = m.ops[body.ops[last]].aux;
+    term.site = m.op(body.ops[last]).aux;
     term.opcode = entry.first.opcode;
     term.variant = entry.first.variant;
     term.n_in = entry.first.n_in;
     term.at = last;
     CollapseTerm ct;
-    ct.op = (int)body.ops[first];
+    ct.op = (int)body.ops[first].v;
     ct.opcode = term.opcode;
     ct.ops = (int64_t)members.size();
     bool shaped = true;
     for (uint32_t p : members) {
-      const Op& op = m.ops[body.ops[p]];
+      const Op op = m.op(body.ops[p]);
       std::vector<std::vector<Ex>> args;
       for (int k = 0; k < op.n_in; ++k) args.push_back(c.elems(m.in(op, k).v));
       shaped &= observations(m.sites[op.aux], args, term);
       term.drop.push_back(p);
-      term.drop.push_back((uint32_t)c.op_pos[c.user[m.out(op).v]]);
+      term.drop.push_back((uint32_t)c.op_pos[c.user[m.out(op).v].v]);
     }
     term.report = report.terms.size();
     Plan plan;
@@ -2161,9 +2319,9 @@ struct Emitter {
   // Whether re-emitting v's producer over chosen elements is something
   // this rewrite does (and not a gather of v).
   bool restructurable(uint32_t v) const {
-    const uint32_t d = c.def_op[v];
-    if (d == kNone) return false;
-    const Op& op = c.m.ops[d];
+    const OpId d = c.def_op[v];
+    if (!d.valid()) return false;
+    const Op op = c.m.op(d);
     switch (op.kind) {
       case OpKind::Unary:
       case OpKind::Binary:
@@ -2184,9 +2342,37 @@ struct Emitter {
         return s.opcode == OP_MATVEC ||
                has_op_trait(s.opcode, op_trait::kWidenable);
       }
-      default:
+      case OpKind::Const:
+      case OpKind::Arg:
+      case OpKind::ScatterAdd:
+      case OpKind::Reduce:
+      case OpKind::For:
+      case OpKind::While:
+      case OpKind::If:
+      case OpKind::Yield:
+      case OpKind::TargetAdd:
+      case OpKind::Reject:
+      case OpKind::FatalError:
+      case OpKind::Print:
+      case OpKind::Rng:
+      case OpKind::TapePushF64:
+      case OpKind::TapePopF64:
+      case OpKind::TapePushBit:
+      case OpKind::TapePopBit:
+      case OpKind::TapePushTrip:
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadF64:
+      case OpKind::TapeReadBit:
+      case OpKind::TapeReadTrip:
+      case OpKind::AdjAccum:
+      case OpKind::AdjZero:
+      case OpKind::AdjRead:
+      case OpKind::CheckIndex:
+      case OpKind::DotRun:
+      case OpKind::Count_:
         return false;
     }
+    return false;
   }
 
   ValueId one(Ex e) {
@@ -2265,16 +2451,16 @@ struct Emitter {
     size_t ops, types, operands, pool, sites, body;
   };
   Mark mark() const {
-    return Mark{m.ops.size(),  m.types.size(), m.operands.size(),
-                m.pool.size(), m.sites.size(), m.regions[c.body].ops.size()};
+    return Mark{m.num_ops(),   m.types.size(), m.operands.size(),
+                m.pool.size(), m.sites.size(), m.region(c.body).ops.size()};
   }
   void rollback(const Mark& k) {
-    m.ops.resize(k.ops);
+    m.truncate_ops(k.ops);
     m.types.resize(k.types);
     m.operands.resize(k.operands);
     m.pool.resize(k.pool);
     m.sites.resize(k.sites);
-    m.regions[c.body].ops.resize(k.body);
+    m.region(c.body).ops.resize(k.body);
     lists.clear();
     ones.clear();
   }
@@ -2489,9 +2675,39 @@ bool removable(const Op& op) {
     case OpKind::Binary:
     case OpKind::Cast:
       return (op.flags & kMayThrow) == 0;
-    default:
+    case OpKind::Extract:
+    case OpKind::Insert:
+    case OpKind::Gather:
+    case OpKind::ScatterAdd:
+    case OpKind::Reduce:
+    case OpKind::CallKernel:
+    case OpKind::For:
+    case OpKind::While:
+    case OpKind::If:
+    case OpKind::Yield:
+    case OpKind::TargetAdd:
+    case OpKind::Reject:
+    case OpKind::FatalError:
+    case OpKind::Print:
+    case OpKind::Rng:
+    case OpKind::TapePushF64:
+    case OpKind::TapePopF64:
+    case OpKind::TapePushBit:
+    case OpKind::TapePopBit:
+    case OpKind::TapePushTrip:
+    case OpKind::TapePopTrip:
+    case OpKind::TapeReadF64:
+    case OpKind::TapeReadBit:
+    case OpKind::TapeReadTrip:
+    case OpKind::AdjAccum:
+    case OpKind::AdjZero:
+    case OpKind::AdjRead:
+    case OpKind::CheckIndex:
+    case OpKind::DotRun:
+    case OpKind::Count_:
       return false;
   }
+  return false;
 }
 
 }  // namespace
@@ -2517,9 +2733,9 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
       opt.data != nullptr ? opt.data_len : (int64_t)m.data_pool.size();
   Ctx c(m, fn_idx, data, data_len);
   Analysis a = analyze(c);
-  const uint32_t body_idx = m.functions[fn_idx].body;
-  const size_t n_old = m.regions[body_idx].ops.size();
-  std::vector<std::vector<uint32_t>> before(n_old + 1);
+  const RegionId body_idx = m.functions[fn_idx].body;
+  const size_t n_old = m.region(body_idx).ops.size();
+  std::vector<std::vector<OpId>> before(n_old + 1);
   std::vector<uint8_t> drop(n_old, 0);
   std::vector<uint8_t> removed(m.types.size(), 0);
 
@@ -2527,20 +2743,20 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
     size_t ops, types, operands, pool, sites, body;
   };
   const auto mark = [&] {
-    return Mark{m.ops.size(),  m.types.size(), m.operands.size(),
-                m.pool.size(), m.sites.size(), m.regions[body_idx].ops.size()};
+    return Mark{m.num_ops(),   m.types.size(), m.operands.size(),
+                m.pool.size(), m.sites.size(), m.region(body_idx).ops.size()};
   };
   const auto rollback = [&](const Mark& k) {
-    m.ops.resize(k.ops);
+    m.truncate_ops(k.ops);
     m.types.resize(k.types);
     m.operands.resize(k.operands);
     m.pool.resize(k.pool);
     m.sites.resize(k.sites);
-    m.regions[body_idx].ops.resize(k.body);
+    m.region(body_idx).ops.resize(k.body);
   };
   // Moves what an emitter appended to the body to before position `at`.
   const auto splice = [&](const Mark& k, uint32_t at) {
-    std::vector<uint32_t>& ops = m.regions[body_idx].ops;
+    std::vector<OpId>& ops = m.region(body_idx).ops;
     before[at].insert(before[at].end(), ops.begin() + (long)k.body, ops.end());
     ops.resize(k.body);
   };
@@ -2593,7 +2809,7 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
     splice(k, term.at);
     for (uint32_t p : term.drop) {
       drop[p] = 1;
-      const Op& op = m.ops[m.regions[body_idx].ops[p]];
+      const Op op = m.op(m.region(body_idx).ops[p]);
       for (int j = 0; j < op.n_out; ++j) removed[m.out(op, j).v] = 1;
     }
     count(plan);
@@ -2631,7 +2847,7 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
   // dispatches): each further value that holds the term is an op only this
   // pass can save, each repeat a fifth of one; a merge costs a multiply.
   {
-    const Region& body = m.regions[body_idx];
+    const Region& body = m.region(body_idx);
     struct Seen {
       uint32_t first_pos = 0;
       int count = 0;
@@ -2642,7 +2858,7 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
     std::unordered_map<Ex, Seen> seen;
     for (uint32_t pos = 0; pos < n_old; ++pos) {
       if (drop[pos]) continue;
-      const Op& op = m.ops[body.ops[pos]];
+      const Op op = m.op(body.ops[pos]);
       if (op.kind != OpKind::TargetAdd || op.n_in != 1) continue;
       const uint32_t x = m.in(op, 0).v;
       if (x >= c.def_pos.size() || c.len(x) != 1 || !c.top_level(x) ||
@@ -2671,7 +2887,7 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
         const Seen& s = seen[e];
         if (s.count < 2) continue;
         const uint32_t first = s.positions[0];
-        const Op& add = m.ops[body.ops[first]];
+        const Op add = m.op(body.ops[first]);
         const ValueId x = m.in(add, 0);
         const Mark k = mark();
         Builder b(m);
@@ -2689,8 +2905,8 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
                            st.scalar_terms_merged >
                        0;
   if (changed) {
-    std::vector<uint32_t>& ops = m.regions[body_idx].ops;
-    std::vector<uint32_t> rebuilt;
+    std::vector<OpId>& ops = m.region(body_idx).ops;
+    std::vector<OpId> rebuilt;
     rebuilt.reserve(ops.size() + 16);
     for (size_t p = 0; p < n_old; ++p) {
       rebuilt.insert(rebuilt.end(), before[p].begin(), before[p].end());
@@ -2702,21 +2918,20 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
     // Remove what nothing reads any more: pure ops, and gathers, extracts
     // and the kernels this pass models where they cannot throw.
     std::vector<int32_t> uses(m.types.size(), 0);
-    std::vector<uint32_t> stack{body_idx};
+    std::vector<RegionId> stack{body_idx};
     while (!stack.empty()) {
-      const uint32_t r = stack.back();
+      const RegionId r = stack.back();
       stack.pop_back();
-      for (uint32_t oi : m.regions[r].ops) {
-        const Op& op = m.ops[oi];
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
         for (int k = 0; k < op.n_in; ++k) ++uses[m.in(op, k).v];
-        for (int k = 0; k < op.n_regions; ++k)
-          stack.push_back(op.first_region + (uint32_t)k);
+        for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
       }
     }
     for (ValueId r : m.functions[fn_idx].results) ++uses[r.v];
     std::unordered_map<uint32_t, const double*> const_of;
-    for (uint32_t oi : ops) {
-      const Op& op = m.ops[oi];
+    for (OpId oi : ops) {
+      const Op op = m.op(oi);
       if (op.kind == OpKind::Const && op.n_out == 1 &&
           (int64_t)op.aux + m.type(m.out(op)).size() <= (int64_t)m.pool.size())
         const_of[m.out(op).v] = m.pool.data() + op.aux;
@@ -2744,13 +2959,52 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
           return has_op_trait(s.opcode, op_trait::kWidenable) &&
                  !is_density(s.opcode);
         }
-        default:
+        case OpKind::Const:
+        case OpKind::Arg:
+        case OpKind::Unary:
+        case OpKind::Binary:
+        case OpKind::Ternary:
+        case OpKind::Cmp:
+        case OpKind::Select:
+        case OpKind::Cast:
+        case OpKind::Insert:
+        case OpKind::ScatterAdd:
+        case OpKind::Broadcast:
+        case OpKind::Reshape:
+        case OpKind::Concat:
+        case OpKind::Reduce:
+        case OpKind::For:
+        case OpKind::While:
+        case OpKind::If:
+        case OpKind::Yield:
+        case OpKind::TargetAdd:
+        case OpKind::Reject:
+        case OpKind::FatalError:
+        case OpKind::Print:
+        case OpKind::Rng:
+        case OpKind::TapePushF64:
+        case OpKind::TapePopF64:
+        case OpKind::TapePushBit:
+        case OpKind::TapePopBit:
+        case OpKind::TapePushTrip:
+        case OpKind::TapePopTrip:
+        case OpKind::TapeReadF64:
+        case OpKind::TapeReadBit:
+        case OpKind::TapeReadTrip:
+        case OpKind::AdjAccum:
+        case OpKind::AdjZero:
+        case OpKind::AdjRead:
+        case OpKind::Copy:
+        case OpKind::CheckIndex:
+        case OpKind::DotRun:
+        case OpKind::Count_:
           return false;
       }
+      return false;
     };
     std::vector<uint8_t> dead(ops.size(), 0);
     for (size_t p = ops.size(); p-- > 0;) {
-      const Op& op = m.ops[ops[p]];
+      const Op op = m.op(ops[p]);
       if (op.n_out == 0 || !sweepable(op)) continue;
       bool unused = true;
       for (int k = 0; k < op.n_out; ++k) unused &= uses[m.out(op, k).v] == 0;
@@ -2759,7 +3013,7 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
       ++st.ops_removed;
       for (int k = 0; k < op.n_in; ++k) --uses[m.in(op, k).v];
     }
-    std::vector<uint32_t> kept;
+    std::vector<OpId> kept;
     kept.reserve(ops.size());
     for (size_t p = 0; p < ops.size(); ++p)
       if (!dead[p]) kept.push_back(ops[p]);

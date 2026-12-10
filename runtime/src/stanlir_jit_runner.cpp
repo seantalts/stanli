@@ -70,8 +70,10 @@ void register_summary() {
 
 #ifdef STANLI_HAS_JIT
 bool has_loop(const Module& m) {
-  for (const Op& op : m.ops)
+  for (uint32_t k = 0; k < (uint32_t)m.num_ops(); ++k) {
+    const Op op = m.op(OpId{k});
     if (op.kind == OpKind::For || op.kind == OpKind::While) return true;
+  }
   return false;
 }
 #endif
@@ -127,20 +129,20 @@ uint64_t sat_mul(uint64_t a, uint64_t b) {
 
 struct WorkWalker {
   const Module& m;
-  std::vector<uint32_t> def;  // value -> the op that defines it, or kNone
+  std::vector<OpId> def;  // value -> the op that defines it, or invalid
   bool dynamic = false;
   // The trips of the loops around the op being counted, and the kernel
   // elements so far (WorkEstimate::kernel_elements).
   double trips = 1.0;
   double elements = 0.0;
 
-  explicit WorkWalker(const Module& mod)
-      : m(mod), def(mod.types.size(), kNone) {
-    for (uint32_t k = 0; k < (uint32_t)m.ops.size(); ++k) {
-      const Op& op = m.ops[k];
+  explicit WorkWalker(const Module& mod) : m(mod), def(mod.types.size()) {
+    for (uint32_t k = 0; k < (uint32_t)m.num_ops(); ++k) {
+      const OpId id{k};
+      const Op op = m.op(id);
       for (uint16_t j = 0; j < op.n_out; ++j) {
         const ValueId v = m.out(op, j);
-        if (v.v < def.size()) def[v.v] = k;
+        if (v.v < def.size()) def[v.v] = id;
       }
     }
   }
@@ -148,8 +150,8 @@ struct WorkWalker {
   // (STANLI_JIT_SITE_LOOP_BOUNDS returns its operands unchanged).
   bool constant(ValueId v, double* x) const {
     for (int hops = 0; hops < 4; ++hops) {
-      if (v.v >= def.size() || def[v.v] == kNone) return false;
-      const Op& d = m.ops[def[v.v]];
+      if (v.v >= def.size() || !def[v.v].valid()) return false;
+      const Op d = m.op(def[v.v]);
       if (d.kind == OpKind::Const) {
         if (d.aux >= m.pool.size()) return false;
         *x = m.pool[d.aux];
@@ -163,9 +165,9 @@ struct WorkWalker {
     }
     return false;
   }
-  uint64_t region(uint32_t r) {
+  uint64_t region(RegionId r) {
     uint64_t w = 0;
-    for (uint32_t k : m.regions[r].ops) w = sat_add(w, op(m.ops[k]));
+    for (OpId k : m.region(r).ops) w = sat_add(w, op(m.op(k)));
     return w;
   }
   uint64_t op(const Op& op) {
@@ -183,7 +185,7 @@ struct WorkWalker {
           known ? std::min(std::max(trip, 0.0), (double)kWorkCap) : 1.0;
       const double outer = trips;
       trips *= t;
-      const uint64_t body = region(op.first_region);
+      const uint64_t body = region(op.region_id(0));
       trips = outer;
       if (known) return sat_add(1, sat_mul((uint64_t)t, body));
       dynamic = true;
@@ -199,7 +201,7 @@ struct WorkWalker {
     if (op.kind == OpKind::While) dynamic = true;
     uint64_t w = 1;
     for (uint16_t k = 0; k < op.n_regions; ++k)
-      w = sat_add(w, region(op.first_region + k));
+      w = sat_add(w, region(op.region_id(k)));
     return w;
   }
 };
@@ -211,8 +213,8 @@ WorkEstimate estimate_work(const Module& m, const uint32_t* fns, size_t n_fns) {
   WorkWalker walk(m);
   for (size_t k = 0; k < n_fns; ++k) {
     if (fns[k] == kNone || fns[k] >= m.functions.size()) continue;
-    const uint32_t body = m.functions[fns[k]].body;
-    if (body == kNone || body >= m.regions.size()) continue;
+    const RegionId body = m.functions[fns[k]].body;
+    if (!body.valid() || body.v >= m.regions.size()) continue;
     e.ops = std::max(e.ops, walk.region(body));
     e.kernel_elements = std::max(e.kernel_elements, walk.elements);
     walk.elements = 0.0;
@@ -324,11 +326,13 @@ void JitRunner::bind_sites(const Module& m, IrFrame& frame) noexcept {
   };
   for (size_t k = 0; k < m.sites.size(); ++k) bind(k, m.sites[k]);
   size_t at = m.sites.size();
-  for (const Op& op : m.ops)
+  for (uint32_t k = 0; k < (uint32_t)m.num_ops(); ++k) {
+    const Op op = m.op(OpId{k});
     if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng) {
       if (op.aux < m.sites.size()) bind(at, m.sites[op.aux]);
       ++at;
     }
+  }
 }
 
 std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
@@ -338,7 +342,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   std::shared_ptr<JitRunner> r(new JitRunner());
   Impl& I = *r->impl_;
   I.label = label;
-  I.ops = m.ops.size();
+  I.ops = m.num_ops();
   I.stats = policy.stats;
   I.count = policy.count_runs || policy.stats;
   const uint32_t want[STANLI_SLR1_ENTRY_COUNT] = {
@@ -393,7 +397,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   }
   // SLR1 spends 28 bytes on each op and 4 on each operand, so a module
   // that cannot fit is refused before it is serialized.
-  if (28 * (uint64_t)m.ops.size() + 4 * (uint64_t)m.operands.size() >
+  if (28 * (uint64_t)m.num_ops() + 4 * (uint64_t)m.operands.size() >
       policy.max_ir_bytes) {
     finish("too_large");
     return r;

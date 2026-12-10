@@ -130,14 +130,14 @@ void expect_true(const std::string& what, bool ok) {
   }
 }
 
-int count_in(const Module& m, uint32_t region,
+int count_in(const Module& m, RegionId region,
              const std::function<bool(const ir::Op&)>& pred) {
   int n = 0;
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     if (pred(op)) ++n;
     for (int r = 0; r < op.n_regions; ++r)
-      n += count_in(m, op.first_region + (uint32_t)r, pred);
+      n += count_in(m, op.region_id(r), pred);
   }
   return n;
 }
@@ -1052,14 +1052,14 @@ void test_analyze_only() {
   b.target_add(density(b, OP_POISSON_LOG_LPMF,
                        {gather(b, theta, groups_of(800, 8))}, 0x1, false,
                        std::vector<int32_t>(800, 2)));
-  const size_t ops = m.regions[m.functions[fn].body].ops.size();
+  const size_t ops = m.region(m.functions[fn].body).ops.size();
   const CollapseReport rep = analyze_collapse(m, fn);
   expect_true("analyze: one term by groups",
               rep.terms.size() == 1 && rep.terms[0].evaluator != nullptr &&
                   std::string(rep.terms[0].evaluator) == "groups" &&
                   rep.terms[0].n == 800 && rep.terms[0].groups == 8);
   expect_true("analyze: nothing changed",
-              m.regions[m.functions[fn].body].ops.size() == ops);
+              m.region(m.functions[fn].body).ops.size() == ops);
 }
 
 }  // namespace

@@ -105,9 +105,9 @@ int main() {
   // The solver calls and rejections of the log density's StanLIR program.
   int n_solver = 0, n_active = 0, n_inactive = 0, n_reject = 0;
   const AlgebraSpec* active_spec = nullptr;
-  for (const ir::Op* op : testutil::direct_ops(cm.program))
+  for (const ir::Op& op : testutil::direct_ops(cm.program))
     n_reject +=
-        op->kind == ir::OpKind::Reject || op->kind == ir::OpKind::FatalError;
+        op.kind == ir::OpKind::Reject || op.kind == ir::OpKind::FatalError;
   for (const ir::KernelSite* site : testutil::direct_sites(cm.program)) {
     if (site->opcode != OP_ALGEBRA_SOLVER) continue;
     ++n_solver;
