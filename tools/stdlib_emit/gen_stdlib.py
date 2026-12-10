@@ -689,7 +689,11 @@ def emit_variant(fam, el, vid, hoist, L):
             continue
         if k != "AdjAccum":
             die(f"{el['name']}: unsupported pullback op {k}")
-        if sub == 7:                          # Lp: the seed
+        if sub == 0:                          # Whole (dst, delta)
+            dst, delta = ins
+            grad.append(f"{cell(dst)} += {T(delta)};")
+            note(op, [dst])
+        elif sub == 7:                        # Lp: the seed
             grad.append(f"{cell(ins[0])} += 1.0;")
             note(op, [ins[0]])
         elif sub == 2:                        # Index into the parameters
