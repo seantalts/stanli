@@ -5577,16 +5577,17 @@ void test_post_ad_cse_and_licm() {
           ValueId x = b.param(Type::scalar());
           ValueId y = b.param(Type::scalar());
           ValueId d = b.data(Type::vec(4), 0);
-          b.for_loop(i32(b, 0), i32(b, 3), {},
-                     [&](ValueId i, const std::vector<ValueId>&) {
-                       ValueId di = b.extract(d, {i});
-                       ValueId v1 = mul(b, x, di);
-                       ValueId v2 = add(b, v1, di);
-                       ValueId q1 = b.binary(BinaryOp::Div, v1, y);
-                       ValueId q2 = b.binary(BinaryOp::Div, v2, y);
-                       b.target_add(add(b, q1, q2));
-                       return std::vector<ValueId>{};
-                     });
+          auto acc = b.for_loop(
+              i32(b, 0), i32(b, 3), {b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                ValueId di = b.extract(d, {i});
+                ValueId v1 = mul(b, x, di);
+                ValueId v2 = add(b, v1, di);
+                ValueId q1 = b.binary(BinaryOp::Div, v1, y);
+                ValueId q2 = b.binary(BinaryOp::Div, v2, y);
+                return std::vector<ValueId>{add(b, c[0], add(b, q1, q2))};
+              });
+          b.target_add(acc[0]);
         },
         {1.0, 2.0, -0.5, 0.75});
     Module ms = p.m;

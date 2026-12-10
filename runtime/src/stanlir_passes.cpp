@@ -1882,7 +1882,15 @@ class Licm {
         I_(analyze(m, fn_idx, !post_ad_)),
         mode_(opt.fp_mode),
         fn_(fn_idx) {
-    if (post_ad_) aliased_ = aliased_storage_values(m_);
+    if (post_ad_) {
+      aliased_ = aliased_storage_values(m_);
+      cell_ref_.assign(m_.types.size(), 0);
+      for (OpId oi : I_.ops) {
+        const Op op = m_.op(oi);
+        for (int k = 0; k < op.n_in; ++k)
+          if (is_cell_operand(op, k)) cell_ref_[m_.in(op, k).v] = 1;
+      }
+    }
   }
 
   int run() {
@@ -1900,7 +1908,7 @@ class Licm {
       for (int k = 0; k < op.n_regions; ++k)
         region(op.region_id(k), in_loop || is_loop(op.kind));
       const bool target_loop =
-          post_ad_ ? (op.kind == OpKind::For && (op.law & kForReverse))
+          post_ad_ ? (op.kind == OpKind::For)
                    : (is_loop(op.kind) &&
                       !(op.kind == OpKind::For && (op.law & kForReverse)));
       if (target_loop) {
@@ -2069,7 +2077,8 @@ class Licm {
     if (throws && barrier) return false;
     if (post_ad_) {
       for (int j = 0; j < op.n_out; ++j)
-        if (aliased_[m_.out(op, j).v]) return false;
+        if (aliased_[m_.out(op, j).v] || cell_ref_[m_.out(op, j).v])
+          return false;
       for (int k = 0; k < op.n_in; ++k)
         if (aliased_[m_.in(op, k).v]) return false;
     }
@@ -2096,6 +2105,7 @@ class Licm {
   FpMode mode_;
   uint32_t fn_;
   vector<uint8_t> aliased_;
+  vector<uint8_t> cell_ref_;
   int hoisted_ = 0;
 };
 

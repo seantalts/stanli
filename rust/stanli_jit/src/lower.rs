@@ -946,6 +946,7 @@ fn build(
             folds: Vec::new(),
             promo,
             body_local,
+            deferred_adj: None,
             vars: Default::default(),
             shadows: Default::default(),
             marks: Default::default(),
@@ -1582,6 +1583,25 @@ fn body_local_slots(
     out
 }
 
+/// Whether op `o` or any nested region touches any adjoint cell (`Sp::Adj`).
+fn touches_adj(m: &Module, o: &Op, depth: u32) -> bool {
+    if depth >= MAX_DEPTH {
+        return true;
+    }
+    match o.kind {
+        op::ADJ_ZERO | op::ADJ_READ | op::ADJ_ACCUM => true,
+        op::CALL_KERNEL => o.sub != CALL_FORWARD && o.sub != CALL_FORWARD_SAVE_SCRATCH,
+        _ => (0..o.n_regions as usize).any(|k| {
+            let ri = m.region_of(o, k) as usize;
+            ri < m.regions.len()
+                && m.regions[ri]
+                    .ops
+                    .iter()
+                    .any(|&qi| touches_adj(m, &m.ops[qi as usize], depth + 1))
+        }),
+    }
+}
+
 /// Chooses the promoted slots of function `f` (see `Promo`). With
 /// `light`, the whole body is light (`light_body`) and is lowered whole, so
 /// its scalars are promoted as a light loop's are.
@@ -2029,6 +2049,10 @@ struct Lower<'a, 'b> {
     /// `ROLE_FWDBWD` functions): initialized to 0.0 in registers and never
     /// loaded from or stored to `IrFrame::vals` / `IrFrame::adj`.
     body_local: HashSet<(Sp, i64)>,
+    /// Deferred `Sp::Adj` promoted slots for a light `ROLE_FWDBWD` body,
+    /// initialized at `(first_adj_op_index, keys)` in `f.body` so their live
+    /// ranges do not span preceding forward-only loops.
+    deferred_adj: Option<(usize, Vec<(Sp, i64)>)>,
     /// Variables of promoted slots.
     vars: HashMap<(Sp, i64), Variable>,
     /// Native i64 shadows of integer-valued `vals` slots. `marks[slot]`
@@ -3584,7 +3608,16 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         let ops = &self.m.regions[ri].ops;
         let (mut k, mut next) = (0, 0);
+        let is_body = r == self.f.body;
         while k < ops.len() {
+            if is_body {
+                if let Some((at, _)) = self.deferred_adj {
+                    if k == at {
+                        let (_, keys) = self.deferred_adj.take().unwrap();
+                        self.load_promoted(keys);
+                    }
+                }
+            }
             if let Some(c) = chunks.and_then(|cs| cs.get(next)) {
                 if c.start == k {
                     self.call_chunk(c.offset);
@@ -5873,7 +5906,26 @@ impl<'a, 'b> Lower<'a, 'b> {
             let q = m.ops[qi as usize];
             self.touched(&q, &mut keys, &mut seen, &mut on_stack, 1);
         }
-        self.load_promoted(keys);
+        if self.f.role == crate::slr1::ROLE_FWDBWD {
+            let (adj_keys, val_keys): (Vec<_>, Vec<_>) =
+                keys.into_iter().partition(|k| k.0 == Sp::Adj);
+            self.load_promoted(val_keys);
+            if !adj_keys.is_empty() {
+                let first_adj = m.regions[body]
+                    .ops
+                    .iter()
+                    .position(|&qi| touches_adj(m, &m.ops[qi as usize], 0));
+                if let Some(at) = first_adj {
+                    if at == 0 {
+                        self.load_promoted(adj_keys);
+                    } else {
+                        self.deferred_adj = Some((at, adj_keys));
+                    }
+                }
+            }
+        } else {
+            self.load_promoted(keys);
+        }
         self.light_depth += 1;
         self.light_base = self.scopes.len();
     }

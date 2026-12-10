@@ -217,8 +217,8 @@ struct Verifier {
                      int loop_depth, std::vector<uint8_t>& visited_reg,
                      std::vector<uint8_t>& defined,
                      std::vector<uint8_t>& in_scope,
-                     std::vector<uint8_t>& defined_non_repeated,
-                     std::vector<ValueId>* commit_non_repeated,
+                     std::vector<uint8_t>& branch_in_scope,
+                     std::vector<ValueId>* commit_branch_defs,
                      const std::vector<uint8_t>* bwd_defs) {
     if (!r.valid() || r.v >= m.regions.size())
       return fail("RegionId " + std::to_string(r.v) + " out of range", fn_id,
@@ -233,17 +233,20 @@ struct Verifier {
     const bool is_fwdbwd = (f.role == FunctionRole::FwdBwd);
     const Region& reg = m.regions[r.v];
     std::vector<ValueId> scope_vals;
+    std::vector<ValueId> local_branch_vals;
     scope_vals.reserve(reg.args.size() + reg.ops.size());
 
     auto pop_scope = [&]() {
       for (ValueId v : scope_vals) in_scope[v.v] = 0;
+      for (ValueId v : local_branch_vals) branch_in_scope[v.v] = 0;
     };
-    auto record_non_repeated = [&](ValueId v) {
-      if (loop_depth != 0) return;
-      if (commit_non_repeated)
-        commit_non_repeated->push_back(v);
-      else
-        defined_non_repeated[v.v] = 1;
+    auto record_branch_def = [&](ValueId v) {
+      if (commit_branch_defs) {
+        commit_branch_defs->push_back(v);
+      } else if (!branch_in_scope[v.v]) {
+        branch_in_scope[v.v] = 1;
+        local_branch_vals.push_back(v);
+      }
     };
 
     for (ValueId a : reg.args) {
@@ -259,7 +262,6 @@ struct Verifier {
       }
       defined[a.v] = 1;
       in_scope[a.v] = 1;
-      record_non_repeated(a);
       scope_vals.push_back(a);
     }
 
@@ -378,9 +380,9 @@ struct Verifier {
           }
         } else if (is_fwdbwd) {
           // Live value operands in FwdBwd must be lexically in scope, or
-          // defined earlier in a non-repeated region (e.g. a forward If branch
-          // read by the matching reverse If branch without tape saves).
-          if (!in_scope[v.v] && !defined_non_repeated[v.v]) {
+          // defined earlier in a sibling forward If branch within the same
+          // enclosing scope (read by the matching reverse If branch).
+          if (!in_scope[v.v] && !branch_in_scope[v.v]) {
             pop_scope();
             return fail("SSA dominance violation in FwdBwd: ValueId " +
                             std::to_string(v.v) +
@@ -652,7 +654,7 @@ struct Verifier {
           }
           const RegionId r0 = op.region_id(0);
           if (!verify_region(fn_id, f, r0, false, loop_depth + 1, visited_reg,
-                             defined, in_scope, defined_non_repeated, nullptr,
+                             defined, in_scope, branch_in_scope, nullptr,
                              bwd_defs)) {
             pop_scope();
             return false;
@@ -753,11 +755,11 @@ struct Verifier {
           const RegionId rb_id = op.region_id(0);
           const RegionId ra_id = op.region_id(1);
           if (!verify_region(fn_id, f, rb_id, false, loop_depth + 1,
-                             visited_reg, defined, in_scope,
-                             defined_non_repeated, nullptr, bwd_defs) ||
+                             visited_reg, defined, in_scope, branch_in_scope,
+                             nullptr, bwd_defs) ||
               !verify_region(fn_id, f, ra_id, false, loop_depth + 1,
-                             visited_reg, defined, in_scope,
-                             defined_non_repeated, nullptr, bwd_defs)) {
+                             visited_reg, defined, in_scope, branch_in_scope,
+                             nullptr, bwd_defs)) {
             pop_scope();
             return false;
           }
@@ -837,8 +839,7 @@ struct Verifier {
           for (int br = 0; br < 2; ++br) {
             const RegionId br_id = op.region_id(br);
             if (!verify_region(fn_id, f, br_id, false, loop_depth, visited_reg,
-                               defined, in_scope, defined_non_repeated,
-                               loop_depth == 0 ? &branch_defs : nullptr,
+                               defined, in_scope, branch_in_scope, &branch_defs,
                                bwd_defs)) {
               pop_scope();
               return false;
@@ -872,7 +873,7 @@ struct Verifier {
               }
             }
           }
-          for (ValueId bv : branch_defs) record_non_repeated(bv);
+          for (ValueId bv : branch_defs) record_branch_def(bv);
           break;
         }
         case OpKind::TapePopF64:
@@ -1000,7 +1001,7 @@ struct Verifier {
         }
         defined[y.v] = 1;
         in_scope[y.v] = 1;
-        record_non_repeated(y);
+        if (commit_branch_defs) record_branch_def(y);
         scope_vals.push_back(y);
       }
     }
@@ -1083,7 +1084,7 @@ struct Verifier {
 
     std::vector<uint8_t> defined(m.types.size(), 0);
     std::vector<uint8_t> in_scope(m.types.size(), 0);
-    std::vector<uint8_t> defined_non_repeated(m.types.size(), 0);
+    std::vector<uint8_t> branch_in_scope(m.types.size(), 0);
     for (ValueId p : f.params) {
       if (!check_type(p, fn_id, f.body, {})) return false;
       if (defined[p.v])
@@ -1092,7 +1093,6 @@ struct Verifier {
             fn_id, f.body);
       defined[p.v] = 1;
       in_scope[p.v] = 1;
-      defined_non_repeated[p.v] = 1;
     }
 
     std::vector<uint8_t> bwd_defs;
@@ -1106,7 +1106,7 @@ struct Verifier {
 
     std::vector<uint8_t> visited_reg(m.regions.size(), 0);
     return verify_region(fn_id, f, f.body, true, 0, visited_reg, defined,
-                         in_scope, defined_non_repeated, nullptr,
+                         in_scope, branch_in_scope, nullptr,
                          f.role == FunctionRole::Bwd ? &bwd_defs : nullptr);
   }
 

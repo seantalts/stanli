@@ -2493,6 +2493,7 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
   };
   std::vector<uint32_t>& regions = b.regions;
   regions.assign(1, op.first_region);
+  bool has_adj = false;
   while (!regions.empty()) {
     const Region& r = m_.regions[regions.back()];
     regions.pop_back();
@@ -2506,6 +2507,11 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
       const Op x = m_.op(oi);
       if (x.kind == OpKind::For || x.kind == OpKind::While)
         throw std::logic_error("StanLIR: a block loop holds a loop");
+      if (x.kind == OpKind::AdjZero || x.kind == OpKind::AdjRead ||
+          x.kind == OpKind::AdjAccum ||
+          (x.kind == OpKind::CallKernel &&
+           x.sub >= (uint16_t)KernelCall::BackwardPop))
+        has_adj = true;
       for (int k = 0; k < x.n_regions; ++k)
         regions.push_back(x.first_region + (uint32_t)k);
       for (int k = 0; k < x.n_out; ++k) {
@@ -2523,10 +2529,13 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
       }
     }
   }
-  // In the reverse sweep, the cells of the forward body's values.
-  if (b.reverse && op.aux > 0) {
+  // In the reverse sweep, the cells of the forward body's values; in a fused
+  // forward+reverse block loop, the cells of this body's own values.
+  const uint32_t cell_reg = b.reverse ? (op.aux > 0 ? op.aux - 1 : kNone)
+                                      : (has_adj ? op.first_region : kNone);
+  if (cell_reg != kNone) {
     std::vector<uint32_t>& fwd = b.regions;
-    fwd.assign(1, op.aux - 1);
+    fwd.assign(1, cell_reg);
     while (!fwd.empty()) {
       const Region& r = m_.regions[fwd.back()];
       fwd.pop_back();
@@ -2551,7 +2560,7 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
   // block, unless the sweep also reads it.
   std::vector<ValueId>& shadowed = b.shadowed;
   shadowed.clear();
-  if (b.reverse) {
+  if (b.reverse || has_adj) {
     std::vector<uint32_t>& read = b.read;
     std::vector<ValueId>& added = b.added;
     read.clear();

@@ -995,6 +995,67 @@ void test_joint_fwdbwd_verify() {
                    "FwdBwd missing kCompensated rejected",
                    "kRequiresCompensatedAdjoint violation");
   }
+
+  // 4. Fused For loop containing an If branch passes PostAD & Core verification
+  //    (matching reverse If reads forward-branch values inside the same loop),
+  //    while leaking a forward-branch value out of the For loop is rejected.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {},
+        [&](ValueId i, const std::vector<ValueId>&) {
+          ValueId c =
+              b.cmp(CmpOp::Gt, b.cast(CastOp::ToF64, i), b.constant(1.0));
+          auto r = b.if_else(
+              c, [&] { return std::vector<ValueId>{b.unary(UnaryOp::Exp, x)}; },
+              [&] {
+                return std::vector<ValueId>{b.unary(UnaryOp::Square, x)};
+              });
+          b.target_add(r[0]);
+          return std::vector<ValueId>{};
+        });
+    AdOptions jopt;
+    jopt.joint = true;
+    const AdResult ad = build_reverse_ad(m, fn, jopt);
+    expect_valid(m, IrStage::PostAD, "fused For with If PostAD valid");
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "fused For with If Core valid");
+
+    // Leaking a value defined inside an If branch inside the fused For out to
+    // the top-level body must still be rejected by branch_in_scope scoping.
+    Module bad = m;
+    const Function& fb = bad.functions[ad.fwdbwd_fn];
+    ValueId inner_br_val;
+    for (OpId oi : bad.region(fb.body).ops) {
+      const Op op = bad.op(oi);
+      if (op.kind == OpKind::For) {
+        for (OpId sub : bad.region(op, 0).ops) {
+          const Op sop = bad.op(sub);
+          if (sop.kind == OpKind::If) {
+            for (OpId bi : bad.region(sop, 0).ops) {
+              if (bad.op(bi).n_out > 0) {
+                inner_br_val = bad.out(bad.op(bi), 0);
+                break;
+              }
+            }
+            if (inner_br_val.valid()) break;
+          }
+        }
+      }
+      if (inner_br_val.valid()) break;
+    }
+    expect(inner_br_val.valid(),
+           "found inner If branch value inside fused For");
+    Builder bb(bad);
+    bb.set_region(fb.body);
+    bb.unary(UnaryOp::Neg, inner_br_val);
+    expect_invalid(bad, IrStage::Core,
+                   "FwdBwd leaked If-in-For branch value rejected",
+                   "SSA dominance violation in FwdBwd");
+  }
 }
 
 }  // namespace

@@ -1792,6 +1792,9 @@ int64_t static_trips(const Module& m, const std::vector<OpId>& def_op,
   return std::max<int64_t>(0, (int64_t)hi - (int64_t)lo + 1);
 }
 
+bool is_density_pullback(const Module& m, const Op& op);
+bool summed_density_pullback(const Module& m, const Op& op);
+
 class ReverseAd {
  public:
   ReverseAd(Module& m, uint32_t fn_idx, AdOptions opt)
@@ -1829,6 +1832,7 @@ class ReverseAd {
   bool remat_op(OpId oi) const;
   bool plan_remat();
   bool has_reverse(OpId oi) const;
+  void plan_fused_loops();
   void plan_saves();
   bool plan_rev(OpId oi);
   // Adjoints as values: a scalar that one straight-line region defines and
@@ -1868,14 +1872,15 @@ class ReverseAd {
   bool reads(const Op& op, uint8_t mask) const;
 
   // --- Fwd
-  void clone_into(RegionId src, RegionId dst);
+  void clone_into(RegionId src, RegionId dst, bool emit_yield = true);
+  void emit_fused_for(OpId oi, RegionId dst);
 
   // --- Bwd
   struct Transfer {
     ValueId src, dst;
   };
   void gen_region(RegionId r, const std::vector<Transfer>& transfers,
-                  ValueMap map);
+                  ValueMap map, bool skip_owned_zero = false);
   void gen_op(OpId oi, ValueMap& map);
   void gen_for(OpId oi, ValueMap& map);
   void gen_while(OpId oi, ValueMap& map);
@@ -1971,6 +1976,9 @@ class ReverseAd {
   std::vector<OpId> overwriter_;  // value -> in-place Insert
   std::vector<uint8_t> in_place_, save_old_, scratch_push_, push_flag_;
   std::vector<uint8_t> pb_, rev_, needed_;
+  // Independent For loops fused into a single Fwd+Bwd loop
+  // (FunctionRole::FwdBwd).
+  std::vector<uint8_t> fused_for_, fused_body_, tape_repeated_, fused_outer_;
   // Rematerialization: values the Bwd recomputes instead of saving, and Ifs
   // whose condition it recomputes instead of pushing a bit.
   std::vector<uint8_t> remat_, if_remat_;
@@ -2257,7 +2265,8 @@ void ReverseAd::plan_versions() {
   std::vector<uint8_t> cell_ok(m_.types.size(), 0);
   for (size_t v = 0; v < uf_.size(); ++v) {
     const ValueId x{(uint32_t)v};
-    cell_ok[v] = active(m_, x) && class_size[cell_class(x)] == 1 && !va_[v];
+    cell_ok[v] = active(m_, x) && class_size[cell_class(x)] == 1 && !va_[v] &&
+                 !fused_outer_[v];
   }
   VersionCoalescer c(m_, fn_idx_, info_, excluded);
   if (c.empty()) return;
@@ -2809,8 +2818,7 @@ bool ReverseAd::remat_op(OpId oi) const {
     case OpKind::Gather: {
       const ValueId x = m_.in(op, 0);
       const OpId d = info_.def_op[x.v];
-      if (!d.valid() || info_.region_repeated[info_.def_region[x.v].v])
-        return false;
+      if (!d.valid() || tape_repeated_[info_.def_region[x.v].v]) return false;
       const OpKind k = m_.op(d).kind;
       return k == OpKind::Arg || k == OpKind::Const;
     }
@@ -2882,7 +2890,7 @@ bool ReverseAd::plan_remat() {
       if (op.n_out != 1) continue;
       const ValueId y = m_.out(op);
       if (!needed_[y.v] || remat_[y.v] ||
-          !info_.region_repeated[info_.op_region[oi.v].v] || !remat_op(oi))
+          !tape_repeated_[info_.op_region[oi.v].v] || !remat_op(oi))
         continue;
       remat_[y.v] = 1;
       for (int k = 0; k < op.n_in; ++k) needed_[m_.in(op, k).v] = 1;
@@ -2911,6 +2919,142 @@ bool ReverseAd::has_reverse(OpId oi) const {
   return false;
 }
 
+// Identifies independent forward For loops (n_out == 0, 1 induction arg, no
+// stateful or throwing-backward kernels, outer active reads safely isolated)
+// that can execute Fwd and Bwd together inside one loop in
+// FunctionRole::FwdBwd.
+void ReverseAd::plan_fused_loops() {
+  const size_t nv = m_.types.size(), nr = m_.regions.size(), no = m_.num_ops();
+  fused_for_.assign(no, 0);
+  fused_body_.assign(nr, 0);
+  tape_repeated_ = info_.region_repeated;
+  fused_outer_.assign(nv, 0);
+  const Function& fn = m_.functions[fn_idx_];
+  if (!opt_.joint || opt_.multi_sweep || fn.role != FunctionRole::LogProb)
+    return;
+
+  std::vector<uint32_t> enter_ord(no, 0), exit_ord(no, 0);
+  std::vector<uint32_t> val_ord(nv, 0);
+  uint32_t tick = 1;
+  std::function<void(RegionId)> number = [&](RegionId r) {
+    for (ValueId a : m_.region(r).args) val_ord[a.v] = tick;
+    for (OpId oi : m_.region(r).ops) {
+      enter_ord[oi.v] = tick++;
+      const Op op = m_.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) number(op.region_id(k));
+      const uint32_t def_t = op.n_regions > 0 ? tick++ : enter_ord[oi.v];
+      for (int k = 0; k < op.n_out; ++k) val_ord[m_.out(op, k).v] = def_t;
+      exit_ord[oi.v] = tick;
+    }
+  };
+  number(fn.body);
+
+  auto lca = [&](RegionId a, RegionId b) {
+    while (a != b) {
+      if (info_.region_depth[a.v] > info_.region_depth[b.v])
+        a = info_.region_parent[a.v];
+      else if (info_.region_depth[b.v] > info_.region_depth[a.v])
+        b = info_.region_parent[b.v];
+      else {
+        a = info_.region_parent[a.v];
+        b = info_.region_parent[b.v];
+      }
+    }
+    return a;
+  };
+  std::vector<RegionId> class_owner(nv);
+  std::vector<uint32_t> class_max_ord(nv, 0);
+  for (size_t v = 0; v < nv; ++v) {
+    if (!info_.defined[v] || !active(m_, ValueId{(uint32_t)v}) || va_[v])
+      continue;
+    const uint32_t root = cell_class(ValueId{(uint32_t)v});
+    if (!class_owner[root].valid())
+      class_owner[root] = info_.def_region[v];
+    else
+      class_owner[root] = lca(class_owner[root], info_.def_region[v]);
+    class_max_ord[root] = std::max(class_max_ord[root], val_ord[v]);
+  }
+
+  std::function<void(RegionId, bool)> plan_region = [&](RegionId r,
+                                                        bool in_non_fused) {
+    for (OpId oi : m_.region(r).ops) {
+      const Op op = m_.op(oi);
+      if (!in_non_fused && op.kind == OpKind::For && !(op.law & kForReverse) &&
+          op.n_out == 0 && op.n_regions == 1 &&
+          m_.region(op, 0).args.size() == 1 && has_reverse(oi)) {
+        const RegionId body = op.region_id(0);
+        bool ok = true;
+        std::vector<ValueId> outer_reads;
+        std::function<void(RegionId)> check_body = [&](RegionId br) {
+          for (OpId boi : m_.region(br).ops) {
+            if (!ok) return;
+            const Op bop = m_.op(boi);
+            if (bop.kind == OpKind::Rng) {
+              ok = false;
+              return;
+            }
+            if (bop.kind == OpKind::CallKernel) {
+              const KernelSite& s = m_.sites[bop.aux];
+              if (s.stateful || s.make_state) {
+                ok = false;
+                return;
+              }
+              if (pb_[boi.v] && !is_density_pullback(m_, bop) && s.may_throw) {
+                ok = false;
+                return;
+              }
+            }
+            for (int k = 0; k < bop.n_in; ++k) {
+              const ValueId v = m_.in(bop, k);
+              if (!active(m_, v) || inside(info_.def_region[v.v], body))
+                continue;
+              if (va_[v.v]) {
+                ok = false;
+                return;
+              }
+              const uint32_t root = cell_class(v);
+              const RegionId owner = class_owner[root];
+              if (!owner.valid() ||
+                  (owner != fn.body && !fused_body_[owner.v]) ||
+                  class_max_ord[root] >= enter_ord[oi.v]) {
+                ok = false;
+                return;
+              }
+              outer_reads.push_back(v);
+            }
+            for (int k = 0; k < bop.n_regions; ++k)
+              check_body(bop.region_id(k));
+          }
+        };
+        check_body(body);
+        if (ok) {
+          fused_for_[oi.v] = 1;
+          fused_body_[body.v] = 1;
+          for (ValueId v : outer_reads) fused_outer_[v.v] = 1;
+          plan_region(body, false);
+          continue;
+        }
+      }
+      const bool next_non_fused = in_non_fused || is_loop(op.kind);
+      for (int k = 0; k < op.n_regions; ++k)
+        plan_region(op.region_id(k), next_non_fused);
+    }
+  };
+  plan_region(fn.body, false);
+
+  tape_repeated_.assign(nr, 0);
+  std::function<void(RegionId, bool)> mark_rep = [&](RegionId r, bool rep) {
+    tape_repeated_[r.v] = rep ? 1 : 0;
+    for (OpId oi : m_.region(r).ops) {
+      const Op op = m_.op(oi);
+      const bool child_rep = rep || (is_loop(op.kind) && !fused_for_[oi.v]);
+      for (int k = 0; k < op.n_regions; ++k)
+        mark_rep(op.region_id(k), child_rep);
+    }
+  };
+  mark_rep(fn.body, false);
+}
+
 // Which values each looping region saves, and which in-place Inserts save
 // the elements they overwrite.
 void ReverseAd::plan_saves() {
@@ -2923,14 +3067,14 @@ void ReverseAd::plan_saves() {
   // that plan_rev adds later keeps its pushed bit.
   for (OpId oi : info_.ops) {
     const Op op = m_.op(oi);
-    if (op.kind != OpKind::If ||
-        !info_.region_repeated[info_.op_region[oi.v].v] || !has_reverse(oi))
+    if (op.kind != OpKind::If || !tape_repeated_[info_.op_region[oi.v].v] ||
+        !has_reverse(oi))
       continue;
     const ValueId c = m_.in(op, 0);
     const OpId d = info_.def_op[c.v];
     if (!d.valid()) continue;
-    if (!info_.region_repeated[info_.def_region[c.v].v]) {
-      if_remat_[oi.v] = 1;  // defined once, outside every loop
+    if (!tape_repeated_[info_.def_region[c.v].v]) {
+      if_remat_[oi.v] = 1;  // defined once, outside every tape-repeated loop
     } else if (remat_op(d)) {
       if_remat_[oi.v] = 1;
       needed_[c.v] = 1;
@@ -2953,7 +3097,7 @@ void ReverseAd::plan_saves() {
   }
   saves_.assign(m_.regions.size(), {});
   for (RegionId r : info_.regions) {
-    if (!info_.region_repeated[r.v]) continue;
+    if (!tape_repeated_[r.v]) continue;
     std::set<uint32_t> seen;
     auto add = [&](ValueId v) {
       if (!needed_[v.v] || remat_[v.v]) return;
@@ -2979,16 +3123,16 @@ bool ReverseAd::plan_rev(OpId oi) {
     for (int k = 0; k < op.n_out; ++k) rev |= active(m_, m_.out(op, k));
     for (int r = 0; r < op.n_regions; ++r)
       for (ValueId a : m_.region(op, r).args) rev |= active(m_, a);
-    const bool repeated = info_.region_repeated[info_.op_region[oi.v].v] != 0;
+    const bool repeated = tape_repeated_[info_.op_region[oi.v].v] != 0;
     if (rev) {
       if (op.kind == OpKind::While) {
         push_flag_[oi.v] = 1;
       } else if (op.kind == OpKind::If) {
         push_flag_[oi.v] = repeated && !if_remat_[oi.v] ? 1 : 0;
-      } else if (repeated) {
+      } else if (repeated && !fused_for_[oi.v]) {
         auto varies = [&](ValueId v) {
           const RegionId d = info_.def_region[v.v];
-          return d.valid() && info_.region_repeated[d.v];
+          return d.valid() && tape_repeated_[d.v];
         };
         push_flag_[oi.v] = varies(m_.in(op, 0)) || varies(m_.in(op, 1)) ? 1 : 0;
       }
@@ -3007,10 +3151,95 @@ bool ReverseAd::plan_rev(OpId oi) {
   return rev;
 }
 
-void ReverseAd::clone_into(RegionId src, RegionId dst) {
+// Whether a fused For loop body can run in blocks via exec_block_for (scalar
+// values only, no nested loops, no tape/scratch ops, no non-forward kernels).
+bool block_safe_fused_body(const Module& m, RegionId r) {
+  std::vector<RegionId> stack{r};
+  while (!stack.empty()) {
+    const RegionId cur = stack.back();
+    stack.pop_back();
+    for (OpId oi : m.region(cur).ops) {
+      const Op op = m.op(oi);
+      if (is_loop(op.kind) || op.kind == OpKind::Print ||
+          op.kind == OpKind::Rng || op.kind == OpKind::FatalError)
+        return false;
+      if (op.kind == OpKind::TapePushF64 || op.kind == OpKind::TapePopF64 ||
+          op.kind == OpKind::TapeReadF64 || op.kind == OpKind::TapePushBit ||
+          op.kind == OpKind::TapePopBit || op.kind == OpKind::TapeReadBit ||
+          op.kind == OpKind::TapePushTrip || op.kind == OpKind::TapePopTrip ||
+          op.kind == OpKind::TapeReadTrip)
+        return false;
+      if (op.kind == OpKind::If && (op.law & kIfPushBit)) return false;
+      if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) return false;
+      if (op.kind == OpKind::CallKernel &&
+          (op.sub != (uint16_t)KernelCall::Forward || m.sites[op.aux].stateful))
+        return false;
+      for (int k = 0; k < op.n_out; ++k)
+        if (m.type(m.out(op, k)).size() != 1) return false;
+      for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+    }
+  }
+  return true;
+}
+
+void ReverseAd::emit_fused_for(OpId oi, RegionId dst) {
+  const Op op = m_.op(oi);
+  const RegionId src_body = op.region_id(0);
+  const ValueId lo = m_.in(op, 0), hi = m_.in(op, 1);
+  const uint8_t orig_law = op.law;
+  const int64_t trips = static_trips(m_, info_.def_op, op);
+
+  // Check if src_body contains a nested fused For loop; if so, zero cells
+  // owned by src_body at trip entry so the nested fused loop sees clean cells.
+  bool has_nested_fused = false;
+  std::function<void(RegionId)> find_nested = [&](RegionId r) {
+    for (OpId sub : m_.region(r).ops) {
+      if (has_nested_fused) return;
+      if (fused_for_[sub.v]) {
+        has_nested_fused = true;
+        return;
+      }
+      const Op sop = m_.op(sub);
+      for (int k = 0; k < sop.n_regions; ++k) find_nested(sop.region_id(k));
+    }
+  };
+  find_nested(src_body);
+
+  const RegionId rr{(uint32_t)m_.regions.size()};
+  m_.regions.emplace_back();
+  m_.region(rr).args = m_.region(src_body).args;
+
+  loops_.push_back({src_body, trips, {}, {}});
+  if (has_nested_fused) {
+    b_.set_region(rr);
+    for (ValueId v : owned_[src_body.v])
+      b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
+  }
+  clone_into(src_body, rr, /*emit_yield=*/false);
+  b_.set_region(rr);
+  gen_region(src_body, {}, {}, /*skip_owned_zero=*/has_nested_fused);
+  b_.emit(OpKind::Yield, 0, {}, {});
+  const OpenLoop folds = loops_.back();
+  loops_.pop_back();
+
+  b_.set_region(dst);
+  for (uint32_t c : folds.zero)
+    b_.emit(OpKind::AdjZero, 0, {comp_value_[c]}, {}, 0, 0, kEffect);
+  const uint8_t law =
+      (orig_law & kForBlock) && block_safe_fused_body(m_, rr) ? kForBlock : 0;
+  b_.emit(OpKind::For, 0, {lo, hi}, {}, 0, law, 0, 1, rr);
+  for (uint32_t c : folds.flush) {
+    const ValueId cell_v{members_[c].front()}, comp = comp_value_[c];
+    b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
+            {cell_v, adj_read(comp)}, {}, 0, 0, kEffect);
+    b_.emit(OpKind::AdjZero, 0, {comp}, {}, 0, 0, kEffect);
+  }
+}
+
+void ReverseAd::clone_into(RegionId src, RegionId dst, bool emit_yield) {
   m_.region(dst).args = m_.region(src).args;
   const std::vector<OpId> ops = m_.region(src).ops;
-  const bool repeated = info_.region_repeated[src.v] != 0;
+  const bool repeated = tape_repeated_[src.v] != 0;
   auto push_saves = [&] {
     if (repeated && !saves_[src.v].empty()) {
       b_.set_region(dst);
@@ -3018,12 +3247,26 @@ void ReverseAd::clone_into(RegionId src, RegionId dst) {
     }
   };
   bool yielded = false;
+  auto clone_op_for_joint = [&](Op& op) -> OpId {
+    if (op.n_in > 0) {
+      const uint32_t new_in = (uint32_t)m_.operands.size();
+      for (int k = 0; k < op.n_in; ++k)
+        m_.operands.push_back(m_.operands[op.first_in + (uint32_t)k]);
+      op.first_in = new_in;
+    }
+    return m_.add_op(op);
+  };
   for (OpId oi : ops) {
     Op op = m_.op(oi);
     if (op.kind == OpKind::Yield) {
       push_saves();
       yielded = true;
-      m_.region(dst).ops.push_back(oi);
+      if (emit_yield)
+        m_.region(dst).ops.push_back(opt_.joint ? clone_op_for_joint(op) : oi);
+      continue;
+    }
+    if (op.kind == OpKind::For && fused_for_[oi.v]) {
+      emit_fused_for(oi, dst);
       continue;
     }
     bool changed = false;
@@ -3044,7 +3287,9 @@ void ReverseAd::clone_into(RegionId src, RegionId dst) {
       op.flags |= kEffect;
       changed = true;
     }
-    if (changed) {
+    if (opt_.joint) {
+      m_.region(dst).ops.push_back(clone_op_for_joint(op));
+    } else if (changed) {
       const OpId added = m_.add_op(op);
       m_.region(dst).ops.push_back(added);
     } else {
@@ -3115,8 +3360,8 @@ void ReverseAd::flush_all_recips() {
 }
 
 void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
-                           ValueMap map) {
-  const bool repeated = info_.region_repeated[r.v] != 0;
+                           ValueMap map, bool skip_owned_zero) {
+  const bool repeated = tape_repeated_[r.v] != 0;
   // Save and restore per-region Bwd reciprocal CSE state across nested
   // regions so reciprocals emitted in an inner branch/loop never escape,
   // while reciprocals already emitted in an enclosing region can be reused.
@@ -3201,7 +3446,7 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
     if (active(m_, t.src) &&
         (!active(m_, t.dst) || cell_class(t.src) != cell_class(t.dst)))
       release(t.src);
-  if (r != m_.functions[fn_idx_].body)
+  if (!skip_owned_zero && r != m_.functions[fn_idx_].body)
     for (ValueId v : owned_[r.v])
       if (!carried.count(cell_class(v)))
         b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
@@ -3222,6 +3467,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   auto P = [&](ValueId v) { return pv(map, v); };
   switch (op.kind) {
     case OpKind::For:
+      if (fused_for_[oi.v]) return;
       flush_all_recips();
       gen_for(oi, map);
       return;
@@ -3582,6 +3828,15 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   }
 }
 
+bool is_density_pullback(const Module& m, const Op& op) {
+  static const KernelFn kPullbacks[6] = {
+      &dens::density_bwd<1>, &dens::density_bwd<2>, &dens::density_bwd<3>,
+      &dens::density_bwd<4>, &dens::density_bwd<5>, &dens::density_bwd<6>};
+  const KernelSite& s = m.sites[op.aux];
+  return op.n_out == 1 && op.n_in >= 1 && op.n_in <= 6 &&
+         s.backward == kPullbacks[op.n_in - 1];
+}
+
 // Whether the backward of the forward call `op` is dens::density_bwd<N>
 // with N = op.n_in, run on the layout that KernelCall::DensityBackwardPop
 // describes: the summed variant with one scalar output, no state, no
@@ -3590,13 +3845,8 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
 // backward function is compared, never its opcode, so a kernel that
 // replaces the backward keeps its own call.
 bool summed_density_pullback(const Module& m, const Op& op) {
-  static const KernelFn kPullbacks[6] = {
-      &dens::density_bwd<1>, &dens::density_bwd<2>, &dens::density_bwd<3>,
-      &dens::density_bwd<4>, &dens::density_bwd<5>, &dens::density_bwd<6>};
+  if (!is_density_pullback(m, op)) return false;
   const KernelSite& s = m.sites[op.aux];
-  if (op.n_out != 1 || op.n_in < 1 || op.n_in > 6 ||
-      s.backward != kPullbacks[op.n_in - 1])
-    return false;
   if (DensityMode::of(s.variant).elementwise || s.unit_seed || s.stateful ||
       s.make_state || s.dyn_lengths != 0 || m.type(m.out(op)).size() != 1)
     return false;
@@ -3830,6 +4080,7 @@ AdResult ReverseAd::run() {
   for (OpId oi : info_.ops) pb_[oi.v] = pullback(m_.op(oi)) ? 1 : 0;
   plan_reciprocals();
   plan_values();
+  plan_fused_loops();
   plan_saves();
   plan_versions();
   assign_cells();
