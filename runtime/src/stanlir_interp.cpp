@@ -4,6 +4,7 @@
 #include <stanli/builtin_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/int_arith.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/rejection.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_semantics.hpp>
@@ -639,9 +640,8 @@ bool adj_writes(const Op& op, int k);
 // that the fold gives what a plain sum gives (an infinite c stays infinite
 // instead of picking up the NaN of inf - inf).
 inline void fold_add(double& c, double x, double& e) {
-  const double s = c + x, x_part = s - c;
-  const double err = (c - (s - x_part)) + (x - x_part);
-  if (std::isfinite(s)) e += err;
+  const double s = c + x;
+  if (std::isfinite(s)) e += two_sum_error(c, x, s);
   c = s;
 }
 
