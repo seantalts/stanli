@@ -12,6 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 mod lower;
 mod memory;
+mod perf_map;
 mod slr1;
 #[cfg(test)]
 mod tests;
@@ -236,6 +237,9 @@ pub unsafe extern "C" fn stanli_jit_compile(
         };
         let len = compiled.code.len();
         let ptr = Box::into_raw(compiled.code.into_boxed_slice()) as *mut u8;
+        if perf_map::enabled() {
+            perf_map::remember(ptr, compiled.symbols);
+        }
         unsafe {
             out.write(Code {
                 code: ptr,
@@ -270,6 +274,7 @@ pub unsafe extern "C" fn stanli_jit_code_free(code: *mut Code) {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         let c = &mut *code;
         if !c.code.is_null() {
+            perf_map::forget(c.code);
             drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 c.code, c.code_len,
             )));
@@ -333,6 +338,7 @@ pub unsafe extern "C" fn stanli_jit_exec_install(
         let bytes = unsafe { std::slice::from_raw_parts(c.code, c.code_len) };
         match memory::ExecMem::install(bytes) {
             Ok(mem) => {
+                perf_map::installed(c.code, mem.ptr());
                 let e = Box::new(Exec { mem, entry_offset });
                 unsafe { *out = Box::into_raw(e) };
                 OK
