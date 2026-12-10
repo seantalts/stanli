@@ -25,8 +25,8 @@ struct weibull_lpdf_family {
     }
     const double v18 = (v16 != 0x0.0p+0) ? 1.0 : 0.0;
     if (v18 != 0.0) {
-      const double v20 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v20 != 0.0) {
+      const double v26 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v26 != 0.0) {
         reject(MessageError::Domain, {"weibull_lpdf: Random variable[", "] is ", ", but must be finite!"}, {true, false}, {idx, x[0]});
       } else {
       }

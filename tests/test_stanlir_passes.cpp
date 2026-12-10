@@ -20,6 +20,7 @@
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -743,6 +744,258 @@ void test_licm_for_and_while() {
                  count_in(tl.m, tlf->first_region, OpKind::Const, -1, true), 0);
   check_parity("licm branch constants", tab, tl, {{0.3}, {-1.7}, {kNaN}});
 }
+
+// Double-double arithmetic (long double is double on arm64): a reference
+// that keeps about 106 bits through sums and products of doubles.
+struct DD {
+  double hi = 0, lo = 0;
+};
+DD dd_add(DD a, double b) {
+  const double s = a.hi + b, v = s - a.hi;
+  const double e = (a.hi - (s - v)) + (b - v) + a.lo;
+  const double h = s + e;
+  return {h, e - (h - s)};
+}
+DD dd_add(DD a, DD b) { return dd_add(dd_add(a, b.hi), b.lo); }
+DD dd_mul(DD a, double b) {
+  const double p = a.hi * b, e = std::fma(a.hi, b, -p) + a.lo * b;
+  const double h = p + e;
+  return {h, e - (h - p)};
+}
+DD dd_div(DD a, double b) {
+  const double q = a.hi / b;
+  const DD r = dd_add(a, DD{-q * b, -std::fma(q, b, -(q * b))});
+  return dd_add(DD{q, 0}, r.hi / b);
+}
+double dd_err(double got, DD t) { return std::fabs((got - t.hi) - t.lo); }
+
+// Outside Strict, an op of loop-invariant parameters leaves the loop: its
+// value keeps its bits, and its adjoint receives the trips' contributions
+// summed before one multiply by its partial. Here
+//   lp = sum_i (x[i] - exp(th)) * log(sg) / sg
+// so d/dth = -100 exp(th) log(sg) / sg and d/dsg = S (1 - log(sg)) / sg^2
+// with S = sum_i (x[i] - exp(th)).
+Prog licm_active_program(int trips) {
+  std::vector<double> x((size_t)trips);
+  for (int k = 0; k < trips; ++k)
+    x[(size_t)k] = 0.37 * k - 11.0 + 1.0 / (k + 3);
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId sg = b.param(Type::scalar());
+        const ValueId xs = b.data(Type::vec(trips), 0);
+        b.for_loop(i32(b, 0), i32(b, trips - 1), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     const ValueId e = b.unary(UnaryOp::Exp, th);
+                     const ValueId l =
+                         b.binary(BinaryOp::Div, b.unary(UnaryOp::Log, sg), sg);
+                     const ValueId d =
+                         b.binary(BinaryOp::Sub, b.extract(xs, {i}), e);
+                     b.target_add(mul(b, d, l));
+                     return std::vector<ValueId>{};
+                   });
+      },
+      x);
+}
+
+// The lp and gradient of licm_active_program in double-double, taking
+// exp(th) and log(sg) as the doubles that the program computes (each
+// within half an ULP of its true value).
+std::vector<DD> licm_active_truth(const Prog& p, double th, double sg) {
+  const double e = std::exp(th), l = std::log(sg);
+  DD s;
+  for (double xi : p.m.data_pool) s = dd_add(dd_add(s, xi), -e);
+  const double n = (double)p.m.data_pool.size();
+  const DD one_minus_l = dd_add(DD{1, 0}, -l);
+  DD ds = DD{0, 0};
+  // s * (1 - l) / sg^2
+  ds = dd_add(dd_mul(DD{s.hi, 0}, one_minus_l.hi),
+              dd_add(dd_mul(DD{s.lo, 0}, one_minus_l.hi),
+                     dd_mul(DD{s.hi, 0}, one_minus_l.lo)));
+  return {dd_div(dd_mul(s, l), sg), dd_div(dd_mul(dd_mul(DD{-n, 0}, e), l), sg),
+          dd_div(dd_div(ds, sg), sg)};
+}
+
+void test_licm_active_values() {
+  const int trips = 400;
+  const Prog before = licm_active_program(trips);
+  const std::vector<std::vector<double>> pts = {
+      {0.3, 1.7}, {-1.1, 0.2}, {2.0, 40.0}};
+  // Error against the double-double value, in units of 2^-53 times the
+  // magnitude of the sum's terms (A, the scale the default tier uses).
+  auto err = [&](const Prog& p, size_t pt, size_t k) {
+    auto c = compile(p);
+    const Outcome o = evaluate(*c, pts[pt]);
+    const std::vector<DD> t = licm_active_truth(p, pts[pt][0], pts[pt][1]);
+    const double got = k == 0 ? o.lp : o.grad[k - 1];
+    const double th = pts[pt][0], sg = pts[pt][1], l = std::fabs(std::log(sg));
+    double sd = 0;
+    for (double xi : p.m.data_pool) sd += std::fabs(xi - std::exp(th));
+    const double scale =
+        k == 0   ? sd * l / sg
+        : k == 1 ? (double)p.m.data_pool.size() * std::exp(th) * l / sg
+                 : sd * (1 + l) / (sg * sg);
+    return dd_err(got, t[k]) / (scale * 0x1p-53);
+  };
+  {
+    const std::string tag = "default ";
+    Prog p = before;
+    PassStats st;
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default), &st);
+    const ir::Op* f = nth_loop(p, OpKind::For, 0);
+    expect_true(tag + "loop present", f != nullptr);
+    if (f) {
+      // The invariant exp, log and division leave the loop.
+      expect_count(tag + "exp in the loop",
+                   count_in(p.m, f->first_region, OpKind::Unary,
+                            (int)UnaryOp::Exp, true),
+                   0);
+      expect_count(tag + "log in the loop",
+                   count_in(p.m, f->first_region, OpKind::Unary,
+                            (int)UnaryOp::Log, true),
+                   0);
+      expect_count(tag + "division in the loop",
+                   count_in(p.m, f->first_region, OpKind::Binary,
+                            (int)BinaryOp::Div, true),
+                   0);
+    }
+    check_parity(tag + "licm active", before, p, pts, 1e-12);
+  }
+
+  // Against the default tier (20 u A) as the trip count crosses the fold
+  // association's threshold: from 256 trips the reverse loop compensates the
+  // hoisted values' adjoint sums, and LICM hoists; below, the values stay in
+  // the loop (hoisted, their adjoints would be plain sums of up to 255
+  // terms: 63 u A at 255 trips where the loop is at 34). Measured for the
+  // scalar loop (LICM only) and the unhoisted loop.
+  for (const int n : {16, 64, 255, 256, 1024}) {
+    const Prog b0 = licm_active_program(n);
+    Prog h = b0;
+    pass_const_fold_and_licm(h.m, h.fn, mode_options(FpMode::Default));
+    double worst = 0, worst0 = 0;
+    for (size_t pt = 0; pt < pts.size(); ++pt)
+      for (size_t k = 0; k < 3; ++k) {
+        worst = std::max(worst, err(h, pt, k));
+        worst0 = std::max(worst0, err(b0, pt, k));
+      }
+    std::printf(
+        "ULP_MEASURE test_stanlir_passes licm_active_trips_%d "
+        "measured=%.2f loop=%.2f bound=20\n",
+        n, worst, worst0);
+    if (!(worst <= std::max(20.0, worst0))) {
+      ++failures;
+      std::printf("FAIL licm active %d trips: %g u A (loop %g)\n", n, worst,
+                  worst0);
+    }
+  }
+
+  // The hoisted values leave nothing in the body that has no lane, so the
+  // loop vectorizes.
+  Prog v = before;
+  run_stanlir_passes(v.m, v.fn, [] {
+    PassOptions o = mode_options(FpMode::Default);
+    o.vectorize_for_interp = true;
+    return o;
+  }());
+  expect_count("active invariants: loop vectorized", count(v, OpKind::For), 0);
+  check_parity("licm active vectorized", before, v, pts, 1e-12);
+  check_parity("licm active vectorized native", before, v, pts, 1e-12, true);
+  // Vectorized, the trips' sums are the kernels' pairwise and compensated
+  // sums: within the default tier's 20 u A.
+  for (size_t pt = 0; pt < pts.size(); ++pt)
+    for (size_t k = 0; k < 3; ++k)
+      if (!(err(v, pt, k) <= 20.0)) {
+        ++failures;
+        std::printf(
+            "FAIL licm active vectorized truth point %zu entry %zu: %g\n", pt,
+            k, err(v, pt, k));
+      }
+
+  // A loop that may run zero times keeps them: hoisted, log(sg) at sg = 0
+  // would add its zero adjoint times an infinite partial, a NaN, to a
+  // gradient that the loop leaves at zero.
+  const Prog zero = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId sg = b.param(Type::scalar());
+        const ValueId n = b.data(Type::scalar(Elem::I32), 0);
+        const auto f =
+            b.for_loop(i32(b, 1), n, {b.constant(0.0)},
+                       [&](ValueId, const std::vector<ValueId>& c) {
+                         return std::vector<ValueId>{add(
+                             b, c[0], mul(b, th, b.unary(UnaryOp::Log, sg)))};
+                       });
+        b.target_add(add(b, f[0], th));
+      },
+      {0.0});
+  Prog z = zero;
+  PassOptions zo = mode_options(FpMode::Default);
+  zo.const_fold = false;  // keep n a run-time value
+  pass_const_fold_and_licm(z.m, z.fn, zo);
+  const ir::Op* zf = nth_loop(z, OpKind::For, 0);
+  expect_true("zero-trip loop present", zf != nullptr);
+  if (zf)
+    expect_count(
+        "log stays in a loop that may not run",
+        count_in(z.m, zf->first_region, OpKind::Unary, (int)UnaryOp::Log, true),
+        1);
+  check_parity("licm active zero trips", zero, z, {{0.5, 0.0}, {0.5, 2.0}});
+
+  // Ops that may throw: an invariant checked log1p(sg) that comes first
+  // moves out of a loop that runs, keeping the first error. One that
+  // follows a per-trip op that may throw stays, so a trip's earlier error
+  // is still the one raised.
+  for (const bool first : {true, false}) {
+    const std::string tag = first ? "first " : "second ";
+    const Prog thr = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId sg = b.param(Type::scalar());
+          const ValueId xs = b.data(Type::vec(300), 0);
+          auto log1p_checked = [&](ValueId x) {
+            Type t = b.module().type(x);
+            t.flags = (uint8_t)(t.flags & kStaticVar);
+            return b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {x}, t,
+                           kLog1pChecked, 0, kMayThrow);
+          };
+          // 300 trips: enough that the trips' adjoints fold, so LICM may
+          // move an active value out.
+          const auto f = b.for_loop(
+              i32(b, 0), i32(b, 299), {b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId xi = b.extract(xs, {i});
+                ValueId a, l;
+                if (first) {
+                  l = log1p_checked(sg);
+                  a = log1p_checked(mul(b, th, xi));
+                } else {
+                  a = log1p_checked(mul(b, th, xi));
+                  l = log1p_checked(sg);
+                }
+                return std::vector<ValueId>{add(b, c[0], mul(b, a, l))};
+              });
+          b.target_add(f[0]);
+        },
+        [] {
+          std::vector<double> d(300);
+          for (int k = 0; k < 300; ++k) d[(size_t)k] = 0.5 + 0.01 * k;
+          return d;
+        }());
+    Prog t = thr;
+    pass_const_fold_and_licm(t.m, t.fn, mode_options(FpMode::Default));
+    const ir::Op* tf = nth_loop(t, OpKind::For, 0);
+    expect_true(tag + "throwing loop present", tf != nullptr);
+    if (tf)
+      expect_count(tag + "invariant log1p in the loop",
+                   count_in(t.m, tf->first_region, OpKind::Unary,
+                            (int)UnaryOp::Log1p, true),
+                   first ? 1 : 2);
+    check_parity(tag + "licm active throwing", thr, t,
+                 {{0.3, 1.5}, {0.3, -3.0}, {-4.0, 1.5}, {-4.0, -3.0}}, 1e-13);
+  }
+}
+
+int count_kernel(const Prog& p, uint16_t opcode, int* elementwise);
 
 // ---------------------------------------------------------------------------
 // CSE
@@ -3344,7 +3597,9 @@ void test_store_forward_exact_chain() {
     expect_true("exact chain forwarded", st.stores_forwarded >= 4);
     expect_count("one store left", count(p, OpKind::Insert), 1);
     expect_count("one read left", count(p, OpKind::Extract), 3);
-    check_parity("exact chain", before, p, pts);
+    // Default also hoists the exps of the parameters out of the loop,
+    // which regroups their adjoints; Strict keeps the bits.
+    check_parity("exact chain", before, p, pts, 1e-14);
   }
   {
     // A second reader of the stored value keeps the Extract in Default: the
@@ -3598,9 +3853,10 @@ void test_full_pipeline_complex_model() {
                  count(p, OpKind::CheckIndex), 0);
     expect_true(tag + "data folded", st.data_folded >= 1);
     if (mode != FpMode::Fast) {
-      // Default mode fuses no multiply-adds in the passes.
+      // Default mode fuses no multiply-adds in the passes; it hoists active
+      // loop invariants, which regroups adjoints.
       expect_count(tag + "no fma", st.fma_fused, 0);
-      check_parity(tag + "pipeline", before, p, pts);
+      check_parity(tag + "pipeline", before, p, pts, 1e-13);
     } else {
       expect_true(tag + "fma", st.fma_fused >= 1);
       expect_true(tag + "cse", st.cse_eliminated >= 1);
@@ -4361,6 +4617,7 @@ int main() {
       {"const_fold_kernel_calls", test_const_fold_kernel_calls},
       {"const_fold_data_only_in_loops", test_const_fold_data_only_in_loops},
       {"licm_for_and_while", test_licm_for_and_while},
+      {"licm_active_values", test_licm_active_values},
       {"cse_nested_scopes_and_pr755", test_cse_nested_scopes_and_pr755},
       {"eigen_share_flat_and_nested", test_eigen_share_flat_and_nested},
       {"target_sums_split_and_scale", test_target_sums_split_and_scale},
