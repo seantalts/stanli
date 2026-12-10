@@ -552,12 +552,7 @@ class Reroller {
         m_, (int64_t)n,
         [this](OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,
                Type t, uint32_t aux, uint8_t law, uint8_t flags) {
-          if (kind == OpKind::Gather) {
-            ++gathers_;
-            flags = kMayThrow;
-          } else {
-            ++vector_ops_;
-          }
+          ++(kind == OpKind::Gather ? gathers_ : vector_ops_);
           return b_.emit1(kind, sub, ins, t, aux, law, flags);
         },
         [this](const std::vector<int32_t>& idx) {

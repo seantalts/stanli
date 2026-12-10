@@ -6394,7 +6394,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
         return c.second;
       };
       std::unordered_map<uint32_t, ValueId> lv, wide;
-      ValueId repeat, zeros;
       // A value that every chain reads: a scalar, or one of trip lanes
       // repeated C times (an active scalar that an elementwise op reads, as
       // a Gather of it per lane in Default mode, as above).
@@ -6409,26 +6408,11 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
             *w = u;
             return true;
           }
-          ValueId& g = wide[u.v];
-          if (!g.valid()) {
-            if (!zeros.valid()) zeros = index_const(vector<double>((size_t)n));
-            g = add_value(m, ltype(m.type(u).elem, m.type(u).flags));
-            emitted.push_back(add_op(m, OpKind::Gather, 0, {u, zeros}, {g}));
-          }
-          *w = g;
-          return true;
+        } else if (len(m, u) != trip) {
+          return false;
         }
-        if (len(m, u) != trip) return false;
         ValueId& g = wide[u.v];
-        if (!g.valid()) {
-          if (!repeat.valid()) {
-            vector<double> r((size_t)n);
-            for (int64_t e = 0; e < n; ++e) r[(size_t)e] = (double)(e / il.c);
-            repeat = index_const(r);
-          }
-          g = add_value(m, ltype(m.type(u).elem, m.type(u).flags));
-          emitted.push_back(add_op(m, OpKind::Gather, 0, {u, repeat}, {g}));
-        }
+        if (!g.valid()) g = re.spread(u, il.c, true);
         *w = g;
         return true;
       };
