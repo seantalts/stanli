@@ -3082,7 +3082,8 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
   const ValueId r = sel.collapsed ? ValueId{} : materialize(rhs);
   // Consecutive cells from a static or runtime start: one run Insert instead
   // of an insert per cell (and no index vector).
-  if (!sel.collapsed && !sel.cell_shift.valid() && cells >= 2) {
+  if (!sel.collapsed && !sel.cell_shift.valid() && cells >= 2 &&
+      m_.type(r).size() == cells && cells <= m_.type(x).size()) {
     bool run = true;
     for (int64_t k = 1; run && k < cells; ++k)
       run = sel.offsets[(size_t)k] == sel.offsets[0] + k;
