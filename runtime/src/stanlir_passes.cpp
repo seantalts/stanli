@@ -8337,7 +8337,7 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
                        PassStats* stats) {
   const FunctionRole role = m.functions.at(fn_idx).role;
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp)
+      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
     return 0;
   const FnInfo I = analyze(m, fn_idx);
   // Whether region r runs more than once per call: it or an ancestor is a
@@ -8934,7 +8934,7 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   PassStats st;
   const FunctionRole role = m.functions.at(fn_idx).role;
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp)
+      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
     return st;
   const auto check = [&](const char* pass_name) {
     assert_function_valid(m, FuncId{fn_idx}, IrStage::High, pass_name);
@@ -9064,7 +9064,7 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
 int pass_gather_kernels(Module& m, uint32_t fn_idx) {
   const FunctionRole role = m.functions.at(fn_idx).role;
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp)
+      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
     return 0;
   constexpr int64_t kMinLen = 16;
   // Each call counts toward the generated code's limit on kernel calls
@@ -9222,7 +9222,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt, PassStats* stats) {
   const FunctionRole role = m.functions.at(fn_idx).role;
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp)
+      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
     return 0;
 
   const FnInfo I = analyze(m, fn_idx);

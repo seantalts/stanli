@@ -1820,7 +1820,7 @@ int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
   if (!options.enabled || fn_idx >= m.functions.size()) return 0;
   const ir::FunctionRole role = m.functions[fn_idx].role;
   if (role == ir::FunctionRole::Fwd || role == ir::FunctionRole::Bwd ||
-      role == ir::FunctionRole::Jvp)
+      role == ir::FunctionRole::Jvp || role == ir::FunctionRole::FwdBwd)
     return 0;
   return IrGlmFuser(m, fn_idx, options).run();
 }
@@ -1829,7 +1829,8 @@ int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size()) return 0;
   const ir::FunctionRole role = m.functions[fn_idx].role;
   if (role == ir::FunctionRole::Fwd || role == ir::FunctionRole::Bwd ||
-      role == ir::FunctionRole::Jvp || role == ir::FunctionRole::Callback)
+      role == ir::FunctionRole::Jvp || role == ir::FunctionRole::FwdBwd ||
+      role == ir::FunctionRole::Callback)
     return 0;
   // Only the batching passes make rows calls.
   if (std::none_of(m.sites.begin(), m.sites.end(), [](const ir::KernelSite& s) {

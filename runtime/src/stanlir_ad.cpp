@@ -3040,6 +3040,7 @@ void ReverseAd::clone_into(RegionId src, RegionId dst) {
       changed = true;
     } else if (op.kind == OpKind::CallKernel && scratch_push_[oi.v]) {
       op.sub = (uint16_t)KernelCall::ForwardSaveScratch;
+      op.flags |= kEffect;
       changed = true;
     }
     if (changed) {
@@ -3834,8 +3835,38 @@ AdResult ReverseAd::run() {
   const Function src = m_.functions[fn_idx_];
   for (OpId oi : m_.region(src.body).ops) plan_rev(oi);
 
-  // Fwd: the same program with the tape pushes.
+  // Joint FwdBwd: one function containing both forward and reverse sweeps.
   AdResult res;
+  if (opt_.joint) {
+    if (opt_.multi_sweep)
+      throw std::logic_error(
+          "StanLIR: joint FwdBwd does not support multi_sweep");
+    res.fwdbwd_fn = b_.begin_function(FunctionRole::FwdBwd);
+    const RegionId fb_body = m_.functions[res.fwdbwd_fn].body;
+    clone_into(src.body, fb_body);
+    b_.set_region(fb_body);
+    gen_region(src.body, {}, {});
+    settle_all();
+    {
+      Function& fb = m_.functions[res.fwdbwd_fn];
+      const Function& s = m_.functions[fn_idx_];
+      fb.params = src.params;
+      fb.results = src.results;
+      fb.param_active = src.param_active;
+      fb.multi_sweep = false;
+      fb.n_adj_cells = s.n_adj_cells;
+      fb.val_to_adj_cell = s.val_to_adj_cell;
+      fb.adj_cell_offset = s.adj_cell_offset;
+      fb.n_adj = s.n_adj;
+      fb.n_adj_entry = s.n_adj_entry;
+      fb.comp_cell = s.comp_cell;
+      fb.val_to_adj_cell.resize(m_.types.size(), kNone);
+    }
+    layout_values(m_);
+    return res;
+  }
+
+  // Fwd: the same program with the tape pushes.
   const RegionId fwd_body{(uint32_t)m_.regions.size()};
   m_.regions.emplace_back();
   clone_into(src.body, fwd_body);

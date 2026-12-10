@@ -290,6 +290,7 @@ int64_t op_elems(const Module& m, const Op& op) {
 }
 
 const char* role_of(const Entry& e, uint32_t fn) {
+  if (fn == e.ad.fwdbwd_fn) return "fwdbwd";
   if (fn == e.ad.fwd_fn) return "forward";
   if (fn == e.ad.bwd_fn) return "reverse";
   if (fn == e.plain_fn) return "values";
@@ -414,7 +415,7 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
     row_of[oi.v] = (int32_t)pf.ops.size();
     pf.ops.push_back(std::move(r));
   }
-  if (f.role != FunctionRole::Bwd) {
+  if (f.role != FunctionRole::Bwd && f.role != FunctionRole::FwdBwd) {
     fill_stages(m, fn, pf.ops);
     pf.has_stage = true;
   }

@@ -58,7 +58,9 @@ uint32_t compile_after_runs(const StanLirProgram& p, const JitPolicy& policy) {
   if (policy.mode != JitMode::Auto) return 1;
   // The reverse sweep mirrors the forward's loops (its trip counts come off
   // the tape), so the forward functions measure the work.
-  const uint32_t fns[] = {p.ad.fwd_fn, p.wa_fn, p.plain_fn};
+  const uint32_t fns[] = {
+      p.ad.fwdbwd_fn != kNone ? p.ad.fwdbwd_fn : p.ad.fwd_fn, p.wa_fn,
+      p.plain_fn};
   const uint32_t after =
       jit_compile_after(estimate_work(*p.module, fns, 3), policy);
   switch (p.kind) {
@@ -93,8 +95,10 @@ const char* kind_name(ProgramKind kind) {
 // alike, hundreds of times per solve, so a callback keeps one group.
 bool separate_values(const StanLirProgram& p) {
   const uint32_t f = p.plain_fn;
-  return f != kNone && p.ad.fwd_fn != kNone && f != p.ad.fwd_fn &&
-         f != p.ad.bwd_fn && f != p.wa_fn && p.kind != ProgramKind::Callback;
+  const uint32_t grad_fn =
+      p.ad.fwdbwd_fn != kNone ? p.ad.fwdbwd_fn : p.ad.fwd_fn;
+  return f != kNone && grad_fn != kNone && f != grad_fn && f != p.ad.bwd_fn &&
+         f != p.wa_fn && p.kind != ProgramKind::Callback;
 }
 
 // The functions that a program compiles together. A gradient, a forward, a
@@ -225,8 +229,13 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
                        program.kind != ProgramKind::Callback;
     const std::string label = std::string("stanlir ") + kind_name(program.kind);
     JitEntries& e = slot->entries[kMainGroup];
-    e.fwd = program.ad.fwd_fn;
-    e.bwd = program.ad.bwd_fn;
+    if (program.ad.fwdbwd_fn != kNone) {
+      e.fwd = program.ad.fwdbwd_fn;
+      e.bwd = kNone;
+    } else {
+      e.fwd = program.ad.fwd_fn;
+      e.bwd = program.ad.bwd_fn;
+    }
     e.write_array = program.wa_fn;
     // The crate ignores a function's role, so the plain function takes the
     // remaining slot when no other group runs it.
@@ -389,6 +398,16 @@ class InterpBackend final : public RunnerBackend {
   }
 
   double forward(const double* in, double* out) override {
+    if (program_->ad.fwdbwd_fn != kNone) {
+      on_run(values_group_);
+      const double lp = interp_.forward(in);
+      if (out)
+        interp_.read_results(program_->plain_fn != kNone
+                                 ? program_->plain_fn
+                                 : program_->ad.fwdbwd_fn,
+                             out);
+      return lp;
+    }
     if (program_->ad.fwd_fn == kNone)
       throw std::logic_error("StanLIR: the program has no gradient function");
     on_run();
@@ -398,6 +417,11 @@ class InterpBackend final : public RunnerBackend {
   }
 
   void reverse(const double* out_adj, double lp_adj, double* in_adj) override {
+    if (program_->ad.fwdbwd_fn != kNone) {
+      on_run();
+      interp_.reverse(out_adj, lp_adj, in_adj);
+      return;
+    }
     if (program_->ad.bwd_fn == kNone)
       throw std::logic_error("StanLIR: the program has no reverse function");
     interp_.reverse(out_adj, lp_adj, in_adj);
@@ -405,6 +429,13 @@ class InterpBackend final : public RunnerBackend {
 
   double gradient(ReduceExecutionContext* context, const double* in,
                   double* out, double* grad) override {
+    if (program_->ad.fwdbwd_fn != kNone) {
+      interp_.set_reduce_context(context);
+      if (slot_) on_run();
+      const double lp = interp_.gradient(in, 1.0, grad);
+      if (out) interp_.read_results(program_->ad.fwdbwd_fn, out);
+      return lp;
+    }
     if (program_->ad.fwd_fn == kNone)
       throw std::logic_error("StanLIR: the program has no gradient function");
     if (program_->ad.bwd_fn == kNone)
@@ -427,8 +458,10 @@ class InterpBackend final : public RunnerBackend {
   int64_t n_inputs() const override { return program_->n_inputs(); }
 
   double forward_values(const double* in, double* out) override {
-    const uint32_t fn =
-        program_->plain_fn != kNone ? program_->plain_fn : program_->ad.fwd_fn;
+    const uint32_t fn = program_->plain_fn != kNone ? program_->plain_fn
+                        : program_->ad.fwdbwd_fn != kNone
+                            ? program_->ad.fwdbwd_fn
+                            : program_->ad.fwd_fn;
     if (fn == kNone)
       throw std::logic_error("StanLIR: the program has no value function");
     on_run(values_group_);
@@ -447,7 +480,10 @@ class InterpBackend final : public RunnerBackend {
   }
 
   void read_outputs(double* out) const override {
-    interp_.read_results(program_->ad.fwd_fn, out);
+    interp_.read_results(program_->ad.fwdbwd_fn != kNone
+                             ? program_->ad.fwdbwd_fn
+                             : program_->ad.fwd_fn,
+                         out);
   }
 
   void set_reduce_context(ReduceExecutionContext* context) override {

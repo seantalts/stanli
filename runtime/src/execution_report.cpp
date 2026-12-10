@@ -104,7 +104,8 @@ struct Report {
   // A StanLIR program: its engine, its derivative and its kernel calls.
   void stanlir(const ir::StanLirProgram& p, const std::string& id, bool reverse,
                int depth) {
-    const bool gradient = p.ad.fwd_fn != ir::kNone;
+    const bool gradient =
+        p.ad.fwd_fn != ir::kNone || p.ad.fwdbwd_fn != ir::kNone;
     str("value_engine", "stanlir");
     str("derivative", !reverse   ? "not_used"
                       : gradient ? "stanlir_reverse"

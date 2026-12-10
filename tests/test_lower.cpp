@@ -1019,7 +1019,8 @@ static void test_region_dynamic_index() {
       compile_model(slurp("tests/fixtures/dynindex_region.mir"), data);
   check(testutil::count_dynamic_indexing(cm.program) > 0,
         "dynamic index lowers through a run-time Extract");
-  check(cm.program.program->ad.bwd_fn != ir::kNone,
+  check(cm.program.program->ad.bwd_fn != ir::kNone ||
+            cm.program.program->ad.fwdbwd_fn != ir::kNone,
         "dynamic index program gets a reverse sweep");
   const std::vector<double>& y = data.at("y").r;
   const double points[][4] = {{0.4, -0.2, 0.7, 0.6},

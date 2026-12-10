@@ -479,11 +479,22 @@ def emit_fails(ops, V, prog, fam, ind, sink):
     return cond or "false"
 
 
+def fwd_bwd_ops(prog):
+    """Return (fwd_ops, bwd_ops) for either split Fwd/Bwd (4/5) or joint FwdBwd (7)."""
+    if 7 in prog["fns"]:
+        ops = prog["fns"][7]
+        for i, op in enumerate(ops):
+            if op["kind"] == "TargetAdd":
+                return ops[:i + 1], ops[i + 1:]
+        return ops, []
+    return prog["fns"][4], prog["fns"].get(5, [])
+
+
 def emit_check(fam, c, env, L):
     fn, params = fam["checks"][c]
     prog = lower(fam, "", "  for (i in 1:N)\n    " + fn + "(" +
                  ", ".join(params + ["i"]) + ");\n", params, {"N": 1000}, env)
-    ops = prog["fns"][4]
+    ops, _ = fwd_bwd_ops(prog)
     consts, argat = param_map(ops, params, fam["args"])
     for op in ops:
         if op["kind"] == "Extract" and op["ins"][0] == 0:
@@ -519,7 +530,7 @@ def lower_support(fam, env):
     fn, params = fam["support"]
     prog = lower(fam, "", f"  target += {fn}({', '.join(params)});\n", params,
                  None, env)
-    ops = prog["fns"][4]
+    ops, _ = fwd_bwd_ops(prog)
     consts, argat = param_map(ops, params, fam["args"])
     for op in ops:
         if op["kind"] == "Extract" and op["ins"][0] == 0:
@@ -594,7 +605,7 @@ def lower_element(fam, keep, env):
             f"    return {' + '.join(calls)};\n  }}\n")
     prog = lower(fam, elem, f"  target += {name}({', '.join(args)});\n", args,
                  None, env)
-    fwd, bwd = prog["fns"][4], prog["fns"][5]
+    fwd, bwd = fwd_bwd_ops(prog)
     for op in fwd + bwd:
         if op["regions"]:
             die(f"{name}: a term has control flow ({op['kind']}); terms must "
@@ -1176,7 +1187,7 @@ def lower_scalar_check(fam, c, env):
     fn, params = fam["checks"][c]
     prog = lower(fam, "", "  " + fn + "(" + ", ".join(params + ["0"]) + ");\n",
                  params, None, env)
-    ops = prog["fns"][4]
+    ops, _ = fwd_bwd_ops(prog)
     consts, argat = param_map(ops, params, fam["args"])
     for op in ops:
         if op["kind"] == "Extract" and op["ins"][0] == 0:
