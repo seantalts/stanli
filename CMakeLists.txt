@@ -658,15 +658,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/stanlir_collapse.cpp
   # The interpreter's op profiler, off the default path.
   runtime/src/stanlir_profile.cpp)
-# The emitted kernels select between lanes' values (fmax and fabs rules, the
-# division rule); GCC turns such selects into branches, which stop its
-# vectorizer, unless it may assume that floating-point operations do not
-# trap. No value changes: rounding and contraction are as elsewhere.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  set_source_files_properties(runtime/kernels/stdlib_densities.cpp
-                              PROPERTIES COMPILE_OPTIONS "-fno-trapping-math")
-endif()
-
 if(NOT EMSCRIPTEN)
   list(APPEND STANLI_RUNTIME_SOURCES runtime/src/bridgestan_abi.cpp)
 endif()
