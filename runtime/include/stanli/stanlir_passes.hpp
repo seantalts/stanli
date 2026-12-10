@@ -258,8 +258,9 @@ struct LoopTableOptions {
 // their bits. A loop whose recording throws, or meets a print, reject or
 // RNG call on a path that data decides, stays as it is; so does a loop over
 // LoopTableOptions' limits, one that the loop vectorizer takes, and one
-// whose table loop would not run at most half its ops. Not part of
-// run_stanlir_passes. Returns the number of loops replaced.
+// whose recorded loop would still run more than half of the ops that the
+// original ran. lower_mir_model calls it; run_stanlir_passes does not.
+// Returns the number of loops replaced.
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);

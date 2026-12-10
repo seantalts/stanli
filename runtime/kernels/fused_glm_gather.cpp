@@ -814,7 +814,8 @@ struct Seq {
 constexpr int64_t kChunkAlign = 8;
 // The fewest rows per group, on average, for which the forward sums d * Z
 // per group (sorted groups only); with fewer, the backward scatters as
-// before.
+// before. The two forms round differently, so this shape threshold decides
+// bits as well as speed.
 constexpr int64_t kGroupRowsMin = 32;
 
 // Kernel::row_cost: the rows, and the estimated forward plus backward cost

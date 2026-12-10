@@ -276,7 +276,7 @@ int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
 // its TargetAdd, and Q, V and the factors finite where they are data, so
 // that the categorical call would raise no error of its own that the GLM
 // does not. The GLM normalizes each row in its own order, so the value
-// moves by rounding: callers run it outside Strict only. Returns the
+// moves by rounding. Returns the
 // number of rows calls rewritten.
 int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx);
 

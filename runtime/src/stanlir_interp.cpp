@@ -1766,11 +1766,10 @@ int32_t ExecT<kBlk, kProf>::exec_for(const Op& op) {
 // each side over the lanes that take it, and skips a side that no lane
 // takes. The reverse sweep's loop (ReverseAd copies the mark) runs the same
 // blocks in the opposite order, each op's lanes descending, so every tape
-// pop meets its push. Additions to the target and to the adjoints of values
-// from outside the loop come op by op rather than trip by trip, so a sum
-// over the trips may round differently from the scalar loop's. A scalar
-// adjoint gets one lane per trip (a shadow),
-// summed into it after the block. A lane that throws stops computing; after
+// pop meets its push. Every addition to the target is held back and added
+// after the block in trip order, so the sum has the scalar loop's bits. A
+// scalar adjoint gets one lane per trip (a shadow), summed into it after
+// the block. A lane that throws stops computing; after
 // the block, the error of the first lane in trip order is the loop's.
 
 std::atomic<uint64_t> g_block_runs{0};

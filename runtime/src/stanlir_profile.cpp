@@ -6,14 +6,7 @@
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 
-// The stage query lands with the recorder (perf/761-recorder). A build
-// does not depend on a header that is missing, so after it arrives this
-// file needs a rebuild of its own (or a clean build) to show stages; once
-// it is on every branch, include it unconditionally.
-#if __has_include(<stanli/stanlir_stage.hpp>)
 #include <stanli/stanlir_stage.hpp>
-#define STANLI_PROFILE_STAGES 1
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -309,7 +302,6 @@ struct Walk {
   }
 };
 
-#ifdef STANLI_PROFILE_STAGES
 // The stage of an op of a forward function (StageMap): of its outputs, or
 // of its inputs when it has none; an If by its condition.
 void fill_stages(const Module& m, uint32_t fn, std::vector<ProfileRow>& rows) {
@@ -333,7 +325,6 @@ void fill_stages(const Module& m, uint32_t fn, std::vector<ProfileRow>& rows) {
     r.stage_depth = (int)s.depth;
   }
 }
-#endif
 
 ProfileFunction function_profile(const std::vector<const Entry*>& group,
                                  int program_id, uint32_t fn) {
@@ -407,12 +398,10 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
     row_of[oi] = (int32_t)pf.ops.size();
     pf.ops.push_back(std::move(r));
   }
-#ifdef STANLI_PROFILE_STAGES
   if (f.role != FunctionRole::Bwd) {
     fill_stages(m, fn, pf.ops);
     pf.has_stage = true;
   }
-#endif
   const auto add = [](ProfileRow& to, const ProfileRow& r) {
     to.count += r.count;
     to.trips += r.trips;
