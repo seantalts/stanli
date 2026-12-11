@@ -22,7 +22,7 @@ functions {
     // Clamp the untaken arm away from 0/1 so AD never forms 0 / 0 at boundary
     // probabilities (theta == 0 with y == 0, or theta == 1 with y == 1).
     real t_one = y == 1.0 ? theta : 1.0;
-    real t_zero = (1.0 - y) * theta;
+    real t_zero = y == 1.0 ? 0.0 : theta;
     real l1 = log(t_one);
     real l0 = log1m(t_zero);
     return y == 1.0 ? l1 : l0;

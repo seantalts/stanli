@@ -22,7 +22,7 @@
 extern "C" {
 #endif
 
-#define STANLI_JIT_ABI_VERSION 6u
+#define STANLI_JIT_ABI_VERSION 7u
 /* "SLR1" read as a little-endian uint32_t. */
 #define STANLI_SLR1_MAGIC 0x31524C53u
 #define STANLI_SLR1_VERSION 4u
@@ -269,11 +269,17 @@ typedef enum stanli_jit_fn_id {
    * position, and generated code raises the interpreter's error. */
   STANLI_JIT_FN_BULK_GATHER,      /* stanli_jit_bulk_index_fn */
   STANLI_JIT_FN_BULK_SCATTER_ADD, /* stanli_jit_bulk_index_fn */
-  /* 64-lane block math callouts for FOR_BLOCK SIMD lowering (ABI 6). */
-  STANLI_JIT_FN_BLOCK_LOG,   /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_EXP,   /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_LOG1P, /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_POW,   /* stanli_jit_block_binary_fn */
+  /* 64-lane block math callouts for FOR_BLOCK SIMD lowering (ABI 6-7). */
+  STANLI_JIT_FN_BLOCK_LOG,       /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_EXP,       /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_LOG1P,     /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_POW,       /* stanli_jit_block_binary_fn */
+  STANLI_JIT_FN_BLOCK_LOG1M,     /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_LGAMMA,    /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_DIGAMMA,   /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_ERFC,      /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_LOG1P_EXP, /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_INV_LOGIT, /* stanli_jit_block_unary_fn */
   STANLI_JIT_FN_COUNT
 } stanli_jit_fn_id;
 

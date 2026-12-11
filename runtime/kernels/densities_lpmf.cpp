@@ -1,7 +1,7 @@
-// Hand-tuned native discrete LPMF kernels (bernoulli, bernoulli_logit,
-// binomial, binomial_logit — whose scalar calls inline from runtime/stdlib)
-// and the two-integer-group binomial CDFs. The remaining discrete LPMFs
-// live in runtime/stdlib/ (stdlib_densities.cpp).
+// Hand-tuned native discrete LPMF kernel (bernoulli_logit — whose scalar calls
+// inline from runtime/stdlib) and the two-integer-group binomial CDFs.
+// bernoulli, binomial, and binomial_logit graduated to unified StanLIR
+// vectorized lowering (M4) with stdlib_densities_lpmf.cpp fallbacks.
 //
 // One of the density shards: see densities_impl.hpp for why they
 // are split and what they share.
@@ -27,15 +27,6 @@ inline bool bernoulli_arg_active(const KernelCtx& ctx) {
 inline bool bernoulli_drop_propto(const KernelCtx& ctx) {
   constexpr bool has_propto = (3 & STANLI_DENSITY_PROPTO) != 0;
   return has_propto && density_mode(ctx).propto && !bernoulli_arg_active(ctx);
-}
-
-double bernoulli_value(int y, double theta, bool drop) {
-  return drop ? stan::math::bernoulli_lpmf<true>(y, theta)
-              : stan::math::bernoulli_lpmf<false>(y, theta);
-}
-
-inline double bernoulli_partial(int y, double theta) {
-  return y == 1 ? stan::math::inv(theta) : stan::math::inv(theta - 1.0);
 }
 
 // bernoulli_logit with z = (2y - 1) * theta: the value log(inv_logit(z)) and
@@ -227,49 +218,6 @@ void bernoulli_logit_array_fwd(KernelCtx& ctx) {
   }
 }
 
-// Stan Math adds the terms of a vector theta in one running sum. Add them
-// pairwise instead: a merged loop of scalar calls presents thousands at once.
-// The terms are stored in `terms` (theta.len values) first: adding stored
-// values pairwise is faster than forming each term inside the recursion.
-double bernoulli_vector_value(const Eigen::Map<const Eigen::VectorXi>& y,
-                              const Desc& theta, bool drop, double* terms) {
-  static constexpr const char* function = "bernoulli_lpmf";
-  const Eigen::Map<const Eigen::VectorXd> theta_vec(theta.data, theta.len);
-  const bool one_y = y.size() == 1;
-  if (one_y) {
-    stan::math::check_bounded(function, "n", y[0], 0, 1);
-  } else {
-    stan::math::check_consistent_sizes(function, "Random variable", y,
-                                       "Probability parameter", theta_vec);
-    stan::math::check_bounded(function, "n", y, 0, 1);
-  }
-  stan::math::check_bounded(function, "Probability parameter", theta_vec, 0.0,
-                            1.0);
-  if (drop || y.size() == 0 || theta.len == 0) return 0.0;
-  for (int64_t i = 0; i < theta.len; ++i) {
-    const int yi = one_y ? y[0] : y[i];
-    terms[i] =
-        yi == 1 ? std::log(theta.data[i]) : stan::math::log1m(theta.data[i]);
-  }
-  return pairwise_sum(terms, theta.len);
-}
-
-// bernoulli_lpmf summed: Stan Math's call up to kPairwiseBlock terms.
-double bernoulli_summed_value(const Eigen::Map<const Eigen::VectorXi>& y,
-                              const Desc& theta, bool drop, double* terms) {
-  if (theta.len > kPairwiseBlock)
-    return bernoulli_vector_value(y, theta, drop, terms);
-  if (theta.len == 1)
-    return drop ? stan::math::bernoulli_lpmf<true>(y, theta.data[0])
-                : stan::math::bernoulli_lpmf<false>(y, theta.data[0]);
-  const Eigen::Map<const Eigen::VectorXd> theta_vec(theta.data, theta.len);
-  if (y.size() == 1)
-    return drop ? stan::math::bernoulli_lpmf<true>(y[0], theta_vec)
-                : stan::math::bernoulli_lpmf<false>(y[0], theta_vec);
-  return drop ? stan::math::bernoulli_lpmf<true>(y, theta_vec)
-              : stan::math::bernoulli_lpmf<false>(y, theta_vec);
-}
-
 // bernoulli_logit_lpmf summed with one theta, or none for no outcomes.
 double bernoulli_logit_summed_value(const Eigen::Map<const Eigen::VectorXi>& y,
                                     const Desc& theta, bool drop) {
@@ -282,8 +230,7 @@ double bernoulli_logit_summed_value(const Eigen::Map<const Eigen::VectorXi>& y,
   return 0.0;
 }
 
-template <bool Logit>
-void bernoulli_native_fwd(KernelCtx& ctx) {
+void bernoulli_logit_native_fwd(KernelCtx& ctx) {
   const bool active = bernoulli_arg_active(ctx);
   const bool drop = bernoulli_drop_propto(ctx);
   const Desc& theta = ctx.in[0];
@@ -295,13 +242,9 @@ void bernoulli_native_fwd(KernelCtx& ctx) {
     for (int64_t i = 0; i < n; ++i) {
       const double theta_i = theta.data[theta.len == 1 ? 0 : i];
       const int yi = one_y ? ctx.idata[0] : ctx.idata[i];
-      if constexpr (Logit)
-        ctx.out.data[i] = bernoulli_logit_value(&yi, 1, theta_i, drop);
-      else
-        ctx.out.data[i] = bernoulli_value(yi, theta_i, drop);
+      ctx.out.data[i] = bernoulli_logit_value(&yi, 1, theta_i, drop);
       if (active) {
-        ctx.scratch[i] = Logit ? bernoulli_logit_partial(yi, theta_i)
-                               : bernoulli_partial(yi, theta_i);
+        ctx.scratch[i] = bernoulli_logit_partial(yi, theta_i);
         ctx.scratch[n + i] = 1.0;
       }
     }
@@ -310,54 +253,30 @@ void bernoulli_native_fwd(KernelCtx& ctx) {
 
   const Eigen::Map<const Eigen::VectorXi> y(
       ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));
-  if constexpr (Logit)
-    ctx.out.data[0] = bernoulli_logit_summed_value(y, theta, drop);
-  else
-    ctx.out.data[0] = bernoulli_summed_value(y, theta, drop, ctx.scratch);
+  ctx.out.data[0] = bernoulli_logit_summed_value(y, theta, drop);
   std::fill_n(ctx.scratch, static_cast<size_t>(theta.len + 1), 0.0);
 
-  // Both functions return a literal zero before constructing their partials
-  // edge for an empty input. Preserve that disconnected topology: multiplying
-  // an empty density by an infinite downstream adjoint must not form inf * 0.
   if (!active || drop || ctx.n_idata == 0 || theta.len == 0) return;
   ctx.scratch[theta.len] = 1.0;
 
   if (theta.len == 1) {
-    if constexpr (Logit) {
-      const double partial_of[2] = {bernoulli_logit_partial(0, theta.data[0]),
-                                    bernoulli_logit_partial(1, theta.data[0])};
-      double partial = 0.0;
-      add_sum(partial, ctx.n_idata,
-              [&](int64_t i) { return partial_of[ctx.idata[i]]; });
-      ctx.scratch[0] = partial;
-    } else {
-      int64_t successes = 0;
-      for (int64_t i = 0; i < ctx.n_idata; ++i) successes += ctx.idata[i];
-      if (successes == ctx.n_idata) {
-        ctx.scratch[0] = static_cast<double>(ctx.n_idata) / theta.data[0];
-      } else if (successes == 0) {
-        ctx.scratch[0] =
-            static_cast<double>(ctx.n_idata) / (theta.data[0] - 1.0);
-      } else {
-        ctx.scratch[0] =
-            static_cast<double>(successes) * stan::math::inv(theta.data[0]);
-        ctx.scratch[0] += static_cast<double>(ctx.n_idata - successes) *
-                          stan::math::inv(theta.data[0] - 1.0);
-      }
-    }
+    const double partial_of[2] = {bernoulli_logit_partial(0, theta.data[0]),
+                                  bernoulli_logit_partial(1, theta.data[0])};
+    double partial = 0.0;
+    add_sum(partial, ctx.n_idata,
+            [&](int64_t i) { return partial_of[ctx.idata[i]]; });
+    ctx.scratch[0] = partial;
     return;
   }
 
   for (int64_t i = 0; i < theta.len; ++i) {
     const int yi = one_y ? ctx.idata[0] : ctx.idata[i];
-    ctx.scratch[i] = Logit ? bernoulli_logit_partial(yi, theta.data[i])
-                           : bernoulli_partial(yi, theta.data[i]);
+    ctx.scratch[i] = bernoulli_logit_partial(yi, theta.data[i]);
   }
 }
 
 }  // namespace
 
-void bernoulli_fwd(KernelCtx& ctx) { bernoulli_native_fwd<false>(ctx); }
 void bernoulli_logit_fwd(KernelCtx& ctx) {
   if (!density_mode(ctx).elementwise && ctx.in[0].len > 1) {
     bernoulli_logit_array_fwd<true>(ctx);
@@ -367,7 +286,7 @@ void bernoulli_logit_fwd(KernelCtx& ctx) {
     bernoulli_logit_array_fwd<false>(ctx);
     return;
   }
-  bernoulli_native_fwd<true>(ctx);
+  bernoulli_logit_native_fwd(ctx);
 }
 
 // Binomials carry two integer groups, outcomes then trials (IntGroups in
@@ -383,6 +302,7 @@ void with_int_group(const IntGroup& g, F&& f) {
   else
     f(Eigen::Map<const Eigen::VectorXi>(g.values, g.count));
 }
+
 // Tail-stable d/dt [n * log_inv_logit(t) + fail * log1m_inv_logit(t)]
 // = n * inv_logit(-t) - fail * inv_logit(t), where fail = trials - n is
 // computed in integer arithmetic before casting to double (so aggregate counts

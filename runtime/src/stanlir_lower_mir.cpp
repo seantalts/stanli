@@ -5477,7 +5477,11 @@ Val Lowerer::elementwise_unary(UnaryOp op, uint32_t aux, const Val& a,
   const ValueId x = as_real(a);
   Type t = m_.type(x);
   t.flags &= kStaticVar;
-  r.v = b_.emit1(OpKind::Unary, (uint16_t)op, {x}, t, aux);
+  const uint8_t fl =
+      ((op == UnaryOp::Log1p && aux == kLog1pChecked) || op == UnaryOp::Log1m)
+          ? kMayThrow
+          : 0;
+  r.v = b_.emit1(OpKind::Unary, (uint16_t)op, {x}, t, aux, 0, fl);
   r.is_int = false;
   return r;
 }
@@ -7582,6 +7586,10 @@ Val Lowerer::call(const mir::Expr& e) {
           return elementwise_unary(UnaryOp::Erf, 0, a, false);
         case OP_ERFC:
           return elementwise_unary(UnaryOp::Erfc, 0, a, false);
+        case OP_DIGAMMA:
+          return elementwise_unary(UnaryOp::Digamma, 0, a, false);
+        case OP_LOG1P_EXP:
+          return elementwise_unary(UnaryOp::Log1pExp, 0, a, false);
         default:
           break;
       }
@@ -8138,6 +8146,7 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     // too, as build_reverse_ad does for the Fwd/Bwd pair.
     coalesce_versions(*m, fn);
     layout_values(*m);
+    mark_chunk_reduce_loops(*m, fn);
   }
   lower_to_core(*m);
   compact_pool(*m);
@@ -8657,10 +8666,13 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     pass_unroll_density_loops(m, fn, opt);
     stage("unroll_density_loops");
   }
+  int64_t hoist_table_bytes = 0;
+  int64_t hoist_eval_ops = 0;
   if (!forward_only) {
     pass_loop_data_tables(m, fn, opt);
     stage("loop_data_tables");
-    if (pass_loop_data_hoist_and_spec(m, fn, opt) > 0) {
+    if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
+                                      &hoist_eval_ops) > 0) {
       stage("loop_data_hoist_and_spec");
       pass_loop_data_tables(m, fn, opt);
       stage("loop_data_tables_post_hoist");
@@ -8691,6 +8703,9 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     pass_precompute_lpmf_norms(m, fn, opt.fp_mode);
     stage("precompute_lpmf_norms");
     return;
+  }
+  if (pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops) > 0) {
+    stage("fold_loop_target_terms");
   }
   // An unrolled loop of scalar density calls adds its terms as the vector
   // call that the graph engine rerolled it into did. Fast mode leaves them
@@ -8736,8 +8751,38 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   }
   pass_fuse_run_dots(m, fn, true);
   stage("fuse_run_dots");
-  pass_inline_stdlib_densities(m, fn, opt);
+  const int n_inlined = pass_inline_stdlib_densities(m, fn, opt);
   stage("inline_stdlib_densities");
+  if (n_inlined > 0) {
+    if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
+                                      &hoist_eval_ops) > 0) {
+      stage("loop_data_hoist_and_spec_post_stdlib");
+      pass_const_fold_and_licm(m, fn, opt);
+      pass_dce_and_cleanup(m, fn);
+      stage("licm_post_stdlib_hoist");
+    }
+    if (pass_partition_data_select_loops(m, fn, opt) > 0) {
+      stage("partition_data_select_loops");
+      pass_cse(m, fn, opt);
+      pass_dce_and_cleanup(m, fn);
+      stage("cse_post_partition");
+    }
+  }
+  const int n_fused = pass_fuse_elementwise_into_loops(m, fn, opt);
+  if (n_fused > 0) {
+    stage("fuse_elementwise_into_loops");
+    if (opt.const_fold || opt.licm) pass_const_fold_and_licm(m, fn, opt);
+    if (opt.cse) pass_cse(m, fn, opt);
+    pass_dce_and_cleanup(m, fn);
+    if (passes.fast_math) pass_fuse_fma(m, fn, true);
+    stage("cleanup_post_fuse_elementwise");
+  }
+  if (n_inlined > 0 || n_fused > 0) {
+    if (pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops) > 0) {
+      stage("fold_loop_target_terms_post_stdlib");
+      pass_dce_and_cleanup(m, fn);
+    }
+  }
   pass_precompute_lpmf_norms(m, fn, opt.fp_mode);
   stage("precompute_lpmf_norms");
   if (pass_hoist_unary_past_gather(m, fn, opt.fp_mode) > 0) {
@@ -9170,6 +9215,7 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
             case UnaryOp::Fabs:
             case UnaryOp::InvLogit:
             case UnaryOp::Log1m:
+            case UnaryOp::Log1pExp:
             case UnaryOp::Tanh:
             case UnaryOp::INeg:
             case UnaryOp::IAbs:

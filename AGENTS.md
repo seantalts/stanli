@@ -6,12 +6,18 @@ version and the smallest version with numbers for each, then decide.
 Prefer one general mechanism to several special ones. When a result
 suggests a pattern, name the pattern and test it; a new pass, matcher,
 threshold or fused kernel should be the exception, and replacing existing
-ones with something more general is the goal. Three patterns have held
+ones with something more general is the goal. Adding a new distribution
+should rarely require writing a new compiler pass. Keep `gen_stdlib.py`
+strictly C++-specific; lower elementwise distributions to StanLIR loops,
+and preserve structured linear algebra and multivariate ops (`CallKernel`)
+rather than lowering away mathematical structure. Three patterns have held
 so far:
 
-- **Rate equals stage.** An op should run once per instance of the
-  earliest stage at which its inputs are known (build, preparation, each
-  gradient, each loop trip), and no more often.
+- **Compute once at the earliest legal stage.** Run an op once per instance of
+  the earliest semantically legal stage at which its inputs are known and its
+  effects and control-dependence permit execution (build, preparation, each
+  gradient, each loop trip; e.g. never hoist a throwing op out of a
+  parameter-guarded branch), and no more often.
 - **Storage follows lifetime.** A value lives in a register, on the tape,
   in a cell or in a table built at preparation according to which of
   those boundaries it crosses. Size thresholds should not decide this.
@@ -25,7 +31,7 @@ so far:
 - **A check covers only what it runs.** Run sanitizers with the changed code switched on. Test accuracy in the tails. Report only runs that finished at the final commit.
 - **Fix the cause before adding a cap.** If a cutoff or a list of opcodes stays, put the measurement that justifies it next to it.
 - **No silent skips.** Do not hide a failing or missing test with `ctest -E` or a skip code. Say in the PR what does not run, and where.
-- **One PR per body of work.** Name any regression that you keep in the PR body.
+- **One PR per body of work.** Name any regression that you keep in the PR body. In every non-trivial PR, include both `## Major Decisions` and `## Alternatives Considered` sections.
 
 Earlier decisions are evidence about the code as it was. A result recorded
 before the StanLIR engine (#760) or under the strict tier does not bind a

@@ -6,7 +6,6 @@
 #include "test_stdlib_density_common.hpp"
 
 namespace stanli::dens {
-void bernoulli_fwd(KernelCtx&);
 void bernoulli_logit_fwd(KernelCtx&);
 void binomial_fwd(KernelCtx&);
 void binomial_logit_fwd(KernelCtx&);
@@ -673,7 +672,6 @@ void test_registered() {
             std::end(kStdlibLpmfOps),
         "opcode " + std::to_string(op) + " is a standard-library LPMF kernel");
   const std::pair<uint16_t, void (*)(KernelCtx&)> native_inline_lpmfs[] = {
-      {OP_BERNOULLI_LPMF, &dens::bernoulli_fwd},
       {OP_BERNOULLI_LOGIT_LPMF, &dens::bernoulli_logit_fwd},
       {OP_BINOMIAL_LPMF, &dens::binomial_fwd},
       {OP_BINOMIAL_LOGIT_LPMF, &dens::binomial_logit_fwd},

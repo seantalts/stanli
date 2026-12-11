@@ -16,8 +16,7 @@ struct rayleigh_cdf_family {
   // Whether rayleigh_cdf_check1 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool rayleigh_cdf_check1_fails(const double* x) {
     const double v5 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     (void)x;
     return (v8 != 0.0);
   }
@@ -25,9 +24,10 @@ struct rayleigh_cdf_family {
     int any = 0;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v5 = (xb[0][i] >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v6 = v5;
-      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      double x[kArgs] = {};
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
+      const double v5 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
+      const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
       any |= ((v8 != 0.0)) ? 1 : 0;
     }
     return any != 0;
@@ -35,8 +35,7 @@ struct rayleigh_cdf_family {
   // rayleigh_cdf_check1(y, idx)
   [[gnu::always_inline]] static void rayleigh_cdf_check1(const double* x, double idx) {
     const double v5 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     if (v8 != 0.0) {
       const double v19 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
       if (v19 != 0.0) {
@@ -52,8 +51,7 @@ struct rayleigh_cdf_family {
   // Whether rayleigh_cdf_check2 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool rayleigh_cdf_check2_fails(const double* x) {
     const double v5 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     (void)x;
     return (v8 != 0.0);
   }
@@ -61,9 +59,10 @@ struct rayleigh_cdf_family {
     int any = 0;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v5 = (xb[1][i] > 0x0.0p+0) ? 1.0 : 0.0;
-      const double v6 = v5;
-      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      double x[kArgs] = {};
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
+      const double v5 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
+      const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
       any |= ((v8 != 0.0)) ? 1 : 0;
     }
     return any != 0;
@@ -71,8 +70,7 @@ struct rayleigh_cdf_family {
   // rayleigh_cdf_check2(sigma, idx)
   [[gnu::always_inline]] static void rayleigh_cdf_check2(const double* x, double idx) {
     const double v5 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     if (v8 != 0.0) {
       const double v19 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
       if (v19 != 0.0) {
@@ -119,7 +117,7 @@ struct rayleigh_cdf_family {
   }
   static double support(const double*) { return 0.0; }
   static bool outside_support_block(const double* const*, int) { return false; }
-  // rayleigh_cdf_element_1, every op per element
+  // rayleigh_cdf_element_1
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -140,12 +138,12 @@ struct rayleigh_cdf_family {
       const double v16 = ir::binary_value_of<(ir::BinaryOp)2>(v14, 0x1.0000000000000p+1);
       const double v17 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v5);
       const double v18 = ir::binary_value_of<(ir::BinaryOp)3>(v17, x[1]);
-      if (act & 0x1u) g[0] += v18;
-      const double v19 = (act & 0x2u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v5)) : 0.0;
-      const double v21 = (act & 0x2u) ? ((v5 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v22 = (act & 0x2u) ? ((v21 != 0.0) ? v17 : v18) : 0.0;
-      const double v23 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v19, v22)) : 0.0;
-      if (act & 0x2u) g[1] += v23;
+      g[0] += v18;
+      const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v5);
+      const double v21 = (v5 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v22 = (v21 != 0.0) ? v17 : v18;
+      const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(v19, v22);
+      g[1] += v23;
     } else {
       (void)g;
     }
@@ -156,185 +154,31 @@ struct rayleigh_cdf_family {
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v18[kB];
     (void)gb;
+    (void)act;
     for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a8 = 0.0;
-      [[maybe_unused]] double a10 = 0.0;
-      [[maybe_unused]] double v12 = 0.0;
-      [[maybe_unused]] double v14 = 0.0;
-      [[maybe_unused]] double v16 = 0.0;
-      [[maybe_unused]] double v17 = 0.0;
-      [[maybe_unused]] double v19 = 0.0;
-      [[maybe_unused]] double v21 = 0.0;
-      [[maybe_unused]] double v22 = 0.0;
-      [[maybe_unused]] double v23 = 0.0;
-      const double v5 = ir::binary_value_of<(ir::BinaryOp)3>(xb[0][i], xb[1][i]);
-      const double v6 = ir::unary_value_of<(ir::UnaryOp)9>(0u, v5);
-      const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p-1, v6);
-      const double v9 = ir::unary_value_of<(ir::UnaryOp)4>(0u, v8);
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-      lpb[i] = v10;
-      if constexpr (kGrad) a10 += 1.0;
-      if constexpr (kGrad) v12 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a10);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)4>(0u, v8, v9, v12, a8);
-      if constexpr (kGrad) v14 = ir::binary_value_of<(ir::BinaryOp)2>(a8, -0x1.0000000000000p-1);
-      if constexpr (kGrad) v16 = ir::binary_value_of<(ir::BinaryOp)2>(v14, 0x1.0000000000000p+1);
-      if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v5);
-      if constexpr (kGrad) v18[i] = ir::binary_value_of<(ir::BinaryOp)3>(v17, xb[1][i]);
-      if constexpr (kGrad) v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v5);
-      if constexpr (kGrad) v21 = (v5 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v22 = (v21 != 0.0) ? v17 : v18[i];
-      if constexpr (kGrad) v23 = ir::binary_value_of<(ir::BinaryOp)2>(v19, v22);
-      if constexpr (kGrad) gb[1][i] += v23;
-    }
-    if (act & 1u) {
-      STANLI_LANES
-      for (int i = 0; i < nb; ++i) {
-        if constexpr (kGrad) gb[0][i] += v18[i];
+      double x[kArgs];
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
+      double g[kArgs] = {};
+      lpb[i] = v0<kGrad>(x, pre, g, act);
+      if constexpr (kGrad) {
+        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
-  // rayleigh_cdf_element_1, 1 ops once per call
-  template <bool kGrad>
-  static bool v1_prologue(const double* x, double* pre) {
-    bool ok = true;
-    const double r4 = 1.0 / x[1];
-    pre[0] = r4; pre[1] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); pre[2] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[1])); ok &= std::isnormal(r4);
-    return ok;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v5 = ir::binary_value_of<(ir::BinaryOp)2>(x[0], pre[0]);
-    const double v6 = ir::unary_value_of<(ir::UnaryOp)9>(0u, v5);
-    const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p-1, v6);
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)4>(0u, v8);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-    if constexpr (kGrad) {
-      double a8 = 0.0;
-      double a10 = 0.0;
-      a10 += 1.0;
-      const double v12 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a10);
-      ir::unary_pullback_of<(ir::UnaryOp)4>(0u, v8, v9, v12, a8);
-      const double v14 = ir::binary_value_of<(ir::BinaryOp)2>(a8, -0x1.0000000000000p-1);
-      const double v16 = ir::binary_value_of<(ir::BinaryOp)2>(v14, 0x1.0000000000000p+1);
-      const double v17 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v5);
-      const double v18 = ir::binary_value_of<(ir::BinaryOp)2>(v17, pre[0]);
-      if (act & 0x1u) g[0] += v18;
-      const double v19 = (act & 0x2u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v5)) : 0.0;
-      const double v21 = (act & 0x2u) ? ((v5 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v22 = (act & 0x2u) ? ((v21 != 0.0) ? v17 : v18) : 0.0;
-      const double v23 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v19, v22)) : 0.0;
-      if (act & 0x2u) g[1] += v23;
-    } else {
-      (void)g;
-    }
-    return v10;
-  }
-  template <bool kGrad>
-  static void v1_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] int recip_ovf = 0;
-    [[maybe_unused]] alignas(64) double v18[kB];
-    (void)gb;
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a8 = 0.0;
-      [[maybe_unused]] double a10 = 0.0;
-      [[maybe_unused]] double v12 = 0.0;
-      [[maybe_unused]] double v14 = 0.0;
-      [[maybe_unused]] double v16 = 0.0;
-      [[maybe_unused]] double v17 = 0.0;
-      [[maybe_unused]] double v19 = 0.0;
-      [[maybe_unused]] double v21 = 0.0;
-      [[maybe_unused]] double v22 = 0.0;
-      [[maybe_unused]] double v23 = 0.0;
-      const double v5 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], pre[0]);
-      recip_ovf |= ((std::fabs(xb[0][i]) > pre[1]) || (std::fabs(xb[0][i]) < pre[2] && xb[0][i] != 0.0)) ? 1 : 0;
-      const double v6 = ir::unary_value_of<(ir::UnaryOp)9>(0u, v5);
-      const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p-1, v6);
-      const double v9 = ir::unary_value_of<(ir::UnaryOp)4>(0u, v8);
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-      lpb[i] = v10;
-      if constexpr (kGrad) a10 += 1.0;
-      if constexpr (kGrad) v12 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a10);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)4>(0u, v8, v9, v12, a8);
-      if constexpr (kGrad) v14 = ir::binary_value_of<(ir::BinaryOp)2>(a8, -0x1.0000000000000p-1);
-      if constexpr (kGrad) v16 = ir::binary_value_of<(ir::BinaryOp)2>(v14, 0x1.0000000000000p+1);
-      if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v5);
-      if constexpr (kGrad) v18[i] = ir::binary_value_of<(ir::BinaryOp)2>(v17, pre[0]);
-      if constexpr (kGrad) recip_ovf |= ((std::fabs(v17) > pre[1]) || (std::fabs(v17) < pre[2] && v17 != 0.0)) ? 1 : 0;
-      if constexpr (kGrad) v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v5);
-      if constexpr (kGrad) v21 = (v5 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v22 = (v21 != 0.0) ? v17 : v18[i];
-      if constexpr (kGrad) v23 = ir::binary_value_of<(ir::BinaryOp)2>(v19, v22);
-      if constexpr (kGrad) gb[1][i] += v23;
-    }
-    if (act & 1u) {
-      STANLI_LANES
-      for (int i = 0; i < nb; ++i) {
-        if constexpr (kGrad) gb[0][i] += v18[i];
-      }
-    }
-    if (__builtin_expect(recip_ovf != 0, 0)) {
-      if constexpr (kGrad)
-        for (int k = 0; k < kArgs; ++k)
-          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
-      v0_block<kGrad>(xb, pre, lpb, gb, act, nb);
-    }
-  }
-  static constexpr int kPre = 3;
+  static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  // The variant of the terms that run per element, for the kept terms and the
-  // arguments of length 1 (all of them: a call of one element).
-  static unsigned variant(unsigned keep, unsigned scalars) {
+  static unsigned variant(unsigned keep, unsigned) {
     switch (keep) {
-      case 1u: {
-        static constexpr unsigned v[4] = {0, 0, 1, 0};
-        return v[scalars];
-      }
-    }
-    return kNone;
-  }
-  // The variant of the terms that run once per call, for the kept terms and the
-  // arguments of length 1 (all of them: a call of one element).
-  static unsigned call_variant(unsigned keep, unsigned scalars) {
-    switch (keep) {
-      case 1u: {
-        static constexpr unsigned v[4] = {65535, 65535, 65535, 65535};
-        return v[scalars];
-      }
-    }
-    return kNone;
-  }
-  // Once per call: the values of the variant that read only arguments
-  // of length 1, at x.
-  template <bool kGrad>
-  static bool prologue(unsigned v, const double* x, double* pre) {
-    switch (v) {
-      case 1u:
-        return v1_prologue<kGrad>(x, pre);
-    }
-    (void)x;
-    (void)pre;
-    return true;
-  }
-  // Fallback variant with exact division when a hoisted reciprocal is not normal.
-  static unsigned fallback(unsigned v) {
-    switch (v) {
       case 1u:
         return 0u;
     }
-    return v;
+    return kNone;
   }
-  // The kept terms of one element at x, the partials of the autodiff
-  // arguments (bits of act) added into g.
+  static unsigned call_variant(unsigned, unsigned) { return kNone; }
+  template <bool kGrad>
+  static bool prologue(unsigned, const double*, double*) { return true; }
+  static unsigned fallback(unsigned v) { return v; }
   template <bool kGrad>
   static double element(unsigned v, const double* x, const double* pre,
                         double* g, unsigned act) {
@@ -344,24 +188,14 @@ struct rayleigh_cdf_family {
     }
     return 0.0;
   }
-  // The block function and the prologue of a variant that a summed
-  // call runs in blocks; one loop over the blocks calls them.
   template <bool kGrad>
   static BlockFn block_fn(unsigned v) {
     switch (v) {
       case 0u:
         return &v0_block<kGrad>;
-      case 1u:
-        return &v1_block<kGrad>;
     }
     return nullptr;
   }
   template <bool kGrad>
-  static PrologueFn prologue_fn(unsigned v) {
-    switch (v) {
-      case 1u:
-        return &v1_prologue<kGrad>;
-    }
-    return nullptr;
-  }
+  static PrologueFn prologue_fn(unsigned) { return nullptr; }
 };

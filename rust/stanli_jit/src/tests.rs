@@ -665,6 +665,12 @@ fn callouts() -> Vec<usize> {
     t[fns::BLOCK_EXP as usize] = cb_block_exp as BlockUnary as usize;
     t[fns::BLOCK_LOG1P as usize] = cb_block_log1p as BlockUnary as usize;
     t[fns::BLOCK_POW as usize] = cb_block_pow as BlockBinary as usize;
+    t[fns::BLOCK_LOG1M as usize] = cb_block_log1m as BlockUnary as usize;
+    t[fns::BLOCK_LGAMMA as usize] = cb_block_lgamma as BlockUnary as usize;
+    t[fns::BLOCK_DIGAMMA as usize] = cb_block_digamma as BlockUnary as usize;
+    t[fns::BLOCK_ERFC as usize] = cb_block_erfc as BlockUnary as usize;
+    t[fns::BLOCK_LOG1P_EXP as usize] = cb_block_log1p_exp as BlockUnary as usize;
+    t[fns::BLOCK_INV_LOGIT as usize] = cb_block_inv_logit as BlockUnary as usize;
     t
 }
 
@@ -686,6 +692,54 @@ extern "C" fn cb_block_log1p(inp: *const f64, out: *mut f64, nb: i32) {
 extern "C" fn cb_block_pow(a: *const f64, b: *const f64, out: *mut f64, nb: i32) {
     for i in 0..nb as usize {
         unsafe { *out.add(i) = (*a.add(i)).powf(*b.add(i)) };
+    }
+}
+extern "C" fn cb_block_log1m(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        unsafe { *out.add(i) = (-(*inp.add(i))).ln_1p() };
+    }
+}
+extern "C" fn cb_block_lgamma(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        // Simple test stand-in (only used in Rust unit tests without Stan Math).
+        let x = unsafe { *inp.add(i) };
+        unsafe { *out.add(i) = (x - 0.5) * x.ln() - x };
+    }
+}
+extern "C" fn cb_block_digamma(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        // Simple test stand-in (only used in Rust unit tests without Stan Math).
+        let x = unsafe { *inp.add(i) };
+        unsafe { *out.add(i) = x.ln() - 0.5 / x };
+    }
+}
+extern "C" fn cb_block_erfc(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        let x = unsafe { *inp.add(i) };
+        unsafe { *out.add(i) = (-x * x).exp() };
+    }
+}
+extern "C" fn cb_block_log1p_exp(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        let x = unsafe { *inp.add(i) };
+        let y = if x > 0.0 {
+            x + (-x).exp().ln_1p()
+        } else {
+            x.exp().ln_1p()
+        };
+        unsafe { *out.add(i) = y };
+    }
+}
+extern "C" fn cb_block_inv_logit(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        let x = unsafe { *inp.add(i) };
+        let y = if x >= 0.0 {
+            1.0 / (1.0 + (-x).exp())
+        } else {
+            let ex = x.exp();
+            ex / (1.0 + ex)
+        };
+        unsafe { *out.add(i) = y };
     }
 }
 
@@ -1428,7 +1482,7 @@ fn abi_matches_the_header() {
         "} stanli_jit_fn_id;",
         "STANLI_JIT_FN_",
     );
-    let want: [(&str, u32); 53] = [
+    let want: [(&str, u32); 59] = [
         ("CALL_KERNEL", fns::CALL_KERNEL),
         ("TAPE_GROW", fns::TAPE_GROW),
         ("REJECT", fns::REJECT),
@@ -1481,6 +1535,12 @@ fn abi_matches_the_header() {
         ("BLOCK_EXP", fns::BLOCK_EXP),
         ("BLOCK_LOG1P", fns::BLOCK_LOG1P),
         ("BLOCK_POW", fns::BLOCK_POW),
+        ("BLOCK_LOG1M", fns::BLOCK_LOG1M),
+        ("BLOCK_LGAMMA", fns::BLOCK_LGAMMA),
+        ("BLOCK_DIGAMMA", fns::BLOCK_DIGAMMA),
+        ("BLOCK_ERFC", fns::BLOCK_ERFC),
+        ("BLOCK_LOG1P_EXP", fns::BLOCK_LOG1P_EXP),
+        ("BLOCK_INV_LOGIT", fns::BLOCK_INV_LOGIT),
         ("COUNT", fns::COUNT),
     ];
     assert_eq!(ids.len(), want.len());
@@ -3196,9 +3256,108 @@ fn adj_zero_prefix_and_overwrite_lowering() {
     }
 }
 
+/// Reference implementation of the canonical 64-lane 4x2 interleaved tree
+/// Reference 64-lane 4xF64X2 plain fadd tree reduction matching
+/// `chunk_reduce_64_plain` in `runtime/src/stanlir_interp.cpp` and
+/// `Lower::chunk_reduce_64_plain_src` / `Lower::combine_plain_4x2`.
+fn chunk_reduce_64_plain_ref(buf: &[f64]) -> f64 {
+    assert_eq!(buf.len(), 64);
+    let mut s = [-0.0f64; 8];
+    for k in (0..64).step_by(8) {
+        for j in 0..8 {
+            s[j] += buf[k + j];
+        }
+    }
+    let s02 = s[0] + s[2];
+    let s13 = s[1] + s[3];
+    let s46 = s[4] + s[6];
+    let s57 = s[5] + s[7];
+    let sl0 = s02 + s46;
+    let sl1 = s13 + s57;
+    sl0 + sl1
+}
+
+/// Reference uncompensated chunk combine matching `try_combine_chunk_plain` /
+/// `Lower::fold_plain_chunk`, with scalar fallback on non-finite results.
+fn chunk_reduce_64_plain_into_ref(buf: &[f64], dst: &mut f64) {
+    let cs = chunk_reduce_64_plain_ref(buf);
+    let ns = *dst + cs;
+    if ns.is_finite() {
+        *dst = ns;
+        return;
+    }
+    for &x in buf {
+        *dst += x;
+    }
+}
+
+/// Reference uncompensated 64-lane reduction from 0.0.
+fn chunk_reduce_64_ref(buf: &[f64]) -> f64 {
+    let mut dst = 0.0f64;
+    chunk_reduce_64_plain_into_ref(buf, &mut dst);
+    dst
+}
+
+/// Reference compensated chunk combine matching `try_combine_chunk_comp` /
+/// `Lower::fold_comp_chunk`, with scalar fallback on non-finite sum or
+/// compensation.
+fn chunk_reduce_64_comp_ref(buf: &[f64], dst: &mut f64, dst_comp: &mut f64) {
+    let cs = chunk_reduce_64_plain_ref(buf);
+    let ns = *dst + cs;
+    let bb = ns - *dst;
+    let err = (*dst - (ns - bb)) + (cs - bb);
+    let ne = *dst_comp + err;
+    if ns.is_finite() && ne.is_finite() {
+        *dst = ns;
+        *dst_comp = ne;
+    } else {
+        for &x in buf {
+            fold_add_ref(dst, x, dst_comp);
+        }
+    }
+}
+
+/// Reference Knuth two-sum fold matching `fold_add` / `Lower::two_sum`.
+fn fold_add_ref(c: &mut f64, x: f64, e: &mut f64) {
+    let s = *c + x;
+    if s.is_finite() {
+        let xp = s - *c;
+        let cp = s - xp;
+        *e += (*c - cp) + (x - xp);
+    }
+    *c = s;
+}
+
+/// Reference 64-lane chunk + scalar-tail reduction over `terms`.
+fn reduce_chunks_ref(terms: &[f64], compensated: bool) -> (f64, f64) {
+    let mut s = 0.0f64;
+    let mut e = 0.0f64;
+    let mut i = 0usize;
+    while i + 64 <= terms.len() {
+        if compensated {
+            chunk_reduce_64_comp_ref(&terms[i..i + 64], &mut s, &mut e);
+        } else {
+            chunk_reduce_64_plain_into_ref(&terms[i..i + 64], &mut s);
+        }
+        i += 64;
+    }
+    for &x in &terms[i..] {
+        if compensated {
+            fold_add_ref(&mut s, x, &mut e);
+        } else {
+            s += x;
+        }
+    }
+    if compensated {
+        s += e;
+        e = 0.0;
+    }
+    (s, e)
+}
+
 #[test]
 fn for_block_simd_math_and_tail_match_scalar() {
-    use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
     for &compensated in &[false, true] {
         for &n in &[0usize, 1, 8, 64, 65, 70, 130] {
             let mut b = Builder::default();
@@ -3229,10 +3388,10 @@ fn for_block_simd_math_and_tail_match_scalar() {
                 }
                 vec![]
             });
-            // Mark the For op with FOR_BLOCK.
+            // Mark the For op with FOR_BLOCK | FOR_CHUNK_REDUCE.
             for oi in loop_idx_before..b.ops.len() {
                 if b.ops[oi].kind == op::FOR {
-                    b.ops[oi].law |= FOR_BLOCK;
+                    b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
                 }
             }
             b.entries[0] = fwd;
@@ -3245,18 +3404,45 @@ fn for_block_simd_math_and_tail_match_scalar() {
             let mut t2 = TestFrame::new(&b, 0, data.clone(), &table);
             assert_eq!(t0.run(&j0, 0), 0);
             assert_eq!(t2.run(&j2, 0), 0);
-            assert_eq!(
-                t0.f.lp.to_bits(),
-                t2.f.lp.to_bits(),
-                "n={n} comp={compensated}: lp {} vs {}",
-                t0.f.lp,
-                t2.f.lp
-            );
-            assert_eq!(
-                t0.f.lp_comp.to_bits(),
-                t2.f.lp_comp.to_bits(),
-                "n={n} comp={compensated}: lp_comp"
-            );
+            if n < 64 {
+                assert_eq!(
+                    t0.f.lp.to_bits(),
+                    t2.f.lp.to_bits(),
+                    "n={n} comp={compensated}: lp {} vs {}",
+                    t0.f.lp,
+                    t2.f.lp
+                );
+                assert_eq!(
+                    t0.f.lp_comp.to_bits(),
+                    t2.f.lp_comp.to_bits(),
+                    "n={n} comp={compensated}: lp_comp"
+                );
+            } else {
+                let terms: Vec<f64> = data[..n]
+                    .iter()
+                    .map(|&xi| {
+                        let l = xi.ln();
+                        let e = (l * 0.5).exp();
+                        let lp1 = e.ln_1p();
+                        let rt = (lp1 * lp1 + 0.5).sqrt();
+                        let pw = rt.powf(2.0);
+                        l - (1.0 / pw)
+                    })
+                    .collect();
+                let (want_lp, want_comp) = reduce_chunks_ref(&terms, compensated);
+                assert_eq!(
+                    t2.f.lp.to_bits(),
+                    want_lp.to_bits(),
+                    "n={n} comp={compensated}: lp {} vs {}",
+                    t2.f.lp,
+                    want_lp
+                );
+                assert_eq!(
+                    t2.f.lp_comp.to_bits(),
+                    want_comp.to_bits(),
+                    "n={n} comp={compensated}: lp_comp"
+                );
+            }
             assert_eq!(t0.vals.len(), t2.vals.len());
             for (k, (&a, &c)) in t0.vals.iter().zip(t2.vals.iter()).enumerate() {
                 assert_eq!(
@@ -3266,7 +3452,7 @@ fn for_block_simd_math_and_tail_match_scalar() {
                 );
             }
             if !compensated && n >= 64 {
-                // Also test FLAG_FAST_MODE (2-wide F64X2 reduction).
+                // Also test FLAG_FAST_MODE (must match default-mode chunk reduction bit-for-bit).
                 let opt = Options {
                     abi_version: ABI_VERSION,
                     flags: crate::FLAG_FAST_MODE,
@@ -3321,7 +3507,7 @@ fn for_block_simd_math_and_tail_match_scalar() {
 
 #[test]
 fn for_block_simd_mid_block_reject() {
-    use crate::slr1_gen::FOR_BLOCK;
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
     for &fail_lane in &[0usize, 5, 63, 64, 129] {
         let n = 130usize;
         let mut b = Builder::default();
@@ -3355,34 +3541,59 @@ fn for_block_simd_mid_block_reject() {
         });
         for oi in loop_idx_before..b.ops.len() {
             if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
             }
         }
         b.entries[0] = fwd;
-        let mut data: Vec<f64> = (0..n).map(|k| 1.0 + 0.25 * (k as f64)).collect();
-        data[fail_lane] = -3.0;
+        // Use non-dyadic inputs so any change in association before the failure
+        // is caught bit-for-bit.
+        let mut data: Vec<f64> = (0..n).map(|k| 1.1 + 0.13 * (k as f64)).collect();
+        data[fail_lane] = -3.1;
         let slr = b.serialize(&offsets());
         let table = callouts();
         let j0 = jit(&slr, 0);
         let j2 = jit(&slr, 2);
         let n_adj = b.functions[fwd as usize].n_adj;
         let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
-        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data.clone(), &table);
         assert_eq!(t0.run(&j0, 0), 1);
         assert_eq!(t2.run(&j2, 0), 1);
         assert_eq!(
             t0.f.lp.to_bits(),
             t2.f.lp.to_bits(),
-            "fail_lane={fail_lane}: lp {} vs {}",
+            "fail_lane={fail_lane}: O0 vs O2 lp {} vs {}",
             t0.f.lp,
             t2.f.lp
+        );
+        // Compute expected lp: full chunks before fail_lane use chunk_reduce_64_ref
+        // (for pre then post), and the failing chunk replays in scalar trip order.
+        let mut want_lp = 0.0f64;
+        let full_chunks = fail_lane / 64;
+        for c in 0..full_chunks {
+            let base = c * 64;
+            let pre: Vec<f64> = (base..base + 64).map(|k| 10.0 + data[k]).collect();
+            let post: Vec<f64> = (base..base + 64).map(|k| 100.0 + data[k]).collect();
+            chunk_reduce_64_plain_into_ref(&pre, &mut want_lp);
+            chunk_reduce_64_plain_into_ref(&post, &mut want_lp);
+        }
+        for &v in &data[(full_chunks * 64)..fail_lane] {
+            want_lp += 10.0 + v;
+            want_lp += 100.0 + v;
+        }
+        want_lp += 10.0 + data[fail_lane]; // pre write before throw in failing trip
+        assert_eq!(
+            t2.f.lp.to_bits(),
+            want_lp.to_bits(),
+            "fail_lane={fail_lane}: lp {} vs expected {}",
+            t2.f.lp,
+            want_lp
         );
     }
 }
 
 #[test]
 fn for_block_simd_fused_fwdbwd() {
-    use crate::slr1_gen::FOR_BLOCK;
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
     for &n in &[64usize, 70] {
         let mut b = Builder::default();
         let fwd = b.begin_function();
@@ -3449,7 +3660,7 @@ fn for_block_simd_fused_fwdbwd() {
         b.cells(fwd, &cell_vs);
         for oi in loop_idx_before..b.ops.len() {
             if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
             }
         }
         b.entries[0] = fwd;
@@ -3467,14 +3678,43 @@ fn for_block_simd_fused_fwdbwd() {
         assert_eq!(t0.run(&j0, 0), 0, "t0 errors: {:?}", t0.errors);
         assert_eq!(t2.run(&j2, 0), 0, "t2 errors: {:?}", t2.errors);
         assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "n={n} lp");
-        // Outer parameter cells (x[0..n] and sigma at index n) must match bit-for-bit.
-        for k in 0..=n {
+        // Per-element vector adjoints x[0..n] must match scalar bit-for-bit;
+        // broadcast scalar adjoint sigma (index n) uses canonical 64-lane chunk
+        // reduction for n >= 64 and exact scalar order for n < 64.
+        for k in 0..n {
             assert_eq!(
                 t0.adj[k].to_bits(),
                 t2.adj[k].to_bits(),
                 "n={n} adj[{k}] {} vs {}",
                 t0.adj[k],
                 t2.adj[k]
+            );
+        }
+        if n < 64 {
+            assert_eq!(
+                t0.adj[n].to_bits(),
+                t2.adj[n].to_bits(),
+                "n={n} adj[{n}] {} vs {}",
+                t0.adj[n],
+                t2.adj[n]
+            );
+        } else {
+            let sigma_v = 1.7f64;
+            let d_sigma_terms: Vec<f64> = (0..n)
+                .map(|k| {
+                    let xi = -1.5 + 0.07 * (k as f64);
+                    let z = xi / sigma_v;
+                    let d_z = -0.5 * (2.0 * z);
+                    -(d_z * xi) / (sigma_v * sigma_v)
+                })
+                .collect();
+            let (want_sigma, _) = reduce_chunks_ref(&d_sigma_terms, false);
+            assert_eq!(
+                t2.adj[n].to_bits(),
+                want_sigma.to_bits(),
+                "n={n} adj[{n}] {} vs {}",
+                t2.adj[n],
+                want_sigma
             );
         }
     }
@@ -3534,57 +3774,81 @@ fn for_block_simd_to_i32_invalid_throws() {
 /// (not turn into NaN via Inf - Inf in two_sum).
 #[test]
 fn for_block_simd_two_sum_inf_stays_inf() {
-    use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
     for &force_soa in &[false, true] {
-        let n = 64usize;
-        let mut b = Builder::default();
-        let fwd = b.begin_function();
-        let x = b.arg(n as i32, 0);
-        let acc = b.arg(1, n as u32);
-        let lo = b.konst(0.0);
-        let hi = b.konst((n - 1) as f64);
-        let one = b.konst(1.0);
-        let loop_idx_before = b.ops.len();
-        b.for_loop(lo, hi, &[], |b, iv, _| {
-            let xi = b.extract(x, iv);
-            if force_soa {
-                let _l = b.unary(un::LOG, one);
+        for &case in &[0usize, 1, 2] {
+            let n = 64usize;
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let x = b.arg(n as i32, 0);
+            let acc = b.arg(1, n as u32);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let one = b.konst(1.0);
+            let loop_idx_before = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                if force_soa {
+                    let _l = b.unary(un::LOG, one);
+                }
+                b.target_add(xi);
+                b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+                b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[acc, xi], &[], 0, 0, 0);
+                b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+                vec![]
+            });
+            b.cells(fwd, &[acc]);
+            // Give acc a compensation cell.
+            let comp_at = b.functions[fwd as usize].n_adj;
+            b.functions[fwd as usize].cells.push(comp_at);
+            b.functions[fwd as usize].n_adj += 1;
+            b.functions[fwd as usize].comp = vec![1, crate::slr1::NONE];
+            for oi in loop_idx_before..b.ops.len() {
+                if b.ops[oi].kind == op::FOR {
+                    b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                }
             }
-            b.target_add(xi);
-            b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
-            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[acc, xi], &[], 0, 0, 0);
-            b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
-            vec![]
-        });
-        b.cells(fwd, &[acc]);
-        // Give acc a compensation cell.
-        let comp_at = b.functions[fwd as usize].n_adj;
-        b.functions[fwd as usize].cells.push(comp_at);
-        b.functions[fwd as usize].n_adj += 1;
-        b.functions[fwd as usize].comp = vec![1, crate::slr1::NONE];
-        for oi in loop_idx_before..b.ops.len() {
-            if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+            b.entries[0] = fwd;
+            let mut data = match case {
+                0 => vec![f64::INFINITY; n],
+                1 => {
+                    let mut v = vec![0.0; n];
+                    v[0] = f64::INFINITY;
+                    v[1] = f64::NEG_INFINITY;
+                    v
+                }
+                _ => {
+                    let mut v = vec![1.0; n];
+                    v[7] = f64::NAN;
+                    v
+                }
+            };
+            data.push(0.0);
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+            let n_adj = b.functions[fwd as usize].n_adj;
+            let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+            let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+            assert_eq!(t0.run(&j0, 0), 0);
+            assert_eq!(t2.run(&j2, 0), 0);
+            if case == 0 {
+                assert_eq!(t0.f.lp, f64::INFINITY, "soa={force_soa} case=0 O0 lp");
+                assert_eq!(t2.f.lp, f64::INFINITY, "soa={force_soa} case=0 O2 lp");
+                assert_eq!(t0.f.lp_comp.to_bits(), t2.f.lp_comp.to_bits());
+                assert_eq!(t0.adj[0], f64::INFINITY, "soa={force_soa} case=0 O0 adj");
+                assert_eq!(t2.adj[0], f64::INFINITY, "soa={force_soa} case=0 O2 adj");
+                assert_eq!(t0.adj[1].to_bits(), t2.adj[1].to_bits());
+            } else {
+                assert!(t0.f.lp.is_nan(), "soa={force_soa} case={case} O0 lp NaN");
+                assert!(t2.f.lp.is_nan(), "soa={force_soa} case={case} O2 lp NaN");
+                assert_eq!(t0.f.lp_comp.to_bits(), t2.f.lp_comp.to_bits());
+                assert!(t0.adj[0].is_nan(), "soa={force_soa} case={case} O0 adj NaN");
+                assert!(t2.adj[0].is_nan(), "soa={force_soa} case={case} O2 adj NaN");
+                assert_eq!(t0.adj[1].to_bits(), t2.adj[1].to_bits());
             }
         }
-        b.entries[0] = fwd;
-        let mut data = vec![f64::INFINITY; n];
-        data.push(0.0);
-        let slr = b.serialize(&offsets());
-        let table = callouts();
-        let j0 = jit(&slr, 0);
-        let j2 = jit(&slr, 2);
-        let n_adj = b.functions[fwd as usize].n_adj;
-        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
-        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
-        assert_eq!(t0.run(&j0, 0), 0);
-        assert_eq!(t2.run(&j2, 0), 0);
-        assert_eq!(t0.f.lp, f64::INFINITY, "soa={force_soa} scalar lp");
-        assert_eq!(t2.f.lp, f64::INFINITY, "soa={force_soa} simd lp");
-        assert_eq!(t0.f.lp_comp.to_bits(), t2.f.lp_comp.to_bits());
-        assert_eq!(t0.adj[0], f64::INFINITY, "soa={force_soa} scalar adj");
-        assert_eq!(t2.adj[0], f64::INFINITY, "soa={force_soa} simd adj");
-        assert_eq!(t0.adj[1].to_bits(), t2.adj[1].to_bits());
     }
 }
 
@@ -3718,7 +3982,7 @@ fn for_block_simd_soa_pure_if_iv_yield() {
 /// and compensated +1 over 64 trips leaves compensation 64.0).
 #[test]
 fn for_block_simd_mixed_comp_shadow_writes() {
-    use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
     for &force_soa in &[false, true] {
         let n = 64usize;
         let mut b = Builder::default();
@@ -3746,7 +4010,7 @@ fn for_block_simd_mixed_comp_shadow_writes() {
         b.functions[fwd as usize].comp = vec![1, crate::slr1::NONE];
         for oi in loop_idx_before..b.ops.len() {
             if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
             }
         }
         b.entries[0] = fwd;
@@ -3761,9 +4025,13 @@ fn for_block_simd_mixed_comp_shadow_writes() {
         t2.adj[0] = 1e16;
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
-        assert_eq!(t0.adj[1], 64.0, "soa={force_soa} scalar comp");
-        assert_eq!(t2.adj[1], 64.0, "soa={force_soa} simd comp");
-        assert_eq!(t0.adj[0].to_bits(), t2.adj[0].to_bits());
+        // Under FOR_CHUNK_REDUCE, both O0 and O2 use canonical 64-lane chunk
+        // reduction: plain 1e16 + 64.0 = 1e16 + 64.0, then compensated
+        // fold_comp_pair(1e16 + 64.0, 0.0, 64.0, 0.0) = (1e16 + 128.0, 0.0).
+        assert_eq!(t0.adj[0], 1e16 + 128.0, "soa={force_soa} O0 adj");
+        assert_eq!(t0.adj[1], 0.0, "soa={force_soa} O0 comp");
+        assert_eq!(t2.adj[0], 1e16 + 128.0, "soa={force_soa} simd adj");
+        assert_eq!(t2.adj[1], 0.0, "soa={force_soa} simd comp");
     }
 }
 
@@ -3772,7 +4040,7 @@ fn for_block_simd_mixed_comp_shadow_writes() {
 /// 1e16, never regrouping 1+1=2 before adding to 1e16).
 #[test]
 fn for_block_simd_repeated_dst_in_binary_rule() {
-    use crate::slr1_gen::FOR_BLOCK;
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
     for &force_soa in &[false, true] {
         let n = 64usize;
         let mut b = Builder::default();
@@ -3801,7 +4069,7 @@ fn for_block_simd_repeated_dst_in_binary_rule() {
         b.cells(fwd, &[acc]);
         for oi in loop_idx_before..b.ops.len() {
             if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
             }
         }
         b.entries[0] = fwd;
@@ -3816,8 +4084,10 @@ fn for_block_simd_repeated_dst_in_binary_rule() {
         t2.adj[0] = 1e16;
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
-        assert_eq!(t0.adj[0], 1e16, "soa={force_soa} scalar");
-        assert_eq!(t2.adj[0], 1e16, "soa={force_soa} simd");
+        // Under FOR_CHUNK_REDUCE, both O0 and O2 reduce each operand's 64 ones
+        // -> 64.0, so 1e16 + 64.0 + 64.0 = 1e16 + 128.0 in both reg-fused and SoA.
+        assert_eq!(t0.adj[0], 1e16 + 128.0, "soa={force_soa} O0");
+        assert_eq!(t2.adj[0], 1e16 + 128.0, "soa={force_soa} simd");
     }
 }
 
@@ -3825,7 +4095,7 @@ fn for_block_simd_repeated_dst_in_binary_rule() {
 /// association relative to scalar/interpreter execution.
 #[test]
 fn for_block_simd_fast_mode_parity() {
-    use crate::slr1_gen::FOR_BLOCK;
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
     for &force_soa in &[false, true] {
         let n = 64usize;
         let mut b = Builder::default();
@@ -3845,17 +4115,17 @@ fn for_block_simd_fast_mode_parity() {
         });
         for oi in loop_idx_before..b.ops.len() {
             if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
             }
         }
         b.entries[0] = fwd;
         let mut data = Vec::with_capacity(n);
         for _ in 0..16 {
-            data.extend_from_slice(&[1e16, 1.0, -1e16, 1.0]);
+            data.extend_from_slice(&[1e16, -1e16, 1.0, 1.0]);
         }
         let slr = b.serialize(&offsets());
         let table = callouts();
-        let j0 = jit(&slr, 0);
+        let j_def = jit(&slr, 2);
         let opt = Options {
             abi_version: ABI_VERSION,
             flags: crate::FLAG_VERIFY_IR | crate::FLAG_FAST_MODE,
@@ -3881,12 +4151,156 @@ fn for_block_simd_fast_mode_parity() {
         unsafe { crate::stanli_jit_code_free(&mut code) };
         assert_eq!(rc, 0, "install fast_mode failed");
         let j2 = Jit { exec };
-        let mut t0 = TestFrame::new(&b, 0, data.clone(), &table);
-        let mut t2 = TestFrame::new(&b, 0, data, &table);
+        let mut t_def = TestFrame::new(&b, 0, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, 0, data.clone(), &table);
+        assert_eq!(t_def.run(&j_def, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        // Canonical 64-lane 4xF64X2 plain fadd chunk reduction must match
+        // bit-for-bit between default O2 and FLAG_FAST_MODE O2.
+        let want = chunk_reduce_64_ref(&data[..64]);
+        assert_eq!(
+            t_def.f.lp.to_bits(),
+            want.to_bits(),
+            "soa={force_soa} O2 default"
+        );
+        assert_eq!(
+            t2.f.lp.to_bits(),
+            want.to_bits(),
+            "soa={force_soa} fast simd"
+        );
+    }
+}
+
+/// Overflow safety (cold sequential fallback) + cross-chunk compensated
+/// two_sum: verifies DBL_MAX/-DBL_MAX in lanes (0,1,8,9) and (0,2,8,10) -> 0.0
+/// at N=64, and cross-chunk cancellation (1e16 in chunk 0, 1.0 in chunk 1,
+/// -1e16 in chunk 2; plus 1e16/-1e16/1.0 across chunks 0/1/2) -> exact 1.0 at
+/// N=256 with K_COMPENSATED, bit-identical across O0/O2 and reg-fused/SoA.
+/// (Per TESTING.md PR #752 contract `|y - t| <= 20 * U * S`, intra-chunk
+/// 64-lane 4xF64X2 plain fadd is ~10x more accurate than sequential sum;
+/// outer two_sum handles cross-chunk cancellation.)
+#[test]
+fn for_block_simd_cancellation_and_overflow() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
+    for &force_soa in &[false, true] {
+        for &comp in &[false, true] {
+            let n = 64usize;
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let x = b.arg(n as i32, 0);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let one = b.konst(1.0);
+            let from = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                if force_soa {
+                    let _l = b.unary(un::LOG, one);
+                }
+                let xi = b.extract(x, iv);
+                b.target_add(xi);
+                if comp {
+                    b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+                }
+                vec![]
+            });
+            for oi in from..b.ops.len() {
+                if b.ops[oi].kind == op::FOR {
+                    b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                }
+            }
+            b.entries[0] = fwd;
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+
+            // Case 1a: DBL_MAX, -DBL_MAX in lanes 0, 1, 8, 9 -> 0.0 (no Inf/NaN).
+            let mut d1 = vec![0.0; n];
+            d1[0] = f64::MAX;
+            d1[1] = -f64::MAX;
+            d1[8] = f64::MAX;
+            d1[9] = -f64::MAX;
+            let mut t0 = TestFrame::new(&b, 0, d1.clone(), &table);
+            let mut t2 = TestFrame::new(&b, 0, d1, &table);
+            assert_eq!(t0.run(&j0, 0), 0);
+            assert_eq!(t2.run(&j2, 0), 0);
+            assert_eq!(t0.f.lp + t0.f.lp_comp, 0.0);
+            assert_eq!(t2.f.lp + t2.f.lp_comp, 0.0);
+            assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits());
+
+            // Case 1b: DBL_MAX, -DBL_MAX in lanes 0, 2, 8, 10 -> 0.0 (no Inf/NaN).
+            let mut d1b = vec![0.0; n];
+            d1b[0] = f64::MAX;
+            d1b[2] = -f64::MAX;
+            d1b[8] = f64::MAX;
+            d1b[10] = -f64::MAX;
+            let mut t0 = TestFrame::new(&b, 0, d1b.clone(), &table);
+            let mut t2 = TestFrame::new(&b, 0, d1b, &table);
+            assert_eq!(t0.run(&j0, 0), 0);
+            assert_eq!(t2.run(&j2, 0), 0);
+            assert_eq!(t0.f.lp + t0.f.lp_comp, 0.0);
+            assert_eq!(t2.f.lp + t2.f.lp_comp, 0.0);
+            assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits());
+        }
+
+        // Case 2: Cross-chunk cancellation at N=256 with K_COMPENSATED via
+        // outer two_sum (once per 64-lane chunk).
+        let n = 256usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            b.target_add(xi);
+            b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+            vec![]
+        });
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+            }
+        }
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+
+        // 2a: 1e16 in chunk 0, -1e16 in chunk 1, 1.0 in chunk 2 -> exact 1.0.
+        let mut d2a = vec![0.0; n];
+        d2a[0] = 1e16;
+        d2a[64] = -1e16;
+        d2a[128] = 1.0;
+        let mut t0 = TestFrame::new(&b, 0, d2a.clone(), &table);
+        let mut t2 = TestFrame::new(&b, 0, d2a, &table);
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
-        assert_eq!(t0.f.lp, 1.0, "soa={force_soa} scalar");
-        assert_eq!(t2.f.lp, 1.0, "soa={force_soa} fast simd");
+        assert_eq!(t0.f.lp + t0.f.lp_comp, 1.0);
+        assert_eq!(t2.f.lp + t2.f.lp_comp, 1.0);
+        assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits());
+        assert_eq!(t0.f.lp_comp.to_bits(), t2.f.lp_comp.to_bits());
+
+        // 2b: 1e16 in chunk 0, 1.0 in chunk 1, -1e16 in chunk 2 -> exact 1.0
+        // (exercises outer two_sum error preservation across chunks).
+        let mut d2b = vec![0.0; n];
+        d2b[0] = 1e16;
+        d2b[64] = 1.0;
+        d2b[128] = -1e16;
+        let mut t0 = TestFrame::new(&b, 0, d2b.clone(), &table);
+        let mut t2 = TestFrame::new(&b, 0, d2b, &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.f.lp + t0.f.lp_comp, 1.0);
+        assert_eq!(t2.f.lp + t2.f.lp_comp, 1.0);
+        assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits());
+        assert_eq!(t0.f.lp_comp.to_bits(), t2.f.lp_comp.to_bits());
     }
 }
 
@@ -4003,6 +4417,11 @@ fn for_block_simd_adj_overwrite_outer() {
         });
         b.cells(fwd, &[acc]);
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let slr = b.serialize(&offsets());
         let table = callouts();
@@ -4054,6 +4473,11 @@ fn for_block_simd_adj_overwrite_local_cell() {
         });
         b.cells(fwd, &cell_vs);
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let data: Vec<f64> = (0..n).map(|k| 0.25 * (k as f64)).collect();
         let want: f64 = data.iter().fold(0.0, |s, &v| s + (1.0 + v));
@@ -4129,6 +4553,11 @@ fn for_block_simd_select_route_keeps_negative_zero() {
         });
         b.cells(fwd, &cell_vs);
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let mut data: Vec<f64> = (0..n).map(|k| 1.0 + (k as f64)).collect();
         data.push(0.0);
@@ -4198,6 +4627,11 @@ fn for_block_simd_select_route_compensated_keeps_negative_zero() {
         b.cells(fwd, &[acc, acc_comp]);
         b.functions[fwd as usize].comp = vec![1, NONE];
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let mut data: Vec<f64> = (0..n).map(|k| 1.0 + (k as f64)).collect();
         data.push(0.0);
@@ -4305,6 +4739,11 @@ fn for_block_simd_outer_scalar_block_math() {
             vec![]
         });
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let slr = b.serialize(&offsets());
         let table = callouts();
@@ -4314,7 +4753,14 @@ fn for_block_simd_outer_scalar_block_math() {
         let mut t2 = TestFrame::new(&b, 0, vec![0.02096], &table);
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
-        assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "sub={sub}");
+        let x = 0.02096f64;
+        let y = match sub {
+            un::LOG => x.ln(),
+            un::EXP => x.exp(),
+            _ => x.ln_1p(),
+        };
+        let want = chunk_reduce_64_ref(&[y; 64]);
+        assert_eq!(t2.f.lp.to_bits(), want.to_bits(), "sub={sub}");
     }
 }
 
@@ -4414,6 +4860,11 @@ fn for_block_simd_aliased_local_cells() {
         // Both values share cell 0 (one storage offset).
         b.functions[fwd as usize].val_to_cell[zs.1 as usize] = 0;
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let data: Vec<f64> = (0..n).map(|k| k as f64).collect();
         let slr = b.serialize(&offsets());
@@ -4458,6 +4909,11 @@ fn for_block_simd_overlapping_index_dsts() {
         });
         b.cells(fwd, &[g]);
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let slr = b.serialize(&offsets());
         let table = callouts();
@@ -4480,6 +4936,1107 @@ fn for_block_simd_overlapping_index_dsts() {
                 "soa={force_soa} adj[{k}] {} vs {}",
                 t0.adj[k],
                 t2.adj[k]
+            );
+        }
+    }
+}
+
+/// Codex R2 Must-Fix #1: split-accumulator overflow `[DBL_MAX, -DBL_MAX,
+/// DBL_MAX, -DBL_MAX]` at lanes `(0, 2, 8, 10)` and `(0, 1, 8, 9)` (both
+/// triggering cold sequential fallback -> exact 0.0) plus N=256 cross-chunk
+/// cancellation `(1e16, 1.0, -1e16)` across chunks 0/1/2 (exact 1.0 via outer
+/// two_sum) in both reg-fused and SoA paths (with `AdjAccum::Index` to verify
+/// overflow replay does not double-write).
+#[test]
+fn for_block_simd_chunk_overflow_and_split_cancel() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
+    for &force_soa in &[false, true] {
+        for &n in &[64usize, 256] {
+            for &comp in &[false, true] {
+                for &pattern in &[0usize, 1, 2] {
+                    if pattern == 2 && (n < 256 || !comp) {
+                        continue;
+                    }
+                    let mut b = Builder::default();
+                    let fwd = b.begin_function();
+                    let x = b.arg(n as i32, 0);
+                    let g = b.arg(n as i32, n as u32);
+                    let one = b.konst(1.0);
+                    let lo = b.konst(0.0);
+                    let hi = b.konst((n - 1) as f64);
+                    let from = b.ops.len();
+                    b.for_loop(lo, hi, &[], |b, iv, _| {
+                        if force_soa {
+                            let _l = b.unary(un::LOG, one);
+                        }
+                        let xi = b.extract(x, iv);
+                        let oi = b.ops.len();
+                        b.target_add(xi);
+                        if comp {
+                            b.ops[oi].flags |= K_COMPENSATED;
+                        }
+                        b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[g, one, iv], &[], 0, 0, 0);
+                        vec![]
+                    });
+                    b.cells(fwd, &[g]);
+                    mark_for_block(&mut b, from);
+                    for oi in from..b.ops.len() {
+                        if b.ops[oi].kind == op::FOR {
+                            b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                        }
+                    }
+                    b.entries[0] = fwd;
+                    let mut data = vec![0.0; 2 * n];
+                    if pattern == 0 {
+                        data[0] = f64::MAX;
+                        data[2] = -f64::MAX;
+                        data[8] = f64::MAX;
+                        data[10] = -f64::MAX;
+                    } else if pattern == 1 {
+                        data[0] = f64::MAX;
+                        data[1] = -f64::MAX;
+                        data[8] = f64::MAX;
+                        data[9] = -f64::MAX;
+                    } else {
+                        data[0] = 1e16;
+                        data[64] = 1.0;
+                        data[128] = -1e16;
+                    }
+                    let want = if pattern == 2 { 1.0 } else { 0.0 };
+                    let slr = b.serialize(&offsets());
+                    let table = callouts();
+                    let j2 = jit(&slr, 2);
+                    let n_adj = b.functions[fwd as usize].n_adj;
+                    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+                    assert_eq!(t2.run(&j2, 0), 0);
+                    let got = t2.f.lp + if comp { t2.f.lp_comp } else { 0.0 };
+                    assert_eq!(
+                        got, want,
+                        "soa={force_soa} n={n} comp={comp} pat={pattern}: got={got} want={want}"
+                    );
+                    // Verify AdjAccum::Index was written exactly once per lane (not double-applied).
+                    for (k, &v) in t2.adj.iter().enumerate().take(n) {
+                        assert_eq!(
+                            v.to_bits(),
+                            1.0f64.to_bits(),
+                            "soa={force_soa} n={n} comp={comp} pat={pattern}: adj[{k}]={v}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Codex R2 Should-Fix: non-chunk SoA `SelectRoute` shadow flush must use
+/// per-lane masks so untaken lanes do not run `two_sum` with `-0.0` (which
+/// would flip initial `comp = -0.0` to `+0.0` before a later taken `+Inf`).
+#[test]
+fn for_block_simd_select_route_per_lane_mask_non_chunk() {
+    use crate::slr1_gen::{adj, K_COMPENSATED};
+    let n = 64usize;
+    let mut b = Builder::default();
+    let fwd = b.begin_function();
+    let cond = b.arg(n as i32, 0);
+    let seed = b.arg(n as i32, n as u32);
+    let dst = b.arg(1, (2 * n) as u32);
+    let one = b.konst(1.0);
+    let lo = b.konst(0.0);
+    let hi = b.konst((n - 1) as f64);
+    let from = b.ops.len();
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        // Force SoA path without FOR_CHUNK_REDUCE.
+        let _l = b.unary(un::LOG, one);
+        let ci = b.extract(cond, iv);
+        let si = b.extract(seed, iv);
+        let oi = b.ops.len();
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::SELECT_ROUTE,
+            0,
+            &[dst, ci, si],
+            &[],
+            0,
+            0,
+            1,
+        );
+        b.ops[oi].flags |= K_COMPENSATED;
+        vec![]
+    });
+    // Set up adjoint cell + compensation cell for dst.
+    b.cells(fwd, &[dst]);
+    {
+        let f = &mut b.functions[fwd as usize];
+        let comp_cell = f.cells.len() as u32;
+        f.cells.push(f.n_adj);
+        f.n_adj += 1;
+        f.comp = vec![u32::MAX; f.cells.len()];
+        f.comp[0] = comp_cell;
+    }
+    mark_for_block(&mut b, from);
+    b.entries[0] = fwd;
+    let mut data = vec![0.0; 2 * n + 1];
+    // Lane 0: untaken (cond=0). Lane 1: taken (cond=1), seed=+Inf.
+    data[1] = 1.0;
+    data[n + 1] = f64::INFINITY;
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let n_adj = b.functions[fwd as usize].n_adj;
+    let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+    t0.adj[0] = 1.0;
+    t0.adj[1] = -0.0;
+    t2.adj[0] = 1.0;
+    t2.adj[1] = -0.0;
+    assert_eq!(t0.run(&j0, 0), 0);
+    assert_eq!(t2.run(&j2, 0), 0);
+    assert_eq!(t0.adj[0].to_bits(), f64::INFINITY.to_bits());
+    assert_eq!(t0.adj[1].to_bits(), (-0.0f64).to_bits());
+    assert_eq!(t2.adj[0].to_bits(), t0.adj[0].to_bits());
+    assert_eq!(t2.adj[1].to_bits(), t0.adj[1].to_bits());
+}
+
+/// Codex R2 Must-Fix #3: indexed-error replay must flush promoted scalar
+/// shadow prefixes (value and compensation) before jumping to `fail`.
+#[test]
+fn for_block_simd_deferred_index_oob_preserves_scalar_shadow() {
+    use crate::slr1_gen::{adj, FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
+    for &force_soa in &[false, true] {
+        let n = 128usize;
+        let la = 128usize;
+        let lb = 100usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let a_vec = b.arg(la as i32, n as u32);
+        let b_vec = b.arg(lb as i32, (n + la) as u32);
+        let s_dst = b.arg(1, (n + la + lb) as u32);
+        let one = b.konst(1.0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let c20 = b.konst(20.0);
+            let xi = b.extract(x, iv);
+            let oi = b.ops.len();
+            b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[s_dst, xi], &[], 0, 0, 0);
+            b.ops[oi].flags |= K_COMPENSATED;
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[a_vec, xi, iv], &[], 0, 0, 0);
+            let iv20 = b.binary(B_IADD, iv, c20);
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[b_vec, xi, iv20], &[], 0, 0, 0);
+            vec![]
+        });
+        b.cells(fwd, &[a_vec, b_vec, s_dst]);
+        {
+            let f = &mut b.functions[fwd as usize];
+            let s_cell = f.val_to_cell[s_dst as usize];
+            let comp_cell = f.cells.len() as u32;
+            f.cells.push(f.n_adj);
+            f.n_adj += 1;
+            f.comp = vec![u32::MAX; f.cells.len()];
+            f.comp[s_cell as usize] = comp_cell;
+        }
+        mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+            }
+        }
+        b.entries[0] = fwd;
+        let mut data = vec![0.0; n + la + lb + 1];
+        for (k, d) in data[..n].iter_mut().enumerate() {
+            *d = 1.1 + 0.07 * (k as f64);
+        }
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t0.run(&j0, 0), 1);
+        assert_eq!(t2.run(&j2, 0), 1);
+        let s_off = la + lb;
+        let s_comp_off = la + lb + 1;
+        // Scalar shadow + its compensation must match O0 (with chunk 0 reduced
+        // and chunk 1 replayed up through failing lane 80).
+        let mut want_s = 0.0f64;
+        let mut want_e = 0.0f64;
+        let chunk0: Vec<f64> = (0..64).map(|k| 1.1 + 0.07 * (k as f64)).collect();
+        chunk_reduce_64_comp_ref(&chunk0, &mut want_s, &mut want_e);
+        for k in 64..=80 {
+            fold_add_ref(&mut want_s, 1.1 + 0.07 * (k as f64), &mut want_e);
+        }
+        assert_eq!(
+            t2.adj[s_off].to_bits(),
+            want_s.to_bits(),
+            "soa={force_soa}: scalar shadow {} vs {}",
+            t2.adj[s_off],
+            want_s
+        );
+        assert_eq!(
+            t2.adj[s_comp_off].to_bits(),
+            want_e.to_bits(),
+            "soa={force_soa}: scalar shadow comp {} vs {}",
+            t2.adj[s_comp_off],
+            want_e
+        );
+        // Also verify O0 matches O2 bit-for-bit on chunk 0 + OOB replay.
+        assert_eq!(t0.adj[s_off].to_bits(), want_s.to_bits());
+        assert_eq!(t0.adj[s_comp_off].to_bits(), want_e.to_bits());
+    }
+}
+
+fn try_jit_with_native_fma(slr: &[u8], level: u32, native_fma: bool) -> Result<Jit, (i32, String)> {
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: crate::FLAG_VERIFY_IR,
+        opt_level: level,
+        reserved: 0,
+    };
+    let m = crate::slr1::decode(slr).expect("decode");
+    let compiled = crate::lower::compile_with_native_fma(&m, &opt, native_fma)?;
+    let mut code = crate::empty_code();
+    code.code = compiled.code.as_ptr() as *mut u8;
+    code.code_len = compiled.code.len();
+    code.n_entries = compiled.entry_offset.len() as u32;
+    code.entry_offset = compiled.entry_offset;
+    let mut exec = std::ptr::null_mut();
+    let rc = unsafe { crate::stanli_jit_exec_install(&code, &mut exec, std::ptr::null_mut(), 0) };
+    assert_eq!(rc, 0, "install");
+    Ok(Jit { exec })
+}
+
+/// Codex R4 Must-Fix #1: Outer `two_sum` producing non-finite compensation
+/// even when `ns = dst + cs` is finite must trigger the cold 64-lane scalar
+/// replay in both reg-fused and SoA paths (TargetAdd and AdjAccum::Whole).
+#[test]
+fn for_block_chunk_reduce_outer_twosum_comp_overflow() {
+    use crate::slr1_gen::{adj, FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
+    let want = f64::from_bits(0x7fef_ffff_ffff_fffe); // 0x1.ffffffffffffep+1023
+    for &force_soa in &[false, true] {
+        let n = 256usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let s_dst = b.arg(1, n as u32);
+        let one = b.konst(1.0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let t_oi = b.ops.len();
+            b.target_add(xi);
+            b.ops[t_oi].flags |= K_COMPENSATED;
+            let a_oi = b.ops.len();
+            b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[s_dst, xi], &[], 0, 0, 0);
+            b.ops[a_oi].flags |= K_COMPENSATED;
+            vec![]
+        });
+        b.cells(fwd, &[s_dst]);
+        {
+            let f = &mut b.functions[fwd as usize];
+            let comp_cell = f.cells.len() as u32;
+            f.cells.push(f.n_adj);
+            f.n_adj += 1;
+            f.comp = vec![u32::MAX; f.cells.len()];
+            f.comp[0] = comp_cell;
+        }
+        mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+            }
+        }
+        b.entries[0] = fwd;
+        let mut data = vec![0.0; n + 1];
+        data[0] = -3.0 * (2.0f64).powi(970);
+        data[64] = f64::MAX / 2.0;
+        data[65] = f64::MAX / 2.0;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        let lp0 = t0.f.lp + t0.f.lp_comp;
+        let lp2 = t2.f.lp + t2.f.lp_comp;
+        let adj0 = t0.adj[0] + t0.adj[1];
+        let adj2 = t2.adj[0] + t2.adj[1];
+        assert_eq!(
+            lp0.to_bits(),
+            want.to_bits(),
+            "soa={force_soa}: O0 lp={lp0:e}"
+        );
+        assert_eq!(
+            lp2.to_bits(),
+            want.to_bits(),
+            "soa={force_soa}: O2 lp={lp2:e}"
+        );
+        assert_eq!(
+            adj0.to_bits(),
+            want.to_bits(),
+            "soa={force_soa}: O0 adj={adj0:e}"
+        );
+        assert_eq!(
+            adj2.to_bits(),
+            want.to_bits(),
+            "soa={force_soa}: O2 adj={adj2:e}"
+        );
+    }
+}
+
+/// Codex R4 Must-Fix #2: Explicit non-contracted `Fma` (aux = 0) must be
+/// refused by `analyze_block_simd` consistently in BOTH top-level ops and pure
+/// `If` arms (including with `native_fma = false`), while contracted `Fma`
+/// (`FMA_CONTRACTED`) is accepted in both.
+#[test]
+fn for_block_explicit_fma_refused_without_contracted() {
+    use crate::slr1_gen::{ternary, FMA_CONTRACTED, FOR_BLOCK, FOR_CHUNK_REDUCE};
+    let n = 64usize;
+    for &native_fma in &[false, true] {
+        for &in_if in &[false, true] {
+            for &contracted in &[false, true] {
+                let mut b = Builder::default();
+                let fwd = b.begin_function();
+                let x = b.arg(n as i32, 0);
+                let one = b.konst(1.0);
+                let zero = b.konst(0.0);
+                let lo = b.konst(0.0);
+                let hi = b.konst((n - 1) as f64);
+                let from = b.ops.len();
+                let aux = if contracted { FMA_CONTRACTED } else { 0 };
+                b.for_loop(lo, hi, &[], |b, iv, _| {
+                    let xi = b.extract(x, iv);
+                    let y = if in_if {
+                        let cond = b.cmp(C_GT, one, zero);
+                        b.if_else(
+                            cond,
+                            1,
+                            |b| {
+                                let out = b.scalar();
+                                b.emit(
+                                    op::TERNARY,
+                                    ternary::FMA,
+                                    0,
+                                    &[xi, one, zero],
+                                    &[out],
+                                    0,
+                                    0,
+                                    aux,
+                                );
+                                vec![out]
+                            },
+                            |_b| vec![xi],
+                        )[0]
+                    } else {
+                        let out = b.scalar();
+                        b.emit(
+                            op::TERNARY,
+                            ternary::FMA,
+                            0,
+                            &[xi, one, zero],
+                            &[out],
+                            0,
+                            0,
+                            aux,
+                        );
+                        out
+                    };
+                    b.target_add(y);
+                    vec![]
+                });
+                mark_for_block(&mut b, from);
+                for oi in from..b.ops.len() {
+                    if b.ops[oi].kind == op::FOR {
+                        b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                    }
+                }
+                b.entries[0] = fwd;
+                // Order-sensitive pattern:
+                // - In 64-lane 4xF64X2 chunk order, lanes 0 and 8 share accumulator s[0],
+                //   so 1e16 + (-1e16) = 0.0, plus lane 1's 1.0 => exact 1.0.
+                // - In scalar order, 1e16 + 1.0 + (-1e16) => exact 0.0.
+                let mut data = vec![0.0; n];
+                data[0] = 1e16;
+                data[1] = 1.0;
+                data[8] = -1e16;
+                let slr = b.serialize(&offsets());
+                let table = callouts();
+                let host_has_fma = {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        true
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        std::is_x86_feature_detected!("fma")
+                    }
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                    {
+                        false
+                    }
+                };
+                // On x86 hosts without FMA hardware, Cranelift's ISA flags do not
+                // enable native FMA lowering, so forcing `native_fma = true` would
+                // emit a libcall relocation rejected by the JIT; only run the
+                // `native_fma = true` execution path when the host supports FMA.
+                if native_fma && !host_has_fma {
+                    continue;
+                }
+                let res = try_jit_with_native_fma(&slr, 2, native_fma);
+                if !contracted && !native_fma {
+                    // Refused by analyze_block_simd -> falls back to scalar lowering,
+                    // which rejects explicit non-contracted Fma without native FMA.
+                    let err = res.err().expect("expected ERR_UNSUPPORTED");
+                    assert_eq!(
+                        err.0,
+                        crate::ERR_UNSUPPORTED,
+                        "native_fma={native_fma} in_if={in_if} contracted={contracted}: {err:?}"
+                    );
+                    continue;
+                }
+                let j2 = res.expect("compile_with_native_fma");
+                let n_adj = b.functions[fwd as usize].n_adj;
+                let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+                assert_eq!(t2.run(&j2, 0), 0);
+                let want: f64 = if contracted { 1.0 } else { 0.0 };
+                assert_eq!(
+                    t2.f.lp.to_bits(),
+                    want.to_bits(),
+                    "native_fma={native_fma} in_if={in_if} contracted={contracted}: lp={} want={want}",
+                    t2.f.lp
+                );
+            }
+        }
+    }
+}
+
+extern "C" fn cb_kernel_fail_on_neg(ctx: *mut u8, _site: *mut u8, _frame: *mut u8) -> i32 {
+    // SAFETY: ctx.in0 points to a single scalar f64 input.
+    let in_ptr = unsafe { *(ctx.add(CTX_IN) as *const *const f64) };
+    let val = unsafe { *in_ptr };
+    if val < 0.0 {
+        return 1;
+    }
+    0
+}
+
+/// Codex R4 Should-Fix #1: A status-returning kernel callout (`check(status)`)
+/// inside a loop with promoted scalar adjoints must flush dirty promoted
+/// adjoints on the cold fail edge so the committed prefix matches O0 bit-for-bit.
+#[test]
+fn failing_callout_flushes_promoted_adjoints() {
+    use crate::slr1_gen::{adj, K_COMPENSATED};
+    let n = 10usize;
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.arg(n as i32, 0);
+    let dst = b.arg(1, n as u32);
+    let lo = b.konst(0.0);
+    let hi = b.konst((n - 1) as f64);
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let xi = b.extract(x, iv);
+        let oi = b.ops.len();
+        b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[dst, xi], &[], 0, 0, 0);
+        b.ops[oi].flags |= K_COMPENSATED;
+        let y = b.scalar();
+        b.emit(op::CALL_KERNEL, 1, 0, &[xi], &[y], 0, 0, 0);
+        b.target_add(y);
+        vec![]
+    });
+    b.cells(fwd, &[dst]);
+    {
+        let f = &mut b.functions[fwd as usize];
+        let comp_cell = f.cells.len() as u32;
+        f.cells.push(f.n_adj);
+        f.n_adj += 1;
+        f.comp = vec![u32::MAX; f.cells.len()];
+        f.comp[0] = comp_cell;
+    }
+    b.entries[0] = fwd;
+    let mut data = vec![0.0; n + 1];
+    for (k, d) in data[..n].iter_mut().enumerate() {
+        *d = if k == 5 {
+            -1.0
+        } else {
+            1.5 + 0.25 * (k as f64)
+        };
+    }
+    let slr = b.serialize(&offsets());
+    let mut table = callouts();
+    table[fns::CALL_KERNEL as usize] =
+        cb_kernel_fail_on_neg as extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32 as usize;
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let n_adj = b.functions[fwd as usize].n_adj;
+    let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+    assert_eq!(t0.run(&j0, 0), 1);
+    assert_eq!(t2.run(&j2, 0), 1);
+    // Trips 0..=5 ran AdjAccum before CALL_KERNEL failed on trip 5.
+    assert_eq!(t2.adj[0].to_bits(), t0.adj[0].to_bits());
+    assert_eq!(t2.adj[1].to_bits(), t0.adj[1].to_bits());
+    assert_ne!(
+        t2.adj[0], 0.0,
+        "promoted adjoint prefix must be flushed on fail"
+    );
+}
+
+/// M2 Part 2: Sub-loop register fusion between `BLOCK_*` callouts keeps
+/// intermediate algebraic SSA values in `F64X2` Cranelift registers and only
+/// allocates 512-byte stack tiles for values live across stage boundaries
+/// (callout inputs/outputs and `TargetAdd` operands), preserving bit-exact
+/// parity with scalar lowering.
+#[test]
+fn for_block_simd_subloop_register_fusion_reduces_tiles() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
+    let n = 131usize;
+    let build = |law: u8| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let mu = b.arg(1, n as u32);
+        let sigma = b.arg(1, (n + 1) as u32);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let half = b.konst(-0.5);
+        let one = b.konst(1.0);
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            // Pre-callout algebraic run (5 ops -> `sq` and `pos` are live out across BLOCK_LOG!)
+            let xi = b.extract(x, iv);
+            let diff = b.binary(bin::SUB, xi, mu);
+            let z = b.binary(bin::DIV, diff, sigma);
+            let sq = b.unary(un::SQUARE, z);
+            let pos = b.binary(bin::ADD, sq, one);
+            // Barrier: BLOCK_LOG callout
+            let lg = b.unary(un::LOG, pos);
+            // Post-callout algebraic run (4 ops -> only `term` is live out to TargetAdd!)
+            let s1 = b.binary(bin::MUL, half, sq);
+            let s2 = b.binary(bin::SUB, s1, lg);
+            let s3 = b.unary(un::NEG, s2);
+            let term = b.binary(bin::ADD, s3, one);
+            b.target_add(term);
+            vec![]
+        });
+        let loop_oi = b.ops.len() - 1;
+        b.ops[loop_oi].law |= law;
+        b.entries[0] = fwd;
+        b
+    };
+
+    let b_ref = build(0);
+    let b_simd = build(FOR_BLOCK | FOR_CHUNK_REDUCE);
+    let slr_ref = b_ref.serialize(&offsets());
+    let slr_simd = b_simd.serialize(&offsets());
+
+    // Verify 512-byte stack tile count dropped dramatically via sub-loop fusion:
+    // Without fusion: 10 body values + 2 scratch = 12 512-byte slots.
+    // With fusion: `pos` (input to BLOCK_LOG), `sq` (crosses BLOCK_LOG barrier),
+    // `lg` (output of BLOCK_LOG), `term` (TargetAdd) + 2 scratch = 6 slots!
+    let m_simd = crate::slr1::decode(&slr_simd).unwrap();
+    let clif = crate::lower::function_clif(&m_simd, 0, 2).unwrap();
+    let n_512_slots = clif
+        .lines()
+        .filter(|l| l.contains("explicit_slot 512"))
+        .count();
+    assert!(
+        n_512_slots <= 6,
+        "expected <= 6 512-byte stack slots with sub-loop register fusion, got {n_512_slots}:\n{clif}"
+    );
+
+    let mut data = vec![0.0; n + 2];
+    for (k, d) in data[..n].iter_mut().enumerate() {
+        *d = -2.5 + 0.043 * (k as f64);
+    }
+    data[n] = 0.35;
+    data[n + 1] = 1.75;
+
+    let table = callouts();
+    let j_ref = jit(&slr_ref, 2);
+    let j_simd = jit(&slr_simd, 2);
+    let mut t_ref = TestFrame::new(&b_ref, 0, data.clone(), &table);
+    let mut t_simd = TestFrame::new(&b_simd, 0, data, &table);
+    assert_eq!(t_ref.run(&j_ref, 0), 0);
+    assert_eq!(t_simd.run(&j_simd, 0), 0);
+    assert!((t_simd.f.lp - t_ref.f.lp).abs() <= 1e-11 * t_ref.f.lp.abs().max(1.0));
+
+    let b_exact = build(FOR_BLOCK);
+    let slr_exact = b_exact.serialize(&offsets());
+    let j_exact = jit(&slr_exact, 2);
+    let mut t_exact = TestFrame::new(&b_exact, 0, t_ref.data.clone(), &table);
+    assert_eq!(t_exact.run(&j_exact, 0), 0);
+    assert_eq!(
+        t_exact.f.lp.to_bits(),
+        t_ref.f.lp.to_bits(),
+        "fused sub-loop FOR_BLOCK must match scalar bit-for-bit"
+    );
+}
+
+/// M2 Part 1: All new `BLOCK_*` math callouts (`LOG1M`, `LGAMMA`, `DIGAMMA`,
+/// `ERFC`, `LOG1P_EXP`, `INV_LOGIT`) and `AdjAccum::UnaryRule` (`LOG1M`,
+/// `LGAMMA`, `LOG1P_EXP`) lower through `FOR_BLOCK` SIMD and match scalar.
+#[test]
+fn for_block_simd_expanded_block_math_and_pullbacks() {
+    use crate::slr1_gen::{adj, FOR_BLOCK};
+    let n = 131usize;
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.arg(n as i32, 0);
+    let p = b.arg(n as i32, n as u32);
+    let lo = b.konst(0.0);
+    let hi = b.konst((n - 1) as f64);
+    let one = b.konst(1.0);
+    let mut xi_v = 0u32;
+    let mut pi_v = 0u32;
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let xi = b.extract(x, iv);
+        let pi = b.extract(p, iv);
+        xi_v = xi;
+        pi_v = pi;
+        let y_log1m = b.unary(un::LOG1M, pi);
+        let y_lgamma = b.unary(un::LGAMMA, xi);
+        let y_digamma = b.unary(un::DIGAMMA, xi);
+        let y_erfc = b.unary(un::ERFC, xi);
+        let y_l1pe = b.unary(un::LOG1P_EXP, xi);
+        let y_invl = b.unary(un::INV_LOGIT, xi);
+        let s1 = b.binary(bin::ADD, y_log1m, y_lgamma);
+        let s2 = b.binary(bin::ADD, y_digamma, y_erfc);
+        let s3 = b.binary(bin::ADD, y_l1pe, y_invl);
+        let s12 = b.binary(bin::ADD, s1, s2);
+        let sum = b.binary(bin::ADD, s12, s3);
+        b.target_add(sum);
+        b.emit(op::ADJ_ZERO, 0, 0, &[pi], &[], 0, 0, 0);
+        b.emit(op::ADJ_ZERO, 0, 0, &[xi], &[], 0, 0, 0);
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::UNARY_RULE,
+            0,
+            &[pi, pi, y_log1m, one],
+            &[],
+            0,
+            0,
+            un::LOG1M as u32,
+        );
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::UNARY_RULE,
+            0,
+            &[xi, xi, y_lgamma, one],
+            &[],
+            0,
+            0,
+            un::LGAMMA as u32,
+        );
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::UNARY_RULE,
+            0,
+            &[xi, xi, y_l1pe, one],
+            &[],
+            0,
+            0,
+            un::LOG1P_EXP as u32,
+        );
+        let dp = b.scalar();
+        b.emit(op::ADJ_READ, 0, 0, &[pi], &[dp], 0, 0, 0);
+        let dx = b.scalar();
+        b.emit(op::ADJ_READ, 0, 0, &[xi], &[dx], 0, 0, 0);
+        b.emit(op::ADJ_ACCUM, adj::INDEX, 0, &[p, dp, iv], &[], 0, 0, 0);
+        b.emit(op::ADJ_ACCUM, adj::INDEX, 0, &[x, dx, iv], &[], 0, 0, 0);
+        vec![]
+    });
+    let loop_oi = b.ops.len() - 1;
+    b.ops[loop_oi].law |= FOR_BLOCK;
+    b.cells(fwd, &[x, p, xi_v, pi_v]);
+    b.entries[0] = fwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+    assert!(
+        clif.contains("explicit_slot 512"),
+        "expected FOR_BLOCK SIMD lowering for expanded BLOCK_* ops:\n{clif}"
+    );
+
+    let mut data = vec![0.0; 2 * n];
+    for k in 0..n {
+        data[k] = 0.5 + 0.03 * (k as f64);
+        data[n + k] = 0.05 + 0.006 * (k as f64);
+    }
+    extern "C" fn cb_pb(code: u32, x: f64, _y: f64, seed: f64, acc: f64) -> f64 {
+        match (code & 0xFFFF) as u16 {
+            un::LOG1M => acc + seed / (x - 1.0),
+            un::LGAMMA => acc + seed * (x.ln() - 0.5 / x),
+            un::LOG1P_EXP => acc + seed * (1.0 / (1.0 + (-x).exp())),
+            _ => acc,
+        }
+    }
+    let mut table = callouts();
+    table[fns::UNARY_PULLBACK as usize] =
+        cb_pb as extern "C" fn(u32, f64, f64, f64, f64) -> f64 as usize;
+    let j = jit(&slr, 2);
+    let n_adj = b.functions[fwd as usize].n_adj;
+    let mut tf = TestFrame::new(&b, n_adj, data.clone(), &table);
+    assert_eq!(tf.run(&j, 0), 0);
+    assert!(tf.f.lp.is_finite());
+    for k in 0..n {
+        let xv = data[k];
+        let pv = data[n + k];
+        let want_dp = 1.0 / (pv - 1.0);
+        let want_dx = (xv.ln() - 0.5 / xv) + (1.0 / (1.0 + (-xv).exp()));
+        assert!(
+            (tf.adj[n + k] - want_dp).abs() <= 1e-12,
+            "dp[{k}] mismatch: {} vs {want_dp}",
+            tf.adj[n + k]
+        );
+        assert!(
+            (tf.adj[k] - want_dx).abs() <= 1e-12,
+            "dx[{k}] mismatch: {} vs {want_dx}",
+            tf.adj[k]
+        );
+    }
+}
+
+#[test]
+fn block_simd_indirect_adj_index_unique_dup_and_oob() {
+    use crate::slr1_gen::{adj, FOR_BLOCK, FOR_CHUNK_REDUCE};
+
+    // Build a FOR_BLOCK | FOR_CHUNK_REDUCE loop that gathers p[idx[k]],
+    // computes log(p_i) + log1m(p_i), and scatters its adjoint via non-affine
+    // AdjAccum::Index(p, grad, idx[k]).
+    let build = |n_trips: usize, p_len: usize, law: u8| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let p = b.arg(p_len as i32, 0);
+        let idx_v = b.arg(n_trips as i32, p_len as u32);
+        let one = b.konst(1.0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n_trips - 1) as f64);
+        let mut pi_v = 0u32;
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let k = b.extract(idx_v, iv);
+            let pi = b.extract(p, k);
+            pi_v = pi;
+            let y1 = b.unary(un::LOG, pi);
+            let y2 = b.unary(un::LOG1M, pi);
+            let s = b.binary(bin::ADD, y1, y2);
+            b.target_add(s);
+            b.emit(op::ADJ_ZERO, 0, 0, &[pi], &[], 0, 0, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::UNARY_RULE,
+                0,
+                &[pi, pi, y1, one],
+                &[],
+                0,
+                0,
+                un::LOG as u32,
+            );
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::UNARY_RULE,
+                0,
+                &[pi, pi, y2, one],
+                &[],
+                0,
+                0,
+                un::LOG1M as u32,
+            );
+            let dp = b.scalar();
+            b.emit(op::ADJ_READ, 0, 0, &[pi], &[dp], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, adj::INDEX, 0, &[p, dp, k], &[], 0, 0, 0);
+            vec![]
+        });
+        let loop_oi = b.ops.len() - 1;
+        b.ops[loop_oi].law |= law;
+        b.cells(fwd, &[p, pi_v]);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        (b, fwd, slr)
+    };
+
+    // Case 1: Unique partition indices + duplicate indices (N = 140, p_len = 200).
+    let n_trips = 140usize;
+    let p_len = 200usize;
+    let (b_simd, fwd_simd, slr_simd) = build(n_trips, p_len, FOR_BLOCK | FOR_CHUNK_REDUCE);
+    let m = crate::slr1::decode(&slr_simd).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd_simd, 2).unwrap();
+    assert!(
+        clif.contains("explicit_slot 512"),
+        "expected 64-lane SIMD lowering for indirect AdjAccum::Index:\n{clif}"
+    );
+    let (b_sc, _fwd_sc, slr_sc) = build(n_trips, p_len, 0);
+
+    let mut table = callouts();
+    extern "C" fn cb_pb(code: u32, x: f64, _y: f64, seed: f64, acc: f64) -> f64 {
+        match (code & 0xFFFF) as u16 {
+            un::LOG => acc + seed / x,
+            un::LOG1M => acc + seed / (x - 1.0),
+            _ => acc,
+        }
+    }
+    table[fns::UNARY_PULLBACK as usize] =
+        cb_pb as extern "C" fn(u32, f64, f64, f64, f64) -> f64 as usize;
+
+    let j_simd = jit(&slr_simd, 2);
+    let j_sc = jit(&slr_sc, 0);
+
+    for with_dups in [false, true] {
+        let mut data = vec![0.0; p_len + n_trips];
+        for (i, slot) in data.iter_mut().enumerate().take(p_len) {
+            *slot = 0.05 + 0.004 * (i as f64);
+        }
+        for k in 0..n_trips {
+            data[p_len + k] = if with_dups {
+                ((k * 7) % 19) as f64
+            } else {
+                (p_len - 1 - k) as f64
+            };
+        }
+        let mut tf_simd = TestFrame::new(&b_simd, b_simd.functions[0].n_adj, data.clone(), &table);
+        let mut tf_sc = TestFrame::new(&b_sc, b_sc.functions[0].n_adj, data, &table);
+        assert_eq!(tf_simd.run(&j_simd, 0), 0);
+        assert_eq!(tf_sc.run(&j_sc, 0), 0);
+        // Adjoint scatter-add runs in exact lane order 0..64 -> bit-exact with scalar!
+        for i in 0..p_len {
+            assert_eq!(
+                tf_simd.adj[i].to_bits(),
+                tf_sc.adj[i].to_bits(),
+                "with_dups={with_dups} adj[{i}] mismatch: {} vs {}",
+                tf_simd.adj[i],
+                tf_sc.adj[i]
+            );
+        }
+    }
+
+    // Case 2: OOB index in chunk 2 (lane 75) triggers cold_replay cleanly with
+    // exact prefix committed and zero double-add on earlier lanes.
+    let mut data_oob = vec![0.0; p_len + n_trips];
+    for (i, slot) in data_oob.iter_mut().enumerate().take(p_len) {
+        *slot = 0.1 + 0.003 * (i as f64);
+    }
+    for k in 0..n_trips {
+        data_oob[p_len + k] = if k == 75 {
+            p_len as f64
+        } else {
+            (k % 37) as f64
+        };
+    }
+    let mut tf_simd = TestFrame::new(&b_simd, b_simd.functions[0].n_adj, data_oob.clone(), &table);
+    let mut tf_sc = TestFrame::new(&b_sc, b_sc.functions[0].n_adj, data_oob, &table);
+    assert_ne!(tf_simd.run(&j_simd, 0), 0);
+    assert_ne!(tf_sc.run(&j_sc, 0), 0);
+    for i in 0..p_len {
+        assert_eq!(
+            tf_simd.adj[i].to_bits(),
+            tf_sc.adj[i].to_bits(),
+            "oob adj[{i}] mismatch: {} vs {}",
+            tf_simd.adj[i],
+            tf_sc.adj[i]
+        );
+    }
+}
+
+/// Regression for Codex P2: SIMD `CheckIndex` must enforce Stan's 1-based
+/// `[1, size]` range (rejecting 0 and size+1 with scalar parity, accepting 1..=size).
+#[test]
+fn block_simd_check_index_rejects_zero_and_accepts_size() {
+    use crate::slr1_gen::{adj, FOR_BLOCK};
+    let n = 64usize;
+    let build = |lo_v: f64, hi_v: f64, law: u8| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let p = b.arg(n as i32, 0);
+        let lo = b.konst(lo_v);
+        let hi = b.konst(hi_v);
+        let one = b.konst(1.0);
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let checked = b.scalar();
+            b.emit(op::CHECK_INDEX, 0, 0, &[iv], &[checked], 0, 0, n as u32);
+            let idx0 = b.binary(bin::SUB, checked, one);
+            b.emit(op::ADJ_ACCUM, adj::INDEX, 0, &[p, one, idx0], &[], 0, 0, 0);
+            vec![]
+        });
+        let loop_oi = b.ops.len() - 1;
+        b.ops[loop_oi].law |= law;
+        b.cells(fwd, &[p]);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        (b, fwd, slr)
+    };
+    let table = callouts();
+    let run = |b: &Builder, slr: &[u8], level: u32| {
+        let j = jit(slr, level);
+        let mut tf = TestFrame::new(b, b.functions[0].n_adj, vec![0.0; n], &table);
+        let rc = tf.run(&j, 0);
+        (rc, tf)
+    };
+
+    // Case 1: iv in 0..=63 -> lane 0 fails CheckIndex(0, 64) before any write.
+    let (b_simd0, fwd_simd0, slr_simd0) = build(0.0, (n - 1) as f64, FOR_BLOCK);
+    let m0 = crate::slr1::decode(&slr_simd0).unwrap();
+    let clif0 = crate::lower::function_clif(&m0, fwd_simd0, 2).unwrap();
+    assert!(
+        clif0.contains("explicit_slot 512"),
+        "expected 64-lane SIMD lowering for CheckIndex:\n{clif0}"
+    );
+    let (b_sc0, _, slr_sc0) = build(0.0, (n - 1) as f64, 0);
+    let (rc_simd, t_simd) = run(&b_simd0, &slr_simd0, 2);
+    let (rc_sc, t_sc) = run(&b_sc0, &slr_sc0, 0);
+    assert_ne!(rc_simd, 0, "SIMD CheckIndex must reject 0");
+    assert_eq!(rc_simd, rc_sc);
+    assert!(!t_simd.errors.is_empty(), "expected check_index error");
+    assert_eq!(t_simd.errors, t_sc.errors);
+    assert!(
+        t_simd.adj.iter().all(|&a| a == 0.0),
+        "destination must stay untouched when lane 0 fails CheckIndex"
+    );
+
+    // Case 2: iv in 1..=64 -> all 64 lanes valid (including 64 == size).
+    let (b_simd1, _, slr_simd1) = build(1.0, n as f64, FOR_BLOCK);
+    let (b_sc1, _, slr_sc1) = build(1.0, n as f64, 0);
+    let (rc_simd, t_simd) = run(&b_simd1, &slr_simd1, 2);
+    let (rc_sc, t_sc) = run(&b_sc1, &slr_sc1, 0);
+    assert_eq!(rc_simd, 0, "SIMD CheckIndex must accept 1..=64");
+    assert_eq!(rc_sc, 0);
+    assert!(t_simd.errors.is_empty());
+    assert_eq!(t_simd.adj, t_sc.adj);
+    assert!(t_simd.adj.iter().all(|&a| a == 1.0));
+
+    // Case 3: iv in 2..=65 -> lane 63 fails CheckIndex(65, 64), cold_replay commits 2..=64.
+    let (b_simd2, _, slr_simd2) = build(2.0, (n + 1) as f64, FOR_BLOCK);
+    let (b_sc2, _, slr_sc2) = build(2.0, (n + 1) as f64, 0);
+    let (rc_simd, t_simd) = run(&b_simd2, &slr_simd2, 2);
+    let (rc_sc, t_sc) = run(&b_sc2, &slr_sc2, 0);
+    assert_ne!(rc_simd, 0, "SIMD CheckIndex must reject size + 1");
+    assert_eq!(rc_simd, rc_sc);
+    assert!(!t_simd.errors.is_empty(), "expected check_index error");
+    assert_eq!(t_simd.errors, t_sc.errors);
+    assert_eq!(t_simd.adj, t_sc.adj);
+    assert_eq!(t_simd.adj[0], 0.0);
+    assert!(t_simd.adj[1..].iter().all(|&a| a == 1.0));
+}
+
+/// Standalone vector `op::UNARY` and `adj::UNARY_RULE` dispatch to `BLOCK_*`
+/// callouts for `n >= 4` and match scalar results bit-for-bit (including full
+/// 64-lane chunks plus odd tails, and both accumulate and overwrite modes).
+#[test]
+fn vector_unary_and_unary_rule_block_callout_parity() {
+    use crate::slr1_gen::{adj, OP_FLAG_ADJ_OVERWRITE};
+    let n = 135usize; // 2 full 64-lane chunks + odd 7-element tail
+    let mut table = callouts();
+    extern "C" fn cb_pb(code: u32, x: f64, _y: f64, seed: f64, acc: f64) -> f64 {
+        let slope = match (code & 0xFFFF) as u16 {
+            un::LOG1P_EXP => {
+                if x >= 0.0 {
+                    1.0 / (1.0 + (-x).exp())
+                } else {
+                    let ex = x.exp();
+                    ex / (1.0 + ex)
+                }
+            }
+            un::LGAMMA => x.ln() - 0.5 / x,
+            _ => 0.0,
+        };
+        acc + seed * slope
+    }
+    table[fns::UNARY_PULLBACK as usize] =
+        cb_pb as extern "C" fn(u32, f64, f64, f64, f64) -> f64 as usize;
+
+    let mut data = vec![0.0; 2 * n];
+    for i in 0..n {
+        data[i] = 0.25 + 0.05 * (i as f64); // positive so lgamma stand-in is finite
+        data[n + i] = ((i as f64) - 60.0) * 0.125;
+    }
+
+    for (uop, ow) in [
+        (un::LOG1P_EXP, false),
+        (un::LOG1P_EXP, true),
+        (un::LGAMMA, false),
+        (un::LGAMMA, true),
+    ] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let seed = b.arg(n as i32, n as u32);
+        let y = b.vec(n as i32);
+        b.emit(op::UNARY, uop, 0, &[x], &[y], 0, 0, 0);
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::UNARY_RULE,
+            0,
+            &[x, x, y, seed],
+            &[],
+            0,
+            0,
+            uop as u32,
+        );
+        if ow {
+            let last = b.ops.len() - 1;
+            b.ops[last].flags |= OP_FLAG_ADJ_OVERWRITE;
+        }
+        b.cells(fwd, &[x]);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, 2);
+        let mut tf = TestFrame::new(&b, b.functions[0].n_adj, data.clone(), &table);
+        for (i, slot) in tf.adj.iter_mut().enumerate().take(n) {
+            *slot = 0.5 * (i as f64) - 10.0;
+        }
+        assert_eq!(tf.run(&j, 0), 0);
+
+        let y_off = b.types[y as usize].2 as usize;
+        for i in 0..n {
+            let xv = data[i];
+            let sv = data[n + i];
+            let exp_y = if uop == un::LOG1P_EXP {
+                if xv > 0.0 {
+                    xv + (-xv).exp().ln_1p()
+                } else {
+                    xv.exp().ln_1p()
+                }
+            } else {
+                (xv - 0.5) * xv.ln() - xv
+            };
+            assert_eq!(
+                tf.vals[y_off + i].to_bits(),
+                exp_y.to_bits(),
+                "uop={uop} ow={ow} y[{i}] mismatch"
+            );
+            let init_adj = if ow { 0.0 } else { 0.5 * (i as f64) - 10.0 };
+            let slope = if uop == un::LOG1P_EXP {
+                if xv >= 0.0 {
+                    1.0 / (1.0 + (-xv).exp())
+                } else {
+                    let ex = xv.exp();
+                    ex / (1.0 + ex)
+                }
+            } else {
+                xv.ln() - 0.5 / xv
+            };
+            let exp_adj = if ow {
+                sv * slope
+            } else {
+                init_adj + sv * slope
+            };
+            assert_eq!(
+                tf.adj[i].to_bits(),
+                exp_adj.to_bits(),
+                "uop={uop} ow={ow} adj[{i}] mismatch"
             );
         }
     }

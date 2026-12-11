@@ -651,7 +651,6 @@ STANLI_TWO_INT_CDF_LIST(STANLI_DECLARE_FWD)
 #undef STANLI_DECLARE_FWD
 
 // Hand-tuned native LPMF kernels (inline-only in stdlib) and GLM kernels.
-void bernoulli_fwd(KernelCtx&);
 void bernoulli_logit_fwd(KernelCtx&);
 void binomial_fwd(KernelCtx&);
 void binomial_logit_fwd(KernelCtx&);

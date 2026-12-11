@@ -1937,6 +1937,104 @@ void test_comp_cell_consecutive_loops_and_backedge_flush() {
   }
 }
 
+void test_for_chunk_reduce_flag_legality() {
+  // 1. Valid: forward kForBlock | kForChunkReduce with no carried outputs.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(64));
+    b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 b.target_add(b.extract(x, {iv}));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For)
+        m.or_op_law(oi, kForBlock | kForChunkReduce);
+    expect_valid(m, IrStage::PostAD,
+                 "chunk_reduce: valid forward kForBlock | kForChunkReduce");
+  }
+
+  // 2. Invalid: kForChunkReduce without kForBlock.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(64));
+    b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 b.target_add(b.extract(x, {iv}));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForChunkReduce);
+    expect_invalid(m, IrStage::PostAD, "chunk_reduce: missing kForBlock",
+                   "kForChunkReduce requires forward kForBlock");
+  }
+
+  // 3. Invalid: kForChunkReduce with kForReverse.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Bwd);
+    const RegionId rev_body{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    const RegionId saved = b.current_region();
+    b.set_region(rev_body);
+    b.emit(OpKind::Yield, 0, {}, {});
+    b.set_region(saved);
+    b.emit(OpKind::For, 0, {b.constant_i32(64)}, {}, 0,
+           (uint8_t)(kForReverse | kForBlock | kForChunkReduce), 0, 1,
+           rev_body);
+    (void)fn;
+    expect_invalid(m, IrStage::PostAD, "chunk_reduce: illegal with kForReverse",
+                   "kForChunkReduce requires forward kForBlock");
+  }
+
+  // 4. Invalid: kForChunkReduce with kLoopPushTrip.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Fwd);
+    const ValueId x = b.param(Type::vec(64));
+    b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 b.target_add(b.extract(x, {iv}));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For)
+        m.or_op_law(oi, kForBlock | kLoopPushTrip | kForChunkReduce);
+    expect_invalid(m, IrStage::PostAD,
+                   "chunk_reduce: illegal with kLoopPushTrip",
+                   "kForChunkReduce requires forward kForBlock");
+  }
+
+  // 5. Invalid: kForChunkReduce with carried outputs (n_out != 0).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(64));
+    const ValueId zero = b.constant(0.0);
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(63), {zero},
+                   [&](ValueId iv, const std::vector<ValueId>& carried) {
+                     const ValueId s = b.binary(BinaryOp::Add, carried[0],
+                                                b.extract(x, {iv}));
+                     return std::vector<ValueId>{s};
+                   });
+    b.target_add(out[0]);
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For)
+        m.or_op_law(oi, kForBlock | kForChunkReduce);
+    expect_invalid(m, IrStage::PostAD,
+                   "chunk_reduce: illegal with carried outputs",
+                   "kForChunkReduce requires forward kForBlock");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1956,6 +2054,7 @@ int main() {
   test_comp_cell_multi_dest_outer_and_inner_loop();
   test_comp_cell_partial_adj_zero_preserves_untouched_elements();
   test_comp_cell_consecutive_loops_and_backedge_flush();
+  test_for_chunk_reduce_flag_legality();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

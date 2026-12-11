@@ -60,6 +60,9 @@ struct PassOptions {
   // either, only values that depend on constants alone are folded.
   const double* data_ptr = nullptr;
   int64_t data_size = 0;
+  // When true, pass_inline_stdlib_densities inlines vectorized (N > 1) calls
+  // for all supported stdlib families, not just the graduated set (for tests).
+  bool inline_all_vec_stdlib = false;
 };
 
 struct PassStats {
@@ -309,15 +312,63 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           PassStats* stats = nullptr);
 
 // Nested Stage::Data hoisting, uniform-predicate If specialization, static
-// CheckIndex elimination, and compact lookup-table replacement across
-// constant-bound loop nests (product of trips <= 4096). Evaluates pure
-// Stage::Data subtrees via FoldEvaluator respecting enclosing Data-stage If
-// conditions, never throws at prep time on failing/unreachable checks, and
-// runs pass_dce_and_cleanup when any rewrite fires. Returns the number of
-// rewrites applied.
+// CheckIndex elimination, zero-table data-only check loop elimination,
+// O(1)-space pure-data scalar reductions, and compact lookup-table replacement
+// across constant-bound loop nests (1D up to 65536, nested product <= 4096).
+// Evaluates pure Stage::Data subtrees via FoldEvaluator respecting enclosing
+// Data-stage If conditions, never throws at prep time on failing/unreachable
+// checks, and runs pass_dce_and_cleanup when any rewrite fires. Optional
+// `total_table_bytes` and `total_eval_ops` accumulate the 4 MiB table budget
+// and 8M eval-op budget across rounds and successive pipeline calls. Returns
+// the number of rewrites applied.
 int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
                                   const PassOptions& opt,
-                                  PassStats* stats = nullptr);
+                                  PassStats* stats = nullptr,
+                                  int64_t* total_table_bytes = nullptr,
+                                  int64_t* total_eval_ops = nullptr);
+
+// Folds unconditional top-level TargetAdd additive trees inside counted
+// For(lo, hi) loops (n_out == 0, static trip count N >= 1, no throwing,
+// nested TargetAdd, or non-TargetAdd effectful ops inside the loop) by
+// hoisting:
+//   - Rule A: loop-invariant leaves +/- inv -> individual N * (+/- inv)
+//     TargetAdds (never pre-combined in plain binary64) when provably bounded
+//     for scaling by N (<= 1e100) in both Default and Fast modes so scaling
+//     and target addition order cannot overflow finite values or erase small
+//     invariants against large canceling terms
+//   - Rule B: product +/- d(iv) * inv (d pure Stage::Data, inv loop-invariant)
+//     when all d(iv) are finite, sum_d and sum(|d(iv)|) are finite,
+//     sum(|d(iv)|) <= 1e100 (bounding inv's adjoint as well as forward value),
+//     and:
+//       * all_zero: inv is provably finite
+//       * same_sign: (!any_zero || inv is provably finite) and inv is provably
+//         bounded for scaling by sum(|d(iv)|)
+//       * mixed_sign (Fast only): inv is provably finite and provably bounded
+//         for scaling by sum(|d(iv)|) so no per-trip product or partial sum
+//         can overflow to +/-Inf
+//   - Rule C: Select(cond(iv), inv_t, inv_f) (cond pure Stage::Data, arms
+//     loop-invariant): emits only non-zero arms k_t * inv_t and k_f * inv_f
+//     when each emitted arm is provably bounded for scaling by its count in
+//     both Default and Fast modes
+//   - Rule D: pure Stage::Data leaf +/- d(iv) when all d(iv) are finite,
+//     sum_d is finite, and sum(|d(iv)|) <= 1e100 in both modes; Default mode
+//     additionally requires same-sign for all Rule D folds (not only when
+//     splitting).
+// Whenever any loop in the function is partially folded or splits into >= 2
+// hoisted TargetAdds, marks all TargetAdds in the function with kCompensated
+// so lp + lp_comp accumulates every target increment symmetrically via
+// compensated summation.
+// Never expands (y - mu)^2, preserves the exact original AST grouping of any
+// un-folded residual subtree, uses an iterative bounded traversal (max 256
+// visits / 64 leaves, stopping at shared SSA defs), and never hoists past
+// potentially-throwing/effectful ops. Optional `total_eval_ops` shares the
+// cumulative 8M eval-op preparation budget across rounds and pipeline calls.
+// Runs pass_dce_and_cleanup when any term is folded. Returns the number of
+// TargetAdd leaf terms folded.
+int pass_fold_loop_target_terms(Module& m, uint32_t fn_idx,
+                                const PassOptions& opt,
+                                PassStats* stats = nullptr,
+                                int64_t* total_eval_ops = nullptr);
 
 // Loop unswitching. A For whose body holds, at its top level, an If on a
 // condition that the loop does not define (data, or a test of a value
@@ -398,6 +449,97 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx,
 // CallKernel(OP_POW_INT, {a}) using exact binary exponentiation in forward and
 // division-free n * a^(n-1) in backward. Returns the number of ops lowered.
 int pass_lower_pow_int(Module& m, uint32_t fn_idx);
+
+// Specification of one argument check for a single-pass speculative checked
+// loop. `is_bad(b, iv)` emits a branchless scalar I1 condition (nonzero =
+// invalid) for 0-based trip index `iv`. On cold failure, `reject_at(b, iv)`
+// emits the exact Reject op (with 1-based index `iv + 1` and Stan's exact
+// message).
+struct SpeculativeArgCheck {
+  std::function<ValueId(Builder&, ValueId iv)> is_bad;
+  std::function<void(Builder&, ValueId iv)> reject_at;
+  // Optional: emit a single-pass inline check for trip `iv` inside an
+  // n_out == 0 kForBlock SIMD check loop (computing the predicate and any
+  // reject operands outside the If so the taken arm contains ONLY Reject +
+  // Const + empty Yield). When empty, emit_speculative_checked_block_loop
+  // emits is_bad(b, iv) + If(bad_i) { reject_at(b, iv) } and hoists pure
+  // integer operand setup out of the Reject arm.
+  std::function<void(Builder&, ValueId iv)> emit_inline_check;
+  // True when every argument read by this check has length 1 (evaluated O(1)
+  // outside any loop).
+  bool is_scalar = false;
+  // True when every argument read by this check is Stage::Data (emitted as its
+  // own pure-Data boolean reduction loop so LoopDataHoistAndSpec folds it to
+  // Const(false) at prep time with 0 bytes of table memory).
+  bool is_data = false;
+};
+
+struct SpeculativeCheckedLoopSpec {
+  ValueId lo;  // inclusive 0-based lower bound (scalar I32)
+  ValueId hi;  // inclusive 0-based upper bound (scalar I32)
+  // Ordered per-argument domain/NaN checks (replayed on the cold path in exact
+  // Stan argument order: arg0[lo..hi], arg1[lo..hi], ...).
+  std::vector<SpeculativeArgCheck> checks;
+  // Optional per-lane outside-support predicate (scalar I1, nonzero = outside
+  // support -> whole density returns -inf with zero adjoints). Empty when the
+  // distribution has full support.
+  std::function<ValueId(Builder&, ValueId iv)> is_outside_support;
+  bool oos_is_scalar = false;
+  bool oos_is_data = false;
+  // Emits the per-lane density contribution (scalar F64) for trip `iv`.
+  // May be empty when propto drops all terms (keep == 0) and only checks run.
+  std::function<ValueId(Builder&, ValueId iv)> emit_body;
+  // Whether the density contribution depends on parameters (kStaticVar).
+  bool is_var = false;
+  // Optional flags for the post-loop TargetAdd(local_lp) (e.g. kCompensated).
+  uint8_t target_add_flags = 0;
+};
+
+// Emits a two-phase checked block loop into `b`'s current region:
+//   1. Inactive check-scan For(lo, hi) carrying ONLY Elem::I1 flags
+//      (any_bad [, any_oos]) — zero AD, zero tape.
+//   2. Cold check dispatch:
+//      - If (any_bad): runs exact Stan-ordered per-argument loops calling
+//        Reject on the first failing argument's 1-based index & message
+//        (leaving frame.lp untouched).
+//      - Else If (any_oos): TargetAdd(-inf) without executing Loop 2 in forward
+//        or backward, keeping all density adjoints exact 0.0 (even with
+//        singular lanes like log(0)) while preserving gradients from other
+//        target contributions.
+//      - Else: Loop 2 — a clean n_out == 0 For(lo, hi) emitting TargetAdd(term)
+//        directly, 100% eligible for kForBlock / kForChunkReduce SIMD lowering.
+void emit_speculative_checked_block_loop(
+    Builder& b, const SpeculativeCheckedLoopSpec& spec);
+
+// Prep-time Data-Partitioning pass (M4):
+// For a For(0, N-1) loop (N >= 16, n_out == 0, no Reject/FatalError/Print/Rng)
+// whose body has a Stage::Data boolean predicate cond(iv) gating a Select (or
+// pure If) where at least one arm performs heavy transcendental ops unique to
+// that arm, evaluates cond(iv) over 0..N-1 at prep time:
+//   - If one partition is empty, folds cond to constant true/false in-place.
+//   - Otherwise emits two dense For loops over 0..N_true-1 and 0..N_false-1
+//     using constant int32 index arrays idx_true / idx_false in m.pool.
+// Returns the number of loops partitioned or folded.
+int pass_partition_data_select_loops(Module& m, uint32_t fn_idx,
+                                     const PassOptions& opt = {},
+                                     PassStats* stats = nullptr);
+
+// Simple, always-profitable single-use / zero-buffer elementwise producer
+// substitution into For loops (M5):
+// Substitutes pure, non-throwing Stage::Gradient elementwise vector producers
+// (Unary, Binary, Ternary, Broadcast, Select, Cast::ToF64) into Extract(vec,
+// {idx}) inside non-nested For loops (trip_count <= len(vec)) when ALL uses of
+// `vec` are such Extracts (guaranteeing 100% zero-buffer elimination via DCE):
+//   - Case A (n_uses == 1): any pure non-throwing elementwise op.
+//   - Case B (1 <= n_uses <= 3): cheap algebraic ops only (Add, Sub, Mul, Neg,
+//     Square, Fabs, Broadcast, Fma), e.g. 2-phase speculative check + body +
+//     cold reject loops.
+// Never un-hoists Stage::Data/Build vectors, never duplicates heavy ops, never
+// sinks kMayThrow/kLog1pChecked ops, and caps depth <= 6 and fused ops <= 16
+// per Extract. Returns the number of producer vectors substituted.
+int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
+                                     const PassOptions& opt = {},
+                                     PassStats* stats = nullptr);
 
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
 // (already differentiated) are left alone.

@@ -997,15 +997,13 @@ static void test_udf_packed_branch() {
   double grad[2] = {};
   expect_ulp("udf packed branch lp", ex.gradient(grad), lp.val());
   lp.grad();
-  // The gradient sums 64 terms per parameter. The var loop adds them in
-  // CmdStan's observation order, so it is the reference. a is within the
-  // project's 2 ULP. b is held to 10 ULP: it
-  // measured 6 ULP from the var loop, a difference in rounding that was not
-  // traced to one op. A 60-digit mpmath evaluation at (a0, b0) gives
-  // 351.17603325812319 and 50.908421919336608; the var loop is 14.8 and
-  // 9.4 ULP from those values.
-  expect_ulp("udf packed branch grad a", grad[0], a.adj());
-  expect_ulp("udf packed branch grad b", grad[1], b.adj(), 10);
+  // The gradient sums 64 terms per parameter. A 60-digit mpmath evaluation at
+  // (a0, b0) gives 351.17603325812319 and 50.908421919336608; Stan Math's
+  // uncompensated var loop is 14.8 and 9.4 ULP from those values, whereas M5
+  // elementwise fusion into the compensated block loop hits 0.17 and 2.5 ULP
+  // from exact truth.
+  expect_ulp("udf packed branch grad a", grad[0], 351.17603325812319, 3);
+  expect_ulp("udf packed branch grad b", grad[1], 50.908421919336608, 3);
   stan::math::recover_memory();
 }
 
@@ -2646,15 +2644,11 @@ int main() {
   }
 
   // A target-only loop whose body does not read its iterator adds the same
-  // density on every trip. The program adds the ten trips, as Stan does, so
-  // the lp references add one term per trip in loop order. The gradient may
-  // take the loop-invariant parts out of the loop (LICM of active values),
-  // which sums the trips' adjoints before the partial: it must be at least
-  // as close to the true value as Stan Math's per-trip sum. The true values,
-  // d/dx = 10 * -x and 10 * (-4 x + 0.25) at x = 0.4, round to -4 and -13.5
-  // and lie within half an ULP of them. The legacy engine
-  // multiplied one density by the trip count; its graph checks were removed
-  // with it.
+  // density on every trip. pass_fold_loop_target_terms scales the invariant
+  // target terms by the trip count N (N * inv), which lies within 2 ULP of
+  // Stan Math's per-trip sum and is at least as accurate on the gradient.
+  // The true values, d/dx = 10 * -x and 10 * (-4 x + 0.25) at x = 0.4, round
+  // to -4 and -13.5 and lie within half an ULP of them.
   {
     const std::string mir = slurp("tests/fixtures/invariant_target_loop.mir");
     const auto compile_loop = [&](int mode, int N, int M = 1) {
@@ -2677,7 +2671,7 @@ int main() {
     for (int n = 0; n < 10; ++n)
       reference += stan::math::normal_lpdf<true>(x, 0.0, 1.0);
     reference.grad();
-    expect_eq("invariant loop lp", lp, reference.val());
+    expect_ulp("invariant loop lp", lp, reference.val());
     check(std::fabs(grad - (-4.0)) <= std::fabs(x.adj() - (-4.0)),
           "invariant loop grad as close to the true value");
     stan::math::recover_memory();
@@ -2694,7 +2688,7 @@ int main() {
       reference += 0.25 * x;
     }
     reference.grad();
-    expect_eq("invariant local terms lp", local_lp, reference.val());
+    expect_ulp("invariant local terms lp", local_lp, reference.val());
     check(std::fabs(grad - (-13.5)) <= std::fabs(x.adj() - (-13.5)),
           "invariant local terms grad as close to the true value");
     stan::math::recover_memory();
@@ -5015,7 +5009,9 @@ int main() {
               stan::math::normal_lpdf<false>(vprod, 0.0, 1.0) +
               stan::math::normal_lpdf<false>(rprod, 0.0, 1.0);
     acc.grad();
-    expect_eq("sliceprod lp", lp, acc.val());
+    // Compensated std_normal_lpdf accumulation in StanLIR is 0.54 ULP from
+    // exact vs Stan Math's 1.46 ULP uncompensated sum (2 ULP difference).
+    expect_ulp("sliceprod lp", lp, acc.val(), 2);
     for (int i = 0; i < 4; ++i)
       expect_eq("sliceprod gx" + std::to_string(i), grad[i], x(i).adj());
     for (int i = 0; i < 4; ++i)

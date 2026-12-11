@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Focused unit tests for tools/stdlib_emit/gen_stdlib.py.
 
-Tests private helper parsing, guard specialization, effect preservation,
-unwritten adjoint cells, and IEEE-preserving zero-seed DCE without needing
-a C++ build.
+Tests private helper parsing, dumb 1-to-1 C++ emission (emit_variant and
+emit_any_lane), and verifies legacy Python optimization heuristics stay removed
+without needing a C++ build.
 """
 from __future__ import annotations
 
@@ -63,83 +63,103 @@ class ParsePrivateHelpersTest(unittest.TestCase):
                 g.parse_source(p, self._table())
 
 
-class BlockScheduleGuardDceTest(unittest.TestCase):
-    def _make_guarded_schedule(self, extra_grad):
-        # Construct a synthetic straight-line body + grad where guard v10 gates
-        # >= 10 dead statements when v10 == 0.0.
-        body = [
-            "const double v10 = (x[0] >= 15.0) ? 1.0 : 0.0;",
-            "const double v11 = (v10 != 0.0) ? x[0] : 15.0;",
-            "const double v12 = ir::unary_value_of<(ir::UnaryOp)24>(0u, v11);",
-            "const double v13 = ir::unary_value_of<(ir::UnaryOp)9>(0u, v12);",
-            "const double v14 = ir::binary_value_of<(ir::BinaryOp)2>(0.5, v13);",
-            "const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(1.0, v14);",
-            "const double v16 = ir::binary_value_of<(ir::BinaryOp)2>(v15, v12);",
-            "const double v17 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v16);",
-            "const double v18 = ir::unary_value_of<(ir::UnaryOp)9>(0u, v11);",
-            "const double v19 = ir::binary_value_of<(ir::BinaryOp)1>(v17, v18);",
-            "const double v20 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[0]);",
-            "const double v21 = (v10 != 0.0) ? v19 : v20;",
-        ]
-        grad = [
-            "a19 += (v10 != 0.0) ? 1.0 : 0.0;",
-            "a20 += (v10 == 0.0) ? 1.0 : 0.0;",
-            "a17 += a19;",
-            "const double v30 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a19);",
-            "a18 += v30;",
-            "ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[0], v20, a20, g[0]);",
-        ] + extra_grad
-        return body, grad
+class DumbCppEmitterTest(unittest.TestCase):
+    def test_legacy_python_heuristics_removed(self):
+        for forbidden in (
+            "deps",
+            "hoisted",
+            "recip_hoisted",
+            "to_lanes",
+            "lanes_ok",
+            "recip_check",
+            "specialize_guards_stmts",
+            "emit_block_schedule",
+        ):
+            self.assertFalse(hasattr(g, forbidden), f"legacy heuristic {forbidden} still present")
 
-    def test_guard_specialization_and_unwritten_cell(self):
-        # a99 is never written -> treated as 0; plain `g[0] += a99;` is dropped
-        # in the fast path while the guard block emits `if (!any_guard)`.
-        body, grad = self._make_guarded_schedule([
-            "g[0] += a99;",
-        ])
+    def test_emit_any_lane_straight_and_branched(self):
         L = []
-        g.emit_block_schedule(L, "v0", body, grad, {17, 18, 19, 20, 99}, "v21", 1)
+        g.emit_any_lane(
+            L,
+            "foo_fails_block",
+            ["    const double v2 = (x[0] < 0.0) ? 1.0 : 0.0;"],
+            "(v2 != 0.0)",
+        )
         code = "\n".join(L)
-        self.assertIn("int any_guard = 0;", code)
-        self.assertIn("if (!any_guard) {", code)
-        fast = code.split("if (!any_guard) {")[1].split("return;")[0]
-        self.assertNotIn("a99", fast)
-        self.assertNotIn("v19", fast)
+        self.assertIn("STANLI_LANES", code)
+        self.assertIn("for (int i = 0; i < nb; ++i)", code)
+        self.assertIn("any |= ((v2 != 0.0)) ? 1 : 0;", code)
 
-    def test_zero_seed_dce_preserves_ieee_mul_div(self):
-        # Zero-seeded multiplication/division by an arbitrary (possibly inf/0)
-        # value MUST NOT be folded to 0.0 in the fast path, because 0 * inf =
-        # NaN and 0 / 0 = NaN must match the unspecialized full schedule.
-        body, grad = self._make_guarded_schedule([
-            "const double v40 = ir::binary_value_of<(ir::BinaryOp)2>(a19, x[0]);",
-            "const double v41 = ir::binary_value_of<(ir::BinaryOp)3>(a19, x[0]);",
-            "g[0] += v40;",
-            "g[0] += v41;",
-        ])
-        L = []
-        g.emit_block_schedule(L, "v0", body, grad, {17, 18, 19, 20}, "v21", 1)
-        code = "\n".join(L)
-        self.assertIn("if (!any_guard) {", code)
-        fast = code.split("if (!any_guard) {")[1].split("return;")[0]
-        self.assertIn("binary_value_of<(ir::BinaryOp)2>", fast)
-        self.assertIn("binary_value_of<(ir::BinaryOp)3>", fast)
+        L2 = []
+        g.emit_any_lane(
+            L2,
+            "bar_fails_block",
+            ["    if (x[0] < 0.0) {", "      return true;", "    }"],
+            "(x[0] < 0.0)",
+        )
+        code2 = "\n".join(L2)
+        self.assertNotIn("STANLI_LANES", code2)
+        self.assertIn("for (int i = 0; i < nb; ++i)", code2)
 
-    def test_effectful_checked_log1p_and_log1m_preserved(self):
-        # Checked log1p (aux=1) and log1m (UnaryOp 29) can throw domain errors
-        # and must not be dropped by DCE even if their result is unused.
-        body, grad = self._make_guarded_schedule([])
-        body = body[:-1] + [
-            "const double v25 = ir::unary_value_of<(ir::UnaryOp)3>(1u, x[0]);",
-            "const double v26 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[0]);",
-            body[-1],
-        ]
+    def test_emit_variant_direct_1to1(self):
+        el = {
+            "name": "foo_element_1",
+            "prog": {"pool": [0.0, 1.0]},
+            "consts": {},
+            "argat": {1: 0, 2: 1},
+            "fwd": [
+                {"kind": "Binary", "sub": 1, "law": 0, "flags": 0, "aux": 0, "opc": None,
+                 "outs": [3], "out_elems": [0], "ins": [1, 2], "regions": []},
+                {"kind": "Unary", "sub": 3, "law": 0, "flags": 2, "aux": 1, "opc": None,
+                 "outs": [4], "out_elems": [0], "ins": [3], "regions": []},
+                {"kind": "TargetAdd", "sub": 0, "law": 0, "flags": 0, "aux": 0, "opc": None,
+                 "outs": [], "out_elems": [], "ins": [4], "regions": []},
+            ],
+            "bwd": [
+                {"kind": "AdjAccum", "sub": 7, "law": 0, "flags": 0, "aux": 0, "opc": None,
+                 "outs": [], "out_elems": [], "ins": [4], "regions": []},
+                {"kind": "AdjRead", "sub": 0, "law": 0, "flags": 0, "aux": 0, "opc": None,
+                 "outs": [5], "out_elems": [0], "ins": [4], "regions": []},
+                {"kind": "AdjAccum", "sub": 9, "law": 0, "flags": 0, "aux": (1 << 16) | 3,
+                 "opc": None, "outs": [], "out_elems": [], "ins": [3, 3, 4, 5], "regions": []},
+                {"kind": "AdjRead", "sub": 0, "law": 0, "flags": 0, "aux": 0, "opc": None,
+                 "outs": [6], "out_elems": [0], "ins": [3], "regions": []},
+                {"kind": "AdjAccum", "sub": 10, "law": 0, "flags": 0, "aux": (3 << 16) | 1,
+                 "opc": None, "outs": [], "out_elems": [], "ins": [1, 2, 1, 2, 3, 6], "regions": []},
+            ],
+        }
         L = []
-        g.emit_block_schedule(L, "v0", body, grad, {17, 18, 19, 20}, "v21", 1)
+        g.emit_variant({"args": ["y", "mu"], "n_int": 0}, el, 0, L)
         code = "\n".join(L)
-        self.assertIn("if (!any_guard) {", code)
-        fast = code.split("if (!any_guard) {")[1].split("return;")[0]
-        self.assertIn("block_log1p(", fast)
-        self.assertIn("block_log1m(", fast)
+        self.assertIn("static inline double v0(", code)
+        self.assertIn("static void v0_block(", code)
+        self.assertIn("ir::unary_value_of<(ir::UnaryOp)3>(1u, v3);", code)
+        self.assertIn("ir::unary_pullback_of<(ir::UnaryOp)3>(1u, v3, v4, a4, a3);", code)
+        self.assertIn("ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v3, a3, g[0], g[1]);", code)
+        self.assertIn("block_log1p(v3, v4, nb);", code)
+        self.assertIn("STANLI_LANES", code)
+        self.assertNotIn("any_guard", code)
+        self.assertNotIn("recip_ovf", code)
+
+        # Pure-arithmetic variant (no block_* op) keeps the single STANLI_LANES loop.
+        el_arith = {
+            "name": "bar_element_1",
+            "prog": {"pool": [0.0, 1.0]},
+            "consts": {},
+            "argat": {1: 0, 2: 1},
+            "fwd": [
+                {"kind": "Binary", "sub": 1, "law": 0, "flags": 0, "aux": 0, "opc": None,
+                 "outs": [3], "out_elems": [0], "ins": [1, 2], "regions": []},
+                {"kind": "TargetAdd", "sub": 0, "law": 0, "flags": 0, "aux": 0, "opc": None,
+                 "outs": [], "out_elems": [], "ins": [3], "regions": []},
+            ],
+            "bwd": [],
+        }
+        L2 = []
+        g.emit_variant({"args": ["y", "mu"], "n_int": 0}, el_arith, 0, L2)
+        code2 = "\n".join(L2)
+        self.assertIn("STANLI_LANES", code2)
+        self.assertIn("lpb[i] = v0<kGrad>(x, pre, g, act);", code2)
 
 
 if __name__ == "__main__":

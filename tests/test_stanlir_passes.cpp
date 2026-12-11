@@ -173,6 +173,7 @@ struct Compiled {
   std::unique_ptr<Module> m;
   AdResult ad;
   std::unique_ptr<InterpRunner> r;
+  std::shared_ptr<const JitRunner> jit;
   std::string sink;
 };
 
@@ -190,12 +191,14 @@ std::unique_ptr<Compiled> compile(const Prog& p, bool native = false,
   if (native && jit_available()) {
     JitPolicy policy;
     policy.mode = JitMode::Force;
+    policy.count_runs = true;
     JitEntries e;
     e.fwd = c->ad.fwd_fn;
     e.bwd = c->ad.bwd_fn;
     auto code = JitRunner::compile(*c->m, e, policy, "test");
     if (code && code->compiled()) {
       c->r->set_jit(code);
+      c->jit = code;
       if (native_ran) *native_ran = true;
     } else if (code) {
       std::printf("note: JIT fallback: %s\n", code->fallback().c_str());
@@ -6831,16 +6834,32 @@ void test_inline_stdlib_scalar_and_vector() {
         check_parity(tag + " interp==jit", after, after, f.pts, 0.0, true);
       }
     }
-    // Vector (N > 1) calls must STAY on CallKernel (keep SIMD kernels).
+    // Vector (N > 1, direct TargetAdd): graduated families inline to kForBlock
+    // loops; non-graduated families stay on their C++ kernel unless
+    // inline_all_vec_stdlib is enabled.
     {
+      const bool graduated = f.op == OP_INV_GAMMA_LPDF ||
+                             f.op == OP_STD_NORMAL_LPDF ||
+                             f.op == OP_GAMMA_LPDF || f.op == OP_BETA_LPDF ||
+                             f.op == OP_LOGNORMAL_LPDF;
       const Prog vec_before =
           stdlib_density_prog(f.op, f.arity, 8, DensityMode{all, false, false});
       Prog vec_after = vec_before;
       const int n = pass_inline_stdlib_densities(vec_after.m, vec_after.fn,
                                                  PassOptions{});
-      expect_count(std::string(f.name) + " vector stays on kernel", n, 0);
-      expect_count(std::string(f.name) + " vector CallKernel kept",
-                   count(vec_after, OpKind::CallKernel), 1);
+      expect_count(std::string(f.name) + " vector default dispatch", n,
+                   graduated ? 1 : 0);
+      expect_count(std::string(f.name) + " vector CallKernel count",
+                   count(vec_after, OpKind::CallKernel), graduated ? 0 : 1);
+      // With inline_all_vec_stdlib=true, every family inlines cleanly.
+      Prog vec_all = vec_before;
+      PassOptions all_opt;
+      all_opt.inline_all_vec_stdlib = true;
+      const int n_all =
+          pass_inline_stdlib_densities(vec_all.m, vec_all.fn, all_opt);
+      expect_count(std::string(f.name) + " vector inline_all", n_all, 1);
+      expect_count(std::string(f.name) + " vector inline_all CallKernel",
+                   count(vec_all, OpKind::CallKernel), 0);
     }
     // Elementwise calls must STAY on CallKernel.
     {
@@ -6936,17 +6955,24 @@ void test_inline_stdlib_lpmf_dispatch() {
       check_parity(tag, before, after, c.pts, 1e-12, false);
       check_parity(tag + " jit", before, after, c.pts, 1e-12, true);
     }
-    // Vector (N = 8, summed) must stay on native CallKernel.
+    // Vector (N = 8, summed): graduated LPMFs (bernoulli, binomial,
+    // binomial_logit) inline to StanLIR loops; bernoulli_logit stays on its
+    // native C++ kernel by default.
     {
+      const bool graduated = c.op != OP_BERNOULLI_LOGIT_LPMF;
       const Prog vec_before =
           build_lpmf(c.op, c.vec_idata, 8, DensityMode{1, false, false});
       Prog vec_after = vec_before;
       const int n = pass_inline_stdlib_densities(vec_after.m, vec_after.fn,
                                                  PassOptions{});
-      expect_count(std::string(c.name) + " vector stays on native kernel", n,
-                   0);
-      expect_count(std::string(c.name) + " vector CallKernel kept",
-                   count(vec_after, OpKind::CallKernel), 1);
+      expect_count(std::string(c.name) + " vector default dispatch", n,
+                   graduated ? 1 : 0);
+      if (c.op == OP_BERNOULLI_LOGIT_LPMF)
+        expect_count(std::string(c.name) + " vector CallKernel kept",
+                     count(vec_after, OpKind::CallKernel), 1);
+      else if (c.op == OP_BERNOULLI_LPMF)
+        expect_count(std::string(c.name) + " vector CallKernel removed",
+                     count(vec_after, OpKind::CallKernel), 0);
     }
     // Elementwise (N = 8) must stay on native CallKernel.
     {
@@ -8157,6 +8183,2008 @@ void test_loop_data_hoist_and_spec() {
                         "test_loop_data_hoist_and_spec");
   check_parity("loop_data_hoist_and_spec nested uniform ifs", base, opt,
                {{0.5, -1.2, 2.3}, {1.0, 2.0, 3.0}, {-0.7, 0.4, -0.1}});
+}
+
+void test_zero_table_data_check_elim() {
+  // 1) Pure Stage::Data check loop with N = 20000 (> 4096) where every element
+  //    passes: entire For loop is deleted with 0 bytes of table memory.
+  constexpr int N = 20000;
+  std::vector<double> ok_data(N, 1.0);
+  for (int i = 0; i < N; ++i) ok_data[i] = (double)(i % 100);
+  const auto build_check = [&](const std::vector<double>& data) {
+    return build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId y = b.data(Type::vec(N), 0);
+          b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId yi = b.extract(y, {i});
+                       const ValueId bad =
+                           b.cmp(CmpOp::Lt, yi, b.constant(0.0));
+                       b.if_else(
+                           bad,
+                           [&]() {
+                             b.reject("negative y");
+                             return std::vector<ValueId>{};
+                           },
+                           [&]() { return std::vector<ValueId>{}; });
+                       return std::vector<ValueId>{};
+                     });
+          b.target_add(mul(b, x, x));
+        },
+        data);
+  };
+
+  {
+    Prog base = build_check(ok_data);
+    Prog opt = base;
+    const size_t pool_before = opt.m.pool.size();
+    PassOptions po;
+    const int rewrites = pass_loop_data_hoist_and_spec(opt.m, opt.fn, po);
+    expect_true("zero-table check elim fired", rewrites > 0);
+    expect_count("check loop completely deleted", count(opt, OpKind::For), 0);
+    expect_count("reject completely deleted", count(opt, OpKind::Reject), 0);
+    expect_true("zero table bytes added", opt.m.pool.size() == pool_before);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_zero_table_data_check_elim_ok");
+    check_parity("zero-table check elim ok", base, opt, {{1.5}, {-2.0}});
+    check_parity("zero-table check elim ok jit", opt, opt, {{1.5}, {-2.0}}, 0.0,
+                 true);
+  }
+
+  // 2) Failing element at index 12345: loop MUST stay intact and throw at
+  //    runtime with the exact same error message.
+  {
+    std::vector<double> bad_data = ok_data;
+    bad_data[12345] = -1.0;
+    Prog base = build_check(bad_data);
+    Prog opt = base;
+    PassOptions po;
+    pass_loop_data_hoist_and_spec(opt.m, opt.fn, po);
+    expect_count("failing check loop preserved", count(opt, OpKind::For), 1);
+    expect_count("failing reject preserved", count(opt, OpKind::Reject), 1);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_zero_table_data_check_elim_fail");
+    check_parity("zero-table check elim fail", base, opt, {{1.5}});
+  }
+
+  // 3) Reachable failing CheckIndex inside a loop: MUST be preserved and throw
+  //    at runtime identically to the unoptimized program.
+  {
+    const std::vector<double> idx_data = {1.0, 2.0, 5.0, 1.0};  // 5 > bound 3
+    Prog base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(3));
+          const ValueId idx = b.data(Type::vec(4, Elem::I32), 0);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId raw = b.extract(idx, {i});
+                       const ValueId chk = b.check_index(raw, 3);
+                       const ValueId zero =
+                           b.binary(BinaryOp::ISub, chk, i32(b, 1));
+                       b.target_add(b.extract(x, {zero}));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        idx_data);
+    Prog opt = base;
+    PassOptions po;
+    pass_loop_data_hoist_and_spec(opt.m, opt.fn, po);
+    expect_true("failing CheckIndex preserved",
+                count(opt, OpKind::CheckIndex) >= 1);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_failing_check_index_preserved");
+    check_parity("failing CheckIndex throws alike", base, opt,
+                 {{1.0, 2.0, 3.0}});
+    auto c = compile(opt);
+    const Outcome out = evaluate(*c, {1.0, 2.0, 3.0});
+    expect_true("failing CheckIndex actually throws", out.threw);
+  }
+
+  // 3b) Failing CheckIndex inside a check-only loop (no TargetAdd inside the
+  //     loop, so it reaches whole-loop check elimination): MUST be preserved
+  //     and throw identically at runtime.
+  {
+    const std::vector<double> idx_data = {1.0, 2.0, 5.0, 1.0};  // 5 > bound 3
+    Prog base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId idx = b.data(Type::vec(4, Elem::I32), 0);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId raw = b.extract(idx, {i});
+                       (void)b.check_index(raw, 3);
+                       return std::vector<ValueId>{};
+                     });
+          b.target_add(x);
+        },
+        idx_data);
+    Prog opt = base;
+    PassOptions po;
+    pass_loop_data_hoist_and_spec(opt.m, opt.fn, po);
+    expect_count("failing check-only CheckIndex loop preserves For",
+                 count(opt, OpKind::For), 1);
+    expect_true("failing check-only CheckIndex preserved",
+                count(opt, OpKind::CheckIndex) >= 1);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_failing_check_only_index_preserved");
+    check_parity("failing check-only CheckIndex throws alike", base, opt,
+                 {{1.0}});
+    auto c = compile(opt);
+    const Outcome out = evaluate(*c, {1.0});
+    expect_true("failing check-only CheckIndex actually throws", out.threw);
+  }
+
+  // 4) Cumulative eval-op budget and 4 MiB table-byte cap hit cleanly.
+  {
+    // 4a) Single shared eval_ops counter across BOTH pipeline calls
+    //     (pass_loop_data_hoist_and_spec + pass_fold_loop_target_terms):
+    //     verify exact debit including a 0-inner-op IV-only target-fold scan,
+    //     plus hard ceiling enforcement when near kMaxEval.
+    constexpr int64_t kMaxEval = int64_t{8} << 20;
+    PassOptions po;
+
+    // Exact shared-counter debit across both passes (including 0-inner-op
+    // target-fold scan where Rule C cond == iv so inner_ops is empty).
+    {
+      std::vector<double> d16(16);
+      for (int k = 0; k < 16; ++k) d16[k] = 1.0 + 0.1 * (double)k;
+      Prog fbase = build(
+          [&](Builder& b) {
+            const ValueId p = b.param(Type::scalar());
+            const ValueId d = b.data(Type::vec(16), 0);
+            const ValueId lp = b.unary(UnaryOp::Log, p);
+            const ValueId c05 = b.constant(0.5);
+            b.for_loop(i32(b, 0), i32(b, 15), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId sel = b.select(i, lp, c05);
+                         b.target_add(sel);
+                         b.target_add(mul(b, b.extract(d, {i}), lp));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          d16);
+      Prog fopt = fbase;
+      pass_const_fold_and_licm(fopt.m, fopt.fn, po);
+      int64_t shared_tbl = 0;
+      int64_t shared_eval = 0;
+      pass_loop_data_hoist_and_spec(fopt.m, fopt.fn, po, nullptr, &shared_tbl,
+                                    &shared_eval);
+      const int64_t after_hoist = shared_eval;
+      expect_true("hoist debited shared eval_ops", after_hoist > 0);
+      const int f_rewrites = pass_fold_loop_target_terms(fopt.m, fopt.fn, po,
+                                                         nullptr, &shared_eval);
+      expect_true("target fold fired on shared-counter fixture",
+                  f_rewrites == 2);
+      // 0-inner-op Select(iv, ...) debits exact trip count (16), and
+      // extract(d, i) debits 1 outer Arg + 16 inner Extracts = 17 -> exact
+      // delta == 33.
+      expect_true("target fold debited exact 0-inner-op + extract scan (33)",
+                  shared_eval == after_hoist + 33 && shared_eval <= kMaxEval);
+      assert_function_valid(fopt.m, FuncId{fopt.fn}, IrStage::High,
+                            "test_shared_eval_exact_debit");
+      check_parity("shared-counter exact debit parity", fbase, fopt,
+                   {{0.5}, {2.0}}, 1e-13);
+    }
+
+    // Hard ceiling across ONE shared counter passed sequentially to BOTH
+    // pass_loop_data_hoist_and_spec AND pass_fold_loop_target_terms.
+    {
+      const int64_t initial_eval = kMaxEval - 50;
+      Prog base = build_check(ok_data);
+      Prog opt = base;
+      int64_t tbl_bytes = 0;
+      int64_t eval_ops = initial_eval;
+      const int rewrites = pass_loop_data_hoist_and_spec(
+          opt.m, opt.fn, po, nullptr, &tbl_bytes, &eval_ops);
+      expect_true("eval budget cap stops check loop elim", rewrites == 0);
+      expect_count("eval budget cap preserves For", count(opt, OpKind::For), 1);
+      expect_true("control ops and trips strictly charged cumulative eval_ops",
+                  eval_ops > initial_eval && eval_ops <= kMaxEval);
+      assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                            "test_cumulative_eval_budget_cap");
+
+      // Reuse the EXACT SAME eval_ops counter in pass_fold_loop_target_terms.
+      const std::vector<double> d64(64, 1.0);
+      Prog fbase = build(
+          [&](Builder& b) {
+            const ValueId p = b.param(Type::scalar());
+            const ValueId d = b.data(Type::vec(64), 0);
+            const ValueId lp = b.unary(UnaryOp::Log, p);
+            b.for_loop(i32(b, 0), i32(b, 63), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, b.extract(d, {i}), lp));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          d64);
+      Prog fopt = fbase;
+      const int64_t before_fold = eval_ops;
+      const int f_rewrites =
+          pass_fold_loop_target_terms(fopt.m, fopt.fn, po, nullptr, &eval_ops);
+      expect_true(
+          "shared eval budget stops target fold with zero debit on refusal",
+          f_rewrites == 0 && eval_ops == before_fold && eval_ops <= kMaxEval);
+      expect_count("shared eval budget preserves For", count(fopt, OpKind::For),
+                   1);
+      assert_function_valid(fopt.m, FuncId{fopt.fn}, IrStage::High,
+                            "test_shared_eval_budget_target_fold");
+    }
+
+    // 4b) Table-byte budget nearly full (4 MiB - 160 bytes): two 16-element
+    //     (128 B each) table candidates in the same loop must reserve bytes
+    //     cumulatively so only the first is allocated/emitted and total stays
+    //     <= 4 MiB.
+    std::vector<double> tdata(16);
+    for (int i = 0; i < 16; ++i) tdata[i] = 1.0 + 0.25 * i;
+    Prog tbase = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId y = b.data(Type::vec(16), 0);
+          b.for_loop(i32(b, 0), i32(b, 15), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId yi = b.extract(y, {i});
+                       const ValueId lg = b.unary(UnaryOp::Lgamma, yi);
+                       const ValueId ex = b.unary(UnaryOp::Exp, yi);
+                       b.target_add(mul(b, x, add(b, lg, ex)));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        tdata);
+    Prog topt = tbase;
+    constexpr int64_t kCap = int64_t{4} << 20;
+    int64_t near_cap = kCap - 160;
+    int64_t tevals = 0;
+    pass_loop_data_hoist_and_spec(topt.m, topt.fn, po, nullptr, &near_cap,
+                                  &tevals);
+    expect_true("cumulative table cap not exceeded",
+                near_cap == kCap - 32 && near_cap <= kCap);
+    expect_true("cumulative reserved_bytes kept at least one Unary in loop",
+                count(topt, OpKind::Unary, (int)UnaryOp::Lgamma) +
+                        count(topt, OpKind::Unary, (int)UnaryOp::Exp) ==
+                    1);
+    assert_function_valid(topt.m, FuncId{topt.fn}, IrStage::High,
+                          "test_cumulative_table_cap");
+    check_parity("table cap parity", tbase, topt, {{1.5}, {-0.5}});
+  }
+}
+
+void test_o1_data_scalar_reduction() {
+  // Pure Stage::Data counted For(0, 19999, init=0.0) scalar reduction
+  // (N = 20000 > 4096) folds into an 8-byte scalar Const in m.pool.
+  constexpr int N = 20000;
+  std::vector<double> data(N);
+  for (int i = 0; i < N; ++i) data[i] = 0.001 * (double)(i + 1);
+  Prog base = build(
+      [&](Builder& b) {
+        const ValueId x = b.param(Type::scalar());
+        const ValueId y = b.data(Type::vec(N), 0);
+        const auto red =
+            b.for_loop(i32(b, 0), i32(b, N - 1), {b.constant(0.0)},
+                       [&](ValueId i, const std::vector<ValueId>& cur) {
+                         const ValueId yi = b.extract(y, {i});
+                         return std::vector<ValueId>{add(b, cur[0], yi)};
+                       });
+        b.target_add(mul(b, x, red[0]));
+      },
+      data);
+
+  Prog opt = base;
+  PassOptions po;
+  const int rewrites = pass_loop_data_hoist_and_spec(opt.m, opt.fn, po);
+  expect_true("o1 scalar reduction fired", rewrites > 0);
+  expect_count("scalar reduction loop deleted", count(opt, OpKind::For), 0);
+  assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                        "test_o1_data_scalar_reduction");
+  check_parity("o1 scalar reduction", base, opt, {{0.5}, {-1.25}}, 1e-13);
+  check_parity("o1 scalar reduction jit", opt, opt, {{0.5}, {-1.25}}, 0.0,
+               true);
+}
+
+void test_fold_loop_target_terms() {
+  // 1) Rules A + B + D:
+  //    a) All-bounded sum_i (y[i] * log(p) + log1m(p) - lgamma(y[i] + 1)) with
+  //       strictly positive y[i] -> 0 For loops in Default mode.
+  //    b) Poisson-like sum_i (y[i] * log(lambda) - lambda - lgamma(y[i] + 1))
+  //       with strictly positive y[i] -> 0 For loops in Fast mode.
+  {
+    const std::vector<double> y_data = {1.0, 2.0, 5.0, 1.0, 3.0, 4.0, 2.0, 2.0};
+    constexpr int N = 8;
+    Prog base_def = build(
+        [&](Builder& b) {
+          const ValueId p = b.param(Type::scalar());
+          const ValueId y = b.data(Type::vec(N), 0);
+          const ValueId log_p = b.unary(UnaryOp::Log, p);
+          const ValueId log1m_p = b.unary(UnaryOp::Log1m, p);
+          b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId yi = b.extract(y, {i});
+                       const ValueId t1 = mul(b, yi, log_p);
+                       const ValueId t2 = add(b, t1, log1m_p);
+                       const ValueId yp1 = add(b, yi, b.constant(1.0));
+                       const ValueId lg = b.unary(UnaryOp::Lgamma, yp1);
+                       const ValueId term = b.binary(BinaryOp::Sub, t2, lg);
+                       b.target_add(term);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        y_data);
+
+    Prog opt_def = base_def;
+    PassOptions po_def;
+    po_def.fp_mode = FpMode::Default;
+    pass_const_fold_and_licm(opt_def.m, opt_def.fn, po_def);
+    const int folded_def =
+        pass_fold_loop_target_terms(opt_def.m, opt_def.fn, po_def);
+    expect_true("bounded A+B+D target fold fired in Default", folded_def >= 3);
+    expect_count("bounded A+B+D loop completely deleted in Default",
+                 count(opt_def, OpKind::For), 0);
+    assert_function_valid(opt_def.m, FuncId{opt_def.fn}, IrStage::High,
+                          "test_fold_loop_target_terms_bounded_default");
+    check_parity("bounded A+B+D target fold", base_def, opt_def,
+                 {{0.25}, {0.7}, {0.5}}, 1e-13);
+    check_parity("bounded A+B+D target fold jit", opt_def, opt_def,
+                 {{0.25}, {0.7}, {0.5}}, 0.0, true);
+
+    // 1b) Poisson-like with unbounded `lam`: bounded `y[i] * log(lam)` and
+    //     `-lgamma(y[i] + 1)` fold in BOTH Default and Fast, while unbounded
+    //     `-lam` stays in the loop (preventing N * lam overflow against a
+    //     large opposite-sign incoming target).
+    Prog base = build(
+        [&](Builder& b) {
+          const ValueId lam = b.param(Type::scalar());
+          const ValueId y = b.data(Type::vec(N), 0);
+          const ValueId log_lam = b.unary(UnaryOp::Log, lam);
+          b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId yi = b.extract(y, {i});
+                       const ValueId t1 = mul(b, yi, log_lam);
+                       const ValueId t2 = b.binary(BinaryOp::Sub, t1, lam);
+                       const ValueId yp1 = add(b, yi, b.constant(1.0));
+                       const ValueId lg = b.unary(UnaryOp::Lgamma, yp1);
+                       const ValueId term = b.binary(BinaryOp::Sub, t2, lg);
+                       b.target_add(term);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        y_data);
+
+    Prog opt = base;
+    PassOptions po;
+    po.fp_mode = FpMode::Fast;
+    pass_const_fold_and_licm(opt.m, opt.fn, po);
+    const int folded = pass_fold_loop_target_terms(opt.m, opt.fn, po);
+    expect_true("poisson-like bounded B+D folded in Fast", folded == 2);
+    expect_count("poisson-like loop kept for unbounded -lam in Fast",
+                 count(opt, OpKind::For), 1);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_fold_loop_target_terms_poisson");
+    check_parity("poisson-like target fold", base, opt, {{1.5}, {3.7}, {0.25}},
+                 1e-13);
+    check_parity("poisson-like target fold jit", opt, opt,
+                 {{1.5}, {3.7}, {0.25}}, 0.0, true);
+  }
+
+  // 2) Rule C: Bernoulli-like Select(y[i] == 1, log(p), log1m(p)) in BOTH
+  //    Default and Fast modes:
+  //    a) Mixed y -> O(1) collapse;
+  //    b) All-zero y with p = 0 -> log(p) omitted (finite +0.0, NOT NaN!).
+  {
+    const auto build_bern = [](const std::vector<double>& y_data) {
+      const int N = (int)y_data.size();
+      return build(
+          [&](Builder& b) {
+            const ValueId p = b.param(Type::scalar());
+            const ValueId y = b.data(Type::vec(N), 0);
+            const ValueId lp = b.unary(UnaryOp::Log, p);
+            const ValueId one_m_p = b.binary(BinaryOp::Sub, b.constant(1.0), p);
+            const ValueId l1mp = b.unary(UnaryOp::Log, one_m_p);
+            b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId yi = b.extract(y, {i});
+                         const ValueId cond =
+                             b.cmp(CmpOp::Eq, yi, b.constant(1.0));
+                         const ValueId sel = b.select(cond, lp, l1mp);
+                         b.target_add(sel);
+                         return std::vector<ValueId>{};
+                       });
+          },
+          y_data);
+    };
+
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      const std::string mtag = mode == FpMode::Fast ? " [Fast]" : " [Def]";
+      Prog base = build_bern({0.0, 1.0, 1.0, 0.0, 1.0});
+      Prog opt = base;
+      PassOptions po;
+      po.fp_mode = mode;
+      pass_const_fold_and_licm(opt.m, opt.fn, po);
+      expect_true("bernoulli select fold fired" + mtag,
+                  pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+      expect_count("bernoulli select loop deleted" + mtag,
+                   count(opt, OpKind::For), 0);
+      assert_function_valid(
+          opt.m, FuncId{opt.fn}, IrStage::High,
+          ("test_fold_loop_target_terms_bern_mixed" + mtag).c_str());
+      check_parity("bernoulli select mixed" + mtag, base, opt, {{0.2}, {0.75}},
+                   1e-14);
+      check_parity("bernoulli select mixed jit" + mtag, opt, opt,
+                   {{0.2}, {0.75}}, 0.0, true);
+
+      Prog base_z = build_bern({0.0, 0.0, 0.0, 0.0});
+      Prog opt_z = base_z;
+      pass_const_fold_and_licm(opt_z.m, opt_z.fn, po);
+      expect_true("bernoulli all-zero select fold fired" + mtag,
+                  pass_fold_loop_target_terms(opt_z.m, opt_z.fn, po) == 1);
+      expect_count("bernoulli all-zero loop deleted" + mtag,
+                   count(opt_z, OpKind::For), 0);
+      auto cz_base = compile(base_z);
+      auto cz = compile(opt_z);
+      const Outcome out_zb = evaluate(*cz_base, {0.0});
+      const Outcome out_z = evaluate(*cz, {0.0});
+      expect_true("bernoulli all-zero at p=0 is finite +0.0 (not NaN)" + mtag,
+                  !out_z.threw && out_z.lp == 0.0 && !std::signbit(out_z.lp) &&
+                      std::signbit(out_z.lp) == std::signbit(out_zb.lp));
+      check_parity("bernoulli all-zero jit" + mtag, opt_z, opt_z,
+                   {{0.0}, {0.3}}, 0.0, true);
+    }
+  }
+
+  // 3) Rule B boundary safety in BOTH Default and Fast modes:
+  //    a) d = [-0.0, 1.0] repeated 4x, inv = log(x) at x = 0 (-inf):
+  //       0 * -inf MUST preserve NaN (NOT folded in Default or Fast).
+  //    b) d = [0, 0, 0, 0] (all_zero), inv = log(x) at x = 0 (-inf):
+  //       0 * -inf MUST preserve NaN (NOT folded in Default or Fast).
+  //    c) d = [1, -1, 1, 1] (mixed-sign, nonzero sum), inv = log(x) at x = 0:
+  //       (+inf) + (-inf) MUST preserve NaN in BOTH Default and Fast.
+  {
+    const auto build_mul = [](const std::vector<double>& d_data) {
+      const int N = (int)d_data.size();
+      return build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId d = b.data(Type::vec(N), 0);
+            const ValueId lx = b.unary(UnaryOp::Log, x);
+            b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId di = b.extract(d, {i});
+                         b.target_add(mul(b, di, lx));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          d_data);
+    };
+
+    const std::vector<std::pair<std::string, std::vector<double>>> cases = {
+        {"zero-and-pos", {-0.0, 1.0, -0.0, 1.0, -0.0, 1.0, -0.0, 1.0}},
+        {"all-zero", {0.0, 0.0, 0.0, 0.0}},
+        {"mixed-sign-zero-sum", {1.0, -1.0, 1.0, -1.0}},
+        {"mixed-sign-nonzero-sum", {1.0, -1.0, 1.0, 1.0}},
+    };
+    for (const auto& [cname, dvec] : cases) {
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            "Rule B " + cname + (mode == FpMode::Fast ? " [Fast]" : " [Def]");
+        PassOptions po;
+        po.fp_mode = mode;
+        Prog base = build_mul(dvec);
+        Prog opt = base;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " NOT folded",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+        expect_count(tag + " loop preserved", count(opt, OpKind::For), 1);
+        auto cb = compile(base);
+        auto co = compile(opt);
+        const Outcome ob = evaluate(*cb, {0.0});
+        const Outcome oo = evaluate(*co, {0.0});
+        expect_true(tag + " preserves NaN at x=0", !ob.threw && !oo.threw &&
+                                                       std::isnan(ob.lp) &&
+                                                       std::isnan(oo.lp));
+        check_parity(tag + " finite/boundary parity", base, opt,
+                     {{0.0}, {1.0}, {2.5}});
+      }
+    }
+  }
+
+  // 4) Non-expansion of (y - mu)^2: Rule A hoists -log(sigma) (bounded), while
+  //    -0.5 * ((y[i] - mu) / sigma)^2 remains inside the For loop.
+  {
+    const std::vector<double> y_data = {1.0, 2.0, 3.0, 4.0};
+    Prog base = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId mu = b.extract(th, {i32(b, 0)});
+          const ValueId sigma = b.extract(th, {i32(b, 1)});
+          const ValueId y = b.data(Type::vec(4), 0);
+          const ValueId log_s = b.unary(UnaryOp::Log, sigma);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId yi = b.extract(y, {i});
+                       const ValueId diff = b.binary(BinaryOp::Sub, yi, mu);
+                       const ValueId z = b.binary(BinaryOp::Div, diff, sigma);
+                       const ValueId z2 = mul(b, z, z);
+                       const ValueId quad = mul(b, b.constant(-0.5), z2);
+                       const ValueId term =
+                           b.binary(BinaryOp::Sub, quad, log_s);
+                       b.target_add(term);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        y_data);
+
+    Prog opt = base;
+    PassOptions po;
+    pass_const_fold_and_licm(opt.m, opt.fn, po);
+    expect_true("normal-like Rule A fired",
+                pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+    expect_count("normal-like loop kept for (y - mu)^2",
+                 count(opt, OpKind::For), 1);
+    expect_count("normal-like has 2 TargetAdds (hoisted + residual)",
+                 count(opt, OpKind::TargetAdd), 2);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_fold_loop_target_terms_normal");
+    check_parity("normal-like target fold", base, opt, {{2.5, 1.3}, {0.0, 2.0}},
+                 1e-14);
+    check_parity("normal-like target fold jit", opt, opt,
+                 {{2.5, 1.3}, {0.0, 2.0}}, 0.0, true);
+  }
+
+  // 5) Throwing op inside loop: MUST NOT hoist TargetAdd!
+  {
+    Prog base = build([&](Builder& b) {
+      const ValueId x = b.param(Type::scalar());
+      b.for_loop(i32(b, 0), i32(b, 3), {},
+                 [&](ValueId, const std::vector<ValueId>&) {
+                   b.if_else(
+                       b.cmp(CmpOp::Lt, x, b.constant(0.0)),
+                       [&]() {
+                         b.reject("x < 0");
+                         return std::vector<ValueId>{};
+                       },
+                       [&]() { return std::vector<ValueId>{}; });
+                   b.target_add(x);
+                   return std::vector<ValueId>{};
+                 });
+    });
+
+    Prog opt = base;
+    PassOptions po;
+    expect_true("throwing loop NOT folded",
+                pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+    expect_count("throwing loop preserved", count(opt, OpKind::For), 1);
+    check_parity("throwing loop parity", base, opt, {{1.0}, {-1.0}});
+  }
+
+  // 6) Overflow-to-NaN guards & nested TargetAdd safety:
+  //    a) 8 trips of target += (x + d[i]) - z with x = z = 1e308 and d
+  //       alternating 1 & 2 ULPs of x MUST stay exact finite (NOT NaN) in both
+  //       Default and Fast modes.
+  //    b) Rule C alternating +1e308 / -1e308 arms MUST stay finite 0.0 (NOT
+  //       NaN) in Default mode.
+  //    c) Nested TargetAdd inside If inside For MUST NOT be hoisted across.
+  {
+    const double big = 1e308;
+    const double ulp = std::nextafter(big, INFINITY) - big;
+    const std::vector<double> d_data = {ulp, 2.0 * ulp, ulp, 2.0 * ulp,
+                                        ulp, 2.0 * ulp, ulp, 2.0 * ulp};
+    Prog base = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId x = b.extract(th, {i32(b, 0)});
+          const ValueId z = b.extract(th, {i32(b, 1)});
+          const ValueId d = b.data(Type::vec(8), 0);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId di = b.extract(d, {i});
+                       const ValueId s = add(b, x, di);
+                       const ValueId term = b.binary(BinaryOp::Sub, s, z);
+                       b.target_add(term);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_data);
+
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      const std::string tag = mode == FpMode::Fast ? "(x+d[i])-z 1e308 [Fast]"
+                                                   : "(x+d[i])-z 1e308 [Def]";
+      Prog opt = base;
+      PassOptions po;
+      po.fp_mode = mode;
+      pass_const_fold_and_licm(opt.m, opt.fn, po);
+      pass_fold_loop_target_terms(opt.m, opt.fn, po);
+      assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High, tag.c_str());
+      auto cb = compile(base);
+      auto co = compile(opt);
+      const Outcome ob = evaluate(*cb, {big, big});
+      const Outcome oo = evaluate(*co, {big, big});
+      expect_true(tag + " finite and not NaN",
+                  !oo.threw && std::isfinite(oo.lp) && oo.lp == ob.lp);
+    }
+
+    // 6b) Rule C alternating +1e308 / -1e308 arms in BOTH Default and Fast.
+    const std::vector<double> alt = {1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0};
+    Prog rc_base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId nx = b.unary(UnaryOp::Neg, x);
+          const ValueId c = b.data(Type::vec(8), 0);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId ci = b.extract(c, {i});
+                       const ValueId cond =
+                           b.cmp(CmpOp::Eq, ci, b.constant(1.0));
+                       b.target_add(b.select(cond, x, nx));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        alt);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      const std::string tag = mode == FpMode::Fast
+                                  ? "Rule C alternating +/-1e308 [Fast]"
+                                  : "Rule C alternating +/-1e308 [Def]";
+      Prog rc_opt = rc_base;
+      PassOptions po;
+      po.fp_mode = mode;
+      pass_const_fold_and_licm(rc_opt.m, rc_opt.fn, po);
+      expect_true(tag + " NOT folded",
+                  pass_fold_loop_target_terms(rc_opt.m, rc_opt.fn, po) == 0);
+      auto crc = compile(rc_opt);
+      const Outcome orc = evaluate(*crc, {big});
+      expect_true(tag + " returns finite 0.0", !orc.threw && orc.lp == 0.0);
+    }
+
+    // 6c) Nested TargetAdd inside If inside For rejected.
+    PassOptions po_def;
+    po_def.fp_mode = FpMode::Default;
+    Prog nest_base = build([&](Builder& b) {
+      const ValueId x = b.param(Type::scalar());
+      b.for_loop(i32(b, 0), i32(b, 7), {},
+                 [&](ValueId, const std::vector<ValueId>&) {
+                   b.if_else(
+                       b.cmp(CmpOp::Gt, x, b.constant(0.0)),
+                       [&]() {
+                         b.target_add(b.unary(UnaryOp::Neg, x));
+                         return std::vector<ValueId>{};
+                       },
+                       [&]() { return std::vector<ValueId>{}; });
+                   b.target_add(x);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog nest_opt = nest_base;
+    expect_true(
+        "nested TargetAdd inside If rejected",
+        pass_fold_loop_target_terms(nest_opt.m, nest_opt.fn, po_def) == 0);
+    auto cnest = compile(nest_opt);
+    const Outcome onest = evaluate(*cnest, {big});
+    expect_true("nested TargetAdd canceling at 1e308 stays finite 0.0",
+                !onest.threw && onest.lp == 0.0);
+
+    // 6d) Rule B mixed-sign overflow in BOTH Default & Fast (Codex R2 MF1):
+    //     inv = 1e308 (constant), d = [2, -2, 1, 0, 0, 0, 0, 0]:
+    //     original products produce +Inf and -Inf -> NaN.
+    const std::vector<double> d_mf1 = {2.0, -2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    Prog mf1_base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId d = b.data(Type::vec(8), 0);
+          const ValueId inv = b.constant(1e308);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       b.target_add(mul(b, b.extract(d, {i}), inv));
+                       return std::vector<ValueId>{};
+                     });
+          b.target_add(mul(b, b.constant(0.0), x));
+        },
+        d_mf1);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      const std::string tag = mode == FpMode::Fast
+                                  ? "Rule B 1e308 mixed-sign [Fast]"
+                                  : "Rule B 1e308 mixed-sign [Def]";
+      Prog opt = mf1_base;
+      PassOptions po;
+      po.fp_mode = mode;
+      expect_true(tag + " NOT folded",
+                  pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+      auto co = compile(opt);
+      const Outcome oo = evaluate(*co, {1.0});
+      expect_true(tag + " preserves NaN", !oo.threw && std::isnan(oo.lp));
+    }
+
+    // 6e) Partial folding preserves residual grouping (Codex R2 MF2):
+    //     target += (x + (y - (z + d[i]))) - x + 1 with x = y = z = 1e308
+    //     and d alternating 1 & 2 ULPs of x MUST match carried sum in BOTH
+    //     Default and Fast (never rebuilding (x + y) -> +Inf).
+    Prog mf2_base = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId x = b.extract(th, {i32(b, 0)});
+          const ValueId y = b.extract(th, {i32(b, 1)});
+          const ValueId z = b.extract(th, {i32(b, 2)});
+          const ValueId d = b.data(Type::vec(8), 0);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId di = b.extract(d, {i});
+                       const ValueId zpd = add(b, z, di);
+                       const ValueId y_m = b.binary(BinaryOp::Sub, y, zpd);
+                       const ValueId x_p = add(b, x, y_m);
+                       const ValueId m_x = b.binary(BinaryOp::Sub, x_p, x);
+                       const ValueId term = add(b, m_x, b.constant(1.0));
+                       b.target_add(term);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_data);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      const std::string tag = mode == FpMode::Fast
+                                  ? "residual grouping 1e308 [Fast]"
+                                  : "residual grouping 1e308 [Def]";
+      Prog opt = mf2_base;
+      PassOptions po;
+      po.fp_mode = mode;
+      pass_const_fold_and_licm(opt.m, opt.fn, po);
+      pass_fold_loop_target_terms(opt.m, opt.fn, po);
+      assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High, tag.c_str());
+      auto cb = compile(mf2_base);
+      auto co = compile(opt);
+      const Outcome ob = evaluate(*cb, {big, big, big});
+      const Outcome oo = evaluate(*co, {big, big, big});
+      expect_true(tag + " stays finite and matches base",
+                  !oo.threw && std::isfinite(oo.lp) && oo.lp == ob.lp);
+    }
+
+    // 6f) Incoming target scaling overflow (Codex R2 MF3):
+    //     target = -1e308; for (i in 1:100000) target += 2e303;
+    //     stays finite near +1e308 in BOTH Default & Fast (both top-level and
+    //     directly nested inside an outer For).
+    const auto build_scale_ovf = [&](bool nested) {
+      return build([&](Builder& b) {
+        const ValueId x = b.param(Type::scalar());
+        b.target_add(b.constant(-1e308));
+        auto emit_inner = [&]() {
+          b.for_loop(i32(b, 0), i32(b, 99999), {},
+                     [&](ValueId, const std::vector<ValueId>&) {
+                       b.target_add(b.constant(2e303));
+                       return std::vector<ValueId>{};
+                     });
+        };
+        if (nested) {
+          b.for_loop(i32(b, 0), i32(b, 0), {},
+                     [&](ValueId, const std::vector<ValueId>&) {
+                       emit_inner();
+                       return std::vector<ValueId>{};
+                     });
+        } else {
+          emit_inner();
+        }
+        b.target_add(mul(b, b.constant(0.0), x));
+      });
+    };
+    for (bool nested : {false, true}) {
+      Prog s_base = build_scale_ovf(nested);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag = std::string("scale overflow ") +
+                                (nested ? "nested " : "top ") +
+                                (mode == FpMode::Fast ? "[Fast]" : "[Def]");
+        Prog opt = s_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        expect_true(tag + " NOT folded",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+        auto cb = compile(s_base);
+        auto co = compile(opt);
+        const Outcome ob = evaluate(*cb, {1.0});
+        const Outcome oo = evaluate(*co, {1.0});
+        expect_true(tag + " stays finite near +1e308",
+                    !oo.threw && std::isfinite(oo.lp) && oo.lp == ob.lp &&
+                        oo.lp > 9e307);
+      }
+    }
+  }
+
+  // 7) Traversal caps (Should-Fix 2):
+  //    a) Deep shared SSA DAG (30 levels of v = v + v);
+  //    b) Deep single-use unary Neg chain (500 Neg ops);
+  //    c) Unshared binary tree exceeding 64 leaves (70 leaves).
+  {
+    const std::vector<double> d_data = {1.0, 2.0, 3.0, 4.0};
+    Prog base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId d = b.data(Type::vec(4), 0);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       ValueId v = add(b, x, b.extract(d, {i}));
+                       for (int lvl = 0; lvl < 30; ++lvl) v = add(b, v, v);
+                       b.target_add(v);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_data);
+    Prog opt = base;
+    PassOptions po;
+    pass_fold_loop_target_terms(opt.m, opt.fn, po);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_fold_loop_target_terms_shared_dag");
+    check_parity("deep shared SSA DAG parity", base, opt, {{0.5}, {-0.25}});
+
+    // 7b) 500-deep single-use unary Neg chain hits iterative visit cap cleanly.
+    Prog neg_base = build([&](Builder& b) {
+      const ValueId x = b.param(Type::scalar());
+      const ValueId lx = b.unary(UnaryOp::Log, x);
+      b.for_loop(i32(b, 0), i32(b, 3), {},
+                 [&](ValueId, const std::vector<ValueId>&) {
+                   ValueId v = lx;
+                   for (int k = 0; k < 500; ++k) v = b.unary(UnaryOp::Neg, v);
+                   b.target_add(v);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog neg_opt = neg_base;
+    expect_true("500-deep Neg chain hits visit cap cleanly",
+                pass_fold_loop_target_terms(neg_opt.m, neg_opt.fn, po) == 0);
+    assert_function_valid(neg_opt.m, FuncId{neg_opt.fn}, IrStage::High,
+                          "test_fold_loop_target_terms_neg_chain");
+    check_parity("500-deep Neg chain parity", neg_base, neg_opt,
+                 {{1.5}, {2.0}});
+
+    // Helper for in-bounds non-throwing Extract so traversal cap fixtures reach
+    // the exact cap directly (not rejected early by kMayThrow).
+    const auto safe_extract0 = [&](Builder& b, ValueId vec, ValueId z0) {
+      const ValueId out = b.new_value(Type::scalar());
+      b.emit(OpKind::Extract, 0, {vec, z0}, {out}, 0, 0, 0);
+      return out;
+    };
+
+    // 7c) Unshared binary tree leaf cap (`kMaxFlattenLeaves = 64`, while
+    //     `kMaxTreeVisits = 256`): 64 leaves (127 visits <= 256) folds
+    //     (control); 65 leaves (129 visits << 256) hits ONLY the 64-leaf cap.
+    {
+      const auto build_wide_leaves = [&](int n_leaves) {
+        return build(
+            [&](Builder& b) {
+              const ValueId x = b.param(Type::scalar());
+              const ValueId d = b.data(Type::vec(4), 0);
+              b.for_loop(i32(b, 0), i32(b, 3), {},
+                         [&](ValueId i, const std::vector<ValueId>&) {
+                           const ValueId di = b.extract(d, {i});
+                           ValueId acc = mul(b, x, di);
+                           for (int k = 1; k < n_leaves; ++k) {
+                             acc = add(b, acc, b.constant(0.01 * (double)k));
+                           }
+                           b.target_add(acc);
+                           return std::vector<ValueId>{};
+                         });
+            },
+            d_data);
+      };
+      Prog ctrl = build_wide_leaves(64);
+      pass_const_fold_and_licm(ctrl.m, ctrl.fn, po);
+      expect_true("64-leaf unshared tree folds (control)",
+                  pass_fold_loop_target_terms(ctrl.m, ctrl.fn, po) == 63);
+      Prog wide_base = build_wide_leaves(65);
+      Prog wide_opt = wide_base;
+      pass_const_fold_and_licm(wide_opt.m, wide_opt.fn, po);
+      expect_true(
+          "65-leaf unshared tree hits 64-leaf cap cleanly (uncapped "
+          "visits=129)",
+          pass_fold_loop_target_terms(wide_opt.m, wide_opt.fn, po) == 0);
+      assert_function_valid(wide_opt.m, FuncId{wide_opt.fn}, IrStage::High,
+                            "test_fold_loop_target_terms_leaf_cap");
+      check_parity("65-leaf unshared tree parity", wide_base, wide_opt,
+                   {{0.5}, {-1.25}});
+    }
+
+    // 7d) Direct regression for distinct-value cap (`visited.size() > 256`):
+    //     A shallow balanced binary tree of depth D has 2^(D+1) - 1 add nodes
+    //     plus distinct leaf constants (depth 6: 195 distinct values; depth 7:
+    //     387 distinct values, full traversal <= 900 steps < 1024, peak
+    //     worklist <= 25 << 256). Depth 6 folds (control); depth 7 hits ONLY
+    //     the distinct-value cap.
+    {
+      const auto build_tree = [&](int depth) {
+        return build([&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId lx = b.unary(UnaryOp::Log, x);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId base =
+                           add(b, b.cast(CastOp::ToF64, i), b.constant(1.0));
+                       int leaf_id = 0;
+                       std::function<ValueId(int)> mk = [&](int d) -> ValueId {
+                         if (d == 0) {
+                           const double c = 0.001 * (double)(++leaf_id);
+                           return add(b, base, b.constant(c));
+                         }
+                         return add(b, mk(d - 1), mk(d - 1));
+                       };
+                       b.target_add(mul(b, mk(depth), lx));
+                       return std::vector<ValueId>{};
+                     });
+        });
+      };
+      Prog ctrl = build_tree(6);
+      expect_true("depth-6 binary tree (~127 distinct values) folds (control)",
+                  pass_fold_loop_target_terms(ctrl.m, ctrl.fn, po) == 1);
+      Prog deep_data_base = build_tree(7);
+      Prog deep_data_opt = deep_data_base;
+      expect_true(
+          "depth-7 binary tree (>256 distinct values) hits visited cap cleanly",
+          pass_fold_loop_target_terms(deep_data_opt.m, deep_data_opt.fn, po) ==
+              0);
+      assert_function_valid(deep_data_opt.m, FuncId{deep_data_opt.fn},
+                            IrStage::High,
+                            "test_fold_loop_target_terms_slice_cap");
+      check_parity("depth-7 binary tree slice cap parity", deep_data_base,
+                   deep_data_opt, {{1.5}, {2.0}});
+    }
+
+    // 7e) Direct regression for worklist cap (`work.size() + 1 + n_in >
+    //     kMaxSliceOps`): a wide Concat of repeated `i + 1` (positive on every
+    //     trip; only ~5 distinct values << 256 and <= 10 steps << 1024).
+    //     250 inputs folds (control); 260 inputs hits ONLY the worklist cap.
+    {
+      const auto build_wide = [&](int n_in) {
+        return build([&](Builder& b) {
+          const ValueId p = b.param(Type::scalar());
+          const ValueId lp = b.unary(UnaryOp::Log, p);
+          const ValueId z0 = i32(b, 0);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId c =
+                           add(b, b.cast(CastOp::ToF64, i), b.constant(1.0));
+                       std::vector<ValueId> elems((size_t)n_in, c);
+                       const ValueId wide = b.new_value(Type::vec(n_in));
+                       b.emit(OpKind::Concat, 0, elems, {wide});
+                       b.target_add(mul(b, safe_extract0(b, wide, z0), lp));
+                       return std::vector<ValueId>{};
+                     });
+        });
+      };
+      Prog ctrl = build_wide(250);
+      expect_true("wide 250-input Concat folds (control)",
+                  pass_fold_loop_target_terms(ctrl.m, ctrl.fn, po) == 1);
+      Prog wopt = build_wide(260);
+      expect_true("wide 260-input Concat hits DFS worklist cap",
+                  pass_fold_loop_target_terms(wopt.m, wopt.fn, po) == 0);
+      assert_function_valid(wopt.m, FuncId{wopt.fn}, IrStage::High,
+                            "test_slice_worklist_cap_concat");
+    }
+
+    // 7f) Direct regression for DFS step cap (`kMaxSliceSteps = 1024`):
+    //     Root `add(anchor, cur)` visits `anchor` first (k=0) so every level's
+    //     `Concat(anchor x 30, cur)` pops all 30 already-visited `anchor`s
+    //     before descending into `cur`. Peak worklist <= 152 << 256 and
+    //     distinct values <= 90 << 256. 20 levels (~680 steps) folds (control);
+    //     40 levels (~1360 steps) hits ONLY the step cap.
+    {
+      const auto build_dag = [&](int levels) {
+        return build([&](Builder& b) {
+          const ValueId p = b.param(Type::scalar());
+          const ValueId lp = b.unary(UnaryOp::Log, p);
+          const ValueId z0 = i32(b, 0);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId anchor =
+                           add(b, b.cast(CastOp::ToF64, i), b.constant(1.0));
+                       ValueId cur = anchor;
+                       for (int k = 0; k < levels; ++k) {
+                         std::vector<ValueId> rep(31, anchor);
+                         rep[30] = cur;
+                         const ValueId vec = b.new_value(Type::vec(31));
+                         b.emit(OpKind::Concat, 0, rep, {vec});
+                         cur = safe_extract0(b, vec, z0);
+                       }
+                       b.target_add(mul(b, add(b, anchor, cur), lp));
+                       return std::vector<ValueId>{};
+                     });
+        });
+      };
+      Prog ctrl = build_dag(20);
+      expect_true("20-level repeated-operand DAG folds (control)",
+                  pass_fold_loop_target_terms(ctrl.m, ctrl.fn, po) == 1);
+      Prog dopt = build_dag(40);
+      expect_true("40-level repeated-operand DAG hits DFS step cap",
+                  pass_fold_loop_target_terms(dopt.m, dopt.fn, po) == 0);
+      assert_function_valid(dopt.m, FuncId{dopt.fn}, IrStage::High,
+                            "test_slice_step_cap_dag");
+    }
+  }
+
+  // 8) Codex R3 overflow-midpoint reproducers (kMaxSafeScaledAbs = 1e100):
+  //    8a) Residual reconstruction: target += (x + (y - d[i])) - x with
+  //        x = DBL_MAX, y = 2^970, d[i] alternating 1e288, 2e288 -> 0.0
+  //        (not +Inf) in both Default and Fast.
+  //    8b) Target-order hoisting: target += y; for (i in 0..7) { target +=
+  //        1e288; target += d[i] * x; } with x = DBL_MAX, y = 2^970 - 4e288,
+  //        d = [1, 0, ...] -> DBL_MAX (not +Inf) in both Default and Fast.
+  {
+    const double dbl_max = std::numeric_limits<double>::max();
+    const double mid = std::ldexp(1.0, 970);
+
+    // 8a) Residual reconstruction midpoint case.
+    const std::vector<double> d_alt = {1e288, 2e288, 1e288, 2e288,
+                                       1e288, 2e288, 1e288, 2e288};
+    Prog r8a_base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId y = b.param(Type::scalar());
+          const ValueId d = b.data(Type::vec(8), 0);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId di = b.extract(d, {i});
+                       const ValueId ymd = b.binary(BinaryOp::Sub, y, di);
+                       const ValueId xpy = add(b, x, ymd);
+                       const ValueId res = b.binary(BinaryOp::Sub, xpy, x);
+                       b.target_add(res);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_alt);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      const std::string tag = mode == FpMode::Fast
+                                  ? "R3 midpoint residual [Fast]"
+                                  : "R3 midpoint residual [Def]";
+      Prog opt = r8a_base;
+      PassOptions po;
+      po.fp_mode = mode;
+      pass_const_fold_and_licm(opt.m, opt.fn, po);
+      expect_true(tag + " does not fold 1e288 leaf",
+                  pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+      auto co = compile(opt);
+      const Outcome oo = evaluate(*co, {dbl_max, mid});
+      expect_true(
+          tag + " returns finite 0.0 (not +Inf)",
+          !oo.threw && oo.lp == 0.0 && !oo.threw_double && oo.lp_double == 0.0);
+    }
+
+    // 8b) Target-order hoisting midpoint case.
+    const std::vector<double> d_one = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    Prog r8b_base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId y = b.param(Type::scalar());
+          const ValueId d = b.data(Type::vec(8), 0);
+          b.target_add(y);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       b.target_add(b.constant(1e288));
+                       b.target_add(mul(b, b.extract(d, {i}), x));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_one);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      const std::string tag = mode == FpMode::Fast
+                                  ? "R3 midpoint target-order [Fast]"
+                                  : "R3 midpoint target-order [Def]";
+      Prog opt = r8b_base;
+      PassOptions po;
+      po.fp_mode = mode;
+      pass_const_fold_and_licm(opt.m, opt.fn, po);
+      expect_true(tag + " does not hoist 1e288 constant",
+                  pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+      auto co = compile(opt);
+      const Outcome oo = evaluate(*co, {dbl_max, mid - 4e288});
+      expect_true(tag + " returns finite DBL_MAX (not +Inf)",
+                  !oo.threw && oo.lp == dbl_max && !oo.threw_double &&
+                      oo.lp_double == dbl_max);
+    }
+
+    // 8c) Codex R4 Must-Fix #1: peeling potentially-infinite `-log(p)` or
+    //     `sqrt(-log(p))` out of `(x + (y - d[i] * w)) - x` would create a
+    //     brand-new `x + y` residual op that overflows to `+Inf` when
+    //     `x = DBL_MAX, y = 2^970, p = 0`, turning `-Inf` into `NaN`. Must not
+    //     fold; returns `-Inf` in both Default and Fast.
+    //     Control (kind == 2): provably finite `w = 2.0` keeps `Mul(d[i], 2.0)`
+    //     alive after LICM and DOES fold via Rule B.
+    const std::vector<double> d12 = {1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0};
+    for (int kind = 0; kind < 3; ++kind) {
+      Prog r8c_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId y = b.param(Type::scalar());
+            const ValueId p = b.param(Type::scalar());
+            const ValueId d = b.data(Type::vec(8), 0);
+            const ValueId neg_lp =
+                b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log, p));
+            const ValueId w = kind == 0   ? neg_lp
+                              : kind == 1 ? b.unary(UnaryOp::Sqrt, neg_lp)
+                                          : b.constant(2.0);
+            b.for_loop(i32(b, 0), i32(b, 7), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId dw = mul(b, b.extract(d, {i}), w);
+                         const ValueId ymdw = b.binary(BinaryOp::Sub, y, dw);
+                         const ValueId xpy = add(b, x, ymdw);
+                         b.target_add(b.binary(BinaryOp::Sub, xpy, x));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          d12);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            std::string("R4 nested non-finite peel ") +
+            (kind == 0 ? "neg_log" : (kind == 1 ? "sqrt_neg_log" : "finite")) +
+            (mode == FpMode::Fast ? " [Fast]" : " [Def]");
+        Prog opt = r8c_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        if (kind == 2) {
+          expect_true(tag + " keeps Mul alive after LICM",
+                      count(opt, OpKind::Binary, BinaryOp::Mul) >= 1);
+        }
+        const int nf = pass_fold_loop_target_terms(opt.m, opt.fn, po);
+        if (kind == 2) {
+          // Rule B emits a hoisted `Mul(sum_d, 2.0)` pre-loop op (whereas Rule
+          // D would emit a single `Const` with 0 Muls), proving Rule B fired.
+          expect_true(tag + " folds finite Rule B control", nf == 1);
+          expect_true(tag + " hoisted Mul proves Rule B (not Rule D) fired",
+                      count(opt, OpKind::Binary, BinaryOp::Mul) == 1);
+          continue;
+        }
+        expect_true(tag + " refuses nested non-finite peel", nf == 0);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {dbl_max, mid, 0.0});
+        expect_true(tag + " preserves -Inf (not NaN)",
+                    !oo.threw && std::isinf(oo.lp) && oo.lp < 0.0 &&
+                        !oo.threw_double && std::isinf(oo.lp_double) &&
+                        oo.lp_double < 0.0);
+      }
+    }
+
+    // 8d) Codex R5 Must-Fix: separate TargetAdd statements where unbounded
+    //     residual `target += x; target += y;` overflows to `+Inf` on trip 1
+    //     followed by `target += d[i] * log(p)` (`-Inf` at `p = 0`) -> must
+    //     stay `NaN`, not `-Inf`, in both Default and Fast.
+    //     Control (`log_first = true`): `target += d[i] * log(p)` FIRST before
+    //     `target += x; target += y;` DOES fold and preserves `-Inf`.
+    for (bool log_first : {false, true}) {
+      Prog r8d_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId y = b.param(Type::scalar());
+            const ValueId p = b.param(Type::scalar());
+            const ValueId d = b.data(Type::vec(8), 0);
+            const ValueId lp = b.unary(UnaryOp::Log, p);
+            b.for_loop(i32(b, 0), i32(b, 7), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         if (log_first)
+                           b.target_add(mul(b, b.extract(d, {i}), lp));
+                         b.target_add(x);
+                         b.target_add(y);
+                         if (!log_first)
+                           b.target_add(mul(b, b.extract(d, {i}), lp));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          d12);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag = std::string("R5 separate TargetAdd ") +
+                                (log_first ? "first-ctrl" : "after-unbounded") +
+                                (mode == FpMode::Fast ? " [Fast]" : " [Def]");
+        Prog opt = r8d_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        const int nf = pass_fold_loop_target_terms(opt.m, opt.fn, po);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {1e308, 1e308, 0.0});
+        if (log_first) {
+          expect_true(tag + " folds when no prior unbounded add", nf == 1);
+          expect_true(tag + " preserves -Inf",
+                      !oo.threw && std::isinf(oo.lp) && oo.lp < 0.0 &&
+                          !oo.threw_double && std::isinf(oo.lp_double) &&
+                          oo.lp_double < 0.0);
+        } else {
+          expect_true(tag + " refuses hoisting non-finite across unbounded",
+                      nf == 0);
+          expect_true(tag + " preserves NaN (not -Inf)",
+                      !oo.threw && std::isnan(oo.lp) && !oo.threw_double &&
+                          std::isnan(oo.lp_double));
+        }
+      }
+    }
+
+    // 8e) Rule C late-trip branch (`!active_on_trip0`) with unbounded residual:
+    //     `y = {0, 1}`, `target += x` before loop (`t0 = 1e308`), loop has
+    //     `target += x + select(y[i] == 1, log(p), 0.0)` at `x = 1e308, p = 0`:
+    //     trip 0 overflows `target` to `+Inf`, trip 1 adds `-Inf` -> `NaN`.
+    //     Must NOT hoist `log(p)` ahead of trip 0!
+    //     Control (`trip0_active = true`, `y = {1, 0}`): `y` is still
+    //     non-uniform (so `Select` stays inside the loop), `log(p)` IS active
+    //     on trip 0, and the trip-1 branch `0.0` is provably finite -> DOES
+    //     fold and preserves `-Inf`!
+    for (bool trip0_active : {false, true}) {
+      const std::vector<double> y01 = trip0_active
+                                          ? std::vector<double>{1.0, 0.0}
+                                          : std::vector<double>{0.0, 1.0};
+      Prog r8e_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId p = b.param(Type::scalar());
+            const ValueId y = b.data(Type::vec(2), 0);
+            const ValueId lp = b.unary(UnaryOp::Log, p);
+            const ValueId z0 = b.constant(0.0);
+            b.target_add(x);
+            b.for_loop(i32(b, 0), i32(b, 1), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId cond = b.cmp(
+                             CmpOp::Eq, b.extract(y, {i}), b.constant(1.0));
+                         const ValueId sel = b.select(cond, lp, z0);
+                         b.target_add(add(b, x, sel));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          y01);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag = std::string("Rule C ") +
+                                (trip0_active ? "trip0-active-ctrl"
+                                              : "late-trip-!active_on_trip0") +
+                                (mode == FpMode::Fast ? " [Fast]" : " [Def]");
+        Prog opt = r8e_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        const int nf = pass_fold_loop_target_terms(opt.m, opt.fn, po);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {1e308, 0.0});
+        if (trip0_active) {
+          expect_true(tag + " folds when active on trip 0", nf == 1);
+          expect_true(tag + " preserves -Inf",
+                      !oo.threw && std::isinf(oo.lp) && oo.lp < 0.0 &&
+                          !oo.threw_double && std::isinf(oo.lp_double) &&
+                          oo.lp_double < 0.0);
+        } else {
+          expect_true(tag + " refuses hoisting late-trip non-finite branch",
+                      nf == 0);
+          expect_true(tag + " preserves NaN (not -Inf)",
+                      !oo.threw && std::isnan(oo.lp) && !oo.threw_double &&
+                          std::isnan(oo.lp_double));
+        }
+      }
+    }
+
+    // 8f) Codex R6 Must-Fix: Rule B adjoint overflow when `sum(|d|) > 1e100`
+    //     even if `sum(|d|) * max_abs(inv)` is tiny (`s = 1e-300 * sin(x)`,
+    //     `w[i] = 2e306 + 1e303 * i` across 48 trips adding `-w*s`, `w*s`,
+    //     `w*s`). Must refuse folding and preserve finite gradient ~9.4155e7
+    //     (not +Inf) in both Default and Fast.
+    //     Control (`huge = false`, `w[i] = 2.0 + 0.001 * i`): DOES fold!
+    for (bool huge : {false, true}) {
+      std::vector<double> w_data(48);
+      for (int i = 0; i < 48; ++i) {
+        w_data[(size_t)i] =
+            huge ? (2e306 + 1e303 * (double)i) : (2.0 + 0.001 * (double)i);
+      }
+      Prog r8f_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(48), 0);
+            const ValueId s =
+                mul(b, b.constant(1e-300), b.unary(UnaryOp::Sin, x));
+            b.for_loop(i32(b, 0), i32(b, 47), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId wi = b.extract(w, {i});
+                         const ValueId ws = mul(b, wi, s);
+                         b.target_add(b.unary(UnaryOp::Neg, ws));
+                         b.target_add(ws);
+                         b.target_add(ws);
+                         return std::vector<ValueId>{};
+                       });
+          },
+          w_data);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag = std::string("R6 Rule B adjoint overflow ") +
+                                (huge ? "huge-w" : "small-w-ctrl") +
+                                (mode == FpMode::Fast ? " [Fast]" : " [Def]");
+        Prog opt = r8f_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        const int nf = pass_fold_loop_target_terms(opt.m, opt.fn, po);
+        if (!huge) {
+          expect_true(tag + " folds small-w control", nf == 3);
+          continue;
+        }
+        expect_true(tag + " refuses hoisting when sum(|w|) > 1e100", nf == 0);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {0.25});
+        expect_true(tag + " preserves finite lp and gradient (~9.4155e7)",
+                    !oo.threw && std::isfinite(oo.lp) && oo.grad.size() == 1 &&
+                        std::isfinite(oo.grad[0]) &&
+                        std::abs(oo.grad[0] - 9.4155e7) < 1e5);
+      }
+    }
+
+    // 8g) Codex R7 Must-Fix: partial-fold precision preservation when a large
+    //     hoisted Rule-A constant (`128 * 2^30 = 2^37`) is placed ahead of tiny
+    //     residual contributions (`x * w[i]`, `w` alternating `14 * 2^-20` and
+    //     `15 * 2^-20`, `N = 128 < kFoldMinTerms = 256`), followed by post-loop
+    //     `target += -137437904896.0`. Partial-fold `kCompensated` marking on
+    //     both hoisted and surviving TargetAdds preserves exact 53-bit result
+    //     `1048576.00177001953125` (0 ULP error) in Default & Fast, Interp &
+    //     JIT.
+    {
+      std::vector<double> w128(128);
+      for (int i = 0; i < 128; ++i) {
+        w128[(size_t)i] = std::ldexp((i % 2 == 0) ? 14.0 : 15.0, -20);
+      }
+      Prog r8g_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, x, b.extract(w, {i})));
+                         b.target_add(b.constant(1073741824.0));
+                         return std::vector<ValueId>{};
+                       });
+            b.target_add(b.constant(-137437904896.0));
+          },
+          w128);
+      constexpr double kExact = 1048576.00177001953125;
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast
+                ? "R7 partial-fold kCompensated precision [Fast]"
+                : "R7 partial-fold kCompensated precision [Def]";
+        Prog opt = r8g_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule-A constant",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        // Directly assert every TargetAdd (hoisted, untouched loop, post-loop)
+        // carries kCompensated.
+        int n_ta = 0, n_comp = 0;
+        for (const Region& reg : opt.m.regions) {
+          for (OpId oi : reg.ops) {
+            if (opt.m.op(oi).kind == OpKind::TargetAdd) {
+              ++n_ta;
+              if (opt.m.op(oi).flags & kCompensated) ++n_comp;
+            }
+          }
+        }
+        expect_true(tag + " all 3 TargetAdds marked kCompensated",
+                    n_ta == 3 && n_comp == 3);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {1.0});
+        expect_true(tag + " preserves exact lp (0 ULP error)",
+                    !oo.threw && std::abs(oo.lp - kExact) <= 1e-12 &&
+                        !oo.threw_double &&
+                        std::abs(oo.lp_double - kExact) <= 1e-12);
+        if (jit_available()) {
+          check_parity(tag + " jit parity", opt, opt, {{1.0}}, 0.0, true);
+        }
+      }
+      // Also verify rewritten-residual TargetAdd path carries kCompensated
+      // (single statement `target += x * w[i] + 1073741824.0`).
+      Prog r8g_single = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId xw = mul(b, x, b.extract(w, {i}));
+                         b.target_add(add(b, xw, b.constant(1073741824.0)));
+                         return std::vector<ValueId>{};
+                       });
+            b.target_add(b.constant(-137437904896.0));
+          },
+          w128);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast
+                ? "R7 single-stmt rewritten residual kCompensated [Fast]"
+                : "R7 single-stmt rewritten residual kCompensated [Def]";
+        Prog opt = r8g_single;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule-A constant",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        int n_ta = 0, n_comp = 0;
+        for (const Region& reg : opt.m.regions) {
+          for (OpId oi : reg.ops) {
+            if (opt.m.op(oi).kind == OpKind::TargetAdd) {
+              ++n_ta;
+              if (opt.m.op(oi).flags & kCompensated) ++n_comp;
+            }
+          }
+        }
+        expect_true(tag + " hoisted + rewritten residual + post marked comp",
+                    n_ta == 3 && n_comp == 3);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {1.0});
+        expect_true(tag + " preserves exact lp (0 ULP error)",
+                    !oo.threw && std::abs(oo.lp - kExact) <= 1e-12 &&
+                        !oo.threw_double &&
+                        std::abs(oo.lp_double - kExact) <= 1e-12);
+      }
+    }
+
+    // 8h) Codex R8 Must-Fix: partial-fold compensation must also cover earlier
+    //     pre-loop TargetAdds symmetrically so negative rounding errors before
+    //     the loop do not vanish while positive loop increments accumulate into
+    //     +Inf: `target += DBL_MAX; target += -3*2^968; target += -3*2^968;`
+    //     followed by 128 trips of `target += y * w[i]; target += 1.0;` with
+    //     `y = 2^964`, `w` alternating 0.5 and 1.0 -> must stay finite DBL_MAX!
+    {
+      std::vector<double> w_half_one(128);
+      for (int i = 0; i < 128; ++i)
+        w_half_one[(size_t)i] = (i % 2 == 0) ? 0.5 : 1.0;
+      Prog r8h_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId a = b.param(Type::scalar());
+            const ValueId bv = b.param(Type::scalar());
+            const ValueId y = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            b.target_add(x);
+            b.target_add(a);
+            b.target_add(bv);
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, y, b.extract(w, {i})));
+                         b.target_add(b.constant(1.0));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          w_half_one);
+      const double neg_drop = -3.0 * std::ldexp(1.0, 968);
+      const double y_val = std::ldexp(1.0, 964);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast ? "R8 symmetric pre-loop kCompensated [Fast]"
+                                 : "R8 symmetric pre-loop kCompensated [Def]";
+        Prog opt = r8h_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule-A constant",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {dbl_max, neg_drop, neg_drop, y_val});
+        expect_true(tag + " returns finite DBL_MAX (not +Inf)",
+                    !oo.threw && oo.lp == dbl_max && !oo.threw_double &&
+                        oo.lp_double == dbl_max);
+        if (jit_available()) {
+          check_parity(tag + " jit parity", opt, opt,
+                       {{dbl_max, neg_drop, neg_drop, y_val}}, 0.0, true);
+          bool ran = false;
+          auto cj = compile(opt, true, &ran);
+          expect_true(tag + " grad JIT compiled", ran && cj->jit);
+          if (ran && cj->jit) {
+            const double args4[4] = {dbl_max, neg_drop, neg_drop, y_val};
+            std::vector<double> g(4, 0.0);
+            const double lp_g = cj->r->forward(args4);
+            cj->r->backward(g.data());
+            expect_true(
+                tag + " grad JIT ran natively",
+                cj->jit->jit_runs() == 2 && cj->jit->interp_runs() == 0);
+            expect_true(tag + " grad JIT returns finite DBL_MAX",
+                        lp_g == dbl_max);
+          }
+          // Also compile & run the native value-only entry (`e.fwd = opt.fn`)
+          // via InterpRunner::forward_double and assert jit_runs() == 1.
+          Module jm = opt.m;
+          AdResult jad = build_reverse_ad(jm, opt.fn);
+          lower_to_core(jm);
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries je;
+          je.fwd = opt.fn;
+          auto jcode = JitRunner::compile(jm, je, pol, "r8h_val_only");
+          expect_true(tag + " value-only JIT compiled",
+                      jcode && jcode->compiled());
+          if (jcode && jcode->compiled()) {
+            InterpRunner jr(jm, jad, opt.fn);
+            jr.set_jit(jcode);
+            const double args4[4] = {dbl_max, neg_drop, neg_drop, y_val};
+            const double lp_j = jr.forward_double(args4);
+            expect_true(tag + " value-only JIT executed natively",
+                        jcode->jit_runs() == 1 && jcode->interp_runs() == 0);
+            expect_true(tag + " value-only JIT returns finite DBL_MAX",
+                        lp_j == dbl_max);
+          }
+        }
+      }
+    }
+
+    // 8h2) Codex R9 Must-Fix #1: overflow-safe compensated target addition
+    //      when `a = -3 * 2^970` and `b = DBL_MAX` give finite `s = a + b =
+    //      0x1.ffffffffffffep+1023` while `two_sum_error`'s `s - a` overflows.
+    //      Must return finite `0x1.ffffffffffffep+1023` (NOT NaN) in both
+    //      Default and Fast, value-only & gradient, Interp & forced JIT.
+    {
+      std::vector<double> w_half_one(128);
+      for (int i = 0; i < 128; ++i)
+        w_half_one[(size_t)i] = (i % 2 == 0) ? 0.5 : 1.0;
+      Prog r8h2_base = build(
+          [&](Builder& b) {
+            const ValueId a = b.param(Type::scalar());
+            const ValueId bv = b.param(Type::scalar());
+            const ValueId y = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            b.target_add(a);
+            b.target_add(bv);
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, y, b.extract(w, {i})));
+                         b.target_add(b.constant(1.0));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          w_half_one);
+      const double a_val = -3.0 * std::ldexp(1.0, 970);
+      const double want = 0x1.ffffffffffffep+1023;
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag = mode == FpMode::Fast
+                                    ? "R9 overflow-safe fold_add/two_sum [Fast]"
+                                    : "R9 overflow-safe fold_add/two_sum [Def]";
+        Prog opt = r8h2_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule-A constant",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {a_val, dbl_max, 0.0});
+        expect_true(tag + " interp returns finite 0x1.ffffffffffffep+1023",
+                    !oo.threw && oo.lp == want && !oo.threw_double &&
+                        oo.lp_double == want);
+        if (jit_available()) {
+          check_parity(tag + " jit parity", opt, opt, {{a_val, dbl_max, 0.0}},
+                       0.0, true);
+          bool ran = false;
+          auto cj = compile(opt, true, &ran);
+          expect_true(tag + " grad JIT compiled", ran && cj->jit);
+          if (ran && cj->jit) {
+            const double args3[3] = {a_val, dbl_max, 0.0};
+            std::vector<double> g(3, 0.0);
+            const double lp_g = cj->r->forward(args3);
+            cj->r->backward(g.data());
+            expect_true(
+                tag + " grad JIT ran natively",
+                cj->jit->jit_runs() == 2 && cj->jit->interp_runs() == 0);
+            expect_true(tag + " grad JIT finite 0x1.ffffffffffffep+1023",
+                        lp_g == want);
+          }
+          Module jm = opt.m;
+          AdResult jad = build_reverse_ad(jm, opt.fn);
+          lower_to_core(jm);
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries je;
+          je.fwd = opt.fn;
+          auto jcode = JitRunner::compile(jm, je, pol, "r8h2_val_only");
+          expect_true(tag + " value-only JIT compiled",
+                      jcode && jcode->compiled());
+          if (jcode && jcode->compiled()) {
+            InterpRunner jr(jm, jad, opt.fn);
+            jr.set_jit(jcode);
+            const double args3[3] = {a_val, dbl_max, 0.0};
+            const double lp_j = jr.forward_double(args3);
+            expect_true(tag + " value-only JIT executed natively",
+                        jcode->jit_runs() == 1 && jcode->interp_runs() == 0);
+            expect_true(tag + " value-only JIT finite 0x1.ffffffffffffep+1023",
+                        lp_j == want);
+          }
+        }
+      }
+    }
+
+    // 8i) Codex R9 Must-Fix #2: never pre-combine Rule-A invariants in plain
+    //     binary64 before compensation (`target += (2^60 * cos(y) - w[i]) + 1`
+    //     with `y = 0`, `w` alternating `2^60 - 256` and `2^60 + 256`, 128
+    //     trips). Exact total is `128.0` (not `0.0`) in Default & Fast,
+    //     value-only & gradient, Interp & forced JIT.
+    {
+      const double big = std::ldexp(1.0, 60);
+      std::vector<double> w_big(128);
+      for (int i = 0; i < 128; ++i)
+        w_big[(size_t)i] = (i % 2 == 0) ? (big - 256.0) : (big + 256.0);
+      Prog r8i_base = build(
+          [&](Builder& b) {
+            const ValueId y = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            const ValueId inv =
+                mul(b, b.constant(big), b.unary(UnaryOp::Cos, y));
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId diff =
+                             b.binary(BinaryOp::Sub, inv, b.extract(w, {i}));
+                         b.target_add(add(b, diff, b.constant(1.0)));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          w_big);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast
+                ? "R9 separate Rule-A compensated cancellation [Fast]"
+                : "R9 separate Rule-A compensated cancellation [Def]";
+        Prog opt = r8i_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds all 3 terms",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 3);
+        expect_count(tag + " loop deleted", count(opt, OpKind::For), 0);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {0.0});
+        expect_true(tag + " preserves exact 128.0 (not 0.0)",
+                    !oo.threw && oo.lp == 128.0 && !oo.threw_double &&
+                        oo.lp_double == 128.0);
+        if (jit_available()) {
+          check_parity(tag + " jit parity", opt, opt, {{0.0}}, 0.0, true);
+          bool ran = false;
+          auto cj = compile(opt, true, &ran);
+          expect_true(tag + " grad JIT compiled", ran && cj->jit);
+          if (ran && cj->jit) {
+            const double arg0 = 0.0;
+            std::vector<double> g(1, 0.0);
+            const double lp_g = cj->r->forward(&arg0);
+            cj->r->backward(g.data());
+            expect_true(
+                tag + " grad JIT ran natively",
+                cj->jit->jit_runs() == 2 && cj->jit->interp_runs() == 0);
+            expect_true(tag + " grad JIT exact 128.0", lp_g == 128.0);
+          }
+          Module jm = opt.m;
+          AdResult jad = build_reverse_ad(jm, opt.fn);
+          lower_to_core(jm);
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries je;
+          je.fwd = opt.fn;
+          auto jcode = JitRunner::compile(jm, je, pol, "r8i_val_only");
+          expect_true(tag + " value-only JIT compiled",
+                      jcode && jcode->compiled());
+          if (jcode && jcode->compiled()) {
+            InterpRunner jr(jm, jad, opt.fn);
+            jr.set_jit(jcode);
+            const double arg0 = 0.0;
+            const double lp_j = jr.forward_double(&arg0);
+            expect_true(tag + " value-only JIT executed natively",
+                        jcode->jit_runs() == 1 && jcode->interp_runs() == 0);
+            expect_true(tag + " value-only JIT exact 128.0", lp_j == 128.0);
+          }
+        }
+      }
+    }
+
+    // 8h3) Codex R10 Must-Fix #1: scaled TwoSum error recovery when `s - a`
+    //      overflows (`a = -3 * 2^970`, `b = DBL_MAX` -> true error `-2^970`),
+    //      followed by `+ 2 * 2^970`, `+ 3 * 2^968`, `+ 3 * 2^968` and the
+    //      128-trip loop at `y = 0`: must preserve exact `-2^970` correction
+    //      and return finite `DBL_MAX` (NOT `+Inf`) in both Default & Fast,
+    //      value-only & gradient, Interp & forced native JIT.
+    {
+      std::vector<double> w_half_one(128);
+      for (int i = 0; i < 128; ++i)
+        w_half_one[(size_t)i] = (i % 2 == 0) ? 0.5 : 1.0;
+      Prog r8h3_base = build(
+          [&](Builder& b) {
+            const ValueId a = b.param(Type::scalar());
+            const ValueId bv = b.param(Type::scalar());
+            const ValueId c1 = b.param(Type::scalar());
+            const ValueId c2 = b.param(Type::scalar());
+            const ValueId c3 = b.param(Type::scalar());
+            const ValueId y = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            b.target_add(a);
+            b.target_add(bv);
+            b.target_add(c1);
+            b.target_add(c2);
+            b.target_add(c3);
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, y, b.extract(w, {i})));
+                         b.target_add(b.constant(1.0));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          w_half_one);
+      const std::vector<double> args6 = {
+          -3.0 * std::ldexp(1.0, 970), dbl_max,
+          2.0 * std::ldexp(1.0, 970),  3.0 * std::ldexp(1.0, 968),
+          3.0 * std::ldexp(1.0, 968),  0.0};
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag = mode == FpMode::Fast
+                                    ? "R10 scaled two_sum error recovery [Fast]"
+                                    : "R10 scaled two_sum error recovery [Def]";
+        Prog opt = r8h3_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule-A constant",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, args6);
+        expect_true(tag + " interp returns finite DBL_MAX (not +Inf)",
+                    !oo.threw && oo.lp == dbl_max && !oo.threw_double &&
+                        oo.lp_double == dbl_max);
+        if (jit_available()) {
+          bool ran = false;
+          auto cj = compile(opt, true, &ran);
+          expect_true(tag + " grad JIT compiled", ran && cj->jit);
+          if (ran && cj->jit) {
+            std::vector<double> g(6, 0.0);
+            const double lp_g = cj->r->forward(args6.data());
+            cj->r->backward(g.data());
+            expect_true(
+                tag + " grad JIT ran natively",
+                cj->jit->jit_runs() == 2 && cj->jit->interp_runs() == 0);
+            expect_true(tag + " grad JIT finite DBL_MAX", lp_g == dbl_max);
+          }
+          Module jm = opt.m;
+          AdResult jad = build_reverse_ad(jm, opt.fn);
+          lower_to_core(jm);
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries je;
+          je.fwd = opt.fn;
+          auto jcode = JitRunner::compile(jm, je, pol, "r8h3_val_only");
+          expect_true(tag + " value-only JIT compiled",
+                      jcode && jcode->compiled());
+          if (jcode && jcode->compiled()) {
+            InterpRunner jr(jm, jad, opt.fn);
+            jr.set_jit(jcode);
+            const double lp_j = jr.forward_double(args6.data());
+            expect_true(tag + " value-only JIT executed natively",
+                        jcode->jit_runs() == 1 && jcode->interp_runs() == 0);
+            expect_true(tag + " value-only JIT finite DBL_MAX",
+                        lp_j == dbl_max);
+          }
+        }
+      }
+    }
+
+    // 8i2) Codex R10 Must-Fix #2: preserve Neumaier rounding residual `(hi,
+    // lo)`
+    //      of hoisted Rule-D data sums through compensated TargetAdds: 127
+    //      trips of `target += (2^60 * cos(y) - w[i]) + 1` with `w` starting
+    //      and ending at `2^60 - 256` -> exact `383.0` (NOT `127.0`) in both
+    //      Default & Fast, value-only & gradient, Interp & forced native JIT.
+    {
+      const double big = std::ldexp(1.0, 60);
+      std::vector<double> w127(127);
+      for (int i = 0; i < 127; ++i)
+        w127[(size_t)i] = (i % 2 == 0) ? (big - 256.0) : (big + 256.0);
+      Prog r8i2_base = build(
+          [&](Builder& b) {
+            const ValueId y = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(127), 0);
+            const ValueId inv =
+                mul(b, b.constant(big), b.unary(UnaryOp::Cos, y));
+            b.for_loop(i32(b, 0), i32(b, 126), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId diff =
+                             b.binary(BinaryOp::Sub, inv, b.extract(w, {i}));
+                         b.target_add(add(b, diff, b.constant(1.0)));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          w127);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast ? "R10 Rule-D (hi,lo) residual 127-trip [Fast]"
+                                 : "R10 Rule-D (hi,lo) residual 127-trip [Def]";
+        Prog opt = r8i2_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds all 3 terms",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 3);
+        expect_count(tag + " loop deleted", count(opt, OpKind::For), 0);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {0.0});
+        expect_true(tag + " interp preserves exact 383.0 (not 127.0)",
+                    !oo.threw && oo.lp == 383.0 && !oo.threw_double &&
+                        oo.lp_double == 383.0);
+        if (jit_available()) {
+          bool ran = false;
+          auto cj = compile(opt, true, &ran);
+          expect_true(tag + " grad JIT compiled", ran && cj->jit);
+          if (ran && cj->jit) {
+            const double arg0 = 0.0;
+            std::vector<double> g(1, 0.0);
+            const double lp_g = cj->r->forward(&arg0);
+            cj->r->backward(g.data());
+            expect_true(
+                tag + " grad JIT ran natively",
+                cj->jit->jit_runs() == 2 && cj->jit->interp_runs() == 0);
+            expect_true(tag + " grad JIT exact 383.0", lp_g == 383.0);
+          }
+          Module jm = opt.m;
+          AdResult jad = build_reverse_ad(jm, opt.fn);
+          lower_to_core(jm);
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries je;
+          je.fwd = opt.fn;
+          auto jcode = JitRunner::compile(jm, je, pol, "r8i2_val_only");
+          expect_true(tag + " value-only JIT compiled",
+                      jcode && jcode->compiled());
+          if (jcode && jcode->compiled()) {
+            InterpRunner jr(jm, jad, opt.fn);
+            jr.set_jit(jcode);
+            const double arg0 = 0.0;
+            const double lp_j = jr.forward_double(&arg0);
+            expect_true(tag + " value-only JIT executed natively",
+                        jcode->jit_runs() == 1 && jcode->interp_runs() == 0);
+            expect_true(tag + " value-only JIT exact 383.0", lp_j == 383.0);
+          }
+        }
+      }
+    }
+
+    // 8i3) Codex R11 Should-Fix: direct Rule B same-sign `(hi, lo)` split test
+    //      with weights `[2^60, 2, ..., 2, 5]` (127 elements summing to
+    //      `2^60 + 255`), invariant `1 + log(x)`, and trailing `target +=
+    //      -2^60`: must fold via Rule B, return exact `255.0` at `x = 1` and
+    //      `-Inf` at `x = 0` (no `Inf - Inf = NaN`) in both modes & native JIT
+    //      entries.
+    {
+      const double big = std::ldexp(1.0, 60);
+      std::vector<double> wb(127, 2.0);
+      wb[0] = big;
+      wb[126] = 5.0;  // 2^60 + 125 * 2 + 5 = 2^60 + 255
+      Prog r8i3_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(127), 0);
+            const ValueId inv =
+                add(b, b.constant(1.0), b.unary(UnaryOp::Log, x));
+            b.for_loop(i32(b, 0), i32(b, 126), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, b.extract(w, {i}), inv));
+                         return std::vector<ValueId>{};
+                       });
+            b.target_add(b.constant(-big));
+          },
+          wb);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast ? "R11 Rule-B same-sign (hi,lo) split [Fast]"
+                                 : "R11 Rule-B same-sign (hi,lo) split [Def]";
+        Prog opt = r8i3_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule B",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        expect_count(tag + " loop deleted", count(opt, OpKind::For), 0);
+        auto co = compile(opt);
+        const Outcome o1 = evaluate(*co, {1.0});
+        expect_true(tag + " interp exact 255.0 at x=1",
+                    !o1.threw && o1.lp == 255.0 && !o1.threw_double &&
+                        o1.lp_double == 255.0);
+        const Outcome o0 = evaluate(*co, {0.0});
+        expect_true(tag + " interp preserves -Inf at x=0 (not NaN)",
+                    !o0.threw && std::isinf(o0.lp) && o0.lp < 0.0 &&
+                        !o0.threw_double && std::isinf(o0.lp_double) &&
+                        o0.lp_double < 0.0);
+        if (jit_available()) {
+          bool ran = false;
+          auto cj = compile(opt, true, &ran);
+          expect_true(tag + " grad JIT compiled", ran && cj->jit);
+          if (ran && cj->jit) {
+            double x1 = 1.0, x0 = 0.0;
+            std::vector<double> g(1, 0.0);
+            const double lp1 = cj->r->forward(&x1);
+            cj->r->backward(g.data());
+            const double lp0 = cj->r->forward(&x0);
+            cj->r->backward(g.data());
+            expect_true(
+                tag + " grad JIT ran natively",
+                cj->jit->jit_runs() == 4 && cj->jit->interp_runs() == 0);
+            expect_true(tag + " grad JIT exact 255.0 at x=1", lp1 == 255.0);
+            expect_true(tag + " grad JIT -Inf at x=0",
+                        std::isinf(lp0) && lp0 < 0.0);
+          }
+          Module jm = opt.m;
+          AdResult jad = build_reverse_ad(jm, opt.fn);
+          lower_to_core(jm);
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries je;
+          je.fwd = opt.fn;
+          auto jcode = JitRunner::compile(jm, je, pol, "r8i3_val_only");
+          expect_true(tag + " value-only JIT compiled",
+                      jcode && jcode->compiled());
+          if (jcode && jcode->compiled()) {
+            InterpRunner jr(jm, jad, opt.fn);
+            jr.set_jit(jcode);
+            double x1 = 1.0, x0 = 0.0;
+            const double lp1 = jr.forward_double(&x1);
+            const double lp0 = jr.forward_double(&x0);
+            expect_true(tag + " value-only JIT executed natively",
+                        jcode->jit_runs() == 2 && jcode->interp_runs() == 0);
+            expect_true(tag + " value-only JIT exact 255.0 at x=1",
+                        lp1 == 255.0);
+            expect_true(tag + " value-only JIT -Inf at x=0",
+                        std::isinf(lp0) && lp0 < 0.0);
+          }
+        }
+      }
+    }
+  }
+
+  // 9) Explicit sign-bit checks for signed zero parity in BOTH value-only and
+  //    gradient outputs in Default & Fast modes:
+  //    - tanh(x): value is +/-0.0 at x = +/-0.0
+  //    - tanh(x)^2: BOTH value and gradient are +/-0.0 at x = +/-0.0
+  {
+    const std::vector<double> d_pos = {1.0, 1.0, 1.0, 1.0};
+    Prog base_val = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId tx = b.unary(UnaryOp::Tanh, x);
+          const ValueId d = b.data(Type::vec(4), 0);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       b.target_add(mul(b, b.extract(d, {i}), tx));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_pos);
+    Prog base_grad = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId tx = b.unary(UnaryOp::Tanh, x);
+          const ValueId tx2 = mul(b, tx, tx);
+          const ValueId d = b.data(Type::vec(4), 0);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       b.target_add(mul(b, b.extract(d, {i}), tx2));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_pos);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      const std::string mtag = mode == FpMode::Fast ? "[Fast]" : "[Def]";
+      auto check_signed_zero = [&](const std::string& label, const Prog& base,
+                                   bool expect_zero_grad) {
+        Prog opt = base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(label + " " + mtag + " folded",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        auto cb = compile(base);
+        auto co = compile(opt);
+        for (double v : {0.0, -0.0}) {
+          const Outcome ob = evaluate(*cb, {v});
+          const Outcome oo = evaluate(*co, {v});
+          expect_true(label + " " + mtag + " AD value and signbit match",
+                      !ob.threw && !oo.threw && oo.lp == ob.lp &&
+                          oo.lp == 0.0 &&
+                          std::signbit(oo.lp) == std::signbit(ob.lp));
+          expect_true(
+              label + " " + mtag + " value-only lp_double and signbit match",
+              !ob.threw_double && !oo.threw_double &&
+                  oo.lp_double == ob.lp_double && oo.lp_double == 0.0 &&
+                  std::signbit(oo.lp_double) == std::signbit(ob.lp_double));
+          expect_true(label + " " + mtag + " gradient value and signbit match",
+                      oo.grad.size() == 1 && ob.grad.size() == 1 &&
+                          oo.grad[0] == ob.grad[0] &&
+                          (!expect_zero_grad || oo.grad[0] == 0.0) &&
+                          std::signbit(oo.grad[0]) == std::signbit(ob.grad[0]));
+        }
+      };
+      check_signed_zero("signed-zero tanh(x)", base_val, false);
+      check_signed_zero("signed-zero tanh(x)^2", base_grad, true);
+    }
+  }
 }
 
 void test_post_ad_const_fold() {
@@ -9695,6 +11723,1020 @@ void test_vectorize_strip_mine() {
   }
 }
 
+void test_prove_no_throw_log1p_log1m() {
+  auto count_may_throw_unary = [](const Module& m, uint32_t fn_idx,
+                                  UnaryOp uop) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const ir::Op op = m.op(oi);
+        if (op.kind == OpKind::Unary && (UnaryOp)op.sub == uop &&
+            (op.flags & kMayThrow) != 0)
+          ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(m.functions[fn_idx].body);
+    return n;
+  };
+  auto count_checked_log1p_aux = [](const Module& m, uint32_t fn_idx) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const ir::Op op = m.op(oi);
+        if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log1p &&
+            op.aux == kLog1pChecked)
+          ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(m.functions[fn_idx].body);
+    return n;
+  };
+
+  // 1. Guarded Log1p (x < -1 -> Reject) and bounded Log1p (exp(x),
+  // inv_logit(x))
+  //    clear kMayThrow and kLog1pChecked aux.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId bad = b.cmp(CmpOp::Lt, x, b.constant(-1.0));
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("x < -1");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId y1 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {x},
+                           b.module().type(x), kLog1pChecked, 0, kMayThrow);
+      ValueId e = b.unary(UnaryOp::Exp, x);
+      ValueId y2 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {e},
+                           b.module().type(e), kLog1pChecked, 0, kMayThrow);
+      ValueId il = b.unary(UnaryOp::InvLogit, x);
+      ValueId y3 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {il},
+                           b.module().type(il), kLog1pChecked, 0, kMayThrow);
+      b.target_add(
+          b.binary(BinaryOp::Add, y1, b.binary(BinaryOp::Add, y2, y3)));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw log1p guarded/bounded clears kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 0);
+    expect_true("prove_no_throw log1p guarded/bounded clears kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 0);
+  }
+
+  // 2. Guarded Log1m (x < 0 || x > 1 -> Reject) and bounded Log1m
+  //    (inv_logit(x), -exp(x), exp(-square(x))) clear kMayThrow.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId lo = b.cmp(CmpOp::Lt, x, b.constant(0.0));
+      ValueId hi = b.cmp(CmpOp::Gt, x, b.constant(1.0));
+      ValueId bad = b.binary(BinaryOp::Or, lo, hi);
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("x out of [0,1]");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId y1 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {x},
+                           b.module().type(x), 0, 0, kMayThrow);
+      ValueId il = b.unary(UnaryOp::InvLogit, x);
+      ValueId y2 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {il},
+                           b.module().type(il), 0, 0, kMayThrow);
+      ValueId ne = b.unary(UnaryOp::Neg, b.unary(UnaryOp::Exp, x));
+      ValueId y3 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {ne},
+                           b.module().type(ne), 0, 0, kMayThrow);
+      ValueId en = b.unary(UnaryOp::Exp,
+                           b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, x)));
+      ValueId y4 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {en},
+                           b.module().type(en), 0, 0, kMayThrow);
+      b.target_add(b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, y1, y2),
+                            b.binary(BinaryOp::Add, y3, y4)));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw log1m guarded/bounded clears kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == 0);
+  }
+
+  // 3. Negative controls: unguarded or too-loose guard keeps kMayThrow.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId bad1 = b.cmp(CmpOp::Lt, x, b.constant(-2.0));
+      b.if_else(
+          bad1,
+          [&]() -> std::vector<ValueId> {
+            b.reject("x < -2");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId bad2 = b.cmp(CmpOp::Gt, x, b.constant(2.0));
+      b.if_else(
+          bad2,
+          [&]() -> std::vector<ValueId> {
+            b.reject("x > 2");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId y1 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {x},
+                           b.module().type(x), kLog1pChecked, 0, kMayThrow);
+      ValueId y2 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {x},
+                           b.module().type(x), 0, 0, kMayThrow);
+      b.target_add(b.binary(BinaryOp::Add, y1, y2));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw loose-guard log1p keeps kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 1);
+    expect_true("prove_no_throw loose-guard log1p keeps kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 1);
+    expect_true("prove_no_throw loose-guard log1m keeps kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == 1);
+  }
+
+  // 4. Division denominator must be strictly signed to exclude -0.0:
+  //    square(x) / sqrt(z) can be -Inf at z = -0.0 -> MUST keep kMayThrow.
+  //    Guard if (z < 0) reject; still allows z = -0.0 -> MUST keep kMayThrow.
+  //    Guard if (z <= 0) reject; excludes +-0.0 -> DOES clear kMayThrow.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId z = b.param(Type::scalar());
+      ValueId q = b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, x),
+                           b.unary(UnaryOp::Sqrt, z));
+      ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {q},
+                          b.module().type(q), kLog1pChecked, 0, kMayThrow);
+      b.target_add(y);
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw unguarded div sqrt keeps kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 1);
+    expect_true("prove_no_throw unguarded div sqrt keeps kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 1);
+  }
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId z = b.param(Type::scalar());
+      ValueId bad = b.cmp(CmpOp::Lt, z, b.constant(0.0));
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("z < 0");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId q = b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, x),
+                           b.unary(UnaryOp::Sqrt, z));
+      ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {q},
+                          b.module().type(q), kLog1pChecked, 0, kMayThrow);
+      b.target_add(y);
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw non-strict z<0 div sqrt keeps kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 1);
+    expect_true("prove_no_throw non-strict z<0 div sqrt keeps kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 1);
+  }
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId z = b.param(Type::scalar());
+      ValueId bad = b.cmp(CmpOp::Le, z, b.constant(0.0));
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("z <= 0");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId q = b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, x),
+                           b.unary(UnaryOp::Sqrt, z));
+      ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {q},
+                          b.module().type(q), kLog1pChecked, 0, kMayThrow);
+      b.target_add(y);
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw strict z<=0 div sqrt clears kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 0);
+    expect_true("prove_no_throw strict z<=0 div sqrt clears kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 0);
+  }
+
+  // 5. const_data containing NaN keeps kMayThrow/kLog1pChecked;
+  //    exp(z) can underflow to 0.0 (not strictly > 0), cosh(z) >= 1.0 (> 0).
+  {
+    Prog p = build([](Builder& b) {
+      ValueId cnan = b.constant(std::numeric_limits<double>::quiet_NaN());
+      ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {cnan},
+                          b.module().type(cnan), kLog1pChecked, 0, kMayThrow);
+      b.target_add(y);
+    });
+    // Disable const_fold so the Const(NaN) reaches prove_no_throw directly.
+    PassOptions popt;
+    popt.const_fold = false;
+    run_stanlir_passes(p.m, p.fn, popt);
+    expect_true("prove_no_throw const NaN keeps kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 1);
+    expect_true("prove_no_throw const NaN keeps kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 1);
+  }
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId z = b.param(Type::scalar());
+      ValueId q_exp = b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, x),
+                               b.unary(UnaryOp::Exp, z));
+      ValueId y1 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {q_exp},
+                           b.module().type(q_exp), kLog1pChecked, 0, kMayThrow);
+      ValueId q_cosh = b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, x),
+                                b.unary(UnaryOp::Cosh, z));
+      ValueId y2 =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {q_cosh},
+                  b.module().type(q_cosh), kLog1pChecked, 0, kMayThrow);
+      b.target_add(b.binary(BinaryOp::Add, y1, y2));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw div exp keeps kMayThrow, div cosh clears it",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 1);
+    expect_true("prove_no_throw div exp keeps kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 1);
+  }
+
+  // 6. Select(c, a, b) clears Log1m kMayThrow iff BOTH arms are proven <= 1.0.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId c = b.param(Type::scalar(Elem::I1));
+      ValueId x = b.param(Type::scalar());
+      ValueId p01 = b.unary(UnaryOp::InvLogit, x);
+      ValueId s_ok = b.select(c, b.constant(0.0), p01);
+      ValueId s_bad = b.select(c, b.constant(0.0), x);
+      ValueId y1 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {s_ok},
+                           Type::scalar(), 0, 0, kMayThrow);
+      ValueId y2 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {s_bad},
+                           Type::scalar(), 0, 0, kMayThrow);
+      b.target_add(b.binary(BinaryOp::Add, y1, y2));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw Select clears only when both arms bounded",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == 1);
+  }
+
+  // 7. Dominating Loop 1 Or-reduction guard clears Log1m kMayThrow in Loop 2
+  //    for both affine iv and partitioned const-index-vector Extracts, and
+  //    keeps kMayThrow if the const index vector contains an out-of-range idx.
+  for (const bool oob_idx : {false, true}) {
+    Prog p = build([&](Builder& b) {
+      constexpr int N = 32;
+      ValueId pvec = b.param(Type::vec(N));
+      ValueId zero = b.constant(0.0);
+      ValueId one = b.constant(1.0);
+      ValueId i0 = b.constant_i32(0);
+      ValueId ihi = b.constant_i32(N - 1);
+      const uint32_t f0_off = (uint32_t)b.module().pool.size();
+      b.module().pool.push_back(0.0);
+      ValueId f0 =
+          b.emit1(OpKind::Const, 0, {}, Type::scalar(Elem::I1), f0_off);
+      auto scan = b.for_loop(
+          i0, ihi, {f0}, [&](ValueId iv, const std::vector<ValueId>& acc) {
+            ValueId pi = b.extract(pvec, {iv});
+            ValueId ge0 = b.cmp(CmpOp::Ge, pi, zero);
+            ValueId le1 = b.cmp(CmpOp::Le, pi, one);
+            ValueId le1_i = b.emit1(OpKind::Cast, (uint16_t)CastOp::ToI32,
+                                    {le1}, Type::scalar(Elem::I32));
+            ValueId both = b.select(ge0, le1_i, i0);
+            ValueId bad = b.cmp(CmpOp::Eq, both, i0);
+            ValueId next = b.binary(BinaryOp::Or, acc[0], bad);
+            return std::vector<ValueId>{next};
+          });
+      std::vector<int32_t> idxs = {0, 3, 7, oob_idx ? N : 15};
+      ValueId cidx = b.constant_ivec(idxs);
+      b.if_else(
+          scan[0],
+          [&]() -> std::vector<ValueId> {
+            b.reject("out of range", {});
+            return {};
+          },
+          [&]() -> std::vector<ValueId> {
+            b.for_loop(i0, b.constant_i32((int32_t)idxs.size() - 1), {},
+                       [&](ValueId k, const std::vector<ValueId>&) {
+                         ValueId idx = b.extract(cidx, {k});
+                         ValueId pi = b.extract(pvec, {idx});
+                         ValueId y =
+                             b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                     {pi}, Type::scalar(), 0, 0, kMayThrow);
+                         b.target_add(y);
+                         return std::vector<ValueId>{};
+                       });
+            return {};
+          });
+    });
+    PassOptions popt;
+    popt.const_fold = false;
+    run_stanlir_passes(p.m, p.fn, popt);
+    expect_true(
+        oob_idx ? "prove_no_throw Loop1 guard keeps kMayThrow on OOB cidx"
+                : "prove_no_throw Loop1 guard clears Log1m on valid cidx",
+        count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == (oob_idx ? 1 : 0));
+  }
+
+  // 8. Dominating n_out == 0 kForBlock check loop (If(bad) { Reject }) folds
+  //    Eq(Select(Ge, Cast<ToI32>(Le), 0), 0) -> Not(And(Ge, Le)) (eliminating
+  //    Cast/Select), clears Log1m kMayThrow on valid cidx, and keeps kMayThrow
+  //    on OOB cidx.
+  for (const bool oob_idx : {false, true}) {
+    Prog p = build([&](Builder& b) {
+      constexpr int N = 32;
+      ValueId pvec = b.param(Type::vec(N));
+      ValueId zero = b.constant(0.0);
+      ValueId one = b.constant(1.0);
+      ValueId i0 = b.constant_i32(0);
+      ValueId ihi = b.constant_i32(N - 1);
+      b.for_loop(i0, ihi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+        ValueId pi = b.extract(pvec, {iv});
+        ValueId ge0 = b.cmp(CmpOp::Ge, pi, zero);
+        ValueId le1 = b.cmp(CmpOp::Le, pi, one);
+        ValueId le1_i = b.emit1(OpKind::Cast, (uint16_t)CastOp::ToI32, {le1},
+                                Type::scalar(Elem::I32));
+        ValueId both = b.select(ge0, le1_i, i0);
+        ValueId bad = b.cmp(CmpOp::Eq, both, i0);
+        b.if_else(
+            bad,
+            [&]() -> std::vector<ValueId> {
+              b.reject("out of range", {});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> { return {}; });
+        return std::vector<ValueId>{};
+      });
+      std::vector<int32_t> idxs = {0, 3, 7, oob_idx ? N : 15};
+      ValueId cidx = b.constant_ivec(idxs);
+      b.for_loop(i0, b.constant_i32((int32_t)idxs.size() - 1), {},
+                 [&](ValueId k, const std::vector<ValueId>&) {
+                   ValueId idx = b.extract(cidx, {k});
+                   ValueId pi = b.extract(pvec, {idx});
+                   ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                       {pi}, Type::scalar(), 0, 0, kMayThrow);
+                   b.target_add(y);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    PassOptions popt;
+    run_stanlir_passes(p.m, p.fn, popt);
+    int n_sel = 0, n_cast_i32 = 0, n_not = 0, n_and = 0;
+    std::function<void(RegionId)> count_ops = [&](RegionId r) {
+      for (OpId oi : p.m.region(r).ops) {
+        const ir::Op op = p.m.op(oi);
+        if (op.kind == OpKind::Select) ++n_sel;
+        if (op.kind == OpKind::Cast && (CastOp)op.sub == CastOp::ToI32)
+          ++n_cast_i32;
+        if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not)
+          ++n_not;
+        if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::And)
+          ++n_and;
+        for (int k = 0; k < op.n_regions; ++k) count_ops(op.region_id(k));
+      }
+    };
+    count_ops(p.m.functions[p.fn].body);
+    expect_true(
+        "kForBlock check folds Eq(Select(Ge, Cast(Le), 0), 0) -> Not(And)",
+        n_sel == 0 && n_cast_i32 == 0 && n_not == 1 && n_and == 1);
+    expect_true(
+        oob_idx ? "prove_no_throw kForBlock check keeps kMayThrow on OOB cidx"
+                : "prove_no_throw kForBlock check clears Log1m on valid cidx",
+        count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == (oob_idx ? 1 : 0));
+  }
+}
+
+void test_m4_vec_stdlib_semantics() {
+  std::function<void(const Module&, RegionId,
+                     const std::function<void(const ir::Op&)>&)>
+      walk_ops = [&](const Module& m, RegionId r,
+                     const std::function<void(const ir::Op&)>& fn) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          fn(op);
+          for (int k = 0; k < op.n_regions; ++k)
+            walk_ops(m, op.region_id(k), fn);
+        }
+      };
+
+  // 1. Vectorized normal_lpdf(y_vec | mu_vec, sigma_scalar):
+  //    - kForBlock set on body loop
+  //    - exact Stan arg-order 1-based error index (idx1 for vector, 0 for
+  //    scalar)
+  //    - frame.lp untouched on reject
+  //    - bitwise Interp == JIT parity
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(8), true, true);
+      const ValueId mu = b.param(Type::vec(8), true, true);
+      const ValueId sigma = b.param(Type::scalar(), true, true);
+      // Prior contribution before density to verify frame.lp stays untouched on
+      // reject.
+      b.target_add(b.constant(42.0));
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{7, false, false}.byte(),
+                            {8, 8, 1}, 1, {}, nullptr, &site))
+        throw std::logic_error("missing normal_lpdf");
+      site.adjoint_mask = 7u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId lp =
+          b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+    Prog after = before;
+    PassOptions opt;
+    opt.inline_all_vec_stdlib = true;
+    const int n = pass_inline_stdlib_densities(after.m, after.fn, opt);
+    expect_count("m4 normal vec inlined", n, 1);
+    expect_count("m4 normal vec CallKernel", count(after, OpKind::CallKernel),
+                 0);
+
+    // Check at least one kForBlock For loop was emitted.
+    int n_block_loops = 0;
+    walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
+      if (op.kind == OpKind::For && (op.law & kForBlock)) ++n_block_loops;
+    });
+    expect_true("m4 normal vec has kForBlock", n_block_loops >= 1);
+
+    // Valid point: parity against reference + bitwise Interp == JIT.
+    const std::vector<double> valid_pt = {
+        0.1, -0.5, 1.2, 0.3,  -1.1, 0.7, 0.0,  2.1,  // y[8]
+        0.0, 0.2,  0.5, -0.3, 0.1,  0.4, -0.2, 1.0,  // mu[8]
+        1.5                                          // sigma
+    };
+    check_parity("m4 normal vec", before, after, {valid_pt}, 1e-12, false);
+    check_parity("m4 normal vec jit", before, after, {valid_pt}, 1e-12, true);
+    check_parity("m4 normal vec interp==jit", after, after, {valid_pt}, 0.0,
+                 true);
+
+    // Competing multi-arg reject: y[2]=NaN (vector, 1-based idx=3) AND
+    // sigma=-1.0 (scalar, idx=0). Stan order MUST report Random variable[3]!
+    auto compiled = compile(after);
+    std::vector<double> bad_both = valid_pt;
+    bad_both[2] = std::numeric_limits<double>::quiet_NaN();
+    bad_both[16] = -1.0;
+    const Outcome ob = evaluate(*compiled, bad_both);
+    expect_true("m4 normal competing reject throws", ob.threw);
+    expect_true("m4 normal competing reject names Random variable[3]",
+                ob.error.find("Random variable[3]") != std::string::npos);
+
+    // Scalar arg reject: sigma=-1.0 only -> MUST NOT have "[1]"!
+    std::vector<double> bad_sigma = valid_pt;
+    bad_sigma[16] = -1.0;
+    const Outcome os = evaluate(*compiled, bad_sigma);
+    expect_true("m4 normal scalar reject throws", os.threw);
+    expect_true("m4 normal scalar reject names Scale parameter without index",
+                os.error.find("Scale parameter is ") != std::string::npos &&
+                    os.error.find("Scale parameter[") == std::string::npos);
+  }
+
+  // 2. any_oos zero-adjoint + preserved prior gradient on lognormal_lpdf:
+  //    y = [1.0, 0.0, 2.0, 1.5], mu = 2.0, sigma = 1.5, plus prior -0.5*mu^2.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(4), true, true);
+      const ValueId mu = b.param(Type::scalar(), true, true);
+      const ValueId sigma = b.param(Type::scalar(), true, true);
+      // Prior on mu: -0.5 * mu * mu -> d/dmu = -mu = -2.0.
+      b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                            b.unary(UnaryOp::Square, mu)));
+      KernelSite site;
+      if (!bind_kernel_site(OP_LOGNORMAL_LPDF,
+                            DensityMode{7, false, false}.byte(), {4, 1, 1}, 1,
+                            {}, nullptr, &site))
+        throw std::logic_error("missing lognormal_lpdf");
+      site.adjoint_mask = 7u;
+      const uint32_t sid = b.add_site(site);
+      b.target_add(b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0]);
+    });
+    Prog after = before;
+    const int n =
+        pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+    expect_count("m4 lognormal vec inlined", n, 1);
+
+    const std::vector<double> oos_pt = {1.0, 0.0, 2.0, 1.5, 2.0, 1.5};
+    auto compiled = compile(after);
+    const Outcome oo = evaluate(*compiled, oos_pt);
+    expect_true("m4 lognormal oos does not throw", !oo.threw);
+    expect_true("m4 lognormal oos returns -inf",
+                std::isinf(oo.lp) && oo.lp < 0.0);
+    if (oo.grad.size() == oos_pt.size()) {
+      for (int i = 0; i < 4; ++i)
+        expect_true("m4 lognormal oos y grad is 0", oo.grad[(size_t)i] == 0.0);
+      expect_true("m4 lognormal oos prior mu grad preserved (-2.0)",
+                  std::abs(oo.grad[4] - (-2.0)) < 1e-12);
+      expect_true("m4 lognormal oos sigma grad is 0", oo.grad[5] == 0.0);
+    }
+  }
+}
+
+void test_m4_partition_data_select_loops() {
+  std::function<void(const Module&, RegionId,
+                     const std::function<void(const ir::Op&)>&)>
+      walk_ops = [&](const Module& m, RegionId r,
+                     const std::function<void(const ir::Op&)>& fn) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          fn(op);
+          for (int k = 0; k < op.n_regions; ++k)
+            walk_ops(m, op.region_id(k), fn);
+        }
+      };
+  auto count_unary = [&](const Prog& p, UnaryOp u) {
+    int c = 0;
+    walk_ops(p.m, p.m.functions[p.fn].body, [&](const ir::Op& op) {
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == u) ++c;
+    });
+    return c;
+  };
+  auto count_for = [&](const Prog& p) {
+    int c = 0;
+    walk_ops(p.m, p.m.functions[p.fn].body, [&](const ir::Op& op) {
+      if (op.kind == OpKind::For) ++c;
+    });
+    return c;
+  };
+  auto build_bern = [](const std::vector<int32_t>& y, bool scalar_theta) {
+    return build([&](Builder& b) {
+      const int64_t tlen = scalar_theta ? 1 : (int64_t)y.size();
+      const Type t = scalar_theta ? Type::scalar() : Type::vec((int32_t)tlen);
+      const ValueId theta = b.param(t, true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_BERNOULLI_LPMF,
+                            DensityMode{1, false, false}.byte(), {tlen}, 1, y,
+                            nullptr, &site))
+        throw std::logic_error("missing bernoulli_lpmf");
+      site.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(site);
+      b.target_add(b.call_kernel(sid, {theta}, {Type::scalar()})[0]);
+    });
+  };
+
+  // Case 1: Mixed y (N=32) + vector theta -> splits into 2 loops, each with
+  // only ONE transcendental (Loop T: Log only; Loop F: Log1m only).
+  {
+    std::vector<int32_t> y(32);
+    std::vector<double> pt(32);
+    for (int i = 0; i < 32; ++i) {
+      y[(size_t)i] = i % 2;
+      pt[(size_t)i] = 0.2 + 0.02 * i;
+    }
+    const Prog before = build_bern(y, /*scalar_theta=*/false);
+    Prog after = before;
+    PassOptions opt;
+    expect_count("m4 part mixed inlined",
+                 pass_inline_stdlib_densities(after.m, after.fn, opt), 1);
+    pass_loop_data_hoist_and_spec(after.m, after.fn, opt);
+    pass_const_fold_and_licm(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+    const int n_part = pass_partition_data_select_loops(after.m, after.fn, opt);
+    expect_true("m4 part mixed split", n_part >= 1);
+    // Verify each hot loop has at most 1 transcendental (Log xor Log1m).
+    int log_only_loops = 0, log1m_only_loops = 0;
+    walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
+      if (op.kind != OpKind::For || !(op.law & kForBlock)) return;
+      int n_log = 0, n_log1m = 0;
+      walk_ops(after.m, op.region_id(0), [&](const ir::Op& bop) {
+        if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::Log)
+          ++n_log;
+        if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::Log1m)
+          ++n_log1m;
+      });
+      if (n_log == 1 && n_log1m == 0) ++log_only_loops;
+      if (n_log == 0 && n_log1m == 1) ++log1m_only_loops;
+    });
+    expect_count("m4 part mixed log-only loop", log_only_loops, 1);
+    expect_count("m4 part mixed log1m-only loop", log1m_only_loops, 1);
+    check_parity("m4 part mixed parity", before, after, {pt}, 1e-12, false);
+    check_parity("m4 part mixed parity jit", before, after, {pt}, 1e-12, true);
+  }
+
+  // Case 2: All-true y (N=32) + vector theta -> folds in-place (0 Log1m, 1 hot
+  // loop). Run pass_partition_data_select_loops directly before
+  // LoopDataHoistAndSpec so we specifically exercise the empty-partition
+  // in-place fold path.
+  {
+    std::vector<int32_t> y(32, 1);
+    std::vector<double> pt(32);
+    for (int i = 0; i < 32; ++i) pt[(size_t)i] = 0.2 + 0.02 * i;
+    const Prog before = build_bern(y, /*scalar_theta=*/false);
+    Prog after = before;
+    PassOptions opt;
+    pass_inline_stdlib_densities(after.m, after.fn, opt);
+    const int n_part = pass_partition_data_select_loops(after.m, after.fn, opt);
+    expect_true("m4 part all-true folded", n_part >= 1);
+    expect_count("m4 part all-true log1m eliminated",
+                 count_unary(after, UnaryOp::Log1m), 0);
+    expect_count("m4 part all-true log kept", count_unary(after, UnaryOp::Log),
+                 1);
+    check_parity("m4 part all-true parity", before, after, {pt}, 1e-12, false);
+  }
+
+  // Case 3: Mixed y (N=32) + SCALAR theta -> partition + M3
+  // fold_loop_target_terms collapses BOTH loops to O(1) (0 For loops in hot
+  // path)!
+  {
+    std::vector<int32_t> y(32);
+    for (int i = 0; i < 32; ++i) y[(size_t)i] = (i % 3 == 0) ? 1 : 0;
+    const Prog before = build_bern(y, /*scalar_theta=*/true);
+    Prog after = before;
+    PassOptions opt;
+    pass_inline_stdlib_densities(after.m, after.fn, opt);
+    pass_loop_data_hoist_and_spec(after.m, after.fn, opt);
+    pass_const_fold_and_licm(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+    pass_partition_data_select_loops(after.m, after.fn, opt);
+    pass_cse(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+    pass_fold_loop_target_terms(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+    // Cold reject path has 0 loops (theta is scalar, y is Data!), and both
+    // hot loops collapsed to O(1) -> 0 For loops total in the entire function!
+    expect_count("m4 part scalar theta O(1) zero For loops", count_for(after),
+                 0);
+    check_parity("m4 part scalar theta parity", before, after,
+                 {{0.25}, {0.75}, {0.01}, {0.99}}, 1e-12, false);
+    check_parity("m4 part scalar theta parity jit", before, after,
+                 {{0.25}, {0.75}, {0.01}, {0.99}}, 1e-12, true);
+  }
+
+  // (4) Negative control (Codex R1 P1): inner loop predicate depends on an
+  // enclosing loop's induction variable `i` (`j < i ? log(p[j]) : p[j]`).
+  // Must NOT partition the inner loop or freeze `i` to 0!
+  {
+    constexpr int M = 4, N = 32;
+    auto mk = []() {
+      return build([](Builder& b) {
+        const ValueId p = b.param(Type::vec(N));
+        b.for_loop(i32(b, 0), i32(b, M - 1), {},
+                   [&](ValueId outer_i, const std::vector<ValueId>&) {
+                     b.for_loop(
+                         i32(b, 0), i32(b, N - 1), {},
+                         [&](ValueId inner_j, const std::vector<ValueId>&) {
+                           const ValueId cond =
+                               b.cmp(CmpOp::Lt, inner_j, outer_i);
+                           const ValueId pj = b.extract(p, {inner_j});
+                           const ValueId lpj = b.unary(UnaryOp::Log, pj);
+                           const ValueId term = b.select(cond, lpj, pj);
+                           b.target_add(term);
+                           return std::vector<ValueId>{};
+                         });
+                     return std::vector<ValueId>{};
+                   });
+      });
+    };
+    Prog before = mk(), after = mk();
+    PassOptions opt;
+    opt.fp_mode = FpMode::Default;
+    const int changed =
+        pass_partition_data_select_loops(after.m, after.fn, opt);
+    expect_count("m4 part nested outer-iv NOT partitioned", changed, 0);
+    std::vector<double> pt(N);
+    for (int k = 0; k < N; ++k) pt[(size_t)k] = 0.2 + 0.05 * k;
+    check_parity("m4 part nested outer-iv parity", before, after, {pt}, 1e-12,
+                 false);
+    check_parity("m4 part nested outer-iv parity jit", before, after, {pt},
+                 1e-12, true);
+  }
+
+  // (5) Negative control (Codex R1 P2): eager checked throwing ops on BOTH
+  // arms of Select (`log1p_checked(x)` and `log1m_checked(x)`) survive DCE in
+  // both partitions and must NOT be partitioned (preserves first-failure lane).
+  {
+    constexpr int N = 32;
+    std::vector<int32_t> y_vals(N);
+    for (int k = 0; k < N; ++k) y_vals[(size_t)k] = (k % 2);
+    auto mk = [&]() {
+      return build([&](Builder& b) {
+        const ValueId x = b.param(Type::vec(N));
+        const ValueId y = b.constant_ivec(y_vals);
+        b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     const ValueId yi = b.extract(y, {iv});
+                     const ValueId cond = b.cmp(CmpOp::Eq, yi, i32(b, 1));
+                     const ValueId xi = b.extract(x, {iv});
+                     const ValueId t1 =
+                         b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {xi},
+                                 Type::scalar(), kLog1pChecked, 0, kMayThrow);
+                     const ValueId t2 =
+                         b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {xi},
+                                 Type::scalar(), 0, 0, kMayThrow);
+                     const ValueId term = b.select(cond, t1, t2);
+                     b.target_add(term);
+                     return std::vector<ValueId>{};
+                   });
+      });
+    };
+    Prog after = mk();
+    PassOptions opt;
+    opt.fp_mode = FpMode::Default;
+    const int changed =
+        pass_partition_data_select_loops(after.m, after.fn, opt);
+    expect_count("m4 part eager dual-throw Select NOT partitioned", changed, 0);
+  }
+}
+
+void test_m5_fuse_elementwise_into_loops() {
+  std::function<void(const Module&, RegionId,
+                     const std::function<void(const ir::Op&)>&)>
+      walk_ops = [&](const Module& m, RegionId r,
+                     const std::function<void(const ir::Op&)>& fn) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          fn(op);
+          for (int k = 0; k < op.n_regions; ++k)
+            walk_ops(m, op.region_id(k), fn);
+        }
+      };
+  auto count_vec_kind = [&](const Prog& p, OpKind kind) {
+    int c = 0;
+    walk_ops(p.m, p.m.functions[p.fn].body, [&](const ir::Op& op) {
+      if (op.kind == kind && op.n_out == 1 &&
+          p.m.type(p.m.out(op, 0)).size() > 1)
+        ++c;
+    });
+    return c;
+  };
+  auto count_block_loops = [&](const Prog& p) {
+    int c = 0;
+    walk_ops(p.m, p.m.functions[p.fn].body, [&](const ir::Op& op) {
+      if (op.kind == OpKind::For && (op.law & kForBlock)) ++c;
+    });
+    return c;
+  };
+
+  // 1. Positive (Case B chain): mu = a + b * x feeding gamma_lpdf(y | mu, beta)
+  //    (2-phase speculative checked loop). Both Mul and Add vector ops must be
+  //    eliminated, kForBlock preserved, exact Interp + JIT parity (Default &
+  //    Fast), and exact 1-based reject index preserved.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(8), true, true);
+      const ValueId x = b.param(Type::vec(8), true, true);
+      const ValueId a = b.param(Type::scalar(), true, true);
+      const ValueId beta = b.param(Type::scalar(), true, true);
+      const ValueId slope = b.param(Type::scalar(), true, true);
+      const ValueId bx = b.binary(BinaryOp::Mul, slope, x);
+      const ValueId mu = b.binary(BinaryOp::Add, a, bx);
+      KernelSite site;
+      if (!bind_kernel_site(OP_GAMMA_LPDF, DensityMode{7, false, false}.byte(),
+                            {8, 8, 1}, 1, {}, nullptr, &site))
+        throw std::logic_error("missing gamma_lpdf");
+      site.adjoint_mask = 7u;
+      const uint32_t sid = b.add_site(site);
+      b.target_add(b.call_kernel(sid, {y, mu, beta}, {Type::scalar()})[0]);
+    });
+
+    for (FpMode fm : {FpMode::Default, FpMode::Fast}) {
+      Prog after = before;
+      PassOptions opt;
+      opt.fp_mode = fm;
+      if (fm == FpMode::Fast) pass_fuse_fma(after.m, after.fn, true);
+      const int inl = pass_inline_stdlib_densities(after.m, after.fn, opt);
+      expect_count("m5 gamma inlined", inl, 1);
+      const int fused =
+          pass_fuse_elementwise_into_loops(after.m, after.fn, opt);
+      const char* tag =
+          fm == FpMode::Fast ? "m5 gamma chain fast" : "m5 gamma chain default";
+      expect_true(tag, fused >= 1);
+      expect_count("m5 gamma 0 vector Binary left",
+                   count_vec_kind(after, OpKind::Binary), 0);
+      expect_count("m5 gamma 0 vector Ternary left",
+                   count_vec_kind(after, OpKind::Ternary), 0);
+      expect_true("m5 gamma kForBlock preserved",
+                  count_block_loops(after) >= 1);
+
+      const std::vector<double> pt = {
+          0.5, 1.2, 0.8, 2.3, 1.1, 0.4, 1.7, 0.9,  // y[8]
+          0.2, 0.5, 0.1, 0.8, 0.3, 0.6, 0.4, 0.7,  // x[8]
+          1.5,                                     // a
+          2.0,                                     // beta
+          0.75                                     // slope
+      };
+      check_parity(tag, before, after, {pt}, 1e-12, false);
+      check_parity(tag, before, after, {pt}, 1e-12, true);
+      check_parity("m5 gamma interp==jit", after, after, {pt}, 0.0, true);
+
+      // Verify reject index preserved when mu[2] <= 0.
+      std::vector<double> bad = pt;
+      bad[10] = -10.0;  // x[2] = -10 => mu[2] = 1.5 - 7.5 = -6.0 <= 0
+      auto compiled = compile(after);
+      const Outcome ob = evaluate(*compiled, bad);
+      expect_true("m5 gamma bad mu throws", ob.threw);
+      expect_true("m5 gamma bad mu reports [3]",
+                  ob.error.find("[3]") != std::string::npos);
+    }
+  }
+
+  // 2. Positive (Case A single-use): sigma = exp(log_sigma) into kForBlock For
+  //    loop -> fused in-place, 0 vector Exp left, kForBlock preserved, exact
+  //    Interp + JIT parity.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId log_s = b.param(Type::vec(8), true, true);
+      const ValueId sigma = b.unary(UnaryOp::Exp, log_s);
+      b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId s =
+                       b.emit1(OpKind::Extract, 0, {sigma, iv}, et, 0u, 0u, 0u);
+                   b.target_add(b.unary(UnaryOp::Neg, s));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 single-use exp fused", fused, 1);
+    expect_count("m5 single-use 0 vector Unary left",
+                 count_vec_kind(after, OpKind::Unary), 0);
+    expect_count("m5 single-use kForBlock preserved", count_block_loops(after),
+                 1);
+    const std::vector<double> pt = {0.1, -0.2, 0.5, -0.7, 0.0, 0.3, -0.4, 0.8};
+    check_parity("m5 single-use exp", before, after, {pt}, 1e-12, false);
+    check_parity("m5 single-use exp jit", before, after, {pt}, 1e-12, true);
+    check_parity("m5 single-use exp interp==jit", after, after, {pt}, 0.0,
+                 true);
+  }
+
+  // 3. Negative 1: Stage::Data vector exp(data_x) must NOT be un-hoisted into
+  //    a runtime loop.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId theta = b.param(Type::vec(8), true, true);
+      // Data vector (OpKind::Arg -> Stage::Data).
+      const ValueId data_x = b.data(Type::vec(8), 0);
+      const ValueId d = b.unary(UnaryOp::Exp, data_x);
+      b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId di =
+                       b.emit1(OpKind::Extract, 0, {d, iv},
+                               Type::scalar(Elem::F64), 0u, 0u, 0u);
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId ti =
+                       b.emit1(OpKind::Extract, 0, {theta, iv}, et, 0u, 0u, 0u);
+                   b.target_add(b.binary(BinaryOp::Mul, di, ti));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 Stage::Data exp NOT un-hoisted", fused, 0);
+    expect_count("m5 Stage::Data vector Unary kept",
+                 count_vec_kind(after, OpKind::Unary), 1);
+  }
+
+  // 4. Negative 2: Multi-use heavy transcendental exp(theta) used in 2 loops
+  //    must NOT be duplicated.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId theta = b.param(Type::vec(8), true, true);
+      const ValueId e = b.unary(UnaryOp::Exp, theta);
+      for (int k = 0; k < 2; ++k) {
+        b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     Type et = Type::scalar(Elem::F64);
+                     et.flags = kStaticVar;
+                     const ValueId ei =
+                         b.emit1(OpKind::Extract, 0, {e, iv}, et, 0u, 0u, 0u);
+                     b.target_add(ei);
+                     return std::vector<ValueId>{};
+                   });
+      }
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 multi-use exp NOT duplicated", fused, 0);
+    expect_count("m5 multi-use vector Exp kept",
+                 count_vec_kind(after, OpKind::Unary), 1);
+  }
+
+  // 5. Negative 3: Producer outside nested loops (for i in 0..3 { for j in 0..7
+  //    { ... mu[j] ... } }) must NOT be recomputed M times.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(8), true, true);
+      const ValueId a = b.param(Type::scalar(), true, true);
+      const ValueId mu = b.binary(BinaryOp::Add, a, x);
+      b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                 [&](ValueId, const std::vector<ValueId>&) {
+                   b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                              [&](ValueId j, const std::vector<ValueId>&) {
+                                Type et = Type::scalar(Elem::F64);
+                                et.flags = kStaticVar;
+                                const ValueId mj =
+                                    b.emit1(OpKind::Extract, 0, {mu, j}, et, 0u,
+                                            0u, 0u);
+                                b.target_add(mj);
+                                return std::vector<ValueId>{};
+                              });
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 nested loop producer NOT recomputed", fused, 0);
+    expect_count("m5 nested loop vector Add kept",
+                 count_vec_kind(after, OpKind::Binary), 1);
+  }
+
+  // 6. Negative 4: kMayThrow / kLog1pChecked producer must NOT be sunk into
+  //    loop (preserves exact throw order).
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(8), true, true);
+      Type vt = Type::vec(8);
+      vt.flags = kStaticVar;
+      const ValueId v = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {x},
+                                vt, kLog1pChecked, 0u, kMayThrow);
+      b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId vi =
+                       b.emit1(OpKind::Extract, 0, {v, iv}, et, 0u, 0u, 0u);
+                   b.target_add(vi);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 kMayThrow/kLog1pChecked NOT sunk", fused, 0);
+    expect_count("m5 kMayThrow vector Log1p kept",
+                 count_vec_kind(after, OpKind::Unary), 1);
+  }
+
+  // 7. Negative 5: Non-Extract use (Reduce::Sum) prevents zero-buffer
+  //    elimination -> must NOT substitute.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(8), true, true);
+      const ValueId a = b.param(Type::scalar(), true, true);
+      const ValueId mu = b.binary(BinaryOp::Add, a, x);
+      b.target_add(b.reduce(ReduceOp::Sum, mu));
+      b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId mi =
+                       b.emit1(OpKind::Extract, 0, {mu, iv}, et, 0u, 0u, 0u);
+                   b.target_add(mi);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 non-Extract use NOT substituted", fused, 0);
+    expect_count("m5 non-Extract vector Add kept",
+                 count_vec_kind(after, OpKind::Binary), 1);
+  }
+
+  // 8. Negative 6 (Codex R1 P2): checked UnaryOp::Table (e.g. OP_ACOSH without
+  //    kMayThrow flag) feeding a partial loop (0..1 of N=8) must NOT be sunk,
+  //    preserving domain rejection on unread elements [2..7].
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(8), true, true);
+      Type vt = Type::vec(8);
+      vt.flags = kStaticVar;
+      const ValueId ac = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {x},
+                                 vt, (uint32_t)OP_ACOSH, 0u, 0u);
+      b.for_loop(b.constant_i32(0), b.constant_i32(1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId ai =
+                       b.emit1(OpKind::Extract, 0, {ac, iv}, et, 0u, 0u, 0u);
+                   b.target_add(ai);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 checked Table (acosh) NOT sunk", fused, 0);
+    expect_count("m5 checked Table vector kept",
+                 count_vec_kind(after, OpKind::Unary), 1);
+    const std::vector<double> bad_unread = {2.0, 3.0, 2.0, 2.0,
+                                            0.5, 2.0, 2.0, 2.0};
+    check_parity("m5 checked Table partial-loop reject", before, after,
+                 {bad_unread}, 1e-12, false);
+    check_parity("m5 checked Table partial-loop reject jit", before, after,
+                 {bad_unread}, 1e-12, true);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -9778,6 +12820,9 @@ int main() {
       {"remat_tape", test_remat_tape},
       {"lpmf_norm_cache", test_lpmf_norm_cache},
       {"loop_data_hoist_and_spec", test_loop_data_hoist_and_spec},
+      {"zero_table_data_check_elim", test_zero_table_data_check_elim},
+      {"o1_data_scalar_reduction", test_o1_data_scalar_reduction},
+      {"fold_loop_target_terms", test_fold_loop_target_terms},
       {"post_ad_const_fold", test_post_ad_const_fold},
       {"vectorize_affine_gather_run", test_vectorize_affine_gather_run},
       {"vectorize_sliding_sum", test_vectorize_sliding_sum},
@@ -9787,6 +12832,10 @@ int main() {
       {"hoist_unary_past_gather", test_hoist_unary_past_gather},
       {"lower_pow_int", test_lower_pow_int},
       {"vectorize_strip_mine", test_vectorize_strip_mine},
+      {"prove_no_throw_log1p_log1m", test_prove_no_throw_log1p_log1m},
+      {"m4_vec_stdlib_semantics", test_m4_vec_stdlib_semantics},
+      {"m4_partition_data_select_loops", test_m4_partition_data_select_loops},
+      {"m5_fuse_elementwise_into_loops", test_m5_fuse_elementwise_into_loops},
   };
   for (const auto& c : cases) {
     const int before = failures;

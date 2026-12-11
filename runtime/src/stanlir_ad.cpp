@@ -1531,6 +1531,7 @@ class ReverseAd {
   // Independent For loops fused into a single Fwd+Bwd loop
   // (FunctionRole::FwdBwd).
   std::vector<uint8_t> fused_for_, fused_body_, tape_repeated_, fused_outer_;
+  std::vector<std::pair<OpId, OpId>> for_pairs_;
   // Rematerialization: values the Bwd recomputes instead of saving, and Ifs
   // whose condition it recomputes instead of pushing a bit.
   std::vector<uint8_t> remat_, if_remat_;
@@ -3061,7 +3062,8 @@ void ReverseAd::emit_fused_for(OpId oi, RegionId dst) {
   b_.set_region(dst);
   const uint8_t law =
       (orig_law & kForBlock) && block_safe_fused_body(m_, rr) ? kForBlock : 0;
-  b_.emit(OpKind::For, 0, {lo, hi}, {}, 0, law, 0, 1, rr);
+  const OpId fused_oi = b_.emit(OpKind::For, 0, {lo, hi}, {}, 0, law, 0, 1, rr);
+  for_pairs_.push_back({oi, fused_oi});
   for (uint32_t c : folds.flush) {
     const ValueId cell_v{members_[c].front()}, comp = comp_value_[c];
     b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
@@ -3122,14 +3124,16 @@ void ReverseAd::clone_into(RegionId src, RegionId dst, bool emit_yield) {
       op.flags |= kEffect;
       changed = true;
     }
+    OpId cloned_oi;
     if (opt_.joint && (changed || op.n_in > 0)) {
-      m_.region(dst).ops.push_back(clone_op_for_joint(op));
+      cloned_oi = clone_op_for_joint(op);
     } else if (changed) {
-      const OpId added = m_.add_op(op);
-      m_.region(dst).ops.push_back(added);
+      cloned_oi = m_.add_op(op);
     } else {
-      m_.region(dst).ops.push_back(oi);
+      cloned_oi = oi;
     }
+    m_.region(dst).ops.push_back(cloned_oi);
+    if (op.kind == OpKind::For) for_pairs_.push_back({oi, cloned_oi});
   }
   if (!yielded) push_saves();
 }
@@ -4398,6 +4402,20 @@ AdResult ReverseAd::run() {
     run_post_ad_passes(m_, res.fwdbwd_fn, FpMode::Default);
     pass_optimize_adj_zeroing(m_, res.fwdbwd_fn, src.params, src.results);
     layout_values(m_);
+    for (const auto& [src_oi, ad_oi] : for_pairs_) {
+      const Op sop = m_.op(src_oi);
+      const Op aop = m_.op(ad_oi);
+      if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
+          (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
+          sop.n_out == 0 && (aop.law & kForBlock) &&
+          !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
+          block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
+          block_simd_eligible(m_, m_.functions[res.fwdbwd_fn],
+                              aop.first_region)) {
+        m_.or_op_law(src_oi, kForChunkReduce);
+        m_.or_op_law(ad_oi, kForChunkReduce);
+      }
+    }
     return res;
   }
 
@@ -4441,6 +4459,19 @@ AdResult ReverseAd::run() {
     fwd_fn.comp_cell = bwd.comp_cell;
   }
   layout_values(m_);
+  for (const auto& [src_oi, ad_oi] : for_pairs_) {
+    const Op sop = m_.op(src_oi);
+    const Op aop = m_.op(ad_oi);
+    if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
+        (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
+        sop.n_out == 0 && (aop.law & kForBlock) &&
+        !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
+        block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
+        block_simd_eligible(m_, m_.functions[res.fwd_fn], aop.first_region)) {
+      m_.or_op_law(src_oi, kForChunkReduce);
+      m_.or_op_law(ad_oi, kForChunkReduce);
+    }
+  }
   return res;
 }
 

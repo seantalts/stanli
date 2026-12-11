@@ -101,6 +101,7 @@ void print_region(std::ostringstream& o, const stanli::ir::Module& m,
 // "message K error=E integer=0,1,... chunks=<JSON strings>" for a template,
 // "message K text=<JSON string>" for plain text.
 bool g_messages = false;
+bool g_adj_cells = false;
 
 std::string json_string(const std::string& s) {
   std::string o = "\"";
@@ -141,6 +142,19 @@ std::string program_text(const char* name, const stanli::ModelProgram& mp) {
     o << " results";
     for (ValueId v : fn.results) o << " %" << v.v;
     o << "\n";
+    if (g_adj_cells && fn.n_adj_cells > 0) {
+      o << "adj_cells n=" << fn.n_adj_cells;
+      for (size_t v = 0; v < fn.val_to_adj_cell.size(); ++v)
+        if (fn.val_to_adj_cell[v] != kNone)
+          o << " " << v << ":" << fn.val_to_adj_cell[v];
+      o << "\n";
+      if (!fn.comp_cell.empty()) {
+        o << "comp_cells";
+        for (size_t c = 0; c < fn.comp_cell.size(); ++c)
+          if (fn.comp_cell[c] != kNone) o << " " << c << ":" << fn.comp_cell[c];
+        o << "\n";
+      }
+    }
     if (fn.body.valid()) print_region(o, m, fn.body, 1);
   }
   for (size_t k = 0; k < m.sites.size(); ++k) {
@@ -321,10 +335,12 @@ int main(int argc, char** argv) {
         g_messages = true;
       } else if (flag == "--cse-regroup") {
         options.cse_regroup = true;
+      } else if (flag == "--adj-cells") {
+        g_adj_cells = true;
       } else {
         std::fprintf(stderr,
-                     "execution_manifest --program accepts only --messages "
-                     "and --cse-regroup\n");
+                     "execution_manifest --program accepts only --messages, "
+                     "--cse-regroup, and --adj-cells\n");
         return 2;
       }
     }

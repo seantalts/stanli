@@ -128,6 +128,8 @@ UNARY_OPS: Tuple[Tuple[int, str, str], ...] = (
     (29, "Log1m", "LOG1M"),
     (30, "IAbs", "IABS"),
     (31, "Table", "TABLE"),
+    (32, "Digamma", "DIGAMMA"),
+    (33, "Log1pExp", "LOG1P_EXP"),
 )
 
 BINARY_OPS: Tuple[Tuple[int, str, str], ...] = (
@@ -260,6 +262,12 @@ JIT_FNS: Tuple[Tuple[int, str], ...] = (
     (49, "BLOCK_EXP"),
     (50, "BLOCK_LOG1P"),
     (51, "BLOCK_POW"),
+    (52, "BLOCK_LOG1M"),
+    (53, "BLOCK_LGAMMA"),
+    (54, "BLOCK_DIGAMMA"),
+    (55, "BLOCK_ERFC"),
+    (56, "BLOCK_LOG1P_EXP"),
+    (57, "BLOCK_INV_LOGIT"),
 )
 
 # stanli_jit_special_id (stanli_jit.h).
@@ -276,6 +284,7 @@ FOR_LAW: Tuple[Tuple[str, str, int], ...] = (
     ("kForReverse", "FOR_REVERSE", 1 << 0),
     ("kLoopPushTrip", "LOOP_PUSH_TRIP", 1 << 1),
     ("kForBlock", "FOR_BLOCK", 1 << 2),
+    ("kForChunkReduce", "FOR_CHUNK_REDUCE", 1 << 3),
 )
 
 LAW_CONSTS: Tuple[Tuple[str, str, int], ...] = (
