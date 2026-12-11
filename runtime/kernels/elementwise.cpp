@@ -527,19 +527,30 @@ void slice_strided_bwd(KernelCtx& ctx) {
 }
 
 // OP_GATHER:
-//   variant 0/1: out[k] = in[idata[k]] (0-based indices).
-//   variant 2:   trip-structured scalar spread: idata = {flat_idx, T, L,
-//                flags}, out.len == T * L, 0 <= flat_idx < in[0].len, where
-//                flags bit 0 = grouped (loop-local Extract) and bit 1 =
-//                pairwise (add_sum per trip for OP_ADD/OP_SUB/OP_MUL kernels).
+//   variant 0/1/6: 1-input static gather: out[k] = in[0][idata[k]] (0-based;
+//                  variant 1 has no adjacent duplicate indices; variant 6
+//                  forces compensated scatter_add for high multiplicity).
+//   variant 2:     trip-structured scalar spread: idata = {flat_idx, T, L,
+//                  flags}, out.len == T * L, 0 <= flat_idx < in[0].len, where
+//                  flags bit 0 = grouped (loop-local Extract) and bit 1 =
+//                  pairwise (add_sum per trip for OP_ADD/OP_SUB/OP_MUL).
+//   variant 3/4/5: 2-input tiled gather where in[1] is the scalar tile offset
+//                  `off` into idata (variant 4 has no adjacent duplicates;
+//                  variant 5 forces compensated scatter_add).
+BackwardPrimalReads gather_primal_reads(uint8_t variant) {
+  if (variant >= 3 && variant <= 5) return {0x2, 0};
+  return {0, 0};
+}
 void gather_fwd(KernelCtx& ctx) {
   if (ctx.variant == 2) {
     const double v = ctx.in[0].data[ctx.idata[0]];
     std::fill_n(ctx.out.data, ctx.out.len, v);
     return;
   }
+  const bool tiled = ctx.variant >= 3 && ctx.variant <= 5;
+  const int* idata = ctx.idata + (tiled ? (int64_t)ctx.in[1].data[0] : 0);
   for (int64_t k = 0; k < ctx.out.len; ++k)
-    ctx.out.data[k] = ctx.in[0].data[ctx.idata[k]];
+    ctx.out.data[k] = ctx.in[0].data[idata[k]];
 }
 // A source element that receives many adjoints, as theta does in
 // log(theta[doc[n], k]) once the loop over n becomes one vector gather, needs
@@ -548,8 +559,8 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   double* in_adj = ctx.in_adj[0].data;
   const double* out_adj = ctx.out_adj_vec.data;
-  const int* idata = ctx.idata;
   if (ctx.variant == 2) {
+    const int* idata = ctx.idata;
     const int idx = idata[0];
     const int64_t T = idata[1], L = idata[2];
     const int flags = idata[3];
@@ -582,14 +593,24 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
     in_adj[idx] = acc;
     return;
   }
+  const bool tiled = ctx.variant >= 3 && ctx.variant <= 5;
+  const int* idata = ctx.idata + (tiled ? (int64_t)ctx.in[1].data[0] : 0);
   const int64_t n = ctx.out.len;
-  if (n > kPlainSumMax * ctx.in[0].len) {
+  if (ctx.variant == 6 || ctx.variant == 5 ||
+      (ctx.variant <= 1 && n > kPlainSumMax * ctx.in[0].len)) {
+    if (ctx.scratch != nullptr) {
+      scatter_add_comp(
+          in_adj, ctx.scratch, ctx.in[0].len, n,
+          [idata](int64_t k) { return idata[k]; },
+          [out_adj](int64_t k) { return out_adj[k]; });
+      return;
+    }
     scatter_add(
         in_adj, ctx.in[0].len, n, [idata](int64_t k) { return idata[k]; },
         [out_adj](int64_t k) { return out_adj[k]; });
     return;
   }
-  if (ctx.variant == 1) {
+  if (ctx.variant == 1 || ctx.variant == 4) {
     for (int64_t k = 0; k < n; ++k) in_adj[idata[k]] += out_adj[k];
     return;
   }
@@ -766,7 +787,8 @@ void register_elementwise_kernels() {
                          set_slice_strided_inplace_bwd, nullptr});
   register_kernel(OP_SLICE_STRIDED,
                   Kernel{slice_strided_fwd, slice_strided_bwd, nullptr});
-  register_kernel(OP_GATHER, Kernel{gather_fwd, gather_bwd, nullptr});
+  register_kernel(OP_GATHER, Kernel{gather_fwd, gather_bwd, nullptr, nullptr,
+                                    gather_primal_reads});
   register_kernel(OP_CONCAT2, Kernel{concat2_fwd, concat2_bwd, nullptr});
   register_kernel(OP_REP_MAT, Kernel{rep_mat_fwd, rep_mat_bwd, nullptr});
 }

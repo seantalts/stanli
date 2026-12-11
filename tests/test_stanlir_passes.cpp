@@ -8795,6 +8795,906 @@ void test_lower_pow_int() {
   }
 }
 
+void test_vectorize_strip_mine() {
+  constexpr int64_t kTile = 4096;
+
+  auto build_gather_log_loop = [](int64_t N, int64_t M) {
+    return build([&](Builder& b) {
+      const ValueId theta = b.param(Type::vec((int32_t)M));
+      std::vector<int32_t> idx_v((size_t)N);
+      for (int64_t i = 0; i < N; ++i)
+        idx_v[(size_t)i] = (int32_t)((i * 7 + 3) % M);
+      const ValueId idx_arr = b.constant_ivec(idx_v);
+      b.for_loop(i32(b, 0), i32(b, (int32_t)(N - 1)), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId j = b.extract(idx_arr, {iv});
+                   const ValueId x = b.extract(theta, {j});
+                   const ValueId lx = b.unary(UnaryOp::Log, x);
+                   b.target_add(lx);
+                   return std::vector<ValueId>{};
+                 });
+    });
+  };
+
+  auto check_interp_jit_bits = [](const std::string& label, const Prog& prog,
+                                  const std::vector<double>& x) {
+    bool ran_jit = false;
+    auto c_int = compile(prog, false, nullptr);
+    auto c_jit = compile(prog, true, &ran_jit);
+    const Outcome oi = evaluate(*c_int, x);
+    expect_true(label + " interp no throw", !oi.threw);
+    if (ran_jit) {
+      const Outcome oj = evaluate(*c_jit, x);
+      expect_true(label + " jit no throw", !oj.threw);
+      expect_true(label + " lp bitwise",
+                  std::memcmp(&oi.lp, &oj.lp, sizeof(double)) == 0);
+      expect_true(label + " grad size", oi.grad.size() == oj.grad.size());
+      for (size_t k = 0; k < oi.grad.size(); ++k)
+        expect_true(label + " grad[" + std::to_string(k) + "] bitwise",
+                    std::memcmp(&oi.grad[k], &oj.grad[k], sizeof(double)) == 0);
+    }
+  };
+
+  // 1. Exact tile multiple (N = 2 * kTile), non-multiple (N = 2 * kTile + 7),
+  //    and r == 1 edge case (N = 3 * kTile + 1, which adjusts to q = 2 tiles +
+  //    tail of kTile + 1), in Default and Fast modes.
+  for (int64_t N : {2 * kTile, 2 * kTile + 7, 3 * kTile + 1}) {
+    const int64_t M = 8;
+    const Prog base = build_gather_log_loop(N, M);
+    const std::vector<double> x = {0.2, 0.5, 1.3, 2.7, 0.8, 1.9, 0.35, 3.1};
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog opt = base;
+      PassOptions po = mode_options(mode);
+      po.vectorize_for_interp = true;
+      run_stanlir_passes(opt.m, opt.fn, po);
+      pass_hoist_unary_past_gather(opt.m, opt.fn, mode);
+      pass_gather_kernels(opt.m, opt.fn);
+      assert_module_valid(opt.m, IrStage::High, "strip_mine");
+
+      // Must contain a tiled For loop, a tiled OP_GATHER (variant 3/4), and
+      // every op inside the tiled loop must produce at most kTile elements.
+      int for_count = 0;
+      int tiled_gather_count = 0;
+      int64_t max_loop_out = 0;
+      for (OpId oi : opt.m.region(opt.m.functions[opt.fn].body).ops) {
+        const ir::Op op = opt.m.op(oi);
+        if (op.kind == OpKind::For) {
+          ++for_count;
+          for (OpId boi : opt.m.region(op, 0).ops) {
+            const ir::Op bop = opt.m.op(boi);
+            for (int k = 0; k < bop.n_out; ++k)
+              max_loop_out =
+                  std::max(max_loop_out, opt.m.type(opt.m.out(bop, k)).size());
+            if (bop.kind == OpKind::CallKernel) {
+              const KernelSite& s = opt.m.sites[bop.aux];
+              if (s.opcode == OP_GATHER && s.variant >= 3 && s.variant <= 5)
+                ++tiled_gather_count;
+            }
+          }
+        }
+      }
+      const std::string tag = "strip_mine N=" + std::to_string(N) +
+                              (mode == FpMode::Default ? " def" : " fast");
+      expect_count(tag + " has tiled For", for_count, 1);
+      expect_true(tag + " has tiled OP_GATHER", tiled_gather_count >= 1);
+      expect_true(tag + " loop temp <= kTile", max_loop_out <= kTile);
+
+      check_parity(tag, base, opt, {x}, 1e-12, true);
+      check_interp_jit_bits(tag, opt, x);
+    }
+  }
+
+  // 2. Error order on throwing density op: competing failures across tile 0,
+  //    middle tile, and tail must report the first failing element's error.
+  auto build_throwing_loop =
+      [](int64_t N, const std::vector<std::pair<int64_t, double>>& bads) {
+        return build([&](Builder& b) {
+          const ValueId mu = b.param(Type::scalar());
+          std::vector<double> y_v((size_t)N, 1.0);
+          std::vector<double> s_v((size_t)N, 2.0);
+          for (const auto& [idx, val] : bads)
+            if (idx >= 0 && idx < N) s_v[(size_t)idx] = val;
+          const ValueId y_arr = b.constant_vec(y_v);
+          const ValueId s_arr = b.constant_vec(s_v);
+          KernelSite ks;
+          const bool bound = bind_kernel_site(
+              OP_NORMAL_LPDF, DensityMode::all_active(3, false).byte(),
+              {1, 1, 1}, 1, {}, nullptr, &ks);
+          expect_true("strip_mine normal_lpdf bound", bound);
+          ks.may_throw = true;
+          ks.adjoint_mask = 0x7;
+          const uint32_t si = (uint32_t)b.module().sites.size();
+          b.module().sites.push_back(std::move(ks));
+          b.for_loop(i32(b, 0), i32(b, (int32_t)(N - 1)), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId y = b.extract(y_arr, {iv});
+                       const ValueId s = b.extract(s_arr, {iv});
+                       const ValueId lp =
+                           b.call_kernel(si, {y, mu, s}, {Type::scalar()})[0];
+                       b.target_add(lp);
+                       return std::vector<ValueId>{};
+                     });
+        });
+      };
+
+  const int64_t N_throw = 3 * kTile + 7;
+  struct ThrowCase {
+    std::string name;
+    std::vector<std::pair<int64_t, double>> bads;
+    std::string expected_val;
+    std::vector<std::string> forbidden_vals;
+  };
+  const std::vector<ThrowCase> throw_cases = {
+      {"none", {}, "", {}},
+      {"tile0_beats_mid_tail",
+       {{5, -1.25}, {kTile + 11, -2.5}, {3 * kTile + 3, -3.75}},
+       "-1.25",
+       {"-2.5", "-3.75"}},
+      {"mid_beats_tail",
+       {{kTile + 11, -2.5}, {3 * kTile + 3, -3.75}},
+       "-2.5",
+       {"-3.75"}},
+      {"tail_only", {{3 * kTile + 3, -3.75}}, "-3.75", {}},
+  };
+  for (const auto& tc : throw_cases) {
+    const Prog base = build_throwing_loop(N_throw, tc.bads);
+    Prog opt = base;
+    PassOptions po = mode_options(FpMode::Default);
+    po.vectorize_for_interp = true;
+    run_stanlir_passes(opt.m, opt.fn, po);
+    assert_module_valid(opt.m, IrStage::High, "strip_mine_throw");
+    const std::string tag = "strip_mine throw " + tc.name;
+    if (tc.bads.empty()) {
+      check_parity(tag, base, opt, {{0.5}}, 1e-12, true);
+      check_interp_jit_bits(tag, opt, {0.5});
+    } else {
+      auto c_base = compile(base, false, nullptr);
+      const Outcome base_out = evaluate(*c_base, {0.5});
+      expect_true(tag + " base throws", base_out.threw);
+      expect_true(tag + " base reports first bad",
+                  base_out.error.find(tc.expected_val) != std::string::npos);
+      for (bool native : {false, true}) {
+        bool ran = false;
+        auto c = compile(opt, native, &ran);
+        if (native && !ran) continue;
+        const Outcome out = evaluate(*c, {0.5});
+        const std::string kind = native ? " jit" : " interp";
+        expect_true(tag + kind + " throws", out.threw);
+        expect_true(tag + kind + " reports first bad (" + tc.expected_val + ")",
+                    out.error.find(tc.expected_val) != std::string::npos);
+        for (const std::string& bad : tc.forbidden_vals)
+          expect_true(tag + kind + " does not report later bad (" + bad + ")",
+                      out.error.find(bad) == std::string::npos);
+      }
+    }
+  }
+
+  // 3. Tiled OP_GATHER scatter compensation: M=128, N=8192 extreme cancellation
+  //    (1e308 + 1e308 - 1e308 -> 1e308, not +inf) and uneven cross-tile
+  //    multiplicity (1e16 + 8189 - 1e16 -> 8189, not 4094 or 0).
+  auto build_weighted_gather_loop = [](int64_t N, int64_t M,
+                                       const std::vector<int32_t>& idx_v,
+                                       const std::vector<double>& w_v) {
+    return build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec((int32_t)M));
+      const ValueId idx_arr = b.constant_ivec(idx_v);
+      const ValueId w_arr = b.constant_vec(w_v);
+      b.for_loop(i32(b, 0), i32(b, (int32_t)(N - 1)), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId j = b.extract(idx_arr, {iv});
+                   const ValueId xj = b.extract(x, {j});
+                   const ValueId wi = b.extract(w_arr, {iv});
+                   const ValueId prod = b.binary(BinaryOp::Mul, wi, xj);
+                   b.target_add(prod);
+                   return std::vector<ValueId>{};
+                 });
+    });
+  };
+  {
+    const int64_t M = 128;
+    const int64_t N = 2 * kTile;  // 8192
+    std::vector<int32_t> idx_v((size_t)N, 0);
+    idx_v[(size_t)(N / 2)] = 1;
+    const std::vector<double> x0((size_t)M, 0.0);
+
+    // 3a. Extreme cancellation: w[0]=w[2]=1e308, w[5]=-1e308 -> grad[0]=1e308.
+    std::vector<double> w_ext((size_t)N, 0.0);
+    w_ext[0] = 1e308;
+    w_ext[2] = 1e308;
+    w_ext[5] = -1e308;
+    Prog opt_ext = build_weighted_gather_loop(N, M, idx_v, w_ext);
+    PassOptions po = mode_options(FpMode::Default);
+    po.vectorize_for_interp = true;
+    run_stanlir_passes(opt_ext.m, opt_ext.fn, po);
+    pass_hoist_unary_past_gather(opt_ext.m, opt_ext.fn, FpMode::Default);
+    pass_gather_kernels(opt_ext.m, opt_ext.fn);
+    assert_module_valid(opt_ext.m, IrStage::High, "strip_mine_gather_cancel");
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(opt_ext, native, &ran);
+      if (native && !ran) continue;
+      const Outcome out = evaluate(*c, x0);
+      const std::string tag =
+          std::string("strip_mine gather cancel ") + (native ? "jit" : "int");
+      expect_true(tag + " no throw", !out.threw);
+      expect_true(tag + " grad[0] finite 1e308",
+                  std::isfinite(out.grad[0]) && out.grad[0] == 1e308);
+      expect_true(tag + " grad[1] == 0", out.grad[1] == 0.0);
+    }
+    check_interp_jit_bits("strip_mine gather cancel", opt_ext, x0);
+
+    // 3b. Uneven multiplicity cancellation: 1e16 at start of tile 0 and -1e16
+    //     at end of tile 0 with 8189 unmodified ones across both tiles. Plain
+    //     accumulation loses all ~4090 ones in tile 0; compensated scatter_add
+    //     preserves the exact sum (8189.0).
+    std::vector<double> w_uneven((size_t)N, 1.0);
+    w_uneven[0] = 1e16;
+    w_uneven[(size_t)(kTile - 4)] = -1e16;
+    w_uneven[(size_t)(N / 2)] = 0.0;
+    const double exact_un = 8189.0;
+    Prog opt_un = build_weighted_gather_loop(N, M, idx_v, w_uneven);
+    run_stanlir_passes(opt_un.m, opt_un.fn, po);
+    pass_hoist_unary_past_gather(opt_un.m, opt_un.fn, FpMode::Default);
+    pass_gather_kernels(opt_un.m, opt_un.fn);
+    assert_module_valid(opt_un.m, IrStage::High, "strip_mine_gather_uneven");
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(opt_un, native, &ran);
+      if (native && !ran) continue;
+      const Outcome out = evaluate(*c, x0);
+      const std::string tag =
+          std::string("strip_mine gather uneven ") + (native ? "jit" : "int");
+      expect_true(tag + " no throw", !out.threw);
+      expect_true(tag + " grad[0] == exact",
+                  std::abs(out.grad[0] - exact_un) <= 1e-9);
+    }
+    check_interp_jit_bits("strip_mine gather uneven", opt_un, x0);
+
+    // 3c. Exact unmodified-weight cancellation regressions (within-tile run,
+    //     cross-tile, huge 1e20 cross-tile, N=8193 tile/tail split, and
+    //     N=10000 multi-tile + static tail boundary).
+    struct CancelCase {
+      const char* name;
+      int64_t n;
+      int64_t pos_i;
+      double pos_w;
+      int64_t neg_i;
+      double neg_w;
+      double exact;
+    };
+    const std::vector<CancelCase> cancel_cases = {
+        {"same_tile_8192", 8192, 0, 1e16, 5, -1e16, 8189.0},
+        {"cross_tile_8192", 8192, 0, 1e16, 4097, -1e16, 8189.0},
+        {"cross_tile_1e20_8192", 8192, 0, 1e20, 4097, -1e20, 8189.0},
+        {"tile_tail_8193", 8193, 0, 1e16, 4097, -1e16, 8190.0},
+        {"tile_tail_8199", 8199, 0, 1e16, 8195, -1e16, 8196.0},
+        {"tile_tail_10000", 10000, 0, 1e16, 9000, -1e16, 9997.0},
+        {"tile_short_tail_8208", 8208, 0, 1e16, 8200, -1e16, 8205.0},
+    };
+    for (const CancelCase& cc : cancel_cases) {
+      std::vector<int32_t> idx_c((size_t)cc.n, 0);
+      idx_c[4096] = 1;
+      std::vector<double> w_c((size_t)cc.n, 1.0);
+      w_c[4096] = 0.0;
+      w_c[(size_t)cc.pos_i] = cc.pos_w;
+      w_c[(size_t)cc.neg_i] = cc.neg_w;
+      Prog opt_c = build_weighted_gather_loop(cc.n, M, idx_c, w_c);
+      run_stanlir_passes(opt_c.m, opt_c.fn, po);
+      pass_hoist_unary_past_gather(opt_c.m, opt_c.fn, FpMode::Default);
+      pass_gather_kernels(opt_c.m, opt_c.fn);
+      assert_module_valid(opt_c.m, IrStage::High,
+                          (std::string("strip_mine_") + cc.name).c_str());
+      for (bool native : {false, true}) {
+        bool ran = false;
+        auto c = compile(opt_c, native, &ran);
+        if (native && !ran) continue;
+        const Outcome out = evaluate(*c, x0);
+        const std::string tag = std::string("strip_mine ") + cc.name + " " +
+                                (native ? "jit" : "int");
+        expect_true(tag + " no throw", !out.threw);
+        expect_true(tag + " grad[0] == exact",
+                    std::abs(out.grad[0] - cc.exact) <= 1e-9);
+      }
+      check_interp_jit_bits(std::string("strip_mine ") + cc.name, opt_c, x0);
+    }
+  }
+
+  // 4. Mixed-length tile_remap_cache: slices of length 4 and 8 from the same
+  //    12-element all_idx at start = 4 * iv must not alias in tile_remap_cache.
+  {
+    const Prog base = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(4));
+      const ValueId all_idx =
+          b.constant_ivec({0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1});
+      b.for_loop(i32(b, 0), i32(b, 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId start =
+                       b.binary(BinaryOp::IMul, iv, i32(b, 4));
+                   const ValueId idx4 = b.gather_run(all_idx, start, 4);
+                   const ValueId g4 = b.gather(x, idx4);
+                   const ValueId l4 = b.unary(UnaryOp::Log, g4);
+                   b.target_add(l4);
+                   const ValueId idx8 = b.gather_run(all_idx, start, 8);
+                   const ValueId g8 = b.gather(x, idx8);
+                   const ValueId l8 = b.unary(UnaryOp::Log, g8);
+                   b.target_add(l8);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog opt = base;
+    const int hoisted =
+        pass_hoist_unary_past_gather(opt.m, opt.fn, FpMode::Default);
+    expect_true("mixed_len_remap hoisted both", hoisted == 2);
+    assert_module_valid(opt.m, IrStage::High, "mixed_len_remap");
+    const std::vector<double> xv = {1.5, 2.5, 0.0, 0.0};
+    check_parity("mixed_len_remap", base, opt, {xv}, 1e-12, true);
+    check_interp_jit_bits("mixed_len_remap", opt, xv);
+  }
+
+  // 5. Unused-index coverage in pass_hoist_unary_past_gather:
+  //    x = [1, 1, 0], all_idx = [2, 0, 1, 0, 1], starts = 1 + 2*iv (iv=0..1),
+  //    tile length 2. x[2] == 0 is never visited, so log(x[2]) must not be
+  //    evaluated (grad must be finite [2, 2, 0], not NaN).
+  {
+    const Prog base = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(3));
+      const ValueId all_idx = b.constant_ivec({2, 0, 1, 0, 1});
+      b.for_loop(
+          i32(b, 0), i32(b, 1), {},
+          [&](ValueId iv, const std::vector<ValueId>&) {
+            const ValueId two_iv = b.binary(BinaryOp::IMul, iv, i32(b, 2));
+            const ValueId start = b.binary(BinaryOp::IAdd, i32(b, 1), two_iv);
+            const ValueId tile_idx = b.gather_run(all_idx, start, 2);
+            const ValueId g = b.gather(x, tile_idx);
+            const ValueId lg = b.unary(UnaryOp::Log, g);
+            b.target_add(lg);
+            return std::vector<ValueId>{};
+          });
+    });
+    Prog opt = base;
+    const int hoisted =
+        pass_hoist_unary_past_gather(opt.m, opt.fn, FpMode::Default);
+    expect_true("unused_idx_coverage hoisted", hoisted == 1);
+    pass_gather_kernels(opt.m, opt.fn);
+    assert_module_valid(opt.m, IrStage::High, "unused_idx_coverage");
+    const std::vector<double> xv = {1.0, 1.0, 0.0};
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(opt, native, &ran);
+      if (native && !ran) continue;
+      const Outcome out = evaluate(*c, xv);
+      const std::string tag =
+          std::string("unused_idx_coverage ") + (native ? "jit" : "int");
+      expect_true(tag + " no throw", !out.threw);
+      expect_true(tag + " lp == 0", out.lp == 0.0);
+      expect_true(tag + " grad[0] == 2", std::abs(out.grad[0] - 2.0) <= 1e-12);
+      expect_true(tag + " grad[1] == 2", std::abs(out.grad[1] - 2.0) <= 1e-12);
+      expect_true(tag + " grad[2] == 0 finite",
+                  std::isfinite(out.grad[2]) && out.grad[2] == 0.0);
+    }
+    check_interp_jit_bits("unused_idx_coverage", opt, xv);
+  }
+
+  // 6. 128-tile scalar OP_MUL broadcast cancellation: 128 trips < kFoldMinTerms
+  //    (256), but each trip reduces 64 elements into the scalar parameter
+  //    (128 * 64 = 8192 >= 256), so outer fold compensation must trigger and
+  //    preserve exact grad == 126.0 (not 0.0).
+  {
+    constexpr int64_t kTiles = 128;
+    constexpr int64_t kTileW = 64;
+    std::vector<double> w_v((size_t)(kTiles * kTileW), 0.0);
+    w_v[0] = 1e16;
+    for (int64_t t = 1; t < kTiles - 1; ++t) w_v[(size_t)(t * kTileW)] = 1.0;
+    w_v[(size_t)((kTiles - 1) * kTileW)] = -1e16;
+
+    const Prog prog = build([&](Builder& b) {
+      const ValueId s = b.param(Type::scalar());
+      const ValueId w_arr = b.constant_vec(w_v);
+      KernelSite ks;
+      const bool bound =
+          bind_kernel_site(OP_MUL, 0, {kTileW, 1}, kTileW, {}, nullptr, &ks);
+      expect_true("tile_mul_cancel OP_MUL bound", bound);
+      ks.adjoint_mask = 0x3;
+      const uint32_t si = (uint32_t)b.module().sites.size();
+      b.module().sites.push_back(std::move(ks));
+      b.for_loop(i32(b, 0), i32(b, (int32_t)(kTiles - 1)), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId start =
+                       b.binary(BinaryOp::IMul, iv, i32(b, (int32_t)kTileW));
+                   const ValueId wt =
+                       b.gather_run(w_arr, start, (int32_t)kTileW);
+                   const ValueId prod = b.call_kernel(
+                       si, {wt, s}, {Type::vec((int32_t)kTileW)})[0];
+                   b.target_add(prod);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    assert_module_valid(prog.m, IrStage::High, "tile_mul_cancel");
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(prog, native, &ran);
+      if (native && !ran) continue;
+      const Outcome out = evaluate(*c, {0.0});
+      const std::string tag =
+          std::string("tile_mul_cancel ") + (native ? "jit" : "int");
+      expect_true(tag + " no throw", !out.threw);
+      expect_true(tag + " grad[0] == 126",
+                  std::abs(out.grad[0] - 126.0) <= 1e-9);
+    }
+    check_interp_jit_bits("tile_mul_cancel", prog, {0.0});
+  }
+
+  // 8. Run-structured scatter_add_comp with n_slots > kScatterLaneSlotsMax (600
+  //    slots, contiguous runs including cancellation across tiles), Fast-mode
+  //    compensation retention, and strengthened loop-local kAdjOverwrite /
+  //    dead AdjZero elision checks.
+  {
+    constexpr int64_t N = 8192;
+    constexpr int64_t S = 600;
+    std::vector<int32_t> idx_v((size_t)N);
+    std::vector<double> w_v((size_t)N, 1.0);
+    for (int64_t i = 0; i < 4100; ++i) idx_v[(size_t)i] = 0;
+    for (int64_t i = 4100; i < 7600; ++i) idx_v[(size_t)i] = 1;
+    for (int64_t i = 7600; i < N; ++i)
+      idx_v[(size_t)i] = (int32_t)(2 + ((i - 7600) % (S - 2)));
+    w_v[1] = 1e16;
+    w_v[4098] = -1e16;  // cancels across the 4096 tile boundary for slot 0!
+
+    const Prog prog = build_weighted_gather_loop(N, S, idx_v, w_v);
+
+    // Check Default and Fast BOTH retain compensated variant 5 for high-mult
+    // tiled gathers, and check that the tile body's OP_MUL bwd (writing the
+    // gathered tile cell) is marked kAdjOverwrite with its leading/trailing
+    // AdjZero elided.
+    for (FpMode fm : {FpMode::Default, FpMode::Fast}) {
+      Prog p = prog;
+      PassOptions po = mode_options(fm);
+      po.vectorize_for_interp = true;
+      run_stanlir_passes(p.m, p.fn, po);
+      pass_gather_kernels(p.m, p.fn);
+      bool saw_v5 = false;
+      for (const KernelSite& s : p.m.sites)
+        if (s.opcode == OP_GATHER && s.variant == 5) saw_v5 = true;
+      expect_true(std::string("many_slot_run ") +
+                      (fm == FpMode::Fast ? "fast" : "default") +
+                      " uses variant 5",
+                  saw_v5);
+
+      AdOptions ao;
+      ao.joint = true;
+      const AdResult ad = build_reverse_ad(p.m, p.fn, ao);
+      assert_module_valid(p.m, IrStage::Core, "many_slot_run_ad");
+      const Function& fb = p.m.functions[ad.fwdbwd_fn];
+      const std::vector<int64_t> cell_len = compute_adj_cell_lengths(p.m, fb);
+      uint32_t gather_cell = kNone;
+      bool gather_cell_overwritten = false;
+      bool saw_gather_cell_zero = false;
+      for (OpId oi : p.m.regions[fb.body.v].ops) {
+        const ir::Op op = p.m.op(oi);
+        if (op.kind != OpKind::For || (op.law & kForBlock) != 0) continue;
+        const auto& bops = p.m.regions[op.region_id(0).v].ops;
+        for (OpId boi : bops) {
+          const ir::Op bop = p.m.op(boi);
+          if (bop.kind == OpKind::CallKernel &&
+              (KernelCall)bop.sub == KernelCall::Forward &&
+              p.m.sites[bop.aux].opcode == OP_GATHER && bop.n_out >= 1) {
+            const ValueId gv = p.m.out(bop, 0);
+            if (gv.v < fb.val_to_adj_cell.size())
+              gather_cell = fb.val_to_adj_cell[gv.v];
+          }
+        }
+        if (gather_cell != kNone) {
+          for (OpId boi : bops) {
+            const ir::Op bop = p.m.op(boi);
+            if ((bop.flags & kAdjOverwrite) != 0) {
+              const AdjOpEffects eff =
+                  decode_adj_op_effects(p.m, fb, cell_len, bop);
+              for (const auto& w : eff.writes)
+                if (w.cell == gather_cell) gather_cell_overwritten = true;
+            }
+            if (bop.kind == OpKind::AdjZero && bop.n_in >= 1 &&
+                p.m.in(bop, 0).v < fb.val_to_adj_cell.size() &&
+                fb.val_to_adj_cell[p.m.in(bop, 0).v] == gather_cell)
+              saw_gather_cell_zero = true;
+          }
+        }
+      }
+      expect_true("many_slot_run gather cell found", gather_cell != kNone);
+      expect_true("many_slot_run gather cell overwritten",
+                  gather_cell_overwritten);
+      expect_true("many_slot_run gather cell dead AdjZero elided",
+                  !saw_gather_cell_zero);
+    }
+
+    // Exact cancellation across tiles for slot 0 (4100 - 2 = 4098.0) in both
+    // Interp and JIT (require native execution when JIT is available).
+    Prog opt = prog;
+    PassOptions po = mode_options(FpMode::Default);
+    po.vectorize_for_interp = true;
+    run_stanlir_passes(opt.m, opt.fn, po);
+    pass_hoist_unary_past_gather(opt.m, opt.fn, FpMode::Default);
+    pass_gather_kernels(opt.m, opt.fn);
+    assert_module_valid(opt.m, IrStage::High, "many_slot_run");
+    std::vector<double> theta((size_t)S, 0.25);
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(opt, native, &ran);
+      if (native && jit_available()) expect_true("many_slot_run jit ran", ran);
+      if (native && !ran) continue;
+      const Outcome out = evaluate(*c, theta);
+      const std::string tag =
+          std::string("many_slot_run ") + (native ? "jit" : "int");
+      expect_true(tag + " no throw", !out.threw);
+      expect_true(tag + " grad[0] == 4098",
+                  std::abs(out.grad[0] - 4098.0) <= 1e-9);
+      expect_true(tag + " grad[1] == 3500",
+                  std::abs(out.grad[1] - 3500.0) <= 1e-9);
+    }
+    check_interp_jit_bits("many_slot_run", opt, theta);
+  }
+
+  // 9. Codex R4 Must-Fix #1: nested loop with loop-local kAdjOverwrite and
+  //    kRequiresCompensatedAdjoint (no gather) must pass compensation verifier.
+  {
+    constexpr int64_t R = 19, N = 20;
+    std::vector<double> w_v((size_t)N, 1.0);
+    const Prog prog = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec((int32_t)R));
+      const ValueId w = b.constant_vec(w_v);
+      b.for_loop(i32(b, 0), i32(b, (int32_t)(R - 1)), {},
+                 [&](ValueId rep, const std::vector<ValueId>&) {
+                   b.for_loop(i32(b, 0), i32(b, (int32_t)(N - 1)), {},
+                              [&](ValueId n, const std::vector<ValueId>&) {
+                                const ValueId xr = b.extract(x, {rep});
+                                const ValueId y = b.unary(UnaryOp::Exp, xr);
+                                const ValueId wn = b.extract(w, {n});
+                                const ValueId p =
+                                    b.binary(BinaryOp::Mul, wn, y);
+                                b.target_add(p);
+                                return std::vector<ValueId>{};
+                              });
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog opt = prog;
+    PassOptions po = mode_options(FpMode::Default);
+    po.vectorize_for_interp = true;
+    run_stanlir_passes(opt.m, opt.fn, po);
+    pass_hoist_unary_past_gather(opt.m, opt.fn, FpMode::Default);
+    pass_gather_kernels(opt.m, opt.fn);
+    AdOptions ao;
+    ao.joint = true;
+    build_reverse_ad(opt.m, opt.fn, ao);
+    assert_module_valid(opt.m, IrStage::Core, "nested_licm_kadj_overwrite");
+    std::vector<double> x0((size_t)R, 0.0);
+    check_interp_jit_bits("nested_licm_kadj_overwrite", opt, x0);
+  }
+
+  // 10. Codex R4 Must-Fix #2: LICM-hoisted vector exp(x) gathered inside a
+  //     tiled loop with low per-slot multiplicity (run of 16 -> variant 3)
+  //     must preserve kRequiresCompensatedAdjoint and pass verifier.
+  {
+    constexpr int64_t N = 8192, S = 600;
+    std::vector<int32_t> idx_v((size_t)N);
+    for (int64_t i = 0; i < N; ++i) idx_v[(size_t)i] = (int32_t)(i / 16);
+    std::vector<double> w_v((size_t)N, 1.0);
+    const Prog prog = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec((int32_t)S));
+      const ValueId idx = b.constant_ivec(idx_v);
+      const ValueId w = b.constant_vec(w_v);
+      b.for_loop(i32(b, 0), i32(b, (int32_t)(N - 1)), {},
+                 [&](ValueId n, const std::vector<ValueId>&) {
+                   const ValueId y = b.unary(UnaryOp::Exp, x);
+                   const ValueId ix = b.extract(idx, {n});
+                   const ValueId yv = b.extract(y, {ix});
+                   const ValueId wn = b.extract(w, {n});
+                   const ValueId p = b.binary(BinaryOp::Mul, wn, yv);
+                   b.target_add(p);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog opt = prog;
+    PassOptions po = mode_options(FpMode::Default);
+    po.vectorize_for_interp = true;
+    run_stanlir_passes(opt.m, opt.fn, po);
+    pass_hoist_unary_past_gather(opt.m, opt.fn, FpMode::Default);
+    pass_gather_kernels(opt.m, opt.fn);
+    AdOptions ao;
+    ao.joint = true;
+    build_reverse_ad(opt.m, opt.fn, ao);
+    assert_module_valid(opt.m, IrStage::Core, "licm_tiled_gather_v3");
+    std::vector<double> x0((size_t)S, 0.0);
+    check_interp_jit_bits("licm_tiled_gather_v3", opt, x0);
+  }
+
+  // 11. Codex R4 Must-Fix #3 & #4: 4-lane run overflow-to-NaN reproducers
+  //     (compensated variant 5 alternating +/-1e308, uncompensated variant 3
+  //     [A, -A, -A, A, A, -A] at 1e308) AND Fast-mode cancellation accuracy.
+  {
+    constexpr int64_t N = 8192, S = 600;
+    const std::vector<double> x0((size_t)S, 0.0);
+    // 11a. Variant 5 alternating +/-1e308 in a 4096-element run -> grad[0] == 0
+    {
+      std::vector<int32_t> idx_v((size_t)N, 1);
+      for (int64_t i = 0; i < 4096; ++i) idx_v[(size_t)i] = 0;
+      std::vector<double> w_v((size_t)N, 0.0);
+      for (int i = 0; i < 8; ++i)
+        w_v[(size_t)i] = (i % 2 == 0) ? 1e308 : -1e308;
+      Prog opt = build_weighted_gather_loop(N, S, idx_v, w_v);
+      PassOptions po = mode_options(FpMode::Default);
+      po.vectorize_for_interp = true;
+      run_stanlir_passes(opt.m, opt.fn, po);
+      pass_gather_kernels(opt.m, opt.fn);
+      for (bool native : {false, true}) {
+        bool ran = false;
+        auto c = compile(opt, native, &ran);
+        if (native && !ran) continue;
+        const Outcome out = evaluate(*c, x0);
+        expect_true(
+            "run_v5_alt_1e308 finite 0",
+            !out.threw && std::isfinite(out.grad[0]) && out.grad[0] == 0.0);
+      }
+      check_interp_jit_bits("run_v5_alt_1e308", opt, x0);
+    }
+    // 11b. Variant 3 (run of 16) [A, -A, -A, A, A, -A] at A=1e308 -> grad[0]==0
+    {
+      std::vector<int32_t> idx_v((size_t)N);
+      for (int64_t i = 0; i < N; ++i) idx_v[(size_t)i] = (int32_t)(i / 16);
+      std::vector<double> w_v((size_t)N, 0.0);
+      const double pat[6] = {1e308, -1e308, -1e308, 1e308, 1e308, -1e308};
+      for (int i = 0; i < 6; ++i) w_v[(size_t)i] = pat[i];
+      Prog opt = build_weighted_gather_loop(N, S, idx_v, w_v);
+      PassOptions po = mode_options(FpMode::Default);
+      po.vectorize_for_interp = true;
+      run_stanlir_passes(opt.m, opt.fn, po);
+      pass_gather_kernels(opt.m, opt.fn);
+      for (bool native : {false, true}) {
+        bool ran = false;
+        auto c = compile(opt, native, &ran);
+        if (native && !ran) continue;
+        const Outcome out = evaluate(*c, x0);
+        expect_true("run_v3_1e308 finite 0", !out.threw &&
+                                                 std::isfinite(out.grad[0]) &&
+                                                 out.grad[0] == 0.0);
+      }
+      check_interp_jit_bits("run_v3_1e308", opt, x0);
+    }
+    // 11b2. Scalar-tail overflow reproducer on variant 3 (run of 16), variant
+    //       5 (run of 4096 AND non-multiple-of-4 run of 4095 exercising the
+    //       compensated scalar-tail check), AND the 4-lane buffer path
+    //       (n_slots=128 <= 512 with non-duplicate first 4 indices).
+    {
+      const double e = std::ldexp(1.0, 970);
+      const double a = std::ldexp(1.5, 1023);
+      const double m = std::numeric_limits<double>::max();
+      const double want = std::nextafter(m, 0.0);
+      for (int kind = 0; kind < 4; ++kind) {
+        const int64_t n_slots = (kind == 3) ? 128 : S;
+        std::vector<int32_t> idx_v((size_t)N, 1);
+        std::vector<double> w_v((size_t)N, 0.0);
+        if (kind == 0) {
+          for (int64_t i = 0; i < N; ++i) idx_v[(size_t)i] = (int32_t)(i / 16);
+          w_v[2] = a;
+          w_v[3] = -a;
+          w_v[4] = -e;
+          w_v[13] = m;
+          w_v[14] = e;
+          w_v[15] = -e;
+        } else if (kind == 1) {
+          for (int64_t i = 0; i < 4096; ++i) idx_v[(size_t)i] = 0;
+          w_v[2] = a;
+          w_v[3] = -a;
+          w_v[4] = -e;
+          w_v[13] = m;
+          w_v[14] = e;
+          w_v[15] = -e;
+        } else if (kind == 2) {
+          // Non-multiple-of-4 run (4095 = 4 * 1023 + 3): overflow occurs in
+          // the scalar remainder [4092..4094] of scatter_add_comp.
+          for (int64_t i = 0; i < 4095; ++i) idx_v[(size_t)i] = 0;
+          w_v[2] = a;
+          w_v[3] = -a;
+          w_v[4] = -e;
+          w_v[4092] = m;
+          w_v[4093] = e;
+          w_v[4094] = -e;
+        } else {
+          // 4-lane buffer path: first 4 indices distinct [1, 2, 3, 4],
+          // followed by alternating 0/1 so slot 0 hits the buffer-path
+          // overflow fallback.
+          idx_v[0] = 1;
+          idx_v[1] = 2;
+          idx_v[2] = 3;
+          idx_v[3] = 4;
+          for (int64_t i = 4; i < N; ++i) idx_v[(size_t)i] = (int32_t)(i & 1);
+          w_v[4] = a;
+          w_v[6] = -a;
+          w_v[8] = -e;
+          w_v[4090] = m;
+          w_v[4092] = e;
+          w_v[4094] = -e;
+        }
+        const std::vector<double> xk((size_t)n_slots, 0.0);
+        Prog opt = build_weighted_gather_loop(N, n_slots, idx_v, w_v);
+        PassOptions po = mode_options(FpMode::Default);
+        po.vectorize_for_interp = true;
+        run_stanlir_passes(opt.m, opt.fn, po);
+        pass_gather_kernels(opt.m, opt.fn);
+        for (bool native : {false, true}) {
+          bool ran = false;
+          auto c = compile(opt, native, &ran);
+          if (native && jit_available())
+            expect_true("run_scalar_tail_dbl_max jit ran", ran);
+          if (native && !ran) continue;
+          const Outcome out = evaluate(*c, xk);
+          expect_true(
+              "run_scalar_tail_dbl_max finite",
+              !out.threw && std::isfinite(out.grad[0]) && out.grad[0] == want);
+        }
+        check_interp_jit_bits("run_scalar_tail_dbl_max", opt, xk);
+      }
+    }
+    // 11c. Fast-mode cancellation accuracy ([1e16, 1, -1e16, 1] + 40 ones +
+    //      w[128]=1e11 -> exact 100000000042.0).
+    {
+      std::vector<int32_t> idx_v((size_t)N, 1);
+      for (int64_t i = 0; i < 4096; ++i) idx_v[(size_t)i] = 0;
+      std::vector<double> w_v((size_t)N, 0.0);
+      w_v[0] = 1e16;
+      w_v[1] = 1.0;
+      w_v[2] = -1e16;
+      w_v[3] = 1.0;
+      for (int i = 4; i < 44; ++i) w_v[(size_t)i] = 1.0;
+      w_v[128] = 1e11;
+      Prog opt = build_weighted_gather_loop(N, S, idx_v, w_v);
+      PassOptions po = mode_options(FpMode::Fast);
+      po.vectorize_for_interp = true;
+      run_stanlir_passes(opt.m, opt.fn, po);
+      pass_gather_kernels(opt.m, opt.fn);
+      for (bool native : {false, true}) {
+        bool ran = false;
+        auto c = compile(opt, native, &ran);
+        if (native && !ran) continue;
+        const Outcome out = evaluate(*c, x0);
+        expect_true(
+            "fast_cancel_1e11 exact 100000000042",
+            !out.threw && std::abs(out.grad[0] - 100000000042.0) <= 1e-6);
+      }
+      check_interp_jit_bits("fast_cancel_1e11", opt, x0);
+    }
+  }
+
+  // 12. Codex R4 Should-Fix #1 & #2:
+  //     (a) Loop-local overwriting UnaryRule(Neg) with +0.0 seed must store
+  //         +0.0 (matching 0.0 - (+0.0)) bit-identically in Interp and JIT,
+  //         observed directly via AdjRead -> AdjAccum::Assign into param grad.
+  //     (b) A loop-local cell whose AdjZero is followed by an indexed/partial
+  //         update (not a full overwrite) must retain its AdjZero.
+  {
+    const Prog prog = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(4));
+      const ValueId idx = b.constant_ivec({0, 1});
+      const ValueId z = b.constant_vec({0.0, 0.0, 0.0, 0.0});
+      b.for_loop(i32(b, 0), i32(b, 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   // Loop-local `y` has full-cell overwrite by UnaryRule(Neg)
+                   // when `ny = -y`, `p = ny * 0.0`.
+                   const ValueId y = b.unary(UnaryOp::Exp, x);
+                   const ValueId ny = b.unary(UnaryOp::Neg, y);
+                   const ValueId p = b.binary(BinaryOp::Mul, ny, z);
+                   b.target_add(p);
+                   // Loop-local `u` only receives a scalar indexed pullback
+                   // (AdjAccum::Index), so its leading AdjZero must be kept.
+                   const ValueId u = b.unary(UnaryOp::Log, x);
+                   const ValueId k = b.extract(idx, {iv});
+                   const ValueId uk = b.extract(u, {k});
+                   b.target_add(uk);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog opt = prog;
+    AdOptions ao;
+    ao.joint = true;
+    const AdResult ad = build_reverse_ad(opt.m, opt.fn, ao);
+    assert_module_valid(opt.m, IrStage::Core, "loop_local_neg_and_partial");
+    const Function& fb = opt.m.functions[ad.fwdbwd_fn];
+    uint32_t y_cell = kNone, u_cell = kNone;
+    bool y_neg_ow = false, y_zeroed = false, u_zeroed = false;
+    for (OpId oi : opt.m.regions[fb.body.v].ops) {
+      const ir::Op op = opt.m.op(oi);
+      if (op.kind != OpKind::For || (op.law & kForBlock) != 0) continue;
+      const auto& bops = opt.m.regions[op.region_id(0).v].ops;
+      for (OpId boi : bops) {
+        const ir::Op bop = opt.m.op(boi);
+        if (bop.kind == OpKind::Unary && bop.n_out >= 1) {
+          const ValueId ov = opt.m.out(bop, 0);
+          if (ov.v < fb.val_to_adj_cell.size()) {
+            if ((UnaryOp)bop.sub == UnaryOp::Exp)
+              y_cell = fb.val_to_adj_cell[ov.v];
+            else if ((UnaryOp)bop.sub == UnaryOp::Log)
+              u_cell = fb.val_to_adj_cell[ov.v];
+          }
+        }
+      }
+      for (OpId boi : bops) {
+        const ir::Op bop = opt.m.op(boi);
+        if (bop.kind == OpKind::AdjAccum &&
+            (AdjMode)bop.sub == AdjMode::UnaryRule &&
+            (UnaryOp)(bop.aux & 0xFFFFu) == UnaryOp::Neg &&
+            (bop.flags & kAdjOverwrite) != 0 && bop.n_in >= 1 &&
+            opt.m.in(bop, 0).v < fb.val_to_adj_cell.size() &&
+            fb.val_to_adj_cell[opt.m.in(bop, 0).v] == y_cell)
+          y_neg_ow = true;
+        if (bop.kind == OpKind::AdjZero && bop.n_in >= 1 &&
+            opt.m.in(bop, 0).v < fb.val_to_adj_cell.size()) {
+          const uint32_t c = fb.val_to_adj_cell[opt.m.in(bop, 0).v];
+          if (c == y_cell) y_zeroed = true;
+          if (c == u_cell) u_zeroed = true;
+        }
+      }
+    }
+    expect_true("loop_local_neg_and_partial found y and u cells",
+                y_cell != kNone && u_cell != kNone && y_cell != u_cell);
+    expect_true("loop_local_neg_and_partial y_cell overwritten by Neg",
+                y_neg_ow);
+    expect_true("loop_local_neg_and_partial y_cell AdjZero elided", !y_zeroed);
+    expect_true("loop_local_neg_and_partial u_cell AdjZero retained", u_zeroed);
+
+    // Also probe the signed-zero bit of an overwriting UnaryRule(Neg) directly
+    // in Core IR via AdjAccum::UnaryRule(Neg, kAdjOverwrite) with +0.0 seed.
+    {
+      Module m;
+      Builder b(m);
+      const uint32_t fn_idx = b.begin_function(FunctionRole::FwdBwd);
+      const ValueId x = b.param(Type::vec(4));
+      const ValueId y = b.unary(UnaryOp::Neg, x);
+      const ValueId seed = b.constant_vec({0.0, 0.0, 0.0, 0.0});
+      b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::UnaryRule, {x, x, y, seed},
+             {}, (uint32_t)UnaryOp::Neg, 0, kEffect | kAdjOverwrite);
+      Function& fn = m.functions[fn_idx];
+      fn.val_to_adj_cell.assign(m.types.size(), kNone);
+      fn.val_to_adj_cell[x.v] = 0;
+      fn.adj_cell_offset = {0};
+      fn.n_adj_cells = 1;
+      fn.n_adj = 4;
+      fn.n_adj_entry = 0;
+      fn.comp_cell.assign(1, kNone);
+      layout_values(m);
+      assert_module_valid(m, IrStage::Core, "neg_ow_signed_zero");
+
+      const std::vector<double> x0 = {1.0, 2.0, 3.0, 4.0};
+      std::vector<double> g_int(4, -1.0), g_jit(4, -1.0);
+      AdResult ad_only;
+      ad_only.fwdbwd_fn = fn_idx;
+      for (bool native : {false, true}) {
+        if (native && !jit_available()) continue;
+        InterpRunner r(m, ad_only);
+        if (native) {
+          JitPolicy policy;
+          policy.mode = JitMode::Force;
+          JitEntries e;
+          e.fwd = fn_idx;
+          auto code = JitRunner::compile(m, e, policy, "neg_ow_signed_zero");
+          expect_true("neg_ow_signed_zero jit compiled",
+                      code && code->compiled());
+          if (!code || !code->compiled()) continue;
+          r.set_jit(code);
+        }
+        r.gradient(x0.data(), 1.0, native ? g_jit.data() : g_int.data());
+      }
+      for (int i = 0; i < 4; ++i) {
+        expect_true("neg_ow_signed_zero +0.0 signbit", !std::signbit(g_int[i]));
+        if (jit_available()) {
+          uint64_t bi = 0, bj = 0;
+          std::memcpy(&bi, &g_int[i], sizeof bi);
+          std::memcpy(&bj, &g_jit[i], sizeof bj);
+          expect_true("neg_ow_signed_zero interp==jit bits", bi == bj);
+        }
+      }
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -8886,6 +9786,7 @@ int main() {
       {"licm_reject_hoisting", test_licm_reject_hoisting},
       {"hoist_unary_past_gather", test_hoist_unary_past_gather},
       {"lower_pow_int", test_lower_pow_int},
+      {"vectorize_strip_mine", test_vectorize_strip_mine},
   };
   for (const auto& c : cases) {
     const int before = failures;

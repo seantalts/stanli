@@ -37,8 +37,8 @@
 //! cannot happen for IR that build_reverse_ad produced.
 
 use crate::slr1::{
-    op, Fail, FrameOffsets, Module, Op, ENTRY_COUNT, ENTRY_JACOBIAN, NONE, SITE_LOOP_BOUNDS,
-    SITE_NOEXCEPT, SITE_TABLE_READ, SLR1_ENTRY_COUNT,
+    op, Fail, FrameOffsets, Module, Op, ENTRY_COUNT, ENTRY_JACOBIAN, NONE, SITE_DIRECT_COMP,
+    SITE_LOOP_BOUNDS, SITE_NOEXCEPT, SITE_TABLE_READ, SLR1_ENTRY_COUNT,
 };
 use crate::slr1_gen::{
     adj, bin, call, cast, cmp, special, ternary, un, ADJ_ZERO_PREFIX, CTX_ADJ_OVERWRITE,
@@ -1673,9 +1673,19 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
                     self.touch(self.m.output(&o, k), in_loop, pin);
                 }
                 // A scalar cell's compensation lives where the cell does.
-                if in_loop {
-                    for (_, len, comp) in fold_targets(self.m, self.f, &o) {
-                        if len == 1 {
+                // SITE_DIRECT_COMP passes a raw pointer to the compensation
+                // cell via ctx.scratch, so pin it instead of promoting it.
+                let direct_comp = o.kind == op::CALL_KERNEL
+                    && self
+                        .m
+                        .sites
+                        .get(o.aux as usize)
+                        .is_some_and(|s| s.opcode == SITE_DIRECT_COMP);
+                for (_, len, comp) in fold_targets(self.m, self.f, &o) {
+                    if len == 1 {
+                        if direct_comp {
+                            self.pinned.insert((Sp::Adj, comp));
+                        } else if in_loop {
                             self.loop_slots.insert((Sp::Adj, comp));
                         }
                     }
@@ -5759,41 +5769,60 @@ impl<'a, 'b> Lower<'a, 'b> {
         // A kCompensated backward adds into a buffer of -0.0 per input whose
         // cell has a compensation; after the call each element is one term
         // (the interpreter's fold_begin and fold_end). Inputs that share a
-        // cell share its buffer.
+        // cell share its buffer. For SITE_DIRECT_COMP (single active input,
+        // zero scratch), pass the compensation buffer directly in ctx.scratch
+        // so the kernel accumulates into (in_adj, comp) without per-tile
+        // rounding or temporary buffer copies.
+        let mut direct_comp = false;
         let mut redirects: Vec<(Mem, i64, Value)> = Vec::new();
         if backward && !self.folds.is_empty() {
             let (n, _) = kernel_arity(oi, o)?;
-            let mut wants: Vec<(usize, Mem, i64)> = Vec::new();
-            for k in 0..n {
-                let orig = self.m.input(o, k);
-                if !self.has_cell(orig) || (site.adjoint_mask >> k) & 1 == 0 {
-                    continue;
-                }
-                let c = self.cell(oi, o, orig)?;
-                if self.fold_comp(c).is_some() {
-                    wants.push((k, c, self.len(orig)));
-                }
-            }
-            let mut total = 0;
-            let mut at: Vec<(i64, i64)> = Vec::new();
-            for &(_, c, l) in &wants {
-                if !at.iter().any(|&(off, _)| off == c.off) {
-                    at.push((c.off, total));
-                    total += l;
-                }
-            }
-            if total > 0 {
-                let base = self.fold_buffer(total)?;
-                for &(k, c, l) in &wants {
-                    let start = at.iter().find(|&&(off, _)| off == c.off).unwrap().1;
-                    let p = self.b.ins().iadd_imm_s(base, start * 8);
-                    let field = o_.ctx_in_adj + 16 * k as u32;
-                    self.b.ins().store(mem(), p, ctx, field as i32);
-                    if let Some(e) = in_adj.get_mut(k) {
-                        e.0 = p;
+            if site.opcode == SITE_DIRECT_COMP && n >= 1 && (site.adjoint_mask & 1) != 0 {
+                let orig = self.m.input(o, 0);
+                if self.has_cell(orig) {
+                    let c = self.cell(oi, o, orig)?;
+                    if let Some(comp) = self.fold_comp(c) {
+                        let comp_ptr = self.b.ins().iadd_imm_s(comp.base, comp.off * 8);
+                        self.b
+                            .ins()
+                            .store(mem(), comp_ptr, ctx, o_.ctx_scratch as i32);
+                        direct_comp = true;
                     }
-                    if !redirects.iter().any(|r| r.0.off == c.off) {
-                        redirects.push((c, l, p));
+                }
+            }
+            if !direct_comp {
+                let mut wants: Vec<(usize, Mem, i64)> = Vec::new();
+                for k in 0..n {
+                    let orig = self.m.input(o, k);
+                    if !self.has_cell(orig) || (site.adjoint_mask >> k) & 1 == 0 {
+                        continue;
+                    }
+                    let c = self.cell(oi, o, orig)?;
+                    if self.fold_comp(c).is_some() {
+                        wants.push((k, c, self.len(orig)));
+                    }
+                }
+                let mut total = 0;
+                let mut at: Vec<(i64, i64)> = Vec::new();
+                for &(_, c, l) in &wants {
+                    if !at.iter().any(|&(off, _)| off == c.off) {
+                        at.push((c.off, total));
+                        total += l;
+                    }
+                }
+                if total > 0 {
+                    let base = self.fold_buffer(total)?;
+                    for &(k, c, l) in &wants {
+                        let start = at.iter().find(|&&(off, _)| off == c.off).unwrap().1;
+                        let p = self.b.ins().iadd_imm_s(base, start * 8);
+                        let field = o_.ctx_in_adj + 16 * k as u32;
+                        self.b.ins().store(mem(), p, ctx, field as i32);
+                        if let Some(e) = in_adj.get_mut(k) {
+                            e.0 = p;
+                        }
+                        if !redirects.iter().any(|r| r.0.off == c.off) {
+                            redirects.push((c, l, p));
+                        }
                     }
                 }
             }
@@ -5891,7 +5920,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .call_indirect(self.sigs.kernel_dyn, f, &[ctx, kfn, frame, d, cap]);
             let st = self.b.inst_results(c)[0];
             self.check(st);
-        } else if site.opcode == SITE_NOEXCEPT {
+        } else if site.opcode == SITE_NOEXCEPT || site.opcode == SITE_DIRECT_COMP {
             self.b
                 .ins()
                 .call_indirect(self.sigs.kernel_nothrow, kfn, &[ctx]);
@@ -5903,6 +5932,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .call_indirect(self.sigs.kernel, f, &[ctx, kfn, frame]);
             let st = self.b.inst_results(c)[0];
             self.check(st);
+        }
+        if direct_comp {
+            let null = self.iconst(0);
+            self.b.ins().store(mem(), null, ctx, o_.ctx_scratch as i32);
         }
         for (c, l, buf) in redirects {
             self.fold_from(buf, c, None, l)?;
@@ -6520,7 +6553,8 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     fn put_adj_neg(&mut self, ow: bool, m: Mem, i: Ix, x: Value) {
         if ow {
-            let nx = self.b.ins().fneg(x);
+            let z = self.b.ins().f64const(0.0);
+            let nx = self.b.ins().fsub(z, x);
             self.st(m, i, nx);
         } else {
             self.dec(m, i, x);

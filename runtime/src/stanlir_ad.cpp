@@ -1451,7 +1451,8 @@ class ReverseAd {
     if (mode != AdjMode::Assign)
       for (int k = 0; k < 3 && k < (int)ins.size(); ++k)
         if (adj_writes(mode, aux, law, k) &&
-            (fold(ins[(size_t)k]) || many(mode, ins, k)))
+            (fold(ins[(size_t)k], per_trip_terms(mode, ins, k, law)) ||
+             many(mode, ins, k)))
           flags |= kCompensated;
     b_.emit(OpKind::AdjAccum, (uint16_t)mode, ins, {}, aux, law, flags);
   }
@@ -1466,6 +1467,17 @@ class ReverseAd {
   bool many(AdjMode mode, const std::vector<ValueId>& ins, int k);
   void sync_comp_cells(uint32_t target_fn);
   std::vector<std::pair<ValueId, ValueId>> pending_;  // (cell value, comp)
+  bool ensure_pending(ValueId v) {
+    if (!loops_.empty() || v.v >= info_.defined.size() || !info_.defined[v.v] ||
+        !active(m_, v) || va_[v.v])
+      return false;
+    const ValueId comp = comp_value(v);
+    if (comp.v == kNone) return false;
+    for (const auto& p : pending_)
+      if (p.second.v == comp.v) return true;
+    pending_.push_back({v, comp});
+    return true;
+  }
   void settle(ValueId v);
   void settle_all() {
     for (const auto& p : pending_) flush_comp(p.first, p.second);
@@ -1493,7 +1505,9 @@ class ReverseAd {
     }
     return false;
   }
-  bool fold(ValueId v);
+  bool fold(ValueId v, int64_t per_trip = 1);
+  int64_t per_trip_terms(AdjMode mode, const std::vector<ValueId>& ins, int k,
+                         uint8_t law) const;
   struct OpenLoop {
     RegionId body;
     int64_t trips;                // known at preparation, or -1
@@ -1895,7 +1909,42 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
   fn.val_to_adj_cell.resize(m_.types.size(), kNone);
 }
 
-bool ReverseAd::fold(ValueId v) {
+int64_t ReverseAd::per_trip_terms(AdjMode mode, const std::vector<ValueId>& ins,
+                                  int k, uint8_t law) const {
+  int seed = -1;
+  switch (mode) {
+    case AdjMode::Whole:
+    case AdjMode::Scatter:
+      seed = 1;
+      break;
+    case AdjMode::GatherFrom:
+    case AdjMode::SelectRoute:
+      seed = 2;
+      break;
+    case AdjMode::UnaryRule:
+      seed = 3;
+      break;
+    case AdjMode::BinaryRule:
+      seed = 5;
+      break;
+    case AdjMode::TernaryRule:
+      seed = 7;
+      break;
+    default:
+      return 1;
+  }
+  if ((size_t)seed >= ins.size()) return 1;
+  const ValueId dst = ins[(size_t)k];
+  if (mode == AdjMode::Scatter) {
+    if (law & kGatherRun) return 1;
+    return std::max<int64_t>(1, m_.type(ins[(size_t)seed]).size());
+  }
+  if (m_.type(dst).size() == 1)
+    return std::max<int64_t>(1, m_.type(ins[(size_t)seed]).size());
+  return 1;
+}
+
+bool ReverseAd::fold(ValueId v, int64_t per_trip) {
   if (loops_.empty() || v.v >= info_.defined.size() || !info_.defined[v.v] ||
       !active(m_, v) || va_[v.v])
     return false;
@@ -1906,9 +1955,9 @@ bool ReverseAd::fold(ValueId v) {
   OpenLoop& inner = loops_.back();
   for (uint32_t u : members_[cell])
     if (inside(info_.def_region[u], inner.body)) return false;
-  // The terms: one per trip of each loop of the nest that v is outside of.
-  // Fewer than kFoldMinTerms, all known at preparation, stay sequential.
-  int64_t terms = 1;
+  // The terms: per_trip per trip of each loop of the nest that v is outside
+  // of. Fewer than kFoldMinTerms, all known at preparation, stay sequential.
+  int64_t terms = std::min<int64_t>(std::max<int64_t>(per_trip, 1), INT32_MAX);
   bool outside = false;
   for (const OpenLoop& l : loops_) {
     outside = outside || !inside(info_.def_region[v.v], l.body);
@@ -1916,8 +1965,9 @@ bool ReverseAd::fold(ValueId v) {
     if (l.trips < 0 || terms < 0) {
       terms = -1;
     } else {
-      terms =
-          std::min<int64_t>(terms * std::max<int64_t>(l.trips, 0), INT32_MAX);
+      const int64_t lt =
+          std::min<int64_t>(std::max<int64_t>(l.trips, 0), INT32_MAX);
+      terms = std::min<int64_t>(terms * lt, INT32_MAX);
     }
   }
   const bool req_comp =
@@ -3612,6 +3662,7 @@ bool summed_density_pullback(const Module& m, const Op& op) {
 }
 
 void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
+  for (int k = 0; k < op.n_out; ++k) settle(m_.out(op, k));
   uint32_t site_idx = op.aux;
   if (is_inplace_linear_kernel(m_, op) &&
       same_cell(m_.in(op, 0), m_.out(op, 0))) {
@@ -3645,9 +3696,40 @@ void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
   // The kernel's additions to the adjoints of its inputs fold across the
   // loop's trips like an AdjAccum's (kCompensated).
   uint8_t fold_flag = 0;
-  for (int k = 0; k < op.n_in; ++k)
-    if (((s.adjoint_mask >> k) & 1u) && fold(m_.in(op, k)))
+  int64_t max_operand_len = std::max<int64_t>(1, s.out_len);
+  for (int j = 0; j < op.n_in; ++j)
+    max_operand_len =
+        std::max<int64_t>(max_operand_len, m_.type(m_.in(op, j)).size());
+  for (int k = 0; k < op.n_in; ++k) {
+    if (((s.adjoint_mask >> k) & 1u) == 0) continue;
+    const ValueId in_v = m_.in(op, k);
+    const int64_t in_size = std::max<int64_t>(1, m_.type(in_v).size());
+    int64_t per_trip = 1;
+    if (s.opcode == OP_GATHER) {
+      if (s.variant == 5) {
+        // Tiled compensated gather: at least one element receives >
+        // kPlainSumMax terms (or total_visited > kPlainSumMax * in_size).
+        // Scale per_trip by in_size so the outer tile fold is also compensated
+        // for uneven index multiplicities and cross-tile cancellation.
+        const int64_t per_elem = std::max<int64_t>(s.out_len, kFoldMinTerms);
+        per_trip =
+            in_size > INT32_MAX / per_elem ? INT32_MAX : per_elem * in_size;
+      } else {
+        per_trip = s.out_len;
+      }
+    } else if (in_size == 1 && max_operand_len > 1) {
+      // Scalar broadcast or vector-to-scalar reduction (e.g. OP_MUL, OP_ADD,
+      // OP_SUB, OP_DIV, and summed/elementwise densities): one trip reduces up
+      // to max_operand_len contributions into this scalar input.
+      per_trip = max_operand_len;
+    }
+    if (fold(in_v, per_trip)) {
       fold_flag = kCompensated;
+    } else if (loops_.empty() && s.opcode == OP_GATHER &&
+               (s.variant == 5 || s.variant == 6) && ensure_pending(in_v)) {
+      fold_flag = kCompensated;
+    }
+  }
   if (summed_density_pullback(m_, op)) {
     const KernelCall call = opt_.multi_sweep ? KernelCall::DensityBackwardRead
                                              : KernelCall::DensityBackwardPop;
@@ -3698,9 +3780,82 @@ std::vector<ValueId> yield_values(const Module& m, RegionId r) {
 }
 
 void ReverseAd::gen_for(OpId oi, ValueMap& map) {
-  settle_all();
   const Op op = m_.op(oi);
   const RegionId body_idx = op.region_id(0);
+  // Keep top-level compensated OP_GATHER cells live across a strip-mined
+  // TargetAdd-only For loop (n_out == 0) when the loop body only accumulates
+  // into those cells via compensated OP_GATHER (variant 5/6) without reading
+  // or otherwise touching them. This preserves exact cancellation across the
+  // tile/tail boundary.
+  std::vector<std::pair<ValueId, ValueId>> kept_pending;
+  std::vector<uint32_t> kept_cells;
+  if (op.n_out == 0 && !pending_.empty()) {
+    const Function& fn = m_.functions[fn_idx_];
+    std::vector<std::pair<ValueId, ValueId>> to_settle;
+    for (const auto& p : pending_) {
+      const uint32_t cell = fn.val_to_adj_cell[p.first.v];
+      bool ok = true;
+      for (uint32_t u : members_[cell])
+        if (inside(info_.def_region[u], body_idx)) {
+          ok = false;
+          break;
+        }
+      bool has_comp_gather = false;
+      auto scan = [&](auto&& self, RegionId r) -> void {
+        if (!ok) return;
+        for (ValueId a : m_.region(r).args) {
+          if (a.v < fn.val_to_adj_cell.size() &&
+              fn.val_to_adj_cell[a.v] == cell) {
+            ok = false;
+            return;
+          }
+        }
+        for (OpId boi : m_.region(r).ops) {
+          const Op bop = m_.op(boi);
+          const bool is_comp_gather =
+              bop.kind == OpKind::CallKernel &&
+              (KernelCall)bop.sub == KernelCall::Forward &&
+              m_.sites[bop.aux].opcode == OP_GATHER &&
+              (m_.sites[bop.aux].variant == 5 ||
+               m_.sites[bop.aux].variant == 6);
+          for (int k = 0; k < bop.n_in; ++k) {
+            const ValueId iv = m_.in(bop, k);
+            if (iv.v < fn.val_to_adj_cell.size() &&
+                fn.val_to_adj_cell[iv.v] == cell) {
+              if (is_comp_gather && k == 0 && rev_[boi.v]) {
+                has_comp_gather = true;
+              } else {
+                ok = false;
+                return;
+              }
+            }
+          }
+          for (int k = 0; k < bop.n_out; ++k) {
+            const ValueId ov = m_.out(bop, k);
+            if (ov.v < fn.val_to_adj_cell.size() &&
+                fn.val_to_adj_cell[ov.v] == cell) {
+              ok = false;
+              return;
+            }
+          }
+          for (int k = 0; k < bop.n_regions; ++k) self(self, bop.region_id(k));
+        }
+      };
+      if (ok) scan(scan, body_idx);
+      if (ok && has_comp_gather) {
+        kept_pending.push_back(p);
+        kept_cells.push_back(cell);
+      } else {
+        to_settle.push_back(p);
+      }
+    }
+    pending_ = std::move(to_settle);
+  }
+  settle_all();
+  const auto is_kept_cell = [&](uint32_t c) {
+    return std::find(kept_cells.begin(), kept_cells.end(), c) !=
+           kept_cells.end();
+  };
   const std::vector<ValueId> all_args = m_.region(body_idx).args;
   const std::vector<ValueId> args(all_args.begin() + 1, all_args.end());
   const std::vector<ValueId> yields = yield_values(m_, body_idx);
@@ -3746,11 +3901,13 @@ void ReverseAd::gen_for(OpId oi, ValueMap& map) {
           (uint8_t)(kForReverse | (op.law & kForBlock)), 0, 1, rr);
   // The folds' compensations into their cells.
   for (uint32_t c : folds.flush) {
+    if (is_kept_cell(c)) continue;
     const ValueId cell_v{members_[c].front()}, comp = comp_value_[c];
     b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
             {cell_v, adj_read(comp)}, {}, 0, 0, kEffect);
     b_.emit(OpKind::AdjZero, 0, {comp}, {}, 0, 0, kEffect);
   }
+  for (const auto& p : kept_pending) pending_.push_back(p);
   for (int k = 0; k < n; ++k) {
     const ValueId init = m_.in(op, 2 + k), a = args[(size_t)k];
     if (same_cell(init, a)) continue;
@@ -3979,6 +4136,163 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
   if (off == fn.n_adj) {
     fn.adj_cell_offset = std::move(new_offset);
     fn.n_adj_entry = new_entry;
+  }
+
+  // Also optimize strictly loop-local kRegionOwned cells inside flat,
+  // non-kForBlock For loops (such as strip-mined vectorized loops): if a
+  // loop-local cell's first real touch on every trip is a full-cell overwrite,
+  // mark that op kAdjOverwrite and elide dead leading/trailing AdjZero ops on
+  // that cell.
+  {
+    constexpr uint32_t kUnseen = UINT32_MAX;
+    constexpr uint32_t kIneligible = UINT32_MAX - 1;
+    std::vector<uint32_t> owner(nc, kUnseen);
+    for (uint32_t c = 0; c < nc; ++c) {
+      if (state[c] != kRegionOwned || cell_len[c] <= 0) owner[c] = kIneligible;
+    }
+    for (ValueId p : fn.params) {
+      const uint32_t c = cell_of(p);
+      if (c != kNone) owner[c] = kIneligible;
+    }
+    for (ValueId p : io_params) {
+      const uint32_t c = cell_of(p);
+      if (c != kNone) owner[c] = kIneligible;
+    }
+    for (ValueId r : fn.results) {
+      const uint32_t c = cell_of(r);
+      if (c != kNone) owner[c] = kIneligible;
+    }
+    for (ValueId r : io_results) {
+      const uint32_t c = cell_of(r);
+      if (c != kNone) owner[c] = kIneligible;
+    }
+    for (uint32_t c = 0; c < fn.comp_cell.size() && c < nc; ++c) {
+      if (fn.comp_cell[c] != kNone) {
+        owner[c] = kIneligible;
+        if (fn.comp_cell[c] < nc) owner[fn.comp_cell[c]] = kIneligible;
+      }
+    }
+    auto record_region = [&](uint32_t c, RegionId r) {
+      if (c >= nc || owner[c] == kIneligible) return;
+      if (r == fn.body) {
+        owner[c] = kIneligible;
+      } else if (owner[c] == kUnseen) {
+        owner[c] = r.v;
+      } else if (owner[c] != r.v) {
+        owner[c] = kIneligible;
+      }
+    };
+    std::vector<RegionId> flat_for_bodies;
+    auto collect_owners = [&](auto&& self, RegionId r) -> void {
+      for (OpId oi : m.regions[r.v].ops) {
+        const Op op = m.op(oi);
+        const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+        for (uint32_t c : eff.reads) record_region(c, r);
+        for (const AdjOpEffects::Write& w : eff.writes)
+          record_region(w.cell, r);
+        if (op.kind == OpKind::For && (op.law & kForBlock) == 0 &&
+            op.n_regions == 1) {
+          const RegionId body = op.region_id(0);
+          bool flat = true;
+          for (OpId boi : m.regions[body.v].ops) {
+            if (m.op(boi).n_regions > 0) {
+              flat = false;
+              break;
+            }
+          }
+          if (flat) flat_for_bodies.push_back(body);
+        }
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      }
+    };
+    collect_owners(collect_owners, fn.body);
+
+    for (RegionId r : flat_for_bodies) {
+      const auto& ops = m.regions[r.v].ops;
+      std::unordered_map<uint32_t, uint8_t> lstate;  // 0=untouched,1=ow,2=zero
+      for (uint32_t c = 0; c < nc; ++c) {
+        if (owner[c] == r.v) lstate[c] = 0;
+      }
+      if (lstate.empty()) continue;
+
+      std::unordered_map<uint32_t, std::vector<OpId>> leading_zeros;
+      std::unordered_map<uint32_t, std::vector<OpId>> trailing_zeros;
+      std::vector<OpId> mark_overwrite;
+
+      for (OpId oi : ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::Reject || op.kind == OpKind::FatalError) break;
+        const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+        if (op.kind == OpKind::AdjZero && eff.prefix_zero_len < 0 &&
+            eff.unconditional_overwrite && eff.can_overwrite &&
+            eff.writes.size() == 1) {
+          const uint32_t c = eff.writes[0].cell;
+          auto it = lstate.find(c);
+          if (it != lstate.end()) {
+            if (it->second == 0) {
+              leading_zeros[c].push_back(oi);
+            } else if (it->second == 1) {
+              trailing_zeros[c].push_back(oi);
+            }
+            continue;
+          }
+        }
+        // Any real read/write after a candidate trailing AdjZero makes those
+        // trailing AdjZeros live (cannot elide them).
+        for (uint32_t c : eff.reads) {
+          auto it = lstate.find(c);
+          if (it != lstate.end()) {
+            trailing_zeros.erase(c);
+            if (it->second == 0) it->second = 2;
+          }
+        }
+        if (eff.prefix_zero_len >= 0 || eff.writes.empty()) continue;
+        bool all_local_untouched = true;
+        for (const AdjOpEffects::Write& w : eff.writes) {
+          auto it = lstate.find(w.cell);
+          if (it != lstate.end()) trailing_zeros.erase(w.cell);
+          if (it == lstate.end() || it->second != 0)
+            all_local_untouched = false;
+        }
+        if (eff.unconditional_overwrite) {
+          if (eff.can_overwrite && all_local_untouched) {
+            for (const AdjOpEffects::Write& w : eff.writes) lstate[w.cell] = 1;
+          } else {
+            for (const AdjOpEffects::Write& w : eff.writes) {
+              auto it = lstate.find(w.cell);
+              if (it != lstate.end() && it->second == 0) it->second = 2;
+            }
+          }
+          continue;
+        }
+        if (eff.can_overwrite && all_local_untouched) {
+          mark_overwrite.push_back(oi);
+          for (const AdjOpEffects::Write& w : eff.writes) lstate[w.cell] = 1;
+        } else {
+          for (const AdjOpEffects::Write& w : eff.writes) {
+            auto it = lstate.find(w.cell);
+            if (it != lstate.end() && it->second == 0) it->second = 2;
+          }
+        }
+      }
+
+      for (OpId oi : mark_overwrite) m.or_op_flags(oi, kAdjOverwrite);
+      std::unordered_map<uint32_t, uint8_t> dead_zeros;
+      for (const auto& [c, st] : lstate) {
+        if (st != 1) continue;
+        if (auto it = leading_zeros.find(c); it != leading_zeros.end())
+          for (OpId z : it->second) dead_zeros[z.v] = 1;
+        if (auto it = trailing_zeros.find(c); it != trailing_zeros.end())
+          for (OpId z : it->second) dead_zeros[z.v] = 1;
+      }
+      if (!dead_zeros.empty()) {
+        auto& ops_mut = m.regions[r.v].ops;
+        ops_mut.erase(std::remove_if(
+                          ops_mut.begin(), ops_mut.end(),
+                          [&](OpId oi) { return dead_zeros.count(oi.v) != 0; }),
+                      ops_mut.end());
+      }
+    }
   }
 
   // Deferred zeroing for FwdBwd: insert one AdjZero(kAdjZeroPrefix) right
@@ -4262,7 +4576,13 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
   for (double x : m.pool) w.f64(x);
   w.u32((uint32_t)m.sites.size());
   for (const KernelSite& s : m.sites) {
-    w.u16(s.opcode);
+    const uint16_t wire_op =
+        (s.opcode == OP_GATHER && (s.variant == 5 || s.variant == 6) &&
+         s.scratch_len == 0 && !s.may_throw && !s.dyn_lengths && !s.stateful &&
+         !s.make_state)
+            ? STANLI_JIT_SITE_DIRECT_COMP
+            : s.opcode;
+    w.u16(wire_op);
     w.u8(s.variant);
     w.u8(s.unit_seed ? 1 : 0);
     w.u8(s.n_in);

@@ -1424,6 +1424,52 @@ int32_t ExecT<kBlk, kProf>::exec_kernel_fold(const Op& op) {
     total += len;
   }
   if (n_saved == 0) return exec_kernel(op);
+  // Direct persistent compensation: for OP_GATHER variant 5/6 (single active
+  // input, noexcept, zero scratch), pass the cell's compensation buffer in
+  // ctx.scratch so scatter_add_comp accumulates directly into (in_adj, comp)
+  // without per-tile rounding or temporary buffer copies.
+  const KernelSite& site = m_.sites[op.aux];
+  if (n_saved == 1 && site.opcode == OP_GATHER &&
+      (site.variant == 5 || site.variant == 6) && site.scratch_len == 0 &&
+      !site.may_throw && !site.dyn_lengths && !site.stateful &&
+      !site.make_state) {
+    KernelCtx& ctx = f_.ctxs[op.aux];
+    ctx.variant = site.variant;
+    ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
+    ctx.n_idata = (int64_t)site.idata.size();
+    ctx.udata = site.udata.get();
+    ctx.eval_state = f_.eval_state;
+    ctx.unit_seed = (site.unit_seed ? kCtxUnitSeed : 0) |
+                    ((op.flags & kAdjOverwrite) ? kCtxAdjOverwrite : 0);
+    ctx.state = nullptr;
+    ctx.dyn_lengths = 0;
+    ctx.dyn_extent_in = -1;
+    ctx.dyn_capacity = 0;
+    const int n = op.law;
+    const int k_out = (op.n_in - 2 * n) / 2;
+    for (int k = 0; k < n; ++k) {
+      const ValueId orig = in(op, k), val = in(op, n + k);
+      ctx.in[k] = Desc{K(val), L(val)};
+      const bool receives = has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
+      ctx.in_adj[k] = Desc{receives ? adj_target(orig) : nullptr, L(orig)};
+    }
+    ctx.n_in = n;
+    const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
+    ctx.out = Desc{V(val0), L(val0)};
+    if (has_cell(out0)) {
+      ctx.out_adj_vec = Desc{C(out0), L(out0)};
+      ctx.out_adj = L(out0) > 0 ? C(out0)[0] : 0.0;
+    } else {
+      ctx.out_adj_vec = Desc{nullptr, L(out0)};
+      ctx.out_adj = 0.0;
+    }
+    ctx.out2 = Desc{nullptr, 0};
+    ctx.out2_adj = 0.0;
+    ctx.scratch = saved[0].comp;
+    site.backward(ctx);
+    ctx.scratch = nullptr;
+    return 0;
+  }
   double small[64];
   std::unique_ptr<double[]> big;
   double* keep = small;

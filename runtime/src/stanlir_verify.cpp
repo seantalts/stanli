@@ -1072,10 +1072,26 @@ struct Verifier {
             }
           }
           break;
+        case OpKind::Gather:
+          if (compensated) {
+            pop_scope();
+            return fail("Gather cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (!(op.law & kGatherRun) && op.n_in == 2 && op.n_out == 1) {
+            const Type idx_t = m.type(m.in(op, 1));
+            const Type out_t = m.type(m.out(op, 0));
+            if (idx_t.size_class == SizeClass::Static &&
+                out_t.size_class == SizeClass::Static &&
+                idx_t.size() != out_t.size()) {
+              pop_scope();
+              return fail("Gather index length does not match output length",
+                          fn_id, r, oi);
+            }
+          }
+          break;
         case OpKind::Arg:
         case OpKind::Select:
         case OpKind::Extract:
-        case OpKind::Gather:
         case OpKind::ScatterAdd:
         case OpKind::Broadcast:
         case OpKind::Reshape:
@@ -1403,21 +1419,40 @@ struct Verifier {
         RegionId uncomp_reg;
       };
       std::unordered_map<uint32_t, CellUpdate> updates;
+      const std::vector<int64_t> bwd_cell_len =
+          compute_adj_cell_lengths(m, bwd);
 
       std::unordered_map<uint32_t, int> cell_zero_depth;
+      auto record_reset =
+          [&](uint32_t c, int depth,
+              std::vector<std::pair<uint32_t, std::optional<int>>>&
+                  saved_zero) {
+            if (!req_cells.count(c)) return;
+            auto it = cell_zero_depth.find(c);
+            saved_zero.push_back({c, it != cell_zero_depth.end()
+                                         ? std::optional<int>(it->second)
+                                         : std::nullopt});
+            cell_zero_depth[c] = depth;
+          };
       auto walk_bwd = [&](auto&& self, RegionId r, int loop_depth) -> void {
         std::vector<std::pair<uint32_t, std::optional<int>>> saved_zero;
         for (OpId oi : m.regions[r.v].ops) {
           const Op op = m.op(oi);
           if (op.kind == OpKind::AdjZero && op.n_in >= 1 &&
               has_adj_cell(bwd, m.in(op, 0))) {
-            const uint32_t c = bwd.val_to_adj_cell[m.in(op, 0).v];
-            if (req_cells.count(c)) {
-              auto it = cell_zero_depth.find(c);
-              saved_zero.push_back({c, it != cell_zero_depth.end()
-                                           ? std::optional<int>(it->second)
-                                           : std::nullopt});
-              cell_zero_depth[c] = loop_depth;
+            record_reset(bwd.val_to_adj_cell[m.in(op, 0).v], loop_depth,
+                         saved_zero);
+          } else if (op.kind == OpKind::AdjAccum ||
+                     (op.kind == OpKind::CallKernel &&
+                      is_backward_kernel_call(op.sub))) {
+            const AdjOpEffects eff =
+                decode_adj_op_effects(m, bwd, bwd_cell_len, op);
+            const bool full_ow =
+                eff.can_overwrite && (eff.unconditional_overwrite ||
+                                      (op.flags & kAdjOverwrite) != 0);
+            if (full_ow) {
+              for (const AdjOpEffects::Write& w : eff.writes)
+                record_reset(w.cell, loop_depth, saved_zero);
             }
           }
           if (loop_depth > 0) {
