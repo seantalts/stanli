@@ -297,8 +297,6 @@ namespace stanli {
   X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3, 3)   \
   X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)
 
-#define STANLI_SCALAR_DENSITY_LIST_REST_A(X)
-
 #define STANLI_SCALAR_DENSITY_LIST_REST_B(X) \
   X(OP_STUDENT_T_LPDF, student_t_lpdf, 4, 3) \
   X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)
@@ -422,7 +420,6 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
 // The densities whose kernel instantiates Stan Math (densities_*.cpp).
 #define STANLI_GRID_DENSITY_LIST(X)      \
   STANLI_SCALAR_DENSITY_LIST_COMMON_A(X) \
-  STANLI_SCALAR_DENSITY_LIST_REST_A(X)   \
   STANLI_SCALAR_DENSITY_LIST_REST_B(X)
 
 #define STANLI_SCALAR_DENSITY_LIST(X) \

@@ -297,7 +297,6 @@ if(EMSCRIPTEN)
     runtime/kernels/densities_common.cpp
     runtime/kernels/densities_lpmf.cpp
     runtime/kernels/densities_glm.cpp
-    runtime/kernels/densities_rest.cpp
     runtime/kernels/densities_rest_b.cpp
     runtime/kernels/densities_cdf_a.cpp
     runtime/kernels/densities_cdf_b.cpp
@@ -589,7 +588,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_lpmf.cpp
   runtime/kernels/densities_glm.cpp
   runtime/kernels/fused_glm_gather.cpp
-  runtime/kernels/densities_rest.cpp
   runtime/kernels/densities_rest_b.cpp
   runtime/kernels/densities_cdf_a.cpp
   runtime/kernels/densities_cdf_b.cpp
