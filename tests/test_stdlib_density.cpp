@@ -2366,6 +2366,81 @@ void test_lpmfs() {
                 rel_close(bl_neg_vec.grad[0][0], -want_g40, 1e-12) &&
                 rel_close(bl_neg_vec.grad[0][1], -want_g50, 1e-12),
             "binomial_logit neg-tail vector grad: " + show(bl_neg_vec));
+
+      // Aggregate counts exceeding 2^53 with a single failure at large positive
+      // logit: integer failure count must stay exact (-1.0) rather than
+      // cancelling after converting sum_N and sum_n to double.
+      {
+        constexpr int kHugeLen = 4194308;
+        constexpr int32_t kMaxN = 2147483647;
+        std::vector<int32_t> n_big((size_t)kHugeLen, kMaxN);
+        n_big[0] = kMaxN - 1;
+        const std::vector<int32_t> id_huge =
+            pack_two_int(n_big, false, {kMaxN}, true);
+        const Call bl_huge =
+            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_huge, {{100.0}},
+                            DensityMode{1, false, true});
+        check(
+            bl_huge.error.empty() && rel_close(bl_huge.grad[0][0], -1.0, 1e-12),
+            "binomial_logit >2^53 aggregate count 1 failure: " + show(bl_huge));
+      }
+
+      // Deep tail underflow before count multiplication: n = N = 1e9 at
+      // logit = 746 (exp(-746) underflows to 0, but 1e9 * exp(-746) ~
+      // 1.038e-315 is representable and scales cleanly).
+      {
+        constexpr int32_t kBigN = 1000000000;
+        const double want_mag = std::exp(std::log((double)kBigN) - 746.0);
+        const std::vector<int32_t> id_u1 =
+            pack_two_int({kBigN}, true, {kBigN}, true);
+        const Call bl_u_sc =
+            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_u1, {{746.0}},
+                            DensityMode{1, false, false});
+        check(bl_u_sc.error.empty() && bl_u_sc.lp < 0.0 &&
+                  bl_u_sc.grad[0][0] > 0.0 &&
+                  rel_close(bl_u_sc.lp, -want_mag, 1e-10) &&
+                  rel_close(bl_u_sc.grad[0][0], want_mag, 1e-10),
+              "binomial_logit deep-tail count-scaled shared: " + show(bl_u_sc));
+
+        const std::vector<int32_t> id_u2 =
+            pack_two_int({kBigN, kBigN}, false, {kBigN, kBigN}, false);
+        const Call bl_u_vec =
+            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_u2, {{746.0, 746.0}},
+                            DensityMode{1, false, false});
+        check(
+            bl_u_vec.error.empty() && bl_u_vec.lp < 0.0 &&
+                bl_u_vec.grad[0][0] > 0.0 && bl_u_vec.grad[0][1] > 0.0 &&
+                rel_close(bl_u_vec.lp, -2.0 * want_mag, 1e-10) &&
+                rel_close(bl_u_vec.grad[0][0], want_mag, 1e-10) &&
+                rel_close(bl_u_vec.grad[0][1], want_mag, 1e-10),
+            "binomial_logit deep-tail count-scaled vector: " + show(bl_u_vec));
+      }
+
+      // Empty-input check order: valid empty inputs return 0, invalid
+      // probabilities still reject, and inconsistent sizes take precedence.
+      {
+        const std::vector<int32_t> id_emp = pack_two_int({}, false, {}, false);
+        const std::vector<int32_t> id_mis = pack_two_int({}, false, {1}, false);
+        for (uint16_t op : {OP_BINOMIAL_LPMF, OP_BINOMIAL_LOGIT_LPMF}) {
+          const double good_t = op == OP_BINOMIAL_LPMF ? 0.5 : 0.0;
+          const double bad_t = op == OP_BINOMIAL_LPMF ? 2.0 : INFINITY;
+          const Call ok_e = run_lpmf_kernel(op, id_emp, {{good_t}},
+                                            DensityMode{1, false, false});
+          check(ok_e.error.empty() && ok_e.lp == 0.0 && ok_e.grad[0][0] == 0.0,
+                "empty binomial valid: " + show(ok_e));
+          const Call bad_p = run_lpmf_kernel(op, id_emp, {{bad_t}},
+                                             DensityMode{1, false, false});
+          check(!bad_p.error.empty() &&
+                    bad_p.error.find("Probability parameter") !=
+                        std::string::npos,
+                "empty binomial invalid prob rejects: " + show(bad_p));
+          const Call bad_sz = run_lpmf_kernel(op, id_mis, {{bad_t}},
+                                              DensityMode{1, false, false});
+          check(!bad_sz.error.empty() &&
+                    bad_sz.error.find("same size") != std::string::npos,
+                "empty binomial inconsistent sizes first: " + show(bad_sz));
+        }
+      }
     }
 
     // Non-propto shared-prob / shared-logit binomial cancellation across 1000

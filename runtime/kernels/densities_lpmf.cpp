@@ -383,17 +383,48 @@ void with_int_group(const IntGroup& g, F&& f) {
   else
     f(Eigen::Map<const Eigen::VectorXi>(g.values, g.count));
 }
-// Tail-stable d/dt [n * log_inv_logit(t) + (trials - n) * log1m_inv_logit(t)]
-// = n * inv_logit(-t) - (trials - n) * inv_logit(t). Avoids catastrophic
-// cancellation of n - trials * exp(log_inv_logit(t)) when n == trials and
-// t > 37 (where exp(log_inv_logit(t)) rounds to 1.0).
-inline double binomial_logit_partial(double n, double trials, double t) {
+// Tail-stable d/dt [n * log_inv_logit(t) + fail * log1m_inv_logit(t)]
+// = n * inv_logit(-t) - fail * inv_logit(t), where fail = trials - n is
+// computed in integer arithmetic before casting to double (so aggregate counts
+// exceeding 2^53 preserve exact failure counts). Also avoids catastrophic
+// cancellation when fail == 0 and t > 37, and avoids exp(-|t|) underflowing
+// before multiplication by large counts when |t| > 709.
+inline double binomial_logit_partial(double n, double fail, double t) {
   if (t >= 0.0) {
+    if (t > 709.0) {
+      const double pos = n > 0.0 ? std::exp(std::log(n) - t) : 0.0;
+      return pos - fail;
+    }
     const double e = std::exp(-t);
-    return (n * e - (trials - n)) / (1.0 + e);
+    return (n * e - fail) / (1.0 + e);
+  }
+  if (t < -709.0) {
+    const double neg = fail > 0.0 ? std::exp(std::log(fail) + t) : 0.0;
+    return n - neg;
   }
   const double e = std::exp(t);
-  return (n - (trials - n) * e) / (1.0 + e);
+  return (n - fail * e) / (1.0 + e);
+}
+
+// Tail-stable n * log_inv_logit(t) + fail * log1m_inv_logit(t) avoiding
+// underflow of log1p(exp(-|t|)) before multiplication by large counts when
+// |t| > 709.
+inline double binomial_logit_lik(double n, double fail, double t, double la,
+                                 double lb) {
+  double term = 0.0;
+  if (n > 0.0) {
+    if (t > 709.0)
+      term -= std::exp(std::log(n) - t);
+    else
+      term += n * la;
+  }
+  if (fail > 0.0) {
+    if (t < -709.0)
+      term -= std::exp(std::log(fail) + t);
+    else
+      term += fail * lb;
+  }
+  return term;
 }
 
 // Element i's value and its one partial, walking stan-math's own branches,
@@ -484,11 +515,12 @@ bool binomial_terms(KernelCtx& ctx, int64_t len, double* values,
     double lp = 0.0, partial = 0.0;
     if constexpr (Logit) {
       if (!one_theta) logs(t);
-      lp = n * la + (trials - n) * lb;
+      const double fail = static_cast<double>(trials - n);
+      lp = binomial_logit_lik(static_cast<double>(n), fail, t, la, lb);
       if (!propto && !skip_norm_in_loop)
         lp += norm ? norm->per_elem[static_cast<size_t>(i)]
                    : stan::math::binomial_coefficient_log(trials, n);
-      partial = binomial_logit_partial(n, trials, t);
+      partial = binomial_logit_partial(static_cast<double>(n), fail, t);
     } else {
       // Only the logs that the outcome uses.
       const auto log_t = [&] { return one_theta ? la : std::log(t); };
@@ -640,21 +672,25 @@ void binomial_scalar_fwd(KernelCtx& ctx, const IntGroups& groups,
     const double lb = stan::math::log1m_inv_logit(t);
     double logp = 0.0;
     if (propto) {
-      logp = sum_n * la + sum_fail * lb;
+      logp = binomial_logit_lik(sum_n, sum_fail, t, la, lb);
     } else if (use_fast_sum) {
-      logp = norm->sum + (sum_n * la + sum_fail * lb);
+      logp = norm->sum + binomial_logit_lik(sum_n, sum_fail, t, la, lb);
     } else if (len == 1) {
       const int ni = g1.at(0), Ni = g2.at(0);
-      logp = coef_at(0, Ni, ni) + (ni * la + (Ni - ni) * lb);
+      logp = coef_at(0, Ni, ni) +
+             binomial_logit_lik(static_cast<double>(ni),
+                                static_cast<double>(Ni - ni), t, la, lb);
     } else {
       logp = pairwise_sum(0, len, [&](int64_t i) {
         const int ni = g1.at(i), Ni = g2.at(i);
-        return coef_at(i, Ni, ni) + (ni * la + (Ni - ni) * lb);
+        return coef_at(i, Ni, ni) +
+               binomial_logit_lik(static_cast<double>(ni),
+                                  static_cast<double>(Ni - ni), t, la, lb);
       });
     }
     ctx.out.data[0] = logp;
     if (active) {
-      ctx.scratch[0] = binomial_logit_partial(sum_n, sum_N, t);
+      ctx.scratch[0] = binomial_logit_partial(sum_n, sum_fail, t);
       ctx.scratch[1] = 1.0;
     }
   } else {
