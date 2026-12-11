@@ -182,7 +182,8 @@ void pass_dense_blas(Module& m, uint32_t fn_idx, PassStats* stats = nullptr);
 // generated code; the adjoint sums of a value read twice per trip may be
 // grouped differently.
 void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
-                               PassStats* stats = nullptr);
+                               PassStats* stats = nullptr,
+                               FpMode mode = FpMode::Default);
 
 // The site of `s`'s call over `rows` rows, when `s` has a rows form that
 // vectorize_loops and pass_reroll_densities batch trips into: OP_CUMSUM,

@@ -8689,7 +8689,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   // vectorized loop (mu[n] += r[J[n]] * Z[n]) as it sees those that the
   // compiler vectorized.
   if (passes.vectorize_for_interp) {
-    pass_vectorize_for_interp(m, fn);
+    pass_vectorize_for_interp(m, fn, nullptr, opt.fp_mode);
     stage("vectorize_for_interp");
   }
   // The rows that pass_reroll_densities and the loop vectorizer batch from

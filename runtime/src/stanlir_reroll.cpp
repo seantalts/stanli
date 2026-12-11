@@ -149,11 +149,15 @@ class Reroller {
     ValueId v;
     bool invariant = false;  // v is one scalar that every lane reads
   };
-  // A chain of Inserts that stores one scalar into every element of a
-  // container once, each Insert the only reader of the one before.
+  // A chain of Inserts that stores one scalar into distinct elements of a
+  // container, each Insert the only reader of the one before.
   struct Chain {
-    std::vector<size_t> at;     // body positions of the Inserts
-    std::vector<ValueId> vals;  // the stored values, in element order
+    ValueId init;
+    std::vector<size_t> at;        // body positions of the Inserts
+    std::vector<int32_t> indices;  // flat index written by each Insert
+    std::vector<ValueId> vals;     // stored values, in chain order
+    int64_t container_len = 0;
+    bool full = false;
   };
   // The lanes of one compound term shape (find_compounds): the body
   // positions of their TargetAdds and the terms that the TargetAdds read.
@@ -224,9 +228,114 @@ class Reroller {
     return 1;
   }
 
+  int rewrite_density_slices(const Chain& chain, Splice& splice) {
+    const size_t m = chain.at.size();
+    std::vector<std::vector<int64_t>> keys(m);
+    std::vector<std::vector<size_t>> owns(m);
+    std::vector<int> dens_count(m, 0);
+    for (size_t k = 0; k < m; ++k) {
+      if (!is_node(chain.vals[k])) continue;
+      bool wide = false;
+      shape(chain.vals[k], keys[k], owns[k], &dens_count[k], &wide);
+    }
+    int rewritten = 0;
+    for (size_t lo = 0; lo < m;) {
+      if (dens_count[lo] == 0) {
+        ++lo;
+        continue;
+      }
+      size_t hi = lo + 1;
+      while (hi < m && dens_count[hi] > 0 && keys[hi] == keys[lo]) ++hi;
+      const size_t len = hi - lo;
+      if ((int64_t)len <= kPlainSumMax) {
+        lo = hi;
+        continue;
+      }
+      std::vector<std::pair<int32_t, size_t>> order;
+      order.reserve(len);
+      for (size_t j = lo; j < hi; ++j) order.emplace_back(chain.indices[j], j);
+      std::sort(order.begin(), order.end());
+      const int32_t run_start = order[0].first;
+      bool contiguous = true;
+      for (size_t r = 0; r < len; ++r)
+        contiguous = contiguous && order[r].first == run_start + (int32_t)r;
+      if (!contiguous) {
+        lo = hi;
+        continue;
+      }
+      std::unordered_set<size_t> slice_ops;
+      size_t min_pos = chain.at[lo];
+      const size_t max_pos = chain.at[hi - 1];
+      for (size_t j = lo; j < hi; ++j) {
+        slice_ops.insert(chain.at[j]);
+        min_pos = std::min(min_pos, chain.at[j]);
+        for (size_t q : owns[j]) {
+          slice_ops.insert(q);
+          min_pos = std::min(min_pos, q);
+        }
+      }
+      bool quiet = true;
+      for (size_t p = min_pos; quiet && p < max_pos; ++p) {
+        if (slice_ops.count(p)) continue;
+        if (barrier(body_ops_[p])) quiet = false;
+      }
+      if (!quiet) {
+        lo = hi;
+        continue;
+      }
+      std::vector<ValueId> ordered_vals(len);
+      for (size_t r = 0; r < len; ++r)
+        ordered_vals[r] = chain.vals[order[r].second];
+      const Pending p = start();
+      const Lanes l = node_lanes(ordered_vals);
+      if (!l.v.valid()) {
+        b_.rollback(p.mark);
+        lo = hi;
+        continue;
+      }
+      const ValueId slice_init = m_.in(m_.op(body_ops_[chain.at[lo]]), 0);
+      const ValueId slice_last = m_.out(m_.op(body_ops_[max_pos]));
+      Type t = m_.type(slice_last);
+      ValueId v = l.v;
+      if (l.invariant)
+        v = b_.broadcast(v, vec_type((int64_t)len, m_.type(v).flags));
+      ValueId res;
+      if ((int64_t)len == chain.container_len) {
+        if (t.rank != 1) {
+          t.flags = (uint8_t)(m_.type(v).flags & kStaticVar);
+          v = b_.reshape(v, t);
+        }
+        res = v;
+      } else {
+        res = b_.insert_run(slice_init, b_.constant_i32(run_start), v);
+      }
+      finish(p, max_pos, splice);
+      replace_uses(slice_last, res);
+      for (size_t q : slice_ops) splice.gone.insert(q);
+      for (size_t j = lo; j < hi; ++j) {
+        Type& dead_t = m_.types[m_.out(m_.op(body_ops_[chain.at[j]])).v];
+        dead_t = Type::scalar(dead_t.elem);
+      }
+      if (trace_)
+        ::stanli::emit_diagnosticf(
+            "reroll: density insert chain x%zu (start=%d/%lld) leaves=%d "
+            "gathers=%d vector_ops=%d",
+            len, run_start, (long long)chain.container_len, leaves_, gathers_,
+            vector_ops_);
+      ++rewritten;
+      lo = hi;
+    }
+    return rewritten;
+  }
+
   int rewrite(const Chain& chain, Splice& splice) {
+    if (const int n = rewrite_density_slices(chain, splice); n > 0) return n;
+    if (!chain.full) return 0;
+    std::vector<ValueId> by_index((size_t)chain.container_len);
+    for (size_t k = 0; k < chain.at.size(); ++k)
+      by_index[(size_t)chain.indices[k]] = chain.vals[k];
     const Pending p = start();
-    const Lanes l = lanes(chain.vals, 0);
+    const Lanes l = lanes(by_index, 0);
     if (!l.v.valid()) {
       b_.rollback(p.mark);
       return 0;
@@ -235,8 +344,7 @@ class Reroller {
     Type t = m_.type(last);
     ValueId v = l.v;
     if (l.invariant)
-      v = b_.broadcast(v,
-                       vec_type((int64_t)chain.vals.size(), m_.type(v).flags));
+      v = b_.broadcast(v, vec_type((int64_t)by_index.size(), m_.type(v).flags));
     if (t.rank != 1) {
       t.flags = (uint8_t)(m_.type(v).flags & kStaticVar);
       v = b_.reshape(v, t);
@@ -247,8 +355,8 @@ class Reroller {
       splice.gone.insert(q);
       // layout_values gives every value of the module storage, read or
       // not: a removed version keeps one element, not the container.
-      Type& t = m_.types[m_.out(m_.op(body_ops_[q])).v];
-      t = Type::scalar(t.elem);
+      Type& dead_t = m_.types[m_.out(m_.op(body_ops_[q])).v];
+      dead_t = Type::scalar(dead_t.elem);
     }
     if (trace_)
       ::stanli::emit_diagnosticf(
@@ -334,31 +442,34 @@ class Reroller {
         if (q >= 0 && insert_at((size_t)q) && uses_[x.v] == 1) continue;
       }
       Chain c;
-      const Type bt = m_.type(m_.in(m_.op(body_ops_[p]), 0));
+      c.init = m_.in(m_.op(body_ops_[p]), 0);
+      const Type bt = m_.type(c.init);
       const int64_t n = bt.size();
-      std::vector<ValueId> by_index((size_t)n);
+      c.container_len = n;
+      std::vector<uint8_t> seen((size_t)n, 0);
       size_t q = p;
       bool ok = true;
       while (true) {
         const Op op = m_.op(body_ops_[q]);
         int32_t i;
         const ValueId v = m_.in(op, op.n_in - 1);
-        if (!linear_index(op, 1, bt, &i) || by_index[(size_t)i].valid() ||
-            !scalar_f64(v)) {
+        if (!linear_index(op, 1, bt, &i) || seen[(size_t)i] || !scalar_f64(v)) {
           ok = false;
           break;
         }
-        by_index[(size_t)i] = v;
+        seen[(size_t)i] = 1;
         c.at.push_back(q);
+        c.indices.push_back(i);
+        c.vals.push_back(v);
         const ValueId y = m_.out(op);
         const int32_t next = consumer_[y.v];
         if (uses_[y.v] != 1 || next < 0 || !insert_at((size_t)next)) break;
         q = (size_t)next;
       }
-      if (!ok || (int64_t)c.at.size() != n || n <= kPlainSumMax ||
-          (size_t)n > kMaxLanes)
+      if (!ok || (int64_t)c.at.size() <= kPlainSumMax ||
+          c.at.size() > kMaxLanes)
         continue;
-      c.vals = std::move(by_index);
+      c.full = (int64_t)c.at.size() == n;
       chains.push_back(std::move(c));
     }
     return chains;

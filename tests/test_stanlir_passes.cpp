@@ -3810,7 +3810,10 @@ void test_reroll_add_chains() {
     run(before, mode, &p);
     expect_count("chain: one poisson call", count_kernel(p, OP_POISSON_LPMF),
                  1);
-    expect_count("chain: lanes concatenated", count(p, OpKind::Concat), 1);
+    expect_count("chain: lanes vectorized without Concat",
+                 count(p, OpKind::Concat), 0);
+    expect_count("chain: one vector Select", count(p, OpKind::Select), 1);
+    expect_count("chain: one vector Cmp", count(p, OpKind::Cmp), 1);
     expect_count("chain: loop kept", count(p, OpKind::For), 1);
     // The vector call adds its terms in its own order.
     check_parity("add chain", before, p, pts, 1e-13);
@@ -6119,6 +6122,310 @@ void test_post_ad_const_fold() {
               found_v3_const);
 }
 
+void test_vectorize_affine_gather_run() {
+  // 1) Partial 1D affine slice s[11..59] and s[10..58] lower to kGatherRun
+  //    without emitting an I32 index-table Const.
+  {
+    constexpr int N = 60;
+    const Prog before = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(N + 1));
+      const ValueId s = b.gather_run(th, i32(b, 0), N);
+      const ValueId sigma = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, N)}));
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF,
+                            DensityMode{0x7, false, false}.byte(), {1, 1, 1}, 1,
+                            {}, nullptr, &site))
+        throw std::runtime_error("no normal_lpdf kernel");
+      site.adjoint_mask = 0x7;
+      const uint32_t sid = b.add_site(std::move(site));
+      b.for_loop(i32(b, 11), i32(b, N - 1), {},
+                 [&](ValueId t, const std::vector<ValueId>&) {
+                   const ValueId st = b.extract(s, {t});
+                   const ValueId sp =
+                       b.extract(s, {b.binary(BinaryOp::ISub, t, i32(b, 1))});
+                   b.target_add(b.call_kernel(sid, {st, sp, sigma},
+                                              {Type::scalar()})[0]);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st, FpMode::Default);
+    expect_count("affine 1D: loop vectorized", count(after, OpKind::For), 0);
+    int run_gathers = 0, table_gathers = 0;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op op = after.m.op(oi);
+      if (op.kind == OpKind::Gather) {
+        if (op.law & kGatherRun)
+          ++run_gathers;
+        else
+          ++table_gathers;
+      }
+    }
+    expect_true("affine 1D: uses kGatherRun", run_gathers >= 2);
+    expect_count("affine 1D: zero table gathers", table_gathers, 0);
+    std::vector<double> pt((size_t)(N + 1));
+    for (int i = 0; i <= N; ++i) pt[(size_t)i] = 0.1 * (i - 20);
+    check_parity("affine 1D", before, after, {pt}, 1e-12);
+    check_parity("affine 1D native", before, after, {pt}, 1e-12, true);
+  }
+  // 2) Contiguous rank-2 column slice M[0..R-1, 2] lowers to kGatherRun.
+  {
+    constexpr int R = 20, C = 4;
+    const Prog before = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(R * C + 1));
+      const ValueId mat =
+          b.reshape(b.gather_run(th, i32(b, 0), R * C), Type::mat(R, C));
+      const ValueId sigma =
+          b.unary(UnaryOp::Exp, b.extract(th, {i32(b, R * C)}));
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF,
+                            DensityMode{0x5, false, false}.byte(), {1, 1, 1}, 1,
+                            {}, nullptr, &site))
+        throw std::runtime_error("no normal_lpdf kernel");
+      site.adjoint_mask = 0x5;
+      const uint32_t sid = b.add_site(std::move(site));
+      b.for_loop(i32(b, 0), i32(b, R - 1), {},
+                 [&](ValueId r, const std::vector<ValueId>&) {
+                   const ValueId x = b.extract(mat, {r, i32(b, 2)});
+                   b.target_add(b.call_kernel(sid, {x, b.constant(0.0), sigma},
+                                              {Type::scalar()})[0]);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    pass_vectorize_for_interp(after.m, after.fn, nullptr, FpMode::Default);
+    expect_count("affine 2D col: loop vectorized", count(after, OpKind::For),
+                 0);
+    int run_gathers = 0, table_gathers = 0;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op op = after.m.op(oi);
+      if (op.kind == OpKind::Gather) {
+        if (op.law & kGatherRun)
+          ++run_gathers;
+        else
+          ++table_gathers;
+      }
+    }
+    expect_true("affine 2D col: uses kGatherRun", run_gathers >= 2);
+    expect_count("affine 2D col: zero table gathers", table_gathers, 0);
+    std::vector<double> pt((size_t)(R * C + 1));
+    for (int i = 0; i <= R * C; ++i) pt[(size_t)i] = -0.3 + 0.05 * i;
+    check_parity("affine 2D col", before, after, {pt}, 1e-12);
+    check_parity("affine 2D col native", before, after, {pt}, 1e-12, true);
+  }
+}
+
+void test_vectorize_sliding_sum() {
+  expect_true("OP_SLIDING_SUM is kBackwardValueFree",
+              has_op_trait(OP_SLIDING_SUM, op_trait::kBackwardValueFree));
+  // Test both Reduce(Sum) (W=11 <= kPlainSumMax) and OP_SUM_VEC (W=40 > 32),
+  // in both Default (exact) and Fast (O(N) sliding window) modes.
+  for (int W : {11, 40}) {
+    const int N = W + 45;
+    const Prog before = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(N + 1));
+      const ValueId s = b.gather_run(th, i32(b, 0), N);
+      const ValueId sigma = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, N)}));
+      KernelSite nsite;
+      if (!bind_kernel_site(OP_NORMAL_LPDF,
+                            DensityMode{0x7, false, false}.byte(), {1, 1, 1}, 1,
+                            {}, nullptr, &nsite))
+        throw std::runtime_error("no normal_lpdf kernel");
+      nsite.adjoint_mask = 0x7;
+      const uint32_t nsid = b.add_site(std::move(nsite));
+      uint32_t sum_sid = 0;
+      if (W > kPlainSumMax) {
+        KernelSite ssite;
+        if (!bind_kernel_site(OP_SUM_VEC, (uint8_t)SumGrouping::InOrder, {W}, 1,
+                              {}, nullptr, &ssite))
+          throw std::runtime_error("no OP_SUM_VEC kernel");
+        ssite.adjoint_mask = 0x1;
+        sum_sid = b.add_site(std::move(ssite));
+      }
+      b.for_loop(i32(b, W), i32(b, N - 1), {},
+                 [&](ValueId t, const std::vector<ValueId>&) {
+                   const ValueId st = b.extract(s, {t});
+                   const ValueId start = b.binary(BinaryOp::ISub, t, i32(b, W));
+                   const ValueId win = b.gather_run(s, start, W);
+                   const ValueId tot =
+                       W > kPlainSumMax
+                           ? b.call_kernel(sum_sid, {win}, {Type::scalar()})[0]
+                           : b.reduce(ReduceOp::Sum, win, SumGrouping::InOrder);
+                   const ValueId mu = b.unary(UnaryOp::Neg, tot);
+                   b.target_add(b.call_kernel(nsid, {st, mu, sigma},
+                                              {Type::scalar()})[0]);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    std::vector<double> pt((size_t)(N + 1));
+    for (int i = 0; i < N; ++i) pt[(size_t)i] = std::sin(0.37 * i) * 0.5;
+    pt[(size_t)N] = -0.2;
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog after = before;
+      pass_vectorize_for_interp(after.m, after.fn, nullptr, mode);
+      const std::string tag = "sliding_sum W=" + std::to_string(W) +
+                              (mode == FpMode::Fast ? " fast" : " default");
+      expect_count(tag + ": loop gone", count(after, OpKind::For), 0);
+      expect_count(tag + ": one OP_SLIDING_SUM",
+                   count_kernel(after, OP_SLIDING_SUM), 1);
+      expect_count(tag + ": one OP_NORMAL_LPDF",
+                   count_kernel(after, OP_NORMAL_LPDF), 1);
+      check_parity(tag, before, after, {pt}, 1e-11);
+      check_parity(tag + " native", before, after, {pt}, 1e-11, true);
+    }
+  }
+}
+
+void test_vectorize_int_density_and_multi_target() {
+  constexpr int N = 24;
+  std::vector<double> y_data((size_t)N);
+  for (int i = 0; i < N; ++i) y_data[(size_t)i] = -0.3 + 0.05 * i;
+  const Prog before = build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::vec(N + 2));
+        const ValueId x = b.gather_run(th, i32(b, 0), N);
+        const ValueId a = b.extract(th, {i32(b, N)});
+        const ValueId c = b.extract(th, {i32(b, N + 1)});
+        const ValueId y = b.data(Type::vec(N), 0);
+        KernelSite nsite;
+        if (!bind_kernel_site(OP_NORMAL_LPDF,
+                              DensityMode{0x2, false, false}.byte(), {1, 1, 1},
+                              1, {}, nullptr, &nsite))
+          throw std::runtime_error("no normal_lpdf kernel");
+        nsite.adjoint_mask = 0x2;
+        const uint32_t nsid = b.add_site(std::move(nsite));
+        KernelSite bsite;
+        if (!bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF,
+                              DensityMode{0x1, false, false}.byte(), {1}, 1,
+                              {1}, nullptr, &bsite))
+          throw std::runtime_error("no bernoulli_logit kernel");
+        bsite.adjoint_mask = 0x1;
+        const uint32_t bsid = b.add_site(std::move(bsite));
+        b.for_loop(
+            i32(b, 0), i32(b, N - 1), {},
+            [&](ValueId i, const std::vector<ValueId>&) {
+              const ValueId yi = b.extract(y, {i});
+              const ValueId xi = b.extract(x, {i});
+              const ValueId cond = b.cmp(CmpOp::Lt, i, i32(b, N / 2));
+              const ValueId shift = b.select(cond, a, c);
+              const ValueId eta = b.binary(BinaryOp::Add, xi, shift);
+              b.target_add(b.call_kernel(nsid, {yi, a, b.constant(1.5)},
+                                         {Type::scalar()})[0]);
+              b.target_add(b.call_kernel(bsid, {eta}, {Type::scalar()})[0]);
+              return std::vector<ValueId>{};
+            });
+      },
+      y_data);
+  std::vector<double> pt((size_t)(N + 2));
+  for (int i = 0; i < N + 2; ++i) pt[(size_t)i] = -0.5 + 0.07 * i;
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    Prog after = before;
+    pass_vectorize_for_interp(after.m, after.fn, nullptr, mode);
+    const std::string tag = std::string("int_dens_multi_ta ") +
+                            (mode == FpMode::Fast ? "fast" : "default");
+    expect_count(tag + ": loop gone", count(after, OpKind::For), 0);
+    expect_count(tag + ": one bernoulli_logit",
+                 count_kernel(after, OP_BERNOULLI_LOGIT_LPMF), 1);
+    expect_count(tag + ": one normal_lpdf", count_kernel(after, OP_NORMAL_LPDF),
+                 1);
+    expect_count(tag + ": two TargetAdds", count(after, OpKind::TargetAdd), 2);
+    check_parity(tag, before, after, {pt}, 1e-12);
+    check_parity(tag + " native", before, after, {pt}, 1e-12, true);
+  }
+}
+
+void test_licm_reject_hoisting() {
+  // 1) Non-empty loop with a preceding loop-varying If{Reject}: both
+  //    then-arm and else-arm loop-invariant Reject guards hoist out.
+  {
+    constexpr int N = 16;
+    const Prog before = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(N + 1));
+      const ValueId y = b.gather_run(th, i32(b, 0), N);
+      const ValueId sigma = b.extract(th, {i32(b, N)});
+      b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                 [&](ValueId i, const std::vector<ValueId>&) {
+                   const ValueId yi = b.extract(y, {i});
+                   b.if_else(
+                       b.cmp(CmpOp::Ne, yi, yi),
+                       [&] {
+                         b.reject("y is NaN");
+                         return std::vector<ValueId>{};
+                       },
+                       [&] { return std::vector<ValueId>{}; });
+                   // Then-arm invariant Reject guard.
+                   b.if_else(
+                       b.cmp(CmpOp::Le, sigma, b.constant(0.0)),
+                       [&] {
+                         b.reject("sigma <= 0");
+                         return std::vector<ValueId>{};
+                       },
+                       [&] { return std::vector<ValueId>{}; });
+                   // Else-arm invariant Reject guard.
+                   b.if_else(
+                       b.cmp(CmpOp::Lt, sigma, b.constant(100.0)),
+                       [&] { return std::vector<ValueId>{}; },
+                       [&] {
+                         b.reject("sigma >= 100");
+                         return std::vector<ValueId>{};
+                       });
+                   b.target_add(b.binary(BinaryOp::Div, yi, sigma));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    PassOptions opt;
+    pass_const_fold_and_licm(after.m, after.fn, opt);
+    const auto loop = find_op(after, OpKind::For);
+    expect_true("reject hoist: loop exists", loop.has_value());
+    if (loop) {
+      const RegionId body = loop->region_id(0);
+      expect_count("reject hoist: only 1 Reject left inside loop",
+                   count_in(after.m, body, OpKind::Reject, -1, true), 1);
+    }
+    expect_count("reject hoist: total 3 Rejects preserved",
+                 count(after, OpKind::Reject), 3);
+    std::vector<double> ok_pt((size_t)(N + 1), 0.5);
+    ok_pt[N] = 2.0;
+    std::vector<double> bad_lo = ok_pt;
+    bad_lo[N] = -1.0;
+    std::vector<double> bad_hi = ok_pt;
+    bad_hi[N] = 200.0;
+    check_parity("reject hoist", before, after, {ok_pt, bad_lo, bad_hi}, 1e-12);
+    check_parity("reject hoist native", before, after, {ok_pt, bad_lo, bad_hi},
+                 1e-12, true);
+  }
+  // 2) Preceding Print blocks hoisting of an invariant Reject guard.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId sigma = b.param(Type::scalar());
+      b.for_loop(i32(b, 0), i32(b, 3), {},
+                 [&](ValueId, const std::vector<ValueId>&) {
+                   b.print("step", {sigma});
+                   b.if_else(
+                       b.cmp(CmpOp::Le, sigma, b.constant(0.0)),
+                       [&] {
+                         b.reject("sigma <= 0");
+                         return std::vector<ValueId>{};
+                       },
+                       [&] { return std::vector<ValueId>{}; });
+                   b.target_add(sigma);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+    const auto loop = find_op(after, OpKind::For);
+    expect_true("reject print barrier: loop exists", loop.has_value());
+    if (loop) {
+      expect_count(
+          "reject print barrier: Reject stays inside loop",
+          count_in(after.m, loop->region_id(0), OpKind::Reject, -1, true), 1);
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -6194,6 +6501,11 @@ int main() {
       {"lpmf_norm_cache", test_lpmf_norm_cache},
       {"loop_data_hoist_and_spec", test_loop_data_hoist_and_spec},
       {"post_ad_const_fold", test_post_ad_const_fold},
+      {"vectorize_affine_gather_run", test_vectorize_affine_gather_run},
+      {"vectorize_sliding_sum", test_vectorize_sliding_sum},
+      {"vectorize_int_density_and_multi_target",
+       test_vectorize_int_density_and_multi_target},
+      {"licm_reject_hoisting", test_licm_reject_hoisting},
   };
   for (const auto& c : cases) {
     const int before = failures;

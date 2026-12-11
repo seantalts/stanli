@@ -909,7 +909,8 @@ inline double logistic_slope(double u, double y) {
 // log_sum_exp, log_diff_exp, multiply_log or log_mix on containers.
 #define STANLI_PASS_OPCODE_LIST(X) \
   X(OP_FUSED_GLM_GATHER)           \
-  X(OP_SPECIAL_ELEMENTWISE)
+  X(OP_SPECIAL_ELEMENTWISE)        \
+  X(OP_SLIDING_SUM)
 
 // The large-size forms of dense kernels, which call the system BLAS and
 // LAPACK in a STANLI_ACCELERATE build (stanli/dense_blas.hpp). Only
@@ -1150,6 +1151,7 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     case OP_LOG_DIFF_EXP:
     case OP_SUM_ROWS:
     case OP_SEGMENT_SUM:
+    case OP_SLIDING_SUM:
       return op_trait::kBackwardValueFree;
 
     case OP_PROD_VEC:

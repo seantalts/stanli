@@ -6658,20 +6658,37 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let cd = self.cell(oi, o, dst)?;
                 let (cm, sm) = (self.vm(cnd), self.vm(seed));
                 let want = o.aux != 0;
-                self.each(n, &mut |l, i| {
-                    let cv = l.ld(cm, bix(lc, i));
-                    let nz = l.nonzero(cv);
-                    let hit = if want {
-                        nz
-                    } else {
-                        l.b.ins().bxor_imm_u(nz, 1)
-                    };
-                    l.cold_if(hit, false, |l| {
-                        let x = l.ld(sm, i);
-                        l.acc(cd, bix(ld, i), x);
-                        Ok(())
-                    })
-                })?;
+                if ld == 1 && self.fold_comp(cd).is_none() {
+                    self.each_holding(n, &[cd], &mut |l, i| {
+                        let cv = l.ld(cm, bix(lc, i));
+                        let nz = l.nonzero(cv);
+                        let hit = if want {
+                            nz
+                        } else {
+                            l.b.ins().bxor_imm_u(nz, 1)
+                        };
+                        l.cold_if(hit, false, |l| {
+                            let x = l.ld(sm, i);
+                            l.acc(cd, Ix::C(0), x);
+                            Ok(())
+                        })
+                    })?;
+                } else {
+                    self.each(n, &mut |l, i| {
+                        let cv = l.ld(cm, bix(lc, i));
+                        let nz = l.nonzero(cv);
+                        let hit = if want {
+                            nz
+                        } else {
+                            l.b.ins().bxor_imm_u(nz, 1)
+                        };
+                        l.cold_if(hit, false, |l| {
+                            let x = l.ld(sm, i);
+                            l.acc(cd, bix(ld, i), x);
+                            Ok(())
+                        })
+                    })?;
+                }
             }
             adj::UNARY_RULE => self.unary_rule(oi, o)?,
             adj::BINARY_RULE => self.binary_rule(oi, o)?,
