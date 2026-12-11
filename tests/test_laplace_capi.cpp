@@ -470,14 +470,19 @@ void test_pathfinder_mean() {
               rc != 0 && err[0] != '\0');
 
   err[0] = '\0';
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, -1, 10, mean.data(), nullptr,
+                                        nullptr, &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects negative chain_id",
+              rc != 0 && err[0] != '\0');
+
+  err[0] = '\0';
   rc = stanli_pathfinder_mean_with_poll(m, 1u, 0, 10, mean.data(), nullptr,
                                         nullptr, &interrupted, err, sizeof err);
-  expect_true("pathfinder_mean rejects chain_id == 0",
-              rc != 0 && err[0] != '\0');
+  expect_true("pathfinder_mean accepts chain_id == 0", rc == 0);
 
   stanli_model_free(m);
 
-  // Zero-parameter model (n == 0).
+  // Zero-parameter model (n == 0): succeeds cleanly with null mean_out.
   stanli_model* empty_m =
       from_stan("parameters {} generated quantities { real z = 1.0; }", "{}");
   if (empty_m) {
@@ -486,8 +491,8 @@ void test_pathfinder_mean() {
     rc = stanli_pathfinder_mean_with_poll(empty_m, 1u, 1, 10, nullptr, nullptr,
                                           nullptr, &interrupted, err,
                                           sizeof err);
-    expect_true("pathfinder_mean fails cleanly on zero-parameter model",
-                rc != 0 && err[0] != '\0' && interrupted == 0);
+    expect_true("pathfinder_mean succeeds cleanly on zero-parameter model",
+                rc == 0 && interrupted == 0);
     stanli_model_free(empty_m);
   }
 
