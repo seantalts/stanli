@@ -169,6 +169,28 @@ using PrologueFn = bool (*)(const double* x, double* pre);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
 }
 
+// Unchecked (noexcept) 64-lane log1p and pow for FOR_BLOCK SIMD lowering.
+[[gnu::noinline]] inline void block_log1p_unchecked(const double* in,
+                                                    double* out,
+                                                    int nb) noexcept {
+#if defined(__x86_64__) && !defined(__AVX2__)
+  for (int i = 0; i < nb; ++i) out[i] = std::log1p(in[i]);
+#else
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).log1p();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
+#endif
+}
+
+[[gnu::noinline]] inline void block_pow(const double* a, const double* b,
+                                        double* out, int nb) noexcept {
+  for (int i = 0; i < nb; ++i) out[i] = std::pow(a[i], b[i]);
+}
+
 // log1m of a block's lanes through Eigen's packet log1p(-x). Stan Math's
 // log1m throws for x > 1: when a lane is above, the lanes run the scalar op
 // in order, which raises the first one's error.

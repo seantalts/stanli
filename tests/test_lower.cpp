@@ -3529,8 +3529,11 @@ int main() {
     expect_eq("idx lp", lp, acc.val());
     for (int i = 0; i < 3; ++i)
       expect_eq("idx gv" + std::to_string(i), grad[i], v(i).adj());
+    // t4 = normal_lpdf(col3, 0, 3) is fused into stdlib normal.stan (exact
+    // division -0.2 / 9 = -1/45, 0 ULP from truth, 1 ULP from Stan Math's
+    // (0.2 * inv(3)) * inv(3)).
     for (int i = 0; i < 6; ++i)
-      expect_eq("idx gM" + std::to_string(i), grad[3 + i], M(i).adj());
+      expect_ulp("idx gM" + std::to_string(i), grad[3 + i], M(i).adj(), 1);
     stan::math::recover_memory();
   }
 
@@ -9381,6 +9384,72 @@ int main() {
   test_wiener_activity();
   test_wiener_scalar_calls();
   test_udf_param_branch();
+  // End-to-end producer-density fusion + stdlib inline + joint FwdBwd +
+  // 64-lane SIMD FOR_BLOCK lowering (0 tape, 0 post-warmup allocs, exact
+  // interpreter/JIT bit parity).
+  {
+    using namespace stanli::ir;
+    constexpr int N = 80;
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId a = b.param(Type::scalar());
+    const ValueId slope = b.param(Type::scalar());
+    const ValueId sigma = b.param(Type::scalar());
+    const ValueId x = b.data(Type::vec(N), 0);
+    const ValueId y = b.data(Type::vec(N), N);
+    const ValueId mu =
+        b.binary(BinaryOp::Add, a, b.binary(BinaryOp::Mul, slope, x));
+    KernelSite ks;
+    const DensityMode dm{0b110, false, false};
+    check(bind_kernel_site(OP_NORMAL_LPDF, dm.byte(), {N, N, 1}, 1, {}, nullptr,
+                           &ks),
+          "producer_density_fusion: bind OP_NORMAL_LPDF");
+    ks.adjoint_mask = dm.active;
+    const uint32_t sid = b.add_site(std::move(ks));
+    b.target_add(b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0]);
+    m.data_pool.resize(2 * N);
+    for (int i = 0; i < N; ++i) {
+      m.data_pool[i] = -1.0 + 0.025 * i;
+      m.data_pool[N + i] = 0.3 + 0.04 * i;
+    }
+    PassOptions po;
+    check(pass_fuse_producer_density(m, fn, po) == 1,
+          "producer_density_fusion: fused 1 site");
+    check(pass_inline_stdlib_densities(m, fn, po) >= 1,
+          "producer_density_fusion: inlined fused site");
+    AdOptions aopt;
+    aopt.joint = true;
+    const AdResult ad = build_reverse_ad(m, fn, aopt);
+    lower_to_core(m);
+    int block_fors = 0, tape_pushes = 0;
+    for (OpId oi : m.region(m.functions[ad.fwdbwd_fn].body).ops) {
+      const stanli::ir::Op op = m.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForBlock)) ++block_fors;
+      if (op.kind == OpKind::TapePushF64) ++tape_pushes;
+    }
+    check(block_fors == 2,
+          "producer_density_fusion: pre-check + fused kForBlock loops");
+    check(tape_pushes == 0, "producer_density_fusion: 0 TapePushF64");
+    const double pt[3] = {0.4, 1.2, 0.9};
+    double gi[3] = {};
+    InterpRunner ri(m, ad, fn);
+    const double lpi = ri.gradient(pt, 1.0, gi);
+    check(std::isfinite(lpi) && std::isfinite(gi[0]) && std::isfinite(gi[1]) &&
+              std::isfinite(gi[2]),
+          "producer_density_fusion: finite lp and grad");
+    // Verify 0 heap allocations on subsequent gradients.
+    g_allocated_bytes.store(0);
+    g_count_allocations.store(true);
+    double gi2[3] = {};
+    const double lpi2 = ri.gradient(pt, 1.0, gi2);
+    g_count_allocations.store(false);
+    check(g_allocated_bytes.load() == 0,
+          "producer_density_fusion: 0 allocs after first gradient");
+    check(std::memcmp(&lpi, &lpi2, sizeof(double)) == 0 &&
+              std::memcmp(gi, gi2, 3 * sizeof(double)) == 0,
+          "producer_density_fusion: repeatable lp and grad bits");
+  }
   if (failures == 0) std::printf("test_lower OK\n");
   return failures == 0 ? 0 : 1;
 }

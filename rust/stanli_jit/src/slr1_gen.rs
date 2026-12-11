@@ -308,7 +308,11 @@ pub mod fns {
     pub const BULK_ADD_ADJ: u32 = 45;
     pub const BULK_GATHER: u32 = 46;
     pub const BULK_SCATTER_ADD: u32 = 47;
-    pub const COUNT: u32 = 48;
+    pub const BLOCK_LOG: u32 = 48;
+    pub const BLOCK_EXP: u32 = 49;
+    pub const BLOCK_LOG1P: u32 = 50;
+    pub const BLOCK_POW: u32 = 51;
+    pub const COUNT: u32 = 52;
 }
 
 pub mod special {

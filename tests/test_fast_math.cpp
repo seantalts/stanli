@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,7 @@ struct Run {
   int bernoulli_in_loops = 0;
   int normal = 0;
   int normal_in_loops = 0;
+  int block_loops = 0;
   int quadratic = 0;
   double lp = 0;
   std::vector<double> grad;
@@ -51,6 +53,8 @@ Run run(const std::string& name, const CompileOptions& options) {
   r.normal = count_opcode(cm.program, OP_NORMAL_LPDF);
   r.normal_in_loops =
       testutil::count_direct_calls(cm.program, OP_NORMAL_LPDF).inside;
+  for (const ir::Op& o : testutil::direct_ops(cm.program))
+    if (o.kind == ir::OpKind::For && (o.law & ir::kForBlock)) ++r.block_loops;
   r.quadratic = count_opcode(cm.program, OP_LINEAR_GAUSSIAN_LPDF);
   Executor ex(std::move(cm.program));
   const int64_t n = ex.n_params();
@@ -121,8 +125,9 @@ void test_active_duplicates_merge() {
 }
 
 // The fusion on its own. The default tier vectorizes the loop into one
-// call (pass_vectorize_for_interp), whose gradient agrees with Stan Math's
-// loop of scalar calls on vars. Fast
+// call (pass_vectorize_for_interp), which pass_fuse_producer_density then
+// fuses with the mu * x[n] + mu producer into one block loop whose gradient
+// agrees with Stan Math's loop of scalar calls on vars. Fast
 // mode unrolls the small density loop (pass_unroll_density_loops) for the
 // observation collapse, which test_observations_collapse checks; with the
 // collapse switched off, its gradient still agrees.
@@ -136,8 +141,9 @@ void test_shared_parameter_fuses() {
   const Run fast = run("fast_math_shared", on);
   test_unsetenv("STANLI_NO_COLLAPSE");
   expect_true("default options match explicit false", same_bits(base, slow));
-  expect_true("default fuses the loop",
-              slow.normal == 1 && slow.normal_in_loops == 0);
+  expect_true("default fuses the loop", slow.normal == 0 &&
+                                            slow.normal_in_loops == 0 &&
+                                            slow.block_loops >= 1);
   expect_true("default fused gradient matches Stan Math",
               close(slow, shared_reference()));
   expect_true("fast gradient without the collapse matches default",
@@ -157,10 +163,189 @@ void test_observations_collapse() {
   on.fast_math = true;
   const Run slow = run("fast_math_shared", off);
   const Run fast = run("fast_math_shared", on);
+  expect_true(
+      "default fuses the loop into block loops",
+      slow.normal == 0 && slow.normal_in_loops == 0 && slow.block_loops >= 1);
   expect_true("default has no quadratic form", slow.quadratic == 0);
   expect_true("fast collapses the fused density",
               fast.normal == 0 && fast.quadratic == 1);
   expect_true("fast collapsed gradient matches default", close(fast, slow));
+}
+
+// Unrolled scalar density runs that pass_collapse leaves uncollapsed must
+// still be rerolled in fast-math mode so downstream GLM fusion and the JIT
+// see the compact vector/rows form instead of thousands of scalar calls.
+void test_uncollapsed_densities_reroll() {
+  CompileOptions off, on;
+  on.fast_math = true;
+  const std::string stem = "tests/fixtures/partial_credit_glm_unrolled";
+  const DataMap data = DataMap::from_json(slurp(stem + ".json"));
+  const std::string mir = slurp(stem + ".mir");
+  CompiledModel slow_cm = compile_model(mir, data, 1, off);
+  CompiledModel fast_cm = compile_model(mir, data, 1, on);
+  expect_true(
+      "default rerolls and fuses unrolled categorical_lpmf",
+      count_opcode(slow_cm.program, OP_CATEGORICAL) == 0 &&
+          count_opcode(slow_cm.program, OP_CATEGORICAL_LOGIT_GLM_LPMF) > 0);
+  expect_true(
+      "fast rerolls and fuses uncollapsed categorical_lpmf",
+      count_opcode(fast_cm.program, OP_CATEGORICAL) == 0 &&
+          count_opcode(fast_cm.program, OP_CATEGORICAL_LOGIT_GLM_LPMF) > 0);
+
+  auto eval_at = [](Executor& ex, double scale, double shift) {
+    Run r;
+    const int64_t n = ex.n_params();
+    r.grad.assign((size_t)n, 0.0);
+    for (int64_t i = 0; i < n; ++i)
+      ex.params_data()[i] =
+          shift + scale * (0.3 - 0.45 * (double)(i % 3) + 0.1 * (double)i);
+    r.lp = ex.gradient(r.grad.data());
+    return r;
+  };
+
+  Executor slow_ex(std::move(slow_cm.program));
+  Executor fast_ex(std::move(fast_cm.program));
+  const std::pair<double, double> points[] = {
+      {1.0, 0.0}, {-0.75, 0.25}, {2.0, -1.1}};
+  for (const auto& [scale, shift] : points) {
+    expect_true(
+        "fast uncollapsed reroll gradient matches default",
+        close(eval_at(fast_ex, scale, shift), eval_at(slow_ex, scale, shift)));
+  }
+
+  // With GLM fusion disabled, fast-math must still reroll the uncollapsed
+  // scalar categorical_lpmf calls into the same compact batched count as
+  // default mode and match gradients across points.
+  if (!skip_without_debug_switches("STANLI_DISABLE_FUSED_GLM")) {
+    test_setenv("STANLI_DISABLE_FUSED_GLM", "1");
+    CompiledModel slow_noglm = compile_model(mir, data, 1, off);
+    CompiledModel fast_noglm = compile_model(mir, data, 1, on);
+    test_unsetenv("STANLI_DISABLE_FUSED_GLM");
+    const int slow_cat = count_opcode(slow_noglm.program, OP_CATEGORICAL);
+    const int fast_cat = count_opcode(fast_noglm.program, OP_CATEGORICAL);
+    expect_true(
+        "fast rerolls uncollapsed categorical_lpmf with GLM fusion off",
+        count_opcode(fast_noglm.program, OP_CATEGORICAL_LOGIT_GLM_LPMF) == 0 &&
+            slow_cat > 0 && fast_cat == slow_cat);
+    Executor slow_ng_ex(std::move(slow_noglm.program));
+    Executor fast_ng_ex(std::move(fast_noglm.program));
+    for (const auto& [scale, shift] : points) {
+      expect_true("fast no-GLM reroll gradient matches default",
+                  close(eval_at(fast_ng_ex, scale, shift),
+                        eval_at(slow_ng_ex, scale, shift)));
+    }
+  }
+}
+
+void test_fast_math_unread_nan_and_domain_errors() {
+  CompileOptions off, on;
+  on.fast_math = true;
+
+  // Unread active op producing Inf -> 0 * Inf = NaN adjoint must be preserved
+  // through the fast-math pipeline (collapse, reroll, deferred FMA).
+  // Stan source:
+  //   parameters { real x; }
+  //   transformed parameters { real unread = x / (x - x); }
+  //   model { target += normal_lpdf(0.0 | x, 1.0); }
+  const std::string unread_nan_mir =
+      "STANLI5:AAAAAAAAAAAEAAAAAAEAAAB4AAUAAABTUmVhbAAAAAAAAAAAAAAAAAABBAELAAA"
+      "ARm5SZWFkUGFyYW0AAAAAAAAAAgAAPgAAAChGblJlYWRQYXJhbSAoY29uc3RyYWluIElkZW5"
+      "0aXR5KSAoZGltcyAoKSkgKG1lbV9wYXR0ZXJuIEFvUykpAQAAAAAACAAAAElkZW50aXR5AAA"
+      "AAAAAAAAABgAAAHVucmVhZAAFAAAAU1JlYWwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEGAAA"
+      "AdW5yZWFkAAAAAAQACAAAAERpdmlkZV9fAAACAAAAAAEAAAB4AAACAAAAAAAABAAHAAAATWl"
+      "udXNfXwAAAgAAAAABAAAAeAAAAgAAAAAAAAABAAAAeAAAAgAAAAAAAAACAAAAAAAAAAIAAAA"
+      "AAAAAAAAAAwEAAAACBAALAAAAbm9ybWFsX2xwZGYCAAMAAAACAAAAAAAAAAAAAgEAAAAAAAA"
+      "BAAAAeAAAAgAAAAAAAAIAAAAAAADwPwACAQAAAAAAAAIAAAAAAAAAAAAAAAAAAAUAAAAAAQA"
+      "AAHgABQAAAFNSZWFsAAAAAAAAAAAAAAAAAQEEAQsAAABGblJlYWRQYXJhbQAAAAAAAAACAAA"
+      "+AAAAKEZuUmVhZFBhcmFtIChjb25zdHJhaW4gSWRlbnRpdHkpIChkaW1zICgpKSAobWVtX3B"
+      "hdHRlcm4gQW9TKSkBAAAAAAAIAAAASWRlbnRpdHkAAAAAAAAAAAAGAAAAdW5yZWFkAAUAAAB"
+      "TUmVhbAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAACAEMAAAARm5Xcml0ZVBhcmFtAAAAAAACAAA"
+      "BAAAAeAAAAgEAAAAAAAAAAAABBgAAAHVucmVhZAAAAAAEAAgAAABEaXZpZGVfXwAAAgAAAAA"
+      "BAAAAeAAAAgAAAAAAAAQABwAAAE1pbnVzX18AAAIAAAAAAQAAAHgAAAIAAAAAAAAAAQAAAHg"
+      "AAAIAAAAAAAAAAgAAAAAAAAACAAAAAAAAAAAAAAYAHQAAAGVtaXRfdHJhbnNmb3JtZWRfcGF"
+      "yYW1ldGVyc19fAAABAQAAAAAAAQAAAAMBAAAACAEMAAAARm5Xcml0ZVBhcmFtAAAAAAACAAA"
+      "GAAAAdW5yZWFkAAACAQAAAAAAAAAAAAAAAAAAAAAAAwAAAAUAAAAAAAAAAgAAAAEAAAB4AAU"
+      "AAABTUmVhbAAAAAAAAAAAAAAAAAAAAAAGAAAAdW5yZWFkAQUAAABTUmVhbAAAAAAAAAAAAAA"
+      "AAAAAAAADAAAAAAEAAAB4AAUAAABTUmVhbAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAEKAAA"
+      "ARm5SZWFkRGF0YQADAAAAAAEAAAB4AAACAQAAAAAAAAkAAABjb250ZXh0X18AAAEBAAAAAAA"
+      "DAQAAAHgAAgEAAAAAAAAAAAAACAEMAAAARm5Xcml0ZVBhcmFtAAAAAAACAQAAAAAACAAAAEl"
+      "kZW50aXR5AAEAAAB4AAACAQAAAAAAAAAAAAAAAAA=";
+  {
+    CompiledModel slow_cm = compile_model(unread_nan_mir, DataMap{}, 1, off);
+    CompiledModel fast_cm = compile_model(unread_nan_mir, DataMap{}, 1, on);
+    Executor slow_ex(std::move(slow_cm.program));
+    Executor fast_ex(std::move(fast_cm.program));
+    double gs = 0.0, gf = 0.0;
+    slow_ex.params_data()[0] = 0.5;
+    fast_ex.params_data()[0] = 0.5;
+    const double lps = slow_ex.gradient(&gs);
+    const double lpf = fast_ex.gradient(&gf);
+    expect_true("unread NaN adjoint preserved in default mode",
+                std::isfinite(lps) && std::isnan(gs));
+    expect_true("unread NaN adjoint preserved in fast-math mode",
+                std::isfinite(lpf) && std::isnan(gf));
+  }
+
+  // Unused density call with an invalid scale must still throw a domain error
+  // in fast-math mode.
+  // Stan source:
+  //   parameters { real x; real sigma; }
+  //   model {
+  //     real unused = normal_lpdf(0.0 | x, sigma);
+  //     target += -0.5 * x * x - 0.5 * sigma * sigma;
+  //   }
+  const std::string unused_domain_mir =
+      "STANLI5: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";
+  {
+    CompiledModel slow_cm = compile_model(unused_domain_mir, DataMap{}, 1, off);
+    CompiledModel fast_cm = compile_model(unused_domain_mir, DataMap{}, 1, on);
+    Executor slow_ex(std::move(slow_cm.program));
+    Executor fast_ex(std::move(fast_cm.program));
+    auto throws_domain = [](Executor& ex) {
+      double g[2] = {0.0, 0.0};
+      ex.params_data()[0] = 0.25;
+      ex.params_data()[1] = -1.0;
+      try {
+        (void)ex.gradient(g);
+        return false;
+      } catch (const std::domain_error&) {
+        return true;
+      }
+    };
+    expect_true("unused density domain error thrown in default mode",
+                throws_domain(slow_ex));
+    expect_true("unused density domain error thrown in fast-math mode",
+                throws_domain(fast_ex));
+  }
 }
 
 }  // namespace
@@ -169,5 +354,7 @@ int main() {
   test_active_duplicates_merge();
   test_shared_parameter_fuses();
   test_observations_collapse();
+  test_uncollapsed_densities_reroll();
+  test_fast_math_unread_nan_and_domain_errors();
   return finish("test_fast_math");
 }

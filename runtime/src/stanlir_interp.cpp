@@ -11,8 +11,10 @@
 #include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_profile.hpp>
+#include "../kernels/stdlib_density.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <climits>
 #include <cstdlib>
@@ -553,6 +555,12 @@ struct Skips {
 struct BlockRun {
   int64_t n = 0, lane = -1;
   bool reverse = false;
+  bool simd_math = false;
+  // Scratch of block_simd_eligible.
+  std::vector<uint8_t> simd_vals, simd_defined;
+  std::vector<int64_t> simd_cells, simd_affine, simd_cint, simd_shadow;
+  std::vector<std::pair<int64_t, int64_t>> simd_comp;
+  std::vector<std::array<int64_t, 3>> simd_index;
   std::vector<int64_t> voff, coff;
   std::vector<double> vbank, cbank;
   std::vector<uint8_t> dead;
@@ -588,9 +596,11 @@ struct BlockRun {
     double* vals;
     int64_t len;
     double* comp;  // a kCompensated op's: added compensated
+    bool ow;       // a kAdjOverwrite op's: overwrites cell instead of adding
   };
   size_t op_held = 0;     // held entries of the op running on a lane
   bool op_folds = false;  // that op is kCompensated
+  bool op_ow = false;     // that op is kAdjOverwrite
   std::vector<Rec> recs;
   std::vector<double> rec_vals;
   std::vector<uint8_t> rec_masks;
@@ -639,7 +649,9 @@ struct BlockRun {
   std::vector<uint8_t> target_masks;
   // Scratch of exec_block_for, kept between loops: the map entries and the
   // plans that a loop sets (cleared when it ends), and its region walks.
-  std::vector<uint32_t> set, planned, regions, read;
+  std::vector<uint32_t> set, planned, regions;
+  std::vector<int64_t> read_offs, shadow_offs;
+  std::vector<std::pair<int64_t, int64_t>> local_cells, multi_ranges;
   std::vector<ValueId> added, shadowed, region_values;
   std::vector<uint8_t> all;
   std::vector<double> saved;
@@ -852,7 +864,7 @@ class ExecT {
   bool block_extract(const Op& op, const uint8_t* mask);
   void block_masked_cells(OpId oi, const Op& op, const uint8_t* mask);
   bool block_later(const Op& op) const;
-  void flush_block(ExecT<true, kProf>& lanes);
+  void flush_block(ExecT<true, kProf>& lanes, int64_t stop_i);
   void record_shadows(OpId oi, const Op& op, const uint8_t* mask);
   bool block_local(ValueId v) const { return blk_->voff[v.v] >= 0; }
   bool block_cell(ValueId v) const { return blk_->coff[v.v] >= 0; }
@@ -880,7 +892,8 @@ class ExecT {
       const int64_t len = m_.types[v.v].size();
       double* t = b.hold(len);
       std::fill_n(t, len, -0.0);
-      b.held.push_back({cell, t, len, b.op_folds ? comp_of(v) : nullptr});
+      b.held.push_back(
+          {cell, t, len, b.op_folds ? comp_of(v) : nullptr, b.op_ow});
       return t;
     }
   }
@@ -950,7 +963,26 @@ inline int32_t ExecT<kBlk, kProf>::exec(OpId oi, const Op& op) {
       const ValueId x = in(op, 0), y = out(op);
       const double* xv = V(x);
       double* yv = V(y);
-      for (int64_t n = 0, len = L(y); n < len; ++n)
+      const int64_t len = L(y);
+      if constexpr (kBlk) {
+        if (blk_ && blk_->simd_math && len == stanli::stdlib::kB &&
+            (op.flags & kMayThrow) == 0) {
+          const auto uop = (UnaryOp)op.sub;
+          if (uop == UnaryOp::Log) {
+            stanli::stdlib::block_log(xv, yv, stanli::stdlib::kB);
+            return 0;
+          }
+          if (uop == UnaryOp::Exp) {
+            stanli::stdlib::block_exp(xv, yv, stanli::stdlib::kB);
+            return 0;
+          }
+          if (uop == UnaryOp::Log1p && op.aux == 0) {
+            stanli::stdlib::block_log1p_unchecked(xv, yv, stanli::stdlib::kB);
+            return 0;
+          }
+        }
+      }
+      for (int64_t n = 0; n < len; ++n)
         yv[n] = unary_value((UnaryOp)op.sub, op.aux, xv[n]);
       return 0;
     }
@@ -1816,7 +1848,10 @@ int32_t ExecT<kBlk, kProf>::exec_for(OpId oi, const Op& op) {
           (op.law & kForReverse)
               ? (int64_t)V(in(op, 0))[0]
               : (int64_t)V(in(op, 1))[0] - (int64_t)V(in(op, 0))[0] + 1;
-      if (trip >= kMinBlockTrips) return exec_block_for(oi, op);
+      if (trip >= kMinBlockTrips) {
+        const int32_t rc = exec_block_for(oi, op);
+        if (rc >= 0) return rc;
+      }
     }
   }
   const Region& body = m_.region(op, 0);
@@ -1975,6 +2010,7 @@ void ExecT<kBlk, kProf>::block_lanes(OpId oi, const Op& op,
   const size_t first = b.held.size(), at = b.ranges.size();
   b.ranges.resize(at + 2 * (size_t)b.n, first);
   b.op_folds = (op.flags & kCompensated) != 0;
+  b.op_ow = (op.flags & kAdjOverwrite) != 0;
   for (int64_t i = 0; i < b.n; ++i) {
     const int64_t l = b.reverse ? b.n - 1 - i : i;
     if (!mask[(size_t)l] || b.dead[(size_t)l]) continue;
@@ -2032,7 +2068,18 @@ void ExecT<kBlk, kProf>::record_shadows(OpId oi, const Op& op,
                       b.rec_masks.size(), 0, oi,
                       (op.flags & kCompensated) ? comp_of(v) : nullptr});
     b.rec_vals.insert(b.rec_vals.end(), lanes, lanes + b.n);
-    b.rec_masks.insert(b.rec_masks.end(), mask, mask + b.n);
+    const size_t rbase = b.rec_masks.size();
+    b.rec_masks.resize(rbase + (size_t)b.n);
+    const bool is_select = (AdjMode)op.sub == AdjMode::SelectRoute;
+    const double* cv = is_select ? V(in(op, 1)) : nullptr;
+    const int64_t sc = is_select && block_local(in(op, 1)) ? 1 : 0;
+    const bool want = op.aux != 0;
+    for (int64_t l = 0; l < b.n; ++l)
+      b.rec_masks[rbase + (size_t)l] =
+          (mask[l] && !b.dead[(size_t)l] &&
+           (!is_select || (cv[l * sc] != 0.0) == want))
+              ? 1
+              : 0;
     std::fill_n(lanes, b.n, -0.0);
   }
 }
@@ -2351,25 +2398,35 @@ OpId ExecT<kBlk, kProf>::run_block(const Region& r, const uint8_t* mask) {
           // Not from the prefilled frame: the lanes live in the block's bank.
           std::fill_n(V(out(op)), b.n, m_.pool[op.aux]);
           break;
-        case kTarget:
+        case kTarget: {
           // A value from outside the loop (a constant that the recorder
           // shares) adds all its elements on each live trip.
           b.targets.push_back({V(in(op, 0)), b.target_masks.size(),
                                (op.flags & kCompensated) != 0,
                                block_local(in(op, 0)) ? 0 : L(in(op, 0))});
-          b.target_masks.insert(b.target_masks.end(), mask, mask + b.n);
+          const size_t tbase = b.target_masks.size();
+          b.target_masks.resize(tbase + (size_t)b.n);
+          for (int64_t l = 0; l < b.n; ++l)
+            b.target_masks[tbase + (size_t)l] =
+                (mask[l] && !b.dead[(size_t)l]) ? 1 : 0;
           break;
+        }
         case kTape:
           block_tape(op, mask);
           break;
         case kExtract:
           if (!block_extract(op, mask)) block_lanes(oi, op, mask);
           break;
-        case kLater:
+        case kLater: {
           b.recs.push_back(
               {Block::kLater, nullptr, 0, b.rec_masks.size(), 0, oi});
-          b.rec_masks.insert(b.rec_masks.end(), mask, mask + b.n);
+          const size_t rbase = b.rec_masks.size();
+          b.rec_masks.resize(rbase + (size_t)b.n);
+          for (int64_t l = 0; l < b.n; ++l)
+            b.rec_masks[rbase + (size_t)l] =
+                (mask[l] && !b.dead[(size_t)l]) ? 1 : 0;
           break;
+        }
         case kVector: {
           if (live < b.n &&
               (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjAccum)) {
@@ -2414,7 +2471,8 @@ OpId ExecT<kBlk, kProf>::run_block(const Region& r, const uint8_t* mask) {
 // lane in trip order (exec_block_for). The ops that run now (kLater) see
 // the shadows' own cells.
 template <bool kBlk, bool kProf>
-void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes) {
+void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes,
+                                     int64_t stop_i) {
   Block& b = *lanes.blk_;
   for (const auto& sh : b.shadows) b.coff[sh.v.v] = -1;
   b.flushing = true;
@@ -2425,9 +2483,9 @@ void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes) {
       b.lane = -1;
     }
   } restore{b};
-  for (int64_t i = 0; i < b.n; ++i) {
+  const int64_t limit = stop_i < b.n ? stop_i + 1 : b.n;
+  for (int64_t i = 0; i < limit; ++i) {
     const int64_t l = b.reverse ? b.n - 1 - i : i;
-    if (b.dead[(size_t)l]) continue;
     for (const Block::Rec& r : b.recs) {
       switch (r.kind) {
         case Block::kLanes:
@@ -2442,7 +2500,9 @@ void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes) {
                       e = b.ranges[r.at + 2 * (size_t)l + 1];
                h < e; ++h) {
             const Block::Held& a = b.held[h];
-            if (a.comp)
+            if (a.ow)
+              std::copy_n(a.vals, a.len, a.cell);
+            else if (a.comp)
               for (int64_t k = 0; k < a.len; ++k)
                 fold_add(a.cell[k], a.vals[k], a.comp[k]);
             else
@@ -2459,6 +2519,481 @@ void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes) {
     }
   }
   for (const auto& sh : b.shadows) b.coff[sh.v.v] = sh.lanes - b.cbank.data();
+}
+
+// Whether a block loop's full 64-lane blocks use the stdlib::block_* math
+// functions. This is the decision of rust/stanli_jit/src/lower.rs
+// analyze_block_simd (whether the JIT runs the body as SIMD blocks, which call
+// the same functions), rule for rule, so that both engines give the same bits.
+// Cells are compared by adjoint storage offset, as the JIT does, so that
+// values sharing a cell get the same answer. The JIT's extra refusals (an Fma
+// with no native or contracted form, ToI32 without native rounding) occur
+// only on x86-64 builds without AVX2, where block_* math is libm lane by lane.
+bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
+                         BlockRun& blk) {
+  constexpr int64_t kNo = std::numeric_limits<int64_t>::min();
+  const Region& body = m.regions[body_reg];
+  if (body.ops.empty() || body.ops.size() > 256 || body.args.size() != 1)
+    return false;
+  const ValueId iv_val = body.args[0];
+  const auto len = [&](ValueId v) { return (int64_t)m.types[v.v].size(); };
+  if (len(iv_val) != 1) return false;
+  const auto has_c = [&](ValueId v) {
+    return v.v < fn.val_to_adj_cell.size() && fn.val_to_adj_cell[v.v] != kNone;
+  };
+  const auto adj_offset = [&](ValueId v) -> int64_t {
+    if (!has_c(v)) return kNo;
+    const uint32_t c = fn.val_to_adj_cell[v.v];
+    if (c >= fn.adj_cell_offset.size()) return kNo;
+    const int64_t at = fn.adj_cell_offset[c];
+    if (at < 0 || at + len(v) > fn.n_adj) return kNo;
+    return at;
+  };
+  const auto comp_offset = [&](ValueId v) -> int64_t {
+    if (!has_c(v) || fn.comp_cell.empty()) return kNo;
+    const uint32_t ci = fn.val_to_adj_cell[v.v];
+    if (ci >= fn.comp_cell.size()) return kNo;
+    const uint32_t ec = fn.comp_cell[ci];
+    if (ec == kNone || ec >= fn.adj_cell_offset.size()) return kNo;
+    return fn.adj_cell_offset[ec];
+  };
+  auto is_empty = [&](uint32_t r) {
+    const auto& rops = m.regions[r].ops;
+    return rops.empty() ||
+           (rops.size() == 1 && m.op(rops[0]).kind == OpKind::Yield &&
+            m.op(rops[0]).n_in == 0);
+  };
+  auto is_reject_only = [&](uint32_t r) {
+    bool has_rej = false;
+    for (OpId oi : m.regions[r].ops) {
+      const Op x = m.op(oi);
+      if (x.kind == OpKind::Reject)
+        has_rej = true;
+      else if (x.kind == OpKind::Const ||
+               (x.kind == OpKind::Yield && x.n_in == 0)) {
+      } else
+        return false;
+    }
+    return has_rej;
+  };
+
+  // Values of the body (an Extract's base must come from outside), values
+  // defined by its ops, the offsets of its own cells, each value's affine
+  // offset from the induction variable and each integer constant.
+  std::vector<uint8_t>& body_vals = blk.simd_vals;
+  std::vector<uint8_t>& defined = blk.simd_defined;
+  std::vector<int64_t>& cells = blk.simd_cells;
+  std::vector<int64_t>& aff = blk.simd_affine;
+  std::vector<int64_t>& cint = blk.simd_cint;
+  body_vals.assign(m.types.size(), 0);
+  defined.assign(m.types.size(), 0);
+  aff.assign(m.types.size(), kNo);
+  cint.assign(m.types.size(), kNo);
+  cells.clear();
+  const auto is_cell = [&](int64_t off) {
+    return std::binary_search(cells.begin(), cells.end(), off);
+  };
+  const auto add_cell = [&](int64_t off) {
+    const auto it = std::lower_bound(cells.begin(), cells.end(), off);
+    if (it == cells.end() || *it != off) cells.insert(it, off);
+  };
+  body_vals[iv_val.v] = 1;
+  aff[iv_val.v] = 0;
+
+  const auto note_outs = [&](const Op& x) {
+    for (int k = 0; k < x.n_out; ++k) {
+      const ValueId y = m.out(x, k);
+      if (len(y) != 1) return false;
+      defined[y.v] = 1;
+      if (has_c(y)) {
+        const int64_t off = adj_offset(y);
+        if (off == kNo) return false;
+        add_cell(off);
+      }
+    }
+    return true;
+  };
+  for (OpId oi : body.ops) {
+    const Op x = m.op(oi);
+    if (!note_outs(x)) return false;
+    if (x.kind == OpKind::If && x.n_regions == 2 && x.n_out > 0)
+      for (uint32_t r = x.first_region; r < x.first_region + 2; ++r)
+        for (OpId ri : m.regions[r].ops)
+          if (!note_outs(m.op(ri))) return false;
+  }
+  for (OpId oi : body.ops) {
+    const Op x = m.op(oi);
+    if (x.kind == OpKind::AdjZero && x.n_in == 1) {
+      const ValueId v = m.in(x, 0);
+      if (len(v) != 1 || !defined[v.v]) return false;
+      const int64_t off = adj_offset(v);
+      if (off == kNo) return false;
+      add_cell(off);
+    }
+    if (x.kind == OpKind::AdjRead && x.n_in == 1) {
+      const int64_t off = adj_offset(m.in(x, 0));
+      if (off == kNo || !is_cell(off)) return false;
+    }
+  }
+
+  // The tiles of values other than the induction variable.
+  size_t n_vals = 0;
+  const auto check_pure = [&](uint32_t r) {
+    const auto& rops = m.regions[r].ops;
+    if (rops.empty() || rops.size() > 32) return false;
+    for (size_t i = 0; i < rops.size(); ++i) {
+      const Op x = m.op(rops[i]);
+      if (x.kind == OpKind::Yield) return i + 1 == rops.size();
+      if (x.flags & kMayThrow) return false;
+      const auto lens1 = [&] {
+        for (int k = 0; k < x.n_in; ++k)
+          if (len(m.in(x, k)) != 1) return false;
+        for (int k = 0; k < x.n_out; ++k)
+          if (len(m.out(x, k)) != 1) return false;
+        return true;
+      };
+      switch (x.kind) {
+        case OpKind::Const:
+          if (x.n_out != 1 || !lens1()) return false;
+          body_vals[m.out(x, 0).v] = 1;
+          continue;
+        case OpKind::Unary: {
+          const auto u = (UnaryOp)x.sub;
+          if (x.n_in != 1 || x.n_out != 1 || !lens1() ||
+              (u != UnaryOp::Neg && u != UnaryOp::Fabs && u != UnaryOp::Sqrt &&
+               u != UnaryOp::Square && u != UnaryOp::Inv &&
+               u != UnaryOp::INeg && u != UnaryOp::Not))
+            return false;
+          break;
+        }
+        case OpKind::Binary: {
+          const auto b = (BinaryOp)x.sub;
+          if (x.n_in != 2 || x.n_out != 1 || !lens1() ||
+              (b != BinaryOp::Add && b != BinaryOp::Sub && b != BinaryOp::Mul &&
+               b != BinaryOp::Div && b != BinaryOp::IAdd &&
+               b != BinaryOp::ISub && b != BinaryOp::IMul &&
+               b != BinaryOp::And && b != BinaryOp::Or))
+            return false;
+          break;
+        }
+        case OpKind::Ternary:
+          if (x.n_in != 3 || x.n_out != 1 || !lens1() ||
+              (TernaryOp)x.sub != TernaryOp::Fma)
+            return false;
+          break;
+        case OpKind::Cmp:
+          if (x.n_in != 2 || x.n_out != 1 || !lens1() ||
+              x.sub > (uint16_t)CmpOp::Ne)
+            return false;
+          break;
+        case OpKind::Select:
+          if (x.n_in != 3 || x.n_out != 1 || !lens1()) return false;
+          break;
+        case OpKind::Cast:
+          // CastOp::ToI32 may throw on NaN/out-of-range, so do not admit it
+          // in a pure If arm.
+          if (x.n_in != 1 || x.n_out != 1 || !lens1() ||
+              ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1))
+            return false;
+          break;
+        default:
+          return false;
+      }
+      body_vals[m.out(x, 0).v] = 1;
+      ++n_vals;
+    }
+    return false;
+  };
+
+  // An affine offset constant must be an exact i32 (see lower.rs).
+  const auto int_const = [](double c) -> int64_t {
+    if (std::isfinite(c) && c == std::trunc(c) &&
+        c >= (double)std::numeric_limits<int32_t>::min() &&
+        c <= (double)std::numeric_limits<int32_t>::max())
+      return (int64_t)c;
+    return kNo;
+  };
+  // The offset of each write to a shadow (a scalar cell from outside the
+  // loop), and the compensation offset of each shadow's first compensated
+  // write.
+  std::vector<int64_t>& shadow = blk.simd_shadow;
+  std::vector<std::pair<int64_t, int64_t>>& comp_first = blk.simd_comp;
+  shadow.clear();
+  comp_first.clear();
+  // Indexed outer destinations: (offset, length, affine offset).
+  std::vector<std::array<int64_t, 3>>& index = blk.simd_index;
+  index.clear();
+  bool seen_direct_outer = false;
+  size_t work = 0;
+  const auto lens = [&](const Op& x, int first, int count) {
+    for (int k = first; k < first + count; ++k)
+      if (len(m.in(x, k)) != 1) return false;
+    return true;
+  };
+  for (OpId oi : body.ops) {
+    const Op x = m.op(oi);
+    switch (x.kind) {
+      case OpKind::Const: {
+        if (x.n_out != 1) return false;
+        const ValueId y = m.out(x, 0);
+        body_vals[y.v] = 1;
+        cint[y.v] = int_const(m.pool[x.aux]);
+        break;
+      }
+      case OpKind::Yield:
+        if (x.n_in != 0) return false;
+        break;
+      case OpKind::Unary: {
+        if (x.n_in != 1 || x.n_out != 1 || (x.flags & kMayThrow) ||
+            !lens(x, 0, 1))
+          return false;
+        const auto u = (UnaryOp)x.sub;
+        if (u != UnaryOp::Neg && u != UnaryOp::Fabs && u != UnaryOp::Sqrt &&
+            u != UnaryOp::Square && u != UnaryOp::Inv && u != UnaryOp::INeg &&
+            u != UnaryOp::Not && u != UnaryOp::Log && u != UnaryOp::Exp &&
+            !(u == UnaryOp::Log1p && x.aux == 0))
+          return false;
+        body_vals[m.out(x, 0).v] = 1;
+        ++n_vals;
+        ++work;
+        break;
+      }
+      case OpKind::Binary: {
+        if (x.n_in != 2 || x.n_out != 1 || (x.flags & kMayThrow) ||
+            !lens(x, 0, 2))
+          return false;
+        const ValueId a = m.in(x, 0), b = m.in(x, 1), y = m.out(x, 0);
+        const auto bop = (BinaryOp)x.sub;
+        if (bop != BinaryOp::Add && bop != BinaryOp::Sub &&
+            bop != BinaryOp::Mul && bop != BinaryOp::Div &&
+            bop != BinaryOp::IAdd && bop != BinaryOp::ISub &&
+            bop != BinaryOp::IMul && bop != BinaryOp::And &&
+            bop != BinaryOp::Or && bop != BinaryOp::Pow)
+          return false;
+        if (bop == BinaryOp::IAdd && aff[a.v] != kNo && cint[b.v] != kNo)
+          aff[y.v] = (int64_t)(int32_t)((uint32_t)(int32_t)aff[a.v] +
+                                        (uint32_t)(int32_t)cint[b.v]);
+        else if (bop == BinaryOp::IAdd && cint[a.v] != kNo && aff[b.v] != kNo)
+          aff[y.v] = (int64_t)(int32_t)((uint32_t)(int32_t)cint[a.v] +
+                                        (uint32_t)(int32_t)aff[b.v]);
+        else if (bop == BinaryOp::ISub && aff[a.v] != kNo && cint[b.v] != kNo)
+          aff[y.v] = (int64_t)(int32_t)((uint32_t)(int32_t)aff[a.v] -
+                                        (uint32_t)(int32_t)cint[b.v]);
+        body_vals[y.v] = 1;
+        ++n_vals;
+        ++work;
+        break;
+      }
+      case OpKind::Ternary:
+        if (x.n_in != 3 || x.n_out != 1 || (TernaryOp)x.sub != TernaryOp::Fma ||
+            !lens(x, 0, 3))
+          return false;
+        body_vals[m.out(x, 0).v] = 1;
+        ++n_vals;
+        ++work;
+        break;
+      case OpKind::Cmp:
+        if (x.n_in != 2 || x.n_out != 1 || x.sub > (uint16_t)CmpOp::Ne ||
+            !lens(x, 0, 2))
+          return false;
+        body_vals[m.out(x, 0).v] = 1;
+        ++n_vals;
+        ++work;
+        break;
+      case OpKind::Select:
+        if (x.n_in != 3 || x.n_out != 1 || !lens(x, 0, 3)) return false;
+        body_vals[m.out(x, 0).v] = 1;
+        ++n_vals;
+        ++work;
+        break;
+      case OpKind::Cast:
+        if (x.n_in != 1 || x.n_out != 1) return false;
+        if ((CastOp)x.sub == CastOp::ToI32 && seen_direct_outer) return false;
+        if (!lens(x, 0, 1) ||
+            ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1 &&
+             (CastOp)x.sub != CastOp::ToI32))
+          return false;
+        body_vals[m.out(x, 0).v] = 1;
+        ++n_vals;
+        ++work;
+        break;
+      case OpKind::Extract: {
+        if (seen_direct_outer || x.n_in != 2 || x.n_out != 1) return false;
+        const ValueId base = m.in(x, 0);
+        if (body_vals[base.v] || len(m.in(x, 1)) != 1) return false;
+        if (len(base) > std::numeric_limits<int32_t>::max()) return false;
+        body_vals[m.out(x, 0).v] = 1;
+        ++n_vals;
+        ++work;
+        break;
+      }
+      case OpKind::CheckIndex:
+        if (seen_direct_outer || x.n_in != 1 || x.n_out != 1 || !lens(x, 0, 1))
+          return false;
+        body_vals[m.out(x, 0).v] = 1;
+        ++n_vals;
+        break;
+      case OpKind::If: {
+        // A branch bit pushed per trip is a tape effect that the JIT's SIMD
+        // schedules do not reproduce.
+        if (x.n_in != 1 || x.n_regions != 2 || (x.law & kIfPushBit) ||
+            !lens(x, 0, 1))
+          return false;
+        const uint32_t rt = x.first_region, re = x.first_region + 1;
+        if (x.n_out == 0) {
+          if (seen_direct_outer) return false;
+          if (!((is_reject_only(rt) && is_empty(re)) ||
+                (is_empty(rt) && is_reject_only(re))))
+            return false;
+        } else {
+          if (!check_pure(rt) || !check_pure(re)) return false;
+          for (int k = 0; k < x.n_out; ++k) body_vals[m.out(x, k).v] = 1;
+          n_vals += (size_t)x.n_out;
+          ++work;
+        }
+        break;
+      }
+      case OpKind::TargetAdd:
+        if (x.n_in != 1 || !lens(x, 0, 1)) return false;
+        ++work;
+        break;
+      case OpKind::AdjZero: {
+        if (x.n_in != 1) return false;
+        const ValueId v = m.in(x, 0);
+        const int64_t off = adj_offset(v);
+        if (off == kNo || !defined[v.v] || !is_cell(off)) return false;
+        break;
+      }
+      case OpKind::AdjRead: {
+        if (x.n_in != 1 || x.n_out != 1) return false;
+        const int64_t off = adj_offset(m.in(x, 0));
+        if (off == kNo || !is_cell(off)) return false;
+        body_vals[m.out(x, 0).v] = 1;
+        ++n_vals;
+        break;
+      }
+      case OpKind::AdjAccum: {
+        // An overwriting write (kAdjOverwrite) stores instead of adding; the
+        // JIT's SIMD schedules only add.
+        if (x.flags & kAdjOverwrite) return false;
+        ++work;
+        const bool comp = (x.flags & kCompensated) != 0;
+        const bool is_assign = (AdjMode)x.sub == AdjMode::Assign;
+        // A destination is the body's own cell (by storage offset) or a
+        // scalar cell from outside the loop, which gets a shadow.
+        const auto reg_dst = [&](ValueId d) {
+          const int64_t off = adj_offset(d);
+          if (off == kNo) return false;
+          if (is_cell(off)) return defined[d.v] != 0;
+          if (is_assign || len(d) != 1) return false;
+          // Compensated writes to one shadow must share its compensation.
+          if (comp) {
+            const int64_t coff = comp_offset(d);
+            const auto it =
+                std::find_if(comp_first.begin(), comp_first.end(),
+                             [&](const auto& s) { return s.first == off; });
+            if (it == comp_first.end())
+              comp_first.push_back({off, coff});
+            else if (it->second != coff)
+              return false;
+          }
+          shadow.push_back(off);
+          return true;
+        };
+        switch ((AdjMode)x.sub) {
+          case AdjMode::Whole:
+          case AdjMode::Assign:
+            if (x.n_in != 2 || !lens(x, 1, 1) || !reg_dst(m.in(x, 0)))
+              return false;
+            break;
+          case AdjMode::Lp:
+            if (x.n_in != 1 || !reg_dst(m.in(x, 0))) return false;
+            break;
+          case AdjMode::SelectRoute:
+            if (x.n_in != 3 || !lens(x, 1, 2) || !reg_dst(m.in(x, 0)))
+              return false;
+            break;
+          case AdjMode::Index: {
+            if (x.n_in != 3 || comp) return false;
+            // AdjAccum::Index operand order: (dst, val, idx).
+            const ValueId d = m.in(x, 0), v = m.in(x, 1), idx = m.in(x, 2);
+            const int64_t d_off = adj_offset(d);
+            if (d_off == kNo) return false;
+            if (len(d) <= 1 || len(d) > std::numeric_limits<int32_t>::max() ||
+                len(idx) != 1 || len(v) != 1 || aff[idx.v] == kNo)
+              return false;
+            index.push_back({d_off, len(d), aff[idx.v]});
+            seen_direct_outer = true;
+            break;
+          }
+          case AdjMode::UnaryRule: {
+            if (x.n_in < 4) return false;
+            const auto u = (UnaryOp)(x.aux & 0xFFFFu);
+            if (u != UnaryOp::Neg && u != UnaryOp::Exp && u != UnaryOp::Log &&
+                u != UnaryOp::Log1p && u != UnaryOp::Sqrt &&
+                u != UnaryOp::Square && u != UnaryOp::Inv &&
+                u != UnaryOp::Fabs && u != UnaryOp::Floor &&
+                u != UnaryOp::Ceil && u != UnaryOp::Trunc &&
+                u != UnaryOp::Round && u != UnaryOp::INeg &&
+                u != UnaryOp::Not && u != UnaryOp::IAbs)
+              return false;
+            if (!lens(x, 1, 3) || !reg_dst(m.in(x, 0))) return false;
+            break;
+          }
+          case AdjMode::BinaryRule: {
+            if (x.n_in < 6) return false;
+            const auto bop = (BinaryOp)(x.aux & 0xFFFFu);
+            if (bop != BinaryOp::Add && bop != BinaryOp::Sub &&
+                bop != BinaryOp::Mul && bop != BinaryOp::Div)
+              return false;
+            if (!lens(x, 2, 4)) return false;
+            const bool act_a = ((x.aux >> 16) & 1u) != 0;
+            const bool act_b = ((x.aux >> 17) & 1u) != 0;
+            if (act_a && !reg_dst(m.in(x, 0))) return false;
+            if (act_b && !reg_dst(m.in(x, 1))) return false;
+            break;
+          }
+          case AdjMode::TernaryRule: {
+            if (x.n_in < 8 || (TernaryOp)(x.aux & 0xFFFFu) != TernaryOp::Fma)
+              return false;
+            if (!lens(x, 3, 5)) return false;
+            const bool act_a = ((x.aux >> 16) & 1u) != 0;
+            const bool act_b = ((x.aux >> 17) & 1u) != 0;
+            const bool act_c = ((x.aux >> 18) & 1u) != 0;
+            if (act_a && !reg_dst(m.in(x, 0))) return false;
+            if (act_b && !reg_dst(m.in(x, 1))) return false;
+            if (act_c && !reg_dst(m.in(x, 2))) return false;
+            break;
+          }
+          default:
+            return false;
+        }
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  // An indexed destination may not overlap the body's cells, a shadow, or
+  // another indexed destination at a different effective offset.
+  for (size_t a = 0; a < index.size(); ++a) {
+    const int64_t ioff = index[a][0], iend = ioff + index[a][1];
+    for (int64_t c : cells)
+      if (c >= ioff && c < iend) return false;
+    for (int64_t s : shadow)
+      if (s >= ioff && s < iend) return false;
+    for (size_t b = a + 1; b < index.size(); ++b) {
+      const int64_t joff = index[b][0], jend = joff + index[b][1];
+      if (ioff < jend && joff < iend &&
+          ioff + index[a][2] != joff + index[b][2])
+        return false;
+    }
+  }
+  if (work == 0) return false;
+  // The JIT's stack budget: value tiles, the induction variable, cells,
+  // shadows and two scratch tiles, 512 bytes each.
+  const size_t n_tiles = n_vals + 1 + cells.size() + shadow.size() + 2;
+  return n_tiles * 512 <= 512 * 1024;
 }
 
 template <bool kBlk, bool kProf>
@@ -2492,6 +3027,12 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
     if (body.args.size() != 1 || op.n_out != 0)
       throw std::logic_error("StanLIR: a block loop carries values");
   }
+  b.simd_math = !b.reverse && (op.law & kLoopPushTrip) == 0 &&
+                trip >= kBlockLanes &&
+                lo >= std::numeric_limits<int32_t>::min() &&
+                lo <= std::numeric_limits<int32_t>::max() &&
+                trip <= (int64_t)std::numeric_limits<int32_t>::max() - lo + 1 &&
+                block_simd_eligible(m_, fn_, op.first_region, b);
   const int64_t B = kBlockLanes;
   struct Reset {
     Block& b;
@@ -2512,6 +3053,23 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
   const auto scalar = [&](ValueId v) {
     if (m_.types[v.v].size() != 1)
       throw std::logic_error("StanLIR: a block loop's value is not a scalar");
+  };
+  b.local_cells.clear();
+  const auto assign_local_cell = [&](ValueId v) {
+    if (b.coff[v.v] >= 0 || !has_cell(v)) return;
+    scalar(v);
+    const int64_t off = fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
+    for (const auto& [co, to] : b.local_cells) {
+      if (co == off) {
+        b.coff[v.v] = to;
+        set.push_back(v.v);
+        return;
+      }
+    }
+    const int64_t to = nc++ * B;
+    b.local_cells.push_back({off, to});
+    b.coff[v.v] = to;
+    set.push_back(v.v);
   };
   std::vector<uint32_t>& regions = b.regions;
   regions.assign(1, op.first_region);
@@ -2544,11 +3102,7 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
           set.push_back(y.v);
         }
       }
-      if (x.kind == OpKind::AdjZero && x.n_in >= 1 && b.coff[in(x, 0).v] < 0) {
-        scalar(in(x, 0));
-        b.coff[in(x, 0).v] = nc++ * B;
-        set.push_back(in(x, 0).v);
-      }
+      if (x.kind == OpKind::AdjZero && x.n_in >= 1) assign_local_cell(in(x, 0));
     }
   }
   // In the reverse sweep, the cells of the forward body's values; in a fused
@@ -2569,24 +3123,33 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
           fwd.push_back(x.first_region + (uint32_t)k);
         for (int k = 0; k < x.n_out; ++k) vs.push_back(out(x, k));
       }
-      for (ValueId v : vs)
-        if (b.coff[v.v] < 0 && has_cell(v)) {
-          scalar(v);
-          b.coff[v.v] = nc++ * B;
-          set.push_back(v.v);
-        }
+      for (ValueId v : vs) assign_local_cell(v);
     }
   }
   // Each cell of size one from outside the loop that the reverse sweep adds
   // to gets a lane per trip (a shadow), summed into the cell after the
-  // block, unless the sweep also reads it.
+  // block, unless the sweep also reads, overwrites, or aliases it.
   std::vector<ValueId>& shadowed = b.shadowed;
   shadowed.clear();
   if (b.reverse || has_adj) {
-    std::vector<uint32_t>& read = b.read;
+    std::vector<int64_t>& read_offs = b.read_offs;
+    std::vector<int64_t>& shadow_offs = b.shadow_offs;
     std::vector<ValueId>& added = b.added;
-    read.clear();
+    read_offs.clear();
+    shadow_offs.clear();
     added.clear();
+    const auto cell_off = [&](ValueId v) -> int64_t {
+      return fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
+    };
+    std::vector<std::pair<int64_t, int64_t>>& multi_ranges = b.multi_ranges;
+    multi_ranges.clear();
+    const auto record_multi = [&](ValueId v) {
+      const int64_t sz = m_.types[v.v].size();
+      if (sz > 1) {
+        const int64_t off = cell_off(v);
+        multi_ranges.push_back({off, off + sz});
+      }
+    };
     std::vector<uint32_t>& rs = b.regions;
     rs.assign(1, op.first_region);
     while (!rs.empty()) {
@@ -2596,20 +3159,78 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
         const Op x = m_.op(oi);
         for (int k = 0; k < x.n_regions; ++k)
           rs.push_back(x.first_region + (uint32_t)k);
-        if (x.kind == OpKind::AdjRead) read.push_back(in(x, 0).v);
-        if (x.kind == OpKind::AdjAccum)
+        if (x.kind == OpKind::AdjZero && x.n_in >= 1 && has_cell(in(x, 0))) {
+          record_multi(in(x, 0));
+        }
+        if (x.kind == OpKind::AdjRead && has_cell(in(x, 0))) {
+          const ValueId v = in(x, 0);
+          const int64_t off = cell_off(v);
+          record_multi(v);
+          read_offs.push_back(off);
+          if (b.coff[v.v] < 0 && m_.types[v.v].size() == 1) {
+            for (const auto& [co, to] : b.local_cells) {
+              if (co == off) {
+                b.coff[v.v] = to;
+                set.push_back(v.v);
+                break;
+              }
+            }
+          }
+        }
+        if (x.kind == OpKind::AdjAccum) {
+          const bool no_shadow_op = (x.flags & kAdjOverwrite) != 0 ||
+                                    (AdjMode)x.sub == AdjMode::Assign;
           for (int k = 0; k < 3 && k < x.n_in; ++k)
-            if (adj_writes(x, k)) added.push_back(in(x, k));
+            if (adj_writes(x, k) && has_cell(in(x, k))) {
+              const ValueId v = in(x, k);
+              const int64_t off = cell_off(v);
+              record_multi(v);
+              if (no_shadow_op) read_offs.push_back(off);
+              added.push_back(v);
+            }
+        }
       }
     }
-    std::sort(read.begin(), read.end());
-    for (ValueId v : added)
-      if (!std::binary_search(read.begin(), read.end(), v.v) &&
-          b.coff[v.v] < 0 && has_cell(v) && m_.types[v.v].size() == 1) {
-        b.coff[v.v] = nc++ * B;
-        set.push_back(v.v);
-        shadowed.push_back(v);
+    // If any multi-element cell overlaps a local scalar cell, the local tile
+    // would alias part of the outer cell; fall back to the scalar loop.
+    for (const auto& [lo_r, hi_r] : multi_ranges)
+      for (const auto& [co, to] : b.local_cells)
+        if (lo_r <= co && co < hi_r) return -1;
+    for (const auto& [co, to] : b.local_cells) read_offs.push_back(co);
+    std::sort(read_offs.begin(), read_offs.end());
+    // Any outer offset written through two distinct ValueIds stays unshadowed
+    // (runs via kLater in exact trip order).
+    for (ValueId v : added) {
+      if (b.coff[v.v] >= 0) continue;
+      if (m_.types[v.v].size() != 1) continue;
+      const int64_t off = cell_off(v);
+      bool matched_local = false;
+      for (const auto& [co, to] : b.local_cells) {
+        if (co == off) {
+          b.coff[v.v] = to;
+          set.push_back(v.v);
+          matched_local = true;
+          break;
+        }
       }
+      if (matched_local) continue;
+      bool overlaps_multi = false;
+      for (const auto& [lo_r, hi_r] : multi_ranges)
+        if (lo_r <= off && off < hi_r) {
+          overlaps_multi = true;
+          break;
+        }
+      if (overlaps_multi ||
+          std::binary_search(read_offs.begin(), read_offs.end(), off))
+        continue;
+      if (std::find(shadow_offs.begin(), shadow_offs.end(), off) !=
+          shadow_offs.end())
+        continue;
+      shadow_offs.push_back(off);
+      b.coff[v.v] = nc++ * B;
+      set.push_back(v.v);
+      shadowed.push_back(v);
+    }
   }
   b.vbank.assign((size_t)(nv * B), 0.0);
   b.cbank.assign((size_t)(nc * B), 0.0);
@@ -2626,7 +3247,8 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
     b.n = std::min(B, trip - s);
     b.dead.assign((size_t)b.n, 0);
     b.ndead = 0;
-    // A block with a failed lane ends the loop; Reset clears err.
+    // A block that fails without succeeding on scalar replay ends the loop;
+    // successful scalar replay clears err before continuing to the next block.
     if (b.err.size() < (size_t)b.n) b.err.resize((size_t)b.n);
     // -0.0, so that adding a lane that no op wrote leaves a cell's bits.
     for (const auto& sh : b.shadows) std::fill_n(sh.lanes, b.n, -0.0);
@@ -2646,30 +3268,69 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
     }
     g_block_runs.fetch_add(1, std::memory_order_relaxed);
     b.all.assign((size_t)b.n, 1);
+    // The tape's tops before the block, for a scalar replay of it.
+    const int64_t f64_top0 = f_.tape.f64_top, bit_top0 = f_.tape.bit_top,
+                  trip_top0 = f_.tape.trip_top;
     lanes.run_block(body, b.all.data());
+    // Find the first failing trip in the scalar loop's order (if any).
+    int64_t stop_i = b.n;
+    if (b.ndead) {
+      for (int64_t i = 0; i < b.n; ++i) {
+        const int64_t l = b.reverse ? b.n - 1 - i : i;
+        if (b.err[(size_t)l]) {
+          stop_i = i;
+          break;
+        }
+      }
+    }
+    // When block_* SIMD math was active, or the block pushed to the tape
+    // (lane by lane, op by op, and for trips after the failing one), and a
+    // lane failed, replay the failing block in scalar trip order: failure
+    // prefixes then use scalar libm and the scalar loop's tape, matching the
+    // JIT's scalar code bit-for-bit. A block loop's body has no print, RNG
+    // draw or other effect besides the target, adjoints and tape (see
+    // mark_block_loops), and the block has flushed none of those yet.
+    const bool taped = f_.tape.f64_top != f64_top0 ||
+                       f_.tape.bit_top != bit_top0 ||
+                       f_.tape.trip_top != trip_top0;
+    if ((b.simd_math || (taped && !b.reverse)) && stop_i < b.n) {
+      // Drop what the block pushed to the tape: the replay pushes it again,
+      // trip by trip.
+      f_.tape.f64_top = f64_top0;
+      f_.tape.bit_top = bit_top0;
+      f_.tape.trip_top = trip_top0;
+      const ValueId iv_arg = body.args[0];
+      for (int64_t l = 0; l < b.n; ++l) {
+        V(iv_arg)[0] = (double)(lo + s + l);
+        OpId y;
+        if (run_region(body, y) != 0) return 1;
+      }
+      std::fill_n(b.err.begin(), b.n, nullptr);
+      continue;
+    }
     // The target terms and the additions to cells from outside the loop,
     // trip by trip and within a trip in the ops' order: the scalar loop's
-    // order of every addition, so generated code gives the same bits.
-    for (int64_t l = 0; l < b.n; ++l)
-      if (!b.dead[(size_t)l])
-        for (const auto& t : b.targets)
-          if (b.target_masks[t.mask + (size_t)l]) {
-            const double* x = t.len ? t.value : t.value + l;
-            for (int64_t n = 0, len = t.len ? t.len : 1; n < len; ++n) {
-              if (t.fold)
-                fold_add(f_.lp, x[n], f_.lp_comp);
-              else
-                f_.lp += x[n];
-            }
-          }
-    if (!b.recs.empty()) flush_block(lanes);
-    // The first failing trip in the scalar loop's order.
-    for (int64_t i = 0; i < b.n; ++i) {
+    // order of every addition, stopping at the first failing trip (which
+    // keeps only the ops recorded before it failed).
+    const int64_t limit = stop_i < b.n ? stop_i + 1 : b.n;
+    for (int64_t i = 0; i < limit; ++i) {
       const int64_t l = b.reverse ? b.n - 1 - i : i;
-      if (b.err[(size_t)l]) {
-        f_.exception = b.err[(size_t)l];
-        return 1;
-      }
+      for (const auto& t : b.targets)
+        if (b.target_masks[t.mask + (size_t)l]) {
+          const double* x = t.len ? t.value : t.value + l;
+          for (int64_t n = 0, len = t.len ? t.len : 1; n < len; ++n) {
+            if (t.fold)
+              fold_add(f_.lp, x[n], f_.lp_comp);
+            else
+              f_.lp += x[n];
+          }
+        }
+    }
+    if (!b.recs.empty()) flush_block(lanes, stop_i);
+    if (stop_i < b.n) {
+      const int64_t l = b.reverse ? b.n - 1 - stop_i : stop_i;
+      f_.exception = b.err[(size_t)l];
+      return 1;
     }
   }
   if (op.law & kLoopPushTrip) f_.tape.push_trip(trip);
@@ -2850,20 +3511,31 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
     }
     case AdjMode::SelectRoute: {
       const ValueId dst = in(op, 0), c = in(op, 1), seed = in(op, 2);
-      double* cd = adj_target(dst);
       const int64_t lc = L(c), ld = LC(dst);
       const bool want = op.aux != 0;
       const double *cv = V(c), *sv = V(seed);
       const int64_t len = L(seed);
+      double* cd = nullptr;
       if (ld == 1) {
-        double a = cd[0];
+        double a = 0.0;
+        bool wrote = false;
         for (int64_t n = 0; n < len; ++n)
-          if ((cv[lc == 1 ? 0 : n] != 0.0) == want) a += sv[n];
-        cd[0] = a;
+          if ((cv[lc == 1 ? 0 : n] != 0.0) == want) {
+            if (!wrote) {
+              cd = adj_target(dst);
+              a = cd[0];
+              wrote = true;
+            }
+            a += sv[n];
+          }
+        if (wrote) cd[0] = a;
         return;
       }
       for (int64_t n = 0; n < len; ++n)
-        if ((cv[lc == 1 ? 0 : n] != 0.0) == want) cd[n] += sv[n];
+        if ((cv[lc == 1 ? 0 : n] != 0.0) == want) {
+          if (!cd) cd = adj_target(dst);
+          cd[n] += sv[n];
+        }
       return;
     }
     case AdjMode::UnaryRule: {
@@ -4175,6 +4847,23 @@ extern "C" int64_t jit_bulk_scatter_add(double* __restrict dst,
   return n;
 }
 
+extern "C" void jit_block_log(const double* in, double* out,
+                              int32_t nb) noexcept {
+  stanli::stdlib::block_log(in, out, nb);
+}
+extern "C" void jit_block_exp(const double* in, double* out,
+                              int32_t nb) noexcept {
+  stanli::stdlib::block_exp(in, out, nb);
+}
+extern "C" void jit_block_log1p(const double* in, double* out,
+                                int32_t nb) noexcept {
+  stanli::stdlib::block_log1p_unchecked(in, out, nb);
+}
+extern "C" void jit_block_pow(const double* a, const double* b, double* out,
+                              int32_t nb) noexcept {
+  stanli::stdlib::block_pow(a, b, out, nb);
+}
+
 template <typename F>
 const void* fn_ptr(F* f) {
   return reinterpret_cast<const void*>(f);
@@ -4214,6 +4903,10 @@ STANLI_JIT_CHECK_FN(jit_bulk_fill, stanli_jit_bulk_fill_fn);
 STANLI_JIT_CHECK_FN(jit_bulk_add_adj, stanli_jit_bulk_add_adj_fn);
 STANLI_JIT_CHECK_FN(jit_bulk_gather, stanli_jit_bulk_index_fn);
 STANLI_JIT_CHECK_FN(jit_bulk_scatter_add, stanli_jit_bulk_index_fn);
+STANLI_JIT_CHECK_FN(jit_block_log, stanli_jit_block_unary_fn);
+STANLI_JIT_CHECK_FN(jit_block_exp, stanli_jit_block_unary_fn);
+STANLI_JIT_CHECK_FN(jit_block_log1p, stanli_jit_block_unary_fn);
+STANLI_JIT_CHECK_FN(jit_block_pow, stanli_jit_block_binary_fn);
 #undef STANLI_JIT_CHECK_FN
 static_assert(STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
                   STANLI_JIT_FN_MESSAGE_SPEC == 33 &&
@@ -4222,7 +4915,8 @@ static_assert(STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
                   STANLI_JIT_FN_BULK_ZERO == 42 &&
                   STANLI_JIT_FN_BULK_ADD_ADJ == 45 &&
                   STANLI_JIT_FN_BULK_SCATTER_ADD == 47 &&
-                  STANLI_JIT_FN_COUNT == 48,
+                  STANLI_JIT_FN_BLOCK_LOG == 48 &&
+                  STANLI_JIT_FN_BLOCK_POW == 51 && STANLI_JIT_FN_COUNT == 52,
               "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "frame offsets changed: update rust/stanli_jit/src/slr1.rs");
@@ -4286,6 +4980,10 @@ extern "C" const void* const* stanli_jit_default_fns() noexcept {
       fn_ptr(&jit_bulk_fill),
       fn_ptr(&jit_bulk_add_adj),
       fn_ptr(&jit_bulk_gather),
-      fn_ptr(&jit_bulk_scatter_add)};
+      fn_ptr(&jit_bulk_scatter_add),
+      fn_ptr(&jit_block_log),
+      fn_ptr(&jit_block_exp),
+      fn_ptr(&jit_block_log1p),
+      fn_ptr(&jit_block_pow)};
   return table;
 }

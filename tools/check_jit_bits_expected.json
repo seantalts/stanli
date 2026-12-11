@@ -141,9 +141,5 @@
     "fixtures/while_fallback_unroll_by_hand": "missing data for y, z; the data must give every variable in the data block",
     "fixtures/whilegroupfor": "missing data for N, nobs, J; the data must give every variable in the data block"
   },
-  "fallback": {
-    "ch12_m12_5": {"fast-math": "too_large"},
-    "ch12_m12_7": {"fast-math": "too_large"},
-    "gpcm_latent_reg_irt": {"fast-math": "too_large"}
-  }
+  "fallback": {}
 }

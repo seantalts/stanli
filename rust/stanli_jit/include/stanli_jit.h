@@ -22,7 +22,7 @@
 extern "C" {
 #endif
 
-#define STANLI_JIT_ABI_VERSION 5u
+#define STANLI_JIT_ABI_VERSION 6u
 /* "SLR1" read as a little-endian uint32_t. */
 #define STANLI_SLR1_MAGIC 0x31524C53u
 #define STANLI_SLR1_VERSION 4u
@@ -264,6 +264,11 @@ typedef enum stanli_jit_fn_id {
    * position, and generated code raises the interpreter's error. */
   STANLI_JIT_FN_BULK_GATHER,      /* stanli_jit_bulk_index_fn */
   STANLI_JIT_FN_BULK_SCATTER_ADD, /* stanli_jit_bulk_index_fn */
+  /* 64-lane block math callouts for FOR_BLOCK SIMD lowering (ABI 6). */
+  STANLI_JIT_FN_BLOCK_LOG,   /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_EXP,   /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_LOG1P, /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_POW,   /* stanli_jit_block_binary_fn */
   STANLI_JIT_FN_COUNT
 } stanli_jit_fn_id;
 
@@ -369,6 +374,12 @@ typedef void (*stanli_jit_bulk_add_adj_fn)(double* dst, const double* src,
 typedef int64_t (*stanli_jit_bulk_index_fn)(double* dst, const double* src,
                                             int64_t size, const double* idx,
                                             int64_t n);
+/* 64-lane block math callouts (ABI 6): out[k] = f(in[k]) or f(a[k], b[k]) for
+ * k in [0, nb). None of them throws. */
+typedef void (*stanli_jit_block_unary_fn)(const double* in, double* out,
+                                          int32_t nb);
+typedef void (*stanli_jit_block_binary_fn)(const double* a, const double* b,
+                                           double* out, int32_t nb);
 
 /* Compiles an SLR1 buffer. Returns a STANLI_JIT_* status and writes a
  * NUL-terminated message into err (when err_len > 0) on failure. */

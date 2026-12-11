@@ -656,7 +656,7 @@ inline constexpr bool op_legal_in(OpKind kind, StageMask stage) {
 
 static_assert(kCompensated == STANLI_SLR1_OP_COMPENSATED,
               "kCompensated must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_COUNT == 48,
+static_assert(STANLI_JIT_FN_COUNT == 52,
               "JIT_FNS count must match stanli_jit.h");
 static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
               "JIT_SPECIAL must match stanli_jit.h");

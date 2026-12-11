@@ -645,35 +645,25 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/init_interp.cpp
   runtime/src/unconstrain.cpp
   runtime/src/rng_draw.cpp
-  runtime/src/stanlir_ad.cpp
-  runtime/src/stanlir_interp.cpp
-  runtime/src/stanlir_passes.cpp
-  runtime/src/stanlir_stage.cpp
-  runtime/src/stanlir_verify.cpp
-  runtime/src/stanlir_core.cpp
-  runtime/src/stanlir_lower_mir.cpp
-  runtime/src/stanlir_runner.cpp
-  runtime/src/stanlir_jit_runner.cpp
   runtime/src/message_sink.cpp
   runtime/src/executor_pool.cpp
-  runtime/src/stanlir_fuse_glm.cpp
-  runtime/src/stanlir_reroll.cpp
   runtime/src/data.cpp
   runtime/src/data_var_context.cpp
   # Fast-mode observation collapse. Last, so that adding to it does not move
   # the code the default path runs.
   runtime/src/collapse_linear.cpp
-  runtime/kernels/collapse_kernels.cpp
-  runtime/src/stanlir_collapse.cpp
-  # The interpreter's op profiler, off the default path.
-  runtime/src/stanlir_profile.cpp)
-set(STANLI_STANLIR_SOURCES
-  runtime/src/stanlir_ad.cpp
-  runtime/src/stanlir_interp.cpp
-  runtime/src/stanlir_passes.cpp
+  runtime/kernels/collapse_kernels.cpp)
+# StanLIR IR, passes, verifier, AD, interpreter, JIT runner and MIR lowering
+# live in their own object library so pure IR unit tests and StanLIR-only
+# rebuilds do not compile heavy Stan Math kernel translation units.
+set(STANLI_IR_SOURCES
+  runtime/src/stanlir_builder.cpp
   runtime/src/stanlir_stage.cpp
   runtime/src/stanlir_verify.cpp
   runtime/src/stanlir_core.cpp
+  runtime/src/stanlir_ad.cpp
+  runtime/src/stanlir_interp.cpp
+  runtime/src/stanlir_passes.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
@@ -682,10 +672,10 @@ set(STANLI_STANLIR_SOURCES
   runtime/src/stanlir_collapse.cpp
   runtime/src/stanlir_profile.cpp)
 if(MSVC)
-  set_source_files_properties(${STANLI_STANLIR_SOURCES}
+  set_source_files_properties(${STANLI_IR_SOURCES}
     PROPERTIES COMPILE_OPTIONS "/we4062")
 else()
-  set_source_files_properties(${STANLI_STANLIR_SOURCES}
+  set_source_files_properties(${STANLI_IR_SOURCES}
     PROPERTIES COMPILE_OPTIONS "-Werror=switch")
   set_source_files_properties(
     runtime/src/stanlir_stage.cpp
@@ -699,16 +689,38 @@ if(NOT EMSCRIPTEN)
   list(APPEND STANLI_RUNTIME_SOURCES runtime/src/bridgestan_abi.cpp)
 endif()
 
+add_library(stanli_ir_objects OBJECT ${STANLI_IR_SOURCES})
+target_include_directories(stanli_ir_objects PRIVATE runtime/include)
+target_link_libraries(stanli_ir_objects PRIVATE stanmath)
+if(STANLI_ENABLE_JIT)
+  # stanlir_jit_runner.cpp and stanlir_runner.cpp call the crate under
+  # STANLI_HAS_JIT and include stanli_jit_exec.h. Every library built from
+  # these objects links stanli_jit below.
+  target_link_libraries(stanli_ir_objects PRIVATE stanli_jit)
+  target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_JIT=1)
+endif()
+if(NOT EMSCRIPTEN)
+  target_link_libraries(stanli_ir_objects PRIVATE Threads::Threads)
+  set_target_properties(stanli_ir_objects PROPERTIES
+                        POSITION_INDEPENDENT_CODE ON)
+endif()
+
+# Lightweight static library of StanLIR IR objects for pure IR unit tests that
+# do not need Stan Math kernels, SUNDIALS or the full runtime.
+add_library(stanli_ir STATIC
+  $<TARGET_OBJECTS:stanli_ir_objects>)
+target_include_directories(stanli_ir PUBLIC runtime/include)
+target_link_libraries(stanli_ir PUBLIC stanmath)
+if(STANLI_ENABLE_JIT)
+  target_link_libraries(stanli_ir PRIVATE stanli_jit)
+endif()
+if(NOT EMSCRIPTEN)
+  target_link_libraries(stanli_ir PUBLIC Threads::Threads)
+endif()
+
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
-if(STANLI_ENABLE_JIT)
-  # stanlir_jit_runner.cpp calls the crate under STANLI_HAS_JIT and includes
-  # stanli_jit_exec.h. Every library built from these objects links
-  # stanli_jit below.
-  target_link_libraries(stanli_runtime_objects PRIVATE stanli_jit)
-  target_compile_definitions(stanli_runtime_objects PRIVATE STANLI_HAS_JIT=1)
-endif()
 if(NOT EMSCRIPTEN)
   # Preserve Threads::Threads' compile requirements (notably -pthread on
   # Linux) now that these sources are compiled outside their final targets.
@@ -798,6 +810,7 @@ add_library(stanli_shared SHARED
   runtime/src/capi.cpp
   runtime/src/function.cpp
   runtime/src/build_id.cpp
+  $<TARGET_OBJECTS:stanli_ir_objects>
   $<TARGET_OBJECTS:stanli_runtime_objects>
   $<TARGET_OBJECTS:stanli_tbb_stub>)
 target_include_directories(stanli_shared PUBLIC runtime/include)
@@ -938,6 +951,7 @@ else()
 endif()
 add_library(stanli ${_stanli_kind}
   runtime/src/build_id.cpp
+  $<TARGET_OBJECTS:stanli_ir_objects>
   $<TARGET_OBJECTS:stanli_runtime_objects>)
 # Not in a static libstanli.a: an archive's members are pulled in on demand, so
 # the linker may meet an AVX2 object first and keep its copy of a shared inline
@@ -1009,6 +1023,7 @@ if(STANLI_SHARED_TEST_RUNTIME AND NOT STANLI_SANITIZE AND
    NOT EMSCRIPTEN AND NOT WIN32)
   add_library(stanli_test_runtime SHARED
     runtime/src/build_id.cpp
+    $<TARGET_OBJECTS:stanli_ir_objects>
     $<TARGET_OBJECTS:stanli_runtime_objects>)
   if(STANLI_AVX2_OBJECTS)
     target_sources(stanli_test_runtime PRIVATE ${STANLI_AVX2_OBJECTS})
@@ -1819,7 +1834,7 @@ set(STANLI_TESTS
   test_function_registry test_function_shape
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
-  test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_background_jit
   test_stanlir_reroll test_stanlir_profile
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
@@ -1833,6 +1848,15 @@ set(STANLI_TESTS
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()
+# Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
+# SUNDIALS, MIR fixtures or the Stan Math test PCH.
+add_executable(test_stanlir_stage tests/test_stanlir_stage.cpp)
+target_link_libraries(test_stanlir_stage PRIVATE stanli_ir)
+if(STANLI_FAST_TEST_TUS)
+  target_compile_options(test_stanlir_stage PRIVATE -O0)
+endif()
+add_test(NAME test_stanlir_stage COMMAND test_stanlir_stage
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 stanli_add_test(test_micro)
 stanli_add_test(test_stdlib_density OPTIMIZED)

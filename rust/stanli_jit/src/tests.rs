@@ -659,7 +659,34 @@ fn callouts() -> Vec<usize> {
     type Index = extern "C" fn(*mut f64, *const f64, i64, *const f64, i64) -> i64;
     t[fns::BULK_GATHER as usize] = cb_bulk_gather as Index as usize;
     t[fns::BULK_SCATTER_ADD as usize] = cb_bulk_scatter_add as Index as usize;
+    type BlockUnary = extern "C" fn(*const f64, *mut f64, i32);
+    type BlockBinary = extern "C" fn(*const f64, *const f64, *mut f64, i32);
+    t[fns::BLOCK_LOG as usize] = cb_block_log as BlockUnary as usize;
+    t[fns::BLOCK_EXP as usize] = cb_block_exp as BlockUnary as usize;
+    t[fns::BLOCK_LOG1P as usize] = cb_block_log1p as BlockUnary as usize;
+    t[fns::BLOCK_POW as usize] = cb_block_pow as BlockBinary as usize;
     t
+}
+
+extern "C" fn cb_block_log(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        unsafe { *out.add(i) = (*inp.add(i)).ln() };
+    }
+}
+extern "C" fn cb_block_exp(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        unsafe { *out.add(i) = (*inp.add(i)).exp() };
+    }
+}
+extern "C" fn cb_block_log1p(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        unsafe { *out.add(i) = (*inp.add(i)).ln_1p() };
+    }
+}
+extern "C" fn cb_block_pow(a: *const f64, b: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        unsafe { *out.add(i) = (*a.add(i)).powf(*b.add(i)) };
+    }
 }
 
 /// `raw` as an index into `size` elements, as the interpreter accepts it.
@@ -1401,7 +1428,7 @@ fn abi_matches_the_header() {
         "} stanli_jit_fn_id;",
         "STANLI_JIT_FN_",
     );
-    let want: [(&str, u32); 49] = [
+    let want: [(&str, u32); 53] = [
         ("CALL_KERNEL", fns::CALL_KERNEL),
         ("TAPE_GROW", fns::TAPE_GROW),
         ("REJECT", fns::REJECT),
@@ -1450,6 +1477,10 @@ fn abi_matches_the_header() {
         ("BULK_ADD_ADJ", fns::BULK_ADD_ADJ),
         ("BULK_GATHER", fns::BULK_GATHER),
         ("BULK_SCATTER_ADD", fns::BULK_SCATTER_ADD),
+        ("BLOCK_LOG", fns::BLOCK_LOG),
+        ("BLOCK_EXP", fns::BLOCK_EXP),
+        ("BLOCK_LOG1P", fns::BLOCK_LOG1P),
+        ("BLOCK_POW", fns::BLOCK_POW),
         ("COUNT", fns::COUNT),
     ];
     assert_eq!(ids.len(), want.len());
@@ -3162,5 +3193,1294 @@ fn adj_zero_prefix_and_overwrite_lowering() {
         assert_eq!(t.adj[1], 3.0, "level {level}: dx[1]");
         assert_eq!(t.adj[2], 1.0, "level {level}: dy[0]");
         assert_eq!(t.adj[3], 1.0, "level {level}: dy[1]");
+    }
+}
+
+#[test]
+fn for_block_simd_math_and_tail_match_scalar() {
+    use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
+    for &compensated in &[false, true] {
+        for &n in &[0usize, 1, 8, 64, 65, 70, 130] {
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let cap = n.max(1);
+            let x = b.arg(cap as i32, 0);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n as i64 - 1) as f64);
+            let half = b.konst(0.5);
+            let two = b.konst(2.0);
+            let loop_idx_before = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                let l = b.unary(un::LOG, xi);
+                let lh = b.binary(B_MUL, l, half);
+                let e = b.unary(un::EXP, lh);
+                let lp1 = b.unary(un::LOG1P, e);
+                let sq = b.unary(un::SQUARE, lp1);
+                let sqh = b.binary(B_ADD, sq, half);
+                let rt = b.unary(un::SQRT, sqh);
+                let pw = b.binary(bin::POW, rt, two);
+                let inv = b.unary(U_INV, pw);
+                let term = b.binary(B_SUB, l, inv);
+                let oi = b.ops.len();
+                b.target_add(term);
+                if compensated {
+                    b.ops[oi].flags |= K_COMPENSATED;
+                }
+                vec![]
+            });
+            // Mark the For op with FOR_BLOCK.
+            for oi in loop_idx_before..b.ops.len() {
+                if b.ops[oi].kind == op::FOR {
+                    b.ops[oi].law |= FOR_BLOCK;
+                }
+            }
+            b.entries[0] = fwd;
+            let data: Vec<f64> = (0..cap).map(|k| 1.25 + 0.03 * (k as f64)).collect();
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+            let mut t0 = TestFrame::new(&b, 0, data.clone(), &table);
+            let mut t2 = TestFrame::new(&b, 0, data.clone(), &table);
+            assert_eq!(t0.run(&j0, 0), 0);
+            assert_eq!(t2.run(&j2, 0), 0);
+            assert_eq!(
+                t0.f.lp.to_bits(),
+                t2.f.lp.to_bits(),
+                "n={n} comp={compensated}: lp {} vs {}",
+                t0.f.lp,
+                t2.f.lp
+            );
+            assert_eq!(
+                t0.f.lp_comp.to_bits(),
+                t2.f.lp_comp.to_bits(),
+                "n={n} comp={compensated}: lp_comp"
+            );
+            assert_eq!(t0.vals.len(), t2.vals.len());
+            for (k, (&a, &c)) in t0.vals.iter().zip(t2.vals.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    c.to_bits(),
+                    "n={n} comp={compensated}: vals[{k}] {a} vs {c}"
+                );
+            }
+            if !compensated && n >= 64 {
+                // Also test FLAG_FAST_MODE (2-wide F64X2 reduction).
+                let opt = Options {
+                    abi_version: ABI_VERSION,
+                    flags: crate::FLAG_FAST_MODE,
+                    opt_level: 2,
+                    reserved: 0,
+                };
+                let mut code = Code {
+                    code: std::ptr::null_mut(),
+                    code_len: 0,
+                    n_entries: 0,
+                    reserved: 0,
+                    entry_offset: [crate::NO_ENTRY; crate::slr1::ENTRY_COUNT],
+                    unwind: std::ptr::null_mut(),
+                    unwind_len: 0,
+                };
+                let mut err = [0i8; 256];
+                let rc = unsafe {
+                    crate::stanli_jit_compile(
+                        slr.as_ptr(),
+                        slr.len(),
+                        &opt,
+                        &mut code,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(rc, crate::OK);
+                let mut exec: *mut Exec = std::ptr::null_mut();
+                let rc = unsafe {
+                    crate::stanli_jit_exec_install(&code, &mut exec, err.as_mut_ptr(), err.len())
+                };
+                assert_eq!(rc, crate::OK);
+                let mut tf = TestFrame::new(&b, 0, data, &table);
+                let rc = unsafe {
+                    crate::stanli_jit_exec_run(exec, 0, (&mut tf.f as *mut Frame).cast())
+                };
+                assert_eq!(rc, 0);
+                assert!(
+                    (tf.f.lp - t0.f.lp).abs() < 1e-11,
+                    "fast n={n}: {} vs {}",
+                    tf.f.lp,
+                    t0.f.lp
+                );
+                unsafe {
+                    crate::stanli_jit_exec_free(exec);
+                    crate::stanli_jit_code_free(&mut code);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn for_block_simd_mid_block_reject() {
+    use crate::slr1_gen::FOR_BLOCK;
+    for &fail_lane in &[0usize, 5, 63, 64, 129] {
+        let n = 130usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let zero = b.konst(0.0);
+        let ten = b.konst(10.0);
+        let hundred = b.konst(100.0);
+        let msg = b.messages.len() as u32;
+        b.messages.push(b"neg lane".to_vec());
+        let loop_idx_before = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let xi = b.extract(x, iv);
+            let pre = b.binary(B_ADD, ten, xi);
+            b.target_add(pre);
+            let bad = b.cmp(cmp::LT, xi, zero);
+            b.if_else(
+                bad,
+                0,
+                |b| {
+                    b.emit(op::REJECT, 0, 0, &[xi], &[], 0, 0, msg);
+                    vec![]
+                },
+                |_| vec![],
+            );
+            let post = b.binary(B_ADD, hundred, xi);
+            b.target_add(post);
+            vec![]
+        });
+        for oi in loop_idx_before..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK;
+            }
+        }
+        b.entries[0] = fwd;
+        let mut data: Vec<f64> = (0..n).map(|k| 1.0 + 0.25 * (k as f64)).collect();
+        data[fail_lane] = -3.0;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t0.run(&j0, 0), 1);
+        assert_eq!(t2.run(&j2, 0), 1);
+        assert_eq!(
+            t0.f.lp.to_bits(),
+            t2.f.lp.to_bits(),
+            "fail_lane={fail_lane}: lp {} vs {}",
+            t0.f.lp,
+            t2.f.lp
+        );
+    }
+}
+
+#[test]
+fn for_block_simd_fused_fwdbwd() {
+    use crate::slr1_gen::FOR_BLOCK;
+    for &n in &[64usize, 70] {
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let sigma = b.arg(1, n as u32);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let mhalf = b.konst(-0.5);
+        let loop_idx_before = b.ops.len();
+        let mut cell_vs = vec![x, sigma];
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let xi = b.extract(x, iv);
+            let z = b.binary(bin::DIV, xi, sigma);
+            let z2 = b.unary(un::SQUARE, z);
+            let term = b.binary(B_MUL, mhalf, z2);
+            b.target_add(term);
+            cell_vs.extend([xi, z, z2, term]);
+            b.emit(op::ADJ_ZERO, 0, 0, &[xi], &[], 0, 0, 0);
+            b.emit(op::ADJ_ZERO, 0, 0, &[z], &[], 0, 0, 0);
+            b.emit(op::ADJ_ZERO, 0, 0, &[z2], &[], 0, 0, 0);
+            b.emit(op::ADJ_ZERO, 0, 0, &[term], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, adj::LP, 0, &[term], &[], 0, 0, 0);
+            let d_term = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[term], &[d_term], 0, 0, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::BINARY_RULE,
+                0,
+                &[mhalf, z2, mhalf, z2, term, d_term],
+                &[],
+                0,
+                0,
+                (B_MUL as u32) | (1 << 17),
+            );
+            let d_z2 = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[z2], &[d_z2], 0, 0, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::UNARY_RULE,
+                0,
+                &[z, z, z2, d_z2],
+                &[],
+                0,
+                0,
+                un::SQUARE as u32,
+            );
+            let d_z = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[z], &[d_z], 0, 0, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::BINARY_RULE,
+                0,
+                &[xi, sigma, xi, sigma, z, d_z],
+                &[],
+                0,
+                0,
+                (bin::DIV as u32) | (1 << 16) | (1 << 17),
+            );
+            let d_xi = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[xi], &[d_xi], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[x, d_xi, iv], &[], 0, 0, 0);
+            vec![]
+        });
+        b.cells(fwd, &cell_vs);
+        for oi in loop_idx_before..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK;
+            }
+        }
+        b.entries[0] = fwd;
+        let mut data: Vec<f64> = (0..n).map(|k| -1.5 + 0.07 * (k as f64)).collect();
+        data.push(1.7); // sigma
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.f.lp_adj = 1.0;
+        t2.f.lp_adj = 1.0;
+        assert_eq!(t0.run(&j0, 0), 0, "t0 errors: {:?}", t0.errors);
+        assert_eq!(t2.run(&j2, 0), 0, "t2 errors: {:?}", t2.errors);
+        assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "n={n} lp");
+        // Outer parameter cells (x[0..n] and sigma at index n) must match bit-for-bit.
+        for k in 0..=n {
+            assert_eq!(
+                t0.adj[k].to_bits(),
+                t2.adj[k].to_bits(),
+                "n={n} adj[{k}] {} vs {}",
+                t0.adj[k],
+                t2.adj[k]
+            );
+        }
+    }
+}
+
+/// Must-Fix #1: CastOp::ToI32 with NaN, +-Inf, or out-of-range values must
+/// throw identically in both register-fused and 64-lane SoA SIMD paths.
+#[test]
+fn for_block_simd_to_i32_invalid_throws() {
+    use crate::slr1_gen::{cast, FOR_BLOCK};
+    for &force_soa in &[false, true] {
+        for &bad_val in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e20, -1e20] {
+            let n = 64usize;
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let x = b.arg(n as i32, 0);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let one = b.konst(1.0);
+            let loop_idx_before = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                if force_soa {
+                    let _l = b.unary(un::LOG, one);
+                }
+                let ci = b.value(1, 0);
+                b.emit(op::CAST, cast::TO_I32, 0, &[xi], &[ci], 0, 0, 0);
+                b.target_add(ci);
+                vec![]
+            });
+            for oi in loop_idx_before..b.ops.len() {
+                if b.ops[oi].kind == op::FOR {
+                    b.ops[oi].law |= FOR_BLOCK;
+                }
+            }
+            b.entries[0] = fwd;
+            let mut data: Vec<f64> = (0..n).map(|k| k as f64 + 0.5).collect();
+            data[7] = bad_val;
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+            let mut t0 = TestFrame::new(&b, 0, data.clone(), &table);
+            let mut t2 = TestFrame::new(&b, 0, data, &table);
+            assert_eq!(t0.run(&j0, 0), 1, "soa={force_soa} bad={bad_val} j0");
+            assert_eq!(t2.run(&j2, 0), 1, "soa={force_soa} bad={bad_val} j2");
+            assert_eq!(
+                t0.f.lp.to_bits(),
+                t2.f.lp.to_bits(),
+                "soa={force_soa} bad={bad_val} lp"
+            );
+        }
+    }
+}
+
+/// Must-Fix #2: Compensated SIMD accumulation of +Inf must preserve +Inf
+/// (not turn into NaN via Inf - Inf in two_sum).
+#[test]
+fn for_block_simd_two_sum_inf_stays_inf() {
+    use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let acc = b.arg(1, n as u32);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let loop_idx_before = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let xi = b.extract(x, iv);
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            b.target_add(xi);
+            b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[acc, xi], &[], 0, 0, 0);
+            b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+            vec![]
+        });
+        b.cells(fwd, &[acc]);
+        // Give acc a compensation cell.
+        let comp_at = b.functions[fwd as usize].n_adj;
+        b.functions[fwd as usize].cells.push(comp_at);
+        b.functions[fwd as usize].n_adj += 1;
+        b.functions[fwd as usize].comp = vec![1, crate::slr1::NONE];
+        for oi in loop_idx_before..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK;
+            }
+        }
+        b.entries[0] = fwd;
+        let mut data = vec![f64::INFINITY; n];
+        data.push(0.0);
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.f.lp, f64::INFINITY, "soa={force_soa} scalar lp");
+        assert_eq!(t2.f.lp, f64::INFINITY, "soa={force_soa} simd lp");
+        assert_eq!(t0.f.lp_comp.to_bits(), t2.f.lp_comp.to_bits());
+        assert_eq!(t0.adj[0], f64::INFINITY, "soa={force_soa} scalar adj");
+        assert_eq!(t2.adj[0], f64::INFINITY, "soa={force_soa} simd adj");
+        assert_eq!(t0.adj[1].to_bits(), t2.adj[1].to_bits());
+    }
+}
+
+/// Must-Fix #3: IAdd/ISub/IMul/INeg must use wrapping i32 semantics, not f64.
+#[test]
+fn for_block_simd_int_wrapping() {
+    use crate::slr1_gen::FOR_BLOCK;
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let imax = b.konst(i32::MAX as f64);
+        let one = b.konst(1.0);
+        let loop_idx_before = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, _iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let wrapped = b.binary(bin::IADD, imax, one);
+            b.target_add(wrapped);
+            vec![]
+        });
+        for oi in loop_idx_before..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK;
+            }
+        }
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let mut t0 = TestFrame::new(&b, 0, vec![], &table);
+        let mut t2 = TestFrame::new(&b, 0, vec![], &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.f.lp, -137_438_953_472.0, "soa={force_soa} expected wrap");
+        assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "soa={force_soa}");
+    }
+}
+
+/// Must-Fix #4: Aliased outer values sharing one adjoint storage cell must
+/// share one shadow accumulator (contributing 1 + 2 over 64 trips = 192).
+#[test]
+fn for_block_simd_aliased_shadow_cells() {
+    use crate::slr1_gen::FOR_BLOCK;
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let a = b.arg(1, 0);
+        let alias = b.arg(1, 1);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let c1 = b.konst(1.0);
+        let c2 = b.konst(2.0);
+        let loop_idx_before = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, _iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, c1);
+            }
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[a, c1], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[alias, c2], &[], 0, 0, 0);
+            vec![]
+        });
+        // Map both `a` and `alias` to adjoint cell 0 (same storage offset 0).
+        b.cells(fwd, &[a, alias]);
+        b.functions[fwd as usize].val_to_cell[alias as usize] = 0;
+        for oi in loop_idx_before..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK;
+            }
+        }
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, vec![0.0, 0.0], &table);
+        let mut t2 = TestFrame::new(&b, n_adj, vec![0.0, 0.0], &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.adj[0], 192.0, "soa={force_soa} scalar");
+        assert_eq!(t2.adj[0], 192.0, "soa={force_soa} simd");
+    }
+}
+
+/// Must-Fix #5: SoA must allocate the IV tile when IV is yielded directly
+/// from a pure If arm (sum of 0..63 = 2016, not 0).
+#[test]
+fn for_block_simd_soa_pure_if_iv_yield() {
+    use crate::slr1_gen::FOR_BLOCK;
+    let n = 64usize;
+    let mut b = Builder::default();
+    let fwd = b.begin_function();
+    let lo = b.konst(0.0);
+    let hi = b.konst((n - 1) as f64);
+    let one = b.konst(1.0);
+    let zero = b.konst(0.0);
+    let loop_idx_before = b.ops.len();
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let _l = b.unary(un::LOG, one); // forces 64-lane SoA
+        let cond = b.cmp(cmp::GT, one, zero);
+        let sel = b.if_else(cond, 1, |_| vec![iv], |_| vec![zero]);
+        b.target_add(sel[0]);
+        vec![]
+    });
+    for oi in loop_idx_before..b.ops.len() {
+        if b.ops[oi].kind == op::FOR {
+            b.ops[oi].law |= FOR_BLOCK;
+        }
+    }
+    b.entries[0] = fwd;
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let mut t0 = TestFrame::new(&b, 0, vec![], &table);
+    let mut t2 = TestFrame::new(&b, 0, vec![], &table);
+    assert_eq!(t0.run(&j0, 0), 0);
+    assert_eq!(t2.run(&j2, 0), 0);
+    assert_eq!(t0.f.lp, 2016.0);
+    assert_eq!(t2.f.lp, 2016.0);
+}
+
+/// Must-Fix #9: Mixed plain and compensated shadow writes to the same cell
+/// must apply compensation per write (starting at 1e16, alternating plain +1
+/// and compensated +1 over 64 trips leaves compensation 64.0).
+#[test]
+fn for_block_simd_mixed_comp_shadow_writes() {
+    use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let acc = b.arg(1, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let loop_idx_before = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, _iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            // First write: plain (uncompensated).
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[acc, one], &[], 0, 0, 0);
+            // Second write: compensated.
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[acc, one], &[], 0, 0, 0);
+            b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+            vec![]
+        });
+        b.cells(fwd, &[acc]);
+        let comp_at = b.functions[fwd as usize].n_adj;
+        b.functions[fwd as usize].cells.push(comp_at);
+        b.functions[fwd as usize].n_adj += 1;
+        b.functions[fwd as usize].comp = vec![1, crate::slr1::NONE];
+        for oi in loop_idx_before..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK;
+            }
+        }
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, vec![0.0], &table);
+        let mut t2 = TestFrame::new(&b, n_adj, vec![0.0], &table);
+        t0.adj[0] = 1e16;
+        t2.adj[0] = 1e16;
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.adj[1], 64.0, "soa={force_soa} scalar comp");
+        assert_eq!(t2.adj[1], 64.0, "soa={force_soa} simd comp");
+        assert_eq!(t0.adj[0].to_bits(), t2.adj[0].to_bits());
+    }
+}
+
+/// Must-Fix #10: BinaryRule::Add with repeated destination (da == db) must
+/// preserve exact scalar addition order (starting at 1e16 with seed 1.0 stays
+/// 1e16, never regrouping 1+1=2 before adding to 1e16).
+#[test]
+fn for_block_simd_repeated_dst_in_binary_rule() {
+    use crate::slr1_gen::FOR_BLOCK;
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let acc = b.arg(1, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let loop_idx_before = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, _iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::BINARY_RULE,
+                0,
+                &[acc, acc, acc, acc, acc, one],
+                &[],
+                0,
+                0,
+                (B_ADD as u32) | (1 << 16) | (1 << 17),
+            );
+            vec![]
+        });
+        b.cells(fwd, &[acc]);
+        for oi in loop_idx_before..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK;
+            }
+        }
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, vec![0.0], &table);
+        let mut t2 = TestFrame::new(&b, n_adj, vec![0.0], &table);
+        t0.adj[0] = 1e16;
+        t2.adj[0] = 1e16;
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.adj[0], 1e16, "soa={force_soa} scalar");
+        assert_eq!(t2.adj[0], 1e16, "soa={force_soa} simd");
+    }
+}
+
+/// Must-Fix #11 (Fast mode parity): FLAG_FAST_MODE must not alter TargetAdd
+/// association relative to scalar/interpreter execution.
+#[test]
+fn for_block_simd_fast_mode_parity() {
+    use crate::slr1_gen::FOR_BLOCK;
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let loop_idx_before = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            b.target_add(xi);
+            vec![]
+        });
+        for oi in loop_idx_before..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK;
+            }
+        }
+        b.entries[0] = fwd;
+        let mut data = Vec::with_capacity(n);
+        for _ in 0..16 {
+            data.extend_from_slice(&[1e16, 1.0, -1e16, 1.0]);
+        }
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let opt = Options {
+            abi_version: ABI_VERSION,
+            flags: crate::FLAG_VERIFY_IR | crate::FLAG_FAST_MODE,
+            opt_level: 2,
+            reserved: 0,
+        };
+        let mut code: Code = crate::empty_code();
+        let mut err = [0u8; 512];
+        let rc = unsafe {
+            crate::stanli_jit_compile(
+                slr.as_ptr(),
+                slr.len(),
+                &opt,
+                &mut code,
+                err.as_mut_ptr() as *mut std::ffi::c_char,
+                err.len(),
+            )
+        };
+        assert_eq!(rc, 0, "compile fast_mode failed");
+        let mut exec = std::ptr::null_mut();
+        let rc =
+            unsafe { crate::stanli_jit_exec_install(&code, &mut exec, std::ptr::null_mut(), 0) };
+        unsafe { crate::stanli_jit_code_free(&mut code) };
+        assert_eq!(rc, 0, "install fast_mode failed");
+        let j2 = Jit { exec };
+        let mut t0 = TestFrame::new(&b, 0, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, 0, data, &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.f.lp, 1.0, "soa={force_soa} scalar");
+        assert_eq!(t2.f.lp, 1.0, "soa={force_soa} fast simd");
+    }
+}
+
+/// Marks every For op emitted at or after `from` with FOR_BLOCK.
+fn mark_for_block(b: &mut Builder, from: usize) {
+    use crate::slr1_gen::FOR_BLOCK;
+    for oi in from..b.ops.len() {
+        if b.ops[oi].kind == op::FOR {
+            b.ops[oi].law |= FOR_BLOCK;
+        }
+    }
+}
+
+/// A bit tape of 4096 bits for a frame, so that no push grows it.
+fn give_bit_tape(t: &mut TestFrame, words: &mut [u64]) {
+    t.f.tape_bits = words.as_mut_ptr() as usize;
+    t.f.bit_cap = (words.len() * 64) as i64;
+    t.f.bit_top = 0;
+}
+
+/// R2 Must-Fix #1: a value-producing If carrying IF_PUSH_BIT pushes one
+/// branch bit per trip. Both SIMD schedules must keep it (by running the
+/// scalar loop): 64 trips leave bit_top = 64 and the same bits, and a loop
+/// failing at trip 70 leaves the 71 bits of the scalar loop.
+#[test]
+fn for_block_simd_if_push_bit_keeps_tape() {
+    use crate::slr1_gen::IF_PUSH_BIT;
+    for &force_soa in &[false, true] {
+        for &fail_at in &[None, Some(70usize)] {
+            let n = if fail_at.is_some() { 130usize } else { 64 };
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let x = b.arg(n as i32, 0);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let zero = b.konst(0.0);
+            let half = b.konst(0.5);
+            let one = b.konst(1.0);
+            let msg = b.messages.len() as u32;
+            b.messages.push(b"neg lane".to_vec());
+            let from = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                if force_soa {
+                    let _l = b.unary(un::LOG, one);
+                }
+                let cond = b.cmp(C_GT, xi, half);
+                let sel = b.if_else(cond, 1, |_| vec![xi], |_| vec![zero]);
+                b.ops.last_mut().unwrap().law |= IF_PUSH_BIT;
+                b.target_add(sel[0]);
+                let bad = b.cmp(cmp::LT, xi, zero);
+                b.if_else(
+                    bad,
+                    0,
+                    |b| {
+                        b.emit(op::REJECT, 0, 0, &[xi], &[], 0, 0, msg);
+                        vec![]
+                    },
+                    |_| vec![],
+                );
+                vec![]
+            });
+            mark_for_block(&mut b, from);
+            b.entries[0] = fwd;
+            let mut data: Vec<f64> = (0..n).map(|k| 0.1 + 0.02 * (k as f64)).collect();
+            if let Some(f) = fail_at {
+                data[f] = -1.0;
+            }
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+            let mut w0 = vec![0u64; 64];
+            let mut w2 = vec![0u64; 64];
+            let mut t0 = TestFrame::new(&b, 0, data.clone(), &table);
+            let mut t2 = TestFrame::new(&b, 0, data, &table);
+            give_bit_tape(&mut t0, &mut w0);
+            give_bit_tape(&mut t2, &mut w2);
+            let want_rc = i32::from(fail_at.is_some());
+            assert_eq!(t0.run(&j0, 0), want_rc);
+            assert_eq!(t2.run(&j2, 0), want_rc);
+            let want_bits = fail_at.map_or(64, |f| f as i64 + 1);
+            let tag = format!("soa={force_soa} fail={fail_at:?}");
+            assert_eq!(t0.f.bit_top, want_bits, "{tag}: scalar bit_top");
+            assert_eq!(t2.f.bit_top, want_bits, "{tag}: simd bit_top");
+            assert_eq!(w0, w2, "{tag}: bits");
+            assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "{tag}: lp");
+        }
+    }
+}
+
+/// R2 Must-Fix #2: an outer AdjAccum::Whole carrying OP_FLAG_ADJ_OVERWRITE
+/// stores instead of adding: overwriting with 1 over 64 trips leaves 1, not
+/// 64, in both SIMD schedules.
+#[test]
+fn for_block_simd_adj_overwrite_outer() {
+    use crate::slr1_gen::OP_FLAG_ADJ_OVERWRITE;
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let acc = b.arg(1, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, _iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[acc, one], &[], 0, 0, 0);
+            b.ops.last_mut().unwrap().flags |= OP_FLAG_ADJ_OVERWRITE;
+            vec![]
+        });
+        b.cells(fwd, &[acc]);
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, vec![0.0], &table);
+        let mut t2 = TestFrame::new(&b, n_adj, vec![0.0], &table);
+        t0.adj[0] = 5.0;
+        t2.adj[0] = 5.0;
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.adj[0], 1.0, "soa={force_soa} scalar");
+        assert_eq!(t2.adj[0], 1.0, "soa={force_soa} simd");
+    }
+}
+
+/// R2 Must-Fix #2: a body-local cell first written by an overwriting
+/// AdjAccum::Whole (no AdjZero) must hold exactly that value: the SoA
+/// schedule must not add it to an uninitialized tile. lp = sum(1 + x[i]).
+#[test]
+fn for_block_simd_adj_overwrite_local_cell() {
+    use crate::slr1_gen::OP_FLAG_ADJ_OVERWRITE;
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let two = b.konst(2.0);
+        let from = b.ops.len();
+        let mut cell_vs = vec![];
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let z = b.binary(B_MUL, xi, two);
+            cell_vs.push(z);
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[z, one], &[], 0, 0, 0);
+            b.ops.last_mut().unwrap().flags |= OP_FLAG_ADJ_OVERWRITE;
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[z, xi], &[], 0, 0, 0);
+            let dz = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[z], &[dz], 0, 0, 0);
+            b.target_add(dz);
+            vec![]
+        });
+        b.cells(fwd, &cell_vs);
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let data: Vec<f64> = (0..n).map(|k| 0.25 * (k as f64)).collect();
+        let want: f64 = data.iter().fold(0.0, |s, &v| s + (1.0 + v));
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.adj.fill(f64::NAN);
+        t2.adj.fill(f64::NAN);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.f.lp, want, "soa={force_soa} scalar");
+        assert_eq!(t2.f.lp.to_bits(), want.to_bits(), "soa={force_soa} simd");
+    }
+}
+
+/// R2 Must-Fix #4: a SelectRoute whose route is not taken writes nothing in
+/// scalar code, so an adjoint of -0.0 stays -0.0 (bit-exact), both for an
+/// outer shadow cell and for a body-local cell (observed through 1/d = -inf).
+#[test]
+fn for_block_simd_select_route_keeps_negative_zero() {
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let acc = b.arg(1, n as u32);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let zero = b.konst(0.0);
+        let nzero = b.konst(-0.0);
+        let from = b.ops.len();
+        let mut cell_vs = vec![acc];
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            // x is positive, so the route (taken when x < 0) never is.
+            let cond = b.cmp(cmp::LT, xi, zero);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::SELECT_ROUTE,
+                0,
+                &[acc, cond, xi],
+                &[],
+                0,
+                0,
+                1,
+            );
+            let z = b.binary(B_MUL, xi, one);
+            cell_vs.push(z);
+            b.emit(op::ADJ_ACCUM, adj::ASSIGN, 0, &[z, nzero], &[], 0, 0, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::SELECT_ROUTE,
+                0,
+                &[z, cond, xi],
+                &[],
+                0,
+                0,
+                1,
+            );
+            let dz = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[z], &[dz], 0, 0, 0);
+            let inv = b.unary(U_INV, dz);
+            b.target_add(inv);
+            vec![]
+        });
+        b.cells(fwd, &cell_vs);
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let mut data: Vec<f64> = (0..n).map(|k| 1.0 + (k as f64)).collect();
+        data.push(0.0);
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.adj[0] = -0.0;
+        t2.adj[0] = -0.0;
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        let tag = format!("soa={force_soa}");
+        assert_eq!(
+            t0.adj[0].to_bits(),
+            (-0.0f64).to_bits(),
+            "{tag}: scalar outer"
+        );
+        assert_eq!(
+            t2.adj[0].to_bits(),
+            (-0.0f64).to_bits(),
+            "{tag}: simd outer"
+        );
+        assert_eq!(t0.f.lp, f64::NEG_INFINITY, "{tag}: scalar local");
+        assert_eq!(t2.f.lp, f64::NEG_INFINITY, "{tag}: simd local");
+    }
+}
+
+/// R3 Must-Fix #3: a false kCompensated SelectRoute targeting an outer shadow
+/// cell must preserve bit-exact -0.0 in BOTH the adjoint cell AND its
+/// compensation cell across scalar JIT, reg-fused SIMD, and SoA SIMD.
+#[test]
+fn for_block_simd_select_route_compensated_keeps_negative_zero() {
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let acc = b.arg(1, n as u32);
+        let acc_comp = b.scalar();
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let zero = b.konst(0.0);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let cond = b.cmp(cmp::LT, xi, zero);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::SELECT_ROUTE,
+                0,
+                &[acc, cond, xi],
+                &[],
+                0,
+                0,
+                1,
+            );
+            b.ops.last_mut().unwrap().flags = K_COMPENSATED;
+            vec![]
+        });
+        b.cells(fwd, &[acc, acc_comp]);
+        b.functions[fwd as usize].comp = vec![1, NONE];
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let mut data: Vec<f64> = (0..n).map(|k| 1.0 + (k as f64)).collect();
+        data.push(0.0);
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.adj[0] = -0.0;
+        t0.adj[1] = -0.0;
+        t2.adj[0] = -0.0;
+        t2.adj[1] = -0.0;
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        let tag = format!("soa={force_soa}");
+        assert_eq!(
+            t0.adj[0].to_bits(),
+            (-0.0f64).to_bits(),
+            "{tag}: scalar adj"
+        );
+        assert_eq!(
+            t0.adj[1].to_bits(),
+            (-0.0f64).to_bits(),
+            "{tag}: scalar comp"
+        );
+        assert_eq!(t2.adj[0].to_bits(), (-0.0f64).to_bits(), "{tag}: simd adj");
+        assert_eq!(t2.adj[1].to_bits(), (-0.0f64).to_bits(), "{tag}: simd comp");
+    }
+}
+
+/// R3 Must-Fix #2: a valid wrapped affine index (iv = INT_MIN..INT_MIN+63,
+/// idx = IAdd(iv, INT_MIN) -> 0..63) beside block math stays on the SIMD block
+/// math schedule instead of falling back to scalar replay.
+#[test]
+fn for_block_simd_wrapped_affine_index_with_block_math() {
+    let n = 64usize;
+    let mut b = Builder::default();
+    let fwd = b.begin_function();
+    let x = b.arg(n as i32, 0);
+    let lo = b.konst(i32::MIN as f64);
+    let hi = b.konst((i32::MIN + (n as i32) - 1) as f64);
+    let from = b.ops.len();
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let off = b.konst(i32::MIN as f64);
+        let idx = b.binary(B_IADD, iv, off);
+        let xi = b.extract(x, idx);
+        let lx = b.unary(un::LOG, xi);
+        b.target_add(lx);
+        vec![]
+    });
+    mark_for_block(&mut b, from);
+    b.entries[0] = fwd;
+    let data = vec![0.02096f64; n];
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j2 = jit(&slr, 2);
+    let mut t2 = TestFrame::new(&b, 0, data.clone(), &table);
+    assert_eq!(t2.run(&j2, 0), 0);
+
+    // Compare against the same loop without wrapped indexing (iv = 0..63) so
+    // both run the exact same block-math schedule.
+    let mut b_ref = Builder::default();
+    let fwd_ref = b_ref.begin_function();
+    let x_ref = b_ref.arg(n as i32, 0);
+    let lo_ref = b_ref.konst(0.0);
+    let hi_ref = b_ref.konst((n - 1) as f64);
+    let from_ref = b_ref.ops.len();
+    b_ref.for_loop(lo_ref, hi_ref, &[], |b, iv, _| {
+        let xi = b.extract(x_ref, iv);
+        let lx = b.unary(un::LOG, xi);
+        b.target_add(lx);
+        vec![]
+    });
+    mark_for_block(&mut b_ref, from_ref);
+    b_ref.entries[0] = fwd_ref;
+    let slr_ref = b_ref.serialize(&offsets());
+    let j2_ref = jit(&slr_ref, 2);
+    let mut t2_ref = TestFrame::new(&b_ref, 0, data, &table);
+    assert_eq!(t2_ref.run(&j2_ref, 0), 0);
+    assert_eq!(
+        t2.f.lp.to_bits(),
+        t2_ref.f.lp.to_bits(),
+        "wrapped affine index must stay on block math schedule"
+    );
+}
+
+/// R2 Must-Fix #3: log/exp/log1p of a scalar from outside the body compute
+/// scalar libm once (as the interpreter does, lane by lane), not block math
+/// on a broadcast tile, so the sum of 64 trips matches the scalar loop.
+#[test]
+fn for_block_simd_outer_scalar_block_math() {
+    for &sub in &[un::LOG, un::EXP, un::LOG1P] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let s = b.arg(1, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, _iv, _| {
+            let l = b.unary(sub, s);
+            b.target_add(l);
+            vec![]
+        });
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let mut t0 = TestFrame::new(&b, 0, vec![0.02096], &table);
+        let mut t2 = TestFrame::new(&b, 0, vec![0.02096], &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "sub={sub}");
+    }
+}
+
+/// R2 Should-Fix (#3 coverage): ISub, IMul, INeg and an affine IV offset
+/// that wraps (iv + i32::MAX) use wrapping i32 arithmetic in both schedules.
+#[test]
+fn for_block_simd_int_wrapping_all_ops() {
+    let n = 64usize;
+    let imax = i32::MAX;
+    let imin = i32::MIN;
+    let want_sub = 64.0 * f64::from(imin.wrapping_sub(1));
+    let want_mul = 64.0 * f64::from(imax.wrapping_mul(2));
+    let want_neg = 64.0 * f64::from(imin.wrapping_neg());
+    let want_aff: f64 = (0..n as i32).map(|i| f64::from(i.wrapping_add(imax))).sum();
+    for &force_soa in &[false, true] {
+        for (case, want) in [
+            ("isub", want_sub),
+            ("imul", want_mul),
+            ("ineg", want_neg),
+            ("affine", want_aff),
+        ] {
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let kmax = b.konst(f64::from(imax));
+            let kmin = b.konst(f64::from(imin));
+            let one = b.konst(1.0);
+            let two = b.konst(2.0);
+            let from = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                if force_soa {
+                    let _l = b.unary(un::LOG, one);
+                }
+                let v = match case {
+                    "isub" => b.binary(B_ISUB, kmin, one),
+                    "imul" => b.binary(B_IMUL, kmax, two),
+                    "ineg" => b.unary(un::INEG, kmin),
+                    _ => {
+                        let c = b.konst(f64::from(imax));
+                        b.binary(B_IADD, iv, c)
+                    }
+                };
+                b.target_add(v);
+                vec![]
+            });
+            mark_for_block(&mut b, from);
+            b.entries[0] = fwd;
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+            let mut t0 = TestFrame::new(&b, 0, vec![], &table);
+            let mut t2 = TestFrame::new(&b, 0, vec![], &table);
+            assert_eq!(t0.run(&j0, 0), 0);
+            assert_eq!(t2.run(&j2, 0), 0);
+            let tag = format!("soa={force_soa} case={case}");
+            assert_eq!(t0.f.lp, want, "{tag}: scalar");
+            assert_eq!(t2.f.lp.to_bits(), want.to_bits(), "{tag}: simd");
+        }
+    }
+}
+
+/// R2 Should-Fix (#4 coverage): two body values sharing one adjoint cell
+/// (local-cell alias) accumulate into one cell: 1 + 2 per trip, so the
+/// sum of the adjoint reads over 64 trips is 192.
+#[test]
+fn for_block_simd_aliased_local_cells() {
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let two = b.konst(2.0);
+        let from = b.ops.len();
+        let mut zs = (0, 0);
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let z1 = b.binary(B_MUL, xi, one);
+            let z2 = b.binary(B_MUL, xi, two);
+            zs = (z1, z2);
+            b.emit(op::ADJ_ZERO, 0, 0, &[z1], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[z1, one], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[z2, two], &[], 0, 0, 0);
+            let d = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[z1], &[d], 0, 0, 0);
+            b.target_add(d);
+            vec![]
+        });
+        b.cells(fwd, &[zs.0, zs.1]);
+        // Both values share cell 0 (one storage offset).
+        b.functions[fwd as usize].val_to_cell[zs.1 as usize] = 0;
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let data: Vec<f64> = (0..n).map(|k| k as f64).collect();
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.f.lp, 192.0, "soa={force_soa} scalar");
+        assert_eq!(t2.f.lp, 192.0, "soa={force_soa} simd");
+    }
+}
+
+/// R2 Should-Fix (#4 coverage): two AdjAccum::Index writes to overlapping
+/// slices of one outer vector at different offsets (g[i] and g[i + 1]) form
+/// a cross-trip dependency, so SIMD must keep the scalar order of additions:
+/// g[k] gets 1.0 from trip k - 1 and then 1e16 from trip k.
+#[test]
+fn for_block_simd_overlapping_index_dsts() {
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let g = b.arg(n as i32 + 1, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let big = b.konst(1e16);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let c1 = b.konst(1.0);
+            let next = b.binary(B_IADD, iv, c1);
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[g, big, iv], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[g, one, next], &[], 0, 0, 0);
+            vec![]
+        });
+        b.cells(fwd, &[g]);
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let data = vec![0.0; n + 1];
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.adj.fill(1.0);
+        t2.adj.fill(1.0);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        // Scalar order: (1 + 1) + 1e16 = 1e16 + 2 for k in 1..n.
+        assert_eq!(t0.adj[5], 1e16 + 2.0, "soa={force_soa} scalar");
+        for k in 0..=n {
+            assert_eq!(
+                t0.adj[k].to_bits(),
+                t2.adj[k].to_bits(),
+                "soa={force_soa} adj[{k}] {} vs {}",
+                t0.adj[k],
+                t2.adj[k]
+            );
+        }
     }
 }
