@@ -2246,24 +2246,37 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     return "\n".join(L) + "\n"
 
 
-def emit_family_core(fam, env, n_elems=128):
-    """Lower a canonical looped For(1, N) stdlib density through StanLIR-Core
+def emit_family_core(fam, env, n_elems=128, int_data=None, fn_name=None):
+    """Lower a canonical looped For(1, stanli_N) stdlib density through StanLIR-Core
     and print 1-to-1 C++17 via core_cpp_printer.py."""
     import core_cpp_printer
     tool, manifest, work = env
     args = fam["args"]
     int_args = set(args[:fam["n_int"]])
-    decls_d = ["  int<lower=1> N;"] + [
-        f"  array[N] int {a};" for a in args if a in int_args]
-    decls_p = [f"  vector[N] {a};" for a in args if a not in int_args]
+    decls_d = ["  int<lower=1> stanli_N;"] + [
+        f"  array[stanli_N] int {a};" for a in args if a in int_args]
+    decls_p = [f"  vector[stanli_N] {a};" for a in args if a not in int_args]
     body = []
     for cfn, cargs in fam["checks"]:
-        cins = ", ".join(f"{a}[n]" for a in cargs)
-        body.append(f"  for (n in 1:N) {cfn}({cins}, n);")
+        cins = ", ".join(f"{a}[stanli_i]" for a in cargs)
+        body.append(f"  for (stanli_i in 1:stanli_N) {cfn}({cins}, stanli_i);")
     terms = " + ".join(
-        f"{tfn}({', '.join(f'{a}[n]' for a in targs)})"
+        f"{tfn}({', '.join(f'{a}[stanli_i]' for a in targs)})"
         for tfn, targs in fam["terms"])
-    body.append(f"  for (n in 1:N) target += {terms};")
+    if fam["support"]:
+        sfn, sargs = fam["support"]
+        sins = ", ".join(f"{a}[stanli_i]" for a in sargs)
+        body.append("  real stanli_oos = 0.0;")
+        body.append("  for (stanli_i in 1:stanli_N) {")
+        body.append(f"    if ({sfn}({sins}) < 0.0) stanli_oos = 1.0;")
+        body.append("  }")
+        body.append("  if (stanli_oos != 0.0) {")
+        body.append("    target += negative_infinity();")
+        body.append("  } else {")
+        body.append(f"    for (stanli_i in 1:stanli_N) target += {terms};")
+        body.append("  }")
+    else:
+        body.append(f"  for (stanli_i in 1:stanli_N) target += {terms};")
     stan = work / f"core_{fam['base']}.stan"
     stan.write_text(
         fam["functions"] + "\ndata {\n" + "\n".join(decls_d) +
@@ -2273,15 +2286,17 @@ def emit_family_core(fam, env, n_elems=128):
     subprocess.run([str(tool), "--vectorize-loops", "off", "--output",
                     str(sexp), str(stan)], check=True)
     dj = work / f"core_{fam['base']}.json"
-    d = {"N": n_elems}
+    d = {"stanli_N": n_elems}
     for a in args:
         if a in int_args:
-            d[a] = [i % 2 for i in range(n_elems)]
+            d[a] = (list(int_data[a]) if (int_data and a in int_data)
+                    else [i % 2 for i in range(n_elems)])
     dj.write_text(json.dumps(d))
     text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
                            "--messages", "--cse-regroup", "--adj-cells"],
                           check=True, capture_output=True, text=True).stdout
-    return core_cpp_printer.print_core_cpp(text, fn_name=f"core_{fam['name']}")
+    return core_cpp_printer.print_core_cpp(
+        text, fn_name=fn_name or f"core_{fam['name']}")
 
 
 def main():

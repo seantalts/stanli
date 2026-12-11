@@ -32,7 +32,7 @@ import gen_stdlib
 
 
 def run_negative_ir_tests():
-    """Verify non-Core ops (Reduce, Copy) and unknown ops are rejected."""
+    """Verify non-Core ops (Reduce, Copy), unknown ops, and missing --adj-cells are rejected."""
     for bad_op in ("Reduce", "Copy", "BogusOp"):
         fake_ir = (
             "program log_prob forward_only=0 parallel_blas=0 slots 1\n"
@@ -48,7 +48,41 @@ def run_negative_ir_tests():
             assert bad_op in str(e), f"unexpected error for {bad_op}: {e}"
         else:
             raise AssertionError(f"expected ValueError for {bad_op}")
-    print("[PASS] negative IR tests (Reduce, Copy, BogusOp rejected)")
+
+    # P1 #2: missing --adj-cells map on an AD function must raise ValueError.
+    missing_cells_ir = (
+        "program log_prob forward_only=0 parallel_blas=0 slots 1\n"
+        "function 0 role=7 params %0 results %0\n"
+        "  region 0 args\n"
+        "    %1:e1r0l0f4s0 = Const.0 law=0 flags=0 aux=0\n"
+        "    %2:e0r0l0f3s0 = Extract.0 law=0 flags=0 aux=0 %0 %1\n"
+        "    = TargetAdd.0 law=0 flags=1 aux=0 %2\n"
+        "    = AdjAccum.7 law=0 flags=9 aux=0 %2\n"
+        "    %3:e0r0l0f0s0 = AdjRead.0 law=0 flags=0 aux=0 %2\n"
+        "    = AdjAccum.2 law=0 flags=1 aux=0 %0 %3 %1\n"
+        "pool 0000000000000000\n"
+    )
+    try:
+        core_cpp_printer.print_core_cpp(missing_cells_ir, fn_name="no_cells_fn")
+    except ValueError as e:
+        assert "adj-cells" in str(e), f"unexpected error for missing adj-cells: {e}"
+    else:
+        raise AssertionError("expected ValueError when --adj-cells is omitted on AD function")
+
+    # P2 #5: vector TargetAdd outside a kForChunkReduce loop must fold in element order.
+    vec_target_ir = (
+        "program log_prob forward_only=0 parallel_blas=0 slots 65\n"
+        "function 0 role=7 params %0 results %0\n"
+        "adj_cells n=1 0:0\n"
+        "  region 0 args\n"
+        "    = TargetAdd.0 law=0 flags=33 aux=0 %0\n"
+        "pool\n"
+    )
+    vec_cpp = core_cpp_printer.print_core_cpp(vec_target_ir, fn_name="vec_target_fn")
+    assert "add_target_block" not in vec_cpp, f"unexpected chunking for vector TargetAdd:\n{vec_cpp}"
+    assert "ctx.add_target(params[_i], true);" in vec_cpp, f"expected element-order TargetAdd:\n{vec_cpp}"
+
+    print("[PASS] negative IR tests (Reduce, Copy, BogusOp, missing --adj-cells, vec TargetAdd order)")
 
 
 def lower_stan(tool, manifest, work, name, stan_src, data_dict):
@@ -106,7 +140,7 @@ model {
     ir_txt = lower_stan(tool, manifest, work, "gamma", gamma_stan, {"N": n_elems})
     emitted.append(core_cpp_printer.print_core_cpp(ir_txt, fn_name="core_gamma"))
 
-    # 3. beta(y[N], alpha[N], beta_p) — kForBlock + lgamma + log1m + comp_cell
+    # 3. beta(y[N], alpha[N], beta_p) — kForBlock without kForChunkReduce
     beta_stan = load_funcs("beta") + """
 data { int<lower=1> N; }
 parameters { vector[N] y; vector[N] alpha; real beta_p; }
@@ -120,7 +154,11 @@ model {
 }
 """
     ir_txt = lower_stan(tool, manifest, work, "beta", beta_stan, {"N": n_elems})
-    emitted.append(core_cpp_printer.print_core_cpp(ir_txt, fn_name="core_beta"))
+    beta_cpp = core_cpp_printer.print_core_cpp(ir_txt, fn_name="core_beta")
+    # P2 #5: beta's kForBlock loop lacks kForChunkReduce, so it must flush in trip order.
+    assert "chunk_reduce_64_plain" not in beta_cpp and "add_target_block" not in beta_cpp, (
+        "beta without kForChunkReduce must not emit 64-lane chunk reduction")
+    emitted.append(beta_cpp)
 
     # 4. student_t(y[N], nu, mu[N], sigma) — sqrt + log1p + lgamma
     st_stan = load_funcs("student_t") + """
@@ -187,6 +225,31 @@ model {
 """
     ir_txt = lower_stan(tool, manifest, work, "oos_density", oos_stan, {"N": n_elems})
     emitted.append(core_cpp_printer.print_core_cpp(ir_txt, fn_name="core_oos_density"))
+
+    # 8. P2 #4: 1-element bernoulli_logit (rank=1, size=1) — must emit array, not scalar.
+    bl1_ir = lower_stan(tool, manifest, work, "bernoulli_logit_1", bl_stan,
+                        {"N": 1, "y": [1]})
+    emitted.append(core_cpp_printer.print_core_cpp(bl1_ir, fn_name="core_bernoulli_logit_1"))
+
+    # 9. P1 #1 / P1 #3 / P2 #6: gen_stdlib.py --core-printer end-to-end on
+    #    uniform (with support predicate), gamma (65 elems), poisson
+    #    (OP_SPECIAL_ELEMENTWISE multiply_log), and binomial (N/n arg names).
+    table = gen_stdlib.read_table(manifest)
+    env = (tool, manifest, work)
+    for stem, n_e, idata, fname in (
+        ("uniform", 4, None, "core_hook_uniform"),
+        ("gamma", n_elems, None, "core_hook_gamma"),
+        ("poisson", n_elems, {"y": [(i % 5) for i in range(n_elems)]}, "core_hook_poisson"),
+        ("binomial", n_elems,
+         {"n": [i % 4 for i in range(n_elems)], "N": [4 + (i % 3) for i in range(n_elems)]},
+         "core_hook_binomial"),
+    ):
+        fam = gen_stdlib.parse_source(REPO / "runtime" / "stdlib" / f"{stem}.stan", table)
+        cpp = gen_stdlib.emit_family_core(fam, env, n_elems=n_e, int_data=idata, fn_name=fname)
+        if stem == "poisson":
+            assert "ir::special_value" in cpp and "ir::special_pullback" in cpp, (
+                "expected OP_SPECIAL_ELEMENTWISE special_value/special_pullback in poisson")
+        emitted.append(cpp)
 
     return "\n".join(emitted)
 
@@ -484,7 +547,120 @@ int main() {
       check(preserved, "any_oos skips discarded pullback and preserves prior grad");
     }
 
-    std::printf("[PASS] all 7 models + edge cases in %s mode\n", mode);
+    // 8. P2 #4: 1-element bernoulli_logit (rank=1, size=1)
+    {
+      std::vector<int> y = {1};
+      std::vector<double> x = {0.75};
+      auto [ref_lp, ref_g] = stan_math_ad(x, [&](const auto& v) {
+        Eigen::Matrix<stan::math::var, -1, 1> a(1);
+        a[0] = v[0];
+        return stan::math::bernoulli_logit_lpmf(y, a);
+      });
+      double lp = 0.0;
+      std::vector<double> g(1, 0.0);
+      core_bernoulli_logit_1(x.data(), &lp, g.data(), fast_mode);
+      check_pair(fast_mode ? "bernoulli_logit_1(Fast)" : "bernoulli_logit_1(Default)",
+                 lp, g, ref_lp, ref_g);
+    }
+
+    // 9. P1 #3: gen_stdlib --core-printer on uniform (in-support + out-of-support with prior)
+    {
+      constexpr int U = 4;
+      // In-support: y in (alpha, beta)
+      std::vector<double> x(3 * U);
+      for (int i = 0; i < U; ++i) {
+        x[i] = 0.25 + 0.1 * i;           // y
+        x[U + i] = 0.0;                  // alpha
+        x[2 * U + i] = 1.0 + 0.5 * i;    // beta
+      }
+      auto [ref_lp, ref_g] = stan_math_ad(x, [&](const auto& v) {
+        Eigen::Matrix<stan::math::var, -1, 1> y(U), a(U), b(U);
+        for (int i = 0; i < U; ++i) { y[i] = v[i]; a[i] = v[U + i]; b[i] = v[2 * U + i]; }
+        return stan::math::uniform_lpdf(y, a, b);
+      });
+      double lp = 0.0;
+      std::vector<double> g(3 * U, 0.0);
+      core_hook_uniform(x.data(), &lp, g.data(), fast_mode);
+      check_pair(fast_mode ? "hook_uniform_in(Fast)" : "hook_uniform_in(Default)",
+                 lp, g, ref_lp, ref_g);
+
+      // Out-of-support: y[0] = 2.0, alpha[0] = 0.0, beta[0] = 1.0 with active prior!
+      auto x_oos = x;
+      x_oos[0] = 2.0;
+      x_oos[U] = 0.0;
+      x_oos[2 * U] = 1.0;
+      double lp_prior = 9.5;
+      std::vector<double> g_prior(3 * U, 2.75);
+      core_hook_uniform(x_oos.data(), &lp_prior, g_prior.data(), fast_mode);
+      check(std::isinf(lp_prior) && lp_prior < 0.0,
+            "hook_uniform out-of-support sets lp = -inf");
+      bool preserved = true;
+      for (double gi : g_prior) preserved &= (gi == 2.75);
+      check(preserved, "hook_uniform out-of-support preserves prior grad");
+    }
+
+    // 10. P1 #1: gen_stdlib --core-printer on gamma (65 elems, all vector params)
+    {
+      std::vector<double> x(3 * N);
+      for (int i = 0; i < N; ++i) {
+        x[i] = 0.25 + 0.08 * i;
+        x[N + i] = 0.7 + 0.04 * i;
+        x[2 * N + i] = 1.1 + 0.03 * i;
+      }
+      auto [ref_lp, ref_g] = stan_math_ad(x, [&](const auto& v) {
+        Eigen::Matrix<stan::math::var, -1, 1> y(N), a(N), b(N);
+        for (int i = 0; i < N; ++i) { y[i] = v[i]; a[i] = v[N + i]; b[i] = v[2 * N + i]; }
+        return stan::math::gamma_lpdf(y, a, b);
+      });
+      double lp = 0.0;
+      std::vector<double> g(3 * N, 0.0);
+      core_hook_gamma(x.data(), &lp, g.data(), fast_mode);
+      check_pair(fast_mode ? "hook_gamma(Fast)" : "hook_gamma(Default)",
+                 lp, g, ref_lp, ref_g);
+    }
+
+    // 11. P1 #1: gen_stdlib --core-printer on poisson (OP_SPECIAL_ELEMENTWISE multiply_log)
+    {
+      std::vector<int> y(N);
+      std::vector<double> x(N);
+      for (int i = 0; i < N; ++i) {
+        y[i] = i % 5;
+        x[i] = 0.5 + 0.07 * i;
+      }
+      auto [ref_lp, ref_g] = stan_math_ad(x, [&](const auto& v) {
+        Eigen::Matrix<stan::math::var, -1, 1> lam(N);
+        for (int i = 0; i < N; ++i) lam[i] = v[i];
+        return stan::math::poisson_lpmf(y, lam);
+      });
+      double lp = 0.0;
+      std::vector<double> g(N, 0.0);
+      core_hook_poisson(x.data(), &lp, g.data(), fast_mode);
+      check_pair(fast_mode ? "hook_poisson(Fast)" : "hook_poisson(Default)",
+                 lp, g, ref_lp, ref_g);
+    }
+
+    // 12. P2 #6: gen_stdlib --core-printer on binomial (N / n parameter name collision)
+    {
+      std::vector<int> ns(N), Ns(N);
+      std::vector<double> x(N);
+      for (int i = 0; i < N; ++i) {
+        ns[i] = i % 4;
+        Ns[i] = 4 + (i % 3);
+        x[i] = 0.1 + 0.8 * (double)i / (double)N;
+      }
+      auto [ref_lp, ref_g] = stan_math_ad(x, [&](const auto& v) {
+        Eigen::Matrix<stan::math::var, -1, 1> th(N);
+        for (int i = 0; i < N; ++i) th[i] = v[i];
+        return stan::math::binomial_lpmf(ns, Ns, th);
+      });
+      double lp = 0.0;
+      std::vector<double> g(N, 0.0);
+      core_hook_binomial(x.data(), &lp, g.data(), fast_mode);
+      check_pair(fast_mode ? "hook_binomial(Fast)" : "hook_binomial(Default)",
+                 lp, g, ref_lp, ref_g);
+    }
+
+    std::printf("[PASS] all 12 models + edge cases in %s mode\n", mode);
   }
 
   return g_fail ? 1 : 0;

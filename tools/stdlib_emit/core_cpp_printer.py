@@ -98,13 +98,13 @@ def parse_core_program(text):
         int(m.group(1)): dict(opc=m.group(2), variant=int(m.group(3)),
                               mask=int(m.group(4)), unit=int(m.group(5)),
                               in_lens=[int(x) for x in m.group(7).split()],
-                              out_len=int(m.group(8)))
+                              out_len=int(m.group(8)),
+                              idata=[int(x) for x in m.group(9).split()])
         for m in SITE_RE.finditer(text)
     }
     fns, types = {}, {}
     if slots:
-        types[0] = dict(elem=0, rank=1 if slots[0] > 1 else 0, flags=3,
-                        dims=[slots[0]] if slots[0] > 1 else [], size=slots[0])
+        types[0] = dict(elem=0, rank=1, flags=3, dims=[slots[0]], size=slots[0])
     for m in FN_RE.finditer(text):
         role, body = int(m.group(2)), m.group(5)
         am = re.search(r'^adj_cells n=\d+(.*)$', body, re.M)
@@ -114,7 +114,8 @@ def parse_core_program(text):
         fns[role] = dict(
             role=role, params=[int(v) for v in re.findall(r'%(\d+)', m.group(3))],
             results=[int(v) for v in re.findall(r'%(\d+)', m.group(4))],
-            ops=_parse_region(body, types), val_to_cell=v2c, comp_cells=cc)
+            ops=_parse_region(body, types), val_to_cell=v2c,
+            has_adj_cells=(am is not None), comp_cells=cc)
     return dict(slots=slots, pool=pool, messages=messages, sites=sites,
                 fns=fns, types=types)
 
@@ -171,9 +172,13 @@ class CoreCppPrinter:
         self.types, self.pool = prog["types"], prog["pool"]
         self.val_to_cell = self.fn.get("val_to_cell", {})
         self.comp_of = dict(self.fn.get("comp_cells", {}))
-        self.consts, self.defined = {}, set(self.fn["params"])
+        self.consts, self.vec_consts, self.reshapes = {}, {}, set()
+        self.defined = set(self.fn["params"])
+        self.has_ad_ops = False
         self.adj_cells, self.cell_size, self.cell_vec, self.cell_vals = set(), {}, set(), {}
         self._scan(self.fn["ops"])
+        if (self.has_ad_ops or self.fn["role"] in (5, 7)) and not self.val_to_cell:
+            raise ValueError("missing --adj-cells map for AD function")
         for v, c in self.val_to_cell.items():
             self.cell_vals.setdefault(c, set()).add(v)
             self.cell_size[c] = max(self.cell_size.get(c, 1), self._size(v))
@@ -186,7 +191,11 @@ class CoreCppPrinter:
                     self.cell_vec.add(c)
 
     def _cell(self, v):
-        return self.val_to_cell.get(v, v)
+        if not self.val_to_cell:
+            raise ValueError("missing --adj-cells map for AD function")
+        if v not in self.val_to_cell:
+            raise ValueError(f"missing --adj-cells entry for value %{v}")
+        return self.val_to_cell[v]
 
     def _size(self, v):
         return self.types[v]["size"] if v in self.types else 1
@@ -217,12 +226,14 @@ class CoreCppPrinter:
 
     def _decl_vec(self, name, n, zero=False):
         if n <= 256:
-            return f"double {name}[{n}]" + (" = {};" if zero else ";")
+            return f"double {name}[{max(n, 1)}]" + (" = {};" if zero else ";")
         return f"std::vector<double> {name}({n}" + (", 0.0);" if zero else ");")
 
     def _ptr(self, vid):
         if vid == 0:
             return "params"
+        if not self._is_vec(vid):
+            return f"&v{vid}"
         return f"v{vid}.data()" if self._size(vid) > 256 else f"v{vid}"
 
     def _flat_idx(self, dst, idx_ids, lane=None, local=None):
@@ -241,19 +252,45 @@ class CoreCppPrinter:
             if k not in KNOWN_CORE_OPS:
                 raise ValueError(f"unknown StanLIR op: {k}")
             self.defined.update(op["outs"])
-            if k == "Const" and not self._is_vec(op["outs"][0]):
-                self.consts[op["outs"][0]] = op["aux"]
-            elif k == "AdjZero" and not (op["law"] & 4) and op["ins"]:
-                self.adj_cells.add(self._cell(op["ins"][0]))
+            if k == "Const":
+                if self._is_vec(op["outs"][0]):
+                    self.vec_consts[op["outs"][0]] = op["aux"]
+                else:
+                    self.consts[op["outs"][0]] = op["aux"]
+            elif k == "Reshape":
+                self.reshapes.add(op["outs"][0])
+            elif k == "AdjZero":
+                self.has_ad_ops = True
+                if not (op["law"] & 4) and op["ins"]:
+                    self.adj_cells.add(self._cell(op["ins"][0]))
             elif k == "AdjRead":
+                self.has_ad_ops = True
                 self.adj_cells.add(self._cell(op["ins"][0]))
             elif k == "AdjAccum":
-                cnt = 2 if op["sub"] in (6, 10, 13) else (3 if op["sub"] == 11 else 1)
-                self.adj_cells.update(self._cell(x) for x in op["ins"][:cnt])
+                self.has_ad_ops = True
+                sub = op["sub"]
+                if sub == 10:
+                    for j in range(2):
+                        if (op["aux"] >> (16 + j)) & 1:
+                            self.adj_cells.add(self._cell(op["ins"][j]))
+                elif sub == 11:
+                    for j in range(3):
+                        if (op["aux"] >> (16 + j)) & 1:
+                            self.adj_cells.add(self._cell(op["ins"][j]))
+                elif sub in (6, 13):
+                    self.adj_cells.update(self._cell(x) for x in op["ins"][:2])
+                else:
+                    self.adj_cells.add(self._cell(op["ins"][0]))
             elif k == "CallKernel" and op["sub"] in (2, 3, 4, 5):
+                self.has_ad_ops = True
+                if not self.val_to_cell:
+                    raise ValueError("missing --adj-cells map for AD function")
                 n = op["law"]
+                mask = self.prog["sites"][op["aux"]]["mask"]
                 m_out = (len(op["ins"]) - 2 * n) // 2
-                self.adj_cells.update(self._cell(x) for x in op["ins"][:n])
+                for j in range(n):
+                    if ((mask >> j) & 1) and op["ins"][j] in self.val_to_cell:
+                        self.adj_cells.add(self._cell(op["ins"][j]))
                 self.adj_cells.update(self._cell(x) for x in op["ins"][2 * n:2 * n + m_out])
             if (not self.comp_of and k == "AdjRead" and i + 2 < len(ops) and
                     ops[i + 1]["kind"] == "AdjAccum" and ops[i + 1]["sub"] == 0 and
@@ -291,7 +328,8 @@ class CoreCppPrinter:
         return s
 
     def emit(self):
-        param_len, pcell = self._size(0), self._cell(0)
+        param_len = self._size(0)
+        pcell = self._cell(0) if (self.has_ad_ops or self.val_to_cell) else 0
         local_vals = self._block_local_vals(self.fn["ops"])
         self._local_cells = {c for c in self.adj_cells
                              if c != pcell and self.cell_vals.get(c, {c}) <= local_vals}
@@ -306,7 +344,17 @@ class CoreCppPrinter:
              else f"  double a{pcell} = 0.0;"),
         ]
         for v in sorted(self.defined):
-            if v != 0 and v not in self.consts and v not in local_vals and not self._is_vec(v):
+            if v == 0 or v in self.consts or v in local_vals:
+                continue
+            if v in self.vec_consts:
+                n = self._size(v)
+                vals = ", ".join(lit(self.pool[self.vec_consts[v] + i]) for i in range(n))
+                L.append(f"  static const double v{v}[{n}] = {{{vals}}};")
+            elif v in self.reshapes:
+                L.append(f"  const double* v{v} = nullptr;")
+            elif self._is_vec(v):
+                L.append(f"  {self._decl_vec(f'v{v}', self._size(v), zero=True)}")
+            else:
                 L.append(f"  double v{v} = 0.0;")
         for c in sorted(self.adj_cells):
             if c == pcell or c in self._local_cells:
@@ -367,19 +415,12 @@ class CoreCppPrinter:
     def _emit_ops(self, ops, ind, L):
         for op in ops:
             k = op["kind"]
-            if k == "Const":
-                o = op["outs"][0]
-                if self._is_vec(o):
-                    n = self._size(o)
-                    vals = ", ".join(lit(self.pool[op["aux"] + i]) for i in range(n))
-                    L.append(f"{ind}static const double v{o}[{n}] = {{{vals}}};")
-            elif k in ("Arg", "Yield"):
+            if k in ("Const", "Arg", "Yield"):
                 continue
             elif k in ("Unary", "Binary", "Ternary", "Cmp", "Select", "Cast"):
                 o = op["outs"][0]
                 if self._is_vec(o):
                     n = self._size(o)
-                    L.append(f"{ind}{self._decl_vec(f'v{o}', n)}")
                     if self._is_vec_safe(op):
                         L.append(f"{ind}STANLI_LANES")
                     L.append(f"{ind}for (int64_t _i = 0; _i < {n}; ++_i) "
@@ -392,7 +433,6 @@ class CoreCppPrinter:
             elif k == "Insert":
                 o, x, v = op["outs"][0], op["ins"][0], op["ins"][-1]
                 n = self._size(o)
-                L.append(f"{ind}{self._decl_vec(f'v{o}', n)}")
                 L.append(f"{ind}std::copy_n({self._ptr(x)}, {n}, {self._ptr(o)});")
                 if op["law"] & 2:
                     L.append(f"{ind}std::copy_n({self._ptr(v)}, {self._size(v)}, "
@@ -402,7 +442,6 @@ class CoreCppPrinter:
             elif k == "Gather":
                 o, src, idx = op["outs"][0], op["ins"][0], op["ins"][1]
                 n = self._size(o)
-                L.append(f"{ind}{self._decl_vec(f'v{o}', n)}")
                 if not self._is_vec(src):
                     L.append(f"{ind}std::fill_n({self._ptr(o)}, {n}, {self._v(src)});")
                 elif op["law"] & 2:
@@ -412,16 +451,15 @@ class CoreCppPrinter:
                              f"v{o}[_i] = {self._v(src)}[(int64_t){self._elem(idx, '_i')}];")
             elif k == "Broadcast":
                 o, n = op["outs"][0], self._size(op["outs"][0])
-                L.append(f"{ind}{self._decl_vec(f'v{o}', n)}")
                 L.append(f"{ind}std::fill_n({self._ptr(o)}, {n}, {self._v(op['ins'][0])});")
             elif k == "Reshape":
-                L.append(f"{ind}const double* v{op['outs'][0]} = {self._ptr(op['ins'][0])};")
+                L.append(f"{ind}v{op['outs'][0]} = {self._ptr(op['ins'][0])};")
             elif k == "TargetAdd":
                 x, comp = op["ins"][0], "true" if (op["flags"] & 32) else "false"
                 if self._is_vec(x):
                     n = self._size(x)
-                    L.append(f"{ind}for (int64_t _b = 0; _b < {n}; _b += 64) "
-                             f"ctx.add_target_block({self._ptr(x)} + _b, (int)std::min<int64_t>(64, {n} - _b), {comp});")
+                    L.append(f"{ind}for (int64_t _i = 0; _i < {n}; ++_i) "
+                             f"ctx.add_target({self._v(x)}[_i], {comp});")
                 else:
                     L.append(f"{ind}ctx.add_target({self._v(x)}, {comp});")
             elif k == "For":
@@ -461,7 +499,6 @@ class CoreCppPrinter:
                 c = self._cell(v)
                 if len(op["ins"]) == 1 and self._is_vec(o):
                     n = self._size(o)
-                    L.append(f"{ind}{self._decl_vec(f'v{o}', n)}")
                     L.append(f"{ind}std::copy_n({self._c_ptr(c)}, {n}, {self._ptr(o)});")
                 elif len(op["ins"]) == 1:
                     L.append(f"{ind}v{o} = {self._as(c)};")
@@ -478,7 +515,6 @@ class CoreCppPrinter:
                 for o in reversed(op["outs"]):
                     n = self._size(o)
                     if self._is_vec(o):
-                        L.append(f"{ind}{self._decl_vec(f'v{o}', n)}")
                         L.append(f"{ind}ctx.pop_f64({self._ptr(o)}, {n});")
                     else:
                         L.append(f"{ind}ctx.pop_f64(&v{o}, 1);")
@@ -522,6 +558,7 @@ class CoreCppPrinter:
     def _emit_block_for(self, op, ind, L):
         rargs, rops = op["regions"][0]
         iv, lo, hi = rargs[0], self._v(op["ins"][0]), self._v(op["ins"][1])
+        chunk_reduce = bool(op["law"] & 8)  # kForChunkReduce
         local = {iv} | {x for o in rops for x in o["outs"]}
         bcells = {c for c in self._local_cells if self.cell_vals.get(c, {c}) <= local}
         L.append(f"{ind}for (int64_t _b = (int64_t)({lo}), _hi = (int64_t)({hi}); _b <= _hi; _b += 64) {{")
@@ -561,8 +598,10 @@ class CoreCppPrinter:
                          f"v{out}[_i] = {self._scalar_expr(o, [self._v(x, '_i', local) for x in o['ins']])};")
             elif k == "TargetAdd":
                 x, comp = o["ins"][0], "true" if (o["flags"] & 32) else "false"
-                if x in local:
+                if x in local and chunk_reduce:
                     L.append(f"{bi}ctx.add_target_block(v{x}, _nb, {comp});")
+                elif x in local:
+                    L.append(f"{bi}for (int _i = 0; _i < _nb; ++_i) ctx.add_target(v{x}[_i], {comp});")
                 else:
                     L.append(f"{bi}for (int _i = 0; _i < _nb; ++_i) ctx.add_target({self._v(x)}, {comp});")
             elif k == "AdjZero":
@@ -574,12 +613,12 @@ class CoreCppPrinter:
                 L.append(f"{bi}STANLI_LANES")
                 L.append(f"{bi}for (int _i = 0; _i < _nb; ++_i) v{out}[_i] = {f'a{c}[_i]' if c in bcells else self._as(c)};")
             elif k == "AdjAccum":
-                self._emit_adj_accum(o, bi, L, local=local, bcells=bcells)
+                self._emit_adj_accum(o, bi, L, local=local, bcells=bcells, chunk_reduce=chunk_reduce)
             else:
                 raise ValueError(f"unsupported op {k} in kForBlock")
         L.append(f"{ind}}}")
 
-    def _emit_adj_accum(self, op, ind, L, local=None, bcells=None):
+    def _emit_adj_accum(self, op, ind, L, local=None, bcells=None, chunk_reduce=False):
         """Unified 1-to-1 AdjAccum emission for both scalar/vector and kForBlock."""
         blk = local is not None
         sub, aux, flags = op["sub"], op["aux"], op["flags"]
@@ -600,16 +639,19 @@ class CoreCppPrinter:
 
         def reduce_blk(dc, buf):
             ds, cc = self._as(dc), self.comp_of.get(dc)
-            if comp and cc is not None:
-                cs = self._as(cc)
-                L.append(f"{ind}{{ if (_nb == 64) {{ const double _cs = chunk_reduce_64_plain({buf}); "
-                         f"if (ctx.fast_mode) {ds} += _cs; "
-                         f"else if (!try_combine_chunk_comp({ds}, {cs}, _cs, {ds}, {cs})) "
-                         f"{{ for (int _i = 0; _i < 64; ++_i) fold_add({ds}, {buf}[_i], {cs}); }} "
-                         f"}} else {{ for (int _i = 0; _i < _nb; ++_i) "
-                         f"{{ if (ctx.fast_mode) {ds} += {buf}[_i]; else fold_add({ds}, {buf}[_i], {cs}); }} }} }}")
+            if chunk_reduce:
+                if comp and cc is not None:
+                    cs = self._as(cc)
+                    L.append(f"{ind}{{ if (_nb == 64) {{ const double _cs = chunk_reduce_64_plain({buf}); "
+                             f"if (ctx.fast_mode) {ds} += _cs; "
+                             f"else if (!try_combine_chunk_comp({ds}, {cs}, _cs, {ds}, {cs})) "
+                             f"{{ for (int _i = 0; _i < 64; ++_i) fold_add({ds}, {buf}[_i], {cs}); }} "
+                             f"}} else {{ for (int _i = 0; _i < _nb; ++_i) "
+                             f"{{ if (ctx.fast_mode) {ds} += {buf}[_i]; else fold_add({ds}, {buf}[_i], {cs}); }} }} }}")
+                else:
+                    L.append(f"{ind}{ds} += block_sum({buf}, _nb);")
             else:
-                L.append(f"{ind}{ds} += block_sum({buf}, _nb);")
+                L.append(f"{ind}for (int _i = 0; _i < _nb; ++_i) {{ {acc_sc(dc, f'{buf}[_i]', True)} }}")
 
         if sub in (0, 1):  # Whole / Assign
             dv, src = op["ins"][0], op["ins"][1]
@@ -624,11 +666,11 @@ class CoreCppPrinter:
                     L.append(f"{ind}}}")
             else:
                 ld, ls = self._size(dv), self._size(src)
-                if ld > 1:
+                if self._is_vec(dv):
                     L.append(f"{ind}STANLI_LANES")
                     L.append(f"{ind}for (int64_t _i = 0; _i < {ld}; ++_i) "
                              f"a{dc}[_i] {'=' if (ow or sub == 1) else '+='} {self._elem(src, '_i')};")
-                elif ls == 1:
+                elif not self._is_vec(src):
                     L.append(f"{ind}{self._as(dc) + ' = ' + self._v(src) + ';' if sub == 1 else acc_sc(dc, self._v(src))}")
                 else:
                     L.append(f"{ind}for (int64_t _i = 0; _i < {ls}; ++_i) {acc_sc(dc, f'{self._v(src)}[_i]', True)}")
@@ -667,7 +709,7 @@ class CoreCppPrinter:
         elif sub == 8:  # SelectRoute
             dv, cond, seed = op["ins"][:3]
             dc, want = self._cell(dv), "true" if aux != 0 else "false"
-            if blk and dc not in bcells:
+            if blk and chunk_reduce and dc not in bcells:
                 L.append(f"{ind}{{ alignas(64) double _d[64]; bool _any = false; "
                          f"for (int _i = 0; _i < _nb; ++_i) {{ const bool _tk = ({val(cond)} != 0.0) == {want}; "
                          f"_any |= _tk; _d[_i] = _tk ? {val(seed)} : 0.0; }} if (_any) {{")
@@ -700,8 +742,8 @@ class CoreCppPrinter:
                          f"{self._v(x)}, {self._v(y)}, {self._v(seed)}, _t); {acc_sc(dc, '_t')} }}")
         elif sub == 10:  # BinaryRule
             dvs, a, b, y, seed = op["ins"][:2], *op["ins"][2:6]
-            dcs = [self._cell(v) for v in dvs]
             bop, acts = aux & 0xFFFF, [bool((aux >> (16 + k)) & 1) for k in range(2)]
+            dcs = [self._cell(v) if act else None for v, act in zip(dvs, acts)]
             if blk:
                 L.append(f"{ind}{{ alignas(64) double _d0[64], _d1[64]; "
                          f"for (int _i = 0; _i < _nb; ++_i) {{ double _ta = -0.0, _tb = -0.0; "
@@ -736,8 +778,8 @@ class CoreCppPrinter:
                 L.append(f"{ind}}}")
         elif sub == 11:  # TernaryRule
             dvs, (a, b, c, y, seed) = op["ins"][:3], op["ins"][3:8]
-            dcs = [self._cell(v) for v in dvs]
             acts = [bool((aux >> (16 + k)) & 1) for k in range(3)]
+            dcs = [self._cell(v) if act else None for v, act in zip(dvs, acts)]
             mix, sp, sc = (aux & 0xFFFF) == 1, ("-" if aux & (1 << 19) else "+"), ("-" if aux & (1 << 20) else "+")
             if blk:
                 L.append(f"{ind}{{ alignas(64) double _d0[64], _d1[64], _d2[64];")
@@ -777,12 +819,25 @@ class CoreCppPrinter:
         site = self.prog["sites"][op["aux"]]
         opc, sub, ow = site["opc"], op["sub"], bool(op["flags"] & 8)
         if sub in (0, 1):
+            o, n = op["outs"][0], self._size(op["outs"][0])
+            if opc == "OP_SPECIAL_ELEMENTWISE":
+                if not site["idata"]:
+                    raise ValueError("OP_SPECIAL_ELEMENTWISE missing idata")
+                sid = site["idata"][0]
+                if self._is_vec(o):
+                    args = [self._elem(op["ins"][k], "_i") if k < len(op["ins"]) else "0.0"
+                            for k in range(3)]
+                    L.append(f"{ind}for (int64_t _i = 0; _i < {n}; ++_i) "
+                             f"v{o}[_i] = ir::special_value({sid}u, {args[0]}, {args[1]}, {args[2]});")
+                else:
+                    args = [self._v(op["ins"][k]) if k < len(op["ins"]) else "0.0"
+                            for k in range(3)]
+                    L.append(f"{ind}v{o} = ir::special_value({sid}u, {args[0]}, {args[1]}, {args[2]});")
+                return
             if opc not in KERNEL_FWD:
                 raise ValueError(f"unsupported CallKernel forward {opc}")
             tmpl, vec_safe = KERNEL_FWD[opc]
-            o, n = op["outs"][0], self._size(op["outs"][0])
             if self._is_vec(o):
-                L.append(f"{ind}{self._decl_vec(f'v{o}', n)}")
                 if vec_safe:
                     L.append(f"{ind}STANLI_LANES")
                 expr = tmpl.format(*(self._elem(x, "_i") for x in op["ins"]))
@@ -798,14 +853,29 @@ class CoreCppPrinter:
         out_c, n, op_s = self._cell(orig_out), self._size(orig_out), ("=" if ow else "+=")
         if ow:
             for k in range(n_in):
-                d = self._cell(orig_in[k])
-                if ((mask >> k) & 1) and d in self.adj_cells and not self._is_vec(orig_in[k]):
-                    L.append(f"{ind}{self._as(d)} = 0.0;")
+                if ((mask >> k) & 1) and orig_in[k] in self.val_to_cell:
+                    d = self._cell(orig_in[k])
+                    if d in self.adj_cells and not self._is_vec(orig_in[k]):
+                        L.append(f"{ind}{self._as(d)} = 0.0;")
         L.append(f"{ind}for (int64_t _i = 0; _i < {n}; ++_i) {{")
         L.append(f"{ind}  const double _s = {f'a{out_c}[_i]' if self._is_vec(orig_out) else self._as(out_c)};")
         a0 = self._elem(val_in[0], "_i")
-        a1 = self._elem(val_in[1], "_i") if n_in > 1 else ""
+        a1 = self._elem(val_in[1], "_i") if n_in > 1 else "0.0"
+        a2 = self._elem(val_in[2], "_i") if n_in > 2 else "0.0"
         yo = self._elem(val_out, "_i")
+        if opc == "OP_SPECIAL_ELEMENTWISE":
+            if not site["idata"]:
+                raise ValueError("OP_SPECIAL_ELEMENTWISE missing idata")
+            sid = site["idata"][0]
+            L.append(f"{ind}  double _adj[3] = {{-0.0, -0.0, -0.0}};")
+            L.append(f"{ind}  ir::special_pullback({sid}u, {a0}, {a1}, {a2}, {yo}, _s, _adj);")
+            for k in range(min(n_in, 3)):
+                if ((mask >> k) & 1) and orig_in[k] in self.val_to_cell:
+                    d = self._cell(orig_in[k])
+                    if d in self.adj_cells:
+                        L.append(f"{ind}  {f'a{d}[_i] {op_s}' if self._is_vec(orig_in[k]) else f'{self._as(d)} +='} _adj[{k}];")
+            L.append(f"{ind}}}")
+            return
         bwd = {
             "OP_ADD": ("_s", "_s"), "OP_SUB": ("_s", "-_s"),
             "OP_MUL": (f"_s * {a1}", f"_s * {a0}"), "OP_NEG": ("-_s",),
@@ -815,13 +885,22 @@ class CoreCppPrinter:
             "OP_LGAMMA": (f"_s * stan::math::digamma({a0})",),
             "OP_LOG1P_EXP": (f"_s * stan::math::inv_logit({a0})",),
             "OP_INV_LOGIT": (f"_s * ir::logistic_slope({a0}, {yo})",),
+            "OP_LBETA": (
+                f"_s * (stan::math::digamma({a0}) - stan::math::digamma({a0} + {a1}))",
+                f"_s * (stan::math::digamma({a1}) - stan::math::digamma({a0} + {a1}))",
+            ),
+            "OP_LCHOOSE": (
+                f"_s * (stan::math::digamma({a0} + 1.0) - stan::math::digamma({a0} - {a1} + 1.0))",
+                f"_s * (stan::math::digamma({a0} - {a1} + 1.0) - stan::math::digamma({a1} + 1.0))",
+            ),
         }
         if opc not in bwd:
             raise ValueError(f"unsupported CallKernel backward {opc}")
         for k, expr in enumerate(bwd[opc]):
-            d = self._cell(orig_in[k])
-            if ((mask >> k) & 1) and d in self.adj_cells:
-                L.append(f"{ind}  {f'a{d}[_i] {op_s}' if self._is_vec(orig_in[k]) else f'{self._as(d)} +='} ({expr});")
+            if ((mask >> k) & 1) and orig_in[k] in self.val_to_cell:
+                d = self._cell(orig_in[k])
+                if d in self.adj_cells:
+                    L.append(f"{ind}  {f'a{d}[_i] {op_s}' if self._is_vec(orig_in[k]) else f'{self._as(d)} +='} ({expr});")
         L.append(f"{ind}}}")
 
 
