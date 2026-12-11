@@ -3468,21 +3468,26 @@ fn for_block_simd_math_and_tail_match_scalar() {
                     unwind: std::ptr::null_mut(),
                     unwind_len: 0,
                 };
-                let mut err = [0i8; 256];
+                let mut err = [0u8; 256];
                 let rc = unsafe {
                     crate::stanli_jit_compile(
                         slr.as_ptr(),
                         slr.len(),
                         &opt,
                         &mut code,
-                        err.as_mut_ptr(),
+                        err.as_mut_ptr() as *mut std::ffi::c_char,
                         err.len(),
                     )
                 };
                 assert_eq!(rc, crate::OK);
                 let mut exec: *mut Exec = std::ptr::null_mut();
                 let rc = unsafe {
-                    crate::stanli_jit_exec_install(&code, &mut exec, err.as_mut_ptr(), err.len())
+                    crate::stanli_jit_exec_install(
+                        &code,
+                        &mut exec,
+                        err.as_mut_ptr() as *mut std::ffi::c_char,
+                        err.len(),
+                    )
                 };
                 assert_eq!(rc, crate::OK);
                 let mut tf = TestFrame::new(&b, 0, data, &table);
