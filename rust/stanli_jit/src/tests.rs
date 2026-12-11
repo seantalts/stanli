@@ -3197,69 +3197,79 @@ fn adj_zero_prefix_and_overwrite_lowering() {
 }
 
 /// Reference implementation of the canonical 64-lane 4x2 interleaved tree
-/// reduction (`chunk_reduce_64` in `runtime/src/stanlir_interp.cpp`).
-/// Reference 64-lane adjacent-pair 4-way tree reduction (uncompensated)
-/// matching `chunk_reduce_64` in `runtime/src/stanlir_interp.cpp` and
-/// `Lower::chunk_reduce_64_src`.
-fn chunk_reduce_64_ref(buf: &[f64]) -> f64 {
-    assert_eq!(buf.len(), 64);
-    let mut a = [-0.0f64; 4];
-    for k in (0..64).step_by(8) {
-        a[0] += buf[k] + buf[k + 1];
-        a[1] += buf[k + 2] + buf[k + 3];
-        a[2] += buf[k + 4] + buf[k + 5];
-        a[3] += buf[k + 6] + buf[k + 7];
-    }
-    (a[0] + a[1]) + (a[2] + a[3])
-}
-
-/// Reference 64-lane adjacent-pair 4-way compensated reduction matching
-/// `chunk_reduce_64_comp` in `runtime/src/stanlir_interp.cpp` and
+/// Reference 64-lane adjacent-pair 4-way compensated tree reduction matching
+/// `chunk_reduce_64_comp_tree` in `runtime/src/stanlir_interp.cpp` and
 /// `Lower::chunk_reduce_64_comp_src`.
-fn chunk_reduce_64_comp_ref(buf: &[f64], dst: &mut f64, dst_comp: &mut f64) {
+fn chunk_reduce_64_comp_tree_ref(buf: &[f64]) -> (f64, f64) {
     assert_eq!(buf.len(), 64);
     let two_sum_err = |a: f64, b: f64, s: f64| -> f64 {
         let bb = s - a;
         (a - (s - bb)) + (b - bb)
     };
-    let step = |s: &mut f64, e: &mut f64, lo: f64, hi: f64| {
-        let ps = lo + hi;
-        let pe = if ps.is_finite() {
-            two_sum_err(lo, hi, ps)
-        } else {
-            0.0
-        };
-        let ns = *s + ps;
-        if ns.is_finite() {
-            *e = (*e + two_sum_err(*s, ps, ns)) + pe;
-        }
-        *s = ns;
-    };
-    let mut s = [-0.0f64; 4];
-    let mut e = [0.0f64; 4];
+    let mut s = [-0.0f64; 8];
+    let mut e = [0.0f64; 8];
     for k in (0..64).step_by(8) {
-        step(&mut s[0], &mut e[0], buf[k], buf[k + 1]);
-        step(&mut s[1], &mut e[1], buf[k + 2], buf[k + 3]);
-        step(&mut s[2], &mut e[2], buf[k + 4], buf[k + 5]);
-        step(&mut s[3], &mut e[3], buf[k + 6], buf[k + 7]);
+        for j in 0..8 {
+            let ns = s[j] + buf[k + j];
+            e[j] += two_sum_err(s[j], buf[k + j], ns);
+            s[j] = ns;
+        }
     }
     let combine = |sa: f64, ea: f64, sb: f64, eb: f64| -> (f64, f64) {
         let sc = sa + sb;
-        let ec = if sc.is_finite() {
-            (ea + eb) + two_sum_err(sa, sb, sc)
-        } else {
-            0.0
-        };
+        let ec = (ea + eb) + two_sum_err(sa, sb, sc);
         (sc, ec)
     };
-    let (s01, e01) = combine(s[0], e[0], s[1], e[1]);
-    let (s23, e23) = combine(s[2], e[2], s[3], e[3]);
-    let (cs, ce) = combine(s01, e01, s23, e23);
+    let (s02, e02) = combine(s[0], e[0], s[2], e[2]);
+    let (s13, e13) = combine(s[1], e[1], s[3], e[3]);
+    let (s46, e46) = combine(s[4], e[4], s[6], e[6]);
+    let (s57, e57) = combine(s[5], e[5], s[7], e[7]);
+    let (sl0, el0) = combine(s02, e02, s46, e46);
+    let (sl1, el1) = combine(s13, e13, s57, e57);
+    combine(sl0, el0, sl1, el1)
+}
+
+/// Reference uncompensated chunk combine matching `try_combine_chunk_plain` /
+/// `Lower::fold_plain_pair`, with scalar fallback on non-finite results.
+fn chunk_reduce_64_plain_into_ref(buf: &[f64], dst: &mut f64) {
+    let (cs, ce) = chunk_reduce_64_comp_tree_ref(buf);
     let ns = *dst + cs;
     if ns.is_finite() {
-        *dst_comp = (*dst_comp + two_sum_err(*dst, cs, ns)) + ce;
+        let bb = ns - *dst;
+        let err = (*dst - (ns - bb)) + (cs - bb);
+        let res = ns + (err + ce);
+        if res.is_finite() {
+            *dst = res;
+            return;
+        }
     }
-    *dst = ns;
+    for &x in buf {
+        *dst += x;
+    }
+}
+
+/// Reference uncompensated 64-lane reduction from 0.0.
+fn chunk_reduce_64_ref(buf: &[f64]) -> f64 {
+    let mut dst = 0.0f64;
+    chunk_reduce_64_plain_into_ref(buf, &mut dst);
+    dst
+}
+
+/// Reference compensated chunk combine matching `try_combine_chunk_comp` /
+/// `Lower::fold_comp_pair`, with scalar fallback on non-finite results.
+fn chunk_reduce_64_comp_ref(buf: &[f64], dst: &mut f64, dst_comp: &mut f64) {
+    let (cs, ce) = chunk_reduce_64_comp_tree_ref(buf);
+    let ns = *dst + cs;
+    if ns.is_finite() {
+        let bb = ns - *dst;
+        let err = (*dst - (ns - bb)) + (cs - bb);
+        *dst_comp = (*dst_comp + err) + ce;
+        *dst = ns;
+    } else {
+        for &x in buf {
+            fold_add_ref(dst, x, dst_comp);
+        }
+    }
 }
 
 /// Reference Knuth two-sum fold matching `fold_add` / `Lower::two_sum`.
@@ -3282,7 +3292,7 @@ fn reduce_chunks_ref(terms: &[f64], compensated: bool) -> (f64, f64) {
         if compensated {
             chunk_reduce_64_comp_ref(&terms[i..i + 64], &mut s, &mut e);
         } else {
-            s += chunk_reduce_64_ref(&terms[i..i + 64]);
+            chunk_reduce_64_plain_into_ref(&terms[i..i + 64], &mut s);
         }
         i += 64;
     }
@@ -3518,8 +3528,8 @@ fn for_block_simd_mid_block_reject() {
             let base = c * 64;
             let pre: Vec<f64> = (base..base + 64).map(|k| 10.0 + data[k]).collect();
             let post: Vec<f64> = (base..base + 64).map(|k| 100.0 + data[k]).collect();
-            want_lp += chunk_reduce_64_ref(&pre);
-            want_lp += chunk_reduce_64_ref(&post);
+            chunk_reduce_64_plain_into_ref(&pre, &mut want_lp);
+            chunk_reduce_64_plain_into_ref(&post, &mut want_lp);
         }
         for &v in &data[(full_chunks * 64)..fail_lane] {
             want_lp += 10.0 + v;
@@ -4834,5 +4844,251 @@ fn for_block_simd_overlapping_index_dsts() {
                 t2.adj[k]
             );
         }
+    }
+}
+
+/// Codex R2 Must-Fix #1: split-accumulator overflow `[DBL_MAX, -DBL_MAX,
+/// DBL_MAX, -DBL_MAX]` at lanes `(0, 2, 8, 10)` and split-pair cancellation
+/// `[1e16, -1e16, 1]` at lanes `(1, 2, 8)` in both reg-fused and SoA paths
+/// (with `AdjAccum::Index` to verify overflow replay does not double-write).
+#[test]
+fn for_block_simd_chunk_overflow_and_split_cancel() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
+    for &force_soa in &[false, true] {
+        for &n in &[64usize, 256] {
+            for &comp in &[false, true] {
+                for &pattern in &[0usize, 1] {
+                    let mut b = Builder::default();
+                    let fwd = b.begin_function();
+                    let x = b.arg(n as i32, 0);
+                    let g = b.arg(n as i32, n as u32);
+                    let one = b.konst(1.0);
+                    let lo = b.konst(0.0);
+                    let hi = b.konst((n - 1) as f64);
+                    let from = b.ops.len();
+                    b.for_loop(lo, hi, &[], |b, iv, _| {
+                        if force_soa {
+                            let _l = b.unary(un::LOG, one);
+                        }
+                        let xi = b.extract(x, iv);
+                        let oi = b.ops.len();
+                        b.target_add(xi);
+                        if comp {
+                            b.ops[oi].flags |= K_COMPENSATED;
+                        }
+                        b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[g, one, iv], &[], 0, 0, 0);
+                        vec![]
+                    });
+                    b.cells(fwd, &[g]);
+                    mark_for_block(&mut b, from);
+                    for oi in from..b.ops.len() {
+                        if b.ops[oi].kind == op::FOR {
+                            b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                        }
+                    }
+                    b.entries[0] = fwd;
+                    let mut data = vec![0.0; 2 * n];
+                    if pattern == 0 {
+                        data[0] = f64::MAX;
+                        data[2] = -f64::MAX;
+                        data[8] = f64::MAX;
+                        data[10] = -f64::MAX;
+                    } else {
+                        data[1] = 1e16;
+                        data[2] = -1e16;
+                        data[8] = 1.0;
+                    }
+                    let want = if pattern == 0 { 0.0 } else { 1.0 };
+                    let slr = b.serialize(&offsets());
+                    let table = callouts();
+                    let j2 = jit(&slr, 2);
+                    let n_adj = b.functions[fwd as usize].n_adj;
+                    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+                    assert_eq!(t2.run(&j2, 0), 0);
+                    let got = t2.f.lp + if comp { t2.f.lp_comp } else { 0.0 };
+                    assert_eq!(
+                        got, want,
+                        "soa={force_soa} n={n} comp={comp} pat={pattern}: got={got} want={want}"
+                    );
+                    // Verify AdjAccum::Index was written exactly once per lane (not double-applied).
+                    for (k, &v) in t2.adj.iter().enumerate().take(n) {
+                        assert_eq!(
+                            v.to_bits(),
+                            1.0f64.to_bits(),
+                            "soa={force_soa} n={n} comp={comp} pat={pattern}: adj[{k}]={v}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Codex R2 Should-Fix: non-chunk SoA `SelectRoute` shadow flush must use
+/// per-lane masks so untaken lanes do not run `two_sum` with `-0.0` (which
+/// would flip initial `comp = -0.0` to `+0.0` before a later taken `+Inf`).
+#[test]
+fn for_block_simd_select_route_per_lane_mask_non_chunk() {
+    use crate::slr1_gen::{adj, K_COMPENSATED};
+    let n = 64usize;
+    let mut b = Builder::default();
+    let fwd = b.begin_function();
+    let cond = b.arg(n as i32, 0);
+    let seed = b.arg(n as i32, n as u32);
+    let dst = b.arg(1, (2 * n) as u32);
+    let one = b.konst(1.0);
+    let lo = b.konst(0.0);
+    let hi = b.konst((n - 1) as f64);
+    let from = b.ops.len();
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        // Force SoA path without FOR_CHUNK_REDUCE.
+        let _l = b.unary(un::LOG, one);
+        let ci = b.extract(cond, iv);
+        let si = b.extract(seed, iv);
+        let oi = b.ops.len();
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::SELECT_ROUTE,
+            0,
+            &[dst, ci, si],
+            &[],
+            0,
+            0,
+            1,
+        );
+        b.ops[oi].flags |= K_COMPENSATED;
+        vec![]
+    });
+    // Set up adjoint cell + compensation cell for dst.
+    b.cells(fwd, &[dst]);
+    {
+        let f = &mut b.functions[fwd as usize];
+        let comp_cell = f.cells.len() as u32;
+        f.cells.push(f.n_adj);
+        f.n_adj += 1;
+        f.comp = vec![u32::MAX; f.cells.len()];
+        f.comp[0] = comp_cell;
+    }
+    mark_for_block(&mut b, from);
+    b.entries[0] = fwd;
+    let mut data = vec![0.0; 2 * n + 1];
+    // Lane 0: untaken (cond=0). Lane 1: taken (cond=1), seed=+Inf.
+    data[1] = 1.0;
+    data[n + 1] = f64::INFINITY;
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let n_adj = b.functions[fwd as usize].n_adj;
+    let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+    t0.adj[0] = 1.0;
+    t0.adj[1] = -0.0;
+    t2.adj[0] = 1.0;
+    t2.adj[1] = -0.0;
+    assert_eq!(t0.run(&j0, 0), 0);
+    assert_eq!(t2.run(&j2, 0), 0);
+    assert_eq!(t0.adj[0].to_bits(), f64::INFINITY.to_bits());
+    assert_eq!(t0.adj[1].to_bits(), (-0.0f64).to_bits());
+    assert_eq!(t2.adj[0].to_bits(), t0.adj[0].to_bits());
+    assert_eq!(t2.adj[1].to_bits(), t0.adj[1].to_bits());
+}
+
+/// Codex R2 Must-Fix #3: indexed-error replay must flush promoted scalar
+/// shadow prefixes (value and compensation) before jumping to `fail`.
+#[test]
+fn for_block_simd_deferred_index_oob_preserves_scalar_shadow() {
+    use crate::slr1_gen::{adj, FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
+    for &force_soa in &[false, true] {
+        let n = 128usize;
+        let la = 128usize;
+        let lb = 100usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let a_vec = b.arg(la as i32, n as u32);
+        let b_vec = b.arg(lb as i32, (n + la) as u32);
+        let s_dst = b.arg(1, (n + la + lb) as u32);
+        let c20 = b.konst(20.0);
+        let one = b.konst(1.0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let oi = b.ops.len();
+            b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[s_dst, xi], &[], 0, 0, 0);
+            b.ops[oi].flags |= K_COMPENSATED;
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[a_vec, xi, iv], &[], 0, 0, 0);
+            let iv20 = b.binary(B_IADD, iv, c20);
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[b_vec, xi, iv20], &[], 0, 0, 0);
+            vec![]
+        });
+        b.cells(fwd, &[a_vec, b_vec, s_dst]);
+        {
+            let f = &mut b.functions[fwd as usize];
+            let s_cell = f.val_to_cell[s_dst as usize];
+            let comp_cell = f.cells.len() as u32;
+            f.cells.push(f.n_adj);
+            f.n_adj += 1;
+            f.comp = vec![u32::MAX; f.cells.len()];
+            f.comp[s_cell as usize] = comp_cell;
+        }
+        mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+            }
+        }
+        b.entries[0] = fwd;
+        let mut data = vec![0.0; n + la + lb + 1];
+        for (k, d) in data[..n].iter_mut().enumerate() {
+            *d = 1.1 + 0.07 * (k as f64);
+        }
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t0.run(&j0, 0), 1);
+        assert_eq!(t2.run(&j2, 0), 1);
+        let s_off = la + lb;
+        let s_comp_off = la + lb + 1;
+        // Scalar shadow + its compensation must match O0 (with chunk 0 reduced
+        // and chunk 1 replayed up through failing lane 80).
+        let mut want_s = 0.0f64;
+        let mut want_e = 0.0f64;
+        let chunk0: Vec<f64> = (0..64).map(|k| 1.1 + 0.07 * (k as f64)).collect();
+        chunk_reduce_64_comp_ref(&chunk0, &mut want_s, &mut want_e);
+        for k in 64..=80 {
+            fold_add_ref(&mut want_s, 1.1 + 0.07 * (k as f64), &mut want_e);
+        }
+        assert_eq!(
+            t2.adj[s_off].to_bits(),
+            want_s.to_bits(),
+            "soa={force_soa}: scalar shadow {} vs {}",
+            t2.adj[s_off],
+            want_s
+        );
+        assert_eq!(
+            t2.adj[s_comp_off].to_bits(),
+            want_e.to_bits(),
+            "soa={force_soa}: scalar shadow comp {} vs {}",
+            t2.adj[s_comp_off],
+            want_e
+        );
+        // Also verify O0 flushed its promoted scalar shadow on OOB fail.
+        let mut o0_s = 0.0f64;
+        let mut o0_e = 0.0f64;
+        for k in 0..=80 {
+            fold_add_ref(&mut o0_s, 1.1 + 0.07 * (k as f64), &mut o0_e);
+        }
+        assert_eq!(t0.adj[s_off].to_bits(), o0_s.to_bits());
+        assert_eq!(t0.adj[s_comp_off].to_bits(), o0_e.to_bits());
     }
 }

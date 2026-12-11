@@ -602,6 +602,13 @@ struct BlockRun {
   size_t op_held = 0;     // held entries of the op running on a lane
   bool op_folds = false;  // that op is kCompensated
   bool op_ow = false;     // that op is kAdjOverwrite
+  struct TentCell {
+    double* cell;
+    double* comp;
+    double s;
+    double e;
+  };
+  std::vector<TentCell> tent_cells;
   std::vector<Rec> recs;
   std::vector<double> rec_vals;
   std::vector<uint8_t> rec_masks;
@@ -669,65 +676,78 @@ inline void fold_add(double& c, double x, double& e) {
   c = s;
 }
 
-// Canonical 64-lane adjacent-pair 4-way tree reduction (uncompensated),
-// matching the Cranelift JIT's `chunk_reduce_64` in
-// rust/stanli_jit/src/lower.rs bit-for-bit. Summing adjacent pairs (2k, 2k+1)
-// first avoids spurious ±Inf overflow on cancelling adjacent pairs like
-// [DBL_MAX, -DBL_MAX] and preserves adjacent cancellation.
+// Canonical 64-lane adjacent-pair 4-way compensated (Knuth two_sum) tree
+// reduction, matching `chunk_reduce_64_comp_src` in
+// rust/stanli_jit/src/lower.rs bit-for-bit. Used for ALL kForChunkReduce
+// reductions (both kCompensated and uncompensated) so split-pair cancellation
+// like [1e16, -1e16, 1] at arbitrary lanes is preserved even at N=64.
 // Explicitly non-reassociated scalar ops (no FMA contraction / reassociation).
-inline double chunk_reduce_64(const double* buf) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  double a0 = -0.0, a1 = -0.0, a2 = -0.0, a3 = -0.0;
-  for (int k = 0; k < 64; k += 8) {
-    a0 += (buf[k + 0] + buf[k + 1]);
-    a1 += (buf[k + 2] + buf[k + 3]);
-    a2 += (buf[k + 4] + buf[k + 5]);
-    a3 += (buf[k + 6] + buf[k + 7]);
-  }
-  return (a0 + a1) + (a2 + a3);
-}
+struct ChunkCompSum {
+  double s;
+  double e;
+};
 
-// Canonical 64-lane adjacent-pair 4-way compensated (Knuth two_sum) reduction
-// for kCompensated ops, matching `chunk_reduce_64_comp` in
-// rust/stanli_jit/src/lower.rs bit-for-bit. Preserves full two_sum accuracy
-// across all 64 lanes (e.g. [1e16, -1e16, 1] -> 1.0 in any lane positions)
-// while keeping non-finite sums free of inf-inf NaN.
-inline void chunk_reduce_64_comp(const double* buf, double& dst,
-                                 double& dst_comp) {
+inline ChunkCompSum chunk_reduce_64_comp_tree(const double* buf) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
-  double s0 = -0.0, s1 = -0.0, s2 = -0.0, s3 = -0.0;
-  double e0 = 0.0, e1 = 0.0, e2 = 0.0, e3 = 0.0;
-  auto step = [](double& s, double& e, double lo, double hi) {
-    const double ps = lo + hi;
-    const double pe = std::isfinite(ps) ? two_sum_error(lo, hi, ps) : 0.0;
-    const double ns = s + ps;
-    if (std::isfinite(ns)) e = (e + two_sum_error(s, ps, ns)) + pe;
-    s = ns;
+  double s[8] = {-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0};
+  double e[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  auto step = [](double& sv, double& ev, double x) {
+    const double ns = sv + x;
+    ev += two_sum_error(sv, x, ns);
+    sv = ns;
   };
   for (int k = 0; k < 64; k += 8) {
-    step(s0, e0, buf[k + 0], buf[k + 1]);
-    step(s1, e1, buf[k + 2], buf[k + 3]);
-    step(s2, e2, buf[k + 4], buf[k + 5]);
-    step(s3, e3, buf[k + 6], buf[k + 7]);
+    for (int j = 0; j < 8; ++j) step(s[j], e[j], buf[k + j]);
   }
   auto combine = [](double sa, double ea, double sb, double eb, double& so,
                     double& eo) {
-    const double s = sa + sb;
-    eo = std::isfinite(s) ? ((ea + eb) + two_sum_error(sa, sb, s)) : 0.0;
-    so = s;
+    const double sc = sa + sb;
+    eo = (ea + eb) + two_sum_error(sa, sb, sc);
+    so = sc;
   };
-  double s01, e01, s23, e23, cs, ce;
-  combine(s0, e0, s1, e1, s01, e01);
-  combine(s2, e2, s3, e3, s23, e23);
-  combine(s01, e01, s23, e23, cs, ce);
-  const double ns = dst + cs;
-  if (std::isfinite(ns))
-    dst_comp = (dst_comp + two_sum_error(dst, cs, ns)) + ce;
-  dst = ns;
+  double s02, e02, s13, e13, s46, e46, s57, e57;
+  combine(s[0], e[0], s[2], e[2], s02, e02);
+  combine(s[1], e[1], s[3], e[3], s13, e13);
+  combine(s[4], e[4], s[6], e[6], s46, e46);
+  combine(s[5], e[5], s[7], e[7], s57, e57);
+  double sl0, el0, sl1, el1, cs, ce;
+  combine(s02, e02, s46, e46, sl0, el0);
+  combine(s13, e13, s57, e57, sl1, el1);
+  combine(sl0, el0, sl1, el1, cs, ce);
+  return {cs, ce};
+}
+
+// Combine a 64-lane chunk sum into a compensated (dst, dst_comp) pair.
+// Returns false if the combined sum is non-finite (overflow / Inf / NaN),
+// signaling the caller to fall back to exact 64-lane scalar order.
+inline bool try_combine_chunk_comp(double dst, double dst_comp, ChunkCompSum c,
+                                   double& out_dst, double& out_comp) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double ns = dst + c.s;
+  if (!std::isfinite(ns)) return false;
+  out_dst = ns;
+  out_comp = (dst_comp + two_sum_error(dst, c.s, ns)) + c.e;
+  return true;
+}
+
+// Combine a 64-lane chunk sum into an uncompensated scalar destination,
+// preserving two_sum cancellation via `two_sum(dst, c.s) + c.e`.
+// Returns false if either intermediate or final sum is non-finite.
+inline bool try_combine_chunk_plain(double dst, ChunkCompSum c,
+                                    double& out_dst) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double ns = dst + c.s;
+  if (!std::isfinite(ns)) return false;
+  const double res = ns + (two_sum_error(dst, c.s, ns) + c.e);
+  if (!std::isfinite(res)) return false;
+  out_dst = res;
+  return true;
 }
 
 inline bool index_in_bounds(double raw, int64_t size) {
@@ -933,7 +953,9 @@ class ExecT {
   bool block_extract(const Op& op, const uint8_t* mask);
   void block_masked_cells(OpId oi, const Op& op, const uint8_t* mask);
   bool block_later(const Op& op) const;
-  void flush_block(ExecT<true, kProf>& lanes, int64_t stop_i);
+  void flush_block(ExecT<true, kProf>& lanes, int64_t stop_i,
+                   bool later_only = false);
+  bool try_chunk_reduce_block(ExecT<true, kProf>& lanes);
   void record_shadows(OpId oi, const Op& op, const uint8_t* mask);
   bool block_local(ValueId v) const { return blk_->voff[v.v] >= 0; }
   bool block_cell(ValueId v) const { return blk_->coff[v.v] >= 0; }
@@ -952,14 +974,10 @@ class ExecT {
       Block& b = *blk_;
       if (b.flushing || b.lane < 0 || (block_cell(v) && !b.is_shadow[v.v]))
         return C(v);
-      // One held copy per cell for the op on this lane, so that its
-      // contribution to the cell is one term (fold_op). Under kForChunkReduce,
-      // keep per-occurrence entries separate so repeated destinations reduce
-      // per operand occurrence, matching the JIT's shadow_writes bit-for-bit.
+      // Keep per-occurrence entries separate so repeated destinations (e.g.
+      // fma(theta, z[i], theta)) accumulate per operand occurrence in both
+      // chunk-reduced and non-chunk block bodies, matching the JIT bit-for-bit.
       double* const cell = real_cell(v);
-      if (b.op_folds && !b.chunk_reduce)
-        for (size_t h = b.op_held; h < b.held.size(); ++h)
-          if (b.held[h].cell == cell) return b.held[h].vals;
       const int64_t len = m_.types[v.v].size();
       double* t = b.hold(len);
       std::fill_n(t, len, -0.0);
@@ -2589,8 +2607,146 @@ OpId ExecT<kBlk, kProf>::run_block(const Region& r, const uint8_t* mask) {
 // lane in trip order (exec_block_for). The ops that run now (kLater) see
 // the shadows' own cells.
 template <bool kBlk, bool kProf>
-void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes,
-                                     int64_t stop_i) {
+bool ExecT<kBlk, kProf>::try_chunk_reduce_block(ExecT<true, kProf>& lanes) {
+  Block& b = *lanes.blk_;
+  double tent_lp = f_.lp;
+  double tent_lp_comp = f_.lp_comp;
+  for (const auto& t : b.targets) {
+    double buf[kBlockLanes];
+    bool any_taken = false;
+    const uint8_t* m = b.target_masks.data() + t.mask;
+    if (t.len == 0) {
+      for (int64_t l = 0; l < kBlockLanes; ++l) {
+        if (m[l]) {
+          buf[l] = t.value[l];
+          any_taken = true;
+        } else {
+          buf[l] = -0.0;
+        }
+      }
+    } else {
+      const double v = t.value[0];
+      for (int64_t l = 0; l < kBlockLanes; ++l) {
+        if (m[l]) {
+          buf[l] = v;
+          any_taken = true;
+        } else {
+          buf[l] = -0.0;
+        }
+      }
+    }
+    if (any_taken) {
+      const ChunkCompSum cs = chunk_reduce_64_comp_tree(buf);
+      if (t.fold) {
+        if (!try_combine_chunk_comp(tent_lp, tent_lp_comp, cs, tent_lp,
+                                    tent_lp_comp))
+          return false;
+      } else {
+        if (!try_combine_chunk_plain(tent_lp, cs, tent_lp)) return false;
+      }
+    }
+  }
+
+  b.tent_cells.clear();
+  auto get_cell = [&](double* cell, double* comp) -> Block::TentCell& {
+    for (auto& tc : b.tent_cells) {
+      if (tc.cell == cell) {
+        if (comp && !tc.comp) {
+          tc.comp = comp;
+          tc.e = *comp;
+        }
+        return tc;
+      }
+    }
+    b.tent_cells.push_back({cell, comp, *cell, comp ? *comp : 0.0});
+    return b.tent_cells.back();
+  };
+
+  for (const Block::Rec& r : b.recs) {
+    switch (r.kind) {
+      case Block::kLanes: {
+        double buf[kBlockLanes];
+        bool any_taken = false;
+        const double* rv = b.rec_vals.data() + r.vals;
+        const uint8_t* rm = b.rec_masks.data() + r.mask;
+        for (int64_t l = 0; l < kBlockLanes; ++l) {
+          if (rm[l]) {
+            buf[l] = rv[l];
+            any_taken = true;
+          } else {
+            buf[l] = -0.0;
+          }
+        }
+        if (any_taken) {
+          Block::TentCell& tc = get_cell(r.cell, r.comp);
+          const ChunkCompSum cs = chunk_reduce_64_comp_tree(buf);
+          if (r.comp) {
+            if (!try_combine_chunk_comp(tc.s, tc.e, cs, tc.s, tc.e))
+              return false;
+          } else {
+            if (!try_combine_chunk_plain(tc.s, cs, tc.s)) return false;
+          }
+        }
+        break;
+      }
+      case Block::kHeld: {
+        size_t max_occ = 0;
+        for (int64_t l = 0; l < kBlockLanes; ++l) {
+          const size_t h = b.ranges[r.at + 2 * (size_t)l];
+          const size_t e = b.ranges[r.at + 2 * (size_t)l + 1];
+          if (e - h > max_occ) max_occ = e - h;
+        }
+        for (size_t occ = 0; occ < max_occ; ++occ) {
+          double buf[kBlockLanes];
+          bool any_taken = false;
+          double* cell = nullptr;
+          double* comp = nullptr;
+          for (int64_t l = 0; l < kBlockLanes; ++l) {
+            const size_t h = b.ranges[r.at + 2 * (size_t)l];
+            const size_t e = b.ranges[r.at + 2 * (size_t)l + 1];
+            if (h + occ < e) {
+              const Block::Held& a = b.held[h + occ];
+              buf[l] = a.vals[0];
+              cell = a.cell;
+              comp = a.comp;
+              any_taken = true;
+            } else {
+              buf[l] = -0.0;
+            }
+          }
+          if (any_taken) {
+            Block::TentCell& tc = get_cell(cell, comp);
+            const ChunkCompSum cs = chunk_reduce_64_comp_tree(buf);
+            if (comp) {
+              if (!try_combine_chunk_comp(tc.s, tc.e, cs, tc.s, tc.e))
+                return false;
+            } else {
+              if (!try_combine_chunk_plain(tc.s, cs, tc.s)) return false;
+            }
+          }
+        }
+        break;
+      }
+      case Block::kLater:
+        break;
+    }
+  }
+
+  // All combined reductions are finite: commit atomically.
+  if (!b.targets.empty()) {
+    f_.lp = tent_lp;
+    f_.lp_comp = tent_lp_comp;
+  }
+  for (const auto& tc : b.tent_cells) {
+    *tc.cell = tc.s;
+    if (tc.comp) *tc.comp = tc.e;
+  }
+  return true;
+}
+
+template <bool kBlk, bool kProf>
+void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes, int64_t stop_i,
+                                     bool later_only) {
   Block& b = *lanes.blk_;
   for (const auto& sh : b.shadows) b.coff[sh.v.v] = -1;
   b.flushing = true;
@@ -2602,77 +2758,14 @@ void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes,
     }
   } restore{b};
   const int64_t limit = stop_i < b.n ? stop_i + 1 : b.n;
-  if (b.chunk_reduce && stop_i == b.n && b.n == kBlockLanes) {
+  if (later_only) {
     for (const Block::Rec& r : b.recs) {
-      switch (r.kind) {
-        case Block::kLanes: {
-          double buf[kBlockLanes];
-          bool any_taken = false;
-          const double* rv = b.rec_vals.data() + r.vals;
-          const uint8_t* rm = b.rec_masks.data() + r.mask;
-          for (int64_t l = 0; l < kBlockLanes; ++l) {
-            if (rm[l]) {
-              buf[l] = rv[l];
-              any_taken = true;
-            } else {
-              buf[l] = -0.0;
-            }
-          }
-          if (any_taken) {
-            if (r.comp)
-              chunk_reduce_64_comp(buf, *r.cell, *r.comp);
-            else
-              *r.cell += chunk_reduce_64(buf);
-          }
-          break;
-        }
-        case Block::kHeld: {
-          // Each taken lane of an AdjAccum op in a kForChunkReduce loop pushes
-          // one Held entry per active shadow destination occurrence in operand
-          // order (SelectRoute pushes 0 on untaken lanes and 1 on taken lanes).
-          // Reduce each operand occurrence across all 64 lanes via the same
-          // chunk tree as JIT's plan.shadow_writes.
-          size_t max_occ = 0;
-          for (int64_t l = 0; l < kBlockLanes; ++l) {
-            const size_t h = b.ranges[r.at + 2 * (size_t)l];
-            const size_t e = b.ranges[r.at + 2 * (size_t)l + 1];
-            if (e - h > max_occ) max_occ = e - h;
-          }
-          for (size_t occ = 0; occ < max_occ; ++occ) {
-            double buf[kBlockLanes];
-            bool any_taken = false;
-            double* cell = nullptr;
-            double* comp = nullptr;
-            for (int64_t l = 0; l < kBlockLanes; ++l) {
-              const size_t h = b.ranges[r.at + 2 * (size_t)l];
-              const size_t e = b.ranges[r.at + 2 * (size_t)l + 1];
-              if (h + occ < e) {
-                const Block::Held& a = b.held[h + occ];
-                buf[l] = a.vals[0];
-                cell = a.cell;
-                comp = a.comp;
-                any_taken = true;
-              } else {
-                buf[l] = -0.0;
-              }
-            }
-            if (any_taken) {
-              if (comp)
-                chunk_reduce_64_comp(buf, *cell, *comp);
-              else
-                *cell += chunk_reduce_64(buf);
-            }
-          }
-          break;
-        }
-        case Block::kLater:
-          for (int64_t l = 0; l < kBlockLanes; ++l) {
-            if (!b.rec_masks[r.mask + (size_t)l]) continue;
-            b.lane = l;
-            lanes.exec_out_of_line(r.op, m_.op(r.op));
-            b.lane = -1;
-          }
-          break;
+      if (r.kind != Block::kLater) continue;
+      for (int64_t l = 0; l < kBlockLanes; ++l) {
+        if (!b.rec_masks[r.mask + (size_t)l]) continue;
+        b.lane = l;
+        lanes.exec_out_of_line(r.op, m_.op(r.op));
+        b.lane = -1;
       }
     }
   } else {
@@ -3546,43 +3639,18 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
       std::fill_n(b.err.begin(), b.n, nullptr);
       continue;
     }
-    // The target terms and the additions to cells from outside the loop,
-    // trip by trip and within a trip in the ops' order: the scalar loop's
-    // order of every addition, stopping at the first failing trip (which
-    // keeps only the ops recorded before it failed).
+    // Flush target terms and additions to cells from outside the loop.
+    // Full non-failing blocks of kForChunkReduce loops use canonical 64-lane
+    // compensated chunk reduction (falling back to exact scalar order if any
+    // combined reduction is non-finite). Non-chunk loops, partial tails, and
+    // failing blocks flush trip by trip in exact scalar order, stopping at
+    // the first failing trip (keeping only ops recorded before it failed).
     const int64_t limit = stop_i < b.n ? stop_i + 1 : b.n;
-    if (b.chunk_reduce && stop_i == b.n && b.n == kBlockLanes) {
-      for (const auto& t : b.targets) {
-        double buf[kBlockLanes];
-        bool any_taken = false;
-        const uint8_t* m = b.target_masks.data() + t.mask;
-        if (t.len == 0) {
-          for (int64_t l = 0; l < kBlockLanes; ++l) {
-            if (m[l]) {
-              buf[l] = t.value[l];
-              any_taken = true;
-            } else {
-              buf[l] = -0.0;
-            }
-          }
-        } else {
-          const double v = t.value[0];
-          for (int64_t l = 0; l < kBlockLanes; ++l) {
-            if (m[l]) {
-              buf[l] = v;
-              any_taken = true;
-            } else {
-              buf[l] = -0.0;
-            }
-          }
-        }
-        if (any_taken) {
-          if (t.fold)
-            chunk_reduce_64_comp(buf, f_.lp, f_.lp_comp);
-          else
-            f_.lp += chunk_reduce_64(buf);
-        }
-      }
+    const bool chunk_committed = b.chunk_reduce && stop_i == b.n &&
+                                 b.n == kBlockLanes &&
+                                 try_chunk_reduce_block(lanes);
+    if (chunk_committed) {
+      if (!b.recs.empty()) flush_block(lanes, stop_i, /*later_only=*/true);
     } else {
       for (int64_t i = 0; i < limit; ++i) {
         const int64_t l = b.reverse ? b.n - 1 - i : i;
@@ -3597,8 +3665,8 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
             }
           }
       }
+      if (!b.recs.empty()) flush_block(lanes, stop_i, /*later_only=*/false);
     }
-    if (!b.recs.empty()) flush_block(lanes, stop_i);
     if (stop_i < b.n) {
       const int64_t l = b.reverse ? b.n - 1 - stop_i : stop_i;
       f_.exception = b.err[(size_t)l];
