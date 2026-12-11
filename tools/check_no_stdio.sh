@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Builds stanli_runtime_objects with STANLI_NO_STDIO defined and fails if any
-# of its object files (other than the ones stanr's tools/upgrade_stanli.sh
-# deletes before packaging) reference an entry point R CMD check forbids in
-# compiled code: the standard streams, abort/exit, or the assert failure path.
+# Builds stanli_ir_objects and stanli_runtime_objects with STANLI_NO_STDIO
+# defined and fails if any of their object files (other than the ones stanr's
+# tools/upgrade_stanli.sh deletes before packaging) reference an entry point
+# R CMD check forbids in compiled code: the standard streams, abort/exit, or
+# the assert failure path.
 #
 #   tools/check_no_stdio.sh [build-dir]     (default build-dir: build-no-stdio)
 set -euo pipefail
@@ -41,7 +42,7 @@ fi
 cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS="-DSTANLI_NO_STDIO -DNDEBUG" \
   "${EXTRA_FLAGS[@]}"
-cmake --build "$BUILD_DIR" --target stanli_runtime_objects \
+cmake --build "$BUILD_DIR" --target stanli_ir_objects stanli_runtime_objects \
   --parallel "$(tools/build_jobs.sh)"
 
 is_exempt() {
@@ -88,10 +89,12 @@ while IFS= read -r -d '' obj; do
     fi
   done < <(paste "$raw_file" "$demangled_file")
   rm -f "$raw_file" "$demangled_file"
-done < <(find "$BUILD_DIR/CMakeFiles/stanli_runtime_objects.dir" -name '*.o' -print0)
+done < <(find "$BUILD_DIR/CMakeFiles/stanli_ir_objects.dir" \
+              "$BUILD_DIR/CMakeFiles/stanli_runtime_objects.dir" \
+              -name '*.o' -print0)
 
 if [ "$found" -ne 0 ]; then
   echo "check_no_stdio: forbidden symbols found under STANLI_NO_STDIO" >&2
   exit 1
 fi
-echo "check_no_stdio: stanli_runtime_objects has no forbidden symbols"
+echo "check_no_stdio: stanli_ir_objects and stanli_runtime_objects have no forbidden symbols"

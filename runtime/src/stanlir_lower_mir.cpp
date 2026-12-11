@@ -8654,6 +8654,12 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   // A forward-only program runs once per draw, which does not repay the
   // preparation time and code size of copying loops.
   opt.unswitch = !forward_only;
+  // Defer FMA fusion until after collapse, rerolling and GLM fusion (line
+  // below runs pass_fuse_fma in fast mode): fusing a * b - c into Fma early
+  // hides the Sub that pass_fuse_categorical_glm matches on width-2 items.
+  // opt.fuse_fma also stays false during pass_inline_stdlib_densities; the
+  // final contract_fma stage still contracts newly introduced arithmetic.
+  if (!forward_only) opt.fuse_fma = false;
   // An unrolled loop of scalar density calls becomes one vector call
   // before the other passes merge or hoist parts of its trips. Fast mode
   // keeps the scalar calls for pass_collapse, which evaluates each distinct
@@ -8680,10 +8686,18 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   }
   // Collapse goes first: it evaluates a density once per distinct row and
   // only takes a term when that pays, and it does not read the fused GLM
-  // kernel. The GLM fusion then takes the terms that collapse left.
+  // kernel. Whatever scalar density runs collapse leaves behind are then
+  // rerolled into vector calls (and summed) so downstream GLM fusion and
+  // the JIT see the same compact form as default mode instead of thousands
+  // of straight-line scalar calls.
   if (passes.fast_math) {
     pass_collapse(m, fn);
     stage("collapse");
+    if (pass_reroll_densities(m, fn) > 0) {
+      stage("reroll_densities");
+    }
+    pass_sum_density_runs(m, fn);
+    stage("sum_density_runs");
   }
   // Before the GLM fusion, which then sees the whole-container ops of a
   // vectorized loop (mu[n] += r[J[n]] * Z[n]) as it sees those that the
