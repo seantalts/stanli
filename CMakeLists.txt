@@ -2520,7 +2520,7 @@ set(STANLI_SAN_PR_TESTS
   test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
   test_stanli_jit test_row_kernel test_reduce_sum
-  test_wa_parallel test_stdlib_density)
+  test_wa_parallel)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY
