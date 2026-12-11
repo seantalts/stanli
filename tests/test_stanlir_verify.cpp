@@ -1466,6 +1466,32 @@ void test_ad_many_settles_inside_if_and_while() {
 // the outer-loop op and not clobbered before the inner loop.
 void test_comp_cell_multi_dest_outer_and_inner_loop() {
   using namespace stanli::ir;
+  auto ref_eval = [](double a, double bp, double& da, double& dbp) -> double {
+    double lp = 0.0;
+    da = 0.0;
+    dbp = 0.0;
+    for (int i = 1; i <= 260; ++i) {
+      const double fi = 0.001 * static_cast<double>(i);
+      const double u = a + fi;
+      const double s = u * u;
+      double acc = 0.0;
+      double dacc_ds = 0.0;
+      double dacc_dbp = 0.0;
+      for (int j = 1; j <= 260; ++j) {
+        const double fj = 0.001 * static_cast<double>(j);
+        const double e = std::exp(fj * s);
+        acc += e * bp;
+        dacc_ds += fj * e * bp;
+        dacc_dbp += e;
+      }
+      lp += s * bp + acc;
+      const double ds = bp + dacc_ds;
+      da += ds * 2.0 * u;
+      dbp += s + dacc_dbp;
+    }
+    return lp;
+  };
+  const double pts[][2] = {{0.2, 0.5}, {-0.15, 1.25}, {0.2, 0.5}};
   for (bool joint : {true, false}) {
     Module m;
     Builder b(m);
@@ -1475,13 +1501,15 @@ void test_comp_cell_multi_dest_outer_and_inner_loop() {
     b.for_loop(
         b.constant_i32(1), b.constant_i32(260), {},
         [&](ValueId i, const std::vector<ValueId>&) {
-          const ValueId fi = b.cast(CastOp::ToF64, i);
+          const ValueId fi = b.binary(BinaryOp::Mul, b.constant(0.001),
+                                      b.cast(CastOp::ToF64, i));
           const ValueId s =
               b.unary(UnaryOp::Square, b.binary(BinaryOp::Add, a, fi));
           const auto acc = b.for_loop(
               b.constant_i32(1), b.constant_i32(260), {b.constant(0.0)},
               [&](ValueId j, const std::vector<ValueId>& c) {
-                const ValueId fj = b.cast(CastOp::ToF64, j);
+                const ValueId fj = b.binary(BinaryOp::Mul, b.constant(0.001),
+                                            b.cast(CastOp::ToF64, j));
                 const ValueId t = b.binary(
                     BinaryOp::Mul,
                     b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, fj, s)), bp);
@@ -1508,6 +1536,404 @@ void test_comp_cell_multi_dest_outer_and_inner_loop() {
            "multi-dest comp_cell (" + tag + ") allocated >= 2 comp cells");
     lower_to_core(m);
     expect_valid(m, IrStage::Core, "multi-dest comp_cell (" + tag + ") Core");
+
+    InterpRunner r_interp(m, ad, fn);
+    std::shared_ptr<const JitRunner> jit_code;
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      if (joint) {
+        e.fwd = ad.fwdbwd_fn;
+      } else {
+        e.fwd = ad.fwd_fn;
+        e.bwd = ad.bwd_fn;
+      }
+      jit_code = JitRunner::compile(m, e, pol, "test_comp_cell_multi_dest");
+      expect(jit_code && jit_code->compiled(),
+             "multi-dest comp_cell (" + tag + ") JIT compiles");
+    }
+    InterpRunner r_jit(m, ad, fn);
+    if (jit_code) r_jit.set_jit(jit_code);
+
+    double first_lp = 0.0, first_g[2] = {};
+    for (size_t pi = 0; pi < 3; ++pi) {
+      double g_interp[2] = {};
+      const double lp_interp = r_interp.gradient(pts[pi], 1.0, g_interp);
+      double ref_da = 0.0, ref_dbp = 0.0;
+      const double ref_lp = ref_eval(pts[pi][0], pts[pi][1], ref_da, ref_dbp);
+      expect(std::isfinite(lp_interp) && std::isfinite(g_interp[0]) &&
+                 std::isfinite(g_interp[1]),
+             "multi-dest comp_cell (" + tag + ") finite output");
+      expect(std::abs(lp_interp - ref_lp) <= 1e-9 * (1.0 + std::abs(ref_lp)),
+             "multi-dest comp_cell (" + tag + ") lp matches reference");
+      expect(std::abs(g_interp[0] - ref_da) <= 1e-9 * (1.0 + std::abs(ref_da)),
+             "multi-dest comp_cell (" + tag + ") d/da matches reference");
+      expect(
+          std::abs(g_interp[1] - ref_dbp) <= 1e-9 * (1.0 + std::abs(ref_dbp)),
+          "multi-dest comp_cell (" + tag + ") d/dbp matches reference");
+      if (pi == 0) {
+        first_lp = lp_interp;
+        first_g[0] = g_interp[0];
+        first_g[1] = g_interp[1];
+      } else if (pi == 2) {
+        expect(
+            std::memcmp(&first_lp, &lp_interp, sizeof(double)) == 0 &&
+                std::memcmp(first_g, g_interp, sizeof(first_g)) == 0,
+            "multi-dest comp_cell (" + tag + ") repeated eval bit-identical");
+      }
+      if (jit_code) {
+        double g_jit[2] = {};
+        const double lp_jit = r_jit.gradient(pts[pi], 1.0, g_jit);
+        expect(std::memcmp(&lp_interp, &lp_jit, sizeof(double)) == 0,
+               "multi-dest comp_cell (" + tag + ") JIT lp == interp");
+        expect(std::memcmp(g_interp, g_jit, sizeof(g_jit)) == 0,
+               "multi-dest comp_cell (" + tag + ") JIT grad == interp");
+      }
+    }
+  }
+}
+
+// Regression for partial AdjZero in sync_comp_cells(): zeroing a single
+// element of a compensated container (`q[1] = 0`) must zero only that element's
+// compensation slot, preserving untouched elements' compensation (`q[2]`).
+void test_comp_cell_partial_adj_zero_preserves_untouched_elements() {
+  using namespace stanli::ir;
+  auto build_and_eval = [&](bool assign_zero_const, bool joint, double& out_lp,
+                            double out_g[3], double& jit_lp, double jit_g[3],
+                            bool& ran_jit) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId a = b.param(Type::scalar());
+    const ValueId bp = b.param(Type::scalar());
+    const ValueId cp = b.param(Type::scalar());
+    const ValueId big = b.constant(18014398509481984.0);
+    const ValueId neg_big = b.constant(-18014398509481984.0);
+    // Hoist loop-invariant terms (matching LICM in the Stan pipeline) so all
+    // three Mul(q, ...) ops carry kCompensated in the outer 256-trip loop.
+    const ValueId exp_bm1 =
+        b.unary(UnaryOp::Exp, b.binary(BinaryOp::Sub, bp, b.constant(1.0)));
+    const ValueId sq_b = b.unary(UnaryOp::Square, bp);
+    b.for_loop(
+        b.constant_i32(1), b.constant_i32(256), {},
+        [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId fi = b.binary(BinaryOp::Mul, b.constant(0.00001),
+                                      b.cast(CastOp::ToF64, i));
+          const ValueId base = b.binary(BinaryOp::Add, a, fi);
+          const ValueId q0 = b.broadcast(base, Type::vec(2));
+          const ValueId q = b.insert(q0, {b.constant_i32(0)},
+                                     assign_zero_const ? b.constant(0.0) : cp);
+          const ValueId t1 = b.binary(
+              BinaryOp::Mul, neg_big,
+              b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Mul, q, exp_bm1)));
+          const ValueId t2 =
+              b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Mul, q, bp));
+          const ValueId t3 = b.binary(
+              BinaryOp::Mul, big,
+              b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Mul, q, sq_b)));
+          b.target_add(t1);
+          b.target_add(t2);
+          b.target_add(t3);
+          const auto acc = b.for_loop(
+              b.constant_i32(1), b.constant_i32(512), {b.constant(0.0)},
+              [&](ValueId j, const std::vector<ValueId>& c) {
+                // StanLIR Extract is 0-based: Stan's q[j % 2 + 1] is index j
+                // % 2.
+                const ValueId idx =
+                    b.binary(BinaryOp::IMod, j, b.constant_i32(2));
+                const ValueId elem = b.extract(q, {idx});
+                return std::vector<ValueId>{
+                    b.binary(BinaryOp::Add, b.unary(UnaryOp::Sin, c[0]), elem)};
+              });
+          b.target_add(acc[0]);
+          return std::vector<ValueId>{};
+        });
+
+    AdOptions opt;
+    opt.joint = joint;
+    const AdResult ad = build_reverse_ad(m, fn, opt);
+    const std::string tag =
+        std::string(assign_zero_const ? "q[1]=0" : "q[1]=c") + " (" +
+        (joint ? "joint" : "split") + ")";
+    expect_valid(m, IrStage::PostAD, "partial AdjZero " + tag + " PostAD");
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "partial AdjZero " + tag + " Core");
+
+    const double pt[3] = {0.0, 1.0, 0.0};
+    InterpRunner r_interp(m, ad, fn);
+    out_lp = r_interp.gradient(pt, 1.0, out_g);
+    // Repeated evaluation must be bit-identical.
+    double g2[3] = {};
+    const double lp2 = r_interp.gradient(pt, 1.0, g2);
+    expect(std::memcmp(&out_lp, &lp2, sizeof(double)) == 0 &&
+               std::memcmp(out_g, g2, sizeof(g2)) == 0,
+           "partial AdjZero " + tag + " repeated eval bit-identical");
+
+    ran_jit = false;
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      if (joint) {
+        e.fwd = ad.fwdbwd_fn;
+      } else {
+        e.fwd = ad.fwd_fn;
+        e.bwd = ad.bwd_fn;
+      }
+      auto code = JitRunner::compile(m, e, pol, "test_partial_adj_zero");
+      expect(code && code->compiled(),
+             "partial AdjZero " + tag + " JIT compiles");
+      if (code && code->compiled()) {
+        InterpRunner r_jit(m, ad, fn);
+        r_jit.set_jit(code);
+        jit_lp = r_jit.gradient(pt, 1.0, jit_g);
+        ran_jit = true;
+      }
+    }
+  };
+
+  for (bool joint : {true, false}) {
+    double lp_z = 0.0, g_z[3] = {}, jit_lp_z = 0.0, jit_g_z[3] = {};
+    double lp_c = 0.0, g_c[3] = {}, jit_lp_c = 0.0, jit_g_c[3] = {};
+    bool ran_jit_z = false, ran_jit_c = false;
+    build_and_eval(true, joint, lp_z, g_z, jit_lp_z, jit_g_z, ran_jit_z);
+    build_and_eval(false, joint, lp_c, g_c, jit_lp_c, jit_g_c, ran_jit_c);
+
+    const std::string tag = joint ? "joint" : "split";
+    // At (a, b, c) = (0, 1, 0), q[1]=0 and q[1]=c define the exact same
+    // function of a, with d/da == 19814.738913445566 (NOT 19560.0).
+    expect(std::abs(g_z[0] - 19814.738913445566) <= 1e-9,
+           "partial AdjZero (" + tag + ") q[1]=0 d/da matches analytical",
+           "got " + std::to_string(g_z[0]) + " lp=" + std::to_string(lp_z));
+    expect(std::memcmp(&g_z[0], &g_c[0], sizeof(double)) == 0,
+           "partial AdjZero (" + tag + ") q[1]=0 d/da bit-identical to q[1]=c");
+    if (ran_jit_z && ran_jit_c) {
+      expect(std::memcmp(&lp_z, &jit_lp_z, sizeof(double)) == 0 &&
+                 std::memcmp(g_z, jit_g_z, sizeof(g_z)) == 0,
+             "partial AdjZero (" + tag + ") q[1]=0 JIT == interp");
+      expect(std::memcmp(&lp_c, &jit_lp_c, sizeof(double)) == 0 &&
+                 std::memcmp(g_c, jit_g_c, sizeof(g_c)) == 0,
+             "partial AdjZero (" + tag + ") q[1]=c JIT == interp");
+      expect(std::memcmp(&jit_g_z[0], &jit_g_c[0], sizeof(double)) == 0,
+             "partial AdjZero (" + tag +
+                 ") JIT q[1]=0 d/da bit-identical to q[1]=c");
+    }
+  }
+}
+
+// Regression for consecutive fold loops and loop back-edge dirty analysis in
+// sync_comp_cells():
+// 1. Consecutive >= kFoldMinTerms loops sharing an outer parameter must each
+//    flush cleanly without losing compensation.
+// 2. A loop whose reverse body reads a compensated carried cell at the top of
+//    the loop and writes it via a kCompensated multi-dest op at the bottom
+//    (back-edge dirty) must flush before the top-of-loop read on iteration 2+.
+void test_comp_cell_consecutive_loops_and_backedge_flush() {
+  using namespace stanli::ir;
+  // 1. Consecutive fold loops sharing parameter `a`.
+  {
+    auto ref_eval = [](double a, double& da) -> double {
+      double lp = 0.0;
+      da = 0.0;
+      for (int i = 1; i <= 260; ++i) {
+        const double fi = 0.001 * static_cast<double>(i);
+        lp += std::sin(a + fi);
+        da += std::cos(a + fi);
+      }
+      for (int i = 1; i <= 260; ++i) {
+        const double fi = 0.001 * static_cast<double>(i);
+        lp += std::cos(a * fi);
+        da += -fi * std::sin(a * fi);
+      }
+      return lp;
+    };
+    for (bool joint : {true, false}) {
+      Module m;
+      Builder b(m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId a = b.param(Type::scalar());
+      b.for_loop(
+          b.constant_i32(1), b.constant_i32(260), {},
+          [&](ValueId i, const std::vector<ValueId>&) {
+            const ValueId fi = b.binary(BinaryOp::Mul, b.constant(0.001),
+                                        b.cast(CastOp::ToF64, i));
+            b.target_add(b.unary(UnaryOp::Sin, b.binary(BinaryOp::Add, a, fi)));
+            return std::vector<ValueId>{};
+          });
+      b.for_loop(
+          b.constant_i32(1), b.constant_i32(260), {},
+          [&](ValueId i, const std::vector<ValueId>&) {
+            const ValueId fi = b.binary(BinaryOp::Mul, b.constant(0.001),
+                                        b.cast(CastOp::ToF64, i));
+            b.target_add(b.unary(UnaryOp::Cos, b.binary(BinaryOp::Mul, a, fi)));
+            return std::vector<ValueId>{};
+          });
+      AdOptions opt;
+      opt.joint = joint;
+      const AdResult ad = build_reverse_ad(m, fn, opt);
+      const std::string tag = joint ? "joint" : "split";
+      expect_valid(m, IrStage::PostAD,
+                   "consecutive fold loops (" + tag + ") PostAD");
+      lower_to_core(m);
+      expect_valid(m, IrStage::Core,
+                   "consecutive fold loops (" + tag + ") Core");
+      InterpRunner r_interp(m, ad, fn);
+      const double pt[1] = {0.35};
+      double g_interp[1] = {};
+      const double lp_interp = r_interp.gradient(pt, 1.0, g_interp);
+      double ref_da = 0.0;
+      const double ref_lp = ref_eval(pt[0], ref_da);
+      expect(std::abs(lp_interp - ref_lp) <= 1e-11 * (1.0 + std::abs(ref_lp)),
+             "consecutive fold loops (" + tag + ") lp matches reference");
+      expect(std::abs(g_interp[0] - ref_da) <= 1e-11 * (1.0 + std::abs(ref_da)),
+             "consecutive fold loops (" + tag + ") grad matches reference");
+      if (jit_available()) {
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        JitEntries e;
+        if (joint) {
+          e.fwd = ad.fwdbwd_fn;
+        } else {
+          e.fwd = ad.fwd_fn;
+          e.bwd = ad.bwd_fn;
+        }
+        auto code = JitRunner::compile(m, e, pol, "test_consecutive_fold");
+        expect(code && code->compiled(),
+               "consecutive fold loops (" + tag + ") JIT compiles");
+        if (code && code->compiled()) {
+          InterpRunner r_jit(m, ad, fn);
+          r_jit.set_jit(code);
+          double g_jit[1] = {};
+          const double lp_jit = r_jit.gradient(pt, 1.0, g_jit);
+          expect(std::memcmp(&lp_interp, &lp_jit, sizeof(double)) == 0 &&
+                     std::memcmp(g_interp, g_jit, sizeof(g_jit)) == 0,
+                 "consecutive fold loops (" + tag + ") JIT == interp");
+        }
+      }
+    }
+  }
+
+  // 2. Back-edge dirty carried variable: outer loop carries x (starting at a),
+  //    inner 260-trip loop folds x (giving x a comp_cell), and a multi-dest
+  //    op at the top of the forward body (bottom of reverse body) writes both
+  //    x and outer-folded parameter b under kCompensated.
+  {
+    auto ref_eval = [](double a, double bp, double& da, double& dbp) -> double {
+      // Forward pass recording trajectory of x[0..260].
+      std::vector<double> xs(261);
+      xs[0] = a;
+      double lp = 0.0;
+      for (int i = 1; i <= 260; ++i) {
+        const double x = xs[static_cast<size_t>(i - 1)];
+        const double t1 = x * bp;
+        double acc = 0.0;
+        for (int j = 1; j <= 260; ++j) {
+          const double fj = 0.0001 * static_cast<double>(j);
+          acc += x * fj;
+        }
+        xs[static_cast<size_t>(i)] = 0.99 * x + 0.0001 * t1 + 0.0001 * acc;
+        lp += 0.0001 * t1 + 0.0001 * acc;
+      }
+      lp += xs[260];
+      // Exact reverse sweep.
+      double dx = 1.0;
+      dbp = 0.0;
+      for (int i = 260; i >= 1; --i) {
+        const double x = xs[static_cast<size_t>(i - 1)];
+        const double d_next = dx;
+        const double dt1 = 0.0001 * (d_next + 1.0);
+        const double dacc = 0.0001 * (d_next + 1.0);
+        double dx_prev = 0.99 * d_next;
+        for (int j = 260; j >= 1; --j) {
+          const double fj = 0.0001 * static_cast<double>(j);
+          dx_prev += dacc * fj;
+        }
+        dx_prev += dt1 * bp;
+        dbp += dt1 * x;
+        dx = dx_prev;
+      }
+      da = dx;
+      return lp;
+    };
+
+    for (bool joint : {true, false}) {
+      Module m;
+      Builder b(m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId a = b.param(Type::scalar());
+      const ValueId bp = b.param(Type::scalar());
+      const auto out = b.for_loop(
+          b.constant_i32(1), b.constant_i32(260), {a},
+          [&](ValueId, const std::vector<ValueId>& carry) {
+            const ValueId x = carry[0];
+            // Top of forward body -> bottom of reverse body: multi-dest write
+            // to both x and outer-folded bp.
+            const ValueId t1 = b.binary(BinaryOp::Mul, x, bp);
+            const auto acc = b.for_loop(
+                b.constant_i32(1), b.constant_i32(260), {b.constant(0.0)},
+                [&](ValueId j, const std::vector<ValueId>& c) {
+                  const ValueId fj = b.binary(BinaryOp::Mul, b.constant(0.0001),
+                                              b.cast(CastOp::ToF64, j));
+                  return std::vector<ValueId>{b.binary(
+                      BinaryOp::Add, c[0], b.binary(BinaryOp::Mul, x, fj))};
+                });
+            const ValueId contrib = b.binary(
+                BinaryOp::Add, b.binary(BinaryOp::Mul, b.constant(0.0001), t1),
+                b.binary(BinaryOp::Mul, b.constant(0.0001), acc[0]));
+            b.target_add(contrib);
+            const ValueId x_next =
+                b.binary(BinaryOp::Add,
+                         b.binary(BinaryOp::Mul, b.constant(0.99), x), contrib);
+            return std::vector<ValueId>{x_next};
+          });
+      b.target_add(out[0]);
+      AdOptions opt;
+      opt.joint = joint;
+      const AdResult ad = build_reverse_ad(m, fn, opt);
+      const std::string tag = joint ? "joint" : "split";
+      expect_valid(m, IrStage::PostAD,
+                   "back-edge dirty comp_cell (" + tag + ") PostAD");
+      lower_to_core(m);
+      expect_valid(m, IrStage::Core,
+                   "back-edge dirty comp_cell (" + tag + ") Core");
+      InterpRunner r_interp(m, ad, fn);
+      const double pt[2] = {0.4, 0.7};
+      double g_interp[2] = {};
+      const double lp_interp = r_interp.gradient(pt, 1.0, g_interp);
+      double ref_da = 0.0, ref_dbp = 0.0;
+      const double ref_lp = ref_eval(pt[0], pt[1], ref_da, ref_dbp);
+      expect(std::abs(lp_interp - ref_lp) <= 1e-10 * (1.0 + std::abs(ref_lp)),
+             "back-edge dirty comp_cell (" + tag + ") lp matches reference");
+      expect(std::abs(g_interp[0] - ref_da) <= 1e-10 * (1.0 + std::abs(ref_da)),
+             "back-edge dirty comp_cell (" + tag + ") d/da matches reference");
+      expect(
+          std::abs(g_interp[1] - ref_dbp) <= 1e-10 * (1.0 + std::abs(ref_dbp)),
+          "back-edge dirty comp_cell (" + tag + ") d/dbp matches reference");
+      if (jit_available()) {
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        JitEntries e;
+        if (joint) {
+          e.fwd = ad.fwdbwd_fn;
+        } else {
+          e.fwd = ad.fwd_fn;
+          e.bwd = ad.bwd_fn;
+        }
+        auto code = JitRunner::compile(m, e, pol, "test_backedge_dirty");
+        expect(code && code->compiled(),
+               "back-edge dirty comp_cell (" + tag + ") JIT compiles");
+        if (code && code->compiled()) {
+          InterpRunner r_jit(m, ad, fn);
+          r_jit.set_jit(code);
+          double g_jit[2] = {};
+          const double lp_jit = r_jit.gradient(pt, 1.0, g_jit);
+          expect(std::memcmp(&lp_interp, &lp_jit, sizeof(double)) == 0 &&
+                     std::memcmp(g_interp, g_jit, sizeof(g_jit)) == 0,
+                 "back-edge dirty comp_cell (" + tag + ") JIT == interp");
+        }
+      }
+    }
   }
 }
 
@@ -1528,6 +1954,8 @@ int main() {
   test_adj_overwrite_and_definite_init_verify();
   test_ad_many_settles_inside_if_and_while();
   test_comp_cell_multi_dest_outer_and_inner_loop();
+  test_comp_cell_partial_adj_zero_preserves_untouched_elements();
+  test_comp_cell_consecutive_loops_and_backedge_flush();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;
