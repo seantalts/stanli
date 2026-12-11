@@ -457,6 +457,8 @@ void test_const_fold_kernel_calls() {
     expect_count(tag + "kernel calls left", count(p, OpKind::CallKernel),
                  bad ? 1 : 0);
     check_parity(tag + "folded kernel call", before, p, {{0.5}, {-3.0}});
+    check_parity(tag + "folded kernel call jit", before, p, {{0.5}, {-3.0}},
+                 0.0, true);
   }
 }
 
