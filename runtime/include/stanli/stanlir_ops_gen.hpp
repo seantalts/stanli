@@ -664,6 +664,10 @@ static_assert(stanli::kDivSafeGrouping == 1,
               "DIV_SAFE_GROUPING must match optable.hpp");
 static_assert(stanli::kDynamicRange == 1u << 7,
               "DYN_RANGE must match kernel_types.hpp");
+static_assert(stanli::kCtxUnitSeed == 1u << 0,
+              "CTX_UNIT_SEED must match kernel_types.hpp");
+static_assert(stanli::kCtxAdjOverwrite == 1u << 1,
+              "CTX_ADJ_OVERWRITE must match kernel_types.hpp");
 
 }  // namespace ir
 }  // namespace stanli

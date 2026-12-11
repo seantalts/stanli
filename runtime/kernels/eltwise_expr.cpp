@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -443,6 +444,44 @@ void pow_int_fwd(KernelCtx& ctx) {
     out[i] = res;
   }
 }
+static inline double pow_int_scaled_deriv(double dout, double a, int e0) {
+  int e = e0 - 1;
+  double base = a;
+  double p = 1.0;
+  while (e > 0) {
+    if (e & 1) p *= base;
+    e >>= 1;
+    if (e > 0) base *= base;
+  }
+  const double scaled = dout * static_cast<double>(e0);
+  const double fast = scaled * p;
+  constexpr double kMinNormal = std::numeric_limits<double>::min();
+  if (__builtin_expect(std::isfinite(scaled) && std::isfinite(p) &&
+                           std::fabs(p) >= kMinNormal,
+                       1)) {
+    return fast;
+  }
+  if (!std::isfinite(dout) || dout == 0.0) {
+    return fast;
+  }
+  // Finite nonzero dout and finite nonzero a: separate mantissas and binary
+  // exponents so no intermediate product can spuriously overflow or underflow.
+  int ea = 0;
+  int ed = 0;
+  const double ma = std::frexp(a, &ea);
+  const double md = std::frexp(dout, &ed);
+  e = e0 - 1;
+  base = ma;
+  double mp = 1.0;
+  while (e > 0) {
+    if (e & 1) mp *= base;
+    e >>= 1;
+    if (e > 0) base *= base;
+  }
+  const double m_res = (md * static_cast<double>(e0)) * mp;
+  return std::ldexp(m_res, ed + (e0 - 1) * ea);
+}
+
 void pow_int_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const int64_t n = ctx.out.len;
@@ -450,26 +489,31 @@ void pow_int_bwd(KernelCtx& ctx) {
   const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
   double* dx = ctx.in_adj[0].data;
   const int* exps = ctx.idata;
-  const bool scalar_e = (ctx.variant & 1) != 0;
-  const bool guarded_zero = (ctx.variant & 2) != 0;
+  const bool scalar_e = (ctx.variant & 1u) != 0;
+  const uint8_t pow_law = static_cast<uint8_t>((ctx.variant >> 1) & 0x3u);
   const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
   for (int64_t i = 0; i < n; ++i) {
     const int e0 = scalar_e ? exps[0] : exps[i];
-    double deriv = 0.0;
-    if (e0 == 1) {
-      deriv = (guarded_zero && a[i] == 0.0) ? 0.0 : dout[i];
+    const double ai = a[i];
+    const double di = dout[i];
+    double deriv;
+    if (ai == 0.0) {
+      deriv = pow_zero_base_partial(pow_law, di, ai, static_cast<double>(e0));
+    } else if (e0 == 0) {
+      // Match pow_bwd / pow_rule: (dout * 1.0) * 0.0 / a preserves NaN when a
+      // is NaN or dout is non-finite, and produces signed zero otherwise.
+      deriv = (di * 0.0) / ai;
+    } else if (!std::isfinite(ai)) {
+      // Match pow_bwd / pow_rule: for e0 >= 1 and a = +-inf or NaN,
+      // (dout * pow(a, e0)) * e0 / a is always NaN.
+      deriv = std::numeric_limits<double>::quiet_NaN();
+    } else if (e0 == 1) {
+      deriv = di;
     } else if (e0 == 2) {
-      deriv = dout[i] * (2.0 * a[i]);
-    } else if (e0 > 2) {
-      int e = e0 - 1;
-      double base = a[i];
-      double p = 1.0;
-      while (e > 0) {
-        if (e & 1) p *= base;
-        e >>= 1;
-        if (e > 0) base *= base;
-      }
-      deriv = (dout[i] * static_cast<double>(e0)) * p;
+      const double two_a = 2.0 * ai;
+      deriv = std::isfinite(two_a) ? (di * two_a) : ((di * 2.0) * ai);
+    } else {
+      deriv = pow_int_scaled_deriv(di, ai, e0);
     }
     if (ow)
       dx[i] = deriv;

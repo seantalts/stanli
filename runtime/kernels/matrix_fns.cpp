@@ -3227,77 +3227,88 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
                               outcome, 1, static_cast<int>(classes));
   }
 
-  // Reusable thread-local Eigen buffers (16-byte aligned; zero per-call heap
-  // allocations once sized) preserve Stan Math's exact matrix expressions and
-  // 0-ULP bitwise parity on partials while vectorizing exp/max/sum along
-  // contiguous columns (NEON on arm64, pure baseline SSE2 on x86-64) and
-  // skipping inactive parameter derivatives.
+  // Capacity-backed thread-local buffers (never shrink, so alternating GLM
+  // shapes on the same thread never reallocate) preserve Stan Math's exact
+  // matrix expressions and 0-ULP bitwise parity on partials while vectorizing
+  // exp/max/sum along contiguous columns (NEON on arm64, pure baseline SSE2 on
+  // x86-64) and skipping inactive parameter derivatives.
   struct ClglmWorkspace {
-    Array<double, Dynamic, Dynamic> lin;
-    Array<double, Dynamic, Dynamic> exp_lin;
-    Array<double, Dynamic, 1> lin_max;
-    Array<double, Dynamic, 1> sum_exp;
-    Array<double, Dynamic, 1> inv_sum_exp_lin;
-    Array<double, Dynamic, 1> row_lp;
-    Array<double, Dynamic, Dynamic> beta_y;
-    Eigen::MatrixXd x_prod;
+    std::vector<double> lin;
+    std::vector<double> exp_lin;
+    std::vector<double> lin_max;
+    std::vector<double> sum_exp;
+    std::vector<double> inv_sum_exp_lin;
+    std::vector<double> row_lp;
+    std::vector<double> beta_y;
+    std::vector<double> x_prod;
+
+    static double* ensure(std::vector<double>& buf, int64_t need) {
+      if (static_cast<int64_t>(buf.size()) < need)
+        buf.resize(static_cast<size_t>(need));
+      return buf.data();
+    }
   };
   thread_local ClglmWorkspace ws;
-  ws.lin.resize(rows, classes);
-  ws.exp_lin.resize(rows, classes);
-  ws.lin_max.resize(rows);
-  ws.sum_exp.resize(rows);
-  ws.inv_sum_exp_lin.resize(rows);
-  ws.row_lp.resize(rows);
+  const int64_t rc = rows * classes;
+  Eigen::Map<Array<double, Dynamic, Dynamic>> lin(
+      ClglmWorkspace::ensure(ws.lin, rc), rows, classes);
+  Eigen::Map<Array<double, Dynamic, Dynamic>> exp_lin(
+      ClglmWorkspace::ensure(ws.exp_lin, rc), rows, classes);
+  Eigen::Map<Array<double, Dynamic, 1>> lin_max(
+      ClglmWorkspace::ensure(ws.lin_max, rows), rows);
+  Eigen::Map<Array<double, Dynamic, 1>> sum_exp(
+      ClglmWorkspace::ensure(ws.sum_exp, rows), rows);
+  Eigen::Map<Array<double, Dynamic, 1>> inv_sum_exp_lin(
+      ClglmWorkspace::ensure(ws.inv_sum_exp_lin, rows), rows);
+  Eigen::Map<Array<double, Dynamic, 1>> row_lp(
+      ClglmWorkspace::ensure(ws.row_lp, rows), rows);
 
-  ws.lin.matrix().noalias() = x_val * beta_val;
-  ws.lin.rowwise() += alpha_val.transpose().array();
+  lin.matrix().noalias() = x_val * beta_val;
+  lin.rowwise() += alpha_val.transpose().array();
 
   // Contiguous column-wise max (identical to lin.rowwise().maxCoeff() when
   // finite, avoiding strided row scans).
-  ws.lin_max = ws.lin.col(0);
-  for (int64_t c = 1; c < classes; ++c)
-    ws.lin_max = ws.lin_max.max(ws.lin.col(c));
+  lin_max = lin.col(0);
+  for (int64_t c = 1; c < classes; ++c) lin_max = lin_max.max(lin.col(c));
 
-  if (__builtin_expect(ws.lin_max.isFinite().all(), 1)) {
-    ws.exp_lin = (ws.lin.colwise() - ws.lin_max).exp();
-    ws.sum_exp = ws.exp_lin.col(0);
-    for (int64_t c = 1; c < classes; ++c) ws.sum_exp += ws.exp_lin.col(c);
-    ws.inv_sum_exp_lin = 1.0 / ws.sum_exp;
-    ws.row_lp = ws.inv_sum_exp_lin.log();
+  if (__builtin_expect(lin_max.isFinite().all(), 1)) {
+    exp_lin = (lin.colwise() - lin_max).exp();
+    sum_exp = exp_lin.col(0);
+    for (int64_t c = 1; c < classes; ++c) sum_exp += exp_lin.col(c);
+    inv_sum_exp_lin = 1.0 / sum_exp;
+    row_lp = inv_sum_exp_lin.log();
     if (scalar_y) {
       const int c0 = y_data[0] - 1;
-      ws.row_lp += ws.lin.col(c0) - ws.lin_max;
+      row_lp += lin.col(c0) - lin_max;
     } else {
-      const double* lptr = ws.lin.data();
-      const double* lmax = ws.lin_max.data();
-      double* rlp = ws.row_lp.data();
+      const double* lptr = lin.data();
+      const double* lmax = lin_max.data();
+      double* rlp = row_lp.data();
       for (int64_t i = 0; i < rows; ++i)
         rlp[i] +=
             lptr[static_cast<int64_t>(y_data[i] - 1) * rows + i] - lmax[i];
     }
   } else {
-    ws.lin_max = ws.lin.rowwise().maxCoeff();
+    lin_max = lin.rowwise().maxCoeff();
     for (int64_t i = 0; i < rows; ++i) {
-      if (std::isfinite(ws.lin_max(i))) {
-        ws.exp_lin.row(i) = (ws.lin.row(i) - ws.lin_max(i)).exp();
+      if (std::isfinite(lin_max(i))) {
+        exp_lin.row(i) = (lin.row(i) - lin_max(i)).exp();
       } else {
         for (int64_t k = 0; k < classes; ++k)
-          ws.exp_lin(i, k) = (ws.lin(i, k) == ws.lin_max(i)) ? 1.0 : 0.0;
+          exp_lin(i, k) = (lin(i, k) == lin_max(i)) ? 1.0 : 0.0;
       }
     }
-    ws.inv_sum_exp_lin = 1.0 / ws.exp_lin.rowwise().sum();
-    ws.row_lp = ws.inv_sum_exp_lin.log();
+    inv_sum_exp_lin = 1.0 / exp_lin.rowwise().sum();
+    row_lp = inv_sum_exp_lin.log();
     for (int64_t i = 0; i < rows; ++i) {
       const int yi = scalar_y ? y_data[0] : y_data[i];
-      const double l = ws.lin(i, yi - 1);
-      ws.row_lp(i) += (std::isinf(ws.lin_max(i)) && l == ws.lin_max(i))
-                          ? 0.0
-                          : (l - ws.lin_max(i));
+      const double l = lin(i, yi - 1);
+      row_lp(i) +=
+          (std::isinf(lin_max(i)) && l == lin_max(i)) ? 0.0 : (l - lin_max(i));
     }
   }
 
-  const double logp = pairwise_sum(ws.row_lp.data(), rows);
+  const double logp = pairwise_sum(row_lp.data(), rows);
   if (__builtin_expect(!std::isfinite(logp), 0)) {
     stan::math::check_finite(function, "Weight vector", beta_val);
     stan::math::check_finite(function, "Intercept", alpha_val);
@@ -3306,12 +3317,13 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
   }
   if (!values_only(ctx) && ctx.scratch != nullptr) {
     if (active_mask & 1u) {
-      ws.x_prod.resize(rows, cols);
-      ws.x_prod.noalias() = ws.exp_lin.matrix() * beta_val.transpose();
+      Eigen::Map<Eigen::MatrixXd> x_prod(
+          ClglmWorkspace::ensure(ws.x_prod, rows * cols), rows, cols);
+      x_prod.noalias() = exp_lin.matrix() * beta_val.transpose();
       if (cols == 1) {
         double* dx = s.buf[0];
-        const double* xp = ws.x_prod.data();
-        const double* inv = ws.inv_sum_exp_lin.data();
+        const double* xp = x_prod.data();
+        const double* inv = inv_sum_exp_lin.data();
         const double* bptr = beta_val.data();
         if (scalar_y) {
           const double by = bptr[y_data[0] - 1];
@@ -3322,24 +3334,24 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
         }
       } else {
         Eigen::Map<Eigen::MatrixXd> x_partials(s.buf[0], rows, cols);
-        ws.beta_y.resize(rows, cols);
+        Eigen::Map<Array<double, Dynamic, Dynamic>> beta_y(
+            ClglmWorkspace::ensure(ws.beta_y, rows * cols), rows, cols);
         if (scalar_y) {
-          ws.beta_y.rowwise() = beta_val.col(y_data[0] - 1).transpose().array();
+          beta_y.rowwise() = beta_val.col(y_data[0] - 1).transpose().array();
         } else {
           for (int64_t i = 0; i < rows; ++i)
-            ws.beta_y.row(i) = beta_val.col(y_data[i] - 1);
+            beta_y.row(i) = beta_val.col(y_data[i] - 1);
         }
         x_partials =
-            (ws.beta_y - ws.x_prod.array().colwise() * ws.inv_sum_exp_lin)
-                .matrix();
+            (beta_y - x_prod.array().colwise() * inv_sum_exp_lin).matrix();
       }
     }
     if (active_mask & 6u) {
-      // Reuse ws.exp_lin in place for neg_softmax_lin.
-      ws.exp_lin.colwise() *= -ws.inv_sum_exp_lin;
+      // Reuse exp_lin in place for neg_softmax_lin.
+      exp_lin.colwise() *= -inv_sum_exp_lin;
       if (active_mask & 2u) {
         Eigen::Map<Eigen::VectorXd> alpha_partials(s.buf[1], classes);
-        alpha_partials = ws.exp_lin.colwise().sum().transpose().matrix();
+        alpha_partials = exp_lin.colwise().sum().transpose().matrix();
         if (scalar_y) {
           const int c0 = y_data[0] - 1;
           for (int64_t i = 0; i < rows; ++i) alpha_partials[c0] += 1;
@@ -3349,7 +3361,7 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
       }
       if (active_mask & 4u) {
         Eigen::Map<Eigen::MatrixXd> beta_derivative(s.buf[2], cols, classes);
-        beta_derivative.noalias() = x_val.transpose() * ws.exp_lin.matrix();
+        beta_derivative.noalias() = x_val.transpose() * exp_lin.matrix();
         if (scalar_y) {
           const int c0 = y_data[0] - 1;
           for (int64_t i = 0; i < rows; ++i)

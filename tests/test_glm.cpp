@@ -889,6 +889,76 @@ static void test_categorical_glm_long_sum() {
   }
 }
 
+static void test_categorical_glm_alternating_shapes() {
+  using namespace stanli;
+  using stan::math::var;
+  struct Shape {
+    int rows;
+    int cols;
+    int cats;
+  };
+  const Shape shapes[] = {{12, 3, 5}, {4, 1, 3},  {20, 4, 6},
+                          {4, 1, 3},  {12, 3, 5}, {7, 2, 4}};
+  for (int iter = 0; iter < 6; ++iter) {
+    const Shape sh = shapes[iter];
+    std::vector<double> X((size_t)(sh.rows * sh.cols));
+    std::vector<double> alpha((size_t)sh.cats);
+    std::vector<double> beta((size_t)(sh.cols * sh.cats));
+    std::vector<int> idata;
+    for (int r = 0; r < sh.rows; ++r) {
+      idata.push_back(1 + ((r * 3 + iter) % sh.cats));
+      for (int c = 0; c < sh.cols; ++c)
+        X[(size_t)(c * sh.rows + r)] =
+            (((r * 17 + c * 11 + iter * 5) % 23) - 11) / 8.0;
+    }
+    for (int k = 0; k < sh.cats; ++k) alpha[(size_t)k] = (k - 1) * 0.25;
+    for (size_t i = 0; i < beta.size(); ++i)
+      beta[i] = (((int)i * 7 + iter) % 13 - 6) / 10.0;
+    append_glm_layout(idata, sh.rows, sh.cols, 0);
+
+    OpList g;
+    const int Xs = g.add_slot(sh.rows * sh.cols, true);
+    const int as = g.add_slot(sh.cats, true);
+    const int bs = g.add_slot(sh.cols * sh.cats, true);
+    const int lp = g.add_slot(1, false);
+    g.add_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {Xs, as, bs}, lp, idata);
+    g.result_slot = lp;
+    OpListRunner ex(std::move(g));
+    std::copy(X.begin(), X.end(), ex.param_ptr(Xs));
+    std::copy(alpha.begin(), alpha.end(), ex.param_ptr(as));
+    std::copy(beta.begin(), beta.end(), ex.param_ptr(bs));
+    std::vector<double> grad(X.size() + alpha.size() + beta.size());
+    const double got = ex.gradient(grad.data());
+
+    stan::math::nested_rev_autodiff nested;
+    Eigen::Matrix<var, -1, -1> Xv(sh.rows, sh.cols);
+    for (int c = 0; c < sh.cols; ++c)
+      for (int r = 0; r < sh.rows; ++r) Xv(r, c) = X[(size_t)(c * sh.rows + r)];
+    Eigen::Matrix<var, -1, 1> av(sh.cats);
+    for (int k = 0; k < sh.cats; ++k) av(k) = alpha[(size_t)k];
+    Eigen::Matrix<var, -1, -1> bv(sh.cols, sh.cats);
+    for (int k = 0; k < sh.cats; ++k)
+      for (int c = 0; c < sh.cols; ++c)
+        bv(c, k) = beta[(size_t)(k * sh.cols + c)];
+    std::vector<int> y(idata.begin(), idata.begin() + sh.rows);
+    var ref = stan::math::categorical_logit_glm_lpmf<false>(y, Xv, av, bv);
+    stan::math::grad(ref.vi_);
+
+    const std::string tag = "cat_glm_alt_" + std::to_string(iter);
+    expect_ulp(tag + " lp", got, ref.val(), 16);
+    for (int c = 0; c < sh.cols; ++c)
+      for (int r = 0; r < sh.rows; ++r)
+        expect_eq(tag + " dX", grad[(size_t)(c * sh.rows + r)], Xv(r, c).adj());
+    for (int k = 0; k < sh.cats; ++k)
+      expect_eq(tag + " da", grad[X.size() + (size_t)k], av(k).adj());
+    for (int k = 0; k < sh.cats; ++k)
+      for (int c = 0; c < sh.cols; ++c)
+        expect_eq(tag + " db",
+                  grad[X.size() + alpha.size() + (size_t)(k * sh.cols + c)],
+                  bv(c, k).adj());
+  }
+}
+
 static void reference(const double* q, double* lp_out, double* grad_out) {
   using stan::math::var;
   using stanli::testmodels::LogisticGlm;
@@ -1167,6 +1237,7 @@ int main() {
   test_categorical_logit_rows_bits();
   test_categorical_array_scaled();
   test_categorical_glm_long_sum();
+  test_categorical_glm_alternating_shapes();
   test_ordered_logistic_glm_data_x_edges();
 
   return finish("test_glm");

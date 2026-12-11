@@ -427,6 +427,38 @@ inline bool adj_accum_supports_overwrite(const Op& op) {
   return false;
 }
 
+// Decoded adjoint-cell effects of one IR op (reads, writes, implicit
+// compensation-cell reads, and full-cell overwrite coverage). Shared by
+// pass_optimize_adj_zeroing (stanlir_ad.cpp) and the verifier
+// (stanlir_verify.cpp) so write-coverage rules cannot diverge.
+struct AdjOpEffects {
+  struct Write {
+    uint32_t cell = kNone;
+    int64_t written_len = 0;  // actual element count written by this op
+  };
+  std::vector<uint32_t> reads;
+  std::vector<Write> writes;
+  // True when the op can validly overwrite every written cell in full:
+  // !kCompensated, non-empty distinct full-cell writes, supported opcode/mode,
+  // and full operand/seed/broadcast/density-primal write coverage.
+  bool can_overwrite = false;
+  // True when the op overwrites unconditionally without kAdjOverwrite
+  // (whole-cell AdjZero, AdjZero kAdjZeroPrefix, or AdjAccum.Assign).
+  bool unconditional_overwrite = false;
+  // For AdjZero(kAdjZeroPrefix): prefix element count [0, prefix_zero_len).
+  int64_t prefix_zero_len = -1;
+};
+
+struct Module;
+struct Function;
+
+std::vector<int64_t> compute_adj_cell_lengths(const Module& m,
+                                              const Function& f);
+
+AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
+                                   const std::vector<int64_t>& cell_len,
+                                   const Op& op);
+
 // Whether operand k of `op` names a value only to identify its adjoint cell
 // (never as a runtime value, and never to be remapped by CSE/copy-prop).
 inline bool is_cell_operand(const Op& op, int k) {
@@ -499,9 +531,13 @@ struct Function {
   std::vector<int64_t> adj_cell_offset;
   int64_t n_adj = 0;
   // Prefix [0, n_adj_entry) of the adjoint array zeroed before a reverse
-  // sweep; cells at [n_adj_entry, n_adj) are owned by nested regions (If, For,
-  // While) or compensation cells and zeroed lazily when their region runs.
-  // -1 means all n_adj elements are zeroed at entry.
+  // sweep; cells at [n_adj_entry, n_adj) are initialized before use either by
+  // a deferred AdjZero(kAdjZeroPrefix), by full-cell overwriting writes
+  // (AdjAccum.Assign / kAdjOverwrite / whole-cell AdjZero), or lazily when
+  // their owning nested region (If, For, While) runs. For joint FwdBwd
+  // functions with deferred prefix zeroing, n_adj_entry == 0 so entry zeroes
+  // nothing and an in-body AdjZero(kAdjZeroPrefix) zeroes the prefix right
+  // before the backward phase. -1 means all n_adj elements are zeroed at entry.
   int64_t n_adj_entry = -1;
   // Per adjoint cell: the cell that holds the compensation of the additions
   // that kCompensated ops make to it, or kNone (empty: none has one).

@@ -711,7 +711,7 @@ def emit_variant(fam, el, vid, hoist, L):
         if k == "AdjRead":
             reads[op["outs"][0]] = ins[0]
             continue
-        if k == "AdjZero":
+        if k == "AdjZero" and op.get("law", 0) == 4:  # kAdjZeroPrefix
             continue
         if k == "Const" or (op["outs"] and op["outs"][0] in hoist):
             continue

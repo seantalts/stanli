@@ -11405,13 +11405,324 @@ bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len) {
   }
 }
 
+// Upper bound on max_i |adj(v)[i]| proven structurally from forward uses of v,
+// or +inf when unknown/unbounded. Used in FpMode::Default to ensure hoisting a
+// unary op past Gather cannot overflow scatter_sum(seed) before multiplying by
+// the unary derivative (e.g. sum(1e308 * (log(gather(x, idx)) - log(1e308)))).
+double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
+                      ValueId root) {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr int kMaxDepth = 32;
+  const Function& fn = m.functions.at(fn_idx);
+  std::unordered_map<uint32_t, double> memo;
+
+  auto is_result = [&](ValueId v) -> bool {
+    for (ValueId r : fn.results)
+      if (r == v) return true;
+    return false;
+  };
+
+  auto const_max_abs = [&](ValueId v) -> double {
+    if (m.type(v).size_class != SizeClass::Static) return kInf;
+    const double* p = const_data(m, I, v);
+    if (!p) return kInf;
+    const int64_t n = len(m, v);
+    double mx = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+      if (!std::isfinite(p[i])) return kInf;
+      mx = std::max(mx, std::fabs(p[i]));
+    }
+    return mx;
+  };
+
+  auto const_max_inv = [&](ValueId v) -> double {
+    if (m.type(v).size_class != SizeClass::Static) return kInf;
+    const double* p = const_data(m, I, v);
+    if (!p) return kInf;
+    const int64_t n = len(m, v);
+    double mx = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+      const double inv = std::fabs(1.0 / p[i]);
+      if (!std::isfinite(inv)) return kInf;
+      mx = std::max(mx, inv);
+    }
+    return mx;
+  };
+
+  // Returns true if region `use_r` is inside `def_r` without crossing any loop
+  // (For/While) boundary, so each use executes at most once per evaluation of
+  // v.
+  auto single_trip_nested = [&](RegionId use_r, RegionId def_r) -> bool {
+    RegionId r = use_r;
+    for (int guard = 0; r.valid() && guard < 1 << 16; ++guard) {
+      if (r == def_r) return true;
+      const OpId owner = I.region_owner[r.v];
+      if (!owner.valid() || m.op(owner).kind != OpKind::If) return false;
+      r = I.region_parent[r.v];
+    }
+    return false;
+  };
+
+  std::function<double(ValueId, int)> bound_of = [&](ValueId v,
+                                                     int depth) -> double {
+    if (depth > kMaxDepth || is_result(v)) return kInf;
+    const auto it = memo.find(v.v);
+    if (it != memo.end()) return it->second < 0.0 ? kInf : it->second;
+    memo[v.v] = -1.0;
+
+    const RegionId def_r = I.region_of(v);
+    const bool v_static = m.type(v).size_class == SizeClass::Static;
+    const int64_t lv = v_static ? len(m, v) : -1;
+    double total = 0.0;
+
+    for (const auto& u : I.users[v.v]) {
+      const OpId u_oi = u.first;
+      const Op uop = m.op(u_oi);
+      const int k = u.second;
+      if (!single_trip_nested(I.op_region[u_oi.v], def_r)) {
+        total = kInf;
+        break;
+      }
+
+      double contrib = kInf;
+      switch (uop.kind) {
+        case OpKind::TargetAdd:
+          contrib = 1.0;
+          break;
+        case OpKind::Cmp:
+        case OpKind::CheckIndex:
+        case OpKind::Print:
+        case OpKind::Reject:
+        case OpKind::FatalError:
+          contrib = 0.0;
+          break;
+        case OpKind::Copy:
+        case OpKind::Reshape:
+        case OpKind::Concat:
+          contrib = bound_of(m.out(uop, 0), depth + 1);
+          break;
+        case OpKind::Broadcast: {
+          const ValueId out = m.out(uop, 0);
+          if (m.type(out).size_class == SizeClass::Static) {
+            contrib = (double)len(m, out) * bound_of(out, depth + 1);
+          }
+          break;
+        }
+        case OpKind::Extract:
+          contrib = (k == 0) ? bound_of(m.out(uop, 0), depth + 1) : 0.0;
+          break;
+        case OpKind::Insert:
+          contrib =
+              (k == 0 || k == 1) ? bound_of(m.out(uop, 0), depth + 1) : 0.0;
+          break;
+        case OpKind::Gather: {
+          if (k != 0) {
+            contrib = 0.0;
+          } else {
+            const ValueId out = m.out(uop, 0);
+            if (m.type(out).size_class == SizeClass::Static) {
+              contrib = (double)len(m, out) * bound_of(out, depth + 1);
+            }
+          }
+          break;
+        }
+        case OpKind::Select:
+          contrib = (k == 0) ? 0.0 : bound_of(m.out(uop, 0), depth + 1);
+          break;
+        case OpKind::Unary: {
+          const ValueId out = m.out(uop, 0);
+          switch ((UnaryOp)uop.sub) {
+            case UnaryOp::Neg:
+            case UnaryOp::Fabs:
+            case UnaryOp::Tanh:
+            case UnaryOp::Sin:
+            case UnaryOp::Cos:
+            case UnaryOp::Atan:
+            case UnaryOp::InvLogit:
+              contrib = bound_of(out, depth + 1);
+              break;
+            case UnaryOp::Floor:
+            case UnaryOp::Ceil:
+            case UnaryOp::Trunc:
+            case UnaryOp::Round:
+            case UnaryOp::Not:
+            case UnaryOp::INeg:
+            case UnaryOp::IAbs:
+              contrib = 0.0;
+              break;
+            default:
+              contrib = kInf;
+              break;
+          }
+          break;
+        }
+        case OpKind::Binary: {
+          const ValueId out = m.out(uop, 0);
+          double bcast = 1.0;
+          if (v_static && lv == 1 &&
+              m.type(out).size_class == SizeClass::Static && len(m, out) > 1) {
+            bcast = (double)len(m, out);
+          } else if (!v_static || m.type(out).size_class != SizeClass::Static) {
+            break;
+          }
+          switch ((BinaryOp)uop.sub) {
+            case BinaryOp::Add:
+            case BinaryOp::Sub:
+            case BinaryOp::Fmax:
+            case BinaryOp::Fmin:
+            case BinaryOp::LogSumExp:
+              contrib = bcast * bound_of(out, depth + 1);
+              break;
+            case BinaryOp::Mul: {
+              const double scale = const_max_abs(m.in(uop, 1 - k));
+              if (std::isfinite(scale))
+                contrib = bcast * scale * bound_of(out, depth + 1);
+              break;
+            }
+            case BinaryOp::Div: {
+              if (k == 0) {
+                const double scale = const_max_inv(m.in(uop, 1));
+                if (std::isfinite(scale))
+                  contrib = bcast * scale * bound_of(out, depth + 1);
+              }
+              break;
+            }
+            default:
+              contrib = kInf;
+              break;
+          }
+          break;
+        }
+        case OpKind::Ternary: {
+          const ValueId out = m.out(uop, 0);
+          if (!v_static || m.type(out).size_class != SizeClass::Static) break;
+          const double bcast =
+              (lv == 1 && len(m, out) > 1) ? (double)len(m, out) : 1.0;
+          if ((TernaryOp)uop.sub == TernaryOp::Fma) {
+            if (k == 2) {
+              contrib = bcast * bound_of(out, depth + 1);
+            } else if (k == 0 || k == 1) {
+              const double scale = const_max_abs(m.in(uop, 1 - k));
+              if (std::isfinite(scale))
+                contrib = bcast * scale * bound_of(out, depth + 1);
+            }
+          }
+          break;
+        }
+        case OpKind::Reduce: {
+          const ValueId out = m.out(uop, 0);
+          switch ((ReduceOp)uop.sub) {
+            case ReduceOp::Sum:
+            case ReduceOp::Max:
+            case ReduceOp::Min:
+            case ReduceOp::LogSumExp:
+              contrib = bound_of(out, depth + 1);
+              break;
+            default:
+              contrib = kInf;
+              break;
+          }
+          break;
+        }
+        case OpKind::CallKernel: {
+          if ((KernelCall)uop.sub != KernelCall::Forward || uop.n_out != 1)
+            break;
+          const KernelSite& s = m.site(uop.site_id());
+          if (k < 6 && ((s.adjoint_mask >> k) & 1u) == 0) {
+            contrib = 0.0;
+            break;
+          }
+          if (s.dyn_lengths != 0) break;
+          const ValueId out = m.out(uop, 0);
+          if (!v_static || m.type(out).size_class != SizeClass::Static) break;
+          const double bcast =
+              (lv == 1 && len(m, out) > 1) ? (double)len(m, out) : 1.0;
+          switch (s.opcode) {
+            case OP_SUM_VEC:
+            case OP_SUM_ROWS:
+            case OP_MEAN:
+            case OP_LOG_SUM_EXP:
+            case OP_LOG_SUM_EXP_ROWS:
+            case OP_NEG:
+              contrib = bound_of(out, depth + 1);
+              break;
+            case OP_REDUCE_ROWS:
+              if (s.variant < (uint8_t)ReduceOp::Count_)
+                contrib = bound_of(out, depth + 1);
+              break;
+            case OP_ADD:
+            case OP_ADD_N:
+            case OP_SUB:
+            case OP_LSE2:
+              contrib = bcast * bound_of(out, depth + 1);
+              break;
+            case OP_MUL:
+              if (uop.n_in == 2) {
+                const double scale = const_max_abs(m.in(uop, 1 - k));
+                if (std::isfinite(scale))
+                  contrib = bcast * scale * bound_of(out, depth + 1);
+              }
+              break;
+            case OP_DIV:
+              if (uop.n_in == 2 && k == 0) {
+                const double scale = const_max_inv(m.in(uop, 1));
+                if (std::isfinite(scale))
+                  contrib = bcast * scale * bound_of(out, depth + 1);
+              }
+              break;
+            case OP_GATHER:
+              if (k == 0)
+                contrib = (double)len(m, out) * bound_of(out, depth + 1);
+              break;
+            default:
+              contrib = kInf;
+              break;
+          }
+          break;
+        }
+        case OpKind::Yield: {
+          const RegionId yr = I.op_region[u_oi.v];
+          const OpId owner = I.region_owner[yr.v];
+          if (owner.valid() && m.op(owner).kind == OpKind::If &&
+              k < m.op(owner).n_out) {
+            contrib = bound_of(m.out(m.op(owner), k), depth + 1);
+          }
+          break;
+        }
+        default:
+          contrib = kInf;
+          break;
+      }
+
+      if (!std::isfinite(contrib)) {
+        total = kInf;
+        break;
+      }
+      total += contrib;
+      if (!std::isfinite(total)) {
+        total = kInf;
+        break;
+      }
+    }
+
+    memo[v.v] = total;
+    return total;
+  };
+
+  return bound_of(root, 0);
+}
+
 }  // namespace
 
-int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
+int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx, FpMode fp_mode) {
   const FunctionRole role = m.functions.at(fn_idx).role;
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
       role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
     return 0;
+
+  // Safe ceiling for ny * max_seed_bound(y) in FpMode::Default: keeps
+  // scatter_sum(seed) > 200 orders of magnitude below DBL_MAX (~1.8e308).
+  constexpr double kMaxSafeSeedSum = 1e100;
 
   const FnInfo I = analyze(m, fn_idx);
   std::unordered_map<uint32_t, vector<OpId>> before;
@@ -11454,7 +11765,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
           m.type(x).size_class != SizeClass::Static || len(m, orig_idx) != ny)
         continue;
       const int64_t nx = len(m, x);
-      if (nx <= 0 || nx >= ny || !fits_i32(nx)) continue;
+      if (nx <= 0 || !fits_i32(nx)) continue;
       const double* p = const_data(m, I, orig_idx);
       if (!p) continue;
       at.resize((size_t)ny);
@@ -11477,7 +11788,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
           m.type(x).size_class != SizeClass::Static)
         continue;
       const int64_t nx = len(m, x);
-      if (nx <= 0 || nx >= ny || !fits_i32(nx)) continue;
+      if (nx <= 0 || !fits_i32(nx)) continue;
       at = gs.idata;
       bool ok = true;
       for (int64_t k = 0; ok && k < ny; ++k)
@@ -11487,18 +11798,28 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
       continue;
     }
 
-    const int64_t nx = len(m, x);
-    vector<int32_t> mark((size_t)nx, -1);
-    for (int32_t j : at) mark[(size_t)j] = 1;
-    vector<int32_t> unique_idx;
-    unique_idx.reserve((size_t)nx);
-    for (int32_t j = 0; j < (int32_t)nx; ++j) {
-      if (mark[(size_t)j] != -1) {
-        mark[(size_t)j] = (int32_t)unique_idx.size();
-        unique_idx.push_back(j);
-      }
+    // Reverse-mode safety: hoisting regroups scatter_sum(seed[i] * f'(x[idx]))
+    // into scatter_sum(seed[i]) * f'(x[j]). Inactive x has no pullback; in
+    // FpMode::Default with active x, require a structurally proven upper bound
+    // on sum_i |seed[i]| so scatter_sum(seed) cannot overflow DBL_MAX.
+    if (I.act(x) && fp_mode != FpMode::Fast) {
+      const double sb = max_seed_bound(m, fn_idx, I, y);
+      if (!std::isfinite(sb) || sb * static_cast<double>(ny) > kMaxSafeSeedSum)
+        continue;
     }
+
+    // Deduplicate referenced indices with O(ny) storage (independent of source
+    // size nx) so large tables with a small repeated subset U are admitted.
+    const int64_t nx = len(m, x);
+    vector<int32_t> unique_idx = at;
+    std::sort(unique_idx.begin(), unique_idx.end());
+    unique_idx.erase(std::unique(unique_idx.begin(), unique_idx.end()),
+                     unique_idx.end());
     const int64_t u_len = (int64_t)unique_idx.size();
+    // Profitability: full coverage (U == nx) needs no pre-gather and wins
+    // whenever U < ny; partial coverage (U < nx) adds a compact pre-gather and
+    // index remap, so require at least a 2x reduction (2 * U <= ny) to amortize
+    // the extra gather (validated on ldaK2 / ldaK5 and gather-heavy models).
     if (u_len <= 0 || u_len >= ny) continue;
     if (u_len < nx && u_len * 2 > ny) continue;
 
@@ -11552,8 +11873,11 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
       z_type.flags = m.type(y).flags;
 
       vector<double> remap_d((size_t)ny);
-      for (int64_t k = 0; k < ny; ++k)
-        remap_d[(size_t)k] = (double)mark[(size_t)at[(size_t)k]];
+      for (int64_t k = 0; k < ny; ++k) {
+        const auto it = std::lower_bound(unique_idx.begin(), unique_idx.end(),
+                                         at[(size_t)k]);
+        remap_d[(size_t)k] = (double)(it - unique_idx.begin());
+      }
       const auto c_remap =
           new_const(m, Type::vec((int32_t)ny, Elem::I32), remap_d.data());
       ins_before.push_back(c_remap.first);
@@ -11614,8 +11938,12 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
       role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
     return 0;
 
-  constexpr int64_t kMinLen = 4;
-  constexpr int kMaxExp = 32;
+  // Thresholds tuned against scalar JIT inlining vs kernel-call overhead:
+  // lengths < 4 stay scalarized inline in JIT, while exponents <= 32 bound
+  // binary exponentiation to <= 5 squarings + <= 5 multiplies per element
+  // (measured on dogs_nonhierarchical and polynomial-power models).
+  constexpr int64_t kPowIntMinLen = 4;
+  constexpr int kPowIntMaxExp = 32;
   const FnInfo I = analyze(m, fn_idx);
   int lowered = 0;
 
@@ -11653,7 +11981,7 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
     const int64_t ny = len(m, y);
     const int64_t na = len(m, a);
     const int64_t nb = len(m, b);
-    if (ny < kMinLen || na != ny || (nb != ny && nb != 1)) continue;
+    if (ny < kPowIntMinLen || na != ny || (nb != ny && nb != 1)) continue;
     if (I.act(b)) continue;
 
     const double* bp = const_data(m, I, b);
@@ -11662,7 +11990,7 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
     bool ok = true;
     for (int64_t k = 0; ok && k < nb; ++k) {
       const double d = bp[k];
-      if (!(d >= 0.0 && d <= (double)kMaxExp && std::floor(d) == d)) {
+      if (!(d >= 0.0 && d <= (double)kPowIntMaxExp && std::floor(d) == d)) {
         ok = false;
       } else {
         exps[(size_t)k] = (int32_t)d;
@@ -11670,9 +11998,10 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
     }
     if (!ok) continue;
 
+    // Variant layout: bit 0 = scalar exponent broadcast, bits 1..2 = full
+    // PowZeroBaseLaw (kPowZeroBaseGuarded / Scalar / Matrix).
     const uint8_t variant =
-        (uint8_t)((nb == 1 ? 1u : 0u) |
-                  (pow_law == kPowZeroBaseGuarded ? 2u : 0u));
+        (uint8_t)((nb == 1 ? 1u : 0u) | ((pow_law & 0x3u) << 1));
     KernelSite s;
     if (!bind_kernel_site(OP_POW_INT, variant, {ny}, ny, std::move(exps),
                           nullptr, &s))

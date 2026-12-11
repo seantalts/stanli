@@ -4130,12 +4130,7 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
 
   const uint32_t nc = fn.n_adj_cells;
   const int64_t old_entry = fn.n_adj_entry;
-  std::vector<int64_t> cell_len(nc, 0);
-  for (size_t v = 0; v < fn.val_to_adj_cell.size() && v < m.types.size(); ++v) {
-    const uint32_t c = fn.val_to_adj_cell[v];
-    if (c != kNone && c < nc)
-      cell_len[c] = std::max(cell_len[c], m.types[v].size());
-  }
+  const std::vector<int64_t> cell_len = compute_adj_cell_lengths(m, fn);
 
   auto cell_of = [&](ValueId v) -> uint32_t {
     if (v.v >= fn.val_to_adj_cell.size()) return kNone;
@@ -4191,192 +4186,58 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
     }
   }
 
-  // Collect all cells read or written by an op.
-  auto collect_reads = [&](const Op& op, std::vector<uint32_t>& out) {
-    out.clear();
-    if (op.kind == OpKind::AdjRead) {
-      if (op.n_in >= 1) {
-        const uint32_t c = cell_of(m.in(op, 0));
-        if (c != kNone) out.push_back(c);
-      }
-    } else if (op.kind == OpKind::AdjAccum &&
-               static_cast<AdjMode>(op.sub) == AdjMode::InsertPull &&
-               op.n_in >= 2) {
-      const uint32_t c = cell_of(m.in(op, 1));
-      if (c != kNone) out.push_back(c);
-    } else if (op.kind == OpKind::CallKernel &&
-               is_backward_kernel_call(op.sub)) {
-      const int n = static_cast<int>(op.law);
-      if (op.n_in >= 2 * n && (op.n_in - 2 * n) % 2 == 0) {
-        const int k_out = (op.n_in - 2 * n) / 2;
-        for (int j = 0; j < k_out; ++j) {
-          const uint32_t c = cell_of(m.in(op, 2 * n + j));
-          if (c != kNone) out.push_back(c);
-        }
-      }
-    }
-  };
-
-  auto collect_writes = [&](const Op& op,
-                            std::vector<std::pair<uint32_t, int64_t>>& out) {
-    out.clear();
-    if (op.kind == OpKind::AdjZero) {
-      if (op.n_in >= 1) {
-        const ValueId v = m.in(op, 0);
-        const uint32_t c = cell_of(v);
-        if (c != kNone) out.push_back({c, m.type(v).size()});
-      }
-    } else if (op.kind == OpKind::AdjAccum) {
-      for (int k = 0; k < op.n_in; ++k) {
-        if (!adj_writes(op, k)) continue;
-        const ValueId v = m.in(op, k);
-        const uint32_t c = cell_of(v);
-        if (c != kNone) out.push_back({c, m.type(v).size()});
-      }
-    } else if (op.kind == OpKind::CallKernel &&
-               is_backward_kernel_call(op.sub)) {
-      const KernelSite& site = m.sites[op.aux];
-      const int n = static_cast<int>(op.law);
-      const bool is_dens =
-          op.sub == static_cast<uint16_t>(KernelCall::DensityBackwardPop) ||
-          op.sub == static_cast<uint16_t>(KernelCall::DensityBackwardRead);
-      const DensityMode dm = DensityMode::of(site.variant);
-      // OP_DOT variant 1 (dot_self) writes 2*out_adj*in[0] to in_adj[0] only.
-      const int limit =
-          (!is_dens && site.opcode == OP_DOT && site.variant == 1) ? 1 : n;
-      for (int k = 0; k < limit && k < op.n_in; ++k) {
-        if (((site.adjoint_mask >> k) & 1u) == 0) continue;
-        if (is_dens && !dm.is_active(k)) continue;
-        const ValueId v = m.in(op, k);
-        const uint32_t c = cell_of(v);
-        if (c != kNone) out.push_back({c, m.type(v).size()});
-      }
-    }
-  };
-
   // Any top-level cell touched inside a nested region (For/While/If) before
   // being unconditionally overwritten at top-level must be zeroed.
-  std::vector<uint32_t> reads;
-  std::vector<std::pair<uint32_t, int64_t>> writes;
   auto mark_region_conservative = [&](auto&& self, RegionId r) -> void {
     for (OpId oi : m.regions[r.v].ops) {
       const Op op = m.op(oi);
-      collect_reads(op, reads);
-      for (uint32_t c : reads) mark_needs_zero(c);
-      collect_writes(op, writes);
-      for (const auto& w : writes) mark_needs_zero(w.first);
+      const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+      for (uint32_t c : eff.reads) mark_needs_zero(c);
+      for (const AdjOpEffects::Write& w : eff.writes) mark_needs_zero(w.cell);
       for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
     }
   };
 
-  auto can_overwrite_op =
-      [&](const Op& op,
-          const std::vector<std::pair<uint32_t, int64_t>>& ws) -> bool {
-    if ((op.flags & kCompensated) != 0 || ws.empty()) return false;
-    // Check all written cells are distinct, Untouched, and full-cell.
-    for (size_t i = 0; i < ws.size(); ++i) {
-      const uint32_t c = ws[i].first;
-      if (state[c] != kUntouched) return false;
-      if (ws[i].second != cell_len[c]) return false;
-      for (size_t j = 0; j < i; ++j)
-        if (ws[j].first == c) return false;
-    }
-    if (op.kind == OpKind::AdjAccum) {
-      if (!adj_accum_supports_overwrite(op)) return false;
-      const AdjMode mode = static_cast<AdjMode>(op.sub);
-      if (mode == AdjMode::UnaryRule) {
-        const int64_t n = m.type(m.in(op, 3)).size();
-        if (ws[0].second != n) return false;
-      } else if (mode == AdjMode::BinaryRule) {
-        const int64_t n = m.type(m.in(op, 5)).size();
-        const bool act_a = ((op.aux >> 16) & 1u) != 0;
-        const bool act_b = ((op.aux >> 17) & 1u) != 0;
-        if (act_a && (m.type(m.in(op, 0)).size() != n ||
-                      m.type(m.in(op, 2)).size() != n))
-          return false;
-        if (act_b && (m.type(m.in(op, 1)).size() != n ||
-                      m.type(m.in(op, 3)).size() != n))
-          return false;
-      } else if (mode == AdjMode::TernaryRule) {
-        const int64_t n = m.type(m.in(op, 7)).size();
-        for (int k = 0; k < 3; ++k) {
-          if (((op.aux >> (16 + k)) & 1u) == 0) continue;
-          if (m.type(m.in(op, k)).size() != n ||
-              m.type(m.in(op, 3 + k)).size() != n)
-            return false;
-        }
-      }
-      return true;
-    }
-    if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub)) {
-      const KernelSite& site = m.sites[op.aux];
-      if (site.dyn_lengths != 0) return false;
-      const bool is_dens =
-          op.sub == static_cast<uint16_t>(KernelCall::DensityBackwardPop) ||
-          op.sub == static_cast<uint16_t>(KernelCall::DensityBackwardRead);
-      if (is_dens) {
-        const int n = static_cast<int>(op.law);
-        const DensityMode dm = DensityMode::of(site.variant);
-        for (int k = 0; k < n; ++k) {
-          if (!dm.is_active(k) || ((site.adjoint_mask >> k) & 1u) == 0)
-            continue;
-          const ValueId orig = m.in(op, k);
-          if (cell_of(orig) == kNone) continue;
-          if (m.type(m.in(op, n + k)).size() != m.type(orig).size())
-            return false;
-        }
-        return true;
-      }
-      return kernel_supports_adj_overwrite(site.opcode, site.variant);
-    }
-    return false;
-  };
-
-  // Linear scan over fn.body.
+  // Linear scan over fn.body using the shared adjoint-effect decoder.
   for (OpId oi : m.regions[fn.body.v].ops) {
     const Op op = m.op(oi);
     if (op.n_regions > 0) {
-      // Check any condition/bound inputs? None are adjoint cells.
       for (int k = 0; k < op.n_regions; ++k)
         mark_region_conservative(mark_region_conservative, op.region_id(k));
       continue;
     }
-    // Check reads FIRST (handles in-place ops where out_adj == in_adj).
-    collect_reads(op, reads);
-    for (uint32_t c : reads) mark_needs_zero(c);
+    const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+    // Check reads FIRST (handles in-place ops where out_adj == in_adj and
+    // implicit compensation-cell reads).
+    for (uint32_t c : eff.reads) mark_needs_zero(c);
 
-    // Check writes.
-    if (op.kind == OpKind::AdjZero) {
-      if (op.n_in == 1 && (op.law & (kInsertRun | kAdjZeroPrefix)) == 0) {
-        const uint32_t c = cell_of(m.in(op, 0));
-        if (c != kNone && state[c] == kUntouched &&
-            m.type(m.in(op, 0)).size() == cell_len[c]) {
-          state[c] = kOverwritten;
-        } else if (c != kNone) {
-          mark_needs_zero(c);
-        }
-      } else if (op.n_in >= 1) {
-        mark_needs_zero(cell_of(m.in(op, 0)));
+    if (eff.prefix_zero_len >= 0) continue;
+    if (eff.writes.empty()) continue;
+
+    bool all_untouched = true;
+    for (const AdjOpEffects::Write& w : eff.writes) {
+      if (state[w.cell] != kUntouched) {
+        all_untouched = false;
+        break;
+      }
+    }
+
+    if (eff.unconditional_overwrite) {
+      if (eff.can_overwrite && all_untouched) {
+        for (const AdjOpEffects::Write& w : eff.writes)
+          state[w.cell] = kOverwritten;
+      } else {
+        for (const AdjOpEffects::Write& w : eff.writes) mark_needs_zero(w.cell);
       }
       continue;
     }
-    if (op.kind == OpKind::AdjAccum &&
-        static_cast<AdjMode>(op.sub) == AdjMode::Assign && op.n_in >= 1) {
-      const uint32_t c = cell_of(m.in(op, 0));
-      if (c != kNone && state[c] == kUntouched &&
-          m.type(m.in(op, 0)).size() == cell_len[c]) {
-        state[c] = kOverwritten;
-      } else if (c != kNone) {
-        mark_needs_zero(c);
-      }
-      continue;
-    }
-    collect_writes(op, writes);
-    if (can_overwrite_op(op, writes)) {
+
+    if (eff.can_overwrite && all_untouched) {
       m.or_op_flags(oi, kAdjOverwrite);
-      for (const auto& w : writes) state[w.first] = kOverwritten;
+      for (const AdjOpEffects::Write& w : eff.writes)
+        state[w.cell] = kOverwritten;
     } else {
-      for (const auto& w : writes) mark_needs_zero(w.first);
+      for (const AdjOpEffects::Write& w : eff.writes) mark_needs_zero(w.cell);
     }
   }
 

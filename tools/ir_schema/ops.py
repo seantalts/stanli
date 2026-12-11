@@ -310,6 +310,10 @@ SHORT_LOG_SUM_EXP_MAX = 8
 DIV_SAFE_GROUPING = 1
 DYN_FORWARD = 1 << 16
 DYN_RANGE = 1 << 7
+CTX_FLAGS: Tuple[Tuple[str, str, int], ...] = (
+    ("kCtxUnitSeed", "CTX_UNIT_SEED", 1 << 0),
+    ("kCtxAdjOverwrite", "CTX_ADJ_OVERWRITE", 1 << 1),
+)
 
 
 def validate_schema() -> None:

@@ -223,6 +223,13 @@ def gen_cpp() -> str:
       '              "DIV_SAFE_GROUPING must match optable.hpp");',
       f"static_assert(stanli::kDynamicRange == {_fmt_u8_expr(ops.DYN_RANGE)},",
       '              "DYN_RANGE must match kernel_types.hpp");',
+  ])
+  for cpp_name, rust_name, val in ops.CTX_FLAGS:
+    parts.append(
+        f"static_assert(stanli::{cpp_name} == {_fmt_u8_expr(val)},"
+    )
+    parts.append(f'              "{rust_name} must match kernel_types.hpp");')
+  parts.extend([
       "",
       "}  // namespace ir",
       "}  // namespace stanli",
@@ -332,6 +339,8 @@ def gen_rust() -> str:
   parts.append(f"pub const FOLD_MIN_TERMS: i64 = {ops.FOLD_MIN_TERMS};")
   parts.append(f"pub const DYN_FORWARD: i64 = {_fmt_rs_bit(ops.DYN_FORWARD)};")
   parts.append(f"pub const DYN_RANGE: u8 = {_fmt_rs_bit(ops.DYN_RANGE)};")
+  for _, rust_name, val in ops.CTX_FLAGS:
+    parts.append(f"pub const {rust_name}: u8 = {_fmt_rs_bit(val)};")
   parts.append("")
 
   parts.extend([

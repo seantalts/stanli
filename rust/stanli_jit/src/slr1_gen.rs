@@ -350,6 +350,8 @@ pub const K_COMPENSATED: u8 = OP_FLAG_COMPENSATED;
 pub const FOLD_MIN_TERMS: i64 = 256;
 pub const DYN_FORWARD: i64 = 1 << 16;
 pub const DYN_RANGE: u8 = 1 << 7;
+pub const CTX_UNIT_SEED: u8 = 1 << 0;
+pub const CTX_ADJ_OVERWRITE: u8 = 1 << 1;
 
 const _: () = assert!(K_COMPENSATED == define("STANLI_SLR1_OP_COMPENSATED") as u8);
 const _: () = assert!(CORE_LEGAL.len() == op::COUNT as usize);

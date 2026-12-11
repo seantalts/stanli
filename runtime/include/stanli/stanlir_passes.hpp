@@ -355,8 +355,14 @@ int pass_precompute_lpmf_norms(Module& m, uint32_t fn_idx,
 //   - If U < nx and 2 * U <= ny:
 //       Unary(Gather(x, idx)) -> Gather(Unary(Gather(x, unique_idx)), remap)
 // Using compact unique_idx guarantees that unreferenced elements of x are never
-// evaluated (100% NaN/domain safe). Returns the number of ops hoisted.
-int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx);
+// evaluated (100% NaN/domain safe) and admits large source tables (nx >= ny)
+// with a compact repeated subset (small U). When x is active in
+// FpMode::Default, hoisting is restricted to consumers whose backward seed is
+// structurally proven range-bounded so scatter_sum(seed) cannot overflow
+// DBL_MAX before applying the unary pullback. Returns the number of ops
+// hoisted.
+int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx,
+                                 FpMode fp_mode = FpMode::Default);
 
 // Lowers elementwise Binary.Pow / OP_POW(a, b) with vector length >= 4 and
 // constant small non-negative integer exponents (0 <= b[i] <= 32) to

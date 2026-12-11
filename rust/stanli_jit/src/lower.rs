@@ -41,10 +41,11 @@ use crate::slr1::{
     SITE_NOEXCEPT, SITE_TABLE_READ, SLR1_ENTRY_COUNT,
 };
 use crate::slr1_gen::{
-    adj, bin, call, cast, cmp, special, ternary, un, ADJ_ZERO_PREFIX, DESCENDING,
-    DIV_SAFE_GROUPING, DYN_FORWARD, DYN_RANGE, FMA_CONTRACTED, FMA_NEG_ADDEND, FMA_NEG_PRODUCT,
-    FOR_REVERSE, GATHER_RUN, IF_PUSH_BIT, INSERT_RUN, INSERT_SAVE_OLD, K_COMPENSATED,
-    LOG1P_CHECKED, LOOP_PUSH_TRIP, OP_FLAG_ADJ_OVERWRITE, RULE_NEG_ADDEND, RULE_NEG_PRODUCT,
+    adj, bin, call, cast, cmp, special, ternary, un, ADJ_ZERO_PREFIX, CTX_ADJ_OVERWRITE,
+    CTX_UNIT_SEED, DESCENDING, DIV_SAFE_GROUPING, DYN_FORWARD, DYN_RANGE, FMA_CONTRACTED,
+    FMA_NEG_ADDEND, FMA_NEG_PRODUCT, FOR_REVERSE, GATHER_RUN, IF_PUSH_BIT, INSERT_RUN,
+    INSERT_SAVE_OLD, K_COMPENSATED, LOG1P_CHECKED, LOOP_PUSH_TRIP, OP_FLAG_ADJ_OVERWRITE,
+    RULE_NEG_ADDEND, RULE_NEG_PRODUCT,
 };
 use crate::{fns, Options, ERR_BAD_IR, ERR_INTERNAL, ERR_RELOC, ERR_TOO_LARGE, ERR_UNSUPPORTED};
 use crate::{FLAG_VERIFY_IR, NO_ENTRY};
@@ -4672,7 +4673,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             ));
             for k in 0..n as usize {
                 let v = self.m.input(o, k);
-                let p = if self.len(v) == 1 {
+                let len = self.len(v);
+                let p = if len == 1 {
                     let at = (8 * (2 * n as usize + k)) as i32;
                     let m = self.vm(v);
                     let x = self.ld(m, Ix::C(0));
@@ -5514,12 +5516,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         let backward = o.sub == CALL_BACKWARD_POP || o.sub == CALL_BACKWARD_READ;
         let v8 = self.b.ins().iconst(types::I8, variant as i64);
         self.b.ins().store(mem(), v8, ctx, o_.ctx_variant as i32);
-        let uflags = (if unit_seed != 0 { 1i64 } else { 0 })
-            | (if o.flags & OP_FLAG_ADJ_OVERWRITE != 0 {
-                2
-            } else {
-                0
-            });
+        let uflags = (if unit_seed != 0 {
+            CTX_UNIT_SEED as i64
+        } else {
+            0
+        }) | (if o.flags & OP_FLAG_ADJ_OVERWRITE != 0 {
+            CTX_ADJ_OVERWRITE as i64
+        } else {
+            0
+        });
         if uflags != 0 {
             let uv = self.b.ins().iconst(types::I8, uflags);
             self.b.ins().store(mem(), uv, ctx, o_.ctx_unit_seed as i32);

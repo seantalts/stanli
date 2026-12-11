@@ -6610,6 +6610,123 @@ void test_hoist_unary_past_gather() {
     check_parity("hoist_unary_partial_domain_safe", before, after,
                  {{-5.0, -1.0, 0.5, 1.5, 2.5, -3.0, 0.0, 0.0}}, 1e-13, true);
   }
+
+  // 3. Reverse-mode scatter overflow regression (Codex #1):
+  //    x = [1e308, 1e308], idx = [0, 0, 1, 1],
+  //    target += sum(1e308 * (log(gather(x, idx)) - log(1e308))).
+  //    Hoisting would overflow scatter_sum(1e308 + 1e308) -> inf before /1e308.
+  //    Must NOT hoist active x in FpMode::Default; both interpreter and JIT
+  //    must return lp = 0.0 and grad = [2.0, 2.0].
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(2));
+      const ValueId idx = b.constant_ivec({0, 0, 1, 1});
+      const ValueId g = b.gather(x, idx);
+      const ValueId lg = b.unary(UnaryOp::Log, g);
+      const ValueId c_log =
+          b.constant_vec(std::vector<double>(4, std::log(1e308)));
+      const ValueId diff = b.binary(BinaryOp::Sub, lg, c_log);
+      const ValueId c_scale = b.constant_vec(std::vector<double>(4, 1e308));
+      const ValueId prod = b.binary(BinaryOp::Mul, c_scale, diff);
+      b.target_add(b.reduce(ReduceOp::Sum, prod));
+    });
+    Prog after_def = before;
+    const int hoisted_def = pass_hoist_unary_past_gather(
+        after_def.m, after_def.fn, FpMode::Default);
+    expect_count("huge-seed active hoist refused in Default", hoisted_def, 0);
+
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(after_def, native, &ran);
+      if (native && !ran) continue;
+      const Outcome out = evaluate(*c, {1e308, 1e308});
+      const std::string tag =
+          native ? "gather_overflow_jit" : "gather_overflow_interp";
+      expect_true(tag + ": no throw", !out.threw);
+      expect_true(tag + ": lp == 0", out.lp == 0.0);
+      expect_true(tag + ": grad size 2", out.grad.size() == 2);
+      if (out.grad.size() == 2) {
+        expect_true(tag + ": grad[0] == 2.0", out.grad[0] == 2.0);
+        expect_true(tag + ": grad[1] == 2.0", out.grad[1] == 2.0);
+      }
+    }
+
+    // FpMode::Fast permits hoisting even with large constant multiplier.
+    Prog after_fast = before;
+    const int hoisted_fast =
+        pass_hoist_unary_past_gather(after_fast.m, after_fast.fn, FpMode::Fast);
+    expect_count("huge-seed active hoist allowed in Fast", hoisted_fast, 1);
+  }
+
+  // 4. Inactive source x with huge seed is always safe in FpMode::Default
+  //    (no reverse-mode pullback on x), and active x with LogSumExp consumer
+  //    (as in ldaK2 / ldaK5) is proven bounded and hoisted in Default.
+  {
+    const Prog inactive_p = build([](Builder& b) {
+      const ValueId p = b.param(Type::scalar());
+      const ValueId x = b.constant_vec({1.0, 2.0});
+      const ValueId idx = b.constant_ivec({0, 0, 1, 1, 0, 1});
+      const ValueId g = b.gather(x, idx);
+      const ValueId lg = b.unary(UnaryOp::Log, g);
+      const ValueId scaled =
+          b.binary(BinaryOp::Mul, lg, b.broadcast(p, Type::vec(6)));
+      b.target_add(b.reduce(ReduceOp::Sum, scaled));
+    });
+    Prog after = inactive_p;
+    expect_count(
+        "inactive x hoists in Default",
+        pass_hoist_unary_past_gather(after.m, after.fn, FpMode::Default), 1);
+
+    const Prog lse_p = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(4));
+      std::vector<int32_t> idx_v;
+      for (int k = 0; k < 20; ++k) idx_v.push_back(k % 4);
+      const ValueId g = b.gather(x, b.constant_ivec(idx_v));
+      const ValueId lg = b.unary(UnaryOp::Log, g);
+      b.target_add(b.reduce(ReduceOp::LogSumExp, lg));
+    });
+    Prog after_lse = lse_p;
+    expect_count("active LogSumExp consumer hoists in Default",
+                 pass_hoist_unary_past_gather(after_lse.m, after_lse.fn,
+                                              FpMode::Default),
+                 1);
+    check_parity("hoist_unary_lse_default", lse_p, after_lse,
+                 {{0.2, 0.3, 0.1, 0.4}, {1.2, 0.5, 2.3, 0.7}}, 1e-13, true);
+  }
+
+  // 5. General U-based admission when nx >= ny (Codex #7):
+  //    large source table (nx = 64) with small repeated subset U = 3 (2*U <=
+  //    20) must be admitted and never evaluate unreferenced negative/zero
+  //    elements.
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(64));
+      std::vector<int32_t> idx_v;
+      const int32_t subset[3] = {5, 31, 60};
+      for (int k = 0; k < 20; ++k) idx_v.push_back(subset[k % 3]);
+      const ValueId g = b.gather(x, b.constant_ivec(idx_v));
+      const ValueId y = b.unary(UnaryOp::Log, g);
+      b.target_add(b.reduce(ReduceOp::Sum, y));
+    });
+    Prog after = before;
+    expect_count(
+        "nx >= ny compact subset hoisted",
+        pass_hoist_unary_past_gather(after.m, after.fn, FpMode::Default), 1);
+    int64_t unary_len = -1;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op& op = after.m.op(oi);
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log)
+        unary_len = after.m.type(after.m.out(op, 0)).size();
+    }
+    expect_true("nx >= ny compact subset Log shrinks to len 3", unary_len == 3);
+    std::vector<double> pt(64, -7.0);
+    pt[0] = 0.0;
+    pt[5] = 0.5;
+    pt[31] = 1.75;
+    pt[60] = 3.25;
+    check_parity("hoist_unary_nx_ge_ny_compact", before, after, {pt}, 1e-13,
+                 true);
+  }
 }
 
 void test_lower_pow_int() {
