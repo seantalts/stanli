@@ -1459,6 +1459,58 @@ void test_ad_many_settles_inside_if_and_while() {
   }
 }
 
+// Regression for sync_comp_cells: a multi-destination kCompensated op inside an
+// outer >= kFoldMinTerms (256) loop writes both an outer scalar parameter `b`
+// (folded by the outer loop) and a loop-local scalar `s` (folded by an inner
+// >= kFoldMinTerms loop). `s`'s compensation cell must be initialized before
+// the outer-loop op and not clobbered before the inner loop.
+void test_comp_cell_multi_dest_outer_and_inner_loop() {
+  using namespace stanli::ir;
+  for (bool joint : {true, false}) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId a = b.param(Type::scalar());
+    const ValueId bp = b.param(Type::scalar());
+    b.for_loop(
+        b.constant_i32(1), b.constant_i32(260), {},
+        [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId fi = b.cast(CastOp::ToF64, i);
+          const ValueId s =
+              b.unary(UnaryOp::Square, b.binary(BinaryOp::Add, a, fi));
+          const auto acc = b.for_loop(
+              b.constant_i32(1), b.constant_i32(260), {b.constant(0.0)},
+              [&](ValueId j, const std::vector<ValueId>& c) {
+                const ValueId fj = b.cast(CastOp::ToF64, j);
+                const ValueId t = b.binary(
+                    BinaryOp::Mul,
+                    b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, fj, s)), bp);
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], t)};
+              });
+          // Multi-destination op writing both s and bp outside inner
+          // loop (visited before inner loop in reverse sweep).
+          const ValueId comb =
+              b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, s, bp), acc[0]);
+          b.target_add(comb);
+          return std::vector<ValueId>{};
+        });
+    AdOptions opt;
+    opt.joint = joint;
+    const AdResult ad = build_reverse_ad(m, fn, opt);
+    const std::string tag = joint ? "joint" : "split";
+    expect_valid(m, IrStage::PostAD,
+                 "multi-dest comp_cell (" + tag + ") PostAD");
+    const uint32_t chk_fn = joint ? ad.fwdbwd_fn : ad.bwd_fn;
+    int comp_count = 0;
+    for (uint32_t cc : m.functions[chk_fn].comp_cell)
+      if (cc != kNone) ++comp_count;
+    expect(comp_count >= 2,
+           "multi-dest comp_cell (" + tag + ") allocated >= 2 comp cells");
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "multi-dest comp_cell (" + tag + ") Core");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1475,6 +1527,7 @@ int main() {
   test_inplace_kernel_adj_aliasing_verify();
   test_adj_overwrite_and_definite_init_verify();
   test_ad_many_settles_inside_if_and_while();
+  test_comp_cell_multi_dest_outer_and_inner_loop();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;
