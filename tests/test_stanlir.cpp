@@ -3705,6 +3705,83 @@ void test_block_simd_parity() {
       expect_true("local_alias JIT lp == 192", fj.lp == 192.0);
     }
   }
+
+  // 8. Multi-element outer cell overlapping a local scalar cell (dst len 2 at
+  //    offset 0..1 overlapping local z len 1 at offset 0) must fall back to
+  //    scalar execution in exec_block_for and agree with JIT (lp == 64,
+  //    adj == [1, 64, 0]).
+  {
+    constexpr int N = 64;
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    const ValueId dst = b.param(Type::vec(2));
+    const ValueId one = b.constant(1.0);
+    ValueId z{}, q{};
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 z = b.binary(BinaryOp::Add, xi, one);
+                 q = b.binary(BinaryOp::Add, xi, one);
+                 b.emit(OpKind::AdjZero, 0, {z}, {});
+                 b.emit(OpKind::AdjZero, 0, {q}, {});
+                 b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {dst, one},
+                        {});
+                 b.target_add(b.emit1(OpKind::AdjRead, 0, {z}, Type::scalar()));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    Function& fn = m.functions[fn_idx];
+    fn.val_to_adj_cell.assign(m.types.size(), kNone);
+    fn.val_to_adj_cell[z.v] = 0;
+    fn.val_to_adj_cell[dst.v] = 1;
+    fn.val_to_adj_cell[q.v] = 2;
+    fn.adj_cell_offset = {0, 0, 2};
+    fn.n_adj_cells = 3;
+    fn.n_adj = 3;
+    layout_values(m);
+
+    std::vector<double> vals_i((size_t)m.n_vals, 0.0);
+    std::vector<double> adj_i(3, 0.0);
+    IrFrame fi;
+    fi.vals = vals_i.data();
+    fi.n_vals = m.n_vals;
+    fi.adj = adj_i.data();
+    fi.n_adj = fn.n_adj;
+    fi.pool = m.pool.data();
+    fi.fns = stanli_jit_default_fns();
+    expect_true("multi_elem_local_overlap interp rc == 0",
+                interpret(m, fn_idx, fi) == 0);
+    expect_true("multi_elem_local_overlap interp lp == 64", fi.lp == 64.0);
+    expect_true("multi_elem_local_overlap interp adj",
+                adj_i[0] == 1.0 && adj_i[1] == 64.0 && adj_i[2] == 0.0);
+
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = fn_idx;
+      auto code = JitRunner::compile(m, e, pol, "multi_elem_local_overlap");
+      expect_true("multi_elem_local_overlap JIT compiles",
+                  code && code->compiled());
+      std::vector<double> vals_j = vals_i;
+      std::vector<double> adj_j(3, 0.0);
+      IrFrame fj;
+      fj.vals = vals_j.data();
+      fj.n_vals = m.n_vals;
+      fj.adj = adj_j.data();
+      fj.n_adj = fn.n_adj;
+      fj.pool = m.pool.data();
+      fj.fns = stanli_jit_default_fns();
+      expect_true("multi_elem_local_overlap JIT rc == 0",
+                  code->run(m, fn_idx, fj) == 0);
+      expect_true("multi_elem_local_overlap JIT lp == 64", fj.lp == 64.0);
+      expect_true("multi_elem_local_overlap JIT adj",
+                  adj_j[0] == 1.0 && adj_j[1] == 64.0 && adj_j[2] == 0.0);
+    }
+  }
 }
 
 int main() {

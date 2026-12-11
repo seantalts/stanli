@@ -1848,7 +1848,10 @@ int32_t ExecT<kBlk, kProf>::exec_for(OpId oi, const Op& op) {
           (op.law & kForReverse)
               ? (int64_t)V(in(op, 0))[0]
               : (int64_t)V(in(op, 1))[0] - (int64_t)V(in(op, 0))[0] + 1;
-      if (trip >= kMinBlockTrips) return exec_block_for(oi, op);
+      if (trip >= kMinBlockTrips) {
+        const int32_t rc = exec_block_for(oi, op);
+        if (rc >= 0) return rc;
+      }
     }
   }
   const Region& body = m_.region(op, 0);
@@ -3138,6 +3141,14 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
     const auto cell_off = [&](ValueId v) -> int64_t {
       return fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
     };
+    std::vector<std::pair<int64_t, int64_t>> multi_ranges;
+    const auto record_multi = [&](ValueId v) {
+      const int64_t sz = m_.types[v.v].size();
+      if (sz > 1) {
+        const int64_t off = cell_off(v);
+        multi_ranges.push_back({off, off + sz});
+      }
+    };
     std::vector<uint32_t>& rs = b.regions;
     rs.assign(1, op.first_region);
     while (!rs.empty()) {
@@ -3147,11 +3158,15 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
         const Op x = m_.op(oi);
         for (int k = 0; k < x.n_regions; ++k)
           rs.push_back(x.first_region + (uint32_t)k);
+        if (x.kind == OpKind::AdjZero && x.n_in >= 1 && has_cell(in(x, 0))) {
+          record_multi(in(x, 0));
+        }
         if (x.kind == OpKind::AdjRead && has_cell(in(x, 0))) {
           const ValueId v = in(x, 0);
           const int64_t off = cell_off(v);
+          record_multi(v);
           read_offs.push_back(off);
-          if (b.coff[v.v] < 0) {
+          if (b.coff[v.v] < 0 && m_.types[v.v].size() == 1) {
             for (const auto& [co, to] : b.local_cells) {
               if (co == off) {
                 b.coff[v.v] = to;
@@ -3168,18 +3183,25 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
             if (adj_writes(x, k) && has_cell(in(x, k))) {
               const ValueId v = in(x, k);
               const int64_t off = cell_off(v);
+              record_multi(v);
               if (no_shadow_op) read_offs.push_back(off);
               added.push_back(v);
             }
         }
       }
     }
+    // If any multi-element cell overlaps a local scalar cell, the local tile
+    // would alias part of the outer cell; fall back to the scalar loop.
+    for (const auto& [lo_r, hi_r] : multi_ranges)
+      for (const auto& [co, to] : b.local_cells)
+        if (lo_r <= co && co < hi_r) return -1;
     for (const auto& [co, to] : b.local_cells) read_offs.push_back(co);
     std::sort(read_offs.begin(), read_offs.end());
     // Any outer offset written through two distinct ValueIds stays unshadowed
     // (runs via kLater in exact trip order).
     for (ValueId v : added) {
       if (b.coff[v.v] >= 0) continue;
+      if (m_.types[v.v].size() != 1) continue;
       const int64_t off = cell_off(v);
       bool matched_local = false;
       for (const auto& [co, to] : b.local_cells) {
@@ -3191,8 +3213,14 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
         }
       }
       if (matched_local) continue;
-      if (std::binary_search(read_offs.begin(), read_offs.end(), off) ||
-          m_.types[v.v].size() != 1)
+      bool overlaps_multi = false;
+      for (const auto& [lo_r, hi_r] : multi_ranges)
+        if (lo_r <= off && off < hi_r) {
+          overlaps_multi = true;
+          break;
+        }
+      if (overlaps_multi ||
+          std::binary_search(read_offs.begin(), read_offs.end(), off))
         continue;
       if (std::find(shadow_offs.begin(), shadow_offs.end(), off) !=
           shadow_offs.end())
