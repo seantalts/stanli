@@ -840,7 +840,7 @@ def emit_variant(fam, el, vid, hoist, L):
 
 
 HEX = re.compile(r'-?0x[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?p[+-]?\d+')
-UNARY_PACKET = {1: "block_exp", 2: "block_log"}
+UNARY_PACKET = {1: "block_exp", 2: "block_log", 29: "block_log1m"}
 # Packet forms whose op carries an aux: (UnaryOp, aux) -> function.
 UNARY_PACKET_AUX = {(3, 1): "block_log1p"}   # Log1p, kLog1pChecked
 # Packet forms for scalar unary table opcodes (UnaryOp::Table).

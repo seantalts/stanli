@@ -134,9 +134,6 @@ using PrologueFn = void (*)(const double* x, double* pre);
 [[gnu::noinline]] inline void block_log(const double* in, double* out, int nb) {
   for (int i = 0; i < nb; ++i) out[i] = std::log(in[i]);
 }
-[[gnu::noinline]] inline void block_exp(const double* in, double* out, int nb) {
-  for (int i = 0; i < nb; ++i) out[i] = std::exp(in[i]);
-}
 #else
 [[gnu::noinline]] inline void block_log(const double* in, double* out, int nb) {
   if (nb == kB) {
@@ -147,6 +144,7 @@ using PrologueFn = void (*)(const double* x, double* pre);
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log();
 }
+#endif
 [[gnu::noinline]] inline void block_exp(const double* in, double* out, int nb) {
   if (nb == kB) {
     Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
@@ -156,7 +154,6 @@ using PrologueFn = void (*)(const double* x, double* pre);
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).exp();
 }
-#endif
 
 // log1p of a block's lanes through Eigen's packet log1p. Stan Math's log1p
 // (aux kLog1pChecked) throws for x < -1: when a lane is below, the lanes run
@@ -170,6 +167,28 @@ using PrologueFn = void (*)(const double* x, double* pre);
       out[i] = ir::unary_value_of<ir::UnaryOp::Log1p>(ir::kLog1pChecked, in[i]);
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
+}
+
+// log1m of a block's lanes through Eigen's packet log1p(-x). Stan Math's
+// log1m throws for x > 1: when a lane is above, the lanes run the scalar op
+// in order, which raises the first one's error.
+[[gnu::noinline]] inline void block_log1m(const double* in, double* out,
+                                          int nb) {
+  bool above = false;
+  for (int i = 0; i < nb; ++i) above |= in[i] > 1.0;
+  if (above)
+    for (int i = 0; i < nb; ++i)
+      out[i] = ir::unary_value_of<ir::UnaryOp::Log1m>(0u, in[i]);
+  alignas(64) double neg[kB];
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) neg[i] = -in[i];
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(neg).log1p();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(neg, nb).log1p();
 }
 
 // Branchless log1p_exp of a block's lanes: fmax(x, 0) + log1p(exp(-fabs(x))),

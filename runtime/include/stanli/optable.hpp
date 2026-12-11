@@ -297,22 +297,13 @@ namespace stanli {
   X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3, 3)   \
   X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)
 
-#define STANLI_SCALAR_DENSITY_LIST_REST_A(X)                         \
-  X(OP_CHI_SQUARE_LPDF, chi_square_lpdf, 2, 2)                       \
-  X(OP_INV_CHI_SQUARE_LPDF, inv_chi_square_lpdf, 2, 2)               \
-  X(OP_SCALED_INV_CHI_SQUARE_LPDF, scaled_inv_chi_square_lpdf, 3, 2) \
-  X(OP_FRECHET_LPDF, frechet_lpdf, 3, 2)                             \
-  X(OP_GUMBEL_LPDF, gumbel_lpdf, 3, 2)                               \
-  X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3, 2)                     \
-  X(OP_PARETO_LPDF, pareto_lpdf, 3, 2)                               \
-  X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4, 2)                     \
+#define STANLI_SCALAR_DENSITY_LIST_REST_A(X)     \
+  X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4, 2) \
   X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)
 
 #define STANLI_SCALAR_DENSITY_LIST_REST_B(X) \
   X(OP_STUDENT_T_LPDF, student_t_lpdf, 4, 3) \
-  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)   \
-  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2) \
-  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2)
+  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)
 
 // The densities whose kernel comes from the Stan standard library
 // (runtime/stdlib, kernels/stdlib_densities.cpp) rather than from an
@@ -325,7 +316,16 @@ namespace stanli {
   X(OP_EXPONENTIAL_LPDF, exponential_lpdf, 2, 3)                         \
   X(OP_DOUBLE_EXP_LPDF, double_exponential_lpdf, 3, 3)                   \
   X(OP_LOGISTIC_LPDF, logistic_lpdf, 3, 3)                               \
-  X(OP_UNIFORM_LPDF, uniform_lpdf, 3, 3)
+  X(OP_UNIFORM_LPDF, uniform_lpdf, 3, 3)                                 \
+  X(OP_CHI_SQUARE_LPDF, chi_square_lpdf, 2, 2)                           \
+  X(OP_INV_CHI_SQUARE_LPDF, inv_chi_square_lpdf, 2, 2)                   \
+  X(OP_SCALED_INV_CHI_SQUARE_LPDF, scaled_inv_chi_square_lpdf, 3, 2)     \
+  X(OP_FRECHET_LPDF, frechet_lpdf, 3, 2)                                 \
+  X(OP_GUMBEL_LPDF, gumbel_lpdf, 3, 2)                                   \
+  X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3, 2)                         \
+  X(OP_PARETO_LPDF, pareto_lpdf, 3, 2)                                   \
+  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)                               \
+  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2)
 
 // Densities whose scalar (N == 1) calls inline into High-stage StanLIR from
 // runtime/stdlib/<base>.stan while N > 1 calls keep their existing kernels
@@ -361,7 +361,16 @@ namespace stanli {
   X(gamma_lpdf, First, y, alpha, beta)                          \
   X(beta_lpdf, AfterEmpty, y, alpha, beta)                      \
   X(lognormal_lpdf, First, y, mu, sigma)                        \
-  X(cauchy_lpdf, AfterBoth, y, mu, sigma)
+  X(cauchy_lpdf, AfterBoth, y, mu, sigma)                       \
+  X(chi_square_lpdf, First, y, nu)                              \
+  X(inv_chi_square_lpdf, First, y, nu)                          \
+  X(scaled_inv_chi_square_lpdf, First, y, nu, s)                \
+  X(frechet_lpdf, First, y, alpha, sigma)                       \
+  X(gumbel_lpdf, First, y, mu, beta)                            \
+  X(loglogistic_lpdf, First, y, alpha, beta)                    \
+  X(pareto_lpdf, AfterEmpty, y, y_min, alpha)                   \
+  X(rayleigh_lpdf, First, y, sigma)                             \
+  X(beta_proportion_lpdf, AfterEmpty, y, mu, kappa)
 
 // First: before both returns. AfterEmpty: after the return for an empty
 // argument, before the propto one. AfterBoth: after both.

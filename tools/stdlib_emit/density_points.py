@@ -74,6 +74,42 @@ def terms_of(fam, x):
     if fam == "uniform":
         y, a, b = x
         return [-mp.log(b - a)]
+    if fam == "chi_square":
+        y, nu = x
+        return [-nu * mp.log(2) / 2 - mp.loggamma(nu / 2),
+                (nu / 2 - 1) * mp.log(y), -y / 2]
+    if fam == "inv_chi_square":
+        y, nu = x
+        return [-nu * mp.log(2) / 2 - mp.loggamma(nu / 2),
+                -(nu / 2 + 1) * mp.log(y), -mpf("0.5") / y]
+    if fam == "scaled_inv_chi_square":
+        y, nu, s = x
+        h = nu / 2
+        return [h * mp.log(h) - mp.loggamma(h), nu * mp.log(s),
+                -(h + 1) * mp.log(y), -h * s * s / y]
+    if fam == "frechet":
+        y, a, s = x
+        return [mp.log(a), -(a + 1) * mp.log(y), a * mp.log(s),
+                -(s / y) ** a]
+    if fam == "gumbel":
+        y, m, b = x
+        z = (y - m) / b
+        return [-mp.log(b), -z, -mp.exp(-z)]
+    if fam == "loglogistic":
+        y, a, b = x
+        return [mp.log(b), -b * mp.log(a),
+                (b - 1) * mp.log(y), -2 * mp.log1p((y / a) ** b)]
+    if fam == "pareto":
+        y, ym, a = x
+        return [mp.log(a), -(a + 1) * mp.log(y), a * mp.log(ym)]
+    if fam == "rayleigh":
+        y, s = x
+        return [mp.log(y), -2 * mp.log(s), -mpf("0.5") * (y / s) ** 2]
+    if fam == "beta_proportion":
+        y, m, k = x
+        mk = m * k
+        return [mp.loggamma(k), -mp.loggamma(mk) - mp.loggamma(k - mk),
+                (mk - 1) * mp.log(y) + (k - mk - 1) * mp.log1p(-y)]
     raise KeyError(fam)
 
 
@@ -102,6 +138,19 @@ FAMILIES = {
     "logistic": (("real", "real", "pos"), (0.4, 0.1, 1.1), [(0, 1, "diff")], []),
     # y is moved inside [alpha, beta] where a point leaves it outside (jobs).
     "uniform": (("real", "real", "real"), (0.4, -0.5, 1.5), [(2, 1, "diff")], []),
+    "chi_square": (("pos", "shape"), (1.5, 3.0), [], [1]),
+    "inv_chi_square": (("pos", "shape"), (1.5, 3.0), [], [1]),
+    "scaled_inv_chi_square": (("pos", "shape", "pos"), (1.5, 3.0, 1.2),
+                              [(0, 2, "ratio")], [1]),
+    "frechet": (("pos", "shape", "pos"), (1.5, 2.0, 1.2),
+                [(0, 2, "ratio")], [1]),
+    "gumbel": (("real", "real", "pos"), (0.4, 0.1, 1.1), [(0, 1, "diff")], []),
+    "loglogistic": (("pos", "pos", "shape"), (1.5, 1.2, 2.0),
+                    [(0, 1, "ratio")], [2]),
+    "pareto": (("above", "pos", "shape"), (2.5, 1.2, 1.7),
+               [(0, 1, "above")], [2]),
+    "rayleigh": (("pos", "pos"), (1.5, 1.2), [(0, 1, "ratio")], []),
+    "beta_proportion": (("unit", "unit", "shape"), (0.4, 0.3, 5.0), [], [2]),
 }
 MAGS = {"pos": POS, "real": REAL, "shape": SHAPE, "unit": UNIT, "above": POS}
 
@@ -143,13 +192,14 @@ def candidates(fam):
                         x[k] = sv
                 pts.append(("near" if sv is None else "near_shape", tuple(x)))
     # Large shapes with large |log y| for the positive-y families.
-    if roles[0] == "pos" and shapes:
+    if roles[0] == "pos" and shapes and pairs:
+        scale_idx = pairs[0][1]
         for yv, sv in itertools.product([1e-12, 1e-8, 1e8, 1e12],
                                         [20.0, 100.0, 200.0]):
             for d in (-3e-5, 3e-5):
                 x = list(base)
                 x[0] = yv
-                x[2] = yv * (1 + d)
+                x[scale_idx] = yv * (1 + d)
                 x[shapes[0]] = sv
                 pts.append(("log_y", tuple(x)))
     # The edge of the support: y near 0 (including subnormals).
@@ -237,6 +287,8 @@ def jobs():
                 continue
             seen.add(key)
             if fam == "pareto_type_2" and not x[0] > x[1]:
+                continue
+            if fam == "pareto" and not (x[1] > 0 and x[0] >= x[1]):
                 continue
             out.append((fam, region, x))
     return out

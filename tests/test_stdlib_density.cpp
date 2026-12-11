@@ -364,6 +364,172 @@ struct Uniform {
             {{0.0}, {0.25}, {0.25}}};
   }
 };
+struct ChiSquare {
+  static constexpr const char* kName = "chi_square";
+  static constexpr uint16_t kOp = OP_CHI_SQUARE_LPDF;
+  static constexpr int K = 2;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::chi_square_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {0.3, 0.3}, hi[K] = {3.0, 5.0};
+  static In tail() { return {}; }
+  static In outside() { return {}; }
+  static std::vector<In> bad() {
+    return {{{1.0, -0.5}, {2.0}},
+            {{NAN}, {2.0}},
+            {{1.0}, {0.0}},
+            {{1.0}, {2.0, INFINITY}}};
+  }
+};
+struct InvChiSquare {
+  static constexpr const char* kName = "inv_chi_square";
+  static constexpr uint16_t kOp = OP_INV_CHI_SQUARE_LPDF;
+  static constexpr int K = 2;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::inv_chi_square_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {0.3, 0.3}, hi[K] = {3.0, 5.0};
+  static In tail() { return {}; }
+  static In outside() { return {{1.0, 0.0}, {2.0}}; }
+  static std::vector<In> bad() {
+    return {{{1.0}, {0.0}},
+            {{1.0}, {2.0, INFINITY}},
+            {{1.0, NAN}, {2.0}},
+            {{-1.0}, {2.0, -1.0}}};
+  }
+};
+struct ScaledInvChiSquare {
+  static constexpr const char* kName = "scaled_inv_chi_square";
+  static constexpr uint16_t kOp = OP_SCALED_INV_CHI_SQUARE_LPDF;
+  static constexpr int K = 3;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::scaled_inv_chi_square_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {0.3, 0.3, 0.3}, hi[K] = {3.0, 5.0, 3.0};
+  static In tail() { return {}; }
+  static In outside() { return {{1.0, 0.0}, {2.0}, {1.5}}; }
+  static std::vector<In> bad() {
+    return {{{1.0, NAN}, {2.0}, {1.5}},
+            {{1.0}, {0.0}, {1.5}},
+            {{1.0}, {2.0}, {1.5, INFINITY}},
+            {{-1.0}, {2.0}, {1.5, 0.0}}};
+  }
+};
+struct Frechet {
+  static constexpr const char* kName = "frechet";
+  static constexpr uint16_t kOp = OP_FRECHET_LPDF;
+  static constexpr int K = 3;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::frechet_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {0.3, 0.3, 0.3}, hi[K] = {3.0, 3.0, 3.0};
+  static In tail() { return {}; }
+  static In outside() { return {}; }
+  static std::vector<In> bad() {
+    return {{{1.0, 0.0}, {1.5}, {2.0}},
+            {{NAN}, {1.5}, {2.0}},
+            {{1.0}, {-1.5}, {2.0}},
+            {{1.0}, {1.5, INFINITY}, {2.0}},
+            {{1.0}, {1.5}, {0.0, 1.0}}};
+  }
+};
+struct Gumbel {
+  static constexpr const char* kName = "gumbel";
+  static constexpr uint16_t kOp = OP_GUMBEL_LPDF;
+  static constexpr int K = 3;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::gumbel_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {-2.0, -1.0, 0.3}, hi[K] = {2.0, 1.0, 2.0};
+  static In tail() { return {}; }
+  static In outside() { return {}; }
+  static std::vector<In> bad() {
+    return {{{1.0, NAN}, {0.5}, {1.0}},
+            {{1.0}, {0.5, INFINITY}, {1.0}},
+            {{1.0}, {-INFINITY}, {1.0}},
+            {{1.0}, {0.5}, {1.0, 0.0}},
+            {{1.0}, {0.5}, {-1.0}}};
+  }
+};
+struct Loglogistic {
+  static constexpr const char* kName = "loglogistic";
+  static constexpr uint16_t kOp = OP_LOGLOGISTIC_LPDF;
+  static constexpr int K = 3;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::loglogistic_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {0.3, 0.3, 0.3}, hi[K] = {3.0, 3.0, 3.0};
+  static In tail() { return {}; }
+  static In outside() { return {}; }
+  static std::vector<In> bad() {
+    return {{{1.0, 0.0}, {1.5}, {2.0}},
+            {{INFINITY}, {1.5}, {2.0}},
+            {{1.0}, {0.0, 1.5}, {2.0}},
+            {{1.0}, {INFINITY}, {2.0}},
+            {{1.0}, {1.5}, {2.0, -1.0}}};
+  }
+};
+struct Pareto {
+  static constexpr const char* kName = "pareto";
+  static constexpr uint16_t kOp = OP_PARETO_LPDF;
+  static constexpr int K = 3;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::pareto_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {2.0, 0.3, 0.3}, hi[K] = {5.0, 1.8, 3.0};
+  static In tail() { return {}; }
+  static In outside() { return {{2.0, 0.5}, {1.0}, {2.0}}; }
+  static std::vector<In> bad() {
+    return {{{2.0, NAN}, {1.0}, {2.0}},
+            {{2.0}, {0.0}, {2.0}},
+            {{2.0}, {1.0, INFINITY}, {2.0}},
+            {{2.0}, {1.0}, {0.0, 2.0}},
+            {{2.0}, {1.0}, {INFINITY}}};
+  }
+};
+struct Rayleigh {
+  static constexpr const char* kName = "rayleigh";
+  static constexpr uint16_t kOp = OP_RAYLEIGH_LPDF;
+  static constexpr int K = 2;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::rayleigh_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {0.3, 0.3}, hi[K] = {3.0, 3.0};
+  static In tail() { return {}; }
+  static In outside() { return {}; }
+  static std::vector<In> bad() {
+    return {{{1.0}, {0.0}},
+            {{1.0}, {2.0, -1.0}},
+            {{1.0, 0.0}, {2.0}},
+            {{NAN}, {2.0}}};
+  }
+};
+struct BetaProportion {
+  static constexpr const char* kName = "beta_proportion";
+  static constexpr uint16_t kOp = OP_BETA_PROPORTION_LPDF;
+  static constexpr int K = 3;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::beta_proportion_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {0.05, 0.05, 0.3}, hi[K] = {0.95, 0.95, 5.0};
+  static In tail() { return {}; }
+  static In outside() { return {}; }
+  static std::vector<In> bad() {
+    return {{{0.5}, {0.0}, {2.0}},      {{0.5}, {0.5, 1.0}, {2.0}},
+            {{0.5}, {1.5}, {2.0}},      {{0.5}, {0.5}, {0.0, 2.0}},
+            {{0.5}, {0.5}, {INFINITY}}, {{0.5, -0.1}, {0.5}, {2.0}},
+            {{1.1}, {0.5}, {2.0}},      {{NAN}, {0.5}, {2.0}}};
+  }
+};
 
 std::string show(const Call& c) {
   if (!c.error.empty()) return "'" + c.error + "'";
@@ -783,6 +949,18 @@ void test_overflow_to_neg_inf() {
       {"logistic -z overflow", OP_LOGISTIC_LPDF, {{-1e300}, {0.0}, {1e-20}}},
       {"logistic y-mu overflow", OP_LOGISTIC_LPDF, {{-1e308}, {1e308}, {1.0}}},
       {"exponential y = inf", OP_EXPONENTIAL_LPDF, {{INFINITY}, {2.0}}},
+      {"inv_chi_square subnormal y", OP_INV_CHI_SQUARE_LPDF, {{1e-310}, {2.0}}},
+      {"scaled_inv_chi_square huge s^2/y",
+       OP_SCALED_INV_CHI_SQUARE_LPDF,
+       {{1e-200}, {2.0}, {1e200}}},
+      {"frechet (sigma/y)^alpha overflow",
+       OP_FRECHET_LPDF,
+       {{1e-20}, {1.5}, {1e300}}},
+      {"frechet power overflow", OP_FRECHET_LPDF, {{0.5}, {2000.0}, {1.0}}},
+      {"loglogistic (y/alpha)^beta overflow",
+       OP_LOGLOGISTIC_LPDF,
+       {{1e300}, {1e-20}, {1.5}}},
+      {"rayleigh (y/sigma)^2 overflow", OP_RAYLEIGH_LPDF, {{1e200}, {1e-200}}},
   };
   for (const auto& c : cases) {
     const Call got = run_kernel(c.op, c.in, DensityMode{0, false, false});
@@ -797,7 +975,10 @@ void test_registered() {
   for (uint16_t op :
        {OP_WEIBULL_LPDF, OP_INV_GAMMA_LPDF, OP_SKEW_DOUBLE_EXPONENTIAL_LPDF,
         OP_PARETO_TYPE_2_LPDF, OP_EXPONENTIAL_LPDF, OP_DOUBLE_EXP_LPDF,
-        OP_LOGISTIC_LPDF, OP_UNIFORM_LPDF})
+        OP_LOGISTIC_LPDF, OP_UNIFORM_LPDF, OP_CHI_SQUARE_LPDF,
+        OP_INV_CHI_SQUARE_LPDF, OP_SCALED_INV_CHI_SQUARE_LPDF, OP_FRECHET_LPDF,
+        OP_GUMBEL_LPDF, OP_LOGLOGISTIC_LPDF, OP_PARETO_LPDF, OP_RAYLEIGH_LPDF,
+        OP_BETA_PROPORTION_LPDF})
     check(std::find(std::begin(kStdlibOps), std::end(kStdlibOps), op) !=
               std::end(kStdlibOps),
           "opcode " + std::to_string(op) + " is a standard-library kernel");
@@ -816,6 +997,15 @@ int main() {
   test_accuracy<DoubleExponential>();
   test_accuracy<Logistic>();
   test_accuracy<Uniform>();
+  test_accuracy<ChiSquare>();
+  test_accuracy<InvChiSquare>();
+  test_accuracy<ScaledInvChiSquare>();
+  test_accuracy<Frechet>();
+  test_accuracy<Gumbel>();
+  test_accuracy<Loglogistic>();
+  test_accuracy<Pareto>();
+  test_accuracy<Rayleigh>();
+  test_accuracy<BetaProportion>();
   test_weibull_overflow();
   test_overflow_to_neg_inf();
   test_ieee_edges<Weibull>();
@@ -828,6 +1018,15 @@ int main() {
   test_ieee_edges<DoubleExponential>();
   test_ieee_edges<Logistic>();
   test_ieee_edges<Uniform>();
+  test_ieee_edges<ChiSquare>();
+  test_ieee_edges<InvChiSquare>();
+  test_ieee_edges<ScaledInvChiSquare>();
+  test_ieee_edges<Frechet>();
+  test_ieee_edges<Gumbel>();
+  test_ieee_edges<Loglogistic>();
+  test_ieee_edges<Pareto>();
+  test_ieee_edges<Rayleigh>();
+  test_ieee_edges<BetaProportion>();
   test_family<Weibull>();
   test_family<ExpModNormal>();
   test_family<SkewNormal>();
@@ -838,6 +1037,15 @@ int main() {
   test_family<DoubleExponential>();
   test_family<Logistic>();
   test_family<Uniform>();
+  test_family<ChiSquare>();
+  test_family<InvChiSquare>();
+  test_family<ScaledInvChiSquare>();
+  test_family<Frechet>();
+  test_family<Gumbel>();
+  test_family<Loglogistic>();
+  test_family<Pareto>();
+  test_family<Rayleigh>();
+  test_family<BetaProportion>();
   if (failures) {
     std::printf("test_stdlib_density: %d failures\n", failures);
     return 1;

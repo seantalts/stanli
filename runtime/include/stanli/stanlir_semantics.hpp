@@ -247,9 +247,15 @@ inline double binary_value(BinaryOp op, double a, double b) {
     case BinaryOp::Pow:
       return std::pow(a, b);
     case BinaryOp::Fmax:
-      return std::fmax(a, b);
+      if (std::isnan(a)) return b;
+      if (std::isnan(b)) return a;
+      if (a == b) return std::signbit(a) ? b : a;
+      return a > b ? a : b;
     case BinaryOp::Fmin:
-      return std::fmin(a, b);
+      if (std::isnan(a)) return b;
+      if (std::isnan(b)) return a;
+      if (a == b) return std::signbit(a) ? a : b;
+      return a < b ? a : b;
     case BinaryOp::Atan2:
       return std::atan2(a, b);
     case BinaryOp::Hypot:
@@ -395,9 +401,13 @@ STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
   else if constexpr (op == BinaryOp::Div)
     return a / b;
   else if constexpr (op == BinaryOp::Fmax)
-    return std::fmax(a, b);
+    return std::isnan(b) ? a
+                         : ((a == 0.0 && b == 0.0) ? (std::signbit(a) ? b : a)
+                                                   : (a > b ? a : b));
   else if constexpr (op == BinaryOp::Fmin)
-    return std::fmin(a, b);
+    return std::isnan(b) ? a
+                         : ((a == 0.0 && b == 0.0) ? (std::signbit(a) ? a : b)
+                                                   : (a < b ? a : b));
   else
     return binary_value(op, a, b);
 }
@@ -414,6 +424,18 @@ STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
   } else if constexpr (op == BinaryOp::Mul) {
     ca += t * b;
     cb += t * a;
+  } else if constexpr (op == BinaryOp::Fmax) {
+    if (law == 1 && !std::isnan(b)) {
+      ca += (a >= b) ? t : 0.0;
+    } else {
+      extremum_rule(true, law, t, a, b, ca, cb);
+    }
+  } else if constexpr (op == BinaryOp::Fmin) {
+    if (law == 1 && !std::isnan(b)) {
+      ca += (a <= b) ? t : 0.0;
+    } else {
+      extremum_rule(false, law, t, a, b, ca, cb);
+    }
   } else {
     binary_pullback(op, law, a, b, y, t, ca, cb);
   }

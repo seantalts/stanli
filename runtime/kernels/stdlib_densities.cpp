@@ -7,11 +7,20 @@
 namespace stanli {
 namespace stdlib {
 
+#include "../stdlib/gen/beta_proportion.inc"
+#include "../stdlib/gen/chi_square.inc"
 #include "../stdlib/gen/double_exponential.inc"
 #include "../stdlib/gen/exponential.inc"
+#include "../stdlib/gen/frechet.inc"
+#include "../stdlib/gen/gumbel.inc"
+#include "../stdlib/gen/inv_chi_square.inc"
 #include "../stdlib/gen/inv_gamma.inc"
 #include "../stdlib/gen/logistic.inc"
+#include "../stdlib/gen/loglogistic.inc"
+#include "../stdlib/gen/pareto.inc"
 #include "../stdlib/gen/pareto_type_2.inc"
+#include "../stdlib/gen/rayleigh.inc"
+#include "../stdlib/gen/scaled_inv_chi_square.inc"
 #include "../stdlib/gen/skew_double_exponential.inc"
 #include "../stdlib/gen/uniform.inc"
 #include "../stdlib/gen/weibull.inc"
