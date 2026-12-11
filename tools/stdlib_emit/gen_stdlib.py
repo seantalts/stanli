@@ -135,6 +135,11 @@ def parse_source(path, table):
         elif fn == base + "_support" and ret == "real":
             support = (fn, pnames)
             real = pnames
+        elif ret == "real" and not re.fullmatch(
+                re.escape(base) + r'_(t\d*|check\d*|support)', fn):
+            # Private helper function (e.g. log_erfc): preserved in probe
+            # Stan programs, not registered as a term/check/support.
+            continue
         else:
             die(f"{path.name}: {ret} {fn} is not a term, check or support "
                 f"function of {name}")
@@ -731,6 +736,11 @@ def emit_variant(fam, el, vid, hoist, L):
         elif sub == 7:                        # Lp: the seed
             grad.append(f"{cell(ins[0])} += 1.0;")
             note(op, [ins[0]])
+        elif sub == 8:                        # SelectRoute (dst, c, seed)
+            dst, c, seed = ins
+            cmp_op = "!=" if op["aux"] != 0 else "=="
+            grad.append(f"{cell(dst)} += ({V(c)} {cmp_op} 0.0) ? {T(seed)} : 0.0;")
+            note(op, [dst])
         elif sub == 2:                        # Index into the parameters
             # The element's cell already is g[k]: the pullback added to it.
             if reads.get(ins[1]) not in el["argat"]:

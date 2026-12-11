@@ -284,6 +284,26 @@ class LedgerTest(unittest.TestCase):
             else:
                 self.assertIn(want, problem)
 
+    def test_cmdstan_nan_grad_accepts_only_finite_for_cmdstan_nan_grad(self):
+        ref = ref_ok()
+        ref["points"]["4"]["lp_grad"] = ["-1", "nan"]
+        points = all_points("OK -1 0.5")
+        points[4] = ("OK -1 0", WA)
+        self.assertEqual(
+            g.classify(ref, stanli(points), cmdstan_nan_grad={"4"})[0],
+            "verified")
+        # Still fails if not marked, if lp disagrees, or if stanli is inf.
+        self.assertEqual(g.classify(ref, stanli(points))[:2],
+                         ("points", {"4": "mismatch"}))
+        points[4] = ("OK -2 0", WA)
+        self.assertEqual(
+            g.classify(ref, stanli(points), cmdstan_nan_grad={"4"})[:2],
+            ("points", {"4": "mismatch"}))
+        points[4] = ("OK -1 inf", WA)
+        self.assertEqual(
+            g.classify(ref, stanli(points), cmdstan_nan_grad={"4"})[:2],
+            ("points", {"4": "mismatch"}))
+
     def test_agreement_needs_no_entry(self):
         for status in ("verified", "rejected_both", "data_rejected"):
             self.assertIsNone(g.ledger_verdict(status, {}, None), status)

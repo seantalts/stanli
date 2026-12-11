@@ -10,6 +10,7 @@ namespace stdlib {
 #include "../stdlib/gen/beta_proportion.inc"
 #include "../stdlib/gen/chi_square.inc"
 #include "../stdlib/gen/double_exponential.inc"
+#include "../stdlib/gen/exp_mod_normal.inc"
 #include "../stdlib/gen/exponential.inc"
 #include "../stdlib/gen/frechet.inc"
 #include "../stdlib/gen/gumbel.inc"
@@ -22,6 +23,7 @@ namespace stdlib {
 #include "../stdlib/gen/rayleigh.inc"
 #include "../stdlib/gen/scaled_inv_chi_square.inc"
 #include "../stdlib/gen/skew_double_exponential.inc"
+#include "../stdlib/gen/skew_normal.inc"
 #include "../stdlib/gen/uniform.inc"
 #include "../stdlib/gen/weibull.inc"
 

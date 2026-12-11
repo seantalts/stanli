@@ -219,6 +219,20 @@ def candidates(fam):
             x = list(base)
             x[0] = yv
             pts.append(("edge", tuple(x)))
+        # log_erfc crossover (x near 15), subnormal erfc boundary (25..27.3),
+        # and extreme positive/negative tails.
+        if fam == "exp_mod_normal":
+            # inner = (mu - y + lambda * sigma^2) / (sqrt(2) * sigma); with
+            # mu = 0, sigma = 1, lambda = 1, inner = (1 - y) / sqrt(2).
+            for target_x in (-10.0, -5.0, 14.9, 15.0, 15.1, 25.0, 26.5, 27.3,
+                             100.0, 1e6):
+                pts.append(("edge", (1.0 - target_x * math.sqrt(2.0), 0.0, 1.0, 1.0)))
+        elif fam == "skew_normal":
+            # inner = -alpha * (y - mu) / (sqrt(2) * sigma); with y = -1,
+            # mu = 0, sigma = 1, inner = alpha / sqrt(2).
+            for target_x in (-10.0, -5.0, 14.9, 15.0, 15.1, 25.0, 26.5, 27.3,
+                             100.0, 1e6):
+                pts.append(("edge", (-1.0, 0.0, 1.0, target_x * math.sqrt(2.0))))
     elif roles[0] == "above":
         x = list(base)
         x[0] = 1e-308

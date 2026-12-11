@@ -154,6 +154,13 @@ everywhere. A value mismatch at those points counts as agreement; a throw
 on one side still fails. Use it only with the mechanism named in the
 note.
 
+`"cmdstan_nan_grad": ["4"]` marks points where CmdStan's reference gradient
+has `NaN` entries due to intermediate underflow (such as `erfc` underflowing
+to 0 on an unread transformed parameter, propagating `0 * (0/0) = NaN`) while
+stanli's asymptotic form stays finite. At those points a finite stanli
+gradient entry counts as agreement where CmdStan recorded `NaN`; `lp`,
+non-NaN gradient entries, and `write_array` are still checked strictly.
+
 ## Recording
 
 Recording needs the pinned CmdStan in `deps/cmdstan`. Nothing else in the

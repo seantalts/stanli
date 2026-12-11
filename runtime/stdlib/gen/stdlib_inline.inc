@@ -664,6 +664,276 @@ ValueId emit_double_exponential_lpdf_inline(Builder& b, const std::vector<ValueI
   return emit_terms();
 }
 
+// Scalar (N == 1) High-stage StanLIR inline builder for exp_mod_normal_lpdf.
+ValueId emit_exp_mod_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[3] = {0x0, 0x8, 0xf};
+  unsigned keep = 0;
+  for (int t = 0; t < 3; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  // exp_mod_normal_check1(y, 0)
+  {
+    const ValueId v1 = b.cmp((CmpOp)5, args[0], args[0]);
+    b.if_else(
+        v1,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"exp_mod_normal_lpdf: Random variable is ", ", but must be not nan!"}, {false}, {args[0]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // exp_mod_normal_check2(mu, 0)
+  {
+    const ValueId v1 = inline_unary(b, (UnaryOp)10, args[1], 0u, 0u, 0u);
+    const ValueId v2 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v3 = b.cmp((CmpOp)4, v1, v2);
+    const ValueId v7 = b.constant_i32(1);
+    const ValueId v8 = b.cmp((CmpOp)5, args[1], args[1]);
+    const ValueId v12 = inline_cast(b, (CastOp)1, v8, 0u);
+    const ValueId v13 = b.select(v3, v7, v12);
+    const ValueId v14 = b.constant_i32(0);
+    const ValueId v15 = b.cmp((CmpOp)5, v13, v14);
+    b.if_else(
+        v15,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"exp_mod_normal_lpdf: Location parameter is ", ", but must be finite!"}, {false}, {args[1]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // exp_mod_normal_check3(sigma, 0)
+  {
+    const ValueId v1 = b.constant(0x0.0p+0);
+    const ValueId v2 = b.cmp((CmpOp)2, args[2], v1);
+    const ValueId v3 = inline_cast(b, (CastOp)1, v2, 0u);
+    const ValueId v4 = b.constant_i32(0);
+    const ValueId v5 = b.cmp((CmpOp)4, v3, v4);
+    const ValueId v9 = b.constant_i32(1);
+    const ValueId v10 = inline_unary(b, (UnaryOp)10, args[2], 0u, 0u, 0u);
+    const ValueId v11 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v12 = b.cmp((CmpOp)4, v10, v11);
+    const ValueId v16 = inline_cast(b, (CastOp)1, v12, 0u);
+    const ValueId v17 = b.select(v5, v9, v16);
+    const ValueId v19 = b.cmp((CmpOp)5, v17, v4);
+    b.if_else(
+        v19,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"exp_mod_normal_lpdf: Scale parameter is ", ", but must be positive finite!"}, {false}, {args[2]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // exp_mod_normal_check4(lambda, 0)
+  {
+    const ValueId v1 = b.constant(0x0.0p+0);
+    const ValueId v2 = b.cmp((CmpOp)2, args[3], v1);
+    const ValueId v3 = inline_cast(b, (CastOp)1, v2, 0u);
+    const ValueId v4 = b.constant_i32(0);
+    const ValueId v5 = b.cmp((CmpOp)4, v3, v4);
+    const ValueId v9 = b.constant_i32(1);
+    const ValueId v10 = inline_unary(b, (UnaryOp)10, args[3], 0u, 0u, 0u);
+    const ValueId v11 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v12 = b.cmp((CmpOp)4, v10, v11);
+    const ValueId v16 = inline_cast(b, (CastOp)1, v12, 0u);
+    const ValueId v17 = b.select(v5, v9, v16);
+    const ValueId v19 = b.cmp((CmpOp)5, v17, v4);
+    b.if_else(
+        v19,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"exp_mod_normal_lpdf: Inv_scale parameter is ", ", but must be positive finite!"}, {false}, {args[3]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  if (keep == 0) return b.constant(0.0);
+  const auto emit_terms = [&]() -> ValueId {
+    switch (keep) {
+      case 4u: {
+        const ValueId v9 = inline_binary(b, (BinaryOp)1, args[1], args[0], 0u, 0u);
+        const ValueId v10 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v12 = inline_binary(b, (BinaryOp)2, args[3], args[2], 0u, 0u);
+        const ValueId v13_p = b.binary(BinaryOp::Mul, v9, v10);
+        const ValueId v13 = b.binary(BinaryOp::Add, v13_p, v12);
+        const ValueId v14 = b.constant(0x1.6a09e667f3bcdp-1);
+        const ValueId v15 = inline_binary(b, (BinaryOp)2, v13, v14, 0u, 0u);
+        const ValueId v16 = b.constant(0x1.0000000000000p-1);
+        const ValueId v17 = inline_binary(b, (BinaryOp)2, v16, args[3], 0u, 0u);
+        const ValueId v18 = inline_unary(b, (UnaryOp)9, args[2], 0u, 0u, 0u);
+        const ValueId v20_p = b.binary(BinaryOp::Mul, v17, v18);
+        const ValueId v20 = b.binary(BinaryOp::Add, v20_p, v9);
+        const ValueId v22 = b.constant(0x1.e000000000000p+3);
+        const ValueId v23 = b.cmp((CmpOp)3, v15, v22);
+        const ValueId v28 = b.select(v23, v15, v22);
+        const ValueId v29 = inline_unary(b, (UnaryOp)24, v28, 0u, 0u, 0u);
+        const ValueId v30 = inline_unary(b, (UnaryOp)9, v29, 0u, 0u, 0u);
+        const ValueId v32 = inline_binary(b, (BinaryOp)2, v16, v30, 0u, 0u);
+        const ValueId v33 = b.constant(0x1.07ef800000000p+17);
+        const ValueId v35 = b.constant(0x1.44d8000000000p+13);
+        const ValueId v36_p = b.binary(BinaryOp::Mul, v33, v32);
+        const ValueId v36 = b.binary(BinaryOp::Sub, v35, v36_p);
+        const ValueId v38 = b.constant(-0x1.d880000000000p+9);
+        const ValueId v39_p = b.binary(BinaryOp::Mul, v32, v36);
+        const ValueId v39 = b.binary(BinaryOp::Add, v39_p, v38);
+        const ValueId v41 = b.constant(0x1.a400000000000p+6);
+        const ValueId v42_p = b.binary(BinaryOp::Mul, v32, v39);
+        const ValueId v42 = b.binary(BinaryOp::Add, v42_p, v41);
+        const ValueId v44 = b.constant(-0x1.e000000000000p+3);
+        const ValueId v45_p = b.binary(BinaryOp::Mul, v32, v42);
+        const ValueId v45 = b.binary(BinaryOp::Add, v45_p, v44);
+        const ValueId v47 = b.constant(0x1.8000000000000p+1);
+        const ValueId v48_p = b.binary(BinaryOp::Mul, v32, v45);
+        const ValueId v48 = b.binary(BinaryOp::Add, v48_p, v47);
+        const ValueId v50 = b.constant(-0x1.0000000000000p+0);
+        const ValueId v51_p = b.binary(BinaryOp::Mul, v32, v48);
+        const ValueId v51 = b.binary(BinaryOp::Add, v51_p, v50);
+        const ValueId v53 = b.constant(0x1.0000000000000p+0);
+        const ValueId v54_p = b.binary(BinaryOp::Mul, v32, v51);
+        const ValueId v54 = b.binary(BinaryOp::Add, v54_p, v53);
+        const ValueId v61 = b.select(v23, v22, v15);
+        const ValueId v62 = inline_unary(b, (UnaryOp)19, v61, 0u, 0u, 0u);
+        const ValueId v63 = inline_binary(b, (BinaryOp)2, v54, v29, 0u, 0u);
+        const ValueId v69 = b.select(v23, v63, v62);
+        const ValueId v70 = inline_unary(b, (UnaryOp)2, v69, 0u, 0u, 0u);
+        const ValueId v71 = inline_unary(b, (UnaryOp)9, v28, 0u, 0u, 0u);
+        const ValueId v72 = inline_binary(b, (BinaryOp)1, v70, v71, 0u, 0u);
+        const ValueId v73 = b.constant(0x1.250d048e7a1bdp-1);
+        const ValueId v74 = inline_binary(b, (BinaryOp)1, v72, v73, 0u, 0u);
+        const ValueId v80 = b.select(v23, v74, v70);
+        const ValueId v81_p = b.binary(BinaryOp::Mul, args[3], v20);
+        const ValueId v81 = b.binary(BinaryOp::Add, v81_p, v80);
+        return v81;
+      }
+      case 6u: {
+        const ValueId v9 = inline_unary(b, (UnaryOp)2, args[3], 0u, 0u, 0u);
+        const ValueId v10 = inline_binary(b, (BinaryOp)1, args[1], args[0], 0u, 0u);
+        const ValueId v11 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v13 = inline_binary(b, (BinaryOp)2, args[3], args[2], 0u, 0u);
+        const ValueId v14_p = b.binary(BinaryOp::Mul, v10, v11);
+        const ValueId v14 = b.binary(BinaryOp::Add, v14_p, v13);
+        const ValueId v15 = b.constant(0x1.6a09e667f3bcdp-1);
+        const ValueId v16 = inline_binary(b, (BinaryOp)2, v14, v15, 0u, 0u);
+        const ValueId v17 = b.constant(0x1.0000000000000p-1);
+        const ValueId v18 = inline_binary(b, (BinaryOp)2, v17, args[3], 0u, 0u);
+        const ValueId v19 = inline_unary(b, (UnaryOp)9, args[2], 0u, 0u, 0u);
+        const ValueId v21_p = b.binary(BinaryOp::Mul, v18, v19);
+        const ValueId v21 = b.binary(BinaryOp::Add, v21_p, v10);
+        const ValueId v23 = b.constant(0x1.e000000000000p+3);
+        const ValueId v24 = b.cmp((CmpOp)3, v16, v23);
+        const ValueId v29 = b.select(v24, v16, v23);
+        const ValueId v30 = inline_unary(b, (UnaryOp)24, v29, 0u, 0u, 0u);
+        const ValueId v31 = inline_unary(b, (UnaryOp)9, v30, 0u, 0u, 0u);
+        const ValueId v33 = inline_binary(b, (BinaryOp)2, v17, v31, 0u, 0u);
+        const ValueId v34 = b.constant(0x1.07ef800000000p+17);
+        const ValueId v36 = b.constant(0x1.44d8000000000p+13);
+        const ValueId v37_p = b.binary(BinaryOp::Mul, v34, v33);
+        const ValueId v37 = b.binary(BinaryOp::Sub, v36, v37_p);
+        const ValueId v39 = b.constant(-0x1.d880000000000p+9);
+        const ValueId v40_p = b.binary(BinaryOp::Mul, v33, v37);
+        const ValueId v40 = b.binary(BinaryOp::Add, v40_p, v39);
+        const ValueId v42 = b.constant(0x1.a400000000000p+6);
+        const ValueId v43_p = b.binary(BinaryOp::Mul, v33, v40);
+        const ValueId v43 = b.binary(BinaryOp::Add, v43_p, v42);
+        const ValueId v45 = b.constant(-0x1.e000000000000p+3);
+        const ValueId v46_p = b.binary(BinaryOp::Mul, v33, v43);
+        const ValueId v46 = b.binary(BinaryOp::Add, v46_p, v45);
+        const ValueId v48 = b.constant(0x1.8000000000000p+1);
+        const ValueId v49_p = b.binary(BinaryOp::Mul, v33, v46);
+        const ValueId v49 = b.binary(BinaryOp::Add, v49_p, v48);
+        const ValueId v51 = b.constant(-0x1.0000000000000p+0);
+        const ValueId v52_p = b.binary(BinaryOp::Mul, v33, v49);
+        const ValueId v52 = b.binary(BinaryOp::Add, v52_p, v51);
+        const ValueId v54 = b.constant(0x1.0000000000000p+0);
+        const ValueId v55_p = b.binary(BinaryOp::Mul, v33, v52);
+        const ValueId v55 = b.binary(BinaryOp::Add, v55_p, v54);
+        const ValueId v62 = b.select(v24, v23, v16);
+        const ValueId v63 = inline_unary(b, (UnaryOp)19, v62, 0u, 0u, 0u);
+        const ValueId v64 = inline_binary(b, (BinaryOp)2, v55, v30, 0u, 0u);
+        const ValueId v70 = b.select(v24, v64, v63);
+        const ValueId v71 = inline_unary(b, (UnaryOp)2, v70, 0u, 0u, 0u);
+        const ValueId v72 = inline_unary(b, (UnaryOp)9, v29, 0u, 0u, 0u);
+        const ValueId v73 = inline_binary(b, (BinaryOp)1, v71, v72, 0u, 0u);
+        const ValueId v74 = b.constant(0x1.250d048e7a1bdp-1);
+        const ValueId v75 = inline_binary(b, (BinaryOp)1, v73, v74, 0u, 0u);
+        const ValueId v81 = b.select(v24, v75, v71);
+        const ValueId v82_p = b.binary(BinaryOp::Mul, args[3], v21);
+        const ValueId v82 = b.binary(BinaryOp::Add, v82_p, v81);
+        const ValueId v83 = inline_binary(b, (BinaryOp)0, v9, v82, 0u, 0u);
+        return v83;
+      }
+      case 7u: {
+        const ValueId v9 = inline_unary(b, (UnaryOp)2, args[3], 0u, 0u, 0u);
+        const ValueId v10 = b.constant(-0x1.62e42fefa39efp-1);
+        const ValueId v11 = inline_binary(b, (BinaryOp)0, v10, v9, 0u, 0u);
+        const ValueId v12 = inline_binary(b, (BinaryOp)1, args[1], args[0], 0u, 0u);
+        const ValueId v13 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v15 = inline_binary(b, (BinaryOp)2, args[3], args[2], 0u, 0u);
+        const ValueId v16_p = b.binary(BinaryOp::Mul, v12, v13);
+        const ValueId v16 = b.binary(BinaryOp::Add, v16_p, v15);
+        const ValueId v17 = b.constant(0x1.6a09e667f3bcdp-1);
+        const ValueId v18 = inline_binary(b, (BinaryOp)2, v16, v17, 0u, 0u);
+        const ValueId v19 = b.constant(0x1.0000000000000p-1);
+        const ValueId v20 = inline_binary(b, (BinaryOp)2, v19, args[3], 0u, 0u);
+        const ValueId v21 = inline_unary(b, (UnaryOp)9, args[2], 0u, 0u, 0u);
+        const ValueId v23_p = b.binary(BinaryOp::Mul, v20, v21);
+        const ValueId v23 = b.binary(BinaryOp::Add, v23_p, v12);
+        const ValueId v25 = b.constant(0x1.e000000000000p+3);
+        const ValueId v26 = b.cmp((CmpOp)3, v18, v25);
+        const ValueId v31 = b.select(v26, v18, v25);
+        const ValueId v32 = inline_unary(b, (UnaryOp)24, v31, 0u, 0u, 0u);
+        const ValueId v33 = inline_unary(b, (UnaryOp)9, v32, 0u, 0u, 0u);
+        const ValueId v35 = inline_binary(b, (BinaryOp)2, v19, v33, 0u, 0u);
+        const ValueId v36 = b.constant(0x1.07ef800000000p+17);
+        const ValueId v38 = b.constant(0x1.44d8000000000p+13);
+        const ValueId v39_p = b.binary(BinaryOp::Mul, v36, v35);
+        const ValueId v39 = b.binary(BinaryOp::Sub, v38, v39_p);
+        const ValueId v41 = b.constant(-0x1.d880000000000p+9);
+        const ValueId v42_p = b.binary(BinaryOp::Mul, v35, v39);
+        const ValueId v42 = b.binary(BinaryOp::Add, v42_p, v41);
+        const ValueId v44 = b.constant(0x1.a400000000000p+6);
+        const ValueId v45_p = b.binary(BinaryOp::Mul, v35, v42);
+        const ValueId v45 = b.binary(BinaryOp::Add, v45_p, v44);
+        const ValueId v47 = b.constant(-0x1.e000000000000p+3);
+        const ValueId v48_p = b.binary(BinaryOp::Mul, v35, v45);
+        const ValueId v48 = b.binary(BinaryOp::Add, v48_p, v47);
+        const ValueId v50 = b.constant(0x1.8000000000000p+1);
+        const ValueId v51_p = b.binary(BinaryOp::Mul, v35, v48);
+        const ValueId v51 = b.binary(BinaryOp::Add, v51_p, v50);
+        const ValueId v53 = b.constant(-0x1.0000000000000p+0);
+        const ValueId v54_p = b.binary(BinaryOp::Mul, v35, v51);
+        const ValueId v54 = b.binary(BinaryOp::Add, v54_p, v53);
+        const ValueId v56 = b.constant(0x1.0000000000000p+0);
+        const ValueId v57_p = b.binary(BinaryOp::Mul, v35, v54);
+        const ValueId v57 = b.binary(BinaryOp::Add, v57_p, v56);
+        const ValueId v64 = b.select(v26, v25, v18);
+        const ValueId v65 = inline_unary(b, (UnaryOp)19, v64, 0u, 0u, 0u);
+        const ValueId v66 = inline_binary(b, (BinaryOp)2, v57, v32, 0u, 0u);
+        const ValueId v72 = b.select(v26, v66, v65);
+        const ValueId v73 = inline_unary(b, (UnaryOp)2, v72, 0u, 0u, 0u);
+        const ValueId v74 = inline_unary(b, (UnaryOp)9, v31, 0u, 0u, 0u);
+        const ValueId v75 = inline_binary(b, (BinaryOp)1, v73, v74, 0u, 0u);
+        const ValueId v76 = b.constant(0x1.250d048e7a1bdp-1);
+        const ValueId v77 = inline_binary(b, (BinaryOp)1, v75, v76, 0u, 0u);
+        const ValueId v83 = b.select(v26, v77, v73);
+        const ValueId v84_p = b.binary(BinaryOp::Mul, args[3], v23);
+        const ValueId v84 = b.binary(BinaryOp::Add, v84_p, v83);
+        const ValueId v85 = inline_binary(b, (BinaryOp)0, v11, v84, 0u, 0u);
+        return v85;
+      }
+      default:
+        return b.constant(0.0);
+    }
+  };
+  return emit_terms();
+}
+
 // Scalar (N == 1) High-stage StanLIR inline builder for exponential_lpdf.
 ValueId emit_exponential_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
                           uint8_t active_mask, bool propto) {
@@ -2604,6 +2874,466 @@ ValueId emit_skew_double_exponential_lpdf_inline(Builder& b, const std::vector<V
   return emit_terms();
 }
 
+// Scalar (N == 1) High-stage StanLIR inline builder for skew_normal_lpdf.
+ValueId emit_skew_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[4] = {0x0, 0x4, 0x7, 0xf};
+  unsigned keep = 0;
+  for (int t = 0; t < 4; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  // skew_normal_check1(y, 0)
+  {
+    const ValueId v1 = b.cmp((CmpOp)5, args[0], args[0]);
+    b.if_else(
+        v1,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"skew_normal_lpdf: Random variable is ", ", but must be not nan!"}, {false}, {args[0]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // skew_normal_check2(mu, 0)
+  {
+    const ValueId v1 = inline_unary(b, (UnaryOp)10, args[1], 0u, 0u, 0u);
+    const ValueId v2 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v3 = b.cmp((CmpOp)4, v1, v2);
+    const ValueId v7 = b.constant_i32(1);
+    const ValueId v8 = b.cmp((CmpOp)5, args[1], args[1]);
+    const ValueId v12 = inline_cast(b, (CastOp)1, v8, 0u);
+    const ValueId v13 = b.select(v3, v7, v12);
+    const ValueId v14 = b.constant_i32(0);
+    const ValueId v15 = b.cmp((CmpOp)5, v13, v14);
+    b.if_else(
+        v15,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"skew_normal_lpdf: Location parameter is ", ", but must be finite!"}, {false}, {args[1]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // skew_normal_check3(alpha, 0)
+  {
+    const ValueId v1 = inline_unary(b, (UnaryOp)10, args[3], 0u, 0u, 0u);
+    const ValueId v2 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v3 = b.cmp((CmpOp)4, v1, v2);
+    const ValueId v7 = b.constant_i32(1);
+    const ValueId v8 = b.cmp((CmpOp)5, args[3], args[3]);
+    const ValueId v12 = inline_cast(b, (CastOp)1, v8, 0u);
+    const ValueId v13 = b.select(v3, v7, v12);
+    const ValueId v14 = b.constant_i32(0);
+    const ValueId v15 = b.cmp((CmpOp)5, v13, v14);
+    b.if_else(
+        v15,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"skew_normal_lpdf: Shape parameter is ", ", but must be finite!"}, {false}, {args[3]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // skew_normal_check4(sigma, 0)
+  {
+    const ValueId v1 = b.constant(0x0.0p+0);
+    const ValueId v2 = b.cmp((CmpOp)2, args[2], v1);
+    const ValueId v3 = inline_cast(b, (CastOp)1, v2, 0u);
+    const ValueId v4 = b.constant_i32(0);
+    const ValueId v5 = b.cmp((CmpOp)4, v3, v4);
+    b.if_else(
+        v5,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"skew_normal_lpdf: Scale parameter is ", ", but must be positive!"}, {false}, {args[2]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  if (keep == 0) return b.constant(0.0);
+  const auto emit_terms = [&]() -> ValueId {
+    switch (keep) {
+      case 8u: {
+        const ValueId v9 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v10 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v11 = inline_binary(b, (BinaryOp)2, v9, v10, 0u, 0u);
+        const ValueId v12 = inline_binary(b, (BinaryOp)2, args[3], v11, 0u, 0u);
+        const ValueId v13 = inline_unary(b, (UnaryOp)0, v12, 0u, 0u, 0u);
+        const ValueId v14 = b.constant(0x1.6a09e667f3bcdp-1);
+        const ValueId v15 = inline_binary(b, (BinaryOp)2, v13, v14, 0u, 0u);
+        const ValueId v16 = inline_unary(b, (UnaryOp)0, v11, 0u, 0u, 0u);
+        const ValueId v17 = b.constant(0x1.1ccf385ebc8a0p+1023);
+        const ValueId v18 = inline_binary(b, (BinaryOp)6, args[2], v17, 1u, 0u);
+        const ValueId v19 = b.fma(v16, v18, v9);
+        const ValueId v20 = inline_unary(b, (UnaryOp)0, v12, 0u, 0u, 0u);
+        const ValueId v21 = b.fma(args[3], v11, v20);
+        const ValueId v22 = inline_binary(b, (BinaryOp)2, args[3], v19, 0u, 0u);
+        const ValueId v24_p = b.binary(BinaryOp::Mul, v22, v10);
+        const ValueId v24 = b.binary(BinaryOp::Add, v24_p, v21);
+        const ValueId v26 = b.fma(v12, v14, v15);
+        const ValueId v27 = b.constant(-0x1.bdd3413b26456p-55);
+        const ValueId v29_p = b.binary(BinaryOp::Mul, v12, v27);
+        const ValueId v29 = b.binary(BinaryOp::Add, v29_p, v26);
+        const ValueId v32_p = b.binary(BinaryOp::Mul, v24, v14);
+        const ValueId v32 = b.binary(BinaryOp::Add, v32_p, v29);
+        const ValueId v33 = inline_unary(b, (UnaryOp)0, v32, 0u, 0u, 0u);
+        const ValueId v34 = b.constant(0x1.e000000000000p+3);
+        const ValueId v35 = b.cmp((CmpOp)3, v15, v34);
+        const ValueId v40 = b.select(v35, v15, v34);
+        const ValueId v41 = inline_unary(b, (UnaryOp)24, v40, 0u, 0u, 0u);
+        const ValueId v42 = inline_unary(b, (UnaryOp)9, v41, 0u, 0u, 0u);
+        const ValueId v43 = b.constant(0x1.0000000000000p-1);
+        const ValueId v44 = inline_binary(b, (BinaryOp)2, v43, v42, 0u, 0u);
+        const ValueId v45 = b.constant(0x1.07ef800000000p+17);
+        const ValueId v47 = b.constant(0x1.44d8000000000p+13);
+        const ValueId v48_p = b.binary(BinaryOp::Mul, v45, v44);
+        const ValueId v48 = b.binary(BinaryOp::Sub, v47, v48_p);
+        const ValueId v50 = b.constant(-0x1.d880000000000p+9);
+        const ValueId v51_p = b.binary(BinaryOp::Mul, v44, v48);
+        const ValueId v51 = b.binary(BinaryOp::Add, v51_p, v50);
+        const ValueId v53 = b.constant(0x1.a400000000000p+6);
+        const ValueId v54_p = b.binary(BinaryOp::Mul, v44, v51);
+        const ValueId v54 = b.binary(BinaryOp::Add, v54_p, v53);
+        const ValueId v56 = b.constant(-0x1.e000000000000p+3);
+        const ValueId v57_p = b.binary(BinaryOp::Mul, v44, v54);
+        const ValueId v57 = b.binary(BinaryOp::Add, v57_p, v56);
+        const ValueId v59 = b.constant(0x1.8000000000000p+1);
+        const ValueId v60_p = b.binary(BinaryOp::Mul, v44, v57);
+        const ValueId v60 = b.binary(BinaryOp::Add, v60_p, v59);
+        const ValueId v62 = b.constant(-0x1.0000000000000p+0);
+        const ValueId v63_p = b.binary(BinaryOp::Mul, v44, v60);
+        const ValueId v63 = b.binary(BinaryOp::Add, v63_p, v62);
+        const ValueId v65 = b.constant(0x1.0000000000000p+0);
+        const ValueId v66_p = b.binary(BinaryOp::Mul, v44, v63);
+        const ValueId v66 = b.binary(BinaryOp::Add, v66_p, v65);
+        const ValueId v73 = b.select(v35, v34, v15);
+        const ValueId v74 = inline_unary(b, (UnaryOp)19, v73, 0u, 0u, 0u);
+        const ValueId v75 = inline_binary(b, (BinaryOp)2, v66, v41, 0u, 0u);
+        const ValueId v81 = b.select(v35, v75, v74);
+        const ValueId v82 = inline_unary(b, (UnaryOp)2, v81, 0u, 0u, 0u);
+        const ValueId v83 = inline_unary(b, (UnaryOp)9, v40, 0u, 0u, 0u);
+        const ValueId v84 = inline_binary(b, (BinaryOp)1, v82, v83, 0u, 0u);
+        const ValueId v85 = b.constant(0x1.250d048e7a1bdp-1);
+        const ValueId v86 = inline_binary(b, (BinaryOp)1, v84, v85, 0u, 0u);
+        const ValueId v87 = b.constant(-0x1.0c6f7a0b5ed8dp-20);
+        const ValueId v88 = inline_binary(b, (BinaryOp)5, v33, v87, 1u, 0u);
+        const ValueId v89 = b.constant(0x1.0c6f7a0b5ed8dp-20);
+        const ValueId v90 = inline_binary(b, (BinaryOp)6, v88, v89, 1u, 0u);
+        const ValueId v91 = b.constant(-0x1.b000000000000p+4);
+        const ValueId v92 = b.cmp((CmpOp)2, v15, v91);
+        const ValueId v93 = inline_cast(b, (CastOp)1, v92, 0u);
+        const ValueId v95 = b.cmp((CmpOp)0, v15, v34);
+        const ValueId v96 = inline_cast(b, (CastOp)1, v95, 0u);
+        const ValueId v97 = inline_binary(b, (BinaryOp)11, v93, v96, 0u, 0u);
+        const ValueId v98 = inline_cast(b, (CastOp)0, v97, 0u);
+        const ValueId v99 = inline_binary(b, (BinaryOp)2, v98, v90, 0u, 0u);
+        const ValueId v101 = inline_binary(b, (BinaryOp)5, v73, v91, 1u, 0u);
+        const ValueId v102 = inline_unary(b, (UnaryOp)9, v101, 0u, 0u, 0u);
+        const ValueId v103 = inline_unary(b, (UnaryOp)0, v102, 0u, 0u, 0u);
+        const ValueId v104 = inline_unary(b, (UnaryOp)1, v103, 0u, 0u, 0u);
+        const ValueId v105 = b.constant(-0x1.20dd750429b6dp+0);
+        const ValueId v106 = inline_binary(b, (BinaryOp)2, v105, v104, 0u, 0u);
+        const ValueId v107 = inline_unary(b, (UnaryOp)24, v74, 0u, 0u, 0u);
+        const ValueId v108 = inline_binary(b, (BinaryOp)2, v106, v107, 0u, 0u);
+        const ValueId v110_p = b.binary(BinaryOp::Mul, v108, v99);
+        const ValueId v110 = b.binary(BinaryOp::Add, v110_p, v82);
+        const ValueId v116 = b.select(v35, v86, v110);
+        return v116;
+      }
+      case 12u: {
+        const ValueId v9 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v10 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v11 = inline_binary(b, (BinaryOp)2, v9, v10, 0u, 0u);
+        const ValueId v12 = inline_unary(b, (UnaryOp)9, v11, 0u, 0u, 0u);
+        const ValueId v13 = b.constant(-0x1.0000000000000p-1);
+        const ValueId v17 = inline_binary(b, (BinaryOp)2, v9, v10, 0u, 0u);
+        const ValueId v18 = inline_binary(b, (BinaryOp)2, args[3], v17, 0u, 0u);
+        const ValueId v19 = inline_unary(b, (UnaryOp)0, v18, 0u, 0u, 0u);
+        const ValueId v20 = b.constant(0x1.6a09e667f3bcdp-1);
+        const ValueId v21 = inline_binary(b, (BinaryOp)2, v19, v20, 0u, 0u);
+        const ValueId v22 = inline_unary(b, (UnaryOp)0, v17, 0u, 0u, 0u);
+        const ValueId v23 = b.constant(0x1.1ccf385ebc8a0p+1023);
+        const ValueId v24 = inline_binary(b, (BinaryOp)6, args[2], v23, 1u, 0u);
+        const ValueId v25 = b.fma(v22, v24, v9);
+        const ValueId v26 = inline_unary(b, (UnaryOp)0, v18, 0u, 0u, 0u);
+        const ValueId v27 = b.fma(args[3], v17, v26);
+        const ValueId v28 = inline_binary(b, (BinaryOp)2, args[3], v25, 0u, 0u);
+        const ValueId v30_p = b.binary(BinaryOp::Mul, v28, v10);
+        const ValueId v30 = b.binary(BinaryOp::Add, v30_p, v27);
+        const ValueId v32 = b.fma(v18, v20, v21);
+        const ValueId v33 = b.constant(-0x1.bdd3413b26456p-55);
+        const ValueId v35_p = b.binary(BinaryOp::Mul, v18, v33);
+        const ValueId v35 = b.binary(BinaryOp::Add, v35_p, v32);
+        const ValueId v38_p = b.binary(BinaryOp::Mul, v30, v20);
+        const ValueId v38 = b.binary(BinaryOp::Add, v38_p, v35);
+        const ValueId v39 = inline_unary(b, (UnaryOp)0, v38, 0u, 0u, 0u);
+        const ValueId v40 = b.constant(0x1.e000000000000p+3);
+        const ValueId v41 = b.cmp((CmpOp)3, v21, v40);
+        const ValueId v46 = b.select(v41, v21, v40);
+        const ValueId v47 = inline_unary(b, (UnaryOp)24, v46, 0u, 0u, 0u);
+        const ValueId v48 = inline_unary(b, (UnaryOp)9, v47, 0u, 0u, 0u);
+        const ValueId v49 = b.constant(0x1.0000000000000p-1);
+        const ValueId v50 = inline_binary(b, (BinaryOp)2, v49, v48, 0u, 0u);
+        const ValueId v51 = b.constant(0x1.07ef800000000p+17);
+        const ValueId v53 = b.constant(0x1.44d8000000000p+13);
+        const ValueId v54_p = b.binary(BinaryOp::Mul, v51, v50);
+        const ValueId v54 = b.binary(BinaryOp::Sub, v53, v54_p);
+        const ValueId v56 = b.constant(-0x1.d880000000000p+9);
+        const ValueId v57_p = b.binary(BinaryOp::Mul, v50, v54);
+        const ValueId v57 = b.binary(BinaryOp::Add, v57_p, v56);
+        const ValueId v59 = b.constant(0x1.a400000000000p+6);
+        const ValueId v60_p = b.binary(BinaryOp::Mul, v50, v57);
+        const ValueId v60 = b.binary(BinaryOp::Add, v60_p, v59);
+        const ValueId v62 = b.constant(-0x1.e000000000000p+3);
+        const ValueId v63_p = b.binary(BinaryOp::Mul, v50, v60);
+        const ValueId v63 = b.binary(BinaryOp::Add, v63_p, v62);
+        const ValueId v65 = b.constant(0x1.8000000000000p+1);
+        const ValueId v66_p = b.binary(BinaryOp::Mul, v50, v63);
+        const ValueId v66 = b.binary(BinaryOp::Add, v66_p, v65);
+        const ValueId v68 = b.constant(-0x1.0000000000000p+0);
+        const ValueId v69_p = b.binary(BinaryOp::Mul, v50, v66);
+        const ValueId v69 = b.binary(BinaryOp::Add, v69_p, v68);
+        const ValueId v71 = b.constant(0x1.0000000000000p+0);
+        const ValueId v72_p = b.binary(BinaryOp::Mul, v50, v69);
+        const ValueId v72 = b.binary(BinaryOp::Add, v72_p, v71);
+        const ValueId v79 = b.select(v41, v40, v21);
+        const ValueId v80 = inline_unary(b, (UnaryOp)19, v79, 0u, 0u, 0u);
+        const ValueId v81 = inline_binary(b, (BinaryOp)2, v72, v47, 0u, 0u);
+        const ValueId v87 = b.select(v41, v81, v80);
+        const ValueId v88 = inline_unary(b, (UnaryOp)2, v87, 0u, 0u, 0u);
+        const ValueId v89 = inline_unary(b, (UnaryOp)9, v46, 0u, 0u, 0u);
+        const ValueId v90 = inline_binary(b, (BinaryOp)1, v88, v89, 0u, 0u);
+        const ValueId v91 = b.constant(0x1.250d048e7a1bdp-1);
+        const ValueId v92 = inline_binary(b, (BinaryOp)1, v90, v91, 0u, 0u);
+        const ValueId v93 = b.constant(-0x1.0c6f7a0b5ed8dp-20);
+        const ValueId v94 = inline_binary(b, (BinaryOp)5, v39, v93, 1u, 0u);
+        const ValueId v95 = b.constant(0x1.0c6f7a0b5ed8dp-20);
+        const ValueId v96 = inline_binary(b, (BinaryOp)6, v94, v95, 1u, 0u);
+        const ValueId v97 = b.constant(-0x1.b000000000000p+4);
+        const ValueId v98 = b.cmp((CmpOp)2, v21, v97);
+        const ValueId v99 = inline_cast(b, (CastOp)1, v98, 0u);
+        const ValueId v101 = b.cmp((CmpOp)0, v21, v40);
+        const ValueId v102 = inline_cast(b, (CastOp)1, v101, 0u);
+        const ValueId v103 = inline_binary(b, (BinaryOp)11, v99, v102, 0u, 0u);
+        const ValueId v104 = inline_cast(b, (CastOp)0, v103, 0u);
+        const ValueId v105 = inline_binary(b, (BinaryOp)2, v104, v96, 0u, 0u);
+        const ValueId v107 = inline_binary(b, (BinaryOp)5, v79, v97, 1u, 0u);
+        const ValueId v108 = inline_unary(b, (UnaryOp)9, v107, 0u, 0u, 0u);
+        const ValueId v109 = inline_unary(b, (UnaryOp)0, v108, 0u, 0u, 0u);
+        const ValueId v110 = inline_unary(b, (UnaryOp)1, v109, 0u, 0u, 0u);
+        const ValueId v111 = b.constant(-0x1.20dd750429b6dp+0);
+        const ValueId v112 = inline_binary(b, (BinaryOp)2, v111, v110, 0u, 0u);
+        const ValueId v113 = inline_unary(b, (UnaryOp)24, v80, 0u, 0u, 0u);
+        const ValueId v114 = inline_binary(b, (BinaryOp)2, v112, v113, 0u, 0u);
+        const ValueId v116_p = b.binary(BinaryOp::Mul, v114, v105);
+        const ValueId v116 = b.binary(BinaryOp::Add, v116_p, v88);
+        const ValueId v122 = b.select(v41, v92, v116);
+        const ValueId v123_p = b.binary(BinaryOp::Mul, v13, v12);
+        const ValueId v123 = b.binary(BinaryOp::Add, v123_p, v122);
+        return v123;
+      }
+      case 14u: {
+        const ValueId v9 = inline_unary(b, (UnaryOp)2, args[2], 0u, 0u, 0u);
+        const ValueId v10 = inline_unary(b, (UnaryOp)0, v9, 0u, 0u, 0u);
+        const ValueId v11 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v12 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v13 = inline_binary(b, (BinaryOp)2, v11, v12, 0u, 0u);
+        const ValueId v14 = inline_unary(b, (UnaryOp)9, v13, 0u, 0u, 0u);
+        const ValueId v15 = b.constant(-0x1.0000000000000p-1);
+        const ValueId v17_p = b.binary(BinaryOp::Mul, v15, v14);
+        const ValueId v17 = b.binary(BinaryOp::Add, v17_p, v10);
+        const ValueId v20 = inline_binary(b, (BinaryOp)2, v11, v12, 0u, 0u);
+        const ValueId v21 = inline_binary(b, (BinaryOp)2, args[3], v20, 0u, 0u);
+        const ValueId v22 = inline_unary(b, (UnaryOp)0, v21, 0u, 0u, 0u);
+        const ValueId v23 = b.constant(0x1.6a09e667f3bcdp-1);
+        const ValueId v24 = inline_binary(b, (BinaryOp)2, v22, v23, 0u, 0u);
+        const ValueId v25 = inline_unary(b, (UnaryOp)0, v20, 0u, 0u, 0u);
+        const ValueId v26 = b.constant(0x1.1ccf385ebc8a0p+1023);
+        const ValueId v27 = inline_binary(b, (BinaryOp)6, args[2], v26, 1u, 0u);
+        const ValueId v28 = b.fma(v25, v27, v11);
+        const ValueId v29 = inline_unary(b, (UnaryOp)0, v21, 0u, 0u, 0u);
+        const ValueId v30 = b.fma(args[3], v20, v29);
+        const ValueId v31 = inline_binary(b, (BinaryOp)2, args[3], v28, 0u, 0u);
+        const ValueId v33_p = b.binary(BinaryOp::Mul, v31, v12);
+        const ValueId v33 = b.binary(BinaryOp::Add, v33_p, v30);
+        const ValueId v35 = b.fma(v21, v23, v24);
+        const ValueId v36 = b.constant(-0x1.bdd3413b26456p-55);
+        const ValueId v38_p = b.binary(BinaryOp::Mul, v21, v36);
+        const ValueId v38 = b.binary(BinaryOp::Add, v38_p, v35);
+        const ValueId v41_p = b.binary(BinaryOp::Mul, v33, v23);
+        const ValueId v41 = b.binary(BinaryOp::Add, v41_p, v38);
+        const ValueId v42 = inline_unary(b, (UnaryOp)0, v41, 0u, 0u, 0u);
+        const ValueId v43 = b.constant(0x1.e000000000000p+3);
+        const ValueId v44 = b.cmp((CmpOp)3, v24, v43);
+        const ValueId v49 = b.select(v44, v24, v43);
+        const ValueId v50 = inline_unary(b, (UnaryOp)24, v49, 0u, 0u, 0u);
+        const ValueId v51 = inline_unary(b, (UnaryOp)9, v50, 0u, 0u, 0u);
+        const ValueId v52 = b.constant(0x1.0000000000000p-1);
+        const ValueId v53 = inline_binary(b, (BinaryOp)2, v52, v51, 0u, 0u);
+        const ValueId v54 = b.constant(0x1.07ef800000000p+17);
+        const ValueId v56 = b.constant(0x1.44d8000000000p+13);
+        const ValueId v57_p = b.binary(BinaryOp::Mul, v54, v53);
+        const ValueId v57 = b.binary(BinaryOp::Sub, v56, v57_p);
+        const ValueId v59 = b.constant(-0x1.d880000000000p+9);
+        const ValueId v60_p = b.binary(BinaryOp::Mul, v53, v57);
+        const ValueId v60 = b.binary(BinaryOp::Add, v60_p, v59);
+        const ValueId v62 = b.constant(0x1.a400000000000p+6);
+        const ValueId v63_p = b.binary(BinaryOp::Mul, v53, v60);
+        const ValueId v63 = b.binary(BinaryOp::Add, v63_p, v62);
+        const ValueId v65 = b.constant(-0x1.e000000000000p+3);
+        const ValueId v66_p = b.binary(BinaryOp::Mul, v53, v63);
+        const ValueId v66 = b.binary(BinaryOp::Add, v66_p, v65);
+        const ValueId v68 = b.constant(0x1.8000000000000p+1);
+        const ValueId v69_p = b.binary(BinaryOp::Mul, v53, v66);
+        const ValueId v69 = b.binary(BinaryOp::Add, v69_p, v68);
+        const ValueId v71 = b.constant(-0x1.0000000000000p+0);
+        const ValueId v72_p = b.binary(BinaryOp::Mul, v53, v69);
+        const ValueId v72 = b.binary(BinaryOp::Add, v72_p, v71);
+        const ValueId v74 = b.constant(0x1.0000000000000p+0);
+        const ValueId v75_p = b.binary(BinaryOp::Mul, v53, v72);
+        const ValueId v75 = b.binary(BinaryOp::Add, v75_p, v74);
+        const ValueId v82 = b.select(v44, v43, v24);
+        const ValueId v83 = inline_unary(b, (UnaryOp)19, v82, 0u, 0u, 0u);
+        const ValueId v84 = inline_binary(b, (BinaryOp)2, v75, v50, 0u, 0u);
+        const ValueId v90 = b.select(v44, v84, v83);
+        const ValueId v91 = inline_unary(b, (UnaryOp)2, v90, 0u, 0u, 0u);
+        const ValueId v92 = inline_unary(b, (UnaryOp)9, v49, 0u, 0u, 0u);
+        const ValueId v93 = inline_binary(b, (BinaryOp)1, v91, v92, 0u, 0u);
+        const ValueId v94 = b.constant(0x1.250d048e7a1bdp-1);
+        const ValueId v95 = inline_binary(b, (BinaryOp)1, v93, v94, 0u, 0u);
+        const ValueId v96 = b.constant(-0x1.0c6f7a0b5ed8dp-20);
+        const ValueId v97 = inline_binary(b, (BinaryOp)5, v42, v96, 1u, 0u);
+        const ValueId v98 = b.constant(0x1.0c6f7a0b5ed8dp-20);
+        const ValueId v99 = inline_binary(b, (BinaryOp)6, v97, v98, 1u, 0u);
+        const ValueId v100 = b.constant(-0x1.b000000000000p+4);
+        const ValueId v101 = b.cmp((CmpOp)2, v24, v100);
+        const ValueId v102 = inline_cast(b, (CastOp)1, v101, 0u);
+        const ValueId v104 = b.cmp((CmpOp)0, v24, v43);
+        const ValueId v105 = inline_cast(b, (CastOp)1, v104, 0u);
+        const ValueId v106 = inline_binary(b, (BinaryOp)11, v102, v105, 0u, 0u);
+        const ValueId v107 = inline_cast(b, (CastOp)0, v106, 0u);
+        const ValueId v108 = inline_binary(b, (BinaryOp)2, v107, v99, 0u, 0u);
+        const ValueId v110 = inline_binary(b, (BinaryOp)5, v82, v100, 1u, 0u);
+        const ValueId v111 = inline_unary(b, (UnaryOp)9, v110, 0u, 0u, 0u);
+        const ValueId v112 = inline_unary(b, (UnaryOp)0, v111, 0u, 0u, 0u);
+        const ValueId v113 = inline_unary(b, (UnaryOp)1, v112, 0u, 0u, 0u);
+        const ValueId v114 = b.constant(-0x1.20dd750429b6dp+0);
+        const ValueId v115 = inline_binary(b, (BinaryOp)2, v114, v113, 0u, 0u);
+        const ValueId v116 = inline_unary(b, (UnaryOp)24, v83, 0u, 0u, 0u);
+        const ValueId v117 = inline_binary(b, (BinaryOp)2, v115, v116, 0u, 0u);
+        const ValueId v119_p = b.binary(BinaryOp::Mul, v117, v108);
+        const ValueId v119 = b.binary(BinaryOp::Add, v119_p, v91);
+        const ValueId v125 = b.select(v44, v95, v119);
+        const ValueId v126 = inline_binary(b, (BinaryOp)0, v17, v125, 0u, 0u);
+        return v126;
+      }
+      case 15u: {
+        const ValueId v9 = inline_unary(b, (UnaryOp)2, args[2], 0u, 0u, 0u);
+        const ValueId v10 = inline_unary(b, (UnaryOp)0, v9, 0u, 0u, 0u);
+        const ValueId v11 = b.constant(-0x1.d67f1c864beb5p-1);
+        const ValueId v12 = inline_binary(b, (BinaryOp)0, v11, v10, 0u, 0u);
+        const ValueId v13 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v14 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v15 = inline_binary(b, (BinaryOp)2, v13, v14, 0u, 0u);
+        const ValueId v16 = inline_unary(b, (UnaryOp)9, v15, 0u, 0u, 0u);
+        const ValueId v17 = b.constant(-0x1.0000000000000p-1);
+        const ValueId v19_p = b.binary(BinaryOp::Mul, v17, v16);
+        const ValueId v19 = b.binary(BinaryOp::Add, v19_p, v12);
+        const ValueId v22 = inline_binary(b, (BinaryOp)2, v13, v14, 0u, 0u);
+        const ValueId v23 = inline_binary(b, (BinaryOp)2, args[3], v22, 0u, 0u);
+        const ValueId v24 = inline_unary(b, (UnaryOp)0, v23, 0u, 0u, 0u);
+        const ValueId v25 = b.constant(0x1.6a09e667f3bcdp-1);
+        const ValueId v26 = inline_binary(b, (BinaryOp)2, v24, v25, 0u, 0u);
+        const ValueId v27 = inline_unary(b, (UnaryOp)0, v22, 0u, 0u, 0u);
+        const ValueId v28 = b.constant(0x1.1ccf385ebc8a0p+1023);
+        const ValueId v29 = inline_binary(b, (BinaryOp)6, args[2], v28, 1u, 0u);
+        const ValueId v30 = b.fma(v27, v29, v13);
+        const ValueId v31 = inline_unary(b, (UnaryOp)0, v23, 0u, 0u, 0u);
+        const ValueId v32 = b.fma(args[3], v22, v31);
+        const ValueId v33 = inline_binary(b, (BinaryOp)2, args[3], v30, 0u, 0u);
+        const ValueId v35_p = b.binary(BinaryOp::Mul, v33, v14);
+        const ValueId v35 = b.binary(BinaryOp::Add, v35_p, v32);
+        const ValueId v37 = b.fma(v23, v25, v26);
+        const ValueId v38 = b.constant(-0x1.bdd3413b26456p-55);
+        const ValueId v40_p = b.binary(BinaryOp::Mul, v23, v38);
+        const ValueId v40 = b.binary(BinaryOp::Add, v40_p, v37);
+        const ValueId v43_p = b.binary(BinaryOp::Mul, v35, v25);
+        const ValueId v43 = b.binary(BinaryOp::Add, v43_p, v40);
+        const ValueId v44 = inline_unary(b, (UnaryOp)0, v43, 0u, 0u, 0u);
+        const ValueId v45 = b.constant(0x1.e000000000000p+3);
+        const ValueId v46 = b.cmp((CmpOp)3, v26, v45);
+        const ValueId v51 = b.select(v46, v26, v45);
+        const ValueId v52 = inline_unary(b, (UnaryOp)24, v51, 0u, 0u, 0u);
+        const ValueId v53 = inline_unary(b, (UnaryOp)9, v52, 0u, 0u, 0u);
+        const ValueId v54 = b.constant(0x1.0000000000000p-1);
+        const ValueId v55 = inline_binary(b, (BinaryOp)2, v54, v53, 0u, 0u);
+        const ValueId v56 = b.constant(0x1.07ef800000000p+17);
+        const ValueId v58 = b.constant(0x1.44d8000000000p+13);
+        const ValueId v59_p = b.binary(BinaryOp::Mul, v56, v55);
+        const ValueId v59 = b.binary(BinaryOp::Sub, v58, v59_p);
+        const ValueId v61 = b.constant(-0x1.d880000000000p+9);
+        const ValueId v62_p = b.binary(BinaryOp::Mul, v55, v59);
+        const ValueId v62 = b.binary(BinaryOp::Add, v62_p, v61);
+        const ValueId v64 = b.constant(0x1.a400000000000p+6);
+        const ValueId v65_p = b.binary(BinaryOp::Mul, v55, v62);
+        const ValueId v65 = b.binary(BinaryOp::Add, v65_p, v64);
+        const ValueId v67 = b.constant(-0x1.e000000000000p+3);
+        const ValueId v68_p = b.binary(BinaryOp::Mul, v55, v65);
+        const ValueId v68 = b.binary(BinaryOp::Add, v68_p, v67);
+        const ValueId v70 = b.constant(0x1.8000000000000p+1);
+        const ValueId v71_p = b.binary(BinaryOp::Mul, v55, v68);
+        const ValueId v71 = b.binary(BinaryOp::Add, v71_p, v70);
+        const ValueId v73 = b.constant(-0x1.0000000000000p+0);
+        const ValueId v74_p = b.binary(BinaryOp::Mul, v55, v71);
+        const ValueId v74 = b.binary(BinaryOp::Add, v74_p, v73);
+        const ValueId v76 = b.constant(0x1.0000000000000p+0);
+        const ValueId v77_p = b.binary(BinaryOp::Mul, v55, v74);
+        const ValueId v77 = b.binary(BinaryOp::Add, v77_p, v76);
+        const ValueId v84 = b.select(v46, v45, v26);
+        const ValueId v85 = inline_unary(b, (UnaryOp)19, v84, 0u, 0u, 0u);
+        const ValueId v86 = inline_binary(b, (BinaryOp)2, v77, v52, 0u, 0u);
+        const ValueId v92 = b.select(v46, v86, v85);
+        const ValueId v93 = inline_unary(b, (UnaryOp)2, v92, 0u, 0u, 0u);
+        const ValueId v94 = inline_unary(b, (UnaryOp)9, v51, 0u, 0u, 0u);
+        const ValueId v95 = inline_binary(b, (BinaryOp)1, v93, v94, 0u, 0u);
+        const ValueId v96 = b.constant(0x1.250d048e7a1bdp-1);
+        const ValueId v97 = inline_binary(b, (BinaryOp)1, v95, v96, 0u, 0u);
+        const ValueId v98 = b.constant(-0x1.0c6f7a0b5ed8dp-20);
+        const ValueId v99 = inline_binary(b, (BinaryOp)5, v44, v98, 1u, 0u);
+        const ValueId v100 = b.constant(0x1.0c6f7a0b5ed8dp-20);
+        const ValueId v101 = inline_binary(b, (BinaryOp)6, v99, v100, 1u, 0u);
+        const ValueId v102 = b.constant(-0x1.b000000000000p+4);
+        const ValueId v103 = b.cmp((CmpOp)2, v26, v102);
+        const ValueId v104 = inline_cast(b, (CastOp)1, v103, 0u);
+        const ValueId v106 = b.cmp((CmpOp)0, v26, v45);
+        const ValueId v107 = inline_cast(b, (CastOp)1, v106, 0u);
+        const ValueId v108 = inline_binary(b, (BinaryOp)11, v104, v107, 0u, 0u);
+        const ValueId v109 = inline_cast(b, (CastOp)0, v108, 0u);
+        const ValueId v110 = inline_binary(b, (BinaryOp)2, v109, v101, 0u, 0u);
+        const ValueId v112 = inline_binary(b, (BinaryOp)5, v84, v102, 1u, 0u);
+        const ValueId v113 = inline_unary(b, (UnaryOp)9, v112, 0u, 0u, 0u);
+        const ValueId v114 = inline_unary(b, (UnaryOp)0, v113, 0u, 0u, 0u);
+        const ValueId v115 = inline_unary(b, (UnaryOp)1, v114, 0u, 0u, 0u);
+        const ValueId v116 = b.constant(-0x1.20dd750429b6dp+0);
+        const ValueId v117 = inline_binary(b, (BinaryOp)2, v116, v115, 0u, 0u);
+        const ValueId v118 = inline_unary(b, (UnaryOp)24, v85, 0u, 0u, 0u);
+        const ValueId v119 = inline_binary(b, (BinaryOp)2, v117, v118, 0u, 0u);
+        const ValueId v121_p = b.binary(BinaryOp::Mul, v119, v110);
+        const ValueId v121 = b.binary(BinaryOp::Add, v121_p, v93);
+        const ValueId v127 = b.select(v46, v97, v121);
+        const ValueId v128 = inline_binary(b, (BinaryOp)0, v19, v127, 0u, 0u);
+        return v128;
+      }
+      default:
+        return b.constant(0.0);
+    }
+  };
+  return emit_terms();
+}
+
 // Scalar (N == 1) High-stage StanLIR inline builder for std_normal_lpdf.
 ValueId emit_std_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
                           uint8_t active_mask, bool propto) {
@@ -3071,6 +3801,7 @@ bool has_stdlib_density_inline(uint16_t opcode) {
     case OP_CAUCHY_LPDF:
     case OP_CHI_SQUARE_LPDF:
     case OP_DOUBLE_EXP_LPDF:
+    case OP_EXP_MOD_NORMAL_LPDF:
     case OP_EXPONENTIAL_LPDF:
     case OP_FRECHET_LPDF:
     case OP_GAMMA_LPDF:
@@ -3085,6 +3816,7 @@ bool has_stdlib_density_inline(uint16_t opcode) {
     case OP_RAYLEIGH_LPDF:
     case OP_SCALED_INV_CHI_SQUARE_LPDF:
     case OP_SKEW_DOUBLE_EXPONENTIAL_LPDF:
+    case OP_SKEW_NORMAL_LPDF:
     case OP_STD_NORMAL_LPDF:
     case OP_STUDENT_T_LPDF:
     case OP_WEIBULL_LPDF:
@@ -3117,6 +3849,10 @@ ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,
     case OP_DOUBLE_EXP_LPDF:
       if (args.size() == 3)
         return emit_double_exponential_lpdf_inline(b, args, active_mask, propto);
+      break;
+    case OP_EXP_MOD_NORMAL_LPDF:
+      if (args.size() == 4)
+        return emit_exp_mod_normal_lpdf_inline(b, args, active_mask, propto);
       break;
     case OP_EXPONENTIAL_LPDF:
       if (args.size() == 2)
@@ -3173,6 +3909,10 @@ ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,
     case OP_SKEW_DOUBLE_EXPONENTIAL_LPDF:
       if (args.size() == 4)
         return emit_skew_double_exponential_lpdf_inline(b, args, active_mask, propto);
+      break;
+    case OP_SKEW_NORMAL_LPDF:
+      if (args.size() == 4)
+        return emit_skew_normal_lpdf_inline(b, args, active_mask, propto);
       break;
     case OP_STD_NORMAL_LPDF:
       if (args.size() == 1)

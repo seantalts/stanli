@@ -297,9 +297,7 @@ namespace stanli {
   X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3, 3)   \
   X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)
 
-#define STANLI_SCALAR_DENSITY_LIST_REST_A(X)     \
-  X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4, 2) \
-  X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)
+#define STANLI_SCALAR_DENSITY_LIST_REST_A(X)
 
 #define STANLI_SCALAR_DENSITY_LIST_REST_B(X) \
   X(OP_STUDENT_T_LPDF, student_t_lpdf, 4, 3) \
@@ -325,7 +323,9 @@ namespace stanli {
   X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3, 2)                         \
   X(OP_PARETO_LPDF, pareto_lpdf, 3, 2)                                   \
   X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)                               \
-  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2)
+  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2)                 \
+  X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)                   \
+  X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4, 2)
 
 // Densities whose scalar (N == 1) calls inline into High-stage StanLIR from
 // runtime/stdlib/<base>.stan while N > 1 calls keep their existing kernels
@@ -355,6 +355,8 @@ namespace stanli {
   X(double_exponential_lpdf, AfterBoth, y, mu, sigma)           \
   X(logistic_lpdf, First, y, mu, sigma)                         \
   X(uniform_lpdf, First, y, alpha, beta)                        \
+  X(exp_mod_normal_lpdf, First, y, mu, sigma, lambda)           \
+  X(skew_normal_lpdf, First, y, mu, sigma, alpha)               \
   X(normal_lpdf, First, y, mu, sigma)                           \
   X(std_normal_lpdf, First, y)                                  \
   X(student_t_lpdf, First, y, nu, mu, sigma)                    \
@@ -749,6 +751,21 @@ inline double logistic_slope(double u, double y) {
                                     : logistic_slope_from_tail(u);
 }
 
+// Derivative of erfc(x): -2/sqrt(pi) * exp(-x^2), with the rounding error of
+// x^2 put back via Veltkamp-Dekker splitting (no libm fma call on baseline
+// x86-64) so exp(-(x^2 + e)) stays within ~1 ULP for |x| <= 27.
+inline double erfc_slope(double x) {
+  const double x2 = x * x;
+  const double ex = std::exp(-x2);
+  if (ex == 0.0) return -0.0;
+  if (std::fabs(x) <= 2.0) return -(1.1283791670955125738961589031215452 * ex);
+  const double c = 134217729.0 * x;
+  const double xh = c - (c - x);
+  const double xl = x - xh;
+  const double e = ((xh * xh - x2) + 2.0 * xh * xl) + xl * xl;
+  return -(1.1283791670955125738961589031215452 * (ex * (1.0 - e)));
+}
+
 // Scalar unary math, one line each: opcode, kernel, registration, lowering
 // entry and interpreter branch all come from here. `x` is the argument, `y`
 // the already-computed output and `seed` the upstream adjoint. Keeping the
@@ -780,9 +797,7 @@ inline double logistic_slope(double u, double y) {
   X(OP_ERF, erf, std::erf(x),                                                  \
     seed*(stan::math::TWO_OVER_SQRT_PI * std::exp(-x * x)),                    \
     UnaryTopology::Chained)                                                    \
-  X(OP_ERFC, erfc, std::erfc(x),                                               \
-    -(seed * (stan::math::TWO_OVER_SQRT_PI * std::exp(-x * x))),               \
-    UnaryTopology::Chained)                                                    \
+  X(OP_ERFC, erfc, std::erfc(x), seed* erfc_slope(x), UnaryTopology::Chained)  \
   X(OP_INV, inv, 1.0 / x,                                                      \
     -(std::isfinite(x * x) && x * x != 0.0 ? seed / (x * x) : (seed / x) / x), \
     UnaryTopology::Chained)                                                    \
