@@ -4380,6 +4380,7 @@ struct RecPlan {
   vector<vector<int32_t>> entries;
   vector<int32_t> order;
   bool ranks = false;
+  bool speculative = false;
 };
 
 class Recorder {
@@ -4397,25 +4398,49 @@ class Recorder {
     cap_ = topt.cap_bytes / (int64_t)sizeof(double);
   }
 
-  int run() {
-    {
-      const RegionId body = m_.functions[fn_].body;
-      // A copy: the evaluator adds a region.
-      const vector<OpId> ops = m_.region(body).ops;
-      stage_ = std::make_unique<StageMap>(m_, fn_);
-      ev_ = std::make_unique<FoldEvaluator>(
-          m_, data_, ops, st_ ? &st_->record_visits : nullptr);
-      bind_.assign(m_.types.size(), kUnbound);
-      stamp_.assign(m_.types.size(), 0);
-      for (ValueId p : m_.functions[fn_].params) bind_[p.v] = kSelf;
-      classify(body);
-      outside(body);
-      ev_.reset();
-    }
+  void record() {
+    const RegionId body = m_.functions[fn_].body;
+    // A copy: the evaluator adds a region.
+    const vector<OpId> ops = m_.region(body).ops;
+    stage_ = std::make_unique<StageMap>(m_, fn_);
+    ev_ = std::make_unique<FoldEvaluator>(m_, data_, ops,
+                                          st_ ? &st_->record_visits : nullptr);
+    bind_.assign(m_.types.size(), kUnbound);
+    stamp_.assign(m_.types.size(), 0);
+    for (ValueId p : m_.functions[fn_].params) bind_[p.v] = kSelf;
+    classify(body);
+    outside(body);
+    ev_.reset();
+  }
+
+  bool has_speculative() const {
+    for (const RecPlan& p : plans_)
+      if (p.speculative) return true;
+    return false;
+  }
+
+  void drop_plans(const std::unordered_set<size_t>& drop_idx) {
+    vector<RecPlan> kept;
+    kept.reserve(plans_.size());
+    for (size_t i = 0; i < plans_.size(); ++i)
+      if (!drop_idx.count(i)) kept.push_back(std::move(plans_[i]));
+    plans_ = std::move(kept);
+  }
+
+  int64_t remaining_evals() const { return budget_; }
+  int64_t remaining_doubles() const { return cap_; }
+
+  int apply(vector<std::pair<size_t, OpId>>* spec_loops = nullptr) {
     if (plans_.empty() && folds_.empty() && checks_.empty()) return 0;
+    literal_.clear();
+    cloned_.clear();
     Remap rm;
     vector<OpId> entry;
-    for (RecPlan& p : plans_) emit(p, rm, entry);
+    for (size_t i = 0; i < plans_.size(); ++i) {
+      const OpId fl = emit(plans_[i], rm, entry);
+      if (spec_loops && plans_[i].speculative && fl.valid())
+        spec_loops->push_back({i, fl});
+    }
     for (const auto& f : folds_) {
       const auto c = new_const(m_, m_.type(f.first), f.second.data());
       entry.push_back(c.first);
@@ -4429,6 +4454,11 @@ class Recorder {
     apply_remap(m_, fn_, rm);
     if (st_) st_->recorded_loops += (int)plans_.size();
     return (int)(plans_.size() + folds_.size() + checks_.size());
+  }
+
+  int run() {
+    record();
+    return apply();
   }
 
  private:
@@ -5456,21 +5486,23 @@ class Recorder {
           has_vec_tbl = true;
       data_slice_ok = elim_data && has_vec_tbl;
     }
-    if ((!data_slice_ok &&
-         ((!resolved_ && N > 0) || after >= visits_ + whole_ops_)) ||
-        body > max_body_ || copies > max_copied_ || tables > cap_)
+    const bool base_reject =
+        (!resolved_ && N > 0) || after >= visits_ + whole_ops_;
+    if ((!data_slice_ok && base_reject) || body > max_body_ ||
+        copies > max_copied_ || tables > cap_)
       return false;
     cap_ -= tables;
     p.cols = std::move(cols_);
     p.entries = std::move(entries_);
     p.order = std::move(order_);
     p.ranks = ranks_;
+    p.speculative = data_slice_ok && base_reject;
     return true;
   }
 
   // Replaces plan `p`'s loop by the table loop; the results' renames go to
   // `rm`, and the constants to `entry` (the start of the function).
-  void emit(RecPlan& p, Remap& rm, vector<OpId>& entry) {
+  OpId emit(RecPlan& p, Remap& rm, vector<OpId>& entry) {
     const Op fo = m_.op(p.nest);
     const size_t S = p.shapes.size();
     const int64_t N = (int64_t)p.shape.size();
@@ -5713,6 +5745,7 @@ class Recorder {
     const auto at = std::find(pops.begin(), pops.end(), p.nest);
     const size_t pos = (size_t)(at - pops.begin());
     pops.erase(at);
+    OpId emitted_for{};
     if (N > 0) {
       const RegionId body_r{(uint32_t)m_.regions.size()};
       m_.regions.emplace_back();
@@ -5729,6 +5762,7 @@ class Recorder {
       m_.set_op_region(fl, body_r, 1);
       vector<OpId>& parent_ops = m_.region(p.parent).ops;
       parent_ops.insert(parent_ops.begin() + (std::ptrdiff_t)pos, fl);
+      emitted_for = fl;
     } else {
       outs = inits;
     }
@@ -5742,6 +5776,7 @@ class Recorder {
       else
         rm.set(out, constant(m_.type(out), r.known.data()));
     }
+    return emitted_for;
   }
 
   Module& m_;
@@ -5823,13 +5858,16 @@ class Recorder {
 
 // Elementwise ops inside a constant-bound For loop whose operands are
 // contiguous trip slices Gather(kGatherRun)(X, L*iv + off) and (for Binary /
-// binary kernels) loop-invariant scalars move before the loop as one vector op
-// over all T * L elements, and the body reads each trip's slice via
-// Gather(kGatherRun). Preserves exact element values and (outside Strict with
-// active invariant scalars) adjoints; ops that may throw or call checked Stan
-// Math functions stay in the loop.
-int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
-  const FnInfo I = analyze(m, fn_idx);
+// Ternary / binary kernels) loop-invariant scalars move before the loop as one
+// vector op over all T * L elements, and the body reads each trip's slice via
+// Gather(kGatherRun). Preserves exact element values; in Default mode, active
+// invariant scalars (or constant-index Extracts of invariant containers) are
+// spread via Gather so reverse AD accumulates in descending order and active
+// scalar ops are not copied across trips. Ops that may throw or call checked
+// Stan Math functions stay in the loop.
+int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
+                      int64_t* rem_doubles) {
+  const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
     return 0;
   const Op fo = m.op(for_oi);
@@ -5849,12 +5887,14 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
   vector<OpId> before;
   // A scalar that the body computes from invariant values alone by pure
   // ops that cannot throw (e.g. Extract of a parameter vector at a constant
-  // in-range index): a copy of its computation before the loop.
+  // in-range index): a copy of its computation before the loop. In Default
+  // mode, active scalar ops are never copied across trips.
   std::unordered_map<uint32_t, ValueId> copied;
   vector<uint32_t> fresh;
   std::function<ValueId(ValueId, int)> outside = [&](ValueId v,
                                                      int depth) -> ValueId {
     if (invariant(v)) return v;
+    if (mode == FpMode::Default && I.act(v)) return ValueId{};
     const auto it = copied.find(v.v);
     if (it != copied.end()) return it->second;
     const OpId d = I.def(v);
@@ -5880,6 +5920,76 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
     copied[v.v] = y;
     fresh.push_back(v.v);
     return y;
+  };
+  // Default mode: spread an active invariant scalar (or constant-index Extract
+  // of an invariant container) into a length-(T*L) Gather so reverse AD
+  // accumulates into the scalar/element adjoint in descending trip order.
+  using IdxKey = std::pair<int64_t, int64_t>;  // (flat_idx, total_len)
+  using SpreadKey = std::tuple<uint32_t, int64_t, int64_t>;
+  std::map<IdxKey, ValueId> spread_idx;
+  std::map<SpreadKey, ValueId> spread_val;
+  vector<IdxKey> fresh_idx;
+  vector<SpreadKey> fresh_spread;
+  const auto resolve_scalar = [&](ValueId u, int64_t total_len,
+                                  int64_t* used_doubles) -> ValueId {
+    if (mode == FpMode::Fast || !I.act(u)) return outside(u, 0);
+    ValueId base;
+    int64_t flat_idx = 0;
+    if (invariant(u)) {
+      base = u;
+      flat_idx = 0;
+    } else {
+      const OpId d = I.def(u);
+      if (!d.valid() || I.op_region[d.v] != body) return ValueId{};
+      const Op dop = m.op(d);
+      if (dop.kind != OpKind::Extract || dop.n_in < 2 || dop.n_out != 1)
+        return ValueId{};
+      const ValueId src = m.in(dop, 0);
+      if (!invariant(src) || !f64(m, src) ||
+          m.type(src).size_class != SizeClass::Static)
+        return ValueId{};
+      const int64_t fi =
+          const_flat_index(m, I, dop, 1, dop.n_in - 1, m.type(src));
+      if (fi < 0) return ValueId{};
+      base = src;
+      flat_idx = fi;
+    }
+    const SpreadKey sk{base.v, flat_idx, total_len};
+    auto sit = spread_val.find(sk);
+    if (sit != spread_val.end()) return sit->second;
+    const IdxKey ik{flat_idx, total_len};
+    ValueId iv_const;
+    auto iit = spread_idx.find(ik);
+    if (iit != spread_idx.end()) {
+      iv_const = iit->second;
+    } else {
+      if (rem_doubles && total_len > *rem_doubles - *used_doubles)
+        return ValueId{};
+      const vector<double> idxs((size_t)total_len, (double)flat_idx);
+      const auto ic =
+          new_const(m, Type::vec((int32_t)total_len, Elem::I32), idxs.data());
+      before.push_back(ic.first);
+      iv_const = ic.second;
+      *used_doubles += total_len;
+      spread_idx[ik] = iv_const;
+      fresh_idx.push_back(ik);
+    }
+    Type gt = Type::vec((int32_t)total_len);
+    gt.flags = (uint8_t)(m.type(base).flags & kStaticVar);
+    const ValueId g = add_value(m, gt);
+    before.push_back(add_op(m, OpKind::Gather, 0, {base, iv_const}, {g}));
+    spread_val[sk] = g;
+    fresh_spread.push_back(sk);
+    return g;
+  };
+  const auto rollback = [&](size_t mark) {
+    before.resize(mark);
+    for (uint32_t v : fresh) copied.erase(v);
+    for (const auto& k : fresh_idx) spread_idx.erase(k);
+    for (const auto& k : fresh_spread) spread_val.erase(k);
+    fresh.clear();
+    fresh_idx.clear();
+    fresh_spread.clear();
   };
   struct Slice {
     ValueId x;                // the invariant vector
@@ -5997,21 +6107,41 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
     if (!ok || !first) continue;
     vector<ValueId> scalar((size_t)op.n_in);
     const size_t mark = before.size();
+    int64_t used_doubles = 0;
     for (int k = 0; ok && k < op.n_in; ++k) {
       const ValueId u = m.in(op, k);
       if (slices.count(u.v) && len(m, u) == L) continue;
-      scalar[(size_t)k] = outside(u, 0);
+      scalar[(size_t)k] = resolve_scalar(u, T * L, &used_doubles);
       ok = scalar[(size_t)k].valid();
     }
     if (!ok) {
-      before.resize(mark);
-      for (uint32_t v : fresh) copied.erase(v);
-      fresh.clear();
+      rollback(mark);
       continue;
     }
-    fresh.clear();
-    vector<ValueId> ins;
     vector<int64_t> lens;
+    lens.reserve((size_t)op.n_in);
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId u = m.in(op, k);
+      const auto it = slices.find(u.v);
+      if (it != slices.end() && len(m, u) == L)
+        lens.push_back(T * L);
+      else
+        lens.push_back(len(m, scalar[(size_t)k]));
+    }
+    KernelSite ns;
+    if (kernel) {
+      const KernelSite& old_s = m.sites[op.aux];
+      if (!rebind(old_s, old_s.opcode, old_s.variant, lens, T * L, &ns)) {
+        rollback(mark);
+        continue;
+      }
+    }
+    fresh.clear();
+    fresh_idx.clear();
+    fresh_spread.clear();
+    if (rem_doubles) *rem_doubles -= used_doubles;
+    vector<ValueId> ins;
+    ins.reserve((size_t)op.n_in);
     for (int k = 0; k < op.n_in; ++k) {
       const ValueId u = m.in(op, k);
       const auto it = slices.find(u.v);
@@ -6024,15 +6154,10 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
         v = it->second.x;
       }
       ins.push_back(v);
-      lens.push_back(len(m, v));
     }
     Type ht = Type::vec((int32_t)(T * L));
     ht.flags = (uint8_t)(m.type(y).flags & kStaticVar);
     if (kernel) {
-      KernelSite ns;
-      const KernelSite& old_s = m.sites[op.aux];
-      if (!rebind(old_s, old_s.opcode, old_s.variant, lens, T * L, &ns))
-        continue;
       const ValueId h = add_value(m, ht);
       m.sites.push_back(std::move(ns));
       before.push_back(add_op(m, OpKind::CallKernel, op.sub, ins, {h},
@@ -6071,10 +6196,12 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
 // containers into `x`. Runs once at compile time with element markers via
 // FoldEvaluator::set (without mutating `m`) to compute the final permutation,
 // then replaces the loop by one Gather (or identity if trivial). Keeps the
-// loop if it throws or (in Strict) if any source element feeds two outputs.
+// loop if it throws, exceeds the shared evaluation/table budget, or (in
+// Default mode) if any active source element feeds two outputs.
 int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
-                     const PassOptions& opt, int64_t cap_evals) {
-  const FnInfo I = analyze(m, fn_idx);
+                     const PassOptions& opt, int64_t* rem_evals,
+                     int64_t* rem_doubles) {
+  const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
     return 0;
   const Op fo = m.op(for_oi);
@@ -6176,8 +6303,10 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
     offset.push_back(total);
     total += len(m, s);
   }
-  if (total > (int64_t)INT32_MAX ||
-      (hi - lo + 1) * (int64_t)R.ops.size() > cap_evals)
+  const int64_t ops_per_trip = std::max<int64_t>(1, (int64_t)R.ops.size());
+  if (total > (int64_t)INT32_MAX || (rem_doubles && total > *rem_doubles) ||
+      (rem_evals &&
+       (*rem_evals <= 0 || (hi - lo + 1) > *rem_evals / ops_per_trip)))
     return 0;
   vector<double> codes;
   {
@@ -6197,8 +6326,10 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
         v[e] = (double)(offset[s] + (int64_t)e);
       ev.set(sources[s], v.data());
     }
-    int64_t budget = cap_evals;
-    if (!ev.run_counted(for_oi, &budget)) return 0;
+    int64_t local_budget = rem_evals ? *rem_evals : (int64_t{1} << 24);
+    const bool ok_run = ev.run_counted(for_oi, &local_budget);
+    if (rem_evals) *rem_evals = local_budget;
+    if (!ok_run) return 0;
     const double* p = ev.value(out);
     codes.assign(p, p + len(m, out));
   }
@@ -6206,18 +6337,17 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
   idx.reserve(codes.size());
   vector<uint8_t> used(sources.size(), 0);
   vector<uint8_t> seen((size_t)total, 0);
-  bool injective = true;
   for (double c : codes) {
     if (!(c >= 0 && c < (double)total) || c != std::trunc(c)) return 0;
     const int64_t e = (int64_t)c;
-    injective = injective && !seen[(size_t)e];
-    seen[(size_t)e] = 1;
-    idx.push_back((int32_t)e);
     size_t s = sources.size() - 1;
     while (offset[s] > e) --s;
+    if (seen[(size_t)e] && opt.fp_mode == FpMode::Default && I.act(sources[s]))
+      return 0;
+    seen[(size_t)e] = 1;
+    idx.push_back((int32_t)e);
     used[s] = 1;
   }
-  (void)injective;
   vector<OpId> ops;
   vector<ValueId> parts;
   vector<int64_t> shift(sources.size(), 0);
@@ -6258,6 +6388,8 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
   if (is_identity) {
     g = src;
   } else {
+    if (rem_doubles && (int64_t)idx.size() > *rem_doubles) return 0;
+    if (rem_doubles) *rem_doubles -= (int64_t)idx.size();
     vector<double> fi(idx.begin(), idx.end());
     const auto ic =
         new_const(m, Type::vec((int32_t)idx.size(), Elem::I32), fi.data());
@@ -6285,17 +6417,20 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
   return 1;
 }
 
-// Composes Gather(Gather(x, idx1), idx2) (looking through Reshape/Copy) when
-// both index operands are constant and in range. Collapses to kGatherRun when
-// the composed indices are contiguous, eliminating intermediate transpose
+// Composes Gather(Gather(x, idx1), idx2) (looking through size-preserving
+// Reshape/Copy) when both index operands are constant and in range. In Default
+// mode with an active source `x`, requires both `idx1` and `idx2` to be
+// injective so reverse scatter order is preserved. Collapses to kGatherRun
+// when the composed indices are contiguous, eliminating intermediate transpose
 // Gathers (e.g. dogs' row-major -> col-major -> row-slice round trip).
-int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode) {
-  const FnInfo I = analyze(m, fn_idx);
+int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
+                       int64_t* rem_doubles) {
+  const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   const auto const_gather_indices = [&](const Op& g, int64_t src_len,
                                         vector<int32_t>* out) -> bool {
     if (g.kind != OpKind::Gather || g.n_in != 2 || g.n_out != 1) return false;
     const int64_t out_len = len(m, m.out(g, 0));
-    if (out_len <= 0) return false;
+    if (out_len <= 0 || src_len <= 0) return false;
     const ValueId idx_v = m.in(g, 1);
     const OpId idx_def = I.def(idx_v);
     if (!idx_def.valid() || m.op(idx_def).kind != OpKind::Const) return false;
@@ -6303,9 +6438,10 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode) {
     if (g.law & kGatherRun) {
       if (len(m, idx_v) != 1 || co.aux >= m.pool.size()) return false;
       const double s = m.pool[co.aux];
-      if (!std::isfinite(s) || std::trunc(s) != s) return false;
+      if (!std::isfinite(s) || std::trunc(s) != s || !narrow<int32_t>(s))
+        return false;
       const int64_t s0 = (int64_t)s;
-      if (s0 < 0 || s0 + out_len > src_len) return false;
+      if (s0 < 0 || out_len > src_len - s0) return false;
       out->resize((size_t)out_len);
       for (int64_t k = 0; k < out_len; ++k)
         (*out)[(size_t)k] = (int32_t)(s0 + k);
@@ -6317,12 +6453,18 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode) {
     out->resize((size_t)out_len);
     for (int64_t k = 0; k < out_len; ++k) {
       const double v = m.pool[co.aux + (size_t)k];
-      if (!std::isfinite(v) || std::trunc(v) != v || v < 0 ||
-          v >= (double)src_len)
+      if (!std::isfinite(v) || std::trunc(v) != v || !narrow<int32_t>(v) ||
+          v < 0 || v >= (double)src_len)
         return false;
       (*out)[(size_t)k] = (int32_t)v;
     }
     return true;
+  };
+  const auto is_injective = [](const vector<int32_t>& idx) {
+    if (idx.size() <= 1) return true;
+    vector<int32_t> s = idx;
+    std::sort(s.begin(), s.end());
+    return std::adjacent_find(s.begin(), s.end()) == s.end();
   };
   vector<OpId> entry;
   std::unordered_map<uint32_t, vector<OpId>> repl;
@@ -6332,16 +6474,25 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode) {
     const Op g2 = m.op(oi);
     if (g2.kind != OpKind::Gather || g2.n_in != 2 || g2.n_out != 1) continue;
     ValueId src2 = m.in(g2, 0);
+    if (m.type(src2).size_class != SizeClass::Static) continue;
     vector<int32_t> idx2;
     if (!const_gather_indices(g2, len(m, src2), &idx2)) continue;
-    // Look through Reshape / Copy to an underlying Gather.
+    // Look through size- and element-type-preserving Reshape / Copy to an
+    // underlying Gather.
     ValueId cur = src2;
     for (int hop = 0; hop < 4; ++hop) {
       const OpId d = I.def(cur);
       if (!d.valid()) break;
       const Op op = m.op(d);
       if (op.kind == OpKind::Reshape || op.kind == OpKind::Copy) {
-        cur = m.in(op, 0);
+        if (op.n_in != 1 || op.n_out != 1) break;
+        const ValueId next = m.in(op, 0);
+        const Type tc = m.type(cur), tn = m.type(next);
+        if (tc.size_class != SizeClass::Static ||
+            tn.size_class != SizeClass::Static || tc.size() != tn.size() ||
+            tc.elem != tn.elem)
+          break;
+        cur = next;
         continue;
       }
       break;
@@ -6350,21 +6501,28 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode) {
     if (!g1_id.valid() || m.op(g1_id).kind != OpKind::Gather) continue;
     const Op g1 = m.op(g1_id);
     const ValueId x = m.in(g1, 0);
-    if (m.type(x).rank != 1 || m.type(x).size_class != SizeClass::Static)
+    const ValueId out = m.out(g2, 0);
+    const Type ot = m.type(out);
+    if (m.type(x).rank != 1 || m.type(x).size_class != SizeClass::Static ||
+        m.type(x).elem != m.type(cur).elem || m.type(cur).elem != ot.elem)
       continue;
     const RegionId xr = I.region_of(x);
     if (!xr.valid() || !I.within(I.op_region[oi.v], xr)) continue;
     vector<int32_t> idx1;
     if (!const_gather_indices(g1, len(m, x), &idx1)) continue;
-    (void)mode;
+    bool bounds_ok = (int64_t)idx1.size() == len(m, cur);
+    for (size_t k = 0; bounds_ok && k < idx2.size(); ++k)
+      bounds_ok = idx2[k] >= 0 && (size_t)idx2[k] < idx1.size();
+    if (!bounds_ok) continue;
+    if (mode == FpMode::Default && I.act(x)) {
+      if (!is_injective(idx1) || !is_injective(idx2)) continue;
+    }
     vector<int32_t> comp(idx2.size());
     bool run = true;
     for (size_t k = 0; k < idx2.size(); ++k) {
       comp[k] = idx1[(size_t)idx2[k]];
       if (k > 0 && comp[k] != comp[k - 1] + 1) run = false;
     }
-    const ValueId out = m.out(g2, 0);
-    const Type ot = m.type(out);
     vector<OpId> seq;
     if (run && comp[0] == 0 && (int64_t)comp.size() == len(m, x) &&
         same_shape(m.type(x), ot) &&
@@ -6374,6 +6532,9 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode) {
       ++n;
       continue;
     }
+    const int64_t need = run ? 1 : (int64_t)comp.size();
+    if (rem_doubles && need > *rem_doubles) continue;
+    if (rem_doubles) *rem_doubles -= need;
     const Type gt = ot.rank == 1 ? ot : [&] {
       Type t = Type::vec((int32_t)comp.size(), ot.elem);
       t.flags = (uint8_t)(ot.flags & kStaticVar);
@@ -6425,32 +6586,72 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode) {
 
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt, PassStats* stats) {
-  int total = Recorder(m, fn_idx, opt, topt, stats).run();
-  if (total) {
-    const int removed = dead_code(m, fn_idx);
-    if (stats) stats->ops_removed += removed;
+  Recorder rec(m, fn_idx, opt, topt, stats);
+  rec.record();
+  const bool has_spec = rec.has_speculative();
+  Module snap;
+  PassStats snap_stats;
+  if (has_spec) {
+    snap = m;
+    if (stats) snap_stats = *stats;
   }
-  // Hoist per-trip vector ops over data tables and collapse copy loops to one
-  // Gather (innermost loops first so nested loops can collapse bottom-up).
-  vector<OpId> fors;
-  walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
-    if (m.op(oi).kind == OpKind::For) fors.push_back(oi);
-  });
-  int slice_changes = 0;
-  for (auto it = fors.rbegin(); it != fors.rend(); ++it) {
-    const int h = hoist_trip_slices(m, fn_idx, *it, opt.fp_mode);
-    if (h) {
-      dead_code(m, fn_idx);
-      slice_changes += h;
+  const auto run_post = [&](int total,
+                            const vector<std::pair<size_t, OpId>>& spec_loops,
+                            std::unordered_set<size_t>* failed_spec) -> int {
+    if (total) {
+      const int removed = dead_code(m, fn_idx);
+      if (stats) stats->ops_removed += removed;
     }
-    const int g = gather_copy_loop(m, fn_idx, *it, opt, topt.max_evals);
-    if (g) slice_changes += g;
-  }
-  if (slice_changes) {
-    slice_changes += fuse_const_gathers(m, fn_idx, opt.fp_mode);
-    const int removed = dead_code(m, fn_idx);
-    if (stats) stats->ops_removed += removed;
-    total += slice_changes;
+    int64_t rem_evals = rec.remaining_evals();
+    int64_t rem_doubles = rec.remaining_doubles();
+    std::unordered_map<uint32_t, size_t> spec_by_op;
+    for (const auto& kv : spec_loops) spec_by_op[kv.second.v] = kv.first;
+    std::unordered_set<size_t> spec_helped;
+    // Hoist per-trip vector ops over data tables and collapse copy loops to one
+    // Gather (innermost loops first so nested loops can collapse bottom-up).
+    vector<OpId> fors;
+    walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
+      if (m.op(oi).kind == OpKind::For) fors.push_back(oi);
+    });
+    int slice_changes = 0;
+    for (auto it = fors.rbegin(); it != fors.rend(); ++it) {
+      const int h =
+          hoist_trip_slices(m, fn_idx, *it, opt.fp_mode, &rem_doubles);
+      if (h) {
+        dead_code(m, fn_idx);
+        slice_changes += h;
+      }
+      const int g =
+          gather_copy_loop(m, fn_idx, *it, opt, &rem_evals, &rem_doubles);
+      if (g) slice_changes += g;
+      if (h || g) {
+        const auto sit = spec_by_op.find(it->v);
+        if (sit != spec_by_op.end()) spec_helped.insert(sit->second);
+      }
+    }
+    if (failed_spec) {
+      for (const auto& kv : spec_loops)
+        if (!spec_helped.count(kv.first)) failed_spec->insert(kv.first);
+      if (!failed_spec->empty()) return 0;
+    }
+    if (slice_changes) {
+      slice_changes += fuse_const_gathers(m, fn_idx, opt.fp_mode, &rem_doubles);
+      const int removed = dead_code(m, fn_idx);
+      if (stats) stats->ops_removed += removed;
+      total += slice_changes;
+    }
+    return total;
+  };
+  vector<std::pair<size_t, OpId>> spec_loops;
+  int total = rec.apply(has_spec ? &spec_loops : nullptr);
+  std::unordered_set<size_t> failed_spec;
+  total = run_post(total, spec_loops, has_spec ? &failed_spec : nullptr);
+  if (!failed_spec.empty()) {
+    m = std::move(snap);
+    if (stats) *stats = snap_stats;
+    rec.drop_plans(failed_spec);
+    total = rec.apply(nullptr);
+    total = run_post(total, {}, nullptr);
   }
   return total;
 }

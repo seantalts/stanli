@@ -263,24 +263,33 @@ struct LoopTableOptions {
   int64_t max_evals = int64_t{1} << 24;
 };
 
-// The recorder. The function runs once at compile time, from the top, with
-// constants, data and the trip indices of loops with known bounds known and
-// parameters unknown; known ops run in the interpreter. Each For with known
-// bounds is recorded: every op with an unknown operand is recorded, with its
-// known operands as values, in the order the loop runs it. The trips of the
-// loops at one nesting depth are blocks (deeper loops are unrolled into
-// them), and blocks that record the same ops on the same operand wiring
-// share a shape. The loop becomes one For over the blocks that record
-// something, in trip order, that selects each block's shape from a constant
-// table and reads the known operands that change between blocks from
-// constant tables. Index checks and other known ops go. The recorded ops
-// keep their order and operands, so the log density and its gradient keep
-// their bits. A loop whose recording throws, or meets a print, reject or
-// RNG call on a path that data decides, stays as it is; so does a loop over
-// LoopTableOptions' limits, one that the loop vectorizer takes, and one
-// whose recorded loop would still run more than half of the ops that the
-// original ran. lower_mir_model calls it; run_stanlir_passes does not.
-// Returns the number of loops replaced.
+// The recorder and follow-on table/slice rewrites. The function runs once at
+// compile time, from the top, with constants, data and the trip indices of
+// loops with known bounds known and parameters unknown; known ops run in the
+// interpreter. Each For with known bounds is recorded: every op with an
+// unknown operand is recorded, with its known operands as values, in the order
+// the loop runs it. The trips of the loops at one nesting depth are blocks
+// (deeper loops are unrolled into them), and blocks that record the same ops
+// on the same operand wiring share a shape. The loop becomes one For over the
+// blocks that record something, in trip order, that selects each block's shape
+// from a constant table and reads the known operands that change between
+// blocks from constant tables. Index checks and other known ops go. The
+// recorded ops keep their order and operands, so the log density and its
+// gradient keep their bits. A loop whose recording throws, or meets a print,
+// reject or RNG call on a path that data decides, stays as it is; so does a
+// loop over LoopTableOptions' limits, one that the loop vectorizer takes, and
+// one whose recorded loop would not save work (unless a single-shape vector
+// table enables follow-on slice hoisting or copy-loop collapse).
+//
+// After recording, the pass also hoists elementwise ops over contiguous trip
+// slices before their For loop, collapses pure copy loops into a single
+// Gather, and composes constant Gather chains. In Default mode, active scalar
+// broadcasts are spread via Gather to preserve descending reverse-trip
+// accumulation order, active scalar ops are not copied across trips, and
+// copy-loop collapse / Gather fusion require injective active sources; Fast
+// mode permits adjoint regrouping. All helpers share LoopTableOptions'
+// max_evals and cap_bytes budgets. lower_mir_model calls it;
+// run_stanlir_passes does not. Returns the total number of rewrites applied.
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);
