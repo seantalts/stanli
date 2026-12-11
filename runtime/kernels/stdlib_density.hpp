@@ -172,6 +172,20 @@ using PrologueFn = void (*)(const double* x, double* pre);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
 }
 
+// Branchless log1p_exp of a block's lanes: fmax(x, 0) + log1p(exp(-fabs(x))),
+// keeping NaN and avoiding overflow on both tails.
+[[gnu::noinline]] inline void block_log1p_exp(const double* in, double* out,
+                                              int nb) {
+  alignas(64) double neg_abs[kB], e[kB], l[kB];
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) neg_abs[i] = -std::fabs(in[i]);
+  block_exp(neg_abs, e, nb);
+  block_log1p(e, l, nb);
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i)
+    out[i] = std::isnan(in[i]) ? in[i] : (in[i] > 0.0 ? in[i] : 0.0) + l[i];
+}
+
 // The sum of a block's first m lanes: Eigen's reduction, a tree over its
 // packets.
 inline double block_sum(const double* v, int m) {

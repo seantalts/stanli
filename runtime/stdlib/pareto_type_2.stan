@@ -38,6 +38,6 @@ functions {
     return -log(lambda);
   }
   real pareto_type_2_t3(real y, real mu, real lambda, real alpha) {
-    return -(alpha + 1) * log1p((y - mu) / lambda);
+    return -(alpha + 1) * log1p((y - mu) * inv(lambda));
   }
 }

@@ -167,6 +167,17 @@ if(NOT EMSCRIPTEN AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     APPEND PROPERTY COMPILE_OPTIONS -fmath-errno)
 endif()
 
+# The standard-library density kernels run each element's terms over a
+# block of lanes, with selects where a rule picks (the pullback of abs, a
+# support). GCC's default -ftrapping-math keeps it from if-converting a
+# select whose arms are floating-point arithmetic, so such a loop stays
+# scalar; clang ignores FP exceptions by default. Nothing reads the
+# exception flags, and the values do not change.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set_property(SOURCE runtime/kernels/stdlib_densities.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -fno-trapping-math)
+endif()
+
 # normal, cauchy, student_t, lognormal, beta, gamma and ordered_logistic
 # (shared cutpoints) have fused kernels (runtime/kernels/density_fused.cpp).
 # With this option ON the Stan Math instantiations they replace stay compiled,
@@ -284,7 +295,6 @@ if(EMSCRIPTEN)
   set_source_files_properties(
     runtime/kernels/density_fused.cpp
     runtime/kernels/densities_common.cpp
-    runtime/kernels/densities_common_b.cpp
     runtime/kernels/densities_lpmf.cpp
     runtime/kernels/densities_glm.cpp
     runtime/kernels/densities_rest.cpp
@@ -579,7 +589,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_lpmf.cpp
   runtime/kernels/densities_glm.cpp
   runtime/kernels/fused_glm_gather.cpp
-  runtime/kernels/densities_common_b.cpp
   runtime/kernels/densities_rest.cpp
   runtime/kernels/densities_rest_b.cpp
   runtime/kernels/densities_cdf_a.cpp

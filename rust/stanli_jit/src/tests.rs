@@ -2822,9 +2822,9 @@ fn broadcast_adjoint_is_summed_in_a_variable() {
             0,
             2 | 3 << 16,
         );
-        // A print passes pointers to a callout, so the body is not light
-        // and promotes nothing (`light_body`).
-        b.emit(op::PRINT, 0, 0, &[x], &[], 0, 0, 0);
+        // A print of a longer value passes pointers to a callout, so the
+        // body is not light and promotes nothing (`light_body`).
+        b.emit(op::PRINT, 0, 0, &[z], &[], 0, 0, 0);
         b.entries[1] = bwd;
         let n_adj = b.functions[bwd as usize].n_adj;
         let slr = b.serialize(&offsets());
@@ -2846,6 +2846,70 @@ fn broadcast_adjoint_is_summed_in_a_variable() {
             want += ts[i] * zs[i];
         }
         assert_eq!(t.adj[0].to_bits(), want.to_bits(), "level {level}");
+    }
+}
+
+/// A message copies its scalar operands to the stack, so a loop with an
+/// argument check in it stays light: the carried sum is a variable, and
+/// the check reads its current value, not the slot that the loop stores
+/// only at its end.
+#[test]
+fn scalar_messages_keep_loops_light() {
+    let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
+    for (kind, k) in [(op::PRINT, 0), (op::REJECT, 1)] {
+        let mut b = Builder::new();
+        b.messages = vec![b"m".to_vec()];
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let lo = b.konst(0.0);
+        let nb = b.arg(1, xs.len() as u32);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let limit = b.konst(4.0);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let s = b.binary(B_ADD, c[0], xi);
+            let big = b.cmp(C_GT, s, limit);
+            b.if_else(
+                big,
+                0,
+                |b| {
+                    b.emit(kind, 0, 0, &[s], &[], 0, 0, 0);
+                    vec![]
+                },
+                |_| vec![],
+            );
+            vec![s]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        assert!(
+            clif.lines()
+                .any(|l| l.starts_with("block") && l.contains(": f64")),
+            "no variable carries the sum:\n{clif}"
+        );
+        let mut data = xs.to_vec();
+        data.push((xs.len() - 1) as f64);
+        let (rc, t) = run_once(&b, &data, &|_| {});
+        let mut acc = 0.0f64;
+        let mut want = Vec::new();
+        for xi in xs {
+            acc += xi;
+            if acc > 4.0 {
+                want.push(format!("message kind={k} id=0 [{acc:?}]"));
+                if k != 0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(t.errors, want);
+        assert_eq!(rc, (k != 0) as i32);
+        if k == 0 {
+            assert_eq!(t.f.lp.to_bits(), acc.to_bits());
+        }
     }
 }
 

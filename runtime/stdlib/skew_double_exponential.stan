@@ -46,6 +46,6 @@ functions {
     // rounding, and at d = 0 the partials of y, mu and tau are 0, as there.
     real d = y - mu;
     real s = d >= 0;
-    return -2 * ((1 - s) + (2 * s - 1) * tau) * abs(d) / sigma;
+    return -2 * ((1 - s) + (2 * s - 1) * tau) * abs(d) * inv(sigma);
   }
 }

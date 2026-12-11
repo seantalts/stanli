@@ -498,15 +498,15 @@ struct inv_gamma_lpdf_family {
                          unsigned act, int nb) {
     (void)pre;
     (void)act;
-    [[maybe_unused]] alignas(64) double a8[kB] = {};
     (void)gb;
     for (int i = 0; i < nb; ++i) {
+      [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double v10 = 0.0;
       const double v7 = ir::table_value_of<360u>(xb[1][i]);
       const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7);
       lpb[i] = v8;
-      if constexpr (kGrad) a8[i] += 1.0;
-      if constexpr (kGrad) v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a8[i]);
+      if constexpr (kGrad) a8 += 1.0;
+      if constexpr (kGrad) v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a8);
       if constexpr (kGrad) ir::table_pullback_of<360u>(xb[1][i], v7, v10, gb[1][i]);
     }
   }
@@ -539,20 +539,20 @@ struct inv_gamma_lpdf_family {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v7[kB];
-    [[maybe_unused]] alignas(64) double a8[kB] = {};
     (void)gb;
     block_log(xb[2], v7, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
+      [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double v10 = 0.0;
       [[maybe_unused]] double v11 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(xb[1][i], v7[i]);
       lpb[i] = v8;
-      if constexpr (kGrad) a8[i] += 1.0;
-      if constexpr (kGrad) v10 = ir::binary_value_of<(ir::BinaryOp)2>(a8[i], xb[1][i]);
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], v7[i], v8, a8[i], gb[1][i], sink);
+      if constexpr (kGrad) a8 += 1.0;
+      if constexpr (kGrad) v10 = ir::binary_value_of<(ir::BinaryOp)2>(a8, xb[1][i]);
+      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], v7[i], v8, a8, gb[1][i], sink);
       if constexpr (kGrad) v11 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[2][i]);
       if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(v10, v11);
       if constexpr (kGrad) gb[2][i] += v12;
@@ -1218,18 +1218,18 @@ struct inv_gamma_lpdf_family {
                          unsigned act, int nb) {
     (void)pre;
     (void)act;
-    [[maybe_unused]] alignas(64) double a8[kB] = {};
     (void)gb;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
+      [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double v10 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(xb[1][i], pre[0]);
       lpb[i] = v8;
-      if constexpr (kGrad) a8[i] += 1.0;
-      if constexpr (kGrad) v10 = ir::binary_value_of<(ir::BinaryOp)2>(a8[i], xb[1][i]);
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], pre[0], v8, a8[i], gb[1][i], sink);
+      if constexpr (kGrad) a8 += 1.0;
+      if constexpr (kGrad) v10 = ir::binary_value_of<(ir::BinaryOp)2>(a8, xb[1][i]);
+      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], pre[0], v8, a8, gb[1][i], sink);
       if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(v10, pre[1]);
       if constexpr (kGrad) gb[2][i] += v12;
     }

@@ -311,7 +311,8 @@ def value_op(op, V):
     k, ins, o = op["kind"], op["ins"], (op["outs"][0] if op["outs"] else None)
     if k == "Unary" and op["sub"] == TABLE:
         # A row of the scalar unary table, its opcode known here: inlined.
-        return f"const double v{o} = ir::table_value_of<{op['aux']}u>({V(ins[0])});"
+        opc = op["opc"] or f"{op['aux']}u"
+        return f"const double v{o} = ir::table_value_of<{opc}>({V(ins[0])});"
     if k == "Unary":
         return (f"const double v{o} = ir::unary_value_of<(ir::UnaryOp){op['sub']}>("
                 f"{op['aux']}u, {V(ins[0])});")
@@ -486,7 +487,11 @@ def fwd_bwd_ops(prog):
         for i, op in enumerate(ops):
             if op["kind"] == "TargetAdd":
                 return ops[:i + 1], ops[i + 1:]
-        return ops, []
+        # No target (a check): the pullback of the parameters, which adds
+        # nothing, trails the forward ops.
+        adj = ("AdjRead", "AdjAccum")
+        return ([op for op in ops if op["kind"] not in adj],
+                [op for op in ops if op["kind"] in adj])
     return prog["fns"][4], prog["fns"].get(5, [])
 
 
@@ -836,6 +841,8 @@ HEX = re.compile(r'-?0x[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?p[+-]?\d+')
 UNARY_PACKET = {1: "block_exp", 2: "block_log"}
 # Packet forms whose op carries an aux: (UnaryOp, aux) -> function.
 UNARY_PACKET_AUX = {(3, 1): "block_log1p"}   # Log1p, kLog1pChecked
+# Packet forms for scalar unary table opcodes (UnaryOp::Table).
+TABLE_PACKET = {"OP_LOG1P_EXP": "block_log1p_exp"}
 
 
 def to_lanes(stmt, local=frozenset()):
@@ -921,8 +928,15 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
                 key = (int(m.group(2)), int(m.group(3)))
                 packet = (UNARY_PACKET.get(key[0]) if key[1] == 0
                           else UNARY_PACKET_AUX.get(key))
+                src_tok = m.group(4)
+            else:
+                mt = re.match(r'const double (v\d+) = ir::table_value_of<(OP_\w+)>\((\w+(?:\[\d+\])?)\);$', st)
+                if mt and mt.group(2) in TABLE_PACKET:
+                    packet = TABLE_PACKET[mt.group(2)]
+                    m = mt
+                    src_tok = mt.group(3)
             if packet:
-                src = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', m.group(4))
+                src = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', src_tok)
                 pk = f"{packet}({src}, {m.group(1)}, nb);"
                 items.append(("packet", f"if constexpr (kGrad) {pk}" if tag else pk, st))
                 continue
@@ -983,7 +997,8 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             group.append(st)
         flush()
         refs = [set(re.findall(r'\bv\d+\b', " ".join(sts))) for _, _, sts in plan]
-        arrays = set()
+        cell_refs = [set(re.findall(r'\ba\d+\b', " ".join(sts))) for _, _, sts in plan]
+        arrays, cell_arrays = set(), set()
         for n_, (what, gd, sts) in enumerate(plan):
             if what == "packet":
                 L.append(f"{ind}{sts[0]}")
@@ -993,8 +1008,11 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             for st in sts:
                 defined |= set(re.findall(r'const double (v\d+) = ', st))
             others = set().union(*(refs[m] for m in range(len(plan)) if m != n_))
-            local = defined - others
+            other_cells = set().union(*(cell_refs[m] for m in range(len(plan)) if m != n_))
+            local_cells = cell_refs[n_] - other_cells
+            local = (defined - others) | local_cells
             arrays |= refs[n_] - local
+            cell_arrays |= cell_refs[n_] - local_cells
             pad = ind
             if gd:
                 L.append(f"{ind}if (act & 1u) {{")
@@ -1002,6 +1020,8 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             if all(lanes_ok(st[5:] if st.startswith("GRAD:") else st) for st in sts):
                 L.append(f"{pad}STANLI_LANES")
             L.append(f"{pad}for (int i = 0; i < nb; ++i) {{")
+            for a in sorted(local_cells, key=lambda a_: int(a_[1:])):
+                L.append(f"{pad}  [[maybe_unused]] double {a} = 0.0;")
             grad_local = sorted({v for st in sts if st.startswith("GRAD:")
                                  for v in re.findall(r'const double (v\d+) = ', st)} & local,
                                 key=lambda v_: int(v_[1:]))
@@ -1023,15 +1043,17 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             L.append(f"{pad}}}")
             if gd:
                 L.append(f"{ind}}}")
-        return arrays
+        return arrays, cell_arrays
     # The forward and the pullback in one schedule, so that a loop runs both
     # where it can (a pullback line only when kGrad).
-    for i in cells:
-        L.append(f"    [[maybe_unused]] alignas(64) double a{i}[kB] = {{}};")
     L.append("    (void)gb;")
-    arrays = loops(body + [f"lpb[i] = {result};"] + ["GRAD:" + g_ for g_ in grad], "    ")
-    L[decl_at:decl_at] = [f"    [[maybe_unused]] alignas(64) double {v}[kB];"
-                          for v in sorted(arrays & names, key=lambda n: int(n[1:]))]
+    arrays, cell_arrays = loops(
+        body + [f"lpb[i] = {result};"] + ["GRAD:" + g_ for g_ in grad], "    ")
+    cell_decls = [f"    [[maybe_unused]] alignas(64) double a{i}[kB] = {{}};"
+                  for i in cells if f"a{i}" in cell_arrays]
+    val_decls = [f"    [[maybe_unused]] alignas(64) double {v}[kB];"
+                 for v in sorted(arrays & names, key=lambda n: int(n[1:]))]
+    L[decl_at:decl_at] = val_decls + cell_decls
     L.append("  }")
 
 

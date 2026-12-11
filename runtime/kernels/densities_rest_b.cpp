@@ -1,4 +1,5 @@
-// The other half of the long tail of densities.
+// The other half of the long tail of densities, and student_t, whose grid
+// is compiled only beside its fused kernel (STANLI_STAN_DENSITY_ORACLE).
 //
 // One of the density shards: see densities_impl.hpp for why they
 // are split and what they share.

@@ -134,7 +134,10 @@ Call stan_call(const In& in, unsigned active, bool propto) {
       lp = var(0.0) +
            (propto ? R::template f<true>(a...) : R::template f<false>(a...));
     };
-    if constexpr (R::K == 3) {
+    if constexpr (R::K == 2) {
+      pick(0,
+           [&](const auto& a) { pick(1, [&](const auto& b) { go(a, b); }); });
+    } else if constexpr (R::K == 3) {
       pick(0, [&](const auto& a) {
         pick(1, [&](const auto& b) {
           pick(2, [&](const auto& c2) { go(a, b, c2); });
@@ -285,6 +288,80 @@ struct InvGamma {
             {{1.0}, {0.0}, {2.0}},
             {{1.0}, {1.5}, {2.0, INFINITY}},
             {{-1.0}, {1.5, -1.0}, {2.0}}};
+  }
+};
+struct Exponential {
+  static constexpr const char* kName = "exponential";
+  static constexpr uint16_t kOp = OP_EXPONENTIAL_LPDF;
+  static constexpr int K = 2;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::exponential_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {0.3, 0.3}, hi[K] = {3.0, 3.0};
+  static In tail() { return {}; }
+  static In outside() { return {}; }
+  static std::vector<In> bad() {
+    return {{{1.0, -0.5}, {2.0}},
+            {{NAN}, {2.0}},
+            {{1.0}, {0.0}},
+            {{1.0}, {2.0, INFINITY}}};
+  }
+};
+struct DoubleExponential {
+  static constexpr const char* kName = "double_exponential";
+  static constexpr uint16_t kOp = OP_DOUBLE_EXP_LPDF;
+  static constexpr int K = 3;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::double_exponential_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {-2.0, -1.0, 0.3}, hi[K] = {2.0, 1.0, 2.0};
+  static In tail() { return {}; }
+  static In outside() { return {}; }
+  static std::vector<In> bad() {
+    return {{{1.0, INFINITY}, {0.5}, {1.0}},
+            {{1.0}, {0.5, NAN}, {1.0}},
+            {{1.0}, {0.5}, {1.0, 0.0}},
+            {{1.0}, {-INFINITY}, {1.0}},
+            {{1.0}, {0.5}, {INFINITY}}};
+  }
+};
+struct Logistic {
+  static constexpr const char* kName = "logistic";
+  static constexpr uint16_t kOp = OP_LOGISTIC_LPDF;
+  static constexpr int K = 3;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::logistic_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {-2.0, -1.0, 0.3}, hi[K] = {2.0, 1.0, 2.0};
+  static In tail() { return {{-800.0}, {0.0}, {1.0}}; }
+  static In outside() { return {}; }
+  static std::vector<In> bad() {
+    return {{{1.0, NAN}, {0.5}, {1.0}},
+            {{1.0}, {0.5, INFINITY}, {1.0}},
+            {{1.0}, {0.5}, {1.0, -1.0}},
+            {{-INFINITY}, {0.5}, {1.0}},
+            {{1.0}, {0.5}, {0.0}}};
+  }
+};
+struct Uniform {
+  static constexpr const char* kName = "uniform";
+  static constexpr uint16_t kOp = OP_UNIFORM_LPDF;
+  static constexpr int K = 3;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::uniform_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {-0.9, -2.0, 1.0}, hi[K] = {0.9, -1.0, 2.0};
+  static In tail() { return {}; }
+  static In outside() { return {{0.0, 3.0}, {-1.5}, {1.5}}; }
+  static std::vector<In> bad() {
+    return {{{0.0, NAN}, {-1.5}, {1.5}},   {{0.0}, {-1.5, INFINITY}, {1.5}},
+            {{0.0}, {-1.5}, {1.5, NAN}},   {{0.0}, {-1.5}, {-2.0}},
+            {{0.0}, {-1.5}, {1.5, -1.75}}, {{0.0}, {-1.5, 2.0}, {1.5}},
+            {{0.0}, {0.25}, {0.25}}};
   }
 };
 
@@ -630,10 +707,19 @@ void test_ieee_edges() {
           // (error, lp, and every active partial) everywhere else.
           bool want_nonfinite_grad = false;
           if (want.error.empty() && want.lp == -INFINITY) {
-            for (size_t j = 0; j < want.grad.size(); ++j)
-              if ((active >> j) & 1)
-                for (double g : want.grad[j])
-                  if (!std::isfinite(g)) want_nonfinite_grad = true;
+            // Stan Math's partials with every argument active: whether this
+            // -inf is an overflow or singular point rather than a clean
+            // point outside the support (where every partial is 0). At
+            // pareto_type_2 with lambda = 1e-308, (y - mu) / lambda
+            // overflows: Stan Math's lp is -inf, but its analytic partial of
+            // y, -(1 + alpha) / (lambda + y - mu), skips the ratio and stays
+            // finite, while the partial of lambda is not finite. Reverse
+            // mode through log1p of the overflowed ratio gives 0 there.
+            const unsigned all = (1u << K) - 1;
+            const Call full = stan_call<R>(in, all, propto);
+            for (size_t j = 0; j < full.grad.size(); ++j)
+              for (double g : full.grad[j])
+                if (!std::isfinite(g)) want_nonfinite_grad = true;
           }
           if (want_nonfinite_grad) {
             check(got.error.empty() && got.lp == -INFINITY,
@@ -689,6 +775,14 @@ void test_overflow_to_neg_inf() {
       {"pareto_type_2 (y-mu)/lambda overflow",
        OP_PARETO_TYPE_2_LPDF,
        {{1e308}, {0.0}, {1e-10}, {2.0}}},
+      {"double_exponential |y-mu|/sigma overflow",
+       OP_DOUBLE_EXP_LPDF,
+       {{1e300}, {0.0}, {1e-20}}},
+      {"logistic +z overflow", OP_LOGISTIC_LPDF, {{1e300}, {0.0}, {1e-20}}},
+      // Stan Math gives inf - inf = NaN here.
+      {"logistic -z overflow", OP_LOGISTIC_LPDF, {{-1e300}, {0.0}, {1e-20}}},
+      {"logistic y-mu overflow", OP_LOGISTIC_LPDF, {{-1e308}, {1e308}, {1.0}}},
+      {"exponential y = inf", OP_EXPONENTIAL_LPDF, {{INFINITY}, {2.0}}},
   };
   for (const auto& c : cases) {
     const Call got = run_kernel(c.op, c.in, DensityMode{0, false, false});
@@ -696,15 +790,32 @@ void test_overflow_to_neg_inf() {
           std::string(c.name) + ": " + show(got) + " want -inf");
   }
 }
+
+// Each family of this test whose kernel is written in Stan is registered
+// as one.
+void test_registered() {
+  for (uint16_t op :
+       {OP_WEIBULL_LPDF, OP_INV_GAMMA_LPDF, OP_SKEW_DOUBLE_EXPONENTIAL_LPDF,
+        OP_PARETO_TYPE_2_LPDF, OP_EXPONENTIAL_LPDF, OP_DOUBLE_EXP_LPDF,
+        OP_LOGISTIC_LPDF, OP_UNIFORM_LPDF})
+    check(std::find(std::begin(kStdlibOps), std::end(kStdlibOps), op) !=
+              std::end(kStdlibOps),
+          "opcode " + std::to_string(op) + " is a standard-library kernel");
+}
 }  // namespace
 
 int main() {
+  test_registered();
   test_accuracy<Weibull>();
   test_accuracy<ExpModNormal>();
   test_accuracy<SkewNormal>();
   test_accuracy<SkewDoubleExponential>();
   test_accuracy<ParetoType2>();
   test_accuracy<InvGamma>();
+  test_accuracy<Exponential>();
+  test_accuracy<DoubleExponential>();
+  test_accuracy<Logistic>();
+  test_accuracy<Uniform>();
   test_weibull_overflow();
   test_overflow_to_neg_inf();
   test_ieee_edges<Weibull>();
@@ -713,12 +824,20 @@ int main() {
   test_ieee_edges<SkewDoubleExponential>();
   test_ieee_edges<ParetoType2>();
   test_ieee_edges<InvGamma>();
+  test_ieee_edges<Exponential>();
+  test_ieee_edges<DoubleExponential>();
+  test_ieee_edges<Logistic>();
+  test_ieee_edges<Uniform>();
   test_family<Weibull>();
   test_family<ExpModNormal>();
   test_family<SkewNormal>();
   test_family<SkewDoubleExponential>();
   test_family<ParetoType2>();
   test_family<InvGamma>();
+  test_family<Exponential>();
+  test_family<DoubleExponential>();
+  test_family<Logistic>();
+  test_family<Uniform>();
   if (failures) {
     std::printf("test_stdlib_density: %d failures\n", failures);
     return 1;

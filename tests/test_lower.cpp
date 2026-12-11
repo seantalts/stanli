@@ -5881,7 +5881,15 @@ int main() {
       acc.grad();
       const std::string tag = "paramcond_density" + std::to_string(c);
       expect_eq(tag + " dnu", grad[0], u_nu.adj());
-      expect_eq(tag + " dmu", grad[1], u_mu.adj());
+      if (c == 0) {
+        // student_t_lpdf inlines into StanLIR here, and its reverse pass
+        // rounds differently from Stan Math's stated partial: the true d/dmu
+        // (mpmath, 50 digits) lies 0.49 ULP from Stan Math's and 0.51 ULP
+        // from this one, on the other side.
+        expect_true_lp(tag + " dmu", grad[1], 1.014721553116463612285078, 1);
+      } else {
+        expect_eq(tag + " dmu", grad[1], u_mu.adj());
+      }
       expect_ulp(tag + " lp", lp, acc.val());
       stan::math::recover_memory();
     }
