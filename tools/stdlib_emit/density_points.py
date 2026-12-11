@@ -61,6 +61,19 @@ def terms_of(fam, x):
     if fam == "pareto_type_2":
         y, m, l, a = x
         return [mp.log(a), -mp.log(l), -(a + 1) * mp.log1p((y - m) / l)]
+    if fam == "exponential":
+        y, b = x
+        return [mp.log(b), -b * y]
+    if fam == "double_exponential":
+        y, m, s = x
+        return [-mp.log(2), -mp.log(s), -abs(y - m) / s]
+    if fam == "logistic":
+        y, m, s = x
+        z = (y - m) / s
+        return [-mp.log(s), -z, -2 * mp.log1p(mp.exp(-z))]
+    if fam == "uniform":
+        y, a, b = x
+        return [-mp.log(b - a)]
     raise KeyError(fam)
 
 
@@ -83,6 +96,12 @@ FAMILIES = {
                                 [(0, 1, "diff")], []),
     "pareto_type_2": (("above", "real", "pos", "shape"), (2.5, 0.5, 1.2, 1.7),
                       [(0, 1, "above")], [3]),
+    "exponential": (("pos", "pos"), (1.5, 1.2), [], []),
+    "double_exponential": (("real", "real", "pos"), (0.4, 0.1, 1.1),
+                           [(0, 1, "diff")], []),
+    "logistic": (("real", "real", "pos"), (0.4, 0.1, 1.1), [(0, 1, "diff")], []),
+    # y is moved inside [alpha, beta] where a point leaves it outside (jobs).
+    "uniform": (("real", "real", "real"), (0.4, -0.5, 1.5), [(2, 1, "diff")], []),
 }
 MAGS = {"pos": POS, "real": REAL, "shape": SHAPE, "unit": UNIT, "above": POS}
 
@@ -208,6 +227,11 @@ def jobs():
     for fam in FAMILIES:
         seen = set()
         for region, x in candidates(fam):
+            if fam == "uniform":
+                if not x[1] < x[2]:
+                    continue
+                if not x[1] <= x[0] <= x[2]:
+                    x = (x[1] + (x[2] - x[1]) / 2, x[1], x[2])
             key = tuple((v, math.copysign(1.0, v)) for v in x)
             if key in seen:
                 continue

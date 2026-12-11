@@ -294,15 +294,8 @@ namespace stanli {
   X(OP_CAUCHY_LPDF, cauchy_lpdf, 3, 3)         \
   X(OP_GAMMA_LPDF, gamma_lpdf, 3, 3)           \
   X(OP_BETA_LPDF, beta_lpdf, 3, 3)             \
-  X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3, 3)
-
-#define STANLI_SCALAR_DENSITY_LIST_COMMON_B(X)         \
-  X(OP_STUDENT_T_LPDF, student_t_lpdf, 4, 3)           \
-  X(OP_UNIFORM_LPDF, uniform_lpdf, 3, 3)               \
-  X(OP_DOUBLE_EXP_LPDF, double_exponential_lpdf, 3, 3) \
-  X(OP_EXPONENTIAL_LPDF, exponential_lpdf, 2, 3)       \
-  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)         \
-  X(OP_LOGISTIC_LPDF, logistic_lpdf, 3, 3)
+  X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3, 3)   \
+  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)
 
 #define STANLI_SCALAR_DENSITY_LIST_REST_A(X)                         \
   X(OP_CHI_SQUARE_LPDF, chi_square_lpdf, 2, 2)                       \
@@ -316,6 +309,7 @@ namespace stanli {
   X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)
 
 #define STANLI_SCALAR_DENSITY_LIST_REST_B(X) \
+  X(OP_STUDENT_T_LPDF, student_t_lpdf, 4, 3) \
   X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)   \
   X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2) \
   X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2)
@@ -327,7 +321,11 @@ namespace stanli {
   X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)                                 \
   X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)                             \
   X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4, 2) \
-  X(OP_PARETO_TYPE_2_LPDF, pareto_type_2_lpdf, 4, 2)
+  X(OP_PARETO_TYPE_2_LPDF, pareto_type_2_lpdf, 4, 2)                     \
+  X(OP_EXPONENTIAL_LPDF, exponential_lpdf, 2, 3)                         \
+  X(OP_DOUBLE_EXP_LPDF, double_exponential_lpdf, 3, 3)                   \
+  X(OP_LOGISTIC_LPDF, logistic_lpdf, 3, 3)                               \
+  X(OP_UNIFORM_LPDF, uniform_lpdf, 3, 3)
 
 // Densities whose scalar (N == 1) calls inline into High-stage StanLIR from
 // runtime/stdlib/<base>.stan while N > 1 calls keep their existing kernels
@@ -353,6 +351,10 @@ namespace stanli {
   X(inv_gamma_lpdf, First, y, alpha, beta)                      \
   X(skew_double_exponential_lpdf, AfterBoth, y, mu, sigma, tau) \
   X(pareto_type_2_lpdf, AfterEmpty, y, mu, lambda, alpha)       \
+  X(exponential_lpdf, First, y, beta)                           \
+  X(double_exponential_lpdf, AfterBoth, y, mu, sigma)           \
+  X(logistic_lpdf, First, y, mu, sigma)                         \
+  X(uniform_lpdf, First, y, alpha, beta)                        \
   X(normal_lpdf, First, y, mu, sigma)                           \
   X(std_normal_lpdf, First, y)                                  \
   X(student_t_lpdf, First, y, nu, mu, sigma)                    \
@@ -386,7 +388,9 @@ inline constexpr StdlibDensityArgs kStdlibDensityArgs[] = {
 // family, by the check's number k (<family>_check<k> in its source).
 enum class StdlibBoundFormat : uint8_t { ToString };
 // A row may name a family whose source waits in runtime/stdlib/pending.
-#define STANLI_STDLIB_CHECK_BOUND_FORMATS(X) X(pareto_type_2_lpdf, 1, ToString)
+#define STANLI_STDLIB_CHECK_BOUND_FORMATS(X) \
+  X(pareto_type_2_lpdf, 1, ToString)         \
+  X(uniform_lpdf, 4, ToString)
 struct StdlibCheckBoundFormat {
   const char* fn;
   int check;
@@ -407,7 +411,6 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
 // The densities whose kernel instantiates Stan Math (densities_*.cpp).
 #define STANLI_GRID_DENSITY_LIST(X)      \
   STANLI_SCALAR_DENSITY_LIST_COMMON_A(X) \
-  STANLI_SCALAR_DENSITY_LIST_COMMON_B(X) \
   STANLI_SCALAR_DENSITY_LIST_REST_A(X)   \
   STANLI_SCALAR_DENSITY_LIST_REST_B(X)
 

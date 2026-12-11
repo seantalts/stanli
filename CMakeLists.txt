@@ -284,7 +284,6 @@ if(EMSCRIPTEN)
   set_source_files_properties(
     runtime/kernels/density_fused.cpp
     runtime/kernels/densities_common.cpp
-    runtime/kernels/densities_common_b.cpp
     runtime/kernels/densities_lpmf.cpp
     runtime/kernels/densities_glm.cpp
     runtime/kernels/densities_rest.cpp
@@ -579,7 +578,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_lpmf.cpp
   runtime/kernels/densities_glm.cpp
   runtime/kernels/fused_glm_gather.cpp
-  runtime/kernels/densities_common_b.cpp
   runtime/kernels/densities_rest.cpp
   runtime/kernels/densities_rest_b.cpp
   runtime/kernels/densities_cdf_a.cpp
