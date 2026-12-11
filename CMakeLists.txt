@@ -174,7 +174,12 @@ endif()
 # scalar; clang ignores FP exceptions by default. Nothing reads the
 # exception flags, and the values do not change.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  set_property(SOURCE runtime/kernels/stdlib_densities.cpp
+  set_property(SOURCE
+    runtime/kernels/stdlib_densities.cpp
+    runtime/kernels/stdlib_densities_b.cpp
+    runtime/kernels/stdlib_densities_lpmf.cpp
+    runtime/kernels/stdlib_densities_cdf_a.cpp
+    runtime/kernels/stdlib_densities_cdf_b.cpp
     APPEND PROPERTY COMPILE_OPTIONS -fno-trapping-math)
 endif()
 
@@ -592,6 +597,10 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_cdf_a.cpp
   runtime/kernels/densities_cdf_b.cpp
   runtime/kernels/stdlib_densities.cpp
+  runtime/kernels/stdlib_densities_b.cpp
+  runtime/kernels/stdlib_densities_lpmf.cpp
+  runtime/kernels/stdlib_densities_cdf_a.cpp
+  runtime/kernels/stdlib_densities_cdf_b.cpp
   runtime/kernels/probability_fns.cpp
   runtime/kernels/legacy_fns.cpp
   runtime/kernels/matrix_fns.cpp

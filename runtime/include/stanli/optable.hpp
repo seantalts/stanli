@@ -302,9 +302,11 @@ namespace stanli {
   X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)
 
 // The densities whose kernel comes from the Stan standard library
-// (runtime/stdlib, kernels/stdlib_densities.cpp) rather than from an
+// (runtime/stdlib, kernels/stdlib_densities*.cpp) rather than from an
 // instantiation of Stan Math. They keep every other property of the list.
-#define STANLI_STDLIB_DENSITY_LIST(X)                                    \
+// Split across two TUs (_A and _B) so Clang ASan/UBSan builds stay fast and
+// within 16 GB CI runner memory.
+#define STANLI_STDLIB_DENSITY_LIST_A(X)                                  \
   X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)                                 \
   X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)                             \
   X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4, 2) \
@@ -316,14 +318,20 @@ namespace stanli {
   X(OP_CHI_SQUARE_LPDF, chi_square_lpdf, 2, 2)                           \
   X(OP_INV_CHI_SQUARE_LPDF, inv_chi_square_lpdf, 2, 2)                   \
   X(OP_SCALED_INV_CHI_SQUARE_LPDF, scaled_inv_chi_square_lpdf, 3, 2)     \
-  X(OP_FRECHET_LPDF, frechet_lpdf, 3, 2)                                 \
-  X(OP_GUMBEL_LPDF, gumbel_lpdf, 3, 2)                                   \
-  X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3, 2)                         \
-  X(OP_PARETO_LPDF, pareto_lpdf, 3, 2)                                   \
-  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)                               \
-  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2)                 \
-  X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)                   \
+  X(OP_FRECHET_LPDF, frechet_lpdf, 3, 2)
+
+#define STANLI_STDLIB_DENSITY_LIST_B(X)                  \
+  X(OP_GUMBEL_LPDF, gumbel_lpdf, 3, 2)                   \
+  X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3, 2)         \
+  X(OP_PARETO_LPDF, pareto_lpdf, 3, 2)                   \
+  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)               \
+  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2) \
+  X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)   \
   X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4, 2)
+
+#define STANLI_STDLIB_DENSITY_LIST(X) \
+  STANLI_STDLIB_DENSITY_LIST_A(X)     \
+  STANLI_STDLIB_DENSITY_LIST_B(X)
 
 // Densities whose scalar (N == 1) calls inline into High-stage StanLIR from
 // runtime/stdlib/<base>.stan while N > 1 calls keep their existing kernels
@@ -599,25 +607,27 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
   X(OP_STD_NORMAL_LCCDF, std_normal_lccdf, 1)
 
 // Elementary CDF/LCDF/LCCDFs whose kernel comes from the Stan standard library
-// (runtime/stdlib/*_{cdf,lcdf,lccdf}.stan, kernels/stdlib_densities.cpp).
-#define STANLI_STDLIB_CDF_LIST(X)                                       \
-  X(OP_STD_NORMAL_CDF, std_normal_cdf, 1)                               \
-  X(OP_NORMAL_CDF, normal_cdf, 3)                                       \
-  X(OP_EXPONENTIAL_CDF, exponential_cdf, 2)                             \
-  X(OP_EXPONENTIAL_LCDF, exponential_lcdf, 2)                           \
-  X(OP_EXPONENTIAL_LCCDF, exponential_lccdf, 2)                         \
-  X(OP_WEIBULL_CDF, weibull_cdf, 3)                                     \
-  X(OP_WEIBULL_LCDF, weibull_lcdf, 3)                                   \
-  X(OP_WEIBULL_LCCDF, weibull_lccdf, 3)                                 \
-  X(OP_LOGISTIC_CDF, logistic_cdf, 3)                                   \
-  X(OP_LOGISTIC_LCDF, logistic_lcdf, 3)                                 \
-  X(OP_LOGISTIC_LCCDF, logistic_lccdf, 3)                               \
-  X(OP_LOGNORMAL_CDF, lognormal_cdf, 3)                                 \
-  X(OP_LOGNORMAL_LCDF, lognormal_lcdf, 3)                               \
-  X(OP_LOGNORMAL_LCCDF, lognormal_lccdf, 3)                             \
-  X(OP_PARETO_TYPE_2_CDF, pareto_type_2_cdf, 4)                         \
-  X(OP_PARETO_TYPE_2_LCDF, pareto_type_2_lcdf, 4)                       \
-  X(OP_PARETO_TYPE_2_LCCDF, pareto_type_2_lccdf, 4)                     \
+// (runtime/stdlib/*_{cdf,lcdf,lccdf}.stan, kernels/stdlib_densities_cdf_*.cpp).
+#define STANLI_STDLIB_CDF_LIST_A(X)               \
+  X(OP_STD_NORMAL_CDF, std_normal_cdf, 1)         \
+  X(OP_NORMAL_CDF, normal_cdf, 3)                 \
+  X(OP_EXPONENTIAL_CDF, exponential_cdf, 2)       \
+  X(OP_EXPONENTIAL_LCDF, exponential_lcdf, 2)     \
+  X(OP_EXPONENTIAL_LCCDF, exponential_lccdf, 2)   \
+  X(OP_WEIBULL_CDF, weibull_cdf, 3)               \
+  X(OP_WEIBULL_LCDF, weibull_lcdf, 3)             \
+  X(OP_WEIBULL_LCCDF, weibull_lccdf, 3)           \
+  X(OP_LOGISTIC_CDF, logistic_cdf, 3)             \
+  X(OP_LOGISTIC_LCDF, logistic_lcdf, 3)           \
+  X(OP_LOGISTIC_LCCDF, logistic_lccdf, 3)         \
+  X(OP_LOGNORMAL_CDF, lognormal_cdf, 3)           \
+  X(OP_LOGNORMAL_LCDF, lognormal_lcdf, 3)         \
+  X(OP_LOGNORMAL_LCCDF, lognormal_lccdf, 3)       \
+  X(OP_PARETO_TYPE_2_CDF, pareto_type_2_cdf, 4)   \
+  X(OP_PARETO_TYPE_2_LCDF, pareto_type_2_lcdf, 4) \
+  X(OP_PARETO_TYPE_2_LCCDF, pareto_type_2_lccdf, 4)
+
+#define STANLI_STDLIB_CDF_LIST_B(X)                                     \
   X(OP_SKEW_DOUBLE_EXPONENTIAL_CDF, skew_double_exponential_cdf, 4)     \
   X(OP_SKEW_DOUBLE_EXPONENTIAL_LCDF, skew_double_exponential_lcdf, 4)   \
   X(OP_SKEW_DOUBLE_EXPONENTIAL_LCCDF, skew_double_exponential_lccdf, 4) \
@@ -643,6 +653,10 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
   X(OP_DOUBLE_EXPONENTIAL_CDF, double_exponential_cdf, 3)               \
   X(OP_DOUBLE_EXPONENTIAL_LCDF, double_exponential_lcdf, 3)             \
   X(OP_DOUBLE_EXPONENTIAL_LCCDF, double_exponential_lccdf, 3)
+
+#define STANLI_STDLIB_CDF_LIST(X) \
+  STANLI_STDLIB_CDF_LIST_A(X)     \
+  STANLI_STDLIB_CDF_LIST_B(X)
 
 #define STANLI_GRID_CDF_LIST(X) \
   STANLI_SCALAR_CDF_LIST_A(X)   \
