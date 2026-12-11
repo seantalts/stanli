@@ -630,10 +630,19 @@ void test_ieee_edges() {
           // (error, lp, and every active partial) everywhere else.
           bool want_nonfinite_grad = false;
           if (want.error.empty() && want.lp == -INFINITY) {
-            for (size_t j = 0; j < want.grad.size(); ++j)
-              if ((active >> j) & 1)
-                for (double g : want.grad[j])
-                  if (!std::isfinite(g)) want_nonfinite_grad = true;
+            // Stan Math's partials with every argument active: whether this
+            // -inf is an overflow or singular point rather than a clean
+            // point outside the support (where every partial is 0). At
+            // pareto_type_2 with lambda = 1e-308, (y - mu) / lambda
+            // overflows: Stan Math's lp is -inf, but its analytic partial of
+            // y, -(1 + alpha) / (lambda + y - mu), skips the ratio and stays
+            // finite, while the partial of lambda is not finite. Reverse
+            // mode through log1p of the overflowed ratio gives 0 there.
+            const unsigned all = (1u << K) - 1;
+            const Call full = stan_call<R>(in, all, propto);
+            for (size_t j = 0; j < full.grad.size(); ++j)
+              for (double g : full.grad[j])
+                if (!std::isfinite(g)) want_nonfinite_grad = true;
           }
           if (want_nonfinite_grad) {
             check(got.error.empty() && got.lp == -INFINITY,

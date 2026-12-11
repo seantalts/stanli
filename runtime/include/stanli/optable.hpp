@@ -315,19 +315,19 @@ namespace stanli {
   X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4, 2)                     \
   X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)
 
-#define STANLI_SCALAR_DENSITY_LIST_REST_B(X)             \
-  X(OP_PARETO_TYPE_2_LPDF, pareto_type_2_lpdf, 4, 2)     \
-  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)               \
-  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)             \
-  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2) \
-  X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4, 2)
+#define STANLI_SCALAR_DENSITY_LIST_REST_B(X) \
+  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)   \
+  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2) \
+  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2)
 
 // The densities whose kernel comes from the Stan standard library
 // (runtime/stdlib, kernels/stdlib_densities.cpp) rather than from an
 // instantiation of Stan Math. They keep every other property of the list.
-#define STANLI_STDLIB_DENSITY_LIST(X)    \
-  X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3) \
-  X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)
+#define STANLI_STDLIB_DENSITY_LIST(X)                                    \
+  X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)                                 \
+  X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)                             \
+  X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4, 2) \
+  X(OP_PARETO_TYPE_2_LPDF, pareto_type_2_lpdf, 4, 2)
 
 // Densities whose scalar (N == 1) calls inline into High-stage StanLIR from
 // runtime/stdlib/<base>.stan while N > 1 calls keep their existing kernels
@@ -348,15 +348,17 @@ namespace stanli {
 // tools/stdlib_emit/gen_stdlib.py reads this table (execution_manifest
 // --stdlib-table) and fails on any mismatch with the functions in the
 // source.
-#define STANLI_STDLIB_DENSITY_ARGS(X)        \
-  X(weibull_lpdf, First, y, alpha, sigma)    \
-  X(inv_gamma_lpdf, First, y, alpha, beta)   \
-  X(normal_lpdf, First, y, mu, sigma)        \
-  X(std_normal_lpdf, First, y)               \
-  X(student_t_lpdf, First, y, nu, mu, sigma) \
-  X(gamma_lpdf, First, y, alpha, beta)       \
-  X(beta_lpdf, AfterEmpty, y, alpha, beta)   \
-  X(lognormal_lpdf, First, y, mu, sigma)     \
+#define STANLI_STDLIB_DENSITY_ARGS(X)                           \
+  X(weibull_lpdf, First, y, alpha, sigma)                       \
+  X(inv_gamma_lpdf, First, y, alpha, beta)                      \
+  X(skew_double_exponential_lpdf, AfterBoth, y, mu, sigma, tau) \
+  X(pareto_type_2_lpdf, AfterEmpty, y, mu, lambda, alpha)       \
+  X(normal_lpdf, First, y, mu, sigma)                           \
+  X(std_normal_lpdf, First, y)                                  \
+  X(student_t_lpdf, First, y, nu, mu, sigma)                    \
+  X(gamma_lpdf, First, y, alpha, beta)                          \
+  X(beta_lpdf, AfterEmpty, y, alpha, beta)                      \
+  X(lognormal_lpdf, First, y, mu, sigma)                        \
   X(cauchy_lpdf, AfterBoth, y, mu, sigma)
 
 // First: before both returns. AfterEmpty: after the return for an empty
