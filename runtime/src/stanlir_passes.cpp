@@ -12484,7 +12484,15 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
         if (!added && has_side_effect_or_throw(opj))
           saw_throw_since_dens = true;
       }
-      if (non_broadcast == 0) continue;
+      // In Default mode with N >= kFoldMinTerms, OP_NORMAL_LPDF /
+      // OP_STD_NORMAL_LPDF have hand-fused pairwise-sum C++ kernels that beat
+      // serial kCompensated two-sum when only 1-2 cheap ops are fused.
+      const int min_cone =
+          (opt.fp_mode == FpMode::Default && N >= kFoldMinTerms &&
+           (site.opcode == OP_NORMAL_LPDF || site.opcode == OP_STD_NORMAL_LPDF))
+              ? 3
+              : 1;
+      if (non_broadcast < min_cone) continue;
 
       std::reverse(cone_pos.begin(), cone_pos.end());
       FusionPlan fp;
