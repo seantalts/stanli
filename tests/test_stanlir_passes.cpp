@@ -4090,11 +4090,14 @@ Prog data_table_program(int32_t bad_j) {
       {1.5, 2.0, 3.25, 4.0, 0.5, 7.0});
 }
 
-// The recorder on `before`; `n` gets the number of loops replaced.
+// The recorder on `before`; `n` gets the number of rewrites applied.
 Prog recorded(const Prog& before, int* n = nullptr,
-              const LoopTableOptions& topt = {}, PassStats* st = nullptr) {
+              const LoopTableOptions& topt = {}, PassStats* st = nullptr,
+              FpMode mode = FpMode::Default) {
   Prog p = before;
-  const int k = pass_loop_data_tables(p.m, p.fn, PassOptions{}, topt, st);
+  PassOptions opt;
+  opt.fp_mode = mode;
+  const int k = pass_loop_data_tables(p.m, p.fn, opt, topt, st);
   if (n) *n = k;
   return p;
 }
@@ -4239,19 +4242,47 @@ int carried_slots(const Prog& p) {
 void test_loop_carried_tables() {
   const auto pts = carried_points();
   int n = 0;
-  // Its index arithmetic costs no more than table reads would: the loop
-  // stays, and so do its bits.
+  // Data-stage carried container `cnt` becomes a table, `sc * cnt` hoists to
+  // one vector op over all trips, and injective copy loops collapse to one
+  // Gather. In Default mode, duplicate active sources (`dup == true`) keep
+  // their copy loop to preserve reverse write-order accumulation; Fast mode
+  // collapses them as well.
   for (Scale scale : {Scale::Param, Scale::Slice})
     for (bool dup : {false, true}) {
       const Prog before = carried_copy_program(scale, dup, false);
-      check_bits("carried", before, recorded(before), pts);
+      const Prog p = recorded(before, &n);
+      if (dup) {
+        expect_count("carried dup default: copy loop kept",
+                     count(p, OpKind::For), 1);
+      } else {
+        expect_count("carried: loop eliminated", count(p, OpKind::For), 0);
+        expect_true("carried: has gather", count(p, OpKind::Gather) >= 1);
+      }
+      if (scale == Scale::Param) {
+        check_parity("carried", before, p, pts, 1e-12);
+        check_parity("carried, generated code", before, p, pts, 1e-12, true);
+      } else {
+        check_bits("carried", before, p, pts);
+      }
+      if (dup) {
+        const Prog pf = recorded(before, &n, {}, nullptr, FpMode::Fast);
+        expect_count("carried dup fast: loop eliminated",
+                     count(pf, OpKind::For), 0);
+        expect_true("carried dup fast: has gather",
+                    count(pf, OpKind::Gather) >= 1);
+        check_parity("carried dup fast", before, pf, pts, 1e-12);
+        check_parity("carried dup fast, generated code", before, pf, pts, 1e-12,
+                     true);
+      }
     }
   // A checked Stan Math call stays in its trip, so that a trip that rejects
   // its argument does so after the trips before it have run.
   {
     const Prog before =
         carried_copy_program(Scale::Slice, false, false, false, true);
-    check_bits("checked", before, recorded(before), pts);
+    const Prog p = recorded(before);
+    expect_count("checked: loop kept", count(p, OpKind::For), 1);
+    check_bits("checked", before, p, pts);
   }
   // A trip that throws leaves the loop as it is.
   {
@@ -4263,7 +4294,10 @@ void test_loop_carried_tables() {
   }
   {
     const Prog before = carried_copy_program(Scale::Param, false, false, true);
-    check_bits("read slot", before, recorded(before), pts);
+    const Prog p = recorded(before);
+    expect_count("read slot: loop eliminated", count(p, OpKind::For), 0);
+    check_parity("read slot", before, p, pts, 1e-12);
+    check_parity("read slot, generated code", before, p, pts, 1e-12, true);
   }
   // With a constant scale nothing depends on parameters: such a loop is
   // constant folding's, and this pass leaves it alone.
@@ -4328,10 +4362,1521 @@ void test_loop_record_recurrence() {
   const Prog before = recurrence_program();
   int n = 0;
   const Prog p = recorded(before, &n);
-  expect_count("recurrence: recorded", n, 1);
-  expect_count("recurrence: one loop", count(p, OpKind::For), 1);
+  expect_true("recurrence: recorded", n >= 1);
+  expect_count("recurrence: loop eliminated", count(p, OpKind::For), 0);
   expect_count("recurrence: checks proved", count(p, OpKind::CheckIndex), 0);
   check_bits("recurrence", before, p, {{0.3, 1.0}, {-2.5, 0.0}, {kNaN, kInf}});
+}
+
+// Tests dogs_log-shaped InvLogit hoisting, Gather-of-Gather fusion across a
+// column-major transpose, non-zero loop lower bound / slice offset, and
+// non-data-stage index refusal.
+void test_slice_hoist_and_gather_fusion() {
+  // 1. dogs_log shape: inner data recurrence -> InvLogit(beta[0]*n_avoid)
+  //    -> transpose into col-major matrix -> row-slice Gathers.
+  //    The loop and the intermediate transpose Gather both disappear.
+  {
+    constexpr int T = 4, L = 3, N = T * L;
+    std::vector<double> y(N);
+    for (int e = 0; e < N; ++e) y[(size_t)e] = (e * 3 + 1) % 2;
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId yv = b.data(Type::vec(N), 0);
+          const ValueId b0 = b.extract(th, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, T - 1),
+              {b.constant_vec(std::vector<double>((size_t)N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, L));
+                const auto n = b.for_loop(
+                    i32(b, 1), i32(b, L - 1),
+                    {b.constant_vec(std::vector<double>(L, 0.0))},
+                    [&](ValueId k, const std::vector<ValueId>& d) {
+                      const ValueId k0 = b.binary(BinaryOp::ISub, k, i32(b, 1));
+                      const ValueId prev = b.extract(d[0], {k0});
+                      const ValueId e = b.binary(BinaryOp::IAdd, at, k0);
+                      return std::vector<ValueId>{b.insert(
+                          d[0], {k}, add(b, prev, b.extract(yv, {e})))};
+                    });
+                const ValueId v = b.unary(UnaryOp::InvLogit, mul(b, b0, n[0]));
+                ValueId p = c[0];
+                for (int k = 0; k < L; ++k) {
+                  const ValueId to = b.binary(BinaryOp::IAdd, i32(b, k * T), i);
+                  p = b.insert(p, {to}, b.extract(v, {i32(b, k)}));
+                }
+                return std::vector<ValueId>{p};
+              });
+          // Read back row 0 and row 2 via strided Gathers (undoing transpose).
+          for (int row : {0, 2}) {
+            std::vector<int32_t> ridx;
+            for (int k = 0; k < L; ++k) ridx.push_back(k * T + row);
+            const ValueId g = b.gather(out[0], b.constant_ivec(ridx));
+            b.target_add(b.reduce(ReduceOp::Sum, g));
+          }
+        },
+        y);
+    int n = 0;
+    const Prog p = recorded(before, &n);
+    expect_count("dogs_log shape: loop eliminated", count(p, OpKind::For), 0);
+    // In Default mode: 1 OP_GATHER variant-2 spread kernel for active scalar
+    // b0 + 2 fused kGatherRun row slices; the transpose Gather died.
+    expect_count("dogs_log shape default: 2 gathers", count(p, OpKind::Gather),
+                 2);
+    expect_count("dogs_log shape default: 1 OP_GATHER kernel",
+                 count_kernel(p, OP_GATHER, nullptr), 1);
+    check_parity("dogs_log shape", before, p,
+                 {{0.3, 1.0}, {-1.5, 0.0}, {kInf, 0.0}, {kNaN, 0.0}}, 1e-12);
+    check_parity("dogs_log shape, generated code", before, p,
+                 {{0.3, 1.0}, {-1.5, 0.0}, {kInf, 0.0}, {kNaN, 0.0}}, 1e-12,
+                 true);
+    // In Fast mode: active scalar b0 broadcasts directly, leaving only the 2
+    // fused kGatherRun row slices.
+    const Prog pf = recorded(before, &n, {}, nullptr, FpMode::Fast);
+    expect_count("dogs_log shape fast: loop eliminated", count(pf, OpKind::For),
+                 0);
+    expect_count("dogs_log shape fast: 2 fused gathers",
+                 count(pf, OpKind::Gather), 2);
+    check_parity("dogs_log shape fast", before, pf,
+                 {{0.3, 1.0}, {-1.5, 0.0}, {kInf, 0.0}, {kNaN, 0.0}}, 1e-12);
+    check_parity("dogs_log shape fast, generated code", before, pf,
+                 {{0.3, 1.0}, {-1.5, 0.0}, {kInf, 0.0}, {kNaN, 0.0}}, 1e-12,
+                 true);
+  }
+  // 2. Non-zero lower bound (lo = 1..3) and non-zero slice offset (s0 = 3).
+  {
+    constexpr int L = 3;
+    std::vector<double> tbl(15);
+    for (size_t e = 0; e < tbl.size(); ++e) tbl[e] = 0.5 + 0.25 * (double)e;
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId tv = b.constant_vec(tbl);
+          const ValueId sc = b.extract(th, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 1), i32(b, 3),
+              {b.constant_vec(std::vector<double>(9, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId s = b.binary(BinaryOp::IMul, i, i32(b, L));
+                const ValueId sl = b.gather_run(tv, s, L);
+                const ValueId v = mul(b, sc, sl);
+                ValueId p = c[0];
+                const ValueId dst0 =
+                    b.binary(BinaryOp::IMul,
+                             b.binary(BinaryOp::ISub, i, i32(b, 1)), i32(b, L));
+                for (int k = 0; k < L; ++k)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, dst0, i32(b, k))},
+                               b.extract(v, {i32(b, k)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, mul(b, out[0], out[0])));
+        },
+        {});
+    const Prog p = recorded(before);
+    expect_count("nonzero offset: loop eliminated", count(p, OpKind::For), 0);
+    check_parity("nonzero offset", before, p, {{0.4}, {-1.2}, {kNaN}}, 1e-12);
+    check_parity("nonzero offset, generated code", before, p,
+                 {{0.4}, {-1.2}, {kNaN}}, 1e-12, true);
+  }
+  // 3. Non-data-stage (parameter-dependent) index in Insert: copy loop stays.
+  {
+    constexpr int T = 3, L = 2, N = T * L;
+    std::vector<double> tbl{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId tv = b.constant_vec(tbl);
+          const ValueId sc = b.extract(th, {i32(b, 0)});
+          // Non-data-stage index computed from parameter (cast to i32).
+          const ValueId pidx = b.cast(
+              CastOp::ToI32,
+              b.select(
+                  b.cmp(CmpOp::Gt, b.extract(th, {i32(b, 1)}), b.constant(0.0)),
+                  b.constant(1.0), b.constant(0.0)));
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, T - 1),
+              {b.constant_vec(std::vector<double>(N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId s = b.binary(BinaryOp::IMul, i, i32(b, L));
+                const ValueId v = mul(b, sc, b.gather_run(tv, s, L));
+                ValueId p = c[0];
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, s, pidx)},
+                             b.extract(v, {i32(b, 0)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog p = recorded(before);
+    expect_count("param index: loop kept", count(p, OpKind::For), 1);
+    check_bits("param index", before, p, {{0.5, 1.0}, {0.5, -1.0}});
+  }
+  // 4. Ternary (FMA) with loop-invariant scalar operands (fast-math dogs
+  // shape).
+  {
+    constexpr int T = 4, L = 3, N = T * L;
+    std::vector<double> tbl(N);
+    for (int e = 0; e < N; ++e) tbl[(size_t)e] = 0.25 * (e + 1);
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId tv = b.constant_vec(tbl);
+          const ValueId b0 = b.extract(th, {i32(b, 0)});
+          const ValueId b1 = b.extract(th, {i32(b, 1)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, T - 1),
+              {b.constant_vec(std::vector<double>((size_t)N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId s = b.binary(BinaryOp::IMul, i, i32(b, L));
+                const ValueId sl = b.gather_run(tv, s, L);
+                const ValueId v = b.fma(b1, sl, b0);
+                ValueId p = c[0];
+                for (int k = 0; k < L; ++k)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, s, i32(b, k))},
+                               b.extract(v, {i32(b, k)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, mul(b, out[0], out[0])));
+        },
+        {});
+    const Prog p = recorded(before);
+    expect_count("ternary fma default: loop eliminated", count(p, OpKind::For),
+                 0);
+    check_parity("ternary fma default", before, p, {{0.3, -0.7}, {1.2, 0.5}},
+                 1e-12);
+    check_parity("ternary fma default, generated code", before, p,
+                 {{0.3, -0.7}, {1.2, 0.5}}, 1e-12, true);
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("ternary fma fast: loop eliminated", count(pf, OpKind::For),
+                 0);
+    expect_count("ternary fma fast: no spread gathers",
+                 count(pf, OpKind::Gather), 0);
+    check_parity("ternary fma fast", before, pf, {{0.3, -0.7}, {1.2, 0.5}},
+                 1e-12);
+    check_parity("ternary fma fast, generated code", before, pf,
+                 {{0.3, -0.7}, {1.2, 0.5}}, 1e-12, true);
+  }
+}
+
+void test_codex_adversarial_and_edge_cases() {
+  const auto check_finite_grad = [](const std::string& name, const Prog& p,
+                                    const std::vector<double>& pt,
+                                    double want_lp, double want_g0) {
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(p, native, &ran);
+      if (native && jit_available())
+        expect_true(name + " runs generated code", ran);
+      const Outcome out = evaluate(*c, pt);
+      const std::string tag = name + (native ? " (jit)" : " (interp)");
+      expect_true(tag + ": no throw", !out.threw);
+      expect_true(tag + ": finite lp", std::isfinite(out.lp));
+      expect_match(tag + ": lp", out.lp, want_lp, 0.0);
+      expect_true(tag + ": finite grad[0]",
+                  !out.grad.empty() && std::isfinite(out.grad[0]));
+      expect_match(tag + ": grad[0]", out.grad[0], want_g0, 0.0);
+    }
+  };
+
+  // 1. Codex Must-Fix #1: hoist_trip_slices Default-mode scalar adjoint
+  //    overflow reproducer (with Extract both inside and outside the loop).
+  for (bool extract_inside : {false, true}) {
+    const std::vector<double> y{8e307, 8e307, 0.0, 0.0, -1.6e308, -1.6e308};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId yv = b.data(Type::vec(6), 0);
+          const ValueId x0_out =
+              extract_inside ? ValueId{} : b.extract(x, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 2),
+              {b.constant_vec({0.0, 0.0}),
+               b.constant_vec(std::vector<double>(6, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId cnt = add(b, c[0], b.gather_run(yv, at, 2));
+                const ValueId x0 =
+                    extract_inside ? b.extract(x, {i32(b, 0)}) : x0_out;
+                const ValueId v = mul(b, x0, cnt);
+                ValueId p = c[1];
+                p = b.insert(p, {at}, b.extract(v, {i32(b, 0)}));
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, 1))},
+                             b.extract(v, {i32(b, 1)}));
+                return std::vector<ValueId>{cnt, p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[1]));
+        },
+        y);
+    const Prog p = recorded(before);
+    expect_count("codex #1: loop eliminated", count(p, OpKind::For), 0);
+    check_finite_grad(extract_inside ? "codex #1 inside" : "codex #1 outside",
+                      p, {0.0}, 0.0, 1.6e308);
+  }
+
+  // 1b. Active scalar arithmetic op inside loop body: Default must not copy
+  //     active scalar ops across trips; Fast may hoist.
+  {
+    const std::vector<double> tbl{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId tv = b.constant_vec(tbl);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 2),
+              {b.constant_vec(std::vector<double>(6, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId sl = b.gather_run(tv, at, 2);
+                const ValueId s =
+                    add(b, b.extract(x, {i32(b, 0)}), b.constant(1.0));
+                const ValueId v = mul(b, s, sl);
+                ValueId p = c[0];
+                p = b.insert(p, {at}, b.extract(v, {i32(b, 0)}));
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, 1))},
+                             b.extract(v, {i32(b, 1)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog pd = recorded(before);
+    expect_count("active scalar op default: loop kept", count(pd, OpKind::For),
+                 1);
+    check_bits("active scalar op default", before, pd, {{0.5}, {-1.5}});
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("active scalar op fast: loop eliminated",
+                 count(pf, OpKind::For), 0);
+    check_parity("active scalar op fast", before, pf, {{0.5}, {-1.5}}, 1e-12);
+  }
+
+  // 2. Codex Must-Fix #2: gather_copy_loop Default-mode duplicate active
+  //    source reproducer.
+  {
+    const std::vector<double> w{-1e308, 1e308, 1e308};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId wv = b.constant_vec(w);
+          const ValueId dst = b.constant_ivec({1, 0, 2});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 2), {b.constant_vec({0.0, 0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId d = b.extract(dst, {i});
+                return std::vector<ValueId>{
+                    b.insert(c[0], {d}, b.extract(x, {i32(b, 0)}))};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, mul(b, out[0], wv)));
+        },
+        {});
+    const Prog pd = recorded(before);
+    expect_count("codex #2 default: copy loop kept", count(pd, OpKind::For), 1);
+    check_finite_grad("codex #2 default", pd, {0.0}, 0.0, 1e308);
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("codex #2 fast: copy loop collapsed", count(pf, OpKind::For),
+                 0);
+  }
+
+  // 3. Codex Must-Fix #3: fuse_const_gathers Default-mode duplicate-index
+  //    reproducer.
+  {
+    const std::vector<double> w{-1e308, 1e308, 1e308};
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId z = b.param(Type::vec(2));
+          const ValueId wv = b.constant_vec(w);
+          // Active injective identity copy loop guarantees slice_changes > 0
+          // so fuse_const_gathers runs in both Default and Fast modes.
+          const auto cpy =
+              b.for_loop(i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0})},
+                         [&](ValueId i, const std::vector<ValueId>& c) {
+                           return std::vector<ValueId>{
+                               b.insert(c[0], {i}, b.extract(z, {i}))};
+                         });
+          const ValueId g1 = b.gather(x, b.constant_ivec({0, 0}));
+          const ValueId g2 = b.gather(g1, b.constant_ivec({0, 1, 0}));
+          b.target_add(
+              add(b, b.reduce(ReduceOp::Sum, mul(b, g2, wv)),
+                  mul(b, b.constant(0.0), b.extract(cpy[0], {i32(b, 0)}))));
+        },
+        {});
+    // Mark the statically in-bounds Gather ops non-throwing (matching
+    // gather_copy_loop's output) so dead_code removes g1 if g2 fuses through
+    // it.
+    for (OpId oi : before.m.region(before.m.functions[before.fn].body).ops)
+      if (before.m.op(oi).kind == OpKind::Gather) before.m.set_op_flags(oi, 0);
+    const Prog pd = recorded(before);
+    expect_count("codex #3 default: cpy collapsed", count(pd, OpKind::For), 0);
+    expect_count("codex #3 default: gathers not fused",
+                 count(pd, OpKind::Gather), 2);
+    check_finite_grad("codex #3 default", pd, {0.0, 0.0, 0.0}, 0.0, 1e308);
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("codex #3 fast: cpy collapsed", count(pf, OpKind::For), 0);
+    expect_count("codex #3 fast: gathers fused", count(pf, OpKind::Gather), 1);
+  }
+
+  // 4. Codex Must-Fix #4: Reshape size-mismatch refusal & composition bounds
+  //    in fuse_const_gathers (both out-of-bounds [2] and in-bounds [0]),
+  //    verified in Default and Fast modes: checks interpreter runtime
+  //    rejection and JIT compile refusal ("copy size mismatch"), not
+  //    generated-code exception throwing.
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    for (int outer_idx : {2, 0}) {
+      const std::string tag = std::string("reshape mismatch ") +
+                              (mode == FpMode::Default ? "default " : "fast ") +
+                              std::to_string(outer_idx);
+      Prog before = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::vec(2));
+            const ValueId z = b.param(Type::vec(2));
+            // Active injective identity copy loop triggers fuse_const_gathers.
+            const auto cpy =
+                b.for_loop(i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0})},
+                           [&](ValueId i, const std::vector<ValueId>& c) {
+                             return std::vector<ValueId>{
+                                 b.insert(c[0], {i}, b.extract(z, {i}))};
+                           });
+            const ValueId a = b.gather(x, b.constant_ivec({0, 1}));
+            const ValueId r = b.reshape(a, Type::vec(3));
+            const ValueId c = b.gather(r, b.constant_ivec({outer_idx}));
+            b.target_add(add(b, b.extract(c, {i32(b, 0)}),
+                             b.extract(cpy[0], {i32(b, 0)})));
+          },
+          {});
+      for (OpId oi : before.m.region(before.m.functions[before.fn].body).ops)
+        if (before.m.op(oi).kind == OpKind::Gather)
+          before.m.set_op_flags(oi, 0);
+      const Prog p = recorded(before, nullptr, {}, nullptr, mode);
+      expect_count(tag + ": cpy collapsed", count(p, OpKind::For), 0);
+      expect_count(tag + ": gathers not fused", count(p, OpKind::Gather), 2);
+      expect_true(tag + ": reshape preserved", count(p, OpKind::Reshape) >= 1);
+      for (bool native : {false, true}) {
+        auto comp = compile(p, native);
+        const Outcome out = evaluate(*comp, {1.0, 2.0, 0.0, 0.0});
+        expect_true(tag + (native ? " (jit fallback/interp)" : " (interp)") +
+                        ": rejected",
+                    out.threw);
+      }
+    }
+  }
+
+  // 5. Partial writes and overwritten writes in gather_copy_loop.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId init = b.param(Type::vec(4));
+          const ValueId a = b.param(Type::vec(2));
+          const ValueId src_b = b.param(Type::vec(2));
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 1), {init},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                // First write a[i] to slot 2*i, then overwrite slot 0 with
+                // src_b[0] on trip 0, leaving slots 1 and 3 untouched (from
+                // init).
+                const ValueId pos = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                ValueId p = b.insert(c[0], {pos}, b.extract(a, {i}));
+                p = b.insert(p, {i32(b, 0)}, b.extract(src_b, {i32(b, 0)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(
+              b.reduce(ReduceOp::Sum,
+                       mul(b, out[0], b.constant_vec({2.0, 3.0, 5.0, 7.0}))));
+        },
+        {});
+    const Prog p = recorded(before);
+    expect_count("partial/overwrite: loop collapsed", count(p, OpKind::For), 0);
+    check_bits("partial/overwrite", before, p,
+               {{1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0},
+                {0.0, kInf, -1.0, 2.0, kNaN, 1.0, 0.5, kInf}});
+  }
+
+  // 6. Empty loop (lo > hi) and non-unit slice stride (coef != L).
+  {
+    const Prog empty_loop = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const auto out =
+              b.for_loop(i32(b, 2), i32(b, 1), {x},
+                         [&](ValueId i, const std::vector<ValueId>& c) {
+                           return std::vector<ValueId>{b.insert(
+                               c[0], {i32(b, 0)}, b.extract(x, {i32(b, 1)}))};
+                         });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog pe = recorded(empty_loop);
+    check_bits("empty loop", empty_loop, pe, {{1.5, -2.5}});
+
+    const Prog strided = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId tv = b.constant_vec({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+          const ValueId x0 = b.extract(x, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                // Stride 4 != L (2): non-contiguous slices.
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 4));
+                const ValueId v = mul(b, x0, b.gather_run(tv, at, 2));
+                const ValueId dst = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                ValueId p = b.insert(c[0], {dst}, b.extract(v, {i32(b, 0)}));
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, dst, i32(b, 1))},
+                             b.extract(v, {i32(b, 1)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog ps = recorded(strided);
+    expect_count("strided slice: loop kept", count(ps, OpKind::For), 1);
+    check_bits("strided slice", strided, ps, {{0.75}});
+  }
+
+  // 7. Mixed activity in gather_copy_loop: duplicate INACTIVE source is
+  //    allowed in Default mode when active sources are injective.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const ValueId d = b.constant_vec({42.0});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                ValueId p = b.insert(c[0], {i}, b.extract(x, {i}));
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, i, i32(b, 2))},
+                             b.extract(d, {i32(b, 0)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, mul(b, out[0], out[0])));
+        },
+        {});
+    const Prog p = recorded(before);
+    expect_count("mixed activity: loop collapsed", count(p, OpKind::For), 0);
+    check_bits("mixed activity", before, p, {{1.5, -2.5}, {kNaN, kInf}});
+  }
+
+  // 8. Side effect (Reject) in copy loop keeps loop intact.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const auto out =
+              b.for_loop(i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0})},
+                         [&](ValueId i, const std::vector<ValueId>& c) {
+                           b.reject("side effect");
+                           return std::vector<ValueId>{
+                               b.insert(c[0], {i}, b.extract(x, {i}))};
+                         });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog p = recorded(before);
+    expect_count("side effect: loop kept", count(p, OpKind::For), 1);
+  }
+
+  // 9. Shared max_evals budget across multiple copy loops.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(4));
+          const auto make_copy = [&]() {
+            return b.for_loop(i32(b, 0), i32(b, 3),
+                              {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+                              [&](ValueId i, const std::vector<ValueId>& c) {
+                                return std::vector<ValueId>{
+                                    b.insert(c[0], {i}, b.extract(x, {i}))};
+                              });
+          };
+          const auto a = make_copy();
+          const auto b2 = make_copy();
+          b.target_add(add(b, b.reduce(ReduceOp::Sum, a[0]),
+                           b.reduce(ReduceOp::Sum, b2[0])));
+        },
+        {});
+    LoopTableOptions tight;
+    // Enough for one 4-trip copy loop (~12-16 evals), not two.
+    tight.max_evals = 20;
+    const Prog p = recorded(before, nullptr, tight);
+    expect_count("shared max_evals: only 1 of 2 collapsed",
+                 count(p, OpKind::For), 1);
+    check_bits("shared max_evals", before, p, {{1.0, 2.0, 3.0, 4.0}});
+  }
+
+  // 10. Speculative Recorder rollback when vector table does not enable
+  //     hoisting or copy-loop collapse (gradient-carried consumer).
+  {
+    const std::vector<double> y{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId yv = b.data(Type::vec(6), 0);
+          const ValueId t0 = b.extract(th, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 2),
+              {b.constant_vec({0.0, 0.0}), b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId cnt = add(b, c[0], b.gather_run(yv, at, 2));
+                // Consumer depends on gradient-carried scalar c[1]: cannot
+                // hoist or collapse.
+                const ValueId acc =
+                    add(b, c[1], mul(b, t0, b.extract(cnt, {i32(b, 0)})));
+                return std::vector<ValueId>{cnt, acc};
+              });
+          b.target_add(out[1]);
+        },
+        y);
+    PassStats st;
+    int n = 0;
+    const Prog p = recorded(before, &n, {}, &st);
+    expect_count("speculative rollback: no recorded loop kept",
+                 st.recorded_loops, 0);
+    expect_count("speculative rollback: loop kept", count(p, OpKind::For), 1);
+    check_bits("speculative rollback", before, p, {{0.5}, {-1.25}});
+  }
+
+  // 11. Codex R2 Must-Fix #1: within-trip ascending + cross-trip descending
+  //     order for active invariant scalar broadcast (T=2, L=3,
+  //     y=[0,0,0,-1e308,1e308,1e308], x=[0] -> finite 1e308 in both engines).
+  for (bool extract_inside : {false, true}) {
+    const std::vector<double> y{0.0, 0.0, 0.0, -1e308, 1e308, 1e308};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId yv = b.data(Type::vec(6), 0);
+          const ValueId x0_out =
+              extract_inside ? ValueId{} : b.extract(x, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 1),
+              {b.constant_vec({0.0, 0.0, 0.0}),
+               b.constant_vec(std::vector<double>(6, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 3));
+                const ValueId cnt = add(b, c[0], b.gather_run(yv, at, 3));
+                const ValueId x0 =
+                    extract_inside ? b.extract(x, {i32(b, 0)}) : x0_out;
+                const ValueId v = mul(b, x0, cnt);
+                ValueId p = c[1];
+                for (int j = 0; j < 3; ++j)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, j))},
+                               b.extract(v, {i32(b, j)}));
+                return std::vector<ValueId>{cnt, p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[1]));
+        },
+        y);
+    const Prog p = recorded(before);
+    expect_count("codex r2 #1: loop eliminated", count(p, OpKind::For), 0);
+    check_finite_grad(
+        extract_inside ? "codex r2 #1 inside" : "codex r2 #1 outside", p, {0.0},
+        0.0, 1e308);
+  }
+
+  // 11b. Multi-use active scalar in the same loop: Default must not hoist
+  //      either use (preserving cross-trip interleaving), while Fast may hoist.
+  {
+    const std::vector<double> a{1e308, 0.0, -1e308, 0.0};
+    const std::vector<double> b_data{0.0, 1e308, 0.0, 0.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId av = b.constant_vec(a);
+          const ValueId bv = b.constant_vec(b_data);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId v1 =
+                    mul(b, b.extract(x, {i32(b, 0)}), b.gather_run(av, at, 2));
+                const ValueId v2 =
+                    mul(b, b.extract(x, {i32(b, 0)}), b.gather_run(bv, at, 2));
+                const ValueId sum_v = add(b, v1, v2);
+                ValueId p = c[0];
+                for (int j = 0; j < 2; ++j) {
+                  const ValueId pos = b.binary(BinaryOp::IAdd, at, i32(b, j));
+                  p = b.insert(p, {pos}, b.extract(sum_v, {i32(b, j)}));
+                }
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    // Reverse trip 1: v2 (+0) then v1 (-1e308) -> -1e308.
+    // Reverse trip 0: v2 (+1e308) -> 0, then v1 (+1e308) -> 1e308 (finite!).
+    const Prog pd = recorded(before);
+    expect_count("multi-use active scalar default: loop kept",
+                 count(pd, OpKind::For), 1);
+    check_finite_grad("multi-use active scalar default", pd, {0.0}, 0.0, 1e308);
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("multi-use active scalar fast: loop eliminated",
+                 count(pf, OpKind::For), 0);
+  }
+
+  // 12. Codex R2 Must-Fix #2: fuse_const_gathers with active intermediate
+  //     having another consumer (w=[-1e308,1e308,1e308], x=[0,0] -> [1e308,0]).
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const ValueId w = b.constant_vec({-1e308, 1e308, 1e308});
+          const auto p = b.for_loop(
+              i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId src_i = b.binary(BinaryOp::ISub, i32(b, 1), i);
+                return std::vector<ValueId>{
+                    b.insert(c[0], {i}, b.extract(x, {src_i}))};
+              });
+          b.target_add(
+              mul(b, b.extract(p[0], {i32(b, 1)}), b.extract(w, {i32(b, 0)})));
+          b.target_add(
+              mul(b, b.extract(x, {i32(b, 0)}), b.extract(w, {i32(b, 1)})));
+          const ValueId g2 = b.gather(p[0], b.constant_ivec({1}));
+          b.target_add(
+              mul(b, b.reduce(ReduceOp::Sum, g2), b.extract(w, {i32(b, 2)})));
+        },
+        {});
+    const Prog pd = recorded(before);
+    expect_count("codex r2 #2 default: copy loop collapsed",
+                 count(pd, OpKind::For), 0);
+    // p[0] has 2 consumers (Extract and g2), so Default must not fuse g2.
+    expect_count("codex r2 #2 default: gathers kept", count(pd, OpKind::Gather),
+                 2);
+    check_finite_grad("codex r2 #2 default", pd, {0.0, 0.0}, 0.0, 1e308);
+  }
+
+  // 12b. Intervening use of x between sole-use g1 and g2 (both non-identity
+  //      and identity-comp): Default places fused Gather at g1's position and
+  //      does not take the identity shortcut when uses(x) > 1.
+  for (bool identity_comp : {false, true}) {
+    const std::string tag =
+        identity_comp ? "intervening x identity" : "intervening x non-identity";
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const ValueId z = b.param(Type::vec(2));
+          const auto cpy =
+              b.for_loop(i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0})},
+                         [&](ValueId i, const std::vector<ValueId>& c) {
+                           return std::vector<ValueId>{
+                               b.insert(c[0], {i}, b.extract(z, {i}))};
+                         });
+          // g1 = x[{1, 0}] (sole use by g2).
+          const ValueId g1 = b.gather(x, b.constant_ivec({1, 0}));
+          // Intervening uses of x[0] between g1 and g2:
+          // Reverse order:
+          //   g2 (+1e308) -> g1_bar[1] = 1e308
+          //   x[0] * 1e308 -> x_bar[0] = 1e308
+          //   x[0] * -1e308 -> x_bar[0] = 0
+          //   g1 scatters g1_bar[1] (+1e308) -> x_bar[0] = 1e308 (finite!).
+          // If g2 were placed after the intervening uses (or identity-mapped
+          // directly to x), g2's +1e308 and x[0]*1e308 would add first -> +Inf!
+          b.target_add(mul(b, b.extract(x, {i32(b, 0)}), b.constant(-1e308)));
+          b.target_add(mul(b, b.extract(x, {i32(b, 0)}), b.constant(1e308)));
+          const ValueId g2 = identity_comp
+                                 ? b.gather(g1, b.constant_ivec({1, 0}))
+                                 : b.gather(g1, b.constant_ivec({1}));
+          const ValueId term =
+              identity_comp
+                  ? b.reduce(ReduceOp::Sum,
+                             mul(b, g2, b.constant_vec({1e308, 0.0})))
+                  : mul(b, b.extract(g2, {i32(b, 0)}), b.constant(1e308));
+          b.target_add(
+              add(b, term,
+                  mul(b, b.constant(0.0), b.extract(cpy[0], {i32(b, 0)}))));
+        },
+        {});
+    for (OpId oi : before.m.region(before.m.functions[before.fn].body).ops)
+      if (before.m.op(oi).kind == OpKind::Gather) before.m.set_op_flags(oi, 0);
+    const Prog pd = recorded(before);
+    expect_count(tag + ": cpy collapsed", count(pd, OpKind::For), 0);
+    // Both cases fuse into 1 Gather at g1's position (identity shortcut is
+    // NOT taken because x has >1 use).
+    expect_count(tag + ": fused to 1 Gather", count(pd, OpKind::Gather), 1);
+    check_finite_grad(tag, pd, {0.0, 0.0, 0.0, 0.0}, 0.0, 1e308);
+  }
+
+  // 13. Independent duplicate idx2 with injective idx1 in fuse_const_gathers.
+  {
+    const std::vector<double> w{-1e308, 1e308, 1e308};
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const ValueId z = b.param(Type::vec(2));
+          const ValueId wv = b.constant_vec(w);
+          const auto cpy =
+              b.for_loop(i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0})},
+                         [&](ValueId i, const std::vector<ValueId>& c) {
+                           return std::vector<ValueId>{
+                               b.insert(c[0], {i}, b.extract(z, {i}))};
+                         });
+          // idx1 = {1, 0} is injective; idx2 = {1, 1, 1} has duplicates.
+          const ValueId g1 = b.gather(x, b.constant_ivec({1, 0}));
+          const ValueId g2 = b.gather(g1, b.constant_ivec({1, 1, 1}));
+          b.target_add(
+              add(b, b.reduce(ReduceOp::Sum, mul(b, g2, wv)),
+                  mul(b, b.constant(0.0), b.extract(cpy[0], {i32(b, 0)}))));
+        },
+        {});
+    for (OpId oi : before.m.region(before.m.functions[before.fn].body).ops)
+      if (before.m.op(oi).kind == OpKind::Gather) before.m.set_op_flags(oi, 0);
+    const Prog pd = recorded(before);
+    expect_count("dup idx2 only default: gathers not fused",
+                 count(pd, OpKind::Gather), 2);
+    check_bits("dup idx2 only default", before, pd, {{0.5, -1.25, 0.0, 0.0}});
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("dup idx2 only fast: gathers fused", count(pf, OpKind::Gather),
+                 1);
+  }
+
+  // 14. Refusal allocation growth in hoist_trip_slices: repeatedly refused
+  //     candidates must not grow Module pool/ops/types/sites.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(4));
+          const ValueId tv = b.constant_vec(std::vector<double>(20, 1.0));
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 4), {b.constant_vec(std::vector<double>(4, 0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 4));
+                const ValueId sl = b.gather_run(tv, at, 4);
+                ValueId acc = c[0];
+                // 4 candidates each reading x[0] twice -> refused in Default
+                // mode after check_active_scalar; must leave Module untouched.
+                for (int k = 0; k < 4; ++k) {
+                  const ValueId v = mul(b, b.extract(x, {i32(b, 0)}), sl);
+                  acc = add(b, acc, v);
+                }
+                return std::vector<ValueId>{acc};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const size_t pool_before = before.m.pool.size();
+    const size_t ops_before = before.m.num_ops();
+    const size_t types_before = before.m.types.size();
+    const size_t sites_before = before.m.sites.size();
+    Prog p = before;
+    const int n = pass_loop_data_tables(p.m, p.fn, PassOptions{});
+    expect_count("refusal growth: 0 rewrites", n, 0);
+    expect_count("refusal growth: pool unchanged", (int)p.m.pool.size(),
+                 (int)pool_before);
+    expect_count("refusal growth: ops unchanged", (int)p.m.num_ops(),
+                 (int)ops_before);
+    expect_count("refusal growth: types unchanged", (int)p.m.types.size(),
+                 (int)types_before);
+    expect_count("refusal growth: sites unchanged", (int)p.m.sites.size(),
+                 (int)sites_before);
+  }
+
+  // 15. Shared eval budget across speculative retry + charged setup run_one().
+  {
+    const std::vector<double> y{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(4));
+          const ValueId yv = b.data(Type::vec(6), 0);
+          const ValueId t0 = b.extract(th, {i32(b, 0)});
+          // Loop 1: speculative recording that fails to hoist/collapse
+          // (triggers rollback + retry of run_post).
+          const auto spec = b.for_loop(
+              i32(b, 0), i32(b, 2),
+              {b.constant_vec({0.0, 0.0}), b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId cnt = add(b, c[0], b.gather_run(yv, at, 2));
+                const ValueId acc =
+                    add(b, c[1], mul(b, t0, b.extract(cnt, {i32(b, 0)})));
+                return std::vector<ValueId>{cnt, acc};
+              });
+          // Loop 2: 4-trip copy loop that succeeds on first run_post attempt,
+          // consuming ~16 evals (including setup). On retry after Loop 1's
+          // speculative rollback, rem_evals must NOT be replenished.
+          const auto cpy = b.for_loop(
+              i32(b, 0), i32(b, 3), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                return std::vector<ValueId>{
+                    b.insert(c[0], {i}, b.extract(th, {i}))};
+              });
+          b.target_add(add(b, spec[1], b.reduce(ReduceOp::Sum, cpy[0])));
+        },
+        y);
+    // With generous budget, Loop 1 rolls back and Loop 2 collapses on retry.
+    {
+      PassStats st;
+      const Prog pg = recorded(before, nullptr, {}, &st);
+      expect_count("retry budget generous: spec rolled back", st.recorded_loops,
+                   0);
+      expect_count("retry budget generous: cpy collapsed",
+                   count(pg, OpKind::For), 1);
+    }
+    // With tight budget (enough for recording + 1 run of cpy, not 2 runs):
+    // attempt 1 runs cpy and spends evals; retry cannot replenish budget, so
+    // cpy stays uncollapsed!
+    {
+      // Find the exact budget where attempt 1 runs cpy, rolls back spec, and
+      // attempt 2 runs out of budget (confirming retry does not replenish).
+      // Use a 10-trip copy loop (~35 evals per attempt) so there is a wide
+      // window between 1 attempt and 2 attempts.
+      const Prog big = build(
+          [&](Builder& b) {
+            const ValueId th = b.param(Type::vec(10));
+            const ValueId yv = b.data(Type::vec(6), 0);
+            const ValueId t0 = b.extract(th, {i32(b, 0)});
+            const auto spec = b.for_loop(
+                i32(b, 0), i32(b, 2),
+                {b.constant_vec({0.0, 0.0}), b.constant(0.0)},
+                [&](ValueId i, const std::vector<ValueId>& c) {
+                  const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                  const ValueId cnt = add(b, c[0], b.gather_run(yv, at, 2));
+                  const ValueId acc =
+                      add(b, c[1], mul(b, t0, b.extract(cnt, {i32(b, 0)})));
+                  return std::vector<ValueId>{cnt, acc};
+                });
+            const auto cpy =
+                b.for_loop(i32(b, 0), i32(b, 9),
+                           {b.constant_vec(std::vector<double>(10, 0.0))},
+                           [&](ValueId i, const std::vector<ValueId>& c) {
+                             return std::vector<ValueId>{
+                                 b.insert(c[0], {i}, b.extract(th, {i}))};
+                           });
+            b.target_add(add(b, spec[1], b.reduce(ReduceOp::Sum, cpy[0])));
+          },
+          y);
+      // Generous budget collapses cpy on retry.
+      expect_count("retry budget big generous: cpy collapsed",
+                   count(recorded(big), OpKind::For), 1);
+      // Tight budget (50): enough for recording (~15) + 1 cpy attempt (~23),
+      // NOT 2 cpy attempts (~61).
+      LoopTableOptions tight;
+      tight.max_evals = 50;
+      PassStats st;
+      const Prog pt = recorded(big, nullptr, tight, &st);
+      expect_count("retry budget tight: spec rolled back", st.recorded_loops,
+                   0);
+      expect_count("retry budget tight: cpy not collapsed on retry",
+                   count(pt, OpKind::For), 2);
+      check_bits("retry budget tight", big, pt,
+                 {std::vector<double>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}});
+    }
+  }
+
+  // 16. Codex R3 Must-Fix #1: long scalar spread (T=8, L=2, T*L=16 >= kMinLen)
+  //     through pass_gather_kernels uses OP_GATHER variant 2 (grouped=1 for
+  //     loop-local Extract), returning finite [1e308, 0] in interp and JIT.
+  for (bool extract_inside : {true, false}) {
+    const std::string tag =
+        extract_inside ? "codex r3 #1 inside" : "codex r3 #1 outside";
+    const std::vector<double> y{1e308, 0.0, 0.0, 0.0, -1e308, 0.0, -1e308, 0.0,
+                                1e308, 0.0, 0.0, 0.0, 0.0,    0.0, 0.0,    0.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const ValueId yv = b.data(Type::vec(16), 0);
+          const ValueId x0_out =
+              extract_inside ? ValueId{} : b.extract(x, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 7),
+              {b.constant_vec({0.0, 0.0}),
+               b.constant_vec(std::vector<double>(16, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId cnt = add(b, c[0], b.gather_run(yv, at, 2));
+                const ValueId x0 =
+                    extract_inside ? b.extract(x, {i32(b, 0)}) : x0_out;
+                const ValueId v = mul(b, x0, cnt);
+                ValueId p = c[1];
+                for (int j = 0; j < 2; ++j)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, j))},
+                               b.extract(v, {i32(b, j)}));
+                return std::vector<ValueId>{cnt, p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[1]));
+        },
+        y);
+    Prog p = recorded(before);
+    expect_count(tag + ": loop eliminated", count(p, OpKind::For), 0);
+    run_stanlir_passes(p.m, p.fn, PassOptions{});
+    pass_gather_kernels(p.m, p.fn);
+    expect_count(tag + ": OP_GATHER kernel present",
+                 count_kernel(p, OP_GATHER, nullptr), 1);
+    check_finite_grad(tag + " full pipeline", p, {0.0, 0.0}, 0.0, 1e308);
+  }
+
+  // 17. Codex R3 Must-Fix #2: overlapping active external vector slices
+  //     (a, b, c on x[0..5]) must NOT be hoisted in Default mode (preserving
+  //     [0, 0, 1e308, 0, 0, 0] in interp and JIT), while Fast mode may hoist.
+  {
+    const std::vector<double> wa{0.0, 0.0, -1e308, 0.0};
+    const std::vector<double> wb{0.0, 1e308, 0.0, 0.0};
+    const std::vector<double> wc{1e308, 0.0, 0.0, 0.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(6));
+          const ValueId wav = b.constant_vec(wa);
+          const ValueId wbv = b.constant_vec(wb);
+          const ValueId wcv = b.constant_vec(wc);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId sa = b.gather_run(x, at, 2);
+                const ValueId sb =
+                    b.gather_run(x, b.binary(BinaryOp::IAdd, at, i32(b, 1)), 2);
+                const ValueId sc =
+                    b.gather_run(x, b.binary(BinaryOp::IAdd, at, i32(b, 2)), 2);
+                const ValueId v =
+                    add(b,
+                        add(b, mul(b, sa, b.gather_run(wav, at, 2)),
+                            mul(b, sb, b.gather_run(wbv, at, 2))),
+                        mul(b, sc, b.gather_run(wcv, at, 2)));
+                ValueId p = c[0];
+                for (int j = 0; j < 2; ++j)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, j))},
+                               b.extract(v, {i32(b, j)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog pd = recorded(before);
+    expect_count("codex r3 #2 default: loop kept", count(pd, OpKind::For), 1);
+    for (bool native : {false, true}) {
+      auto comp = compile(pd, native);
+      const Outcome out = evaluate(*comp, {0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+      const std::string tag = std::string("codex r3 #2 default") +
+                              (native ? " (jit)" : " (interp)");
+      expect_true(tag + ": no throw", !out.threw);
+      expect_true(tag + ": lp == 0", out.lp == 0.0);
+      expect_true(tag + ": grad[2] == 1e308",
+                  out.grad.size() == 6 && out.grad[2] == 1e308);
+    }
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("codex r3 #2 fast: loop eliminated", count(pf, OpKind::For),
+                 0);
+  }
+
+  // 18. Codex R3 Must-Fix #3: Copy alias classes in ownership guards.
+  // 18a. Branch A identity shortcut blocked when x = Copy(z) and z has
+  //      intervening uses.
+  {
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId z = b.param(Type::vec(2));
+          const ValueId w = b.param(Type::vec(2));
+          const auto cpy =
+              b.for_loop(i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0})},
+                         [&](ValueId i, const std::vector<ValueId>& c) {
+                           return std::vector<ValueId>{
+                               b.insert(c[0], {i}, b.extract(w, {i}))};
+                         });
+          const ValueId x = b.copy(z);
+          const ValueId g1 = b.gather(x, b.constant_ivec({1, 0}));
+          b.target_add(mul(b, b.extract(z, {i32(b, 0)}), b.constant(-1e308)));
+          b.target_add(mul(b, b.extract(z, {i32(b, 0)}), b.constant(1e308)));
+          const ValueId g2 = b.gather(g1, b.constant_ivec({1, 0}));
+          b.target_add(add(
+              b,
+              b.reduce(ReduceOp::Sum, mul(b, g2, b.constant_vec({1e308, 0.0}))),
+              mul(b, b.constant(0.0), b.extract(cpy[0], {i32(b, 0)}))));
+        },
+        {});
+    for (OpId oi : before.m.region(before.m.functions[before.fn].body).ops)
+      if (before.m.op(oi).kind == OpKind::Gather) before.m.set_op_flags(oi, 0);
+    const Prog pd = recorded(before);
+    expect_count("codex r3 #3a copy identity: cpy collapsed",
+                 count(pd, OpKind::For), 0);
+    // Identity shortcut must NOT fire because z's alias class has >1 use;
+    // fused Gather stays at g1's position (count == 1).
+    expect_count("codex r3 #3a copy identity: fused Gather kept",
+                 count(pd, OpKind::Gather), 1);
+    check_finite_grad("codex r3 #3a copy identity", pd, {0.0, 0.0, 0.0, 0.0},
+                      0.0, 1e308);
+  }
+
+  // 18b. Branch B fan-out blocked when x = Copy(z) and z has another use,
+  //      and when intermediate g1 has a Copy with another consumer.
+  for (bool copy_on_source : {true, false}) {
+    const std::string tag = copy_on_source ? "codex r3 #3b copy on source"
+                                           : "codex r3 #3b copy on inter";
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId z = b.param(Type::vec(2));
+          const ValueId w = b.param(Type::vec(2));
+          const auto cpy =
+              b.for_loop(i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0})},
+                         [&](ValueId i, const std::vector<ValueId>& c) {
+                           return std::vector<ValueId>{
+                               b.insert(c[0], {i}, b.extract(w, {i}))};
+                         });
+          const ValueId src = copy_on_source ? b.copy(z) : z;
+          const ValueId g1 = b.gather(src, b.constant_ivec({1, 0}));
+          if (copy_on_source) {
+            // Intervening uses of z[0] + disjoint fan-out on g1: Branch B
+            // must be blocked because z's alias class has >1 use.
+            b.target_add(mul(b, b.extract(g1, {i32(b, 0)}), b.constant(1.0)));
+            b.target_add(mul(b, b.extract(z, {i32(b, 0)}), b.constant(-1e308)));
+            b.target_add(mul(b, b.extract(z, {i32(b, 0)}), b.constant(1e308)));
+            const ValueId g2 = b.gather(g1, b.constant_ivec({1}));
+            b.target_add(
+                add(b, mul(b, b.extract(g2, {i32(b, 0)}), b.constant(1e308)),
+                    mul(b, b.constant(0.0), b.extract(cpy[0], {i32(b, 0)}))));
+          } else {
+            // Intermediate g1 copied to g1c, and both g1 and g1c read slot 1:
+            // Branch B must see both consumers in g1's alias class and reject.
+            const ValueId g1c = b.copy(g1);
+            b.target_add(
+                mul(b, b.extract(g1, {i32(b, 1)}), b.constant(-1e308)));
+            b.target_add(mul(b, b.extract(z, {i32(b, 0)}), b.constant(1e308)));
+            const ValueId g2 = b.gather(g1c, b.constant_ivec({1}));
+            b.target_add(
+                add(b, mul(b, b.extract(g2, {i32(b, 0)}), b.constant(1e308)),
+                    mul(b, b.constant(0.0), b.extract(cpy[0], {i32(b, 0)}))));
+          }
+        },
+        {});
+    for (OpId oi : before.m.region(before.m.functions[before.fn].body).ops)
+      if (before.m.op(oi).kind == OpKind::Gather) before.m.set_op_flags(oi, 0);
+    const Prog pd = recorded(before);
+    expect_count(tag + ": cpy collapsed", count(pd, OpKind::For), 0);
+    expect_count(tag + ": gathers not fused", count(pd, OpKind::Gather), 2);
+    check_finite_grad(tag, pd, {0.0, 0.0, 0.0, 0.0}, 0.0, 1e308);
+  }
+
+  // 18c. hoist_trip_slices scalar guard blocks hoisting when x and Copy(x)
+  //      are both used inside the loop.
+  {
+    const std::vector<double> a{1e308, 0.0, -1e308, 0.0};
+    const std::vector<double> b_data{0.0, 1e308, 0.0, 0.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId xc = b.copy(x);
+          const ValueId av = b.constant_vec(a);
+          const ValueId bv = b.constant_vec(b_data);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId v1 =
+                    mul(b, b.extract(x, {i32(b, 0)}), b.gather_run(av, at, 2));
+                const ValueId v2 =
+                    mul(b, b.extract(xc, {i32(b, 0)}), b.gather_run(bv, at, 2));
+                const ValueId sum_v = add(b, v1, v2);
+                ValueId p = c[0];
+                for (int j = 0; j < 2; ++j) {
+                  const ValueId pos = b.binary(BinaryOp::IAdd, at, i32(b, j));
+                  p = b.insert(p, {pos}, b.extract(sum_v, {i32(b, j)}));
+                }
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog pd = recorded(before);
+    expect_count("codex r3 #3c copy scalar default: loop kept",
+                 count(pd, OpKind::For), 1);
+    check_finite_grad("codex r3 #3c copy scalar default", pd, {0.0}, 0.0,
+                      1e308);
+  }
+
+  // 19. Codex R4 Must-Fix #1: per-trip sum boundary when Extract is inside the
+  //     loop body (T=2, L=2, y=[1e308, -1e308, 0, 1e308], x=[0, 0]).
+  //     Trip 0 sums (1e308 + (-1e308)) = 0; trip 1 sums (1e308 + 0) = 1e308.
+  //     Without per-trip grouping, scattering 1e308 + 0 + 1e308 - 1e308
+  //     overflows to +Inf.
+  {
+    const std::vector<double> y{1e308, -1e308, 0.0, 1e308};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const ValueId yv = b.data(Type::vec(4), 0);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 1),
+              {b.constant_vec({0.0, 0.0}),
+               b.constant_vec(std::vector<double>(4, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId cnt = add(b, c[0], b.gather_run(yv, at, 2));
+                const ValueId v = mul(b, b.extract(x, {i32(b, 0)}), cnt);
+                ValueId p = c[1];
+                p = b.insert(p, {at}, b.extract(v, {i32(b, 0)}));
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, 1))},
+                             b.extract(v, {i32(b, 1)}));
+                return std::vector<ValueId>{cnt, p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[1]));
+        },
+        y);
+    const Prog pd = recorded(before);
+    expect_count("codex r4 #1: loop eliminated", count(pd, OpKind::For), 0);
+    expect_count("codex r4 #1: OP_GATHER variant 2 emitted",
+                 count_kernel(pd, OP_GATHER, nullptr), 1);
+    check_finite_grad("codex r4 #1 grouped=1", pd, {0.0, 0.0}, 0.0, 1e308);
+  }
+
+  // 20. Loop-invariant scalar (grouped=0) vs loop-local Extract (grouped=1):
+  //     bit-exact match with unhoisted loop for both cases in interp and JIT.
+  for (bool extract_inside : {false, true}) {
+    const std::string tag =
+        extract_inside ? "scalar spread grouped=1" : "scalar spread grouped=0";
+    const std::vector<double> y{1e308, -1e308, 1e308, -1e308, 0.5, -0.25};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const ValueId yv = b.data(Type::vec(6), 0);
+          const ValueId x0_out =
+              extract_inside ? ValueId{} : b.extract(x, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 2),
+              {b.constant_vec({0.0, 0.0}),
+               b.constant_vec(std::vector<double>(6, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId cnt = add(b, c[0], b.gather_run(yv, at, 2));
+                const ValueId x0 =
+                    extract_inside ? b.extract(x, {i32(b, 0)}) : x0_out;
+                const ValueId v = mul(b, x0, cnt);
+                ValueId p = c[1];
+                p = b.insert(p, {at}, b.extract(v, {i32(b, 0)}));
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, 1))},
+                             b.extract(v, {i32(b, 1)}));
+                return std::vector<ValueId>{cnt, p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[1]));
+        },
+        y);
+    const Prog pd = recorded(before);
+    expect_count(tag + ": loop eliminated", count(pd, OpKind::For), 0);
+    expect_count(tag + ": OP_GATHER emitted",
+                 count_kernel(pd, OP_GATHER, nullptr), 1);
+    const std::vector<std::vector<double>> pts = {
+        {0.25, -0.75}, {0.0, 0.0}, {-0.0, 0.0}};
+    check_bits(tag, before, pd, pts);
+    // Explicit signed-zero check: verify signbit matches literally in both
+    // interpreter and forced JIT (check_bits treats +0.0 == -0.0).
+    for (bool jit : {false, true}) {
+      if (jit && !jit_available()) continue;
+      auto ra = compile(before, jit);
+      auto rb = compile(pd, jit);
+      for (const auto& pt : pts) {
+        const Outcome wa = evaluate(*ra, pt);
+        const Outcome wb = evaluate(*rb, pt);
+        expect_true(tag + " signbit lp",
+                    std::signbit(wa.lp) == std::signbit(wb.lp));
+        for (size_t gi = 0; gi < wa.grad.size(); ++gi)
+          expect_true(tag + " signbit grad",
+                      std::signbit(wa.grad[gi]) == std::signbit(wb.grad[gi]));
+      }
+    }
+  }
+
+  // 21. Codex R4 Must-Fix #2: gather_copy_loop Copy alias injectivity.
+  //     xc = Copy(x), p[2*i] = x[i], p[2*i+1] = xc[i] must NOT collapse in
+  //     Default mode (returns finite [1e308, 0]), while Fast mode collapses.
+  {
+    const std::vector<double> w{1e308, -1e308, 0.0, 0.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const ValueId xc = b.copy(x);
+          const ValueId wv = b.constant_vec(w);
+          const auto p = b.for_loop(
+              i32(b, 0), i32(b, 1),
+              {b.constant_vec(std::vector<double>(4, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                ValueId cur = b.insert(c[0], {at}, b.extract(x, {i}));
+                cur = b.insert(cur, {b.binary(BinaryOp::IAdd, at, i32(b, 1))},
+                               b.extract(xc, {i}));
+                return std::vector<ValueId>{cur};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, mul(b, p[0], wv)));
+          b.target_add(mul(b, b.extract(x, {i32(b, 0)}), b.constant(1e308)));
+        },
+        {});
+    const Prog pd = recorded(before);
+    expect_count("codex r4 #2 default: copy loop kept", count(pd, OpKind::For),
+                 1);
+    check_finite_grad("codex r4 #2 default", pd, {0.0, 0.0}, 0.0, 1e308);
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("codex r4 #2 fast: copy loop collapsed",
+                 count(pf, OpKind::For), 0);
+  }
+
+  // 22. Compensation safety guard in hoist_trip_slices:
+  //     (a) 1-element active scalar with T = 256 (>= kFoldMinTerms) must not
+  //         be hoisted into uncompensated OP_GATHER variant 2 in Default mode;
+  //     (b) active scalar inside a nested loop must not be hoisted in Default
+  //         mode. Fast mode may hoist both.
+  {
+    const int T = (int)kFoldMinTerms;  // 256
+    const std::vector<double> tv_data((size_t)(T * 2), 1.0);
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId tv = b.constant_vec(tv_data);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, T - 1),
+              {b.constant_vec(std::vector<double>((size_t)(T * 2), 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId sl = b.gather_run(tv, at, 2);
+                const ValueId v = mul(b, b.extract(x, {i32(b, 0)}), sl);
+                ValueId p = c[0];
+                p = b.insert(p, {at}, b.extract(v, {i32(b, 0)}));
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, 1))},
+                             b.extract(v, {i32(b, 1)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog pd = recorded(before);
+    expect_count("comp guard T=256 default: loop kept", count(pd, OpKind::For),
+                 1);
+    expect_count("comp guard T=256 default: no OP_GATHER",
+                 count_kernel(pd, OP_GATHER, nullptr), 0);
+    check_bits("comp guard T=256 default", before, pd, {{0.5}});
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("comp guard T=256 fast: loop eliminated",
+                 count(pf, OpKind::For), 0);
+  }
+  {
+    const std::vector<double> tv_data{1.0, 2.0, 3.0, 4.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId tv = b.constant_vec(tv_data);
+          const auto outer = b.for_loop(
+              i32(b, 0), i32(b, 1), {b.constant(0.0)},
+              [&](ValueId /*o*/, const std::vector<ValueId>& oc) {
+                const auto inner = b.for_loop(
+                    i32(b, 0), i32(b, 1),
+                    {b.constant_vec(std::vector<double>(4, 0.0))},
+                    [&](ValueId i, const std::vector<ValueId>& c) {
+                      const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                      const ValueId sl = b.gather_run(tv, at, 2);
+                      const ValueId v = mul(b, b.extract(x, {i32(b, 0)}), sl);
+                      ValueId p = c[0];
+                      p = b.insert(p, {at}, b.extract(v, {i32(b, 0)}));
+                      p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, 1))},
+                                   b.extract(v, {i32(b, 1)}));
+                      return std::vector<ValueId>{p};
+                    });
+                return std::vector<ValueId>{
+                    add(b, oc[0], b.reduce(ReduceOp::Sum, inner[0]))};
+              });
+          b.target_add(outer[0]);
+        },
+        {});
+    const Prog pd = recorded(before);
+    expect_count("comp guard nested default: inner loop kept",
+                 count(pd, OpKind::For), 2);
+    expect_count("comp guard nested default: no OP_GATHER",
+                 count_kernel(pd, OP_GATHER, nullptr), 0);
+    check_bits("comp guard nested default", before, pd, {{0.5}});
+  }
+
+  // 23. Codex R5 Must-Fix #1: OP_GATHER variant 2 pairwise flag for
+  //     OP_ADD/OP_SUB/OP_MUL kernel broadcasts (T=2, L=10 > kPairwiseBlock)
+  //     and OP_DIV active-divisor refusal in Default mode.
+  {
+    // Cumulative cnt rows for Codex's T=2, L=10 reproducer:
+    //   trip 0: [1e308, 0, 0, 0, 0, 1e308, -1e308, -1e308, 0, 0]
+    //   trip 1: [1e308, 0, 0, 0, 0, 1e308, -1e308, -1e308, 1, 0]
+    // Sequential sum overflows to +Inf; pairwise (add_sum, L=10 > 8) returns
+    // 0.0 (trip 0: 1e308 + (-1e308) = 0; trip 1: 1e308 + (-1e308 + 1) = 0).
+    const std::vector<double> cnt_rows{
+        1e308, 0.0, 0.0, 0.0, 0.0, 1e308, -1e308, -1e308, 0.0, 0.0,
+        1e308, 0.0, 0.0, 0.0, 0.0, 1e308, -1e308, -1e308, 1.0, 0.0};
+    for (bool extract_inside : {true, false}) {
+      const std::string tag = extract_inside ? "codex r5 #1 grouped=1 pairwise"
+                                             : "codex r5 #1 grouped=0 pairwise";
+      const Prog before = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::vec(2));
+            const ValueId cntv = b.data(Type::vec(20), 0);
+            KernelSite mul_site;
+            if (!bind_kernel_site(OP_MUL, 0, {1, 10}, 10, {}, nullptr,
+                                  &mul_site))
+              throw std::logic_error("OP_MUL not registered");
+            mul_site.may_throw = false;
+            mul_site.adjoint_mask = 0x3;
+            const uint32_t mul_idx = b.add_site(std::move(mul_site));
+            const ValueId x0_out =
+                extract_inside ? ValueId{} : b.extract(x, {i32(b, 0)});
+            const auto out = b.for_loop(
+                i32(b, 0), i32(b, 1),
+                {b.constant_vec(std::vector<double>(20, 0.0))},
+                [&](ValueId i, const std::vector<ValueId>& c) {
+                  const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 10));
+                  const ValueId cnt = b.gather_run(cntv, at, 10);
+                  const ValueId x0 =
+                      extract_inside ? b.extract(x, {i32(b, 0)}) : x0_out;
+                  const ValueId v =
+                      b.call_kernel(mul_idx, {x0, cnt}, {Type::vec(10)})[0];
+                  ValueId p = c[0];
+                  for (int j = 0; j < 10; ++j) {
+                    const ValueId pos = b.binary(BinaryOp::IAdd, at, i32(b, j));
+                    p = b.insert(p, {pos}, b.extract(v, {i32(b, j)}));
+                  }
+                  return std::vector<ValueId>{p};
+                });
+            b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+          },
+          cnt_rows);
+      const Prog pd = recorded(before);
+      expect_count(tag + ": loop eliminated", count(pd, OpKind::For), 0);
+      expect_count(tag + ": OP_GATHER emitted",
+                   count_kernel(pd, OP_GATHER, nullptr), 1);
+      // Verify variant 2 flags = grouped | (pairwise << 1).
+      int seen_flags = -1;
+      for (const KernelSite& s : pd.m.sites) {
+        if (s.opcode == OP_GATHER && s.variant == 2 && s.idata.size() == 4)
+          seen_flags = s.idata[3];
+      }
+      expect_count(tag + ": flags", seen_flags, extract_inside ? 3 : 2);
+      check_finite_grad(tag, pd, {0.0, 0.0}, 0.0, 0.0);
+      check_bits(tag, before, pd, {{0.0, 0.0}, {-0.0, 0.0}, {0.25, -0.5}});
+    }
+
+    // OP_DIV with active scalar divisor must NOT hoist in Default mode;
+    // OP_DIV with active scalar numerator and inactive divisor DOES hoist
+    // with pairwise=0.
+    const std::vector<double> ddata{2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+                                    9.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+                                    8.0, 9.0, 2.0, 3.0, 4.0, 5.0};
+    {
+      const Prog div_act_den = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::vec(1));
+            const ValueId dv = b.data(Type::vec(20), 0);
+            KernelSite div_site;
+            if (!bind_kernel_site(OP_DIV, 0, {10, 1}, 10, {}, nullptr,
+                                  &div_site))
+              throw std::logic_error("OP_DIV not registered");
+            div_site.may_throw = false;
+            div_site.adjoint_mask = 0x3;
+            const uint32_t div_idx = b.add_site(std::move(div_site));
+            const auto out = b.for_loop(
+                i32(b, 0), i32(b, 1),
+                {b.constant_vec(std::vector<double>(20, 0.0))},
+                [&](ValueId i, const std::vector<ValueId>& c) {
+                  const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 10));
+                  const ValueId sl = b.gather_run(dv, at, 10);
+                  const ValueId v =
+                      b.call_kernel(div_idx, {sl, b.extract(x, {i32(b, 0)})},
+                                    {Type::vec(10)})[0];
+                  ValueId p = c[0];
+                  for (int j = 0; j < 10; ++j) {
+                    const ValueId pos = b.binary(BinaryOp::IAdd, at, i32(b, j));
+                    p = b.insert(p, {pos}, b.extract(v, {i32(b, j)}));
+                  }
+                  return std::vector<ValueId>{p};
+                });
+            b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+          },
+          ddata);
+      const Prog pd = recorded(div_act_den);
+      expect_count("op_div active scalar divisor default: loop kept",
+                   count(pd, OpKind::For), 1);
+      expect_count("op_div active scalar divisor default: no OP_GATHER",
+                   count_kernel(pd, OP_GATHER, nullptr), 0);
+      check_bits("op_div active scalar divisor default", div_act_den, pd,
+                 {{1.5}, {1e-200}});
+    }
+    {
+      const Prog div_act_num = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::vec(1));
+            const ValueId dv = b.data(Type::vec(20), 0);
+            KernelSite div_site;
+            if (!bind_kernel_site(OP_DIV, 0, {1, 10}, 10, {}, nullptr,
+                                  &div_site))
+              throw std::logic_error("OP_DIV not registered");
+            div_site.may_throw = false;
+            div_site.adjoint_mask = 0x3;
+            const uint32_t div_idx = b.add_site(std::move(div_site));
+            const auto out = b.for_loop(
+                i32(b, 0), i32(b, 1),
+                {b.constant_vec(std::vector<double>(20, 0.0))},
+                [&](ValueId i, const std::vector<ValueId>& c) {
+                  const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 10));
+                  const ValueId sl = b.gather_run(dv, at, 10);
+                  const ValueId v =
+                      b.call_kernel(div_idx, {b.extract(x, {i32(b, 0)}), sl},
+                                    {Type::vec(10)})[0];
+                  ValueId p = c[0];
+                  for (int j = 0; j < 10; ++j) {
+                    const ValueId pos = b.binary(BinaryOp::IAdd, at, i32(b, j));
+                    p = b.insert(p, {pos}, b.extract(v, {i32(b, j)}));
+                  }
+                  return std::vector<ValueId>{p};
+                });
+            b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+          },
+          ddata);
+      const Prog pd = recorded(div_act_num);
+      expect_count("op_div active scalar num default: loop eliminated",
+                   count(pd, OpKind::For), 0);
+      int seen_flags = -1;
+      for (const KernelSite& s : pd.m.sites) {
+        if (s.opcode == OP_GATHER && s.variant == 2 && s.idata.size() == 4)
+          seen_flags = s.idata[3];
+      }
+      expect_count("op_div active scalar num default: flags pairwise=0",
+                   seen_flags, 1);
+      check_bits("op_div active scalar num default", div_act_num, pd,
+                 {{1.5}, {-0.0}});
+    }
+  }
+
+  // 24. Codex R5 Must-Fix #2: kRequiresCompensatedAdjoint behind Copy alias.
+  //     s = Neg(param[0]) [kRequiresCompensatedAdjoint], sc = Copy(s),
+  //     3-trip loop over [-1e16, 0], [1, 0], [1e16, 0]. Default mode must keep
+  //     the loop so compensated folding preserves the exact -1.0 gradient.
+  {
+    const std::vector<double> cdata{-1e16, 0.0, 1.0, 0.0, 1e16, 0.0};
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId s = b.unary(UnaryOp::Neg, b.extract(x, {i32(b, 0)}));
+          const ValueId sc = b.copy(s);
+          const ValueId dv = b.data(Type::vec(6), 0);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 2),
+              {b.constant_vec(std::vector<double>(6, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId v = mul(b, sc, b.gather_run(dv, at, 2));
+                ValueId p = c[0];
+                p = b.insert(p, {at}, b.extract(v, {i32(b, 0)}));
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, 1))},
+                             b.extract(v, {i32(b, 1)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        cdata);
+    // Mark the Neg op with kRequiresCompensatedAdjoint.
+    for (OpId oi : before.m.region(before.m.functions[before.fn].body).ops) {
+      const auto op = before.m.op(oi);
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Neg)
+        before.m.set_op_flags(
+            oi, (uint8_t)(op.flags | kRequiresCompensatedAdjoint));
+    }
+    const Prog pd = recorded(before);
+    expect_count("codex r5 #2 comp Copy default: loop kept",
+                 count(pd, OpKind::For), 1);
+    expect_count("codex r5 #2 comp Copy default: no OP_GATHER",
+                 count_kernel(pd, OP_GATHER, nullptr), 0);
+    check_finite_grad("codex r5 #2 comp Copy default", pd, {0.0}, 0.0, -1.0);
+    check_bits("codex r5 #2 comp Copy default", before, pd, {{0.0}, {1.25}});
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("codex r5 #2 comp Copy fast: loop eliminated",
+                 count(pf, OpKind::For), 0);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -7207,6 +8752,9 @@ int main() {
       {"loop_record_linear_range", test_loop_record_linear_range},
       {"loop_record_top_level", test_loop_record_top_level},
       {"loop_record_recurrence", test_loop_record_recurrence},
+      {"slice_hoist_and_gather_fusion", test_slice_hoist_and_gather_fusion},
+      {"codex_adversarial_and_edge_cases",
+       test_codex_adversarial_and_edge_cases},
       {"fuse_run_dots", test_fuse_run_dots},
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},

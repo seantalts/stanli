@@ -526,8 +526,18 @@ void slice_strided_bwd(KernelCtx& ctx) {
     ctx.in_adj[0].data[start + i * stride] += ctx.out_adj_vec.data[i];
 }
 
-// OP_GATHER: out[k] = in[idata[k]] (0-based indices).
+// OP_GATHER:
+//   variant 0/1: out[k] = in[idata[k]] (0-based indices).
+//   variant 2:   trip-structured scalar spread: idata = {flat_idx, T, L,
+//                flags}, out.len == T * L, 0 <= flat_idx < in[0].len, where
+//                flags bit 0 = grouped (loop-local Extract) and bit 1 =
+//                pairwise (add_sum per trip for OP_ADD/OP_SUB/OP_MUL kernels).
 void gather_fwd(KernelCtx& ctx) {
+  if (ctx.variant == 2) {
+    const double v = ctx.in[0].data[ctx.idata[0]];
+    std::fill_n(ctx.out.data, ctx.out.len, v);
+    return;
+  }
   for (int64_t k = 0; k < ctx.out.len; ++k)
     ctx.out.data[k] = ctx.in[0].data[ctx.idata[k]];
 }
@@ -539,6 +549,39 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   double* in_adj = ctx.in_adj[0].data;
   const double* out_adj = ctx.out_adj_vec.data;
   const int* idata = ctx.idata;
+  if (ctx.variant == 2) {
+    const int idx = idata[0];
+    const int64_t T = idata[1], L = idata[2];
+    const int flags = idata[3];
+    const bool grouped = (flags & 1) != 0;
+    const bool pairwise = (flags & 2) != 0;
+    double acc = in_adj[idx];
+    for (int64_t t = T - 1; t >= 0; --t) {
+      const double* row = out_adj + t * L;
+      if (grouped) {
+        // Loop-local Extract: each trip sums its L terms into the local
+        // Extract adjoint (starting from 0.0), using add_sum when pairwise is
+        // set (OP_ADD/OP_SUB/OP_MUL kernels) or sequential addition otherwise,
+        // then adds the trip sum into in_adj[idx] in descending trip order.
+        double trip = 0.0;
+        if (pairwise)
+          add_sum(trip, L, [row](int64_t j) { return row[j]; });
+        else
+          for (int64_t j = 0; j < L; ++j) trip += row[j];
+        acc += trip;
+      } else {
+        // Loop-invariant scalar: each trip adds directly into in_adj[idx] in
+        // descending trip order, using add_sum when pairwise is set or
+        // sequential addition otherwise.
+        if (pairwise)
+          add_sum(acc, L, [row](int64_t j) { return row[j]; });
+        else
+          for (int64_t j = 0; j < L; ++j) acc += row[j];
+      }
+    }
+    in_adj[idx] = acc;
+    return;
+  }
   const int64_t n = ctx.out.len;
   if (n > kPlainSumMax * ctx.in[0].len) {
     scatter_add(

@@ -263,24 +263,47 @@ struct LoopTableOptions {
   int64_t max_evals = int64_t{1} << 24;
 };
 
-// The recorder. The function runs once at compile time, from the top, with
-// constants, data and the trip indices of loops with known bounds known and
-// parameters unknown; known ops run in the interpreter. Each For with known
-// bounds is recorded: every op with an unknown operand is recorded, with its
-// known operands as values, in the order the loop runs it. The trips of the
-// loops at one nesting depth are blocks (deeper loops are unrolled into
-// them), and blocks that record the same ops on the same operand wiring
-// share a shape. The loop becomes one For over the blocks that record
-// something, in trip order, that selects each block's shape from a constant
-// table and reads the known operands that change between blocks from
-// constant tables. Index checks and other known ops go. The recorded ops
-// keep their order and operands, so the log density and its gradient keep
-// their bits. A loop whose recording throws, or meets a print, reject or
-// RNG call on a path that data decides, stays as it is; so does a loop over
-// LoopTableOptions' limits, one that the loop vectorizer takes, and one
-// whose recorded loop would still run more than half of the ops that the
-// original ran. lower_mir_model calls it; run_stanlir_passes does not.
-// Returns the number of loops replaced.
+// The recorder and follow-on table/slice rewrites. The function runs once at
+// compile time, from the top, with constants, data and the trip indices of
+// loops with known bounds known and parameters unknown; known ops run in the
+// interpreter. Each For with known bounds is recorded: every op with an
+// unknown operand is recorded, with its known operands as values, in the order
+// the loop runs it. The trips of the loops at one nesting depth are blocks
+// (deeper loops are unrolled into them), and blocks that record the same ops
+// on the same operand wiring share a shape. The loop becomes one For over the
+// blocks that record something, in trip order, that selects each block's shape
+// from a constant table and reads the known operands that change between
+// blocks from constant tables. Index checks and other known ops go. The
+// recorded ops keep their order and operands, so the log density and its
+// gradient keep their bits. A loop whose recording throws, or meets a print,
+// reject or RNG call on a path that data decides, stays as it is; so does a
+// loop over LoopTableOptions' limits, one that the loop vectorizer takes, and
+// one whose recorded loop would not save work (unless a single-shape vector
+// table enables follow-on slice hoisting or copy-loop collapse).
+//
+// After recording, the pass also hoists elementwise ops over contiguous trip
+// slices before their For loop, collapses pure copy loops into a single
+// Gather, and composes constant Gather chains. In Default mode, active scalar
+// broadcasts require a single non-conflicting use (across Copy/Insert alias
+// classes) in a top-level loop that does not fold the scalar's adjoint cell
+// with compensation (including through Copy/Insert aliases), and are spread
+// via OP_GATHER variant 2 (idata = {flat_idx, T, L, flags} with flags =
+// grouped | (pairwise << 1)) so reverse AD accumulates in descending trip
+// order, matching per-trip sum boundaries when Extract is loop-local and
+// add_sum pairwise reduction for OP_ADD/OP_SUB/OP_MUL kernels (OP_DIV with an
+// active scalar only hoists when the active scalar is operand 0 and operand 1
+// is inactive, using sequential accumulation); active external trip slices
+// require non-overlapping alias-class accesses across the loop body; active
+// scalar ops are not copied across trips; copy-loop collapse requires injective
+// active source alias-class cells; and active Gather fusion requires injective
+// indices in the same region with either sole-use intermediate alias classes
+// (placed at the inner Gather's position, with the identity shortcut only when
+// the source alias class has sole use) or a sole-use source alias class fanning
+// out to pairwise-disjoint same-region constant Gather/Extract consumers. Fast
+// mode permits adjoint regrouping. All helpers share LoopTableOptions'
+// max_evals (across speculative retries) and cap_bytes budgets. lower_mir_model
+// calls it; run_stanlir_passes does not. Returns the total number of rewrites
+// applied.
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);
