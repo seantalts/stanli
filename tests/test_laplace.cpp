@@ -4,6 +4,7 @@
 // models are in test_laplace_capi.cpp.
 #include "expect.hpp"
 
+#include <stanli/estimate.hpp>
 #include <stanli/laplace.hpp>
 #include <stanli/sparse_factor.hpp>
 
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -1042,6 +1044,167 @@ void test_iteration_limit_warnings() {
               mentions(hit_inner, "inner_iter") &&
                   mentions(hit_inner, "diag_e") &&
                   !mentions(hit_inner, "max_outer"));
+
+  // Regression: an earlier inner solve during the outer search hits inner_iter,
+  // while the final warm-started inner solve converges. The warning must still
+  // be emitted (and at most once).
+  VectorXd far_start = VectorXd::Zero(15);
+  for (int idx : iu) far_start[idx] = 25.0;
+  stanli::laplace::Options o_early;
+  o_early.max_outer = 20;
+  o_early.inner_iter = 2;
+  const auto early_hit = build(m, far_start, iu, o_early, nullptr);
+  int inner_warn_count = 0;
+  for (const auto& w : early_hit.warnings)
+    if (w.find("inner_iter") != std::string::npos) ++inner_warn_count;
+  expect_true(
+      "earlier inner-limit hit warns once even if final solve converges",
+      inner_warn_count == 1);
+  // Confirm the final warm-started point itself converges within inner_iter=2.
+  stanli::laplace::Options o_final_check;
+  o_final_check.max_outer = 0;
+  o_final_check.inner_iter = 2;
+  const auto final_check =
+      build(m, early_hit.q_hat, iu, o_final_check, nullptr);
+  expect_true("final warm-started inner solve converges without warning",
+              !mentions(final_check, "inner_iter"));
+
+  // Boundary convergence on the final allowed outer iteration:
+  // 1) Relative-objective convergence (hierarchical model converges via
+  //    TERM_RELF or TERM_ABSGRAD; test exact boundary k vs k - 1).
+  if (converged.outer_iterations >= 2) {
+    stanli::laplace::Options o_exact;
+    o_exact.max_outer = (int)converged.outer_iterations;
+    const auto exact = build(m, VectorXd::Zero(15), iu, o_exact, nullptr);
+    expect_true("exact-boundary outer convergence emits no max_outer warning",
+                !mentions(exact, "max_outer"));
+
+    stanli::laplace::Options o_short;
+    o_short.max_outer = (int)converged.outer_iterations - 1;
+    const auto one_short = build(m, VectorXd::Zero(15), iu, o_short, nullptr);
+    expect_true("one-short outer limit emits max_outer warning",
+                mentions(one_short, "max_outer"));
+  }
+
+  // 2) Explicit absolute-gradient convergence on the final allowed step:
+  //    quadratic in theta (index 0) and latent u (index 1) converges by
+  //    TERM_ABSGRAD. Test exact boundary k vs k - 1.
+  stanli::laplace::Gradient quad([](const VectorXd& q, VectorXd& g) -> double {
+    const double t = q[0], u = q[1];
+    g.resize(2);
+    g[0] = -(t - 2.0);
+    g[1] = -(u - 1.0);
+    return -0.5 * ((t - 2.0) * (t - 2.0) + (u - 1.0) * (u - 1.0));
+  });
+  const auto quad_h = [](const VectorXd&) {
+    return MatrixXd(-MatrixXd::Identity(2, 2));
+  };
+  stanli::laplace::Options o_abs_full;
+  const auto abs_full =
+      stanli::laplace::whiten(quad, quad_h, VectorXd::Zero(2), {1}, o_abs_full);
+  expect_true(
+      "quad converges by abs-grad",
+      abs_full.outer_iterations >= 1 &&
+          abs_full.outer_message.find("gradient norm") != std::string::npos);
+  stanli::laplace::Options o_abs_exact;
+  o_abs_exact.max_outer = (int)abs_full.outer_iterations;
+  const auto abs_exact = stanli::laplace::whiten(
+      quad, quad_h, VectorXd::Zero(2), {1}, o_abs_exact);
+  expect_true("final-step abs-grad convergence emits no max_outer warning",
+              abs_exact.outer_iterations == abs_full.outer_iterations &&
+                  !mentions(abs_exact, "max_outer"));
+  if (abs_full.outer_iterations >= 2) {
+    stanli::laplace::Options o_abs_short;
+    o_abs_short.max_outer = (int)abs_full.outer_iterations - 1;
+    const auto abs_short = stanli::laplace::whiten(
+        quad, quad_h, VectorXd::Zero(2), {1}, o_abs_short);
+    expect_true("one-short before abs-grad convergence warns",
+                mentions(abs_short, "max_outer"));
+  }
+
+  // 3) Explicit relative-objective convergence on the final allowed step:
+  //    a -1e6 offset makes rel_obj_decrease < 1e-10 while |grad| > 1e-5 so
+  //    L-BFGS stops via TERM_RELF. Test exact boundary k vs k - 1.
+  stanli::laplace::Gradient rel_model(
+      [](const VectorXd& q, VectorXd& g) -> double {
+        const double t = q[0], u = q[1];
+        const double d = t - 2.0;
+        g.resize(2);
+        g[0] = -d - 0.4 * d * d * d;
+        g[1] = -u;
+        return -1e6 - 0.5 * d * d - 0.1 * d * d * d * d - 0.5 * u * u;
+      });
+  const auto rel_h = [](const VectorXd& q) {
+    const double d = q[0] - 2.0;
+    MatrixXd hh = MatrixXd::Zero(2, 2);
+    hh(0, 0) = -1.0 - 1.2 * d * d;
+    hh(1, 1) = -1.0;
+    return hh;
+  };
+  stanli::laplace::Options o_rel_full;
+  const auto rel_full = stanli::laplace::whiten(
+      rel_model, rel_h, VectorXd::Zero(2), {1}, o_rel_full);
+  expect_true(
+      "rel_model converges by relative objective change",
+      rel_full.outer_iterations >= 1 &&
+          rel_full.outer_message.find("relative change") != std::string::npos);
+  stanli::laplace::Options o_rel_exact;
+  o_rel_exact.max_outer = (int)rel_full.outer_iterations;
+  const auto rel_exact = stanli::laplace::whiten(
+      rel_model, rel_h, VectorXd::Zero(2), {1}, o_rel_exact);
+  expect_true(
+      "final-step rel-obj convergence emits no max_outer warning",
+      rel_exact.outer_iterations == rel_full.outer_iterations &&
+          !mentions(rel_exact, "max_outer") &&
+          rel_exact.outer_message.find("relative change") != std::string::npos);
+  if (rel_full.outer_iterations >= 2) {
+    stanli::laplace::Options o_rel_short;
+    o_rel_short.max_outer = (int)rel_full.outer_iterations - 1;
+    const auto rel_short = stanli::laplace::whiten(
+        rel_model, rel_h, VectorXd::Zero(2), {1}, o_rel_short);
+    expect_true("one-short before rel-obj convergence warns",
+                mentions(rel_short, "max_outer"));
+  }
+}
+
+void test_finite_draw_mean() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  // Whole-row filtering: rows with NaN, +Inf, or -Inf in any column are
+  // excluded completely (including their finite coordinates).
+  const std::vector<std::vector<double>> draws = {
+      {1.0, 10.0}, {nan, 999.0}, {3.0, 20.0}, {500.0, inf}, {-inf, 0.0},
+  };
+  double mean[2] = {0.0, 0.0};
+  const int64_t n_finite = stanli::finite_draw_mean(draws, 2, mean);
+  expect_true("finite_draw_mean counts only fully finite rows", n_finite == 2);
+  expect_true("finite_draw_mean excludes partial non-finite rows",
+              mean[0] == 2.0 && mean[1] == 15.0);
+
+  // All non-finite rows -> returns 0 and leaves mean untouched.
+  const std::vector<std::vector<double>> bad_draws = {
+      {nan, 1.0}, {1.0, inf}, {-inf, nan}};
+  mean[0] = -42.0;
+  mean[1] = -42.0;
+  expect_true("finite_draw_mean returns 0 when no finite rows exist",
+              stanli::finite_draw_mean(bad_draws, 2, mean) == 0);
+  expect_true("finite_draw_mean leaves mean_out untouched on 0 finite rows",
+              mean[0] == -42.0 && mean[1] == -42.0);
+
+  // Zero-dimensional rows with null buffer.
+  const std::vector<std::vector<double>> zero_dim = {{}, {}};
+  expect_true("finite_draw_mean handles n=0 with null mean_out",
+              stanli::finite_draw_mean(zero_dim, 0, nullptr) == 2);
+
+  // Wrong row size throws.
+  bool threw = false;
+  try {
+    stanli::finite_draw_mean({{1.0}}, 2, mean);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  expect_true("finite_draw_mean throws on mismatched draw size", threw);
 }
 
 }  // namespace
@@ -1051,6 +1214,7 @@ int main() {
   test_lowrank_indefinite_small_pivot_stays_accurate();
   test_probe_pattern_catches_eval_error_and_qhat_reprobe();
   test_iteration_limit_warnings();
+  test_finite_draw_mean();
   test_sparse_hessian_matches_the_exact_one();
   test_probe_finds_the_exact_pattern();
   test_probe_gradients_do_not_grow_with_groups();

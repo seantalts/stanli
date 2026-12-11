@@ -158,9 +158,17 @@ lw_latent_index <- function(model, latent) {
   sort(unlist(lapply(k, function(i) seq.int(start[i], length.out = blocks$size[i]))))
 }
 
+lw_check_seed <- function(seed) {
+  if ((!is.numeric(seed) && !is.integer(seed)) || length(seed) != 1L ||
+      !is.finite(seed) || seed < 0 || seed > 4294967295 || floor(seed) != seed)
+    stop("seed must be a single finite integer in [0, 4294967295]",
+         call. = FALSE)
+  as.double(seed)
+}
+
 lw_pathfinder_mean <- function(model, seed, n) {
   num_draws <- max(1000L, min(20L * n, 20000L, 25000000L %/% n))
-  q_start <- .Call("stanli_r_pathfinder_mean", model$ptr, as.numeric(seed),
+  q_start <- .Call("stanli_r_pathfinder_mean", model$ptr, seed,
                    as.integer(num_draws), 1L)
   algorithm_interrupt(q_start, "Pathfinder")
   q_start
@@ -242,6 +250,7 @@ laplace_whiten <- function(model, latent = NULL, init = NULL, seed = 1,
            "'@latent vector[J] a;'", call. = FALSE)
   }
   t0 <- proc.time()[["elapsed"]]
+  seed <- lw_check_seed(seed)
   iu <- lw_latent_index(model, latent)
   model <- with_run_seed(model, seed)
   n <- model$n_unconstrained
@@ -255,7 +264,7 @@ laplace_whiten <- function(model, latent = NULL, init = NULL, seed = 1,
       stop("init must be a numeric vector of length ", n, call. = FALSE)
     q_start <- as.double(init)
   }
-  options <- list(as.numeric(seed), as.integer(max_outer),
+  options <- list(seed, as.integer(max_outer),
                   as.integer(inner_iter), as.double(pattern_tolerance),
                   as.double(threshold),
                   match(repair, c("abs", "abs_dense", "clip")) - 1L,

@@ -422,11 +422,20 @@ void test_pathfinder_mean() {
       ref[(size_t)j] += draws[(size_t)s * (size_t)n + (size_t)j];
     ++n_finite;
   }
-  double max_diff = 0.0;
-  for (int64_t j = 0; j < n; ++j)
-    max_diff = std::max(max_diff, std::fabs(mean[(size_t)j] -
-                                            ref[(size_t)j] / (double)n_finite));
-  expect_true("pathfinder_mean matches exact draw mean", max_diff == 0.0);
+  expect_true("pathfinder_mean has at least one finite draw", n_finite > 0);
+  if (n_finite > 0) {
+    bool all_finite_and_equal = true;
+    for (int64_t j = 0; j < n; ++j) {
+      const double expected = ref[(size_t)j] / (double)n_finite;
+      if (!std::isfinite(mean[(size_t)j]) || !std::isfinite(expected) ||
+          mean[(size_t)j] != expected) {
+        all_finite_and_equal = false;
+        break;
+      }
+    }
+    expect_true("pathfinder_mean matches exact draw mean (finite, exact)",
+                all_finite_and_equal);
+  }
 
   interrupted = 0;
   rc = stanli_pathfinder_mean_with_poll(
@@ -434,7 +443,68 @@ void test_pathfinder_mean() {
       &interrupted, err, sizeof err);
   expect_true("pathfinder_mean honours poll", rc == 0 && interrupted == 1);
 
+  // Null arguments and invalid counts/chain_id.
+  err[0] = '\0';
+  rc =
+      stanli_pathfinder_mean_with_poll(nullptr, 1u, 1, 10, mean.data(), nullptr,
+                                       nullptr, &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects null model",
+              rc != 0 && err[0] != '\0' && interrupted == 0);
+
+  err[0] = '\0';
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, 10, nullptr, nullptr, nullptr,
+                                        &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects null mean_out when n > 0",
+              rc != 0 && err[0] != '\0' && interrupted == 0);
+
+  err[0] = '\0';
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, 0, mean.data(), nullptr,
+                                        nullptr, &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects num_draws == 0",
+              rc != 0 && err[0] != '\0');
+
+  err[0] = '\0';
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, -5, mean.data(), nullptr,
+                                        nullptr, &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects negative num_draws",
+              rc != 0 && err[0] != '\0');
+
+  err[0] = '\0';
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, 0, 10, mean.data(), nullptr,
+                                        nullptr, &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects chain_id == 0",
+              rc != 0 && err[0] != '\0');
+
   stanli_model_free(m);
+
+  // Zero-parameter model (n == 0).
+  stanli_model* empty_m =
+      from_stan("parameters {} generated quantities { real z = 1.0; }", "{}");
+  if (empty_m) {
+    err[0] = '\0';
+    interrupted = 0;
+    rc = stanli_pathfinder_mean_with_poll(empty_m, 1u, 1, 10, nullptr, nullptr,
+                                          nullptr, &interrupted, err,
+                                          sizeof err);
+    expect_true("pathfinder_mean fails cleanly on zero-parameter model",
+                rc != 0 && err[0] != '\0' && interrupted == 0);
+    stanli_model_free(empty_m);
+  }
+
+  // Service failure (model always rejects).
+  stanli_model* fail_m = from_stan(
+      "parameters { real x; } model { reject(\"always fails\"); }", "{}");
+  if (fail_m) {
+    double out = 0.0;
+    err[0] = '\0';
+    interrupted = 0;
+    rc = stanli_pathfinder_mean_with_poll(fail_m, 1u, 1, 10, &out, nullptr,
+                                          nullptr, &interrupted, err,
+                                          sizeof err);
+    expect_true("pathfinder_mean surfaces service failure",
+                rc != 0 && err[0] != '\0' && interrupted == 0);
+    stanli_model_free(fail_m);
+  }
 }
 
 }  // namespace

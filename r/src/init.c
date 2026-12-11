@@ -33,6 +33,7 @@ extern SEXP stanli_r_laplace_whiten(SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_unconstrain_inits(SEXP, SEXP);
 extern SEXP stanli_r_pathfinder_inits(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_pathfinder_mean(SEXP, SEXP, SEXP, SEXP);
+extern SEXP stanli_r_pathfinder_mean_fallback(SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_check_sample_options(SEXP);
 extern SEXP stanli_r_sample(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_sampler_columns(void);
@@ -82,6 +83,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_r_unconstrain_inits", (DL_FUNC)&stanli_r_unconstrain_inits, 2},
     {"stanli_r_pathfinder_inits", (DL_FUNC)&stanli_r_pathfinder_inits, 5},
     {"stanli_r_pathfinder_mean", (DL_FUNC)&stanli_r_pathfinder_mean, 4},
+    {"stanli_r_pathfinder_mean_fallback",
+     (DL_FUNC)&stanli_r_pathfinder_mean_fallback, 4},
     {"stanli_r_check_sample_options", (DL_FUNC)&stanli_r_check_sample_options,
      1},
     {"stanli_r_sample", (DL_FUNC)&stanli_r_sample, 7},

@@ -251,9 +251,18 @@ Minimum lbfgs(F f, VectorXd x0, int max_iterations, size_t history,
   const bool started =
       max_iterations > 0 && opt.curr_g().cwiseAbs().maxCoeff() >= abs_grad;
   int code = stan::optimization::TERM_ABSGRAD;
-  if (started)
+  if (started) {
     while ((code = opt.step()) == stan::optimization::TERM_SUCCESS) {
     }
+    // Stan checks maxIts before rel_obj_decrease(), so a final step that
+    // satisfies the configured relative-objective tolerance still reports
+    // TERM_MAXIT. Recognize that convergence here.
+    if (code == stan::optimization::TERM_MAXIT &&
+        opt.rel_obj_decrease() <
+            opt._conv_opts.tolRelF * std::numeric_limits<double>::epsilon()) {
+      code = stan::optimization::TERM_RELF;
+    }
+  }
   out.x = opt.curr_x();
   out.value = opt.curr_f();
   out.ok = true;
@@ -312,15 +321,14 @@ MarginalMode marginal_mode(Gradient& grad, const VectorXd& q_start,
   VectorXd u_cache = restrict_to(q_start, iu);
   MarginalMode out;
 
-  const auto inner = [&](const VectorXd& theta, double& lp,
-                         bool* hit_max_iter = nullptr) {
+  const auto inner = [&](const VectorXd& theta, double& lp) {
     VectorXd q = VectorXd::Zero(n);
     for (size_t k = 0; k < it.size(); ++k) q[it[k]] = theta[(Eigen::Index)k];
     const Minimum r = lbfgs(InnerObjective{&grad, q, &iu}, u_cache,
                             o.inner_iter, 20, 1e-8, 1e-14);
     for (size_t k = 0; k < iu.size(); ++k) q[iu[k]] = r.x[(Eigen::Index)k];
     lp = r.ok ? -r.value : -std::numeric_limits<double>::infinity();
-    if (hit_max_iter != nullptr) *hit_max_iter = r.hit_max_iter;
+    out.inner_hit_max_iter = out.inner_hit_max_iter || r.hit_max_iter;
     return q;
   };
   const auto neg_marginal = [&](const VectorXd& theta,
@@ -379,7 +387,7 @@ MarginalMode marginal_mode(Gradient& grad, const VectorXd& q_start,
     out.outer_hit_max_iter = r.hit_max_iter;
   }
   double lp;
-  out.q = inner(out.theta, lp, &out.inner_hit_max_iter);
+  out.q = inner(out.theta, lp);
   return out;
 }
 
@@ -543,9 +551,10 @@ std::string outer_limit_warning(int max_outer) {
   char text[512];
   std::snprintf(
       text, sizeof text,
-      "laplace_whiten: the search for the marginal mode stopped at max_outer = "
-      "%d iterations without converging; raise max_outer or sample the "
-      "whitened model with metric=\"diag_e\" and metric adaptation enabled",
+      "laplace_whiten: the search for the marginal mode stopped at its "
+      "iteration limit (max_outer = %d); the mode may not be converged. Raise "
+      "max_outer or sample the whitened model with metric=\"diag_e\" and "
+      "metric adaptation enabled",
       max_outer);
   return text;
 }
@@ -554,10 +563,10 @@ std::string inner_limit_warning(int inner_iter) {
   char text[512];
   std::snprintf(
       text, sizeof text,
-      "laplace_whiten: the inner mode search over the latent parameters "
-      "stopped at inner_iter = %d iterations without converging; raise "
-      "inner_iter or sample the whitened model with metric=\"diag_e\" and "
-      "metric adaptation enabled",
+      "laplace_whiten: an inner mode search over the latent parameters stopped "
+      "at its iteration limit (inner_iter = %d); the mode may not be "
+      "converged. Raise inner_iter or sample the whitened model with "
+      "metric=\"diag_e\" and metric adaptation enabled",
       inner_iter);
   return text;
 }

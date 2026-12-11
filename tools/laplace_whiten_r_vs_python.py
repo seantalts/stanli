@@ -36,6 +36,7 @@ Needs numpy, scipy, Rscript with the Matrix package and stanli installed
 Exits 0 with a message when Rscript or the R package is unavailable.
 """
 import argparse
+import json
 import pathlib
 import shutil
 import subprocess
@@ -61,6 +62,28 @@ model {
 }
 """
 
+CENTRED = """
+data {
+  int<lower=1> J;
+  int<lower=1> N;
+  array[N] int<lower=1, upper=J> g;
+  vector[N] y;
+}
+parameters {
+  real mu;
+  real<lower=0> sigma_a;
+  @latent vector[J] a;
+  real<lower=0> sigma_y;
+}
+model {
+  sigma_a ~ normal(0, 1);
+  sigma_y ~ normal(0, 1);
+  mu ~ normal(0, 5);
+  a ~ normal(mu, sigma_a);
+  y ~ normal(a[g], sigma_y);
+}
+"""
+
 R_SCRIPT = r"""
 args <- commandArgs(TRUE)
 suppressMessages({library(stanli); library(Matrix)})
@@ -68,20 +91,44 @@ code <- paste(readLines(args[1], warn = FALSE), collapse = "\n")
 data <- if (args[2] == "-") NULL else args[2]
 latent <- strsplit(args[3], ",")[[1]]
 out <- args[4]
-m <- stanli_model(code = code, data = data)
-init <- numeric(m$n_unconstrained)
 repair <- args[5]
+seed <- as.numeric(args[6])
+use_init <- args[7]
+m <- stanli_model(code = code, data = data)
+init <- if (use_init == "zero") numeric(m$n_unconstrained) else NULL
+warns <- character(0)
 res <- withCallingHandlers(
-  laplace_whiten(m, latent = latent, init = init, seed = 1, repair = repair),
-  warning = function(w) invokeRestart("muffleWarning"))
+  laplace_whiten(m, latent = latent, init = init, seed = seed, repair = repair),
+  warning = function(w) {
+    warns <<- c(warns, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  })
 r <- res$report
 L <- methods::as(r$L, "TsparseMatrix")
-w <- function(x, name) write(format(as.numeric(x), digits = 17), file.path(out, name), ncolumns = 1)
-w(r$q_hat, "q_hat"); w(r$theta_hat, "theta_hat"); w(r$perm - 1, "perm")
+w <- function(x, name) {
+  vals <- if (length(x)) sprintf("%.17g", as.numeric(x)) else character(0)
+  writeLines(vals, file.path(out, name))
+}
+w(r$q_hat, "q_hat")
+w(r$theta_hat, "theta_hat")
+w(r$theta_start, "theta_start")
+w(r$perm - 1, "perm")
 w(cbind(L@i, L@j, L@x), "L")
 w(c(r$n_clipped, r$rank, r$nnz_L, r$gradients$pattern_hessian,
     r$gradients$marginal_mode, r$gradients$final_hessian), "counts")
+writeLines(warns, file.path(out, "warnings"))
 """
+
+
+def centred_data(tmp):
+    rng = np.random.default_rng(5)
+    J, N = 12, 120
+    g = np.concatenate([np.arange(1, J + 1), rng.integers(1, J + 1, size=N - J)])
+    a = 1.3 + 0.4 * rng.normal(size=J)
+    y = a[g - 1] + 0.7 * rng.normal(size=N)
+    path = pathlib.Path(tmp) / "centred.json"
+    path.write_text(json.dumps({"J": J, "N": N, "g": g.tolist(), "y": y.tolist()}))
+    return path
 
 
 def models(pdb, tmp):
@@ -98,26 +145,30 @@ def models(pdb, tmp):
     return out
 
 
-def run_python(code, data, latent, repair):
+def run_python(code, data, latent, repair, seed=1, use_init="zero"):
     import stanli
     m = stanli.Model(stan_code=code, data=data)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        _, r = stanli.laplace_whiten(m, latent=latent,
-                                     init=np.zeros(m.n_unconstrained),
-                                     seed=1, repair=repair)
+    init = np.zeros(m.n_unconstrained) if use_init == "zero" else None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _, r = stanli.laplace_whiten(m, latent=latent, init=init, seed=seed,
+                                     repair=repair)
+    warns = [str(w.message) for w in caught
+             if "Laplace whitening is experimental" not in str(w.message)]
     L = r.L.toarray()
-    return dict(q_hat=r.q_hat, theta_hat=r.theta_hat, perm=np.asarray(r.perm),
+    return dict(q_hat=r.q_hat, theta_hat=r.theta_hat,
+                theta_start=r.theta_start, perm=np.asarray(r.perm),
                 L=L, n_clipped=r.n_clipped, rank=r.rank, nnz_L=r.nnz_L,
-                grads=r.gradients)
+                grads=r.gradients, warnings=warns)
 
 
-def run_r(rscript, script, code_path, data, latent, repair, work):
-    out = pathlib.Path(work) / "r_out"
+def run_r(rscript, script, code_path, data, latent, repair, work, seed=1,
+          use_init="zero"):
+    out = pathlib.Path(work) / f"r_out_{seed}_{use_init}"
     out.mkdir(exist_ok=True)
     cmd = [rscript, str(script), str(code_path),
            "-" if data is None else str(data), ",".join(latent), str(out),
-           repair]
+           repair, str(seed), use_init]
     done = subprocess.run(cmd, capture_output=True, text=True)
     if done.returncode:
         raise RuntimeError("R failed:\n" + done.stderr[-2000:])
@@ -130,18 +181,22 @@ def run_r(rscript, script, code_path, data, latent, repair, work):
     L = np.zeros((n, n))
     L[triplets[:, 0].astype(int), triplets[:, 1].astype(int)] = triplets[:, 2]
     counts = read("counts").astype(int)
+    w_text = (out / "warnings").read_text()
+    warns = [line for line in w_text.splitlines() if line]
     return dict(q_hat=read("q_hat"), theta_hat=read("theta_hat"),
+                theta_start=read("theta_start"),
                 perm=read("perm").astype(int), L=L, n_clipped=counts[0],
                 rank=counts[1], nnz_L=counts[2],
                 grads=dict(pattern_hessian=counts[3], marginal_mode=counts[4],
-                           final_hessian=counts[5]))
+                           final_hessian=counts[5]),
+                warnings=warns)
 
 
 def rel(a, b):
     return float(np.max(np.abs(a - b) / (1 + np.abs(b)))) if len(a) else 0.0
 
 
-def compare(name, p, r):
+def compare(name, p, r, exact=False):
     rows = []
     rows.append(("q_hat", rel(r["q_hat"], p["q_hat"]), TOL_MODE["q_hat"]))
     rows.append(("theta_hat", rel(r["theta_hat"], p["theta_hat"]),
@@ -149,14 +204,26 @@ def compare(name, p, r):
     scale = float(np.max(np.abs(p["L"])))
     rows.append(("L", float(np.max(np.abs(r["L"] - p["L"]))) / scale,
                  TOL_MODE["L"]))
-    bad = [f"{k} {v:.2e} > {t:.0e}" for k, v, t in rows if not v <= t]
-    for key in ("perm",):
-        if not np.array_equal(r[key], p[key]):
-            bad.append(f"{key} differs")
+    bad = []
+    if exact:
+        for key in ("theta_start", "theta_hat", "q_hat", "perm", "L"):
+            if not np.array_equal(r[key], p[key]):
+                diff = float(np.max(np.abs(r[key] - p[key]))) if len(r[key]) else 0.0
+                bad.append(f"{key} not bit-exact (max diff {diff:.2e})")
+        if r["warnings"] != p["warnings"]:
+            bad.append(f"warnings R {r['warnings']!r} Python {p['warnings']!r}")
+        for k in ("pattern_hessian", "marginal_mode", "final_hessian"):
+            if r["grads"][k] != p["grads"][k]:
+                bad.append(f"grads[{k}] R {r['grads'][k]} Python {p['grads'][k]}")
+    else:
+        bad = [f"{k} {v:.2e} > {t:.0e}" for k, v, t in rows if not v <= t]
+        for key in ("perm",):
+            if not np.array_equal(r[key], p[key]):
+                bad.append(f"{key} differs")
     for key in ("nnz_L", "n_clipped", "rank"):
         if r[key] != p[key]:
             bad.append(f"{key} R {r[key]} Python {p[key]}")
-    print(f"{name:14s} " + "  ".join(f"{k} {v:.1e}" for k, v, _ in rows)
+    print(f"{name:24s} " + "  ".join(f"{k} {v:.1e}" for k, v, _ in rows)
           + f"  nnz_L {p['nnz_L']}  n_clipped {p['n_clipped']}"
           + f"  rank {p['rank']}"
           + f"  grads R {sum(r['grads'].values())} py "
@@ -169,6 +236,8 @@ def main():
     ap.add_argument("--posteriordb", type=pathlib.Path,
                     default=REPO / "deps" / "posteriordb" / "posterior_database")
     ap.add_argument("--rscript", default=shutil.which("Rscript"))
+    ap.add_argument("--no-init-only", action="store_true",
+                    help="Run only the no-init Pathfinder parity checks")
     a = ap.parse_args()
     if not a.rscript:
         print("Rscript not found; skipping")
@@ -184,17 +253,35 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         script = pathlib.Path(tmp) / "run.R"
         script.write_text(R_SCRIPT)
-        for name, code, data, latent, repair in models(a.posteriordb, tmp):
-            code_path = pathlib.Path(tmp) / f"{name}.stan"
-            code_path.write_text(code)
-            p = run_python(code, data, latent, repair)
+
+        # Bit-exact Pathfinder no-init parity, including a uint32 seed > INT_MAX.
+        c_code_path = pathlib.Path(tmp) / "centred.stan"
+        c_code_path.write_text(CENTRED)
+        c_data = centred_data(tmp)
+        for seed in (3, 3000000000):
+            tag = f"centred_pf_{seed}"
+            p = run_python(CENTRED, str(c_data), ["a"], "abs", seed=seed,
+                           use_init="none")
             try:
-                r = run_r(a.rscript, script, code_path, data, latent, repair,
-                          tmp)
+                r = run_r(a.rscript, script, c_code_path, c_data, ["a"], "abs",
+                          tmp, seed=seed, use_init="none")
             except RuntimeError as e:
-                failures.append(f"{name}: {e}")
+                failures.append(f"{tag}: {e}")
                 continue
-            failures += [f"{name}: {m}" for m in compare(name, p, r)]
+            failures += [f"{tag}: {m}" for m in compare(tag, p, r, exact=True)]
+
+        if not a.no_init_only:
+            for name, code, data, latent, repair in models(a.posteriordb, tmp):
+                code_path = pathlib.Path(tmp) / f"{name}.stan"
+                code_path.write_text(code)
+                p = run_python(code, data, latent, repair)
+                try:
+                    r = run_r(a.rscript, script, code_path, data, latent,
+                              repair, tmp)
+                except RuntimeError as e:
+                    failures.append(f"{name}: {e}")
+                    continue
+                failures += [f"{name}: {m}" for m in compare(name, p, r)]
     for f in failures:
         print("FAIL", f)
     return 1 if failures else 0

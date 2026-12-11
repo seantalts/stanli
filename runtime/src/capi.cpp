@@ -1903,31 +1903,13 @@ int stanli_pathfinder_mean_with_poll(stanli_model* m, uint32_t seed,
       return r.return_code;
     }
 
-    std::vector<double> sum((size_t)n, 0.0);
-    int64_t n_finite = 0;
-    for (const auto& draw : r.draws) {
-      if ((int64_t)draw.size() != n)
-        throw std::runtime_error(
-            "pathfinder returned a draw of the wrong size");
-      bool finite = true;
-      for (int64_t j = 0; j < n; ++j) {
-        if (!std::isfinite(draw[(size_t)j])) {
-          finite = false;
-          break;
-        }
-      }
-      if (!finite) continue;
-      for (int64_t j = 0; j < n; ++j) sum[(size_t)j] += draw[(size_t)j];
-      ++n_finite;
-    }
+    const int64_t n_finite = stanli::finite_draw_mean(r.draws, n, mean_out);
     if (n_finite == 0) {
       put_err(err, err_len,
               "Pathfinder returned no finite draws; pass init to choose the "
               "starting point");
       return 1;
     }
-    for (int64_t j = 0; j < n; ++j)
-      mean_out[j] = sum[(size_t)j] / (double)n_finite;
     return 0;
   } catch (const std::exception& e) {
     put_err(err, err_len, e.what());
