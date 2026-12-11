@@ -8740,8 +8740,15 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
       pass_dce_and_cleanup(m, fn);
       stage("licm_post_stdlib_hoist");
     }
+    if (pass_partition_data_select_loops(m, fn, opt) > 0) {
+      stage("partition_data_select_loops");
+      pass_cse(m, fn, opt);
+      pass_dce_and_cleanup(m, fn);
+      stage("cse_post_partition");
+    }
     if (pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops) > 0) {
       stage("fold_loop_target_terms_post_stdlib");
+      pass_dce_and_cleanup(m, fn);
     }
   }
   pass_precompute_lpmf_norms(m, fn, opt.fp_mode);

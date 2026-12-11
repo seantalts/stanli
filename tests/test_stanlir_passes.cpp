@@ -6834,16 +6834,32 @@ void test_inline_stdlib_scalar_and_vector() {
         check_parity(tag + " interp==jit", after, after, f.pts, 0.0, true);
       }
     }
-    // Vector (N > 1) calls must STAY on CallKernel (keep SIMD kernels).
+    // Vector (N > 1, direct TargetAdd): graduated families inline to kForBlock
+    // loops; non-graduated families stay on their C++ kernel unless
+    // inline_all_vec_stdlib is enabled.
     {
+      const bool graduated = f.op == OP_INV_GAMMA_LPDF ||
+                             f.op == OP_STD_NORMAL_LPDF ||
+                             f.op == OP_GAMMA_LPDF || f.op == OP_BETA_LPDF ||
+                             f.op == OP_LOGNORMAL_LPDF;
       const Prog vec_before =
           stdlib_density_prog(f.op, f.arity, 8, DensityMode{all, false, false});
       Prog vec_after = vec_before;
       const int n = pass_inline_stdlib_densities(vec_after.m, vec_after.fn,
                                                  PassOptions{});
-      expect_count(std::string(f.name) + " vector stays on kernel", n, 0);
-      expect_count(std::string(f.name) + " vector CallKernel kept",
-                   count(vec_after, OpKind::CallKernel), 1);
+      expect_count(std::string(f.name) + " vector default dispatch", n,
+                   graduated ? 1 : 0);
+      expect_count(std::string(f.name) + " vector CallKernel count",
+                   count(vec_after, OpKind::CallKernel), graduated ? 0 : 1);
+      // With inline_all_vec_stdlib=true, every family inlines cleanly.
+      Prog vec_all = vec_before;
+      PassOptions all_opt;
+      all_opt.inline_all_vec_stdlib = true;
+      const int n_all =
+          pass_inline_stdlib_densities(vec_all.m, vec_all.fn, all_opt);
+      expect_count(std::string(f.name) + " vector inline_all", n_all, 1);
+      expect_count(std::string(f.name) + " vector inline_all CallKernel",
+                   count(vec_all, OpKind::CallKernel), 0);
     }
     // Elementwise calls must STAY on CallKernel.
     {
@@ -6939,17 +6955,24 @@ void test_inline_stdlib_lpmf_dispatch() {
       check_parity(tag, before, after, c.pts, 1e-12, false);
       check_parity(tag + " jit", before, after, c.pts, 1e-12, true);
     }
-    // Vector (N = 8, summed) must stay on native CallKernel.
+    // Vector (N = 8, summed): graduated LPMFs (bernoulli, binomial,
+    // binomial_logit) inline to StanLIR loops; bernoulli_logit stays on its
+    // native C++ kernel by default.
     {
+      const bool graduated = c.op != OP_BERNOULLI_LOGIT_LPMF;
       const Prog vec_before =
           build_lpmf(c.op, c.vec_idata, 8, DensityMode{1, false, false});
       Prog vec_after = vec_before;
       const int n = pass_inline_stdlib_densities(vec_after.m, vec_after.fn,
                                                  PassOptions{});
-      expect_count(std::string(c.name) + " vector stays on native kernel", n,
-                   0);
-      expect_count(std::string(c.name) + " vector CallKernel kept",
-                   count(vec_after, OpKind::CallKernel), 1);
+      expect_count(std::string(c.name) + " vector default dispatch", n,
+                   graduated ? 1 : 0);
+      if (c.op == OP_BERNOULLI_LOGIT_LPMF)
+        expect_count(std::string(c.name) + " vector CallKernel kept",
+                     count(vec_after, OpKind::CallKernel), 1);
+      else if (c.op == OP_BERNOULLI_LPMF)
+        expect_count(std::string(c.name) + " vector CallKernel removed",
+                     count(vec_after, OpKind::CallKernel), 0);
     }
     // Elementwise (N = 8) must stay on native CallKernel.
     {
@@ -11943,6 +11966,261 @@ void test_prove_no_throw_log1p_log1m() {
   }
 }
 
+void test_m4_vec_stdlib_semantics() {
+  std::function<void(const Module&, RegionId,
+                     const std::function<void(const ir::Op&)>&)>
+      walk_ops = [&](const Module& m, RegionId r,
+                     const std::function<void(const ir::Op&)>& fn) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          fn(op);
+          for (int k = 0; k < op.n_regions; ++k)
+            walk_ops(m, op.region_id(k), fn);
+        }
+      };
+
+  // 1. Vectorized normal_lpdf(y_vec | mu_vec, sigma_scalar):
+  //    - kForBlock set on body loop
+  //    - exact Stan arg-order 1-based error index (idx1 for vector, 0 for
+  //    scalar)
+  //    - frame.lp untouched on reject
+  //    - bitwise Interp == JIT parity
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(8), true, true);
+      const ValueId mu = b.param(Type::vec(8), true, true);
+      const ValueId sigma = b.param(Type::scalar(), true, true);
+      // Prior contribution before density to verify frame.lp stays untouched on
+      // reject.
+      b.target_add(b.constant(42.0));
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{7, false, false}.byte(),
+                            {8, 8, 1}, 1, {}, nullptr, &site))
+        throw std::logic_error("missing normal_lpdf");
+      site.adjoint_mask = 7u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId lp =
+          b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+    Prog after = before;
+    PassOptions opt;
+    opt.inline_all_vec_stdlib = true;
+    const int n = pass_inline_stdlib_densities(after.m, after.fn, opt);
+    expect_count("m4 normal vec inlined", n, 1);
+    expect_count("m4 normal vec CallKernel", count(after, OpKind::CallKernel),
+                 0);
+
+    // Check at least one kForBlock For loop was emitted.
+    int n_block_loops = 0;
+    walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
+      if (op.kind == OpKind::For && (op.law & kForBlock)) ++n_block_loops;
+    });
+    expect_true("m4 normal vec has kForBlock", n_block_loops >= 1);
+
+    // Valid point: parity against reference + bitwise Interp == JIT.
+    const std::vector<double> valid_pt = {
+        0.1, -0.5, 1.2, 0.3,  -1.1, 0.7, 0.0,  2.1,  // y[8]
+        0.0, 0.2,  0.5, -0.3, 0.1,  0.4, -0.2, 1.0,  // mu[8]
+        1.5                                          // sigma
+    };
+    check_parity("m4 normal vec", before, after, {valid_pt}, 1e-12, false);
+    check_parity("m4 normal vec jit", before, after, {valid_pt}, 1e-12, true);
+    check_parity("m4 normal vec interp==jit", after, after, {valid_pt}, 0.0,
+                 true);
+
+    // Competing multi-arg reject: y[2]=NaN (vector, 1-based idx=3) AND
+    // sigma=-1.0 (scalar, idx=0). Stan order MUST report Random variable[3]!
+    auto compiled = compile(after);
+    std::vector<double> bad_both = valid_pt;
+    bad_both[2] = std::numeric_limits<double>::quiet_NaN();
+    bad_both[16] = -1.0;
+    const Outcome ob = evaluate(*compiled, bad_both);
+    expect_true("m4 normal competing reject throws", ob.threw);
+    expect_true("m4 normal competing reject names Random variable[3]",
+                ob.error.find("Random variable[3]") != std::string::npos);
+
+    // Scalar arg reject: sigma=-1.0 only -> MUST NOT have "[1]"!
+    std::vector<double> bad_sigma = valid_pt;
+    bad_sigma[16] = -1.0;
+    const Outcome os = evaluate(*compiled, bad_sigma);
+    expect_true("m4 normal scalar reject throws", os.threw);
+    expect_true("m4 normal scalar reject names Scale parameter without index",
+                os.error.find("Scale parameter is ") != std::string::npos &&
+                    os.error.find("Scale parameter[") == std::string::npos);
+  }
+
+  // 2. any_oos zero-adjoint + preserved prior gradient on lognormal_lpdf:
+  //    y = [1.0, 0.0, 2.0, 1.5], mu = 2.0, sigma = 1.5, plus prior -0.5*mu^2.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(4), true, true);
+      const ValueId mu = b.param(Type::scalar(), true, true);
+      const ValueId sigma = b.param(Type::scalar(), true, true);
+      // Prior on mu: -0.5 * mu * mu -> d/dmu = -mu = -2.0.
+      b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                            b.unary(UnaryOp::Square, mu)));
+      KernelSite site;
+      if (!bind_kernel_site(OP_LOGNORMAL_LPDF,
+                            DensityMode{7, false, false}.byte(), {4, 1, 1}, 1,
+                            {}, nullptr, &site))
+        throw std::logic_error("missing lognormal_lpdf");
+      site.adjoint_mask = 7u;
+      const uint32_t sid = b.add_site(site);
+      b.target_add(b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0]);
+    });
+    Prog after = before;
+    const int n =
+        pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+    expect_count("m4 lognormal vec inlined", n, 1);
+
+    const std::vector<double> oos_pt = {1.0, 0.0, 2.0, 1.5, 2.0, 1.5};
+    auto compiled = compile(after);
+    const Outcome oo = evaluate(*compiled, oos_pt);
+    expect_true("m4 lognormal oos does not throw", !oo.threw);
+    expect_true("m4 lognormal oos returns -inf",
+                std::isinf(oo.lp) && oo.lp < 0.0);
+    if (oo.grad.size() == oos_pt.size()) {
+      for (int i = 0; i < 4; ++i)
+        expect_true("m4 lognormal oos y grad is 0", oo.grad[(size_t)i] == 0.0);
+      expect_true("m4 lognormal oos prior mu grad preserved (-2.0)",
+                  std::abs(oo.grad[4] - (-2.0)) < 1e-12);
+      expect_true("m4 lognormal oos sigma grad is 0", oo.grad[5] == 0.0);
+    }
+  }
+}
+
+void test_m4_partition_data_select_loops() {
+  std::function<void(const Module&, RegionId,
+                     const std::function<void(const ir::Op&)>&)>
+      walk_ops = [&](const Module& m, RegionId r,
+                     const std::function<void(const ir::Op&)>& fn) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          fn(op);
+          for (int k = 0; k < op.n_regions; ++k)
+            walk_ops(m, op.region_id(k), fn);
+        }
+      };
+  auto count_unary = [&](const Prog& p, UnaryOp u) {
+    int c = 0;
+    walk_ops(p.m, p.m.functions[p.fn].body, [&](const ir::Op& op) {
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == u) ++c;
+    });
+    return c;
+  };
+  auto count_for = [&](const Prog& p) {
+    int c = 0;
+    walk_ops(p.m, p.m.functions[p.fn].body, [&](const ir::Op& op) {
+      if (op.kind == OpKind::For) ++c;
+    });
+    return c;
+  };
+  auto build_bern = [](const std::vector<int32_t>& y, bool scalar_theta) {
+    return build([&](Builder& b) {
+      const int64_t tlen = scalar_theta ? 1 : (int64_t)y.size();
+      const Type t = scalar_theta ? Type::scalar() : Type::vec((int32_t)tlen);
+      const ValueId theta = b.param(t, true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_BERNOULLI_LPMF,
+                            DensityMode{1, false, false}.byte(), {tlen}, 1, y,
+                            nullptr, &site))
+        throw std::logic_error("missing bernoulli_lpmf");
+      site.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(site);
+      b.target_add(b.call_kernel(sid, {theta}, {Type::scalar()})[0]);
+    });
+  };
+
+  // Case 1: Mixed y (N=32) + vector theta -> splits into 2 loops, each with
+  // only ONE transcendental (Loop T: Log only; Loop F: Log1m only).
+  {
+    std::vector<int32_t> y(32);
+    std::vector<double> pt(32);
+    for (int i = 0; i < 32; ++i) {
+      y[(size_t)i] = i % 2;
+      pt[(size_t)i] = 0.2 + 0.02 * i;
+    }
+    const Prog before = build_bern(y, /*scalar_theta=*/false);
+    Prog after = before;
+    PassOptions opt;
+    expect_count("m4 part mixed inlined",
+                 pass_inline_stdlib_densities(after.m, after.fn, opt), 1);
+    pass_loop_data_hoist_and_spec(after.m, after.fn, opt);
+    pass_const_fold_and_licm(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+    const int n_part = pass_partition_data_select_loops(after.m, after.fn, opt);
+    expect_true("m4 part mixed split", n_part >= 1);
+    // Verify each hot loop has at most 1 transcendental (Log xor Log1m).
+    int log_only_loops = 0, log1m_only_loops = 0;
+    walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
+      if (op.kind != OpKind::For || !(op.law & kForBlock)) return;
+      int n_log = 0, n_log1m = 0;
+      walk_ops(after.m, op.region_id(0), [&](const ir::Op& bop) {
+        if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::Log)
+          ++n_log;
+        if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::Log1m)
+          ++n_log1m;
+      });
+      if (n_log == 1 && n_log1m == 0) ++log_only_loops;
+      if (n_log == 0 && n_log1m == 1) ++log1m_only_loops;
+    });
+    expect_count("m4 part mixed log-only loop", log_only_loops, 1);
+    expect_count("m4 part mixed log1m-only loop", log1m_only_loops, 1);
+    check_parity("m4 part mixed parity", before, after, {pt}, 1e-12, false);
+    check_parity("m4 part mixed parity jit", before, after, {pt}, 1e-12, true);
+  }
+
+  // Case 2: All-true y (N=32) + vector theta -> folds in-place (0 Log1m, 1 hot
+  // loop). Run pass_partition_data_select_loops directly before
+  // LoopDataHoistAndSpec so we specifically exercise the empty-partition
+  // in-place fold path.
+  {
+    std::vector<int32_t> y(32, 1);
+    std::vector<double> pt(32);
+    for (int i = 0; i < 32; ++i) pt[(size_t)i] = 0.2 + 0.02 * i;
+    const Prog before = build_bern(y, /*scalar_theta=*/false);
+    Prog after = before;
+    PassOptions opt;
+    pass_inline_stdlib_densities(after.m, after.fn, opt);
+    const int n_part = pass_partition_data_select_loops(after.m, after.fn, opt);
+    expect_true("m4 part all-true folded", n_part >= 1);
+    expect_count("m4 part all-true log1m eliminated",
+                 count_unary(after, UnaryOp::Log1m), 0);
+    expect_count("m4 part all-true log kept", count_unary(after, UnaryOp::Log),
+                 1);
+    check_parity("m4 part all-true parity", before, after, {pt}, 1e-12, false);
+  }
+
+  // Case 3: Mixed y (N=32) + SCALAR theta -> partition + M3
+  // fold_loop_target_terms collapses BOTH loops to O(1) (0 For loops in hot
+  // path)!
+  {
+    std::vector<int32_t> y(32);
+    for (int i = 0; i < 32; ++i) y[(size_t)i] = (i % 3 == 0) ? 1 : 0;
+    const Prog before = build_bern(y, /*scalar_theta=*/true);
+    Prog after = before;
+    PassOptions opt;
+    pass_inline_stdlib_densities(after.m, after.fn, opt);
+    pass_loop_data_hoist_and_spec(after.m, after.fn, opt);
+    pass_const_fold_and_licm(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+    pass_partition_data_select_loops(after.m, after.fn, opt);
+    pass_cse(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+    pass_fold_loop_target_terms(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+    // Cold reject path has 0 loops (theta is scalar, y is Data!), and both
+    // hot loops collapsed to O(1) -> 0 For loops total in the entire function!
+    expect_count("m4 part scalar theta O(1) zero For loops", count_for(after),
+                 0);
+    check_parity("m4 part scalar theta parity", before, after,
+                 {{0.25}, {0.75}, {0.01}, {0.99}}, 1e-12, false);
+    check_parity("m4 part scalar theta parity jit", before, after,
+                 {{0.25}, {0.75}, {0.01}, {0.99}}, 1e-12, true);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -12039,6 +12317,8 @@ int main() {
       {"lower_pow_int", test_lower_pow_int},
       {"vectorize_strip_mine", test_vectorize_strip_mine},
       {"prove_no_throw_log1p_log1m", test_prove_no_throw_log1p_log1m},
+      {"m4_vec_stdlib_semantics", test_m4_vec_stdlib_semantics},
+      {"m4_partition_data_select_loops", test_m4_partition_data_select_loops},
   };
   for (const auto& c : cases) {
     const int before = failures;

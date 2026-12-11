@@ -47,8 +47,7 @@ struct yule_simon_lpmf_family {
   // Whether yule_simon_check2 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool yule_simon_check2_fails(const double* x) {
     const double v5 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v19 = v15;
@@ -62,8 +61,7 @@ struct yule_simon_lpmf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v5 = (xb[1][i] > 0x0.0p+0) ? 1.0 : 0.0;
-      const double v6 = v5;
-      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
       const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[1][i]);
       const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v19 = v15;
@@ -76,8 +74,7 @@ struct yule_simon_lpmf_family {
   // yule_simon_check2(alpha, idx)
   [[gnu::always_inline]] static void yule_simon_check2(const double* x, double idx) {
     const double v5 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v19 = v15;

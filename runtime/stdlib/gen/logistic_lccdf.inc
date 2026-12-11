@@ -90,8 +90,7 @@ struct logistic_lccdf_family {
   // Whether logistic_lccdf_check3 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool logistic_lccdf_check3_fails(const double* x) {
     const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v19 = v15;
@@ -105,8 +104,7 @@ struct logistic_lccdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v5 = (xb[2][i] > 0x0.0p+0) ? 1.0 : 0.0;
-      const double v6 = v5;
-      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
       const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[2][i]);
       const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v19 = v15;
@@ -119,8 +117,7 @@ struct logistic_lccdf_family {
   // logistic_lccdf_check3(sigma, idx)
   [[gnu::always_inline]] static void logistic_lccdf_check3(const double* x, double idx) {
     const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v19 = v15;
@@ -213,7 +210,7 @@ struct logistic_lccdf_family {
     const double v23 = (v19 != 0.0) ? v16 : v17;
     const double v30 = (v19 != 0.0) ? 0x0.0p+0 : v17;
     const double v31 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v23);
-    const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v31);
+    const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v31);
     const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30, v32);
     const double v41 = (v9 != 0.0) ? 0x0.0p+0 : v33;
     if constexpr (kGrad) {
@@ -255,7 +252,6 @@ struct logistic_lccdf_family {
     [[maybe_unused]] alignas(64) double v23[kB];
     [[maybe_unused]] alignas(64) double v30[kB];
     [[maybe_unused]] alignas(64) double v31[kB];
-    [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v45[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
     [[maybe_unused]] alignas(64) double v59[kB];
@@ -279,7 +275,6 @@ struct logistic_lccdf_family {
       if constexpr (kGrad) v62[i] = (v16 == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_exp(v23, v31, nb);
-    block_log1p(v31, v32, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v47 = 0.0;
       [[maybe_unused]] double v48 = 0.0;
@@ -292,7 +287,8 @@ struct logistic_lccdf_family {
       [[maybe_unused]] double v63 = 0.0;
       [[maybe_unused]] double v64 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30[i], v32[i]);
+      const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v31[i]);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30[i], v32);
       const double v41 = (v9[i] != 0.0) ? 0x0.0p+0 : v33;
       lpb[i] = v41;
       if constexpr (kGrad) v47 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.0000000000000p+0, v31[i]);
@@ -339,7 +335,7 @@ struct logistic_lccdf_family {
     const double v23 = (v19 != 0.0) ? v16 : v17;
     const double v30 = (v19 != 0.0) ? 0x0.0p+0 : v17;
     const double v31 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v23);
-    const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v31);
+    const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v31);
     const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30, v32);
     const double v41 = (pre[1] != 0.0) ? 0x0.0p+0 : v33;
     if constexpr (kGrad) {
@@ -379,7 +375,6 @@ struct logistic_lccdf_family {
     [[maybe_unused]] alignas(64) double v23[kB];
     [[maybe_unused]] alignas(64) double v30[kB];
     [[maybe_unused]] alignas(64) double v31[kB];
-    [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v45[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
     [[maybe_unused]] alignas(64) double v59[kB];
@@ -400,7 +395,6 @@ struct logistic_lccdf_family {
       if constexpr (kGrad) v62[i] = (v16 == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_exp(v23, v31, nb);
-    block_log1p(v31, v32, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v47 = 0.0;
       [[maybe_unused]] double v48 = 0.0;
@@ -413,7 +407,8 @@ struct logistic_lccdf_family {
       [[maybe_unused]] double v63 = 0.0;
       [[maybe_unused]] double v64 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30[i], v32[i]);
+      const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v31[i]);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30[i], v32);
       const double v41 = (pre[1] != 0.0) ? 0x0.0p+0 : v33;
       lpb[i] = v41;
       if constexpr (kGrad) v47 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.0000000000000p+0, v31[i]);
@@ -461,7 +456,7 @@ struct logistic_lccdf_family {
     const double v23 = (v19 != 0.0) ? v16 : v17;
     const double v30 = (v19 != 0.0) ? 0x0.0p+0 : v17;
     const double v31 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v23);
-    const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v31);
+    const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v31);
     const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30, v32);
     const double v41 = (pre[1] != 0.0) ? 0x0.0p+0 : v33;
     if constexpr (kGrad) {
@@ -500,7 +495,6 @@ struct logistic_lccdf_family {
     [[maybe_unused]] alignas(64) double v23[kB];
     [[maybe_unused]] alignas(64) double v30[kB];
     [[maybe_unused]] alignas(64) double v31[kB];
-    [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v45[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
     [[maybe_unused]] alignas(64) double v59[kB];
@@ -520,7 +514,6 @@ struct logistic_lccdf_family {
       if constexpr (kGrad) v62[i] = (v16 == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_exp(v23, v31, nb);
-    block_log1p(v31, v32, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v47 = 0.0;
       [[maybe_unused]] double v48 = 0.0;
@@ -533,7 +526,8 @@ struct logistic_lccdf_family {
       [[maybe_unused]] double v63 = 0.0;
       [[maybe_unused]] double v64 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30[i], v32[i]);
+      const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v31[i]);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30[i], v32);
       const double v41 = (pre[1] != 0.0) ? 0x0.0p+0 : v33;
       lpb[i] = v41;
       if constexpr (kGrad) v47 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.0000000000000p+0, v31[i]);
@@ -580,7 +574,7 @@ struct logistic_lccdf_family {
     const double v23 = (v19 != 0.0) ? v16 : v17;
     const double v30 = (v19 != 0.0) ? 0x0.0p+0 : v17;
     const double v31 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v23);
-    const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v31);
+    const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v31);
     const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30, v32);
     const double v41 = (v9 != 0.0) ? 0x0.0p+0 : v33;
     if constexpr (kGrad) {
@@ -623,7 +617,6 @@ struct logistic_lccdf_family {
     [[maybe_unused]] alignas(64) double v23[kB];
     [[maybe_unused]] alignas(64) double v30[kB];
     [[maybe_unused]] alignas(64) double v31[kB];
-    [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v45[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
     [[maybe_unused]] alignas(64) double v59[kB];
@@ -648,7 +641,6 @@ struct logistic_lccdf_family {
       if constexpr (kGrad) v62[i] = (v16 == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_exp(v23, v31, nb);
-    block_log1p(v31, v32, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v47 = 0.0;
       [[maybe_unused]] double v48 = 0.0;
@@ -661,7 +653,8 @@ struct logistic_lccdf_family {
       [[maybe_unused]] double v63 = 0.0;
       [[maybe_unused]] double v64 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30[i], v32[i]);
+      const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v31[i]);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30[i], v32);
       const double v41 = (v9[i] != 0.0) ? 0x0.0p+0 : v33;
       lpb[i] = v41;
       if constexpr (kGrad) v47 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.0000000000000p+0, v31[i]);
@@ -718,7 +711,7 @@ struct logistic_lccdf_family {
     const double v23 = (v19 != 0.0) ? v16 : v17;
     const double v30 = (v19 != 0.0) ? 0x0.0p+0 : v17;
     const double v31 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v23);
-    const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v31);
+    const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v31);
     const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30, v32);
     const double v41 = (pre[1] != 0.0) ? 0x0.0p+0 : v33;
     if constexpr (kGrad) {
@@ -759,7 +752,6 @@ struct logistic_lccdf_family {
     [[maybe_unused]] alignas(64) double v23[kB];
     [[maybe_unused]] alignas(64) double v30[kB];
     [[maybe_unused]] alignas(64) double v31[kB];
-    [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v45[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
     [[maybe_unused]] alignas(64) double v59[kB];
@@ -781,7 +773,6 @@ struct logistic_lccdf_family {
       if constexpr (kGrad) v62[i] = (v16 == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_exp(v23, v31, nb);
-    block_log1p(v31, v32, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v47 = 0.0;
       [[maybe_unused]] double v48 = 0.0;
@@ -794,7 +785,8 @@ struct logistic_lccdf_family {
       [[maybe_unused]] double v63 = 0.0;
       [[maybe_unused]] double v64 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30[i], v32[i]);
+      const double v32 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v31[i]);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v30[i], v32);
       const double v41 = (pre[1] != 0.0) ? 0x0.0p+0 : v33;
       lpb[i] = v41;
       if constexpr (kGrad) v47 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.0000000000000p+0, v31[i]);

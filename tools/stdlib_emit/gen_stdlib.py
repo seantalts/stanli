@@ -1586,22 +1586,26 @@ def pure_inline(ops):
     return True
 
 
-def used_values_inline(ops, acc):
+def used_values_inline(ops, acc, skip_for_bounds=False):
     for op in ops:
         if op["kind"] == "Extract" and op["ins"][0] == 0:
             continue
-        acc.update(op["ins"])
+        if not (skip_for_bounds and op["kind"] == "For"):
+            acc.update(op["ins"])
         for _, rops in op["regions"]:
-            used_values_inline(rops, acc)
+            used_values_inline(rops, acc, skip_for_bounds)
     return acc
 
 
 def emit_inline_block(ops, argat, prog, fam, ind, sink, outer_used=None,
-                      for_args=None, for_depth=0):
+                      for_args=None, for_depth=0, arg_fmt=None):
     """Emit StanLIR Builder calls for `ops` into `sink`; returns operands of
     its Yield or TargetAdd, if any."""
-    used = used_values_inline(ops, set(outer_used) if outer_used else set())
-    V = lambda i: f"args[{argat[i]}]" if i in argat else f"v{i}"
+    used = used_values_inline(ops, set(outer_used) if outer_used else set(),
+                              skip_for_bounds=for_args is not None)
+    if arg_fmt is None:
+        arg_fmt = lambda a: f"args[{a}]"
+    V = lambda i: arg_fmt(argat[i]) if i in argat else f"v{i}"
     result = None
     for op in ops:
         k, ins = op["kind"], op["ins"]
@@ -1679,7 +1683,7 @@ def emit_inline_block(ops, argat, prog, fam, ind, sink, outer_used=None,
                 f"{V(ins[0])}, {V(ins[1])}, {may_throw});")
         elif k == "If" and op["outs"] and all(pure_inline(r) for _, r in op["regions"]):
             arms = [emit_inline_block(r, argat, prog, fam, ind, sink, used,
-                                      for_args, for_depth)
+                                      for_args, for_depth, arg_fmt)
                     for _, r in op["regions"]]
             for j, out in enumerate(op["outs"]):
                 sink.append(
@@ -1695,13 +1699,13 @@ def emit_inline_block(ops, argat, prog, fam, ind, sink, outer_used=None,
             sink.append(f"{ind}    {V(ins[0])},")
             sink.append(f"{ind}    [&]() -> std::vector<ValueId> {{")
             ty = emit_inline_block(then_ops, argat, prog, fam, ind + "      ",
-                                   sink, None, for_args, for_depth)
+                                   sink, None, for_args, for_depth, arg_fmt)
             sink.append(
                 f"{ind}      return {{{', '.join(V(y) for y in (ty or []))}}};")
             sink.append(f"{ind}    }},")
             sink.append(f"{ind}    [&]() -> std::vector<ValueId> {{")
             ey = emit_inline_block(else_ops, argat, prog, fam, ind + "      ",
-                                   sink, None, for_args, for_depth)
+                                   sink, None, for_args, for_depth, arg_fmt)
             sink.append(
                 f"{ind}      return {{{', '.join(V(y) for y in (ey or []))}}};")
             sink.append(f"{ind}    }});")
@@ -1711,7 +1715,7 @@ def emit_inline_block(ops, argat, prog, fam, ind, sink, outer_used=None,
             rargs, rops = op["regions"][0]
             argat[rargs[0]] = for_args[for_depth]
             emit_inline_block(rops, argat, prog, fam, ind, sink, outer_used,
-                              for_args, for_depth + 1)
+                              for_args, for_depth + 1, arg_fmt)
         elif k == "Reject":
             msg = prog["messages"][op["aux"]]
             if len(msg["chunks"]) != len(ins) + 1:
@@ -1728,39 +1732,36 @@ def emit_inline_block(ops, argat, prog, fam, ind, sink, outer_used=None,
     return result
 
 
-def lower_scalar_check(fam, c, env):
+def lower_inline_check(fam, c, env):
     fn, params = fam["checks"][c]
     int_args = set(fam["args"][:fam["n_int"]])
     int_params = [p for p in params if p in int_args]
     real_params = [p for p in params if p not in int_args]
-    if int_params:
-        call_args = [f"stanli_a{int_params.index(p)}" if p in int_args else p
-                     for p in params] + ["0"]
-        lines = []
-        for j in range(len(int_params)):
-            lines.append("  " * (j + 1) + f"for (stanli_a{j} in -10:stanli_N)")
-        lines.append("  " * (len(int_params) + 1) +
-                     f"{fn}({', '.join(call_args)});")
-        prog = lower(fam, "", "\n".join(lines) + "\n",
-                     real_params, {"stanli_N": 1000}, env)
-    else:
-        prog = lower(fam, "", "  " + fn + "(" + ", ".join(params + ["0"]) + ");\n",
-                     params, None, env)
+    call_args = [f"stanli_a{int_params.index(p)}" if p in int_args else p
+                 for p in params] + ["stanli_i"]
+    lines = ["  for (stanli_i in 0:stanli_N)"]
+    for j in range(len(int_params)):
+        lines.append("  " * (j + 2) + f"for (stanli_a{j} in -10:stanli_N)")
+    lines.append("  " * (len(int_params) + 2) +
+                 f"{fn}({', '.join(call_args)});")
+    prog = lower(fam, "", "\n".join(lines) + "\n",
+                 real_params, {"stanli_N": 1000}, env)
     ops, _ = fwd_bwd_ops(prog)
     consts, argat = param_map(ops, real_params, fam["args"])
     for op in ops:
         if op["kind"] == "Extract" and op["ins"][0] == 0:
             argat[op["outs"][0]] = fam["args"].index(
                 real_params[int(prog["pool"][consts[op["ins"][1]]])])
-    for_args = [fam["args"].index(p) for p in int_params] if int_params else None
+    for_args = ["idx_val"] + [fam["args"].index(p) for p in int_params]
     return prog, ops, argat, for_args
 
 
-def emit_family_inline(fam, env, lowered, sup, L):
-    """Emit `emit_<name>_inline` for scalar (N == 1) calls."""
+def emit_family_inline_pair(fam, env, lowered, sup, L, emit_scalar, emit_vec):
+    """Emit shared dumb StanLIR builders (checks, support, body) plus thin
+    scalar (`emit_<name>_inline`) and/or vectorized (`emit_<name>_vec_inline`)
+    wrappers for `fam`. Zero IR/pattern analysis in Python."""
     args, K = fam["args"], len(fam["args"])
     n_int = fam["n_int"]
-    int_mask = (1 << n_int) - 1
     name = fam["name"]
     masks = [sum(1 << args.index(a) for a in ta) for _, ta in fam["terms"]]
     all_terms = (1 << len(masks)) - 1
@@ -1776,143 +1777,157 @@ def emit_family_inline(fam, env, lowered, sup, L):
     for keep in keeps:
         if keep not in lowered:
             lowered[keep] = lower_element(fam, keep, env)
-    L.append(f"// Scalar (N == 1) High-stage StanLIR inline builder for {name}.")
-    L.append(f"ValueId emit_{name}_inline(Builder& b, const std::vector<ValueId>& args,")
-    L.append("                          uint8_t active_mask, bool propto) {")
-    if fam["no_propto"]:
-        L.append("  (void)active_mask;")
-        L.append("  (void)propto;")
-        L.append(f"  const unsigned keep = {all_terms}u;")
-    else:
-        L.append(f"  static constexpr unsigned kTermArgs[{len(masks)}] = {{"
-                 + ", ".join(hex(m) for m in masks) + "};")
-        L.append("  unsigned keep = 0;")
-        L.append(f"  for (int t = 0; t < {len(masks)}; ++t)")
-        L.append("    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;")
-    if fam["checks_order"] == "AfterBoth":
-        L.append("  if (keep == 0) return b.constant(0.0);")
+
+    arg_fmt = lambda a: a if isinstance(a, str) else f"args[{a}]"
+
+    # 1. Shared dumb check helpers (called by both scalar and vector wrappers).
     for c in range(len(fam["checks"])):
         fn, params = fam["checks"][c]
-        prog, ops, argat, for_args = lower_scalar_check(fam, c, env)
-        L.append(f"  // {fn}({', '.join(params)}, 0)")
-        L.append("  {")
-        emit_inline_block(ops, argat, prog, fam, "    ", L, None, for_args)
-        L.append("  }")
-    if fam["checks_order"] != "AfterBoth":
-        L.append("  if (keep == 0) return b.constant(0.0);")
-    if n_int > 0:
-        L.append("  std::vector<ValueId> rargs = args;")
-        for k in range(n_int):
-            L.append(f"  rargs[{k}] = inline_cast(b, CastOp::ToF64, args[{k}], 0u);")
-        term_args_var = "rargs"
-    else:
-        term_args_var = "args"
-    L.append("  const auto emit_terms = [&]() -> ValueId {")
-    L.append("    switch (keep) {")
-    for keep in keeps:
-        el = lowered[keep]
-        L.append(f"      case {keep}u: {{")
-        body_lines = []
-        res = emit_inline_block(el["fwd"], el["argat"], el["prog"], fam,
-                                "        ", body_lines)
-        if term_args_var != "args":
-            body_lines = [ln.replace("args[", "rargs[") for ln in body_lines]
-        L.extend(body_lines)
-        V = lambda i: f"{term_args_var}[{el['argat'][i]}]" if i in el["argat"] else f"v{i}"
-        L.append(f"        return {V(res[0])};")
-        L.append("      }")
-    L.append("      default:")
-    L.append("        return b.constant(0.0);")
-    L.append("    }")
-    L.append("  };")
+        prog, ops, argat, for_args = lower_inline_check(fam, c, env)
+        L.append(f"// {fn}({', '.join(params)}, idx)")
+        L.append(f"void emit_{name}_check_{c}(Builder& b, const std::vector<ValueId>& args,")
+        L.append("                          ValueId idx_val) {")
+        L.append("  (void)args;")
+        L.append("  (void)idx_val;")
+        emit_inline_block(ops, argat, prog, fam, "  ", L, None, for_args, 0, arg_fmt)
+        L.append("}")
+
+    # 2. Shared dumb support helper (raw 0.0 / -inf value; C++ extracts predicate).
+    sup_mask = 0
     if fam["support"]:
         if sup is None:
             sup = lower_support(fam, env)
-        ops, prog, consts, argat = sup["ops"], sup["prog"], sup["consts"], sup["argat"]
-        # Find TargetAdd's value; if it is Select(cond, -inf, finite) or a pure
-        # If(cond, yield -inf, yield finite), use cond directly as outside.
-        res_id = None
-        for op in ops:
-            if op["kind"] == "TargetAdd":
-                res_id = op["ins"][0]
-        def_by = {op["outs"][0]: op for op in ops if op["outs"]}
-        outside_expr = None
-        emit_ops = ops
+        sup_mask = sum(1 << args.index(p) for p in sup["params"])
+        L.append(f"// {sup['fn']}({', '.join(sup['params'])})")
+        L.append(f"ValueId emit_{name}_support(Builder& b, const std::vector<ValueId>& args) {{")
+        L.append("  (void)args;")
+        res = emit_inline_block(sup["ops"], sup["argat"], sup["prog"], fam,
+                                "  ", L, None, None, 0, arg_fmt)
+        Vs = lambda i: arg_fmt(sup["argat"][i]) if i in sup["argat"] else f"v{i}"
+        L.append(f"  return {Vs(res[0])};")
+        L.append("}")
 
-        def const_val_of_arm(arm_ops):
-            if not all(o["kind"] in ("Const", "Yield") for o in arm_ops):
-                return None
-            y = next((o for o in arm_ops if o["kind"] == "Yield"), None)
-            if not y or len(y["ins"]) != 1:
-                return None
-            vid = y["ins"][0]
-            return prog["pool"][consts[vid]] if vid in consts else None
-
-        if res_id in def_by:
-            rop = def_by[res_id]
-            sc, av, bv = None, None, None
-            if rop["kind"] == "Select":
-                sc, sa, sb = rop["ins"]
-                av = prog["pool"][consts[sa]] if sa in consts else None
-                bv = prog["pool"][consts[sb]] if sb in consts else None
-            elif rop["kind"] == "If" and len(rop["regions"]) == 2:
-                sc = rop["ins"][0]
-                av = const_val_of_arm(rop["regions"][0][1])
-                bv = const_val_of_arm(rop["regions"][1][1])
-            if sc is not None and av is not None and bv is not None:
-                if av == float("-inf") and bv != float("-inf"):
-                    emit_ops = [op for op in ops if op is not rop and op["kind"] != "TargetAdd"]
-                    emit_ops.append(dict(kind="Yield", sub=0, law=0, flags=0, aux=0,
-                                         opc=None, outs=[], out_elems=[], ins=[sc], regions=[]))
-                    outside_expr = ("direct", sc)
-                elif bv == float("-inf") and av != float("-inf"):
-                    emit_ops = [op for op in ops if op is not rop and op["kind"] != "TargetAdd"]
-                    emit_ops.append(dict(kind="Yield", sub=0, law=0, flags=0, aux=0,
-                                         opc=None, outs=[], out_elems=[], ins=[sc], regions=[]))
-                    outside_expr = ("not", sc)
-        L.append(f"  // {sup['fn']}({', '.join(sup['params'])})")
-        L.append("  ValueId outside;")
-        L.append("  {")
-        sup_lines = []
-        res = emit_inline_block(emit_ops, argat, prog, fam, "    ", sup_lines)
-        if term_args_var != "args":
-            sup_lines = [ln.replace("args[", "rargs[") for ln in sup_lines]
-        L.extend(sup_lines)
-        V = lambda i: f"{term_args_var}[{argat[i]}]" if i in argat else f"v{i}"
-        if outside_expr is None:
-            L.append(
-                f"    outside = b.cmp(CmpOp::Eq, {V(res[0])}, "
-                "b.constant(-std::numeric_limits<double>::infinity()));")
-        elif outside_expr[0] == "direct":
-            L.append(f"    outside = {V(outside_expr[1])};")
-        else:
-            L.append(
-                f"    outside = inline_unary(b, UnaryOp::Not, "
-                f"{V(outside_expr[1])}, 0u, 0u, 0u);")
-        L.append("  }")
-        L.append("  return b.if_else(")
-        L.append("      outside,")
-        L.append("      [&]() -> std::vector<ValueId> {")
-        L.append("        return {b.constant(-std::numeric_limits<double>::infinity())};")
-        L.append("      },")
-        L.append("      [&]() -> std::vector<ValueId> { return {emit_terms()}; })[0];")
-    else:
-        L.append("  return emit_terms();")
+    # 3. Shared dumb body helper (single copy of keep-mask switch for scalar + vec).
+    L.append(f"ValueId emit_{name}_body(Builder& b, const std::vector<ValueId>& args,")
+    L.append("                         unsigned keep) {")
+    L.append("  (void)args;")
+    L.append("  switch (keep) {")
+    for keep in keeps:
+        el = lowered[keep]
+        L.append(f"    case {keep}u: {{")
+        res = emit_inline_block(el["fwd"], el["argat"], el["prog"], fam,
+                                "      ", L, None, None, 0, arg_fmt)
+        Vb = lambda i: arg_fmt(el["argat"][i]) if i in el["argat"] else f"v{i}"
+        L.append(f"      return {Vb(res[0])};")
+        L.append("    }")
+    L.append("    default:")
+    L.append("      return b.constant(0.0);")
+    L.append("  }")
     L.append("}")
 
+    def emit_keep_calc(ind):
+        if fam["no_propto"]:
+            L.append(f"{ind}(void)active_mask;")
+            L.append(f"{ind}(void)propto;")
+            L.append(f"{ind}const unsigned keep = {all_terms}u;")
+        else:
+            L.append(f"{ind}static constexpr unsigned kTermArgs[{len(masks)}] = {{"
+                     + ", ".join(hex(m) for m in masks) + "};")
+            L.append(f"{ind}unsigned keep = 0;")
+            L.append(f"{ind}for (int t = 0; t < {len(masks)}; ++t)")
+            L.append(f"{ind}  if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;")
 
-def emit_inline_file(inline_fams):
+    # 4. Thin scalar (N == 1) wrapper.
+    if emit_scalar:
+        L.append(f"ValueId emit_{name}_inline(Builder& b, const std::vector<ValueId>& args,")
+        L.append("                          uint8_t active_mask, bool propto) {")
+        emit_keep_calc("  ")
+        if fam["checks_order"] == "AfterBoth":
+            L.append("  if (keep == 0) return b.constant(0.0);")
+        if fam["checks"]:
+            L.append("  const ValueId idx0 = b.constant_i32(0);")
+            for c in range(len(fam["checks"])):
+                L.append(f"  emit_{name}_check_{c}(b, args, idx0);")
+        if fam["checks_order"] != "AfterBoth":
+            L.append("  if (keep == 0) return b.constant(0.0);")
+        if n_int > 0:
+            L.append("  std::vector<ValueId> rargs = args;")
+            for k in range(n_int):
+                L.append(f"  rargs[{k}] = inline_cast(b, CastOp::ToF64, args[{k}], 0u);")
+            body_args = "rargs"
+        else:
+            body_args = "args"
+        if fam["support"]:
+            L.append(f"  const ValueId outside = inline_outside_from_support(")
+            L.append(f"      b, emit_{name}_support(b, {body_args}));")
+            L.append("  return b.if_else(")
+            L.append("      outside,")
+            L.append("      [&]() -> std::vector<ValueId> {")
+            L.append("        return {b.constant(-std::numeric_limits<double>::infinity())};")
+            L.append("      },")
+            L.append(f"      [&]() -> std::vector<ValueId> {{ return {{emit_{name}_body(b, {body_args}, keep)}}; }})[0];")
+        else:
+            L.append(f"  return emit_{name}_body(b, {body_args}, keep);")
+        L.append("}")
+
+    # 5. Thin vectorized (N > 1) wrapper delegating all IR rewriting to C++.
+    if emit_vec:
+        L.append(f"void emit_{name}_vec_inline(Builder& b, const std::vector<ValueId>& args,")
+        L.append("                            int64_t N, uint8_t active_mask, bool propto,")
+        L.append("                            uint8_t target_add_flags, uint32_t data_mask) {")
+        emit_keep_calc("  ")
+        if fam["checks_order"] == "AfterBoth":
+            L.append("  if (keep == 0) return;")
+        L.append("  StdlibVecLoopSpec spec;")
+        L.append("  spec.args = &args;")
+        L.append(f"  spec.n_int = {n_int};")
+        L.append("  spec.N = N;")
+        L.append("  spec.data_mask = data_mask;")
+        L.append("  spec.target_add_flags = target_add_flags;")
+        for c, (_, params) in enumerate(fam["checks"]):
+            chk_mask = sum(1 << args.index(p) for p in params)
+            name_idx = args.index(params[0])
+            L.append(f"  spec.checks.push_back({{{hex(chk_mask)}u, {name_idx}, emit_{name}_check_{c}}});")
+        if fam["checks_order"] != "AfterBoth":
+            L.append("  if (keep == 0) {")
+            L.append("    emit_stdlib_vec_checked_loop(b, spec);")
+            L.append("    return;")
+            L.append("  }")
+        if fam["support"]:
+            L.append(f"  spec.support_arg_mask = {hex(sup_mask)}u;")
+            L.append(f"  spec.emit_support = emit_{name}_support;")
+        L.append(f"  spec.emit_body = [keep](Builder& b, const std::vector<ValueId>& rargs) -> ValueId {{")
+        L.append(f"    return emit_{name}_body(b, rargs, keep);")
+        L.append("  };")
+        L.append("  emit_stdlib_vec_checked_loop(b, spec);")
+        L.append("}")
+
+
+def emit_inline_file(emitted_fams):
     L = ["// Generated by tools/stdlib_emit/gen_stdlib.py from runtime/stdlib/*.stan.",
          "// Do not edit; edit the .stan files and run the tool.",
          ""]
-    for fam, body in inline_fams:
+    for fam, body, _, _ in emitted_fams:
         L.extend(body)
         L.append("")
+    scalar_fams = [fam for fam, _, es, _ in emitted_fams if es]
+    vec_fams = [fam for fam, _, _, ev in emitted_fams if ev]
     L.append("bool has_stdlib_density_inline(uint16_t opcode) {")
     L.append("  switch (opcode) {")
-    for fam, _ in inline_fams:
+    for fam in scalar_fams:
         L.append(f"    case {fam['opcode']}:")
-    if inline_fams:
+    if scalar_fams:
+        L.append("      return true;")
+    L.append("    default:")
+    L.append("      return false;")
+    L.append("  }")
+    L.append("}")
+    L.append("")
+    L.append("bool has_stdlib_density_vec_inline(uint16_t opcode) {")
+    L.append("  switch (opcode) {")
+    for fam in vec_fams:
+        L.append(f"    case {fam['opcode']}:")
+    if vec_fams:
         L.append("      return true;")
     L.append("    default:")
     L.append("      return false;")
@@ -1921,7 +1936,7 @@ def emit_inline_file(inline_fams):
     L.append("")
     L.append("int stdlib_inline_n_int(uint16_t opcode) {")
     L.append("  switch (opcode) {")
-    for fam, _ in inline_fams:
+    for fam, _, _, _ in emitted_fams:
         if fam["n_int"] > 0:
             L.append(f"    case {fam['opcode']}:")
             L.append(f"      return {fam['n_int']};")
@@ -1934,7 +1949,7 @@ def emit_inline_file(inline_fams):
     L.append("                                   const std::vector<ValueId>& args,")
     L.append("                                   uint8_t active_mask, bool propto) {")
     L.append("  switch (opcode) {")
-    for fam, _ in inline_fams:
+    for fam in scalar_fams:
         L.append(f"    case {fam['opcode']}:")
         L.append(f"      if (args.size() == {len(fam['args'])})")
         L.append(
@@ -1944,6 +1959,27 @@ def emit_inline_file(inline_fams):
     L.append("      break;")
     L.append("  }")
     L.append("  return ValueId{};")
+    L.append("}")
+    L.append("")
+    L.append("bool emit_stdlib_density_vec_inline(uint16_t opcode, Builder& b,")
+    L.append("                                    const std::vector<ValueId>& args,")
+    L.append("                                    int64_t N, uint8_t active_mask,")
+    L.append("                                    bool propto, uint8_t target_add_flags,")
+    L.append("                                    uint32_t data_mask) {")
+    L.append("  switch (opcode) {")
+    for fam in vec_fams:
+        L.append(f"    case {fam['opcode']}:")
+        L.append(f"      if (args.size() == {len(fam['args'])}) {{")
+        L.append(
+            f"        emit_{fam['name']}_vec_inline(b, args, N, active_mask, propto,")
+        L.append("                                      target_add_flags, data_mask);")
+        L.append("        return true;")
+        L.append("      }")
+        L.append("      break;")
+    L.append("    default:")
+    L.append("      break;")
+    L.append("  }")
+    L.append("  return false;")
     L.append("}")
     return "\n".join(L) + "\n"
 
@@ -2228,7 +2264,7 @@ def main():
     fams = [p.resolve() for p in a.families] or found
     full_run = not a.families
     bad = 0
-    inline_fams = []
+    emitted_fams = []
     with tempfile.TemporaryDirectory() as tmp:
         env = (probe_tool(), manifest, pathlib.Path(tmp))
         for path in fams:
@@ -2255,14 +2291,32 @@ def main():
                 # epinow2_estimate_secondary (122 scalar lognormal_lcdf calls):
                 # raising the cutoff to 96 bloated IR 4.8x (3283 -> 15772 ops/run),
                 # tripled prep time (19.5 -> 57.7 ms), and slowed JIT grad 1.26x.
-                if fam["inline_only"] or len(fwd_ops) <= 45:
-                    sup = sup_box[0] if sup_box else None
+                sup = sup_box[0] if sup_box else None
+                emit_scalar = fam["inline_only"] or len(fwd_ops) <= 45
+
+                def has_lbeta_call(ops_list):
+                    for o in ops_list:
+                        if o["kind"] == "CallKernel" and o.get("opc") == "OP_LBETA":
+                            return True
+                        for _, rops in o.get("regions", []):
+                            if has_lbeta_call(rops):
+                                return True
+                    return False
+
+                emit_vec = (
+                    (fam["name"].endswith("_lpdf") or
+                     fam["name"].endswith("_lpmf") or
+                     (fam["name"].endswith(("_lcdf", "_lccdf")) and len(fwd_ops) <= 45))
+                    and not has_lbeta_call(fwd_ops)
+                )
+                if emit_scalar or emit_vec:
                     ibody = []
-                    emit_family_inline(fam, env, lowered, sup, ibody)
-                    inline_fams.append((fam, ibody))
+                    emit_family_inline_pair(fam, env, lowered, sup, ibody,
+                                            emit_scalar, emit_vec)
+                    emitted_fams.append((fam, ibody, emit_scalar, emit_vec))
         if full_run:
             iout = REPO / "runtime" / "stdlib" / "gen" / "stdlib_inline.inc"
-            itext = emit_inline_file(inline_fams)
+            itext = emit_inline_file(emitted_fams)
             if a.check:
                 if not iout.is_file() or iout.read_text() != itext:
                     print(f"gen_stdlib: {iout.relative_to(REPO)} is out of date; "

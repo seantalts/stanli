@@ -90,8 +90,7 @@ struct neg_binomial_2_log_lpmf_family {
   // Whether neg_binomial_2_log_check3 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool neg_binomial_2_log_check3_fails(const double* x) {
     const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v19 = v15;
@@ -105,8 +104,7 @@ struct neg_binomial_2_log_lpmf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v5 = (xb[2][i] > 0x0.0p+0) ? 1.0 : 0.0;
-      const double v6 = v5;
-      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
       const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[2][i]);
       const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v19 = v15;
@@ -119,8 +117,7 @@ struct neg_binomial_2_log_lpmf_family {
   // neg_binomial_2_log_check3(phi, idx)
   [[gnu::always_inline]] static void neg_binomial_2_log_check3(const double* x, double idx) {
     const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v19 = v15;
@@ -198,7 +195,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v32 = (v29 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v36 = (v32 != 0.0) ? v29 : v30;
     const double v37 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v36);
-    const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v37);
+    const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v37);
     const double v44 = (v32 != 0.0) ? v28 : x[1];
     const double v45 = ir::binary_value_of<(ir::BinaryOp)0>(v44, v38);
     const double v52 = (v32 != 0.0) ? 0x0.0p+0 : v30;
@@ -264,7 +261,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v36[kB];
     [[maybe_unused]] alignas(64) double v37[kB];
-    [[maybe_unused]] alignas(64) double v38[kB];
     [[maybe_unused]] alignas(64) double v44[kB];
     [[maybe_unused]] alignas(64) double v52[kB];
     [[maybe_unused]] alignas(64) double v66[kB];
@@ -309,7 +305,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) gb[1][i] += (v32[i] == 0.0) ? v70[i] : 0.0;
     }
     block_exp(v36, v37, nb);
-    block_log1p(v37, v38, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a16 = 0.0;
       [[maybe_unused]] double v78 = 0.0;
@@ -326,8 +321,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v92 = 0.0;
       [[maybe_unused]] double v93 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v45 = ir::binary_value_of<(ir::BinaryOp)0>(v44[i], v38[i]);
-      const double v53 = ir::binary_value_of<(ir::BinaryOp)1>(v52[i], v38[i]);
+      const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v37[i]);
+      const double v45 = ir::binary_value_of<(ir::BinaryOp)0>(v44[i], v38);
+      const double v53 = ir::binary_value_of<(ir::BinaryOp)1>(v52[i], v38);
       const double v54 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v45);
       const double v62 = (v8[i] != 0.0) ? 0x0.0p+0 : v54;
       const double v63 = (xb[2][i]) * (v53) + (-(v62));
@@ -382,7 +378,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v32 = (v29 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v36 = (v32 != 0.0) ? v29 : v30;
     const double v37 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v36);
-    const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v37);
+    const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v37);
     const double v44 = (v32 != 0.0) ? v28 : x[1];
     const double v45 = ir::binary_value_of<(ir::BinaryOp)0>(v44, v38);
     const double v52 = (v32 != 0.0) ? 0x0.0p+0 : v30;
@@ -445,7 +441,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v36[kB];
     [[maybe_unused]] alignas(64) double v37[kB];
-    [[maybe_unused]] alignas(64) double v38[kB];
     [[maybe_unused]] alignas(64) double v44[kB];
     [[maybe_unused]] alignas(64) double v52[kB];
     [[maybe_unused]] alignas(64) double v66[kB];
@@ -487,7 +482,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) gb[1][i] += (v32[i] == 0.0) ? v70[i] : 0.0;
     }
     block_exp(v36, v37, nb);
-    block_log1p(v37, v38, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a16 = 0.0;
       [[maybe_unused]] double v78 = 0.0;
@@ -504,8 +498,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v92 = 0.0;
       [[maybe_unused]] double v93 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v45 = ir::binary_value_of<(ir::BinaryOp)0>(v44[i], v38[i]);
-      const double v53 = ir::binary_value_of<(ir::BinaryOp)1>(v52[i], v38[i]);
+      const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v37[i]);
+      const double v45 = ir::binary_value_of<(ir::BinaryOp)0>(v44[i], v38);
+      const double v53 = ir::binary_value_of<(ir::BinaryOp)1>(v52[i], v38);
       const double v54 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v45);
       const double v62 = (pre[0] != 0.0) ? 0x0.0p+0 : v54;
       const double v63 = (xb[2][i]) * (v53) + (-(v62));
@@ -563,7 +558,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v32 = (v29 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v36 = (v32 != 0.0) ? v29 : v30;
     const double v37 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v36);
-    const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v37);
+    const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v37);
     const double v44 = (v32 != 0.0) ? pre[0] : x[1];
     const double v45 = ir::binary_value_of<(ir::BinaryOp)0>(v44, v38);
     const double v52 = (v32 != 0.0) ? 0x0.0p+0 : v30;
@@ -628,7 +623,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v36[kB];
     [[maybe_unused]] alignas(64) double v37[kB];
-    [[maybe_unused]] alignas(64) double v38[kB];
     [[maybe_unused]] alignas(64) double v44[kB];
     [[maybe_unused]] alignas(64) double v52[kB];
     [[maybe_unused]] alignas(64) double v73[kB];
@@ -667,7 +661,6 @@ struct neg_binomial_2_log_lpmf_family {
     }
     block_log(v18, v19, nb);
     block_exp(v36, v37, nb);
-    block_log1p(v37, v38, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a16 = 0.0;
       [[maybe_unused]] double v78 = 0.0;
@@ -686,8 +679,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double sink = 0.0;
       const double v20 = ir::binary_value_of<(ir::BinaryOp)1>(v17[i], v19[i]);
       const double v27 = (v8[i] != 0.0) ? 0x0.0p+0 : v20;
-      const double v45 = ir::binary_value_of<(ir::BinaryOp)0>(v44[i], v38[i]);
-      const double v53 = ir::binary_value_of<(ir::BinaryOp)1>(v52[i], v38[i]);
+      const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v37[i]);
+      const double v45 = ir::binary_value_of<(ir::BinaryOp)0>(v44[i], v38);
+      const double v53 = ir::binary_value_of<(ir::BinaryOp)1>(v52[i], v38);
       const double v54 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v45);
       const double v62 = (v8[i] != 0.0) ? 0x0.0p+0 : v54;
       const double v63 = (xb[2][i]) * (v53) + (-(v62));
@@ -733,7 +727,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v11 = (v8 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v11 != 0.0) ? v8 : v9;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     const double v23 = (v11 != 0.0) ? v7 : x[1];
     const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v23, v17);
     const double v31 = (v11 != 0.0) ? 0x0.0p+0 : v9;
@@ -784,7 +778,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double v15[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
-    [[maybe_unused]] alignas(64) double v17[kB];
     [[maybe_unused]] alignas(64) double v23[kB];
     [[maybe_unused]] alignas(64) double v31[kB];
     [[maybe_unused]] alignas(64) double v36[kB];
@@ -820,7 +813,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) gb[1][i] += (v11[i] == 0.0) ? v48 : 0.0;
     }
     block_exp(v15, v16, nb);
-    block_log1p(v16, v17, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v56 = 0.0;
       [[maybe_unused]] double v57 = 0.0;
@@ -833,8 +825,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v66 = 0.0;
       [[maybe_unused]] double v67 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v23[i], v17[i]);
-      const double v32 = ir::binary_value_of<(ir::BinaryOp)1>(v31[i], v17[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16[i]);
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v23[i], v17);
+      const double v32 = ir::binary_value_of<(ir::BinaryOp)1>(v31[i], v17);
       const double v33 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v24);
       const double v41 = (v36[i] != 0.0) ? 0x0.0p+0 : v33;
       const double v42 = (xb[2][i]) * (v32) + (-(v41));
@@ -878,7 +871,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v11 = (v8 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v11 != 0.0) ? v8 : v9;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     const double v23 = (v11 != 0.0) ? pre[0] : x[1];
     const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v23, v17);
     const double v31 = (v11 != 0.0) ? 0x0.0p+0 : v9;
@@ -928,7 +921,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double v15[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
-    [[maybe_unused]] alignas(64) double v17[kB];
     [[maybe_unused]] alignas(64) double v23[kB];
     [[maybe_unused]] alignas(64) double v31[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
@@ -961,7 +953,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) gb[1][i] += (v11[i] == 0.0) ? v48 : 0.0;
     }
     block_exp(v15, v16, nb);
-    block_log1p(v16, v17, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v56 = 0.0;
       [[maybe_unused]] double v57 = 0.0;
@@ -974,8 +965,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v66 = 0.0;
       [[maybe_unused]] double v67 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v23[i], v17[i]);
-      const double v32 = ir::binary_value_of<(ir::BinaryOp)1>(v31[i], v17[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16[i]);
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v23[i], v17);
+      const double v32 = ir::binary_value_of<(ir::BinaryOp)1>(v31[i], v17);
       const double v33 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v24);
       const double v41 = (pre[1] != 0.0) ? 0x0.0p+0 : v33;
       const double v42 = (xb[2][i]) * (v32) + (-(v41));
@@ -1089,7 +1081,7 @@ struct neg_binomial_2_log_lpmf_family {
     pre[4] = v36;
     const double v37 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v36);
     pre[5] = v37;
-    const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v37);
+    const double v38 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v37);
     pre[6] = v38;
     const double v44 = (v32 != 0.0) ? v28 : x[1];
     pre[7] = v44;
@@ -1268,7 +1260,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v11 = (v8 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v11 != 0.0) ? v8 : v9;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     const double v24 = (v11 != 0.0) ? v8 : 0x0.0p+0;
     const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24, v17);
     const double v32 = (v11 != 0.0) ? 0x0.0p+0 : v9;
@@ -1316,7 +1308,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double v15[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
-    [[maybe_unused]] alignas(64) double v17[kB];
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v36[kB];
@@ -1349,7 +1340,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) v55[i] = (v11[i] != 0.0) ? v48 : 0x0.0p+0;
     }
     block_exp(v15, v16, nb);
-    block_log1p(v16, v17, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v57 = 0.0;
       [[maybe_unused]] double v58 = 0.0;
@@ -1362,8 +1352,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v67 = 0.0;
       [[maybe_unused]] double v68 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17[i]);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16[i]);
+      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17);
       const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v25);
       const double v41 = (v36[i] != 0.0) ? 0x0.0p+0 : v34;
       const double v43 = (xb[2][i]) * (v33) + (v41);
@@ -1401,7 +1392,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v11 = (v8 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v11 != 0.0) ? v8 : v9;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     const double v24 = (v11 != 0.0) ? v8 : 0x0.0p+0;
     const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24, v17);
     const double v32 = (v11 != 0.0) ? 0x0.0p+0 : v9;
@@ -1448,7 +1439,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double v15[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
-    [[maybe_unused]] alignas(64) double v17[kB];
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
@@ -1479,7 +1469,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) v55[i] = (v11[i] != 0.0) ? v48 : 0x0.0p+0;
     }
     block_exp(v15, v16, nb);
-    block_log1p(v16, v17, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v57 = 0.0;
       [[maybe_unused]] double v58 = 0.0;
@@ -1492,8 +1481,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v67 = 0.0;
       [[maybe_unused]] double v68 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17[i]);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16[i]);
+      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17);
       const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v25);
       const double v41 = (pre[0] != 0.0) ? 0x0.0p+0 : v34;
       const double v43 = (xb[2][i]) * (v33) + (v41);
@@ -1531,7 +1521,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v11 = (v8 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v11 != 0.0) ? v8 : v9;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     const double v23 = (v11 != 0.0) ? v7 : x[1];
     const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v23, v17);
     const double v31 = (v11 != 0.0) ? 0x0.0p+0 : v9;
@@ -1581,7 +1571,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double v15[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
-    [[maybe_unused]] alignas(64) double v17[kB];
     [[maybe_unused]] alignas(64) double v23[kB];
     [[maybe_unused]] alignas(64) double v31[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
@@ -1615,7 +1604,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) gb[1][i] += (v11[i] == 0.0) ? v48 : 0.0;
     }
     block_exp(v15, v16, nb);
-    block_log1p(v16, v17, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v56 = 0.0;
       [[maybe_unused]] double v57 = 0.0;
@@ -1628,8 +1616,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v66 = 0.0;
       [[maybe_unused]] double v67 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v23[i], v17[i]);
-      const double v32 = ir::binary_value_of<(ir::BinaryOp)1>(v31[i], v17[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16[i]);
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v23[i], v17);
+      const double v32 = ir::binary_value_of<(ir::BinaryOp)1>(v31[i], v17);
       const double v33 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v24);
       const double v41 = (pre[0] != 0.0) ? 0x0.0p+0 : v33;
       const double v42 = (xb[2][i]) * (v32) + (-(v41));
@@ -1710,7 +1699,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v11 = (v8 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v11 != 0.0) ? v8 : v9;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     const double v24 = (v11 != 0.0) ? v8 : 0x0.0p+0;
     const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24, v17);
     const double v32 = (v11 != 0.0) ? 0x0.0p+0 : v9;
@@ -1758,7 +1747,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double v15[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
-    [[maybe_unused]] alignas(64) double v17[kB];
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v36[kB];
@@ -1790,7 +1778,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) v55[i] = (v11[i] != 0.0) ? v48 : 0x0.0p+0;
     }
     block_exp(v15, v16, nb);
-    block_log1p(v16, v17, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v57 = 0.0;
       [[maybe_unused]] double v58 = 0.0;
@@ -1803,8 +1790,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v67 = 0.0;
       [[maybe_unused]] double v68 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17[i]);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16[i]);
+      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17);
       const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v25);
       const double v41 = (v36[i] != 0.0) ? 0x0.0p+0 : v34;
       const double v43 = (xb[2][i]) * (v33) + (v41);
@@ -1855,7 +1843,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v11 = (v8 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v11 != 0.0) ? v8 : v9;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     const double v24 = (v11 != 0.0) ? v8 : 0x0.0p+0;
     const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24, v17);
     const double v32 = (v11 != 0.0) ? 0x0.0p+0 : v9;
@@ -1902,7 +1890,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double v15[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
-    [[maybe_unused]] alignas(64) double v17[kB];
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
@@ -1932,7 +1919,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) v55[i] = (v11[i] != 0.0) ? v48 : 0x0.0p+0;
     }
     block_exp(v15, v16, nb);
-    block_log1p(v16, v17, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v57 = 0.0;
       [[maybe_unused]] double v58 = 0.0;
@@ -1945,8 +1931,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v67 = 0.0;
       [[maybe_unused]] double v68 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17[i]);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16[i]);
+      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17);
       const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v25);
       const double v41 = (pre[1] != 0.0) ? 0x0.0p+0 : v34;
       const double v43 = (xb[2][i]) * (v33) + (v41);
@@ -1989,7 +1976,7 @@ struct neg_binomial_2_log_lpmf_family {
     pre[4] = v15;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
     pre[5] = v16;
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     pre[6] = v17;
     const double v24 = (v11 != 0.0) ? v8 : 0x0.0p+0;
     pre[7] = v24;
@@ -2119,7 +2106,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v11 = (v8 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v11 != 0.0) ? v8 : v9;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     const double v24 = (v11 != 0.0) ? v8 : 0x0.0p+0;
     const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24, v17);
     const double v32 = (v11 != 0.0) ? 0x0.0p+0 : v9;
@@ -2182,7 +2169,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double v15[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
-    [[maybe_unused]] alignas(64) double v17[kB];
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v36[kB];
@@ -2231,7 +2217,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) v83[i] = (v11[i] != 0.0) ? v76 : 0x0.0p+0;
     }
     block_exp(v15, v16, nb);
-    block_log1p(v16, v17, nb);
     block_log(v55, v56, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v85 = 0.0;
@@ -2245,8 +2230,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v95 = 0.0;
       [[maybe_unused]] double v96 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17[i]);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16[i]);
+      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17);
       const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v25);
       const double v41 = (v36[i] != 0.0) ? 0x0.0p+0 : v34;
       const double v43 = (xb[2][i]) * (v33) + (v41);
@@ -2291,7 +2277,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v11 = (v8 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v11 != 0.0) ? v8 : v9;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     const double v24 = (v11 != 0.0) ? v8 : 0x0.0p+0;
     const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24, v17);
     const double v32 = (v11 != 0.0) ? 0x0.0p+0 : v9;
@@ -2351,7 +2337,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double v15[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
-    [[maybe_unused]] alignas(64) double v17[kB];
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v54[kB];
@@ -2396,7 +2381,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) v83[i] = (v11[i] != 0.0) ? v76 : 0x0.0p+0;
     }
     block_exp(v15, v16, nb);
-    block_log1p(v16, v17, nb);
     block_log(v55, v56, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v85 = 0.0;
@@ -2410,8 +2394,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v95 = 0.0;
       [[maybe_unused]] double v96 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17[i]);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16[i]);
+      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17);
       const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v25);
       const double v41 = (pre[0] != 0.0) ? 0x0.0p+0 : v34;
       const double v43 = (xb[2][i]) * (v33) + (v41);
@@ -2456,7 +2441,7 @@ struct neg_binomial_2_log_lpmf_family {
     const double v11 = (v8 < 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v11 != 0.0) ? v8 : v9;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     const double v24 = (v11 != 0.0) ? v8 : 0x0.0p+0;
     const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24, v17);
     const double v32 = (v11 != 0.0) ? 0x0.0p+0 : v9;
@@ -2519,7 +2504,6 @@ struct neg_binomial_2_log_lpmf_family {
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double v15[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
-    [[maybe_unused]] alignas(64) double v17[kB];
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
     [[maybe_unused]] alignas(64) double v36[kB];
@@ -2567,7 +2551,6 @@ struct neg_binomial_2_log_lpmf_family {
       if constexpr (kGrad) v83[i] = (v11[i] != 0.0) ? v76 : 0x0.0p+0;
     }
     block_exp(v15, v16, nb);
-    block_log1p(v16, v17, nb);
     block_log(v55, v56, nb);
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v85 = 0.0;
@@ -2581,8 +2564,9 @@ struct neg_binomial_2_log_lpmf_family {
       [[maybe_unused]] double v95 = 0.0;
       [[maybe_unused]] double v96 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17[i]);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16[i]);
+      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24[i], v17);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32[i], v17);
       const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v25);
       const double v41 = (v36[i] != 0.0) ? 0x0.0p+0 : v34;
       const double v43 = (xb[2][i]) * (v33) + (v41);
@@ -2628,7 +2612,7 @@ struct neg_binomial_2_log_lpmf_family {
     pre[4] = v15;
     const double v16 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v15);
     pre[5] = v16;
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(1u, v16);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)3>(0u, v16);
     pre[6] = v17;
     const double v24 = (v11 != 0.0) ? v8 : 0x0.0p+0;
     pre[7] = v24;

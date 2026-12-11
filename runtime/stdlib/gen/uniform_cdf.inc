@@ -136,8 +136,7 @@ struct uniform_cdf_family {
   // Whether uniform_cdf_check4 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool uniform_cdf_check4_fails(const double* x) {
     const double v8 = (x[2] > x[1]) ? 1.0 : 0.0;
-    const double v9 = v8;
-    const double v11 = (v9 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v11 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v8);
     (void)x;
     return (v11 != 0.0);
   }
@@ -146,8 +145,7 @@ struct uniform_cdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v8 = (xb[2][i] > xb[1][i]) ? 1.0 : 0.0;
-      const double v9 = v8;
-      const double v11 = (v9 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v11 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v8);
       any |= ((v11 != 0.0)) ? 1 : 0;
     }
     return any != 0;
@@ -155,8 +153,7 @@ struct uniform_cdf_family {
   // uniform_cdf_check4(beta, alpha, idx)
   [[gnu::always_inline]] static void uniform_cdf_check4(const double* x, double idx) {
     const double v8 = (x[2] > x[1]) ? 1.0 : 0.0;
-    const double v9 = v8;
-    const double v11 = (v9 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v11 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v8);
     if (v11 != 0.0) {
       const double v22 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
       if (v22 != 0.0) {

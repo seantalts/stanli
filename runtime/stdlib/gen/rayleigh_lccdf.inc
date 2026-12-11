@@ -15,8 +15,7 @@ struct rayleigh_lccdf_family {
   // Whether rayleigh_lccdf_check1 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool rayleigh_lccdf_check1_fails(const double* x) {
     const double v5 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     (void)x;
     return (v8 != 0.0);
   }
@@ -25,8 +24,7 @@ struct rayleigh_lccdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v5 = (xb[0][i] >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v6 = v5;
-      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
       any |= ((v8 != 0.0)) ? 1 : 0;
     }
     return any != 0;
@@ -34,8 +32,7 @@ struct rayleigh_lccdf_family {
   // rayleigh_lccdf_check1(y, idx)
   [[gnu::always_inline]] static void rayleigh_lccdf_check1(const double* x, double idx) {
     const double v5 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     if (v8 != 0.0) {
       const double v19 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
       if (v19 != 0.0) {
@@ -51,8 +48,7 @@ struct rayleigh_lccdf_family {
   // Whether rayleigh_lccdf_check2 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool rayleigh_lccdf_check2_fails(const double* x) {
     const double v5 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     (void)x;
     return (v8 != 0.0);
   }
@@ -61,8 +57,7 @@ struct rayleigh_lccdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v5 = (xb[1][i] > 0x0.0p+0) ? 1.0 : 0.0;
-      const double v6 = v5;
-      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
       any |= ((v8 != 0.0)) ? 1 : 0;
     }
     return any != 0;
@@ -70,8 +65,7 @@ struct rayleigh_lccdf_family {
   // rayleigh_lccdf_check2(sigma, idx)
   [[gnu::always_inline]] static void rayleigh_lccdf_check2(const double* x, double idx) {
     const double v5 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = v5;
-    const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
     if (v8 != 0.0) {
       const double v19 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
       if (v19 != 0.0) {

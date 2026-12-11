@@ -60,6 +60,9 @@ struct PassOptions {
   // either, only values that depend on constants alone are folded.
   const double* data_ptr = nullptr;
   int64_t data_size = 0;
+  // When true, pass_inline_stdlib_densities inlines vectorized (N > 1) calls
+  // for all supported stdlib families, not just the graduated set (for tests).
+  bool inline_all_vec_stdlib = false;
 };
 
 struct PassStats {
@@ -455,6 +458,13 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx);
 struct SpeculativeArgCheck {
   std::function<ValueId(Builder&, ValueId iv)> is_bad;
   std::function<void(Builder&, ValueId iv)> reject_at;
+  // True when every argument read by this check has length 1 (evaluated O(1)
+  // outside the scan loop and without a loop on the cold reject path).
+  bool is_scalar = false;
+  // True when every argument read by this check is Stage::Data (emitted as its
+  // own pure-Data boolean reduction loop so LoopDataHoistAndSpec folds it to
+  // Const(false) at prep time with 0 bytes of table memory).
+  bool is_data = false;
 };
 
 struct SpeculativeCheckedLoopSpec {
@@ -467,9 +477,10 @@ struct SpeculativeCheckedLoopSpec {
   // support -> whole density returns -inf with zero adjoints). Empty when the
   // distribution has full support.
   std::function<ValueId(Builder&, ValueId iv)> is_outside_support;
+  bool oos_is_scalar = false;
+  bool oos_is_data = false;
   // Emits the per-lane density contribution (scalar F64) for trip `iv`.
-  // Guarded in the hot loop so invalid / out-of-support lanes never throw or
-  // produce NaN/Inf gradients.
+  // May be empty when propto drops all terms (keep == 0) and only checks run.
   std::function<ValueId(Builder&, ValueId iv)> emit_body;
   // Whether the density contribution depends on parameters (kStaticVar).
   bool is_var = false;
@@ -492,6 +503,19 @@ struct SpeculativeCheckedLoopSpec {
 //        directly, 100% eligible for kForBlock / kForChunkReduce SIMD lowering.
 void emit_speculative_checked_block_loop(
     Builder& b, const SpeculativeCheckedLoopSpec& spec);
+
+// Prep-time Data-Partitioning pass (M4):
+// For a For(0, N-1) loop (N >= 16, n_out == 0, no Reject/FatalError/Print/Rng)
+// whose body has a Stage::Data boolean predicate cond(iv) gating a Select (or
+// pure If) where at least one arm performs heavy transcendental ops unique to
+// that arm, evaluates cond(iv) over 0..N-1 at prep time:
+//   - If one partition is empty, folds cond to constant true/false in-place.
+//   - Otherwise emits two dense For loops over 0..N_true-1 and 0..N_false-1
+//     using constant int32 index arrays idx_true / idx_false in m.pool.
+// Returns the number of loops partitioned or folded.
+int pass_partition_data_select_loops(Module& m, uint32_t fn_idx,
+                                     const PassOptions& opt = {},
+                                     PassStats* stats = nullptr);
 
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
 // (already differentiated) are left alone.
