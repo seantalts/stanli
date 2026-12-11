@@ -8615,8 +8615,7 @@ LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
 
 // stanlir_passes.cpp: a long Gather of an active real
 // container at constant in-range indices becomes a call of OP_GATHER.
-int pass_gather_kernels(Module& m, uint32_t fn_idx,
-                        FpMode fp_mode = FpMode::Default);
+int pass_gather_kernels(Module& m, uint32_t fn_idx);
 
 namespace {
 
@@ -8727,7 +8726,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     pass_dce_and_cleanup(m, fn);
     stage("lower_pow_int");
   }
-  pass_gather_kernels(m, fn, opt.fp_mode);
+  pass_gather_kernels(m, fn);
   stage("gather_kernels");
 }
 

@@ -6553,7 +6553,8 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     fn put_adj_neg(&mut self, ow: bool, m: Mem, i: Ix, x: Value) {
         if ow {
-            let nx = self.b.ins().fneg(x);
+            let z = self.b.ins().f64const(0.0);
+            let nx = self.b.ins().fsub(z, x);
             self.st(m, i, nx);
         } else {
             self.dec(m, i, x);

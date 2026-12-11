@@ -286,6 +286,7 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
       if (k + L <= n && static_cast<int64_t>(slot(k + 1)) == run &&
           static_cast<int64_t>(slot(k + 2)) == run &&
           static_cast<int64_t>(slot(k + 3)) == run) {
+        const int64_t run_start = k;
         double c[L] = {}, e[L] = {};
         do {
           for (int l = 0; l < L; ++l) two_sum_into(c[l], value(k + l), e[l]);
@@ -295,9 +296,29 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
                  static_cast<int64_t>(slot(k + 2)) == run &&
                  static_cast<int64_t>(slot(k + 3)) == run);
         double sv = slots[run], ce = comp[run];
+        double sv_try = sv, ce_try = ce;
+        bool lane_finite = true;
         for (int l = 0; l < L; ++l) {
-          two_sum_finite_into(sv, c[l], ce);
-          if (std::isfinite(c[l]) && std::isfinite(sv)) ce += e[l];
+          if (!std::isfinite(c[l])) {
+            lane_finite = false;
+            break;
+          }
+          two_sum_finite_into(sv_try, c[l], ce_try);
+          if (!std::isfinite(sv_try)) {
+            lane_finite = false;
+            break;
+          }
+          ce_try += e[l];
+        }
+        if (lane_finite) {
+          sv = sv_try;
+          ce = ce_try;
+        } else {
+          // Strided 4-lane grouping can overflow alternating +/-1e308 before
+          // adjacent terms cancel; replay this run sequentially in original
+          // order.
+          for (int64_t i = run_start; i < k; ++i)
+            two_sum_finite_into(sv, value(i), ce);
         }
         while (k < n && static_cast<int64_t>(slot(k)) == run) {
           two_sum_finite_into(sv, value(k), ce);
@@ -356,12 +377,30 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
     }
     for (int64_t s = 0; s < n_slots; ++s) {
       double total = slots[s], e = comp[s];
+      bool ok = true;
       for (int l = 0; l < L; ++l) {
+        if (!std::isfinite(sum[l * n_slots + s])) {
+          ok = false;
+          break;
+        }
         two_sum_finite_into(total, sum[l * n_slots + s], e);
-        if (std::isfinite(total)) e += error[l * n_slots + s];
+        if (!std::isfinite(total)) {
+          ok = false;
+          break;
+        }
+        e += error[l * n_slots + s];
       }
-      slots[s] = total;
-      comp[s] = e;
+      if (ok) {
+        slots[s] = total;
+        comp[s] = e;
+      } else {
+        double sv = slots[s], ce = comp[s];
+        for (int64_t i = 0; i < n; ++i)
+          if (static_cast<int64_t>(slot(i)) == s)
+            two_sum_finite_into(sv, value(i), ce);
+        slots[s] = sv;
+        comp[s] = ce;
+      }
     }
     return;
   }

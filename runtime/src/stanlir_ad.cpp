@@ -3706,12 +3706,6 @@ void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
     const int64_t in_size = std::max<int64_t>(1, m_.type(in_v).size());
     int64_t per_trip = 1;
     if (s.opcode == OP_GATHER) {
-      if (s.variant == 3 || s.variant == 4) {
-        // Tiled uncompensated gather: pass_gather_kernels already proved
-        // max_mult <= kPlainSumMax across all trips (Default mode) or chose
-        // uncompensated scatter (Fast mode). Never allocate a fold_buffer.
-        continue;
-      }
       if (s.variant == 5) {
         // Tiled compensated gather: at least one element receives >
         // kPlainSumMax terms (or total_visited > kPlainSumMax * in_size).
