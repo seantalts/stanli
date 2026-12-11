@@ -275,7 +275,8 @@ jobs:
         id: build-asan
         timeout-minutes: 45
         run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          # The same size as the asan and san-pr-asan jobs of wheels.yml.
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=1G
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           cmake -B build-asan -DCMAKE_BUILD_TYPE=None \

@@ -19,10 +19,10 @@
 # Windows builds under mingw-w64 (stan-math does not build under MSVC,
 # which is why RStan ships through RTools), exports the C ABI through a
 # .def file, and embeds the exact-source stanc3 compiler archive built natively
-# by stanc-embed-windows into stanli.dll. Source PRs require this build and its
-# compiler prerequisite to catch Windows-only compilation, runtime, and
-# packaging failures before merge. The full Windows development setup matrix
-# runs nightly in dev-setup-windows.yml.
+# by stanc-embed-windows (or restored from its cache) into stanli.dll. Source
+# PRs require this build and its compiler prerequisite to catch Windows-only
+# compilation, runtime, and packaging failures before merge. The full Windows
+# development setup matrix runs nightly in dev-setup-windows.yml.
 name: wheels
 
 on:
@@ -249,6 +249,8 @@ jobs:
         run: python3 tests/test_isa_baseline.py
       - name: Check which cache entries the pruner deletes
         run: python3 tests/test_prune_caches.py
+      - name: Check which ccache files a pull request's delta keeps
+        run: python3 tests/test_ccache_delta.py
       - name: Check each signature replay writes its own seed
         run: python3 tests/test_signature_seed.py
       - name: Check portable build parallelism
@@ -401,6 +403,7 @@ jobs:
         run: python3 -m pip install mpmath==1.3.0
 
       - name: Set up Rust toolchain for Cranelift JIT
+        id: rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo crates
@@ -413,6 +416,15 @@ jobs:
           key: cargo-${{ matrix.plat }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
           restore-keys: cargo-${{ matrix.plat }}-
 
+      # The JIT's compiled dependency crates. Only main saves; the Linux
+      # x86-64 PR build and mac-replay restore these two legs' entries.
+      - name: Restore the JIT's cargo target directory
+        id: cargo-target
+        if: matrix.plat == 'manylinux_2_28_x86_64' || matrix.plat == 'macosx_11_0_arm64'
+        uses: actions/cache/restore@v4
+        with:
+          path: build-rel/rust
+          key: cargo-target-${{ matrix.plat }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
 
       # Everything fetch.sh pulls is pinned by a git SHA, so these two source
       # trees are a pure function of the script. Compiler products under
@@ -444,15 +456,45 @@ jobs:
           setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
+      # Pull requests save only what they add to main's cache, as a delta
+      # (tools/ccache_delta.py). A full PR-scoped archive would hide main's
+      # newer one from every later run of the pull request. On main, the
+      # snapshot tells the trim step below which restored files went unused.
+      - name: Snapshot main's compiler cache
+        id: ccache-snapshot
+        env:
+          MAIN_KEY: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+        run: |
+          python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-build.snapshot"
+          key="ccache-delta-${MAIN_KEY#ccache-}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore this pull request's compiler cache delta
+        id: ccache-delta
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
+          restore-keys: ${{ steps.ccache-snapshot.outputs.prefix }}
+
+      - name: Apply the compiler cache delta
+        if: github.event_name == 'pull_request'
+        run: python3 tools/ccache_delta.py apply .ccache-delta .ccache
+
       - name: Configure and build
         id: build
         run: |
           # $PWD, not github.workspace: inside the manylinux containers the
           # workspace mounts at a different path than the expression gives.
-          # Cap macOS caches at 350M so old object generations do not crowd
-          # GitHub's 10 GB repository cache limit across both macOS runners.
-          ccache_maxsize=600M
-          if [ "$(uname -s)" = Darwin ]; then ccache_maxsize=350M; fi
+          # 350M on macOS arm64 evicted restored objects before the build
+          # used them. Keep 700M equal to mac-replay's, which shares it.
+          case "${{ matrix.plat }}" in
+            macosx_11_0_arm64) ccache_maxsize=700M ;;
+            macosx_10_15_x86_64) ccache_maxsize=350M ;;
+            *) ccache_maxsize=600M ;;
+          esac
           export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE="$ccache_maxsize"
           # The PCH is regenerated after every checkout. Ignore its file times
           # while still hashing header contents, or every PCH consumer misses
@@ -510,14 +552,52 @@ jobs:
           fi
           ccache -s
 
+      # Main only, before saving: this build compiles every target that
+      # readers of this cache build, so files that it did not read are stale.
+      # ccache -c then recounts the size counters; at its default size limit
+      # it deletes nothing.
+      - name: Trim the compiler cache to the files this build used
+        if: github.event_name != 'pull_request' && steps.compiler-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-build.snapshot"
+          CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
+
       # Keep successful compilation when a later test fails, so its retry
       # can reuse these objects instead of rebuilding the whole runtime.
+      # Pull requests save only the delta below.
       - name: Save the completed compiler cache
-        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+
+      - name: Collect the compiler cache delta
+        id: ccache-collect
+        if: github.event_name == 'pull_request' && steps.ccache-delta.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py collect .ccache \
+            "$RUNNER_TEMP/ccache-build.snapshot" .ccache-delta --output "$GITHUB_OUTPUT"
+
+      - name: Save this pull request's compiler cache delta
+        if: >-
+          github.event_name == 'pull_request' &&
+          steps.ccache-collect.outcome == 'success' &&
+          steps.ccache-collect.outputs.files != '0'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
+
+      - name: Save the JIT's cargo target directory
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          steps.cargo-target.outcome == 'success' &&
+          steps.cargo-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build-rel/rust
+          key: ${{ steps.cargo-target.outputs.cache-primary-key }}
 
       # A cached embedded stanc3 object skips the stanc3 checkout, and the
       # stanc3 test suites need its test models at the pinned commit.
@@ -961,6 +1041,33 @@ jobs:
           fi
           test "$(git -C deps/stanc3-src rev-parse HEAD)" = "$STANC3_SRC_SHA"
 
+      # Pull requests save only what they add to main's cache, as a delta
+      # (tools/ccache_delta.py). A full PR-scoped archive would hide main's
+      # newer one from every later run of the pull request.
+      - name: Snapshot main's compiler cache
+        id: ccache-snapshot
+        if: github.event_name == 'pull_request'
+        env:
+          MAIN_KEY: ${{ steps.oracle-cache.outputs.cache-primary-key }}
+        run: |
+          python3 tools/ccache_delta.py snapshot .ccache-oracle "$RUNNER_TEMP/ccache-oracle.snapshot"
+          key="ccache-delta-${MAIN_KEY#ccache-}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore this pull request's compiler cache delta
+        id: ccache-delta
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-oracle-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
+          restore-keys: ${{ steps.ccache-snapshot.outputs.prefix }}
+
+      - name: Apply the compiler cache delta
+        if: github.event_name == 'pull_request'
+        run: python3 tools/ccache_delta.py apply .ccache-oracle-delta .ccache-oracle
+
       - name: Configure and build
         run: |
           export CCACHE_DIR="$PWD/.ccache-oracle" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
@@ -983,13 +1090,30 @@ jobs:
           cmake --build build-oracle -j ${{ github.event_name == 'pull_request' && 3 || 2 }}
 
       # Keep successful compilation when a test fails, so its retry can
-      # reuse these objects.
+      # reuse these objects. Pull requests save only the delta below.
       - name: Save the completed compiler cache
-        if: steps.oracle-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.oracle-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache-oracle
           key: ${{ steps.oracle-cache.outputs.cache-primary-key }}
+
+      - name: Collect the compiler cache delta
+        id: ccache-collect
+        if: github.event_name == 'pull_request' && steps.ccache-delta.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py collect .ccache-oracle \
+            "$RUNNER_TEMP/ccache-oracle.snapshot" .ccache-oracle-delta --output "$GITHUB_OUTPUT"
+
+      - name: Save this pull request's compiler cache delta
+        if: >-
+          github.event_name == 'pull_request' &&
+          steps.ccache-collect.outcome == 'success' &&
+          steps.ccache-collect.outputs.files != '0'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-oracle-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
 
       # test_density_fused carries the stan_math_oracle label, so one call
       # runs it with the tests that need developer switches.
@@ -1014,10 +1138,10 @@ jobs:
   # value it checks. Most CmdStan references and the true values' bounds
   # were recorded there, so without this job such a change could pass its
   # PR checks on Linux and then fail on main.
-  # It builds only stanli_check and restores main's arm64 compiler cache
-  # without saving one, and it runs the replay exactly as the arm64 leg of
-  # build does after merge. Keep its cache key, runner, deployment target
-  # and build flags equal to that leg's, or the cache misses.
+  # It builds only stanli_check on main's arm64 compiler cache plus a delta
+  # of its own, and it runs the replay exactly as the arm64 leg of build
+  # does after merge. Keep its cache keys, ccache size, runner, deployment
+  # target and build flags equal to that leg's, or the caches miss.
   mac-replay:
     name: corpus replay (macosx_11_0_arm64)
     needs: changes
@@ -1047,6 +1171,7 @@ jobs:
 
       # The key that the arm64 leg of build saves on main.
       - name: Restore the compiler cache
+        id: compiler-cache
         uses: actions/cache/restore@v4
         with:
           path: .ccache
@@ -1067,6 +1192,7 @@ jobs:
         run: python3 -m pip install mpmath==1.3.0
 
       - name: Set up Rust toolchain for Cranelift JIT
+        id: rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo crates
@@ -1078,6 +1204,13 @@ jobs:
             ~/.cargo/git/db
           key: cargo-macosx_11_0_arm64-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
           restore-keys: cargo-macosx_11_0_arm64-
+
+      # The entry that the arm64 leg of build saves on main.
+      - name: Restore the JIT's cargo target directory
+        uses: actions/cache/restore@v4
+        with:
+          path: build-rel/rust
+          key: cargo-target-macosx_11_0_arm64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
 
       - name: Restore the vendored dependencies
         uses: actions/cache@v4
@@ -1100,9 +1233,36 @@ jobs:
           setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
+      # Pull requests save only what they add to main's cache, as a delta
+      # (tools/ccache_delta.py). A full PR-scoped archive would hide main's
+      # newer one from every later run of the pull request.
+      - name: Snapshot main's compiler cache
+        id: ccache-snapshot
+        if: github.event_name == 'pull_request'
+        env:
+          MAIN_KEY: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+        run: |
+          python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-mac-replay.snapshot"
+          key="ccache-delta-${MAIN_KEY#ccache-}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore this pull request's compiler cache delta
+        id: ccache-delta
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
+          restore-keys: ${{ steps.ccache-snapshot.outputs.prefix }}
+
+      - name: Apply the compiler cache delta
+        if: github.event_name == 'pull_request'
+        run: python3 tools/ccache_delta.py apply .ccache-delta .ccache
+
       - name: Configure and build stanli_check
         run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=350M
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=700M
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
@@ -1114,6 +1274,23 @@ jobs:
             -DSTANLI_EMBED_STANC=ON
           cmake --build build-rel -j 4 --target stanli_check
           ccache -s
+
+      - name: Collect the compiler cache delta
+        id: ccache-collect
+        if: github.event_name == 'pull_request' && steps.ccache-delta.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py collect .ccache \
+            "$RUNNER_TEMP/ccache-mac-replay.snapshot" .ccache-delta --output "$GITHUB_OUTPUT"
+
+      - name: Save this pull request's compiler cache delta
+        if: >-
+          github.event_name == 'pull_request' &&
+          steps.ccache-collect.outcome == 'success' &&
+          steps.ccache-collect.outputs.files != '0'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
 
       - name: Restore posteriordb (models and data only)
         uses: ./.github/actions/posteriordb
@@ -1263,9 +1440,13 @@ jobs:
   # session startup on each host rather than extrapolating Linux timings.
   r-platform-tests:
     name: R ecosystem (${{ matrix.runtime }})
+    # Named results: windows can succeed after a skipped stanc-embed-windows.
     if: >-
+      !cancelled() &&
       github.event_name != 'pull_request' &&
-      !startsWith(github.ref, 'refs/tags/')
+      !startsWith(github.ref, 'refs/tags/') &&
+      needs.build.result == 'success' &&
+      needs.windows.result == 'success'
     needs: [build, windows]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -1328,6 +1509,49 @@ jobs:
           name: r-first-posterior-${{ matrix.runtime }}
           path: r-first-posterior.csv
 
+  # Looks up the payload that stanc-embed-windows hands to windows. On a hit
+  # both of them skip that job, and windows restores the payload from the
+  # cache. Paths and runner must match the save and restore exactly.
+  embed-probe:
+    name: look up the Windows embedded compiler
+    needs: changes
+    if: >-
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.heavy == 'true')
+    runs-on: windows-2022
+    timeout-minutes: 10
+    outputs:
+      hit: ${{ steps.payload.outputs.cache-hit }}
+      key: ${{ steps.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/pins
+
+      # Without MSYS2 this key cannot hold the CLANG64 compiler fingerprint
+      # that windows-embed-v1 has. The ISO week bounds how long a payload
+      # outlives an MSYS2 toolchain update.
+      - name: Compute the payload key
+        id: key
+        shell: bash
+        env:
+          INPUTS: ${{ hashFiles('compiler/**', 'tools/stanc_embed/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'tools/dev_setup_windows.sh', 'deps/pins.env') }}
+        run: |
+          week=$(date -u +%G-%V)
+          echo "key=windows-embed-payload-v1-$OPAM_VERSION-$OCAML_VERSION-$STANC3_SRC_SHA-$week-$INPUTS" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Look up the payload
+        id: payload
+        uses: actions/cache/restore@v4
+        with:
+          lookup-only: true
+          path: |
+            deps/stanc3/stanc.exe
+            deps/stanc3/stanc.src
+            deps/stanc3/embed/
+          key: ${{ steps.key.outputs.key }}
+
   # Build the embedded stanc3 archive (deps/stanc3/embed/<key>/) and stock
   # stanc.exe natively, as tools/dev_setup.sh does on a developer's machine:
   # an MSYS2 CLANG64 toolchain plus a native opam switch. win_amd64 links it
@@ -1338,11 +1562,12 @@ jobs:
   # same MSYS2, opam, and stanc3 caches.
   stanc-embed-windows:
     name: build Windows embedded compiler
-    needs: changes
+    needs: [changes, embed-probe]
     if: >-
       !startsWith(github.ref, 'refs/tags/') &&
       (github.event_name != 'pull_request' ||
-       needs.changes.outputs.heavy == 'true')
+       needs.changes.outputs.heavy == 'true') &&
+      needs.embed-probe.outputs.hit != 'true'
     runs-on: windows-2022
     timeout-minutes: 120
     env:
@@ -1466,15 +1691,32 @@ jobs:
             deps/stanc3/stanc.src
             deps/stanc3/embed/
 
+      - name: Save the payload for embed-probe
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            deps/stanc3/stanc.exe
+            deps/stanc3/stanc.src
+            deps/stanc3/embed/
+          key: ${{ needs.embed-probe.outputs.key }}
+
   # Source PRs require the same Windows wheel build, CTest suite, and installed
   # Python checks that main and manual runs exercise.
   windows:
     name: win_amd64
-    needs: [changes, stanc-embed-windows]
+    needs: [changes, embed-probe, stanc-embed-windows]
+    # stanc-embed-windows is skipped when embed-probe found its payload, and
+    # a skipped need skips this job unless the condition names the results.
     if: >-
+      !cancelled() &&
       !startsWith(github.ref, 'refs/tags/') &&
       (github.event_name != 'pull_request' ||
-       needs.changes.outputs.heavy == 'true')
+       needs.changes.outputs.heavy == 'true') &&
+      needs.changes.result == 'success' &&
+      needs.embed-probe.result == 'success' &&
+      (needs.stanc-embed-windows.result == 'success' ||
+       (needs.stanc-embed-windows.result == 'skipped' &&
+        needs.embed-probe.outputs.hit == 'true'))
     runs-on: windows-2022
     timeout-minutes: 90
     defaults:
@@ -1532,7 +1774,8 @@ jobs:
           echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
 
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        id: compiler-cache
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: >-
@@ -1548,7 +1791,19 @@ jobs:
           git -C deps/stanc3-src sparse-checkout set test/integration
           git -C deps/stanc3-src checkout -q --detach "$STANC3_SRC_SHA"
 
+      - name: Restore the embedded compiler and stock stanc
+        if: needs.embed-probe.outputs.hit == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/stanc3/stanc.exe
+            deps/stanc3/stanc.src
+            deps/stanc3/embed/
+          key: ${{ needs.embed-probe.outputs.key }}
+          fail-on-cache-miss: true
+
       - name: Install the embedded compiler and stock stanc
+        if: needs.embed-probe.outputs.hit != 'true'
         uses: actions/download-artifact@v4
         with:
           name: windows-embedded-compiler
@@ -1564,6 +1819,7 @@ jobs:
           ./deps/stanc3/stanc.exe --version
 
       - name: Set up Rust toolchain for Windows MinGW
+        id: rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
@@ -1578,9 +1834,46 @@ jobs:
           key: cargo-win_amd64-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
           restore-keys: cargo-win_amd64-
 
-      - name: Configure, build, test
+      # The JIT's compiled dependency crates, saved only on main. The cargo
+      # test below uses its own target directory and is not cached.
+      - name: Restore the JIT's cargo target directory
+        id: cargo-target
+        uses: actions/cache/restore@v4
+        with:
+          path: build-rel/rust
+          key: cargo-target-win_amd64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
+
+      # Pull requests save only what they add to main's cache, as a delta
+      # (tools/ccache_delta.py). A full PR-scoped archive would hide main's
+      # newer one from every later run of the pull request. On main, the
+      # snapshot tells the trim step below which restored files went unused.
+      - name: Snapshot main's compiler cache
+        id: ccache-snapshot
+        env:
+          MAIN_KEY: ${{ steps.compiler-cache.outputs.cache-primary-key }}
         run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          python tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-windows.snapshot"
+          key="ccache-delta-${MAIN_KEY#ccache-}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore this pull request's compiler cache delta
+        id: ccache-delta
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
+          restore-keys: ${{ steps.ccache-snapshot.outputs.prefix }}
+
+      - name: Apply the compiler cache delta
+        if: github.event_name == 'pull_request'
+        run: python tools/ccache_delta.py apply .ccache-delta .ccache
+
+      - name: Configure and build
+        run: |
+          # 900M: one build filled the old 600M cap.
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=900M
           ccache -z
           # The MSYS2 shell does not inherit the runner's PATH, so name
           # rustup's directory. An explicit STANLI_ENABLE_JIT=ON makes a
@@ -1598,6 +1891,34 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-rel -j4
           ccache -s
+
+      - name: Collect the compiler cache delta
+        id: ccache-collect
+        if: github.event_name == 'pull_request' && steps.ccache-delta.outputs.cache-hit != 'true'
+        run: |
+          python tools/ccache_delta.py collect .ccache \
+            "$RUNNER_TEMP/ccache-windows.snapshot" .ccache-delta --output "$GITHUB_OUTPUT"
+
+      - name: Save this pull request's compiler cache delta
+        if: >-
+          github.event_name == 'pull_request' &&
+          steps.ccache-collect.outcome == 'success' &&
+          steps.ccache-collect.outputs.files != '0'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
+
+      - name: Save the JIT's cargo target directory
+        if: github.ref == 'refs/heads/main' && steps.cargo-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build-rel/rust
+          key: ${{ steps.cargo-target.outputs.cache-primary-key }}
+
+      - name: Tests
+        run: |
+          export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
           ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure
 
       # ctest hides the output of a passing test. These lines give the distance
@@ -1685,6 +2006,24 @@ jobs:
         with:
           name: r-oracle-cli-windows-x86_64
           path: r-oracle-cli/
+
+      # Main only, before saving: this build compiles every target that
+      # readers of this cache build, so files that it did not read are stale.
+      # ccache -c then recounts the size counters; at its default size limit
+      # it deletes nothing.
+      - name: Trim the compiler cache to the files this build used
+        if: github.event_name != 'pull_request' && steps.compiler-cache.outputs.cache-hit != 'true'
+        run: |
+          python tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-windows.snapshot"
+          CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
+
+      # Last, and only when every step passed, as actions/cache did here.
+      - name: Save the completed compiler cache
+        if: github.event_name != 'pull_request' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
   # The sanitizer builds do not embed stanc, but their CTest suites include
   # the source-level lit cases, which need the stock stanc of the shared
@@ -1872,7 +2211,8 @@ jobs:
         id: asan_build
         run: |
           which ccache || sudo apt-get install -y ccache
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          # 1G: at 600M one build overran the cap and evicted restored objects.
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=1G
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           # -O1 -g1, and every number here was read off a failed run's
@@ -2050,9 +2390,14 @@ jobs:
             "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
           install -m 755 browser-compilers/stanli_compiler_cli \
             deps/stanc3/stanli-compile
+      # For the trim step below. san-pr-tsan reads this cache and builds
+      # the same target with the same flags.
+      - name: Snapshot main's compiler cache
+        run: python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-tsan.snapshot"
       - name: Build with -fsanitize=thread
         run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=300M
+          # 900M: one build wrote over twice the old 300M cap.
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=900M
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           cmake -B build-tsan -DCMAKE_BUILD_TYPE=None \
@@ -2065,6 +2410,11 @@ jobs:
             -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
           cmake --build build-tsan -j4 --target stanli_tsan_tests
           ccache -s
+      - name: Trim the compiler cache to the files this build used
+        if: github.event_name != 'pull_request' && steps.tsan-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-tsan.snapshot"
+          CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
       - name: Save the completed compiler cache
         if: steps.tsan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -2079,7 +2429,8 @@ jobs:
   # Fast PR-time sanitizer gates: run the focused StanLIR + runtime unit-test
   # suite under ASan+UBSan (san_pr) and the threaded suite under TSan with JIT
   # enabled (tsan_threaded) in parallel on PRs touching runtime/Rust/build/codegen.
-  # Each restores main's warm compiler cache without saving.
+  # Each restores main's warm compiler cache and saves only its own delta.
+  # Keep each ccache size equal to its main job's.
   san-pr-asan:
     name: fast PR ASan+UBSan (san_pr)
     needs: [changes, stanc-linux, browser-compiler]
@@ -2142,15 +2493,40 @@ jobs:
           sudo mkswap /mnt/swapfile-asan
           sudo swapon /mnt/swapfile-asan
       - name: Restore the ASan compiler cache
+        id: asan-cache
         uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: >-
             ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-
+      - name: Snapshot main's compiler cache
+        id: ccache-snapshot
+        if: github.event_name == 'pull_request'
+        env:
+          MAIN_KEY: ${{ steps.asan-cache.outputs.cache-primary-key }}
+        run: |
+          python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-san-pr-asan.snapshot"
+          key="ccache-delta-${MAIN_KEY#ccache-}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore this pull request's compiler cache delta
+        id: ccache-delta
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
+          restore-keys: ${{ steps.ccache-snapshot.outputs.prefix }}
+
+      - name: Apply the compiler cache delta
+        if: github.event_name == 'pull_request'
+        run: python3 tools/ccache_delta.py apply .ccache-delta .ccache
+
       - name: Build san_pr targets under ASan+UBSan
         run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=1G
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           cmake -B build-asan -DCMAKE_BUILD_TYPE=None \
@@ -2166,6 +2542,22 @@ jobs:
           # 16 GB runners when compiling ASan+UBSan density/test shards.
           cmake --build build-asan -j2 --target stanli_san_pr_tests
           ccache -s
+      - name: Collect the compiler cache delta
+        id: ccache-collect
+        if: github.event_name == 'pull_request' && steps.ccache-delta.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py collect .ccache \
+            "$RUNNER_TEMP/ccache-san-pr-asan.snapshot" .ccache-delta --output "$GITHUB_OUTPUT"
+
+      - name: Save this pull request's compiler cache delta
+        if: >-
+          github.event_name == 'pull_request' &&
+          steps.ccache-collect.outcome == 'success' &&
+          steps.ccache-collect.outputs.files != '0'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
       - name: ctest (ASan+UBSan san_pr)
         run: >-
           ctest --test-dir build-asan --timeout 600 --parallel "$(nproc)"
@@ -2241,15 +2633,40 @@ jobs:
           install -m 755 browser-compilers/stanli_compiler_cli \
             deps/stanc3/stanli-compile
       - name: Restore the TSan compiler cache
+        id: tsan-cache
         uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: >-
             ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-
+      - name: Snapshot main's compiler cache
+        id: ccache-snapshot
+        if: github.event_name == 'pull_request'
+        env:
+          MAIN_KEY: ${{ steps.tsan-cache.outputs.cache-primary-key }}
+        run: |
+          python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-san-pr-tsan.snapshot"
+          key="ccache-delta-${MAIN_KEY#ccache-}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore this pull request's compiler cache delta
+        id: ccache-delta
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
+          restore-keys: ${{ steps.ccache-snapshot.outputs.prefix }}
+
+      - name: Apply the compiler cache delta
+        if: github.event_name == 'pull_request'
+        run: python3 tools/ccache_delta.py apply .ccache-delta .ccache
+
       - name: Build tsan_threaded targets under TSan (JIT on)
         run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=300M
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=900M
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           cmake -B build-tsan -DCMAKE_BUILD_TYPE=None \
@@ -2262,6 +2679,22 @@ jobs:
             -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
           cmake --build build-tsan -j4 --target stanli_tsan_tests
           ccache -s
+      - name: Collect the compiler cache delta
+        id: ccache-collect
+        if: github.event_name == 'pull_request' && steps.ccache-delta.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py collect .ccache \
+            "$RUNNER_TEMP/ccache-san-pr-tsan.snapshot" .ccache-delta --output "$GITHUB_OUTPUT"
+
+      - name: Save this pull request's compiler cache delta
+        if: >-
+          github.event_name == 'pull_request' &&
+          steps.ccache-collect.outcome == 'success' &&
+          steps.ccache-collect.outputs.files != '0'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-delta
+          key: ${{ steps.ccache-snapshot.outputs.key }}
       - name: ctest (TSan tsan_threaded)
         run: >-
           ctest --test-dir build-tsan --timeout 600 --parallel "$(nproc)"
@@ -2700,12 +3133,13 @@ jobs:
   # source PRs, and the macOS replay for PRs that can change its values.
   # Docs-only PRs require static checks and the expected skips; unexpected
   # failures, cancellations, missing scope, or skips must not pass this gate.
+  # stanc-embed-windows may be skipped only when embed-probe found its payload.
   pr-gate:
     name: manylinux_2_28_x86_64
     if: always() && github.event_name == 'pull_request'
     needs: [changes, static_checks, build, oracle, mac-replay, san-pr-asan,
             san-pr-tsan, windows, browser-compiler, r-tests,
-            stanc-embed-windows]
+            embed-probe, stanc-embed-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -2726,6 +3160,8 @@ jobs:
           COMPILER_RESULT: ${{ needs.browser-compiler.result }}
           R_RESULT: ${{ needs.r-tests.result }}
           WINDOWS_EMBED_RESULT: ${{ needs.stanc-embed-windows.result }}
+          EMBED_PROBE_RESULT: ${{ needs.embed-probe.result }}
+          EMBED_PROBE_HIT: ${{ needs.embed-probe.outputs.hit }}
         run: |
           test "$CHANGE_RESULT" = success
           test "$STATIC_RESULT" = success
@@ -2759,13 +3195,20 @@ jobs:
             test "$WINDOWS_RESULT" = skipped
             test "$COMPILER_RESULT" = skipped
             test "$WINDOWS_EMBED_RESULT" = skipped
+            test "$EMBED_PROBE_RESULT" = skipped
           elif [ "$HEAVY" = true ]; then
             test "$BUILD_RESULT" = success
             test "$ORACLE_RESULT" = success
             test "$WINDOWS_RESULT" = success
             test "$COMPILER_RESULT" = success
             test "$R_RESULT" = success
-            test "$WINDOWS_EMBED_RESULT" = success
+            test "$EMBED_PROBE_RESULT" = success
+            # A cached payload is the only reason to skip the compiler build.
+            case "$WINDOWS_EMBED_RESULT" in
+              success) ;;
+              skipped) test "$EMBED_PROBE_HIT" = true ;;
+              *) exit 1 ;;
+            esac
           else
             test "$HEAVY" = false
             test "$BUILD_RESULT" = skipped
@@ -2774,6 +3217,7 @@ jobs:
             test "$COMPILER_RESULT" = skipped
             test "$R_RESULT" = skipped
             test "$WINDOWS_EMBED_RESULT" = skipped
+            test "$EMBED_PROBE_RESULT" = skipped
           fi
 
   # The public demo: web/ plus the runtime and compiler artifacts, deployed
@@ -3324,7 +3768,17 @@ jobs:
   # prerelease and only the newest one is kept. Main runs share one
   # concurrency group without cancelling, so two of these never overlap.
   dev-runtime-release:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # Named results: windows can succeed after a skipped stanc-embed-windows.
+    if: >-
+      !cancelled() &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      needs.static_checks.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.oracle.result == 'success' &&
+      needs.windows.result == 'success' &&
+      needs.wasm-webr.result == 'success' &&
+      needs.r-tests.result == 'success' &&
+      needs.r-platform-tests.result == 'success'
     needs: [static_checks, build, oracle, windows, wasm-webr, r-tests, r-platform-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 30

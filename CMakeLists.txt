@@ -1319,8 +1319,9 @@ endif()
 # DEBUG_SWITCHES_ONLY: every case of the test sets a developer switch, so a
 # build without the switches compiles it but does not register it.
 function(stanli_add_test NAME)
-  cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED;DEBUG_SWITCHES_ONLY" "" "ARGS")
-  add_executable(${NAME} tests/${NAME}.cpp
+  cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED;DEBUG_SWITCHES_ONLY" ""
+                        "ARGS;SOURCES")
+  add_executable(${NAME} tests/${NAME}.cpp ${_test_SOURCES}
     $<TARGET_OBJECTS:stanli_tbb_stub>)
   add_dependencies(${NAME} stanli_mir_fixtures)
   target_link_libraries(${NAME} PRIVATE ${STANLI_TEST_RUNTIME_TARGET})
@@ -1941,7 +1942,10 @@ add_test(NAME test_stanlir_stage COMMAND test_stanlir_stage
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 stanli_add_test(test_micro)
-stanli_add_test(test_stdlib_density)
+stanli_add_test(test_stdlib_density SOURCES
+  tests/test_stdlib_density_part1.cpp tests/test_stdlib_density_part2.cpp
+  tests/test_stdlib_density_part3.cpp tests/test_stdlib_density_part4.cpp
+  tests/test_stdlib_density_part5.cpp)
 if(STANLI_STAN_DENSITY_ORACLE)
   stanli_add_test(test_density_fused OPTIMIZED)
   # CI selects the tests of an oracle build by label (ctest -L).
