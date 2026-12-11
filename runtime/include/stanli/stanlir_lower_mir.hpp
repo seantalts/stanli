@@ -322,6 +322,7 @@ struct MirIslandOptions {
 struct ModelPasses {
   bool enabled = true;
   bool fast_math = false;  // FpMode::Fast and the sufficient-statistic collapse
+  bool cse_regroup = false;  // PassOptions::cse_regroup
   bool vectorize_for_interp = false;
   // STANLI_DUMP_PASSES-style hook: called with each stage's name after it
   // runs (may be empty).

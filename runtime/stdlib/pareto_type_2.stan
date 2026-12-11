@@ -38,6 +38,12 @@ functions {
     return -log(lambda);
   }
   real pareto_type_2_t3(real y, real mu, real lambda, real alpha) {
-    return -(alpha + 1) * log1p((y - mu) * inv(lambda));
+    real d = y - mu;
+    real dbl_max = 1.7976931348623157e308;
+    real u_raw = d / lambda;
+    real d_norm = u_raw > dbl_max ? lambda : d;
+    real lp_norm = log1p(d_norm / lambda);
+    real lp_ovf = log(lambda + d) - log(lambda);
+    return -(alpha + 1) * (u_raw > dbl_max ? lp_ovf : lp_norm);
   }
 }

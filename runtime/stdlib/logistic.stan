@@ -30,7 +30,7 @@ functions {
     // Stan Math's -z - 2 log1p_exp(-z), z = (y - mu) / sigma, is even in z:
     // at |z| it is log1p_exp's own branch for a negative argument, and it
     // is -inf rather than inf - inf where z overflows to -inf.
-    real z = abs(y - mu) * inv(sigma);
+    real z = abs(y - mu) / sigma;
     return -z - 2 * log1p(exp(-z));
   }
 }

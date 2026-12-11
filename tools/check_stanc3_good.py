@@ -20,6 +20,7 @@ import gzip
 import hashlib
 import json
 import lzma
+import math
 import os
 import pathlib
 import re
@@ -225,13 +226,19 @@ def accepted(status):
     return not (values and all(v != v for v in values))
 
 
-def compare_values(want, got, field, labels=None):
+def compare_values(want, got, field, labels=None,
+                   cmdstan_nan_zero_indices=None):
     """Mismatch descriptions for two lists of value strings."""
     if len(want) != len(got):
         return [f"{field} width CmdStan {len(want)}, stanli {len(got)}"]
     out = []
     for i, (a, b) in enumerate(zip(want, got)):
-        rel, _ = pair_dev(float(a), float(b))
+        fa, fb = float(a), float(b)
+        if (cmdstan_nan_zero_indices and i >= 1 and
+                i in cmdstan_nan_zero_indices and
+                math.isnan(fa) and fb == 0.0):
+            continue
+        rel, _ = pair_dev(fa, fb)
         if rel > MAX_REL:
             label = labels[i] if labels else str(i)
             out.append(f"{field}[{label}] stanli={b} CmdStan={a} "
@@ -268,7 +275,7 @@ def with_status(got, status, k):
     return got
 
 
-def point_verdict(want, got):
+def point_verdict(want, got, cmdstan_nan_zero_indices=None):
     """(verdict, details) for one point. want is the reference entry."""
     status = got["status"] if got else None
     if "threw" not in want and not accepted(("OK", want["lp_grad"])):
@@ -290,7 +297,9 @@ def point_verdict(want, got):
     if not accepted(status):
         return "one_side_threw", ["stanli returned all-NaN",
                                   "CmdStan returned values"]
-    details = compare_values(want["lp_grad"], status[1], "lp_grad")
+    details = compare_values(
+        want["lp_grad"], status[1], "lp_grad",
+        cmdstan_nan_zero_indices=cmdstan_nan_zero_indices)
     wa_want, wa_got = want.get("wa"), got.get("wa")
     if wa_want is not None:
         if "threw" in wa_want:
@@ -321,12 +330,17 @@ def point_verdict(want, got):
     return ("mismatch" if details else "ok"), details
 
 
-def classify(ref, run, unstable=(), status=None):
+def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
     """(status, points, details) for one model.
 
     A value mismatch at a point in `unstable` counts as agreement: the
     overrides' `platform_dependent` points, where CmdStan's own answer
-    depends on the platform's libm and long double.
+    depends on the platform's libm and long double. For a point in
+    `cmdstan_nan_grad` (mapping point str -> list of lp_grad indices >= 1),
+    an exact 0.0 stanli gradient entry at a listed index counts as agreement
+    where CmdStan produced NaN (e.g. erfc underflow to 0/0 on an unread
+    transformed parameter), while lp, unlisted or non-NaN gradients, non-zero
+    values and write_array are still checked strictly.
 
     status is one of the status groups above; points maps each non-ok point
     to its verdict when the status is "points". `run` is (returncode, stdout,
@@ -377,8 +391,11 @@ def classify(ref, run, unstable=(), status=None):
         want = ref["points"][str(k)]
         if "values" in want.get("wa", {}) and "names" not in want["wa"]:
             want = dict(want, wa=dict(want["wa"], names=ref["wa_names"]))
+        nan_zero = (set(cmdstan_nan_grad.get(str(k), ()))
+                    if cmdstan_nan_grad else None)
         verdict, why = point_verdict(
-            want, with_status(parsed["points"].get(k), records, k))
+            want, with_status(parsed["points"].get(k), records, k),
+            cmdstan_nan_zero_indices=nan_zero)
         if verdict == "mismatch" and str(k) in unstable:
             verdict, why = "ok", []
         verdicts[k] = verdict
@@ -446,9 +463,10 @@ def replay_one(path, ctx):
             records = check_status.read(status_file)
     else:
         records = check_status.CheckStatus()
-    status, points, details = classify(ref, run, set(
-        ctx["overrides"].get(path, {}).get("platform_dependent", ())),
-        records)
+    override = ctx["overrides"].get(path, {})
+    status, points, details = classify(
+        ref, run, set(override.get("platform_dependent", ())), records,
+        override.get("cmdstan_nan_grad"))
     problem = ledger_verdict(status, points, entry)
     ctx["seconds"][path] = time.monotonic() - started
     return path, status, points, details, problem

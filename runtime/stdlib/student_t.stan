@@ -36,10 +36,11 @@ functions {
     }
   }
   real student_t_t1(real y, real nu, real mu, real sigma) {
-    // log1p of the scaled square over nu, as Stan Math: for large nu,
-    // 1 + x would round x away.
-    real z = (y - mu) * inv(sigma);
-    return -(0.5 * nu + 0.5) * log1p(square(z) * inv(nu));
+    // Scale z by sqrt(nu) before squaring so subnormal nu cannot overflow
+    // the division pullback before the square pullback multiplies by 0.
+    real z = (y - mu) / sigma;
+    real u = z / sqrt(nu);
+    return -(0.5 * nu + 0.5) * log1p(square(u));
   }
   real student_t_t2() {
     return -0.572364942924700087071713675676529355824;  // -log(sqrt(pi))

@@ -154,6 +154,19 @@ everywhere. A value mismatch at those points counts as agreement; a throw
 on one side still fails. Use it only with the mechanism named in the
 note.
 
+`"cmdstan_nan_grad": {"4": [1, 3, 9, 15]}` maps each point to the
+gradient components it waives, as indices into the reference's `lp_grad`
+row (entry 0 is `lp`, so components start at 1), where
+CmdStan's reference gradient is `NaN` because of an intermediate underflow
+(such as `erfc` underflowing to 0 on an unread transformed parameter, which
+propagates `0 * (0/0) = NaN`) while stanli's asymptotic form stays finite.
+At a listed point, only the listed components may differ from the
+reference, and only where CmdStan recorded `NaN` and stanli's entry is
+exactly `0.0`; any other stanli value there (another finite number, `NaN`
+or an infinity) is a mismatch. `lp`, every unlisted component, every
+listed component that CmdStan did not record as `NaN`, and `write_array`
+are still checked strictly.
+
 ## Recording
 
 Recording needs the pinned CmdStan in `deps/cmdstan`. Nothing else in the

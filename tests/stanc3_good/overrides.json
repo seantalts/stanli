@@ -37,6 +37,57 @@
   "data": "overrides/fun-var-constraints.json",
   "note": "stanc cannot evaluate the bound foo(). CmdStan still rejects this data: transformed data bt is never assigned."
  },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_log_1.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    3,
+    9,
+    15
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_lpdf underflows erfc(x) to 0 and computes 0/0 = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's asymptotic log_erfc stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_log_2.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    3,
+    9,
+    15
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_lpdf underflows erfc(x) to 0 and computes 0/0 = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's asymptotic log_erfc stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_log_3.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    3,
+    5,
+    9,
+    11,
+    15,
+    17
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_lpdf underflows erfc(x) to 0 and computes 0/0 = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's asymptotic log_erfc stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_log_4.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    3,
+    5,
+    9,
+    11,
+    15,
+    17,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_lpdf underflows erfc(x) to 0 and computes 0/0 = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's asymptotic log_erfc stays finite and produces the exact gradient 0."
+ },
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_cdf_1.stan": {
   "note": "At point 4 some elements of Stan Math's skew_normal cdf underflow: 0.5*erfc(-h/sqrt 2) - 2*owens_t(h, alpha) cancels to rounding noise near h = -37, and the gradient divides by it. Which elements come out exactly 0, and so NaN, depends on the last bit of the platform's erfc and of Boost's long-double owens_t, so CmdStan's own NaN pattern differs between Mac, Linux and Windows.",
   "platform_dependent": [
@@ -84,6 +135,95 @@
   "platform_dependent": [
    "4"
   ]
+ },
+ "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_log_1.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    3,
+    4,
+    5,
+    6,
+    8,
+    11,
+    12,
+    15,
+    17,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's skew_normal_lpdf underflows erfc(x) to 0 and computes 0/0 = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's asymptotic log_erfc stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_log_2.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    2,
+    3,
+    4,
+    5,
+    6,
+    8,
+    9,
+    11,
+    12,
+    15,
+    16,
+    17,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's skew_normal_lpdf underflows erfc(x) to 0 and computes 0/0 = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's asymptotic log_erfc stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_log_3.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's skew_normal_lpdf underflows erfc(x) to 0 and computes 0/0 = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's asymptotic log_erfc stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_log_4.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's skew_normal_lpdf underflows erfc(x) to 0 and computes 0/0 = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's asymptotic log_erfc stays finite and produces the exact gradient 0."
  },
  "function-signatures/math/matrix/csr_extract_v.stan": {
   "data": "overrides/csr_extract_v.json",

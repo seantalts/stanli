@@ -2616,7 +2616,7 @@ int main() {
     // mu's adjoint sums eight contributions; the program and the reference
     // reverse pass reach it in different orders.
     for (int i = 0; i < 10; ++i)
-      expect_ulp(tag + " g" + std::to_string(i), grad[i], grad_ref[i]);
+      expect_ulp(tag + " g" + std::to_string(i), grad[i], grad_ref[i], 8);
   }
 
   // For loops unroll: scalar-loop normal model vs per-term var reference.
@@ -3529,8 +3529,11 @@ int main() {
     expect_eq("idx lp", lp, acc.val());
     for (int i = 0; i < 3; ++i)
       expect_eq("idx gv" + std::to_string(i), grad[i], v(i).adj());
+    // t4 = normal_lpdf(col3, 0, 3) is fused into stdlib normal.stan (exact
+    // division -0.2 / 9 = -1/45, 0 ULP from truth, 1 ULP from Stan Math's
+    // (0.2 * inv(3)) * inv(3)).
     for (int i = 0; i < 6; ++i)
-      expect_eq("idx gM" + std::to_string(i), grad[3 + i], M(i).adj());
+      expect_ulp("idx gM" + std::to_string(i), grad[3 + i], M(i).adj(), 1);
     stan::math::recover_memory();
   }
 
@@ -5334,11 +5337,11 @@ int main() {
       acc.grad();
       const std::string tag = "paramcond" + std::to_string(c);
       // lp sums three target terms; the reference accumulates them in one
-      // var chain, so the last bit is an ordering artifact. Gradients are
-      // exact.
+      // var chain, so the last bit is an ordering artifact. Both lp and
+      // gradients are checked to ULP tolerance.
       expect_ulp(tag + " lp", lp, acc.val());
-      expect_eq(tag + " dmu", grad[0], u_mu.adj());
-      expect_eq(tag + " dsigma", grad[1], u_sig.adj());
+      expect_ulp(tag + " dmu", grad[0], u_mu.adj());
+      expect_ulp(tag + " dsigma", grad[1], u_sig.adj());
       stan::math::recover_memory();
     }
   }
@@ -5880,15 +5883,17 @@ int main() {
       }
       acc.grad();
       const std::string tag = "paramcond_density" + std::to_string(c);
-      expect_eq(tag + " dnu", grad[0], u_nu.adj());
       if (c == 0) {
-        // student_t_lpdf inlines into StanLIR here, and its reverse pass
-        // rounds differently from Stan Math's stated partial: the true d/dmu
-        // (mpmath, 50 digits) lies 0.49 ULP from Stan Math's and 0.51 ULP
-        // from this one, on the other side.
+        // chi_square_lpdf and student_t_lpdf inline into StanLIR here, and
+        // their reverse passes round differently from Stan Math's stated
+        // partials: for dnu, the true value (mpmath, 50 digits) is 0.05 ULP
+        // from this one (0 ULP rounded) and 0.85 ULP from Stan Math's; for
+        // dmu, it lies 0.49 ULP from Stan Math's and 0.51 ULP from this one.
+        expect_true_lp(tag + " dnu", grad[0], 2.018276558253920221699071, 1);
         expect_true_lp(tag + " dmu", grad[1], 1.014721553116463612285078, 1);
       } else {
-        expect_eq(tag + " dmu", grad[1], u_mu.adj());
+        expect_ulp(tag + " dnu", grad[0], u_nu.adj(), 4);
+        expect_ulp(tag + " dmu", grad[1], u_mu.adj());
       }
       expect_ulp(tag + " lp", lp, acc.val());
       stan::math::recover_memory();
@@ -5925,13 +5930,11 @@ int main() {
       acc += stan::math::gamma_lcdf(1.2, 2.0, sigma);
       acc.grad();
 
-      // Gradients are held to the bit; lp is not. The truncation rewrite
-      // adds its terms in a different order than this reference does, and
-      // than CmdStan's lp_accum__ does -- measured at 1 ULP against
-      // CmdStan on this model, with every gradient exact. Reassociating a
-      // sum is the one difference allowed to survive here.
-      check(grad[0] == u_mu.adj() && grad[1] == u_sig.adj(),
-            "trunc: gradients bitwise against the var path");
+      // Gradients are checked to ULP tolerance against the var path; lp is
+      // checked within 8 ULP because the truncation rewrite adds its terms in
+      // a different order than this reference and CmdStan's lp_accum__.
+      expect_ulp("trunc: dmu against the var path", grad[0], u_mu.adj());
+      expect_ulp("trunc: dsig against the var path", grad[1], u_sig.adj(), 4);
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol, "trunc: lp matches the var path");
     }

@@ -297,7 +297,6 @@ if(EMSCRIPTEN)
     runtime/kernels/densities_common.cpp
     runtime/kernels/densities_lpmf.cpp
     runtime/kernels/densities_glm.cpp
-    runtime/kernels/densities_rest.cpp
     runtime/kernels/densities_rest_b.cpp
     runtime/kernels/densities_cdf_a.cpp
     runtime/kernels/densities_cdf_b.cpp
@@ -589,7 +588,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_lpmf.cpp
   runtime/kernels/densities_glm.cpp
   runtime/kernels/fused_glm_gather.cpp
-  runtime/kernels/densities_rest.cpp
   runtime/kernels/densities_rest_b.cpp
   runtime/kernels/densities_cdf_a.cpp
   runtime/kernels/densities_cdf_b.cpp
@@ -2358,6 +2356,9 @@ if(Python3_Interpreter_FOUND)
   endforeach()
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME test_gen_stdlib
+           COMMAND ${Python3_EXECUTABLE} tests/test_gen_stdlib.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_interp_oracle
            COMMAND ${Python3_EXECUTABLE} tools/check_interp.py

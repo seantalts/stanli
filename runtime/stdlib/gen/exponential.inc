@@ -178,9 +178,10 @@ struct exponential_lpdf_family {
   }
   // exponential_element_2, 1 ops once per call
   template <bool kGrad>
-  static void v1_prologue(const double* x, double* pre) {
+  static bool v1_prologue(const double* x, double* pre) {
     const double v5 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[1]);
     pre[0] = v5;
+    return true;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
@@ -235,9 +236,7 @@ struct exponential_lpdf_family {
       const double v10 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[0])) : 0.0;
       if (act & 0x1u) g[0] += 1.0 * v6;
       if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, x[1], v6, v10, g[1]);
-      const double v11 = (act & 0x2u) ? (ir::unary_value_of<(ir::UnaryOp)24>(0u, x[1])) : 0.0;
-      const double v12 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v11)) : 0.0;
-      if (act & 0x2u) g[1] += v12;
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v5, 1.0, g[1]);
     } else {
       (void)g;
     }
@@ -256,16 +255,12 @@ struct exponential_lpdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v10 = 0.0;
-      [[maybe_unused]] double v11 = 0.0;
-      [[maybe_unused]] double v12 = 0.0;
       v6[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[1][i]);
       const double v8 = (v6[i]) * (xb[0][i]) + (v5[i]);
       lpb[i] = v8;
       if constexpr (kGrad) v10 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[0][i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v6[i], v10, gb[1][i]);
-      if constexpr (kGrad) v11 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[1][i]);
-      if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v11);
-      if constexpr (kGrad) gb[1][i] += v12;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v5[i], 1.0, gb[1][i]);
     }
     if (act & 1u) {
       STANLI_LANES
@@ -284,9 +279,7 @@ struct exponential_lpdf_family {
     if constexpr (kGrad) {
       double a5 = 0.0;
       if (act & 0x2u) a5 += 1.0;
-      const double v7 = (act & 0x2u) ? (ir::unary_value_of<(ir::UnaryOp)24>(0u, x[1])) : 0.0;
-      const double v8 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a5, v7)) : 0.0;
-      if (act & 0x2u) g[1] += v8;
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v5, a5, g[1]);
     } else {
       (void)g;
     }
@@ -304,13 +297,9 @@ struct exponential_lpdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a5 = 0.0;
-      [[maybe_unused]] double v7 = 0.0;
-      [[maybe_unused]] double v8 = 0.0;
       lpb[i] = v5[i];
       if constexpr (kGrad) a5 += 1.0;
-      if constexpr (kGrad) v7 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[1][i]);
-      if constexpr (kGrad) v8 = ir::binary_value_of<(ir::BinaryOp)2>(a5, v7);
-      if constexpr (kGrad) gb[1][i] += v8;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v5[i], a5, gb[1][i]);
     }
   }
   static constexpr int kPre = 1;
@@ -348,13 +337,20 @@ struct exponential_lpdf_family {
   // Once per call: the values of the variant that read only arguments
   // of length 1, at x.
   template <bool kGrad>
-  static void prologue(unsigned v, const double* x, double* pre) {
+  static bool prologue(unsigned v, const double* x, double* pre) {
     switch (v) {
       case 1u:
         return v1_prologue<kGrad>(x, pre);
     }
     (void)x;
     (void)pre;
+    return true;
+  }
+  // Fallback variant with exact division when a hoisted reciprocal is not normal.
+  static unsigned fallback(unsigned v) {
+    switch (v) {
+    }
+    return v;
   }
   // The kept terms of one element at x, the partials of the autodiff
   // arguments (bits of act) added into g.

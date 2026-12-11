@@ -135,6 +135,11 @@ def parse_source(path, table):
         elif fn == base + "_support" and ret == "real":
             support = (fn, pnames)
             real = pnames
+        elif ret == "real" and not re.fullmatch(
+                re.escape(base) + r'_(t\d*|check\d*|support)', fn):
+            # Private helper function (e.g. log_erfc): preserved in probe
+            # Stan programs, not registered as a term/check/support.
+            continue
         else:
             die(f"{path.name}: {ret} {fn} is not a term, check or support "
                 f"function of {name}")
@@ -189,8 +194,10 @@ def lower(fam, extra, body, params, data, env):
                     str(stan)], check=True)
     dj = work / "probe.json"
     dj.write_text(json.dumps(data or {}))
+    # --cse-regroup: a value that two terms share has one pullback with
+    # the summed seed (a density's grouping is its own, not CmdStan's).
     text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
-                           "--messages"],
+                           "--messages", "--cse-regroup"],
                           check=True, capture_output=True, text=True).stdout
     return parse_program(text[:text.find("program write_array")])
 
@@ -657,8 +664,32 @@ def hoisted(el, d, scalars):
     return frozenset(h)
 
 
-def emit_variant(fam, el, vid, hoist, L):
-    """The prologue and the element of one (kept terms, hoisted ops)."""
+def recip_hoisted(el, d, scalars, hoist):
+    """Denominators of element-varying divisions that depend only on
+    length-1 arguments: their reciprocals move to the prologue, guarded
+    by std::isnormal so subnormal or huge denominators fall back to exact
+    division."""
+    r, seen = [], set()
+    for op in el["fwd"] + el["bwd"]:
+        if op["outs"] and op["outs"][0] in hoist:
+            continue
+        denom = None
+        if op["kind"] == "Binary" and op["sub"] == 3:
+            denom = op["ins"][1]
+        elif (op["kind"] == "AdjAccum" and op["sub"] == 9 and
+              (op["aux"] & 0xFFFF) == 2):
+            denom = op["ins"][1]
+        if denom is None or denom in seen:
+            continue
+        m = d.get(denom, 0)
+        if m and not (m & ELEM) and (m & ~scalars) == 0:
+            seen.add(denom)
+            r.append(denom)
+    return tuple(r)
+
+
+def emit_variant(fam, el, vid, hoist, recips, L, fb=None):
+    """The prologue and the element of one (kept terms, hoisted ops, recips)."""
     prog, args = el["prog"], fam["args"]
     V = Code(prog["pool"], el["consts"], el["argat"], el["fwd"] + el["bwd"])
     in_bwd = {o for op in el["bwd"] for o in op["outs"]}
@@ -675,6 +706,43 @@ def emit_variant(fam, el, vid, hoist, L):
     # In the element, a hoisted value is read from the prologue's slot.
     for i, j in pre_slots.items():
         V.names[i] = f"pre[{j}]"
+    recip_slots = {}
+    recip_lim = {}
+    for d in recips:
+        j = len(pre_slots) + 3 * len(recip_slots)
+        recip_slots[d] = j
+        recip_lim[j] = (j + 1, j + 2)
+        in_fwd = any(op["kind"] == "Binary" and op["sub"] == 3 and
+                     op["ins"][1] == d and not (op["outs"] and op["outs"][0] in hoist)
+                     for op in el["fwd"])
+        line = f"const double r{d} = 1.0 / {V(d)};"
+        # A numerator a with lo <= |a| <= hi (or a == 0) has a / d normal or
+        # zero, and then a * (1/d) is too, within a rounding of it. hi: when
+        # |d| >= 1, |1/d| <= 1 so a * (1/d) cannot overflow where a / d is
+        # finite; when |d| < 1, 0.5 * DBL_MAX * |d|. lo: 2 * DBL_MIN *
+        # max(1, |d|), a power-of-two scaling and so exact, below which a / d
+        # could be subnormal, where a * (1/d) may round to another subnormal
+        # step (a = 2.5e-323, d = 10: a / d = 0 but a * (1/d) = 4.9e-324). A
+        # block with any lane outside [lo, hi] falls back to exact division.
+        store = (
+            f"pre[{j}] = r{d}; "
+            f"pre[{j + 1}] = std::fabs({V(d)}) >= 1.0 ? "
+            f"std::numeric_limits<double>::infinity() : "
+            f"(0.5 * std::numeric_limits<double>::max()) * std::fabs({V(d)}); "
+            f"pre[{j + 2}] = (2.0 * std::numeric_limits<double>::min()) * "
+            f"std::fmax(1.0, std::fabs({V(d)})); "
+            f"ok &= std::isnormal(r{d});"
+        )
+        (pro_fwd if in_fwd else pro_bwd).append((line, store))
+
+    def emit_val(op, lookup):
+        if (op["kind"] == "Binary" and op["sub"] == 3 and
+                op["ins"][1] in recip_slots):
+            return (f"const double v{op['outs'][0]} = "
+                    f"ir::binary_value_of<(ir::BinaryOp)2>("
+                    f"{lookup(op['ins'][0])}, pre[{recip_slots[op['ins'][1]]}]);")
+        return value_op(op, lookup)
+
     body, result = [], None
     for op in el["fwd"]:
         k, ins = op["kind"], op["ins"]
@@ -685,7 +753,7 @@ def emit_variant(fam, el, vid, hoist, L):
         if k == "TargetAdd":
             result = V(ins[0])
             continue
-        line = value_op(op, V)
+        line = emit_val(op, V)
         if line is None:
             die(f"{el['name']}: unsupported forward op {k}")
         body.append(line)
@@ -716,7 +784,7 @@ def emit_variant(fam, el, vid, hoist, L):
         if k == "Const" or (op["outs"] and op["outs"][0] in hoist):
             continue
         # Values that the pullback computes (seed times a primal, ...).
-        line = value_op(op, T)
+        line = emit_val(op, T)
         if line is not None:
             grad.append(line)
             vals.add(op["outs"][0])
@@ -731,6 +799,11 @@ def emit_variant(fam, el, vid, hoist, L):
         elif sub == 7:                        # Lp: the seed
             grad.append(f"{cell(ins[0])} += 1.0;")
             note(op, [ins[0]])
+        elif sub == 8:                        # SelectRoute (dst, c, seed)
+            dst, c, seed = ins
+            cmp_op = "!=" if op["aux"] != 0 else "=="
+            grad.append(f"{cell(dst)} += ({V(c)} {cmp_op} 0.0) ? {T(seed)} : 0.0;")
+            note(op, [dst])
         elif sub == 2:                        # Index into the parameters
             # The element's cell already is g[k]: the pullback added to it.
             if reads.get(ins[1]) not in el["argat"]:
@@ -739,7 +812,9 @@ def emit_variant(fam, el, vid, hoist, L):
                 note(op, [("arg", k_)])
         elif sub == 9:                        # UnaryRule (dst, x, y, seed)
             dst, x, y, seed = ins
-            if (op["aux"] & 0xFFFF) == TABLE:
+            if (op["aux"] & 0xFFFF) == 2 and x in recip_slots:
+                grad.append(f"{cell(dst)} += {T(seed)} * pre[{recip_slots[x]}];")
+            elif (op["aux"] & 0xFFFF) == TABLE:
                 grad.append(f"ir::table_pullback_of<{op['aux'] >> 16}u>("
                             f"{V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
             elif (op["aux"] & 0xFFFF) in TABLE_ROWS:
@@ -806,9 +881,12 @@ def emit_variant(fam, el, vid, hoist, L):
             grad = [g_ for g_ in grad if g_ != seeds[0]]
             grad = [re.sub(rf'\ba{i}\b', "1.0", g_) for g_ in grad]
     fn = f"v{vid}"
-    if pre_slots:
+    n_slots = len(pre_slots) + 3 * len(recip_slots)
+    if n_slots:
         L.append("  template <bool kGrad>")
-        L.append(f"  static void {fn}_prologue(const double* x, double* pre) {{")
+        L.append(f"  static bool {fn}_prologue(const double* x, double* pre) {{")
+        if recip_slots:
+            L.append("    bool ok = true;")
         for line, store in pro_fwd:
             L += ["    " + line, "    " + store]
         if pro_bwd:
@@ -816,6 +894,7 @@ def emit_variant(fam, el, vid, hoist, L):
             for line, store in pro_bwd:
                 L += ["      " + line, "      " + store]
             L.append("    }")
+        L.append("    return ok;" if recip_slots else "    return true;")
         L.append("  }")
     L.append("  template <bool kGrad>")
     L.append(f"  [[gnu::always_inline]] static inline double {fn}(const double* x, const double* pre,")
@@ -835,16 +914,15 @@ def emit_variant(fam, el, vid, hoist, L):
     L.append("    }")
     L.append(f"    return {result};")
     L.append("  }")
-    emit_block_schedule(L, fn, body, grad, decl, result, len(args))
-    return len(pre_slots)
+    emit_block_schedule(L, fn, body, grad, decl, result, len(args),
+                        recip_lim=recip_lim, fb=fb)
+    return n_slots
 
 
 HEX = re.compile(r'-?0x[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?p[+-]?\d+')
-UNARY_PACKET = {1: "block_exp", 2: "block_log"}
+UNARY_PACKET = {1: "block_exp", 2: "block_log", 19: "block_erfc", 29: "block_log1m"}
 # Packet forms whose op carries an aux: (UnaryOp, aux) -> function.
 UNARY_PACKET_AUX = {(3, 1): "block_log1p"}   # Log1p, kLog1pChecked
-# Packet forms for scalar unary table opcodes (UnaryOp::Table).
-TABLE_PACKET = {"OP_LOG1P_EXP": "block_log1p_exp"}
 
 
 def to_lanes(stmt, local=frozenset()):
@@ -888,12 +966,24 @@ def lanes_ok(st):
                 re.search(r'binary_pullback_of<\(ir::BinaryOp\)3>', st))
 
 
-def emit_block_schedule(L, fn, body, grad, decl, result, K):
+def recip_check(num, lim):
+    """The statement that flags a lane whose numerator `num` of a division by
+    a hoisted reciprocal lies outside the prologue's [lo, hi] (zero is
+    exact either way, and NaN stays NaN), where the block falls back to
+    exact division."""
+    hi, lo = lim
+    return (f"recip_ovf |= ((std::fabs({num}) > pre[{hi}]) || "
+            f"(std::fabs({num}) < pre[{lo}] && {num} != 0.0)) ? 1 : 0;")
+
+
+def emit_block_schedule(L, fn, body, grad, decl, result, K,
+                        recip_lim=None, fb=None):
     """The block schedule of an element function: every statement as a loop
     over the kB lanes of structure-of-arrays buffers, which the C++
     compiler vectorizes, and log and exp through Eigen's packet functions.
     The element function stays the meaning; only log and exp round
     differently (packet versus libm), which both engines share."""
+    recip_lim = recip_lim or {}
     names = set()
     for st in body + grad:
         names.update(re.findall(r'\bconst double (v\d+) = ', st))
@@ -904,9 +994,11 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
     L.append("                         unsigned act, int nb) {")
     L.append("    (void)pre;")
     L.append("    (void)act;")
+    if recip_lim:
+        L.append("    [[maybe_unused]] int recip_ovf = 0;")
     decl_at = len(L)
 
-    def loops(stmts, ind):
+    def loops(stmts, ind, external_refs=frozenset()):
         # Consecutive statements under the same guard share one loop over
         # the lanes, so that a lane's values stay in registers between
         # them; a packet log or exp is a loop of its own. A value that only
@@ -931,15 +1023,20 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
                 packet = (UNARY_PACKET.get(key[0]) if key[1] == 0
                           else UNARY_PACKET_AUX.get(key))
                 src_tok = m.group(4)
-            else:
-                mt = re.match(r'const double (v\d+) = ir::table_value_of<(OP_\w+)>\((\w+(?:\[\d+\])?)\);$', st)
-                if mt and mt.group(2) in TABLE_PACKET:
-                    packet = TABLE_PACKET[mt.group(2)]
-                    m = mt
-                    src_tok = mt.group(3)
             if packet:
                 src = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', src_tok)
                 pk = f"{packet}({src}, {m.group(1)}, nb);"
+                items.append(("packet", f"if constexpr (kGrad) {pk}" if tag else pk, st))
+                continue
+            me = re.match(
+                r'(?:if \(act & 0x[0-9a-f]+u\) )?'
+                r'ir::unary_pullback_of<\(ir::UnaryOp\)19>\(0u, (\w+(?:\[\d+\])?), \w+(?:\[\d+\])?, (\w+(?:\[\d+\])?), (\w+(?:\[\d+\])?)\);$',
+                st)
+            if me:
+                sx = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', me.group(1))
+                ss = me.group(2)
+                sd = re.sub(r'^g\[(\d+)\]$', r'gb[\1]', me.group(3))
+                pk = f"block_erfc_pullback({sx}, {ss}, {sd}, nb);"
                 items.append(("packet", f"if constexpr (kGrad) {pk}" if tag else pk, st))
                 continue
             g = re.match(r'if \((act & 0x[0-9a-f]+u)\) (.*)$', st)
@@ -1005,11 +1102,12 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             if what == "packet":
                 L.append(f"{ind}{sts[0]}")
                 arrays |= refs[n_]
+                cell_arrays |= cell_refs[n_]
                 continue
             defined = set()
             for st in sts:
                 defined |= set(re.findall(r'const double (v\d+) = ', st))
-            others = set().union(*(refs[m] for m in range(len(plan)) if m != n_))
+            others = set(external_refs).union(*(refs[m] for m in range(len(plan)) if m != n_))
             other_cells = set().union(*(cell_refs[m] for m in range(len(plan)) if m != n_))
             local_cells = cell_refs[n_] - other_cells
             local = (defined - others) | local_cells
@@ -1033,7 +1131,8 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
                 # The partial of an operand that is a constant: discarded.
                 L.append(f"{pad}  [[maybe_unused]] double sink = 0.0;")
             for st in sts:
-                if st.startswith("GRAD:"):
+                is_grad = st.startswith("GRAD:")
+                if is_grad:
                     t = to_lanes(st[5:], local)
                     t = re.sub(r'^const double (v\d+) = ', r'\1 = ', t)
                     L.append(f"{pad}  if constexpr (kGrad) {t}")
@@ -1042,15 +1141,229 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
                     if re.match(r'v\d+ = ', t):
                         t = "const double " + t
                     L.append(f"{pad}  {t}")
+                if recip_lim:
+                    m_rmul = re.search(
+                        r'ir::binary_value_of<\(ir::BinaryOp\)2>\(([^,]+), pre\[(\d+)\]\)', t)
+                    if m_rmul and int(m_rmul.group(2)) in recip_lim:
+                        chk = recip_check(m_rmul.group(1), recip_lim[int(m_rmul.group(2))])
+                        L.append(f"{pad}  {'if constexpr (kGrad) ' if is_grad else ''}{chk}")
+                    else:
+                        m_racc = re.search(r'[-+]= ([^;]+) \* pre\[(\d+)\];', t)
+                        if m_racc and int(m_racc.group(2)) in recip_lim:
+                            chk = recip_check(m_racc.group(1), recip_lim[int(m_racc.group(2))])
+                            L.append(f"{pad}  {'if constexpr (kGrad) ' if is_grad else ''}{chk}")
             L.append(f"{pad}}}")
             if gd:
                 L.append(f"{ind}}}")
         return arrays, cell_arrays
+    def specialize_guards(all_stmts):
+        """If forward boolean guard masks (like x >= 15.0 in log_erfc) gate a
+        large tail/compensation path (>= 10 dead statements when all lanes are
+        0), split into (prefix, guards, fast_rest, full_rest)."""
+        body_end = next(idx for idx, s in enumerate(all_stmts)
+                        if s.startswith("lpb[i] = "))
+        guards = []
+        for idx in range(body_end):
+            m = re.match(r'^const double (v\d+) = \(.+\) \? 1\.0 : 0\.0;$',
+                         all_stmts[idx])
+            if not m:
+                continue
+            g = m.group(1)
+            pat = re.compile(rf'\({g} [!=]= 0\.0\) \?')
+            if any(pat.search(s) for s in all_stmts[idx + 1:]):
+                guards.append((idx, g))
+        if not guards:
+            return None
+
+        def fold_and_dce(stmts, gset):
+            out = []
+            for s in stmts:
+                ns = s
+                for g in gset:
+                    ns = re.sub(
+                        rf'\({g} != 0\.0\) \? ([^?:;]+?) : ([^?:;]+)',
+                        r'\2', ns)
+                    ns = re.sub(
+                        rf'\({g} == 0\.0\) \? ([^?:;]+?) : ([^?:;]+)',
+                        r'\1', ns)
+                out.append(ns)
+            # Propagate zero adjoint seeds on GRAD lines (from untaken Select
+            # branches) and drop dead pure value defs / unused adjoint cell
+            # writes to fixpoint.
+            changed = True
+            while changed:
+                changed = False
+                zeros = set()
+                written_a = set()
+                used_a = set()
+                for s in out:
+                    if not s.startswith("GRAD:"):
+                        continue
+                    body_s = s[5:]
+                    used_a |= set(re.findall(r'\ba\d+\b', body_s))
+                    mw = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?(a\d+) [-+]= ', body_s)
+                    if mw:
+                        written_a.add(mw.group(1))
+                    mwp = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?ir::(?:unary|table)_pullback_of<[^>]+>\(.*, (a\d+)\);$', body_s)
+                    if mwp:
+                        written_a.add(mwp.group(1))
+                    mwb = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?ir::binary_pullback_of<[^>]+>\(.*, (a\d+|sink|g\[\d+\]), (a\d+|sink|g\[\d+\])\);$', body_s)
+                    if mwb:
+                        for tok in (mwb.group(1), mwb.group(2)):
+                            if tok.startswith("a"):
+                                written_a.add(tok)
+                    mz = re.match(
+                        r'^(?:const double (v\d+) = (?:0x0\.0p\+0|0\.0)|'
+                        r'const double (v\d+) = \(act & 0x[0-9a-f]+u\) \? \((?:0x0\.0p\+0|0\.0)\) : 0\.0);$',
+                        body_s)
+                    if mz:
+                        zeros.add(mz.group(1) or mz.group(2))
+                zeros |= (used_a - written_a)
+                if zeros:
+                    new_out = []
+                    for s in out:
+                        if not s.startswith("GRAD:"):
+                            new_out.append(s)
+                            continue
+                        body_s = s[5:]
+                        # Only perform IEEE-preserving zero-seed simplifications:
+                        # Neg(0) -> 0, Add(x, 0) -> x, and dropping plain += 0.
+                        # Never fold 0 * x -> 0 or 0 / x -> 0 since x may be
+                        # non-finite or zero (0 * inf = NaN, 0 / 0 = NaN).
+                        mm = re.match(
+                            r'^const double (v\d+) = (?:\(act & 0x[0-9a-f]+u\) \? \()?'
+                            r'ir::unary_value_of<\(ir::UnaryOp\)0>\(0u, ([^)]+)\)',
+                            body_s)
+                        if mm and mm.group(2) in zeros:
+                            vout = mm.group(1)
+                            new_out.append(f"GRAD:const double {vout} = 0.0;")
+                            if vout not in zeros:
+                                changed = True
+                            continue
+                        macc = re.match(
+                            r'^(?:if \(act & 0x[0-9a-f]+u\) )?(?:[ag]\[\d+\]|a\d+) [-+]= ([va]\d+);$',
+                            body_s)
+                        if macc and macc.group(1) in zeros:
+                            changed = True
+                            continue
+                        # Simplify Add(x, zero) -> x and Add(zero, x) -> x.
+                        madd = re.match(
+                            r'^const double (v\d+) = (?:\(act & 0x[0-9a-f]+u\) \? \()?'
+                            r'ir::binary_value_of<\(ir::BinaryOp\)0>\(([^,]+), ([^)]+)\)(?:\) : 0\.0)?;',
+                            body_s)
+                        if madd:
+                            vout, x1, x2 = madd.group(1), madd.group(2), madd.group(3)
+                            if x1 in zeros and x2 in zeros:
+                                new_out.append(f"GRAD:const double {vout} = 0.0;")
+                                changed = True
+                                continue
+                            if x2 in zeros:
+                                new_out.append(f"GRAD:const double {vout} = {x1};")
+                                changed = True
+                                continue
+                            if x1 in zeros:
+                                new_out.append(f"GRAD:const double {vout} = {x2};")
+                                changed = True
+                                continue
+                        new_out.append(s)
+                    out = new_out
+                reads_v, reads_a = set(), set()
+                for s in out:
+                    body_s = s[5:] if s.startswith("GRAD:") else s
+                    md = re.match(r'^(?:const double (v\d+) = |if \(act & 0x[0-9a-f]+u\) )', body_s)
+                    if md and md.group(1):
+                        rhs = body_s[body_s.index("=") + 1:]
+                        reads_v |= set(re.findall(r'\bv\d+\b', rhs))
+                        reads_a |= set(re.findall(r'\ba\d+\b', rhs))
+                    else:
+                        # Accums write the LHS cell (or last arg of pullback) and read the rest.
+                        ma = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?(a\d+) \+= (.*)$', body_s)
+                        mp = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?ir::(?:unary|table)_pullback_of<[^>]+>\((.*), (a\d+)\);$', body_s)
+                        if ma:
+                            reads_v |= set(re.findall(r'\bv\d+\b', ma.group(2)))
+                            reads_a |= set(re.findall(r'\ba\d+\b', ma.group(2)))
+                        elif mp:
+                            reads_v |= set(re.findall(r'\bv\d+\b', mp.group(1)))
+                            reads_a |= set(re.findall(r'\ba\d+\b', mp.group(1)))
+                        else:
+                            reads_v |= set(re.findall(r'\bv\d+\b', body_s))
+                            reads_a |= set(re.findall(r'\ba\d+\b', body_s))
+                kept = []
+                for s in out:
+                    body_s = s[5:] if s.startswith("GRAD:") else s
+                    mv = re.match(r'^const double (v\d+) = ', body_s)
+                    if mv and mv.group(1) not in reads_v and \
+                            "UnaryOp)3>(1u," not in body_s and \
+                            "UnaryOp)29>" not in body_s:
+                        changed = True
+                        continue
+                    ma = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?(a\d+) \+= ', body_s)
+                    if ma and ma.group(1) not in reads_a:
+                        changed = True
+                        continue
+                    mp = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?ir::(?:unary|table)_pullback_of<[^>]+>\(.*, (a\d+)\);$', body_s)
+                    if mp and mp.group(1) not in reads_a:
+                        changed = True
+                        continue
+                    kept.append(s)
+                out = kept
+            return out
+
+        gnames = [g for _, g in guards]
+        # Prefix: statements needed to compute all guard masks (no packets/calls).
+        need = set(gnames)
+        prefix_idx = set()
+        for idx in range(body_end - 1, -1, -1):
+            s = all_stmts[idx]
+            mv = re.match(r'^const double (v\d+) = ', s)
+            if mv and mv.group(1) in need:
+                if not lanes_ok(s):
+                    return None
+                prefix_idx.add(idx)
+                rhs = s[s.index("=") + 1:]
+                need |= set(re.findall(r'\bv\d+\b', rhs))
+        prefix = [all_stmts[i] for i in range(body_end) if i in prefix_idx]
+        full_rest = [all_stmts[i] for i in range(len(all_stmts)) if i not in prefix_idx]
+        fast_rest = fold_and_dce(full_rest, set(gnames))
+        if len(full_rest) - len(fast_rest) < 10:
+            return None
+        return prefix, gnames, fast_rest, full_rest
+
     # The forward and the pullback in one schedule, so that a loop runs both
     # where it can (a pullback line only when kGrad).
     L.append("    (void)gb;")
-    arrays, cell_arrays = loops(
-        body + [f"lpb[i] = {result};"] + ["GRAD:" + g_ for g_ in grad], "    ")
+    all_stmts = body + [f"lpb[i] = {result};"] + ["GRAD:" + g_ for g_ in grad]
+    spec = specialize_guards(all_stmts)
+    if spec is not None:
+        prefix, gnames, fast_rest, full_rest = spec
+        rest_refs = set(gnames) | set(re.findall(r'\bv\d+\b', " ".join(fast_rest + full_rest)))
+        a0, c0 = loops(prefix, "    ", external_refs=rest_refs)
+        L.append("    int any_guard = 0;")
+        L.append("    STANLI_LANES")
+        L.append("    for (int i = 0; i < nb; ++i)")
+        cond = " | ".join(f"(({g}[i] != 0.0) ? 1 : 0)" for g in gnames)
+        L.append(f"      any_guard |= {cond};")
+        L.append("    if (!any_guard) {")
+        a1, c1 = loops(fast_rest, "      ")
+        if recip_lim:
+            L.append("    } else {")
+            a2, c2 = loops(full_rest, "      ")
+            L.append("    }")
+        else:
+            L.append("      return;")
+            L.append("    }")
+            a2, c2 = loops(full_rest, "    ")
+        arrays = a0 | a1 | a2 | set(gnames)
+        cell_arrays = c0 | c1 | c2
+    else:
+        arrays, cell_arrays = loops(all_stmts, "    ")
+    if recip_lim and fb is not None:
+        L.append("    if (__builtin_expect(recip_ovf != 0, 0)) {")
+        L.append("      if constexpr (kGrad)")
+        L.append("        for (int k = 0; k < kArgs; ++k)")
+        L.append("          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);")
+        L.append(f"      v{fb}_block<kGrad>(xb, pre, lpb, gb, act, nb);")
+        L.append("    }")
     cell_decls = [f"    [[maybe_unused]] alignas(64) double a{i}[kB] = {{}};"
                   for i in cells if f"a{i}" in cell_arrays]
     val_decls = [f"    [[maybe_unused]] alignas(64) double {v}[kB];"
@@ -1466,21 +1779,49 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     # one element at a time, and those a summed call runs in blocks: each
     # dispatch lists only its own, so that the other form is not compiled.
     scalar_used, block_used = set(), set()
-    etab, ctab = {}, {}
+    etab, ctab, fallback_of = {}, {}, {}
 
-    def variant_of(terms, scalars):
-        nonlocal n_pre
+    uops_cache = {}
+
+    def ensure_lowered(terms):
         if terms not in lowered:
             lowered[terms] = lower_element(fam, terms, env)
             lowered[terms]["deps"] = deps(lowered[terms])
-        el = lowered[terms]
+        return lowered[terms]
+
+    def direct_unary_ops(terms):
+        """Non-trivial Unary ops (excluding Neg) applied directly to a family
+        argument in `terms`: set of (sub, aux, arg_index)."""
+        if terms not in uops_cache:
+            el = ensure_lowered(terms)
+            out = set()
+            for op in el["fwd"]:
+                if op["kind"] == "Unary" and op["sub"] != 0 and op["ins"]:
+                    k = el["argat"].get(op["ins"][0])
+                    if k is not None:
+                        out.add((op["sub"], op["aux"], k))
+            uops_cache[terms] = frozenset(out)
+        return uops_cache[terms]
+
+    def variant_of(terms, scalars):
+        nonlocal n_pre
+        el = ensure_lowered(terms)
         h = hoisted(el, el["deps"], scalars) if scalars != full else frozenset()
-        key = (terms, h)
+        r = recip_hoisted(el, el["deps"], scalars, h) if scalars != full else ()
+        key = (terms, h, r)
         if key not in variants:
+            fb = None
+            if r:
+                fb = variant_of(terms, 0)
+                block_used.add(fb)
             variants[key] = len(variants)
+            vid = variants[key]
+            n_hoist = len(h) + len(r)
             L.append(f"  // {el['name']}, " +
-                     (f"{len(h)} ops once per call" if h else "every op per element"))
-            n_pre = max(n_pre, emit_variant(fam, el, variants[key], h, L))
+                     (f"{n_hoist} ops once per call" if n_hoist else "every op per element"))
+            n_pre = max(n_pre, emit_variant(fam, el, vid, h, r, L, fb))
+            if fb is not None:
+                fallback_of[vid] = fb
         return variants[key]
     for keep in keeps:
         for scalars in range(1 << K):
@@ -1490,6 +1831,19 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
                 continue
             once = sum(1 << t for t, m in enumerate(masks) if (m & ~scalars) == 0)
             ek, ck = keep & ~once, keep & once
+            # Keep a scalar-only term in the element function when it shares a
+            # non-trivial unary op on a broadcast argument (e.g. log(scale))
+            # with the per-element terms: the op is still hoisted to pre[] once
+            # per call, while cse_regroup merges the pullback seeds so
+            # cancelling partials do not overflow separately into inf - inf.
+            if ek and ck:
+                ek_uops = {u for u in direct_unary_ops(ek) if (1 << u[2]) & scalars}
+                if ek_uops:
+                    for t in range(len(masks)):
+                        bit = 1 << t
+                        if (ck & bit) and masks[t] and (ek_uops & direct_unary_ops(bit)):
+                            ek |= bit
+                            ck &= ~bit
             etab[(keep, scalars)] = variant_of(ek, scalars) if ek else NONE
             ctab[(keep, scalars)] = variant_of(ck, full) if ck else NONE
             if ek:
@@ -1517,15 +1871,25 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     L.append("  // Once per call: the values of the variant that read only arguments")
     L.append("  // of length 1, at x.")
     L.append("  template <bool kGrad>")
-    L.append("  static void prologue(unsigned v, const double* x, double* pre) {")
+    L.append("  static bool prologue(unsigned v, const double* x, double* pre) {")
     L.append("    switch (v) {")
-    for (keep, h), vid in variants.items():
-        if h:
+    for (keep, h, r), vid in variants.items():
+        if h or r:
             L.append(f"      case {vid}u:")
             L.append(f"        return v{vid}_prologue<kGrad>(x, pre);")
     L.append("    }")
     L.append("    (void)x;")
     L.append("    (void)pre;")
+    L.append("    return true;")
+    L.append("  }")
+    L.append("  // Fallback variant with exact division when a hoisted reciprocal is not normal.")
+    L.append("  static unsigned fallback(unsigned v) {")
+    L.append("    switch (v) {")
+    for vid, fb in sorted(fallback_of.items()):
+        L.append(f"      case {vid}u:")
+        L.append(f"        return {fb}u;")
+    L.append("    }")
+    L.append("    return v;")
     L.append("  }")
     L.append("  // The kept terms of one element at x, the partials of the autodiff")
     L.append("  // arguments (bits of act) added into g.")
@@ -1553,8 +1917,8 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     L.append("  template <bool kGrad>")
     L.append("  static PrologueFn prologue_fn(unsigned v) {")
     L.append("    switch (v) {")
-    for (terms, h), vid in variants.items():
-        if vid in block_used and h:
+    for (terms, h, r), vid in variants.items():
+        if vid in block_used and (h or r):
             L.append(f"      case {vid}u:")
             L.append(f"        return &v{vid}_prologue<kGrad>;")
     L.append("    }")

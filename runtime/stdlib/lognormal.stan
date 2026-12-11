@@ -34,9 +34,8 @@ functions {
   real lognormal_t1(real y, real mu, real sigma) {
     // Stan Math adds -log(sqrt(2 pi)) whenever an argument is autodiff, even
     // propto, which is exactly when this term is kept.
-    real inv_sigma = inv(sigma);
     return -0.918938533204672741780329736405617639
-           - 0.5 * (square(log(y) - mu) * square(inv_sigma));
+           - 0.5 * square((log(y) - mu) / sigma);
   }
   real lognormal_t2(real sigma) {
     return -log(sigma);

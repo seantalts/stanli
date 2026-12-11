@@ -50,8 +50,18 @@ functions {
     // and multiplying p * (1 + c) keeps p = +inf with c = 0 at -inf rather
     // than NaN. At y = 0 the remainder is 0 and fmax avoids dividing by 0.
     real z = y / sigma;
-    real c = alpha * fma(-z, sigma, y) * inv(fmax(y, 4.9406564584124654e-324));
+    real c = alpha * (fma(-z, sigma, y) / fmax(y, 4.9406564584124654e-324));
     real p = pow(z, alpha);
-    return -p * (1.0 + fmin(fmax(c, -0.5), 0.5));
+    // A positive y with z below DBL_MIN leaves z with few or no digits (or
+    // 0), which the power can raise to a large share of the density
+    // (alpha = 0.001); there p = exp(alpha (log y - log sigma)). The other
+    // arm's exponent is 0 and y = 0 reads log(1), so that neither arm
+    // overflows or divides 0 by 0 where it is not taken.
+    real z_sub = y > 0 ? z : 1.0;
+    real lz_all = log(y > 0 ? y : 1.0) - log(sigma);
+    real lz = z_sub < 2.2250738585072014e-308 ? lz_all : 0.0;
+    real p_sub = exp(alpha * lz);
+    real p_norm = p * (1.0 + fmin(fmax(c, -0.5), 0.5));
+    return -(z_sub < 2.2250738585072014e-308 ? p_sub : p_norm);
   }
 }

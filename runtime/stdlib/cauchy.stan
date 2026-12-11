@@ -28,7 +28,7 @@ functions {
     }
   }
   real cauchy_t1(real y, real mu, real sigma) {
-    return -log1p(square((y - mu) * inv(sigma)));
+    return -log1p(square((y - mu) / sigma));
   }
   real cauchy_t2() {
     return -1.14472988584940017414342735135305871165;  // -log(pi)

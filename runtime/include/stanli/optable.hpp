@@ -297,22 +297,9 @@ namespace stanli {
   X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3, 3)   \
   X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)
 
-#define STANLI_SCALAR_DENSITY_LIST_REST_A(X)                         \
-  X(OP_CHI_SQUARE_LPDF, chi_square_lpdf, 2, 2)                       \
-  X(OP_INV_CHI_SQUARE_LPDF, inv_chi_square_lpdf, 2, 2)               \
-  X(OP_SCALED_INV_CHI_SQUARE_LPDF, scaled_inv_chi_square_lpdf, 3, 2) \
-  X(OP_FRECHET_LPDF, frechet_lpdf, 3, 2)                             \
-  X(OP_GUMBEL_LPDF, gumbel_lpdf, 3, 2)                               \
-  X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3, 2)                     \
-  X(OP_PARETO_LPDF, pareto_lpdf, 3, 2)                               \
-  X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4, 2)                     \
-  X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)
-
 #define STANLI_SCALAR_DENSITY_LIST_REST_B(X) \
   X(OP_STUDENT_T_LPDF, student_t_lpdf, 4, 3) \
-  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)   \
-  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2) \
-  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2)
+  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)
 
 // The densities whose kernel comes from the Stan standard library
 // (runtime/stdlib, kernels/stdlib_densities.cpp) rather than from an
@@ -325,7 +312,18 @@ namespace stanli {
   X(OP_EXPONENTIAL_LPDF, exponential_lpdf, 2, 3)                         \
   X(OP_DOUBLE_EXP_LPDF, double_exponential_lpdf, 3, 3)                   \
   X(OP_LOGISTIC_LPDF, logistic_lpdf, 3, 3)                               \
-  X(OP_UNIFORM_LPDF, uniform_lpdf, 3, 3)
+  X(OP_UNIFORM_LPDF, uniform_lpdf, 3, 3)                                 \
+  X(OP_CHI_SQUARE_LPDF, chi_square_lpdf, 2, 2)                           \
+  X(OP_INV_CHI_SQUARE_LPDF, inv_chi_square_lpdf, 2, 2)                   \
+  X(OP_SCALED_INV_CHI_SQUARE_LPDF, scaled_inv_chi_square_lpdf, 3, 2)     \
+  X(OP_FRECHET_LPDF, frechet_lpdf, 3, 2)                                 \
+  X(OP_GUMBEL_LPDF, gumbel_lpdf, 3, 2)                                   \
+  X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3, 2)                         \
+  X(OP_PARETO_LPDF, pareto_lpdf, 3, 2)                                   \
+  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)                               \
+  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2)                 \
+  X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)                   \
+  X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4, 2)
 
 // Densities whose scalar (N == 1) calls inline into High-stage StanLIR from
 // runtime/stdlib/<base>.stan while N > 1 calls keep their existing kernels
@@ -355,13 +353,24 @@ namespace stanli {
   X(double_exponential_lpdf, AfterBoth, y, mu, sigma)           \
   X(logistic_lpdf, First, y, mu, sigma)                         \
   X(uniform_lpdf, First, y, alpha, beta)                        \
+  X(exp_mod_normal_lpdf, First, y, mu, sigma, lambda)           \
+  X(skew_normal_lpdf, First, y, mu, sigma, alpha)               \
   X(normal_lpdf, First, y, mu, sigma)                           \
   X(std_normal_lpdf, First, y)                                  \
   X(student_t_lpdf, First, y, nu, mu, sigma)                    \
   X(gamma_lpdf, First, y, alpha, beta)                          \
   X(beta_lpdf, AfterEmpty, y, alpha, beta)                      \
   X(lognormal_lpdf, First, y, mu, sigma)                        \
-  X(cauchy_lpdf, AfterBoth, y, mu, sigma)
+  X(cauchy_lpdf, AfterBoth, y, mu, sigma)                       \
+  X(chi_square_lpdf, First, y, nu)                              \
+  X(inv_chi_square_lpdf, First, y, nu)                          \
+  X(scaled_inv_chi_square_lpdf, First, y, nu, s)                \
+  X(frechet_lpdf, First, y, alpha, sigma)                       \
+  X(gumbel_lpdf, First, y, mu, beta)                            \
+  X(loglogistic_lpdf, First, y, alpha, beta)                    \
+  X(pareto_lpdf, AfterEmpty, y, y_min, alpha)                   \
+  X(rayleigh_lpdf, First, y, sigma)                             \
+  X(beta_proportion_lpdf, AfterEmpty, y, mu, kappa)
 
 // First: before both returns. AfterEmpty: after the return for an empty
 // argument, before the propto one. AfterBoth: after both.
@@ -411,7 +420,6 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
 // The densities whose kernel instantiates Stan Math (densities_*.cpp).
 #define STANLI_GRID_DENSITY_LIST(X)      \
   STANLI_SCALAR_DENSITY_LIST_COMMON_A(X) \
-  STANLI_SCALAR_DENSITY_LIST_REST_A(X)   \
   STANLI_SCALAR_DENSITY_LIST_REST_B(X)
 
 #define STANLI_SCALAR_DENSITY_LIST(X) \
@@ -713,7 +721,9 @@ inline void div_partials(double u, double b, double out, double* da,
                          double* db) {
   const double ret = u / b;
   *da = ret;
-  *db = -out * ret;
+  // With out = 0 (a = 0, or an underflow) the partial is 0 for a finite u,
+  // even where u / b overflows (b subnormal) and -0 * inf would be NaN.
+  *db = -out * (out == 0.0 ? u : ret);
 }
 
 // The derivative y * (1 - y) of the logistic function y = inv_logit(u), with
@@ -738,6 +748,27 @@ inline double logistic_slope_from_tail(double u) {
 inline double logistic_slope(double u, double y) {
   return u < kLogisticSlopeFromTail ? y * (1.0 - y)
                                     : logistic_slope_from_tail(u);
+}
+
+// Derivative of erfc(x): -2/sqrt(pi) * exp(-x^2), given precomputed
+// ex = exp(-x^2). For |x| > 2, puts back the rounding error of x^2 via
+// Veltkamp-Dekker splitting (no libm fma call on baseline x86-64) so
+// exp(-(x^2 + e)) stays within ~1 ULP for |x| <= 27.
+inline constexpr double kTwoOverSqrtPi = 1.1283791670955125738961589031215452;
+
+inline double erfc_slope_from_exp(double x, double ex) {
+  if (ex == 0.0) return -0.0;
+  if (std::fabs(x) <= 2.0) return -(kTwoOverSqrtPi * ex);
+  const double x2 = x * x;
+  const double c = 134217729.0 * x;
+  const double xh = c - (c - x);
+  const double xl = x - xh;
+  const double e = ((xh * xh - x2) + 2.0 * xh * xl) + xl * xl;
+  return -(kTwoOverSqrtPi * (ex * (1.0 - e)));
+}
+
+inline double erfc_slope(double x) {
+  return erfc_slope_from_exp(x, std::exp(-(x * x)));
 }
 
 // Scalar unary math, one line each: opcode, kernel, registration, lowering
@@ -771,9 +802,7 @@ inline double logistic_slope(double u, double y) {
   X(OP_ERF, erf, std::erf(x),                                                  \
     seed*(stan::math::TWO_OVER_SQRT_PI * std::exp(-x * x)),                    \
     UnaryTopology::Chained)                                                    \
-  X(OP_ERFC, erfc, std::erfc(x),                                               \
-    -(seed * (stan::math::TWO_OVER_SQRT_PI * std::exp(-x * x))),               \
-    UnaryTopology::Chained)                                                    \
+  X(OP_ERFC, erfc, std::erfc(x), seed* erfc_slope(x), UnaryTopology::Chained)  \
   X(OP_INV, inv, 1.0 / x,                                                      \
     -(std::isfinite(x * x) && x * x != 0.0 ? seed / (x * x) : (seed / x) / x), \
     UnaryTopology::Chained)                                                    \

@@ -32,6 +32,6 @@ functions {
   real double_exponential_t3(real y, real mu, real sigma) {
     // |y - mu| * (1 / sigma), as Stan Math; the pullback of abs is 0 at
     // y == mu, where Stan Math's sign(y - mu) is.
-    return -abs(y - mu) * inv(sigma);
+    return -abs(y - mu) / sigma;
   }
 }

@@ -4383,6 +4383,89 @@ void test_ifs_to_selects() {
   }
 }
 
+// target += th0 > 0 ? exp(th1) : 0.25, whose else branch materializes its
+// constant: the If only chooses (the constant moves before it).
+void test_ifs_to_selects_constant_arm() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    const ValueId t0 = b.extract(th, {i32(b, 0)});
+    const ValueId e1 = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)}));
+    const ValueId c = b.if_else(
+        b.cmp(CmpOp::Lt, b.constant(0.0), t0),
+        [&] { return std::vector<ValueId>{e1}; },
+        [&] { return std::vector<ValueId>{b.constant(0.25)}; })[0];
+    b.target_add(c);
+  });
+  const std::vector<std::vector<double>> pts = {
+      {0.3, -0.7}, {-1.0, 800.0}, {kNaN, 0.5}, {2.0, kInf}};
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    Prog p = before;
+    run_stanlir_passes(p.m, p.fn, mode_options(mode));
+    expect_count("constant arm: no If", count(p, OpKind::If), 0);
+    expect_count("constant arm: one select", count(p, OpKind::Select), 1);
+    check_parity("constant arm", before, p, pts);
+    check_parity("constant arm native", before, p, pts, 0.0, true);
+  }
+}
+
+// target += th0 / th1 at th0 = 0: d/dth1 = -(th0 / th1) * (1 / th1) is 0
+// even where 1 / th1 overflows (th1 = 1e-309), not (-0) * inf = NaN, in the
+// interpreter and in generated code; elsewhere it is -th0 / th1^2.
+void test_div_zero_numerator_partial() {
+  Prog p = build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    b.target_add(b.binary(BinaryOp::Div, b.extract(th, {i32(b, 0)}),
+                          b.extract(th, {i32(b, 1)})));
+  });
+  run_stanlir_passes(p.m, p.fn, mode_options(FpMode::Default));
+  for (bool native : {false, true}) {
+    auto c = compile(p, native);
+    const std::string tag = native ? "div native" : "div";
+    const Outcome z = evaluate(*c, {0.0, 1e-309});
+    expect_true(tag + " runs", !z.threw);
+    expect_match(tag + " 0/1e-309 lp", z.lp, 0.0, 0.0);
+    expect_match(tag + " 0/1e-309 d/da", z.grad[0], kInf, 0.0);
+    expect_match(tag + " 0/1e-309 d/db", z.grad[1], 0.0, 0.0);
+    const Outcome o = evaluate(*c, {1.0, 2.0});
+    expect_match(tag + " 1/2 d/da", o.grad[0], 0.5, 0.0);
+    expect_match(tag + " 1/2 d/db", o.grad[1], -0.25, 0.0);
+  }
+}
+
+// target += -log(th0) and target += th1 * log(th0): with cse_regroup the
+// two logs merge into one, whose pullback runs once with the summed seed
+// th1 - 1, which stays finite at th0 = 1e-309 where the two pullbacks
+// (+-1/th0) each overflow; without it (Default) both stay.
+void test_cse_regroup() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    const ValueId t0 = b.extract(th, {i32(b, 0)});
+    const ValueId t1 = b.extract(th, {i32(b, 1)});
+    b.target_add(b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log, t0)));
+    b.target_add(mul(b, t1, b.unary(UnaryOp::Log, t0)));
+  });
+  {
+    Prog p = before;
+    run_stanlir_passes(p.m, p.fn, mode_options(FpMode::Default));
+    expect_count("cse_regroup off: two logs",
+                 count(p, OpKind::Unary, UnaryOp::Log), 2);
+  }
+  Prog p = before;
+  PassOptions o = mode_options(FpMode::Default);
+  o.cse_regroup = true;
+  run_stanlir_passes(p.m, p.fn, o);
+  expect_count("cse_regroup: one log", count(p, OpKind::Unary, UnaryOp::Log),
+               1);
+  check_parity("cse_regroup", before, p, {{0.3, 2.0}, {5.0, -1.0}}, 1e-15);
+  for (bool native : {false, true}) {
+    auto c = compile(p, native);
+    const Outcome r = evaluate(*c, {1e-309, 1.1});
+    const std::string tag = native ? "cse_regroup native" : "cse_regroup";
+    expect_true(tag + " d/dth0 finite", std::isfinite(r.grad[0]));
+    expect_match(tag + " d/dth0", r.grad[0], (1.1 - 1.0) / 1e-309, 1e-15);
+  }
+}
+
 // target += sum(f(th0, k)) for a constant k of 64 elements with
 // `distinct` different values.
 Prog few_values_program(BinaryOp op, int distinct) {
@@ -5304,8 +5387,8 @@ void test_inline_stdlib_loop_hoisting() {
     expect_count("no If inside loop",
                  count_in(after.m, body, OpKind::If, -1, true), 0);
   }
-  expect_count("hoisted inv outside loop",
-               count(after, OpKind::Unary, UnaryOp::Inv), 1);
+  expect_count("no unsafe inv outside loop",
+               count(after, OpKind::Unary, UnaryOp::Inv), 0);
   expect_count("hoisted log outside loop",
                count(after, OpKind::Unary, UnaryOp::Log), 1);
   // Checks on mu and sigma hoisted outside the loop (2 Rejects at top level).
@@ -5313,6 +5396,110 @@ void test_inline_stdlib_loop_hoisting() {
   check_parity("normal loop hoisting", before, after,
                {{0.5, 1.3}, {-1.0, 2.5}, {kInf, 1.0}, {0.5, -1.0}}, 1e-12,
                true);
+}
+
+void test_inline_stdlib_subnormal_grad() {
+  // gamma_lpdf(1e-309 | 1, 2) and beta_lpdf(1e-309 | 1, 2) must keep finite
+  // lp and finite gradients (no 0 * inv(1e-309) = NaN) across partial activity
+  // masks and both propto settings, in both interpreter and JIT.
+  struct SubCase {
+    const char* name;
+    uint16_t op;
+    std::vector<double> pt;
+    double want_dy;
+  };
+  const std::vector<SubCase> cases = {
+      {"gamma_1e-309", OP_GAMMA_LPDF, {1e-309, 1.0, 2.0}, -2.0},
+      {"beta_1e-309", OP_BETA_LPDF, {1e-309, 1.0, 2.0}, -1.0},
+  };
+  for (const auto& c : cases) {
+    for (bool propto : {false, true}) {
+      for (uint8_t act :
+           {uint8_t{0x1}, uint8_t{0x3}, uint8_t{0x5}, uint8_t{0x7}}) {
+        const std::string tag = std::string(c.name) +
+                                " act=" + std::to_string(act) +
+                                (propto ? " propto" : "");
+        const Prog before =
+            stdlib_density_prog(c.op, 3, 1, DensityMode{act, false, propto});
+        Prog after = before;
+        pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+        for (bool use_jit : {false, true}) {
+          auto compiled = compile(after, use_jit);
+          const Outcome o = evaluate(*compiled, c.pt);
+          const std::string mtag = tag + (use_jit ? " jit" : " interp");
+          expect_true(mtag + " finite lp", !o.threw && std::isfinite(o.lp));
+          expect_true(mtag + " dy matches",
+                      std::isfinite(o.grad[0]) &&
+                          std::fabs(o.grad[0] - c.want_dy) < 1e-12);
+        }
+      }
+    }
+  }
+  // Also check scalar-inlined student_t at subnormal nu = 1e-309 and
+  // sigma = y = 1e-309 across partial activity masks, both propto settings,
+  // and both interp & JIT: assert BOTH lp AND grad (no 0 * inf = NaN).
+  struct StudentSubCase {
+    const char* name;
+    std::vector<double> pt;
+    double want_lp;  // NaN means check std::isfinite only (non-propto)
+    double want_dy;
+  };
+  const std::vector<StudentSubCase> st_cases = {
+      {"student_t_nu_1e-309", {0.0, 1e-309, 0.0, 1.0}, -356.44254404814, 0.0},
+      {"student_t_sigma_1e-309", {1e-309, 3.0, 0.0, 1e-309}, NAN, -kInf},
+  };
+  for (const auto& c : st_cases) {
+    for (uint8_t act : {uint8_t{0x1}, uint8_t{0x5}, uint8_t{0xF}}) {
+      for (bool propto : {false, true}) {
+        const Prog before = stdlib_density_prog(
+            OP_STUDENT_T_LPDF, 4, 1, DensityMode{act, false, propto});
+        Prog after = before;
+        pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+        for (bool use_jit : {false, true}) {
+          auto compiled = compile(after, use_jit);
+          const Outcome o = evaluate(*compiled, c.pt);
+          const std::string mtag =
+              std::string(c.name) + " act=" + std::to_string(act) +
+              (propto ? " propto" : "") + (use_jit ? " jit" : " interp");
+          expect_true(mtag + " finite lp", !o.threw && std::isfinite(o.lp));
+          if (!propto && !std::isnan(c.want_lp))
+            expect_true(mtag + " lp matches",
+                        std::fabs(o.lp - c.want_lp) < 1e-9);
+          expect_true(mtag + " dy matches", o.grad[0] == c.want_dy);
+          if (act & 0x4)
+            expect_true(mtag + " dmu matches", o.grad[2] == -c.want_dy);
+        }
+      }
+    }
+  }
+}
+
+void test_pending_recip_no_overflow() {
+  // Multiple divisions by the same active denominator x must NOT form
+  // quotient * seed or combine coefficients before dividing by x when no
+  // dominating primal reciprocal exists: at x = 1e307,
+  //   1e308 * (1e308 / x - 10) + 1e308 * (9e307 / x - 9)
+  // has lp = 0 and analytic gradient -190 (not -inf).
+  const Prog p = build([&](Builder& b) {
+    const ValueId x = b.param(Type::scalar(), true, true);
+    const ValueId q1 = b.binary(BinaryOp::Div, b.constant(1e308), x);
+    const ValueId t1 = b.binary(BinaryOp::Mul, b.constant(1e308),
+                                b.binary(BinaryOp::Sub, q1, b.constant(10.0)));
+    const ValueId q2 = b.binary(BinaryOp::Div, b.constant(9e307), x);
+    const ValueId t2 = b.binary(BinaryOp::Mul, b.constant(1e308),
+                                b.binary(BinaryOp::Sub, q2, b.constant(9.0)));
+    b.target_add(b.binary(BinaryOp::Add, t1, t2));
+  });
+  for (bool use_jit : {false, true}) {
+    auto compiled = compile(p, use_jit);
+    const Outcome o = evaluate(*compiled, {1e307});
+    const std::string tag = std::string("pending_recip_no_overflow") +
+                            (use_jit ? " jit" : " interp");
+    expect_true(tag + " ok", !o.threw && o.lp == 0.0);
+    expect_true(
+        tag + " grad ~ -190",
+        std::isfinite(o.grad[0]) && std::fabs(o.grad[0] - (-190.0)) < 1e-10);
+  }
 }
 
 void test_inline_stdlib_support_boundary() {
@@ -5691,59 +5878,57 @@ void test_post_ad_cse_and_licm() {
                               {{0.4, -0.7}, {1.2, 0.3}, {-0.9, 2.1}});
   }
 
-  // 3. Post-AD LICM hoists loop-invariant Bwd ops (Inv(y) emitted by repeated
-  //    Div pullbacks) out of For(kForReverse), and Post-AD CSE merges them.
+  // 3. Post-AD LICM hoists loop-invariant ops without adjoint cells out of
+  //    For loops in FwdBwd, and Post-AD CSE merges duplicates.
   {
     Prog p = build(
         [](Builder& b) {
           ValueId x = b.param(Type::scalar());
-          ValueId y = b.param(Type::scalar());
           ValueId d = b.data(Type::vec(4), 0);
+          ValueId y = b.data(Type::scalar(), 4);
           auto acc = b.for_loop(
               i32(b, 0), i32(b, 3), {b.constant(0.0)},
               [&](ValueId i, const std::vector<ValueId>& c) {
                 ValueId di = b.extract(d, {i});
-                ValueId v1 = mul(b, x, di);
-                ValueId v2 = add(b, v1, di);
-                ValueId q1 = b.binary(BinaryOp::Div, v1, y);
-                ValueId q2 = b.binary(BinaryOp::Div, v2, y);
-                return std::vector<ValueId>{add(b, c[0], add(b, q1, q2))};
+                ValueId ey1 = b.unary(UnaryOp::Exp, y);
+                ValueId ey2 = b.unary(UnaryOp::Exp, y);
+                ValueId term = mul(b, mul(b, x, di), add(b, ey1, ey2));
+                return std::vector<ValueId>{add(b, c[0], term)};
               });
           b.target_add(acc[0]);
         },
-        {1.0, 2.0, -0.5, 0.75});
+        {1.0, 2.0, -0.5, 0.75, 1.25});
     Module ms = p.m;
     const AdResult ads = build_reverse_ad(ms, p.fn);
-    int split_rev_invs = 0;
-    for (OpId oi : ms.region(ms.functions[ads.bwd_fn].body).ops) {
+    int split_fwd_exps = 0;
+    for (OpId oi : ms.region(ms.functions[ads.fwd_fn].body).ops) {
       const stanli::ir::Op op = ms.op(oi);
-      if (op.kind == OpKind::For && (op.law & kForReverse)) {
-        split_rev_invs = count_in_region(ms, op.region_id(0), OpKind::Unary,
-                                         (int)UnaryOp::Inv);
+      if (op.kind == OpKind::For) {
+        split_fwd_exps += count_in_region(ms, op.region_id(0), OpKind::Unary,
+                                          (int)UnaryOp::Exp);
       }
     }
-    expect_count("split Bwd has Inv(y) inside rev For", split_rev_invs, 1);
+    expect_count("split Fwd has Exp(y) inside For", split_fwd_exps, 2);
 
     Module mj = p.m;
     AdOptions opt;
     opt.joint = true;
     const AdResult adj = build_reverse_ad(mj, p.fn, opt);
     const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
-    int joint_rev_invs = -1;
+    int joint_loop_exps = 0;
     for (OpId oi : mj.region(fb_body).ops) {
       const stanli::ir::Op op = mj.op(oi);
-      if (op.kind == OpKind::For && (op.law & kForReverse)) {
-        joint_rev_invs = count_in_region(mj, op.region_id(0), OpKind::Unary,
-                                         (int)UnaryOp::Inv);
+      if (op.kind == OpKind::For) {
+        joint_loop_exps += count_in_region(mj, op.region_id(0), OpKind::Unary,
+                                           (int)UnaryOp::Exp);
       }
     }
-    expect_count("post_ad_licm hoisted Inv(y) out of rev For", joint_rev_invs,
-                 0);
-    expect_count("post_ad_licm kept single Inv(y) outside rev For",
-                 count_in_region(mj, fb_body, OpKind::Unary, (int)UnaryOp::Inv),
-                 1);
-    check_joint_matches_split("post_ad_licm div loop", p,
-                              {{0.5, 2.5}, {-0.25, 1.75}, {2.0, -3.0}});
+    expect_count("post_ad_licm hoisted Exp(y) out of For", joint_loop_exps, 0);
+    expect_true(
+        "post_ad_licm+cse+fold left <= 1 Exp(y) outside For",
+        count_in_region(mj, fb_body, OpKind::Unary, (int)UnaryOp::Exp) <= 1);
+    check_joint_matches_split("post_ad_licm exp loop", p,
+                              {{0.5}, {-0.25}, {2.0}});
   }
 }
 
@@ -7320,6 +7505,9 @@ int main() {
       {"loop_data_tables", test_loop_data_tables},
       {"loop_carried_tables", test_loop_carried_tables},
       {"ifs_to_selects", test_ifs_to_selects},
+      {"ifs_to_selects_constant_arm", test_ifs_to_selects_constant_arm},
+      {"div_zero_numerator_partial", test_div_zero_numerator_partial},
+      {"cse_regroup", test_cse_regroup},
       {"distinct_data_operands", test_distinct_data_operands},
       {"loop_compaction", test_loop_compaction},
       {"loop_record_invariants", test_loop_record_invariants},
@@ -7338,6 +7526,8 @@ int main() {
       {"inline_stdlib_scalar_and_vector", test_inline_stdlib_scalar_and_vector},
       {"inline_stdlib_constant_folding", test_inline_stdlib_constant_folding},
       {"inline_stdlib_loop_hoisting", test_inline_stdlib_loop_hoisting},
+      {"inline_stdlib_subnormal_grad", test_inline_stdlib_subnormal_grad},
+      {"pending_recip_no_overflow", test_pending_recip_no_overflow},
       {"inline_stdlib_support_boundary", test_inline_stdlib_support_boundary},
       {"inline_stdlib_domain_errors", test_inline_stdlib_domain_errors},
       {"prune_dead_if_outputs", test_prune_dead_if_outputs},

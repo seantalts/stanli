@@ -112,7 +112,7 @@ constexpr int kB = 64;
 // the blocks calls through a pointer, once per block and once per call.
 using BlockFn = void (*)(const double* const* xb, const double* pre,
                          double* lpb, double (*gb)[kB], unsigned act, int nb);
-using PrologueFn = void (*)(const double* x, double* pre);
+using PrologueFn = bool (*)(const double* x, double* pre);
 
 // Before each loop over a block's lanes: the lanes are independent and the
 // buffers do not overlap, which the compilers cannot prove; clang's cost
@@ -134,9 +134,6 @@ using PrologueFn = void (*)(const double* x, double* pre);
 [[gnu::noinline]] inline void block_log(const double* in, double* out, int nb) {
   for (int i = 0; i < nb; ++i) out[i] = std::log(in[i]);
 }
-[[gnu::noinline]] inline void block_exp(const double* in, double* out, int nb) {
-  for (int i = 0; i < nb; ++i) out[i] = std::exp(in[i]);
-}
 #else
 [[gnu::noinline]] inline void block_log(const double* in, double* out, int nb) {
   if (nb == kB) {
@@ -147,6 +144,7 @@ using PrologueFn = void (*)(const double* x, double* pre);
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log();
 }
+#endif
 [[gnu::noinline]] inline void block_exp(const double* in, double* out, int nb) {
   if (nb == kB) {
     Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
@@ -156,7 +154,6 @@ using PrologueFn = void (*)(const double* x, double* pre);
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).exp();
 }
-#endif
 
 // log1p of a block's lanes through Eigen's packet log1p. Stan Math's log1p
 // (aux kLog1pChecked) throws for x < -1: when a lane is below, the lanes run
@@ -194,18 +191,59 @@ using PrologueFn = void (*)(const double* x, double* pre);
   for (int i = 0; i < nb; ++i) out[i] = std::pow(a[i], b[i]);
 }
 
-// Branchless log1p_exp of a block's lanes: fmax(x, 0) + log1p(exp(-fabs(x))),
-// keeping NaN and avoiding overflow on both tails.
-[[gnu::noinline]] inline void block_log1p_exp(const double* in, double* out,
-                                              int nb) {
-  alignas(64) double neg_abs[kB], e[kB], l[kB];
+// log1m of a block's lanes through Eigen's packet log1p(-x). Stan Math's
+// log1m throws for x > 1: when a lane is above, the lanes run the scalar op
+// in order, which raises the first one's error.
+[[gnu::noinline]] inline void block_log1m(const double* in, double* out,
+                                          int nb) {
+  bool above = false;
+  for (int i = 0; i < nb; ++i) above |= in[i] > 1.0;
+  if (above)
+    for (int i = 0; i < nb; ++i)
+      out[i] = ir::unary_value_of<ir::UnaryOp::Log1m>(0u, in[i]);
+  alignas(64) double neg[kB];
   STANLI_LANES
-  for (int i = 0; i < nb; ++i) neg_abs[i] = -std::fabs(in[i]);
-  block_exp(neg_abs, e, nb);
-  block_log1p(e, l, nb);
+  for (int i = 0; i < nb; ++i) neg[i] = -in[i];
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(neg).log1p();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(neg, nb).log1p();
+}
+
+// erfc of a block's lanes, isolated out of arithmetic loops so the surrounding
+// arithmetic vectorizes under STANLI_LANES.
+[[gnu::noinline]] inline void block_erfc(const double* in, double* out,
+                                         int nb) {
+  for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
+}
+
+// Pullback of erfc(x) over a block's lanes using packet exp(-x^2) and the
+// shared erfc_slope_from_exp Dekker square-error correction for |x| > 2.
+[[gnu::noinline]] inline void block_erfc_pullback(const double* x,
+                                                  const double* seed,
+                                                  double* acc, int nb) {
+  alignas(64) double neg_x2[kB], ex[kB];
+  bool any_large = false;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    neg_x2[i] = -(x[i] * x[i]);
+    any_large |= std::fabs(x[i]) > 2.0;
+  }
+  block_exp(neg_x2, ex, nb);
+  if (!any_large) {
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double slope = ex[i] == 0.0 ? -0.0 : -(kTwoOverSqrtPi * ex[i]);
+      acc[i] += seed[i] * slope;
+    }
+    return;
+  }
   STANLI_LANES
   for (int i = 0; i < nb; ++i)
-    out[i] = std::isnan(in[i]) ? in[i] : (in[i] > 0.0 ? in[i] : 0.0) + l[i];
+    acc[i] += seed[i] * erfc_slope_from_exp(x[i], ex[i]);
 }
 
 // The sum of a block's first m lanes: Eigen's reduction, a tree over its
@@ -425,8 +463,11 @@ void density_fwd(KernelCtx& ctx) {
   // the elements would not.
   const auto loop = [&](auto G) {
     constexpr bool kGrad = decltype(G)::value;
-    const BlockFn block = F::template block_fn<kGrad>(variant);
-    if (const PrologueFn p = F::template prologue_fn<kGrad>(variant)) p(x, pre);
+    unsigned v = variant;
+    if (const PrologueFn p = F::template prologue_fn<kGrad>(v)) {
+      if (!p(x, pre)) v = F::fallback(v);
+    }
+    const BlockFn block = F::template block_fn<kGrad>(v);
     // A block reads a vector argument in place, a length-1 argument from a
     // buffer of copies, and the last, partial block from a padded copy.
     alignas(64) double xbuf[K][kB];
