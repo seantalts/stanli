@@ -330,7 +330,7 @@ int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
 // hoisting:
 //   - Rule A: loop-invariant leaves +/- inv -> combined per TargetAdd into
 //     N * (inv_1 +/- inv_2 +/- ...) when provably bounded for scaling by N
-//     (<= 1e290) in both Default and Fast modes so scaling and target
+//     (<= 1e100) in both Default and Fast modes so scaling and target
 //     addition order cannot overflow finite values
 //   - Rule B: product +/- d(iv) * inv (d pure Stage::Data, inv loop-invariant)
 //     when all d(iv) are finite, sum_d and sum(|d(iv)|) are finite, and:
@@ -345,7 +345,7 @@ int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
 //     when each emitted arm is provably bounded for scaling by its count in
 //     both Default and Fast modes
 //   - Rule D: pure Stage::Data leaf +/- d(iv) when all d(iv) are finite,
-//     sum_d is finite, and sum(|d(iv)|) <= 1e290 in both modes; Default mode
+//     sum_d is finite, and sum(|d(iv)|) <= 1e100 in both modes; Default mode
 //     additionally requires same-sign for all Rule D folds (not only when
 //     splitting).
 // Never expands (y - mu)^2, preserves the exact original AST grouping of any

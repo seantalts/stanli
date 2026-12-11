@@ -8506,9 +8506,13 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
         ValueId v{};
         bool expanded = false;
       };
+      static constexpr size_t kMaxSliceSteps = kMaxSliceOps * 4;
+      size_t slice_steps = 0;
       vector<SliceFrame> work;
       work.push_back({target, false});
       while (!work.empty()) {
+        if (++slice_steps > kMaxSliceSteps || work.size() > kMaxSliceOps)
+          return res;
         const SliceFrame fr = work.back();
         work.pop_back();
         if (fr.expanded) {
@@ -8542,6 +8546,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             stage.of(fr.v).kind == Stage::Gradient) {
           return res;
         }
+        if (work.size() + 1 + (size_t)d.n_in > kMaxSliceOps) return res;
         work.push_back({fr.v, true});
         for (int k = d.n_in - 1; k >= 0; --k) {
           work.push_back({m.in(d, k), false});
@@ -8878,10 +8883,60 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
         }
 
         if (local_folded > 0) {
-          plan.folded_terms += local_folded;
-          plan.hoisted.insert(plan.hoisted.end(), local_hoisted.begin(),
-                              local_hoisted.end());
-          plan.target_rewrites.push_back({oi, op.flags, std::move(tree)});
+          // If reconstructing the residual creates a brand-new Add/Sub op
+          // (peeling a term from inside a nested Add/Sub such as
+          // `(x + (y - d[i] * (-log(p)))) - x`), a potentially-infinite peeled
+          // term (`-Inf` at `p = 0`) could unmask an overflowing residual
+          // (`x + y = +Inf`), turning `-Inf` into `NaN`. Require every hoisted
+          // term to be provably finite whenever residual reconstruction builds
+          // a new Add/Sub op.
+          bool creates_new_addsub = false;
+          {
+            const size_t nn = tree.size();
+            vector<uint8_t> has_res(nn, 0);
+            vector<uint8_t> modified(nn, 0);
+            for (int idx = (int)nn - 1; idx >= 0; --idx) {
+              const TreeNode& nd = tree[(size_t)idx];
+              if (nd.kind == TreeNodeKind::Leaf) {
+                has_res[(size_t)idx] = nd.folded ? 0 : 1;
+                modified[(size_t)idx] = nd.folded ? 1 : 0;
+              } else if (nd.kind == TreeNodeKind::Neg) {
+                has_res[(size_t)idx] = has_res[(size_t)nd.left];
+                modified[(size_t)idx] = modified[(size_t)nd.left];
+              } else {
+                const bool hl = has_res[(size_t)nd.left] != 0;
+                const bool hr = has_res[(size_t)nd.right] != 0;
+                const bool ml = modified[(size_t)nd.left] != 0;
+                const bool mr = modified[(size_t)nd.right] != 0;
+                has_res[(size_t)idx] = (hl || hr) ? 1 : 0;
+                modified[(size_t)idx] = (ml || mr) ? 1 : 0;
+                if (hl && hr && (ml || mr)) creates_new_addsub = true;
+              }
+            }
+          }
+          bool all_hoisted_finite = true;
+          if (creates_new_addsub) {
+            for (const HoistedTerm& ht : local_hoisted) {
+              if (ht.is_const) continue;
+              if (!ht.inv_terms.empty()) {
+                for (const auto& it : ht.inv_terms) {
+                  if (!provably_finite(m, I, it.val)) {
+                    all_hoisted_finite = false;
+                    break;
+                  }
+                }
+              } else if (!provably_finite(m, I, ht.inv)) {
+                all_hoisted_finite = false;
+              }
+              if (!all_hoisted_finite) break;
+            }
+          }
+          if (!creates_new_addsub || all_hoisted_finite) {
+            plan.folded_terms += local_folded;
+            plan.hoisted.insert(plan.hoisted.end(), local_hoisted.begin(),
+                                local_hoisted.end());
+            plan.target_rewrites.push_back({oi, op.flags, std::move(tree)});
+          }
         }
       }
 

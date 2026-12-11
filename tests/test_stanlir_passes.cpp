@@ -8331,10 +8331,10 @@ void test_zero_table_data_check_elim() {
       expect_true("target fold fired on shared-counter fixture",
                   f_rewrites == 2);
       // 0-inner-op Select(iv, ...) debits exact trip count (16), and
-      // extract(d, i) debits 1 outer Arg + 16 inner Extracts = 17 -> delta >=
-      // 33.
-      expect_true("target fold debited both 0-inner-op scan and extract scan",
-                  shared_eval >= after_hoist + 32 && shared_eval <= kMaxEval);
+      // extract(d, i) debits 1 outer Arg + 16 inner Extracts = 17 -> exact
+      // delta == 33.
+      expect_true("target fold debited exact 0-inner-op + extract scan (33)",
+                  shared_eval == after_hoist + 33 && shared_eval <= kMaxEval);
       assert_function_valid(fopt.m, FuncId{fopt.fn}, IrStage::High,
                             "test_shared_eval_exact_debit");
       check_parity("shared-counter exact debit parity", fbase, fopt,
@@ -8377,8 +8377,8 @@ void test_zero_table_data_check_elim() {
       const int f_rewrites =
           pass_fold_loop_target_terms(fopt.m, fopt.fn, po, nullptr, &eval_ops);
       expect_true(
-          "shared eval budget stops target fold before overrun",
-          f_rewrites == 0 && eval_ops >= before_fold && eval_ops <= kMaxEval);
+          "shared eval budget stops target fold with zero debit on refusal",
+          f_rewrites == 0 && eval_ops == before_fold && eval_ops <= kMaxEval);
       expect_count("shared eval budget preserves For", count(fopt, OpKind::For),
                    1);
       assert_function_valid(fopt.m, FuncId{fopt.fn}, IrStage::High,
@@ -9132,6 +9132,51 @@ void test_fold_loop_target_terms() {
       expect_true(tag + " returns finite DBL_MAX (not +Inf)",
                   !oo.threw && oo.lp == dbl_max && !oo.threw_double &&
                       oo.lp_double == dbl_max);
+    }
+
+    // 8c) Codex R4 Must-Fix #1: peeling potentially-infinite `-log(p)` or
+    //     `sqrt(-log(p))` out of `(x + (y - d[i] * w)) - x` would create a
+    //     brand-new `x + y` residual op that overflows to `+Inf` when
+    //     `x = DBL_MAX, y = 2^970, p = 0`, turning `-Inf` into `NaN`. Must not
+    //     fold; returns `-Inf` in both Default and Fast.
+    const std::vector<double> d12 = {1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0};
+    for (int kind = 0; kind < 2; ++kind) {
+      Prog r8c_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId y = b.param(Type::scalar());
+            const ValueId p = b.param(Type::scalar());
+            const ValueId d = b.data(Type::vec(8), 0);
+            const ValueId neg_lp =
+                b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log, p));
+            const ValueId w =
+                kind == 0 ? neg_lp : b.unary(UnaryOp::Sqrt, neg_lp);
+            b.for_loop(i32(b, 0), i32(b, 7), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId dw = mul(b, b.extract(d, {i}), w);
+                         const ValueId ymdw = b.binary(BinaryOp::Sub, y, dw);
+                         const ValueId xpy = add(b, x, ymdw);
+                         b.target_add(b.binary(BinaryOp::Sub, xpy, x));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          d12);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag = std::string("R4 nested non-finite peel ") +
+                                (kind == 0 ? "neg_log" : "sqrt_neg_log") +
+                                (mode == FpMode::Fast ? " [Fast]" : " [Def]");
+        Prog opt = r8c_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        expect_true(tag + " refuses nested non-finite peel",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {dbl_max, mid, 0.0});
+        expect_true(tag + " preserves -Inf (not NaN)",
+                    !oo.threw && std::isinf(oo.lp) && oo.lp < 0.0 &&
+                        !oo.threw_double && std::isinf(oo.lp_double) &&
+                        oo.lp_double < 0.0);
+      }
     }
   }
 
