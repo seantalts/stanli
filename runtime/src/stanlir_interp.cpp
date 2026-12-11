@@ -2792,9 +2792,10 @@ void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes, int64_t stop_i,
 // analyze_block_simd (whether the JIT runs the body as SIMD blocks, which call
 // the same functions), rule for rule, so that both engines give the same bits.
 // Cells are compared by adjoint storage offset, as the JIT does, so that
-// values sharing a cell get the same answer. The JIT's extra refusals (an Fma
-// with no native or contracted form, ToI32 without native rounding) occur
-// only on x86-64 builds without AVX2, where block_* math is libm lane by lane.
+// values sharing a cell get the same answer. Explicit non-contracted Fma is
+// unconditionally refused by both engines so kForChunkReduce eligibility is
+// architecture-independent; the only remaining JIT-only refusal (ToI32 without
+// native rounding) occurs on x86-64 builds without SSE4.1.
 bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
                          BlockRun& blk) {
   constexpr int64_t kNo = std::numeric_limits<int64_t>::min();

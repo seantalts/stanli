@@ -4975,12 +4975,19 @@ void test_chunk_reduce_64() {
       Type tt = Type::scalar();
       tt.flags = kStaticVar;
       const ValueId theta = b.param(tt);
-      const ValueId one = b.constant(1.0);
+      Type ot = Type::vec(N);
+      const ValueId ones = b.param(ot);
       b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
                  [&](ValueId iv, const std::vector<ValueId>&) {
-                   if (force_soa) (void)b.unary(UnaryOp::Log, one);
                    const ValueId xi = b.extract(x, {iv});
-                   const ValueId term = b.binary(BinaryOp::Mul, xi, theta);
+                   ValueId term = b.binary(BinaryOp::Mul, xi, theta);
+                   if (force_soa) {
+                     // Live lane UnaryOp::Log that survives post-AD DCE/LICM,
+                     // forcing the 64-lane SoA path in both LogProb and FwdBwd.
+                     const ValueId oi = b.extract(ones, {iv});
+                     const ValueId lgo = b.unary(UnaryOp::Log, oi);
+                     term = b.binary(BinaryOp::Add, term, lgo);
+                   }
                    b.target_add(term);
                    return std::vector<ValueId>{};
                  });
@@ -4996,7 +5003,8 @@ void test_chunk_reduce_64() {
         layout_values(m);
       }
 
-      // Direct IR law assertion: both LogProb and FwdBwd carry kForChunkReduce.
+      // Direct IR law assertion: both LogProb and FwdBwd carry kForChunkReduce,
+      // and force_soa keeps a live UnaryOp::Log inside the FwdBwd For body.
       auto has_chunk_reduce = [&](uint32_t fn_id) {
         for (OpId oi : m.region(m.functions[fn_id].body).ops)
           if (m.op(oi).kind == OpKind::For &&
@@ -5004,9 +5012,23 @@ void test_chunk_reduce_64() {
             return true;
         return false;
       };
+      auto has_loop_log = [&](uint32_t fn_id) {
+        for (OpId oi : m.region(m.functions[fn_id].body).ops) {
+          if (m.op(oi).kind != OpKind::For) continue;
+          for (OpId bi : m.region(m.op(oi).region_id(0)).ops)
+            if (m.op(bi).kind == OpKind::Unary &&
+                (UnaryOp)m.op(bi).sub == UnaryOp::Log)
+              return true;
+        }
+        return false;
+      };
       expect_true(tag + " plain has kForChunkReduce",
                   has_chunk_reduce(plain_fn));
       expect_true(tag + " fwdbwd has kForChunkReduce", has_chunk_reduce(fb_fn));
+      if (force_soa) {
+        expect_true(tag + " fwdbwd retains live Log for SoA",
+                    has_loop_log(fb_fn));
+      }
 
       std::vector<double> vals((size_t)m.n_vals, 0.0);
       const int64_t xoff = m.val_offset[x.v];
@@ -5014,6 +5036,8 @@ void test_chunk_reduce_64() {
       vals[(size_t)(xoff + 64)] = std::numeric_limits<double>::max() / 2.0;
       vals[(size_t)(xoff + 65)] = std::numeric_limits<double>::max() / 2.0;
       vals[(size_t)m.val_offset[theta.v]] = 1.0;
+      const int64_t ooff = m.val_offset[ones.v];
+      for (int i = 0; i < N; ++i) vals[(size_t)(ooff + i)] = 1.0;
 
       const Function& fb = m.functions[fb_fn];
       const int64_t toff = fb.adj_cell_offset[fb.val_to_adj_cell[theta.v]];

@@ -599,7 +599,10 @@ bool block_simd_eligible(const Module& m, const Function& fn,
 
 // Marks kForChunkReduce on eligible forward kForBlock loops in a standalone
 // function (no AD partner). For gradient programs, ReverseAd marks
-// kForChunkReduce jointly on matching plain/AD loop pairs.
+// kForChunkReduce jointly on matching plain/AD loop pairs. All engines
+// (Interp, JIT SoA, JIT reg-fused) share the canonical 4xF64X2 chunk tree +
+// cold !isfinite replay, so finite-sum cancellations (e.g. [DBL_MAX, DBL_MAX,
+// -DBL_MAX] -> exact DBL_MAX) match bit-for-bit across all engines.
 void mark_chunk_reduce_loops(Module& m, uint32_t fn_idx);
 
 // The short log_sum_exp, of n <= kShortLogSumExp (stanlir_ops_gen.hpp)

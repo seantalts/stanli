@@ -5315,6 +5315,27 @@ fn for_block_explicit_fma_refused_without_contracted() {
                 data[8] = -1e16;
                 let slr = b.serialize(&offsets());
                 let table = callouts();
+                let host_has_fma = {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        true
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        std::is_x86_feature_detected!("fma")
+                    }
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                    {
+                        false
+                    }
+                };
+                // On x86 hosts without FMA hardware, Cranelift's ISA flags do not
+                // enable native FMA lowering, so forcing `native_fma = true` would
+                // emit a libcall relocation rejected by the JIT; only run the
+                // `native_fma = true` execution path when the host supports FMA.
+                if native_fma && !host_has_fma {
+                    continue;
+                }
                 let res = try_jit_with_native_fma(&slr, 2, native_fma);
                 if !contracted && !native_fma {
                     // Refused by analyze_block_simd -> falls back to scalar lowering,
