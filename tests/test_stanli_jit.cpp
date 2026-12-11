@@ -49,9 +49,9 @@
 
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "52 offset words");
-static_assert(STANLI_JIT_FN_COUNT == 48, "48 callouts");
-static_assert(STANLI_JIT_ABI_VERSION == 5 && STANLI_SLR1_VERSION == 4,
-              "ABI 5, SLR1 v4");
+static_assert(STANLI_JIT_FN_COUNT == 52, "52 callouts");
+static_assert(STANLI_JIT_ABI_VERSION == 6 && STANLI_SLR1_VERSION == 4,
+              "ABI 6, SLR1 v4");
 
 namespace {
 
@@ -502,6 +502,23 @@ extern "C" int64_t cb_bulk_scatter_add(double* dst, const double* src,
   }
   return n;
 }
+extern "C" void cb_block_log(const double* in, double* out,
+                             int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i) out[i] = std::log(in[i]);
+}
+extern "C" void cb_block_exp(const double* in, double* out,
+                             int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i) out[i] = std::exp(in[i]);
+}
+extern "C" void cb_block_log1p(const double* in, double* out,
+                               int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i) out[i] = std::log1p(in[i]);
+}
+extern "C" void cb_block_pow(const double* a, const double* b, double* out,
+                             int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i) out[i] = std::pow(a[i], b[i]);
+}
+
 extern "C" int32_t cb_value_unused(stanli_jit_frame* f) noexcept {
   return store(f, std::make_exception_ptr(std::logic_error("unused")));
 }
@@ -528,7 +545,8 @@ const void* const* test_fns() {
       fp(&cb_binary_value), fp(&cb_binary_pullback), fp(&cb_dot_value),
       fp(&cb_dot_pullback), fp(&cb_bulk_zero), fp(&cb_bulk_copy),
       fp(&cb_bulk_fill), fp(&cb_bulk_add_adj), fp(&cb_bulk_gather),
-      fp(&cb_bulk_scatter_add)};
+      fp(&cb_bulk_scatter_add), fp(&cb_block_log), fp(&cb_block_exp),
+      fp(&cb_block_log1p), fp(&cb_block_pow)};
   return table;
 }
 

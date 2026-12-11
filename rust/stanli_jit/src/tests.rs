@@ -659,7 +659,34 @@ fn callouts() -> Vec<usize> {
     type Index = extern "C" fn(*mut f64, *const f64, i64, *const f64, i64) -> i64;
     t[fns::BULK_GATHER as usize] = cb_bulk_gather as Index as usize;
     t[fns::BULK_SCATTER_ADD as usize] = cb_bulk_scatter_add as Index as usize;
+    type BlockUnary = extern "C" fn(*const f64, *mut f64, i32);
+    type BlockBinary = extern "C" fn(*const f64, *const f64, *mut f64, i32);
+    t[fns::BLOCK_LOG as usize] = cb_block_log as BlockUnary as usize;
+    t[fns::BLOCK_EXP as usize] = cb_block_exp as BlockUnary as usize;
+    t[fns::BLOCK_LOG1P as usize] = cb_block_log1p as BlockUnary as usize;
+    t[fns::BLOCK_POW as usize] = cb_block_pow as BlockBinary as usize;
     t
+}
+
+extern "C" fn cb_block_log(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        unsafe { *out.add(i) = (*inp.add(i)).ln() };
+    }
+}
+extern "C" fn cb_block_exp(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        unsafe { *out.add(i) = (*inp.add(i)).exp() };
+    }
+}
+extern "C" fn cb_block_log1p(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        unsafe { *out.add(i) = (*inp.add(i)).ln_1p() };
+    }
+}
+extern "C" fn cb_block_pow(a: *const f64, b: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        unsafe { *out.add(i) = (*a.add(i)).powf(*b.add(i)) };
+    }
 }
 
 /// `raw` as an index into `size` elements, as the interpreter accepts it.
@@ -1401,7 +1428,7 @@ fn abi_matches_the_header() {
         "} stanli_jit_fn_id;",
         "STANLI_JIT_FN_",
     );
-    let want: [(&str, u32); 49] = [
+    let want: [(&str, u32); 53] = [
         ("CALL_KERNEL", fns::CALL_KERNEL),
         ("TAPE_GROW", fns::TAPE_GROW),
         ("REJECT", fns::REJECT),
@@ -1450,6 +1477,10 @@ fn abi_matches_the_header() {
         ("BULK_ADD_ADJ", fns::BULK_ADD_ADJ),
         ("BULK_GATHER", fns::BULK_GATHER),
         ("BULK_SCATTER_ADD", fns::BULK_SCATTER_ADD),
+        ("BLOCK_LOG", fns::BLOCK_LOG),
+        ("BLOCK_EXP", fns::BLOCK_EXP),
+        ("BLOCK_LOG1P", fns::BLOCK_LOG1P),
+        ("BLOCK_POW", fns::BLOCK_POW),
         ("COUNT", fns::COUNT),
     ];
     assert_eq!(ids.len(), want.len());
@@ -3162,5 +3193,289 @@ fn adj_zero_prefix_and_overwrite_lowering() {
         assert_eq!(t.adj[1], 3.0, "level {level}: dx[1]");
         assert_eq!(t.adj[2], 1.0, "level {level}: dy[0]");
         assert_eq!(t.adj[3], 1.0, "level {level}: dy[1]");
+    }
+}
+
+#[test]
+fn for_block_simd_math_and_tail_match_scalar() {
+    use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
+    for &compensated in &[false, true] {
+        for &n in &[0usize, 1, 8, 64, 65, 70, 130] {
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let cap = n.max(1);
+            let x = b.arg(cap as i32, 0);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n as i64 - 1) as f64);
+            let half = b.konst(0.5);
+            let two = b.konst(2.0);
+            let loop_idx_before = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                let l = b.unary(un::LOG, xi);
+                let lh = b.binary(B_MUL, l, half);
+                let e = b.unary(un::EXP, lh);
+                let lp1 = b.unary(un::LOG1P, e);
+                let sq = b.unary(un::SQUARE, lp1);
+                let sqh = b.binary(B_ADD, sq, half);
+                let rt = b.unary(un::SQRT, sqh);
+                let pw = b.binary(bin::POW, rt, two);
+                let inv = b.unary(U_INV, pw);
+                let term = b.binary(B_SUB, l, inv);
+                let oi = b.ops.len();
+                b.target_add(term);
+                if compensated {
+                    b.ops[oi].flags |= K_COMPENSATED;
+                }
+                vec![]
+            });
+            // Mark the For op with FOR_BLOCK.
+            for oi in loop_idx_before..b.ops.len() {
+                if b.ops[oi].kind == op::FOR {
+                    b.ops[oi].law |= FOR_BLOCK;
+                }
+            }
+            b.entries[0] = fwd;
+            let data: Vec<f64> = (0..cap).map(|k| 1.25 + 0.03 * (k as f64)).collect();
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+            let mut t0 = TestFrame::new(&b, 0, data.clone(), &table);
+            let mut t2 = TestFrame::new(&b, 0, data.clone(), &table);
+            assert_eq!(t0.run(&j0, 0), 0);
+            assert_eq!(t2.run(&j2, 0), 0);
+            assert_eq!(
+                t0.f.lp.to_bits(),
+                t2.f.lp.to_bits(),
+                "n={n} comp={compensated}: lp {} vs {}",
+                t0.f.lp,
+                t2.f.lp
+            );
+            assert_eq!(
+                t0.f.lp_comp.to_bits(),
+                t2.f.lp_comp.to_bits(),
+                "n={n} comp={compensated}: lp_comp"
+            );
+            assert_eq!(t0.vals.len(), t2.vals.len());
+            for (k, (&a, &c)) in t0.vals.iter().zip(t2.vals.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    c.to_bits(),
+                    "n={n} comp={compensated}: vals[{k}] {a} vs {c}"
+                );
+            }
+            if !compensated && n >= 64 {
+                // Also test FLAG_FAST_MODE (2-wide F64X2 reduction).
+                let opt = Options {
+                    abi_version: ABI_VERSION,
+                    flags: crate::FLAG_FAST_MODE,
+                    opt_level: 2,
+                    reserved: 0,
+                };
+                let mut code = Code {
+                    code: std::ptr::null_mut(),
+                    code_len: 0,
+                    n_entries: 0,
+                    reserved: 0,
+                    entry_offset: [crate::NO_ENTRY; crate::slr1::ENTRY_COUNT],
+                    unwind: std::ptr::null_mut(),
+                    unwind_len: 0,
+                };
+                let mut err = [0i8; 256];
+                let rc = unsafe {
+                    crate::stanli_jit_compile(
+                        slr.as_ptr(),
+                        slr.len(),
+                        &opt,
+                        &mut code,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(rc, crate::OK);
+                let mut exec: *mut Exec = std::ptr::null_mut();
+                let rc = unsafe {
+                    crate::stanli_jit_exec_install(&code, &mut exec, err.as_mut_ptr(), err.len())
+                };
+                assert_eq!(rc, crate::OK);
+                let mut tf = TestFrame::new(&b, 0, data, &table);
+                let rc = unsafe {
+                    crate::stanli_jit_exec_run(exec, 0, (&mut tf.f as *mut Frame).cast())
+                };
+                assert_eq!(rc, 0);
+                assert!(
+                    (tf.f.lp - t0.f.lp).abs() < 1e-11,
+                    "fast n={n}: {} vs {}",
+                    tf.f.lp,
+                    t0.f.lp
+                );
+                unsafe {
+                    crate::stanli_jit_exec_free(exec);
+                    crate::stanli_jit_code_free(&mut code);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn for_block_simd_mid_block_reject() {
+    use crate::slr1_gen::FOR_BLOCK;
+    for &fail_lane in &[0usize, 5, 63, 64, 129] {
+        let n = 130usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let zero = b.konst(0.0);
+        let ten = b.konst(10.0);
+        let hundred = b.konst(100.0);
+        let msg = b.messages.len() as u32;
+        b.messages.push(b"neg lane".to_vec());
+        let loop_idx_before = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let xi = b.extract(x, iv);
+            let pre = b.binary(B_ADD, ten, xi);
+            b.target_add(pre);
+            let bad = b.cmp(cmp::LT, xi, zero);
+            b.if_else(
+                bad,
+                0,
+                |b| {
+                    b.emit(op::REJECT, 0, 0, &[xi], &[], 0, 0, msg);
+                    vec![]
+                },
+                |_| vec![],
+            );
+            let post = b.binary(B_ADD, hundred, xi);
+            b.target_add(post);
+            vec![]
+        });
+        for oi in loop_idx_before..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK;
+            }
+        }
+        b.entries[0] = fwd;
+        let mut data: Vec<f64> = (0..n).map(|k| 1.0 + 0.25 * (k as f64)).collect();
+        data[fail_lane] = -3.0;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t0.run(&j0, 0), 1);
+        assert_eq!(t2.run(&j2, 0), 1);
+        assert_eq!(
+            t0.f.lp.to_bits(),
+            t2.f.lp.to_bits(),
+            "fail_lane={fail_lane}: lp {} vs {}",
+            t0.f.lp,
+            t2.f.lp
+        );
+    }
+}
+
+#[test]
+fn for_block_simd_fused_fwdbwd() {
+    use crate::slr1_gen::FOR_BLOCK;
+    for &n in &[64usize, 70] {
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let sigma = b.arg(1, n as u32);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let mhalf = b.konst(-0.5);
+        let loop_idx_before = b.ops.len();
+        let mut cell_vs = vec![x, sigma];
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let xi = b.extract(x, iv);
+            let z = b.binary(bin::DIV, xi, sigma);
+            let z2 = b.unary(un::SQUARE, z);
+            let term = b.binary(B_MUL, mhalf, z2);
+            b.target_add(term);
+            cell_vs.extend([xi, z, z2, term]);
+            b.emit(op::ADJ_ZERO, 0, 0, &[xi], &[], 0, 0, 0);
+            b.emit(op::ADJ_ZERO, 0, 0, &[z], &[], 0, 0, 0);
+            b.emit(op::ADJ_ZERO, 0, 0, &[z2], &[], 0, 0, 0);
+            b.emit(op::ADJ_ZERO, 0, 0, &[term], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, adj::LP, 0, &[term], &[], 0, 0, 0);
+            let d_term = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[term], &[d_term], 0, 0, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::BINARY_RULE,
+                0,
+                &[mhalf, z2, mhalf, z2, term, d_term],
+                &[],
+                0,
+                0,
+                (B_MUL as u32) | (1 << 17),
+            );
+            let d_z2 = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[z2], &[d_z2], 0, 0, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::UNARY_RULE,
+                0,
+                &[z, z, z2, d_z2],
+                &[],
+                0,
+                0,
+                un::SQUARE as u32,
+            );
+            let d_z = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[z], &[d_z], 0, 0, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::BINARY_RULE,
+                0,
+                &[xi, sigma, xi, sigma, z, d_z],
+                &[],
+                0,
+                0,
+                (bin::DIV as u32) | (1 << 16) | (1 << 17),
+            );
+            let d_xi = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[xi], &[d_xi], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[x, d_xi, iv], &[], 0, 0, 0);
+            vec![]
+        });
+        b.cells(fwd, &cell_vs);
+        for oi in loop_idx_before..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK;
+            }
+        }
+        b.entries[0] = fwd;
+        let mut data: Vec<f64> = (0..n).map(|k| -1.5 + 0.07 * (k as f64)).collect();
+        data.push(1.7); // sigma
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.f.lp_adj = 1.0;
+        t2.f.lp_adj = 1.0;
+        assert_eq!(t0.run(&j0, 0), 0, "t0 errors: {:?}", t0.errors);
+        assert_eq!(t2.run(&j2, 0), 0, "t2 errors: {:?}", t2.errors);
+        assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "n={n} lp");
+        // Outer parameter cells (x[0..n] and sigma at index n) must match bit-for-bit.
+        for k in 0..=n {
+            assert_eq!(
+                t0.adj[k].to_bits(),
+                t2.adj[k].to_bits(),
+                "n={n} adj[{k}] {} vs {}",
+                t0.adj[k],
+                t2.adj[k]
+            );
+        }
     }
 }
