@@ -43,9 +43,11 @@ inline double bernoulli_partial(int y, double theta) {
 // Stan Math's formulas. Stan Math then drops log1p(exp(z)) below z = -20,
 // takes the partial as the sign there and as (2y - 1) * exp(-z) above 20,
 // which is up to 1e7 ULP off. Here z < -20 takes z - log1p(1 / exp(-z)) and
-// (2y - 1) / (1 + 1 / exp(-z)), and z > 20 keeps the formulas of the middle:
-// neither overflows or cancels for any z, and infinities give Stan Math's
-// values.
+// (2y - 1) / (1 + 1 / exp(-z)), and z > 20 keeps the formulas of the middle.
+// For sufficiently negative finite z (z < -709.78), the intermediate exp(-z)
+// overflows to +inf, and 1 / (+inf) = 0 in the z < -20 branch recovers exact
+// finite z and sign without NaN or overflow in the returned value/partial;
+// infinite z also gives Stan Math's values.
 constexpr double kBernoulliLogitTail = -20.0;
 
 inline double bernoulli_logit_term(double z, double exp_m_z) {
@@ -150,15 +152,35 @@ void bernoulli_logit_array_fwd(KernelCtx& ctx) {
   } else {
     std::fill_n(ctx.scratch, static_cast<size_t>(2 * n), 0.0);
   }
-  if (one_y)
-    stan::math::check_bounded(function, "n", ctx.idata[0], 0, 1);
-  else
-    stan::math::check_bounded(function, "n", y, 0, 1);
+  if constexpr (!Summed) {
+    bool bad = false;
+    for (Eigen::Index i = 0; i < n; ++i) {
+      const int yi = one_y ? ctx.idata[0] : ctx.idata[i];
+      const double ti = theta.data[theta.len == 1 ? 0 : i];
+      bad |= (yi < 0 || yi > 1 || std::isnan(ti));
+    }
+    if (bad) {
+      for (Eigen::Index i = 0; i < n; ++i) {
+        const int yi = one_y ? ctx.idata[0] : ctx.idata[i];
+        const double ti = theta.data[theta.len == 1 ? 0 : i];
+        stan::math::check_bounded(function, "n", yi, 0, 1);
+        stan::math::check_not_nan(
+            function, "Logit transformed probability parameter", ti);
+      }
+    }
+  } else {
+    if (one_y)
+      stan::math::check_bounded(function, "n", ctx.idata[0], 0, 1);
+    else
+      stan::math::check_bounded(function, "n", y, 0, 1);
+  }
   if (!Summed && theta.len == 1) broadcast.setConstant(n, theta.data[0]);
   const Eigen::Map<const Eigen::ArrayXd> theta_val(
       !Summed && theta.len == 1 ? broadcast.data() : theta.data, n);
-  stan::math::check_not_nan(function, "Logit transformed probability parameter",
-                            theta_val);
+  if constexpr (Summed) {
+    stan::math::check_not_nan(
+        function, "Logit transformed probability parameter", theta_val);
+  }
   if (bernoulli_drop_propto(ctx)) {
     Eigen::Map<Eigen::ArrayXd>(ctx.out.data, Summed ? 1 : n).setZero();
     return;
@@ -361,6 +383,19 @@ void with_int_group(const IntGroup& g, F&& f) {
   else
     f(Eigen::Map<const Eigen::VectorXi>(g.values, g.count));
 }
+// Tail-stable d/dt [n * log_inv_logit(t) + (trials - n) * log1m_inv_logit(t)]
+// = n * inv_logit(-t) - (trials - n) * inv_logit(t). Avoids catastrophic
+// cancellation of n - trials * exp(log_inv_logit(t)) when n == trials and
+// t > 37 (where exp(log_inv_logit(t)) rounds to 1.0).
+inline double binomial_logit_partial(double n, double trials, double t) {
+  if (t >= 0.0) {
+    const double e = std::exp(-t);
+    return (n * e - (trials - n)) / (1.0 + e);
+  }
+  const double e = std::exp(t);
+  return (n - (trials - n) * e) / (1.0 + e);
+}
+
 // Element i's value and its one partial, walking stan-math's own branches,
 // for len elements: each element is what the scalar op it replaces
 // computed, without a tape. Survey_model presents 2,370 of them in one op,
@@ -381,26 +416,55 @@ bool binomial_terms(KernelCtx& ctx, int64_t len, double* values,
   const bool active = mode.is_active(0);
   const bool propto = mode.propto;
   const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata);
-  if (norm == nullptr) {
-    with_int_group(g1, [&](const auto& n) {
-      with_int_group(g2, [&](const auto& trials) {
-        stan::math::check_bounded(function, "Successes variable", n, 0, trials);
+  if (mode.elementwise) {
+    bool bad = false;
+    for (int64_t i = 0; i < len; ++i) {
+      const int ni = g1.at(i);
+      const int Ni = g2.at(i);
+      const double ti = theta.data[theta.len == 1 ? 0 : i];
+      const bool t_bad = Logit ? !std::isfinite(ti) : !(ti >= 0.0 && ti <= 1.0);
+      bad |= (ni < 0 || Ni < 0 || ni > Ni || t_bad);
+    }
+    if (bad) {
+      for (int64_t i = 0; i < len; ++i) {
+        const int ni = g1.at(i);
+        const int Ni = g2.at(i);
+        const double ti = theta.data[theta.len == 1 ? 0 : i];
+        stan::math::check_bounded(function, "Successes variable", ni, 0, Ni);
         stan::math::check_nonnegative(function, "Population size parameter",
-                                      trials);
-      });
-    });
-  }
-  const Eigen::Map<const Eigen::VectorXd> theta_vec(theta.data, theta.len);
-  if constexpr (Logit) {
-    stan::math::check_finite(function, "Probability parameter", theta_vec);
+                                      Ni);
+        if constexpr (Logit) {
+          stan::math::check_finite(function, "Probability parameter", ti);
+        } else {
+          stan::math::check_bounded(function, "Probability parameter", ti, 0.0,
+                                    1.0);
+        }
+      }
+    }
   } else {
-    stan::math::check_bounded(function, "Probability parameter", theta_vec, 0.0,
-                              1.0);
+    if (norm == nullptr) {
+      with_int_group(g1, [&](const auto& n) {
+        with_int_group(g2, [&](const auto& trials) {
+          stan::math::check_bounded(function, "Successes variable", n, 0,
+                                    trials);
+          stan::math::check_nonnegative(function, "Population size parameter",
+                                        trials);
+        });
+      });
+    }
+    const Eigen::Map<const Eigen::VectorXd> theta_vec(theta.data, theta.len);
+    if constexpr (Logit) {
+      stan::math::check_finite(function, "Probability parameter", theta_vec);
+    } else {
+      stan::math::check_bounded(function, "Probability parameter", theta_vec,
+                                0.0, 1.0);
+    }
   }
   if (propto && !active) {
     std::fill_n(values, static_cast<size_t>(len), 0.0);
     return false;
   }
+  if (len == 0) return false;
   const bool one_theta = theta.len == 1;
   double la = 0.0, lb = 0.0;
   const auto logs = [&](double t) {
@@ -424,7 +488,7 @@ bool binomial_terms(KernelCtx& ctx, int64_t len, double* values,
       if (!propto && !skip_norm_in_loop)
         lp += norm ? norm->per_elem[static_cast<size_t>(i)]
                    : stan::math::binomial_coefficient_log(trials, n);
-      partial = n - trials * std::exp(la);
+      partial = binomial_logit_partial(n, trials, t);
     } else {
       // Only the logs that the outcome uses.
       const auto log_t = [&] { return one_theta ? la : std::log(t); };
@@ -497,100 +561,144 @@ void binomial_vector_fwd(KernelCtx& ctx) {
   if (active) ctx.scratch[len] = 1.0;
 }
 
+// Shared-probability / shared-logit summed binomial path (theta.len <= 1).
+// Handles both cached (norm != nullptr) and uncached calls, propto and
+// non-propto, pairing each observation's binomial_coefficient_log with its
+// likelihood term before pairwise reduction to avoid cross-observation
+// cancellation, and using tail-stable binomial_logit_partial.
 template <bool Logit>
-void binomial_scalar_cached_fwd(KernelCtx& ctx, const IntGroups& groups,
-                                const LpmfNormCache& norm) {
+void binomial_scalar_fwd(KernelCtx& ctx, const IntGroups& groups,
+                         const LpmfNormCache* norm) {
   static constexpr const char* function =
       Logit ? "binomial_logit_lpmf" : "binomial_lpmf";
   const IntGroup& g1 = groups.group[0];
   const IntGroup& g2 = groups.group[1];
+  const Desc& theta = ctx.in[0];
   const DensityMode mode = density_mode(ctx);
-  const double t = ctx.in[0].data[0];
-  if constexpr (Logit) {
-    stan::math::check_finite(function, "Probability parameter", t);
-  } else {
-    stan::math::check_bounded(function, "Probability parameter", t, 0.0, 1.0);
-  }
-  ctx.scratch[0] = 0.0;
-  ctx.scratch[1] = 0.0;
-  const int64_t len = std::max(g1.count, g2.count);
-  if (len == 1) {
-    const int n = g1.values[0];
-    const int trials = g2.values[0];
-    double lp = 0.0, partial = 0.0;
-    if constexpr (Logit) {
-      const double la = stan::math::log_inv_logit(t);
-      const double lb = stan::math::log1m_inv_logit(t);
-      lp = n * la + (trials - n) * lb + norm.per_elem[0];
-      partial = n - trials * std::exp(la);
-    } else {
-      lp = norm.per_elem[0];
-      if (trials != 0) {
-        if (n == 0) {
-          lp += trials * stan::math::log1m(t);
-          partial = -(trials / (1.0 - t));
-        } else if (n == trials) {
-          lp += n * std::log(t);
-          partial = n / t;
+  const bool propto = mode.propto;
+  const bool active = mode.is_active(0);
+  if (norm == nullptr) {
+    with_int_group(g1, [&](const auto& n) {
+      with_int_group(g2, [&](const auto& trials) {
+        if (theta.len == 1) {
+          stan::math::check_consistent_sizes(
+              function, "Successes variable", n, "Population size parameter",
+              trials, "Probability parameter", theta.data[0]);
         } else {
-          lp += n * std::log(t) + (trials - n) * stan::math::log1m(t);
-          partial = n / t - (trials - n) / (1.0 - t);
+          const Eigen::Map<const Eigen::VectorXd> tv(theta.data, theta.len);
+          stan::math::check_consistent_sizes(
+              function, "Successes variable", n, "Population size parameter",
+              trials, "Probability parameter", tv);
         }
-      }
+      });
+    });
+  }
+  std::fill_n(ctx.scratch, static_cast<size_t>(theta.len + 1), 0.0);
+  if (norm == nullptr) {
+    with_int_group(g1, [&](const auto& n) {
+      with_int_group(g2, [&](const auto& trials) {
+        stan::math::check_bounded(function, "Successes variable", n, 0, trials);
+        stan::math::check_nonnegative(function, "Population size parameter",
+                                      trials);
+      });
+    });
+  }
+  if (theta.len > 0) {
+    const double t = theta.data[0];
+    if constexpr (Logit) {
+      stan::math::check_finite(function, "Probability parameter", t);
+    } else {
+      stan::math::check_bounded(function, "Probability parameter", t, 0.0, 1.0);
     }
-    ctx.out.data[0] = lp;
-    if (mode.is_active(0)) {
-      ctx.scratch[0] = partial;
-      ctx.scratch[1] = 1.0;
-    }
+  }
+  if (g1.count == 0 || g2.count == 0 || theta.len == 0) {
+    ctx.out.data[0] = 0.0;
     return;
   }
+  const double t = theta.data[0];
+  if (propto && !active) {
+    ctx.out.data[0] = 0.0;
+    return;
+  }
+  const int64_t len = std::max(g1.count, g2.count);
+  const bool use_fast_sum = !propto && norm != nullptr && norm->fast_mode;
+  const auto coef_at = [&](int64_t i, int Ni, int ni) -> double {
+    if (propto) return 0.0;
+    return norm != nullptr ? norm->per_elem[static_cast<size_t>(i)]
+                           : stan::math::binomial_coefficient_log(Ni, ni);
+  };
+  int64_t sum_n_i = 0, sum_N_i = 0;
+  for (int64_t i = 0; i < len; ++i) {
+    sum_n_i += g1.at(i);
+    sum_N_i += g2.at(i);
+  }
+  const double sum_n = static_cast<double>(sum_n_i);
+  const double sum_N = static_cast<double>(sum_N_i);
+  const double sum_fail = static_cast<double>(sum_N_i - sum_n_i);
   if constexpr (Logit) {
-    sink s = sink_for_args(ctx, 1);
-    {
-      sink_scope active(s);
-      with_int_group(g1, [&](const auto& n) {
-        with_int_group(g2, [&](const auto& N) {
-          record_probability_call([&] {
-            return stan::math::binomial_logit_lpmf<true>(n, N, rvar(t));
-          });
-        });
+    const double la = stan::math::log_inv_logit(t);
+    const double lb = stan::math::log1m_inv_logit(t);
+    double logp = 0.0;
+    if (propto) {
+      logp = sum_n * la + sum_fail * lb;
+    } else if (use_fast_sum) {
+      logp = norm->sum + (sum_n * la + sum_fail * lb);
+    } else if (len == 1) {
+      const int ni = g1.at(0), Ni = g2.at(0);
+      logp = coef_at(0, Ni, ni) + (ni * la + (Ni - ni) * lb);
+    } else {
+      logp = pairwise_sum(0, len, [&](int64_t i) {
+        const int ni = g1.at(i), Ni = g2.at(i);
+        return coef_at(i, Ni, ni) + (ni * la + (Ni - ni) * lb);
       });
     }
-    ctx.out.data[0] = s.value + norm.sum;
-    if (!mode.is_active(0)) {
-      ctx.scratch[0] = 0.0;
-      ctx.scratch[1] = 0.0;
+    ctx.out.data[0] = logp;
+    if (active) {
+      ctx.scratch[0] = binomial_logit_partial(sum_n, sum_N, t);
+      ctx.scratch[1] = 1.0;
     }
   } else {
+    const double log_t = std::log(t);
     const double log1m_t = stan::math::log1m(t);
-    double logp = norm.sum;
-    double sum_n = 0.0, sum_N = 0.0;
-    for (int64_t i = 0; i < len; ++i) {
-      const int ni = g1.at(i);
-      const int Ni = g2.at(i);
+    const auto elem_term = [&](int64_t i) -> double {
+      const int ni = g1.at(i), Ni = g2.at(i);
+      double term = coef_at(i, Ni, ni);
       if (Ni != 0) {
-        if (ni == 0) {
-          logp += Ni * log1m_t;
-        } else if (ni == Ni) {
-          logp += ni * std::log(t);
-        } else {
-          logp += ni * std::log(t) + (Ni - ni) * log1m_t;
-        }
+        if (ni == 0)
+          term += Ni * log1m_t;
+        else if (ni == Ni)
+          term += ni * log_t;
+        else
+          term += ni * log_t + (Ni - ni) * log1m_t;
       }
-      sum_n += ni;
-      sum_N += Ni;
+      return term;
+    };
+    const auto sum_lik = [&]() -> double {
+      if (sum_N_i == 0) return 0.0;
+      if (sum_n_i == 0) return sum_N * log1m_t;
+      if (sum_n_i == sum_N_i) return sum_n * log_t;
+      return sum_n * log_t + sum_fail * log1m_t;
+    };
+    double logp = 0.0;
+    if (propto) {
+      logp = sum_lik();
+    } else if (use_fast_sum) {
+      logp = norm->sum + sum_lik();
+    } else if (len == 1) {
+      logp = elem_term(0);
+    } else {
+      logp = pairwise_sum(0, len, elem_term);
     }
     ctx.out.data[0] = logp;
-    if (mode.is_active(0)) {
+    if (active) {
       double partial = 0.0;
-      if (sum_N != 0.0) {
-        if (sum_n == 0.0)
+      if (sum_N_i != 0) {
+        if (sum_n_i == 0)
           partial = -(sum_N / (1.0 - t));
-        else if (sum_n == sum_N)
+        else if (sum_n_i == sum_N_i)
           partial = sum_n / t;
         else
-          partial = sum_n / t - (sum_N - sum_n) / (1.0 - t);
+          partial = sum_n / t - sum_fail / (1.0 - t);
       }
       ctx.scratch[0] = partial;
       ctx.scratch[1] = 1.0;
@@ -598,53 +706,24 @@ void binomial_scalar_cached_fwd(KernelCtx& ctx, const IntGroups& groups,
   }
 }
 
-#define STANLI_BINOMIAL_FWD(fname, dist, logit)                        \
-  void fname(KernelCtx& ctx) {                                         \
-    const DensityMode mode = density_mode(ctx);                        \
-    const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata);   \
-    if (mode.elementwise) {                                            \
-      if (ctx.out.len > 1 || (!mode.propto && norm != nullptr)) {      \
-        binomial_elt_vector_fwd<logit>(ctx);                           \
-        return;                                                        \
-      }                                                                \
-      const IntGroups groups = binomial_groups(ctx);                   \
-      const IntGroup& g1 = groups.group[0];                            \
-      const IntGroup& g2 = groups.group[1];                            \
-      density_fwd_elt<1, 3>(                                           \
-          ctx,                                                         \
-          [&](int64_t n, const auto& theta) {                          \
-            return stan::math::dist<true>(g1.at(n), g2.at(n), theta);  \
-          },                                                           \
-          [&](int64_t n, const auto& theta) {                          \
-            return stan::math::dist<false>(g1.at(n), g2.at(n), theta); \
-          });                                                          \
-      return;                                                          \
-    }                                                                  \
-    if (ctx.in[0].len > 1) {                                           \
-      binomial_vector_fwd<logit>(ctx);                                 \
-      return;                                                          \
-    }                                                                  \
-    const IntGroups groups = binomial_groups(ctx);                     \
-    if (!mode.propto && norm != nullptr) {                             \
-      binomial_scalar_cached_fwd<logit>(ctx, groups, *norm);           \
-      return;                                                          \
-    }                                                                  \
-    with_int_group(groups.group[0], [&](const auto& n) {               \
-      with_int_group(groups.group[1], [&](const auto& N) {             \
-        density_fwd_v<1, 3>(                                           \
-            ctx,                                                       \
-            [&](const auto& theta) {                                   \
-              return stan::math::dist<true>(n, N, theta);              \
-            },                                                         \
-            [&](const auto& theta) {                                   \
-              return stan::math::dist<false>(n, N, theta);             \
-            });                                                        \
-      });                                                              \
-    });                                                                \
+#define STANLI_BINOMIAL_FWD(fname, logit)                            \
+  void fname(KernelCtx& ctx) {                                       \
+    const DensityMode mode = density_mode(ctx);                      \
+    const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata); \
+    if (mode.elementwise) {                                          \
+      binomial_elt_vector_fwd<logit>(ctx);                           \
+      return;                                                        \
+    }                                                                \
+    if (ctx.in[0].len > 1) {                                         \
+      binomial_vector_fwd<logit>(ctx);                               \
+      return;                                                        \
+    }                                                                \
+    const IntGroups groups = binomial_groups(ctx);                   \
+    binomial_scalar_fwd<logit>(ctx, groups, norm);                   \
   }
 
-STANLI_BINOMIAL_FWD(binomial_fwd, binomial_lpmf, false)
-STANLI_BINOMIAL_FWD(binomial_logit_fwd, binomial_logit_lpmf, true)
+STANLI_BINOMIAL_FWD(binomial_fwd, false)
+STANLI_BINOMIAL_FWD(binomial_logit_fwd, true)
 #undef STANLI_BINOMIAL_FWD
 
 // The binomials' cumulative-distribution functions, which have the same

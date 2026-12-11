@@ -6856,6 +6856,112 @@ void test_inline_stdlib_scalar_and_vector() {
   }
 }
 
+void test_inline_stdlib_lpmf_dispatch() {
+  struct LpmfCase {
+    const char* name;
+    uint16_t op;
+    bool two_int;
+    std::vector<int32_t> scalar_idata;
+    std::vector<int32_t> vec_idata;
+    std::vector<std::vector<double>> pts;
+  };
+  auto pack2 = [](const std::vector<int32_t>& n, bool sn,
+                  const std::vector<int32_t>& N, bool sN) {
+    std::vector<int32_t> id;
+    append_int_group(id, n.data(), (int64_t)n.size());
+    append_int_group(id, N.data(), (int64_t)N.size());
+    id.push_back((sn ? 1 : 0) | (sN ? 2 : 0));
+    return id;
+  };
+  const std::vector<LpmfCase> cases = {
+      {"bernoulli",
+       OP_BERNOULLI_LPMF,
+       false,
+       {1},
+       {0, 1, 1, 0, 1, 0, 1, 1},
+       {{0.25}, {0.8}}},
+      {"bernoulli_logit",
+       OP_BERNOULLI_LOGIT_LPMF,
+       false,
+       {1},
+       {0, 1, 1, 0, 1, 0, 1, 1},
+       {{-1.2}, {0.7}, {40.0}}},
+      {"binomial",
+       OP_BINOMIAL_LPMF,
+       true,
+       pack2({3}, true, {7}, true),
+       pack2({0, 1, 2, 3, 4, 5, 2, 1}, false, {5, 5, 5, 5, 5, 5, 5, 5}, false),
+       {{0.3}, {0.75}}},
+      {"binomial_logit",
+       OP_BINOMIAL_LOGIT_LPMF,
+       true,
+       pack2({1}, true, {1}, true),
+       pack2({0, 1, 2, 3, 4, 5, 2, 1}, false, {5, 5, 5, 5, 5, 5, 5, 5}, false),
+       {{-1.5}, {0.4}, {40.0}}},
+  };
+  auto build_lpmf = [](uint16_t op, const std::vector<int32_t>& idata,
+                       int64_t vec_len, DensityMode mode) {
+    return build([&](Builder& b) {
+      const Type t =
+          vec_len == 1 ? Type::scalar() : Type::vec((int32_t)vec_len);
+      const bool act = mode.is_active(0);
+      const ValueId theta = b.param(t, act, act);
+      KernelSite site;
+      const int64_t out_len = mode.elementwise ? vec_len : 1;
+      if (!bind_kernel_site(op, mode.byte(), {vec_len}, out_len, idata, nullptr,
+                            &site))
+        throw std::logic_error("missing LPMF kernel");
+      site.adjoint_mask = mode.active;
+      const uint32_t s = b.add_site(site);
+      const Type out_t =
+          out_len == 1 ? Type::scalar() : Type::vec((int32_t)out_len);
+      ValueId res = b.call_kernel(s, {theta}, {out_t})[0];
+      if (out_len > 1) res = b.reduce(ReduceOp::Sum, res);
+      b.target_add(res);
+    });
+  };
+  for (const LpmfCase& c : cases) {
+    // Scalar (N = 1, summed) must inline via runtime/stdlib.
+    for (bool propto : {false, true}) {
+      const std::string tag =
+          std::string(c.name) + " scalar" + (propto ? " propto" : "");
+      const Prog before =
+          build_lpmf(c.op, c.scalar_idata, 1, DensityMode{1, false, propto});
+      Prog after = before;
+      const int n =
+          pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+      expect_count(tag + " inlined", n, 1);
+      expect_count(tag + " CallKernel removed",
+                   count(after, OpKind::CallKernel), 0);
+      check_parity(tag, before, after, c.pts, 1e-12, false);
+      check_parity(tag + " jit", before, after, c.pts, 1e-12, true);
+    }
+    // Vector (N = 8, summed) must stay on native CallKernel.
+    {
+      const Prog vec_before =
+          build_lpmf(c.op, c.vec_idata, 8, DensityMode{1, false, false});
+      Prog vec_after = vec_before;
+      const int n = pass_inline_stdlib_densities(vec_after.m, vec_after.fn,
+                                                 PassOptions{});
+      expect_count(std::string(c.name) + " vector stays on native kernel", n,
+                   0);
+      expect_count(std::string(c.name) + " vector CallKernel kept",
+                   count(vec_after, OpKind::CallKernel), 1);
+    }
+    // Elementwise (N = 8) must stay on native CallKernel.
+    {
+      const Prog elt_before =
+          build_lpmf(c.op, c.vec_idata, 8, DensityMode{1, true, false});
+      Prog elt_after = elt_before;
+      const int n = pass_inline_stdlib_densities(elt_after.m, elt_after.fn,
+                                                 PassOptions{});
+      expect_count(std::string(c.name) + " elt stays on native kernel", n, 0);
+      expect_count(std::string(c.name) + " elt CallKernel kept",
+                   count(elt_after, OpKind::CallKernel), 1);
+    }
+  }
+}
+
 void test_inline_stdlib_constant_folding() {
   for (bool propto : {false, true}) {
     const std::string tag =
@@ -8760,6 +8866,7 @@ int main() {
       {"unswitch_loops", test_unswitch_loops},
       {"failed_block_loop_frame", test_failed_block_loop_frame},
       {"inline_stdlib_scalar_and_vector", test_inline_stdlib_scalar_and_vector},
+      {"inline_stdlib_lpmf_dispatch", test_inline_stdlib_lpmf_dispatch},
       {"inline_stdlib_constant_folding", test_inline_stdlib_constant_folding},
       {"inline_stdlib_loop_hoisting", test_inline_stdlib_loop_hoisting},
       {"inline_stdlib_subnormal_grad", test_inline_stdlib_subnormal_grad},
