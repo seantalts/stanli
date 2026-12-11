@@ -8466,6 +8466,8 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     RegionId body_r{};
     vector<HoistedTerm> hoisted;
     vector<TargetRewrite> target_rewrites;
+    vector<OpId> untouched_targets;
+    bool has_surviving_target = false;
     int folded_terms = 0;
   };
 
@@ -9027,7 +9029,17 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
       }
 
       for (TargetEntry& te : entries) {
-        if (!te.accepted) continue;
+        if (!te.accepted) {
+          plan.untouched_targets.push_back(te.target_op);
+          plan.has_surviving_target = true;
+          continue;
+        }
+        for (const TreeNode& nd : te.tree) {
+          if (nd.kind == TreeNodeKind::Leaf && !nd.folded) {
+            plan.has_surviving_target = true;
+            break;
+          }
+        }
         plan.folded_terms += te.local_folded;
         plan.hoisted.insert(plan.hoisted.end(), te.local_hoisted.begin(),
                             te.local_hoisted.end());
@@ -9054,13 +9066,23 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
 
   for (const LoopPlan& plan : plans) {
     total_folded += plan.folded_terms;
+    // When a loop is partially folded (hoisted terms emitted before the loop
+    // while at least one TargetAdd remains inside the loop), hoisting a large
+    // sum ahead of tiny residual increments could otherwise cause the tiny
+    // residuals to round away on every trip (e.g. N < kFoldMinTerms = 256).
+    // Mark all hoisted and surviving TargetAdds of a partially-folded loop
+    // with kCompensated so lp + lp_comp preserves full precision.
+    const uint8_t comp_flag = plan.has_surviving_target ? kCompensated : 0;
+    if (comp_flag) {
+      for (OpId ut : plan.untouched_targets) m.or_op_flags(ut, comp_flag);
+    }
     vector<OpId> pre;
     for (const HoistedTerm& ht : plan.hoisted) {
+      const uint8_t hflags = ht.flags | comp_flag;
       if (ht.is_const) {
         const ValueId cv = add_value(m, scalar_f64(false));
         pre.push_back(const_op_for(m, cv, &ht.coeff));
-        pre.push_back(
-            add_op(m, OpKind::TargetAdd, 0, {cv}, {}, 0, 0, ht.flags));
+        pre.push_back(add_op(m, OpKind::TargetAdd, 0, {cv}, {}, 0, 0, hflags));
         continue;
       }
       ValueId term = ht.inv;
@@ -9096,8 +9118,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                              {cv, term}, {pv}));
         term = pv;
       }
-      pre.push_back(
-          add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, ht.flags));
+      pre.push_back(add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, hflags));
     }
     pre_loop_ops.emplace(plan.loop_op.v, std::move(pre));
 
@@ -9177,8 +9198,8 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
         }
       }
       if (has_val[0]) {
-        seq.push_back(
-            add_op(m, OpKind::TargetAdd, 0, {rebuilt[0]}, {}, 0, 0, tr.flags));
+        seq.push_back(add_op(m, OpKind::TargetAdd, 0, {rebuilt[0]}, {}, 0, 0,
+                             tr.flags | comp_flag));
       }
       replace_target.emplace(tr.target_op.v, std::move(seq));
     }

@@ -333,7 +333,9 @@ int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
 //     (<= 1e100) in both Default and Fast modes so scaling and target
 //     addition order cannot overflow finite values
 //   - Rule B: product +/- d(iv) * inv (d pure Stage::Data, inv loop-invariant)
-//     when all d(iv) are finite, sum_d and sum(|d(iv)|) are finite, and:
+//     when all d(iv) are finite, sum_d and sum(|d(iv)|) are finite,
+//     sum(|d(iv)|) <= 1e100 (bounding inv's adjoint as well as forward value),
+//     and:
 //       * all_zero: inv is provably finite
 //       * same_sign: (!any_zero || inv is provably finite) and inv is provably
 //         bounded for scaling by sum(|d(iv)|)
@@ -348,6 +350,10 @@ int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
 //     sum_d is finite, and sum(|d(iv)|) <= 1e100 in both modes; Default mode
 //     additionally requires same-sign for all Rule D folds (not only when
 //     splitting).
+// Whenever a loop is partially folded (at least one TargetAdd remains inside
+// the loop alongside hoisted pre-loop TargetAdds), marks all hoisted and
+// surviving loop TargetAdds with kCompensated so lp + lp_comp preserves full
+// precision when a large hoisted term precedes tiny residual increments.
 // Never expands (y - mu)^2, preserves the exact original AST grouping of any
 // un-folded residual subtree, uses an iterative bounded traversal (max 128
 // visits / 64 leaves, stopping at shared SSA defs), and never hoists past

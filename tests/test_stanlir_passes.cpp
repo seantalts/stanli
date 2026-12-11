@@ -9002,67 +9002,94 @@ void test_fold_loop_target_terms() {
     check_parity("500-deep Neg chain parity", neg_base, neg_opt,
                  {{1.5}, {2.0}});
 
-    // 7c) Unshared 70-leaf binary tree hits 64-leaf cap cleanly.
-    Prog wide_base = build(
-        [&](Builder& b) {
-          const ValueId x = b.param(Type::scalar());
-          const ValueId d = b.data(Type::vec(4), 0);
-          b.for_loop(i32(b, 0), i32(b, 3), {},
-                     [&](ValueId i, const std::vector<ValueId>&) {
-                       const ValueId di = b.extract(d, {i});
-                       ValueId acc = mul(b, x, di);
-                       for (int k = 1; k < 70; ++k) {
-                         acc = add(b, acc, b.constant(0.01 * (double)k));
-                       }
-                       b.target_add(acc);
-                       return std::vector<ValueId>{};
-                     });
-        },
-        d_data);
-    Prog wide_opt = wide_base;
-    expect_true("70-leaf unshared tree hits 64-leaf cap cleanly",
-                pass_fold_loop_target_terms(wide_opt.m, wide_opt.fn, po) == 0);
-    assert_function_valid(wide_opt.m, FuncId{wide_opt.fn}, IrStage::High,
-                          "test_fold_loop_target_terms_leaf_cap");
-    check_parity("70-leaf unshared tree parity", wide_base, wide_opt,
-                 {{0.5}, {-1.25}});
-
-    // 7d) Deep (>300-op) pure-data dependency chain hits kMaxSliceOps=256
-    //     iteratively without stack overflow or folding.
-    Prog deep_data_base = build(
-        [&](Builder& b) {
-          const ValueId x = b.param(Type::scalar());
-          const ValueId lx = b.unary(UnaryOp::Log, x);
-          const ValueId d = b.data(Type::vec(4), 0);
-          b.for_loop(i32(b, 0), i32(b, 3), {},
-                     [&](ValueId i, const std::vector<ValueId>&) {
-                       ValueId dv = b.extract(d, {i});
-                       for (int k = 0; k < 320; ++k) {
-                         dv = b.unary(UnaryOp::Sin, dv);
-                       }
-                       b.target_add(mul(b, dv, lx));
-                       return std::vector<ValueId>{};
-                     });
-        },
-        d_data);
-    Prog deep_data_opt = deep_data_base;
-    pass_const_fold_and_licm(deep_data_opt.m, deep_data_opt.fn, po);
-    expect_true("320-op pure-data slice hits kMaxSliceOps=256 cleanly",
-                pass_fold_loop_target_terms(deep_data_opt.m, deep_data_opt.fn,
-                                            po) == 0);
-    assert_function_valid(deep_data_opt.m, FuncId{deep_data_opt.fn},
-                          IrStage::High,
-                          "test_fold_loop_target_terms_slice_cap");
-    check_parity("320-op pure-data slice parity", deep_data_base, deep_data_opt,
-                 {{1.5}, {2.0}});
-
-    // Helper for in-bounds non-throwing Extract so DFS cap fixtures reach
-    // eval_data_expr directly (not rejected early by kMayThrow).
+    // Helper for in-bounds non-throwing Extract so traversal cap fixtures reach
+    // the exact cap directly (not rejected early by kMayThrow).
     const auto safe_extract0 = [&](Builder& b, ValueId vec, ValueId z0) {
       const ValueId out = b.new_value(Type::scalar());
       b.emit(OpKind::Extract, 0, {vec, z0}, {out}, 0, 0, 0);
       return out;
     };
+
+    // 7c) Unshared binary tree leaf cap (`kMaxFlattenLeaves = 64`):
+    //     40 leaves folds (control); 70 leaves hits ONLY the 64-leaf cap
+    //     (bounds-proven extract so kMayThrow does not reject early).
+    {
+      const auto build_wide_leaves = [&](int n_leaves) {
+        return build(
+            [&](Builder& b) {
+              const ValueId x = b.param(Type::scalar());
+              const ValueId d = b.data(Type::vec(4), 0);
+              b.for_loop(i32(b, 0), i32(b, 3), {},
+                         [&](ValueId i, const std::vector<ValueId>&) {
+                           const ValueId di = b.extract(d, {i});
+                           ValueId acc = mul(b, x, di);
+                           for (int k = 1; k < n_leaves; ++k) {
+                             acc = add(b, acc, b.constant(0.01 * (double)k));
+                           }
+                           b.target_add(acc);
+                           return std::vector<ValueId>{};
+                         });
+            },
+            d_data);
+      };
+      Prog ctrl = build_wide_leaves(40);
+      pass_const_fold_and_licm(ctrl.m, ctrl.fn, po);
+      expect_true("40-leaf unshared tree folds (control)",
+                  pass_fold_loop_target_terms(ctrl.m, ctrl.fn, po) >= 39);
+      Prog wide_base = build_wide_leaves(70);
+      Prog wide_opt = wide_base;
+      pass_const_fold_and_licm(wide_opt.m, wide_opt.fn, po);
+      expect_true(
+          "70-leaf unshared tree hits 64-leaf cap cleanly",
+          pass_fold_loop_target_terms(wide_opt.m, wide_opt.fn, po) == 0);
+      assert_function_valid(wide_opt.m, FuncId{wide_opt.fn}, IrStage::High,
+                            "test_fold_loop_target_terms_leaf_cap");
+      check_parity("70-leaf unshared tree parity", wide_base, wide_opt,
+                   {{0.5}, {-1.25}});
+    }
+
+    // 7d) Direct regression for distinct-value cap (`visited.size() > 256`):
+    //     A shallow balanced binary tree of depth D has 2^(D+1) - 1 distinct
+    //     nodes with peak worklist <= 3*D << 256 and steps <= 2*nodes < 1024.
+    //     Depth 6 (127 nodes) folds (control); depth 7 (255 + 4 = 259 distinct
+    //     values, peak worklist <= 25, steps <= 520) hits ONLY visited cap.
+    {
+      const auto build_tree = [&](int depth) {
+        return build([&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId lx = b.unary(UnaryOp::Log, x);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId base =
+                           add(b, b.cast(CastOp::ToF64, i), b.constant(1.0));
+                       int leaf_id = 0;
+                       std::function<ValueId(int)> mk = [&](int d) -> ValueId {
+                         if (d == 0) {
+                           const double c = 0.001 * (double)(++leaf_id);
+                           return add(b, base, b.constant(c));
+                         }
+                         return add(b, mk(d - 1), mk(d - 1));
+                       };
+                       b.target_add(mul(b, mk(depth), lx));
+                       return std::vector<ValueId>{};
+                     });
+        });
+      };
+      Prog ctrl = build_tree(6);
+      expect_true("depth-6 binary tree (~127 distinct values) folds (control)",
+                  pass_fold_loop_target_terms(ctrl.m, ctrl.fn, po) == 1);
+      Prog deep_data_base = build_tree(7);
+      Prog deep_data_opt = deep_data_base;
+      expect_true(
+          "depth-7 binary tree (>256 distinct values) hits visited cap cleanly",
+          pass_fold_loop_target_terms(deep_data_opt.m, deep_data_opt.fn, po) ==
+              0);
+      assert_function_valid(deep_data_opt.m, FuncId{deep_data_opt.fn},
+                            IrStage::High,
+                            "test_fold_loop_target_terms_slice_cap");
+      check_parity("depth-7 binary tree slice cap parity", deep_data_base,
+                   deep_data_opt, {{1.5}, {2.0}});
+    }
 
     // 7e) Direct regression for worklist cap (`work.size() + 1 + n_in >
     //     kMaxSliceOps`): a wide Concat of repeated `i + 1` (positive on every
@@ -9099,7 +9126,7 @@ void test_fold_loop_target_terms() {
     // 7f) Direct regression for DFS step cap (`kMaxSliceSteps = 1024`):
     //     Root `add(anchor, cur)` visits `anchor` first (k=0) so every level's
     //     `Concat(anchor x 30, cur)` pops all 30 already-visited `anchor`s
-    //     before descending into `cur`. Peak worklist <= 80 << 256 and
+    //     before descending into `cur`. Peak worklist <= 152 << 256 and
     //     distinct values <= 90 << 256. 20 levels (~680 steps) folds (control);
     //     40 levels (~1360 steps) hits ONLY the step cap.
     {
@@ -9221,7 +9248,8 @@ void test_fold_loop_target_terms() {
     //     brand-new `x + y` residual op that overflows to `+Inf` when
     //     `x = DBL_MAX, y = 2^970, p = 0`, turning `-Inf` into `NaN`. Must not
     //     fold; returns `-Inf` in both Default and Fast.
-    //     Control (kind == 2): provably finite `w = 1.0` DOES fold.
+    //     Control (kind == 2): provably finite `w = 2.0` keeps `Mul(d[i], 2.0)`
+    //     alive after LICM and DOES fold via Rule B.
     const std::vector<double> d12 = {1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0};
     for (int kind = 0; kind < 3; ++kind) {
       Prog r8c_base = build(
@@ -9234,7 +9262,7 @@ void test_fold_loop_target_terms() {
                 b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log, p));
             const ValueId w = kind == 0   ? neg_lp
                               : kind == 1 ? b.unary(UnaryOp::Sqrt, neg_lp)
-                                          : b.constant(1.0);
+                                          : b.constant(2.0);
             b.for_loop(i32(b, 0), i32(b, 7), {},
                        [&](ValueId i, const std::vector<ValueId>&) {
                          const ValueId dw = mul(b, b.extract(d, {i}), w);
@@ -9254,9 +9282,13 @@ void test_fold_loop_target_terms() {
         PassOptions po;
         po.fp_mode = mode;
         pass_const_fold_and_licm(opt.m, opt.fn, po);
+        if (kind == 2) {
+          expect_true(tag + " keeps Mul alive after LICM",
+                      count(opt, OpKind::Binary, BinaryOp::Mul) >= 1);
+        }
         const int nf = pass_fold_loop_target_terms(opt.m, opt.fn, po);
         if (kind == 2) {
-          expect_true(tag + " folds finite control", nf == 1);
+          expect_true(tag + " folds finite Rule B control", nf == 1);
           continue;
         }
         expect_true(tag + " refuses nested non-finite peel", nf == 0);
@@ -9430,6 +9462,56 @@ void test_fold_loop_target_terms() {
                     !oo.threw && std::isfinite(oo.lp) && oo.grad.size() == 1 &&
                         std::isfinite(oo.grad[0]) &&
                         std::abs(oo.grad[0] - 9.4155e7) < 1e5);
+      }
+    }
+
+    // 8g) Codex R7 Must-Fix: partial-fold precision preservation when a large
+    //     hoisted Rule-A constant (`128 * 2^30 = 2^37`) is placed ahead of tiny
+    //     residual contributions (`x * w[i]`, `w` alternating `14 * 2^-20` and
+    //     `15 * 2^-20`, `N = 128 < kFoldMinTerms = 256`), followed by post-loop
+    //     `target += -137437904896.0`. Partial-fold `kCompensated` marking on
+    //     both hoisted and surviving TargetAdds preserves exact 53-bit result
+    //     `1048576.00177001953125` (0 ULP error) in Default & Fast, Interp &
+    //     JIT.
+    {
+      std::vector<double> w128(128);
+      for (int i = 0; i < 128; ++i) {
+        w128[(size_t)i] = std::ldexp((i % 2 == 0) ? 14.0 : 15.0, -20);
+      }
+      Prog r8g_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, x, b.extract(w, {i})));
+                         b.target_add(b.constant(1073741824.0));
+                         return std::vector<ValueId>{};
+                       });
+            b.target_add(b.constant(-137437904896.0));
+          },
+          w128);
+      constexpr double kExact = 1048576.00177001953125;
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast
+                ? "R7 partial-fold kCompensated precision [Fast]"
+                : "R7 partial-fold kCompensated precision [Def]";
+        Prog opt = r8g_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule-A constant",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {1.0});
+        expect_true(tag + " preserves exact lp (0 ULP error)",
+                    !oo.threw && std::abs(oo.lp - kExact) <= 1e-12 &&
+                        !oo.threw_double &&
+                        std::abs(oo.lp_double - kExact) <= 1e-12);
+        if (jit_available()) {
+          check_parity(tag + " jit parity", opt, opt, {{1.0}}, 0.0, true);
+        }
       }
     }
   }
