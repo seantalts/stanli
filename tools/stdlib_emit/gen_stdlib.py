@@ -486,7 +486,11 @@ def fwd_bwd_ops(prog):
         for i, op in enumerate(ops):
             if op["kind"] == "TargetAdd":
                 return ops[:i + 1], ops[i + 1:]
-        return ops, []
+        # No target (a check): the pullback of the parameters, which adds
+        # nothing, trails the forward ops.
+        adj = ("AdjRead", "AdjAccum")
+        return ([op for op in ops if op["kind"] not in adj],
+                [op for op in ops if op["kind"] in adj])
     return prog["fns"][4], prog["fns"].get(5, [])
 
 
