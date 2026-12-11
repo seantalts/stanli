@@ -70,6 +70,11 @@ const fn value(i: usize) -> u64 {
         assert!(HEADER[i] == b')', "unbalanced value in stanli_jit.h");
         i = spaces(i + 1);
     }
+    // A checkout that converts line endings (core.autocrlf on Windows) ends
+    // the line with "\r\n".
+    if HEADER[i] == b'\r' {
+        i += 1;
+    }
     assert!(
         HEADER[i] == b'\n',
         "a value in stanli_jit.h that header.rs cannot read"

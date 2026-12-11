@@ -527,10 +527,10 @@ Four front ends produce these programs:
 
 [`stanli_jit.h`](../runtime/include/stanli/stanli_jit.h) defines the C ABI
 and the SLR1 serialization that the Cranelift JIT
-([`rust/stanli_jit/`](../rust/stanli_jit/README.md)) reads. On macOS and
-Linux, CMake builds the JIT when `cargo` and `rustc` are on the `PATH`; the
-browser builds have none, and on Windows it is opt-in
-(`-DSTANLI_ENABLE_JIT=ON`). The runner switches a program to generated
+([`rust/stanli_jit/`](../rust/stanli_jit/README.md)) reads. CMake builds
+the JIT when `cargo` and `rustc` are on the `PATH`; on Windows that also
+needs MinGW GCC with GNU ld (MSYS2 UCRT64), and the browser builds have
+none. The runner switches a program to generated
 code after the number of runs described in
 [Life of a gradient](#life-of-a-gradient), and falls back to the
 interpreter, with a recorded reason, when the build, the process or the
@@ -539,14 +539,17 @@ program, `STANLI_JIT_FORCE=1` compiles every program before its first run,
 `STANLI_JIT_SYNC=1` compiles on the thread that reaches the run count
 instead of on the worker thread, and `STANLI_JIT_STATS=1` prints one line
 per compilation and a summary at exit. These four work in every build. A
-solver callback, and every program on Windows, compiles on the calling
-thread. On Windows the JIT is opt-in, and a worker thread has no safe end
-yet: FreeLibrary (R's `dyn.unload`) runs the DLL's exit handlers under the
-loader lock, and a thread needs that lock to exit, so joining the worker
-there deadlocks. The known way out is a worker that holds a reference to
-its own DLL and ends with `FreeLibraryAndExitThread`; it is not built or
-tested yet. At process exit Windows ends the other threads first, so only
-unloading is the problem. `bench_grad` compiles on the calling thread too, except with
+solver callback compiles on the calling
+thread. On Windows the worker thread cannot be joined when the library
+unloads: FreeLibrary (R's `dyn.unload`) runs the DLL's exit handlers under
+the loader lock, and a thread needs that lock to exit. The Windows worker
+therefore holds a reference to its own DLL, which keeps FreeLibrary from
+unloading it during a compile, and ends when its queue is empty with
+`FreeLibraryAndExitThread`; the next compile starts a new thread. After
+FreeLibrary the DLL can stay loaded for as long as the compile in flight
+takes. At process exit Windows ends the other threads first, and the exit
+handler then leaves the worker alone. `test_jit_unload` covers the unload.
+`bench_grad` compiles on the calling thread too, except with
 `--prep`, so that its warm timings measure compiled code. The README of the crate lists where the
 generated code and the interpreter can differ.
 

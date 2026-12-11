@@ -274,7 +274,10 @@ checkout.
 only between evaluations, every gradient before and after it has the
 interpreter's bits, and a program can be destroyed, many threads can reach
 the run count at once, and a process can fork while a compile is queued or
-running. `test_jit_unload` unloads the library while a compile runs.
+running. `test_jit_unload` unloads the library while a compile runs; on
+Windows it also checks that the library goes away once the worker thread
+has given its reference back. `tests/test_wheel_jit.py` runs against the
+installed wheel and fails when the library did not run generated code.
 
 <a id="numerical-policy"></a>
 <a id="the-rule"></a>

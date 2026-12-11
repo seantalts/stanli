@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -18,7 +19,18 @@
 #include <sched.h>
 #endif
 
-#if defined(STANLI_HAS_JIT) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if defined(STANLI_HAS_JIT) && defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// ntdll: true once the process has begun to exit, when Windows has already
+// ended every thread but the one that runs the exit handlers.
+extern "C" __declspec(dllimport) BOOLEAN NTAPI RtlDllShutdownInProgress(void);
+#elif defined(STANLI_HAS_JIT) && !defined(__EMSCRIPTEN__)
 #include <pthread.h>
 #include <signal.h>
 #endif
@@ -252,7 +264,7 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
       std::static_pointer_cast<const JitSlot>(program.native_code));
 }
 
-#if defined(STANLI_HAS_JIT) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if defined(STANLI_HAS_JIT) && !defined(__EMSCRIPTEN__)
 #define STANLI_BACKGROUND_JIT 1
 
 // One worker thread per process compiles queued groups in order. One rather
@@ -260,8 +272,16 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
 // there is one thread to join at exit or unload and one owner to check
 // after a fork. The thread exists in the process that started it (`token`);
 // in a forked child that has the parent's worker, every compile runs inline
-// and the worker's lock and thread are never touched. Windows compiles
-// inline (docs/hacking.md says why).
+// and the worker's lock and thread are never touched.
+//
+// On Windows the thread cannot be joined when the library unloads:
+// FreeLibrary runs the exit handlers under the loader lock, and a thread
+// needs that lock to end. So the Windows thread holds a reference to the
+// module that contains this code, which keeps a FreeLibrary from unloading
+// it, and ends when the queue is empty by giving the reference back
+// (FreeLibraryAndExitThread). The next compile starts a new thread. An
+// unload therefore never finds a thread: either none runs, or the unload
+// waits for the thread's own FreeLibraryAndExitThread and happens on it.
 struct JitWorker {
   explicit JitWorker(uint64_t t) : token(t) {}
   const uint64_t token;
@@ -269,13 +289,29 @@ struct JitWorker {
   std::condition_variable wake, idle;
   std::deque<std::pair<std::shared_ptr<JitSlot>, JitGroup>> jobs;
   bool started = false, stop = false, busy = false, held = false;
+#ifndef _WIN32
   pthread_t thread{};
+#endif
 
   void loop() {
     std::unique_lock<std::mutex> lock(mu);
     for (;;) {
+#ifdef _WIN32
+      // The thread waits only while a test holds the queue. Otherwise an
+      // empty queue ends it, so that it does not keep the library loaded.
+      // `started` goes false under the lock: from here on this thread
+      // touches nothing of the worker, and queue_compile starts another
+      // thread for the next job.
+      wake.wait(lock, [&] { return stop || !held; });
+      if (stop || jobs.empty()) {
+        started = false;
+        idle.notify_all();
+        return;
+      }
+#else
       wake.wait(lock, [&] { return stop || (!held && !jobs.empty()); });
       if (stop) return;
+#endif
       auto job = std::move(jobs.front());
       jobs.pop_front();
       busy = true;
@@ -311,6 +347,77 @@ JitWorker* this_worker(bool make) {
 // compile in flight, so no thread runs this code after it is gone. A
 // compile reads only what its slot owns, so the join takes at most one
 // compile.
+#ifdef _WIN32
+// The same handler, in the three situations in which Windows runs it:
+// - The process exits. Windows has ended the worker thread, perhaps while
+//   it held the worker's lock, so the handler must not take that lock, and
+//   there is nothing left to stop.
+// - The library unloads (FreeLibrary). No thread runs then (see JitWorker),
+//   so `started` is false and the handler only drops the queue.
+// - The runtime is part of the program and the program calls exit. The
+//   thread is alive and no loader lock is held: stop it and wait until it
+//   has let go of the worker, but not for long. The C runtime holds its
+//   exit lock while it runs this handler, and a compile that constructs a
+//   static object with a destructor for the first time needs that lock to
+//   register the destructor. Such a thread never finishes, and it cannot
+//   do harm either, because it stays blocked until the process ends. The
+//   limit is far above a compile's usual time, so a thread that is still
+//   running after it is almost always one of those.
+void stop_worker() {
+  if (RtlDllShutdownInProgress()) return;
+  JitWorker* w = this_worker(false);
+  if (!w) return;
+  std::deque<std::pair<std::shared_ptr<JitSlot>, JitGroup>> dropped;
+  {
+    std::unique_lock<std::mutex> lock(w->mu);
+    if (w->stop) return;
+    w->stop = true;
+    dropped.swap(w->jobs);
+    w->wake.notify_all();
+    w->idle.notify_all();
+    w->idle.wait_for(lock, std::chrono::seconds(1),
+                     [&] { return !w->started; });
+  }
+}
+
+struct WorkerStart {
+  JitWorker* worker;
+  HMODULE self;
+};
+
+DWORD WINAPI worker_main(LPVOID arg) {
+  const WorkerStart start = *static_cast<WorkerStart*>(arg);
+  delete static_cast<WorkerStart*>(arg);
+  start.worker->loop();
+  // Nothing of this function's frame needs a destructor: the call below
+  // does not return, and the library may be gone when it ends the thread.
+  FreeLibraryAndExitThread(start.self, 0);
+  return 0;
+}
+
+bool start_thread(JitWorker& w) {
+  // The module that contains this function: the runtime library, or the
+  // program when the runtime is linked into it. The reference belongs to
+  // the thread.
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                          reinterpret_cast<LPCWSTR>(&worker_main), &self))
+    return false;
+  auto* start = new WorkerStart{&w, self};
+  // Compiles run on callers' main-thread stacks otherwise; reserve as much
+  // as the POSIX worker has. Windows commits the pages as they are used.
+  const HANDLE thread =
+      CreateThread(nullptr, size_t(8) << 20, worker_main, start,
+                   STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+  if (!thread) {
+    delete start;
+    FreeLibrary(self);
+    return false;
+  }
+  CloseHandle(thread);
+  return true;
+}
+#else
 void stop_worker() {
   JitWorker* w = this_worker(false);
   if (!w) return;
@@ -348,6 +455,7 @@ bool start_thread(JitWorker& w) {
   pthread_attr_destroy(&attr);
   return rc == 0;
 }
+#endif
 
 bool queue_compile(std::shared_ptr<JitSlot> slot, JitGroup g) {
   if (!jit_available()) return false;
@@ -360,11 +468,16 @@ bool queue_compile(std::shared_ptr<JitSlot> slot, JitGroup g) {
   if (!w) return false;
   std::lock_guard<std::mutex> lock(w->mu);
   if (w->stop) return false;
+  // The job is queued before the thread starts: a Windows thread that
+  // found an empty queue would end at once.
+  w->jobs.emplace_back(std::move(slot), g);
   if (!w->started) {
-    if (!start_thread(*w)) return false;
+    if (!start_thread(*w)) {
+      w->jobs.pop_back();
+      return false;
+    }
     w->started = true;
   }
-  w->jobs.emplace_back(std::move(slot), g);
   w->wake.notify_one();
   return true;
 }

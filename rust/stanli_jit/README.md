@@ -186,15 +186,17 @@ The differential tests should allow for these:
 
 ## Build and linking
 
-CMake builds the crate when `STANLI_ENABLE_JIT` is on. On macOS and Linux
-that is the default when `cargo` and `rustc` are on the `PATH`. On Windows
-it is opt-in (see below), and for Emscripten it is always off. The build
-runs `cargo build --release --locked`, with `MACOSX_DEPLOYMENT_TARGET`
-passed through cargo's `[env]`, and it builds for `STANLI_RUST_TARGET` or
-the triple that matches `CMAKE_OSX_ARCHITECTURES`.
+CMake builds the crate when `STANLI_ENABLE_JIT` is on. That is the default
+when `cargo` and `rustc` are on the `PATH`. On Windows the default also
+needs MinGW GCC with GNU ld (see below), and for Emscripten it is always
+off. The build runs `cargo build --release --locked`, with
+`MACOSX_DEPLOYMENT_TARGET` passed through cargo's `[env]`, and it builds for
+`STANLI_RUST_TARGET`, or the triple that matches `CMAKE_OSX_ARCHITECTURES`,
+or `x86_64-pc-windows-gnu` on Windows.
 
-CMake then **prelinks** the Rust archive. `cc -r` turns it into one
-relocatable object in which only the seven `stanli_jit_*` functions stay
+CMake then **prelinks** the Rust archive (except on Windows, which renames
+symbols instead; see below). `cc -r` turns it into one
+relocatable object in which only the ten `stanli_jit_*` functions stay
 global (`-exported_symbols_list` on macOS; one
 `objcopy --keep-global-symbol` per function elsewhere). The object goes
 into `libstanli_jit_prelinked.a`. Without this step the Rust archive's
@@ -208,7 +210,7 @@ with `STANLI_HAS_JIT`. The entry points match the `stanli_*` patterns in
 `tools/exported_symbols.{txt,map}`, so `stanli_shared` hides them: macOS
 loads the archive with `-load_hidden`, and ELF links pass
 `--exclude-libs`. On macOS arm64, `nm -gU libstanli.dylib` lists none of
-the seven functions. The ELF flag has not been checked on Linux yet.
+the ten functions. The ELF flag has not been checked on Linux yet.
 
 ## Size (macOS arm64)
 
@@ -216,40 +218,62 @@ Before the SLR1 rewrite, a program that referenced the full API grew by
 2.14 MB stripped and 0.85 MB under gzip -9 (one ISA, `opt-level = "s"`,
 thin LTO). This has not been measured again since the rewrite.
 
-## Windows (MSYS2 UCRT64) considerations (Fable A3.7)
+## Windows (MSYS2 UCRT64)
 
-This crate has not yet been built on Windows, so there the JIT is opt-in
-(`-DSTANLI_ENABLE_JIT=ON`). The CI jobs that inherit the runner's `PATH`
-would otherwise find rustup's cargo, which targets MSVC, not MinGW. The CMake
-path uses the same `cc -r` plus `objcopy` prelink as Linux, with
-`ws2_32 userenv bcrypt ntdll` as link libraries. lld (the CLANG64
-toolchain) does not support relocatable COFF links, so the prelink needs GNU
-ld (UCRT64) or another way to make symbols local. Before a Windows job turns
-the JIT on, check these:
+The JIT builds with MSYS2 UCRT64 GCC and GNU binutils, and with either
+rustup's `x86_64-pc-windows-gnu` toolchain (what CI installs) or MSYS2's
+`mingw-w64-ucrt-x86_64-rust`. CMake picks the `x86_64-pc-windows-gnu`
+triple itself, because rustup's default host on Windows is MSVC. The
+default is OFF when the C compiler is not MinGW GCC or when this `rustc`
+has no standard library for the triple; an explicit
+`-DSTANLI_ENABLE_JIT=ON` with another compiler is an error. CLANG64 (lld,
+`x86_64-pc-windows-gnullvm`) and MSVC are not built or tested.
 
-- The Windows wheel links `stanli.dll` with `-static` under MSYS2 UCRT64
-  GCC, and CI fails on any import of `msvcrt` or `lib*` DLLs. The rustup
-  `x86_64-pc-windows-gnu` standard library targets the older `msvcrt`
-  MinGW flavour. Try MSYS2's own `mingw-w64-ucrt-x86_64-rust` package first,
-  because it is built against UCRT. Run the existing import check on the
-  linked DLL as the pass condition.
-- `x86_64-pc-windows-gnullvm` uses UCRT but expects LLVM's unwinder. With
-  `panic = "unwind"`, that could put two unwinders into one `libstdc++`
-  DLL. The prelink makes Rust's unwinding symbols local, but it does not
-  remove the second unwinder.
+Windows does not prelink. GNU ld's relocatable link (binutils 2.47) writes
+a COFF object whose unwind table has wrong function ranges, so a Rust panic
+finds no handler and ends the process; it also keeps the `.llvmbc`
+sections, which makes the final image unloadable, and it breaks the
+archive's DLL import stubs.
+[`cmake/StanliJitCoffArchive.cmake`](../../cmake/StanliJitCoffArchive.cmake)
+instead copies the archive, removes the import stub members and the
+bitcode, and gives every global symbol except the ten `stanli_jit_*`
+functions the prefix `__stanli_jit_rs_` (`objcopy --redefine-syms`). It
+fails the build when any other global name is left. The renamed helpers
+(`__muldc3` and the rest of `compiler_builtins`) cannot replace libgcc's,
+and `stanli.dll` exports only what `tools/exported_symbols.def` lists. The
+link libraries are `bcryptprimitives synchronization ntdll`.
+
+What was checked on Windows 11 x86_64 (Rust 1.100.1 from rustup and 1.98.1
+from MSYS2, GCC 16.2):
+
+- The rustup standard library does not pull `msvcrt.dll` into a UCRT64
+  link. The archive's undefined C symbols are `memcpy`, `memmove`,
+  `memset`, `memcmp`, `trunc` and `atexit`, which UCRT has. CI's import
+  check on the wheel's `stanli.dll` is the pass condition.
+- Rust panics use GCC's SEH unwinder (`_GCC_specific_handler` from the
+  static libgcc that the C++ runtime links), so the DLL has one unwinder.
+  `test_stanli_jit` covers the panic that `stanli_jit_compile` catches.
+- Every signature in generated code uses the ISA's default calling
+  convention, which is `windows_fastcall` here; nothing names System V.
 - Arbitrary Code Guard makes `VirtualProtect` fail; `stanli_jit_available`
   then returns 0 and installation returns
   `STANLI_JIT_EXEC_ERR_UNAVAILABLE`. Large frames rely on inline stack
   probes. The crate registers no unwind tables (`RtlAddFunctionTable`), so
   a crash dump will not unwind through JIT frames.
+- A checkout with `core.autocrlf` gives `include/stanli_jit.h` CRLF line
+  endings; `header.rs` accepts them.
+
+The runtime's worker thread compiles in the background on Windows as
+elsewhere; [docs/hacking.md](../../docs/hacking.md) says how it ends when
+the DLL unloads.
 
 ## Not yet done
 
 - Vendoring: `cargo vendor` output pinned in `deps/pins.env`, plus a
   `--offline` build. Today the build fetches crates.io (`--locked`).
 - License notices for the new crates in `THIRD_PARTY_LICENSES.md`.
-- Builds on x86_64 (macOS, Linux), Linux aarch64 and Windows. Only macOS
-  arm64 has been built and tested.
+- Builds on x86_64 macOS and Linux aarch64: this list predates the CI jobs;
+  check `wheels.yml` for what is built today.
 - CI jobs (`dtolnay/rust-toolchain`, a JIT-off job).
 - The pullback callouts (`FN_TABLE_PULLBACK`, `FN_UNARY_PULLBACK`, ...)
   take no frame, so a throw inside one (only possible for an opcode that
