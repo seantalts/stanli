@@ -837,12 +837,23 @@ class CoreCppPrinter:
                     L.append(f"{ind}v{o} = ir::special_value({sid}u, {args[0]}, {args[1]}, {args[2]});")
                 return
             if opc == "OP_GATHER":
-                src, idata = op["ins"][0], site["idata"]
+                src, idata, gv = op["ins"][0], site["idata"], site["variant"]
+                if gv == 2:
+                    if not idata:
+                        raise ValueError("OP_GATHER variant 2 missing idata")
+                    fi = idata[0]
+                    val = f"{self._v(src)}[{fi}]" if self._is_vec(src) else self._v(src)
+                    L.append(f"{ind}std::fill_n({self._ptr(o)}, {n}, {val});")
+                    return
+                if gv not in (0, 1, 6):
+                    raise ValueError(f"unsupported OP_GATHER variant {gv}")
+                if len(idata) < n:
+                    raise ValueError(f"OP_GATHER variant {gv} idata length {len(idata)} < {n}")
                 if not self._is_vec(src) or self._size(src) == 1:
                     L.append(f"{ind}std::fill_n({self._ptr(o)}, {n}, {self._elem(src, '0')});")
                 else:
-                    idx_s = ", ".join(str(x) for x in idata)
-                    L.append(f"{ind}{{ static const int64_t _gidx[{len(idata)}] = {{{idx_s}}}; "
+                    idx_s = ", ".join(str(x) for x in idata[:n])
+                    L.append(f"{ind}{{ static const int64_t _gidx[{n}] = {{{idx_s}}}; "
                              f"for (int64_t _i = 0; _i < {n}; ++_i) v{o}[_i] = {self._v(src)}[_gidx[_i]]; }}")
                 return
             if opc not in KERNEL_FWD:
@@ -888,20 +899,29 @@ class CoreCppPrinter:
             L.append(f"{ind}}}")
             return
         if opc == "OP_GATHER":
+            gv, idata = site["variant"], site["idata"]
+            if gv not in (0, 1, 2, 6):
+                raise ValueError(f"unsupported OP_GATHER backward variant {gv}")
+            if gv == 2 and not idata:
+                raise ValueError("OP_GATHER backward variant 2 missing idata")
+            if gv in (0, 1, 6) and len(idata) < n:
+                raise ValueError(f"OP_GATHER backward variant {gv} idata length {len(idata)} < {n}")
             if ((mask >> 0) & 1) and orig_in[0] in self.val_to_cell:
                 d = self._cell(orig_in[0])
                 if d in self.adj_cells:
                     comp, cc = bool(op["flags"] & 32), self.comp_of.get(d)
-                    if self._size(orig_in[0]) == 1:
-                        ds = self._as(d)
+                    if gv == 2 or self._size(orig_in[0]) == 1:
+                        fi = idata[0] if gv == 2 else 0
+                        ds = f"a{d}[{fi}]" if self._c_is_vec(d) else self._as(d)
+                        cs = f"a{cc}[{fi}]" if (cc is not None and self._c_is_vec(cc)) else (self._as(cc) if cc is not None else "")
                         if comp and cc is not None:
                             L.append(f"{ind}  if (ctx.fast_mode) {ds} += _s; "
-                                     f"else fold_add({ds}, _s, {self._as(cc)});")
+                                     f"else fold_add({ds}, _s, {cs});")
                         else:
                             L.append(f"{ind}  {ds} += _s;")
                     else:
-                        idx_s = ", ".join(str(x) for x in site["idata"])
-                        L.append(f"{ind}  static const int64_t _gidx[{len(site['idata'])}] = {{{idx_s}}};")
+                        idx_s = ", ".join(str(x) for x in idata[:n])
+                        L.append(f"{ind}  static const int64_t _gidx[{n}] = {{{idx_s}}};")
                         L.append(f"{ind}  a{d}[_gidx[_i]] += _s;")
             L.append(f"{ind}}}")
             return

@@ -2484,8 +2484,9 @@ if(Python3_Interpreter_FOUND)
                COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/test_core_cpp_printer.py
                        ${CMAKE_BINARY_DIR}
                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-      set_tests_properties(test_core_cpp_printer PROPERTIES ENVIRONMENT
-        "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe;CXX=${CMAKE_CXX_COMPILER}")
+      set_tests_properties(test_core_cpp_printer PROPERTIES
+        LABELS "stan_math_oracle"
+        ENVIRONMENT "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe;CXX=${CMAKE_CXX_COMPILER}")
     endif()
   endif()
   add_test(NAME test_check_interp

@@ -692,14 +692,24 @@ def compile_and_run(build_dir, kernels_cpp, work):
     tbb_stub = build_dir / "CMakeFiles" / "stanli_tbb_stub.dir" / "tests" / "tbb_stub.cpp.o"
     if tbb_stub.is_file():
         cmd.append(str(tbb_stub))
-    core_dylib = build_dir / "libstanli_test_core.dylib"
-    core_so = build_dir / "libstanli_test_core.so"
-    if core_dylib.is_file():
-        cmd += [f"-Wl,-rpath,{build_dir}", str(core_dylib)]
-    elif core_so.is_file():
-        cmd += [f"-Wl,-rpath,{build_dir}", str(core_so)]
-    else:
+    linked = False
+    for name in ("libstanli_test_core.dylib", "libstanli_test_core.so",
+                 "libstanli.dylib", "libstanli.so"):
+        cand = build_dir / name
+        if cand.is_file():
+            cmd += [f"-Wl,-rpath,{build_dir}", str(cand)]
+            linked = True
+            break
+    if not linked:
         cmd.append(str(build_dir / "libstanli.a"))
+        for jit_a in (
+            build_dir / "rust" / "stanli_jit" / "release" / "libstanli_jit.a",
+            REPO / "rust" / "stanli_jit" / "target" / "release" / "libstanli_jit.a",
+        ):
+            if jit_a.is_file():
+                cmd.append(str(jit_a))
+                break
+        cmd += ["-lpthread", "-ldl", "-lm"]
     cmd += ["-o", str(exe)]
     subprocess.run(cmd, check=True)
     subprocess.run([str(exe)], check=True)
