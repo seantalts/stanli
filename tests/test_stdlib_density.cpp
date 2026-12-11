@@ -23,6 +23,13 @@
 
 using namespace stanli;
 
+namespace stanli::dens {
+void bernoulli_fwd(KernelCtx&);
+void bernoulli_logit_fwd(KernelCtx&);
+void binomial_fwd(KernelCtx&);
+void binomial_logit_fwd(KernelCtx&);
+}  // namespace stanli::dens
+
 namespace {
 #include "stdlib_density_points.inc"
 
@@ -583,6 +590,8 @@ constexpr uint16_t kStdlibOps[] = {
     STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_OPCODE)};
 constexpr uint16_t kStdlibLpmfOps[] = {
     STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_OPCODE)};
+constexpr uint16_t kStdlibLpmfInlineOps[] = {
+    STANLI_STDLIB_LPMF_INLINE_ONLY_LIST(STANLI_STDLIB_OPCODE)};
 constexpr uint16_t kStdlibCdfOps[] = {
     STANLI_STDLIB_CDF_LIST(STANLI_STDLIB_OPCODE)};
 #undef STANLI_STDLIB_OPCODE
@@ -1787,14 +1796,40 @@ void test_registered() {
               std::end(kStdlibOps),
           "opcode " + std::to_string(op) + " is a standard-library kernel");
   for (uint16_t op :
-       {OP_BERNOULLI_LPMF, OP_BERNOULLI_LOGIT_LPMF, OP_POISSON_LPMF,
-        OP_POISSON_LOG_LPMF, OP_NEG_BINOMIAL_2_LPMF, OP_NEG_BINOMIAL_2_LOG_LPMF,
-        OP_NEG_BINOMIAL_LPMF, OP_BETA_NEG_BINOMIAL_LPMF, OP_YULE_SIMON_LPMF,
-        OP_BINOMIAL_LPMF, OP_BINOMIAL_LOGIT_LPMF, OP_BETA_BINOMIAL_LPMF})
+       {OP_POISSON_LPMF, OP_POISSON_LOG_LPMF, OP_NEG_BINOMIAL_2_LPMF,
+        OP_NEG_BINOMIAL_2_LOG_LPMF, OP_NEG_BINOMIAL_LPMF,
+        OP_BETA_NEG_BINOMIAL_LPMF, OP_YULE_SIMON_LPMF, OP_BETA_BINOMIAL_LPMF})
     check(
         std::find(std::begin(kStdlibLpmfOps), std::end(kStdlibLpmfOps), op) !=
             std::end(kStdlibLpmfOps),
         "opcode " + std::to_string(op) + " is a standard-library LPMF kernel");
+  const std::pair<uint16_t, void (*)(KernelCtx&)> native_inline_lpmfs[] = {
+      {OP_BERNOULLI_LPMF, &dens::bernoulli_fwd},
+      {OP_BERNOULLI_LOGIT_LPMF, &dens::bernoulli_logit_fwd},
+      {OP_BINOMIAL_LPMF, &dens::binomial_fwd},
+      {OP_BINOMIAL_LOGIT_LPMF, &dens::binomial_logit_fwd},
+  };
+  for (const auto& [op, expected_fwd] : native_inline_lpmfs) {
+    check(std::find(std::begin(kStdlibLpmfInlineOps),
+                    std::end(kStdlibLpmfInlineOps),
+                    op) != std::end(kStdlibLpmfInlineOps),
+          "opcode " + std::to_string(op) +
+              " is an inline-only standard-library LPMF");
+    check(std::find(std::begin(kStdlibLpmfOps), std::end(kStdlibLpmfOps), op) ==
+              std::end(kStdlibLpmfOps),
+          "opcode " + std::to_string(op) +
+              " is not registered as a generated stdlib LPMF kernel");
+    ir::KernelSite site;
+    const std::vector<int32_t> idata =
+        (op == OP_BINOMIAL_LPMF || op == OP_BINOMIAL_LOGIT_LPMF)
+            ? std::vector<int32_t>{1, 1, 1, 1, 0}
+            : std::vector<int32_t>{1, 0};
+    check(ir::bind_kernel_site(op, DensityMode{1, false, false}.byte(), {2}, 1,
+                               idata, nullptr, &site) &&
+              site.forward == expected_fwd,
+          "opcode " + std::to_string(op) +
+              " binds vector CallKernel to native C++ forward");
+  }
 }
 
 Call run_lpmf_kernel(uint16_t opcode, const std::vector<int32_t>& idata,
@@ -2044,10 +2079,16 @@ void test_lpmfs() {
                 (op == OP_POISSON_LPMF || op == OP_POISSON_LOG_LPMF)) {
               std::vector<int64_t> ilens;
               for (const auto& rv : rin) ilens.push_back((int64_t)rv.size());
+              const bool expect_cache =
+                  ilens[0] == 1 || (int64_t)y.size() == ilens[0];
               for (bool fast : {false, true}) {
                 auto cache =
                     build_lpmf_norm_cache(op, dm.byte(), ilens.data(), kR, 1,
                                           y.data(), (int64_t)y.size(), fast);
+                if (expect_cache)
+                  check(cache != nullptr,
+                        tag + " norm(fast=" + std::to_string(fast) +
+                            ") expected non-null cache");
                 if (cache) {
                   const Call cgot =
                       run_lpmf_kernel(op, y, rin, dm, cache.get());
@@ -2165,6 +2206,9 @@ void test_lpmfs() {
                 auto cache = build_lpmf_norm_cache(op, dm.byte(), ilens.data(),
                                                    kR, 1, idata.data(),
                                                    (int64_t)idata.size(), fast);
+                check(cache != nullptr,
+                      tag + " norm(fast=" + std::to_string(fast) +
+                          ") expected non-null cache");
                 if (cache) {
                   const Call cgot =
                       run_lpmf_kernel(op, idata, rin, dm, cache.get());
@@ -2264,6 +2308,327 @@ void test_lpmfs() {
     check(bb_out.error.empty() && bb_out.lp == -INFINITY &&
               bb_out.grad[0][0] == 0.0 && bb_out.grad[1][0] == 0.0,
           "beta_binomial(5 | 3, 1, 2) support: " + show(bb_out));
+
+    // binomial_logit positive-tail and negative-tail gradients across vector,
+    // elementwise, and shared-logit paths (regression for n - N*exp(log_p)
+    // cancelling to 0 when n == N and logit > 37).
+    {
+      const double want_g40 = std::exp(-40.0) / (1.0 + std::exp(-40.0));
+      const double want_g50 = std::exp(-50.0) / (1.0 + std::exp(-50.0));
+      const std::vector<int32_t> id_pos =
+          pack_two_int({1, 1}, false, {1, 1}, false);
+      const Call bl_vec =
+          run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_pos, {{40.0, 50.0}},
+                          DensityMode{1, false, false});
+      check(bl_vec.error.empty() && bl_vec.grad[0][0] > 0.0 &&
+                bl_vec.grad[0][1] > 0.0 &&
+                rel_close(bl_vec.grad[0][0], want_g40, 1e-12) &&
+                rel_close(bl_vec.grad[0][1], want_g50, 1e-12),
+            "binomial_logit pos-tail vector grad: " + show(bl_vec));
+
+      const Call bl_elt =
+          run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_pos, {{40.0, 50.0}},
+                          DensityMode{1, true, false});
+      check(bl_elt.error.empty() && bl_elt.grad[0][0] > 0.0 &&
+                bl_elt.grad[0][1] > 0.0 &&
+                rel_close(bl_elt.grad[0][0], want_g40, 1e-12) &&
+                rel_close(bl_elt.grad[0][1], want_g50, 1e-12),
+            "binomial_logit pos-tail elt grad: " + show(bl_elt));
+
+      const int64_t ilen1[1] = {1};
+      auto cache_pos = build_lpmf_norm_cache(
+          OP_BINOMIAL_LOGIT_LPMF, DensityMode{1, false, false}.byte(), ilen1, 1,
+          1, id_pos.data(), (int64_t)id_pos.size(), false);
+      check(cache_pos != nullptr, "binomial_logit pos-tail cache created");
+      for (const LpmfNormCache* cptr :
+           std::vector<const LpmfNormCache*>{nullptr, cache_pos.get()}) {
+        const Call bl_sc40 =
+            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_pos, {{40.0}},
+                            DensityMode{1, false, false}, cptr);
+        const Call bl_sc50 =
+            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_pos, {{50.0}},
+                            DensityMode{1, false, false}, cptr);
+        check(bl_sc40.error.empty() && bl_sc40.grad[0][0] > 0.0 &&
+                  rel_close(bl_sc40.grad[0][0], 2.0 * want_g40, 1e-12),
+              "binomial_logit pos-tail shared a=40: " + show(bl_sc40));
+        check(bl_sc50.error.empty() && bl_sc50.grad[0][0] > 0.0 &&
+                  rel_close(bl_sc50.grad[0][0], 2.0 * want_g50, 1e-12),
+              "binomial_logit pos-tail shared a=50: " + show(bl_sc50));
+      }
+
+      const std::vector<int32_t> id_neg =
+          pack_two_int({0, 0}, false, {1, 1}, false);
+      const Call bl_neg_vec =
+          run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_neg, {{-40.0, -50.0}},
+                          DensityMode{1, false, false});
+      check(bl_neg_vec.error.empty() && bl_neg_vec.grad[0][0] < 0.0 &&
+                bl_neg_vec.grad[0][1] < 0.0 &&
+                rel_close(bl_neg_vec.grad[0][0], -want_g40, 1e-12) &&
+                rel_close(bl_neg_vec.grad[0][1], -want_g50, 1e-12),
+            "binomial_logit neg-tail vector grad: " + show(bl_neg_vec));
+
+      // Aggregate counts exceeding 2^53 with a single failure at large positive
+      // logit: integer failure count must stay exact (-1.0) rather than
+      // cancelling after converting sum_N and sum_n to double.
+      {
+        constexpr int kHugeLen = 4194308;
+        constexpr int32_t kMaxN = 2147483647;
+        std::vector<int32_t> n_big((size_t)kHugeLen, kMaxN);
+        n_big[0] = kMaxN - 1;
+        const std::vector<int32_t> id_huge =
+            pack_two_int(n_big, false, {kMaxN}, true);
+        const Call bl_huge =
+            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_huge, {{100.0}},
+                            DensityMode{1, false, true});
+        check(
+            bl_huge.error.empty() && rel_close(bl_huge.grad[0][0], -1.0, 1e-12),
+            "binomial_logit >2^53 aggregate count 1 failure: " + show(bl_huge));
+      }
+
+      // Deep tail underflow before count multiplication: n = N = 1e9 at
+      // logit = 746 (exp(-746) underflows to 0, but 1e9 * exp(-746) ~
+      // 1.038e-315 is representable and scales cleanly).
+      {
+        constexpr int32_t kBigN = 1000000000;
+        const double want_mag = std::exp(std::log((double)kBigN) - 746.0);
+        const std::vector<int32_t> id_u1 =
+            pack_two_int({kBigN}, true, {kBigN}, true);
+        const Call bl_u_sc =
+            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_u1, {{746.0}},
+                            DensityMode{1, false, false});
+        check(bl_u_sc.error.empty() && bl_u_sc.lp < 0.0 &&
+                  bl_u_sc.grad[0][0] > 0.0 &&
+                  rel_close(bl_u_sc.lp, -want_mag, 1e-10) &&
+                  rel_close(bl_u_sc.grad[0][0], want_mag, 1e-10),
+              "binomial_logit deep-tail count-scaled shared: " + show(bl_u_sc));
+
+        const std::vector<int32_t> id_u2 =
+            pack_two_int({kBigN, kBigN}, false, {kBigN, kBigN}, false);
+        const Call bl_u_vec =
+            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_u2, {{746.0, 746.0}},
+                            DensityMode{1, false, false});
+        check(
+            bl_u_vec.error.empty() && bl_u_vec.lp < 0.0 &&
+                bl_u_vec.grad[0][0] > 0.0 && bl_u_vec.grad[0][1] > 0.0 &&
+                rel_close(bl_u_vec.lp, -2.0 * want_mag, 1e-10) &&
+                rel_close(bl_u_vec.grad[0][0], want_mag, 1e-10) &&
+                rel_close(bl_u_vec.grad[0][1], want_mag, 1e-10),
+            "binomial_logit deep-tail count-scaled vector: " + show(bl_u_vec));
+
+        // Aggregate across many observations whose individual terms underflow
+        // to 0 at t = 766, while the sum over M = 1,000,000 is representable.
+        constexpr int kM = 1000000;
+        const double want_agg =
+            std::exp(std::log((double)kM * (double)kBigN) - 766.0);
+        const std::vector<int32_t> id_agg = pack_two_int(
+            std::vector<int32_t>((size_t)kM, kBigN), false, {kBigN}, true);
+        for (bool propto : {false, true}) {
+          const Call bl_agg =
+              run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_agg, {{766.0}},
+                              DensityMode{1, false, propto});
+          check(bl_agg.error.empty() && bl_agg.lp < 0.0 &&
+                    bl_agg.grad[0][0] > 0.0 &&
+                    rel_close(bl_agg.lp, -want_agg, 1e-10) &&
+                    rel_close(bl_agg.grad[0][0], want_agg, 1e-10),
+                std::string("binomial_logit deep-tail aggregate p=") +
+                    std::to_string(propto) + ": " + show(bl_agg));
+        }
+      }
+
+      // Empty-input check order: valid empty inputs return 0, invalid
+      // probabilities still reject, and inconsistent sizes take precedence.
+      {
+        const std::vector<int32_t> id_emp = pack_two_int({}, false, {}, false);
+        const std::vector<int32_t> id_mis = pack_two_int({}, false, {1}, false);
+        for (uint16_t op : {OP_BINOMIAL_LPMF, OP_BINOMIAL_LOGIT_LPMF}) {
+          const double good_t = op == OP_BINOMIAL_LPMF ? 0.5 : 0.0;
+          const double bad_t = op == OP_BINOMIAL_LPMF ? 2.0 : INFINITY;
+          const Call ok_e = run_lpmf_kernel(op, id_emp, {{good_t}},
+                                            DensityMode{1, false, false});
+          check(ok_e.error.empty() && ok_e.lp == 0.0 && ok_e.grad[0][0] == 0.0,
+                "empty binomial valid: " + show(ok_e));
+          const Call bad_p = run_lpmf_kernel(op, id_emp, {{bad_t}},
+                                             DensityMode{1, false, false});
+          check(!bad_p.error.empty() &&
+                    bad_p.error.find("Probability parameter") !=
+                        std::string::npos,
+                "empty binomial invalid prob rejects: " + show(bad_p));
+          const Call bad_sz = run_lpmf_kernel(op, id_mis, {{bad_t}},
+                                              DensityMode{1, false, false});
+          check(!bad_sz.error.empty() &&
+                    bad_sz.error.find("same size") != std::string::npos,
+                "empty binomial inconsistent sizes first: " + show(bad_sz));
+        }
+      }
+    }
+
+    // Non-propto shared-prob / shared-logit binomial cancellation across 1000
+    // huge central-binomial observations (N=2147483646, n=N/2, p=0.5 / a=0.0):
+    // pairing each coefficient with its likelihood term before pairwise_sum
+    // avoids ~0.05 cancellation error from summing all coefficients first.
+    {
+      constexpr int kLen = 1000;
+      constexpr int32_t kN = 2147483646;
+      constexpr int32_t kn = kN / 2;
+      const std::vector<int32_t> ns((size_t)kLen, kn);
+      const std::vector<int32_t> Ns((size_t)kLen, kN);
+      const std::vector<int32_t> id_big = pack_two_int(ns, false, Ns, false);
+      // Central-binomial Stirling ref: -0.5 * log(pi * N / 2) - 1/(4N) per obs.
+      const double per_obs_ref =
+          -0.5 * std::log(M_PI * (double)kN / 2.0) - 1.0 / (4.0 * (double)kN);
+      const double want_lp = (double)kLen * per_obs_ref;
+      const int64_t ilen1[1] = {1};
+      const int64_t ilenN[1] = {kLen};
+      const DensityMode dm{1, false, false};
+
+      auto cache_p_sc =
+          build_lpmf_norm_cache(OP_BINOMIAL_LPMF, dm.byte(), ilen1, 1, 1,
+                                id_big.data(), (int64_t)id_big.size(), false);
+      auto cache_p_vec =
+          build_lpmf_norm_cache(OP_BINOMIAL_LPMF, dm.byte(), ilenN, 1, 1,
+                                id_big.data(), (int64_t)id_big.size(), false);
+      auto cache_l_sc =
+          build_lpmf_norm_cache(OP_BINOMIAL_LOGIT_LPMF, dm.byte(), ilen1, 1, 1,
+                                id_big.data(), (int64_t)id_big.size(), false);
+      check(cache_p_sc != nullptr && cache_p_vec != nullptr &&
+                cache_l_sc != nullptr,
+            "binomial cancellation caches created");
+
+      const Call bp_sc_unc =
+          run_lpmf_kernel(OP_BINOMIAL_LPMF, id_big, {{0.5}}, dm, nullptr);
+      const Call bp_sc_cac = run_lpmf_kernel(OP_BINOMIAL_LPMF, id_big, {{0.5}},
+                                             dm, cache_p_sc.get());
+      const Call bp_vec_cac = run_lpmf_kernel(
+          OP_BINOMIAL_LPMF, id_big, {std::vector<double>((size_t)kLen, 0.5)},
+          dm, cache_p_vec.get());
+      const Call bl_sc_unc =
+          run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_big, {{0.0}}, dm, nullptr);
+      const Call bl_sc_cac = run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_big,
+                                             {{0.0}}, dm, cache_l_sc.get());
+      check(bp_sc_unc.error.empty() && std::fabs(bp_sc_unc.lp - want_lp) < 1e-3,
+            "binomial shared-p uncached cancellation: " + show(bp_sc_unc));
+      check(bp_sc_cac.error.empty() && std::fabs(bp_sc_cac.lp - want_lp) < 1e-3,
+            "binomial shared-p cached cancellation: " + show(bp_sc_cac));
+      check(
+          bp_vec_cac.error.empty() && std::fabs(bp_vec_cac.lp - want_lp) < 1e-3,
+          "binomial vec-p cached cancellation: " + show(bp_vec_cac));
+      check(
+          bl_sc_unc.error.empty() && std::fabs(bl_sc_unc.lp - want_lp) < 1e-3,
+          "binomial_logit shared-a uncached cancellation: " + show(bl_sc_unc));
+      check(bl_sc_cac.error.empty() && std::fabs(bl_sc_cac.lp - want_lp) < 1e-3,
+            "binomial_logit shared-a cached cancellation: " + show(bl_sc_cac));
+    }
+
+    // Elementwise broadcast shapes and first-failing-lane scalar diagnostics
+    // for the native inline-only LPMFs (bernoulli, bernoulli_logit, binomial,
+    // binomial_logit).
+    {
+      const DensityMode elt_act{1, true, false};
+      // Broadcast parity: scalar y / vector theta and vector y / scalar theta.
+      {
+        const Call bl_sv = run_lpmf_kernel(OP_BERNOULLI_LOGIT_LPMF, {1},
+                                           {{-30.0, 0.25, 40.0}}, elt_act);
+        check(bl_sv.error.empty() && bl_sv.elt.size() == 3,
+              "bernoulli_logit elt scalar-y/vec-a ok: " + show(bl_sv));
+        for (size_t i = 0; i < 3 && bl_sv.error.empty(); ++i) {
+          const double a = std::vector<double>{-30.0, 0.25, 40.0}[i];
+          const Call ref = run_lpmf_kernel(OP_BERNOULLI_LOGIT_LPMF, {1}, {{a}},
+                                           DensityMode{1, false, false});
+          check(close(bl_sv.elt[i], ref.lp, 1e-13) &&
+                    close(bl_sv.grad[0][i], ref.grad[0][0], 1e-12),
+                "bernoulli_logit elt sv lane " + std::to_string(i));
+        }
+
+        const Call bl_vs = run_lpmf_kernel(OP_BERNOULLI_LOGIT_LPMF, {0, 1, 0},
+                                           {{0.7}}, elt_act);
+        check(bl_vs.error.empty() && bl_vs.elt.size() == 3,
+              "bernoulli_logit elt vec-y/scalar-a ok: " + show(bl_vs));
+        double want_g = 0.0;
+        for (size_t i = 0; i < 3 && bl_vs.error.empty(); ++i) {
+          const int32_t yi = std::vector<int32_t>{0, 1, 0}[i];
+          const Call ref =
+              run_lpmf_kernel(OP_BERNOULLI_LOGIT_LPMF, {yi}, {{0.7}},
+                              DensityMode{1, false, false});
+          check(close(bl_vs.elt[i], ref.lp, 1e-13),
+                "bernoulli_logit elt vs lane " + std::to_string(i));
+          want_g += ref.grad[0][0];
+        }
+        check(bl_vs.error.empty() && close(bl_vs.grad[0][0], want_g, 1e-12),
+              "bernoulli_logit elt vs grad: " + show(bl_vs));
+      }
+
+      // Broadcast parity for binomial & binomial_logit elementwise.
+      {
+        const std::vector<int32_t> id_sv =
+            pack_two_int({0}, true, {0}, true);  // N=0 edge broadcast
+        const Call b_zero = run_lpmf_kernel(OP_BINOMIAL_LPMF, id_sv,
+                                            {{0.0, 0.5, 1.0}}, elt_act);
+        check(b_zero.error.empty() && b_zero.elt.size() == 3,
+              "binomial elt N=0 broadcast: " + show(b_zero));
+        for (size_t i = 0; i < 3 && b_zero.error.empty(); ++i)
+          check(b_zero.elt[i] == 0.0 && b_zero.grad[0][i] == 0.0,
+                "binomial elt N=0 lane " + std::to_string(i));
+
+        const std::vector<int32_t> id_vs =
+            pack_two_int({0, 2, 5}, false, {5}, true);
+        const Call b_vs =
+            run_lpmf_kernel(OP_BINOMIAL_LPMF, id_vs, {{0.35}}, elt_act);
+        check(b_vs.error.empty() && b_vs.elt.size() == 3,
+              "binomial elt vec-n/scalar-N/scalar-p: " + show(b_vs));
+        double want_g = 0.0;
+        for (size_t i = 0; i < 3 && b_vs.error.empty(); ++i) {
+          const int32_t ni = std::vector<int32_t>{0, 2, 5}[i];
+          const Call ref = run_lpmf_kernel(
+              OP_BINOMIAL_LPMF, pack_two_int({ni}, true, {5}, true), {{0.35}},
+              DensityMode{1, false, false});
+          check(close(b_vs.elt[i], ref.lp, 1e-13),
+                "binomial elt vs lane " + std::to_string(i));
+          want_g += ref.grad[0][0];
+        }
+        check(b_vs.error.empty() && close(b_vs.grad[0][0], want_g, 1e-12),
+              "binomial elt vs grad: " + show(b_vs));
+      }
+
+      // First-failing-lane diagnostics: earlier lane's invalid probability must
+      // take precedence over a later lane's invalid outcome, with scalar format
+      // (no vector "[1]" / "[2]" index suffix).
+      const double kQNaN = std::numeric_limits<double>::quiet_NaN();
+      const Call bl_err = run_lpmf_kernel(OP_BERNOULLI_LOGIT_LPMF, {1, 2},
+                                          {{kQNaN, 0.0}}, elt_act);
+      check(!bl_err.error.empty() &&
+                bl_err.error.find("Logit transformed probability parameter") !=
+                    std::string::npos &&
+                bl_err.error.find("[1]") == std::string::npos &&
+                bl_err.error.find("[2]") == std::string::npos,
+            "bernoulli_logit elt first-failing-lane diag: " + show(bl_err));
+
+      const Call bl_err0 = run_lpmf_kernel(OP_BERNOULLI_LOGIT_LPMF, {2, 1},
+                                           {{kQNaN, 0.0}}, elt_act);
+      check(!bl_err0.error.empty() &&
+                bl_err0.error.find("n is") != std::string::npos &&
+                bl_err0.error.find("[1]") == std::string::npos,
+            "bernoulli_logit elt lane-0 n before theta: " + show(bl_err0));
+
+      const Call bin_err = run_lpmf_kernel(
+          OP_BINOMIAL_LPMF, pack_two_int({1, -1}, false, {2, 2}, false),
+          {{2.0, 0.5}}, elt_act);
+      check(!bin_err.error.empty() &&
+                bin_err.error.find("Probability parameter") !=
+                    std::string::npos &&
+                bin_err.error.find("[1]") == std::string::npos &&
+                bin_err.error.find("[2]") == std::string::npos,
+            "binomial elt first-failing-lane diag: " + show(bin_err));
+
+      const Call binl_err = run_lpmf_kernel(
+          OP_BINOMIAL_LOGIT_LPMF, pack_two_int({1, 3}, false, {2, 2}, false),
+          {{INFINITY, 0.0}}, elt_act);
+      check(!binl_err.error.empty() &&
+                binl_err.error.find("Probability parameter") !=
+                    std::string::npos &&
+                binl_err.error.find("[1]") == std::string::npos &&
+                binl_err.error.find("[2]") == std::string::npos,
+            "binomial_logit elt first-failing-lane diag: " + show(binl_err));
+    }
   }
 }
 

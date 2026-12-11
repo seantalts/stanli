@@ -650,7 +650,11 @@ STANLI_INT_CDF_LIST(STANLI_DECLARE_FWD)
 STANLI_TWO_INT_CDF_LIST(STANLI_DECLARE_FWD)
 #undef STANLI_DECLARE_FWD
 
-// The hand-written GLM kernels (fused matrix GEMV/BLAS).
+// Hand-tuned native LPMF kernels (inline-only in stdlib) and GLM kernels.
+void bernoulli_fwd(KernelCtx&);
+void bernoulli_logit_fwd(KernelCtx&);
+void binomial_fwd(KernelCtx&);
+void binomial_logit_fwd(KernelCtx&);
 void bernoulli_logit_glm_fwd(KernelCtx&);
 void bernoulli_logit_glm_bwd(KernelCtx&);
 void poisson_log_glm_fwd(KernelCtx&);

@@ -174,7 +174,12 @@ endif()
 # scalar; clang ignores FP exceptions by default. Nothing reads the
 # exception flags, and the values do not change.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  set_property(SOURCE runtime/kernels/stdlib_densities.cpp
+  set_property(SOURCE
+    runtime/kernels/stdlib_densities.cpp
+    runtime/kernels/stdlib_densities_b.cpp
+    runtime/kernels/stdlib_densities_lpmf.cpp
+    runtime/kernels/stdlib_densities_cdf_a.cpp
+    runtime/kernels/stdlib_densities_cdf_b.cpp
     APPEND PROPERTY COMPILE_OPTIONS -fno-trapping-math)
 endif()
 
@@ -592,6 +597,10 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_cdf_a.cpp
   runtime/kernels/densities_cdf_b.cpp
   runtime/kernels/stdlib_densities.cpp
+  runtime/kernels/stdlib_densities_b.cpp
+  runtime/kernels/stdlib_densities_lpmf.cpp
+  runtime/kernels/stdlib_densities_cdf_a.cpp
+  runtime/kernels/stdlib_densities_cdf_b.cpp
   runtime/kernels/probability_fns.cpp
   runtime/kernels/legacy_fns.cpp
   runtime/kernels/matrix_fns.cpp
@@ -1242,7 +1251,7 @@ function(stanli_add_test NAME)
     $<TARGET_OBJECTS:stanli_tbb_stub>)
   add_dependencies(${NAME} stanli_mir_fixtures)
   target_link_libraries(${NAME} PRIVATE ${STANLI_TEST_RUNTIME_TARGET})
-  if(STANLI_FAST_TEST_TUS AND _test_OPTIMIZED)
+  if(STANLI_FAST_TEST_TUS AND _test_OPTIMIZED AND NOT STANLI_SANITIZE)
     target_compile_options(${NAME} PRIVATE -O2)
   elseif(STANLI_FAST_TEST_TUS)
     stanli_configure_test_tu(${NAME})
@@ -1859,7 +1868,7 @@ add_test(NAME test_stanlir_stage COMMAND test_stanlir_stage
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 stanli_add_test(test_micro)
-stanli_add_test(test_stdlib_density OPTIMIZED)
+stanli_add_test(test_stdlib_density)
 if(STANLI_STAN_DENSITY_ORACLE)
   stanli_add_test(test_density_fused OPTIMIZED)
   # CI selects the tests of an oracle build by label (ctest -L).
@@ -2511,7 +2520,7 @@ set(STANLI_SAN_PR_TESTS
   test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
   test_stanli_jit test_row_kernel test_reduce_sum
-  test_wa_parallel test_stdlib_density)
+  test_wa_parallel)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY

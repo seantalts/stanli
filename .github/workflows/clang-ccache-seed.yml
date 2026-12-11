@@ -219,3 +219,91 @@ jobs:
         with:
           path: .ccache-oracle
           key: ${{ steps.oracle-cache.outputs.cache-primary-key }}-partial-${{ github.run_id }}
+
+  seed-asan:
+    name: ubuntu x86_64 Clang ASan+UBSan cache
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/pins
+
+      - name: Install the Clang C/C++ compiler
+        run: |
+          tools/with_retry.sh sh -c \
+            'sudo apt-get update && sudo apt-get install -y clang ccache'
+
+      - name: Fingerprint Clang
+        id: toolchain
+        run: |
+          fingerprint=$("$CXX" --version | sha256sum | cut -d' ' -f1)
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the ASan compiler cache
+        id: asan-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: >-
+            ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-
+
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+
+      - name: Fetch pinned dependencies
+        run: ./deps/fetch.sh
+
+      - name: Swap, so an ASan cache miss degrades instead of OOM-killing
+        run: |
+          sudo fallocate -l 8G /mnt/swapfile-asan
+          sudo chmod 600 /mnt/swapfile-asan
+          sudo mkswap /mnt/swapfile-asan
+          sudo swapon /mnt/swapfile-asan
+
+      - name: Compile the san_pr object graph under ASan+UBSan
+        id: build-asan
+        timeout-minutes: 45
+        run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+          ccache -z
+          cmake -B build-asan -DCMAKE_BUILD_TYPE=None \
+            -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
+            -DSTANLI_SANITIZE=address,signed-integer-overflow \
+            -DSTANLI_DEBUG_SWITCHES=ON \
+            -DSTANLI_ENABLE_JIT=OFF \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
+          cmake --build build-asan -j2 --target \
+            stanli_ir_objects stanli_runtime_objects stanli_test_pch \
+            stanli_tbb_stub stanli_test_runtime
+          ccache -s
+
+      - name: Save the completed ASan compiler cache
+        if: steps.asan-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.asan-cache.outputs.cache-primary-key }}
+
+      - name: Save the partial ASan compiler cache
+        if: >-
+          failure() && steps.build-asan.outcome == 'failure' &&
+          steps.asan-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.asan-cache.outputs.cache-primary-key }}-partial-${{ github.run_id }}
