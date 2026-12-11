@@ -9054,6 +9054,59 @@ void test_fold_loop_target_terms() {
                           "test_fold_loop_target_terms_slice_cap");
     check_parity("320-op pure-data slice parity", deep_data_base, deep_data_opt,
                  {{1.5}, {2.0}});
+
+    // 7d) Direct regression for worklist cap (`work.size() + 1 + n_in >
+    //     kMaxSliceOps`): a wide Concat with 260 inputs hits the worklist
+    //     guard when visited.size() == 2 (< 256) and slice_steps < 1024.
+    {
+      Prog wbase = build([&](Builder& b) {
+        const ValueId p = b.param(Type::scalar());
+        const ValueId lp = b.unary(UnaryOp::Log, p);
+        std::vector<ValueId> elems(260);
+        for (int k = 0; k < 260; ++k) elems[(size_t)k] = b.constant((double)k);
+        const ValueId wide = b.new_value(Type::vec(260));
+        b.emit(OpKind::Concat, 0, elems, {wide});
+        b.for_loop(i32(b, 0), i32(b, 7), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     b.target_add(mul(b, b.extract(wide, {i}), lp));
+                     return std::vector<ValueId>{};
+                   });
+      });
+      Prog wopt = wbase;
+      expect_true("wide 260-input Concat hits DFS worklist cap",
+                  pass_fold_loop_target_terms(wopt.m, wopt.fn, po) == 0);
+      assert_function_valid(wopt.m, FuncId{wopt.fn}, IrStage::High,
+                            "test_slice_worklist_cap_concat");
+    }
+
+    // 7e) Direct regression for DFS step cap (`kMaxSliceSteps = 1024`):
+    //     40 levels of `Extract(Concat(cur x 30), 0)` has only ~82 distinct
+    //     values (< 256) and peak worklist <= 115 (< 256), while repeated
+    //     operand pushes exceed 1024 total steps.
+    {
+      Prog dbase = build([&](Builder& b) {
+        const ValueId p = b.param(Type::scalar());
+        const ValueId lp = b.unary(UnaryOp::Log, p);
+        const ValueId z0 = i32(b, 0);
+        b.for_loop(i32(b, 0), i32(b, 7), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     ValueId cur = b.cast(CastOp::ToF64, i);
+                     for (int k = 0; k < 40; ++k) {
+                       std::vector<ValueId> rep(30, cur);
+                       const ValueId vec = b.new_value(Type::vec(30));
+                       b.emit(OpKind::Concat, 0, rep, {vec});
+                       cur = b.extract(vec, {z0});
+                     }
+                     b.target_add(mul(b, cur, lp));
+                     return std::vector<ValueId>{};
+                   });
+      });
+      Prog dopt = dbase;
+      expect_true("repeated-operand DAG hits DFS step cap",
+                  pass_fold_loop_target_terms(dopt.m, dopt.fn, po) == 0);
+      assert_function_valid(dopt.m, FuncId{dopt.fn}, IrStage::High,
+                            "test_slice_step_cap_dag");
+    }
   }
 
   // 8) Codex R3 overflow-midpoint reproducers (kMaxSafeScaledAbs = 1e100):
@@ -9176,6 +9229,88 @@ void test_fold_loop_target_terms() {
                     !oo.threw && std::isinf(oo.lp) && oo.lp < 0.0 &&
                         !oo.threw_double && std::isinf(oo.lp_double) &&
                         oo.lp_double < 0.0);
+      }
+    }
+
+    // 8d) Codex R5 Must-Fix: separate TargetAdd statements where unbounded
+    //     residual `target += x; target += y;` overflows to `+Inf` on trip 1
+    //     followed by `target += d[i] * log(p)` (`-Inf` at `p = 0`) -> must
+    //     stay `NaN`, not `-Inf`, in both Default and Fast.
+    {
+      Prog r8d_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId y = b.param(Type::scalar());
+            const ValueId p = b.param(Type::scalar());
+            const ValueId d = b.data(Type::vec(8), 0);
+            const ValueId lp = b.unary(UnaryOp::Log, p);
+            b.for_loop(i32(b, 0), i32(b, 7), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(x);
+                         b.target_add(y);
+                         b.target_add(mul(b, b.extract(d, {i}), lp));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          d12);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast
+                ? "R5 separate TargetAdd -Inf ahead of +Inf [Fast]"
+                : "R5 separate TargetAdd -Inf ahead of +Inf [Def]";
+        Prog opt = r8d_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        expect_true(tag + " refuses hoisting non-finite across unbounded adds",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {1e308, 1e308, 0.0});
+        expect_true(tag + " preserves NaN (not -Inf)",
+                    !oo.threw && std::isnan(oo.lp) && !oo.threw_double &&
+                        std::isnan(oo.lp_double));
+      }
+    }
+
+    // 8e) Rule C late-trip branch (`!active_on_trip0`) with unbounded residual:
+    //     `y = {0, 1}`, `target += x` before loop (`t0 = 1e308`), loop has
+    //     `target += x + select(y[i] == 1, log(p), log1m(p))` at `x = 1e308,
+    //     p = 0`: trip 0 overflows `target` to `+Inf`, trip 1 adds `-Inf` ->
+    //     `NaN`. Must NOT hoist `log(p)` ahead of trip 0!
+    {
+      const std::vector<double> y01 = {0.0, 1.0};
+      Prog r8e_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId p = b.param(Type::scalar());
+            const ValueId y = b.data(Type::vec(2), 0);
+            const ValueId lp = b.unary(UnaryOp::Log, p);
+            const ValueId l1mp = b.unary(
+                UnaryOp::Log, b.binary(BinaryOp::Sub, b.constant(1.0), p));
+            b.target_add(x);
+            b.for_loop(i32(b, 0), i32(b, 1), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId cond = b.cmp(
+                             CmpOp::Eq, b.extract(y, {i}), b.constant(1.0));
+                         const ValueId sel = b.select(cond, lp, l1mp);
+                         b.target_add(add(b, x, sel));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          y01);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag = mode == FpMode::Fast
+                                    ? "Rule C late-trip !active_on_trip0 [Fast]"
+                                    : "Rule C late-trip !active_on_trip0 [Def]";
+        Prog opt = r8e_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        expect_true(tag + " refuses hoisting late-trip non-finite branch",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {1e308, 0.0});
+        expect_true(tag + " preserves NaN (not -Inf)",
+                    !oo.threw && std::isnan(oo.lp) && !oo.threw_double &&
+                        std::isnan(oo.lp_double));
       }
     }
   }

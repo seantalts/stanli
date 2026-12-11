@@ -8451,6 +8451,10 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     vector<SignedTerm> inv_terms;
     double coeff = 0.0;
     uint8_t flags = kEffect;
+    // True when this hoisted term is guaranteed to contribute with the same
+    // sign of +/-Inf on trip 0 (Rules A/B/D, or the trip-0 branch of Rule C).
+    // False for a Rule-C branch that only executes on a later trip (t > 0).
+    bool active_on_trip0 = true;
   };
   struct TargetRewrite {
     OpId target_op{};
@@ -8472,6 +8476,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     bool any_zero = false;
     bool any_pos = false;
     bool any_neg = false;
+    bool first_true = false;
     int64_t true_count = 0;
     double sum = 0.0;
     double sum_abs = 0.0;
@@ -8596,7 +8601,10 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             comp += (val - next) + sum;
           sum = next;
         }
-        if (val != 0.0) ++res.true_count;
+        if (val != 0.0) {
+          ++res.true_count;
+          if (t == 0) res.first_true = true;
+        }
       }
       res.sum = sum + comp;
       res.sum_abs = sum_abs;
@@ -8637,12 +8645,51 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
       plan.loop_op = li;
       plan.body_r = body_r;
 
+      struct TargetEntry {
+        OpId target_op{};
+        uint8_t flags = kEffect;
+        bool orig_unbounded = true;
+        bool accepted = false;
+        bool all_hoisted_finite = true;
+        bool all_late_hoisted_finite = true;
+        bool residual_unbounded = false;
+        int local_folded = 0;
+        vector<HoistedTerm> local_hoisted;
+        vector<TreeNode> tree;
+      };
+      vector<TargetEntry> entries;
+
+      const auto hoisted_term_finite = [&](const HoistedTerm& ht) -> bool {
+        if (ht.is_const) return true;
+        if (!ht.inv_terms.empty()) {
+          for (const auto& it : ht.inv_terms) {
+            if (!provably_finite(m, I, it.val)) return false;
+          }
+          return true;
+        }
+        return provably_finite(m, I, ht.inv);
+      };
+
       for (OpId oi : body.ops) {
-        if (*eval_ops >= kMaxTotalEvals) break;
         const Op op = m.op(oi);
-        if (op.kind != OpKind::TargetAdd || op.n_in != 1) continue;
+        if (op.kind != OpKind::TargetAdd) continue;
+        TargetEntry te;
+        te.target_op = oi;
+        te.flags = op.flags;
+        if (op.n_in != 1) {
+          entries.push_back(std::move(te));
+          continue;
+        }
         const ValueId root = m.in(op, 0);
-        if (len(m, root) != 1 || !f64(m, root)) continue;
+        if (len(m, root) != 1 || !f64(m, root)) {
+          entries.push_back(std::move(te));
+          continue;
+        }
+        te.orig_unbounded = !provably_bounded_for_scale(m, I, root, (double)N);
+        if (*eval_ops >= kMaxTotalEvals) {
+          entries.push_back(std::move(te));
+          continue;
+        }
 
         // Iteratively expand unconditional Add/Sub/Neg tree inside body_r;
         // stop at loop-invariant subexpressions and shared definitions
@@ -8713,7 +8760,10 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           }
           if (!expanded) leaf_indices.push_back(idx);
         }
-        if (expand_aborted) continue;
+        if (expand_aborted) {
+          entries.push_back(std::move(te));
+          continue;
+        }
 
         vector<SignedTerm> rule_a_terms;
         vector<HoistedTerm> local_hoisted;
@@ -8818,12 +8868,12 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                   if (k_t > 0) {
                     const double scale = neg ? -(double)k_t : (double)k_t;
                     local_hoisted.push_back(
-                        {false, inv_t, {}, scale, op.flags});
+                        {false, inv_t, {}, scale, op.flags, cs.first_true});
                   }
                   if (k_f > 0) {
                     const double scale = neg ? -(double)k_f : (double)k_f;
                     local_hoisted.push_back(
-                        {false, inv_f, {}, scale, op.flags});
+                        {false, inv_f, {}, scale, op.flags, !cs.first_true});
                   }
                   leaf.folded = true;
                   ++local_folded;
@@ -8915,29 +8965,73 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             }
           }
           bool all_hoisted_finite = true;
-          if (creates_new_addsub) {
-            for (const HoistedTerm& ht : local_hoisted) {
-              if (ht.is_const) continue;
-              if (!ht.inv_terms.empty()) {
-                for (const auto& it : ht.inv_terms) {
-                  if (!provably_finite(m, I, it.val)) {
-                    all_hoisted_finite = false;
-                    break;
-                  }
-                }
-              } else if (!provably_finite(m, I, ht.inv)) {
-                all_hoisted_finite = false;
-              }
-              if (!all_hoisted_finite) break;
+          bool all_late_hoisted_finite = true;
+          for (const HoistedTerm& ht : local_hoisted) {
+            if (!hoisted_term_finite(ht)) {
+              all_hoisted_finite = false;
+              if (!ht.active_on_trip0) all_late_hoisted_finite = false;
             }
           }
           if (!creates_new_addsub || all_hoisted_finite) {
-            plan.folded_terms += local_folded;
-            plan.hoisted.insert(plan.hoisted.end(), local_hoisted.begin(),
-                                local_hoisted.end());
-            plan.target_rewrites.push_back({oi, op.flags, std::move(tree)});
+            bool res_unbounded = false;
+            for (const TreeNode& nd : tree) {
+              if (nd.kind == TreeNodeKind::Leaf && !nd.folded &&
+                  !provably_bounded_for_scale(m, I, nd.orig, (double)N)) {
+                res_unbounded = true;
+                break;
+              }
+            }
+            te.accepted = true;
+            te.all_hoisted_finite = all_hoisted_finite;
+            te.all_late_hoisted_finite = all_late_hoisted_finite;
+            te.residual_unbounded = res_unbounded;
+            te.local_folded = local_folded;
+            te.local_hoisted = std::move(local_hoisted);
+            te.tree = std::move(tree);
           }
         }
+        entries.push_back(std::move(te));
+      }
+
+      // Cross-statement overflow/Inf ordering guard:
+      // 1) A hoisted term that is not provably finite cannot be moved ahead of
+      //    an earlier surviving unbounded TargetAdd (whose accumulation with
+      //    target could overflow to +Inf before trip 0 reaches this TargetAdd,
+      //    turning (+Inf) + (-Inf) = NaN into -Inf).
+      // 2) A Rule-C branch that only executes on a later trip
+      // (!active_on_trip0)
+      //    and is not provably finite cannot be hoisted ahead of ANY surviving
+      //    unbounded TargetAdd in the loop (since trip 0's unbounded residual
+      //    could overflow target before the later trip adds +/-Inf).
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        bool any_unbounded = false;
+        for (const TargetEntry& te : entries) {
+          if (te.accepted ? te.residual_unbounded : te.orig_unbounded) {
+            any_unbounded = true;
+            break;
+          }
+        }
+        bool prior_unbounded = false;
+        for (TargetEntry& te : entries) {
+          if (te.accepted && ((prior_unbounded && !te.all_hoisted_finite) ||
+                              (any_unbounded && !te.all_late_hoisted_finite))) {
+            te.accepted = false;
+            changed = true;
+          }
+          if (te.accepted ? te.residual_unbounded : te.orig_unbounded)
+            prior_unbounded = true;
+        }
+      }
+
+      for (TargetEntry& te : entries) {
+        if (!te.accepted) continue;
+        plan.folded_terms += te.local_folded;
+        plan.hoisted.insert(plan.hoisted.end(), te.local_hoisted.begin(),
+                            te.local_hoisted.end());
+        plan.target_rewrites.push_back(
+            {te.target_op, te.flags, std::move(te.tree)});
       }
 
       if (plan.folded_terms > 0) plans.push_back(std::move(plan));
