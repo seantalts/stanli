@@ -2565,7 +2565,8 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
           if ((TernaryOp)x.sub != TernaryOp::Fma) return false;
           break;
         case OpKind::Cast:
-          if ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1)
+          if ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1 &&
+              (CastOp)x.sub != CastOp::ToI32)
             return false;
           break;
         default:
@@ -2684,7 +2685,8 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
         break;
       case OpKind::Cast:
         if (x.n_in != 1 || x.n_out != 1 || m.types[m.in(x, 0).v].size() != 1 ||
-            ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1))
+            ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1 &&
+             (CastOp)x.sub != CastOp::ToI32))
           return false;
         body_vals[m.out(x, 0).v] = 1;
         ++n_tiles;

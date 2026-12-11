@@ -8500,6 +8500,17 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let xv = self.reg_fused_val(self.m.input(&o, 0), plan, rvals, outer_splats);
                     let yv = match o.sub {
                         CAST_TO_F64 => xv,
+                        CAST_TO_I32 => {
+                            let lo_c = self.fconst(i32::MIN as f64);
+                            let hi_c = self.fconst(i32::MAX as f64);
+                            let vlo = self.b.ins().splat(F64X2, lo_c);
+                            let vhi = self.b.ins().splat(F64X2, hi_c);
+                            let ge = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, xv, vlo);
+                            let le = self.b.ins().fcmp(FloatCC::LessThanOrEqual, xv, vhi);
+                            let ok = self.b.ins().band(ge, le);
+                            let tr = self.b.ins().trunc(xv);
+                            self.b.ins().bitselect(ok, tr, vzero)
+                        }
                         CAST_TO_I1 => {
                             let m = self.b.ins().fcmp(FloatCC::NotEqual, xv, vzero);
                             self.b.ins().bitselect(m, one_x2, vzero)
@@ -9265,6 +9276,17 @@ impl<'a, 'b> Lower<'a, 'b> {
                             let xv = l.block_simd_load_x2(src, boff, disp);
                             let yv = match sub {
                                 CAST_TO_F64 => xv,
+                                CAST_TO_I32 => {
+                                    let lo_c = l.fconst(i32::MIN as f64);
+                                    let hi_c = l.fconst(i32::MAX as f64);
+                                    let vlo = l.b.ins().splat(F64X2, lo_c);
+                                    let vhi = l.b.ins().splat(F64X2, hi_c);
+                                    let ge = l.b.ins().fcmp(FloatCC::GreaterThanOrEqual, xv, vlo);
+                                    let le = l.b.ins().fcmp(FloatCC::LessThanOrEqual, xv, vhi);
+                                    let ok = l.b.ins().band(ge, le);
+                                    let tr = l.b.ins().trunc(xv);
+                                    l.b.ins().bitselect(ok, tr, zero_x2)
+                                }
                                 CAST_TO_I1 => {
                                     let m = l.b.ins().fcmp(FloatCC::NotEqual, xv, zero_x2);
                                     l.b.ins().bitselect(m, one_x2, zero_x2)
@@ -10049,7 +10071,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let y = self.m.output(o, 0);
                         if self.len(self.m.input(o, 0)) != 1
                             || self.len(y) != 1
-                            || !matches!(o.sub, CAST_TO_F64 | CAST_TO_I1)
+                            || !(matches!(o.sub, CAST_TO_F64 | CAST_TO_I1)
+                                || (o.sub == CAST_TO_I32 && self.native_round))
                         {
                             return false;
                         }
@@ -10294,7 +10317,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
                     if self.len(x) != 1
                         || self.len(y) != 1
-                        || !matches!(o.sub, CAST_TO_F64 | CAST_TO_I1)
+                        || !(matches!(o.sub, CAST_TO_F64 | CAST_TO_I1)
+                            || (o.sub == CAST_TO_I32 && self.native_round))
                     {
                         return None;
                     }
