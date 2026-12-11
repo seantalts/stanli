@@ -222,7 +222,9 @@ class CoreCppPrinter:
         return f"v{vid}[{lane}]" if (local is not None and vid in local) else f"v{vid}"
 
     def _elem(self, vid, idx_expr, lane=None, local=None):
-        return f"{self._v(vid)}[{idx_expr}]" if self._is_vec(vid) else self._v(vid, lane, local)
+        if self._is_vec(vid):
+            return f"{self._v(vid)}[{idx_expr if self._size(vid) > 1 else '0'}]"
+        return self._v(vid, lane, local)
 
     def _decl_vec(self, name, n, zero=False):
         if n <= 256:
@@ -855,10 +857,10 @@ class CoreCppPrinter:
             for k in range(n_in):
                 if ((mask >> k) & 1) and orig_in[k] in self.val_to_cell:
                     d = self._cell(orig_in[k])
-                    if d in self.adj_cells and not self._is_vec(orig_in[k]):
+                    if d in self.adj_cells and self._size(orig_in[k]) == 1:
                         L.append(f"{ind}{self._as(d)} = 0.0;")
         L.append(f"{ind}for (int64_t _i = 0; _i < {n}; ++_i) {{")
-        L.append(f"{ind}  const double _s = {f'a{out_c}[_i]' if self._is_vec(orig_out) else self._as(out_c)};")
+        L.append(f"{ind}  const double _s = {f'a{out_c}[_i]' if self._size(orig_out) > 1 else self._as(out_c)};")
         a0 = self._elem(val_in[0], "_i")
         a1 = self._elem(val_in[1], "_i") if n_in > 1 else "0.0"
         a2 = self._elem(val_in[2], "_i") if n_in > 2 else "0.0"
@@ -873,7 +875,7 @@ class CoreCppPrinter:
                 if ((mask >> k) & 1) and orig_in[k] in self.val_to_cell:
                     d = self._cell(orig_in[k])
                     if d in self.adj_cells:
-                        L.append(f"{ind}  {f'a{d}[_i] {op_s}' if self._is_vec(orig_in[k]) else f'{self._as(d)} +='} _adj[{k}];")
+                        L.append(f"{ind}  {f'a{d}[_i] {op_s}' if self._size(orig_in[k]) > 1 else f'{self._as(d)} +='} _adj[{k}];")
             L.append(f"{ind}}}")
             return
         bwd = {
@@ -900,7 +902,7 @@ class CoreCppPrinter:
             if ((mask >> k) & 1) and orig_in[k] in self.val_to_cell:
                 d = self._cell(orig_in[k])
                 if d in self.adj_cells:
-                    L.append(f"{ind}  {f'a{d}[_i] {op_s}' if self._is_vec(orig_in[k]) else f'{self._as(d)} +='} ({expr});")
+                    L.append(f"{ind}  {f'a{d}[_i] {op_s}' if self._size(orig_in[k]) > 1 else f'{self._as(d)} +='} ({expr});")
         L.append(f"{ind}}}")
 
 
