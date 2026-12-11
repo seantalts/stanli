@@ -1867,6 +1867,74 @@ int stanli_pathfinder_inits_with_poll(stanli_model* m, uint32_t seed,
   }
 }
 
+int stanli_pathfinder_mean_with_poll(stanli_model* m, uint32_t seed,
+                                     int chain_id, int num_draws,
+                                     double* mean_out,
+                                     stanli_sample_poll_cb poll,
+                                     void* poll_user, int* interrupted,
+                                     char* err, size_t err_len) {
+  if (interrupted != nullptr) *interrupted = 0;
+  try {
+    if (m == nullptr) throw std::invalid_argument("null model");
+    const HandleStack stack(*m);
+    Rules rules;
+    rules.chain_ids(chain_id, 1);
+    rules.at_least("num_draws", num_draws, 1);
+    if (!rules.ok()) throw std::invalid_argument(rules.problem());
+
+    const int64_t n = m->ex->n_params();
+    if (n > 0 && mean_out == nullptr)
+      throw std::invalid_argument("null mean_out buffer");
+
+    stanli::PathfinderConfig cfg;
+    cfg.seed = seed;
+    cfg.chain_id = chain_id;
+    cfg.num_draws = num_draws;
+    if (poll != nullptr)
+      cfg.poll = [poll, poll_user] { return poll(poll_user) != 0; };
+    stanli::PathfinderResult r = stanli::run_pathfinder(*m->ex, cfg, {});
+    if (r.interrupted) {
+      if (interrupted != nullptr) *interrupted = 1;
+      return 0;
+    }
+    if (r.return_code != 0) {
+      put_err(err, err_len,
+              r.message.empty() ? "pathfinder failed" : r.message.c_str());
+      return r.return_code;
+    }
+
+    std::vector<double> sum((size_t)n, 0.0);
+    int64_t n_finite = 0;
+    for (const auto& draw : r.draws) {
+      if ((int64_t)draw.size() != n)
+        throw std::runtime_error(
+            "pathfinder returned a draw of the wrong size");
+      bool finite = true;
+      for (int64_t j = 0; j < n; ++j) {
+        if (!std::isfinite(draw[(size_t)j])) {
+          finite = false;
+          break;
+        }
+      }
+      if (!finite) continue;
+      for (int64_t j = 0; j < n; ++j) sum[(size_t)j] += draw[(size_t)j];
+      ++n_finite;
+    }
+    if (n_finite == 0) {
+      put_err(err, err_len,
+              "Pathfinder returned no finite draws; pass init to choose the "
+              "starting point");
+      return 1;
+    }
+    for (int64_t j = 0; j < n; ++j)
+      mean_out[j] = sum[(size_t)j] / (double)n_finite;
+    return 0;
+  } catch (const std::exception& e) {
+    put_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
 void stanli_sample_opts_init(stanli_sample_opts* o) {
   if (o == nullptr) return;
   *o = stanli_sample_opts{};

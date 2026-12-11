@@ -1011,12 +1011,46 @@ void test_probe_pattern_catches_eval_error_and_qhat_reprobe() {
                   std::fabs(r.precision(0, 1) - want_q01) <= 1e-4 * want_q01);
 }
 
+void test_iteration_limit_warnings() {
+  const auto h = hierarchical(12, 10, 5);
+  const auto m = model(h, 15);
+  const auto iu = range(2, 14);
+  const auto mentions = [](const stanli::laplace::Result& r, const char* s) {
+    for (const auto& w : r.warnings)
+      if (w.find(s) != std::string::npos) return true;
+    return false;
+  };
+
+  stanli::laplace::Options o;
+  const auto converged = build(m, VectorXd::Zero(15), iu, o, nullptr);
+  expect_true(
+      "converged mode search emits no iteration-limit warning",
+      !mentions(converged, "max_outer") && !mentions(converged, "inner_iter"));
+
+  o.max_outer = 1;
+  const auto hit_outer = build(m, VectorXd::Zero(15), iu, o, nullptr);
+  expect_true("max_outer=1 warns naming max_outer and diag_e",
+              mentions(hit_outer, "max_outer") &&
+                  mentions(hit_outer, "diag_e") &&
+                  !mentions(hit_outer, "inner_iter"));
+
+  stanli::laplace::Options o_inner;
+  o_inner.max_outer = 0;
+  o_inner.inner_iter = 1;
+  const auto hit_inner = build(m, VectorXd::Zero(15), iu, o_inner, nullptr);
+  expect_true("inner_iter=1 warns naming inner_iter and diag_e",
+              mentions(hit_inner, "inner_iter") &&
+                  mentions(hit_inner, "diag_e") &&
+                  !mentions(hit_inner, "max_outer"));
+}
+
 }  // namespace
 
 int main() {
   test_colouring_is_valid_and_small_for_a_band();
   test_lowrank_indefinite_small_pivot_stays_accurate();
   test_probe_pattern_catches_eval_error_and_qhat_reprobe();
+  test_iteration_limit_warnings();
   test_sparse_hessian_matches_the_exact_one();
   test_probe_finds_the_exact_pattern();
   test_probe_gradients_do_not_grow_with_groups();

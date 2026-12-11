@@ -76,6 +76,9 @@ and `"clip"` raises eigenvalues below `clip` (default 1e-3) times the
 largest to that value; both are O(n^3).
 
 Run the whitened model with `metric = "unit_e"` and `adapt_metric = FALSE`
-(step-size adaptation only); a short warmup is enough. Needs the Matrix
-package.
+(step-size adaptation only); a short warmup is enough. If the search for the
+marginal mode stops at `max_outer` (or `inner_iter`) without converging, the
+builder warns: raise `max_outer` (or `inner_iter`), or sample the whitened
+model with `metric = "diag_e"` and metric adaptation enabled
+(`adapt_metric = TRUE`, the default). Needs the Matrix package.
 }

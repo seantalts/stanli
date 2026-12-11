@@ -220,6 +220,7 @@ struct Minimum {
   VectorXd x;
   double value = 0;
   bool ok = false;
+  bool hit_max_iter = false;
   int64_t iterations = 0;
   std::string message;
 };
@@ -256,6 +257,7 @@ Minimum lbfgs(F f, VectorXd x0, int max_iterations, size_t history,
   out.x = opt.curr_x();
   out.value = opt.curr_f();
   out.ok = true;
+  out.hit_max_iter = started && code == stan::optimization::TERM_MAXIT;
   out.iterations = started ? (int64_t)opt.iter_num() : 0;
   out.message = opt.get_code_string(code);
   return out;
@@ -293,6 +295,8 @@ struct MarginalMode {
   int64_t iterations = 0;
   int64_t evaluations = 0;
   std::string message;
+  bool outer_hit_max_iter = false;
+  bool inner_hit_max_iter = false;
 };
 
 // Maximizes over theta the Laplace marginal
@@ -308,13 +312,15 @@ MarginalMode marginal_mode(Gradient& grad, const VectorXd& q_start,
   VectorXd u_cache = restrict_to(q_start, iu);
   MarginalMode out;
 
-  const auto inner = [&](const VectorXd& theta, double& lp) {
+  const auto inner = [&](const VectorXd& theta, double& lp,
+                         bool* hit_max_iter = nullptr) {
     VectorXd q = VectorXd::Zero(n);
     for (size_t k = 0; k < it.size(); ++k) q[it[k]] = theta[(Eigen::Index)k];
     const Minimum r = lbfgs(InnerObjective{&grad, q, &iu}, u_cache,
                             o.inner_iter, 20, 1e-8, 1e-14);
     for (size_t k = 0; k < iu.size(); ++k) q[iu[k]] = r.x[(Eigen::Index)k];
     lp = r.ok ? -r.value : -std::numeric_limits<double>::infinity();
+    if (hit_max_iter != nullptr) *hit_max_iter = r.hit_max_iter;
     return q;
   };
   const auto neg_marginal = [&](const VectorXd& theta,
@@ -370,9 +376,10 @@ MarginalMode marginal_mode(Gradient& grad, const VectorXd& q_start,
     out.theta = r.x;
     out.iterations = r.iterations;
     out.message = r.message;
+    out.outer_hit_max_iter = r.hit_max_iter;
   }
   double lp;
-  out.q = inner(out.theta, lp);
+  out.q = inner(out.theta, lp, &out.inner_hit_max_iter);
   return out;
 }
 
@@ -529,6 +536,29 @@ std::string repair_warning(const Result& r, const Options& o) {
       (long long)r.n_clipped, (long long)r.n,
       o.repair == Repair::clip ? "clipped" : "replaced by absolute values",
       o.clip, r.min_eigenvalue, r.max_eigenvalue);
+  return text;
+}
+
+std::string outer_limit_warning(int max_outer) {
+  char text[512];
+  std::snprintf(
+      text, sizeof text,
+      "laplace_whiten: the search for the marginal mode stopped at max_outer = "
+      "%d iterations without converging; raise max_outer or sample the "
+      "whitened model with metric=\"diag_e\" and metric adaptation enabled",
+      max_outer);
+  return text;
+}
+
+std::string inner_limit_warning(int inner_iter) {
+  char text[512];
+  std::snprintf(
+      text, sizeof text,
+      "laplace_whiten: the inner mode search over the latent parameters "
+      "stopped at inner_iter = %d iterations without converging; raise "
+      "inner_iter or sample the whitened model with metric=\"diag_e\" and "
+      "metric adaptation enabled",
+      inner_iter);
   return text;
 }
 
@@ -925,6 +955,10 @@ Result whiten(Gradient& grad, const HessianFn& hessian, const VectorXd& q_start,
   r.outer_iterations = mode.iterations;
   r.outer_evaluations = mode.evaluations;
   r.outer_message = std::move(mode.message);
+  if (mode.outer_hit_max_iter)
+    r.warnings.push_back(outer_limit_warning(o.max_outer));
+  if (mode.inner_hit_max_iter)
+    r.warnings.push_back(inner_limit_warning(o.inner_iter));
 
   Sparse h;
   if (o.dense_hessian) {

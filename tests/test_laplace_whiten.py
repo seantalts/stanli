@@ -254,6 +254,28 @@ def test_no_warning_when_precision_is_positive_definite():
         warnings.simplefilter("always")
         stanli.laplace_whiten(m, latent=["alpha"], seed=1)
     assert not [w for w in caught if "clipped" in str(w.message)]
+    assert not [w for w in caught if "max_outer" in str(w.message)]
+    assert not [w for w in caught if "inner_iter" in str(w.message)]
+
+
+def test_iteration_limit_warns():
+    m = centred()
+    n = m.n_unconstrained
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        stanli.laplace_whiten(m, latent=["alpha"], init=np.zeros(n),
+                              max_outer=1)
+    msgs = [str(w.message) for w in caught]
+    assert any("max_outer" in s and "diag_e" in s for s in msgs), msgs
+    assert not any("inner_iter" in s for s in msgs), msgs
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        stanli.laplace_whiten(m, latent=["alpha"], init=np.zeros(n),
+                              max_outer=0, inner_iter=1)
+    msgs = [str(w.message) for w in caught]
+    assert any("inner_iter" in s and "diag_e" in s for s in msgs), msgs
+    assert not any("max_outer" in s for s in msgs), msgs
 
 
 def refused(match, *args, **kwargs):

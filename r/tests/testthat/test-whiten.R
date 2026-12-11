@@ -313,3 +313,25 @@ test_that("a whitened hierarchical model samples to the default posterior", {
     numeric(1))
   expect_lt(max(gap), 0.15)
 })
+
+test_that("laplace_whiten warns when mode search hits max_outer or inner_iter", {
+  skip_without_whiten()
+  m <- centred_model()
+  n <- m$n_unconstrained
+  expect_warning(
+    laplace_whiten(m, init = numeric(n), max_outer = 1L),
+    "max_outer.*diag_e"
+  )
+  expect_warning(
+    laplace_whiten(m, init = numeric(n), max_outer = 0L, inner_iter = 1L),
+    "inner_iter.*diag_e"
+  )
+  expect_no_warning(laplace_whiten(m, seed = 3))
+})
+
+test_that("laplace_whiten handles uint32 seeds above INT_MAX", {
+  skip_without_whiten()
+  m <- centred_model()
+  expect_no_warning(out <- laplace_whiten(m, seed = 3000000000))
+  expect_true(all(is.finite(out$report$q_hat)))
+})

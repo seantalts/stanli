@@ -160,15 +160,10 @@ lw_latent_index <- function(model, latent) {
 
 lw_pathfinder_mean <- function(model, seed, n) {
   num_draws <- max(1000L, min(20L * n, 20000L, 25000000L %/% n))
-  opts <- unname(.pathfinder_init_options(list()))
-  draws <- .Call("stanli_r_pathfinder_inits", model$ptr, as.integer(seed),
-                 as.integer(num_draws), opts, 1L)
-  algorithm_interrupt(draws, "Pathfinder")
-  draws <- draws[apply(is.finite(draws), 1L, all), , drop = FALSE]
-  if (!nrow(draws))
-    stop("Pathfinder returned no finite draws; pass init to choose the ",
-         "starting point", call. = FALSE)
-  colMeans(draws)
+  q_start <- .Call("stanli_r_pathfinder_mean", model$ptr, as.numeric(seed),
+                   as.integer(num_draws), 1L)
+  algorithm_interrupt(q_start, "Pathfinder")
+  q_start
 }
 
 #' Laplace-whiten a model (experimental)
@@ -198,8 +193,11 @@ lw_pathfinder_mean <- function(model, seed, n) {
 #' largest to that value; both are O(n^3).
 #'
 #' Run the whitened model with `metric = "unit_e"` and `adapt_metric = FALSE`
-#' (step-size adaptation only); a short warmup is enough. Needs the Matrix
-#' package.
+#' (step-size adaptation only); a short warmup is enough. If the search for the
+#' marginal mode stops at `max_outer` (or `inner_iter`) without converging, the
+#' builder warns: raise `max_outer` (or `inner_iter`), or sample the whitened
+#' model with `metric = "diag_e"` and metric adaptation enabled
+#' (`adapt_metric = TRUE`, the default). Needs the Matrix package.
 #'
 #' @param model A `stanli_model`.
 #' @param latent Names of the latent parameters, or `NULL`.
@@ -257,7 +255,7 @@ laplace_whiten <- function(model, latent = NULL, init = NULL, seed = 1,
       stop("init must be a numeric vector of length ", n, call. = FALSE)
     q_start <- as.double(init)
   }
-  options <- list(as.integer(seed), as.integer(max_outer),
+  options <- list(as.numeric(seed), as.integer(max_outer),
                   as.integer(inner_iter), as.double(pattern_tolerance),
                   as.double(threshold),
                   match(repair, c("abs", "abs_dense", "clip")) - 1L,

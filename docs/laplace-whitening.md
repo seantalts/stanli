@@ -106,6 +106,14 @@ fit <- sample_model(out$model, chains = 4, warmup = 200, samples = 1000,
 Use `unit_e` and adapt only the step size. The factor already does the job of
 the metric. The benchmark above used a warmup of 200.
 
+If the builder warns that the mode search stopped at `max_outer` (or
+`inner_iter`) without converging, the whitened coordinates may still be
+imperfectly scaled and `metric="unit_e"` with `adapt_metric=False` can hit
+maximum tree depth. Either raise `max_outer` (or `inner_iter`) and rebuild, or
+sample the whitened model with `metric="diag_e"` (`metric = "diag_e"` in R)
+and metric adaptation enabled (`adapt_metric=True` / `adapt_metric = TRUE`,
+the default).
+
 The returned model also works with `log_prob` and `unconstrain`. In R, it
 keeps its whitening when `sample_model` rebuilds it for a new seed.
 
