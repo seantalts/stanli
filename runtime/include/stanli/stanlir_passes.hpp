@@ -458,8 +458,15 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx);
 struct SpeculativeArgCheck {
   std::function<ValueId(Builder&, ValueId iv)> is_bad;
   std::function<void(Builder&, ValueId iv)> reject_at;
+  // Optional: emit a single-pass inline check for trip `iv` inside an
+  // n_out == 0 kForBlock SIMD check loop (computing the predicate and any
+  // reject operands outside the If so the taken arm contains ONLY Reject +
+  // Const + empty Yield). When empty, emit_speculative_checked_block_loop
+  // emits is_bad(b, iv) + If(bad_i) { reject_at(b, iv) } and hoists pure
+  // integer operand setup out of the Reject arm.
+  std::function<void(Builder&, ValueId iv)> emit_inline_check;
   // True when every argument read by this check has length 1 (evaluated O(1)
-  // outside the scan loop and without a loop on the cold reject path).
+  // outside any loop).
   bool is_scalar = false;
   // True when every argument read by this check is Stage::Data (emitted as its
   // own pure-Data boolean reduction loop so LoopDataHoistAndSpec folds it to

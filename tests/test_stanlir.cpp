@@ -5494,16 +5494,17 @@ void test_m2_speculative_checked_block_loop() {
     PassOptions popt;
     popt.fp_mode = fast ? FpMode::Fast : FpMode::Default;
     run_stanlir_passes(M->m, M->lp, popt);
-    expect_true(tag + " Loop 2 marked kForBlock",
-                count_for_with_law(M->m, M->lp, kForBlock) == 1);
+    // 2 runtime vector check loops + Loop 2 are all marked kForBlock.
+    expect_true(tag + " check loops + Loop 2 marked kForBlock",
+                count_for_with_law(M->m, M->lp, kForBlock) == 3);
 
     AdOptions aopt;
     aopt.joint = joint;
     M->ad = build_reverse_ad(M->m, M->lp, aopt);
     if (joint && !fast) {
       expect_true(
-          tag + " Loop 2 marked kForChunkReduce",
-          count_for_with_law(M->m, M->ad.fwdbwd_fn, kForChunkReduce) == 1);
+          tag + " check loops + Loop 2 marked kForChunkReduce",
+          count_for_with_law(M->m, M->ad.fwdbwd_fn, kForChunkReduce) == 3);
     }
 
     lower_to_core(M->m);

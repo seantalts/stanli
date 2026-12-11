@@ -1083,6 +1083,26 @@ bool region_always_rejects(const Module& m, RegionId r) {
   return false;
 }
 
+bool loop_idx_in_range(const Module& m, const FnInfo& I, ValueId idx,
+                       int64_t lo1, int64_t hi1) {
+  Affine a;
+  if (affine_of(m, I, idx, &a) && a.lo() >= lo1 && a.hi() <= hi1) return true;
+  const OpId id = I.def(idx);
+  if (!id.valid()) return false;
+  const Op iop = m.op(id);
+  if (iop.kind != OpKind::Extract || iop.n_in < 2) return false;
+  const double* p = const_data(m, I, m.in(iop, 0));
+  if (!p) return false;
+  const int64_t n = len(m, m.in(iop, 0));
+  if (n <= 0) return false;
+  for (int64_t k = 0; k < n; ++k) {
+    if (std::isnan(p[k]) || p[k] != std::trunc(p[k]) || p[k] < (double)lo1 ||
+        p[k] > (double)hi1)
+      return false;
+  }
+  return true;
+}
+
 bool for_or_guard_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
                                 ValueId x, bool is_lower, double bound,
                                 bool strict) {
@@ -1126,25 +1146,7 @@ bool for_or_guard_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
   const Op xop = m.op(xd);
   if (xop.kind != OpKind::Extract || xop.n_in != 2) return false;
   const ValueId vec = m.in(xop, 0), idx = m.in(xop, 1);
-  auto idx_in_range = [&]() -> bool {
-    Affine a;
-    if (affine_of(m, I, idx, &a) && a.lo() >= lo1 && a.hi() <= hi1) return true;
-    const OpId id = I.def(idx);
-    if (!id.valid()) return false;
-    const Op iop = m.op(id);
-    if (iop.kind != OpKind::Extract || iop.n_in < 2) return false;
-    const double* p = const_data(m, I, m.in(iop, 0));
-    if (!p) return false;
-    const int64_t n = len(m, m.in(iop, 0));
-    if (n <= 0) return false;
-    for (int64_t k = 0; k < n; ++k) {
-      if (std::isnan(p[k]) || p[k] != std::trunc(p[k]) || p[k] < (double)lo1 ||
-          p[k] > (double)hi1)
-        return false;
-    }
-    return true;
-  };
-  if (!idx_in_range()) return false;
+  if (!loop_idx_in_range(m, I, idx, lo1, hi1)) return false;
   for (OpId oi : r1.ops) {
     const Op eop = m.op(oi);
     if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
@@ -1152,6 +1154,62 @@ bool for_or_guard_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
         cond_implies_bound(m, I, bad_i, false, m.out(eop, 0), is_lower, bound,
                            strict))
       return true;
+  }
+  return false;
+}
+
+bool for_reject_guard_implies_bound(const Module& m, const FnInfo& I,
+                                    const Op& fop, ValueId x, bool is_lower,
+                                    double bound, bool strict) {
+  if (fop.kind != OpKind::For || fop.n_out != 0 || fop.n_regions != 1)
+    return false;
+  int64_t lo1 = 0, hi1 = -1;
+  if (!for_bounds(m, I, fop, &lo1, &hi1) || lo1 > hi1) return false;
+  const Region& r1 = m.region(fop.region_id(0));
+  if (r1.args.size() != 1 || r1.ops.empty()) return false;
+  const ValueId iv1 = r1.args[0];
+
+  // Collect top-level rejecting If guards in the check loop body.
+  // Because StanLIR For loops have no break/continue, every top-level If runs
+  // for every iv1 in [lo1, hi1] unless an earlier guard already rejected.
+  bool checked_extract = false;
+  ValueId vec{};
+  bool idx_ok = false;
+  auto init_extract = [&]() {
+    if (checked_extract) return;
+    checked_extract = true;
+    const OpId xd = I.def(x);
+    if (!xd.valid()) return;
+    const Op xop = m.op(xd);
+    if (xop.kind != OpKind::Extract || xop.n_in != 2) return;
+    vec = m.in(xop, 0);
+    idx_ok = loop_idx_in_range(m, I, m.in(xop, 1), lo1, hi1);
+  };
+
+  for (OpId oi : r1.ops) {
+    const Op g = m.op(oi);
+    if (g.kind != OpKind::If || g.n_in != 1 || g.n_regions != 2) continue;
+    const ValueId cond = m.in(g, 0);
+    bool want_true = false;
+    if (region_always_rejects(m, g.region_id(0))) {
+      want_true = false;
+    } else if (region_always_rejects(m, g.region_id(1))) {
+      want_true = true;
+    } else {
+      continue;
+    }
+    if (cond_implies_bound(m, I, cond, want_true, x, is_lower, bound, strict))
+      return true;
+    init_extract();
+    if (!idx_ok) continue;
+    for (OpId eoi : r1.ops) {
+      const Op eop = m.op(eoi);
+      if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
+          m.in(eop, 0) == vec && m.in(eop, 1) == iv1 &&
+          cond_implies_bound(m, I, cond, want_true, m.out(eop, 0), is_lower,
+                             bound, strict))
+        return true;
+    }
   }
   return false;
 }
@@ -1178,6 +1236,10 @@ bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
         if (region_always_rejects(m, g.region_id(1)) &&
             cond_implies_bound(m, I, cond, true, x, is_lower, bound, strict))
           return true;
+      } else if (g.kind == OpKind::For && g.n_out == 0 && g.n_regions == 1 &&
+                 for_reject_guard_implies_bound(m, I, g, x, is_lower, bound,
+                                                strict)) {
+        return true;
       }
     }
     const OpId owner = I.region_owner[cur_r.v];
@@ -1481,7 +1543,8 @@ int algebraic_identities(Module& m, uint32_t fn_idx, const PassOptions& opt,
     return summarize(m.in(op, 0));
   };
   Remap rm;
-  vector<std::pair<OpId, OpId>> const_replace;  // (op, new const op)
+  vector<std::pair<OpId, OpId>> const_replace;          // (op, new const op)
+  vector<std::tuple<OpId, OpId, OpId>> two_op_replace;  // (op, op1, op2)
   int n = 0;
   // `out` takes the value of `x`: same shape, and an adjoint grouping the
   // mode allows (a single-use x receives exactly what out would have).
@@ -1621,7 +1684,7 @@ int algebraic_identities(Module& m, uint32_t fn_idx, const PassOptions& opt,
                 break;
               }
             }
-            if (!is_ne || len(m, y) != 1) continue;
+            if (len(m, y) != 1) continue;
             const OpId sd = I.def(c);
             if (!sd.valid()) continue;
             const Op sel = m.op(sd);
@@ -1630,24 +1693,46 @@ int algebraic_identities(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           sb = m.in(sel, 2);
             if (m.type(c1).elem != Elem::I1 || len(m, c1) != 1) continue;
             // Select(c1, 1, Cast<ToI32>(c2)) != 0  -->  Or(c1, c2)
+            // Select(c1, 1, Cast<ToI32>(c2)) == 0  -->  Not(Or(c1, c2))
             if (const_all(m, I, sa, 1.0)) {
               const ValueId c2 = unwrap_i1_cast(sb);
               if (c2.valid() && len(m, c2) == 1) {
-                const_replace.push_back(
-                    {oi, add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Or,
-                                {c1, c2}, {y})});
+                if (is_ne) {
+                  const_replace.push_back(
+                      {oi, add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Or,
+                                  {c1, c2}, {y})});
+                } else {
+                  const ValueId tmp = add_value(m, m.type(y));
+                  const OpId op1 =
+                      add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Or,
+                             {c1, c2}, {tmp});
+                  const OpId op2 = add_op(m, OpKind::Unary,
+                                          (uint16_t)UnaryOp::Not, {tmp}, {y});
+                  two_op_replace.push_back({oi, op1, op2});
+                }
                 ++n;
                 folded = true;
                 break;
               }
             }
             // Select(c1, Cast<ToI32>(c2), 0) != 0  -->  And(c1, c2)
+            // Select(c1, Cast<ToI32>(c2), 0) == 0  -->  Not(And(c1, c2))
             if (const_all(m, I, sb, 0.0)) {
               const ValueId c2 = unwrap_i1_cast(sa);
               if (c2.valid() && len(m, c2) == 1) {
-                const_replace.push_back(
-                    {oi, add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
-                                {c1, c2}, {y})});
+                if (is_ne) {
+                  const_replace.push_back(
+                      {oi, add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
+                                  {c1, c2}, {y})});
+                } else {
+                  const ValueId tmp = add_value(m, m.type(y));
+                  const OpId op1 =
+                      add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
+                             {c1, c2}, {tmp});
+                  const OpId op2 = add_op(m, OpKind::Unary,
+                                          (uint16_t)UnaryOp::Not, {tmp}, {y});
+                  two_op_replace.push_back({oi, op1, op2});
+                }
                 ++n;
                 folded = true;
                 break;
@@ -1728,17 +1813,38 @@ int algebraic_identities(Module& m, uint32_t fn_idx, const PassOptions& opt,
         break;
     }
   }
-  if (!const_replace.empty()) {
+  if (!const_replace.empty() || !two_op_replace.empty()) {
     std::unordered_map<uint32_t, OpId> by_op;
     for (const auto& [old_op, new_op] : const_replace) by_op[old_op.v] = new_op;
+    std::unordered_map<uint32_t, std::pair<OpId, OpId>> by_two;
+    for (const auto& [old_op, op1, op2] : two_op_replace)
+      by_two[old_op.v] = {op1, op2};
     vector<RegionId> regions;
     walk_regions(m, m.functions[fn_idx].body,
                  [&](RegionId r) { regions.push_back(r); });
-    for (RegionId r : regions)
-      for (OpId& oi : m.region(r).ops) {
-        const auto it = by_op.find(oi.v);
-        if (it != by_op.end()) oi = it->second;
+    for (RegionId r : regions) {
+      auto& ops = m.region(r).ops;
+      if (by_two.empty()) {
+        for (OpId& oi : ops) {
+          const auto it = by_op.find(oi.v);
+          if (it != by_op.end()) oi = it->second;
+        }
+      } else {
+        vector<OpId> next;
+        next.reserve(ops.size() + by_two.size());
+        for (OpId oi : ops) {
+          if (const auto it2 = by_two.find(oi.v); it2 != by_two.end()) {
+            next.push_back(it2->second.first);
+            next.push_back(it2->second.second);
+          } else if (const auto it = by_op.find(oi.v); it != by_op.end()) {
+            next.push_back(it->second);
+          } else {
+            next.push_back(oi);
+          }
+        }
+        ops = std::move(next);
       }
+    }
   }
   apply_remap(m, fn_idx, rm);
   if (st) st->algebraic_rewrites += n;
@@ -15546,6 +15652,80 @@ ValueId extract_reject_pred_from_emitted(Builder& b, size_t start_idx) {
   return pred.valid() ? pred : inline_const_i1(b, false);
 }
 
+// Picks the single matching Reject op inside a stdlib check's always-rejecting
+// region `r` given whether the named argument is a vector (`is_vec_name`).
+OpId pick_check_reject_op(const Module& m, RegionId r, bool is_vec_name) {
+  auto first_reject_in = [&](RegionId rr) -> OpId {
+    for (OpId oi : m.region(rr).ops) {
+      if (m.op(oi).kind == OpKind::Reject) return oi;
+    }
+    return OpId{};
+  };
+  OpId direct_rej{};
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2) {
+      if (is_vec_name) {
+        if (OpId r_vec = first_reject_in(op.region_id(0)); r_vec.valid())
+          return r_vec;
+      } else {
+        if (OpId r_sca = first_reject_in(op.region_id(1)); r_sca.valid())
+          return r_sca;
+      }
+      continue;
+    }
+    if (op.kind == OpKind::Reject && !direct_rej.valid()) direct_rej = oi;
+  }
+  return direct_rej;
+}
+
+// Rewrites a freshly emitted stdlib check sequence in `b.current_region()`
+// starting at `start_idx` so every rejecting If(cond) has a single Reject +
+// empty Yield in its then-arm (100% is_reject_only for kForBlock SIMD) and an
+// empty else-arm (flattening any chained checks in else-arms sequentially).
+void simplify_emitted_inline_check(Builder& b, size_t start_idx,
+                                   bool is_vec_name) {
+  Module& m = b.module();
+  const RegionId r = b.current_region();
+  std::vector<OpId> emitted(m.region(r).ops.begin() + (ptrdiff_t)start_idx,
+                            m.region(r).ops.end());
+  m.region(r).ops.resize(start_idx);
+
+  std::function<void(const std::vector<OpId>&)> process =
+      [&](const std::vector<OpId>& ops) {
+        for (OpId oi : ops) {
+          const Op op = m.op(oi);
+          if (op.kind == OpKind::Yield) continue;
+          if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2 &&
+              stdlib_region_always_rejects(m, op.region_id(0))) {
+            const RegionId rt = op.region_id(0);
+            const RegionId re = op.region_id(1);
+            const OpId rej = pick_check_reject_op(m, rt, is_vec_name);
+            if (rej.valid()) {
+              std::vector<OpId> new_then = {rej};
+              if (!m.region(rt).ops.empty() &&
+                  m.op(m.region(rt).ops.back()).kind == OpKind::Yield)
+                new_then.push_back(m.region(rt).ops.back());
+              m.region(rt).ops = std::move(new_then);
+
+              const std::vector<OpId> else_ops = m.region(re).ops;
+              std::vector<OpId> new_else;
+              if (!else_ops.empty() &&
+                  m.op(else_ops.back()).kind == OpKind::Yield)
+                new_else.push_back(else_ops.back());
+              m.region(re).ops = std::move(new_else);
+
+              m.region(r).ops.push_back(oi);
+              process(else_ops);
+              continue;
+            }
+          }
+          m.region(r).ops.push_back(oi);
+        }
+      };
+  process(emitted);
+}
+
 struct StdlibCheckSpec {
   uint32_t arg_mask = 0;
   int name_idx = 0;
@@ -15636,6 +15816,17 @@ struct StdlibVecLoopSpec {
       const std::vector<ValueId> eargs =
           build_elem_args(bb, iv, c.arg_mask, /*cast_ints=*/false);
       c.emit_check(bb, eargs, idx_val);
+    };
+    chk.emit_inline_check = [&, c](Builder& bb, ValueId iv) {
+      const bool vec_name = is_vec[(size_t)c.name_idx];
+      const ValueId idx_val =
+          vec_name ? bb.binary(BinaryOp::IAdd, iv, bb.constant_i32(1))
+                   : bb.constant_i32(0);
+      const std::vector<ValueId> eargs =
+          build_elem_args(bb, iv, c.arg_mask, /*cast_ints=*/false);
+      const size_t start = bb.module().region(bb.current_region()).ops.size();
+      c.emit_check(bb, eargs, idx_val);
+      simplify_emitted_inline_check(bb, start, vec_name);
     };
     spec.checks.push_back(std::move(chk));
   }
@@ -15983,21 +16174,7 @@ void emit_speculative_checked_block_loop(
     return b.cast(CastOp::ToI1, v);
   };
 
-  // Loop 2 (n_out == 0, 100% kForBlock / kForChunkReduce eligible):
-  // computes per-lane density contributions and emits TargetAdd directly.
-  // Activity propagates naturally via compute_activity (never set kStaticVar
-  // on a Const value).
-  auto emit_body_loop = [&]() {
-    if (!spec.emit_body) return;
-    b.for_loop(
-        spec.lo, spec.hi, {},
-        [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
-          const ValueId term = spec.emit_body(b, iv);
-          b.emit(OpKind::TargetAdd, 0, {term}, {}, 0, 0,
-                 (uint8_t)(kEffect | spec.target_add_flags));
-          return {};
-        });
-    const OpId loop_oi = b.module().region(b.current_region()).ops.back();
+  auto mark_if_block_ok = [&](OpId loop_oi) {
     const Op loop = b.module().op(loop_oi);
     bool block_ok = loop.kind == OpKind::For && loop.n_out == 0 &&
                     loop.n_regions == 1 &&
@@ -16016,6 +16193,23 @@ void emit_speculative_checked_block_loop(
     if (block_ok) b.module().or_op_law(loop_oi, kForBlock);
   };
 
+  // Loop 2 (n_out == 0, 100% kForBlock / kForChunkReduce eligible):
+  // computes per-lane density contributions and emits TargetAdd directly.
+  // Activity propagates naturally via compute_activity (never set kStaticVar
+  // on a Const value).
+  auto emit_body_loop = [&]() {
+    if (!spec.emit_body) return;
+    b.for_loop(
+        spec.lo, spec.hi, {},
+        [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+          const ValueId term = spec.emit_body(b, iv);
+          b.emit(OpKind::TargetAdd, 0, {term}, {}, 0, 0,
+                 (uint8_t)(kEffect | spec.target_add_flags));
+          return {};
+        });
+    mark_if_block_ok(b.module().region(b.current_region()).ops.back());
+  };
+
   const bool has_checks = !spec.checks.empty();
   const bool has_oos = static_cast<bool>(spec.is_outside_support);
   if (!has_checks && !has_oos) {
@@ -16023,24 +16217,27 @@ void emit_speculative_checked_block_loop(
     return;
   }
 
-  // Classify checks:
-  //  - scalar checks: O(1) outside any loop.
-  //  - pure-Data vector checks: dedicated pure-Data For(lo, hi) returning I1,
-  //    folded to Const(false) at prep time by LoopDataHoistAndSpec (0 bytes).
-  //  - vector param checks: scanned together in Loop 1.
-  std::vector<size_t> vec_param_checks;
-  ValueId any_bad{};
-  auto or_into = [&](ValueId& acc, ValueId v) {
-    if (!acc.valid())
-      acc = v;
-    else
-      acc = b.binary(BinaryOp::Or, acc, v);
-  };
-
-  for (size_t k = 0; k < spec.checks.size(); ++k) {
-    const auto& chk = spec.checks[k];
+  // Emit argument checks in exact Stan argument order (arg0[lo..hi], then
+  // arg1[lo..hi], ...) BEFORE any_oos and BEFORE Loop 2 (so frame.lp is 100%
+  // untouched on reject, and any_bad always rejects before any_oos returns
+  // -inf):
+  //  - scalar checks: O(1) inline If(bad) { Reject }.
+  //  - pure-Data vector checks: dedicated pure-Data For(lo, hi) Or-reduction
+  //    folded to Const(false) at prep time by LoopDataHoistAndSpec (0 runtime
+  //    cost); on invalid data, cold reject loop throws exact Stan error.
+  //  - runtime vector checks: n_out == 0 kForBlock SIMD check loop with
+  //    is_reject_only If(bad_i) { Reject } lowered as register-fused F64X2 SIMD
+  //    with exact lane-order replay on failure.
+  for (const auto& chk : spec.checks) {
     if (chk.is_scalar) {
-      or_into(any_bad, to_i1(chk.is_bad(b, spec.lo)));
+      const ValueId bad_k = to_i1(chk.is_bad(b, spec.lo));
+      b.if_else(
+          bad_k,
+          [&]() -> std::vector<ValueId> {
+            chk.reject_at(b, spec.lo);
+            return {};
+          },
+          [&]() -> std::vector<ValueId> { return {}; });
     } else if (chk.is_data) {
       std::vector<ValueId> douts = b.for_loop(
           spec.lo, spec.hi, {const_i1(false)},
@@ -16049,108 +16246,9 @@ void emit_speculative_checked_block_loop(
             return {
                 b.binary(BinaryOp::Or, carried[0], to_i1(chk.is_bad(b, iv)))};
           });
-      or_into(any_bad, douts[0]);
-    } else {
-      vec_param_checks.push_back(k);
-    }
-  }
-
-  ValueId any_oos{};
-  bool vec_param_oos = false;
-  if (has_oos) {
-    if (spec.oos_is_scalar) {
-      any_oos = to_i1(spec.is_outside_support(b, spec.lo));
-    } else if (spec.oos_is_data) {
-      std::vector<ValueId> douts = b.for_loop(
-          spec.lo, spec.hi, {const_i1(false)},
-          [&](ValueId iv,
-              const std::vector<ValueId>& carried) -> std::vector<ValueId> {
-            return {b.binary(BinaryOp::Or, carried[0],
-                             to_i1(spec.is_outside_support(b, iv)))};
-          });
-      any_oos = douts[0];
-    } else {
-      vec_param_oos = true;
-    }
-  }
-
-  // Loop 1 (pure inactive check-scan): emitted only if at least one vector
-  // parameter check or vector parameter support predicate exists.
-  if (!vec_param_checks.empty() || vec_param_oos) {
-    std::vector<ValueId> inits;
-    if (!vec_param_checks.empty()) inits.push_back(const_i1(false));
-    if (vec_param_oos) inits.push_back(const_i1(false));
-
-    std::vector<ValueId> outs = b.for_loop(
-        spec.lo, spec.hi, inits,
-        [&](ValueId iv,
-            const std::vector<ValueId>& carried) -> std::vector<ValueId> {
-          std::vector<ValueId> next;
-          size_t ci = 0;
-          if (!vec_param_checks.empty()) {
-            ValueId bad_i =
-                to_i1(spec.checks[vec_param_checks[0]].is_bad(b, iv));
-            for (size_t j = 1; j < vec_param_checks.size(); ++j) {
-              bad_i = b.binary(
-                  BinaryOp::Or, bad_i,
-                  to_i1(spec.checks[vec_param_checks[j]].is_bad(b, iv)));
-            }
-            next.push_back(b.binary(BinaryOp::Or, carried[ci++], bad_i));
-          }
-          if (vec_param_oos) {
-            const ValueId oos_i = to_i1(spec.is_outside_support(b, iv));
-            next.push_back(b.binary(BinaryOp::Or, carried[ci++], oos_i));
-          }
-          return next;
-        });
-
-    size_t oi = 0;
-    if (!vec_param_checks.empty()) or_into(any_bad, outs[oi++]);
-    if (vec_param_oos) any_oos = outs[oi++];
-  }
-
-  auto emit_after_checks = [&](ValueId oos_flag) {
-    if (has_oos) {
-      // On any_oos, Loop 2 NEVER executes in forward OR backward (split or
-      // joint), so singular lanes (e.g. log(0) -> 0/0) never receive a reverse
-      // sweep: density adjoints stay exact 0.0 while other target contributions
-      // (priors) preserve their gradients.
       b.if_else(
-          oos_flag,
+          douts[0],
           [&]() -> std::vector<ValueId> {
-            b.target_add(b.constant(-std::numeric_limits<double>::infinity()));
-            return {};
-          },
-          [&]() -> std::vector<ValueId> {
-            emit_body_loop();
-            return {};
-          });
-    } else {
-      emit_body_loop();
-    }
-  };
-
-  if (!has_checks) {
-    emit_after_checks(any_oos);
-    return;
-  }
-
-  b.if_else(
-      any_bad,
-      [&]() -> std::vector<ValueId> {
-        // Cold exact Stan-ordered per-argument checks:
-        // arg0[lo..hi], then arg1[lo..hi], ... leaving frame.lp untouched.
-        for (const auto& chk : spec.checks) {
-          if (chk.is_scalar) {
-            const ValueId bad_k = to_i1(chk.is_bad(b, spec.lo));
-            b.if_else(
-                bad_k,
-                [&]() -> std::vector<ValueId> {
-                  chk.reject_at(b, spec.lo);
-                  return {};
-                },
-                [&]() -> std::vector<ValueId> { return {}; });
-          } else {
             b.for_loop(
                 spec.lo, spec.hi, {},
                 [&](ValueId iv,
@@ -16165,12 +16263,98 @@ void emit_speculative_checked_block_loop(
                       [&]() -> std::vector<ValueId> { return {}; });
                   return {};
                 });
-          }
-        }
+            return {};
+          },
+          [&]() -> std::vector<ValueId> { return {}; });
+    } else {
+      b.for_loop(
+          spec.lo, spec.hi, {},
+          [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+            if (chk.emit_inline_check) {
+              chk.emit_inline_check(b, iv);
+            } else {
+              const ValueId bad_i = to_i1(chk.is_bad(b, iv));
+              b.if_else(
+                  bad_i,
+                  [&]() -> std::vector<ValueId> {
+                    chk.reject_at(b, iv);
+                    return {};
+                  },
+                  [&]() -> std::vector<ValueId> { return {}; });
+              // Hoist pure integer operand setup (e.g. lane1 = iv + 1) out of
+              // the Reject arm so the If arm is 100% is_reject_only for SIMD.
+              Module& m = b.module();
+              const RegionId body_r = b.current_region();
+              const OpId if_oi = m.region(body_r).ops.back();
+              const Op if_op = m.op(if_oi);
+              if (if_op.kind == OpKind::If && if_op.n_out == 0 &&
+                  if_op.n_regions == 2) {
+                const RegionId rt = if_op.region_id(0);
+                std::vector<OpId> hoisted;
+                std::vector<OpId> kept;
+                bool can_hoist = true;
+                for (OpId oi : m.region(rt).ops) {
+                  const Op op = m.op(oi);
+                  if (op.kind == OpKind::Reject || op.kind == OpKind::Yield) {
+                    kept.push_back(oi);
+                  } else if (op.kind == OpKind::Const ||
+                             (op.kind == OpKind::Binary &&
+                              !(op.flags & (kEffect | kMayThrow)) &&
+                              ((BinaryOp)op.sub == BinaryOp::IAdd ||
+                               (BinaryOp)op.sub == BinaryOp::ISub ||
+                               (BinaryOp)op.sub == BinaryOp::IMul))) {
+                    hoisted.push_back(oi);
+                  } else {
+                    can_hoist = false;
+                    break;
+                  }
+                }
+                if (can_hoist && !hoisted.empty()) {
+                  auto& bops = m.region(body_r).ops;
+                  bops.pop_back();
+                  for (OpId hoi : hoisted) bops.push_back(hoi);
+                  bops.push_back(if_oi);
+                  m.region(rt).ops = std::move(kept);
+                }
+              }
+            }
+            return {};
+          });
+      mark_if_block_ok(b.module().region(b.current_region()).ops.back());
+    }
+  }
+
+  if (!has_oos) {
+    emit_body_loop();
+    return;
+  }
+
+  ValueId any_oos{};
+  if (spec.oos_is_scalar) {
+    any_oos = to_i1(spec.is_outside_support(b, spec.lo));
+  } else {
+    std::vector<ValueId> douts = b.for_loop(
+        spec.lo, spec.hi, {const_i1(false)},
+        [&](ValueId iv,
+            const std::vector<ValueId>& carried) -> std::vector<ValueId> {
+          return {b.binary(BinaryOp::Or, carried[0],
+                           to_i1(spec.is_outside_support(b, iv)))};
+        });
+    any_oos = douts[0];
+  }
+
+  // On any_oos, Loop 2 NEVER executes in forward OR backward (split or joint),
+  // so singular lanes (e.g. log(0) -> 0/0) never receive a reverse sweep:
+  // density adjoints stay exact 0.0 while other target contributions (priors)
+  // preserve their gradients.
+  b.if_else(
+      any_oos,
+      [&]() -> std::vector<ValueId> {
+        b.target_add(b.constant(-std::numeric_limits<double>::infinity()));
         return {};
       },
       [&]() -> std::vector<ValueId> {
-        emit_after_checks(any_oos);
+        emit_body_loop();
         return {};
       });
 }

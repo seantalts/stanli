@@ -12041,6 +12041,73 @@ void test_prove_no_throw_log1p_log1m() {
                 : "prove_no_throw Loop1 guard clears Log1m on valid cidx",
         count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == (oob_idx ? 1 : 0));
   }
+
+  // 8. Dominating n_out == 0 kForBlock check loop (If(bad) { Reject }) folds
+  //    Eq(Select(Ge, Cast<ToI32>(Le), 0), 0) -> Not(And(Ge, Le)) (eliminating
+  //    Cast/Select), clears Log1m kMayThrow on valid cidx, and keeps kMayThrow
+  //    on OOB cidx.
+  for (const bool oob_idx : {false, true}) {
+    Prog p = build([&](Builder& b) {
+      constexpr int N = 32;
+      ValueId pvec = b.param(Type::vec(N));
+      ValueId zero = b.constant(0.0);
+      ValueId one = b.constant(1.0);
+      ValueId i0 = b.constant_i32(0);
+      ValueId ihi = b.constant_i32(N - 1);
+      b.for_loop(i0, ihi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+        ValueId pi = b.extract(pvec, {iv});
+        ValueId ge0 = b.cmp(CmpOp::Ge, pi, zero);
+        ValueId le1 = b.cmp(CmpOp::Le, pi, one);
+        ValueId le1_i = b.emit1(OpKind::Cast, (uint16_t)CastOp::ToI32, {le1},
+                                Type::scalar(Elem::I32));
+        ValueId both = b.select(ge0, le1_i, i0);
+        ValueId bad = b.cmp(CmpOp::Eq, both, i0);
+        b.if_else(
+            bad,
+            [&]() -> std::vector<ValueId> {
+              b.reject("out of range", {});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> { return {}; });
+        return std::vector<ValueId>{};
+      });
+      std::vector<int32_t> idxs = {0, 3, 7, oob_idx ? N : 15};
+      ValueId cidx = b.constant_ivec(idxs);
+      b.for_loop(i0, b.constant_i32((int32_t)idxs.size() - 1), {},
+                 [&](ValueId k, const std::vector<ValueId>&) {
+                   ValueId idx = b.extract(cidx, {k});
+                   ValueId pi = b.extract(pvec, {idx});
+                   ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                       {pi}, Type::scalar(), 0, 0, kMayThrow);
+                   b.target_add(y);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    PassOptions popt;
+    run_stanlir_passes(p.m, p.fn, popt);
+    int n_sel = 0, n_cast_i32 = 0, n_not = 0, n_and = 0;
+    std::function<void(RegionId)> count_ops = [&](RegionId r) {
+      for (OpId oi : p.m.region(r).ops) {
+        const ir::Op op = p.m.op(oi);
+        if (op.kind == OpKind::Select) ++n_sel;
+        if (op.kind == OpKind::Cast && (CastOp)op.sub == CastOp::ToI32)
+          ++n_cast_i32;
+        if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not)
+          ++n_not;
+        if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::And)
+          ++n_and;
+        for (int k = 0; k < op.n_regions; ++k) count_ops(op.region_id(k));
+      }
+    };
+    count_ops(p.m.functions[p.fn].body);
+    expect_true(
+        "kForBlock check folds Eq(Select(Ge, Cast(Le), 0), 0) -> Not(And)",
+        n_sel == 0 && n_cast_i32 == 0 && n_not == 1 && n_and == 1);
+    expect_true(
+        oob_idx ? "prove_no_throw kForBlock check keeps kMayThrow on OOB cidx"
+                : "prove_no_throw kForBlock check clears Log1m on valid cidx",
+        count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == (oob_idx ? 1 : 0));
+  }
 }
 
 void test_m4_vec_stdlib_semantics() {
