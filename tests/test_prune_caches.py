@@ -79,8 +79,42 @@ ENTRIES = [
           "2026-11-17T00:00:00Z", accessed="2026-11-18T06:00:00Z"),
     entry(30, f"msys2-pkgs-upd:true-conf:d9db5492-files:{H2}",
           "2026-11-18T00:00:00Z"),
+    # Within one open pull request, only the newest family member survives.
+    entry(31, f"ccache-delta-manylinux-release-clang-v6-{H3}-{H1}",
+          "2026-11-18T08:00:00Z", ref="refs/pull/576/merge"),
+    entry(32, f"ccache-delta-manylinux-release-clang-v6-{H3}-{H2}",
+          "2026-11-18T10:00:00Z", ref="refs/pull/576/merge"),
+    # Each pull request is its own group, and main's newer entry does not
+    # supersede a pull request's.
+    entry(33, f"ccache-delta-manylinux-release-clang-v6-{H3}-{H1}",
+          "2026-11-18T08:00:00Z", ref="refs/pull/577/merge"),
+    entry(34, f"cargo-target-win_amd64-2026112520dd-{H1}",
+          "2026-11-17T00:00:00Z", ref="refs/pull/577/merge"),
+    entry(35, f"cargo-target-win_amd64-2026112520dd-{H2}",
+          "2026-11-18T00:00:00Z"),
+    # The grace period and a later read protect pull-request entries too.
+    entry(36, f"ccache-delta-asan-clang-o1-g1-v3-{H3}-{H1}",
+          "2026-11-18T11:40:00Z", ref="refs/pull/577/merge"),
+    entry(37, f"ccache-delta-asan-clang-o1-g1-v3-{H3}-{H2}",
+          "2026-11-18T11:50:00Z", ref="refs/pull/577/merge"),
+    entry(38, f"ccache-delta-win_amd64-ucrt64-release-v2-{H3}-{H1}",
+          "2026-11-17T00:00:00Z", ref="refs/pull/577/merge",
+          accessed="2026-11-18T09:00:00Z"),
+    entry(39, f"ccache-delta-win_amd64-ucrt64-release-v2-{H3}-{H2}",
+          "2026-11-18T08:00:00Z", ref="refs/pull/577/merge"),
+    # The rustc cache key (date and short hash) stays in the family, so a
+    # new toolchain does not supersede the old one's entry.
+    entry(40, f"cargo-target-win_amd64-2026100720dd-{H1}",
+          "2026-11-16T00:00:00Z"),
+    # The embedded compiler payload: its week is part of the family.
+    entry(41, f"windows-embed-payload-v1-2.5.2-5.5.2-{H1[:40]}-2026-46-{H1}",
+          "2026-11-16T00:00:00Z"),
+    entry(42, f"windows-embed-payload-v1-2.5.2-5.5.2-{H1[:40]}-2026-47-{H1}",
+          "2026-11-17T00:00:00Z"),
+    entry(43, f"windows-embed-payload-v1-2.5.2-5.5.2-{H1[:40]}-2026-47-{H2}",
+          "2026-11-18T00:00:00Z"),
 ]
-PR_STATES = {"568": "closed", "576": "open"}
+PR_STATES = {"568": "closed", "576": "open", "577": "open"}
 BRANCHES = {"feature": True, "fix/merged": False}
 
 
@@ -105,10 +139,10 @@ class PrunePlanTest(unittest.TestCase):
     def test_deletes_exactly_the_superseded_and_dead_entries(self):
         deleted = {int(line.split()[1]) for line in self.plan().splitlines()
                    if line.startswith("delete ")}
-        self.assertEqual(deleted, {1, 13, 15, 19, 21, 23, 25})
+        self.assertEqual(deleted, {1, 13, 15, 19, 21, 23, 25, 31, 42})
 
     def test_reports_the_total_freed(self):
-        self.assertIn("would free 117.0 MB", self.plan())
+        self.assertIn("would free 190.0 MB", self.plan())
 
 
 if __name__ == "__main__":

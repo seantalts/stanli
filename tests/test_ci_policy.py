@@ -64,9 +64,21 @@ def expression(value, context):
     return visit(ast.parse(value, mode="eval").body)
 
 
+class Context(dict):
+    """A guard context in which every unlisted need succeeded and the
+    embedded compiler payload was not cached."""
+
+    def __missing__(self, key):
+        if re.fullmatch(r"needs\.[\w-]+\.result", key):
+            return "success"
+        if key == "needs.embed-probe.outputs.hit":
+            return "false"
+        raise KeyError(key)
+
+
 def enabled(item, event, heavy="true", ref="refs/heads/main",
             mac_replay="false", san_pr="false", build="success"):
-    return expression(item.get("if", "true"), {
+    return expression(item.get("if", "true"), Context({
         "github.event_name": event,
         "github.ref": ref,
         "needs.changes.outputs.heavy": heavy,
@@ -77,7 +89,7 @@ def enabled(item, event, heavy="true", ref="refs/heads/main",
         "matrix.plat": "manylinux_2_28_x86_64",
         "steps.bs-models.outputs.cache-hit": "true",
         "steps.build.outcome": build,
-    })
+    }))
 
 
 class CiPolicyTest(unittest.TestCase):
@@ -147,7 +159,7 @@ class CiPolicyTest(unittest.TestCase):
     def test_windows_wheel_and_prerequisites_follow_source_scope(self):
         self.assertNotIn("stanc-windows", self.jobs)
         self.assertNotIn("windows-compiler", self.jobs)
-        for name in ("stanc-embed-windows", "windows"):
+        for name in ("embed-probe", "stanc-embed-windows", "windows"):
             job = self.jobs[name]
             self.assertIn("changes", job["needs"])
             for heavy in ("true", "false"):
@@ -158,6 +170,68 @@ class CiPolicyTest(unittest.TestCase):
                         self.assertTrue(enabled(job, event, heavy))
                     for tag in ("refs/tags/v1.0.0", "refs/tags/npm-v1.0.0"):
                         self.assertFalse(enabled(job, "push", heavy, ref=tag))
+
+    def test_windows_waits_for_the_compiler_only_when_it_is_not_cached(self):
+        probe, embed, windows = (self.jobs[name] for name in (
+            "embed-probe", "stanc-embed-windows", "windows"))
+        self.assertEqual(probe["runs-on"], embed["runs-on"])
+        self.assertEqual(probe["runs-on"], windows["runs-on"])
+        self.assertIn("embed-probe", embed["needs"])
+        self.assertEqual(sorted(windows["needs"]),
+                         ["changes", "embed-probe", "stanc-embed-windows"])
+        for hit in ("true", "false", ""):
+            context = Context({"github.event_name": "pull_request",
+                               "github.ref": "refs/pull/1/merge",
+                               "needs.changes.outputs.heavy": "true",
+                               "needs.embed-probe.outputs.hit": hit})
+            self.assertEqual(expression(embed["if"], context), hit != "true")
+        for probe_result, hit, embed_result, expected in (
+                ("success", "false", "success", True),
+                ("success", "true", "skipped", True),
+                ("success", "false", "skipped", False),
+                ("success", "", "skipped", False),
+                ("success", "false", "failure", False),
+                ("success", "false", "cancelled", False),
+                ("failure", "", "skipped", False),
+                ("skipped", "", "skipped", False)):
+            with self.subTest(probe=probe_result, hit=hit, embed=embed_result):
+                context = Context({"github.event_name": "pull_request",
+                                   "github.ref": "refs/pull/1/merge",
+                                   "needs.changes.outputs.heavy": "true",
+                                   "needs.embed-probe.result": probe_result,
+                                   "needs.embed-probe.outputs.hit": hit,
+                                   "needs.stanc-embed-windows.result": embed_result})
+                self.assertEqual(expression(windows["if"], context), expected)
+        # The probe looks up, the builder saves, and windows restores the
+        # same paths (the cache version) under the probe's key.
+        lookup = self.step("embed-probe", "Look up the payload")
+        save = self.step("stanc-embed-windows", "Save the payload for embed-probe")
+        restore = self.step("windows", "Restore the embedded compiler and stock stanc")
+        artifact = next(step for step in embed["steps"]
+                        if step.get("with", {}).get("name") == "windows-embedded-compiler")
+        self.assertEqual(lookup["with"]["lookup-only"], "true")
+        self.assertEqual(restore["with"]["fail-on-cache-miss"], "true")
+        for step in (lookup, save, restore):
+            self.assertEqual(step["with"]["path"], artifact["with"]["path"])
+        self.assertEqual(save["with"]["key"], "${{ needs.embed-probe.outputs.key }}")
+        self.assertEqual(restore["with"]["key"], "${{ needs.embed-probe.outputs.key }}")
+        download = self.step("windows", "Install the embedded compiler and stock stanc")
+        for hit in ("true", "false", ""):
+            context = {"needs.embed-probe.outputs.hit": hit}
+            self.assertEqual(expression(restore["if"], context), hit == "true")
+            self.assertEqual(expression(download["if"], context), hit != "true")
+        names = [step.get("name") for step in windows["steps"]]
+        self.assertGreater(names.index("Check compiler provenance"),
+                           names.index("Install the embedded compiler and stock stanc"))
+        self.assertNotIn("if", self.step("windows", "Check compiler provenance"))
+        # Jobs after windows name their needs' results, because a skipped
+        # stanc-embed-windows would otherwise skip them.
+        for name in ("r-platform-tests", "dev-runtime-release"):
+            job = self.jobs[name]
+            with self.subTest(job=name):
+                self.assertIn("!cancelled()", job["if"])
+                for need in job["needs"]:
+                    self.assertIn(f"needs.{need}.result == 'success'", job["if"])
 
     def test_windows_wheel_keeps_compiler_and_cache_alignment(self):
         # The required wheel links a freshly built embedded compiler; release
@@ -206,7 +280,7 @@ class CiPolicyTest(unittest.TestCase):
                         "R ecosystem acceptance (no skips)"),
             "browser-compiler": ("Native and JavaScript compilers emit identical bytes",
                                  "R compiler helper in webR"),
-            "windows": ("Configure, build, test", "Build the wheel",
+            "windows": ("Configure and build", "Tests", "Build the wheel",
                         "Install the wheel and run the Python tests"),
         }.items():
             for name in names:
@@ -322,9 +396,8 @@ class CiPolicyTest(unittest.TestCase):
                                                     event, san_pr=selected))
                 for tag in ("refs/tags/v1.0.0", "refs/tags/npm-v1.0.0"):
                     self.assertFalse(enabled(job, "push", ref=tag, san_pr="true"))
-                # Read-only cache reuse.
-                uses = [step.get("uses", "") for step in job["steps"]]
-                self.assertFalse(any(use.startswith("actions/cache/save") for use in uses))
+                # main's cache is read-only; see
+                # test_pull_requests_save_only_compiler_cache_deltas.
         asan_restore = self.cache_step(asan_job["steps"], "Restore the ASan compiler cache")
         asan_main = self.cache_step(self.jobs["asan"]["steps"], "Restore the compiler cache")
         tsan_restore = self.cache_step(tsan_job["steps"], "Restore the TSan compiler cache")
@@ -352,6 +425,7 @@ class CiPolicyTest(unittest.TestCase):
     def render(text, context):
         """A key with its expressions evaluated and its hashes named."""
         context = dict({"steps.toolchain.outputs.id": "FP",
+                        "steps.rust.outputs.cachekey": "RUST",
                         "matrix.plat": "manylinux_2_28_x86_64"}, **context)
 
         def value(match):
@@ -361,6 +435,144 @@ class CiPolicyTest(unittest.TestCase):
                            match[1])
             return str(expression(inner, context))
         return re.sub(r"\$\{\{(.*?)\}\}", value, text).strip()
+
+    DELTA_JOBS = {"build": ".ccache", "oracle": ".ccache-oracle",
+                  "mac-replay": ".ccache", "windows": ".ccache",
+                  "san-pr-asan": ".ccache", "san-pr-tsan": ".ccache"}
+
+    def test_pull_requests_save_only_compiler_cache_deltas(self):
+        # A pull request's own copy of a main key family would be restored
+        # before main's newer entry, so pull requests save only a delta.
+        pr = Context({"github.event_name": "pull_request",
+                      "github.ref": "refs/pull/1/merge",
+                      "needs.changes.outputs.heavy": "true",
+                      "needs.changes.outputs.artifact_run": "",
+                      "needs.changes.outputs.mac_replay": "true",
+                      "needs.changes.outputs.san_pr": "true",
+                      "matrix.plat": "manylinux_2_28_x86_64"})
+        for name, job in self.jobs.items():
+            if not expression(job.get("if", "true"), pr):
+                continue
+            for step in job.get("steps", []):
+                uses, path = step.get("uses", ""), step.get("with", {}).get("path", "")
+                if not path.startswith(".ccache"):
+                    continue
+                with self.subTest(job=name, step=step.get("name")):
+                    self.assertFalse(uses.startswith("actions/cache@"))
+                    if uses.startswith("actions/cache/save@") and not path.endswith("-delta"):
+                        context = Context(pr)
+                        context.update({key: "false" for key in re.findall(
+                            r"steps\.[\w-]+\.outputs\.cache-hit", step.get("if", ""))})
+                        self.assertFalse(expression(step.get("if", "true"), context))
+        for name, ccache in self.DELTA_JOBS.items():
+            with self.subTest(job=name):
+                steps = self.jobs[name]["steps"]
+                names = [step.get("name") for step in steps]
+                snapshot = self.step(name, "Snapshot main's compiler cache")
+                restore = self.step(name, "Restore this pull request's compiler cache delta")
+                apply = self.step(name, "Apply the compiler cache delta")
+                collect = self.step(name, "Collect the compiler cache delta")
+                save = self.step(name, "Save this pull request's compiler cache delta")
+                main_id = re.search(r"steps\.([\w-]+)\.outputs\.cache-primary-key",
+                                    snapshot["env"]["MAIN_KEY"])[1]
+                main = next(step for step in steps if step.get("id") == main_id)
+                self.assertTrue(main["uses"].startswith("actions/cache/restore@"))
+                self.assertEqual(main["with"]["path"], ccache)
+                delta = ccache + "-delta"
+                self.assertEqual(restore["with"]["path"], delta)
+                self.assertEqual(save["with"]["path"], delta)
+                self.assertEqual(restore["with"]["key"], save["with"]["key"])
+                self.assertIn(f"snapshot {ccache} ", snapshot["run"])
+                self.assertIn(f"apply {delta} {ccache}", apply["run"])
+                self.assertIn(f"collect {ccache} ", collect["run"])
+                self.assertIn(f" {delta} --output", collect["run"])
+                build = next(i for i, step in enumerate(steps)
+                             if "--build" in step.get("run", ""))
+                self.assertLess(names.index(main["name"]), names.index(snapshot["name"]))
+                self.assertLess(names.index(snapshot["name"]), names.index(restore["name"]))
+                self.assertLess(names.index(restore["name"]), names.index(apply["name"]))
+                self.assertLess(names.index(apply["name"]), build)
+                # Right after the build, like the save of main's cache.
+                between = steps[build + 1:names.index(collect["name"])]
+                self.assertTrue(all(step.get("uses", "").startswith("actions/cache/save@")
+                                    or step["name"] == self.TRIM for step in between),
+                                between)
+                self.assertLess(names.index(collect["name"]), names.index(save["name"]))
+                for step in (restore, apply, collect, save):
+                    self.assertIn("github.event_name == 'pull_request'", step["if"])
+                # On main, the trim step uses the snapshot too.
+                if name in self.TRIM_JOBS:
+                    self.assertNotIn("if", snapshot)
+                else:
+                    self.assertIn("github.event_name == 'pull_request'", snapshot["if"])
+                self.assertIn("steps.ccache-delta.outputs.cache-hit != 'true'", collect["if"])
+                self.assertIn("steps.ccache-collect.outputs.files != '0'", save["if"])
+                # The snapshot sits outside the workspace.
+                self.assertIn('"$RUNNER_TEMP/', snapshot["run"])
+        keys = set()
+        for name in self.DELTA_JOBS:
+            run = self.step(name, "Snapshot main's compiler cache")["run"]
+            self.assertIn('key="ccache-delta-${MAIN_KEY#ccache-}"', run)
+            keys.add(re.search(r'RUNNER_TEMP/([\w.-]+)"', run)[1])
+        self.assertEqual(len(keys), len(self.DELTA_JOBS))
+
+    TRIM = "Trim the compiler cache to the files this build used"
+    # Jobs whose main build compiles every target that any reader of its
+    # cache family builds, with the same flags, and their readers.
+    TRIM_JOBS = {"build": {"mac-replay"}, "windows": set(), "tsan": {"san-pr-tsan"}}
+
+    def test_main_trims_only_caches_whose_saver_builds_everything(self):
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for name, job in workflow(path.name)["jobs"].items():
+                trims = [step for step in job.get("steps", [])
+                         if "ccache_delta.py trim" in step.get("run", "")]
+                with self.subTest(workflow=path.name, job=name):
+                    expected = path.name == "wheels.yml" and name in self.TRIM_JOBS
+                    self.assertEqual(len(trims), 1 if expected else 0)
+        for name, readers in self.TRIM_JOBS.items():
+            with self.subTest(job=name):
+                steps = self.jobs[name]["steps"]
+                names = [step.get("name") for step in steps]
+                trim = self.step(name, self.TRIM)
+                snapshot = self.step(name, "Snapshot main's compiler cache")
+                save = self.step(name, "Save the completed compiler cache")
+                build = next(i for i, step in enumerate(steps)
+                             if "--build" in step.get("run", ""))
+                self.assertNotIn("if", snapshot)
+                self.assertLess(names.index(snapshot["name"]), build)
+                self.assertGreater(names.index(trim["name"]), build)
+                self.assertEqual(names.index(trim["name"]) + 1, names.index(save["name"]))
+                snapshot_file = re.search(r'"\$RUNNER_TEMP/[\w.-]+"', snapshot["run"])[0]
+                self.assertIn(f"trim .ccache {snapshot_file}", trim["run"])
+                self.assertIn("ccache -c", trim["run"])
+                for event in ("pull_request", "push"):
+                    context = {"github.event_name": event}
+                    context.update({key: "false" for key in re.findall(
+                        r"steps\.[\w-]+\.outputs\.cache-hit", trim["if"])})
+                    self.assertEqual(expression(trim["if"], context), event == "push")
+                # Every restore of this family is the saver's or a listed reader's.
+                main = next(step for step in steps
+                            if step.get("uses", "").startswith("actions/cache/restore@")
+                            and step["with"]["path"] == ".ccache")
+                family = re.search(r"ccache-[\w${}.' |&=-]*?(release-v4|release-v2|"
+                                   r"tsan-clang-o1-g1-v1)", main["with"]["key"])[1]
+                users = set()
+                for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+                    for other, job in workflow(path.name)["jobs"].items():
+                        if any(family in step.get("with", {}).get("key", "")
+                               for step in job.get("steps", [])):
+                            users.add((path.name, other))
+                self.assertEqual(users, {("wheels.yml", job) for job in readers | {name}})
+                if name == "tsan":
+                    def commands(step):
+                        return [line for line in self.step(*step)["run"].splitlines()
+                                if not line.lstrip().startswith("#")]
+                    self.assertEqual(
+                        commands(("tsan", "Build with -fsanitize=thread")),
+                        commands(("san-pr-tsan",
+                                  "Build tsan_threaded targets under TSan (JIT on)")))
+        build_run = self.step("build", "Configure and build")["run"]
+        self.assertIn("macosx_10_15_x86_64) ccache_maxsize=350M", build_run)
 
     def cache_step(self, steps, name):
         return next(step for step in steps if step.get("name") == name)
@@ -535,7 +747,7 @@ class CiPolicyTest(unittest.TestCase):
                     "needs.browser-compiler.result": build}), expected)
 
     def gate(self, heavy, results, artifact_run="", mac_replay="false",
-             san_pr="false"):
+             san_pr="false", probe_hit="false"):
         job = self.jobs["pr-gate"]
         # Every dependency belongs to this required status, including Windows,
         # R, and producer parity; a failed prerequisite still schedules it.
@@ -545,7 +757,8 @@ class CiPolicyTest(unittest.TestCase):
         context = {"needs.changes.outputs.heavy": heavy,
                    "needs.changes.outputs.artifact_run": artifact_run,
                    "needs.changes.outputs.mac_replay": mac_replay,
-                   "needs.changes.outputs.san_pr": san_pr}
+                   "needs.changes.outputs.san_pr": san_pr,
+                   "needs.embed-probe.outputs.hit": probe_hit}
         context.update({"needs." + key + ".result": value
                         for key, value in results.items()})
         env = dict(os.environ)
@@ -563,7 +776,8 @@ class CiPolicyTest(unittest.TestCase):
                         "windows": "success" if heavy == "true" else "skipped",
                         "browser-compiler": "success" if heavy == "true" else "skipped",
                         "r-tests": "success" if heavy == "true" else "skipped",
-                        "stanc-embed-windows": "success" if heavy == "true" else "skipped"}
+                        "stanc-embed-windows": "success" if heavy == "true" else "skipped",
+                        "embed-probe": "success" if heavy == "true" else "skipped"}
             self.assertEqual(self.gate(heavy, expected), 0)
             for job in expected:
                 for result in ("success", "failure", "cancelled", "skipped", ""):
@@ -574,6 +788,27 @@ class CiPolicyTest(unittest.TestCase):
             for invalid_scope in ("", "unknown"):
                 self.assertNotEqual(self.gate(invalid_scope, expected), 0)
 
+    def test_required_gate_accepts_a_cached_windows_compiler(self):
+        heavy = {"changes": "success", "static_checks": "success",
+                 "build": "success", "oracle": "success",
+                 "mac-replay": "skipped", "san-pr-asan": "skipped",
+                 "san-pr-tsan": "skipped", "windows": "success",
+                 "browser-compiler": "success", "r-tests": "success",
+                 "stanc-embed-windows": "skipped", "embed-probe": "success"}
+        self.assertEqual(self.gate("true", heavy, probe_hit="true"), 0)
+        for hit in ("false", ""):
+            self.assertNotEqual(self.gate("true", heavy, probe_hit=hit), 0)
+        for result in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(result=result):
+                self.assertNotEqual(self.gate(
+                    "true", dict(heavy, **{"embed-probe": result}),
+                    probe_hit="true"), 0)
+        for result in ("failure", "cancelled", ""):
+            with self.subTest(embed=result):
+                self.assertNotEqual(self.gate(
+                    "true", dict(heavy, **{"stanc-embed-windows": result}),
+                    probe_hit="true"), 0)
+
     def test_required_gate_needs_the_mac_replay_when_it_was_selected(self):
         heavy = {"changes": "success", "static_checks": "success",
                  "build": "success", "oracle": "success",
@@ -581,7 +816,7 @@ class CiPolicyTest(unittest.TestCase):
                  "san-pr-tsan": "skipped",
                  "windows": "success",
                  "browser-compiler": "success", "r-tests": "success",
-                 "stanc-embed-windows": "success"}
+                 "stanc-embed-windows": "success", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, mac_replay="true"), 0)
         for result in ("failure", "cancelled", "skipped", ""):
             with self.subTest(result=result):
@@ -604,7 +839,7 @@ class CiPolicyTest(unittest.TestCase):
                  "san-pr-tsan": "success",
                  "windows": "success",
                  "browser-compiler": "success", "r-tests": "success",
-                 "stanc-embed-windows": "success"}
+                 "stanc-embed-windows": "success", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, san_pr="true"), 0)
         for leg in ("san-pr-asan", "san-pr-tsan"):
             for result in ("failure", "cancelled", "skipped", ""):
@@ -640,9 +875,8 @@ class CiPolicyTest(unittest.TestCase):
         self.assertEqual(replay["run"].strip(),
                          "python3 tools/verify_refs.py deps/posteriordb "
                          "--check build-rel/stanli_check --jobs 4")
-        # main's arm64 cache, read and never written.
-        uses = [step.get("uses", "") for step in job["steps"]]
-        self.assertFalse(any(use.startswith("actions/cache/save") for use in uses))
+        # main's arm64 cache is read and never written; see
+        # test_pull_requests_save_only_compiler_cache_deltas.
         restore = self.cache_step(job["steps"], "Restore the compiler cache")
         self.assertTrue(restore["uses"].startswith("actions/cache/restore@"))
         build = self.cache_step(self.jobs["build"]["steps"], "Restore the compiler cache")
@@ -653,6 +887,17 @@ class CiPolicyTest(unittest.TestCase):
         for field in ("key", "restore-keys"):
             self.assertEqual(render(restore["with"][field], pr_context),
                              render(build["with"][field], main_context))
+        # The cargo target directory that the arm64 leg of build saves.
+        cargo = self.cache_step(job["steps"], "Restore the JIT's cargo target directory")
+        build_cargo = self.cache_step(self.jobs["build"]["steps"],
+                                      "Restore the JIT's cargo target directory")
+        self.assertEqual(cargo["with"]["path"], build_cargo["with"]["path"])
+        self.assertEqual(render(cargo["with"]["key"], pr_context),
+                         render(build_cargo["with"]["key"], main_context))
+        self.assertTrue(expression(build_cargo["if"], {"matrix.plat": "macosx_11_0_arm64"}))
+        self.assertIn("CCACHE_MAXSIZE=700M",
+                      self.step("mac-replay", "Configure and build stanli_check")["run"])
+        self.assertIn("ccache_maxsize=700M", self.step("build", "Configure and build")["run"])
 
     def test_required_gate_for_r_only_needs_the_r_tests(self):
         expected = {"changes": "success", "static_checks": "success",
@@ -661,7 +906,7 @@ class CiPolicyTest(unittest.TestCase):
                     "san-pr-tsan": "skipped",
                     "windows": "skipped",
                     "browser-compiler": "skipped", "r-tests": "success",
-                    "stanc-embed-windows": "skipped"}
+                    "stanc-embed-windows": "skipped", "embed-probe": "skipped"}
         self.assertEqual(self.gate("false", expected, "101"), 0)
         self.assertNotEqual(self.gate("true", expected, "101"), 0)
         for job in expected:
@@ -1026,7 +1271,7 @@ class ReleasePromotionTest(unittest.TestCase):
                                 ("refs/tags/npm-v1.0.0", npm_active),
                                 ("refs/tags/r-v1.0.0.1", r_active)):
                 with self.subTest(job=name, ref=ref):
-                    ctx = {
+                    ctx = Context({
                         "github.event_name": "push",
                         "github.ref": ref,
                         "needs.changes.outputs.heavy": "true",
@@ -1036,7 +1281,7 @@ class ReleasePromotionTest(unittest.TestCase):
                         "needs.build.result": "skipped",
                         "needs.browser-compiler.result": "skipped",
                         "needs.release-source.result": "success",
-                    }
+                    })
                     self.assertEqual(expression(job.get("if", "true"), ctx),
                                      name in active)
 

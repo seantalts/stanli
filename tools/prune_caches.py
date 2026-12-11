@@ -2,20 +2,21 @@
 """Delete superseded GitHub Actions cache entries.
 
 Many cache keys end in a content hash, so every change to the hashed files
-leaves the previous entry behind on main until LRU eviction removes it. That
+leaves the previous entry behind until LRU eviction removes it. That
 eviction does not know which entries are current and has removed the main
-Clang ccache that pull requests restore. This script deletes, on main, every
-entry of a key family except the newest, every entry that belongs to a
-closed or merged pull request, and every entry of a branch that no longer
-exists. A workflow_dispatch run on a branch saves entries under that branch,
-and GitHub deletes the branch when its pull request merges.
+Clang ccache that pull requests restore. This script deletes every entry
+of a key family except the newest, on main and within each open pull
+request, every entry that belongs to a closed or merged pull request, and
+every entry of a branch that no longer exists. A workflow_dispatch run on
+a branch saves entries under that branch, and GitHub deletes the branch
+when its pull request merges.
 
 A family is the key without its trailing hex hash, which follows a `-` or a
 `:`, and without the seed's `-partial-<run id>` suffix. Keys without such a
-hash are never deleted. An
-entry is kept when it is less than 30 minutes old, when a job read it after a
-newer family member existed (two jobs share the prefix), or when its version
-differs from the newest member's (a different set of paths).
+hash are never deleted. Within one ref (main or one pull request), an
+entry is kept when it is less than 30 minutes old, when a job read it after
+a newer family member existed (two jobs share the prefix), or when its
+version differs from the newest member's (a different set of paths).
 """
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -52,17 +53,20 @@ def plan(entries, pr_state, branch_exists, now):
     doomed = []
     groups = {}
     for item in entries:
-        if item["ref"] == MAIN:
+        ref = item["ref"]
+        pull = PULL.match(ref)
+        if pull and pr_state(pull[1]) == "closed":
+            doomed.append((item, f"pull request {pull[1]} is closed"))
+            continue
+        if ref == MAIN or pull:
             name = family(item["key"])
             if name is not None:
-                groups.setdefault((name, item["version"]), []).append(item)
-        else:
-            match = PULL.match(item["ref"])
-            if match and pr_state(match[1]) == "closed":
-                doomed.append((item, f"pull request {match[1]} is closed"))
-            match = BRANCH.match(item["ref"])
-            if match and not branch_exists(match[1]):
-                doomed.append((item, f"branch {match[1]} is deleted"))
+                groups.setdefault((ref, name, item["version"]),
+                                  []).append(item)
+            continue
+        match = BRANCH.match(ref)
+        if match and not branch_exists(match[1]):
+            doomed.append((item, f"branch {match[1]} is deleted"))
     for members in groups.values():
         members.sort(key=lambda item: when(item["createdAt"]))
         newest = members[-1]

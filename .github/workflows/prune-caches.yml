@@ -4,8 +4,8 @@
 # change to the hashed files. Once the repository passes the limit, eviction
 # removes the least recently used entries, which has included the main Clang
 # ccache that every pull request restores. tools/prune_caches.py keeps the
-# newest entry of each key family on main and removes entries of closed pull
-# requests.
+# newest entry of each key family on main and in each open pull request, and
+# removes entries of closed pull requests.
 name: prune caches
 
 on:
