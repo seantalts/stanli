@@ -7754,9 +7754,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
 
         // Lower each op in the body over 64 lanes.
-        let mut shadow_idx: HashMap<u32, usize> = HashMap::default();
+        let mut shadow_idx: HashMap<(u32, u32), usize> = HashMap::default();
         for (idx, sw) in plan.shadow_writes.iter().enumerate() {
-            shadow_idx.insert(sw.op_idx, idx);
+            shadow_idx.insert((sw.op_idx, sw.dst), idx);
         }
         let ops = self.m.regions[body as usize].ops.clone();
         self.emit_block_simd_ops(
@@ -9033,12 +9033,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         dst: u32,
         cell_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
         shadow_slots: &[cranelift_codegen::ir::StackSlot],
-        shadow_idx: &HashMap<u32, usize>,
+        shadow_idx: &HashMap<(u32, u32), usize>,
     ) -> Value {
         if let Some(&slot) = cell_slots.get(&dst) {
             self.b.ins().stack_addr(PTR, slot, 0)
         } else {
-            let idx = shadow_idx[&op_idx];
+            let idx = shadow_idx[&(op_idx, dst)];
             self.b.ins().stack_addr(PTR, shadow_slots[idx], 0)
         }
     }
@@ -9051,7 +9051,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         val_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
         cell_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
         shadow_slots: &[cranelift_codegen::ir::StackSlot],
-        shadow_idx: &HashMap<u32, usize>,
+        shadow_idx: &HashMap<(u32, u32), usize>,
         scratch_a: cranelift_codegen::ir::StackSlot,
         scratch_b: cranelift_codegen::ir::StackSlot,
         base_iv: Value,
@@ -9545,7 +9545,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         val_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
         cell_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
         shadow_slots: &[cranelift_codegen::ir::StackSlot],
-        shadow_idx: &HashMap<u32, usize>,
+        shadow_idx: &HashMap<(u32, u32), usize>,
         base_iv: Value,
     ) -> Result<(), Fail> {
         let n512 = self.iconst(512);
@@ -10551,13 +10551,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                             }
                             let act_a = (o.aux >> 16) & 1 != 0;
                             let act_b = (o.aux >> 17) & 1 != 0;
-                            // Disallow two outer shadows written by one BinaryRule op
-                            // (each op maps to at most one shadow_idx entry).
-                            let a_outer = act_a && !body_cells.contains(&self.m.input(o, 0));
-                            let b_outer = act_b && !body_cells.contains(&self.m.input(o, 1));
-                            if a_outer && b_outer {
-                                return None;
-                            }
                             if act_a && !register_dst(self.m.input(o, 0)) {
                                 return None;
                             }
@@ -10575,13 +10568,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                             let act_a = (o.aux >> 16) & 1 != 0;
                             let act_b = (o.aux >> 17) & 1 != 0;
                             let act_c = (o.aux >> 18) & 1 != 0;
-                            let n_outer = (act_a && !body_cells.contains(&self.m.input(o, 0)))
-                                as u8
-                                + (act_b && !body_cells.contains(&self.m.input(o, 1))) as u8
-                                + (act_c && !body_cells.contains(&self.m.input(o, 2))) as u8;
-                            if n_outer > 1 {
-                                return None;
-                            }
                             if act_a && !register_dst(self.m.input(o, 0)) {
                                 return None;
                             }

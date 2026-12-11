@@ -2804,9 +2804,6 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
               if (m.types[m.in(x, k).v].size() != 1) return false;
             const bool act_a = ((x.aux >> 16) & 1u) != 0;
             const bool act_b = ((x.aux >> 17) & 1u) != 0;
-            if (act_a && act_b && !body_cells[m.in(x, 0).v] &&
-                !body_cells[m.in(x, 1).v])
-              return false;
             if (act_a && !reg_dst(m.in(x, 0))) return false;
             if (act_b && !reg_dst(m.in(x, 1))) return false;
             break;
@@ -2819,10 +2816,6 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
             const bool act_a = ((x.aux >> 16) & 1u) != 0;
             const bool act_b = ((x.aux >> 17) & 1u) != 0;
             const bool act_c = ((x.aux >> 18) & 1u) != 0;
-            const int n_out_sh = (act_a && !body_cells[m.in(x, 0).v] ? 1 : 0) +
-                                 (act_b && !body_cells[m.in(x, 1).v] ? 1 : 0) +
-                                 (act_c && !body_cells[m.in(x, 2).v] ? 1 : 0);
-            if (n_out_sh > 1) return false;
             if (act_a && !reg_dst(m.in(x, 0))) return false;
             if (act_b && !reg_dst(m.in(x, 1))) return false;
             if (act_c && !reg_dst(m.in(x, 2))) return false;
