@@ -651,7 +651,7 @@ struct BlockRun {
   // plans that a loop sets (cleared when it ends), and its region walks.
   std::vector<uint32_t> set, planned, regions;
   std::vector<int64_t> read_offs, shadow_offs;
-  std::vector<std::pair<int64_t, int64_t>> local_cells;
+  std::vector<std::pair<int64_t, int64_t>> local_cells, multi_ranges;
   std::vector<ValueId> added, shadowed, region_values;
   std::vector<uint8_t> all;
   std::vector<double> saved;
@@ -3141,7 +3141,8 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
     const auto cell_off = [&](ValueId v) -> int64_t {
       return fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
     };
-    std::vector<std::pair<int64_t, int64_t>> multi_ranges;
+    std::vector<std::pair<int64_t, int64_t>>& multi_ranges = b.multi_ranges;
+    multi_ranges.clear();
     const auto record_multi = [&](ValueId v) {
       const int64_t sz = m_.types[v.v].size();
       if (sz > 1) {
