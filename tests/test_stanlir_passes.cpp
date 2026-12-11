@@ -12219,6 +12219,81 @@ void test_m4_partition_data_select_loops() {
     check_parity("m4 part scalar theta parity jit", before, after,
                  {{0.25}, {0.75}, {0.01}, {0.99}}, 1e-12, true);
   }
+
+  // (4) Negative control (Codex R1 P1): inner loop predicate depends on an
+  // enclosing loop's induction variable `i` (`j < i ? log(p[j]) : p[j]`).
+  // Must NOT partition the inner loop or freeze `i` to 0!
+  {
+    constexpr int M = 4, N = 32;
+    auto mk = []() {
+      return build([](Builder& b) {
+        const ValueId p = b.param(Type::vec(N));
+        b.for_loop(i32(b, 0), i32(b, M - 1), {},
+                   [&](ValueId outer_i, const std::vector<ValueId>&) {
+                     b.for_loop(
+                         i32(b, 0), i32(b, N - 1), {},
+                         [&](ValueId inner_j, const std::vector<ValueId>&) {
+                           const ValueId cond =
+                               b.cmp(CmpOp::Lt, inner_j, outer_i);
+                           const ValueId pj = b.extract(p, {inner_j});
+                           const ValueId lpj = b.unary(UnaryOp::Log, pj);
+                           const ValueId term = b.select(cond, lpj, pj);
+                           b.target_add(term);
+                           return std::vector<ValueId>{};
+                         });
+                     return std::vector<ValueId>{};
+                   });
+      });
+    };
+    Prog before = mk(), after = mk();
+    PassOptions opt;
+    opt.fp_mode = FpMode::Default;
+    const int changed =
+        pass_partition_data_select_loops(after.m, after.fn, opt);
+    expect_count("m4 part nested outer-iv NOT partitioned", changed, 0);
+    std::vector<double> pt(N);
+    for (int k = 0; k < N; ++k) pt[(size_t)k] = 0.2 + 0.05 * k;
+    check_parity("m4 part nested outer-iv parity", before, after, {pt}, 1e-12,
+                 false);
+    check_parity("m4 part nested outer-iv parity jit", before, after, {pt},
+                 1e-12, true);
+  }
+
+  // (5) Negative control (Codex R1 P2): eager checked throwing ops on BOTH
+  // arms of Select (`log1p_checked(x)` and `log1m_checked(x)`) survive DCE in
+  // both partitions and must NOT be partitioned (preserves first-failure lane).
+  {
+    constexpr int N = 32;
+    std::vector<int32_t> y_vals(N);
+    for (int k = 0; k < N; ++k) y_vals[(size_t)k] = (k % 2);
+    auto mk = [&]() {
+      return build([&](Builder& b) {
+        const ValueId x = b.param(Type::vec(N));
+        const ValueId y = b.constant_ivec(y_vals);
+        b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     const ValueId yi = b.extract(y, {iv});
+                     const ValueId cond = b.cmp(CmpOp::Eq, yi, i32(b, 1));
+                     const ValueId xi = b.extract(x, {iv});
+                     const ValueId t1 =
+                         b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {xi},
+                                 Type::scalar(), kLog1pChecked, 0, kMayThrow);
+                     const ValueId t2 =
+                         b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {xi},
+                                 Type::scalar(), 0, 0, kMayThrow);
+                     const ValueId term = b.select(cond, t1, t2);
+                     b.target_add(term);
+                     return std::vector<ValueId>{};
+                   });
+      });
+    };
+    Prog after = mk();
+    PassOptions opt;
+    opt.fp_mode = FpMode::Default;
+    const int changed =
+        pass_partition_data_select_loops(after.m, after.fn, opt);
+    expect_count("m4 part eager dual-throw Select NOT partitioned", changed, 0);
+  }
 }
 
 int main() {

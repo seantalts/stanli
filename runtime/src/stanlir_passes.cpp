@@ -16146,59 +16146,56 @@ int count_reachable_heavy_ops(const Module& m, const FnInfo& I, RegionId body_r,
   return heavy;
 }
 
-// Counts kMayThrow ops reachable when `cond` is forced to `force_val` (0 or 1).
+// Evaluates a value `v` to a compile-time scalar constant assuming `cond` is
+// forced to `force_val` (0 or 1), unwinding simple Select(cond, a, b) chains.
+bool const_under_forced_cond(const Module& m, const FnInfo& I, ValueId v,
+                             ValueId cond, int force_val, double* out,
+                             int depth = 0) {
+  if (depth > 6 || !v.valid()) return false;
+  if (const_scalar(m, I, v, out)) return true;
+  const OpId d = I.def(v);
+  if (!d.valid()) return false;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Select && op.n_in == 3 && m.in(op, 0) == cond) {
+    return const_under_forced_cond(m, I, m.in(op, force_val ? 1 : 2), cond,
+                                   force_val, out, depth + 1);
+  }
+  return false;
+}
+
+// Counts kMayThrow ops that actually execute in `body_r` when `cond` is forced
+// to `force_val` (0 or 1). Walks all ops in `body_r` (skipping only untaken
+// `If(cond)` arms) because eager `kMayThrow` ops feeding an unselected `Select`
+// operand remain DCE roots and still execute unless their inputs fold to a
+// provably non-throwing constant under `cond = force_val`.
 int count_reachable_throwing_ops(const Module& m, const FnInfo& I,
                                  RegionId body_r, ValueId cond, int force_val) {
-  std::unordered_set<uint32_t> visited_vals;
-  std::unordered_set<uint32_t> visited_ops;
-  vector<ValueId> work;
-
-  auto mark_val = [&](ValueId v) {
-    if (!v.valid()) return;
-    if (!I.within(I.region_of(v), body_r)) return;
-    if (visited_vals.insert(v.v).second) work.push_back(v);
-  };
-
-  std::function<void(RegionId)> seed_region = [&](RegionId r) {
+  int throwing = 0;
+  std::function<void(RegionId)> walk = [&](RegionId r) {
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
-      if (op.kind == OpKind::TargetAdd) {
-        for (int k = 0; k < op.n_in; ++k) mark_val(m.in(op, k));
-      } else if (op.kind == OpKind::If) {
-        if (op.n_in == 1 && m.in(op, 0) == cond && op.n_regions == 2) {
-          seed_region(op.region_id(force_val ? 0 : 1));
-        } else {
-          mark_val(m.in(op, 0));
-          for (int k = 0; k < op.n_regions; ++k) seed_region(op.region_id(k));
-        }
+      if (op.kind == OpKind::If && op.n_in == 1 && m.in(op, 0) == cond &&
+          op.n_regions == 2) {
+        walk(op.region_id(force_val ? 0 : 1));
+        continue;
       }
+      if ((op.flags & kMayThrow) != 0) {
+        bool folds_safe = false;
+        if (op.kind == OpKind::Unary && op.n_in == 1) {
+          double c = 0.0;
+          const auto u = (UnaryOp)op.sub;
+          if ((u == UnaryOp::Log1p || u == UnaryOp::Log1m) &&
+              const_under_forced_cond(m, I, m.in(op, 0), cond, force_val, &c) &&
+              !std::isnan(c) && (u == UnaryOp::Log1p ? c >= -1.0 : c <= 1.0)) {
+            folds_safe = true;
+          }
+        }
+        if (!folds_safe) ++throwing;
+      }
+      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
     }
   };
-  seed_region(body_r);
-
-  int throwing = 0;
-  while (!work.empty()) {
-    const ValueId v = work.back();
-    work.pop_back();
-    const OpId def_id = I.def(v);
-    if (!def_id.valid() || !visited_ops.insert(def_id.v).second) continue;
-    const Op op = m.op(def_id);
-    if ((op.flags & kMayThrow) != 0) ++throwing;
-    if (op.kind == OpKind::Select && op.n_in == 3 && m.in(op, 0) == cond) {
-      mark_val(m.in(op, force_val ? 1 : 2));
-      continue;
-    }
-    for (int k = 0; k < op.n_in; ++k) mark_val(m.in(op, k));
-    for (int r = 0; r < op.n_regions; ++r) {
-      const RegionId arm = op.region_id(r);
-      for (OpId aoi : m.region(arm).ops) {
-        const Op aop = m.op(aoi);
-        if (aop.kind == OpKind::Yield) {
-          for (int k = 0; k < aop.n_in; ++k) mark_val(m.in(aop, k));
-        }
-      }
-    }
-  }
+  walk(body_r);
   return throwing;
 }
 
@@ -16339,12 +16336,11 @@ int pass_partition_data_select_loops(Module& m, uint32_t fn_idx,
         }
         const OpId def_id = I.def(fr.v);
         if (!def_id.valid()) {
-          // Function/region arg: must be a data Arg defined outside body_r.
-          if (I.within(I.region_of(fr.v), body_r)) {
-            slice_ok = false;
-            break;
-          }
-          continue;
+          // Any region argument other than the candidate loop's own `iv`
+          // (including an enclosing loop's induction variable or carried arg)
+          // is not bound in FoldEvaluator and varies at runtime.
+          slice_ok = false;
+          break;
         }
         const Op d = m.op(def_id);
         if (d.n_regions > 0 ||
