@@ -9451,6 +9451,43 @@ void test_vectorize_strip_mine() {
       }
       check_interp_jit_bits("run_v3_1e308", opt, x0);
     }
+    // 11b2. Scalar-tail overflow reproducer on both variant 3 (run of 16) and
+    //       variant 5 (run of 4096): must stay finite == DBL_MAX.
+    {
+      const double e = std::ldexp(1.0, 970);
+      const double a = std::ldexp(1.5, 1023);
+      const double m = std::numeric_limits<double>::max();
+      std::vector<double> w_v((size_t)N, 0.0);
+      w_v[2] = a;
+      w_v[3] = -a;
+      w_v[4] = -e;
+      w_v[13] = m;
+      w_v[14] = e;
+      w_v[15] = -e;
+      for (int kind = 0; kind < 2; ++kind) {
+        std::vector<int32_t> idx_v((size_t)N, 1);
+        if (kind == 0) {
+          for (int64_t i = 0; i < N; ++i) idx_v[(size_t)i] = (int32_t)(i / 16);
+        } else {
+          for (int64_t i = 0; i < 4096; ++i) idx_v[(size_t)i] = 0;
+        }
+        Prog opt = build_weighted_gather_loop(N, S, idx_v, w_v);
+        PassOptions po = mode_options(FpMode::Default);
+        po.vectorize_for_interp = true;
+        run_stanlir_passes(opt.m, opt.fn, po);
+        pass_gather_kernels(opt.m, opt.fn);
+        for (bool native : {false, true}) {
+          bool ran = false;
+          auto c = compile(opt, native, &ran);
+          if (native && !ran) continue;
+          const Outcome out = evaluate(*c, x0);
+          expect_true("run_scalar_tail_dbl_max finite",
+                      !out.threw && std::isfinite(out.grad[0]) &&
+                          out.grad[0] == std::nextafter(m, 0.0));
+        }
+        check_interp_jit_bits("run_scalar_tail_dbl_max", opt, x0);
+      }
+    }
     // 11c. Fast-mode cancellation accuracy ([1e16, 1, -1e16, 1] + 40 ones +
     //      w[128]=1e11 -> exact 100000000042.0).
     {

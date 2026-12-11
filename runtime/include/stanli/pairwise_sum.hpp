@@ -310,19 +310,22 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
           }
           ce_try += e[l];
         }
+        while (k < n && static_cast<int64_t>(slot(k)) == run) {
+          if (lane_finite) {
+            two_sum_finite_into(sv_try, value(k), ce_try);
+            if (!std::isfinite(sv_try)) lane_finite = false;
+          }
+          ++k;
+        }
         if (lane_finite) {
           sv = sv_try;
           ce = ce_try;
         } else {
-          // Strided 4-lane grouping can overflow alternating +/-1e308 before
-          // adjacent terms cancel; replay this run sequentially in original
-          // order.
+          // Strided 4-lane grouping can overflow cancelling runs (either in
+          // the 4-lane prefix or at the scalar tail); replay the full run
+          // sequentially in original order.
           for (int64_t i = run_start; i < k; ++i)
             two_sum_finite_into(sv, value(i), ce);
-        }
-        while (k < n && static_cast<int64_t>(slot(k)) == run) {
-          two_sum_finite_into(sv, value(k), ce);
-          ++k;
         }
         slots[run] = sv;
         comp[run] = ce;

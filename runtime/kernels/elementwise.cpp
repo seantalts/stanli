@@ -617,37 +617,10 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   int64_t k = 0;
   while (k < n) {
     const int idx = idata[k];
+    double sum = out_adj[k];
     int64_t j = k + 1;
-    if (j < n && idata[j] == idx) {
-      if (j + 4 <= n && idata[j + 1] == idx && idata[j + 2] == idx &&
-          idata[j + 3] == idx) {
-        double s0 = out_adj[k], s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        do {
-          s0 += out_adj[j];
-          s1 += out_adj[j + 1];
-          s2 += out_adj[j + 2];
-          s3 += out_adj[j + 3];
-          j += 4;
-        } while (j + 4 <= n && idata[j] == idx && idata[j + 1] == idx &&
-                 idata[j + 2] == idx && idata[j + 3] == idx);
-        double sum = (s0 + s1) + (s2 + s3);
-        if (!std::isfinite(s0) || !std::isfinite(s1) || !std::isfinite(s2) ||
-            !std::isfinite(s3) || !std::isfinite(sum)) {
-          // Strided 4-lane grouping can overflow cancelling runs (e.g.
-          // [A, -A, -A, A, A, -A] at 1e308); replay sequentially.
-          sum = out_adj[k];
-          for (int64_t i = k + 1; i < j; ++i) sum += out_adj[i];
-        }
-        while (j < n && idata[j] == idx) sum += out_adj[j++];
-        in_adj[idx] += sum;
-      } else {
-        double sum = out_adj[k] + out_adj[j++];
-        while (j < n && idata[j] == idx) sum += out_adj[j++];
-        in_adj[idx] += sum;
-      }
-    } else {
-      in_adj[idx] += out_adj[k];
-    }
+    while (j < n && idata[j] == idx) sum += out_adj[j++];
+    in_adj[idx] += sum;
     k = j;
   }
 }
