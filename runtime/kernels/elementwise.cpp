@@ -546,6 +546,10 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
         [out_adj](int64_t k) { return out_adj[k]; });
     return;
   }
+  if (ctx.variant == 1) {
+    for (int64_t k = 0; k < n; ++k) in_adj[idata[k]] += out_adj[k];
+    return;
+  }
   int64_t k = 0;
   while (k < n) {
     const int idx = idata[k];

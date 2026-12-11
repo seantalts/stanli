@@ -8711,6 +8711,13 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   stage("inline_stdlib_densities");
   pass_precompute_lpmf_norms(m, fn, opt.fp_mode);
   stage("precompute_lpmf_norms");
+  if (pass_hoist_unary_past_gather(m, fn) > 0) {
+    stage("hoist_unary_past_gather");
+  }
+  if (pass_lower_pow_int(m, fn) > 0) {
+    pass_dce_and_cleanup(m, fn);
+    stage("lower_pow_int");
+  }
   pass_gather_kernels(m, fn);
   stage("gather_kernels");
 }

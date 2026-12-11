@@ -1103,6 +1103,112 @@ void test_inplace_kernel_adj_aliasing_verify() {
                  "writable input aliases output adjoint cell");
 }
 
+void test_adj_overwrite_and_definite_init_verify() {
+  Module m;
+  Builder b(m);
+  uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  ValueId x = b.param(Type::vec(4));
+  KernelSite exp_s, sq_s;
+  expect(bind_kernel_site(stanli::OP_EXPV, 0, {4}, 4, {}, nullptr, &exp_s),
+         "bind OP_EXPV");
+  expect(bind_kernel_site(stanli::OP_SQUARE, 0, {4}, 4, {}, nullptr, &sq_s),
+         "bind OP_SQUARE");
+  exp_s.adjoint_mask = 1u;
+  sq_s.adjoint_mask = 1u;
+  const uint32_t exp_id = b.add_site(std::move(exp_s));
+  const uint32_t sq_id = b.add_site(std::move(sq_s));
+  ValueId e = b.call_kernel(exp_id, {x}, {Type::vec(4)})[0];
+  ValueId s = b.call_kernel(sq_id, {e}, {Type::vec(4)})[0];
+  b.target_add(b.reduce(ReduceOp::Sum, s));
+
+  AdOptions jopt;
+  jopt.joint = true;
+  const AdResult ad = build_reverse_ad(m, fn, jopt);
+  expect_valid(m, IrStage::PostAD, "deferred adj zero PostAD valid");
+  lower_to_core(m);
+  expect_valid(m, IrStage::Core, "deferred adj zero Core valid");
+
+  // 1. Removing kAdjOverwrite on a write-once cell >= prefix must fail
+  //    definite-init verification (accumulating into uninitialized cell).
+  {
+    Module bad = m;
+    bool cleared = false;
+    for (OpId oi : bad.region(bad.functions[ad.fwdbwd_fn].body).ops) {
+      Op op = bad.op(oi);
+      if ((op.flags & kAdjOverwrite) != 0) {
+        op.flags = (uint8_t)(op.flags & ~kAdjOverwrite);
+        bad.replace_op(oi, op);
+        cleared = true;
+        break;
+      }
+    }
+    expect(cleared, "cleared kAdjOverwrite on write-once op");
+    expect_invalid(bad, IrStage::Core,
+                   "uninitialized adjoint write without kAdjOverwrite rejected",
+                   "uninitialized adjoint");
+  }
+
+  // 2. Combining kAdjOverwrite with kCompensated must be rejected.
+  {
+    Module bad = m;
+    bool marked = false;
+    for (OpId oi : bad.region(bad.functions[ad.fwdbwd_fn].body).ops) {
+      Op op = bad.op(oi);
+      if (op.kind == OpKind::AdjAccum && (op.flags & kAdjOverwrite) != 0) {
+        op.flags |= kCompensated;
+        bad.replace_op(oi, op);
+        marked = true;
+        break;
+      }
+    }
+    expect(marked, "marked AdjAccum with kAdjOverwrite|kCompensated");
+    expect_invalid(bad, IrStage::Core,
+                   "kAdjOverwrite combined with kCompensated rejected",
+                   "kAdjOverwrite");
+  }
+
+  // 3. Removing AdjZero(kAdjZeroPrefix) when n_adj_entry == 0 and a parameter
+  //    is accumulated must fail definite-init verification.
+  {
+    Module bad = m;
+    auto& ops = bad.region(bad.functions[ad.fwdbwd_fn].body).ops;
+    bool removed = false;
+    for (auto it = ops.begin(); it != ops.end(); ++it) {
+      const Op& op = bad.op(*it);
+      if (op.kind == OpKind::AdjZero && op.law == kAdjZeroPrefix) {
+        if (op.aux > 0) {
+          ops.erase(it);
+          removed = true;
+        }
+        break;
+      }
+    }
+    if (removed) {
+      expect_invalid(bad, IrStage::Core,
+                     "removing AdjZero(kAdjZeroPrefix) rejected",
+                     "uninitialized");
+    }
+  }
+
+  // 4. Out-of-bounds AdjZero(kAdjZeroPrefix) aux > fn.n_adj must be rejected.
+  {
+    Module bad = m;
+    bool corrupted = false;
+    for (OpId oi : bad.region(bad.functions[ad.fwdbwd_fn].body).ops) {
+      Op op = bad.op(oi);
+      if (op.kind == OpKind::AdjZero && op.law == kAdjZeroPrefix) {
+        op.aux = (uint32_t)bad.functions[ad.fwdbwd_fn].n_adj + 1u;
+        bad.replace_op(oi, op);
+        corrupted = true;
+        break;
+      }
+    }
+    expect(corrupted, "corrupted AdjZero prefix length");
+    expect_invalid(bad, IrStage::Core,
+                   "AdjZero(kAdjZeroPrefix) aux > n_adj rejected", "n_adj");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1117,6 +1223,7 @@ int main() {
   test_ad_reciprocal_cse();
   test_joint_fwdbwd_verify();
   test_inplace_kernel_adj_aliasing_verify();
+  test_adj_overwrite_and_definite_init_verify();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

@@ -925,7 +925,8 @@ inline double logistic_slope(double u, double y) {
 #define STANLI_PASS_OPCODE_LIST(X) \
   X(OP_FUSED_GLM_GATHER)           \
   X(OP_SPECIAL_ELEMENTWISE)        \
-  X(OP_SLIDING_SUM)
+  X(OP_SLIDING_SUM)                \
+  X(OP_POW_INT)
 
 // The large-size forms of dense kernels, which call the system BLAS and
 // LAPACK in a STANLI_ACCELERATE build (stanli/dense_blas.hpp). Only

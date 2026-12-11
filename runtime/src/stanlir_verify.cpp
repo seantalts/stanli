@@ -412,6 +412,19 @@ struct Verifier {
 
       // Op-specific invariants (exhaustive switch for -Werror=switch-enum).
       const bool compensated = (op.flags & kCompensated) != 0;
+      const bool adj_overwrite = (op.flags & kAdjOverwrite) != 0;
+      if (adj_overwrite && compensated) {
+        pop_scope();
+        return fail("op cannot carry both kAdjOverwrite and kCompensated",
+                    fn_id, r, oi);
+      }
+      if (adj_overwrite && op.kind != OpKind::AdjAccum &&
+          !(op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub))) {
+        pop_scope();
+        return fail(
+            std::string(op_kind_name(op.kind)) + " cannot carry kAdjOverwrite",
+            fn_id, r, oi);
+      }
       switch (op.kind) {
         case OpKind::Const: {
           if (compensated) {
@@ -595,6 +608,52 @@ struct Verifier {
                   "kCompensated backward CallKernel has no target "
                   "with valid comp_cell",
                   fn_id, r, oi);
+            }
+          }
+          if (adj_overwrite) {
+            const KernelSite& site = m.sites[op.aux];
+            if (site.dyn_lengths != 0) {
+              pop_scope();
+              return fail("kAdjOverwrite CallKernel cannot have dyn_lengths",
+                          fn_id, r, oi);
+            }
+            const bool is_dens =
+                op.sub ==
+                    static_cast<uint16_t>(KernelCall::DensityBackwardPop) ||
+                op.sub ==
+                    static_cast<uint16_t>(KernelCall::DensityBackwardRead);
+            if (!is_dens &&
+                !kernel_supports_adj_overwrite(site.opcode, site.variant)) {
+              pop_scope();
+              return fail("CallKernel opcode does not support kAdjOverwrite",
+                          fn_id, r, oi);
+            }
+            const int n_fwd_in = static_cast<int>(op.law);
+            const DensityMode dm = DensityMode::of(site.variant);
+            const int limit =
+                (!is_dens && site.opcode == OP_DOT && site.variant == 1)
+                    ? 1
+                    : n_fwd_in;
+            std::vector<uint32_t> written_cells;
+            for (int k = 0; k < limit && k < op.n_in; ++k) {
+              if (((site.adjoint_mask >> k) & 1u) == 0) continue;
+              if (is_dens && !dm.is_active(k)) continue;
+              const ValueId orig = m.in(op, k);
+              if (!has_adj_cell(f, orig)) continue;
+              const uint32_t c = f.val_to_adj_cell[orig.v];
+              if (std::find(written_cells.begin(), written_cells.end(), c) !=
+                  written_cells.end()) {
+                pop_scope();
+                return fail(
+                    "kAdjOverwrite CallKernel writes duplicate adjoint cell",
+                    fn_id, r, oi);
+              }
+              written_cells.push_back(c);
+            }
+            if (written_cells.empty()) {
+              pop_scope();
+              return fail("kAdjOverwrite CallKernel writes no adjoint cell",
+                          fn_id, r, oi);
             }
           }
           break;
@@ -918,25 +977,40 @@ struct Verifier {
           }
           break;
         case OpKind::AdjZero:
-        case OpKind::AdjRead:
           if (compensated) {
             pop_scope();
-            return fail(std::string(op_kind_name(op.kind)) +
-                            " cannot carry kCompensated",
-                        fn_id, r, oi);
+            return fail("AdjZero cannot carry kCompensated", fn_id, r, oi);
           }
-          if (!has_adj_cell(f, m.in(op, 0))) {
+          if (op.law & kAdjZeroPrefix) {
+            if (op.n_in != 0 || (op.law & kInsertRun) != 0 ||
+                static_cast<int64_t>(op.aux) > f.n_adj) {
+              pop_scope();
+              return fail("malformed kAdjZeroPrefix AdjZero", fn_id, r, oi);
+            }
+            break;
+          }
+          if (op.n_in < 1 || !has_adj_cell(f, m.in(op, 0))) {
             pop_scope();
-            return fail(std::string(op_kind_name(op.kind)) +
-                            " operand 0 has no valid adjoint cell",
-                        fn_id, r, oi);
+            return fail("AdjZero operand 0 has no valid adjoint cell", fn_id, r,
+                        oi);
           }
-          if (op.kind == OpKind::AdjZero && (op.law & kInsertRun)) {
+          if (op.law & kInsertRun) {
             if (op.n_in != 2 || m.type(m.in(op, 1)).size() != 1 ||
                 op.aux == 0 || (int64_t)op.aux > m.type(m.in(op, 0)).size()) {
               pop_scope();
               return fail("malformed kInsertRun AdjZero", fn_id, r, oi);
             }
+          }
+          break;
+        case OpKind::AdjRead:
+          if (compensated) {
+            pop_scope();
+            return fail("AdjRead cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.n_in < 1 || !has_adj_cell(f, m.in(op, 0))) {
+            pop_scope();
+            return fail("AdjRead operand 0 has no valid adjoint cell", fn_id, r,
+                        oi);
           }
           break;
         case OpKind::AdjAccum: {
@@ -969,6 +1043,31 @@ struct Verifier {
                 "kCompensated AdjAccum has no target with valid "
                 "comp_cell",
                 fn_id, r, oi);
+          }
+          if (adj_overwrite) {
+            if (!adj_accum_supports_overwrite(op)) {
+              pop_scope();
+              return fail("AdjAccum mode does not support kAdjOverwrite", fn_id,
+                          r, oi);
+            }
+            std::vector<uint32_t> written_cells;
+            for (int k = 0; k < op.n_in; ++k) {
+              if (!adj_writes(op, k)) continue;
+              const uint32_t c = f.val_to_adj_cell[m.in(op, k).v];
+              if (std::find(written_cells.begin(), written_cells.end(), c) !=
+                  written_cells.end()) {
+                pop_scope();
+                return fail(
+                    "kAdjOverwrite AdjAccum writes duplicate adjoint cell",
+                    fn_id, r, oi);
+              }
+              written_cells.push_back(c);
+            }
+            if (written_cells.empty()) {
+              pop_scope();
+              return fail("kAdjOverwrite AdjAccum writes no adjoint cell",
+                          fn_id, r, oi);
+            }
           }
           break;
         }
@@ -1132,9 +1231,191 @@ struct Verifier {
     }
 
     std::vector<uint8_t> visited_reg(m.regions.size(), 0);
-    return verify_region(fn_id, f, f.body, true, 0, visited_reg, defined,
-                         in_scope, branch_in_scope, nullptr,
-                         f.role == FunctionRole::Bwd ? &bwd_defs : nullptr);
+    if (!verify_region(fn_id, f, f.body, true, 0, visited_reg, defined,
+                       in_scope, branch_in_scope, nullptr,
+                       f.role == FunctionRole::Bwd ? &bwd_defs : nullptr))
+      return false;
+
+    if (stage != IrStage::High &&
+        (f.role == FunctionRole::Bwd || f.role == FunctionRole::FwdBwd) &&
+        f.n_adj_entry >= 0 && f.n_adj_cells > 0) {
+      if (!verify_adj_definite_init(fn_id, f)) return false;
+    }
+    return true;
+  }
+
+  // Verifies that every adjoint cell >= n_adj_entry is guaranteed initialized
+  // (via whole-cell AdjZero, kAdjZeroPrefix, AdjAccum.Assign, or kAdjOverwrite)
+  // on every control-flow path before any read or accumulating write, and that
+  // every parameter cell is initialized before function exit.
+  bool verify_adj_definite_init(FuncId fn_id, const Function& f) {
+    const uint32_t nc = f.n_adj_cells;
+    std::vector<int64_t> cell_len(nc, 0);
+    for (size_t v = 0; v < f.val_to_adj_cell.size() && v < m.types.size();
+         ++v) {
+      const uint32_t c = f.val_to_adj_cell[v];
+      if (c != kNone && c < nc)
+        cell_len[c] = std::max(cell_len[c], m.types[v].size());
+    }
+    std::vector<uint8_t> init(nc, 0);
+    for (uint32_t c = 0; c < nc; ++c) {
+      if (f.adj_cell_offset[c] + cell_len[c] <= f.n_adj_entry) init[c] = 1;
+    }
+
+    auto cell_of = [&](ValueId v) -> uint32_t {
+      if (!has_adj_cell(f, v)) return kNone;
+      return f.val_to_adj_cell[v.v];
+    };
+
+    auto check_region = [&](auto&& self, RegionId r, std::vector<uint8_t>& cur,
+                            bool& reachable) -> bool {
+      for (OpId oi : m.regions[r.v].ops) {
+        if (!reachable) break;
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::Reject || op.kind == OpKind::FatalError) {
+          reachable = false;
+          break;
+        }
+        if (op.kind == OpKind::If) {
+          std::vector<uint8_t> t_init = cur, e_init = cur;
+          bool t_reach = true, e_reach = true;
+          if (!self(self, op.region_id(0), t_init, t_reach)) return false;
+          if (!self(self, op.region_id(1), e_init, e_reach)) return false;
+          if (t_reach && e_reach) {
+            for (uint32_t c = 0; c < nc; ++c) cur[c] = t_init[c] & e_init[c];
+          } else if (t_reach) {
+            cur = std::move(t_init);
+          } else if (e_reach) {
+            cur = std::move(e_init);
+          } else {
+            reachable = false;
+          }
+          continue;
+        }
+        if (op.kind == OpKind::For || op.kind == OpKind::While) {
+          for (int k = 0; k < op.n_regions; ++k) {
+            std::vector<uint8_t> loop_init = cur;
+            bool loop_reach = true;
+            if (!self(self, op.region_id(k), loop_init, loop_reach))
+              return false;
+          }
+          continue;
+        }
+        if (op.kind == OpKind::AdjZero) {
+          if (op.law & kAdjZeroPrefix) {
+            for (uint32_t c = 0; c < nc; ++c) {
+              if (f.adj_cell_offset[c] + cell_len[c] <=
+                  static_cast<int64_t>(op.aux))
+                cur[c] = 1;
+            }
+          } else if (op.n_in == 1 && (op.law & kInsertRun) == 0) {
+            const uint32_t c = cell_of(m.in(op, 0));
+            if (c != kNone && m.type(m.in(op, 0)).size() == cell_len[c])
+              cur[c] = 1;
+          }
+          continue;
+        }
+        if (op.kind == OpKind::AdjRead) {
+          const uint32_t c = cell_of(m.in(op, 0));
+          if (c != kNone && !cur[c]) {
+            return fail(
+                "AdjRead of uninitialized adjoint cell " + std::to_string(c),
+                fn_id, r, oi);
+          }
+          continue;
+        }
+        if (op.kind == OpKind::AdjAccum) {
+          const AdjMode mode = static_cast<AdjMode>(op.sub);
+          const bool ow = (op.flags & kAdjOverwrite) != 0;
+          if (mode == AdjMode::InsertPull && op.n_in >= 2) {
+            const uint32_t xp = cell_of(m.in(op, 1));
+            if (xp != kNone && !cur[xp]) {
+              return fail("InsertPull reads uninitialized adjoint cell " +
+                              std::to_string(xp),
+                          fn_id, r, oi);
+            }
+          }
+          for (int k = 0; k < op.n_in; ++k) {
+            if (!adj_writes(op, k)) continue;
+            const ValueId dst = m.in(op, k);
+            const uint32_t c = cell_of(dst);
+            if (c == kNone) continue;
+            if (mode == AdjMode::Assign || ow) {
+              if (m.type(dst).size() != cell_len[c]) {
+                return fail("kAdjOverwrite/Assign does not cover full cell " +
+                                std::to_string(c),
+                            fn_id, r, oi);
+              }
+              cur[c] = 1;
+            } else if (!cur[c]) {
+              return fail("AdjAccum accumulates into uninitialized cell " +
+                              std::to_string(c),
+                          fn_id, r, oi);
+            }
+          }
+          continue;
+        }
+        if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub)) {
+          const KernelSite& site = m.sites[op.aux];
+          const int n = static_cast<int>(op.law);
+          const int k_out = (op.n_in - 2 * n) / 2;
+          const bool ow = (op.flags & kAdjOverwrite) != 0;
+          for (int j = 0; j < k_out; ++j) {
+            const uint32_t c = cell_of(m.in(op, 2 * n + j));
+            if (c != kNone && !cur[c]) {
+              return fail(
+                  "backward CallKernel reads uninitialized output cell " +
+                      std::to_string(c),
+                  fn_id, r, oi);
+            }
+          }
+          const bool is_dens =
+              op.sub == static_cast<uint16_t>(KernelCall::DensityBackwardPop) ||
+              op.sub == static_cast<uint16_t>(KernelCall::DensityBackwardRead);
+          const DensityMode dm = DensityMode::of(site.variant);
+          const int limit =
+              (!is_dens && site.opcode == OP_DOT && site.variant == 1) ? 1 : n;
+          for (int k = 0; k < limit && k < op.n_in; ++k) {
+            if (((site.adjoint_mask >> k) & 1u) == 0) continue;
+            if (is_dens && !dm.is_active(k)) continue;
+            const ValueId orig = m.in(op, k);
+            const uint32_t c = cell_of(orig);
+            if (c == kNone) continue;
+            if (ow) {
+              if (m.type(orig).size() != cell_len[c]) {
+                return fail(
+                    "kAdjOverwrite CallKernel does not cover full "
+                    "cell " +
+                        std::to_string(c),
+                    fn_id, r, oi);
+              }
+              cur[c] = 1;
+            } else if (!cur[c]) {
+              return fail(
+                  "backward CallKernel accumulates into uninitialized cell " +
+                      std::to_string(c),
+                  fn_id, r, oi);
+            }
+          }
+          continue;
+        }
+      }
+      return true;
+    };
+
+    bool reachable = true;
+    if (!check_region(check_region, f.body, init, reachable)) return false;
+    if (reachable) {
+      for (ValueId p : f.params) {
+        const uint32_t c = cell_of(p);
+        if (c != kNone && !init[c]) {
+          return fail("parameter adjoint cell " + std::to_string(c) +
+                          " may be uninitialized at function exit",
+                      fn_id, f.body);
+        }
+      }
+    }
+    return true;
   }
 
   // Verifies Part 2C contract: any value defined by an op stamped with

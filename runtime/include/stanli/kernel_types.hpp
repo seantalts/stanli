@@ -191,8 +191,15 @@ struct KernelCtx {
   int64_t dyn_capacity = 0;
   int8_t dyn_extent_in = -1;
   uint8_t dyn_lengths = 0;
-  uint8_t unit_seed = 0;  // Op::unit_seed; only the main executor copies it
+  // Bit 0: Op::unit_seed (copied by the executor).
+  // Bit 1 (kCtxAdjOverwrite): backward call's first-write overwrite flag
+  // (Op::flags & kAdjOverwrite); kernels that support overwrite may store
+  // directly into in_adj instead of accumulating (+=).
+  uint8_t unit_seed = 0;
 };
+
+inline constexpr uint8_t kCtxUnitSeed = 1u << 0;
+inline constexpr uint8_t kCtxAdjOverwrite = 1u << 1;
 
 // The evaluation's EvalState::values_only. A context run outside an
 // evaluation (no EvalState) is a full forward.

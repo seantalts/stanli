@@ -1790,12 +1790,11 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
     for (int64_t r : g) idata.push_back((int32_t)y[(size_t)r]);
     idata.insert(idata.end(), {(int32_t)g.size(), 1, 0});
     KernelSite glm;
-    if (!bind_kernel_site(OP_CATEGORICAL_LOGIT_GLM_LPMF,
-                          DensityMode{(uint8_t)(mask ? 0x7u : 0u), false,
-                                      (variant & kCategoricalPropto) != 0}
-                              .byte(),
-                          {(int64_t)g.size(), w, w}, 1, std::move(idata),
-                          nullptr, &glm))
+    if (!bind_kernel_site(
+            OP_CATEGORICAL_LOGIT_GLM_LPMF,
+            DensityMode{mask, false, (variant & kCategoricalPropto) != 0}
+                .byte(),
+            {(int64_t)g.size(), w, w}, 1, std::move(idata), nullptr, &glm))
       return give_up();
     glm.adjoint_mask = mask;
     const ValueId term = b.call_kernel(b.add_site(std::move(glm)),

@@ -348,6 +348,22 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
 int pass_precompute_lpmf_norms(Module& m, uint32_t fn_idx,
                                FpMode mode = FpMode::Default);
 
+// Hoists pure elementwise unary ops (OpKind::Unary or pure 1-in/1-out unary
+// CallKernel) above a Gather with constant in-range indices when the number of
+// distinct gathered elements U is smaller than the output length ny:
+//   - If U == nx: Unary(Gather(x, idx)) -> Gather(Unary(x), idx)
+//   - If U < nx and 2 * U <= ny:
+//       Unary(Gather(x, idx)) -> Gather(Unary(Gather(x, unique_idx)), remap)
+// Using compact unique_idx guarantees that unreferenced elements of x are never
+// evaluated (100% NaN/domain safe). Returns the number of ops hoisted.
+int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx);
+
+// Lowers elementwise Binary.Pow / OP_POW(a, b) with vector length >= 4 and
+// constant small non-negative integer exponents (0 <= b[i] <= 32) to
+// CallKernel(OP_POW_INT, {a}) using exact binary exponentiation in forward and
+// division-free n * a^(n-1) in backward. Returns the number of ops lowered.
+int pass_lower_pow_int(Module& m, uint32_t fn_idx);
+
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
 // (already differentiated) are left alone.
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,

@@ -488,6 +488,7 @@ enum ForLaw : uint8_t {
 inline constexpr uint8_t kIfPushBit = 1u << 1;
 inline constexpr uint8_t kInsertSaveOld = 1u << 0;
 inline constexpr uint8_t kInsertRun = 1u << 1;
+inline constexpr uint8_t kAdjZeroPrefix = 1u << 2;
 inline constexpr uint8_t kDescending = 1u << 0;
 inline constexpr uint8_t kGatherRun = 1u << 1;
 
@@ -503,6 +504,7 @@ enum OpFlags : uint8_t {
   kEffect = 1u << 0,
   kMayThrow = 1u << 1,
   kNoAdjoint = 1u << 2,
+  kAdjOverwrite = 1u << 3,
   kKeepUnread = 1u << 4,
   kCompensated = 1u << 5,
   kRequiresCompensatedAdjoint = 1u << 6,
@@ -587,11 +589,11 @@ inline constexpr OpTraits kOpTraits[kOpKindCount] = {
     // TargetAdd
     {kStageHigh | kStagePostAD | kStageCore, kTraitSideEffect, 1, 1, 0, 0, 0},
     // Reject
-    {kStageHigh | kStagePostAD | kStageCore,
-     kTraitMayThrow | kTraitPassesPointers | kTraitSideEffect, 0, -1, 0, 0, 0},
+    {kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitSideEffect,
+     0, -1, 0, 0, 0},
     // FatalError
-    {kStageHigh | kStagePostAD | kStageCore,
-     kTraitMayThrow | kTraitPassesPointers | kTraitSideEffect, 0, -1, 0, 0, 0},
+    {kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitSideEffect,
+     0, -1, 0, 0, 0},
     // Print
     {kStageHigh | kStagePostAD | kStageCore,
      kTraitPassesPointers | kTraitSideEffect, 0, -1, 0, 0, 0},
@@ -627,7 +629,7 @@ inline constexpr OpTraits kOpTraits[kOpKindCount] = {
     {kStagePostAD | kStageCore, kTraitWritesAdj | kTraitSideEffect, 1, 8, 0, 0,
      0},
     // AdjZero
-    {kStagePostAD | kStageCore, kTraitWritesAdj | kTraitSideEffect, 1, 5, 0, 0,
+    {kStagePostAD | kStageCore, kTraitWritesAdj | kTraitSideEffect, 0, 5, 0, 0,
      0},
     // AdjRead
     {kStagePostAD | kStageCore, kTraitNone, 1, 5, 1, 1, 0},

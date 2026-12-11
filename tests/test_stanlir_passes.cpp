@@ -6545,6 +6545,105 @@ void test_licm_reject_hoisting() {
   }
 }
 
+void test_hoist_unary_past_gather() {
+  // 1. Full coverage (U == nx): OP_LOGV(Gather(x, idx)) -> Gather(OP_LOGV(x),
+  // idx)
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(4));
+      std::vector<int32_t> idx_v;
+      for (int k = 0; k < 20; ++k) idx_v.push_back(k % 4);
+      const ValueId idx = b.constant_ivec(idx_v);
+      const ValueId g = b.gather(x, idx);
+      KernelSite ls;
+      expect_true("bind OP_LOGV",
+                  bind_kernel_site(OP_LOGV, 0, {20}, 20, {}, nullptr, &ls));
+      ls.adjoint_mask = 1u;
+      ls.may_throw = false;
+      const ValueId y =
+          b.call_kernel(b.add_site(std::move(ls)), {g}, {Type::vec(20)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum, y));
+    });
+    Prog after = before;
+    const int hoisted = pass_hoist_unary_past_gather(after.m, after.fn);
+    expect_count("full-coverage hoisted count", hoisted, 1);
+    int64_t logv_len = -1;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op& op = after.m.op(oi);
+      if (op.kind == OpKind::CallKernel &&
+          after.m.site(op.site_id()).opcode == OP_LOGV) {
+        logv_len = after.m.site(op.site_id()).out_len;
+      }
+    }
+    expect_true("hoisted OP_LOGV shrinks to len 4", logv_len == 4);
+    check_parity("hoist_unary_full", before, after,
+                 {{0.5, 1.2, 2.7, 0.3}, {1.5, 0.8, 3.1, 4.2}}, 1e-13, true);
+  }
+
+  // 2. Partial coverage (U < nx) with unreferenced negative & zero entries:
+  //    must compact-gather only referenced indices {2, 3, 4} so Log never
+  //    sees x[0] = -5.0 or x[7] = 0.0 (zero NaN/Inf!).
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(8));
+      std::vector<int32_t> idx_v;
+      for (int k = 0; k < 20; ++k) idx_v.push_back(2 + (k % 3));
+      const ValueId idx = b.constant_ivec(idx_v);
+      const ValueId g = b.gather(x, idx);
+      const ValueId y = b.unary(UnaryOp::Log, g);
+      b.target_add(b.reduce(ReduceOp::Sum, y));
+    });
+    Prog after = before;
+    const int hoisted = pass_hoist_unary_past_gather(after.m, after.fn);
+    expect_count("partial-coverage hoisted count", hoisted, 1);
+    int64_t unary_len = -1;
+    bool saw_run = false;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op& op = after.m.op(oi);
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log)
+        unary_len = after.m.type(after.m.out(op, 0)).size();
+      if (op.kind == OpKind::Gather && (op.law & kGatherRun) != 0)
+        saw_run = true;
+    }
+    expect_true("partial-coverage Log shrinks to len 3", unary_len == 3);
+    expect_true("contiguous unique_idx uses kGatherRun", saw_run);
+    check_parity("hoist_unary_partial_domain_safe", before, after,
+                 {{-5.0, -1.0, 0.5, 1.5, 2.5, -3.0, 0.0, 0.0}}, 1e-13, true);
+  }
+}
+
+void test_lower_pow_int() {
+  for (uint8_t law : {kPowZeroBaseScalar, kPowZeroBaseGuarded}) {
+    const Prog before = build([law](Builder& b) {
+      const ValueId x = b.param(Type::vec(8));
+      const std::vector<double> exps{0.0, 1.0, 2.0, 3.0, 4.0, 7.0, 15.0, 32.0};
+      const ValueId e = b.constant_vec(exps);
+      Type yt = Type::vec(8);
+      yt.flags = kStaticVar;
+      const ValueId y = b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Pow, {x, e},
+                                yt, 0, law, 0);
+      b.target_add(b.reduce(ReduceOp::Sum, y));
+    });
+    Prog after = before;
+    const int lowered = pass_lower_pow_int(after.m, after.fn);
+    expect_count("lower_pow_int count", lowered, 1);
+    bool saw_pow_int = false;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op& op = after.m.op(oi);
+      if (op.kind == OpKind::CallKernel &&
+          after.m.site(op.site_id()).opcode == OP_POW_INT)
+        saw_pow_int = true;
+    }
+    expect_true("emitted OP_POW_INT", saw_pow_int);
+    check_parity(
+        law == kPowZeroBaseScalar ? "pow_int_scalar" : "pow_int_guarded",
+        before, after,
+        {{0.0, 0.0, 0.5, -0.7, 1.2, 0.9, 0.85, 0.95},
+         {0.3, 0.4, 0.6, 0.8, 0.75, 0.92, 0.88, 0.97}},
+        1e-12, true);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -6625,6 +6724,8 @@ int main() {
       {"vectorize_int_density_and_multi_target",
        test_vectorize_int_density_and_multi_target},
       {"licm_reject_hoisting", test_licm_reject_hoisting},
+      {"hoist_unary_past_gather", test_hoist_unary_past_gather},
+      {"lower_pow_int", test_lower_pow_int},
   };
   for (const auto& c : cases) {
     const int before = failures;

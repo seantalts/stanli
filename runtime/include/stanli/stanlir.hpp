@@ -357,6 +357,76 @@ inline bool is_backward_kernel_call(uint16_t sub) {
          call == KernelCall::DensityBackwardRead;
 }
 
+// Whether a backward CallKernel site honors kCtxAdjOverwrite (writing `=`
+// instead of `+=` to every non-null in_adj[k] of its full length).
+inline bool kernel_supports_adj_overwrite(uint16_t opcode, uint8_t variant) {
+  switch (opcode) {
+    case OP_ADD:
+      return variant == 0;
+    case OP_SUB:
+    case OP_MUL:
+    case OP_DOT:
+    case OP_NEG:
+    case OP_EXPV:
+    case OP_LOGV:
+    case OP_INV_LOGIT:
+    case OP_SQRT:
+    case OP_SQUARE:
+    case OP_POW_INT:
+    case OP_CATEGORICAL_LOGIT_GLM_LPMF:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Whether an AdjAccum op mode/sub supports kAdjOverwrite (full-cell store).
+inline bool adj_accum_supports_overwrite(const Op& op) {
+  if (op.kind != OpKind::AdjAccum) return false;
+  switch (static_cast<AdjMode>(op.sub)) {
+    case AdjMode::Whole:
+    case AdjMode::Slice:
+    case AdjMode::Lp:
+      return true;
+    case AdjMode::UnaryRule: {
+      const uint16_t uop = static_cast<uint16_t>(op.aux & 0xFFFFu);
+      return uop != static_cast<uint16_t>(UnaryOp::Floor) &&
+             uop != static_cast<uint16_t>(UnaryOp::Ceil) &&
+             uop != static_cast<uint16_t>(UnaryOp::Trunc) &&
+             uop != static_cast<uint16_t>(UnaryOp::Round) &&
+             uop != static_cast<uint16_t>(UnaryOp::INeg) &&
+             uop != static_cast<uint16_t>(UnaryOp::Not) &&
+             uop != static_cast<uint16_t>(UnaryOp::IAbs);
+    }
+    case AdjMode::BinaryRule: {
+      const uint16_t bop = static_cast<uint16_t>(op.aux & 0xFFFFu);
+      return bop == static_cast<uint16_t>(BinaryOp::Add) ||
+             bop == static_cast<uint16_t>(BinaryOp::Sub) ||
+             bop == static_cast<uint16_t>(BinaryOp::Mul) ||
+             bop == static_cast<uint16_t>(BinaryOp::Div) ||
+             bop == static_cast<uint16_t>(BinaryOp::Pow) ||
+             bop == static_cast<uint16_t>(BinaryOp::Atan2) ||
+             bop == static_cast<uint16_t>(BinaryOp::Hypot) ||
+             bop == static_cast<uint16_t>(BinaryOp::LogSumExp) ||
+             bop == static_cast<uint16_t>(BinaryOp::LogDiffExp) ||
+             bop == static_cast<uint16_t>(BinaryOp::MultiplyLog);
+    }
+    case AdjMode::TernaryRule:
+      return true;
+    case AdjMode::Assign:
+    case AdjMode::Index:
+    case AdjMode::Scatter:
+    case AdjMode::GatherFrom:
+    case AdjMode::InsertPull:
+    case AdjMode::SelectRoute:
+    case AdjMode::ReduceRule:
+    case AdjMode::DotRule:
+    case AdjMode::Count_:
+      return false;
+  }
+  return false;
+}
+
 // Whether operand k of `op` names a value only to identify its adjoint cell
 // (never as a runtime value, and never to be remapped by CSE/copy-prop).
 inline bool is_cell_operand(const Op& op, int k) {

@@ -11382,6 +11382,320 @@ int pass_precompute_lpmf_norms(Module& m, uint32_t fn_idx, FpMode mode) {
   return populated;
 }
 
+namespace {
+
+bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len) {
+  if (s.stateful || s.make_state != nullptr || s.dyn_lengths != 0 ||
+      s.may_throw || !s.idata.empty() || s.udata != nullptr || s.n_in != 1 ||
+      s.in_len[0] != s.out_len)
+    return false;
+  switch (s.opcode) {
+    case OP_EXPV:
+    case OP_LOGV:
+    case OP_TANHV:
+    case OP_SQRT:
+    case OP_SQUARE:
+    case OP_NEG:
+      return s.variant == 0;
+    case OP_INV_LOGIT:
+    case OP_LOGIT:
+      return s.variant == kUnaryScalarExact || (s.variant == 0 && u_len > 1);
+    default:
+      return s.variant == 0 && is_table_unary(s.opcode);
+  }
+}
+
+}  // namespace
+
+int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
+  const FunctionRole role = m.functions.at(fn_idx).role;
+  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
+      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
+    return 0;
+
+  const FnInfo I = analyze(m, fn_idx);
+  std::unordered_map<uint32_t, vector<OpId>> before;
+  int hoisted = 0;
+
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    if (op.n_in != 1 || op.n_out != 1 || op.n_regions != 0 ||
+        (op.flags & (kEffect | kMayThrow | kKeepUnread)) != 0)
+      continue;
+
+    const bool is_unary_op =
+        op.kind == OpKind::Unary && (UnaryOp)op.sub != UnaryOp::Not &&
+        (UnaryOp)op.sub != UnaryOp::INeg && (UnaryOp)op.sub != UnaryOp::IAbs;
+    const bool is_unary_kernel = op.kind == OpKind::CallKernel &&
+                                 (KernelCall)op.sub == KernelCall::Forward;
+    if (!is_unary_op && !is_unary_kernel) continue;
+
+    const ValueId g_val = m.in(op, 0);
+    const ValueId y = m.out(op, 0);
+    if (m.type(g_val).elem != Elem::F64 || m.type(y).elem != Elem::F64 ||
+        m.type(g_val).size_class != SizeClass::Static ||
+        m.type(y).size_class != SizeClass::Static)
+      continue;
+    const int64_t ny = len(m, y);
+    if (ny <= 1 || len(m, g_val) != ny || !fits_i32(ny)) continue;
+
+    const OpId g_oi = I.def(g_val);
+    if (!g_oi.valid()) continue;
+    const Op g_op = m.op(g_oi);
+
+    ValueId x;
+    ValueId orig_idx;
+    vector<int32_t> at;
+    if (g_op.kind == OpKind::Gather && !(g_op.law & kGatherRun) &&
+        g_op.n_in == 2 && g_op.n_out == 1 && g_op.n_regions == 0) {
+      x = m.in(g_op, 0);
+      orig_idx = m.in(g_op, 1);
+      if (m.type(x).elem != Elem::F64 ||
+          m.type(x).size_class != SizeClass::Static || len(m, orig_idx) != ny)
+        continue;
+      const int64_t nx = len(m, x);
+      if (nx <= 0 || nx >= ny || !fits_i32(nx)) continue;
+      const double* p = const_data(m, I, orig_idx);
+      if (!p) continue;
+      at.resize((size_t)ny);
+      bool ok = true;
+      for (int64_t k = 0; ok && k < ny; ++k) {
+        const auto j = narrow<int32_t>(p[k]);
+        ok = j && *j >= 0 && *j < nx;
+        if (ok) at[(size_t)k] = *j;
+      }
+      if (!ok) continue;
+    } else if (g_op.kind == OpKind::CallKernel &&
+               (KernelCall)g_op.sub == KernelCall::Forward && g_op.n_in == 1 &&
+               g_op.n_out == 1 && g_op.n_regions == 0) {
+      const KernelSite& gs = m.site(g_op.site_id());
+      if (gs.opcode != OP_GATHER || (gs.variant != 0 && gs.variant != 1) ||
+          gs.n_in != 1 || (int64_t)gs.idata.size() != ny)
+        continue;
+      x = m.in(g_op, 0);
+      if (m.type(x).elem != Elem::F64 ||
+          m.type(x).size_class != SizeClass::Static)
+        continue;
+      const int64_t nx = len(m, x);
+      if (nx <= 0 || nx >= ny || !fits_i32(nx)) continue;
+      at = gs.idata;
+      bool ok = true;
+      for (int64_t k = 0; ok && k < ny; ++k)
+        ok = at[(size_t)k] >= 0 && at[(size_t)k] < nx;
+      if (!ok) continue;
+    } else {
+      continue;
+    }
+
+    const int64_t nx = len(m, x);
+    vector<int32_t> mark((size_t)nx, -1);
+    for (int32_t j : at) mark[(size_t)j] = 1;
+    vector<int32_t> unique_idx;
+    unique_idx.reserve((size_t)nx);
+    for (int32_t j = 0; j < (int32_t)nx; ++j) {
+      if (mark[(size_t)j] != -1) {
+        mark[(size_t)j] = (int32_t)unique_idx.size();
+        unique_idx.push_back(j);
+      }
+    }
+    const int64_t u_len = (int64_t)unique_idx.size();
+    if (u_len <= 0 || u_len >= ny) continue;
+    if (u_len < nx && u_len * 2 > ny) continue;
+
+    KernelSite new_site;
+    if (is_unary_kernel) {
+      const KernelSite& s = m.site(op.site_id());
+      if (!is_hoistable_unary_kernel(s, u_len)) continue;
+      if (!bind_kernel_site(s.opcode, s.variant, {u_len}, u_len, {}, nullptr,
+                            &new_site))
+        continue;
+      new_site.adjoint_mask = s.adjoint_mask;
+      new_site.may_throw = s.may_throw;
+      new_site.primal_read_mask = s.primal_read_mask;
+    }
+
+    auto& ins_before = before[oi.v];
+    ValueId unary_in = x;
+    Type z_type = m.type(x);
+    z_type.flags = m.type(y).flags;
+    ValueId gather_idx = orig_idx;
+
+    if (u_len < nx) {
+      // Compact pre-gather on only the distinct referenced indices so that
+      // unreferenced elements of x are never evaluated by the unary op.
+      bool is_run = true;
+      for (int64_t k = 1; is_run && k < u_len; ++k)
+        is_run = unique_idx[(size_t)k] == unique_idx[0] + k;
+
+      Type u_type = Type::vec((int32_t)u_len, Elem::F64);
+      u_type.flags = m.type(g_val).flags;
+      const ValueId u_val = add_value(m, u_type);
+      if (is_run) {
+        const double start_d = (double)unique_idx[0];
+        const auto c_start = new_const(m, Type::scalar(Elem::I32), &start_d);
+        ins_before.push_back(c_start.first);
+        ins_before.push_back(add_op(m, OpKind::Gather, 0, {x, c_start.second},
+                                    {u_val}, 0, kGatherRun, 0));
+      } else {
+        vector<double> uniq_d((size_t)u_len);
+        for (int64_t k = 0; k < u_len; ++k)
+          uniq_d[(size_t)k] = (double)unique_idx[(size_t)k];
+        const auto c_uniq =
+            new_const(m, Type::vec((int32_t)u_len, Elem::I32), uniq_d.data());
+        ins_before.push_back(c_uniq.first);
+        ins_before.push_back(
+            add_op(m, OpKind::Gather, 0, {x, c_uniq.second}, {u_val}, 0, 0, 0));
+      }
+
+      unary_in = u_val;
+      z_type = Type::vec((int32_t)u_len, Elem::F64);
+      z_type.flags = m.type(y).flags;
+
+      vector<double> remap_d((size_t)ny);
+      for (int64_t k = 0; k < ny; ++k)
+        remap_d[(size_t)k] = (double)mark[(size_t)at[(size_t)k]];
+      const auto c_remap =
+          new_const(m, Type::vec((int32_t)ny, Elem::I32), remap_d.data());
+      ins_before.push_back(c_remap.first);
+      gather_idx = c_remap.second;
+    } else if (!gather_idx.valid()) {
+      vector<double> idx_d((size_t)ny);
+      for (int64_t k = 0; k < ny; ++k) idx_d[(size_t)k] = (double)at[(size_t)k];
+      const auto c_idx =
+          new_const(m, Type::vec((int32_t)ny, Elem::I32), idx_d.data());
+      ins_before.push_back(c_idx.first);
+      gather_idx = c_idx.second;
+    }
+
+    const ValueId z_val = add_value(m, z_type);
+    if (is_unary_op) {
+      ins_before.push_back(add_op(m, OpKind::Unary, op.sub, {unary_in}, {z_val},
+                                  op.aux, op.law,
+                                  (uint8_t)(op.flags & ~kMayThrow)));
+    } else {
+      m.sites.push_back(std::move(new_site));
+      const uint32_t site_id = (uint32_t)m.sites.size() - 1;
+      ins_before.push_back(add_op(m, OpKind::CallKernel,
+                                  (uint16_t)KernelCall::Forward, {unary_in},
+                                  {z_val}, site_id, 0, 0));
+    }
+
+    set_ins(m, oi, {z_val, gather_idx});
+    Op g = m.op(oi);
+    g.kind = OpKind::Gather;
+    g.sub = 0;
+    g.aux = 0;
+    g.law = 0;
+    g.flags = (uint8_t)(g.flags & ~kMayThrow);
+    m.replace_op(oi, g);
+    ++hoisted;
+  }
+
+  if (!before.empty()) {
+    for (RegionId r : I.regions) {
+      vector<OpId> out;
+      out.reserve(m.region(r).ops.size());
+      for (OpId oi : m.region(r).ops) {
+        const auto it = before.find(oi.v);
+        if (it != before.end())
+          out.insert(out.end(), it->second.begin(), it->second.end());
+        out.push_back(oi);
+      }
+      m.region(r).ops = std::move(out);
+    }
+    pass_dce_and_cleanup(m, fn_idx);
+  }
+  return hoisted;
+}
+
+int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
+  const FunctionRole role = m.functions.at(fn_idx).role;
+  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
+      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
+    return 0;
+
+  constexpr int64_t kMinLen = 4;
+  constexpr int kMaxExp = 32;
+  const FnInfo I = analyze(m, fn_idx);
+  int lowered = 0;
+
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    if (op.n_in != 2 || op.n_out != 1 || op.n_regions != 0 ||
+        (op.flags & (kEffect | kMayThrow | kKeepUnread)) != 0)
+      continue;
+
+    uint8_t pow_law = kPowZeroBaseGuarded;
+    uint8_t adj_mask = 0x1;
+    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Pow) {
+      pow_law = op.law;
+    } else if (op.kind == OpKind::CallKernel &&
+               (KernelCall)op.sub == KernelCall::Forward) {
+      const KernelSite& s = m.site(op.site_id());
+      if (s.opcode != OP_POW || s.stateful || s.make_state != nullptr ||
+          s.dyn_lengths != 0 || s.n_in != 2)
+        continue;
+      pow_law = s.variant;
+      adj_mask = (uint8_t)(s.adjoint_mask & 0x1u);
+    } else {
+      continue;
+    }
+
+    const ValueId a = m.in(op, 0);
+    const ValueId b = m.in(op, 1);
+    const ValueId y = m.out(op, 0);
+    if (m.type(a).elem != Elem::F64 || m.type(b).elem != Elem::F64 ||
+        m.type(y).elem != Elem::F64 ||
+        m.type(a).size_class != SizeClass::Static ||
+        m.type(b).size_class != SizeClass::Static ||
+        m.type(y).size_class != SizeClass::Static)
+      continue;
+    const int64_t ny = len(m, y);
+    const int64_t na = len(m, a);
+    const int64_t nb = len(m, b);
+    if (ny < kMinLen || na != ny || (nb != ny && nb != 1)) continue;
+    if (I.act(b)) continue;
+
+    const double* bp = const_data(m, I, b);
+    if (!bp) continue;
+    vector<int32_t> exps((size_t)nb);
+    bool ok = true;
+    for (int64_t k = 0; ok && k < nb; ++k) {
+      const double d = bp[k];
+      if (!(d >= 0.0 && d <= (double)kMaxExp && std::floor(d) == d)) {
+        ok = false;
+      } else {
+        exps[(size_t)k] = (int32_t)d;
+      }
+    }
+    if (!ok) continue;
+
+    const uint8_t variant =
+        (uint8_t)((nb == 1 ? 1u : 0u) |
+                  (pow_law == kPowZeroBaseGuarded ? 2u : 0u));
+    KernelSite s;
+    if (!bind_kernel_site(OP_POW_INT, variant, {ny}, ny, std::move(exps),
+                          nullptr, &s))
+      continue;
+    s.adjoint_mask = I.act(a) ? adj_mask : 0;
+    s.may_throw = false;
+    s.primal_read_mask = 0x1;
+    m.sites.push_back(std::move(s));
+
+    set_ins(m, oi, {a});
+    Op k = m.op(oi);
+    k.kind = OpKind::CallKernel;
+    k.sub = (uint16_t)KernelCall::Forward;
+    k.aux = (uint32_t)m.sites.size() - 1;
+    k.law = 0;
+    k.flags = (uint8_t)(k.flags & ~kMayThrow);
+    m.replace_op(oi, k);
+    ++lowered;
+  }
+
+  return lowered;
+}
+
 // A Gather of an active real container at constant indices
 // becomes a call of the OP_GATHER kernel, which the graph engine ran for
 // the same op. The forward copies the same elements. The kernel's pullback
@@ -11443,8 +11757,12 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       m.replace_op(oi, g);
       continue;
     }
+    bool has_adj_dup = false;
+    for (int64_t k = 1; !has_adj_dup && k < ny; ++k)
+      has_adj_dup = at[(size_t)k] == at[(size_t)(k - 1)];
     KernelSite s;
-    if (!bind_kernel_site(OP_GATHER, 0, {size}, ny, std::move(at), nullptr, &s))
+    if (!bind_kernel_site(OP_GATHER, has_adj_dup ? 0 : 1, {size}, ny,
+                          std::move(at), nullptr, &s))
       continue;
     s.adjoint_mask = 0x1;
     s.may_throw = false;

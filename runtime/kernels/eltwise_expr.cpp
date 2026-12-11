@@ -63,8 +63,14 @@ void add_fwd(KernelCtx& ctx) {
 STANLI_VECTOR_CASE void add_bwd_vector(KernelCtx& ctx);
 void add_bwd(KernelCtx& ctx) {
   if (ctx.out.len != 1 || ctx.variant) return add_bwd_vector(ctx);
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
   for (int k = 0; k < 2; ++k)
-    if (ctx.in_adj[k].data) ctx.in_adj[k].data[0] += ctx.out_adj;
+    if (ctx.in_adj[k].data) {
+      if (ow)
+        ctx.in_adj[k].data[0] = ctx.out_adj;
+      else
+        ctx.in_adj[k].data[0] += ctx.out_adj;
+    }
 }
 void add_bwd_vector(KernelCtx& ctx) {
   if (ctx.variant) {
@@ -80,15 +86,19 @@ void add_bwd_vector(KernelCtx& ctx) {
     }
     return;
   }
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
   for (int k = 0; k < 2; ++k) {
     if (!ctx.in_adj[k].data) continue;
     if (scal(ctx, k)) {
+      if (ow) ctx.in_adj[k].data[0] = 0.0;
       if (ctx.out.len == 1) {
         ctx.in_adj[k].data[0] += ctx.out_adj;
       } else {
         add_sum(ctx.in_adj[k].data[0], ctx.out.len,
                 [&](int64_t i) { return ctx.out_adj_vec.data[i]; });
       }
+    } else if (ow) {
+      dx_a(ctx, k) = dout_a(ctx);
     } else {
       dx_a(ctx, k) += dout_a(ctx);
     }
@@ -108,30 +118,48 @@ void sub_fwd(KernelCtx& ctx) {
 STANLI_VECTOR_CASE void sub_bwd_vector(KernelCtx& ctx);
 void sub_bwd(KernelCtx& ctx) {
   if (ctx.out.len != 1) return sub_bwd_vector(ctx);
-  if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += ctx.out_adj;
-  if (ctx.in_adj[1].data) ctx.in_adj[1].data[0] -= ctx.out_adj;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  if (ctx.in_adj[0].data) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj;
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj;
+  }
+  if (ctx.in_adj[1].data) {
+    if (ow)
+      ctx.in_adj[1].data[0] = -ctx.out_adj;
+    else
+      ctx.in_adj[1].data[0] -= ctx.out_adj;
+  }
 }
 void sub_bwd_vector(KernelCtx& ctx) {
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
   if (ctx.in_adj[0].data) {
     if (scal(ctx, 0)) {
+      if (ow) ctx.in_adj[0].data[0] = 0.0;
       if (ctx.out.len == 1) {
         ctx.in_adj[0].data[0] += ctx.out_adj;
       } else {
         add_sum(ctx.in_adj[0].data[0], ctx.out.len,
                 [&](int64_t i) { return ctx.out_adj_vec.data[i]; });
       }
+    } else if (ow) {
+      dx_a(ctx, 0) = dout_a(ctx);
     } else {
       dx_a(ctx, 0) += dout_a(ctx);
     }
   }
   if (ctx.in_adj[1].data) {
     if (scal(ctx, 1)) {
+      if (ow) ctx.in_adj[1].data[0] = 0.0;
       if (ctx.out.len == 1) {
         ctx.in_adj[1].data[0] -= ctx.out_adj;
       } else {
         add_sum(ctx.in_adj[1].data[0], ctx.out.len,
                 [&](int64_t i) { return -ctx.out_adj_vec.data[i]; });
       }
+    } else if (ow) {
+      dx_a(ctx, 1) = -dout_a(ctx);
     } else {
       dx_a(ctx, 1) -= dout_a(ctx);
     }
@@ -181,31 +209,53 @@ void mul_fwd(KernelCtx& ctx) {
 STANLI_VECTOR_CASE void mul_bwd_vector(KernelCtx& ctx);
 void mul_bwd(KernelCtx& ctx) {
   if (ctx.out.len != 1) return mul_bwd_vector(ctx);
-  if (ctx.in_adj[0].data)
-    ctx.in_adj[0].data[0] += ctx.out_adj * ctx.in[1].data[0];
-  if (ctx.in_adj[1].data)
-    ctx.in_adj[1].data[0] += ctx.out_adj * ctx.in[0].data[0];
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  if (ctx.in_adj[0].data) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj * ctx.in[1].data[0];
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj * ctx.in[1].data[0];
+  }
+  if (ctx.in_adj[1].data) {
+    if (ow)
+      ctx.in_adj[1].data[0] = ctx.out_adj * ctx.in[0].data[0];
+    else
+      ctx.in_adj[1].data[0] += ctx.out_adj * ctx.in[0].data[0];
+  }
 }
 void mul_bwd_vector(KernelCtx& ctx) {
   const bool s0 = scal(ctx, 0), s1 = scal(ctx, 1);
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
   if (ctx.in_adj[0].data) {
     if (s0) {
+      if (ow) ctx.in_adj[0].data[0] = 0.0;
       add_sum(ctx.in_adj[0].data[0], ctx.out.len, [&](int64_t i) {
         return ctx.out_adj_vec.data[i] * ctx.in[1].data[i];
       });
     } else if (s1) {
-      dx_a(ctx, 0) += dout_a(ctx) * ctx.in[1].data[0];
+      if (ow)
+        dx_a(ctx, 0) = dout_a(ctx) * ctx.in[1].data[0];
+      else
+        dx_a(ctx, 0) += dout_a(ctx) * ctx.in[1].data[0];
+    } else if (ow) {
+      dx_a(ctx, 0) = dout_a(ctx) * in_a(ctx, 1);
     } else {
       dx_a(ctx, 0) += dout_a(ctx) * in_a(ctx, 1);
     }
   }
   if (ctx.in_adj[1].data) {
     if (s1) {
+      if (ow) ctx.in_adj[1].data[0] = 0.0;
       add_sum(ctx.in_adj[1].data[0], ctx.out.len, [&](int64_t i) {
         return ctx.out_adj_vec.data[i] * ctx.in[0].data[i];
       });
     } else if (s0) {
-      dx_a(ctx, 1) += dout_a(ctx) * ctx.in[0].data[0];
+      if (ow)
+        dx_a(ctx, 1) = dout_a(ctx) * ctx.in[0].data[0];
+      else
+        dx_a(ctx, 1) += dout_a(ctx) * ctx.in[0].data[0];
+    } else if (ow) {
+      dx_a(ctx, 1) = dout_a(ctx) * in_a(ctx, 0);
     } else {
       dx_a(ctx, 1) += dout_a(ctx) * in_a(ctx, 0);
     }
@@ -361,6 +411,73 @@ void pow_bwd(KernelCtx& ctx) {
   }
 }
 
+void pow_int_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.out.len;
+  const double* a = ctx.in[0].data;
+  double* out = ctx.out.data;
+  const int* exps = ctx.idata;
+  if ((ctx.variant & 1) != 0) {
+    const int e0 = exps[0];
+    for (int64_t i = 0; i < n; ++i) {
+      int e = e0;
+      double base = a[i];
+      double res = 1.0;
+      while (e > 0) {
+        if (e & 1) res *= base;
+        e >>= 1;
+        if (e > 0) base *= base;
+      }
+      out[i] = res;
+    }
+    return;
+  }
+  for (int64_t i = 0; i < n; ++i) {
+    int e = exps[i];
+    double base = a[i];
+    double res = 1.0;
+    while (e > 0) {
+      if (e & 1) res *= base;
+      e >>= 1;
+      if (e > 0) base *= base;
+    }
+    out[i] = res;
+  }
+}
+void pow_int_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const int64_t n = ctx.out.len;
+  const double* a = ctx.in[0].data;
+  const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  double* dx = ctx.in_adj[0].data;
+  const int* exps = ctx.idata;
+  const bool scalar_e = (ctx.variant & 1) != 0;
+  const bool guarded_zero = (ctx.variant & 2) != 0;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  for (int64_t i = 0; i < n; ++i) {
+    const int e0 = scalar_e ? exps[0] : exps[i];
+    double deriv = 0.0;
+    if (e0 == 1) {
+      deriv = (guarded_zero && a[i] == 0.0) ? 0.0 : dout[i];
+    } else if (e0 == 2) {
+      deriv = dout[i] * (2.0 * a[i]);
+    } else if (e0 > 2) {
+      int e = e0 - 1;
+      double base = a[i];
+      double p = 1.0;
+      while (e > 0) {
+        if (e & 1) p *= base;
+        e >>= 1;
+        if (e > 0) base *= base;
+      }
+      deriv = (dout[i] * static_cast<double>(e0)) * p;
+    }
+    if (ow)
+      dx[i] = deriv;
+    else
+      dx[i] += deriv;
+  }
+}
+
 void dot_fwd(KernelCtx& ctx) {
   if (ctx.variant == 1) {
     double sum = 0;
@@ -373,12 +490,28 @@ void dot_fwd(KernelCtx& ctx) {
       ir::dot_value(ctx.in[0].data, ctx.in[1].data, ctx.in[0].len, ctx.variant);
 }
 void dot_bwd(KernelCtx& ctx) {
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
   if (ctx.variant == 1) {
-    if (ctx.in_adj[0].data) dx_a(ctx, 0) += (2.0 * ctx.out_adj) * in_a(ctx, 0);
+    if (ctx.in_adj[0].data) {
+      if (ow)
+        dx_a(ctx, 0) = (2.0 * ctx.out_adj) * in_a(ctx, 0);
+      else
+        dx_a(ctx, 0) += (2.0 * ctx.out_adj) * in_a(ctx, 0);
+    }
     return;
   }
-  if (ctx.in_adj[0].data) dx_a(ctx, 0) += ctx.out_adj * in_a(ctx, 1);
-  if (ctx.in_adj[1].data) dx_a(ctx, 1) += ctx.out_adj * in_a(ctx, 0);
+  if (ctx.in_adj[0].data) {
+    if (ow)
+      dx_a(ctx, 0) = ctx.out_adj * in_a(ctx, 1);
+    else
+      dx_a(ctx, 0) += ctx.out_adj * in_a(ctx, 1);
+  }
+  if (ctx.in_adj[1].data) {
+    if (ow)
+      dx_a(ctx, 1) = ctx.out_adj * in_a(ctx, 0);
+    else
+      dx_a(ctx, 1) += ctx.out_adj * in_a(ctx, 0);
+  }
 }
 
 // ---- grouped dots: columns/rows_dot_product, columns/rows_dot_self --------
@@ -437,10 +570,17 @@ void group_dot_bwd(KernelCtx& ctx) {
 void negu_fwd(KernelCtx& ctx) { out_a(ctx) = -in_a(ctx, 0); }
 void negu_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data) {
-    if (ctx.out.len == 1)
-      ctx.in_adj[0].data[0] -= ctx.out_adj;
-    else
+    const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+    if (ctx.out.len == 1) {
+      if (ow)
+        ctx.in_adj[0].data[0] = -ctx.out_adj;
+      else
+        ctx.in_adj[0].data[0] -= ctx.out_adj;
+    } else if (ow) {
+      dx_a(ctx, 0) = -dout_a(ctx);
+    } else {
       dx_a(ctx, 0) -= dout_a(ctx);
+    }
   }
 }
 void expv_fwd(KernelCtx& ctx) {
@@ -449,11 +589,18 @@ void expv_fwd(KernelCtx& ctx) {
 }
 void expv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
   CMapA out_v(ctx.out.data, ctx.out.len);
-  if (ctx.out.len == 1)
-    ctx.in_adj[0].data[0] += ctx.out_adj * ctx.out.data[0];
-  else
+  if (ctx.out.len == 1) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj * ctx.out.data[0];
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj * ctx.out.data[0];
+  } else if (ow) {
+    dx_a(ctx, 0) = dout_a(ctx) * out_v;
+  } else {
     dx_a(ctx, 0) += dout_a(ctx) * out_v;
+  }
 }
 // AoS Matrix<var> tanh goes through apply_scalar_unary: per-element
 // std::tanh forward, adjoint dout / cosh(x)^2 with cosh recomputed, exactly
@@ -563,10 +710,17 @@ void logv_fwd(KernelCtx& ctx) {
 }
 void logv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  if (ctx.out.len == 1)
-    ctx.in_adj[0].data[0] += ctx.out_adj / ctx.in[0].data[0];
-  else
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  if (ctx.out.len == 1) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj / ctx.in[0].data[0];
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj / ctx.in[0].data[0];
+  } else if (ow) {
+    dx_a(ctx, 0) = dout_a(ctx) / in_a(ctx, 0);
+  } else {
     dx_a(ctx, 0) += dout_a(ctx) / in_a(ctx, 0);
+  }
 }
 // The one unary here whose two stan-math overloads compute DIFFERENT
 // expressions, so its two shapes cannot share a formula -- exactly the split
@@ -597,10 +751,14 @@ void invlogit_fwd(KernelCtx& ctx) {
 }
 void invlogit_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
   const double* x = ctx.in[0].data;
   const double* y = ctx.out.data;
   if (ctx.out.len == 1) {
-    ctx.in_adj[0].data[0] += ctx.out_adj * logistic_slope(x[0], y[0]);
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj * logistic_slope(x[0], y[0]);
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj * logistic_slope(x[0], y[0]);
     return;
   }
   // logistic_slope for every element: y * (1 - y) first, then the form from
@@ -621,12 +779,18 @@ void invlogit_bwd(KernelCtx& ctx) {
   }
   for (int64_t k = 0; k < tails; ++k)
     slope[tail[k]] = logistic_slope_from_tail(x[tail[k]]);
-  for (int64_t i = 0; i < n; ++i)
-    ctx.in_adj[0].data[i] += ctx.out_adj_vec.data[i] * slope[i];
+  if (ow) {
+    for (int64_t i = 0; i < n; ++i)
+      ctx.in_adj[0].data[i] = ctx.out_adj_vec.data[i] * slope[i];
+  } else {
+    for (int64_t i = 0; i < n; ++i)
+      ctx.in_adj[0].data[i] += ctx.out_adj_vec.data[i] * slope[i];
+  }
 }
 void sqrtv_fwd(KernelCtx& ctx) { out_a(ctx) = in_a(ctx, 0).sqrt(); }
 void sqrtv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
   CMapA out_v(ctx.out.data, ctx.out.len);
   // sqrt(0) contributes nothing rather than 1/(2*0) = inf. That is what
   // stan-math's rev overload does (rev/fun/sqrt.hpp guards on
@@ -637,8 +801,16 @@ void sqrtv_bwd(KernelCtx& ctx) {
   // the largest Laplacian eigenvalue. select, not a mask multiply, because
   // multiplying an inf by zero is the NaN we are avoiding.
   if (ctx.out.len == 1) {
-    if (ctx.out.data[0] != 0.0)
-      ctx.in_adj[0].data[0] += ctx.out_adj / (2.0 * ctx.out.data[0]);
+    if (ctx.out.data[0] != 0.0) {
+      if (ow)
+        ctx.in_adj[0].data[0] = ctx.out_adj / (2.0 * ctx.out.data[0]);
+      else
+        ctx.in_adj[0].data[0] += ctx.out_adj / (2.0 * ctx.out.data[0]);
+    } else if (ow) {
+      ctx.in_adj[0].data[0] = 0.0;
+    }
+  } else if (ow) {
+    dx_a(ctx, 0) = (out_v != 0.0).select(dout_a(ctx) / (2.0 * out_v), 0.0);
   } else {
     dx_a(ctx, 0) += (out_v != 0.0).select(dout_a(ctx) / (2.0 * out_v), -0.0);
   }
@@ -646,10 +818,17 @@ void sqrtv_bwd(KernelCtx& ctx) {
 void squarev_fwd(KernelCtx& ctx) { out_a(ctx) = in_a(ctx, 0).square(); }
 void squarev_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  if (ctx.out.len == 1)
-    ctx.in_adj[0].data[0] += ctx.out_adj * 2.0 * ctx.in[0].data[0];
-  else
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  if (ctx.out.len == 1) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj * 2.0 * ctx.in[0].data[0];
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj * 2.0 * ctx.in[0].data[0];
+  } else if (ow) {
+    dx_a(ctx, 0) = dout_a(ctx) * 2.0 * in_a(ctx, 0);
+  } else {
     dx_a(ctx, 0) += dout_a(ctx) * 2.0 * in_a(ctx, 0);
+  }
 }
 void log1mv_fwd(KernelCtx& ctx) {
   if (ctx.out.len == 1) {
@@ -969,6 +1148,8 @@ void register_eltwise_kernels() {
   register_kernel(
       OP_DIV, with_fwd_micro(Kernel{div_fwd, div_bwd, nullptr}, div_fwd_micro));
   register_kernel(OP_POW, Kernel{pow_fwd, pow_bwd, nullptr});
+  register_kernel(OP_POW_INT, Kernel{pow_int_fwd, pow_int_bwd, nullptr, nullptr,
+                                     backward_reads_in0_only});
   register_kernel(OP_DOT, Kernel{dot_fwd, dot_bwd, nullptr});
   register_kernel(OP_GROUP_DOT, Kernel{group_dot_fwd, group_dot_bwd, nullptr});
   register_kernel(

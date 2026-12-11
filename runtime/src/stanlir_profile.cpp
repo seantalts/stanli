@@ -134,6 +134,11 @@ std::string op_key(const Module& m, const Op& op, bool comp_cell) {
       break;
     }
     case OpKind::AdjZero:
+      if (op.law & kAdjZeroPrefix)
+        k += ".prefix";
+      else if (op.n_in > 1)
+        k += ".index";
+      break;
     case OpKind::AdjRead:
       if (op.n_in > 1) k += ".index";
       break;
@@ -232,6 +237,7 @@ int64_t op_elems(const Module& m, const Op& op) {
     case OpKind::Rng:
       return ins() + outs();
     case OpKind::AdjZero:
+      if (op.law & kAdjZeroPrefix) return (int64_t)op.aux;
       if (op.n_in == 1) return size(m.in(op, 0));
       if (op.law & kInsertRun) return (int64_t)op.aux;
       return op.n_in == 2 && m.type(m.in(op, 1)).rank >= 1 ? size(m.in(op, 1))

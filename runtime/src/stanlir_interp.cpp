@@ -1222,6 +1222,10 @@ inline int32_t ExecT<kBlk, kProf>::exec(OpId oi, const Op& op) {
       if (!(op.flags & kCompensated) || !fold_each(op)) exec_adj_accum(op);
       return 0;
     case OpKind::AdjZero: {
+      if (op.law & kAdjZeroPrefix) {
+        if (op.aux > 0) std::fill(f_.adj, f_.adj + op.aux, 0.0);
+        return 0;
+      }
       const ValueId v = in(op, 0);
       double* c = C(v);
       if (op.n_in == 1) {
@@ -1318,11 +1322,23 @@ inline void ExecT<kBlk, kProf>::exec_density_backward(const Op& op) {
   const int64_t pad = (int64_t)tape.f64[pos - 1];
   const double* scratch = tape.f64 + (pos - 1 - len);
   pos -= len + 1 + pad;
+  const bool ow = (op.flags & kAdjOverwrite) != 0;
+  const DensityMode mode = DensityMode::of(site.variant);
   // The flag follows the partials (density_bwd's scratch[n_partials]).
-  if (scratch[len - 1] == 0.0) return;
+  if (scratch[len - 1] == 0.0) {
+    if (ow) {
+      for (int k = 0; k < n; ++k) {
+        const ValueId orig = in(op, k);
+        const int64_t lk = L(in(op, n + k));
+        if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
+            has_cell(orig))
+          std::fill_n(adj_target(orig), lk, 0.0);
+      }
+    }
+    return;
+  }
   const ValueId out0 = in(op, 2 * n);
   const double seed = has_cell(out0) ? C(out0)[0] : 0.0;
-  const DensityMode mode = DensityMode::of(site.variant);
   int64_t off = 0;
   for (int k = 0; k < n; ++k) {
     const ValueId orig = in(op, k);
@@ -1330,7 +1346,11 @@ inline void ExecT<kBlk, kProf>::exec_density_backward(const Op& op) {
     if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
         has_cell(orig)) {
       double* c = adj_target(orig);
-      for (int64_t i = 0; i < lk; ++i) c[i] += seed * scratch[off + i];
+      if (ow) {
+        for (int64_t i = 0; i < lk; ++i) c[i] = seed * scratch[off + i];
+      } else {
+        for (int64_t i = 0; i < lk; ++i) c[i] += seed * scratch[off + i];
+      }
     }
     off += lk;
   }
@@ -1665,6 +1685,7 @@ int32_t ExecT<kBlk, kProf>::exec_kernel_noexcept(const Op& op) {
     ctx.n_in = n;
     const ValueId val0 = in(op, 2 * n + k_out);
     ctx.out = Desc{V(val0), L(val0)};
+    ctx.unit_seed = (op.flags & kAdjOverwrite) ? kCtxAdjOverwrite : 0;
     site.backward(ctx);
   }
   return 0;
@@ -1685,7 +1706,8 @@ inline int32_t ExecT<kBlk, kProf>::exec_kernel(const Op& op) {
   ctx.n_idata = (int64_t)site.idata.size();
   ctx.udata = site.udata.get();
   ctx.eval_state = f_.eval_state;
-  ctx.unit_seed = site.unit_seed ? 1 : 0;
+  ctx.unit_seed = (site.unit_seed ? kCtxUnitSeed : 0) |
+                  ((op.flags & kAdjOverwrite) ? kCtxAdjOverwrite : 0);
   ctx.state = f_.states ? f_.states[op.aux] : nullptr;
   ctx.dyn_lengths = site.dyn_lengths;
   ctx.dyn_extent_in = site.dyn_lengths ? site.dyn_extent_in : (int8_t)-1;
@@ -2522,7 +2544,7 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
           set.push_back(y.v);
         }
       }
-      if (x.kind == OpKind::AdjZero && b.coff[in(x, 0).v] < 0) {
+      if (x.kind == OpKind::AdjZero && x.n_in >= 1 && b.coff[in(x, 0).v] < 0) {
         scalar(in(x, 0));
         b.coff[in(x, 0).v] = nc++ * B;
         set.push_back(in(x, 0).v);
@@ -2693,6 +2715,7 @@ int32_t ExecT<kBlk, kProf>::exec_if(const Op& op) {
 template <bool kBlk, bool kProf>
 void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
   const AdjMode mode = (AdjMode)op.sub;
+  const bool ow = (op.flags & kAdjOverwrite) != 0;
   switch (mode) {
     case AdjMode::Whole: {
       const ValueId dst = in(op, 0), src = in(op, 1);
@@ -2700,11 +2723,19 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
       const double* s = V(src);
       const int64_t ld = LC(dst), ls = L(src);
       if (ld == ls) {
-        for (int64_t n = 0; n < ld; ++n) c[n] += s[n];
+        if (ow)
+          std::memcpy(c, s, (size_t)ld * sizeof(double));
+        else
+          for (int64_t n = 0; n < ld; ++n) c[n] += s[n];
       } else if (ld == 1) {
-        for (int64_t n = 0; n < ls; ++n) c[0] += s[n];
+        double acc = ow ? 0.0 : c[0];
+        for (int64_t n = 0; n < ls; ++n) acc += s[n];
+        c[0] = acc;
       } else if (ls == 1) {
-        for (int64_t n = 0; n < ld; ++n) c[n] += s[0];
+        if (ow)
+          std::fill_n(c, ld, s[0]);
+        else
+          for (int64_t n = 0; n < ld; ++n) c[n] += s[0];
       } else {
         throw std::logic_error("StanLIR: adjoint size mismatch");
       }
@@ -2724,8 +2755,12 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
     case AdjMode::Slice: {
       const ValueId dst = in(op, 0), src = in(op, 1);
       double* c = adj_target(dst);
-      for (int64_t n = 0, len = L(dst); n < len; ++n)
-        c[n] += V(src)[op.aux + n];
+      if (ow) {
+        std::memcpy(c, V(src) + op.aux, (size_t)L(dst) * sizeof(double));
+      } else {
+        for (int64_t n = 0, len = L(dst); n < len; ++n)
+          c[n] += V(src)[op.aux + n];
+      }
       return;
     }
     case AdjMode::Scatter: {
@@ -2807,7 +2842,10 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
     case AdjMode::Lp: {
       const ValueId dst = in(op, 0);
       double* c = adj_target(dst);
-      for (int64_t n = 0, len = LC(dst); n < len; ++n) c[n] += f_.lp_adj;
+      if (ow)
+        std::fill_n(c, LC(dst), f_.lp_adj);
+      else
+        for (int64_t n = 0, len = LC(dst); n < len; ++n) c[n] += f_.lp_adj;
       return;
     }
     case AdjMode::SelectRoute: {
@@ -2836,9 +2874,18 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
       // outside the loop, or an operand that the rule does not read).
       const int64_t lx = kBlk ? L(x) : 0, ly = kBlk ? L(y) : 0;
       const double *xv = V(x), *yv = V(y), *sv = V(seed);
-      for (int64_t n = 0, len = L(seed); n < len; ++n)
-        unary_pullback((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16,
-                       xv[lx == 1 ? 0 : n], yv[ly == 1 ? 0 : n], sv[n], c[n]);
+      if (ow) {
+        for (int64_t n = 0, len = L(seed); n < len; ++n) {
+          double acc = 0.0;
+          unary_pullback((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16,
+                         xv[lx == 1 ? 0 : n], yv[ly == 1 ? 0 : n], sv[n], acc);
+          c[n] = acc;
+        }
+      } else {
+        for (int64_t n = 0, len = L(seed); n < len; ++n)
+          unary_pullback((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16,
+                         xv[lx == 1 ? 0 : n], yv[ly == 1 ? 0 : n], sv[n], c[n]);
+      }
       return;
     }
     case AdjMode::BinaryRule: {
@@ -2855,6 +2902,33 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
       const int64_t lca = kBlk ? LC(da) : la, lcb = kBlk ? LC(db) : lb;
       const int64_t ly = kBlk ? L(y) : 0;
       const double *av = V(a), *bv = V(b), *yv = V(y), *sv = V(seed);
+      if (ow) {
+        for (int64_t n = 0, len = L(seed); n < len; ++n) {
+          const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n;
+          double ra = 0.0, rb = 0.0;
+          switch (bop) {
+            case BinaryOp::Add:
+              ra = sv[n];
+              rb = sv[n];
+              break;
+            case BinaryOp::Sub:
+              ra = sv[n];
+              rb = -sv[n];
+              break;
+            case BinaryOp::Mul:
+              ra = sv[n] * bv[ib];
+              rb = sv[n] * av[ia];
+              break;
+            default:
+              binary_pullback(bop, op.law, av[ia], bv[ib], yv[ly == 1 ? 0 : n],
+                              sv[n], ra, rb);
+              break;
+          }
+          if (ca) ca[lca == 1 ? 0 : n] = ra;
+          if (cb) cb[lcb == 1 ? 0 : n] = rb;
+        }
+        return;
+      }
       double sink_a = 0.0, sink_b = 0.0;
       const auto loop = [&](auto rule) __attribute__((always_inline)) {
         for (int64_t n = 0, len = L(seed); n < len; ++n) {
@@ -2917,8 +2991,9 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
         const int64_t ja = lca == 1 ? 0 : n, jb = lcb == 1 ? 0 : n,
                       jc = lcc == 1 ? 0 : n;
         if (mix) {
-          double adj[3] = {ca ? ca[ja] : 0.0, cb ? cb[jb] : 0.0,
-                           cc ? cc[jc] : 0.0};
+          double adj[3] = {(!ow && ca) ? ca[ja] : 0.0,
+                           (!ow && cb) ? cb[jb] : 0.0,
+                           (!ow && cc) ? cc[jc] : 0.0};
           special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, av[ia], bv[ib], cv[ic],
                            yv[ly == 1 ? 0 : n], t, adj);
           if (ca) ca[ja] = adj[0];
@@ -2927,18 +3002,29 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
           continue;
         }
         // A contracted -(a * b) + c or a * b - c negates the terms.
-        if (op.aux & kRuleNegProduct) {
-          if (ca) ca[ja] -= t * bv[ib];
-          if (cb) cb[jb] -= t * av[ia];
+        if (ow) {
+          if (op.aux & kRuleNegProduct) {
+            if (ca) ca[ja] = -(t * bv[ib]);
+            if (cb) cb[jb] = -(t * av[ia]);
+          } else {
+            if (ca) ca[ja] = t * bv[ib];
+            if (cb) cb[jb] = t * av[ia];
+          }
+          if (cc) cc[jc] = (op.aux & kRuleNegAddend) ? -t : t;
         } else {
-          if (ca) ca[ja] += t * bv[ib];
-          if (cb) cb[jb] += t * av[ia];
-        }
-        if (cc) {
-          if (op.aux & kRuleNegAddend)
-            cc[jc] -= t;
-          else
-            cc[jc] += t;
+          if (op.aux & kRuleNegProduct) {
+            if (ca) ca[ja] -= t * bv[ib];
+            if (cb) cb[jb] -= t * av[ia];
+          } else {
+            if (ca) ca[ja] += t * bv[ib];
+            if (cb) cb[jb] += t * av[ia];
+          }
+          if (cc) {
+            if (op.aux & kRuleNegAddend)
+              cc[jc] -= t;
+            else
+              cc[jc] += t;
+          }
         }
       }
       return;

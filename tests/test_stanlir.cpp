@@ -12,6 +12,7 @@
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 
 #include <algorithm>
@@ -2382,7 +2383,8 @@ void test_lazy_branch_adjoint_zeroing() {
   // A large active vector defined only inside an If branch should live past
   // n_adj_entry so untaken branches pay zero entry memset cost, while taken
   // branches zero it lazily via AdjZero and match exact gradients.
-  auto M = make([](Builder& b) {
+  ValueId branch_v, branch_w;
+  auto M = make([&](Builder& b) {
     const ValueId x = b.param(Type::vec(64));
     const ValueId flag = b.param(Type::scalar());
     const auto r = b.if_else(
@@ -2390,6 +2392,8 @@ void test_lazy_branch_adjoint_zeroing() {
         [&] {
           const ValueId v = b.unary(UnaryOp::Exp, x);
           const ValueId w = b.unary(UnaryOp::Square, v);
+          branch_v = v;
+          branch_w = w;
           return std::vector<ValueId>{b.reduce(ReduceOp::Sum, w)};
         },
         [&] {
@@ -2400,13 +2404,21 @@ void test_lazy_branch_adjoint_zeroing() {
   const Function& bwd = M->m.functions[M->ad.bwd_fn];
   expect_true("n_adj_entry excludes branch-local vector",
               bwd.n_adj_entry >= 0 && bwd.n_adj_entry + 64 <= bwd.n_adj);
+  const uint32_t cv = bwd.val_to_adj_cell[branch_v.v];
+  const uint32_t cw = bwd.val_to_adj_cell[branch_w.v];
+  expect_true("branch-local vectors live past n_adj_entry",
+              cv != kNone && cw != kNone &&
+                  bwd.adj_cell_offset[cv] >= bwd.n_adj_entry &&
+                  bwd.adj_cell_offset[cw] >= bwd.n_adj_entry);
   std::vector<double> x_untaken(65, 0.1);
   x_untaken[64] = -1.5;
   std::vector<double> x_taken(65, 0.1);
   x_taken[64] = 1.5;
   auto r = runner(*M);
   // Poison the lazy-zeroed region [n_adj_entry, n_adj); untaken branch must
-  // leave it completely untouched and still produce exact gradients.
+  // leave branch-local cells completely untouched (while top-level write-once
+  // cells in [n_adj_entry, n_adj) are overwritten cleanly without entry
+  // memset) and still produce exact gradients.
   const double poison = 123456.789;
   for (int64_t k = bwd.n_adj_entry; k < bwd.n_adj; ++k)
     r->frame().adj[k] = poison;
@@ -2416,8 +2428,11 @@ void test_lazy_branch_adjoint_zeroing() {
   expect_close("untaken g[flag]", g[64], -3.0, 1e-13);
   for (int k = 0; k < 64; ++k) expect_close("untaken g[x]", g[k], 0.0, 1e-13);
   bool untouched = true;
-  for (int64_t k = bwd.n_adj_entry; k < bwd.n_adj; ++k)
-    untouched &= r->frame().adj[k] == poison;
+  for (uint32_t c : {cv, cw}) {
+    const int64_t off = bwd.adj_cell_offset[c];
+    for (int64_t k = 0; k < 64; ++k)
+      untouched &= r->frame().adj[off + k] == poison;
+  }
   expect_true("untaken branch did not memset lazy cells", untouched);
   // Now take the branch with poison still in [n_adj_entry, n_adj); AdjZero
   // inside the taken branch must clear it before accumulating.
@@ -2987,6 +3002,92 @@ void test_activity_primal_reads_and_inplace_linear_adj() {
   }
 }
 
+void test_deferred_adj_zero_and_overwrite() {
+  auto make_site = [](uint16_t opcode, uint8_t variant,
+                      std::vector<int64_t> in_len, int64_t out_len,
+                      std::vector<int32_t> idata = {}) {
+    KernelSite s;
+    const bool ok = bind_kernel_site(opcode, variant, in_len, out_len,
+                                     std::move(idata), nullptr, &s);
+    expect_true("bind_kernel_site", ok);
+    s.adjoint_mask = (1u << in_len.size()) - 1u;
+    s.may_throw = false;
+    return s;
+  };
+
+  auto M = std::make_unique<Model>();
+  Builder b(M->m);
+  M->lp = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::vec(8));
+  const uint32_t exp_s = b.add_site(make_site(OP_EXPV, 0, {8}, 8));
+  const uint32_t sq_s = b.add_site(make_site(OP_SQUARE, 0, {8}, 8));
+  const uint32_t add_s = b.add_site(make_site(OP_ADD, 0, {8, 8}, 8));
+  const uint32_t pow_s =
+      b.add_site(make_site(OP_POW_INT, 0, {8}, 8, {0, 1, 2, 3, 4, 5, 2, 3}));
+  const ValueId e = b.call_kernel(exp_s, {x}, {Type::vec(8)})[0];
+  const ValueId s = b.call_kernel(sq_s, {e}, {Type::vec(8)})[0];
+  const ValueId p = b.call_kernel(pow_s, {x}, {Type::vec(8)})[0];
+  const ValueId sum = b.call_kernel(add_s, {s, p}, {Type::vec(8)})[0];
+  b.target_add(b.reduce(ReduceOp::Sum, sum));
+
+  AdOptions jopt;
+  jopt.joint = true;
+  M->ad = build_reverse_ad(M->m, M->lp, jopt);
+  lower_to_core(M->m);
+  expect_true("deferred adj zero FwdBwd valid",
+              verify_module(M->m, IrStage::Core));
+
+  const Function& fb = M->m.functions[M->ad.fwdbwd_fn];
+  expect_true("FwdBwd n_adj_entry deferred to 0", fb.n_adj_entry == 0);
+  bool saw_prefix = false;
+  uint32_t prefix_len = 0;
+  int n_overwrite = 0;
+  for (OpId oi : M->m.region(fb.body).ops) {
+    const ir::Op& op = M->m.op(oi);
+    if (op.kind == OpKind::AdjZero && op.law == kAdjZeroPrefix) {
+      saw_prefix = true;
+      prefix_len = op.aux;
+    }
+    if ((op.flags & kAdjOverwrite) != 0) ++n_overwrite;
+  }
+  expect_true("emitted AdjZero kAdjZeroPrefix", saw_prefix);
+  expect_true("write-once partition shrank zero prefix",
+              (int64_t)prefix_len < fb.n_adj);
+  expect_true("marked write-once ops with kAdjOverwrite", n_overwrite > 0);
+
+  // Execute with NaN-poisoned frame.adj in both interpreter and JIT to prove
+  // zero uninitialized reads on both deferred-zeroed and overwritten cells.
+  const std::vector<double> pt{0.2, -0.3, 0.4, -0.1, 0.25, -0.2, 0.35, -0.15};
+  auto r_interp = runner(*M);
+  for (int64_t k = 0; k < fb.n_adj; ++k)
+    r_interp->frame().adj[k] = std::numeric_limits<double>::quiet_NaN();
+  std::vector<double> g_i(pt.size(), 0.0);
+  const double lp_i = r_interp->gradient(pt.data(), 1.0, g_i.data());
+  for (size_t k = 0; k < pt.size(); ++k)
+    expect_true("poisoned interp grad finite", std::isfinite(g_i[k]));
+  check_fd("deferred_adj_zero_and_overwrite", *r_interp, pt, 1e-6);
+
+  if (jit_available()) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = M->ad.fwdbwd_fn;
+    auto code = JitRunner::compile(M->m, e, pol, "deferred_adj");
+    expect_true("deferred adj zero JIT compiles", code && code->compiled());
+    auto r_jit = runner(*M);
+    r_jit->set_jit(code);
+    for (int64_t k = 0; k < fb.n_adj; ++k)
+      r_jit->frame().adj[k] = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> g_j(pt.size(), 0.0);
+    const double lp_j = r_jit->gradient(pt.data(), 1.0, g_j.data());
+    expect_true("deferred adj zero lp bits match JIT",
+                std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+    expect_true(
+        "deferred adj zero grad bits match JIT",
+        std::memcmp(g_i.data(), g_j.data(), pt.size() * sizeof(double)) == 0);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -3019,6 +3120,7 @@ int main() {
       {"fused_independent_loops", test_fused_independent_loops},
       {"activity_primal_reads_and_inplace_linear_adj",
        test_activity_primal_reads_and_inplace_linear_adj},
+      {"deferred_adj_zero_and_overwrite", test_deferred_adj_zero_and_overwrite},
   };
   for (const auto& c : cases) {
     const int before = failures;

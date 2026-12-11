@@ -3054,3 +3054,113 @@ fn arm_slots_are_stored_in_their_arm() {
         }
     }
 }
+
+/// Reject does not pass frame.vals/frame.adj pointers (it aborts directly), so
+/// a For loop containing a Reject guard still promotes its carried scalar in
+/// light_body, places the Reject block cold, and spills promoted scalar
+/// operands accurately if Reject fires.
+#[test]
+fn reject_keeps_light_body_and_spills_promoted_scalar() {
+    let mut b = Builder::new();
+    b.messages = vec![b"bad".to_vec()];
+    let fwd = b.begin_function();
+    let x = b.arg(4, 0);
+    let lo = b.konst(0.0);
+    let hi = b.konst(3.0);
+    let z = b.konst(0.0);
+    let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+        let xi = b.extract(x, iv);
+        let neg = b.cmp(cmp::LT, xi, z);
+        b.if_else(
+            neg,
+            0,
+            |b| {
+                b.emit(op::REJECT, 0, 0, &[xi], &[], 0, 0, 0);
+                vec![]
+            },
+            |_| vec![],
+        );
+        vec![b.binary(B_ADD, c[0], xi)]
+    });
+    b.target_add(out[0]);
+    b.entries[0] = fwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 0).unwrap();
+    assert!(
+        clif.contains("cold"),
+        "expected cold annotation on Reject arm:\n{clif}"
+    );
+    let has_f64_param = clif
+        .lines()
+        .any(|l| l.starts_with("block") && l.contains(": f64"));
+    assert!(
+        has_f64_param,
+        "expected light_body f64 SSA loop parameter despite Reject:\n{clif}"
+    );
+
+    // Passing run: sums all 4 elements.
+    let (rc_ok, t_ok) = run_once(&b, &[1.0, 2.0, 3.0, 4.0], &|_| {});
+    assert_eq!(rc_ok, 0);
+    assert_eq!(t_ok.f.lp, 10.0);
+    assert!(t_ok.errors.is_empty());
+
+    // Rejecting run: aborts on -3.5 and passes the exact promoted scalar value.
+    let (rc_bad, t_bad) = run_once(&b, &[1.0, -3.5, 3.0, 4.0], &|_| {});
+    assert_eq!(rc_bad, 1);
+    assert_eq!(t_bad.errors, vec!["message kind=1 id=0 [-3.5]"]);
+}
+
+/// AdjZero with ADJ_ZERO_PREFIX zeroes only [0, aux), and OP_FLAG_ADJ_OVERWRITE
+/// overwrites cells >= aux directly (= instead of +=) without reading garbage.
+#[test]
+fn adj_zero_prefix_and_overwrite_lowering() {
+    use crate::slr1_gen::{ADJ_ZERO_PREFIX, OP_FLAG_ADJ_OVERWRITE};
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.vec(2);
+    b.functions[fwd as usize].params.push(x);
+    let two = b.konst_vec(&[2.0, 3.0]);
+    let y = b.vec(2);
+    b.emit(op::BINARY, B_MUL, 0, &[x, two], &[y], 0, 0, 0);
+    // Defer zeroing of x's adjoint [0..2); y's adjoint [2..4) is overwritten.
+    b.emit(op::ADJ_ZERO, 0, ADJ_ZERO_PREFIX, &[], &[], 0, 0, 2);
+    let seed = b.konst_vec(&[1.0, 1.0]);
+    b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[y, seed], &[], 0, 0, 0);
+    b.ops.last_mut().unwrap().flags = OP_FLAG_ADJ_OVERWRITE;
+    let y_adj = b.vec(2);
+    b.emit(op::ADJ_READ, 0, 0, &[y], &[y_adj], 0, 0, 0);
+    b.emit(
+        op::ADJ_ACCUM,
+        adj::BINARY_RULE,
+        0,
+        &[x, two, x, two, y, y_adj],
+        &[],
+        0,
+        0,
+        (B_MUL as u32) | (1u32 << 16),
+    );
+    b.cells(fwd, &[x, y]);
+    b.entries[0] = fwd;
+
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let n_adj = b.functions[fwd as usize].n_adj;
+    assert_eq!(n_adj, 4);
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, n_adj, vec![], &table);
+        let x_off = b.types[x as usize].2 as usize;
+        t.vals[x_off] = 5.0;
+        t.vals[x_off + 1] = 7.0;
+        // Pre-poison EVERY adjoint slot with NaN: [0..2) must be zeroed by
+        // ADJ_ZERO_PREFIX, and [2..4) must be overwritten by OP_FLAG_ADJ_OVERWRITE.
+        t.adj.fill(f64::NAN);
+        assert_eq!(t.run(&j, 0), 0);
+        assert_eq!(t.adj[0], 2.0, "level {level}: dx[0]");
+        assert_eq!(t.adj[1], 3.0, "level {level}: dx[1]");
+        assert_eq!(t.adj[2], 1.0, "level {level}: dy[0]");
+        assert_eq!(t.adj[3], 1.0, "level {level}: dy[1]");
+    }
+}
