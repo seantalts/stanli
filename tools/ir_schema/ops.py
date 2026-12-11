@@ -128,6 +128,8 @@ UNARY_OPS: Tuple[Tuple[int, str, str], ...] = (
     (29, "Log1m", "LOG1M"),
     (30, "IAbs", "IABS"),
     (31, "Table", "TABLE"),
+    (32, "Digamma", "DIGAMMA"),
+    (33, "Log1pExp", "LOG1P_EXP"),
 )
 
 BINARY_OPS: Tuple[Tuple[int, str, str], ...] = (
@@ -260,6 +262,12 @@ JIT_FNS: Tuple[Tuple[int, str], ...] = (
     (49, "BLOCK_EXP"),
     (50, "BLOCK_LOG1P"),
     (51, "BLOCK_POW"),
+    (52, "BLOCK_LOG1M"),
+    (53, "BLOCK_LGAMMA"),
+    (54, "BLOCK_DIGAMMA"),
+    (55, "BLOCK_ERFC"),
+    (56, "BLOCK_LOG1P_EXP"),
+    (57, "BLOCK_INV_LOGIT"),
 )
 
 # stanli_jit_special_id (stanli_jit.h).

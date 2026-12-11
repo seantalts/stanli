@@ -204,6 +204,8 @@ inline uint8_t unary_reads(UnaryOp op) {
     case UnaryOp::Inv:
     case UnaryOp::Logit:
     case UnaryOp::Log1m:
+    case UnaryOp::Digamma:
+    case UnaryOp::Log1pExp:
       return kReadsA;
   }
   return kReadsA;
@@ -246,6 +248,8 @@ inline bool unary_has_pullback(UnaryOp op) {
     case UnaryOp::Logit:
     case UnaryOp::Log1m:
     case UnaryOp::Table:
+    case UnaryOp::Digamma:
+    case UnaryOp::Log1pExp:
       return true;
   }
   return true;

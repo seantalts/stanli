@@ -5169,6 +5169,329 @@ void test_chunk_reduce_64() {
   }
 }
 
+void test_m2_expanded_block_simd_parity() {
+  const auto mark_blocks = [](Model& M, uint32_t fn) {
+    for (OpId oi : M.m.region(M.m.functions[fn].body).ops)
+      if (M.m.op(oi).kind == OpKind::For) M.m.or_op_law(oi, kForBlock);
+  };
+  const auto jit_runner_for = [&](Model& M, bool joint, const char* label) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    if (joint) {
+      e.fwd = M.ad.fwdbwd_fn;
+    } else {
+      e.fwd = M.ad.fwd_fn;
+      e.bwd = M.ad.bwd_fn;
+    }
+    auto code = JitRunner::compile(M.m, e, pol, label);
+    expect_true(std::string(label) + " JIT compiles", code && code->compiled());
+    auto r = runner(M);
+    r->set_jit(code);
+    return r;
+  };
+  const auto same_bits = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof(double)) == 0;
+  };
+
+  // All 6 new BLOCK_* ops (Log1m, Lgamma, Digamma, Erfc, Log1pExp, InvLogit)
+  // surrounded by algebraic ops (exercising SoA sub-loop register fusion!)
+  // over N = 131 (2 full 64-lane blocks + 3-lane scalar tail), checking exact
+  // bitwise Interp == JIT parity for value + gradient in both Default and Fast
+  // modes (both Fwd/Bwd and Joint FwdBwd), including edge values.
+  constexpr int N = 131;
+  const std::vector<UnaryOp> ops = {UnaryOp::Log1m,    UnaryOp::Lgamma,
+                                    UnaryOp::Digamma,  UnaryOp::Erfc,
+                                    UnaryOp::Log1pExp, UnaryOp::InvLogit};
+  for (const UnaryOp u : ops) {
+    for (const bool fast : {false, true}) {
+      for (const bool joint : {false, true}) {
+        const std::string tag = std::string("m2_block_simd ") +
+                                unary_op_name(u) + (fast ? " fast" : " def") +
+                                (joint ? " joint" : " split");
+        auto M = std::make_unique<Model>();
+        Builder b(M->m);
+        M->lp = b.begin_function(FunctionRole::LogProb);
+        const ValueId x = b.param(Type::vec(N));
+        const ValueId s = b.param(Type::scalar());
+        b.for_loop(
+            b.constant_i32(0), b.constant_i32(N - 1), {},
+            [&](ValueId iv, const std::vector<ValueId>&) {
+              const ValueId xi = b.extract(x, {iv});
+              // Pre-callout algebraic run
+              const ValueId a = b.binary(BinaryOp::Add, xi, s);
+              const ValueId a2 = b.binary(BinaryOp::Mul, a, b.constant(0.5));
+              // BLOCK_* callout (no kMayThrow so Log1m takes BLOCK_LOG1M)
+              const ValueId y = b.unary(u, a2);
+              // Post-callout algebraic run
+              const ValueId t1 = b.binary(BinaryOp::Mul, y, b.constant(1.25));
+              const ValueId t2 = b.binary(BinaryOp::Sub, t1, a2);
+              b.target_add(t2);
+              return std::vector<ValueId>{};
+            });
+        mark_blocks(*M, M->lp);
+        PassOptions popt;
+        popt.fp_mode = fast ? FpMode::Fast : FpMode::Default;
+        run_stanlir_passes(M->m, M->lp, popt);
+        AdOptions aopt;
+        aopt.joint = joint;
+        M->ad = build_reverse_ad(M->m, M->lp, aopt);
+        lower_to_core(M->m);
+
+        // Regular + edge points (0.0, 1.0, -0.0, small/large, +inf/-inf/NaN).
+        std::vector<std::vector<double>> pts;
+        {
+          std::vector<double> pt(N + 1);
+          for (int k = 0; k < N; ++k) {
+            if (u == UnaryOp::Log1m)
+              pt[k] = -1.5 + 0.02 * k;  // a2 <= 0.65 < 1.0
+            else if (u == UnaryOp::Lgamma || u == UnaryOp::Digamma)
+              pt[k] = 0.25 + 0.05 * k;
+            else
+              pt[k] = -3.0 + 0.05 * k;
+          }
+          pt[N] = 0.1;
+          pts.push_back(std::move(pt));
+        }
+        {
+          std::vector<double> pt(N + 1, 0.4);
+          pt[0] = 0.0;
+          pt[1] = -0.0;
+          pt[2] = (u == UnaryOp::Log1m) ? 0.999999 : 1.0;
+          pt[3] = (u == UnaryOp::Log1m) ? -100.0 : 50.0;
+          pt[4] = (u == UnaryOp::Log1m)
+                      ? -std::numeric_limits<double>::infinity()
+                      : std::numeric_limits<double>::infinity();
+          pt[5] = std::numeric_limits<double>::quiet_NaN();
+          pt[64] = 0.0;
+          pt[128] = 0.5;
+          pt[N] = 0.0;
+          pts.push_back(std::move(pt));
+        }
+
+        auto r_i = runner(*M);
+        std::unique_ptr<InterpRunner> r_j;
+        if (jit_available()) r_j = jit_runner_for(*M, joint, tag.c_str());
+        for (size_t pi = 0; pi < pts.size(); ++pi) {
+          double lp_i = 0.0, lp_j = 0.0;
+          std::vector<double> g_i = gradient(*r_i, pts[pi], &lp_i);
+          if (r_j) {
+            std::vector<double> g_j = gradient(*r_j, pts[pi], &lp_j);
+            expect_true(tag + " pt" + std::to_string(pi) + " lp bits",
+                        same_bits(lp_i, lp_j));
+            for (int k = 0; k <= N; ++k) {
+              expect_true(tag + " pt" + std::to_string(pi) + " g[" +
+                              std::to_string(k) + "] bits",
+                          same_bits(g_i[k], g_j[k]));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+void test_m2_speculative_checked_block_loop() {
+  constexpr int N = 131;
+  const auto jit_runner_for = [&](Model& M, bool joint, const char* label) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    if (joint) {
+      e.fwd = M.ad.fwdbwd_fn;
+    } else {
+      e.fwd = M.ad.fwd_fn;
+      e.bwd = M.ad.bwd_fn;
+    }
+    auto code = JitRunner::compile(M.m, e, pol, label);
+    expect_true(std::string(label) + " JIT compiles", code && code->compiled());
+    auto r = runner(M);
+    r->set_jit(code);
+    return r;
+  };
+  const auto same_bits = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof(double)) == 0;
+  };
+
+  auto build_model = [&](bool fast, bool joint, bool with_prefix_lp) {
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId a = b.param(Type::vec(N));
+    const ValueId bv = b.param(Type::vec(N));
+    const ValueId y = b.param(Type::vec(N));
+    if (with_prefix_lp) b.target_add(b.constant(123.5));
+
+    auto is_not_pos = [](Builder& bd, ValueId vec, ValueId iv) -> ValueId {
+      const ValueId v = bd.extract(vec, {iv});
+      const ValueId ok = bd.cmp(CmpOp::Gt, v, bd.constant(0.0));
+      return bd.unary(UnaryOp::Not, ok);  // true for <= 0 OR NaN
+    };
+
+    SpeculativeCheckedLoopSpec spec;
+    spec.lo = b.constant_i32(0);
+    spec.hi = b.constant_i32(N - 1);
+    spec.is_var = true;
+    spec.target_add_flags = fast ? 0 : kCompensated;
+    spec.checks.push_back(
+        {[&](Builder& bd, ValueId iv) { return is_not_pos(bd, a, iv); },
+         [&](Builder& bd, ValueId iv) {
+           const ValueId idx1 =
+               bd.binary(BinaryOp::IAdd, iv, bd.constant_i32(1));
+           bd.reject("arg0_bad", {idx1});
+         }});
+    spec.checks.push_back(
+        {[&](Builder& bd, ValueId iv) { return is_not_pos(bd, bv, iv); },
+         [&](Builder& bd, ValueId iv) {
+           const ValueId idx1 =
+               bd.binary(BinaryOp::IAdd, iv, bd.constant_i32(1));
+           bd.reject("arg1_bad", {idx1});
+         }});
+    spec.is_outside_support = [&](Builder& bd, ValueId iv) -> ValueId {
+      const ValueId yi = bd.extract(y, {iv});
+      return bd.cmp(CmpOp::Lt, yi, bd.constant(0.0));
+    };
+    spec.emit_body = [&](Builder& bd, ValueId iv) -> ValueId {
+      const ValueId ai = bd.extract(a, {iv});
+      const ValueId bi = bd.extract(bv, {iv});
+      const ValueId yi = bd.extract(y, {iv});
+      const ValueId ly = bd.unary(UnaryOp::Log, yi);
+      const ValueId lb = bd.unary(UnaryOp::Log, bi);
+      const ValueId alb = bd.binary(BinaryOp::Mul, ai, lb);
+      const ValueId lg = bd.unary(UnaryOp::Lgamma, ai);
+      return bd.binary(BinaryOp::Sub, bd.binary(BinaryOp::Add, ly, alb), lg);
+    };
+    emit_speculative_checked_block_loop(b, spec);
+
+    PassOptions popt;
+    popt.fp_mode = fast ? FpMode::Fast : FpMode::Default;
+    run_stanlir_passes(M->m, M->lp, popt);
+    AdOptions aopt;
+    aopt.joint = joint;
+    M->ad = build_reverse_ad(M->m, M->lp, aopt);
+    lower_to_core(M->m);
+    assert_module_valid(M->m, IrStage::Core, "speculative_checked_block_loop");
+    return M;
+  };
+
+  auto ref_eval = [&](const std::vector<double>& pt,
+                      std::vector<double>& ref_g) {
+    double lp = 123.5;
+    ref_g.assign(3 * N, 0.0);
+    for (int i = 0; i < N; ++i) {
+      const double ai = pt[i], bi = pt[N + i], yi = pt[2 * N + i];
+      lp += (std::log(yi) + ai * std::log(bi)) - stan::math::lgamma(ai);
+      ref_g[i] = std::log(bi) - stan::math::digamma(ai);
+      ref_g[N + i] = ai / bi;
+      ref_g[2 * N + i] = 1.0 / yi;
+    }
+    return lp;
+  };
+
+  for (const bool fast : {false, true}) {
+    for (const bool joint : {false, true}) {
+      const std::string tag = std::string("spec_checked ") +
+                              (fast ? "fast" : "def") +
+                              (joint ? " joint" : " split");
+      auto M = build_model(fast, joint, true);
+      auto r_i = runner(*M);
+      std::unique_ptr<InterpRunner> r_j;
+      if (jit_available()) r_j = jit_runner_for(*M, joint, tag.c_str());
+
+      // (a) Competing multi-arg errors: arg0 fails at i=5 (1-based 6),
+      //     arg1 fails earlier at i=2 (1-based 3) -> MUST throw arg0's error
+      //     at 1-based index 6 AND leave frame.lp untouched at 123.5!
+      {
+        std::vector<double> pt(3 * N, 1.5);
+        pt[5] = -1.0;      // arg0 fails at i=5 (1-based 6)
+        pt[N + 2] = -2.0;  // arg1 fails earlier at i=2 (1-based 3)
+        for (InterpRunner* r : {r_i.get(), r_j.get()}) {
+          if (!r) continue;
+          const std::string eng = (r == r_i.get()) ? "interp" : "jit";
+          bool threw = false;
+          std::string msg;
+          try {
+            (void)gradient(*r, pt);
+          } catch (const std::domain_error& e) {
+            threw = true;
+            msg = e.what();
+          }
+          expect_true(tag + " " + eng + " competing error throws", threw);
+          expect_true(tag + " " + eng + " throws arg0_bad (got: " + msg + ")",
+                      msg.find("arg0_bad") != std::string::npos);
+          expect_true(tag + " " + eng + " throws index 6 (got: " + msg + ")",
+                      msg.find("6") != std::string::npos);
+          expect_true(tag + " " + eng + " frame.lp untouched (123.5)",
+                      r->frame().lp == 123.5);
+        }
+      }
+
+      // (b) Whole-density any_outside_support: y[7] = -0.5 -> returns -inf
+      //     and ALL vector adjoints are exact 0.0 (never NaN!).
+      {
+        std::vector<double> pt(3 * N);
+        for (int i = 0; i < N; ++i) {
+          pt[i] = 1.2 + 0.01 * i;
+          pt[N + i] = 0.8 + 0.02 * i;
+          pt[2 * N + i] = 0.5 + 0.03 * i;
+        }
+        pt[2 * N + 7] = -0.5;
+        double lp_i = 0.0;
+        std::vector<double> g_i = gradient(*r_i, pt, &lp_i);
+        expect_true(tag + " oos interp lp == -inf",
+                    std::isinf(lp_i) && lp_i < 0.0);
+        for (int k = 0; k < 3 * N; ++k) {
+          expect_true(tag + " oos interp g[" + std::to_string(k) + "] == 0.0",
+                      g_i[k] == 0.0);
+        }
+        if (r_j) {
+          double lp_j = 0.0;
+          std::vector<double> g_j = gradient(*r_j, pt, &lp_j);
+          expect_true(tag + " oos jit lp == -inf",
+                      std::isinf(lp_j) && lp_j < 0.0);
+          for (int k = 0; k < 3 * N; ++k) {
+            expect_true(tag + " oos jit g[" + std::to_string(k) + "] == 0.0",
+                        g_j[k] == 0.0);
+          }
+        }
+      }
+
+      // (c) Happy path: exact value & gradient parity with reference loop AND
+      //     exact bitwise Interp == JIT parity.
+      {
+        std::vector<double> pt(3 * N);
+        for (int i = 0; i < N; ++i) {
+          pt[i] = 1.2 + 0.01 * i;
+          pt[N + i] = 0.8 + 0.02 * i;
+          pt[2 * N + i] = 0.5 + 0.03 * i;
+        }
+        std::vector<double> ref_g;
+        const double ref_lp = ref_eval(pt, ref_g);
+        double lp_i = 0.0;
+        std::vector<double> g_i = gradient(*r_i, pt, &lp_i);
+        expect_true(tag + " happy lp matches ref",
+                    std::fabs(lp_i - ref_lp) <= 1e-11 * std::fabs(ref_lp));
+        for (int k = 0; k < 3 * N; ++k) {
+          expect_true(tag + " happy g[" + std::to_string(k) + "] matches ref",
+                      std::fabs(g_i[k] - ref_g[k]) <=
+                          1e-12 * std::max(1.0, std::fabs(ref_g[k])));
+        }
+        if (r_j) {
+          double lp_j = 0.0;
+          std::vector<double> g_j = gradient(*r_j, pt, &lp_j);
+          expect_true(tag + " happy interp == jit lp bits",
+                      same_bits(lp_i, lp_j));
+          for (int k = 0; k < 3 * N; ++k) {
+            expect_true(
+                tag + " happy interp == jit g[" + std::to_string(k) + "] bits",
+                same_bits(g_i[k], g_j[k]));
+          }
+        }
+      }
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -5205,6 +5528,9 @@ int main() {
       {"block_for_fail_lane", test_block_for_fail_lane},
       {"block_simd_parity", test_block_simd_parity},
       {"chunk_reduce_64", test_chunk_reduce_64},
+      {"m2_expanded_block_simd_parity", test_m2_expanded_block_simd_parity},
+      {"m2_speculative_checked_block_loop",
+       test_m2_speculative_checked_block_loop},
   };
   for (const auto& c : cases) {
     const int before = failures;

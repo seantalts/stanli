@@ -182,6 +182,8 @@ enum class UnaryOp : uint16_t {
   Log1m = 29,
   IAbs = 30,
   Table = 31,
+  Digamma = 32,
+  Log1pExp = 33,
   Count_,
 };
 inline constexpr const char* unary_op_name(UnaryOp v) {
@@ -250,6 +252,10 @@ inline constexpr const char* unary_op_name(UnaryOp v) {
       return "IAbs";
     case UnaryOp::Table:
       return "Table";
+    case UnaryOp::Digamma:
+      return "Digamma";
+    case UnaryOp::Log1pExp:
+      return "Log1pExp";
     case UnaryOp::Count_:
       break;
   }
@@ -657,7 +663,7 @@ inline constexpr bool op_legal_in(OpKind kind, StageMask stage) {
 
 static_assert(kCompensated == STANLI_SLR1_OP_COMPENSATED,
               "kCompensated must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_COUNT == 52,
+static_assert(STANLI_JIT_FN_COUNT == 58,
               "JIT_FNS count must match stanli_jit.h");
 static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
               "JIT_SPECIAL must match stanli_jit.h");

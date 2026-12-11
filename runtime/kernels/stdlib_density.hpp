@@ -269,10 +269,51 @@ using PrologueFn = bool (*)(const double* x, double* pre);
   y = Eigen::Map<const Eigen::ArrayXd>(neg, nb).log1p();
 }
 
+// Unchecked (noexcept) 64-lane log1m for FOR_BLOCK SIMD lowering (used only
+// when kMayThrow is cleared).
+[[gnu::noinline]] inline void block_log1m_unchecked(const double* in,
+                                                    double* out,
+                                                    int nb) noexcept {
+#if defined(__x86_64__) && !defined(__AVX2__)
+  for (int i = 0; i < nb; ++i) out[i] = std::log1p(-in[i]);
+#else
+  alignas(64) double neg[kB];
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) neg[i] = -in[i];
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(neg).log1p();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(neg, nb).log1p();
+#endif
+}
+
+[[gnu::noinline]] inline void block_lgamma(const double* in, double* out,
+                                           int nb) noexcept {
+  for (int i = 0; i < nb; ++i) out[i] = stan::math::lgamma(in[i]);
+}
+
+[[gnu::noinline]] inline void block_digamma(const double* in, double* out,
+                                            int nb) noexcept {
+  for (int i = 0; i < nb; ++i) out[i] = stan::math::digamma(in[i]);
+}
+
+[[gnu::noinline]] inline void block_log1p_exp(const double* in, double* out,
+                                              int nb) noexcept {
+  for (int i = 0; i < nb; ++i) out[i] = stan::math::log1p_exp(in[i]);
+}
+
+[[gnu::noinline]] inline void block_inv_logit(const double* in, double* out,
+                                              int nb) noexcept {
+  for (int i = 0; i < nb; ++i) out[i] = stan::math::inv_logit(in[i]);
+}
+
 // erfc of a block's lanes, isolated out of arithmetic loops so the surrounding
 // arithmetic vectorizes under STANLI_LANES.
 [[gnu::noinline]] inline void block_erfc(const double* in, double* out,
-                                         int nb) {
+                                         int nb) noexcept {
   for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
 }
 

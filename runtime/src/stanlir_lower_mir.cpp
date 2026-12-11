@@ -5456,7 +5456,11 @@ Val Lowerer::elementwise_unary(UnaryOp op, uint32_t aux, const Val& a,
   const ValueId x = as_real(a);
   Type t = m_.type(x);
   t.flags &= kStaticVar;
-  r.v = b_.emit1(OpKind::Unary, (uint16_t)op, {x}, t, aux);
+  const uint8_t fl =
+      ((op == UnaryOp::Log1p && aux == kLog1pChecked) || op == UnaryOp::Log1m)
+          ? kMayThrow
+          : 0;
+  r.v = b_.emit1(OpKind::Unary, (uint16_t)op, {x}, t, aux, 0, fl);
   r.is_int = false;
   return r;
 }
@@ -7561,6 +7565,10 @@ Val Lowerer::call(const mir::Expr& e) {
           return elementwise_unary(UnaryOp::Erf, 0, a, false);
         case OP_ERFC:
           return elementwise_unary(UnaryOp::Erfc, 0, a, false);
+        case OP_DIGAMMA:
+          return elementwise_unary(UnaryOp::Digamma, 0, a, false);
+        case OP_LOG1P_EXP:
+          return elementwise_unary(UnaryOp::Log1pExp, 0, a, false);
         default:
           break;
       }
@@ -9167,6 +9175,7 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
             case UnaryOp::Fabs:
             case UnaryOp::InvLogit:
             case UnaryOp::Log1m:
+            case UnaryOp::Log1pExp:
             case UnaryOp::Tanh:
             case UnaryOp::INeg:
             case UnaryOp::IAbs:

@@ -1053,6 +1053,30 @@ inline int32_t ExecT<kBlk, kProf>::exec(OpId oi, const Op& op) {
             stanli::stdlib::block_log1p_unchecked(xv, yv, stanli::stdlib::kB);
             return 0;
           }
+          if (uop == UnaryOp::Log1m) {
+            stanli::stdlib::block_log1m_unchecked(xv, yv, stanli::stdlib::kB);
+            return 0;
+          }
+          if (uop == UnaryOp::Lgamma) {
+            stanli::stdlib::block_lgamma(xv, yv, stanli::stdlib::kB);
+            return 0;
+          }
+          if (uop == UnaryOp::Digamma) {
+            stanli::stdlib::block_digamma(xv, yv, stanli::stdlib::kB);
+            return 0;
+          }
+          if (uop == UnaryOp::Erfc) {
+            stanli::stdlib::block_erfc(xv, yv, stanli::stdlib::kB);
+            return 0;
+          }
+          if (uop == UnaryOp::Log1pExp) {
+            stanli::stdlib::block_log1p_exp(xv, yv, stanli::stdlib::kB);
+            return 0;
+          }
+          if (uop == UnaryOp::InvLogit) {
+            stanli::stdlib::block_inv_logit(xv, yv, stanli::stdlib::kB);
+            return 0;
+          }
         }
       }
       for (int64_t n = 0; n < len; ++n)
@@ -3022,7 +3046,10 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
         if (u != UnaryOp::Neg && u != UnaryOp::Fabs && u != UnaryOp::Sqrt &&
             u != UnaryOp::Square && u != UnaryOp::Inv && u != UnaryOp::INeg &&
             u != UnaryOp::Not && u != UnaryOp::Log && u != UnaryOp::Exp &&
-            !(u == UnaryOp::Log1p && x.aux == 0))
+            !(u == UnaryOp::Log1p && x.aux == 0) && u != UnaryOp::Log1m &&
+            u != UnaryOp::Lgamma && u != UnaryOp::Digamma &&
+            u != UnaryOp::Erfc && u != UnaryOp::Log1pExp &&
+            u != UnaryOp::InvLogit)
           return false;
         body_vals[m.out(x, 0).v] = 1;
         ++n_vals;
@@ -3204,12 +3231,13 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
             if (x.n_in < 4) return false;
             const auto u = (UnaryOp)(x.aux & 0xFFFFu);
             if (u != UnaryOp::Neg && u != UnaryOp::Exp && u != UnaryOp::Log &&
-                u != UnaryOp::Log1p && u != UnaryOp::Sqrt &&
-                u != UnaryOp::Square && u != UnaryOp::Inv &&
-                u != UnaryOp::Fabs && u != UnaryOp::Floor &&
-                u != UnaryOp::Ceil && u != UnaryOp::Trunc &&
-                u != UnaryOp::Round && u != UnaryOp::INeg &&
-                u != UnaryOp::Not && u != UnaryOp::IAbs)
+                u != UnaryOp::Log1p && u != UnaryOp::Log1m &&
+                u != UnaryOp::Lgamma && u != UnaryOp::Log1pExp &&
+                u != UnaryOp::Sqrt && u != UnaryOp::Square &&
+                u != UnaryOp::Inv && u != UnaryOp::Fabs &&
+                u != UnaryOp::Floor && u != UnaryOp::Ceil &&
+                u != UnaryOp::Trunc && u != UnaryOp::Round &&
+                u != UnaryOp::INeg && u != UnaryOp::Not && u != UnaryOp::IAbs)
               return false;
             if (!lens(x, 1, 3) || !reg_dst(m.in(x, 0))) return false;
             break;
@@ -5212,6 +5240,30 @@ extern "C" void jit_block_pow(const double* a, const double* b, double* out,
                               int32_t nb) noexcept {
   stanli::stdlib::block_pow(a, b, out, nb);
 }
+extern "C" void jit_block_log1m(const double* in, double* out,
+                                int32_t nb) noexcept {
+  stanli::stdlib::block_log1m_unchecked(in, out, nb);
+}
+extern "C" void jit_block_lgamma(const double* in, double* out,
+                                 int32_t nb) noexcept {
+  stanli::stdlib::block_lgamma(in, out, nb);
+}
+extern "C" void jit_block_digamma(const double* in, double* out,
+                                  int32_t nb) noexcept {
+  stanli::stdlib::block_digamma(in, out, nb);
+}
+extern "C" void jit_block_erfc(const double* in, double* out,
+                               int32_t nb) noexcept {
+  stanli::stdlib::block_erfc(in, out, nb);
+}
+extern "C" void jit_block_log1p_exp(const double* in, double* out,
+                                    int32_t nb) noexcept {
+  stanli::stdlib::block_log1p_exp(in, out, nb);
+}
+extern "C" void jit_block_inv_logit(const double* in, double* out,
+                                    int32_t nb) noexcept {
+  stanli::stdlib::block_inv_logit(in, out, nb);
+}
 
 template <typename F>
 const void* fn_ptr(F* f) {
@@ -5256,17 +5308,23 @@ STANLI_JIT_CHECK_FN(jit_block_log, stanli_jit_block_unary_fn);
 STANLI_JIT_CHECK_FN(jit_block_exp, stanli_jit_block_unary_fn);
 STANLI_JIT_CHECK_FN(jit_block_log1p, stanli_jit_block_unary_fn);
 STANLI_JIT_CHECK_FN(jit_block_pow, stanli_jit_block_binary_fn);
+STANLI_JIT_CHECK_FN(jit_block_log1m, stanli_jit_block_unary_fn);
+STANLI_JIT_CHECK_FN(jit_block_lgamma, stanli_jit_block_unary_fn);
+STANLI_JIT_CHECK_FN(jit_block_digamma, stanli_jit_block_unary_fn);
+STANLI_JIT_CHECK_FN(jit_block_erfc, stanli_jit_block_unary_fn);
+STANLI_JIT_CHECK_FN(jit_block_log1p_exp, stanli_jit_block_unary_fn);
+STANLI_JIT_CHECK_FN(jit_block_inv_logit, stanli_jit_block_unary_fn);
 #undef STANLI_JIT_CHECK_FN
-static_assert(STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
-                  STANLI_JIT_FN_MESSAGE_SPEC == 33 &&
-                  STANLI_JIT_FN_CALL_KERNEL_DYN == 34 &&
-                  STANLI_JIT_FN_DOT_PULLBACK == 41 &&
-                  STANLI_JIT_FN_BULK_ZERO == 42 &&
-                  STANLI_JIT_FN_BULK_ADD_ADJ == 45 &&
-                  STANLI_JIT_FN_BULK_SCATTER_ADD == 47 &&
-                  STANLI_JIT_FN_BLOCK_LOG == 48 &&
-                  STANLI_JIT_FN_BLOCK_POW == 51 && STANLI_JIT_FN_COUNT == 52,
-              "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
+static_assert(
+    STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
+        STANLI_JIT_FN_MESSAGE_SPEC == 33 &&
+        STANLI_JIT_FN_CALL_KERNEL_DYN == 34 &&
+        STANLI_JIT_FN_DOT_PULLBACK == 41 && STANLI_JIT_FN_BULK_ZERO == 42 &&
+        STANLI_JIT_FN_BULK_ADD_ADJ == 45 &&
+        STANLI_JIT_FN_BULK_SCATTER_ADD == 47 && STANLI_JIT_FN_BLOCK_LOG == 48 &&
+        STANLI_JIT_FN_BLOCK_POW == 51 && STANLI_JIT_FN_BLOCK_LOG1M == 52 &&
+        STANLI_JIT_FN_BLOCK_INV_LOGIT == 57 && STANLI_JIT_FN_COUNT == 58,
+    "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "frame offsets changed: update rust/stanli_jit/src/slr1.rs");
 static_assert(offsetof(stanli_jit_frame_offsets, states) == 29 * 4 &&
@@ -5333,6 +5391,12 @@ extern "C" const void* const* stanli_jit_default_fns() noexcept {
       fn_ptr(&jit_block_log),
       fn_ptr(&jit_block_exp),
       fn_ptr(&jit_block_log1p),
-      fn_ptr(&jit_block_pow)};
+      fn_ptr(&jit_block_pow),
+      fn_ptr(&jit_block_log1m),
+      fn_ptr(&jit_block_lgamma),
+      fn_ptr(&jit_block_digamma),
+      fn_ptr(&jit_block_erfc),
+      fn_ptr(&jit_block_log1p_exp),
+      fn_ptr(&jit_block_inv_logit)};
   return table;
 }

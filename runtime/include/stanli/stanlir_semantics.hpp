@@ -14,6 +14,7 @@
 #include <stan/math/prim/fun/inv_logit.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 #include <stan/math/prim/fun/log1p.hpp>
+#include <stan/math/prim/fun/log1p_exp.hpp>
 #include <stan/math/prim/fun/logit.hpp>
 
 #include <cmath>
@@ -145,6 +146,10 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
     return (double)(v < 0 ? -v : v);
   } else if constexpr (op == UnaryOp::Table) {
     return table_value(aux, x);
+  } else if constexpr (op == UnaryOp::Digamma) {
+    return stan::math::digamma(x);
+  } else if constexpr (op == UnaryOp::Log1pExp) {
+    return stan::math::log1p_exp(x);
   } else {
     (void)aux;
     (void)x;
@@ -218,6 +223,10 @@ inline double unary_value(UnaryOp op, uint32_t aux, double x) {
       return unary_value_of<UnaryOp::IAbs>(aux, x);
     case UnaryOp::Table:
       return unary_value_of<UnaryOp::Table>(aux, x);
+    case UnaryOp::Digamma:
+      return unary_value_of<UnaryOp::Digamma>(aux, x);
+    case UnaryOp::Log1pExp:
+      return unary_value_of<UnaryOp::Log1pExp>(aux, x);
     case UnaryOp::Count_:
       break;
   }
@@ -289,6 +298,10 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
     acc += t * logistic_slope(x, y);
   } else if constexpr (op == UnaryOp::Logit) {
     acc += t / (x - x * x);
+  } else if constexpr (op == UnaryOp::Digamma) {
+    table_pullback(OP_DIGAMMA, x, y, t, acc);
+  } else if constexpr (op == UnaryOp::Log1pExp) {
+    acc += t * stan::math::inv_logit(x);
   }
 }
 
@@ -369,6 +382,12 @@ inline void unary_pullback(UnaryOp op, uint32_t aux, double x, double y,
       break;
     case UnaryOp::Logit:
       unary_pullback_of<UnaryOp::Logit>(aux, x, y, t, acc);
+      break;
+    case UnaryOp::Digamma:
+      unary_pullback_of<UnaryOp::Digamma>(aux, x, y, t, acc);
+      break;
+    case UnaryOp::Log1pExp:
+      unary_pullback_of<UnaryOp::Log1pExp>(aux, x, y, t, acc);
       break;
     default:
       break;

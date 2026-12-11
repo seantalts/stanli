@@ -447,6 +447,52 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx,
 // division-free n * a^(n-1) in backward. Returns the number of ops lowered.
 int pass_lower_pow_int(Module& m, uint32_t fn_idx);
 
+// Specification of one argument check for a single-pass speculative checked
+// loop. `is_bad(b, iv)` emits a branchless scalar I1 condition (nonzero =
+// invalid) for 0-based trip index `iv`. On cold failure, `reject_at(b, iv)`
+// emits the exact Reject op (with 1-based index `iv + 1` and Stan's exact
+// message).
+struct SpeculativeArgCheck {
+  std::function<ValueId(Builder&, ValueId iv)> is_bad;
+  std::function<void(Builder&, ValueId iv)> reject_at;
+};
+
+struct SpeculativeCheckedLoopSpec {
+  ValueId lo;  // inclusive 0-based lower bound (scalar I32)
+  ValueId hi;  // inclusive 0-based upper bound (scalar I32)
+  // Ordered per-argument domain/NaN checks (replayed on the cold path in exact
+  // Stan argument order: arg0[lo..hi], arg1[lo..hi], ...).
+  std::vector<SpeculativeArgCheck> checks;
+  // Optional per-lane outside-support predicate (scalar I1, nonzero = outside
+  // support -> whole density returns -inf with zero adjoints). Empty when the
+  // distribution has full support.
+  std::function<ValueId(Builder&, ValueId iv)> is_outside_support;
+  // Emits the per-lane density contribution (scalar F64) for trip `iv`.
+  // Guarded in the hot loop so invalid / out-of-support lanes never throw or
+  // produce NaN/Inf gradients.
+  std::function<ValueId(Builder&, ValueId iv)> emit_body;
+  // Whether the density contribution depends on parameters (kStaticVar).
+  bool is_var = false;
+  // Optional flags for the post-loop TargetAdd(local_lp) (e.g. kCompensated).
+  uint8_t target_add_flags = 0;
+};
+
+// Emits a single-pass speculative checked loop into `b`'s current region:
+//   1. Single hot For(lo, hi) carrying (local_lp, any_bad [, any_oos]):
+//      computes branchless per-lane badness & optional outside-support flags
+//      and accumulates valid-lane density contributions into local_lp without
+//      touching frame.lp.
+//   2. Cold post-loop check block:
+//      - If (any_bad): runs exact Stan-ordered per-argument loops calling
+//        Reject on the first failing argument's 1-based index & message
+//        (leaving frame.lp untouched).
+//      - Else If (any_oos): TargetAdd(-inf) without referencing local_lp
+//        (automatically keeping local_lp's adjoint seed 0.0 so all parameter
+//        adjoints are 0.0).
+//      - Else: TargetAdd(local_lp).
+void emit_speculative_checked_block_loop(
+    Builder& b, const SpeculativeCheckedLoopSpec& spec);
+
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
 // (already differentiated) are left alone.
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,

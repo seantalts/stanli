@@ -173,7 +173,9 @@ pub mod un {
     pub const LOG1M: u16 = 29;
     pub const IABS: u16 = 30;
     pub const TABLE: u16 = 31;
-    pub const COUNT: u16 = 32;
+    pub const DIGAMMA: u16 = 32;
+    pub const LOG1P_EXP: u16 = 33;
+    pub const COUNT: u16 = 34;
 }
 
 pub mod bin {
@@ -312,7 +314,13 @@ pub mod fns {
     pub const BLOCK_EXP: u32 = 49;
     pub const BLOCK_LOG1P: u32 = 50;
     pub const BLOCK_POW: u32 = 51;
-    pub const COUNT: u32 = 52;
+    pub const BLOCK_LOG1M: u32 = 52;
+    pub const BLOCK_LGAMMA: u32 = 53;
+    pub const BLOCK_DIGAMMA: u32 = 54;
+    pub const BLOCK_ERFC: u32 = 55;
+    pub const BLOCK_LOG1P_EXP: u32 = 56;
+    pub const BLOCK_INV_LOGIT: u32 = 57;
+    pub const COUNT: u32 = 58;
 }
 
 pub mod special {

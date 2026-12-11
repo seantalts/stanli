@@ -665,6 +665,12 @@ fn callouts() -> Vec<usize> {
     t[fns::BLOCK_EXP as usize] = cb_block_exp as BlockUnary as usize;
     t[fns::BLOCK_LOG1P as usize] = cb_block_log1p as BlockUnary as usize;
     t[fns::BLOCK_POW as usize] = cb_block_pow as BlockBinary as usize;
+    t[fns::BLOCK_LOG1M as usize] = cb_block_log1m as BlockUnary as usize;
+    t[fns::BLOCK_LGAMMA as usize] = cb_block_lgamma as BlockUnary as usize;
+    t[fns::BLOCK_DIGAMMA as usize] = cb_block_digamma as BlockUnary as usize;
+    t[fns::BLOCK_ERFC as usize] = cb_block_erfc as BlockUnary as usize;
+    t[fns::BLOCK_LOG1P_EXP as usize] = cb_block_log1p_exp as BlockUnary as usize;
+    t[fns::BLOCK_INV_LOGIT as usize] = cb_block_inv_logit as BlockUnary as usize;
     t
 }
 
@@ -686,6 +692,54 @@ extern "C" fn cb_block_log1p(inp: *const f64, out: *mut f64, nb: i32) {
 extern "C" fn cb_block_pow(a: *const f64, b: *const f64, out: *mut f64, nb: i32) {
     for i in 0..nb as usize {
         unsafe { *out.add(i) = (*a.add(i)).powf(*b.add(i)) };
+    }
+}
+extern "C" fn cb_block_log1m(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        unsafe { *out.add(i) = (-(*inp.add(i))).ln_1p() };
+    }
+}
+extern "C" fn cb_block_lgamma(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        // Simple test stand-in (only used in Rust unit tests without Stan Math).
+        let x = unsafe { *inp.add(i) };
+        unsafe { *out.add(i) = (x - 0.5) * x.ln() - x };
+    }
+}
+extern "C" fn cb_block_digamma(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        // Simple test stand-in (only used in Rust unit tests without Stan Math).
+        let x = unsafe { *inp.add(i) };
+        unsafe { *out.add(i) = x.ln() - 0.5 / x };
+    }
+}
+extern "C" fn cb_block_erfc(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        let x = unsafe { *inp.add(i) };
+        unsafe { *out.add(i) = (-x * x).exp() };
+    }
+}
+extern "C" fn cb_block_log1p_exp(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        let x = unsafe { *inp.add(i) };
+        let y = if x > 0.0 {
+            x + (-x).exp().ln_1p()
+        } else {
+            x.exp().ln_1p()
+        };
+        unsafe { *out.add(i) = y };
+    }
+}
+extern "C" fn cb_block_inv_logit(inp: *const f64, out: *mut f64, nb: i32) {
+    for i in 0..nb as usize {
+        let x = unsafe { *inp.add(i) };
+        let y = if x >= 0.0 {
+            1.0 / (1.0 + (-x).exp())
+        } else {
+            let ex = x.exp();
+            ex / (1.0 + ex)
+        };
+        unsafe { *out.add(i) = y };
     }
 }
 
@@ -1428,7 +1482,7 @@ fn abi_matches_the_header() {
         "} stanli_jit_fn_id;",
         "STANLI_JIT_FN_",
     );
-    let want: [(&str, u32); 53] = [
+    let want: [(&str, u32); 59] = [
         ("CALL_KERNEL", fns::CALL_KERNEL),
         ("TAPE_GROW", fns::TAPE_GROW),
         ("REJECT", fns::REJECT),
@@ -1481,6 +1535,12 @@ fn abi_matches_the_header() {
         ("BLOCK_EXP", fns::BLOCK_EXP),
         ("BLOCK_LOG1P", fns::BLOCK_LOG1P),
         ("BLOCK_POW", fns::BLOCK_POW),
+        ("BLOCK_LOG1M", fns::BLOCK_LOG1M),
+        ("BLOCK_LGAMMA", fns::BLOCK_LGAMMA),
+        ("BLOCK_DIGAMMA", fns::BLOCK_DIGAMMA),
+        ("BLOCK_ERFC", fns::BLOCK_ERFC),
+        ("BLOCK_LOG1P_EXP", fns::BLOCK_LOG1P_EXP),
+        ("BLOCK_INV_LOGIT", fns::BLOCK_INV_LOGIT),
         ("COUNT", fns::COUNT),
     ];
     assert_eq!(ids.len(), want.len());
@@ -5434,4 +5494,219 @@ fn failing_callout_flushes_promoted_adjoints() {
         t2.adj[0], 0.0,
         "promoted adjoint prefix must be flushed on fail"
     );
+}
+
+/// M2 Part 2: Sub-loop register fusion between `BLOCK_*` callouts keeps
+/// intermediate algebraic SSA values in `F64X2` Cranelift registers and only
+/// allocates 512-byte stack tiles for values live across stage boundaries
+/// (callout inputs/outputs and `TargetAdd` operands), preserving bit-exact
+/// parity with scalar lowering.
+#[test]
+fn for_block_simd_subloop_register_fusion_reduces_tiles() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
+    let n = 131usize;
+    let build = |law: u8| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let mu = b.arg(1, n as u32);
+        let sigma = b.arg(1, (n + 1) as u32);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let half = b.konst(-0.5);
+        let one = b.konst(1.0);
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            // Pre-callout algebraic run (5 ops -> only `pos` is live out to BLOCK_LOG!)
+            let xi = b.extract(x, iv);
+            let diff = b.binary(bin::SUB, xi, mu);
+            let z = b.binary(bin::DIV, diff, sigma);
+            let sq = b.unary(un::SQUARE, z);
+            let pos = b.binary(bin::ADD, sq, one);
+            // Barrier: BLOCK_LOG callout
+            let lg = b.unary(un::LOG, pos);
+            // Post-callout algebraic run (4 ops -> only `term` is live out to TargetAdd!)
+            let s1 = b.binary(bin::MUL, half, sq);
+            let s2 = b.binary(bin::SUB, s1, lg);
+            let s3 = b.unary(un::NEG, s2);
+            let term = b.binary(bin::ADD, s3, one);
+            b.target_add(term);
+            vec![]
+        });
+        let loop_oi = b.ops.len() - 1;
+        b.ops[loop_oi].law |= law;
+        b.entries[0] = fwd;
+        b
+    };
+
+    let b_ref = build(0);
+    let b_simd = build(FOR_BLOCK | FOR_CHUNK_REDUCE);
+    let slr_ref = b_ref.serialize(&offsets());
+    let slr_simd = b_simd.serialize(&offsets());
+
+    // Verify 512-byte stack tile count dropped dramatically via sub-loop fusion:
+    // Without fusion: 10 body values + 2 scratch = 12 512-byte slots.
+    // With fusion: `pos` (input to BLOCK_LOG), `sq` (crosses BLOCK_LOG barrier),
+    // `lg` (output of BLOCK_LOG), `term` (TargetAdd) + 2 scratch = 6 slots!
+    let m_simd = crate::slr1::decode(&slr_simd).unwrap();
+    let clif = crate::lower::function_clif(&m_simd, 0, 2).unwrap();
+    let n_512_slots = clif
+        .lines()
+        .filter(|l| l.contains("explicit_slot 512"))
+        .count();
+    assert!(
+        n_512_slots <= 6,
+        "expected <= 6 512-byte stack slots with sub-loop register fusion, got {n_512_slots}:\n{clif}"
+    );
+
+    let mut data = vec![0.0; n + 2];
+    for (k, d) in data[..n].iter_mut().enumerate() {
+        *d = -2.5 + 0.043 * (k as f64);
+    }
+    data[n] = 0.35;
+    data[n + 1] = 1.75;
+
+    let table = callouts();
+    let j_ref = jit(&slr_ref, 2);
+    let j_simd = jit(&slr_simd, 2);
+    let mut t_ref = TestFrame::new(&b_ref, 0, data.clone(), &table);
+    let mut t_simd = TestFrame::new(&b_simd, 0, data, &table);
+    assert_eq!(t_ref.run(&j_ref, 0), 0);
+    assert_eq!(t_simd.run(&j_simd, 0), 0);
+    assert!((t_simd.f.lp - t_ref.f.lp).abs() <= 1e-11 * t_ref.f.lp.abs().max(1.0));
+
+    let b_exact = build(FOR_BLOCK);
+    let slr_exact = b_exact.serialize(&offsets());
+    let j_exact = jit(&slr_exact, 2);
+    let mut t_exact = TestFrame::new(&b_exact, 0, t_ref.data.clone(), &table);
+    assert_eq!(t_exact.run(&j_exact, 0), 0);
+    assert_eq!(
+        t_exact.f.lp.to_bits(),
+        t_ref.f.lp.to_bits(),
+        "fused sub-loop FOR_BLOCK must match scalar bit-for-bit"
+    );
+}
+
+/// M2 Part 1: All new `BLOCK_*` math callouts (`LOG1M`, `LGAMMA`, `DIGAMMA`,
+/// `ERFC`, `LOG1P_EXP`, `INV_LOGIT`) and `AdjAccum::UnaryRule` (`LOG1M`,
+/// `LGAMMA`, `LOG1P_EXP`) lower through `FOR_BLOCK` SIMD and match scalar.
+#[test]
+fn for_block_simd_expanded_block_math_and_pullbacks() {
+    use crate::slr1_gen::{adj, FOR_BLOCK};
+    let n = 131usize;
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.arg(n as i32, 0);
+    let p = b.arg(n as i32, n as u32);
+    let lo = b.konst(0.0);
+    let hi = b.konst((n - 1) as f64);
+    let one = b.konst(1.0);
+    let mut xi_v = 0u32;
+    let mut pi_v = 0u32;
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let xi = b.extract(x, iv);
+        let pi = b.extract(p, iv);
+        xi_v = xi;
+        pi_v = pi;
+        let y_log1m = b.unary(un::LOG1M, pi);
+        let y_lgamma = b.unary(un::LGAMMA, xi);
+        let y_digamma = b.unary(un::DIGAMMA, xi);
+        let y_erfc = b.unary(un::ERFC, xi);
+        let y_l1pe = b.unary(un::LOG1P_EXP, xi);
+        let y_invl = b.unary(un::INV_LOGIT, xi);
+        let s1 = b.binary(bin::ADD, y_log1m, y_lgamma);
+        let s2 = b.binary(bin::ADD, y_digamma, y_erfc);
+        let s3 = b.binary(bin::ADD, y_l1pe, y_invl);
+        let s12 = b.binary(bin::ADD, s1, s2);
+        let sum = b.binary(bin::ADD, s12, s3);
+        b.target_add(sum);
+        b.emit(op::ADJ_ZERO, 0, 0, &[pi], &[], 0, 0, 0);
+        b.emit(op::ADJ_ZERO, 0, 0, &[xi], &[], 0, 0, 0);
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::UNARY_RULE,
+            0,
+            &[pi, pi, y_log1m, one],
+            &[],
+            0,
+            0,
+            un::LOG1M as u32,
+        );
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::UNARY_RULE,
+            0,
+            &[xi, xi, y_lgamma, one],
+            &[],
+            0,
+            0,
+            un::LGAMMA as u32,
+        );
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::UNARY_RULE,
+            0,
+            &[xi, xi, y_l1pe, one],
+            &[],
+            0,
+            0,
+            un::LOG1P_EXP as u32,
+        );
+        let dp = b.scalar();
+        b.emit(op::ADJ_READ, 0, 0, &[pi], &[dp], 0, 0, 0);
+        let dx = b.scalar();
+        b.emit(op::ADJ_READ, 0, 0, &[xi], &[dx], 0, 0, 0);
+        b.emit(op::ADJ_ACCUM, adj::INDEX, 0, &[p, dp, iv], &[], 0, 0, 0);
+        b.emit(op::ADJ_ACCUM, adj::INDEX, 0, &[x, dx, iv], &[], 0, 0, 0);
+        vec![]
+    });
+    let loop_oi = b.ops.len() - 1;
+    b.ops[loop_oi].law |= FOR_BLOCK;
+    b.cells(fwd, &[x, p, xi_v, pi_v]);
+    b.entries[0] = fwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+    assert!(
+        clif.contains("explicit_slot 512"),
+        "expected FOR_BLOCK SIMD lowering for expanded BLOCK_* ops:\n{clif}"
+    );
+
+    let mut data = vec![0.0; 2 * n];
+    for k in 0..n {
+        data[k] = 0.5 + 0.03 * (k as f64);
+        data[n + k] = 0.05 + 0.006 * (k as f64);
+    }
+    extern "C" fn cb_pb(code: u32, x: f64, _y: f64, seed: f64, acc: f64) -> f64 {
+        match (code & 0xFFFF) as u16 {
+            un::LOG1M => acc + seed / (x - 1.0),
+            un::LGAMMA => acc + seed * (x.ln() - 0.5 / x),
+            un::LOG1P_EXP => acc + seed * (1.0 / (1.0 + (-x).exp())),
+            _ => acc,
+        }
+    }
+    let mut table = callouts();
+    table[fns::UNARY_PULLBACK as usize] =
+        cb_pb as extern "C" fn(u32, f64, f64, f64, f64) -> f64 as usize;
+    let j = jit(&slr, 2);
+    let n_adj = b.functions[fwd as usize].n_adj;
+    let mut tf = TestFrame::new(&b, n_adj, data.clone(), &table);
+    assert_eq!(tf.run(&j, 0), 0);
+    assert!(tf.f.lp.is_finite());
+    for k in 0..n {
+        let xv = data[k];
+        let pv = data[n + k];
+        let want_dp = 1.0 / (pv - 1.0);
+        let want_dx = (xv.ln() - 0.5 / xv) + (1.0 / (1.0 + (-xv).exp()));
+        assert!(
+            (tf.adj[n + k] - want_dp).abs() <= 1e-12,
+            "dp[{k}] mismatch: {} vs {want_dp}",
+            tf.adj[n + k]
+        );
+        assert!(
+            (tf.adj[k] - want_dx).abs() <= 1e-12,
+            "dx[{k}] mismatch: {} vs {want_dx}",
+            tf.adj[k]
+        );
+    }
 }

@@ -11396,6 +11396,140 @@ void test_vectorize_strip_mine() {
   }
 }
 
+void test_prove_no_throw_log1p_log1m() {
+  auto count_may_throw_unary = [](const Module& m, uint32_t fn_idx,
+                                  UnaryOp uop) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const ir::Op op = m.op(oi);
+        if (op.kind == OpKind::Unary && (UnaryOp)op.sub == uop &&
+            (op.flags & kMayThrow) != 0)
+          ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(m.functions[fn_idx].body);
+    return n;
+  };
+  auto count_checked_log1p_aux = [](const Module& m, uint32_t fn_idx) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const ir::Op op = m.op(oi);
+        if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log1p &&
+            op.aux == kLog1pChecked)
+          ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(m.functions[fn_idx].body);
+    return n;
+  };
+
+  // 1. Guarded Log1p (x < -1 -> Reject) and bounded Log1p (exp(x),
+  // inv_logit(x))
+  //    clear kMayThrow and kLog1pChecked aux.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId bad = b.cmp(CmpOp::Lt, x, b.constant(-1.0));
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("x < -1");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId y1 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {x},
+                           b.module().type(x), kLog1pChecked, 0, kMayThrow);
+      ValueId e = b.unary(UnaryOp::Exp, x);
+      ValueId y2 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {e},
+                           b.module().type(e), kLog1pChecked, 0, kMayThrow);
+      ValueId il = b.unary(UnaryOp::InvLogit, x);
+      ValueId y3 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {il},
+                           b.module().type(il), kLog1pChecked, 0, kMayThrow);
+      b.target_add(
+          b.binary(BinaryOp::Add, y1, b.binary(BinaryOp::Add, y2, y3)));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw log1p guarded/bounded clears kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 0);
+    expect_true("prove_no_throw log1p guarded/bounded clears kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 0);
+  }
+
+  // 2. Guarded Log1m (x < 0 || x > 1 -> Reject) and bounded Log1m
+  //    (inv_logit(x), -exp(x), exp(-square(x))) clear kMayThrow.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId lo = b.cmp(CmpOp::Lt, x, b.constant(0.0));
+      ValueId hi = b.cmp(CmpOp::Gt, x, b.constant(1.0));
+      ValueId bad = b.binary(BinaryOp::Or, lo, hi);
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("x out of [0,1]");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId y1 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {x},
+                           b.module().type(x), 0, 0, kMayThrow);
+      ValueId il = b.unary(UnaryOp::InvLogit, x);
+      ValueId y2 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {il},
+                           b.module().type(il), 0, 0, kMayThrow);
+      ValueId ne = b.unary(UnaryOp::Neg, b.unary(UnaryOp::Exp, x));
+      ValueId y3 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {ne},
+                           b.module().type(ne), 0, 0, kMayThrow);
+      ValueId en = b.unary(UnaryOp::Exp,
+                           b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, x)));
+      ValueId y4 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {en},
+                           b.module().type(en), 0, 0, kMayThrow);
+      b.target_add(b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, y1, y2),
+                            b.binary(BinaryOp::Add, y3, y4)));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw log1m guarded/bounded clears kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == 0);
+  }
+
+  // 3. Negative controls: unguarded or too-loose guard keeps kMayThrow.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId bad1 = b.cmp(CmpOp::Lt, x, b.constant(-2.0));
+      b.if_else(
+          bad1,
+          [&]() -> std::vector<ValueId> {
+            b.reject("x < -2");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId bad2 = b.cmp(CmpOp::Gt, x, b.constant(2.0));
+      b.if_else(
+          bad2,
+          [&]() -> std::vector<ValueId> {
+            b.reject("x > 2");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId y1 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {x},
+                           b.module().type(x), kLog1pChecked, 0, kMayThrow);
+      ValueId y2 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {x},
+                           b.module().type(x), 0, 0, kMayThrow);
+      b.target_add(b.binary(BinaryOp::Add, y1, y2));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw loose-guard log1p keeps kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 1);
+    expect_true("prove_no_throw loose-guard log1p keeps kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 1);
+    expect_true("prove_no_throw loose-guard log1m keeps kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == 1);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -11491,6 +11625,7 @@ int main() {
       {"hoist_unary_past_gather", test_hoist_unary_past_gather},
       {"lower_pow_int", test_lower_pow_int},
       {"vectorize_strip_mine", test_vectorize_strip_mine},
+      {"prove_no_throw_log1p_log1m", test_prove_no_throw_log1p_log1m},
   };
   for (const auto& c : cases) {
     const int before = failures;

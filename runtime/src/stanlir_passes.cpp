@@ -800,6 +800,188 @@ bool gather_indices_in_range(const Module& m, const FnInfo& I, const Op& op) {
   return ok;
 }
 
+// Proves static lower/upper bounds on scalar/elementwise values (ignoring NaN,
+// since Stan Math's log1p throws only on x < -1 and log1m only on x > 1).
+bool value_satisfies_bound(const Module& m, const FnInfo& I, ValueId v,
+                           bool is_lower, double bound, int depth = 0) {
+  if (depth > 6) return false;
+  if (const double* p = const_data(m, I, v)) {
+    const int64_t n = len(m, v);
+    for (int64_t k = 0; k < n; ++k) {
+      if (is_lower ? (p[k] < bound) : (p[k] > bound)) return false;
+    }
+    return true;
+  }
+  const OpId d = I.def(v);
+  if (!d.valid()) return false;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Unary && op.n_in == 1) {
+    const ValueId a = m.in(op, 0);
+    switch ((UnaryOp)op.sub) {
+      case UnaryOp::Exp:
+        if (is_lower && bound <= 0.0) return true;
+        if (!is_lower && bound >= 1.0)
+          return value_satisfies_bound(m, I, a, false, 0.0, depth + 1);
+        return false;
+      case UnaryOp::Square:
+      case UnaryOp::Fabs:
+      case UnaryOp::Sqrt:
+      case UnaryOp::Log1pExp:
+        return is_lower && bound <= 0.0;
+      case UnaryOp::InvLogit:
+        return (is_lower && bound <= 0.0) || (!is_lower && bound >= 1.0);
+      case UnaryOp::Erf:
+      case UnaryOp::Tanh:
+      case UnaryOp::Sin:
+      case UnaryOp::Cos:
+        return (is_lower && bound <= -1.0) || (!is_lower && bound >= 1.0);
+      case UnaryOp::Expm1:
+        return is_lower && bound <= -1.0;
+      case UnaryOp::Erfc:
+        return (is_lower && bound <= 0.0) || (!is_lower && bound >= 2.0);
+      case UnaryOp::Cosh:
+        return is_lower && bound <= 1.0;
+      case UnaryOp::Neg:
+        return value_satisfies_bound(m, I, a, !is_lower, -bound, depth + 1);
+      default:
+        return false;
+    }
+  }
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    const ValueId a = m.in(op, 0), b = m.in(op, 1);
+    switch ((BinaryOp)op.sub) {
+      case BinaryOp::Add:
+        return (value_satisfies_bound(m, I, a, is_lower, bound, depth + 1) &&
+                value_satisfies_bound(m, I, b, is_lower, 0.0, depth + 1)) ||
+               (value_satisfies_bound(m, I, a, is_lower, 0.0, depth + 1) &&
+                value_satisfies_bound(m, I, b, is_lower, bound, depth + 1));
+      case BinaryOp::Mul:
+      case BinaryOp::Div:
+        if (is_lower && bound <= 0.0) {
+          return (value_satisfies_bound(m, I, a, true, 0.0, depth + 1) &&
+                  value_satisfies_bound(m, I, b, true, 0.0, depth + 1)) ||
+                 (value_satisfies_bound(m, I, a, false, 0.0, depth + 1) &&
+                  value_satisfies_bound(m, I, b, false, 0.0, depth + 1));
+        }
+        return false;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
+bool cond_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
+                        bool want_true, ValueId x, bool is_lower, double bound,
+                        int depth = 0) {
+  if (depth > 8) return false;
+  const OpId d = I.def(cond);
+  if (!d.valid()) return false;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not &&
+      op.n_in == 1)
+    return cond_implies_bound(m, I, m.in(op, 0), !want_true, x, is_lower, bound,
+                              depth + 1);
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    const auto bop = (BinaryOp)op.sub;
+    if (bop == BinaryOp::Or && !want_true)
+      return cond_implies_bound(m, I, m.in(op, 0), false, x, is_lower, bound,
+                                depth + 1) ||
+             cond_implies_bound(m, I, m.in(op, 1), false, x, is_lower, bound,
+                                depth + 1);
+    if (bop == BinaryOp::And && want_true)
+      return cond_implies_bound(m, I, m.in(op, 0), true, x, is_lower, bound,
+                                depth + 1) ||
+             cond_implies_bound(m, I, m.in(op, 1), true, x, is_lower, bound,
+                                depth + 1);
+  }
+  if (op.kind == OpKind::Cmp && op.n_in == 2) {
+    const ValueId lhs = m.in(op, 0), rhs = m.in(op, 1);
+    CmpOp cmp = (CmpOp)op.sub;
+    const double* cp = nullptr;
+    if (lhs == x && len(m, rhs) == 1) {
+      cp = const_data(m, I, rhs);
+    } else if (rhs == x && len(m, lhs) == 1) {
+      cp = const_data(m, I, lhs);
+      switch (cmp) {
+        case CmpOp::Lt:
+          cmp = CmpOp::Gt;
+          break;
+        case CmpOp::Le:
+          cmp = CmpOp::Ge;
+          break;
+        case CmpOp::Gt:
+          cmp = CmpOp::Lt;
+          break;
+        case CmpOp::Ge:
+          cmp = CmpOp::Le;
+          break;
+        default:
+          break;
+      }
+    }
+    if (!cp || std::isnan(*cp)) return false;
+    const double c = *cp;
+    if (is_lower) {
+      if (want_true)
+        return (cmp == CmpOp::Ge || cmp == CmpOp::Gt || cmp == CmpOp::Eq) &&
+               c >= bound;
+      return (cmp == CmpOp::Lt || cmp == CmpOp::Le) && c >= bound;
+    } else {
+      if (want_true)
+        return (cmp == CmpOp::Le || cmp == CmpOp::Lt || cmp == CmpOp::Eq) &&
+               c <= bound;
+      return (cmp == CmpOp::Gt || cmp == CmpOp::Ge) && c <= bound;
+    }
+  }
+  return false;
+}
+
+bool region_always_rejects(const Module& m, RegionId r) {
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::Reject || op.kind == OpKind::FatalError) return true;
+  }
+  return false;
+}
+
+bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                    bool is_lower, double bound) {
+  if (value_satisfies_bound(m, I, x, is_lower, bound)) return true;
+  RegionId cur_r = I.op_region[at_oi.v];
+  uint32_t cur_pos = I.op_pos[at_oi.v];
+  for (int guard = 0; cur_r.valid() && guard < 1 << 16; ++guard) {
+    const auto& rops = m.region(cur_r).ops;
+    for (uint32_t p = 0; p < cur_pos && p < rops.size(); ++p) {
+      const Op g = m.op(rops[p]);
+      if (g.kind == OpKind::If && g.n_in == 1 && g.n_regions == 2) {
+        const ValueId cond = m.in(g, 0);
+        if (region_always_rejects(m, g.region_id(0)) &&
+            cond_implies_bound(m, I, cond, false, x, is_lower, bound))
+          return true;
+        if (region_always_rejects(m, g.region_id(1)) &&
+            cond_implies_bound(m, I, cond, true, x, is_lower, bound))
+          return true;
+      }
+    }
+    const OpId owner = I.region_owner[cur_r.v];
+    if (!owner.valid()) break;
+    const Op oop = m.op(owner);
+    if (oop.kind == OpKind::If && oop.n_in == 1 && oop.n_regions == 2) {
+      const ValueId cond = m.in(oop, 0);
+      if (cur_r == oop.region_id(0) &&
+          cond_implies_bound(m, I, cond, true, x, is_lower, bound))
+        return true;
+      if (cur_r == oop.region_id(1) &&
+          cond_implies_bound(m, I, cond, false, x, is_lower, bound))
+        return true;
+    }
+    cur_r = I.region_parent[cur_r.v];
+    cur_pos = I.op_pos[owner.v];
+  }
+  return false;
+}
+
 int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
   const FnInfo I = analyze(m, fn_idx, false);
   vector<uint8_t> drop(m.num_ops(), 0);
@@ -887,9 +1069,25 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
         ++changed;
         break;
       }
+      case OpKind::Unary: {
+        const auto uop = (UnaryOp)op.sub;
+        if (op.n_in != 1) break;
+        const ValueId x = m.in(op, 0);
+        if (uop == UnaryOp::Log1p &&
+            ((op.flags & kMayThrow) || op.aux == kLog1pChecked) &&
+            prove_bound_at(m, I, oi, x, /*is_lower=*/true, -1.0)) {
+          m.clear_op_flags(oi, kMayThrow);
+          if (op.aux == kLog1pChecked) m.set_op_aux(oi, 0);
+          ++changed;
+        } else if (uop == UnaryOp::Log1m && (op.flags & kMayThrow) &&
+                   prove_bound_at(m, I, oi, x, /*is_lower=*/false, 1.0)) {
+          m.clear_op_flags(oi, kMayThrow);
+          ++changed;
+        }
+        break;
+      }
       case OpKind::Const:
       case OpKind::Arg:
-      case OpKind::Unary:
       case OpKind::Ternary:
       case OpKind::Cmp:
       case OpKind::Select:
@@ -12657,6 +12855,8 @@ bool calls_checked_math(const Op& op) {
           return op.aux == kLog1pChecked;
         case UnaryOp::Log1m:
         case UnaryOp::Lgamma:
+        case UnaryOp::Digamma:
+        case UnaryOp::Log1pExp:
         case UnaryOp::InvLogit:
         case UnaryOp::Logit:
         case UnaryOp::Table:
@@ -15107,6 +15307,116 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
   assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
                         "inline_stdlib_densities");
   return n_inlined;
+}
+
+void emit_speculative_checked_block_loop(
+    Builder& b, const SpeculativeCheckedLoopSpec& spec) {
+  auto const_i1 = [&](bool v) -> ValueId {
+    const uint32_t at = (uint32_t)b.module().pool.size();
+    b.module().pool.push_back(v ? 1.0 : 0.0);
+    Type t = Type::scalar(Elem::I1);
+    t.flags = kData;
+    return b.emit1(OpKind::Const, 0, {}, t, at);
+  };
+  const bool has_oos = static_cast<bool>(spec.is_outside_support);
+  const ValueId init_lp = b.constant(0.0);
+  const ValueId init_bad = const_i1(false);
+  std::vector<ValueId> inits{init_lp, init_bad};
+  if (has_oos) inits.push_back(const_i1(false));
+
+  auto to_i1 = [&](ValueId v) -> ValueId {
+    if (b.module().type(v).elem == Elem::I1) return v;
+    return b.cast(CastOp::ToI1, v);
+  };
+
+  std::vector<ValueId> outs = b.for_loop(
+      spec.lo, spec.hi, inits,
+      [&](ValueId iv,
+          const std::vector<ValueId>& carried) -> std::vector<ValueId> {
+        const ValueId acc_lp = carried[0];
+        const ValueId acc_bad = carried[1];
+        if (spec.is_var) b.module().types[acc_lp.v].flags |= kStaticVar;
+
+        ValueId bad_i = const_i1(false);
+        for (size_t k = 0; k < spec.checks.size(); ++k) {
+          const ValueId ck = to_i1(spec.checks[k].is_bad(b, iv));
+          bad_i = (k == 0) ? ck : b.binary(BinaryOp::Or, bad_i, ck);
+        }
+        const ValueId next_bad = b.binary(BinaryOp::Or, acc_bad, bad_i);
+
+        ValueId oos_i{};
+        ValueId next_oos{};
+        ValueId skip_body = bad_i;
+        if (has_oos) {
+          oos_i = to_i1(spec.is_outside_support(b, iv));
+          next_oos = b.binary(BinaryOp::Or, carried[2], oos_i);
+          skip_body = b.binary(BinaryOp::Or, bad_i, oos_i);
+        }
+
+        // Guard body evaluation so invalid or out-of-support lanes never throw
+        // or introduce NaN/Inf into local_lp or its reverse-mode pullback.
+        std::vector<ValueId> term_v = b.if_else(
+            skip_body,
+            [&]() -> std::vector<ValueId> { return {b.constant(0.0)}; },
+            [&]() -> std::vector<ValueId> { return {spec.emit_body(b, iv)}; });
+        const ValueId term = term_v[0];
+        if (spec.is_var) b.module().types[term.v].flags |= kStaticVar;
+        const ValueId next_lp = b.binary(BinaryOp::Add, acc_lp, term);
+
+        if (has_oos) return {next_lp, next_bad, next_oos};
+        return {next_lp, next_bad};
+      });
+
+  const ValueId local_lp = outs[0];
+  const ValueId any_bad = outs[1];
+  if (spec.is_var) b.module().types[local_lp.v].flags |= kStaticVar;
+
+  auto emit_commit = [&]() {
+    b.emit(OpKind::TargetAdd, 0, {local_lp}, {}, 0, 0,
+           (uint8_t)(kEffect | spec.target_add_flags));
+  };
+
+  b.if_else(
+      any_bad,
+      [&]() -> std::vector<ValueId> {
+        // Cold exact Stan-ordered per-argument check loops:
+        // arg0[lo..hi], then arg1[lo..hi], ...
+        for (const auto& chk : spec.checks) {
+          b.for_loop(spec.lo, spec.hi, {},
+                     [&](ValueId iv,
+                         const std::vector<ValueId>&) -> std::vector<ValueId> {
+                       const ValueId bad_k = to_i1(chk.is_bad(b, iv));
+                       b.if_else(
+                           bad_k,
+                           [&]() -> std::vector<ValueId> {
+                             chk.reject_at(b, iv);
+                             return {};
+                           },
+                           [&]() -> std::vector<ValueId> { return {}; });
+                       return {};
+                     });
+        }
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        if (has_oos) {
+          const ValueId any_oos = outs[2];
+          b.if_else(
+              any_oos,
+              [&]() -> std::vector<ValueId> {
+                b.target_add(
+                    b.constant(-std::numeric_limits<double>::infinity()));
+                return {};
+              },
+              [&]() -> std::vector<ValueId> {
+                emit_commit();
+                return {};
+              });
+        } else {
+          emit_commit();
+        }
+        return {};
+      });
 }
 
 }  // namespace ir
