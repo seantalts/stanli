@@ -6658,6 +6658,43 @@ void test_hoist_unary_past_gather() {
     expect_count("huge-seed active hoist allowed in Fast", hoisted_fast, 1);
   }
 
+  // 3b. Same huge-seed overflow hazard routed through Insert(kInsertRun),
+  //     where the inserted value is the last operand (n_in - 1 == 2).
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(2));
+      const ValueId idx = b.constant_ivec({0, 0, 1, 1});
+      const ValueId g = b.gather(x, idx);
+      const ValueId lg = b.unary(UnaryOp::Log, g);
+      const ValueId c_log6 =
+          b.constant_vec(std::vector<double>(6, std::log(1e308)));
+      const ValueId v = b.insert_run(c_log6, i32(b, 1), lg);
+      const ValueId diff = b.binary(BinaryOp::Sub, v, c_log6);
+      const ValueId c_scale = b.constant_vec(std::vector<double>(6, 1e308));
+      const ValueId prod = b.binary(BinaryOp::Mul, c_scale, diff);
+      b.target_add(b.reduce(ReduceOp::Sum, prod));
+    });
+    Prog after_def = before;
+    const int hoisted_def = pass_hoist_unary_past_gather(
+        after_def.m, after_def.fn, FpMode::Default);
+    expect_count("huge-seed Insert active hoist refused in Default",
+                 hoisted_def, 0);
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(after_def, native, &ran);
+      if (native && !ran) continue;
+      const Outcome out = evaluate(*c, {1e308, 1e308});
+      const std::string tag = native ? "gather_insert_overflow_jit"
+                                     : "gather_insert_overflow_interp";
+      expect_true(tag + ": no throw", !out.threw);
+      expect_true(tag + ": lp == 0", out.lp == 0.0);
+      if (out.grad.size() == 2) {
+        expect_true(tag + ": grad[0] == 2.0", out.grad[0] == 2.0);
+        expect_true(tag + ": grad[1] == 2.0", out.grad[1] == 2.0);
+      }
+    }
+  }
+
   // 4. Inactive source x with huge seed is always safe in FpMode::Default
   //    (no reverse-mode pullback on x), and active x with LogSumExp consumer
   //    (as in ldaK2 / ldaK5) is proven bounded and hoisted in Default.

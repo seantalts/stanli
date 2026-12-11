@@ -11512,8 +11512,11 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           contrib = (k == 0) ? bound_of(m.out(uop, 0), depth + 1) : 0.0;
           break;
         case OpKind::Insert:
-          contrib =
-              (k == 0 || k == 1) ? bound_of(m.out(uop, 0), depth + 1) : 0.0;
+          // Insert operands are (base, idx..., val): only base (0) and the
+          // inserted value (n_in - 1) receive adjoints; index operands do not.
+          contrib = (k == 0 || k + 1 == uop.n_in)
+                        ? bound_of(m.out(uop, 0), depth + 1)
+                        : 0.0;
           break;
         case OpKind::Gather: {
           if (k != 0) {

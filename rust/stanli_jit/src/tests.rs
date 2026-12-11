@@ -788,7 +788,7 @@ impl Drop for Jit {
 fn jit(slr: &[u8], level: u32) -> Jit {
     let opt = Options {
         abi_version: ABI_VERSION,
-        flags: 0,
+        flags: crate::FLAG_VERIFY_IR,
         opt_level: level,
         reserved: 0,
     };
@@ -2856,7 +2856,7 @@ fn broadcast_adjoint_is_summed_in_a_variable() {
 #[test]
 fn scalar_messages_keep_loops_light() {
     let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
-    for (kind, k) in [(op::PRINT, 0), (op::REJECT, 1)] {
+    for (kind, k) in [(op::PRINT, 0), (op::REJECT, 1), (op::FATAL_ERROR, 2)] {
         let mut b = Builder::new();
         b.messages = vec![b"m".to_vec()];
         let fwd = b.begin_function();

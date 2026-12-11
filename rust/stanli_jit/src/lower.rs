@@ -4678,7 +4678,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let at = (8 * (2 * n as usize + k)) as i32;
                     let m = self.vm(v);
                     let x = self.ld(m, Ix::C(0));
-                    self.b.ins().stack_store(F64, x, slot, at);
+                    self.b.ins().stack_store(PTR, x, slot, at);
                     self.b.ins().stack_addr(PTR, slot, at)
                 } else {
                     self.vptr(v)
