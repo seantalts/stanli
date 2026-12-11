@@ -2762,7 +2762,14 @@ void binary_pullback_ref(uint16_t op, uint8_t law, double a, double b, double y,
         ca += p;
       } else {
         const double m = t * y;
-        ca += m * b / a;
+        if (std::fabs(y) < std::numeric_limits<double>::min() && a > 0.0 &&
+            a < 1.0 && std::isfinite(b)) {
+          const double p = std::pow(a, b - 1.0);
+          const double bp = b * p;
+          ca += std::isfinite(bp) ? t * bp : (t * p) * b;
+        } else {
+          ca += m * b / a;
+        }
         cb += m * std::log(a);
       }
       break;
@@ -2890,6 +2897,79 @@ void test_rules() {
                      k, m.adj[k], bits_of(m.adj[k]), want[k], bits_of(want[k]));
     }
   CHECK_EQ_I(bad, 0);
+}
+
+void test_pow_underflow_jit() {
+  // Directly exercise the JIT's pow_rule underflow, subnormal, and
+  // overflow-scale boundary branches.
+  const double sub_y = std::pow(1e-160, 2.0);
+  const double sub_big_a = std::pow(1e155, -2.0);
+  const std::vector<double> as = {0.5, 1e-160, 1e-301, 1e-160, 0.5,
+                                  0.5, 0.0,    0.5,    -2.0,   1e155};
+  const std::vector<double> bs = {1e308, 2.0, 2.0, 1e308, 1e308,
+                                  1e308, 2.0, 0.0, 3.0,   -2.0};
+  const std::vector<double> ys = {0.0, sub_y, 0.0, 0.0,  0.0,
+                                  0.0, 0.0,   1.0, -8.0, sub_big_a};
+  const std::vector<double> ts = {2.0,
+                                  1.0,
+                                  1.0,
+                                  1e-300,
+                                  std::numeric_limits<double>::quiet_NaN(),
+                                  std::numeric_limits<double>::infinity(),
+                                  1.0,
+                                  1.0,
+                                  1.0,
+                                  1e300};
+  const int32_t n = (int32_t)as.size();
+  Slr1Builder b;
+  const uint32_t fn = b.begin_function();
+  const uint32_t a = b.arg(vec(n), 0);
+  const uint32_t e = b.arg(vec(n), (uint32_t)n);
+  const uint32_t y = b.arg(vec(n), 2 * (uint32_t)n);
+  const uint32_t t = b.arg(vec(n), 3 * (uint32_t)n);
+  const uint32_t ca = b.value(vec(n));
+  const uint32_t cb = b.value(vec(n));
+  b.adj(aBinaryRule, {ca, cb, a, e, y, t}, bPow | (1u << 16) | (1u << 17), 0);
+  b.cells(fn, {ca, cb});
+  b.entries[STANLI_JIT_ENTRY_BWD] = fn;
+  Jit j;
+  CHECK_EQ_I(compile(j, b.serialize()), 0);
+  if (j.rc != 0) return;
+  Machine m(b);
+  std::vector<double> data = as;
+  data.insert(data.end(), bs.begin(), bs.end());
+  data.insert(data.end(), ys.begin(), ys.end());
+  data.insert(data.end(), ts.begin(), ts.end());
+  m.set_data(data);
+  std::fill(m.adj.begin(), m.adj.end(), 0.0);
+  std::vector<double> want(m.adj.size(), 0.0);
+  CHECK_EQ_I(run(j, m, STANLI_JIT_ENTRY_BWD), 0);
+  const TFunc& f = b.functions[fn];
+  auto off = [&](uint32_t v, int k) {
+    return (size_t)(f.adj_cell_offset[f.val_to_adj_cell[v]] + k);
+  };
+  for (int k = 0; k < n; ++k) {
+    binary_pullback_ref(bPow, 0, as[k], bs[k], ys[k], ts[k], want[off(ca, k)],
+                        want[off(cb, k)]);
+  }
+  int bad = 0;
+  for (size_t k = 0; k < want.size(); ++k) {
+    if (!same_value(m.adj[k], want[k])) {
+      ++bad;
+      std::fprintf(stderr,
+                   "pow_uf adj[%zu] = %.17g (%016llx), expected %.17g "
+                   "(%016llx)\n",
+                   k, m.adj[k], bits_of(m.adj[k]), want[k], bits_of(want[k]));
+    }
+  }
+  CHECK_EQ_I(bad, 0);
+  // Explicit semantic checks on key boundary lanes.
+  CHECK(m.adj[off(ca, 0)] == 0.0 && m.adj[off(cb, 0)] == 0.0);
+  CHECK(m.adj[off(ca, 1)] == 2e-160);
+  CHECK(m.adj[off(ca, 2)] == 2e-301);
+  CHECK(m.adj[off(ca, 3)] == 0.0 && m.adj[off(cb, 3)] == 0.0);
+  CHECK(std::isnan(m.adj[off(ca, 4)]) && std::isnan(m.adj[off(cb, 4)]));
+  CHECK(std::isnan(m.adj[off(ca, 5)]) && std::isnan(m.adj[off(cb, 5)]));
 }
 
 void test_threads() {
@@ -3313,6 +3393,7 @@ int main(int argc, char** argv) {
   test_containers();
   test_adjoints();
   test_rules();
+  test_pow_underflow_jit();
   test_opt_levels();
   test_threads();
   test_panic_guard();

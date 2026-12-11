@@ -25,6 +25,8 @@ class ParsePrivateHelpersTest(unittest.TestCase):
                 "opcode": "OP_FOO_LPDF",
                 "inline_only": False,
                 "args": ["y", "mu"],
+                "n_int": 0,
+                "no_propto": False,
                 "checks": [1],
                 "bounds": {},
             }

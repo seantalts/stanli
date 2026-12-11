@@ -544,7 +544,6 @@ struct logistic_lpdf_family {
     }
     block_exp(v12, v14, nb);
     block_log1p(v14, v15, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a9 = 0.0;
       [[maybe_unused]] double v24 = 0.0;
@@ -650,7 +649,6 @@ struct logistic_lpdf_family {
     }
     block_exp(v12, v14, nb);
     block_log1p(v14, v15, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a9 = 0.0;
       [[maybe_unused]] double v24 = 0.0;

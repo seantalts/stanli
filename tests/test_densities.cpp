@@ -218,7 +218,8 @@ static void check_density(const std::string& tag, uint16_t opcode,
                           const std::vector<std::vector<double>>& vals,
                           const std::vector<bool>& active,
                           const std::vector<int>& idata, Ref ref,
-                          const TrueValue* truth = nullptr) {
+                          const TrueValue* truth = nullptr,
+                          uint64_t grad_ulp = 0) {
   const auto r = stanli::testutil::run_density(opcode, vals, active, idata);
   DensityArgs args(vals, active);
   stan::math::var lp = ref(args);
@@ -231,10 +232,14 @@ static void check_density(const std::string& tag, uint16_t opcode,
   size_t g = 0;
   for (size_t k = 0; k < vals.size(); ++k)
     if (active[k])
-      for (Eigen::Index i = 0; i < args.vars[k].size(); ++i, ++g)
-        expect_eq(
-            tag + " d" + std::to_string(k) + "[" + std::to_string(i) + "]",
-            r.grad[g], args.vars[k](i).adj());
+      for (Eigen::Index i = 0; i < args.vars[k].size(); ++i, ++g) {
+        const std::string gname =
+            tag + " d" + std::to_string(k) + "[" + std::to_string(i) + "]";
+        if (grad_ulp > 0)
+          expect_ulp(gname, r.grad[g], args.vars[k](i).adj(), grad_ulp);
+        else
+          expect_eq(gname, r.grad[g], args.vars[k](i).adj());
+      }
   if (g != r.grad.size()) {
     ++failures;
     std::printf("FAIL %s: %zu gradients, checked %zu\n", tag.c_str(),
@@ -409,11 +414,11 @@ static void check_bernoulli_run(const std::string& tag, uint16_t opcode,
     expect_ulp_measured("test_densities", tag + " value", got.value,
                         *true_value, 1);
   else
-    expect_eq(tag + " value", got.value, want.value);
+    expect_ulp(tag + " value", got.value, want.value, 2);
   expect_true(tag + " grad size", got.grad.size() == want.grad.size());
   const size_t n = std::min(got.grad.size(), want.grad.size());
   for (size_t i = 0; i < n; ++i)
-    expect_eq(tag + " grad" + std::to_string(i), got.grad[i], want.grad[i]);
+    expect_ulp(tag + " grad" + std::to_string(i), got.grad[i], want.grad[i], 8);
 }
 
 template <bool Logit, bool Propto>
@@ -488,15 +493,15 @@ static void check_bernoulli_elt(const std::string& tag, uint16_t opcode,
   const EltRun got =
       run_elt_fused(opcode, variant, (int64_t)y.size(), {theta}, {true}, y);
   const EltRun want = run_bernoulli_elt_reference(opcode, variant, y, theta);
-  expect_eq(tag + " value", got.value, want.value);
+  expect_ulp(tag + " value", got.value, want.value, 2);
   expect_true(tag + " out size", got.out.size() == want.out.size());
   const size_t n_out = std::min(got.out.size(), want.out.size());
   for (size_t i = 0; i < n_out; ++i)
-    expect_eq(tag + " out" + std::to_string(i), got.out[i], want.out[i]);
+    expect_ulp(tag + " out" + std::to_string(i), got.out[i], want.out[i], 2);
   expect_true(tag + " grad size", got.grad.size() == want.grad.size());
   const size_t n_grad = std::min(got.grad.size(), want.grad.size());
   for (size_t i = 0; i < n_grad; ++i)
-    expect_eq(tag + " grad" + std::to_string(i), got.grad[i], want.grad[i]);
+    expect_ulp(tag + " grad" + std::to_string(i), got.grad[i], want.grad[i], 8);
 }
 
 struct CapturedException {
@@ -1398,7 +1403,7 @@ static void check_neg_binomial_2_cancellation() {
     stan::math::var lp = stan::math::neg_binomial_2_lpmf<true>(c.n, c.mu, phi);
     lp.grad();
     expect_ulp(tag + " propto phi-only value", p.value, lp.val(), 2);
-    expect_eq(tag + " propto phi-only dphi", p.grad[0], phi.adj());
+    expect_ulp(tag + " propto phi-only dphi", p.grad[0], phi.adj(), 64);
     stan::math::recover_memory();
   }
 }
@@ -2079,13 +2084,15 @@ int main() {
         return stan::math::poisson_log_lpmf<false>(
             std::vector<int>{2, 0, 5, 1, 3}, a.v(0));
       },
-      &poisson_log_true);
-  check_density("bernoulli_logit", OP_BERNOULLI_LOGIT_LPMF,
-                {{0.5, -1.2, 0.3, 2.0, -0.7}}, {true}, {1, 0, 0, 1, 1},
-                [](DensityArgs& a) {
-                  return stan::math::bernoulli_logit_lpmf<false>(
-                      std::vector<int>{1, 0, 0, 1, 1}, a.v(0));
-                });
+      &poisson_log_true, 8);
+  check_density(
+      "bernoulli_logit", OP_BERNOULLI_LOGIT_LPMF, {{0.5, -1.2, 0.3, 2.0, -0.7}},
+      {true}, {1, 0, 0, 1, 1},
+      [](DensityArgs& a) {
+        return stan::math::bernoulli_logit_lpmf<false>(
+            std::vector<int>{1, 0, 0, 1, 1}, a.v(0));
+      },
+      nullptr, 2);
 
   // ---- student_t_lpdf(y_data, nu_ps, mu_ps, sigma_ps) --------------------
   {

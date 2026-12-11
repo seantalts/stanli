@@ -241,7 +241,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v20[kB];
     (void)gb;
     block_log(xb[2], v7, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v17 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
@@ -331,7 +330,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v20[kB];
     (void)gb;
     block_log(xb[2], v7, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v17 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
@@ -426,7 +424,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v20[kB];
     (void)gb;
     block_log(xb[2], v7, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v17 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
@@ -516,7 +513,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v20[kB];
     (void)gb;
     block_log(xb[2], v7, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v17 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
@@ -616,7 +612,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v19[kB];
     [[maybe_unused]] alignas(64) double v20[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v17 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
@@ -718,7 +713,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v19[kB];
     [[maybe_unused]] alignas(64) double v20[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v17 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
@@ -859,7 +853,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v7[kB];
     (void)gb;
     block_log(xb[2], v7, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double v10 = 0.0;
@@ -952,7 +945,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v33 * 0x1.0000000000000p-1;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v23 = 0.0;
         [[maybe_unused]] double v27 = 0.0;
@@ -1026,7 +1018,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v25[kB];
     [[maybe_unused]] alignas(64) double v26[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v22 = 0.0;
       [[maybe_unused]] double v24 = 0.0;
@@ -1054,7 +1045,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v33 * 0x1.0000000000000p-1;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v23 = 0.0;
         [[maybe_unused]] double v27 = 0.0;
@@ -1134,7 +1124,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v26[kB];
     (void)gb;
     block_log(xb[0], v12, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v22 = 0.0;
       [[maybe_unused]] double v24 = 0.0;
@@ -1157,7 +1146,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v33 * 0x1.0000000000000p-1;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v23 = 0.0;
         [[maybe_unused]] double v27 = 0.0;
@@ -1473,7 +1461,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v33 * 0x1.0000000000000p-1;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v23 = 0.0;
         [[maybe_unused]] double v27 = 0.0;
@@ -1553,7 +1540,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v25[kB];
     [[maybe_unused]] alignas(64) double v26[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v22 = 0.0;
       [[maybe_unused]] double v24 = 0.0;
@@ -1577,7 +1563,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v33 * 0x1.0000000000000p-1;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v23 = 0.0;
         [[maybe_unused]] double v30 = 0.0;
@@ -1655,7 +1640,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v26[kB];
     (void)gb;
     block_log(xb[0], v12, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v22 = 0.0;
       [[maybe_unused]] double v24 = 0.0;
@@ -1676,7 +1660,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v33 * 0x1.0000000000000p-1;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v23 = 0.0;
         [[maybe_unused]] double v27 = 0.0;
@@ -1750,7 +1733,6 @@ struct scaled_inv_chi_square_lpdf_family {
     (void)gb;
     block_log(xb[2], v7, nb);
     block_log(xb[0], v14, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v25 = 0.0;
       [[maybe_unused]] double v33 = 0.0;
@@ -1781,7 +1763,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v34, gb[2][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v28 = 0.0;
         [[maybe_unused]] double v30 = 0.0;
@@ -1862,7 +1843,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v27[kB];
     (void)gb;
     block_log(xb[2], v7, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v25 = 0.0;
       [[maybe_unused]] double v33 = 0.0;
@@ -1895,7 +1875,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v34, gb[2][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v28 = 0.0;
         [[maybe_unused]] double v30 = 0.0;
@@ -1982,7 +1961,6 @@ struct scaled_inv_chi_square_lpdf_family {
     (void)gb;
     block_log(xb[2], v7, nb);
     block_log(xb[0], v14, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v25 = 0.0;
       [[maybe_unused]] double v33 = 0.0;
@@ -2010,7 +1988,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v34, gb[2][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v28 = 0.0;
         [[maybe_unused]] double v30 = 0.0;
@@ -2095,7 +2072,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v26[kB];
     [[maybe_unused]] alignas(64) double v27[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v25 = 0.0;
       [[maybe_unused]] double v33 = 0.0;
@@ -2129,7 +2105,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v37 * 0x1.0000000000000p-1;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v28 = 0.0;
         [[maybe_unused]] double v30 = 0.0;
@@ -2223,7 +2198,6 @@ struct scaled_inv_chi_square_lpdf_family {
     [[maybe_unused]] alignas(64) double v26[kB];
     [[maybe_unused]] alignas(64) double v27[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v25 = 0.0;
       [[maybe_unused]] double v33 = 0.0;
@@ -2253,7 +2227,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) recip_ovf |= ((std::fabs(v34) > pre[11]) || (std::fabs(v34) < pre[12] && v34 != 0.0)) ? 1 : 0;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v31 = 0.0;
         [[maybe_unused]] double v32 = 0.0;
@@ -2371,7 +2344,6 @@ struct scaled_inv_chi_square_lpdf_family {
     block_log(v8, v9, nb);
     block_log(xb[2], v13, nb);
     block_log(xb[0], v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v41 = 0.0;
       [[maybe_unused]] double v43 = 0.0;
@@ -2386,7 +2358,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, v8[i], 0x1.0000000000000p+0, v19[i], v43, a8[i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v35 = 0.0;
         [[maybe_unused]] double v37 = 0.0;
@@ -2539,7 +2510,6 @@ struct scaled_inv_chi_square_lpdf_family {
       lpb[i] = v30;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v35 = 0.0;
         [[maybe_unused]] double v37 = 0.0;
@@ -2695,7 +2665,6 @@ struct scaled_inv_chi_square_lpdf_family {
     }
     block_log(v8, v9, nb);
     block_log(xb[0], v18, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v22 = 0.0;
       [[maybe_unused]] double v24 = 0.0;
@@ -2834,7 +2803,6 @@ struct scaled_inv_chi_square_lpdf_family {
     }
     block_log(v8, v9, nb);
     block_log(xb[0], v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v41 = 0.0;
       [[maybe_unused]] double v43 = 0.0;
@@ -2849,7 +2817,6 @@ struct scaled_inv_chi_square_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, v8[i], 0x1.0000000000000p+0, v19[i], v43, a8[i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v35 = 0.0;
         [[maybe_unused]] double v37 = 0.0;
@@ -3012,7 +2979,6 @@ struct scaled_inv_chi_square_lpdf_family {
       lpb[i] = v30;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v38 = 0.0;
         [[maybe_unused]] double v39 = 0.0;

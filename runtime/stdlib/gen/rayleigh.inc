@@ -178,7 +178,6 @@ struct rayleigh_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v21;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) gb[0][i] += v16[i];
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v5[i], 1.0, gb[0][i]);
@@ -357,7 +356,6 @@ struct rayleigh_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v21;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) gb[0][i] += v16[i];
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v5[i], 1.0, gb[0][i]);
@@ -409,7 +407,6 @@ struct rayleigh_lpdf_family {
     [[maybe_unused]] alignas(64) double v19[kB];
     (void)gb;
     block_log(xb[1], v5, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v14 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
@@ -603,7 +600,6 @@ struct rayleigh_lpdf_family {
     (void)gb;
     block_log(xb[0], v5, nb);
     block_log(xb[1], v6, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v16 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
@@ -631,7 +627,6 @@ struct rayleigh_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v6[i], v26, gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) gb[0][i] += v20[i];
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v5[i], 1.0, gb[0][i]);

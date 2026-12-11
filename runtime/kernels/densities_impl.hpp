@@ -645,28 +645,18 @@ inline void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
 // densities.cpp can name them without seeing their bodies.
 #define STANLI_DECLARE_FWD(code, fn, ...) void fn##_fwd_gen(KernelCtx&);
 STANLI_GRID_DENSITY_LIST(STANLI_DECLARE_FWD)
-STANLI_INT_DENSITY_LIST(STANLI_DECLARE_FWD)
-STANLI_SCALAR_CDF_LIST(STANLI_DECLARE_FWD)
+STANLI_GRID_CDF_LIST(STANLI_DECLARE_FWD)
 STANLI_INT_CDF_LIST(STANLI_DECLARE_FWD)
 STANLI_TWO_INT_CDF_LIST(STANLI_DECLARE_FWD)
 #undef STANLI_DECLARE_FWD
 
-// The hand-written ones, which predate the lists and are not the same
-// shape (two int groups or a data matrix).
-void poisson_log_fwd(KernelCtx&);
-void bernoulli_logit_fwd(KernelCtx&);
-void bernoulli_fwd(KernelCtx&);
-void poisson_fwd(KernelCtx&);
-void neg_binomial_2_fwd(KernelCtx&);
-void binomial_fwd(KernelCtx&);
-void binomial_logit_fwd(KernelCtx&);
+// The hand-written GLM kernels (fused matrix GEMV/BLAS).
 void bernoulli_logit_glm_fwd(KernelCtx&);
 void bernoulli_logit_glm_bwd(KernelCtx&);
 void poisson_log_glm_fwd(KernelCtx&);
 void poisson_log_glm_bwd(KernelCtx&);
 void neg_binomial_2_log_glm_fwd(KernelCtx&);
 void neg_binomial_2_log_glm_bwd(KernelCtx&);
-void beta_binomial_fwd(KernelCtx&);
 }  // namespace dens
 }  // namespace stanli
 

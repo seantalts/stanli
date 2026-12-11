@@ -5934,20 +5934,6 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec,
                 e.name);
 }
 
-// The payload of a density call in log_prob whose integer arguments are
-// values that the program computes as it runs, such as an outcome y[i]
-// that a rolled loop reads. density_call_plan builds the call's idata once,
-// when the call is lowered; `slots` lists the idata positions that hold an
-// integer argument and the element of input 0 that fills each. The site runs
-// the density's registered kernel on that idata and on inputs 1.. as its
-// inputs 0.., so forward and backward are the kernel's own.
-struct RuntimeOutcomeCall {
-  const Kernel* kernel = nullptr;
-  uint8_t variant = 0;
-  std::vector<int> idata;
-  std::vector<std::pair<int32_t, int32_t>> slots;
-};
-
 // Runs `fn` of the call's kernel on a context with this evaluation's idata.
 // The idata lives on this stack frame, so runners that share the site do
 // not share it.
@@ -5983,8 +5969,13 @@ void run_runtime_outcome(KernelCtx& ctx, bool backward) {
     call.kernel->forward(inner);
 }
 
-void runtime_outcome_fwd(KernelCtx& ctx) { run_runtime_outcome(ctx, false); }
 void runtime_outcome_bwd(KernelCtx& ctx) { run_runtime_outcome(ctx, true); }
+
+}  // namespace
+
+void runtime_outcome_fwd(KernelCtx& ctx) { run_runtime_outcome(ctx, false); }
+
+namespace {
 
 Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
   const DensitySpec* spec = &spec_in;
@@ -6144,6 +6135,8 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
       a.idata.size() != b.idata.size() || args.size() > 5)
     refuse(e.name + ": integer outcomes must be known");
   auto call = std::make_shared<RuntimeOutcomeCall>();
+  call->opcode = spec.opcode;
+  call->n_int = spec.integer_args;
   call->variant = a.variant;
   call->idata = a.idata;
   for (size_t p = 0; p < a.idata.size(); ++p) {

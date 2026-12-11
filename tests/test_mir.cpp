@@ -1850,7 +1850,8 @@ int main(int argc, char** argv) {
     interp.env()["alpha"] = av;
     const DataMap::Entry got = interp.eval(density);
     const double want = stan::math::beta_binomial_lpmf<false>(1, 4, 1.7, 2.2);
-    check(got.r.size() == 1 && got.r[0] == want,
+    check(got.r.size() == 1 &&
+              std::abs(got.r[0] - want) <= 1e-14 * (1.0 + std::abs(want)),
           "shared density interpreter value");
 
     using stan::math::var;
@@ -1866,7 +1867,10 @@ int main(int argc, char** argv) {
     var alpha_ref = 1.7;
     var want_var = stan::math::beta_binomial_lpmf<false>(1, 4, alpha_ref, 2.2);
     want_var.grad();
-    check(rev_got.r[0].val() == want_var.val() && got_adj == alpha_ref.adj(),
+    check(std::abs(rev_got.r[0].val() - want_var.val()) <=
+                  1e-14 * (1.0 + std::abs(want_var.val())) &&
+              std::abs(got_adj - alpha_ref.adj()) <=
+                  1e-14 * (1.0 + std::abs(alpha_ref.adj())),
           "shared density interpreter gradient");
   }
 

@@ -409,7 +409,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v93[i], gb[1][i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -650,7 +649,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v93[i], gb[1][i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -892,7 +890,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, pre[0], v93[i], gb[1][i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -1090,7 +1087,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v79[i];
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v82 = 0.0;
         [[maybe_unused]] double v83 = 0.0;
@@ -1298,7 +1294,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v79[i];
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v82 = 0.0;
         [[maybe_unused]] double v83 = 0.0;
@@ -1359,7 +1354,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) a11[i] += 1.0;
     }
     block_log(xb[0], v10, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v13 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
@@ -1610,7 +1604,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v93[i], gb[1][i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -1851,7 +1844,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v93[i], gb[1][i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -2099,7 +2091,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, pre[0], v93[i], gb[1][i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -2313,7 +2304,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v69, gb[2][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v87 = 0.0;
         [[maybe_unused]] double v88 = 0.0;
@@ -2531,7 +2521,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v69, gb[2][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v87 = 0.0;
         [[maybe_unused]] double v88 = 0.0;
@@ -2756,7 +2745,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) recip_ovf |= ((std::fabs(v69) > pre[2]) || (std::fabs(v69) < pre[3] && v69 != 0.0)) ? 1 : 0;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v87 = 0.0;
         [[maybe_unused]] double v88 = 0.0;
@@ -2976,7 +2964,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) recip_ovf |= ((std::fabs(v69) > pre[19]) || (std::fabs(v69) < pre[20] && v69 != 0.0)) ? 1 : 0;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v88 = 0.0;
         [[maybe_unused]] double v89 = 0.0;
@@ -3207,7 +3194,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v88[i];
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -3222,7 +3208,6 @@ struct frechet_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v95, gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v96 = 0.0;
       [[maybe_unused]] double v97 = 0.0;
@@ -3456,7 +3441,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v88[i];
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -3472,7 +3456,6 @@ struct frechet_lpdf_family {
         if constexpr (kGrad) recip_ovf |= ((std::fabs(v95) > pre[3]) || (std::fabs(v95) < pre[4] && v95 != 0.0)) ? 1 : 0;
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v96 = 0.0;
       [[maybe_unused]] double v97 = 0.0;
@@ -3706,7 +3689,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v88[i];
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -3721,7 +3703,6 @@ struct frechet_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v95, gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v96 = 0.0;
       [[maybe_unused]] double v97 = 0.0;
@@ -3956,7 +3937,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v88[i];
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -3971,7 +3951,6 @@ struct frechet_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v95, gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v96 = 0.0;
       [[maybe_unused]] double v97 = 0.0;
@@ -4207,7 +4186,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v88[i];
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v92 = 0.0;
         [[maybe_unused]] double v93 = 0.0;
@@ -4221,7 +4199,6 @@ struct frechet_lpdf_family {
         if constexpr (kGrad) recip_ovf |= ((std::fabs(v95) > pre[23]) || (std::fabs(v95) < pre[24] && v95 != 0.0)) ? 1 : 0;
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v96 = 0.0;
       [[maybe_unused]] double v97 = 0.0;
@@ -4460,7 +4437,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v88[i];
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v91 = 0.0;
         [[maybe_unused]] double v92 = 0.0;
@@ -4475,7 +4451,6 @@ struct frechet_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v95, gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v96 = 0.0;
       [[maybe_unused]] double v97 = 0.0;
@@ -4718,7 +4693,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v100, gb[1][i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v93 = 0.0;
         [[maybe_unused]] double v94 = 0.0;
@@ -4970,7 +4944,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v100, gb[1][i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v93 = 0.0;
         [[maybe_unused]] double v94 = 0.0;
@@ -5069,7 +5042,6 @@ struct frechet_lpdf_family {
     (void)gb;
     block_log(xb[1], v7, nb);
     block_log(xb[0], v11, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v15 = 0.0;
       [[maybe_unused]] double v17 = 0.0;
@@ -5330,7 +5302,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v100, gb[1][i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v93 = 0.0;
         [[maybe_unused]] double v94 = 0.0;
@@ -5584,7 +5555,6 @@ struct frechet_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v100, gb[1][i], sink);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v94 = 0.0;
         [[maybe_unused]] double v95 = 0.0;

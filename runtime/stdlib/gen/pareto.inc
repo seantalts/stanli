@@ -238,7 +238,6 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) a11[i] += 1.0;
     }
     block_log(xb[0], v10, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v13 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
@@ -302,7 +301,6 @@ struct pareto_lpdf_family {
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a11[kB] = {};
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v13 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
@@ -372,7 +370,6 @@ struct pareto_lpdf_family {
     [[maybe_unused]] alignas(64) double a11[kB] = {};
     (void)gb;
     block_log(xb[0], v10, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v13 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
@@ -422,7 +419,6 @@ struct pareto_lpdf_family {
     [[maybe_unused]] alignas(64) double v7[kB];
     (void)gb;
     block_log(xb[1], v7, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double v10 = 0.0;
@@ -473,7 +469,6 @@ struct pareto_lpdf_family {
     (void)act;
     [[maybe_unused]] int recip_ovf = 0;
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double v10 = 0.0;
@@ -540,7 +535,6 @@ struct pareto_lpdf_family {
     }
     block_log(xb[0], v10, nb);
     block_log(xb[1], v12, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v16 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
@@ -623,7 +617,6 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) v19[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16);
     }
     block_log(xb[1], v12, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       const double v13 = ir::binary_value_of<(ir::BinaryOp)2>(xb[2][i], v12[i]);
@@ -698,7 +691,6 @@ struct pareto_lpdf_family {
     [[maybe_unused]] alignas(64) double v10[kB];
     [[maybe_unused]] alignas(64) double v13[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -711,7 +703,6 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) recip_ovf |= ((std::fabs(v18) > pre[2]) || (std::fabs(v18) < pre[3] && v18 != 0.0)) ? 1 : 0;
     }
     block_log(xb[0], v10, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v16 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
@@ -786,7 +777,6 @@ struct pareto_lpdf_family {
     [[maybe_unused]] int recip_ovf = 0;
     [[maybe_unused]] alignas(64) double v9[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v16 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
@@ -865,7 +855,6 @@ struct pareto_lpdf_family {
     (void)gb;
     block_log(xb[0], v10, nb);
     block_log(xb[1], v12, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v16 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
@@ -933,7 +922,6 @@ struct pareto_lpdf_family {
     block_log(xb[2], v7, nb);
     block_log(xb[0], v11, nb);
     block_log(xb[1], v14, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
@@ -1013,7 +1001,6 @@ struct pareto_lpdf_family {
     (void)gb;
     block_log(xb[2], v7, nb);
     block_log(xb[1], v14, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
@@ -1100,7 +1087,6 @@ struct pareto_lpdf_family {
     (void)gb;
     block_log(xb[2], v7, nb);
     block_log(xb[0], v11, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
@@ -1188,7 +1174,6 @@ struct pareto_lpdf_family {
     [[maybe_unused]] alignas(64) double v10[kB];
     (void)gb;
     block_log(xb[2], v7, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
@@ -1296,7 +1281,6 @@ struct pareto_lpdf_family {
     (void)gb;
     block_log(xb[2], v7, nb);
     block_log(xb[0], v11, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v15 = 0.0;
       [[maybe_unused]] double v17 = 0.0;
@@ -1355,7 +1339,6 @@ struct pareto_lpdf_family {
     (void)gb;
     block_log(xb[2], v7, nb);
     block_log(xb[1], v8, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a10 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
