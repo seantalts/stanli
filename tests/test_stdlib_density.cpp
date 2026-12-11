@@ -1646,16 +1646,23 @@ void test_packet_edges() {
   // subnormal, exp(-1000) and the slope at 30 are 0).
   for (int nb : {1, 4, 7, 64}) {
     alignas(64) double in[64] = {}, out[64] = {};
-    const double exp_vals[] = {-1000.0, -745.0, -709.0, -1.0,
+    // -745.0 is ~0.57 * denorm_min() (true IEEE 754 value = denorm_min();
+    // MSVC UCRT std::exp(-745.0) flushes 1 ULP down to 0.0 while Eigen's
+    // packet exp returns denorm_min()). Comparing against exact IEEE truth
+    // for -745.0 and adding -740.0 (85 * denorm_min()) tests subnormals on
+    // every platform without tripping ulp_near's exact-zero branch on UCRT.
+    const double exp_vals[] = {-1000.0, -745.0, -740.0, -709.0, -1.0,
                                0.0,     1.0,    709.0,  1000.0};
-    for (int i = 0; i < nb; ++i) in[i] = exp_vals[i % 8];
+    for (int i = 0; i < nb; ++i) in[i] = exp_vals[i % 9];
     stanli::stdlib::block_exp(in, out, nb);
     for (int i = 0; i < nb; ++i) {
-      const double want = std::exp(in[i]);
-      check(ulp_near(out[i], want, 2), "block_exp nb=" + std::to_string(nb) +
-                                           " i=" + std::to_string(i) + ": " +
-                                           std::to_string(out[i]) + " want " +
-                                           std::to_string(want));
+      const double want = in[i] == -745.0
+                              ? std::numeric_limits<double>::denorm_min()
+                              : std::exp(in[i]);
+      char msg[128];
+      std::snprintf(msg, sizeof(msg), "block_exp nb=%d i=%d: %.17g want %.17g",
+                    nb, i, out[i], want);
+      check(ulp_near(out[i], want, 2), msg);
     }
     const double log1m_vals[] = {-1e10, -1.0, -0.0, 0.0, 0.5, 1.0 - 1e-12, 1.0};
     for (int i = 0; i < nb; ++i) in[i] = log1m_vals[i % 7];
