@@ -5930,19 +5930,30 @@ AliasClasses build_alias_classes(const Module& m, uint32_t fn_idx,
 // vector op over all T * L elements, and the body reads each trip's slice via
 // Gather(kGatherRun). Preserves exact element values; in Default mode, active
 // invariant scalars (or constant-index Extracts of invariant containers) must
-// have a single use in the loop body (with no conflicting reads of the same
-// alias class/cell) and are spread via Gather + per-trip reversal Gather so
-// reverse AD accumulates in descending trip order and ascending within-trip
-// element order, active external slices require non-overlapping alias-class
-// accesses across the loop body, and active scalar ops are not copied across
-// trips. Ops that may throw or call checked Stan Math functions stay in the
-// loop.
-int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
-                      int64_t* rem_doubles) {
+// have a single use in a top-level loop that does not compensate that cell's
+// adjoint fold (with no conflicting reads of the same alias class/cell) and are
+// spread via OP_GATHER variant 2 (idata = {flat_idx, T, L, grouped}) so reverse
+// AD accumulates in descending trip order and ascending within-trip element
+// order (preserving per-trip sum boundaries when Extract is loop-local), active
+// external slices require non-overlapping alias-class accesses across the loop
+// body, and active scalar ops are not copied across trips. Ops that may throw
+// or call checked Stan Math functions stay in the loop.
+int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
     return 0;
   const AliasClasses alias = build_alias_classes(m, fn_idx, I);
+  const FunctionRole fn_role = m.functions[fn_idx].role;
+  bool in_enclosing_loop = false;
+  for (RegionId r = I.op_region[for_oi.v]; r.valid();
+       r = I.region_parent[r.v]) {
+    const OpId owner = I.region_owner[r.v];
+    if (owner.valid() && (m.op(owner).kind == OpKind::For ||
+                          m.op(owner).kind == OpKind::While)) {
+      in_enclosing_loop = true;
+      break;
+    }
+  }
   const Op fo = m.op(for_oi);
   int64_t lo = 0, hi = 0;
   if ((fo.law & kForReverse) || !for_bounds(m, I, fo, &lo, &hi) || hi < lo ||
@@ -6001,19 +6012,18 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
     return y;
   };
   // Default mode: spread an active invariant scalar (or constant-index Extract
-  // of an invariant container) into a length-(T*L) Gather followed by a
-  // per-trip reversal permutation Gather so reverse AD accumulates in
-  // descending trip order and ascending within-trip element order.
-  using IdxKey = std::pair<int64_t, int64_t>;    // (flat_idx, total_len)
-  using RevKey = std::pair<int64_t, int64_t>;    // (T, L)
-  using CellKey = std::pair<uint32_t, int64_t>;  // (base.v, flat_idx)
-  std::map<IdxKey, ValueId> spread_idx;
-  std::map<RevKey, ValueId> rev_perm_idx;
+  // of an invariant container) into a length-(T*L) OP_GATHER variant-2 kernel
+  // (idata = {flat_idx, T, L, grouped}) so reverse AD accumulates in
+  // descending trip order and ascending within-trip element order, preserving
+  // per-trip reduction boundaries when Extract is loop-local (grouped == 1).
+  using CellKey = std::pair<uint32_t, int64_t>;  // (base_root, flat_idx)
   std::set<CellKey> claimed_cells;
   struct ActiveScalar {
     bool is_spread = false;
     ValueId base;
     int64_t flat_idx = 0;
+    bool grouped = false;
+    KernelSite site;
   };
   const auto check_active_scalar = [&](OpId use_oi, int use_k, ValueId u,
                                        ActiveScalar* out) -> bool {
@@ -6040,6 +6050,18 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
       flat_idx = fi;
       extract_op = d;
     }
+    // Compensation safety guard in Default mode: if ReverseAd would fold
+    // `base`'s adjoint cell with compensated accumulation (enclosing loop,
+    // kRequiresCompensatedAdjoint, or T >= kFoldMinTerms * len(base)), keep
+    // the scalar in the loop so plain accumulation in OP_GATHER variant 2
+    // never diverges from a compensated fold.
+    const OpId base_def = I.def(base);
+    const bool req_comp =
+        fn_role != FunctionRole::Callback && base_def.valid() &&
+        (m.op(base_def).flags & kRequiresCompensatedAdjoint) != 0;
+    if (in_enclosing_loop || req_comp ||
+        folds_compensated(fn_role, T, len(m, base), /*in_loop=*/false))
+      return false;
     const uint32_t base_root = alias.find(base);
     if (claimed_cells.count({base_root, flat_idx})) return false;
     // Single-use-in-loop guard: u's entire Copy/Insert alias class must be
@@ -6071,48 +6093,20 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
     out->is_spread = true;
     out->base = base;
     out->flat_idx = flat_idx;
+    out->grouped = extract_op.valid();
     return true;
   };
-  const auto emit_spread = [&](ValueId base, int64_t flat_idx,
-                               int64_t L) -> ValueId {
+  const auto emit_spread = [&](ActiveScalar& as, int64_t L) -> ValueId {
     const int64_t total_len = T * L;
-    const IdxKey ik{flat_idx, total_len};
-    ValueId iv_const;
-    auto iit = spread_idx.find(ik);
-    if (iit != spread_idx.end()) {
-      iv_const = iit->second;
-    } else {
-      const vector<double> idxs((size_t)total_len, (double)flat_idx);
-      const auto ic =
-          new_const(m, Type::vec((int32_t)total_len, Elem::I32), idxs.data());
-      before.push_back(ic.first);
-      iv_const = ic.second;
-      spread_idx[ik] = iv_const;
-    }
-    const RevKey rk{T, L};
-    ValueId pi_const;
-    auto rit = rev_perm_idx.find(rk);
-    if (rit != rev_perm_idx.end()) {
-      pi_const = rit->second;
-    } else {
-      vector<double> pi((size_t)total_len);
-      for (int64_t t = 0; t < T; ++t)
-        for (int64_t j = 0; j < L; ++j)
-          pi[(size_t)(t * L + j)] = (double)(t * L + (L - 1 - j));
-      const auto pc =
-          new_const(m, Type::vec((int32_t)total_len, Elem::I32), pi.data());
-      before.push_back(pc.first);
-      pi_const = pc.second;
-      rev_perm_idx[rk] = pi_const;
-    }
     Type gt = Type::vec((int32_t)total_len);
-    gt.flags = (uint8_t)(m.type(base).flags & kStaticVar);
-    const ValueId g1 = add_value(m, gt);
-    before.push_back(add_op(m, OpKind::Gather, 0, {base, iv_const}, {g1}));
-    const ValueId g2 = add_value(m, gt);
-    before.push_back(add_op(m, OpKind::Gather, 0, {g1, pi_const}, {g2}));
-    claimed_cells.insert({alias.find(base), flat_idx});
-    return g2;
+    gt.flags = (uint8_t)(m.type(as.base).flags & kStaticVar);
+    const ValueId g = add_value(m, gt);
+    m.sites.push_back(std::move(as.site));
+    before.push_back(add_op(m, OpKind::CallKernel,
+                            (uint16_t)KernelCall::Forward, {as.base}, {g},
+                            (uint32_t)m.sites.size() - 1));
+    claimed_cells.insert({alias.find(as.base), as.flat_idx});
+    return g;
   };
   struct Slice {
     ValueId x;                // the invariant vector (may be updated by whole)
@@ -6288,13 +6282,10 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
       ok = scalars_ok && len(m, u) == 1 && f64(m, u);
     }
     if (!ok || !first) continue;
-    // Phase 1: validate every slice and scalar operand, compute exact double
-    // budget, and check kernel rebinding before mutating Module.
+    // Phase 1: validate every slice and scalar operand and check kernel
+    // rebinding before mutating Module.
     vector<ActiveScalar> active_scalars((size_t)op.n_in);
-    std::set<IdxKey> new_idx_keys;
-    std::set<RevKey> new_rev_keys;
     std::set<CellKey> new_cells;
-    int64_t need_doubles = 0;
     const int64_t total_len = T * L;
     for (int k = 0; ok && k < op.n_in; ++k) {
       const ValueId u = m.in(op, k);
@@ -6309,23 +6300,29 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
       } else {
         ok = check_active_scalar(oi, k, u, &active_scalars[(size_t)k]);
         if (ok) {
-          const auto& as = active_scalars[(size_t)k];
+          auto& as = active_scalars[(size_t)k];
           const CellKey ck{alias.find(as.base), as.flat_idx};
           if (!new_cells.insert(ck).second) {
             ok = false;
             break;
           }
-          const IdxKey ik{as.flat_idx, total_len};
-          if (!spread_idx.count(ik) && new_idx_keys.insert(ik).second)
-            need_doubles += total_len;
-          const RevKey rk{T, L};
-          if (!rev_perm_idx.count(rk) && new_rev_keys.insert(rk).second)
-            need_doubles += total_len;
+          const int64_t base_len = len(m, as.base);
+          if (as.flat_idx < 0 || as.flat_idx >= base_len ||
+              as.flat_idx > INT32_MAX || !fits_i32(base_len) || T > INT32_MAX ||
+              L > INT32_MAX ||
+              !bind_kernel_site(OP_GATHER, /*variant=*/2, {base_len}, total_len,
+                                {(int32_t)as.flat_idx, (int32_t)T, (int32_t)L,
+                                 as.grouped ? 1 : 0},
+                                nullptr, &as.site)) {
+            ok = false;
+            break;
+          }
+          as.site.adjoint_mask = 0x1;
+          as.site.may_throw = false;
         }
       }
     }
     if (!ok) continue;
-    if (rem_doubles && need_doubles > *rem_doubles) continue;
     vector<int64_t> lens;
     lens.reserve((size_t)op.n_in);
     for (int k = 0; k < op.n_in; ++k) {
@@ -6344,14 +6341,12 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
         continue;
     }
     // Phase 2: commit — guaranteed to succeed.
-    if (rem_doubles) *rem_doubles -= need_doubles;
     vector<ValueId> scalar((size_t)op.n_in);
     for (int k = 0; k < op.n_in; ++k) {
       const ValueId u = m.in(op, k);
       if (slices.count(u.v) && len(m, u) == L) continue;
       if (active_scalars[(size_t)k].is_spread) {
-        scalar[(size_t)k] = emit_spread(active_scalars[(size_t)k].base,
-                                        active_scalars[(size_t)k].flat_idx, L);
+        scalar[(size_t)k] = emit_spread(active_scalars[(size_t)k], L);
       } else {
         scalar[(size_t)k] = outside(u, 0);
       }
@@ -6555,18 +6550,21 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
     const double* p = ev.value(out);
     codes.assign(p, p + len(m, out));
   }
+  const AliasClasses alias = build_alias_classes(m, fn_idx, I);
   vector<int32_t> idx;
   idx.reserve(codes.size());
   vector<uint8_t> used(sources.size(), 0);
-  vector<uint8_t> seen((size_t)total, 0);
+  std::set<std::pair<uint32_t, int64_t>> seen_active_cells;
   for (double c : codes) {
     if (!(c >= 0 && c < (double)total) || c != std::trunc(c)) return 0;
     const int64_t e = (int64_t)c;
     size_t s = sources.size() - 1;
     while (offset[s] > e) --s;
-    if (seen[(size_t)e] && opt.fp_mode == FpMode::Default && I.act(sources[s]))
-      return 0;
-    seen[(size_t)e] = 1;
+    if (opt.fp_mode == FpMode::Default && I.act(sources[s])) {
+      const int64_t elem_off = e - offset[s];
+      if (!seen_active_cells.insert({alias.find(sources[s]), elem_off}).second)
+        return 0;
+    }
     idx.push_back((int32_t)e);
     used[s] = 1;
   }
@@ -6966,8 +6964,7 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
     });
     int slice_changes = 0;
     for (auto it = fors.rbegin(); it != fors.rend(); ++it) {
-      const int h =
-          hoist_trip_slices(m, fn_idx, *it, opt.fp_mode, &rem_doubles);
+      const int h = hoist_trip_slices(m, fn_idx, *it, opt.fp_mode);
       if (h) {
         dead_code(m, fn_idx);
         slice_changes += h;
