@@ -5850,3 +5850,83 @@ fn block_simd_indirect_adj_index_unique_dup_and_oob() {
         );
     }
 }
+
+/// Regression for Codex P2: SIMD `CheckIndex` must enforce Stan's 1-based
+/// `[1, size]` range (rejecting 0 and size+1 with scalar parity, accepting 1..=size).
+#[test]
+fn block_simd_check_index_rejects_zero_and_accepts_size() {
+    use crate::slr1_gen::{adj, FOR_BLOCK};
+    let n = 64usize;
+    let build = |lo_v: f64, hi_v: f64, law: u8| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let p = b.arg(n as i32, 0);
+        let lo = b.konst(lo_v);
+        let hi = b.konst(hi_v);
+        let one = b.konst(1.0);
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let checked = b.scalar();
+            b.emit(op::CHECK_INDEX, 0, 0, &[iv], &[checked], 0, 0, n as u32);
+            let idx0 = b.binary(bin::SUB, checked, one);
+            b.emit(op::ADJ_ACCUM, adj::INDEX, 0, &[p, one, idx0], &[], 0, 0, 0);
+            vec![]
+        });
+        let loop_oi = b.ops.len() - 1;
+        b.ops[loop_oi].law |= law;
+        b.cells(fwd, &[p]);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        (b, fwd, slr)
+    };
+    let table = callouts();
+    let run = |b: &Builder, slr: &[u8], level: u32| {
+        let j = jit(slr, level);
+        let mut tf = TestFrame::new(b, b.functions[0].n_adj, vec![0.0; n], &table);
+        let rc = tf.run(&j, 0);
+        (rc, tf)
+    };
+
+    // Case 1: iv in 0..=63 -> lane 0 fails CheckIndex(0, 64) before any write.
+    let (b_simd0, fwd_simd0, slr_simd0) = build(0.0, (n - 1) as f64, FOR_BLOCK);
+    let m0 = crate::slr1::decode(&slr_simd0).unwrap();
+    let clif0 = crate::lower::function_clif(&m0, fwd_simd0, 2).unwrap();
+    assert!(
+        clif0.contains("explicit_slot 512"),
+        "expected 64-lane SIMD lowering for CheckIndex:\n{clif0}"
+    );
+    let (b_sc0, _, slr_sc0) = build(0.0, (n - 1) as f64, 0);
+    let (rc_simd, t_simd) = run(&b_simd0, &slr_simd0, 2);
+    let (rc_sc, t_sc) = run(&b_sc0, &slr_sc0, 0);
+    assert_ne!(rc_simd, 0, "SIMD CheckIndex must reject 0");
+    assert_eq!(rc_simd, rc_sc);
+    assert!(!t_simd.errors.is_empty(), "expected check_index error");
+    assert_eq!(t_simd.errors, t_sc.errors);
+    assert!(
+        t_simd.adj.iter().all(|&a| a == 0.0),
+        "destination must stay untouched when lane 0 fails CheckIndex"
+    );
+
+    // Case 2: iv in 1..=64 -> all 64 lanes valid (including 64 == size).
+    let (b_simd1, _, slr_simd1) = build(1.0, n as f64, FOR_BLOCK);
+    let (b_sc1, _, slr_sc1) = build(1.0, n as f64, 0);
+    let (rc_simd, t_simd) = run(&b_simd1, &slr_simd1, 2);
+    let (rc_sc, t_sc) = run(&b_sc1, &slr_sc1, 0);
+    assert_eq!(rc_simd, 0, "SIMD CheckIndex must accept 1..=64");
+    assert_eq!(rc_sc, 0);
+    assert!(t_simd.errors.is_empty());
+    assert_eq!(t_simd.adj, t_sc.adj);
+    assert!(t_simd.adj.iter().all(|&a| a == 1.0));
+
+    // Case 3: iv in 2..=65 -> lane 63 fails CheckIndex(65, 64), cold_replay commits 2..=64.
+    let (b_simd2, _, slr_simd2) = build(2.0, (n + 1) as f64, FOR_BLOCK);
+    let (b_sc2, _, slr_sc2) = build(2.0, (n + 1) as f64, 0);
+    let (rc_simd, t_simd) = run(&b_simd2, &slr_simd2, 2);
+    let (rc_sc, t_sc) = run(&b_sc2, &slr_sc2, 0);
+    assert_ne!(rc_simd, 0, "SIMD CheckIndex must reject size + 1");
+    assert_eq!(rc_simd, rc_sc);
+    assert!(!t_simd.errors.is_empty(), "expected check_index error");
+    assert_eq!(t_simd.errors, t_sc.errors);
+    assert_eq!(t_simd.adj, t_sc.adj);
+    assert_eq!(t_simd.adj[0], 0.0);
+    assert!(t_simd.adj[1..].iter().all(|&a| a == 1.0));
+}

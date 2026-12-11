@@ -11421,14 +11421,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let y = self.m.output(&o, 0);
                 let size = o.aux as i64;
                 let size_f = self.fconst(size as f64);
-                let zero_f = self.fconst(0.0);
+                let one_f = self.fconst(1.0);
                 let dst_ptr = self.b.ins().stack_addr(PTR, val_slots[&y], 0);
                 self.step_loop(n512, 8, &mut |l, boff| {
                     let Ix::D(boff) = boff else { unreachable!() };
                     let raw = l.block_simd_load_scalar(x, boff, plan, val_slots);
-                    let ge0 = l.b.ins().fcmp(FloatCC::GreaterThanOrEqual, raw, zero_f);
-                    let lt_n = l.b.ins().fcmp(FloatCC::LessThan, raw, size_f);
-                    let ok_rng = l.b.ins().band(ge0, lt_n);
+                    let ge1 = l.b.ins().fcmp(FloatCC::GreaterThanOrEqual, raw, one_f);
+                    let le_n = l.b.ins().fcmp(FloatCC::LessThanOrEqual, raw, size_f);
+                    let ok_rng = l.b.ins().band(ge1, le_n);
                     let ok1 = l.b.create_block();
                     l.b.ins().brif(ok_rng, ok1, &[], cold_replay, &[]);
                     l.b.switch_to_block(ok1);
