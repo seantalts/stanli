@@ -2333,6 +2333,9 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME test_gen_stdlib
+           COMMAND ${Python3_EXECUTABLE} tests/test_gen_stdlib.py
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_interp_oracle
            COMMAND ${Python3_EXECUTABLE} tools/check_interp.py
                    --check $<TARGET_FILE:stanli_check> --jobs 4

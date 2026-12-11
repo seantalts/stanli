@@ -748,19 +748,25 @@ inline double logistic_slope(double u, double y) {
                                     : logistic_slope_from_tail(u);
 }
 
-// Derivative of erfc(x): -2/sqrt(pi) * exp(-x^2), with the rounding error of
-// x^2 put back via Veltkamp-Dekker splitting (no libm fma call on baseline
-// x86-64) so exp(-(x^2 + e)) stays within ~1 ULP for |x| <= 27.
-inline double erfc_slope(double x) {
-  const double x2 = x * x;
-  const double ex = std::exp(-x2);
+// Derivative of erfc(x): -2/sqrt(pi) * exp(-x^2), given precomputed
+// ex = exp(-x^2). For |x| > 2, puts back the rounding error of x^2 via
+// Veltkamp-Dekker splitting (no libm fma call on baseline x86-64) so
+// exp(-(x^2 + e)) stays within ~1 ULP for |x| <= 27.
+inline constexpr double kTwoOverSqrtPi = 1.1283791670955125738961589031215452;
+
+inline double erfc_slope_from_exp(double x, double ex) {
   if (ex == 0.0) return -0.0;
-  if (std::fabs(x) <= 2.0) return -(1.1283791670955125738961589031215452 * ex);
+  if (std::fabs(x) <= 2.0) return -(kTwoOverSqrtPi * ex);
+  const double x2 = x * x;
   const double c = 134217729.0 * x;
   const double xh = c - (c - x);
   const double xl = x - xh;
   const double e = ((xh * xh - x2) + 2.0 * xh * xl) + xl * xl;
-  return -(1.1283791670955125738961589031215452 * (ex * (1.0 - e)));
+  return -(kTwoOverSqrtPi * (ex * (1.0 - e)));
+}
+
+inline double erfc_slope(double x) {
+  return erfc_slope_from_exp(x, std::exp(-(x * x)));
 }
 
 // Scalar unary math, one line each: opcode, kernel, registration, lowering

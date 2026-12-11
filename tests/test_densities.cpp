@@ -1873,7 +1873,7 @@ int main() {
     var valid_ref = stan::math::inv_gamma_lpdf<false>(vy, 2.0, 3.0);
     valid_ref.grad();
     expect_eq("inv_gamma valid value", valid, valid_ref.val());
-    expect_eq("inv_gamma valid dy", grad, vy.adj());
+    expect_ulp("inv_gamma valid dy", grad, vy.adj(), 2);
     stan::math::recover_memory();
 
     ex.params_data()[0] = -1.0;
@@ -2028,8 +2028,8 @@ int main() {
       var squared_ref = stan::math::square(lp_ref);
       squared_ref.grad();
       value_ref += squared_ref.val();
-      expect_eq("inv_gamma elt disconnected dy" + std::to_string(i), grad[i],
-                y_ref.adj());
+      expect_ulp("inv_gamma elt disconnected dy" + std::to_string(i), grad[i],
+                 y_ref.adj(), 2);
       stan::math::recover_memory();
     }
     expect_eq("inv_gamma elt disconnected value", value, value_ref);

@@ -236,8 +236,7 @@ struct exponential_lpdf_family {
       const double v10 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[0])) : 0.0;
       if (act & 0x1u) g[0] += 1.0 * v6;
       if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, x[1], v6, v10, g[1]);
-      const double v11 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)3>(1.0, x[1])) : 0.0;
-      if (act & 0x2u) g[1] += v11;
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v5, 1.0, g[1]);
     } else {
       (void)g;
     }
@@ -256,14 +255,12 @@ struct exponential_lpdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v10 = 0.0;
-      [[maybe_unused]] double v11 = 0.0;
       v6[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[1][i]);
       const double v8 = (v6[i]) * (xb[0][i]) + (v5[i]);
       lpb[i] = v8;
       if constexpr (kGrad) v10 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[0][i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v6[i], v10, gb[1][i]);
-      if constexpr (kGrad) v11 = ir::binary_value_of<(ir::BinaryOp)3>(1.0, xb[1][i]);
-      if constexpr (kGrad) gb[1][i] += v11;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v5[i], 1.0, gb[1][i]);
     }
     if (act & 1u) {
       STANLI_LANES
@@ -282,8 +279,7 @@ struct exponential_lpdf_family {
     if constexpr (kGrad) {
       double a5 = 0.0;
       if (act & 0x2u) a5 += 1.0;
-      const double v7 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)3>(a5, x[1])) : 0.0;
-      if (act & 0x2u) g[1] += v7;
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v5, a5, g[1]);
     } else {
       (void)g;
     }
@@ -301,11 +297,9 @@ struct exponential_lpdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a5 = 0.0;
-      [[maybe_unused]] double v7 = 0.0;
       lpb[i] = v5[i];
       if constexpr (kGrad) a5 += 1.0;
-      if constexpr (kGrad) v7 = ir::binary_value_of<(ir::BinaryOp)3>(a5, xb[1][i]);
-      if constexpr (kGrad) gb[1][i] += v7;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v5[i], a5, gb[1][i]);
     }
   }
   static constexpr int kPre = 1;

@@ -198,8 +198,8 @@ using PrologueFn = bool (*)(const double* x, double* pre);
   for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
 }
 
-// Pullback of erfc(x) over a block's lanes using packet exp(-x^2) and the same
-// Dekker square-error correction as ir::erfc_slope for |x| > 2.
+// Pullback of erfc(x) over a block's lanes using packet exp(-x^2) and the
+// shared erfc_slope_from_exp Dekker square-error correction for |x| > 2.
 [[gnu::noinline]] inline void block_erfc_pullback(const double* x,
                                                   const double* seed,
                                                   double* acc, int nb) {
@@ -211,7 +211,6 @@ using PrologueFn = bool (*)(const double* x, double* pre);
     any_large |= std::fabs(x[i]) > 2.0;
   }
   block_exp(neg_x2, ex, nb);
-  constexpr double kTwoOverSqrtPi = 1.1283791670955125738961589031215452;
   if (!any_large) {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
@@ -221,23 +220,8 @@ using PrologueFn = bool (*)(const double* x, double* pre);
     return;
   }
   STANLI_LANES
-  for (int i = 0; i < nb; ++i) {
-    const double xi = x[i];
-    const double x2 = xi * xi;
-    double slope;
-    if (ex[i] == 0.0) {
-      slope = -0.0;
-    } else if (std::fabs(xi) <= 2.0) {
-      slope = -(kTwoOverSqrtPi * ex[i]);
-    } else {
-      const double c = 134217729.0 * xi;
-      const double xh = c - (c - xi);
-      const double xl = xi - xh;
-      const double e = ((xh * xh - x2) + 2.0 * xh * xl) + xl * xl;
-      slope = -(kTwoOverSqrtPi * (ex[i] * (1.0 - e)));
-    }
-    acc[i] += seed[i] * slope;
-  }
+  for (int i = 0; i < nb; ++i)
+    acc[i] += seed[i] * erfc_slope_from_exp(x[i], ex[i]);
 }
 
 // The sum of a block's first m lanes: Eigen's reduction, a tree over its

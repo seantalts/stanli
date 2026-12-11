@@ -1865,7 +1865,7 @@ class ReverseAd {
   void plan_reciprocals_region(
       RegionId r, const std::unordered_map<uint32_t, ValueId>& ancestor_inv);
   ValueId get_bwd_recip(OpId oi, ValueMap& map);
-  void add_recip_coeff(ValueId x, ValueId factor, ValueId coeff, bool is_div);
+  void add_recip_coeff(ValueId x, ValueId factor, ValueId coeff);
   void flush_recip(ValueId x);
   void flush_recip_cell(ValueId v);
   void flush_all_recips();
@@ -2034,16 +2034,13 @@ class ReverseAd {
   // Cross-forward/reverse reciprocal CSE (non-Callback only).
   std::vector<ValueId> op_recip_;
   std::unordered_map<uint32_t, uint32_t> inplace_linear_site_;
-  std::unordered_map<uint32_t, uint32_t> region_div_count_;
   struct PendingRecip {
     ValueId factor;
     ValueId coeff;
-    bool is_div;
   };
-  // Deferred scalar contributions of the form coeff * r (r = 1/x, is_div=false)
-  // or coeff / x (is_div=true) in the current region, factored as
-  // (sum_i coeff_i) * r or (sum_i coeff_i) / x on flush to avoid
-  // (+inf)+(-inf)=NaN cancellation and redundant divisions/multiplications.
+  // Deferred scalar contributions of the form coeff * r (where r = 1/x is a
+  // dominating primal reciprocal) in the current region, factored as
+  // (sum_i coeff_i) * r on flush.
   std::unordered_map<uint32_t, PendingRecip> pending_recip_;
 };
 
@@ -3323,17 +3320,16 @@ ValueId ReverseAd::get_bwd_recip(OpId oi, ValueMap& map) {
   return op_recip_[oi.v].valid() ? pv(map, op_recip_[oi.v]) : ValueId{};
 }
 
-void ReverseAd::add_recip_coeff(ValueId x, ValueId factor, ValueId coeff,
-                                bool is_div) {
+void ReverseAd::add_recip_coeff(ValueId x, ValueId factor, ValueId coeff) {
   auto it = pending_recip_.find(x.v);
   if (it != pending_recip_.end()) {
-    if (it->second.factor == factor && it->second.is_div == is_div) {
+    if (it->second.factor == factor) {
       it->second.coeff = b_.binary(BinaryOp::Add, it->second.coeff, coeff);
       return;
     }
     flush_recip(x);
   }
-  pending_recip_[x.v] = {factor, coeff, is_div};
+  pending_recip_[x.v] = {factor, coeff};
 }
 
 void ReverseAd::flush_recip(ValueId x) {
@@ -3341,8 +3337,7 @@ void ReverseAd::flush_recip(ValueId x) {
   if (it == pending_recip_.end()) return;
   const PendingRecip pr = it->second;
   pending_recip_.erase(it);
-  const ValueId c = pr.is_div ? b_.binary(BinaryOp::Div, pr.coeff, pr.factor)
-                              : b_.binary(BinaryOp::Mul, pr.coeff, pr.factor);
+  const ValueId c = b_.binary(BinaryOp::Mul, pr.coeff, pr.factor);
   if (va(x))
     contribute(x, c);
   else
@@ -3372,30 +3367,6 @@ void ReverseAd::flush_all_recips() {
 void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
                            ValueMap map, bool skip_owned_zero) {
   const bool repeated = tape_repeated_[r.v] != 0;
-  // Save and restore per-region Bwd reciprocal CSE state across nested
-  // regions so reciprocals emitted in an inner branch/loop never escape,
-  // while reciprocals already emitted in an enclosing region can be reused.
-  struct RecipScope {
-    ReverseAd& ad;
-    std::unordered_map<uint32_t, uint32_t> prev_counts;
-    explicit RecipScope(ReverseAd& a)
-        : ad(a), prev_counts(std::move(a.region_div_count_)) {
-      a.region_div_count_.clear();
-    }
-    ~RecipScope() { ad.region_div_count_ = std::move(prev_counts); }
-  } recip_scope(*this);
-  if (!is_callback()) {
-    for (OpId oi : m_.region(r).ops) {
-      if (!pb_[oi.v] || op_recip_[oi.v].valid()) continue;
-      const Op op = m_.op(oi);
-      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log) {
-        ++region_div_count_[m_.in(op, 0).v];
-      } else if (op.kind == OpKind::Binary &&
-                 (BinaryOp)op.sub == BinaryOp::Div) {
-        ++region_div_count_[m_.in(op, 1).v];
-      }
-    }
-  }
   // A region's reverse may be emitted twice (a While's before region): its
   // values' adjoints start over each time.
   for (OpId oi : m_.region(r).ops) {
@@ -3582,7 +3553,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
         if (m_.type(y).size() == 0) return;
         const ValueId py = P(y);
         if (m_.type(in(0)).size() == 1 && m_.type(py).size() == 1) {
-          add_recip_coeff(in(0), py, neg(mul(seed, py)), false);
+          add_recip_coeff(in(0), py, neg(mul(seed, py)));
           return;
         }
         const ValueId c = neg(mul(mul(seed, py), py));
@@ -3597,7 +3568,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
         const ValueId r = get_bwd_recip(oi, map);
         if (r.valid()) {
           if (m_.type(in(0)).size() == 1 && m_.type(r).size() == 1) {
-            add_recip_coeff(in(0), r, seed, false);
+            add_recip_coeff(in(0), r, seed);
             return;
           }
           const ValueId c = mul(seed, r);
@@ -3605,10 +3576,6 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
             contribute(in(0), c);
           else
             accum(AdjMode::Whole, {in(0), c});
-          return;
-        }
-        if (m_.type(in(0)).size() == 1) {
-          add_recip_coeff(in(0), P(in(0)), seed, true);
           return;
         }
       }
@@ -3649,12 +3616,8 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       if (!is_callback() && vop == BinaryOp::Div) {
         if (m_.type(y).size() == 0) return;
         const ValueId r = get_bwd_recip(oi, map);
-        const bool factor_b =
-            !r.valid() && act(in(1)) && m_.type(in(1)).size() == 1 &&
-            m_.type(y).size() == 1 &&
-            (region_div_count_[in(1).v] >= 2 || pending_recip_.count(in(1).v));
         const ValueId q =
-            (act(in(0)) || (act(in(1)) && !factor_b))
+            (act(in(0)) || act(in(1)))
                 ? (r.valid() ? mul(seed, r)
                              : b_.binary(BinaryOp::Div, seed, P(in(1))))
                 : ValueId{};
@@ -3665,15 +3628,11 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
             accum(AdjMode::Whole, {in(0), q});
         }
         if (act(in(1))) {
-          if (factor_b) {
-            add_recip_coeff(in(1), P(in(1)), neg(mul(P(y), seed)), true);
-          } else {
-            const ValueId db = mul(neg(P(y)), q);
-            if (va(in(1)))
-              contribute(in(1), db);
-            else
-              accum(AdjMode::Whole, {in(1), db});
-          }
+          const ValueId db = mul(neg(P(y)), q);
+          if (va(in(1)))
+            contribute(in(1), db);
+          else
+            accum(AdjMode::Whole, {in(1), db});
         }
         return;
       }

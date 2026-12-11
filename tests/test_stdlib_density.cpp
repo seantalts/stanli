@@ -6,6 +6,7 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include "../runtime/kernels/stdlib_density.hpp"
 
 #include <stan/math.hpp>
 
@@ -613,20 +614,18 @@ struct Worst {
 // call, then one summed call of all the points (the block path) with each
 // element's partials and, elementwise, its value.
 //
-// A kernel written in Stan (runtime/stdlib) is held to the bound at every
-// point. A kernel that instantiates Stan Math is held to the bound or to
-// Stan Math's own distance from the true value, whichever is larger (any
-// value where Stan Math's is not finite): what it inherits is Stan Math's
-// accuracy. Prints, per region, the worst distance from the true value in
-// ULP of it, and the counts of values that are ill-conditioned, over the
-// bound and not finite, for the kernel and for Stan Math.
+// Every kernel is held to the bound against the independent true value at
+// every point, or to at least Stan Math's own finite distance from truth when
+// Stan Math is finite and over the bound. When Stan Math is non-finite, the
+// kernel is still held strictly to the bound against the true value. Prints,
+// per region, the worst distance from the true value in ULP of it, and the
+// counts of values that are ill-conditioned, over the bound and not finite,
+// for the kernel and for Stan Math.
 template <class R>
 void test_accuracy() {
   constexpr int K = R::K;
   const std::string name = R::kName;
   const unsigned all = (1u << K) - 1;
-  const bool stdlib = std::find(std::begin(kStdlibOps), std::end(kStdlibOps),
-                                R::kOp) != std::end(kStdlibOps);
   std::vector<const DensityPoint*> pts;
   for (const auto& p : kDensityPoints)
     if (name == p.family) pts.push_back(&p);
@@ -691,9 +690,9 @@ void test_accuracy() {
       for (int v = 0; v < 2; ++v) {
         const double c = cs[v];
         const double ratio = tier_ratio(ys[v], t, A);
-        const bool ok =
-            verdict(ys[v], t, A) != Verdict::kOver ||
-            (!std::isfinite(c) || std::fabs(ys[v] - t) <= std::fabs(c - t));
+        const bool ok = verdict(ys[v], t, A) != Verdict::kOver ||
+                        (std::isfinite(ys[v]) && std::isfinite(c) &&
+                         std::fabs(ys[v] - t) <= std::fabs(c - t));
         char msg[160];
         std::snprintf(
             msg, sizeof msg,
@@ -860,7 +859,9 @@ void test_ieee_edges() {
     for (const auto& [label, vals] : edges) {
       In in = base;
       in[(size_t)k] = vals;
-      for (unsigned active : {0u, 1u, (1u << K) - 1})
+      std::vector<unsigned> masks = {0u, (1u << K) - 1};
+      for (int m = 0; m < K; ++m) masks.push_back(1u << m);
+      for (unsigned active : masks)
         for (bool propto : {false, true}) {
           const std::string tag =
               name + " ieee arg " + std::to_string(k) + " " + label +
@@ -868,54 +869,154 @@ void test_ieee_edges() {
           const Call got = run_kernel(
               R::kOp, in, DensityMode{(uint8_t)active, false, propto});
           const Call want = stan_call<R>(in, active, propto);
-          // Require exact error and lp agreement, and compare EVERY finite
-          // active Stan Math derivative (no broad full-active waiver). Narrow
-          // per-(family, edge, component) exceptions are documented below.
-          const bool stan_sub_recip_nan =
-              std::string(label) == "+sub_recip" && k == 2 &&
-              want.error.empty() && std::isnan(want.lp) &&
-              (name == "exp_mod_normal" || name == "skew_normal" ||
-               name == "skew_double_exponential" ||
-               name == "double_exponential" || name == "logistic" ||
-               name == "gumbel");
-          const bool pareto2_lambda_sub = name == "pareto_type_2" && k == 2 &&
-                                          (std::string(label) == "+sub" ||
-                                           std::string(label) == "+sub_recip");
           bool ok = same_call(got, want, active);
-          if (!ok && stan_sub_recip_nan) {
-            // Stan Math multiplies by inv(1e-309) = +inf and produces 0 * inf =
-            // NaN; our stdlib preserves division and keeps the exact finite lp.
-            ok = got.error.empty() && std::isfinite(got.lp);
-          } else if (!ok && got.error.empty() && want.error.empty() &&
-                     close(got.lp, want.lp, 1e-13)) {
-            ok = true;
-            for (size_t j = 0; j < want.grad.size() && ok; ++j) {
-              if (!((active >> j) & 1)) continue;
-              for (size_t i = 0; i < want.grad[j].size() && ok; ++i) {
-                const double wg = want.grad[j][i], gg = got.grad[j][i];
-                if (pareto2_lambda_sub && want.lp == -INFINITY) {
-                  // At lambda <= 1e-308, (y - mu) / lambda overflows to +inf so
-                  // lp = -inf; reverse AD through log1p(+inf) yields 0 for
-                  // d/dy, d/dmu and NaN for d/dlambda, while Stan Math's
-                  // analytic -(1+alpha)/(lambda+y-mu) skips the ratio.
-                  if (j == 0 || j == 1)
-                    ok = (gg == 0.0);
-                  else if (j == 2)
-                    ok = std::isnan(gg);
-                  else
-                    ok = (gg == wg);
-                } else if (std::isfinite(wg)) {
-                  ok = close(gg, wg, 1e-12);
-                } else if (std::isnan(wg)) {
-                  // Stan Math's own partial is NaN (e.g. exp_mod_normal at
-                  // sigma=1e-308, scaled_inv_chi_square/loglogistic/rayleigh at
-                  // subnormal scale/y): exact finite or signed-inf is strictly
-                  // better.
-                  ok = std::isnan(gg) || std::isfinite(gg) || std::isinf(gg);
-                } else {
-                  ok = (gg == wg) || (want.lp == -INFINITY && std::isnan(gg));
-                }
+          if (!ok && got.error.empty() && want.error.empty()) {
+            const std::string lbl(label);
+            auto check_grads = [&](auto component_ok) {
+              for (size_t j = 0; j < want.grad.size(); ++j) {
+                if (!((active >> j) & 1)) continue;
+                for (size_t i = 0; i < want.grad[j].size(); ++i)
+                  if (!component_ok(j, got.grad[j][i], want.grad[j][i]))
+                    return false;
               }
+              return true;
+            };
+            // Narrow, component-specific exceptions where Stan Math produces
+            // NaN or overflows while stdlib computes exact finite/analytic
+            // values (or where extreme subnormal power/log-inv overflow yields
+            // inf - inf = NaN on a single named component).
+            if (name == "exp_mod_normal" && k == 2 && lbl == "+sub") {
+              // Stan Math's d/dsigma is NaN at sigma=1e-308; exact analytic
+              // limit at y==mu is -lambda * sqrt(2/pi).
+              const double want_ds = -base[3][0] * std::sqrt(2.0 / M_PI);
+              ok = close(got.lp, want.lp, 1e-13) &&
+                   check_grads([&](size_t j, double gg, double wg) {
+                     return j == 2 ? close(gg, want_ds, 1e-11)
+                                   : close(gg, wg, 1e-12);
+                   });
+            } else if (name == "exp_mod_normal" && k == 2 &&
+                       lbl == "+sub_recip") {
+              // Stan Math computes inv(1e-309)=+inf -> 0*inf=NaN.
+              // Analytic lp at y==mu is log(lambda) - log(2) (or 0 if propto
+              // drops lambda/const).
+              const double lam = base[3][0];
+              const double want_lp = propto
+                                         ? ((active & 8u) ? std::log(lam) : 0.0)
+                                         : (std::log(lam) - std::log(2.0));
+              ok = close(got.lp, want_lp, 1e-11) &&
+                   check_grads([&](size_t j, double gg, double) {
+                     if (j == 0) return gg == INFINITY;
+                     if (j == 1) return gg == -INFINITY;
+                     if (j == 2) return std::isnan(gg);
+                     return close(gg, 1.0 / lam, 1e-12);
+                   });
+            } else if (name == "skew_normal" && k == 2 && lbl == "+sub_recip") {
+              // Stan Math computes inv(1e-309)=+inf -> NaN; exact lp at y==mu
+              // is -0.5*log(2*pi) - log(sigma) with grad [0, 0, -inf, 0].
+              const double want_lp =
+                  propto ? ((active & 4u) ? -std::log(sub_recip) : 0.0)
+                         : (-0.5 * std::log(2.0 * M_PI) - std::log(sub_recip));
+              ok = close(got.lp, want_lp, 1e-11) &&
+                   check_grads([&](size_t j, double gg, double) {
+                     return j == 2 ? gg == -INFINITY : gg == 0.0;
+                   });
+            } else if (name == "skew_double_exponential" && k == 2 &&
+                       lbl == "+sub_recip") {
+              const double tau = base[3][0];
+              const double want_lp =
+                  propto ? (((active & 4u) ? -std::log(sub_recip) : 0.0) +
+                            ((active & 8u) ? std::log(tau * (1.0 - tau)) : 0.0))
+                         : (std::log(2.0) + std::log(tau * (1.0 - tau)) -
+                            std::log(sub_recip));
+              ok = close(got.lp, want_lp, 1e-11) &&
+                   check_grads([&](size_t j, double gg, double) {
+                     return j == 2 ? std::isnan(gg) : gg == 0.0;
+                   });
+            } else if (name == "double_exponential" && k == 2 &&
+                       lbl == "+sub_recip") {
+              const double want_lp =
+                  propto ? ((active & 4u) ? -std::log(sub_recip) : 0.0)
+                         : (-std::log(2.0) - std::log(sub_recip));
+              ok = close(got.lp, want_lp, 1e-11) &&
+                   check_grads([&](size_t j, double gg, double) {
+                     return j == 2 ? std::isnan(gg) : gg == 0.0;
+                   });
+            } else if (name == "logistic" && k == 2 && lbl == "+sub_recip") {
+              const double want_lp =
+                  propto ? (((active & 4u) ? -std::log(sub_recip) : 0.0) +
+                            ((active & 7u) ? -2.0 * std::log(2.0) : 0.0))
+                         : (-std::log(sub_recip) - 2.0 * std::log(2.0));
+              ok = close(got.lp, want_lp, 1e-11) &&
+                   check_grads([&](size_t j, double gg, double) {
+                     return j == 2 ? gg == -INFINITY : gg == 0.0;
+                   });
+            } else if (name == "gumbel" && k == 2 && lbl == "+sub_recip") {
+              const double want_lp =
+                  propto ? (((active & 4u) ? -std::log(sub_recip) : 0.0) +
+                            ((active & 7u) ? -1.0 : 0.0))
+                         : (-std::log(sub_recip) - 1.0);
+              ok = close(got.lp, want_lp, 1e-11) &&
+                   check_grads([&](size_t j, double gg, double) {
+                     return j == 2 ? gg == -INFINITY : gg == 0.0;
+                   });
+            } else if (name == "loglogistic" && k == 0 && lbl == "+sub_recip") {
+              // Stan Math gives dy=NaN; exact analytic derivative (beta-1)/y =
+              // +inf.
+              ok = close(got.lp, want.lp, 1e-13) &&
+                   check_grads([&](size_t j, double gg, double wg) {
+                     return j == 0 ? gg == INFINITY : close(gg, wg, 1e-12);
+                   });
+            } else if (name == "pareto_type_2" && ((k == 0 && lbl == "+inf") ||
+                                                   (k == 1 && lbl == "-inf"))) {
+              // Stan Math gives d/dlambda = NaN; exact limit is alpha / lambda.
+              const double want_dl = base[3][0] / base[2][0];
+              ok = got.lp == -INFINITY && want.lp == -INFINITY &&
+                   check_grads([&](size_t j, double gg, double wg) {
+                     return j == 2 ? close(gg, want_dl, 1e-11)
+                                   : close(gg, wg, 1e-12);
+                   });
+            } else if (name == "pareto_type_2" && k == 2 &&
+                       (lbl == "+sub" || lbl == "+sub_recip")) {
+              // Stan Math overflows (y-mu)/lambda to +inf -> lp = -inf; stdlib
+              // uses log(lambda+d) - log(lambda) for exact finite lp and
+              // exact analytic dy, dmu, dalpha.
+              const double d = base[0][0] - base[1][0];
+              const double lam = lbl == "+sub" ? sub : sub_recip;
+              const double a = base[3][0];
+              const double log_ratio = std::log(lam + d) - std::log(lam);
+              const double want_lp =
+                  propto
+                      ? (((active & 8u) ? std::log(a) : 0.0) +
+                         ((active & 4u) ? -std::log(lam) : 0.0) +
+                         ((active & 15u) ? -(a + 1.0) * log_ratio : 0.0))
+                      : (std::log(a) - std::log(lam) - (a + 1.0) * log_ratio);
+              const double want_dy = -(a + 1.0) / (lam + d);
+              const double want_da = 1.0 / a - log_ratio;
+              ok = close(got.lp, want_lp, 1e-11) &&
+                   check_grads([&](size_t j, double gg, double) {
+                     if (j == 0) return close(gg, want_dy, 1e-12);
+                     if (j == 1) return close(gg, -want_dy, 1e-12);
+                     if (j == 2)
+                       return lbl == "+sub" ? gg == INFINITY : std::isnan(gg);
+                     return close(gg, want_da, 1e-11);
+                   });
+            } else if ((name == "inv_gamma" || name == "inv_chi_square") &&
+                       k == 0 && (lbl == "+sub" || lbl == "+sub_recip")) {
+              // Sum of -(alpha+1)/y (-inf) and +beta/y^2 (+inf) gives dy = NaN.
+              ok = close(got.lp, want.lp, 1e-12) &&
+                   check_grads([&](size_t j, double gg, double wg) {
+                     return j == 0 ? std::isnan(gg) : close(gg, wg, 1e-12);
+                   });
+            } else if (((name == "weibull" && k == 2) ||
+                        (name == "frechet" && k == 0)) &&
+                       (lbl == "+sub" || lbl == "+sub_recip")) {
+              // Power overflow (p = +inf, lp = -inf): FMA correction pullback
+              // yields NaN on y/scale (and alpha at +sub_recip where z = +inf).
+              ok = got.lp == -INFINITY && want.lp == -INFINITY &&
+                   check_grads([&](size_t j, double gg, double wg) {
+                     if (j == 0 || j == 2) return std::isnan(gg);
+                     return lbl == "+sub_recip" ? std::isnan(gg) : gg == wg;
+                   });
             }
           }
           check(ok, tag + ": " + show(got) + " want " + show(want));
@@ -963,9 +1064,9 @@ void test_overflow_to_neg_inf() {
       {"exp_mod_normal right tail overflow",
        OP_EXP_MOD_NORMAL_LPDF,
        {{1e300}, {0.0}, {1.0}, {1e20}}},
-      {"pareto_type_2 (y-mu)/lambda overflow",
+      {"pareto_type_2 y-mu overflow",
        OP_PARETO_TYPE_2_LPDF,
-       {{1e308}, {0.0}, {1e-10}, {2.0}}},
+       {{1e308}, {-1e308}, {1.0}, {2.0}}},
       {"double_exponential |y-mu|/sigma overflow",
        OP_DOUBLE_EXP_LPDF,
        {{1e300}, {0.0}, {1e-20}}},
@@ -1110,22 +1211,232 @@ void test_subnormal_and_large_scale() {
        NAN},
   };
   for (const auto& c : cases) {
-    // Scalar call (N = 1).
-    const Call got = run_kernel(c.op, c.in, DensityMode{0, false, false});
-    check(got.error.empty() && std::isfinite(got.lp),
-          std::string(c.name) + " scalar finite: " + show(got));
-    if (!std::isnan(c.want_lp))
-      check(close(got.lp, c.want_lp, 1e-11),
-            std::string(c.name) + " scalar value: " + show(got));
-    // Vector call (N = 8, first arg vector, remaining args scalar) to exercise
-    // prologue reciprocal fallback on scalar denominators.
-    if (std::isfinite(8.0 * got.lp)) {
-      In vec = c.in;
-      vec[0].assign(8, c.in[0][0]);
-      const Call vgot = run_kernel(c.op, vec, DensityMode{0, false, false});
-      check(vgot.error.empty() && std::isfinite(vgot.lp) &&
-                close(vgot.lp, 8.0 * got.lp, 1e-12),
-            std::string(c.name) + " vector finite: " + show(vgot));
+    const unsigned K = (unsigned)c.in.size();
+    const unsigned all = (1u << K) - 1;
+    for (unsigned active : {0u, 1u, all}) {
+      // Scalar call (N = 1).
+      const Call got =
+          run_kernel(c.op, c.in, DensityMode{(uint8_t)active, false, false});
+      check(got.error.empty() && std::isfinite(got.lp),
+            std::string(c.name) + " act=" + std::to_string(active) +
+                " scalar finite: " + show(got));
+      if (!std::isnan(c.want_lp))
+        check(close(got.lp, c.want_lp, 1e-11),
+              std::string(c.name) + " act=" + std::to_string(active) +
+                  " scalar value: " + show(got));
+      // Vector call (N = 8, first arg vector, remaining args scalar) to
+      // exercise prologue reciprocal fallback on scalar denominators.
+      if (std::isfinite(8.0 * got.lp)) {
+        In vec = c.in;
+        vec[0].assign(8, c.in[0][0]);
+        const Call vgot =
+            run_kernel(c.op, vec, DensityMode{(uint8_t)active, false, false});
+        check(vgot.error.empty() && std::isfinite(vgot.lp) &&
+                  close(vgot.lp, 8.0 * got.lp, 1e-12),
+              std::string(c.name) + " act=" + std::to_string(active) +
+                  " vector finite: " + show(vgot));
+      }
+    }
+  }
+}
+
+void test_codex_regressions() {
+  // 1. Scalar-denominator reciprocal hoisting must not overflow where a / b is
+  //    finite (a = 4.196423646320406e307, b = 0.23343381386622516 -> a/b =
+  //    DBL_MAX but a*(1/b) = +inf). Scalar and expanded-vector scale must
+  //    agree.
+  const double a = 4.196423646320406e307;
+  const double b = 0.23343381386622516;
+  for (uint16_t op : {OP_GUMBEL_LPDF, OP_LOGISTIC_LPDF, OP_DOUBLE_EXP_LPDF}) {
+    const In sc = {{a, 0.0}, {0.0}, {b}};
+    const In vc = {{a, 0.0}, {0.0}, {b, b}};
+    for (unsigned active : {0u, 1u, 7u}) {
+      const Call gs =
+          run_kernel(op, sc, DensityMode{(uint8_t)active, false, false});
+      const Call gv =
+          run_kernel(op, vc, DensityMode{(uint8_t)active, false, false});
+      check(gs.error.empty() && gv.error.empty(),
+            "recip_ovf op=" + std::to_string(op) + " runs");
+      check(std::isfinite(gs.lp) && std::isfinite(gv.lp) &&
+                close(gs.lp, gv.lp, 1e-13),
+            "recip_ovf op=" + std::to_string(op) +
+                " act=" + std::to_string(active) + " lp: " + show(gs) + " vs " +
+                show(gv));
+    }
+  }
+  // 2. Frechet and skew_normal must not clip finite operands at 1e308.
+  {
+    const In f_sc = {{1.7e308}, {2.0}, {1.7e308}};
+    const In f_vc = {{1.7e308, 1.7e308}, {2.0}, {1.7e308}};
+    const double want = -710.0336897126683;
+    const Call gs =
+        run_kernel(OP_FRECHET_LPDF, f_sc, DensityMode{7, false, false});
+    const Call gv =
+        run_kernel(OP_FRECHET_LPDF, f_vc, DensityMode{7, false, false});
+    check(gs.error.empty() && close(gs.lp, want, 1e-12),
+          "frechet 1.7e308 scalar: " + show(gs));
+    check(gv.error.empty() && close(gv.lp, 2.0 * want, 1e-12),
+          "frechet 1.7e308 vector: " + show(gv));
+  }
+  {
+    const In s_sc = {{1e308}, {0.0}, {1.7e308}, {-20.0}};
+    const In s_vc = {{1e308, 1e308}, {0.0}, {1.7e308}, {-20.0}};
+    const double want = -782.7209323556758;
+    const Call gs =
+        run_kernel(OP_SKEW_NORMAL_LPDF, s_sc, DensityMode{15, false, false});
+    const Call gv =
+        run_kernel(OP_SKEW_NORMAL_LPDF, s_vc, DensityMode{15, false, false});
+    check(gs.error.empty() && close(gs.lp, want, 1e-12),
+          "skew_normal 1.7e308 scalar: " + show(gs));
+    check(gv.error.empty() && close(gv.lp, 2.0 * want, 1e-12),
+          "skew_normal 1.7e308 vector: " + show(gv));
+  }
+  // 3. exp_mod_normal(0 | 0, 1e155, 1e-155) must stay finite (no square(sigma)
+  //    overflow).
+  {
+    const In e_sc = {{0.0}, {0.0}, {1e155}, {1e-155}};
+    const In e_vc = {{0.0, 0.0}, {0.0}, {1e155}, {1e-155}};
+    const double want = -358.2417110590863445;
+    for (unsigned active : {0u, 1u, 15u}) {
+      const Call gs = run_kernel(OP_EXP_MOD_NORMAL_LPDF, e_sc,
+                                 DensityMode{(uint8_t)active, false, false});
+      const Call gv = run_kernel(OP_EXP_MOD_NORMAL_LPDF, e_vc,
+                                 DensityMode{(uint8_t)active, false, false});
+      check(gs.error.empty() && close(gs.lp, want, 1e-12),
+            "exp_mod_normal 1e155/1e-155 scalar act=" + std::to_string(active) +
+                ": " + show(gs));
+      check(gv.error.empty() && close(gv.lp, 2.0 * want, 1e-12),
+            "exp_mod_normal 1e155/1e-155 vector act=" + std::to_string(active) +
+                ": " + show(gv));
+    }
+  }
+  // 4. pareto_type_2(2 | 0, 1e-308, 2): (y - mu) / lambda overflows, so the
+  //    overflow path computes finite lp and exact analytic dy = -1.5, dmu =
+  //    +1.5.
+  {
+    const In p_sc = {{2.0}, {0.0}, {1e-308}, {2.0}};
+    const In p_vc = {{2.0, 2.0}, {0.0}, {1e-308}, {2.0}};
+    const double want_lp = std::log(2.0) - std::log(1e-308) -
+                           3.0 * (std::log(2.0) - std::log(1e-308));
+    const Call gs =
+        run_kernel(OP_PARETO_TYPE_2_LPDF, p_sc, DensityMode{15, false, false});
+    const Call gv =
+        run_kernel(OP_PARETO_TYPE_2_LPDF, p_vc, DensityMode{15, false, false});
+    check(gs.error.empty() && close(gs.lp, want_lp, 1e-12),
+          "pareto_type_2 1e-308 scalar lp: " + show(gs));
+    check(close(gs.grad[0][0], -1.5, 1e-12) && close(gs.grad[1][0], 1.5, 1e-12),
+          "pareto_type_2 1e-308 scalar dy/dmu: " + show(gs));
+    check(gv.error.empty() && close(gv.lp, 2.0 * want_lp, 1e-12),
+          "pareto_type_2 1e-308 vector lp: " + show(gv));
+    check(close(gv.grad[0][0], -1.5, 1e-12) &&
+              close(gv.grad[0][1], -1.5, 1e-12) &&
+              close(gv.grad[1][0], 3.0, 1e-12),
+          "pareto_type_2 1e-308 vector dy/dmu: " + show(gv));
+  }
+}
+
+void test_packet_edges() {
+  // Direct unit tests for block_exp, block_log1m, and block_erfc_pullback
+  // across partial and full block widths (nb = 1, 4, 7, kB) and IEEE edges.
+  for (int nb : {1, 4, 7, 64}) {
+    alignas(64) double in[64] = {}, out[64] = {};
+    const double exp_vals[] = {-1000.0, -745.0, -709.0, -1.0,
+                               0.0,     1.0,    709.0,  1000.0};
+    for (int i = 0; i < nb; ++i) in[i] = exp_vals[i % 8];
+    stanli::stdlib::block_exp(in, out, nb);
+    for (int i = 0; i < nb; ++i) {
+      const double want = std::exp(in[i]);
+      check(close(out[i], want, 1e-12),
+            "block_exp nb=" + std::to_string(nb) + " i=" + std::to_string(i));
+    }
+    const double log1m_vals[] = {-1e10, -1.0, -0.0, 0.0, 0.5, 1.0 - 1e-12, 1.0};
+    for (int i = 0; i < nb; ++i) in[i] = log1m_vals[i % 7];
+    stanli::stdlib::block_log1m(in, out, nb);
+    for (int i = 0; i < nb; ++i) {
+      const double want = std::log1p(-in[i]);
+      check(close(out[i], want, 1e-12),
+            "block_log1m nb=" + std::to_string(nb) + " i=" + std::to_string(i));
+    }
+    // block_erfc_pullback: both |x| <= 2 (fast path) and |x| > 2 up to 27
+    // (Veltkamp-Dekker path) and |x| = 30 (underflow to -0.0).
+    alignas(64) double seed[64] = {}, acc[64] = {};
+    const double erfc_small[] = {-2.0, -1.5, -0.5, 0.0, 0.5, 1.5, 2.0};
+    for (int i = 0; i < nb; ++i) {
+      in[i] = erfc_small[i % 7];
+      seed[i] = 1.5;
+      acc[i] = 0.0;
+    }
+    stanli::stdlib::block_erfc_pullback(in, seed, acc, nb);
+    for (int i = 0; i < nb; ++i) {
+      const double want = seed[i] * stanli::erfc_slope(in[i]);
+      check(close(acc[i], want, 1e-13),
+            "block_erfc_pullback small nb=" + std::to_string(nb) +
+                " i=" + std::to_string(i));
+    }
+    const double erfc_large[] = {-27.0, -14.5, -2.5, 0.5,
+                                 2.5,   14.5,  27.0, 30.0};
+    for (int i = 0; i < nb; ++i) {
+      in[i] = erfc_large[i % 8];
+      seed[i] = 2.0;
+      acc[i] = 0.0;
+    }
+    stanli::stdlib::block_erfc_pullback(in, seed, acc, nb);
+    for (int i = 0; i < nb; ++i) {
+      const double want = seed[i] * stanli::erfc_slope(in[i]);
+      check(close(acc[i], want, 1e-13),
+            "block_erfc_pullback large nb=" + std::to_string(nb) +
+                " i=" + std::to_string(i));
+    }
+  }
+  // Exercise all-false, mixed, and all-true guard blocks with both kGrad=false
+  // (active=0) and kGrad=true (active=all) on exp_mod_normal and skew_normal.
+  for (unsigned active : {0u, 15u}) {
+    // exp_mod_normal: guard is inner >= 15 (mu - y large positive -> inner >=
+    // 15)
+    const std::vector<std::vector<double>> emn_ys = {
+        {0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5},                  // all-false
+        {0.0, -40.0, 1.0, -50.0, 2.0, -60.0, 3.0, 3.5},            // mixed
+        {-40.0, -45.0, -50.0, -55.0, -60.0, -65.0, -70.0, -75.0},  // all-true
+    };
+    for (const auto& ys : emn_ys) {
+      const In vec = {ys, {0.0}, {1.0}, {1.0}};
+      const Call got = run_kernel(OP_EXP_MOD_NORMAL_LPDF, vec,
+                                  DensityMode{(uint8_t)active, false, false});
+      double sum_lp = 0.0;
+      for (size_t i = 0; i < ys.size(); ++i) {
+        const Call sc =
+            run_kernel(OP_EXP_MOD_NORMAL_LPDF, {{ys[i]}, {0.0}, {1.0}, {1.0}},
+                       DensityMode{(uint8_t)active, false, false});
+        sum_lp += sc.lp;
+        if (active)
+          check(close(got.grad[0][i], sc.grad[0][0], 1e-12),
+                "emn guard block dy i=" + std::to_string(i));
+      }
+      check(got.error.empty() && close(got.lp, sum_lp, 1e-12),
+            "emn guard block lp act=" + std::to_string(active));
+    }
+    // skew_normal: guards are |x| > 4 and x >= 15
+    const std::vector<std::vector<double>> sn_ys = {
+        {0.0, 0.2, -0.2, 0.5, -0.5, 1.0, -1.0, 0.1},               // all-false
+        {0.0, -10.0, 0.5, -40.0, 1.0, -8.0, -50.0, 0.1},           // mixed
+        {-30.0, -35.0, -40.0, -45.0, -50.0, -55.0, -60.0, -65.0},  // all-true
+    };
+    for (const auto& ys : sn_ys) {
+      const In vec = {ys, {0.0}, {1.0}, {1.0}};
+      const Call got = run_kernel(OP_SKEW_NORMAL_LPDF, vec,
+                                  DensityMode{(uint8_t)active, false, false});
+      double sum_lp = 0.0;
+      for (size_t i = 0; i < ys.size(); ++i) {
+        const Call sc =
+            run_kernel(OP_SKEW_NORMAL_LPDF, {{ys[i]}, {0.0}, {1.0}, {1.0}},
+                       DensityMode{(uint8_t)active, false, false});
+        sum_lp += sc.lp;
+        if (active)
+          check(close(got.grad[0][i], sc.grad[0][0], 1e-12),
+                "sn guard block dy i=" + std::to_string(i));
+      }
+      check(got.error.empty() && close(got.lp, sum_lp, 1e-12),
+            "sn guard block lp act=" + std::to_string(active));
     }
   }
 }
@@ -1170,6 +1481,8 @@ int main() {
   test_weibull_overflow();
   test_overflow_to_neg_inf();
   test_subnormal_and_large_scale();
+  test_codex_regressions();
+  test_packet_edges();
   test_ieee_edges<Weibull>();
   test_ieee_edges<ExpModNormal>();
   test_ieee_edges<SkewNormal>();

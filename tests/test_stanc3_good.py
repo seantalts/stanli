@@ -284,24 +284,36 @@ class LedgerTest(unittest.TestCase):
             else:
                 self.assertIn(want, problem)
 
-    def test_cmdstan_nan_grad_accepts_only_finite_for_cmdstan_nan_grad(self):
-        ref = ref_ok()
-        ref["points"]["4"]["lp_grad"] = ["-1", "nan"]
-        points = all_points("OK -1 0.5")
-        points[4] = ("OK -1 0", WA)
+    def test_cmdstan_nan_grad_accepts_only_zero_at_marked_indices(self):
+        ref = ref_ok(lp_grad=("-1", "nan", "0.5"))
+        points = all_points("OK -1 nan 0.5")
+        points[4] = ("OK -1 0 0.5", WA)
         self.assertEqual(
-            g.classify(ref, stanli(points), cmdstan_nan_grad={"4"})[0],
+            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[0],
             "verified")
-        # Still fails if not marked, if lp disagrees, or if stanli is inf.
+        # Arbitrary finite values (e.g. 1e300 or 1e-12) MUST FAIL.
+        points[4] = ("OK -1 1e300 0.5", WA)
+        self.assertEqual(
+            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
+            ("points", {"4": "mismatch"}))
+        points[4] = ("OK -1 1e-12 0.5", WA)
+        self.assertEqual(
+            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
+            ("points", {"4": "mismatch"}))
+        # Unmarked index, unmarked point, wrong lp, or inf MUST FAIL.
+        points[4] = ("OK -1 0 0.5", WA)
+        self.assertEqual(
+            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [2]})[:2],
+            ("points", {"4": "mismatch"}))
         self.assertEqual(g.classify(ref, stanli(points))[:2],
                          ("points", {"4": "mismatch"}))
-        points[4] = ("OK -2 0", WA)
+        points[4] = ("OK -2 0 0.5", WA)
         self.assertEqual(
-            g.classify(ref, stanli(points), cmdstan_nan_grad={"4"})[:2],
+            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
             ("points", {"4": "mismatch"}))
-        points[4] = ("OK -1 inf", WA)
+        points[4] = ("OK -1 inf 0.5", WA)
         self.assertEqual(
-            g.classify(ref, stanli(points), cmdstan_nan_grad={"4"})[:2],
+            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
             ("points", {"4": "mismatch"}))
 
     def test_agreement_needs_no_entry(self):

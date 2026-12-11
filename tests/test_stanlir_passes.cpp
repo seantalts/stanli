@@ -5353,30 +5353,69 @@ void test_inline_stdlib_subnormal_grad() {
     }
   }
   // Also check scalar-inlined student_t at subnormal nu = 1e-309 and
-  // sigma = y = 1e-309 (no 0 * inf = NaN or 1e-309 * inf = +inf -> -inf).
+  // sigma = y = 1e-309 across partial activity masks, both propto settings,
+  // and both interp & JIT: assert BOTH lp AND grad (no 0 * inf = NaN).
   struct StudentSubCase {
     const char* name;
     std::vector<double> pt;
-    double want_lp;  // NaN means finite only
+    double want_lp;  // NaN means check std::isfinite only (non-propto)
+    double want_dy;
   };
   const std::vector<StudentSubCase> st_cases = {
-      {"student_t_nu_1e-309", {0.0, 1e-309, 0.0, 1.0}, -356.44254404814},
-      {"student_t_sigma_1e-309", {1e-309, 3.0, 0.0, 1e-309}, NAN},
+      {"student_t_nu_1e-309", {0.0, 1e-309, 0.0, 1.0}, -356.44254404814, 0.0},
+      {"student_t_sigma_1e-309", {1e-309, 3.0, 0.0, 1e-309}, NAN, -kInf},
   };
   for (const auto& c : st_cases) {
-    const Prog before = stdlib_density_prog(OP_STUDENT_T_LPDF, 4, 1,
-                                            DensityMode{0x1, false, false});
-    Prog after = before;
-    pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
-    for (bool use_jit : {false, true}) {
-      auto compiled = compile(after, use_jit);
-      const Outcome o = evaluate(*compiled, c.pt);
-      const std::string mtag =
-          std::string(c.name) + (use_jit ? " jit" : " interp");
-      expect_true(mtag + " finite lp", !o.threw && std::isfinite(o.lp));
-      if (!std::isnan(c.want_lp))
-        expect_true(mtag + " lp matches", std::fabs(o.lp - c.want_lp) < 1e-9);
+    for (uint8_t act : {uint8_t{0x1}, uint8_t{0x5}, uint8_t{0xF}}) {
+      for (bool propto : {false, true}) {
+        const Prog before = stdlib_density_prog(
+            OP_STUDENT_T_LPDF, 4, 1, DensityMode{act, false, propto});
+        Prog after = before;
+        pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+        for (bool use_jit : {false, true}) {
+          auto compiled = compile(after, use_jit);
+          const Outcome o = evaluate(*compiled, c.pt);
+          const std::string mtag =
+              std::string(c.name) + " act=" + std::to_string(act) +
+              (propto ? " propto" : "") + (use_jit ? " jit" : " interp");
+          expect_true(mtag + " finite lp", !o.threw && std::isfinite(o.lp));
+          if (!propto && !std::isnan(c.want_lp))
+            expect_true(mtag + " lp matches",
+                        std::fabs(o.lp - c.want_lp) < 1e-9);
+          expect_true(mtag + " dy matches", o.grad[0] == c.want_dy);
+          if (act & 0x4)
+            expect_true(mtag + " dmu matches", o.grad[2] == -c.want_dy);
+        }
+      }
     }
+  }
+}
+
+void test_pending_recip_no_overflow() {
+  // Multiple divisions by the same active denominator x must NOT form
+  // quotient * seed or combine coefficients before dividing by x when no
+  // dominating primal reciprocal exists: at x = 1e307,
+  //   1e308 * (1e308 / x - 10) + 1e308 * (9e307 / x - 9)
+  // has lp = 0 and analytic gradient -190 (not -inf).
+  const Prog p = build([&](Builder& b) {
+    const ValueId x = b.param(Type::scalar(), true, true);
+    const ValueId q1 = b.binary(BinaryOp::Div, b.constant(1e308), x);
+    const ValueId t1 = b.binary(BinaryOp::Mul, b.constant(1e308),
+                                b.binary(BinaryOp::Sub, q1, b.constant(10.0)));
+    const ValueId q2 = b.binary(BinaryOp::Div, b.constant(9e307), x);
+    const ValueId t2 = b.binary(BinaryOp::Mul, b.constant(1e308),
+                                b.binary(BinaryOp::Sub, q2, b.constant(9.0)));
+    b.target_add(b.binary(BinaryOp::Add, t1, t2));
+  });
+  for (bool use_jit : {false, true}) {
+    auto compiled = compile(p, use_jit);
+    const Outcome o = evaluate(*compiled, {1e307});
+    const std::string tag = std::string("pending_recip_no_overflow") +
+                            (use_jit ? " jit" : " interp");
+    expect_true(tag + " ok", !o.threw && o.lp == 0.0);
+    expect_true(
+        tag + " grad ~ -190",
+        std::isfinite(o.grad[0]) && std::fabs(o.grad[0] - (-190.0)) < 1e-10);
   }
 }
 
@@ -6929,6 +6968,7 @@ int main() {
       {"inline_stdlib_constant_folding", test_inline_stdlib_constant_folding},
       {"inline_stdlib_loop_hoisting", test_inline_stdlib_loop_hoisting},
       {"inline_stdlib_subnormal_grad", test_inline_stdlib_subnormal_grad},
+      {"pending_recip_no_overflow", test_pending_recip_no_overflow},
       {"inline_stdlib_support_boundary", test_inline_stdlib_support_boundary},
       {"inline_stdlib_domain_errors", test_inline_stdlib_domain_errors},
       {"prune_dead_if_outputs", test_prune_dead_if_outputs},

@@ -212,10 +212,9 @@ struct pareto_lpdf_family {
       if (act & 0x5u) a11 += 1.0;
       const double v13 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, v10)) : 0.0;
       const double v14 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, v9)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[0], v10, v14, g[0]);
       const double v15 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v13)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v8, v15, g[2], sink);
-      const double v18 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v14, x[0])) : 0.0;
-      if (act & 0x1u) g[0] += v18;
     } else {
       (void)g;
     }
@@ -254,10 +253,8 @@ struct pareto_lpdf_family {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v14 = 0.0;
-        [[maybe_unused]] double v18 = 0.0;
         if constexpr (kGrad) v14 = ir::binary_value_of<(ir::BinaryOp)2>(a11[i], v9[i]);
-        if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)3>(v14, xb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v18;
+        if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v14, gb[0][i]);
       }
     }
   }
@@ -269,7 +266,7 @@ struct pareto_lpdf_family {
     pre[0] = v10;
     if constexpr (kGrad) {
       const double r2 = 1.0 / x[0];
-      pre[1] = r2; ok &= std::isnormal(r2);
+      pre[1] = r2; pre[2] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); ok &= std::isnormal(r2);
     }
     return ok;
   }
@@ -287,10 +284,9 @@ struct pareto_lpdf_family {
       if (act & 0x5u) a11 += 1.0;
       const double v13 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, pre[0])) : 0.0;
       const double v14 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, v9)) : 0.0;
+      if (act & 0x1u) g[0] += v14 * pre[1];
       const double v15 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v13)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v8, v15, g[2], sink);
-      const double v18 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v14, pre[1])) : 0.0;
-      if (act & 0x1u) g[0] += v18;
     } else {
       (void)g;
     }
@@ -302,6 +298,7 @@ struct pareto_lpdf_family {
                          unsigned act, int nb) {
     (void)pre;
     (void)act;
+    [[maybe_unused]] int recip_ovf = 0;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a11[kB] = {};
     (void)gb;
@@ -323,11 +320,16 @@ struct pareto_lpdf_family {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v14 = 0.0;
-        [[maybe_unused]] double v18 = 0.0;
         if constexpr (kGrad) v14 = ir::binary_value_of<(ir::BinaryOp)2>(a11[i], v9[i]);
-        if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(v14, pre[1]);
-        if constexpr (kGrad) gb[0][i] += v18;
+        if constexpr (kGrad) gb[0][i] += v14 * pre[1];
+        if constexpr (kGrad) recip_ovf |= (std::fabs(v14) > pre[2]) ? 1 : 0;
       }
+    }
+    if (__builtin_expect(recip_ovf != 0, 0)) {
+      if constexpr (kGrad)
+        for (int k = 0; k < kArgs; ++k)
+          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
+      v0_block<kGrad>(xb, pre, lpb, gb, act, nb);
     }
   }
   // pareto_element_2, 2 ops once per call
@@ -352,10 +354,9 @@ struct pareto_lpdf_family {
       if (act & 0x5u) a11 += 1.0;
       const double v13 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, v10)) : 0.0;
       const double v14 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, pre[1])) : 0.0;
+      if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[0], v10, v14, g[0]);
       const double v15 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v13)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, pre[0], v15, g[2], sink);
-      const double v18 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v14, x[0])) : 0.0;
-      if (act & 0x1u) g[0] += v18;
     } else {
       (void)g;
     }
@@ -387,10 +388,8 @@ struct pareto_lpdf_family {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v14 = 0.0;
-        [[maybe_unused]] double v18 = 0.0;
         if constexpr (kGrad) v14 = ir::binary_value_of<(ir::BinaryOp)2>(a11[i], pre[1]);
-        if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)3>(v14, xb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v18;
+        if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v14, gb[0][i]);
       }
     }
   }
@@ -408,8 +407,7 @@ struct pareto_lpdf_family {
       if (act & 0x6u) a8 += 1.0;
       const double v10 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a8, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[2], v7, v8, a8, g[2], sink);
-      const double v12 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v10, x[1])) : 0.0;
-      if (act & 0x2u) g[1] += v12;
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v7, v10, g[1]);
     } else {
       (void)g;
     }
@@ -428,15 +426,13 @@ struct pareto_lpdf_family {
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double v10 = 0.0;
-      [[maybe_unused]] double v12 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(xb[2][i], v7[i]);
       lpb[i] = v8;
       if constexpr (kGrad) a8 += 1.0;
       if constexpr (kGrad) v10 = ir::binary_value_of<(ir::BinaryOp)2>(a8, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], v7[i], v8, a8, gb[2][i], sink);
-      if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)3>(v10, xb[1][i]);
-      if constexpr (kGrad) gb[1][i] += v12;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v7[i], v10, gb[1][i]);
     }
   }
   // pareto_element_4, 2 ops once per call
@@ -447,7 +443,7 @@ struct pareto_lpdf_family {
     pre[0] = v7;
     if constexpr (kGrad) {
       const double r4 = 1.0 / x[1];
-      pre[1] = r4; ok &= std::isnormal(r4);
+      pre[1] = r4; pre[2] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); ok &= std::isnormal(r4);
     }
     return ok;
   }
@@ -463,8 +459,7 @@ struct pareto_lpdf_family {
       if (act & 0x6u) a8 += 1.0;
       const double v10 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a8, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[2], pre[0], v8, a8, g[2], sink);
-      const double v12 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v10, pre[1])) : 0.0;
-      if (act & 0x2u) g[1] += v12;
+      if (act & 0x2u) g[1] += v10 * pre[1];
     } else {
       (void)g;
     }
@@ -476,20 +471,26 @@ struct pareto_lpdf_family {
                          unsigned act, int nb) {
     (void)pre;
     (void)act;
+    [[maybe_unused]] int recip_ovf = 0;
     (void)gb;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double v10 = 0.0;
-      [[maybe_unused]] double v12 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(xb[2][i], pre[0]);
       lpb[i] = v8;
       if constexpr (kGrad) a8 += 1.0;
       if constexpr (kGrad) v10 = ir::binary_value_of<(ir::BinaryOp)2>(a8, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], pre[0], v8, a8, gb[2][i], sink);
-      if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(v10, pre[1]);
-      if constexpr (kGrad) gb[1][i] += v12;
+      if constexpr (kGrad) gb[1][i] += v10 * pre[1];
+      if constexpr (kGrad) recip_ovf |= (std::fabs(v10) > pre[2]) ? 1 : 0;
+    }
+    if (__builtin_expect(recip_ovf != 0, 0)) {
+      if constexpr (kGrad)
+        for (int k = 0; k < kArgs; ++k)
+          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
+      v3_block<kGrad>(xb, pre, lpb, gb, act, nb);
     }
   }
   // pareto_element_6, every op per element
@@ -510,12 +511,10 @@ struct pareto_lpdf_family {
       const double v17 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9)) : 0.0;
       const double v18 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[2], v12, v13, 1.0, g[2], sink);
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v12, v18, g[1]);
+      if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[0], v10, v17, g[0]);
       const double v19 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v16)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v8, v19, g[2], sink);
-      const double v21 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v18, x[1])) : 0.0;
-      if (act & 0x2u) g[1] += v21;
-      const double v23 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v17, x[0])) : 0.0;
-      if (act & 0x1u) g[0] += v23;
     } else {
       (void)g;
     }
@@ -531,16 +530,13 @@ struct pareto_lpdf_family {
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double v10[kB];
     [[maybe_unused]] alignas(64) double v12[kB];
+    [[maybe_unused]] alignas(64) double v18[kB];
     (void)gb;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double v18 = 0.0;
-      [[maybe_unused]] double v21 = 0.0;
       v8[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[2][i], 0x1.0000000000000p+0);
       v9[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8[i]);
-      if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
-      if constexpr (kGrad) v21 = ir::binary_value_of<(ir::BinaryOp)3>(v18, xb[1][i]);
-      if constexpr (kGrad) gb[1][i] += v21;
+      if constexpr (kGrad) v18[i] = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
     }
     block_log(xb[0], v10, nb);
     block_log(xb[1], v12, nb);
@@ -554,6 +550,7 @@ struct pareto_lpdf_family {
       lpb[i] = v14;
       if constexpr (kGrad) v16 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10[i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], v12[i], v13, 1.0, gb[2][i], sink);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v12[i], v18[i], gb[1][i]);
       if constexpr (kGrad) v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, v8[i], v19, gb[2][i], sink);
     }
@@ -561,10 +558,8 @@ struct pareto_lpdf_family {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v17 = 0.0;
-        [[maybe_unused]] double v23 = 0.0;
         if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9[i]);
-        if constexpr (kGrad) v23 = ir::binary_value_of<(ir::BinaryOp)3>(v17, xb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v23;
+        if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v17, gb[0][i]);
       }
     }
   }
@@ -576,7 +571,7 @@ struct pareto_lpdf_family {
     pre[0] = v10;
     if constexpr (kGrad) {
       const double r2 = 1.0 / x[0];
-      pre[1] = r2; ok &= std::isnormal(r2);
+      pre[1] = r2; pre[2] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); ok &= std::isnormal(r2);
     }
     return ok;
   }
@@ -596,12 +591,10 @@ struct pareto_lpdf_family {
       const double v17 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9)) : 0.0;
       const double v18 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[2], v12, v13, 1.0, g[2], sink);
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v12, v18, g[1]);
+      if (act & 0x1u) g[0] += v17 * pre[1];
       const double v19 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v16)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v8, v19, g[2], sink);
-      const double v21 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v18, x[1])) : 0.0;
-      if (act & 0x2u) g[1] += v21;
-      const double v23 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v17, pre[1])) : 0.0;
-      if (act & 0x1u) g[0] += v23;
     } else {
       (void)g;
     }
@@ -613,23 +606,21 @@ struct pareto_lpdf_family {
                          unsigned act, int nb) {
     (void)pre;
     (void)act;
+    [[maybe_unused]] int recip_ovf = 0;
     [[maybe_unused]] alignas(64) double v8[kB];
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double v12[kB];
+    [[maybe_unused]] alignas(64) double v18[kB];
     [[maybe_unused]] alignas(64) double v19[kB];
     (void)gb;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v16 = 0.0;
-      [[maybe_unused]] double v18 = 0.0;
-      [[maybe_unused]] double v21 = 0.0;
       v8[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[2][i], 0x1.0000000000000p+0);
       v9[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8[i]);
       if constexpr (kGrad) v16 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[0]);
-      if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
+      if constexpr (kGrad) v18[i] = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) v19[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16);
-      if constexpr (kGrad) v21 = ir::binary_value_of<(ir::BinaryOp)3>(v18, xb[1][i]);
-      if constexpr (kGrad) gb[1][i] += v21;
     }
     block_log(xb[1], v12, nb);
     STANLI_LANES
@@ -639,17 +630,23 @@ struct pareto_lpdf_family {
       const double v14 = (v9[i]) * (pre[0]) + (v13);
       lpb[i] = v14;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], v12[i], v13, 1.0, gb[2][i], sink);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v12[i], v18[i], gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, v8[i], v19[i], gb[2][i], sink);
     }
     if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v17 = 0.0;
-        [[maybe_unused]] double v23 = 0.0;
         if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9[i]);
-        if constexpr (kGrad) v23 = ir::binary_value_of<(ir::BinaryOp)2>(v17, pre[1]);
-        if constexpr (kGrad) gb[0][i] += v23;
+        if constexpr (kGrad) gb[0][i] += v17 * pre[1];
+        if constexpr (kGrad) recip_ovf |= (std::fabs(v17) > pre[2]) ? 1 : 0;
       }
+    }
+    if (__builtin_expect(recip_ovf != 0, 0)) {
+      if constexpr (kGrad)
+        for (int k = 0; k < kArgs; ++k)
+          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
+      v5_block<kGrad>(xb, pre, lpb, gb, act, nb);
     }
   }
   // pareto_element_6, 2 ops once per call
@@ -660,7 +657,7 @@ struct pareto_lpdf_family {
     pre[0] = v12;
     if constexpr (kGrad) {
       const double r4 = 1.0 / x[1];
-      pre[1] = r4; ok &= std::isnormal(r4);
+      pre[1] = r4; pre[2] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); ok &= std::isnormal(r4);
     }
     return ok;
   }
@@ -680,12 +677,10 @@ struct pareto_lpdf_family {
       const double v17 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9)) : 0.0;
       const double v18 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[2], pre[0], v13, 1.0, g[2], sink);
+      if (act & 0x2u) g[1] += v18 * pre[1];
+      if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[0], v10, v17, g[0]);
       const double v19 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v16)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v8, v19, g[2], sink);
-      const double v21 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v18, pre[1])) : 0.0;
-      if (act & 0x2u) g[1] += v21;
-      const double v23 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v17, x[0])) : 0.0;
-      if (act & 0x1u) g[0] += v23;
     } else {
       (void)g;
     }
@@ -697,6 +692,7 @@ struct pareto_lpdf_family {
                          unsigned act, int nb) {
     (void)pre;
     (void)act;
+    [[maybe_unused]] int recip_ovf = 0;
     [[maybe_unused]] alignas(64) double v8[kB];
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double v10[kB];
@@ -705,15 +701,14 @@ struct pareto_lpdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v18 = 0.0;
-      [[maybe_unused]] double v21 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       v8[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[2][i], 0x1.0000000000000p+0);
       v9[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8[i]);
       v13[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[2][i], pre[0]);
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], pre[0], v13[i], 1.0, gb[2][i], sink);
-      if constexpr (kGrad) v21 = ir::binary_value_of<(ir::BinaryOp)2>(v18, pre[1]);
-      if constexpr (kGrad) gb[1][i] += v21;
+      if constexpr (kGrad) gb[1][i] += v18 * pre[1];
+      if constexpr (kGrad) recip_ovf |= (std::fabs(v18) > pre[2]) ? 1 : 0;
     }
     block_log(xb[0], v10, nb);
     STANLI_LANES
@@ -731,11 +726,15 @@ struct pareto_lpdf_family {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v17 = 0.0;
-        [[maybe_unused]] double v23 = 0.0;
         if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9[i]);
-        if constexpr (kGrad) v23 = ir::binary_value_of<(ir::BinaryOp)3>(v17, xb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v23;
+        if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v17, gb[0][i]);
       }
+    }
+    if (__builtin_expect(recip_ovf != 0, 0)) {
+      if constexpr (kGrad)
+        for (int k = 0; k < kArgs; ++k)
+          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
+      v5_block<kGrad>(xb, pre, lpb, gb, act, nb);
     }
   }
   // pareto_element_6, 4 ops once per call
@@ -748,9 +747,9 @@ struct pareto_lpdf_family {
     pre[1] = v12;
     if constexpr (kGrad) {
       const double r4 = 1.0 / x[1];
-      pre[2] = r4; ok &= std::isnormal(r4);
+      pre[2] = r4; pre[3] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); ok &= std::isnormal(r4);
       const double r2 = 1.0 / x[0];
-      pre[3] = r2; ok &= std::isnormal(r2);
+      pre[4] = r2; pre[5] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); ok &= std::isnormal(r2);
     }
     return ok;
   }
@@ -769,12 +768,10 @@ struct pareto_lpdf_family {
       const double v17 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9)) : 0.0;
       const double v18 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[2], pre[1], v13, 1.0, g[2], sink);
+      if (act & 0x2u) g[1] += v18 * pre[2];
+      if (act & 0x1u) g[0] += v17 * pre[4];
       const double v19 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v16)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v8, v19, g[2], sink);
-      const double v21 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v18, pre[2])) : 0.0;
-      if (act & 0x2u) g[1] += v21;
-      const double v23 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v17, pre[3])) : 0.0;
-      if (act & 0x1u) g[0] += v23;
     } else {
       (void)g;
     }
@@ -786,6 +783,7 @@ struct pareto_lpdf_family {
                          unsigned act, int nb) {
     (void)pre;
     (void)act;
+    [[maybe_unused]] int recip_ovf = 0;
     [[maybe_unused]] alignas(64) double v9[kB];
     (void)gb;
     STANLI_LANES
@@ -793,7 +791,6 @@ struct pareto_lpdf_family {
       [[maybe_unused]] double v16 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
-      [[maybe_unused]] double v21 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       const double v8 = ir::binary_value_of<(ir::BinaryOp)0>(xb[2][i], 0x1.0000000000000p+0);
       v9[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8);
@@ -803,20 +800,25 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) v16 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[0]);
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], pre[1], v13, 1.0, gb[2][i], sink);
+      if constexpr (kGrad) gb[1][i] += v18 * pre[2];
+      if constexpr (kGrad) recip_ovf |= (std::fabs(v18) > pre[3]) ? 1 : 0;
       if constexpr (kGrad) v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, v8, v19, gb[2][i], sink);
-      if constexpr (kGrad) v21 = ir::binary_value_of<(ir::BinaryOp)2>(v18, pre[2]);
-      if constexpr (kGrad) gb[1][i] += v21;
     }
     if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v17 = 0.0;
-        [[maybe_unused]] double v23 = 0.0;
         if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9[i]);
-        if constexpr (kGrad) v23 = ir::binary_value_of<(ir::BinaryOp)2>(v17, pre[3]);
-        if constexpr (kGrad) gb[0][i] += v23;
+        if constexpr (kGrad) gb[0][i] += v17 * pre[4];
+        if constexpr (kGrad) recip_ovf |= (std::fabs(v17) > pre[5]) ? 1 : 0;
       }
+    }
+    if (__builtin_expect(recip_ovf != 0, 0)) {
+      if constexpr (kGrad)
+        for (int k = 0; k < kArgs; ++k)
+          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
+      v5_block<kGrad>(xb, pre, lpb, gb, act, nb);
     }
   }
   // pareto_element_6, 2 ops once per call
@@ -843,12 +845,10 @@ struct pareto_lpdf_family {
       const double v17 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[1])) : 0.0;
       const double v18 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[2], v12, v13, 1.0, g[2], sink);
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v12, v18, g[1]);
+      if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[0], v10, v17, g[0]);
       const double v19 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v16)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, pre[0], v19, g[2], sink);
-      const double v21 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v18, x[1])) : 0.0;
-      if (act & 0x2u) g[1] += v21;
-      const double v23 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v17, x[0])) : 0.0;
-      if (act & 0x1u) g[0] += v23;
     } else {
       (void)g;
     }
@@ -870,7 +870,6 @@ struct pareto_lpdf_family {
       [[maybe_unused]] double v16 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
-      [[maybe_unused]] double v21 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       const double v13 = ir::binary_value_of<(ir::BinaryOp)2>(xb[2][i], v12[i]);
       const double v14 = (pre[1]) * (v10[i]) + (v13);
@@ -878,19 +877,16 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) v16 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10[i]);
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], v12[i], v13, 1.0, gb[2][i], sink);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v12[i], v18, gb[1][i]);
       if constexpr (kGrad) v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, pre[0], v19, gb[2][i], sink);
-      if constexpr (kGrad) v21 = ir::binary_value_of<(ir::BinaryOp)3>(v18, xb[1][i]);
-      if constexpr (kGrad) gb[1][i] += v21;
     }
     if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v17 = 0.0;
-        [[maybe_unused]] double v23 = 0.0;
         if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[1]);
-        if constexpr (kGrad) v23 = ir::binary_value_of<(ir::BinaryOp)3>(v17, xb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v23;
+        if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v17, gb[0][i]);
       }
     }
   }
@@ -911,16 +907,13 @@ struct pareto_lpdf_family {
       double sink = 0.0;
       const double v18 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[2])) : 0.0;
       if (act & 0x4u) g[2] += 1.0 * v14;
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v14, v18, g[1]);
       const double v19 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v11)) : 0.0;
       const double v20 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[0], v11, v20, g[0]);
       const double v21 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v19)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v9, v21, g[2], sink);
-      const double v22 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)3>(1.0, x[2])) : 0.0;
-      if (act & 0x4u) g[2] += v22;
-      const double v24 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v18, x[1])) : 0.0;
-      if (act & 0x2u) g[1] += v24;
-      const double v26 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v20, x[0])) : 0.0;
-      if (act & 0x1u) g[0] += v26;
+      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, 1.0, g[2]);
     } else {
       (void)g;
     }
@@ -945,8 +938,6 @@ struct pareto_lpdf_family {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
       [[maybe_unused]] double v21 = 0.0;
-      [[maybe_unused]] double v22 = 0.0;
-      [[maybe_unused]] double v24 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       const double v9 = ir::binary_value_of<(ir::BinaryOp)0>(xb[2][i], 0x1.0000000000000p+0);
       v10[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
@@ -955,22 +946,18 @@ struct pareto_lpdf_family {
       lpb[i] = v16;
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) gb[2][i] += 1.0 * v14[i];
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v14[i], v18, gb[1][i]);
       if constexpr (kGrad) v19 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v11[i]);
       if constexpr (kGrad) v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, v9, v21, gb[2][i], sink);
-      if constexpr (kGrad) v22 = ir::binary_value_of<(ir::BinaryOp)3>(1.0, xb[2][i]);
-      if constexpr (kGrad) gb[2][i] += v22;
-      if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)3>(v18, xb[1][i]);
-      if constexpr (kGrad) gb[1][i] += v24;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], 1.0, gb[2][i]);
     }
     if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v20 = 0.0;
-        [[maybe_unused]] double v26 = 0.0;
         if constexpr (kGrad) v20 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10[i]);
-        if constexpr (kGrad) v26 = ir::binary_value_of<(ir::BinaryOp)3>(v20, xb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v26;
+        if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v11[i], v20, gb[0][i]);
       }
     }
   }
@@ -982,7 +969,7 @@ struct pareto_lpdf_family {
     pre[0] = v11;
     if constexpr (kGrad) {
       const double r2 = 1.0 / x[0];
-      pre[1] = r2; ok &= std::isnormal(r2);
+      pre[1] = r2; pre[2] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); ok &= std::isnormal(r2);
     }
     return ok;
   }
@@ -1001,16 +988,13 @@ struct pareto_lpdf_family {
       double sink = 0.0;
       const double v18 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[2])) : 0.0;
       if (act & 0x4u) g[2] += 1.0 * v14;
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v14, v18, g[1]);
       const double v19 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[0])) : 0.0;
       const double v20 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10)) : 0.0;
+      if (act & 0x1u) g[0] += v20 * pre[1];
       const double v21 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v19)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v9, v21, g[2], sink);
-      const double v22 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)3>(1.0, x[2])) : 0.0;
-      if (act & 0x4u) g[2] += v22;
-      const double v24 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v18, x[1])) : 0.0;
-      if (act & 0x2u) g[1] += v24;
-      const double v26 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v20, pre[1])) : 0.0;
-      if (act & 0x1u) g[0] += v26;
+      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, 1.0, g[2]);
     } else {
       (void)g;
     }
@@ -1022,6 +1006,7 @@ struct pareto_lpdf_family {
                          unsigned act, int nb) {
     (void)pre;
     (void)act;
+    [[maybe_unused]] int recip_ovf = 0;
     [[maybe_unused]] alignas(64) double v7[kB];
     [[maybe_unused]] alignas(64) double v10[kB];
     [[maybe_unused]] alignas(64) double v14[kB];
@@ -1033,8 +1018,6 @@ struct pareto_lpdf_family {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
       [[maybe_unused]] double v21 = 0.0;
-      [[maybe_unused]] double v22 = 0.0;
-      [[maybe_unused]] double v24 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       const double v9 = ir::binary_value_of<(ir::BinaryOp)0>(xb[2][i], 0x1.0000000000000p+0);
       v10[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
@@ -1043,23 +1026,26 @@ struct pareto_lpdf_family {
       lpb[i] = v16;
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) gb[2][i] += 1.0 * v14[i];
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v14[i], v18, gb[1][i]);
       if constexpr (kGrad) v19 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[0]);
       if constexpr (kGrad) v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, v9, v21, gb[2][i], sink);
-      if constexpr (kGrad) v22 = ir::binary_value_of<(ir::BinaryOp)3>(1.0, xb[2][i]);
-      if constexpr (kGrad) gb[2][i] += v22;
-      if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)3>(v18, xb[1][i]);
-      if constexpr (kGrad) gb[1][i] += v24;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], 1.0, gb[2][i]);
     }
     if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v20 = 0.0;
-        [[maybe_unused]] double v26 = 0.0;
         if constexpr (kGrad) v20 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10[i]);
-        if constexpr (kGrad) v26 = ir::binary_value_of<(ir::BinaryOp)2>(v20, pre[1]);
-        if constexpr (kGrad) gb[0][i] += v26;
+        if constexpr (kGrad) gb[0][i] += v20 * pre[1];
+        if constexpr (kGrad) recip_ovf |= (std::fabs(v20) > pre[2]) ? 1 : 0;
       }
+    }
+    if (__builtin_expect(recip_ovf != 0, 0)) {
+      if constexpr (kGrad)
+        for (int k = 0; k < kArgs; ++k)
+          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
+      v10_block<kGrad>(xb, pre, lpb, gb, act, nb);
     }
   }
   // pareto_element_7, 2 ops once per call
@@ -1070,7 +1056,7 @@ struct pareto_lpdf_family {
     pre[0] = v14;
     if constexpr (kGrad) {
       const double r4 = 1.0 / x[1];
-      pre[1] = r4; ok &= std::isnormal(r4);
+      pre[1] = r4; pre[2] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); ok &= std::isnormal(r4);
     }
     return ok;
   }
@@ -1089,16 +1075,13 @@ struct pareto_lpdf_family {
       double sink = 0.0;
       const double v18 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[2])) : 0.0;
       if (act & 0x4u) g[2] += 1.0 * pre[0];
+      if (act & 0x2u) g[1] += v18 * pre[1];
       const double v19 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v11)) : 0.0;
       const double v20 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[0], v11, v20, g[0]);
       const double v21 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v19)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v9, v21, g[2], sink);
-      const double v22 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)3>(1.0, x[2])) : 0.0;
-      if (act & 0x4u) g[2] += v22;
-      const double v24 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v18, pre[1])) : 0.0;
-      if (act & 0x2u) g[1] += v24;
-      const double v26 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v20, x[0])) : 0.0;
-      if (act & 0x1u) g[0] += v26;
+      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, 1.0, g[2]);
     } else {
       (void)g;
     }
@@ -1110,6 +1093,7 @@ struct pareto_lpdf_family {
                          unsigned act, int nb) {
     (void)pre;
     (void)act;
+    [[maybe_unused]] int recip_ovf = 0;
     [[maybe_unused]] alignas(64) double v7[kB];
     [[maybe_unused]] alignas(64) double v10[kB];
     [[maybe_unused]] alignas(64) double v11[kB];
@@ -1121,8 +1105,6 @@ struct pareto_lpdf_family {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
       [[maybe_unused]] double v21 = 0.0;
-      [[maybe_unused]] double v22 = 0.0;
-      [[maybe_unused]] double v24 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       const double v9 = ir::binary_value_of<(ir::BinaryOp)0>(xb[2][i], 0x1.0000000000000p+0);
       v10[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
@@ -1131,23 +1113,26 @@ struct pareto_lpdf_family {
       lpb[i] = v16;
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) gb[2][i] += 1.0 * pre[0];
+      if constexpr (kGrad) gb[1][i] += v18 * pre[1];
+      if constexpr (kGrad) recip_ovf |= (std::fabs(v18) > pre[2]) ? 1 : 0;
       if constexpr (kGrad) v19 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v11[i]);
       if constexpr (kGrad) v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, v9, v21, gb[2][i], sink);
-      if constexpr (kGrad) v22 = ir::binary_value_of<(ir::BinaryOp)3>(1.0, xb[2][i]);
-      if constexpr (kGrad) gb[2][i] += v22;
-      if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)2>(v18, pre[1]);
-      if constexpr (kGrad) gb[1][i] += v24;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], 1.0, gb[2][i]);
     }
     if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v20 = 0.0;
-        [[maybe_unused]] double v26 = 0.0;
         if constexpr (kGrad) v20 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10[i]);
-        if constexpr (kGrad) v26 = ir::binary_value_of<(ir::BinaryOp)3>(v20, xb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v26;
+        if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v11[i], v20, gb[0][i]);
       }
+    }
+    if (__builtin_expect(recip_ovf != 0, 0)) {
+      if constexpr (kGrad)
+        for (int k = 0; k < kArgs; ++k)
+          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
+      v10_block<kGrad>(xb, pre, lpb, gb, act, nb);
     }
   }
   // pareto_element_7, 4 ops once per call
@@ -1160,9 +1145,9 @@ struct pareto_lpdf_family {
     pre[1] = v14;
     if constexpr (kGrad) {
       const double r4 = 1.0 / x[1];
-      pre[2] = r4; ok &= std::isnormal(r4);
+      pre[2] = r4; pre[3] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); ok &= std::isnormal(r4);
       const double r2 = 1.0 / x[0];
-      pre[3] = r2; ok &= std::isnormal(r2);
+      pre[4] = r2; pre[5] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); ok &= std::isnormal(r2);
     }
     return ok;
   }
@@ -1180,16 +1165,13 @@ struct pareto_lpdf_family {
       double sink = 0.0;
       const double v18 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[2])) : 0.0;
       if (act & 0x4u) g[2] += 1.0 * pre[1];
+      if (act & 0x2u) g[1] += v18 * pre[2];
       const double v19 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[0])) : 0.0;
       const double v20 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10)) : 0.0;
+      if (act & 0x1u) g[0] += v20 * pre[4];
       const double v21 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v19)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v9, v21, g[2], sink);
-      const double v22 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)3>(1.0, x[2])) : 0.0;
-      if (act & 0x4u) g[2] += v22;
-      const double v24 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v18, pre[2])) : 0.0;
-      if (act & 0x2u) g[1] += v24;
-      const double v26 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v20, pre[3])) : 0.0;
-      if (act & 0x1u) g[0] += v26;
+      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, 1.0, g[2]);
     } else {
       (void)g;
     }
@@ -1201,6 +1183,7 @@ struct pareto_lpdf_family {
                          unsigned act, int nb) {
     (void)pre;
     (void)act;
+    [[maybe_unused]] int recip_ovf = 0;
     [[maybe_unused]] alignas(64) double v7[kB];
     [[maybe_unused]] alignas(64) double v10[kB];
     (void)gb;
@@ -1210,8 +1193,6 @@ struct pareto_lpdf_family {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
       [[maybe_unused]] double v21 = 0.0;
-      [[maybe_unused]] double v22 = 0.0;
-      [[maybe_unused]] double v24 = 0.0;
       [[maybe_unused]] double sink = 0.0;
       const double v9 = ir::binary_value_of<(ir::BinaryOp)0>(xb[2][i], 0x1.0000000000000p+0);
       v10[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
@@ -1220,23 +1201,27 @@ struct pareto_lpdf_family {
       lpb[i] = v16;
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) gb[2][i] += 1.0 * pre[1];
+      if constexpr (kGrad) gb[1][i] += v18 * pre[2];
+      if constexpr (kGrad) recip_ovf |= (std::fabs(v18) > pre[3]) ? 1 : 0;
       if constexpr (kGrad) v19 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[0]);
       if constexpr (kGrad) v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, v9, v21, gb[2][i], sink);
-      if constexpr (kGrad) v22 = ir::binary_value_of<(ir::BinaryOp)3>(1.0, xb[2][i]);
-      if constexpr (kGrad) gb[2][i] += v22;
-      if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)2>(v18, pre[2]);
-      if constexpr (kGrad) gb[1][i] += v24;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], 1.0, gb[2][i]);
     }
     if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v20 = 0.0;
-        [[maybe_unused]] double v26 = 0.0;
         if constexpr (kGrad) v20 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10[i]);
-        if constexpr (kGrad) v26 = ir::binary_value_of<(ir::BinaryOp)2>(v20, pre[3]);
-        if constexpr (kGrad) gb[0][i] += v26;
+        if constexpr (kGrad) gb[0][i] += v20 * pre[4];
+        if constexpr (kGrad) recip_ovf |= (std::fabs(v20) > pre[5]) ? 1 : 0;
       }
+    }
+    if (__builtin_expect(recip_ovf != 0, 0)) {
+      if constexpr (kGrad)
+        for (int k = 0; k < kArgs; ++k)
+          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
+      v10_block<kGrad>(xb, pre, lpb, gb, act, nb);
     }
   }
   // pareto_element_1, every op per element
@@ -1249,8 +1234,7 @@ struct pareto_lpdf_family {
     if constexpr (kGrad) {
       double a7 = 0.0;
       if (act & 0x4u) a7 += 1.0;
-      const double v9 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)3>(a7, x[2])) : 0.0;
-      if (act & 0x4u) g[2] += v9;
+      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, a7, g[2]);
     } else {
       (void)g;
     }
@@ -1268,11 +1252,9 @@ struct pareto_lpdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a7 = 0.0;
-      [[maybe_unused]] double v9 = 0.0;
       lpb[i] = v7[i];
       if constexpr (kGrad) a7 += 1.0;
-      if constexpr (kGrad) v9 = ir::binary_value_of<(ir::BinaryOp)3>(a7, xb[2][i]);
-      if constexpr (kGrad) gb[2][i] += v9;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], a7, gb[2][i]);
     }
   }
   // pareto_element_3, every op per element
@@ -1292,12 +1274,10 @@ struct pareto_lpdf_family {
       if (act & 0x5u) a13 += 1.0;
       const double v15 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a13, v11)) : 0.0;
       const double v16 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a13, v10)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[0], v11, v16, g[0]);
       const double v17 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v15)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v9, v17, g[2], sink);
-      const double v18 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)3>(a13, x[2])) : 0.0;
-      if (act & 0x4u) g[2] += v18;
-      const double v21 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v16, x[0])) : 0.0;
-      if (act & 0x1u) g[0] += v21;
+      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, a13, g[2]);
     } else {
       (void)g;
     }
@@ -1334,17 +1314,13 @@ struct pareto_lpdf_family {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v16 = 0.0;
-        [[maybe_unused]] double v21 = 0.0;
         if constexpr (kGrad) v16 = ir::binary_value_of<(ir::BinaryOp)2>(a13[i], v10[i]);
-        if constexpr (kGrad) v21 = ir::binary_value_of<(ir::BinaryOp)3>(v16, xb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v21;
+        if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v11[i], v16, gb[0][i]);
       }
     }
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double v18 = 0.0;
-      if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)3>(a13[i], xb[2][i]);
-      if constexpr (kGrad) gb[2][i] += v18;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], a13[i], gb[2][i]);
     }
   }
   // pareto_element_5, every op per element
@@ -1361,10 +1337,8 @@ struct pareto_lpdf_family {
       if (act & 0x6u) a10 += 1.0;
       const double v12 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a10, x[2])) : 0.0;
       if (act & 0x4u) g[2] += a10 * v8;
-      const double v13 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)3>(a10, x[2])) : 0.0;
-      if (act & 0x4u) g[2] += v13;
-      const double v15 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v12, x[1])) : 0.0;
-      if (act & 0x2u) g[1] += v15;
+      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v8, v12, g[1]);
+      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, a10, g[2]);
     } else {
       (void)g;
     }
@@ -1385,20 +1359,16 @@ struct pareto_lpdf_family {
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a10 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
-      [[maybe_unused]] double v13 = 0.0;
-      [[maybe_unused]] double v15 = 0.0;
       const double v10 = (xb[2][i]) * (v8[i]) + (v7[i]);
       lpb[i] = v10;
       if constexpr (kGrad) a10 += 1.0;
       if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(a10, xb[2][i]);
       if constexpr (kGrad) gb[2][i] += a10 * v8[i];
-      if constexpr (kGrad) v13 = ir::binary_value_of<(ir::BinaryOp)3>(a10, xb[2][i]);
-      if constexpr (kGrad) gb[2][i] += v13;
-      if constexpr (kGrad) v15 = ir::binary_value_of<(ir::BinaryOp)3>(v12, xb[1][i]);
-      if constexpr (kGrad) gb[1][i] += v15;
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v8[i], v12, gb[1][i]);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], a10, gb[2][i]);
     }
   }
-  static constexpr int kPre = 4;
+  static constexpr int kPre = 6;
   static constexpr unsigned kNone = 65535;
   // The variant of the terms that run per element, for the kept terms and the
   // arguments of length 1 (all of them: a call of one element).

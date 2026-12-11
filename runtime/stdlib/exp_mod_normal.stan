@@ -55,9 +55,10 @@ functions {
   }
   real exp_mod_normal_t3(real y, real mu, real sigma, real lambda) {
     real mu_minus_y = mu - y;
+    real ls = lambda * sigma;
     // (mu - y + lambda sigma^2) / (sigma sqrt(2))
-    real inner = (mu_minus_y / sigma + lambda * sigma)
+    real inner = (mu_minus_y / sigma + ls)
                  * 0.707106781186547524400844362104849039;
-    return lambda * (mu_minus_y + 0.5 * lambda * square(sigma)) + log_erfc(inner);
+    return lambda * mu_minus_y + 0.5 * square(ls) + log_erfc(inner);
   }
 }

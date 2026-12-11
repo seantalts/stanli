@@ -73,7 +73,9 @@ functions {
     real inv_sqrt2_hi = 0.70710678118654757273731092936941422522068023681640625;
     real inv_sqrt2_lo = -4.8336466567264567255e-17;
     real x = -u * inv_sqrt2_hi;
-    real r_q = fma(-q, fmin(sigma, 1e308), d);
+    real dbl_max = 1.7976931348623157e308;
+    real sigma_fin = sigma > dbl_max ? alpha : sigma;
+    real r_q = fma(-q, sigma_fin, d);
     real r_u = fma(alpha, q, -u) + alpha * (r_q / sigma);
     real dx = -(fma(u, inv_sqrt2_hi, x) + u * inv_sqrt2_lo
                 + r_u * inv_sqrt2_hi);
