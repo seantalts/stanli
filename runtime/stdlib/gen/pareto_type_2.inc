@@ -257,7 +257,6 @@ struct pareto_type_2_lpdf_family {
     [[maybe_unused]] alignas(64) double v46[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v35 = 0.0;
       [[maybe_unused]] double v37 = 0.0;
@@ -296,7 +295,6 @@ struct pareto_type_2_lpdf_family {
     block_log1p(v17, v18, nb);
     block_log(v19, v20, nb);
     block_log(xb[2], v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double v40 = 0.0;
@@ -387,7 +385,6 @@ struct pareto_type_2_lpdf_family {
     [[maybe_unused]] alignas(64) double v46[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v35 = 0.0;
       [[maybe_unused]] double v37 = 0.0;
@@ -425,7 +422,6 @@ struct pareto_type_2_lpdf_family {
     block_log1p(v17, v18, nb);
     block_log(v19, v20, nb);
     block_log(xb[2], v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double v40 = 0.0;
@@ -563,7 +559,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v17, v18, nb);
     block_log(v19, v20, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double v40 = 0.0;
@@ -670,7 +665,6 @@ struct pareto_type_2_lpdf_family {
     (void)act;
     [[maybe_unused]] int recip_ovf = 0;
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double v35 = 0.0;
@@ -794,7 +788,6 @@ struct pareto_type_2_lpdf_family {
     [[maybe_unused]] alignas(64) double v46[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v35 = 0.0;
       [[maybe_unused]] double v37 = 0.0;
@@ -831,7 +824,6 @@ struct pareto_type_2_lpdf_family {
     block_log1p(v17, v18, nb);
     block_log(v19, v20, nb);
     block_log(xb[2], v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double v40 = 0.0;
@@ -922,7 +914,6 @@ struct pareto_type_2_lpdf_family {
     [[maybe_unused]] alignas(64) double v46[kB];
     [[maybe_unused]] alignas(64) double v51[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v35 = 0.0;
       [[maybe_unused]] double v37 = 0.0;
@@ -958,7 +949,6 @@ struct pareto_type_2_lpdf_family {
     block_log1p(v17, v18, nb);
     block_log(v19, v20, nb);
     block_log(xb[2], v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double v40 = 0.0;
@@ -1094,7 +1084,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v17, v18, nb);
     block_log(v19, v20, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double v40 = 0.0;
@@ -1190,7 +1179,6 @@ struct pareto_type_2_lpdf_family {
     (void)gb;
     block_log(xb[3], v9, nb);
     block_log(xb[2], v22, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v37 = 0.0;
       [[maybe_unused]] double v39 = 0.0;
@@ -1230,7 +1218,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v18, v19, nb);
     block_log(v20, v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v36 = 0.0;
       [[maybe_unused]] double v42 = 0.0;
@@ -1325,7 +1312,6 @@ struct pareto_type_2_lpdf_family {
     (void)gb;
     block_log(xb[3], v9, nb);
     block_log(xb[2], v22, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v37 = 0.0;
       [[maybe_unused]] double v39 = 0.0;
@@ -1364,7 +1350,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v18, v19, nb);
     block_log(v20, v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v36 = 0.0;
       [[maybe_unused]] double v42 = 0.0;
@@ -1506,7 +1491,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v18, v19, nb);
     block_log(v20, v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v36 = 0.0;
       [[maybe_unused]] double v42 = 0.0;
@@ -1618,7 +1602,6 @@ struct pareto_type_2_lpdf_family {
     [[maybe_unused]] alignas(64) double v9[kB];
     (void)gb;
     block_log(xb[3], v9, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v36 = 0.0;
       [[maybe_unused]] double v37 = 0.0;
@@ -1797,7 +1780,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v19, v20, nb);
     block_log(v21, v22, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v37 = 0.0;
       [[maybe_unused]] double v38 = 0.0;
@@ -1939,7 +1921,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v19, v20, nb);
     block_log(v21, v22, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v37 = 0.0;
       [[maybe_unused]] double v38 = 0.0;
@@ -2086,7 +2067,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v19, v20, nb);
     block_log(v21, v22, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v37 = 0.0;
       [[maybe_unused]] double v38 = 0.0;
@@ -2229,7 +2209,6 @@ struct pareto_type_2_lpdf_family {
     (void)act;
     [[maybe_unused]] int recip_ovf = 0;
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a35 = 0.0;
       [[maybe_unused]] double v37 = 0.0;
@@ -2382,7 +2361,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v19, v20, nb);
     block_log(v21, v22, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v37 = 0.0;
       [[maybe_unused]] double v38 = 0.0;
@@ -2522,7 +2500,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v19, v20, nb);
     block_log(v21, v22, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v37 = 0.0;
       [[maybe_unused]] double v38 = 0.0;
@@ -2667,7 +2644,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v19, v20, nb);
     block_log(v21, v22, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v37 = 0.0;
       [[maybe_unused]] double v38 = 0.0;
@@ -2820,7 +2796,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v21, v22, nb);
     block_log(v23, v24, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v39 = 0.0;
       [[maybe_unused]] double v40 = 0.0;
@@ -2969,7 +2944,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v21, v22, nb);
     block_log(v23, v24, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v39 = 0.0;
       [[maybe_unused]] double v40 = 0.0;
@@ -3124,7 +3098,6 @@ struct pareto_type_2_lpdf_family {
     }
     block_log1p(v21, v22, nb);
     block_log(v23, v24, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v39 = 0.0;
       [[maybe_unused]] double v40 = 0.0;
@@ -3273,7 +3246,6 @@ struct pareto_type_2_lpdf_family {
     [[maybe_unused]] alignas(64) double v9[kB];
     (void)gb;
     block_log(xb[3], v9, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a37 = 0.0;
       [[maybe_unused]] double v39 = 0.0;

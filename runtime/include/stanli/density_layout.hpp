@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace stanli {
@@ -205,14 +206,33 @@ inline void append_vectorized_layout(std::vector<int>& idata, int width,
 // LPMF sites with !DensityMode::propto and valid data-stage integer arguments.
 // per_elem[i] stores the exact double value Stan Math computes for element i
 // (lgamma(n[i] + 1.0) for Poisson, binomial_coefficient_log(N[i], n[i]) for
-// Binomial/Beta-Binomial) so Default mode stays 0-ULP bit-identical; Fast mode
-// may add `sum` once outside the loop. Left null whenever any integer argument
+// Binomial/Beta-Binomial) and is added per-element in Default mode so the
+// block summation matches the uncached kernel; Fast mode adds `sum` once
+// outside the loop. Left null whenever any integer argument
 // is out of domain so runtime checks raise Stan Math's exact error.
 struct LpmfNormCache {
   double sum = 0.0;
   std::vector<double> per_elem;
   bool fast_mode = false;
 };
+
+struct Kernel;
+struct KernelCtx;
+
+// Payload of a scalar/vector discrete density call in log_prob whose integer
+// arguments are runtime values (e.g., y[i] inside a rolled loop).
+struct RuntimeOutcomeCall {
+  const Kernel* kernel = nullptr;
+  uint16_t opcode = 0;
+  uint8_t variant = 0;
+  int n_int = 0;
+  std::vector<int> idata;
+  std::vector<std::pair<int32_t, int32_t>> slots;
+};
+
+namespace ir {
+void runtime_outcome_fwd(KernelCtx& ctx);
+}
 
 }  // namespace stanli
 

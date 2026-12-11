@@ -249,6 +249,34 @@ int print_stdlib_table() {
   }
   STANLI_STDLIB_INLINE_ONLY_LIST(STANLI_PRINT_STDLIB_INLINE)
 #undef STANLI_PRINT_STDLIB_INLINE
+#define STANLI_PRINT_STDLIB_LPMF(code, fn, n_int, n_real, tier)                \
+  {                                                                            \
+    const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);             \
+    listed.push_back(#fn);                                                     \
+    if (r)                                                                     \
+      std::printf("family %s opcode=%s arity=%d n_int=%d checks=%s args=%s\n", \
+                  #fn, #code, (n_int) + (n_real), n_int,                       \
+                  kChecks[(int)r->checks], r->names);                          \
+    else                                                                       \
+      std::printf("family %s opcode=%s arity=%d n_int=%d no-args-row\n", #fn,  \
+                  #code, (n_int) + (n_real), n_int);                           \
+  }
+  STANLI_STDLIB_LPMF_LIST(STANLI_PRINT_STDLIB_LPMF)
+#undef STANLI_PRINT_STDLIB_LPMF
+#define STANLI_PRINT_STDLIB_CDF(code, fn, n)                                   \
+  {                                                                            \
+    const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);             \
+    listed.push_back(#fn);                                                     \
+    if (r)                                                                     \
+      std::printf(                                                             \
+          "family %s opcode=%s arity=%d no_propto=1 checks=%s args=%s\n", #fn, \
+          #code, n, kChecks[(int)r->checks], r->names);                        \
+    else                                                                       \
+      std::printf("family %s opcode=%s arity=%d no_propto=1 no-args-row\n",    \
+                  #fn, #code, n);                                              \
+  }
+  STANLI_STDLIB_CDF_LIST(STANLI_PRINT_STDLIB_CDF)
+#undef STANLI_PRINT_STDLIB_CDF
   for (const stanli::StdlibDensityArgs& r : stanli::kStdlibDensityArgs)
     if (std::find(listed.begin(), listed.end(), r.fn) == listed.end())
       std::printf("unlisted %s\n", r.fn);

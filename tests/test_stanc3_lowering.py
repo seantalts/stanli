@@ -5,7 +5,9 @@ Each case runs one program through stanli_check at point 0 and checks the
 write_array values, or the message the evaluation or the data load throws.
 """
 import json
+import math
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -309,7 +311,10 @@ CASES = [
         }""",
      {"N": 3, "y": [[1, 0], [2, 1], [0, 3]],
       "xr": [[1, 2], [0.5, -1], [2, 0.3]]},
-     {"same_as": """data { int N; array[N, 2] int y; array[N] row_vector[2] xr; }
+     # GLM uses Stan Math while the scalar loop uses stdlib poisson_log_lpmf;
+     # x86_64 libm and Eigen SSE2 block exp can differ by 1 ULP.
+     {"same_as_ulp": 2,
+      "same_as": """data { int N; array[N, 2] int y; array[N] row_vector[2] xr; }
         parameters { real a; vector[2] b; }
         model {
           for (n in 1:N)
@@ -360,6 +365,17 @@ def run(source, data):
     return proc.stdout + proc.stderr
 
 
+def ulp_diff(a, b):
+    if a == b:
+        return 0
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return 1 << 64
+    def ordered(x):
+        u = struct.unpack(">Q", struct.pack(">d", x))[0]
+        return -(u - 0x8000000000000000) if (u >> 63) else u
+    return abs(ordered(a) - ordered(b))
+
+
 failures = 0
 for name, source, data, want in CASES:
     out = run(source, data)
@@ -385,9 +401,17 @@ for name, source, data, want in CASES:
             for g, w in zip(got, want["lp_grad"]))
     if "same_as" in want:
         ref = run(want["same_as"], data)
-        ok = "\nOK " in "\n" + out and [
-            line for line in out.splitlines() if line.startswith("OK ")
-        ] == [line for line in ref.splitlines() if line.startswith("OK ")]
+        got_ok = [line for line in out.splitlines() if line.startswith("OK ")]
+        ref_ok = [line for line in ref.splitlines() if line.startswith("OK ")]
+        if "same_as_ulp" in want:
+            max_ulp = want["same_as_ulp"]
+            ok = ("\nOK " in "\n" + out and len(got_ok) == len(ref_ok) and
+                  all(len(g.split()) == len(r.split()) and all(
+                      ulp_diff(float(a), float(b)) <= max_ulp
+                      for a, b in zip(g.split()[1:], r.split()[1:]))
+                      for g, r in zip(got_ok, ref_ok)))
+        else:
+            ok = "\nOK " in "\n" + out and got_ok == ref_ok
     if "eval_fail" in want:
         ok = want["eval_fail"] in lines.get("EVAL_FAIL", "")
     if "wa_fail" in want:

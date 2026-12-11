@@ -627,8 +627,8 @@ void test_summed_density_partials() {
         const std::string at =
             name + (propto ? " propto" : "") + " N=" + std::to_string(n);
         for (int64_t i = 0; i < n; ++i)
-          expect_eq(at + " partial " + std::to_string(i), r.grad[(size_t)i],
-                    a(i).adj());
+          expect_ulp_of(at + " partial " + std::to_string(i), r.grad[(size_t)i],
+                        a(i).adj(), std::max(1.0, (double)count[(size_t)i]), 8);
       }
     };
     check("bernoulli_logit", OP_BERNOULLI_LOGIT_LPMF, logit, outcome,

@@ -21,6 +21,7 @@
 #ifndef STANLI_KERNELS_STDLIB_DENSITY_HPP
 #define STANLI_KERNELS_STDLIB_DENSITY_HPP
 
+#include <stanli/density_layout.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/message.hpp>
 #include <stanli/optable.hpp>
@@ -29,6 +30,9 @@
 
 #include <stan/math/prim/err.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/binomial_coefficient_log.hpp>
+#include <stan/math/prim/fun/digamma.hpp>
+#include <stan/math/prim/fun/lbeta.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -47,6 +51,58 @@ struct ArgView {
   const double* data = nullptr;
   int64_t len = 0;
 };
+
+struct IntArgView {
+  const int32_t* data = nullptr;
+  int64_t len = 0;
+};
+
+namespace detail {
+template <class F, class = void>
+struct IntArgsTrait {
+  static constexpr int value = 0;
+};
+template <class F>
+struct IntArgsTrait<F, std::void_t<decltype(F::kIntArgs)>> {
+  static constexpr int value = F::kIntArgs;
+};
+
+template <class F, class = void>
+struct NormTermsTrait {
+  static constexpr unsigned value = 0u;
+};
+template <class F>
+struct NormTermsTrait<F, std::void_t<decltype(F::kNormTerms)>> {
+  static constexpr unsigned value = F::kNormTerms;
+};
+
+template <class F, class = void>
+struct NormSignTrait {
+  static constexpr double value = 1.0;
+};
+template <class F>
+struct NormSignTrait<F, std::void_t<decltype(F::kNormSign)>> {
+  static constexpr double value = F::kNormSign;
+};
+
+template <class F, class = void>
+struct NoProptoTrait {
+  static constexpr bool value = false;
+};
+template <class F>
+struct NoProptoTrait<F, std::void_t<decltype(F::kNoPropto)>> {
+  static constexpr bool value = F::kNoPropto;
+};
+
+template <class F, class = void>
+struct MultiplicativeTrait {
+  static constexpr bool value = false;
+};
+template <class F>
+struct MultiplicativeTrait<F, std::void_t<decltype(F::kMultiplicative)>> {
+  static constexpr bool value = F::kMultiplicative;
+};
+}  // namespace detail
 
 // A reject() of the family's Stan source: its message rendered as the
 // interpreter renders it, thrown as the interpreter throws it; with
@@ -253,173 +309,328 @@ inline double block_sum(const double* v, int m) {
   return Eigen::Map<const Eigen::ArrayXd>(v, m).sum();
 }
 
+using AnyBlockPredFn = bool (*)(const double* const* xb, int nb);
+
 // Whether fn(xb, nb) holds for any block of the first len elements of the
-// arguments in mask: a block reads a vector argument in place and a length-1
-// argument from a buffer of copies, so that the predicate is one loop over
-// its lanes at a unit stride, which vectorizes.
-template <int K, class Fn>
-inline bool any_block(const ArgView* a, unsigned mask, int64_t len, Fn fn) {
+// arguments in mask: a block reads a real vector argument in place, a length-1
+// argument from a buffer of copies, and an integer vector argument via a
+// per-block int32->double conversion buffer, so that the predicate is one loop
+// over its lanes at a unit stride, which vectorizes.
+template <int K, int kI>
+[[gnu::noinline]] bool any_block(const IntArgView* ia, const ArgView* ra,
+                                 unsigned mask, int64_t len,
+                                 AnyBlockPredFn fn) {
   alignas(64) double same[K][kB];
   const double* xb[K] = {};
   const int lanes = (int)std::min<int64_t>(kB, len);
-  for (int k = 0; k < K; ++k)
-    if ((mask >> k) & 1 && a[k].len == 1) {
-      std::fill(same[k], same[k] + lanes, a[k].data[0]);
+  for (int k = 0; k < kI; ++k)
+    if (((mask >> k) & 1) && ia[k].len == 1) {
+      std::fill(same[k], same[k] + lanes, static_cast<double>(ia[k].data[0]));
+      xb[k] = same[k];
+    }
+  for (int k = kI; k < K; ++k)
+    if (((mask >> k) & 1) && ra[k - kI].len == 1) {
+      std::fill(same[k], same[k] + lanes, ra[k - kI].data[0]);
       xb[k] = same[k];
     }
   bool any = false;
   for (int64_t n0 = 0; n0 < len; n0 += kB) {
     const int m = (int)std::min<int64_t>(kB, len - n0);
-    for (int k = 0; k < K; ++k)
-      if ((mask >> k) & 1 && a[k].len != 1) xb[k] = a[k].data + n0;
+    for (int k = 0; k < kI; ++k)
+      if (((mask >> k) & 1) && ia[k].len != 1) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i)
+          same[k][i] = static_cast<double>(ia[k].data[n0 + i]);
+        xb[k] = same[k];
+      }
+    for (int k = kI; k < K; ++k)
+      if (((mask >> k) & 1) && ra[k - kI].len != 1)
+        xb[k] = ra[k - kI].data + n0;
     any |= fn(xb, m);
   }
   return any;
 }
 
-// fn(std::integral_constant<int, c>{}) for each check c of F, in order.
-template <class F, class Fn, int... cs>
-inline void for_each_check(std::integer_sequence<int, cs...>, Fn&& fn) {
-  (fn(std::integral_constant<int, cs>{}), ...);
+constexpr int kMaxChecks = 6;
+constexpr int kMaxPre = 64;
+
+struct DensityCheckDesc {
+  unsigned args;
+  int name_idx;
+  bool (*fails)(const double* x);
+  AnyBlockPredFn fails_block;
+  void (*check)(const double* x, double idx);
+};
+
+struct DensityDesc {
+  const char* name;
+  int n_terms;
+  const unsigned* term_args;
+  int n_checks;
+  DensityCheckDesc checks[kMaxChecks];
+  bool has_support;
+  bool no_propto;
+  bool multiplicative;
+  unsigned norm_terms;
+  double norm_sign;
+  StdlibChecks checks_order;
+  unsigned none_variant;
+  void (*check_scalar)(const double* x);
+  double (*support)(const double* x);
+  AnyBlockPredFn outside_support_block;
+  unsigned (*variant_fn)(unsigned keep, unsigned scalars);
+  unsigned (*call_variant_fn)(unsigned keep, unsigned scalars);
+  unsigned (*fallback_fn)(unsigned v);
+  double (*element_val)(unsigned v, const double* x, const double* pre,
+                        double* g, unsigned act);
+  double (*element_grad)(unsigned v, const double* x, const double* pre,
+                         double* g, unsigned act);
+  PrologueFn (*prologue_val)(unsigned v);
+  PrologueFn (*prologue_grad)(unsigned v);
+  BlockFn (*block_val)(unsigned v);
+  BlockFn (*block_grad)(unsigned v);
+};
+
+template <class F, int... cs>
+void check_all_scalar_impl(const double* x, std::integer_sequence<int, cs...>) {
+  (F::template check<cs>(x, 0.0), ...);
 }
 
 template <class F>
-void density_fwd(KernelCtx& ctx) {
-  constexpr int K = F::kArgs;
-  ArgView a[K];
+void check_all_scalar(const double* x) {
+  check_all_scalar_impl<F>(x, std::make_integer_sequence<int, F::kChecks>{});
+}
+
+template <class F, int... cs>
+constexpr DensityDesc make_density_desc_impl(
+    std::integer_sequence<int, cs...>) {
+  static_assert(F::kChecks <= kMaxChecks, "increase kMaxChecks");
+  static_assert(F::kPre <= kMaxPre, "increase kMaxPre");
+  DensityDesc d{};
+  d.name = F::kName;
+  d.n_terms = F::kTerms;
+  d.term_args = F::kTermArgs;
+  d.n_checks = F::kChecks;
+  ((d.checks[cs] =
+        DensityCheckDesc{
+            F::kCheckArgs[cs],
+            F::kCheckNames[cs],
+            &F::template fails<cs>,
+            &F::template fails_block<cs>,
+            &F::template check<cs>,
+        }),
+   ...);
+  d.has_support = F::kSupport;
+  d.no_propto = detail::NoProptoTrait<F>::value;
+  d.multiplicative = detail::MultiplicativeTrait<F>::value;
+  d.norm_terms = detail::NormTermsTrait<F>::value;
+  d.norm_sign = detail::NormSignTrait<F>::value;
+  d.checks_order = stdlib_args(F::kName)->checks;
+  d.none_variant = F::kNone;
+  d.check_scalar = &check_all_scalar<F>;
+  d.support = &F::support;
+  d.outside_support_block = &F::outside_support_block;
+  d.variant_fn = &F::variant;
+  d.call_variant_fn = &F::call_variant;
+  d.fallback_fn = &F::fallback;
+  d.element_val = &F::template element<false>;
+  d.element_grad = &F::template element<true>;
+  d.prologue_val = &F::template prologue_fn<false>;
+  d.prologue_grad = &F::template prologue_fn<true>;
+  d.block_val = &F::template block_fn<false>;
+  d.block_grad = &F::template block_fn<true>;
+  return d;
+}
+
+template <int K, int kI>
+[[gnu::noinline]] void density_fwd_impl(KernelCtx& ctx, const DensityDesc& d) {
+  constexpr int kR = K - kI;
+  constexpr unsigned kIntMask = kI > 0 ? ((1u << kI) - 1u) : 0u;
+  IntArgView ia[kI > 0 ? kI : 1];
+  if constexpr (kI == 1) {
+    ia[0] = {ctx.idata, ctx.n_idata};
+  } else if constexpr (kI == 2) {
+    const IntGroups groups = int_groups(ctx.idata, ctx.n_idata, 2);
+    ia[0] = {groups.group[0].values, groups.group[0].count};
+    ia[1] = {groups.group[1].values, groups.group[1].count};
+  }
+  ArgView ra[kR > 0 ? kR : 1];
+  for (int r = 0; r < kR; ++r) ra[r] = {ctx.in[r].data, ctx.in[r].len};
+  int64_t arg_len[K];
   int64_t N = 1;
   bool empty = false;
-  for (int k = 0; k < K; ++k) {
-    a[k] = {ctx.in[k].data, ctx.in[k].len};
-    N = std::max(N, a[k].len);
-    empty = empty || a[k].len == 0;
+  for (int k = 0; k < kI; ++k) {
+    arg_len[k] = ia[k].len;
+    N = std::max(N, arg_len[k]);
+    empty = empty || arg_len[k] == 0;
+  }
+  for (int r = 0; r < kR; ++r) {
+    arg_len[kI + r] = ra[r].len;
+    N = std::max(N, arg_len[kI + r]);
+    empty = empty || arg_len[kI + r] == 0;
   }
   const DensityMode mode = density_mode(ctx);
+  if (!mode.elementwise) {
+    int64_t expected = 1;
+    for (int k = 0; k < K; ++k) {
+      if (arg_len[k] == 1) continue;
+      if (expected == 1)
+        expected = arg_len[k];
+      else if (arg_len[k] != expected)
+        throw std::invalid_argument(std::string(d.name) +
+                                    ": inconsistent argument sizes");
+    }
+  }
   const bool grad = !values_only(ctx);
+  const unsigned fam_active = static_cast<unsigned>(mode.active) << kI;
   unsigned keep = 0;
-  for (int t = 0; t < F::kTerms; ++t)
-    if (!mode.propto || (F::kTermArgs[t] & mode.active) != 0) keep |= 1u << t;
+  if (d.no_propto) {
+    keep = (1u << d.n_terms) - 1u;
+  } else {
+    for (int t = 0; t < d.n_terms; ++t)
+      if (!mode.propto || (d.term_args[t] & fam_active) != 0) keep |= 1u << t;
+  }
+  const LpmfNormCache* norm = nullptr;
+  if constexpr (kI > 0) {
+    if (d.norm_terms != 0u && !mode.propto)
+      norm = static_cast<const LpmfNormCache*>(ctx.udata);
+  }
+  const bool had_keep = keep != 0;
+  const bool use_norm = norm != nullptr && (keep & d.norm_terms) != 0;
+  if (use_norm) keep &= ~d.norm_terms;
   double x[K], g[K];
-  const auto load = [&](int64_t n) {
-    for (int k = 0; k < K; ++k) x[k] = a[k].data[a[k].len == 1 ? 0 : n];
+  const auto load_k = [&](int k, int64_t n) {
+    if (k < kI)
+      x[k] = static_cast<double>(ia[k].data[ia[k].len == 1 ? 0 : n]);
+    else
+      x[k] = ra[k - kI].data[ra[k - kI].len == 1 ? 0 : n];
   };
-  // Stan Math returns 0 for an empty argument, and for a propto call with
-  // no autodiff argument; each family runs its checks before or after
-  // these returns.
-  constexpr StdlibChecks kOrder = stdlib_args(F::kName)->checks;
+  const auto load = [&](int64_t n) {
+    for (int k = 0; k < K; ++k) load_k(k, n);
+  };
   const bool run_checks =
-      kOrder == StdlibChecks::First ||
-      (!empty && (kOrder == StdlibChecks::AfterEmpty || keep != 0));
-  // Summed, each check runs over the whole arguments first, as one Stan
-  // Math call runs it, naming an element of its first argument by its
-  // 1-based index when that argument is a vector; a check of an empty
-  // argument checks nothing. Elementwise, each element is checked as one
-  // scalar call checks it.
-  if (!mode.elementwise && run_checks)
-    for_each_check<
-        F>(std::make_integer_sequence<int, F::kChecks>{}, [&](auto C) {
-      constexpr int c = decltype(C)::value;
+      d.checks_order == StdlibChecks::First ||
+      (!empty && (d.checks_order == StdlibChecks::AfterEmpty || had_keep));
+  constexpr double kNegInf = -std::numeric_limits<double>::infinity();
+  if (!mode.elementwise && N == 1 && !empty) {
+    load(0);
+    if (run_checks) {
+      if (norm == nullptr) {
+        d.check_scalar(x);
+      } else {
+        for (int c = 0; c < d.n_checks; ++c) {
+          const DensityCheckDesc& ch = d.checks[c];
+          if ((ch.args & ~kIntMask) == 0) continue;
+          ch.check(x, 0.0);
+        }
+      }
+    }
+    if (!had_keep || (d.has_support && d.support(x) == kNegInf)) {
+      ctx.out.data[0] = !had_keep ? 0.0 : kNegInf;
+      if (grad) std::fill(ctx.scratch, ctx.scratch + kR + 1, 0.0);
+      return;
+    }
+    const unsigned all_scalar = (1u << K) - 1;
+    const unsigned variant =
+        keep ? d.variant_fn(keep, all_scalar) : d.none_variant;
+    std::fill(g, g + K, 0.0);
+    double val = 0.0;
+    if (variant != d.none_variant) {
+      val = grad ? d.element_grad(variant, x, nullptr, g, fam_active)
+                 : d.element_val(variant, x, nullptr, g, fam_active);
+    }
+    if (use_norm) val += d.norm_sign * norm->per_elem[0];
+    ctx.out.data[0] = val;
+    if (!grad) return;
+    for (int r = 0; r < kR; ++r)
+      ctx.scratch[r] = ((fam_active >> (kI + r)) & 1) ? g[kI + r] : 0.0;
+    ctx.scratch[kR] = mode.active != 0 ? 1.0 : 0.0;
+    return;
+  }
+  if (!mode.elementwise && run_checks) {
+    for (int c = 0; c < d.n_checks; ++c) {
+      const DensityCheckDesc& ch = d.checks[c];
+      if (norm != nullptr && (ch.args & ~kIntMask) == 0) continue;
       int64_t len = 1;
       for (int k = 0; k < K; ++k)
-        if ((F::kCheckArgs[c] >> k) & 1) len = a[k].len == 1 ? len : a[k].len;
+        if ((ch.args >> k) & 1) len = arg_len[k] == 1 ? len : arg_len[k];
       for (int k = 0; k < K; ++k)
-        if ((F::kCheckArgs[c] >> k) & 1 && a[k].len == 0) len = 0;
-      const bool named_vector = a[F::kCheckNames[c]].len != 1;
-      // First whether any element fails, without a branch per
-      // element; only then the check, which raises the first failure.
-      // One element (a scalar call): the predicate at it.
+        if ((ch.args >> k) & 1 && arg_len[k] == 0) len = 0;
+      const bool named_vector = arg_len[ch.name_idx] != 1;
       const bool bad =
-          len == 1
-              ? [&] {
-                  for (int k = 0; k < K; ++k)
-                    if ((F::kCheckArgs[c] >> k) & 1) x[k] = a[k].data[0];
-                  return F::template fails<c>(x);
-                }()
-              : any_block<K>(a, F::kCheckArgs[c], len, [](const double* const* xb, int nb) {
-                  return F::template fails_block<c>(xb, nb);
-                });
+          len == 1 ? [&] {
+            for (int k = 0; k < K; ++k)
+              if ((ch.args >> k) & 1) load_k(k, 0);
+            return ch.fails(x);
+          }()
+                   : any_block<K, kI>(ia, ra, ch.args, len, ch.fails_block);
       for (int64_t n = 0; bad && n < len; ++n) {
         for (int k = 0; k < K; ++k)
-          if ((F::kCheckArgs[c] >> k) & 1)
-            x[k] = a[k].data[a[k].len == 1 ? 0 : n];
-        F::template check<c>(x, named_vector ? (double)(n + 1) : 0.0);
+          if ((ch.args >> k) & 1) load_k(k, n);
+        ch.check(x, named_vector ? (double)(n + 1) : 0.0);
       }
-    });
+    }
+  }
   const auto outside_support = [&]() {
-    return F::kSupport &&
-           F::support(x) == -std::numeric_limits<double>::infinity();
+    return d.has_support &&
+           d.support(x) == -std::numeric_limits<double>::infinity();
   };
-  // A summed call of more than one element runs the kept terms that read
-  // only arguments of length 1 once and counts them N times (call_variant),
-  // and the others per element (variant), whose ops that read only
-  // arguments of length 1 run once, in the prologue, before the first
-  // element. A call of one element runs every kept term, as does each
-  // element of an elementwise call, which stands for one scalar call per
-  // element and must give its bits, NaN signs included; the C++ compiler
-  // does not keep NaN signs between two differently compiled copies of an
-  // op.
   const unsigned all_scalar = (1u << K) - 1;
   unsigned scalars = all_scalar;
   if (!mode.elementwise && N > 1) {
     scalars = 0;
-    for (int k = 0; k < K; ++k) scalars |= (a[k].len == 1 ? 1u : 0u) << k;
+    for (int k = 0; k < K; ++k) scalars |= (arg_len[k] == 1 ? 1u : 0u) << k;
   }
-  const unsigned variant = keep ? F::variant(keep, scalars) : F::kNone;
-  const unsigned once = keep ? F::call_variant(keep, scalars) : F::kNone;
-  double pre[F::kPre];
-  // One element at x: its kept terms, lowered and emitted together, with
-  // every term's partials added into g.
+  const unsigned variant = keep ? d.variant_fn(keep, scalars) : d.none_variant;
+  const unsigned once =
+      keep ? d.call_variant_fn(keep, scalars) : d.none_variant;
+  double pre[kMaxPre];
   const auto element = [&]() {
     std::fill(g, g + K, 0.0);
-    if (variant == F::kNone) return 0.0;
-    return grad ? F::template element<true>(variant, x, pre, g, mode.active)
-                : F::template element<false>(variant, x, pre, g, mode.active);
+    if (variant == d.none_variant) return 0.0;
+    return grad ? d.element_grad(variant, x, pre, g, fam_active)
+                : d.element_val(variant, x, pre, g, fam_active);
   };
-  constexpr double kNegInf = -std::numeric_limits<double>::infinity();
   if (mode.elementwise) {
     const int64_t M = ctx.out.len;
-    double* connected = ctx.scratch + (int64_t)K * M;
+    double* connected = ctx.scratch + (int64_t)kR * M;
     for (int64_t n = 0; n < M; ++n) {
       load(n);
-      if (run_checks)
-        for_each_check<F>(
-            std::make_integer_sequence<int, F::kChecks>{},
-            [&](auto C) { F::template check<decltype(C)::value>(x, 0.0); });
-      if (keep != 0 && outside_support()) {
+      if (run_checks) {
+        if (norm == nullptr) {
+          d.check_scalar(x);
+        } else {
+          for (int c = 0; c < d.n_checks; ++c) {
+            const DensityCheckDesc& ch = d.checks[c];
+            if ((ch.args & ~kIntMask) == 0) continue;
+            ch.check(x, 0.0);
+          }
+        }
+      }
+      if (had_keep && outside_support()) {
         ctx.out.data[n] = kNegInf;
         if (grad) {
-          for (int k = 0; k < K; ++k) ctx.scratch[(int64_t)k * M + n] = 0.0;
+          for (int r = 0; r < kR; ++r) ctx.scratch[(int64_t)r * M + n] = 0.0;
           connected[n] = 0.0;
         }
         continue;
       }
-      ctx.out.data[n] = element();
+      double val = element();
+      if (use_norm) val += d.norm_sign * norm->per_elem[(size_t)n];
+      ctx.out.data[n] = val;
       if (grad) {
-        for (int k = 0; k < K; ++k) ctx.scratch[(int64_t)k * M + n] = g[k];
+        for (int r = 0; r < kR; ++r)
+          ctx.scratch[(int64_t)r * M + n] =
+              ((fam_active >> (kI + r)) & 1) ? g[kI + r] : 0.0;
         connected[n] = mode.active != 0 ? 1.0 : 0.0;
       }
     }
     return;
   }
-  // One element and every argument of length 1: the call of a scalar
-  // density, often one per trip of a loop, without the loop's bookkeeping.
-  if (N == 1 && !empty) {
-    load(0);
-    if (keep == 0 || outside_support()) {
-      ctx.out.data[0] = keep == 0 ? 0.0 : kNegInf;
-      if (grad) std::fill(ctx.scratch, ctx.scratch + K + 1, 0.0);
-      return;
-    }
-    ctx.out.data[0] = element();
-    if (!grad) return;
-    std::copy(g, g + K, ctx.scratch);
-    ctx.scratch[K] = mode.active != 0 ? 1.0 : 0.0;
-    return;
-  }
-  int64_t off[K], n_partials = 0;
-  for (int k = 0; k < K; ++k) {
-    off[k] = n_partials;
-    n_partials += a[k].len;
+  int64_t off[kR > 0 ? kR : 1], n_partials = 0;
+  for (int r = 0; r < kR; ++r) {
+    off[r] = n_partials;
+    n_partials += ra[r].len;
   }
   const auto no_gradient = [&](double value) {
     ctx.out.data[0] = value;
@@ -428,100 +639,298 @@ void density_fwd(KernelCtx& ctx) {
       ctx.scratch[n_partials] = 0.0;
     }
   };
-  if (empty || keep == 0) return no_gradient(0.0);
-  if (F::kSupport) {
+  if (empty || !had_keep) return no_gradient(d.multiplicative ? 1.0 : 0.0);
+  if constexpr (kI == 0) {
+    if (d.multiplicative) {
+      load(0);
+      std::vector<double> p_all((size_t)N);
+      std::vector<double> g_scalar[kR > 0 ? kR : 1];
+      if (grad) {
+        for (int r = 0; r < kR; ++r)
+          if (((fam_active >> (kI + r)) & 1) && ra[r].len == 1)
+            g_scalar[r].resize((size_t)N, 0.0);
+      }
+      const auto mult_loop = [&](auto G) {
+        constexpr bool kGrad = decltype(G)::value;
+        unsigned v = variant;
+        if (const PrologueFn p =
+                kGrad ? d.prologue_grad(v) : d.prologue_val(v)) {
+          if (!p(x, pre)) v = d.fallback_fn(v);
+        }
+        const BlockFn block = kGrad ? d.block_grad(v) : d.block_val(v);
+        alignas(64) double xbuf[K][kB];
+        alignas(64) double gb[K][kB];
+        alignas(64) double lpb[kB];
+        const double* xb[K];
+        for (int r = 0; r < kR; ++r)
+          if (ra[r].len == 1)
+            std::fill(xbuf[kI + r], xbuf[kI + r] + kB, ra[r].data[0]);
+        const unsigned act = fam_active;
+        for (int64_t n0 = 0; n0 < N; n0 += kB) {
+          const int m = (int)std::min<int64_t>(kB, N - n0);
+          const int nb = std::min(kB, (m + 3) & ~3);
+          for (int r = 0; r < kR; ++r) {
+            const int k = kI + r;
+            if (ra[r].len == 1) {
+              xb[k] = xbuf[k];
+            } else if (m == nb) {
+              xb[k] = ra[r].data + n0;
+            } else {
+              std::copy(ra[r].data + n0, ra[r].data + n0 + m, xbuf[k]);
+              std::fill(xbuf[k] + m, xbuf[k] + nb, ra[r].data[n0]);
+              xb[k] = xbuf[k];
+            }
+          }
+          if constexpr (kGrad)
+            for (int r = 0; r < kR; ++r)
+              if ((act >> (kI + r)) & 1)
+                std::fill(gb[kI + r], gb[kI + r] + nb, 0.0);
+          block(xb, pre, lpb, gb, act, nb);
+          std::copy(lpb, lpb + m, p_all.data() + n0);
+          if constexpr (kGrad) {
+            for (int r = 0; r < kR; ++r) {
+              if (!((act >> (kI + r)) & 1)) continue;
+              if (ra[r].len == 1)
+                std::copy(gb[kI + r], gb[kI + r] + m, g_scalar[r].data() + n0);
+              else
+                std::copy(gb[kI + r], gb[kI + r] + m,
+                          ctx.scratch + off[r] + n0);
+            }
+          }
+        }
+      };
+      grad ? mult_loop(std::true_type{}) : mult_loop(std::false_type{});
+      double P = 1.0;
+      bool has_nan = false;
+      for (int64_t i = 0; i < N; ++i) {
+        const double pi = p_all[(size_t)i];
+        if (std::isnan(pi)) has_nan = true;
+        P *= pi;
+      }
+      if (has_nan || std::isnan(P)) {
+        const double kNaN = std::numeric_limits<double>::quiet_NaN();
+        ctx.out.data[0] = kNaN;
+        if (grad) {
+          for (int r = 0; r < kR; ++r) {
+            const double v = ((fam_active >> (kI + r)) & 1) ? kNaN : 0.0;
+            std::fill(ctx.scratch + off[r], ctx.scratch + off[r] + ra[r].len,
+                      v);
+          }
+          ctx.scratch[n_partials] = mode.active != 0 ? 1.0 : 0.0;
+        }
+        return;
+      }
+      ctx.out.data[0] = P;
+      if (!grad) return;
+      // Exclusive products excl[i] = prod_{j != i} p_all[j] in scaled
+      // (mantissa, int64_t exponent) form via std::frexp / std::ldexp:
+      // preserves representable gradients even when both the total product P
+      // and the exclusive product underflow in double before multiplying by a
+      // large local derivative, and handles 0/1/2+ zero factors without
+      // division.
+      struct ScaledProd {
+        double m = 1.0;
+        int64_t e = 0;
+        bool zero = false;
+        void mul(double x) {
+          if (zero || x == 0.0) {
+            zero = true;
+            m = 0.0;
+            e = 0;
+            return;
+          }
+          if (!std::isfinite(x)) {
+            m *= x;
+            return;
+          }
+          int ex = 0;
+          const double mx = std::frexp(x, &ex);
+          m *= mx;
+          e += ex;
+          int em = 0;
+          m = std::frexp(m, &em);
+          e += em;
+        }
+      };
+      std::vector<double> excl_m((size_t)N, 1.0);
+      std::vector<int64_t> excl_e((size_t)N, 0);
+      std::vector<uint8_t> excl_z((size_t)N, 0);
+      ScaledProd pref;
+      for (int64_t i = 0; i < N; ++i) {
+        excl_m[(size_t)i] = pref.m;
+        excl_e[(size_t)i] = pref.e;
+        excl_z[(size_t)i] = pref.zero ? 1 : 0;
+        pref.mul(p_all[(size_t)i]);
+      }
+      ScaledProd suff;
+      for (int64_t i = N - 1; i >= 0; --i) {
+        if (excl_z[(size_t)i] || suff.zero) {
+          excl_z[(size_t)i] = 1;
+          excl_m[(size_t)i] = 0.0;
+          excl_e[(size_t)i] = 0;
+        } else {
+          double m = excl_m[(size_t)i] * suff.m;
+          int64_t e = excl_e[(size_t)i] + suff.e;
+          if (std::isfinite(m)) {
+            int em = 0;
+            m = std::frexp(m, &em);
+            e += em;
+          }
+          excl_m[(size_t)i] = m;
+          excl_e[(size_t)i] = e;
+        }
+        suff.mul(p_all[(size_t)i]);
+      }
+      const auto mul_scaled = [](double em, int64_t ee, uint8_t ez,
+                                 double gval) -> double {
+        if (ez) return 0.0;
+        if (gval == 0.0 || !std::isfinite(gval) || !std::isfinite(em)) {
+          return em * gval;
+        }
+        int eg = 0;
+        const double mg = std::frexp(gval, &eg);
+        const int64_t te = ee + eg;
+        const double prod = em * mg;
+        if (te > 2048) {
+          return std::copysign(std::numeric_limits<double>::infinity(), prod);
+        }
+        if (te < -2048) return std::copysign(0.0, prod);
+        return std::ldexp(prod, static_cast<int>(te));
+      };
+      for (int r = 0; r < kR; ++r) {
+        if (!((fam_active >> (kI + r)) & 1)) continue;
+        if (ra[r].len == 1) {
+          CompensatedSum cs;
+          for (int64_t i = 0; i < N; ++i) {
+            if (!excl_z[(size_t)i]) {
+              cs.add(mul_scaled(excl_m[(size_t)i], excl_e[(size_t)i], 0,
+                                g_scalar[r][(size_t)i]));
+            }
+          }
+          ctx.scratch[off[r]] = cs.value();
+        } else {
+          for (int64_t i = 0; i < N; ++i) {
+            ctx.scratch[off[r] + i] =
+                mul_scaled(excl_m[(size_t)i], excl_e[(size_t)i],
+                           excl_z[(size_t)i], ctx.scratch[off[r] + i]);
+          }
+        }
+      }
+      ctx.scratch[n_partials] = mode.active != 0 ? 1.0 : 0.0;
+      return;
+    }
+  }
+  if (d.has_support) {
     const bool outside =
-        any_block<K>(a, (1u << K) - 1, N, [](const double* const* xb, int nb) {
-          return F::outside_support_block(xb, nb);
-        });
+        any_block<K, kI>(ia, ra, (1u << K) - 1, N, d.outside_support_block);
     if (outside) return no_gradient(kNegInf);
   }
   load(0);
-  CompensatedSum lp, gs[K];
-  if (once != F::kNone) {
-    // The terms that are the same at every element: once, times N.
+  CompensatedSum lp, gs[kR > 0 ? kR : 1];
+  if (once != d.none_variant) {
     std::fill(g, g + K, 0.0);
-    const double v =
-        grad ? F::template element<true>(once, x, pre, g, mode.active)
-             : F::template element<false>(once, x, pre, g, mode.active);
+    const double v = grad ? d.element_grad(once, x, pre, g, fam_active)
+                          : d.element_val(once, x, pre, g, fam_active);
     lp.add((double)N * v);
     if (grad)
-      for (int k = 0; k < K; ++k)
-        if (a[k].len == 1) gs[k].add((double)N * g[k]);
+      for (int r = 0; r < kR; ++r)
+        if (ra[r].len == 1) gs[r].add((double)N * g[kI + r]);
   }
-  if (variant == F::kNone && grad)
-    for (int k = 0; k < K; ++k)
-      if (a[k].len != 1)
-        std::fill(ctx.scratch + off[k], ctx.scratch + off[k] + N, 0.0);
-  // The elements, in a loop compiled for the variant. Its prologue runs
-  // after the checks and the support have passed, so that it raises nothing
-  // that the elements would not.
-  // The elements in blocks of kB, in a loop compiled for the variant. A
-  // block's lanes past the last element repeat its first element, and their
-  // values and partials are dropped before the sums. The prologue runs after
-  // the checks and the support have passed, so that it raises nothing that
-  // the elements would not.
+  if (variant == d.none_variant) {
+    if (grad)
+      for (int r = 0; r < kR; ++r)
+        if (ra[r].len != 1)
+          std::fill(ctx.scratch + off[r], ctx.scratch + off[r] + N, 0.0);
+    if (use_norm) lp.add(d.norm_sign * norm->sum);
+  }
   const auto loop = [&](auto G) {
     constexpr bool kGrad = decltype(G)::value;
     unsigned v = variant;
-    if (const PrologueFn p = F::template prologue_fn<kGrad>(v)) {
-      if (!p(x, pre)) v = F::fallback(v);
+    if (const PrologueFn p = kGrad ? d.prologue_grad(v) : d.prologue_val(v)) {
+      if (!p(x, pre)) v = d.fallback_fn(v);
     }
-    const BlockFn block = F::template block_fn<kGrad>(v);
-    // A block reads a vector argument in place, a length-1 argument from a
-    // buffer of copies, and the last, partial block from a padded copy.
+    const BlockFn block = kGrad ? d.block_grad(v) : d.block_val(v);
     alignas(64) double xbuf[K][kB];
     alignas(64) double gb[K][kB];
     alignas(64) double lpb[kB];
     const double* xb[K];
-    for (int k = 0; k < K; ++k)
-      if (a[k].len == 1) std::fill(xbuf[k], xbuf[k] + kB, a[k].data[0]);
-    CompensatedSum l = lp, s[K];
-    for (int k = 0; k < K; ++k) s[k] = gs[k];
-    const unsigned act = mode.active;
+    for (int k = 0; k < kI; ++k)
+      if (ia[k].len == 1)
+        std::fill(xbuf[k], xbuf[k] + kB, static_cast<double>(ia[k].data[0]));
+    for (int r = 0; r < kR; ++r)
+      if (ra[r].len == 1)
+        std::fill(xbuf[kI + r], xbuf[kI + r] + kB, ra[r].data[0]);
+    CompensatedSum l = lp, s[kR > 0 ? kR : 1];
+    for (int r = 0; r < kR; ++r) s[r] = gs[r];
+    const unsigned act = fam_active;
+    const bool norm_in_loop = use_norm && !norm->fast_mode;
     for (int64_t n0 = 0; n0 < N; n0 += kB) {
-      // m elements, computed over nb lanes (m rounded up to a multiple of
-      // 4), so that a short call does not run a whole block.
       const int m = (int)std::min<int64_t>(kB, N - n0);
       const int nb = std::min(kB, (m + 3) & ~3);
-      for (int k = 0; k < K; ++k) {
-        if (a[k].len == 1) {
+      for (int k = 0; k < kI; ++k) {
+        if (ia[k].len == 1) {
+          xb[k] = xbuf[k];
+        } else {
+          STANLI_LANES
+          for (int i = 0; i < m; ++i)
+            xbuf[k][i] = static_cast<double>(ia[k].data[n0 + i]);
+          if (m < nb)
+            std::fill(xbuf[k] + m, xbuf[k] + nb,
+                      static_cast<double>(ia[k].data[n0]));
+          xb[k] = xbuf[k];
+        }
+      }
+      for (int r = 0; r < kR; ++r) {
+        const int k = kI + r;
+        if (ra[r].len == 1) {
           xb[k] = xbuf[k];
         } else if (m == nb) {
-          xb[k] = a[k].data + n0;
+          xb[k] = ra[r].data + n0;
         } else {
-          std::copy(a[k].data + n0, a[k].data + n0 + m, xbuf[k]);
-          std::fill(xbuf[k] + m, xbuf[k] + nb, a[k].data[n0]);
+          std::copy(ra[r].data + n0, ra[r].data + n0 + m, xbuf[k]);
+          std::fill(xbuf[k] + m, xbuf[k] + nb, ra[r].data[n0]);
           xb[k] = xbuf[k];
         }
       }
       if constexpr (kGrad)
-        for (int k = 0; k < K; ++k)
-          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
+        for (int r = 0; r < kR; ++r)
+          if ((act >> (kI + r)) & 1)
+            std::fill(gb[kI + r], gb[kI + r] + nb, 0.0);
       block(xb, pre, lpb, gb, act, nb);
+      if (norm_in_loop) {
+        const double* np = norm->per_elem.data() + n0;
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) lpb[i] += d.norm_sign * np[i];
+      }
       l.add(block_sum(lpb, m));
       if constexpr (kGrad) {
-        // An argument that is not autodiff has no partial: its scratch is
-        // not read.
-        for (int k = 0; k < K; ++k) {
-          if (!((act >> k) & 1)) continue;
-          if (a[k].len == 1)
-            s[k].add(block_sum(gb[k], m));
+        for (int r = 0; r < kR; ++r) {
+          if (!((act >> (kI + r)) & 1)) continue;
+          if (ra[r].len == 1)
+            s[r].add(block_sum(gb[kI + r], m));
           else
-            std::copy(gb[k], gb[k] + m, ctx.scratch + off[k] + n0);
+            std::copy(gb[kI + r], gb[kI + r] + m, ctx.scratch + off[r] + n0);
         }
       }
     }
+    if (use_norm && norm->fast_mode) l.add(d.norm_sign * norm->sum);
     lp = l;
-    for (int k = 0; k < K; ++k) gs[k] = s[k];
+    for (int r = 0; r < kR; ++r) gs[r] = s[r];
   };
-  if (variant != F::kNone)
+  if (variant != d.none_variant)
     grad ? loop(std::true_type{}) : loop(std::false_type{});
   ctx.out.data[0] = lp.value();
   if (!grad) return;
-  for (int k = 0; k < K; ++k)
-    if (a[k].len == 1) ctx.scratch[off[k]] = gs[k].value();
+  for (int r = 0; r < kR; ++r)
+    if (ra[r].len == 1) ctx.scratch[off[r]] = gs[r].value();
   ctx.scratch[n_partials] = mode.active != 0 ? 1.0 : 0.0;
+}
+
+template <class F>
+void density_fwd(KernelCtx& ctx) {
+  static constexpr DensityDesc kDesc =
+      make_density_desc_impl<F>(std::make_integer_sequence<int, F::kChecks>{});
+  density_fwd_impl<F::kArgs, detail::IntArgsTrait<F>::value>(ctx, kDesc);
 }
 
 }  // namespace stdlib

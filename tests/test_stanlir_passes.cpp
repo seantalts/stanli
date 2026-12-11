@@ -6260,6 +6260,167 @@ void test_lpmf_norm_cache() {
     expect_true("invalid binomial still throws domain_error at runtime",
                 threw2);
   }
+  // LpmfNormCache lifecycle: equivalent-key sharing, different-key nonsharing,
+  // repeated evals, cloned runners, and endpoint (y=0) cases.
+  {
+    const uint8_t mode = DensityMode::all_active(1, false).byte();
+    Prog p = build([&](Builder& b) {
+      const ValueId x1 = b.param(Type::vec(3));
+      const ValueId x2 = b.param(Type::vec(3));
+      const ValueId x3 = b.param(Type::vec(3));
+      auto add_site = [&](const std::vector<int32_t>& idata) {
+        KernelSite s;
+        expect_true("lifecycle bind",
+                    bind_kernel_site(OP_POISSON_LPMF, mode, {3}, 1, idata,
+                                     nullptr, &s));
+        const uint32_t si = (uint32_t)b.module().sites.size();
+        b.module().sites.push_back(std::move(s));
+        return si;
+      };
+      const uint32_t s0 = add_site({0, 1, 5});
+      const uint32_t s1 = add_site({0, 1, 5});
+      const uint32_t s2 = add_site({0, 2, 5});
+      b.target_add(b.call_kernel(s0, {x1}, {Type::scalar()})[0]);
+      b.target_add(b.call_kernel(s1, {x2}, {Type::scalar()})[0]);
+      b.target_add(b.call_kernel(s2, {x3}, {Type::scalar()})[0]);
+    });
+    const int n_cached = pass_precompute_lpmf_norms(p.m, p.fn, FpMode::Default);
+    expect_count("lifecycle 3 sites cached", n_cached, 3);
+    expect_true("equivalent-key sites share cache ptr",
+                p.m.sites[0].udata != nullptr &&
+                    p.m.sites[0].udata == p.m.sites[1].udata);
+    expect_true("different-key site has distinct cache ptr",
+                p.m.sites[2].udata != nullptr &&
+                    p.m.sites[2].udata != p.m.sites[0].udata);
+    AdResult ad = build_reverse_ad(p.m, p.fn);
+    lower_to_core(p.m);
+    InterpRunner r_orig(p.m, ad, p.fn);
+    InterpRunner r_clone(p.m, ad, p.fn);
+    const double pts[2][9] = {
+        {1.0, 2.0, 3.0, 1.5, 2.5, 3.5, 0.5, 1.2, 4.0},
+        {2.0, 0.5, 6.0, 0.8, 3.0, 1.2, 1.1, 2.2, 3.3},
+    };
+    for (int rep = 0; rep < 3; ++rep) {
+      for (const auto& pt : pts) {
+        std::vector<double> g1(9), g2(9);
+        const double v1 = r_orig.gradient(pt, 1.0, g1.data());
+        const double v2 = r_clone.gradient(pt, 1.0, g2.data());
+        expect_true("cloned runner lp exact", v1 == v2);
+        for (int i = 0; i < 9; ++i)
+          expect_true("cloned runner grad exact",
+                      g1[(size_t)i] == g2[(size_t)i]);
+      }
+    }
+  }
+  // Must-Fix #7: scalar integer inline checks print actual offending value
+  // (-17, INT_MIN), never literal -1, for BOTH static-idata and
+  // runtime-outcome.
+  {
+    auto check_inline_msg = [&](uint16_t op, std::vector<int32_t> idata,
+                                int n_real, const std::vector<double>& xvals,
+                                const std::string& expect_exact,
+                                const char* label) {
+      Prog p = build([&](Builder& b) {
+        std::vector<ValueId> rargs;
+        std::vector<int64_t> rlens((size_t)n_real, 1);
+        for (int k = 0; k < n_real; ++k)
+          rargs.push_back(b.param(Type::scalar()));
+        KernelSite s;
+        const uint8_t mode =
+            DensityMode::all_active((uint8_t)n_real, false).byte();
+        expect_true(std::string(label) + " bind",
+                    bind_kernel_site(op, mode, rlens, 1, idata, nullptr, &s));
+        const uint32_t sid = (uint32_t)b.module().sites.size();
+        b.module().sites.push_back(std::move(s));
+        b.target_add(b.call_kernel(sid, rargs, {Type::scalar()})[0]);
+      });
+      const int inlined =
+          pass_inline_stdlib_densities(p.m, p.fn, PassOptions{});
+      expect_count(std::string(label) + " inlined", inlined, 1);
+      AdResult ad = build_reverse_ad(p.m, p.fn);
+      lower_to_core(p.m);
+      InterpRunner r(p.m, ad, p.fn);
+      std::string msg;
+      try {
+        r.forward(xvals.data());
+      } catch (const std::domain_error& e) {
+        msg = e.what();
+      }
+      expect_true(
+          std::string(label) + " got='" + msg + "' want='" + expect_exact + "'",
+          msg == expect_exact);
+    };
+    check_inline_msg(OP_POISSON_LPMF, {-17}, 1, {1.0},
+                     "poisson_lpmf: Random variable is -17, but must be >= 0!",
+                     "inline_poisson_neg17");
+    check_inline_msg(
+        OP_POISSON_LPMF, {std::numeric_limits<int32_t>::min()}, 1, {1.0},
+        "poisson_lpmf: Random variable is -2147483648, but must be >= 0!",
+        "inline_poisson_intmin");
+    check_inline_msg(OP_BETA_BINOMIAL_LPMF, binom_idata({0}, {-17}, 3), 2,
+                     {1.0, 1.0},
+                     "beta_binomial_lpmf: Population size parameter is -17, "
+                     "but must be >= 0!",
+                     "inline_beta_binomial_neg17");
+    // Runtime-outcome scalar inlining path (OP_RUNTIME_INT_DENSITY),
+    // covering both -17 and INT_MIN with exact full error messages.
+    auto check_rt_inline_msg =
+        [&](double y_val, const std::string& expect_exact, const char* label) {
+          Prog p = build([&](Builder& b) {
+            const ValueId y_rt = b.constant(y_val);
+            const ValueId lam = b.param(Type::scalar());
+            KernelSite inner;
+            const uint8_t mode = DensityMode::all_active(1, false).byte();
+            expect_true(std::string(label) + " bind inner",
+                        bind_kernel_site(OP_POISSON_LPMF, mode, {1}, 1, {0},
+                                         nullptr, &inner));
+            auto payload = std::make_shared<RuntimeOutcomeCall>();
+            payload->kernel = find_kernel(OP_POISSON_LPMF);
+            payload->opcode = OP_POISSON_LPMF;
+            payload->variant = mode;
+            payload->n_int = 1;
+            payload->idata = {0};
+            payload->slots = {{0, 0}};
+            KernelSite rt;
+            rt.opcode = OP_RUNTIME_INT_DENSITY;
+            rt.n_in = 2;
+            rt.variant = mode;
+            rt.forward = &runtime_outcome_fwd;
+            rt.backward = inner.backward;
+            rt.scratch_len = inner.scratch_len;
+            rt.in_len[0] = 1;
+            rt.in_len[1] = 1;
+            rt.out_len = 1;
+            rt.udata = std::move(payload);
+            const uint32_t sid = (uint32_t)b.module().sites.size();
+            b.module().sites.push_back(std::move(rt));
+            b.target_add(b.call_kernel(sid, {y_rt, lam}, {Type::scalar()})[0]);
+          });
+          const int inlined =
+              pass_inline_stdlib_densities(p.m, p.fn, PassOptions{});
+          expect_count(std::string(label) + " inlined", inlined, 1);
+          AdResult ad = build_reverse_ad(p.m, p.fn);
+          lower_to_core(p.m);
+          InterpRunner r(p.m, ad, p.fn);
+          std::string msg;
+          try {
+            const double x[1] = {1.0};
+            r.forward(x);
+          } catch (const std::domain_error& e) {
+            msg = e.what();
+          }
+          expect_true(std::string(label) + " got='" + msg + "' want='" +
+                          expect_exact + "'",
+                      msg == expect_exact);
+        };
+    check_rt_inline_msg(
+        -17.0, "poisson_lpmf: Random variable is -17, but must be >= 0!",
+        "rt_inline_neg17");
+    check_rt_inline_msg(
+        static_cast<double>(std::numeric_limits<int32_t>::min()),
+        "poisson_lpmf: Random variable is -2147483648, but must be >= 0!",
+        "rt_inline_intmin");
+  }
 }
 
 void test_loop_data_hoist_and_spec() {

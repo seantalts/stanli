@@ -88,6 +88,230 @@
   },
   "note": "At point 4 Stan Math's exp_mod_normal_lpdf underflows erfc(x) to 0 and computes 0/0 = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's asymptotic log_erfc stays finite and produces the exact gradient 0."
  },
+ "function-signatures/distributions/univariate/continuous/gumbel/gumbel_cdf.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's gumbel_cdf underflows a factor to 0 and divides 0/0 = NaN in the multiplicative product rule on an unread transformed parameter, propagating 0 * NaN = NaN into lp_grad. stanli's zero-factor product rule stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/gumbel/gumbel_lccdf.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    5,
+    11,
+    17,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's gumbel_lccdf underflows intermediates and produces NaN partials on an unread transformed parameter, propagating 0 * NaN = NaN into lp_grad. stanli's log1m_exp form stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/lognormal/lognormal_cdf.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    4,
+    5,
+    7,
+    11,
+    13,
+    17,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's lognormal_cdf underflows a factor to 0 and divides 0/0 = NaN in the multiplicative product rule on an unread transformed parameter, propagating 0 * NaN = NaN into lp_grad. stanli's zero-factor product rule stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/lognormal/lognormal_lcdf.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    4,
+    5,
+    7,
+    11,
+    13,
+    17,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's lognormal_lcdf underflows erfc to 0 and computes 0/0 = NaN partials on an unread transformed parameter, propagating 0 * NaN = NaN into lp_grad. stanli's asymptotic log_Phi_std stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/pareto/pareto_cdf.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's pareto_cdf underflows/overflows intermediates and produces NaN partials on an unread transformed parameter, propagating 0 * NaN = NaN into lp_grad. stanli's expm1 and zero-factor product rule stay finite and produce the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/pareto/pareto_lcdf.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's pareto_lcdf underflows/overflows intermediates and produces NaN partials on an unread transformed parameter, propagating 0 * NaN = NaN into lp_grad. stanli's log1m_exp form stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/pareto_type_2/pareto_type_2_cdf_1.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's pareto_type_2_cdf underflows/overflows intermediates and produces NaN partials on an unread transformed parameter, propagating 0 * NaN = NaN into lp_grad. stanli's expm1 and zero-factor product rule stay finite and produce the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/pareto_type_2/pareto_type_2_cdf_2.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's pareto_type_2_cdf underflows/overflows intermediates and produces NaN partials on an unread transformed parameter, propagating 0 * NaN = NaN into lp_grad. stanli's expm1 and zero-factor product rule stay finite and produce the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/pareto_type_2/pareto_type_2_cdf_log_1.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's pareto_type_2_lcdf underflows/overflows intermediates and produces NaN partials on an unread transformed parameter, propagating 0 * NaN = NaN into lp_grad. stanli's log1m_exp form stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/pareto_type_2/pareto_type_2_cdf_log_2.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's pareto_type_2_lcdf underflows/overflows intermediates and produces NaN partials on an unread transformed parameter, propagating 0 * NaN = NaN into lp_grad. stanli's log1m_exp form stays finite and produces the exact gradient 0."
+ },
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_cdf_1.stan": {
   "note": "At point 4 some elements of Stan Math's skew_normal cdf underflow: 0.5*erfc(-h/sqrt 2) - 2*owens_t(h, alpha) cancels to rounding noise near h = -37, and the gradient divides by it. Which elements come out exactly 0, and so NaN, depends on the last bit of the platform's erfc and of Boost's long-double owens_t, so CmdStan's own NaN pattern differs between Mac, Linux and Windows.",
   "platform_dependent": [

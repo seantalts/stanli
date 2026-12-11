@@ -336,7 +336,6 @@ struct loglogistic_lpdf_family {
     }
     block_log(xb[0], v20, nb);
     block_log(xb[1], v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v47 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -413,7 +412,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v82;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v62 = 0.0;
         [[maybe_unused]] double v73 = 0.0;
@@ -647,7 +645,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v82;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v62 = 0.0;
         [[maybe_unused]] double v73 = 0.0;
@@ -810,7 +807,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) v80[i] = (v7[i] == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_log(xb[0], v20, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v47 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -889,7 +885,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v82;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v62 = 0.0;
         [[maybe_unused]] double v73 = 0.0;
@@ -1122,7 +1117,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v82;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v62 = 0.0;
         [[maybe_unused]] double v73 = 0.0;
@@ -1280,7 +1274,6 @@ struct loglogistic_lpdf_family {
     }
     block_log(xb[0], v20, nb);
     block_log(xb[1], v21, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v47 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -1357,7 +1350,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v82;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v62 = 0.0;
         [[maybe_unused]] double v73 = 0.0;
@@ -1590,7 +1582,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v82;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v62 = 0.0;
         [[maybe_unused]] double v73 = 0.0;
@@ -1752,7 +1743,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) v80[i] = (v7[i] == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_log(xb[0], v20, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v47 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -1831,7 +1821,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v82;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v62 = 0.0;
         [[maybe_unused]] double v73 = 0.0;
@@ -2080,7 +2069,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], a50[i], gb[2][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v67 = 0.0;
         [[maybe_unused]] double v78 = 0.0;
@@ -2332,7 +2320,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], a50[i], gb[2][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v67 = 0.0;
         [[maybe_unused]] double v78 = 0.0;
@@ -2592,7 +2579,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], a50[i], gb[2][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v67 = 0.0;
         [[maybe_unused]] double v78 = 0.0;
@@ -2846,7 +2832,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], a50[i], gb[2][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v67 = 0.0;
         [[maybe_unused]] double v78 = 0.0;
@@ -3105,7 +3090,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) recip_ovf |= ((std::fabs(a50[i]) > pre[3]) || (std::fabs(a50[i]) < pre[4] && a50[i] != 0.0)) ? 1 : 0;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v67 = 0.0;
         [[maybe_unused]] double v78 = 0.0;
@@ -3366,7 +3350,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) recip_ovf |= ((std::fabs(a50[i]) > pre[7]) || (std::fabs(a50[i]) < pre[8] && a50[i] != 0.0)) ? 1 : 0;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v67 = 0.0;
         [[maybe_unused]] double v78 = 0.0;
@@ -3542,7 +3525,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) v85[i] = (v11[i] == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_log(xb[0], v24, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v52 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -3631,7 +3613,6 @@ struct loglogistic_lpdf_family {
       if constexpr (kGrad) recip_ovf |= ((std::fabs(a50[i]) > pre[8]) || (std::fabs(a50[i]) < pre[9] && a50[i] != 0.0)) ? 1 : 0;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v67 = 0.0;
         [[maybe_unused]] double v78 = 0.0;

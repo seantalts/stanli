@@ -21,7 +21,14 @@ inline void pow_rule(uint8_t law, double t, double va, double vb, double vd,
     return;
   }
   const double m = t * vd;
-  adj_a += m * vb / va;
+  if (std::fabs(vd) < std::numeric_limits<double>::min() && va > 0.0 &&
+      va < 1.0 && std::isfinite(vb)) {
+    const double p = std::pow(va, vb - 1.0);
+    const double bp = vb * p;
+    adj_a += std::isfinite(bp) ? t * bp : (t * p) * vb;
+  } else {
+    adj_a += m * vb / va;
+  }
   adj_b += m * std::log(va);
 }
 

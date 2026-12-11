@@ -7585,9 +7585,43 @@ impl<'a, 'b> Lower<'a, 'b> {
         let yv = self.ld(ym, i);
         let m = self.b.ins().fmul(t, yv);
         if let Some(c) = ca {
+            let inf = self.fconst(f64::INFINITY);
+            let one = self.fconst(1.0);
+            let dbl_min = self.fconst(f64::MIN_POSITIVE);
+            let y_abs = self.b.ins().fabs(yv);
+            let y_sub = self.b.ins().fcmp(FloatCC::LessThan, y_abs, dbl_min);
+            let a_pos = self.b.ins().fcmp(FloatCC::GreaterThan, av, z);
+            let a_lt1 = self.b.ins().fcmp(FloatCC::LessThan, av, one);
+            let b_abs = self.b.ins().fabs(bv);
+            let b_fin = self.b.ins().fcmp(FloatCC::LessThan, b_abs, inf);
+            let u0 = self.b.ins().band(y_sub, a_pos);
+            let u1 = self.b.ins().band(a_lt1, b_fin);
+            let underflow = self.b.ins().band(u0, u1);
+            let uf_blk = self.b.create_block();
+            let norm_blk = self.b.create_block();
+            let ca_done = self.b.create_block();
+            self.b.ins().brif(underflow, uf_blk, &[], norm_blk, &[]);
+
+            self.b.switch_to_block(uf_blk);
+            let bm1 = self.b.ins().fsub(bv, one);
+            let p = self.call_bin(fns::POW, av, bm1);
+            let bp = self.b.ins().fmul(bv, p);
+            let bp_abs = self.b.ins().fabs(bp);
+            let bp_fin = self.b.ins().fcmp(FloatCC::LessThan, bp_abs, inf);
+            let t_bp = self.b.ins().fmul(t, bp);
+            let tp = self.b.ins().fmul(t, p);
+            let tp_b = self.b.ins().fmul(tp, bv);
+            let x_uf = self.b.ins().select(bp_fin, t_bp, tp_b);
+            self.put_adj(ow, c, ia, x_uf);
+            self.b.ins().jump(ca_done, &[]);
+
+            self.b.switch_to_block(norm_blk);
             let mb = self.b.ins().fmul(m, bv);
             let x = self.b.ins().fdiv(mb, av);
             self.put_adj(ow, c, ia, x);
+            self.b.ins().jump(ca_done, &[]);
+
+            self.b.switch_to_block(ca_done);
         }
         if let Some(c) = cb {
             let lg = self.call_un(fns::LOG, av);

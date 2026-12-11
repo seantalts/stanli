@@ -39,14 +39,37 @@ int count_opcode(const ModelProgram& g, uint16_t opcode) {
   return c.outside + c.inside;
 }
 
+void count_logs_in(const ir::Module& m, ir::RegionId region, bool in_loop,
+                   int* outside, int* inside) {
+  for (ir::OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
+    if (op.kind == ir::OpKind::Unary &&
+        static_cast<ir::UnaryOp>(op.sub) == ir::UnaryOp::Log)
+      ++*(in_loop ? inside : outside);
+    const bool sub_loop =
+        in_loop || op.kind == ir::OpKind::For || op.kind == ir::OpKind::While;
+    for (uint16_t r = 0; r < op.n_regions; ++r)
+      count_logs_in(m, op.region_id(r), sub_loop, outside, inside);
+  }
+}
+
+testutil::CallCount count_direct_logs(const ModelProgram& g) {
+  testutil::CallCount c;
+  if (!g.program || !g.program->module) return c;
+  const ir::Module& m = *g.program->module;
+  const uint32_t fn = testutil::direct_entry(*g.program);
+  if (fn == ir::kNone) return c;
+  count_logs_in(m, m.functions[fn].body, false, &c.outside, &c.inside);
+  return c;
+}
+
 Run run(const std::string& name, const CompileOptions& options) {
   const std::string stem = "tests/fixtures/" + name;
   const DataMap data = DataMap::from_json(slurp(stem + ".json"));
   CompiledModel cm = compile_model(slurp(stem + ".mir"), data, 1, options);
   Run r;
   r.ops = testutil::direct_ops(cm.program).size();
-  const testutil::CallCount bernoulli =
-      testutil::count_direct_calls(cm.program, OP_BERNOULLI_LPMF);
+  const testutil::CallCount bernoulli = count_direct_logs(cm.program);
   r.bernoulli = bernoulli.outside;
   r.bernoulli_in_loops = bernoulli.inside;
   r.normal = count_opcode(cm.program, OP_NORMAL_LPDF);

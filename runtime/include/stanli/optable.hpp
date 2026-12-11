@@ -337,6 +337,25 @@ namespace stanli {
   X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3)   \
   X(OP_CAUCHY_LPDF, cauchy_lpdf, 3)
 
+// Discrete densities (LPMFs) whose kernel comes from the Stan standard library
+// (runtime/stdlib, kernels/stdlib_densities.cpp). Each entry carries
+// (opcode, fn, n_int, n_real, tier): n_int leading integer arguments ride in
+// idata (flat for 1-int, IntGroups for 2-int) and n_real real arguments ride
+// in ctx.in[0..n_real-1].
+#define STANLI_STDLIB_LPMF_LIST(X)                                \
+  X(OP_BERNOULLI_LPMF, bernoulli_lpmf, 1, 1, 3)                   \
+  X(OP_BERNOULLI_LOGIT_LPMF, bernoulli_logit_lpmf, 1, 1, 3)       \
+  X(OP_POISSON_LPMF, poisson_lpmf, 1, 1, 3)                       \
+  X(OP_POISSON_LOG_LPMF, poisson_log_lpmf, 1, 1, 3)               \
+  X(OP_NEG_BINOMIAL_2_LPMF, neg_binomial_2_lpmf, 1, 2, 3)         \
+  X(OP_NEG_BINOMIAL_2_LOG_LPMF, neg_binomial_2_log_lpmf, 1, 2, 3) \
+  X(OP_NEG_BINOMIAL_LPMF, neg_binomial_lpmf, 1, 2, 2)             \
+  X(OP_BETA_NEG_BINOMIAL_LPMF, beta_neg_binomial_lpmf, 1, 3, 2)   \
+  X(OP_YULE_SIMON_LPMF, yule_simon_lpmf, 1, 1, 2)                 \
+  X(OP_BINOMIAL_LPMF, binomial_lpmf, 2, 1, 3)                     \
+  X(OP_BINOMIAL_LOGIT_LPMF, binomial_logit_lpmf, 2, 1, 3)         \
+  X(OP_BETA_BINOMIAL_LPMF, beta_binomial_lpmf, 2, 2, 2)
+
 // For each standard-library density: where Stan Math runs its argument
 // checks relative to its early returns of 0, for an empty argument and for
 // a propto call with no autodiff argument (StdlibChecks), and the arguments
@@ -370,7 +389,61 @@ namespace stanli {
   X(loglogistic_lpdf, First, y, alpha, beta)                    \
   X(pareto_lpdf, AfterEmpty, y, y_min, alpha)                   \
   X(rayleigh_lpdf, First, y, sigma)                             \
-  X(beta_proportion_lpdf, AfterEmpty, y, mu, kappa)
+  X(beta_proportion_lpdf, AfterEmpty, y, mu, kappa)             \
+  X(bernoulli_lpmf, First, y, theta)                            \
+  X(bernoulli_logit_lpmf, AfterEmpty, y, alpha)                 \
+  X(poisson_lpmf, First, y, lambda)                             \
+  X(poisson_log_lpmf, First, y, alpha)                          \
+  X(neg_binomial_2_lpmf, First, y, mu, phi)                     \
+  X(neg_binomial_2_log_lpmf, First, y, eta, phi)                \
+  X(neg_binomial_lpmf, First, y, alpha, beta)                   \
+  X(beta_neg_binomial_lpmf, AfterEmpty, y, r, alpha, beta)      \
+  X(yule_simon_lpmf, AfterEmpty, y, alpha)                      \
+  X(binomial_lpmf, First, n, N, theta)                          \
+  X(binomial_logit_lpmf, First, n, N, alpha)                    \
+  X(beta_binomial_lpmf, AfterEmpty, n, N, alpha, beta)          \
+  X(std_normal_cdf, First, y)                                   \
+  X(normal_cdf, First, y, mu, sigma)                            \
+  X(exponential_cdf, First, y, beta)                            \
+  X(exponential_lcdf, First, y, beta)                           \
+  X(exponential_lccdf, First, y, beta)                          \
+  X(weibull_cdf, First, y, alpha, sigma)                        \
+  X(weibull_lcdf, First, y, alpha, sigma)                       \
+  X(weibull_lccdf, First, y, alpha, sigma)                      \
+  X(logistic_cdf, First, y, mu, sigma)                          \
+  X(logistic_lcdf, First, y, mu, sigma)                         \
+  X(logistic_lccdf, First, y, mu, sigma)                        \
+  X(lognormal_cdf, First, y, mu, sigma)                         \
+  X(lognormal_lcdf, First, y, mu, sigma)                        \
+  X(lognormal_lccdf, First, y, mu, sigma)                       \
+  X(pareto_type_2_cdf, AfterEmpty, y, mu, lambda, alpha)        \
+  X(pareto_type_2_lcdf, AfterEmpty, y, mu, lambda, alpha)       \
+  X(pareto_type_2_lccdf, AfterEmpty, y, mu, lambda, alpha)      \
+  X(skew_double_exponential_cdf, First, y, mu, sigma, tau)      \
+  X(skew_double_exponential_lcdf, First, y, mu, sigma, tau)     \
+  X(skew_double_exponential_lccdf, First, y, mu, sigma, tau)    \
+  X(gumbel_cdf, First, y, mu, beta)                             \
+  X(gumbel_lcdf, First, y, mu, beta)                            \
+  X(gumbel_lccdf, First, y, mu, beta)                           \
+  X(frechet_cdf, First, y, alpha, sigma)                        \
+  X(frechet_lcdf, First, y, alpha, sigma)                       \
+  X(frechet_lccdf, First, y, alpha, sigma)                      \
+  X(cauchy_cdf, First, y, mu, sigma)                            \
+  X(cauchy_lcdf, First, y, mu, sigma)                           \
+  X(cauchy_lccdf, First, y, mu, sigma)                          \
+  X(uniform_cdf, First, y, alpha, beta)                         \
+  X(uniform_lcdf, First, y, alpha, beta)                        \
+  X(uniform_lccdf, First, y, alpha, beta)                       \
+  X(pareto_cdf, AfterEmpty, y, y_min, alpha)                    \
+  X(pareto_lcdf, AfterEmpty, y, y_min, alpha)                   \
+  X(pareto_lccdf, AfterEmpty, y, y_min, alpha)                  \
+  X(rayleigh_cdf, First, y, sigma)                              \
+  X(rayleigh_lcdf, First, y, sigma)                             \
+  X(rayleigh_lccdf, First, y, sigma)                            \
+  X(loglogistic_cdf, First, y, alpha, beta)                     \
+  X(double_exponential_cdf, First, y, mu, sigma)                \
+  X(double_exponential_lcdf, First, y, mu, sigma)               \
+  X(double_exponential_lccdf, First, y, mu, sigma)
 
 // First: before both returns. AfterEmpty: after the return for an empty
 // argument, before the propto one. AfterBoth: after both.
@@ -399,7 +472,13 @@ enum class StdlibBoundFormat : uint8_t { ToString };
 // A row may name a family whose source waits in runtime/stdlib/pending.
 #define STANLI_STDLIB_CHECK_BOUND_FORMATS(X) \
   X(pareto_type_2_lpdf, 1, ToString)         \
-  X(uniform_lpdf, 4, ToString)
+  X(uniform_lpdf, 4, ToString)               \
+  X(pareto_type_2_cdf, 4, ToString)          \
+  X(pareto_type_2_lcdf, 4, ToString)         \
+  X(pareto_type_2_lccdf, 4, ToString)        \
+  X(uniform_cdf, 4, ToString)                \
+  X(uniform_lcdf, 4, ToString)               \
+  X(uniform_lccdf, 4, ToString)
 struct StdlibCheckBoundFormat {
   const char* fn;
   int check;
@@ -475,91 +554,99 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
 // like that would change the value and leave the partials describing the
 // old one. rvar has no arithmetic operators precisely so this fails to
 // compile instead.
-#define STANLI_SCALAR_CDF_LIST_A(X)                           \
-  X(OP_BETA_CDF, beta_cdf, 3)                                 \
-  X(OP_BETA_LCCDF, beta_lccdf, 3)                             \
-  X(OP_BETA_LCDF, beta_lcdf, 3)                               \
-  X(OP_BETA_PROPORTION_LCCDF, beta_proportion_lccdf, 3)       \
-  X(OP_BETA_PROPORTION_LCDF, beta_proportion_lcdf, 3)         \
-  X(OP_CAUCHY_CDF, cauchy_cdf, 3)                             \
-  X(OP_CAUCHY_LCCDF, cauchy_lccdf, 3)                         \
-  X(OP_CAUCHY_LCDF, cauchy_lcdf, 3)                           \
-  X(OP_CHI_SQUARE_CDF, chi_square_cdf, 2)                     \
-  X(OP_CHI_SQUARE_LCCDF, chi_square_lccdf, 2)                 \
-  X(OP_CHI_SQUARE_LCDF, chi_square_lcdf, 2)                   \
-  X(OP_DOUBLE_EXPONENTIAL_CDF, double_exponential_cdf, 3)     \
-  X(OP_DOUBLE_EXPONENTIAL_LCCDF, double_exponential_lccdf, 3) \
-  X(OP_DOUBLE_EXPONENTIAL_LCDF, double_exponential_lcdf, 3)   \
-  X(OP_EXP_MOD_NORMAL_CDF, exp_mod_normal_cdf, 4)             \
-  X(OP_EXP_MOD_NORMAL_LCCDF, exp_mod_normal_lccdf, 4)         \
-  X(OP_EXP_MOD_NORMAL_LCDF, exp_mod_normal_lcdf, 4)           \
-  X(OP_EXPONENTIAL_CDF, exponential_cdf, 2)                   \
-  X(OP_EXPONENTIAL_LCCDF, exponential_lccdf, 2)               \
-  X(OP_EXPONENTIAL_LCDF, exponential_lcdf, 2)                 \
-  X(OP_FRECHET_CDF, frechet_cdf, 3)                           \
-  X(OP_FRECHET_LCCDF, frechet_lccdf, 3)                       \
-  X(OP_FRECHET_LCDF, frechet_lcdf, 3)                         \
-  X(OP_GAMMA_CDF, gamma_cdf, 3)                               \
-  X(OP_GAMMA_LCCDF, gamma_lccdf, 3)                           \
-  X(OP_GAMMA_LCDF, gamma_lcdf, 3)                             \
-  X(OP_GUMBEL_CDF, gumbel_cdf, 3)                             \
-  X(OP_GUMBEL_LCCDF, gumbel_lccdf, 3)                         \
-  X(OP_GUMBEL_LCDF, gumbel_lcdf, 3)                           \
-  X(OP_INV_CHI_SQUARE_CDF, inv_chi_square_cdf, 2)             \
-  X(OP_INV_CHI_SQUARE_LCCDF, inv_chi_square_lccdf, 2)         \
-  X(OP_INV_CHI_SQUARE_LCDF, inv_chi_square_lcdf, 2)           \
-  X(OP_INV_GAMMA_CDF, inv_gamma_cdf, 3)                       \
-  X(OP_INV_GAMMA_LCCDF, inv_gamma_lccdf, 3)                   \
-  X(OP_INV_GAMMA_LCDF, inv_gamma_lcdf, 3)                     \
-  X(OP_LOGISTIC_CDF, logistic_cdf, 3)                         \
-  X(OP_LOGISTIC_LCCDF, logistic_lccdf, 3)                     \
-  X(OP_LOGISTIC_LCDF, logistic_lcdf, 3)
+#define STANLI_SCALAR_CDF_LIST_A(X)                     \
+  X(OP_BETA_CDF, beta_cdf, 3)                           \
+  X(OP_BETA_LCCDF, beta_lccdf, 3)                       \
+  X(OP_BETA_LCDF, beta_lcdf, 3)                         \
+  X(OP_BETA_PROPORTION_LCCDF, beta_proportion_lccdf, 3) \
+  X(OP_BETA_PROPORTION_LCDF, beta_proportion_lcdf, 3)   \
+  X(OP_CHI_SQUARE_CDF, chi_square_cdf, 2)               \
+  X(OP_CHI_SQUARE_LCCDF, chi_square_lccdf, 2)           \
+  X(OP_CHI_SQUARE_LCDF, chi_square_lcdf, 2)             \
+  X(OP_EXP_MOD_NORMAL_CDF, exp_mod_normal_cdf, 4)       \
+  X(OP_EXP_MOD_NORMAL_LCCDF, exp_mod_normal_lccdf, 4)   \
+  X(OP_EXP_MOD_NORMAL_LCDF, exp_mod_normal_lcdf, 4)     \
+  X(OP_GAMMA_CDF, gamma_cdf, 3)                         \
+  X(OP_GAMMA_LCCDF, gamma_lccdf, 3)                     \
+  X(OP_GAMMA_LCDF, gamma_lcdf, 3)                       \
+  X(OP_INV_CHI_SQUARE_CDF, inv_chi_square_cdf, 2)       \
+  X(OP_INV_CHI_SQUARE_LCCDF, inv_chi_square_lccdf, 2)   \
+  X(OP_INV_CHI_SQUARE_LCDF, inv_chi_square_lcdf, 2)     \
+  X(OP_INV_GAMMA_CDF, inv_gamma_cdf, 3)                 \
+  X(OP_INV_GAMMA_LCCDF, inv_gamma_lccdf, 3)             \
+  X(OP_INV_GAMMA_LCDF, inv_gamma_lcdf, 3)
 
-#define STANLI_SCALAR_CDF_LIST_B(X)                                     \
-  X(OP_LOGLOGISTIC_CDF, loglogistic_cdf, 3)                             \
-  X(OP_LOGNORMAL_CDF, lognormal_cdf, 3)                                 \
-  X(OP_LOGNORMAL_LCCDF, lognormal_lccdf, 3)                             \
-  X(OP_LOGNORMAL_LCDF, lognormal_lcdf, 3)                               \
-  X(OP_NORMAL_CDF, normal_cdf, 3)                                       \
-  X(OP_NORMAL_LCDF, normal_lcdf, 3)                                     \
-  X(OP_PARETO_CDF, pareto_cdf, 3)                                       \
-  X(OP_PARETO_LCCDF, pareto_lccdf, 3)                                   \
-  X(OP_PARETO_LCDF, pareto_lcdf, 3)                                     \
-  X(OP_PARETO_TYPE_2_CDF, pareto_type_2_cdf, 4)                         \
-  X(OP_PARETO_TYPE_2_LCCDF, pareto_type_2_lccdf, 4)                     \
-  X(OP_PARETO_TYPE_2_LCDF, pareto_type_2_lcdf, 4)                       \
-  X(OP_RAYLEIGH_CDF, rayleigh_cdf, 2)                                   \
-  X(OP_RAYLEIGH_LCCDF, rayleigh_lccdf, 2)                               \
-  X(OP_RAYLEIGH_LCDF, rayleigh_lcdf, 2)                                 \
-  X(OP_SCALED_INV_CHI_SQUARE_CDF, scaled_inv_chi_square_cdf, 3)         \
-  X(OP_SCALED_INV_CHI_SQUARE_LCCDF, scaled_inv_chi_square_lccdf, 3)     \
-  X(OP_SCALED_INV_CHI_SQUARE_LCDF, scaled_inv_chi_square_lcdf, 3)       \
-  X(OP_SKEW_NORMAL_CDF, skew_normal_cdf, 4)                             \
-  X(OP_SKEW_NORMAL_LCCDF, skew_normal_lccdf, 4)                         \
-  X(OP_SKEW_NORMAL_LCDF, skew_normal_lcdf, 4)                           \
-  X(OP_STD_NORMAL_CDF, std_normal_cdf, 1)                               \
-  X(OP_SKEW_DOUBLE_EXPONENTIAL_CDF, skew_double_exponential_cdf, 4)     \
-  X(OP_SKEW_DOUBLE_EXPONENTIAL_LCDF, skew_double_exponential_lcdf, 4)   \
-  X(OP_SKEW_DOUBLE_EXPONENTIAL_LCCDF, skew_double_exponential_lccdf, 4) \
-  X(OP_STD_NORMAL_LCDF, std_normal_lcdf, 1)                             \
-  X(OP_STUDENT_T_CDF, student_t_cdf, 4)                                 \
-  X(OP_STUDENT_T_LCCDF, student_t_lccdf, 4)                             \
-  X(OP_STUDENT_T_LCDF, student_t_lcdf, 4)                               \
-  X(OP_UNIFORM_CDF, uniform_cdf, 3)                                     \
-  X(OP_UNIFORM_LCCDF, uniform_lccdf, 3)                                 \
-  X(OP_UNIFORM_LCDF, uniform_lcdf, 3)                                   \
-  X(OP_WEIBULL_CDF, weibull_cdf, 3)                                     \
-  X(OP_WEIBULL_LCCDF, weibull_lccdf, 3)                                 \
-  X(OP_WEIBULL_LCDF, weibull_lcdf, 3)
+#define STANLI_SCALAR_CDF_LIST_B(X)                                 \
+  X(OP_NORMAL_LCDF, normal_lcdf, 3)                                 \
+  X(OP_SCALED_INV_CHI_SQUARE_CDF, scaled_inv_chi_square_cdf, 3)     \
+  X(OP_SCALED_INV_CHI_SQUARE_LCCDF, scaled_inv_chi_square_lccdf, 3) \
+  X(OP_SCALED_INV_CHI_SQUARE_LCDF, scaled_inv_chi_square_lcdf, 3)   \
+  X(OP_SKEW_NORMAL_CDF, skew_normal_cdf, 4)                         \
+  X(OP_SKEW_NORMAL_LCCDF, skew_normal_lccdf, 4)                     \
+  X(OP_SKEW_NORMAL_LCDF, skew_normal_lcdf, 4)                       \
+  X(OP_STD_NORMAL_LCDF, std_normal_lcdf, 1)                         \
+  X(OP_STUDENT_T_CDF, student_t_cdf, 4)                             \
+  X(OP_STUDENT_T_LCCDF, student_t_lccdf, 4)                         \
+  X(OP_STUDENT_T_LCDF, student_t_lcdf, 4)
 
 #define STANLI_REFLECTED_CDF_LIST(X)  \
   X(OP_NORMAL_LCCDF, normal_lccdf, 3) \
   X(OP_STD_NORMAL_LCCDF, std_normal_lccdf, 1)
 
-#define STANLI_SCALAR_CDF_LIST(X) \
-  STANLI_SCALAR_CDF_LIST_A(X)     \
-  STANLI_SCALAR_CDF_LIST_B(X)     \
+// Elementary CDF/LCDF/LCCDFs whose kernel comes from the Stan standard library
+// (runtime/stdlib/*_{cdf,lcdf,lccdf}.stan, kernels/stdlib_densities.cpp).
+#define STANLI_STDLIB_CDF_LIST(X)                                       \
+  X(OP_STD_NORMAL_CDF, std_normal_cdf, 1)                               \
+  X(OP_NORMAL_CDF, normal_cdf, 3)                                       \
+  X(OP_EXPONENTIAL_CDF, exponential_cdf, 2)                             \
+  X(OP_EXPONENTIAL_LCDF, exponential_lcdf, 2)                           \
+  X(OP_EXPONENTIAL_LCCDF, exponential_lccdf, 2)                         \
+  X(OP_WEIBULL_CDF, weibull_cdf, 3)                                     \
+  X(OP_WEIBULL_LCDF, weibull_lcdf, 3)                                   \
+  X(OP_WEIBULL_LCCDF, weibull_lccdf, 3)                                 \
+  X(OP_LOGISTIC_CDF, logistic_cdf, 3)                                   \
+  X(OP_LOGISTIC_LCDF, logistic_lcdf, 3)                                 \
+  X(OP_LOGISTIC_LCCDF, logistic_lccdf, 3)                               \
+  X(OP_LOGNORMAL_CDF, lognormal_cdf, 3)                                 \
+  X(OP_LOGNORMAL_LCDF, lognormal_lcdf, 3)                               \
+  X(OP_LOGNORMAL_LCCDF, lognormal_lccdf, 3)                             \
+  X(OP_PARETO_TYPE_2_CDF, pareto_type_2_cdf, 4)                         \
+  X(OP_PARETO_TYPE_2_LCDF, pareto_type_2_lcdf, 4)                       \
+  X(OP_PARETO_TYPE_2_LCCDF, pareto_type_2_lccdf, 4)                     \
+  X(OP_SKEW_DOUBLE_EXPONENTIAL_CDF, skew_double_exponential_cdf, 4)     \
+  X(OP_SKEW_DOUBLE_EXPONENTIAL_LCDF, skew_double_exponential_lcdf, 4)   \
+  X(OP_SKEW_DOUBLE_EXPONENTIAL_LCCDF, skew_double_exponential_lccdf, 4) \
+  X(OP_GUMBEL_CDF, gumbel_cdf, 3)                                       \
+  X(OP_GUMBEL_LCDF, gumbel_lcdf, 3)                                     \
+  X(OP_GUMBEL_LCCDF, gumbel_lccdf, 3)                                   \
+  X(OP_FRECHET_CDF, frechet_cdf, 3)                                     \
+  X(OP_FRECHET_LCDF, frechet_lcdf, 3)                                   \
+  X(OP_FRECHET_LCCDF, frechet_lccdf, 3)                                 \
+  X(OP_CAUCHY_CDF, cauchy_cdf, 3)                                       \
+  X(OP_CAUCHY_LCDF, cauchy_lcdf, 3)                                     \
+  X(OP_CAUCHY_LCCDF, cauchy_lccdf, 3)                                   \
+  X(OP_UNIFORM_CDF, uniform_cdf, 3)                                     \
+  X(OP_UNIFORM_LCDF, uniform_lcdf, 3)                                   \
+  X(OP_UNIFORM_LCCDF, uniform_lccdf, 3)                                 \
+  X(OP_PARETO_CDF, pareto_cdf, 3)                                       \
+  X(OP_PARETO_LCDF, pareto_lcdf, 3)                                     \
+  X(OP_PARETO_LCCDF, pareto_lccdf, 3)                                   \
+  X(OP_RAYLEIGH_CDF, rayleigh_cdf, 2)                                   \
+  X(OP_RAYLEIGH_LCDF, rayleigh_lcdf, 2)                                 \
+  X(OP_RAYLEIGH_LCCDF, rayleigh_lccdf, 2)                               \
+  X(OP_LOGLOGISTIC_CDF, loglogistic_cdf, 3)                             \
+  X(OP_DOUBLE_EXPONENTIAL_CDF, double_exponential_cdf, 3)               \
+  X(OP_DOUBLE_EXPONENTIAL_LCDF, double_exponential_lcdf, 3)             \
+  X(OP_DOUBLE_EXPONENTIAL_LCCDF, double_exponential_lccdf, 3)
+
+#define STANLI_GRID_CDF_LIST(X) \
+  STANLI_SCALAR_CDF_LIST_A(X)   \
+  STANLI_SCALAR_CDF_LIST_B(X)   \
   STANLI_REFLECTED_CDF_LIST(X)
+
+#define STANLI_SCALAR_CDF_LIST(X) \
+  STANLI_GRID_CDF_LIST(X)         \
+  STANLI_STDLIB_CDF_LIST(X)
 
 // The same, for distributions whose outcome is an integer: the count
 // rides in idata exactly as it does for the lpmfs, and the real

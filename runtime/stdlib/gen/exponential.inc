@@ -169,7 +169,6 @@ struct exponential_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v5[i], v8, gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double sink = 0.0;
         if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v5[i], xb[0][i], v6[i], 1.0, sink, gb[0][i]);
@@ -216,7 +215,6 @@ struct exponential_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], pre[0], v8, gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double sink = 0.0;
         if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], xb[0][i], v6[i], 1.0, sink, gb[0][i]);
@@ -252,7 +250,6 @@ struct exponential_lpdf_family {
     [[maybe_unused]] alignas(64) double v6[kB];
     (void)gb;
     block_log(xb[1], v5, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v10 = 0.0;
       v6[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[1][i]);

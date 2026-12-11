@@ -1,4 +1,6 @@
 // Distribution functions, second half, and the integer ones.
+// Elementary continuous CDFs now live in runtime/stdlib/
+// (stdlib_densities.cpp).
 //
 // One of the density shards: see densities_impl.hpp for why they
 // are split and what they share.

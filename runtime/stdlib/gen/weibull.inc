@@ -418,7 +418,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v92;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v83 = 0.0;
@@ -434,7 +433,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v9[i], v62[i], gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v61[i], gb[1][i], sink);
@@ -658,7 +656,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v92;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v83 = 0.0;
@@ -676,7 +673,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) recip_ovf |= ((std::fabs(v62[i]) > pre[12]) || (std::fabs(v62[i]) < pre[13] && v62[i] != 0.0)) ? 1 : 0;
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v61[i], gb[1][i], sink);
@@ -898,7 +894,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v92;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v83 = 0.0;
@@ -914,7 +909,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v9[i], v62[i], gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, pre[0], v61[i], gb[1][i], sink);
@@ -1097,7 +1091,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v85;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v69 = 0.0;
         [[maybe_unused]] double v73 = 0.0;
@@ -1304,7 +1297,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v85;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v69 = 0.0;
         [[maybe_unused]] double v73 = 0.0;
@@ -1369,7 +1361,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) a10[i] += 1.0;
     }
     block_log(xb[0], v9, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v12 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -1604,7 +1595,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v92;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v83 = 0.0;
@@ -1620,7 +1610,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v9[i], v62[i], gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v61[i], gb[1][i], sink);
@@ -1841,7 +1830,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v92;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v83 = 0.0;
@@ -1859,7 +1847,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) recip_ovf |= ((std::fabs(v62[i]) > pre[27]) || (std::fabs(v62[i]) < pre[28] && v62[i] != 0.0)) ? 1 : 0;
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v61[i], gb[1][i], sink);
@@ -2087,7 +2074,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v92;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v83 = 0.0;
@@ -2103,7 +2089,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v9[i], v62[i], gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, pre[0], v61[i], gb[1][i], sink);
@@ -2256,7 +2241,6 @@ struct weibull_lpdf_family {
     }
     block_log(xb[2], v8, nb);
     block_log(v31, v32, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a45 = 0.0;
       [[maybe_unused]] double v62 = 0.0;
@@ -2311,7 +2295,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v7[i], v60[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v80 = 0.0;
@@ -2481,7 +2464,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) v90[i] = (v10[i] == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_log(xb[2], v8, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a45 = 0.0;
       [[maybe_unused]] double v62 = 0.0;
@@ -2537,7 +2519,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v7[i], v60[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v80 = 0.0;
@@ -2760,7 +2741,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], pre[0], v60[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v80 = 0.0;
@@ -2979,7 +2959,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], pre[0], v60[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v80 = 0.0;
@@ -3209,7 +3188,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v7[i], v60[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v80 = 0.0;
@@ -3433,7 +3411,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v7[i], v60[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v83 = 0.0;
@@ -3658,7 +3635,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], pre[0], v60[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v76 = 0.0;
         [[maybe_unused]] double v80 = 0.0;
@@ -3886,7 +3862,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v94;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v78 = 0.0;
         [[maybe_unused]] double v82 = 0.0;
@@ -3908,7 +3883,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v9[i], v96, gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v97 = 0.0;
       [[maybe_unused]] double v98 = 0.0;
@@ -4135,7 +4109,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v94;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v78 = 0.0;
         [[maybe_unused]] double v82 = 0.0;
@@ -4159,7 +4132,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) recip_ovf |= ((std::fabs(v96) > pre[12]) || (std::fabs(v96) < pre[13] && v96 != 0.0)) ? 1 : 0;
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v97 = 0.0;
       [[maybe_unused]] double v98 = 0.0;
@@ -4383,7 +4355,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v94;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v78 = 0.0;
         [[maybe_unused]] double v82 = 0.0;
@@ -4405,7 +4376,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v9[i], v96, gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v97 = 0.0;
       [[maybe_unused]] double v98 = 0.0;
@@ -4631,7 +4601,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v94;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v78 = 0.0;
         [[maybe_unused]] double v82 = 0.0;
@@ -4653,7 +4622,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v9[i], v96, gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v97 = 0.0;
       [[maybe_unused]] double v98 = 0.0;
@@ -4881,7 +4849,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v94;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v78 = 0.0;
         [[maybe_unused]] double v85 = 0.0;
@@ -4901,7 +4868,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) recip_ovf |= ((std::fabs(v96) > pre[27]) || (std::fabs(v96) < pre[28] && v96 != 0.0)) ? 1 : 0;
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v97 = 0.0;
       [[maybe_unused]] double v98 = 0.0;
@@ -5131,7 +5097,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) gb[2][i] += v94;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v78 = 0.0;
         [[maybe_unused]] double v82 = 0.0;
@@ -5153,7 +5118,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v9[i], v96, gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v97 = 0.0;
       [[maybe_unused]] double v98 = 0.0;
@@ -5388,7 +5352,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v13[i], v97[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v80 = 0.0;
         [[maybe_unused]] double v84 = 0.0;
@@ -5410,7 +5373,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v101, gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v100[i], gb[1][i], sink);
@@ -5639,7 +5601,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v13[i], v97[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v80 = 0.0;
         [[maybe_unused]] double v84 = 0.0;
@@ -5663,7 +5624,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) recip_ovf |= ((std::fabs(v101) > pre[12]) || (std::fabs(v101) < pre[13] && v101 != 0.0)) ? 1 : 0;
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v100[i], gb[1][i], sink);
@@ -5746,7 +5706,6 @@ struct weibull_lpdf_family {
     (void)gb;
     block_log(xb[1], v7, nb);
     block_log(xb[0], v10, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v14 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -5994,7 +5953,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v13[i], v97[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v80 = 0.0;
         [[maybe_unused]] double v84 = 0.0;
@@ -6016,7 +5974,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v101, gb[0][i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v100[i], gb[1][i], sink);
@@ -6249,7 +6206,6 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v13[i], v97[i], gb[1][i]);
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v80 = 0.0;
         [[maybe_unused]] double v87 = 0.0;
@@ -6269,7 +6225,6 @@ struct weibull_lpdf_family {
         if constexpr (kGrad) recip_ovf |= ((std::fabs(v101) > pre[27]) || (std::fabs(v101) < pre[28] && v101 != 0.0)) ? 1 : 0;
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double sink = 0.0;
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v100[i], gb[1][i], sink);

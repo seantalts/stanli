@@ -456,7 +456,6 @@ struct gumbel_lpdf_family {
       if constexpr (kGrad) v24[i] = (v10 == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_exp(v11, v13, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;
@@ -541,7 +540,6 @@ struct gumbel_lpdf_family {
       if constexpr (kGrad) v24[i] = (v10 == 0x0.0p+0) ? 1.0 : 0.0;
     }
     block_exp(v11, v13, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v18 = 0.0;
       [[maybe_unused]] double v19 = 0.0;

@@ -271,7 +271,6 @@ struct beta_proportion_lpdf_family {
     }
     block_log(xb[0], v13, nb);
     block_log1m(xb[0], v17, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v21 = 0.0;
       [[maybe_unused]] double v23 = 0.0;
@@ -351,7 +350,6 @@ struct beta_proportion_lpdf_family {
     [[maybe_unused]] alignas(64) double v12[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v21 = 0.0;
       [[maybe_unused]] double v23 = 0.0;
@@ -443,7 +441,6 @@ struct beta_proportion_lpdf_family {
     }
     block_log(xb[0], v13, nb);
     block_log1m(xb[0], v17, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v21 = 0.0;
       [[maybe_unused]] double v23 = 0.0;
@@ -524,7 +521,6 @@ struct beta_proportion_lpdf_family {
     [[maybe_unused]] alignas(64) double v12[kB];
     [[maybe_unused]] alignas(64) double v16[kB];
     (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v21 = 0.0;
       [[maybe_unused]] double v23 = 0.0;
@@ -610,7 +606,6 @@ struct beta_proportion_lpdf_family {
     (void)gb;
     block_log(xb[0], v13, nb);
     block_log1m(xb[0], v17, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v21 = 0.0;
       [[maybe_unused]] double v23 = 0.0;
@@ -734,7 +729,6 @@ struct beta_proportion_lpdf_family {
         if constexpr (kGrad) v31[i] = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v20[i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v32 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -863,7 +857,6 @@ struct beta_proportion_lpdf_family {
         if constexpr (kGrad) v31[i] = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v20[i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v32 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -998,7 +991,6 @@ struct beta_proportion_lpdf_family {
         if constexpr (kGrad) v31[i] = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v20[i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v32 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -1126,7 +1118,6 @@ struct beta_proportion_lpdf_family {
         if constexpr (kGrad) v31[i] = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v20[i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v32 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -1327,7 +1318,6 @@ struct beta_proportion_lpdf_family {
         if constexpr (kGrad) v33[i] = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v22[i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -1463,7 +1453,6 @@ struct beta_proportion_lpdf_family {
         if constexpr (kGrad) v33[i] = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v22[i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -1605,7 +1594,6 @@ struct beta_proportion_lpdf_family {
         if constexpr (kGrad) v33[i] = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v22[i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double sink = 0.0;
@@ -1740,7 +1728,6 @@ struct beta_proportion_lpdf_family {
         if constexpr (kGrad) v33[i] = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v22[i]);
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v34 = 0.0;
       [[maybe_unused]] double sink = 0.0;

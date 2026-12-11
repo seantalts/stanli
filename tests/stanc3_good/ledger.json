@@ -373,6 +373,12 @@
    "4": "wa_unsupported"
   }
  },
+ "neg_binomial_2_log_glm_old_performance.stan": {
+  "cause": "Generated data contains y[i] up to 59,258,163; at point 4 Stan Math's neg_binomial_2_log_lpmf computes d/deta = y - (y + phi) * exp(eta - log_sum_exp(eta, log(phi))) which cancels 5.9e7 - 5.9e7 (~9e-9 error on lp_grad[53]), whereas stanli's neg_binomial_2_log_t2_3 computes y * inv_logit(-d) - phi * inv_logit(d) without cancellation.",
+  "points": {
+   "4": "mismatch"
+  }
+ },
  "overloading/minimum_promotion.stan": {
   "cause": "unsupported expression",
   "status": "unsupported"

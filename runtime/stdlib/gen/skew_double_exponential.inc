@@ -713,7 +713,6 @@ struct skew_double_exponential_lpdf_family {
     [[maybe_unused]] alignas(64) double v9[kB];
     (void)gb;
     block_log(xb[2], v9, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a11 = 0.0;
       [[maybe_unused]] double a29 = 0.0;
@@ -818,7 +817,6 @@ struct skew_double_exponential_lpdf_family {
     [[maybe_unused]] alignas(64) double v9[kB];
     (void)gb;
     block_log(xb[2], v9, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a11 = 0.0;
       [[maybe_unused]] double a29 = 0.0;
@@ -956,7 +954,6 @@ struct skew_double_exponential_lpdf_family {
     [[maybe_unused]] alignas(64) double v9[kB];
     (void)gb;
     block_log(xb[2], v9, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a11 = 0.0;
       [[maybe_unused]] double a29 = 0.0;

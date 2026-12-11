@@ -12218,6 +12218,22 @@ void inline_reject(Builder& b, MessageError err,
   b.message(OpKind::Reject, spec, std::vector<ValueId>(vals));
 }
 
+[[maybe_unused]] ValueId inline_scalar_binary(Builder& b, uint16_t opcode,
+                                              ValueId a, ValueId x,
+                                              uint8_t flags) {
+  KernelSite s;
+  if (!bind_kernel_site(opcode, 0, {1, 1}, 1, {}, nullptr, &s))
+    return ValueId{};
+  const uint8_t act_a = b.module().type(a).flags & kStaticVar;
+  const uint8_t act_x = b.module().type(x).flags & kStaticVar;
+  s.adjoint_mask = (uint8_t)((act_a ? 1u : 0u) | (act_x ? 2u : 0u));
+  s.may_throw = (flags & kMayThrow) != 0;
+  const uint32_t sid = b.add_site(std::move(s));
+  Type out_t = Type::scalar(Elem::F64);
+  out_t.flags = (uint8_t)(act_a | act_x);
+  return b.call_kernel(sid, {a, x}, {out_t})[0];
+}
+
 #include "../stdlib/gen/stdlib_inline.inc"
 
 }  // namespace
@@ -12230,6 +12246,33 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
     return 0;
 
   const FnInfo I = analyze(m, fn_idx);
+  auto eligible_runtime_outcome = [&](const Op& op,
+                                      const KernelSite& site) -> bool {
+    if (site.opcode != OP_RUNTIME_INT_DENSITY ||
+        site.forward != &runtime_outcome_fwd || site.udata == nullptr ||
+        site.stateful || site.make_state != nullptr || site.dyn_lengths != 0)
+      return false;
+    const auto& call =
+        *static_cast<const RuntimeOutcomeCall*>(site.udata.get());
+    if (!has_stdlib_density_inline(call.opcode)) return false;
+    const int n_int = stdlib_inline_n_int(call.opcode);
+    if (n_int <= 0 || call.n_int != n_int || (int)call.slots.size() != n_int ||
+        DensityMode::of(call.variant).elementwise || op.n_in < 1)
+      return false;
+    const Type& it0 = m.type(m.in(op, 0));
+    if (it0.size_class != SizeClass::Static || it0.size() != n_int ||
+        it0.elem != Elem::F64)
+      return false;
+    for (int k = 1; k < op.n_in; ++k) {
+      const ValueId in_v = m.in(op, k);
+      const Type& it = m.type(in_v);
+      if (it.size_class != SizeClass::Static || it.size() != 1 ||
+          it.elem != Elem::F64)
+        return false;
+      if (I.act(in_v) && ((site.adjoint_mask >> k) & 1u) == 0) return false;
+    }
+    return true;
+  };
   auto eligible = [&](const Op& op) -> bool {
     if (op.kind != OpKind::CallKernel ||
         (KernelCall)op.sub != KernelCall::Forward ||
@@ -12241,10 +12284,23 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         out_t.elem != Elem::F64)
       return false;
     const KernelSite& site = m.site(op.site_id());
+    if (eligible_runtime_outcome(op, site)) return true;
     if (site.stateful || site.make_state != nullptr || site.dyn_lengths != 0 ||
         DensityMode::of(site.variant).elementwise ||
         !has_stdlib_density_inline(site.opcode))
       return false;
+    const int n_int = stdlib_inline_n_int(site.opcode);
+    if (n_int == 1) {
+      if (site.idata.size() != 1) return false;
+    } else if (n_int == 2) {
+      IntGroups groups;
+      if (!try_int_groups(site.idata.data(), (int64_t)site.idata.size(), 2,
+                          &groups) ||
+          groups.group[0].count != 1 || groups.group[1].count != 1)
+        return false;
+    } else if (n_int > 2) {
+      return false;
+    }
     for (int k = 0; k < op.n_in; ++k) {
       const ValueId in_v = m.in(op, k);
       const Type& it = m.type(in_v);
@@ -12273,12 +12329,46 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       }
       if (eligible(op)) {
         const KernelSite site = m.site(op.site_id());
-        const DensityMode mode = DensityMode::of(site.variant);
         const vector<ValueId> ins = ins_of(m, op);
         const ValueId old_out = m.out(op, 0);
         b.set_region(r);
+        uint16_t opcode = site.opcode;
+        DensityMode mode = DensityMode::of(site.variant);
+        vector<ValueId> full_args;
+        uint8_t full_active = mode.active;
+        if (site.opcode == OP_RUNTIME_INT_DENSITY &&
+            site.forward == &runtime_outcome_fwd && site.udata != nullptr) {
+          const auto& call =
+              *static_cast<const RuntimeOutcomeCall*>(site.udata.get());
+          opcode = call.opcode;
+          mode = DensityMode::of(call.variant);
+          full_active = (uint8_t)(mode.active << call.n_int);
+          if (call.n_int == 1) {
+            full_args.push_back(inline_cast(b, CastOp::ToI32, ins[0], 0u));
+          } else {
+            for (int j = 0; j < call.n_int; ++j) {
+              const ValueId elem =
+                  b.emit1(OpKind::Extract, 0, {ins[0], b.constant_i32(j)},
+                          Type::scalar(Elem::F64));
+              full_args.push_back(inline_cast(b, CastOp::ToI32, elem, 0u));
+            }
+          }
+          for (size_t k = 1; k < ins.size(); ++k) full_args.push_back(ins[k]);
+        } else {
+          const int n_int = stdlib_inline_n_int(site.opcode);
+          full_active = (uint8_t)(mode.active << n_int);
+          if (n_int == 1) {
+            full_args.push_back(b.constant_i32(site.idata[0]));
+          } else if (n_int == 2) {
+            const IntGroups groups =
+                int_groups(site.idata.data(), (int64_t)site.idata.size(), 2);
+            full_args.push_back(b.constant_i32(groups.group[0].values[0]));
+            full_args.push_back(b.constant_i32(groups.group[1].values[0]));
+          }
+          for (ValueId v : ins) full_args.push_back(v);
+        }
         const ValueId res = emit_stdlib_density_inline(
-            site.opcode, b, ins, mode.active, mode.propto);
+            opcode, b, full_args, full_active, mode.propto);
         if (res.valid()) {
           b.emit(OpKind::Copy, 0, {res}, {old_out});
           ++n_inlined;

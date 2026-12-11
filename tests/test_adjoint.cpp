@@ -8,6 +8,7 @@
 // NaN's payload).
 #include "expect.hpp"
 
+#include <stanli/adjoint_rules.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
@@ -425,6 +426,125 @@ void test_branching_repeated_eval() {
   check("branching loop, other arm first", ir, ref, {3.0, 0.4}, 3);
 }
 
+void test_pow_underflow_and_scale() {
+  auto expect = [](bool ok, const char* msg) {
+    if (!ok) {
+      ++failures;
+      std::printf("FAIL %s\n", msg);
+    }
+  };
+  // End-to-end interpreter reverse pass for underflow / subnormal /
+  // overflow-scale pow_rule boundaries.
+  auto run_ir = [](const IrBody& body, const std::vector<double>& x) {
+    const auto b = build(x.size(), body);
+    InterpRunner runner(b->m, b->ad, b->fn);
+    const double lp = runner.forward(x.data());
+    std::vector<double> grad(x.size(), 0.0);
+    runner.backward(grad.data());
+    return std::make_pair(lp, grad);
+  };
+
+  {
+    auto [lp, grad] = run_ir(
+        [](Builder& b, const std::vector<ValueId>& p) {
+          b.target_add(b.binary(BinaryOp::Mul, b.constant(2.0),
+                                b.binary(BinaryOp::Pow, p[0], p[1])));
+        },
+        {0.5, 1e308});
+    expect(lp == 0.0, "2*pow(0.5, 1e308) value == 0");
+    expect(grad[0] == 0.0 && grad[1] == 0.0,
+           "2*pow(0.5, 1e308) grad == {0, 0}");
+  }
+  {
+    auto [lp, grad] = run_ir(
+        [](Builder& b, const std::vector<ValueId>& p) {
+          b.target_add(b.binary(BinaryOp::Pow, p[0], p[1]));
+        },
+        {1e-160, 2.0});
+    expect(lp > 0.0 && lp < std::numeric_limits<double>::min(),
+           "pow(1e-160, 2) subnormal value");
+    expect(same(grad[0], 2e-160, 2), "pow(1e-160, 2) da == 2e-160");
+    expect(std::isfinite(grad[1]), "pow(1e-160, 2) db finite");
+  }
+  {
+    auto [lp, grad] = run_ir(
+        [](Builder& b, const std::vector<ValueId>& p) {
+          b.target_add(b.binary(BinaryOp::Pow, p[0], p[1]));
+        },
+        {1e-301, 2.0});
+    expect(lp == 0.0, "pow(1e-301, 2) value == 0");
+    expect(same(grad[0], 2e-301, 2), "pow(1e-301, 2) da == 2e-301");
+    expect(grad[1] == 0.0, "pow(1e-301, 2) db == 0");
+  }
+  {
+    auto [lp, grad] = run_ir(
+        [](Builder& b, const std::vector<ValueId>& p) {
+          b.target_add(b.binary(BinaryOp::Mul, b.constant(1e-300),
+                                b.binary(BinaryOp::Pow, p[0], p[1])));
+        },
+        {1e-160, 1e308});
+    expect(lp == 0.0, "1e-300*pow(1e-160, 1e308) value == 0");
+    expect(grad[0] == 0.0 && grad[1] == 0.0,
+           "1e-300*pow(1e-160, 1e308) grad == {0, 0}");
+  }
+
+  // Direct pow_rule boundary cases.
+  auto eval_rule = [](double t, double va, double vb, double vd) {
+    double da = 0.0, db = 0.0;
+    stanli::pow_rule(0, t, va, vb, vd, da, db);
+    return std::make_pair(da, db);
+  };
+  {
+    auto [da, db] = eval_rule(2.0, 0.5, 1e308, 0.0);
+    expect(da == 0.0 && db == 0.0, "pow_rule(2, 0.5, 1e308, 0)");
+  }
+  {
+    auto [da, db] = eval_rule(1.0, 1e-160, 2.0, std::pow(1e-160, 2.0));
+    expect(same(da, 2e-160, 1) && std::isfinite(db),
+           "pow_rule subnormal vd=1e-320");
+  }
+  {
+    auto [da, db] = eval_rule(1.0, 1e-301, 2.0, 0.0);
+    expect(same(da, 2e-301, 1) && db == 0.0, "pow_rule underflow vd=0");
+  }
+  {
+    auto [da, db] = eval_rule(1e-300, 1e-160, 1e308, 0.0);
+    expect(da == 0.0 && db == 0.0, "pow_rule(1e-300, 1e-160, 1e308, 0)");
+  }
+  {
+    auto [da, db] =
+        eval_rule(std::numeric_limits<double>::quiet_NaN(), 0.5, 1e308, 0.0);
+    expect(std::isnan(da) && std::isnan(db), "pow_rule t=NaN");
+  }
+  {
+    auto [da, db] =
+        eval_rule(std::numeric_limits<double>::infinity(), 0.5, 1e308, 0.0);
+    expect(std::isnan(da) && std::isnan(db), "pow_rule t=+Inf");
+  }
+  {
+    auto [da, db] = eval_rule(1.0, 0.0, 2.0, 0.0);
+    expect(da == 0.0 && db == 0.0, "pow_rule va=0");
+  }
+  {
+    auto [da, db] = eval_rule(1.0, 0.5, 0.0, 1.0);
+    expect(da == 0.0 && same(db, std::log(0.5)), "pow_rule vb=0");
+  }
+  {
+    auto [da, db] = eval_rule(1.0, -2.0, 3.0, -8.0);
+    expect(da == 12.0 && std::isnan(db), "pow_rule va<0");
+  }
+  {
+    // va >= 1 with subnormal vd must stay on the normal m * vb / va path so
+    // large t * vd does not lose scale when pow(va, vb - 1) underflows to 0.
+    const double vd = std::pow(1e155, -2.0);
+    auto [da, db] = eval_rule(1e300, 1e155, -2.0, vd);
+    const double want = (1e300 * vd) * (-2.0) / 1e155;
+    expect(same(da, want, 1) && std::fabs(da - (-2e-165)) <= 1e-13 * 2e-165 &&
+               std::isfinite(db),
+           "pow_rule(1e300, 1e155, -2, subnormal)");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -438,5 +558,6 @@ int main() {
   test_reductions();
   test_recurrence();
   test_branching_repeated_eval();
+  test_pow_underflow_and_scale();
   return finish("test_adjoint");
 }

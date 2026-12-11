@@ -200,7 +200,6 @@ struct inv_chi_square_lpdf_family {
       if constexpr (kGrad) a22[i] += 1.0;
     }
     block_log(xb[0], v20, nb);
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v26 = 0.0;
       [[maybe_unused]] double v28 = 0.0;
@@ -493,7 +492,6 @@ struct inv_chi_square_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v24 * 0x1.0000000000000p-1;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v17 = 0.0;
         [[maybe_unused]] double v18 = 0.0;
@@ -744,7 +742,6 @@ struct inv_chi_square_lpdf_family {
       if constexpr (kGrad) gb[1][i] += v24 * 0x1.0000000000000p-1;
     }
     if (act & 1u) {
-      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v17 = 0.0;
         [[maybe_unused]] double v18 = 0.0;
@@ -855,7 +852,6 @@ struct inv_chi_square_lpdf_family {
         if constexpr (kGrad) gb[0][i] += v34;
       }
     }
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v35 = 0.0;
       [[maybe_unused]] double v37 = 0.0;
