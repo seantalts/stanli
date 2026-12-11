@@ -8657,6 +8657,8 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   // Defer FMA fusion until after collapse, rerolling and GLM fusion (line
   // below runs pass_fuse_fma in fast mode): fusing a * b - c into Fma early
   // hides the Sub that pass_fuse_categorical_glm matches on width-2 items.
+  // opt.fuse_fma also stays false during pass_inline_stdlib_densities; the
+  // final contract_fma stage still contracts newly introduced arithmetic.
   if (!forward_only) opt.fuse_fma = false;
   // An unrolled loop of scalar density calls becomes one vector call
   // before the other passes merge or hoist parts of its trips. Fast mode

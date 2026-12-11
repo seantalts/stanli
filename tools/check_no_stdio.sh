@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Builds stanli_runtime_objects with STANLI_NO_STDIO defined and fails if any
-# of its object files (other than the ones stanr's tools/upgrade_stanli.sh
-# deletes before packaging) reference an entry point R CMD check forbids in
-# compiled code: the standard streams, abort/exit, or the assert failure path.
+# Builds stanli_ir_objects and stanli_runtime_objects with STANLI_NO_STDIO
+# defined and fails if any of their object files (other than the ones stanr's
+# tools/upgrade_stanli.sh deletes before packaging) reference an entry point
+# R CMD check forbids in compiled code: the standard streams, abort/exit, or
+# the assert failure path.
 #
 #   tools/check_no_stdio.sh [build-dir]     (default build-dir: build-no-stdio)
 set -euo pipefail
