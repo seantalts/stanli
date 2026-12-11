@@ -25,7 +25,7 @@ so far:
 - **A check covers only what it runs.** Run sanitizers with the changed code switched on. Test accuracy in the tails. Report only runs that finished at the final commit.
 - **Fix the cause before adding a cap.** If a cutoff or a list of opcodes stays, put the measurement that justifies it next to it.
 - **No silent skips.** Do not hide a failing or missing test with `ctest -E` or a skip code. Say in the PR what does not run, and where.
-- **One PR per body of work.** Name any regression that you keep in the PR body.
+- **One PR per body of work.** Name any regression that you keep in the PR body. In every non-trivial PR, include both `## Major Decisions` and `## Alternatives Considered` sections.
 
 Earlier decisions are evidence about the code as it was. A result recorded
 before the StanLIR engine (#760) or under the strict tier does not bind a
