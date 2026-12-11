@@ -11,6 +11,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -164,7 +165,7 @@ struct ParForTeam::Impl {
       return;
     }
     const auto start = std::chrono::steady_clock::now();
-    if (count >= (size_t(1) << 32))
+    if (count > std::numeric_limits<uint32_t>::max())
       throw std::invalid_argument("parallel run has too many chunks");
     // Closed: the fields are the caller's until the post.
     const ParForClaim closed =

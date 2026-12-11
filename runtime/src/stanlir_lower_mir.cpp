@@ -79,9 +79,17 @@ thread_local const mir::Stmt* t_refused_loop = nullptr;
 // The rolled loops, in lowering order, after which an integer that was
 // known before them is not: a refusal outside every rolled loop may come
 // from such an integer used as a size or an index.
-thread_local std::vector<const mir::Stmt*> t_int_loops;
-// The size of t_int_loops when t_rolled_loop began, and its value at the
-// last refusal: the loops after it in t_int_loops are nested in the
+// Function-local static thread_local (rather than namespace-scope
+// thread_local) avoids Clang's synthetic _ZTW TLS-init wrapper, which under
+// Emscripten -fwasm-exceptions omits the LLVM "funclet" operand bundle when
+// referenced inside a catch block and causes WasmEHPrepare to turn the catch
+// handler into `unreachable`.
+std::vector<const mir::Stmt*>& t_int_loops() {
+  static thread_local std::vector<const mir::Stmt*> loops;
+  return loops;
+}
+// The size of t_int_loops() when t_rolled_loop began, and its value at the
+// last refusal: the loops after it in t_int_loops() are nested in the
 // refused loop, and ran to the end before the refusal.
 thread_local size_t t_rolled_mark = 0;
 thread_local size_t t_refused_mark = 0;
@@ -90,7 +98,10 @@ thread_local size_t t_refused_mark = 0;
 // asks to version (Lowerer::version_stmt): a refusal for an integer that
 // is not known names the innermost statement on this stack with a
 // conditional integer that version_stmt can split on.
-thread_local std::vector<const mir::Stmt*> t_stmt_stack;
+std::vector<const mir::Stmt*>& t_stmt_stack() {
+  static thread_local std::vector<const mir::Stmt*> stack;
+  return stack;
+}
 thread_local const mir::Stmt* t_version_stmt = nullptr;
 [[noreturn]] void refuse(std::string why, const mir::Stmt* version = nullptr) {
   t_refused_loop = t_rolled_loop;
@@ -928,6 +939,9 @@ class Lowerer {
                   const std::function<void()>& else_branch);
   Val value_if(ValueId c, const std::function<Val()>& then_value,
                const std::function<Val()>& else_value);
+#if defined(__EMSCRIPTEN__)
+  __attribute__((noinline))
+#endif
   void for_stmt(const mir::Stmt& s);
   void while_stmt(const mir::Stmt& s);
   // The trips of a while loop that may break, continue or return, from
@@ -1983,24 +1997,28 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
         (body_while ||
          (carries_state(s) && trips * mir_nodes(s) >= kRolledOutcomeMin));
     t_rolled_loop = self;
-    t_rolled_mark = t_int_loops.size();
+    t_rolled_mark = t_int_loops().size();
     // A loop that may exit early leaves its flags and results unknown
     // after it; unrolled, known values keep them known.
-    if (exits) t_int_loops.push_back(self);
+    if (exits) t_int_loops().push_back(self);
   }
+  std::optional<Refuse> caught;
   try {
     if (exits || moving_bound)
       while_loop(&s, body, nullptr, &lo);
     else
       rolled_for(s, lo, hi);
   } catch (const Refuse& r) {
+    caught.emplace(r);
+  }
+  if (caught) {
     // lower_model_once's choice: a loop nested in this one that made a
     // known integer unknown, then a statement to version, then this loop.
-    bool here = open.at && r.why != kOverOpBudget && t_refused_loop == self &&
-                t_version_stmt == nullptr;
-    for (size_t k = t_refused_mark; here && k < t_int_loops.size(); ++k)
-      here = unroll_loops_->count(t_int_loops[k]) != 0;
-    if (!here) throw;
+    bool here = open.at && caught->why != kOverOpBudget &&
+                t_refused_loop == self && t_version_stmt == nullptr;
+    for (size_t k = t_refused_mark; here && k < t_int_loops().size(); ++k)
+      here = unroll_loops_->count(t_int_loops()[k]) != 0;
+    if (!here) throw std::move(*caught);
     restore_snapshot(*open.at);
     unroll_loops_->insert(self);
     t_rolled_loop = restore.loop;
@@ -2051,7 +2069,7 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.roll_next_loop = roll_next_loop_;
   at.iter_terms = iter_terms_;
   at.prebinding = prebinding_;
-  at.int_loops = t_int_loops.size();
+  at.int_loops = t_int_loops().size();
   at.refused_mark = t_refused_mark;
   at.refused_loop = t_refused_loop;
   at.version = t_version_stmt;
@@ -2101,7 +2119,7 @@ void Lowerer::restore_snapshot(LoopSnapshot& at) {
   roll_next_loop_ = at.roll_next_loop;
   iter_terms_ = at.iter_terms;
   prebinding_ = at.prebinding;
-  t_int_loops.resize(at.int_loops);
+  t_int_loops().resize(at.int_loops);
   t_refused_mark = at.refused_mark;
   t_refused_loop = at.refused_loop;
   t_version_stmt = at.version;
@@ -2184,7 +2202,7 @@ void Lowerer::rolled_for(const mir::Stmt& s, const Val& lo, const Val& hi) {
   rebind(outs);
   for (const Val& before : shapes)
     if (before.known && before.is_int) {
-      t_int_loops.push_back(origin(&s));
+      t_int_loops().push_back(origin(&s));
       break;
     }
 }
@@ -2576,9 +2594,9 @@ void Lowerer::stmts(const std::vector<mir::Stmt>& list, size_t from) {
 }
 
 void Lowerer::stmt(const mir::Stmt& s) {
-  t_stmt_stack.push_back(origin(&s));
+  t_stmt_stack().push_back(origin(&s));
   struct PopStmt {
-    ~PopStmt() { t_stmt_stack.pop_back(); }
+    ~PopStmt() { t_stmt_stack().pop_back(); }
   } pop_stmt;
   if (version_stmts_ && version_stmts_->count(origin(&s)) && version_stmt(s))
     return;
@@ -3852,8 +3870,8 @@ std::string brief(const mir::Expr& e, int depth = 0) {
 void Lowerer::refuse_unknown_int(std::string why) {
   const mir::Stmt* version = nullptr;
   if (roll_first_ && version_stmts_)
-    for (size_t k = t_stmt_stack.size(); !version && k-- > 0;) {
-      const mir::Stmt* s = t_stmt_stack[k];
+    for (size_t k = t_stmt_stack().size(); !version && k-- > 0;) {
+      const mir::Stmt* s = t_stmt_stack()[k];
       if (!version_stmts_->count(s) && stmt_choice(*s)) version = s;
     }
   refuse(std::move(why), version);
@@ -5407,20 +5425,23 @@ Val Lowerer::int_elementwise(
 }
 
 Val Lowerer::fold_or_defer(const std::function<double()>& f, bool is_int) {
+  std::optional<std::pair<MessageError, std::string>> deferred;
   try {
     return known_scalar(f(), is_int);
-  } catch (const std::logic_error& e) {
-    if (!dynamic_cast<const std::domain_error*>(&e) &&
-        !dynamic_cast<const std::out_of_range*>(&e) &&
-        !dynamic_cast<const std::invalid_argument*>(&e))
-      throw;
-    // Stan throws when the expression runs, which may be never.
-    deferred_error(message_error_of(e), e.what());
-    return known_scalar(0, is_int);
+  } catch (const std::domain_error& e) {
+    deferred.emplace(message_error_of(e), e.what());
+  } catch (const std::out_of_range& e) {
+    deferred.emplace(message_error_of(e), e.what());
+  } catch (const std::invalid_argument& e) {
+    deferred.emplace(message_error_of(e), e.what());
+  } catch (const std::logic_error&) {
+    throw;
   } catch (const std::exception& e) {
-    deferred_error(message_error_of(e), e.what());
-    return known_scalar(0, is_int);
+    deferred.emplace(message_error_of(e), e.what());
   }
+  // Stan throws when the expression runs, which may be never.
+  deferred_error(deferred->first, deferred->second);
+  return known_scalar(0, is_int);
 }
 
 Val Lowerer::elementwise_unary(UnaryOp op, uint32_t aux, const Val& a,
@@ -8740,11 +8761,11 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
   struct Restore {
     const mir::Stmt* rolled = t_rolled_loop;
     const mir::Stmt* refused = t_refused_loop;
-    std::vector<const mir::Stmt*> int_loops = t_int_loops;
+    std::vector<const mir::Stmt*> int_loops = t_int_loops();
     ~Restore() {
       t_rolled_loop = rolled;
       t_refused_loop = refused;
-      t_int_loops = std::move(int_loops);
+      t_int_loops() = std::move(int_loops);
     }
   } restore;
   ModelPasses chunk_passes = passes;
@@ -8756,7 +8777,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
   while (true) {
     t_rolled_loop = nullptr;
     t_refused_loop = nullptr;
-    t_int_loops.clear();
+    t_int_loops().clear();
     auto m = std::make_shared<Module>();
     Lowerer L(*m, funs);
     L.opts.funs = funs;
@@ -8796,8 +8817,9 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
       return r;
     } catch (const Refuse& r) {
       const mir::Stmt* loop = t_refused_loop;
-      for (size_t k = t_int_loops.size(); !loop && k-- > 0;)
-        if (!unroll_loops.count(t_int_loops[k])) loop = t_int_loops[k];
+      const auto& int_loops = t_int_loops();
+      for (size_t k = int_loops.size(); !loop && k-- > 0;)
+        if (!unroll_loops.count(int_loops[k])) loop = int_loops[k];
       if (loop && unroll_loops.insert(loop).second) continue;
       return refused(r.why);
     } catch (const AdoptShape& adopt) {
@@ -8826,13 +8848,13 @@ LowerResult lower_model_once(
   L.roll_first_ = true;
   L.unroll_loops_ = &unroll_loops;
   L.version_stmts_ = &version_stmts;
-  t_stmt_stack.clear();
+  t_stmt_stack().clear();
   t_version_stmt = nullptr;
   *version = nullptr;
   t_rolled_loop = nullptr;
   t_refused_loop = nullptr;
   t_rolled_mark = t_refused_mark = 0;
-  t_int_loops.clear();
+  t_int_loops().clear();
   *refused_loop = nullptr;
   L.unroll_max = unroll_max;
   L.op_budget = op_budget;
@@ -8935,10 +8957,10 @@ LowerResult lower_model_once(
     // comes first: unrolling it may be enough, and costs less than
     // unrolling every trip of the outer loop. Then a statement to version
     // on a literal choice, which costs two copies of one statement.
+    const auto& int_loops = t_int_loops();
     if (t_refused_loop)
-      for (size_t k = t_int_loops.size();
-           !*refused_loop && k-- > t_refused_mark;)
-        if (!unroll_loops.count(t_int_loops[k])) *refused_loop = t_int_loops[k];
+      for (size_t k = int_loops.size(); !*refused_loop && k-- > t_refused_mark;)
+        if (!unroll_loops.count(int_loops[k])) *refused_loop = int_loops[k];
     if (!*refused_loop && t_version_stmt) {
       *version = t_version_stmt;
       return refused(r.why);
@@ -8946,8 +8968,8 @@ LowerResult lower_model_once(
     if (!*refused_loop) *refused_loop = t_refused_loop;
     // Outside every rolled loop: the latest loop that made a known integer
     // unknown, if one has not been unrolled yet.
-    for (size_t k = t_int_loops.size(); !*refused_loop && k-- > 0;)
-      if (!unroll_loops.count(t_int_loops[k])) *refused_loop = t_int_loops[k];
+    for (size_t k = int_loops.size(); !*refused_loop && k-- > 0;)
+      if (!unroll_loops.count(int_loops[k])) *refused_loop = int_loops[k];
     return refused(r.why);
   } catch (const std::bad_alloc&) {
     throw;

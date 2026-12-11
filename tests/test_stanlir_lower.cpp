@@ -2515,6 +2515,114 @@ void test_model_loop_refusal() {
   }
 }
 
+// Regression test for Lowerer::for_stmt's LoopSnapshot refusal-unroll path
+// (which Emscripten 6.0.6 -fwasm-exceptions -O3 miscompiled when catch both
+// rethrew and recovered in place):
+// 1. 2D matrix indexing inside a rolled loop feeding poisson_log_lpmf with
+//    data integer arrays y=[0, 11], r=[1, 2], c=[2, 1].
+// 2. Dynamic-size local vector[k[i]] inside a rolled loop with k=[2, 3].
+void test_model_loop_snapshot_unroll() {
+  const UnsizedView kIntArr{1, UnsizedLeaf::Int};
+  // Case 1: for (i in 1:2) target += poisson_log_lpmf(y[i] | m[r[i], c[i]])
+  {
+    Expr lp_call =
+        fun("poisson_log_lpmf",
+            {index(var("y", kIntArr, true), {single(var("i", kInt))}, kInt),
+             index(var("m", kMat),
+                   {single(index(var("r", kIntArr, true),
+                                 {single(var("i", kInt))}, kInt)),
+                    single(index(var("c", kIntArr, true),
+                                 {single(var("i", kInt))}, kInt))},
+                   kReal)},
+            kReal);
+    lp_call.fn_suffix = mir::FnSuffix::Lpmf;
+    std::vector<Stmt> body = {
+        for_("i", lit_int(1), lit_int(2), {target(lp_call)})};
+    MirIslandOptions o;
+    o.bind_extern = [](const std::string& name, OuterValue* ov) {
+      if (name != "m") return false;
+      *ov = matrix_in(2, 2);
+      return true;
+    };
+    o.extern_ints = [](const Expr& e, std::vector<long>* vals,
+                       std::vector<int64_t>* dims) {
+      if (e.kind != Expr::Var) return false;
+      if (e.name == "y") {
+        *vals = {0, 11};
+        *dims = {2};
+        return true;
+      }
+      if (e.name == "r") {
+        *vals = {1, 2};
+        *dims = {2};
+        return true;
+      }
+      if (e.name == "c") {
+        *vals = {2, 1};
+        *dims = {2};
+        return true;
+      }
+      return false;
+    };
+    ModelPasses passes;
+    passes.enabled = false;
+    Island is;
+    is.res = lower_mir_model(body, o, passes);
+    // Column-major 2x2: m[1,1]=0.4, m[2,1]=-0.3, m[1,2]=0.8, m[2,2]=0.2.
+    const std::vector<double> mv{0.4, -0.3, 0.8, 0.2};
+    is.values = {{"m", mv}};
+    if (lowered("loop snapshot poisson_log", is)) {
+      const Run r = run(is, is.inputs(), {});
+      const double want_lp = stan::math::poisson_log_lpmf(0, mv[2]) +
+                             stan::math::poisson_log_lpmf(11, mv[1]);
+      close("loop snapshot poisson_log lp", r.lp, want_lp);
+      // d/d(eta) poisson_log_lpmf(y | eta) = y - exp(eta)
+      close("loop snapshot poisson_log grad m[1,1]", r.grad[0], 0.0);
+      close("loop snapshot poisson_log grad m[2,1]", r.grad[1],
+            11.0 - std::exp(mv[1]));
+      close("loop snapshot poisson_log grad m[1,2]", r.grad[2],
+            0.0 - std::exp(mv[2]));
+      close("loop snapshot poisson_log grad m[2,2]", r.grad[3], 0.0);
+    }
+  }
+
+  // Case 2: for (i in 1:2) { vector[k[i]] v = rep_vector(x, k[i]);
+  //                          target += sum(v); }
+  {
+    Expr ki = index(var("k", kIntArr, true), {single(var("i", kInt))}, kInt);
+    std::vector<Stmt> body = {
+        for_("i", lit_int(1), lit_int(2),
+             {decl("v", "SVector", {ki}),
+              assign("v", fun("rep_vector", {var("x"), ki}, kVec)),
+              target(fun("sum", {var("v", kVec)}))})};
+    MirIslandOptions o;
+    o.bind_extern = [](const std::string& name, OuterValue* ov) {
+      if (name != "x") return false;
+      *ov = scalar_in();
+      return true;
+    };
+    o.extern_ints = [](const Expr& e, std::vector<long>* vals,
+                       std::vector<int64_t>* dims) {
+      if (e.kind == Expr::Var && e.name == "k") {
+        *vals = {2, 3};
+        *dims = {2};
+        return true;
+      }
+      return false;
+    };
+    ModelPasses passes;
+    passes.enabled = false;
+    Island is;
+    is.res = lower_mir_model(body, o, passes);
+    is.values = {{"x", {0.7}}};
+    if (lowered("loop snapshot dynamic vec", is)) {
+      const Run r = run(is, is.inputs(), {});
+      close("loop snapshot dynamic vec lp", r.lp, 5.0 * 0.7);
+      close("loop snapshot dynamic vec grad", grad_of(is, r, "x"), 5.0);
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"if_else", test_if_else},
@@ -2525,6 +2633,7 @@ int main() {
       {"more_review", test_more_review},
       {"loops", test_loops},
       {"model_loop_refusal", test_model_loop_refusal},
+      {"model_loop_snapshot_unroll", test_model_loop_snapshot_unroll},
       {"break_continue", test_break_continue},
       {"function_return", test_function_return},
       {"target_messages", test_target_messages},
