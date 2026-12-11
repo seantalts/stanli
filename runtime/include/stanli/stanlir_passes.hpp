@@ -517,6 +517,23 @@ int pass_partition_data_select_loops(Module& m, uint32_t fn_idx,
                                      const PassOptions& opt = {},
                                      PassStats* stats = nullptr);
 
+// Simple, always-profitable single-use / zero-buffer elementwise producer
+// substitution into For loops (M5):
+// Substitutes pure, non-throwing Stage::Gradient elementwise vector producers
+// (Unary, Binary, Ternary, Broadcast, Select, Cast::ToF64) into Extract(vec,
+// {idx}) inside non-nested For loops (trip_count <= len(vec)) when ALL uses of
+// `vec` are such Extracts (guaranteeing 100% zero-buffer elimination via DCE):
+//   - Case A (n_uses == 1): any pure non-throwing elementwise op.
+//   - Case B (1 <= n_uses <= 3): cheap algebraic ops only (Add, Sub, Mul, Neg,
+//     Square, Fabs, Broadcast, Fma), e.g. 2-phase speculative check + body +
+//     cold reject loops.
+// Never un-hoists Stage::Data/Build vectors, never duplicates heavy ops, never
+// sinks kMayThrow/kLog1pChecked ops, and caps depth <= 6 and fused ops <= 16
+// per Extract. Returns the number of producer vectors substituted.
+int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
+                                     const PassOptions& opt = {},
+                                     PassStats* stats = nullptr);
+
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
 // (already differentiated) are left alone.
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,

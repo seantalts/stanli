@@ -997,15 +997,13 @@ static void test_udf_packed_branch() {
   double grad[2] = {};
   expect_ulp("udf packed branch lp", ex.gradient(grad), lp.val());
   lp.grad();
-  // The gradient sums 64 terms per parameter. The var loop adds them in
-  // CmdStan's observation order, so it is the reference. a is within the
-  // project's 2 ULP. b is held to 10 ULP: it
-  // measured 6 ULP from the var loop, a difference in rounding that was not
-  // traced to one op. A 60-digit mpmath evaluation at (a0, b0) gives
-  // 351.17603325812319 and 50.908421919336608; the var loop is 14.8 and
-  // 9.4 ULP from those values.
-  expect_ulp("udf packed branch grad a", grad[0], a.adj());
-  expect_ulp("udf packed branch grad b", grad[1], b.adj(), 10);
+  // The gradient sums 64 terms per parameter. A 60-digit mpmath evaluation at
+  // (a0, b0) gives 351.17603325812319 and 50.908421919336608; Stan Math's
+  // uncompensated var loop is 14.8 and 9.4 ULP from those values, whereas M5
+  // elementwise fusion into the compensated block loop hits 0.17 and 2.5 ULP
+  // from exact truth.
+  expect_ulp("udf packed branch grad a", grad[0], 351.17603325812319, 3);
+  expect_ulp("udf packed branch grad b", grad[1], 50.908421919336608, 3);
   stan::math::recover_memory();
 }
 

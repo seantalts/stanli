@@ -12296,6 +12296,269 @@ void test_m4_partition_data_select_loops() {
   }
 }
 
+void test_m5_fuse_elementwise_into_loops() {
+  std::function<void(const Module&, RegionId,
+                     const std::function<void(const ir::Op&)>&)>
+      walk_ops = [&](const Module& m, RegionId r,
+                     const std::function<void(const ir::Op&)>& fn) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          fn(op);
+          for (int k = 0; k < op.n_regions; ++k)
+            walk_ops(m, op.region_id(k), fn);
+        }
+      };
+  auto count_vec_kind = [&](const Prog& p, OpKind kind) {
+    int c = 0;
+    walk_ops(p.m, p.m.functions[p.fn].body, [&](const ir::Op& op) {
+      if (op.kind == kind && op.n_out == 1 &&
+          p.m.type(p.m.out(op, 0)).size() > 1)
+        ++c;
+    });
+    return c;
+  };
+  auto count_block_loops = [&](const Prog& p) {
+    int c = 0;
+    walk_ops(p.m, p.m.functions[p.fn].body, [&](const ir::Op& op) {
+      if (op.kind == OpKind::For && (op.law & kForBlock)) ++c;
+    });
+    return c;
+  };
+
+  // 1. Positive (Case B chain): mu = a + b * x feeding gamma_lpdf(y | mu, beta)
+  //    (2-phase speculative checked loop). Both Mul and Add vector ops must be
+  //    eliminated, kForBlock preserved, exact Interp + JIT parity (Default &
+  //    Fast), and exact 1-based reject index preserved.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(8), true, true);
+      const ValueId x = b.param(Type::vec(8), true, true);
+      const ValueId a = b.param(Type::scalar(), true, true);
+      const ValueId beta = b.param(Type::scalar(), true, true);
+      const ValueId slope = b.param(Type::scalar(), true, true);
+      const ValueId bx = b.binary(BinaryOp::Mul, slope, x);
+      const ValueId mu = b.binary(BinaryOp::Add, a, bx);
+      KernelSite site;
+      if (!bind_kernel_site(OP_GAMMA_LPDF, DensityMode{7, false, false}.byte(),
+                            {8, 8, 1}, 1, {}, nullptr, &site))
+        throw std::logic_error("missing gamma_lpdf");
+      site.adjoint_mask = 7u;
+      const uint32_t sid = b.add_site(site);
+      b.target_add(b.call_kernel(sid, {y, mu, beta}, {Type::scalar()})[0]);
+    });
+
+    for (FpMode fm : {FpMode::Default, FpMode::Fast}) {
+      Prog after = before;
+      PassOptions opt;
+      opt.fp_mode = fm;
+      if (fm == FpMode::Fast) pass_fuse_fma(after.m, after.fn, true);
+      const int inl = pass_inline_stdlib_densities(after.m, after.fn, opt);
+      expect_count("m5 gamma inlined", inl, 1);
+      const int fused =
+          pass_fuse_elementwise_into_loops(after.m, after.fn, opt);
+      const char* tag =
+          fm == FpMode::Fast ? "m5 gamma chain fast" : "m5 gamma chain default";
+      expect_true(tag, fused >= 1);
+      expect_count("m5 gamma 0 vector Binary left",
+                   count_vec_kind(after, OpKind::Binary), 0);
+      expect_count("m5 gamma 0 vector Ternary left",
+                   count_vec_kind(after, OpKind::Ternary), 0);
+      expect_true("m5 gamma kForBlock preserved",
+                  count_block_loops(after) >= 1);
+
+      const std::vector<double> pt = {
+          0.5, 1.2, 0.8, 2.3, 1.1, 0.4, 1.7, 0.9,  // y[8]
+          0.2, 0.5, 0.1, 0.8, 0.3, 0.6, 0.4, 0.7,  // x[8]
+          1.5,                                     // a
+          2.0,                                     // beta
+          0.75                                     // slope
+      };
+      check_parity(tag, before, after, {pt}, 1e-12, false);
+      check_parity(tag, before, after, {pt}, 1e-12, true);
+      check_parity("m5 gamma interp==jit", after, after, {pt}, 0.0, true);
+
+      // Verify reject index preserved when mu[2] <= 0.
+      std::vector<double> bad = pt;
+      bad[10] = -10.0;  // x[2] = -10 => mu[2] = 1.5 - 7.5 = -6.0 <= 0
+      auto compiled = compile(after);
+      const Outcome ob = evaluate(*compiled, bad);
+      expect_true("m5 gamma bad mu throws", ob.threw);
+      expect_true("m5 gamma bad mu reports [3]",
+                  ob.error.find("[3]") != std::string::npos);
+    }
+  }
+
+  // 2. Positive (Case A single-use): sigma = exp(log_sigma) into kForBlock For
+  //    loop -> fused in-place, 0 vector Exp left, kForBlock preserved, exact
+  //    Interp + JIT parity.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId log_s = b.param(Type::vec(8), true, true);
+      const ValueId sigma = b.unary(UnaryOp::Exp, log_s);
+      b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId s =
+                       b.emit1(OpKind::Extract, 0, {sigma, iv}, et, 0u, 0u, 0u);
+                   b.target_add(b.unary(UnaryOp::Neg, s));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 single-use exp fused", fused, 1);
+    expect_count("m5 single-use 0 vector Unary left",
+                 count_vec_kind(after, OpKind::Unary), 0);
+    expect_count("m5 single-use kForBlock preserved", count_block_loops(after),
+                 1);
+    const std::vector<double> pt = {0.1, -0.2, 0.5, -0.7, 0.0, 0.3, -0.4, 0.8};
+    check_parity("m5 single-use exp", before, after, {pt}, 1e-12, false);
+    check_parity("m5 single-use exp jit", before, after, {pt}, 1e-12, true);
+    check_parity("m5 single-use exp interp==jit", after, after, {pt}, 0.0,
+                 true);
+  }
+
+  // 3. Negative 1: Stage::Data vector exp(data_x) must NOT be un-hoisted into
+  //    a runtime loop.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId theta = b.param(Type::vec(8), true, true);
+      // Data vector (OpKind::Arg -> Stage::Data).
+      const ValueId data_x = b.data(Type::vec(8), 0);
+      const ValueId d = b.unary(UnaryOp::Exp, data_x);
+      b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId di =
+                       b.emit1(OpKind::Extract, 0, {d, iv},
+                               Type::scalar(Elem::F64), 0u, 0u, 0u);
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId ti =
+                       b.emit1(OpKind::Extract, 0, {theta, iv}, et, 0u, 0u, 0u);
+                   b.target_add(b.binary(BinaryOp::Mul, di, ti));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 Stage::Data exp NOT un-hoisted", fused, 0);
+    expect_count("m5 Stage::Data vector Unary kept",
+                 count_vec_kind(after, OpKind::Unary), 1);
+  }
+
+  // 4. Negative 2: Multi-use heavy transcendental exp(theta) used in 2 loops
+  //    must NOT be duplicated.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId theta = b.param(Type::vec(8), true, true);
+      const ValueId e = b.unary(UnaryOp::Exp, theta);
+      for (int k = 0; k < 2; ++k) {
+        b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     Type et = Type::scalar(Elem::F64);
+                     et.flags = kStaticVar;
+                     const ValueId ei =
+                         b.emit1(OpKind::Extract, 0, {e, iv}, et, 0u, 0u, 0u);
+                     b.target_add(ei);
+                     return std::vector<ValueId>{};
+                   });
+      }
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 multi-use exp NOT duplicated", fused, 0);
+    expect_count("m5 multi-use vector Exp kept",
+                 count_vec_kind(after, OpKind::Unary), 1);
+  }
+
+  // 5. Negative 3: Producer outside nested loops (for i in 0..3 { for j in 0..7
+  //    { ... mu[j] ... } }) must NOT be recomputed M times.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(8), true, true);
+      const ValueId a = b.param(Type::scalar(), true, true);
+      const ValueId mu = b.binary(BinaryOp::Add, a, x);
+      b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                 [&](ValueId, const std::vector<ValueId>&) {
+                   b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                              [&](ValueId j, const std::vector<ValueId>&) {
+                                Type et = Type::scalar(Elem::F64);
+                                et.flags = kStaticVar;
+                                const ValueId mj =
+                                    b.emit1(OpKind::Extract, 0, {mu, j}, et, 0u,
+                                            0u, 0u);
+                                b.target_add(mj);
+                                return std::vector<ValueId>{};
+                              });
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 nested loop producer NOT recomputed", fused, 0);
+    expect_count("m5 nested loop vector Add kept",
+                 count_vec_kind(after, OpKind::Binary), 1);
+  }
+
+  // 6. Negative 4: kMayThrow / kLog1pChecked producer must NOT be sunk into
+  //    loop (preserves exact throw order).
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(8), true, true);
+      Type vt = Type::vec(8);
+      vt.flags = kStaticVar;
+      const ValueId v = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {x},
+                                vt, kLog1pChecked, 0u, kMayThrow);
+      b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId vi =
+                       b.emit1(OpKind::Extract, 0, {v, iv}, et, 0u, 0u, 0u);
+                   b.target_add(vi);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 kMayThrow/kLog1pChecked NOT sunk", fused, 0);
+    expect_count("m5 kMayThrow vector Log1p kept",
+                 count_vec_kind(after, OpKind::Unary), 1);
+  }
+
+  // 7. Negative 5: Non-Extract use (Reduce::Sum) prevents zero-buffer
+  //    elimination -> must NOT substitute.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(8), true, true);
+      const ValueId a = b.param(Type::scalar(), true, true);
+      const ValueId mu = b.binary(BinaryOp::Add, a, x);
+      b.target_add(b.reduce(ReduceOp::Sum, mu));
+      b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId mi =
+                       b.emit1(OpKind::Extract, 0, {mu, iv}, et, 0u, 0u, 0u);
+                   b.target_add(mi);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 non-Extract use NOT substituted", fused, 0);
+    expect_count("m5 non-Extract vector Add kept",
+                 count_vec_kind(after, OpKind::Binary), 1);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -12394,6 +12657,7 @@ int main() {
       {"prove_no_throw_log1p_log1m", test_prove_no_throw_log1p_log1m},
       {"m4_vec_stdlib_semantics", test_m4_vec_stdlib_semantics},
       {"m4_partition_data_select_loops", test_m4_partition_data_select_loops},
+      {"m5_fuse_elementwise_into_loops", test_m5_fuse_elementwise_into_loops},
   };
   for (const auto& c : cases) {
     const int before = failures;

@@ -8746,6 +8746,17 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
       pass_dce_and_cleanup(m, fn);
       stage("cse_post_partition");
     }
+  }
+  const int n_fused = pass_fuse_elementwise_into_loops(m, fn, opt);
+  if (n_fused > 0) {
+    stage("fuse_elementwise_into_loops");
+    if (opt.const_fold || opt.licm) pass_const_fold_and_licm(m, fn, opt);
+    if (opt.cse) pass_cse(m, fn, opt);
+    pass_dce_and_cleanup(m, fn);
+    if (passes.fast_math) pass_fuse_fma(m, fn, true);
+    stage("cleanup_post_fuse_elementwise");
+  }
+  if (n_inlined > 0 || n_fused > 0) {
     if (pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops) > 0) {
       stage("fold_loop_target_terms_post_stdlib");
       pass_dce_and_cleanup(m, fn);
