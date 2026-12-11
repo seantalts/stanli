@@ -10002,6 +10002,98 @@ void test_fold_loop_target_terms() {
         }
       }
     }
+
+    // 8i3) Codex R11 Should-Fix: direct Rule B same-sign `(hi, lo)` split test
+    //      with weights `[2^60, 2, ..., 2, 5]` (127 elements summing to
+    //      `2^60 + 255`), invariant `1 + log(x)`, and trailing `target +=
+    //      -2^60`: must fold via Rule B, return exact `255.0` at `x = 1` and
+    //      `-Inf` at `x = 0` (no `Inf - Inf = NaN`) in both modes & native JIT
+    //      entries.
+    {
+      const double big = std::ldexp(1.0, 60);
+      std::vector<double> wb(127, 2.0);
+      wb[0] = big;
+      wb[126] = 5.0;  // 2^60 + 125 * 2 + 5 = 2^60 + 255
+      Prog r8i3_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(127), 0);
+            const ValueId inv =
+                add(b, b.constant(1.0), b.unary(UnaryOp::Log, x));
+            b.for_loop(i32(b, 0), i32(b, 126), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, b.extract(w, {i}), inv));
+                         return std::vector<ValueId>{};
+                       });
+            b.target_add(b.constant(-big));
+          },
+          wb);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast ? "R11 Rule-B same-sign (hi,lo) split [Fast]"
+                                 : "R11 Rule-B same-sign (hi,lo) split [Def]";
+        Prog opt = r8i3_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule B",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        expect_count(tag + " loop deleted", count(opt, OpKind::For), 0);
+        auto co = compile(opt);
+        const Outcome o1 = evaluate(*co, {1.0});
+        expect_true(tag + " interp exact 255.0 at x=1",
+                    !o1.threw && o1.lp == 255.0 && !o1.threw_double &&
+                        o1.lp_double == 255.0);
+        const Outcome o0 = evaluate(*co, {0.0});
+        expect_true(tag + " interp preserves -Inf at x=0 (not NaN)",
+                    !o0.threw && std::isinf(o0.lp) && o0.lp < 0.0 &&
+                        !o0.threw_double && std::isinf(o0.lp_double) &&
+                        o0.lp_double < 0.0);
+        if (jit_available()) {
+          bool ran = false;
+          auto cj = compile(opt, true, &ran);
+          expect_true(tag + " grad JIT compiled", ran && cj->jit);
+          if (ran && cj->jit) {
+            double x1 = 1.0, x0 = 0.0;
+            std::vector<double> g(1, 0.0);
+            const double lp1 = cj->r->forward(&x1);
+            cj->r->backward(g.data());
+            const double lp0 = cj->r->forward(&x0);
+            cj->r->backward(g.data());
+            expect_true(
+                tag + " grad JIT ran natively",
+                cj->jit->jit_runs() == 4 && cj->jit->interp_runs() == 0);
+            expect_true(tag + " grad JIT exact 255.0 at x=1", lp1 == 255.0);
+            expect_true(tag + " grad JIT -Inf at x=0",
+                        std::isinf(lp0) && lp0 < 0.0);
+          }
+          Module jm = opt.m;
+          AdResult jad = build_reverse_ad(jm, opt.fn);
+          lower_to_core(jm);
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries je;
+          je.fwd = opt.fn;
+          auto jcode = JitRunner::compile(jm, je, pol, "r8i3_val_only");
+          expect_true(tag + " value-only JIT compiled",
+                      jcode && jcode->compiled());
+          if (jcode && jcode->compiled()) {
+            InterpRunner jr(jm, jad, opt.fn);
+            jr.set_jit(jcode);
+            double x1 = 1.0, x0 = 0.0;
+            const double lp1 = jr.forward_double(&x1);
+            const double lp0 = jr.forward_double(&x0);
+            expect_true(tag + " value-only JIT executed natively",
+                        jcode->jit_runs() == 2 && jcode->interp_runs() == 0);
+            expect_true(tag + " value-only JIT exact 255.0 at x=1",
+                        lp1 == 255.0);
+            expect_true(tag + " value-only JIT -Inf at x=0",
+                        std::isinf(lp0) && lp0 < 0.0);
+          }
+        }
+      }
+    }
   }
 
   // 9) Explicit sign-bit checks for signed zero parity in BOTH value-only and
