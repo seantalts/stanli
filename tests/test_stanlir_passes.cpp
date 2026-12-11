@@ -8291,55 +8291,104 @@ void test_zero_table_data_check_elim() {
 
   // 4) Cumulative eval-op budget and 4 MiB table-byte cap hit cleanly.
   {
-    // 4a) Eval budget nearly exhausted: check loop cannot finish evaluation
-    //     and is preserved cleanly; control ops + trips strictly charge
-    //     total_eval_ops without ever exceeding the 8M hard ceiling, and a
-    //     subsequent pass_fold_loop_target_terms sharing the same counter
-    //     respects the exhausted budget.
+    // 4a) Single shared eval_ops counter across BOTH pipeline calls
+    //     (pass_loop_data_hoist_and_spec + pass_fold_loop_target_terms):
+    //     verify exact debit including a 0-inner-op IV-only target-fold scan,
+    //     plus hard ceiling enforcement when near kMaxEval.
     constexpr int64_t kMaxEval = int64_t{8} << 20;
-    const int64_t initial_eval = kMaxEval - 50;
-    Prog base = build_check(ok_data);
-    Prog opt = base;
     PassOptions po;
-    int64_t tbl_bytes = 0;
-    int64_t eval_ops = initial_eval;
-    const int rewrites = pass_loop_data_hoist_and_spec(
-        opt.m, opt.fn, po, nullptr, &tbl_bytes, &eval_ops);
-    expect_true("eval budget cap stops check loop elim", rewrites == 0);
-    expect_count("eval budget cap preserves For", count(opt, OpKind::For), 1);
-    expect_true("control ops and trips strictly charged cumulative eval_ops",
-                eval_ops > initial_eval && eval_ops <= kMaxEval);
-    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
-                          "test_cumulative_eval_budget_cap");
 
-    // Second pipeline call sharing the SAME exhausted/near-exhausted counter:
-    // pass_fold_loop_target_terms must not overrun kMaxEval.
-    const std::vector<double> d16(16, 1.0);
-    Prog fbase = build(
-        [&](Builder& b) {
-          const ValueId p = b.param(Type::scalar());
-          const ValueId d = b.data(Type::vec(16), 0);
-          const ValueId lp = b.unary(UnaryOp::Log, p);
-          b.for_loop(i32(b, 0), i32(b, 15), {},
-                     [&](ValueId i, const std::vector<ValueId>&) {
-                       b.target_add(mul(b, b.extract(d, {i}), lp));
-                       return std::vector<ValueId>{};
-                     });
-        },
-        d16);
-    Prog fopt = fbase;
-    int64_t shared_eval = kMaxEval - 5;
-    const int f_rewrites =
-        pass_fold_loop_target_terms(fopt.m, fopt.fn, po, nullptr, &shared_eval);
-    expect_true("shared eval budget stops target fold before overrun",
-                f_rewrites == 0 && shared_eval <= kMaxEval);
-    expect_count("shared eval budget preserves For", count(fopt, OpKind::For),
-                 1);
-    assert_function_valid(fopt.m, FuncId{fopt.fn}, IrStage::High,
-                          "test_shared_eval_budget_target_fold");
+    // Exact shared-counter debit across both passes (including 0-inner-op
+    // target-fold scan where Rule C cond == iv so inner_ops is empty).
+    {
+      std::vector<double> d16(16);
+      for (int k = 0; k < 16; ++k) d16[k] = 1.0 + 0.1 * (double)k;
+      Prog fbase = build(
+          [&](Builder& b) {
+            const ValueId p = b.param(Type::scalar());
+            const ValueId d = b.data(Type::vec(16), 0);
+            const ValueId lp = b.unary(UnaryOp::Log, p);
+            const ValueId c05 = b.constant(0.5);
+            b.for_loop(i32(b, 0), i32(b, 15), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId sel = b.select(i, lp, c05);
+                         b.target_add(sel);
+                         b.target_add(mul(b, b.extract(d, {i}), lp));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          d16);
+      Prog fopt = fbase;
+      pass_const_fold_and_licm(fopt.m, fopt.fn, po);
+      int64_t shared_tbl = 0;
+      int64_t shared_eval = 0;
+      pass_loop_data_hoist_and_spec(fopt.m, fopt.fn, po, nullptr, &shared_tbl,
+                                    &shared_eval);
+      const int64_t after_hoist = shared_eval;
+      expect_true("hoist debited shared eval_ops", after_hoist > 0);
+      const int f_rewrites = pass_fold_loop_target_terms(fopt.m, fopt.fn, po,
+                                                         nullptr, &shared_eval);
+      expect_true("target fold fired on shared-counter fixture",
+                  f_rewrites == 2);
+      // 0-inner-op Select(iv, ...) debits exact trip count (16), and
+      // extract(d, i) debits 1 outer Arg + 16 inner Extracts = 17 -> delta >=
+      // 33.
+      expect_true("target fold debited both 0-inner-op scan and extract scan",
+                  shared_eval >= after_hoist + 32 && shared_eval <= kMaxEval);
+      assert_function_valid(fopt.m, FuncId{fopt.fn}, IrStage::High,
+                            "test_shared_eval_exact_debit");
+      check_parity("shared-counter exact debit parity", fbase, fopt,
+                   {{0.5}, {2.0}}, 1e-13);
+    }
 
-    // 4b) Table-byte budget nearly full (4 MiB - 8 bytes): a 16-element (128 B)
-    //     table candidate must not exceed the 4 MiB cumulative cap.
+    // Hard ceiling across ONE shared counter passed sequentially to BOTH
+    // pass_loop_data_hoist_and_spec AND pass_fold_loop_target_terms.
+    {
+      const int64_t initial_eval = kMaxEval - 50;
+      Prog base = build_check(ok_data);
+      Prog opt = base;
+      int64_t tbl_bytes = 0;
+      int64_t eval_ops = initial_eval;
+      const int rewrites = pass_loop_data_hoist_and_spec(
+          opt.m, opt.fn, po, nullptr, &tbl_bytes, &eval_ops);
+      expect_true("eval budget cap stops check loop elim", rewrites == 0);
+      expect_count("eval budget cap preserves For", count(opt, OpKind::For), 1);
+      expect_true("control ops and trips strictly charged cumulative eval_ops",
+                  eval_ops > initial_eval && eval_ops <= kMaxEval);
+      assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                            "test_cumulative_eval_budget_cap");
+
+      // Reuse the EXACT SAME eval_ops counter in pass_fold_loop_target_terms.
+      const std::vector<double> d64(64, 1.0);
+      Prog fbase = build(
+          [&](Builder& b) {
+            const ValueId p = b.param(Type::scalar());
+            const ValueId d = b.data(Type::vec(64), 0);
+            const ValueId lp = b.unary(UnaryOp::Log, p);
+            b.for_loop(i32(b, 0), i32(b, 63), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, b.extract(d, {i}), lp));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          d64);
+      Prog fopt = fbase;
+      const int64_t before_fold = eval_ops;
+      const int f_rewrites =
+          pass_fold_loop_target_terms(fopt.m, fopt.fn, po, nullptr, &eval_ops);
+      expect_true(
+          "shared eval budget stops target fold before overrun",
+          f_rewrites == 0 && eval_ops >= before_fold && eval_ops <= kMaxEval);
+      expect_count("shared eval budget preserves For", count(fopt, OpKind::For),
+                   1);
+      assert_function_valid(fopt.m, FuncId{fopt.fn}, IrStage::High,
+                            "test_shared_eval_budget_target_fold");
+    }
+
+    // 4b) Table-byte budget nearly full (4 MiB - 160 bytes): two 16-element
+    //     (128 B each) table candidates in the same loop must reserve bytes
+    //     cumulatively so only the first is allocated/emitted and total stays
+    //     <= 4 MiB.
     std::vector<double> tdata(16);
     for (int i = 0; i < 16; ++i) tdata[i] = 1.0 + 0.25 * i;
     Prog tbase = build(
@@ -8350,20 +8399,24 @@ void test_zero_table_data_check_elim() {
                      [&](ValueId i, const std::vector<ValueId>&) {
                        const ValueId yi = b.extract(y, {i});
                        const ValueId lg = b.unary(UnaryOp::Lgamma, yi);
-                       b.target_add(mul(b, x, lg));
+                       const ValueId ex = b.unary(UnaryOp::Exp, yi);
+                       b.target_add(mul(b, x, add(b, lg, ex)));
                        return std::vector<ValueId>{};
                      });
         },
         tdata);
     Prog topt = tbase;
-    int64_t near_cap = (int64_t{4} << 20) - 8;
+    constexpr int64_t kCap = int64_t{4} << 20;
+    int64_t near_cap = kCap - 160;
     int64_t tevals = 0;
     pass_loop_data_hoist_and_spec(topt.m, topt.fn, po, nullptr, &near_cap,
                                   &tevals);
     expect_true("cumulative table cap not exceeded",
-                near_cap <= (int64_t{4} << 20));
-    expect_count("table cap keeps Unary::Lgamma inside loop",
-                 count(topt, OpKind::Unary, (int)UnaryOp::Lgamma), 1);
+                near_cap == kCap - 32 && near_cap <= kCap);
+    expect_true("cumulative reserved_bytes kept at least one Unary in loop",
+                count(topt, OpKind::Unary, (int)UnaryOp::Lgamma) +
+                        count(topt, OpKind::Unary, (int)UnaryOp::Exp) ==
+                    1);
     assert_function_valid(topt.m, FuncId{topt.fn}, IrStage::High,
                           "test_cumulative_table_cap");
     check_parity("table cap parity", tbase, topt, {{1.5}, {-0.5}});
@@ -8973,13 +9026,122 @@ void test_fold_loop_target_terms() {
                           "test_fold_loop_target_terms_leaf_cap");
     check_parity("70-leaf unshared tree parity", wide_base, wide_opt,
                  {{0.5}, {-1.25}});
+
+    // 7d) Deep (>300-op) pure-data dependency chain hits kMaxSliceOps=256
+    //     iteratively without stack overflow or folding.
+    Prog deep_data_base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId lx = b.unary(UnaryOp::Log, x);
+          const ValueId d = b.data(Type::vec(4), 0);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       ValueId dv = b.extract(d, {i});
+                       for (int k = 0; k < 320; ++k) {
+                         dv = b.unary(UnaryOp::Sin, dv);
+                       }
+                       b.target_add(mul(b, dv, lx));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_data);
+    Prog deep_data_opt = deep_data_base;
+    expect_true("320-op pure-data slice hits kMaxSliceOps=256 cleanly",
+                pass_fold_loop_target_terms(deep_data_opt.m, deep_data_opt.fn,
+                                            po) == 0);
+    assert_function_valid(deep_data_opt.m, FuncId{deep_data_opt.fn},
+                          IrStage::High,
+                          "test_fold_loop_target_terms_slice_cap");
+    check_parity("320-op pure-data slice parity", deep_data_base, deep_data_opt,
+                 {{1.5}, {2.0}});
   }
 
-  // 8) Explicit sign-bit checks for signed zero parity in BOTH value-only and
-  //    gradient outputs in Default & Fast modes (using bounded tanh(x)).
+  // 8) Codex R3 overflow-midpoint reproducers (kMaxSafeScaledAbs = 1e100):
+  //    8a) Residual reconstruction: target += (x + (y - d[i])) - x with
+  //        x = DBL_MAX, y = 2^970, d[i] alternating 1e288, 2e288 -> 0.0
+  //        (not +Inf) in both Default and Fast.
+  //    8b) Target-order hoisting: target += y; for (i in 0..7) { target +=
+  //        1e288; target += d[i] * x; } with x = DBL_MAX, y = 2^970 - 4e288,
+  //        d = [1, 0, ...] -> DBL_MAX (not +Inf) in both Default and Fast.
+  {
+    const double dbl_max = std::numeric_limits<double>::max();
+    const double mid = std::ldexp(1.0, 970);
+
+    // 8a) Residual reconstruction midpoint case.
+    const std::vector<double> d_alt = {1e288, 2e288, 1e288, 2e288,
+                                       1e288, 2e288, 1e288, 2e288};
+    Prog r8a_base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId y = b.param(Type::scalar());
+          const ValueId d = b.data(Type::vec(8), 0);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId di = b.extract(d, {i});
+                       const ValueId ymd = b.binary(BinaryOp::Sub, y, di);
+                       const ValueId xpy = add(b, x, ymd);
+                       const ValueId res = b.binary(BinaryOp::Sub, xpy, x);
+                       b.target_add(res);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_alt);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      const std::string tag = mode == FpMode::Fast
+                                  ? "R3 midpoint residual [Fast]"
+                                  : "R3 midpoint residual [Def]";
+      Prog opt = r8a_base;
+      PassOptions po;
+      po.fp_mode = mode;
+      expect_true(tag + " does not fold 1e288 leaf",
+                  pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+      auto co = compile(opt);
+      const Outcome oo = evaluate(*co, {dbl_max, mid});
+      expect_true(
+          tag + " returns finite 0.0 (not +Inf)",
+          !oo.threw && oo.lp == 0.0 && !oo.threw_double && oo.lp_double == 0.0);
+    }
+
+    // 8b) Target-order hoisting midpoint case.
+    const std::vector<double> d_one = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    Prog r8b_base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId y = b.param(Type::scalar());
+          const ValueId d = b.data(Type::vec(8), 0);
+          b.target_add(y);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       b.target_add(b.constant(1e288));
+                       b.target_add(mul(b, b.extract(d, {i}), x));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_one);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      const std::string tag = mode == FpMode::Fast
+                                  ? "R3 midpoint target-order [Fast]"
+                                  : "R3 midpoint target-order [Def]";
+      Prog opt = r8b_base;
+      PassOptions po;
+      po.fp_mode = mode;
+      expect_true(tag + " does not hoist 1e288 constant",
+                  pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+      auto co = compile(opt);
+      const Outcome oo = evaluate(*co, {dbl_max, mid - 4e288});
+      expect_true(tag + " returns finite DBL_MAX (not +Inf)",
+                  !oo.threw && oo.lp == dbl_max && !oo.threw_double &&
+                      oo.lp_double == dbl_max);
+    }
+  }
+
+  // 9) Explicit sign-bit checks for signed zero parity in BOTH value-only and
+  //    gradient outputs in Default & Fast modes:
+  //    - tanh(x): value is +/-0.0 at x = +/-0.0
+  //    - tanh(x)^2: BOTH value and gradient are +/-0.0 at x = +/-0.0
   {
     const std::vector<double> d_pos = {1.0, 1.0, 1.0, 1.0};
-    Prog base = build(
+    Prog base_val = build(
         [&](Builder& b) {
           const ValueId x = b.param(Type::scalar());
           const ValueId tx = b.unary(UnaryOp::Tanh, x);
@@ -8991,33 +9153,52 @@ void test_fold_loop_target_terms() {
                      });
         },
         d_pos);
+    Prog base_grad = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId tx = b.unary(UnaryOp::Tanh, x);
+          const ValueId tx2 = mul(b, tx, tx);
+          const ValueId d = b.data(Type::vec(4), 0);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       b.target_add(mul(b, b.extract(d, {i}), tx2));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        d_pos);
     for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
-      const std::string tag =
-          mode == FpMode::Fast ? "signed-zero [Fast]" : "signed-zero [Def]";
-      Prog opt = base;
-      PassOptions po;
-      po.fp_mode = mode;
-      pass_const_fold_and_licm(opt.m, opt.fn, po);
-      expect_true(tag + " folded",
-                  pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
-      auto cb = compile(base);
-      auto co = compile(opt);
-      for (double v : {0.0, -0.0}) {
-        const Outcome ob = evaluate(*cb, {v});
-        const Outcome oo = evaluate(*co, {v});
-        expect_true(tag + " AD value and signbit match",
-                    !ob.threw && !oo.threw && oo.lp == ob.lp &&
-                        std::signbit(oo.lp) == std::signbit(ob.lp));
-        expect_true(
-            tag + " value-only lp_double and signbit match",
-            !ob.threw_double && !oo.threw_double &&
-                oo.lp_double == ob.lp_double &&
-                std::signbit(oo.lp_double) == std::signbit(ob.lp_double));
-        expect_true(tag + " gradient value and signbit match",
-                    oo.grad.size() == 1 && ob.grad.size() == 1 &&
-                        oo.grad[0] == ob.grad[0] &&
-                        std::signbit(oo.grad[0]) == std::signbit(ob.grad[0]));
-      }
+      const std::string mtag = mode == FpMode::Fast ? "[Fast]" : "[Def]";
+      auto check_signed_zero = [&](const std::string& label, const Prog& base,
+                                   bool expect_zero_grad) {
+        Prog opt = base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(label + " " + mtag + " folded",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        auto cb = compile(base);
+        auto co = compile(opt);
+        for (double v : {0.0, -0.0}) {
+          const Outcome ob = evaluate(*cb, {v});
+          const Outcome oo = evaluate(*co, {v});
+          expect_true(label + " " + mtag + " AD value and signbit match",
+                      !ob.threw && !oo.threw && oo.lp == ob.lp &&
+                          oo.lp == 0.0 &&
+                          std::signbit(oo.lp) == std::signbit(ob.lp));
+          expect_true(
+              label + " " + mtag + " value-only lp_double and signbit match",
+              !ob.threw_double && !oo.threw_double &&
+                  oo.lp_double == ob.lp_double && oo.lp_double == 0.0 &&
+                  std::signbit(oo.lp_double) == std::signbit(ob.lp_double));
+          expect_true(label + " " + mtag + " gradient value and signbit match",
+                      oo.grad.size() == 1 && ob.grad.size() == 1 &&
+                          oo.grad[0] == ob.grad[0] &&
+                          (!expect_zero_grad || oo.grad[0] == 0.0) &&
+                          std::signbit(oo.grad[0]) == std::signbit(ob.grad[0]));
+        }
+      };
+      check_signed_zero("signed-zero tanh(x)", base_val, false);
+      check_signed_zero("signed-zero tanh(x)^2", base_grad, true);
     }
   }
 }

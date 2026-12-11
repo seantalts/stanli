@@ -2592,17 +2592,39 @@ void test_m3_shipped_pipeline_parity() {
     e.args = {std::move(c), std::move(t), std::move(f)};
     return e;
   };
+  auto count_kind = [](const Module& m, OpKind kind) {
+    int n = 0;
+    for (const Function& f : m.functions) {
+      if (!f.body.valid()) continue;
+      std::function<void(RegionId)> walk = [&](RegionId r) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          if (op.kind == kind) ++n;
+          for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+        }
+      };
+      walk(f.body);
+    }
+    return n;
+  };
   auto run_both = [&](const std::string& tag, const std::vector<Stmt>& body,
                       const MirIslandOptions& o,
                       const std::map<std::string, std::vector<double>>& vals,
                       bool fast_math, bool expect_throw, double want_lp = 0.0,
-                      bool check_want = false) {
+                      bool check_want = false,
+                      bool assert_rule_c_fired = false) {
     ModelPasses p_off;
     p_off.enabled = false;
     p_off.fast_math = fast_math;
     ModelPasses p_on;
     p_on.enabled = true;
     p_on.fast_math = fast_math;
+    bool saw_target_fold = false;
+    p_on.after_stage = [&](const char* name, const Module&, uint32_t) {
+      if (std::string(name) == "fold_loop_target_terms" ||
+          std::string(name) == "fold_loop_target_terms_post_stdlib")
+        saw_target_fold = true;
+    };
 
     Island base, opt;
     base.res = lower_mir_model(body, o, p_off);
@@ -2611,6 +2633,17 @@ void test_m3_shipped_pipeline_parity() {
     opt.values = vals;
     if (!lowered((tag + " base").c_str(), base)) return;
     if (!lowered((tag + " opt").c_str(), opt)) return;
+
+    if (assert_rule_c_fired) {
+      expect_true((tag + " fired fold_loop_target_terms").c_str(),
+                  saw_target_fold);
+      expect_true((tag + " base has For").c_str(),
+                  count_kind(*base.res.program->module, OpKind::For) >= 1);
+      expect_true(
+          (tag + " opt folded For+Select away").c_str(),
+          count_kind(*opt.res.program->module, OpKind::For) == 0 &&
+              count_kind(*opt.res.program->module, OpKind::Select) == 0);
+    }
 
     if (expect_throw) {
       bool b_threw = false, o_threw = false;
@@ -2642,7 +2675,10 @@ void test_m3_shipped_pipeline_parity() {
     }
   };
 
-  // 1a) Fast Rule C safe Select(i <= 3, log(p), log1m(p)).
+  // 1a) Fast Rule C safe Select(cond(i), log(p), log1m(p)) through the shipped
+  //     pipeline: 3 independent data-conditioned branches exceed the recorder's
+  //     shape budget so ifs_to_selects lowers them to Select and
+  //     fold_loop_target_terms Rule C folds the entire loop away.
   {
     MirIslandOptions o;
     o.bind_extern = [&](const std::string& name, OuterValue* ov) {
@@ -2652,12 +2688,27 @@ void test_m3_shipped_pipeline_parity() {
       }
       return false;
     };
-    Expr cond = cmp("Leq__", var("i", kInt, true), lit_int(3));
-    Expr lp = fun("log", {var("p")});
-    Expr l1mp = fun("log1m", {var("p")});
-    Expr sel = make_ternary(cond, lp, l1mp);
-    std::vector<Stmt> body = {for_("i", lit_int(1), lit_int(5), {target(sel)})};
-    run_both("shipped Fast Rule C safe", body, o, {{"p", {0.35}}}, true, false);
+    Expr c1 = cmp("Leq__", var("i", kInt, true), lit_int(3));
+    Expr c2 = cmp("Leq__", var("i", kInt, true), lit_int(6));
+    Expr c3 = cmp("Equals__",
+                  fun("Modulo__", {var("i", kInt, true), lit_int(2)}, kInt),
+                  lit_int(0));
+    std::vector<Stmt> body = {
+        decl("lp", "SReal"),
+        assign("lp", fun("log", {var("p")})),
+        decl("l1mp", "SReal"),
+        assign("l1mp", fun("log1m", {var("p")})),
+        for_("i", lit_int(1), lit_int(10),
+             {decl("v1", "SReal"),
+              if_(c1, {assign("v1", var("lp"))}, {assign("v1", var("l1mp"))}),
+              decl("v2", "SReal"),
+              if_(c2, {assign("v2", var("lp"))}, {assign("v2", var("l1mp"))}),
+              decl("v3", "SReal"),
+              if_(c3, {assign("v3", var("lp"))}, {assign("v3", var("l1mp"))}),
+              target(add(add(var("v1"), var("v2")), var("v3")))}),
+    };
+    run_both("shipped Fast Rule C safe", body, o, {{"p", {0.35}}}, true, false,
+             0.0, false, true);
   }
 
   // 1b) Fast Rule C unsafe alternating +/-1e308 Select -> stays finite 0.0.

@@ -7352,7 +7352,9 @@ class LoopDataHoistAndSpec {
       if (!always_worth && ve.cone_cost <= idx_cost) return false;
       if (P > max_bytes / ((int64_t)sizeof(double) * ve.elem_len)) return false;
       const int64_t cand_bytes = P * ve.elem_len * (int64_t)sizeof(double);
-      if (*total_table_bytes_ + cand_bytes > kMaxTotalTableBytes) return false;
+      if (*total_table_bytes_ + reserved_table_bytes_ + cand_bytes >
+          kMaxTotalTableBytes)
+        return false;
       vector<double> tbl((size_t)(P * ve.elem_len), 0.0);
       vector<uint8_t> filled((size_t)P, 0);
       for (int64_t t = 0; t < sc.T; ++t) {
@@ -7388,6 +7390,8 @@ class LoopDataHoistAndSpec {
 
     TableCand cand;
     if (try_build(ve.iv_deps, &cand)) {
+      reserved_table_bytes_ +=
+          (int64_t)cand.table.size() * (int64_t)sizeof(double);
       table_cands_.push_back(std::move(cand));
       return;
     }
@@ -7403,6 +7407,8 @@ class LoopDataHoistAndSpec {
       }
     }
     if (all_varying != ve.iv_deps && try_build(all_varying, &cand)) {
+      reserved_table_bytes_ +=
+          (int64_t)cand.table.size() * (int64_t)sizeof(double);
       table_cands_.push_back(std::move(cand));
     }
   }
@@ -8225,6 +8231,7 @@ class LoopDataHoistAndSpec {
   const double* data_ = nullptr;
   int64_t data_size_ = 0;
   int64_t* total_table_bytes_ = nullptr;
+  int64_t reserved_table_bytes_ = 0;
   int64_t* eval_count_ = nullptr;
   std::unique_ptr<FoldEvaluator> ev_;
   std::unordered_set<uint32_t> is_const_val_;
@@ -8327,8 +8334,10 @@ double max_abs_finite(const Module& m, const FnInfo& I, ValueId v,
       case UnaryOp::Asin:
       case UnaryOp::Acos:
         return 4.0;
-      case UnaryOp::Sqrt:
-        return 1.4e154;
+      case UnaryOp::Sqrt: {
+        const double b = max_abs_finite(m, I, m.in(d, 0), depth + 1);
+        return std::isfinite(b) ? std::sqrt(b) : 1.4e154;
+      }
       case UnaryOp::Neg:
       case UnaryOp::Fabs:
         return max_abs_finite(m, I, m.in(d, 0), depth + 1);
@@ -8341,7 +8350,10 @@ double max_abs_finite(const Module& m, const FnInfo& I, ValueId v,
       }
       case UnaryOp::Lgamma: {
         const double b = max_abs_finite(m, I, m.in(d, 0), depth + 1);
-        return (std::isfinite(b) && b <= 1e100) ? 1e103 : kInf;
+        // For finite lgamma(x) with |x| <= b <= 1e80, |lgamma(x)| <=
+        // b * ln(max(b, 1)) + 1000 <= b * 200 + 1000 (handles both x > 0 and
+        // non-integer negative IEEE-754 doubles via reflection formula).
+        return (std::isfinite(b) && b <= 1e80) ? (b * 200.0 + 1000.0) : kInf;
       }
       default:
         return kInf;
@@ -8377,10 +8389,16 @@ double max_abs_finite(const Module& m, const FnInfo& I, ValueId v,
   return kInf;
 }
 
-// Strictly below 0.5 * ULP(DBL_MAX) (~9.979e291) so any scaled term <= 1e290
-// cannot overflow to +/-Inf by itself AND cannot overflow when added to any
-// finite incoming target (even +/-DBL_MAX).
-static constexpr double kMaxSafeScaledAbs = 1e290;
+// IEEE-754 exact overflow-immunity bound:
+//   2^54 * 1e100 ~= 1.8e116 << 2^916 ~= 5.5e275 (= 0.5 * ULP(2^970 - ulp)).
+// For ANY finite double v with |v| > 1.8e116, v +/- H == v BIT-FOR-BIT for any
+// |H| <= 1e100 (zero perturbation -- impossible to cross the DBL_MAX overflow
+// midpoint 2^970 or DBL_MAX). For ANY |v| <= 1.8e116, |v +/- H| <= 2e116 <<
+// 2^970, so x + (v +/- H) is provably finite for every finite double x. Thus
+// bounding every scaled/hoisted/peeled term to <= 1e100 guarantees ZERO
+// finite-to-+/-Inf regressions on both residual reconstruction and target-order
+// hoisting while preserving all real Stan density invariants (log/log1m/etc.).
+static constexpr double kMaxSafeScaledAbs = 1e100;
 
 bool provably_bounded_for_scale(const Module& m, const FnInfo& I, ValueId v,
                                 double scale) {
@@ -8473,45 +8491,62 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
 
     const auto eval_data_expr = [&](ValueId target, RegionId body_r, ValueId iv,
                                     int64_t lo, int64_t N) -> DataEvalSummary {
+      static constexpr size_t kMaxSliceOps = 256;
       DataEvalSummary res;
       if (len(m, target) != 1 || stage.of(target).kind == Stage::Gradient)
         return res;
-      // Collect topological backward slice of `target`.
+      // Check remaining eval_ops budget BEFORE collecting the backward slice.
+      if (*eval_ops + N > kMaxTotalEvals) return res;
+      // Iteratively collect topological backward slice of `target`, capped at
+      // kMaxSliceOps to bound compile-time work on deep pure-data chains.
       vector<OpId> outer_ops;
       vector<OpId> inner_ops;
       std::unordered_set<uint32_t> visited;
-      bool slice_ok = true;
-      std::function<void(ValueId)> collect = [&](ValueId v) {
-        if (!slice_ok || !visited.insert(v.v).second) return;
-        const OpId d_id = I.def(v);
+      struct SliceFrame {
+        ValueId v{};
+        bool expanded = false;
+      };
+      vector<SliceFrame> work;
+      work.push_back({target, false});
+      while (!work.empty()) {
+        const SliceFrame fr = work.back();
+        work.pop_back();
+        if (fr.expanded) {
+          const OpId d_id = I.def(fr.v);
+          const RegionId dr = I.region_of(fr.v);
+          if (dr.valid() && I.within(dr, body_r))
+            inner_ops.push_back(d_id);
+          else
+            outer_ops.push_back(d_id);
+          continue;
+        }
+        if (!visited.insert(fr.v.v).second) continue;
+        if (visited.size() > kMaxSliceOps) return res;
+        const OpId d_id = I.def(fr.v);
         if (!d_id.valid()) {
-          if (v != iv) slice_ok = false;
-          return;
+          if (fr.v != iv) return res;
+          continue;
         }
         const Op d = m.op(d_id);
         if (d.kind == OpKind::Arg) {
-          if (!data || (int64_t)d.aux + len(m, v) > data_size) {
-            slice_ok = false;
-            return;
-          }
-        } else if (d.kind != OpKind::Const) {
-          if (d.n_regions != 0 || !pure_kind(m, d) ||
-              (d.flags & kMayThrow) != 0 ||
-              stage.of(v).kind == Stage::Gradient) {
-            slice_ok = false;
-            return;
-          }
-          for (int k = 0; k < d.n_in; ++k) collect(m.in(d, k));
-          if (!slice_ok) return;
+          if (!data || (int64_t)d.aux + len(m, fr.v) > data_size) return res;
+          work.push_back({fr.v, true});
+          continue;
         }
-        const RegionId dr = I.region_of(v);
-        if (dr.valid() && I.within(dr, body_r))
-          inner_ops.push_back(d_id);
-        else
-          outer_ops.push_back(d_id);
-      };
-      collect(target);
-      if (!slice_ok) return res;
+        if (d.kind == OpKind::Const) {
+          work.push_back({fr.v, true});
+          continue;
+        }
+        if (d.n_regions != 0 || !pure_kind(m, d) ||
+            (d.flags & kMayThrow) != 0 ||
+            stage.of(fr.v).kind == Stage::Gradient) {
+          return res;
+        }
+        work.push_back({fr.v, true});
+        for (int k = d.n_in - 1; k >= 0; --k) {
+          work.push_back({m.in(d, k), false});
+        }
+      }
 
       const int64_t est_evals =
           (int64_t)outer_ops.size() +
@@ -8522,6 +8557,9 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
       for (OpId oi : outer_ops) {
         if (!fe.run_one(oi)) return res;
       }
+
+      // Debit trip-loop cost before running even when inner_ops is empty.
+      if (inner_ops.empty()) *eval_ops += N;
 
       // Neumaier compensated sum across iv = lo..hi.
       double sum = 0.0;
