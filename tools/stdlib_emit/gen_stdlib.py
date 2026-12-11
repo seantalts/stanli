@@ -492,7 +492,9 @@ def fwd_bwd_ops(prog):
 
 def emit_check(fam, c, env, L):
     fn, params = fam["checks"][c]
-    prog = lower(fam, "", "  for (i in 1:N)\n    " + fn + "(" +
+    # Loop from 0 (scalar) through N (1-based vector indices) so data-stage
+    # loop specialization cannot fold `idx > 0` to a constant.
+    prog = lower(fam, "", "  for (i in 0:N)\n    " + fn + "(" +
                  ", ".join(params + ["i"]) + ");\n", params, {"N": 1000}, env)
     ops, _ = fwd_bwd_ops(prog)
     consts, argat = param_map(ops, params, fam["args"])
