@@ -21,7 +21,9 @@ struct skew_double_exponential_lpdf_family {
     int any = 0;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v4 = (xb[0][i] != xb[0][i]) ? 1.0 : 0.0;
+      double x[kArgs] = {};
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
+      const double v4 = (x[0] != x[0]) ? 1.0 : 0.0;
       any |= ((v4 != 0.0)) ? 1 : 0;
     }
     return any != 0;
@@ -56,9 +58,11 @@ struct skew_double_exponential_lpdf_family {
     int any = 0;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v4 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[1][i]);
+      double x[kArgs] = {};
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
+      const double v4 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v6 = (v4 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v11 = (xb[1][i] != xb[1][i]) ? 1.0 : 0.0;
+      const double v11 = (x[1] != x[1]) ? 1.0 : 0.0;
       const double v15 = v11;
       const double v16 = (v6 != 0.0) ? 0x1.0000000000000p+0 : v15;
       const double v18 = (v16 != 0x0.0p+0) ? 1.0 : 0.0;
@@ -102,9 +106,11 @@ struct skew_double_exponential_lpdf_family {
     int any = 0;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v5 = (xb[2][i] > 0x0.0p+0) ? 1.0 : 0.0;
+      double x[kArgs] = {};
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
+      const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
       const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
-      const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[2][i]);
+      const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v19 = v15;
       const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
@@ -148,8 +154,10 @@ struct skew_double_exponential_lpdf_family {
     int any = 0;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v5 = (0x0.0p+0 <= xb[3][i]) ? 1.0 : 0.0;
-      const double v10 = (xb[3][i] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
+      double x[kArgs] = {};
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
+      const double v5 = (0x0.0p+0 <= x[3]) ? 1.0 : 0.0;
+      const double v10 = (x[3] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
       const double v14 = v10;
       const double v16 = (v5 != 0.0) ? v14 : 0x0.0p+0;
       const double v18 = (v16 == 0x0.0p+0) ? 1.0 : 0.0;
@@ -220,7 +228,7 @@ struct skew_double_exponential_lpdf_family {
   }
   static double support(const double*) { return 0.0; }
   static bool outside_support_block(const double* const*, int) { return false; }
-  // skew_double_exponential_element_8, every op per element
+  // skew_double_exponential_element_8
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -239,18 +247,22 @@ struct skew_double_exponential_lpdf_family {
     const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v23, v25);
     if constexpr (kGrad) {
       double a9 = 0.0;
-      const double v28 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v25)) : 0.0;
-      const double v29 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v23)) : 0.0;
-      const double v30 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v29, x[2])) : 0.0;
-      const double v31 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v25)) : 0.0;
-      const double v33 = (act & 0x4u) ? ((v25 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v34 = (act & 0x4u) ? ((v33 != 0.0) ? v29 : v30) : 0.0;
-      const double v35 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, v34)) : 0.0;
-      if (act & 0x4u) g[2] += v35;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v9, v24, v30, a9);
-      const double v36 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v36 * v19;
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v9, a9, g[0], g[1]);
+      double a15 = 0.0;
+      double a19 = 0.0;
+      double a26 = 0.0;
+      a26 += 1.0;
+      const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(a26, v25);
+      const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(a26, v23);
+      const double v30 = ir::binary_value_of<(ir::BinaryOp)3>(v29, x[2]);
+      const double v31 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25);
+      const double v33 = (v25 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v34 = (v33 != 0.0) ? v29 : v30;
+      const double v35 = ir::binary_value_of<(ir::BinaryOp)2>(v31, v34);
+      g[2] += v35;
+      ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v9, v24, v30, a9);
+      const double v36 = ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1);
+      g[3] += v36 * v19;
+      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v9, a9, g[0], g[1]);
     } else {
       (void)g;
     }
@@ -261,407 +273,21 @@ struct skew_double_exponential_lpdf_family {
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
-    (void)act;
     (void)gb;
-    STANLI_LANES
+    (void)act;
     for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a9 = 0.0;
-      [[maybe_unused]] double v28 = 0.0;
-      [[maybe_unused]] double v29 = 0.0;
-      [[maybe_unused]] double v30 = 0.0;
-      [[maybe_unused]] double v31 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v35 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
-      const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v12 = v11;
-      const double v13 = v12;
-      const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v13);
-      const double v19 = (0x1.0000000000000p+1) * (v13) + (-(0x1.0000000000000p+0));
-      const double v21 = (v19) * (xb[3][i]) + (v15);
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v21);
-      const double v24 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v9);
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)3>(v24, xb[2][i]);
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v23, v25);
-      lpb[i] = v26;
-      if constexpr (kGrad) v28 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v25);
-      if constexpr (kGrad) v29 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v23);
-      if constexpr (kGrad) v30 = ir::binary_value_of<(ir::BinaryOp)3>(v29, xb[2][i]);
-      if constexpr (kGrad) v31 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25);
-      if constexpr (kGrad) v33 = (v25 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v34 = (v33 != 0.0) ? v29 : v30;
-      if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(v31, v34);
-      if constexpr (kGrad) gb[2][i] += v35;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v9, v24, v30, a9);
-      if constexpr (kGrad) v36 = ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v36 * v19;
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v9, a9, gb[0][i], gb[1][i]);
+      double x[kArgs];
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
+      double g[kArgs] = {};
+      lpb[i] = v0<kGrad>(x, pre, g, act);
+      if constexpr (kGrad) {
+        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+      }
     }
   }
-  // skew_double_exponential_element_8, 7 ops once per call
-  template <bool kGrad>
-  static bool v1_prologue(const double* x, double* pre) {
-    const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    pre[0] = v9;
-    const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
-    pre[1] = v11;
-    const double v12 = v11;
-    pre[2] = v12;
-    const double v13 = v12;
-    pre[3] = v13;
-    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v13);
-    pre[4] = v15;
-    const double v19 = (0x1.0000000000000p+1) * (v13) + (-(0x1.0000000000000p+0));
-    pre[5] = v19;
-    const double v24 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v9);
-    pre[6] = v24;
-    return true;
-  }
+  // skew_double_exponential_element_10
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v21 = (pre[5]) * (x[3]) + (pre[4]);
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v21);
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)3>(pre[6], x[2]);
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v23, v25);
-    if constexpr (kGrad) {
-      double a9 = 0.0;
-      const double v28 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v25)) : 0.0;
-      const double v29 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v23)) : 0.0;
-      const double v30 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v29, x[2])) : 0.0;
-      const double v31 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v25)) : 0.0;
-      const double v33 = (act & 0x4u) ? ((v25 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v34 = (act & 0x4u) ? ((v33 != 0.0) ? v29 : v30) : 0.0;
-      const double v35 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, v34)) : 0.0;
-      if (act & 0x4u) g[2] += v35;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v30, a9);
-      const double v36 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v36 * pre[5];
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], pre[0], a9, g[0], g[1]);
-    } else {
-      (void)g;
-    }
-    return v26;
-  }
-  template <bool kGrad>
-  static void v1_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    (void)gb;
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a9 = 0.0;
-      [[maybe_unused]] double v28 = 0.0;
-      [[maybe_unused]] double v29 = 0.0;
-      [[maybe_unused]] double v30 = 0.0;
-      [[maybe_unused]] double v31 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v35 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      const double v21 = (pre[5]) * (xb[3][i]) + (pre[4]);
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v21);
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)3>(pre[6], xb[2][i]);
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v23, v25);
-      lpb[i] = v26;
-      if constexpr (kGrad) v28 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v25);
-      if constexpr (kGrad) v29 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v23);
-      if constexpr (kGrad) v30 = ir::binary_value_of<(ir::BinaryOp)3>(v29, xb[2][i]);
-      if constexpr (kGrad) v31 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25);
-      if constexpr (kGrad) v33 = (v25 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v34 = (v33 != 0.0) ? v29 : v30;
-      if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(v31, v34);
-      if constexpr (kGrad) gb[2][i] += v35;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v30, a9);
-      if constexpr (kGrad) v36 = ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v36 * pre[5];
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], pre[0], a9, gb[0][i], gb[1][i]);
-    }
-  }
-  // skew_double_exponential_element_8, 1 ops once per call
-  template <bool kGrad>
-  static bool v2_prologue(const double* x, double* pre) {
-    bool ok = true;
-    const double r6 = 1.0 / x[2];
-    pre[0] = r6; pre[1] = std::fabs(x[2]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[2]); pre[2] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[2])); ok &= std::isnormal(r6);
-    return ok;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v2(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v12 = v11;
-    const double v13 = v12;
-    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v13);
-    const double v19 = (0x1.0000000000000p+1) * (v13) + (-(0x1.0000000000000p+0));
-    const double v21 = (v19) * (x[3]) + (v15);
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v21);
-    const double v24 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v9);
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(v24, pre[0]);
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v23, v25);
-    if constexpr (kGrad) {
-      double a9 = 0.0;
-      const double v28 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v25)) : 0.0;
-      const double v29 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v23)) : 0.0;
-      const double v30 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v29, pre[0])) : 0.0;
-      const double v31 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v25)) : 0.0;
-      const double v33 = (act & 0x4u) ? ((v25 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v34 = (act & 0x4u) ? ((v33 != 0.0) ? v29 : v30) : 0.0;
-      const double v35 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, v34)) : 0.0;
-      if (act & 0x4u) g[2] += v35;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v9, v24, v30, a9);
-      const double v36 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v36 * v19;
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v9, a9, g[0], g[1]);
-    } else {
-      (void)g;
-    }
-    return v26;
-  }
-  template <bool kGrad>
-  static void v2_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] int recip_ovf = 0;
-    (void)gb;
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a9 = 0.0;
-      [[maybe_unused]] double v28 = 0.0;
-      [[maybe_unused]] double v29 = 0.0;
-      [[maybe_unused]] double v30 = 0.0;
-      [[maybe_unused]] double v31 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v35 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
-      const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v12 = v11;
-      const double v13 = v12;
-      const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v13);
-      const double v19 = (0x1.0000000000000p+1) * (v13) + (-(0x1.0000000000000p+0));
-      const double v21 = (v19) * (xb[3][i]) + (v15);
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v21);
-      const double v24 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v9);
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(v24, pre[0]);
-      recip_ovf |= ((std::fabs(v24) > pre[1]) || (std::fabs(v24) < pre[2] && v24 != 0.0)) ? 1 : 0;
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v23, v25);
-      lpb[i] = v26;
-      if constexpr (kGrad) v28 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v25);
-      if constexpr (kGrad) v29 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v23);
-      if constexpr (kGrad) v30 = ir::binary_value_of<(ir::BinaryOp)2>(v29, pre[0]);
-      if constexpr (kGrad) recip_ovf |= ((std::fabs(v29) > pre[1]) || (std::fabs(v29) < pre[2] && v29 != 0.0)) ? 1 : 0;
-      if constexpr (kGrad) v31 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25);
-      if constexpr (kGrad) v33 = (v25 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v34 = (v33 != 0.0) ? v29 : v30;
-      if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(v31, v34);
-      if constexpr (kGrad) gb[2][i] += v35;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v9, v24, v30, a9);
-      if constexpr (kGrad) v36 = ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v36 * v19;
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v9, a9, gb[0][i], gb[1][i]);
-    }
-    if (__builtin_expect(recip_ovf != 0, 0)) {
-      if constexpr (kGrad)
-        for (int k = 0; k < kArgs; ++k)
-          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
-      v0_block<kGrad>(xb, pre, lpb, gb, act, nb);
-    }
-  }
-  // skew_double_exponential_element_8, 11 ops once per call
-  template <bool kGrad>
-  static bool v3_prologue(const double* x, double* pre) {
-    bool ok = true;
-    const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    pre[0] = v9;
-    const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
-    pre[1] = v11;
-    const double v12 = v11;
-    pre[2] = v12;
-    const double v13 = v12;
-    pre[3] = v13;
-    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v13);
-    pre[4] = v15;
-    const double v19 = (0x1.0000000000000p+1) * (v13) + (-(0x1.0000000000000p+0));
-    pre[5] = v19;
-    const double v24 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v9);
-    pre[6] = v24;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)3>(v24, x[2]);
-    pre[7] = v25;
-    if constexpr (kGrad) {
-      const double v31 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25);
-      pre[8] = v31;
-      const double v33 = (v25 == 0x0.0p+0) ? 1.0 : 0.0;
-      pre[9] = v33;
-      const double r6 = 1.0 / x[2];
-      pre[10] = r6; pre[11] = std::fabs(x[2]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[2]); pre[12] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[2])); ok &= std::isnormal(r6);
-    }
-    return ok;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v3(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v21 = (pre[5]) * (x[3]) + (pre[4]);
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v21);
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v23, pre[7]);
-    if constexpr (kGrad) {
-      double a9 = 0.0;
-      const double v28 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[7])) : 0.0;
-      const double v29 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v23)) : 0.0;
-      const double v30 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v29, pre[10])) : 0.0;
-      const double v34 = (act & 0x4u) ? ((pre[9] != 0.0) ? v29 : v30) : 0.0;
-      const double v35 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(pre[8], v34)) : 0.0;
-      if (act & 0x4u) g[2] += v35;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v30, a9);
-      const double v36 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v36 * pre[5];
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], pre[0], a9, g[0], g[1]);
-    } else {
-      (void)g;
-    }
-    return v26;
-  }
-  template <bool kGrad>
-  static void v3_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] int recip_ovf = 0;
-    (void)gb;
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a9 = 0.0;
-      [[maybe_unused]] double v28 = 0.0;
-      [[maybe_unused]] double v29 = 0.0;
-      [[maybe_unused]] double v30 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v35 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      const double v21 = (pre[5]) * (xb[3][i]) + (pre[4]);
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v21);
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v23, pre[7]);
-      lpb[i] = v26;
-      if constexpr (kGrad) v28 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[7]);
-      if constexpr (kGrad) v29 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v23);
-      if constexpr (kGrad) v30 = ir::binary_value_of<(ir::BinaryOp)2>(v29, pre[10]);
-      if constexpr (kGrad) recip_ovf |= ((std::fabs(v29) > pre[11]) || (std::fabs(v29) < pre[12] && v29 != 0.0)) ? 1 : 0;
-      if constexpr (kGrad) v34 = (pre[9] != 0.0) ? v29 : v30;
-      if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(pre[8], v34);
-      if constexpr (kGrad) gb[2][i] += v35;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v30, a9);
-      if constexpr (kGrad) v36 = ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v36 * pre[5];
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], pre[0], a9, gb[0][i], gb[1][i]);
-    }
-    if (__builtin_expect(recip_ovf != 0, 0)) {
-      if constexpr (kGrad)
-        for (int k = 0; k < kArgs; ++k)
-          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
-      v0_block<kGrad>(xb, pre, lpb, gb, act, nb);
-    }
-  }
-  // skew_double_exponential_element_8, 9 ops once per call
-  template <bool kGrad>
-  static bool v4_prologue(const double* x, double* pre) {
-    const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    pre[0] = v9;
-    const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
-    pre[1] = v11;
-    const double v12 = v11;
-    pre[2] = v12;
-    const double v13 = v12;
-    pre[3] = v13;
-    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v13);
-    pre[4] = v15;
-    const double v19 = (0x1.0000000000000p+1) * (v13) + (-(0x1.0000000000000p+0));
-    pre[5] = v19;
-    const double v21 = (v19) * (x[3]) + (v15);
-    pre[6] = v21;
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v21);
-    pre[7] = v23;
-    const double v24 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v9);
-    pre[8] = v24;
-    return true;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v4(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)3>(pre[8], x[2]);
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(pre[7], v25);
-    if constexpr (kGrad) {
-      double a9 = 0.0;
-      const double v28 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v25)) : 0.0;
-      const double v29 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[7])) : 0.0;
-      const double v30 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v29, x[2])) : 0.0;
-      const double v31 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v25)) : 0.0;
-      const double v33 = (act & 0x4u) ? ((v25 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v34 = (act & 0x4u) ? ((v33 != 0.0) ? v29 : v30) : 0.0;
-      const double v35 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, v34)) : 0.0;
-      if (act & 0x4u) g[2] += v35;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[8], v30, a9);
-      const double v36 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v36 * pre[5];
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], pre[0], a9, g[0], g[1]);
-    } else {
-      (void)g;
-    }
-    return v26;
-  }
-  template <bool kGrad>
-  static void v4_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    (void)gb;
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a9 = 0.0;
-      [[maybe_unused]] double v28 = 0.0;
-      [[maybe_unused]] double v29 = 0.0;
-      [[maybe_unused]] double v30 = 0.0;
-      [[maybe_unused]] double v31 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v35 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)3>(pre[8], xb[2][i]);
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(pre[7], v25);
-      lpb[i] = v26;
-      if constexpr (kGrad) v28 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v25);
-      if constexpr (kGrad) v29 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[7]);
-      if constexpr (kGrad) v30 = ir::binary_value_of<(ir::BinaryOp)3>(v29, xb[2][i]);
-      if constexpr (kGrad) v31 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25);
-      if constexpr (kGrad) v33 = (v25 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v34 = (v33 != 0.0) ? v29 : v30;
-      if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(v31, v34);
-      if constexpr (kGrad) gb[2][i] += v35;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[8], v30, a9);
-      if constexpr (kGrad) v36 = ir::binary_value_of<(ir::BinaryOp)2>(v28, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v36 * pre[5];
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], pre[0], a9, gb[0][i], gb[1][i]);
-    }
-  }
-  // skew_double_exponential_element_10, every op per element
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v5(const double* x, const double* pre,
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
@@ -680,313 +306,49 @@ struct skew_double_exponential_lpdf_family {
     const double v29 = (v25) * (v27) + (v10);
     if constexpr (kGrad) {
       double a11 = 0.0;
+      double a17 = 0.0;
+      double a21 = 0.0;
       double a29 = 0.0;
       a29 += 1.0;
-      const double v31 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a29, v27)) : 0.0;
-      const double v32 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a29, v25)) : 0.0;
-      const double v33 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v32, x[2])) : 0.0;
-      const double v34 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v27)) : 0.0;
-      const double v36 = (act & 0x4u) ? ((v27 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v37 = (act & 0x4u) ? ((v36 != 0.0) ? v32 : v33) : 0.0;
-      const double v38 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v34, v37)) : 0.0;
-      if (act & 0x4u) g[2] += v38;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v11, v26, v33, a11);
-      const double v39 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v39 * v21;
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v11, a11, g[0], g[1]);
-      const double v41 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a29)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v41, g[2]);
+      const double v31 = ir::binary_value_of<(ir::BinaryOp)2>(a29, v27);
+      const double v32 = ir::binary_value_of<(ir::BinaryOp)2>(a29, v25);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, x[2]);
+      const double v34 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v27);
+      const double v36 = (v27 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v37 = (v36 != 0.0) ? v32 : v33;
+      const double v38 = ir::binary_value_of<(ir::BinaryOp)2>(v34, v37);
+      g[2] += v38;
+      ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v11, v26, v33, a11);
+      const double v39 = ir::binary_value_of<(ir::BinaryOp)2>(v31, -0x1.0000000000000p+1);
+      g[3] += v39 * v21;
+      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v11, a11, g[0], g[1]);
+      const double v41 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a29);
+      ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v41, g[2]);
     } else {
       (void)g;
     }
     return v29;
   }
   template <bool kGrad>
-  static void v5_block(const double* const* xb, const double* pre,
+  static void v1_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
     (void)gb;
-    block_log(xb[2], v9, nb);
+    (void)act;
     for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a11 = 0.0;
-      [[maybe_unused]] double a29 = 0.0;
-      [[maybe_unused]] double v31 = 0.0;
-      [[maybe_unused]] double v32 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      [[maybe_unused]] double v37 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
-      [[maybe_unused]] double v41 = 0.0;
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
-      const double v11 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
-      const double v13 = (v11 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v14 = v13;
-      const double v15 = v14;
-      const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v15);
-      const double v21 = (0x1.0000000000000p+1) * (v15) + (-(0x1.0000000000000p+0));
-      const double v23 = (v21) * (xb[3][i]) + (v17);
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v23);
-      const double v26 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v11);
-      const double v27 = ir::binary_value_of<(ir::BinaryOp)3>(v26, xb[2][i]);
-      const double v29 = (v25) * (v27) + (v10);
-      lpb[i] = v29;
-      if constexpr (kGrad) a29 += 1.0;
-      if constexpr (kGrad) v31 = ir::binary_value_of<(ir::BinaryOp)2>(a29, v27);
-      if constexpr (kGrad) v32 = ir::binary_value_of<(ir::BinaryOp)2>(a29, v25);
-      if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, xb[2][i]);
-      if constexpr (kGrad) v34 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v27);
-      if constexpr (kGrad) v36 = (v27 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v37 = (v36 != 0.0) ? v32 : v33;
-      if constexpr (kGrad) v38 = ir::binary_value_of<(ir::BinaryOp)2>(v34, v37);
-      if constexpr (kGrad) gb[2][i] += v38;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v11, v26, v33, a11);
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(v31, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v39 * v21;
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v11, a11, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) v41 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a29);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v9[i], v41, gb[2][i]);
+      double x[kArgs];
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
+      double g[kArgs] = {};
+      lpb[i] = v1<kGrad>(x, pre, g, act);
+      if constexpr (kGrad) {
+        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+      }
     }
   }
-  // skew_double_exponential_element_10, 7 ops once per call
+  // skew_double_exponential_element_12
   template <bool kGrad>
-  static bool v6_prologue(const double* x, double* pre) {
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    pre[0] = v11;
-    const double v13 = (v11 >= 0x0.0p+0) ? 1.0 : 0.0;
-    pre[1] = v13;
-    const double v14 = v13;
-    pre[2] = v14;
-    const double v15 = v14;
-    pre[3] = v15;
-    const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v15);
-    pre[4] = v17;
-    const double v21 = (0x1.0000000000000p+1) * (v15) + (-(0x1.0000000000000p+0));
-    pre[5] = v21;
-    const double v26 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v11);
-    pre[6] = v26;
-    return true;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v6(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-    const double v23 = (pre[5]) * (x[3]) + (pre[4]);
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v23);
-    const double v27 = ir::binary_value_of<(ir::BinaryOp)3>(pre[6], x[2]);
-    const double v29 = (v25) * (v27) + (v10);
-    if constexpr (kGrad) {
-      double a11 = 0.0;
-      double a29 = 0.0;
-      a29 += 1.0;
-      const double v31 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a29, v27)) : 0.0;
-      const double v32 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a29, v25)) : 0.0;
-      const double v33 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v32, x[2])) : 0.0;
-      const double v34 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v27)) : 0.0;
-      const double v36 = (act & 0x4u) ? ((v27 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v37 = (act & 0x4u) ? ((v36 != 0.0) ? v32 : v33) : 0.0;
-      const double v38 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v34, v37)) : 0.0;
-      if (act & 0x4u) g[2] += v38;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v33, a11);
-      const double v39 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v39 * pre[5];
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], pre[0], a11, g[0], g[1]);
-      const double v41 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a29)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v41, g[2]);
-    } else {
-      (void)g;
-    }
-    return v29;
-  }
-  template <bool kGrad>
-  static void v6_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    (void)gb;
-    block_log(xb[2], v9, nb);
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a11 = 0.0;
-      [[maybe_unused]] double a29 = 0.0;
-      [[maybe_unused]] double v31 = 0.0;
-      [[maybe_unused]] double v32 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      [[maybe_unused]] double v37 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
-      [[maybe_unused]] double v41 = 0.0;
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
-      const double v23 = (pre[5]) * (xb[3][i]) + (pre[4]);
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v23);
-      const double v27 = ir::binary_value_of<(ir::BinaryOp)3>(pre[6], xb[2][i]);
-      const double v29 = (v25) * (v27) + (v10);
-      lpb[i] = v29;
-      if constexpr (kGrad) a29 += 1.0;
-      if constexpr (kGrad) v31 = ir::binary_value_of<(ir::BinaryOp)2>(a29, v27);
-      if constexpr (kGrad) v32 = ir::binary_value_of<(ir::BinaryOp)2>(a29, v25);
-      if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, xb[2][i]);
-      if constexpr (kGrad) v34 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v27);
-      if constexpr (kGrad) v36 = (v27 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v37 = (v36 != 0.0) ? v32 : v33;
-      if constexpr (kGrad) v38 = ir::binary_value_of<(ir::BinaryOp)2>(v34, v37);
-      if constexpr (kGrad) gb[2][i] += v38;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v33, a11);
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(v31, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v39 * pre[5];
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], pre[0], a11, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) v41 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a29);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v9[i], v41, gb[2][i]);
-    }
-  }
-  // skew_double_exponential_element_2, every op per element
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v7(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-    if constexpr (kGrad) {
-      double a10 = 0.0;
-      if (act & 0x4u) a10 += 1.0;
-      const double v12 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a10)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v12, g[2]);
-    } else {
-      (void)g;
-    }
-    return v10;
-  }
-  template <bool kGrad>
-  static void v7_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    (void)gb;
-    block_log(xb[2], v9, nb);
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a10 = 0.0;
-      [[maybe_unused]] double v12 = 0.0;
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
-      lpb[i] = v10;
-      if constexpr (kGrad) a10 += 1.0;
-      if constexpr (kGrad) v12 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a10);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v9[i], v12, gb[2][i]);
-    }
-  }
-  // skew_double_exponential_element_10, 9 ops once per call
-  template <bool kGrad>
-  static bool v8_prologue(const double* x, double* pre) {
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    pre[0] = v11;
-    const double v13 = (v11 >= 0x0.0p+0) ? 1.0 : 0.0;
-    pre[1] = v13;
-    const double v14 = v13;
-    pre[2] = v14;
-    const double v15 = v14;
-    pre[3] = v15;
-    const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v15);
-    pre[4] = v17;
-    const double v21 = (0x1.0000000000000p+1) * (v15) + (-(0x1.0000000000000p+0));
-    pre[5] = v21;
-    const double v23 = (v21) * (x[3]) + (v17);
-    pre[6] = v23;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v23);
-    pre[7] = v25;
-    const double v26 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v11);
-    pre[8] = v26;
-    return true;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v8(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-    const double v27 = ir::binary_value_of<(ir::BinaryOp)3>(pre[8], x[2]);
-    const double v29 = (pre[7]) * (v27) + (v10);
-    if constexpr (kGrad) {
-      double a11 = 0.0;
-      double a29 = 0.0;
-      a29 += 1.0;
-      const double v31 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a29, v27)) : 0.0;
-      const double v32 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a29, pre[7])) : 0.0;
-      const double v33 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v32, x[2])) : 0.0;
-      const double v34 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v27)) : 0.0;
-      const double v36 = (act & 0x4u) ? ((v27 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v37 = (act & 0x4u) ? ((v36 != 0.0) ? v32 : v33) : 0.0;
-      const double v38 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v34, v37)) : 0.0;
-      if (act & 0x4u) g[2] += v38;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[8], v33, a11);
-      const double v39 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v39 * pre[5];
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], pre[0], a11, g[0], g[1]);
-      const double v41 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a29)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v41, g[2]);
-    } else {
-      (void)g;
-    }
-    return v29;
-  }
-  template <bool kGrad>
-  static void v8_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    (void)gb;
-    block_log(xb[2], v9, nb);
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a11 = 0.0;
-      [[maybe_unused]] double a29 = 0.0;
-      [[maybe_unused]] double v31 = 0.0;
-      [[maybe_unused]] double v32 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      [[maybe_unused]] double v37 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
-      [[maybe_unused]] double v41 = 0.0;
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
-      const double v27 = ir::binary_value_of<(ir::BinaryOp)3>(pre[8], xb[2][i]);
-      const double v29 = (pre[7]) * (v27) + (v10);
-      lpb[i] = v29;
-      if constexpr (kGrad) a29 += 1.0;
-      if constexpr (kGrad) v31 = ir::binary_value_of<(ir::BinaryOp)2>(a29, v27);
-      if constexpr (kGrad) v32 = ir::binary_value_of<(ir::BinaryOp)2>(a29, pre[7]);
-      if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, xb[2][i]);
-      if constexpr (kGrad) v34 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v27);
-      if constexpr (kGrad) v36 = (v27 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v37 = (v36 != 0.0) ? v32 : v33;
-      if constexpr (kGrad) v38 = ir::binary_value_of<(ir::BinaryOp)2>(v34, v37);
-      if constexpr (kGrad) gb[2][i] += v38;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[8], v33, a11);
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(v31, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v39 * pre[5];
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], pre[0], a11, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) v41 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a29);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v9[i], v41, gb[2][i]);
-    }
-  }
-  // skew_double_exponential_element_12, every op per element
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v9(const double* x, const double* pre,
+  [[gnu::always_inline]] static inline double v2(const double* x, const double* pre,
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
@@ -1006,425 +368,49 @@ struct skew_double_exponential_lpdf_family {
     const double v30 = (v26) * (v28) + (v11);
     if constexpr (kGrad) {
       double a12 = 0.0;
-      const double v32 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v28)) : 0.0;
-      const double v33 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v26)) : 0.0;
-      const double v34 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v33, x[2])) : 0.0;
-      const double v35 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v28)) : 0.0;
-      const double v37 = (act & 0x4u) ? ((v28 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v38 = (act & 0x4u) ? ((v37 != 0.0) ? v33 : v34) : 0.0;
-      const double v39 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v35, v38)) : 0.0;
-      if (act & 0x4u) g[2] += v39;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v12, v27, v34, a12);
-      const double v40 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v32, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v40 * v22;
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v12, a12, g[0], g[1]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v10, 1.0, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v9, 1.0, g[3]);
-    } else {
-      (void)g;
-    }
-    return v30;
-  }
-  template <bool kGrad>
-  static void v9_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v10[kB];
-    (void)gb;
-    block_log(xb[3], v9, nb);
-    block_log1m(xb[3], v10, nb);
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a12 = 0.0;
-      [[maybe_unused]] double v32 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v35 = 0.0;
-      [[maybe_unused]] double v37 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
-      [[maybe_unused]] double v40 = 0.0;
-      const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9[i], v10[i]);
-      const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
-      const double v14 = (v12 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v15 = v14;
-      const double v16 = v15;
-      const double v18 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v16);
-      const double v22 = (0x1.0000000000000p+1) * (v16) + (-(0x1.0000000000000p+0));
-      const double v24 = (v22) * (xb[3][i]) + (v18);
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v24);
-      const double v27 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v12);
-      const double v28 = ir::binary_value_of<(ir::BinaryOp)3>(v27, xb[2][i]);
-      const double v30 = (v26) * (v28) + (v11);
-      lpb[i] = v30;
-      if constexpr (kGrad) v32 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v28);
-      if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v26);
-      if constexpr (kGrad) v34 = ir::binary_value_of<(ir::BinaryOp)3>(v33, xb[2][i]);
-      if constexpr (kGrad) v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v28);
-      if constexpr (kGrad) v37 = (v28 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v38 = (v37 != 0.0) ? v33 : v34;
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(v35, v38);
-      if constexpr (kGrad) gb[2][i] += v39;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v12, v27, v34, a12);
-      if constexpr (kGrad) v40 = ir::binary_value_of<(ir::BinaryOp)2>(v32, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v40 * v22;
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v12, a12, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v10[i], 1.0, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v9[i], 1.0, gb[3][i]);
-    }
-  }
-  // skew_double_exponential_element_12, 7 ops once per call
-  template <bool kGrad>
-  static bool v10_prologue(const double* x, double* pre) {
-    const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    pre[0] = v12;
-    const double v14 = (v12 >= 0x0.0p+0) ? 1.0 : 0.0;
-    pre[1] = v14;
-    const double v15 = v14;
-    pre[2] = v15;
-    const double v16 = v15;
-    pre[3] = v16;
-    const double v18 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v16);
-    pre[4] = v18;
-    const double v22 = (0x1.0000000000000p+1) * (v16) + (-(0x1.0000000000000p+0));
-    pre[5] = v22;
-    const double v27 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v12);
-    pre[6] = v27;
-    return true;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v10(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[3]);
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9, v10);
-    const double v24 = (pre[5]) * (x[3]) + (pre[4]);
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v24);
-    const double v28 = ir::binary_value_of<(ir::BinaryOp)3>(pre[6], x[2]);
-    const double v30 = (v26) * (v28) + (v11);
-    if constexpr (kGrad) {
-      double a12 = 0.0;
-      const double v32 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v28)) : 0.0;
-      const double v33 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v26)) : 0.0;
-      const double v34 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v33, x[2])) : 0.0;
-      const double v35 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v28)) : 0.0;
-      const double v37 = (act & 0x4u) ? ((v28 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v38 = (act & 0x4u) ? ((v37 != 0.0) ? v33 : v34) : 0.0;
-      const double v39 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v35, v38)) : 0.0;
-      if (act & 0x4u) g[2] += v39;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v34, a12);
-      const double v40 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v32, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v40 * pre[5];
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], pre[0], a12, g[0], g[1]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v10, 1.0, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v9, 1.0, g[3]);
-    } else {
-      (void)g;
-    }
-    return v30;
-  }
-  template <bool kGrad>
-  static void v10_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v10[kB];
-    (void)gb;
-    block_log(xb[3], v9, nb);
-    block_log1m(xb[3], v10, nb);
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a12 = 0.0;
-      [[maybe_unused]] double v32 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v35 = 0.0;
-      [[maybe_unused]] double v37 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
-      [[maybe_unused]] double v40 = 0.0;
-      const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9[i], v10[i]);
-      const double v24 = (pre[5]) * (xb[3][i]) + (pre[4]);
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v24);
-      const double v28 = ir::binary_value_of<(ir::BinaryOp)3>(pre[6], xb[2][i]);
-      const double v30 = (v26) * (v28) + (v11);
-      lpb[i] = v30;
-      if constexpr (kGrad) v32 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v28);
-      if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v26);
-      if constexpr (kGrad) v34 = ir::binary_value_of<(ir::BinaryOp)3>(v33, xb[2][i]);
-      if constexpr (kGrad) v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v28);
-      if constexpr (kGrad) v37 = (v28 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v38 = (v37 != 0.0) ? v33 : v34;
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(v35, v38);
-      if constexpr (kGrad) gb[2][i] += v39;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v34, a12);
-      if constexpr (kGrad) v40 = ir::binary_value_of<(ir::BinaryOp)2>(v32, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v40 * pre[5];
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], pre[0], a12, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v10[i], 1.0, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v9[i], 1.0, gb[3][i]);
-    }
-  }
-  // skew_double_exponential_element_12, 1 ops once per call
-  template <bool kGrad>
-  static bool v11_prologue(const double* x, double* pre) {
-    bool ok = true;
-    const double r6 = 1.0 / x[2];
-    pre[0] = r6; pre[1] = std::fabs(x[2]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[2]); pre[2] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[2])); ok &= std::isnormal(r6);
-    return ok;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v11(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[3]);
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9, v10);
-    const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    const double v14 = (v12 >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v15 = v14;
-    const double v16 = v15;
-    const double v18 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v16);
-    const double v22 = (0x1.0000000000000p+1) * (v16) + (-(0x1.0000000000000p+0));
-    const double v24 = (v22) * (x[3]) + (v18);
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v24);
-    const double v27 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v12);
-    const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(v27, pre[0]);
-    const double v30 = (v26) * (v28) + (v11);
-    if constexpr (kGrad) {
-      double a12 = 0.0;
-      const double v32 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v28)) : 0.0;
-      const double v33 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v26)) : 0.0;
-      const double v34 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[0])) : 0.0;
-      const double v35 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v28)) : 0.0;
-      const double v37 = (act & 0x4u) ? ((v28 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v38 = (act & 0x4u) ? ((v37 != 0.0) ? v33 : v34) : 0.0;
-      const double v39 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v35, v38)) : 0.0;
-      if (act & 0x4u) g[2] += v39;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v12, v27, v34, a12);
-      const double v40 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v32, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v40 * v22;
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v12, a12, g[0], g[1]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v10, 1.0, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v9, 1.0, g[3]);
-    } else {
-      (void)g;
-    }
-    return v30;
-  }
-  template <bool kGrad>
-  static void v11_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] int recip_ovf = 0;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v10[kB];
-    (void)gb;
-    block_log(xb[3], v9, nb);
-    block_log1m(xb[3], v10, nb);
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a12 = 0.0;
-      [[maybe_unused]] double v32 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v35 = 0.0;
-      [[maybe_unused]] double v37 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
-      [[maybe_unused]] double v40 = 0.0;
-      const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9[i], v10[i]);
-      const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
-      const double v14 = (v12 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v15 = v14;
-      const double v16 = v15;
-      const double v18 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v16);
-      const double v22 = (0x1.0000000000000p+1) * (v16) + (-(0x1.0000000000000p+0));
-      const double v24 = (v22) * (xb[3][i]) + (v18);
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v24);
-      const double v27 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v12);
-      const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(v27, pre[0]);
-      recip_ovf |= ((std::fabs(v27) > pre[1]) || (std::fabs(v27) < pre[2] && v27 != 0.0)) ? 1 : 0;
-      const double v30 = (v26) * (v28) + (v11);
-      lpb[i] = v30;
-      if constexpr (kGrad) v32 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v28);
-      if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v26);
-      if constexpr (kGrad) v34 = ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[0]);
-      if constexpr (kGrad) recip_ovf |= ((std::fabs(v33) > pre[1]) || (std::fabs(v33) < pre[2] && v33 != 0.0)) ? 1 : 0;
-      if constexpr (kGrad) v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v28);
-      if constexpr (kGrad) v37 = (v28 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v38 = (v37 != 0.0) ? v33 : v34;
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(v35, v38);
-      if constexpr (kGrad) gb[2][i] += v39;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v12, v27, v34, a12);
-      if constexpr (kGrad) v40 = ir::binary_value_of<(ir::BinaryOp)2>(v32, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v40 * v22;
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v12, a12, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v10[i], 1.0, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v9[i], 1.0, gb[3][i]);
-    }
-    if (__builtin_expect(recip_ovf != 0, 0)) {
-      if constexpr (kGrad)
-        for (int k = 0; k < kArgs; ++k)
-          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
-      v9_block<kGrad>(xb, pre, lpb, gb, act, nb);
-    }
-  }
-  // skew_double_exponential_element_12, 11 ops once per call
-  template <bool kGrad>
-  static bool v12_prologue(const double* x, double* pre) {
-    bool ok = true;
-    const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    pre[0] = v12;
-    const double v14 = (v12 >= 0x0.0p+0) ? 1.0 : 0.0;
-    pre[1] = v14;
-    const double v15 = v14;
-    pre[2] = v15;
-    const double v16 = v15;
-    pre[3] = v16;
-    const double v18 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v16);
-    pre[4] = v18;
-    const double v22 = (0x1.0000000000000p+1) * (v16) + (-(0x1.0000000000000p+0));
-    pre[5] = v22;
-    const double v27 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v12);
-    pre[6] = v27;
-    const double v28 = ir::binary_value_of<(ir::BinaryOp)3>(v27, x[2]);
-    pre[7] = v28;
-    if constexpr (kGrad) {
+      double a18 = 0.0;
+      double a22 = 0.0;
+      double a30 = 0.0;
+      a30 += 1.0;
+      const double v32 = ir::binary_value_of<(ir::BinaryOp)2>(a30, v28);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)2>(a30, v26);
+      const double v34 = ir::binary_value_of<(ir::BinaryOp)3>(v33, x[2]);
       const double v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v28);
-      pre[8] = v35;
       const double v37 = (v28 == 0x0.0p+0) ? 1.0 : 0.0;
-      pre[9] = v37;
-      const double r6 = 1.0 / x[2];
-      pre[10] = r6; pre[11] = std::fabs(x[2]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[2]); pre[12] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[2])); ok &= std::isnormal(r6);
-    }
-    return ok;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v12(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[3]);
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9, v10);
-    const double v24 = (pre[5]) * (x[3]) + (pre[4]);
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v24);
-    const double v30 = (v26) * (pre[7]) + (v11);
-    if constexpr (kGrad) {
-      double a12 = 0.0;
-      const double v32 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[7])) : 0.0;
-      const double v33 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v26)) : 0.0;
-      const double v34 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[10])) : 0.0;
-      const double v38 = (act & 0x4u) ? ((pre[9] != 0.0) ? v33 : v34) : 0.0;
-      const double v39 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(pre[8], v38)) : 0.0;
-      if (act & 0x4u) g[2] += v39;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v34, a12);
-      const double v40 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v32, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v40 * pre[5];
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], pre[0], a12, g[0], g[1]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v10, 1.0, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v9, 1.0, g[3]);
+      const double v38 = (v37 != 0.0) ? v33 : v34;
+      const double v39 = ir::binary_value_of<(ir::BinaryOp)2>(v35, v38);
+      g[2] += v39;
+      ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v12, v27, v34, a12);
+      const double v40 = ir::binary_value_of<(ir::BinaryOp)2>(v32, -0x1.0000000000000p+1);
+      g[3] += v40 * v22;
+      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v12, a12, g[0], g[1]);
+      ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v10, a30, g[3]);
+      ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v9, a30, g[3]);
     } else {
       (void)g;
     }
     return v30;
   }
   template <bool kGrad>
-  static void v12_block(const double* const* xb, const double* pre,
+  static void v2_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
-    (void)act;
-    [[maybe_unused]] int recip_ovf = 0;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v10[kB];
     (void)gb;
-    block_log(xb[3], v9, nb);
-    block_log1m(xb[3], v10, nb);
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a12 = 0.0;
-      [[maybe_unused]] double v32 = 0.0;
-      [[maybe_unused]] double v33 = 0.0;
-      [[maybe_unused]] double v34 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
-      [[maybe_unused]] double v40 = 0.0;
-      const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9[i], v10[i]);
-      const double v24 = (pre[5]) * (xb[3][i]) + (pre[4]);
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v24);
-      const double v30 = (v26) * (pre[7]) + (v11);
-      lpb[i] = v30;
-      if constexpr (kGrad) v32 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[7]);
-      if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v26);
-      if constexpr (kGrad) v34 = ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[10]);
-      if constexpr (kGrad) recip_ovf |= ((std::fabs(v33) > pre[11]) || (std::fabs(v33) < pre[12] && v33 != 0.0)) ? 1 : 0;
-      if constexpr (kGrad) v38 = (pre[9] != 0.0) ? v33 : v34;
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(pre[8], v38);
-      if constexpr (kGrad) gb[2][i] += v39;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v34, a12);
-      if constexpr (kGrad) v40 = ir::binary_value_of<(ir::BinaryOp)2>(v32, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v40 * pre[5];
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], pre[0], a12, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v10[i], 1.0, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v9[i], 1.0, gb[3][i]);
-    }
-    if (__builtin_expect(recip_ovf != 0, 0)) {
-      if constexpr (kGrad)
-        for (int k = 0; k < kArgs; ++k)
-          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
-      v9_block<kGrad>(xb, pre, lpb, gb, act, nb);
-    }
-  }
-  // skew_double_exponential_element_4, every op per element
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v13(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
     (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[3]);
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9, v10);
-    if constexpr (kGrad) {
-      double a11 = 0.0;
-      if (act & 0x8u) a11 += 1.0;
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v10, a11, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v9, a11, g[3]);
-    } else {
-      (void)g;
-    }
-    return v11;
-  }
-  template <bool kGrad>
-  static void v13_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v10[kB];
-    (void)gb;
-    block_log(xb[3], v9, nb);
-    block_log1m(xb[3], v10, nb);
     for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a11 = 0.0;
-      const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9[i], v10[i]);
-      lpb[i] = v11;
-      if constexpr (kGrad) a11 += 1.0;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v10[i], a11, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v9[i], a11, gb[3][i]);
+      double x[kArgs];
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
+      double g[kArgs] = {};
+      lpb[i] = v2<kGrad>(x, pre, g, act);
+      if constexpr (kGrad) {
+        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+      }
     }
   }
-  // skew_double_exponential_element_14, every op per element
+  // skew_double_exponential_element_14
   template <bool kGrad>
-  [[gnu::always_inline]] static inline double v14(const double* x, const double* pre,
+  [[gnu::always_inline]] static inline double v3(const double* x, const double* pre,
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
@@ -1447,411 +433,51 @@ struct skew_double_exponential_lpdf_family {
     const double v33 = (v29) * (v31) + (v14);
     if constexpr (kGrad) {
       double a15 = 0.0;
+      double a21 = 0.0;
+      double a25 = 0.0;
       double a33 = 0.0;
       a33 += 1.0;
-      const double v35 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a33, v31)) : 0.0;
-      const double v36 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a33, v29)) : 0.0;
-      const double v37 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v36, x[2])) : 0.0;
-      const double v38 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v31)) : 0.0;
-      const double v40 = (act & 0x4u) ? ((v31 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v41 = (act & 0x4u) ? ((v40 != 0.0) ? v36 : v37) : 0.0;
-      const double v42 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v38, v41)) : 0.0;
-      if (act & 0x4u) g[2] += v42;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v15, v30, v37, a15);
-      const double v43 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v35, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v43 * v25;
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v15, a15, g[0], g[1]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v12, a33, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v11, a33, g[3]);
-      const double v45 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a33)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v45, g[2]);
+      const double v35 = ir::binary_value_of<(ir::BinaryOp)2>(a33, v31);
+      const double v36 = ir::binary_value_of<(ir::BinaryOp)2>(a33, v29);
+      const double v37 = ir::binary_value_of<(ir::BinaryOp)3>(v36, x[2]);
+      const double v38 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v31);
+      const double v40 = (v31 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v41 = (v40 != 0.0) ? v36 : v37;
+      const double v42 = ir::binary_value_of<(ir::BinaryOp)2>(v38, v41);
+      g[2] += v42;
+      ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v15, v30, v37, a15);
+      const double v43 = ir::binary_value_of<(ir::BinaryOp)2>(v35, -0x1.0000000000000p+1);
+      g[3] += v43 * v25;
+      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v15, a15, g[0], g[1]);
+      ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v12, a33, g[3]);
+      ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v11, a33, g[3]);
+      const double v45 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a33);
+      ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v45, g[2]);
     } else {
       (void)g;
     }
     return v33;
   }
   template <bool kGrad>
-  static void v14_block(const double* const* xb, const double* pre,
+  static void v3_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v11[kB];
-    [[maybe_unused]] alignas(64) double v12[kB];
     (void)gb;
-    block_log(xb[2], v9, nb);
-    block_log(xb[3], v11, nb);
-    block_log1m(xb[3], v12, nb);
+    (void)act;
     for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a15 = 0.0;
-      [[maybe_unused]] double a33 = 0.0;
-      [[maybe_unused]] double v35 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      [[maybe_unused]] double v37 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v40 = 0.0;
-      [[maybe_unused]] double v41 = 0.0;
-      [[maybe_unused]] double v42 = 0.0;
-      [[maybe_unused]] double v43 = 0.0;
-      [[maybe_unused]] double v45 = 0.0;
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
-      const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(v11[i], v12[i]);
-      const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v13);
-      const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
-      const double v17 = (v15 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v18 = v17;
-      const double v19 = v18;
-      const double v21 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v19);
-      const double v25 = (0x1.0000000000000p+1) * (v19) + (-(0x1.0000000000000p+0));
-      const double v27 = (v25) * (xb[3][i]) + (v21);
-      const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v27);
-      const double v30 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v15);
-      const double v31 = ir::binary_value_of<(ir::BinaryOp)3>(v30, xb[2][i]);
-      const double v33 = (v29) * (v31) + (v14);
-      lpb[i] = v33;
-      if constexpr (kGrad) a33 += 1.0;
-      if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(a33, v31);
-      if constexpr (kGrad) v36 = ir::binary_value_of<(ir::BinaryOp)2>(a33, v29);
-      if constexpr (kGrad) v37 = ir::binary_value_of<(ir::BinaryOp)3>(v36, xb[2][i]);
-      if constexpr (kGrad) v38 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v31);
-      if constexpr (kGrad) v40 = (v31 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v41 = (v40 != 0.0) ? v36 : v37;
-      if constexpr (kGrad) v42 = ir::binary_value_of<(ir::BinaryOp)2>(v38, v41);
-      if constexpr (kGrad) gb[2][i] += v42;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v15, v30, v37, a15);
-      if constexpr (kGrad) v43 = ir::binary_value_of<(ir::BinaryOp)2>(v35, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v43 * v25;
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v15, a15, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v12[i], a33, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v11[i], a33, gb[3][i]);
-      if constexpr (kGrad) v45 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a33);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v9[i], v45, gb[2][i]);
+      double x[kArgs];
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
+      double g[kArgs] = {};
+      lpb[i] = v3<kGrad>(x, pre, g, act);
+      if constexpr (kGrad) {
+        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+      }
     }
   }
-  // skew_double_exponential_element_14, 7 ops once per call
+  // skew_double_exponential_element_15
   template <bool kGrad>
-  static bool v15_prologue(const double* x, double* pre) {
-    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    pre[0] = v15;
-    const double v17 = (v15 >= 0x0.0p+0) ? 1.0 : 0.0;
-    pre[1] = v17;
-    const double v18 = v17;
-    pre[2] = v18;
-    const double v19 = v18;
-    pre[3] = v19;
-    const double v21 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v19);
-    pre[4] = v21;
-    const double v25 = (0x1.0000000000000p+1) * (v19) + (-(0x1.0000000000000p+0));
-    pre[5] = v25;
-    const double v30 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v15);
-    pre[6] = v30;
-    return true;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v15(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-    const double v11 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
-    const double v12 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[3]);
-    const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(v11, v12);
-    const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v13);
-    const double v27 = (pre[5]) * (x[3]) + (pre[4]);
-    const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v27);
-    const double v31 = ir::binary_value_of<(ir::BinaryOp)3>(pre[6], x[2]);
-    const double v33 = (v29) * (v31) + (v14);
-    if constexpr (kGrad) {
-      double a15 = 0.0;
-      double a33 = 0.0;
-      a33 += 1.0;
-      const double v35 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a33, v31)) : 0.0;
-      const double v36 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a33, v29)) : 0.0;
-      const double v37 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v36, x[2])) : 0.0;
-      const double v38 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v31)) : 0.0;
-      const double v40 = (act & 0x4u) ? ((v31 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v41 = (act & 0x4u) ? ((v40 != 0.0) ? v36 : v37) : 0.0;
-      const double v42 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v38, v41)) : 0.0;
-      if (act & 0x4u) g[2] += v42;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v37, a15);
-      const double v43 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v35, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v43 * pre[5];
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], pre[0], a15, g[0], g[1]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v12, a33, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v11, a33, g[3]);
-      const double v45 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a33)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v45, g[2]);
-    } else {
-      (void)g;
-    }
-    return v33;
-  }
-  template <bool kGrad>
-  static void v15_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v11[kB];
-    [[maybe_unused]] alignas(64) double v12[kB];
-    (void)gb;
-    block_log(xb[2], v9, nb);
-    block_log(xb[3], v11, nb);
-    block_log1m(xb[3], v12, nb);
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a15 = 0.0;
-      [[maybe_unused]] double a33 = 0.0;
-      [[maybe_unused]] double v35 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      [[maybe_unused]] double v37 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v40 = 0.0;
-      [[maybe_unused]] double v41 = 0.0;
-      [[maybe_unused]] double v42 = 0.0;
-      [[maybe_unused]] double v43 = 0.0;
-      [[maybe_unused]] double v45 = 0.0;
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
-      const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(v11[i], v12[i]);
-      const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v13);
-      const double v27 = (pre[5]) * (xb[3][i]) + (pre[4]);
-      const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v27);
-      const double v31 = ir::binary_value_of<(ir::BinaryOp)3>(pre[6], xb[2][i]);
-      const double v33 = (v29) * (v31) + (v14);
-      lpb[i] = v33;
-      if constexpr (kGrad) a33 += 1.0;
-      if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(a33, v31);
-      if constexpr (kGrad) v36 = ir::binary_value_of<(ir::BinaryOp)2>(a33, v29);
-      if constexpr (kGrad) v37 = ir::binary_value_of<(ir::BinaryOp)3>(v36, xb[2][i]);
-      if constexpr (kGrad) v38 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v31);
-      if constexpr (kGrad) v40 = (v31 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v41 = (v40 != 0.0) ? v36 : v37;
-      if constexpr (kGrad) v42 = ir::binary_value_of<(ir::BinaryOp)2>(v38, v41);
-      if constexpr (kGrad) gb[2][i] += v42;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[6], v37, a15);
-      if constexpr (kGrad) v43 = ir::binary_value_of<(ir::BinaryOp)2>(v35, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v43 * pre[5];
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], pre[0], a15, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v12[i], a33, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v11[i], a33, gb[3][i]);
-      if constexpr (kGrad) v45 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a33);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v9[i], v45, gb[2][i]);
-    }
-  }
-  // skew_double_exponential_element_6, every op per element
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v16(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-    const double v11 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
-    const double v12 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[3]);
-    const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(v11, v12);
-    const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v13);
-    if constexpr (kGrad) {
-      double a14 = 0.0;
-      if (act & 0xcu) a14 += 1.0;
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v12, a14, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v11, a14, g[3]);
-      const double v16 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a14)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v16, g[2]);
-    } else {
-      (void)g;
-    }
-    return v14;
-  }
-  template <bool kGrad>
-  static void v16_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v11[kB];
-    [[maybe_unused]] alignas(64) double v12[kB];
-    (void)gb;
-    block_log(xb[2], v9, nb);
-    block_log(xb[3], v11, nb);
-    block_log1m(xb[3], v12, nb);
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a14 = 0.0;
-      [[maybe_unused]] double v16 = 0.0;
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
-      const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(v11[i], v12[i]);
-      const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v13);
-      lpb[i] = v14;
-      if constexpr (kGrad) a14 += 1.0;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v12[i], a14, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v11[i], a14, gb[3][i]);
-      if constexpr (kGrad) v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a14);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v9[i], v16, gb[2][i]);
-    }
-  }
-  // skew_double_exponential_element_1, every op per element
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v17(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    if constexpr (kGrad) {
-    } else {
-      (void)g;
-    }
-    return 0x1.62e42fefa39efp-1;
-  }
-  template <bool kGrad>
-  static void v17_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    (void)gb;
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      lpb[i] = 0x1.62e42fefa39efp-1;
-    }
-  }
-  // skew_double_exponential_element_3, every op per element
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v18(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-    const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.62e42fefa39efp-1, v10);
-    if constexpr (kGrad) {
-      double a12 = 0.0;
-      if (act & 0x4u) a12 += 1.0;
-      const double v14 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a12)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v14, g[2]);
-    } else {
-      (void)g;
-    }
-    return v12;
-  }
-  template <bool kGrad>
-  static void v18_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    (void)gb;
-    block_log(xb[2], v9, nb);
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a12 = 0.0;
-      [[maybe_unused]] double v14 = 0.0;
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
-      const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.62e42fefa39efp-1, v10);
-      lpb[i] = v12;
-      if constexpr (kGrad) a12 += 1.0;
-      if constexpr (kGrad) v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a12);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v9[i], v14, gb[2][i]);
-    }
-  }
-  // skew_double_exponential_element_5, every op per element
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v19(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[3]);
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9, v10);
-    const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.62e42fefa39efp-1, v11);
-    if constexpr (kGrad) {
-      double a13 = 0.0;
-      if (act & 0x8u) a13 += 1.0;
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v10, a13, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v9, a13, g[3]);
-    } else {
-      (void)g;
-    }
-    return v13;
-  }
-  template <bool kGrad>
-  static void v19_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v10[kB];
-    (void)gb;
-    block_log(xb[3], v9, nb);
-    block_log1m(xb[3], v10, nb);
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a13 = 0.0;
-      const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9[i], v10[i]);
-      const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.62e42fefa39efp-1, v11);
-      lpb[i] = v13;
-      if constexpr (kGrad) a13 += 1.0;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v10[i], a13, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v9[i], a13, gb[3][i]);
-    }
-  }
-  // skew_double_exponential_element_7, every op per element
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v20(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-    const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.62e42fefa39efp-1, v10);
-    const double v13 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
-    const double v14 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[3]);
-    const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(v13, v14);
-    const double v16 = ir::binary_value_of<(ir::BinaryOp)0>(v12, v15);
-    if constexpr (kGrad) {
-      double a16 = 0.0;
-      if (act & 0xcu) a16 += 1.0;
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v14, a16, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v13, a16, g[3]);
-      const double v18 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a16)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v18, g[2]);
-    } else {
-      (void)g;
-    }
-    return v16;
-  }
-  template <bool kGrad>
-  static void v20_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v13[kB];
-    [[maybe_unused]] alignas(64) double v14[kB];
-    (void)gb;
-    block_log(xb[2], v9, nb);
-    block_log(xb[3], v13, nb);
-    block_log1m(xb[3], v14, nb);
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a16 = 0.0;
-      [[maybe_unused]] double v18 = 0.0;
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
-      const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.62e42fefa39efp-1, v10);
-      const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(v13[i], v14[i]);
-      const double v16 = ir::binary_value_of<(ir::BinaryOp)0>(v12, v15);
-      lpb[i] = v16;
-      if constexpr (kGrad) a16 += 1.0;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v14[i], a16, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v13[i], a16, gb[3][i]);
-      if constexpr (kGrad) v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a16);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v9[i], v18, gb[2][i]);
-    }
-  }
-  // skew_double_exponential_element_15, every op per element
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v21(const double* x, const double* pre,
+  [[gnu::always_inline]] static inline double v4(const double* x, const double* pre,
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
@@ -1875,224 +501,86 @@ struct skew_double_exponential_lpdf_family {
     const double v35 = (v31) * (v33) + (v16);
     if constexpr (kGrad) {
       double a17 = 0.0;
+      double a23 = 0.0;
+      double a27 = 0.0;
       double a35 = 0.0;
       a35 += 1.0;
-      const double v37 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a35, v33)) : 0.0;
-      const double v38 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a35, v31)) : 0.0;
-      const double v39 = (act & 0x7u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v38, x[2])) : 0.0;
-      const double v40 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v33)) : 0.0;
-      const double v42 = (act & 0x4u) ? ((v33 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
-      const double v43 = (act & 0x4u) ? ((v42 != 0.0) ? v38 : v39) : 0.0;
-      const double v44 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v40, v43)) : 0.0;
-      if (act & 0x4u) g[2] += v44;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v17, v32, v39, a17);
-      const double v45 = (act & 0x8u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v37, -0x1.0000000000000p+1)) : 0.0;
-      if (act & 0x8u) g[3] += v45 * v27;
-      if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v17, a17, g[0], g[1]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v14, a35, g[3]);
-      if (act & 0x8u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v13, a35, g[3]);
-      const double v47 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a35)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v47, g[2]);
+      const double v37 = ir::binary_value_of<(ir::BinaryOp)2>(a35, v33);
+      const double v38 = ir::binary_value_of<(ir::BinaryOp)2>(a35, v31);
+      const double v39 = ir::binary_value_of<(ir::BinaryOp)3>(v38, x[2]);
+      const double v40 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v33);
+      const double v42 = (v33 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v43 = (v42 != 0.0) ? v38 : v39;
+      const double v44 = ir::binary_value_of<(ir::BinaryOp)2>(v40, v43);
+      g[2] += v44;
+      ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v17, v32, v39, a17);
+      const double v45 = ir::binary_value_of<(ir::BinaryOp)2>(v37, -0x1.0000000000000p+1);
+      g[3] += v45 * v27;
+      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v17, a17, g[0], g[1]);
+      ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[3], v14, a35, g[3]);
+      ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[3], v13, a35, g[3]);
+      const double v47 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a35);
+      ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v9, v47, g[2]);
     } else {
       (void)g;
     }
     return v35;
   }
   template <bool kGrad>
-  static void v21_block(const double* const* xb, const double* pre,
+  static void v4_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double v13[kB];
-    [[maybe_unused]] alignas(64) double v14[kB];
     (void)gb;
-    block_log(xb[2], v9, nb);
-    block_log(xb[3], v13, nb);
-    block_log1m(xb[3], v14, nb);
+    (void)act;
     for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double a17 = 0.0;
-      [[maybe_unused]] double a35 = 0.0;
-      [[maybe_unused]] double v37 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
-      [[maybe_unused]] double v40 = 0.0;
-      [[maybe_unused]] double v42 = 0.0;
-      [[maybe_unused]] double v43 = 0.0;
-      [[maybe_unused]] double v44 = 0.0;
-      [[maybe_unused]] double v45 = 0.0;
-      [[maybe_unused]] double v47 = 0.0;
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
-      const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.62e42fefa39efp-1, v10);
-      const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(v13[i], v14[i]);
-      const double v16 = ir::binary_value_of<(ir::BinaryOp)0>(v12, v15);
-      const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
-      const double v19 = (v17 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v20 = v19;
-      const double v21 = v20;
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v21);
-      const double v27 = (0x1.0000000000000p+1) * (v21) + (-(0x1.0000000000000p+0));
-      const double v29 = (v27) * (xb[3][i]) + (v23);
-      const double v31 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v29);
-      const double v32 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v17);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, xb[2][i]);
-      const double v35 = (v31) * (v33) + (v16);
-      lpb[i] = v35;
-      if constexpr (kGrad) a35 += 1.0;
-      if constexpr (kGrad) v37 = ir::binary_value_of<(ir::BinaryOp)2>(a35, v33);
-      if constexpr (kGrad) v38 = ir::binary_value_of<(ir::BinaryOp)2>(a35, v31);
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)3>(v38, xb[2][i]);
-      if constexpr (kGrad) v40 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v33);
-      if constexpr (kGrad) v42 = (v33 == 0x0.0p+0) ? 1.0 : 0.0;
-      if constexpr (kGrad) v43 = (v42 != 0.0) ? v38 : v39;
-      if constexpr (kGrad) v44 = ir::binary_value_of<(ir::BinaryOp)2>(v40, v43);
-      if constexpr (kGrad) gb[2][i] += v44;
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v17, v32, v39, a17);
-      if constexpr (kGrad) v45 = ir::binary_value_of<(ir::BinaryOp)2>(v37, -0x1.0000000000000p+1);
-      if constexpr (kGrad) gb[3][i] += v45 * v27;
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v17, a17, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[3][i], v14[i], a35, gb[3][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[3][i], v13[i], a35, gb[3][i]);
-      if constexpr (kGrad) v47 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a35);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v9[i], v47, gb[2][i]);
+      double x[kArgs];
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
+      double g[kArgs] = {};
+      lpb[i] = v4<kGrad>(x, pre, g, act);
+      if constexpr (kGrad) {
+        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+      }
     }
   }
-  static constexpr int kPre = 13;
+  static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  // The variant of the terms that run per element, for the kept terms and the
-  // arguments of length 1 (all of them: a call of one element).
-  static unsigned variant(unsigned keep, unsigned scalars) {
+  static unsigned variant(unsigned keep, unsigned) {
     switch (keep) {
-      case 8u: {
-        static constexpr unsigned v[16] = {0, 0, 0, 1, 2, 2, 2, 3, 0, 0, 0, 4, 2, 2, 2, 0};
-        return v[scalars];
-      }
-      case 10u: {
-        static constexpr unsigned v[16] = {5, 5, 5, 6, 2, 2, 2, 3, 5, 5, 5, 8, 2, 2, 2, 5};
-        return v[scalars];
-      }
-      case 12u: {
-        static constexpr unsigned v[16] = {9, 9, 9, 10, 11, 11, 11, 12, 0, 0, 0, 4, 2, 2, 2, 9};
-        return v[scalars];
-      }
-      case 14u: {
-        static constexpr unsigned v[16] = {14, 14, 14, 15, 11, 11, 11, 12, 5, 5, 5, 8, 2, 2, 2, 14};
-        return v[scalars];
-      }
-      case 15u: {
-        static constexpr unsigned v[16] = {14, 14, 14, 15, 11, 11, 11, 12, 5, 5, 5, 8, 2, 2, 2, 21};
-        return v[scalars];
-      }
-    }
-    return kNone;
-  }
-  // The variant of the terms that run once per call, for the kept terms and the
-  // arguments of length 1 (all of them: a call of one element).
-  static unsigned call_variant(unsigned keep, unsigned scalars) {
-    switch (keep) {
-      case 8u: {
-        static constexpr unsigned v[16] = {65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535};
-        return v[scalars];
-      }
-      case 10u: {
-        static constexpr unsigned v[16] = {65535, 65535, 65535, 65535, 7, 7, 7, 7, 65535, 65535, 65535, 65535, 7, 7, 7, 65535};
-        return v[scalars];
-      }
-      case 12u: {
-        static constexpr unsigned v[16] = {65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 13, 13, 13, 13, 13, 13, 13, 65535};
-        return v[scalars];
-      }
-      case 14u: {
-        static constexpr unsigned v[16] = {65535, 65535, 65535, 65535, 7, 7, 7, 7, 13, 13, 13, 13, 16, 16, 16, 65535};
-        return v[scalars];
-      }
-      case 15u: {
-        static constexpr unsigned v[16] = {17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 65535};
-        return v[scalars];
-      }
-    }
-    return kNone;
-  }
-  // Once per call: the values of the variant that read only arguments
-  // of length 1, at x.
-  template <bool kGrad>
-  static bool prologue(unsigned v, const double* x, double* pre) {
-    switch (v) {
-      case 1u:
-        return v1_prologue<kGrad>(x, pre);
-      case 2u:
-        return v2_prologue<kGrad>(x, pre);
-      case 3u:
-        return v3_prologue<kGrad>(x, pre);
-      case 4u:
-        return v4_prologue<kGrad>(x, pre);
-      case 6u:
-        return v6_prologue<kGrad>(x, pre);
       case 8u:
-        return v8_prologue<kGrad>(x, pre);
+        return 0u;
       case 10u:
-        return v10_prologue<kGrad>(x, pre);
-      case 11u:
-        return v11_prologue<kGrad>(x, pre);
+        return 1u;
       case 12u:
-        return v12_prologue<kGrad>(x, pre);
+        return 2u;
+      case 14u:
+        return 3u;
       case 15u:
-        return v15_prologue<kGrad>(x, pre);
+        return 4u;
     }
-    (void)x;
-    (void)pre;
-    return true;
+    return kNone;
   }
-  // Fallback variant with exact division when a hoisted reciprocal is not normal.
-  static unsigned fallback(unsigned v) {
-    switch (v) {
-      case 2u:
-        return 0u;
-      case 3u:
-        return 0u;
-      case 11u:
-        return 9u;
-      case 12u:
-        return 9u;
-    }
-    return v;
-  }
-  // The kept terms of one element at x, the partials of the autodiff
-  // arguments (bits of act) added into g.
+  static unsigned call_variant(unsigned, unsigned) { return kNone; }
+  template <bool kGrad>
+  static bool prologue(unsigned, const double*, double*) { return true; }
+  static unsigned fallback(unsigned v) { return v; }
   template <bool kGrad>
   static double element(unsigned v, const double* x, const double* pre,
                         double* g, unsigned act) {
     switch (v) {
       case 0u:
         return v0<kGrad>(x, pre, g, act);
-      case 5u:
-        return v5<kGrad>(x, pre, g, act);
-      case 7u:
-        return v7<kGrad>(x, pre, g, act);
-      case 9u:
-        return v9<kGrad>(x, pre, g, act);
-      case 13u:
-        return v13<kGrad>(x, pre, g, act);
-      case 14u:
-        return v14<kGrad>(x, pre, g, act);
-      case 16u:
-        return v16<kGrad>(x, pre, g, act);
-      case 17u:
-        return v17<kGrad>(x, pre, g, act);
-      case 18u:
-        return v18<kGrad>(x, pre, g, act);
-      case 19u:
-        return v19<kGrad>(x, pre, g, act);
-      case 20u:
-        return v20<kGrad>(x, pre, g, act);
-      case 21u:
-        return v21<kGrad>(x, pre, g, act);
+      case 1u:
+        return v1<kGrad>(x, pre, g, act);
+      case 2u:
+        return v2<kGrad>(x, pre, g, act);
+      case 3u:
+        return v3<kGrad>(x, pre, g, act);
+      case 4u:
+        return v4<kGrad>(x, pre, g, act);
     }
     return 0.0;
   }
-  // The block function and the prologue of a variant that a summed
-  // call runs in blocks; one loop over the blocks calls them.
   template <bool kGrad>
   static BlockFn block_fn(unsigned v) {
     switch (v) {
@@ -2106,51 +594,9 @@ struct skew_double_exponential_lpdf_family {
         return &v3_block<kGrad>;
       case 4u:
         return &v4_block<kGrad>;
-      case 5u:
-        return &v5_block<kGrad>;
-      case 6u:
-        return &v6_block<kGrad>;
-      case 8u:
-        return &v8_block<kGrad>;
-      case 9u:
-        return &v9_block<kGrad>;
-      case 10u:
-        return &v10_block<kGrad>;
-      case 11u:
-        return &v11_block<kGrad>;
-      case 12u:
-        return &v12_block<kGrad>;
-      case 14u:
-        return &v14_block<kGrad>;
-      case 15u:
-        return &v15_block<kGrad>;
     }
     return nullptr;
   }
   template <bool kGrad>
-  static PrologueFn prologue_fn(unsigned v) {
-    switch (v) {
-      case 1u:
-        return &v1_prologue<kGrad>;
-      case 2u:
-        return &v2_prologue<kGrad>;
-      case 3u:
-        return &v3_prologue<kGrad>;
-      case 4u:
-        return &v4_prologue<kGrad>;
-      case 6u:
-        return &v6_prologue<kGrad>;
-      case 8u:
-        return &v8_prologue<kGrad>;
-      case 10u:
-        return &v10_prologue<kGrad>;
-      case 11u:
-        return &v11_prologue<kGrad>;
-      case 12u:
-        return &v12_prologue<kGrad>;
-      case 15u:
-        return &v15_prologue<kGrad>;
-    }
-    return nullptr;
-  }
+  static PrologueFn prologue_fn(unsigned) { return nullptr; }
 };

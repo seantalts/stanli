@@ -836,6 +836,15 @@ class CoreCppPrinter:
                             for k in range(3)]
                     L.append(f"{ind}v{o} = ir::special_value({sid}u, {args[0]}, {args[1]}, {args[2]});")
                 return
+            if opc == "OP_GATHER":
+                src, idata = op["ins"][0], site["idata"]
+                if not self._is_vec(src) or self._size(src) == 1:
+                    L.append(f"{ind}std::fill_n({self._ptr(o)}, {n}, {self._elem(src, '0')});")
+                else:
+                    idx_s = ", ".join(str(x) for x in idata)
+                    L.append(f"{ind}{{ static const int64_t _gidx[{len(idata)}] = {{{idx_s}}}; "
+                             f"for (int64_t _i = 0; _i < {n}; ++_i) v{o}[_i] = {self._v(src)}[_gidx[_i]]; }}")
+                return
             if opc not in KERNEL_FWD:
                 raise ValueError(f"unsupported CallKernel forward {opc}")
             tmpl, vec_safe = KERNEL_FWD[opc]
@@ -876,6 +885,24 @@ class CoreCppPrinter:
                     d = self._cell(orig_in[k])
                     if d in self.adj_cells:
                         L.append(f"{ind}  {f'a{d}[_i] {op_s}' if self._size(orig_in[k]) > 1 else f'{self._as(d)} +='} _adj[{k}];")
+            L.append(f"{ind}}}")
+            return
+        if opc == "OP_GATHER":
+            if ((mask >> 0) & 1) and orig_in[0] in self.val_to_cell:
+                d = self._cell(orig_in[0])
+                if d in self.adj_cells:
+                    comp, cc = bool(op["flags"] & 32), self.comp_of.get(d)
+                    if self._size(orig_in[0]) == 1:
+                        ds = self._as(d)
+                        if comp and cc is not None:
+                            L.append(f"{ind}  if (ctx.fast_mode) {ds} += _s; "
+                                     f"else fold_add({ds}, _s, {self._as(cc)});")
+                        else:
+                            L.append(f"{ind}  {ds} += _s;")
+                    else:
+                        idx_s = ", ".join(str(x) for x in site["idata"])
+                        L.append(f"{ind}  static const int64_t _gidx[{len(site['idata'])}] = {{{idx_s}}};")
+                        L.append(f"{ind}  a{d}[_gidx[_i]] += _s;")
             L.append(f"{ind}}}")
             return
         bwd = {

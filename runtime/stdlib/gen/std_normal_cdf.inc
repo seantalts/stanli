@@ -23,7 +23,9 @@ struct std_normal_cdf_family {
     int any = 0;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v4 = (xb[0][i] != xb[0][i]) ? 1.0 : 0.0;
+      double x[kArgs] = {};
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
+      const double v4 = (x[0] != x[0]) ? 1.0 : 0.0;
       any |= ((v4 != 0.0)) ? 1 : 0;
     }
     return any != 0;
@@ -72,7 +74,7 @@ struct std_normal_cdf_family {
   }
   static double support(const double*) { return 0.0; }
   static bool outside_support_block(const double* const*, int) { return false; }
-  // std_normal_cdf_element_1, every op per element
+  // std_normal_cdf_element_1
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -84,7 +86,9 @@ struct std_normal_cdf_family {
     const double v6 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, v4);
     if constexpr (kGrad) {
       double a3 = 0.0;
-      const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, 0x1.0000000000000p-1);
+      double a6 = 0.0;
+      a6 += 1.0;
+      const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(a6, 0x1.0000000000000p-1);
       ir::unary_pullback_of<(ir::UnaryOp)19>(0u, v3, v4, v8, a3);
       const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(a3, 0x1.6a09e667f3bcdp-1);
       ir::unary_pullback_of<(ir::UnaryOp)0>(0u, x[0], v1, v10, g[0]);
@@ -98,72 +102,31 @@ struct std_normal_cdf_family {
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v1[kB];
-    [[maybe_unused]] alignas(64) double v3[kB];
-    [[maybe_unused]] alignas(64) double v4[kB];
-    [[maybe_unused]] alignas(64) double v8[kB];
-    [[maybe_unused]] alignas(64) double a3[kB] = {};
     (void)gb;
-    STANLI_LANES
+    (void)act;
     for (int i = 0; i < nb; ++i) {
-      v1[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[0][i]);
-      v3[i] = ir::binary_value_of<(ir::BinaryOp)2>(v1[i], 0x1.6a09e667f3bcdp-1);
-      if constexpr (kGrad) v8[i] = ir::binary_value_of<(ir::BinaryOp)2>(1.0, 0x1.0000000000000p-1);
-    }
-    block_erfc(v3, v4, nb);
-    if constexpr (kGrad) block_erfc_pullback(v3, v8, a3, nb);
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double v10 = 0.0;
-      const double v6 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, v4[i]);
-      lpb[i] = v6;
-      if constexpr (kGrad) v10 = ir::binary_value_of<(ir::BinaryOp)2>(a3[i], 0x1.6a09e667f3bcdp-1);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[0][i], v1[i], v10, gb[0][i]);
+      double x[kArgs];
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
+      double g[kArgs] = {};
+      lpb[i] = v0<kGrad>(x, pre, g, act);
+      if constexpr (kGrad) {
+        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+      }
     }
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  // The variant of the terms that run per element, for the kept terms and the
-  // arguments of length 1 (all of them: a call of one element).
-  static unsigned variant(unsigned keep, unsigned scalars) {
+  static unsigned variant(unsigned keep, unsigned) {
     switch (keep) {
-      case 1u: {
-        static constexpr unsigned v[2] = {0, 0};
-        return v[scalars];
-      }
+      case 1u:
+        return 0u;
     }
     return kNone;
   }
-  // The variant of the terms that run once per call, for the kept terms and the
-  // arguments of length 1 (all of them: a call of one element).
-  static unsigned call_variant(unsigned keep, unsigned scalars) {
-    switch (keep) {
-      case 1u: {
-        static constexpr unsigned v[2] = {65535, 65535};
-        return v[scalars];
-      }
-    }
-    return kNone;
-  }
-  // Once per call: the values of the variant that read only arguments
-  // of length 1, at x.
+  static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>
-  static bool prologue(unsigned v, const double* x, double* pre) {
-    switch (v) {
-    }
-    (void)x;
-    (void)pre;
-    return true;
-  }
-  // Fallback variant with exact division when a hoisted reciprocal is not normal.
-  static unsigned fallback(unsigned v) {
-    switch (v) {
-    }
-    return v;
-  }
-  // The kept terms of one element at x, the partials of the autodiff
-  // arguments (bits of act) added into g.
+  static bool prologue(unsigned, const double*, double*) { return true; }
+  static unsigned fallback(unsigned v) { return v; }
   template <bool kGrad>
   static double element(unsigned v, const double* x, const double* pre,
                         double* g, unsigned act) {
@@ -173,8 +136,6 @@ struct std_normal_cdf_family {
     }
     return 0.0;
   }
-  // The block function and the prologue of a variant that a summed
-  // call runs in blocks; one loop over the blocks calls them.
   template <bool kGrad>
   static BlockFn block_fn(unsigned v) {
     switch (v) {
@@ -184,9 +145,5 @@ struct std_normal_cdf_family {
     return nullptr;
   }
   template <bool kGrad>
-  static PrologueFn prologue_fn(unsigned v) {
-    switch (v) {
-    }
-    return nullptr;
-  }
+  static PrologueFn prologue_fn(unsigned) { return nullptr; }
 };

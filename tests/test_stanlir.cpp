@@ -14,6 +14,7 @@
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_verify.hpp>
 
 #include <algorithm>
@@ -5418,8 +5419,9 @@ void test_m2_speculative_checked_block_loop() {
     ref_g[3 * N] = -prior_p;
     for (int i = 0; i < N; ++i) {
       const double ai = pt[i], bi = pt[N + i], yi = pt[2 * N + i];
-      lp += (std::log(yi) + ai * std::log(bi)) - stan::math::lgamma(ai);
-      ref_g[i] += std::log(bi) - stan::math::digamma(ai);
+      lp += (std::log(yi) + ai * std::log(bi)) -
+            unary_value_of<UnaryOp::Lgamma>(0u, ai);
+      ref_g[i] += std::log(bi) - unary_value_of<UnaryOp::Digamma>(0u, ai);
       ref_g[N + i] += ai / bi;
       ref_g[2 * N + i] += 1.0 / yi;
     }

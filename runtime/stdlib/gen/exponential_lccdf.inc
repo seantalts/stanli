@@ -23,7 +23,9 @@ struct exponential_lccdf_family {
     int any = 0;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v5 = (xb[0][i] >= 0x0.0p+0) ? 1.0 : 0.0;
+      double x[kArgs] = {};
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
+      const double v5 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
       const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
       any |= ((v8 != 0.0)) ? 1 : 0;
     }
@@ -61,9 +63,11 @@ struct exponential_lccdf_family {
     int any = 0;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v5 = (xb[1][i] > 0x0.0p+0) ? 1.0 : 0.0;
+      double x[kArgs] = {};
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
+      const double v5 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
       const double v8 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v5);
-      const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[1][i]);
+      const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v19 = v15;
       const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
@@ -139,7 +143,9 @@ struct exponential_lccdf_family {
     int any = 0;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v5 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[0][i]);
+      double x[kArgs] = {};
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
+      const double v5 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[0]);
       const double v7 = (v5 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v15 = (v7 != 0.0) ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::quiet_NaN();
       const double v16 = (v7 != 0.0) ? 0x1.0000000000000p+0 : 0x0.0p+0;
@@ -149,7 +155,7 @@ struct exponential_lccdf_family {
     }
     return any != 0;
   }
-  // exponential_lccdf_element_1, every op per element
+  // exponential_lccdf_element_1
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -159,9 +165,11 @@ struct exponential_lccdf_family {
     const double v6 = ir::binary_value_of<(ir::BinaryOp)2>(v5, x[0]);
     if constexpr (kGrad) {
       double sink = 0.0;
-      const double v8 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[0])) : 0.0;
-      if (act & 0x1u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v5, x[0], v6, 1.0, sink, g[0]);
-      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, x[1], v5, v8, g[1]);
+      double a6 = 0.0;
+      a6 += 1.0;
+      const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(a6, x[0]);
+      ir::binary_pullback_of<(ir::BinaryOp)2>(0, v5, x[0], v6, a6, sink, g[0]);
+      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, x[1], v5, v8, g[1]);
     } else {
       (void)g;
     }
@@ -172,116 +180,31 @@ struct exponential_lccdf_family {
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v5[kB];
-    [[maybe_unused]] alignas(64) double v6[kB];
     (void)gb;
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double v8 = 0.0;
-      v5[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[1][i]);
-      v6[i] = ir::binary_value_of<(ir::BinaryOp)2>(v5[i], xb[0][i]);
-      lpb[i] = v6[i];
-      if constexpr (kGrad) v8 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[0][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v5[i], v8, gb[1][i]);
-    }
-    if (act & 1u) {
-      for (int i = 0; i < nb; ++i) {
-        [[maybe_unused]] double sink = 0.0;
-        if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v5[i], xb[0][i], v6[i], 1.0, sink, gb[0][i]);
-      }
-    }
-  }
-  // exponential_lccdf_element_1, 1 ops once per call
-  template <bool kGrad>
-  static bool v1_prologue(const double* x, double* pre) {
-    const double v5 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[1]);
-    pre[0] = v5;
-    return true;
-  }
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
     (void)act;
-    const double v6 = ir::binary_value_of<(ir::BinaryOp)2>(pre[0], x[0]);
-    if constexpr (kGrad) {
-      double sink = 0.0;
-      const double v8 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[0])) : 0.0;
-      if (act & 0x1u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], x[0], v6, 1.0, sink, g[0]);
-      if (act & 0x2u) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, x[1], pre[0], v8, g[1]);
-    } else {
-      (void)g;
-    }
-    return v6;
-  }
-  template <bool kGrad>
-  static void v1_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)act;
-    [[maybe_unused]] alignas(64) double v6[kB];
-    (void)gb;
-    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      [[maybe_unused]] double v8 = 0.0;
-      v6[i] = ir::binary_value_of<(ir::BinaryOp)2>(pre[0], xb[0][i]);
-      lpb[i] = v6[i];
-      if constexpr (kGrad) v8 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[0][i]);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], pre[0], v8, gb[1][i]);
-    }
-    if (act & 1u) {
-      for (int i = 0; i < nb; ++i) {
-        [[maybe_unused]] double sink = 0.0;
-        if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], xb[0][i], v6[i], 1.0, sink, gb[0][i]);
+      double x[kArgs];
+      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
+      double g[kArgs] = {};
+      lpb[i] = v0<kGrad>(x, pre, g, act);
+      if constexpr (kGrad) {
+        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  // The variant of the terms that run per element, for the kept terms and the
-  // arguments of length 1 (all of them: a call of one element).
-  static unsigned variant(unsigned keep, unsigned scalars) {
+  static unsigned variant(unsigned keep, unsigned) {
     switch (keep) {
-      case 1u: {
-        static constexpr unsigned v[4] = {0, 0, 1, 0};
-        return v[scalars];
-      }
-    }
-    return kNone;
-  }
-  // The variant of the terms that run once per call, for the kept terms and the
-  // arguments of length 1 (all of them: a call of one element).
-  static unsigned call_variant(unsigned keep, unsigned scalars) {
-    switch (keep) {
-      case 1u: {
-        static constexpr unsigned v[4] = {65535, 65535, 65535, 65535};
-        return v[scalars];
-      }
-    }
-    return kNone;
-  }
-  // Once per call: the values of the variant that read only arguments
-  // of length 1, at x.
-  template <bool kGrad>
-  static bool prologue(unsigned v, const double* x, double* pre) {
-    switch (v) {
       case 1u:
-        return v1_prologue<kGrad>(x, pre);
+        return 0u;
     }
-    (void)x;
-    (void)pre;
-    return true;
+    return kNone;
   }
-  // Fallback variant with exact division when a hoisted reciprocal is not normal.
-  static unsigned fallback(unsigned v) {
-    switch (v) {
-    }
-    return v;
-  }
-  // The kept terms of one element at x, the partials of the autodiff
-  // arguments (bits of act) added into g.
+  static unsigned call_variant(unsigned, unsigned) { return kNone; }
+  template <bool kGrad>
+  static bool prologue(unsigned, const double*, double*) { return true; }
+  static unsigned fallback(unsigned v) { return v; }
   template <bool kGrad>
   static double element(unsigned v, const double* x, const double* pre,
                         double* g, unsigned act) {
@@ -291,24 +214,14 @@ struct exponential_lccdf_family {
     }
     return 0.0;
   }
-  // The block function and the prologue of a variant that a summed
-  // call runs in blocks; one loop over the blocks calls them.
   template <bool kGrad>
   static BlockFn block_fn(unsigned v) {
     switch (v) {
       case 0u:
         return &v0_block<kGrad>;
-      case 1u:
-        return &v1_block<kGrad>;
     }
     return nullptr;
   }
   template <bool kGrad>
-  static PrologueFn prologue_fn(unsigned v) {
-    switch (v) {
-      case 1u:
-        return &v1_prologue<kGrad>;
-    }
-    return nullptr;
-  }
+  static PrologueFn prologue_fn(unsigned) { return nullptr; }
 };

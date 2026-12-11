@@ -2479,6 +2479,14 @@ if(Python3_Interpreter_FOUND)
                            DIRECTORY)
     set_tests_properties(test_stdlib_generated PROPERTIES ENVIRONMENT
       "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
+    if(STANLI_STAN_DENSITY_ORACLE)
+      add_test(NAME test_core_cpp_printer
+               COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/test_core_cpp_printer.py
+                       ${CMAKE_BINARY_DIR}
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(test_core_cpp_printer PROPERTIES ENVIRONMENT
+        "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe;CXX=${CMAKE_CXX_COMPILER}")
+    endif()
   endif()
   add_test(NAME test_check_interp
            COMMAND ${Python3_EXECUTABLE} tests/test_check_interp.py
