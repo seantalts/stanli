@@ -5856,6 +5856,74 @@ class Recorder {
   bool data_carried_ = false;
 };
 
+// Adjoint alias classes across Copy and Insert (matching stanlir_ad.cpp's
+// copy_propagate and plan_cells). Every Copy(in0 -> out) and Insert(in0 -> out)
+// unites in0 and out into one class; leaf_uses counts all non-Copy operand uses
+// across the function (including nested regions) plus fn.results.
+struct AliasClasses {
+  vector<uint32_t> parent;
+  vector<int> leaf_uses;
+  vector<uint8_t> in_results;
+  std::unordered_map<uint32_t, vector<std::pair<OpId, int>>> class_uses;
+
+  uint32_t find(uint32_t v) const {
+    while (parent[v] != v) v = parent[v];
+    return v;
+  }
+  uint32_t find(ValueId v) const { return find(v.v); }
+  int uses(ValueId v) const { return leaf_uses[find(v.v)]; }
+  bool is_result(ValueId v) const { return in_results[find(v.v)] != 0; }
+  const vector<std::pair<OpId, int>>& uses_of_root(uint32_t root) const {
+    static const vector<std::pair<OpId, int>> kEmpty;
+    const auto it = class_uses.find(root);
+    return it != class_uses.end() ? it->second : kEmpty;
+  }
+  const vector<std::pair<OpId, int>>& uses_of(ValueId v) const {
+    return uses_of_root(find(v.v));
+  }
+};
+
+AliasClasses build_alias_classes(const Module& m, uint32_t fn_idx,
+                                 const FnInfo& I) {
+  AliasClasses ac;
+  const size_t nv = m.types.size();
+  ac.parent.resize(nv);
+  for (size_t v = 0; v < nv; ++v) ac.parent[v] = (uint32_t)v;
+  auto unite = [&](ValueId a, ValueId b) {
+    if (!a.valid() || !b.valid() || a.v >= nv || b.v >= nv) return;
+    const uint32_t ra = ac.find(a.v), rb = ac.find(b.v);
+    if (ra != rb) ac.parent[std::max(ra, rb)] = std::min(ra, rb);
+  };
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    if ((op.kind == OpKind::Copy && op.n_in == 1 && op.n_out == 1) ||
+        (op.kind == OpKind::Insert && op.n_in >= 1 && op.n_out == 1))
+      unite(m.in(op, 0), m.out(op, 0));
+  }
+  for (size_t v = 0; v < nv; ++v) ac.parent[v] = ac.find((uint32_t)v);
+  ac.leaf_uses.assign(nv, 0);
+  ac.in_results.assign(nv, 0);
+  for (ValueId r : m.functions[fn_idx].results) {
+    if (!r.valid() || r.v >= nv) continue;
+    const uint32_t root = ac.parent[r.v];
+    ++ac.leaf_uses[root];
+    ac.in_results[root] = 1;
+  }
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    for (int k = 0; k < op.n_in; ++k) {
+      if (op.kind == OpKind::Copy && op.n_in == 1 && op.n_out == 1 && k == 0)
+        continue;
+      const ValueId in_v = m.in(op, k);
+      if (!in_v.valid() || in_v.v >= nv) continue;
+      const uint32_t root = ac.parent[in_v.v];
+      ++ac.leaf_uses[root];
+      ac.class_uses[root].push_back({oi, k});
+    }
+  }
+  return ac;
+}
+
 // Elementwise ops inside a constant-bound For loop whose operands are
 // contiguous trip slices Gather(kGatherRun)(X, L*iv + off) and (for Binary /
 // Ternary / binary kernels) loop-invariant scalars move before the loop as one
@@ -5863,15 +5931,18 @@ class Recorder {
 // Gather(kGatherRun). Preserves exact element values; in Default mode, active
 // invariant scalars (or constant-index Extracts of invariant containers) must
 // have a single use in the loop body (with no conflicting reads of the same
-// source cell) and are spread via Gather + per-trip reversal Gather so reverse
-// AD accumulates in descending trip order and ascending within-trip element
-// order, and active scalar ops are not copied across trips. Ops that may throw
-// or call checked Stan Math functions stay in the loop.
+// alias class/cell) and are spread via Gather + per-trip reversal Gather so
+// reverse AD accumulates in descending trip order and ascending within-trip
+// element order, active external slices require non-overlapping alias-class
+// accesses across the loop body, and active scalar ops are not copied across
+// trips. Ops that may throw or call checked Stan Math functions stay in the
+// loop.
 int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
                       int64_t* rem_doubles) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
     return 0;
+  const AliasClasses alias = build_alias_classes(m, fn_idx, I);
   const Op fo = m.op(for_oi);
   int64_t lo = 0, hi = 0;
   if ((fo.law & kForReverse) || !for_bounds(m, I, fo, &lo, &hi) || hi < lo ||
@@ -5969,28 +6040,29 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
       flat_idx = fi;
       extract_op = d;
     }
-    if (claimed_cells.count({base.v, flat_idx})) return false;
-    // Single-use-in-loop guard: u must be read only at (use_oi, use_k) inside
-    // `body` (including nested regions), so hoisting cannot change cross-trip
-    // interleaving of contributions to its adjoint.
+    const uint32_t base_root = alias.find(base);
+    if (claimed_cells.count({base_root, flat_idx})) return false;
+    // Single-use-in-loop guard: u's entire Copy/Insert alias class must be
+    // read only at (use_oi, use_k) inside `body` (including nested regions),
+    // so hoisting cannot change cross-trip interleaving of adjoints.
     int u_body_uses = 0;
-    for (const auto& usr : I.users[u.v]) {
+    for (const auto& usr : alias.uses_of(u)) {
       if (!I.within(I.op_region[usr.first.v], body)) continue;
       if (usr.first != use_oi || usr.second != use_k) return false;
       ++u_body_uses;
     }
     if (u_body_uses != 1) return false;
     // If u is an Extract(base, flat_idx) inside `body`, verify no other op in
-    // `body` (including nested regions) reads `base` at the same or unknown
-    // index.
+    // `body` (including nested regions) reads `base`'s alias class at the same
+    // or unknown index.
     if (extract_op.valid()) {
-      for (const auto& usr : I.users[base.v]) {
+      for (const auto& usr : alias.uses_of_root(base_root)) {
         if (!I.within(I.op_region[usr.first.v], body)) continue;
         if (usr.first == extract_op && usr.second == 0) continue;
         const Op uop = m.op(usr.first);
         if (uop.kind == OpKind::Extract && usr.second == 0 && uop.n_in >= 2) {
-          const int64_t fi2 =
-              const_flat_index(m, I, uop, 1, uop.n_in - 1, m.type(base));
+          const int64_t fi2 = const_flat_index(m, I, uop, 1, uop.n_in - 1,
+                                               m.type(m.in(uop, 0)));
           if (fi2 >= 0 && fi2 != flat_idx) continue;
         }
         return false;
@@ -6039,17 +6111,75 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
     before.push_back(add_op(m, OpKind::Gather, 0, {base, iv_const}, {g1}));
     const ValueId g2 = add_value(m, gt);
     before.push_back(add_op(m, OpKind::Gather, 0, {g1, pi_const}, {g2}));
-    claimed_cells.insert({base.v, flat_idx});
+    claimed_cells.insert({alias.find(base), flat_idx});
     return g2;
   };
   struct Slice {
-    ValueId x;                // the invariant vector
+    ValueId x;                // the invariant vector (may be updated by whole)
     int64_t s0 = 0;           // where the first trip's slice starts
     ValueId start;            // the trip's start expression in the body
     bool zero_based = false;  // true iff start == (iv - lo) * L
+    bool hoisted = false;     // true iff x was created by hoisting in this loop
+    OpId slice_op;            // original Gather(kGatherRun) for external slices
+    uint32_t orig_x_root = 0;  // alias.find(original x) for external slices
+    int64_t orig_s0 = 0;       // original s0 before whole() mutation
   };
   std::unordered_map<uint32_t, Slice> slices;
   std::unordered_map<uint32_t, OpId> replace;
+  const auto check_active_slice = [&](OpId use_oi, ValueId u, const Slice& s,
+                                      int64_t L) -> bool {
+    if (s.hoisted) {
+      // Freshly hoisted intermediate: disjoint across trips. Ensure no earlier
+      // non-hoisted op (or nested-region op) in `body` reads u's alias class,
+      // which would reverse contribution order when `use_oi` moves before the
+      // loop.
+      for (const auto& usr : alias.uses_of(u)) {
+        if (!I.within(I.op_region[usr.first.v], body)) continue;
+        if (usr.first == use_oi || replace.count(usr.first.v)) continue;
+        if (I.op_region[usr.first.v] == body &&
+            I.op_pos[usr.first.v] > I.op_pos[use_oi.v])
+          continue;
+        return false;
+      }
+      return true;
+    }
+    // External invariant active slice: require u's alias class to be consumed
+    // only by `use_oi` inside `body`, and verify no other read of the source
+    // alias class inside `body` (including nested regions) overlaps
+    // [orig_s0, orig_s0 + T * L).
+    for (const auto& usr : alias.uses_of(u)) {
+      if (!I.within(I.op_region[usr.first.v], body)) continue;
+      if (usr.first != use_oi) return false;
+    }
+    const int64_t lo_idx = s.orig_s0;
+    const int64_t hi_idx = s.orig_s0 + T * L;
+    for (const auto& usr : alias.uses_of_root(s.orig_x_root)) {
+      if (!I.within(I.op_region[usr.first.v], body)) continue;
+      if (usr.first == s.slice_op && usr.second == 0) continue;
+      const Op uop = m.op(usr.first);
+      if (uop.kind == OpKind::Extract && usr.second == 0 && uop.n_in >= 2) {
+        const int64_t fi =
+            const_flat_index(m, I, uop, 1, uop.n_in - 1, m.type(m.in(uop, 0)));
+        if (fi >= 0 && (fi < lo_idx || fi >= hi_idx)) continue;
+      } else if (uop.kind == OpKind::Gather && uop.law == kGatherRun &&
+                 usr.second == 0 && uop.n_in == 2 && uop.n_out == 1 &&
+                 I.op_region[usr.first.v] == body) {
+        const int64_t L2 = len(m, m.out(uop, 0));
+        Affine a2;
+        if (L2 >= 1 && T <= INT32_MAX / L2 &&
+            affine_of(m, I, m.in(uop, 1), &a2) && a2.iv == iv.v &&
+            a2.coef == L2) {
+          const int64_t s2_lo = L2 * lo + a2.off;
+          const int64_t s2_hi = s2_lo + T * L2;
+          if (s2_lo >= 0 && s2_hi <= len(m, m.in(uop, 0)) &&
+              (s2_hi <= lo_idx || hi_idx <= s2_lo))
+            continue;
+        }
+      }
+      return false;
+    }
+    return true;
+  };
   vector<OpId> body_prefix;
   std::unordered_map<int64_t, ValueId> trip_start_for_L;
   const auto get_trip_start = [&](int64_t L, const Slice& first) -> ValueId {
@@ -6108,7 +6238,9 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
         continue;
       const int64_t s0 = L * lo + a.off;
       if (s0 < 0 || s0 + T * L > len(m, x)) continue;
-      slices[y.v] = Slice{x, s0, m.in(op, 1), s0 == 0};
+      slices[y.v] = Slice{
+          x, s0, m.in(op, 1), s0 == 0, /*hoisted=*/false, oi, alias.find(x),
+          s0};
       continue;
     }
     bool kernel = false;
@@ -6156,8 +6288,8 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
       ok = scalars_ok && len(m, u) == 1 && f64(m, u);
     }
     if (!ok || !first) continue;
-    // Phase 1: validate every scalar operand, compute exact double budget, and
-    // check kernel rebinding before mutating Module.
+    // Phase 1: validate every slice and scalar operand, compute exact double
+    // budget, and check kernel rebinding before mutating Module.
     vector<ActiveScalar> active_scalars((size_t)op.n_in);
     std::set<IdxKey> new_idx_keys;
     std::set<RevKey> new_rev_keys;
@@ -6166,14 +6298,19 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
     const int64_t total_len = T * L;
     for (int k = 0; ok && k < op.n_in; ++k) {
       const ValueId u = m.in(op, k);
-      if (slices.count(u.v) && len(m, u) == L) continue;
+      const auto sit = slices.find(u.v);
+      if (sit != slices.end() && len(m, u) == L) {
+        if (mode == FpMode::Default && I.act(u))
+          ok = check_active_slice(oi, u, sit->second, L);
+        continue;
+      }
       if (mode == FpMode::Fast || !I.act(u)) {
         ok = can_outside(u, 0);
       } else {
         ok = check_active_scalar(oi, k, u, &active_scalars[(size_t)k]);
         if (ok) {
           const auto& as = active_scalars[(size_t)k];
-          const CellKey ck{as.base.v, as.flat_idx};
+          const CellKey ck{alias.find(as.base), as.flat_idx};
           if (!new_cells.insert(ck).second) {
             ok = false;
             break;
@@ -6244,7 +6381,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
       const ValueId start = get_trip_start(L, *first);
       replace[oi.v] =
           add_op(m, OpKind::Gather, 0, {h, start}, {y}, 0, kGatherRun);
-      slices[y.v] = Slice{h, 0, start, true};
+      slices[y.v] = Slice{h, 0, start, true, /*hoisted=*/true};
     } else {
       const ValueId h = add_value(m, ht);
       before.push_back(
@@ -6252,7 +6389,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
       const ValueId start = get_trip_start(L, *first);
       replace[oi.v] =
           add_op(m, OpKind::Gather, 0, {h, start}, {y}, 0, kGatherRun);
-      slices[y.v] = Slice{h, 0, start, true};
+      slices[y.v] = Slice{h, 0, start, true, /*hoisted=*/true};
     }
     ++n;
   }
@@ -6525,6 +6662,7 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
 int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
                        int64_t* rem_doubles) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
+  const AliasClasses alias = build_alias_classes(m, fn_idx, I);
   const auto const_gather_indices = [&](const Op& g, int64_t src_len,
                                         vector<int32_t>* out) -> bool {
     if (g.kind != OpKind::Gather || g.n_in != 2 || g.n_out != 1) return false;
@@ -6633,29 +6771,32 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
       for (OpId h : hop_ops)
         if (I.op_region[h.v] != I.op_region[oi.v]) hops_same_region = false;
       if (!hops_same_region) continue;
-      // Proof A: sole-use intermediate chain -> place fused Gather at g1's
-      // exact position (preserving x_bar accumulation order even if x has
+      // Proof A: sole-use intermediate alias classes -> place fused Gather at
+      // g1's exact position (preserving x_bar accumulation order even if x has
       // other consumers).
       ValueId fan;
-      int multi_vals = 0;
+      uint32_t fan_root = UINT32_MAX;
+      int multi_classes = 0;
       for (ValueId v : chain_vals) {
-        if (I.n_uses(v) != 1) {
-          fan = v;
-          ++multi_vals;
+        const uint32_t vr = alias.find(v);
+        if (alias.uses(v) != 1) {
+          if (vr != fan_root) {
+            fan = v;
+            fan_root = vr;
+            ++multi_classes;
+          }
         }
       }
-      if (multi_vals == 0) {
+      if (multi_classes == 0) {
         place_at_g1 = true;
-      } else if (multi_vals == 1 && I.n_uses(x) == 1) {
-        // Proof B: x has sole use (g1 only) and one intermediate value `fan`
-        // fans out to pairwise-disjoint constant Gather/Extract consumers in
-        // the same region -> each x_bar slot is written at most once.
-        bool fan_is_result = false;
-        for (ValueId r : m.functions[fn_idx].results)
-          if (r == fan) fan_is_result = true;
-        bool disjoint_ok = !fan_is_result;
+      } else if (multi_classes == 1 && alias.uses(x) == 1) {
+        // Proof B: x's alias class has sole use (g1 only) and one intermediate
+        // alias class `fan_root` fans out to pairwise-disjoint constant
+        // Gather/Extract consumers in the same region -> each x_bar slot is
+        // written at most once.
+        bool disjoint_ok = !alias.is_result(fan);
         vector<uint8_t> touched((size_t)len(m, fan), 0);
-        for (const auto& usr : I.users[fan.v]) {
+        for (const auto& usr : alias.uses_of_root(fan_root)) {
           if (!disjoint_ok) break;
           const OpId uoi = usr.first;
           if (usr.second != 0 || I.op_region[uoi.v] != I.op_region[g1_id.v]) {
@@ -6663,9 +6804,14 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
             break;
           }
           const Op uop = m.op(uoi);
+          const ValueId u_in = m.in(uop, 0);
+          if (len(m, u_in) != len(m, fan)) {
+            disjoint_ok = false;
+            break;
+          }
           if (uop.kind == OpKind::Gather) {
             vector<int32_t> uidx;
-            if (!const_gather_indices(uop, len(m, fan), &uidx) ||
+            if (!const_gather_indices(uop, len(m, u_in), &uidx) ||
                 !is_injective(uidx)) {
               disjoint_ok = false;
               break;
@@ -6679,7 +6825,7 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
             }
           } else if (uop.kind == OpKind::Extract && uop.n_in >= 2) {
             const int64_t fi =
-                const_flat_index(m, I, uop, 1, uop.n_in - 1, m.type(fan));
+                const_flat_index(m, I, uop, 1, uop.n_in - 1, m.type(u_in));
             if (fi < 0 || (size_t)fi >= touched.size() || touched[(size_t)fi]) {
               disjoint_ok = false;
               break;
@@ -6706,7 +6852,7 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
         run && comp[0] == 0 && (int64_t)comp.size() == len(m, x) &&
         same_shape(m.type(x), ot) &&
         (m.type(x).flags & kStaticVar) == (ot.flags & kStaticVar) &&
-        (!active_default || I.n_uses(x) == 1);
+        (!active_default || alias.uses(x) == 1);
     if (identity_ok) {
       repl[oi.v] = {};
       claimed_ops.insert(oi.v);
@@ -13179,9 +13325,16 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       m.replace_op(oi, g);
       continue;
     }
+    bool all_same = true;
     bool has_adj_dup = false;
-    for (int64_t k = 1; !has_adj_dup && k < ny; ++k)
-      has_adj_dup = at[(size_t)k] == at[(size_t)(k - 1)];
+    for (int64_t k = 1; k < ny; ++k) {
+      if (at[(size_t)k] != at[0]) all_same = false;
+      if (at[(size_t)k] == at[(size_t)(k - 1)]) has_adj_dup = true;
+    }
+    // Keep all-equal (scalar-spread) Gathers as IR Gather so reverse AD
+    // preserves descending scatter order (kDescending); OP_GATHER accumulates
+    // in ascending order.
+    if (all_same) continue;
     KernelSite s;
     if (!bind_kernel_site(OP_GATHER, has_adj_dup ? 0 : 1, {size}, ny,
                           std::move(at), nullptr, &s))

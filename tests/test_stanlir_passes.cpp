@@ -4715,7 +4715,9 @@ void test_codex_adversarial_and_edge_cases() {
 
   // 4. Codex Must-Fix #4: Reshape size-mismatch refusal & composition bounds
   //    in fuse_const_gathers (both out-of-bounds [2] and in-bounds [0]),
-  //    verified in Default and Fast modes, both interpreter and forced JIT.
+  //    verified in Default and Fast modes: checks interpreter runtime
+  //    rejection and JIT compile refusal ("copy size mismatch"), not
+  //    generated-code exception throwing.
   for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
     for (int outer_idx : {2, 0}) {
       const std::string tag = std::string("reshape mismatch ") +
@@ -4749,8 +4751,8 @@ void test_codex_adversarial_and_edge_cases() {
       for (bool native : {false, true}) {
         auto comp = compile(p, native);
         const Outcome out = evaluate(*comp, {1.0, 2.0, 0.0, 0.0});
-        expect_true(tag + (native ? " (jit)" : " (interp)") +
-                        ": still throws at runtime",
+        expect_true(tag + (native ? " (jit fallback/interp)" : " (interp)") +
+                        ": rejected",
                     out.threw);
       }
     }
@@ -5254,6 +5256,220 @@ void test_codex_adversarial_and_edge_cases() {
       check_bits("retry budget tight", big, pt,
                  {std::vector<double>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}});
     }
+  }
+
+  // 16. Codex R3 Must-Fix #1: long scalar spread (T=8, L=2, T*L=16 >= kMinLen)
+  //     through pass_gather_kernels must keep the all-equal Gather as IR
+  //     Gather (kDescending), returning finite [1e308, 0] in interp and JIT.
+  {
+    const std::vector<double> y{1e308, 0.0, 0.0, 0.0, -1e308, 0.0, -1e308, 0.0,
+                                1e308, 0.0, 0.0, 0.0, 0.0,    0.0, 0.0,    0.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const ValueId yv = b.data(Type::vec(16), 0);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 7),
+              {b.constant_vec({0.0, 0.0}),
+               b.constant_vec(std::vector<double>(16, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId cnt = add(b, c[0], b.gather_run(yv, at, 2));
+                const ValueId v = mul(b, b.extract(x, {i32(b, 0)}), cnt);
+                ValueId p = c[1];
+                for (int j = 0; j < 2; ++j)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, j))},
+                               b.extract(v, {i32(b, j)}));
+                return std::vector<ValueId>{cnt, p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[1]));
+        },
+        y);
+    Prog p = recorded(before);
+    expect_count("codex r3 #1: loop eliminated", count(p, OpKind::For), 0);
+    run_stanlir_passes(p.m, p.fn, PassOptions{});
+    pass_gather_kernels(p.m, p.fn);
+    // The all-equal scalar-spread Gather (g1) must remain an IR Gather.
+    expect_true("codex r3 #1: all-same Gather kept",
+                count(p, OpKind::Gather) >= 1);
+    check_finite_grad("codex r3 #1 full pipeline", p, {0.0, 0.0}, 0.0, 1e308);
+  }
+
+  // 17. Codex R3 Must-Fix #2: overlapping active external vector slices
+  //     (a, b, c on x[0..5]) must NOT be hoisted in Default mode (preserving
+  //     [0, 0, 1e308, 0, 0, 0] in interp and JIT), while Fast mode may hoist.
+  {
+    const std::vector<double> wa{0.0, 0.0, -1e308, 0.0};
+    const std::vector<double> wb{0.0, 1e308, 0.0, 0.0};
+    const std::vector<double> wc{1e308, 0.0, 0.0, 0.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(6));
+          const ValueId wav = b.constant_vec(wa);
+          const ValueId wbv = b.constant_vec(wb);
+          const ValueId wcv = b.constant_vec(wc);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId sa = b.gather_run(x, at, 2);
+                const ValueId sb =
+                    b.gather_run(x, b.binary(BinaryOp::IAdd, at, i32(b, 1)), 2);
+                const ValueId sc =
+                    b.gather_run(x, b.binary(BinaryOp::IAdd, at, i32(b, 2)), 2);
+                const ValueId v =
+                    add(b,
+                        add(b, mul(b, sa, b.gather_run(wav, at, 2)),
+                            mul(b, sb, b.gather_run(wbv, at, 2))),
+                        mul(b, sc, b.gather_run(wcv, at, 2)));
+                ValueId p = c[0];
+                for (int j = 0; j < 2; ++j)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, at, i32(b, j))},
+                               b.extract(v, {i32(b, j)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog pd = recorded(before);
+    expect_count("codex r3 #2 default: loop kept", count(pd, OpKind::For), 1);
+    for (bool native : {false, true}) {
+      auto comp = compile(pd, native);
+      const Outcome out = evaluate(*comp, {0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+      const std::string tag = std::string("codex r3 #2 default") +
+                              (native ? " (jit)" : " (interp)");
+      expect_true(tag + ": no throw", !out.threw);
+      expect_true(tag + ": lp == 0", out.lp == 0.0);
+      expect_true(tag + ": grad[2] == 1e308",
+                  out.grad.size() == 6 && out.grad[2] == 1e308);
+    }
+    const Prog pf = recorded(before, nullptr, {}, nullptr, FpMode::Fast);
+    expect_count("codex r3 #2 fast: loop eliminated", count(pf, OpKind::For),
+                 0);
+  }
+
+  // 18. Codex R3 Must-Fix #3: Copy alias classes in ownership guards.
+  // 18a. Branch A identity shortcut blocked when x = Copy(z) and z has
+  //      intervening uses.
+  {
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId z = b.param(Type::vec(2));
+          const ValueId w = b.param(Type::vec(2));
+          const auto cpy =
+              b.for_loop(i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0})},
+                         [&](ValueId i, const std::vector<ValueId>& c) {
+                           return std::vector<ValueId>{
+                               b.insert(c[0], {i}, b.extract(w, {i}))};
+                         });
+          const ValueId x = b.copy(z);
+          const ValueId g1 = b.gather(x, b.constant_ivec({1, 0}));
+          b.target_add(mul(b, b.extract(z, {i32(b, 0)}), b.constant(-1e308)));
+          b.target_add(mul(b, b.extract(z, {i32(b, 0)}), b.constant(1e308)));
+          const ValueId g2 = b.gather(g1, b.constant_ivec({1, 0}));
+          b.target_add(add(
+              b,
+              b.reduce(ReduceOp::Sum, mul(b, g2, b.constant_vec({1e308, 0.0}))),
+              mul(b, b.constant(0.0), b.extract(cpy[0], {i32(b, 0)}))));
+        },
+        {});
+    for (OpId oi : before.m.region(before.m.functions[before.fn].body).ops)
+      if (before.m.op(oi).kind == OpKind::Gather) before.m.set_op_flags(oi, 0);
+    const Prog pd = recorded(before);
+    expect_count("codex r3 #3a copy identity: cpy collapsed",
+                 count(pd, OpKind::For), 0);
+    // Identity shortcut must NOT fire because z's alias class has >1 use;
+    // fused Gather stays at g1's position (count == 1).
+    expect_count("codex r3 #3a copy identity: fused Gather kept",
+                 count(pd, OpKind::Gather), 1);
+    check_finite_grad("codex r3 #3a copy identity", pd, {0.0, 0.0, 0.0, 0.0},
+                      0.0, 1e308);
+  }
+
+  // 18b. Branch B fan-out blocked when x = Copy(z) and z has another use,
+  //      and when intermediate g1 has a Copy with another consumer.
+  for (bool copy_on_source : {true, false}) {
+    const std::string tag = copy_on_source ? "codex r3 #3b copy on source"
+                                           : "codex r3 #3b copy on inter";
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId z = b.param(Type::vec(2));
+          const ValueId w = b.param(Type::vec(2));
+          const auto cpy =
+              b.for_loop(i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0})},
+                         [&](ValueId i, const std::vector<ValueId>& c) {
+                           return std::vector<ValueId>{
+                               b.insert(c[0], {i}, b.extract(w, {i}))};
+                         });
+          const ValueId src = copy_on_source ? b.copy(z) : z;
+          const ValueId g1 = b.gather(src, b.constant_ivec({1, 0}));
+          if (copy_on_source) {
+            // Intervening uses of z[0] + disjoint fan-out on g1: Branch B
+            // must be blocked because z's alias class has >1 use.
+            b.target_add(mul(b, b.extract(g1, {i32(b, 0)}), b.constant(1.0)));
+            b.target_add(mul(b, b.extract(z, {i32(b, 0)}), b.constant(-1e308)));
+            b.target_add(mul(b, b.extract(z, {i32(b, 0)}), b.constant(1e308)));
+            const ValueId g2 = b.gather(g1, b.constant_ivec({1}));
+            b.target_add(
+                add(b, mul(b, b.extract(g2, {i32(b, 0)}), b.constant(1e308)),
+                    mul(b, b.constant(0.0), b.extract(cpy[0], {i32(b, 0)}))));
+          } else {
+            // Intermediate g1 copied to g1c, and both g1 and g1c read slot 1:
+            // Branch B must see both consumers in g1's alias class and reject.
+            const ValueId g1c = b.copy(g1);
+            b.target_add(
+                mul(b, b.extract(g1, {i32(b, 1)}), b.constant(-1e308)));
+            b.target_add(mul(b, b.extract(z, {i32(b, 0)}), b.constant(1e308)));
+            const ValueId g2 = b.gather(g1c, b.constant_ivec({1}));
+            b.target_add(
+                add(b, mul(b, b.extract(g2, {i32(b, 0)}), b.constant(1e308)),
+                    mul(b, b.constant(0.0), b.extract(cpy[0], {i32(b, 0)}))));
+          }
+        },
+        {});
+    for (OpId oi : before.m.region(before.m.functions[before.fn].body).ops)
+      if (before.m.op(oi).kind == OpKind::Gather) before.m.set_op_flags(oi, 0);
+    const Prog pd = recorded(before);
+    expect_count(tag + ": cpy collapsed", count(pd, OpKind::For), 0);
+    expect_count(tag + ": gathers not fused", count(pd, OpKind::Gather), 2);
+    check_finite_grad(tag, pd, {0.0, 0.0, 0.0, 0.0}, 0.0, 1e308);
+  }
+
+  // 18c. hoist_trip_slices scalar guard blocks hoisting when x and Copy(x)
+  //      are both used inside the loop.
+  {
+    const std::vector<double> a{1e308, 0.0, -1e308, 0.0};
+    const std::vector<double> b_data{0.0, 1e308, 0.0, 0.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(1));
+          const ValueId xc = b.copy(x);
+          const ValueId av = b.constant_vec(a);
+          const ValueId bv = b.constant_vec(b_data);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 1), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId v1 =
+                    mul(b, b.extract(x, {i32(b, 0)}), b.gather_run(av, at, 2));
+                const ValueId v2 =
+                    mul(b, b.extract(xc, {i32(b, 0)}), b.gather_run(bv, at, 2));
+                const ValueId sum_v = add(b, v1, v2);
+                ValueId p = c[0];
+                for (int j = 0; j < 2; ++j) {
+                  const ValueId pos = b.binary(BinaryOp::IAdd, at, i32(b, j));
+                  p = b.insert(p, {pos}, b.extract(sum_v, {i32(b, j)}));
+                }
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog pd = recorded(before);
+    expect_count("codex r3 #3c copy scalar default: loop kept",
+                 count(pd, OpKind::For), 1);
+    check_finite_grad("codex r3 #3c copy scalar default", pd, {0.0}, 0.0,
+                      1e308);
   }
 }
 
