@@ -2515,6 +2515,67 @@ void test_model_loop_refusal() {
   }
 }
 
+void test_post_stdlib_target_fold() {
+  // Lower a counted loop calling normal_lpdf(0.25 * i | mu, 1.3) with
+  // vectorize_for_interp = false so the scalar density stays in the loop until
+  // pass_inline_stdlib_densities inlines it, then pass_loop_data_hoist_and_spec
+  // eliminates the dead domain check on 0.25 * i and
+  // fold_loop_target_terms_post_stdlib fires to hoist the loop-invariant
+  // normalizing term.
+  constexpr int N = 8;
+  Expr yi = mul(lit_real(0.25), var("i", kInt, true));
+  Expr call = fun("normal_lpdf", {yi, var("mu"), lit_real(1.3)});
+  call.fn_suffix = mir::FnSuffix::Lpdf;
+  std::vector<Stmt> body = {for_("i", lit_int(1), lit_int(N), {target(call)})};
+
+  MirIslandOptions o;
+  o.bind_extern = [&](const std::string& name, OuterValue* ov) {
+    if (name == "mu") {
+      *ov = scalar_in();
+      return true;
+    }
+    return false;
+  };
+  ModelPasses passes;
+  passes.enabled = true;
+  passes.vectorize_for_interp = false;
+  bool saw_inlined = false;
+  bool saw_post_stdlib_hoist = false;
+  bool saw_post_stdlib_fold = false;
+  passes.after_stage = [&](const char* name, const Module&, uint32_t) {
+    if (std::string(name) == "inline_stdlib_densities") saw_inlined = true;
+    if (std::string(name) == "loop_data_hoist_and_spec_post_stdlib")
+      saw_post_stdlib_hoist = true;
+    if (std::string(name) == "fold_loop_target_terms_post_stdlib")
+      saw_post_stdlib_fold = true;
+  };
+
+  Island is;
+  is.res = lower_mir_model(body, o, passes);
+  is.values = {{"mu", {0.4}}};
+  if (!lowered("post_stdlib_target_fold", is)) return;
+  expect_true("post_stdlib_target_fold saw inline_stdlib_densities",
+              saw_inlined);
+  expect_true(
+      "post_stdlib_target_fold fired loop_data_hoist_and_spec_post_stdlib",
+      saw_post_stdlib_hoist);
+  expect_true(
+      "post_stdlib_target_fold fired fold_loop_target_terms_post_stdlib",
+      saw_post_stdlib_fold);
+
+  const double mu = 0.4, sigma = 1.3;
+  double ss = 0.0;
+  for (int i = 1; i <= N; ++i) {
+    const double yv = 0.25 * i;
+    ss += (yv - mu) * (yv - mu);
+  }
+  const double want_lp = -0.5 * ss / (sigma * sigma) - N * std::log(sigma) -
+                         0.5 * N * std::log(2.0 * M_PI);
+  const Run r = run(is, is.inputs(), {});
+  close("post_stdlib_target_fold lp", r.lp, want_lp, 1e-12);
+  check_fd("post_stdlib_target_fold", is, is.inputs(), {});
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"if_else", test_if_else},
@@ -2550,6 +2611,7 @@ int main() {
       {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},
       {"shifted_column_slice_insert", test_shifted_column_slice_insert},
+      {"post_stdlib_target_fold", test_post_stdlib_target_fold},
   };
   for (const auto& c : cases) {
     const int before = failures;

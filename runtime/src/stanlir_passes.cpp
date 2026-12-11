@@ -1464,11 +1464,14 @@ class FoldEvaluator {
     return run_leaf(oi);
   }
   // Runs op `oi` as run_one does, a loop or an If op by op, each op run
-  // taking one from *budget; false when an op throws or *budget runs out.
+  // taking one from *budget (and crediting *evals_ for control ops and loop
+  // trips so cumulative pass budgets account for them); false when an op
+  // throws or *budget runs out.
   bool run_counted(OpId oi, int64_t* budget) {
     if (--*budget < 0) return false;
     const Op o = m_.op(oi);
     if (!is_control(o.kind)) return run_one(oi);
+    if (evals_) ++*evals_;
     // Runs region r with its arguments set to `in`; `in` becomes the values
     // that its Yield passes on.
     const auto region = [&](RegionId r, vector<vector<double>>& in) {
@@ -1493,6 +1496,7 @@ class FoldEvaluator {
       const double lo = *value(m_.in(o, 0)), hi = *value(m_.in(o, 1));
       for (double t = lo; t <= hi; t += 1.0) {
         cur.insert(cur.begin(), vector<double>{t});
+        if (evals_) ++*evals_;
         if (!region(o.region_id(0), cur) || --*budget < 0) return false;
       }
     } else {
@@ -1501,6 +1505,7 @@ class FoldEvaluator {
         const bool go = cur[0][0] != 0.0;
         cur.erase(cur.begin());
         if (!go) break;
+        if (evals_) ++*evals_;
         if (!region(o.region_id(1), cur) || --*budget < 0) return false;
       }
     }
@@ -7121,8 +7126,14 @@ class LoopDataHoistAndSpec {
   static constexpr int64_t kMaxValueElems = 4096;
 
   LoopDataHoistAndSpec(Module& m, uint32_t fn_idx, const PassOptions& opt,
-                       PassStats* stats)
-      : m_(m), fn_(fn_idx), stats_(stats), stage_(m, fn_idx) {
+                       PassStats* stats, int64_t* total_table_bytes,
+                       int64_t* total_eval_ops)
+      : m_(m),
+        fn_(fn_idx),
+        stats_(stats),
+        stage_(m, fn_idx),
+        total_table_bytes_(total_table_bytes),
+        eval_count_(total_eval_ops) {
     data_ = opt.data_ptr;
     data_size_ = opt.data_size;
     if (!data_ && !m.data_pool.empty()) {
@@ -7132,10 +7143,11 @@ class LoopDataHoistAndSpec {
   }
 
   int run() {
+    if (*eval_count_ >= kMaxEvalOps) return 0;
     const RegionId body = m_.functions[fn_].body;
     {
       const vector<OpId> top_ops = m_.region(body).ops;
-      ev_ = std::make_unique<FoldEvaluator>(m_, data_, top_ops, &eval_count_);
+      ev_ = std::make_unique<FoldEvaluator>(m_, data_, top_ops, eval_count_);
       Scope root;
       root.T = 1;
       root.tuples.push_back({});
@@ -7391,9 +7403,9 @@ class LoopDataHoistAndSpec {
   }
 
   void walk(RegionId r, Scope& sc) {
-    if (sc.T <= 0 || eval_count_ >= kMaxEvalOps) return;
+    if (sc.T <= 0 || *eval_count_ >= kMaxEvalOps) return;
     for (OpId oi : m_.region(r).ops) {
-      if (eval_count_ >= kMaxEvalOps) return;
+      if (*eval_count_ >= kMaxEvalOps) return;
       const Op op = m_.op(oi);
       if (op.kind == OpKind::Yield || op.kind == OpKind::Const ||
           op.kind == OpKind::Arg)
@@ -7540,7 +7552,7 @@ class LoopDataHoistAndSpec {
     }
 
     // Non-uniform inputs across sc.T active tuples.
-    if (sc.T * total_out_len > 65536 || eval_count_ + sc.T > kMaxEvalOps) {
+    if (sc.T * total_out_len > 65536 || *eval_count_ + sc.T > kMaxEvalOps) {
       maybe_replace_uniform_operands(oi, op, sc);
       return;
     }
@@ -7784,8 +7796,10 @@ class LoopDataHoistAndSpec {
           out_bufs[(size_t)j].resize((size_t)(n_eval * len(m_, m_.out(op, j))));
         bool ok = true;
         int64_t budget =
-            o1_space ? (kMaxEvalOps - eval_count_)
-                     : std::min<int64_t>(kMaxEvalOps - eval_count_, 65536);
+            o1_space
+                ? std::max<int64_t>(0, kMaxEvalOps - *eval_count_)
+                : std::min<int64_t>(
+                      std::max<int64_t>(0, kMaxEvalOps - *eval_count_), 65536);
         for (int64_t t = 0; t < n_eval && ok; ++t) {
           for (size_t k = 0; k < reads.size(); ++k)
             set_ev_for_tuple(reads[k], *rvals[k], t);
@@ -7954,7 +7968,8 @@ class LoopDataHoistAndSpec {
       if (all_known && all_uniform) {
         for (size_t k = 0; k < reads.size(); ++k)
           ev_->set(reads[k], rvals[k]->data.data());
-        int64_t budget = std::min<int64_t>(kMaxEvalOps - eval_count_, 65536);
+        int64_t budget = std::min<int64_t>(
+            std::max<int64_t>(0, kMaxEvalOps - *eval_count_), 65536);
         if (ev_->run_counted(oi, &budget)) {
           vector<vector<double>> uvals;
           bool valid = true;
@@ -8025,7 +8040,6 @@ class LoopDataHoistAndSpec {
     vector<uint8_t> need_val(m_.types.size(), 0);
     for (ValueId r : m_.functions[fn_].results) need_val[r.v] = 1;
     vector<uint8_t> emit_table(table_cands_.size(), 0);
-    int64_t total_tbl_bytes = 0;
 
     for (auto it = all_ops.rbegin(); it != all_ops.rend(); ++it) {
       const OpId oi = *it;
@@ -8037,9 +8051,9 @@ class LoopDataHoistAndSpec {
         if (!need_val[cand.y.v]) continue;
         const int64_t bytes =
             (int64_t)cand.table.size() * (int64_t)sizeof(double);
-        if (total_tbl_bytes + bytes <= kMaxTotalTableBytes) {
+        if (*total_table_bytes_ + bytes <= kMaxTotalTableBytes) {
           emit_table[cit->second] = 1;
-          total_tbl_bytes += bytes;
+          *total_table_bytes_ += bytes;
           continue;  // Inputs of oi are replaced by the table + loop IVs!
         }
       }
@@ -8205,7 +8219,8 @@ class LoopDataHoistAndSpec {
   StageMap stage_;
   const double* data_ = nullptr;
   int64_t data_size_ = 0;
-  int64_t eval_count_ = 0;
+  int64_t* total_table_bytes_ = nullptr;
+  int64_t* eval_count_ = nullptr;
   std::unique_ptr<FoldEvaluator> ev_;
   std::unordered_set<uint32_t> is_const_val_;
   std::unordered_map<uint32_t, vector<vector<double>>> uniform_op_folds_;
@@ -8218,15 +8233,22 @@ class LoopDataHoistAndSpec {
 }  // namespace
 
 int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
-                                  const PassOptions& opt, PassStats* stats) {
+                                  const PassOptions& opt, PassStats* stats,
+                                  int64_t* total_table_bytes,
+                                  int64_t* total_eval_ops) {
   if (fn_idx >= m.functions.size()) return 0;
   const FunctionRole role = m.functions[fn_idx].role;
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
       role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
     return 0;
+  int64_t local_tbl_bytes = 0;
+  int64_t local_eval_ops = 0;
+  int64_t* tbl_bytes = total_table_bytes ? total_table_bytes : &local_tbl_bytes;
+  int64_t* eval_ops = total_eval_ops ? total_eval_ops : &local_eval_ops;
   int total = 0;
   for (int round = 0; round < 2; ++round) {
-    const int n = LoopDataHoistAndSpec(m, fn_idx, opt, stats).run();
+    const int n =
+        LoopDataHoistAndSpec(m, fn_idx, opt, stats, tbl_bytes, eval_ops).run();
     if (n == 0) break;
     total += n;
     pass_dce_and_cleanup(m, fn_idx, stats);
@@ -8236,21 +8258,27 @@ int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
 
 namespace {
 
-bool loop_body_safe_for_target_fold(const Module& m, RegionId r) {
+bool loop_body_safe_for_target_fold(const Module& m, RegionId r,
+                                    bool top_level = true) {
   for (OpId oi : m.region(r).ops) {
     const Op op = m.op(oi);
-    if (op.kind == OpKind::Yield || op.kind == OpKind::TargetAdd) continue;
+    if (op.kind == OpKind::Yield) continue;
+    if (op.kind == OpKind::TargetAdd) {
+      if (!top_level) return false;
+      continue;
+    }
     if (op.kind == OpKind::While) return false;
     if (op.kind == OpKind::If) {
       if (op.law & kIfPushBit) return false;
       for (int k = 0; k < op.n_regions; ++k)
-        if (!loop_body_safe_for_target_fold(m, op.region_id(k))) return false;
+        if (!loop_body_safe_for_target_fold(m, op.region_id(k), false))
+          return false;
       continue;
     }
     if (op.kind == OpKind::For) {
       if (op.law & (kForReverse | kLoopPushTrip)) return false;
       if (op.n_regions != 1 ||
-          !loop_body_safe_for_target_fold(m, op.region_id(0)))
+          !loop_body_safe_for_target_fold(m, op.region_id(0), false))
         return false;
       continue;
     }
@@ -8259,10 +8287,154 @@ bool loop_body_safe_for_target_fold(const Module& m, RegionId r) {
   return true;
 }
 
+bool provably_finite(const Module& m, const FnInfo& I, ValueId v) {
+  double c = 0.0;
+  return const_scalar(m, I, v, &c) && std::isfinite(c);
+}
+
+// Returns a finite upper bound on |v| whenever v is finite, or +Inf if
+// unbounded. Used to prove that scaling v by `scale` cannot turn a finite
+// per-trip value into +/-Inf (and thus cannot introduce Inf - Inf = NaN).
+double max_abs_finite(const Module& m, const FnInfo& I, ValueId v,
+                      int depth = 0) {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  if (depth > 8) return kInf;
+  double c = 0.0;
+  if (const_scalar(m, I, v, &c)) return std::isfinite(c) ? std::abs(c) : kInf;
+  const OpId d_id = I.def(v);
+  if (!d_id.valid()) return kInf;
+  const Op d = m.op(d_id);
+  if (d.kind == OpKind::Unary && d.n_in == 1) {
+    switch ((UnaryOp)d.sub) {
+      case UnaryOp::Log:
+      case UnaryOp::Log1p:
+      case UnaryOp::Log1m:
+      case UnaryOp::Logit:
+        return 750.0;
+      case UnaryOp::InvLogit:
+      case UnaryOp::Sin:
+      case UnaryOp::Cos:
+      case UnaryOp::Tanh:
+      case UnaryOp::Erf:
+        return 1.0;
+      case UnaryOp::Erfc:
+      case UnaryOp::Atan:
+      case UnaryOp::Asin:
+      case UnaryOp::Acos:
+        return 4.0;
+      case UnaryOp::Sqrt:
+        return 1.4e154;
+      case UnaryOp::Neg:
+      case UnaryOp::Fabs:
+        return max_abs_finite(m, I, m.in(d, 0), depth + 1);
+      case UnaryOp::Floor:
+      case UnaryOp::Ceil:
+      case UnaryOp::Trunc:
+      case UnaryOp::Round: {
+        const double b = max_abs_finite(m, I, m.in(d, 0), depth + 1);
+        return std::isfinite(b) ? (b + 1.0) : kInf;
+      }
+      case UnaryOp::Lgamma: {
+        const double b = max_abs_finite(m, I, m.in(d, 0), depth + 1);
+        return (std::isfinite(b) && b <= 1e100) ? 1e103 : kInf;
+      }
+      default:
+        return kInf;
+    }
+  }
+  if (d.kind == OpKind::Binary && d.n_in == 2) {
+    const BinaryOp bop = (BinaryOp)d.sub;
+    if (bop == BinaryOp::Add || bop == BinaryOp::Sub) {
+      const double a = max_abs_finite(m, I, m.in(d, 0), depth + 1);
+      const double b = max_abs_finite(m, I, m.in(d, 1), depth + 1);
+      return (std::isfinite(a) && std::isfinite(b)) ? (a + b) : kInf;
+    }
+    if (bop == BinaryOp::Mul) {
+      const double a = max_abs_finite(m, I, m.in(d, 0), depth + 1);
+      const double b = max_abs_finite(m, I, m.in(d, 1), depth + 1);
+      return (std::isfinite(a) && std::isfinite(b)) ? (a * b) : kInf;
+    }
+    if (bop == BinaryOp::Div) {
+      double denom = 0.0;
+      if (const_scalar(m, I, m.in(d, 1), &denom) && std::isfinite(denom) &&
+          denom != 0.0) {
+        const double a = max_abs_finite(m, I, m.in(d, 0), depth + 1);
+        return std::isfinite(a) ? (a / std::abs(denom)) : kInf;
+      }
+    }
+    return kInf;
+  }
+  if (d.kind == OpKind::Select && d.n_in == 3) {
+    const double a = max_abs_finite(m, I, m.in(d, 1), depth + 1);
+    const double b = max_abs_finite(m, I, m.in(d, 2), depth + 1);
+    return (std::isfinite(a) && std::isfinite(b)) ? std::max(a, b) : kInf;
+  }
+  return kInf;
+}
+
+bool provably_bounded_for_scale(const Module& m, const FnInfo& I, ValueId v,
+                                double scale) {
+  if (!std::isfinite(scale) || scale < 0.0) return false;
+  if (scale == 0.0) return true;
+  const double bound = max_abs_finite(m, I, v);
+  return std::isfinite(bound) && (bound * scale <= 1e300);
+}
+
+// Returns +1 if v >= 0 (when non-NaN), -1 if v <= 0, 2 if v == 0, 0 if unknown.
+int known_sign(const Module& m, const FnInfo& I, ValueId v, int depth = 0) {
+  if (depth > 8) return 0;
+  double c = 0.0;
+  if (const_scalar(m, I, v, &c)) {
+    if (std::isnan(c)) return 0;
+    if (c == 0.0) return 2;
+    return c > 0.0 ? 1 : -1;
+  }
+  const OpId d_id = I.def(v);
+  if (!d_id.valid()) return 0;
+  const Op d = m.op(d_id);
+  if (d.kind == OpKind::Unary && d.n_in == 1) {
+    switch ((UnaryOp)d.sub) {
+      case UnaryOp::Neg: {
+        const int s = known_sign(m, I, m.in(d, 0), depth + 1);
+        return (s == 1 || s == -1) ? -s : s;
+      }
+      case UnaryOp::Fabs:
+      case UnaryOp::Square:
+      case UnaryOp::Exp:
+      case UnaryOp::Sqrt:
+      case UnaryOp::InvLogit:
+      case UnaryOp::Erfc:
+        return 1;
+      default:
+        return 0;
+    }
+  }
+  if (d.kind == OpKind::Binary && d.n_in == 2) {
+    const BinaryOp bop = (BinaryOp)d.sub;
+    if (bop == BinaryOp::Add || bop == BinaryOp::Sub) {
+      const int sa = known_sign(m, I, m.in(d, 0), depth + 1);
+      int sb = known_sign(m, I, m.in(d, 1), depth + 1);
+      if (bop == BinaryOp::Sub && (sb == 1 || sb == -1)) sb = -sb;
+      if (sa == 2) return sb;
+      if (sb == 2) return sa;
+      if (sa != 0 && sa == sb) return sa;
+    }
+  }
+  return 0;
+}
+
+bool provably_same_sign(const Module& m, const FnInfo& I, ValueId a,
+                        ValueId b) {
+  const int sa = known_sign(m, I, a);
+  const int sb = known_sign(m, I, b);
+  return sa == 2 || sb == 2 || (sa != 0 && sa == sb);
+}
+
 int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                                 const PassOptions& opt, PassStats* stats) {
   static constexpr int64_t kMaxFoldTrips = int64_t{1} << 20;
   static constexpr int64_t kMaxTotalEvals = int64_t{8} << 20;
+  static constexpr size_t kMaxFlattenLeaves = 64;
 
   const double* data = opt.data_ptr;
   int64_t data_size = opt.data_size;
@@ -8282,6 +8454,10 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
   struct HoistedTerm {
     bool is_const = false;
     ValueId inv{};
+    // Non-empty for combined Rule-A invariant sums: emits
+    // coeff * (inv_terms[0] +/- inv_terms[1] +/- ...), combining invariants
+    // before scaling by N so canceling terms do not overflow separately.
+    vector<SignedTerm> inv_terms;
     double coeff = 0.0;
     uint8_t flags = kEffect;
   };
@@ -8302,10 +8478,12 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     bool ok = false;
     bool all_finite = true;
     bool all_zero = true;
+    bool any_zero = false;
     bool any_pos = false;
     bool any_neg = false;
     int64_t true_count = 0;
     double sum = 0.0;
+    double max_abs = 0.0;
   };
 
   vector<LoopPlan> plans;
@@ -8385,9 +8563,13 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
         if (!std::isfinite(val)) {
           res.all_finite = false;
         } else {
-          if (val != 0.0) res.all_zero = false;
+          if (val == 0.0)
+            res.any_zero = true;
+          else
+            res.all_zero = false;
           if (val > 0.0) res.any_pos = true;
           if (val < 0.0) res.any_neg = true;
+          res.max_abs = std::max(res.max_abs, std::abs(val));
           const double next = sum + val;
           if (std::abs(sum) >= std::abs(val))
             comp += (sum - next) + val;
@@ -8418,6 +8600,12 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
         continue;
       if (!loop_body_safe_for_target_fold(m, body_r)) continue;
 
+      int n_target_adds = 0;
+      for (OpId oi : body.ops) {
+        if (m.op(oi).kind == OpKind::TargetAdd) ++n_target_adds;
+      }
+      if (n_target_adds == 0) continue;
+
       const ValueId iv = body.args[0];
       const auto is_loop_inv = [&](ValueId v) -> bool {
         const RegionId r = I.region_of(v);
@@ -8435,43 +8623,60 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
         if (len(m, root) != 1 || !f64(m, root)) continue;
 
         // Flatten unconditional Add/Sub/Neg tree inside body_r; stop at
-        // loop-invariant subexpressions so Rule A hoists them whole.
+        // loop-invariant subexpressions and shared definitions (matching
+        // pass_split_target_sums) with a hard leaf cap to prevent exponential
+        // SSA DAG blowup.
         vector<SignedTerm> leaves;
-        std::function<void(ValueId, bool)> flatten = [&](ValueId v, bool neg) {
+        bool flatten_aborted = false;
+        std::function<void(ValueId, bool, bool)> flatten = [&](ValueId v,
+                                                               bool neg,
+                                                               bool is_root) {
+          if (flatten_aborted) return;
+          if (leaves.size() >= kMaxFlattenLeaves) {
+            flatten_aborted = true;
+            return;
+          }
           if (is_loop_inv(v)) {
             leaves.push_back({v, neg});
             return;
           }
-          const OpId def_id = I.def(v);
-          if (def_id.valid()) {
-            const Op def = m.op(def_id);
-            if (def.law == 0 && len(m, v) == 1 && f64(m, v)) {
-              if (def.kind == OpKind::Binary && def.n_in == 2 &&
-                  len(m, m.in(def, 0)) == 1 && len(m, m.in(def, 1)) == 1 &&
-                  f64(m, m.in(def, 0)) && f64(m, m.in(def, 1))) {
-                if ((BinaryOp)def.sub == BinaryOp::Add) {
-                  flatten(m.in(def, 0), neg);
-                  flatten(m.in(def, 1), neg);
+          if (is_root || I.n_uses(v) == 1) {
+            const OpId def_id = I.def(v);
+            if (def_id.valid()) {
+              const Op def = m.op(def_id);
+              if (def.law == 0 && len(m, v) == 1 && f64(m, v)) {
+                if (def.kind == OpKind::Binary && def.n_in == 2 &&
+                    len(m, m.in(def, 0)) == 1 && len(m, m.in(def, 1)) == 1 &&
+                    f64(m, m.in(def, 0)) && f64(m, m.in(def, 1))) {
+                  if ((BinaryOp)def.sub == BinaryOp::Add) {
+                    flatten(m.in(def, 0), neg, false);
+                    flatten(m.in(def, 1), neg, false);
+                    return;
+                  }
+                  if ((BinaryOp)def.sub == BinaryOp::Sub) {
+                    flatten(m.in(def, 0), neg, false);
+                    flatten(m.in(def, 1), !neg, false);
+                    return;
+                  }
+                } else if (def.kind == OpKind::Unary &&
+                           (UnaryOp)def.sub == UnaryOp::Neg && def.n_in == 1 &&
+                           len(m, m.in(def, 0)) == 1 && f64(m, m.in(def, 0))) {
+                  flatten(m.in(def, 0), !neg, false);
                   return;
                 }
-                if ((BinaryOp)def.sub == BinaryOp::Sub) {
-                  flatten(m.in(def, 0), neg);
-                  flatten(m.in(def, 1), !neg);
-                  return;
-                }
-              } else if (def.kind == OpKind::Unary &&
-                         (UnaryOp)def.sub == UnaryOp::Neg && def.n_in == 1 &&
-                         len(m, m.in(def, 0)) == 1 && f64(m, m.in(def, 0))) {
-                flatten(m.in(def, 0), !neg);
-                return;
               }
             }
           }
           leaves.push_back({v, neg});
         };
-        flatten(root, false);
+        flatten(root, false, true);
+        if (flatten_aborted) continue;
+
+        const bool is_split = (leaves.size() > 1 || n_target_adds > 1);
+        const bool need_bounded = (opt.fp_mode == FpMode::Default && is_split);
 
         vector<SignedTerm> residual;
+        vector<SignedTerm> rule_a_terms;
         vector<HoistedTerm> local_hoisted;
         int local_folded = 0;
 
@@ -8479,20 +8684,14 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           const ValueId t = leaf.val;
           const bool neg = leaf.neg;
 
-          // Rule A: +/- inv (loop-invariant) -> TargetAdd(+/- N * inv)
+          // Rule A: +/- inv (loop-invariant) -> combined into N * inv_sum.
           if (is_loop_inv(t)) {
-            const double scale = neg ? -(double)N : (double)N;
-            double c = 0.0;
-            if (const_scalar(m, I, t, &c)) {
-              const double prod = scale * c;
-              if (!(prod == 0.0 && !std::signbit(prod))) {
-                local_hoisted.push_back({true, {}, prod, op.flags});
-              }
-            } else {
-              local_hoisted.push_back({false, t, scale, op.flags});
+            if (!need_bounded ||
+                provably_bounded_for_scale(m, I, t, (double)N)) {
+              rule_a_terms.push_back({t, neg});
+              ++local_folded;
+              continue;
             }
-            ++local_folded;
-            continue;
           }
 
           const OpId def_id = I.def(t);
@@ -8500,7 +8699,9 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             const Op def = m.op(def_id);
 
             // Rule B: +/- d(iv) * inv or +/- inv * d(iv) (direct Mul only;
-            // never expands (y - mu)^2).
+            // never expands (y - mu)^2). Require !any_zero && same_sign in
+            // both Default and Fast modes unless inv is provably finite, so
+            // 0 * Inf/NaN and (+Inf) + (-Inf) classifications are preserved.
             if (def.kind == OpKind::Binary &&
                 (BinaryOp)def.sub == BinaryOp::Mul && def.law == 0 &&
                 def.n_in == 2 && len(m, m.in(def, 0)) == 1 &&
@@ -8513,18 +8714,24 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                 const ValueId inv = a_inv ? a : b;
                 const DataEvalSummary ds =
                     eval_data_expr(d_val, body_r, iv, lo, N);
+                const bool inv_finite = provably_finite(m, I, inv);
                 const bool same_sign = !(ds.any_pos && ds.any_neg);
+                const bool sign_safe =
+                    inv_finite ? (same_sign || opt.fp_mode == FpMode::Fast)
+                               : (!ds.any_zero && same_sign);
+                const bool bound_safe =
+                    !need_bounded || (ds.all_zero && inv_finite) ||
+                    provably_bounded_for_scale(m, I, inv, std::abs(ds.sum));
                 if (ds.ok && ds.all_finite && std::isfinite(ds.sum) &&
-                    (same_sign || opt.fp_mode == FpMode::Fast)) {
+                    sign_safe && bound_safe) {
                   if (ds.all_zero) {
-                    // Exact boundary safety: every d(iv) == 0.0 -> omit term
-                    // completely (never form 0 * -inf = NaN).
+                    // Only reached when inv_finite is true: 0 * finite == 0.
                     ++local_folded;
                     continue;
                   }
                   if (ds.sum != 0.0) {
                     const double coeff = neg ? -ds.sum : ds.sum;
-                    local_hoisted.push_back({false, inv, coeff, op.flags});
+                    local_hoisted.push_back({false, inv, {}, coeff, op.flags});
                     ++local_folded;
                     continue;
                   }
@@ -8547,16 +8754,39 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
               if (cs.ok) {
                 const int64_t k_t = cs.true_count;
                 const int64_t k_f = N - k_t;
-                if (k_t > 0) {
-                  const double scale = neg ? -(double)k_t : (double)k_t;
-                  local_hoisted.push_back({false, inv_t, scale, op.flags});
+                bool c_safe = true;
+                if (opt.fp_mode == FpMode::Default) {
+                  if (k_t > 0 && k_f > 0) {
+                    const bool both_bounded =
+                        provably_bounded_for_scale(m, I, inv_t, (double)k_t) &&
+                        provably_bounded_for_scale(m, I, inv_f, (double)k_f);
+                    c_safe = is_split
+                                 ? both_bounded
+                                 : (both_bounded ||
+                                    provably_same_sign(m, I, inv_t, inv_f));
+                  } else if (is_split) {
+                    if (k_t > 0)
+                      c_safe =
+                          provably_bounded_for_scale(m, I, inv_t, (double)k_t);
+                    if (k_f > 0)
+                      c_safe =
+                          provably_bounded_for_scale(m, I, inv_f, (double)k_f);
+                  }
                 }
-                if (k_f > 0) {
-                  const double scale = neg ? -(double)k_f : (double)k_f;
-                  local_hoisted.push_back({false, inv_f, scale, op.flags});
+                if (c_safe) {
+                  if (k_t > 0) {
+                    const double scale = neg ? -(double)k_t : (double)k_t;
+                    local_hoisted.push_back(
+                        {false, inv_t, {}, scale, op.flags});
+                  }
+                  if (k_f > 0) {
+                    const double scale = neg ? -(double)k_f : (double)k_f;
+                    local_hoisted.push_back(
+                        {false, inv_f, {}, scale, op.flags});
+                  }
+                  ++local_folded;
+                  continue;
                 }
-                ++local_folded;
-                continue;
               }
             }
           }
@@ -8565,11 +8795,14 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           if (stage.of(t).kind != Stage::Gradient) {
             const DataEvalSummary ds = eval_data_expr(t, body_r, iv, lo, N);
             const bool same_sign = !(ds.any_pos && ds.any_neg);
+            const bool bound_safe =
+                !need_bounded ||
+                (std::abs(ds.sum) <= 1e300 && ds.max_abs * (double)N <= 1e300);
             if (ds.ok && ds.all_finite && std::isfinite(ds.sum) &&
-                (same_sign || opt.fp_mode == FpMode::Fast)) {
+                (same_sign || opt.fp_mode == FpMode::Fast) && bound_safe) {
               if (!ds.all_zero) {
                 const double val = neg ? -ds.sum : ds.sum;
-                local_hoisted.push_back({true, {}, val, op.flags});
+                local_hoisted.push_back({true, {}, {}, val, op.flags});
               }
               ++local_folded;
               continue;
@@ -8577,6 +8810,36 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           }
 
           residual.push_back(leaf);
+        }
+
+        if (!rule_a_terms.empty()) {
+          bool all_const = true;
+          double const_acc = 0.0;
+          for (size_t k = 0; k < rule_a_terms.size(); ++k) {
+            double c = 0.0;
+            if (!const_scalar(m, I, rule_a_terms[k].val, &c)) {
+              all_const = false;
+              break;
+            }
+            if (k == 0)
+              const_acc = rule_a_terms[k].neg ? -c : c;
+            else
+              const_acc =
+                  rule_a_terms[k].neg ? (const_acc - c) : (const_acc + c);
+          }
+          if (all_const) {
+            const double prod = (double)N * const_acc;
+            if (!(prod == 0.0 && !std::signbit(prod))) {
+              local_hoisted.push_back({true, {}, {}, prod, op.flags});
+            }
+          } else if (rule_a_terms.size() == 1) {
+            const double scale = rule_a_terms[0].neg ? -(double)N : (double)N;
+            local_hoisted.push_back(
+                {false, rule_a_terms[0].val, {}, scale, op.flags});
+          } else {
+            local_hoisted.push_back(
+                {false, {}, std::move(rule_a_terms), (double)N, op.flags});
+          }
         }
 
         if (local_folded > 0) {
@@ -8616,6 +8879,25 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
         continue;
       }
       ValueId term = ht.inv;
+      if (!ht.inv_terms.empty()) {
+        term = ht.inv_terms[0].val;
+        if (ht.inv_terms[0].neg) {
+          const ValueId nv = add_value(m, scalar_f64(is_var(term)));
+          pre.push_back(
+              add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Neg, {term}, {nv}));
+          term = nv;
+        }
+        for (size_t k = 1; k < ht.inv_terms.size(); ++k) {
+          const ValueId rhs = ht.inv_terms[k].val;
+          const ValueId nv =
+              add_value(m, scalar_f64(is_var(term) || is_var(rhs)));
+          const BinaryOp bop =
+              ht.inv_terms[k].neg ? BinaryOp::Sub : BinaryOp::Add;
+          pre.push_back(
+              add_op(m, OpKind::Binary, (uint16_t)bop, {term, rhs}, {nv}));
+          term = nv;
+        }
+      }
       if (ht.coeff == -1.0) {
         const ValueId nv = add_value(m, scalar_f64(is_var(term)));
         pre.push_back(

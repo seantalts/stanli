@@ -8637,10 +8637,13 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     pass_unroll_density_loops(m, fn, opt);
     stage("unroll_density_loops");
   }
+  int64_t hoist_table_bytes = 0;
+  int64_t hoist_eval_ops = 0;
   if (!forward_only) {
     pass_loop_data_tables(m, fn, opt);
     stage("loop_data_tables");
-    if (pass_loop_data_hoist_and_spec(m, fn, opt) > 0) {
+    if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
+                                      &hoist_eval_ops) > 0) {
       stage("loop_data_hoist_and_spec");
       pass_loop_data_tables(m, fn, opt);
       stage("loop_data_tables_post_hoist");
@@ -8722,7 +8725,8 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   const int n_inlined = pass_inline_stdlib_densities(m, fn, opt);
   stage("inline_stdlib_densities");
   if (n_inlined > 0) {
-    if (pass_loop_data_hoist_and_spec(m, fn, opt) > 0) {
+    if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
+                                      &hoist_eval_ops) > 0) {
       stage("loop_data_hoist_and_spec_post_stdlib");
       pass_const_fold_and_licm(m, fn, opt);
       pass_dce_and_cleanup(m, fn);
