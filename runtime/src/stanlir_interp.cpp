@@ -2816,8 +2816,16 @@ void ExecT<kBlk, kProf>::exec_adj_accum(const Op& op) {
       const int64_t lc = L(c), ld = LC(dst);
       const bool want = op.aux != 0;
       const double *cv = V(c), *sv = V(seed);
-      for (int64_t n = 0, len = L(seed); n < len; ++n)
-        if ((cv[lc == 1 ? 0 : n] != 0.0) == want) cd[ld == 1 ? 0 : n] += sv[n];
+      const int64_t len = L(seed);
+      if (ld == 1) {
+        double a = cd[0];
+        for (int64_t n = 0; n < len; ++n)
+          if ((cv[lc == 1 ? 0 : n] != 0.0) == want) a += sv[n];
+        cd[0] = a;
+        return;
+      }
+      for (int64_t n = 0; n < len; ++n)
+        if ((cv[lc == 1 ? 0 : n] != 0.0) == want) cd[n] += sv[n];
       return;
     }
     case AdjMode::UnaryRule: {

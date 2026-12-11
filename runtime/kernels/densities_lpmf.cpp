@@ -450,7 +450,81 @@ void bernoulli_native_fwd(KernelCtx& ctx) {
 void poisson_log_fwd(KernelCtx& ctx) {
   const Desc& alpha = ctx.in[0];
   const DensityMode mode = density_mode(ctx);
-  if (mode.elementwise || alpha.len == 1) {
+  const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata);
+  if (mode.elementwise) {
+    if (!mode.propto && norm != nullptr) {
+      static constexpr const char* function = "poisson_log_lpmf";
+      const int64_t N = ctx.out.len;
+      const bool one_a = alpha.len == 1;
+      const bool act = mode.is_active(0);
+      std::fill_n(ctx.scratch, static_cast<size_t>(2 * N), 0.0);
+      for (int64_t i = 0; i < N; ++i) {
+        const double a = alpha.data[one_a ? 0 : i];
+        stan::math::check_not_nan(function, "Log rate parameter", a);
+        const int ni = ctx.idata[i];
+        if (a == stan::math::INFTY ||
+            (a == stan::math::NEGATIVE_INFTY && ni != 0)) {
+          ctx.out.data[i] = stan::math::LOG_ZERO;
+          continue;
+        }
+        const double exp_a = std::exp(a);
+        double logp = ni * a;
+        logp -= exp_a;
+        logp -= norm->per_elem[static_cast<size_t>(i)];
+        ctx.out.data[i] = logp;
+        if (act) {
+          ctx.scratch[i] = ni - exp_a;
+          ctx.scratch[N + i] = 1.0;
+        }
+      }
+      return;
+    }
+    poisson_log_recorded_fwd(ctx);
+    return;
+  }
+  if (alpha.len == 1) {
+    if (!mode.propto && norm != nullptr) {
+      static constexpr const char* function = "poisson_log_lpmf";
+      if (ctx.n_idata == 1) {
+        const double a = alpha.data[0];
+        stan::math::check_not_nan(function, "Log rate parameter", a);
+        ctx.scratch[0] = 0.0;
+        ctx.scratch[1] = 0.0;
+        const int n0 = ctx.idata[0];
+        if (a == stan::math::INFTY ||
+            (a == stan::math::NEGATIVE_INFTY && n0 != 0)) {
+          ctx.out.data[0] = stan::math::LOG_ZERO;
+          return;
+        }
+        const double exp_a = std::exp(a);
+        double logp = n0 * a;
+        logp -= exp_a;
+        logp -= norm->per_elem[0];
+        ctx.out.data[0] = logp;
+        if (mode.is_active(0)) {
+          ctx.scratch[0] = n0 - exp_a;
+          ctx.scratch[1] = 1.0;
+        }
+        return;
+      }
+      const Eigen::Map<const Eigen::VectorXi> n(
+          ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));
+      sink s = sink_for_args(ctx, 1);
+      {
+        sink_scope active(s);
+        record_probability_call([&] {
+          return stan::math::poisson_log_lpmf<true>(n, rvar(alpha.data[0]));
+        });
+      }
+      double val = s.value;
+      if (val != stan::math::LOG_ZERO && ctx.n_idata > 0) val -= norm->sum;
+      ctx.out.data[0] = val;
+      if (!mode.is_active(0)) {
+        ctx.scratch[0] = 0.0;
+        ctx.scratch[1] = 0.0;
+      }
+      return;
+    }
     poisson_log_recorded_fwd(ctx);
     return;
   }
@@ -458,9 +532,11 @@ void poisson_log_fwd(KernelCtx& ctx) {
   const Eigen::Map<const Eigen::VectorXi> n(
       ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));
   const Eigen::Map<const Eigen::ArrayXd> alpha_val(alpha.data, alpha.len);
-  stan::math::check_consistent_sizes(function, "Random variable", n,
-                                     "Log rate parameter", alpha_val);
-  stan::math::check_nonnegative(function, "Random variable", n);
+  if (norm == nullptr) {
+    stan::math::check_consistent_sizes(function, "Random variable", n,
+                                       "Log rate parameter", alpha_val);
+    stan::math::check_nonnegative(function, "Random variable", n);
+  }
   stan::math::check_not_nan(function, "Log rate parameter", alpha_val);
   std::fill_n(ctx.scratch, static_cast<size_t>(alpha.len + 1), 0.0);
   ctx.out.data[0] = 0.0;
@@ -474,13 +550,18 @@ void poisson_log_fwd(KernelCtx& ctx) {
     }
   }
   const Eigen::ArrayXd exp_alpha = stan::math::exp(alpha_val);
+  const bool use_fast_sum = !mode.propto && norm != nullptr && norm->fast_mode;
   for (int64_t i = 0; i < alpha.len; ++i) {
     double term = n[i] == 0 ? 0.0 : n[i] * alpha.data[i];
     term -= exp_alpha[i];
-    if (!mode.propto) term -= stan::math::lgamma(n[i] + 1.0);
+    if (!mode.propto && !use_fast_sum)
+      term -= norm ? norm->per_elem[static_cast<size_t>(i)]
+                   : stan::math::lgamma(n[i] + 1.0);
     ctx.scratch[i] = term;
   }
-  ctx.out.data[0] = pairwise_sum(ctx.scratch, alpha.len);
+  double total = pairwise_sum(ctx.scratch, alpha.len);
+  if (use_fast_sum) total -= norm->sum;
+  ctx.out.data[0] = total;
   if (!active) {
     std::fill_n(ctx.scratch, static_cast<size_t>(alpha.len), 0.0);
     return;
@@ -495,7 +576,77 @@ void poisson_log_fwd(KernelCtx& ctx) {
 void poisson_fwd(KernelCtx& ctx) {
   const Desc& lambda = ctx.in[0];
   const DensityMode mode = density_mode(ctx);
-  if (mode.elementwise || lambda.len == 1) {
+  const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata);
+  if (mode.elementwise) {
+    if (!mode.propto && norm != nullptr) {
+      static constexpr const char* function = "poisson_lpmf";
+      const int64_t N = ctx.out.len;
+      const bool one_l = lambda.len == 1;
+      const bool act = mode.is_active(0);
+      std::fill_n(ctx.scratch, static_cast<size_t>(2 * N), 0.0);
+      for (int64_t i = 0; i < N; ++i) {
+        const double lam = lambda.data[one_l ? 0 : i];
+        stan::math::check_nonnegative(function, "Rate parameter", lam);
+        const int ni = ctx.idata[i];
+        if (std::isinf(lam) || (lam == 0.0 && ni != 0)) {
+          ctx.out.data[i] = stan::math::LOG_ZERO;
+          continue;
+        }
+        double logp = stan::math::multiply_log(ni, lam);
+        logp -= lam;
+        logp -= norm->per_elem[static_cast<size_t>(i)];
+        ctx.out.data[i] = logp;
+        if (act) {
+          ctx.scratch[i] = ni / lam - 1.0;
+          ctx.scratch[N + i] = 1.0;
+        }
+      }
+      return;
+    }
+    poisson_recorded_fwd(ctx);
+    return;
+  }
+  if (lambda.len == 1) {
+    if (!mode.propto && norm != nullptr) {
+      static constexpr const char* function = "poisson_lpmf";
+      if (ctx.n_idata == 1) {
+        const double lam = lambda.data[0];
+        stan::math::check_nonnegative(function, "Rate parameter", lam);
+        ctx.scratch[0] = 0.0;
+        ctx.scratch[1] = 0.0;
+        const int n0 = ctx.idata[0];
+        if (std::isinf(lam) || (lam == 0.0 && n0 != 0)) {
+          ctx.out.data[0] = stan::math::LOG_ZERO;
+          return;
+        }
+        double logp = stan::math::multiply_log(n0, lam);
+        logp -= lam;
+        logp -= norm->per_elem[0];
+        ctx.out.data[0] = logp;
+        if (mode.is_active(0)) {
+          ctx.scratch[0] = n0 / lam - 1.0;
+          ctx.scratch[1] = 1.0;
+        }
+        return;
+      }
+      const Eigen::Map<const Eigen::VectorXi> n(
+          ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));
+      sink s = sink_for_args(ctx, 1);
+      {
+        sink_scope active(s);
+        record_probability_call([&] {
+          return stan::math::poisson_lpmf<true>(n, rvar(lambda.data[0]));
+        });
+      }
+      double val = s.value;
+      if (val != stan::math::LOG_ZERO && ctx.n_idata > 0) val -= norm->sum;
+      ctx.out.data[0] = val;
+      if (!mode.is_active(0)) {
+        ctx.scratch[0] = 0.0;
+        ctx.scratch[1] = 0.0;
+      }
+      return;
+    }
     poisson_recorded_fwd(ctx);
     return;
   }
@@ -503,9 +654,11 @@ void poisson_fwd(KernelCtx& ctx) {
   const Eigen::Map<const Eigen::VectorXi> n(
       ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));
   const Eigen::Map<const Eigen::ArrayXd> lambda_val(lambda.data, lambda.len);
-  stan::math::check_consistent_sizes(function, "Random variable", n,
-                                     "Rate parameter", lambda_val);
-  stan::math::check_nonnegative(function, "Random variable", n);
+  if (norm == nullptr) {
+    stan::math::check_consistent_sizes(function, "Random variable", n,
+                                       "Rate parameter", lambda_val);
+    stan::math::check_nonnegative(function, "Random variable", n);
+  }
   stan::math::check_nonnegative(function, "Rate parameter", lambda_val);
   std::fill_n(ctx.scratch, static_cast<size_t>(lambda.len + 1), 0.0);
   ctx.out.data[0] = 0.0;
@@ -517,13 +670,18 @@ void poisson_fwd(KernelCtx& ctx) {
       return;
     }
   }
+  const bool use_fast_sum = !mode.propto && norm != nullptr && norm->fast_mode;
   for (int64_t i = 0; i < lambda.len; ++i) {
     double term = stan::math::multiply_log(n[i], lambda.data[i]);
     term -= lambda.data[i];
-    if (!mode.propto) term -= stan::math::lgamma(n[i] + 1.0);
+    if (!mode.propto && !use_fast_sum)
+      term -= norm ? norm->per_elem[static_cast<size_t>(i)]
+                   : stan::math::lgamma(n[i] + 1.0);
     ctx.scratch[i] = term;
   }
-  ctx.out.data[0] = pairwise_sum(ctx.scratch, lambda.len);
+  double total = pairwise_sum(ctx.scratch, lambda.len);
+  if (use_fast_sum) total -= norm->sum;
+  ctx.out.data[0] = total;
   if (!active) {
     std::fill_n(ctx.scratch, static_cast<size_t>(lambda.len), 0.0);
     return;
@@ -575,7 +733,7 @@ void with_int_group(const IntGroup& g, F&& f) {
 // drops every term.
 template <bool Logit>
 bool binomial_terms(KernelCtx& ctx, int64_t len, double* values,
-                    double* partials) {
+                    double* partials, bool skip_norm_in_loop = false) {
   static constexpr const char* function =
       Logit ? "binomial_logit_lpmf" : "binomial_lpmf";
   const IntGroups groups = binomial_groups(ctx);
@@ -585,13 +743,16 @@ bool binomial_terms(KernelCtx& ctx, int64_t len, double* values,
   const DensityMode mode = density_mode(ctx);
   const bool active = mode.is_active(0);
   const bool propto = mode.propto;
-  with_int_group(g1, [&](const auto& n) {
-    with_int_group(g2, [&](const auto& trials) {
-      stan::math::check_bounded(function, "Successes variable", n, 0, trials);
-      stan::math::check_nonnegative(function, "Population size parameter",
-                                    trials);
+  const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata);
+  if (norm == nullptr) {
+    with_int_group(g1, [&](const auto& n) {
+      with_int_group(g2, [&](const auto& trials) {
+        stan::math::check_bounded(function, "Successes variable", n, 0, trials);
+        stan::math::check_nonnegative(function, "Population size parameter",
+                                      trials);
+      });
     });
-  });
+  }
   const Eigen::Map<const Eigen::VectorXd> theta_vec(theta.data, theta.len);
   if constexpr (Logit) {
     stan::math::check_finite(function, "Probability parameter", theta_vec);
@@ -623,7 +784,9 @@ bool binomial_terms(KernelCtx& ctx, int64_t len, double* values,
     if constexpr (Logit) {
       if (!one_theta) logs(t);
       lp = n * la + (trials - n) * lb;
-      if (!propto) lp += stan::math::binomial_coefficient_log(trials, n);
+      if (!propto && !skip_norm_in_loop)
+        lp += norm ? norm->per_elem[static_cast<size_t>(i)]
+                   : stan::math::binomial_coefficient_log(trials, n);
       partial = n - trials * std::exp(la);
     } else {
       // Only the logs that the outcome uses.
@@ -631,7 +794,9 @@ bool binomial_terms(KernelCtx& ctx, int64_t len, double* values,
       const auto log1m_t = [&] {
         return one_theta ? lb : stan::math::log1m(t);
       };
-      if (!propto) lp += stan::math::binomial_coefficient_log(trials, n);
+      if (!propto && !skip_norm_in_loop)
+        lp += norm ? norm->per_elem[static_cast<size_t>(i)]
+                   : stan::math::binomial_coefficient_log(trials, n);
       if (trials != 0) {
         if (n == 0) {
           lp += trials * log1m_t();
@@ -669,29 +834,139 @@ void binomial_vector_fwd(KernelCtx& ctx) {
       Logit ? "binomial_logit_lpmf" : "binomial_lpmf";
   const IntGroups groups = binomial_groups(ctx);
   const Desc& theta = ctx.in[0];
-  const Eigen::Map<const Eigen::VectorXd> theta_vec(theta.data, theta.len);
-  with_int_group(groups.group[0], [&](const auto& n) {
-    with_int_group(groups.group[1], [&](const auto& trials) {
-      stan::math::check_consistent_sizes(function, "Successes variable", n,
-                                         "Population size parameter", trials,
-                                         "Probability parameter", theta_vec);
+  const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata);
+  if (norm == nullptr) {
+    const Eigen::Map<const Eigen::VectorXd> theta_vec(theta.data, theta.len);
+    with_int_group(groups.group[0], [&](const auto& n) {
+      with_int_group(groups.group[1], [&](const auto& trials) {
+        stan::math::check_consistent_sizes(function, "Successes variable", n,
+                                           "Population size parameter", trials,
+                                           "Probability parameter", theta_vec);
+      });
     });
-  });
+  }
   const int64_t len = theta.len;
   std::fill_n(ctx.scratch, static_cast<size_t>(len + 1), 0.0);
   thread_local std::vector<double> values;  // kept between calls
   if (static_cast<int64_t>(values.size()) < len)
     values.resize(static_cast<size_t>(len));
+  const bool use_fast_sum =
+      !density_mode(ctx).propto && norm != nullptr && norm->fast_mode;
   const bool active =
-      binomial_terms<Logit>(ctx, len, values.data(), ctx.scratch);
-  ctx.out.data[0] = pairwise_sum(values.data(), len);
+      binomial_terms<Logit>(ctx, len, values.data(), ctx.scratch, use_fast_sum);
+  double total = pairwise_sum(values.data(), len);
+  if (use_fast_sum && len > 0) total += norm->sum;
+  ctx.out.data[0] = total;
   if (active) ctx.scratch[len] = 1.0;
+}
+
+template <bool Logit>
+void binomial_scalar_cached_fwd(KernelCtx& ctx, const IntGroups& groups,
+                                const LpmfNormCache& norm) {
+  static constexpr const char* function =
+      Logit ? "binomial_logit_lpmf" : "binomial_lpmf";
+  const IntGroup& g1 = groups.group[0];
+  const IntGroup& g2 = groups.group[1];
+  const DensityMode mode = density_mode(ctx);
+  const double t = ctx.in[0].data[0];
+  if constexpr (Logit) {
+    stan::math::check_finite(function, "Probability parameter", t);
+  } else {
+    stan::math::check_bounded(function, "Probability parameter", t, 0.0, 1.0);
+  }
+  ctx.scratch[0] = 0.0;
+  ctx.scratch[1] = 0.0;
+  const int64_t len = std::max(g1.count, g2.count);
+  if (len == 1) {
+    const int n = g1.values[0];
+    const int trials = g2.values[0];
+    double lp = 0.0, partial = 0.0;
+    if constexpr (Logit) {
+      const double la = stan::math::log_inv_logit(t);
+      const double lb = stan::math::log1m_inv_logit(t);
+      lp = n * la + (trials - n) * lb + norm.per_elem[0];
+      partial = n - trials * std::exp(la);
+    } else {
+      lp = norm.per_elem[0];
+      if (trials != 0) {
+        if (n == 0) {
+          lp += trials * stan::math::log1m(t);
+          partial = -(trials / (1.0 - t));
+        } else if (n == trials) {
+          lp += n * std::log(t);
+          partial = n / t;
+        } else {
+          lp += n * std::log(t) + (trials - n) * stan::math::log1m(t);
+          partial = n / t - (trials - n) / (1.0 - t);
+        }
+      }
+    }
+    ctx.out.data[0] = lp;
+    if (mode.is_active(0)) {
+      ctx.scratch[0] = partial;
+      ctx.scratch[1] = 1.0;
+    }
+    return;
+  }
+  if constexpr (Logit) {
+    sink s = sink_for_args(ctx, 1);
+    {
+      sink_scope active(s);
+      with_int_group(g1, [&](const auto& n) {
+        with_int_group(g2, [&](const auto& N) {
+          record_probability_call([&] {
+            return stan::math::binomial_logit_lpmf<true>(n, N, rvar(t));
+          });
+        });
+      });
+    }
+    ctx.out.data[0] = s.value + norm.sum;
+    if (!mode.is_active(0)) {
+      ctx.scratch[0] = 0.0;
+      ctx.scratch[1] = 0.0;
+    }
+  } else {
+    const double log1m_t = stan::math::log1m(t);
+    double logp = norm.sum;
+    double sum_n = 0.0, sum_N = 0.0;
+    for (int64_t i = 0; i < len; ++i) {
+      const int ni = g1.at(i);
+      const int Ni = g2.at(i);
+      if (Ni != 0) {
+        if (ni == 0) {
+          logp += Ni * log1m_t;
+        } else if (ni == Ni) {
+          logp += ni * std::log(t);
+        } else {
+          logp += ni * std::log(t) + (Ni - ni) * log1m_t;
+        }
+      }
+      sum_n += ni;
+      sum_N += Ni;
+    }
+    ctx.out.data[0] = logp;
+    if (mode.is_active(0)) {
+      double partial = 0.0;
+      if (sum_N != 0.0) {
+        if (sum_n == 0.0)
+          partial = -(sum_N / (1.0 - t));
+        else if (sum_n == sum_N)
+          partial = sum_n / t;
+        else
+          partial = sum_n / t - (sum_N - sum_n) / (1.0 - t);
+      }
+      ctx.scratch[0] = partial;
+      ctx.scratch[1] = 1.0;
+    }
+  }
 }
 
 #define STANLI_BINOMIAL_FWD(fname, dist, logit)                        \
   void fname(KernelCtx& ctx) {                                         \
-    if (density_mode(ctx).elementwise) {                               \
-      if (ctx.out.len > 1) {                                           \
+    const DensityMode mode = density_mode(ctx);                        \
+    const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata);   \
+    if (mode.elementwise) {                                            \
+      if (ctx.out.len > 1 || (!mode.propto && norm != nullptr)) {      \
         binomial_elt_vector_fwd<logit>(ctx);                           \
         return;                                                        \
       }                                                                \
@@ -713,6 +988,10 @@ void binomial_vector_fwd(KernelCtx& ctx) {
       return;                                                          \
     }                                                                  \
     const IntGroups groups = binomial_groups(ctx);                     \
+    if (!mode.propto && norm != nullptr) {                             \
+      binomial_scalar_cached_fwd<logit>(ctx, groups, *norm);           \
+      return;                                                          \
+    }                                                                  \
     with_int_group(groups.group[0], [&](const auto& n) {               \
       with_int_group(groups.group[1], [&](const auto& N) {             \
         density_fwd_v<1, 3>(                                           \
@@ -735,12 +1014,34 @@ STANLI_BINOMIAL_FWD(binomial_logit_fwd, binomial_logit_lpmf, true)
 // arguments that behave like any other density's. Its integer groups are
 // the binomial's.
 void beta_binomial_fwd(KernelCtx& ctx) {
-  if (density_mode(ctx).elementwise) {
+  const DensityMode mode = density_mode(ctx);
+  const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata);
+  if (mode.elementwise) {
     // One value per element, as the binomials above: the observation
     // collapse (stanlir_collapse.cpp) asks for it.
     const IntGroups groups = binomial_groups(ctx);
     const IntGroup& g1 = groups.group[0];
     const IntGroup& g2 = groups.group[1];
+    if (!mode.propto && norm != nullptr) {
+      sink s;
+      const int64_t N = ctx.out.len;
+      s.len[0] = 1;
+      s.len[1] = 1;
+      sink_scope active(s);
+      for (int64_t i = 0; i < N; ++i) {
+        s.buf[0] = ctx.scratch + i;
+        s.buf[1] = ctx.scratch + N + i;
+        s.connected = ctx.scratch + 2 * N + i;
+        const double a = ctx.in[0].data[ctx.in[0].len == 1 ? 0 : i];
+        const double b = ctx.in[1].data[ctx.in[1].len == 1 ? 0 : i];
+        record_probability_call([&] {
+          return stan::math::beta_binomial_lpmf<true>(g1.at(i), g2.at(i),
+                                                      rvar(a), rvar(b));
+        });
+        ctx.out.data[i] = norm->per_elem[static_cast<size_t>(i)] + s.value;
+      }
+      return;
+    }
     density_fwd_elt<2, 2>(
         ctx,
         [&](int64_t n, const auto&... a) {
@@ -753,6 +1054,22 @@ void beta_binomial_fwd(KernelCtx& ctx) {
     return;
   }
   const IntGroups groups = binomial_groups(ctx);
+  if (!mode.propto && norm != nullptr &&
+      (norm->per_elem.size() == 1 || norm->fast_mode)) {
+    sink s = sink_for_args(ctx, 2);
+    {
+      sink_scope active(s);
+      with_int_group(groups.group[0], [&](const auto& n) {
+        with_int_group(groups.group[1], [&](const auto& N) {
+          bind_args_m<2, 3u, 0u>(ctx, [&](const auto&... a) {
+            return stan::math::beta_binomial_lpmf<true>(n, N, a...);
+          });
+        });
+      });
+    }
+    ctx.out.data[0] = norm->sum + s.value;
+    return;
+  }
   with_int_group(groups.group[0], [&](const auto& n) {
     with_int_group(groups.group[1], [&](const auto& N) {
       density_fwd_sum<2, 2, 0>(

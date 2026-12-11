@@ -133,13 +133,16 @@ void bernoulli_logit_glm_bwd(KernelCtx& ctx) { density_bwd<3>(ctx); }
 void poisson_log_glm_fwd(KernelCtx& ctx) {
   const GlmShape shape = glm_shape(ctx);
   Eigen::Map<const Eigen::VectorXi> y(ctx.idata, shape.outcomes);
+  const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata);
+  const bool use_cache =
+      !density_mode(ctx).propto && norm != nullptr && shape.outcomes > 0;
   sink s = sink_for_args(ctx, 3);
   sink_scope active(s);
   // propto drops -lgamma(y+1), which is constant in the parameters but is
   // 10.45 on a six-observation test -- a constant offset, not noise.
   const auto with_y = [&](const auto& X, const auto& outcome,
                           const auto& alpha) {
-    if (density_mode(ctx).propto)
+    if (density_mode(ctx).propto || use_cache)
       return stan::math::poisson_log_glm_lpmf<true>(outcome, X, alpha,
                                                     as_rvar(ctx.in[2]));
     return stan::math::poisson_log_glm_lpmf<false>(outcome, X, alpha,
@@ -161,7 +164,7 @@ void poisson_log_glm_fwd(KernelCtx& ctx) {
   glm_bind_x_alpha(ctx, [&](const auto& X, const auto& alpha) {
     return shape.scalar_y ? with_y(X, y(0), alpha) : with_y(X, y, alpha);
   });
-  ctx.out.data[0] = s.value;
+  ctx.out.data[0] = use_cache ? (-norm->sum + s.value) : s.value;
 }
 
 void poisson_log_glm_bwd(KernelCtx& ctx) { density_bwd<3>(ctx); }

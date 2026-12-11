@@ -614,6 +614,115 @@ struct Module {
   std::vector<Op> ops_;
 };
 
+// Primal inputs and outputs that a CallKernel's backward may read, given the
+// op's actual input activity (`kNeedsAdjoint` and `s.adjoint_mask`). Works on
+// both Forward CallKernel ops (inputs at 0..op.n_in-1) and Backward CallKernel
+// ops (original inputs at 0..op.law-1), so ReverseAd::plan_values,
+// ReverseAd::gen_kernel, and stanlir_verify share one contract.
+inline BackwardPrimalReads kernel_primal_reads(const Module& m, const Op& op,
+                                               const KernelSite& s) {
+  uint8_t in_mask = static_cast<uint8_t>(s.primal_read_mask & 0x3Fu);
+  uint8_t out_mask = static_cast<uint8_t>(s.primal_read_mask >> 6);
+  if (s.primal_reads) {
+    const BackwardPrimalReads r = s.primal_reads(s.variant);
+    in_mask = r.input_mask;
+    out_mask = r.output_mask;
+  }
+  const int n_fwd_in = is_backward_kernel_call(op.sub)
+                           ? static_cast<int>(op.law)
+                           : static_cast<int>(op.n_in);
+  uint8_t in_active = 0;
+  for (int k = 0; k < n_fwd_in && k < op.n_in && k < 6; ++k) {
+    const ValueId orig = m.in(op, k);
+    if (orig.valid() && orig.v < m.types.size() &&
+        m.type(orig).has(kNeedsAdjoint) && ((s.adjoint_mask >> k) & 1u) != 0) {
+      in_active |= static_cast<uint8_t>(1u << k);
+    }
+  }
+  // Dynamic-length sites read their extent/range bounds from inputs at or above
+  // dyn_extent_in inside apply_dynamic_length / live_product_cols.
+  const uint8_t dyn_keep =
+      (s.dyn_lengths != 0 && s.dyn_extent_in >= 0 && s.dyn_extent_in < 6)
+          ? static_cast<uint8_t>(
+                in_mask &
+                ~((1u << static_cast<unsigned>(s.dyn_extent_in)) - 1u))
+          : 0u;
+  if (s.primal_reads == nullptr &&
+      has_op_trait(s.opcode, op_trait::kBilinearPrimalReads) &&
+      ((s.dyn_lengths == 0 && n_fwd_in == 2) ||
+       (s.dyn_lengths != 0 && s.dyn_extent_in == 2))) {
+    in_mask = static_cast<uint8_t>(
+        (((in_active & 1u) ? 2u : 0u) | ((in_active & 2u) ? 1u : 0u)) |
+        dyn_keep);
+    out_mask = 0;
+  } else if (s.primal_reads == nullptr && s.dyn_lengths == 0) {
+    switch (s.opcode) {
+      case OP_DOT:
+        if (s.variant == 1) {
+          in_mask = (in_active & 1u) ? 1u : 0u;
+          out_mask = 0;
+        } else if (n_fwd_in == 2) {
+          in_mask = static_cast<uint8_t>(((in_active & 1u) ? 2u : 0u) |
+                                         ((in_active & 2u) ? 1u : 0u));
+          out_mask = 0;
+        }
+        break;
+      case OP_FMA:
+        if (n_fwd_in == 3) {
+          in_mask = static_cast<uint8_t>(((in_active & 1u) ? 2u : 0u) |
+                                         ((in_active & 2u) ? 1u : 0u));
+          out_mask = 0;
+        }
+        break;
+      case OP_DIV:
+        if (n_fwd_in == 2) {
+          if (in_active == 0) {
+            in_mask = 0;
+            out_mask = 0;
+          } else if ((in_active & 2u) == 0) {
+            in_mask = 2u;
+            out_mask = 0;
+          } else {
+            in_mask = (s.variant & kDivMatrixScalar) ? 2u : 3u;
+            out_mask = 1u;
+          }
+        }
+        break;
+      case OP_QUAD_FORM:
+      case OP_QUAD_FORM_SYM:
+        if (n_fwd_in == 2) {
+          in_mask = static_cast<uint8_t>(((in_active & 2u) ? 3u : 0u) |
+                                         ((in_active & 1u) ? 2u : 0u));
+          out_mask = 0;
+        }
+        break;
+      case OP_MDIVIDE_LEFT:
+      case OP_MDIVIDE_RIGHT:
+      case OP_MDIVIDE_LEFT_SPD:
+      case OP_MDIVIDE_RIGHT_SPD:
+      case OP_MDIVIDE_LEFT_TRI_LOW:
+      case OP_MDIVIDE_RIGHT_TRI_LOW:
+        if (n_fwd_in == 2) {
+          const bool left =
+              (s.opcode == OP_MDIVIDE_LEFT || s.opcode == OP_MDIVIDE_LEFT_SPD ||
+               s.opcode == OP_MDIVIDE_LEFT_TRI_LOW);
+          const uint8_t a_bit = left ? 1u : 2u;
+          if (in_active == 0) {
+            in_mask = 0;
+            out_mask = 0;
+          } else {
+            in_mask = a_bit;
+            out_mask = (in_active & a_bit) ? 1u : 0u;
+          }
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return BackwardPrimalReads{in_mask, out_mask};
+}
+
 // Whether operand k of a post-AD op is an unread primal placeholder (emitted
 // only to keep fixed operand positions, never read at runtime).
 inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
@@ -656,16 +765,10 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
     if (op.n_in < 2 * n || (op.n_in - 2 * n) % 2 != 0) return false;
     const int m_out = (static_cast<int>(op.n_in) - 2 * n) / 2;
     const KernelSite& s = m.sites[op.aux];
-    uint8_t in_mask = static_cast<uint8_t>(s.primal_read_mask & 0x3Fu);
-    uint8_t out_mask = static_cast<uint8_t>(s.primal_read_mask >> 6);
-    if (s.primal_reads) {
-      const BackwardPrimalReads r = s.primal_reads(s.variant);
-      in_mask = r.input_mask;
-      out_mask = r.output_mask;
-    }
-    if (k >= n && k < 2 * n) return ((in_mask >> (k - n)) & 1u) == 0;
+    const BackwardPrimalReads r = kernel_primal_reads(m, op, s);
+    if (k >= n && k < 2 * n) return ((r.input_mask >> (k - n)) & 1u) == 0;
     if (k >= 2 * n + m_out && k < 2 * n + 2 * m_out)
-      return ((out_mask >> (k - 2 * n - m_out)) & 1u) == 0;
+      return ((r.output_mask >> (k - 2 * n - m_out)) & 1u) == 0;
   }
   return false;
 }

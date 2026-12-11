@@ -91,6 +91,80 @@ void segment_sum_bwd(KernelCtx& ctx) {
       ctx.in_adj[0].data[k] += dout[r];
 }
 
+// OP_SLIDING_SUM: out[t] = sum(x[start0 + t .. start0 + t + W - 1]) for
+// t = 0..trip-1. idata = {start0, W, trip [, phase]}.
+// Low 4 bits of variant carry SumGrouping; bit 7 (0x80) enables Fast-mode
+// O(N) sliding window updates when W >= 8 and inputs are finite.
+void sliding_sum_fwd(KernelCtx& ctx) {
+  const int64_t start0 = ctx.idata[0];
+  const int64_t W = ctx.idata[1];
+  const int64_t trip = ctx.idata[2];
+  const double* x = ctx.in[0].data + start0;
+  double* out = ctx.out.data;
+  const bool fast = (ctx.variant & 0x80u) != 0;
+  if (fast && W >= 8 && trip >= 4) {
+    bool all_fin = true;
+    const int64_t span = trip + W - 1;
+    for (int64_t i = 0; i < span; ++i) all_fin &= std::isfinite(x[i]);
+    if (all_fin) {
+      double acc = 0.0;
+      for (int64_t j = 0; j < W; ++j) acc += x[j];
+      out[0] = acc;
+      for (int64_t t = 1; t < trip; ++t) {
+        acc += x[t + W - 1] - x[t - 1];
+        out[t] = acc;
+      }
+      return;
+    }
+  }
+  const SumGrouping grouping = (SumGrouping)(ctx.variant & 0x0Fu);
+  const int64_t phase = ctx.n_idata >= 4 ? ctx.idata[3] : 0;
+  if (grouping == SumGrouping::InOrder && W <= kPlainSumMax) {
+    for (int64_t t = 0; t < trip; ++t) {
+      const double* p = x + t;
+      double acc = 0.0;
+      for (int64_t j = 0; j < W; ++j) acc += p[j];
+      out[t] = acc;
+    }
+    return;
+  }
+  for (int64_t t = 0; t < trip; ++t)
+    out[t] = sum_grouped(x + t, W, grouping, phase);
+}
+
+void sliding_sum_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const int64_t start0 = ctx.idata[0];
+  const int64_t W = ctx.idata[1];
+  const int64_t trip = ctx.idata[2];
+  const double* dout =
+      ctx.out_adj_vec.data != nullptr ? ctx.out_adj_vec.data : &ctx.out_adj;
+  double* dx = ctx.in_adj[0].data + start0;
+  const int64_t span = trip + W - 1;
+  const bool fast = (ctx.variant & 0x80u) != 0;
+  if (fast && W >= 8 && trip >= 4) {
+    bool all_fin = true;
+    for (int64_t t = 0; t < trip; ++t) all_fin &= std::isfinite(dout[t]);
+    if (all_fin) {
+      double win = 0.0;
+      for (int64_t k = 0; k < span; ++k) {
+        if (k < trip) win += dout[k];
+        if (k >= W) win -= dout[k - W];
+        dx[k] += win;
+      }
+      return;
+    }
+  }
+  // Exact descending-trip accumulation order matching the rolled backward loop.
+  for (int64_t k = 0; k < span; ++k) {
+    const int64_t t_lo = k >= W ? k - W + 1 : 0;
+    const int64_t t_hi = k < trip ? k : trip - 1;
+    double s = dx[k];
+    for (int64_t t = t_hi; t >= t_lo; --t) s += dout[t];
+    dx[k] = s;
+  }
+}
+
 // OP_PROD_VEC: product of a vector/row-vector.
 // Bit 0 preserves the ascending scalar reduction selected by Eigen when the
 // source expression contains a strided matrix row. Bit 1 marks an active
@@ -619,7 +693,10 @@ void register_elementwise_kernels() {
   register_kernel(OP_SUM_VEC, Kernel{sum_vec_fwd, sum_vec_bwd, nullptr});
   register_kernel(OP_SEGMENT_SUM,
                   Kernel{segment_sum_fwd, segment_sum_bwd, nullptr});
-  register_kernel(OP_PROD_VEC, Kernel{prod_vec_fwd, prod_vec_bwd, nullptr});
+  register_kernel(OP_SLIDING_SUM,
+                  Kernel{sliding_sum_fwd, sliding_sum_bwd, nullptr});
+  register_kernel(OP_PROD_VEC, Kernel{prod_vec_fwd, prod_vec_bwd, nullptr,
+                                      nullptr, backward_reads_in0_only});
   register_kernel(OP_EXTREMA_VEC,
                   Kernel{extrema_vec_fwd, extrema_vec_bwd, extrema_scratch});
   register_kernel(
@@ -630,7 +707,8 @@ void register_elementwise_kernels() {
                                                set_index_inplace_bwd, nullptr});
   register_kernel(OP_SLICE, Kernel{slice_fwd, slice_bwd, nullptr});
   register_kernel(OP_DYNAMIC_SLICE,
-                  Kernel{dynamic_slice_fwd, dynamic_slice_bwd, nullptr});
+                  Kernel{dynamic_slice_fwd, dynamic_slice_bwd, nullptr, nullptr,
+                         backward_reads_in1_only});
   register_kernel(OP_SET_SLICE, Kernel{set_slice_fwd, set_slice_bwd, nullptr});
   register_kernel(OP_SET_SLICE_INPLACE, Kernel{set_slice_inplace_fwd,
                                                set_slice_inplace_bwd, nullptr});

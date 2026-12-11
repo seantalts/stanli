@@ -659,6 +659,95 @@ void test_compound_without_density_stays() {
   expect_count("arithmetic target adds", count(p, OpKind::TargetAdd), n);
 }
 
+void test_insert_chain_density_reroll() {
+  // 1) Partial contiguous Insert chain (Survey_model pattern):
+  //    vec[60] initialized to -inf, indices 10..59 written with
+  //    log(1/60) + binomial_lpmf(k | n, theta) (k has 5 elements).
+  {
+    constexpr int N = 60, Start = 10, M = N - Start;
+    const std::vector<int32_t> ks = {2, 4, 6, 8, 9};
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    const double log_p = -std::log((double)N);
+    const Prog before = build([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId theta = b.unary(UnaryOp::InvLogit, th);
+      std::vector<double> init_vals((size_t)N, neg_inf);
+      ValueId lp = b.constant_vec(init_vals);
+      for (int idx = Start; idx < N; ++idx) {
+        const int n_trials = idx + 1;
+        std::vector<int32_t> idata;
+        idata.push_back((int32_t)ks.size());
+        idata.insert(idata.end(), ks.begin(), ks.end());
+        idata.push_back(1);
+        idata.push_back(n_trials);
+        idata.push_back(2);  // second int group (n_trials) is scalar
+        KernelSite site;
+        if (!bind_kernel_site(OP_BINOMIAL_LPMF,
+                              DensityMode{0x1, false, false}.byte(), {1}, 1,
+                              std::move(idata), nullptr, &site))
+          throw std::runtime_error("no binomial_lpmf kernel");
+        site.adjoint_mask = 0x1;
+        const ValueId term = b.call_kernel(b.add_site(std::move(site)), {theta},
+                                           {Type::scalar()})[0];
+        const ValueId sum = b.binary(BinaryOp::Add, b.constant(log_p), term);
+        lp = b.insert(lp, {i32(b, idx)}, sum);
+      }
+      b.target_add(b.reduce(ReduceOp::LogSumExp, lp));
+    });
+    Prog after = before;
+    expect_count("partial density chain rewritten",
+                 pass_reroll_densities(after.m, after.fn), 1);
+    int64_t len = 0;
+    expect_count("partial density chain: one OP_BINOMIAL_LPMF",
+                 kernel_calls(after, OP_BINOMIAL_LPMF, &len), 1);
+    expect_count("partial density chain: elementwise len M*5", (int)len,
+                 M * (int)ks.size());
+    expect_count("partial density chain: one OP_SUM_ROWS",
+                 kernel_calls(after, OP_SUM_ROWS, &len), 1);
+    expect_count("partial density chain: one Insert (kInsertRun)",
+                 count(after, OpKind::Insert), 1);
+    check_parity("partial density insert chain", before, after,
+                 {{-1.2}, {0.0}, {0.8}}, 1e-12, 1e-12);
+  }
+  // 2) Full Insert chain of base_i + poisson_lpmf(y_i | rate_i):
+  //    collapses to 1 elementwise OP_POISSON_LPMF + 1 vector Add, 0 Inserts.
+  {
+    constexpr int N = 45;
+    const Prog before = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(N));
+      const ValueId rates = b.unary(UnaryOp::Exp, th);
+      ValueId lp = b.broadcast(b.constant(0.0), Type::vec(N));
+      for (int i = 0; i < N; ++i) {
+        KernelSite site;
+        if (!bind_kernel_site(OP_POISSON_LPMF,
+                              DensityMode{0x1, false, false}.byte(), {1}, 1,
+                              {(i * 3) % 7}, nullptr, &site))
+          throw std::runtime_error("no poisson_lpmf kernel");
+        site.adjoint_mask = 0x1;
+        const ValueId term =
+            b.call_kernel(b.add_site(std::move(site)),
+                          {b.extract(rates, {i32(b, i)})}, {Type::scalar()})[0];
+        const ValueId v = b.binary(BinaryOp::Add, b.constant(-0.1 * i), term);
+        lp = b.insert(lp, {i32(b, i)}, v);
+      }
+      b.target_add(b.reduce(ReduceOp::LogSumExp, lp));
+    });
+    Prog after = before;
+    expect_count("full density chain rewritten",
+                 pass_reroll_densities(after.m, after.fn), 1);
+    int64_t len = 0;
+    expect_count("full density chain: one OP_POISSON_LPMF",
+                 kernel_calls(after, OP_POISSON_LPMF, &len), 1);
+    expect_count("full density chain: elementwise len N", (int)len, N);
+    expect_count("full density chain: zero Inserts",
+                 count(after, OpKind::Insert), 0);
+    std::vector<double> pt((size_t)N);
+    for (int i = 0; i < N; ++i) pt[(size_t)i] = -0.5 + 0.04 * i;
+    check_parity("full density insert chain", before, after, {pt}, 1e-12,
+                 1e-12);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -674,6 +763,7 @@ int main() {
       {"compound_terms", test_compound_terms},
       {"compound_repeated_lanes", test_compound_repeated_lanes},
       {"compound_without_density_stays", test_compound_without_density_stays},
+      {"insert_chain_density_reroll", test_insert_chain_density_reroll},
   };
   for (const auto& c : cases) {
     const int before = failures;

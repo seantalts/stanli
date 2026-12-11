@@ -230,6 +230,7 @@ void div_fwd(KernelCtx& ctx) {
     out_a(ctx) = in_a(ctx, 0) / in_a(ctx, 1);  // elt_divide
 }
 void div_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data && !ctx.in_adj[1].data) return;
   const bool s0 = scal(ctx, 0), s1 = scal(ctx, 1);
   if (ctx.variant & kDivMatrixScalar) {
     const double inv = 1.0 / ctx.in[1].data[0];
@@ -253,10 +254,10 @@ void div_bwd(KernelCtx& ctx) {
     return;
   }
   if (ctx.out.len == 1) {
-    const double a = ctx.in[0].data[0];
     const double b = ctx.in[1].data[0];
     if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += ctx.out_adj / b;
     if (ctx.in_adj[1].data) {
+      const double a = ctx.in[0].data[0];
       const double b2 = b * b;
       ctx.in_adj[1].data[0] -= (std::isfinite(b2) && b2 != 0.0)
                                    ? ctx.out_adj * a / b2
@@ -267,10 +268,11 @@ void div_bwd(KernelCtx& ctx) {
   if (ctx.variant & kDivScalarLanes) {
     for (int64_t i = ctx.out.len; i-- > 0;) {
       const int64_t ai = s0 ? 0 : i, bi = s1 ? 0 : i;
-      const double a = ctx.in[0].data[ai], b = ctx.in[1].data[bi];
+      const double b = ctx.in[1].data[bi];
       const double seed = ctx.out_adj_vec.data[i];
       if (ctx.in_adj[0].data) ctx.in_adj[0].data[ai] += seed / b;
       if (ctx.in_adj[1].data) {
+        const double a = ctx.in[0].data[ai];
         const double b2 = b * b;
         ctx.in_adj[1].data[bi] -= (std::isfinite(b2) && b2 != 0.0)
                                       ? seed * a / b2
@@ -279,17 +281,22 @@ void div_bwd(KernelCtx& ctx) {
     }
     return;
   }
-  CMapA out_v(ctx.out.data, ctx.out.len);
   if (!s0 && !s1) {
+    if (!ctx.in_adj[1].data) {
+      for (int64_t i = 0; i < ctx.out.len; ++i)
+        ctx.in_adj[0].data[i] += ctx.out_adj_vec.data[i] / ctx.in[1].data[i];
+      return;
+    }
     for (int64_t i = 0; i < ctx.out.len; ++i) {
       double da, db;
       div_partials(ctx.out_adj_vec.data[i], ctx.in[1].data[i], ctx.out.data[i],
                    &da, &db);
       if (ctx.in_adj[0].data) ctx.in_adj[0].data[i] += da;
-      if (ctx.in_adj[1].data) ctx.in_adj[1].data[i] += db;
+      ctx.in_adj[1].data[i] += db;
     }
     return;
   }
+  CMapA out_v(ctx.out.data, ctx.out.len);
   if (ctx.in_adj[0].data) {
     if (s0) {
       for (int64_t i = 0; i < ctx.out.len; ++i)
@@ -949,9 +956,11 @@ void register_eltwise_kernels() {
                                        add_micro),
                      add_fwd_micro));
   register_kernel(
-      OP_SUB, with_fwd_micro(with_cached_micro(
-                                 Kernel{sub_fwd, sub_bwd, nullptr}, sub_micro),
-                             binary_fwd_micro<kFwdSub>));
+      OP_SUB,
+      with_fwd_micro(with_cached_micro(Kernel{sub_fwd, sub_bwd, nullptr,
+                                              nullptr, backward_reads_none},
+                                       sub_micro),
+                     binary_fwd_micro<kFwdSub>));
   register_kernel(
       OP_MUL, with_fwd_micro(with_cached_micro(
                                  Kernel{mul_fwd, mul_bwd, nullptr}, mul_micro),
@@ -964,42 +973,60 @@ void register_eltwise_kernels() {
   register_kernel(OP_GROUP_DOT, Kernel{group_dot_fwd, group_dot_bwd, nullptr});
   register_kernel(
       OP_NEG,
-      with_fwd_micro(
-          with_cached_micro(Kernel{negu_fwd, negu_bwd, nullptr}, neg_micro),
-          unary_fwd_micro<kFwdNeg>));
-  register_kernel(OP_EXPV, with_fwd_micro(Kernel{expv_fwd, expv_bwd, nullptr},
-                                          fn1_fwd_micro<expv_uval>));
-  register_kernel(OP_TANHV, Kernel{tanhv_fwd, tanhv_bwd, nullptr});
-  register_kernel(OP_CUMSUM, Kernel{cumsum_fwd, cumsum_bwd, nullptr});
-  register_kernel(OP_SORT_ASC, Kernel{sort_fwd<true>, sort_bwd, sort_scratch});
-  register_kernel(OP_SORT_DESC,
-                  Kernel{sort_fwd<false>, sort_bwd, sort_scratch});
-  register_kernel(OP_ORDERING, Kernel{ordering_fwd, ordering_bwd, nullptr});
+      with_fwd_micro(with_cached_micro(Kernel{negu_fwd, negu_bwd, nullptr,
+                                              nullptr, backward_reads_none},
+                                       neg_micro),
+                     unary_fwd_micro<kFwdNeg>));
+  register_kernel(OP_EXPV,
+                  with_fwd_micro(Kernel{expv_fwd, expv_bwd, nullptr, nullptr,
+                                        backward_reads_out0_only},
+                                 fn1_fwd_micro<expv_uval>));
+  register_kernel(OP_TANHV, Kernel{tanhv_fwd, tanhv_bwd, nullptr, nullptr,
+                                   backward_reads_in0_only});
+  register_kernel(OP_CUMSUM, Kernel{cumsum_fwd, cumsum_bwd, nullptr, nullptr,
+                                    backward_reads_none});
+  register_kernel(OP_SORT_ASC, Kernel{sort_fwd<true>, sort_bwd, sort_scratch,
+                                      nullptr, backward_reads_none});
+  register_kernel(OP_SORT_DESC, Kernel{sort_fwd<false>, sort_bwd, sort_scratch,
+                                       nullptr, backward_reads_none});
+  register_kernel(OP_ORDERING, Kernel{ordering_fwd, ordering_bwd, nullptr,
+                                      nullptr, backward_reads_none});
   register_kernel(OP_LOGV,
-                  with_cached_micro(Kernel{logv_fwd, logv_bwd, nullptr},
+                  with_cached_micro(Kernel{logv_fwd, logv_bwd, nullptr, nullptr,
+                                           backward_reads_in0_only},
                                     unary_fn_micro<logv_delta>));
   register_kernel(OP_INV_LOGIT,
                   with_cached_micro(Kernel{invlogit_fwd, invlogit_bwd, nullptr},
                                     unary_fn_micro<invlogit_delta>));
-  register_kernel(OP_SQRT, with_fwd_micro(Kernel{sqrtv_fwd, sqrtv_bwd, nullptr},
-                                          unary_fwd_micro<kFwdSqrt>));
-  register_kernel(OP_SQUARE,
-                  with_fwd_micro(with_cached_micro(
-                                     Kernel{squarev_fwd, squarev_bwd, nullptr},
-                                     unary_fn_micro<square_delta>),
-                                 unary_fwd_micro<kFwdSquare>));
-  register_kernel(OP_LOG1M,
-                  with_cached_micro(Kernel{log1mv_fwd, log1mv_bwd, nullptr},
-                                    unary_fn_micro<log1m_delta>));
-  register_kernel(OP_LOGIT, Kernel{logitv_fwd, logitv_bwd, nullptr});
-  register_kernel(OP_MEAN, Kernel{mean_fwd, mean_bwd, nullptr});
+  register_kernel(OP_SQRT,
+                  with_fwd_micro(Kernel{sqrtv_fwd, sqrtv_bwd, nullptr, nullptr,
+                                        backward_reads_out0_only},
+                                 unary_fwd_micro<kFwdSqrt>));
   register_kernel(
-      OP_SD, Kernel{dispersion_fwd<true>, dispersion_bwd, dispersion_scratch});
-  register_kernel(OP_VARIANCE, Kernel{dispersion_fwd<false>, dispersion_bwd,
-                                      dispersion_scratch});
-  register_kernel(OP_REP_VEC, Kernel{repv_fwd, repv_bwd, nullptr});
+      OP_SQUARE,
+      with_fwd_micro(with_cached_micro(Kernel{squarev_fwd, squarev_bwd, nullptr,
+                                              nullptr, backward_reads_in0_only},
+                                       unary_fn_micro<square_delta>),
+                     unary_fwd_micro<kFwdSquare>));
+  register_kernel(OP_LOG1M,
+                  with_cached_micro(Kernel{log1mv_fwd, log1mv_bwd, nullptr,
+                                           nullptr, backward_reads_in0_only},
+                                    unary_fn_micro<log1m_delta>));
+  register_kernel(OP_LOGIT, Kernel{logitv_fwd, logitv_bwd, nullptr, nullptr,
+                                   backward_reads_in0_only});
+  register_kernel(OP_MEAN, Kernel{mean_fwd, mean_bwd, nullptr, nullptr,
+                                  backward_reads_none});
+  register_kernel(
+      OP_SD, Kernel{dispersion_fwd<true>, dispersion_bwd, dispersion_scratch,
+                    nullptr, backward_reads_none});
+  register_kernel(OP_VARIANCE,
+                  Kernel{dispersion_fwd<false>, dispersion_bwd,
+                         dispersion_scratch, nullptr, backward_reads_none});
+  register_kernel(OP_REP_VEC, Kernel{repv_fwd, repv_bwd, nullptr, nullptr,
+                                     backward_reads_none});
   register_kernel(OP_REP_VEC_DYNAMIC,
-                  Kernel{repv_dynamic_fwd, repv_dynamic_bwd, nullptr});
+                  Kernel{repv_dynamic_fwd, repv_dynamic_bwd, nullptr, nullptr,
+                         backward_reads_in1_only});
 }
 
 namespace ir {
