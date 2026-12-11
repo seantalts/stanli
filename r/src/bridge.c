@@ -168,6 +168,8 @@ static __typeof__(stanli_sample_walnuts_stats_init)*
     p_sample_walnuts_stats_init;
 static __typeof__(stanli_pathfinder_inits_with_poll)*
     p_pathfinder_inits_with_poll;
+static __typeof__(stanli_pathfinder_mean_with_poll)*
+    p_pathfinder_mean_with_poll;
 static __typeof__(stanli_sampler_column_name)* p_sampler_column_name;
 static __typeof__(stanli_summary_stats)* p_summary_stats;
 static __typeof__(stanli_diagnose_text)* p_diagnose_text;
@@ -441,6 +443,8 @@ SEXP stanli_bridge_load(SEXP path) {
   BIND_OPTIONAL("stanli_sample_walnuts_stats_init",
                 p_sample_walnuts_stats_init);
   BIND("stanli_pathfinder_inits_with_poll", p_pathfinder_inits_with_poll);
+  BIND_OPTIONAL("stanli_pathfinder_mean_with_poll",
+                p_pathfinder_mean_with_poll);
   BIND("stanli_sampler_column_name", p_sampler_column_name);
   BIND("stanli_summary_stats", p_summary_stats);
   BIND("stanli_diagnose_text", p_diagnose_text);
@@ -1162,6 +1166,23 @@ static char* copy_text(const char* s) {
   return out;
 }
 
+static uint32_t check_uint32_seed(SEXP s, const char* name) {
+  if ((!isReal(s) && !isInteger(s)) || XLENGTH(s) != 1)
+    error("%s must be a single finite integer in [0, %u]", name, UINT32_MAX);
+  double v;
+  if (isInteger(s)) {
+    const int iv = INTEGER(s)[0];
+    if (iv == NA_INTEGER)
+      error("%s must be a single finite integer in [0, %u]", name, UINT32_MAX);
+    v = (double)iv;
+  } else {
+    v = REAL(s)[0];
+  }
+  if (!R_FINITE(v) || v < 0.0 || v > (double)UINT32_MAX || floor(v) != v)
+    error("%s must be a single finite integer in [0, %u]", name, UINT32_MAX);
+  return (uint32_t)v;
+}
+
 /* stanli_laplace_whiten. options is list(seed, max_outer, inner_iter,
  * pattern_tolerance, threshold, repair, clip, dense_pattern, dense_hessian)
  * in this order, and latent the 0-based index. The result's index vectors
@@ -1177,7 +1198,7 @@ SEXP stanli_r_laplace_whiten(SEXP m, SEXP q_start, SEXP latent, SEXP options) {
   const int64_t* iu = index_array(latent, "the latent index");
   stanli_laplace_whiten_opts o;
   p_laplace_whiten_opts_init(&o);
-  o.seed = (uint32_t)asInteger(VECTOR_ELT(options, 0));
+  o.seed = check_uint32_seed(VECTOR_ELT(options, 0), "seed");
   o.max_outer = asInteger(VECTOR_ELT(options, 1));
   o.inner_iter = asInteger(VECTOR_ELT(options, 2));
   o.pattern_tolerance = asReal(VECTOR_ELT(options, 3));
@@ -1369,6 +1390,98 @@ SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
       REAL(out)[c + (int64_t)nchain * j] = raw[(int64_t)c * n + j];
   UNPROTECT(1);
   return out;
+}
+
+static SEXP pathfinder_mean_via_inits(stanli_model* mm, uint32_t u_seed,
+                                      int cid, int ndraw, int64_t n) {
+  char err[4096];
+  err[0] = '\0';
+  int interrupted = 0;
+  SEXP out = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
+  double* raw = (double*)R_alloc((size_t)ndraw * (size_t)n, sizeof(double));
+  const int rc = p_pathfinder_inits_with_poll(
+      mm, u_seed, cid, ndraw, 1000, 25, 5, 2.0, raw, NULL, NULL, sample_poll,
+      NULL, &interrupted, err, sizeof err);
+  flush_messages();
+  if (rc != 0) {
+    UNPROTECT(1);
+    error("Pathfinder failed: %s", err[0] ? err : "unknown error");
+  }
+  if (interrupted) {
+    UNPROTECT(1);
+    return interrupted_result();
+  }
+  double* mean = REAL(out);
+  for (int64_t j = 0; j < n; ++j) mean[j] = 0.0;
+  int64_t n_finite = 0;
+  for (int c = 0; c < ndraw; ++c) {
+    int finite = 1;
+    for (int64_t j = 0; j < n; ++j) {
+      if (!R_FINITE(raw[(int64_t)c * n + j])) {
+        finite = 0;
+        break;
+      }
+    }
+    if (!finite) continue;
+    for (int64_t j = 0; j < n; ++j) mean[j] += raw[(int64_t)c * n + j];
+    ++n_finite;
+  }
+  if (n_finite == 0) {
+    UNPROTECT(1);
+    error(
+        "Pathfinder returned no finite draws; pass init to choose the "
+        "starting point");
+  }
+  for (int64_t j = 0; j < n; ++j) mean[j] /= (double)n_finite;
+  UNPROTECT(1);
+  return out;
+}
+
+SEXP stanli_r_pathfinder_mean(SEXP m, SEXP seed, SEXP num_draws,
+                              SEXP chain_id) {
+  require_loaded();
+  poll_reset();
+  stanli_model* mm = model_ptr(m);
+  const int ndraw = asInteger(num_draws);
+  if (ndraw <= 0) error("num_draws must be positive");
+  const int64_t n = p_n_unconstrained(mm);
+  const uint32_t u_seed = check_uint32_seed(seed, "seed");
+  const int cid = asInteger(chain_id);
+  if (p_pathfinder_mean_with_poll != NULL) {
+    char err[4096];
+    err[0] = '\0';
+    int interrupted = 0;
+    SEXP out = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
+    const int rc = p_pathfinder_mean_with_poll(
+        mm, u_seed, cid, ndraw, n > 0 ? REAL(out) : NULL, sample_poll, NULL,
+        &interrupted, err, sizeof err);
+    flush_messages();
+    if (rc != 0) {
+      UNPROTECT(1);
+      error("Pathfinder failed: %s", err[0] ? err : "unknown error");
+    }
+    if (interrupted) {
+      UNPROTECT(1);
+      return interrupted_result();
+    }
+    UNPROTECT(1);
+    return out;
+  }
+  /* Fallback for an older runtime without stanli_pathfinder_mean_with_poll. */
+  return pathfinder_mean_via_inits(mm, u_seed, cid, ndraw, n);
+}
+
+/* Exercises the older-runtime fallback directly for tests. */
+SEXP stanli_r_pathfinder_mean_fallback(SEXP m, SEXP seed, SEXP num_draws,
+                                       SEXP chain_id) {
+  require_loaded();
+  poll_reset();
+  stanli_model* mm = model_ptr(m);
+  const int ndraw = asInteger(num_draws);
+  if (ndraw <= 0) error("num_draws must be positive");
+  const int64_t n = p_n_unconstrained(mm);
+  const uint32_t u_seed = check_uint32_seed(seed, "seed");
+  return pathfinder_mean_via_inits(mm, u_seed, asInteger(chain_id), ndraw, n);
 }
 
 static void check_sample_opts(const stanli_sample_opts* o) {

@@ -353,12 +353,173 @@ void test_brms_probe_equals_dense(const char* name,
   stanli_model_free(m);
 }
 
+void test_iteration_limit_warnings() {
+  stanli_model* m = from_stan(centred_code, centred_data(12, 10));
+  if (!m) return;
+  const int64_t n = stanli_n_unconstrained(m);
+  const auto latent = latent_index(m, {"a"});
+  std::vector<double> start(n, 0.0);
+
+  stanli_laplace_whiten_opts o;
+  stanli_laplace_whiten_opts_init(&o);
+  o.max_outer = 1;
+  Built hit_outer;
+  build(hit_outer, m, start, latent, o);
+  expect_true("max_outer=1 builds: " + hit_outer.error, hit_outer.r != nullptr);
+  if (hit_outer.r) {
+    expect_true(
+        "max_outer=1 warns naming max_outer",
+        mentions(hit_outer, "max_outer") && mentions(hit_outer, "diag_e"));
+    expect_true("max_outer=1 does not warn on inner_iter",
+                !mentions(hit_outer, "inner_iter"));
+  }
+
+  stanli_laplace_whiten_opts_init(&o);
+  o.max_outer = 0;
+  o.inner_iter = 1;
+  Built hit_inner;
+  build(hit_inner, m, start, latent, o);
+  expect_true("inner_iter=1 builds: " + hit_inner.error,
+              hit_inner.r != nullptr);
+  if (hit_inner.r) {
+    expect_true(
+        "inner_iter=1 warns naming inner_iter",
+        mentions(hit_inner, "inner_iter") && mentions(hit_inner, "diag_e"));
+    expect_true("max_outer=0 does not warn on max_outer",
+                !mentions(hit_inner, "max_outer"));
+  }
+
+  stanli_model_free(m);
+}
+
+void test_pathfinder_mean() {
+  stanli_model* m = from_stan(centred_code, centred_data(12, 10));
+  if (!m) return;
+  const int64_t n = stanli_n_unconstrained(m);
+  const int num_draws = 1000;
+  std::vector<double> mean(n, 0.0);
+  char err[4096]{};
+  int interrupted = 0;
+  int rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, num_draws, mean.data(),
+                                            nullptr, nullptr, &interrupted, err,
+                                            sizeof err);
+  expect_true(std::string("stanli_pathfinder_mean_with_poll: ") + err,
+              rc == 0 && interrupted == 0);
+
+  std::vector<double> draws((size_t)num_draws * (size_t)n, 0.0);
+  rc =
+      stanli_run_pathfinder(m, 1u, 1, num_draws, draws.data(), nullptr, nullptr,
+                            nullptr, nullptr, nullptr, err, sizeof err);
+  expect_true(std::string("stanli_run_pathfinder: ") + err, rc == 0);
+  std::vector<double> ref(n, 0.0);
+  int64_t n_finite = 0;
+  for (int s = 0; s < num_draws; ++s) {
+    bool ok = true;
+    for (int64_t j = 0; j < n; ++j)
+      if (!std::isfinite(draws[(size_t)s * (size_t)n + (size_t)j])) ok = false;
+    if (!ok) continue;
+    for (int64_t j = 0; j < n; ++j)
+      ref[(size_t)j] += draws[(size_t)s * (size_t)n + (size_t)j];
+    ++n_finite;
+  }
+  expect_true("pathfinder_mean has at least one finite draw", n_finite > 0);
+  if (n_finite > 0) {
+    bool all_finite_and_equal = true;
+    for (int64_t j = 0; j < n; ++j) {
+      const double expected = ref[(size_t)j] / (double)n_finite;
+      if (!std::isfinite(mean[(size_t)j]) || !std::isfinite(expected) ||
+          mean[(size_t)j] != expected) {
+        all_finite_and_equal = false;
+        break;
+      }
+    }
+    expect_true("pathfinder_mean matches exact draw mean (finite, exact)",
+                all_finite_and_equal);
+  }
+
+  interrupted = 0;
+  rc = stanli_pathfinder_mean_with_poll(
+      m, 1u, 1, num_draws, mean.data(), [](void*) { return 1; }, nullptr,
+      &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean honours poll", rc == 0 && interrupted == 1);
+
+  // Null arguments and invalid counts/chain_id.
+  err[0] = '\0';
+  rc =
+      stanli_pathfinder_mean_with_poll(nullptr, 1u, 1, 10, mean.data(), nullptr,
+                                       nullptr, &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects null model",
+              rc != 0 && err[0] != '\0' && interrupted == 0);
+
+  err[0] = '\0';
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, 10, nullptr, nullptr, nullptr,
+                                        &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects null mean_out when n > 0",
+              rc != 0 && err[0] != '\0' && interrupted == 0);
+
+  err[0] = '\0';
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, 0, mean.data(), nullptr,
+                                        nullptr, &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects num_draws == 0",
+              rc != 0 && err[0] != '\0');
+
+  err[0] = '\0';
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, -5, mean.data(), nullptr,
+                                        nullptr, &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects negative num_draws",
+              rc != 0 && err[0] != '\0');
+
+  err[0] = '\0';
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, -1, 10, mean.data(), nullptr,
+                                        nullptr, &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean rejects negative chain_id",
+              rc != 0 && err[0] != '\0');
+
+  err[0] = '\0';
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, 0, 10, mean.data(), nullptr,
+                                        nullptr, &interrupted, err, sizeof err);
+  expect_true("pathfinder_mean accepts chain_id == 0", rc == 0);
+
+  stanli_model_free(m);
+
+  // Zero-parameter model (n == 0): succeeds cleanly with null mean_out.
+  stanli_model* empty_m =
+      from_stan("parameters {} generated quantities { real z = 1.0; }", "{}");
+  if (empty_m) {
+    err[0] = '\0';
+    interrupted = 0;
+    rc = stanli_pathfinder_mean_with_poll(empty_m, 1u, 1, 10, nullptr, nullptr,
+                                          nullptr, &interrupted, err,
+                                          sizeof err);
+    expect_true("pathfinder_mean succeeds cleanly on zero-parameter model",
+                rc == 0 && interrupted == 0);
+    stanli_model_free(empty_m);
+  }
+
+  // Service failure (model always rejects).
+  stanli_model* fail_m = from_stan(
+      "parameters { real x; } model { reject(\"always fails\"); }", "{}");
+  if (fail_m) {
+    double out = 0.0;
+    err[0] = '\0';
+    interrupted = 0;
+    rc = stanli_pathfinder_mean_with_poll(fail_m, 1u, 1, 10, &out, nullptr,
+                                          nullptr, &interrupted, err,
+                                          sizeof err);
+    expect_true("pathfinder_mean surfaces service failure",
+                rc != 0 && err[0] != '\0' && interrupted == 0);
+    stanli_model_free(fail_m);
+  }
+}
+
 }  // namespace
 
 int main() {
   if (!require_embedded_stanc("test_laplace_capi")) return 1;
   test_centred_model();
   test_saddle_repairs();
+  test_iteration_limit_warnings();
+  test_pathfinder_mean();
   test_brms_probe_equals_dense("s2_mm", {"z_1"});
   test_brms_probe_equals_dense("sw_re_slope", {"z_1"});
   test_brms_probe_equals_dense("i319_pois_re", {"z_1"});

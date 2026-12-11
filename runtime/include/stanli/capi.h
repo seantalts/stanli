@@ -1051,6 +1051,24 @@ int stanli_pathfinder_inits_with_poll(stanli_model* m, uint32_t seed,
                                       void* poll_user, int* interrupted,
                                       char* err, size_t err_len);
 
+/* Run single-path Pathfinder with CmdStan defaults and write the mean of its
+ * finite unconstrained draws into `mean_out` (length n_unconstrained). Shared
+ * by R and Python laplace_whiten so both compute the exact same starting point
+ * without transferring the full draw matrix or diverging in summation order.
+ *
+ * Non-finite filtering is whole-row: any draw with at least one non-finite
+ * coordinate is excluded from the mean, and zero finite draws fails with a
+ * nonzero return code. `poll`, when non-null, is asked periodically; a nonzero
+ * answer abandons the run, returning 0 with `*interrupted` set to 1. `mean_out`
+ * is written and valid only when the function returns 0, `*interrupted` is 0,
+ * and `n_unconstrained > 0`. */
+int stanli_pathfinder_mean_with_poll(stanli_model* m, uint32_t seed,
+                                     int chain_id, int num_draws,
+                                     double* mean_out,
+                                     stanli_sample_poll_cb poll,
+                                     void* poll_user, int* interrupted,
+                                     char* err, size_t err_len);
+
 /* ---- fixed_param, Laplace, Pathfinder, ADVI -------------------------------
  *
  * Stan's own services for its other inference algorithms. They share a

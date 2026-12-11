@@ -313,3 +313,73 @@ test_that("a whitened hierarchical model samples to the default posterior", {
     numeric(1))
   expect_lt(max(gap), 0.15)
 })
+
+test_that("laplace_whiten warns when mode search hits max_outer or inner_iter", {
+  skip_without_whiten()
+  m <- centred_model()
+  n <- m$n_unconstrained
+  expect_warning(
+    laplace_whiten(m, init = numeric(n), max_outer = 1L),
+    "max_outer.*diag_e"
+  )
+  expect_warning(
+    laplace_whiten(m, init = numeric(n), max_outer = 0L, inner_iter = 1L),
+    "inner_iter.*diag_e"
+  )
+  expect_no_warning(laplace_whiten(m, seed = 3))
+})
+
+test_that("laplace_whiten validates uint32 seeds and passes large seeds through", {
+  skip_without_whiten()
+  m <- centred_model()
+  n <- m$n_unconstrained
+  iu0 <- as.double(3:14 - 1L)
+
+  bad_seeds <- list(-1, -1L, NA, NA_real_, NA_integer_, NaN, Inf, -Inf, 1.5,
+                    numeric(0), integer(0), c(1, 2), "1", TRUE, NULL,
+                    4294967296, 1e20)
+  for (s in bad_seeds) {
+    expect_error(laplace_whiten(m, init = numeric(n), seed = s), "seed")
+    expect_error(laplace_whiten(m, seed = s), "seed")
+    expect_error(
+      .Call("stanli_r_pathfinder_mean", m$ptr, s, 100L, 1L, PACKAGE = "stanli"),
+      "seed"
+    )
+    opts <- list(s, 1L, 10L, 1e-6, 1e-6, 0L, 1e-8, FALSE, FALSE)
+    expect_error(
+      .Call("stanli_r_laplace_whiten", m$ptr, numeric(n), iu0, opts,
+            PACKAGE = "stanli"),
+      "seed"
+    )
+  }
+
+  for (s in list(0, 0L, 2147483648, 4294967295)) {
+    expect_no_warning(out <- laplace_whiten(m, seed = s))
+    expect_true(all(is.finite(out$report$q_hat)))
+  }
+
+  # Two distinct seeds above INT_MAX must actually produce different Pathfinder
+  # starting points (proving the full uint32 seed is passed through).
+  a <- laplace_whiten(m, seed = 3000000000)
+  b <- laplace_whiten(m, seed = 3000000001)
+  expect_true(all(is.finite(a$report$q_hat)) && all(is.finite(b$report$q_hat)))
+  expect_false(isTRUE(all.equal(a$report$theta_start, b$report$theta_start,
+                                tolerance = 0)))
+})
+
+test_that("stanli_r_pathfinder_mean older-runtime fallback matches C API", {
+  skip_without_whiten()
+  m <- centred_model()
+  for (s in c(3, 3000000000)) {
+    direct <- .Call("stanli_r_pathfinder_mean", m$ptr, s, 1000L, 1L,
+                    PACKAGE = "stanli")
+    fallback <- .Call("stanli_r_pathfinder_mean_fallback", m$ptr, s, 1000L, 1L,
+                      PACKAGE = "stanli")
+    expect_identical(fallback, direct)
+  }
+  expect_error(
+    .Call("stanli_r_pathfinder_mean_fallback", m$ptr, -1, 100L, 1L,
+          PACKAGE = "stanli"),
+    "seed"
+  )
+})

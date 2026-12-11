@@ -81,6 +81,7 @@ EXPORTS
   stanli_run_pathfinder
   stanli_pathfinder_inits
   stanli_pathfinder_inits_with_poll
+  stanli_pathfinder_mean_with_poll
   stanli_n_constrained
   stanli_constrained_name
   stanli_n_param_blocks

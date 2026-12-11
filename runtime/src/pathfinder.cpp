@@ -366,4 +366,29 @@ double pareto_khat(std::vector<double> log_ratios) {
          prior_weight * 0.5 / (N + prior_weight);
 }
 
+int64_t finite_draw_mean(const std::vector<std::vector<double>>& draws,
+                         int64_t n, double* mean_out) {
+  std::vector<double> sum((size_t)n, 0.0);
+  int64_t n_finite = 0;
+  for (const auto& draw : draws) {
+    if ((int64_t)draw.size() != n)
+      throw std::runtime_error("pathfinder returned a draw of the wrong size");
+    bool finite = true;
+    for (int64_t j = 0; j < n; ++j) {
+      if (!std::isfinite(draw[(size_t)j])) {
+        finite = false;
+        break;
+      }
+    }
+    if (!finite) continue;
+    for (int64_t j = 0; j < n; ++j) sum[(size_t)j] += draw[(size_t)j];
+    ++n_finite;
+  }
+  if (n_finite > 0 && n > 0) {
+    for (int64_t j = 0; j < n; ++j)
+      mean_out[j] = sum[(size_t)j] / (double)n_finite;
+  }
+  return n_finite;
+}
+
 }  // namespace stanli

@@ -130,6 +130,13 @@ struct PathfinderResult {
 PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
                                 const PathObserver& observe = {});
 
+// Compute the mean of draws whose coordinates are all finite (whole-row
+// filtering). Returns the count of finite rows (0 if none) and writes the
+// mean into `mean_out` when `n > 0` and at least one finite row exists.
+// Throws std::runtime_error if any draw row has size != n.
+int64_t finite_draw_mean(const std::vector<std::vector<double>>& draws,
+                         int64_t n, double* mean_out);
+
 // Zhang & Stephens (2009) profile-likelihood fit of a generalized Pareto
 // to the largest min(0.2 S, 3 sqrt(S)) of `log_ratios`, returning the
 // shape. NaN when there are too few points to fit. This is the tail

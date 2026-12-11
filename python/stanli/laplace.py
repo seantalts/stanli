@@ -15,14 +15,11 @@ import numpy as np
 from . import _lib, _dptr, _native_output, _interruptible, _SamplePollCallback
 from . import _experimental, _LAPLACE_WHITENING_ADVICE
 
-_PATH_CB = ctypes.CFUNCTYPE(None, ctypes.c_int32, ctypes.c_double,
-                            ctypes.c_void_p)
-_lib.stanli_run_pathfinder.restype = ctypes.c_int
-_lib.stanli_run_pathfinder.argtypes = [
+_lib.stanli_pathfinder_mean_with_poll.restype = ctypes.c_int
+_lib.stanli_pathfinder_mean_with_poll.argtypes = [
     ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-    ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-    ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-    _PATH_CB, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    ctypes.POINTER(ctypes.c_double), _SamplePollCallback, ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t]
 
 _REPAIRS = {"abs": 0, "abs_dense": 1, "clip": 2}
 
@@ -161,27 +158,25 @@ def _block_index(model, latent):
 
 
 def _pathfinder_mean(model, seed, n):
-    with model._lock:
-        num_draws = max(1000, min(20 * n, 20000, 25_000_000 // n))
-        draws = np.empty((num_draws, n))
-        lp = np.empty(num_draws)
-        lp_approx = np.empty(num_draws)
-        summary = np.empty(4)
-        err = ctypes.create_string_buffer(4096)
-        callback = _PATH_CB(lambda *_: None)
+    num_draws = max(1000, min(20 * n, 20000, 25_000_000 // n))
+    mean = np.empty(n, dtype=np.float64)
+    err = ctypes.create_string_buffer(4096)
+
+    def call(poll, interrupted):
         with _native_output():
-            rc = _lib.stanli_run_pathfinder(
-                model._handle, seed, 1, num_draws, _dptr(draws), _dptr(lp),
-                _dptr(lp_approx), _dptr(summary), callback, None, err,
-                len(err))
+            return _lib.stanli_pathfinder_mean_with_poll(
+                model._handle, seed, 1, num_draws, _dptr(mean), poll, None,
+                interrupted, err, len(err))
+
+    with model._lock:
+        rc = _interruptible(call)
     if rc != 0:
-        raise RuntimeError("Pathfinder failed (" + err.value.decode()
+        msg = err.value.decode(errors="replace")
+        if "pass init" in msg:
+            raise RuntimeError(msg)
+        raise RuntimeError("Pathfinder failed (" + msg
                            + "); pass init= to choose the starting point")
-    draws = draws[np.all(np.isfinite(draws), axis=1)]
-    if not len(draws):
-        raise RuntimeError("Pathfinder returned no finite draws; pass init= "
-                           "to choose the starting point")
-    return draws.mean(0)
+    return mean
 
 
 def _run(model, q_start, iu, opts):
@@ -296,8 +291,11 @@ def laplace_whiten(model, latent=None, *, init=None, seed=1, max_outer=60,
     5. Call ``model.whiten(q_hat, perm, L, lowrank=...)``.
 
     Run the whitened model with ``metric="unit_e"`` and step-size-only
-    adaptation (``adapt_metric=False``); a short warmup is enough. Needs
-    scipy.
+    adaptation (``adapt_metric=False``); a short warmup is enough. If the
+    mode search stops at ``max_outer`` (or ``inner_iter``) without converging,
+    the builder warns: raise that limit, or sample the whitened model with
+    ``metric="diag_e"`` and metric adaptation enabled (``adapt_metric=True``).
+    Needs scipy.
 
     `init` is an unconstrained starting point that replaces Pathfinder.
     `keep_precision` stores the repaired Q' on the report as a dense array.
