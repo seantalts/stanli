@@ -6368,10 +6368,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             && (o.law & LOOP_PUSH_TRIP) == 0
             && carried.is_empty()
             && self.peel
-            && !(lr.0 == lr.1 && hr.0 == hr.1 && (hr.0 as i128 - lr.0 as i128 + 1) < 64)
-            && self.try_lower_for_block(oi, o, body, args[0], lo, trip, iv_range)?
+            && self.try_lower_for_block(oi, o, body, args[0], lo, trip, lr, hr, iv_range)?
         {
-            // Lowered as 64-lane SIMD blocks + scalar epilogue.
+            // Lowered as SIMD F64X2 (register-fused or 64-lane SoA) + scalar epilogue.
         } else {
             self.kill_written(&[body]);
             let ahead = f64_pushes(self.m, body);
@@ -7609,11 +7608,22 @@ impl<'a, 'b> Lower<'a, 'b> {
         iv_val: u32,
         lo: Value,
         trip: Value,
+        lr: (i64, i64),
+        hr: (i64, i64),
         iv_range: (i64, i64),
     ) -> Result<bool, Fail> {
         let Some(plan) = self.analyze_block_simd(body, iv_val) else {
             return Ok(false);
         };
+        if !plan.has_block_callout && !plan.has_indirect_extract && !plan.has_check_index {
+            if lr.0 == lr.1 && hr.0 == hr.1 && (hr.0 as i128 - lr.0 as i128 + 1) < 4 {
+                return Ok(false);
+            }
+            return self.lower_for_block_reg_fused(body, iv_val, lo, trip, iv_range, &plan);
+        }
+        if lr.0 == lr.1 && hr.0 == hr.1 && (hr.0 as i128 - lr.0 as i128 + 1) < 64 {
+            return Ok(false);
+        }
         if plan.uses_adj {
             self.uses_adj = true;
         }
@@ -7823,8 +7833,28 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.st(c, Ix::C(0), next);
                 }
             } else {
-                // Group by unique dst cell for clean register-held accumulation,
-                // while preserving exact op order within each lane.
+                // Hold each unique outer shadow cell (and its comp cell) in SSA
+                // variables across the 64-lane flush loop instead of reloading
+                // frame.adj on every lane.
+                let mut dst_to_idx: HashMap<u32, usize> = HashMap::default();
+                let mut dst_mem: Vec<(Mem, Option<Mem>, Variable, Option<Variable>)> = Vec::new();
+                for sw in &plan.shadow_writes {
+                    if let std::collections::hash_map::Entry::Vacant(e) = dst_to_idx.entry(sw.dst) {
+                        let c = self.cell(sw.op_idx, &self.m.ops[sw.op_idx as usize], sw.dst)?;
+                        let ec = sw.compensated.then(|| self.comp_cell_of(sw.dst)).flatten();
+                        let sv = self.b.declare_var(F64);
+                        let s0 = self.ld(c, Ix::C(0));
+                        self.b.def_var(sv, s0);
+                        let ev = ec.map(|ecm| {
+                            let v = self.b.declare_var(F64);
+                            let e0 = self.ld(ecm, Ix::C(0));
+                            self.b.def_var(v, e0);
+                            v
+                        });
+                        e.insert(dst_mem.len());
+                        dst_mem.push((c, ec, sv, ev));
+                    }
+                }
                 let n512 = self.iconst(512);
                 self.step_loop(n512, 8, &mut |l, boff| {
                     let Ix::D(boff) = boff else { unreachable!() };
@@ -7832,19 +7862,29 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let sp = l.b.ins().stack_addr(PTR, shadow_slots[k], 0);
                         let p = l.b.ins().iadd(sp, boff);
                         let x = l.b.ins().load(F64, mem().with_aligned(true), p, 0);
-                        let c = l.cell(sw.op_idx, &l.m.ops[sw.op_idx as usize], sw.dst)?;
-                        if sw.compensated {
-                            if let Some(ec) = l.comp_cell_of(sw.dst) {
-                                l.fold_add(c, ec, Ix::C(0), x);
-                            } else {
-                                l.acc(c, Ix::C(0), x);
-                            }
+                        let di = dst_to_idx[&sw.dst];
+                        let (_, _, sv, ev) = dst_mem[di];
+                        let s = l.b.use_var(sv);
+                        if let Some(ev) = ev {
+                            let e = l.b.use_var(ev);
+                            let (ns, ne) = l.two_sum_step(s, x, e);
+                            l.b.def_var(sv, ns);
+                            l.b.def_var(ev, ne);
                         } else {
-                            l.acc(c, Ix::C(0), x);
+                            let ns = l.b.ins().fadd(s, x);
+                            l.b.def_var(sv, ns);
                         }
                     }
                     Ok(())
                 })?;
+                for (c, ec, sv, ev) in dst_mem {
+                    let sf = self.b.use_var(sv);
+                    self.st(c, Ix::C(0), sf);
+                    if let (Some(ecm), Some(ev)) = (ec, ev) {
+                        let ef = self.b.use_var(ev);
+                        self.st(ecm, Ix::C(0), ef);
+                    }
+                }
             }
         }
 
@@ -7913,6 +7953,913 @@ impl<'a, 'b> Lower<'a, 'b> {
 
         self.b.switch_to_block(after);
         Ok(true)
+    }
+
+    /// Register-fused `F64X2` loop for `FOR_BLOCK` bodies that have no
+    /// `BLOCK_*` math callouts, no indirect `Extract`, and no `CheckIndex`.
+    /// Zero 512-byte stack tiles: every body value and body-local adjoint cell
+    /// stays in `F64X2` SSA registers, and `lp` + outer scalar shadows stay in
+    /// `F64` (or `F64X2` in `fast_mode`) SSA variables across the whole loop.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_for_block_reg_fused(
+        &mut self,
+        body: u32,
+        iv_val: u32,
+        lo: Value,
+        trip: Value,
+        iv_range: (i64, i64),
+        plan: &BlockSimdPlan,
+    ) -> Result<bool, Fail> {
+        if plan.uses_adj {
+            self.uses_adj = true;
+        }
+        self.kill_written(&[body]);
+
+        // pairs = trip & !1 (even count), tail = trip & 1 (0 or 1).
+        let mask_even = self.iconst(!1i64);
+        let pairs = self.b.ins().band(trip, mask_even);
+        let one_i = self.iconst(1);
+        let tail = self.b.ins().band(trip, one_i);
+
+        let check_blk = self.b.create_block();
+        let scalar_full = self.b.create_block();
+        let vec_prep = self.b.create_block();
+        let vec_head = self.b.create_block();
+        let vec_body = self.b.create_block();
+        let cold_replay = self.b.create_block();
+        let vec_done = self.b.create_block();
+        let tail_blk = self.b.create_block();
+        let sync_iv = self.b.create_block();
+        let after = self.b.create_block();
+        self.b.set_cold_block(scalar_full);
+        self.b.set_cold_block(cold_replay);
+
+        let zero_i = self.iconst(0);
+        let has_pairs = self.b.ins().icmp(IntCC::SignedGreaterThan, pairs, zero_i);
+        self.b
+            .ins()
+            .brif(has_pairs, check_blk, &[], scalar_full, &[]);
+
+        // Hoist bounds check for all contiguous Extract / AdjAccum::Index ONCE
+        // for the entire [lo + off, lo + off + pairs) range.
+        self.b.switch_to_block(check_blk);
+        for &(base_v, off) in &plan.contig_checks {
+            let blen = self.len(base_v);
+            let first = if off == 0 {
+                lo
+            } else {
+                self.b.ins().iadd_imm_s(lo, off)
+            };
+            let blen_v = self.iconst(blen);
+            let end = self.b.ins().iadd(first, pairs);
+            let neg_first = self.b.ins().icmp(IntCC::SignedLessThan, first, zero_i);
+            let oob_end = self.b.ins().icmp(IntCC::SignedGreaterThan, end, blen_v);
+            let bad = self.b.ins().bor(neg_first, oob_end);
+            let ok = self.b.create_block();
+            self.b.ins().brif(bad, scalar_full, &[], ok, &[]);
+            self.b.switch_to_block(ok);
+        }
+        self.b.ins().jump(vec_prep, &[]);
+
+        // Scalar fallback for trip < 2 or out-of-bounds contiguous slice.
+        self.b.switch_to_block(scalar_full);
+        self.counted_loop(trip, body, &mut |l, t| {
+            let i = l.b.ins().iadd(lo, t);
+            let fi = l.i_to_f(i);
+            l.st_int(iv_val, i, fi, iv_range);
+            let _ = l.region(body)?;
+            Ok(())
+        })?;
+        self.b.ins().jump(after, &[]);
+
+        // Prepare register-held accumulators and hoisted splats.
+        self.b.switch_to_block(vec_prep);
+        let lp_at = self.o.lp as i32;
+        let comp_at = self.o.lp_comp as i32;
+        let has_lp = !plan.target_adds.is_empty();
+        let lp_any_comp = plan.target_adds.iter().any(|&(_, c)| c);
+        let lp_fast = self.fast_mode && !lp_any_comp;
+        let lp_var = self.b.declare_var(F64);
+        let lp_comp_var = self.b.declare_var(F64);
+        let lp_vec_var = self.b.declare_var(F64X2);
+        let fzero = self.fconst(0.0);
+        let vzero = self.b.ins().splat(F64X2, fzero);
+        if has_lp {
+            let lp0 = self.b.ins().load(F64, mem(), self.frame, lp_at);
+            self.b.def_var(lp_var, lp0);
+            if lp_any_comp {
+                let c0 = self.b.ins().load(F64, mem(), self.frame, comp_at);
+                self.b.def_var(lp_comp_var, c0);
+            }
+            if lp_fast {
+                self.b.def_var(lp_vec_var, vzero);
+            }
+        }
+
+        // Unique outer scalar shadows held in SSA variables across the loop.
+        let mut sh_dst_idx: HashMap<u32, usize> = HashMap::default();
+        let mut sh_info = Vec::new();
+        for sw in &plan.shadow_writes {
+            if let std::collections::hash_map::Entry::Vacant(e) = sh_dst_idx.entry(sw.dst) {
+                let c = self.cell(sw.op_idx, &self.m.ops[sw.op_idx as usize], sw.dst)?;
+                let ec = sw.compensated.then(|| self.comp_cell_of(sw.dst)).flatten();
+                let sv = self.b.declare_var(F64);
+                let s0 = self.ld(c, Ix::C(0));
+                self.b.def_var(sv, s0);
+                let ev = ec.map(|ecm| {
+                    let v = self.b.declare_var(F64);
+                    let e0 = self.ld(ecm, Ix::C(0));
+                    self.b.def_var(v, e0);
+                    v
+                });
+                let vv = (self.fast_mode && !sw.compensated).then(|| {
+                    let v = self.b.declare_var(F64X2);
+                    self.b.def_var(v, vzero);
+                    v
+                });
+                e.insert(sh_info.len());
+                sh_info.push((c, ec, sv, ev, vv));
+            }
+        }
+        let mut op_to_sh: HashMap<(u32, u32), usize> = HashMap::default();
+        for sw in &plan.shadow_writes {
+            op_to_sh.insert((sw.op_idx, sw.dst), sh_dst_idx[&sw.dst]);
+        }
+
+        // Pre-compute base pointers for contiguous Extract / AdjAccum::Index.
+        let ops = self.m.regions[body as usize].ops.clone();
+        let mut extract_bases: HashMap<u32, Value> = HashMap::default();
+        let mut index_bases: HashMap<u32, Value> = HashMap::default();
+        for &oi in &ops {
+            let o = self.m.ops[oi as usize];
+            if o.kind == op::EXTRACT {
+                let base = self.m.input(&o, 0);
+                let idx = self.m.input(&o, 1);
+                let off = plan.affine_iv[&idx];
+                let first = if off == 0 {
+                    lo
+                } else {
+                    self.b.ins().iadd_imm_s(lo, off)
+                };
+                let bm = self.vm(base);
+                let (p, d) = self.addr(bm, Ix::D(first));
+                let bp = if d == 0 {
+                    p
+                } else {
+                    self.b.ins().iadd_imm_s(p, d as i64)
+                };
+                extract_bases.insert(oi, bp);
+            } else if o.kind == op::ADJ_ACCUM && o.sub == adj::INDEX {
+                let dst = self.m.input(&o, 0);
+                let idx = self.m.input(&o, 2);
+                let off = plan.affine_iv[&idx];
+                let first = if off == 0 {
+                    lo
+                } else {
+                    self.b.ins().iadd_imm_s(lo, off)
+                };
+                let c = self.cell(oi, &o, dst)?;
+                let (p, d) = self.addr(c, Ix::D(first));
+                let bp = if d == 0 {
+                    p
+                } else {
+                    self.b.ins().iadd_imm_s(p, d as i64)
+                };
+                index_bases.insert(oi, bp);
+            }
+        }
+
+        // Hoist outer scalar splats and lp_adj splat.
+        let lp_adj_x2 = if plan.uses_adj {
+            let s = self
+                .b
+                .ins()
+                .load(F64, mem(), self.frame, self.o.lp_adj as i32);
+            Some(self.b.ins().splat(F64X2, s))
+        } else {
+            None
+        };
+        let one_v = self.fconst(1.0);
+        let one_x2 = self.b.ins().splat(F64X2, one_v);
+        let two_v = self.fconst(2.0);
+        let two_x2 = self.b.ins().splat(F64X2, two_v);
+        let inf_v = self.fconst(f64::INFINITY);
+        let inf_x2 = self.b.ins().splat(F64X2, inf_v);
+
+        let k_var = self.b.declare_var(I64);
+        let iv_x2_var = self.b.declare_var(F64X2);
+        self.b.def_var(k_var, zero_i);
+        let lo_f = self.i_to_f(lo);
+        let vlo = self.b.ins().splat(F64X2, lo_f);
+        let step01 = self.b.ins().insertlane(vzero, one_v, 1);
+        let iv0 = self.b.ins().fadd(vlo, step01);
+        self.b.def_var(iv_x2_var, iv0);
+        let pairs_bytes = self.b.ins().ishl_imm_s(pairs, 3);
+        self.b.ins().jump(vec_head, &[]);
+
+        // Main register-fused F64X2 loop: byte_off = 0, 16, 32, ..., pairs*8 - 16.
+        self.b.switch_to_block(vec_head);
+        let cur_bo = self.b.use_var(k_var);
+        let cont = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedLessThan, cur_bo, pairs_bytes);
+        self.b.ins().brif(cont, vec_body, &[], vec_done, &[]);
+
+        self.b.switch_to_block(vec_body);
+        let cur_iv_x2 = self.b.use_var(iv_x2_var);
+        let mut rvals: HashMap<u32, Value> = HashMap::default();
+        let mut rcells: HashMap<u32, Value> = HashMap::default();
+        let mut outer_splats: HashMap<u32, Value> = HashMap::default();
+        rvals.insert(iv_val, cur_iv_x2);
+
+        let mut iter_targets: Vec<(Value, bool)> = Vec::new();
+        let mut iter_shadows: Vec<(usize, Value)> = Vec::new();
+
+        self.emit_reg_fused_ops(
+            &ops,
+            plan,
+            cur_bo,
+            &extract_bases,
+            &index_bases,
+            &op_to_sh,
+            &mut rvals,
+            &mut rcells,
+            &mut outer_splats,
+            &mut iter_targets,
+            &mut iter_shadows,
+            lp_adj_x2,
+            vzero,
+            one_x2,
+            two_x2,
+            inf_x2,
+            cold_replay,
+        )?;
+
+        // Commit this iteration's TargetAdds to register accumulators.
+        if lp_fast {
+            let mut lv = self.b.use_var(lp_vec_var);
+            for &(v, _) in &iter_targets {
+                lv = self.b.ins().fadd(lv, v);
+            }
+            self.b.def_var(lp_vec_var, lv);
+        } else if !iter_targets.is_empty() {
+            for lane in 0..2u8 {
+                for &(v, comp) in &iter_targets {
+                    let x = self.b.ins().extractlane(v, lane);
+                    let s = self.b.use_var(lp_var);
+                    if comp {
+                        let e = self.b.use_var(lp_comp_var);
+                        let (ns, ne) = self.two_sum_step(s, x, e);
+                        self.b.def_var(lp_var, ns);
+                        self.b.def_var(lp_comp_var, ne);
+                    } else {
+                        let ns = self.b.ins().fadd(s, x);
+                        self.b.def_var(lp_var, ns);
+                    }
+                }
+            }
+        }
+
+        // Commit this iteration's outer scalar shadows to register accumulators.
+        for lane in 0..2u8 {
+            for &(si, v) in &iter_shadows {
+                let (_, _, sv, ev, vv) = sh_info[si];
+                if let Some(vv) = vv {
+                    if lane == 0 {
+                        let cur = self.b.use_var(vv);
+                        let next = self.b.ins().fadd(cur, v);
+                        self.b.def_var(vv, next);
+                    }
+                } else {
+                    let x = self.b.ins().extractlane(v, lane);
+                    let s = self.b.use_var(sv);
+                    if let Some(ev) = ev {
+                        let e = self.b.use_var(ev);
+                        let (ns, ne) = self.two_sum_step(s, x, e);
+                        self.b.def_var(sv, ns);
+                        self.b.def_var(ev, ne);
+                    } else {
+                        let ns = self.b.ins().fadd(s, x);
+                        self.b.def_var(sv, ns);
+                    }
+                }
+            }
+        }
+
+        let next_bo = self.b.ins().iadd_imm_s(cur_bo, 16);
+        let next_iv = self.b.ins().fadd(cur_iv_x2, two_x2);
+        self.b.def_var(k_var, next_bo);
+        self.b.def_var(iv_x2_var, next_iv);
+        self.b.ins().jump(vec_head, &[]);
+
+        // Cold replay block: flush prior iterations' register accumulators, then
+        // replay the failing 2 lanes [lo + k, lo + k + 2) in exact scalar order.
+        self.b.switch_to_block(cold_replay);
+        if has_lp {
+            let mut lp_f = self.b.use_var(lp_var);
+            if lp_fast {
+                let lv = self.b.use_var(lp_vec_var);
+                let s0 = self.b.ins().extractlane(lv, 0);
+                let s1 = self.b.ins().extractlane(lv, 1);
+                let s01 = self.b.ins().fadd(s0, s1);
+                lp_f = self.b.ins().fadd(lp_f, s01);
+            }
+            self.b.ins().store(mem(), lp_f, self.frame, lp_at);
+            if lp_any_comp {
+                let cf = self.b.use_var(lp_comp_var);
+                self.b.ins().store(mem(), cf, self.frame, comp_at);
+            }
+        }
+        for &(c, ec, sv, ev, vv) in &sh_info {
+            let mut sf = self.b.use_var(sv);
+            if let Some(vv) = vv {
+                let v = self.b.use_var(vv);
+                let s0 = self.b.ins().extractlane(v, 0);
+                let s1 = self.b.ins().extractlane(v, 1);
+                let s01 = self.b.ins().fadd(s0, s1);
+                sf = self.b.ins().fadd(sf, s01);
+            }
+            self.st(c, Ix::C(0), sf);
+            if let (Some(ecm), Some(ev)) = (ec, ev) {
+                let ef = self.b.use_var(ev);
+                self.st(ecm, Ix::C(0), ef);
+            }
+        }
+        let fail_bo = self.b.use_var(k_var);
+        let fail_k = self.b.ins().ushr_imm_s(fail_bo, 3);
+        let fail_lo = self.b.ins().iadd(lo, fail_k);
+        let c2 = self.iconst(2);
+        self.counted_loop(c2, body, &mut |l, t| {
+            let i = l.b.ins().iadd(fail_lo, t);
+            let fi = l.i_to_f(i);
+            l.st_int(iv_val, i, fi, iv_range);
+            let _ = l.region(body)?;
+            Ok(())
+        })?;
+        self.b.ins().jump(after, &[]);
+
+        // Loop exit: store register accumulators ONCE to frame memory.
+        self.b.switch_to_block(vec_done);
+        if has_lp {
+            let mut lp_f = self.b.use_var(lp_var);
+            if lp_fast {
+                let lv = self.b.use_var(lp_vec_var);
+                let s0 = self.b.ins().extractlane(lv, 0);
+                let s1 = self.b.ins().extractlane(lv, 1);
+                let s01 = self.b.ins().fadd(s0, s1);
+                lp_f = self.b.ins().fadd(lp_f, s01);
+            }
+            self.b.ins().store(mem(), lp_f, self.frame, lp_at);
+            if lp_any_comp {
+                let cf = self.b.use_var(lp_comp_var);
+                self.b.ins().store(mem(), cf, self.frame, comp_at);
+            }
+        }
+        for &(c, ec, sv, ev, vv) in &sh_info {
+            let mut sf = self.b.use_var(sv);
+            if let Some(vv) = vv {
+                let v = self.b.use_var(vv);
+                let s0 = self.b.ins().extractlane(v, 0);
+                let s1 = self.b.ins().extractlane(v, 1);
+                let s01 = self.b.ins().fadd(s0, s1);
+                sf = self.b.ins().fadd(sf, s01);
+            }
+            self.st(c, Ix::C(0), sf);
+            if let (Some(ecm), Some(ev)) = (ec, ev) {
+                let ef = self.b.use_var(ev);
+                self.st(ecm, Ix::C(0), ef);
+            }
+        }
+        let has_tail = self.b.ins().icmp(IntCC::SignedGreaterThan, tail, zero_i);
+        self.b.ins().brif(has_tail, tail_blk, &[], sync_iv, &[]);
+
+        // 1-lane scalar tail if trip is odd.
+        self.b.switch_to_block(tail_blk);
+        let tail_i = self.b.ins().iadd(lo, pairs);
+        let tail_fi = self.i_to_f(tail_i);
+        self.st_int(iv_val, tail_i, tail_fi, iv_range);
+        let _ = self.region(body)?;
+        self.b.ins().jump(after, &[]);
+
+        // Update iv_val to lo + pairs - 1 when trip is even and > 0.
+        self.b.switch_to_block(sync_iv);
+        let last_i = self.b.ins().iadd(lo, pairs);
+        let last_i = self.b.ins().iadd_imm_s(last_i, -1);
+        let last_fi = self.i_to_f(last_i);
+        self.st_int(iv_val, last_i, last_fi, iv_range);
+        self.b.ins().jump(after, &[]);
+
+        self.b.switch_to_block(after);
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reg_fused_val(
+        &mut self,
+        v: u32,
+        plan: &BlockSimdPlan,
+        rvals: &HashMap<u32, Value>,
+        outer_splats: &mut HashMap<u32, Value>,
+    ) -> Value {
+        if let Some(&rv) = rvals.get(&v) {
+            return rv;
+        }
+        if let Some(&sv) = outer_splats.get(&v) {
+            return sv;
+        }
+        let s = if let Some(&c) = plan.const_vals.get(&v) {
+            self.fconst(c)
+        } else {
+            let vm = self.vm(v);
+            self.ld(vm, Ix::C(0))
+        };
+        let sv = self.b.ins().splat(F64X2, s);
+        outer_splats.insert(v, sv);
+        sv
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_reg_fused_ops(
+        &mut self,
+        ops: &[u32],
+        plan: &BlockSimdPlan,
+        cur_bo: Value,
+        extract_bases: &HashMap<u32, Value>,
+        index_bases: &HashMap<u32, Value>,
+        op_to_sh: &HashMap<(u32, u32), usize>,
+        rvals: &mut HashMap<u32, Value>,
+        rcells: &mut HashMap<u32, Value>,
+        outer_splats: &mut HashMap<u32, Value>,
+        iter_targets: &mut Vec<(Value, bool)>,
+        iter_shadows: &mut Vec<(usize, Value)>,
+        lp_adj_x2: Option<Value>,
+        vzero: Value,
+        one_x2: Value,
+        two_x2: Value,
+        inf_x2: Value,
+        cold_replay: Block,
+    ) -> Result<(), Fail> {
+        for &oi in ops {
+            let o = self.m.ops[oi as usize];
+            match o.kind {
+                op::CONST | op::YIELD => {}
+                op::TARGET_ADD => {
+                    let v = self.reg_fused_val(self.m.input(&o, 0), plan, rvals, outer_splats);
+                    iter_targets.push((v, o.flags & K_COMPENSATED != 0));
+                }
+                op::EXTRACT => {
+                    let bp = extract_bases[&oi];
+                    let p = self.b.ins().iadd(bp, cur_bo);
+                    let v = self.b.ins().load(F64X2, mem().with_aligned(false), p, 0);
+                    rvals.insert(self.m.output(&o, 0), v);
+                }
+                op::UNARY => {
+                    let xv = self.reg_fused_val(self.m.input(&o, 0), plan, rvals, outer_splats);
+                    let yv = match o.sub {
+                        un::NEG | un::INEG => self.b.ins().fneg(xv),
+                        un::FABS => self.b.ins().fabs(xv),
+                        un::SQRT => self.b.ins().sqrt(xv),
+                        un::SQUARE => self.b.ins().fmul(xv, xv),
+                        un::INV => self.b.ins().fdiv(one_x2, xv),
+                        un::NOT => {
+                            let m = self.b.ins().fcmp(FloatCC::Equal, xv, vzero);
+                            self.b.ins().bitselect(m, one_x2, vzero)
+                        }
+                        _ => unreachable!(),
+                    };
+                    rvals.insert(self.m.output(&o, 0), yv);
+                }
+                op::BINARY => {
+                    let av = self.reg_fused_val(self.m.input(&o, 0), plan, rvals, outer_splats);
+                    let bv = self.reg_fused_val(self.m.input(&o, 1), plan, rvals, outer_splats);
+                    let yv = match o.sub {
+                        bin::ADD | bin::IADD => self.b.ins().fadd(av, bv),
+                        bin::SUB | bin::ISUB => self.b.ins().fsub(av, bv),
+                        bin::MUL | bin::IMUL => self.b.ins().fmul(av, bv),
+                        bin::DIV => self.b.ins().fdiv(av, bv),
+                        bin::AND => {
+                            let ma = self.b.ins().fcmp(FloatCC::NotEqual, av, vzero);
+                            let mb = self.b.ins().fcmp(FloatCC::NotEqual, bv, vzero);
+                            let m = self.b.ins().band(ma, mb);
+                            self.b.ins().bitselect(m, one_x2, vzero)
+                        }
+                        bin::OR => {
+                            let ma = self.b.ins().fcmp(FloatCC::NotEqual, av, vzero);
+                            let mb = self.b.ins().fcmp(FloatCC::NotEqual, bv, vzero);
+                            let m = self.b.ins().bor(ma, mb);
+                            self.b.ins().bitselect(m, one_x2, vzero)
+                        }
+                        _ => unreachable!(),
+                    };
+                    rvals.insert(self.m.output(&o, 0), yv);
+                }
+                op::TERNARY => {
+                    let mut av = self.reg_fused_val(self.m.input(&o, 0), plan, rvals, outer_splats);
+                    let bv = self.reg_fused_val(self.m.input(&o, 1), plan, rvals, outer_splats);
+                    let mut cv = self.reg_fused_val(self.m.input(&o, 2), plan, rvals, outer_splats);
+                    let contracted = o.aux & FMA_CONTRACTED != 0;
+                    if contracted && (o.aux & FMA_NEG_PRODUCT != 0) {
+                        av = self.b.ins().fneg(av);
+                    }
+                    if contracted && (o.aux & FMA_NEG_ADDEND != 0) {
+                        cv = self.b.ins().fneg(cv);
+                    }
+                    let yv = if self.native_fma {
+                        self.b.ins().fma(av, bv, cv)
+                    } else {
+                        let p = self.b.ins().fmul(av, bv);
+                        self.b.ins().fadd(p, cv)
+                    };
+                    rvals.insert(self.m.output(&o, 0), yv);
+                }
+                op::CMP => {
+                    let av = self.reg_fused_val(self.m.input(&o, 0), plan, rvals, outer_splats);
+                    let bv = self.reg_fused_val(self.m.input(&o, 1), plan, rvals, outer_splats);
+                    let cc = match o.sub {
+                        cmp::LT => FloatCC::LessThan,
+                        cmp::LE => FloatCC::LessThanOrEqual,
+                        cmp::GT => FloatCC::GreaterThan,
+                        cmp::GE => FloatCC::GreaterThanOrEqual,
+                        cmp::EQ => FloatCC::Equal,
+                        _ => FloatCC::NotEqual,
+                    };
+                    let m = self.b.ins().fcmp(cc, av, bv);
+                    let yv = self.b.ins().bitselect(m, one_x2, vzero);
+                    rvals.insert(self.m.output(&o, 0), yv);
+                }
+                op::SELECT => {
+                    let cv = self.reg_fused_val(self.m.input(&o, 0), plan, rvals, outer_splats);
+                    let tv = self.reg_fused_val(self.m.input(&o, 1), plan, rvals, outer_splats);
+                    let fv = self.reg_fused_val(self.m.input(&o, 2), plan, rvals, outer_splats);
+                    let m = self.b.ins().fcmp(FloatCC::NotEqual, cv, vzero);
+                    let yv = self.b.ins().bitselect(m, tv, fv);
+                    rvals.insert(self.m.output(&o, 0), yv);
+                }
+                op::CAST => {
+                    let xv = self.reg_fused_val(self.m.input(&o, 0), plan, rvals, outer_splats);
+                    let yv = match o.sub {
+                        CAST_TO_F64 => xv,
+                        CAST_TO_I1 => {
+                            let m = self.b.ins().fcmp(FloatCC::NotEqual, xv, vzero);
+                            self.b.ins().bitselect(m, one_x2, vzero)
+                        }
+                        _ => unreachable!(),
+                    };
+                    rvals.insert(self.m.output(&o, 0), yv);
+                }
+                op::IF => {
+                    let cv = self.reg_fused_val(self.m.input(&o, 0), plan, rvals, outer_splats);
+                    if let Some(&reject_on_true) = plan.reject_ifs.get(&oi) {
+                        let cc = if reject_on_true {
+                            FloatCC::NotEqual
+                        } else {
+                            FloatCC::Equal
+                        };
+                        let m = self.b.ins().fcmp(cc, cv, vzero);
+                        let lo_m = self.b.ins().extractlane(m, 0);
+                        let hi_m = self.b.ins().extractlane(m, 1);
+                        let any = self.b.ins().bor(lo_m, hi_m);
+                        let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, any, 0);
+                        let ok = self.b.create_block();
+                        self.b.ins().brif(failed, cold_replay, &[], ok, &[]);
+                        self.b.switch_to_block(ok);
+                    } else {
+                        let rt = self.m.region_of(&o, 0);
+                        let re = self.m.region_of(&o, 1);
+                        let tops = self.m.regions[rt as usize].ops.clone();
+                        let eops = self.m.regions[re as usize].ops.clone();
+                        self.emit_reg_fused_ops(
+                            &tops,
+                            plan,
+                            cur_bo,
+                            extract_bases,
+                            index_bases,
+                            op_to_sh,
+                            rvals,
+                            rcells,
+                            outer_splats,
+                            iter_targets,
+                            iter_shadows,
+                            lp_adj_x2,
+                            vzero,
+                            one_x2,
+                            two_x2,
+                            inf_x2,
+                            cold_replay,
+                        )?;
+                        self.emit_reg_fused_ops(
+                            &eops,
+                            plan,
+                            cur_bo,
+                            extract_bases,
+                            index_bases,
+                            op_to_sh,
+                            rvals,
+                            rcells,
+                            outer_splats,
+                            iter_targets,
+                            iter_shadows,
+                            lp_adj_x2,
+                            vzero,
+                            one_x2,
+                            two_x2,
+                            inf_x2,
+                            cold_replay,
+                        )?;
+                        let yt = self.m.ops[*tops.last().unwrap() as usize];
+                        let ye = self.m.ops[*eops.last().unwrap() as usize];
+                        let m = self.b.ins().fcmp(FloatCC::NotEqual, cv, vzero);
+                        for k in 0..o.n_out as usize {
+                            let tv =
+                                self.reg_fused_val(self.m.input(&yt, k), plan, rvals, outer_splats);
+                            let ev =
+                                self.reg_fused_val(self.m.input(&ye, k), plan, rvals, outer_splats);
+                            let yv = self.b.ins().bitselect(m, tv, ev);
+                            rvals.insert(self.m.output(&o, k), yv);
+                        }
+                    }
+                }
+                op::ADJ_ZERO => {
+                    rcells.insert(self.m.input(&o, 0), vzero);
+                }
+                op::ADJ_READ => {
+                    let cv = *rcells.get(&self.m.input(&o, 0)).unwrap_or(&vzero);
+                    rvals.insert(self.m.output(&o, 0), cv);
+                }
+                op::ADJ_ACCUM => {
+                    let add_dst = |b: &mut FunctionBuilder<'_>,
+                                   rcells: &mut HashMap<u32, Value>,
+                                   iter_shadows: &mut Vec<(usize, Value)>,
+                                   dst: u32,
+                                   delta: Value,
+                                   is_sub: bool| {
+                        if let Some(&si) = op_to_sh.get(&(oi, dst)) {
+                            let d = if is_sub { b.ins().fneg(delta) } else { delta };
+                            iter_shadows.push((si, d));
+                        } else {
+                            let cur = *rcells.get(&dst).unwrap_or(&vzero);
+                            let next = if is_sub {
+                                b.ins().fsub(cur, delta)
+                            } else {
+                                b.ins().fadd(cur, delta)
+                            };
+                            rcells.insert(dst, next);
+                        }
+                    };
+                    match o.sub {
+                        adj::WHOLE => {
+                            let dst = self.m.input(&o, 0);
+                            let vv =
+                                self.reg_fused_val(self.m.input(&o, 1), plan, rvals, outer_splats);
+                            add_dst(&mut self.b, rcells, iter_shadows, dst, vv, false);
+                        }
+                        adj::ASSIGN => {
+                            let dst = self.m.input(&o, 0);
+                            let vv =
+                                self.reg_fused_val(self.m.input(&o, 1), plan, rvals, outer_splats);
+                            if let Some(&si) = op_to_sh.get(&(oi, dst)) {
+                                iter_shadows.push((si, vv));
+                            } else {
+                                rcells.insert(dst, vv);
+                            }
+                        }
+                        adj::LP => {
+                            let dst = self.m.input(&o, 0);
+                            add_dst(
+                                &mut self.b,
+                                rcells,
+                                iter_shadows,
+                                dst,
+                                lp_adj_x2.unwrap(),
+                                false,
+                            );
+                        }
+                        adj::SELECT_ROUTE => {
+                            let dst = self.m.input(&o, 0);
+                            let cv =
+                                self.reg_fused_val(self.m.input(&o, 1), plan, rvals, outer_splats);
+                            let sv =
+                                self.reg_fused_val(self.m.input(&o, 2), plan, rvals, outer_splats);
+                            let cc = if o.aux != 0 {
+                                FloatCC::NotEqual
+                            } else {
+                                FloatCC::Equal
+                            };
+                            let m = self.b.ins().fcmp(cc, cv, vzero);
+                            let d = self.b.ins().bitselect(m, sv, vzero);
+                            add_dst(&mut self.b, rcells, iter_shadows, dst, d, false);
+                        }
+                        adj::INDEX => {
+                            let bp = index_bases[&oi];
+                            let vv =
+                                self.reg_fused_val(self.m.input(&o, 1), plan, rvals, outer_splats);
+                            let p = self.b.ins().iadd(bp, cur_bo);
+                            let cur = self.b.ins().load(F64X2, mem().with_aligned(false), p, 0);
+                            let out = self.b.ins().fadd(cur, vv);
+                            self.b.ins().store(mem().with_aligned(false), out, p, 0);
+                        }
+                        adj::UNARY_RULE => {
+                            let (dst, x, y, seed) = (
+                                self.m.input(&o, 0),
+                                self.m.input(&o, 1),
+                                self.m.input(&o, 2),
+                                self.m.input(&o, 3),
+                            );
+                            let uop = (o.aux & 0xFFFF) as u16;
+                            if matches!(
+                                uop,
+                                un::FLOOR
+                                    | un::CEIL
+                                    | un::TRUNC
+                                    | un::ROUND
+                                    | un::INEG
+                                    | un::NOT
+                                    | un::IABS
+                            ) {
+                                continue;
+                            }
+                            let t = self.reg_fused_val(seed, plan, rvals, outer_splats);
+                            let xv = self.reg_fused_val(x, plan, rvals, outer_splats);
+                            match uop {
+                                un::NEG => add_dst(&mut self.b, rcells, iter_shadows, dst, t, true),
+                                un::EXP => {
+                                    let yv = self.reg_fused_val(y, plan, rvals, outer_splats);
+                                    let d = self.b.ins().fmul(t, yv);
+                                    add_dst(&mut self.b, rcells, iter_shadows, dst, d, false);
+                                }
+                                un::LOG => {
+                                    let d = self.b.ins().fdiv(t, xv);
+                                    add_dst(&mut self.b, rcells, iter_shadows, dst, d, false);
+                                }
+                                un::LOG1P => {
+                                    let den = self.b.ins().fadd(one_x2, xv);
+                                    let d = self.b.ins().fdiv(t, den);
+                                    add_dst(&mut self.b, rcells, iter_shadows, dst, d, false);
+                                }
+                                un::SQRT => {
+                                    let yv = self.reg_fused_val(y, plan, rvals, outer_splats);
+                                    let nz = self.b.ins().fcmp(FloatCC::NotEqual, yv, vzero);
+                                    let den = self.b.ins().fmul(two_x2, yv);
+                                    let q = self.b.ins().fdiv(t, den);
+                                    let d = self.b.ins().bitselect(nz, q, vzero);
+                                    add_dst(&mut self.b, rcells, iter_shadows, dst, d, false);
+                                }
+                                un::SQUARE => {
+                                    let t2 = self.b.ins().fmul(t, two_x2);
+                                    let d = self.b.ins().fmul(t2, xv);
+                                    add_dst(&mut self.b, rcells, iter_shadows, dst, d, false);
+                                }
+                                un::INV => {
+                                    let x2 = self.b.ins().fmul(xv, xv);
+                                    let ax2 = self.b.ins().fabs(x2);
+                                    let fin = self.b.ins().fcmp(FloatCC::LessThan, ax2, inf_x2);
+                                    let nz = self.b.ins().fcmp(FloatCC::NotEqual, x2, vzero);
+                                    let ok = self.b.ins().band(fin, nz);
+                                    let q1 = self.b.ins().fdiv(t, x2);
+                                    let tx = self.b.ins().fdiv(t, xv);
+                                    let q2 = self.b.ins().fdiv(tx, xv);
+                                    let q = self.b.ins().bitselect(ok, q1, q2);
+                                    let d = self.b.ins().fneg(q);
+                                    add_dst(&mut self.b, rcells, iter_shadows, dst, d, false);
+                                }
+                                un::FABS => {
+                                    let nan = self.b.ins().fcmp(FloatCC::Unordered, xv, xv);
+                                    let pos = self.b.ins().fcmp(FloatCC::GreaterThan, xv, vzero);
+                                    let neg = self.b.ins().fcmp(FloatCC::LessThan, xv, vzero);
+                                    let nt = self.b.ins().fneg(t);
+                                    let d = self.b.ins().bitselect(neg, nt, vzero);
+                                    let d = self.b.ins().bitselect(pos, t, d);
+                                    if let Some(&si) = op_to_sh.get(&(oi, dst)) {
+                                        let d = self.b.ins().bitselect(nan, xv, d);
+                                        iter_shadows.push((si, d));
+                                    } else {
+                                        let cur = *rcells.get(&dst).unwrap_or(&vzero);
+                                        let sum = self.b.ins().fadd(cur, d);
+                                        let next = self.b.ins().bitselect(nan, xv, sum);
+                                        rcells.insert(dst, next);
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        adj::BINARY_RULE => {
+                            let (da, db, a, b, y, seed) = (
+                                self.m.input(&o, 0),
+                                self.m.input(&o, 1),
+                                self.m.input(&o, 2),
+                                self.m.input(&o, 3),
+                                self.m.input(&o, 4),
+                                self.m.input(&o, 5),
+                            );
+                            let act_a = (o.aux >> 16) & 1 != 0;
+                            let act_b = (o.aux >> 17) & 1 != 0;
+                            let bop = (o.aux & 0xFFFF) as u16;
+                            if !matches!(bop, bin::ADD | bin::SUB | bin::MUL | bin::DIV) {
+                                continue;
+                            }
+                            let t = self.reg_fused_val(seed, plan, rvals, outer_splats);
+                            let av = self.reg_fused_val(a, plan, rvals, outer_splats);
+                            let bv = self.reg_fused_val(b, plan, rvals, outer_splats);
+                            match bop {
+                                bin::ADD => {
+                                    if act_a {
+                                        add_dst(&mut self.b, rcells, iter_shadows, da, t, false);
+                                    }
+                                    if act_b {
+                                        add_dst(&mut self.b, rcells, iter_shadows, db, t, false);
+                                    }
+                                }
+                                bin::SUB => {
+                                    if act_a {
+                                        add_dst(&mut self.b, rcells, iter_shadows, da, t, false);
+                                    }
+                                    if act_b {
+                                        add_dst(&mut self.b, rcells, iter_shadows, db, t, true);
+                                    }
+                                }
+                                bin::MUL => {
+                                    if act_a {
+                                        let d = self.b.ins().fmul(t, bv);
+                                        add_dst(&mut self.b, rcells, iter_shadows, da, d, false);
+                                    }
+                                    if act_b {
+                                        let d = self.b.ins().fmul(t, av);
+                                        add_dst(&mut self.b, rcells, iter_shadows, db, d, false);
+                                    }
+                                }
+                                bin::DIV => {
+                                    let da_ = self.b.ins().fdiv(t, bv);
+                                    if act_a {
+                                        add_dst(&mut self.b, rcells, iter_shadows, da, da_, false);
+                                    }
+                                    if act_b {
+                                        let db_ = if o.law == DIV_SAFE_GROUPING {
+                                            let yv =
+                                                self.reg_fused_val(y, plan, rvals, outer_splats);
+                                            let ny = self.b.ins().fneg(yv);
+                                            self.b.ins().fmul(ny, da_)
+                                        } else {
+                                            let b2 = self.b.ins().fmul(bv, bv);
+                                            let ab2 = self.b.ins().fabs(b2);
+                                            let fin =
+                                                self.b.ins().fcmp(FloatCC::LessThan, ab2, inf_x2);
+                                            let nz =
+                                                self.b.ins().fcmp(FloatCC::NotEqual, b2, vzero);
+                                            let ok = self.b.ins().band(fin, nz);
+                                            let ua = self.b.ins().fmul(t, av);
+                                            let nua = self.b.ins().fneg(ua);
+                                            let p1 = self.b.ins().fdiv(nua, b2);
+                                            let nda = self.b.ins().fneg(da_);
+                                            let ab = self.b.ins().fdiv(av, bv);
+                                            let p2 = self.b.ins().fmul(nda, ab);
+                                            self.b.ins().bitselect(ok, p1, p2)
+                                        };
+                                        add_dst(&mut self.b, rcells, iter_shadows, db, db_, false);
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        adj::TERNARY_RULE => {
+                            let (da, db, dc, a, b, _c, _y, seed) = (
+                                self.m.input(&o, 0),
+                                self.m.input(&o, 1),
+                                self.m.input(&o, 2),
+                                self.m.input(&o, 3),
+                                self.m.input(&o, 4),
+                                self.m.input(&o, 5),
+                                self.m.input(&o, 6),
+                                self.m.input(&o, 7),
+                            );
+                            let act_a = (o.aux >> 16) & 1 != 0;
+                            let act_b = (o.aux >> 17) & 1 != 0;
+                            let act_c = (o.aux >> 18) & 1 != 0;
+                            let neg_p = o.aux & RULE_NEG_PRODUCT != 0;
+                            let neg_c = o.aux & RULE_NEG_ADDEND != 0;
+                            let t = self.reg_fused_val(seed, plan, rvals, outer_splats);
+                            let tp = if neg_p { self.b.ins().fneg(t) } else { t };
+                            if act_a {
+                                let bv = self.reg_fused_val(b, plan, rvals, outer_splats);
+                                let d = self.b.ins().fmul(tp, bv);
+                                add_dst(&mut self.b, rcells, iter_shadows, da, d, false);
+                            }
+                            if act_b {
+                                let av = self.reg_fused_val(a, plan, rvals, outer_splats);
+                                let d = self.b.ins().fmul(tp, av);
+                                add_dst(&mut self.b, rcells, iter_shadows, db, d, false);
+                            }
+                            if act_c {
+                                add_dst(&mut self.b, rcells, iter_shadows, dc, t, neg_c);
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
     }
 
     fn comp_cell_of(&mut self, v: u32) -> Option<Mem> {
@@ -9211,6 +10158,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if !ok {
                         return None;
                     }
+                    if matches!(o.sub, un::LOG | un::EXP | un::LOG1P) {
+                        plan.has_block_callout = true;
+                    }
                     if x == iv_val {
                         iv_used_non_affine = true;
                     }
@@ -9240,6 +10190,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                             | bin::POW
                     ) {
                         return None;
+                    }
+                    if o.sub == bin::POW {
+                        plan.has_block_callout = true;
                     }
                     // Track affine IV offsets for contiguous Extract / AdjAccum::Index.
                     let mut is_aff = false;
@@ -9363,8 +10316,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     }
                     if let Some(&off) = plan.affine_iv.get(&idx) {
                         plan.contig_checks.push((base, off));
-                    } else if idx == iv_val {
-                        iv_used_non_affine = true;
+                    } else {
+                        plan.has_indirect_extract = true;
+                        if idx == iv_val {
+                            iv_used_non_affine = true;
+                        }
                     }
                     body_vals.insert(y);
                     plan.val_tiles.push(y);
@@ -9374,6 +10330,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if seen_direct_outer_write || o.n_in != 1 || o.n_out != 1 {
                         return None;
                     }
+                    plan.has_check_index = true;
                     let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
                     if self.len(x) != 1 || self.len(y) != 1 {
                         return None;
@@ -9656,6 +10613,9 @@ struct BlockSimdPlan {
     target_adds: Vec<(u32, bool)>,
     shadow_writes: Vec<ShadowWrite>,
     uses_adj: bool,
+    has_block_callout: bool,
+    has_indirect_extract: bool,
+    has_check_index: bool,
 }
 
 /// The element of an operand of `l` elements that lane `i` reads.
