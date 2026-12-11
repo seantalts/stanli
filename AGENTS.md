@@ -6,12 +6,18 @@ version and the smallest version with numbers for each, then decide.
 Prefer one general mechanism to several special ones. When a result
 suggests a pattern, name the pattern and test it; a new pass, matcher,
 threshold or fused kernel should be the exception, and replacing existing
-ones with something more general is the goal. Three patterns have held
+ones with something more general is the goal. Adding a new distribution
+should rarely require writing a new compiler pass. Keep `gen_stdlib.py`
+strictly C++-specific; lower elementwise distributions to StanLIR loops,
+and preserve structured linear algebra and multivariate ops (`CallKernel`)
+rather than lowering away mathematical structure. Three patterns have held
 so far:
 
-- **Rate equals stage.** An op should run once per instance of the
-  earliest stage at which its inputs are known (build, preparation, each
-  gradient, each loop trip), and no more often.
+- **Compute once at the earliest legal stage.** Run an op once per instance of
+  the earliest semantically legal stage at which its inputs are known and its
+  effects and control-dependence permit execution (build, preparation, each
+  gradient, each loop trip; e.g. never hoist a throwing op out of a
+  parameter-guarded branch), and no more often.
 - **Storage follows lifetime.** A value lives in a register, on the tape,
   in a cell or in a table built at preparation according to which of
   those boundaries it crosses. Size thresholds should not decide this.
