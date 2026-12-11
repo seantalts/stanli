@@ -12225,6 +12225,274 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
     const Type& t = m.type(v);
     return t.size_class == SizeClass::Static && t.elem == Elem::F64;
   };
+  auto is_static_elem = [&](ValueId v, Elem e) {
+    const Type& t = m.type(v);
+    return t.size_class == SizeClass::Static && t.elem == e;
+  };
+
+  enum class DensityCheckKind : uint8_t {
+    NotNan,
+    Finite,
+    Positive,
+    PositiveFinite,
+    Nonnegative,
+    UnitInterval,
+  };
+  enum class DensitySupportKind : uint8_t {
+    None,
+    Positive,       // lognormal: y == 0 -> -inf with zero partials
+    PositiveNoNan,  // inv_gamma: y <= 0 -> -inf with zero partials
+    Nonnegative,    // weibull: y < 0 -> -inf with zero partials
+  };
+  struct DensityArgCheck {
+    uint8_t arg;
+    DensityCheckKind kind;
+    const char* prefix_scalar;
+    const char* prefix_vec;
+    const char* suffix;
+  };
+  struct DensityCheckSpec {
+    DensitySupportKind support = DensitySupportKind::None;
+    uint8_t n_checks = 0;
+    DensityArgCheck checks[4]{};
+  };
+  auto density_check_spec = [](uint16_t opcode, DensityCheckSpec& out) -> bool {
+    out = DensityCheckSpec{};
+    switch (opcode) {
+      case OP_NORMAL_LPDF:
+        out.n_checks = 3;
+        out.checks[0] = {
+            0, DensityCheckKind::NotNan, "normal_lpdf: Random variable is ",
+            "normal_lpdf: Random variable[", ", but must be not nan!"};
+        out.checks[1] = {
+            1, DensityCheckKind::Finite, "normal_lpdf: Location parameter is ",
+            "normal_lpdf: Location parameter[", ", but must be finite!"};
+        out.checks[2] = {
+            2, DensityCheckKind::Positive, "normal_lpdf: Scale parameter is ",
+            "normal_lpdf: Scale parameter[", ", but must be positive!"};
+        return true;
+      case OP_STD_NORMAL_LPDF:
+        out.n_checks = 1;
+        out.checks[0] = {
+            0, DensityCheckKind::NotNan, "std_normal_lpdf: Random variable is ",
+            "std_normal_lpdf: Random variable[", ", but must be not nan!"};
+        return true;
+      case OP_CAUCHY_LPDF:
+        out.n_checks = 3;
+        out.checks[0] = {
+            0, DensityCheckKind::NotNan, "cauchy_lpdf: Random variable is ",
+            "cauchy_lpdf: Random variable[", ", but must be not nan!"};
+        out.checks[1] = {
+            1, DensityCheckKind::Finite, "cauchy_lpdf: Location parameter is ",
+            "cauchy_lpdf: Location parameter[", ", but must be finite!"};
+        out.checks[2] = {2, DensityCheckKind::PositiveFinite,
+                         "cauchy_lpdf: Scale parameter is ",
+                         "cauchy_lpdf: Scale parameter[",
+                         ", but must be positive finite!"};
+        return true;
+      case OP_DOUBLE_EXP_LPDF:
+        out.n_checks = 3;
+        out.checks[0] = {0, DensityCheckKind::Finite,
+                         "double_exponential_lpdf: Random variable is ",
+                         "double_exponential_lpdf: Random variable[",
+                         ", but must be finite!"};
+        out.checks[1] = {1, DensityCheckKind::Finite,
+                         "double_exponential_lpdf: Location parameter is ",
+                         "double_exponential_lpdf: Location parameter[",
+                         ", but must be finite!"};
+        out.checks[2] = {2, DensityCheckKind::PositiveFinite,
+                         "double_exponential_lpdf: Scale parameter is ",
+                         "double_exponential_lpdf: Scale parameter[",
+                         ", but must be positive finite!"};
+        return true;
+      case OP_EXPONENTIAL_LPDF:
+        out.n_checks = 2;
+        out.checks[0] = {0, DensityCheckKind::Nonnegative,
+                         "exponential_lpdf: Random variable is ",
+                         "exponential_lpdf: Random variable[",
+                         ", but must be nonnegative!"};
+        out.checks[1] = {1, DensityCheckKind::PositiveFinite,
+                         "exponential_lpdf: Inverse scale parameter is ",
+                         "exponential_lpdf: Inverse scale parameter[",
+                         ", but must be positive finite!"};
+        return true;
+      case OP_GAMMA_LPDF:
+        out.n_checks = 3;
+        out.checks[0] = {0, DensityCheckKind::PositiveFinite,
+                         "gamma_lpdf: Random variable is ",
+                         "gamma_lpdf: Random variable[",
+                         ", but must be positive finite!"};
+        out.checks[1] = {1, DensityCheckKind::PositiveFinite,
+                         "gamma_lpdf: Shape parameter is ",
+                         "gamma_lpdf: Shape parameter[",
+                         ", but must be positive finite!"};
+        out.checks[2] = {2, DensityCheckKind::PositiveFinite,
+                         "gamma_lpdf: Inverse scale parameter is ",
+                         "gamma_lpdf: Inverse scale parameter[",
+                         ", but must be positive finite!"};
+        return true;
+      case OP_INV_GAMMA_LPDF:
+        out.support = DensitySupportKind::PositiveNoNan;
+        out.n_checks = 3;
+        out.checks[0] = {
+            0, DensityCheckKind::NotNan, "inv_gamma_lpdf: Random variable is ",
+            "inv_gamma_lpdf: Random variable[", ", but must be not nan!"};
+        out.checks[1] = {1, DensityCheckKind::PositiveFinite,
+                         "inv_gamma_lpdf: Shape parameter is ",
+                         "inv_gamma_lpdf: Shape parameter[",
+                         ", but must be positive finite!"};
+        out.checks[2] = {2, DensityCheckKind::PositiveFinite,
+                         "inv_gamma_lpdf: Scale parameter is ",
+                         "inv_gamma_lpdf: Scale parameter[",
+                         ", but must be positive finite!"};
+        return true;
+      case OP_LOGISTIC_LPDF:
+        out.n_checks = 3;
+        out.checks[0] = {
+            0, DensityCheckKind::Finite, "logistic_lpdf: Random variable is ",
+            "logistic_lpdf: Random variable[", ", but must be finite!"};
+        out.checks[1] = {1, DensityCheckKind::Finite,
+                         "logistic_lpdf: Location parameter is ",
+                         "logistic_lpdf: Location parameter[",
+                         ", but must be finite!"};
+        out.checks[2] = {2, DensityCheckKind::PositiveFinite,
+                         "logistic_lpdf: Scale parameter is ",
+                         "logistic_lpdf: Scale parameter[",
+                         ", but must be positive finite!"};
+        return true;
+      case OP_LOGNORMAL_LPDF:
+        out.support = DensitySupportKind::Positive;
+        out.n_checks = 3;
+        out.checks[0] = {0, DensityCheckKind::Nonnegative,
+                         "lognormal_lpdf: Random variable is ",
+                         "lognormal_lpdf: Random variable[",
+                         ", but must be nonnegative!"};
+        out.checks[1] = {1, DensityCheckKind::Finite,
+                         "lognormal_lpdf: Location parameter is ",
+                         "lognormal_lpdf: Location parameter[",
+                         ", but must be finite!"};
+        out.checks[2] = {2, DensityCheckKind::PositiveFinite,
+                         "lognormal_lpdf: Scale parameter is ",
+                         "lognormal_lpdf: Scale parameter[",
+                         ", but must be positive finite!"};
+        return true;
+      case OP_BETA_LPDF:
+        out.n_checks = 3;
+        out.checks[0] = {1, DensityCheckKind::PositiveFinite,
+                         "beta_lpdf: First shape parameter is ",
+                         "beta_lpdf: First shape parameter[",
+                         ", but must be positive finite!"};
+        out.checks[1] = {2, DensityCheckKind::PositiveFinite,
+                         "beta_lpdf: Second shape parameter is ",
+                         "beta_lpdf: Second shape parameter[",
+                         ", but must be positive finite!"};
+        out.checks[2] = {0, DensityCheckKind::UnitInterval,
+                         "beta_lpdf: Random variable is ",
+                         "beta_lpdf: Random variable[",
+                         ", but must be in the interval [0, 1]"};
+        return true;
+      case OP_SKEW_DOUBLE_EXPONENTIAL_LPDF:
+        out.n_checks = 4;
+        out.checks[0] = {0, DensityCheckKind::NotNan,
+                         "skew_double_exponential_lpdf: Random variable is ",
+                         "skew_double_exponential_lpdf: Random variable[",
+                         ", but must be not nan!"};
+        out.checks[1] = {1, DensityCheckKind::Finite,
+                         "skew_double_exponential_lpdf: Location parameter is ",
+                         "skew_double_exponential_lpdf: Location parameter[",
+                         ", but must be finite!"};
+        out.checks[2] = {2, DensityCheckKind::PositiveFinite,
+                         "skew_double_exponential_lpdf: Scale parameter is ",
+                         "skew_double_exponential_lpdf: Scale parameter[",
+                         ", but must be positive finite!"};
+        out.checks[3] = {3, DensityCheckKind::UnitInterval,
+                         "skew_double_exponential_lpdf: Skewness parameter is ",
+                         "skew_double_exponential_lpdf: Skewness parameter[",
+                         ", but must be in the interval [0, 1]"};
+        return true;
+      case OP_STUDENT_T_LPDF:
+        out.n_checks = 4;
+        out.checks[0] = {
+            0, DensityCheckKind::NotNan, "student_t_lpdf: Random variable is ",
+            "student_t_lpdf: Random variable[", ", but must be not nan!"};
+        out.checks[1] = {1, DensityCheckKind::PositiveFinite,
+                         "student_t_lpdf: Degrees of freedom parameter is ",
+                         "student_t_lpdf: Degrees of freedom parameter[",
+                         ", but must be positive finite!"};
+        out.checks[2] = {2, DensityCheckKind::Finite,
+                         "student_t_lpdf: Location parameter is ",
+                         "student_t_lpdf: Location parameter[",
+                         ", but must be finite!"};
+        out.checks[3] = {3, DensityCheckKind::PositiveFinite,
+                         "student_t_lpdf: Scale parameter is ",
+                         "student_t_lpdf: Scale parameter[",
+                         ", but must be positive finite!"};
+        return true;
+      case OP_WEIBULL_LPDF:
+        out.support = DensitySupportKind::Nonnegative;
+        out.n_checks = 3;
+        out.checks[0] = {
+            0, DensityCheckKind::Finite, "weibull_lpdf: Random variable is ",
+            "weibull_lpdf: Random variable[", ", but must be finite!"};
+        out.checks[1] = {1, DensityCheckKind::PositiveFinite,
+                         "weibull_lpdf: Shape parameter is ",
+                         "weibull_lpdf: Shape parameter[",
+                         ", but must be positive finite!"};
+        out.checks[2] = {2, DensityCheckKind::PositiveFinite,
+                         "weibull_lpdf: Scale parameter is ",
+                         "weibull_lpdf: Scale parameter[",
+                         ", but must be positive finite!"};
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  auto known_data_ptr = [&](ValueId v, int64_t& len) -> const double* {
+    len = m.type(v).size();
+    const OpId d = I.def(v);
+    if (!d.valid()) return nullptr;
+    const Op dop = m.op(d);
+    if (dop.kind == OpKind::Arg && (m.type(v).flags & kData) != 0) {
+      const size_t off = (size_t)dop.aux;
+      if (off + (size_t)len <= m.data_pool.size())
+        return m.data_pool.data() + off;
+    } else if (dop.kind == OpKind::Const) {
+      const size_t off = (size_t)dop.aux;
+      if (off + (size_t)len <= m.pool.size()) return m.pool.data() + off;
+    }
+    return nullptr;
+  };
+  auto val_passes_check = [](double x, DensityCheckKind k) -> bool {
+    switch (k) {
+      case DensityCheckKind::NotNan:
+        return !std::isnan(x);
+      case DensityCheckKind::Finite:
+        return std::isfinite(x);
+      case DensityCheckKind::Positive:
+        return x > 0.0;
+      case DensityCheckKind::PositiveFinite:
+        return x > 0.0 && std::isfinite(x);
+      case DensityCheckKind::Nonnegative:
+        return x >= 0.0;
+      case DensityCheckKind::UnitInterval:
+        return x >= 0.0 && x <= 1.0;
+    }
+    return false;
+  };
+  auto val_in_support = [](double x, DensitySupportKind s) -> bool {
+    switch (s) {
+      case DensitySupportKind::None:
+        return true;
+      case DensitySupportKind::Positive:
+        return x > 0.0 && std::isfinite(x);
+      case DensitySupportKind::PositiveNoNan:
+        return x > 0.0 && !std::isnan(x);
+      case DensitySupportKind::Nonnegative:
+        return x >= 0.0 && std::isfinite(x);
+    }
+    return false;
+  };
 
   auto has_side_effect_or_throw = [&](const Op& op) {
     return (op.flags & (kEffect | kMayThrow | kKeepUnread)) != 0 ||
@@ -12286,8 +12554,10 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
     if (op.n_out != 1 || op.n_regions != 0) return false;
     if ((op.flags & (kEffect | kKeepUnread | kMayThrow)) != 0) return false;
     const ValueId out_v = m.out(op, 0);
-    if (!is_static_f64(out_v) || m.type(out_v).size() != N) return false;
-    auto all_in_1_or_N = [&]() {
+    if (m.type(out_v).size_class != SizeClass::Static ||
+        m.type(out_v).size() != N)
+      return false;
+    auto all_in_1_or_N_f64 = [&]() {
       for (int k = 0; k < op.n_in; ++k) {
         const ValueId u = m.in(op, k);
         if (!is_static_f64(u)) return false;
@@ -12298,7 +12568,8 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
     };
     switch (op.kind) {
       case OpKind::Unary: {
-        if (op.n_in != 1 || !all_in_1_or_N()) return false;
+        if (!is_static_f64(out_v) || op.n_in != 1 || !all_in_1_or_N_f64())
+          return false;
         const auto u = (UnaryOp)op.sub;
         if (u == UnaryOp::Log1p && op.aux != 0) return false;
         return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
@@ -12306,26 +12577,49 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
                u == UnaryOp::Square || u == UnaryOp::Inv || u == UnaryOp::Fabs;
       }
       case OpKind::Binary: {
-        if (op.n_in != 2 || !all_in_1_or_N()) return false;
+        if (!is_static_f64(out_v) || op.n_in != 2 || !all_in_1_or_N_f64())
+          return false;
         const auto bop = (BinaryOp)op.sub;
         return bop == BinaryOp::Add || bop == BinaryOp::Sub ||
                bop == BinaryOp::Mul || bop == BinaryOp::Div ||
                bop == BinaryOp::Pow;
       }
       case OpKind::Ternary:
-        return op.n_in == 3 && (TernaryOp)op.sub == TernaryOp::Fma &&
-               all_in_1_or_N();
-      case OpKind::Cmp:
-        return op.n_in == 2 && op.sub <= (uint16_t)CmpOp::Ne && all_in_1_or_N();
-      case OpKind::Select:
-        return op.n_in == 3 && all_in_1_or_N();
+        return is_static_f64(out_v) && op.n_in == 3 &&
+               (TernaryOp)op.sub == TernaryOp::Fma && all_in_1_or_N_f64();
+      case OpKind::Cmp: {
+        if (!is_static_elem(out_v, Elem::I1) || op.n_in != 2 ||
+            op.sub > (uint16_t)CmpOp::Ne)
+          return false;
+        const ValueId a = m.in(op, 0), b = m.in(op, 1);
+        const Type& ta = m.type(a);
+        const Type& tb = m.type(b);
+        if (ta.size_class != SizeClass::Static ||
+            tb.size_class != SizeClass::Static || ta.elem != tb.elem ||
+            (ta.elem != Elem::F64 && ta.elem != Elem::I32))
+          return false;
+        return (ta.size() == 1 || ta.size() == N) &&
+               (tb.size() == 1 || tb.size() == N);
+      }
+      case OpKind::Select: {
+        if (!is_static_f64(out_v) || op.n_in != 3) return false;
+        const ValueId c = m.in(op, 0), t = m.in(op, 1), f = m.in(op, 2);
+        if (!is_static_elem(c, Elem::I1) || !is_static_f64(t) ||
+            !is_static_f64(f))
+          return false;
+        return (m.type(c).size() == 1 || m.type(c).size() == N) &&
+               (m.type(t).size() == 1 || m.type(t).size() == N) &&
+               (m.type(f).size() == 1 || m.type(f).size() == N);
+      }
       case OpKind::Broadcast:
-        return op.n_in == 1 && is_static_f64(m.in(op, 0)) &&
-               m.type(m.in(op, 0)).size() == 1;
+        return is_static_f64(out_v) && op.n_in == 1 &&
+               is_static_f64(m.in(op, 0)) && m.type(m.in(op, 0)).size() == 1;
       case OpKind::Gather: {
-        if (!allow_gather || op.n_in != 2) return false;
+        if (!allow_gather || !is_static_f64(out_v) || op.n_in != 2)
+          return false;
         const ValueId src = m.in(op, 0), idx = m.in(op, 1);
-        if (!is_static_f64(src) || !is_static_f64(idx)) return false;
+        if (!is_static_f64(src) || !is_static_elem(idx, Elem::I32))
+          return false;
         if (m.type(src).size() < 1) return false;
         if ((op.law & kGatherRun) != 0) {
           return m.type(idx).size() == 1;
@@ -12333,7 +12627,8 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
         return op.law == 0 && m.type(idx).size() == N;
       }
       case OpKind::CallKernel: {
-        if ((KernelCall)op.sub != KernelCall::Forward) return false;
+        if (!is_static_f64(out_v) || (KernelCall)op.sub != KernelCall::Forward)
+          return false;
         const KernelSite& ks = m.site(op.site_id());
         if (ks.stateful || ks.make_state != nullptr || ks.dyn_lengths != 0 ||
             !ks.idata.empty())
@@ -12345,9 +12640,9 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
         UnaryOp u;
         BinaryOp bop;
         if (op.n_in == 1 && kernel_to_unary(ks.opcode, u))
-          return all_in_1_or_N();
+          return all_in_1_or_N_f64();
         if (op.n_in == 2 && kernel_to_binary(ks.opcode, bop))
-          return all_in_1_or_N();
+          return all_in_1_or_N_f64();
         return false;
       }
       default:
@@ -12374,6 +12669,8 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
       size_t dens_pos;
       size_t target_pos;
       int64_t N;
+      DensityCheckSpec spec;
+      bool check_proven[4] = {false, false, false, false};
       std::vector<OpId> cone_ops;  // topological order
     };
     std::vector<FusionPlan> plans;
@@ -12398,6 +12695,9 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
           DensityMode::of(site.variant).elementwise ||
           !has_stdlib_density_inline(site.opcode))
         continue;
+
+      DensityCheckSpec spec;
+      if (!density_check_spec(site.opcode, spec)) continue;
 
       // Determine N > 1 from inputs; reject if any input has size 0 or
       // mismatched size or suppressed adjoint flow.
@@ -12428,6 +12728,49 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
         }
       }
       if (!inputs_ok || N <= 1) continue;
+
+      // Whole-density support check (lognormal / inv_gamma / weibull):
+      // triggering support on any lane returns -Inf with ALL density partials
+      // zero, which independent scalar calls cannot preserve. Refuse fusion
+      // unless y is known data/const with every element strictly in support.
+      if (spec.support != DensitySupportKind::None) {
+        int64_t ylen = 0;
+        const double* yp = known_data_ptr(m.in(dop, 0), ylen);
+        if (!yp || ylen <= 0) continue;
+        bool all_in_support = true;
+        for (int64_t k = 0; k < ylen; ++k) {
+          if (!val_in_support(yp[k], spec.support)) {
+            all_in_support = false;
+            break;
+          }
+        }
+        if (!all_in_support) continue;
+      }
+
+      // Check known data/const arguments against each density argument check.
+      // If any known element fails, refuse fusion so the original kernel
+      // throws its exact diagnostic; if all pass, omit the runtime pre-check.
+      bool check_proven[4] = {false, false, false, false};
+      bool known_check_failed = false;
+      for (uint8_t c = 0; c < spec.n_checks; ++c) {
+        const auto& chk = spec.checks[c];
+        if (chk.arg >= dop.n_in) {
+          known_check_failed = true;
+          break;
+        }
+        int64_t alen = 0;
+        if (const double* ap = known_data_ptr(m.in(dop, chk.arg), alen)) {
+          for (int64_t k = 0; k < alen; ++k) {
+            if (!val_passes_check(ap[k], chk.kind)) {
+              known_check_failed = true;
+              break;
+            }
+          }
+          if (known_check_failed) break;
+          check_proven[c] = true;
+        }
+      }
+      if (known_check_failed) continue;
 
       // Find the sole TargetAdd(dens_out) after di with no intervening
       // side-effect/throw/TargetAdd ops.
@@ -12484,9 +12827,12 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
         if (!added && has_side_effect_or_throw(opj))
           saw_throw_since_dens = true;
       }
-      // In Default mode with N >= kFoldMinTerms, OP_NORMAL_LPDF /
-      // OP_STD_NORMAL_LPDF have hand-fused pairwise-sum C++ kernels that beat
-      // serial kCompensated two-sum when only 1-2 cheap ops are fused.
+      // In Default mode with N >= kFoldMinTerms (256), OP_NORMAL_LPDF and
+      // OP_STD_NORMAL_LPDF have hand-fused pairwise-sum C++ kernels that avoid
+      // serial kCompensated two-sum chains. Measured on kidscore_momiq (N=434,
+      // 2-op linear predictor cone): fusing dropped speed to 0.44x vs the
+      // hand-fused kernel, whereas requiring >= 3 non-broadcast cone ops
+      // restores 1.00x parity while still fusing larger cones.
       const int min_cone =
           (opt.fp_mode == FpMode::Default && N >= kFoldMinTerms &&
            (site.opcode == OP_NORMAL_LPDF || site.opcode == OP_STD_NORMAL_LPDF))
@@ -12499,6 +12845,8 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
       fp.dens_pos = di;
       fp.target_pos = target_pos;
       fp.N = N;
+      fp.spec = spec;
+      for (uint8_t c = 0; c < 4; ++c) fp.check_proven[c] = check_proven[c];
       for (size_t p : cone_pos) {
         claimed[p] = 1;
         fp.cone_ops.push_back(orig_ops[p]);
@@ -12515,27 +12863,10 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
       dens_to_plan[plans[k].dens_pos] = k;
 
     Builder b(m);
-    m.region(r).ops.clear();
-    for (size_t i = 0; i < n_ops; ++i) {
-      auto pit = dens_to_plan.find(i);
-      if (pit != dens_to_plan.end()) {
-        const FusionPlan& fp = plans[pit->second];
-        const Op dop = m.op(orig_ops[fp.dens_pos]);
-        const KernelSite orig_site = m.site(dop.site_id());
-        const std::vector<ValueId> dens_ins = ins_of(m, dop);
-
-        // Clone a scalar (N == 1) KernelSite for the stdlib density call.
-        KernelSite scalar_site = orig_site;
-        scalar_site.udata = nullptr;
-        const uint32_t scalar_site_id = b.add_site(std::move(scalar_site));
-
-        b.set_region(r);
-        const ValueId lo = b.constant_i32(0);
-        const ValueId hi = b.constant_i32((int32_t)(fp.N - 1));
-        const size_t before_for = m.region(r).ops.size();
-        b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
-          std::unordered_map<uint32_t, ValueId> scalar_of;
-          std::unordered_map<uint32_t, ValueId> leaf_extract;
+    auto clone_cone_ops =
+        [&](const std::vector<OpId>& ops_to_clone, ValueId iv,
+            std::unordered_map<uint32_t, ValueId>& scalar_of,
+            std::unordered_map<uint32_t, ValueId>& leaf_extract) {
           auto get_scalar = [&](ValueId v) -> ValueId {
             auto sit = scalar_of.find(v.v);
             if (sit != scalar_of.end()) return sit->second;
@@ -12546,8 +12877,7 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
             leaf_extract[v.v] = ex;
             return ex;
           };
-
-          for (OpId coi : fp.cone_ops) {
+          for (OpId coi : ops_to_clone) {
             const Op cop = m.op(coi);
             const ValueId old_y = m.out(cop, 0);
             ValueId new_y;
@@ -12560,15 +12890,18 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
                 break;
               case OpKind::Binary:
                 new_y = b.binary((BinaryOp)cop.sub, get_scalar(m.in(cop, 0)),
-                                 get_scalar(m.in(cop, 1)));
+                                 get_scalar(m.in(cop, 1)), cop.law);
                 break;
-              case OpKind::Ternary:
-                new_y = b.new_value(Type::scalar());
+              case OpKind::Ternary: {
+                Type st = Type::scalar(m.type(old_y).elem);
+                st.flags = m.type(old_y).flags;
+                new_y = b.new_value(st);
                 b.emit(OpKind::Ternary, cop.sub,
                        {get_scalar(m.in(cop, 0)), get_scalar(m.in(cop, 1)),
                         get_scalar(m.in(cop, 2))},
                        {new_y}, cop.aux);
                 break;
+              }
               case OpKind::Cmp:
                 new_y = b.cmp((CmpOp)cop.sub, get_scalar(m.in(cop, 0)),
                               get_scalar(m.in(cop, 1)));
@@ -12607,6 +12940,151 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
             }
             scalar_of[old_y.v] = new_y;
           }
+        };
+    auto emit_arg_check = [&](const DensityArgCheck& chk, ValueId val,
+                              bool is_vec, ValueId iv) {
+      ValueId bad;
+      const double inf = std::numeric_limits<double>::infinity();
+      switch (chk.kind) {
+        case DensityCheckKind::NotNan:
+          bad = b.cmp(CmpOp::Ne, val, val);
+          break;
+        case DensityCheckKind::Finite: {
+          const ValueId av = b.unary(UnaryOp::Fabs, val);
+          const ValueId is_inf = b.cmp(CmpOp::Eq, av, b.constant(inf));
+          const ValueId is_nan = b.cmp(CmpOp::Ne, val, val);
+          bad = b.binary(BinaryOp::Or, is_inf, is_nan);
+          break;
+        }
+        case DensityCheckKind::Positive: {
+          const ValueId ok = b.cmp(CmpOp::Gt, val, b.constant(0.0));
+          bad = b.unary(UnaryOp::Not, ok);
+          break;
+        }
+        case DensityCheckKind::PositiveFinite: {
+          const ValueId not_pos =
+              b.unary(UnaryOp::Not, b.cmp(CmpOp::Gt, val, b.constant(0.0)));
+          const ValueId av = b.unary(UnaryOp::Fabs, val);
+          const ValueId is_inf = b.cmp(CmpOp::Eq, av, b.constant(inf));
+          bad = b.binary(BinaryOp::Or, not_pos, is_inf);
+          break;
+        }
+        case DensityCheckKind::Nonnegative: {
+          const ValueId ok = b.cmp(CmpOp::Ge, val, b.constant(0.0));
+          bad = b.unary(UnaryOp::Not, ok);
+          break;
+        }
+        case DensityCheckKind::UnitInterval: {
+          const ValueId ge0 = b.cmp(CmpOp::Ge, val, b.constant(0.0));
+          const ValueId le1 = b.cmp(CmpOp::Le, val, b.constant(1.0));
+          bad = b.unary(UnaryOp::Not, b.binary(BinaryOp::And, ge0, le1));
+          break;
+        }
+      }
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            if (is_vec) {
+              const ValueId idx1 =
+                  b.binary(BinaryOp::IAdd, iv, b.constant_i32(1));
+              inline_reject(b, MessageError::Domain,
+                            {chk.prefix_vec, "] is ", chk.suffix},
+                            {true, false}, {idx1, val});
+            } else {
+              inline_reject(b, MessageError::Domain,
+                            {chk.prefix_scalar, chk.suffix}, {false}, {val});
+            }
+            return {};
+          },
+          [&]() -> std::vector<ValueId> { return {}; });
+    };
+
+    m.region(r).ops.clear();
+    for (size_t i = 0; i < n_ops; ++i) {
+      auto pit = dens_to_plan.find(i);
+      if (pit != dens_to_plan.end()) {
+        const FusionPlan& fp = plans[pit->second];
+        const Op dop = m.op(orig_ops[fp.dens_pos]);
+        const KernelSite orig_site = m.site(dop.site_id());
+        const std::vector<ValueId> dens_ins = ins_of(m, dop);
+
+        // Clone a scalar (N == 1) KernelSite for the stdlib density call.
+        KernelSite scalar_site = orig_site;
+        scalar_site.udata = nullptr;
+        const uint32_t scalar_site_id = b.add_site(std::move(scalar_site));
+
+        b.set_region(r);
+        const ValueId lo = b.constant_i32(0);
+        const ValueId hi = b.constant_i32((int32_t)(fp.N - 1));
+
+        // 1) Whole-argument validation pre-pass in exact Stan check order
+        //    with 1-based [idx] for vector arguments, before any TargetAdd so
+        //    failure-state frame.lp and competing-error ordering match the
+        //    original summed density call exactly.
+        std::unordered_map<uint32_t, OpId> cone_def;
+        for (OpId coi : fp.cone_ops) cone_def[m.out(m.op(coi), 0).v] = coi;
+        for (uint8_t c = 0; c < fp.spec.n_checks; ++c) {
+          if (fp.check_proven[c]) continue;
+          const auto& chk = fp.spec.checks[c];
+          const ValueId arg_v = dens_ins[chk.arg];
+          if (m.type(arg_v).size() == 1) {
+            emit_arg_check(chk, arg_v, false, ValueId{});
+          } else {
+            // Collect only the subset of cone_ops needed to compute arg_v.
+            std::unordered_set<uint32_t> need;
+            std::vector<ValueId> wl{arg_v};
+            while (!wl.empty()) {
+              const ValueId cur = wl.back();
+              wl.pop_back();
+              if (!need.insert(cur.v).second) continue;
+              auto it = cone_def.find(cur.v);
+              if (it == cone_def.end()) continue;
+              const Op cop = m.op(it->second);
+              for (int k = 0; k < cop.n_in; ++k) wl.push_back(m.in(cop, k));
+            }
+            std::vector<OpId> sub_cone;
+            for (OpId coi : fp.cone_ops) {
+              if (need.count(m.out(m.op(coi), 0).v)) sub_cone.push_back(coi);
+            }
+            const size_t before_chk = m.region(r).ops.size();
+            b.for_loop(lo, hi, {},
+                       [&](ValueId iv, const std::vector<ValueId>&) {
+                         std::unordered_map<uint32_t, ValueId> scalar_of;
+                         std::unordered_map<uint32_t, ValueId> leaf_extract;
+                         clone_cone_ops(sub_cone, iv, scalar_of, leaf_extract);
+                         ValueId val;
+                         auto sit = scalar_of.find(arg_v.v);
+                         if (sit != scalar_of.end()) {
+                           val = sit->second;
+                         } else {
+                           val = b.extract(arg_v, {iv});
+                         }
+                         emit_arg_check(chk, val, true, iv);
+                         return std::vector<ValueId>{};
+                       });
+            for (size_t k = before_chk; k < m.region(r).ops.size(); ++k) {
+              const OpId oi = m.region(r).ops[k];
+              if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+            }
+          }
+        }
+
+        // 2) Fused density evaluation + TargetAdd loop.
+        const size_t before_for = m.region(r).ops.size();
+        b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+          std::unordered_map<uint32_t, ValueId> scalar_of;
+          std::unordered_map<uint32_t, ValueId> leaf_extract;
+          clone_cone_ops(fp.cone_ops, iv, scalar_of, leaf_extract);
+          auto get_scalar = [&](ValueId v) -> ValueId {
+            auto sit = scalar_of.find(v.v);
+            if (sit != scalar_of.end()) return sit->second;
+            if (m.type(v).size() == 1) return v;
+            auto lit = leaf_extract.find(v.v);
+            if (lit != leaf_extract.end()) return lit->second;
+            const ValueId ex = b.extract(v, {iv});
+            leaf_extract[v.v] = ex;
+            return ex;
+          };
 
           std::vector<ValueId> s_ins;
           s_ins.reserve(dens_ins.size());

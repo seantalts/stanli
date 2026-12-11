@@ -2565,8 +2565,9 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
           if ((TernaryOp)x.sub != TernaryOp::Fma) return false;
           break;
         case OpKind::Cast:
-          if ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1 &&
-              (CastOp)x.sub != CastOp::ToI32)
+          // CastOp::ToI32 may throw on NaN/out-of-range, so do not admit it
+          // in a pure If arm.
+          if ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1)
             return false;
           break;
         default:
@@ -2688,6 +2689,7 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
             ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1 &&
              (CastOp)x.sub != CastOp::ToI32))
           return false;
+        if ((CastOp)x.sub == CastOp::ToI32 && seen_direct_outer) return false;
         body_vals[m.out(x, 0).v] = 1;
         ++n_tiles;
         ++work;
@@ -2756,7 +2758,7 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
           case AdjMode::Whole:
           case AdjMode::Assign:
             if (x.n_in != 2 || m.types[m.in(x, 1).v].size() != 1 ||
-                !reg_dst(m.in(x, 0)))
+                !body_cells[m.in(x, 0).v])
               return false;
             break;
           case AdjMode::Lp:
@@ -3032,6 +3034,18 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
           break;
         }
       }
+    }
+    // When block_* SIMD math was active and a lane failed, replay the failing
+    // block in scalar trip order so failure prefixes use scalar libm and match
+    // the JIT's cold_replay bit-for-bit.
+    if (b.simd_math && stop_i < b.n) {
+      const ValueId iv_arg = body.args[0];
+      for (int64_t l = 0; l < b.n; ++l) {
+        V(iv_arg)[0] = (double)(lo + s + l);
+        OpId y;
+        if (run_region(body, y) != 0) return 1;
+      }
+      return 1;
     }
     // The target terms and the additions to cells from outside the loop,
     // trip by trip and within a trip in the ops' order: the scalar loop's

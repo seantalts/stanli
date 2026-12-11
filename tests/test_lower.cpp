@@ -9425,7 +9425,8 @@ int main() {
       if (op.kind == OpKind::For && (op.law & kForBlock)) ++block_fors;
       if (op.kind == OpKind::TapePushF64) ++tape_pushes;
     }
-    check(block_fors == 1, "producer_density_fusion: 1 fused kForBlock loop");
+    check(block_fors == 2,
+          "producer_density_fusion: pre-check + fused kForBlock loops");
     check(tape_pushes == 0, "producer_density_fusion: 0 TapePushF64");
     const double pt[3] = {0.4, 1.2, 0.9};
     double gi[3] = {};

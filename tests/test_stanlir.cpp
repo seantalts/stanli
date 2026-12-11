@@ -3158,6 +3158,63 @@ void test_block_for_fail_lane() {
   // Lanes 0..4 add (10+i)+(100+i) = 570.0; lane 5 adds (10+5) = 15.0 before
   // rejecting; total = 585.0.
   run_case("block_fail_before_and_after", true, 585.0);
+
+  // Must-Fix #11: failing lane after a block transcendental (log) must leave
+  // bit-exact frame.lp across interpreter and JIT (cold scalar replay).
+  {
+    constexpr int N = 64;
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 const ValueId bad = b.cmp(CmpOp::Eq, iv, b.constant_i32(3));
+                 b.if_else(
+                     bad,
+                     [&] {
+                       b.reject("lane 3 log reject", {xi});
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 b.target_add(b.unary(UnaryOp::Log, xi));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+      if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+
+    std::vector<double> pt(N);
+    for (int k = 0; k < N; ++k) pt[k] = 0.37 + 0.13 * k;
+    auto r_interp = runner(*M);
+    expect_true("block_fail_after_log interp throws",
+                throws<std::domain_error>([&] { r_interp->forward(pt.data()); },
+                                          "lane 3 log reject"));
+    const double lp_i = r_interp->frame().lp;
+    const double expected = std::log(pt[0]) + std::log(pt[1]) + std::log(pt[2]);
+    expect_true("block_fail_after_log interp matches scalar libm",
+                std::memcmp(&lp_i, &expected, sizeof(double)) == 0);
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M->ad.fwd_fn;
+      e.bwd = M->ad.bwd_fn;
+      auto code = JitRunner::compile(M->m, e, pol, "block_fail_after_log");
+      expect_true("block_fail_after_log JIT compiles",
+                  code && code->compiled());
+      auto r_jit = runner(*M);
+      r_jit->set_jit(code);
+      expect_true("block_fail_after_log JIT throws",
+                  throws<std::domain_error>([&] { r_jit->forward(pt.data()); },
+                                            "lane 3 log reject"));
+      const double lp_j = r_jit->frame().lp;
+      expect_true("block_fail_after_log interp==JIT bits",
+                  std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+    }
+  }
 }
 
 int main() {

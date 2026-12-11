@@ -6871,6 +6871,228 @@ void test_fuse_producer_density() {
     const int fused = pass_fuse_producer_density(p.m, p.fn, po);
     expect_count("fuse_producer_density skips external-use cone", fused, 0);
   }
+
+  // 3) Must-Fix #6: whole-argument check order, vector [idx] diagnostic, and
+  //    unchanged failure-state frame.lp.
+  {
+    auto make_err_prog = [&]() {
+      return build([&](Builder& b) {
+        const ValueId y = b.param(Type::vec(N));
+        const ValueId a = b.param(Type::scalar());
+        const ValueId slope = b.param(Type::scalar());
+        const ValueId sigma = b.param(Type::scalar());
+        const ValueId x = b.data(Type::vec(N), 0);
+        b.target_add(b.constant(42.0));
+        const ValueId prod = b.binary(BinaryOp::Mul, slope, x);
+        const ValueId mu = b.binary(BinaryOp::Add, a, prod);
+        KernelSite ks;
+        const DensityMode dm{0b111, false, false};
+        if (!bind_kernel_site(OP_NORMAL_LPDF, dm.byte(), {N, N, 1}, 1, {},
+                              nullptr, &ks))
+          throw std::logic_error("missing OP_NORMAL_LPDF kernel");
+        ks.adjoint_mask = dm.active;
+        const uint32_t sid = b.add_site(std::move(ks));
+        const ValueId lp =
+            b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0];
+        b.target_add(lp);
+      });
+    };
+    Prog opt = make_err_prog();
+    opt.m.data_pool = data;
+    PassOptions po;
+    const int fused = pass_fuse_producer_density(opt.m, opt.fn, po);
+    expect_count("fuse_producer_density err_prog fused", fused, 1);
+    pass_inline_stdlib_densities(opt.m, opt.fn, po);
+    const AdResult ad = build_reverse_ad(opt.m, opt.fn);
+    lower_to_core(opt.m);
+
+    auto check_err = [&](const char* label, const std::vector<double>& pt,
+                         const char* expected_substr) {
+      for (bool use_jit : {false, true}) {
+        if (use_jit && !jit_available()) continue;
+        InterpRunner r(opt.m, ad, opt.fn);
+        if (use_jit) {
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          JitEntries e;
+          e.fwd = ad.fwd_fn;
+          e.bwd = ad.bwd_fn;
+          auto code = JitRunner::compile(opt.m, e, pol, label);
+          expect_true(std::string(label) + " jit compiles",
+                      code && code->compiled());
+          r.set_jit(code);
+        }
+        bool threw = false;
+        std::string msg;
+        try {
+          r.forward(pt.data());
+        } catch (const std::domain_error& ex) {
+          threw = true;
+          msg = ex.what();
+        }
+        expect_true(
+            std::string(label) + (use_jit ? " jit" : " interp") + " throws",
+            threw);
+        expect_true(std::string(label) + (use_jit ? " jit" : " interp") +
+                        " msg contains '" + expected_substr + "' (got '" + msg +
+                        "')",
+                    msg.find(expected_substr) != std::string::npos);
+        const double lp_after = r.frame().lp;
+        const double expected_lp = 42.0;
+        expect_true(std::string(label) + (use_jit ? " jit" : " interp") +
+                        " lp unchanged on failure",
+                    std::memcmp(&lp_after, &expected_lp, sizeof(double)) == 0);
+      }
+    };
+
+    // 3a) y[5] = NaN vs mu[0] = Inf -> y check runs first, reports [6].
+    {
+      std::vector<double> pt(N + 3, 1.0);
+      pt[5] = std::numeric_limits<double>::quiet_NaN();
+      pt[N] = std::numeric_limits<double>::infinity();  // a = Inf -> mu[0]=Inf
+      pt[N + 1] = 0.0;
+      pt[N + 2] = 1.0;
+      check_err("competing_y_vs_mu", pt, "Random variable[6]");
+    }
+    // 3b) mu[5] = Inf (via x[5] > 0, slope = Inf) vs sigma = -1.0 -> mu[6]
+    //     beats sigma, and lp stays 42.0.
+    {
+      Prog opt2 = make_err_prog();
+      std::vector<double> d2(N, 0.0);
+      d2[5] = 1.0;
+      opt2.m.data_pool = d2;
+      pass_fuse_producer_density(opt2.m, opt2.fn, po);
+      pass_inline_stdlib_densities(opt2.m, opt2.fn, po);
+      const AdResult ad2 = build_reverse_ad(opt2.m, opt2.fn);
+      lower_to_core(opt2.m);
+      std::vector<double> pt(N + 3, 1.0);
+      pt[N] = 0.0;
+      pt[N + 1] =
+          std::numeric_limits<double>::infinity();  // mu[0..4]=0*Inf=NaN
+      // Set x[0..4]=0 so wait: 0*Inf is NaN at lane 0; instead use a=1e308,
+      // slope=1e308 with d2[5]=1.0 so mu[0..4]=1e308 (finite), mu[5]=Inf!
+      pt[N] = 1e308;
+      pt[N + 1] = 1e308;
+      pt[N + 2] = -1.0;  // invalid sigma
+      InterpRunner r(opt2.m, ad2, opt2.fn);
+      std::string msg;
+      try {
+        r.forward(pt.data());
+      } catch (const std::domain_error& ex) {
+        msg = ex.what();
+      }
+      expect_true("competing_mu_vs_sigma reports Location parameter[6] (got '" +
+                      msg + "')",
+                  msg.find("Location parameter[6]") != std::string::npos);
+      expect_true("competing_mu_vs_sigma leaves lp == 42.0",
+                  r.frame().lp == 42.0);
+    }
+  }
+
+  // 4) Must-Fix #7: lognormal_lpdf with y==0 must NOT fuse (must preserve
+  //    whole-density support returning -Inf with ALL partials zero).
+  {
+    constexpr int M = 8;
+    Prog p = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(M));
+      const ValueId a = b.param(Type::scalar());
+      const ValueId sigma = b.param(Type::scalar());
+      const ValueId x = b.data(Type::vec(M), 0);
+      const ValueId mu = b.binary(BinaryOp::Add, a, x);
+      KernelSite ks;
+      const DensityMode dm{0b111, false, false};
+      if (!bind_kernel_site(OP_LOGNORMAL_LPDF, dm.byte(), {M, M, 1}, 1, {},
+                            nullptr, &ks))
+        throw std::logic_error("missing OP_LOGNORMAL_LPDF kernel");
+      ks.adjoint_mask = dm.active;
+      const uint32_t sid = b.add_site(std::move(ks));
+      b.target_add(b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0]);
+    });
+    p.m.data_pool.assign(M, 0.5);
+    PassOptions po;
+    const int fused = pass_fuse_producer_density(p.m, p.fn, po);
+    expect_count("lognormal with active y refuses fusion", fused, 0);
+    const AdResult ad = build_reverse_ad(p.m, p.fn);
+    lower_to_core(p.m);
+    InterpRunner r(p.m, ad, p.fn);
+    std::vector<double> pt(M + 2, 1.0);
+    pt[3] = 0.0;  // y[3] == 0 triggers whole-density support
+    std::vector<double> g(M + 2, 99.0);
+    const double lp = r.gradient(pt.data(), 1.0, g.data());
+    expect_true("lognormal support lp == -Inf", std::isinf(lp) && lp < 0.0);
+    for (int k = 0; k < M + 2; ++k) {
+      expect_true("lognormal support partial[" + std::to_string(k) + "] == 0",
+                  g[k] == 0.0);
+    }
+  }
+
+  // 5) Must-Fix #8: scalar cloning preserves BinaryOp::Pow law
+  //    (kPowZeroBaseScalar vs kPowZeroBaseGuarded at base=0, exp=1).
+  {
+    constexpr int M = 8;
+    Prog base = build([&](Builder& b) {
+      const ValueId base_v = b.param(Type::vec(M));
+      const ValueId exp_v = b.constant_vec(std::vector<double>(M, 1.0));
+      const ValueId y = b.data(Type::vec(M), 0);
+      const ValueId mu =
+          b.binary(BinaryOp::Pow, base_v, exp_v, kPowZeroBaseScalar);
+      KernelSite ks;
+      const DensityMode dm{0b010, false, false};
+      if (!bind_kernel_site(OP_NORMAL_LPDF, dm.byte(), {M, M, 1}, 1, {},
+                            nullptr, &ks))
+        throw std::logic_error("missing OP_NORMAL_LPDF kernel");
+      ks.adjoint_mask = dm.active;
+      const uint32_t sid = b.add_site(std::move(ks));
+      b.target_add(
+          b.call_kernel(sid, {y, mu, b.constant(1.0)}, {Type::scalar()})[0]);
+    });
+    base.m.data_pool.assign(M, 2.0);
+    Prog opt = base;
+    PassOptions po;
+    const int fused = pass_fuse_producer_density(opt.m, opt.fn, po);
+    expect_count("pow_law cone fused", fused, 1);
+    pass_inline_stdlib_densities(opt.m, opt.fn, po);
+    // Base = 0.0, exp = 1.0: d(0^1)/dbase = 1 under kPowZeroBaseScalar (so
+    // d(normal_lpdf(2 | 0, 1))/dbase = 2.0, NOT 0.0!).
+    check_parity("fuse_producer_density pow_law", base, opt,
+                 {std::vector<double>(M, 0.0)}, 1e-12, true);
+  }
+
+  // 6) Should-Fix #2: Cmp (I1) + Select (I1 cond) + Gather (I32 idx) cone
+  //    admits and matches unfused lp & gradients.
+  {
+    constexpr int M = 16;
+    Prog base = build([&](Builder& b) {
+      const ValueId theta = b.param(Type::vec(4));
+      const ValueId shift = b.param(Type::scalar());
+      std::vector<int32_t> idx_v(M);
+      for (int i = 0; i < M; ++i) idx_v[i] = i % 4;
+      const ValueId idx = b.constant_ivec(idx_v);
+      const ValueId g = b.gather(theta, idx);
+      const ValueId cond =
+          b.cmp(CmpOp::Gt, g, b.constant_vec(std::vector<double>(M, 0.0)));
+      const ValueId shifted = b.binary(BinaryOp::Add, g, shift);
+      const ValueId mu = b.select(cond, shifted, g);
+      const ValueId y = b.data(Type::vec(M), 0);
+      KernelSite ks;
+      const DensityMode dm{0b010, false, false};
+      if (!bind_kernel_site(OP_NORMAL_LPDF, dm.byte(), {M, M, 1}, 1, {},
+                            nullptr, &ks))
+        throw std::logic_error("missing OP_NORMAL_LPDF kernel");
+      ks.adjoint_mask = dm.active;
+      const uint32_t sid = b.add_site(std::move(ks));
+      b.target_add(
+          b.call_kernel(sid, {y, mu, b.constant(1.0)}, {Type::scalar()})[0]);
+    });
+    base.m.data_pool.assign(M, 0.5);
+    Prog opt = base;
+    PassOptions po;
+    const int fused = pass_fuse_producer_density(opt.m, opt.fn, po);
+    expect_count("cmp_select_gather cone fused", fused, 1);
+    pass_inline_stdlib_densities(opt.m, opt.fn, po);
+    check_parity("fuse_producer_density cmp_select_gather", base, opt,
+                 {{-0.5, 0.3, -0.2, 0.8, 0.4}}, 1e-12, true);
+  }
 }
 
 int main() {
