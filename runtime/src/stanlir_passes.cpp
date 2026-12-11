@@ -8414,7 +8414,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
   static constexpr int64_t kMaxFoldTrips = int64_t{1} << 20;
   static constexpr int64_t kMaxTotalEvals = int64_t{8} << 20;
   static constexpr size_t kMaxFlattenLeaves = 64;
-  static constexpr size_t kMaxTreeVisits = 128;
+  static constexpr size_t kMaxTreeVisits = 256;
 
   if (*eval_ops >= kMaxTotalEvals) return 0;
 
@@ -8466,7 +8466,6 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     RegionId body_r{};
     vector<HoistedTerm> hoisted;
     vector<TargetRewrite> target_rewrites;
-    vector<OpId> untouched_targets;
     bool has_surviving_target = false;
     int folded_terms = 0;
   };
@@ -9030,7 +9029,6 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
 
       for (TargetEntry& te : entries) {
         if (!te.accepted) {
-          plan.untouched_targets.push_back(te.target_op);
           plan.has_surviving_target = true;
           continue;
         }
@@ -9064,21 +9062,27 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
   std::unordered_map<uint32_t, vector<OpId>> replace_target;
   int total_folded = 0;
 
+  bool any_partial_fold = false;
+  for (const LoopPlan& plan : plans) {
+    if (plan.has_surviving_target) {
+      any_partial_fold = true;
+      break;
+    }
+  }
+  const uint8_t fn_comp_flag = any_partial_fold ? kCompensated : 0;
+
   for (const LoopPlan& plan : plans) {
     total_folded += plan.folded_terms;
-    // When a loop is partially folded (hoisted terms emitted before the loop
-    // while at least one TargetAdd remains inside the loop), hoisting a large
-    // sum ahead of tiny residual increments could otherwise cause the tiny
-    // residuals to round away on every trip (e.g. N < kFoldMinTerms = 256).
-    // Mark all hoisted and surviving TargetAdds of a partially-folded loop
-    // with kCompensated so lp + lp_comp preserves full precision.
-    const uint8_t comp_flag = plan.has_surviving_target ? kCompensated : 0;
-    if (comp_flag) {
-      for (OpId ut : plan.untouched_targets) m.or_op_flags(ut, comp_flag);
-    }
+    // When any loop in this function is partially folded (hoisted terms emitted
+    // before the loop while at least one TargetAdd remains inside the loop),
+    // mark ALL TargetAdds in the function (pre-loop, hoisted, surviving loop,
+    // and post-loop) with kCompensated so lp + lp_comp accumulates every target
+    // increment symmetrically: tiny loop residuals never round away behind a
+    // large hoisted term, and earlier negative rounding errors never vanish
+    // while later positive loop increments accumulate into +Inf.
     vector<OpId> pre;
     for (const HoistedTerm& ht : plan.hoisted) {
-      const uint8_t hflags = ht.flags | comp_flag;
+      const uint8_t hflags = ht.flags | fn_comp_flag;
       if (ht.is_const) {
         const ValueId cv = add_value(m, scalar_f64(false));
         pre.push_back(const_op_for(m, cv, &ht.coeff));
@@ -9199,7 +9203,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
       }
       if (has_val[0]) {
         seq.push_back(add_op(m, OpKind::TargetAdd, 0, {rebuilt[0]}, {}, 0, 0,
-                             tr.flags | comp_flag));
+                             tr.flags | fn_comp_flag));
       }
       replace_target.emplace(tr.target_op.v, std::move(seq));
     }
@@ -9219,6 +9223,9 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
       if (rit != replace_target.end()) {
         ops.insert(ops.end(), rit->second.begin(), rit->second.end());
       } else {
+        if (fn_comp_flag && m.op(oi).kind == OpKind::TargetAdd) {
+          m.or_op_flags(oi, fn_comp_flag);
+        }
         ops.push_back(oi);
       }
     }

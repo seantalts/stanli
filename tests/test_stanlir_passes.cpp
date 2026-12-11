@@ -9010,9 +9010,9 @@ void test_fold_loop_target_terms() {
       return out;
     };
 
-    // 7c) Unshared binary tree leaf cap (`kMaxFlattenLeaves = 64`):
-    //     40 leaves folds (control); 70 leaves hits ONLY the 64-leaf cap
-    //     (bounds-proven extract so kMayThrow does not reject early).
+    // 7c) Unshared binary tree leaf cap (`kMaxFlattenLeaves = 64`, while
+    //     `kMaxTreeVisits = 256`): 64 leaves (127 visits <= 256) folds
+    //     (control); 65 leaves (129 visits << 256) hits ONLY the 64-leaf cap.
     {
       const auto build_wide_leaves = [&](int n_leaves) {
         return build(
@@ -9032,27 +9032,28 @@ void test_fold_loop_target_terms() {
             },
             d_data);
       };
-      Prog ctrl = build_wide_leaves(40);
+      Prog ctrl = build_wide_leaves(64);
       pass_const_fold_and_licm(ctrl.m, ctrl.fn, po);
-      expect_true("40-leaf unshared tree folds (control)",
-                  pass_fold_loop_target_terms(ctrl.m, ctrl.fn, po) >= 39);
-      Prog wide_base = build_wide_leaves(70);
+      expect_true("64-leaf unshared tree folds (control)",
+                  pass_fold_loop_target_terms(ctrl.m, ctrl.fn, po) == 63);
+      Prog wide_base = build_wide_leaves(65);
       Prog wide_opt = wide_base;
       pass_const_fold_and_licm(wide_opt.m, wide_opt.fn, po);
       expect_true(
-          "70-leaf unshared tree hits 64-leaf cap cleanly",
+          "65-leaf unshared tree hits 64-leaf cap cleanly (visits=129)",
           pass_fold_loop_target_terms(wide_opt.m, wide_opt.fn, po) == 0);
       assert_function_valid(wide_opt.m, FuncId{wide_opt.fn}, IrStage::High,
                             "test_fold_loop_target_terms_leaf_cap");
-      check_parity("70-leaf unshared tree parity", wide_base, wide_opt,
+      check_parity("65-leaf unshared tree parity", wide_base, wide_opt,
                    {{0.5}, {-1.25}});
     }
 
     // 7d) Direct regression for distinct-value cap (`visited.size() > 256`):
-    //     A shallow balanced binary tree of depth D has 2^(D+1) - 1 distinct
-    //     nodes with peak worklist <= 3*D << 256 and steps <= 2*nodes < 1024.
-    //     Depth 6 (127 nodes) folds (control); depth 7 (255 + 4 = 259 distinct
-    //     values, peak worklist <= 25, steps <= 520) hits ONLY visited cap.
+    //     A shallow balanced binary tree of depth D has 2^(D+1) - 1 add nodes
+    //     plus distinct leaf constants (depth 6: 195 distinct values; depth 7:
+    //     387 distinct values, full traversal <= 900 steps < 1024, peak
+    //     worklist <= 25 << 256). Depth 6 folds (control); depth 7 hits ONLY
+    //     the distinct-value cap.
     {
       const auto build_tree = [&](int depth) {
         return build([&](Builder& b) {
@@ -9288,7 +9289,11 @@ void test_fold_loop_target_terms() {
         }
         const int nf = pass_fold_loop_target_terms(opt.m, opt.fn, po);
         if (kind == 2) {
+          // Rule B emits a hoisted `Mul(sum_d, 2.0)` pre-loop op (whereas Rule
+          // D would emit a single `Const` with 0 Muls), proving Rule B fired.
           expect_true(tag + " folds finite Rule B control", nf == 1);
+          expect_true(tag + " hoisted Mul proves Rule B (not Rule D) fired",
+                      count(opt, OpKind::Binary, BinaryOp::Mul) == 1);
           continue;
         }
         expect_true(tag + " refuses nested non-finite peel", nf == 0);
@@ -9503,6 +9508,19 @@ void test_fold_loop_target_terms() {
         pass_const_fold_and_licm(opt.m, opt.fn, po);
         expect_true(tag + " folds Rule-A constant",
                     pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        // Directly assert every TargetAdd (hoisted, untouched loop, post-loop)
+        // carries kCompensated.
+        int n_ta = 0, n_comp = 0;
+        for (const Region& reg : opt.m.regions) {
+          for (OpId oi : reg.ops) {
+            if (opt.m.op(oi).kind == OpKind::TargetAdd) {
+              ++n_ta;
+              if (opt.m.op(oi).flags & kCompensated) ++n_comp;
+            }
+          }
+        }
+        expect_true(tag + " all 3 TargetAdds marked kCompensated",
+                    n_ta == 3 && n_comp == 3);
         auto co = compile(opt);
         const Outcome oo = evaluate(*co, {1.0});
         expect_true(tag + " preserves exact lp (0 ULP error)",
@@ -9511,6 +9529,102 @@ void test_fold_loop_target_terms() {
                         std::abs(oo.lp_double - kExact) <= 1e-12);
         if (jit_available()) {
           check_parity(tag + " jit parity", opt, opt, {{1.0}}, 0.0, true);
+        }
+      }
+      // Also verify rewritten-residual TargetAdd path carries kCompensated
+      // (single statement `target += x * w[i] + 1073741824.0`).
+      Prog r8g_single = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId xw = mul(b, x, b.extract(w, {i}));
+                         b.target_add(add(b, xw, b.constant(1073741824.0)));
+                         return std::vector<ValueId>{};
+                       });
+            b.target_add(b.constant(-137437904896.0));
+          },
+          w128);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast
+                ? "R7 single-stmt rewritten residual kCompensated [Fast]"
+                : "R7 single-stmt rewritten residual kCompensated [Def]";
+        Prog opt = r8g_single;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule-A constant",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        int n_ta = 0, n_comp = 0;
+        for (const Region& reg : opt.m.regions) {
+          for (OpId oi : reg.ops) {
+            if (opt.m.op(oi).kind == OpKind::TargetAdd) {
+              ++n_ta;
+              if (opt.m.op(oi).flags & kCompensated) ++n_comp;
+            }
+          }
+        }
+        expect_true(tag + " hoisted + rewritten residual + post marked comp",
+                    n_ta == 3 && n_comp == 3);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {1.0});
+        expect_true(tag + " preserves exact lp (0 ULP error)",
+                    !oo.threw && std::abs(oo.lp - kExact) <= 1e-12 &&
+                        !oo.threw_double &&
+                        std::abs(oo.lp_double - kExact) <= 1e-12);
+      }
+    }
+
+    // 8h) Codex R8 Must-Fix: partial-fold compensation must also cover earlier
+    //     pre-loop TargetAdds symmetrically so negative rounding errors before
+    //     the loop do not vanish while positive loop increments accumulate into
+    //     +Inf: `target += DBL_MAX; target += -3*2^968; target += -3*2^968;`
+    //     followed by 128 trips of `target += y * w[i]; target += 1.0;` with
+    //     `y = 2^964`, `w` alternating 0.5 and 1.0 -> must stay finite DBL_MAX!
+    {
+      std::vector<double> w_half_one(128);
+      for (int i = 0; i < 128; ++i)
+        w_half_one[(size_t)i] = (i % 2 == 0) ? 0.5 : 1.0;
+      Prog r8h_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId a = b.param(Type::scalar());
+            const ValueId bv = b.param(Type::scalar());
+            const ValueId y = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            b.target_add(x);
+            b.target_add(a);
+            b.target_add(bv);
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, y, b.extract(w, {i})));
+                         b.target_add(b.constant(1.0));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          w_half_one);
+      const double neg_drop = -3.0 * std::ldexp(1.0, 968);
+      const double y_val = std::ldexp(1.0, 964);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast ? "R8 symmetric pre-loop kCompensated [Fast]"
+                                 : "R8 symmetric pre-loop kCompensated [Def]";
+        Prog opt = r8h_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule-A constant",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {dbl_max, neg_drop, neg_drop, y_val});
+        expect_true(tag + " returns finite DBL_MAX (not +Inf)",
+                    !oo.threw && oo.lp == dbl_max && !oo.threw_double &&
+                        oo.lp_double == dbl_max);
+        if (jit_available()) {
+          check_parity(tag + " jit parity", opt, opt,
+                       {{dbl_max, neg_drop, neg_drop, y_val}}, 0.0, true);
         }
       }
     }
