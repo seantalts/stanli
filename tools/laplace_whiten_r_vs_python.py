@@ -1,31 +1,26 @@
 #!/usr/bin/env python3
 """Check that the R and Python laplace_whiten builders agree.
 
-Runs both on the same model, data and starting point (zeros, so Pathfinder
-does not enter) and compares what they return:
+Both bindings call the same C++ runtime builder (and the same C++ Pathfinder
+mean via stanli_pathfinder_mean_with_poll when init is omitted). Checks both
+explicit-zero init and no-init Pathfinder starts (including seeds > INT_MAX)
+and compares what they return:
 
+  theta_start the Pathfinder starting point (no-init mode)
   q_hat       the marginal mode, relative to 1 + |q_hat|
-  theta_hat   the same for the hyperparameters; Python's outer optimizer is
-              L-BFGS-B with analytic gradients of the marginal, R's is BFGS
-              with forward differences (R's L-BFGS-B aborts on these
-              objectives), so this is where the two differ most
-  perm, nnz_L, n_clipped, rank   equal when the factored matrices have the
-              same pattern, which they do unless an entry sits on the
-              threshold
-  L           max |L_R - L_py| relative to max |L_py|; the two sides
-              difference the gradient at slightly different modes
+  theta_hat   the hyperparameters at the marginal mode
+  perm, nnz_L, n_clipped, rank, gradients, warnings   must match identically
+  L           max |L_R - L_py| relative to max |L_py|
 
 Models: radon centred (posteriordb), bern_glmm (brms, non-centred intercepts),
 crossed_c (brms, crossed centred intercepts), and the saddle model of
 tests/test_laplace_whiten.py with both parameters latent, so no outer
 optimizer moves off the saddle and the repair is needed.
 
-The tolerances are TOL_MODE, 1e-3 for q_hat, theta_hat and L. The two
-optimizers stop on a relative decrease of the objective of 1e-10, which on a
-flat marginal leaves theta uncertain to about 1e-4; the largest differences
-seen are 2.2e-4 (q_hat and theta_hat, crossed_c) and 1.1e-4 (L, bern_glmm), so
-the tolerance is a factor of about 5 above them. perm, nnz_L, n_clipped and
-rank are combinatorial and must match exactly.
+Both bindings share the same C++ L-BFGS builder and Pathfinder mean, so exact
+0-ULP agreement is expected (TOL_MODE = 1e-3 guards legacy comparisons, while
+no-init parity checks exact bit-level agreement). perm, nnz_L, n_clipped,
+rank, gradient counts, and warnings must match identically.
 
 Needs numpy, scipy, Rscript with the Matrix package and stanli installed
 (R CMD INSTALL r), and a built runtime:
