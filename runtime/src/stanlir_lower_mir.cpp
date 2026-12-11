@@ -8645,6 +8645,11 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   if (!forward_only) {
     pass_loop_data_tables(m, fn, opt);
     stage("loop_data_tables");
+    if (pass_loop_data_hoist_and_spec(m, fn, opt) > 0) {
+      stage("loop_data_hoist_and_spec");
+      pass_loop_data_tables(m, fn, opt);
+      stage("loop_data_tables_post_hoist");
+    }
   }
   // A forward-only program runs once per draw, which does not repay the
   // preparation time and code size of copying loops.
@@ -8662,6 +8667,8 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   if (forward_only) {
     pass_fuse_run_dots(m, fn, false);
     stage("fuse_run_dots");
+    pass_precompute_lpmf_norms(m, fn, opt.fp_mode);
+    stage("precompute_lpmf_norms");
     return;
   }
   // An unrolled loop of scalar density calls adds its terms as the vector
@@ -8702,6 +8709,8 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   stage("fuse_run_dots");
   pass_inline_stdlib_densities(m, fn, opt);
   stage("inline_stdlib_densities");
+  pass_precompute_lpmf_norms(m, fn, opt.fp_mode);
+  stage("precompute_lpmf_norms");
   pass_gather_kernels(m, fn);
   stage("gather_kernels");
 }

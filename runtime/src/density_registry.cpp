@@ -9,6 +9,7 @@
 #include <stan/math/prim/err/check_size_match.hpp>
 #include <stan/math/prim/prob/discrete_range_lpmf.hpp>
 #include <stan/math/prim/prob/hypergeometric_lpmf.hpp>
+#include <stan/math/prim/fun/binomial_coefficient_log.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 
 #include <algorithm>
@@ -554,6 +555,122 @@ double multinomial_coefficient(uint16_t opcode, const int* counts,
     value -= stan::math::lgamma(counts[i] + 1.0);
   }
   return value + stan::math::lgamma(total);
+}
+
+std::shared_ptr<const LpmfNormCache> build_lpmf_norm_cache(
+    uint16_t opcode, uint8_t variant, const int64_t* in_len, int n_in,
+    int64_t out_len, const int* idata, int64_t n_idata, bool fast_mode) {
+  const DensityMode mode = DensityMode::of(variant);
+  if (mode.propto || idata == nullptr || n_idata <= 0 || in_len == nullptr)
+    return nullptr;
+
+  switch (opcode) {
+    case OP_POISSON_LPMF:
+    case OP_POISSON_LOG_LPMF: {
+      if (n_in != 1 || in_len[0] <= 0) return nullptr;
+      if (mode.elementwise) {
+        if (out_len <= 0 || n_idata != out_len) return nullptr;
+        if (in_len[0] != 1 && in_len[0] != out_len) return nullptr;
+      } else {
+        if (in_len[0] != 1 && n_idata != in_len[0]) return nullptr;
+      }
+      for (int64_t i = 0; i < n_idata; ++i) {
+        if (idata[i] < 0) return nullptr;
+      }
+      auto cache = std::make_shared<LpmfNormCache>();
+      cache->fast_mode = fast_mode;
+      cache->per_elem.resize(static_cast<size_t>(n_idata));
+      for (int64_t i = 0; i < n_idata; ++i)
+        cache->per_elem[static_cast<size_t>(i)] =
+            stan::math::lgamma(idata[i] + 1.0);
+      cache->sum =
+          Eigen::Map<const Eigen::ArrayXd>(cache->per_elem.data(),
+                                           static_cast<Eigen::Index>(n_idata))
+              .sum();
+      return cache;
+    }
+    case OP_BINOMIAL_LPMF:
+    case OP_BINOMIAL_LOGIT_LPMF:
+    case OP_BETA_BINOMIAL_LPMF: {
+      const int want_in = opcode == OP_BETA_BINOMIAL_LPMF ? 2 : 1;
+      if (n_in != want_in) return nullptr;
+      for (int k = 0; k < want_in; ++k)
+        if (in_len[k] <= 0) return nullptr;
+      IntGroups groups;
+      if (!try_int_groups(idata, n_idata, 2, &groups)) return nullptr;
+      const IntGroup& g1 = groups.group[0];
+      const IntGroup& g2 = groups.group[1];
+      int64_t len = 0;
+      if (mode.elementwise) {
+        len = out_len;
+      } else {
+        len = std::max(g1.count, g2.count);
+        for (int k = 0; k < want_in; ++k) len = std::max(len, in_len[k]);
+      }
+      if (len <= 0) return nullptr;
+      if (!g1.scalar && g1.count != len) return nullptr;
+      if (!g2.scalar && g2.count != len) return nullptr;
+      for (int k = 0; k < want_in; ++k)
+        if (in_len[k] != 1 && in_len[k] != len) return nullptr;
+      for (int64_t i = 0; i < len; ++i) {
+        const int ni = g1.at(i);
+        const int Ni = g2.at(i);
+        if (Ni < 0 || ni < 0 || ni > Ni) return nullptr;
+      }
+      auto cache = std::make_shared<LpmfNormCache>();
+      cache->fast_mode = fast_mode;
+      cache->per_elem.resize(static_cast<size_t>(len));
+      double seq_sum = 0.0;
+      for (int64_t i = 0; i < len; ++i) {
+        const double v =
+            stan::math::binomial_coefficient_log(g2.at(i), g1.at(i));
+        cache->per_elem[static_cast<size_t>(i)] = v;
+        seq_sum += v;
+      }
+      cache->sum =
+          (opcode == OP_BINOMIAL_LOGIT_LPMF)
+              ? Eigen::Map<const Eigen::ArrayXd>(cache->per_elem.data(),
+                                                 static_cast<Eigen::Index>(len))
+                    .sum()
+              : seq_sum;
+      return cache;
+    }
+    case OP_MULTINOMIAL_LPMF:
+    case OP_MULTINOMIAL_LOGIT_LPMF:
+    case OP_MULTINOMIAL_SOFTMAX_LPMF: {
+      if (n_in != 1 || mode.elementwise || in_len[0] <= 0 ||
+          n_idata != in_len[0])
+        return nullptr;
+      for (int64_t i = 0; i < n_idata; ++i)
+        if (idata[i] < 0) return nullptr;
+      auto cache = std::make_shared<LpmfNormCache>();
+      cache->fast_mode = fast_mode;
+      cache->sum = multinomial_coefficient(opcode, idata, n_idata);
+      return cache;
+    }
+    case OP_POISSON_LOG_GLM_LPMF: {
+      if (n_in != 3 || mode.elementwise) return nullptr;
+      GlmLayout layout;
+      if (!try_glm_layout(idata, n_idata, &layout)) return nullptr;
+      if (layout.scalar_outcome(0)) return nullptr;
+      const int64_t outcomes =
+          layout.row_vector_design() ? layout.n_outcomes : layout.rows;
+      if (outcomes <= 0 || outcomes > layout.n_outcomes) return nullptr;
+      for (int64_t i = 0; i < outcomes; ++i)
+        if (layout.outcomes[i] < 0) return nullptr;
+      auto cache = std::make_shared<LpmfNormCache>();
+      cache->fast_mode = fast_mode;
+      double s = 0.0;
+      for (int64_t i = 0; i < outcomes; ++i) {
+        const double v = stan::math::lgamma(layout.outcomes[i] + 1.0);
+        s = (i == 0) ? v : s + v;
+      }
+      cache->sum = s;
+      return cache;
+    }
+    default:
+      return nullptr;
+  }
 }
 
 DensityCallArgument integer_density_argument(std::vector<int> values,

@@ -2286,11 +2286,13 @@ void check_multinomial_counts(const KernelCtx& ctx, const char* fn,
         std::vector<int>(ctx.idata, ctx.idata + ctx.n_idata));
 }
 
-// A second input is the coefficient, which the plan computed once.
+// A second input is the coefficient, which the plan computed once; otherwise
+// fall back to a precomputed LpmfNormCache in udata before recomputing.
 double multinomial_coefficient_of(const KernelCtx& ctx, uint16_t opcode) {
-  return ctx.n_in == 2
-             ? ctx.in[1].data[0]
-             : multinomial_coefficient(opcode, ctx.idata, ctx.n_idata);
+  if (ctx.n_in == 2) return ctx.in[1].data[0];
+  if (const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata))
+    return norm->sum;
+  return multinomial_coefficient(opcode, ctx.idata, ctx.n_idata);
 }
 
 // Multinomial has one independent probability edge per count. Preserve the

@@ -2199,19 +2199,25 @@ int fold_control(Module& m, uint32_t fn_idx, PassStats* st) {
   std::function<void(RegionId)> region = [&](RegionId r) {
     const vector<OpId> ops = m.region(r).ops;
     vector<OpId> out;
+    auto clear_dead = [&](RegionId dead) {
+      walk_regions(m, dead, [&](RegionId rr) { m.region(rr).ops.clear(); });
+    };
     auto inline_region = [&](RegionId inner) {
       region(inner);
+      const std::optional<Op> y = yield_of(m, m.region(inner));
       for (OpId oi : m.region(inner).ops)
         if (m.op(oi).kind != OpKind::Yield) out.push_back(oi);
-      return yield_of(m, m.region(inner));
+      m.region(inner).ops.clear();
+      return y;
     };
     for (OpId oi : ops) {
       const Op op = m.op(oi);
       double c;
       if (op.kind == OpKind::If && op.n_regions == 2 &&
           !(op.law & kIfPushBit) && cval(m.in(op, 0), &c)) {
-        const std::optional<Op> y =
-            inline_region(op.region_id(c != 0.0 ? 0 : 1));
+        const int take = c != 0.0 ? 0 : 1;
+        const std::optional<Op> y = inline_region(op.region_id(take));
+        clear_dead(op.region_id(1 - take));
         for (int k = 0; y && k < op.n_out && k < y->n_in; ++k)
           rm.set(m.out(op, k), m.in(*y, k));
         ++n;
@@ -2224,6 +2230,7 @@ int fold_control(Module& m, uint32_t fn_idx, PassStats* st) {
         const double trip = hi - lo + 1;
         const Region& body = m.region(op, 0);
         if (trip <= 0) {
+          clear_dead(op.region_id(0));
           for (int k = 0; k < op.n_out; ++k)
             rm.set(m.out(op, k), m.in(op, 2 + k));
           ++n;
@@ -2253,6 +2260,7 @@ int fold_control(Module& m, uint32_t fn_idx, PassStats* st) {
           for (int k = 0; k < op.n_in && (size_t)k < before.args.size(); ++k)
             rm.set(before.args[(size_t)k], m.in(op, k));
           const std::optional<Op> y = inline_region(op.region_id(0));
+          clear_dead(op.region_id(1));
           for (int j = 0; y && j < op.n_out && j + 1 < y->n_in; ++j)
             rm.set(m.out(op, j), m.in(*y, j + 1));
           ++n;
@@ -5752,6 +5760,1138 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
   return n;
 }
 
+namespace {
+
+bool data_pure_subtree(const Module& m, const Op& op) {
+  for (int k = 0; k < op.n_regions; ++k)
+    for (OpId oi : m.region(op, k).ops) {
+      const Op x = m.op(oi);
+      if (x.kind == OpKind::Yield || x.kind == OpKind::CheckIndex) continue;
+      if (is_control(x.kind)) {
+        if (x.kind == OpKind::For && (x.law & (kForReverse | kLoopPushTrip)))
+          return false;
+        if (x.kind == OpKind::While && (x.law & kLoopPushTrip)) return false;
+        if (x.kind == OpKind::If && (x.law & kIfPushBit)) return false;
+        if (!data_pure_subtree(m, x)) return false;
+        continue;
+      }
+      if (!pure_kind(m, x)) return false;
+    }
+  return true;
+}
+
+bool valid_const_elements(Elem elem, const double* data, int64_t n) {
+  if (elem == Elem::F64) return true;
+  if (elem == Elem::I1) {
+    for (int64_t i = 0; i < n; ++i)
+      if (!(data[i] == 0.0 || data[i] == 1.0)) return false;
+    return true;
+  }
+  if (elem == Elem::I32) {
+    for (int64_t i = 0; i < n; ++i) {
+      const double x = data[i];
+      if (!std::isfinite(x) || std::trunc(x) != x ||
+          x < (double)std::numeric_limits<int32_t>::min() ||
+          x > (double)std::numeric_limits<int32_t>::max())
+        return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool all_slices_identical(const vector<double>& data, int64_t T,
+                          int64_t elem_len) {
+  if (T <= 1) return true;
+  const double* base = data.data();
+  for (int64_t t = 1; t < T; ++t) {
+    const double* cur = base + t * elem_len;
+    for (int64_t k = 0; k < elem_len; ++k)
+      if (bits_of(base[k]) != bits_of(cur[k])) return false;
+  }
+  return true;
+}
+
+class LoopDataHoistAndSpec {
+ public:
+  static constexpr int64_t kMaxTuples = 4096;
+  static constexpr int kMaxLoopDepth = 8;
+  static constexpr int64_t kMaxTableBytes = 65536;
+  static constexpr int64_t kMaxTotalTableBytes = int64_t{4} << 20;
+  static constexpr int64_t kMaxEvalOps = int64_t{1} << 20;
+  static constexpr int64_t kMaxValueElems = 4096;
+
+  LoopDataHoistAndSpec(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                       PassStats* stats)
+      : m_(m), fn_(fn_idx), stats_(stats), stage_(m, fn_idx) {
+    data_ = opt.data_ptr;
+    data_size_ = opt.data_size;
+    if (!data_ && !m.data_pool.empty()) {
+      data_ = m.data_pool.data();
+      data_size_ = (int64_t)m.data_pool.size();
+    }
+  }
+
+  int run() {
+    const RegionId body = m_.functions[fn_].body;
+    {
+      const vector<OpId> top_ops = m_.region(body).ops;
+      ev_ = std::make_unique<FoldEvaluator>(m_, data_, top_ops, &eval_count_);
+      Scope root;
+      root.T = 1;
+      root.tuples.push_back({});
+      // Populate all 0-input Const and valid Data Arg ops across the function.
+      walk_region(m_, body, [&](OpId oi, RegionId) {
+        const Op op = m_.op(oi);
+        if (op.kind == OpKind::Const && op.n_out == 1) {
+          const ValueId y = m_.out(op, 0);
+          if (ev_->run_one(oi)) {
+            ValEntry ve;
+            ve.uniform = true;
+            ve.elem_len = len(m_, y);
+            ve.iv_deps = 0;
+            ve.data = ev_->copy(y);
+            root.local_vals.emplace(y.v, std::move(ve));
+            is_const_val_.insert(y.v);
+          }
+        } else if (op.kind == OpKind::Arg && op.n_out == 1) {
+          const ValueId y = m_.out(op, 0);
+          if (data_ && (int64_t)op.aux + len(m_, y) <= data_size_ &&
+              ev_->run_one(oi)) {
+            ValEntry ve;
+            ve.uniform = true;
+            ve.elem_len = len(m_, y);
+            ve.iv_deps = 0;
+            ve.data = ev_->copy(y);
+            root.local_vals.emplace(y.v, std::move(ve));
+          }
+        }
+      });
+      walk(body, root);
+      ev_.reset();
+    }
+    if (uniform_op_folds_.empty() && use_const_repls_.empty() &&
+        dead_checks_.empty() && table_cands_.empty())
+      return 0;
+    return apply_rewrites();
+  }
+
+ private:
+  struct LoopFrame {
+    OpId loop_op{};
+    ValueId iv{};
+    int64_t lo = 0;
+    int64_t hi = 0;
+    int64_t trip = 0;
+  };
+
+  struct ValEntry {
+    bool uniform = false;
+    int heavy_count = 0;
+    int64_t elem_len = 0;
+    uint64_t iv_deps = 0;
+    int cone_cost = 0;
+    vector<double> data;
+  };
+
+  struct Scope {
+    const Scope* parent = nullptr;
+    bool inherit_nonuniform = true;
+    int64_t T = 1;
+    vector<int32_t> parent_map;
+    vector<LoopFrame> loops;
+    vector<std::array<int64_t, kMaxLoopDepth>> tuples;
+    mutable std::unordered_map<uint32_t, ValEntry> local_vals;
+  };
+
+  struct UseConstRepl {
+    OpId user{};
+    int operand_idx = 0;
+    Type type{};
+    vector<double> val;
+  };
+
+  struct TableCand {
+    OpId oi{};
+    ValueId y{};
+    RegionId region{};
+    vector<LoopFrame> deps;
+    vector<double> table;
+    int64_t entries = 0;
+    int64_t elem_len = 0;
+    int cone_cost = 0;
+  };
+
+  const ValEntry* lookup(ValueId v, const Scope& sc) const {
+    auto it = sc.local_vals.find(v.v);
+    if (it != sc.local_vals.end()) return &it->second;
+    if (sc.parent == nullptr) return nullptr;
+    const ValEntry* pv = lookup(v, *sc.parent);
+    if (pv == nullptr) return nullptr;
+    if (pv->uniform) return pv;
+    if (!sc.inherit_nonuniform) return nullptr;
+    // Project parent non-uniform entry along sc.parent_map.
+    ValEntry proj;
+    proj.heavy_count = pv->heavy_count;
+    proj.elem_len = pv->elem_len;
+    proj.iv_deps = pv->iv_deps;
+    proj.cone_cost = pv->cone_cost;
+    proj.data.resize((size_t)(sc.T * pv->elem_len));
+    for (int64_t t = 0; t < sc.T; ++t) {
+      const int32_t pt = sc.parent_map[(size_t)t];
+      std::copy_n(pv->data.data() + (int64_t)pt * pv->elem_len, pv->elem_len,
+                  proj.data.data() + t * pv->elem_len);
+    }
+    if (all_slices_identical(proj.data, sc.T, pv->elem_len)) {
+      proj.uniform = true;
+      proj.heavy_count = 0;
+      proj.iv_deps = 0;
+      proj.data.resize((size_t)pv->elem_len);
+    }
+    auto [ins_it, _] = sc.local_vals.emplace(v.v, std::move(proj));
+    return &ins_it->second;
+  }
+
+  void set_ev_for_tuple(ValueId v, const ValEntry& ve, int64_t t) {
+    if (ve.uniform)
+      ev_->set(v, ve.data.data());
+    else
+      ev_->set(v, ve.data.data() + t * ve.elem_len);
+  }
+
+  bool can_replace_use_with_const(ValueId old_v, const ValEntry& ve) const {
+    if (!ve.uniform || is_const_val_.count(old_v.v)) return false;
+    const Type& t = m_.type(old_v);
+    if (t.flags & kStaticVar) return false;
+    if (t.size_class != SizeClass::Static || ve.elem_len <= 0 ||
+        ve.elem_len > 64)
+      return false;
+    return valid_const_elements(t.elem, ve.data.data(), ve.elem_len);
+  }
+
+  void maybe_replace_uniform_operands(OpId oi, const Op& op, const Scope& sc,
+                                      int first_operand = 0) {
+    for (int k = first_operand; k < op.n_in; ++k) {
+      const ValueId in_v = m_.in(op, k);
+      const ValEntry* ve = lookup(in_v, sc);
+      if (ve && can_replace_use_with_const(in_v, *ve)) {
+        use_const_repls_.push_back({oi, k, m_.type(in_v), ve->data});
+      }
+    }
+  }
+
+  static bool is_heavy_data_op(const Op& op) {
+    switch (op.kind) {
+      case OpKind::Extract:
+      case OpKind::Gather:
+      case OpKind::Select:
+      case OpKind::Unary:
+      case OpKind::CallKernel:
+      case OpKind::Reduce:
+      case OpKind::For:
+      case OpKind::If:
+      case OpKind::While:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  void try_record_table_cand(OpId oi, const Op& op, RegionId r,
+                             const ValEntry& ve, const Scope& sc) {
+    if (ve.uniform || ve.iv_deps == 0 || op.n_out != 1) return;
+    const ValueId y = m_.out(op, 0);
+    const Type& yt = m_.type(y);
+    if (yt.size_class != SizeClass::Static || ve.elem_len <= 0) return;
+    // Never replace pure integer arithmetic or a single direct Extract(data,
+    // affine_iv) with a duplicate constant table: require either an expensive
+    // op (Unary/CallKernel/Reduce/For/If/While) or >= 2 heavy ops (e.g.
+    // indirect Gather/Extract, Extract + Cmp/Select/Cast).
+    const bool always_worth =
+        op.kind == OpKind::CallKernel || op.kind == OpKind::Unary ||
+        op.kind == OpKind::Reduce || op.kind == OpKind::For ||
+        op.kind == OpKind::If || op.kind == OpKind::While;
+    if (!always_worth && ve.heavy_count < 2) return;
+
+    auto try_build = [&](uint64_t mask, TableCand* out) -> bool {
+      vector<int> dims;
+      int64_t P = 1;
+      for (size_t d = 0; d < sc.loops.size(); ++d) {
+        if ((mask >> d) & 1ULL) {
+          if (m_.type(sc.loops[d].iv).elem != Elem::I32) return false;
+          if (sc.loops[d].trip <= 0) return false;
+          if (P > kMaxTuples / sc.loops[d].trip) return false;
+          P *= sc.loops[d].trip;
+          dims.push_back((int)d);
+        }
+      }
+      if (dims.empty() || P < 2 || P > kMaxTuples) return false;
+      // Only table-ize if the replaced cone is strictly heavier than the
+      // flat-index + lookup ops we would emit (except for expensive ops).
+      const int idx_cost = (int)dims.size() * 2 + (ve.elem_len > 1 ? 1 : 0);
+      if (!always_worth && ve.cone_cost <= idx_cost) return false;
+      if (P > kMaxTableBytes / ((int64_t)sizeof(double) * ve.elem_len))
+        return false;
+      vector<double> tbl((size_t)(P * ve.elem_len), 0.0);
+      vector<uint8_t> filled((size_t)P, 0);
+      for (int64_t t = 0; t < sc.T; ++t) {
+        int64_t slot = 0;
+        for (int d : dims) {
+          const int64_t off =
+              sc.tuples[(size_t)t][(size_t)d] - sc.loops[(size_t)d].lo;
+          if (off < 0 || off >= sc.loops[(size_t)d].trip) return false;
+          slot = slot * sc.loops[(size_t)d].trip + off;
+        }
+        const double* src = ve.data.data() + t * ve.elem_len;
+        if (!valid_const_elements(yt.elem, src, ve.elem_len)) return false;
+        double* dst = tbl.data() + slot * ve.elem_len;
+        if (filled[(size_t)slot]) {
+          for (int64_t k = 0; k < ve.elem_len; ++k)
+            if (bits_of(dst[k]) != bits_of(src[k])) return false;
+        } else {
+          std::copy_n(src, ve.elem_len, dst);
+          filled[(size_t)slot] = 1;
+        }
+      }
+      out->oi = oi;
+      out->y = y;
+      out->region = r;
+      out->deps.clear();
+      for (int d : dims) out->deps.push_back(sc.loops[(size_t)d]);
+      out->table = std::move(tbl);
+      out->entries = P;
+      out->elem_len = ve.elem_len;
+      out->cone_cost = ve.cone_cost;
+      return true;
+    };
+
+    TableCand cand;
+    if (try_build(ve.iv_deps, &cand)) {
+      table_cands_.push_back(std::move(cand));
+      return;
+    }
+    // Retry with all loops that actually vary across sc.tuples.
+    uint64_t all_varying = 0;
+    for (size_t d = 0; d < sc.loops.size(); ++d) {
+      const int64_t v0 = sc.tuples[0][d];
+      for (int64_t t = 1; t < sc.T; ++t) {
+        if (sc.tuples[(size_t)t][d] != v0) {
+          all_varying |= (1ULL << d);
+          break;
+        }
+      }
+    }
+    if (all_varying != ve.iv_deps && try_build(all_varying, &cand)) {
+      table_cands_.push_back(std::move(cand));
+    }
+  }
+
+  void walk(RegionId r, Scope& sc) {
+    if (sc.T <= 0 || eval_count_ >= kMaxEvalOps) return;
+    for (OpId oi : m_.region(r).ops) {
+      if (eval_count_ >= kMaxEvalOps) return;
+      const Op op = m_.op(oi);
+      if (op.kind == OpKind::Yield || op.kind == OpKind::Const ||
+          op.kind == OpKind::Arg)
+        continue;
+      walk_op(oi, op, r, sc);
+    }
+  }
+
+  void walk_op(OpId oi, const Op& op, RegionId r, Scope& sc) {
+    if (op.kind == OpKind::CheckIndex) {
+      const ValueId in_v = m_.in(op, 0);
+      const ValEntry* idx_v = lookup(in_v, sc);
+      const double bound = (double)(int64_t)op.aux;
+      if (idx_v) {
+        bool all_ok = true;
+        if (idx_v->uniform) {
+          const double raw = idx_v->data[0];
+          all_ok = (raw >= 1.0 && raw <= bound);
+        } else {
+          for (int64_t t = 0; t < sc.T; ++t) {
+            const double raw = idx_v->data[(size_t)t];
+            if (!(raw >= 1.0 && raw <= bound)) {
+              all_ok = false;
+              break;
+            }
+          }
+        }
+        if (all_ok) {
+          if (op.n_out == 0) {
+            dead_checks_.push_back(oi);
+            return;
+          }
+          const ValueId out_v = m_.out(op, 0);
+          sc.local_vals[out_v.v] = *idx_v;
+          if (idx_v->uniform && valid_const_elements(m_.type(out_v).elem,
+                                                     idx_v->data.data(), 1)) {
+            uniform_op_folds_.emplace(oi.v,
+                                      vector<vector<double>>{idx_v->data});
+            return;
+          }
+          if (same_shape(m_.type(out_v), m_.type(in_v)) &&
+              (m_.type(out_v).flags & kStaticVar) ==
+                  (m_.type(in_v).flags & kStaticVar)) {
+            check_remaps_.set(out_v, in_v);
+            dead_checks_.push_back(oi);
+            return;
+          }
+        }
+      }
+      maybe_replace_uniform_operands(oi, op, sc);
+      return;
+    }
+
+    if (op.kind == OpKind::If) {
+      walk_if(oi, op, sc);
+      return;
+    }
+
+    if (op.kind == OpKind::For) {
+      walk_for(oi, op, r, sc);
+      return;
+    }
+
+    if (op.kind == OpKind::While) {
+      walk_while(oi, op, sc);
+      return;
+    }
+
+    // Non-control leaf op.
+    if (!pure_kind(m_, op) || op.n_out == 0) {
+      maybe_replace_uniform_operands(oi, op, sc);
+      return;
+    }
+    bool all_known = true;
+    bool all_uniform = true;
+    int heavy = is_heavy_data_op(op) ? 1 : 0;
+    uint64_t deps = 0;
+    int max_in_cone = 0;
+    int sum_in_cone = 0;
+    vector<const ValEntry*> ins((size_t)op.n_in, nullptr);
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId iv = m_.in(op, k);
+      const ValEntry* ve = lookup(iv, sc);
+      if (!ve) {
+        all_known = false;
+        break;
+      }
+      ins[(size_t)k] = ve;
+      if (!ve->uniform) {
+        all_uniform = false;
+        heavy = std::min(100, heavy + ve->heavy_count);
+        deps |= ve->iv_deps;
+        sum_in_cone += ve->cone_cost;
+        max_in_cone = std::max(max_in_cone, ve->cone_cost);
+      }
+    }
+    if (!all_known) {
+      maybe_replace_uniform_operands(oi, op, sc);
+      return;
+    }
+    // Check stage and size bounds.
+    int64_t total_out_len = 0;
+    for (int j = 0; j < op.n_out; ++j) {
+      const ValueId y = m_.out(op, j);
+      if (stage_.of(y).kind == Stage::Gradient) {
+        maybe_replace_uniform_operands(oi, op, sc);
+        return;
+      }
+      const int64_t L = len(m_, y);
+      if (L <= 0 || (!all_uniform && L > kMaxValueElems)) {
+        maybe_replace_uniform_operands(oi, op, sc);
+        return;
+      }
+      total_out_len += L;
+    }
+
+    if (all_uniform) {
+      for (int k = 0; k < op.n_in; ++k)
+        ev_->set(m_.in(op, k), ins[(size_t)k]->data.data());
+      if (!ev_->run_one(oi)) {
+        maybe_replace_uniform_operands(oi, op, sc);
+        return;
+      }
+      vector<vector<double>> out_vals;
+      bool valid_const = true;
+      for (int j = 0; j < op.n_out; ++j) {
+        const ValueId y = m_.out(op, j);
+        vector<double> v = ev_->copy(y);
+        if (!valid_const_elements(m_.type(y).elem, v.data(), (int64_t)v.size()))
+          valid_const = false;
+        ValEntry ve;
+        ve.uniform = true;
+        ve.elem_len = (int64_t)v.size();
+        ve.iv_deps = 0;
+        ve.cone_cost = 0;
+        ve.data = v;
+        sc.local_vals[y.v] = std::move(ve);
+        out_vals.push_back(std::move(v));
+      }
+      if (valid_const) {
+        uniform_op_folds_.emplace(oi.v, std::move(out_vals));
+      }
+      return;
+    }
+
+    // Non-uniform inputs across sc.T active tuples.
+    if (sc.T * total_out_len > 65536 || eval_count_ + sc.T > kMaxEvalOps) {
+      maybe_replace_uniform_operands(oi, op, sc);
+      return;
+    }
+    vector<vector<double>> out_bufs((size_t)op.n_out);
+    for (int j = 0; j < op.n_out; ++j)
+      out_bufs[(size_t)j].resize((size_t)(sc.T * len(m_, m_.out(op, j))));
+    // Set uniform inputs once.
+    for (int k = 0; k < op.n_in; ++k)
+      if (ins[(size_t)k]->uniform)
+        ev_->set(m_.in(op, k), ins[(size_t)k]->data.data());
+    for (int64_t t = 0; t < sc.T; ++t) {
+      for (int k = 0; k < op.n_in; ++k)
+        if (!ins[(size_t)k]->uniform)
+          set_ev_for_tuple(m_.in(op, k), *ins[(size_t)k], t);
+      if (!ev_->run_one(oi)) {
+        maybe_replace_uniform_operands(oi, op, sc);
+        return;
+      }
+      for (int j = 0; j < op.n_out; ++j) {
+        const ValueId y = m_.out(op, j);
+        const int64_t L = len(m_, y);
+        std::copy_n(ev_->value(y), L, out_bufs[(size_t)j].data() + t * L);
+      }
+    }
+
+    bool all_outs_uniform = true;
+    bool all_outs_valid_const = true;
+    vector<vector<double>> uniform_vals((size_t)op.n_out);
+    const int cone = std::min(100, std::max(max_in_cone, sum_in_cone) + 1);
+    for (int j = 0; j < op.n_out; ++j) {
+      const ValueId y = m_.out(op, j);
+      const int64_t L = len(m_, y);
+      ValEntry ve;
+      ve.elem_len = L;
+      if (all_slices_identical(out_bufs[(size_t)j], sc.T, L)) {
+        ve.uniform = true;
+        ve.iv_deps = 0;
+        ve.cone_cost = 0;
+        ve.data.assign(out_bufs[(size_t)j].begin(),
+                       out_bufs[(size_t)j].begin() + L);
+        if (!valid_const_elements(m_.type(y).elem, ve.data.data(), L))
+          all_outs_valid_const = false;
+        uniform_vals[(size_t)j] = ve.data;
+      } else {
+        all_outs_uniform = false;
+        ve.uniform = false;
+        ve.heavy_count = heavy;
+        ve.iv_deps = deps;
+        ve.cone_cost = cone;
+        ve.data = std::move(out_bufs[(size_t)j]);
+      }
+      auto [it, _] = sc.local_vals.emplace(y.v, std::move(ve));
+      if (!it->second.uniform && op.n_out == 1)
+        try_record_table_cand(oi, op, r, it->second, sc);
+    }
+    if (all_outs_uniform && all_outs_valid_const) {
+      uniform_op_folds_.emplace(oi.v, std::move(uniform_vals));
+    } else if (!all_outs_uniform) {
+      maybe_replace_uniform_operands(oi, op, sc);
+    }
+  }
+
+  void walk_if(OpId oi, const Op& op, Scope& sc) {
+    const ValueId cond = m_.in(op, 0);
+    const ValEntry* cv = lookup(cond, sc);
+    if (!cv) {
+      // Stage::Gradient condition: walk both arms conservatively with same
+      // active tuples, leaving outputs unknown.
+      for (int arm = 0; arm < 2; ++arm) {
+        Scope child;
+        child.parent = &sc;
+        child.inherit_nonuniform = true;
+        child.T = sc.T;
+        child.parent_map.resize((size_t)sc.T);
+        for (int64_t t = 0; t < sc.T; ++t)
+          child.parent_map[(size_t)t] = (int32_t)t;
+        child.loops = sc.loops;
+        child.tuples = sc.tuples;
+        walk(op.region_id(arm), child);
+      }
+      return;
+    }
+
+    vector<int32_t> then_idx, else_idx;
+    for (int64_t t = 0; t < sc.T; ++t) {
+      const double c = cv->uniform ? cv->data[0] : cv->data[(size_t)t];
+      if (c != 0.0)
+        then_idx.push_back((int32_t)t);
+      else
+        else_idx.push_back((int32_t)t);
+    }
+
+    if (else_idx.empty() || then_idx.empty()) {
+      const bool take_then = else_idx.empty();
+      const double cval = take_then ? 1.0 : 0.0;
+      if (!is_const_val_.count(cond.v)) {
+        use_const_repls_.push_back({oi, 0, m_.type(cond), {cval}});
+      }
+      const RegionId live_r = op.region_id(take_then ? 0 : 1);
+      Scope child;
+      child.parent = &sc;
+      child.inherit_nonuniform = true;
+      child.T = sc.T;
+      child.parent_map.resize((size_t)sc.T);
+      for (int64_t t = 0; t < sc.T; ++t)
+        child.parent_map[(size_t)t] = (int32_t)t;
+      child.loops = sc.loops;
+      child.tuples = sc.tuples;
+      walk(live_r, child);
+      const std::optional<Op> yop = yield_of(m_, m_.region(live_r));
+      if (yop) {
+        for (int j = 0; j < op.n_out; ++j) {
+          const ValEntry* yv = lookup(m_.in(*yop, j), child);
+          if (yv) sc.local_vals[m_.out(op, j).v] = *yv;
+        }
+      }
+      return;
+    }
+
+    // Both arms are reachable on different subsets of active tuples.
+    auto make_sub = [&](const vector<int32_t>& idx) {
+      Scope child;
+      child.parent = &sc;
+      child.inherit_nonuniform = true;
+      child.T = (int64_t)idx.size();
+      child.parent_map = idx;
+      child.loops = sc.loops;
+      child.tuples.reserve(idx.size());
+      for (int32_t pt : idx) child.tuples.push_back(sc.tuples[(size_t)pt]);
+      return child;
+    };
+    Scope s_then = make_sub(then_idx);
+    Scope s_else = make_sub(else_idx);
+    walk(op.region_id(0), s_then);
+    walk(op.region_id(1), s_else);
+
+    const std::optional<Op> yt = yield_of(m_, m_.region(op.region_id(0)));
+    const std::optional<Op> ye = yield_of(m_, m_.region(op.region_id(1)));
+    if (!yt || !ye) return;
+    bool all_outs_uniform = op.n_out > 0 && data_pure_subtree(m_, op);
+    bool all_outs_valid = true;
+    vector<vector<double>> uvals((size_t)op.n_out);
+    for (int j = 0; j < op.n_out; ++j) {
+      const ValueId out_v = m_.out(op, j);
+      const ValEntry* vt = lookup(m_.in(*yt, j), s_then);
+      const ValEntry* ve = lookup(m_.in(*ye, j), s_else);
+      const int64_t L = len(m_, out_v);
+      if (!vt || !ve || L <= 0 || L > kMaxValueElems || sc.T * L > 65536) {
+        all_outs_uniform = false;
+        continue;
+      }
+      ValEntry merged;
+      merged.elem_len = L;
+      merged.iv_deps = cv->iv_deps | vt->iv_deps | ve->iv_deps;
+      merged.cone_cost =
+          std::min(100, std::max(vt->cone_cost, ve->cone_cost) + 1);
+      merged.data.resize((size_t)(sc.T * L));
+      for (size_t i = 0; i < then_idx.size(); ++i) {
+        const double* src =
+            vt->uniform ? vt->data.data() : vt->data.data() + (int64_t)i * L;
+        std::copy_n(src, L, merged.data.data() + (int64_t)then_idx[i] * L);
+      }
+      for (size_t i = 0; i < else_idx.size(); ++i) {
+        const double* src =
+            ve->uniform ? ve->data.data() : ve->data.data() + (int64_t)i * L;
+        std::copy_n(src, L, merged.data.data() + (int64_t)else_idx[i] * L);
+      }
+      if (all_slices_identical(merged.data, sc.T, L)) {
+        merged.uniform = true;
+        merged.iv_deps = 0;
+        merged.cone_cost = 0;
+        merged.data.resize((size_t)L);
+        if (!valid_const_elements(m_.type(out_v).elem, merged.data.data(), L))
+          all_outs_valid = false;
+        uvals[(size_t)j] = merged.data;
+      } else {
+        all_outs_uniform = false;
+      }
+      sc.local_vals[out_v.v] = std::move(merged);
+    }
+    if (all_outs_uniform && all_outs_valid) {
+      uniform_op_folds_.emplace(oi.v, std::move(uvals));
+    }
+  }
+
+  void walk_for(OpId oi, const Op& op, RegionId r, Scope& sc) {
+    if ((op.law & kForReverse) || op.n_regions != 1) return;
+
+    // Subcase 1: Entire For loop is a pure Stage::Data subtree!
+    if (data_pure_subtree(m_, op)) {
+      const vector<ValueId> reads = all_reads(m_, op);
+      bool all_known = true;
+      bool all_uniform = true;
+      uint64_t deps = 0;
+      vector<const ValEntry*> rvals;
+      rvals.reserve(reads.size());
+      for (ValueId rv : reads) {
+        const ValEntry* ve = lookup(rv, sc);
+        if (!ve) {
+          all_known = false;
+          break;
+        }
+        rvals.push_back(ve);
+        if (!ve->uniform) {
+          all_uniform = false;
+          deps |= ve->iv_deps;
+        }
+      }
+      int64_t sum_out = 0;
+      for (int j = 0; j < op.n_out; ++j) {
+        const ValueId y = m_.out(op, j);
+        if (stage_.of(y).kind == Stage::Gradient) all_known = false;
+        sum_out += len(m_, y);
+      }
+      if (all_known && (all_uniform || sc.T * sum_out <= 65536)) {
+        const int64_t n_eval = all_uniform ? 1 : sc.T;
+        vector<vector<double>> out_bufs((size_t)op.n_out);
+        for (int j = 0; j < op.n_out; ++j)
+          out_bufs[(size_t)j].resize((size_t)(n_eval * len(m_, m_.out(op, j))));
+        bool ok = true;
+        int64_t budget = std::min<int64_t>(kMaxEvalOps - eval_count_, 65536);
+        for (int64_t t = 0; t < n_eval && ok; ++t) {
+          for (size_t k = 0; k < reads.size(); ++k)
+            set_ev_for_tuple(reads[k], *rvals[k], t);
+          if (!ev_->run_counted(oi, &budget)) {
+            ok = false;
+            break;
+          }
+          for (int j = 0; j < op.n_out; ++j) {
+            const ValueId y = m_.out(op, j);
+            const int64_t L = len(m_, y);
+            std::copy_n(ev_->value(y), L, out_bufs[(size_t)j].data() + t * L);
+          }
+        }
+        if (ok) {
+          bool all_u = true;
+          bool all_valid = true;
+          vector<vector<double>> uvals((size_t)op.n_out);
+          for (int j = 0; j < op.n_out; ++j) {
+            const ValueId y = m_.out(op, j);
+            const int64_t L = len(m_, y);
+            ValEntry ve;
+            ve.elem_len = L;
+            if (all_slices_identical(out_bufs[(size_t)j], n_eval, L)) {
+              ve.uniform = true;
+              ve.iv_deps = 0;
+              ve.cone_cost = 0;
+              ve.data.assign(out_bufs[(size_t)j].begin(),
+                             out_bufs[(size_t)j].begin() + L);
+              if (!valid_const_elements(m_.type(y).elem, ve.data.data(), L))
+                all_valid = false;
+              uvals[(size_t)j] = ve.data;
+            } else {
+              all_u = false;
+              ve.uniform = false;
+              ve.heavy_count = 2;
+              ve.iv_deps = deps;
+              ve.cone_cost = 10;
+              ve.data = std::move(out_bufs[(size_t)j]);
+            }
+            auto [it, _] = sc.local_vals.emplace(y.v, std::move(ve));
+            if (!it->second.uniform && op.n_out == 1)
+              try_record_table_cand(oi, op, r, it->second, sc);
+          }
+          if (all_u && all_valid) {
+            uniform_op_folds_.emplace(oi.v, std::move(uvals));
+            return;
+          }
+          // Non-uniform pure Data loop: outputs are now known in `sc`;
+          // still fall through to optimize inside if it stays.
+        }
+      }
+    }
+
+    // Subcase 2: Check whether loop bounds are uniform constants.
+    const ValueId lo_v = m_.in(op, 0), hi_v = m_.in(op, 1);
+    const ValEntry* lo_e = lookup(lo_v, sc);
+    const ValEntry* hi_e = lookup(hi_v, sc);
+    maybe_replace_uniform_operands(oi, op, sc);
+
+    const RegionId body_r = op.region_id(0);
+    const Region& body = m_.region(body_r);
+    const std::optional<Op> yop = yield_of(m_, body);
+
+    if (lo_e && hi_e && lo_e->uniform && hi_e->uniform &&
+        std::isfinite(lo_e->data[0]) && std::isfinite(hi_e->data[0]) &&
+        std::trunc(lo_e->data[0]) == lo_e->data[0] &&
+        std::trunc(hi_e->data[0]) == hi_e->data[0]) {
+      const int64_t lo = (int64_t)lo_e->data[0];
+      const int64_t hi = (int64_t)hi_e->data[0];
+      const int64_t trip = std::max<int64_t>(0, hi - lo + 1);
+      if (trip == 0) {
+        for (int j = 0; j < op.n_out; ++j) {
+          const ValEntry* iv = lookup(m_.in(op, 2 + j), sc);
+          if (iv) sc.local_vals[m_.out(op, j).v] = *iv;
+        }
+        return;
+      }
+      if (sc.loops.size() < kMaxLoopDepth && trip <= kMaxTuples / sc.T) {
+        const size_t d = sc.loops.size();
+        Scope child;
+        child.parent = &sc;
+        child.inherit_nonuniform = true;
+        child.T = sc.T * trip;
+        child.loops = sc.loops;
+        child.loops.push_back({oi, body.args[0], lo, hi, trip});
+        child.parent_map.resize((size_t)child.T);
+        child.tuples.resize((size_t)child.T);
+        for (int64_t t = 0; t < sc.T; ++t) {
+          for (int64_t k = 0; k < trip; ++k) {
+            const int64_t idx = t * trip + k;
+            child.parent_map[(size_t)idx] = (int32_t)t;
+            child.tuples[(size_t)idx] = sc.tuples[(size_t)t];
+            child.tuples[(size_t)idx][d] = lo + k;
+          }
+        }
+        // Populate IV value.
+        ValEntry iv_ve;
+        iv_ve.elem_len = 1;
+        if (trip == 1) {
+          iv_ve.uniform = true;
+          iv_ve.iv_deps = 0;
+          iv_ve.data = {(double)lo};
+        } else {
+          iv_ve.uniform = false;
+          iv_ve.iv_deps = 1ULL << d;
+          iv_ve.cone_cost = 0;
+          iv_ve.data.resize((size_t)child.T);
+          for (int64_t idx = 0; idx < child.T; ++idx)
+            iv_ve.data[(size_t)idx] = (double)child.tuples[(size_t)idx][d];
+        }
+        child.local_vals[body.args[0].v] = std::move(iv_ve);
+        // Unchanged carried values keep their initial value inside the body.
+        if (yop) {
+          for (size_t k = 1; k < body.args.size(); ++k) {
+            if (m_.in(*yop, (int)(k - 1)) == body.args[k]) {
+              const ValEntry* init_e = lookup(m_.in(op, (int)(1 + k)), sc);
+              if (init_e) {
+                if (init_e->uniform) {
+                  child.local_vals[body.args[k].v] = *init_e;
+                } else {
+                  const ValEntry* proj = lookup(m_.in(op, (int)(1 + k)), child);
+                  if (proj) child.local_vals[body.args[k].v] = *proj;
+                }
+              }
+            }
+          }
+        }
+        walk(body_r, child);
+        return;
+      }
+    }
+
+    // Unexpanded loop: only uniform outer values remain valid inside.
+    Scope child;
+    child.parent = &sc;
+    child.inherit_nonuniform = false;
+    child.T = 1;
+    child.tuples.push_back({});
+    walk(body_r, child);
+  }
+
+  void walk_while(OpId oi, const Op& op, Scope& sc) {
+    if (data_pure_subtree(m_, op)) {
+      const vector<ValueId> reads = all_reads(m_, op);
+      bool all_known = true;
+      bool all_uniform = true;
+      vector<const ValEntry*> rvals;
+      for (ValueId rv : reads) {
+        const ValEntry* ve = lookup(rv, sc);
+        if (!ve) {
+          all_known = false;
+          break;
+        }
+        rvals.push_back(ve);
+        if (!ve->uniform) all_uniform = false;
+      }
+      for (int j = 0; j < op.n_out; ++j)
+        if (stage_.of(m_.out(op, j)).kind == Stage::Gradient) all_known = false;
+      if (all_known && all_uniform) {
+        for (size_t k = 0; k < reads.size(); ++k)
+          ev_->set(reads[k], rvals[k]->data.data());
+        int64_t budget = std::min<int64_t>(kMaxEvalOps - eval_count_, 65536);
+        if (ev_->run_counted(oi, &budget)) {
+          vector<vector<double>> uvals;
+          bool valid = true;
+          for (int j = 0; j < op.n_out; ++j) {
+            const ValueId y = m_.out(op, j);
+            vector<double> v = ev_->copy(y);
+            if (!valid_const_elements(m_.type(y).elem, v.data(),
+                                      (int64_t)v.size()))
+              valid = false;
+            ValEntry ve;
+            ve.uniform = true;
+            ve.elem_len = (int64_t)v.size();
+            ve.data = v;
+            sc.local_vals[y.v] = std::move(ve);
+            uvals.push_back(std::move(v));
+          }
+          if (valid) {
+            uniform_op_folds_.emplace(oi.v, std::move(uvals));
+            return;
+          }
+        }
+      }
+    }
+    maybe_replace_uniform_operands(oi, op, sc);
+    for (int k = 0; k < op.n_regions; ++k) {
+      Scope child;
+      child.parent = &sc;
+      child.inherit_nonuniform = false;
+      child.T = 1;
+      child.tuples.push_back({});
+      walk(op.region_id(k), child);
+    }
+  }
+
+  int apply_rewrites() {
+    const RegionId fn_body = m_.functions[fn_].body;
+    vector<uint8_t> dropped(m_.num_ops(), 0);
+    for (OpId oi : dead_checks_) dropped[oi.v] = 1;
+    for (const auto& [oid, _] : uniform_op_folds_) dropped[oid] = 1;
+
+    // Index table candidates by op id.
+    std::unordered_map<uint32_t, size_t> cand_of_op;
+    for (size_t i = 0; i < table_cands_.size(); ++i) {
+      if (!dropped[table_cands_[i].oi.v])
+        cand_of_op.emplace(table_cands_[i].oi.v, i);
+    }
+
+    // Track operands replaced by use_const_repls so frontier analysis does not
+    // treat them as reading their old value.
+    std::map<std::pair<uint32_t, int>, size_t> use_repl_at;
+    for (size_t i = 0; i < use_const_repls_.size(); ++i) {
+      if (!dropped[use_const_repls_[i].user.v])
+        use_repl_at[{use_const_repls_[i].user.v,
+                     use_const_repls_[i].operand_idx}] = i;
+    }
+
+    // Reverse-order frontier selection: emit tables only for boundary sinks
+    // actually read by surviving residual ops.
+    vector<OpId> all_ops;
+    walk_region(m_, fn_body, [&](OpId oi, RegionId) { all_ops.push_back(oi); });
+    vector<uint8_t> need_val(m_.types.size(), 0);
+    for (ValueId r : m_.functions[fn_].results) need_val[r.v] = 1;
+    vector<uint8_t> emit_table(table_cands_.size(), 0);
+    int64_t total_tbl_bytes = 0;
+
+    for (auto it = all_ops.rbegin(); it != all_ops.rend(); ++it) {
+      const OpId oi = *it;
+      if (dropped[oi.v]) continue;
+      const Op op = m_.op(oi);
+      auto cit = cand_of_op.find(oi.v);
+      if (cit != cand_of_op.end()) {
+        const TableCand& cand = table_cands_[cit->second];
+        if (!need_val[cand.y.v]) continue;
+        const int64_t bytes =
+            (int64_t)cand.table.size() * (int64_t)sizeof(double);
+        if (total_tbl_bytes + bytes <= kMaxTotalTableBytes) {
+          emit_table[cit->second] = 1;
+          total_tbl_bytes += bytes;
+          continue;  // Inputs of oi are replaced by the table + loop IVs!
+        }
+      }
+      for (int k = 0; k < op.n_in; ++k) {
+        if (use_repl_at.count({oi.v, k})) continue;
+        need_val[check_remaps_.get(m_.in(op, k)).v] = 1;
+      }
+    }
+
+    int rewrites = 0;
+    vector<OpId> entry_ops;
+
+    // Deduplicated constant builder for entry_ops.
+    std::map<vector<uint64_t>, ValueId> const_dedup;
+    const auto make_entry_const = [&](Type t, const vector<double>& vals) {
+      t.flags = (uint8_t)(t.flags & kStaticVar);
+      if (!(t.flags & kStaticVar)) t.flags = kData;
+      vector<uint64_t> key;
+      key.reserve(8 + vals.size());
+      key.push_back((uint64_t)t.elem | (uint64_t)t.rank << 8 |
+                    (uint64_t)t.layout << 16 | (uint64_t)t.flags << 24 |
+                    (uint64_t)t.size_class << 32);
+      for (int k = 0; k < 4; ++k) key.push_back((uint64_t)t.dims[(size_t)k]);
+      for (double x : vals) key.push_back(bits_of(x));
+      auto it = const_dedup.find(key);
+      if (it != const_dedup.end()) return it->second;
+      const ValueId y = add_value(m_, t);
+      entry_ops.push_back(const_op_for(m_, y, vals.data()));
+      const_dedup.emplace(std::move(key), y);
+      return y;
+    };
+
+    // 1. Apply use_const_repls on surviving ops.
+    for (const auto& [key, idx] : use_repl_at) {
+      const UseConstRepl& r = use_const_repls_[idx];
+      const Op op = m_.op(r.user);
+      const ValueId cv = make_entry_const(r.type, r.val);
+      m_.operands[op.first_in + (uint32_t)r.operand_idx] = cv;
+      ++rewrites;
+    }
+
+    // 2. Materialize uniform_op_folds as Const ops in entry_ops (reusing their
+    // existing ValueIds so all uses automatically see them!).
+    for (OpId oi : all_ops) {
+      auto fit = uniform_op_folds_.find(oi.v);
+      if (fit == uniform_op_folds_.end()) continue;
+      const Op op = m_.op(oi);
+      for (int j = 0; j < op.n_out; ++j) {
+        const ValueId y = m_.out(op, j);
+        entry_ops.push_back(const_op_for(m_, y, fit->second[(size_t)j].data()));
+      }
+      ++rewrites;
+      if (stats_) ++stats_->data_folded;
+    }
+
+    // 3. Count dead checks removed.
+    rewrites += (int)dead_checks_.size();
+    if (stats_) stats_->ops_removed += (int)dead_checks_.size();
+
+    // 4. Build table-replacement op sequences.
+    std::unordered_map<uint32_t, vector<OpId>> replace_with;
+    const Type ti = Type::scalar(Elem::I32);
+    for (size_t i = 0; i < table_cands_.size(); ++i) {
+      if (!emit_table[i]) continue;
+      const TableCand& c = table_cands_[i];
+      const Type yt = m_.type(c.y);
+      Type tbl_t = Type::vec((int32_t)(c.entries * c.elem_len), yt.elem);
+      tbl_t.flags = kData;
+      const ValueId tbl_v = make_entry_const(tbl_t, c.table);
+
+      vector<OpId> seq;
+      ValueId flat_idx;
+      for (size_t d = 0; d < c.deps.size(); ++d) {
+        const LoopFrame& lf = c.deps[d];
+        ValueId term = lf.iv;
+        if (lf.lo != 0) {
+          const ValueId lo_c = make_entry_const(ti, {(double)lf.lo});
+          term = add_value(m_, ti);
+          seq.push_back(add_op(m_, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                               {lf.iv, lo_c}, {term}));
+        }
+        if (d == 0) {
+          flat_idx = term;
+        } else {
+          const ValueId trip_c = make_entry_const(ti, {(double)lf.trip});
+          const ValueId prod = add_value(m_, ti);
+          seq.push_back(add_op(m_, OpKind::Binary, (uint16_t)BinaryOp::IMul,
+                               {flat_idx, trip_c}, {prod}));
+          const ValueId sum = add_value(m_, ti);
+          seq.push_back(add_op(m_, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                               {prod, term}, {sum}));
+          flat_idx = sum;
+        }
+      }
+      if (c.elem_len == 1) {
+        if (yt.rank == 0) {
+          seq.push_back(
+              add_op(m_, OpKind::Extract, 0, {tbl_v, flat_idx}, {c.y}));
+        } else {
+          Type st = Type::scalar(yt.elem);
+          st.flags = (uint8_t)(yt.flags & kStaticVar);
+          const ValueId sv = add_value(m_, st);
+          seq.push_back(
+              add_op(m_, OpKind::Extract, 0, {tbl_v, flat_idx}, {sv}));
+          seq.push_back(add_op(m_, OpKind::Reshape, 0, {sv}, {c.y}));
+        }
+      } else {
+        const ValueId w_c = make_entry_const(ti, {(double)c.elem_len});
+        const ValueId start = add_value(m_, ti);
+        seq.push_back(add_op(m_, OpKind::Binary, (uint16_t)BinaryOp::IMul,
+                             {flat_idx, w_c}, {start}));
+        if (yt.rank == 1) {
+          seq.push_back(add_op(m_, OpKind::Gather, 0, {tbl_v, start}, {c.y}, 0,
+                               kGatherRun));
+        } else {
+          Type gt = Type::vec((int32_t)c.elem_len, yt.elem);
+          gt.flags = (uint8_t)(yt.flags & kStaticVar);
+          const ValueId gv = add_value(m_, gt);
+          seq.push_back(add_op(m_, OpKind::Gather, 0, {tbl_v, start}, {gv}, 0,
+                               kGatherRun));
+          seq.push_back(add_op(m_, OpKind::Reshape, 0, {gv}, {c.y}));
+        }
+      }
+      replace_with.emplace(c.oi.v, std::move(seq));
+      ++rewrites;
+    }
+
+    if (rewrites == 0) return 0;
+
+    // 5. Rewrite regions: drop folded/dead ops and splice table lookups.
+    vector<RegionId> regions;
+    walk_regions(m_, fn_body, [&](RegionId r) { regions.push_back(r); });
+    for (RegionId r : regions) {
+      vector<OpId> ops;
+      ops.reserve(m_.region(r).ops.size());
+      for (OpId oi : m_.region(r).ops) {
+        if (dropped[oi.v]) continue;
+        auto rit = replace_with.find(oi.v);
+        if (rit != replace_with.end()) {
+          ops.insert(ops.end(), rit->second.begin(), rit->second.end());
+        } else {
+          ops.push_back(oi);
+        }
+      }
+      m_.region(r).ops = std::move(ops);
+    }
+
+    // 6. Prepend new Const ops to fn_body and apply CheckIndex pass-through
+    // remaps.
+    if (!entry_ops.empty()) {
+      vector<OpId>& eops = m_.region(fn_body).ops;
+      eops.insert(eops.begin(), entry_ops.begin(), entry_ops.end());
+    }
+    if (!check_remaps_.empty()) {
+      apply_remap(m_, fn_, check_remaps_);
+    }
+    return rewrites;
+  }
+
+  Module& m_;
+  uint32_t fn_;
+  PassStats* stats_;
+  StageMap stage_;
+  const double* data_ = nullptr;
+  int64_t data_size_ = 0;
+  int64_t eval_count_ = 0;
+  std::unique_ptr<FoldEvaluator> ev_;
+  std::unordered_set<uint32_t> is_const_val_;
+  std::unordered_map<uint32_t, vector<vector<double>>> uniform_op_folds_;
+  vector<UseConstRepl> use_const_repls_;
+  vector<OpId> dead_checks_;
+  Remap check_remaps_;
+  vector<TableCand> table_cands_;
+};
+
+}  // namespace
+
+int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
+                                  const PassOptions& opt, PassStats* stats) {
+  if (fn_idx >= m.functions.size()) return 0;
+  const FunctionRole role = m.functions[fn_idx].role;
+  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
+      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
+    return 0;
+  int total = 0;
+  for (int round = 0; round < 2; ++round) {
+    const int n = LoopDataHoistAndSpec(m, fn_idx, opt, stats).run();
+    if (n == 0) break;
+    total += n;
+    pass_dce_and_cleanup(m, fn_idx, stats);
+  }
+  return total;
+}
+
 int64_t compact_pool(Module& m) {
   vector<uint8_t> reached(m.num_ops(), 0);
   for (const Function& f : m.functions)
@@ -6296,6 +7436,181 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
   return total_dropped;
 }
 
+namespace {
+
+// Post-AD-safe constant folding on FunctionRole::FwdBwd.
+// Only folds pure, non-control, non-kernel leaf ops whose inputs and outputs
+// are unaliased, not referenced as adjoint cell operands, and carry no adjoint
+// cell. Leaves all existing 0-input Const/Arg ops in fn.body untouched so
+// Cranelift fixed_values stays intact, and hoists newly folded Const ops
+// (reusing the folded op's ValueId) to fn.body entry.
+int fold_constants_post_ad(Module& m, uint32_t fn_idx) {
+  const Function& fn = m.functions[fn_idx];
+  const RegionId fn_body = fn.body;
+  const double* data = m.data_pool.empty() ? nullptr : m.data_pool.data();
+  const int64_t data_size = (int64_t)m.data_pool.size();
+
+  const vector<uint8_t> aliased = aliased_storage_values(m);
+  vector<uint8_t> cell_ref(m.types.size(), 0);
+  walk_region(m, fn_body, [&](OpId oi, RegionId) {
+    const Op op = m.op(oi);
+    for (int k = 0; k < op.n_in; ++k)
+      if (is_cell_operand(op, k)) cell_ref[m.in(op, k).v] = 1;
+  });
+
+  // 1: constants only; 2: also data.
+  vector<uint8_t> kind(m.types.size(), 0);
+  vector<OpId> sources;
+  vector<OpId> candidates;
+
+  std::function<void(RegionId)> visit = [&](RegionId r) {
+    for (OpId oi : m.region(r).ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Const && op.n_out == 1) {
+        const ValueId y = m.out(op, 0);
+        if (!aliased[y.v] && !cell_ref[y.v]) {
+          kind[y.v] = 1;
+          sources.push_back(oi);
+        }
+        continue;
+      }
+      if (op.kind == OpKind::Arg && op.n_out == 1) {
+        const ValueId y = m.out(op, 0);
+        if (data && (int64_t)op.aux + len(m, y) <= data_size && !aliased[y.v] &&
+            !cell_ref[y.v]) {
+          kind[y.v] = 2;
+          sources.push_back(oi);
+        }
+        continue;
+      }
+      if (op.n_regions > 0) {
+        for (int j = 0; j < op.n_regions; ++j) visit(op.region_id(j));
+        continue;
+      }
+      if (op.kind == OpKind::Yield || op.kind == OpKind::CallKernel ||
+          op.n_out == 0 || !pure_kind(m, op) ||
+          (op.flags & (kEffect | kKeepUnread | kCompensated)) != 0)
+        continue;
+      uint8_t k = 1;
+      for (int j = 0; j < op.n_in; ++j) {
+        const ValueId v = m.in(op, j);
+        if (aliased[v.v] || cell_ref[v.v] || kind[v.v] == 0) {
+          k = 0;
+          break;
+        }
+        k = std::max(k, kind[v.v]);
+      }
+      if (!k) continue;
+      bool out_ok = true;
+      for (int j = 0; j < op.n_out; ++j) {
+        const ValueId y = m.out(op, j);
+        if (aliased[y.v] || cell_ref[y.v] ||
+            (y.v < fn.val_to_adj_cell.size() &&
+             fn.val_to_adj_cell[y.v] != kNone) ||
+            m.type(y).size_class != SizeClass::Static || len(m, y) <= 0) {
+          out_ok = false;
+          break;
+        }
+      }
+      if (!out_ok) continue;
+      for (int j = 0; j < op.n_out; ++j) kind[m.out(op, j).v] = k;
+      candidates.push_back(oi);
+    }
+  };
+  visit(fn_body);
+  if (candidates.empty()) return 0;
+
+  std::unordered_set<uint32_t> ok;
+  vector<vector<double>> values(candidates.size());
+  {
+    vector<OpId> all = sources;
+    all.insert(all.end(), candidates.begin(), candidates.end());
+    FoldEvaluator ev(m, data, all);
+    if (ev.run(all)) {
+      for (OpId oi : candidates) ok.insert(oi.v);
+    } else {
+      ev.run(sources);
+      std::unordered_set<uint32_t> failed;
+      for (OpId oi : candidates) {
+        const Op op = m.op(oi);
+        bool deps = true;
+        for (int j = 0; j < op.n_in; ++j)
+          if (failed.count(m.in(op, j).v)) deps = false;
+        if (deps && ev.run({oi})) {
+          ok.insert(oi.v);
+          continue;
+        }
+        for (int j = 0; j < op.n_out; ++j) failed.insert(m.out(op, j).v);
+      }
+    }
+    for (size_t c = 0; c < candidates.size(); ++c) {
+      const OpId oi = candidates[c];
+      if (!ok.count(oi.v)) continue;
+      const Op op = m.op(oi);
+      bool valid = true;
+      for (int j = 0; j < op.n_out; ++j) {
+        const ValueId y = m.out(op, j);
+        const int64_t n = len(m, y);
+        const double* p = ev.value(y);
+        if (!valid_const_elements(m.type(y).elem, p, n)) {
+          valid = false;
+          break;
+        }
+        values[c].insert(values[c].end(), p, p + n);
+      }
+      if (!valid) {
+        ok.erase(oi.v);
+        values[c].clear();
+      }
+    }
+  }
+  if (ok.empty()) return 0;
+
+  // Keep a folded value as a Const when any surviving op or result reads it.
+  std::unordered_set<uint32_t> needed;
+  std::function<void(RegionId)> mark = [&](RegionId r) {
+    for (OpId oi : m.region(r).ops) {
+      if (ok.count(oi.v)) continue;
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) needed.insert(m.in(op, k).v);
+      for (int j = 0; j < op.n_regions; ++j) mark(op.region_id(j));
+    }
+  };
+  mark(fn_body);
+  for (ValueId r : m.functions[fn_idx].results) needed.insert(r.v);
+
+  vector<OpId> entry_consts;
+  for (size_t c = 0; c < candidates.size(); ++c) {
+    const OpId oi = candidates[c];
+    if (!ok.count(oi.v)) continue;
+    const Op op = m.op(oi);
+    size_t at = 0;
+    for (int j = 0; j < op.n_out; ++j) {
+      const ValueId y = m.out(op, j);
+      const size_t n = (size_t)len(m, y);
+      if (needed.count(y.v))
+        entry_consts.push_back(const_op_for(m, y, values[c].data() + at));
+      at += n;
+    }
+  }
+
+  vector<RegionId> regions;
+  walk_regions(m, fn_body, [&](RegionId r) { regions.push_back(r); });
+  for (RegionId r : regions) {
+    vector<OpId>& ops = m.region(r).ops;
+    ops.erase(std::remove_if(ops.begin(), ops.end(),
+                             [&](OpId oi) { return ok.count(oi.v) != 0; }),
+              ops.end());
+  }
+  if (!entry_consts.empty()) {
+    vector<OpId>& eops = m.region(fn_body).ops;
+    eops.insert(eops.begin(), entry_consts.begin(), entry_consts.end());
+  }
+  return (int)ok.size();
+}
+
+}  // namespace
+
 void run_post_ad_passes(Module& m, uint32_t fn_idx, FpMode mode) {
   if (fn_idx >= m.functions.size() ||
       m.functions[fn_idx].role != FunctionRole::FwdBwd)
@@ -6315,6 +7630,7 @@ void run_post_ad_passes(Module& m, uint32_t fn_idx, FpMode mode) {
     Cse cse(m, fn_idx, opt);
     cse.run();
   }
+  fold_constants_post_ad(m, fn_idx);
   dead_code(m, fn_idx);
   pass_remat_tape(m, fn_idx);
   assert_function_valid(m, FuncId{fn_idx}, IrStage::PostAD, "post_ad_passes");
@@ -9673,6 +10989,55 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     check("inplace_coalesce_final");
   }
   return st;
+}
+
+int pass_precompute_lpmf_norms(Module& m, uint32_t fn_idx, FpMode mode) {
+  if (fn_idx >= m.functions.size()) return 0;
+  const FunctionRole role = m.functions[fn_idx].role;
+  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
+      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
+    return 0;
+  const bool fast_mode = mode == FpMode::Fast;
+  std::unordered_set<uint32_t> visited_sites;
+  std::map<vector<int64_t>, std::shared_ptr<const LpmfNormCache>> dedup;
+  int populated = 0;
+  walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
+    const Op op = m.op(oi);
+    if (op.kind != OpKind::CallKernel ||
+        (KernelCall)op.sub != KernelCall::Forward || op.aux >= m.sites.size())
+      return;
+    if (!visited_sites.insert(op.aux).second) return;
+    KernelSite& s = m.sites[op.aux];
+    if (s.udata != nullptr || s.idata.empty() || s.stateful ||
+        s.dyn_lengths != 0 || s.dyn_extent_in >= 0)
+      return;
+    const DensityMode dm = DensityMode::of(s.variant);
+    if (dm.propto) return;
+    vector<int64_t> key;
+    key.reserve(5 + (size_t)s.n_in + s.idata.size());
+    key.push_back(s.opcode);
+    key.push_back(fast_mode ? 1 : 0);
+    key.push_back(dm.elementwise ? 1 : 0);
+    key.push_back(s.out_len);
+    key.push_back(s.n_in);
+    for (int k = 0; k < s.n_in; ++k) key.push_back(s.in_len[(size_t)k]);
+    for (int32_t x : s.idata) key.push_back(x);
+    auto it = dedup.find(key);
+    std::shared_ptr<const LpmfNormCache> cache;
+    if (it != dedup.end()) {
+      cache = it->second;
+    } else {
+      cache = build_lpmf_norm_cache(s.opcode, s.variant, s.in_len.data(),
+                                    s.n_in, s.out_len, s.idata.data(),
+                                    (int64_t)s.idata.size(), fast_mode);
+      dedup.emplace(std::move(key), cache);
+    }
+    if (cache != nullptr) {
+      s.udata = std::move(cache);
+      ++populated;
+    }
+  });
+  return populated;
 }
 
 // A Gather of an active real container at constant indices

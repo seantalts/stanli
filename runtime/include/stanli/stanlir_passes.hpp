@@ -278,6 +278,17 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);
 
+// Nested Stage::Data hoisting, uniform-predicate If specialization, static
+// CheckIndex elimination, and compact lookup-table replacement across
+// constant-bound loop nests (product of trips <= 4096). Evaluates pure
+// Stage::Data subtrees via FoldEvaluator respecting enclosing Data-stage If
+// conditions, never throws at prep time on failing/unreachable checks, and
+// runs pass_dce_and_cleanup when any rewrite fires. Returns the number of
+// rewrites applied.
+int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
+                                  const PassOptions& opt,
+                                  PassStats* stats = nullptr);
+
 // Loop unswitching. A For whose body holds, at its top level, an If on a
 // condition that the loop does not define (data, or a test of a value
 // computed before the loop) becomes If(c) { the loop } else { the loop },
@@ -327,6 +338,14 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
 int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt,
                                  PassStats* stats = nullptr);
+
+// Attaches precomputed LpmfNormCache payloads to KernelSite::udata for
+// discrete LPMF sites whose integer arguments in idata are valid and in domain
+// and whose DensityMode has !propto. Invalid idata is left uncached so runtime
+// domain checks preserve Stan Math error semantics. Returns the number of
+// sites populated.
+int pass_precompute_lpmf_norms(Module& m, uint32_t fn_idx,
+                               FpMode mode = FpMode::Default);
 
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
 // (already differentiated) are left alone.

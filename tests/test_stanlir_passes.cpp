@@ -5812,6 +5812,313 @@ void test_remat_tape() {
   }
 }
 
+void test_lpmf_norm_cache() {
+  // 1. Valid !propto discrete LPMFs get LpmfNormCache attached to udata and
+  // match uncached Default mode bit-for-bit (0 ULP), while propto sites stay
+  // uncached.
+  auto make_lpmf_prog = [](uint16_t opcode, uint8_t variant,
+                           const std::vector<int32_t>& idata, Type in_type,
+                           Type out_type) {
+    return build([&](Builder& b) {
+      ValueId p = b.param(in_type);
+      KernelSite s;
+      const bool bound = bind_kernel_site(opcode, variant, {in_type.size()},
+                                          out_type.size(), idata, nullptr, &s);
+      expect_true("lpmf site bound", bound);
+      const uint32_t si = (uint32_t)b.module().sites.size();
+      b.module().sites.push_back(std::move(s));
+      ValueId lp = b.call_kernel(si, {p}, {out_type})[0];
+      if (out_type.size() > 1) {
+        lp = b.reduce(ReduceOp::Sum, lp);
+      }
+      b.target_add(lp);
+    });
+  };
+
+  auto binom_idata = [](const std::vector<int32_t>& n,
+                        const std::vector<int32_t>& N, int scalar_mask) {
+    std::vector<int32_t> idata;
+    append_int_group(idata, n.data(), (int64_t)n.size());
+    append_int_group(idata, N.data(), (int64_t)N.size());
+    idata.push_back(scalar_mask);
+    return idata;
+  };
+
+  // Vector poisson_lpmf (!propto)
+  {
+    Prog base = make_lpmf_prog(OP_POISSON_LPMF,
+                               DensityMode::all_active(1, false).byte(),
+                               {0, 1, 3, 7, 12}, Type::vec(5), Type::scalar());
+    Prog cached = base;
+    const int n =
+        pass_precompute_lpmf_norms(cached.m, cached.fn, FpMode::Default);
+    expect_count("poisson vec cached count", n, 1);
+    expect_true("poisson vec udata set", cached.m.sites[0].udata != nullptr);
+    check_parity("lpmf_norm poisson vec", base, cached,
+                 {{0.5, 1.2, 2.3, 4.1, 8.7}, {0.1, 0.2, 0.3, 0.4, 0.5}});
+  }
+  // Scalar poisson_log_lpmf (!propto) and propto=true (must stay null)
+  {
+    Prog base = make_lpmf_prog(OP_POISSON_LOG_LPMF,
+                               DensityMode::all_active(1, false).byte(), {5},
+                               Type::scalar(), Type::scalar());
+    Prog cached = base;
+    expect_count(
+        "poisson_log scalar cached",
+        pass_precompute_lpmf_norms(cached.m, cached.fn, FpMode::Default), 1);
+    expect_true("poisson_log scalar udata set",
+                cached.m.sites[0].udata != nullptr);
+    check_parity("lpmf_norm poisson_log scalar", base, cached,
+                 {{-1.5}, {0.0}, {2.3}});
+
+    Prog prop = make_lpmf_prog(OP_POISSON_LOG_LPMF,
+                               DensityMode::all_active(1, true).byte(), {5},
+                               Type::scalar(), Type::scalar());
+    expect_count("poisson_log propto not cached",
+                 pass_precompute_lpmf_norms(prop.m, prop.fn, FpMode::Default),
+                 0);
+    expect_true("poisson_log propto udata null",
+                prop.m.sites[0].udata == nullptr);
+  }
+  // Scalar binomial_lpmf and vector binomial_logit_lpmf (!propto)
+  {
+    Prog base_s = make_lpmf_prog(
+        OP_BINOMIAL_LPMF, DensityMode::all_active(1, false).byte(),
+        binom_idata({3}, {10}, 3), Type::scalar(), Type::scalar());
+    Prog cached_s = base_s;
+    expect_count(
+        "binomial scalar cached",
+        pass_precompute_lpmf_norms(cached_s.m, cached_s.fn, FpMode::Default),
+        1);
+    expect_true("binomial scalar udata set",
+                cached_s.m.sites[0].udata != nullptr);
+    check_parity("lpmf_norm binomial scalar", base_s, cached_s,
+                 {{0.2}, {0.5}, {0.85}});
+
+    Prog base_v = make_lpmf_prog(
+        OP_BINOMIAL_LOGIT_LPMF, DensityMode::all_active(1, false).byte(),
+        binom_idata({0, 2, 5, 10}, {10, 10, 10, 10}, 0), Type::vec(4),
+        Type::scalar());
+    Prog cached_v = base_v;
+    expect_count(
+        "binomial_logit vec cached",
+        pass_precompute_lpmf_norms(cached_v.m, cached_v.fn, FpMode::Default),
+        1);
+    expect_true("binomial_logit vec udata set",
+                cached_v.m.sites[0].udata != nullptr);
+    check_parity("lpmf_norm binomial_logit vec", base_v, cached_v,
+                 {{-1.2, 0.3, 0.8, 2.1}, {0.0, -0.5, 1.5, -2.0}});
+  }
+  // Invalid idata: must NOT throw at prep time, must leave udata null, and
+  // must still throw std::domain_error at runtime!
+  {
+    Prog bad_pois = make_lpmf_prog(OP_POISSON_LPMF,
+                                   DensityMode::all_active(1, false).byte(),
+                                   {1, -2, 3}, Type::vec(3), Type::scalar());
+    const int n1 =
+        pass_precompute_lpmf_norms(bad_pois.m, bad_pois.fn, FpMode::Default);
+    expect_count("invalid poisson not cached", n1, 0);
+    expect_true("invalid poisson udata null",
+                bad_pois.m.sites[0].udata == nullptr);
+    AdResult ad1 = build_reverse_ad(bad_pois.m, bad_pois.fn);
+    lower_to_core(bad_pois.m);
+    InterpRunner r1(bad_pois.m, ad1, bad_pois.fn);
+    bool threw1 = false;
+    try {
+      const double x[3] = {1.0, 1.0, 1.0};
+      r1.forward(x);
+    } catch (const std::domain_error&) {
+      threw1 = true;
+    }
+    expect_true("invalid poisson still throws domain_error at runtime", threw1);
+
+    Prog bad_bin = make_lpmf_prog(
+        OP_BINOMIAL_LPMF, DensityMode::all_active(1, false).byte(),
+        binom_idata({5}, {3}, 3), Type::scalar(), Type::scalar());
+    const int n2 =
+        pass_precompute_lpmf_norms(bad_bin.m, bad_bin.fn, FpMode::Default);
+    expect_count("invalid binomial not cached", n2, 0);
+    expect_true("invalid binomial udata null",
+                bad_bin.m.sites[0].udata == nullptr);
+    AdResult ad2 = build_reverse_ad(bad_bin.m, bad_bin.fn);
+    lower_to_core(bad_bin.m);
+    InterpRunner r2(bad_bin.m, ad2, bad_bin.fn);
+    bool threw2 = false;
+    try {
+      const double x[1] = {0.5};
+      r2.forward(x);
+    } catch (const std::domain_error&) {
+      threw2 = true;
+    }
+    expect_true("invalid binomial still throws domain_error at runtime",
+                threw2);
+  }
+}
+
+void test_loop_data_hoist_and_spec() {
+  // Nested constant-bound loops (3 x 4) with:
+  //  - Data flag_true = [1, 1, 1] -> uniform-true If inside outer loop
+  //  - Data flag_false = [0, 0, 0, 0] -> uniform-false If inside inner loop
+  //  - CheckIndex on 1-based Data index inside inner loop -> statically proven
+  //    and deleted!
+  //  - Unreachable bad CheckIndex inside the dead arm -> must NOT throw at prep
+  //    time!
+  // Data layout:
+  //   [0..2]: flag_true  = {1, 1, 1}
+  //   [3..6]: flag_false = {0, 0, 0, 0}
+  //   [7..18]: weights (3x4) = {0.5, 1.0, ..., 6.0}
+  std::vector<double> data = {
+      1.0, 1.0, 1.0,       // flag_true[3]
+      0.0, 0.0, 0.0, 0.0,  // flag_false[4]
+      0.5, 1.0, 1.5, 2.0,  // weights row 0
+      2.5, 3.0, 3.5, 4.0,  // weights row 1
+      4.5, 5.0, 5.5, 6.0,  // weights row 2
+  };
+  Prog base = build(
+      [](Builder& b) {
+        ValueId x = b.param(Type::vec(3));
+        ValueId f_true = b.data(Type::vec(3, Elem::I32), 0);
+        ValueId f_false = b.data(Type::vec(4, Elem::I32), 3);
+        ValueId w = b.data(Type::vec(12), 7);
+        auto outer = b.for_loop(
+            i32(b, 1), i32(b, 3), {b.constant(0.0)},
+            [&](ValueId g, const std::vector<ValueId>& ocur) {
+              ValueId g_chk = b.check_index(g, 3);
+              ValueId g0 = b.binary(BinaryOp::ISub, g_chk, i32(b, 1));
+              ValueId ft = b.extract(f_true, {g0});
+              ValueId cond_t = b.cmp(CmpOp::Eq, ft, i32(b, 1));
+              auto br1 = b.if_else(
+                  cond_t,
+                  [&]() -> std::vector<ValueId> {
+                    ValueId xg = b.extract(x, {g0});
+                    auto inner = b.for_loop(
+                        i32(b, 1), i32(b, 4), {ocur[0]},
+                        [&](ValueId j, const std::vector<ValueId>& icur) {
+                          ValueId j_chk = b.check_index(j, 4);
+                          ValueId j0 =
+                              b.binary(BinaryOp::ISub, j_chk, i32(b, 1));
+                          ValueId ff = b.extract(f_false, {j0});
+                          ValueId cond_f = b.cmp(CmpOp::Ne, ff, i32(b, 0));
+                          auto br2 = b.if_else(
+                              cond_f,
+                              [&]() -> std::vector<ValueId> {
+                                // Unreachable out-of-bounds CheckIndex: must
+                                // NOT throw at prep time!
+                                ValueId bad = b.check_index(i32(b, 99), 4);
+                                ValueId bf = b.cast(CastOp::ToF64, bad);
+                                return {add(b, icur[0], bf)};
+                              },
+                              [&]() -> std::vector<ValueId> {
+                                ValueId row =
+                                    b.binary(BinaryOp::IMul, g0, i32(b, 4));
+                                ValueId flat =
+                                    b.binary(BinaryOp::IAdd, row, j0);
+                                ValueId wv = b.extract(w, {flat});
+                                return {add(b, icur[0], mul(b, xg, wv))};
+                              });
+                          return br2;
+                        });
+                    return inner;
+                  },
+                  [&]() -> std::vector<ValueId> { return {ocur[0]}; });
+              return br1;
+            });
+        b.target_add(outer[0]);
+      },
+      data);
+
+  Prog opt = base;
+  PassOptions po;
+  const int rewrites = pass_loop_data_hoist_and_spec(opt.m, opt.fn, po);
+  expect_true("loop_data_hoist_and_spec fired", rewrites > 0);
+  expect_count("all uniform If ops eliminated", count(opt, OpKind::If), 0);
+  expect_count("all Data CheckIndex ops eliminated",
+               count(opt, OpKind::CheckIndex), 0);
+  assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                        "test_loop_data_hoist_and_spec");
+  check_parity("loop_data_hoist_and_spec nested uniform ifs", base, opt,
+               {{0.5, -1.2, 2.3}, {1.0, 2.0, 3.0}, {-0.7, 0.4, -0.1}});
+}
+
+void test_post_ad_const_fold() {
+  // Build a joint FwdBwd function and inject a pure constant op inside a
+  // reverse/joint body, verifying run_post_ad_passes folds it while keeping
+  // shared 0-input Const/Arg ops and cell-operand / aliased ops intact.
+  Prog p = build([](Builder& b) {
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.binary(BinaryOp::Mul, x, b.constant(2.0));
+    ValueId z = b.unary(UnaryOp::Exp, y);
+    b.target_add(z);
+  });
+  Module mj = p.m;
+  AdOptions aopt;
+  aopt.joint = true;
+  const AdResult adj = build_reverse_ad(mj, p.fn, aopt);
+  const uint32_t ffn = adj.fwdbwd_fn;
+  const RegionId body = mj.functions[ffn].body;
+
+  // Manually append two Consts and a Binary::Add(c1, c2) -> c3, used by a
+  // Multiply with a dummy value? Even simpler: build a fresh joint function
+  // before run_post_ad_passes, inject c1 + c2 and check it folds to a Const!
+  const uint32_t p1 = (uint32_t)mj.pool.size();
+  mj.pool.push_back(3.0);
+  const uint32_t p2 = (uint32_t)mj.pool.size();
+  mj.pool.push_back(4.0);
+  const ValueId v1{(uint32_t)mj.types.size()};
+  mj.types.push_back(Type::scalar());
+  const ValueId v2{(uint32_t)mj.types.size()};
+  mj.types.push_back(Type::scalar());
+  const ValueId v3{(uint32_t)mj.types.size()};
+  mj.types.push_back(Type::scalar());
+  mj.functions[ffn].val_to_adj_cell.resize(mj.types.size(), kNone);
+  if (!mj.storage_of.empty()) {
+    for (size_t v = mj.storage_of.size(); v < mj.types.size(); ++v)
+      mj.storage_of.push_back((uint32_t)v);
+  }
+  auto add_plain_op = [&](OpKind kind, uint16_t sub,
+                          const std::vector<ValueId>& ins,
+                          const std::vector<ValueId>& outs, uint32_t aux = 0) {
+    ir::Op op;
+    op.kind = kind;
+    op.sub = sub;
+    op.aux = aux;
+    op.n_in = (uint16_t)ins.size();
+    op.n_out = (uint16_t)outs.size();
+    op.first_in = (uint32_t)mj.operands.size();
+    mj.operands.insert(mj.operands.end(), ins.begin(), ins.end());
+    op.first_out = (uint32_t)mj.operands.size();
+    mj.operands.insert(mj.operands.end(), outs.begin(), outs.end());
+    return mj.add_op(op);
+  };
+  const OpId oc1 = add_plain_op(OpKind::Const, 0, {}, {v1}, p1);
+  const OpId oc2 = add_plain_op(OpKind::Const, 0, {}, {v2}, p2);
+  const OpId oadd =
+      add_plain_op(OpKind::Binary, (uint16_t)BinaryOp::Add, {v1, v2}, {v3});
+  // Keep v3 live by wiring it into a harmless unused Print? No, make v3 an
+  // extra function result so dead_code keeps it as a Const!
+  auto& ops = mj.region(body).ops;
+  ops.insert(ops.begin(), {oc1, oc2, oadd});
+  mj.functions[ffn].results.push_back(v3);
+
+  const int adds_before =
+      count_in(mj, body, OpKind::Binary, (int)BinaryOp::Add, true);
+  run_post_ad_passes(mj, ffn, FpMode::Default);
+  const int adds_after =
+      count_in(mj, body, OpKind::Binary, (int)BinaryOp::Add, true);
+  expect_count("post_ad fold_constants folded injected Binary::Add", adds_after,
+               adds_before - 1);
+  // Verify v3 is now defined by a Const with value 7.0!
+  bool found_v3_const = false;
+  for (OpId oi : mj.region(body).ops) {
+    const ir::Op op = mj.op(oi);
+    if (op.kind == OpKind::Const && op.n_out == 1 && mj.out(op, 0) == v3) {
+      found_v3_const = (mj.pool[op.aux] == 7.0);
+    }
+  }
+  expect_true("post_ad fold_constants produced Const(7.0) for v3",
+              found_v3_const);
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -5884,6 +6191,9 @@ int main() {
       {"prune_dead_if_outputs", test_prune_dead_if_outputs},
       {"post_ad_cse_and_licm", test_post_ad_cse_and_licm},
       {"remat_tape", test_remat_tape},
+      {"lpmf_norm_cache", test_lpmf_norm_cache},
+      {"loop_data_hoist_and_spec", test_loop_data_hoist_and_spec},
+      {"post_ad_const_fold", test_post_ad_const_fold},
   };
   for (const auto& c : cases) {
     const int before = failures;
