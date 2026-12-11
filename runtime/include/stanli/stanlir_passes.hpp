@@ -353,8 +353,8 @@ int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
 //     splitting).
 // Whenever any loop in the function is partially folded or splits into >= 2
 // hoisted TargetAdds, marks all TargetAdds in the function with kCompensated
-// so lp + lp_comp accumulates every target increment symmetrically at 106-bit
-// precision.
+// so lp + lp_comp accumulates every target increment symmetrically via
+// compensated summation.
 // Never expands (y - mu)^2, preserves the exact original AST grouping of any
 // un-folded residual subtree, uses an iterative bounded traversal (max 256
 // visits / 64 leaves, stopping at shared SSA defs), and never hoists past

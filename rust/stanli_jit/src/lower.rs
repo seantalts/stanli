@@ -2501,22 +2501,45 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.st_raw(e, i, ev);
         self.st_raw(c, i, sum);
     }
-    /// (c + x, e + the rounding error of c + x), or e unchanged when c + x or
-    /// its two-sum error is not finite.
+    /// (c + x, e + the rounding error of c + x), recovering the exact scaled
+    /// error on a cold path when `sum - c` overflows near `DBL_MAX`, or leaving
+    /// `e` unchanged when `c + x` is not finite.
     fn two_sum(&mut self, c: Value, x: Value, e: Value) -> (Value, Value) {
         let sum = self.b.ins().fadd(c, x);
         let x_part = self.b.ins().fsub(sum, c);
         let c_part = self.b.ins().fsub(sum, x_part);
         let dc = self.b.ins().fsub(c, c_part);
         let dx = self.b.ins().fsub(x, x_part);
-        let err = self.b.ins().fadd(dc, dx);
-        let e2 = self.b.ins().fadd(e, err);
+        let err_fast = self.b.ins().fadd(dc, dx);
         let zz = self.b.ins().fsub(sum, sum);
         let fin_s = self.b.ins().fcmp(FloatCC::Equal, zz, zz);
-        let ez = self.b.ins().fsub(err, err);
-        let fin_e = self.b.ins().fcmp(FloatCC::Equal, ez, ez);
-        let fin = self.b.ins().band(fin_s, fin_e);
-        let e2 = self.b.ins().select(fin, e2, e);
+        let ez = self.b.ins().fsub(err_fast, err_fast);
+        let not_fin_e = self.b.ins().fcmp(FloatCC::NotEqual, ez, ez);
+        let need_scale = self.b.ins().band(fin_s, not_fin_e);
+        let err_var = self.b.declare_var(F64);
+        self.b.def_var(err_var, err_fast);
+        let cold = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.set_cold_block(cold);
+        self.b.ins().brif(need_scale, cold, &[], join, &[]);
+        self.b.switch_to_block(cold);
+        let half = self.fconst(0.5);
+        let two = self.fconst(2.0);
+        let c2 = self.b.ins().fmul(c, half);
+        let x2 = self.b.ins().fmul(x, half);
+        let s2 = self.b.ins().fmul(sum, half);
+        let xp2 = self.b.ins().fsub(s2, c2);
+        let cp2 = self.b.ins().fsub(s2, xp2);
+        let dc2 = self.b.ins().fsub(c2, cp2);
+        let dx2 = self.b.ins().fsub(x2, xp2);
+        let err2 = self.b.ins().fadd(dc2, dx2);
+        let err_scaled = self.b.ins().fmul(err2, two);
+        self.b.def_var(err_var, err_scaled);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        let err = self.b.use_var(err_var);
+        let e2 = self.b.ins().fadd(e, err);
+        let e2 = self.b.ins().select(fin_s, e2, e);
         (sum, e2)
     }
     /// A buffer of `n` doubles of -0.0 above the f64 tape's top, for a

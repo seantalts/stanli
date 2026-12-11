@@ -8670,6 +8670,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     bool first_true = false;
     int64_t true_count = 0;
     double sum = 0.0;
+    double comp = 0.0;
     double sum_abs = 0.0;
     double max_abs = 0.0;
   };
@@ -8797,7 +8798,15 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           if (t == 0) res.first_true = true;
         }
       }
-      res.sum = sum + comp;
+      const double sum_hi = sum + comp;
+      double sum_lo = 0.0;
+      if (std::isfinite(sum_hi) && std::isfinite(sum) && std::isfinite(comp)) {
+        sum_lo = (std::abs(sum) >= std::abs(comp)) ? ((sum - sum_hi) + comp)
+                                                   : ((comp - sum_hi) + sum);
+        if (!std::isfinite(sum_lo)) sum_lo = 0.0;
+      }
+      res.sum = sum_hi;
+      res.comp = sum_lo;
       res.sum_abs = sum_abs;
       res.ok = true;
       return res;
@@ -9025,13 +9034,43 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                     ++local_folded;
                     continue;
                   }
-                  if (ds.sum != 0.0) {
-                    const double coeff = neg ? -ds.sum : ds.sum;
-                    local_hoisted.push_back(
-                        {false, inv, coeff, op.flags, true});
-                    leaf.folded = true;
-                    ++local_folded;
-                    continue;
+                  if (ds.sum != 0.0 || ds.comp != 0.0) {
+                    double hi_c = ds.sum;
+                    double lo_c = std::isfinite(ds.comp) ? ds.comp : 0.0;
+                    bool ok_split = true;
+                    // If inv may be +/-Inf and hi_c/lo_c have opposite signs,
+                    // shift hi_c by 1 ULP toward 0 so both non-zero parts share
+                    // the same sign and cannot form (+Inf) + (-Inf) = NaN.
+                    if (lo_c != 0.0 && !inv_finite && hi_c != 0.0 &&
+                        std::signbit(lo_c) != std::signbit(hi_c)) {
+                      const double hi2 = std::nextafter(hi_c, 0.0);
+                      const double lo2 = (hi_c - hi2) + lo_c;
+                      if (std::isfinite(hi2) && std::isfinite(lo2) &&
+                          hi2 != 0.0 &&
+                          std::signbit(hi2) == std::signbit(hi_c) &&
+                          (lo2 == 0.0 ||
+                           std::signbit(lo2) == std::signbit(hi_c))) {
+                        hi_c = hi2;
+                        lo_c = lo2;
+                      } else {
+                        ok_split = false;
+                      }
+                    }
+                    if (ok_split) {
+                      if (hi_c != 0.0) {
+                        const double coeff = neg ? -hi_c : hi_c;
+                        local_hoisted.push_back(
+                            {false, inv, coeff, op.flags, true});
+                      }
+                      if (lo_c != 0.0) {
+                        const double coeff = neg ? -lo_c : lo_c;
+                        local_hoisted.push_back(
+                            {false, inv, coeff, op.flags, true});
+                      }
+                      leaf.folded = true;
+                      ++local_folded;
+                      continue;
+                    }
                   }
                 }
               }
@@ -9090,6 +9129,10 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
               if (!ds.all_zero) {
                 const double val = neg ? -ds.sum : ds.sum;
                 local_hoisted.push_back({true, {}, val, op.flags, true});
+                if (ds.comp != 0.0 && std::isfinite(ds.comp)) {
+                  const double cval = neg ? -ds.comp : ds.comp;
+                  local_hoisted.push_back({true, {}, cval, op.flags, true});
+                }
               }
               leaf.folded = true;
               ++local_folded;
@@ -9241,7 +9284,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     // TargetAdd into >= 2 hoisted TargetAdds, mark ALL TargetAdds in the
     // function (pre-loop, hoisted, surviving loop, and post-loop) with
     // kCompensated so lp + lp_comp accumulates every target increment
-    // symmetrically at 106-bit precision.
+    // symmetrically via compensated summation.
     vector<OpId> pre;
     for (const HoistedTerm& ht : plan.hoisted) {
       const uint8_t hflags = ht.flags | fn_comp_flag;

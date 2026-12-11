@@ -672,8 +672,11 @@ struct BlockRun {
 inline void fold_add(double& c, double x, double& e) {
   const double s = c + x;
   if (std::isfinite(s)) {
-    const double err = two_sum_error(c, x, s);
-    if (std::isfinite(err)) e += err;
+    double err = two_sum_error(c, x, s);
+    if (!std::isfinite(err)) {
+      err = 2.0 * two_sum_error(0.5 * c, 0.5 * x, 0.5 * s);
+    }
+    e += err;
   }
   c = s;
 }
