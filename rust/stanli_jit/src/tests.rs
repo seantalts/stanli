@@ -4159,6 +4159,133 @@ fn for_block_simd_select_route_keeps_negative_zero() {
     }
 }
 
+/// R3 Must-Fix #3: a false kCompensated SelectRoute targeting an outer shadow
+/// cell must preserve bit-exact -0.0 in BOTH the adjoint cell AND its
+/// compensation cell across scalar JIT, reg-fused SIMD, and SoA SIMD.
+#[test]
+fn for_block_simd_select_route_compensated_keeps_negative_zero() {
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let acc = b.arg(1, n as u32);
+        let acc_comp = b.scalar();
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let zero = b.konst(0.0);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let cond = b.cmp(cmp::LT, xi, zero);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::SELECT_ROUTE,
+                0,
+                &[acc, cond, xi],
+                &[],
+                0,
+                0,
+                1,
+            );
+            b.ops.last_mut().unwrap().flags = K_COMPENSATED;
+            vec![]
+        });
+        b.cells(fwd, &[acc, acc_comp]);
+        b.functions[fwd as usize].comp = vec![1, NONE];
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let mut data: Vec<f64> = (0..n).map(|k| 1.0 + (k as f64)).collect();
+        data.push(0.0);
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.adj[0] = -0.0;
+        t0.adj[1] = -0.0;
+        t2.adj[0] = -0.0;
+        t2.adj[1] = -0.0;
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        let tag = format!("soa={force_soa}");
+        assert_eq!(
+            t0.adj[0].to_bits(),
+            (-0.0f64).to_bits(),
+            "{tag}: scalar adj"
+        );
+        assert_eq!(
+            t0.adj[1].to_bits(),
+            (-0.0f64).to_bits(),
+            "{tag}: scalar comp"
+        );
+        assert_eq!(t2.adj[0].to_bits(), (-0.0f64).to_bits(), "{tag}: simd adj");
+        assert_eq!(t2.adj[1].to_bits(), (-0.0f64).to_bits(), "{tag}: simd comp");
+    }
+}
+
+/// R3 Must-Fix #2: a valid wrapped affine index (iv = INT_MIN..INT_MIN+63,
+/// idx = IAdd(iv, INT_MIN) -> 0..63) beside block math stays on the SIMD block
+/// math schedule instead of falling back to scalar replay.
+#[test]
+fn for_block_simd_wrapped_affine_index_with_block_math() {
+    let n = 64usize;
+    let mut b = Builder::default();
+    let fwd = b.begin_function();
+    let x = b.arg(n as i32, 0);
+    let lo = b.konst(i32::MIN as f64);
+    let hi = b.konst((i32::MIN + (n as i32) - 1) as f64);
+    let from = b.ops.len();
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let off = b.konst(i32::MIN as f64);
+        let idx = b.binary(B_IADD, iv, off);
+        let xi = b.extract(x, idx);
+        let lx = b.unary(un::LOG, xi);
+        b.target_add(lx);
+        vec![]
+    });
+    mark_for_block(&mut b, from);
+    b.entries[0] = fwd;
+    let data = vec![0.02096f64; n];
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j2 = jit(&slr, 2);
+    let mut t2 = TestFrame::new(&b, 0, data.clone(), &table);
+    assert_eq!(t2.run(&j2, 0), 0);
+
+    // Compare against the same loop without wrapped indexing (iv = 0..63) so
+    // both run the exact same block-math schedule.
+    let mut b_ref = Builder::default();
+    let fwd_ref = b_ref.begin_function();
+    let x_ref = b_ref.arg(n as i32, 0);
+    let lo_ref = b_ref.konst(0.0);
+    let hi_ref = b_ref.konst((n - 1) as f64);
+    let from_ref = b_ref.ops.len();
+    b_ref.for_loop(lo_ref, hi_ref, &[], |b, iv, _| {
+        let xi = b.extract(x_ref, iv);
+        let lx = b.unary(un::LOG, xi);
+        b.target_add(lx);
+        vec![]
+    });
+    mark_for_block(&mut b_ref, from_ref);
+    b_ref.entries[0] = fwd_ref;
+    let slr_ref = b_ref.serialize(&offsets());
+    let j2_ref = jit(&slr_ref, 2);
+    let mut t2_ref = TestFrame::new(&b_ref, 0, data, &table);
+    assert_eq!(t2_ref.run(&j2_ref, 0), 0);
+    assert_eq!(
+        t2.f.lp.to_bits(),
+        t2_ref.f.lp.to_bits(),
+        "wrapped affine index must stay on block math schedule"
+    );
+}
+
 /// R2 Must-Fix #3: log/exp/log1p of a scalar from outside the body compute
 /// scalar libm once (as the interpreter does, lane by lane), not block math
 /// on a broadcast tile, so the sum of 64 trips matches the scalar loop.

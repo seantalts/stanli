@@ -12868,18 +12868,16 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
       // OP_STD_NORMAL_LPDF have hand-fused pairwise-sum C++ kernels that avoid
       // serial kCompensated two-sum chains, so cones of fewer than 3
       // non-broadcast ops stay with them. Measured on kidscore_momiq (N=434,
-      // 2-op linear predictor cone) on the Linux box (i9-13900K, Ubuntu 24.04,
-      // kernel 7.0.0-38, g++ 13.3.0 Release, rustc 1.100.1) with the command
-      // that bin/abba.sh runs in slot mode,
+      // 2-op linear predictor cone) on an i9-13900K (Ubuntu 24.04, kernel
+      // 7.0.0-38, g++ 13.3.0 Release, rustc 1.100.1) using the slot-mode ABBA
+      // harness:
       //   python3 bin/abba.py --slot --rounds 3 base-pre/build-rel/bench_grad
-      //     wt-orch-w5/build-rel/bench_grad kidscore_momiq <9 other models>
-      // against base-pre 5a5af0e99: without the cutoff (2c5ac0f710a3, the
-      // Linux commit of da48393a3) 2.598 us, 0.436x; with it (620569850a79,
-      // the Linux commit of 37d1ab411) 1.182 us, 0.959x, and 1.086x against
-      // base-main 0a3c404b0. Results on the Linux box in
-      // ~/claude/stanli-lir/runs/20261210-234018-52127.json (without) and
-      // runs/20261210-234459-53142.json, runs/20261210-234630-53504.json
-      // (with).
+      //     wt-orch-w5/build-rel/bench_grad cm_weibull cm_invgamma cm_gamma
+      //     normal_mixture_k hbayesdm_dd_hyperbolic logistic_regression_rhs
+      //     bym2_offset_only eight_schools_centered kidscore_momiq diamonds
+      // Against base-pre 5a5af0e99: without the cutoff (da48393a3) 2.598 us
+      // (0.436x); with it (37d1ab411) 1.182 us (0.959x), and 1.086x against
+      // base-main 0a3c404b0 (raw benchmark JSON logs are not checked in).
       const int min_cone =
           (opt.fp_mode == FpMode::Default && N >= kFoldMinTerms &&
            (site.opcode == OP_NORMAL_LPDF || site.opcode == OP_STD_NORMAL_LPDF))

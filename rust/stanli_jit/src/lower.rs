@@ -7643,8 +7643,13 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let mut shadow_slots: Vec<cranelift_codegen::ir::StackSlot> =
             Vec::with_capacity(plan.shadow_writes.len());
-        for _ in &plan.shadow_writes {
+        let mut shadow_mask_slots: Vec<Option<cranelift_codegen::ir::StackSlot>> =
+            Vec::with_capacity(plan.shadow_writes.len());
+        for sw in &plan.shadow_writes {
             shadow_slots.push(alloc_tile(&mut self.b));
+            let needs_mask =
+                sw.compensated && self.m.ops[sw.op_idx as usize].sub == adj::SELECT_ROUTE;
+            shadow_mask_slots.push(needs_mask.then(|| alloc_tile(&mut self.b)));
         }
         let scratch_a = alloc_tile(&mut self.b);
         let scratch_b = alloc_tile(&mut self.b);
@@ -7665,7 +7670,26 @@ impl<'a, 'b> Lower<'a, 'b> {
         let after = self.b.create_block();
         self.b.set_cold_block(cold_replay);
 
-        self.b.ins().jump(head, &[]);
+        // Match the interpreter's exec_block_for i32 IV range gate so wrapped
+        // i32 affine index arithmetic cannot saturate on out-of-i32 bounds.
+        let i32_min = self.iconst(i32::MIN as i64);
+        let i32_max = self.iconst(i32::MAX as i64);
+        let lo_ge = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, lo, i32_min);
+        let lo_le = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, lo, i32_max);
+        let lo_ok = self.b.ins().band(lo_ge, lo_le);
+        let range_chk = self.b.create_block();
+        self.b.ins().brif(lo_ok, range_chk, &[], tail_check, &[]);
+        self.b.switch_to_block(range_chk);
+        let max_trip = self.b.ins().isub(i32_max, lo);
+        let max_trip = self.b.ins().iadd_imm_s(max_trip, 1);
+        let hi_ok = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedLessThanOrEqual, trip, max_trip);
+        self.b.ins().brif(hi_ok, head, &[], tail_check, &[]);
 
         // Loop header: while rem >= 64
         self.b.switch_to_block(head);
@@ -7686,18 +7710,14 @@ impl<'a, 'b> Lower<'a, 'b> {
 
         // Hoist bounds checks for all contiguous affine Extract and outer
         // AdjAccum::Index ops at block start before any writes.
-        for &(base_v, off) in &plan.contig_checks {
+        for &(base_v, off, wrapped) in &plan.contig_checks {
             let blen = self.len(base_v);
             if blen < 64 {
                 self.b.ins().jump(cold_replay, &[]);
                 let dead = self.b.create_block();
                 self.b.switch_to_block(dead);
             } else {
-                let first = if off == 0 {
-                    base_iv
-                } else {
-                    self.b.ins().iadd_imm_s(base_iv, off)
-                };
+                let first = self.affine_first(base_iv, off, wrapped);
                 let max_first = self.iconst(blen - 64);
                 let bad = self
                     .b
@@ -7765,6 +7785,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             &val_slots,
             &cell_slots,
             &shadow_slots,
+            &shadow_mask_slots,
             &shadow_idx,
             scratch_a,
             scratch_b,
@@ -7858,8 +7879,19 @@ impl<'a, 'b> Lower<'a, 'b> {
                         if let Some(ev) = ev {
                             let e = l.b.use_var(ev);
                             let (ns, ne) = l.two_sum(s, x, e);
-                            l.b.def_var(sv, ns);
-                            l.b.def_var(ev, ne);
+                            if let Some(mslot) = shadow_mask_slots[k] {
+                                let mp = l.b.ins().stack_addr(PTR, mslot, 0);
+                                let mp = l.b.ins().iadd(mp, boff);
+                                let mv = l.b.ins().load(I64, mem().with_aligned(true), mp, 0);
+                                let taken = l.b.ins().icmp_imm_s(IntCC::NotEqual, mv, 0);
+                                let fs = l.b.ins().select(taken, ns, s);
+                                let fe = l.b.ins().select(taken, ne, e);
+                                l.b.def_var(sv, fs);
+                                l.b.def_var(ev, fe);
+                            } else {
+                                l.b.def_var(sv, ns);
+                                l.b.def_var(ev, ne);
+                            }
                         } else {
                             let ns = l.b.ins().fadd(s, x);
                             l.b.def_var(sv, ns);
@@ -7996,13 +8028,31 @@ impl<'a, 'b> Lower<'a, 'b> {
         // Hoist bounds check for all contiguous Extract / AdjAccum::Index ONCE
         // for the entire [lo + off, lo + off + pairs) range.
         self.b.switch_to_block(check_blk);
-        for &(base_v, off) in &plan.contig_checks {
+        if plan.contig_checks.iter().any(|&(_, _, w)| w) {
+            let i32_min = self.iconst(i32::MIN as i64);
+            let i32_max = self.iconst(i32::MAX as i64);
+            let lo_ge = self
+                .b
+                .ins()
+                .icmp(IntCC::SignedGreaterThanOrEqual, lo, i32_min);
+            let lo_le = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, lo, i32_max);
+            let lo_ok = self.b.ins().band(lo_ge, lo_le);
+            let hi_chk = self.b.create_block();
+            self.b.ins().brif(lo_ok, hi_chk, &[], scalar_full, &[]);
+            self.b.switch_to_block(hi_chk);
+            let max_p = self.b.ins().isub(i32_max, lo);
+            let max_p = self.b.ins().iadd_imm_s(max_p, 1);
+            let hi_ok = self
+                .b
+                .ins()
+                .icmp(IntCC::SignedLessThanOrEqual, pairs, max_p);
+            let ok = self.b.create_block();
+            self.b.ins().brif(hi_ok, ok, &[], scalar_full, &[]);
+            self.b.switch_to_block(ok);
+        }
+        for &(base_v, off, wrapped) in &plan.contig_checks {
             let blen = self.len(base_v);
-            let first = if off == 0 {
-                lo
-            } else {
-                self.b.ins().iadd_imm_s(lo, off)
-            };
+            let first = self.affine_first(lo, off, wrapped);
             let blen_v = self.iconst(blen);
             let end = self.b.ins().iadd(first, pairs);
             let neg_first = self.b.ins().icmp(IntCC::SignedLessThan, first, zero_i);
@@ -8091,12 +8141,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             if o.kind == op::EXTRACT {
                 let base = self.m.input(&o, 0);
                 let idx = self.m.input(&o, 1);
-                let off = plan.affine_iv[&idx];
-                let first = if off == 0 {
-                    lo
-                } else {
-                    self.b.ins().iadd_imm_s(lo, off)
-                };
+                let (off, wrapped) = plan.affine_iv[&idx];
+                let first = self.affine_first(lo, off, wrapped);
                 let bm = self.vm(base);
                 let (p, d) = self.addr(bm, Ix::D(first));
                 let bp = if d == 0 {
@@ -8108,12 +8154,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             } else if o.kind == op::ADJ_ACCUM && o.sub == adj::INDEX {
                 let dst = self.m.input(&o, 0);
                 let idx = self.m.input(&o, 2);
-                let off = plan.affine_iv[&idx];
-                let first = if off == 0 {
-                    lo
-                } else {
-                    self.b.ins().iadd_imm_s(lo, off)
-                };
+                let (off, wrapped) = plan.affine_iv[&idx];
+                let first = self.affine_first(lo, off, wrapped);
                 let c = self.cell(oi, &o, dst)?;
                 let (p, d) = self.addr(c, Ix::D(first));
                 let bp = if d == 0 {
@@ -8170,7 +8212,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         rvals.insert(iv_val, cur_iv_x2);
 
         let mut iter_targets: Vec<(Value, bool)> = Vec::new();
-        let mut iter_shadows: Vec<(usize, bool, Value)> = Vec::new();
+        let mut iter_shadows: Vec<(usize, bool, Value, Option<Value>)> = Vec::new();
 
         self.emit_reg_fused_ops(
             &ops,
@@ -8214,7 +8256,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         // Commit this iteration's outer scalar shadows in exact trip order,
         // selecting compensation per write.
         for lane in 0..2u8 {
-            for &(si, comp, v) in &iter_shadows {
+            for &(si, comp, v, opt_mask) in &iter_shadows {
                 let (_, _, sv, ev) = sh_info[si];
                 let x = self.b.ins().extractlane(v, lane);
                 let s = self.b.use_var(sv);
@@ -8222,8 +8264,17 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if let Some(ev) = ev {
                         let e = self.b.use_var(ev);
                         let (ns, ne) = self.two_sum(s, x, e);
-                        self.b.def_var(sv, ns);
-                        self.b.def_var(ev, ne);
+                        if let Some(mask_v) = opt_mask {
+                            let ml = self.b.ins().extractlane(mask_v, lane);
+                            let taken = self.b.ins().icmp_imm_s(IntCC::NotEqual, ml, 0);
+                            let fs = self.b.ins().select(taken, ns, s);
+                            let fe = self.b.ins().select(taken, ne, e);
+                            self.b.def_var(sv, fs);
+                            self.b.def_var(ev, fe);
+                        } else {
+                            self.b.def_var(sv, ns);
+                            self.b.def_var(ev, ne);
+                        }
                     } else {
                         let ns = self.b.ins().fadd(s, x);
                         self.b.def_var(sv, ns);
@@ -8352,7 +8403,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         rcells: &mut HashMap<i64, Value>,
         outer_splats: &mut HashMap<u32, Value>,
         iter_targets: &mut Vec<(Value, bool)>,
-        iter_shadows: &mut Vec<(usize, bool, Value)>,
+        iter_shadows: &mut Vec<(usize, bool, Value, Option<Value>)>,
         lp_adj_x2: Option<Value>,
         vzero: Value,
         one_x2: Value,
@@ -8572,14 +8623,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                 op::ADJ_ACCUM => {
                     let add_dst = |b: &mut FunctionBuilder<'_>,
                                    rcells: &mut HashMap<i64, Value>,
-                                   iter_shadows: &mut Vec<(usize, bool, Value)>,
+                                   iter_shadows: &mut Vec<(usize, bool, Value, Option<Value>)>,
                                    occ: u8,
                                    dst_off: i64,
                                    delta: Value,
                                    is_sub: bool| {
                         if let Some(&(si, comp)) = op_to_sh.get(&(oi, occ)) {
                             let d = if is_sub { b.ins().fneg(delta) } else { delta };
-                            iter_shadows.push((si, comp, d));
+                            iter_shadows.push((si, comp, d, None));
                         } else {
                             let cur = *rcells.get(&dst_off).unwrap_or(&vzero);
                             let next = if is_sub {
@@ -8629,11 +8680,18 @@ impl<'a, 'b> Lower<'a, 'b> {
                             let m = self.b.ins().fcmp(cc, cv, vzero);
                             // A lane whose route is not taken adds -0.0, which
                             // leaves every cell value's bits (scalar code
-                            // does not write it at all).
+                            // does not write it at all). Compensated shadows
+                            // also carry the mask so untaken lanes skip two_sum.
                             let nz = self.fconst(-0.0);
                             let vnz = self.b.ins().splat(F64X2, nz);
                             let d = self.simd_bitselect(m, sv, vnz);
-                            add_dst(&mut self.b, rcells, iter_shadows, 0, dst_off, d, false);
+                            if let Some(&(si, comp)) = op_to_sh.get(&(oi, 0)) {
+                                iter_shadows.push((si, comp, d, comp.then_some(m)));
+                            } else {
+                                let cur = *rcells.get(&dst_off).unwrap_or(&vzero);
+                                let next = self.b.ins().fadd(cur, d);
+                                rcells.insert(dst_off, next);
+                            }
                         }
                         adj::INDEX => {
                             let bp = index_bases[&oi];
@@ -8768,7 +8826,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                                     let d = self.simd_bitselect(pos, t, d);
                                     if let Some(&(si, comp)) = op_to_sh.get(&(oi, 0)) {
                                         let d = self.simd_bitselect(nan, xv, d);
-                                        iter_shadows.push((si, comp, d));
+                                        iter_shadows.push((si, comp, d, None));
                                     } else {
                                         let cur = *rcells.get(&dst_off).unwrap_or(&vzero);
                                         let sum = self.b.ins().fadd(cur, d);
@@ -9130,6 +9188,19 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
     }
 
+    fn affine_first(&mut self, base_iv: Value, off: i32, wrapped: bool) -> Value {
+        if !wrapped {
+            return base_iv;
+        }
+        let base32 = self.b.ins().ireduce(I32, base_iv);
+        let f32 = if off == 0 {
+            base32
+        } else {
+            self.b.ins().iadd_imm_s(base32, off as i64)
+        };
+        self.b.ins().sextend(I64, f32)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_block_simd_ops(
         &mut self,
@@ -9138,6 +9209,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         val_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
         cell_slots: &HashMap<i64, cranelift_codegen::ir::StackSlot>,
         shadow_slots: &[cranelift_codegen::ir::StackSlot],
+        shadow_mask_slots: &[Option<cranelift_codegen::ir::StackSlot>],
         shadow_idx: &HashMap<(u32, u8), usize>,
         scratch_a: cranelift_codegen::ir::StackSlot,
         scratch_b: cranelift_codegen::ir::StackSlot,
@@ -9445,12 +9517,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let y = self.m.output(&o, 0);
                     let dst_ptr = self.b.ins().stack_addr(PTR, val_slots[&y], 0);
                     let bm = self.vm(base);
-                    if let Some(&off) = plan.affine_iv.get(&idx) {
-                        let first = if off == 0 {
-                            base_iv
-                        } else {
-                            self.b.ins().iadd_imm_s(base_iv, off)
-                        };
+                    if let Some(&(off, wrapped)) = plan.affine_iv.get(&idx) {
+                        let first = self.affine_first(base_iv, off, wrapped);
                         let (src_ptr, disp0) = self.addr(bm, Ix::D(first));
                         let src_base = if disp0 == 0 {
                             src_ptr
@@ -9583,6 +9651,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                             val_slots,
                             cell_slots,
                             shadow_slots,
+                            shadow_mask_slots,
                             shadow_idx,
                             scratch_a,
                             scratch_b,
@@ -9595,6 +9664,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                             val_slots,
                             cell_slots,
                             shadow_slots,
+                            shadow_mask_slots,
                             shadow_idx,
                             scratch_a,
                             scratch_b,
@@ -9666,6 +9736,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                         val_slots,
                         cell_slots,
                         shadow_slots,
+                        shadow_mask_slots,
                         shadow_idx,
                         base_iv,
                     )?;
@@ -9685,6 +9756,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         val_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
         cell_slots: &HashMap<i64, cranelift_codegen::ir::StackSlot>,
         shadow_slots: &[cranelift_codegen::ir::StackSlot],
+        shadow_mask_slots: &[Option<cranelift_codegen::ir::StackSlot>],
         shadow_idx: &HashMap<(u32, u8), usize>,
         base_iv: Value,
     ) -> Result<(), Fail> {
@@ -9736,6 +9808,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let cond = self.m.input(o, 1);
                 let seed = self.m.input(o, 2);
                 let cp = self.block_simd_cell_ptr(oi, 0, dst, cell_slots, shadow_slots, shadow_idx);
+                let mp_base = shadow_idx
+                    .get(&(oi, 0))
+                    .and_then(|&k| shadow_mask_slots[k])
+                    .map(|ms| self.b.ins().stack_addr(PTR, ms, 0));
                 let sc = self.block_simd_vec_src(cond, plan, val_slots);
                 let ss = self.block_simd_vec_src(seed, plan, val_slots);
                 let take_true = o.aux != 0;
@@ -9743,6 +9819,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let zero_x2 = self.b.ins().splat(F64X2, zero_v);
                 // A lane whose route is not taken adds -0.0, which leaves every
                 // cell value's bits (scalar code does not write it at all).
+                // Compensated shadows also record the mask so untaken lanes
+                // skip two_sum during flush.
                 let nz_v = self.fconst(-0.0);
                 let nz_x2 = self.b.ins().splat(F64X2, nz_v);
                 let cc = if take_true {
@@ -9761,6 +9839,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let cur = l.b.ins().load(F64X2, mem().with_aligned(true), p, disp);
                         let out = l.b.ins().fadd(cur, d);
                         l.b.ins().store(mem().with_aligned(true), out, p, disp);
+                        if let Some(mp_base) = mp_base {
+                            let mp = l.b.ins().iadd(mp_base, boff);
+                            l.b.ins().store(mem().with_aligned(true), m, mp, disp);
+                        }
                     }
                     Ok(())
                 })?;
@@ -9771,12 +9853,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let val = self.m.input(o, 1);
                 let idx = self.m.input(o, 2);
                 let c = self.cell(oi, o, dst)?;
-                if let Some(&off) = plan.affine_iv.get(&idx) {
-                    let first = if off == 0 {
-                        base_iv
-                    } else {
-                        self.b.ins().iadd_imm_s(base_iv, off)
-                    };
+                if let Some(&(off, wrapped)) = plan.affine_iv.get(&idx) {
+                    let first = self.affine_first(base_iv, off, wrapped);
                     let (dst_p, disp0) = self.addr(c, Ix::D(first));
                     let dst_base = if disp0 == 0 {
                         dst_p
@@ -10079,7 +10157,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let mut plan = BlockSimdPlan::default();
         let mut body_vals: HashSet<u32> = HashSet::default();
         body_vals.insert(iv_val);
-        plan.affine_iv.insert(iv_val, 0);
+        plan.affine_iv.insert(iv_val, (0, false));
 
         // First pass: collect body-defined values, canonical body-local cell
         // offsets, and check for outer AdjRead.
@@ -10397,35 +10475,35 @@ impl<'a, 'b> Lower<'a, 'b> {
                         plan.has_block_callout = true;
                     }
                     // Track affine IV offsets for contiguous Extract / AdjAccum::Index.
-                    // The offset does not depend on the static IV range (the
-                    // interpreter's block_simd_eligible cannot see it): every
-                    // contiguous access is bounds-checked in i64 at run time
-                    // against a length of at most i32::MAX, so a lane whose
-                    // i32 index would wrap fails the check and runs the scalar
-                    // loop instead.
+                    // Offsets wrap in i32 matching IAdd/ISub semantics; runtime checks
+                    // verify the IV range fits in i32 and the wrapped first index plus
+                    // block/loop length stays in-bounds without mid-block wrap.
                     let mut is_aff = false;
                     if o.sub == bin::IADD {
-                        if let (Some(&off), Some(&c)) =
+                        if let (Some(&(off, _)), Some(&c)) =
                             (plan.affine_iv.get(&a), plan.const_vals.get(&b))
                         {
-                            if let Some(no) = is_exact_int(c).and_then(|ci| off.checked_add(ci)) {
-                                plan.affine_iv.insert(y, no);
+                            if let Some(ci) = is_exact_int(c) {
+                                plan.affine_iv
+                                    .insert(y, (off.wrapping_add(ci as i32), true));
                                 is_aff = true;
                             }
-                        } else if let (Some(&c), Some(&off)) =
+                        } else if let (Some(&c), Some(&(off, _))) =
                             (plan.const_vals.get(&a), plan.affine_iv.get(&b))
                         {
-                            if let Some(no) = is_exact_int(c).and_then(|ci| off.checked_add(ci)) {
-                                plan.affine_iv.insert(y, no);
+                            if let Some(ci) = is_exact_int(c) {
+                                plan.affine_iv
+                                    .insert(y, ((ci as i32).wrapping_add(off), true));
                                 is_aff = true;
                             }
                         }
                     } else if o.sub == bin::ISUB {
-                        if let (Some(&off), Some(&c)) =
+                        if let (Some(&(off, _)), Some(&c)) =
                             (plan.affine_iv.get(&a), plan.const_vals.get(&b))
                         {
-                            if let Some(no) = is_exact_int(c).and_then(|ci| off.checked_sub(ci)) {
-                                plan.affine_iv.insert(y, no);
+                            if let Some(ci) = is_exact_int(c) {
+                                plan.affine_iv
+                                    .insert(y, (off.wrapping_sub(ci as i32), true));
                                 is_aff = true;
                             }
                         }
@@ -10531,8 +10609,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if self.len(base) > i32::MAX as i64 {
                         return None;
                     }
-                    if let Some(&off) = plan.affine_iv.get(&idx) {
-                        plan.contig_checks.push((base, off));
+                    if let Some(&(off, wrapped)) = plan.affine_iv.get(&idx) {
+                        plan.contig_checks.push((base, off, wrapped));
                     } else {
                         plan.has_indirect_extract = true;
                         if idx == iv_val {
@@ -10734,9 +10812,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                             if val == iv_val {
                                 iv_used_non_affine = true;
                             }
-                            if let Some(&off) = plan.affine_iv.get(&idx) {
-                                plan.contig_checks.push((dst, off));
-                                index_ranges.push((dst_off, self.len(dst), off));
+                            if let Some(&(off, wrapped)) = plan.affine_iv.get(&idx) {
+                                plan.contig_checks.push((dst, off, wrapped));
+                                index_ranges.push((dst_off, self.len(dst), off as i64));
                             } else {
                                 // Only allow indirect scatter if idx was already bounds-checked
                                 // or affine; otherwise bail to scalar for exact index_err.
@@ -10901,8 +10979,8 @@ struct BlockSimdPlan {
     val_tiles: Vec<u32>,
     cell_tiles: Vec<i64>,
     const_vals: HashMap<u32, f64>,
-    affine_iv: HashMap<u32, i64>,
-    contig_checks: Vec<(u32, i64)>,
+    affine_iv: HashMap<u32, (i32, bool)>,
+    contig_checks: Vec<(u32, i32, bool)>,
     reject_ifs: HashMap<u32, bool>,
     target_adds: Vec<(u32, bool)>,
     shadow_writes: Vec<ShadowWrite>,
