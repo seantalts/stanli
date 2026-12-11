@@ -599,6 +599,13 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   const int64_t total_n = tiled ? std::max(n, ctx.n_idata) : n;
   if (ctx.variant == 6 || ctx.variant == 5 ||
       total_n > kPlainSumMax * ctx.in[0].len) {
+    if (ctx.scratch != nullptr) {
+      scatter_add_comp(
+          in_adj, ctx.scratch, ctx.in[0].len, n,
+          [idata](int64_t k) { return idata[k]; },
+          [out_adj](int64_t k) { return out_adj[k]; });
+      return;
+    }
     scatter_add(
         in_adj, ctx.in[0].len, n, [idata](int64_t k) { return idata[k]; },
         [out_adj](int64_t k) { return out_adj[k]; });

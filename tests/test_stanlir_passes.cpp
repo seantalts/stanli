@@ -9024,17 +9024,14 @@ void test_vectorize_strip_mine() {
     check_interp_jit_bits("strip_mine gather cancel", opt_ext, x0);
 
     // 3b. Uneven multiplicity cancellation: 1e16 at start of tile 0 and -1e16
-    //     at end of tile 0 with ~8175 ones across both tiles. Plain
-    //     accumulation loses all ~4080 ones in tile 0 (~4095); compensated
-    //     scatter_add preserves the exact sum (8175.0).
+    //     at end of tile 0 with 8189 unmodified ones across both tiles. Plain
+    //     accumulation loses all ~4090 ones in tile 0; compensated scatter_add
+    //     preserves the exact sum (8189.0).
     std::vector<double> w_uneven((size_t)N, 1.0);
     w_uneven[0] = 1e16;
-    for (int64_t j = 4; j < 32; j += 4) w_uneven[(size_t)j] = 0.0;
     w_uneven[(size_t)(kTile - 4)] = -1e16;
-    for (int64_t j = kTile - 32; j < kTile - 4; j += 4)
-      w_uneven[(size_t)j] = 0.0;
     w_uneven[(size_t)(N / 2)] = 0.0;
-    const double exact_un = 8175.0;
+    const double exact_un = 8189.0;
     Prog opt_un = build_weighted_gather_loop(N, M, idx_v, w_uneven);
     run_stanlir_passes(opt_un.m, opt_un.fn, po);
     pass_hoist_unary_past_gather(opt_un.m, opt_un.fn, FpMode::Default);
@@ -9053,33 +9050,53 @@ void test_vectorize_strip_mine() {
     }
     check_interp_jit_bits("strip_mine gather uneven", opt_un, x0);
 
-    // 3c. Cross-tile cancellation with uneven multiplicity: 1e16 in tile 0,
-    //     -1e16 in tile 1, and ~8175 ones across both tiles.
-    std::vector<double> w_cross((size_t)N, 1.0);
-    w_cross[0] = 1e16;
-    for (int64_t j = 4; j < 32; j += 4) w_cross[(size_t)j] = 0.0;
-    w_cross[(size_t)(kTile + 1)] = -1e16;
-    for (int64_t j = kTile + 5; j < kTile + 32; j += 4)
-      w_cross[(size_t)j] = 0.0;
-    w_cross[(size_t)(N / 2)] = 0.0;
-    const double exact_cross = 8175.0;
-    Prog opt_cross = build_weighted_gather_loop(N, M, idx_v, w_cross);
-    run_stanlir_passes(opt_cross.m, opt_cross.fn, po);
-    pass_hoist_unary_past_gather(opt_cross.m, opt_cross.fn, FpMode::Default);
-    pass_gather_kernels(opt_cross.m, opt_cross.fn);
-    assert_module_valid(opt_cross.m, IrStage::High, "strip_mine_gather_cross");
-    for (bool native : {false, true}) {
-      bool ran = false;
-      auto c = compile(opt_cross, native, &ran);
-      if (native && !ran) continue;
-      const Outcome out = evaluate(*c, x0);
-      const std::string tag =
-          std::string("strip_mine gather cross ") + (native ? "jit" : "int");
-      expect_true(tag + " no throw", !out.threw);
-      expect_true(tag + " grad[0] within 1 ULP of 1e16",
-                  std::abs(out.grad[0] - exact_cross) <= 2.0);
+    // 3c. Exact unmodified-weight cancellation regressions (within-tile run,
+    //     cross-tile, huge 1e20 cross-tile, N=8193 tile/tail split, and
+    //     N=10000 multi-tile + static tail boundary).
+    struct CancelCase {
+      const char* name;
+      int64_t n;
+      int64_t pos_i;
+      double pos_w;
+      int64_t neg_i;
+      double neg_w;
+      double exact;
+    };
+    const std::vector<CancelCase> cancel_cases = {
+        {"same_tile_8192", 8192, 0, 1e16, 5, -1e16, 8189.0},
+        {"cross_tile_8192", 8192, 0, 1e16, 4097, -1e16, 8189.0},
+        {"cross_tile_1e20_8192", 8192, 0, 1e20, 4097, -1e20, 8189.0},
+        {"tile_tail_8193", 8193, 0, 1e16, 4097, -1e16, 8190.0},
+        {"tile_tail_8199", 8199, 0, 1e16, 8195, -1e16, 8196.0},
+        {"tile_tail_10000", 10000, 0, 1e16, 9000, -1e16, 9997.0},
+        {"tile_short_tail_8208", 8208, 0, 1e16, 8200, -1e16, 8205.0},
+    };
+    for (const CancelCase& cc : cancel_cases) {
+      std::vector<int32_t> idx_c((size_t)cc.n, 0);
+      idx_c[4096] = 1;
+      std::vector<double> w_c((size_t)cc.n, 1.0);
+      w_c[4096] = 0.0;
+      w_c[(size_t)cc.pos_i] = cc.pos_w;
+      w_c[(size_t)cc.neg_i] = cc.neg_w;
+      Prog opt_c = build_weighted_gather_loop(cc.n, M, idx_c, w_c);
+      run_stanlir_passes(opt_c.m, opt_c.fn, po);
+      pass_hoist_unary_past_gather(opt_c.m, opt_c.fn, FpMode::Default);
+      pass_gather_kernels(opt_c.m, opt_c.fn);
+      assert_module_valid(opt_c.m, IrStage::High,
+                          (std::string("strip_mine_") + cc.name).c_str());
+      for (bool native : {false, true}) {
+        bool ran = false;
+        auto c = compile(opt_c, native, &ran);
+        if (native && !ran) continue;
+        const Outcome out = evaluate(*c, x0);
+        const std::string tag = std::string("strip_mine ") + cc.name + " " +
+                                (native ? "jit" : "int");
+        expect_true(tag + " no throw", !out.threw);
+        expect_true(tag + " grad[0] == exact",
+                    std::abs(out.grad[0] - cc.exact) <= 1e-9);
+      }
+      check_interp_jit_bits(std::string("strip_mine ") + cc.name, opt_c, x0);
     }
-    check_interp_jit_bits("strip_mine gather cross", opt_cross, x0);
   }
 
   // 4. Mixed-length tile_remap_cache: slices of length 4 and 8 from the same

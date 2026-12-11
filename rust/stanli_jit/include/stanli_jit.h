@@ -38,10 +38,15 @@ extern "C" {
  *     int32_t's range, the outputs are the inputs. */
 /*   NOEXCEPT: forward and backward are noexcept (never throw, no scratch,
  *     no dynamic lengths, no state). Generated code calls
- *     site_fns[2 * site + backward](ctx) directly without jit_call_kernel. */
+ *     site_fns[2 * site + backward](ctx) directly without jit_call_kernel.
+ *   DIRECT_COMP: like NOEXCEPT, and for a kCompensated backward call with a
+ *     single active input whose cell has a compensation cell, generated code
+ *     passes that compensation buffer directly in ctx.scratch instead of
+ *     folding through a temporary buffer. */
 #define STANLI_JIT_SITE_TABLE_READ 0xFFFFu
 #define STANLI_JIT_SITE_LOOP_BOUNDS 0xFFFEu
 #define STANLI_JIT_SITE_NOEXCEPT 0xFFFDu
+#define STANLI_JIT_SITE_DIRECT_COMP 0xFFFCu
 
 /* stanli_jit_options.flags */
 #define STANLI_JIT_FLAG_FAST_MODE (1u << 0)

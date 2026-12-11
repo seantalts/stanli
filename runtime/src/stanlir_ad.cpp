@@ -1467,6 +1467,17 @@ class ReverseAd {
   bool many(AdjMode mode, const std::vector<ValueId>& ins, int k);
   void sync_comp_cells(uint32_t target_fn);
   std::vector<std::pair<ValueId, ValueId>> pending_;  // (cell value, comp)
+  bool ensure_pending(ValueId v) {
+    if (!loops_.empty() || v.v >= info_.defined.size() || !info_.defined[v.v] ||
+        !active(m_, v) || va_[v.v])
+      return false;
+    const ValueId comp = comp_value(v);
+    if (comp.v == kNone) return false;
+    for (const auto& p : pending_)
+      if (p.second.v == comp.v) return true;
+    pending_.push_back({v, comp});
+    return true;
+  }
   void settle(ValueId v);
   void settle_all() {
     for (const auto& p : pending_) flush_comp(p.first, p.second);
@@ -3651,6 +3662,7 @@ bool summed_density_pullback(const Module& m, const Op& op) {
 }
 
 void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
+  for (int k = 0; k < op.n_out; ++k) settle(m_.out(op, k));
   uint32_t site_idx = op.aux;
   if (is_inplace_linear_kernel(m_, op) &&
       same_cell(m_.in(op, 0), m_.out(op, 0))) {
@@ -3711,7 +3723,12 @@ void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
       // to max_operand_len contributions into this scalar input.
       per_trip = max_operand_len;
     }
-    if (fold(in_v, per_trip)) fold_flag = kCompensated;
+    if (fold(in_v, per_trip)) {
+      fold_flag = kCompensated;
+    } else if (loops_.empty() && s.opcode == OP_GATHER &&
+               (s.variant == 5 || s.variant == 6) && ensure_pending(in_v)) {
+      fold_flag = kCompensated;
+    }
   }
   if (summed_density_pullback(m_, op)) {
     const KernelCall call = opt_.multi_sweep ? KernelCall::DensityBackwardRead
@@ -3763,9 +3780,82 @@ std::vector<ValueId> yield_values(const Module& m, RegionId r) {
 }
 
 void ReverseAd::gen_for(OpId oi, ValueMap& map) {
-  settle_all();
   const Op op = m_.op(oi);
   const RegionId body_idx = op.region_id(0);
+  // Keep top-level compensated OP_GATHER cells live across a strip-mined
+  // TargetAdd-only For loop (n_out == 0) when the loop body only accumulates
+  // into those cells via compensated OP_GATHER (variant 5/6) without reading
+  // or otherwise touching them. This preserves exact cancellation across the
+  // tile/tail boundary.
+  std::vector<std::pair<ValueId, ValueId>> kept_pending;
+  std::vector<uint32_t> kept_cells;
+  if (op.n_out == 0 && !pending_.empty()) {
+    const Function& fn = m_.functions[fn_idx_];
+    std::vector<std::pair<ValueId, ValueId>> to_settle;
+    for (const auto& p : pending_) {
+      const uint32_t cell = fn.val_to_adj_cell[p.first.v];
+      bool ok = true;
+      for (uint32_t u : members_[cell])
+        if (inside(info_.def_region[u], body_idx)) {
+          ok = false;
+          break;
+        }
+      bool has_comp_gather = false;
+      auto scan = [&](auto&& self, RegionId r) -> void {
+        if (!ok) return;
+        for (ValueId a : m_.region(r).args) {
+          if (a.v < fn.val_to_adj_cell.size() &&
+              fn.val_to_adj_cell[a.v] == cell) {
+            ok = false;
+            return;
+          }
+        }
+        for (OpId boi : m_.region(r).ops) {
+          const Op bop = m_.op(boi);
+          const bool is_comp_gather =
+              bop.kind == OpKind::CallKernel &&
+              (KernelCall)bop.sub == KernelCall::Forward &&
+              m_.sites[bop.aux].opcode == OP_GATHER &&
+              (m_.sites[bop.aux].variant == 5 ||
+               m_.sites[bop.aux].variant == 6);
+          for (int k = 0; k < bop.n_in; ++k) {
+            const ValueId iv = m_.in(bop, k);
+            if (iv.v < fn.val_to_adj_cell.size() &&
+                fn.val_to_adj_cell[iv.v] == cell) {
+              if (is_comp_gather && k == 0 && rev_[boi.v]) {
+                has_comp_gather = true;
+              } else {
+                ok = false;
+                return;
+              }
+            }
+          }
+          for (int k = 0; k < bop.n_out; ++k) {
+            const ValueId ov = m_.out(bop, k);
+            if (ov.v < fn.val_to_adj_cell.size() &&
+                fn.val_to_adj_cell[ov.v] == cell) {
+              ok = false;
+              return;
+            }
+          }
+          for (int k = 0; k < bop.n_regions; ++k) self(self, bop.region_id(k));
+        }
+      };
+      if (ok) scan(scan, body_idx);
+      if (ok && has_comp_gather) {
+        kept_pending.push_back(p);
+        kept_cells.push_back(cell);
+      } else {
+        to_settle.push_back(p);
+      }
+    }
+    pending_ = std::move(to_settle);
+  }
+  settle_all();
+  const auto is_kept_cell = [&](uint32_t c) {
+    return std::find(kept_cells.begin(), kept_cells.end(), c) !=
+           kept_cells.end();
+  };
   const std::vector<ValueId> all_args = m_.region(body_idx).args;
   const std::vector<ValueId> args(all_args.begin() + 1, all_args.end());
   const std::vector<ValueId> yields = yield_values(m_, body_idx);
@@ -3811,11 +3901,13 @@ void ReverseAd::gen_for(OpId oi, ValueMap& map) {
           (uint8_t)(kForReverse | (op.law & kForBlock)), 0, 1, rr);
   // The folds' compensations into their cells.
   for (uint32_t c : folds.flush) {
+    if (is_kept_cell(c)) continue;
     const ValueId cell_v{members_[c].front()}, comp = comp_value_[c];
     b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
             {cell_v, adj_read(comp)}, {}, 0, 0, kEffect);
     b_.emit(OpKind::AdjZero, 0, {comp}, {}, 0, 0, kEffect);
   }
+  for (const auto& p : kept_pending) pending_.push_back(p);
   for (int k = 0; k < n; ++k) {
     const ValueId init = m_.in(op, 2 + k), a = args[(size_t)k];
     if (same_cell(init, a)) continue;
@@ -4327,7 +4419,13 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
   for (double x : m.pool) w.f64(x);
   w.u32((uint32_t)m.sites.size());
   for (const KernelSite& s : m.sites) {
-    w.u16(s.opcode);
+    const uint16_t wire_op =
+        (s.opcode == OP_GATHER && (s.variant == 5 || s.variant == 6) &&
+         s.scratch_len == 0 && !s.may_throw && !s.dyn_lengths && !s.stateful &&
+         !s.make_state)
+            ? STANLI_JIT_SITE_DIRECT_COMP
+            : s.opcode;
+    w.u16(wire_op);
     w.u8(s.variant);
     w.u8(s.unit_seed ? 1 : 0);
     w.u8(s.n_in);

@@ -101,6 +101,15 @@ inline double pairwise_sum(const double* x, int64_t n) {
   sum = next;
 }
 
+// Same as two_sum_into, keeping `error` finite when `sum + b` overflows to
+// +-inf or becomes NaN so a later `sum + error` preserves +-inf.
+[[gnu::always_inline]] inline void two_sum_finite_into(double& sum, double b,
+                                                       double& error) {
+  const double next = sum + b;
+  if (std::isfinite(next)) error += two_sum_error(sum, b, next);
+  sum = next;
+}
+
 // The total of four lanes of a compensated sum and their errors, added
 // pairwise; an infinite or NaN total comes back without its correction.
 inline double combine_lanes(double (&sum)[4], double (&error)[4]) {
@@ -172,10 +181,7 @@ void add_sum(double& acc, int64_t n, const Term& term) {
 }
 
 inline constexpr int kScatterLanes = 4;
-// Within a run of values for one slot, up to this many values in a lane are
-// added plainly before their sum enters the compensated sum.
-inline constexpr int64_t kScatterRunBlock = 8;
-// Up to this many slots, scatter_add_lanes keeps four lanes per slot; their
+// Up to this many slots, scatter_add_dense keeps four lanes per slot; their
 // sums and errors then take 32 KiB.
 inline constexpr int64_t kScatterLaneSlotsMax = 512;
 
@@ -185,9 +191,9 @@ inline constexpr int64_t kScatterLaneSlotsMax = 512;
 // for the previous one through memory, so value k goes to lane k % 4, each
 // lane keeps its own sum and error for every slot. At the end each slot adds
 // its lanes and all their errors. With more slots, one lane adds into the
-// slots in place. In both cases a run of values for one slot, as in an index
-// sorted by group, is added plainly in registers in blocks of
-// kScatterRunBlock per lane, and only the block sums take the two-sum.
+// slots in place. Runs of values for one slot stay in registers and still
+// apply Knuth's two-sum to every term so cancellation within a run is never
+// lost.
 template <typename Slot, typename Value>
 void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
                        const Slot& slot, const Value& value) {
@@ -200,11 +206,12 @@ void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
     int64_t k = 0;
     while (k < n) {
       const auto s = static_cast<int64_t>(slot(k));
-      const int64_t end = std::min(n, k + kScatterRunBlock);
-      double r = value(k);
-      for (++k; k < end && static_cast<int64_t>(slot(k)) == s; ++k)
-        r += value(k);
-      two_sum_into(slots[s], r, error[s]);
+      double sv = slots[s], se = error[s];
+      do {
+        two_sum_into(sv, value(k), se);
+      } while (++k < n && static_cast<int64_t>(slot(k)) == s);
+      slots[s] = sv;
+      error[s] = se;
     }
     for (int64_t s = 0; s < n_slots; ++s)
       if (std::isfinite(slots[s])) slots[s] += error[s];
@@ -222,24 +229,15 @@ void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
     for (int l = 0; l < L; ++l) s[l] = static_cast<int64_t>(slot(k + l));
     if (s[0] == s[1] && s[0] == s[2] && s[0] == s[3]) {
       const int64_t run = s[0];
-      double r[L] = {}, c[L] = {}, e[L] = {};
-      int64_t block = 0;
+      double c[L] = {}, e[L] = {};
       do {
-        for (int l = 0; l < L; ++l) r[l] += value(k + l);
+        for (int l = 0; l < L; ++l) two_sum_into(c[l], value(k + l), e[l]);
         k += L;
-        if (++block == kScatterRunBlock) {
-          for (int l = 0; l < L; ++l) {
-            two_sum_into(c[l], r[l], e[l]);
-            r[l] = 0.0;
-          }
-          block = 0;
-        }
       } while (k + L <= n && static_cast<int64_t>(slot(k)) == run &&
                static_cast<int64_t>(slot(k + 1)) == run &&
                static_cast<int64_t>(slot(k + 2)) == run &&
                static_cast<int64_t>(slot(k + 3)) == run);
       for (int l = 0; l < L; ++l) {
-        two_sum_into(c[l], r[l], e[l]);
         two_sum_into(sum[l * n_slots + run], c[l], error[l * n_slots + run]);
         error[l * n_slots + run] += e[l];
       }
@@ -261,6 +259,77 @@ void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
       e += error[l * n_slots + s];
     }
     slots[s] = std::isfinite(total) ? total + e : total;
+  }
+}
+
+// Persistent-compensation scatter: accumulates `value(k)` into the caller's
+// `(slots[slot(k)], comp[slot(k)])` compensated pairs without flushing `comp`
+// into `slots`. Preserves exact cancellation across multiple tiled/tail
+// scatter calls that target the same adjoint cell.
+template <typename Slot, typename Value>
+void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
+                      const Slot& slot, const Value& value) {
+  if (n <= 0 || n_slots <= 0) return;
+  if (n >= kScatterLanes * n_slots && n_slots <= kScatterLaneSlotsMax) {
+    constexpr int L = kScatterLanes;
+    thread_local std::vector<double> buffer;
+    const auto size = static_cast<size_t>(2 * L * n_slots);
+    if (buffer.size() < size) buffer.resize(size);
+    double* sum = buffer.data();
+    double* error = sum + L * n_slots;
+    std::fill(sum, sum + size, 0.0);
+    int64_t k = 0;
+    while (k + L <= n) {
+      int64_t s[L];
+      for (int l = 0; l < L; ++l) s[l] = static_cast<int64_t>(slot(k + l));
+      if (s[0] == s[1] && s[0] == s[2] && s[0] == s[3]) {
+        const int64_t run = s[0];
+        double c[L] = {}, e[L] = {};
+        do {
+          for (int l = 0; l < L; ++l)
+            two_sum_finite_into(c[l], value(k + l), e[l]);
+          k += L;
+        } while (k + L <= n && static_cast<int64_t>(slot(k)) == run &&
+                 static_cast<int64_t>(slot(k + 1)) == run &&
+                 static_cast<int64_t>(slot(k + 2)) == run &&
+                 static_cast<int64_t>(slot(k + 3)) == run);
+        for (int l = 0; l < L; ++l) {
+          two_sum_finite_into(sum[l * n_slots + run], c[l],
+                              error[l * n_slots + run]);
+          if (std::isfinite(sum[l * n_slots + run]))
+            error[l * n_slots + run] += e[l];
+        }
+        continue;
+      }
+      for (int l = 0; l < L; ++l)
+        two_sum_finite_into(sum[l * n_slots + s[l]], value(k + l),
+                            error[l * n_slots + s[l]]);
+      k += L;
+    }
+    for (; k < n; ++k) {
+      const auto s = static_cast<int64_t>(slot(k));
+      two_sum_finite_into(sum[s], value(k), error[s]);
+    }
+    for (int64_t s = 0; s < n_slots; ++s) {
+      double total = slots[s], e = comp[s];
+      for (int l = 0; l < L; ++l) {
+        two_sum_finite_into(total, sum[l * n_slots + s], e);
+        if (std::isfinite(total)) e += error[l * n_slots + s];
+      }
+      slots[s] = total;
+      comp[s] = e;
+    }
+    return;
+  }
+  int64_t k = 0;
+  while (k < n) {
+    const auto s = static_cast<int64_t>(slot(k));
+    double sv = slots[s], se = comp[s];
+    do {
+      two_sum_finite_into(sv, value(k), se);
+    } while (++k < n && static_cast<int64_t>(slot(k)) == s);
+    slots[s] = sv;
+    comp[s] = se;
   }
 }
 

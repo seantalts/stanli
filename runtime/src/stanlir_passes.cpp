@@ -10926,40 +10926,62 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       vector<ValueId> dummy_slots;
       vector<Interleave> dummy_il;
       std::unordered_map<uint32_t, std::pair<ValueId, bool>> shared_uniform;
-      const ValueId tile_iv = add_value(m, Type::scalar(Elem::I32));
-      const double step_d = (double)tile_n;
-      const auto c_step = new_const(m, Type::scalar(Elem::I32), &step_d);
-      pre_ops.push_back(c_step.first);
-      const ValueId tile_base = add_value(m, Type::scalar(Elem::I32));
-      loop_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IMul,
-                                {tile_iv, c_step.second}, {tile_base}));
-      bool sm_ok = emit_range(tile_n, 0, q * tile_n, tile_base, loop_ops,
-                              pre_ops, dummy_slots, dummy_il, shared_uniform);
-      if (sm_ok && r > 0) {
-        sm_ok = emit_range(r, q * tile_n, 0, ValueId{}, tail_ops, pre_ops,
+      bool sm_ok = false;
+      if (q == 1) {
+        // Avoid emitting a trivial 1-trip For(0..0) loop (whose dynamic
+        // Gather(kGatherRun, all_idx, 0) slice would otherwise be orphaned at
+        // top level after trivial loop unrolling). Emit two direct static
+        // ranges instead.
+        sm_ok = emit_range(tile_n, 0, 0, ValueId{}, pre_ops, pre_ops,
                            dummy_slots, dummy_il, shared_uniform);
-      }
-      if (sm_ok) {
-        loop_ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
-        const RegionId body_r{(uint32_t)m.regions.size()};
-        m.regions.emplace_back();
-        m.region(body_r).args = {tile_iv};
-        m.region(body_r).ops = std::move(loop_ops);
-        const double q_lo = 0.0, q_hi = (double)(q - 1);
-        const auto c_lo = new_const(m, Type::scalar(Elem::I32), &q_lo);
-        const auto c_hi = new_const(m, Type::scalar(Elem::I32), &q_hi);
-        pre_ops.push_back(c_lo.first);
-        pre_ops.push_back(c_hi.first);
-        const OpId fl =
-            add_op(m, OpKind::For, 0, {c_lo.second, c_hi.second}, {});
-        m.set_op_region(fl, body_r, 1);
-        pre_ops.push_back(fl);
-        pre_ops.insert(pre_ops.end(), tail_ops.begin(), tail_ops.end());
-        replace[li.v] = std::move(pre_ops);
-        ++n_loops;
-        done = true;
+        if (sm_ok && r > 0) {
+          sm_ok = emit_range(r, tile_n, 0, ValueId{}, tail_ops, pre_ops,
+                             dummy_slots, dummy_il, shared_uniform);
+        }
+        if (sm_ok) {
+          pre_ops.insert(pre_ops.end(), tail_ops.begin(), tail_ops.end());
+          replace[li.v] = std::move(pre_ops);
+          ++n_loops;
+          done = true;
+        } else {
+          keep_loop();
+        }
       } else {
-        keep_loop();
+        const ValueId tile_iv = add_value(m, Type::scalar(Elem::I32));
+        const double step_d = (double)tile_n;
+        const auto c_step = new_const(m, Type::scalar(Elem::I32), &step_d);
+        pre_ops.push_back(c_step.first);
+        const ValueId tile_base = add_value(m, Type::scalar(Elem::I32));
+        loop_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IMul,
+                                  {tile_iv, c_step.second}, {tile_base}));
+        sm_ok = emit_range(tile_n, 0, q * tile_n, tile_base, loop_ops, pre_ops,
+                           dummy_slots, dummy_il, shared_uniform);
+        if (sm_ok && r > 0) {
+          sm_ok = emit_range(r, q * tile_n, 0, ValueId{}, tail_ops, pre_ops,
+                             dummy_slots, dummy_il, shared_uniform);
+        }
+        if (sm_ok) {
+          loop_ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
+          const RegionId body_r{(uint32_t)m.regions.size()};
+          m.regions.emplace_back();
+          m.region(body_r).args = {tile_iv};
+          m.region(body_r).ops = std::move(loop_ops);
+          const double q_lo = 0.0, q_hi = (double)(q - 1);
+          const auto c_lo = new_const(m, Type::scalar(Elem::I32), &q_lo);
+          const auto c_hi = new_const(m, Type::scalar(Elem::I32), &q_hi);
+          pre_ops.push_back(c_lo.first);
+          pre_ops.push_back(c_hi.first);
+          const OpId fl =
+              add_op(m, OpKind::For, 0, {c_lo.second, c_hi.second}, {});
+          m.set_op_region(fl, body_r, 1);
+          pre_ops.push_back(fl);
+          pre_ops.insert(pre_ops.end(), tail_ops.begin(), tail_ops.end());
+          replace[li.v] = std::move(pre_ops);
+          ++n_loops;
+          done = true;
+        } else {
+          keep_loop();
+        }
       }
     }
     if (!done) {
@@ -13573,35 +13595,44 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       region_for[op.region_id(0).v] = oi;
   }
   std::unordered_map<uint32_t, vector<OpId>> before;
+  vector<std::pair<uint32_t, uint32_t>> emitted_sites;
+  vector<OpId> deferred_tails;
+  std::unordered_set<uint32_t> comp_sources;
   int n = 0;
   bool any_tiled = false;
-  for (OpId oi : I.ops) {
-    if (n >= kMaxCalls) break;
+  auto try_lower_gather = [&](OpId oi, bool force_comp_tail) -> void {
+    if (n >= kMaxCalls) return;
     const Op op = m.op(oi);
     if (op.kind != OpKind::Gather || (op.law & kGatherRun) || op.n_in != 2 ||
         op.n_out != 1 || op.n_regions != 0)
-      continue;
+      return;
     const ValueId x = m.in(op, 0), idx = m.in(op, 1), y = m.out(op, 0);
     const int64_t size = len(m, x), ny = len(m, y);
     if (m.type(x).elem != Elem::F64 || m.type(y).elem != Elem::F64 ||
-        !I.act(x) || ny < kMinLen || len(m, idx) != ny || !fits_i32(size))
-      continue;
+        !I.act(x) || len(m, idx) != ny || !fits_i32(size))
+      return;
+    if (!force_comp_tail && ny < kMinLen) {
+      if (ny >= 2) deferred_tails.push_back(oi);
+      return;
+    }
+    if (force_comp_tail && (ny < 2 || !comp_sources.count(x.v))) return;
     ValueId dyn_start;
     int64_t total_ny = ny;
     int64_t tile_lo = 0, tile_hi = 0;
     Affine tile_affine{};
     const double* p = const_data(m, I, idx);
     if (!p) {
+      if (force_comp_tail) return;
       // Tiled Gather: idx = Gather(kGatherRun, all_idx, dyn_start) inside a
       // static-bounds For loop where dyn_start is affine in the loop iv and
       // proven in [0, total_ny - ny] for every trip.
       const OpId idx_oi = I.def(idx);
       const auto rf = region_for.find(I.op_region[oi.v].v);
-      if (!idx_oi.valid() || rf == region_for.end()) continue;
+      if (!idx_oi.valid() || rf == region_for.end()) return;
       const Op idx_op = m.op(idx_oi);
       if (idx_op.kind != OpKind::Gather || !(idx_op.law & kGatherRun) ||
           idx_op.n_in != 2 || idx_op.n_out != 1 || idx_op.n_regions != 0)
-        continue;
+        return;
       const ValueId all_idx = m.in(idx_op, 0);
       const ValueId start_v = m.in(idx_op, 1);
       const Op loop = m.op(rf->second);
@@ -13610,15 +13641,15 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       if (!for_bounds(m, I, loop, &lo, &hi) || hi < lo ||
           m.region(loop, 0).args.empty() || !affine_of(m, I, start_v, &a) ||
           a.iv != m.region(loop, 0).args[0].v)
-        continue;
+        return;
       p = const_data(m, I, all_idx);
       total_ny = len(m, all_idx);
-      if (!p || total_ny < ny || !fits_i32(total_ny)) continue;
+      if (!p || total_ny < ny || !fits_i32(total_ny)) return;
       const int64_t s_lo = a.coef * lo + a.off;
       const int64_t s_hi = a.coef * hi + a.off;
       const int64_t s_min = std::min(s_lo, s_hi);
       const int64_t s_max = std::max(s_lo, s_hi);
-      if (s_min < 0 || s_max + ny > total_ny) continue;
+      if (s_min < 0 || s_max + ny > total_ny) return;
       dyn_start = start_v;
       tile_lo = lo;
       tile_hi = hi;
@@ -13631,7 +13662,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       ok = j && *j >= 0 && *j < size;
       if (ok) at[(size_t)k] = *j;
     }
-    if (!ok) continue;
+    if (!ok) return;
     // A contiguous ascending run stays a Gather with kGatherRun (memcpy in
     // Fwd, contiguous add in Bwd) instead of paying indirect OP_GATHER.
     if (!dyn_start.valid()) {
@@ -13646,7 +13677,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
         g.law |= kGatherRun;
         g.flags = (uint8_t)(g.flags & ~kMayThrow);
         m.replace_op(oi, g);
-        continue;
+        return;
       }
     }
     bool all_same = true;
@@ -13655,10 +13686,15 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       if (at[(size_t)k] != at[0]) all_same = false;
       if (at[(size_t)k] == at[(size_t)(k - 1)]) has_adj_dup = true;
     }
-    // Keep all-equal (scalar-spread) static Gathers as IR Gather so reverse AD
-    // preserves descending scatter order (kDescending); OP_GATHER accumulates
-    // in ascending order.
-    if (!dyn_start.valid() && all_same) continue;
+    // Keep short standalone all-equal (scalar-spread) static Gathers as IR
+    // Gather so reverse AD preserves descending scatter order (kDescending);
+    // OP_GATHER accumulates in ascending order. Defer them in case the same
+    // source also has a compensated OP_GATHER (e.g. a strip-mined loop tail).
+    if (!force_comp_tail && !dyn_start.valid() && all_same &&
+        ny <= kPlainSumMax) {
+      deferred_tails.push_back(oi);
+      return;
+    }
 
     // Choose compensated scatter_add (variant 6 static / variant 5 tiled)
     // whenever total visited elements exceed kPlainSumMax * size OR any single
@@ -13666,7 +13702,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
     const int64_t trips = dyn_start.valid() ? (tile_hi - tile_lo + 1) : 1;
     const int64_t visited_total =
         (ny > 0 && trips > INT64_MAX / ny) ? INT64_MAX : trips * ny;
-    bool needs_scatter = visited_total > kPlainSumMax * size;
+    bool needs_scatter = force_comp_tail || visited_total > kPlainSumMax * size;
     if (!needs_scatter) {
       int64_t max_mult = 0;
       const auto scan_max_mult = [&](const vector<int32_t>& vals) {
@@ -13721,7 +13757,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
         dyn_start.valid() ? vector<int64_t>{size, 1} : vector<int64_t>{size};
     if (!bind_kernel_site(OP_GATHER, variant, in_lens, ny, std::move(at),
                           nullptr, &s))
-      continue;
+      return;
     s.adjoint_mask = 0x1;
     s.may_throw = false;
     m.sites.push_back(std::move(s));
@@ -13737,7 +13773,31 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
     g.law = 0;
     g.flags = (uint8_t)(g.flags & ~kMayThrow);
     m.replace_op(oi, g);
+    emitted_sites.push_back({x.v, g.aux});
+    if (variant == 5 || variant == 6) comp_sources.insert(x.v);
     ++n;
+  };
+  for (OpId oi : I.ops) {
+    if (n >= kMaxCalls) break;
+    try_lower_gather(oi, false);
+  }
+  // If any OP_GATHER targeting source `x` uses compensated scatter (variant 5
+  // or 6), lower deferred short/all-same static tails targeting `x` and promote
+  // every other OP_GATHER targeting `x` to compensated scatter so they share
+  // compensation cleanly across tile/tail boundaries.
+  if (!comp_sources.empty()) {
+    for (OpId oi : deferred_tails) {
+      if (n >= kMaxCalls) break;
+      try_lower_gather(oi, true);
+    }
+    for (const auto& [xv, site_idx] : emitted_sites) {
+      if (!comp_sources.count(xv)) continue;
+      KernelSite& s = m.sites[site_idx];
+      if (s.variant == 0 || s.variant == 1)
+        s.variant = 6;
+      else if (s.variant == 3 || s.variant == 4)
+        s.variant = 5;
+    }
   }
   if (!before.empty()) {
     for (RegionId r : I.regions) {
