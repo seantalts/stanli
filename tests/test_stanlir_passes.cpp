@@ -9266,38 +9266,48 @@ void test_vectorize_strip_mine() {
       assert_module_valid(p.m, IrStage::Core, "many_slot_run_ad");
       const Function& fb = p.m.functions[ad.fwdbwd_fn];
       const std::vector<int64_t> cell_len = compute_adj_cell_lengths(p.m, fb);
-      uint32_t ow_cell = kNone;
-      bool saw_ow_cell_zero = false;
+      uint32_t gather_cell = kNone;
+      bool gather_cell_overwritten = false;
+      bool saw_gather_cell_zero = false;
       for (OpId oi : p.m.regions[fb.body.v].ops) {
         const ir::Op op = p.m.op(oi);
         if (op.kind != OpKind::For || (op.law & kForBlock) != 0) continue;
         const auto& bops = p.m.regions[op.region_id(0).v].ops;
         for (OpId boi : bops) {
           const ir::Op bop = p.m.op(boi);
-          if ((bop.flags & kAdjOverwrite) != 0) {
-            const AdjOpEffects eff =
-                decode_adj_op_effects(p.m, fb, cell_len, bop);
-            for (const auto& w : eff.writes)
-              if (cell_len[w.cell] == kTile) ow_cell = w.cell;
+          if (bop.kind == OpKind::CallKernel &&
+              (KernelCall)bop.sub == KernelCall::Forward &&
+              p.m.sites[bop.aux].opcode == OP_GATHER && bop.n_out >= 1) {
+            const ValueId gv = p.m.out(bop, 0);
+            if (gv.v < fb.val_to_adj_cell.size())
+              gather_cell = fb.val_to_adj_cell[gv.v];
           }
         }
-        if (ow_cell != kNone) {
+        if (gather_cell != kNone) {
           for (OpId boi : bops) {
             const ir::Op bop = p.m.op(boi);
+            if ((bop.flags & kAdjOverwrite) != 0) {
+              const AdjOpEffects eff =
+                  decode_adj_op_effects(p.m, fb, cell_len, bop);
+              for (const auto& w : eff.writes)
+                if (w.cell == gather_cell) gather_cell_overwritten = true;
+            }
             if (bop.kind == OpKind::AdjZero && bop.n_in >= 1 &&
                 p.m.in(bop, 0).v < fb.val_to_adj_cell.size() &&
-                fb.val_to_adj_cell[p.m.in(bop, 0).v] == ow_cell)
-              saw_ow_cell_zero = true;
+                fb.val_to_adj_cell[p.m.in(bop, 0).v] == gather_cell)
+              saw_gather_cell_zero = true;
           }
         }
       }
-      expect_true("many_slot_run tile cell overwritten", ow_cell != kNone);
-      expect_true("many_slot_run tile cell dead AdjZero elided",
-                  !saw_ow_cell_zero);
+      expect_true("many_slot_run gather cell found", gather_cell != kNone);
+      expect_true("many_slot_run gather cell overwritten",
+                  gather_cell_overwritten);
+      expect_true("many_slot_run gather cell dead AdjZero elided",
+                  !saw_gather_cell_zero);
     }
 
     // Exact cancellation across tiles for slot 0 (4100 - 2 = 4098.0) in both
-    // Interp and JIT (require native execution when JIT is compiled in).
+    // Interp and JIT (require native execution when JIT is available).
     Prog opt = prog;
     PassOptions po = mode_options(FpMode::Default);
     po.vectorize_for_interp = true;
@@ -9309,9 +9319,7 @@ void test_vectorize_strip_mine() {
     for (bool native : {false, true}) {
       bool ran = false;
       auto c = compile(opt, native, &ran);
-#ifdef STANLI_HAS_JIT
-      if (native) expect_true("many_slot_run jit ran", ran);
-#endif
+      if (native && jit_available()) expect_true("many_slot_run jit ran", ran);
       if (native && !ran) continue;
       const Outcome out = evaluate(*c, theta);
       const std::string tag =
@@ -9451,27 +9459,63 @@ void test_vectorize_strip_mine() {
       }
       check_interp_jit_bits("run_v3_1e308", opt, x0);
     }
-    // 11b2. Scalar-tail overflow reproducer on both variant 3 (run of 16) and
-    //       variant 5 (run of 4096): must stay finite == DBL_MAX.
+    // 11b2. Scalar-tail overflow reproducer on variant 3 (run of 16), variant
+    //       5 (run of 4096 AND non-multiple-of-4 run of 4095 exercising the
+    //       compensated scalar-tail check), AND the 4-lane buffer path
+    //       (n_slots=128 <= 512 with non-duplicate first 4 indices).
     {
       const double e = std::ldexp(1.0, 970);
       const double a = std::ldexp(1.5, 1023);
       const double m = std::numeric_limits<double>::max();
-      std::vector<double> w_v((size_t)N, 0.0);
-      w_v[2] = a;
-      w_v[3] = -a;
-      w_v[4] = -e;
-      w_v[13] = m;
-      w_v[14] = e;
-      w_v[15] = -e;
-      for (int kind = 0; kind < 2; ++kind) {
+      const double want = std::nextafter(m, 0.0);
+      for (int kind = 0; kind < 4; ++kind) {
+        const int64_t n_slots = (kind == 3) ? 128 : S;
         std::vector<int32_t> idx_v((size_t)N, 1);
+        std::vector<double> w_v((size_t)N, 0.0);
         if (kind == 0) {
           for (int64_t i = 0; i < N; ++i) idx_v[(size_t)i] = (int32_t)(i / 16);
-        } else {
+          w_v[2] = a;
+          w_v[3] = -a;
+          w_v[4] = -e;
+          w_v[13] = m;
+          w_v[14] = e;
+          w_v[15] = -e;
+        } else if (kind == 1) {
           for (int64_t i = 0; i < 4096; ++i) idx_v[(size_t)i] = 0;
+          w_v[2] = a;
+          w_v[3] = -a;
+          w_v[4] = -e;
+          w_v[13] = m;
+          w_v[14] = e;
+          w_v[15] = -e;
+        } else if (kind == 2) {
+          // Non-multiple-of-4 run (4095 = 4 * 1023 + 3): overflow occurs in
+          // the scalar remainder [4092..4094] of scatter_add_comp.
+          for (int64_t i = 0; i < 4095; ++i) idx_v[(size_t)i] = 0;
+          w_v[2] = a;
+          w_v[3] = -a;
+          w_v[4] = -e;
+          w_v[4092] = m;
+          w_v[4093] = e;
+          w_v[4094] = -e;
+        } else {
+          // 4-lane buffer path: first 4 indices distinct [1, 2, 3, 4],
+          // followed by alternating 0/1 so slot 0 hits the buffer-path
+          // overflow fallback.
+          idx_v[0] = 1;
+          idx_v[1] = 2;
+          idx_v[2] = 3;
+          idx_v[3] = 4;
+          for (int64_t i = 4; i < N; ++i) idx_v[(size_t)i] = (int32_t)(i & 1);
+          w_v[4] = a;
+          w_v[6] = -a;
+          w_v[8] = -e;
+          w_v[4090] = m;
+          w_v[4092] = e;
+          w_v[4094] = -e;
         }
-        Prog opt = build_weighted_gather_loop(N, S, idx_v, w_v);
+        const std::vector<double> xk((size_t)n_slots, 0.0);
+        Prog opt = build_weighted_gather_loop(N, n_slots, idx_v, w_v);
         PassOptions po = mode_options(FpMode::Default);
         po.vectorize_for_interp = true;
         run_stanlir_passes(opt.m, opt.fn, po);
@@ -9479,13 +9523,15 @@ void test_vectorize_strip_mine() {
         for (bool native : {false, true}) {
           bool ran = false;
           auto c = compile(opt, native, &ran);
+          if (native && jit_available())
+            expect_true("run_scalar_tail_dbl_max jit ran", ran);
           if (native && !ran) continue;
-          const Outcome out = evaluate(*c, x0);
-          expect_true("run_scalar_tail_dbl_max finite",
-                      !out.threw && std::isfinite(out.grad[0]) &&
-                          out.grad[0] == std::nextafter(m, 0.0));
+          const Outcome out = evaluate(*c, xk);
+          expect_true(
+              "run_scalar_tail_dbl_max finite",
+              !out.threw && std::isfinite(out.grad[0]) && out.grad[0] == want);
         }
-        check_interp_jit_bits("run_scalar_tail_dbl_max", opt, x0);
+        check_interp_jit_bits("run_scalar_tail_dbl_max", opt, xk);
       }
     }
     // 11c. Fast-mode cancellation accuracy ([1e16, 1, -1e16, 1] + 40 ones +
@@ -9552,24 +9598,47 @@ void test_vectorize_strip_mine() {
     const AdResult ad = build_reverse_ad(opt.m, opt.fn, ao);
     assert_module_valid(opt.m, IrStage::Core, "loop_local_neg_and_partial");
     const Function& fb = opt.m.functions[ad.fwdbwd_fn];
-    bool saw_neg_ow = false, saw_retained_zero = false;
+    uint32_t y_cell = kNone, u_cell = kNone;
+    bool y_neg_ow = false, y_zeroed = false, u_zeroed = false;
     for (OpId oi : opt.m.regions[fb.body.v].ops) {
       const ir::Op op = opt.m.op(oi);
       if (op.kind != OpKind::For || (op.law & kForBlock) != 0) continue;
-      for (OpId boi : opt.m.regions[op.region_id(0).v].ops) {
+      const auto& bops = opt.m.regions[op.region_id(0).v].ops;
+      for (OpId boi : bops) {
+        const ir::Op bop = opt.m.op(boi);
+        if (bop.kind == OpKind::Unary && bop.n_out >= 1) {
+          const ValueId ov = opt.m.out(bop, 0);
+          if (ov.v < fb.val_to_adj_cell.size()) {
+            if ((UnaryOp)bop.sub == UnaryOp::Exp)
+              y_cell = fb.val_to_adj_cell[ov.v];
+            else if ((UnaryOp)bop.sub == UnaryOp::Log)
+              u_cell = fb.val_to_adj_cell[ov.v];
+          }
+        }
+      }
+      for (OpId boi : bops) {
         const ir::Op bop = opt.m.op(boi);
         if (bop.kind == OpKind::AdjAccum &&
             (AdjMode)bop.sub == AdjMode::UnaryRule &&
             (UnaryOp)(bop.aux & 0xFFFFu) == UnaryOp::Neg &&
-            (bop.flags & kAdjOverwrite) != 0)
-          saw_neg_ow = true;
-        if (bop.kind == OpKind::AdjZero) saw_retained_zero = true;
+            (bop.flags & kAdjOverwrite) != 0 && bop.n_in >= 1 &&
+            opt.m.in(bop, 0).v < fb.val_to_adj_cell.size() &&
+            fb.val_to_adj_cell[opt.m.in(bop, 0).v] == y_cell)
+          y_neg_ow = true;
+        if (bop.kind == OpKind::AdjZero && bop.n_in >= 1 &&
+            opt.m.in(bop, 0).v < fb.val_to_adj_cell.size()) {
+          const uint32_t c = fb.val_to_adj_cell[opt.m.in(bop, 0).v];
+          if (c == y_cell) y_zeroed = true;
+          if (c == u_cell) u_zeroed = true;
+        }
       }
     }
-    expect_true("loop_local_neg_and_partial saw UnaryRule(Neg) kAdjOverwrite",
-                saw_neg_ow);
-    expect_true("loop_local_neg_and_partial retained partial-write AdjZero",
-                saw_retained_zero);
+    expect_true("loop_local_neg_and_partial found y and u cells",
+                y_cell != kNone && u_cell != kNone && y_cell != u_cell);
+    expect_true("loop_local_neg_and_partial y_cell overwritten by Neg",
+                y_neg_ow);
+    expect_true("loop_local_neg_and_partial y_cell AdjZero elided", !y_zeroed);
+    expect_true("loop_local_neg_and_partial u_cell AdjZero retained", u_zeroed);
 
     // Also probe the signed-zero bit of an overwriting UnaryRule(Neg) directly
     // in Core IR via AdjAccum::UnaryRule(Neg, kAdjOverwrite) with +0.0 seed.
