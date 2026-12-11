@@ -583,6 +583,8 @@ constexpr uint16_t kStdlibOps[] = {
     STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_OPCODE)};
 constexpr uint16_t kStdlibLpmfOps[] = {
     STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_OPCODE)};
+constexpr uint16_t kStdlibLpmfInlineOps[] = {
+    STANLI_STDLIB_LPMF_INLINE_ONLY_LIST(STANLI_STDLIB_OPCODE)};
 constexpr uint16_t kStdlibCdfOps[] = {
     STANLI_STDLIB_CDF_LIST(STANLI_STDLIB_OPCODE)};
 #undef STANLI_STDLIB_OPCODE
@@ -1787,14 +1789,20 @@ void test_registered() {
               std::end(kStdlibOps),
           "opcode " + std::to_string(op) + " is a standard-library kernel");
   for (uint16_t op :
-       {OP_BERNOULLI_LPMF, OP_BERNOULLI_LOGIT_LPMF, OP_POISSON_LPMF,
-        OP_POISSON_LOG_LPMF, OP_NEG_BINOMIAL_2_LPMF, OP_NEG_BINOMIAL_2_LOG_LPMF,
-        OP_NEG_BINOMIAL_LPMF, OP_BETA_NEG_BINOMIAL_LPMF, OP_YULE_SIMON_LPMF,
-        OP_BINOMIAL_LPMF, OP_BINOMIAL_LOGIT_LPMF, OP_BETA_BINOMIAL_LPMF})
+       {OP_POISSON_LPMF, OP_POISSON_LOG_LPMF, OP_NEG_BINOMIAL_2_LPMF,
+        OP_NEG_BINOMIAL_2_LOG_LPMF, OP_NEG_BINOMIAL_LPMF,
+        OP_BETA_NEG_BINOMIAL_LPMF, OP_YULE_SIMON_LPMF, OP_BETA_BINOMIAL_LPMF})
     check(
         std::find(std::begin(kStdlibLpmfOps), std::end(kStdlibLpmfOps), op) !=
             std::end(kStdlibLpmfOps),
         "opcode " + std::to_string(op) + " is a standard-library LPMF kernel");
+  for (uint16_t op : {OP_BERNOULLI_LPMF, OP_BERNOULLI_LOGIT_LPMF,
+                      OP_BINOMIAL_LPMF, OP_BINOMIAL_LOGIT_LPMF})
+    check(std::find(std::begin(kStdlibLpmfInlineOps),
+                    std::end(kStdlibLpmfInlineOps),
+                    op) != std::end(kStdlibLpmfInlineOps),
+          "opcode " + std::to_string(op) +
+              " is an inline-only standard-library LPMF");
 }
 
 Call run_lpmf_kernel(uint16_t opcode, const std::vector<int32_t>& idata,

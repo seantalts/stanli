@@ -7,13 +7,9 @@
 namespace stanli {
 namespace stdlib {
 
-#include "../stdlib/gen/bernoulli.inc"
-#include "../stdlib/gen/bernoulli_logit.inc"
 #include "../stdlib/gen/beta_binomial.inc"
 #include "../stdlib/gen/beta_neg_binomial.inc"
 #include "../stdlib/gen/beta_proportion.inc"
-#include "../stdlib/gen/binomial.inc"
-#include "../stdlib/gen/binomial_logit.inc"
 #include "../stdlib/gen/cauchy_cdf.inc"
 #include "../stdlib/gen/cauchy_lccdf.inc"
 #include "../stdlib/gen/cauchy_lcdf.inc"
@@ -98,6 +94,11 @@ STANLI_STDLIB_INLINE_ONLY_LIST(STANLI_CHECK_STDLIB_INLINE)
                 fn##_family::kIntArgs == (n_int));
 STANLI_STDLIB_LPMF_LIST(STANLI_CHECK_STDLIB_LPMF)
 #undef STANLI_CHECK_STDLIB_LPMF
+#define STANLI_CHECK_STDLIB_LPMF_INLINE(code, fn, n_int, n_real) \
+  static_assert(stdlib_args(#fn) &&                              \
+                stdlib_args(#fn)->count() == (n_int) + (n_real));
+STANLI_STDLIB_LPMF_INLINE_ONLY_LIST(STANLI_CHECK_STDLIB_LPMF_INLINE)
+#undef STANLI_CHECK_STDLIB_LPMF_INLINE
 #define STANLI_CHECK_STDLIB_CDF(code, fn, n)                          \
   static_assert(stdlib_args(#fn) && stdlib_args(#fn)->count() == n && \
                 fn##_family::kArgs == n);

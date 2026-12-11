@@ -343,8 +343,6 @@ namespace stanli {
 // idata (flat for 1-int, IntGroups for 2-int) and n_real real arguments ride
 // in ctx.in[0..n_real-1].
 #define STANLI_STDLIB_LPMF_LIST(X)                                \
-  X(OP_BERNOULLI_LPMF, bernoulli_lpmf, 1, 1, 3)                   \
-  X(OP_BERNOULLI_LOGIT_LPMF, bernoulli_logit_lpmf, 1, 1, 3)       \
   X(OP_POISSON_LPMF, poisson_lpmf, 1, 1, 3)                       \
   X(OP_POISSON_LOG_LPMF, poisson_log_lpmf, 1, 1, 3)               \
   X(OP_NEG_BINOMIAL_2_LPMF, neg_binomial_2_lpmf, 1, 2, 3)         \
@@ -352,9 +350,16 @@ namespace stanli {
   X(OP_NEG_BINOMIAL_LPMF, neg_binomial_lpmf, 1, 2, 2)             \
   X(OP_BETA_NEG_BINOMIAL_LPMF, beta_neg_binomial_lpmf, 1, 3, 2)   \
   X(OP_YULE_SIMON_LPMF, yule_simon_lpmf, 1, 1, 2)                 \
-  X(OP_BINOMIAL_LPMF, binomial_lpmf, 2, 1, 3)                     \
-  X(OP_BINOMIAL_LOGIT_LPMF, binomial_logit_lpmf, 2, 1, 3)         \
   X(OP_BETA_BINOMIAL_LPMF, beta_binomial_lpmf, 2, 2, 2)
+
+// Discrete densities (LPMFs) whose scalar (N == 1) calls inline into
+// High-stage StanLIR from runtime/stdlib/<base>.stan while N > 1 calls keep
+// their hand-tuned native C++ kernels in densities_lpmf.cpp.
+#define STANLI_STDLIB_LPMF_INLINE_ONLY_LIST(X)           \
+  X(OP_BERNOULLI_LPMF, bernoulli_lpmf, 1, 1)             \
+  X(OP_BERNOULLI_LOGIT_LPMF, bernoulli_logit_lpmf, 1, 1) \
+  X(OP_BINOMIAL_LPMF, binomial_lpmf, 2, 1)               \
+  X(OP_BINOMIAL_LOGIT_LPMF, binomial_logit_lpmf, 2, 1)
 
 // For each standard-library density: where Stan Math runs its argument
 // checks relative to its early returns of 0, for an empty argument and for
