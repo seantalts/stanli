@@ -5516,7 +5516,7 @@ fn for_block_simd_subloop_register_fusion_reduces_tiles() {
         let half = b.konst(-0.5);
         let one = b.konst(1.0);
         b.for_loop(lo, hi, &[], |b, iv, _| {
-            // Pre-callout algebraic run (5 ops -> only `pos` is live out to BLOCK_LOG!)
+            // Pre-callout algebraic run (5 ops -> `sq` and `pos` are live out across BLOCK_LOG!)
             let xi = b.extract(x, iv);
             let diff = b.binary(bin::SUB, xi, mu);
             let z = b.binary(bin::DIV, diff, sigma);

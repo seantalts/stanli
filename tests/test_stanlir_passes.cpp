@@ -11832,6 +11832,115 @@ void test_prove_no_throw_log1p_log1m() {
     expect_true("prove_no_throw loose-guard log1m keeps kMayThrow",
                 count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == 1);
   }
+
+  // 4. Division denominator must be strictly signed to exclude -0.0:
+  //    square(x) / sqrt(z) can be -Inf at z = -0.0 -> MUST keep kMayThrow.
+  //    Guard if (z < 0) reject; still allows z = -0.0 -> MUST keep kMayThrow.
+  //    Guard if (z <= 0) reject; excludes +-0.0 -> DOES clear kMayThrow.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId z = b.param(Type::scalar());
+      ValueId q = b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, x),
+                           b.unary(UnaryOp::Sqrt, z));
+      ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {q},
+                          b.module().type(q), kLog1pChecked, 0, kMayThrow);
+      b.target_add(y);
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw unguarded div sqrt keeps kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 1);
+    expect_true("prove_no_throw unguarded div sqrt keeps kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 1);
+  }
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId z = b.param(Type::scalar());
+      ValueId bad = b.cmp(CmpOp::Lt, z, b.constant(0.0));
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("z < 0");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId q = b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, x),
+                           b.unary(UnaryOp::Sqrt, z));
+      ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {q},
+                          b.module().type(q), kLog1pChecked, 0, kMayThrow);
+      b.target_add(y);
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw non-strict z<0 div sqrt keeps kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 1);
+    expect_true("prove_no_throw non-strict z<0 div sqrt keeps kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 1);
+  }
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId z = b.param(Type::scalar());
+      ValueId bad = b.cmp(CmpOp::Le, z, b.constant(0.0));
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("z <= 0");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId q = b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, x),
+                           b.unary(UnaryOp::Sqrt, z));
+      ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {q},
+                          b.module().type(q), kLog1pChecked, 0, kMayThrow);
+      b.target_add(y);
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw strict z<=0 div sqrt clears kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 0);
+    expect_true("prove_no_throw strict z<=0 div sqrt clears kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 0);
+  }
+
+  // 5. const_data containing NaN keeps kMayThrow/kLog1pChecked;
+  //    exp(z) can underflow to 0.0 (not strictly > 0), cosh(z) >= 1.0 (> 0).
+  {
+    Prog p = build([](Builder& b) {
+      ValueId cnan = b.constant(std::numeric_limits<double>::quiet_NaN());
+      ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {cnan},
+                          b.module().type(cnan), kLog1pChecked, 0, kMayThrow);
+      b.target_add(y);
+    });
+    // Disable const_fold so the Const(NaN) reaches prove_no_throw directly.
+    PassOptions popt;
+    popt.const_fold = false;
+    run_stanlir_passes(p.m, p.fn, popt);
+    expect_true("prove_no_throw const NaN keeps kMayThrow",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 1);
+    expect_true("prove_no_throw const NaN keeps kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 1);
+  }
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId z = b.param(Type::scalar());
+      ValueId q_exp = b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, x),
+                               b.unary(UnaryOp::Exp, z));
+      ValueId y1 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {q_exp},
+                           b.module().type(q_exp), kLog1pChecked, 0, kMayThrow);
+      ValueId q_cosh = b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, x),
+                                b.unary(UnaryOp::Cosh, z));
+      ValueId y2 =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {q_cosh},
+                  b.module().type(q_cosh), kLog1pChecked, 0, kMayThrow);
+      b.target_add(b.binary(BinaryOp::Add, y1, y2));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw div exp keeps kMayThrow, div cosh clears it",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1p) == 1);
+    expect_true("prove_no_throw div exp keeps kLog1pChecked",
+                count_checked_log1p_aux(p.m, p.fn) == 1);
+  }
 }
 
 int main() {

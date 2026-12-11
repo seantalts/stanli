@@ -477,19 +477,19 @@ struct SpeculativeCheckedLoopSpec {
   uint8_t target_add_flags = 0;
 };
 
-// Emits a single-pass speculative checked loop into `b`'s current region:
-//   1. Single hot For(lo, hi) carrying (local_lp, any_bad [, any_oos]):
-//      computes branchless per-lane badness & optional outside-support flags
-//      and accumulates valid-lane density contributions into local_lp without
-//      touching frame.lp.
-//   2. Cold post-loop check block:
+// Emits a two-phase checked block loop into `b`'s current region:
+//   1. Inactive check-scan For(lo, hi) carrying ONLY Elem::I1 flags
+//      (any_bad [, any_oos]) — zero AD, zero tape.
+//   2. Cold check dispatch:
 //      - If (any_bad): runs exact Stan-ordered per-argument loops calling
 //        Reject on the first failing argument's 1-based index & message
 //        (leaving frame.lp untouched).
-//      - Else If (any_oos): TargetAdd(-inf) without referencing local_lp
-//        (automatically keeping local_lp's adjoint seed 0.0 so all parameter
-//        adjoints are 0.0).
-//      - Else: TargetAdd(local_lp).
+//      - Else If (any_oos): TargetAdd(-inf) without executing Loop 2 in forward
+//        or backward, keeping all density adjoints exact 0.0 (even with
+//        singular lanes like log(0)) while preserving gradients from other
+//        target contributions.
+//      - Else: Loop 2 — a clean n_out == 0 For(lo, hi) emitting TargetAdd(term)
+//        directly, 100% eligible for kForBlock / kForChunkReduce SIMD lowering.
 void emit_speculative_checked_block_loop(
     Builder& b, const SpeculativeCheckedLoopSpec& spec);
 

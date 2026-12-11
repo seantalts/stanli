@@ -800,15 +800,33 @@ bool gather_indices_in_range(const Module& m, const FnInfo& I, const Op& op) {
   return ok;
 }
 
-// Proves static lower/upper bounds on scalar/elementwise values (ignoring NaN,
-// since Stan Math's log1p throws only on x < -1 and log1m only on x > 1).
-bool value_satisfies_bound(const Module& m, const FnInfo& I, ValueId v,
-                           bool is_lower, double bound, int depth = 0) {
+// Proves the exact Stan Math no-throw bound predicate on scalar/elementwise
+// values:
+//   is_lower && !strict : !(v <  bound)  (i.e. v >= bound or v is NaN)
+//   is_lower &&  strict : !(v <= bound)  (i.e. v >  bound or v is NaN)
+//  !is_lower && !strict : !(v >  bound)  (i.e. v <= bound or v is NaN)
+//  !is_lower &&  strict : !(v >= bound)  (i.e. v <  bound or v is NaN)
+// Stan Math's log1p(x) throws only on x < -1 and log1m(x) throws only on x > 1
+// (both return NaN without throwing on NaN, matching std::log1p(NaN) and
+// block_log1m_unchecked(NaN)).
+// Constants (const_data) explicitly reject NaN so NaN literals never clear
+// domain checks, and BinaryOp::Div requires a strictly-signed denominator
+// (strict=true) to exclude both +0.0 and -0.0.
+bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                    bool is_lower, double bound, bool strict = false,
+                    int depth = 0);
+
+bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
+                           ValueId v, bool is_lower, double bound,
+                           bool strict = false, int depth = 0) {
   if (depth > 6) return false;
   if (const double* p = const_data(m, I, v)) {
     const int64_t n = len(m, v);
     for (int64_t k = 0; k < n; ++k) {
-      if (is_lower ? (p[k] < bound) : (p[k] > bound)) return false;
+      if (std::isnan(p[k])) return false;
+      if (is_lower ? (strict ? !(p[k] > bound) : !(p[k] >= bound))
+                   : (strict ? !(p[k] < bound) : !(p[k] <= bound)))
+        return false;
     }
     return true;
   }
@@ -819,30 +837,41 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, ValueId v,
     const ValueId a = m.in(op, 0);
     switch ((UnaryOp)op.sub) {
       case UnaryOp::Exp:
-        if (is_lower && bound <= 0.0) return true;
-        if (!is_lower && bound >= 1.0)
-          return value_satisfies_bound(m, I, a, false, 0.0, depth + 1);
+        // exp(-1000) underflows to +0.0, so exp(a) is >= 0.0 (not strictly >0).
+        if (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) return true;
+        if (!is_lower && (strict ? bound > 1.0 : bound >= 1.0))
+          return prove_bound_at(m, I, at_oi, a, false, 0.0, false, depth + 1);
         return false;
       case UnaryOp::Square:
       case UnaryOp::Fabs:
-      case UnaryOp::Sqrt:
       case UnaryOp::Log1pExp:
-        return is_lower && bound <= 0.0;
+        return is_lower && (strict ? bound < 0.0 : bound <= 0.0);
+      case UnaryOp::Sqrt:
+        // For non-NaN a > 0, IEEE-754 sqrt(a) >= sqrt(2^-1074) = 2^-537 > 0.
+        if (!is_lower) return false;
+        if (!strict) return bound <= 0.0;
+        return bound < 0.0 ||
+               (bound == 0.0 && prove_bound_at(m, I, at_oi, a, true, 0.0,
+                                               /*strict=*/true, depth + 1));
       case UnaryOp::InvLogit:
-        return (is_lower && bound <= 0.0) || (!is_lower && bound >= 1.0);
+        return (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||
+               (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
       case UnaryOp::Erf:
       case UnaryOp::Tanh:
       case UnaryOp::Sin:
       case UnaryOp::Cos:
-        return (is_lower && bound <= -1.0) || (!is_lower && bound >= 1.0);
+        return (is_lower && (strict ? bound < -1.0 : bound <= -1.0)) ||
+               (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
       case UnaryOp::Expm1:
-        return is_lower && bound <= -1.0;
+        return is_lower && (strict ? bound < -1.0 : bound <= -1.0);
       case UnaryOp::Erfc:
-        return (is_lower && bound <= 0.0) || (!is_lower && bound >= 2.0);
+        return (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||
+               (!is_lower && (strict ? bound > 2.0 : bound >= 2.0));
       case UnaryOp::Cosh:
-        return is_lower && bound <= 1.0;
+        return is_lower && (strict ? bound < 1.0 : bound <= 1.0);
       case UnaryOp::Neg:
-        return value_satisfies_bound(m, I, a, !is_lower, -bound, depth + 1);
+        return prove_bound_at(m, I, at_oi, a, !is_lower, -bound, strict,
+                              depth + 1);
       default:
         return false;
     }
@@ -851,17 +880,36 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, ValueId v,
     const ValueId a = m.in(op, 0), b = m.in(op, 1);
     switch ((BinaryOp)op.sub) {
       case BinaryOp::Add:
-        return (value_satisfies_bound(m, I, a, is_lower, bound, depth + 1) &&
-                value_satisfies_bound(m, I, b, is_lower, 0.0, depth + 1)) ||
-               (value_satisfies_bound(m, I, a, is_lower, 0.0, depth + 1) &&
-                value_satisfies_bound(m, I, b, is_lower, bound, depth + 1));
+        return (prove_bound_at(m, I, at_oi, a, is_lower, bound, strict,
+                               depth + 1) &&
+                prove_bound_at(m, I, at_oi, b, is_lower, 0.0, false,
+                               depth + 1)) ||
+               (prove_bound_at(m, I, at_oi, a, is_lower, 0.0, false,
+                               depth + 1) &&
+                prove_bound_at(m, I, at_oi, b, is_lower, bound, strict,
+                               depth + 1));
       case BinaryOp::Mul:
+        // Never strict > 0.0 due to underflow/zero.
+        if (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) {
+          return (prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
+                  prove_bound_at(m, I, at_oi, b, true, 0.0, false,
+                                 depth + 1)) ||
+                 (prove_bound_at(m, I, at_oi, a, false, 0.0, false,
+                                 depth + 1) &&
+                  prove_bound_at(m, I, at_oi, b, false, 0.0, false, depth + 1));
+        }
+        return false;
       case BinaryOp::Div:
-        if (is_lower && bound <= 0.0) {
-          return (value_satisfies_bound(m, I, a, true, 0.0, depth + 1) &&
-                  value_satisfies_bound(m, I, b, true, 0.0, depth + 1)) ||
-                 (value_satisfies_bound(m, I, a, false, 0.0, depth + 1) &&
-                  value_satisfies_bound(m, I, b, false, 0.0, depth + 1));
+        // Denominator MUST be strictly > 0 or strictly < 0 to exclude -0.0
+        // (e.g. square(x) / sqrt(-0.0) == -Inf!).
+        if (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) {
+          return (prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
+                  prove_bound_at(m, I, at_oi, b, true, 0.0, /*strict=*/true,
+                                 depth + 1)) ||
+                 (prove_bound_at(m, I, at_oi, a, false, 0.0, false,
+                                 depth + 1) &&
+                  prove_bound_at(m, I, at_oi, b, false, 0.0, /*strict=*/true,
+                                 depth + 1));
         }
         return false;
       default:
@@ -873,7 +921,7 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, ValueId v,
 
 bool cond_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
                         bool want_true, ValueId x, bool is_lower, double bound,
-                        int depth = 0) {
+                        bool strict = false, int depth = 0) {
   if (depth > 8) return false;
   const OpId d = I.def(cond);
   if (!d.valid()) return false;
@@ -881,19 +929,19 @@ bool cond_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
   if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not &&
       op.n_in == 1)
     return cond_implies_bound(m, I, m.in(op, 0), !want_true, x, is_lower, bound,
-                              depth + 1);
+                              strict, depth + 1);
   if (op.kind == OpKind::Binary && op.n_in == 2) {
     const auto bop = (BinaryOp)op.sub;
     if (bop == BinaryOp::Or && !want_true)
       return cond_implies_bound(m, I, m.in(op, 0), false, x, is_lower, bound,
-                                depth + 1) ||
+                                strict, depth + 1) ||
              cond_implies_bound(m, I, m.in(op, 1), false, x, is_lower, bound,
-                                depth + 1);
+                                strict, depth + 1);
     if (bop == BinaryOp::And && want_true)
       return cond_implies_bound(m, I, m.in(op, 0), true, x, is_lower, bound,
-                                depth + 1) ||
+                                strict, depth + 1) ||
              cond_implies_bound(m, I, m.in(op, 1), true, x, is_lower, bound,
-                                depth + 1);
+                                strict, depth + 1);
   }
   if (op.kind == OpKind::Cmp && op.n_in == 2) {
     const ValueId lhs = m.in(op, 0), rhs = m.in(op, 1);
@@ -923,11 +971,25 @@ bool cond_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
     if (!cp || std::isnan(*cp)) return false;
     const double c = *cp;
     if (is_lower) {
+      if (strict) {
+        if (want_true)
+          return (cmp == CmpOp::Gt && c >= bound) ||
+                 ((cmp == CmpOp::Ge || cmp == CmpOp::Eq) && c > bound);
+        return (cmp == CmpOp::Le && c >= bound) ||
+               (cmp == CmpOp::Lt && c > bound);
+      }
       if (want_true)
         return (cmp == CmpOp::Ge || cmp == CmpOp::Gt || cmp == CmpOp::Eq) &&
                c >= bound;
       return (cmp == CmpOp::Lt || cmp == CmpOp::Le) && c >= bound;
     } else {
+      if (strict) {
+        if (want_true)
+          return (cmp == CmpOp::Lt && c <= bound) ||
+                 ((cmp == CmpOp::Le || cmp == CmpOp::Eq) && c < bound);
+        return (cmp == CmpOp::Ge && c <= bound) ||
+               (cmp == CmpOp::Gt && c < bound);
+      }
       if (want_true)
         return (cmp == CmpOp::Le || cmp == CmpOp::Lt || cmp == CmpOp::Eq) &&
                c <= bound;
@@ -946,8 +1008,10 @@ bool region_always_rejects(const Module& m, RegionId r) {
 }
 
 bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
-                    bool is_lower, double bound) {
-  if (value_satisfies_bound(m, I, x, is_lower, bound)) return true;
+                    bool is_lower, double bound, bool strict, int depth) {
+  if (depth > 6) return false;
+  if (value_satisfies_bound(m, I, at_oi, x, is_lower, bound, strict, depth))
+    return true;
   RegionId cur_r = I.op_region[at_oi.v];
   uint32_t cur_pos = I.op_pos[at_oi.v];
   for (int guard = 0; cur_r.valid() && guard < 1 << 16; ++guard) {
@@ -957,10 +1021,10 @@ bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
       if (g.kind == OpKind::If && g.n_in == 1 && g.n_regions == 2) {
         const ValueId cond = m.in(g, 0);
         if (region_always_rejects(m, g.region_id(0)) &&
-            cond_implies_bound(m, I, cond, false, x, is_lower, bound))
+            cond_implies_bound(m, I, cond, false, x, is_lower, bound, strict))
           return true;
         if (region_always_rejects(m, g.region_id(1)) &&
-            cond_implies_bound(m, I, cond, true, x, is_lower, bound))
+            cond_implies_bound(m, I, cond, true, x, is_lower, bound, strict))
           return true;
       }
     }
@@ -970,10 +1034,10 @@ bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
     if (oop.kind == OpKind::If && oop.n_in == 1 && oop.n_regions == 2) {
       const ValueId cond = m.in(oop, 0);
       if (cur_r == oop.region_id(0) &&
-          cond_implies_bound(m, I, cond, true, x, is_lower, bound))
+          cond_implies_bound(m, I, cond, true, x, is_lower, bound, strict))
         return true;
       if (cur_r == oop.region_id(1) &&
-          cond_implies_bound(m, I, cond, false, x, is_lower, bound))
+          cond_implies_bound(m, I, cond, false, x, is_lower, bound, strict))
         return true;
     }
     cur_r = I.region_parent[cur_r.v];
@@ -15361,69 +15425,110 @@ void emit_speculative_checked_block_loop(
     t.flags = kData;
     return b.emit1(OpKind::Const, 0, {}, t, at);
   };
-  const bool has_oos = static_cast<bool>(spec.is_outside_support);
-  const ValueId init_lp = b.constant(0.0);
-  const ValueId init_bad = const_i1(false);
-  std::vector<ValueId> inits{init_lp, init_bad};
-  if (has_oos) inits.push_back(const_i1(false));
-
   auto to_i1 = [&](ValueId v) -> ValueId {
     if (b.module().type(v).elem == Elem::I1) return v;
     return b.cast(CastOp::ToI1, v);
   };
 
+  // Loop 2 (n_out == 0, 100% kForBlock / kForChunkReduce eligible):
+  // computes per-lane density contributions and emits TargetAdd directly.
+  // Activity propagates naturally via compute_activity (never set kStaticVar
+  // on a Const value).
+  auto emit_body_loop = [&]() {
+    b.for_loop(
+        spec.lo, spec.hi, {},
+        [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+          const ValueId term = spec.emit_body(b, iv);
+          b.emit(OpKind::TargetAdd, 0, {term}, {}, 0, 0,
+                 (uint8_t)(kEffect | spec.target_add_flags));
+          return {};
+        });
+    const OpId loop_oi = b.module().region(b.current_region()).ops.back();
+    const Op loop = b.module().op(loop_oi);
+    bool block_ok = loop.kind == OpKind::For && loop.n_out == 0 &&
+                    loop.n_regions == 1 &&
+                    b.module().region(loop, 0).args.size() == 1;
+    if (block_ok) {
+      walk_region(b.module(), loop.region_id(0), [&](OpId oi, RegionId) {
+        const Op op = b.module().op(oi);
+        if (is_loop(op.kind) || op.kind == OpKind::Print ||
+            op.kind == OpKind::Rng || op.kind == OpKind::FatalError ||
+            (op.kind == OpKind::CallKernel && stateful_kernel(b.module(), op)))
+          block_ok = false;
+        for (int k = 0; k < op.n_out; ++k)
+          block_ok = block_ok && len(b.module(), b.module().out(op, k)) == 1;
+      });
+    }
+    if (block_ok) b.module().or_op_law(loop_oi, kForBlock);
+  };
+
+  const bool has_checks = !spec.checks.empty();
+  const bool has_oos = static_cast<bool>(spec.is_outside_support);
+  if (!has_checks && !has_oos) {
+    emit_body_loop();
+    return;
+  }
+
+  // Loop 1 (pure inactive check-scan): carries ONLY Elem::I1 flags
+  // (any_bad [, any_oos]) — zero AD, zero tape.
+  std::vector<ValueId> inits;
+  if (has_checks) inits.push_back(const_i1(false));
+  if (has_oos) inits.push_back(const_i1(false));
+
   std::vector<ValueId> outs = b.for_loop(
       spec.lo, spec.hi, inits,
       [&](ValueId iv,
           const std::vector<ValueId>& carried) -> std::vector<ValueId> {
-        const ValueId acc_lp = carried[0];
-        const ValueId acc_bad = carried[1];
-        if (spec.is_var) b.module().types[acc_lp.v].flags |= kStaticVar;
-
-        ValueId bad_i = const_i1(false);
-        for (size_t k = 0; k < spec.checks.size(); ++k) {
-          const ValueId ck = to_i1(spec.checks[k].is_bad(b, iv));
-          bad_i = (k == 0) ? ck : b.binary(BinaryOp::Or, bad_i, ck);
+        std::vector<ValueId> next;
+        size_t ci = 0;
+        if (has_checks) {
+          ValueId bad_i = to_i1(spec.checks[0].is_bad(b, iv));
+          for (size_t k = 1; k < spec.checks.size(); ++k) {
+            bad_i = b.binary(BinaryOp::Or, bad_i,
+                             to_i1(spec.checks[k].is_bad(b, iv)));
+          }
+          next.push_back(b.binary(BinaryOp::Or, carried[ci++], bad_i));
         }
-        const ValueId next_bad = b.binary(BinaryOp::Or, acc_bad, bad_i);
-
-        ValueId oos_i{};
-        ValueId next_oos{};
-        ValueId skip_body = bad_i;
         if (has_oos) {
-          oos_i = to_i1(spec.is_outside_support(b, iv));
-          next_oos = b.binary(BinaryOp::Or, carried[2], oos_i);
-          skip_body = b.binary(BinaryOp::Or, bad_i, oos_i);
+          const ValueId oos_i = to_i1(spec.is_outside_support(b, iv));
+          next.push_back(b.binary(BinaryOp::Or, carried[ci++], oos_i));
         }
-
-        // Guard body evaluation so invalid or out-of-support lanes never throw
-        // or introduce NaN/Inf into local_lp or its reverse-mode pullback.
-        std::vector<ValueId> term_v = b.if_else(
-            skip_body,
-            [&]() -> std::vector<ValueId> { return {b.constant(0.0)}; },
-            [&]() -> std::vector<ValueId> { return {spec.emit_body(b, iv)}; });
-        const ValueId term = term_v[0];
-        if (spec.is_var) b.module().types[term.v].flags |= kStaticVar;
-        const ValueId next_lp = b.binary(BinaryOp::Add, acc_lp, term);
-
-        if (has_oos) return {next_lp, next_bad, next_oos};
-        return {next_lp, next_bad};
+        return next;
       });
 
-  const ValueId local_lp = outs[0];
-  const ValueId any_bad = outs[1];
-  if (spec.is_var) b.module().types[local_lp.v].flags |= kStaticVar;
-
-  auto emit_commit = [&]() {
-    b.emit(OpKind::TargetAdd, 0, {local_lp}, {}, 0, 0,
-           (uint8_t)(kEffect | spec.target_add_flags));
+  auto emit_after_checks = [&](ValueId any_oos) {
+    if (has_oos) {
+      // On any_oos, Loop 2 NEVER executes in forward OR backward (split or
+      // joint), so singular lanes (e.g. log(0) -> 0/0) never receive a reverse
+      // sweep: density adjoints stay exact 0.0 while other target contributions
+      // (priors) preserve their gradients.
+      b.if_else(
+          any_oos,
+          [&]() -> std::vector<ValueId> {
+            b.target_add(b.constant(-std::numeric_limits<double>::infinity()));
+            return {};
+          },
+          [&]() -> std::vector<ValueId> {
+            emit_body_loop();
+            return {};
+          });
+    } else {
+      emit_body_loop();
+    }
   };
 
+  if (!has_checks) {
+    emit_after_checks(outs[0]);
+    return;
+  }
+
+  const ValueId any_bad = outs[0];
+  const ValueId any_oos = has_oos ? outs[1] : ValueId{};
   b.if_else(
       any_bad,
       [&]() -> std::vector<ValueId> {
         // Cold exact Stan-ordered per-argument check loops:
-        // arg0[lo..hi], then arg1[lo..hi], ...
+        // arg0[lo..hi], then arg1[lo..hi], ... leaving frame.lp untouched.
         for (const auto& chk : spec.checks) {
           b.for_loop(spec.lo, spec.hi, {},
                      [&](ValueId iv,
@@ -15442,22 +15547,7 @@ void emit_speculative_checked_block_loop(
         return {};
       },
       [&]() -> std::vector<ValueId> {
-        if (has_oos) {
-          const ValueId any_oos = outs[2];
-          b.if_else(
-              any_oos,
-              [&]() -> std::vector<ValueId> {
-                b.target_add(
-                    b.constant(-std::numeric_limits<double>::infinity()));
-                return {};
-              },
-              [&]() -> std::vector<ValueId> {
-                emit_commit();
-                return {};
-              });
-        } else {
-          emit_commit();
-        }
+        emit_after_checks(any_oos);
         return {};
       });
 }
