@@ -1108,11 +1108,16 @@ fn pure_op(o: &Op) -> Option<bool> {
 }
 
 /// Whether op `o` hands the runtime pointers to its operands' slots, so
-/// that `plan` must keep them in memory.
-fn passes_pointers(_m: &Module, o: &Op) -> bool {
+/// that `plan` must keep them in memory. A message (Reject, FatalError,
+/// Print) copies its scalar operands to the stack (`message_op`), so only
+/// a longer operand, whose slots are never promoted, is passed in place.
+fn passes_pointers(m: &Module, o: &Op) -> bool {
     match o.kind {
         op::CALL_KERNEL => !density_pullback(o),
-        op::RNG | op::REJECT | op::FATAL_ERROR | op::PRINT => true,
+        op::REJECT | op::FATAL_ERROR | op::PRINT => {
+            (0..o.n_in as usize).any(|k| m.ty(m.input(o, k)).len != 1)
+        }
+        op::RNG => true,
         op::ADJ_ACCUM => o.sub == adj::DOT_RULE,
         op::DOT_RUN => true,
         _ => false,
@@ -4591,15 +4596,17 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
 
     /// Calls FN_MESSAGE_SPEC for Reject, FatalError or Print (`kind` 1, 2
-    /// or 0) with pointers to the operands' slots (which `plan` pins to
-    /// memory) and their lengths. Returns the callout's status.
+    /// or 0) with pointers to the operands and their lengths. A scalar
+    /// operand is copied to the stack, so that its slot may stay promoted
+    /// (`passes_pointers`); a longer one is passed in place. Returns the
+    /// callout's status.
     fn message_op(&mut self, oi: u32, o: &Op, kind: i64) -> Result<Value, Fail> {
         if o.aux as usize >= self.m.messages.len() {
             return bad(oi, o, format!("message {} does not exist", o.aux));
         }
         let n = o.n_in as i64;
         let (values, lens) = if n > 0 {
-            let bytes = (16 * n) as u32;
+            let bytes = (24 * n) as u32;
             let slot = self.b.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 bytes,
@@ -4607,7 +4614,15 @@ impl<'a, 'b> Lower<'a, 'b> {
             ));
             for k in 0..n as usize {
                 let v = self.m.input(o, k);
-                let p = self.vptr(v);
+                let p = if self.len(v) == 1 {
+                    let at = (8 * (2 * n as usize + k)) as i32;
+                    let m = self.vm(v);
+                    let x = self.ld(m, Ix::C(0));
+                    self.b.ins().stack_store(F64, x, slot, at);
+                    self.b.ins().stack_addr(PTR, slot, at)
+                } else {
+                    self.vptr(v)
+                };
                 self.b.ins().stack_store(PTR, p, slot, (8 * k) as i32);
                 let len = self.iconst(self.len(v));
                 self.b
