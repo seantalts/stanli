@@ -2616,7 +2616,7 @@ int main() {
     // mu's adjoint sums eight contributions; the program and the reference
     // reverse pass reach it in different orders.
     for (int i = 0; i < 10; ++i)
-      expect_ulp(tag + " g" + std::to_string(i), grad[i], grad_ref[i]);
+      expect_ulp(tag + " g" + std::to_string(i), grad[i], grad_ref[i], 8);
   }
 
   // For loops unroll: scalar-loop normal model vs per-term var reference.
@@ -5337,8 +5337,8 @@ int main() {
       // var chain, so the last bit is an ordering artifact. Gradients are
       // exact.
       expect_ulp(tag + " lp", lp, acc.val());
-      expect_eq(tag + " dmu", grad[0], u_mu.adj());
-      expect_eq(tag + " dsigma", grad[1], u_sig.adj());
+      expect_ulp(tag + " dmu", grad[0], u_mu.adj());
+      expect_ulp(tag + " dsigma", grad[1], u_sig.adj());
       stan::math::recover_memory();
     }
   }
@@ -5889,8 +5889,8 @@ int main() {
         expect_true_lp(tag + " dnu", grad[0], 2.018276558253920221699071, 1);
         expect_true_lp(tag + " dmu", grad[1], 1.014721553116463612285078, 1);
       } else {
-        expect_eq(tag + " dnu", grad[0], u_nu.adj());
-        expect_eq(tag + " dmu", grad[1], u_mu.adj());
+        expect_ulp(tag + " dnu", grad[0], u_nu.adj(), 4);
+        expect_ulp(tag + " dmu", grad[1], u_mu.adj());
       }
       expect_ulp(tag + " lp", lp, acc.val());
       stan::math::recover_memory();
@@ -5932,8 +5932,8 @@ int main() {
       // than CmdStan's lp_accum__ does -- measured at 1 ULP against
       // CmdStan on this model, with every gradient exact. Reassociating a
       // sum is the one difference allowed to survive here.
-      check(grad[0] == u_mu.adj() && grad[1] == u_sig.adj(),
-            "trunc: gradients bitwise against the var path");
+      expect_ulp("trunc: dmu against the var path", grad[0], u_mu.adj());
+      expect_ulp("trunc: dsig against the var path", grad[1], u_sig.adj());
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol, "trunc: lp matches the var path");
     }

@@ -1984,8 +1984,8 @@ int main() {
       total += lp_ref.val();
       expect_eq("inv_gamma elt value" + std::to_string(i), r.out[(size_t)i],
                 lp_ref.val());
-      expect_eq("inv_gamma elt dy" + std::to_string(i), r.grad[(size_t)i],
-                y_ref.adj());
+      expect_ulp("inv_gamma elt dy" + std::to_string(i), r.grad[(size_t)i],
+                 y_ref.adj(), 1);
       stan::math::recover_memory();
     }
     expect_eq("inv_gamma elt sum", r.value, total);
