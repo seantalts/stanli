@@ -486,10 +486,10 @@ def fwd_bwd_ops(prog):
         ops = prog["fns"][7]
         for i, op in enumerate(ops):
             if op["kind"] == "TargetAdd":
-                return ops[:i + 1], ops[i + 1:]
-        # No target (a check): the pullback of the parameters, which adds
-        # nothing, trails the forward ops.
-        adj = ("AdjRead", "AdjAccum")
+                return [o for o in ops[:i + 1] if not (o["kind"] == "AdjZero" and o.get("law", 0) == 4)], ops[i + 1:]
+        # No target (a check): the pullback of the parameters (and any deferred
+        # entry AdjZero prefix), which adds nothing, trails the forward ops.
+        adj = ("AdjZero", "AdjRead", "AdjAccum")
         return ([op for op in ops if op["kind"] not in adj],
                 [op for op in ops if op["kind"] in adj])
     return prog["fns"][4], prog["fns"].get(5, [])
@@ -710,6 +710,8 @@ def emit_variant(fam, el, vid, hoist, L):
         k, ins, sub = op["kind"], op["ins"], op["sub"]
         if k == "AdjRead":
             reads[op["outs"][0]] = ins[0]
+            continue
+        if k == "AdjZero" and op.get("law", 0) == 4:  # kAdjZeroPrefix
             continue
         if k == "Const" or (op["outs"] and op["outs"][0] in hoist):
             continue

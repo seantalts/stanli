@@ -6545,6 +6545,259 @@ void test_licm_reject_hoisting() {
   }
 }
 
+void test_hoist_unary_past_gather() {
+  // 1. Full coverage (U == nx): OP_LOGV(Gather(x, idx)) -> Gather(OP_LOGV(x),
+  // idx)
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(4));
+      std::vector<int32_t> idx_v;
+      for (int k = 0; k < 20; ++k) idx_v.push_back(k % 4);
+      const ValueId idx = b.constant_ivec(idx_v);
+      const ValueId g = b.gather(x, idx);
+      KernelSite ls;
+      expect_true("bind OP_LOGV",
+                  bind_kernel_site(OP_LOGV, 0, {20}, 20, {}, nullptr, &ls));
+      ls.adjoint_mask = 1u;
+      ls.may_throw = false;
+      const ValueId y =
+          b.call_kernel(b.add_site(std::move(ls)), {g}, {Type::vec(20)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum, y));
+    });
+    Prog after = before;
+    const int hoisted = pass_hoist_unary_past_gather(after.m, after.fn);
+    expect_count("full-coverage hoisted count", hoisted, 1);
+    int64_t logv_len = -1;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op& op = after.m.op(oi);
+      if (op.kind == OpKind::CallKernel &&
+          after.m.site(op.site_id()).opcode == OP_LOGV) {
+        logv_len = after.m.site(op.site_id()).out_len;
+      }
+    }
+    expect_true("hoisted OP_LOGV shrinks to len 4", logv_len == 4);
+    check_parity("hoist_unary_full", before, after,
+                 {{0.5, 1.2, 2.7, 0.3}, {1.5, 0.8, 3.1, 4.2}}, 1e-13, true);
+  }
+
+  // 2. Partial coverage (U < nx) with unreferenced negative & zero entries:
+  //    must compact-gather only referenced indices {2, 3, 4} so Log never
+  //    sees x[0] = -5.0 or x[7] = 0.0 (zero NaN/Inf!).
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(8));
+      std::vector<int32_t> idx_v;
+      for (int k = 0; k < 20; ++k) idx_v.push_back(2 + (k % 3));
+      const ValueId idx = b.constant_ivec(idx_v);
+      const ValueId g = b.gather(x, idx);
+      const ValueId y = b.unary(UnaryOp::Log, g);
+      b.target_add(b.reduce(ReduceOp::Sum, y));
+    });
+    Prog after = before;
+    const int hoisted = pass_hoist_unary_past_gather(after.m, after.fn);
+    expect_count("partial-coverage hoisted count", hoisted, 1);
+    int64_t unary_len = -1;
+    bool saw_run = false;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op& op = after.m.op(oi);
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log)
+        unary_len = after.m.type(after.m.out(op, 0)).size();
+      if (op.kind == OpKind::Gather && (op.law & kGatherRun) != 0)
+        saw_run = true;
+    }
+    expect_true("partial-coverage Log shrinks to len 3", unary_len == 3);
+    expect_true("contiguous unique_idx uses kGatherRun", saw_run);
+    check_parity("hoist_unary_partial_domain_safe", before, after,
+                 {{-5.0, -1.0, 0.5, 1.5, 2.5, -3.0, 0.0, 0.0}}, 1e-13, true);
+  }
+
+  // 3. Reverse-mode scatter overflow regression (Codex #1):
+  //    x = [1e308, 1e308], idx = [0, 0, 1, 1],
+  //    target += sum(1e308 * (log(gather(x, idx)) - log(1e308))).
+  //    Hoisting would overflow scatter_sum(1e308 + 1e308) -> inf before /1e308.
+  //    Must NOT hoist active x in FpMode::Default; both interpreter and JIT
+  //    must return lp = 0.0 and grad = [2.0, 2.0].
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(2));
+      const ValueId idx = b.constant_ivec({0, 0, 1, 1});
+      const ValueId g = b.gather(x, idx);
+      const ValueId lg = b.unary(UnaryOp::Log, g);
+      const ValueId c_log =
+          b.constant_vec(std::vector<double>(4, std::log(1e308)));
+      const ValueId diff = b.binary(BinaryOp::Sub, lg, c_log);
+      const ValueId c_scale = b.constant_vec(std::vector<double>(4, 1e308));
+      const ValueId prod = b.binary(BinaryOp::Mul, c_scale, diff);
+      b.target_add(b.reduce(ReduceOp::Sum, prod));
+    });
+    Prog after_def = before;
+    const int hoisted_def = pass_hoist_unary_past_gather(
+        after_def.m, after_def.fn, FpMode::Default);
+    expect_count("huge-seed active hoist refused in Default", hoisted_def, 0);
+
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(after_def, native, &ran);
+      if (native && !ran) continue;
+      const Outcome out = evaluate(*c, {1e308, 1e308});
+      const std::string tag =
+          native ? "gather_overflow_jit" : "gather_overflow_interp";
+      expect_true(tag + ": no throw", !out.threw);
+      expect_true(tag + ": lp == 0", out.lp == 0.0);
+      expect_true(tag + ": grad size 2", out.grad.size() == 2);
+      if (out.grad.size() == 2) {
+        expect_true(tag + ": grad[0] == 2.0", out.grad[0] == 2.0);
+        expect_true(tag + ": grad[1] == 2.0", out.grad[1] == 2.0);
+      }
+    }
+
+    // FpMode::Fast permits hoisting even with large constant multiplier.
+    Prog after_fast = before;
+    const int hoisted_fast =
+        pass_hoist_unary_past_gather(after_fast.m, after_fast.fn, FpMode::Fast);
+    expect_count("huge-seed active hoist allowed in Fast", hoisted_fast, 1);
+  }
+
+  // 3b. Same huge-seed overflow hazard routed through Insert(kInsertRun),
+  //     where the inserted value is the last operand (n_in - 1 == 2).
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(2));
+      const ValueId idx = b.constant_ivec({0, 0, 1, 1});
+      const ValueId g = b.gather(x, idx);
+      const ValueId lg = b.unary(UnaryOp::Log, g);
+      const ValueId c_log6 =
+          b.constant_vec(std::vector<double>(6, std::log(1e308)));
+      const ValueId v = b.insert_run(c_log6, i32(b, 1), lg);
+      const ValueId diff = b.binary(BinaryOp::Sub, v, c_log6);
+      const ValueId c_scale = b.constant_vec(std::vector<double>(6, 1e308));
+      const ValueId prod = b.binary(BinaryOp::Mul, c_scale, diff);
+      b.target_add(b.reduce(ReduceOp::Sum, prod));
+    });
+    Prog after_def = before;
+    const int hoisted_def = pass_hoist_unary_past_gather(
+        after_def.m, after_def.fn, FpMode::Default);
+    expect_count("huge-seed Insert active hoist refused in Default",
+                 hoisted_def, 0);
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(after_def, native, &ran);
+      if (native && !ran) continue;
+      const Outcome out = evaluate(*c, {1e308, 1e308});
+      const std::string tag = native ? "gather_insert_overflow_jit"
+                                     : "gather_insert_overflow_interp";
+      expect_true(tag + ": no throw", !out.threw);
+      expect_true(tag + ": lp == 0", out.lp == 0.0);
+      if (out.grad.size() == 2) {
+        expect_true(tag + ": grad[0] == 2.0", out.grad[0] == 2.0);
+        expect_true(tag + ": grad[1] == 2.0", out.grad[1] == 2.0);
+      }
+    }
+  }
+
+  // 4. Inactive source x with huge seed is always safe in FpMode::Default
+  //    (no reverse-mode pullback on x), and active x with LogSumExp consumer
+  //    (as in ldaK2 / ldaK5) is proven bounded and hoisted in Default.
+  {
+    const Prog inactive_p = build([](Builder& b) {
+      const ValueId p = b.param(Type::scalar());
+      const ValueId x = b.constant_vec({1.0, 2.0});
+      const ValueId idx = b.constant_ivec({0, 0, 1, 1, 0, 1});
+      const ValueId g = b.gather(x, idx);
+      const ValueId lg = b.unary(UnaryOp::Log, g);
+      const ValueId scaled =
+          b.binary(BinaryOp::Mul, lg, b.broadcast(p, Type::vec(6)));
+      b.target_add(b.reduce(ReduceOp::Sum, scaled));
+    });
+    Prog after = inactive_p;
+    expect_count(
+        "inactive x hoists in Default",
+        pass_hoist_unary_past_gather(after.m, after.fn, FpMode::Default), 1);
+
+    const Prog lse_p = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(4));
+      std::vector<int32_t> idx_v;
+      for (int k = 0; k < 20; ++k) idx_v.push_back(k % 4);
+      const ValueId g = b.gather(x, b.constant_ivec(idx_v));
+      const ValueId lg = b.unary(UnaryOp::Log, g);
+      b.target_add(b.reduce(ReduceOp::LogSumExp, lg));
+    });
+    Prog after_lse = lse_p;
+    expect_count("active LogSumExp consumer hoists in Default",
+                 pass_hoist_unary_past_gather(after_lse.m, after_lse.fn,
+                                              FpMode::Default),
+                 1);
+    check_parity("hoist_unary_lse_default", lse_p, after_lse,
+                 {{0.2, 0.3, 0.1, 0.4}, {1.2, 0.5, 2.3, 0.7}}, 1e-13, true);
+  }
+
+  // 5. General U-based admission when nx >= ny (Codex #7):
+  //    large source table (nx = 64) with small repeated subset U = 3 (2*U <=
+  //    20) must be admitted and never evaluate unreferenced negative/zero
+  //    elements.
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(64));
+      std::vector<int32_t> idx_v;
+      const int32_t subset[3] = {5, 31, 60};
+      for (int k = 0; k < 20; ++k) idx_v.push_back(subset[k % 3]);
+      const ValueId g = b.gather(x, b.constant_ivec(idx_v));
+      const ValueId y = b.unary(UnaryOp::Log, g);
+      b.target_add(b.reduce(ReduceOp::Sum, y));
+    });
+    Prog after = before;
+    expect_count(
+        "nx >= ny compact subset hoisted",
+        pass_hoist_unary_past_gather(after.m, after.fn, FpMode::Default), 1);
+    int64_t unary_len = -1;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op& op = after.m.op(oi);
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log)
+        unary_len = after.m.type(after.m.out(op, 0)).size();
+    }
+    expect_true("nx >= ny compact subset Log shrinks to len 3", unary_len == 3);
+    std::vector<double> pt(64, -7.0);
+    pt[0] = 0.0;
+    pt[5] = 0.5;
+    pt[31] = 1.75;
+    pt[60] = 3.25;
+    check_parity("hoist_unary_nx_ge_ny_compact", before, after, {pt}, 1e-13,
+                 true);
+  }
+}
+
+void test_lower_pow_int() {
+  for (uint8_t law : {kPowZeroBaseScalar, kPowZeroBaseGuarded}) {
+    const Prog before = build([law](Builder& b) {
+      const ValueId x = b.param(Type::vec(8));
+      const std::vector<double> exps{0.0, 1.0, 2.0, 3.0, 4.0, 7.0, 15.0, 32.0};
+      const ValueId e = b.constant_vec(exps);
+      Type yt = Type::vec(8);
+      yt.flags = kStaticVar;
+      const ValueId y = b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Pow, {x, e},
+                                yt, 0, law, 0);
+      b.target_add(b.reduce(ReduceOp::Sum, y));
+    });
+    Prog after = before;
+    const int lowered = pass_lower_pow_int(after.m, after.fn);
+    expect_count("lower_pow_int count", lowered, 1);
+    bool saw_pow_int = false;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op& op = after.m.op(oi);
+      if (op.kind == OpKind::CallKernel &&
+          after.m.site(op.site_id()).opcode == OP_POW_INT)
+        saw_pow_int = true;
+    }
+    expect_true("emitted OP_POW_INT", saw_pow_int);
+    check_parity(
+        law == kPowZeroBaseScalar ? "pow_int_scalar" : "pow_int_guarded",
+        before, after,
+        {{0.0, 0.0, 0.5, -0.7, 1.2, 0.9, 0.85, 0.95},
+         {0.3, 0.4, 0.6, 0.8, 0.75, 0.92, 0.88, 0.97}},
+        1e-12, true);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -6625,6 +6878,8 @@ int main() {
       {"vectorize_int_density_and_multi_target",
        test_vectorize_int_density_and_multi_target},
       {"licm_reject_hoisting", test_licm_reject_hoisting},
+      {"hoist_unary_past_gather", test_hoist_unary_past_gather},
+      {"lower_pow_int", test_lower_pow_int},
   };
   for (const auto& c : cases) {
     const int before = failures;

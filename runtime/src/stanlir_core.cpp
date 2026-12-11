@@ -292,5 +292,337 @@ void lower_to_core(Module& m) {
   assert_module_valid(m, IrStage::Core, "lower_to_core");
 }
 
+std::vector<int64_t> compute_adj_cell_lengths(const Module& m,
+                                              const Function& f) {
+  std::vector<int64_t> cell_len(f.n_adj_cells, 0);
+  for (size_t v = 0; v < f.val_to_adj_cell.size() && v < m.types.size(); ++v) {
+    const uint32_t c = f.val_to_adj_cell[v];
+    if (c != kNone && c < f.n_adj_cells)
+      cell_len[c] = std::max(cell_len[c], m.types[v].size());
+  }
+  // Compensation cells have no ValueId in val_to_adj_cell; their length equals
+  // their partner cell's length.
+  for (uint32_t c = 0; c < f.comp_cell.size() && c < f.n_adj_cells; ++c) {
+    const uint32_t cc = f.comp_cell[c];
+    if (cc != kNone && cc < f.n_adj_cells)
+      cell_len[cc] = std::max(cell_len[cc], cell_len[c]);
+  }
+  return cell_len;
+}
+
+AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
+                                   const std::vector<int64_t>& cell_len,
+                                   const Op& op) {
+  AdjOpEffects eff;
+  auto valid_val = [&](ValueId v) -> bool {
+    return v.valid() && v.v < m.types.size();
+  };
+  auto val_len = [&](ValueId v) -> int64_t {
+    return valid_val(v) ? m.types[v.v].size() : -1;
+  };
+  auto cell_of = [&](ValueId v) -> uint32_t {
+    if (!v.valid() || v.v >= f.val_to_adj_cell.size()) return kNone;
+    const uint32_t c = f.val_to_adj_cell[v.v];
+    return c < f.n_adj_cells ? c : kNone;
+  };
+  auto add_comp_read = [&](uint32_t c) {
+    if ((op.flags & kCompensated) == 0 || c == kNone || c >= f.comp_cell.size())
+      return;
+    const uint32_t cc = f.comp_cell[c];
+    if (cc != kNone && cc < f.n_adj_cells) eff.reads.push_back(cc);
+  };
+  auto distinct_full_writes = [&]() -> bool {
+    if (eff.writes.empty()) return false;
+    for (size_t i = 0; i < eff.writes.size(); ++i) {
+      const uint32_t c = eff.writes[i].cell;
+      if (c >= cell_len.size() || eff.writes[i].written_len != cell_len[c])
+        return false;
+      for (size_t j = 0; j < i; ++j)
+        if (eff.writes[j].cell == c) return false;
+    }
+    return true;
+  };
+
+  if (op.kind == OpKind::AdjZero) {
+    if ((op.law & kAdjZeroPrefix) != 0) {
+      eff.prefix_zero_len = static_cast<int64_t>(op.aux);
+      eff.unconditional_overwrite = true;
+      eff.can_overwrite = true;
+      return eff;
+    }
+    if (op.n_in >= 1) {
+      const ValueId dst = m.in(op, 0);
+      const uint32_t c = cell_of(dst);
+      if (c != kNone) {
+        if (op.n_in == 1 && (op.law & kInsertRun) == 0) {
+          eff.writes.push_back({c, val_len(dst)});
+          eff.unconditional_overwrite = true;
+          eff.can_overwrite =
+              (op.flags & kCompensated) == 0 && distinct_full_writes();
+        } else {
+          // Indexed or run partial zero does not initialize the full cell.
+          eff.writes.push_back({c, 0});
+        }
+      }
+    }
+    return eff;
+  }
+
+  if (op.kind == OpKind::AdjRead) {
+    if (op.n_in >= 1) {
+      const uint32_t c = cell_of(m.in(op, 0));
+      if (c != kNone) eff.reads.push_back(c);
+    }
+    return eff;
+  }
+
+  if (op.kind == OpKind::AdjAccum) {
+    const AdjMode mode = static_cast<AdjMode>(op.sub);
+    if (mode == AdjMode::InsertPull && op.n_in >= 2) {
+      const uint32_t xp = cell_of(m.in(op, 1));
+      if (xp != kNone) eff.reads.push_back(xp);
+    }
+
+    bool mode_ok = false;
+    switch (mode) {
+      case AdjMode::Assign: {
+        eff.unconditional_overwrite = true;
+        if (op.n_in >= 2) {
+          const ValueId dst = m.in(op, 0);
+          const ValueId src = m.in(op, 1);
+          const uint32_t c = cell_of(dst);
+          const int64_t ld = val_len(dst);
+          const int64_t ls = val_len(src);
+          const bool shape_ok = ld > 0 && ld == ls;
+          if (c != kNone) {
+            eff.writes.push_back({c, shape_ok ? ld : 0});
+            add_comp_read(c);
+          }
+          mode_ok = shape_ok;
+        } else if (op.n_in >= 1) {
+          const uint32_t c = cell_of(m.in(op, 0));
+          if (c != kNone) {
+            eff.writes.push_back({c, 0});
+            add_comp_read(c);
+          }
+        }
+        break;
+      }
+      case AdjMode::Whole: {
+        if (op.n_in >= 2) {
+          const ValueId dst = m.in(op, 0);
+          const ValueId src = m.in(op, 1);
+          const uint32_t c = cell_of(dst);
+          const int64_t ld = val_len(dst);
+          const int64_t ls = val_len(src);
+          const bool shape_ok =
+              ld > 0 && ls > 0 && (ld == ls || ld == 1 || ls == 1);
+          if (c != kNone) {
+            eff.writes.push_back({c, shape_ok ? ld : 0});
+            add_comp_read(c);
+          }
+          mode_ok = shape_ok;
+        }
+        break;
+      }
+      case AdjMode::Slice: {
+        if (op.n_in >= 2) {
+          const ValueId dst = m.in(op, 0);
+          const ValueId src = m.in(op, 1);
+          const uint32_t c = cell_of(dst);
+          const int64_t ld = val_len(dst);
+          const int64_t ls = val_len(src);
+          const bool shape_ok =
+              ld > 0 && static_cast<int64_t>(op.aux) + ld <= ls;
+          if (c != kNone) {
+            eff.writes.push_back({c, shape_ok ? ld : 0});
+            add_comp_read(c);
+          }
+          mode_ok = shape_ok;
+        }
+        break;
+      }
+      case AdjMode::Lp: {
+        if (op.n_in >= 1) {
+          const ValueId dst = m.in(op, 0);
+          const uint32_t c = cell_of(dst);
+          const int64_t ld = val_len(dst);
+          if (c != kNone) {
+            eff.writes.push_back({c, ld > 0 ? ld : 0});
+            add_comp_read(c);
+          }
+          mode_ok = ld > 0;
+        }
+        break;
+      }
+      case AdjMode::UnaryRule: {
+        if (op.n_in >= 4) {
+          const ValueId dst = m.in(op, 0);
+          const ValueId seed = m.in(op, 3);
+          const uint32_t c = cell_of(dst);
+          const int64_t ld = val_len(dst);
+          const int64_t ls = val_len(seed);
+          // UnaryRule writes exactly L(seed) elements.
+          const bool shape_ok = ld > 0 && ls == ld;
+          if (c != kNone) {
+            eff.writes.push_back({c, ls > 0 ? ls : 0});
+            add_comp_read(c);
+          }
+          mode_ok = adj_accum_supports_overwrite(op) && shape_ok;
+        }
+        break;
+      }
+      case AdjMode::BinaryRule: {
+        if (op.n_in >= 6) {
+          const int64_t n = val_len(m.in(op, 5));
+          const bool act_a = ((op.aux >> 16) & 1u) != 0;
+          const bool act_b = ((op.aux >> 17) & 1u) != 0;
+          bool shape_ok = n > 0;
+          if (act_a) {
+            const uint32_t c = cell_of(m.in(op, 0));
+            const bool a_ok =
+                val_len(m.in(op, 0)) == n && val_len(m.in(op, 2)) == n;
+            shape_ok = shape_ok && a_ok;
+            if (c != kNone) {
+              eff.writes.push_back({c, a_ok ? n : 0});
+              add_comp_read(c);
+            }
+          }
+          if (act_b) {
+            const uint32_t c = cell_of(m.in(op, 1));
+            const bool b_ok =
+                val_len(m.in(op, 1)) == n && val_len(m.in(op, 3)) == n;
+            shape_ok = shape_ok && b_ok;
+            if (c != kNone) {
+              eff.writes.push_back({c, b_ok ? n : 0});
+              add_comp_read(c);
+            }
+          }
+          mode_ok = adj_accum_supports_overwrite(op) && shape_ok;
+        }
+        break;
+      }
+      case AdjMode::TernaryRule: {
+        if (op.n_in >= 8) {
+          const int64_t n = val_len(m.in(op, 7));
+          bool shape_ok = n > 0;
+          for (int k = 0; k < 3; ++k) {
+            if (((op.aux >> (16 + k)) & 1u) == 0) continue;
+            const uint32_t c = cell_of(m.in(op, k));
+            const bool k_ok =
+                val_len(m.in(op, k)) == n && val_len(m.in(op, 3 + k)) == n;
+            shape_ok = shape_ok && k_ok;
+            if (c != kNone) {
+              eff.writes.push_back({c, k_ok ? n : 0});
+              add_comp_read(c);
+            }
+          }
+          mode_ok = adj_accum_supports_overwrite(op) && shape_ok;
+        }
+        break;
+      }
+      case AdjMode::Index:
+      case AdjMode::Scatter:
+      case AdjMode::GatherFrom:
+      case AdjMode::InsertPull:
+      case AdjMode::SelectRoute:
+      case AdjMode::ReduceRule:
+      case AdjMode::DotRule:
+      case AdjMode::Count_: {
+        for (int k = 0; k < op.n_in; ++k) {
+          if (!adj_writes(op, k)) continue;
+          const uint32_t c = cell_of(m.in(op, k));
+          if (c != kNone) {
+            eff.writes.push_back({c, val_len(m.in(op, k))});
+            add_comp_read(c);
+          }
+        }
+        mode_ok = false;
+        break;
+      }
+    }
+    eff.can_overwrite =
+        mode_ok && (op.flags & kCompensated) == 0 && distinct_full_writes();
+    return eff;
+  }
+
+  if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub)) {
+    if (op.aux >= m.sites.size()) return eff;
+    const KernelSite& site = m.sites[op.aux];
+    const int n = static_cast<int>(op.law);
+    if (op.n_in < 2 * n || (op.n_in - 2 * n) % 2 != 0) return eff;
+    const int k_out = (op.n_in - 2 * n) / 2;
+    for (int j = 0; j < k_out; ++j) {
+      const uint32_t c = cell_of(m.in(op, 2 * n + j));
+      if (c != kNone) eff.reads.push_back(c);
+    }
+
+    const bool is_dens =
+        op.sub == static_cast<uint16_t>(KernelCall::DensityBackwardPop) ||
+        op.sub == static_cast<uint16_t>(KernelCall::DensityBackwardRead);
+    const DensityMode dm = DensityMode::of(site.variant);
+    // OP_DOT variant 1 (dot_self) writes 2*out_adj*in[0] to in_adj[0] only.
+    const int limit =
+        (!is_dens && site.opcode == OP_DOT && site.variant == 1) ? 1 : n;
+    const int64_t out_len = k_out >= 1 ? val_len(m.in(op, 2 * n + k_out)) : -1;
+    bool shape_ok =
+        site.dyn_lengths == 0 &&
+        (is_dens || kernel_supports_adj_overwrite(site.opcode, site.variant));
+
+    for (int k = 0; k < limit && k < op.n_in; ++k) {
+      if (((site.adjoint_mask >> k) & 1u) == 0) continue;
+      if (is_dens && !dm.is_active(k)) continue;
+      const ValueId orig = m.in(op, k);
+      const uint32_t c = cell_of(orig);
+      if (c == kNone) continue;
+      const int64_t orig_len = val_len(orig);
+      const int64_t primal_len = val_len(m.in(op, n + k));
+      int64_t wlen = primal_len;
+      bool k_ok = orig_len > 0 && primal_len == orig_len;
+      if (!is_dens) {
+        switch (site.opcode) {
+          case OP_NEG:
+          case OP_EXPV:
+          case OP_LOGV:
+          case OP_INV_LOGIT:
+          case OP_SQRT:
+          case OP_SQUARE:
+          case OP_POW_INT:
+            wlen = out_len;
+            k_ok = k_ok && k_out >= 1 && out_len == orig_len;
+            break;
+          case OP_ADD:
+          case OP_SUB:
+          case OP_MUL:
+            wlen = (primal_len == 1) ? 1 : out_len;
+            k_ok = k_ok && k_out >= 1 &&
+                   (primal_len == 1 || primal_len == out_len);
+            break;
+          case OP_DOT:
+            k_ok =
+                k_ok &&
+                (site.variant == 1 ||
+                 (n >= 2 && val_len(m.in(op, n)) == val_len(m.in(op, n + 1))));
+            break;
+          case OP_CATEGORICAL_LOGIT_GLM_LPMF:
+            k_ok = k_ok && k < 3;
+            break;
+          default:
+            k_ok = false;
+            break;
+        }
+      }
+      shape_ok = shape_ok && k_ok;
+      eff.writes.push_back({c, k_ok ? wlen : 0});
+      add_comp_read(c);
+    }
+    eff.can_overwrite =
+        shape_ok && (op.flags & kCompensated) == 0 && distinct_full_writes();
+    return eff;
+  }
+
+  return eff;
+}
+
 }  // namespace ir
 }  // namespace stanli

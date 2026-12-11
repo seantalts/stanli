@@ -41,7 +41,12 @@ void expect_invalid(const Module& m, IrStage stage, const std::string& label,
   const bool ok = verify_module(m, stage, &err, label.c_str());
   expect(!ok, label + " (expected invalid)");
   if (!ok && !substr.empty()) {
-    expect(err.message.find(substr) != std::string::npos,
+    // Strip the "<label>: " prefix added by verify_module so substr must match
+    // the verifier's own diagnostic, not the test label.
+    std::string diag = err.message;
+    const std::string prefix = label + ": ";
+    if (diag.rfind(prefix, 0) == 0) diag.erase(0, prefix.size());
+    expect(diag.find(substr) != std::string::npos,
            label + " (expected substring '" + substr + "')",
            "got: " + err.message);
   }
@@ -1103,6 +1108,218 @@ void test_inplace_kernel_adj_aliasing_verify() {
                  "writable input aliases output adjoint cell");
 }
 
+void test_adj_overwrite_and_definite_init_verify() {
+  Module m;
+  Builder b(m);
+  uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  ValueId x = b.param(Type::vec(4));
+  KernelSite exp_s, sq_s;
+  expect(bind_kernel_site(stanli::OP_EXPV, 0, {4}, 4, {}, nullptr, &exp_s),
+         "bind OP_EXPV");
+  expect(bind_kernel_site(stanli::OP_SQUARE, 0, {4}, 4, {}, nullptr, &sq_s),
+         "bind OP_SQUARE");
+  exp_s.adjoint_mask = 1u;
+  sq_s.adjoint_mask = 1u;
+  const uint32_t exp_id = b.add_site(std::move(exp_s));
+  const uint32_t sq_id = b.add_site(std::move(sq_s));
+  ValueId e = b.call_kernel(exp_id, {x}, {Type::vec(4)})[0];
+  ValueId s = b.call_kernel(sq_id, {e}, {Type::vec(4)})[0];
+  b.target_add(b.reduce(ReduceOp::Sum, s));
+
+  AdOptions jopt;
+  jopt.joint = true;
+  const AdResult ad = build_reverse_ad(m, fn, jopt);
+  expect_valid(m, IrStage::PostAD, "deferred adj zero PostAD valid");
+  lower_to_core(m);
+  expect_valid(m, IrStage::Core, "deferred adj zero Core valid");
+
+  // 1. Removing kAdjOverwrite on a write-once cell >= prefix must fail
+  //    definite-init verification (accumulating into uninitialized cell).
+  {
+    Module bad = m;
+    bool cleared = false;
+    for (OpId oi : bad.region(bad.functions[ad.fwdbwd_fn].body).ops) {
+      Op op = bad.op(oi);
+      if ((op.flags & kAdjOverwrite) != 0) {
+        op.flags = (uint8_t)(op.flags & ~kAdjOverwrite);
+        bad.replace_op(oi, op);
+        cleared = true;
+        break;
+      }
+    }
+    expect(cleared, "cleared kAdjOverwrite on write-once op");
+    expect_invalid(bad, IrStage::Core,
+                   "uninitialized adjoint write without kAdjOverwrite rejected",
+                   "accumulates into uninitialized adjoint cell");
+  }
+
+  // 2. Combining kAdjOverwrite with kCompensated must be rejected.
+  {
+    Module bad = m;
+    bool marked = false;
+    for (OpId oi : bad.region(bad.functions[ad.fwdbwd_fn].body).ops) {
+      Op op = bad.op(oi);
+      if (op.kind == OpKind::AdjAccum && (op.flags & kAdjOverwrite) != 0) {
+        op.flags |= kCompensated;
+        bad.replace_op(oi, op);
+        marked = true;
+        break;
+      }
+    }
+    expect(marked, "marked AdjAccum with kAdjOverwrite|kCompensated");
+    expect_invalid(bad, IrStage::Core,
+                   "kAdjOverwrite combined with kCompensated rejected",
+                   "kAdjOverwrite");
+  }
+
+  // 3. Removing AdjZero(kAdjZeroPrefix) when n_adj_entry == 0 and a parameter
+  //    is accumulated must fail definite-init verification.
+  {
+    Module bad = m;
+    auto& ops = bad.region(bad.functions[ad.fwdbwd_fn].body).ops;
+    bool removed = false;
+    for (auto it = ops.begin(); it != ops.end(); ++it) {
+      const Op& op = bad.op(*it);
+      if (op.kind == OpKind::AdjZero && op.law == kAdjZeroPrefix) {
+        if (op.aux > 0) {
+          ops.erase(it);
+          removed = true;
+        }
+        break;
+      }
+    }
+    if (removed) {
+      expect_invalid(bad, IrStage::Core,
+                     "removing AdjZero(kAdjZeroPrefix) rejected",
+                     "uninitialized");
+    }
+  }
+
+  // 4. Out-of-bounds AdjZero(kAdjZeroPrefix) aux > fn.n_adj must be rejected.
+  {
+    Module bad = m;
+    bool corrupted = false;
+    for (OpId oi : bad.region(bad.functions[ad.fwdbwd_fn].body).ops) {
+      Op op = bad.op(oi);
+      if (op.kind == OpKind::AdjZero && op.law == kAdjZeroPrefix) {
+        op.aux = (uint32_t)bad.functions[ad.fwdbwd_fn].n_adj + 1u;
+        bad.replace_op(oi, op);
+        corrupted = true;
+        break;
+      }
+    }
+    expect(corrupted, "corrupted AdjZero prefix length");
+    expect_invalid(bad, IrStage::Core,
+                   "AdjZero(kAdjZeroPrefix) aux > n_adj rejected",
+                   "malformed kAdjZeroPrefix");
+  }
+
+  // 5. Partial-write kAdjOverwrite on AdjAccum(UnaryRule): 4-element dst with
+  //    1-element seed leaves 3 elements uninitialized and must be rejected.
+  {
+    Module bad;
+    Builder bb(bad);
+    const uint32_t f_id = bb.begin_function(FunctionRole::FwdBwd);
+    const ValueId px = bb.param(Type::vec(4));
+    const ValueId y = bb.unary(UnaryOp::Neg, px);
+    const ValueId s1 = bb.constant(1.0);
+    bb.emit(OpKind::AdjAccum, (uint16_t)AdjMode::UnaryRule, {px, px, y, s1}, {},
+            (uint32_t)UnaryOp::Neg, 0, kAdjOverwrite);
+    Function& f = bad.functions[f_id];
+    f.n_adj_cells = 1;
+    f.val_to_adj_cell.assign(bad.types.size(), kNone);
+    f.val_to_adj_cell[px.v] = 0;
+    f.adj_cell_offset = {0};
+    f.n_adj = 4;
+    f.n_adj_entry = 0;
+    expect_invalid(bad, IrStage::Core,
+                   "partial-write UnaryRule kAdjOverwrite rejected",
+                   "full-cell write coverage");
+  }
+
+  // 6. Broadcast kAdjOverwrite on AdjAccum(BinaryRule): scalar da (len 1) with
+  //    vector seed (len 4) would clobber lanes instead of summing and must be
+  //    rejected.
+  {
+    Module bad;
+    Builder bb(bad);
+    const uint32_t f_id = bb.begin_function(FunctionRole::FwdBwd);
+    const ValueId pa = bb.param(Type::scalar());
+    const ValueId vb = bb.constant_vec({1.0, 2.0, 3.0, 4.0});
+    const ValueId vy = bb.constant_vec({1.0, 2.0, 3.0, 4.0});
+    const ValueId vs = bb.constant_vec({1.0, 1.0, 1.0, 1.0});
+    const uint32_t aux = (uint32_t)BinaryOp::Add | (1u << 16);
+    bb.emit(OpKind::AdjAccum, (uint16_t)AdjMode::BinaryRule,
+            {pa, vb, pa, vb, vy, vs}, {}, aux, 0, kAdjOverwrite);
+    Function& f = bad.functions[f_id];
+    f.n_adj_cells = 1;
+    f.val_to_adj_cell.assign(bad.types.size(), kNone);
+    f.val_to_adj_cell[pa.v] = 0;
+    f.adj_cell_offset = {0};
+    f.n_adj = 1;
+    f.n_adj_entry = 0;
+    expect_invalid(bad, IrStage::Core,
+                   "broadcast BinaryRule kAdjOverwrite rejected",
+                   "full-cell write coverage");
+  }
+
+  // 7. Partial-write kAdjOverwrite on DensityBackwardPop: primal input length
+  //    (2) != orig cell length (4) must be rejected.
+  {
+    Module bad;
+    Builder bb(bad);
+    const uint32_t f_id = bb.begin_function(FunctionRole::FwdBwd);
+    const ValueId px = bb.param(Type::vec(4));
+    const ValueId p2 = bb.constant_vec({0.5, 1.5});
+    const ValueId lp = bb.constant(0.0);
+    KernelSite ds;
+    ds.opcode = stanli::OP_NORMAL_LPDF;
+    ds.variant = stanli::DensityMode::all_active(1, false).byte();
+    ds.n_in = 1;
+    ds.adjoint_mask = 1u;
+    ds.in_len[0] = 2;
+    ds.out_len = 1;
+    ds.scratch_len = 3;
+    const uint32_t sid = bb.add_site(std::move(ds));
+    bb.emit(OpKind::CallKernel, (uint16_t)KernelCall::DensityBackwardPop,
+            {px, p2, lp, lp}, {}, sid, 1, kAdjOverwrite);
+    Function& f = bad.functions[f_id];
+    f.n_adj_cells = 2;
+    f.val_to_adj_cell.assign(bad.types.size(), kNone);
+    f.val_to_adj_cell[lp.v] = 0;
+    f.val_to_adj_cell[px.v] = 1;
+    f.adj_cell_offset = {0, 1};
+    f.n_adj = 5;
+    f.n_adj_entry = 1;
+    expect_invalid(bad, IrStage::Core,
+                   "partial-write DensityBackwardPop kAdjOverwrite rejected",
+                   "full-cell write coverage");
+  }
+
+  // 8. Implicit compensation-cell read: target cell 0 is initialized at entry,
+  //    but its comp_cell (cell 1) sits past n_adj_entry and is never zeroed.
+  {
+    Module bad;
+    Builder bb(bad);
+    const uint32_t f_id = bb.begin_function(FunctionRole::FwdBwd);
+    const ValueId px = bb.param(Type::scalar());
+    const ValueId c1 = bb.constant(1.0);
+    bb.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {px, c1}, {}, 0, 0,
+            kCompensated);
+    Function& f = bad.functions[f_id];
+    f.n_adj_cells = 2;
+    f.val_to_adj_cell.assign(bad.types.size(), kNone);
+    f.val_to_adj_cell[px.v] = 0;
+    f.adj_cell_offset = {0, 1};
+    f.comp_cell = {1, kNone};
+    f.n_adj = 2;
+    f.n_adj_entry = 1;
+    expect_invalid(bad, IrStage::Core,
+                   "uninitialized compensation cell read rejected",
+                   "uninitialized compensation cell");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1117,6 +1334,7 @@ int main() {
   test_ad_reciprocal_cse();
   test_joint_fwdbwd_verify();
   test_inplace_kernel_adj_aliasing_verify();
+  test_adj_overwrite_and_definite_init_verify();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

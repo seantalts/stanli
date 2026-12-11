@@ -3,6 +3,7 @@
 #include "expect.hpp"
 #include "oplist.hpp"
 
+#include <stanli/adjoint_rules.hpp>
 #include <stanli/expression_layout.hpp>
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/mir.hpp>
@@ -352,6 +353,148 @@ static std::vector<double> run_gather_dot(const std::vector<int>& idx,
     ex.params_data()[i] = 0.1 + 0.05 * (double)i;
   ex.gradient(grad.data());
   return grad;
+}
+
+static void test_pow_int_bwd_range_and_specials() {
+  using namespace stanli;
+  const Kernel& k = kernel(OP_POW_INT);
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+
+  auto run_one = [&](double a, int e0, double dout, uint8_t law, bool ow,
+                     bool scalar_e, double init_adj) -> double {
+    double a_buf[1] = {a};
+    double out_buf[1] = {0.0};
+    double adj_buf[1] = {init_adj};
+    int idata[1] = {e0};
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{a_buf, 1};
+    ctx.in_adj[0] = Desc{adj_buf, 1};
+    ctx.out = Desc{out_buf, 1};
+    ctx.out_adj = dout;
+    ctx.idata = idata;
+    ctx.n_idata = 1;
+    ctx.variant =
+        static_cast<uint8_t>((scalar_e ? 1u : 0u) | ((law & 0x3u) << 1));
+    ctx.unit_seed = ow ? kCtxAdjOverwrite : 0;
+    k.forward(ctx);
+    k.backward(ctx);
+    return adj_buf[0];
+  };
+
+  auto check_rel = [&](const std::string& label, double got, double want,
+                       double rel_tol = 1e-13) {
+    if (!std::isfinite(got) ||
+        std::fabs(got - want) > rel_tol * std::fabs(want)) {
+      ++failures;
+      std::printf("FAIL %s: got %.17g, want %.17g\n", label.c_str(), got, want);
+    }
+  };
+
+  // 1. Intermediate overflow / underflow cases (Codex #2), both accumulate and
+  //    kCtxAdjOverwrite (starting from NaN-poisoned dst in overwrite mode).
+  struct RangeCase {
+    const char* name;
+    double a;
+    int e0;
+    double dout;
+    double want;
+  };
+  const RangeCase range_cases[] = {
+      {"0.1^32 * 1e308", 0.1, 32, 1e308, 3.2e278},
+      {"-0.1^32 * 1e308", -0.1, 32, 1e308, -3.2e278},
+      {"-0.1^31 * 1e308", -0.1, 31, 1e308, 3.1e279},
+      {"1e-100^3 * 1e308", 1e-100, 3, 1e308, 3.0e108},
+      {"1e100^3 * 1e-300", 1e100, 3, 1e-300, 3.0e-100},
+      {"1e100^5 * 1e-300 (p overflows)", 1e100, 5, 1e-300, 5.0e100},
+      {"1e-100^5 * 1e308 (p underflows)", 1e-100, 5, 1e308, 5.0e-92},
+      {"1e308^2 * 1e-308 (2a overflows)", 1e308, 2, 1e-308, 2.0},
+      {"-1e308^2 * 1e-308", -1e308, 2, 1e-308, -2.0},
+      {"1e-308^2 * 1e308", 1e-308, 2, 1e308, 2.0},
+      {"-2^3 * 1.5", -2.0, 3, 1.5, 18.0},
+  };
+  for (const auto& rc : range_cases) {
+    for (bool ow : {false, true}) {
+      for (bool scalar_e : {false, true}) {
+        const double init = ow ? nan : 0.0;
+        const double got = run_one(rc.a, rc.e0, rc.dout, kPowZeroBaseGuarded,
+                                   ow, scalar_e, init);
+        check_rel(std::string("pow_int ") + rc.name + (ow ? " ow" : " acc") +
+                      (scalar_e ? " sc" : " vec"),
+                  got, rc.want);
+      }
+    }
+  }
+
+  // 2. Zero-base (+0.0 and -0.0) across all 3 PowZeroBaseLaw values and
+  //    finite/inf/NaN seeds, and non-finite bases (NaN, +inf, -inf), verified
+  //    against pow_rule (Codex #3).
+  const double bases[] = {0.0, -0.0, nan, inf, -inf, -2.5, 2.5};
+  const double seeds[] = {1.0, -3.0, 0.0, inf, -inf, nan};
+  const int exps[] = {0, 1, 2, 3, 4};
+  const uint8_t laws[] = {kPowZeroBaseGuarded, kPowZeroBaseScalar,
+                          kPowZeroBaseMatrix};
+  for (uint8_t law : laws) {
+    for (double a : bases) {
+      for (int e0 : exps) {
+        for (double s : seeds) {
+          double ref_a = 0.0, ref_b = 0.0;
+          const double vd = std::pow(a, static_cast<double>(e0));
+          stanli::pow_rule(law, s, a, static_cast<double>(e0), vd, ref_a,
+                           ref_b);
+          for (bool ow : {false, true}) {
+            const double init = ow ? nan : 0.0;
+            const double got = run_one(a, e0, s, law, ow, false, init);
+            const std::string tag =
+                "pow_int special law=" + std::to_string(law) +
+                " e=" + std::to_string(e0) + (ow ? " ow" : " acc");
+            // Accumulate mode adds into +0.0 (matching pow_rule bit-for-bit,
+            // including +0.0 + (-0.0) = +0.0); overwrite mode stores deriv
+            // directly, so signed zero (-0.0 vs +0.0) is 0-ULP equivalent.
+            expect_eq_or_both_nan(tag, ow ? (got + 0.0) : got, ref_a);
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Vector accumulate vs overwrite check (len = 8) verifying accumulation
+  //    preserves existing adjoints while kCtxAdjOverwrite replaces poisoned
+  //    NaN.
+  {
+    double a[8] = {0.0, -0.0, 0.1, 1e-100, 1e100, nan, inf, -2.0};
+    double dout[8] = {inf, 2.0, 1e308, 1e308, 1e-300, 1.0, 1.0, 3.0};
+    int exps_v[8] = {2, 1, 32, 3, 5, 0, 1, 3};
+    double out[8]{};
+    double dx_acc[8] = {10.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0};
+    double dx_ow[8] = {nan, nan, nan, nan, nan, nan, nan, nan};
+    for (bool ow : {false, true}) {
+      KernelCtx ctx;
+      ctx.n_in = 1;
+      ctx.in[0] = Desc{a, 8};
+      ctx.in_adj[0] = Desc{ow ? dx_ow : dx_acc, 8};
+      ctx.out = Desc{out, 8};
+      ctx.out_adj_vec = Desc{dout, 8};
+      ctx.idata = exps_v;
+      ctx.n_idata = 8;
+      ctx.variant = static_cast<uint8_t>(kPowZeroBaseScalar << 1);
+      ctx.unit_seed = ow ? kCtxAdjOverwrite : 0;
+      k.forward(ctx);
+      k.backward(ctx);
+    }
+    expect_eq("pow_int vec 0^2*inf acc", dx_acc[0], 10.0);
+    expect_eq("pow_int vec 0^2*inf ow", dx_ow[0], 0.0);
+    expect_eq("pow_int vec -0^1*2 acc", dx_acc[1], 12.0);
+    expect_eq("pow_int vec -0^1*2 ow", dx_ow[1], 2.0);
+    check_rel("pow_int vec 0.1^32*1e308 ow", dx_ow[2], 3.2e278);
+    check_rel("pow_int vec 1e-100^3*1e308 ow", dx_ow[3], 3.0e108);
+    check_rel("pow_int vec 1e100^5*1e-300 ow", dx_ow[4], 5.0e100);
+    expect_eq_or_both_nan("pow_int vec NaN^0 ow", dx_ow[5], nan);
+    expect_eq_or_both_nan("pow_int vec inf^1 ow", dx_ow[6], nan);
+    expect_eq("pow_int vec -2^3*3 acc", dx_acc[7], 46.0);
+    expect_eq("pow_int vec -2^3*3 ow", dx_ow[7], 36.0);
+  }
 }
 
 static void test_gather_bwd_repeated_indices() {
@@ -1383,6 +1526,7 @@ int main() {
   check_case("dot", OP_DOT, 1, {A, B},
              [](auto& v) { return stan::math::dot_product(v[0], v[1]); });
 
+  test_pow_int_bwd_range_and_specials();
   test_gather_bwd_repeated_indices();
   test_gather_bwd_null_in_adj();
 

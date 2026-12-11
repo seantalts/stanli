@@ -4116,6 +4116,202 @@ void ReverseAd::gen_if(OpId oi, ValueMap& map) {
   b_.emit(OpKind::If, 0, {c}, {}, 0, 0, 0, 2, rt);
 }
 
+// Identifies first-write full-cell adjoint writers (kAdjOverwrite), partitions
+// top-level adjoint cells so zero-required cells sit in [0, n_zero) and
+// write-once/overwritten cells sit after, and defers FwdBwd entry zeroing into
+// a single AdjZero(kAdjZeroPrefix) right before the first op that touches adj.
+void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
+                               const std::vector<ValueId>& io_params,
+                               const std::vector<ValueId>& io_results) {
+  Function& fn = m.functions[fn_idx];
+  if (fn.role != FunctionRole::FwdBwd && fn.role != FunctionRole::Bwd) return;
+  if (fn.multi_sweep) return;
+  if (fn.n_adj_cells == 0 || fn.n_adj <= 0 || fn.n_adj_entry < 0) return;
+
+  const uint32_t nc = fn.n_adj_cells;
+  const int64_t old_entry = fn.n_adj_entry;
+  const std::vector<int64_t> cell_len = compute_adj_cell_lengths(m, fn);
+
+  auto cell_of = [&](ValueId v) -> uint32_t {
+    if (v.v >= fn.val_to_adj_cell.size()) return kNone;
+    const uint32_t c = fn.val_to_adj_cell[v.v];
+    return c < nc ? c : kNone;
+  };
+
+  // Top-level cells live in [0, old_entry); region-owned cells sit after.
+  enum CellState : uint8_t {
+    kRegionOwned = 0,
+    kUntouched = 1,
+    kOverwritten = 2,
+    kNeedsZero = 3,
+  };
+  std::vector<CellState> state(nc, kRegionOwned);
+  for (uint32_t c = 0; c < nc; ++c) {
+    if (fn.adj_cell_offset[c] < old_entry) {
+      state[c] = (cell_len[c] > 0) ? kUntouched : kNeedsZero;
+    }
+  }
+  auto mark_needs_zero = [&](uint32_t c) {
+    if (c < nc && state[c] == kUntouched) state[c] = kNeedsZero;
+  };
+
+  // Parameters must always be zeroed (an unused parameter returns 0, a
+  // zero-valued partial keeps +0.0 via +0.0 + (-0.0), and split Bwd
+  // continue_params seeds parameter cells before entry).
+  for (ValueId p : fn.params) {
+    const uint32_t c = cell_of(p);
+    if (c != kNone) mark_needs_zero(c);
+  }
+  for (ValueId p : io_params) {
+    const uint32_t c = cell_of(p);
+    if (c != kNone) mark_needs_zero(c);
+  }
+  // Split Bwd run_backward() seeds result cells (stored on Fwd::results)
+  // before entry, so result cells must never be overwritten with kAdjOverwrite.
+  if (fn.role == FunctionRole::Bwd) {
+    for (ValueId r : fn.results) {
+      const uint32_t c = cell_of(r);
+      if (c != kNone) mark_needs_zero(c);
+    }
+    for (ValueId r : io_results) {
+      const uint32_t c = cell_of(r);
+      if (c != kNone) mark_needs_zero(c);
+    }
+  }
+  // Compensated cells and their compensation partners stay zero-initialized.
+  for (uint32_t c = 0; c < fn.comp_cell.size() && c < nc; ++c) {
+    if (fn.comp_cell[c] != kNone) {
+      mark_needs_zero(c);
+      mark_needs_zero(fn.comp_cell[c]);
+    }
+  }
+
+  // Any top-level cell touched inside a nested region (For/While/If) before
+  // being unconditionally overwritten at top-level must be zeroed.
+  auto mark_region_conservative = [&](auto&& self, RegionId r) -> void {
+    for (OpId oi : m.regions[r.v].ops) {
+      const Op op = m.op(oi);
+      const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+      for (uint32_t c : eff.reads) mark_needs_zero(c);
+      for (const AdjOpEffects::Write& w : eff.writes) mark_needs_zero(w.cell);
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+    }
+  };
+
+  // Linear scan over fn.body using the shared adjoint-effect decoder.
+  for (OpId oi : m.regions[fn.body.v].ops) {
+    const Op op = m.op(oi);
+    if (op.n_regions > 0) {
+      for (int k = 0; k < op.n_regions; ++k)
+        mark_region_conservative(mark_region_conservative, op.region_id(k));
+      continue;
+    }
+    const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+    // Check reads FIRST (handles in-place ops where out_adj == in_adj and
+    // implicit compensation-cell reads).
+    for (uint32_t c : eff.reads) mark_needs_zero(c);
+
+    if (eff.prefix_zero_len >= 0) continue;
+    if (eff.writes.empty()) continue;
+
+    bool all_untouched = true;
+    for (const AdjOpEffects::Write& w : eff.writes) {
+      if (state[w.cell] != kUntouched) {
+        all_untouched = false;
+        break;
+      }
+    }
+
+    if (eff.unconditional_overwrite) {
+      if (eff.can_overwrite && all_untouched) {
+        for (const AdjOpEffects::Write& w : eff.writes)
+          state[w.cell] = kOverwritten;
+      } else {
+        for (const AdjOpEffects::Write& w : eff.writes) mark_needs_zero(w.cell);
+      }
+      continue;
+    }
+
+    if (eff.can_overwrite && all_untouched) {
+      m.or_op_flags(oi, kAdjOverwrite);
+      for (const AdjOpEffects::Write& w : eff.writes)
+        state[w.cell] = kOverwritten;
+    } else {
+      for (const AdjOpEffects::Write& w : eff.writes) mark_needs_zero(w.cell);
+    }
+  }
+
+  // Repartition adj_cell_offset: [0, new_entry) = NeedsZero,
+  // [new_entry, ...) = Overwritten / Untouched, then RegionOwned.
+  int64_t off = 0;
+  std::vector<int64_t> new_offset(nc, 0);
+  for (uint32_t c = 0; c < nc; ++c) {
+    if (state[c] == kNeedsZero) {
+      new_offset[c] = off;
+      off += cell_len[c];
+    }
+  }
+  const int64_t new_entry = off;
+  for (uint32_t c = 0; c < nc; ++c) {
+    if (state[c] == kOverwritten || state[c] == kUntouched) {
+      new_offset[c] = off;
+      off += cell_len[c];
+    }
+  }
+  for (uint32_t c = 0; c < nc; ++c) {
+    if (state[c] == kRegionOwned) {
+      new_offset[c] = off;
+      off += cell_len[c];
+    }
+  }
+  if (off == fn.n_adj) {
+    fn.adj_cell_offset = std::move(new_offset);
+    fn.n_adj_entry = new_entry;
+  }
+
+  // Deferred zeroing for FwdBwd: insert one AdjZero(kAdjZeroPrefix) right
+  // before the first op in fn.body that touches any adjoint cell, so Forward's
+  // streaming writes don't evict freshly zeroed adjoints (and rejected draws
+  // skip adj zeroing completely).
+  if (fn.role == FunctionRole::FwdBwd && fn.n_adj_entry > 0 &&
+      fn.n_adj_entry <= static_cast<int64_t>(UINT32_MAX)) {
+    auto op_touches_adj = [&](auto&& self, const Op& op) -> bool {
+      if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead ||
+          op.kind == OpKind::AdjAccum)
+        return true;
+      if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub))
+        return true;
+      for (int k = 0; k < op.n_regions; ++k) {
+        for (OpId q : m.regions[op.region_id(k).v].ops)
+          if (self(self, m.op(q))) return true;
+      }
+      return false;
+    };
+    const auto& body_ops = m.regions[fn.body.v].ops;
+    size_t first_adj = body_ops.size();
+    for (size_t i = 0; i < body_ops.size(); ++i) {
+      if (op_touches_adj(op_touches_adj, m.op(body_ops[i]))) {
+        first_adj = i;
+        break;
+      }
+    }
+    while (first_adj > 0 && m.op(body_ops[first_adj - 1]).kind == OpKind::Yield)
+      --first_adj;
+    if (first_adj > 0) {
+      Op z{};
+      z.kind = OpKind::AdjZero;
+      z.sub = 0;
+      z.law = kAdjZeroPrefix;
+      z.flags = kEffect;
+      z.aux = static_cast<uint32_t>(fn.n_adj_entry);
+      const OpId zoi = m.add_op(z);
+      auto& ops_mut = m.regions[fn.body.v].ops;
+      ops_mut.insert(ops_mut.begin() + static_cast<ptrdiff_t>(first_adj), zoi);
+      fn.n_adj_entry = 0;
+    }
+  }
+}
+
 AdResult ReverseAd::run() {
   info_ = analyze(m_, fn_idx_);
   const size_t nv = m_.types.size(), no = m_.num_ops();
@@ -4173,6 +4369,7 @@ AdResult ReverseAd::run() {
       fb.val_to_adj_cell.resize(m_.types.size(), kNone);
     }
     run_post_ad_passes(m_, res.fwdbwd_fn, FpMode::Default);
+    pass_optimize_adj_zeroing(m_, res.fwdbwd_fn, src.params, src.results);
     layout_values(m_);
     return res;
   }
@@ -4203,6 +4400,11 @@ AdResult ReverseAd::run() {
     bwd.n_adj_entry = s.n_adj_entry;
     bwd.comp_cell = s.comp_cell;
     bwd.val_to_adj_cell.resize(m_.types.size(), kNone);
+  }
+  if (!opt_.multi_sweep)
+    pass_optimize_adj_zeroing(m_, res.bwd_fn, src.params, src.results);
+  {
+    const Function& bwd = m_.functions[res.bwd_fn];
     Function& fwd_fn = m_.functions[res.fwd_fn];
     fwd_fn.n_adj_cells = bwd.n_adj_cells;
     fwd_fn.val_to_adj_cell = bwd.val_to_adj_cell;
