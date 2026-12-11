@@ -8675,7 +8675,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     stage("precompute_lpmf_norms");
     return;
   }
-  if (pass_fold_loop_target_terms(m, fn, opt) > 0) {
+  if (pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops) > 0) {
     stage("fold_loop_target_terms");
   }
   // An unrolled loop of scalar density calls adds its terms as the vector
@@ -8732,7 +8732,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
       pass_dce_and_cleanup(m, fn);
       stage("licm_post_stdlib_hoist");
     }
-    if (pass_fold_loop_target_terms(m, fn, opt) > 0) {
+    if (pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops) > 0) {
       stage("fold_loop_target_terms_post_stdlib");
     }
   }

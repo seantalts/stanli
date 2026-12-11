@@ -2576,6 +2576,164 @@ void test_post_stdlib_target_fold() {
   check_fd("post_stdlib_target_fold", is, is.inputs(), {});
 }
 
+void test_m3_shipped_pipeline_parity() {
+  // Exercise the shipped lower_mir_model pipeline for:
+  //   1) Fast Rule C: safe Select(i <= 3, log(p), log1m(p)) folds and matches
+  //      value+grad, while alternating +/-1e308 Select stays finite 0.0 (not
+  //      NaN);
+  //   2) Directly nested For loops (outer For + inner For with TargetAdd);
+  //   3) Check-only loop with failing CheckIndex (no TargetAdd inside loop)
+  //      is preserved and throws at runtime.
+  auto make_ternary = [](Expr c, Expr t, Expr f) {
+    Expr e;
+    e.kind = Expr::TernaryIf;
+    e.data_only = c.data_only && t.data_only && f.data_only;
+    e.unsized = kReal;
+    e.args = {std::move(c), std::move(t), std::move(f)};
+    return e;
+  };
+  auto run_both = [&](const std::string& tag, const std::vector<Stmt>& body,
+                      const MirIslandOptions& o,
+                      const std::map<std::string, std::vector<double>>& vals,
+                      bool fast_math, bool expect_throw, double want_lp = 0.0,
+                      bool check_want = false) {
+    ModelPasses p_off;
+    p_off.enabled = false;
+    p_off.fast_math = fast_math;
+    ModelPasses p_on;
+    p_on.enabled = true;
+    p_on.fast_math = fast_math;
+
+    Island base, opt;
+    base.res = lower_mir_model(body, o, p_off);
+    opt.res = lower_mir_model(body, o, p_on);
+    base.values = vals;
+    opt.values = vals;
+    if (!lowered((tag + " base").c_str(), base)) return;
+    if (!lowered((tag + " opt").c_str(), opt)) return;
+
+    if (expect_throw) {
+      bool b_threw = false, o_threw = false;
+      try {
+        (void)run(base, base.inputs(), {});
+      } catch (const std::exception&) {
+        b_threw = true;
+      }
+      try {
+        (void)run(opt, opt.inputs(), {});
+      } catch (const std::exception&) {
+        o_threw = true;
+      }
+      expect_true((tag + " base threw").c_str(), b_threw);
+      expect_true((tag + " opt threw").c_str(), o_threw);
+      return;
+    }
+
+    const Run rb = run(base, base.inputs(), {});
+    const Run ro = run(opt, opt.inputs(), {});
+    if (check_want) {
+      close((tag + " opt lp vs want").c_str(), ro.lp, want_lp, 1e-12);
+    } else {
+      close((tag + " lp parity").c_str(), ro.lp, rb.lp, 1e-12);
+    }
+    expect_true((tag + " grad size").c_str(), ro.grad.size() == rb.grad.size());
+    for (size_t k = 0; k < std::min(ro.grad.size(), rb.grad.size()); ++k) {
+      close((tag + " grad parity").c_str(), ro.grad[k], rb.grad[k], 1e-12);
+    }
+  };
+
+  // 1a) Fast Rule C safe Select(i <= 3, log(p), log1m(p)).
+  {
+    MirIslandOptions o;
+    o.bind_extern = [&](const std::string& name, OuterValue* ov) {
+      if (name == "p") {
+        *ov = scalar_in();
+        return true;
+      }
+      return false;
+    };
+    Expr cond = cmp("Leq__", var("i", kInt, true), lit_int(3));
+    Expr lp = fun("log", {var("p")});
+    Expr l1mp = fun("log1m", {var("p")});
+    Expr sel = make_ternary(cond, lp, l1mp);
+    std::vector<Stmt> body = {for_("i", lit_int(1), lit_int(5), {target(sel)})};
+    run_both("shipped Fast Rule C safe", body, o, {{"p", {0.35}}}, true, false);
+  }
+
+  // 1b) Fast Rule C unsafe alternating +/-1e308 Select -> stays finite 0.0.
+  {
+    MirIslandOptions o;
+    o.bind_extern = [&](const std::string& name, OuterValue* ov) {
+      if (name == "x") {
+        *ov = scalar_in();
+        return true;
+      }
+      return false;
+    };
+    Expr is_odd = cmp("Equals__",
+                      fun("Modulo__", {var("i", kInt, true), lit_int(2)}, kInt),
+                      lit_int(1));
+    Expr sel = make_ternary(is_odd, var("x"), fun("PMinus__", {var("x")}));
+    std::vector<Stmt> body = {for_("i", lit_int(1), lit_int(8), {target(sel)})};
+    run_both("shipped Fast Rule C +/-1e308", body, o, {{"x", {1e308}}}, true,
+             false, 0.0, true);
+  }
+
+  // 2) Directly nested For loops with TargetAdd.
+  {
+    MirIslandOptions o;
+    o.bind_extern = [&](const std::string& name, OuterValue* ov) {
+      if (name == "p") {
+        *ov = scalar_in();
+        return true;
+      }
+      return false;
+    };
+    std::vector<Stmt> body = {
+        for_("i", lit_int(1), lit_int(3),
+             {for_("j", lit_int(1), lit_int(4),
+                   {target(fun("log", {var("p")}))}),
+              target(fun("log1m", {var("p")}))}),
+    };
+    for (bool fast_math : {false, true}) {
+      run_both(
+          fast_math ? "shipped nested For [Fast]" : "shipped nested For [Def]",
+          body, o, {{"p", {0.4}}}, fast_math, false);
+    }
+  }
+
+  // 3) Failing CheckIndex inside a check-only loop (no TargetAdd inside loop).
+  {
+    MirIslandOptions o;
+    o.bind_extern = [&](const std::string& name, OuterValue* ov) {
+      if (name == "x") {
+        *ov = scalar_in();
+        return true;
+      }
+      if (name == "v") {
+        OuterValue vv = vector_in(3);
+        vv.active = false;
+        vv.static_var = false;
+        *ov = vv;
+        return true;
+      }
+      return false;
+    };
+    // Loop i = 1..4 reads v[i] into a local (triggers CheckIndex bound 3 at
+    // i = 4) with NO TargetAdd inside the loop.
+    std::vector<Stmt> body = {
+        decl("acc", "SReal"),
+        assign("acc", lit_real(0.0)),
+        for_("i", lit_int(1), lit_int(4),
+             {assign("acc", index(var("v", kVec, true),
+                                  {single(var("i", kInt, true))}))}),
+        target(var("x")),
+    };
+    run_both("shipped failing check-only CheckIndex", body, o,
+             {{"x", {1.0}}, {"v", {10.0, 20.0, 30.0}}}, false, true);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"if_else", test_if_else},
@@ -2612,6 +2770,7 @@ int main() {
       {"slice_assign_in_place", test_slice_assign_in_place},
       {"shifted_column_slice_insert", test_shifted_column_slice_insert},
       {"post_stdlib_target_fold", test_post_stdlib_target_fold},
+      {"m3_shipped_pipeline_parity", test_m3_shipped_pipeline_parity},
   };
   for (const auto& c : cases) {
     const int before = failures;

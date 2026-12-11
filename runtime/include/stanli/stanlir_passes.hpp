@@ -329,26 +329,36 @@ int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
 // nested TargetAdd, or non-TargetAdd effectful ops inside the loop) by
 // hoisting:
 //   - Rule A: loop-invariant leaves +/- inv -> combined per TargetAdd into
-//     N * (inv_1 +/- inv_2 +/- ...) (guarded against overflow-to-NaN when
-//     splitting in Default mode)
+//     N * (inv_1 +/- inv_2 +/- ...) when provably bounded for scaling by N
+//     (<= 1e290) in both Default and Fast modes so scaling and target
+//     addition order cannot overflow finite values
 //   - Rule B: product +/- d(iv) * inv (d pure Stage::Data, inv loop-invariant)
-//     when all d(iv) are finite, sum_d is finite, and !any_zero && same_sign
-//     in both Default and Fast modes unless inv is provably finite (and
-//     bounded for scaling when splitting in Default mode)
+//     when all d(iv) are finite, sum_d and sum(|d(iv)|) are finite, and:
+//       * all_zero: inv is provably finite
+//       * same_sign: (!any_zero || inv is provably finite) and inv is provably
+//         bounded for scaling by sum(|d(iv)|)
+//       * mixed_sign (Fast only): inv is provably finite and provably bounded
+//         for scaling by sum(|d(iv)|) so no per-trip product or partial sum
+//         can overflow to +/-Inf
 //   - Rule C: Select(cond(iv), inv_t, inv_f) (cond pure Stage::Data, arms
 //     loop-invariant): emits only non-zero arms k_t * inv_t and k_f * inv_f
-//     (guarded against overflow-to-NaN when both arms are taken or when
-//     splitting in Default mode)
-//   - Rule D: pure Stage::Data leaf +/- d(iv) when all d(iv) are finite and
-//     sum_d is finite in both modes (and same-sign + bounded for scaling when
-//     splitting in Default mode): TargetAdd(+/- sum_d)
-// Never expands (y - mu)^2, never flattens past shared SSA definitions or
-// past 64 leaves, and never hoists past potentially-throwing/effectful ops.
+//     when each emitted arm is provably bounded for scaling by its count in
+//     both Default and Fast modes
+//   - Rule D: pure Stage::Data leaf +/- d(iv) when all d(iv) are finite,
+//     sum_d is finite, and sum(|d(iv)|) <= 1e290 in both modes; Default mode
+//     additionally requires same-sign for all Rule D folds (not only when
+//     splitting).
+// Never expands (y - mu)^2, preserves the exact original AST grouping of any
+// un-folded residual subtree, uses an iterative bounded traversal (max 128
+// visits / 64 leaves, stopping at shared SSA defs), and never hoists past
+// potentially-throwing/effectful ops. Optional `total_eval_ops` shares the
+// cumulative 8M eval-op preparation budget across rounds and pipeline calls.
 // Runs pass_dce_and_cleanup when any term is folded. Returns the number of
 // TargetAdd leaf terms folded.
 int pass_fold_loop_target_terms(Module& m, uint32_t fn_idx,
                                 const PassOptions& opt,
-                                PassStats* stats = nullptr);
+                                PassStats* stats = nullptr,
+                                int64_t* total_eval_ops = nullptr);
 
 // Loop unswitching. A For whose body holds, at its top level, an If on a
 // condition that the loop does not define (data, or a test of a value
