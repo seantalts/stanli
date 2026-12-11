@@ -4239,19 +4239,31 @@ int carried_slots(const Prog& p) {
 void test_loop_carried_tables() {
   const auto pts = carried_points();
   int n = 0;
-  // Its index arithmetic costs no more than table reads would: the loop
-  // stays, and so do its bits.
+  // Data-stage carried container `cnt` becomes a table, `sc * cnt` hoists to
+  // one vector op over all trips, and the transpose copy loop collapses to one
+  // Gather. For Scale::Param, hoisting the active scalar reassociates its
+  // backward sum by <= 1 ULP; for Scale::Slice, every element is bit-exact.
   for (Scale scale : {Scale::Param, Scale::Slice})
     for (bool dup : {false, true}) {
       const Prog before = carried_copy_program(scale, dup, false);
-      check_bits("carried", before, recorded(before), pts);
+      const Prog p = recorded(before, &n);
+      expect_count("carried: loop eliminated", count(p, OpKind::For), 0);
+      expect_true("carried: has gather", count(p, OpKind::Gather) >= 1);
+      if (scale == Scale::Param) {
+        check_parity("carried", before, p, pts, 1e-12);
+        check_parity("carried, generated code", before, p, pts, 1e-12, true);
+      } else {
+        check_bits("carried", before, p, pts);
+      }
     }
   // A checked Stan Math call stays in its trip, so that a trip that rejects
   // its argument does so after the trips before it have run.
   {
     const Prog before =
         carried_copy_program(Scale::Slice, false, false, false, true);
-    check_bits("checked", before, recorded(before), pts);
+    const Prog p = recorded(before);
+    expect_count("checked: loop kept", count(p, OpKind::For), 1);
+    check_bits("checked", before, p, pts);
   }
   // A trip that throws leaves the loop as it is.
   {
@@ -4263,7 +4275,10 @@ void test_loop_carried_tables() {
   }
   {
     const Prog before = carried_copy_program(Scale::Param, false, false, true);
-    check_bits("read slot", before, recorded(before), pts);
+    const Prog p = recorded(before);
+    expect_count("read slot: loop eliminated", count(p, OpKind::For), 0);
+    check_parity("read slot", before, p, pts, 1e-12);
+    check_parity("read slot, generated code", before, p, pts, 1e-12, true);
   }
   // With a constant scale nothing depends on parameters: such a loop is
   // constant folding's, and this pass leaves it alone.
@@ -4328,10 +4343,174 @@ void test_loop_record_recurrence() {
   const Prog before = recurrence_program();
   int n = 0;
   const Prog p = recorded(before, &n);
-  expect_count("recurrence: recorded", n, 1);
-  expect_count("recurrence: one loop", count(p, OpKind::For), 1);
+  expect_true("recurrence: recorded", n >= 1);
+  expect_count("recurrence: loop eliminated", count(p, OpKind::For), 0);
   expect_count("recurrence: checks proved", count(p, OpKind::CheckIndex), 0);
   check_bits("recurrence", before, p, {{0.3, 1.0}, {-2.5, 0.0}, {kNaN, kInf}});
+}
+
+// Tests dogs_log-shaped InvLogit hoisting, Gather-of-Gather fusion across a
+// column-major transpose, non-zero loop lower bound / slice offset, and
+// non-data-stage index refusal.
+void test_slice_hoist_and_gather_fusion() {
+  // 1. dogs_log shape: inner data recurrence -> InvLogit(beta[0]*n_avoid)
+  //    -> transpose into col-major matrix -> row-slice Gathers.
+  //    The loop and the intermediate transpose Gather both disappear.
+  {
+    constexpr int T = 4, L = 3, N = T * L;
+    std::vector<double> y(N);
+    for (int e = 0; e < N; ++e) y[(size_t)e] = (e * 3 + 1) % 2;
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId yv = b.data(Type::vec(N), 0);
+          const ValueId b0 = b.extract(th, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, T - 1),
+              {b.constant_vec(std::vector<double>((size_t)N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, L));
+                const auto n = b.for_loop(
+                    i32(b, 1), i32(b, L - 1),
+                    {b.constant_vec(std::vector<double>(L, 0.0))},
+                    [&](ValueId k, const std::vector<ValueId>& d) {
+                      const ValueId k0 = b.binary(BinaryOp::ISub, k, i32(b, 1));
+                      const ValueId prev = b.extract(d[0], {k0});
+                      const ValueId e = b.binary(BinaryOp::IAdd, at, k0);
+                      return std::vector<ValueId>{b.insert(
+                          d[0], {k}, add(b, prev, b.extract(yv, {e})))};
+                    });
+                const ValueId v = b.unary(UnaryOp::InvLogit, mul(b, b0, n[0]));
+                ValueId p = c[0];
+                for (int k = 0; k < L; ++k) {
+                  const ValueId to = b.binary(BinaryOp::IAdd, i32(b, k * T), i);
+                  p = b.insert(p, {to}, b.extract(v, {i32(b, k)}));
+                }
+                return std::vector<ValueId>{p};
+              });
+          // Read back row 0 and row 2 via strided Gathers (undoing transpose).
+          for (int row : {0, 2}) {
+            std::vector<int32_t> ridx;
+            for (int k = 0; k < L; ++k) ridx.push_back(k * T + row);
+            const ValueId g = b.gather(out[0], b.constant_ivec(ridx));
+            b.target_add(b.reduce(ReduceOp::Sum, g));
+          }
+        },
+        y);
+    int n = 0;
+    const Prog p = recorded(before, &n);
+    expect_count("dogs_log shape: loop eliminated", count(p, OpKind::For), 0);
+    // Only the 2 fused kGatherRun row slices remain; the transpose Gather died.
+    expect_count("dogs_log shape: 2 fused gathers", count(p, OpKind::Gather),
+                 2);
+    check_parity("dogs_log shape", before, p,
+                 {{0.3, 1.0}, {-1.5, 0.0}, {kInf, 0.0}, {kNaN, 0.0}}, 1e-12);
+    check_parity("dogs_log shape, generated code", before, p,
+                 {{0.3, 1.0}, {-1.5, 0.0}, {kInf, 0.0}, {kNaN, 0.0}}, 1e-12,
+                 true);
+  }
+  // 2. Non-zero lower bound (lo = 1..3) and non-zero slice offset (s0 = 3).
+  {
+    constexpr int L = 3;
+    std::vector<double> tbl(15);
+    for (size_t e = 0; e < tbl.size(); ++e) tbl[e] = 0.5 + 0.25 * (double)e;
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId tv = b.constant_vec(tbl);
+          const ValueId sc = b.extract(th, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 1), i32(b, 3),
+              {b.constant_vec(std::vector<double>(9, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId s = b.binary(BinaryOp::IMul, i, i32(b, L));
+                const ValueId sl = b.gather_run(tv, s, L);
+                const ValueId v = mul(b, sc, sl);
+                ValueId p = c[0];
+                const ValueId dst0 =
+                    b.binary(BinaryOp::IMul,
+                             b.binary(BinaryOp::ISub, i, i32(b, 1)), i32(b, L));
+                for (int k = 0; k < L; ++k)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, dst0, i32(b, k))},
+                               b.extract(v, {i32(b, k)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, mul(b, out[0], out[0])));
+        },
+        {});
+    const Prog p = recorded(before);
+    expect_count("nonzero offset: loop eliminated", count(p, OpKind::For), 0);
+    check_parity("nonzero offset", before, p, {{0.4}, {-1.2}, {kNaN}}, 1e-12);
+    check_parity("nonzero offset, generated code", before, p,
+                 {{0.4}, {-1.2}, {kNaN}}, 1e-12, true);
+  }
+  // 3. Non-data-stage (parameter-dependent) index in Insert: copy loop stays.
+  {
+    constexpr int T = 3, L = 2, N = T * L;
+    std::vector<double> tbl{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId tv = b.constant_vec(tbl);
+          const ValueId sc = b.extract(th, {i32(b, 0)});
+          // Non-data-stage index computed from parameter (cast to i32).
+          const ValueId pidx = b.cast(
+              CastOp::ToI32,
+              b.select(
+                  b.cmp(CmpOp::Gt, b.extract(th, {i32(b, 1)}), b.constant(0.0)),
+                  b.constant(1.0), b.constant(0.0)));
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, T - 1),
+              {b.constant_vec(std::vector<double>(N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId s = b.binary(BinaryOp::IMul, i, i32(b, L));
+                const ValueId v = mul(b, sc, b.gather_run(tv, s, L));
+                ValueId p = c[0];
+                p = b.insert(p, {b.binary(BinaryOp::IAdd, s, pidx)},
+                             b.extract(v, {i32(b, 0)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {});
+    const Prog p = recorded(before);
+    expect_count("param index: loop kept", count(p, OpKind::For), 1);
+    check_bits("param index", before, p, {{0.5, 1.0}, {0.5, -1.0}});
+  }
+  // 4. Ternary (FMA) with loop-invariant scalar operands (fast-math dogs
+  // shape).
+  {
+    constexpr int T = 4, L = 3, N = T * L;
+    std::vector<double> tbl(N);
+    for (int e = 0; e < N; ++e) tbl[(size_t)e] = 0.25 * (e + 1);
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId tv = b.constant_vec(tbl);
+          const ValueId b0 = b.extract(th, {i32(b, 0)});
+          const ValueId b1 = b.extract(th, {i32(b, 1)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, T - 1),
+              {b.constant_vec(std::vector<double>((size_t)N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId s = b.binary(BinaryOp::IMul, i, i32(b, L));
+                const ValueId sl = b.gather_run(tv, s, L);
+                const ValueId v = b.fma(b1, sl, b0);
+                ValueId p = c[0];
+                for (int k = 0; k < L; ++k)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, s, i32(b, k))},
+                               b.extract(v, {i32(b, k)}));
+                return std::vector<ValueId>{p};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, mul(b, out[0], out[0])));
+        },
+        {});
+    const Prog p = recorded(before);
+    expect_count("ternary fma: loop eliminated", count(p, OpKind::For), 0);
+    check_parity("ternary fma", before, p, {{0.3, -0.7}, {1.2, 0.5}}, 1e-12);
+    check_parity("ternary fma, generated code", before, p,
+                 {{0.3, -0.7}, {1.2, 0.5}}, 1e-12, true);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -7046,6 +7225,7 @@ int main() {
       {"loop_record_linear_range", test_loop_record_linear_range},
       {"loop_record_top_level", test_loop_record_top_level},
       {"loop_record_recurrence", test_loop_record_recurrence},
+      {"slice_hoist_and_gather_fusion", test_slice_hoist_and_gather_fusion},
       {"fuse_run_dots", test_fuse_run_dots},
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},
