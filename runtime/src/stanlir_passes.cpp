@@ -12202,6 +12202,444 @@ void inline_reject(Builder& b, MessageError err,
 
 }  // namespace
 
+int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
+                               const PassOptions& opt, PassStats* stats) {
+  if (m.functions.at(fn_idx).role != FunctionRole::LogProb) return 0;
+
+  const FnInfo I = analyze(m, fn_idx);
+
+  // Count total uses of every value across the entire function.
+  std::vector<uint32_t> total_uses(m.types.size(), 0);
+  walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
+    const Op op = m.op(oi);
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId v = m.in(op, k);
+      if (v.v < total_uses.size()) ++total_uses[v.v];
+    }
+  });
+  for (ValueId rv : m.functions[fn_idx].results) {
+    if (rv.v < total_uses.size()) ++total_uses[rv.v];
+  }
+
+  auto is_static_f64 = [&](ValueId v) {
+    const Type& t = m.type(v);
+    return t.size_class == SizeClass::Static && t.elem == Elem::F64;
+  };
+
+  auto has_side_effect_or_throw = [&](const Op& op) {
+    return (op.flags & (kEffect | kMayThrow | kKeepUnread)) != 0 ||
+           op.kind == OpKind::Reject || op.kind == OpKind::FatalError ||
+           op.kind == OpKind::Print || op.kind == OpKind::Rng ||
+           op.kind == OpKind::CheckIndex || op.kind == OpKind::TargetAdd ||
+           op.n_regions > 0;
+  };
+
+  // Map a pure elementwise CallKernel opcode to scalar Unary/Binary, if any.
+  auto kernel_to_unary = [](uint16_t opcode, UnaryOp& u) -> bool {
+    switch (opcode) {
+      case OP_NEG:
+        u = UnaryOp::Neg;
+        return true;
+      case OP_EXPV:
+        u = UnaryOp::Exp;
+        return true;
+      case OP_LOGV:
+        u = UnaryOp::Log;
+        return true;
+      case OP_SQRT:
+        u = UnaryOp::Sqrt;
+        return true;
+      case OP_SQUARE:
+        u = UnaryOp::Square;
+        return true;
+      case OP_INV:
+        u = UnaryOp::Inv;
+        return true;
+      case OP_ABS:
+        u = UnaryOp::Fabs;
+        return true;
+      default:
+        return false;
+    }
+  };
+  auto kernel_to_binary = [](uint16_t opcode, BinaryOp& bop) -> bool {
+    switch (opcode) {
+      case OP_ADD:
+        bop = BinaryOp::Add;
+        return true;
+      case OP_SUB:
+        bop = BinaryOp::Sub;
+        return true;
+      case OP_MUL:
+        bop = BinaryOp::Mul;
+        return true;
+      case OP_DIV:
+        bop = BinaryOp::Div;
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  auto is_fusible_cone_op = [&](const Op& op, int64_t N,
+                                bool allow_gather) -> bool {
+    if (op.n_out != 1 || op.n_regions != 0) return false;
+    if ((op.flags & (kEffect | kKeepUnread | kMayThrow)) != 0) return false;
+    const ValueId out_v = m.out(op, 0);
+    if (!is_static_f64(out_v) || m.type(out_v).size() != N) return false;
+    auto all_in_1_or_N = [&]() {
+      for (int k = 0; k < op.n_in; ++k) {
+        const ValueId u = m.in(op, k);
+        if (!is_static_f64(u)) return false;
+        const int64_t sz = m.type(u).size();
+        if (sz != 1 && sz != N) return false;
+      }
+      return true;
+    };
+    switch (op.kind) {
+      case OpKind::Unary: {
+        if (op.n_in != 1 || !all_in_1_or_N()) return false;
+        const auto u = (UnaryOp)op.sub;
+        if (u == UnaryOp::Log1p && op.aux != 0) return false;
+        return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
+               u == UnaryOp::Log1p || u == UnaryOp::Sqrt ||
+               u == UnaryOp::Square || u == UnaryOp::Inv || u == UnaryOp::Fabs;
+      }
+      case OpKind::Binary: {
+        if (op.n_in != 2 || !all_in_1_or_N()) return false;
+        const auto bop = (BinaryOp)op.sub;
+        return bop == BinaryOp::Add || bop == BinaryOp::Sub ||
+               bop == BinaryOp::Mul || bop == BinaryOp::Div ||
+               bop == BinaryOp::Pow;
+      }
+      case OpKind::Ternary:
+        return op.n_in == 3 && (TernaryOp)op.sub == TernaryOp::Fma &&
+               all_in_1_or_N();
+      case OpKind::Cmp:
+        return op.n_in == 2 && op.sub <= (uint16_t)CmpOp::Ne && all_in_1_or_N();
+      case OpKind::Select:
+        return op.n_in == 3 && all_in_1_or_N();
+      case OpKind::Broadcast:
+        return op.n_in == 1 && is_static_f64(m.in(op, 0)) &&
+               m.type(m.in(op, 0)).size() == 1;
+      case OpKind::Gather: {
+        if (!allow_gather || op.n_in != 2) return false;
+        const ValueId src = m.in(op, 0), idx = m.in(op, 1);
+        if (!is_static_f64(src) || !is_static_f64(idx)) return false;
+        if (m.type(src).size() < 1) return false;
+        if ((op.law & kGatherRun) != 0) {
+          return m.type(idx).size() == 1;
+        }
+        return op.law == 0 && m.type(idx).size() == N;
+      }
+      case OpKind::CallKernel: {
+        if ((KernelCall)op.sub != KernelCall::Forward) return false;
+        const KernelSite& ks = m.site(op.site_id());
+        if (ks.stateful || ks.make_state != nullptr || ks.dyn_lengths != 0 ||
+            !ks.idata.empty())
+          return false;
+        for (int k = 0; k < op.n_in; ++k) {
+          if (I.act(m.in(op, k)) && ((ks.adjoint_mask >> k) & 1u) == 0)
+            return false;
+        }
+        UnaryOp u;
+        BinaryOp bop;
+        if (op.n_in == 1 && kernel_to_unary(ks.opcode, u))
+          return all_in_1_or_N();
+        if (op.n_in == 2 && kernel_to_binary(ks.opcode, bop))
+          return all_in_1_or_N();
+        return false;
+      }
+      default:
+        return false;
+    }
+  };
+
+  int n_fused = 0;
+  std::function<void(RegionId)> process_region = [&](RegionId r) {
+    // First recurse into nested regions.
+    {
+      const std::vector<OpId> snapshot = m.region(r).ops;
+      for (OpId oi : snapshot) {
+        const Op op = m.op(oi);
+        for (int k = 0; k < op.n_regions; ++k) process_region(op.region_id(k));
+      }
+    }
+
+    const std::vector<OpId> orig_ops = m.region(r).ops;
+    const size_t n_ops = orig_ops.size();
+    if (n_ops < 2) return;
+
+    struct FusionPlan {
+      size_t dens_pos;
+      size_t target_pos;
+      int64_t N;
+      std::vector<OpId> cone_ops;  // topological order
+    };
+    std::vector<FusionPlan> plans;
+    std::vector<uint8_t> claimed(n_ops, 0);
+
+    for (size_t di = 0; di < n_ops; ++di) {
+      if (claimed[di]) continue;
+      const OpId dens_oi = orig_ops[di];
+      const Op dop = m.op(dens_oi);
+      if (dop.kind != OpKind::CallKernel ||
+          (KernelCall)dop.sub != KernelCall::Forward ||
+          (dop.flags & (kEffect | kKeepUnread)) != 0 || dop.n_out != 1 ||
+          dop.n_regions != 0)
+        continue;
+      const ValueId dens_out = m.out(dop, 0);
+      if (!is_static_f64(dens_out) || m.type(dens_out).size() != 1) continue;
+      if (total_uses[dens_out.v] != 1) continue;
+
+      const KernelSite& site = m.site(dop.site_id());
+      if (site.stateful || site.make_state != nullptr ||
+          site.dyn_lengths != 0 || !site.idata.empty() ||
+          DensityMode::of(site.variant).elementwise ||
+          !has_stdlib_density_inline(site.opcode))
+        continue;
+
+      // Determine N > 1 from inputs; reject if any input has size 0 or
+      // mismatched size or suppressed adjoint flow.
+      int64_t N = 0;
+      bool inputs_ok = true;
+      for (int k = 0; k < dop.n_in; ++k) {
+        const ValueId u = m.in(dop, k);
+        if (!is_static_f64(u)) {
+          inputs_ok = false;
+          break;
+        }
+        const int64_t sz = m.type(u).size();
+        if (sz == 0) {
+          inputs_ok = false;
+          break;
+        }
+        if (sz > 1) {
+          if (N == 0)
+            N = sz;
+          else if (N != sz) {
+            inputs_ok = false;
+            break;
+          }
+        }
+        if (I.act(u) && ((site.adjoint_mask >> k) & 1u) == 0) {
+          inputs_ok = false;
+          break;
+        }
+      }
+      if (!inputs_ok || N <= 1) continue;
+
+      // Find the sole TargetAdd(dens_out) after di with no intervening
+      // side-effect/throw/TargetAdd ops.
+      size_t target_pos = n_ops;
+      for (size_t j = di + 1; j < n_ops; ++j) {
+        const Op opj = m.op(orig_ops[j]);
+        if (opj.kind == OpKind::TargetAdd && opj.n_in == 1 &&
+            m.in(opj, 0) == dens_out) {
+          target_pos = j;
+          break;
+        }
+        if (has_side_effect_or_throw(opj)) break;
+      }
+      if (target_pos == n_ops || claimed[target_pos]) continue;
+
+      // Walk backward from di - 1 down to 0 collecting a connected cone of
+      // single/internal-use pure elementwise vector ops.
+      std::unordered_map<uint32_t, uint32_t> cone_uses;
+      for (int k = 0; k < dop.n_in; ++k) {
+        const ValueId u = m.in(dop, k);
+        if (m.type(u).size() == N) cone_uses[u.v] += 1;
+      }
+      std::vector<size_t> cone_pos;
+      bool saw_throw_since_dens = false;
+      int non_broadcast = 0;
+      for (size_t j = di; j-- > 0;) {
+        const Op opj = m.op(orig_ops[j]);
+        if (claimed[j]) {
+          if (has_side_effect_or_throw(opj)) saw_throw_since_dens = true;
+          continue;
+        }
+        bool added = false;
+        if (opj.n_out == 1) {
+          const ValueId v = m.out(opj, 0);
+          auto it = cone_uses.find(v.v);
+          if (it != cone_uses.end() && it->second == total_uses[v.v] &&
+              is_fusible_cone_op(opj, N, !saw_throw_since_dens)) {
+            cone_pos.push_back(j);
+            if (opj.kind != OpKind::Broadcast) ++non_broadcast;
+            if (opj.kind == OpKind::Gather) {
+              if (opj.law == 0) {
+                const ValueId idx = m.in(opj, 1);
+                if (m.type(idx).size() == N) cone_uses[idx.v] += 1;
+              }
+            } else {
+              for (int k = 0; k < opj.n_in; ++k) {
+                const ValueId u = m.in(opj, k);
+                if (m.type(u).size() == N) cone_uses[u.v] += 1;
+              }
+            }
+            added = true;
+          }
+        }
+        if (!added && has_side_effect_or_throw(opj))
+          saw_throw_since_dens = true;
+      }
+      if (non_broadcast == 0) continue;
+
+      std::reverse(cone_pos.begin(), cone_pos.end());
+      FusionPlan fp;
+      fp.dens_pos = di;
+      fp.target_pos = target_pos;
+      fp.N = N;
+      for (size_t p : cone_pos) {
+        claimed[p] = 1;
+        fp.cone_ops.push_back(orig_ops[p]);
+      }
+      claimed[di] = 1;
+      claimed[target_pos] = 1;
+      plans.push_back(std::move(fp));
+    }
+
+    if (plans.empty()) return;
+
+    std::unordered_map<size_t, size_t> dens_to_plan;
+    for (size_t k = 0; k < plans.size(); ++k)
+      dens_to_plan[plans[k].dens_pos] = k;
+
+    Builder b(m);
+    m.region(r).ops.clear();
+    for (size_t i = 0; i < n_ops; ++i) {
+      auto pit = dens_to_plan.find(i);
+      if (pit != dens_to_plan.end()) {
+        const FusionPlan& fp = plans[pit->second];
+        const Op dop = m.op(orig_ops[fp.dens_pos]);
+        const KernelSite orig_site = m.site(dop.site_id());
+        const std::vector<ValueId> dens_ins = ins_of(m, dop);
+
+        // Clone a scalar (N == 1) KernelSite for the stdlib density call.
+        KernelSite scalar_site = orig_site;
+        scalar_site.udata = nullptr;
+        const uint32_t scalar_site_id = b.add_site(std::move(scalar_site));
+
+        b.set_region(r);
+        const ValueId lo = b.constant_i32(0);
+        const ValueId hi = b.constant_i32((int32_t)(fp.N - 1));
+        const size_t before_for = m.region(r).ops.size();
+        b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+          std::unordered_map<uint32_t, ValueId> scalar_of;
+          std::unordered_map<uint32_t, ValueId> leaf_extract;
+          auto get_scalar = [&](ValueId v) -> ValueId {
+            auto sit = scalar_of.find(v.v);
+            if (sit != scalar_of.end()) return sit->second;
+            if (m.type(v).size() == 1) return v;
+            auto lit = leaf_extract.find(v.v);
+            if (lit != leaf_extract.end()) return lit->second;
+            const ValueId ex = b.extract(v, {iv});
+            leaf_extract[v.v] = ex;
+            return ex;
+          };
+
+          for (OpId coi : fp.cone_ops) {
+            const Op cop = m.op(coi);
+            const ValueId old_y = m.out(cop, 0);
+            ValueId new_y;
+            switch (cop.kind) {
+              case OpKind::Broadcast:
+                new_y = m.in(cop, 0);
+                break;
+              case OpKind::Unary:
+                new_y = b.unary((UnaryOp)cop.sub, get_scalar(m.in(cop, 0)));
+                break;
+              case OpKind::Binary:
+                new_y = b.binary((BinaryOp)cop.sub, get_scalar(m.in(cop, 0)),
+                                 get_scalar(m.in(cop, 1)));
+                break;
+              case OpKind::Ternary:
+                new_y = b.new_value(Type::scalar());
+                b.emit(OpKind::Ternary, cop.sub,
+                       {get_scalar(m.in(cop, 0)), get_scalar(m.in(cop, 1)),
+                        get_scalar(m.in(cop, 2))},
+                       {new_y}, cop.aux);
+                break;
+              case OpKind::Cmp:
+                new_y = b.cmp((CmpOp)cop.sub, get_scalar(m.in(cop, 0)),
+                              get_scalar(m.in(cop, 1)));
+                break;
+              case OpKind::Select:
+                new_y =
+                    b.select(get_scalar(m.in(cop, 0)), get_scalar(m.in(cop, 1)),
+                             get_scalar(m.in(cop, 2)));
+                break;
+              case OpKind::Gather: {
+                const ValueId src = m.in(cop, 0);
+                const ValueId idx = m.in(cop, 1);
+                if ((cop.law & kGatherRun) != 0) {
+                  const ValueId off_i = b.binary(BinaryOp::IAdd, iv, idx);
+                  new_y = b.extract(src, {off_i});
+                } else {
+                  const ValueId idx_i = get_scalar(idx);
+                  new_y = b.extract(src, {idx_i});
+                }
+                break;
+              }
+              case OpKind::CallKernel: {
+                const KernelSite& ks = m.site(cop.site_id());
+                UnaryOp u;
+                BinaryOp bop;
+                if (cop.n_in == 1 && kernel_to_unary(ks.opcode, u)) {
+                  new_y = b.unary(u, get_scalar(m.in(cop, 0)));
+                } else if (cop.n_in == 2 && kernel_to_binary(ks.opcode, bop)) {
+                  new_y = b.binary(bop, get_scalar(m.in(cop, 0)),
+                                   get_scalar(m.in(cop, 1)));
+                }
+                break;
+              }
+              default:
+                break;
+            }
+            scalar_of[old_y.v] = new_y;
+          }
+
+          std::vector<ValueId> s_ins;
+          s_ins.reserve(dens_ins.size());
+          for (ValueId u : dens_ins) s_ins.push_back(get_scalar(u));
+          const ValueId s_lp =
+              b.call_kernel(scalar_site_id, s_ins, {Type::scalar()})[0];
+          b.target_add(s_lp);
+          return std::vector<ValueId>{};
+        });
+        for (size_t k = before_for; k < m.region(r).ops.size(); ++k) {
+          const OpId oi = m.region(r).ops[k];
+          if (m.op(oi).kind == OpKind::For) {
+            m.or_op_law(oi, kForBlock);
+            if (opt.fp_mode == FpMode::Default && fp.N >= kFoldMinTerms) {
+              for (OpId boi : m.region(m.op(oi).region_id(0)).ops) {
+                if (m.op(boi).kind == OpKind::TargetAdd)
+                  m.or_op_flags(boi, kCompensated);
+              }
+            }
+          }
+        }
+        ++n_fused;
+        continue;
+      }
+      if (claimed[i]) continue;
+      m.region(r).ops.push_back(orig_ops[i]);
+    }
+  };
+
+  process_region(m.functions[fn_idx].body);
+  if (n_fused == 0) return 0;
+
+  PassStats local;
+  PassStats* st = stats ? stats : &local;
+  st->producer_densities_fused += n_fused;
+  if (opt.dce) pass_dce_and_cleanup(m, fn_idx, st);
+  assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
+                        "fuse_producer_density");
+  return n_fused;
+}
+
 int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt, PassStats* stats) {
   const FunctionRole role = m.functions.at(fn_idx).role;

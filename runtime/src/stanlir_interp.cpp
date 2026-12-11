@@ -555,6 +555,7 @@ struct BlockRun {
   int64_t n = 0, lane = -1;
   bool reverse = false;
   bool simd_math = false;
+  std::vector<uint8_t> simd_vals, simd_cells, simd_affine, simd_cint;
   std::vector<int64_t> voff, coff;
   std::vector<double> vbank, cbank;
   std::vector<uint8_t> dead;
@@ -2498,8 +2499,8 @@ void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes,
 
 // Matches rust/stanli_jit/src/lower.rs analyze_block_simd so that full
 // 64-lane blocks call the same stdlib::block_* math functions in both engines.
-bool block_simd_eligible(const Module& m, const Function& fn,
-                         uint32_t body_reg) {
+bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
+                         BlockRun& blk) {
   const Region& body = m.regions[body_reg];
   if (body.ops.empty() || body.ops.size() > 256 || body.args.size() != 1)
     return false;
@@ -2574,8 +2575,10 @@ bool block_simd_eligible(const Module& m, const Function& fn,
     return false;
   };
 
-  std::vector<uint8_t> body_vals(m.types.size(), 0);
-  std::vector<uint8_t> body_cells(m.types.size(), 0);
+  std::vector<uint8_t>& body_vals = blk.simd_vals;
+  std::vector<uint8_t>& body_cells = blk.simd_cells;
+  body_vals.assign(m.types.size(), 0);
+  body_cells.assign(m.types.size(), 0);
   body_vals[iv_val.v] = 1;
   for (OpId oi : body.ops) {
     const Op x = m.op(oi);
@@ -2593,8 +2596,10 @@ bool block_simd_eligible(const Module& m, const Function& fn,
       return false;
   }
 
-  std::vector<uint8_t> is_affine(m.types.size(), 0);
-  std::vector<uint8_t> is_const_int(m.types.size(), 0);
+  std::vector<uint8_t>& is_affine = blk.simd_affine;
+  std::vector<uint8_t>& is_const_int = blk.simd_cint;
+  is_affine.assign(m.types.size(), 0);
+  is_const_int.assign(m.types.size(), 0);
   is_affine[iv_val.v] = 1;
   bool seen_direct_outer = false;
   size_t work = 0;
@@ -2866,7 +2871,7 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
   }
   b.simd_math = !b.reverse && (op.law & kLoopPushTrip) == 0 &&
                 trip >= kBlockLanes &&
-                block_simd_eligible(m_, fn_, op.first_region);
+                block_simd_eligible(m_, fn_, op.first_region, b);
   const int64_t B = kBlockLanes;
   struct Reset {
     Block& b;

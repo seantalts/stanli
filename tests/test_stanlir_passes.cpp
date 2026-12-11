@@ -6798,6 +6798,81 @@ void test_lower_pow_int() {
   }
 }
 
+void test_fuse_producer_density() {
+  // 1) Pure elementwise producer cone feeding a summed vector normal_lpdf
+  //    fuses into one kForBlock For(0..N-1) loop, inlines via
+  //    pass_inline_stdlib_densities, and matches unfused lp & gradients.
+  constexpr int N = 80;
+  auto make_prog = [&](bool extra_use) {
+    return build([&](Builder& b) {
+      const ValueId a = b.param(Type::scalar());
+      const ValueId slope = b.param(Type::scalar());
+      const ValueId sigma = b.param(Type::scalar());
+      const ValueId x = b.data(Type::vec(N), 0);
+      const ValueId y = b.data(Type::vec(N), N);
+      const ValueId prod = b.binary(BinaryOp::Mul, slope, x);
+      const ValueId mu = b.binary(BinaryOp::Add, a, prod);
+      if (extra_use) {
+        b.target_add(b.reduce(ReduceOp::Sum, mu));
+      }
+      KernelSite ks;
+      const DensityMode dm{0b110, false, false};
+      if (!bind_kernel_site(OP_NORMAL_LPDF, dm.byte(), {N, N, 1}, 1, {},
+                            nullptr, &ks))
+        throw std::logic_error("missing OP_NORMAL_LPDF kernel");
+      ks.adjoint_mask = dm.active;
+      const uint32_t sid = b.add_site(std::move(ks));
+      const ValueId lp =
+          b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+  };
+  std::vector<double> data(2 * N);
+  for (int i = 0; i < N; ++i) {
+    data[i] = -1.0 + 0.025 * i;
+    data[N + i] = 0.5 + 0.04 * i + ((i % 3) - 1) * 0.2;
+  }
+
+  {
+    Prog base = make_prog(false);
+    base.m.data_pool = data;
+    Prog opt = base;
+    PassOptions po;
+    PassStats st;
+    const int fused = pass_fuse_producer_density(opt.m, opt.fn, po, &st);
+    expect_count("fuse_producer_density fused 1 site", fused, 1);
+    expect_count("fuse_producer_density stats", st.producer_densities_fused, 1);
+    bool has_block_for = false;
+    for (OpId oi : opt.m.region(opt.m.functions[opt.fn].body).ops) {
+      const ir::Op o = opt.m.op(oi);
+      if (o.kind == OpKind::For && (o.law & kForBlock)) has_block_for = true;
+    }
+    expect_true("fuse_producer_density emitted kForBlock For", has_block_for);
+    const int inlined = pass_inline_stdlib_densities(opt.m, opt.fn, po, &st);
+    expect_true("inline_stdlib_densities inlined fused scalar site",
+                inlined >= 1);
+    expect_count("0 CallKernel left after fuse+inline",
+                 count_in(opt.m, opt.m.functions[opt.fn].body,
+                          OpKind::CallKernel, -1, true),
+                 0);
+    check_parity("fuse_producer_density normal_lpdf", base, opt,
+                 {{0.3, 1.4, 0.8}, {-0.5, 0.7, 1.9}}, 1e-11, false);
+    check_parity("fuse_producer_density normal_lpdf jit", base, opt,
+                 {{0.3, 1.4, 0.8}, {-0.5, 0.7, 1.9}}, 1e-11, true);
+    check_parity("fuse_producer_density interp==jit bits", opt, opt,
+                 {{0.3, 1.4, 0.8}, {-0.5, 0.7, 1.9}}, 0.0, true);
+  }
+
+  // 2) External use of mu prevents fusing mu (cone has 0 fusible ops).
+  {
+    Prog p = make_prog(true);
+    p.m.data_pool = data;
+    PassOptions po;
+    const int fused = pass_fuse_producer_density(p.m, p.fn, po);
+    expect_count("fuse_producer_density skips external-use cone", fused, 0);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -6880,6 +6955,7 @@ int main() {
       {"licm_reject_hoisting", test_licm_reject_hoisting},
       {"hoist_unary_past_gather", test_hoist_unary_past_gather},
       {"lower_pow_int", test_lower_pow_int},
+      {"fuse_producer_density", test_fuse_producer_density},
   };
   for (const auto& c : cases) {
     const int before = failures;
