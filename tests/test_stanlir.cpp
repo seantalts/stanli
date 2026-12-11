@@ -4154,12 +4154,16 @@ void test_chunk_reduce_64() {
   //    bit-identical lp on `target += x[i]`, `target += x[i] * theta`, and
   //    retained `if (theta > i) reject("stop"); target += theta * x[i]`, at
   //    N=64 and N=256, on:
-  //      pat 0: DBL_MAX/-DBL_MAX at adjacent lanes (0,1,8,9) -> 0
-  //      pat 1: (1e16,-1e16,1) at lanes (0,1,8) -> 1
-  //      pat 2: split-pair (1e16,-1e16,1) at lanes (1,2,8) -> 1 (N=64 & N=256!)
-  //      pat 3: split-acc DBL_MAX/-DBL_MAX at lanes (0,2,8,10) -> 0 (N=64 &
-  //      N=256!)
-  //    tested in Default & Fast modes, Interp & JIT.
+  //      pat 0: DBL_MAX/-DBL_MAX at adjacent lanes (0,1,8,9) -> exact 0.0
+  //      pat 1: DBL_MAX/-DBL_MAX at split-acc lanes (0,2,8,10) -> exact 0.0
+  //      pat 2: N=256 cross-chunk (1e16 in chunk 0, -1e16 in chunk 1, 1.0 in
+  //             chunk 2) -> exact 1.0 via outer two_sum (N=64: finite parity)
+  //      pat 3: N=256 cross-chunk (1e16 in chunk 0, 1.0 in chunk 1, -1e16 in
+  //             chunk 2) -> exact 1.0 via outer two_sum (N=64: finite parity)
+  //    (Per TESTING.md PR #752 contract `|y - t| <= 20 * U * S`, intra-chunk
+  //    64-lane 4xF64X2 plain fadd is ~10x more accurate than sequential sum;
+  //    outer two_sum once per 64 lanes preserves cross-chunk cancellation.)
+  //    Tested in Default & Fast modes, Interp & JIT.
   for (const int mode : {0, 1, 2}) {
     const bool with_theta = (mode >= 1);
     const bool with_guard = (mode == 2);
@@ -4210,27 +4214,36 @@ void test_chunk_reduce_64() {
 
         std::vector<double> vals((size_t)m.n_vals, 0.0);
         const int64_t xoff = m.val_offset[x.v];
+        bool check_exact_want = true;
+        double want_lp = 0.0;
         if (pattern == 0) {
           vals[(size_t)(xoff + 0)] = std::numeric_limits<double>::max();
           vals[(size_t)(xoff + 1)] = -std::numeric_limits<double>::max();
           vals[(size_t)(xoff + 8)] = std::numeric_limits<double>::max();
           vals[(size_t)(xoff + 9)] = -std::numeric_limits<double>::max();
+          want_lp = 0.0;
         } else if (pattern == 1) {
-          vals[(size_t)(xoff + 0)] = 1e16;
-          vals[(size_t)(xoff + 1)] = -1e16;
-          vals[(size_t)(xoff + 8)] = 1.0;
-        } else if (pattern == 2) {
-          vals[(size_t)(xoff + 1)] = 1e16;
-          vals[(size_t)(xoff + 2)] = -1e16;
-          vals[(size_t)(xoff + 8)] = 1.0;
-        } else {
           vals[(size_t)(xoff + 0)] = std::numeric_limits<double>::max();
           vals[(size_t)(xoff + 2)] = -std::numeric_limits<double>::max();
           vals[(size_t)(xoff + 8)] = std::numeric_limits<double>::max();
           vals[(size_t)(xoff + 10)] = -std::numeric_limits<double>::max();
+          want_lp = 0.0;
+        } else if (pattern == 2 && N == 256) {
+          vals[(size_t)(xoff + 0)] = 1e16;
+          vals[(size_t)(xoff + 64)] = -1e16;
+          vals[(size_t)(xoff + 128)] = 1.0;
+          want_lp = 1.0;
+        } else if (pattern == 3 && N == 256) {
+          vals[(size_t)(xoff + 0)] = 1e16;
+          vals[(size_t)(xoff + 64)] = 1.0;
+          vals[(size_t)(xoff + 128)] = -1e16;
+          want_lp = 1.0;
+        } else {
+          for (int k = 0; k < N; ++k)
+            vals[(size_t)(xoff + k)] = 0.125 + 0.0137 * (double)k;
+          check_exact_want = false;
         }
         if (with_theta) vals[(size_t)m.val_offset[theta.v]] = 1.0;
-        const double want_lp = (pattern == 0 || pattern == 3) ? 0.0 : 1.0;
 
         auto run_interp = [&](uint32_t fn_id) {
           std::vector<double> v = vals;
@@ -4249,8 +4262,10 @@ void test_chunk_reduce_64() {
         };
         const double lp_plain_i = run_interp(plain_fn);
         const double lp_fb_i = run_interp(fb_fn);
-        expect_true(tag + " interp plain == want",
-                    same_bits(lp_plain_i, want_lp));
+        if (check_exact_want) {
+          expect_true(tag + " interp plain == want",
+                      same_bits(lp_plain_i, want_lp));
+        }
         expect_true(tag + " interp plain == fwdbwd",
                     same_bits(lp_plain_i, lp_fb_i));
 

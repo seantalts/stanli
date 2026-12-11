@@ -676,77 +676,58 @@ inline void fold_add(double& c, double x, double& e) {
   c = s;
 }
 
-// Canonical 64-lane adjacent-pair 4-way compensated (Knuth two_sum) tree
-// reduction, matching `chunk_reduce_64_comp_src` in
-// rust/stanli_jit/src/lower.rs bit-for-bit. Used for ALL kForChunkReduce
-// reductions (both kCompensated and uncompensated) so split-pair cancellation
-// like [1e16, -1e16, 1] at arbitrary lanes is preserved even at N=64.
+// Canonical 64-lane 4xF64X2 plain fadd tree reduction, matching
+// `chunk_reduce_64_plain_src` / `combine_plain_4x2` in
+// rust/stanli_jit/src/lower.rs bit-for-bit.
+// Per the PR #752 accuracy contract (`|y - t| <= 20 * U * S`), intra-chunk
+// 64-lane 4xF64X2 fadd (depth 10) is ~10x more accurate than CmdStan's
+// sequential sum, while outer Knuth two_sum once per 64-lane chunk (when
+// kCompensated) keeps cross-chunk error O(1) independent of N. Any intermediate
+// overflow/Inf/NaN stays non-finite through pure fadd and triggers the cold
+// sequential scalar-order fallback in try_chunk_reduce_block.
 // Explicitly non-reassociated scalar ops (no FMA contraction / reassociation).
-struct ChunkCompSum {
-  double s;
-  double e;
-};
-
-inline ChunkCompSum chunk_reduce_64_comp_tree(const double* buf) {
+inline double chunk_reduce_64_plain(const double* buf) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
   double s[8] = {-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0};
-  double e[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-  auto step = [](double& sv, double& ev, double x) {
-    const double ns = sv + x;
-    ev += two_sum_error(sv, x, ns);
-    sv = ns;
-  };
   for (int k = 0; k < 64; k += 8) {
-    for (int j = 0; j < 8; ++j) step(s[j], e[j], buf[k + j]);
+    for (int j = 0; j < 8; ++j) s[j] += buf[k + j];
   }
-  auto combine = [](double sa, double ea, double sb, double eb, double& so,
-                    double& eo) {
-    const double sc = sa + sb;
-    eo = (ea + eb) + two_sum_error(sa, sb, sc);
-    so = sc;
-  };
-  double s02, e02, s13, e13, s46, e46, s57, e57;
-  combine(s[0], e[0], s[2], e[2], s02, e02);
-  combine(s[1], e[1], s[3], e[3], s13, e13);
-  combine(s[4], e[4], s[6], e[6], s46, e46);
-  combine(s[5], e[5], s[7], e[7], s57, e57);
-  double sl0, el0, sl1, el1, cs, ce;
-  combine(s02, e02, s46, e46, sl0, el0);
-  combine(s13, e13, s57, e57, sl1, el1);
-  combine(sl0, el0, sl1, el1, cs, ce);
-  return {cs, ce};
+  const double s02 = s[0] + s[2];
+  const double s13 = s[1] + s[3];
+  const double s46 = s[4] + s[6];
+  const double s57 = s[5] + s[7];
+  const double sl0 = s02 + s46;
+  const double sl1 = s13 + s57;
+  return sl0 + sl1;
 }
 
-// Combine a 64-lane chunk sum into a compensated (dst, dst_comp) pair.
-// Returns false if the combined sum is non-finite (overflow / Inf / NaN),
-// signaling the caller to fall back to exact 64-lane scalar order.
-inline bool try_combine_chunk_comp(double dst, double dst_comp, ChunkCompSum c,
+// Combine a 64-lane chunk sum into a compensated (dst, dst_comp) pair via one
+// outer Knuth two_sum. Returns false if the combined sum is non-finite
+// (overflow / Inf / NaN), signaling the caller to fall back to exact 64-lane
+// scalar order.
+inline bool try_combine_chunk_comp(double dst, double dst_comp, double cs,
                                    double& out_dst, double& out_comp) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
-  const double ns = dst + c.s;
+  const double ns = dst + cs;
   if (!std::isfinite(ns)) return false;
   out_dst = ns;
-  out_comp = (dst_comp + two_sum_error(dst, c.s, ns)) + c.e;
+  out_comp = dst_comp + two_sum_error(dst, cs, ns);
   return true;
 }
 
-// Combine a 64-lane chunk sum into an uncompensated scalar destination,
-// preserving two_sum cancellation via `two_sum(dst, c.s) + c.e`.
-// Returns false if either intermediate or final sum is non-finite.
-inline bool try_combine_chunk_plain(double dst, ChunkCompSum c,
-                                    double& out_dst) {
+// Combine a 64-lane chunk sum into an uncompensated scalar destination via
+// plain addition. Returns false if the combined sum is non-finite.
+inline bool try_combine_chunk_plain(double dst, double cs, double& out_dst) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
-  const double ns = dst + c.s;
+  const double ns = dst + cs;
   if (!std::isfinite(ns)) return false;
-  const double res = ns + (two_sum_error(dst, c.s, ns) + c.e);
-  if (!std::isfinite(res)) return false;
-  out_dst = res;
+  out_dst = ns;
   return true;
 }
 
@@ -2636,7 +2617,7 @@ bool ExecT<kBlk, kProf>::try_chunk_reduce_block(ExecT<true, kProf>& lanes) {
       }
     }
     if (any_taken) {
-      const ChunkCompSum cs = chunk_reduce_64_comp_tree(buf);
+      const double cs = chunk_reduce_64_plain(buf);
       if (t.fold) {
         if (!try_combine_chunk_comp(tent_lp, tent_lp_comp, cs, tent_lp,
                                     tent_lp_comp))
@@ -2679,7 +2660,7 @@ bool ExecT<kBlk, kProf>::try_chunk_reduce_block(ExecT<true, kProf>& lanes) {
         }
         if (any_taken) {
           Block::TentCell& tc = get_cell(r.cell, r.comp);
-          const ChunkCompSum cs = chunk_reduce_64_comp_tree(buf);
+          const double cs = chunk_reduce_64_plain(buf);
           if (r.comp) {
             if (!try_combine_chunk_comp(tc.s, tc.e, cs, tc.s, tc.e))
               return false;
@@ -2716,7 +2697,7 @@ bool ExecT<kBlk, kProf>::try_chunk_reduce_block(ExecT<true, kProf>& lanes) {
           }
           if (any_taken) {
             Block::TentCell& tc = get_cell(cell, comp);
-            const ChunkCompSum cs = chunk_reduce_64_comp_tree(buf);
+            const double cs = chunk_reduce_64_plain(buf);
             if (comp) {
               if (!try_combine_chunk_comp(tc.s, tc.e, cs, tc.s, tc.e))
                 return false;
