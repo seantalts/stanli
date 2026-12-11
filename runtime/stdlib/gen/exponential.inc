@@ -299,17 +299,17 @@ struct exponential_lpdf_family {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v5[kB];
-    [[maybe_unused]] alignas(64) double a5[kB] = {};
     (void)gb;
     block_log(xb[1], v5, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
+      [[maybe_unused]] double a5 = 0.0;
       [[maybe_unused]] double v7 = 0.0;
       [[maybe_unused]] double v8 = 0.0;
       lpb[i] = v5[i];
-      if constexpr (kGrad) a5[i] += 1.0;
+      if constexpr (kGrad) a5 += 1.0;
       if constexpr (kGrad) v7 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[1][i]);
-      if constexpr (kGrad) v8 = ir::binary_value_of<(ir::BinaryOp)2>(a5[i], v7);
+      if constexpr (kGrad) v8 = ir::binary_value_of<(ir::BinaryOp)2>(a5, v7);
       if constexpr (kGrad) gb[1][i] += v8;
     }
   }

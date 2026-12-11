@@ -346,7 +346,8 @@ inline void binary_pullback(BinaryOp op, uint8_t law, double a, double b,
 
 // The four above for an op known at compile time (the emitted kernels of
 // runtime/stdlib): the same functions, inlined with their switch folded, so
-// that a loop of them vectorizes; GCC does not inline the switch by itself.
+// that a loop of them vectorizes; GCC stops inlining the full switch once a
+// translation unit grows, so the cheap arithmetic ops dispatch by if constexpr.
 #if defined(__GNUC__) && !defined(__clang__)
 #define STANLI_FOLD_OP [[gnu::always_inline, gnu::flatten]]
 #else
@@ -354,22 +355,68 @@ inline void binary_pullback(BinaryOp op, uint8_t law, double a, double b,
 #endif
 template <UnaryOp op>
 STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
-  return unary_value(op, aux, x);
+  if constexpr (op == UnaryOp::Neg)
+    return -x;
+  else if constexpr (op == UnaryOp::Fabs)
+    return std::fabs(x);
+  else if constexpr (op == UnaryOp::Inv)
+    return 1.0 / x;
+  else if constexpr (op == UnaryOp::Square)
+    return x * x;
+  else
+    return unary_value(op, aux, x);
 }
 template <UnaryOp op>
 STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
                                              double t, double& acc) {
-  unary_pullback(op, aux, x, y, t, acc);
+  if constexpr (op == UnaryOp::Neg)
+    acc -= t;
+  else if constexpr (op == UnaryOp::Exp)
+    acc += t * y;
+  else if constexpr (op == UnaryOp::Log)
+    acc += t / x;
+  else if constexpr (op == UnaryOp::Log1p)
+    acc += t / (1.0 + x);
+  else if constexpr (op == UnaryOp::Square)
+    acc += t * 2.0 * x;
+  else if constexpr (op == UnaryOp::Fabs)
+    fabs_rule(t, x, acc);
+  else
+    unary_pullback(op, aux, x, y, t, acc);
 }
 template <BinaryOp op>
 STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
-  return binary_value(op, a, b);
+  if constexpr (op == BinaryOp::Add)
+    return a + b;
+  else if constexpr (op == BinaryOp::Sub)
+    return a - b;
+  else if constexpr (op == BinaryOp::Mul)
+    return a * b;
+  else if constexpr (op == BinaryOp::Div)
+    return a / b;
+  else if constexpr (op == BinaryOp::Fmax)
+    return std::fmax(a, b);
+  else if constexpr (op == BinaryOp::Fmin)
+    return std::fmin(a, b);
+  else
+    return binary_value(op, a, b);
 }
 template <BinaryOp op>
 STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
                                               double y, double t, double& ca,
                                               double& cb) {
-  binary_pullback(op, law, a, b, y, t, ca, cb);
+  if constexpr (op == BinaryOp::Add) {
+    ca += t;
+    cb += t;
+  } else if constexpr (op == BinaryOp::Sub) {
+    ca += t;
+    cb -= t;
+  } else if constexpr (op == BinaryOp::Mul) {
+    ca += t * b;
+    cb += t * a;
+  } else {
+    binary_pullback(op, law, a, b, y, t, ca, cb);
+  }
 }
 #undef STANLI_FOLD_OP
 

@@ -1179,17 +1179,17 @@ struct pareto_type_2_lpdf_family {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double a9[kB] = {};
     (void)gb;
     block_log(xb[3], v9, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
+      [[maybe_unused]] double a9 = 0.0;
       [[maybe_unused]] double v11 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
       lpb[i] = v9[i];
-      if constexpr (kGrad) a9[i] += 1.0;
+      if constexpr (kGrad) a9 += 1.0;
       if constexpr (kGrad) v11 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[3][i]);
-      if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(a9[i], v11);
+      if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(a9, v11);
       if constexpr (kGrad) gb[3][i] += v12;
     }
   }
@@ -1424,18 +1424,18 @@ struct pareto_type_2_lpdf_family {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
-    [[maybe_unused]] alignas(64) double a10[kB] = {};
     (void)gb;
     block_log(xb[2], v9, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
+      [[maybe_unused]] double a10 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
       [[maybe_unused]] double v13 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
       const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
       lpb[i] = v10;
-      if constexpr (kGrad) a10[i] += 1.0;
-      if constexpr (kGrad) v12 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a10[i]);
+      if constexpr (kGrad) a10 += 1.0;
+      if constexpr (kGrad) v12 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a10);
       if constexpr (kGrad) v13 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[2][i]);
       if constexpr (kGrad) v15 = ir::binary_value_of<(ir::BinaryOp)2>(v12, v13);
       if constexpr (kGrad) gb[2][i] += v15;
@@ -1907,12 +1907,12 @@ struct pareto_type_2_lpdf_family {
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double v10[kB];
-    [[maybe_unused]] alignas(64) double a12[kB] = {};
     (void)gb;
     block_log(xb[3], v9, nb);
     block_log(xb[2], v10, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
+      [[maybe_unused]] double a12 = 0.0;
       [[maybe_unused]] double v14 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
       [[maybe_unused]] double v16 = 0.0;
@@ -1921,11 +1921,11 @@ struct pareto_type_2_lpdf_family {
       const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10[i]);
       const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(v9[i], v11);
       lpb[i] = v12;
-      if constexpr (kGrad) a12[i] += 1.0;
-      if constexpr (kGrad) v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a12[i]);
+      if constexpr (kGrad) a12 += 1.0;
+      if constexpr (kGrad) v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a12);
       if constexpr (kGrad) v15 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[2][i]);
       if constexpr (kGrad) v16 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[3][i]);
-      if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(a12[i], v16);
+      if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(a12, v16);
       if constexpr (kGrad) gb[3][i] += v17;
       if constexpr (kGrad) v19 = ir::binary_value_of<(ir::BinaryOp)2>(v14, v15);
       if constexpr (kGrad) gb[2][i] += v19;

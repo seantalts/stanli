@@ -261,15 +261,15 @@ struct uniform_lpdf_family {
     (void)act;
     [[maybe_unused]] alignas(64) double v7[kB];
     [[maybe_unused]] alignas(64) double v8[kB];
-    [[maybe_unused]] alignas(64) double a9[kB] = {};
     (void)gb;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
+      [[maybe_unused]] double a9 = 0.0;
       [[maybe_unused]] double v11 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
       v7[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[2][i], xb[1][i]);
-      if constexpr (kGrad) a9[i] += 1.0;
-      if constexpr (kGrad) v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9[i]);
+      if constexpr (kGrad) a9 += 1.0;
+      if constexpr (kGrad) v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9);
       if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)3>(v11, v7[i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[2][i], xb[1][i], v7[i], v12, gb[2][i], gb[1][i]);
     }
@@ -332,15 +332,15 @@ struct uniform_lpdf_family {
     (void)act;
     [[maybe_unused]] alignas(64) double v7[kB];
     [[maybe_unused]] alignas(64) double v8[kB];
-    [[maybe_unused]] alignas(64) double a9[kB] = {};
     (void)gb;
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
+      [[maybe_unused]] double a9 = 0.0;
       [[maybe_unused]] double v11 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
       v7[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[2][i], xb[1][i]);
-      if constexpr (kGrad) a9[i] += 1.0;
-      if constexpr (kGrad) v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9[i]);
+      if constexpr (kGrad) a9 += 1.0;
+      if constexpr (kGrad) v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9);
       if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)3>(v11, v7[i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[2][i], xb[1][i], v7[i], v12, gb[2][i], gb[1][i]);
     }
