@@ -50,7 +50,7 @@ functions {
     // and multiplying p * (1 + c) keeps p = +inf with c = 0 at -inf rather
     // than NaN. At y = 0 the remainder is 0 and fmax avoids dividing by 0.
     real z = y / sigma;
-    real c = alpha * fma(-z, sigma, y) * inv(fmax(y, 4.9406564584124654e-324));
+    real c = alpha * (fma(-z, sigma, y) / fmax(y, 4.9406564584124654e-324));
     real p = pow(z, alpha);
     return -p * (1.0 + fmin(fmax(c, -0.5), 0.5));
   }

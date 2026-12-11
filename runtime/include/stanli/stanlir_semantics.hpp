@@ -68,74 +68,156 @@ inline double contracted_fma(double a, double b, double c) {
 #endif
 }
 
+// Each operator's value and pullback is defined once in the compile-time
+// templates below (which the emitted kernels of runtime/stdlib call directly
+// so loops vectorize without switch overhead); the dynamic functions dispatch
+// to them.
+#if defined(__GNUC__) && !defined(__clang__)
+#define STANLI_FOLD_OP [[gnu::always_inline, gnu::flatten]]
+#else
+#define STANLI_FOLD_OP [[gnu::always_inline]]
+#endif
+
+template <UnaryOp op>
+STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
+  if constexpr (op == UnaryOp::Neg) {
+    return -x;
+  } else if constexpr (op == UnaryOp::Exp) {
+    return std::exp(x);
+  } else if constexpr (op == UnaryOp::Log) {
+    return std::log(x);
+  } else if constexpr (op == UnaryOp::Log1p) {
+    return aux == kLog1pChecked ? stan::math::log1p(x) : std::log1p(x);
+  } else if constexpr (op == UnaryOp::Expm1) {
+    return std::expm1(x);
+  } else if constexpr (op == UnaryOp::Sin) {
+    return std::sin(x);
+  } else if constexpr (op == UnaryOp::Cos) {
+    return std::cos(x);
+  } else if constexpr (op == UnaryOp::Tan) {
+    return std::tan(x);
+  } else if constexpr (op == UnaryOp::Sqrt) {
+    return std::sqrt(x);
+  } else if constexpr (op == UnaryOp::Square) {
+    return x * x;
+  } else if constexpr (op == UnaryOp::Fabs) {
+    return std::fabs(x);
+  } else if constexpr (op == UnaryOp::Tanh) {
+    return std::tanh(x);
+  } else if constexpr (op == UnaryOp::Sinh) {
+    return std::sinh(x);
+  } else if constexpr (op == UnaryOp::Cosh) {
+    return std::cosh(x);
+  } else if constexpr (op == UnaryOp::Atan) {
+    return std::atan(x);
+  } else if constexpr (op == UnaryOp::Asin) {
+    return std::asin(x);
+  } else if constexpr (op == UnaryOp::Acos) {
+    return std::acos(x);
+  } else if constexpr (op == UnaryOp::Lgamma) {
+    return stan::math::lgamma(x);
+  } else if constexpr (op == UnaryOp::Erf) {
+    return std::erf(x);
+  } else if constexpr (op == UnaryOp::Erfc) {
+    return std::erfc(x);
+  } else if constexpr (op == UnaryOp::Floor) {
+    return std::floor(x);
+  } else if constexpr (op == UnaryOp::Ceil) {
+    return std::ceil(x);
+  } else if constexpr (op == UnaryOp::Trunc) {
+    return std::trunc(x);
+  } else if constexpr (op == UnaryOp::Round) {
+    return std::round(x);
+  } else if constexpr (op == UnaryOp::Inv) {
+    return 1.0 / x;
+  } else if constexpr (op == UnaryOp::InvLogit) {
+    return stan::math::inv_logit(x);
+  } else if constexpr (op == UnaryOp::Logit) {
+    return stan::math::logit(x);
+  } else if constexpr (op == UnaryOp::INeg) {
+    return (double)int_negate(to_int(x));
+  } else if constexpr (op == UnaryOp::Not) {
+    return x == 0.0 ? 1.0 : 0.0;
+  } else if constexpr (op == UnaryOp::Log1m) {
+    return special_value(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0);
+  } else if constexpr (op == UnaryOp::IAbs) {
+    const int v = to_int(x);
+    return (double)(v < 0 ? -v : v);
+  } else if constexpr (op == UnaryOp::Table) {
+    return table_value(aux, x);
+  } else {
+    (void)aux;
+    (void)x;
+    throw std::logic_error("StanLIR: bad unary op");
+  }
+}
+
 inline double unary_value(UnaryOp op, uint32_t aux, double x) {
   switch (op) {
     case UnaryOp::Neg:
-      return -x;
+      return unary_value_of<UnaryOp::Neg>(aux, x);
     case UnaryOp::Exp:
-      return std::exp(x);
+      return unary_value_of<UnaryOp::Exp>(aux, x);
     case UnaryOp::Log:
-      return std::log(x);
+      return unary_value_of<UnaryOp::Log>(aux, x);
     case UnaryOp::Log1p:
-      return aux == kLog1pChecked ? stan::math::log1p(x) : std::log1p(x);
+      return unary_value_of<UnaryOp::Log1p>(aux, x);
     case UnaryOp::Expm1:
-      return std::expm1(x);
+      return unary_value_of<UnaryOp::Expm1>(aux, x);
     case UnaryOp::Sin:
-      return std::sin(x);
+      return unary_value_of<UnaryOp::Sin>(aux, x);
     case UnaryOp::Cos:
-      return std::cos(x);
+      return unary_value_of<UnaryOp::Cos>(aux, x);
     case UnaryOp::Tan:
-      return std::tan(x);
+      return unary_value_of<UnaryOp::Tan>(aux, x);
     case UnaryOp::Sqrt:
-      return std::sqrt(x);
+      return unary_value_of<UnaryOp::Sqrt>(aux, x);
     case UnaryOp::Square:
-      return x * x;
+      return unary_value_of<UnaryOp::Square>(aux, x);
     case UnaryOp::Fabs:
-      return std::fabs(x);
+      return unary_value_of<UnaryOp::Fabs>(aux, x);
     case UnaryOp::Tanh:
-      return std::tanh(x);
+      return unary_value_of<UnaryOp::Tanh>(aux, x);
     case UnaryOp::Sinh:
-      return std::sinh(x);
+      return unary_value_of<UnaryOp::Sinh>(aux, x);
     case UnaryOp::Cosh:
-      return std::cosh(x);
+      return unary_value_of<UnaryOp::Cosh>(aux, x);
     case UnaryOp::Atan:
-      return std::atan(x);
+      return unary_value_of<UnaryOp::Atan>(aux, x);
     case UnaryOp::Asin:
-      return std::asin(x);
+      return unary_value_of<UnaryOp::Asin>(aux, x);
     case UnaryOp::Acos:
-      return std::acos(x);
+      return unary_value_of<UnaryOp::Acos>(aux, x);
     case UnaryOp::Lgamma:
-      return stan::math::lgamma(x);
+      return unary_value_of<UnaryOp::Lgamma>(aux, x);
     case UnaryOp::Erf:
-      return std::erf(x);
+      return unary_value_of<UnaryOp::Erf>(aux, x);
     case UnaryOp::Erfc:
-      return std::erfc(x);
+      return unary_value_of<UnaryOp::Erfc>(aux, x);
     case UnaryOp::Floor:
-      return std::floor(x);
+      return unary_value_of<UnaryOp::Floor>(aux, x);
     case UnaryOp::Ceil:
-      return std::ceil(x);
+      return unary_value_of<UnaryOp::Ceil>(aux, x);
     case UnaryOp::Trunc:
-      return std::trunc(x);
+      return unary_value_of<UnaryOp::Trunc>(aux, x);
     case UnaryOp::Round:
-      return std::round(x);
+      return unary_value_of<UnaryOp::Round>(aux, x);
     case UnaryOp::Inv:
-      return 1.0 / x;
+      return unary_value_of<UnaryOp::Inv>(aux, x);
     case UnaryOp::InvLogit:
-      return stan::math::inv_logit(x);
+      return unary_value_of<UnaryOp::InvLogit>(aux, x);
     case UnaryOp::Logit:
-      return stan::math::logit(x);
+      return unary_value_of<UnaryOp::Logit>(aux, x);
     case UnaryOp::INeg:
-      return (double)int_negate(to_int(x));
+      return unary_value_of<UnaryOp::INeg>(aux, x);
     case UnaryOp::Not:
-      return x == 0.0 ? 1.0 : 0.0;
+      return unary_value_of<UnaryOp::Not>(aux, x);
     case UnaryOp::Log1m:
-      return special_value(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0);
-    case UnaryOp::IAbs: {
-      const int v = to_int(x);
-      return (double)(v < 0 ? -v : v);
-    }
+      return unary_value_of<UnaryOp::Log1m>(aux, x);
+    case UnaryOp::IAbs:
+      return unary_value_of<UnaryOp::IAbs>(aux, x);
     case UnaryOp::Table:
-      return table_value(aux, x);
+      return unary_value_of<UnaryOp::Table>(aux, x);
     case UnaryOp::Count_:
       break;
   }
@@ -146,275 +228,265 @@ inline double unary_value(UnaryOp op, uint32_t aux, double x) {
 // that StanLIR and the graph kernel agree bitwise (Inv, Expm1, Erf, Erfc,
 // Atan, Asin and Acos group their arithmetic differently from the textbook
 // form).
+template <UnaryOp op>
+STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
+                                             double t, double& acc) {
+  (void)aux;
+  (void)x;
+  (void)y;
+  (void)t;
+  (void)acc;
+  if constexpr (op == UnaryOp::Neg) {
+    acc -= t;
+  } else if constexpr (op == UnaryOp::Exp) {
+    acc += t * y;
+  } else if constexpr (op == UnaryOp::Log) {
+    acc += t / x;
+  } else if constexpr (op == UnaryOp::Log1p) {
+    acc += t / (1.0 + x);
+  } else if constexpr (op == UnaryOp::Expm1) {
+    table_pullback(OP_EXPM1, x, y, t, acc);
+  } else if constexpr (op == UnaryOp::Sin) {
+    acc += t * std::cos(x);
+  } else if constexpr (op == UnaryOp::Cos) {
+    acc += t * -std::sin(x);
+  } else if constexpr (op == UnaryOp::Tan) {
+    acc += t * (1.0 + y * y);
+  } else if constexpr (op == UnaryOp::Sqrt) {
+    if (y != 0.0) acc += t / (2.0 * y);
+  } else if constexpr (op == UnaryOp::Square) {
+    acc += t * 2.0 * x;
+  } else if constexpr (op == UnaryOp::Fabs) {
+    fabs_rule(t, x, acc);
+  } else if constexpr (op == UnaryOp::Tanh) {
+    const double ch = std::cosh(x);
+    acc += t / (ch * ch);
+  } else if constexpr (op == UnaryOp::Sinh) {
+    acc += t * std::cosh(x);
+  } else if constexpr (op == UnaryOp::Cosh) {
+    acc += t * std::sinh(x);
+  } else if constexpr (op == UnaryOp::Atan) {
+    table_pullback(OP_ATAN, x, y, t, acc);
+  } else if constexpr (op == UnaryOp::Asin) {
+    table_pullback(OP_ASIN, x, y, t, acc);
+  } else if constexpr (op == UnaryOp::Acos) {
+    table_pullback(OP_ACOS, x, y, t, acc);
+  } else if constexpr (op == UnaryOp::Lgamma) {
+    acc += t * stan::math::digamma(x);
+  } else if constexpr (op == UnaryOp::Erf) {
+    table_pullback(OP_ERF, x, y, t, acc);
+  } else if constexpr (op == UnaryOp::Erfc) {
+    table_pullback(OP_ERFC, x, y, t, acc);
+  } else if constexpr (op == UnaryOp::Inv) {
+    table_pullback(OP_INV, x, y, t, acc);
+  } else if constexpr (op == UnaryOp::Log1m) {
+    double adj[3] = {acc, 0.0, 0.0};
+    special_pullback(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0, y, t, adj);
+    acc = adj[0];
+  } else if constexpr (op == UnaryOp::Table) {
+    table_pullback(aux, x, y, t, acc);
+  } else if constexpr (op == UnaryOp::InvLogit) {
+    acc += t * logistic_slope(x, y);
+  } else if constexpr (op == UnaryOp::Logit) {
+    acc += t / (x - x * x);
+  }
+}
+
 inline void unary_pullback(UnaryOp op, uint32_t aux, double x, double y,
                            double t, double& acc) {
   switch (op) {
     case UnaryOp::Neg:
-      acc -= t;
+      unary_pullback_of<UnaryOp::Neg>(aux, x, y, t, acc);
       break;
     case UnaryOp::Exp:
-      acc += t * y;
+      unary_pullback_of<UnaryOp::Exp>(aux, x, y, t, acc);
       break;
     case UnaryOp::Log:
-      acc += t / x;
+      unary_pullback_of<UnaryOp::Log>(aux, x, y, t, acc);
       break;
     case UnaryOp::Log1p:
-      acc += t / (1.0 + x);
+      unary_pullback_of<UnaryOp::Log1p>(aux, x, y, t, acc);
       break;
     case UnaryOp::Expm1:
-      table_pullback(OP_EXPM1, x, y, t, acc);
+      unary_pullback_of<UnaryOp::Expm1>(aux, x, y, t, acc);
       break;
     case UnaryOp::Sin:
-      acc += t * std::cos(x);
+      unary_pullback_of<UnaryOp::Sin>(aux, x, y, t, acc);
       break;
     case UnaryOp::Cos:
-      acc += t * -std::sin(x);
+      unary_pullback_of<UnaryOp::Cos>(aux, x, y, t, acc);
       break;
     case UnaryOp::Tan:
-      acc += t * (1.0 + y * y);
+      unary_pullback_of<UnaryOp::Tan>(aux, x, y, t, acc);
       break;
     case UnaryOp::Sqrt:
-      if (y != 0.0) acc += t / (2.0 * y);
+      unary_pullback_of<UnaryOp::Sqrt>(aux, x, y, t, acc);
       break;
     case UnaryOp::Square:
-      acc += t * 2.0 * x;
+      unary_pullback_of<UnaryOp::Square>(aux, x, y, t, acc);
       break;
     case UnaryOp::Fabs:
-      fabs_rule(t, x, acc);
+      unary_pullback_of<UnaryOp::Fabs>(aux, x, y, t, acc);
       break;
-    case UnaryOp::Tanh: {
-      const double ch = std::cosh(x);
-      acc += t / (ch * ch);
+    case UnaryOp::Tanh:
+      unary_pullback_of<UnaryOp::Tanh>(aux, x, y, t, acc);
       break;
-    }
     case UnaryOp::Sinh:
-      acc += t * std::cosh(x);
+      unary_pullback_of<UnaryOp::Sinh>(aux, x, y, t, acc);
       break;
     case UnaryOp::Cosh:
-      acc += t * std::sinh(x);
+      unary_pullback_of<UnaryOp::Cosh>(aux, x, y, t, acc);
       break;
     case UnaryOp::Atan:
-      table_pullback(OP_ATAN, x, y, t, acc);
+      unary_pullback_of<UnaryOp::Atan>(aux, x, y, t, acc);
       break;
     case UnaryOp::Asin:
-      table_pullback(OP_ASIN, x, y, t, acc);
+      unary_pullback_of<UnaryOp::Asin>(aux, x, y, t, acc);
       break;
     case UnaryOp::Acos:
-      table_pullback(OP_ACOS, x, y, t, acc);
+      unary_pullback_of<UnaryOp::Acos>(aux, x, y, t, acc);
       break;
     case UnaryOp::Lgamma:
-      acc += t * stan::math::digamma(x);
+      unary_pullback_of<UnaryOp::Lgamma>(aux, x, y, t, acc);
       break;
     case UnaryOp::Erf:
-      table_pullback(OP_ERF, x, y, t, acc);
+      unary_pullback_of<UnaryOp::Erf>(aux, x, y, t, acc);
       break;
     case UnaryOp::Erfc:
-      table_pullback(OP_ERFC, x, y, t, acc);
+      unary_pullback_of<UnaryOp::Erfc>(aux, x, y, t, acc);
       break;
     case UnaryOp::Inv:
-      table_pullback(OP_INV, x, y, t, acc);
+      unary_pullback_of<UnaryOp::Inv>(aux, x, y, t, acc);
       break;
-    case UnaryOp::Log1m: {
-      double adj[3] = {acc, 0.0, 0.0};
-      special_pullback(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0, y, t, adj);
-      acc = adj[0];
+    case UnaryOp::Log1m:
+      unary_pullback_of<UnaryOp::Log1m>(aux, x, y, t, acc);
       break;
-    }
     case UnaryOp::Table:
-      table_pullback(aux, x, y, t, acc);
+      unary_pullback_of<UnaryOp::Table>(aux, x, y, t, acc);
       break;
     case UnaryOp::InvLogit:
-      acc += t * logistic_slope(x, y);
+      unary_pullback_of<UnaryOp::InvLogit>(aux, x, y, t, acc);
       break;
     case UnaryOp::Logit:
-      acc += t / (x - x * x);
+      unary_pullback_of<UnaryOp::Logit>(aux, x, y, t, acc);
       break;
     default:
       break;
+  }
+}
+
+template <BinaryOp op>
+STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
+  if constexpr (op == BinaryOp::Add) {
+    return a + b;
+  } else if constexpr (op == BinaryOp::Sub) {
+    return a - b;
+  } else if constexpr (op == BinaryOp::Mul) {
+    return a * b;
+  } else if constexpr (op == BinaryOp::Div) {
+    return a / b;
+  } else if constexpr (op == BinaryOp::Pow) {
+    return std::pow(a, b);
+  } else if constexpr (op == BinaryOp::Fmax) {
+    return std::isnan(b) ? a
+                         : ((a == 0.0 && b == 0.0) ? (std::signbit(a) ? b : a)
+                                                   : (a > b ? a : b));
+  } else if constexpr (op == BinaryOp::Fmin) {
+    return std::isnan(b) ? a
+                         : ((a == 0.0 && b == 0.0) ? (std::signbit(a) ? a : b)
+                                                   : (a < b ? a : b));
+  } else if constexpr (op == BinaryOp::Atan2) {
+    return std::atan2(a, b);
+  } else if constexpr (op == BinaryOp::Hypot) {
+    return std::hypot(a, b);
+  } else if constexpr (op == BinaryOp::IAdd) {
+    return (double)int_arith(IntOp::Add, to_int(a), to_int(b));
+  } else if constexpr (op == BinaryOp::ISub) {
+    return (double)int_arith(IntOp::Sub, to_int(a), to_int(b));
+  } else if constexpr (op == BinaryOp::IMul) {
+    return (double)int_arith(IntOp::Mul, to_int(a), to_int(b));
+  } else if constexpr (op == BinaryOp::IDiv) {
+    return (double)int_arith(IntOp::Div, to_int(a), to_int(b));
+  } else if constexpr (op == BinaryOp::IMod) {
+    return (double)int_arith(IntOp::Mod, to_int(a), to_int(b));
+  } else if constexpr (op == BinaryOp::And) {
+    return (a != 0.0 && b != 0.0) ? 1.0 : 0.0;
+  } else if constexpr (op == BinaryOp::Or) {
+    return (a != 0.0 || b != 0.0) ? 1.0 : 0.0;
+  } else if constexpr (op == BinaryOp::TripCount) {
+    return (double)std::max<int64_t>(0, (int64_t)b - (int64_t)a + 1);
+  } else if constexpr (op == BinaryOp::LogSumExp) {
+    return special_value(STANLI_JIT_SPECIAL_LOG_SUM_EXP, a, b, 0.0);
+  } else if constexpr (op == BinaryOp::LogDiffExp) {
+    return special_value(STANLI_JIT_SPECIAL_LOG_DIFF_EXP, a, b, 0.0);
+  } else if constexpr (op == BinaryOp::MultiplyLog) {
+    return special_value(STANLI_JIT_SPECIAL_MULTIPLY_LOG, a, b, 0.0);
+  } else {
+    (void)a;
+    (void)b;
+    throw std::logic_error("StanLIR: bad binary op");
   }
 }
 
 inline double binary_value(BinaryOp op, double a, double b) {
   switch (op) {
     case BinaryOp::Add:
-      return a + b;
+      return binary_value_of<BinaryOp::Add>(a, b);
     case BinaryOp::Sub:
-      return a - b;
+      return binary_value_of<BinaryOp::Sub>(a, b);
     case BinaryOp::Mul:
-      return a * b;
+      return binary_value_of<BinaryOp::Mul>(a, b);
     case BinaryOp::Div:
-      return a / b;
+      return binary_value_of<BinaryOp::Div>(a, b);
     case BinaryOp::Pow:
-      return std::pow(a, b);
+      return binary_value_of<BinaryOp::Pow>(a, b);
     case BinaryOp::Fmax:
-      if (std::isnan(a)) return b;
-      if (std::isnan(b)) return a;
-      if (a == b) return std::signbit(a) ? b : a;
-      return a > b ? a : b;
+      return binary_value_of<BinaryOp::Fmax>(a, b);
     case BinaryOp::Fmin:
-      if (std::isnan(a)) return b;
-      if (std::isnan(b)) return a;
-      if (a == b) return std::signbit(a) ? a : b;
-      return a < b ? a : b;
+      return binary_value_of<BinaryOp::Fmin>(a, b);
     case BinaryOp::Atan2:
-      return std::atan2(a, b);
+      return binary_value_of<BinaryOp::Atan2>(a, b);
     case BinaryOp::Hypot:
-      return std::hypot(a, b);
+      return binary_value_of<BinaryOp::Hypot>(a, b);
     case BinaryOp::IAdd:
-      return (double)int_arith(IntOp::Add, to_int(a), to_int(b));
+      return binary_value_of<BinaryOp::IAdd>(a, b);
     case BinaryOp::ISub:
-      return (double)int_arith(IntOp::Sub, to_int(a), to_int(b));
+      return binary_value_of<BinaryOp::ISub>(a, b);
     case BinaryOp::IMul:
-      return (double)int_arith(IntOp::Mul, to_int(a), to_int(b));
+      return binary_value_of<BinaryOp::IMul>(a, b);
     case BinaryOp::IDiv:
-      return (double)int_arith(IntOp::Div, to_int(a), to_int(b));
+      return binary_value_of<BinaryOp::IDiv>(a, b);
     case BinaryOp::IMod:
-      return (double)int_arith(IntOp::Mod, to_int(a), to_int(b));
+      return binary_value_of<BinaryOp::IMod>(a, b);
     case BinaryOp::And:
-      return (a != 0.0 && b != 0.0) ? 1.0 : 0.0;
+      return binary_value_of<BinaryOp::And>(a, b);
     case BinaryOp::Or:
-      return (a != 0.0 || b != 0.0) ? 1.0 : 0.0;
+      return binary_value_of<BinaryOp::Or>(a, b);
     case BinaryOp::TripCount:
-      return (double)std::max<int64_t>(0, (int64_t)b - (int64_t)a + 1);
+      return binary_value_of<BinaryOp::TripCount>(a, b);
     case BinaryOp::LogSumExp:
-      return special_value(STANLI_JIT_SPECIAL_LOG_SUM_EXP, a, b, 0.0);
+      return binary_value_of<BinaryOp::LogSumExp>(a, b);
     case BinaryOp::LogDiffExp:
-      return special_value(STANLI_JIT_SPECIAL_LOG_DIFF_EXP, a, b, 0.0);
+      return binary_value_of<BinaryOp::LogDiffExp>(a, b);
     case BinaryOp::MultiplyLog:
-      return special_value(STANLI_JIT_SPECIAL_MULTIPLY_LOG, a, b, 0.0);
+      return binary_value_of<BinaryOp::MultiplyLog>(a, b);
     case BinaryOp::Count_:
       break;
   }
   throw std::logic_error("StanLIR: bad binary op");
 }
 
-inline void binary_pullback(BinaryOp op, uint8_t law, double a, double b,
-                            double y, double t, double& ca, double& cb) {
-  switch (op) {
-    case BinaryOp::Add:
-      ca += t;
-      cb += t;
-      break;
-    case BinaryOp::Sub:
-      ca += t;
-      cb -= t;
-      break;
-    case BinaryOp::Mul:
-      ca += t * b;
-      cb += t * a;
-      break;
-    case BinaryOp::Div: {
-      double da, db;
-      if (law == kDivSafeGrouping)
-        div_partials(t, b, y, &da, &db);
-      else
-        div_partials_replay(t, a, b, &da, &db);
-      ca += da;
-      cb += db;
-      break;
-    }
-    case BinaryOp::Pow:
-      pow_rule(law, t, a, b, y, ca, cb);
-      break;
-    case BinaryOp::Fmax:
-      extremum_rule(true, law, t, a, b, ca, cb);
-      break;
-    case BinaryOp::Fmin:
-      extremum_rule(false, law, t, a, b, ca, cb);
-      break;
-    case BinaryOp::Atan2: {
-      const double d = a * a + b * b;
-      ca += t * b / d;
-      cb += -t * a / d;
-      break;
-    }
-    case BinaryOp::Hypot:
-      ca += t * a / y;
-      cb += t * b / y;
-      break;
-    case BinaryOp::LogSumExp:
-    case BinaryOp::LogDiffExp:
-    case BinaryOp::MultiplyLog: {
-      const uint32_t id =
-          op == BinaryOp::LogSumExp    ? STANLI_JIT_SPECIAL_LOG_SUM_EXP
-          : op == BinaryOp::LogDiffExp ? STANLI_JIT_SPECIAL_LOG_DIFF_EXP
-                                       : STANLI_JIT_SPECIAL_MULTIPLY_LOG;
-      double adj[3] = {ca, cb, 0.0};
-      special_pullback(id, a, b, 0.0, y, t, adj);
-      ca = adj[0];
-      cb = adj[1];
-      break;
-    }
-    default:
-      break;
-  }
-}
-
-// The four above for an op known at compile time (the emitted kernels of
-// runtime/stdlib): the same functions, inlined with their switch folded, so
-// that a loop of them vectorizes; GCC stops inlining the full switch once a
-// translation unit grows, so the cheap arithmetic ops dispatch by if constexpr.
-#if defined(__GNUC__) && !defined(__clang__)
-#define STANLI_FOLD_OP [[gnu::always_inline, gnu::flatten]]
-#else
-#define STANLI_FOLD_OP [[gnu::always_inline]]
-#endif
-template <UnaryOp op>
-STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
-  if constexpr (op == UnaryOp::Neg)
-    return -x;
-  else if constexpr (op == UnaryOp::Fabs)
-    return std::fabs(x);
-  else if constexpr (op == UnaryOp::Inv)
-    return 1.0 / x;
-  else if constexpr (op == UnaryOp::Square)
-    return x * x;
-  else
-    return unary_value(op, aux, x);
-}
-template <UnaryOp op>
-STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
-                                             double t, double& acc) {
-  if constexpr (op == UnaryOp::Neg)
-    acc -= t;
-  else if constexpr (op == UnaryOp::Exp)
-    acc += t * y;
-  else if constexpr (op == UnaryOp::Log)
-    acc += t / x;
-  else if constexpr (op == UnaryOp::Log1p)
-    acc += t / (1.0 + x);
-  else if constexpr (op == UnaryOp::Square)
-    acc += t * 2.0 * x;
-  else if constexpr (op == UnaryOp::Fabs)
-    fabs_rule(t, x, acc);
-  else
-    unary_pullback(op, aux, x, y, t, acc);
-}
-template <BinaryOp op>
-STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
-  if constexpr (op == BinaryOp::Add)
-    return a + b;
-  else if constexpr (op == BinaryOp::Sub)
-    return a - b;
-  else if constexpr (op == BinaryOp::Mul)
-    return a * b;
-  else if constexpr (op == BinaryOp::Div)
-    return a / b;
-  else if constexpr (op == BinaryOp::Fmax)
-    return std::isnan(b) ? a
-                         : ((a == 0.0 && b == 0.0) ? (std::signbit(a) ? b : a)
-                                                   : (a > b ? a : b));
-  else if constexpr (op == BinaryOp::Fmin)
-    return std::isnan(b) ? a
-                         : ((a == 0.0 && b == 0.0) ? (std::signbit(a) ? a : b)
-                                                   : (a < b ? a : b));
-  else
-    return binary_value(op, a, b);
-}
 template <BinaryOp op>
 STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
                                               double y, double t, double& ca,
                                               double& cb) {
+  (void)law;
+  (void)a;
+  (void)b;
+  (void)y;
+  (void)t;
+  (void)ca;
+  (void)cb;
   if constexpr (op == BinaryOp::Add) {
     ca += t;
     cb += t;
@@ -424,6 +496,16 @@ STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
   } else if constexpr (op == BinaryOp::Mul) {
     ca += t * b;
     cb += t * a;
+  } else if constexpr (op == BinaryOp::Div) {
+    double da, db;
+    if (law == kDivSafeGrouping)
+      div_partials(t, b, y, &da, &db);
+    else
+      div_partials_replay(t, a, b, &da, &db);
+    ca += da;
+    cb += db;
+  } else if constexpr (op == BinaryOp::Pow) {
+    pow_rule(law, t, a, b, y, ca, cb);
   } else if constexpr (op == BinaryOp::Fmax) {
     if (law == 1 && !std::isnan(b)) {
       ca += (a >= b) ? t : 0.0;
@@ -436,8 +518,68 @@ STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
     } else {
       extremum_rule(false, law, t, a, b, ca, cb);
     }
-  } else {
-    binary_pullback(op, law, a, b, y, t, ca, cb);
+  } else if constexpr (op == BinaryOp::Atan2) {
+    const double d = a * a + b * b;
+    ca += t * b / d;
+    cb += -t * a / d;
+  } else if constexpr (op == BinaryOp::Hypot) {
+    ca += t * a / y;
+    cb += t * b / y;
+  } else if constexpr (op == BinaryOp::LogSumExp ||
+                       op == BinaryOp::LogDiffExp ||
+                       op == BinaryOp::MultiplyLog) {
+    constexpr uint32_t id =
+        op == BinaryOp::LogSumExp    ? STANLI_JIT_SPECIAL_LOG_SUM_EXP
+        : op == BinaryOp::LogDiffExp ? STANLI_JIT_SPECIAL_LOG_DIFF_EXP
+                                     : STANLI_JIT_SPECIAL_MULTIPLY_LOG;
+    double adj[3] = {ca, cb, 0.0};
+    special_pullback(id, a, b, 0.0, y, t, adj);
+    ca = adj[0];
+    cb = adj[1];
+  }
+}
+
+inline void binary_pullback(BinaryOp op, uint8_t law, double a, double b,
+                            double y, double t, double& ca, double& cb) {
+  switch (op) {
+    case BinaryOp::Add:
+      binary_pullback_of<BinaryOp::Add>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::Sub:
+      binary_pullback_of<BinaryOp::Sub>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::Mul:
+      binary_pullback_of<BinaryOp::Mul>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::Div:
+      binary_pullback_of<BinaryOp::Div>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::Pow:
+      binary_pullback_of<BinaryOp::Pow>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::Fmax:
+      binary_pullback_of<BinaryOp::Fmax>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::Fmin:
+      binary_pullback_of<BinaryOp::Fmin>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::Atan2:
+      binary_pullback_of<BinaryOp::Atan2>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::Hypot:
+      binary_pullback_of<BinaryOp::Hypot>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::LogSumExp:
+      binary_pullback_of<BinaryOp::LogSumExp>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::LogDiffExp:
+      binary_pullback_of<BinaryOp::LogDiffExp>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::MultiplyLog:
+      binary_pullback_of<BinaryOp::MultiplyLog>(law, a, b, y, t, ca, cb);
+      break;
+    default:
+      break;
   }
 }
 #undef STANLI_FOLD_OP

@@ -33,20 +33,7 @@ functions {
     return -log(beta);
   }
   real gumbel_t2(real y, real mu, real beta) {
-    // z = (y - mu) / beta rounds by up to 1.5 ulp, which exp(-z) amplifies by
-    // |z|. Split 1 / beta = inv_beta + inv_b_lo once in the prologue when beta
-    // is scalar so the loop adds only dc * inv_b_lo and exp(-z) * (1 - z_lo)
-    // recovers full accuracy without fma in the loop. Clamping keeps infinities
-    // and subnormal beta finite in both value and pullback.
-    real inv_beta = inv(beta);
-    real b_ok = (beta > 0.1) * (beta < 1e100);
-    real b = fmin(beta, 1e100);
-    real inv_b_lo = b_ok * fma(-b, inv_beta, 1.0) * inv_beta;
-    real d = y - mu;
-    real z = d * inv_beta;
-    real dc = fmin(fmax(d, -1e13), 1e13);
-    real z_lo = dc * inv_b_lo;
-    real ez = exp(-z);
-    return -z - ez + (abs(z) <= 710.0) * fmin(ez, 1e300) * z_lo;
+    real z = (y - mu) / beta;
+    return -z - exp(-z);
   }
 }

@@ -38,8 +38,8 @@ functions {
   real student_t_t1(real y, real nu, real mu, real sigma) {
     // log1p of the scaled square over nu, as Stan Math: for large nu,
     // 1 + x would round x away.
-    real z = (y - mu) * inv(sigma);
-    return -(0.5 * nu + 0.5) * log1p(square(z) * inv(nu));
+    real z = (y - mu) / sigma;
+    return -(0.5 * nu + 0.5) * log1p(square(z) / nu);
   }
   real student_t_t2() {
     return -0.572364942924700087071713675676529355824;  // -log(sqrt(pi))

@@ -27,6 +27,6 @@ functions {
     return -2.0 * log(sigma);
   }
   real rayleigh_t3(real y, real sigma) {
-    return -0.5 * square(y * inv(sigma));
+    return -0.5 * square(y / sigma);
   }
 }

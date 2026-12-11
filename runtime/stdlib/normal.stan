@@ -36,7 +36,7 @@ functions {
     return -log(sigma);
   }
   real normal_t3(real y, real mu, real sigma) {
-    real z = (y - mu) * inv(sigma);
+    real z = (y - mu) / sigma;
     return -0.5 * square(z);
   }
 }

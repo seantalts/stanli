@@ -679,9 +679,10 @@ void test_ad_reciprocal_cse() {
            "recip_cse: inv+log subnormal y gives +inf (not NaN)");
   }
 
-  // 2. Bwd per-region reciprocal CSE: a / b + log(b) for a non-param
-  // intermediate b must emit 1 Inv(b) in Bwd reused by both pullbacks and 0
-  // Div/UnaryRule(Log)/BinaryRule(Div).
+  // 2. Bwd division factoring without unsafe Inv synthesis: a / b + log(b) for
+  // a non-param intermediate b must NOT synthesize an unguarded Inv(b) (which
+  // would turn 0 / 1e-309 into 0 * inf = NaN), and must factor scalar
+  // contributions to b into one division.
   {
     Module m;
     Builder b(m);
@@ -697,10 +698,10 @@ void test_ad_reciprocal_cse() {
     expect_valid(m, IrStage::PostAD, "recip_cse: div+log PostAD valid");
 
     const BwdDivCounts bwd_c = count_div_ops(m, m.functions[ad.bwd_fn].body);
-    expect(bwd_c.inv == 1, "recip_cse: div+log Bwd has 1 shared Inv");
-    expect(bwd_c.div == 0 && bwd_c.unary_rule_log == 0 &&
+    expect(bwd_c.inv == 0, "recip_cse: div+log Bwd synthesizes 0 unguarded Inv");
+    expect(bwd_c.div == 2 && bwd_c.unary_rule_log == 0 &&
                bwd_c.binary_rule_div == 0,
-           "recip_cse: div+log Bwd has 0 Div/Rule pullbacks");
+           "recip_cse: div+log Bwd uses 2 safe Divs (da and factored db)");
 
     InterpRunner run(m, ad);
     const double p[2] = {2.5, 0.7};
@@ -711,6 +712,32 @@ void test_ad_reciprocal_cse() {
     expect(std::fabs(g[0] - 1.0 / eb) < 1e-14, "recip_cse: div+log da");
     expect(std::fabs(g[1] - (-2.5 / eb + 1.0)) < 1e-14,
            "recip_cse: div+log dx");
+  }
+  // 2b. Zero-seed log pullback at subnormal y = 1e-309: (alpha - 1) * log(y)
+  // with alpha = 1 must produce 0 / y = 0.0, not 0 * inv(y) = NaN.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId y = b.param(Type::scalar());
+    ValueId zero = b.constant(0.0);
+    ValueId ly = b.unary(UnaryOp::Log, y);
+    ValueId t1 = b.binary(BinaryOp::Mul, zero, ly);
+    ValueId t2 = b.binary(BinaryOp::Mul, b.constant(-2.0), y);
+    b.target_add(b.binary(BinaryOp::Add, t1, t2));
+
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "recip_cse: zero*log PostAD valid");
+    const BwdDivCounts bwd_c = count_div_ops(m, m.functions[ad.bwd_fn].body);
+    expect(bwd_c.inv == 0, "recip_cse: zero*log Bwd has 0 Inv");
+
+    InterpRunner run(m, ad);
+    const double p[1] = {1e-309};
+    double g[1] = {};
+    run.forward(p);
+    run.backward(g);
+    expect(std::isfinite(g[0]) && std::fabs(g[0] - (-2.0)) < 1e-14,
+           "recip_cse: zero*log at y=1e-309 gives -2.0 (not NaN)");
   }
 
   // 3. Control-flow scoping: reciprocal in an If branch must NOT escape, and

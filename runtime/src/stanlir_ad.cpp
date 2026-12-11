@@ -1861,12 +1861,11 @@ class ReverseAd {
     return m_.functions[fn_idx_].role == FunctionRole::Callback;
   }
   bool is_scalar_one(ValueId v) const;
-  bool is_param_scalar(ValueId v) const;
   void plan_reciprocals();
   void plan_reciprocals_region(
       RegionId r, const std::unordered_map<uint32_t, ValueId>& ancestor_inv);
-  ValueId get_bwd_recip(OpId oi, ValueId denom, ValueId y, ValueMap& map);
-  void add_recip_coeff(ValueId x, ValueId r, ValueId coeff);
+  ValueId get_bwd_recip(OpId oi, ValueMap& map);
+  void add_recip_coeff(ValueId x, ValueId factor, ValueId coeff, bool is_div);
   void flush_recip(ValueId x);
   void flush_recip_cell(ValueId v);
   void flush_all_recips();
@@ -2036,16 +2035,16 @@ class ReverseAd {
   std::vector<ValueId> op_recip_;
   std::unordered_map<uint32_t, uint32_t> inplace_linear_site_;
   std::unordered_map<uint32_t, uint32_t> region_div_count_;
-  std::unordered_map<uint32_t, ValueId> bwd_recip_;
   struct PendingRecip {
-    ValueId r;
+    ValueId factor;
     ValueId coeff;
+    bool is_div;
   };
-  // Deferred scalar contributions of the form coeff * r (r = 1/x) in the
-  // current region, factored as (sum_i coeff_i) * r on flush to avoid
-  // (+inf)+(-inf)=NaN cancellation and redundant multiplications.
+  // Deferred scalar contributions of the form coeff * r (r = 1/x, is_div=false)
+  // or coeff / x (is_div=true) in the current region, factored as
+  // (sum_i coeff_i) * r or (sum_i coeff_i) / x on flush to avoid
+  // (+inf)+(-inf)=NaN cancellation and redundant divisions/multiplications.
   std::unordered_map<uint32_t, PendingRecip> pending_recip_;
-  RegionId cur_bwd_region_;
 };
 
 ValueId ReverseAd::comp_value(ValueId v) {
@@ -2665,26 +2664,6 @@ bool ReverseAd::is_scalar_one(ValueId v) const {
   if (op.kind != OpKind::Const) return false;
   const Type& t = m_.type(v);
   return t.elem == Elem::F64 && t.size() == 1 && m_.pool[op.aux] == 1.0;
-}
-
-bool ReverseAd::is_param_scalar(ValueId v) const {
-  if (!v.valid() || m_.type(v).size() != 1 || m_.type(v).elem != Elem::F64)
-    return false;
-  const Function& fn = m_.functions[fn_idx_];
-  for (ValueId p : fn.params)
-    if (p == v) return true;
-  if (v.v >= info_.def_op.size()) return false;
-  const OpId d = info_.def_op[v.v];
-  if (!d.valid()) return false;
-  const Op op = m_.op(d);
-  if (op.kind != OpKind::Extract || op.n_in != 2) return false;
-  const ValueId src = m_.in(op, 0), idx = m_.in(op, 1);
-  bool from_param = false;
-  for (ValueId p : fn.params)
-    if (p == src) from_param = true;
-  if (!from_param) return false;
-  const OpId id = idx.v < info_.def_op.size() ? info_.def_op[idx.v] : OpId{};
-  return id.valid() && m_.op(id).kind == OpKind::Const;
 }
 
 void ReverseAd::plan_reciprocals() {
@@ -3340,32 +3319,21 @@ void ReverseAd::clone_into(RegionId src, RegionId dst, bool emit_yield) {
   if (!yielded) push_saves();
 }
 
-ValueId ReverseAd::get_bwd_recip(OpId oi, ValueId denom, ValueId y,
-                                 ValueMap& map) {
-  if (op_recip_[oi.v].valid()) return pv(map, op_recip_[oi.v]);
-  auto it = bwd_recip_.find(denom.v);
-  if (it != bwd_recip_.end()) return it->second;
-  auto cnt = region_div_count_.find(denom.v);
-  const bool want_recip =
-      (cnt != region_div_count_.end() && cnt->second >= 2) ||
-      (m_.type(denom).size() == 1 && m_.type(y).size() > 1) ||
-      (!info_.region_repeated[cur_bwd_region_.v] && is_param_scalar(denom));
-  if (!want_recip) return ValueId{};
-  const ValueId r = b_.unary(UnaryOp::Inv, pv(map, denom));
-  bwd_recip_[denom.v] = r;
-  return r;
+ValueId ReverseAd::get_bwd_recip(OpId oi, ValueMap& map) {
+  return op_recip_[oi.v].valid() ? pv(map, op_recip_[oi.v]) : ValueId{};
 }
 
-void ReverseAd::add_recip_coeff(ValueId x, ValueId r, ValueId coeff) {
+void ReverseAd::add_recip_coeff(ValueId x, ValueId factor, ValueId coeff,
+                                bool is_div) {
   auto it = pending_recip_.find(x.v);
   if (it != pending_recip_.end()) {
-    if (it->second.r == r) {
+    if (it->second.factor == factor && it->second.is_div == is_div) {
       it->second.coeff = b_.binary(BinaryOp::Add, it->second.coeff, coeff);
       return;
     }
     flush_recip(x);
   }
-  pending_recip_[x.v] = {r, coeff};
+  pending_recip_[x.v] = {factor, coeff, is_div};
 }
 
 void ReverseAd::flush_recip(ValueId x) {
@@ -3373,7 +3341,9 @@ void ReverseAd::flush_recip(ValueId x) {
   if (it == pending_recip_.end()) return;
   const PendingRecip pr = it->second;
   pending_recip_.erase(it);
-  const ValueId c = b_.binary(BinaryOp::Mul, pr.coeff, pr.r);
+  const ValueId c = pr.is_div
+                        ? b_.binary(BinaryOp::Div, pr.coeff, pr.factor)
+                        : b_.binary(BinaryOp::Mul, pr.coeff, pr.factor);
   if (va(x))
     contribute(x, c);
   else
@@ -3409,33 +3379,21 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
   struct RecipScope {
     ReverseAd& ad;
     std::unordered_map<uint32_t, uint32_t> prev_counts;
-    std::unordered_map<uint32_t, ValueId> prev_recip;
-    RegionId prev_region;
-    RecipScope(ReverseAd& a, RegionId cur)
-        : ad(a),
-          prev_counts(std::move(a.region_div_count_)),
-          prev_recip(a.bwd_recip_),
-          prev_region(a.cur_bwd_region_) {
+    explicit RecipScope(ReverseAd& a)
+        : ad(a), prev_counts(std::move(a.region_div_count_)) {
       a.region_div_count_.clear();
-      a.cur_bwd_region_ = cur;
     }
-    ~RecipScope() {
-      ad.region_div_count_ = std::move(prev_counts);
-      ad.bwd_recip_ = std::move(prev_recip);
-      ad.cur_bwd_region_ = prev_region;
-    }
-  } recip_scope(*this, r);
+    ~RecipScope() { ad.region_div_count_ = std::move(prev_counts); }
+  } recip_scope(*this);
   if (!is_callback()) {
     for (OpId oi : m_.region(r).ops) {
       if (!pb_[oi.v] || op_recip_[oi.v].valid()) continue;
       const Op op = m_.op(oi);
       if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log) {
-        const ValueId d = m_.in(op, 0);
-        if (!bwd_recip_.count(d.v)) ++region_div_count_[d.v];
+        ++region_div_count_[m_.in(op, 0).v];
       } else if (op.kind == OpKind::Binary &&
                  (BinaryOp)op.sub == BinaryOp::Div) {
-        const ValueId d = m_.in(op, 1);
-        if (!bwd_recip_.count(d.v)) ++region_div_count_[d.v];
+        ++region_div_count_[m_.in(op, 1).v];
       }
     }
   }
@@ -3625,7 +3583,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
         if (m_.type(y).size() == 0) return;
         const ValueId py = P(y);
         if (m_.type(in(0)).size() == 1 && m_.type(py).size() == 1) {
-          add_recip_coeff(in(0), py, neg(mul(seed, py)));
+          add_recip_coeff(in(0), py, neg(mul(seed, py)), false);
           return;
         }
         const ValueId c = neg(mul(mul(seed, py), py));
@@ -3637,10 +3595,10 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       }
       if (!is_callback() && uop == UnaryOp::Log) {
         if (m_.type(y).size() == 0) return;
-        const ValueId r = get_bwd_recip(oi, in(0), y, map);
+        const ValueId r = get_bwd_recip(oi, map);
         if (r.valid()) {
           if (m_.type(in(0)).size() == 1 && m_.type(r).size() == 1) {
-            add_recip_coeff(in(0), r, seed);
+            add_recip_coeff(in(0), r, seed, false);
             return;
           }
           const ValueId c = mul(seed, r);
@@ -3648,6 +3606,10 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
             contribute(in(0), c);
           else
             accum(AdjMode::Whole, {in(0), c});
+          return;
+        }
+        if (m_.type(in(0)).size() == 1) {
+          add_recip_coeff(in(0), P(in(0)), seed, true);
           return;
         }
       }
@@ -3687,9 +3649,16 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       const BinaryOp vop = (BinaryOp)op.sub;
       if (!is_callback() && vop == BinaryOp::Div) {
         if (m_.type(y).size() == 0) return;
-        const ValueId r = get_bwd_recip(oi, in(1), y, map);
+        const ValueId r = get_bwd_recip(oi, map);
+        const bool factor_b =
+            !r.valid() && act(in(1)) && m_.type(in(1)).size() == 1 &&
+            m_.type(y).size() == 1 &&
+            (region_div_count_[in(1).v] >= 2 || pending_recip_.count(in(1).v));
         const ValueId q =
-            r.valid() ? mul(seed, r) : b_.binary(BinaryOp::Div, seed, P(in(1)));
+            (act(in(0)) || (act(in(1)) && !factor_b))
+                ? (r.valid() ? mul(seed, r)
+                             : b_.binary(BinaryOp::Div, seed, P(in(1))))
+                : ValueId{};
         if (act(in(0))) {
           if (va(in(0)))
             contribute(in(0), q);
@@ -3697,11 +3666,15 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
             accum(AdjMode::Whole, {in(0), q});
         }
         if (act(in(1))) {
-          const ValueId db = mul(neg(P(y)), q);
-          if (va(in(1)))
-            contribute(in(1), db);
-          else
-            accum(AdjMode::Whole, {in(1), db});
+          if (factor_b) {
+            add_recip_coeff(in(1), P(in(1)), neg(mul(P(y), seed)), true);
+          } else {
+            const ValueId db = mul(neg(P(y)), q);
+            if (va(in(1)))
+              contribute(in(1), db);
+            else
+              accum(AdjMode::Whole, {in(1), db});
+          }
         }
         return;
       }

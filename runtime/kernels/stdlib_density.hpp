@@ -112,7 +112,7 @@ constexpr int kB = 64;
 // the blocks calls through a pointer, once per block and once per call.
 using BlockFn = void (*)(const double* const* xb, const double* pre,
                          double* lpb, double (*gb)[kB], unsigned act, int nb);
-using PrologueFn = void (*)(const double* x, double* pre);
+using PrologueFn = bool (*)(const double* x, double* pre);
 
 // Before each loop over a block's lanes: the lanes are independent and the
 // buffers do not overlap, which the compilers cannot prove; clang's cost
@@ -189,20 +189,6 @@ using PrologueFn = void (*)(const double* x, double* pre);
   }
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(neg, nb).log1p();
-}
-
-// Branchless log1p_exp of a block's lanes: fmax(x, 0) + log1p(exp(-fabs(x))),
-// keeping NaN and avoiding overflow on both tails.
-[[gnu::noinline]] inline void block_log1p_exp(const double* in, double* out,
-                                              int nb) {
-  alignas(64) double neg_abs[kB], e[kB], l[kB];
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) neg_abs[i] = -std::fabs(in[i]);
-  block_exp(neg_abs, e, nb);
-  block_log1p(e, l, nb);
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i)
-    out[i] = std::isnan(in[i]) ? in[i] : (in[i] > 0.0 ? in[i] : 0.0) + l[i];
 }
 
 // The sum of a block's first m lanes: Eigen's reduction, a tree over its
@@ -422,8 +408,11 @@ void density_fwd(KernelCtx& ctx) {
   // the elements would not.
   const auto loop = [&](auto G) {
     constexpr bool kGrad = decltype(G)::value;
-    const BlockFn block = F::template block_fn<kGrad>(variant);
-    if (const PrologueFn p = F::template prologue_fn<kGrad>(variant)) p(x, pre);
+    unsigned v = variant;
+    if (const PrologueFn p = F::template prologue_fn<kGrad>(v)) {
+      if (!p(x, pre)) v = F::fallback(v);
+    }
+    const BlockFn block = F::template block_fn<kGrad>(v);
     // A block reads a vector argument in place, a length-1 argument from a
     // buffer of copies, and the last, partial block from a padded copy.
     alignas(64) double xbuf[K][kB];

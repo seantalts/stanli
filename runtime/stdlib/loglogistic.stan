@@ -36,7 +36,7 @@ functions {
     // (y / alpha)^beta with the same FMA remainder correction as weibull_lpdf,
     // plus log1p for accuracy when (y / alpha)^beta is small.
     real z = y / alpha;
-    real c = beta * fma(-z, alpha, y) * inv(y);
+    real c = beta * (fma(-z, alpha, y) / y);
     real p = pow(z, beta) * (1.0 + fmin(fmax(c, -0.5), 0.5));
     return (beta - 1.0) * log(y) - 2.0 * log1p(p);
   }

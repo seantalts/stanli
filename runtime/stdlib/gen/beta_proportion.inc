@@ -242,12 +242,11 @@ struct beta_proportion_lpdf_family {
       if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[0], v17, v24, g[0]);
       const double v25 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v23, x[2])) : 0.0;
       if (act & 0x4u) g[2] += v23 * v9;
-      const double v26 = (act & 0x1u) ? (ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0])) : 0.0;
       if (act & 0x2u) g[1] += v21 * x[2];
       if (act & 0x4u) g[2] += v21 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v9, v25, sink, g[1]);
-      const double v29 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v22, v26)) : 0.0;
-      if (act & 0x1u) g[0] += v29;
+      const double v28 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v22, x[0])) : 0.0;
+      if (act & 0x1u) g[0] += v28;
     } else {
       (void)g;
     }
@@ -294,28 +293,28 @@ struct beta_proportion_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v22 = 0.0;
         [[maybe_unused]] double v24 = 0.0;
-        [[maybe_unused]] double v26 = 0.0;
-        [[maybe_unused]] double v29 = 0.0;
+        [[maybe_unused]] double v28 = 0.0;
         if constexpr (kGrad) v22 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v12[i]);
         if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v16[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], v17[i], v24, gb[0][i]);
-        if constexpr (kGrad) v26 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[0][i]);
-        if constexpr (kGrad) v29 = ir::binary_value_of<(ir::BinaryOp)2>(v22, v26);
-        if constexpr (kGrad) gb[0][i] += v29;
+        if constexpr (kGrad) v28 = ir::binary_value_of<(ir::BinaryOp)3>(v22, xb[0][i]);
+        if constexpr (kGrad) gb[0][i] += v28;
       }
     }
   }
   // beta_proportion_element_4, 3 ops once per call
   template <bool kGrad>
-  static void v1_prologue(const double* x, double* pre) {
+  static bool v1_prologue(const double* x, double* pre) {
+    bool ok = true;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[0]);
     pre[0] = v13;
     const double v17 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[0]);
     pre[1] = v17;
     if constexpr (kGrad) {
-      const double v26 = ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0]);
-      pre[2] = v26;
+      const double r2 = 1.0 / x[0];
+      pre[2] = r2; ok &= std::isnormal(r2);
     }
+    return ok;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
@@ -339,8 +338,8 @@ struct beta_proportion_lpdf_family {
       if (act & 0x2u) g[1] += v21 * x[2];
       if (act & 0x4u) g[2] += v21 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v9, v25, sink, g[1]);
-      const double v29 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v22, pre[2])) : 0.0;
-      if (act & 0x1u) g[0] += v29;
+      const double v28 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v22, pre[2])) : 0.0;
+      if (act & 0x1u) g[0] += v28;
     } else {
       (void)g;
     }
@@ -379,20 +378,21 @@ struct beta_proportion_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v22 = 0.0;
         [[maybe_unused]] double v24 = 0.0;
-        [[maybe_unused]] double v29 = 0.0;
+        [[maybe_unused]] double v28 = 0.0;
         if constexpr (kGrad) v22 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v12[i]);
         if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v16[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], pre[1], v24, gb[0][i]);
-        if constexpr (kGrad) v29 = ir::binary_value_of<(ir::BinaryOp)2>(v22, pre[2]);
-        if constexpr (kGrad) gb[0][i] += v29;
+        if constexpr (kGrad) v28 = ir::binary_value_of<(ir::BinaryOp)2>(v22, pre[2]);
+        if constexpr (kGrad) gb[0][i] += v28;
       }
     }
   }
   // beta_proportion_element_4, 1 ops once per call
   template <bool kGrad>
-  static void v2_prologue(const double* x, double* pre) {
+  static bool v2_prologue(const double* x, double* pre) {
     const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
     pre[0] = v9;
+    return true;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v2(const double* x, const double* pre,
@@ -414,12 +414,11 @@ struct beta_proportion_lpdf_family {
       if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[0], v17, v24, g[0]);
       const double v25 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v23, x[2])) : 0.0;
       if (act & 0x4u) g[2] += v23 * pre[0];
-      const double v26 = (act & 0x1u) ? (ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0])) : 0.0;
       if (act & 0x2u) g[1] += v21 * x[2];
       if (act & 0x4u) g[2] += v21 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v25, sink, g[1]);
-      const double v29 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v22, v26)) : 0.0;
-      if (act & 0x1u) g[0] += v29;
+      const double v28 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v22, x[0])) : 0.0;
+      if (act & 0x1u) g[0] += v28;
     } else {
       (void)g;
     }
@@ -464,20 +463,19 @@ struct beta_proportion_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v22 = 0.0;
         [[maybe_unused]] double v24 = 0.0;
-        [[maybe_unused]] double v26 = 0.0;
-        [[maybe_unused]] double v29 = 0.0;
+        [[maybe_unused]] double v28 = 0.0;
         if constexpr (kGrad) v22 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v12[i]);
         if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v16[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], v17[i], v24, gb[0][i]);
-        if constexpr (kGrad) v26 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[0][i]);
-        if constexpr (kGrad) v29 = ir::binary_value_of<(ir::BinaryOp)2>(v22, v26);
-        if constexpr (kGrad) gb[0][i] += v29;
+        if constexpr (kGrad) v28 = ir::binary_value_of<(ir::BinaryOp)3>(v22, xb[0][i]);
+        if constexpr (kGrad) gb[0][i] += v28;
       }
     }
   }
   // beta_proportion_element_4, 4 ops once per call
   template <bool kGrad>
-  static void v3_prologue(const double* x, double* pre) {
+  static bool v3_prologue(const double* x, double* pre) {
+    bool ok = true;
     const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
     pre[0] = v9;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[0]);
@@ -485,9 +483,10 @@ struct beta_proportion_lpdf_family {
     const double v17 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[0]);
     pre[2] = v17;
     if constexpr (kGrad) {
-      const double v26 = ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0]);
-      pre[3] = v26;
+      const double r2 = 1.0 / x[0];
+      pre[3] = r2; ok &= std::isnormal(r2);
     }
+    return ok;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v3(const double* x, const double* pre,
@@ -510,8 +509,8 @@ struct beta_proportion_lpdf_family {
       if (act & 0x2u) g[1] += v21 * x[2];
       if (act & 0x4u) g[2] += v21 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v25, sink, g[1]);
-      const double v29 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v22, pre[3])) : 0.0;
-      if (act & 0x1u) g[0] += v29;
+      const double v28 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v22, pre[3])) : 0.0;
+      if (act & 0x1u) g[0] += v28;
     } else {
       (void)g;
     }
@@ -549,24 +548,25 @@ struct beta_proportion_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v22 = 0.0;
         [[maybe_unused]] double v24 = 0.0;
-        [[maybe_unused]] double v29 = 0.0;
+        [[maybe_unused]] double v28 = 0.0;
         if constexpr (kGrad) v22 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v12[i]);
         if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v16[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], pre[2], v24, gb[0][i]);
-        if constexpr (kGrad) v29 = ir::binary_value_of<(ir::BinaryOp)2>(v22, pre[3]);
-        if constexpr (kGrad) gb[0][i] += v29;
+        if constexpr (kGrad) v28 = ir::binary_value_of<(ir::BinaryOp)2>(v22, pre[3]);
+        if constexpr (kGrad) gb[0][i] += v28;
       }
     }
   }
   // beta_proportion_element_4, 3 ops once per call
   template <bool kGrad>
-  static void v4_prologue(const double* x, double* pre) {
+  static bool v4_prologue(const double* x, double* pre) {
     const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
     pre[0] = v9;
     const double v12 = (x[1]) * (x[2]) + (-(0x1.0000000000000p+0));
     pre[1] = v12;
     const double v16 = (v9) * (x[2]) + (-(0x1.0000000000000p+0));
     pre[2] = v16;
+    return true;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v4(const double* x, const double* pre,
@@ -586,12 +586,11 @@ struct beta_proportion_lpdf_family {
       if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[0], v17, v24, g[0]);
       const double v25 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v23, x[2])) : 0.0;
       if (act & 0x4u) g[2] += v23 * pre[0];
-      const double v26 = (act & 0x1u) ? (ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0])) : 0.0;
       if (act & 0x2u) g[1] += v21 * x[2];
       if (act & 0x4u) g[2] += v21 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v25, sink, g[1]);
-      const double v29 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v22, v26)) : 0.0;
-      if (act & 0x1u) g[0] += v29;
+      const double v28 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v22, x[0])) : 0.0;
+      if (act & 0x1u) g[0] += v28;
     } else {
       (void)g;
     }
@@ -629,14 +628,12 @@ struct beta_proportion_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v22 = 0.0;
         [[maybe_unused]] double v24 = 0.0;
-        [[maybe_unused]] double v26 = 0.0;
-        [[maybe_unused]] double v29 = 0.0;
+        [[maybe_unused]] double v28 = 0.0;
         if constexpr (kGrad) v22 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[1]);
         if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[2]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], v17[i], v24, gb[0][i]);
-        if constexpr (kGrad) v26 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[0][i]);
-        if constexpr (kGrad) v29 = ir::binary_value_of<(ir::BinaryOp)2>(v22, v26);
-        if constexpr (kGrad) gb[0][i] += v29;
+        if constexpr (kGrad) v28 = ir::binary_value_of<(ir::BinaryOp)3>(v22, xb[0][i]);
+        if constexpr (kGrad) gb[0][i] += v28;
       }
     }
   }
@@ -674,19 +671,18 @@ struct beta_proportion_lpdf_family {
       if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[0], v25, v33, g[0]);
       const double v34 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v32, x[2])) : 0.0;
       if (act & 0x4u) g[2] += v32 * v17;
-      const double v35 = (act & 0x1u) ? (ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0])) : 0.0;
       if (act & 0x2u) g[1] += v30 * x[2];
       if (act & 0x4u) g[2] += v30 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v17, v34, sink, g[1]);
-      const double v36 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a28)) : 0.0;
-      if (act & 0x6u) ir::table_pullback_of<360u>(v10, v13, v36, a10);
-      if (act & 0x6u) ir::table_pullback_of<360u>(v7, v11, v36, a7);
-      const double v39 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a10, x[2])) : 0.0;
+      const double v35 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a28)) : 0.0;
+      if (act & 0x6u) ir::table_pullback_of<360u>(v10, v13, v35, a10);
+      if (act & 0x6u) ir::table_pullback_of<360u>(v7, v11, v35, a7);
+      const double v38 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a10, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v9, x[2], v10, a10, sink, g[2]);
-      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v9, v39, sink, g[1]);
+      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v9, v38, sink, g[1]);
       if (act & 0x6u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[1], x[2], v7, a7, g[1], g[2]);
-      const double v43 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, v35)) : 0.0;
-      if (act & 0x1u) g[0] += v43;
+      const double v42 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v31, x[0])) : 0.0;
+      if (act & 0x1u) g[0] += v42;
     } else {
       (void)g;
     }
@@ -710,7 +706,7 @@ struct beta_proportion_lpdf_family {
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v25[kB];
     [[maybe_unused]] alignas(64) double v30[kB];
-    [[maybe_unused]] alignas(64) double v43[kB];
+    [[maybe_unused]] alignas(64) double v42[kB];
     [[maybe_unused]] alignas(64) double a28[kB] = {};
     (void)gb;
     for (int i = 0; i < nb; ++i) {
@@ -741,10 +737,8 @@ struct beta_proportion_lpdf_family {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v31 = 0.0;
-        [[maybe_unused]] double v35 = 0.0;
         if constexpr (kGrad) v31 = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v20[i]);
-        if constexpr (kGrad) v35 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[0][i]);
-        if constexpr (kGrad) v43[i] = ir::binary_value_of<(ir::BinaryOp)2>(v31, v35);
+        if constexpr (kGrad) v42[i] = ir::binary_value_of<(ir::BinaryOp)3>(v31, xb[0][i]);
       }
     }
     STANLI_LANES
@@ -763,35 +757,37 @@ struct beta_proportion_lpdf_family {
         [[maybe_unused]] double v33 = 0.0;
         if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v24[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], v25[i], v33, gb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v43[i];
+        if constexpr (kGrad) gb[0][i] += v42[i];
       }
     }
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a7 = 0.0;
       [[maybe_unused]] double a10 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
+      [[maybe_unused]] double v35 = 0.0;
+      [[maybe_unused]] double v38 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      if constexpr (kGrad) v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a28[i]);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v10[i], v13[i], v36, a10);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v7[i], v11[i], v36, a7);
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(a10, xb[2][i]);
+      if constexpr (kGrad) v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a28[i]);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v10[i], v13[i], v35, a10);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v7[i], v11[i], v35, a7);
+      if constexpr (kGrad) v38 = ir::binary_value_of<(ir::BinaryOp)2>(a10, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v9[i], xb[2][i], v10[i], a10, sink, gb[2][i]);
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], v9[i], v39, sink, gb[1][i]);
+      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], v9[i], v38, sink, gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], xb[2][i], v7[i], a7, gb[1][i], gb[2][i]);
     }
   }
   // beta_proportion_element_6, 3 ops once per call
   template <bool kGrad>
-  static void v6_prologue(const double* x, double* pre) {
+  static bool v6_prologue(const double* x, double* pre) {
+    bool ok = true;
     const double v21 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[0]);
     pre[0] = v21;
     const double v25 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[0]);
     pre[1] = v25;
     if constexpr (kGrad) {
-      const double v35 = ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0]);
-      pre[2] = v35;
+      const double r2 = 1.0 / x[0];
+      pre[2] = r2; ok &= std::isnormal(r2);
     }
+    return ok;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v6(const double* x, const double* pre,
@@ -827,15 +823,15 @@ struct beta_proportion_lpdf_family {
       if (act & 0x2u) g[1] += v30 * x[2];
       if (act & 0x4u) g[2] += v30 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v17, v34, sink, g[1]);
-      const double v36 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a28)) : 0.0;
-      if (act & 0x6u) ir::table_pullback_of<360u>(v10, v13, v36, a10);
-      if (act & 0x6u) ir::table_pullback_of<360u>(v7, v11, v36, a7);
-      const double v39 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a10, x[2])) : 0.0;
+      const double v35 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a28)) : 0.0;
+      if (act & 0x6u) ir::table_pullback_of<360u>(v10, v13, v35, a10);
+      if (act & 0x6u) ir::table_pullback_of<360u>(v7, v11, v35, a7);
+      const double v38 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a10, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v9, x[2], v10, a10, sink, g[2]);
-      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v9, v39, sink, g[1]);
+      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v9, v38, sink, g[1]);
       if (act & 0x6u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[1], x[2], v7, a7, g[1], g[2]);
-      const double v43 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, pre[2])) : 0.0;
-      if (act & 0x1u) g[0] += v43;
+      const double v42 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, pre[2])) : 0.0;
+      if (act & 0x1u) g[0] += v42;
     } else {
       (void)g;
     }
@@ -856,7 +852,7 @@ struct beta_proportion_lpdf_family {
     [[maybe_unused]] alignas(64) double v20[kB];
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v30[kB];
-    [[maybe_unused]] alignas(64) double v43[kB];
+    [[maybe_unused]] alignas(64) double v42[kB];
     [[maybe_unused]] alignas(64) double a28[kB] = {};
     (void)gb;
     for (int i = 0; i < nb; ++i) {
@@ -883,7 +879,7 @@ struct beta_proportion_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v31 = 0.0;
         if constexpr (kGrad) v31 = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v20[i]);
-        if constexpr (kGrad) v43[i] = ir::binary_value_of<(ir::BinaryOp)2>(v31, pre[2]);
+        if constexpr (kGrad) v42[i] = ir::binary_value_of<(ir::BinaryOp)2>(v31, pre[2]);
       }
     }
     STANLI_LANES
@@ -902,31 +898,32 @@ struct beta_proportion_lpdf_family {
         [[maybe_unused]] double v33 = 0.0;
         if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v24[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], pre[1], v33, gb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v43[i];
+        if constexpr (kGrad) gb[0][i] += v42[i];
       }
     }
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a7 = 0.0;
       [[maybe_unused]] double a10 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
+      [[maybe_unused]] double v35 = 0.0;
+      [[maybe_unused]] double v38 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      if constexpr (kGrad) v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a28[i]);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v10[i], v13[i], v36, a10);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v7[i], v11[i], v36, a7);
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(a10, xb[2][i]);
+      if constexpr (kGrad) v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a28[i]);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v10[i], v13[i], v35, a10);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v7[i], v11[i], v35, a7);
+      if constexpr (kGrad) v38 = ir::binary_value_of<(ir::BinaryOp)2>(a10, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v9[i], xb[2][i], v10[i], a10, sink, gb[2][i]);
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], v9[i], v39, sink, gb[1][i]);
+      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], v9[i], v38, sink, gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], xb[2][i], v7[i], a7, gb[1][i], gb[2][i]);
     }
   }
   // beta_proportion_element_6, 2 ops once per call
   template <bool kGrad>
-  static void v7_prologue(const double* x, double* pre) {
+  static bool v7_prologue(const double* x, double* pre) {
     const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
     pre[0] = v9;
     const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
     pre[1] = v17;
+    return true;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v7(const double* x, const double* pre,
@@ -959,19 +956,18 @@ struct beta_proportion_lpdf_family {
       if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[0], v25, v33, g[0]);
       const double v34 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v32, x[2])) : 0.0;
       if (act & 0x4u) g[2] += v32 * pre[1];
-      const double v35 = (act & 0x1u) ? (ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0])) : 0.0;
       if (act & 0x2u) g[1] += v30 * x[2];
       if (act & 0x4u) g[2] += v30 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[1], v34, sink, g[1]);
-      const double v36 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a28)) : 0.0;
-      if (act & 0x6u) ir::table_pullback_of<360u>(v10, v13, v36, a10);
-      if (act & 0x6u) ir::table_pullback_of<360u>(v7, v11, v36, a7);
-      const double v39 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a10, x[2])) : 0.0;
+      const double v35 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a28)) : 0.0;
+      if (act & 0x6u) ir::table_pullback_of<360u>(v10, v13, v35, a10);
+      if (act & 0x6u) ir::table_pullback_of<360u>(v7, v11, v35, a7);
+      const double v38 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a10, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], x[2], v10, a10, sink, g[2]);
-      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v39, sink, g[1]);
+      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v38, sink, g[1]);
       if (act & 0x6u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[1], x[2], v7, a7, g[1], g[2]);
-      const double v43 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, v35)) : 0.0;
-      if (act & 0x1u) g[0] += v43;
+      const double v42 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v31, x[0])) : 0.0;
+      if (act & 0x1u) g[0] += v42;
     } else {
       (void)g;
     }
@@ -993,7 +989,7 @@ struct beta_proportion_lpdf_family {
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v25[kB];
     [[maybe_unused]] alignas(64) double v30[kB];
-    [[maybe_unused]] alignas(64) double v43[kB];
+    [[maybe_unused]] alignas(64) double v42[kB];
     [[maybe_unused]] alignas(64) double a28[kB] = {};
     (void)gb;
     for (int i = 0; i < nb; ++i) {
@@ -1022,10 +1018,8 @@ struct beta_proportion_lpdf_family {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v31 = 0.0;
-        [[maybe_unused]] double v35 = 0.0;
         if constexpr (kGrad) v31 = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v20[i]);
-        if constexpr (kGrad) v35 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[0][i]);
-        if constexpr (kGrad) v43[i] = ir::binary_value_of<(ir::BinaryOp)2>(v31, v35);
+        if constexpr (kGrad) v42[i] = ir::binary_value_of<(ir::BinaryOp)3>(v31, xb[0][i]);
       }
     }
     STANLI_LANES
@@ -1044,27 +1038,28 @@ struct beta_proportion_lpdf_family {
         [[maybe_unused]] double v33 = 0.0;
         if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v24[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], v25[i], v33, gb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v43[i];
+        if constexpr (kGrad) gb[0][i] += v42[i];
       }
     }
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a7 = 0.0;
       [[maybe_unused]] double a10 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
+      [[maybe_unused]] double v35 = 0.0;
+      [[maybe_unused]] double v38 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      if constexpr (kGrad) v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a28[i]);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v10[i], v13[i], v36, a10);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v7[i], v11[i], v36, a7);
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(a10, xb[2][i]);
+      if constexpr (kGrad) v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a28[i]);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v10[i], v13[i], v35, a10);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v7[i], v11[i], v35, a7);
+      if constexpr (kGrad) v38 = ir::binary_value_of<(ir::BinaryOp)2>(a10, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], xb[2][i], v10[i], a10, sink, gb[2][i]);
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], pre[0], v39, sink, gb[1][i]);
+      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], pre[0], v38, sink, gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], xb[2][i], v7[i], a7, gb[1][i], gb[2][i]);
     }
   }
   // beta_proportion_element_6, 5 ops once per call
   template <bool kGrad>
-  static void v8_prologue(const double* x, double* pre) {
+  static bool v8_prologue(const double* x, double* pre) {
+    bool ok = true;
     const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
     pre[0] = v9;
     const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
@@ -1074,9 +1069,10 @@ struct beta_proportion_lpdf_family {
     const double v25 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[0]);
     pre[3] = v25;
     if constexpr (kGrad) {
-      const double v35 = ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0]);
-      pre[4] = v35;
+      const double r2 = 1.0 / x[0];
+      pre[4] = r2; ok &= std::isnormal(r2);
     }
+    return ok;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v8(const double* x, const double* pre,
@@ -1110,15 +1106,15 @@ struct beta_proportion_lpdf_family {
       if (act & 0x2u) g[1] += v30 * x[2];
       if (act & 0x4u) g[2] += v30 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[1], v34, sink, g[1]);
-      const double v36 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a28)) : 0.0;
-      if (act & 0x6u) ir::table_pullback_of<360u>(v10, v13, v36, a10);
-      if (act & 0x6u) ir::table_pullback_of<360u>(v7, v11, v36, a7);
-      const double v39 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a10, x[2])) : 0.0;
+      const double v35 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a28)) : 0.0;
+      if (act & 0x6u) ir::table_pullback_of<360u>(v10, v13, v35, a10);
+      if (act & 0x6u) ir::table_pullback_of<360u>(v7, v11, v35, a7);
+      const double v38 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a10, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], x[2], v10, a10, sink, g[2]);
-      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v39, sink, g[1]);
+      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v38, sink, g[1]);
       if (act & 0x6u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[1], x[2], v7, a7, g[1], g[2]);
-      const double v43 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, pre[4])) : 0.0;
-      if (act & 0x1u) g[0] += v43;
+      const double v42 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v31, pre[4])) : 0.0;
+      if (act & 0x1u) g[0] += v42;
     } else {
       (void)g;
     }
@@ -1137,7 +1133,7 @@ struct beta_proportion_lpdf_family {
     [[maybe_unused]] alignas(64) double v20[kB];
     [[maybe_unused]] alignas(64) double v24[kB];
     [[maybe_unused]] alignas(64) double v30[kB];
-    [[maybe_unused]] alignas(64) double v43[kB];
+    [[maybe_unused]] alignas(64) double v42[kB];
     [[maybe_unused]] alignas(64) double a28[kB] = {};
     (void)gb;
     for (int i = 0; i < nb; ++i) {
@@ -1162,7 +1158,7 @@ struct beta_proportion_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v31 = 0.0;
         if constexpr (kGrad) v31 = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v20[i]);
-        if constexpr (kGrad) v43[i] = ir::binary_value_of<(ir::BinaryOp)2>(v31, pre[4]);
+        if constexpr (kGrad) v42[i] = ir::binary_value_of<(ir::BinaryOp)2>(v31, pre[4]);
       }
     }
     STANLI_LANES
@@ -1181,21 +1177,21 @@ struct beta_proportion_lpdf_family {
         [[maybe_unused]] double v33 = 0.0;
         if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(a28[i], v24[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], pre[3], v33, gb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v43[i];
+        if constexpr (kGrad) gb[0][i] += v42[i];
       }
     }
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a7 = 0.0;
       [[maybe_unused]] double a10 = 0.0;
-      [[maybe_unused]] double v36 = 0.0;
-      [[maybe_unused]] double v39 = 0.0;
+      [[maybe_unused]] double v35 = 0.0;
+      [[maybe_unused]] double v38 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      if constexpr (kGrad) v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a28[i]);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v10[i], v13[i], v36, a10);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v7[i], v11[i], v36, a7);
-      if constexpr (kGrad) v39 = ir::binary_value_of<(ir::BinaryOp)2>(a10, xb[2][i]);
+      if constexpr (kGrad) v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a28[i]);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v10[i], v13[i], v35, a10);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v7[i], v11[i], v35, a7);
+      if constexpr (kGrad) v38 = ir::binary_value_of<(ir::BinaryOp)2>(a10, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], xb[2][i], v10[i], a10, sink, gb[2][i]);
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], pre[0], v39, sink, gb[1][i]);
+      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], pre[0], v38, sink, gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], xb[2][i], v7[i], a7, gb[1][i], gb[2][i]);
     }
   }
@@ -1298,20 +1294,19 @@ struct beta_proportion_lpdf_family {
       if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[0], v27, v35, g[0]);
       const double v36 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v34, x[2])) : 0.0;
       if (act & 0x4u) g[2] += v34 * v19;
-      const double v37 = (act & 0x1u) ? (ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0])) : 0.0;
       if (act & 0x2u) g[1] += v32 * x[2];
       if (act & 0x4u) g[2] += v32 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v19, v36, sink, g[1]);
-      const double v38 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a30)) : 0.0;
-      if (act & 0x6u) ir::table_pullback_of<360u>(v11, v14, v38, a11);
-      if (act & 0x6u) ir::table_pullback_of<360u>(v8, v12, v38, a8);
-      const double v41 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, x[2])) : 0.0;
+      const double v37 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a30)) : 0.0;
+      if (act & 0x6u) ir::table_pullback_of<360u>(v11, v14, v37, a11);
+      if (act & 0x6u) ir::table_pullback_of<360u>(v8, v12, v37, a8);
+      const double v40 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v10, x[2], v11, a11, sink, g[2]);
-      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v10, v41, sink, g[1]);
+      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v10, v40, sink, g[1]);
       if (act & 0x6u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[1], x[2], v8, a8, g[1], g[2]);
       if (act & 0x4u) ir::table_pullback_of<360u>(x[2], v7, a30, g[2]);
-      const double v45 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v33, v37)) : 0.0;
-      if (act & 0x1u) g[0] += v45;
+      const double v44 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v33, x[0])) : 0.0;
+      if (act & 0x1u) g[0] += v44;
     } else {
       (void)g;
     }
@@ -1336,7 +1331,7 @@ struct beta_proportion_lpdf_family {
     [[maybe_unused]] alignas(64) double v26[kB];
     [[maybe_unused]] alignas(64) double v27[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
-    [[maybe_unused]] alignas(64) double v45[kB];
+    [[maybe_unused]] alignas(64) double v44[kB];
     [[maybe_unused]] alignas(64) double a30[kB] = {};
     (void)gb;
     for (int i = 0; i < nb; ++i) {
@@ -1369,10 +1364,8 @@ struct beta_proportion_lpdf_family {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v33 = 0.0;
-        [[maybe_unused]] double v37 = 0.0;
         if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v22[i]);
-        if constexpr (kGrad) v37 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[0][i]);
-        if constexpr (kGrad) v45[i] = ir::binary_value_of<(ir::BinaryOp)2>(v33, v37);
+        if constexpr (kGrad) v44[i] = ir::binary_value_of<(ir::BinaryOp)3>(v33, xb[0][i]);
       }
     }
     STANLI_LANES
@@ -1391,36 +1384,38 @@ struct beta_proportion_lpdf_family {
         [[maybe_unused]] double v35 = 0.0;
         if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v26[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], v27[i], v35, gb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v45[i];
+        if constexpr (kGrad) gb[0][i] += v44[i];
       }
     }
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double a11 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v41 = 0.0;
+      [[maybe_unused]] double v37 = 0.0;
+      [[maybe_unused]] double v40 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      if constexpr (kGrad) v38 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a30[i]);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v11[i], v14[i], v38, a11);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v8[i], v12[i], v38, a8);
-      if constexpr (kGrad) v41 = ir::binary_value_of<(ir::BinaryOp)2>(a11, xb[2][i]);
+      if constexpr (kGrad) v37 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a30[i]);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v11[i], v14[i], v37, a11);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v8[i], v12[i], v37, a8);
+      if constexpr (kGrad) v40 = ir::binary_value_of<(ir::BinaryOp)2>(a11, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v10[i], xb[2][i], v11[i], a11, sink, gb[2][i]);
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], v10[i], v41, sink, gb[1][i]);
+      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], v10[i], v40, sink, gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], xb[2][i], v8[i], a8, gb[1][i], gb[2][i]);
       if constexpr (kGrad) ir::table_pullback_of<360u>(xb[2][i], v7[i], a30[i], gb[2][i]);
     }
   }
   // beta_proportion_element_7, 3 ops once per call
   template <bool kGrad>
-  static void v11_prologue(const double* x, double* pre) {
+  static bool v11_prologue(const double* x, double* pre) {
+    bool ok = true;
     const double v23 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[0]);
     pre[0] = v23;
     const double v27 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[0]);
     pre[1] = v27;
     if constexpr (kGrad) {
-      const double v37 = ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0]);
-      pre[2] = v37;
+      const double r2 = 1.0 / x[0];
+      pre[2] = r2; ok &= std::isnormal(r2);
     }
+    return ok;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v11(const double* x, const double* pre,
@@ -1458,16 +1453,16 @@ struct beta_proportion_lpdf_family {
       if (act & 0x2u) g[1] += v32 * x[2];
       if (act & 0x4u) g[2] += v32 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v19, v36, sink, g[1]);
-      const double v38 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a30)) : 0.0;
-      if (act & 0x6u) ir::table_pullback_of<360u>(v11, v14, v38, a11);
-      if (act & 0x6u) ir::table_pullback_of<360u>(v8, v12, v38, a8);
-      const double v41 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, x[2])) : 0.0;
+      const double v37 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a30)) : 0.0;
+      if (act & 0x6u) ir::table_pullback_of<360u>(v11, v14, v37, a11);
+      if (act & 0x6u) ir::table_pullback_of<360u>(v8, v12, v37, a8);
+      const double v40 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v10, x[2], v11, a11, sink, g[2]);
-      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v10, v41, sink, g[1]);
+      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], v10, v40, sink, g[1]);
       if (act & 0x6u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[1], x[2], v8, a8, g[1], g[2]);
       if (act & 0x4u) ir::table_pullback_of<360u>(x[2], v7, a30, g[2]);
-      const double v45 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[2])) : 0.0;
-      if (act & 0x1u) g[0] += v45;
+      const double v44 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[2])) : 0.0;
+      if (act & 0x1u) g[0] += v44;
     } else {
       (void)g;
     }
@@ -1489,7 +1484,7 @@ struct beta_proportion_lpdf_family {
     [[maybe_unused]] alignas(64) double v22[kB];
     [[maybe_unused]] alignas(64) double v26[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
-    [[maybe_unused]] alignas(64) double v45[kB];
+    [[maybe_unused]] alignas(64) double v44[kB];
     [[maybe_unused]] alignas(64) double a30[kB] = {};
     (void)gb;
     for (int i = 0; i < nb; ++i) {
@@ -1518,7 +1513,7 @@ struct beta_proportion_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v33 = 0.0;
         if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v22[i]);
-        if constexpr (kGrad) v45[i] = ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[2]);
+        if constexpr (kGrad) v44[i] = ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[2]);
       }
     }
     STANLI_LANES
@@ -1537,32 +1532,33 @@ struct beta_proportion_lpdf_family {
         [[maybe_unused]] double v35 = 0.0;
         if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v26[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], pre[1], v35, gb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v45[i];
+        if constexpr (kGrad) gb[0][i] += v44[i];
       }
     }
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double a11 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v41 = 0.0;
+      [[maybe_unused]] double v37 = 0.0;
+      [[maybe_unused]] double v40 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      if constexpr (kGrad) v38 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a30[i]);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v11[i], v14[i], v38, a11);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v8[i], v12[i], v38, a8);
-      if constexpr (kGrad) v41 = ir::binary_value_of<(ir::BinaryOp)2>(a11, xb[2][i]);
+      if constexpr (kGrad) v37 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a30[i]);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v11[i], v14[i], v37, a11);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v8[i], v12[i], v37, a8);
+      if constexpr (kGrad) v40 = ir::binary_value_of<(ir::BinaryOp)2>(a11, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, v10[i], xb[2][i], v11[i], a11, sink, gb[2][i]);
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], v10[i], v41, sink, gb[1][i]);
+      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], v10[i], v40, sink, gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], xb[2][i], v8[i], a8, gb[1][i], gb[2][i]);
       if constexpr (kGrad) ir::table_pullback_of<360u>(xb[2][i], v7[i], a30[i], gb[2][i]);
     }
   }
   // beta_proportion_element_7, 2 ops once per call
   template <bool kGrad>
-  static void v12_prologue(const double* x, double* pre) {
+  static bool v12_prologue(const double* x, double* pre) {
     const double v10 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
     pre[0] = v10;
     const double v19 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
     pre[1] = v19;
+    return true;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v12(const double* x, const double* pre,
@@ -1597,20 +1593,19 @@ struct beta_proportion_lpdf_family {
       if (act & 0x1u) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, x[0], v27, v35, g[0]);
       const double v36 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v34, x[2])) : 0.0;
       if (act & 0x4u) g[2] += v34 * pre[1];
-      const double v37 = (act & 0x1u) ? (ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0])) : 0.0;
       if (act & 0x2u) g[1] += v32 * x[2];
       if (act & 0x4u) g[2] += v32 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[1], v36, sink, g[1]);
-      const double v38 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a30)) : 0.0;
-      if (act & 0x6u) ir::table_pullback_of<360u>(v11, v14, v38, a11);
-      if (act & 0x6u) ir::table_pullback_of<360u>(v8, v12, v38, a8);
-      const double v41 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, x[2])) : 0.0;
+      const double v37 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a30)) : 0.0;
+      if (act & 0x6u) ir::table_pullback_of<360u>(v11, v14, v37, a11);
+      if (act & 0x6u) ir::table_pullback_of<360u>(v8, v12, v37, a8);
+      const double v40 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], x[2], v11, a11, sink, g[2]);
-      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v41, sink, g[1]);
+      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v40, sink, g[1]);
       if (act & 0x6u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[1], x[2], v8, a8, g[1], g[2]);
       if (act & 0x4u) ir::table_pullback_of<360u>(x[2], v7, a30, g[2]);
-      const double v45 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v33, v37)) : 0.0;
-      if (act & 0x1u) g[0] += v45;
+      const double v44 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)3>(v33, x[0])) : 0.0;
+      if (act & 0x1u) g[0] += v44;
     } else {
       (void)g;
     }
@@ -1633,7 +1628,7 @@ struct beta_proportion_lpdf_family {
     [[maybe_unused]] alignas(64) double v26[kB];
     [[maybe_unused]] alignas(64) double v27[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
-    [[maybe_unused]] alignas(64) double v45[kB];
+    [[maybe_unused]] alignas(64) double v44[kB];
     [[maybe_unused]] alignas(64) double a30[kB] = {};
     (void)gb;
     for (int i = 0; i < nb; ++i) {
@@ -1664,10 +1659,8 @@ struct beta_proportion_lpdf_family {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v33 = 0.0;
-        [[maybe_unused]] double v37 = 0.0;
         if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v22[i]);
-        if constexpr (kGrad) v37 = ir::unary_value_of<(ir::UnaryOp)24>(0u, xb[0][i]);
-        if constexpr (kGrad) v45[i] = ir::binary_value_of<(ir::BinaryOp)2>(v33, v37);
+        if constexpr (kGrad) v44[i] = ir::binary_value_of<(ir::BinaryOp)3>(v33, xb[0][i]);
       }
     }
     STANLI_LANES
@@ -1686,28 +1679,29 @@ struct beta_proportion_lpdf_family {
         [[maybe_unused]] double v35 = 0.0;
         if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v26[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], v27[i], v35, gb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v45[i];
+        if constexpr (kGrad) gb[0][i] += v44[i];
       }
     }
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double a11 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v41 = 0.0;
+      [[maybe_unused]] double v37 = 0.0;
+      [[maybe_unused]] double v40 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      if constexpr (kGrad) v38 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a30[i]);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v11[i], v14[i], v38, a11);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v8[i], v12[i], v38, a8);
-      if constexpr (kGrad) v41 = ir::binary_value_of<(ir::BinaryOp)2>(a11, xb[2][i]);
+      if constexpr (kGrad) v37 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a30[i]);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v11[i], v14[i], v37, a11);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v8[i], v12[i], v37, a8);
+      if constexpr (kGrad) v40 = ir::binary_value_of<(ir::BinaryOp)2>(a11, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], xb[2][i], v11[i], a11, sink, gb[2][i]);
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], pre[0], v41, sink, gb[1][i]);
+      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], pre[0], v40, sink, gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], xb[2][i], v8[i], a8, gb[1][i], gb[2][i]);
       if constexpr (kGrad) ir::table_pullback_of<360u>(xb[2][i], v7[i], a30[i], gb[2][i]);
     }
   }
   // beta_proportion_element_7, 5 ops once per call
   template <bool kGrad>
-  static void v13_prologue(const double* x, double* pre) {
+  static bool v13_prologue(const double* x, double* pre) {
+    bool ok = true;
     const double v10 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
     pre[0] = v10;
     const double v19 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, x[1]);
@@ -1717,9 +1711,10 @@ struct beta_proportion_lpdf_family {
     const double v27 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[0]);
     pre[3] = v27;
     if constexpr (kGrad) {
-      const double v37 = ir::unary_value_of<(ir::UnaryOp)24>(0u, x[0]);
-      pre[4] = v37;
+      const double r2 = 1.0 / x[0];
+      pre[4] = r2; ok &= std::isnormal(r2);
     }
+    return ok;
   }
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v13(const double* x, const double* pre,
@@ -1755,16 +1750,16 @@ struct beta_proportion_lpdf_family {
       if (act & 0x2u) g[1] += v32 * x[2];
       if (act & 0x4u) g[2] += v32 * x[1];
       if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[1], v36, sink, g[1]);
-      const double v38 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a30)) : 0.0;
-      if (act & 0x6u) ir::table_pullback_of<360u>(v11, v14, v38, a11);
-      if (act & 0x6u) ir::table_pullback_of<360u>(v8, v12, v38, a8);
-      const double v41 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, x[2])) : 0.0;
+      const double v37 = (act & 0x6u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a30)) : 0.0;
+      if (act & 0x6u) ir::table_pullback_of<360u>(v11, v14, v37, a11);
+      if (act & 0x6u) ir::table_pullback_of<360u>(v8, v12, v37, a8);
+      const double v40 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(a11, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], x[2], v11, a11, sink, g[2]);
-      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v41, sink, g[1]);
+      if (act & 0x2u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, x[1], pre[0], v40, sink, g[1]);
       if (act & 0x6u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[1], x[2], v8, a8, g[1], g[2]);
       if (act & 0x4u) ir::table_pullback_of<360u>(x[2], v7, a30, g[2]);
-      const double v45 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[4])) : 0.0;
-      if (act & 0x1u) g[0] += v45;
+      const double v44 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[4])) : 0.0;
+      if (act & 0x1u) g[0] += v44;
     } else {
       (void)g;
     }
@@ -1784,7 +1779,7 @@ struct beta_proportion_lpdf_family {
     [[maybe_unused]] alignas(64) double v22[kB];
     [[maybe_unused]] alignas(64) double v26[kB];
     [[maybe_unused]] alignas(64) double v32[kB];
-    [[maybe_unused]] alignas(64) double v45[kB];
+    [[maybe_unused]] alignas(64) double v44[kB];
     [[maybe_unused]] alignas(64) double a30[kB] = {};
     (void)gb;
     for (int i = 0; i < nb; ++i) {
@@ -1811,7 +1806,7 @@ struct beta_proportion_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v33 = 0.0;
         if constexpr (kGrad) v33 = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v22[i]);
-        if constexpr (kGrad) v45[i] = ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[4]);
+        if constexpr (kGrad) v44[i] = ir::binary_value_of<(ir::BinaryOp)2>(v33, pre[4]);
       }
     }
     STANLI_LANES
@@ -1830,21 +1825,21 @@ struct beta_proportion_lpdf_family {
         [[maybe_unused]] double v35 = 0.0;
         if constexpr (kGrad) v35 = ir::binary_value_of<(ir::BinaryOp)2>(a30[i], v26[i]);
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)29>(0u, xb[0][i], pre[3], v35, gb[0][i]);
-        if constexpr (kGrad) gb[0][i] += v45[i];
+        if constexpr (kGrad) gb[0][i] += v44[i];
       }
     }
     for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double a8 = 0.0;
       [[maybe_unused]] double a11 = 0.0;
-      [[maybe_unused]] double v38 = 0.0;
-      [[maybe_unused]] double v41 = 0.0;
+      [[maybe_unused]] double v37 = 0.0;
+      [[maybe_unused]] double v40 = 0.0;
       [[maybe_unused]] double sink = 0.0;
-      if constexpr (kGrad) v38 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a30[i]);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v11[i], v14[i], v38, a11);
-      if constexpr (kGrad) ir::table_pullback_of<360u>(v8[i], v12[i], v38, a8);
-      if constexpr (kGrad) v41 = ir::binary_value_of<(ir::BinaryOp)2>(a11, xb[2][i]);
+      if constexpr (kGrad) v37 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a30[i]);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v11[i], v14[i], v37, a11);
+      if constexpr (kGrad) ir::table_pullback_of<360u>(v8[i], v12[i], v37, a8);
+      if constexpr (kGrad) v40 = ir::binary_value_of<(ir::BinaryOp)2>(a11, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, pre[0], xb[2][i], v11[i], a11, sink, gb[2][i]);
-      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], pre[0], v41, sink, gb[1][i]);
+      if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, 0x1.0000000000000p+0, xb[1][i], pre[0], v40, sink, gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], xb[2][i], v8[i], a8, gb[1][i], gb[2][i]);
       if constexpr (kGrad) ir::table_pullback_of<360u>(xb[2][i], v7[i], a30[i], gb[2][i]);
     }
@@ -1992,7 +1987,7 @@ struct beta_proportion_lpdf_family {
   // Once per call: the values of the variant that read only arguments
   // of length 1, at x.
   template <bool kGrad>
-  static void prologue(unsigned v, const double* x, double* pre) {
+  static bool prologue(unsigned v, const double* x, double* pre) {
     switch (v) {
       case 1u:
         return v1_prologue<kGrad>(x, pre);
@@ -2017,6 +2012,25 @@ struct beta_proportion_lpdf_family {
     }
     (void)x;
     (void)pre;
+    return true;
+  }
+  // Fallback variant with exact division when a hoisted reciprocal is not normal.
+  static unsigned fallback(unsigned v) {
+    switch (v) {
+      case 1u:
+        return 0u;
+      case 3u:
+        return 0u;
+      case 6u:
+        return 5u;
+      case 8u:
+        return 5u;
+      case 11u:
+        return 10u;
+      case 13u:
+        return 10u;
+    }
+    return v;
   }
   // The kept terms of one element at x, the partials of the autodiff
   // arguments (bits of act) added into g.

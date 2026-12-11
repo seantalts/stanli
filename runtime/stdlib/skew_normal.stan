@@ -63,18 +63,17 @@ functions {
     return -log(sigma);
   }
   real skew_normal_t3(real y, real mu, real sigma) {
-    return -0.5 * square((y - mu) * inv(sigma));
+    return -0.5 * square((y - mu) / sigma);
   }
   real skew_normal_t4(real y, real mu, real sigma, real alpha) {
     real d = y - mu;
-    real inv_s = inv(sigma);
-    real q = d * inv_s;
+    real q = d / sigma;
     real u = alpha * q;
     real inv_sqrt2_hi = 0.70710678118654757273731092936941422522068023681640625;
     real inv_sqrt2_lo = -4.8336466567264567255e-17;
     real x = -u * inv_sqrt2_hi;
     real r_q = fma(-q, fmin(sigma, 1e308), d);
-    real r_u = fma(alpha, q, -u) + alpha * r_q * inv_s;
+    real r_u = fma(alpha, q, -u) + alpha * (r_q / sigma);
     real dx = -(fma(u, inv_sqrt2_hi, x) + u * inv_sqrt2_lo
                 + r_u * inv_sqrt2_hi);
     return log_erfc_dx(x, dx);

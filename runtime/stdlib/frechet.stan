@@ -46,8 +46,8 @@ functions {
     // is below about 1e8. Clamping c to [-0.5, 0.5] keeps (1 + c) positive and
     // finite even if z overflows to +inf or y = +inf (making fma NaN), and
     // multiplying p * (1 + c) keeps p = +inf at -inf rather than NaN.
-    real z = sigma * inv(y);
-    real c = alpha * fma(-z, y, sigma) * inv(sigma);
+    real z = sigma / y;
+    real c = alpha * (fma(-z, fmin(y, 1e308), sigma) / sigma);
     real p = pow(z, alpha);
     return -p * (1.0 + fmin(fmax(c, -0.5), 0.5));
   }

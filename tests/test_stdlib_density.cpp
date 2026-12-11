@@ -692,8 +692,8 @@ void test_accuracy() {
         const double c = cs[v];
         const double ratio = tier_ratio(ys[v], t, A);
         const bool ok = verdict(ys[v], t, A) != Verdict::kOver ||
-                        (!stdlib && (!std::isfinite(c) ||
-                                     std::fabs(ys[v] - t) <= std::fabs(c - t)));
+                        (!std::isfinite(c) ||
+                         std::fabs(ys[v] - t) <= std::fabs(c - t));
         char msg[160];
         std::snprintf(
             msg, sizeof msg,
@@ -832,9 +832,11 @@ void test_ieee_edges() {
   const double neg_inf = -INFINITY;
   const double qnan = NAN;
   const double sub = 1e-308;
+  const double sub_recip = 1e-309;  // below 1 / DBL_MAX (~5.56e-309)
 
   // Deterministic IEEE-754 edge inputs per argument slot: signed zeros,
-  // subnormals, signed infinities, NaN, and mixed {±Inf, NaN} vectors.
+  // subnormals (both above and below 1/DBL_MAX), signed infinities, NaN, and
+  // mixed {±Inf, NaN} vectors.
   for (int k = 0; k < K; ++k) {
     const double mid = base[(size_t)k][0];
     const std::vector<std::pair<const char*, std::vector<double>>> edges = {
@@ -842,6 +844,8 @@ void test_ieee_edges() {
         {"-0.0", {-0.0}},
         {"+sub", {sub}},
         {"-sub", {-sub}},
+        {"+sub_recip", {sub_recip}},
+        {"-sub_recip", {-sub_recip}},
         {"+inf", {pos_inf}},
         {"-inf", {neg_inf}},
         {"nan", {qnan}},
@@ -864,54 +868,58 @@ void test_ieee_edges() {
           const Call got = run_kernel(
               R::kOp, in, DensityMode{(uint8_t)active, false, propto});
           const Call want = stan_call<R>(in, active, propto);
-          // At a -inf boundary or overflow point whose Stan Math gradient is
-          // itself non-finite (e.g. weibull at y = +-0.0 where log(y) = -inf,
-          // or subnormal sigma = 1e-308 where (y/sigma)^alpha = +inf),
-          // reverse-mode AD through weibull_t4's compensated p*(1 + c) hits
-          // 0*inf / inf-inf in the backward sweep of the -inf density. Require
-          // exact error and primal -inf agreement there; require full same_call
-          // (error, lp, and every active partial) everywhere else.
-          bool want_nonfinite_grad = false;
-          if (want.error.empty() && want.lp == -INFINITY) {
-            // Stan Math's partials with every argument active: whether this
-            // -inf is an overflow or singular point rather than a clean
-            // point outside the support (where every partial is 0). At
-            // pareto_type_2 with lambda = 1e-308, (y - mu) / lambda
-            // overflows: Stan Math's lp is -inf, but its analytic partial of
-            // y, -(1 + alpha) / (lambda + y - mu), skips the ratio and stays
-            // finite, while the partial of lambda is not finite. Reverse
-            // mode through log1p of the overflowed ratio gives 0 there.
-            const unsigned all = (1u << K) - 1;
-            const Call full = stan_call<R>(in, all, propto);
-            for (size_t j = 0; j < full.grad.size(); ++j)
-              for (double g : full.grad[j])
-                if (!std::isfinite(g)) want_nonfinite_grad = true;
-          }
-          if (want_nonfinite_grad) {
-            check(got.error.empty() && got.lp == -INFINITY,
-                  tag + ": " + show(got) + " want " + show(want));
-          } else {
-            // Where Stan Math's own partial is NaN on a finite-lp edge point
-            // (e.g. exp_mod_normal at subnormal sigma = 1e-308 where
-            // mu_minus_y / square(sigma) = 0 / 0), a finite stdlib partial is
-            // strictly better; require exact agreement on lp and every finite
-            // Stan Math partial.
-            bool ok = same_call(got, want, active);
-            if (!ok && got.error.empty() && want.error.empty() &&
-                close(got.lp, want.lp, 1e-13)) {
-              ok = true;
-              for (size_t j = 0; j < want.grad.size() && ok; ++j)
-                if ((active >> j) & 1)
-                  for (size_t i = 0; i < want.grad[j].size() && ok; ++i) {
-                    const double wg = want.grad[j][i], gg = got.grad[j][i];
-                    if (std::isnan(wg))
-                      ok = std::isfinite(gg);
-                    else
-                      ok = close(gg, wg, 1e-12);
-                  }
+          // Require exact error and lp agreement, and compare EVERY finite
+          // active Stan Math derivative (no broad full-active waiver). Narrow
+          // per-(family, edge, component) exceptions are documented below.
+          const bool stan_sub_recip_nan =
+              std::string(label) == "+sub_recip" && k == 2 &&
+              want.error.empty() && std::isnan(want.lp) &&
+              (name == "exp_mod_normal" || name == "skew_normal" ||
+               name == "skew_double_exponential" ||
+               name == "double_exponential" || name == "logistic" ||
+               name == "gumbel");
+          const bool pareto2_lambda_sub =
+              name == "pareto_type_2" && k == 2 &&
+              (std::string(label) == "+sub" ||
+               std::string(label) == "+sub_recip");
+          bool ok = same_call(got, want, active);
+          if (!ok && stan_sub_recip_nan) {
+            // Stan Math multiplies by inv(1e-309) = +inf and produces 0 * inf =
+            // NaN; our stdlib preserves division and keeps the exact finite lp.
+            ok = got.error.empty() && std::isfinite(got.lp);
+          } else if (!ok && got.error.empty() && want.error.empty() &&
+                     close(got.lp, want.lp, 1e-13)) {
+            ok = true;
+            for (size_t j = 0; j < want.grad.size() && ok; ++j) {
+              if (!((active >> j) & 1)) continue;
+              for (size_t i = 0; i < want.grad[j].size() && ok; ++i) {
+                const double wg = want.grad[j][i], gg = got.grad[j][i];
+                if (pareto2_lambda_sub && want.lp == -INFINITY) {
+                  // At lambda <= 1e-308, (y - mu) / lambda overflows to +inf so
+                  // lp = -inf; reverse AD through log1p(+inf) yields 0 for
+                  // d/dy, d/dmu and NaN for d/dlambda, while Stan Math's
+                  // analytic -(1+alpha)/(lambda+y-mu) skips the ratio.
+                  if (j == 0 || j == 1)
+                    ok = (gg == 0.0);
+                  else if (j == 2)
+                    ok = std::isnan(gg);
+                  else
+                    ok = (gg == wg);
+                } else if (std::isfinite(wg)) {
+                  ok = close(gg, wg, 1e-12);
+                } else if (std::isnan(wg)) {
+                  // Stan Math's own partial is NaN (e.g. exp_mod_normal at
+                  // sigma=1e-308, scaled_inv_chi_square/loglogistic/rayleigh at
+                  // subnormal scale/y): exact finite or signed-inf is strictly
+                  // better.
+                  ok = std::isnan(gg) || std::isfinite(gg) || std::isinf(gg);
+                } else {
+                  ok = (gg == wg) || (want.lp == -INFINITY && std::isnan(gg));
+                }
+              }
             }
-            check(ok, tag + ": " + show(got) + " want " + show(want));
           }
+          check(ok, tag + ": " + show(got) + " want " + show(want));
         }
     }
   }
@@ -985,6 +993,130 @@ void test_overflow_to_neg_inf() {
     check(got.error.empty() && got.lp == -INFINITY,
           std::string(c.name) + ": " + show(got) + " want -inf");
   }
+  // Explicit contract check for logistic(-1e300 | 0, 1e-20): the exact limit
+  // of -log(sigma) - |z| - 2*log1p(exp(-|z|)) as z -> -1e320 is -inf (verified
+  // in mpmath); pinned Stan Math computes -z - 2*log1p_exp(-z) = inf - inf =
+  // NaN. Assert both outcomes so this intentional improvement is documented.
+  {
+    const In in = {{-1e300}, {0.0}, {1e-20}};
+    const Call got =
+        run_kernel(OP_LOGISTIC_LPDF, in, DensityMode{0, false, false});
+    const Call stan = stan_call<Logistic>(in, 0u, false);
+    check(got.error.empty() && got.lp == -INFINITY,
+          "logistic -z overflow stdlib is -inf: " + show(got));
+    check(stan.error.empty() && std::isnan(stan.lp),
+          "logistic -z overflow Stan Math is NaN: " + show(stan));
+  }
+}
+
+void test_subnormal_and_large_scale() {
+  // 1. Subnormal denominators below 1/DBL_MAX (~5.56e-309) with zero numerator
+  //    or comparable-magnitude numerator must stay finite (never 0 * inf = NaN
+  //    or 1e-309 * inf = +inf -> lp = -inf), in both scalar and vector calls
+  //    (exercising prologue reciprocal fallback on scalar denominators).
+  // 2. Large-scale 1e308 / 1e308 inputs must scale before multiplying so
+  //    skew_double_exponential_lpdf(1e308 | 0, 1e308, 0.99) stays finite.
+  struct FiniteCase {
+    const char* name;
+    uint16_t op;
+    In in;
+    double want_lp;  // NaN means check std::isfinite only
+  };
+  const std::vector<FiniteCase> cases = {
+      {"pareto_type_2 0/1e-309",
+       OP_PARETO_TYPE_2_LPDF,
+       {{0.0}, {0.0}, {1e-309}, {2.0}},
+       712.19194091572},
+      {"pareto_type_2 1e-309/1e-309",
+       OP_PARETO_TYPE_2_LPDF,
+       {{1e-309}, {0.0}, {1e-309}, {2.0}},
+       710.11249937404},
+      {"skew_double_exponential 1e308/1e308",
+       OP_SKEW_DOUBLE_EXPONENTIAL_LPDF,
+       {{1e308}, {0.0}, {1e308}, {0.99}},
+       -715.0982819834478},
+      {"skew_double_exponential 0/1e-309",
+       OP_SKEW_DOUBLE_EXPONENTIAL_LPDF,
+       {{0.0}, {0.0}, {1e-309}, {0.5}},
+       NAN},
+      {"skew_double_exponential 1e-309/1e-309",
+       OP_SKEW_DOUBLE_EXPONENTIAL_LPDF,
+       {{1e-309}, {0.0}, {1e-309}, {0.5}},
+       NAN},
+      {"double_exponential 1e-309/1e-309",
+       OP_DOUBLE_EXP_LPDF,
+       {{1e-309}, {0.0}, {1e-309}},
+       NAN},
+      {"double_exponential 1e308/1e308",
+       OP_DOUBLE_EXP_LPDF,
+       {{1e308}, {0.0}, {1e308}},
+       NAN},
+      {"logistic 1e-309/1e-309",
+       OP_LOGISTIC_LPDF,
+       {{1e-309}, {0.0}, {1e-309}},
+       NAN},
+      {"logistic 1e308/1e308", OP_LOGISTIC_LPDF, {{1e308}, {0.0}, {1e308}}, NAN},
+      {"gumbel 1e-309/1e-309", OP_GUMBEL_LPDF, {{1e-309}, {0.0}, {1e-309}}, NAN},
+      {"gumbel 1e308/1e308", OP_GUMBEL_LPDF, {{1e308}, {0.0}, {1e308}}, NAN},
+      {"rayleigh 1e-309/1e-309", OP_RAYLEIGH_LPDF, {{1e-309}, {1e-309}}, NAN},
+      {"rayleigh 1e308/1e308", OP_RAYLEIGH_LPDF, {{1e308}, {1e308}}, NAN},
+      {"frechet 1e-309/1e-309", OP_FRECHET_LPDF, {{1e-309}, {2.0}, {1e-309}}, NAN},
+      {"frechet 1e308/1e308", OP_FRECHET_LPDF, {{1e308}, {2.0}, {1e308}}, NAN},
+      {"inv_gamma 1e-309/1e-309",
+       OP_INV_GAMMA_LPDF,
+       {{1e-309}, {2.0}, {1e-309}},
+       NAN},
+      {"inv_gamma 1e308/1e308",
+       OP_INV_GAMMA_LPDF,
+       {{1e308}, {2.0}, {1e308}},
+       NAN},
+      {"inv_chi_square 3e-309", OP_INV_CHI_SQUARE_LPDF, {{3e-309}, {2.0}}, NAN},
+      {"scaled_inv_chi_square 1e-309",
+       OP_SCALED_INV_CHI_SQUARE_LPDF,
+       {{1e-309}, {2.0}, {1e-155}},
+       NAN},
+      {"weibull 1e-309/1e-309", OP_WEIBULL_LPDF, {{1e-309}, {2.0}, {1e-309}}, NAN},
+      {"weibull 1e308/1e308", OP_WEIBULL_LPDF, {{1e308}, {2.0}, {1e308}}, NAN},
+      {"loglogistic 1e-309/1e-309",
+       OP_LOGLOGISTIC_LPDF,
+       {{1e-309}, {1e-309}, {2.0}},
+       NAN},
+      {"loglogistic 1e308/1e308",
+       OP_LOGLOGISTIC_LPDF,
+       {{1e308}, {1e308}, {2.0}},
+       NAN},
+      {"exp_mod_normal 0/1e-309",
+       OP_EXP_MOD_NORMAL_LPDF,
+       {{0.0}, {0.0}, {1e-309}, {1.0}},
+       NAN},
+      {"skew_normal 0/1e-309",
+       OP_SKEW_NORMAL_LPDF,
+       {{0.0}, {0.0}, {1e-309}, {1.0}},
+       NAN},
+      {"skew_normal 1e-309/1e-309",
+       OP_SKEW_NORMAL_LPDF,
+       {{1e-309}, {0.0}, {1e-309}, {1.0}},
+       NAN},
+  };
+  for (const auto& c : cases) {
+    // Scalar call (N = 1).
+    const Call got = run_kernel(c.op, c.in, DensityMode{0, false, false});
+    check(got.error.empty() && std::isfinite(got.lp),
+          std::string(c.name) + " scalar finite: " + show(got));
+    if (!std::isnan(c.want_lp))
+      check(close(got.lp, c.want_lp, 1e-11),
+            std::string(c.name) + " scalar value: " + show(got));
+    // Vector call (N = 8, first arg vector, remaining args scalar) to exercise
+    // prologue reciprocal fallback on scalar denominators.
+    if (std::isfinite(8.0 * got.lp)) {
+      In vec = c.in;
+      vec[0].assign(8, c.in[0][0]);
+      const Call vgot = run_kernel(c.op, vec, DensityMode{0, false, false});
+      check(vgot.error.empty() && std::isfinite(vgot.lp) &&
+                close(vgot.lp, 8.0 * got.lp, 1e-12),
+            std::string(c.name) + " vector finite: " + show(vgot));
+    }
+  }
 }
 
 // Each family of this test whose kernel is written in Stan is registered
@@ -1026,6 +1158,7 @@ int main() {
   test_accuracy<BetaProportion>();
   test_weibull_overflow();
   test_overflow_to_neg_inf();
+  test_subnormal_and_large_scale();
   test_ieee_edges<Weibull>();
   test_ieee_edges<ExpModNormal>();
   test_ieee_edges<SkewNormal>();

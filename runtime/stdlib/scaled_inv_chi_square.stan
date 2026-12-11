@@ -43,6 +43,6 @@ functions {
     return -(0.5 * nu + 1.0) * log(y);
   }
   real scaled_inv_chi_square_t4(real y, real nu, real s) {
-    return -0.5 * nu * square(s) * inv(y);
+    return -nu * ((0.5 * square(s)) / y);
   }
 }

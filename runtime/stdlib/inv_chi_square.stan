@@ -30,6 +30,6 @@ functions {
     return -(0.5 * nu + 1.0) * log(y);
   }
   real inv_chi_square_t3(real y) {
-    return -0.5 * inv(y);
+    return -0.5 / y;
   }
 }

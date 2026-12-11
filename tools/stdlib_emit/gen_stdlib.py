@@ -662,8 +662,32 @@ def hoisted(el, d, scalars):
     return frozenset(h)
 
 
-def emit_variant(fam, el, vid, hoist, L):
-    """The prologue and the element of one (kept terms, hoisted ops)."""
+def recip_hoisted(el, d, scalars, hoist):
+    """Denominators of element-varying divisions that depend only on
+    length-1 arguments: their reciprocals move to the prologue, guarded
+    by std::isnormal so subnormal or huge denominators fall back to exact
+    division."""
+    r, seen = [], set()
+    for op in el["fwd"] + el["bwd"]:
+        if op["outs"] and op["outs"][0] in hoist:
+            continue
+        denom = None
+        if op["kind"] == "Binary" and op["sub"] == 3:
+            denom = op["ins"][1]
+        elif (op["kind"] == "AdjAccum" and op["sub"] == 9 and
+              (op["aux"] & 0xFFFF) == 2):
+            denom = op["ins"][1]
+        if denom is None or denom in seen:
+            continue
+        m = d.get(denom, 0)
+        if m and not (m & ELEM) and (m & ~scalars) == 0:
+            seen.add(denom)
+            r.append(denom)
+    return tuple(r)
+
+
+def emit_variant(fam, el, vid, hoist, recips, L):
+    """The prologue and the element of one (kept terms, hoisted ops, recips)."""
     prog, args = el["prog"], fam["args"]
     V = Code(prog["pool"], el["consts"], el["argat"], el["fwd"] + el["bwd"])
     in_bwd = {o for op in el["bwd"] for o in op["outs"]}
@@ -680,6 +704,25 @@ def emit_variant(fam, el, vid, hoist, L):
     # In the element, a hoisted value is read from the prologue's slot.
     for i, j in pre_slots.items():
         V.names[i] = f"pre[{j}]"
+    recip_slots = {}
+    for d in recips:
+        j = len(pre_slots) + len(recip_slots)
+        recip_slots[d] = j
+        in_fwd = any(op["kind"] == "Binary" and op["sub"] == 3 and
+                     op["ins"][1] == d and not (op["outs"] and op["outs"][0] in hoist)
+                     for op in el["fwd"])
+        line = f"const double r{d} = 1.0 / {V(d)};"
+        store = f"pre[{j}] = r{d}; ok &= std::isnormal(r{d});"
+        (pro_fwd if in_fwd else pro_bwd).append((line, store))
+
+    def emit_val(op, lookup):
+        if (op["kind"] == "Binary" and op["sub"] == 3 and
+                op["ins"][1] in recip_slots):
+            return (f"const double v{op['outs'][0]} = "
+                    f"ir::binary_value_of<(ir::BinaryOp)2>("
+                    f"{lookup(op['ins'][0])}, pre[{recip_slots[op['ins'][1]]}]);")
+        return value_op(op, lookup)
+
     body, result = [], None
     for op in el["fwd"]:
         k, ins = op["kind"], op["ins"]
@@ -690,7 +733,7 @@ def emit_variant(fam, el, vid, hoist, L):
         if k == "TargetAdd":
             result = V(ins[0])
             continue
-        line = value_op(op, V)
+        line = emit_val(op, V)
         if line is None:
             die(f"{el['name']}: unsupported forward op {k}")
         body.append(line)
@@ -721,7 +764,7 @@ def emit_variant(fam, el, vid, hoist, L):
         if k == "Const" or (op["outs"] and op["outs"][0] in hoist):
             continue
         # Values that the pullback computes (seed times a primal, ...).
-        line = value_op(op, T)
+        line = emit_val(op, T)
         if line is not None:
             grad.append(line)
             vals.add(op["outs"][0])
@@ -749,7 +792,9 @@ def emit_variant(fam, el, vid, hoist, L):
                 note(op, [("arg", k_)])
         elif sub == 9:                        # UnaryRule (dst, x, y, seed)
             dst, x, y, seed = ins
-            if (op["aux"] & 0xFFFF) == TABLE:
+            if (op["aux"] & 0xFFFF) == 2 and x in recip_slots:
+                grad.append(f"{cell(dst)} += {T(seed)} * pre[{recip_slots[x]}];")
+            elif (op["aux"] & 0xFFFF) == TABLE:
                 grad.append(f"ir::table_pullback_of<{op['aux'] >> 16}u>("
                             f"{V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
             elif (op["aux"] & 0xFFFF) in TABLE_ROWS:
@@ -816,9 +861,12 @@ def emit_variant(fam, el, vid, hoist, L):
             grad = [g_ for g_ in grad if g_ != seeds[0]]
             grad = [re.sub(rf'\ba{i}\b', "1.0", g_) for g_ in grad]
     fn = f"v{vid}"
-    if pre_slots:
+    n_slots = len(pre_slots) + len(recip_slots)
+    if n_slots:
         L.append("  template <bool kGrad>")
-        L.append(f"  static void {fn}_prologue(const double* x, double* pre) {{")
+        L.append(f"  static bool {fn}_prologue(const double* x, double* pre) {{")
+        if recip_slots:
+            L.append("    bool ok = true;")
         for line, store in pro_fwd:
             L += ["    " + line, "    " + store]
         if pro_bwd:
@@ -826,6 +874,7 @@ def emit_variant(fam, el, vid, hoist, L):
             for line, store in pro_bwd:
                 L += ["      " + line, "      " + store]
             L.append("    }")
+        L.append("    return ok;" if recip_slots else "    return true;")
         L.append("  }")
     L.append("  template <bool kGrad>")
     L.append(f"  [[gnu::always_inline]] static inline double {fn}(const double* x, const double* pre,")
@@ -846,15 +895,13 @@ def emit_variant(fam, el, vid, hoist, L):
     L.append(f"    return {result};")
     L.append("  }")
     emit_block_schedule(L, fn, body, grad, decl, result, len(args))
-    return len(pre_slots)
+    return n_slots
 
 
 HEX = re.compile(r'-?0x[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?p[+-]?\d+')
 UNARY_PACKET = {1: "block_exp", 2: "block_log", 29: "block_log1m"}
 # Packet forms whose op carries an aux: (UnaryOp, aux) -> function.
 UNARY_PACKET_AUX = {(3, 1): "block_log1p"}   # Log1p, kLog1pChecked
-# Packet forms for scalar unary table opcodes (UnaryOp::Table).
-TABLE_PACKET = {"OP_LOG1P_EXP": "block_log1p_exp"}
 
 
 def to_lanes(stmt, local=frozenset()):
@@ -941,12 +988,6 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
                 packet = (UNARY_PACKET.get(key[0]) if key[1] == 0
                           else UNARY_PACKET_AUX.get(key))
                 src_tok = m.group(4)
-            else:
-                mt = re.match(r'const double (v\d+) = ir::table_value_of<(OP_\w+)>\((\w+(?:\[\d+\])?)\);$', st)
-                if mt and mt.group(2) in TABLE_PACKET:
-                    packet = TABLE_PACKET[mt.group(2)]
-                    m = mt
-                    src_tok = mt.group(3)
             if packet:
                 src = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', src_tok)
                 pk = f"{packet}({src}, {m.group(1)}, nb);"
@@ -1476,7 +1517,7 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     # one element at a time, and those a summed call runs in blocks: each
     # dispatch lists only its own, so that the other form is not compiled.
     scalar_used, block_used = set(), set()
-    etab, ctab = {}, {}
+    etab, ctab, fallback_of = {}, {}, {}
 
     def variant_of(terms, scalars):
         nonlocal n_pre
@@ -1485,12 +1526,19 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
             lowered[terms]["deps"] = deps(lowered[terms])
         el = lowered[terms]
         h = hoisted(el, el["deps"], scalars) if scalars != full else frozenset()
-        key = (terms, h)
+        r = recip_hoisted(el, el["deps"], scalars, h) if scalars != full else ()
+        key = (terms, h, r)
         if key not in variants:
             variants[key] = len(variants)
+            vid = variants[key]
+            n_hoist = len(h) + len(r)
             L.append(f"  // {el['name']}, " +
-                     (f"{len(h)} ops once per call" if h else "every op per element"))
-            n_pre = max(n_pre, emit_variant(fam, el, variants[key], h, L))
+                     (f"{n_hoist} ops once per call" if n_hoist else "every op per element"))
+            n_pre = max(n_pre, emit_variant(fam, el, vid, h, r, L))
+            if r:
+                fb = variant_of(terms, 0)
+                block_used.add(fb)
+                fallback_of[vid] = fb
         return variants[key]
     for keep in keeps:
         for scalars in range(1 << K):
@@ -1527,15 +1575,25 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     L.append("  // Once per call: the values of the variant that read only arguments")
     L.append("  // of length 1, at x.")
     L.append("  template <bool kGrad>")
-    L.append("  static void prologue(unsigned v, const double* x, double* pre) {")
+    L.append("  static bool prologue(unsigned v, const double* x, double* pre) {")
     L.append("    switch (v) {")
-    for (keep, h), vid in variants.items():
-        if h:
+    for (keep, h, r), vid in variants.items():
+        if h or r:
             L.append(f"      case {vid}u:")
             L.append(f"        return v{vid}_prologue<kGrad>(x, pre);")
     L.append("    }")
     L.append("    (void)x;")
     L.append("    (void)pre;")
+    L.append("    return true;")
+    L.append("  }")
+    L.append("  // Fallback variant with exact division when a hoisted reciprocal is not normal.")
+    L.append("  static unsigned fallback(unsigned v) {")
+    L.append("    switch (v) {")
+    for vid, fb in sorted(fallback_of.items()):
+        L.append(f"      case {vid}u:")
+        L.append(f"        return {fb}u;")
+    L.append("    }")
+    L.append("    return v;")
     L.append("  }")
     L.append("  // The kept terms of one element at x, the partials of the autodiff")
     L.append("  // arguments (bits of act) added into g.")
@@ -1563,8 +1621,8 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     L.append("  template <bool kGrad>")
     L.append("  static PrologueFn prologue_fn(unsigned v) {")
     L.append("    switch (v) {")
-    for (terms, h), vid in variants.items():
-        if vid in block_used and h:
+    for (terms, h, r), vid in variants.items():
+        if vid in block_used and (h or r):
             L.append(f"      case {vid}u:")
             L.append(f"        return &v{vid}_prologue<kGrad>;")
     L.append("    }")
