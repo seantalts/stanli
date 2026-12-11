@@ -3088,6 +3088,78 @@ void test_deferred_adj_zero_and_overwrite() {
   }
 }
 
+void test_block_for_fail_lane() {
+  // stanli-hqn.30: when a lane fails (Reject) mid-block in exec_block_for,
+  // later lanes' TargetAdd terms must NOT be added to frame.lp, while pre-fail
+  // TargetAdd terms of earlier lanes (and the failing lane itself) ARE added,
+  // matching scalar trip-order and JIT semantics bit-for-bit.
+  auto run_case = [&](const char* label, bool target_before_reject,
+                      double expected_lp) {
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    b.for_loop(b.constant_i32(0), b.constant_i32(15), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId fi = b.cast(CastOp::ToF64, iv);
+                 if (target_before_reject) {
+                   b.target_add(b.binary(BinaryOp::Add, b.constant(10.0), fi));
+                 }
+                 const ValueId bad = b.cmp(CmpOp::Eq, iv, b.constant_i32(5));
+                 b.if_else(
+                     bad,
+                     [&] {
+                       b.reject("lane 5 reject", {x});
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 b.target_add(b.binary(BinaryOp::Add, b.constant(100.0), fi));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+      if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+
+    auto r_interp = runner(*M);
+    const double pt = 1.0;
+    expect_true(std::string(label) + " interp throws",
+                throws<std::domain_error>([&] { r_interp->forward(&pt); },
+                                          "lane 5 reject"));
+    const double lp_i = r_interp->frame().lp;
+    expect_true(std::string(label) + " interp lp matches expected (" +
+                    std::to_string(lp_i) + " vs " +
+                    std::to_string(expected_lp) + ")",
+                std::memcmp(&lp_i, &expected_lp, sizeof(double)) == 0);
+
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M->ad.fwd_fn;
+      e.bwd = M->ad.bwd_fn;
+      auto code = JitRunner::compile(M->m, e, pol, label);
+      expect_true(std::string(label) + " JIT compiles",
+                  code && code->compiled());
+      auto r_jit = runner(*M);
+      r_jit->set_jit(code);
+      expect_true(std::string(label) + " JIT throws",
+                  throws<std::domain_error>([&] { r_jit->forward(&pt); },
+                                            "lane 5 reject"));
+      const double lp_j = r_jit->frame().lp;
+      expect_true(std::string(label) + " interp lp bits match JIT (" +
+                      std::to_string(lp_i) + " vs " + std::to_string(lp_j) +
+                      ")",
+                  std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+    }
+  };
+  // Lanes 0..4 add 100+i -> 5*100 + 10 = 510.0; lanes 5..15 do not.
+  run_case("block_fail_after_only", false, 510.0);
+  // Lanes 0..4 add (10+i)+(100+i) = 570.0; lane 5 adds (10+5) = 15.0 before
+  // rejecting; total = 585.0.
+  run_case("block_fail_before_and_after", true, 585.0);
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -3121,6 +3193,7 @@ int main() {
       {"activity_primal_reads_and_inplace_linear_adj",
        test_activity_primal_reads_and_inplace_linear_adj},
       {"deferred_adj_zero_and_overwrite", test_deferred_adj_zero_and_overwrite},
+      {"block_for_fail_lane", test_block_for_fail_lane},
   };
   for (const auto& c : cases) {
     const int before = failures;

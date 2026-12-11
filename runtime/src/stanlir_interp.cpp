@@ -852,7 +852,7 @@ class ExecT {
   bool block_extract(const Op& op, const uint8_t* mask);
   void block_masked_cells(OpId oi, const Op& op, const uint8_t* mask);
   bool block_later(const Op& op) const;
-  void flush_block(ExecT<true, kProf>& lanes);
+  void flush_block(ExecT<true, kProf>& lanes, int64_t stop_i);
   void record_shadows(OpId oi, const Op& op, const uint8_t* mask);
   bool block_local(ValueId v) const { return blk_->voff[v.v] >= 0; }
   bool block_cell(ValueId v) const { return blk_->coff[v.v] >= 0; }
@@ -2032,7 +2032,10 @@ void ExecT<kBlk, kProf>::record_shadows(OpId oi, const Op& op,
                       b.rec_masks.size(), 0, oi,
                       (op.flags & kCompensated) ? comp_of(v) : nullptr});
     b.rec_vals.insert(b.rec_vals.end(), lanes, lanes + b.n);
-    b.rec_masks.insert(b.rec_masks.end(), mask, mask + b.n);
+    const size_t rbase = b.rec_masks.size();
+    b.rec_masks.resize(rbase + (size_t)b.n);
+    for (int64_t l = 0; l < b.n; ++l)
+      b.rec_masks[rbase + (size_t)l] = (mask[l] && !b.dead[(size_t)l]) ? 1 : 0;
     std::fill_n(lanes, b.n, -0.0);
   }
 }
@@ -2351,25 +2354,35 @@ OpId ExecT<kBlk, kProf>::run_block(const Region& r, const uint8_t* mask) {
           // Not from the prefilled frame: the lanes live in the block's bank.
           std::fill_n(V(out(op)), b.n, m_.pool[op.aux]);
           break;
-        case kTarget:
+        case kTarget: {
           // A value from outside the loop (a constant that the recorder
           // shares) adds all its elements on each live trip.
           b.targets.push_back({V(in(op, 0)), b.target_masks.size(),
                                (op.flags & kCompensated) != 0,
                                block_local(in(op, 0)) ? 0 : L(in(op, 0))});
-          b.target_masks.insert(b.target_masks.end(), mask, mask + b.n);
+          const size_t tbase = b.target_masks.size();
+          b.target_masks.resize(tbase + (size_t)b.n);
+          for (int64_t l = 0; l < b.n; ++l)
+            b.target_masks[tbase + (size_t)l] =
+                (mask[l] && !b.dead[(size_t)l]) ? 1 : 0;
           break;
+        }
         case kTape:
           block_tape(op, mask);
           break;
         case kExtract:
           if (!block_extract(op, mask)) block_lanes(oi, op, mask);
           break;
-        case kLater:
+        case kLater: {
           b.recs.push_back(
               {Block::kLater, nullptr, 0, b.rec_masks.size(), 0, oi});
-          b.rec_masks.insert(b.rec_masks.end(), mask, mask + b.n);
+          const size_t rbase = b.rec_masks.size();
+          b.rec_masks.resize(rbase + (size_t)b.n);
+          for (int64_t l = 0; l < b.n; ++l)
+            b.rec_masks[rbase + (size_t)l] =
+                (mask[l] && !b.dead[(size_t)l]) ? 1 : 0;
           break;
+        }
         case kVector: {
           if (live < b.n &&
               (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjAccum)) {
@@ -2414,7 +2427,8 @@ OpId ExecT<kBlk, kProf>::run_block(const Region& r, const uint8_t* mask) {
 // lane in trip order (exec_block_for). The ops that run now (kLater) see
 // the shadows' own cells.
 template <bool kBlk, bool kProf>
-void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes) {
+void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes,
+                                     int64_t stop_i) {
   Block& b = *lanes.blk_;
   for (const auto& sh : b.shadows) b.coff[sh.v.v] = -1;
   b.flushing = true;
@@ -2425,9 +2439,9 @@ void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes) {
       b.lane = -1;
     }
   } restore{b};
-  for (int64_t i = 0; i < b.n; ++i) {
+  const int64_t limit = stop_i < b.n ? stop_i + 1 : b.n;
+  for (int64_t i = 0; i < limit; ++i) {
     const int64_t l = b.reverse ? b.n - 1 - i : i;
-    if (b.dead[(size_t)l]) continue;
     for (const Block::Rec& r : b.recs) {
       switch (r.kind) {
         case Block::kLanes:
@@ -2647,29 +2661,40 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
     g_block_runs.fetch_add(1, std::memory_order_relaxed);
     b.all.assign((size_t)b.n, 1);
     lanes.run_block(body, b.all.data());
+    // Find the first failing trip in the scalar loop's order (if any).
+    int64_t stop_i = b.n;
+    if (b.ndead) {
+      for (int64_t i = 0; i < b.n; ++i) {
+        const int64_t l = b.reverse ? b.n - 1 - i : i;
+        if (b.err[(size_t)l]) {
+          stop_i = i;
+          break;
+        }
+      }
+    }
     // The target terms and the additions to cells from outside the loop,
     // trip by trip and within a trip in the ops' order: the scalar loop's
-    // order of every addition, so generated code gives the same bits.
-    for (int64_t l = 0; l < b.n; ++l)
-      if (!b.dead[(size_t)l])
-        for (const auto& t : b.targets)
-          if (b.target_masks[t.mask + (size_t)l]) {
-            const double* x = t.len ? t.value : t.value + l;
-            for (int64_t n = 0, len = t.len ? t.len : 1; n < len; ++n) {
-              if (t.fold)
-                fold_add(f_.lp, x[n], f_.lp_comp);
-              else
-                f_.lp += x[n];
-            }
-          }
-    if (!b.recs.empty()) flush_block(lanes);
-    // The first failing trip in the scalar loop's order.
-    for (int64_t i = 0; i < b.n; ++i) {
+    // order of every addition, stopping at the first failing trip (which
+    // keeps only the ops recorded before it failed).
+    const int64_t limit = stop_i < b.n ? stop_i + 1 : b.n;
+    for (int64_t i = 0; i < limit; ++i) {
       const int64_t l = b.reverse ? b.n - 1 - i : i;
-      if (b.err[(size_t)l]) {
-        f_.exception = b.err[(size_t)l];
-        return 1;
-      }
+      for (const auto& t : b.targets)
+        if (b.target_masks[t.mask + (size_t)l]) {
+          const double* x = t.len ? t.value : t.value + l;
+          for (int64_t n = 0, len = t.len ? t.len : 1; n < len; ++n) {
+            if (t.fold)
+              fold_add(f_.lp, x[n], f_.lp_comp);
+            else
+              f_.lp += x[n];
+          }
+        }
+    }
+    if (!b.recs.empty()) flush_block(lanes, stop_i);
+    if (stop_i < b.n) {
+      const int64_t l = b.reverse ? b.n - 1 - stop_i : stop_i;
+      f_.exception = b.err[(size_t)l];
+      return 1;
     }
   }
   if (op.law & kLoopPushTrip) f_.tape.push_trip(trip);
