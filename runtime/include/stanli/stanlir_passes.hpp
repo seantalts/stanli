@@ -90,7 +90,6 @@ struct PassStats {
   int dots_fused = 0;
   int target_terms_summed = 0;
   int stdlib_inlined = 0;
-  int producer_densities_fused = 0;
   // Ops that pass_loop_data_tables evaluated at compile time.
   int64_t record_visits = 0;
 };
@@ -337,16 +336,6 @@ int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
 // right before AD. Returns the number of dots fused.
 int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
                        PassStats* stats = nullptr);
-
-// Fuses a summed vector standard-library density CallKernel (N > 1,
-// !elementwise, has_stdlib_density_inline) together with its connected cone of
-// single/internal-use pure elementwise vector producer ops into one rolled
-// For(0..N-1) loop marked kForBlock. Must run after pass_collapse and
-// pass_fuse_glm_gather and before pass_inline_stdlib_densities. Returns the
-// number of density sites fused.
-int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
-                               const PassOptions& opt,
-                               PassStats* stats = nullptr);
 
 // Inlines scalar (N == 1, non-elementwise) calls to standard-library densities
 // (runtime/stdlib) into High-stage StanLIR before reverse AD, then runs

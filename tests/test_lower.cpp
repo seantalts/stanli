@@ -13,6 +13,7 @@
 #include "lowering_digest.hpp"
 #include "stanlir_census.hpp"
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
@@ -9384,9 +9385,9 @@ int main() {
   test_wiener_activity();
   test_wiener_scalar_calls();
   test_udf_param_branch();
-  // End-to-end producer-density fusion + stdlib inline + joint FwdBwd +
-  // 64-lane SIMD FOR_BLOCK lowering (0 tape, 0 post-warmup allocs, exact
-  // interpreter/JIT bit parity).
+  // End-to-end explicit kForBlock + stdlib inline + joint FwdBwd lowering:
+  // 0 tape pushes (including inside loop bodies), 0 post-warmup allocs, and
+  // repeatable bits.
   {
     using namespace stanli::ir;
     constexpr int N = 80;
@@ -9398,46 +9399,95 @@ int main() {
     const ValueId sigma = b.param(Type::scalar());
     const ValueId x = b.data(Type::vec(N), 0);
     const ValueId y = b.data(Type::vec(N), N);
-    const ValueId mu =
-        b.binary(BinaryOp::Add, a, b.binary(BinaryOp::Mul, slope, x));
     KernelSite ks;
     const DensityMode dm{0b110, false, false};
-    check(bind_kernel_site(OP_NORMAL_LPDF, dm.byte(), {N, N, 1}, 1, {}, nullptr,
+    check(bind_kernel_site(OP_NORMAL_LPDF, dm.byte(), {1, 1, 1}, 1, {}, nullptr,
                            &ks),
-          "producer_density_fusion: bind OP_NORMAL_LPDF");
+          "block_inline_fwdbwd: bind scalar OP_NORMAL_LPDF");
     ks.adjoint_mask = dm.active;
     const uint32_t sid = b.add_site(std::move(ks));
-    b.target_add(b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0]);
+    const size_t before_for = m.region(m.functions[fn].body).ops.size();
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 const ValueId yi = b.extract(y, {iv});
+                 const ValueId mu = b.binary(
+                     BinaryOp::Add, a, b.binary(BinaryOp::Mul, slope, xi));
+                 b.target_add(
+                     b.call_kernel(sid, {yi, mu, sigma}, {Type::scalar()})[0]);
+                 return std::vector<ValueId>{};
+               });
+    for (size_t k = before_for; k < m.region(m.functions[fn].body).ops.size();
+         ++k) {
+      const OpId oi = m.region(m.functions[fn].body).ops[k];
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    }
     m.data_pool.resize(2 * N);
     for (int i = 0; i < N; ++i) {
       m.data_pool[i] = -1.0 + 0.025 * i;
       m.data_pool[N + i] = 0.3 + 0.04 * i;
     }
     PassOptions po;
-    check(pass_fuse_producer_density(m, fn, po) == 1,
-          "producer_density_fusion: fused 1 site");
     check(pass_inline_stdlib_densities(m, fn, po) >= 1,
-          "producer_density_fusion: inlined fused site");
+          "block_inline_fwdbwd: inlined scalar site");
     AdOptions aopt;
     aopt.joint = true;
     const AdResult ad = build_reverse_ad(m, fn, aopt);
     lower_to_core(m);
     int block_fors = 0, tape_pushes = 0;
-    for (OpId oi : m.region(m.functions[ad.fwdbwd_fn].body).ops) {
-      const stanli::ir::Op op = m.op(oi);
-      if (op.kind == OpKind::For && (op.law & kForBlock)) ++block_fors;
-      if (op.kind == OpKind::TapePushF64) ++tape_pushes;
-    }
-    check(block_fors == 2,
-          "producer_density_fusion: pre-check + fused kForBlock loops");
-    check(tape_pushes == 0, "producer_density_fusion: 0 TapePushF64");
+    std::function<void(RegionId)> scan = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const stanli::ir::Op op = m.op(oi);
+        if (op.kind == OpKind::For && (op.law & kForBlock)) ++block_fors;
+        if (op.kind == OpKind::TapePushF64) ++tape_pushes;
+        for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+      }
+    };
+    scan(m.functions[ad.fwdbwd_fn].body);
+    check(block_fors == 1, "block_inline_fwdbwd: 1 kForBlock loop");
+    check(tape_pushes == 0, "block_inline_fwdbwd: 0 TapePushF64");
     const double pt[3] = {0.4, 1.2, 0.9};
     double gi[3] = {};
     InterpRunner ri(m, ad, fn);
     const double lpi = ri.gradient(pt, 1.0, gi);
-    check(std::isfinite(lpi) && std::isfinite(gi[0]) && std::isfinite(gi[1]) &&
-              std::isfinite(gi[2]),
-          "producer_density_fusion: finite lp and grad");
+    // Analytic oracle for sum_i normal_lpdf(y[i] | a + slope * x[i], sigma).
+    double ref_lp = 0.0, ref_da = 0.0, ref_ds = 0.0, ref_dsig = 0.0;
+    const double inv_sig = 1.0 / pt[2];
+    const double log_norm =
+        -std::log(pt[2]) - 0.5 * std::log(2.0 * 3.14159265358979323846);
+    for (int i = 0; i < N; ++i) {
+      const double xi = m.data_pool[i], yi = m.data_pool[N + i];
+      const double z = (yi - (pt[0] + pt[1] * xi)) * inv_sig;
+      ref_lp += log_norm - 0.5 * z * z;
+      const double dmu = z * inv_sig;
+      ref_da += dmu;
+      ref_ds += dmu * xi;
+      ref_dsig += (z * z - 1.0) * inv_sig;
+    }
+    const double ref_g[3] = {ref_da, ref_ds, ref_dsig};
+    auto near = [](double a, double b) {
+      return std::abs(a - b) <= 1e-11 * std::max(1.0, std::abs(b));
+    };
+    check(near(lpi, ref_lp) && near(gi[0], ref_g[0]) && near(gi[1], ref_g[1]) &&
+              near(gi[2], ref_g[2]),
+          "block_inline_fwdbwd: interp matches analytic oracle");
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = ad.fwdbwd_fn;
+      auto code = JitRunner::compile(m, e, pol, "block_inline_fwdbwd");
+      check(code && code->compiled(), "block_inline_fwdbwd: JIT compiles");
+      if (code && code->compiled()) {
+        InterpRunner rj(m, ad, fn);
+        rj.set_jit(code);
+        double gj[3] = {};
+        const double lpj = rj.gradient(pt, 1.0, gj);
+        check(std::memcmp(&lpi, &lpj, sizeof(double)) == 0 &&
+                  std::memcmp(gi, gj, 3 * sizeof(double)) == 0,
+              "block_inline_fwdbwd: forced JIT matches interp bits");
+      }
+    }
     // Verify 0 heap allocations on subsequent gradients.
     g_allocated_bytes.store(0);
     g_count_allocations.store(true);
@@ -9445,10 +9495,10 @@ int main() {
     const double lpi2 = ri.gradient(pt, 1.0, gi2);
     g_count_allocations.store(false);
     check(g_allocated_bytes.load() == 0,
-          "producer_density_fusion: 0 allocs after first gradient");
+          "block_inline_fwdbwd: 0 allocs after first gradient");
     check(std::memcmp(&lpi, &lpi2, sizeof(double)) == 0 &&
               std::memcmp(gi, gi2, 3 * sizeof(double)) == 0,
-          "producer_density_fusion: repeatable lp and grad bits");
+          "block_inline_fwdbwd: repeatable lp and grad bits");
   }
   if (failures == 0) std::printf("test_lower OK\n");
   return failures == 0 ? 0 : 1;
