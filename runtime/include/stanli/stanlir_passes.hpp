@@ -328,10 +328,11 @@ int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
 // For(lo, hi) loops (n_out == 0, static trip count N >= 1, no throwing,
 // nested TargetAdd, or non-TargetAdd effectful ops inside the loop) by
 // hoisting:
-//   - Rule A: loop-invariant leaves +/- inv -> combined per TargetAdd into
-//     N * (inv_1 +/- inv_2 +/- ...) when provably bounded for scaling by N
-//     (<= 1e100) in both Default and Fast modes so scaling and target
-//     addition order cannot overflow finite values
+//   - Rule A: loop-invariant leaves +/- inv -> individual N * (+/- inv)
+//     TargetAdds (never pre-combined in plain binary64) when provably bounded
+//     for scaling by N (<= 1e100) in both Default and Fast modes so scaling
+//     and target addition order cannot overflow finite values or erase small
+//     invariants against large canceling terms
 //   - Rule B: product +/- d(iv) * inv (d pure Stage::Data, inv loop-invariant)
 //     when all d(iv) are finite, sum_d and sum(|d(iv)|) are finite,
 //     sum(|d(iv)|) <= 1e100 (bounding inv's adjoint as well as forward value),
@@ -350,10 +351,10 @@ int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
 //     sum_d is finite, and sum(|d(iv)|) <= 1e100 in both modes; Default mode
 //     additionally requires same-sign for all Rule D folds (not only when
 //     splitting).
-// Whenever any loop in the function is partially folded (at least one TargetAdd
-// remains inside the loop alongside hoisted pre-loop TargetAdds), marks all
-// TargetAdds in the function with kCompensated so lp + lp_comp accumulates
-// every target increment symmetrically.
+// Whenever any loop in the function is partially folded or splits into >= 2
+// hoisted TargetAdds, marks all TargetAdds in the function with kCompensated
+// so lp + lp_comp accumulates every target increment symmetrically at 106-bit
+// precision.
 // Never expands (y - mu)^2, preserves the exact original AST grouping of any
 // un-folded residual subtree, uses an iterative bounded traversal (max 256
 // visits / 64 leaves, stopping at shared SSA defs), and never hoists past

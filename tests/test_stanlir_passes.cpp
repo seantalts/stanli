@@ -9040,7 +9040,8 @@ void test_fold_loop_target_terms() {
       Prog wide_opt = wide_base;
       pass_const_fold_and_licm(wide_opt.m, wide_opt.fn, po);
       expect_true(
-          "65-leaf unshared tree hits 64-leaf cap cleanly (visits=129)",
+          "65-leaf unshared tree hits 64-leaf cap cleanly (uncapped "
+          "visits=129)",
           pass_fold_loop_target_terms(wide_opt.m, wide_opt.fn, po) == 0);
       assert_function_valid(wide_opt.m, FuncId{wide_opt.fn}, IrStage::High,
                             "test_fold_loop_target_terms_leaf_cap");
@@ -9625,6 +9626,167 @@ void test_fold_loop_target_terms() {
         if (jit_available()) {
           check_parity(tag + " jit parity", opt, opt,
                        {{dbl_max, neg_drop, neg_drop, y_val}}, 0.0, true);
+          // Also compile & run the native value-only entry (`e.fwd = opt.fn`)
+          // via InterpRunner::forward_double and assert jit_runs() == 1.
+          Module jm = opt.m;
+          AdResult jad = build_reverse_ad(jm, opt.fn);
+          lower_to_core(jm);
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries je;
+          je.fwd = opt.fn;
+          auto jcode = JitRunner::compile(jm, je, pol, "r8h_val_only");
+          expect_true(tag + " value-only JIT compiled",
+                      jcode && jcode->compiled());
+          if (jcode && jcode->compiled()) {
+            InterpRunner jr(jm, jad, opt.fn);
+            jr.set_jit(jcode);
+            const double args4[4] = {dbl_max, neg_drop, neg_drop, y_val};
+            const double lp_j = jr.forward_double(args4);
+            expect_true(tag + " value-only JIT executed natively",
+                        jcode->jit_runs() == 1 && jcode->interp_runs() == 0);
+            expect_true(tag + " value-only JIT returns finite DBL_MAX",
+                        lp_j == dbl_max);
+          }
+        }
+      }
+    }
+
+    // 8h2) Codex R9 Must-Fix #1: overflow-safe compensated target addition
+    //      when `a = -3 * 2^970` and `b = DBL_MAX` give finite `s = a + b =
+    //      0x1.ffffffffffffep+1023` while `two_sum_error`'s `s - a` overflows.
+    //      Must return finite `0x1.ffffffffffffep+1023` (NOT NaN) in both
+    //      Default and Fast, value-only & gradient, Interp & forced JIT.
+    {
+      std::vector<double> w_half_one(128);
+      for (int i = 0; i < 128; ++i)
+        w_half_one[(size_t)i] = (i % 2 == 0) ? 0.5 : 1.0;
+      Prog r8h2_base = build(
+          [&](Builder& b) {
+            const ValueId a = b.param(Type::scalar());
+            const ValueId bv = b.param(Type::scalar());
+            const ValueId y = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            b.target_add(a);
+            b.target_add(bv);
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         b.target_add(mul(b, y, b.extract(w, {i})));
+                         b.target_add(b.constant(1.0));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          w_half_one);
+      const double a_val = -3.0 * std::ldexp(1.0, 970);
+      const double want = 0x1.ffffffffffffep+1023;
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag = mode == FpMode::Fast
+                                    ? "R9 overflow-safe fold_add/two_sum [Fast]"
+                                    : "R9 overflow-safe fold_add/two_sum [Def]";
+        Prog opt = r8h2_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds Rule-A constant",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 1);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {a_val, dbl_max, 0.0});
+        expect_true(tag + " interp returns finite 0x1.ffffffffffffep+1023",
+                    !oo.threw && oo.lp == want && !oo.threw_double &&
+                        oo.lp_double == want);
+        if (jit_available()) {
+          check_parity(tag + " jit parity", opt, opt, {{a_val, dbl_max, 0.0}},
+                       0.0, true);
+          Module jm = opt.m;
+          AdResult jad = build_reverse_ad(jm, opt.fn);
+          lower_to_core(jm);
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries je;
+          je.fwd = opt.fn;
+          auto jcode = JitRunner::compile(jm, je, pol, "r8h2_val_only");
+          expect_true(tag + " value-only JIT compiled",
+                      jcode && jcode->compiled());
+          if (jcode && jcode->compiled()) {
+            InterpRunner jr(jm, jad, opt.fn);
+            jr.set_jit(jcode);
+            const double args3[3] = {a_val, dbl_max, 0.0};
+            const double lp_j = jr.forward_double(args3);
+            expect_true(tag + " value-only JIT executed natively",
+                        jcode->jit_runs() == 1 && jcode->interp_runs() == 0);
+            expect_true(tag + " value-only JIT finite 0x1.ffffffffffffep+1023",
+                        lp_j == want);
+          }
+        }
+      }
+    }
+
+    // 8i) Codex R9 Must-Fix #2: never pre-combine Rule-A invariants in plain
+    //     binary64 before compensation (`target += (2^60 * cos(y) - w[i]) + 1`
+    //     with `y = 0`, `w` alternating `2^60 - 256` and `2^60 + 256`, 128
+    //     trips). Exact total is `128.0` (not `0.0`) in Default & Fast,
+    //     value-only & gradient, Interp & forced JIT.
+    {
+      const double big = std::ldexp(1.0, 60);
+      std::vector<double> w_big(128);
+      for (int i = 0; i < 128; ++i)
+        w_big[(size_t)i] = (i % 2 == 0) ? (big - 256.0) : (big + 256.0);
+      Prog r8i_base = build(
+          [&](Builder& b) {
+            const ValueId y = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(128), 0);
+            const ValueId inv =
+                mul(b, b.constant(big), b.unary(UnaryOp::Cos, y));
+            b.for_loop(i32(b, 0), i32(b, 127), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId diff =
+                             b.binary(BinaryOp::Sub, inv, b.extract(w, {i}));
+                         b.target_add(add(b, diff, b.constant(1.0)));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          w_big);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag =
+            mode == FpMode::Fast
+                ? "R9 separate Rule-A compensated cancellation [Fast]"
+                : "R9 separate Rule-A compensated cancellation [Def]";
+        Prog opt = r8i_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        expect_true(tag + " folds all 3 terms",
+                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 3);
+        expect_count(tag + " loop deleted", count(opt, OpKind::For), 0);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {0.0});
+        expect_true(tag + " preserves exact 128.0 (not 0.0)",
+                    !oo.threw && oo.lp == 128.0 && !oo.threw_double &&
+                        oo.lp_double == 128.0);
+        if (jit_available()) {
+          check_parity(tag + " jit parity", opt, opt, {{0.0}}, 0.0, true);
+          Module jm = opt.m;
+          AdResult jad = build_reverse_ad(jm, opt.fn);
+          lower_to_core(jm);
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries je;
+          je.fwd = opt.fn;
+          auto jcode = JitRunner::compile(jm, je, pol, "r8i_val_only");
+          expect_true(tag + " value-only JIT compiled",
+                      jcode && jcode->compiled());
+          if (jcode && jcode->compiled()) {
+            InterpRunner jr(jm, jad, opt.fn);
+            jr.set_jit(jcode);
+            const double arg0 = 0.0;
+            const double lp_j = jr.forward_double(&arg0);
+            expect_true(tag + " value-only JIT executed natively",
+                        jcode->jit_runs() == 1 && jcode->interp_runs() == 0);
+            expect_true(tag + " value-only JIT exact 128.0", lp_j == 128.0);
+          }
         }
       }
     }

@@ -8438,17 +8438,9 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     int right = -1;
     bool folded = false;
   };
-  struct SignedTerm {
-    ValueId val{};
-    bool neg = false;
-  };
   struct HoistedTerm {
     bool is_const = false;
     ValueId inv{};
-    // Non-empty for combined Rule-A invariant sums: emits
-    // coeff * (inv_terms[0] +/- inv_terms[1] +/- ...), combining invariants
-    // before scaling by N so canceling terms do not overflow separately.
-    vector<SignedTerm> inv_terms;
     double coeff = 0.0;
     uint8_t flags = kEffect;
     // True when this hoisted term is guaranteed to contribute with the same
@@ -8662,12 +8654,6 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
 
       const auto hoisted_term_finite = [&](const HoistedTerm& ht) -> bool {
         if (ht.is_const) return true;
-        if (!ht.inv_terms.empty()) {
-          for (const auto& it : ht.inv_terms) {
-            if (!provably_finite(m, I, it.val)) return false;
-          }
-          return true;
-        }
         return provably_finite(m, I, ht.inv);
       };
 
@@ -8766,7 +8752,6 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           continue;
         }
 
-        vector<SignedTerm> rule_a_terms;
         vector<HoistedTerm> local_hoisted;
         int local_folded = 0;
 
@@ -8775,14 +8760,24 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           const ValueId t = leaf.orig;
           const bool neg = leaf.neg;
 
-          // Rule A: +/- inv (loop-invariant) -> combined into N * inv_sum.
-          // Require provably_bounded_for_scale in BOTH Default and Fast so
-          // scaling by N and adding to any finite incoming target cannot
-          // overflow finite values to +/-Inf.
+          // Rule A: +/- inv (loop-invariant) -> individual N * (+/- inv)
+          // TargetAdd (never pre-combined in plain binary64 so a small
+          // invariant such as +1 cannot round away against a large canceling
+          // invariant such as 2^60 * cos(y)). Require
+          // provably_bounded_for_scale in BOTH Default and Fast.
           if (is_loop_inv(t)) {
             if (provably_bounded_for_scale(
                     m, I, t, (double)N * (double)kMaxFlattenLeaves)) {
-              rule_a_terms.push_back({t, neg});
+              double c = 0.0;
+              if (const_scalar(m, I, t, &c)) {
+                const double prod = (neg ? -(double)N : (double)N) * c;
+                if (!(prod == 0.0 && !std::signbit(prod))) {
+                  local_hoisted.push_back({true, {}, prod, op.flags, true});
+                }
+              } else {
+                const double scale = neg ? -(double)N : (double)N;
+                local_hoisted.push_back({false, t, scale, op.flags, true});
+              }
               leaf.folded = true;
               ++local_folded;
               continue;
@@ -8834,7 +8829,8 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                   }
                   if (ds.sum != 0.0) {
                     const double coeff = neg ? -ds.sum : ds.sum;
-                    local_hoisted.push_back({false, inv, {}, coeff, op.flags});
+                    local_hoisted.push_back(
+                        {false, inv, coeff, op.flags, true});
                     leaf.folded = true;
                     ++local_folded;
                     continue;
@@ -8870,12 +8866,12 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                   if (k_t > 0) {
                     const double scale = neg ? -(double)k_t : (double)k_t;
                     local_hoisted.push_back(
-                        {false, inv_t, {}, scale, op.flags, cs.first_true});
+                        {false, inv_t, scale, op.flags, cs.first_true});
                   }
                   if (k_f > 0) {
                     const double scale = neg ? -(double)k_f : (double)k_f;
                     local_hoisted.push_back(
-                        {false, inv_f, {}, scale, op.flags, !cs.first_true});
+                        {false, inv_f, scale, op.flags, !cs.first_true});
                   }
                   leaf.folded = true;
                   ++local_folded;
@@ -8895,42 +8891,12 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                 (same_sign || opt.fp_mode == FpMode::Fast) && bound_safe) {
               if (!ds.all_zero) {
                 const double val = neg ? -ds.sum : ds.sum;
-                local_hoisted.push_back({true, {}, {}, val, op.flags});
+                local_hoisted.push_back({true, {}, val, op.flags, true});
               }
               leaf.folded = true;
               ++local_folded;
               continue;
             }
-          }
-        }
-
-        if (!rule_a_terms.empty()) {
-          bool all_const = true;
-          double const_acc = 0.0;
-          for (size_t k = 0; k < rule_a_terms.size(); ++k) {
-            double c = 0.0;
-            if (!const_scalar(m, I, rule_a_terms[k].val, &c)) {
-              all_const = false;
-              break;
-            }
-            if (k == 0)
-              const_acc = rule_a_terms[k].neg ? -c : c;
-            else
-              const_acc =
-                  rule_a_terms[k].neg ? (const_acc - c) : (const_acc + c);
-          }
-          if (all_const) {
-            const double prod = (double)N * const_acc;
-            if (!(prod == 0.0 && !std::signbit(prod))) {
-              local_hoisted.push_back({true, {}, {}, prod, op.flags});
-            }
-          } else if (rule_a_terms.size() == 1) {
-            const double scale = rule_a_terms[0].neg ? -(double)N : (double)N;
-            local_hoisted.push_back(
-                {false, rule_a_terms[0].val, {}, scale, op.flags});
-          } else {
-            local_hoisted.push_back(
-                {false, {}, std::move(rule_a_terms), (double)N, op.flags});
           }
         }
 
@@ -9062,24 +9028,22 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
   std::unordered_map<uint32_t, vector<OpId>> replace_target;
   int total_folded = 0;
 
-  bool any_partial_fold = false;
+  bool needs_fn_comp = false;
   for (const LoopPlan& plan : plans) {
-    if (plan.has_surviving_target) {
-      any_partial_fold = true;
+    if (plan.has_surviving_target || plan.hoisted.size() >= 2) {
+      needs_fn_comp = true;
       break;
     }
   }
-  const uint8_t fn_comp_flag = any_partial_fold ? kCompensated : 0;
+  const uint8_t fn_comp_flag = needs_fn_comp ? kCompensated : 0;
 
   for (const LoopPlan& plan : plans) {
     total_folded += plan.folded_terms;
-    // When any loop in this function is partially folded (hoisted terms emitted
-    // before the loop while at least one TargetAdd remains inside the loop),
-    // mark ALL TargetAdds in the function (pre-loop, hoisted, surviving loop,
-    // and post-loop) with kCompensated so lp + lp_comp accumulates every target
-    // increment symmetrically: tiny loop residuals never round away behind a
-    // large hoisted term, and earlier negative rounding errors never vanish
-    // while later positive loop increments accumulate into +Inf.
+    // When any loop in this function is partially folded or splits a
+    // TargetAdd into >= 2 hoisted TargetAdds, mark ALL TargetAdds in the
+    // function (pre-loop, hoisted, surviving loop, and post-loop) with
+    // kCompensated so lp + lp_comp accumulates every target increment
+    // symmetrically at 106-bit precision.
     vector<OpId> pre;
     for (const HoistedTerm& ht : plan.hoisted) {
       const uint8_t hflags = ht.flags | fn_comp_flag;
@@ -9090,25 +9054,6 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
         continue;
       }
       ValueId term = ht.inv;
-      if (!ht.inv_terms.empty()) {
-        term = ht.inv_terms[0].val;
-        if (ht.inv_terms[0].neg) {
-          const ValueId nv = add_value(m, scalar_f64(is_var(term)));
-          pre.push_back(
-              add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Neg, {term}, {nv}));
-          term = nv;
-        }
-        for (size_t k = 1; k < ht.inv_terms.size(); ++k) {
-          const ValueId rhs = ht.inv_terms[k].val;
-          const ValueId nv =
-              add_value(m, scalar_f64(is_var(term) || is_var(rhs)));
-          const BinaryOp bop =
-              ht.inv_terms[k].neg ? BinaryOp::Sub : BinaryOp::Add;
-          pre.push_back(
-              add_op(m, OpKind::Binary, (uint16_t)bop, {term, rhs}, {nv}));
-          term = nv;
-        }
-      }
       if (ht.coeff == -1.0) {
         const ValueId nv = add_value(m, scalar_f64(is_var(term)));
         pre.push_back(

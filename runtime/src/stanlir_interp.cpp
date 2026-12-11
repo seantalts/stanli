@@ -671,7 +671,10 @@ struct BlockRun {
 // instead of picking up the NaN of inf - inf).
 inline void fold_add(double& c, double x, double& e) {
   const double s = c + x;
-  if (std::isfinite(s)) e += two_sum_error(c, x, s);
+  if (std::isfinite(s)) {
+    const double err = two_sum_error(c, x, s);
+    if (std::isfinite(err)) e += err;
+  }
   c = s;
 }
 

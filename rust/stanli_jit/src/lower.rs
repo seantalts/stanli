@@ -2494,8 +2494,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.st_raw(e, i, ev);
         self.st_raw(c, i, sum);
     }
-    /// (c + x, e + the rounding error of c + x), or e unchanged when c + x is
-    /// not finite.
+    /// (c + x, e + the rounding error of c + x), or e unchanged when c + x or
+    /// its two-sum error is not finite.
     fn two_sum(&mut self, c: Value, x: Value, e: Value) -> (Value, Value) {
         let sum = self.b.ins().fadd(c, x);
         let x_part = self.b.ins().fsub(sum, c);
@@ -2505,7 +2505,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         let err = self.b.ins().fadd(dc, dx);
         let e2 = self.b.ins().fadd(e, err);
         let zz = self.b.ins().fsub(sum, sum);
-        let fin = self.b.ins().fcmp(FloatCC::Equal, zz, zz);
+        let fin_s = self.b.ins().fcmp(FloatCC::Equal, zz, zz);
+        let ez = self.b.ins().fsub(err, err);
+        let fin_e = self.b.ins().fcmp(FloatCC::Equal, ez, ez);
+        let fin = self.b.ins().band(fin_s, fin_e);
         let e2 = self.b.ins().select(fin, e2, e);
         (sum, e2)
     }
