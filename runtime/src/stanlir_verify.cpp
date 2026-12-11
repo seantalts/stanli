@@ -1072,10 +1072,26 @@ struct Verifier {
             }
           }
           break;
+        case OpKind::Gather:
+          if (compensated) {
+            pop_scope();
+            return fail("Gather cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (!(op.law & kGatherRun) && op.n_in == 2 && op.n_out == 1) {
+            const Type idx_t = m.type(m.in(op, 1));
+            const Type out_t = m.type(m.out(op, 0));
+            if (idx_t.size_class == SizeClass::Static &&
+                out_t.size_class == SizeClass::Static &&
+                idx_t.size() != out_t.size()) {
+              pop_scope();
+              return fail("Gather index length does not match output length",
+                          fn_id, r, oi);
+            }
+          }
+          break;
         case OpKind::Arg:
         case OpKind::Select:
         case OpKind::Extract:
-        case OpKind::Gather:
         case OpKind::ScatterAdd:
         case OpKind::Broadcast:
         case OpKind::Reshape:

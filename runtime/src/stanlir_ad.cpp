@@ -1451,7 +1451,8 @@ class ReverseAd {
     if (mode != AdjMode::Assign)
       for (int k = 0; k < 3 && k < (int)ins.size(); ++k)
         if (adj_writes(mode, aux, law, k) &&
-            (fold(ins[(size_t)k]) || many(mode, ins, k)))
+            (fold(ins[(size_t)k], per_trip_terms(mode, ins, k, law)) ||
+             many(mode, ins, k)))
           flags |= kCompensated;
     b_.emit(OpKind::AdjAccum, (uint16_t)mode, ins, {}, aux, law, flags);
   }
@@ -1493,7 +1494,9 @@ class ReverseAd {
     }
     return false;
   }
-  bool fold(ValueId v);
+  bool fold(ValueId v, int64_t per_trip = 1);
+  int64_t per_trip_terms(AdjMode mode, const std::vector<ValueId>& ins, int k,
+                         uint8_t law) const;
   struct OpenLoop {
     RegionId body;
     int64_t trips;                // known at preparation, or -1
@@ -1895,7 +1898,42 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
   fn.val_to_adj_cell.resize(m_.types.size(), kNone);
 }
 
-bool ReverseAd::fold(ValueId v) {
+int64_t ReverseAd::per_trip_terms(AdjMode mode, const std::vector<ValueId>& ins,
+                                  int k, uint8_t law) const {
+  int seed = -1;
+  switch (mode) {
+    case AdjMode::Whole:
+    case AdjMode::Scatter:
+      seed = 1;
+      break;
+    case AdjMode::GatherFrom:
+    case AdjMode::SelectRoute:
+      seed = 2;
+      break;
+    case AdjMode::UnaryRule:
+      seed = 3;
+      break;
+    case AdjMode::BinaryRule:
+      seed = 5;
+      break;
+    case AdjMode::TernaryRule:
+      seed = 7;
+      break;
+    default:
+      return 1;
+  }
+  if ((size_t)seed >= ins.size()) return 1;
+  const ValueId dst = ins[(size_t)k];
+  if (mode == AdjMode::Scatter) {
+    if (law & kGatherRun) return 1;
+    return std::max<int64_t>(1, m_.type(ins[(size_t)seed]).size());
+  }
+  if (m_.type(dst).size() == 1)
+    return std::max<int64_t>(1, m_.type(ins[(size_t)seed]).size());
+  return 1;
+}
+
+bool ReverseAd::fold(ValueId v, int64_t per_trip) {
   if (loops_.empty() || v.v >= info_.defined.size() || !info_.defined[v.v] ||
       !active(m_, v) || va_[v.v])
     return false;
@@ -1906,9 +1944,9 @@ bool ReverseAd::fold(ValueId v) {
   OpenLoop& inner = loops_.back();
   for (uint32_t u : members_[cell])
     if (inside(info_.def_region[u], inner.body)) return false;
-  // The terms: one per trip of each loop of the nest that v is outside of.
-  // Fewer than kFoldMinTerms, all known at preparation, stay sequential.
-  int64_t terms = 1;
+  // The terms: per_trip per trip of each loop of the nest that v is outside
+  // of. Fewer than kFoldMinTerms, all known at preparation, stay sequential.
+  int64_t terms = std::min<int64_t>(std::max<int64_t>(per_trip, 1), INT32_MAX);
   bool outside = false;
   for (const OpenLoop& l : loops_) {
     outside = outside || !inside(info_.def_region[v.v], l.body);
@@ -1916,8 +1954,9 @@ bool ReverseAd::fold(ValueId v) {
     if (l.trips < 0 || terms < 0) {
       terms = -1;
     } else {
-      terms =
-          std::min<int64_t>(terms * std::max<int64_t>(l.trips, 0), INT32_MAX);
+      const int64_t lt =
+          std::min<int64_t>(std::max<int64_t>(l.trips, 0), INT32_MAX);
+      terms = std::min<int64_t>(terms * lt, INT32_MAX);
     }
   }
   const bool req_comp =
@@ -3645,9 +3684,35 @@ void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
   // The kernel's additions to the adjoints of its inputs fold across the
   // loop's trips like an AdjAccum's (kCompensated).
   uint8_t fold_flag = 0;
-  for (int k = 0; k < op.n_in; ++k)
-    if (((s.adjoint_mask >> k) & 1u) && fold(m_.in(op, k)))
-      fold_flag = kCompensated;
+  int64_t max_operand_len = std::max<int64_t>(1, s.out_len);
+  for (int j = 0; j < op.n_in; ++j)
+    max_operand_len =
+        std::max<int64_t>(max_operand_len, m_.type(m_.in(op, j)).size());
+  for (int k = 0; k < op.n_in; ++k) {
+    if (((s.adjoint_mask >> k) & 1u) == 0) continue;
+    const ValueId in_v = m_.in(op, k);
+    const int64_t in_size = std::max<int64_t>(1, m_.type(in_v).size());
+    int64_t per_trip = 1;
+    if (s.opcode == OP_GATHER) {
+      if (s.variant == 5) {
+        // Tiled compensated gather: at least one element receives >
+        // kPlainSumMax terms (or total_visited > kPlainSumMax * in_size).
+        // Scale per_trip by in_size so the outer tile fold is also compensated
+        // for uneven index multiplicities and cross-tile cancellation.
+        const int64_t per_elem = std::max<int64_t>(s.out_len, kFoldMinTerms);
+        per_trip =
+            in_size > INT32_MAX / per_elem ? INT32_MAX : per_elem * in_size;
+      } else {
+        per_trip = s.out_len;
+      }
+    } else if (in_size == 1 && max_operand_len > 1) {
+      // Scalar broadcast or vector-to-scalar reduction (e.g. OP_MUL, OP_ADD,
+      // OP_SUB, OP_DIV, and summed/elementwise densities): one trip reduces up
+      // to max_operand_len contributions into this scalar input.
+      per_trip = max_operand_len;
+    }
+    if (fold(in_v, per_trip)) fold_flag = kCompensated;
+  }
   if (summed_density_pullback(m_, op)) {
     const KernelCall call = opt_.multi_sweep ? KernelCall::DensityBackwardRead
                                              : KernelCall::DensityBackwardPop;
