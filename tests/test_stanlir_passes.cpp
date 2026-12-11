@@ -11964,6 +11964,83 @@ void test_prove_no_throw_log1p_log1m() {
     expect_true("prove_no_throw div exp keeps kLog1pChecked",
                 count_checked_log1p_aux(p.m, p.fn) == 1);
   }
+
+  // 6. Select(c, a, b) clears Log1m kMayThrow iff BOTH arms are proven <= 1.0.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId c = b.param(Type::scalar(Elem::I1));
+      ValueId x = b.param(Type::scalar());
+      ValueId p01 = b.unary(UnaryOp::InvLogit, x);
+      ValueId s_ok = b.select(c, b.constant(0.0), p01);
+      ValueId s_bad = b.select(c, b.constant(0.0), x);
+      ValueId y1 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {s_ok},
+                           Type::scalar(), 0, 0, kMayThrow);
+      ValueId y2 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {s_bad},
+                           Type::scalar(), 0, 0, kMayThrow);
+      b.target_add(b.binary(BinaryOp::Add, y1, y2));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prove_no_throw Select clears only when both arms bounded",
+                count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == 1);
+  }
+
+  // 7. Dominating Loop 1 Or-reduction guard clears Log1m kMayThrow in Loop 2
+  //    for both affine iv and partitioned const-index-vector Extracts, and
+  //    keeps kMayThrow if the const index vector contains an out-of-range idx.
+  for (const bool oob_idx : {false, true}) {
+    Prog p = build([&](Builder& b) {
+      constexpr int N = 32;
+      ValueId pvec = b.param(Type::vec(N));
+      ValueId zero = b.constant(0.0);
+      ValueId one = b.constant(1.0);
+      ValueId i0 = b.constant_i32(0);
+      ValueId ihi = b.constant_i32(N - 1);
+      const uint32_t f0_off = (uint32_t)b.module().pool.size();
+      b.module().pool.push_back(0.0);
+      ValueId f0 =
+          b.emit1(OpKind::Const, 0, {}, Type::scalar(Elem::I1), f0_off);
+      auto scan = b.for_loop(
+          i0, ihi, {f0}, [&](ValueId iv, const std::vector<ValueId>& acc) {
+            ValueId pi = b.extract(pvec, {iv});
+            ValueId ge0 = b.cmp(CmpOp::Ge, pi, zero);
+            ValueId le1 = b.cmp(CmpOp::Le, pi, one);
+            ValueId le1_i = b.emit1(OpKind::Cast, (uint16_t)CastOp::ToI32,
+                                    {le1}, Type::scalar(Elem::I32));
+            ValueId both = b.select(ge0, le1_i, i0);
+            ValueId bad = b.cmp(CmpOp::Eq, both, i0);
+            ValueId next = b.binary(BinaryOp::Or, acc[0], bad);
+            return std::vector<ValueId>{next};
+          });
+      std::vector<int32_t> idxs = {0, 3, 7, oob_idx ? N : 15};
+      ValueId cidx = b.constant_ivec(idxs);
+      b.if_else(
+          scan[0],
+          [&]() -> std::vector<ValueId> {
+            b.reject("out of range", {});
+            return {};
+          },
+          [&]() -> std::vector<ValueId> {
+            b.for_loop(i0, b.constant_i32((int32_t)idxs.size() - 1), {},
+                       [&](ValueId k, const std::vector<ValueId>&) {
+                         ValueId idx = b.extract(cidx, {k});
+                         ValueId pi = b.extract(pvec, {idx});
+                         ValueId y =
+                             b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                     {pi}, Type::scalar(), 0, 0, kMayThrow);
+                         b.target_add(y);
+                         return std::vector<ValueId>{};
+                       });
+            return {};
+          });
+    });
+    PassOptions popt;
+    popt.const_fold = false;
+    run_stanlir_passes(p.m, p.fn, popt);
+    expect_true(
+        oob_idx ? "prove_no_throw Loop1 guard keeps kMayThrow on OOB cidx"
+                : "prove_no_throw Loop1 guard clears Log1m on valid cidx",
+        count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == (oob_idx ? 1 : 0));
+  }
 }
 
 void test_m4_vec_stdlib_semantics() {

@@ -4659,6 +4659,107 @@ void test_chunk_reduce_64() {
         }
       }
     }
+    // 7c. Indirect (non-affine) AdjAccum::Index inside kForBlock |
+    // kForChunkReduce:
+    //     bitwise Interp == JIT O0 == JIT O2 on unique partition indices,
+    //     duplicate indices, and OOB replay (with BLOCK_LOG / BLOCK_LOG1M).
+    for (int mode = 0; mode < 3; ++mode) {
+      constexpr int N = 140;
+      constexpr int PLEN = 200;
+      const std::string tag = "indirect_adj_index mode=" + std::to_string(mode);
+      Module m;
+      Builder b(m);
+      const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+      const ValueId p_vec = b.param(Type::vec(PLEN));
+      const ValueId idx_vec = b.param(Type::vec(N));
+      const ValueId one = b.constant(1.0);
+      ValueId pi_v{};
+      b.for_loop(
+          b.constant_i32(0), b.constant_i32(N - 1), {},
+          [&](ValueId iv, const std::vector<ValueId>&) {
+            const ValueId k = b.extract(idx_vec, {iv});
+            const ValueId pi = b.extract(p_vec, {k});
+            pi_v = pi;
+            const ValueId y1 = b.unary(UnaryOp::Log, pi);
+            const ValueId y2 = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                       {pi}, Type::scalar(), 0, 0, 0u);
+            const ValueId s = b.binary(BinaryOp::Add, y1, y2);
+            b.target_add(s);
+            b.emit(OpKind::AdjZero, 0, {pi}, {}, 0, 0, kEffect);
+            b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::UnaryRule,
+                   {pi, pi, y1, one}, {}, (uint32_t)UnaryOp::Log, 0, kEffect);
+            b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::UnaryRule,
+                   {pi, pi, y2, one}, {}, (uint32_t)UnaryOp::Log1m, 0, kEffect);
+            const ValueId dp =
+                b.emit1(OpKind::AdjRead, 0, {pi}, Type::scalar());
+            b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Index, {p_vec, dp, k},
+                   {}, 0, 0, kEffect);
+            return std::vector<ValueId>{};
+          });
+      for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+        if (m.op(oi).kind == OpKind::For)
+          m.or_op_law(oi, kForBlock | kForChunkReduce);
+      Function& fn = m.functions[fn_idx];
+      fn.val_to_adj_cell.assign(m.types.size(), kNone);
+      fn.val_to_adj_cell[p_vec.v] = 0;
+      fn.val_to_adj_cell[pi_v.v] = 1;
+      fn.adj_cell_offset = {0, PLEN};
+      fn.comp_cell = {kNone, kNone};
+      fn.n_adj_cells = 2;
+      fn.n_adj = PLEN + 1;
+      layout_values(m);
+
+      std::vector<double> vals_i((size_t)m.n_vals, 0.0);
+      for (int i = 0; i < PLEN; ++i)
+        vals_i[(size_t)m.val_offset[p_vec.v] + (size_t)i] =
+            0.05 + 0.004 * (double)i;
+      for (int k = 0; k < N; ++k) {
+        double ix =
+            mode == 0
+                ? (double)(PLEN - 1 - k)
+                : (mode == 1 ? (double)((k * 7) % 19)
+                             : (k == 75 ? (double)PLEN : (double)(k % 37)));
+        vals_i[(size_t)m.val_offset[idx_vec.v] + (size_t)k] = ix;
+      }
+      std::vector<double> adj_i((size_t)fn.n_adj, 0.0);
+      IrFrame fi;
+      fi.vals = vals_i.data();
+      fi.n_vals = m.n_vals;
+      fi.adj = adj_i.data();
+      fi.n_adj = fn.n_adj;
+      fi.pool = m.pool.data();
+      fi.fns = stanli_jit_default_fns();
+      const int32_t rc_i = interpret(m, fn_idx, fi);
+      expect_true(tag + " interp rc matches expected",
+                  mode == 2 ? rc_i != 0 : rc_i == 0);
+
+      if (jit_available()) {
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = fn_idx;
+        auto code = JitRunner::compile(m, e, pol, tag.c_str());
+        expect_true(tag + " JIT compiles", code && code->compiled());
+        std::vector<double> vals_j = vals_i;
+        std::vector<double> adj_j((size_t)fn.n_adj, 0.0);
+        IrFrame fj;
+        fj.vals = vals_j.data();
+        fj.n_vals = m.n_vals;
+        fj.adj = adj_j.data();
+        fj.n_adj = fn.n_adj;
+        fj.pool = m.pool.data();
+        fj.fns = stanli_jit_default_fns();
+        const int32_t rc_j = code->run(m, fn_idx, fj);
+        expect_true(tag + " JIT rc == Interp rc", (rc_j != 0) == (rc_i != 0));
+        expect_true(tag + " lp bits", same_bits(fi.lp, fj.lp));
+        for (int i = 0; i < PLEN; ++i) {
+          if (!same_bits(adj_i[(size_t)i], adj_j[(size_t)i])) {
+            expect_true(tag + " adj[" + std::to_string(i) + "] bits", false);
+            break;
+          }
+        }
+      }
+    }
   }
 
   // 7b. Codex R2 Should-Fix: non-chunk SoA SelectRoute shadow flush must use

@@ -916,6 +916,32 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
         return false;
     }
   }
+  if (op.kind == OpKind::Select && op.n_in == 3) {
+    return prove_bound_at(m, I, at_oi, m.in(op, 1), is_lower, bound, strict,
+                          depth + 1) &&
+           prove_bound_at(m, I, at_oi, m.in(op, 2), is_lower, bound, strict,
+                          depth + 1);
+  }
+  if (op.kind == OpKind::Extract && op.n_in >= 2) {
+    return value_satisfies_bound(m, I, at_oi, m.in(op, 0), is_lower, bound,
+                                 strict, depth + 1);
+  }
+  if (op.kind == OpKind::CallKernel && op.aux < m.sites.size()) {
+    switch (m.sites[op.aux].opcode) {
+      case OP_INV_LOGIT:
+        return (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||
+               (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
+      case OP_EXPV:
+      case OP_SQUARE:
+      case OP_SQRT:
+        return is_lower && (strict ? bound < 0.0 : bound <= 0.0);
+      case OP_TANHV:
+        return (is_lower && (strict ? bound < -1.0 : bound <= -1.0)) ||
+               (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
+      default:
+        return false;
+    }
+  }
   return false;
 }
 
@@ -946,6 +972,56 @@ bool cond_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
   if (op.kind == OpKind::Cmp && op.n_in == 2) {
     const ValueId lhs = m.in(op, 0), rhs = m.in(op, 1);
     CmpOp cmp = (CmpOp)op.sub;
+    if (cmp == CmpOp::Eq || cmp == CmpOp::Ne) {
+      const bool is_ne = cmp == CmpOp::Ne;
+      const bool eff_true = is_ne ? want_true : !want_true;
+      auto unwrap_i1 = [&](ValueId w) -> ValueId {
+        const OpId wd = I.def(w);
+        if (!wd.valid()) return ValueId{};
+        const Op wop = m.op(wd);
+        if (wop.kind == OpKind::Cast && (CastOp)wop.sub == CastOp::ToI32 &&
+            wop.n_in == 1 && m.type(m.in(wop, 0)).elem == Elem::I1)
+          return m.in(wop, 0);
+        return ValueId{};
+      };
+      for (int side = 0; side < 2; ++side) {
+        const ValueId val = side == 0 ? lhs : rhs;
+        const ValueId zero = side == 0 ? rhs : lhs;
+        if (!const_all(m, I, zero, 0.0)) continue;
+        if (const ValueId b = unwrap_i1(val); b.valid()) {
+          if (cond_implies_bound(m, I, b, eff_true, x, is_lower, bound, strict,
+                                 depth + 1))
+            return true;
+          continue;
+        }
+        const OpId vd = I.def(val);
+        if (!vd.valid()) continue;
+        const Op vop = m.op(vd);
+        if (vop.kind == OpKind::Select && vop.n_in == 3) {
+          const ValueId sc = m.in(vop, 0), st = m.in(vop, 1), sf = m.in(vop, 2);
+          // Short-circuit And: Select(c1, Cast<ToI32>(c2), 0)
+          if (eff_true && const_all(m, I, sf, 0.0)) {
+            if (const ValueId c2 = unwrap_i1(st); c2.valid()) {
+              if (cond_implies_bound(m, I, sc, true, x, is_lower, bound, strict,
+                                     depth + 1) ||
+                  cond_implies_bound(m, I, c2, true, x, is_lower, bound, strict,
+                                     depth + 1))
+                return true;
+            }
+          }
+          // Short-circuit Or: Select(c1, 1, Cast<ToI32>(c2))
+          if (!eff_true && const_all(m, I, st, 1.0)) {
+            if (const ValueId c2 = unwrap_i1(sf); c2.valid()) {
+              if (cond_implies_bound(m, I, sc, false, x, is_lower, bound,
+                                     strict, depth + 1) ||
+                  cond_implies_bound(m, I, c2, false, x, is_lower, bound,
+                                     strict, depth + 1))
+                return true;
+            }
+          }
+        }
+      }
+    }
     const double* cp = nullptr;
     if (lhs == x && len(m, rhs) == 1) {
       cp = const_data(m, I, rhs);
@@ -1007,6 +1083,79 @@ bool region_always_rejects(const Module& m, RegionId r) {
   return false;
 }
 
+bool for_or_guard_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
+                                ValueId x, bool is_lower, double bound,
+                                bool strict) {
+  const OpId fd = I.def(cond);
+  if (!fd.valid()) return false;
+  const Op fop = m.op(fd);
+  if (fop.kind != OpKind::For || fop.n_out != 1 || fop.n_in != 3 ||
+      fop.n_regions != 1)
+    return false;
+  int64_t lo1 = 0, hi1 = -1;
+  if (!for_bounds(m, I, fop, &lo1, &hi1) || lo1 > hi1) return false;
+  if (!const_all(m, I, m.in(fop, 2), 0.0)) return false;
+  const Region& r1 = m.region(fop.region_id(0));
+  if (r1.args.size() != 2 || r1.ops.empty()) return false;
+  const ValueId iv1 = r1.args[0], acc = r1.args[1];
+  const Op yop = m.op(r1.ops.back());
+  if (yop.kind != OpKind::Yield || yop.n_in != 1) return false;
+  const OpId ord = I.def(m.in(yop, 0));
+  if (!ord.valid()) return false;
+  const Op orop = m.op(ord);
+  if (orop.kind != OpKind::Binary || (BinaryOp)orop.sub != BinaryOp::Or ||
+      orop.n_in != 2)
+    return false;
+  ValueId bad_i{};
+  if (m.in(orop, 0) == acc)
+    bad_i = m.in(orop, 1);
+  else if (m.in(orop, 1) == acc)
+    bad_i = m.in(orop, 0);
+  else
+    return false;
+
+  // Scalar value checked directly inside Loop 1 (ran at least 1 trip since
+  // lo1 <= hi1).
+  if (cond_implies_bound(m, I, bad_i, false, x, is_lower, bound, strict))
+    return true;
+
+  // Element Extract(vec, idx) where idx is proven to be an integer in
+  // [lo1, hi1] and Loop 1 checked Extract(vec, iv1).
+  const OpId xd = I.def(x);
+  if (!xd.valid()) return false;
+  const Op xop = m.op(xd);
+  if (xop.kind != OpKind::Extract || xop.n_in != 2) return false;
+  const ValueId vec = m.in(xop, 0), idx = m.in(xop, 1);
+  auto idx_in_range = [&]() -> bool {
+    Affine a;
+    if (affine_of(m, I, idx, &a) && a.lo() >= lo1 && a.hi() <= hi1) return true;
+    const OpId id = I.def(idx);
+    if (!id.valid()) return false;
+    const Op iop = m.op(id);
+    if (iop.kind != OpKind::Extract || iop.n_in < 2) return false;
+    const double* p = const_data(m, I, m.in(iop, 0));
+    if (!p) return false;
+    const int64_t n = len(m, m.in(iop, 0));
+    if (n <= 0) return false;
+    for (int64_t k = 0; k < n; ++k) {
+      if (std::isnan(p[k]) || p[k] != std::trunc(p[k]) || p[k] < (double)lo1 ||
+          p[k] > (double)hi1)
+        return false;
+    }
+    return true;
+  };
+  if (!idx_in_range()) return false;
+  for (OpId oi : r1.ops) {
+    const Op eop = m.op(oi);
+    if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
+        m.in(eop, 0) == vec && m.in(eop, 1) == iv1 &&
+        cond_implies_bound(m, I, bad_i, false, m.out(eop, 0), is_lower, bound,
+                           strict))
+      return true;
+  }
+  return false;
+}
+
 bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
                     bool is_lower, double bound, bool strict, int depth) {
   if (depth > 6) return false;
@@ -1021,7 +1170,10 @@ bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
       if (g.kind == OpKind::If && g.n_in == 1 && g.n_regions == 2) {
         const ValueId cond = m.in(g, 0);
         if (region_always_rejects(m, g.region_id(0)) &&
-            cond_implies_bound(m, I, cond, false, x, is_lower, bound, strict))
+            (cond_implies_bound(m, I, cond, false, x, is_lower, bound,
+                                strict) ||
+             for_or_guard_implies_bound(m, I, cond, x, is_lower, bound,
+                                        strict)))
           return true;
         if (region_always_rejects(m, g.region_id(1)) &&
             cond_implies_bound(m, I, cond, true, x, is_lower, bound, strict))
@@ -1037,7 +1189,8 @@ bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
           cond_implies_bound(m, I, cond, true, x, is_lower, bound, strict))
         return true;
       if (cur_r == oop.region_id(1) &&
-          cond_implies_bound(m, I, cond, false, x, is_lower, bound, strict))
+          (cond_implies_bound(m, I, cond, false, x, is_lower, bound, strict) ||
+           for_or_guard_implies_bound(m, I, cond, x, is_lower, bound, strict)))
         return true;
     }
     cur_r = I.region_parent[cur_r.v];
@@ -16251,7 +16404,7 @@ int pass_partition_data_select_loops(Module& m, uint32_t fn_idx,
           loop.n_regions != 1 || !for_bounds(m, I, loop, &lo, &hi) || lo != 0)
         continue;
       const int64_t N = hi - lo + 1;
-      if (N < kMinTrips || N > kMaxTrips) continue;
+      if (N < 1 || N > kMaxTrips) continue;
 
       const RegionId body_r = loop.region_id(0);
       const Region& body = m.region(body_r);
@@ -16286,131 +16439,136 @@ int pass_partition_data_select_loops(Module& m, uint32_t fn_idx,
       }
       if (candidates.empty()) continue;
 
-      // Pick the first candidate that genuinely eliminates at least one heavy
-      // transcendental op in at least one arm, and does not reorder throwing
-      // ops across two throwing arms.
-      ValueId chosen_cond{};
-      for (ValueId c : candidates) {
-        const int h_total = count_reachable_heavy_ops(m, I, body_r, c, -1);
-        if (h_total == 0) continue;
-        const int h_true = count_reachable_heavy_ops(m, I, body_r, c, 1);
-        const int h_false = count_reachable_heavy_ops(m, I, body_r, c, 0);
-        if (h_true >= h_total && h_false >= h_total) continue;
-        // Soundness: if both arms can throw, partitioning could reorder
-        // exceptions across arms. Allow if at most one arm can throw.
-        const int t_true = count_reachable_throwing_ops(m, I, body_r, c, 1);
-        const int t_false = count_reachable_throwing_ops(m, I, body_r, c, 0);
-        if (t_true > 0 && t_false > 0) continue;
-        chosen_cond = c;
-        break;
-      }
-      if (!chosen_cond.valid()) continue;
-
-      // Build backward slice of `chosen_cond` (outer_ops + inner_ops).
-      vector<OpId> outer_ops, inner_ops;
-      std::unordered_set<uint32_t> visited;
-      struct Frame {
-        ValueId v;
-        bool post;
-      };
-      vector<Frame> work = {{chosen_cond, false}};
-      bool slice_ok = true;
-      while (!work.empty()) {
-        const Frame fr = work.back();
-        work.pop_back();
-        if (fr.v == iv) continue;
-        if (fr.post) {
-          const OpId d = I.def(fr.v);
-          if (d.valid()) {
-            if (I.within(I.region_of(fr.v), body_r))
-              inner_ops.push_back(d);
-            else
-              outer_ops.push_back(d);
-          }
-          continue;
-        }
-        if (!visited.insert(fr.v.v).second) continue;
-        if (stage.of(fr.v).kind == Stage::Gradient) {
-          slice_ok = false;
-          break;
-        }
-        const OpId def_id = I.def(fr.v);
-        if (!def_id.valid()) {
-          // Any region argument other than the candidate loop's own `iv`
-          // (including an enclosing loop's induction variable or carried arg)
-          // is not bound in FoldEvaluator and varies at runtime.
-          slice_ok = false;
-          break;
-        }
-        const Op d = m.op(def_id);
-        if (d.n_regions > 0 ||
-            (!pure_kind(m, d) && d.kind != OpKind::Const &&
-             d.kind != OpKind::Arg) ||
-            (d.flags & kMayThrow) != 0) {
-          slice_ok = false;
-          break;
-        }
-        if (outer_ops.size() + inner_ops.size() + work.size() >
-            (size_t)kMaxSliceOps) {
-          slice_ok = false;
-          break;
-        }
-        work.push_back({fr.v, true});
-        for (int k = d.n_in - 1; k >= 0; --k)
-          work.push_back({m.in(d, k), false});
-      }
-      if (!slice_ok || inner_ops.empty()) continue;
-
-      const int64_t est_evals =
-          (int64_t)outer_ops.size() + N * (int64_t)inner_ops.size();
-      if (eval_ops + est_evals > kMaxTotalEvals) continue;
-
-      FoldEvaluator& fe = ensure_ev();
-      bool eval_ok = true;
-      for (OpId oi : outer_ops) {
-        if (!fe.run_one(oi)) {
-          eval_ok = false;
-          break;
-        }
-      }
-      if (!eval_ok) continue;
-
-      std::vector<int32_t> idx_true, idx_false;
-      idx_true.reserve((size_t)N);
-      idx_false.reserve((size_t)N);
-      for (int64_t t = 0; t < N; ++t) {
-        const double iv_val = (double)t;
-        fe.set(iv, &iv_val);
-        for (OpId oi : inner_ops) {
-          if (!fe.run_one(oi)) {
-            eval_ok = false;
-            break;
-          }
-        }
-        if (!eval_ok) break;
-        const double val = *fe.value(chosen_cond);
-        if (val != 0.0)
-          idx_true.push_back((int32_t)t);
-        else
-          idx_false.push_back((int32_t)t);
-      }
-      if (!eval_ok) continue;
-
       // Find parent region of `li`.
       const RegionId parent_r =
           li.v < I.op_region.size() ? I.op_region[li.v] : RegionId{};
       if (!parent_r.valid()) continue;
 
-      PartitionPlan plan;
-      plan.loop_oi = li;
-      plan.parent_r = parent_r;
-      plan.body_r = body_r;
-      plan.iv = iv;
-      plan.cond = chosen_cond;
-      plan.loop_law = loop.law;
-      plan.idx_true = std::move(idx_true);
-      plan.idx_false = std::move(idx_false);
-      plans.push_back(std::move(plan));
+      // Pick the first candidate that genuinely eliminates at least one heavy
+      // transcendental op in at least one arm. Splitting into two loops
+      // requires N >= kMinTrips and at most one throwing arm (so exceptions
+      // are never reordered across arms); folding a 100%-constant predicate
+      // in-place never reorders iterations and needs no gather overhead.
+      for (ValueId chosen_cond : candidates) {
+        if (eval_ops >= kMaxTotalEvals) break;
+        const int h_total =
+            count_reachable_heavy_ops(m, I, body_r, chosen_cond, -1);
+        if (h_total == 0) continue;
+        const int h_true =
+            count_reachable_heavy_ops(m, I, body_r, chosen_cond, 1);
+        const int h_false =
+            count_reachable_heavy_ops(m, I, body_r, chosen_cond, 0);
+        if (h_true >= h_total && h_false >= h_total) continue;
+        const int t_true =
+            count_reachable_throwing_ops(m, I, body_r, chosen_cond, 1);
+        const int t_false =
+            count_reachable_throwing_ops(m, I, body_r, chosen_cond, 0);
+        const bool can_split = (N >= kMinTrips) && !(t_true > 0 && t_false > 0);
+
+        // Build backward slice of `chosen_cond` (outer_ops + inner_ops).
+        vector<OpId> outer_ops, inner_ops;
+        std::unordered_set<uint32_t> visited;
+        struct Frame {
+          ValueId v;
+          bool post;
+        };
+        vector<Frame> work = {{chosen_cond, false}};
+        bool slice_ok = true;
+        while (!work.empty()) {
+          const Frame fr = work.back();
+          work.pop_back();
+          if (fr.v == iv) continue;
+          if (fr.post) {
+            const OpId d = I.def(fr.v);
+            if (d.valid()) {
+              if (I.within(I.region_of(fr.v), body_r))
+                inner_ops.push_back(d);
+              else
+                outer_ops.push_back(d);
+            }
+            continue;
+          }
+          if (!visited.insert(fr.v.v).second) continue;
+          if (stage.of(fr.v).kind == Stage::Gradient) {
+            slice_ok = false;
+            break;
+          }
+          const OpId def_id = I.def(fr.v);
+          if (!def_id.valid()) {
+            // Any region argument other than the candidate loop's own `iv`
+            // (including an enclosing loop's induction variable or carried arg)
+            // is not bound in FoldEvaluator and varies at runtime.
+            slice_ok = false;
+            break;
+          }
+          const Op d = m.op(def_id);
+          if (d.n_regions > 0 ||
+              (!pure_kind(m, d) && d.kind != OpKind::Const &&
+               d.kind != OpKind::Arg) ||
+              (d.flags & kMayThrow) != 0) {
+            slice_ok = false;
+            break;
+          }
+          if (outer_ops.size() + inner_ops.size() + work.size() >
+              (size_t)kMaxSliceOps) {
+            slice_ok = false;
+            break;
+          }
+          work.push_back({fr.v, true});
+          for (int k = d.n_in - 1; k >= 0; --k)
+            work.push_back({m.in(d, k), false});
+        }
+        if (!slice_ok || inner_ops.empty()) continue;
+
+        const int64_t est_evals =
+            (int64_t)outer_ops.size() + N * (int64_t)inner_ops.size();
+        if (eval_ops + est_evals > kMaxTotalEvals) continue;
+
+        FoldEvaluator& fe = ensure_ev();
+        bool eval_ok = true;
+        for (OpId oi : outer_ops) {
+          if (!fe.run_one(oi)) {
+            eval_ok = false;
+            break;
+          }
+        }
+        if (!eval_ok) continue;
+
+        std::vector<int32_t> idx_true, idx_false;
+        idx_true.reserve((size_t)N);
+        idx_false.reserve((size_t)N);
+        for (int64_t t = 0; t < N; ++t) {
+          const double iv_val = (double)t;
+          fe.set(iv, &iv_val);
+          for (OpId oi : inner_ops) {
+            if (!fe.run_one(oi)) {
+              eval_ok = false;
+              break;
+            }
+          }
+          if (!eval_ok) break;
+          const double val = *fe.value(chosen_cond);
+          if (val != 0.0)
+            idx_true.push_back((int32_t)t);
+          else
+            idx_false.push_back((int32_t)t);
+        }
+        if (!eval_ok) continue;
+
+        if (!can_split && !idx_true.empty() && !idx_false.empty()) continue;
+
+        PartitionPlan plan;
+        plan.loop_oi = li;
+        plan.parent_r = parent_r;
+        plan.body_r = body_r;
+        plan.iv = iv;
+        plan.cond = chosen_cond;
+        plan.loop_law = loop.law;
+        plan.idx_true = std::move(idx_true);
+        plan.idx_false = std::move(idx_false);
+        plans.push_back(std::move(plan));
+        break;
+      }
     }
 
     // Release FoldEvaluator BEFORE mutating `m`!

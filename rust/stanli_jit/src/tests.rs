@@ -5710,3 +5710,143 @@ fn for_block_simd_expanded_block_math_and_pullbacks() {
         );
     }
 }
+
+#[test]
+fn block_simd_indirect_adj_index_unique_dup_and_oob() {
+    use crate::slr1_gen::{adj, FOR_BLOCK, FOR_CHUNK_REDUCE};
+
+    // Build a FOR_BLOCK | FOR_CHUNK_REDUCE loop that gathers p[idx[k]],
+    // computes log(p_i) + log1m(p_i), and scatters its adjoint via non-affine
+    // AdjAccum::Index(p, grad, idx[k]).
+    let build = |n_trips: usize, p_len: usize, law: u8| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let p = b.arg(p_len as i32, 0);
+        let idx_v = b.arg(n_trips as i32, p_len as u32);
+        let one = b.konst(1.0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n_trips - 1) as f64);
+        let mut pi_v = 0u32;
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let k = b.extract(idx_v, iv);
+            let pi = b.extract(p, k);
+            pi_v = pi;
+            let y1 = b.unary(un::LOG, pi);
+            let y2 = b.unary(un::LOG1M, pi);
+            let s = b.binary(bin::ADD, y1, y2);
+            b.target_add(s);
+            b.emit(op::ADJ_ZERO, 0, 0, &[pi], &[], 0, 0, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::UNARY_RULE,
+                0,
+                &[pi, pi, y1, one],
+                &[],
+                0,
+                0,
+                un::LOG as u32,
+            );
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::UNARY_RULE,
+                0,
+                &[pi, pi, y2, one],
+                &[],
+                0,
+                0,
+                un::LOG1M as u32,
+            );
+            let dp = b.scalar();
+            b.emit(op::ADJ_READ, 0, 0, &[pi], &[dp], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, adj::INDEX, 0, &[p, dp, k], &[], 0, 0, 0);
+            vec![]
+        });
+        let loop_oi = b.ops.len() - 1;
+        b.ops[loop_oi].law |= law;
+        b.cells(fwd, &[p, pi_v]);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        (b, fwd, slr)
+    };
+
+    // Case 1: Unique partition indices + duplicate indices (N = 140, p_len = 200).
+    let n_trips = 140usize;
+    let p_len = 200usize;
+    let (b_simd, fwd_simd, slr_simd) = build(n_trips, p_len, FOR_BLOCK | FOR_CHUNK_REDUCE);
+    let m = crate::slr1::decode(&slr_simd).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd_simd, 2).unwrap();
+    assert!(
+        clif.contains("explicit_slot 512"),
+        "expected 64-lane SIMD lowering for indirect AdjAccum::Index:\n{clif}"
+    );
+    let (b_sc, _fwd_sc, slr_sc) = build(n_trips, p_len, 0);
+
+    let mut table = callouts();
+    extern "C" fn cb_pb(code: u32, x: f64, _y: f64, seed: f64, acc: f64) -> f64 {
+        match (code & 0xFFFF) as u16 {
+            un::LOG => acc + seed / x,
+            un::LOG1M => acc + seed / (x - 1.0),
+            _ => acc,
+        }
+    }
+    table[fns::UNARY_PULLBACK as usize] =
+        cb_pb as extern "C" fn(u32, f64, f64, f64, f64) -> f64 as usize;
+
+    let j_simd = jit(&slr_simd, 2);
+    let j_sc = jit(&slr_sc, 0);
+
+    for with_dups in [false, true] {
+        let mut data = vec![0.0; p_len + n_trips];
+        for (i, slot) in data.iter_mut().enumerate().take(p_len) {
+            *slot = 0.05 + 0.004 * (i as f64);
+        }
+        for k in 0..n_trips {
+            data[p_len + k] = if with_dups {
+                ((k * 7) % 19) as f64
+            } else {
+                (p_len - 1 - k) as f64
+            };
+        }
+        let mut tf_simd = TestFrame::new(&b_simd, b_simd.functions[0].n_adj, data.clone(), &table);
+        let mut tf_sc = TestFrame::new(&b_sc, b_sc.functions[0].n_adj, data, &table);
+        assert_eq!(tf_simd.run(&j_simd, 0), 0);
+        assert_eq!(tf_sc.run(&j_sc, 0), 0);
+        // Adjoint scatter-add runs in exact lane order 0..64 -> bit-exact with scalar!
+        for i in 0..p_len {
+            assert_eq!(
+                tf_simd.adj[i].to_bits(),
+                tf_sc.adj[i].to_bits(),
+                "with_dups={with_dups} adj[{i}] mismatch: {} vs {}",
+                tf_simd.adj[i],
+                tf_sc.adj[i]
+            );
+        }
+    }
+
+    // Case 2: OOB index in chunk 2 (lane 75) triggers cold_replay cleanly with
+    // exact prefix committed and zero double-add on earlier lanes.
+    let mut data_oob = vec![0.0; p_len + n_trips];
+    for (i, slot) in data_oob.iter_mut().enumerate().take(p_len) {
+        *slot = 0.1 + 0.003 * (i as f64);
+    }
+    for k in 0..n_trips {
+        data_oob[p_len + k] = if k == 75 {
+            p_len as f64
+        } else {
+            (k % 37) as f64
+        };
+    }
+    let mut tf_simd = TestFrame::new(&b_simd, b_simd.functions[0].n_adj, data_oob.clone(), &table);
+    let mut tf_sc = TestFrame::new(&b_sc, b_sc.functions[0].n_adj, data_oob, &table);
+    assert_ne!(tf_simd.run(&j_simd, 0), 0);
+    assert_ne!(tf_sc.run(&j_sc, 0), 0);
+    for i in 0..p_len {
+        assert_eq!(
+            tf_simd.adj[i].to_bits(),
+            tf_sc.adj[i].to_bits(),
+            "oob adj[{i}] mismatch: {} vs {}",
+            tf_simd.adj[i],
+            tf_sc.adj[i]
+        );
+    }
+}

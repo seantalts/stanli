@@ -7875,6 +7875,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         if !plan.has_block_callout
             && !plan.has_indirect_extract
             && !plan.has_check_index
+            && !plan.has_indirect_adj_index
             && !(plan.has_adj_index && plan.has_in_body_throw)
         {
             if lr.0 == lr.1 && hr.0 == hr.1 {
@@ -11478,6 +11479,74 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.b.ins().brif(failed, cold_replay, &[], ok, &[]);
                 self.b.switch_to_block(ok);
             }
+            op::ADJ_ACCUM if o.sub == adj::INDEX => {
+                // Indirect scatter-add in exact lane order 0..64. If `idx` was
+                // already bounds-checked by an earlier Extract on a base with
+                // len <= len(dst), skip pre-validation; otherwise pre-validate
+                // all 64 lanes into scratch_a before writing outer memory.
+                let (dst, val, idx) = (
+                    self.m.input(&o, 0),
+                    self.m.input(&o, 1),
+                    self.m.input(&o, 2),
+                );
+                let c = self.cell(oi, &o, dst)?;
+                let (base_p, base_d) = self.addr(c, Ix::C(0));
+                let base_addr = if base_d == 0 {
+                    base_p
+                } else {
+                    self.b.ins().iadd_imm_s(base_p, base_d as i64)
+                };
+                if plan.proven_indirect_adj_idx.contains(&oi) {
+                    self.step_loop(n512, 8, &mut |l, boff| {
+                        let Ix::D(boff) = boff else { unreachable!() };
+                        let raw = l.block_simd_load_scalar(idx, boff, plan, val_slots);
+                        let ii = l.b.ins().fcvt_to_sint_sat(I64, raw);
+                        let byte_i = l.b.ins().ishl_imm_s(ii, 3);
+                        let ep = l.b.ins().iadd(base_addr, byte_i);
+                        let v = l.block_simd_load_scalar(val, boff, plan, val_slots);
+                        let cur = l.b.ins().load(F64, mem().with_aligned(false), ep, 0);
+                        let next = l.b.ins().fadd(cur, v);
+                        l.b.ins().store(mem().with_aligned(false), next, ep, 0);
+                        Ok(())
+                    })?;
+                } else {
+                    let dlen = self.len(dst);
+                    let dlen_f = self.fconst(dlen as f64);
+                    let zero_f = self.fconst(0.0);
+                    let idx_buf = self.b.ins().stack_addr(PTR, scratch_a, 0);
+                    self.step_loop(n512, 8, &mut |l, boff| {
+                        let Ix::D(boff) = boff else { unreachable!() };
+                        let raw = l.block_simd_load_scalar(idx, boff, plan, val_slots);
+                        let ge0 = l.b.ins().fcmp(FloatCC::GreaterThanOrEqual, raw, zero_f);
+                        let lt_n = l.b.ins().fcmp(FloatCC::LessThan, raw, dlen_f);
+                        let ok_rng = l.b.ins().band(ge0, lt_n);
+                        let ok_blk = l.b.create_block();
+                        l.b.ins().brif(ok_rng, ok_blk, &[], cold_replay, &[]);
+                        l.b.switch_to_block(ok_blk);
+                        let ii = l.b.ins().fcvt_to_sint_sat(I64, raw);
+                        let back = l.b.ins().fcvt_from_sint(F64, ii);
+                        let is_int = l.b.ins().fcmp(FloatCC::Equal, raw, back);
+                        let ok_int = l.b.create_block();
+                        l.b.ins().brif(is_int, ok_int, &[], cold_replay, &[]);
+                        l.b.switch_to_block(ok_int);
+                        let ip = l.b.ins().iadd(idx_buf, boff);
+                        l.b.ins().store(mem().with_aligned(true), ii, ip, 0);
+                        Ok(())
+                    })?;
+                    self.step_loop(n512, 8, &mut |l, boff| {
+                        let Ix::D(boff) = boff else { unreachable!() };
+                        let ip = l.b.ins().iadd(idx_buf, boff);
+                        let ii = l.b.ins().load(I64, mem().with_aligned(true), ip, 0);
+                        let byte_i = l.b.ins().ishl_imm_s(ii, 3);
+                        let ep = l.b.ins().iadd(base_addr, byte_i);
+                        let v = l.block_simd_load_scalar(val, boff, plan, val_slots);
+                        let cur = l.b.ins().load(F64, mem().with_aligned(false), ep, 0);
+                        let next = l.b.ins().fadd(cur, v);
+                        l.b.ins().store(mem().with_aligned(false), next, ep, 0);
+                        Ok(())
+                    })?;
+                }
+            }
             op::ADJ_ACCUM => {
                 debug_assert_eq!(o.sub, adj::UNARY_RULE);
                 let (dst, x, _y, seed) = (
@@ -11549,7 +11618,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         let mut seen_direct_outer_write = false;
         let mut work_count = 0usize;
         let mut shadow_comp_off: HashMap<i64, Option<i64>> = HashMap::default();
-        let mut index_ranges: Vec<(i64, i64, i64)> = Vec::new();
+        let mut index_ranges: Vec<(i64, i64, Option<i64>)> = Vec::new();
+        let mut checked_idx: Vec<(u32, i64)> = Vec::new();
 
         // An affine offset constant must be an exact i32: the scalar loop
         // converts it to i32, and i32 addition is exact modulo 2^32, so an
@@ -12011,6 +12081,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if self.len(base) > i32::MAX as i64 {
                         return None;
                     }
+                    checked_idx.push((idx, self.len(base)));
                     if let Some(&(off, wrapped)) = plan.affine_iv.get(&idx) {
                         plan.contig_checks.push((base, off, wrapped));
                     } else {
@@ -12218,11 +12289,24 @@ impl<'a, 'b> Lower<'a, 'b> {
                             }
                             if let Some(&(off, wrapped)) = plan.affine_iv.get(&idx) {
                                 plan.contig_checks.push((dst, off, wrapped));
-                                index_ranges.push((dst_off, self.len(dst), off as i64));
+                                index_ranges.push((dst_off, self.len(dst), Some(off as i64)));
                             } else {
-                                // Only allow indirect scatter if idx was already bounds-checked
-                                // or affine; otherwise bail to scalar for exact index_err.
-                                return None;
+                                let idx_proven = checked_idx
+                                    .iter()
+                                    .any(|&(iv, blen)| iv == idx && blen <= self.len(dst));
+                                // Pre-validation of indirect indices may jump to cold_replay;
+                                // disallow after any direct outer write unless already checked.
+                                if seen_direct_outer_write && !idx_proven {
+                                    return None;
+                                }
+                                if idx_proven {
+                                    plan.proven_indirect_adj_idx.insert(oi);
+                                }
+                                if idx == iv_val {
+                                    iv_used_non_affine = true;
+                                }
+                                plan.has_indirect_adj_index = true;
+                                index_ranges.push((dst_off, self.len(dst), None));
                             }
                             seen_direct_outer_write = true;
                             plan.has_adj_index = true;
@@ -12347,7 +12431,11 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             for &(joff, jlen, jaff) in &index_ranges[idx_a + 1..] {
                 let jend = joff + jlen;
-                if ioff < jend && joff < iend && ioff + iaff != joff + jaff {
+                let same_eff = match (iaff, jaff) {
+                    (Some(a), Some(b)) => ioff + a == joff + b,
+                    _ => false,
+                };
+                if ioff < jend && joff < iend && !same_eff {
                     return None;
                 }
             }
@@ -12416,6 +12504,8 @@ struct BlockSimdPlan {
     has_indirect_extract: bool,
     has_check_index: bool,
     has_adj_index: bool,
+    has_indirect_adj_index: bool,
+    proven_indirect_adj_idx: HashSet<u32>,
     has_in_body_throw: bool,
 }
 

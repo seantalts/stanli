@@ -562,6 +562,7 @@ struct BlockRun {
   std::vector<int64_t> simd_cells, simd_affine, simd_cint, simd_shadow;
   std::vector<std::pair<int64_t, int64_t>> simd_comp;
   std::vector<std::array<int64_t, 3>> simd_index;
+  std::vector<std::pair<uint32_t, int64_t>> simd_checked_idx;
   std::vector<int64_t> voff, coff;
   std::vector<double> vbank, cbank;
   std::vector<uint8_t> dead;
@@ -3021,6 +3022,8 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
   // Indexed outer destinations: (offset, length, affine offset).
   std::vector<std::array<int64_t, 3>>& index = blk.simd_index;
   index.clear();
+  std::vector<std::pair<uint32_t, int64_t>>& checked_idx = blk.simd_checked_idx;
+  checked_idx.clear();
   bool seen_direct_outer = false;
   size_t work = 0;
   const auto lens = [&](const Op& x, int first, int count) {
@@ -3123,9 +3126,10 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
         break;
       case OpKind::Extract: {
         if (seen_direct_outer || x.n_in != 2 || x.n_out != 1) return false;
-        const ValueId base = m.in(x, 0);
-        if (body_vals[base.v] || len(m.in(x, 1)) != 1) return false;
+        const ValueId base = m.in(x, 0), idx = m.in(x, 1);
+        if (body_vals[base.v] || len(idx) != 1) return false;
         if (len(base) > std::numeric_limits<int32_t>::max()) return false;
+        checked_idx.push_back({idx.v, len(base)});
         body_vals[m.out(x, 0).v] = 1;
         ++n_vals;
         ++work;
@@ -3224,9 +3228,20 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
             const int64_t d_off = adj_offset(d);
             if (d_off == kNo) return false;
             if (len(d) <= 1 || len(d) > std::numeric_limits<int32_t>::max() ||
-                len(idx) != 1 || len(v) != 1 || aff[idx.v] == kNo)
+                len(idx) != 1 || len(v) != 1)
               return false;
-            index.push_back({d_off, len(d), aff[idx.v]});
+            const int64_t a = aff[idx.v];
+            if (a == kNo && seen_direct_outer) {
+              bool idx_proven = false;
+              for (const auto& ci : checked_idx) {
+                if (ci.first == idx.v && ci.second <= len(d)) {
+                  idx_proven = true;
+                  break;
+                }
+              }
+              if (!idx_proven) return false;
+            }
+            index.push_back({d_off, len(d), a});
             seen_direct_outer = true;
             break;
           }
@@ -3290,7 +3305,8 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
     for (size_t b = a + 1; b < index.size(); ++b) {
       const int64_t joff = index[b][0], jend = joff + index[b][1];
       if (ioff < jend && joff < iend &&
-          ioff + index[a][2] != joff + index[b][2])
+          (index[a][2] == kNo || index[b][2] == kNo ||
+           ioff + index[a][2] != joff + index[b][2]))
         return false;
     }
   }
