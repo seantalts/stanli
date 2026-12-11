@@ -591,6 +591,17 @@ bool is_table_unary(uint32_t opcode);
 // How many blocks of trips the interpreter has run (kForBlock), process-wide.
 uint64_t interp_block_runs();
 
+// Whether a kForBlock loop body is eligible for 64-lane SIMD execution and
+// chunk-64 reduction (matching rust/stanli_jit/src/lower.rs
+// analyze_block_simd).
+bool block_simd_eligible(const Module& m, const Function& fn,
+                         uint32_t body_reg);
+
+// Marks kForChunkReduce on eligible forward kForBlock loops in a standalone
+// function (no AD partner). For gradient programs, ReverseAd marks
+// kForChunkReduce jointly on matching plain/AD loop pairs.
+void mark_chunk_reduce_loops(Module& m, uint32_t fn_idx);
+
 // The short log_sum_exp, of n <= kShortLogSumExp (stanlir_ops_gen.hpp)
 // elements x[0, n), which the interpreter (reduce_value, reduce_pullback) and
 // generated code (lower.rs) each compute, with the same bits: n == 0 gives

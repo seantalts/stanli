@@ -276,6 +276,7 @@ FOR_LAW: Tuple[Tuple[str, str, int], ...] = (
     ("kForReverse", "FOR_REVERSE", 1 << 0),
     ("kLoopPushTrip", "LOOP_PUSH_TRIP", 1 << 1),
     ("kForBlock", "FOR_BLOCK", 1 << 2),
+    ("kForChunkReduce", "FOR_CHUNK_REDUCE", 1 << 3),
 )
 
 LAW_CONSTS: Tuple[Tuple[str, str, int], ...] = (

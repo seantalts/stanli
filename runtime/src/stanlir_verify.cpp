@@ -739,6 +739,15 @@ struct Verifier {
             return fail("For body region must end with Yield", fn_id, r0, oi);
           }
           const Op y = m.op(body.ops.back());
+          if ((op.law & kForChunkReduce) != 0 &&
+              ((op.law & kForBlock) == 0 || (op.law & kForReverse) != 0 ||
+               (op.law & kLoopPushTrip) != 0 || op.n_out != 0)) {
+            pop_scope();
+            return fail(
+                "kForChunkReduce requires forward kForBlock For without "
+                "kLoopPushTrip or carried outputs",
+                fn_id, r, oi);
+          }
           if ((op.law & kForReverse) != 0) {
             if (stage == IrStage::High) {
               pop_scope();

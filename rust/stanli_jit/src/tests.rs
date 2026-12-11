@@ -3198,23 +3198,68 @@ fn adj_zero_prefix_and_overwrite_lowering() {
 
 /// Reference implementation of the canonical 64-lane 4x2 interleaved tree
 /// reduction (`chunk_reduce_64` in `runtime/src/stanlir_interp.cpp`).
+/// Reference 64-lane adjacent-pair 4-way tree reduction (uncompensated)
+/// matching `chunk_reduce_64` in `runtime/src/stanlir_interp.cpp` and
+/// `Lower::chunk_reduce_64_src`.
 fn chunk_reduce_64_ref(buf: &[f64]) -> f64 {
     assert_eq!(buf.len(), 64);
-    let mut a = [
-        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-    ];
-    for k in (8..64).step_by(8) {
-        for j in 0..8 {
-            a[j] += buf[k + j];
-        }
+    let mut a = [-0.0f64; 4];
+    for k in (0..64).step_by(8) {
+        a[0] += buf[k] + buf[k + 1];
+        a[1] += buf[k + 2] + buf[k + 3];
+        a[2] += buf[k + 4] + buf[k + 5];
+        a[3] += buf[k + 6] + buf[k + 7];
     }
-    let s01_0 = a[0] + a[2];
-    let s01_1 = a[1] + a[3];
-    let s23_0 = a[4] + a[6];
-    let s23_1 = a[5] + a[7];
-    let s0123_0 = s01_0 + s23_0;
-    let s0123_1 = s01_1 + s23_1;
-    s0123_0 + s0123_1
+    (a[0] + a[1]) + (a[2] + a[3])
+}
+
+/// Reference 64-lane adjacent-pair 4-way compensated reduction matching
+/// `chunk_reduce_64_comp` in `runtime/src/stanlir_interp.cpp` and
+/// `Lower::chunk_reduce_64_comp_src`.
+fn chunk_reduce_64_comp_ref(buf: &[f64], dst: &mut f64, dst_comp: &mut f64) {
+    assert_eq!(buf.len(), 64);
+    let two_sum_err = |a: f64, b: f64, s: f64| -> f64 {
+        let bb = s - a;
+        (a - (s - bb)) + (b - bb)
+    };
+    let step = |s: &mut f64, e: &mut f64, lo: f64, hi: f64| {
+        let ps = lo + hi;
+        let pe = if ps.is_finite() {
+            two_sum_err(lo, hi, ps)
+        } else {
+            0.0
+        };
+        let ns = *s + ps;
+        if ns.is_finite() {
+            *e = (*e + two_sum_err(*s, ps, ns)) + pe;
+        }
+        *s = ns;
+    };
+    let mut s = [-0.0f64; 4];
+    let mut e = [0.0f64; 4];
+    for k in (0..64).step_by(8) {
+        step(&mut s[0], &mut e[0], buf[k], buf[k + 1]);
+        step(&mut s[1], &mut e[1], buf[k + 2], buf[k + 3]);
+        step(&mut s[2], &mut e[2], buf[k + 4], buf[k + 5]);
+        step(&mut s[3], &mut e[3], buf[k + 6], buf[k + 7]);
+    }
+    let combine = |sa: f64, ea: f64, sb: f64, eb: f64| -> (f64, f64) {
+        let sc = sa + sb;
+        let ec = if sc.is_finite() {
+            (ea + eb) + two_sum_err(sa, sb, sc)
+        } else {
+            0.0
+        };
+        (sc, ec)
+    };
+    let (s01, e01) = combine(s[0], e[0], s[1], e[1]);
+    let (s23, e23) = combine(s[2], e[2], s[3], e[3]);
+    let (cs, ce) = combine(s01, e01, s23, e23);
+    let ns = *dst + cs;
+    if ns.is_finite() {
+        *dst_comp = (*dst_comp + two_sum_err(*dst, cs, ns)) + ce;
+    }
+    *dst = ns;
 }
 
 /// Reference Knuth two-sum fold matching `fold_add` / `Lower::two_sum`.
@@ -3234,11 +3279,10 @@ fn reduce_chunks_ref(terms: &[f64], compensated: bool) -> (f64, f64) {
     let mut e = 0.0f64;
     let mut i = 0usize;
     while i + 64 <= terms.len() {
-        let c = chunk_reduce_64_ref(&terms[i..i + 64]);
         if compensated {
-            fold_add_ref(&mut s, c, &mut e);
+            chunk_reduce_64_comp_ref(&terms[i..i + 64], &mut s, &mut e);
         } else {
-            s += c;
+            s += chunk_reduce_64_ref(&terms[i..i + 64]);
         }
         i += 64;
     }
@@ -3258,7 +3302,7 @@ fn reduce_chunks_ref(terms: &[f64], compensated: bool) -> (f64, f64) {
 
 #[test]
 fn for_block_simd_math_and_tail_match_scalar() {
-    use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
     for &compensated in &[false, true] {
         for &n in &[0usize, 1, 8, 64, 65, 70, 130] {
             let mut b = Builder::default();
@@ -3289,10 +3333,10 @@ fn for_block_simd_math_and_tail_match_scalar() {
                 }
                 vec![]
             });
-            // Mark the For op with FOR_BLOCK.
+            // Mark the For op with FOR_BLOCK | FOR_CHUNK_REDUCE.
             for oi in loop_idx_before..b.ops.len() {
                 if b.ops[oi].kind == op::FOR {
-                    b.ops[oi].law |= FOR_BLOCK;
+                    b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
                 }
             }
             b.entries[0] = fwd;
@@ -3353,7 +3397,7 @@ fn for_block_simd_math_and_tail_match_scalar() {
                 );
             }
             if !compensated && n >= 64 {
-                // Also test FLAG_FAST_MODE (2-wide F64X2 reduction).
+                // Also test FLAG_FAST_MODE (must match default-mode chunk reduction bit-for-bit).
                 let opt = Options {
                     abi_version: ABI_VERSION,
                     flags: crate::FLAG_FAST_MODE,
@@ -3408,7 +3452,7 @@ fn for_block_simd_math_and_tail_match_scalar() {
 
 #[test]
 fn for_block_simd_mid_block_reject() {
-    use crate::slr1_gen::FOR_BLOCK;
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
     for &fail_lane in &[0usize, 5, 63, 64, 129] {
         let n = 130usize;
         let mut b = Builder::default();
@@ -3442,34 +3486,59 @@ fn for_block_simd_mid_block_reject() {
         });
         for oi in loop_idx_before..b.ops.len() {
             if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
             }
         }
         b.entries[0] = fwd;
-        let mut data: Vec<f64> = (0..n).map(|k| 1.0 + 0.25 * (k as f64)).collect();
-        data[fail_lane] = -3.0;
+        // Use non-dyadic inputs so any change in association before the failure
+        // is caught bit-for-bit.
+        let mut data: Vec<f64> = (0..n).map(|k| 1.1 + 0.13 * (k as f64)).collect();
+        data[fail_lane] = -3.1;
         let slr = b.serialize(&offsets());
         let table = callouts();
         let j0 = jit(&slr, 0);
         let j2 = jit(&slr, 2);
         let n_adj = b.functions[fwd as usize].n_adj;
         let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
-        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data.clone(), &table);
         assert_eq!(t0.run(&j0, 0), 1);
         assert_eq!(t2.run(&j2, 0), 1);
         assert_eq!(
             t0.f.lp.to_bits(),
             t2.f.lp.to_bits(),
-            "fail_lane={fail_lane}: lp {} vs {}",
+            "fail_lane={fail_lane}: O0 vs O2 lp {} vs {}",
             t0.f.lp,
             t2.f.lp
+        );
+        // Compute expected lp: full chunks before fail_lane use chunk_reduce_64_ref
+        // (for pre then post), and the failing chunk replays in scalar trip order.
+        let mut want_lp = 0.0f64;
+        let full_chunks = fail_lane / 64;
+        for c in 0..full_chunks {
+            let base = c * 64;
+            let pre: Vec<f64> = (base..base + 64).map(|k| 10.0 + data[k]).collect();
+            let post: Vec<f64> = (base..base + 64).map(|k| 100.0 + data[k]).collect();
+            want_lp += chunk_reduce_64_ref(&pre);
+            want_lp += chunk_reduce_64_ref(&post);
+        }
+        for &v in &data[(full_chunks * 64)..fail_lane] {
+            want_lp += 10.0 + v;
+            want_lp += 100.0 + v;
+        }
+        want_lp += 10.0 + data[fail_lane]; // pre write before throw in failing trip
+        assert_eq!(
+            t2.f.lp.to_bits(),
+            want_lp.to_bits(),
+            "fail_lane={fail_lane}: lp {} vs expected {}",
+            t2.f.lp,
+            want_lp
         );
     }
 }
 
 #[test]
 fn for_block_simd_fused_fwdbwd() {
-    use crate::slr1_gen::FOR_BLOCK;
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
     for &n in &[64usize, 70] {
         let mut b = Builder::default();
         let fwd = b.begin_function();
@@ -3536,7 +3605,7 @@ fn for_block_simd_fused_fwdbwd() {
         b.cells(fwd, &cell_vs);
         for oi in loop_idx_before..b.ops.len() {
             if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
             }
         }
         b.entries[0] = fwd;
@@ -3650,57 +3719,81 @@ fn for_block_simd_to_i32_invalid_throws() {
 /// (not turn into NaN via Inf - Inf in two_sum).
 #[test]
 fn for_block_simd_two_sum_inf_stays_inf() {
-    use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
     for &force_soa in &[false, true] {
-        let n = 64usize;
-        let mut b = Builder::default();
-        let fwd = b.begin_function();
-        let x = b.arg(n as i32, 0);
-        let acc = b.arg(1, n as u32);
-        let lo = b.konst(0.0);
-        let hi = b.konst((n - 1) as f64);
-        let one = b.konst(1.0);
-        let loop_idx_before = b.ops.len();
-        b.for_loop(lo, hi, &[], |b, iv, _| {
-            let xi = b.extract(x, iv);
-            if force_soa {
-                let _l = b.unary(un::LOG, one);
+        for &case in &[0usize, 1, 2] {
+            let n = 64usize;
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let x = b.arg(n as i32, 0);
+            let acc = b.arg(1, n as u32);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let one = b.konst(1.0);
+            let loop_idx_before = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                if force_soa {
+                    let _l = b.unary(un::LOG, one);
+                }
+                b.target_add(xi);
+                b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+                b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[acc, xi], &[], 0, 0, 0);
+                b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+                vec![]
+            });
+            b.cells(fwd, &[acc]);
+            // Give acc a compensation cell.
+            let comp_at = b.functions[fwd as usize].n_adj;
+            b.functions[fwd as usize].cells.push(comp_at);
+            b.functions[fwd as usize].n_adj += 1;
+            b.functions[fwd as usize].comp = vec![1, crate::slr1::NONE];
+            for oi in loop_idx_before..b.ops.len() {
+                if b.ops[oi].kind == op::FOR {
+                    b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                }
             }
-            b.target_add(xi);
-            b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
-            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[acc, xi], &[], 0, 0, 0);
-            b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
-            vec![]
-        });
-        b.cells(fwd, &[acc]);
-        // Give acc a compensation cell.
-        let comp_at = b.functions[fwd as usize].n_adj;
-        b.functions[fwd as usize].cells.push(comp_at);
-        b.functions[fwd as usize].n_adj += 1;
-        b.functions[fwd as usize].comp = vec![1, crate::slr1::NONE];
-        for oi in loop_idx_before..b.ops.len() {
-            if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+            b.entries[0] = fwd;
+            let mut data = match case {
+                0 => vec![f64::INFINITY; n],
+                1 => {
+                    let mut v = vec![0.0; n];
+                    v[0] = f64::INFINITY;
+                    v[1] = f64::NEG_INFINITY;
+                    v
+                }
+                _ => {
+                    let mut v = vec![1.0; n];
+                    v[7] = f64::NAN;
+                    v
+                }
+            };
+            data.push(0.0);
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+            let n_adj = b.functions[fwd as usize].n_adj;
+            let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+            let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+            assert_eq!(t0.run(&j0, 0), 0);
+            assert_eq!(t2.run(&j2, 0), 0);
+            if case == 0 {
+                assert_eq!(t0.f.lp, f64::INFINITY, "soa={force_soa} case=0 O0 lp");
+                assert_eq!(t2.f.lp, f64::INFINITY, "soa={force_soa} case=0 O2 lp");
+                assert_eq!(t0.f.lp_comp.to_bits(), t2.f.lp_comp.to_bits());
+                assert_eq!(t0.adj[0], f64::INFINITY, "soa={force_soa} case=0 O0 adj");
+                assert_eq!(t2.adj[0], f64::INFINITY, "soa={force_soa} case=0 O2 adj");
+                assert_eq!(t0.adj[1].to_bits(), t2.adj[1].to_bits());
+            } else {
+                assert!(t0.f.lp.is_nan(), "soa={force_soa} case={case} O0 lp NaN");
+                assert!(t2.f.lp.is_nan(), "soa={force_soa} case={case} O2 lp NaN");
+                assert_eq!(t0.f.lp_comp.to_bits(), t2.f.lp_comp.to_bits());
+                assert!(t0.adj[0].is_nan(), "soa={force_soa} case={case} O0 adj NaN");
+                assert!(t2.adj[0].is_nan(), "soa={force_soa} case={case} O2 adj NaN");
+                assert_eq!(t0.adj[1].to_bits(), t2.adj[1].to_bits());
             }
         }
-        b.entries[0] = fwd;
-        let mut data = vec![f64::INFINITY; n];
-        data.push(0.0);
-        let slr = b.serialize(&offsets());
-        let table = callouts();
-        let j0 = jit(&slr, 0);
-        let j2 = jit(&slr, 2);
-        let n_adj = b.functions[fwd as usize].n_adj;
-        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
-        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
-        assert_eq!(t0.run(&j0, 0), 0);
-        assert_eq!(t2.run(&j2, 0), 0);
-        assert_eq!(t0.f.lp, f64::INFINITY, "soa={force_soa} scalar lp");
-        assert_eq!(t2.f.lp, f64::INFINITY, "soa={force_soa} simd lp");
-        assert_eq!(t0.f.lp_comp.to_bits(), t2.f.lp_comp.to_bits());
-        assert_eq!(t0.adj[0], f64::INFINITY, "soa={force_soa} scalar adj");
-        assert_eq!(t2.adj[0], f64::INFINITY, "soa={force_soa} simd adj");
-        assert_eq!(t0.adj[1].to_bits(), t2.adj[1].to_bits());
     }
 }
 
@@ -3834,7 +3927,7 @@ fn for_block_simd_soa_pure_if_iv_yield() {
 /// and compensated +1 over 64 trips leaves compensation 64.0).
 #[test]
 fn for_block_simd_mixed_comp_shadow_writes() {
-    use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
     for &force_soa in &[false, true] {
         let n = 64usize;
         let mut b = Builder::default();
@@ -3862,7 +3955,7 @@ fn for_block_simd_mixed_comp_shadow_writes() {
         b.functions[fwd as usize].comp = vec![1, crate::slr1::NONE];
         for oi in loop_idx_before..b.ops.len() {
             if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
             }
         }
         b.entries[0] = fwd;
@@ -3877,10 +3970,11 @@ fn for_block_simd_mixed_comp_shadow_writes() {
         t2.adj[0] = 1e16;
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
-        assert_eq!(t0.adj[1], 64.0, "soa={force_soa} scalar comp");
-        // In 64-lane chunk reduction, each write sums its 64 ones to 64.0
-        // first: plain 1e16 + 64.0 = 1e16 + 64.0, then compensated
-        // two_sum(1e16 + 64.0, 64.0, 0.0) = (1e16 + 128.0, 0.0) (exact).
+        // Under FOR_CHUNK_REDUCE, both O0 and O2 use canonical 64-lane chunk
+        // reduction: plain 1e16 + 64.0 = 1e16 + 64.0, then compensated
+        // fold_comp_pair(1e16 + 64.0, 0.0, 64.0, 0.0) = (1e16 + 128.0, 0.0).
+        assert_eq!(t0.adj[0], 1e16 + 128.0, "soa={force_soa} O0 adj");
+        assert_eq!(t0.adj[1], 0.0, "soa={force_soa} O0 comp");
         assert_eq!(t2.adj[0], 1e16 + 128.0, "soa={force_soa} simd adj");
         assert_eq!(t2.adj[1], 0.0, "soa={force_soa} simd comp");
     }
@@ -3891,7 +3985,7 @@ fn for_block_simd_mixed_comp_shadow_writes() {
 /// 1e16, never regrouping 1+1=2 before adding to 1e16).
 #[test]
 fn for_block_simd_repeated_dst_in_binary_rule() {
-    use crate::slr1_gen::FOR_BLOCK;
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
     for &force_soa in &[false, true] {
         let n = 64usize;
         let mut b = Builder::default();
@@ -3920,7 +4014,7 @@ fn for_block_simd_repeated_dst_in_binary_rule() {
         b.cells(fwd, &[acc]);
         for oi in loop_idx_before..b.ops.len() {
             if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
             }
         }
         b.entries[0] = fwd;
@@ -3935,9 +4029,9 @@ fn for_block_simd_repeated_dst_in_binary_rule() {
         t2.adj[0] = 1e16;
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
-        assert_eq!(t0.adj[0], 1e16, "soa={force_soa} scalar");
-        // In 64-lane chunk reduction, each operand reduces 64 ones -> 64.0,
-        // so 1e16 + 64.0 + 64.0 = 1e16 + 128.0 in both reg-fused and SoA.
+        // Under FOR_CHUNK_REDUCE, both O0 and O2 reduce each operand's 64 ones
+        // -> 64.0, so 1e16 + 64.0 + 64.0 = 1e16 + 128.0 in both reg-fused and SoA.
+        assert_eq!(t0.adj[0], 1e16 + 128.0, "soa={force_soa} O0");
         assert_eq!(t2.adj[0], 1e16 + 128.0, "soa={force_soa} simd");
     }
 }
@@ -3946,7 +4040,7 @@ fn for_block_simd_repeated_dst_in_binary_rule() {
 /// association relative to scalar/interpreter execution.
 #[test]
 fn for_block_simd_fast_mode_parity() {
-    use crate::slr1_gen::FOR_BLOCK;
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
     for &force_soa in &[false, true] {
         let n = 64usize;
         let mut b = Builder::default();
@@ -3966,13 +4060,13 @@ fn for_block_simd_fast_mode_parity() {
         });
         for oi in loop_idx_before..b.ops.len() {
             if b.ops[oi].kind == op::FOR {
-                b.ops[oi].law |= FOR_BLOCK;
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
             }
         }
         b.entries[0] = fwd;
         let mut data = Vec::with_capacity(n);
         for _ in 0..16 {
-            data.extend_from_slice(&[1e16, 1.0, -1e16, 1.0]);
+            data.extend_from_slice(&[1e16, -1e16, 1.0, 1.0]);
         }
         let slr = b.serialize(&offsets());
         let table = callouts();
@@ -4006,16 +4100,103 @@ fn for_block_simd_fast_mode_parity() {
         let mut t2 = TestFrame::new(&b, 0, data.clone(), &table);
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
-        assert_eq!(t0.f.lp, 1.0, "soa={force_soa} scalar");
-        // Canonical 64-lane 4xF64X2 chunk reduction cancels +1e16 and -1e16
-        // cleanly and preserves all 32 ones (exact answer = 32.0).
+        // Canonical 64-lane adjacent-pair chunk reduction cancels +1e16/-1e16
+        // cleanly and preserves all 32 ones (exact answer = 32.0) in both O0
+        // default and O2 fast mode.
         let want = chunk_reduce_64_ref(&data[..64]);
         assert_eq!(want, 32.0);
+        assert_eq!(t0.f.lp.to_bits(), want.to_bits(), "soa={force_soa} O0");
         assert_eq!(
             t2.f.lp.to_bits(),
             want.to_bits(),
             "soa={force_soa} fast simd"
         );
+    }
+}
+
+/// Adjacent-pair cancellation & overflow safety + compensated two_sum across
+/// split pairs: verifies DBL_MAX/-DBL_MAX in lanes (0,1,8,9) -> 0.0,
+/// (1e16,-1e16,1) in lanes (0,1,8) -> 1.0, and (0,1e16,-1e16,0,...,1) in
+/// lanes (1,2,8) with K_COMPENSATED -> 1.0, bit-identical across O0/O2 and
+/// reg-fused/SoA.
+#[test]
+fn for_block_simd_cancellation_and_overflow() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
+    for &force_soa in &[false, true] {
+        for &comp in &[false, true] {
+            let n = 64usize;
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let x = b.arg(n as i32, 0);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let one = b.konst(1.0);
+            let from = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                if force_soa {
+                    let _l = b.unary(un::LOG, one);
+                }
+                let xi = b.extract(x, iv);
+                b.target_add(xi);
+                if comp {
+                    b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+                }
+                vec![]
+            });
+            for oi in from..b.ops.len() {
+                if b.ops[oi].kind == op::FOR {
+                    b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                }
+            }
+            b.entries[0] = fwd;
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+
+            // Case 1: DBL_MAX, -DBL_MAX in lanes 0, 1, 8, 9 -> 0.0 (no Inf/NaN).
+            let mut d1 = vec![0.0; n];
+            d1[0] = f64::MAX;
+            d1[1] = -f64::MAX;
+            d1[8] = f64::MAX;
+            d1[9] = -f64::MAX;
+            let mut t0 = TestFrame::new(&b, 0, d1.clone(), &table);
+            let mut t2 = TestFrame::new(&b, 0, d1, &table);
+            assert_eq!(t0.run(&j0, 0), 0);
+            assert_eq!(t2.run(&j2, 0), 0);
+            assert_eq!(t0.f.lp + t0.f.lp_comp, 0.0);
+            assert_eq!(t2.f.lp + t2.f.lp_comp, 0.0);
+            assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits());
+
+            // Case 2: 1e16, -1e16, 1 in lanes 0, 1, 8 -> 1.0.
+            let mut d2 = vec![0.0; n];
+            d2[0] = 1e16;
+            d2[1] = -1e16;
+            d2[8] = 1.0;
+            let mut t0 = TestFrame::new(&b, 0, d2.clone(), &table);
+            let mut t2 = TestFrame::new(&b, 0, d2, &table);
+            assert_eq!(t0.run(&j0, 0), 0);
+            assert_eq!(t2.run(&j2, 0), 0);
+            assert_eq!(t0.f.lp + t0.f.lp_comp, 1.0);
+            assert_eq!(t2.f.lp + t2.f.lp_comp, 1.0);
+            assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits());
+
+            // Case 3 (compensated): split across pair boundary (lanes 1, 2, 8) -> 1.0.
+            if comp {
+                let mut d3 = vec![0.0; n];
+                d3[1] = 1e16;
+                d3[2] = -1e16;
+                d3[8] = 1.0;
+                let mut t0 = TestFrame::new(&b, 0, d3.clone(), &table);
+                let mut t2 = TestFrame::new(&b, 0, d3, &table);
+                assert_eq!(t0.run(&j0, 0), 0);
+                assert_eq!(t2.run(&j2, 0), 0);
+                assert_eq!(t0.f.lp + t0.f.lp_comp, 1.0);
+                assert_eq!(t2.f.lp + t2.f.lp_comp, 1.0);
+                assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits());
+                assert_eq!(t0.f.lp_comp.to_bits(), t2.f.lp_comp.to_bits());
+            }
+        }
     }
 }
 
@@ -4132,6 +4313,11 @@ fn for_block_simd_adj_overwrite_outer() {
         });
         b.cells(fwd, &[acc]);
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let slr = b.serialize(&offsets());
         let table = callouts();
@@ -4183,6 +4369,11 @@ fn for_block_simd_adj_overwrite_local_cell() {
         });
         b.cells(fwd, &cell_vs);
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let data: Vec<f64> = (0..n).map(|k| 0.25 * (k as f64)).collect();
         let want: f64 = data.iter().fold(0.0, |s, &v| s + (1.0 + v));
@@ -4258,6 +4449,11 @@ fn for_block_simd_select_route_keeps_negative_zero() {
         });
         b.cells(fwd, &cell_vs);
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let mut data: Vec<f64> = (0..n).map(|k| 1.0 + (k as f64)).collect();
         data.push(0.0);
@@ -4327,6 +4523,11 @@ fn for_block_simd_select_route_compensated_keeps_negative_zero() {
         b.cells(fwd, &[acc, acc_comp]);
         b.functions[fwd as usize].comp = vec![1, NONE];
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let mut data: Vec<f64> = (0..n).map(|k| 1.0 + (k as f64)).collect();
         data.push(0.0);
@@ -4434,6 +4635,11 @@ fn for_block_simd_outer_scalar_block_math() {
             vec![]
         });
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let slr = b.serialize(&offsets());
         let table = callouts();
@@ -4550,6 +4756,11 @@ fn for_block_simd_aliased_local_cells() {
         // Both values share cell 0 (one storage offset).
         b.functions[fwd as usize].val_to_cell[zs.1 as usize] = 0;
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let data: Vec<f64> = (0..n).map(|k| k as f64).collect();
         let slr = b.serialize(&offsets());
@@ -4594,6 +4805,11 @@ fn for_block_simd_overlapping_index_dsts() {
         });
         b.cells(fwd, &[g]);
         mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= crate::slr1_gen::FOR_CHUNK_REDUCE;
+            }
+        }
         b.entries[0] = fwd;
         let slr = b.serialize(&offsets());
         let table = callouts();

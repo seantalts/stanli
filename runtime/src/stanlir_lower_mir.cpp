@@ -8117,6 +8117,7 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     // too, as build_reverse_ad does for the Fwd/Bwd pair.
     coalesce_versions(*m, fn);
     layout_values(*m);
+    mark_chunk_reduce_loops(*m, fn);
   }
   lower_to_core(*m);
   compact_pool(*m);

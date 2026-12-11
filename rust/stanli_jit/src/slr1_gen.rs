@@ -327,6 +327,7 @@ pub mod special {
 pub const FOR_REVERSE: u8 = 1 << 0;
 pub const LOOP_PUSH_TRIP: u8 = 1 << 1;
 pub const FOR_BLOCK: u8 = 1 << 2;
+pub const FOR_CHUNK_REDUCE: u8 = 1 << 3;
 pub const IF_PUSH_BIT: u8 = 1 << 1;
 pub const INSERT_SAVE_OLD: u8 = 1 << 0;
 pub const INSERT_RUN: u8 = 1 << 1;

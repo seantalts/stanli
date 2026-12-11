@@ -483,6 +483,7 @@ enum ForLaw : uint8_t {
   kForReverse = 1u << 0,
   kLoopPushTrip = 1u << 1,
   kForBlock = 1u << 2,
+  kForChunkReduce = 1u << 3,
 };
 
 inline constexpr uint8_t kIfPushBit = 1u << 1;
