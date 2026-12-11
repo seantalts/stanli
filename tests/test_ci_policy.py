@@ -899,6 +899,35 @@ class CiPolicyTest(unittest.TestCase):
                       self.step("mac-replay", "Configure and build stanli_check")["run"])
         self.assertIn("ccache_maxsize=700M", self.step("build", "Configure and build")["run"])
 
+    def test_intel_mac_installs_nothing_with_homebrew(self):
+        # Homebrew has no Intel macOS bottles, so brew install builds from
+        # source and the job runs into its timeout.
+        def system_steps(job):
+            return [step for step in self.jobs[job]["steps"]
+                    if step.get("name", "").startswith("System packages")]
+
+        build_steps = system_steps("build")
+        replay_steps = system_steps("mac-replay")
+        self.assertEqual(len(replay_steps), 1)
+        self.assertGreaterEqual(len(build_steps), 1)
+        for step in build_steps + replay_steps:
+            with self.subTest(step=step["name"]):
+                self.assertEqual(step.get("timeout-minutes"), "10")
+
+        def enabled_run(plat):
+            context = {"matrix.container": "", "matrix.plat": plat,
+                       "github.event_name": "push"}
+            runs = [step["run"] for step in build_steps
+                    if expression(step.get("if", "true"), context)]
+            self.assertEqual(len(runs), 1, plat)
+            return runs[0]
+
+        intel = enabled_run("macosx_10_15_x86_64")
+        self.assertNotIn("brew install", intel)
+        self.assertIn("shasum -a 256 -c", intel)
+        self.assertIn("GITHUB_PATH", intel)
+        self.assertIn("brew install ccache", enabled_run("macosx_11_0_arm64"))
+
     def test_required_gate_for_r_only_needs_the_r_tests(self):
         expected = {"changes": "success", "static_checks": "success",
                     "build": "skipped", "oracle": "skipped",

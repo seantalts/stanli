@@ -380,11 +380,36 @@ jobs:
             ccache-${{ matrix.plat }}-${{ github.event_name == 'pull_request' && 'release-clang-v6' || 'release-v4' }}-${{ steps.toolchain.outputs.id }}-${{ github.event_name == 'pull_request' && hashFiles('CMakeLists.txt', '.github/manylinux/**', '.github/workflows/clang-ccache-seed.yml', '.github/workflows/wheels.yml', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') || hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-${{ matrix.plat }}-${{ github.event_name == 'pull_request' && 'release-clang-v6' || 'release-v4' }}-${{ steps.toolchain.outputs.id }}-
 
-      - name: System packages (macOS)
-        if: matrix.container == ''
+      - name: System packages (macOS arm64)
+        if: matrix.plat == 'macosx_11_0_arm64'
+        timeout-minutes: 10
         run: |
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list ccache >/dev/null 2>&1 || brew install ccache
+
+      # Homebrew no longer builds bottles for Intel macOS, so brew install
+      # compiles ccache and its toolchain from source and runs past the job
+      # timeout. Use the ccache project's universal binary instead.
+      - name: System packages (macOS Intel)
+        if: matrix.plat == 'macosx_10_15_x86_64'
+        timeout-minutes: 10
+        env:
+          CCACHE_VERSION: 4.14.4
+          CCACHE_SHA256: de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
+        run: |
+          if ! command -v cmake >/dev/null; then
+            echo "cmake is not installed on this runner image." >&2
+            echo "Homebrew would build it from source here, so install it another way." >&2
+            exit 1
+          fi
+          name="ccache-$CCACHE_VERSION-darwin"
+          archive="$RUNNER_TEMP/$name.tar.gz"
+          tools/with_retry.sh curl -fsSL -o "$archive" \
+            "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/$name.tar.gz"
+          echo "$CCACHE_SHA256  $archive" | shasum -a 256 -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/ccache" --version
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
 
       # Not the runner's system python: Homebrew marks it externally
       # managed, so pip refuses to install the build tooling into it.
@@ -1180,6 +1205,7 @@ jobs:
           restore-keys: ccache-macosx_11_0_arm64-release-v4-${{ steps.toolchain.outputs.id }}-
 
       - name: System packages
+        timeout-minutes: 10
         run: |
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list ccache >/dev/null 2>&1 || brew install ccache
