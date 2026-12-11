@@ -341,6 +341,21 @@ enum FnBody {
 /// shadow facts. A single op larger than the budget becomes a chunk alone.
 pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
     let target = make_isa(opt)?;
+    compile_with_target(m, target)
+}
+
+#[cfg(test)]
+pub(crate) fn compile_with_native_fma(
+    m: &Module,
+    opt: &Options,
+    native_fma: bool,
+) -> Result<Compiled, Fail> {
+    let mut target = make_isa(opt)?;
+    target.native_fma = native_fma;
+    compile_with_target(m, target)
+}
+
+fn compile_with_target(m: &Module, target: Target) -> Result<Compiled, Fail> {
     let mut code = Pieces::default();
     let mut entry_offset = [NO_ENTRY; ENTRY_COUNT];
     let mut chunks = Chunks::default();
@@ -3252,8 +3267,21 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
     /// Returns 1 from the entry when the i32 status is nonzero.
     fn check(&mut self, status: Value) {
+        let has_dirty = self
+            .scopes
+            .iter()
+            .any(|s| s.dirty.iter().any(|key| key.0 != Sp::Vals));
         let cont = self.b.create_block();
-        self.b.ins().brif(status, self.fail, &[], cont, &[]);
+        if !has_dirty {
+            self.b.ins().brif(status, self.fail, &[], cont, &[]);
+        } else {
+            let fail_flush = self.b.create_block();
+            self.b.set_cold_block(fail_flush);
+            self.b.ins().brif(status, fail_flush, &[], cont, &[]);
+            self.b.switch_to_block(fail_flush);
+            self.flush_dirty_for_fail();
+            self.b.ins().jump(self.fail, &[]);
+        }
         self.b.switch_to_block(cont);
     }
     /// Writes `text` into the message buffer; returns its address and length.
@@ -7715,8 +7743,9 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// Folds a 64-lane chunk sum `cs` into outer `(dst, dst_comp)` via one
     /// outer Knuth `two_sum`, returning `(ns, ne, is_finite)` where `is_finite`
-    /// (`I8`) is 1 iff `ns = dst + cs` is finite. Matches
-    /// `try_combine_chunk_comp` in `runtime/src/stanlir_interp.cpp` bit-for-bit.
+    /// (`I8`) is 1 iff both `ns = dst + cs` and `ne = dst_comp + two_sum_error(...)`
+    /// are finite. Matches `try_combine_chunk_comp` in
+    /// `runtime/src/stanlir_interp.cpp` bit-for-bit.
     fn fold_comp_chunk(&mut self, dst: Value, dst_comp: Value, cs: Value) -> (Value, Value, Value) {
         let ns = self.b.ins().fadd(dst, cs);
         let bb = self.b.ins().fsub(ns, dst);
@@ -7725,9 +7754,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         let e2 = self.b.ins().fsub(cs, bb);
         let err = self.b.ins().fadd(e1, e2);
         let d_err = self.b.ins().fadd(dst_comp, err);
-        let ans = self.b.ins().fabs(ns);
         let inf = self.fconst(f64::INFINITY);
-        let fin = self.b.ins().fcmp(FloatCC::LessThan, ans, inf);
+        let ans = self.b.ins().fabs(ns);
+        let fin_s = self.b.ins().fcmp(FloatCC::LessThan, ans, inf);
+        let ane = self.b.ins().fabs(d_err);
+        let fin_e = self.b.ins().fcmp(FloatCC::LessThan, ane, inf);
+        let fin = self.b.ins().band(fin_s, fin_e);
         let ne = self.b.ins().select(fin, d_err, dst_comp);
         (ns, ne, fin)
     }
@@ -11151,9 +11183,9 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// must equal the interpreter's `block_simd_eligible`
     /// (runtime/src/stanlir_interp.cpp), which picks `stdlib::block_*` math
     /// for full blocks under the same rules, so that both engines give the
-    /// same bits. The only extra refusals here (Fma without a native or
-    /// contracted form, ToI32 without native rounding) occur only on x86-64
-    /// builds without AVX2, where `block_*` math is libm lane by lane anyway.
+    /// same bits. Both engines unconditionally require `FMA_CONTRACTED` on
+    /// `TernaryOp::Fma` (both top-level and inside pure `If` arms) so chunk
+    /// eligibility is identical across all architectures and compiler flags.
     fn analyze_block_simd(&self, body: u32, iv_val: u32) -> Option<BlockSimdPlan> {
         let ops = &self.m.regions[body as usize].ops;
         if ops.is_empty() || ops.len() > 256 {
@@ -11270,11 +11302,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                         val_tiles.push(y);
                     }
                     op::TERNARY => {
-                        if o.n_in != 3 || o.n_out != 1 || o.sub != TERNARY_FMA {
-                            return false;
-                        }
-                        let contracted = o.aux & FMA_CONTRACTED != 0;
-                        if !self.native_fma && !contracted {
+                        if o.n_in != 3
+                            || o.n_out != 1
+                            || o.sub != TERNARY_FMA
+                            || o.aux & FMA_CONTRACTED == 0
+                        {
                             return false;
                         }
                         let y = self.m.output(o, 0);
@@ -11527,11 +11559,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     work_count += 1;
                 }
                 op::TERNARY => {
-                    if o.n_in != 3 || o.n_out != 1 || o.sub != TERNARY_FMA {
-                        return None;
-                    }
-                    let contracted = o.aux & FMA_CONTRACTED != 0;
-                    if !self.native_fma && !contracted {
+                    if o.n_in != 3
+                        || o.n_out != 1
+                        || o.sub != TERNARY_FMA
+                        || o.aux & FMA_CONTRACTED == 0
+                    {
                         return None;
                     }
                     let y = self.m.output(o, 0);

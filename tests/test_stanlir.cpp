@@ -12,8 +12,9 @@
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
-#include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_verify.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -4951,6 +4952,196 @@ void test_chunk_reduce_64() {
                   code->run(m, fn_idx, fj) == 0);
       expect_true("sf_reverse_block adj bits", same_bits(adj_i[0], adj_j[0]));
     }
+  }
+
+  // 8. Codex R4 Must-Fix #1: Outer two_sum producing non-finite compensation
+  //    even when ns = dst + cs is finite (N=256, lane 0 = -3 * 2^970,
+  //    lanes 64 & 65 = DBL_MAX / 2, all others 0). Both Interp and forced JIT
+  //    (reg-fused & SoA, Default & Fast) must replay chunk 1 and return exact
+  //    finite 0x1.ffffffffffffep+1023 for both value and gradient.
+  for (const bool force_soa : {false, true}) {
+    for (const bool fast_mode : {false, true}) {
+      constexpr int N = 256;
+      const double want = 0x1.ffffffffffffep+1023;
+      const std::string tag =
+          "r4_mf1_twosum_comp_ovf soa=" + std::to_string((int)force_soa) +
+          " fast=" + std::to_string((int)fast_mode);
+      Module m;
+      Builder b(m);
+      const uint32_t plain_fn = b.begin_function(FunctionRole::LogProb);
+      Type xt = Type::vec(N);
+      xt.flags = kStaticVar;
+      const ValueId x = b.param(xt);
+      Type tt = Type::scalar();
+      tt.flags = kStaticVar;
+      const ValueId theta = b.param(tt);
+      const ValueId one = b.constant(1.0);
+      b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   if (force_soa) (void)b.unary(UnaryOp::Log, one);
+                   const ValueId xi = b.extract(x, {iv});
+                   const ValueId term = b.binary(BinaryOp::Mul, xi, theta);
+                   b.target_add(term);
+                   return std::vector<ValueId>{};
+                 });
+      for (OpId oi : m.region(m.functions[plain_fn].body).ops)
+        if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+      AdOptions opt;
+      opt.joint = true;
+      const AdResult ad = build_reverse_ad(m, plain_fn, opt);
+      const uint32_t fb_fn = ad.fwdbwd_fn;
+      if (fast_mode) {
+        run_post_ad_passes(m, plain_fn, FpMode::Fast);
+        run_post_ad_passes(m, fb_fn, FpMode::Fast);
+        layout_values(m);
+      }
+
+      // Direct IR law assertion: both LogProb and FwdBwd carry kForChunkReduce.
+      auto has_chunk_reduce = [&](uint32_t fn_id) {
+        for (OpId oi : m.region(m.functions[fn_id].body).ops)
+          if (m.op(oi).kind == OpKind::For &&
+              (m.op(oi).law & kForChunkReduce) != 0)
+            return true;
+        return false;
+      };
+      expect_true(tag + " plain has kForChunkReduce",
+                  has_chunk_reduce(plain_fn));
+      expect_true(tag + " fwdbwd has kForChunkReduce", has_chunk_reduce(fb_fn));
+
+      std::vector<double> vals((size_t)m.n_vals, 0.0);
+      const int64_t xoff = m.val_offset[x.v];
+      vals[(size_t)(xoff + 0)] = -3.0 * std::ldexp(1.0, 970);
+      vals[(size_t)(xoff + 64)] = std::numeric_limits<double>::max() / 2.0;
+      vals[(size_t)(xoff + 65)] = std::numeric_limits<double>::max() / 2.0;
+      vals[(size_t)m.val_offset[theta.v]] = 1.0;
+
+      const Function& fb = m.functions[fb_fn];
+      const int64_t toff = fb.adj_cell_offset[fb.val_to_adj_cell[theta.v]];
+
+      auto run_interp = [&](uint32_t fn_id, double& out_grad) {
+        std::vector<double> v = vals;
+        std::vector<double> a(
+            (size_t)std::max<int64_t>(1, m.functions[fn_id].n_adj), 0.0);
+        IrFrame fr;
+        fr.vals = v.data();
+        fr.n_vals = m.n_vals;
+        fr.adj = a.data();
+        fr.n_adj = m.functions[fn_id].n_adj;
+        fr.lp_adj = 1.0;
+        fr.pool = m.pool.data();
+        fr.fns = stanli_jit_default_fns();
+        expect_true(tag + " interp rc == 0", interpret(m, fn_id, fr) == 0);
+        if (fn_id == fb_fn) out_grad = a[(size_t)toff];
+        return fr.lp;
+      };
+      double grad_i = 0.0;
+      const double lp_plain_i = run_interp(plain_fn, grad_i);
+      const double lp_fb_i = run_interp(fb_fn, grad_i);
+      expect_true(tag + " interp plain == want", same_bits(lp_plain_i, want));
+      expect_true(tag + " interp fb == want", same_bits(lp_fb_i, want));
+      expect_true(tag + " interp grad == want", same_bits(grad_i, want));
+
+      if (jit_available()) {
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = plain_fn;
+        e.bwd = fb_fn;
+        auto code = JitRunner::compile(m, e, pol, tag.c_str());
+        expect_true(tag + " JIT compiles", code && code->compiled());
+        auto run_jit = [&](uint32_t fn_id, double& out_grad) {
+          std::vector<double> v = vals;
+          std::vector<double> a(
+              (size_t)std::max<int64_t>(1, m.functions[fn_id].n_adj), 0.0);
+          IrFrame fr;
+          fr.vals = v.data();
+          fr.n_vals = m.n_vals;
+          fr.adj = a.data();
+          fr.n_adj = m.functions[fn_id].n_adj;
+          fr.lp_adj = 1.0;
+          fr.pool = m.pool.data();
+          fr.fns = stanli_jit_default_fns();
+          expect_true(tag + " JIT rc == 0", code->run(m, fn_id, fr) == 0);
+          if (fn_id == fb_fn) out_grad = a[(size_t)toff];
+          return fr.lp;
+        };
+        double grad_j = 0.0;
+        const double lp_plain_j = run_jit(plain_fn, grad_j);
+        const double lp_fb_j = run_jit(fb_fn, grad_j);
+        expect_true(tag + " JIT plain == want", same_bits(lp_plain_j, want));
+        expect_true(tag + " JIT fb == want", same_bits(lp_fb_j, want));
+        expect_true(tag + " JIT grad == want", same_bits(grad_j, want));
+      }
+    }
+  }
+
+  // 9. Codex R4 Should-Fix #2 & Must-Fix #2: Direct IR law assertions for
+  //    kForChunkReduce pair marking. When one partner is ineligible (sin op,
+  //    top-level explicit non-contracted Fma, or pure-If-arm explicit
+  //    non-contracted Fma), NEITHER LogProb nor FwdBwd may carry
+  //    kForChunkReduce.
+  for (const int case_id : {0, 1, 2}) {
+    constexpr int N = 128;
+    const std::string tag =
+        "r4_sf2_ineligible_pair case=" + std::to_string(case_id);
+    Module m;
+    Builder b(m);
+    const uint32_t plain_fn = b.begin_function(FunctionRole::LogProb);
+    Type xt = Type::vec(N);
+    xt.flags = kStaticVar;
+    const ValueId x = b.param(xt);
+    Type tt = Type::scalar();
+    tt.flags = kStaticVar;
+    const ValueId theta = b.param(tt);
+    const ValueId zero = b.constant(0.0);
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 if (case_id == 0) {
+                   // Ineligible: Sin is not in block_simd_eligible.
+                   b.target_add(b.unary(UnaryOp::Sin,
+                                        b.binary(BinaryOp::Mul, xi, theta)));
+                 } else if (case_id == 1) {
+                   // Ineligible: top-level explicit non-contracted Fma (aux =
+                   // 0).
+                   const ValueId y = b.new_value(Type::scalar());
+                   b.emit(OpKind::Ternary, (uint16_t)TernaryOp::Fma,
+                          {theta, xi, theta}, {y}, 0);
+                   b.target_add(y);
+                 } else {
+                   // Ineligible: explicit non-contracted Fma (aux = 0) inside
+                   // pure If arm.
+                   const ValueId cond = b.cmp(CmpOp::Gt, xi, zero);
+                   const auto out = b.if_else(
+                       cond,
+                       [&]() {
+                         const ValueId y = b.new_value(Type::scalar());
+                         b.emit(OpKind::Ternary, (uint16_t)TernaryOp::Fma,
+                                {theta, xi, theta}, {y}, 0);
+                         return std::vector<ValueId>{y};
+                       },
+                       [&]() { return std::vector<ValueId>{xi}; });
+                   b.target_add(out[0]);
+                 }
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[plain_fn].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult ad = build_reverse_ad(m, plain_fn, opt);
+    const uint32_t fb_fn = ad.fwdbwd_fn;
+    auto has_chunk_reduce = [&](uint32_t fn_id) {
+      for (OpId oi : m.region(m.functions[fn_id].body).ops)
+        if (m.op(oi).kind == OpKind::For &&
+            (m.op(oi).law & kForChunkReduce) != 0)
+          return true;
+      return false;
+    };
+    expect_true(tag + " plain has no kForChunkReduce",
+                !has_chunk_reduce(plain_fn));
+    expect_true(tag + " fwdbwd has no kForChunkReduce",
+                !has_chunk_reduce(fb_fn));
   }
 }
 

@@ -3239,15 +3239,17 @@ fn chunk_reduce_64_ref(buf: &[f64]) -> f64 {
 }
 
 /// Reference compensated chunk combine matching `try_combine_chunk_comp` /
-/// `Lower::fold_comp_chunk`, with scalar fallback on non-finite results.
+/// `Lower::fold_comp_chunk`, with scalar fallback on non-finite sum or
+/// compensation.
 fn chunk_reduce_64_comp_ref(buf: &[f64], dst: &mut f64, dst_comp: &mut f64) {
     let cs = chunk_reduce_64_plain_ref(buf);
     let ns = *dst + cs;
-    if ns.is_finite() {
-        let bb = ns - *dst;
-        let err = (*dst - (ns - bb)) + (cs - bb);
-        *dst_comp += err;
+    let bb = ns - *dst;
+    let err = (*dst - (ns - bb)) + (cs - bb);
+    let ne = *dst_comp + err;
+    if ns.is_finite() && ne.is_finite() {
         *dst = ns;
+        *dst_comp = ne;
     } else {
         for &x in buf {
             fold_add_ref(dst, x, dst_comp);
@@ -5128,4 +5130,287 @@ fn for_block_simd_deferred_index_oob_preserves_scalar_shadow() {
         assert_eq!(t0.adj[s_off].to_bits(), want_s.to_bits());
         assert_eq!(t0.adj[s_comp_off].to_bits(), want_e.to_bits());
     }
+}
+
+fn try_jit_with_native_fma(slr: &[u8], level: u32, native_fma: bool) -> Result<Jit, (i32, String)> {
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: crate::FLAG_VERIFY_IR,
+        opt_level: level,
+        reserved: 0,
+    };
+    let m = crate::slr1::decode(slr).expect("decode");
+    let compiled = crate::lower::compile_with_native_fma(&m, &opt, native_fma)?;
+    let mut code = crate::empty_code();
+    code.code = compiled.code.as_ptr() as *mut u8;
+    code.code_len = compiled.code.len();
+    code.n_entries = compiled.entry_offset.len() as u32;
+    code.entry_offset = compiled.entry_offset;
+    let mut exec = std::ptr::null_mut();
+    let rc = unsafe { crate::stanli_jit_exec_install(&code, &mut exec, std::ptr::null_mut(), 0) };
+    assert_eq!(rc, 0, "install");
+    Ok(Jit { exec })
+}
+
+/// Codex R4 Must-Fix #1: Outer `two_sum` producing non-finite compensation
+/// even when `ns = dst + cs` is finite must trigger the cold 64-lane scalar
+/// replay in both reg-fused and SoA paths (TargetAdd and AdjAccum::Whole).
+#[test]
+fn for_block_chunk_reduce_outer_twosum_comp_overflow() {
+    use crate::slr1_gen::{adj, FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
+    let want = f64::from_bits(0x7fef_ffff_ffff_fffe); // 0x1.ffffffffffffep+1023
+    for &force_soa in &[false, true] {
+        let n = 256usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let s_dst = b.arg(1, n as u32);
+        let one = b.konst(1.0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let t_oi = b.ops.len();
+            b.target_add(xi);
+            b.ops[t_oi].flags |= K_COMPENSATED;
+            let a_oi = b.ops.len();
+            b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[s_dst, xi], &[], 0, 0, 0);
+            b.ops[a_oi].flags |= K_COMPENSATED;
+            vec![]
+        });
+        b.cells(fwd, &[s_dst]);
+        {
+            let f = &mut b.functions[fwd as usize];
+            let comp_cell = f.cells.len() as u32;
+            f.cells.push(f.n_adj);
+            f.n_adj += 1;
+            f.comp = vec![u32::MAX; f.cells.len()];
+            f.comp[0] = comp_cell;
+        }
+        mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+            }
+        }
+        b.entries[0] = fwd;
+        let mut data = vec![0.0; n + 1];
+        data[0] = -3.0 * (2.0f64).powi(970);
+        data[64] = f64::MAX / 2.0;
+        data[65] = f64::MAX / 2.0;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        let lp0 = t0.f.lp + t0.f.lp_comp;
+        let lp2 = t2.f.lp + t2.f.lp_comp;
+        let adj0 = t0.adj[0] + t0.adj[1];
+        let adj2 = t2.adj[0] + t2.adj[1];
+        assert_eq!(
+            lp0.to_bits(),
+            want.to_bits(),
+            "soa={force_soa}: O0 lp={lp0:e}"
+        );
+        assert_eq!(
+            lp2.to_bits(),
+            want.to_bits(),
+            "soa={force_soa}: O2 lp={lp2:e}"
+        );
+        assert_eq!(
+            adj0.to_bits(),
+            want.to_bits(),
+            "soa={force_soa}: O0 adj={adj0:e}"
+        );
+        assert_eq!(
+            adj2.to_bits(),
+            want.to_bits(),
+            "soa={force_soa}: O2 adj={adj2:e}"
+        );
+    }
+}
+
+/// Codex R4 Must-Fix #2: Explicit non-contracted `Fma` (aux = 0) must be
+/// refused by `analyze_block_simd` consistently in BOTH top-level ops and pure
+/// `If` arms (including with `native_fma = false`), while contracted `Fma`
+/// (`FMA_CONTRACTED`) is accepted in both.
+#[test]
+fn for_block_explicit_fma_refused_without_contracted() {
+    use crate::slr1_gen::{ternary, FMA_CONTRACTED, FOR_BLOCK, FOR_CHUNK_REDUCE};
+    let n = 64usize;
+    for &native_fma in &[false, true] {
+        for &in_if in &[false, true] {
+            for &contracted in &[false, true] {
+                let mut b = Builder::default();
+                let fwd = b.begin_function();
+                let x = b.arg(n as i32, 0);
+                let one = b.konst(1.0);
+                let zero = b.konst(0.0);
+                let lo = b.konst(0.0);
+                let hi = b.konst((n - 1) as f64);
+                let from = b.ops.len();
+                let aux = if contracted { FMA_CONTRACTED } else { 0 };
+                b.for_loop(lo, hi, &[], |b, iv, _| {
+                    let xi = b.extract(x, iv);
+                    let y = if in_if {
+                        let cond = b.cmp(C_GT, one, zero);
+                        b.if_else(
+                            cond,
+                            1,
+                            |b| {
+                                let out = b.scalar();
+                                b.emit(
+                                    op::TERNARY,
+                                    ternary::FMA,
+                                    0,
+                                    &[xi, one, zero],
+                                    &[out],
+                                    0,
+                                    0,
+                                    aux,
+                                );
+                                vec![out]
+                            },
+                            |_b| vec![xi],
+                        )[0]
+                    } else {
+                        let out = b.scalar();
+                        b.emit(
+                            op::TERNARY,
+                            ternary::FMA,
+                            0,
+                            &[xi, one, zero],
+                            &[out],
+                            0,
+                            0,
+                            aux,
+                        );
+                        out
+                    };
+                    b.target_add(y);
+                    vec![]
+                });
+                mark_for_block(&mut b, from);
+                for oi in from..b.ops.len() {
+                    if b.ops[oi].kind == op::FOR {
+                        b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                    }
+                }
+                b.entries[0] = fwd;
+                // Order-sensitive pattern:
+                // - In 64-lane 4xF64X2 chunk order, lanes 0 and 8 share accumulator s[0],
+                //   so 1e16 + (-1e16) = 0.0, plus lane 1's 1.0 => exact 1.0.
+                // - In scalar order, 1e16 + 1.0 + (-1e16) => exact 0.0.
+                let mut data = vec![0.0; n];
+                data[0] = 1e16;
+                data[1] = 1.0;
+                data[8] = -1e16;
+                let slr = b.serialize(&offsets());
+                let table = callouts();
+                let res = try_jit_with_native_fma(&slr, 2, native_fma);
+                if !contracted && !native_fma {
+                    // Refused by analyze_block_simd -> falls back to scalar lowering,
+                    // which rejects explicit non-contracted Fma without native FMA.
+                    let err = res.err().expect("expected ERR_UNSUPPORTED");
+                    assert_eq!(
+                        err.0,
+                        crate::ERR_UNSUPPORTED,
+                        "native_fma={native_fma} in_if={in_if} contracted={contracted}: {err:?}"
+                    );
+                    continue;
+                }
+                let j2 = res.expect("compile_with_native_fma");
+                let n_adj = b.functions[fwd as usize].n_adj;
+                let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+                assert_eq!(t2.run(&j2, 0), 0);
+                let want: f64 = if contracted { 1.0 } else { 0.0 };
+                assert_eq!(
+                    t2.f.lp.to_bits(),
+                    want.to_bits(),
+                    "native_fma={native_fma} in_if={in_if} contracted={contracted}: lp={} want={want}",
+                    t2.f.lp
+                );
+            }
+        }
+    }
+}
+
+extern "C" fn cb_kernel_fail_on_neg(ctx: *mut u8, _site: *mut u8, _frame: *mut u8) -> i32 {
+    // SAFETY: ctx.in0 points to a single scalar f64 input.
+    let in_ptr = unsafe { *(ctx.add(CTX_IN) as *const *const f64) };
+    let val = unsafe { *in_ptr };
+    if val < 0.0 {
+        return 1;
+    }
+    0
+}
+
+/// Codex R4 Should-Fix #1: A status-returning kernel callout (`check(status)`)
+/// inside a loop with promoted scalar adjoints must flush dirty promoted
+/// adjoints on the cold fail edge so the committed prefix matches O0 bit-for-bit.
+#[test]
+fn failing_callout_flushes_promoted_adjoints() {
+    use crate::slr1_gen::{adj, K_COMPENSATED};
+    let n = 10usize;
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.arg(n as i32, 0);
+    let dst = b.arg(1, n as u32);
+    let lo = b.konst(0.0);
+    let hi = b.konst((n - 1) as f64);
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let xi = b.extract(x, iv);
+        let oi = b.ops.len();
+        b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[dst, xi], &[], 0, 0, 0);
+        b.ops[oi].flags |= K_COMPENSATED;
+        let y = b.scalar();
+        b.emit(op::CALL_KERNEL, 1, 0, &[xi], &[y], 0, 0, 0);
+        b.target_add(y);
+        vec![]
+    });
+    b.cells(fwd, &[dst]);
+    {
+        let f = &mut b.functions[fwd as usize];
+        let comp_cell = f.cells.len() as u32;
+        f.cells.push(f.n_adj);
+        f.n_adj += 1;
+        f.comp = vec![u32::MAX; f.cells.len()];
+        f.comp[0] = comp_cell;
+    }
+    b.entries[0] = fwd;
+    let mut data = vec![0.0; n + 1];
+    for (k, d) in data[..n].iter_mut().enumerate() {
+        *d = if k == 5 {
+            -1.0
+        } else {
+            1.5 + 0.25 * (k as f64)
+        };
+    }
+    let slr = b.serialize(&offsets());
+    let mut table = callouts();
+    table[fns::CALL_KERNEL as usize] =
+        cb_kernel_fail_on_neg as extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32 as usize;
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let n_adj = b.functions[fwd as usize].n_adj;
+    let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+    assert_eq!(t0.run(&j0, 0), 1);
+    assert_eq!(t2.run(&j2, 0), 1);
+    // Trips 0..=5 ran AdjAccum before CALL_KERNEL failed on trip 5.
+    assert_eq!(t2.adj[0].to_bits(), t0.adj[0].to_bits());
+    assert_eq!(t2.adj[1].to_bits(), t0.adj[1].to_bits());
+    assert_ne!(
+        t2.adj[0], 0.0,
+        "promoted adjoint prefix must be flushed on fail"
+    );
 }

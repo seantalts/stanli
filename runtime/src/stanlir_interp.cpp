@@ -599,7 +599,6 @@ struct BlockRun {
     double* comp;  // a kCompensated op's: added compensated
     bool ow;       // a kAdjOverwrite op's: overwrites cell instead of adding
   };
-  size_t op_held = 0;     // held entries of the op running on a lane
   bool op_folds = false;  // that op is kCompensated
   bool op_ow = false;     // that op is kAdjOverwrite
   struct TentCell {
@@ -704,18 +703,19 @@ inline double chunk_reduce_64_plain(const double* buf) {
 }
 
 // Combine a 64-lane chunk sum into a compensated (dst, dst_comp) pair via one
-// outer Knuth two_sum. Returns false if the combined sum is non-finite
-// (overflow / Inf / NaN), signaling the caller to fall back to exact 64-lane
-// scalar order.
+// outer Knuth two_sum. Returns false if either the combined sum or tentative
+// compensation is non-finite (overflow / Inf / NaN), signaling the caller to
+// fall back to exact 64-lane scalar order.
 inline bool try_combine_chunk_comp(double dst, double dst_comp, double cs,
                                    double& out_dst, double& out_comp) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
   const double ns = dst + cs;
-  if (!std::isfinite(ns)) return false;
+  const double ne = dst_comp + two_sum_error(dst, cs, ns);
+  if (!std::isfinite(ns) || !std::isfinite(ne)) return false;
   out_dst = ns;
-  out_comp = dst_comp + two_sum_error(dst, cs, ns);
+  out_comp = ne;
   return true;
 }
 
@@ -2132,7 +2132,6 @@ void ExecT<kBlk, kProf>::block_lanes(OpId oi, const Op& op,
     const int64_t l = b.reverse ? b.n - 1 - i : i;
     if (!mask[(size_t)l] || b.dead[(size_t)l]) continue;
     b.ranges[at + 2 * (size_t)l] = b.held.size();
-    b.op_held = b.held.size();
     b.lane = l;
     int32_t rc;
     try {
@@ -2945,7 +2944,8 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
         }
         case OpKind::Ternary:
           if (x.n_in != 3 || x.n_out != 1 || !lens1() ||
-              (TernaryOp)x.sub != TernaryOp::Fma)
+              (TernaryOp)x.sub != TernaryOp::Fma ||
+              (x.aux & kFmaContracted) == 0)
             return false;
           break;
         case OpKind::Cmp:
@@ -3053,11 +3053,8 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
       }
       case OpKind::Ternary:
         if (x.n_in != 3 || x.n_out != 1 || (TernaryOp)x.sub != TernaryOp::Fma ||
-            !lens(x, 0, 3))
+            (x.aux & kFmaContracted) == 0 || !lens(x, 0, 3))
           return false;
-#if !defined(__aarch64__) && !defined(__FMA__)
-        if ((x.aux & kFmaContracted) == 0) return false;
-#endif
         body_vals[m.out(x, 0).v] = 1;
         ++n_vals;
         ++work;
