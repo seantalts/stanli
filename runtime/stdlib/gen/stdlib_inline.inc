@@ -288,6 +288,191 @@ ValueId emit_cauchy_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
   return emit_terms();
 }
 
+// Scalar (N == 1) High-stage StanLIR inline builder for double_exponential_lpdf.
+ValueId emit_double_exponential_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[3] = {0x0, 0x4, 0x7};
+  unsigned keep = 0;
+  for (int t = 0; t < 3; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  if (keep == 0) return b.constant(0.0);
+  // double_exponential_check1(y, 0)
+  {
+    const ValueId v1 = inline_unary(b, (UnaryOp)10, args[0], 0u, 0u, 0u);
+    const ValueId v2 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v3 = b.cmp((CmpOp)4, v1, v2);
+    const ValueId v7 = b.constant_i32(1);
+    const ValueId v8 = b.cmp((CmpOp)5, args[0], args[0]);
+    const ValueId v12 = inline_cast(b, (CastOp)1, v8, 0u);
+    const ValueId v13 = b.select(v3, v7, v12);
+    const ValueId v14 = b.constant_i32(0);
+    const ValueId v15 = b.cmp((CmpOp)5, v13, v14);
+    b.if_else(
+        v15,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"double_exponential_lpdf: Random variable is ", ", but must be finite!"}, {false}, {args[0]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // double_exponential_check2(mu, 0)
+  {
+    const ValueId v1 = inline_unary(b, (UnaryOp)10, args[1], 0u, 0u, 0u);
+    const ValueId v2 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v3 = b.cmp((CmpOp)4, v1, v2);
+    const ValueId v7 = b.constant_i32(1);
+    const ValueId v8 = b.cmp((CmpOp)5, args[1], args[1]);
+    const ValueId v12 = inline_cast(b, (CastOp)1, v8, 0u);
+    const ValueId v13 = b.select(v3, v7, v12);
+    const ValueId v14 = b.constant_i32(0);
+    const ValueId v15 = b.cmp((CmpOp)5, v13, v14);
+    b.if_else(
+        v15,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"double_exponential_lpdf: Location parameter is ", ", but must be finite!"}, {false}, {args[1]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // double_exponential_check3(sigma, 0)
+  {
+    const ValueId v1 = b.constant(0x0.0p+0);
+    const ValueId v2 = b.cmp((CmpOp)2, args[2], v1);
+    const ValueId v3 = inline_cast(b, (CastOp)1, v2, 0u);
+    const ValueId v4 = b.constant_i32(0);
+    const ValueId v5 = b.cmp((CmpOp)4, v3, v4);
+    const ValueId v9 = b.constant_i32(1);
+    const ValueId v10 = inline_unary(b, (UnaryOp)10, args[2], 0u, 0u, 0u);
+    const ValueId v11 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v12 = b.cmp((CmpOp)4, v10, v11);
+    const ValueId v16 = inline_cast(b, (CastOp)1, v12, 0u);
+    const ValueId v17 = b.select(v5, v9, v16);
+    const ValueId v19 = b.cmp((CmpOp)5, v17, v4);
+    b.if_else(
+        v19,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"double_exponential_lpdf: Scale parameter is ", ", but must be positive finite!"}, {false}, {args[2]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  const auto emit_terms = [&]() -> ValueId {
+    switch (keep) {
+      case 4u: {
+        const ValueId v7 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v8 = inline_unary(b, (UnaryOp)10, v7, 0u, 0u, 0u);
+        const ValueId v9 = inline_unary(b, (UnaryOp)0, v8, 0u, 0u, 0u);
+        const ValueId v10 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v11 = inline_binary(b, (BinaryOp)2, v9, v10, 0u, 0u);
+        return v11;
+      }
+      case 6u: {
+        const ValueId v7 = inline_unary(b, (UnaryOp)2, args[2], 0u, 0u, 0u);
+        const ValueId v8 = inline_unary(b, (UnaryOp)0, v7, 0u, 0u, 0u);
+        const ValueId v9 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v10 = inline_unary(b, (UnaryOp)10, v9, 0u, 0u, 0u);
+        const ValueId v11 = inline_unary(b, (UnaryOp)0, v10, 0u, 0u, 0u);
+        const ValueId v12 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v14_p = b.binary(BinaryOp::Mul, v11, v12);
+        const ValueId v14 = b.binary(BinaryOp::Add, v14_p, v8);
+        return v14;
+      }
+      case 7u: {
+        const ValueId v7 = inline_unary(b, (UnaryOp)2, args[2], 0u, 0u, 0u);
+        const ValueId v8 = inline_unary(b, (UnaryOp)0, v7, 0u, 0u, 0u);
+        const ValueId v9 = b.constant(-0x1.62e42fefa39efp-1);
+        const ValueId v10 = inline_binary(b, (BinaryOp)0, v9, v8, 0u, 0u);
+        const ValueId v11 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v12 = inline_unary(b, (UnaryOp)10, v11, 0u, 0u, 0u);
+        const ValueId v13 = inline_unary(b, (UnaryOp)0, v12, 0u, 0u, 0u);
+        const ValueId v14 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v16_p = b.binary(BinaryOp::Mul, v13, v14);
+        const ValueId v16 = b.binary(BinaryOp::Add, v16_p, v10);
+        return v16;
+      }
+      default:
+        return b.constant(0.0);
+    }
+  };
+  return emit_terms();
+}
+
+// Scalar (N == 1) High-stage StanLIR inline builder for exponential_lpdf.
+ValueId emit_exponential_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[2] = {0x2, 0x3};
+  unsigned keep = 0;
+  for (int t = 0; t < 2; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  // exponential_check1(y, 0)
+  {
+    const ValueId v1 = b.constant(0x0.0p+0);
+    const ValueId v2 = b.cmp((CmpOp)3, args[0], v1);
+    const ValueId v3 = inline_cast(b, (CastOp)1, v2, 0u);
+    const ValueId v4 = b.constant_i32(0);
+    const ValueId v5 = b.cmp((CmpOp)4, v3, v4);
+    b.if_else(
+        v5,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"exponential_lpdf: Random variable is ", ", but must be nonnegative!"}, {false}, {args[0]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // exponential_check2(beta, 0)
+  {
+    const ValueId v1 = b.constant(0x0.0p+0);
+    const ValueId v2 = b.cmp((CmpOp)2, args[1], v1);
+    const ValueId v3 = inline_cast(b, (CastOp)1, v2, 0u);
+    const ValueId v4 = b.constant_i32(0);
+    const ValueId v5 = b.cmp((CmpOp)4, v3, v4);
+    const ValueId v9 = b.constant_i32(1);
+    const ValueId v10 = inline_unary(b, (UnaryOp)10, args[1], 0u, 0u, 0u);
+    const ValueId v11 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v12 = b.cmp((CmpOp)4, v10, v11);
+    const ValueId v16 = inline_cast(b, (CastOp)1, v12, 0u);
+    const ValueId v17 = b.select(v5, v9, v16);
+    const ValueId v19 = b.cmp((CmpOp)5, v17, v4);
+    b.if_else(
+        v19,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"exponential_lpdf: Inverse scale parameter is ", ", but must be positive finite!"}, {false}, {args[1]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  if (keep == 0) return b.constant(0.0);
+  const auto emit_terms = [&]() -> ValueId {
+    switch (keep) {
+      case 2u: {
+        const ValueId v5 = inline_unary(b, (UnaryOp)0, args[1], 0u, 0u, 0u);
+        const ValueId v6 = inline_binary(b, (BinaryOp)2, v5, args[0], 0u, 0u);
+        return v6;
+      }
+      case 3u: {
+        const ValueId v5 = inline_unary(b, (UnaryOp)2, args[1], 0u, 0u, 0u);
+        const ValueId v6 = inline_unary(b, (UnaryOp)0, args[1], 0u, 0u, 0u);
+        const ValueId v8_p = b.binary(BinaryOp::Mul, v6, args[0]);
+        const ValueId v8 = b.binary(BinaryOp::Add, v8_p, v5);
+        return v8;
+      }
+      default:
+        return b.constant(0.0);
+    }
+  };
+  return emit_terms();
+}
+
 // Scalar (N == 1) High-stage StanLIR inline builder for gamma_lpdf.
 ValueId emit_gamma_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
                           uint8_t active_mask, bool propto) {
@@ -593,6 +778,118 @@ ValueId emit_inv_gamma_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
         return {b.constant(-std::numeric_limits<double>::infinity())};
       },
       [&]() -> std::vector<ValueId> { return {emit_terms()}; })[0];
+}
+
+// Scalar (N == 1) High-stage StanLIR inline builder for logistic_lpdf.
+ValueId emit_logistic_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[2] = {0x4, 0x7};
+  unsigned keep = 0;
+  for (int t = 0; t < 2; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  // logistic_check1(y, 0)
+  {
+    const ValueId v1 = inline_unary(b, (UnaryOp)10, args[0], 0u, 0u, 0u);
+    const ValueId v2 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v3 = b.cmp((CmpOp)4, v1, v2);
+    const ValueId v7 = b.constant_i32(1);
+    const ValueId v8 = b.cmp((CmpOp)5, args[0], args[0]);
+    const ValueId v12 = inline_cast(b, (CastOp)1, v8, 0u);
+    const ValueId v13 = b.select(v3, v7, v12);
+    const ValueId v14 = b.constant_i32(0);
+    const ValueId v15 = b.cmp((CmpOp)5, v13, v14);
+    b.if_else(
+        v15,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"logistic_lpdf: Random variable is ", ", but must be finite!"}, {false}, {args[0]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // logistic_check2(mu, 0)
+  {
+    const ValueId v1 = inline_unary(b, (UnaryOp)10, args[1], 0u, 0u, 0u);
+    const ValueId v2 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v3 = b.cmp((CmpOp)4, v1, v2);
+    const ValueId v7 = b.constant_i32(1);
+    const ValueId v8 = b.cmp((CmpOp)5, args[1], args[1]);
+    const ValueId v12 = inline_cast(b, (CastOp)1, v8, 0u);
+    const ValueId v13 = b.select(v3, v7, v12);
+    const ValueId v14 = b.constant_i32(0);
+    const ValueId v15 = b.cmp((CmpOp)5, v13, v14);
+    b.if_else(
+        v15,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"logistic_lpdf: Location parameter is ", ", but must be finite!"}, {false}, {args[1]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  // logistic_check3(sigma, 0)
+  {
+    const ValueId v1 = b.constant(0x0.0p+0);
+    const ValueId v2 = b.cmp((CmpOp)2, args[2], v1);
+    const ValueId v3 = inline_cast(b, (CastOp)1, v2, 0u);
+    const ValueId v4 = b.constant_i32(0);
+    const ValueId v5 = b.cmp((CmpOp)4, v3, v4);
+    const ValueId v9 = b.constant_i32(1);
+    const ValueId v10 = inline_unary(b, (UnaryOp)10, args[2], 0u, 0u, 0u);
+    const ValueId v11 = b.constant(std::numeric_limits<double>::infinity());
+    const ValueId v12 = b.cmp((CmpOp)4, v10, v11);
+    const ValueId v16 = inline_cast(b, (CastOp)1, v12, 0u);
+    const ValueId v17 = b.select(v5, v9, v16);
+    const ValueId v19 = b.cmp((CmpOp)5, v17, v4);
+    b.if_else(
+        v19,
+        [&]() -> std::vector<ValueId> {
+          inline_reject(b, MessageError::Domain, {"logistic_lpdf: Scale parameter is ", ", but must be positive finite!"}, {false}, {args[2]});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {};
+        });
+  }
+  if (keep == 0) return b.constant(0.0);
+  const auto emit_terms = [&]() -> ValueId {
+    switch (keep) {
+      case 2u: {
+        const ValueId v7 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v8 = inline_unary(b, (UnaryOp)10, v7, 0u, 0u, 0u);
+        const ValueId v9 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v10 = inline_binary(b, (BinaryOp)2, v8, v9, 0u, 0u);
+        const ValueId v11 = inline_unary(b, (UnaryOp)0, v10, 0u, 0u, 0u);
+        const ValueId v13 = inline_unary(b, (UnaryOp)1, v11, 0u, 0u, 0u);
+        const ValueId v14 = inline_unary(b, (UnaryOp)3, v13, 1u, 0u, 0u);
+        const ValueId v15 = b.constant(0x1.0000000000000p+1);
+        const ValueId v17_p = b.binary(BinaryOp::Mul, v15, v14);
+        const ValueId v17 = b.binary(BinaryOp::Sub, v11, v17_p);
+        return v17;
+      }
+      case 3u: {
+        const ValueId v7 = inline_unary(b, (UnaryOp)2, args[2], 0u, 0u, 0u);
+        const ValueId v8 = inline_unary(b, (UnaryOp)0, v7, 0u, 0u, 0u);
+        const ValueId v9 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+        const ValueId v10 = inline_unary(b, (UnaryOp)10, v9, 0u, 0u, 0u);
+        const ValueId v11 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+        const ValueId v12 = inline_binary(b, (BinaryOp)2, v10, v11, 0u, 0u);
+        const ValueId v13 = inline_unary(b, (UnaryOp)0, v12, 0u, 0u, 0u);
+        const ValueId v15 = inline_unary(b, (UnaryOp)1, v13, 0u, 0u, 0u);
+        const ValueId v16 = inline_unary(b, (UnaryOp)3, v15, 1u, 0u, 0u);
+        const ValueId v17 = b.constant(0x1.0000000000000p+1);
+        const ValueId v19_p = b.binary(BinaryOp::Mul, v17, v16);
+        const ValueId v19 = b.binary(BinaryOp::Sub, v13, v19_p);
+        const ValueId v20 = inline_binary(b, (BinaryOp)0, v8, v19, 0u, 0u);
+        return v20;
+      }
+      default:
+        return b.constant(0.0);
+    }
+  };
+  return emit_terms();
 }
 
 // Scalar (N == 1) High-stage StanLIR inline builder for lognormal_lpdf.
@@ -1539,8 +1836,11 @@ bool has_stdlib_density_inline(uint16_t opcode) {
   switch (opcode) {
     case OP_BETA_LPDF:
     case OP_CAUCHY_LPDF:
+    case OP_DOUBLE_EXP_LPDF:
+    case OP_EXPONENTIAL_LPDF:
     case OP_GAMMA_LPDF:
     case OP_INV_GAMMA_LPDF:
+    case OP_LOGISTIC_LPDF:
     case OP_LOGNORMAL_LPDF:
     case OP_NORMAL_LPDF:
     case OP_SKEW_DOUBLE_EXPONENTIAL_LPDF:
@@ -1565,6 +1865,14 @@ ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,
       if (args.size() == 3)
         return emit_cauchy_lpdf_inline(b, args, active_mask, propto);
       break;
+    case OP_DOUBLE_EXP_LPDF:
+      if (args.size() == 3)
+        return emit_double_exponential_lpdf_inline(b, args, active_mask, propto);
+      break;
+    case OP_EXPONENTIAL_LPDF:
+      if (args.size() == 2)
+        return emit_exponential_lpdf_inline(b, args, active_mask, propto);
+      break;
     case OP_GAMMA_LPDF:
       if (args.size() == 3)
         return emit_gamma_lpdf_inline(b, args, active_mask, propto);
@@ -1572,6 +1880,10 @@ ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,
     case OP_INV_GAMMA_LPDF:
       if (args.size() == 3)
         return emit_inv_gamma_lpdf_inline(b, args, active_mask, propto);
+      break;
+    case OP_LOGISTIC_LPDF:
+      if (args.size() == 3)
+        return emit_logistic_lpdf_inline(b, args, active_mask, propto);
       break;
     case OP_LOGNORMAL_LPDF:
       if (args.size() == 3)
