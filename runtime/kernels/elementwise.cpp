@@ -596,9 +596,8 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   const bool tiled = ctx.variant >= 3 && ctx.variant <= 5;
   const int* idata = ctx.idata + (tiled ? (int64_t)ctx.in[1].data[0] : 0);
   const int64_t n = ctx.out.len;
-  const int64_t total_n = tiled ? std::max(n, ctx.n_idata) : n;
   if (ctx.variant == 6 || ctx.variant == 5 ||
-      total_n > kPlainSumMax * ctx.in[0].len) {
+      (ctx.variant <= 1 && n > kPlainSumMax * ctx.in[0].len)) {
     if (ctx.scratch != nullptr) {
       scatter_add_comp(
           in_adj, ctx.scratch, ctx.in[0].len, n,
@@ -618,10 +617,30 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   int64_t k = 0;
   while (k < n) {
     const int idx = idata[k];
-    double sum = out_adj[k];
     int64_t j = k + 1;
-    while (j < n && idata[j] == idx) sum += out_adj[j++];
-    in_adj[idx] += sum;
+    if (j < n && idata[j] == idx) {
+      if (j + 4 <= n && idata[j + 1] == idx && idata[j + 2] == idx &&
+          idata[j + 3] == idx) {
+        double s0 = out_adj[k], s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        do {
+          s0 += out_adj[j];
+          s1 += out_adj[j + 1];
+          s2 += out_adj[j + 2];
+          s3 += out_adj[j + 3];
+          j += 4;
+        } while (j + 4 <= n && idata[j] == idx && idata[j + 1] == idx &&
+                 idata[j + 2] == idx && idata[j + 3] == idx);
+        double sum = (s0 + s1) + (s2 + s3);
+        while (j < n && idata[j] == idx) sum += out_adj[j++];
+        in_adj[idx] += sum;
+      } else {
+        double sum = out_adj[k] + out_adj[j++];
+        while (j < n && idata[j] == idx) sum += out_adj[j++];
+        in_adj[idx] += sum;
+      }
+    } else {
+      in_adj[idx] += out_adj[k];
+    }
     k = j;
   }
 }

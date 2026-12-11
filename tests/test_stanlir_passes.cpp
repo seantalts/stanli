@@ -41,7 +41,8 @@ using namespace stanli::ir;
 
 // stanlir_passes.cpp; run_model_passes calls it last.
 namespace stanli::ir {
-int pass_gather_kernels(Module& m, uint32_t fn_idx);
+int pass_gather_kernels(Module& m, uint32_t fn_idx,
+                        FpMode fp_mode = FpMode::Default);
 }
 
 namespace {
@@ -9222,6 +9223,97 @@ void test_vectorize_strip_mine() {
                   std::abs(out.grad[0] - 126.0) <= 1e-9);
     }
     check_interp_jit_bits("tile_mul_cancel", prog, {0.0});
+  }
+
+  // 8. Run-structured scatter_add_comp with n_slots > kScatterLaneSlotsMax (600
+  //    slots, contiguous runs including cancellation across tiles) AND
+  //    FpMode::Fast staying on uncompensated tiled variant 3/4 + loop-local
+  //    kAdjOverwrite / dead AdjZero elision in flat non-kForBlock For loops.
+  {
+    constexpr int64_t N = 8192;
+    constexpr int64_t S = 600;
+    std::vector<int32_t> idx_v((size_t)N);
+    std::vector<double> w_v((size_t)N, 1.0);
+    // Slot 0 gets 4100 elements spanning the 4096 tile boundary, slot 1 gets
+    // 3500, remaining 598 slots get 1..2 each.
+    for (int64_t i = 0; i < 4100; ++i) idx_v[(size_t)i] = 0;
+    for (int64_t i = 4100; i < 7600; ++i) idx_v[(size_t)i] = 1;
+    for (int64_t i = 7600; i < N; ++i)
+      idx_v[(size_t)i] = (int32_t)(2 + ((i - 7600) % (S - 2)));
+    w_v[1] = 1e16;
+    w_v[4098] = -1e16;  // cancels across the 4096 tile boundary for slot 0!
+
+    const Prog prog = build_weighted_gather_loop(N, S, idx_v, w_v);
+
+    // Check Default uses compensated variant 5 and elides loop-local AdjZero
+    // via kAdjOverwrite on the strip-mined tile body.
+    {
+      Prog p = prog;
+      PassOptions po = mode_options(FpMode::Default);
+      po.vectorize_for_interp = true;
+      run_stanlir_passes(p.m, p.fn, po);
+      pass_gather_kernels(p.m, p.fn, FpMode::Default);
+      bool saw_v5 = false;
+      for (const KernelSite& s : p.m.sites)
+        if (s.opcode == OP_GATHER && s.variant == 5) saw_v5 = true;
+      expect_true("many_slot_run default uses variant 5", saw_v5);
+
+      AdOptions ao;
+      ao.joint = true;
+      const AdResult ad = build_reverse_ad(p.m, p.fn, ao);
+      assert_module_valid(p.m, IrStage::Core, "many_slot_run_ad");
+      const Function& fb = p.m.functions[ad.fwdbwd_fn];
+      bool saw_for_ow = false;
+      for (OpId oi : p.m.regions[fb.body.v].ops) {
+        const ir::Op op = p.m.op(oi);
+        if (op.kind != OpKind::For || (op.law & kForBlock) != 0) continue;
+        for (OpId boi : p.m.regions[op.region_id(0).v].ops) {
+          if ((p.m.op(boi).flags & kAdjOverwrite) != 0) saw_for_ow = true;
+        }
+      }
+      expect_true("many_slot_run loop-local kAdjOverwrite fired", saw_for_ow);
+    }
+
+    // Check Fast stays on uncompensated variant 3/4.
+    {
+      Prog p = prog;
+      PassOptions po = mode_options(FpMode::Fast);
+      po.vectorize_for_interp = true;
+      run_stanlir_passes(p.m, p.fn, po);
+      pass_gather_kernels(p.m, p.fn, FpMode::Fast);
+      bool saw_v34 = false, saw_v5 = false;
+      for (const KernelSite& s : p.m.sites) {
+        if (s.opcode != OP_GATHER) continue;
+        if (s.variant == 3 || s.variant == 4) saw_v34 = true;
+        if (s.variant == 5) saw_v5 = true;
+      }
+      expect_true("many_slot_run fast uses variant 3/4", saw_v34 && !saw_v5);
+    }
+
+    // Exact cancellation across tiles for slot 0 (4100 - 2 = 4098.0) in both
+    // Interp and JIT.
+    Prog opt = prog;
+    PassOptions po = mode_options(FpMode::Default);
+    po.vectorize_for_interp = true;
+    run_stanlir_passes(opt.m, opt.fn, po);
+    pass_hoist_unary_past_gather(opt.m, opt.fn, FpMode::Default);
+    pass_gather_kernels(opt.m, opt.fn, FpMode::Default);
+    assert_module_valid(opt.m, IrStage::High, "many_slot_run");
+    std::vector<double> theta((size_t)S, 0.25);
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(opt, native, &ran);
+      if (native && !ran) continue;
+      const Outcome out = evaluate(*c, theta);
+      const std::string tag =
+          std::string("many_slot_run ") + (native ? "jit" : "int");
+      expect_true(tag + " no throw", !out.threw);
+      expect_true(tag + " grad[0] == 4098",
+                  std::abs(out.grad[0] - 4098.0) <= 1e-9);
+      expect_true(tag + " grad[1] == 3500",
+                  std::abs(out.grad[1] - 3500.0) <= 1e-9);
+    }
+    check_interp_jit_bits("many_slot_run", opt, theta);
   }
 }
 

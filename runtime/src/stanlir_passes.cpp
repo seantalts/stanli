@@ -13578,7 +13578,8 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
 // It runs last, after every pass that reads a Gather (GLM fusion, the run
 // dots, CSE and the loop vectorizer). A short Gather stays: generated code
 // copies a few elements faster than it calls a kernel.
-int pass_gather_kernels(Module& m, uint32_t fn_idx) {
+int pass_gather_kernels(Module& m, uint32_t fn_idx,
+                        FpMode fp_mode = FpMode::Default) {
   const FunctionRole role = m.functions.at(fn_idx).role;
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
       role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
@@ -13696,14 +13697,18 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       return;
     }
 
-    // Choose compensated scatter_add (variant 6 static / variant 5 tiled)
-    // whenever total visited elements exceed kPlainSumMax * size OR any single
-    // source element is visited more than kPlainSumMax times across all trips.
+    // Choose compensated scatter_add (variant 6 static / variant 5 tiled) in
+    // Default mode whenever total visited elements exceed kPlainSumMax * size
+    // OR any single source element is visited more than kPlainSumMax times
+    // across all trips. In Fast mode, keep uncompensated variants (3/4 tiled,
+    // 0/1 static) so fast-math avoids two-sum overhead.
     const int64_t trips = dyn_start.valid() ? (tile_hi - tile_lo + 1) : 1;
     const int64_t visited_total =
         (ny > 0 && trips > INT64_MAX / ny) ? INT64_MAX : trips * ny;
-    bool needs_scatter = force_comp_tail || visited_total > kPlainSumMax * size;
-    if (!needs_scatter) {
+    bool needs_scatter =
+        fp_mode != FpMode::Fast &&
+        (force_comp_tail || visited_total > kPlainSumMax * size);
+    if (fp_mode != FpMode::Fast && !needs_scatter) {
       int64_t max_mult = 0;
       const auto scan_max_mult = [&](const vector<int32_t>& vals) {
         if (size <= (int64_t)vals.size()) {

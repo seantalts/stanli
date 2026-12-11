@@ -270,8 +270,53 @@ template <typename Slot, typename Value>
 void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
                       const Slot& slot, const Value& value) {
   if (n <= 0 || n_slots <= 0) return;
+  constexpr int L = kScatterLanes;
+  // Run-structured indices (e.g. sorted group/doc ids, regardless of n_slots):
+  // accumulate each contiguous run in registers (4 independent compensated
+  // lanes for runs >= 4) and fold directly into (slots[run], comp[run]),
+  // avoiding both store-to-load stalls and per-tile buffer zero/flush.
+  if (n >= 2 &&
+      (static_cast<int64_t>(slot(0)) == static_cast<int64_t>(slot(1)) ||
+       (n >= 4 &&
+        (static_cast<int64_t>(slot(1)) == static_cast<int64_t>(slot(2)) ||
+         static_cast<int64_t>(slot(2)) == static_cast<int64_t>(slot(3)))))) {
+    int64_t k = 0;
+    while (k < n) {
+      const auto run = static_cast<int64_t>(slot(k));
+      if (k + L <= n && static_cast<int64_t>(slot(k + 1)) == run &&
+          static_cast<int64_t>(slot(k + 2)) == run &&
+          static_cast<int64_t>(slot(k + 3)) == run) {
+        double c[L] = {}, e[L] = {};
+        do {
+          for (int l = 0; l < L; ++l) two_sum_into(c[l], value(k + l), e[l]);
+          k += L;
+        } while (k + L <= n && static_cast<int64_t>(slot(k)) == run &&
+                 static_cast<int64_t>(slot(k + 1)) == run &&
+                 static_cast<int64_t>(slot(k + 2)) == run &&
+                 static_cast<int64_t>(slot(k + 3)) == run);
+        double sv = slots[run], ce = comp[run];
+        for (int l = 0; l < L; ++l) {
+          two_sum_finite_into(sv, c[l], ce);
+          if (std::isfinite(c[l]) && std::isfinite(sv)) ce += e[l];
+        }
+        while (k < n && static_cast<int64_t>(slot(k)) == run) {
+          two_sum_finite_into(sv, value(k), ce);
+          ++k;
+        }
+        slots[run] = sv;
+        comp[run] = ce;
+      } else {
+        double sv = slots[run], ce = comp[run];
+        do {
+          two_sum_finite_into(sv, value(k), ce);
+        } while (++k < n && static_cast<int64_t>(slot(k)) == run);
+        slots[run] = sv;
+        comp[run] = ce;
+      }
+    }
+    return;
+  }
   if (n >= kScatterLanes * n_slots && n_slots <= kScatterLaneSlotsMax) {
-    constexpr int L = kScatterLanes;
     thread_local std::vector<double> buffer;
     const auto size = static_cast<size_t>(2 * L * n_slots);
     if (buffer.size() < size) buffer.resize(size);
@@ -286,8 +331,7 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
         const int64_t run = s[0];
         double c[L] = {}, e[L] = {};
         do {
-          for (int l = 0; l < L; ++l)
-            two_sum_finite_into(c[l], value(k + l), e[l]);
+          for (int l = 0; l < L; ++l) two_sum_into(c[l], value(k + l), e[l]);
           k += L;
         } while (k + L <= n && static_cast<int64_t>(slot(k)) == run &&
                  static_cast<int64_t>(slot(k + 1)) == run &&
@@ -296,7 +340,7 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
         for (int l = 0; l < L; ++l) {
           two_sum_finite_into(sum[l * n_slots + run], c[l],
                               error[l * n_slots + run]);
-          if (std::isfinite(sum[l * n_slots + run]))
+          if (std::isfinite(c[l]) && std::isfinite(sum[l * n_slots + run]))
             error[l * n_slots + run] += e[l];
         }
         continue;
@@ -321,15 +365,18 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
     }
     return;
   }
-  int64_t k = 0;
-  while (k < n) {
+  // Sparse / many-slot path: single load of slot(k) per element and branchless
+  // finite-error select so random-index gathers (like LDA) avoid mispredicted
+  // run-detection and finite-check branches.
+  for (int64_t k = 0; k < n; ++k) {
     const auto s = static_cast<int64_t>(slot(k));
-    double sv = slots[s], se = comp[s];
-    do {
-      two_sum_finite_into(sv, value(k), se);
-    } while (++k < n && static_cast<int64_t>(slot(k)) == s);
-    slots[s] = sv;
-    comp[s] = se;
+    const double sv = slots[s];
+    const double b = value(k);
+    const double next = sv + b;
+    const double err = two_sum_error(sv, b, next);
+    slots[s] = next;
+    const double ce = comp[s];
+    comp[s] = std::isfinite(next) ? ce + err : ce;
   }
 }
 

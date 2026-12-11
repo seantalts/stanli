@@ -3706,6 +3706,12 @@ void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
     const int64_t in_size = std::max<int64_t>(1, m_.type(in_v).size());
     int64_t per_trip = 1;
     if (s.opcode == OP_GATHER) {
+      if (s.variant == 3 || s.variant == 4) {
+        // Tiled uncompensated gather: pass_gather_kernels already proved
+        // max_mult <= kPlainSumMax across all trips (Default mode) or chose
+        // uncompensated scatter (Fast mode). Never allocate a fold_buffer.
+        continue;
+      }
       if (s.variant == 5) {
         // Tiled compensated gather: at least one element receives >
         // kPlainSumMax terms (or total_visited > kPlainSumMax * in_size).
@@ -4136,6 +4142,163 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
   if (off == fn.n_adj) {
     fn.adj_cell_offset = std::move(new_offset);
     fn.n_adj_entry = new_entry;
+  }
+
+  // Also optimize strictly loop-local kRegionOwned cells inside flat,
+  // non-kForBlock For loops (such as strip-mined vectorized loops): if a
+  // loop-local cell's first real touch on every trip is a full-cell overwrite,
+  // mark that op kAdjOverwrite and elide dead leading/trailing AdjZero ops on
+  // that cell.
+  {
+    constexpr uint32_t kUnseen = UINT32_MAX;
+    constexpr uint32_t kIneligible = UINT32_MAX - 1;
+    std::vector<uint32_t> owner(nc, kUnseen);
+    for (uint32_t c = 0; c < nc; ++c) {
+      if (state[c] != kRegionOwned || cell_len[c] <= 0) owner[c] = kIneligible;
+    }
+    for (ValueId p : fn.params) {
+      const uint32_t c = cell_of(p);
+      if (c != kNone) owner[c] = kIneligible;
+    }
+    for (ValueId p : io_params) {
+      const uint32_t c = cell_of(p);
+      if (c != kNone) owner[c] = kIneligible;
+    }
+    for (ValueId r : fn.results) {
+      const uint32_t c = cell_of(r);
+      if (c != kNone) owner[c] = kIneligible;
+    }
+    for (ValueId r : io_results) {
+      const uint32_t c = cell_of(r);
+      if (c != kNone) owner[c] = kIneligible;
+    }
+    for (uint32_t c = 0; c < fn.comp_cell.size() && c < nc; ++c) {
+      if (fn.comp_cell[c] != kNone) {
+        owner[c] = kIneligible;
+        if (fn.comp_cell[c] < nc) owner[fn.comp_cell[c]] = kIneligible;
+      }
+    }
+    auto record_region = [&](uint32_t c, RegionId r) {
+      if (c >= nc || owner[c] == kIneligible) return;
+      if (r == fn.body) {
+        owner[c] = kIneligible;
+      } else if (owner[c] == kUnseen) {
+        owner[c] = r.v;
+      } else if (owner[c] != r.v) {
+        owner[c] = kIneligible;
+      }
+    };
+    std::vector<RegionId> flat_for_bodies;
+    auto collect_owners = [&](auto&& self, RegionId r) -> void {
+      for (OpId oi : m.regions[r.v].ops) {
+        const Op op = m.op(oi);
+        const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+        for (uint32_t c : eff.reads) record_region(c, r);
+        for (const AdjOpEffects::Write& w : eff.writes)
+          record_region(w.cell, r);
+        if (op.kind == OpKind::For && (op.law & kForBlock) == 0 &&
+            op.n_regions == 1) {
+          const RegionId body = op.region_id(0);
+          bool flat = true;
+          for (OpId boi : m.regions[body.v].ops) {
+            if (m.op(boi).n_regions > 0) {
+              flat = false;
+              break;
+            }
+          }
+          if (flat) flat_for_bodies.push_back(body);
+        }
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      }
+    };
+    collect_owners(collect_owners, fn.body);
+
+    for (RegionId r : flat_for_bodies) {
+      const auto& ops = m.regions[r.v].ops;
+      std::unordered_map<uint32_t, uint8_t> lstate;  // 0=untouched,1=ow,2=zero
+      for (uint32_t c = 0; c < nc; ++c) {
+        if (owner[c] == r.v) lstate[c] = 0;
+      }
+      if (lstate.empty()) continue;
+
+      std::unordered_map<uint32_t, std::vector<OpId>> leading_zeros;
+      std::unordered_map<uint32_t, std::vector<OpId>> trailing_zeros;
+      std::vector<OpId> mark_overwrite;
+
+      for (OpId oi : ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::Reject || op.kind == OpKind::FatalError) break;
+        const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+        if (op.kind == OpKind::AdjZero && eff.prefix_zero_len < 0 &&
+            eff.unconditional_overwrite && eff.can_overwrite &&
+            eff.writes.size() == 1) {
+          const uint32_t c = eff.writes[0].cell;
+          auto it = lstate.find(c);
+          if (it != lstate.end()) {
+            if (it->second == 0) {
+              leading_zeros[c].push_back(oi);
+            } else if (it->second == 1) {
+              trailing_zeros[c].push_back(oi);
+            }
+            continue;
+          }
+        }
+        // Any real read/write after a candidate trailing AdjZero makes those
+        // trailing AdjZeros live (cannot elide them).
+        for (uint32_t c : eff.reads) {
+          auto it = lstate.find(c);
+          if (it != lstate.end()) {
+            trailing_zeros.erase(c);
+            if (it->second == 0) it->second = 2;
+          }
+        }
+        if (eff.prefix_zero_len >= 0 || eff.writes.empty()) continue;
+        bool all_local_untouched = true;
+        for (const AdjOpEffects::Write& w : eff.writes) {
+          auto it = lstate.find(w.cell);
+          if (it != lstate.end()) trailing_zeros.erase(w.cell);
+          if (it == lstate.end() || it->second != 0)
+            all_local_untouched = false;
+        }
+        if (eff.unconditional_overwrite) {
+          if (eff.can_overwrite && all_local_untouched) {
+            for (const AdjOpEffects::Write& w : eff.writes) lstate[w.cell] = 1;
+          } else {
+            for (const AdjOpEffects::Write& w : eff.writes) {
+              auto it = lstate.find(w.cell);
+              if (it != lstate.end() && it->second == 0) it->second = 2;
+            }
+          }
+          continue;
+        }
+        if (eff.can_overwrite && all_local_untouched) {
+          mark_overwrite.push_back(oi);
+          for (const AdjOpEffects::Write& w : eff.writes) lstate[w.cell] = 1;
+        } else {
+          for (const AdjOpEffects::Write& w : eff.writes) {
+            auto it = lstate.find(w.cell);
+            if (it != lstate.end() && it->second == 0) it->second = 2;
+          }
+        }
+      }
+
+      for (OpId oi : mark_overwrite) m.or_op_flags(oi, kAdjOverwrite);
+      std::unordered_map<uint32_t, uint8_t> dead_zeros;
+      for (const auto& [c, st] : lstate) {
+        if (st != 1) continue;
+        if (auto it = leading_zeros.find(c); it != leading_zeros.end())
+          for (OpId z : it->second) dead_zeros[z.v] = 1;
+        if (auto it = trailing_zeros.find(c); it != trailing_zeros.end())
+          for (OpId z : it->second) dead_zeros[z.v] = 1;
+      }
+      if (!dead_zeros.empty()) {
+        auto& ops_mut = m.regions[r.v].ops;
+        ops_mut.erase(std::remove_if(
+                          ops_mut.begin(), ops_mut.end(),
+                          [&](OpId oi) { return dead_zeros.count(oi.v) != 0; }),
+                      ops_mut.end());
+      }
+    }
   }
 
   // Deferred zeroing for FwdBwd: insert one AdjZero(kAdjZeroPrefix) right
