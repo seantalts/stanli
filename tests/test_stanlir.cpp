@@ -5700,13 +5700,14 @@ void test_m2_block_fusion_barriers() {
         b.constant_i32(0), b.constant_i32(N - 1), {},
         [&](ValueId iv, const std::vector<ValueId>&) {
           const ValueId xi = b.extract(x, {iv});
-          // Failing-lane Reject barrier inside kForBlock
+          // Failing-lane Reject barrier inside kForBlock (compute lane1 outside
+          // the Reject arm so the arm contains only Reject + empty Yield and
+          // stays eligible for block SIMD lowering).
           const ValueId bad = b.cmp(CmpOp::Lt, xi, b.constant(-10.0));
+          const ValueId lane1 = b.binary(BinaryOp::IAdd, iv, b.constant_i32(1));
           b.if_else(
               bad,
               [&]() -> std::vector<ValueId> {
-                const ValueId lane1 =
-                    b.binary(BinaryOp::IAdd, iv, b.constant_i32(1));
                 b.reject("barrier_lane_bad", {lane1});
                 return {};
               },
