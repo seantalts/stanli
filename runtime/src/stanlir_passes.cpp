@@ -8821,6 +8821,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                 const bool bound_safe =
                     (ds.all_zero && inv_finite) ||
                     (std::isfinite(ds.sum_abs) &&
+                     ds.sum_abs <= kMaxSafeScaledAbs &&
                      provably_bounded_for_scale(m, I, inv, ds.sum_abs));
                 if (ds.ok && ds.all_finite && std::isfinite(ds.sum) &&
                     sign_safe && bound_safe) {

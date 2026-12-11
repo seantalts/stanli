@@ -9046,6 +9046,7 @@ void test_fold_loop_target_terms() {
         },
         d_data);
     Prog deep_data_opt = deep_data_base;
+    pass_const_fold_and_licm(deep_data_opt.m, deep_data_opt.fn, po);
     expect_true("320-op pure-data slice hits kMaxSliceOps=256 cleanly",
                 pass_fold_loop_target_terms(deep_data_opt.m, deep_data_opt.fn,
                                             po) == 0);
@@ -9055,54 +9056,80 @@ void test_fold_loop_target_terms() {
     check_parity("320-op pure-data slice parity", deep_data_base, deep_data_opt,
                  {{1.5}, {2.0}});
 
-    // 7d) Direct regression for worklist cap (`work.size() + 1 + n_in >
-    //     kMaxSliceOps`): a wide Concat with 260 inputs hits the worklist
-    //     guard when visited.size() == 2 (< 256) and slice_steps < 1024.
+    // Helper for in-bounds non-throwing Extract so DFS cap fixtures reach
+    // eval_data_expr directly (not rejected early by kMayThrow).
+    const auto safe_extract0 = [&](Builder& b, ValueId vec, ValueId z0) {
+      const ValueId out = b.new_value(Type::scalar());
+      b.emit(OpKind::Extract, 0, {vec, z0}, {out}, 0, 0, 0);
+      return out;
+    };
+
+    // 7e) Direct regression for worklist cap (`work.size() + 1 + n_in >
+    //     kMaxSliceOps`): a wide Concat of repeated `i + 1` (positive on every
+    //     trip; only ~5 distinct values << 256 and <= 10 steps << 1024).
+    //     250 inputs folds (control); 260 inputs hits ONLY the worklist cap.
     {
-      Prog wbase = build([&](Builder& b) {
-        const ValueId p = b.param(Type::scalar());
-        const ValueId lp = b.unary(UnaryOp::Log, p);
-        std::vector<ValueId> elems(260);
-        for (int k = 0; k < 260; ++k) elems[(size_t)k] = b.constant((double)k);
-        const ValueId wide = b.new_value(Type::vec(260));
-        b.emit(OpKind::Concat, 0, elems, {wide});
-        b.for_loop(i32(b, 0), i32(b, 7), {},
-                   [&](ValueId i, const std::vector<ValueId>&) {
-                     b.target_add(mul(b, b.extract(wide, {i}), lp));
-                     return std::vector<ValueId>{};
-                   });
-      });
-      Prog wopt = wbase;
+      const auto build_wide = [&](int n_in) {
+        return build([&](Builder& b) {
+          const ValueId p = b.param(Type::scalar());
+          const ValueId lp = b.unary(UnaryOp::Log, p);
+          const ValueId z0 = i32(b, 0);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId c =
+                           add(b, b.cast(CastOp::ToF64, i), b.constant(1.0));
+                       std::vector<ValueId> elems((size_t)n_in, c);
+                       const ValueId wide = b.new_value(Type::vec(n_in));
+                       b.emit(OpKind::Concat, 0, elems, {wide});
+                       b.target_add(mul(b, safe_extract0(b, wide, z0), lp));
+                       return std::vector<ValueId>{};
+                     });
+        });
+      };
+      Prog ctrl = build_wide(250);
+      expect_true("wide 250-input Concat folds (control)",
+                  pass_fold_loop_target_terms(ctrl.m, ctrl.fn, po) == 1);
+      Prog wopt = build_wide(260);
       expect_true("wide 260-input Concat hits DFS worklist cap",
                   pass_fold_loop_target_terms(wopt.m, wopt.fn, po) == 0);
       assert_function_valid(wopt.m, FuncId{wopt.fn}, IrStage::High,
                             "test_slice_worklist_cap_concat");
     }
 
-    // 7e) Direct regression for DFS step cap (`kMaxSliceSteps = 1024`):
-    //     40 levels of `Extract(Concat(cur x 30), 0)` has only ~82 distinct
-    //     values (< 256) and peak worklist <= 115 (< 256), while repeated
-    //     operand pushes exceed 1024 total steps.
+    // 7f) Direct regression for DFS step cap (`kMaxSliceSteps = 1024`):
+    //     Root `add(anchor, cur)` visits `anchor` first (k=0) so every level's
+    //     `Concat(anchor x 30, cur)` pops all 30 already-visited `anchor`s
+    //     before descending into `cur`. Peak worklist <= 80 << 256 and
+    //     distinct values <= 90 << 256. 20 levels (~680 steps) folds (control);
+    //     40 levels (~1360 steps) hits ONLY the step cap.
     {
-      Prog dbase = build([&](Builder& b) {
-        const ValueId p = b.param(Type::scalar());
-        const ValueId lp = b.unary(UnaryOp::Log, p);
-        const ValueId z0 = i32(b, 0);
-        b.for_loop(i32(b, 0), i32(b, 7), {},
-                   [&](ValueId i, const std::vector<ValueId>&) {
-                     ValueId cur = b.cast(CastOp::ToF64, i);
-                     for (int k = 0; k < 40; ++k) {
-                       std::vector<ValueId> rep(30, cur);
-                       const ValueId vec = b.new_value(Type::vec(30));
-                       b.emit(OpKind::Concat, 0, rep, {vec});
-                       cur = b.extract(vec, {z0});
-                     }
-                     b.target_add(mul(b, cur, lp));
-                     return std::vector<ValueId>{};
-                   });
-      });
-      Prog dopt = dbase;
-      expect_true("repeated-operand DAG hits DFS step cap",
+      const auto build_dag = [&](int levels) {
+        return build([&](Builder& b) {
+          const ValueId p = b.param(Type::scalar());
+          const ValueId lp = b.unary(UnaryOp::Log, p);
+          const ValueId z0 = i32(b, 0);
+          b.for_loop(i32(b, 0), i32(b, 7), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId anchor =
+                           add(b, b.cast(CastOp::ToF64, i), b.constant(1.0));
+                       ValueId cur = anchor;
+                       for (int k = 0; k < levels; ++k) {
+                         std::vector<ValueId> rep(31, anchor);
+                         rep[30] = cur;
+                         const ValueId vec = b.new_value(Type::vec(31));
+                         b.emit(OpKind::Concat, 0, rep, {vec});
+                         cur = safe_extract0(b, vec, z0);
+                       }
+                       b.target_add(mul(b, add(b, anchor, cur), lp));
+                       return std::vector<ValueId>{};
+                     });
+        });
+      };
+      Prog ctrl = build_dag(20);
+      expect_true("20-level repeated-operand DAG folds (control)",
+                  pass_fold_loop_target_terms(ctrl.m, ctrl.fn, po) == 1);
+      Prog dopt = build_dag(40);
+      expect_true("40-level repeated-operand DAG hits DFS step cap",
                   pass_fold_loop_target_terms(dopt.m, dopt.fn, po) == 0);
       assert_function_valid(dopt.m, FuncId{dopt.fn}, IrStage::High,
                             "test_slice_step_cap_dag");
@@ -9146,6 +9173,7 @@ void test_fold_loop_target_terms() {
       Prog opt = r8a_base;
       PassOptions po;
       po.fp_mode = mode;
+      pass_const_fold_and_licm(opt.m, opt.fn, po);
       expect_true(tag + " does not fold 1e288 leaf",
                   pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
       auto co = compile(opt);
@@ -9178,6 +9206,7 @@ void test_fold_loop_target_terms() {
       Prog opt = r8b_base;
       PassOptions po;
       po.fp_mode = mode;
+      pass_const_fold_and_licm(opt.m, opt.fn, po);
       expect_true(tag + " does not hoist 1e288 constant",
                   pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
       auto co = compile(opt);
@@ -9192,8 +9221,9 @@ void test_fold_loop_target_terms() {
     //     brand-new `x + y` residual op that overflows to `+Inf` when
     //     `x = DBL_MAX, y = 2^970, p = 0`, turning `-Inf` into `NaN`. Must not
     //     fold; returns `-Inf` in both Default and Fast.
+    //     Control (kind == 2): provably finite `w = 1.0` DOES fold.
     const std::vector<double> d12 = {1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0};
-    for (int kind = 0; kind < 2; ++kind) {
+    for (int kind = 0; kind < 3; ++kind) {
       Prog r8c_base = build(
           [&](Builder& b) {
             const ValueId x = b.param(Type::scalar());
@@ -9202,8 +9232,9 @@ void test_fold_loop_target_terms() {
             const ValueId d = b.data(Type::vec(8), 0);
             const ValueId neg_lp =
                 b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log, p));
-            const ValueId w =
-                kind == 0 ? neg_lp : b.unary(UnaryOp::Sqrt, neg_lp);
+            const ValueId w = kind == 0   ? neg_lp
+                              : kind == 1 ? b.unary(UnaryOp::Sqrt, neg_lp)
+                                          : b.constant(1.0);
             b.for_loop(i32(b, 0), i32(b, 7), {},
                        [&](ValueId i, const std::vector<ValueId>&) {
                          const ValueId dw = mul(b, b.extract(d, {i}), w);
@@ -9215,14 +9246,20 @@ void test_fold_loop_target_terms() {
           },
           d12);
       for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
-        const std::string tag = std::string("R4 nested non-finite peel ") +
-                                (kind == 0 ? "neg_log" : "sqrt_neg_log") +
-                                (mode == FpMode::Fast ? " [Fast]" : " [Def]");
+        const std::string tag =
+            std::string("R4 nested non-finite peel ") +
+            (kind == 0 ? "neg_log" : (kind == 1 ? "sqrt_neg_log" : "finite")) +
+            (mode == FpMode::Fast ? " [Fast]" : " [Def]");
         Prog opt = r8c_base;
         PassOptions po;
         po.fp_mode = mode;
-        expect_true(tag + " refuses nested non-finite peel",
-                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        const int nf = pass_fold_loop_target_terms(opt.m, opt.fn, po);
+        if (kind == 2) {
+          expect_true(tag + " folds finite control", nf == 1);
+          continue;
+        }
+        expect_true(tag + " refuses nested non-finite peel", nf == 0);
         auto co = compile(opt);
         const Outcome oo = evaluate(*co, {dbl_max, mid, 0.0});
         expect_true(tag + " preserves -Inf (not NaN)",
@@ -9236,7 +9273,9 @@ void test_fold_loop_target_terms() {
     //     residual `target += x; target += y;` overflows to `+Inf` on trip 1
     //     followed by `target += d[i] * log(p)` (`-Inf` at `p = 0`) -> must
     //     stay `NaN`, not `-Inf`, in both Default and Fast.
-    {
+    //     Control (`log_first = true`): `target += d[i] * log(p)` FIRST before
+    //     `target += x; target += y;` DOES fold and preserves `-Inf`.
+    for (bool log_first : {false, true}) {
       Prog r8d_base = build(
           [&](Builder& b) {
             const ValueId x = b.param(Type::scalar());
@@ -9246,71 +9285,151 @@ void test_fold_loop_target_terms() {
             const ValueId lp = b.unary(UnaryOp::Log, p);
             b.for_loop(i32(b, 0), i32(b, 7), {},
                        [&](ValueId i, const std::vector<ValueId>&) {
+                         if (log_first)
+                           b.target_add(mul(b, b.extract(d, {i}), lp));
                          b.target_add(x);
                          b.target_add(y);
-                         b.target_add(mul(b, b.extract(d, {i}), lp));
+                         if (!log_first)
+                           b.target_add(mul(b, b.extract(d, {i}), lp));
                          return std::vector<ValueId>{};
                        });
           },
           d12);
       for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
-        const std::string tag =
-            mode == FpMode::Fast
-                ? "R5 separate TargetAdd -Inf ahead of +Inf [Fast]"
-                : "R5 separate TargetAdd -Inf ahead of +Inf [Def]";
+        const std::string tag = std::string("R5 separate TargetAdd ") +
+                                (log_first ? "first-ctrl" : "after-unbounded") +
+                                (mode == FpMode::Fast ? " [Fast]" : " [Def]");
         Prog opt = r8d_base;
         PassOptions po;
         po.fp_mode = mode;
-        expect_true(tag + " refuses hoisting non-finite across unbounded adds",
-                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        const int nf = pass_fold_loop_target_terms(opt.m, opt.fn, po);
         auto co = compile(opt);
         const Outcome oo = evaluate(*co, {1e308, 1e308, 0.0});
-        expect_true(tag + " preserves NaN (not -Inf)",
-                    !oo.threw && std::isnan(oo.lp) && !oo.threw_double &&
-                        std::isnan(oo.lp_double));
+        if (log_first) {
+          expect_true(tag + " folds when no prior unbounded add", nf == 1);
+          expect_true(tag + " preserves -Inf",
+                      !oo.threw && std::isinf(oo.lp) && oo.lp < 0.0 &&
+                          !oo.threw_double && std::isinf(oo.lp_double) &&
+                          oo.lp_double < 0.0);
+        } else {
+          expect_true(tag + " refuses hoisting non-finite across unbounded",
+                      nf == 0);
+          expect_true(tag + " preserves NaN (not -Inf)",
+                      !oo.threw && std::isnan(oo.lp) && !oo.threw_double &&
+                          std::isnan(oo.lp_double));
+        }
       }
     }
 
     // 8e) Rule C late-trip branch (`!active_on_trip0`) with unbounded residual:
     //     `y = {0, 1}`, `target += x` before loop (`t0 = 1e308`), loop has
-    //     `target += x + select(y[i] == 1, log(p), log1m(p))` at `x = 1e308,
-    //     p = 0`: trip 0 overflows `target` to `+Inf`, trip 1 adds `-Inf` ->
-    //     `NaN`. Must NOT hoist `log(p)` ahead of trip 0!
-    {
-      const std::vector<double> y01 = {0.0, 1.0};
+    //     `target += x + select(y[i] == 1, log(p), 0.0)` at `x = 1e308, p = 0`:
+    //     trip 0 overflows `target` to `+Inf`, trip 1 adds `-Inf` -> `NaN`.
+    //     Must NOT hoist `log(p)` ahead of trip 0!
+    //     Control (`trip0_active = true`, `y = {1, 0}`): `y` is still
+    //     non-uniform (so `Select` stays inside the loop), `log(p)` IS active
+    //     on trip 0, and the trip-1 branch `0.0` is provably finite -> DOES
+    //     fold and preserves `-Inf`!
+    for (bool trip0_active : {false, true}) {
+      const std::vector<double> y01 = trip0_active
+                                          ? std::vector<double>{1.0, 0.0}
+                                          : std::vector<double>{0.0, 1.0};
       Prog r8e_base = build(
           [&](Builder& b) {
             const ValueId x = b.param(Type::scalar());
             const ValueId p = b.param(Type::scalar());
             const ValueId y = b.data(Type::vec(2), 0);
             const ValueId lp = b.unary(UnaryOp::Log, p);
-            const ValueId l1mp = b.unary(
-                UnaryOp::Log, b.binary(BinaryOp::Sub, b.constant(1.0), p));
+            const ValueId z0 = b.constant(0.0);
             b.target_add(x);
             b.for_loop(i32(b, 0), i32(b, 1), {},
                        [&](ValueId i, const std::vector<ValueId>&) {
                          const ValueId cond = b.cmp(
                              CmpOp::Eq, b.extract(y, {i}), b.constant(1.0));
-                         const ValueId sel = b.select(cond, lp, l1mp);
+                         const ValueId sel = b.select(cond, lp, z0);
                          b.target_add(add(b, x, sel));
                          return std::vector<ValueId>{};
                        });
           },
           y01);
       for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
-        const std::string tag = mode == FpMode::Fast
-                                    ? "Rule C late-trip !active_on_trip0 [Fast]"
-                                    : "Rule C late-trip !active_on_trip0 [Def]";
+        const std::string tag = std::string("Rule C ") +
+                                (trip0_active ? "trip0-active-ctrl"
+                                              : "late-trip-!active_on_trip0") +
+                                (mode == FpMode::Fast ? " [Fast]" : " [Def]");
         Prog opt = r8e_base;
         PassOptions po;
         po.fp_mode = mode;
-        expect_true(tag + " refuses hoisting late-trip non-finite branch",
-                    pass_fold_loop_target_terms(opt.m, opt.fn, po) == 0);
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        const int nf = pass_fold_loop_target_terms(opt.m, opt.fn, po);
         auto co = compile(opt);
         const Outcome oo = evaluate(*co, {1e308, 0.0});
-        expect_true(tag + " preserves NaN (not -Inf)",
-                    !oo.threw && std::isnan(oo.lp) && !oo.threw_double &&
-                        std::isnan(oo.lp_double));
+        if (trip0_active) {
+          expect_true(tag + " folds when active on trip 0", nf == 1);
+          expect_true(tag + " preserves -Inf",
+                      !oo.threw && std::isinf(oo.lp) && oo.lp < 0.0 &&
+                          !oo.threw_double && std::isinf(oo.lp_double) &&
+                          oo.lp_double < 0.0);
+        } else {
+          expect_true(tag + " refuses hoisting late-trip non-finite branch",
+                      nf == 0);
+          expect_true(tag + " preserves NaN (not -Inf)",
+                      !oo.threw && std::isnan(oo.lp) && !oo.threw_double &&
+                          std::isnan(oo.lp_double));
+        }
+      }
+    }
+
+    // 8f) Codex R6 Must-Fix: Rule B adjoint overflow when `sum(|d|) > 1e100`
+    //     even if `sum(|d|) * max_abs(inv)` is tiny (`s = 1e-300 * sin(x)`,
+    //     `w[i] = 2e306 + 1e303 * i` across 48 trips adding `-w*s`, `w*s`,
+    //     `w*s`). Must refuse folding and preserve finite gradient ~9.4155e7
+    //     (not +Inf) in both Default and Fast.
+    //     Control (`huge = false`, `w[i] = 2.0 + 0.001 * i`): DOES fold!
+    for (bool huge : {false, true}) {
+      std::vector<double> w_data(48);
+      for (int i = 0; i < 48; ++i) {
+        w_data[(size_t)i] =
+            huge ? (2e306 + 1e303 * (double)i) : (2.0 + 0.001 * (double)i);
+      }
+      Prog r8f_base = build(
+          [&](Builder& b) {
+            const ValueId x = b.param(Type::scalar());
+            const ValueId w = b.data(Type::vec(48), 0);
+            const ValueId s =
+                mul(b, b.constant(1e-300), b.unary(UnaryOp::Sin, x));
+            b.for_loop(i32(b, 0), i32(b, 47), {},
+                       [&](ValueId i, const std::vector<ValueId>&) {
+                         const ValueId wi = b.extract(w, {i});
+                         const ValueId ws = mul(b, wi, s);
+                         b.target_add(b.unary(UnaryOp::Neg, ws));
+                         b.target_add(ws);
+                         b.target_add(ws);
+                         return std::vector<ValueId>{};
+                       });
+          },
+          w_data);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        const std::string tag = std::string("R6 Rule B adjoint overflow ") +
+                                (huge ? "huge-w" : "small-w-ctrl") +
+                                (mode == FpMode::Fast ? " [Fast]" : " [Def]");
+        Prog opt = r8f_base;
+        PassOptions po;
+        po.fp_mode = mode;
+        pass_const_fold_and_licm(opt.m, opt.fn, po);
+        const int nf = pass_fold_loop_target_terms(opt.m, opt.fn, po);
+        if (!huge) {
+          expect_true(tag + " folds small-w control", nf == 3);
+          continue;
+        }
+        expect_true(tag + " refuses hoisting when sum(|w|) > 1e100", nf == 0);
+        auto co = compile(opt);
+        const Outcome oo = evaluate(*co, {0.25});
+        expect_true(tag + " preserves finite lp and gradient (~9.4155e7)",
+                    !oo.threw && std::isfinite(oo.lp) && oo.grad.size() == 1 &&
+                        std::isfinite(oo.grad[0]) &&
+                        std::abs(oo.grad[0] - 9.4155e7) < 1e5);
       }
     }
   }
