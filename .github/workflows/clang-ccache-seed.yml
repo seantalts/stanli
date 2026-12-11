@@ -286,7 +286,7 @@ jobs:
             -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
+            -DSTANLI_STANC_EXECUTABLE=/bin/true
           cmake --build build-asan -j2 --target \
             stanli_ir_objects stanli_runtime_objects stanli_test_pch \
             stanli_tbb_stub stanli_test_runtime
