@@ -266,7 +266,7 @@ struct pareto_lpdf_family {
     pre[0] = v10;
     if constexpr (kGrad) {
       const double r2 = 1.0 / x[0];
-      pre[1] = r2; pre[2] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); ok &= std::isnormal(r2);
+      pre[1] = r2; pre[2] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); pre[3] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[0])); ok &= std::isnormal(r2);
     }
     return ok;
   }
@@ -322,7 +322,7 @@ struct pareto_lpdf_family {
         [[maybe_unused]] double v14 = 0.0;
         if constexpr (kGrad) v14 = ir::binary_value_of<(ir::BinaryOp)2>(a11[i], v9[i]);
         if constexpr (kGrad) gb[0][i] += v14 * pre[1];
-        if constexpr (kGrad) recip_ovf |= (std::fabs(v14) > pre[2]) ? 1 : 0;
+        if constexpr (kGrad) recip_ovf |= ((std::fabs(v14) > pre[2]) || (std::fabs(v14) < pre[3] && v14 != 0.0)) ? 1 : 0;
       }
     }
     if (__builtin_expect(recip_ovf != 0, 0)) {
@@ -443,7 +443,7 @@ struct pareto_lpdf_family {
     pre[0] = v7;
     if constexpr (kGrad) {
       const double r4 = 1.0 / x[1];
-      pre[1] = r4; pre[2] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); ok &= std::isnormal(r4);
+      pre[1] = r4; pre[2] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); pre[3] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[1])); ok &= std::isnormal(r4);
     }
     return ok;
   }
@@ -484,7 +484,7 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) v10 = ir::binary_value_of<(ir::BinaryOp)2>(a8, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], pre[0], v8, a8, gb[2][i], sink);
       if constexpr (kGrad) gb[1][i] += v10 * pre[1];
-      if constexpr (kGrad) recip_ovf |= (std::fabs(v10) > pre[2]) ? 1 : 0;
+      if constexpr (kGrad) recip_ovf |= ((std::fabs(v10) > pre[2]) || (std::fabs(v10) < pre[3] && v10 != 0.0)) ? 1 : 0;
     }
     if (__builtin_expect(recip_ovf != 0, 0)) {
       if constexpr (kGrad)
@@ -571,7 +571,7 @@ struct pareto_lpdf_family {
     pre[0] = v10;
     if constexpr (kGrad) {
       const double r2 = 1.0 / x[0];
-      pre[1] = r2; pre[2] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); ok &= std::isnormal(r2);
+      pre[1] = r2; pre[2] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); pre[3] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[0])); ok &= std::isnormal(r2);
     }
     return ok;
   }
@@ -639,7 +639,7 @@ struct pareto_lpdf_family {
         [[maybe_unused]] double v17 = 0.0;
         if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9[i]);
         if constexpr (kGrad) gb[0][i] += v17 * pre[1];
-        if constexpr (kGrad) recip_ovf |= (std::fabs(v17) > pre[2]) ? 1 : 0;
+        if constexpr (kGrad) recip_ovf |= ((std::fabs(v17) > pre[2]) || (std::fabs(v17) < pre[3] && v17 != 0.0)) ? 1 : 0;
       }
     }
     if (__builtin_expect(recip_ovf != 0, 0)) {
@@ -657,7 +657,7 @@ struct pareto_lpdf_family {
     pre[0] = v12;
     if constexpr (kGrad) {
       const double r4 = 1.0 / x[1];
-      pre[1] = r4; pre[2] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); ok &= std::isnormal(r4);
+      pre[1] = r4; pre[2] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); pre[3] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[1])); ok &= std::isnormal(r4);
     }
     return ok;
   }
@@ -708,7 +708,7 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], pre[0], v13[i], 1.0, gb[2][i], sink);
       if constexpr (kGrad) gb[1][i] += v18 * pre[1];
-      if constexpr (kGrad) recip_ovf |= (std::fabs(v18) > pre[2]) ? 1 : 0;
+      if constexpr (kGrad) recip_ovf |= ((std::fabs(v18) > pre[2]) || (std::fabs(v18) < pre[3] && v18 != 0.0)) ? 1 : 0;
     }
     block_log(xb[0], v10, nb);
     STANLI_LANES
@@ -747,9 +747,9 @@ struct pareto_lpdf_family {
     pre[1] = v12;
     if constexpr (kGrad) {
       const double r4 = 1.0 / x[1];
-      pre[2] = r4; pre[3] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); ok &= std::isnormal(r4);
+      pre[2] = r4; pre[3] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); pre[4] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[1])); ok &= std::isnormal(r4);
       const double r2 = 1.0 / x[0];
-      pre[4] = r2; pre[5] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); ok &= std::isnormal(r2);
+      pre[5] = r2; pre[6] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); pre[7] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[0])); ok &= std::isnormal(r2);
     }
     return ok;
   }
@@ -769,7 +769,7 @@ struct pareto_lpdf_family {
       const double v18 = (act & 0x2u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, x[2])) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[2], pre[1], v13, 1.0, g[2], sink);
       if (act & 0x2u) g[1] += v18 * pre[2];
-      if (act & 0x1u) g[0] += v17 * pre[4];
+      if (act & 0x1u) g[0] += v17 * pre[5];
       const double v19 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v16)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v8, v19, g[2], sink);
     } else {
@@ -801,7 +801,7 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], pre[1], v13, 1.0, gb[2][i], sink);
       if constexpr (kGrad) gb[1][i] += v18 * pre[2];
-      if constexpr (kGrad) recip_ovf |= (std::fabs(v18) > pre[3]) ? 1 : 0;
+      if constexpr (kGrad) recip_ovf |= ((std::fabs(v18) > pre[3]) || (std::fabs(v18) < pre[4] && v18 != 0.0)) ? 1 : 0;
       if constexpr (kGrad) v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, v8, v19, gb[2][i], sink);
     }
@@ -810,8 +810,8 @@ struct pareto_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v17 = 0.0;
         if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9[i]);
-        if constexpr (kGrad) gb[0][i] += v17 * pre[4];
-        if constexpr (kGrad) recip_ovf |= (std::fabs(v17) > pre[5]) ? 1 : 0;
+        if constexpr (kGrad) gb[0][i] += v17 * pre[5];
+        if constexpr (kGrad) recip_ovf |= ((std::fabs(v17) > pre[6]) || (std::fabs(v17) < pre[7] && v17 != 0.0)) ? 1 : 0;
       }
     }
     if (__builtin_expect(recip_ovf != 0, 0)) {
@@ -969,7 +969,7 @@ struct pareto_lpdf_family {
     pre[0] = v11;
     if constexpr (kGrad) {
       const double r2 = 1.0 / x[0];
-      pre[1] = r2; pre[2] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); ok &= std::isnormal(r2);
+      pre[1] = r2; pre[2] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); pre[3] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[0])); ok &= std::isnormal(r2);
     }
     return ok;
   }
@@ -1038,7 +1038,7 @@ struct pareto_lpdf_family {
         [[maybe_unused]] double v20 = 0.0;
         if constexpr (kGrad) v20 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10[i]);
         if constexpr (kGrad) gb[0][i] += v20 * pre[1];
-        if constexpr (kGrad) recip_ovf |= (std::fabs(v20) > pre[2]) ? 1 : 0;
+        if constexpr (kGrad) recip_ovf |= ((std::fabs(v20) > pre[2]) || (std::fabs(v20) < pre[3] && v20 != 0.0)) ? 1 : 0;
       }
     }
     if (__builtin_expect(recip_ovf != 0, 0)) {
@@ -1056,7 +1056,7 @@ struct pareto_lpdf_family {
     pre[0] = v14;
     if constexpr (kGrad) {
       const double r4 = 1.0 / x[1];
-      pre[1] = r4; pre[2] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); ok &= std::isnormal(r4);
+      pre[1] = r4; pre[2] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); pre[3] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[1])); ok &= std::isnormal(r4);
     }
     return ok;
   }
@@ -1114,7 +1114,7 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) gb[2][i] += 1.0 * pre[0];
       if constexpr (kGrad) gb[1][i] += v18 * pre[1];
-      if constexpr (kGrad) recip_ovf |= (std::fabs(v18) > pre[2]) ? 1 : 0;
+      if constexpr (kGrad) recip_ovf |= ((std::fabs(v18) > pre[2]) || (std::fabs(v18) < pre[3] && v18 != 0.0)) ? 1 : 0;
       if constexpr (kGrad) v19 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v11[i]);
       if constexpr (kGrad) v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, v9, v21, gb[2][i], sink);
@@ -1145,9 +1145,9 @@ struct pareto_lpdf_family {
     pre[1] = v14;
     if constexpr (kGrad) {
       const double r4 = 1.0 / x[1];
-      pre[2] = r4; pre[3] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); ok &= std::isnormal(r4);
+      pre[2] = r4; pre[3] = std::fabs(x[1]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[1]); pre[4] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[1])); ok &= std::isnormal(r4);
       const double r2 = 1.0 / x[0];
-      pre[4] = r2; pre[5] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); ok &= std::isnormal(r2);
+      pre[5] = r2; pre[6] = std::fabs(x[0]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[0]); pre[7] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[0])); ok &= std::isnormal(r2);
     }
     return ok;
   }
@@ -1168,7 +1168,7 @@ struct pareto_lpdf_family {
       if (act & 0x2u) g[1] += v18 * pre[2];
       const double v19 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[0])) : 0.0;
       const double v20 = (act & 0x1u) ? (ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10)) : 0.0;
-      if (act & 0x1u) g[0] += v20 * pre[4];
+      if (act & 0x1u) g[0] += v20 * pre[5];
       const double v21 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v19)) : 0.0;
       if (act & 0x4u) ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[2], 0x1.0000000000000p+0, v9, v21, g[2], sink);
       if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, 1.0, g[2]);
@@ -1202,7 +1202,7 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) v18 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, xb[2][i]);
       if constexpr (kGrad) gb[2][i] += 1.0 * pre[1];
       if constexpr (kGrad) gb[1][i] += v18 * pre[2];
-      if constexpr (kGrad) recip_ovf |= (std::fabs(v18) > pre[3]) ? 1 : 0;
+      if constexpr (kGrad) recip_ovf |= ((std::fabs(v18) > pre[3]) || (std::fabs(v18) < pre[4] && v18 != 0.0)) ? 1 : 0;
       if constexpr (kGrad) v19 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[0]);
       if constexpr (kGrad) v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[2][i], 0x1.0000000000000p+0, v9, v21, gb[2][i], sink);
@@ -1213,8 +1213,8 @@ struct pareto_lpdf_family {
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v20 = 0.0;
         if constexpr (kGrad) v20 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v10[i]);
-        if constexpr (kGrad) gb[0][i] += v20 * pre[4];
-        if constexpr (kGrad) recip_ovf |= (std::fabs(v20) > pre[5]) ? 1 : 0;
+        if constexpr (kGrad) gb[0][i] += v20 * pre[5];
+        if constexpr (kGrad) recip_ovf |= ((std::fabs(v20) > pre[6]) || (std::fabs(v20) < pre[7] && v20 != 0.0)) ? 1 : 0;
       }
     }
     if (__builtin_expect(recip_ovf != 0, 0)) {
@@ -1368,7 +1368,7 @@ struct pareto_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], a10, gb[2][i]);
     }
   }
-  static constexpr int kPre = 6;
+  static constexpr int kPre = 8;
   static constexpr unsigned kNone = 65535;
   // The variant of the terms that run per element, for the kept terms and the
   // arguments of length 1 (all of them: a call of one element).

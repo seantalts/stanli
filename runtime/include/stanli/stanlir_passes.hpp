@@ -38,6 +38,12 @@ struct PassOptions {
   // Loop unswitching (pass_unswitch_loops).
   bool unswitch = true;
   bool cse = true;
+  // Lets Cse merge identical parameter-dependent values outside Fast, so
+  // that their adjoints are summed before one pullback (at the cost of
+  // CmdStan's grouping). tools/stdlib_emit lowers its densities with it: a
+  // value that two terms share (log(lambda)) then has one pullback with the
+  // summed seed, where two pullbacks could each overflow.
+  bool cse_regroup = false;
   bool eigen_share = true;
   bool target_sums = true;
   bool gp_cov_fusion = true;

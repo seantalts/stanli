@@ -7379,11 +7379,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                 }
                 bin::DIV => {
                     let (pa, pb) = if law == DIV_SAFE_GROUPING {
-                        // div_partials: da = u / b; db = -out * da.
+                        // div_partials: da = u / b; db = -out * da, or
+                        // -out * u where out = 0 (u / b may overflow).
                         let yv = l.ld(ym, i);
                         let ret = l.b.ins().fdiv(t, bv);
                         let ny = l.b.ins().fneg(yv);
-                        (ret, l.b.ins().fmul(ny, ret))
+                        let z = l.fconst(0.0);
+                        let is0 = l.b.ins().fcmp(FloatCC::Equal, yv, z);
+                        let f = l.b.ins().select(is0, t, ret);
+                        (ret, l.b.ins().fmul(ny, f))
                     } else {
                         // div_partials_replay. Only the grouping that it
                         // returns is computed: the other costs a division.

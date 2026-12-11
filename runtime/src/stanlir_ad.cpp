@@ -3546,6 +3546,13 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     return b_.binary(BinaryOp::Mul, a, b);
   };
   auto neg = [&](ValueId a) { return b_.unary(UnaryOp::Neg, a); };
+  // The factor seed / b that a division's partial for b multiplies by
+  // -(a / b), or the seed itself where the quotient is 0. With a = 0 the
+  // partial is 0 for a finite seed even where seed / b overflows (b
+  // subnormal), where (-0) * inf would be NaN; elsewhere it is seed / b.
+  auto div_zero_safe = [&](ValueId quot, ValueId s, ValueId q) {
+    return b_.select(b_.cmp(CmpOp::Eq, P(quot), cst(0.0)), s, q);
+  };
   switch (op.kind) {
     case OpKind::Unary: {
       const UnaryOp uop = (UnaryOp)op.sub;
@@ -3628,7 +3635,9 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
             accum(AdjMode::Whole, {in(0), q});
         }
         if (act(in(1))) {
-          const ValueId db = mul(neg(P(y)), q);
+          const ValueId ny = neg(P(y));
+          const ValueId factor = div_zero_safe(y, seed, q);
+          const ValueId db = mul(ny, factor);
           if (va(in(1)))
             contribute(in(1), db);
           else
@@ -3645,12 +3654,16 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       }
       if (act(in(1)) && va(in(1))) {
         ValueId c = seed;
-        if (vop == BinaryOp::Sub)
+        if (vop == BinaryOp::Sub) {
           c = neg(seed);
-        else if (vop == BinaryOp::Mul)
+        } else if (vop == BinaryOp::Mul) {
           c = mul(seed, P(in(0)));
-        else if (vop == BinaryOp::Div)  // div_partials: -out * (u / b)
-          c = mul(neg(P(y)), b_.binary(BinaryOp::Div, seed, P(in(1))));
+        } else if (vop == BinaryOp::Div) {  // div_partials: -out * (u / b)
+          const ValueId ny = neg(P(y));
+          const ValueId q = b_.binary(BinaryOp::Div, seed, P(in(1)));
+          const ValueId factor = div_zero_safe(y, seed, q);
+          c = mul(ny, factor);
+        }
         contribute(in(1), c);
       }
       const bool inplace_lhs =

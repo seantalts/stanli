@@ -4383,6 +4383,89 @@ void test_ifs_to_selects() {
   }
 }
 
+// target += th0 > 0 ? exp(th1) : 0.25, whose else branch materializes its
+// constant: the If only chooses (the constant moves before it).
+void test_ifs_to_selects_constant_arm() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    const ValueId t0 = b.extract(th, {i32(b, 0)});
+    const ValueId e1 = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)}));
+    const ValueId c = b.if_else(
+        b.cmp(CmpOp::Lt, b.constant(0.0), t0),
+        [&] { return std::vector<ValueId>{e1}; },
+        [&] { return std::vector<ValueId>{b.constant(0.25)}; })[0];
+    b.target_add(c);
+  });
+  const std::vector<std::vector<double>> pts = {
+      {0.3, -0.7}, {-1.0, 800.0}, {kNaN, 0.5}, {2.0, kInf}};
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    Prog p = before;
+    run_stanlir_passes(p.m, p.fn, mode_options(mode));
+    expect_count("constant arm: no If", count(p, OpKind::If), 0);
+    expect_count("constant arm: one select", count(p, OpKind::Select), 1);
+    check_parity("constant arm", before, p, pts);
+    check_parity("constant arm native", before, p, pts, 0.0, true);
+  }
+}
+
+// target += th0 / th1 at th0 = 0: d/dth1 = -(th0 / th1) * (1 / th1) is 0
+// even where 1 / th1 overflows (th1 = 1e-309), not (-0) * inf = NaN, in the
+// interpreter and in generated code; elsewhere it is -th0 / th1^2.
+void test_div_zero_numerator_partial() {
+  Prog p = build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    b.target_add(b.binary(BinaryOp::Div, b.extract(th, {i32(b, 0)}),
+                          b.extract(th, {i32(b, 1)})));
+  });
+  run_stanlir_passes(p.m, p.fn, mode_options(FpMode::Default));
+  for (bool native : {false, true}) {
+    auto c = compile(p, native);
+    const std::string tag = native ? "div native" : "div";
+    const Outcome z = evaluate(*c, {0.0, 1e-309});
+    expect_true(tag + " runs", !z.threw);
+    expect_match(tag + " 0/1e-309 lp", z.lp, 0.0, 0.0);
+    expect_match(tag + " 0/1e-309 d/da", z.grad[0], kInf, 0.0);
+    expect_match(tag + " 0/1e-309 d/db", z.grad[1], 0.0, 0.0);
+    const Outcome o = evaluate(*c, {1.0, 2.0});
+    expect_match(tag + " 1/2 d/da", o.grad[0], 0.5, 0.0);
+    expect_match(tag + " 1/2 d/db", o.grad[1], -0.25, 0.0);
+  }
+}
+
+// target += -log(th0) and target += th1 * log(th0): with cse_regroup the
+// two logs merge into one, whose pullback runs once with the summed seed
+// th1 - 1, which stays finite at th0 = 1e-309 where the two pullbacks
+// (+-1/th0) each overflow; without it (Default) both stay.
+void test_cse_regroup() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    const ValueId t0 = b.extract(th, {i32(b, 0)});
+    const ValueId t1 = b.extract(th, {i32(b, 1)});
+    b.target_add(b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log, t0)));
+    b.target_add(mul(b, t1, b.unary(UnaryOp::Log, t0)));
+  });
+  {
+    Prog p = before;
+    run_stanlir_passes(p.m, p.fn, mode_options(FpMode::Default));
+    expect_count("cse_regroup off: two logs",
+                 count(p, OpKind::Unary, UnaryOp::Log), 2);
+  }
+  Prog p = before;
+  PassOptions o = mode_options(FpMode::Default);
+  o.cse_regroup = true;
+  run_stanlir_passes(p.m, p.fn, o);
+  expect_count("cse_regroup: one log", count(p, OpKind::Unary, UnaryOp::Log),
+               1);
+  check_parity("cse_regroup", before, p, {{0.3, 2.0}, {5.0, -1.0}}, 1e-15);
+  for (bool native : {false, true}) {
+    auto c = compile(p, native);
+    const Outcome r = evaluate(*c, {1e-309, 1.1});
+    const std::string tag = native ? "cse_regroup native" : "cse_regroup";
+    expect_true(tag + " d/dth0 finite", std::isfinite(r.grad[0]));
+    expect_match(tag + " d/dth0", r.grad[0], (1.1 - 1.0) / 1e-309, 1e-15);
+  }
+}
+
 // target += sum(f(th0, k)) for a constant k of 64 elements with
 // `distinct` different values.
 Prog few_values_program(BinaryOp op, int distinct) {
@@ -6949,6 +7032,9 @@ int main() {
       {"loop_data_tables", test_loop_data_tables},
       {"loop_carried_tables", test_loop_carried_tables},
       {"ifs_to_selects", test_ifs_to_selects},
+      {"ifs_to_selects_constant_arm", test_ifs_to_selects_constant_arm},
+      {"div_zero_numerator_partial", test_div_zero_numerator_partial},
+      {"cse_regroup", test_cse_regroup},
       {"distinct_data_operands", test_distinct_data_operands},
       {"loop_compaction", test_loop_compaction},
       {"loop_record_invariants", test_loop_record_invariants},

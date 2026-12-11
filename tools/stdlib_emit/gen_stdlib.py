@@ -194,8 +194,10 @@ def lower(fam, extra, body, params, data, env):
                     str(stan)], check=True)
     dj = work / "probe.json"
     dj.write_text(json.dumps(data or {}))
+    # --cse-regroup: a value that two terms share has one pullback with
+    # the summed seed (a density's grouping is its own, not CmdStan's).
     text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
-                           "--messages"],
+                           "--messages", "--cse-regroup"],
                           check=True, capture_output=True, text=True).stdout
     return parse_program(text[:text.find("program write_array")])
 
@@ -707,21 +709,28 @@ def emit_variant(fam, el, vid, hoist, recips, L, fb=None):
     recip_slots = {}
     recip_lim = {}
     for d in recips:
-        j = len(pre_slots) + 2 * len(recip_slots)
+        j = len(pre_slots) + 3 * len(recip_slots)
         recip_slots[d] = j
-        recip_lim[j] = j + 1
+        recip_lim[j] = (j + 1, j + 2)
         in_fwd = any(op["kind"] == "Binary" and op["sub"] == 3 and
                      op["ins"][1] == d and not (op["outs"] and op["outs"][0] in hoist)
                      for op in el["fwd"])
         line = f"const double r{d} = 1.0 / {V(d)};"
-        # When |d| >= 1, |1/d| <= 1 so a * (1/d) cannot overflow where a / d is
-        # finite; when |d| < 1, record 0.5 * DBL_MAX * |d| as the safe numerator
-        # limit so a block falls back to exact division if any lane exceeds it.
+        # A numerator a with lo <= |a| <= hi (or a == 0) has a / d normal or
+        # zero, and then a * (1/d) is too, within a rounding of it. hi: when
+        # |d| >= 1, |1/d| <= 1 so a * (1/d) cannot overflow where a / d is
+        # finite; when |d| < 1, 0.5 * DBL_MAX * |d|. lo: 2 * DBL_MIN *
+        # max(1, |d|), a power-of-two scaling and so exact, below which a / d
+        # could be subnormal, where a * (1/d) may round to another subnormal
+        # step (a = 2.5e-323, d = 10: a / d = 0 but a * (1/d) = 4.9e-324). A
+        # block with any lane outside [lo, hi] falls back to exact division.
         store = (
             f"pre[{j}] = r{d}; "
             f"pre[{j + 1}] = std::fabs({V(d)}) >= 1.0 ? "
             f"std::numeric_limits<double>::infinity() : "
             f"(0.5 * std::numeric_limits<double>::max()) * std::fabs({V(d)}); "
+            f"pre[{j + 2}] = (2.0 * std::numeric_limits<double>::min()) * "
+            f"std::fmax(1.0, std::fabs({V(d)})); "
             f"ok &= std::isnormal(r{d});"
         )
         (pro_fwd if in_fwd else pro_bwd).append((line, store))
@@ -872,7 +881,7 @@ def emit_variant(fam, el, vid, hoist, recips, L, fb=None):
             grad = [g_ for g_ in grad if g_ != seeds[0]]
             grad = [re.sub(rf'\ba{i}\b', "1.0", g_) for g_ in grad]
     fn = f"v{vid}"
-    n_slots = len(pre_slots) + 2 * len(recip_slots)
+    n_slots = len(pre_slots) + 3 * len(recip_slots)
     if n_slots:
         L.append("  template <bool kGrad>")
         L.append(f"  static bool {fn}_prologue(const double* x, double* pre) {{")
@@ -955,6 +964,16 @@ def lanes_ok(st):
     # forms, both of which a vector loop would compute.
     return not (re.search(r'binary_(value|pullback)_of<\(ir::BinaryOp\)(4|7|8)>', st) or
                 re.search(r'binary_pullback_of<\(ir::BinaryOp\)3>', st))
+
+
+def recip_check(num, lim):
+    """The statement that flags a lane whose numerator `num` of a division by
+    a hoisted reciprocal lies outside the prologue's [lo, hi] (zero is
+    exact either way, and NaN stays NaN), where the block falls back to
+    exact division."""
+    hi, lo = lim
+    return (f"recip_ovf |= ((std::fabs({num}) > pre[{hi}]) || "
+            f"(std::fabs({num}) < pre[{lo}] && {num} != 0.0)) ? 1 : 0;")
 
 
 def emit_block_schedule(L, fn, body, grad, decl, result, K,
@@ -1126,14 +1145,12 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K,
                     m_rmul = re.search(
                         r'ir::binary_value_of<\(ir::BinaryOp\)2>\(([^,]+), pre\[(\d+)\]\)', t)
                     if m_rmul and int(m_rmul.group(2)) in recip_lim:
-                        lim = recip_lim[int(m_rmul.group(2))]
-                        chk = f"recip_ovf |= (std::fabs({m_rmul.group(1)}) > pre[{lim}]) ? 1 : 0;"
+                        chk = recip_check(m_rmul.group(1), recip_lim[int(m_rmul.group(2))])
                         L.append(f"{pad}  {'if constexpr (kGrad) ' if is_grad else ''}{chk}")
                     else:
                         m_racc = re.search(r'[-+]= ([^;]+) \* pre\[(\d+)\];', t)
                         if m_racc and int(m_racc.group(2)) in recip_lim:
-                            lim = recip_lim[int(m_racc.group(2))]
-                            chk = f"recip_ovf |= (std::fabs({m_racc.group(1)}) > pre[{lim}]) ? 1 : 0;"
+                            chk = recip_check(m_racc.group(1), recip_lim[int(m_racc.group(2))])
                             L.append(f"{pad}  {'if constexpr (kGrad) ' if is_grad else ''}{chk}")
             L.append(f"{pad}}}")
             if gd:

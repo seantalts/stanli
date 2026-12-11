@@ -205,10 +205,12 @@ struct double_exponential_lpdf_family {
       double a7 = 0.0;
       const double v12 = ir::binary_value_of<(ir::BinaryOp)3>(1.0, x[2]);
       const double v13 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v10)) : 0.0;
-      const double v14 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v13, v12)) : 0.0;
-      if (act & 0x4u) g[2] += v14;
-      const double v15 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v12)) : 0.0;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v7, v8, v15, a7);
+      const double v15 = (act & 0x4u) ? ((v10 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
+      const double v16 = (act & 0x4u) ? ((v15 != 0.0) ? 1.0 : v12) : 0.0;
+      const double v17 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v13, v16)) : 0.0;
+      if (act & 0x4u) g[2] += v17;
+      const double v18 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v12)) : 0.0;
+      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v7, v8, v18, a7);
       if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v7, a7, g[0], g[1]);
     } else {
       (void)g;
@@ -227,8 +229,10 @@ struct double_exponential_lpdf_family {
       [[maybe_unused]] double a7 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
       [[maybe_unused]] double v13 = 0.0;
-      [[maybe_unused]] double v14 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
+      [[maybe_unused]] double v16 = 0.0;
+      [[maybe_unused]] double v17 = 0.0;
+      [[maybe_unused]] double v18 = 0.0;
       const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
       const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v7);
       const double v9 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8);
@@ -236,10 +240,12 @@ struct double_exponential_lpdf_family {
       lpb[i] = v10;
       if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)3>(1.0, xb[2][i]);
       if constexpr (kGrad) v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10);
-      if constexpr (kGrad) v14 = ir::binary_value_of<(ir::BinaryOp)2>(v13, v12);
-      if constexpr (kGrad) gb[2][i] += v14;
-      if constexpr (kGrad) v15 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v7, v8, v15, a7);
+      if constexpr (kGrad) v15 = (v10 == 0x0.0p+0) ? 1.0 : 0.0;
+      if constexpr (kGrad) v16 = (v15 != 0.0) ? 1.0 : v12;
+      if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(v13, v16);
+      if constexpr (kGrad) gb[2][i] += v17;
+      if constexpr (kGrad) v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v7, v8, v18, a7);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v7, a7, gb[0][i], gb[1][i]);
     }
   }
@@ -264,10 +270,12 @@ struct double_exponential_lpdf_family {
       double a7 = 0.0;
       const double v12 = ir::binary_value_of<(ir::BinaryOp)3>(1.0, x[2]);
       const double v13 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v10)) : 0.0;
-      const double v14 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v13, v12)) : 0.0;
-      if (act & 0x4u) g[2] += v14;
-      const double v15 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v12)) : 0.0;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[1], v15, a7);
+      const double v15 = (act & 0x4u) ? ((v10 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
+      const double v16 = (act & 0x4u) ? ((v15 != 0.0) ? 1.0 : v12) : 0.0;
+      const double v17 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v13, v16)) : 0.0;
+      if (act & 0x4u) g[2] += v17;
+      const double v18 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v12)) : 0.0;
+      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[1], v18, a7);
       if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], pre[0], a7, g[0], g[1]);
     } else {
       (void)g;
@@ -286,16 +294,20 @@ struct double_exponential_lpdf_family {
       [[maybe_unused]] double a7 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
       [[maybe_unused]] double v13 = 0.0;
-      [[maybe_unused]] double v14 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
+      [[maybe_unused]] double v16 = 0.0;
+      [[maybe_unused]] double v17 = 0.0;
+      [[maybe_unused]] double v18 = 0.0;
       const double v10 = ir::binary_value_of<(ir::BinaryOp)3>(pre[2], xb[2][i]);
       lpb[i] = v10;
       if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)3>(1.0, xb[2][i]);
       if constexpr (kGrad) v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10);
-      if constexpr (kGrad) v14 = ir::binary_value_of<(ir::BinaryOp)2>(v13, v12);
-      if constexpr (kGrad) gb[2][i] += v14;
-      if constexpr (kGrad) v15 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[1], v15, a7);
+      if constexpr (kGrad) v15 = (v10 == 0x0.0p+0) ? 1.0 : 0.0;
+      if constexpr (kGrad) v16 = (v15 != 0.0) ? 1.0 : v12;
+      if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(v13, v16);
+      if constexpr (kGrad) gb[2][i] += v17;
+      if constexpr (kGrad) v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[1], v18, a7);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], pre[0], a7, gb[0][i], gb[1][i]);
     }
   }
@@ -304,7 +316,7 @@ struct double_exponential_lpdf_family {
   static bool v2_prologue(const double* x, double* pre) {
     bool ok = true;
     const double r6 = 1.0 / x[2];
-    pre[0] = r6; pre[1] = std::fabs(x[2]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[2]); ok &= std::isnormal(r6);
+    pre[0] = r6; pre[1] = std::fabs(x[2]) >= 1.0 ? std::numeric_limits<double>::infinity() : (0.5 * std::numeric_limits<double>::max()) * std::fabs(x[2]); pre[2] = (2.0 * std::numeric_limits<double>::min()) * std::fmax(1.0, std::fabs(x[2])); ok &= std::isnormal(r6);
     return ok;
   }
   template <bool kGrad>
@@ -320,10 +332,12 @@ struct double_exponential_lpdf_family {
       double a7 = 0.0;
       const double v12 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[0]);
       const double v13 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v10)) : 0.0;
-      const double v14 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v13, v12)) : 0.0;
-      if (act & 0x4u) g[2] += v14;
-      const double v15 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v12)) : 0.0;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v7, v8, v15, a7);
+      const double v15 = (act & 0x4u) ? ((v10 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
+      const double v16 = (act & 0x4u) ? ((v15 != 0.0) ? 1.0 : v12) : 0.0;
+      const double v17 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v13, v16)) : 0.0;
+      if (act & 0x4u) g[2] += v17;
+      const double v18 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v12)) : 0.0;
+      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v7, v8, v18, a7);
       if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v7, a7, g[0], g[1]);
     } else {
       (void)g;
@@ -343,21 +357,25 @@ struct double_exponential_lpdf_family {
       [[maybe_unused]] double a7 = 0.0;
       [[maybe_unused]] double v12 = 0.0;
       [[maybe_unused]] double v13 = 0.0;
-      [[maybe_unused]] double v14 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
+      [[maybe_unused]] double v16 = 0.0;
+      [[maybe_unused]] double v17 = 0.0;
+      [[maybe_unused]] double v18 = 0.0;
       const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
       const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v7);
       const double v9 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8);
       const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(v9, pre[0]);
-      recip_ovf |= (std::fabs(v9) > pre[1]) ? 1 : 0;
+      recip_ovf |= ((std::fabs(v9) > pre[1]) || (std::fabs(v9) < pre[2] && v9 != 0.0)) ? 1 : 0;
       lpb[i] = v10;
       if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[0]);
-      if constexpr (kGrad) recip_ovf |= (std::fabs(1.0) > pre[1]) ? 1 : 0;
+      if constexpr (kGrad) recip_ovf |= ((std::fabs(1.0) > pre[1]) || (std::fabs(1.0) < pre[2] && 1.0 != 0.0)) ? 1 : 0;
       if constexpr (kGrad) v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10);
-      if constexpr (kGrad) v14 = ir::binary_value_of<(ir::BinaryOp)2>(v13, v12);
-      if constexpr (kGrad) gb[2][i] += v14;
-      if constexpr (kGrad) v15 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v7, v8, v15, a7);
+      if constexpr (kGrad) v15 = (v10 == 0x0.0p+0) ? 1.0 : 0.0;
+      if constexpr (kGrad) v16 = (v15 != 0.0) ? 1.0 : v12;
+      if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(v13, v16);
+      if constexpr (kGrad) gb[2][i] += v17;
+      if constexpr (kGrad) v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v7, v8, v18, a7);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v7, a7, gb[0][i], gb[1][i]);
     }
     if (__builtin_expect(recip_ovf != 0, 0)) {
@@ -386,13 +404,15 @@ struct double_exponential_lpdf_family {
       a13 += 1.0;
       const double v15 = ir::binary_value_of<(ir::BinaryOp)3>(a13, x[2]);
       const double v16 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v12)) : 0.0;
-      const double v17 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v16, v15)) : 0.0;
-      if (act & 0x4u) g[2] += v17;
-      const double v18 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v15)) : 0.0;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v9, v10, v18, a9);
+      const double v18 = (act & 0x4u) ? ((v12 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
+      const double v19 = (act & 0x4u) ? ((v18 != 0.0) ? a13 : v15) : 0.0;
+      const double v20 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v16, v19)) : 0.0;
+      if (act & 0x4u) g[2] += v20;
+      const double v21 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v15)) : 0.0;
+      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v9, v10, v21, a9);
       if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v9, a9, g[0], g[1]);
-      const double v20 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a13)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, v20, g[2]);
+      const double v23 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a13)) : 0.0;
+      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, v23, g[2]);
     } else {
       (void)g;
     }
@@ -413,9 +433,11 @@ struct double_exponential_lpdf_family {
       [[maybe_unused]] double a13 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
       [[maybe_unused]] double v16 = 0.0;
-      [[maybe_unused]] double v17 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
+      [[maybe_unused]] double v19 = 0.0;
       [[maybe_unused]] double v20 = 0.0;
+      [[maybe_unused]] double v21 = 0.0;
+      [[maybe_unused]] double v23 = 0.0;
       const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7[i]);
       const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
       const double v10 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v9);
@@ -426,13 +448,15 @@ struct double_exponential_lpdf_family {
       if constexpr (kGrad) a13 += 1.0;
       if constexpr (kGrad) v15 = ir::binary_value_of<(ir::BinaryOp)3>(a13, xb[2][i]);
       if constexpr (kGrad) v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
-      if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v15);
-      if constexpr (kGrad) gb[2][i] += v17;
-      if constexpr (kGrad) v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v15);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v9, v10, v18, a9);
+      if constexpr (kGrad) v18 = (v12 == 0x0.0p+0) ? 1.0 : 0.0;
+      if constexpr (kGrad) v19 = (v18 != 0.0) ? a13 : v15;
+      if constexpr (kGrad) v20 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v19);
+      if constexpr (kGrad) gb[2][i] += v20;
+      if constexpr (kGrad) v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v15);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v9, v10, v21, a9);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v9, a9, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a13);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v20, gb[2][i]);
+      if constexpr (kGrad) v23 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a13);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v23, gb[2][i]);
     }
   }
   // double_exponential_element_6, 3 ops once per call
@@ -461,13 +485,15 @@ struct double_exponential_lpdf_family {
       a13 += 1.0;
       const double v15 = ir::binary_value_of<(ir::BinaryOp)3>(a13, x[2]);
       const double v16 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v12)) : 0.0;
-      const double v17 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v16, v15)) : 0.0;
-      if (act & 0x4u) g[2] += v17;
-      const double v18 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v15)) : 0.0;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[1], v18, a9);
+      const double v18 = (act & 0x4u) ? ((v12 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
+      const double v19 = (act & 0x4u) ? ((v18 != 0.0) ? a13 : v15) : 0.0;
+      const double v20 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v16, v19)) : 0.0;
+      if (act & 0x4u) g[2] += v20;
+      const double v21 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v15)) : 0.0;
+      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[1], v21, a9);
       if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], pre[0], a9, g[0], g[1]);
-      const double v20 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a13)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, v20, g[2]);
+      const double v23 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a13)) : 0.0;
+      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, v23, g[2]);
     } else {
       (void)g;
     }
@@ -488,9 +514,11 @@ struct double_exponential_lpdf_family {
       [[maybe_unused]] double a13 = 0.0;
       [[maybe_unused]] double v15 = 0.0;
       [[maybe_unused]] double v16 = 0.0;
-      [[maybe_unused]] double v17 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
+      [[maybe_unused]] double v19 = 0.0;
       [[maybe_unused]] double v20 = 0.0;
+      [[maybe_unused]] double v21 = 0.0;
+      [[maybe_unused]] double v23 = 0.0;
       const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7[i]);
       const double v12 = ir::binary_value_of<(ir::BinaryOp)3>(pre[2], xb[2][i]);
       const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(v8, v12);
@@ -498,13 +526,15 @@ struct double_exponential_lpdf_family {
       if constexpr (kGrad) a13 += 1.0;
       if constexpr (kGrad) v15 = ir::binary_value_of<(ir::BinaryOp)3>(a13, xb[2][i]);
       if constexpr (kGrad) v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
-      if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v15);
-      if constexpr (kGrad) gb[2][i] += v17;
-      if constexpr (kGrad) v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v15);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[1], v18, a9);
+      if constexpr (kGrad) v18 = (v12 == 0x0.0p+0) ? 1.0 : 0.0;
+      if constexpr (kGrad) v19 = (v18 != 0.0) ? a13 : v15;
+      if constexpr (kGrad) v20 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v19);
+      if constexpr (kGrad) gb[2][i] += v20;
+      if constexpr (kGrad) v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v15);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, pre[0], pre[1], v21, a9);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], pre[0], a9, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a13);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v20, gb[2][i]);
+      if constexpr (kGrad) v23 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a13);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v23, gb[2][i]);
     }
   }
   // double_exponential_element_2, every op per element
@@ -629,13 +659,15 @@ struct double_exponential_lpdf_family {
       a15 += 1.0;
       const double v17 = ir::binary_value_of<(ir::BinaryOp)3>(a15, x[2]);
       const double v18 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v14)) : 0.0;
-      const double v19 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v18, v17)) : 0.0;
-      if (act & 0x4u) g[2] += v19;
-      const double v20 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v17)) : 0.0;
-      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v11, v12, v20, a11);
+      const double v20 = (act & 0x4u) ? ((v14 == 0x0.0p+0) ? 1.0 : 0.0) : 0.0;
+      const double v21 = (act & 0x4u) ? ((v20 != 0.0) ? a15 : v17) : 0.0;
+      const double v22 = (act & 0x4u) ? (ir::binary_value_of<(ir::BinaryOp)2>(v18, v21)) : 0.0;
+      if (act & 0x4u) g[2] += v22;
+      const double v23 = (act & 0x3u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, v17)) : 0.0;
+      if (act & 0x3u) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v11, v12, v23, a11);
       if (act & 0x3u) ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v11, a11, g[0], g[1]);
-      const double v22 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a15)) : 0.0;
-      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, v22, g[2]);
+      const double v25 = (act & 0x4u) ? (ir::unary_value_of<(ir::UnaryOp)0>(0u, a15)) : 0.0;
+      if (act & 0x4u) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[2], v7, v25, g[2]);
     } else {
       (void)g;
     }
@@ -656,9 +688,11 @@ struct double_exponential_lpdf_family {
       [[maybe_unused]] double a15 = 0.0;
       [[maybe_unused]] double v17 = 0.0;
       [[maybe_unused]] double v18 = 0.0;
-      [[maybe_unused]] double v19 = 0.0;
       [[maybe_unused]] double v20 = 0.0;
+      [[maybe_unused]] double v21 = 0.0;
       [[maybe_unused]] double v22 = 0.0;
+      [[maybe_unused]] double v23 = 0.0;
+      [[maybe_unused]] double v25 = 0.0;
       const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7[i]);
       const double v10 = ir::binary_value_of<(ir::BinaryOp)0>(-0x1.62e42fefa39efp-1, v8);
       const double v11 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
@@ -670,13 +704,15 @@ struct double_exponential_lpdf_family {
       if constexpr (kGrad) a15 += 1.0;
       if constexpr (kGrad) v17 = ir::binary_value_of<(ir::BinaryOp)3>(a15, xb[2][i]);
       if constexpr (kGrad) v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v14);
-      if constexpr (kGrad) v19 = ir::binary_value_of<(ir::BinaryOp)2>(v18, v17);
-      if constexpr (kGrad) gb[2][i] += v19;
-      if constexpr (kGrad) v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v17);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v11, v12, v20, a11);
+      if constexpr (kGrad) v20 = (v14 == 0x0.0p+0) ? 1.0 : 0.0;
+      if constexpr (kGrad) v21 = (v20 != 0.0) ? a15 : v17;
+      if constexpr (kGrad) v22 = ir::binary_value_of<(ir::BinaryOp)2>(v18, v21);
+      if constexpr (kGrad) gb[2][i] += v22;
+      if constexpr (kGrad) v23 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v17);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)10>(0u, v11, v12, v23, a11);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v11, a11, gb[0][i], gb[1][i]);
-      if constexpr (kGrad) v22 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
-      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v22, gb[2][i]);
+      if constexpr (kGrad) v25 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
+      if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v25, gb[2][i]);
     }
   }
   static constexpr int kPre = 3;

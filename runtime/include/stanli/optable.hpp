@@ -721,7 +721,9 @@ inline void div_partials(double u, double b, double out, double* da,
                          double* db) {
   const double ret = u / b;
   *da = ret;
-  *db = -out * ret;
+  // With out = 0 (a = 0, or an underflow) the partial is 0 for a finite u,
+  // even where u / b overflows (b subnormal) and -0 * inf would be NaN.
+  *db = -out * (out == 0.0 ? u : ret);
 }
 
 // The derivative y * (1 - y) of the logistic function y = inv_logit(u), with

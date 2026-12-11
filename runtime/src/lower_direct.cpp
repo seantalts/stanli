@@ -514,6 +514,7 @@ class DirectHost {
   ir::ModelPasses passes() const {
     ir::ModelPasses mp;
     mp.fast_math = options_.fast_math;
+    mp.cse_regroup = options_.cse_regroup;
     // Generated code runs a vectorized loop's whole-container ops faster
     // than it runs the scalar loop, so every build vectorizes.
     mp.vectorize_for_interp = true;

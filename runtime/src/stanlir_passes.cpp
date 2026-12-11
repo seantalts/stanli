@@ -2504,6 +2504,7 @@ class Cse {
         post_ad_(m.functions[fn_idx].role == FunctionRole::FwdBwd),
         I_(analyze(m, fn_idx, !post_ad_)),
         mode_(opt.fp_mode),
+        regroup_(opt.cse_regroup),
         fn_(fn_idx),
         drop_(m.num_ops(), 0) {
     if (post_ad_) {
@@ -2928,7 +2929,7 @@ class Cse {
         const ValueId y = m_.out(op, j);
         // PR #755: a static read of an active value stays next to its reader.
         if (all_const_idx && I_.act(y)) return false;
-        if (!may_regroup(I_, mode_, y)) {
+        if (!regroup_ && !may_regroup(I_, mode_, y)) {
           if (!guarded) return false;
           *guarded = true;
         }
@@ -3029,6 +3030,7 @@ class Cse {
   bool post_ad_;
   FnInfo I_;
   FpMode mode_;
+  bool regroup_;
   uint32_t fn_;
   vector<uint8_t> aliased_;
   vector<uint8_t> cell_ref_;
@@ -10943,12 +10945,14 @@ int pass_unswitch_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
 namespace {
 
 // An If whose two branches hold nothing but their Yields, of values from
-// outside the If, chooses between those values: each of its outputs
-// becomes a Select of the condition and the two yielded values. Nothing is
+// outside the If or of constants that the branch defines, chooses between
+// those values: each of its outputs becomes a Select of the condition and
+// the two yielded values, and the constants move before it. Nothing is
 // computed in either branch, so nothing can throw or differ, and the
 // adjoint of an output reaches the chosen value as the If's would. A loop
-// body that holds such Ifs (lowering emits one for c ? a : b) then runs
-// without a branch per trip. Every mode.
+// body that holds such Ifs (lowering emits one for c ? a : b, and c ? a :
+// 0.0 materializes the 0.0 in its branch) then runs without a branch per
+// trip. Every mode.
 int ifs_to_selects(Module& m, uint32_t fn_idx) {
   const FnInfo I = analyze(m, fn_idx);
   int done = 0;
@@ -10959,12 +10963,17 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
       continue;
     const Region& t = m.region(op, 0);
     const Region& e = m.region(op, 1);
-    if (t.ops.size() != 1 || e.ops.size() != 1 || !t.args.empty() ||
-        !e.args.empty() || m.type(m.in(op, 0)).elem != Elem::I1 ||
-        len(m, m.in(op, 0)) != 1)
+    const auto consts_then_yield = [&](const Region& r) {
+      if (r.ops.empty() || !r.args.empty()) return false;
+      for (size_t i = 0; i + 1 < r.ops.size(); ++i)
+        if (m.op(r.ops[i]).kind != OpKind::Const) return false;
+      return true;
+    };
+    if (!consts_then_yield(t) || !consts_then_yield(e) ||
+        m.type(m.in(op, 0)).elem != Elem::I1 || len(m, m.in(op, 0)) != 1)
       continue;
-    const Op ty = m.op(t.ops[0]);
-    const Op ey = m.op(e.ops[0]);
+    const Op ty = m.op(t.ops.back());
+    const Op ey = m.op(e.ops.back());
     if (ty.kind != OpKind::Yield || ey.kind != OpKind::Yield ||
         ty.n_in != op.n_out || ey.n_in != op.n_out)
       continue;
@@ -10979,8 +10988,14 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
       }
     }
     if (!ok) continue;
-    // One Select per output, in place of the If.
+    // The branches' constants, then one Select per output, in place of the
+    // If.
     vector<OpId> sel;
+    for (RegionId br : {op.region_id(0), op.region_id(1)}) {
+      vector<OpId>& bops = m.region(br).ops;
+      sel.insert(sel.end(), bops.begin(), bops.end() - 1);
+      bops.erase(bops.begin(), bops.end() - 1);
+    }
     for (int k = 0; k < op.n_out; ++k)
       sel.push_back(add_op(m, OpKind::Select, 0,
                            {m.in(op, 0), m.in(ty, k), m.in(ey, k)},

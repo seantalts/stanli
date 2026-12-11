@@ -37,7 +37,14 @@ functions {
     // plus log1p for accuracy when (y / alpha)^beta is small.
     real z = y / alpha;
     real c = beta * (fma(-z, alpha, y) / y);
-    real p = pow(z, beta) * (1.0 + fmin(fmax(c, -0.5), 0.5));
+    real p_norm = pow(z, beta) * (1.0 + fmin(fmax(c, -0.5), 0.5));
+    // z below DBL_MIN keeps few or no digits (or is 0), which the power can
+    // raise to a large share of the density (beta = 0.001); there
+    // p = exp(beta (log y - log alpha)), whose exponent is 0 elsewhere.
+    real lz_all = log(y) - log(alpha);
+    real lz = z < 2.2250738585072014e-308 ? lz_all : 0.0;
+    real p_sub = exp(beta * lz);
+    real p = z < 2.2250738585072014e-308 ? p_sub : p_norm;
     return (beta - 1.0) * log(y) - 2.0 * log1p(p);
   }
 }

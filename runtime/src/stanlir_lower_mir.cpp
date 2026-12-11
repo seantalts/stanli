@@ -8638,6 +8638,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   PassOptions opt;
   // The floating-point modes are described in stanlir_passes.hpp.
   opt.fp_mode = passes.fast_math ? FpMode::Fast : FpMode::Default;
+  opt.cse_regroup = passes.cse_regroup;
   if (!forward_only && opt.fp_mode == FpMode::Fast) {
     pass_unroll_density_loops(m, fn, opt);
     stage("unroll_density_loops");

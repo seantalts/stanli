@@ -51,6 +51,15 @@ functions {
     real y_fin = y > dbl_max ? sigma : y;
     real c = alpha * (fma(-z, y_fin, sigma) / sigma);
     real p = pow(z, alpha);
-    return -p * (1.0 + fmin(fmax(c, -0.5), 0.5));
+    // A finite y with z below DBL_MIN leaves z with few or no digits (or 0),
+    // which the power can raise to a large share of the density
+    // (alpha = 0.001); there p = exp(alpha (log sigma - log y)). The other
+    // arm's exponent is 0, so that neither overflows where it is not taken.
+    real z_sub = y > dbl_max ? 1.0 : z;
+    real lz_all = log(sigma) - log(y_fin);
+    real lz = z_sub < 2.2250738585072014e-308 ? lz_all : 0.0;
+    real p_sub = exp(alpha * lz);
+    real p_norm = p * (1.0 + fmin(fmax(c, -0.5), 0.5));
+    return -(z_sub < 2.2250738585072014e-308 ? p_sub : p_norm);
   }
 }

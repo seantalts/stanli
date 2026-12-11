@@ -3,7 +3,8 @@
 // the MIR interpreter while the model compiled.
 //
 //   execution_manifest model.mir data.json [--forbid-mir] [--execution-report]
-//   execution_manifest model.mir data.json --program
+//   execution_manifest model.mir data.json --program [--messages]
+//                      [--cse-regroup]
 //
 // --forbid-mir refuses to construct the MIR interpreter at all;
 // --execution-report also emits the compiler's own manifest, from a scope
@@ -11,7 +12,8 @@
 // write_array programs as text instead: every op of every function with its
 // operands and value types, every kernel site with its immediates, and the
 // constants. Two builds that prepare the same programs print the same text,
-// which is what tools/bench_select.py compares.
+// which is what tools/bench_select.py compares. --cse-regroup prepares them
+// with CompileOptions::cse_regroup, as tools/stdlib_emit/gen_stdlib.py does.
 #include <stanli/compile.hpp>
 #include <stanli/execution_report.hpp>
 #include <stanli/optable.hpp>
@@ -191,9 +193,10 @@ std::string program_text(const char* name, const stanli::ModelProgram& mp) {
   return o.str();
 }
 
-int print_programs(const char* mir, const stanli::DataMap& data) {
+int print_programs(const char* mir, const stanli::DataMap& data,
+                   const stanli::CompileOptions& options) {
   try {
-    const auto cm = stanli::compile_model(mir, data, 1);
+    const auto cm = stanli::compile_model(mir, data, 1, options);
     std::string text = program_text("log_prob", cm.program);
     if (cm.write_array && cm.write_array->truncated)
       text +=
@@ -261,16 +264,27 @@ int main(int argc, char** argv) {
   if (argc < 3) {
     std::fprintf(stderr,
                  "usage: execution_manifest model.mir data.json "
-                 "[--forbid-mir] [--execution-report] | --program\n");
+                 "[--forbid-mir] [--execution-report] | --program "
+                 "[--messages] [--cse-regroup]\n");
     return 2;
   }
   stanli::DataMap data = stanli::DataMap::from_json(slurp(argv[2]));
-  if (argc == 4 && std::string(argv[3]) == "--program")
-    return print_programs(slurp(argv[1]).c_str(), data);
-  if (argc == 5 && std::string(argv[3]) == "--program" &&
-      std::string(argv[4]) == "--messages") {
-    g_messages = true;
-    return print_programs(slurp(argv[1]).c_str(), data);
+  if (argc >= 4 && std::string(argv[3]) == "--program") {
+    stanli::CompileOptions options;
+    for (int i = 4; i < argc; ++i) {
+      const std::string flag = argv[i];
+      if (flag == "--messages") {
+        g_messages = true;
+      } else if (flag == "--cse-regroup") {
+        options.cse_regroup = true;
+      } else {
+        std::fprintf(stderr,
+                     "execution_manifest --program accepts only --messages "
+                     "and --cse-regroup\n");
+        return 2;
+      }
+    }
+    return print_programs(slurp(argv[1]).c_str(), data, options);
   }
   stanli::ExecutionTrace trace;
   stanli::CompileOptions options;
