@@ -16509,7 +16509,7 @@ namespace {
 
 bool is_pure_elementwise_producer(const Op& op) {
   if ((op.flags & (kEffect | kMayThrow)) != 0 || op.n_regions != 0 ||
-      op.n_out != 1)
+      op.n_out != 1 || calls_checked_math(op))
     return false;
   switch (op.kind) {
     case OpKind::Unary:

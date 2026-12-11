@@ -12557,6 +12557,40 @@ void test_m5_fuse_elementwise_into_loops() {
     expect_count("m5 non-Extract vector Add kept",
                  count_vec_kind(after, OpKind::Binary), 1);
   }
+
+  // 8. Negative 6 (Codex R1 P2): checked UnaryOp::Table (e.g. OP_ACOSH without
+  //    kMayThrow flag) feeding a partial loop (0..1 of N=8) must NOT be sunk,
+  //    preserving domain rejection on unread elements [2..7].
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(8), true, true);
+      Type vt = Type::vec(8);
+      vt.flags = kStaticVar;
+      const ValueId ac = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {x},
+                                 vt, (uint32_t)OP_ACOSH, 0u, 0u);
+      b.for_loop(b.constant_i32(0), b.constant_i32(1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId ai =
+                       b.emit1(OpKind::Extract, 0, {ac, iv}, et, 0u, 0u, 0u);
+                   b.target_add(ai);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 checked Table (acosh) NOT sunk", fused, 0);
+    expect_count("m5 checked Table vector kept",
+                 count_vec_kind(after, OpKind::Unary), 1);
+    const std::vector<double> bad_unread = {2.0, 3.0, 2.0, 2.0,
+                                            0.5, 2.0, 2.0, 2.0};
+    check_parity("m5 checked Table partial-loop reject", before, after,
+                 {bad_unread}, 1e-12, false);
+    check_parity("m5 checked Table partial-loop reject jit", before, after,
+                 {bad_unread}, 1e-12, true);
+  }
 }
 
 int main() {
