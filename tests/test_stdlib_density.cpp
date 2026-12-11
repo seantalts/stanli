@@ -1471,14 +1471,13 @@ void test_codex_r2_regressions() {
   {
     // True values at the double inputs (mpmath, 60 digits).
     struct P2 {
-      double alpha, dl;
+      double alpha, lp, dl;
     };
-    for (const P2& c : {P2{0.1, 9.9999999999999816992e307},
-                        P2{0.05, 4.9999999999999908496e307}}) {
+    for (const P2& c :
+         {P2{0.1, -74.214926365126004, 9.9999999999999816992e307},
+          P2{0.05, -39.298476499899941, 4.9999999999999908496e307}}) {
       for (unsigned active : {4u, 15u}) {
-        // n = 2 expands lambda too: with lambda of length 1, -log(lambda)
-        // runs once per call (times n) apart from the per-element term, so
-        // the two overflow separately.
+        // Scalar (n = 1) and expanded (n = 2 with length-2 lambda).
         for (int n : {1, 2}) {
           const In in = {std::vector<double>((size_t)n, 2.0),
                          {0.0},
@@ -1486,13 +1485,26 @@ void test_codex_r2_regressions() {
                          {c.alpha}};
           const Call g = run_kernel(OP_PARETO_TYPE_2_LPDF, in,
                                     DensityMode{(uint8_t)active, false, false});
-          bool ok = g.error.empty();
+          bool ok = g.error.empty() && close(g.lp, n * c.lp, 1e-12);
           for (int i = 0; ok && i < n; ++i)
             ok = close(g.grad[2][(size_t)i], c.dl, 1e-12);
           check(ok, "pareto_type_2 (2 | 0, 1e-309, " + std::to_string(c.alpha) +
                         ") n=" + std::to_string(n) +
                         " act=" + std::to_string(active) + " dlambda: " +
                         std::to_string(g.error.empty() ? g.grad[2][0] : NAN));
+        }
+        // Broadcast scale (y of length 2, scalar lambda): -log(lambda) stays
+        // in the element function so cse_regroup cancels the overflowing
+        // log(lambda) partials before division by lambda.
+        if (c.alpha == 0.05) {
+          const In in = {{2.0, 2.0}, {0.0}, {1e-309}, {c.alpha}};
+          const Call g = run_kernel(OP_PARETO_TYPE_2_LPDF, in,
+                                    DensityMode{(uint8_t)active, false, false});
+          check(g.error.empty() && close(g.lp, 2.0 * c.lp, 1e-12) &&
+                    g.grad[2].size() == 1 &&
+                    close(g.grad[2][0], 2.0 * c.dl, 1e-12),
+                "pareto_type_2 broadcast (2,2 | 0, 1e-309, 0.05) act=" +
+                    std::to_string(active) + ": " + show(g));
         }
       }
     }
@@ -1517,6 +1529,11 @@ void test_codex_r2_regressions() {
        1419.0,
        {1e-308, -1e-308, -1.0, 0.0},
        {1e-308, 1e-308, 1.0, 2e-308}},
+      {{{0.0}, {0.0}, {2.0}, {1e308}},
+       -1.6120857137646180512,
+       1419.0,
+       {2.5e-309, -2.5e-309, -0.5, 0.0},
+       {1e-307, 1e-307, 1.0, 2e-308}},
       {{{1.0}, {0.0}, {1.0}, {1e155}},
        -1.4189385332046727418,
        714.0,
@@ -1530,16 +1547,22 @@ void test_codex_r2_regressions() {
        {1e-155, 1e-155, 1e-155, 1e155}},
   };
   for (const Big& b : bigs) {
-    for (int n : {1, 2}) {
+    // Test scalar (n = 1), broadcast (y length 2, params scalar), and
+    // expanded (all args length 2).
+    for (int shape : {0, 1, 2}) {
+      const int n = shape == 0 ? 1 : 2;
       In in = b.in;
       in[0].assign((size_t)n, b.in[0][0]);
+      if (shape == 2) {
+        for (int k = 1; k < 4; ++k) in[(size_t)k].assign(2, b.in[(size_t)k][0]);
+      }
       for (unsigned active : {0u, 15u}) {
         const Call got = run_kernel(OP_EXP_MOD_NORMAL_LPDF, in,
                                     DensityMode{(uint8_t)active, false, false});
-        char at[96];
+        char at[112];
         std::snprintf(at, sizeof at,
-                      "exp_mod_normal (%g | 0, %g, %g) n=%d act=%u", b.in[0][0],
-                      b.in[2][0], b.in[3][0], n, active);
+                      "exp_mod_normal (%g | 0, %g, %g) shape=%d act=%u",
+                      b.in[0][0], b.in[2][0], b.in[3][0], shape, active);
         const std::string tag = at;
         check(got.error.empty() && within_tier(got.lp, n * b.lp, n * b.lpA),
               tag + " lp: " + show(got));
@@ -1551,6 +1574,41 @@ void test_codex_r2_regressions() {
           std::snprintf(msg, sizeof msg, " partial %d: %.17g", k, g);
           check(within_tier(g, n * b.g[k], n * b.A[k]), tag + msg);
         }
+      }
+    }
+  }
+  // Large |z| where 0.5 * z^2 is finite (-1.125e308) while z^2 overflows:
+  // scalar, broadcast (y = {-1.5e154, 0}), and expanded shapes.
+  {
+    const double lp0 = -1.1250000000000002e308;
+    const double z = 1.5e154;
+    for (int shape : {0, 1, 2}) {
+      In in = {
+          shape == 0 ? std::vector<double>{-z} : std::vector<double>{-z, 0.0},
+          shape == 2 ? std::vector<double>{0.0, 0.0} : std::vector<double>{0.0},
+          shape == 2 ? std::vector<double>{1.0, 1.0} : std::vector<double>{1.0},
+          shape == 2 ? std::vector<double>{1.0, 1.0}
+                     : std::vector<double>{1.0}};
+      for (unsigned active : {0u, 15u}) {
+        const Call got = run_kernel(OP_EXP_MOD_NORMAL_LPDF, in,
+                                    DensityMode{(uint8_t)active, false, false});
+        const std::string tag = "exp_mod_normal (-1.5e154 | 0, 1, 1) shape=" +
+                                std::to_string(shape) +
+                                " act=" + std::to_string(active);
+        check(got.error.empty() && close(got.lp, lp0, 1e-13),
+              tag + " lp: " + show(got));
+        if (!active || !got.error.empty()) continue;
+        check(close(got.grad[0][0], z, 1e-13),
+              tag + " dy[0]: " + std::to_string(got.grad[0][0]));
+        double dmu = 0.0, dsig = 0.0, dlam = 0.0;
+        for (double x : got.grad[1]) dmu += x;
+        for (double x : got.grad[2]) dsig += x;
+        for (double x : got.grad[3]) dlam += x;
+        check(close(dmu, -z, 1e-13), tag + " dmu: " + std::to_string(dmu));
+        check(dsig == INFINITY, tag + " dsig: " + std::to_string(dsig));
+        const double want_dlam = shape == 0 ? 1.0 : 1.4748647238390185;
+        check(close(dlam, want_dlam, 1e-12),
+              tag + " dlam: " + std::to_string(dlam));
       }
     }
   }

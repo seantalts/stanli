@@ -49,19 +49,37 @@ functions {
     real mu_minus_y = mu - y;
     real z = mu_minus_y / sigma;
     real ls = lambda * sigma;
+    real dbl_max = 1.7976931348623157e308;
     real x = (z + ls) * 0.707106781186547524400844362104849039;
-    real xa = x >= 15.0 ? x : 15.0;
-    real inv_xa = inv(xa);
+    // When ls = lambda * sigma overflows DBL_MAX, both lambda > 1 and sigma > 1
+    // and x = lambda * (z / lambda + sigma) / sqrt(2) >= 15 for every finite
+    // input, so log(s / x) = log(s) + 0.5 * log(2) - log(z / lambda + sigma)
+    // - log(lambda) avoids the overflow and lets cse_regroup cancel log(lambda)
+    // with t2.
+    real ls_asymp = x >= 15.0 ? ls : 0.0;
+    real xa_raw = x >= 15.0 ? x : 15.0;
+    real xa = ls_asymp > dbl_max ? 15.0 : xa_raw;
+    real z_ovf = ls_asymp > dbl_max ? z : 0.0;
+    real lambda_ovf = ls_asymp > dbl_max ? lambda : 1.0;
+    real sigma_ovf = ls_asymp > dbl_max ? sigma : 1.0;
+    real u_scaled = z_ovf / lambda_ovf + sigma_ovf;
+    real inv_xa_ovf = (1.414213562373095048801688724209698079 / lambda_ovf) / u_scaled;
+    real inv_xa_norm = inv(xa);
+    real inv_xa = ls_asymp > dbl_max ? inv_xa_ovf : inv_xa_norm;
     real t = 0.5 * square(inv_xa);
     real s = 1.0 + t * (-1.0 + t * (3.0 + t * (-15.0 + t * (105.0
              + t * (-945.0 + t * (10395.0 - 135135.0 * t))))));
     real xm = x >= 15.0 ? 15.0 : x;
     real e_val = erfc(xm);
-    real s_val = s * inv_xa;
+    real s_norm = s * inv_xa;
+    real s_val = ls_asymp > dbl_max ? s : s_norm;
     real arg = x >= 15.0 ? s_val : e_val;
     real log_arg = log(arg);
+    real log_ovf_raw = 0.346573590279972654708616060729088284
+                       - log(u_scaled) - log(lambda);
+    real log_ovf_shift = ls_asymp > dbl_max ? log_ovf_raw : 0.0;
     real z_asymp = x >= 15.0 ? z : 0.0;
-    real asymp = log_arg - 0.5 * square(z_asymp)
+    real asymp = log_arg + log_ovf_shift - (0.5 * z_asymp) * z_asymp
                  - 0.5723649429247000870717136756012478;  // log(pi) / 2
     real mu_minus_y_erfc = x >= 15.0 ? 0.0 : mu_minus_y;
     real ls_erfc = x >= 15.0 ? 0.0 : ls;

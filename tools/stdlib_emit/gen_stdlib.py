@@ -1781,12 +1781,31 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     scalar_used, block_used = set(), set()
     etab, ctab, fallback_of = {}, {}, {}
 
-    def variant_of(terms, scalars):
-        nonlocal n_pre
+    uops_cache = {}
+
+    def ensure_lowered(terms):
         if terms not in lowered:
             lowered[terms] = lower_element(fam, terms, env)
             lowered[terms]["deps"] = deps(lowered[terms])
-        el = lowered[terms]
+        return lowered[terms]
+
+    def direct_unary_ops(terms):
+        """Non-trivial Unary ops (excluding Neg) applied directly to a family
+        argument in `terms`: set of (sub, aux, arg_index)."""
+        if terms not in uops_cache:
+            el = ensure_lowered(terms)
+            out = set()
+            for op in el["fwd"]:
+                if op["kind"] == "Unary" and op["sub"] != 0 and op["ins"]:
+                    k = el["argat"].get(op["ins"][0])
+                    if k is not None:
+                        out.add((op["sub"], op["aux"], k))
+            uops_cache[terms] = frozenset(out)
+        return uops_cache[terms]
+
+    def variant_of(terms, scalars):
+        nonlocal n_pre
+        el = ensure_lowered(terms)
         h = hoisted(el, el["deps"], scalars) if scalars != full else frozenset()
         r = recip_hoisted(el, el["deps"], scalars, h) if scalars != full else ()
         key = (terms, h, r)
@@ -1812,6 +1831,19 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
                 continue
             once = sum(1 << t for t, m in enumerate(masks) if (m & ~scalars) == 0)
             ek, ck = keep & ~once, keep & once
+            # Keep a scalar-only term in the element function when it shares a
+            # non-trivial unary op on a broadcast argument (e.g. log(scale))
+            # with the per-element terms: the op is still hoisted to pre[] once
+            # per call, while cse_regroup merges the pullback seeds so
+            # cancelling partials do not overflow separately into inf - inf.
+            if ek and ck:
+                ek_uops = {u for u in direct_unary_ops(ek) if (1 << u[2]) & scalars}
+                if ek_uops:
+                    for t in range(len(masks)):
+                        bit = 1 << t
+                        if (ck & bit) and masks[t] and (ek_uops & direct_unary_ops(bit)):
+                            ek |= bit
+                            ck &= ~bit
             etab[(keep, scalars)] = variant_of(ek, scalars) if ek else NONE
             ctab[(keep, scalars)] = variant_of(ck, full) if ck else NONE
             if ek:
