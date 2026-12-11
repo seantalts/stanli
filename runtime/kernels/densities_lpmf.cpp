@@ -671,7 +671,10 @@ void binomial_scalar_fwd(KernelCtx& ctx, const IntGroups& groups,
     const double la = stan::math::log_inv_logit(t);
     const double lb = stan::math::log1m_inv_logit(t);
     double logp = 0.0;
-    if (propto) {
+    if (propto || sum_n_i == 0 || sum_n_i == sum_N_i) {
+      // Every binomial_coefficient_log(Ni, ni) is identically 0 when all
+      // observations are all-failure or all-success, so aggregating counts
+      // preserves representable sums even when per-observation terms underflow.
       logp = binomial_logit_lik(sum_n, sum_fail, t, la, lb);
     } else if (use_fast_sum) {
       logp = norm->sum + binomial_logit_lik(sum_n, sum_fail, t, la, lb);

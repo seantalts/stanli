@@ -2414,6 +2414,25 @@ void test_lpmfs() {
                 rel_close(bl_u_vec.grad[0][0], want_mag, 1e-10) &&
                 rel_close(bl_u_vec.grad[0][1], want_mag, 1e-10),
             "binomial_logit deep-tail count-scaled vector: " + show(bl_u_vec));
+
+        // Aggregate across many observations whose individual terms underflow
+        // to 0 at t = 766, while the sum over M = 1,000,000 is representable.
+        constexpr int kM = 1000000;
+        const double want_agg =
+            std::exp(std::log((double)kM * (double)kBigN) - 766.0);
+        const std::vector<int32_t> id_agg = pack_two_int(
+            std::vector<int32_t>((size_t)kM, kBigN), false, {kBigN}, true);
+        for (bool propto : {false, true}) {
+          const Call bl_agg =
+              run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_agg, {{766.0}},
+                              DensityMode{1, false, propto});
+          check(bl_agg.error.empty() && bl_agg.lp < 0.0 &&
+                    bl_agg.grad[0][0] > 0.0 &&
+                    rel_close(bl_agg.lp, -want_agg, 1e-10) &&
+                    rel_close(bl_agg.grad[0][0], want_agg, 1e-10),
+                std::string("binomial_logit deep-tail aggregate p=") +
+                    std::to_string(propto) + ": " + show(bl_agg));
+        }
       }
 
       // Empty-input check order: valid empty inputs return 0, invalid
