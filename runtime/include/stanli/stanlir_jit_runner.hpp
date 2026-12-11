@@ -47,8 +47,8 @@ enum class JitMode : uint8_t {
 // a later evaluation. Inline: the thread that reached the count compiles it
 // before that run, so the run count alone decides which runs are native.
 // Both give the same bits (rust/stanli_jit/README.md). JitMode::Force,
-// solver callbacks and builds without background compiles (Windows,
-// WebAssembly, no JIT) always compile inline.
+// solver callbacks and builds without background compiles
+// (WebAssembly, no JIT) always compile inline.
 enum class JitCompile : uint8_t { Background, Inline };
 
 // The JitCompile of programs whose first runner is built after the call.

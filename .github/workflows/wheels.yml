@@ -665,6 +665,8 @@ jobs:
           # The BridgeStan transport: the manifest embedded in the data
           # argument, two models through the one dlopen'd runtime library.
           /tmp/wheeltest/bin/python tests/test_bridgestan_embed.py
+          # The wheel runs generated code, not only the interpreter.
+          /tmp/wheeltest/bin/python tests/test_wheel_jit.py
 
       # scipy is optional for the package, so it is installed only for these.
       - name: Laplace whitening and annotation tests
@@ -1580,12 +1582,16 @@ jobs:
         run: |
           export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
           ccache -z
-          # STANLI_ENABLE_JIT stays opt-in on Windows per CMakeLists.txt until
-          # Windows COFF prelinking is enabled; Rust + x86_64-pc-windows-gnu is
-          # installed above so the crate tests and JIT builds stay ready.
+          # The MSYS2 shell does not inherit the runner's PATH, so name
+          # rustup's directory. An explicit STANLI_ENABLE_JIT=ON makes a
+          # missing cargo an error instead of an interpreter-only wheel.
+          export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
+          cargo test --locked --manifest-path rust/stanli_jit/Cargo.toml \
+            --target x86_64-pc-windows-gnu
           cmake -B build-rel -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSTANLI_STAN_DENSITY_ORACLE=OFF \
             -DSTANLI_DEBUG_SWITCHES=OFF \
+            -DSTANLI_ENABLE_JIT=ON \
             -DSTANLI_RUST_TARGET=x86_64-pc-windows-gnu \
             -DSTANLI_EMBED_STANC=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
@@ -1632,6 +1638,8 @@ jobs:
           wheeltest\Scripts\pip install $whl.FullName
           wheeltest\Scripts\python tests\test_python.py
           wheeltest\Scripts\python tests\test_bridgestan_embed.py
+          # The wheel runs generated code, not only the interpreter.
+          wheeltest\Scripts\python tests\test_wheel_jit.py
 
       - name: Laplace whitening and annotation tests
         shell: pwsh

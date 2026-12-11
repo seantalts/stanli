@@ -240,8 +240,8 @@ std::unique_ptr<RunnerBackend> make_interp_backend(
     std::shared_ptr<const StanLirProgram> program);
 
 // Whether this build and process compile in the background
-// (JitCompile::Background): a JIT build on a platform other than Windows
-// and WebAssembly, in a process that can map executable memory.
+// (JitCompile::Background): a JIT build on a platform other than
+// WebAssembly, in a process that can map executable memory.
 bool background_jit_supported() noexcept;
 // Waits until the worker of this process runs no compile and has none
 // queued (or, while held, none that it may start).

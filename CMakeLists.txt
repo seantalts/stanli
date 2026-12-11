@@ -337,10 +337,11 @@ endif()
 # The Cranelift JIT (rust/stanli_jit, StanLIR milestone 0B): a Rust static
 # library behind the runtime's C ABI (rust/stanli_jit/include/stanli_jit.h, a
 # copy of runtime/include/stanli/stanli_jit.h, and stanli_jit_exec.h). The
-# browser builds have no JIT. On macOS and Linux it defaults to ON when cargo
-# and rustc are on the PATH and to OFF otherwise; on Windows it is opt-in. An
-# explicit -DSTANLI_ENABLE_JIT=ON without them is an error rather than a
-# silently different binary.
+# browser builds have no JIT. It defaults to ON when cargo and rustc are on
+# the PATH and to OFF otherwise. On Windows that default needs MinGW GCC
+# with GNU binutils (MSYS2 UCRT64) as well, the only Windows toolchain it
+# has been built and tested with. An explicit -DSTANLI_ENABLE_JIT=ON without
+# these is an error rather than a silently different binary.
 set(_stanli_jit_possible ON)
 if(EMSCRIPTEN OR STANLI_WASM_SIDE)
   set(_stanli_jit_possible OFF)
@@ -349,16 +350,43 @@ if(_stanli_jit_possible)
   find_program(STANLI_CARGO cargo)
   find_program(STANLI_RUSTC rustc)
 endif()
-set(_stanli_jit_default OFF)
-if(_stanli_jit_possible AND STANLI_CARGO AND STANLI_RUSTC AND NOT WIN32)
-  set(_stanli_jit_default ON)
+set(_stanli_jit_toolchain ON)
+if(WIN32 AND NOT (MINGW AND CMAKE_C_COMPILER_ID STREQUAL "GNU"))
+  set(_stanli_jit_toolchain OFF)
 endif()
-# Windows is opt-in until it has been built and tested: a runner's cargo
-# usually targets MSVC rather than MinGW, and the prelink step below needs
-# relocatable linking, which lld does not offer for COFF.
+# rustup's default host on Windows is MSVC, whose objects MinGW cannot link,
+# so a Windows build always names a MinGW triple.
+set(_stanli_jit_win_target "${STANLI_RUST_TARGET}")
+if(WIN32 AND NOT _stanli_jit_win_target
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
+  set(_stanli_jit_win_target x86_64-pc-windows-gnu)
+endif()
+set(_stanli_jit_default OFF)
 set(_stanli_jit_why "cargo/rustc not found; install Rust to build the Cranelift JIT")
-if(WIN32 AND STANLI_CARGO AND STANLI_RUSTC)
-  set(_stanli_jit_why "not yet supported on Windows by default; pass -DSTANLI_ENABLE_JIT=ON to try it")
+if(NOT _stanli_jit_toolchain)
+  set(_stanli_jit_why "on Windows the JIT is supported only with MinGW GCC and GNU binutils, such as MSYS2 UCRT64")
+elseif(_stanli_jit_possible AND STANLI_CARGO AND STANLI_RUSTC)
+  set(_stanli_jit_default ON)
+  if(WIN32)
+    # The default follows what this rustc can build: rustc prints where the
+    # triple's standard library would be, whether or not it is installed.
+    set(_stanli_jit_std "")
+    if(_stanli_jit_win_target)
+      execute_process(
+        COMMAND ${STANLI_RUSTC} --print target-libdir
+                --target ${_stanli_jit_win_target}
+        OUTPUT_VARIABLE _stanli_jit_std OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    endif()
+    if(NOT _stanli_jit_std OR NOT EXISTS "${_stanli_jit_std}")
+      set(_stanli_jit_default OFF)
+      if(_stanli_jit_win_target)
+        set(_stanli_jit_why "this rustc has no ${_stanli_jit_win_target} standard library; run `rustup target add ${_stanli_jit_win_target}`")
+      else()
+        set(_stanli_jit_why "no Rust target is known for ${CMAKE_SYSTEM_PROCESSOR} on Windows; set STANLI_RUST_TARGET")
+      endif()
+    endif()
+  endif()
 endif()
 # A value that this file chose (rather than the user) is re-derived on every
 # configure, so installing or removing cargo later changes the default.
@@ -378,6 +406,12 @@ elseif(STANLI_ENABLE_JIT AND NOT _stanli_jit_possible)
                   "turning it OFF")
   set(STANLI_ENABLE_JIT OFF CACHE BOOL
       "Build the Cranelift JIT (needs cargo and rustc)" FORCE)
+elseif(STANLI_ENABLE_JIT AND NOT _stanli_jit_toolchain)
+  message(FATAL_ERROR
+    "-DSTANLI_ENABLE_JIT=ON on Windows is supported only with MinGW GCC and "
+    "GNU binutils (for example MSYS2 UCRT64); the JIT has not been built or "
+    "tested with ${CMAKE_C_COMPILER_ID} (${CMAKE_C_COMPILER}). Use that "
+    "toolchain or configure with -DSTANLI_ENABLE_JIT=OFF.")
 elseif(STANLI_ENABLE_JIT AND NOT (STANLI_CARGO AND STANLI_RUSTC))
   message(FATAL_ERROR
     "-DSTANLI_ENABLE_JIT=ON needs cargo and rustc, which were not found "
@@ -408,6 +442,14 @@ if(STANLI_ENABLE_JIT)
       set(_stanli_rust_target aarch64-apple-darwin)
     endif()
   endif()
+  if(NOT _stanli_rust_target AND WIN32)
+    if(NOT _stanli_jit_win_target)
+      message(FATAL_ERROR "STANLI_ENABLE_JIT has no default Rust target for "
+        "${CMAKE_SYSTEM_PROCESSOR} on Windows. Set STANLI_RUST_TARGET or "
+        "configure with -DSTANLI_ENABLE_JIT=OFF.")
+    endif()
+    set(_stanli_rust_target ${_stanli_jit_win_target})
+  endif()
   set(_stanli_jit_cargo_dir ${CMAKE_BINARY_DIR}/rust)
   set(_stanli_jit_args build --release --locked
       --manifest-path ${_stanli_jit_dir}/Cargo.toml
@@ -434,9 +476,10 @@ if(STANLI_ENABLE_JIT)
   if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
     set(_stanli_jit_jobserver JOB_SERVER_AWARE TRUE)
   endif()
-  # Prelink the Rust archive into one object in which only the nine
+  # Prelink the Rust archive into one object in which only the ten
   # stanli_jit_* entry points of stanli_jit.h and stanli_jit_exec.h stay
-  # global. Rust's archive carries its own copies of C
+  # global (on Windows, keep the archive and rename every other global
+  # symbol; see below). Rust's archive carries its own copies of C
   # runtime helpers (compiler_builtins: __muldc3, __divdc3, ...). Linked
   # as-is, it comes before compiler-rt/libgcc on the link line, so the C++
   # runtime's complex arithmetic would silently switch to Rust's helpers.
@@ -483,17 +526,42 @@ if(STANLI_ENABLE_JIT)
     set(_stanli_jit_localize COMMAND ${CMAKE_OBJCOPY} ${_stanli_jit_keep}
         ${_stanli_jit_object})
   endif()
+  set(_stanli_jit_isolate
+      COMMAND ${_stanli_jit_prelink}
+      ${_stanli_jit_localize}
+      COMMAND ${CMAKE_COMMAND} -E rm -f ${_stanli_jit_final}
+      COMMAND ${CMAKE_AR} qc ${_stanli_jit_final} ${_stanli_jit_object}
+      COMMAND ${CMAKE_RANLIB} ${_stanli_jit_final})
+  set(_stanli_jit_isolate_deps)
+  if(WIN32)
+    # GNU ld's relocatable link is not usable for COFF, so Windows renames
+    # the archive's other global symbols instead
+    # (cmake/StanliJitCoffArchive.cmake has the reasons and the steps).
+    foreach(_tool NM OBJDUMP OBJCOPY)
+      if(NOT CMAKE_${_tool})
+        message(FATAL_ERROR "STANLI_ENABLE_JIT needs CMAKE_${_tool}")
+      endif()
+    endforeach()
+    list(TRANSFORM _stanli_jit_api PREPEND stanli_jit_
+         OUTPUT_VARIABLE _stanli_jit_api_names)
+    list(JOIN _stanli_jit_api_names "," _stanli_jit_api_names)
+    set(_stanli_jit_isolate_deps
+        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/StanliJitCoffArchive.cmake)
+    set(_stanli_jit_isolate COMMAND ${CMAKE_COMMAND}
+        -DSTANLI_NM=${CMAKE_NM} -DSTANLI_OBJDUMP=${CMAKE_OBJDUMP}
+        -DSTANLI_OBJCOPY=${CMAKE_OBJCOPY} -DSTANLI_AR=${CMAKE_AR}
+        -DSTANLI_RANLIB=${CMAKE_RANLIB} -DSTANLI_IN=${_stanli_jit_lib}
+        -DSTANLI_OUT=${_stanli_jit_final} -DSTANLI_WORK=${_stanli_jit_out}
+        -DSTANLI_API=${_stanli_jit_api_names}
+        -P ${_stanli_jit_isolate_deps})
+  endif()
   file(GLOB _stanli_jit_sources CONFIGURE_DEPENDS ${_stanli_jit_dir}/src/*.rs)
   add_custom_command(
     OUTPUT ${_stanli_jit_final}
     COMMAND ${STANLI_CARGO} ${_stanli_jit_config} ${_stanli_jit_args}
-    COMMAND ${_stanli_jit_prelink}
-    ${_stanli_jit_localize}
-    COMMAND ${CMAKE_COMMAND} -E rm -f ${_stanli_jit_final}
-    COMMAND ${CMAKE_AR} qc ${_stanli_jit_final} ${_stanli_jit_object}
-    COMMAND ${CMAKE_RANLIB} ${_stanli_jit_final}
+    ${_stanli_jit_isolate}
     DEPENDS ${_stanli_jit_sources} ${_stanli_jit_dir}/Cargo.toml
-            ${_stanli_jit_dir}/Cargo.lock
+            ${_stanli_jit_dir}/Cargo.lock ${_stanli_jit_isolate_deps}
     COMMENT "Building the Cranelift JIT (rust/stanli_jit) with cargo"
     ${_stanli_jit_jobserver}
     VERBATIM)
@@ -503,11 +571,16 @@ if(STANLI_ENABLE_JIT)
   # only libSystem, which every link has; cargo's native-static-libs list
   # adds iconv, which the prelinked object does not reference. Linux
   # unwinding comes from the C++ runtime's libgcc_eh, which stanli_shared
-  # already links statically.
+  # already links statically. The Windows list is the MinGW import
+  # libraries for the functions that the archive leaves undefined
+  # (`nm -u`) and the default libraries lack: bcryptprimitives has
+  # ProcessPrng, synchronization has WaitOnAddress, and ntdll has
+  # NtWriteFile and the Rtl unwind calls. Rust's native-static-libs adds
+  # userenv, ws2_32 and dbghelp, which the object does not reference.
   if(APPLE)
     set(_stanli_jit_native)
   elseif(WIN32)
-    set(_stanli_jit_native ws2_32 userenv bcrypt ntdll)
+    set(_stanli_jit_native bcryptprimitives synchronization ntdll)
   else()
     set(_stanli_jit_native dl pthread m)
   endif()
@@ -866,7 +939,7 @@ elseif(UNIX)
 endif()
 if(STANLI_ENABLE_JIT)
   # The archive holds one prelinked object in which every Rust and Cranelift
-  # symbol is already local. Its seven stanli_jit_* entry points, which
+  # symbol is already local. Its ten stanli_jit_* entry points, which
   # stanlir_jit_runner.cpp calls, match the stanli_* export pattern, so the
   # link hides them: ld64 loads the archive with -load_hidden, and ELF
   # linkers drop its symbols from the exports with --exclude-libs.
@@ -1897,8 +1970,9 @@ if(STANLI_FAST_TEST_TUS)
 endif()
 add_test(NAME test_capi COMMAND test_capi
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-# Unloading the library while its JIT worker compiles (dlclose, as R does).
-if(STANLI_ENABLE_JIT AND STANLI_EMBED_STANC AND NOT WIN32)
+# Unloading the library while its JIT worker compiles (dlclose or
+# FreeLibrary, as R does).
+if(STANLI_ENABLE_JIT AND STANLI_EMBED_STANC)
   add_executable(test_jit_unload tests/test_jit_unload.cpp)
   target_link_libraries(test_jit_unload PRIVATE ${CMAKE_DL_LIBS}
                         Threads::Threads)

@@ -4019,10 +4019,13 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
   w.u32((uint32_t)m.messages.size());
   for (const std::string& s : m.messages) w.str(s);
   // SLR1 v2: the message templates, by message index (zero chunks: none).
+  // Not a static: the JIT worker thread runs this, and registering a
+  // static's destructor while the process exits blocks on the C runtime's
+  // exit lock (stop_worker in stanlir_runner.cpp).
+  const MessageSpec no_spec;
   for (size_t k = 0; k < m.messages.size(); ++k) {
-    static const MessageSpec kNoSpec;
     const MessageSpec& spec =
-        k < m.message_specs.size() ? m.message_specs[k] : kNoSpec;
+        k < m.message_specs.size() ? m.message_specs[k] : no_spec;
     w.u8((uint8_t)spec.error);
     w.u32((uint32_t)spec.chunks.size());
     for (const std::string& c : spec.chunks) w.str(c);
