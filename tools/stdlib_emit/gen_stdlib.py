@@ -2246,10 +2246,50 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     return "\n".join(L) + "\n"
 
 
+def emit_family_core(fam, env, n_elems=128):
+    """Lower a canonical looped For(1, N) stdlib density through StanLIR-Core
+    and print 1-to-1 C++17 via core_cpp_printer.py."""
+    import core_cpp_printer
+    tool, manifest, work = env
+    args = fam["args"]
+    int_args = set(args[:fam["n_int"]])
+    decls_d = ["  int<lower=1> N;"] + [
+        f"  array[N] int {a};" for a in args if a in int_args]
+    decls_p = [f"  vector[N] {a};" for a in args if a not in int_args]
+    body = []
+    for cfn, cargs in fam["checks"]:
+        cins = ", ".join(f"{a}[n]" for a in cargs)
+        body.append(f"  for (n in 1:N) {cfn}({cins}, n);")
+    terms = " + ".join(
+        f"{tfn}({', '.join(f'{a}[n]' for a in targs)})"
+        for tfn, targs in fam["terms"])
+    body.append(f"  for (n in 1:N) target += {terms};")
+    stan = work / f"core_{fam['base']}.stan"
+    stan.write_text(
+        fam["functions"] + "\ndata {\n" + "\n".join(decls_d) +
+        "\n}\nparameters {\n" + "\n".join(decls_p) +
+        "\n}\nmodel {\n" + "\n".join(body) + "\n}\n")
+    sexp = work / f"core_{fam['base']}.sexp"
+    subprocess.run([str(tool), "--vectorize-loops", "off", "--output",
+                    str(sexp), str(stan)], check=True)
+    dj = work / f"core_{fam['base']}.json"
+    d = {"N": n_elems}
+    for a in args:
+        if a in int_args:
+            d[a] = [i % 2 for i in range(n_elems)]
+    dj.write_text(json.dumps(d))
+    text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
+                           "--messages", "--cse-regroup", "--adj-cells"],
+                          check=True, capture_output=True, text=True).stdout
+    return core_cpp_printer.print_core_cpp(text, fn_name=f"core_{fam['name']}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("build", type=pathlib.Path)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--core-printer", action="store_true",
+                    help="Emit 1-to-1 StanLIR-Core C++ via core_cpp_printer.py")
     ap.add_argument("families", nargs="*", type=pathlib.Path)
     a = ap.parse_args()
     manifest = a.build.resolve() / "execution_manifest"
@@ -2267,6 +2307,11 @@ def main():
     emitted_fams = []
     with tempfile.TemporaryDirectory() as tmp:
         env = (probe_tool(), manifest, pathlib.Path(tmp))
+        if a.core_printer:
+            for path in fams:
+                fam = parse_source(path, table)
+                print(emit_family_core(fam, env))
+            return 0
         for path in fams:
             fam = parse_source(path, table)
             lowered = {}
