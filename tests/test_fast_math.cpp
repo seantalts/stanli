@@ -163,11 +163,37 @@ void test_observations_collapse() {
   expect_true("fast collapsed gradient matches default", close(fast, slow));
 }
 
+// Unrolled scalar density runs that pass_collapse leaves uncollapsed must
+// still be rerolled in fast-math mode so downstream GLM fusion and the JIT
+// see the compact vector/rows form instead of thousands of scalar calls.
+void test_uncollapsed_densities_reroll() {
+  CompileOptions off, on;
+  on.fast_math = true;
+  const std::string stem = "tests/fixtures/partial_credit_glm_unrolled";
+  const DataMap data = DataMap::from_json(slurp(stem + ".json"));
+  const std::string mir = slurp(stem + ".mir");
+  CompiledModel slow_cm = compile_model(mir, data, 1, off);
+  CompiledModel fast_cm = compile_model(mir, data, 1, on);
+  expect_true(
+      "default rerolls and fuses unrolled categorical_lpmf",
+      count_opcode(slow_cm.program, OP_CATEGORICAL) == 0 &&
+          count_opcode(slow_cm.program, OP_CATEGORICAL_LOGIT_GLM_LPMF) > 0);
+  expect_true(
+      "fast rerolls and fuses uncollapsed categorical_lpmf",
+      count_opcode(fast_cm.program, OP_CATEGORICAL) == 0 &&
+          count_opcode(fast_cm.program, OP_CATEGORICAL_LOGIT_GLM_LPMF) > 0);
+  const Run slow = run("partial_credit_glm_unrolled", off);
+  const Run fast = run("partial_credit_glm_unrolled", on);
+  expect_true("fast uncollapsed reroll gradient matches default",
+              close(fast, slow));
+}
+
 }  // namespace
 
 int main() {
   test_active_duplicates_merge();
   test_shared_parameter_fuses();
   test_observations_collapse();
+  test_uncollapsed_densities_reroll();
   return finish("test_fast_math");
 }
