@@ -1348,6 +1348,117 @@ void test_adj_overwrite_and_definite_init_verify() {
   }
 }
 
+void test_ad_many_settles_inside_if_and_while() {
+  using namespace stanli::ir;
+
+  // 1. Broadcast of >= kFoldMinTerms elements inside an If branch triggers
+  //    ReverseAd::many(), which emits AdjZero(comp) inside that branch.
+  //    pending_ must settle inside the branch (and before entering the If) so
+  //    comp is never read at top level when the other branch executes.
+  for (bool joint : {true, false}) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId zero = b.constant(0.0);
+    const ValueId cond = b.cmp(CmpOp::Gt, x, zero);
+    const ValueId idx0 = b.constant_i32(0);
+
+    const RegionId body_r = b.current_region();
+    const RegionId rt{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    m.regions.emplace_back();
+
+    b.set_region(rt);
+    {
+      const ValueId big = b.broadcast(x, Type::vec(300));
+      const ValueId e = b.extract(big, {idx0});
+      b.emit(OpKind::Yield, 0, {e}, {});
+    }
+    b.set_region(RegionId{rt.v + 1});
+    {
+      const ValueId neg = b.unary(UnaryOp::Neg, x);
+      b.emit(OpKind::Yield, 0, {neg}, {});
+    }
+    b.set_region(body_r);
+    const ValueId res = b.new_value(Type::scalar());
+    b.emit(OpKind::If, 0, {cond}, {res}, 0, 0, 0, 2, rt);
+    b.target_add(res);
+
+    AdOptions opt;
+    opt.joint = joint;
+    const AdResult ad = build_reverse_ad(m, fn, opt);
+    const uint32_t chk_fn = joint ? ad.fwdbwd_fn : ad.bwd_fn;
+    const std::string tag = joint ? "joint" : "split";
+    expect_valid(m, IrStage::PostAD, "many() inside If (" + tag + ") PostAD");
+    bool has_comp = false;
+    for (uint32_t cc : m.functions[chk_fn].comp_cell) {
+      if (cc != kNone) has_comp = true;
+    }
+    expect(has_comp, "many() inside If (" + tag + ") allocated comp_cell");
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "many() inside If (" + tag + ") Core");
+  }
+
+  // 2. Broadcast of >= kFoldMinTerms elements inside a While body triggers
+  //    many() while loops_ is empty; pending_ must settle inside the While's
+  //    reverse For region so comp is never read after a 0-trip loop.
+  for (bool joint : {true, false}) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId zero = b.constant(0.0);
+    const ValueId one = b.constant(1.0);
+    const ValueId idx0 = b.constant_i32(0);
+
+    const RegionId body_r = b.current_region();
+    const RegionId rb{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    const RegionId ra{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+
+    const ValueId b_acc = b.new_value(Type::scalar());
+    m.region(rb).args = {b_acc};
+    b.set_region(rb);
+    {
+      const ValueId cond = b.cmp(CmpOp::Lt, b_acc, one);
+      b.emit(OpKind::Yield, 0, {cond, b_acc}, {});
+    }
+
+    const ValueId a_acc = b.new_value(Type::scalar());
+    m.region(ra).args = {a_acc};
+    b.set_region(ra);
+    {
+      const ValueId big = b.broadcast(x, Type::vec(300));
+      const ValueId e = b.extract(big, {idx0});
+      const ValueId next = b.binary(BinaryOp::Add, a_acc, one);
+      b.target_add(e);
+      b.emit(OpKind::Yield, 0, {next}, {});
+    }
+
+    b.set_region(body_r);
+    const ValueId out = b.new_value(Type::scalar());
+    b.emit(OpKind::While, 0, {zero}, {out}, 0, 0, 0, 2, rb);
+    b.target_add(out);
+
+    AdOptions opt;
+    opt.joint = joint;
+    const AdResult ad = build_reverse_ad(m, fn, opt);
+    const uint32_t chk_fn = joint ? ad.fwdbwd_fn : ad.bwd_fn;
+    const std::string tag = joint ? "joint" : "split";
+    expect_valid(m, IrStage::PostAD,
+                 "many() inside While (" + tag + ") PostAD");
+    bool has_comp = false;
+    for (uint32_t cc : m.functions[chk_fn].comp_cell) {
+      if (cc != kNone) has_comp = true;
+    }
+    expect(has_comp, "many() inside While (" + tag + ") allocated comp_cell");
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "many() inside While (" + tag + ") Core");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1363,6 +1474,7 @@ int main() {
   test_joint_fwdbwd_verify();
   test_inplace_kernel_adj_aliasing_verify();
   test_adj_overwrite_and_definite_init_verify();
+  test_ad_many_settles_inside_if_and_while();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

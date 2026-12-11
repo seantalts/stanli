@@ -3427,6 +3427,7 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
     release_defs(ops[k]);
   }
   flush_all_recips();
+  settle_all();
 }
 
 void ReverseAd::gen_op(OpId oi, ValueMap& map) {
@@ -4033,6 +4034,7 @@ void ReverseAd::gen_while(OpId oi, ValueMap& map) {
 }
 
 void ReverseAd::gen_if(OpId oi, ValueMap& map) {
+  settle_all();
   const Op op = m_.op(oi);
   ValueId c;
   if (push_flag_[oi.v]) {
