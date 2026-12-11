@@ -172,6 +172,28 @@ using PrologueFn = void (*)(const double* x, double* pre);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
 }
 
+// Unchecked (noexcept) 64-lane log1p and pow for FOR_BLOCK SIMD lowering.
+[[gnu::noinline]] inline void block_log1p_unchecked(const double* in,
+                                                    double* out,
+                                                    int nb) noexcept {
+#if defined(__x86_64__) && !defined(__AVX2__)
+  for (int i = 0; i < nb; ++i) out[i] = std::log1p(in[i]);
+#else
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).log1p();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
+#endif
+}
+
+[[gnu::noinline]] inline void block_pow(const double* a, const double* b,
+                                        double* out, int nb) noexcept {
+  for (int i = 0; i < nb; ++i) out[i] = std::pow(a[i], b[i]);
+}
+
 // Branchless log1p_exp of a block's lanes: fmax(x, 0) + log1p(exp(-fabs(x))),
 // keeping NaN and avoiding overflow on both tails.
 [[gnu::noinline]] inline void block_log1p_exp(const double* in, double* out,

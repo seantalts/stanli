@@ -256,6 +256,10 @@ JIT_FNS: Tuple[Tuple[int, str], ...] = (
     (45, "BULK_ADD_ADJ"),
     (46, "BULK_GATHER"),
     (47, "BULK_SCATTER_ADD"),
+    (48, "BLOCK_LOG"),
+    (49, "BLOCK_EXP"),
+    (50, "BLOCK_LOG1P"),
+    (51, "BLOCK_POW"),
 )
 
 # stanli_jit_special_id (stanli_jit.h).

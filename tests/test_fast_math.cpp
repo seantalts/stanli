@@ -29,6 +29,7 @@ struct Run {
   int bernoulli_in_loops = 0;
   int normal = 0;
   int normal_in_loops = 0;
+  int block_loops = 0;
   int quadratic = 0;
   double lp = 0;
   std::vector<double> grad;
@@ -52,6 +53,8 @@ Run run(const std::string& name, const CompileOptions& options) {
   r.normal = count_opcode(cm.program, OP_NORMAL_LPDF);
   r.normal_in_loops =
       testutil::count_direct_calls(cm.program, OP_NORMAL_LPDF).inside;
+  for (const ir::Op& o : testutil::direct_ops(cm.program))
+    if (o.kind == ir::OpKind::For && (o.law & ir::kForBlock)) ++r.block_loops;
   r.quadratic = count_opcode(cm.program, OP_LINEAR_GAUSSIAN_LPDF);
   Executor ex(std::move(cm.program));
   const int64_t n = ex.n_params();
@@ -122,8 +125,9 @@ void test_active_duplicates_merge() {
 }
 
 // The fusion on its own. The default tier vectorizes the loop into one
-// call (pass_vectorize_for_interp), whose gradient agrees with Stan Math's
-// loop of scalar calls on vars. Fast
+// call (pass_vectorize_for_interp), which pass_fuse_producer_density then
+// fuses with the mu * x[n] + mu producer into one block loop whose gradient
+// agrees with Stan Math's loop of scalar calls on vars. Fast
 // mode unrolls the small density loop (pass_unroll_density_loops) for the
 // observation collapse, which test_observations_collapse checks; with the
 // collapse switched off, its gradient still agrees.
@@ -137,8 +141,9 @@ void test_shared_parameter_fuses() {
   const Run fast = run("fast_math_shared", on);
   test_unsetenv("STANLI_NO_COLLAPSE");
   expect_true("default options match explicit false", same_bits(base, slow));
-  expect_true("default fuses the loop",
-              slow.normal == 1 && slow.normal_in_loops == 0);
+  expect_true("default fuses the loop", slow.normal == 0 &&
+                                            slow.normal_in_loops == 0 &&
+                                            slow.block_loops >= 1);
   expect_true("default fused gradient matches Stan Math",
               close(slow, shared_reference()));
   expect_true("fast gradient without the collapse matches default",
@@ -158,6 +163,9 @@ void test_observations_collapse() {
   on.fast_math = true;
   const Run slow = run("fast_math_shared", off);
   const Run fast = run("fast_math_shared", on);
+  expect_true(
+      "default fuses the loop into block loops",
+      slow.normal == 0 && slow.normal_in_loops == 0 && slow.block_loops >= 1);
   expect_true("default has no quadratic form", slow.quadratic == 0);
   expect_true("fast collapses the fused density",
               fast.normal == 0 && fast.quadratic == 1);

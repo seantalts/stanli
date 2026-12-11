@@ -3088,6 +3088,702 @@ void test_deferred_adj_zero_and_overwrite() {
   }
 }
 
+void test_block_for_fail_lane() {
+  // stanli-hqn.30: when a lane fails (Reject) mid-block in exec_block_for,
+  // later lanes' TargetAdd terms must NOT be added to frame.lp, while pre-fail
+  // TargetAdd terms of earlier lanes (and the failing lane itself) ARE added,
+  // matching scalar trip-order and JIT semantics bit-for-bit.
+  auto run_case = [&](const char* label, bool target_before_reject,
+                      double expected_lp) {
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    b.for_loop(b.constant_i32(0), b.constant_i32(15), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId fi = b.cast(CastOp::ToF64, iv);
+                 if (target_before_reject) {
+                   b.target_add(b.binary(BinaryOp::Add, b.constant(10.0), fi));
+                 }
+                 const ValueId bad = b.cmp(CmpOp::Eq, iv, b.constant_i32(5));
+                 b.if_else(
+                     bad,
+                     [&] {
+                       b.reject("lane 5 reject", {x});
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 b.target_add(b.binary(BinaryOp::Add, b.constant(100.0), fi));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+      if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+
+    auto r_interp = runner(*M);
+    const double pt = 1.0;
+    expect_true(std::string(label) + " interp throws",
+                throws<std::domain_error>([&] { r_interp->forward(&pt); },
+                                          "lane 5 reject"));
+    const double lp_i = r_interp->frame().lp;
+    expect_true(std::string(label) + " interp lp matches expected (" +
+                    std::to_string(lp_i) + " vs " +
+                    std::to_string(expected_lp) + ")",
+                std::memcmp(&lp_i, &expected_lp, sizeof(double)) == 0);
+
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M->ad.fwd_fn;
+      e.bwd = M->ad.bwd_fn;
+      auto code = JitRunner::compile(M->m, e, pol, label);
+      expect_true(std::string(label) + " JIT compiles",
+                  code && code->compiled());
+      auto r_jit = runner(*M);
+      r_jit->set_jit(code);
+      expect_true(std::string(label) + " JIT throws",
+                  throws<std::domain_error>([&] { r_jit->forward(&pt); },
+                                            "lane 5 reject"));
+      const double lp_j = r_jit->frame().lp;
+      expect_true(std::string(label) + " interp lp bits match JIT (" +
+                      std::to_string(lp_i) + " vs " + std::to_string(lp_j) +
+                      ")",
+                  std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+    }
+  };
+  // Lanes 0..4 add 100+i -> 5*100 + 10 = 510.0; lanes 5..15 do not.
+  run_case("block_fail_after_only", false, 510.0);
+  // Lanes 0..4 add (10+i)+(100+i) = 570.0; lane 5 adds (10+5) = 15.0 before
+  // rejecting; total = 585.0.
+  run_case("block_fail_before_and_after", true, 585.0);
+
+  // Must-Fix #11: failing lane after a block transcendental (log) must leave
+  // bit-exact frame.lp across interpreter and JIT (cold scalar replay).
+  {
+    constexpr int N = 64;
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 const ValueId bad = b.cmp(CmpOp::Eq, iv, b.constant_i32(3));
+                 b.if_else(
+                     bad,
+                     [&] {
+                       b.reject("lane 3 log reject", {xi});
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 b.target_add(b.unary(UnaryOp::Log, xi));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+      if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+
+    std::vector<double> pt(N);
+    for (int k = 0; k < N; ++k) pt[k] = 0.37 + 0.13 * k;
+    auto r_interp = runner(*M);
+    expect_true("block_fail_after_log interp throws",
+                throws<std::domain_error>([&] { r_interp->forward(pt.data()); },
+                                          "lane 3 log reject"));
+    const double lp_i = r_interp->frame().lp;
+    const double expected = std::log(pt[0]) + std::log(pt[1]) + std::log(pt[2]);
+    expect_true("block_fail_after_log interp matches scalar libm",
+                std::memcmp(&lp_i, &expected, sizeof(double)) == 0);
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M->ad.fwd_fn;
+      e.bwd = M->ad.bwd_fn;
+      auto code = JitRunner::compile(M->m, e, pol, "block_fail_after_log");
+      expect_true("block_fail_after_log JIT compiles",
+                  code && code->compiled());
+      auto r_jit = runner(*M);
+      r_jit->set_jit(code);
+      expect_true("block_fail_after_log JIT throws",
+                  throws<std::domain_error>([&] { r_jit->forward(pt.data()); },
+                                            "lane 3 log reject"));
+      const double lp_j = r_jit->frame().lp;
+      expect_true("block_fail_after_log interp==JIT bits",
+                  std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+    }
+  }
+}
+
+// The second review of the FOR_BLOCK SIMD schedules: the interpreter and the
+// JIT must make the same block-math choice and keep the scalar loop's tape.
+void test_block_simd_parity() {
+  const auto mark_blocks = [](Model& M, uint32_t fn) {
+    for (OpId oi : M.m.region(M.m.functions[fn].body).ops)
+      if (M.m.op(oi).kind == OpKind::For) M.m.or_op_law(oi, kForBlock);
+  };
+  const auto jit_runner = [&](Model& M, uint32_t fwd, uint32_t bwd,
+                              const char* label) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = fwd;
+    e.bwd = bwd;
+    auto code = JitRunner::compile(M.m, e, pol, label);
+    expect_true(std::string(label) + " JIT compiles", code && code->compiled());
+    auto r = runner(M);
+    r->set_jit(code);
+    return r;
+  };
+  const auto same_bits = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof(double)) == 0;
+  };
+
+  // 1. A branch bit pushed per trip (kIfPushBit) inside a block loop with
+  //    block math: 130 trips push 130 bits, and a loop failing at trip 70
+  //    pushes the scalar loop's 71 (the interpreter replays the failing
+  //    block, dropping the bits the block pushed), in both engines.
+  for (const int fail_at : {-1, 70}) {
+    constexpr int N = 130;
+    const std::string tag =
+        std::string("push_bit_block ") + (fail_at < 0 ? "ok" : "fail");
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId mu = b.param(Type::scalar());
+    const ValueId x = b.param(Type::vec(N));
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(N - 1), {},
+        [&](ValueId iv, const std::vector<ValueId>&) {
+          const ValueId xi = b.extract(x, {iv});
+          const ValueId cond = b.cmp(CmpOp::Gt, xi, b.constant(1.0));
+          const auto t = b.if_else(
+              cond,
+              [&] {
+                return std::vector<ValueId>{b.binary(BinaryOp::Mul, xi, mu)};
+              },
+              [&] { return std::vector<ValueId>{mu}; });
+          const ValueId bad = b.cmp(CmpOp::Lt, xi, b.constant(0.0));
+          b.if_else(
+              bad,
+              [&] {
+                b.reject("push_bit reject", {xi});
+                return std::vector<ValueId>{};
+              },
+              [&] { return std::vector<ValueId>{}; });
+          b.target_add(b.unary(UnaryOp::Log, t[0]));
+          return std::vector<ValueId>{};
+        });
+    mark_blocks(*M, M->lp);
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+    // The forward loop's If keeps its branch for the reverse sweep.
+    int pushes = 0;
+    for (OpId oi : M->m.region(M->m.functions[M->ad.fwd_fn].body).ops) {
+      const auto lo = M->m.op(oi);
+      if (lo.kind != OpKind::For) continue;
+      expect_true(tag + " loop is a block loop", (lo.law & kForBlock) != 0);
+      for (OpId bi : M->m.region(lo, 0).ops) {
+        const auto x_op = M->m.op(bi);
+        if (x_op.kind == OpKind::If && x_op.n_out > 0) {
+          M->m.or_op_law(bi, kIfPushBit);
+          ++pushes;
+        }
+      }
+    }
+    expect_true(tag + " one value If pushes its bit", pushes == 1);
+
+    std::vector<double> pt(N + 1);
+    pt[0] = 0.7;
+    for (int k = 0; k < N; ++k) pt[k + 1] = 0.5 + 0.0125 * k;
+    if (fail_at >= 0) pt[fail_at + 1] = -1.0;
+    const int64_t want = fail_at < 0 ? N : fail_at + 1;
+    auto r_i = runner(*M);
+    std::unique_ptr<InterpRunner> r_j;
+    if (jit_available())
+      r_j = jit_runner(*M, M->ad.fwd_fn, M->ad.bwd_fn, tag.c_str());
+    for (InterpRunner* r : {r_i.get(), r_j.get()}) {
+      if (!r) continue;
+      const std::string who = tag + (r == r_i.get() ? " interp" : " JIT");
+      if (fail_at < 0) {
+        r->forward(pt.data());
+      } else {
+        expect_true(who + " throws",
+                    throws<std::domain_error>([&] { r->forward(pt.data()); },
+                                              "push_bit reject"));
+      }
+      expect_true(who + " bit_top " + std::to_string(r->frame().tape.bit_top),
+                  r->frame().tape.bit_top == want);
+    }
+    if (r_j) {
+      expect_true(tag + " interp lp bits == JIT",
+                  same_bits(r_i->frame().lp, r_j->frame().lp));
+      if (fail_at < 0) {
+        std::vector<double> g_i(N + 1), g_j(N + 1);
+        r_i->backward(g_i.data());
+        r_j->backward(g_j.data());
+        expect_true(tag + " grad bits == JIT",
+                    std::memcmp(g_i.data(), g_j.data(),
+                                g_i.size() * sizeof(double)) == 0);
+      }
+    }
+  }
+
+  // 2. Block math of a scalar from outside the loop: the interpreter takes
+  //    scalar libm lane by lane, and the JIT must too (one call, broadcast),
+  //    not stdlib::block_log on a broadcast tile.
+  for (const UnaryOp u : {UnaryOp::Log, UnaryOp::Exp, UnaryOp::Log1p}) {
+    constexpr int N = 64;
+    const std::string tag =
+        std::string("outer_scalar_block_math ") + unary_op_name(u);
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId s = b.param(Type::scalar(), true, false);
+    const ValueId x = b.param(Type::vec(N), true, false);
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 // A lane-local log keeps the loop on the block-math path.
+                 const ValueId xi = b.extract(x, {iv});
+                 b.target_add(b.unary(UnaryOp::Log, xi));
+                 b.target_add(b.unary(u, s));
+                 return std::vector<ValueId>{};
+               });
+    mark_blocks(*M, M->lp);
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+    std::vector<double> pt(N + 1);
+    pt[0] = 0.02096;
+    for (int k = 0; k < N; ++k) pt[k + 1] = 0.37 + 0.13 * k;
+    auto r_i = runner(*M);
+    const double lp_i = r_i->forward(pt.data());
+    if (jit_available()) {
+      auto r_j = jit_runner(*M, M->ad.fwd_fn, M->ad.bwd_fn, tag.c_str());
+      const double lp_j = r_j->forward(pt.data());
+      expect_true(tag + " interp lp bits == JIT (" + std::to_string(lp_i) +
+                      " vs " + std::to_string(lp_j) + ")",
+                  same_bits(lp_i, lp_j));
+    }
+  }
+
+  // 3. A fused forward+reverse block loop whose adjoints add to a scalar
+  //    cell from outside the loop (an outer AdjAccum::Whole shadow) next to
+  //    block math: both engines must choose block math alike.
+  {
+    constexpr int N = 128;
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId mu = b.param(Type::scalar());
+    const ValueId x = b.param(Type::vec(N));
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 const ValueId l = b.unary(UnaryOp::Log, xi);
+                 const ValueId m2 = b.cast(CastOp::ToF64, mu);
+                 b.target_add(b.binary(BinaryOp::Add, l, m2));
+                 return std::vector<ValueId>{};
+               });
+    mark_blocks(*M, M->lp);
+    AdOptions jopt;
+    jopt.joint = true;
+    M->ad = build_reverse_ad(M->m, M->lp, jopt);
+    lower_to_core(M->m);
+    int outer_whole = 0;
+    for (OpId oi : M->m.region(M->m.functions[M->ad.fwdbwd_fn].body).ops) {
+      const auto lo = M->m.op(oi);
+      if (lo.kind != OpKind::For || !(lo.law & kForBlock)) continue;
+      const Region& body = M->m.region(lo, 0);
+      std::vector<uint32_t> defined;
+      for (ValueId a : body.args) defined.push_back(a.v);
+      for (OpId bi : body.ops) {
+        const auto y = M->m.op(bi);
+        for (int k = 0; k < y.n_out; ++k) defined.push_back(M->m.out(y, k).v);
+      }
+      for (OpId bi : body.ops) {
+        const auto y = M->m.op(bi);
+        if (y.kind == OpKind::AdjAccum && (AdjMode)y.sub == AdjMode::Whole &&
+            std::find(defined.begin(), defined.end(), M->m.in(y, 0).v) ==
+                defined.end())
+          ++outer_whole;
+      }
+    }
+    expect_true("outer_whole_block_math has an outer AdjAccum::Whole",
+                outer_whole > 0);
+    std::vector<double> pt(N + 1);
+    pt[0] = 0.0;
+    for (int k = 0; k < N; ++k) pt[k + 1] = 0.02096;
+    auto r_i = runner(*M);
+    std::vector<double> g_i(N + 1), g_j(N + 1);
+    const double lp_i = r_i->gradient(pt.data(), 1.0, g_i.data());
+    if (jit_available()) {
+      auto r_j = jit_runner(*M, M->ad.fwdbwd_fn, kNone, "outer_whole");
+      const double lp_j = r_j->gradient(pt.data(), 1.0, g_j.data());
+      expect_true("outer_whole_block_math interp lp bits == JIT (" +
+                      std::to_string(lp_i) + " vs " + std::to_string(lp_j) +
+                      ")",
+                  same_bits(lp_i, lp_j));
+      expect_true("outer_whole_block_math grad bits == JIT",
+                  std::memcmp(g_i.data(), g_j.data(),
+                              g_i.size() * sizeof(double)) == 0);
+    }
+  }
+
+  // 4. R3 Must-Fix #1: when block math triggers a speculative failure (here
+  //    indexing a 1-element vector with 2 * (log(x) != scalar_log_constant))
+  //    but scalar replay succeeds, the interpreter must continue execution
+  //    instead of returning failure with no stored exception.
+  for (const int N : {64, 128}) {
+    const std::string tag = "scalar_replay_succeeds N=" + std::to_string(N);
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N), true, false);
+    const ValueId a = b.param(Type::vec(1), true, false);
+    const double scalar_log = std::log(0.02096);
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(N - 1), {},
+        [&](ValueId iv, const std::vector<ValueId>&) {
+          const ValueId xi = b.extract(x, {iv});
+          const ValueId lx = b.unary(UnaryOp::Log, xi);
+          const ValueId ne = b.cmp(CmpOp::Ne, lx, b.constant(scalar_log));
+          const ValueId idx = b.binary(BinaryOp::Mul, b.constant(2.0), ne);
+          const ValueId v = b.extract(a, {idx});
+          b.target_add(b.binary(BinaryOp::Add, v, lx));
+          return std::vector<ValueId>{};
+        });
+    mark_blocks(*M, M->lp);
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+    std::vector<double> pt(N + 1, 0.02096);
+    pt[N] = 1.0;
+    auto r_i = runner(*M);
+    const double lp_i = r_i->forward(pt.data());
+    if (jit_available()) {
+      auto r_j = jit_runner(*M, M->ad.fwd_fn, M->ad.bwd_fn, tag.c_str());
+      const double lp_j = r_j->forward(pt.data());
+      expect_true(tag + " interp lp bits == JIT (" + std::to_string(lp_i) +
+                      " vs " + std::to_string(lp_j) + ")",
+                  same_bits(lp_i, lp_j));
+    }
+  }
+
+  // 5. R3 Must-Fix #2: valid wrapped affine index (iv = INT_MIN..INT_MIN+63,
+  //    IAdd(iv, INT_MIN) -> 0..63) alongside block math must select the exact
+  //    same math schedule in interpreter and JIT.
+  {
+    constexpr int N = 64;
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N), true, false);
+    const int32_t imin = std::numeric_limits<int32_t>::min();
+    b.for_loop(b.constant_i32(imin), b.constant_i32(imin + N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId idx =
+                     b.binary(BinaryOp::IAdd, iv, b.constant_i32(imin));
+                 const ValueId xi = b.extract(x, {idx});
+                 b.target_add(b.unary(UnaryOp::Log, xi));
+                 return std::vector<ValueId>{};
+               });
+    mark_blocks(*M, M->lp);
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+    std::vector<double> pt(N, 0.02096);
+    auto r_i = runner(*M);
+    const double lp_i = r_i->forward(pt.data());
+    if (jit_available()) {
+      auto r_j = jit_runner(*M, M->ad.fwd_fn, M->ad.bwd_fn, "wrapped_affine");
+      const double lp_j = r_j->forward(pt.data());
+      expect_true("wrapped_affine_block_math interp lp bits == JIT (" +
+                      std::to_string(lp_i) + " vs " + std::to_string(lp_j) +
+                      ")",
+                  same_bits(lp_i, lp_j));
+    }
+  }
+
+  // 6. R3 Must-Fix #3: false kCompensated SelectRoute targeting an outer cell
+  //    with -0.0 adjoint and -0.0 compensation must preserve both -0.0 bits in
+  //    both interpreter and JIT (reg-fused and SoA).
+  for (const bool force_soa : {false, true}) {
+    constexpr int N = 64;
+    const std::string tag = std::string("select_route_comp_neg_zero soa=") +
+                            (force_soa ? "1" : "0");
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    const ValueId acc = b.param(Type::scalar());
+    const ValueId acc_comp = b.param(Type::scalar());
+    const ValueId zero = b.constant(0.0);
+    const ValueId one = b.constant(1.0);
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 if (force_soa) (void)b.unary(UnaryOp::Log, one);
+                 const ValueId xi = b.extract(x, {iv});
+                 const ValueId cond = b.cmp(CmpOp::Lt, xi, zero);
+                 b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::SelectRoute,
+                        {acc, cond, xi}, {}, 1, 0, kCompensated);
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    Function& fn = m.functions[fn_idx];
+    fn.val_to_adj_cell.assign(m.types.size(), kNone);
+    fn.val_to_adj_cell[acc.v] = 0;
+    fn.val_to_adj_cell[acc_comp.v] = 1;
+    fn.adj_cell_offset = {0, 1};
+    fn.comp_cell = {1, kNone};
+    fn.n_adj_cells = 2;
+    fn.n_adj = 2;
+    layout_values(m);
+
+    std::vector<double> vals_i((size_t)m.n_vals, 0.0);
+    for (int k = 0; k < N; ++k)
+      vals_i[(size_t)m.val_offset[x.v] + (size_t)k] = 1.0 + k;
+    std::vector<double> adj_i(2, -0.0);
+    IrFrame fi;
+    fi.vals = vals_i.data();
+    fi.n_vals = m.n_vals;
+    fi.adj = adj_i.data();
+    fi.n_adj = fn.n_adj;
+    fi.pool = m.pool.data();
+    fi.fns = stanli_jit_default_fns();
+    expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
+    expect_true(tag + " interp adj == -0.0", same_bits(adj_i[0], -0.0));
+    expect_true(tag + " interp comp == -0.0", same_bits(adj_i[1], -0.0));
+
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = fn_idx;
+      auto code = JitRunner::compile(m, e, pol, tag.c_str());
+      expect_true(tag + " JIT compiles", code && code->compiled());
+      std::vector<double> vals_j = vals_i;
+      std::vector<double> adj_j(2, -0.0);
+      IrFrame fj;
+      fj.vals = vals_j.data();
+      fj.n_vals = m.n_vals;
+      fj.adj = adj_j.data();
+      fj.n_adj = fn.n_adj;
+      fj.pool = m.pool.data();
+      fj.fns = stanli_jit_default_fns();
+      expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
+      expect_true(tag + " JIT adj == -0.0", same_bits(adj_j[0], -0.0));
+      expect_true(tag + " JIT comp == -0.0", same_bits(adj_j[1], -0.0));
+    }
+  }
+
+  // 7. R3 Should-Fix: outer kAdjOverwrite of 1 over 64 trips starting at 5
+  //    must leave 1 (not 69) in both interpreter and JIT.
+  {
+    constexpr int N = 64;
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId acc = b.param(Type::scalar());
+    const ValueId one = b.constant(1.0);
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {acc, one},
+                        {}, 0, 0, kAdjOverwrite);
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    Function& fn = m.functions[fn_idx];
+    fn.val_to_adj_cell.assign(m.types.size(), kNone);
+    fn.val_to_adj_cell[acc.v] = 0;
+    fn.adj_cell_offset = {0};
+    fn.n_adj_cells = 1;
+    fn.n_adj = 1;
+    layout_values(m);
+
+    std::vector<double> vals_i((size_t)m.n_vals, 0.0);
+    std::vector<double> adj_i = {5.0};
+    IrFrame fi;
+    fi.vals = vals_i.data();
+    fi.n_vals = m.n_vals;
+    fi.adj = adj_i.data();
+    fi.n_adj = fn.n_adj;
+    fi.pool = m.pool.data();
+    fi.fns = stanli_jit_default_fns();
+    expect_true("outer_overwrite interp rc == 0",
+                interpret(m, fn_idx, fi) == 0);
+    expect_true("outer_overwrite interp adj == 1", adj_i[0] == 1.0);
+
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = fn_idx;
+      auto code = JitRunner::compile(m, e, pol, "outer_overwrite");
+      expect_true("outer_overwrite JIT compiles", code && code->compiled());
+      std::vector<double> vals_j = vals_i;
+      std::vector<double> adj_j = {5.0};
+      IrFrame fj;
+      fj.vals = vals_j.data();
+      fj.n_vals = m.n_vals;
+      fj.adj = adj_j.data();
+      fj.n_adj = fn.n_adj;
+      fj.pool = m.pool.data();
+      fj.fns = stanli_jit_default_fns();
+      expect_true("outer_overwrite JIT rc == 0", code->run(m, fn_idx, fj) == 0);
+      expect_true("outer_overwrite JIT adj == 1", adj_j[0] == 1.0);
+    }
+  }
+
+  // 8. R3 Should-Fix: two local values sharing one adjoint cell receiving 1
+  //    and 2 per trip over 64 trips must sum to 192 (not 64) in both
+  //    interpreter and JIT.
+  {
+    constexpr int N = 64;
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    const ValueId one = b.constant(1.0);
+    const ValueId two = b.constant(2.0);
+    ValueId z1{}, z2{};
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(N - 1), {},
+        [&](ValueId iv, const std::vector<ValueId>&) {
+          const ValueId xi = b.extract(x, {iv});
+          z1 = b.binary(BinaryOp::Add, xi, one);
+          z2 = b.binary(BinaryOp::Add, xi, two);
+          b.emit(OpKind::AdjZero, 0, {z1}, {});
+          b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {z1, one}, {});
+          b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {z2, two}, {});
+          b.target_add(b.emit1(OpKind::AdjRead, 0, {z1}, Type::scalar()));
+          return std::vector<ValueId>{};
+        });
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    Function& fn = m.functions[fn_idx];
+    fn.val_to_adj_cell.assign(m.types.size(), kNone);
+    fn.val_to_adj_cell[z1.v] = 0;
+    fn.val_to_adj_cell[z2.v] = 0;
+    fn.adj_cell_offset = {0};
+    fn.n_adj_cells = 1;
+    fn.n_adj = 1;
+    layout_values(m);
+
+    std::vector<double> vals_i((size_t)m.n_vals, 0.0);
+    for (int k = 0; k < N; ++k)
+      vals_i[(size_t)m.val_offset[x.v] + (size_t)k] = (double)k;
+    std::vector<double> adj_i(1, 0.0);
+    IrFrame fi;
+    fi.vals = vals_i.data();
+    fi.n_vals = m.n_vals;
+    fi.adj = adj_i.data();
+    fi.n_adj = fn.n_adj;
+    fi.pool = m.pool.data();
+    fi.fns = stanli_jit_default_fns();
+    expect_true("local_alias interp rc == 0", interpret(m, fn_idx, fi) == 0);
+    expect_true("local_alias interp lp == 192", fi.lp == 192.0);
+
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = fn_idx;
+      auto code = JitRunner::compile(m, e, pol, "local_alias");
+      expect_true("local_alias JIT compiles", code && code->compiled());
+      std::vector<double> vals_j = vals_i;
+      std::vector<double> adj_j(1, 0.0);
+      IrFrame fj;
+      fj.vals = vals_j.data();
+      fj.n_vals = m.n_vals;
+      fj.adj = adj_j.data();
+      fj.n_adj = fn.n_adj;
+      fj.pool = m.pool.data();
+      fj.fns = stanli_jit_default_fns();
+      expect_true("local_alias JIT rc == 0", code->run(m, fn_idx, fj) == 0);
+      expect_true("local_alias JIT lp == 192", fj.lp == 192.0);
+    }
+  }
+
+  // 8. Multi-element outer cell overlapping a local scalar cell (dst len 2 at
+  //    offset 0..1 overlapping local z len 1 at offset 0) must fall back to
+  //    scalar execution in exec_block_for and agree with JIT (lp == 64,
+  //    adj == [1, 64, 0]).
+  {
+    constexpr int N = 64;
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    const ValueId dst = b.param(Type::vec(2));
+    const ValueId one = b.constant(1.0);
+    ValueId z{}, q{};
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 z = b.binary(BinaryOp::Add, xi, one);
+                 q = b.binary(BinaryOp::Add, xi, one);
+                 b.emit(OpKind::AdjZero, 0, {z}, {});
+                 b.emit(OpKind::AdjZero, 0, {q}, {});
+                 b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {dst, one},
+                        {});
+                 b.target_add(b.emit1(OpKind::AdjRead, 0, {z}, Type::scalar()));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    Function& fn = m.functions[fn_idx];
+    fn.val_to_adj_cell.assign(m.types.size(), kNone);
+    fn.val_to_adj_cell[z.v] = 0;
+    fn.val_to_adj_cell[dst.v] = 1;
+    fn.val_to_adj_cell[q.v] = 2;
+    fn.adj_cell_offset = {0, 0, 2};
+    fn.n_adj_cells = 3;
+    fn.n_adj = 3;
+    layout_values(m);
+
+    std::vector<double> vals_i((size_t)m.n_vals, 0.0);
+    std::vector<double> adj_i(3, 0.0);
+    IrFrame fi;
+    fi.vals = vals_i.data();
+    fi.n_vals = m.n_vals;
+    fi.adj = adj_i.data();
+    fi.n_adj = fn.n_adj;
+    fi.pool = m.pool.data();
+    fi.fns = stanli_jit_default_fns();
+    expect_true("multi_elem_local_overlap interp rc == 0",
+                interpret(m, fn_idx, fi) == 0);
+    expect_true("multi_elem_local_overlap interp lp == 64", fi.lp == 64.0);
+    expect_true("multi_elem_local_overlap interp adj",
+                adj_i[0] == 1.0 && adj_i[1] == 64.0 && adj_i[2] == 0.0);
+
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = fn_idx;
+      auto code = JitRunner::compile(m, e, pol, "multi_elem_local_overlap");
+      expect_true("multi_elem_local_overlap JIT compiles",
+                  code && code->compiled());
+      std::vector<double> vals_j = vals_i;
+      std::vector<double> adj_j(3, 0.0);
+      IrFrame fj;
+      fj.vals = vals_j.data();
+      fj.n_vals = m.n_vals;
+      fj.adj = adj_j.data();
+      fj.n_adj = fn.n_adj;
+      fj.pool = m.pool.data();
+      fj.fns = stanli_jit_default_fns();
+      expect_true("multi_elem_local_overlap JIT rc == 0",
+                  code->run(m, fn_idx, fj) == 0);
+      expect_true("multi_elem_local_overlap JIT lp == 64", fj.lp == 64.0);
+      expect_true("multi_elem_local_overlap JIT adj",
+                  adj_j[0] == 1.0 && adj_j[1] == 64.0 && adj_j[2] == 0.0);
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -3121,6 +3817,8 @@ int main() {
       {"activity_primal_reads_and_inplace_linear_adj",
        test_activity_primal_reads_and_inplace_linear_adj},
       {"deferred_adj_zero_and_overwrite", test_deferred_adj_zero_and_overwrite},
+      {"block_for_fail_lane", test_block_for_fail_lane},
+      {"block_simd_parity", test_block_simd_parity},
   };
   for (const auto& c : cases) {
     const int before = failures;
