@@ -332,9 +332,14 @@ namespace stanli {
 // Densities whose scalar (N == 1) calls inline into High-stage StanLIR from
 // runtime/stdlib/<base>.stan while N > 1 calls keep their existing kernels
 // (e.g. hand-fused SIMD kernels).
-#define STANLI_STDLIB_INLINE_ONLY_LIST(X) \
-  X(OP_NORMAL_LPDF, normal_lpdf, 3)       \
-  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1)
+#define STANLI_STDLIB_INLINE_ONLY_LIST(X)   \
+  X(OP_NORMAL_LPDF, normal_lpdf, 3)         \
+  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1) \
+  X(OP_STUDENT_T_LPDF, student_t_lpdf, 4)   \
+  X(OP_GAMMA_LPDF, gamma_lpdf, 3)           \
+  X(OP_BETA_LPDF, beta_lpdf, 3)             \
+  X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3)   \
+  X(OP_CAUCHY_LPDF, cauchy_lpdf, 3)
 
 // For each standard-library density: where Stan Math runs its argument
 // checks relative to its early returns of 0, for an empty argument and for
@@ -343,11 +348,16 @@ namespace stanli {
 // tools/stdlib_emit/gen_stdlib.py reads this table (execution_manifest
 // --stdlib-table) and fails on any mismatch with the functions in the
 // source.
-#define STANLI_STDLIB_DENSITY_ARGS(X)      \
-  X(weibull_lpdf, First, y, alpha, sigma)  \
-  X(inv_gamma_lpdf, First, y, alpha, beta) \
-  X(normal_lpdf, First, y, mu, sigma)      \
-  X(std_normal_lpdf, First, y)
+#define STANLI_STDLIB_DENSITY_ARGS(X)        \
+  X(weibull_lpdf, First, y, alpha, sigma)    \
+  X(inv_gamma_lpdf, First, y, alpha, beta)   \
+  X(normal_lpdf, First, y, mu, sigma)        \
+  X(std_normal_lpdf, First, y)               \
+  X(student_t_lpdf, First, y, nu, mu, sigma) \
+  X(gamma_lpdf, First, y, alpha, beta)       \
+  X(beta_lpdf, AfterEmpty, y, alpha, beta)   \
+  X(lognormal_lpdf, First, y, mu, sigma)     \
+  X(cauchy_lpdf, AfterBoth, y, mu, sigma)
 
 // First: before both returns. AfterEmpty: after the return for an empty
 // argument, before the propto one. AfterBoth: after both.

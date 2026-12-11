@@ -5171,6 +5171,15 @@ void test_inline_stdlib_scalar_and_vector() {
       {"inv_gamma", OP_INV_GAMMA_LPDF, 3, {{1.2, 2.5, 1.8}, {0.5, 0.8, 3.0}}},
       {"normal", OP_NORMAL_LPDF, 3, {{1.2, -0.3, 1.7}, {-2.5, 0.4, 0.5}}},
       {"std_normal", OP_STD_NORMAL_LPDF, 1, {{1.2}, {-2.5}, {0.0}}},
+      // Large nu: log1p keeps the scaled square that 1 + x would round away.
+      {"student_t",
+       OP_STUDENT_T_LPDF,
+       4,
+       {{1.2, 3.0, -0.3, 1.7}, {-2.5, 0.7, 0.4, 0.5}, {0.3, 1e12, 0.1, 2.0}}},
+      {"gamma", OP_GAMMA_LPDF, 3, {{1.2, 2.5, 1.8}, {0.05, 0.4, 3.0}}},
+      {"beta", OP_BETA_LPDF, 3, {{0.3, 2.5, 1.8}, {0.9, 0.4, 0.7}}},
+      {"lognormal", OP_LOGNORMAL_LPDF, 3, {{1.2, -0.3, 1.7}, {0.02, 0.4, 0.5}}},
+      {"cauchy", OP_CAUCHY_LPDF, 3, {{1.2, -0.3, 1.7}, {-25.0, 0.4, 0.5}}},
   };
   for (const Fam& f : fams) {
     const uint8_t all = (uint8_t)((1u << f.arity) - 1u);
@@ -5346,6 +5355,46 @@ void test_inline_stdlib_support_boundary() {
             o.grad[(size_t)k] == 0.0);
     }
   }
+  // lognormal at y = 0 returns LOG_ZERO with zero partials, propto or not,
+  // for every active set that keeps a term.
+  for (bool propto : {false, true}) {
+    for (uint8_t act = propto ? 1 : 0; act <= 0x7; ++act) {
+      const std::string tag = "lognormal y=0 act=" + std::to_string(act) +
+                              (propto ? " propto" : "");
+      const Prog before = stdlib_density_prog(OP_LOGNORMAL_LPDF, 3, 1,
+                                              DensityMode{act, false, propto});
+      Prog after = before;
+      pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+      const std::vector<std::vector<double>> pts = {{0.0, 0.3, 2.0},
+                                                    {-0.0, 0.3, 2.0}};
+      check_parity(tag, before, after, pts, 0.0, false);
+      check_parity(tag + " jit", before, after, pts, 0.0, true);
+      auto c = compile(after, true);
+      for (const auto& pt : pts) {
+        const Outcome o = evaluate(*c, pt);
+        expect_true(tag + " -inf", !o.threw && o.lp == -kInf);
+        for (size_t k = 0; k < o.grad.size(); ++k)
+          expect_true(tag + " grad[" + std::to_string(k) + "]==0",
+                      o.grad[k] == 0.0);
+      }
+    }
+  }
+  // beta at y = 0 and y = 1 with shapes below, at and above 1: the term
+  // (alpha - 1) * log(y) is +inf, NaN or -inf, as in Stan Math.
+  {
+    const Prog before =
+        stdlib_density_prog(OP_BETA_LPDF, 3, 1, DensityMode{0x7, false, false});
+    Prog after = before;
+    pass_inline_stdlib_densities(after.m, after.fn, PassOptions{});
+    std::vector<std::vector<double>> pts;
+    for (double y : {0.0, 1.0})
+      for (double s : {0.5, 1.0, 2.0}) {
+        pts.push_back({y, s, 2.0});
+        pts.push_back({y, 2.0, s});
+      }
+    check_parity("beta boundary", before, after, pts, 1e-13, false);
+    check_parity("beta boundary jit", before, after, pts, 1e-13, true);
+  }
 }
 
 void test_inline_stdlib_domain_errors() {
@@ -5398,6 +5447,74 @@ void test_inline_stdlib_domain_errors() {
         {kInf, 0.0, 1.0},
         {-kInf, 0.0, 1.0}}},
       {"std_normal", OP_STD_NORMAL_LPDF, 1, {{kNaN}, {kInf}, {-kInf}}},
+      {"student_t",
+       OP_STUDENT_T_LPDF,
+       4,
+       {{kNaN, 3.0, 0.0, 1.0},
+        {1.0, 0.0, 0.0, 1.0},
+        {1.0, -1.0, 0.0, 1.0},
+        {1.0, kInf, 0.0, 1.0},
+        {1.0, kNaN, 0.0, 1.0},
+        {1.0, 3.0, kInf, 1.0},
+        {1.0, 3.0, kNaN, 1.0},
+        {1.0, 3.0, 0.0, 0.0},
+        {1.0, 3.0, 0.0, kInf},
+        {1.0, 3.0, 0.0, kNaN},
+        // y = +-inf passes check_not_nan and returns -inf.
+        {kInf, 3.0, 0.0, 1.0},
+        {-kInf, 3.0, 0.0, 1.0}}},
+      {"gamma",
+       OP_GAMMA_LPDF,
+       3,
+       {{0.0, 1.0, 2.0},
+        {0.0, 0.5, 2.0},
+        {-1.0, 1.5, 2.0},
+        {kInf, 1.5, 2.0},
+        {kNaN, 1.5, 2.0},
+        {1.0, 0.0, 2.0},
+        {1.0, kInf, 2.0},
+        {1.0, kNaN, 2.0},
+        {1.0, 1.5, 0.0},
+        {1.0, 1.5, kInf},
+        {1.0, 1.5, kNaN}}},
+      {"beta",
+       OP_BETA_LPDF,
+       3,
+       {{-0.1, 2.0, 3.0},
+        {1.1, 2.0, 3.0},
+        {kNaN, 2.0, 3.0},
+        {kInf, 2.0, 3.0},
+        {0.5, 0.0, 3.0},
+        {0.5, kInf, 3.0},
+        {0.5, kNaN, 3.0},
+        {0.5, 2.0, -1.0},
+        {0.5, 2.0, kInf},
+        {0.5, 2.0, kNaN}}},
+      {"lognormal",
+       OP_LOGNORMAL_LPDF,
+       3,
+       {{-1.0, 0.0, 1.0},
+        {kNaN, 0.0, 1.0},
+        {-kInf, 0.0, 1.0},
+        {1.0, kInf, 1.0},
+        {1.0, kNaN, 1.0},
+        {1.0, 0.0, 0.0},
+        {1.0, 0.0, kInf},
+        {1.0, 0.0, kNaN},
+        // y = +inf passes check_nonnegative and returns -inf.
+        {kInf, 0.0, 1.0}}},
+      {"cauchy",
+       OP_CAUCHY_LPDF,
+       3,
+       {{kNaN, 0.0, 1.0},
+        {1.0, kInf, 1.0},
+        {1.0, kNaN, 1.0},
+        {1.0, 0.0, 0.0},
+        {1.0, 0.0, -1.0},
+        {1.0, 0.0, kInf},
+        {1.0, 0.0, kNaN},
+        {kInf, 0.0, 1.0},
+        {-kInf, 0.0, 1.0}}},
   };
   for (const ErrCase& c : cases) {
     const uint8_t all = (uint8_t)((1u << c.arity) - 1u);
