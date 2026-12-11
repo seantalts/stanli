@@ -230,12 +230,54 @@ struct lognormal_cdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v8[kB];
+    alignas(64) double v13[kB];
+    alignas(64) double v14[kB];
+    alignas(64) double v15[kB];
+    alignas(64) double v16[kB];
+    alignas(64) double v17[kB];
+    alignas(64) double v19[kB];
+    alignas(64) double v20[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      v8[i] = (xb[0][i] == 0x0.0p+0) ? 1.0 : 0.0;
+      v13[i] = (v8[i] != 0.0) ? 0x1.0000000000000p+0 : xb[0][i];
+    }
+    block_log(v13, v14, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      v15[i] = ir::binary_value_of<(ir::BinaryOp)1>(v14[i], xb[1][i]);
+      v16[i] = ir::binary_value_of<(ir::BinaryOp)3>(v15[i], xb[2][i]);
+      v17[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16[i]);
+      v19[i] = ir::binary_value_of<(ir::BinaryOp)2>(v17[i], 0x1.6a09e667f3bcdp-1);
+    }
+    block_erfc(v19, v20, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v22 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, v20[i]);
+      const double v29 = (v8[i] != 0.0) ? 0x0.0p+0 : v22;
+      lpb[i] = v29;
+    }
+    if constexpr (kGrad) {
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double sink = 0.0;
+        double a19 = 0.0;
+        double a29 = 0.0;
+        a29 += 1.0;
+        const double v32 = (v8[i] != 0.0) ? 0x0.0p+0 : a29;
+        const double v33 = ir::binary_value_of<(ir::BinaryOp)2>(v32, 0x1.0000000000000p-1);
+        ir::unary_pullback_of<(ir::UnaryOp)19>(0u, v19[i], v20[i], v33, a19);
+        const double v35 = ir::binary_value_of<(ir::BinaryOp)2>(a19, 0x1.6a09e667f3bcdp-1);
+        const double v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v35);
+        const double v37 = ir::binary_value_of<(ir::BinaryOp)3>(v36, xb[2][i]);
+        const double v40 = (v16[i] == 0x0.0p+0) ? 1.0 : 0.0;
+        const double v41 = (v40 != 0.0) ? v36 : v37;
+        const double v42 = ir::binary_value_of<(ir::BinaryOp)2>(v17[i], v41);
+        g[2] += v42;
+        ir::binary_pullback_of<(ir::BinaryOp)1>(0, v14[i], xb[1][i], v15[i], v37, sink, g[1]);
+        const double v43 = ir::binary_value_of<(ir::BinaryOp)3>(v37, v13[i]);
+        g[0] += (v8[i] == 0.0) ? v43 : 0.0;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

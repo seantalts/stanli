@@ -204,12 +204,44 @@ struct gumbel_cdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v7[kB];
+    alignas(64) double v9[kB];
+    alignas(64) double v10[kB];
+    alignas(64) double v11[kB];
+    alignas(64) double v12[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      v7[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
+      const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7[i]);
+      v9[i] = ir::binary_value_of<(ir::BinaryOp)3>(v8, xb[2][i]);
+    }
+    block_exp(v9, v10, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      v11[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10[i]);
+    }
+    block_exp(v11, v12, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      lpb[i] = v12[i];
+    }
+    if constexpr (kGrad) {
+      STANLI_LANES
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double a12 = 0.0;
+        a12 += 1.0;
+        const double v14 = ir::binary_value_of<(ir::BinaryOp)2>(a12, v12[i]);
+        const double v15 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v14);
+        const double v16 = ir::binary_value_of<(ir::BinaryOp)2>(v15, v10[i]);
+        const double v17 = ir::binary_value_of<(ir::BinaryOp)3>(v16, xb[2][i]);
+        const double v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
+        const double v20 = (v9[i] == 0x0.0p+0) ? 1.0 : 0.0;
+        const double v21 = (v20 != 0.0) ? v16 : v17;
+        const double v22 = ir::binary_value_of<(ir::BinaryOp)2>(v18, v21);
+        g[2] += v22;
+        const double v23 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v17);
+        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v7[i], v23, g[0], g[1]);
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

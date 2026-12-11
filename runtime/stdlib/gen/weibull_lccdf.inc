@@ -250,12 +250,48 @@ struct weibull_lccdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v8[kB];
+    alignas(64) double v13[kB];
+    alignas(64) double v14[kB];
+    alignas(64) double v15[kB];
+    alignas(64) double v16[kB];
+    alignas(64) double v17[kB];
+    alignas(64) double v18[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      v8[i] = (xb[0][i] == 0x0.0p+0) ? 1.0 : 0.0;
+      v13[i] = (v8[i] != 0.0) ? 0x1.0000000000000p+0 : xb[0][i];
+    }
+    block_log(v13, v14, nb);
+    block_log(xb[2], v15, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      v16[i] = ir::binary_value_of<(ir::BinaryOp)1>(v14[i], v15[i]);
+      v17[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[1][i], v16[i]);
+    }
+    block_exp(v17, v18, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v18[i]);
+      const double v26 = (v8[i] != 0.0) ? 0x0.0p+0 : v19;
+      lpb[i] = v26;
+    }
+    if constexpr (kGrad) {
+      STANLI_LANES
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double sink = 0.0;
+        double a26 = 0.0;
+        a26 += 1.0;
+        const double v29 = (v8[i] != 0.0) ? 0x0.0p+0 : a26;
+        const double v30 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v29);
+        const double v31 = ir::binary_value_of<(ir::BinaryOp)2>(v30, v18[i]);
+        const double v32 = ir::binary_value_of<(ir::BinaryOp)2>(v31, xb[1][i]);
+        ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], v16[i], v17[i], v31, g[1], sink);
+        const double v33 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v32);
+        ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v15[i], v33, g[2]);
+        const double v34 = ir::binary_value_of<(ir::BinaryOp)3>(v32, v13[i]);
+        g[0] += (v8[i] == 0.0) ? v34 : 0.0;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

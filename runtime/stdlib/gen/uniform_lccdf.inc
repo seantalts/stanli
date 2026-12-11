@@ -278,12 +278,46 @@ struct uniform_lccdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v7[kB];
+    alignas(64) double v11[kB];
+    alignas(64) double v12[kB];
+    alignas(64) double v13[kB];
+    alignas(64) double v14[kB];
+    alignas(64) double v15[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      v7[i] = (xb[0][i] < xb[1][i]) ? 1.0 : 0.0;
+      v11[i] = (v7[i] != 0.0) ? xb[1][i] : xb[0][i];
+      v12[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[2][i], v11[i]);
+    }
+    block_log(v12, v13, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      v14[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[2][i], xb[1][i]);
+    }
+    block_log(v14, v15, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v16 = ir::binary_value_of<(ir::BinaryOp)1>(v13[i], v15[i]);
+      const double v22 = (v7[i] != 0.0) ? 0x0.0p+0 : v16;
+      lpb[i] = v22;
+    }
+    if constexpr (kGrad) {
+      STANLI_LANES
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double sink = 0.0;
+        double a22 = 0.0;
+        a22 += 1.0;
+        const double v25 = (v7[i] != 0.0) ? 0x0.0p+0 : a22;
+        const double v26 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25);
+        const double v27 = ir::binary_value_of<(ir::BinaryOp)3>(v26, v14[i]);
+        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[2][i], xb[1][i], v14[i], v27, g[2], g[1]);
+        const double v28 = ir::binary_value_of<(ir::BinaryOp)3>(v25, v12[i]);
+        const double v29 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v28);
+        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[2][i], v11[i], v12[i], v28, g[2], sink);
+        g[1] += (v7[i] != 0.0) ? v29 : 0.0;
+        g[0] += (v7[i] == 0.0) ? v29 : 0.0;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

@@ -182,6 +182,7 @@ struct exponential_lccdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       double x[kArgs];
       for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];

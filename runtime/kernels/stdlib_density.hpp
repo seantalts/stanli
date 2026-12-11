@@ -295,9 +295,16 @@ using PrologueFn = bool (*)(const double* x, double* pre);
   for (int i = 0; i < nb; ++i) out[i] = stan::math::lgamma(in[i]);
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+[[gnu::noinline, gnu::const]]
+#endif
+inline double stdlib_digamma(double x) noexcept {
+  return stan::math::digamma(x);
+}
+
 [[gnu::noinline]] inline void block_digamma(const double* in, double* out,
                                             int nb) noexcept {
-  for (int i = 0; i < nb; ++i) out[i] = stan::math::digamma(in[i]);
+  for (int i = 0; i < nb; ++i) out[i] = stdlib_digamma(in[i]);
 }
 
 [[gnu::noinline]] inline void block_log1p_exp(const double* in, double* out,

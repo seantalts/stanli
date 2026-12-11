@@ -229,12 +229,51 @@ struct frechet_lcdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v17[kB];
+    alignas(64) double v22[kB];
+    alignas(64) double v23[kB];
+    alignas(64) double v24[kB];
+    alignas(64) double v25[kB];
+    alignas(64) double v26[kB];
+    alignas(64) double v27[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      const double v7 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[0][i]);
+      const double v9 = (v7 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
+      const double v15 = (v9 != 0.0) ? 0x1.0000000000000p+0 : 0x0.0p+0;
+      v17[i] = (v15 != 0x0.0p+0) ? 1.0 : 0.0;
+      v22[i] = (v17[i] != 0.0) ? 0x1.0000000000000p+0 : xb[0][i];
+    }
+    block_log(xb[2], v23, nb);
+    block_log(v22, v24, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      v25[i] = ir::binary_value_of<(ir::BinaryOp)1>(v23[i], v24[i]);
+      v26[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[1][i], v25[i]);
+    }
+    block_exp(v26, v27, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v28 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v27[i]);
+      const double v35 = (v17[i] != 0.0) ? 0x0.0p+0 : v28;
+      lpb[i] = v35;
+    }
+    if constexpr (kGrad) {
+      STANLI_LANES
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double sink = 0.0;
+        double a35 = 0.0;
+        a35 += 1.0;
+        const double v38 = (v17[i] != 0.0) ? 0x0.0p+0 : a35;
+        const double v39 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v38);
+        const double v40 = ir::binary_value_of<(ir::BinaryOp)2>(v39, v27[i]);
+        const double v41 = ir::binary_value_of<(ir::BinaryOp)2>(v40, xb[1][i]);
+        ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], v25[i], v26[i], v40, g[1], sink);
+        const double v42 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v41);
+        const double v43 = ir::binary_value_of<(ir::BinaryOp)3>(v42, v22[i]);
+        ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v23[i], v41, g[2]);
+        g[0] += (v17[i] == 0.0) ? v43 : 0.0;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

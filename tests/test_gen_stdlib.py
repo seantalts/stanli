@@ -136,9 +136,30 @@ class DumbCppEmitterTest(unittest.TestCase):
         self.assertIn("ir::unary_value_of<(ir::UnaryOp)3>(1u, v3);", code)
         self.assertIn("ir::unary_pullback_of<(ir::UnaryOp)3>(1u, v3, v4, a4, a3);", code)
         self.assertIn("ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v3, a3, g[0], g[1]);", code)
-        self.assertIn("lpb[i] = v0<kGrad>(x, pre, g, act);", code)
+        self.assertIn("block_log1p(v3, v4, nb);", code)
+        self.assertIn("STANLI_LANES", code)
         self.assertNotIn("any_guard", code)
         self.assertNotIn("recip_ovf", code)
+
+        # Pure-arithmetic variant (no block_* op) keeps the single STANLI_LANES loop.
+        el_arith = {
+            "name": "bar_element_1",
+            "prog": {"pool": [0.0, 1.0]},
+            "consts": {},
+            "argat": {1: 0, 2: 1},
+            "fwd": [
+                {"kind": "Binary", "sub": 1, "law": 0, "flags": 0, "aux": 0, "opc": None,
+                 "outs": [3], "out_elems": [0], "ins": [1, 2], "regions": []},
+                {"kind": "TargetAdd", "sub": 0, "law": 0, "flags": 0, "aux": 0, "opc": None,
+                 "outs": [], "out_elems": [], "ins": [3], "regions": []},
+            ],
+            "bwd": [],
+        }
+        L2 = []
+        g.emit_variant({"args": ["y", "mu"], "n_int": 0}, el_arith, 0, L2)
+        code2 = "\n".join(L2)
+        self.assertIn("STANLI_LANES", code2)
+        self.assertIn("lpb[i] = v0<kGrad>(x, pre, g, act);", code2)
 
 
 if __name__ == "__main__":

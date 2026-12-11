@@ -228,12 +228,43 @@ struct loglogistic_cdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v8[kB];
+    alignas(64) double v13[kB];
+    alignas(64) double v14[kB];
+    alignas(64) double v15[kB];
+    alignas(64) double v18[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      v8[i] = (xb[0][i] == 0x0.0p+0) ? 1.0 : 0.0;
+      v13[i] = (v8[i] != 0.0) ? 0x1.0000000000000p+0 : xb[0][i];
+      v14[i] = ir::binary_value_of<(ir::BinaryOp)3>(xb[1][i], v13[i]);
+    }
+    block_pow(v14, xb[2], v15, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.0000000000000p+0, v15[i]);
+      v18[i] = ir::unary_value_of<(ir::UnaryOp)24>(0u, v17);
+      const double v25 = (v8[i] != 0.0) ? 0x0.0p+0 : v18[i];
+      lpb[i] = v25;
+    }
+    if constexpr (kGrad) {
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double a14 = 0.0;
+        double a25 = 0.0;
+        a25 += 1.0;
+        const double v28 = (v8[i] != 0.0) ? 0x0.0p+0 : a25;
+        const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(v28, v18[i]);
+        const double v30 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v29);
+        const double v31 = ir::binary_value_of<(ir::BinaryOp)2>(v30, v18[i]);
+        ir::binary_pullback_of<(ir::BinaryOp)4>(0, v14[i], xb[2][i], v15[i], v31, a14, g[2]);
+        const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(a14, v13[i]);
+        g[1] += v33;
+        const double v34 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v14[i]);
+        const double v36 = (v14[i] == 0x0.0p+0) ? 1.0 : 0.0;
+        const double v37 = (v36 != 0.0) ? a14 : v33;
+        const double v38 = ir::binary_value_of<(ir::BinaryOp)2>(v34, v37);
+        g[0] += (v8[i] == 0.0) ? v38 : 0.0;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

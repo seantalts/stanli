@@ -187,7 +187,7 @@ struct poisson_lpmf_family {
       double g[kArgs] = {};
       lpb[i] = v0<kGrad>(x, pre, g, act);
       if constexpr (kGrad) {
-        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+        for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
@@ -231,7 +231,7 @@ struct poisson_lpmf_family {
       double g[kArgs] = {};
       lpb[i] = v1<kGrad>(x, pre, g, act);
       if constexpr (kGrad) {
-        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+        for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }

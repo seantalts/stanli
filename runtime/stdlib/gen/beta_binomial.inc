@@ -236,10 +236,8 @@ struct beta_binomial_lpmf_family {
       double a14 = 0.0;
       a14 += 1.0;
       ir::binary_pullback_of<(ir::BinaryOp)1>(0, v12, v13, v14, a14, a12, a13);
-      g[2] += a13 * (stan::math::digamma(x[2]) - stan::math::digamma(x[2] + x[3]));
-      g[3] += a13 * (stan::math::digamma(x[3]) - stan::math::digamma(x[2] + x[3]));
-      a9 += a12 * (stan::math::digamma(v9) - stan::math::digamma(v9 + v11));
-      a11 += a12 * (stan::math::digamma(v11) - stan::math::digamma(v9 + v11));
+      if (a13 != 0.0) { const double d_ab_13 = stdlib_digamma(x[2] + x[3]); g[2] += a13 * (stdlib_digamma(x[2]) - d_ab_13); g[3] += a13 * (stdlib_digamma(x[3]) - d_ab_13); }
+      if (a12 != 0.0) { const double d_ab_12 = stdlib_digamma(v9 + v11); a9 += a12 * (stdlib_digamma(v9) - d_ab_12); a11 += a12 * (stdlib_digamma(v11) - d_ab_12); }
       ir::binary_pullback_of<(ir::BinaryOp)0>(0, v10, x[3], v11, a11, sink, g[3]);
       ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[1], x[0], v10, a11, g[1], g[0]);
       ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], x[2], v9, a9, g[0], g[2]);
@@ -261,7 +259,7 @@ struct beta_binomial_lpmf_family {
       double g[kArgs] = {};
       lpb[i] = v0<kGrad>(x, pre, g, act);
       if constexpr (kGrad) {
-        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+        for (int k = 2; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
@@ -290,15 +288,12 @@ struct beta_binomial_lpmf_family {
       a16 += 1.0;
       ir::binary_pullback_of<(ir::BinaryOp)0>(0, v9, v15, v16, a16, a9, sink);
       ir::binary_pullback_of<(ir::BinaryOp)1>(0, v13, v14, v15, a16, a13, a14);
-      g[2] += a14 * (stan::math::digamma(x[2]) - stan::math::digamma(x[2] + x[3]));
-      g[3] += a14 * (stan::math::digamma(x[3]) - stan::math::digamma(x[2] + x[3]));
-      a10 += a13 * (stan::math::digamma(v10) - stan::math::digamma(v10 + v12));
-      a12 += a13 * (stan::math::digamma(v12) - stan::math::digamma(v10 + v12));
+      if (a14 != 0.0) { const double d_ab_14 = stdlib_digamma(x[2] + x[3]); g[2] += a14 * (stdlib_digamma(x[2]) - d_ab_14); g[3] += a14 * (stdlib_digamma(x[3]) - d_ab_14); }
+      if (a13 != 0.0) { const double d_ab_13 = stdlib_digamma(v10 + v12); a10 += a13 * (stdlib_digamma(v10) - d_ab_13); a12 += a13 * (stdlib_digamma(v12) - d_ab_13); }
       ir::binary_pullback_of<(ir::BinaryOp)0>(0, v11, x[3], v12, a12, sink, g[3]);
       ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[1], x[0], v11, a12, g[1], g[0]);
       ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], x[2], v10, a10, g[0], g[2]);
-      g[1] += a9 * (stan::math::digamma(x[1] + 1.0) - stan::math::digamma(x[1] - x[0] + 1.0));
-      g[0] += a9 * (stan::math::digamma(x[1] - x[0] + 1.0) - stan::math::digamma(x[0] + 1.0));
+      if (a9 != 0.0) { const double d_ab_9 = stdlib_digamma(x[1] - x[0] + 1.0); g[1] += a9 * (stdlib_digamma(x[1] + 1.0) - d_ab_9); g[0] += a9 * (d_ab_9 - stdlib_digamma(x[0] + 1.0)); }
     } else {
       (void)g;
     }
@@ -317,7 +312,7 @@ struct beta_binomial_lpmf_family {
       double g[kArgs] = {};
       lpb[i] = v1<kGrad>(x, pre, g, act);
       if constexpr (kGrad) {
-        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+        for (int k = 2; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }

@@ -168,13 +168,37 @@ struct bernoulli_lpmf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v6[kB];
+    alignas(64) double v11[kB];
+    alignas(64) double v18[kB];
+    alignas(64) double v19[kB];
+    alignas(64) double v20[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
-        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+      v6[i] = (xb[0][i] == 0x1.0000000000000p+0) ? 1.0 : 0.0;
+      v11[i] = (v6[i] != 0.0) ? xb[1][i] : 0x1.0000000000000p+0;
+      v18[i] = (v6[i] != 0.0) ? 0x0.0p+0 : xb[1][i];
+    }
+    block_log(v11, v19, nb);
+    block_log1m(v18, v20, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v26 = (v6[i] != 0.0) ? v19[i] : v20[i];
+      lpb[i] = v26;
+    }
+    if constexpr (kGrad) {
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double a18 = 0.0;
+        double a26 = 0.0;
+        a26 += 1.0;
+        const double v29 = (v6[i] != 0.0) ? a26 : 0x0.0p+0;
+        const double v31 = (v6[i] != 0.0) ? 0x0.0p+0 : a26;
+        ir::unary_pullback_of<(ir::UnaryOp)29>(0u, v18[i], v20[i], v31, a18);
+        const double v32 = ir::binary_value_of<(ir::BinaryOp)3>(v29, v11[i]);
+        g[1] += (v6[i] == 0.0) ? a18 : 0.0;
+        g[1] += (v6[i] != 0.0) ? v32 : 0.0;
+        for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }

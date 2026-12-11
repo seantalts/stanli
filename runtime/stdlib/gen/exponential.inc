@@ -157,6 +157,7 @@ struct exponential_lpdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       double x[kArgs];
       for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
@@ -197,12 +198,27 @@ struct exponential_lpdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v5[kB];
+    alignas(64) double v6[kB];
+    block_log(xb[1], v5, nb);
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v1<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      v6[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[1][i]);
+      const double v8 = (v6[i]) * (xb[0][i]) + (v5[i]);
+      lpb[i] = v8;
+    }
+    if constexpr (kGrad) {
+      STANLI_LANES
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double a5 = 0.0;
+        double a6 = 0.0;
+        double a8 = 0.0;
+        a8 += 1.0;
+        const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(a8, xb[0][i]);
+        g[0] += a8 * v6[i];
+        ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v6[i], v10, g[1]);
+        ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v5[i], a8, g[1]);
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

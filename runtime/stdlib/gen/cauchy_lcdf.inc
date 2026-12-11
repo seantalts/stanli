@@ -241,12 +241,41 @@ struct cauchy_lcdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v7[kB];
+    alignas(64) double v8[kB];
+    alignas(64) double v9[kB];
+    alignas(64) double v11[kB];
+    alignas(64) double v13[kB];
+    alignas(64) double v14[kB];
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      v7[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
+      v8[i] = ir::binary_value_of<(ir::BinaryOp)3>(v7[i], xb[2][i]);
+      v9[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8[i]);
+      v11[i] = ir::binary_value_of<(ir::BinaryOp)7>(0x1.0000000000000p+0, v9[i]);
+      v13[i] = ir::binary_value_of<(ir::BinaryOp)2>(v11[i], 0x1.45f306dc9c883p-2);
+    }
+    block_log(v13, v14, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      lpb[i] = v14[i];
+    }
+    if constexpr (kGrad) {
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double sink = 0.0;
+        double a9 = 0.0;
+        double a14 = 0.0;
+        a14 += 1.0;
+        const double v16 = ir::binary_value_of<(ir::BinaryOp)3>(a14, v13[i]);
+        const double v17 = ir::binary_value_of<(ir::BinaryOp)2>(v16, 0x1.45f306dc9c883p-2);
+        ir::binary_pullback_of<(ir::BinaryOp)7>(0, 0x1.0000000000000p+0, v9[i], v11[i], v17, sink, a9);
+        const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9);
+        const double v20 = ir::binary_value_of<(ir::BinaryOp)3>(v19, xb[2][i]);
+        const double v23 = (v8[i] == 0x0.0p+0) ? 1.0 : 0.0;
+        const double v24 = (v23 != 0.0) ? v19 : v20;
+        const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(v9[i], v24);
+        g[2] += v25;
+        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v7[i], v20, g[0], g[1]);
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

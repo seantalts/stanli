@@ -678,23 +678,85 @@ def lower_element(fam, keep, env):
                 consts=consts, argat=argat)
 
 
-def emit_variant(fam, el, vid, L):
-    """Dumb 1-to-1 C++17 emission of one lowered element (value + pullback)
-    and its block loop."""
-    prog = el["prog"]
-    V = Code(prog["pool"], el["consts"], el["argat"], el["fwd"] + el["bwd"])
-    body, result = [], None
-    for op in el["fwd"]:
-        k, ins = op["kind"], op["ins"]
-        if k == "Const" or (k == "Extract" and ins[0] == 0):
+_SIMD_UNARY = frozenset((0, 8, 9, 10, 20, 21, 22, 23, 24, 28))
+_SIMD_BINARY = frozenset((0, 1, 2, 3, 5, 6))
+_SIMD_UNARY_PB = frozenset((0, 1, 2, 3, 8, 9, 10, 20, 21, 22, 23, 24, 26, 28))
+
+
+def is_simd_loop(ops):
+    """True when every op in a straight-line chunk is pure arithmetic (safe for
+    STANLI_LANES without Clang -Wpass-failed=transform-warning)."""
+    for op in ops:
+        k, sub = op["kind"], op["sub"]
+        if k in ("Const", "Extract", "TargetAdd", "Ternary", "Cmp", "Cast",
+                 "Select", "AdjRead", "AdjZero"):
             continue
-        if k == "TargetAdd":
-            result = V(ins[0])
+        if k == "Unary" and sub in _SIMD_UNARY:
             continue
-        line = value_op(op, V)
-        if line is None:
-            die(f"{el['name']}: unsupported forward op {k}")
-        body.append(line)
+        if k == "Binary" and sub in _SIMD_BINARY:
+            continue
+        if k == "AdjAccum":
+            if sub in (0, 2, 7, 8, 11):
+                continue
+            if sub == 9 and (op["aux"] & 0xFFFF) in _SIMD_UNARY_PB:
+                continue
+            if sub == 10 and (op["aux"] & 0xFFFF) in _SIMD_BINARY:
+                continue
+        return False
+    return True
+
+
+def block_op(op, consts):
+    """Return (fn_name, in_ids) if a forward op dispatches to a block_* SIMD
+    helper in stdlib_density.hpp, else None."""
+    k, sub, ins = op["kind"], op["sub"], op["ins"]
+    if k == "Unary" and ins[0] not in consts:
+        if sub == 1:
+            return ("block_exp", (ins[0],))
+        if sub == 2:
+            return ("block_log", (ins[0],))
+        if sub == 3:
+            return ("block_log1p" if op["aux"] == 1 else "block_log1p_unchecked", (ins[0],))
+        if sub == 17:
+            return ("block_lgamma", (ins[0],))
+        if sub == 19:
+            return ("block_erfc", (ins[0],))
+        if sub == 25:
+            return ("block_inv_logit", (ins[0],))
+        if sub == 29:
+            return ("block_log1m" if (op["flags"] & 2) else "block_log1m_unchecked", (ins[0],))
+        if sub == 32:
+            return ("block_digamma", (ins[0],))
+        if sub == 33:
+            return ("block_log1p_exp", (ins[0],))
+    if k == "Binary" and sub == 4 and ins[0] not in consts and ins[1] not in consts:
+        return ("block_pow", (ins[0], ins[1]))
+    return None
+
+
+class BlockCode:
+    """Lane-indexed names of values inside v<id>_block."""
+
+    def __init__(self, pool, consts, argat, bools, fwd_defs, need_buf, track=None):
+        self.pool, self.consts, self.argat = pool, consts, argat
+        self.bools, self.fwd_defs, self.need_buf = bools, fwd_defs, need_buf
+        self.track = track
+
+    def __call__(self, i):
+        if i in self.consts:
+            return lit(self.pool[self.consts[i]])
+        if i in self.argat:
+            return f"xb[{self.argat[i]}][i]"
+        if self.track is not None and i in self.fwd_defs:
+            self.track.add(i)
+            return f"v{i}[i]"
+        if i in self.need_buf:
+            return f"v{i}[i]"
+        return f"v{i}"
+
+
+def emit_bwd_ops(el, V, prog):
+    """Emit straight-line pullback statements using value lookup V."""
     decl, grad, reads = set(), [], {}
 
     def cell(i):
@@ -702,6 +764,7 @@ def emit_variant(fam, el, vid, L):
             return f"g[{el['argat'][i]}]"
         decl.add(i)
         return f"a{i}"
+
     T = lambda i: cell(reads[i]) if i in reads else V(i)
     for op in el["bwd"]:
         k, ins, sub = op["kind"], op["ins"], op["sub"]
@@ -720,19 +783,17 @@ def emit_variant(fam, el, vid, L):
             a_, b_, da, db, y_, dy = ins
             if op["opc"] == "OP_LBETA":
                 grad.append(
-                    f"{cell(da)} += {cell(dy)} * (stan::math::digamma({V(a_)}) "
-                    f"- stan::math::digamma({V(a_)} + {V(b_)}));")
-                grad.append(
-                    f"{cell(db)} += {cell(dy)} * (stan::math::digamma({V(b_)}) "
-                    f"- stan::math::digamma({V(a_)} + {V(b_)}));")
+                    f"if ({cell(dy)} != 0.0) {{ "
+                    f"const double d_ab_{dy} = stdlib_digamma({V(a_)} + {V(b_)}); "
+                    f"{cell(da)} += {cell(dy)} * (stdlib_digamma({V(a_)}) - d_ab_{dy}); "
+                    f"{cell(db)} += {cell(dy)} * (stdlib_digamma({V(b_)}) - d_ab_{dy}); }}")
                 continue
             if op["opc"] == "OP_LCHOOSE":
                 grad.append(
-                    f"{cell(da)} += {cell(dy)} * (stan::math::digamma({V(a_)} + 1.0) "
-                    f"- stan::math::digamma({V(a_)} - {V(b_)} + 1.0));")
-                grad.append(
-                    f"{cell(db)} += {cell(dy)} * (stan::math::digamma({V(a_)} - {V(b_)} + 1.0) "
-                    f"- stan::math::digamma({V(b_)} + 1.0));")
+                    f"if ({cell(dy)} != 0.0) {{ "
+                    f"const double d_ab_{dy} = stdlib_digamma({V(a_)} - {V(b_)} + 1.0); "
+                    f"{cell(da)} += {cell(dy)} * (stdlib_digamma({V(a_)} + 1.0) - d_ab_{dy}); "
+                    f"{cell(db)} += {cell(dy)} * (d_ab_{dy} - stdlib_digamma({V(b_)} + 1.0)); }}")
                 continue
             die(f"{el['name']}: unsupported pullback CallKernel {op['opc']}")
         if k != "AdjAccum":
@@ -779,6 +840,29 @@ def emit_variant(fam, el, vid, L):
                     grad.append(line)
         else:
             die(f"{el['name']}: unsupported AdjAccum mode {sub}")
+    return decl, grad
+
+
+def emit_variant(fam, el, vid, L):
+    """Dumb 1-to-1 C++17 emission of one lowered element (value + pullback)
+    and its block loop (dispatching transcendental forward ops to block_*)."""
+    prog = el["prog"]
+    V = Code(prog["pool"], el["consts"], el["argat"], el["fwd"] + el["bwd"])
+    body, fwd_ops, res_id = [], [], None
+    for op in el["fwd"]:
+        k, ins = op["kind"], op["ins"]
+        if k == "Const" or (k == "Extract" and ins[0] == 0):
+            continue
+        if k == "TargetAdd":
+            res_id = ins[0]
+            continue
+        line = value_op(op, V)
+        if line is None:
+            die(f"{el['name']}: unsupported forward op {k}")
+        body.append(line)
+        fwd_ops.append(op)
+    result = V(res_id)
+    decl, grad = emit_bwd_ops(el, V, prog)
     fn = f"v{vid}"
     L.append("  template <bool kGrad>")
     L.append(f"  [[gnu::always_inline]] static inline double {fn}(const double* x, const double* pre,")
@@ -804,13 +888,90 @@ def emit_variant(fam, el, vid, L):
     L.append("    (void)pre;")
     L.append("    (void)gb;")
     L.append("    (void)act;")
-    L.append("    for (int i = 0; i < nb; ++i) {")
-    L.append("      double x[kArgs];")
-    L.append("      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];")
-    L.append("      double g[kArgs] = {};")
-    L.append(f"      lpb[i] = {fn}<kGrad>(x, pre, g, act);")
-    L.append("      if constexpr (kGrad) {")
-    L.append("        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];")
+    stages, def_stage, need_buf = [], {}, set()
+    fwd_defs = {op["outs"][0] for op in fwd_ops if op["outs"]}
+    for op in fwd_ops:
+        bop = block_op(op, el["consts"])
+        if bop is not None:
+            bfn, bins = bop
+            out_id = op["outs"][0]
+            si = len(stages)
+            stages.append(("block", bfn, bins, out_id))
+            def_stage[out_id] = si
+            need_buf.add(out_id)
+            for x in bins:
+                if x in fwd_defs:
+                    need_buf.add(x)
+        else:
+            if not stages or stages[-1][0] != "loop":
+                stages.append(("loop", []))
+            si = len(stages) - 1
+            stages[-1][1].append(op)
+            if op["outs"]:
+                def_stage[op["outs"][0]] = si
+            for x in op["ins"]:
+                if x in def_stage and def_stage[x] != si:
+                    need_buf.add(x)
+    has_block = any(st[0] == "block" for st in stages)
+    if not has_block:
+        if is_simd_loop(fwd_ops) and is_simd_loop(el["bwd"]):
+            L.append("    STANLI_LANES")
+        L.append("    for (int i = 0; i < nb; ++i) {")
+        L.append("      double x[kArgs];")
+        L.append("      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];")
+        L.append("      double g[kArgs] = {};")
+        L.append(f"      lpb[i] = {fn}<kGrad>(x, pre, g, act);")
+        L.append("      if constexpr (kGrad) {")
+        L.append(f"        for (int k = {fam['n_int']}; k < kArgs; ++k) gb[k][i] = g[k];")
+        L.append("      }")
+        L.append("    }")
+        L.append("  }")
+        return
+    if stages[-1][0] == "loop" and res_id in def_stage and def_stage[res_id] != len(stages) - 1:
+        need_buf.add(res_id)
+    Vb_bwd = BlockCode(prog["pool"], el["consts"], el["argat"], V.bools,
+                       fwd_defs, need_buf, track=need_buf)
+    bwd_decl, bwd_grad = emit_bwd_ops(el, Vb_bwd, prog)
+    Vb = BlockCode(prog["pool"], el["consts"], el["argat"], V.bools, fwd_defs, need_buf)
+    for i in sorted(need_buf):
+        L.append(f"    alignas(64) double v{i}[kB];")
+    for si, st in enumerate(stages):
+        if st[0] == "block":
+            _, bfn, bins, out_id = st
+            ptrs = ", ".join(
+                f"xb[{el['argat'][x]}]" if x in el["argat"] else f"v{x}"
+                for x in bins)
+            L.append(f"    {bfn}({ptrs}, v{out_id}, nb);")
+        else:
+            if is_simd_loop(st[1]):
+                L.append("    STANLI_LANES")
+            L.append("    for (int i = 0; i < nb; ++i) {")
+            for op in st[1]:
+                o = op["outs"][0]
+                line = value_op(op, Vb)
+                if o in need_buf:
+                    prefix = f"const double v{o} = "
+                    line = f"v{o}[i] = " + line[len(prefix):]
+                L.append("      " + line)
+            if si == len(stages) - 1:
+                L.append(f"      lpb[i] = {Vb(res_id)};")
+            L.append("    }")
+    if stages[-1][0] != "loop":
+        L.append("    STANLI_LANES")
+        L.append("    for (int i = 0; i < nb; ++i) {")
+        L.append(f"      lpb[i] = {Vb(res_id)};")
+        L.append("    }")
+    L.append("    if constexpr (kGrad) {")
+    if is_simd_loop(el["bwd"]):
+        L.append("      STANLI_LANES")
+    L.append("      for (int i = 0; i < nb; ++i) {")
+    L.append("        double g[kArgs] = {};")
+    if any("sink" in g_ for g_ in bwd_grad):
+        L.append("        double sink = 0.0;")
+    for i in sorted(bwd_decl):
+        L.append(f"        double a{i} = 0.0;")
+    L += ["        " + g_ for g_ in bwd_grad]
+    L.append(f"        for (int k = {fam['n_int']}; k < kArgs; ++k) gb[k][i] = g[k];")
     L.append("      }")
     L.append("    }")
     L.append("  }")

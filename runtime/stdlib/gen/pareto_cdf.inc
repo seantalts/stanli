@@ -229,12 +229,45 @@ struct pareto_cdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v7[kB];
+    alignas(64) double v11[kB];
+    alignas(64) double v12[kB];
+    alignas(64) double v13[kB];
+    alignas(64) double v14[kB];
+    alignas(64) double v15[kB];
+    alignas(64) double v16[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      v7[i] = (xb[0][i] <= xb[1][i]) ? 1.0 : 0.0;
+      v11[i] = (v7[i] != 0.0) ? xb[1][i] : xb[0][i];
+    }
+    block_log(xb[1], v12, nb);
+    block_log(v11, v13, nb);
+    for (int i = 0; i < nb; ++i) {
+      v14[i] = ir::binary_value_of<(ir::BinaryOp)1>(v12[i], v13[i]);
+      v15[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[2][i], v14[i]);
+      v16[i] = ir::unary_value_of<(ir::UnaryOp)4>(0u, v15[i]);
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16[i]);
+      const double v23 = (v7[i] != 0.0) ? 0x0.0p+0 : v17;
+      lpb[i] = v23;
+    }
+    if constexpr (kGrad) {
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double sink = 0.0;
+        double a15 = 0.0;
+        double a23 = 0.0;
+        a23 += 1.0;
+        const double v26 = (v7[i] != 0.0) ? 0x0.0p+0 : a23;
+        const double v27 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v26);
+        ir::unary_pullback_of<(ir::UnaryOp)4>(0u, v15[i], v16[i], v27, a15);
+        const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(a15, xb[2][i]);
+        ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[2][i], v14[i], v15[i], a15, g[2], sink);
+        const double v30 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v29);
+        const double v31 = ir::binary_value_of<(ir::BinaryOp)3>(v30, v11[i]);
+        ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v12[i], v29, g[1]);
+        g[1] += (v7[i] != 0.0) ? v31 : 0.0;
+        g[0] += (v7[i] == 0.0) ? v31 : 0.0;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

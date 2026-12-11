@@ -167,13 +167,39 @@ struct yule_simon_lpmf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v6[kB];
+    alignas(64) double v7[kB];
+    alignas(64) double v8[kB];
+    alignas(64) double v10[kB];
+    alignas(64) double v11[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
-        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+      v6[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[1][i], 0x1.0000000000000p+0);
+    }
+    block_log(xb[1], v7, nb);
+    for (int i = 0; i < nb; ++i) {
+      v8[i] = ir::table_value_of<360u>(v6[i]);
+      const double v9 = ir::binary_value_of<(ir::BinaryOp)0>(v7[i], v8[i]);
+      v10[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[0][i], v6[i]);
+      v11[i] = ir::table_value_of<360u>(v10[i]);
+      const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(v9, v11[i]);
+      lpb[i] = v12;
+    }
+    if constexpr (kGrad) {
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double sink = 0.0;
+        double a6 = 0.0;
+        double a10 = 0.0;
+        double a12 = 0.0;
+        a12 += 1.0;
+        const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a12);
+        ir::table_pullback_of<360u>(v10[i], v11[i], v14, a10);
+        ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[0][i], v6[i], v10[i], a10, g[0], a6);
+        ir::table_pullback_of<360u>(v6[i], v8[i], a12, a6);
+        ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v7[i], a12, g[1]);
+        ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v6[i], a6, g[1], sink);
+        for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
@@ -217,13 +243,42 @@ struct yule_simon_lpmf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v5[kB];
+    alignas(64) double v7[kB];
+    alignas(64) double v8[kB];
+    alignas(64) double v9[kB];
+    alignas(64) double v11[kB];
+    alignas(64) double v12[kB];
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v1<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
-        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+      v5[i] = ir::table_value_of<360u>(xb[0][i]);
+      v7[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[1][i], 0x1.0000000000000p+0);
+    }
+    block_log(xb[1], v8, nb);
+    for (int i = 0; i < nb; ++i) {
+      v9[i] = ir::table_value_of<360u>(v7[i]);
+      const double v10 = ir::binary_value_of<(ir::BinaryOp)0>(v8[i], v9[i]);
+      v11[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[0][i], v7[i]);
+      v12[i] = ir::table_value_of<360u>(v11[i]);
+      const double v13 = ir::binary_value_of<(ir::BinaryOp)1>(v10, v12[i]);
+      const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v5[i], v13);
+      lpb[i] = v14;
+    }
+    if constexpr (kGrad) {
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double sink = 0.0;
+        double a7 = 0.0;
+        double a11 = 0.0;
+        double a14 = 0.0;
+        a14 += 1.0;
+        const double v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a14);
+        ir::table_pullback_of<360u>(v11[i], v12[i], v16, a11);
+        ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[0][i], v7[i], v11[i], a11, g[0], a7);
+        ir::table_pullback_of<360u>(v7[i], v9[i], a14, a7);
+        ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v8[i], a14, g[1]);
+        ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v7[i], a7, g[1], sink);
+        ir::table_pullback_of<360u>(xb[0][i], v5[i], a14, g[0]);
+        for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }

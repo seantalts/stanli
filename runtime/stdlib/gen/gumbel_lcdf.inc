@@ -223,12 +223,37 @@ struct gumbel_lcdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v7[kB];
+    alignas(64) double v9[kB];
+    alignas(64) double v10[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      v7[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
+      const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7[i]);
+      v9[i] = ir::binary_value_of<(ir::BinaryOp)3>(v8, xb[2][i]);
+    }
+    block_exp(v9, v10, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10[i]);
+      lpb[i] = v11;
+    }
+    if constexpr (kGrad) {
+      STANLI_LANES
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double a11 = 0.0;
+        a11 += 1.0;
+        const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a11);
+        const double v14 = ir::binary_value_of<(ir::BinaryOp)2>(v13, v10[i]);
+        const double v15 = ir::binary_value_of<(ir::BinaryOp)3>(v14, xb[2][i]);
+        const double v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
+        const double v18 = (v9[i] == 0x0.0p+0) ? 1.0 : 0.0;
+        const double v19 = (v18 != 0.0) ? v14 : v15;
+        const double v20 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v19);
+        g[2] += v20;
+        const double v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v15);
+        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v7[i], v21, g[0], g[1]);
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

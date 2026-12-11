@@ -104,12 +104,30 @@ struct std_normal_cdf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v1[kB];
+    alignas(64) double v3[kB];
+    alignas(64) double v4[kB];
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      double x[kArgs];
-      for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
-      double g[kArgs] = {};
-      lpb[i] = v0<kGrad>(x, pre, g, act);
-      if constexpr (kGrad) {
+      v1[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[0][i]);
+      v3[i] = ir::binary_value_of<(ir::BinaryOp)2>(v1[i], 0x1.6a09e667f3bcdp-1);
+    }
+    block_erfc(v3, v4, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v6 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, v4[i]);
+      lpb[i] = v6;
+    }
+    if constexpr (kGrad) {
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double a3 = 0.0;
+        double a6 = 0.0;
+        a6 += 1.0;
+        const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(a6, 0x1.0000000000000p-1);
+        ir::unary_pullback_of<(ir::UnaryOp)19>(0u, v3[i], v4[i], v8, a3);
+        const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(a3, 0x1.6a09e667f3bcdp-1);
+        ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[0][i], v1[i], v10, g[0]);
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
