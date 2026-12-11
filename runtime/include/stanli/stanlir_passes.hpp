@@ -309,15 +309,34 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           PassStats* stats = nullptr);
 
 // Nested Stage::Data hoisting, uniform-predicate If specialization, static
-// CheckIndex elimination, and compact lookup-table replacement across
-// constant-bound loop nests (product of trips <= 4096). Evaluates pure
-// Stage::Data subtrees via FoldEvaluator respecting enclosing Data-stage If
-// conditions, never throws at prep time on failing/unreachable checks, and
-// runs pass_dce_and_cleanup when any rewrite fires. Returns the number of
-// rewrites applied.
+// CheckIndex elimination, zero-table data-only check loop elimination,
+// O(1)-space pure-data scalar reductions, and compact lookup-table replacement
+// across constant-bound loop nests (1D up to 65536, nested product <= 4096).
+// Evaluates pure Stage::Data subtrees via FoldEvaluator respecting enclosing
+// Data-stage If conditions, never throws at prep time on failing/unreachable
+// checks, and runs pass_dce_and_cleanup when any rewrite fires. Returns the
+// number of rewrites applied.
 int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
                                   const PassOptions& opt,
                                   PassStats* stats = nullptr);
+
+// Folds unconditional TargetAdd additive trees inside counted For(lo, hi)
+// loops (n_out == 0, static trip count N >= 1, no throwing or non-TargetAdd
+// effectful ops inside the loop) by hoisting:
+//   - Rule A: loop-invariant leaf +/- inv -> TargetAdd(+/- N * inv)
+//   - Rule B: product +/- d(iv) * inv (d pure Stage::Data, inv loop-invariant)
+//     when all d(iv) are finite (and same-sign in Default mode): omitted if
+//     all d(iv) == 0.0, else TargetAdd(+/- sum_d * inv)
+//   - Rule C: Select(cond(iv), inv_t, inv_f) (cond pure Stage::Data, arms
+//     loop-invariant): emits only non-zero arms k_t * inv_t and k_f * inv_f
+//   - Rule D: pure Stage::Data leaf +/- d(iv) (in Fast mode, or in Default
+//     mode when all d(iv) are finite and same-sign): TargetAdd(+/- sum_d)
+// Never expands (y - mu)^2 or hoists past potentially-throwing/effectful ops.
+// Runs pass_dce_and_cleanup when any term is folded. Returns the number of
+// TargetAdd leaf terms folded.
+int pass_fold_loop_target_terms(Module& m, uint32_t fn_idx,
+                                const PassOptions& opt,
+                                PassStats* stats = nullptr);
 
 // Loop unswitching. A For whose body holds, at its top level, an If on a
 // condition that the loop does not define (data, or a test of a value

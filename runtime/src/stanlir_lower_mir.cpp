@@ -8672,6 +8672,9 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     stage("precompute_lpmf_norms");
     return;
   }
+  if (pass_fold_loop_target_terms(m, fn, opt) > 0) {
+    stage("fold_loop_target_terms");
+  }
   // An unrolled loop of scalar density calls adds its terms as the vector
   // call that the graph engine rerolled it into did. Fast mode leaves them
   // to collapse.
@@ -8716,8 +8719,19 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   }
   pass_fuse_run_dots(m, fn, true);
   stage("fuse_run_dots");
-  pass_inline_stdlib_densities(m, fn, opt);
+  const int n_inlined = pass_inline_stdlib_densities(m, fn, opt);
   stage("inline_stdlib_densities");
+  if (n_inlined > 0) {
+    if (pass_loop_data_hoist_and_spec(m, fn, opt) > 0) {
+      stage("loop_data_hoist_and_spec_post_stdlib");
+      pass_const_fold_and_licm(m, fn, opt);
+      pass_dce_and_cleanup(m, fn);
+      stage("licm_post_stdlib_hoist");
+    }
+    if (pass_fold_loop_target_terms(m, fn, opt) > 0) {
+      stage("fold_loop_target_terms_post_stdlib");
+    }
+  }
   pass_precompute_lpmf_norms(m, fn, opt.fp_mode);
   stage("precompute_lpmf_norms");
   if (pass_hoist_unary_past_gather(m, fn, opt.fp_mode) > 0) {
