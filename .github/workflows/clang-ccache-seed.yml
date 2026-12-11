@@ -289,7 +289,7 @@ jobs:
             -DSTANLI_STANC_EXECUTABLE=/bin/true
           cmake --build build-asan -j2 --target \
             stanli_ir_objects stanli_runtime_objects stanli_test_pch \
-            stanli_tbb_stub stanli_test_runtime
+            stanli_tbb_stub
           ccache -s
 
       - name: Save the completed ASan compiler cache
