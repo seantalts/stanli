@@ -2936,8 +2936,12 @@ ValueId emit_skew_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& arg
         const ValueId v107 = inline_binary(b, (BinaryOp)2, v105, v106, 0u, 0u);
         const ValueId v109_p = b.binary(BinaryOp::Mul, v107, v98);
         const ValueId v109 = b.binary(BinaryOp::Add, v109_p, v81);
-        const ValueId v115 = b.select(v34, v85, v109);
-        return v115;
+        const ValueId v110 = inline_unary(b, (UnaryOp)10, v14, 0u, 0u, 0u);
+        const ValueId v111 = b.constant(0x1.0000000000000p+2);
+        const ValueId v112 = b.cmp((CmpOp)2, v110, v111);
+        const ValueId v116 = b.select(v112, v109, v81);
+        const ValueId v122 = b.select(v34, v85, v116);
+        return v122;
       }
       case 12u: {
         const ValueId v9 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
@@ -3025,10 +3029,14 @@ ValueId emit_skew_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& arg
         const ValueId v112 = inline_binary(b, (BinaryOp)2, v110, v111, 0u, 0u);
         const ValueId v114_p = b.binary(BinaryOp::Mul, v112, v103);
         const ValueId v114 = b.binary(BinaryOp::Add, v114_p, v86);
-        const ValueId v120 = b.select(v39, v90, v114);
-        const ValueId v121_p = b.binary(BinaryOp::Mul, v12, v11);
-        const ValueId v121 = b.binary(BinaryOp::Add, v121_p, v120);
-        return v121;
+        const ValueId v115 = inline_unary(b, (UnaryOp)10, v19, 0u, 0u, 0u);
+        const ValueId v116 = b.constant(0x1.0000000000000p+2);
+        const ValueId v117 = b.cmp((CmpOp)2, v115, v116);
+        const ValueId v121 = b.select(v117, v114, v86);
+        const ValueId v127 = b.select(v39, v90, v121);
+        const ValueId v128_p = b.binary(BinaryOp::Mul, v12, v11);
+        const ValueId v128 = b.binary(BinaryOp::Add, v128_p, v127);
+        return v128;
       }
       case 14u: {
         const ValueId v9 = inline_unary(b, (UnaryOp)2, args[2], 0u, 0u, 0u);
@@ -3120,9 +3128,13 @@ ValueId emit_skew_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& arg
         const ValueId v115 = inline_binary(b, (BinaryOp)2, v113, v114, 0u, 0u);
         const ValueId v117_p = b.binary(BinaryOp::Mul, v115, v106);
         const ValueId v117 = b.binary(BinaryOp::Add, v117_p, v89);
-        const ValueId v123 = b.select(v42, v93, v117);
-        const ValueId v124 = inline_binary(b, (BinaryOp)0, v16, v123, 0u, 0u);
-        return v124;
+        const ValueId v118 = inline_unary(b, (UnaryOp)10, v22, 0u, 0u, 0u);
+        const ValueId v119 = b.constant(0x1.0000000000000p+2);
+        const ValueId v120 = b.cmp((CmpOp)2, v118, v119);
+        const ValueId v124 = b.select(v120, v117, v89);
+        const ValueId v130 = b.select(v42, v93, v124);
+        const ValueId v131 = inline_binary(b, (BinaryOp)0, v16, v130, 0u, 0u);
+        return v131;
       }
       case 15u: {
         const ValueId v9 = inline_unary(b, (UnaryOp)2, args[2], 0u, 0u, 0u);
@@ -3216,9 +3228,13 @@ ValueId emit_skew_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& arg
         const ValueId v117 = inline_binary(b, (BinaryOp)2, v115, v116, 0u, 0u);
         const ValueId v119_p = b.binary(BinaryOp::Mul, v117, v108);
         const ValueId v119 = b.binary(BinaryOp::Add, v119_p, v91);
-        const ValueId v125 = b.select(v44, v95, v119);
-        const ValueId v126 = inline_binary(b, (BinaryOp)0, v18, v125, 0u, 0u);
-        return v126;
+        const ValueId v120 = inline_unary(b, (UnaryOp)10, v24, 0u, 0u, 0u);
+        const ValueId v121 = b.constant(0x1.0000000000000p+2);
+        const ValueId v122 = b.cmp((CmpOp)2, v120, v121);
+        const ValueId v126 = b.select(v122, v119, v91);
+        const ValueId v132 = b.select(v44, v95, v126);
+        const ValueId v133 = inline_binary(b, (BinaryOp)0, v18, v132, 0u, 0u);
+        return v133;
       }
       default:
         return b.constant(0.0);

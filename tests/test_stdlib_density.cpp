@@ -691,9 +691,9 @@ void test_accuracy() {
       for (int v = 0; v < 2; ++v) {
         const double c = cs[v];
         const double ratio = tier_ratio(ys[v], t, A);
-        const bool ok = verdict(ys[v], t, A) != Verdict::kOver ||
-                        (!std::isfinite(c) ||
-                         std::fabs(ys[v] - t) <= std::fabs(c - t));
+        const bool ok =
+            verdict(ys[v], t, A) != Verdict::kOver ||
+            (!std::isfinite(c) || std::fabs(ys[v] - t) <= std::fabs(c - t));
         char msg[160];
         std::snprintf(
             msg, sizeof msg,
@@ -878,10 +878,9 @@ void test_ieee_edges() {
                name == "skew_double_exponential" ||
                name == "double_exponential" || name == "logistic" ||
                name == "gumbel");
-          const bool pareto2_lambda_sub =
-              name == "pareto_type_2" && k == 2 &&
-              (std::string(label) == "+sub" ||
-               std::string(label) == "+sub_recip");
+          const bool pareto2_lambda_sub = name == "pareto_type_2" && k == 2 &&
+                                          (std::string(label) == "+sub" ||
+                                           std::string(label) == "+sub_recip");
           bool ok = same_call(got, want, active);
           if (!ok && stan_sub_recip_nan) {
             // Stan Math multiplies by inv(1e-309) = +inf and produces 0 * inf =
@@ -1055,12 +1054,21 @@ void test_subnormal_and_large_scale() {
        OP_LOGISTIC_LPDF,
        {{1e-309}, {0.0}, {1e-309}},
        NAN},
-      {"logistic 1e308/1e308", OP_LOGISTIC_LPDF, {{1e308}, {0.0}, {1e308}}, NAN},
-      {"gumbel 1e-309/1e-309", OP_GUMBEL_LPDF, {{1e-309}, {0.0}, {1e-309}}, NAN},
+      {"logistic 1e308/1e308",
+       OP_LOGISTIC_LPDF,
+       {{1e308}, {0.0}, {1e308}},
+       NAN},
+      {"gumbel 1e-309/1e-309",
+       OP_GUMBEL_LPDF,
+       {{1e-309}, {0.0}, {1e-309}},
+       NAN},
       {"gumbel 1e308/1e308", OP_GUMBEL_LPDF, {{1e308}, {0.0}, {1e308}}, NAN},
       {"rayleigh 1e-309/1e-309", OP_RAYLEIGH_LPDF, {{1e-309}, {1e-309}}, NAN},
       {"rayleigh 1e308/1e308", OP_RAYLEIGH_LPDF, {{1e308}, {1e308}}, NAN},
-      {"frechet 1e-309/1e-309", OP_FRECHET_LPDF, {{1e-309}, {2.0}, {1e-309}}, NAN},
+      {"frechet 1e-309/1e-309",
+       OP_FRECHET_LPDF,
+       {{1e-309}, {2.0}, {1e-309}},
+       NAN},
       {"frechet 1e308/1e308", OP_FRECHET_LPDF, {{1e308}, {2.0}, {1e308}}, NAN},
       {"inv_gamma 1e-309/1e-309",
        OP_INV_GAMMA_LPDF,
@@ -1075,7 +1083,10 @@ void test_subnormal_and_large_scale() {
        OP_SCALED_INV_CHI_SQUARE_LPDF,
        {{1e-309}, {2.0}, {1e-155}},
        NAN},
-      {"weibull 1e-309/1e-309", OP_WEIBULL_LPDF, {{1e-309}, {2.0}, {1e-309}}, NAN},
+      {"weibull 1e-309/1e-309",
+       OP_WEIBULL_LPDF,
+       {{1e-309}, {2.0}, {1e-309}},
+       NAN},
       {"weibull 1e308/1e308", OP_WEIBULL_LPDF, {{1e308}, {2.0}, {1e308}}, NAN},
       {"loglogistic 1e-309/1e-309",
        OP_LOGLOGISTIC_LPDF,

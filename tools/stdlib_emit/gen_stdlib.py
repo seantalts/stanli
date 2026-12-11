@@ -899,7 +899,7 @@ def emit_variant(fam, el, vid, hoist, recips, L):
 
 
 HEX = re.compile(r'-?0x[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?p[+-]?\d+')
-UNARY_PACKET = {1: "block_exp", 2: "block_log", 29: "block_log1m"}
+UNARY_PACKET = {1: "block_exp", 2: "block_log", 19: "block_erfc", 29: "block_log1m"}
 # Packet forms whose op carries an aux: (UnaryOp, aux) -> function.
 UNARY_PACKET_AUX = {(3, 1): "block_log1p"}   # Log1p, kLog1pChecked
 
@@ -963,7 +963,7 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
     L.append("    (void)act;")
     decl_at = len(L)
 
-    def loops(stmts, ind):
+    def loops(stmts, ind, external_refs=frozenset()):
         # Consecutive statements under the same guard share one loop over
         # the lanes, so that a lane's values stay in registers between
         # them; a packet log or exp is a loop of its own. A value that only
@@ -991,6 +991,17 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             if packet:
                 src = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', src_tok)
                 pk = f"{packet}({src}, {m.group(1)}, nb);"
+                items.append(("packet", f"if constexpr (kGrad) {pk}" if tag else pk, st))
+                continue
+            me = re.match(
+                r'(?:if \(act & 0x[0-9a-f]+u\) )?'
+                r'ir::unary_pullback_of<\(ir::UnaryOp\)19>\(0u, (\w+(?:\[\d+\])?), \w+(?:\[\d+\])?, (\w+(?:\[\d+\])?), (\w+(?:\[\d+\])?)\);$',
+                st)
+            if me:
+                sx = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', me.group(1))
+                ss = me.group(2)
+                sd = re.sub(r'^g\[(\d+)\]$', r'gb[\1]', me.group(3))
+                pk = f"block_erfc_pullback({sx}, {ss}, {sd}, nb);"
                 items.append(("packet", f"if constexpr (kGrad) {pk}" if tag else pk, st))
                 continue
             g = re.match(r'if \((act & 0x[0-9a-f]+u)\) (.*)$', st)
@@ -1056,11 +1067,12 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             if what == "packet":
                 L.append(f"{ind}{sts[0]}")
                 arrays |= refs[n_]
+                cell_arrays |= cell_refs[n_]
                 continue
             defined = set()
             for st in sts:
                 defined |= set(re.findall(r'const double (v\d+) = ', st))
-            others = set().union(*(refs[m] for m in range(len(plan)) if m != n_))
+            others = set(external_refs).union(*(refs[m] for m in range(len(plan)) if m != n_))
             other_cells = set().union(*(cell_refs[m] for m in range(len(plan)) if m != n_))
             local_cells = cell_refs[n_] - other_cells
             local = (defined - others) | local_cells
@@ -1097,11 +1109,218 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             if gd:
                 L.append(f"{ind}}}")
         return arrays, cell_arrays
+    def specialize_guards(all_stmts):
+        """If forward boolean guard masks (like x >= 15.0 in log_erfc) gate a
+        large tail/compensation path (>= 10 dead statements when all lanes are
+        0), split into (prefix, guards, fast_rest, full_rest)."""
+        body_end = next(idx for idx, s in enumerate(all_stmts)
+                        if s.startswith("lpb[i] = "))
+        guards = []
+        for idx in range(body_end):
+            m = re.match(r'^const double (v\d+) = \(.+\) \? 1\.0 : 0\.0;$',
+                         all_stmts[idx])
+            if not m:
+                continue
+            g = m.group(1)
+            pat = re.compile(rf'\({g} [!=]= 0\.0\) \?')
+            if any(pat.search(s) for s in all_stmts[idx + 1:]):
+                guards.append((idx, g))
+        if not guards:
+            return None
+
+        def fold_and_dce(stmts, gset):
+            out = []
+            for s in stmts:
+                ns = s
+                for g in gset:
+                    ns = re.sub(
+                        rf'\({g} != 0\.0\) \? ([^?:;]+?) : ([^?:;]+)',
+                        r'\2', ns)
+                    ns = re.sub(
+                        rf'\({g} == 0\.0\) \? ([^?:;]+?) : ([^?:;]+)',
+                        r'\1', ns)
+                out.append(ns)
+            # Propagate zero adjoint seeds on GRAD lines (from untaken Select
+            # branches) and drop dead pure value defs / unused adjoint cell
+            # writes to fixpoint.
+            changed = True
+            while changed:
+                changed = False
+                zeros = set()
+                written_a = set()
+                used_a = set()
+                for s in out:
+                    if not s.startswith("GRAD:"):
+                        continue
+                    body_s = s[5:]
+                    used_a |= set(re.findall(r'\ba\d+\b', body_s))
+                    mw = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?(a\d+) [-+]= ', body_s)
+                    if mw:
+                        written_a.add(mw.group(1))
+                    mwp = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?ir::(?:unary|table)_pullback_of<[^>]+>\(.*, (a\d+)\);$', body_s)
+                    if mwp:
+                        written_a.add(mwp.group(1))
+                    mwb = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?ir::binary_pullback_of<[^>]+>\(.*, (a\d+|sink|g\[\d+\]), (a\d+|sink|g\[\d+\])\);$', body_s)
+                    if mwb:
+                        for tok in (mwb.group(1), mwb.group(2)):
+                            if tok.startswith("a"):
+                                written_a.add(tok)
+                    mz = re.match(
+                        r'^(?:const double (v\d+) = (?:0x0\.0p\+0|0\.0)|'
+                        r'const double (v\d+) = \(act & 0x[0-9a-f]+u\) \? \((?:0x0\.0p\+0|0\.0)\) : 0\.0);$',
+                        body_s)
+                    if mz:
+                        zeros.add(mz.group(1) or mz.group(2))
+                zeros |= (used_a - written_a)
+                if zeros:
+                    new_out = []
+                    for s in out:
+                        if not s.startswith("GRAD:"):
+                            new_out.append(s)
+                            continue
+                        body_s = s[5:]
+                        # Drop accums/pullbacks whose seed is a known zero.
+                        mm = re.match(
+                            r'^const double (v\d+) = (?:(?:\(act & 0x[0-9a-f]+u\) \? \()?'
+                            r'ir::binary_value_of<\(ir::BinaryOp\)2>\(([^,]+), ([^)]+)\)'
+                            r'|(?:\(act & 0x[0-9a-f]+u\) \? \()?'
+                            r'ir::unary_value_of<\(ir::UnaryOp\)0>\(0u, ([^)]+)\)'
+                            r'|(?:\(act & 0x[0-9a-f]+u\) \? \()?'
+                            r'ir::binary_value_of<\(ir::BinaryOp\)3>\(([^,]+), [^)]+\))',
+                            body_s)
+                        if mm:
+                            vout = mm.group(1)
+                            a1, a2, u1, d1 = mm.group(2), mm.group(3), mm.group(4), mm.group(5)
+                            if (a1 in zeros or a2 in zeros or u1 in zeros or d1 in zeros):
+                                new_out.append(f"GRAD:const double {vout} = 0.0;")
+                                if vout not in zeros:
+                                    changed = True
+                                continue
+                        # Drop fma/accum/pullback statements fed by a zero seed.
+                        macc = re.match(
+                            r'^(?:if \(act & 0x[0-9a-f]+u\) )?(?:[ag]\[\d+\]|a\d+) [-+]= ([va]\d+)(?: \* [^;]+)?;',
+                            body_s)
+                        if macc and macc.group(1) in zeros:
+                            changed = True
+                            continue
+                        mpb = re.match(
+                            r'^(?:if \(act & 0x[0-9a-f]+u\) )?ir::(?:unary|table)_pullback_of<[^>]+>\(.*, ([va]\d+), [^,]+\);$',
+                            body_s)
+                        if mpb and mpb.group(1) in zeros:
+                            changed = True
+                            continue
+                        mpbb = re.match(
+                            r'^(?:if \(act & 0x[0-9a-f]+u\) )?ir::binary_pullback_of<[^>]+>\(.*, ([va]\d+), [^,]+, [^,]+\);$',
+                            body_s)
+                        if mpbb and mpbb.group(1) in zeros:
+                            changed = True
+                            continue
+                        # Simplify Add(x, zero) -> x and Add(zero, x) -> x.
+                        madd = re.match(
+                            r'^const double (v\d+) = (?:\(act & 0x[0-9a-f]+u\) \? \()?'
+                            r'ir::binary_value_of<\(ir::BinaryOp\)0>\(([^,]+), ([^)]+)\)(?:\) : 0\.0)?;',
+                            body_s)
+                        if madd:
+                            vout, x1, x2 = madd.group(1), madd.group(2), madd.group(3)
+                            if x1 in zeros and x2 in zeros:
+                                new_out.append(f"GRAD:const double {vout} = 0.0;")
+                                changed = True
+                                continue
+                            if x2 in zeros:
+                                new_out.append(f"GRAD:const double {vout} = {x1};")
+                                changed = True
+                                continue
+                            if x1 in zeros:
+                                new_out.append(f"GRAD:const double {vout} = {x2};")
+                                changed = True
+                                continue
+                        new_out.append(s)
+                    out = new_out
+                reads_v, reads_a = set(), set()
+                for s in out:
+                    body_s = s[5:] if s.startswith("GRAD:") else s
+                    md = re.match(r'^(?:const double (v\d+) = |if \(act & 0x[0-9a-f]+u\) )', body_s)
+                    if md and md.group(1):
+                        rhs = body_s[body_s.index("=") + 1:]
+                        reads_v |= set(re.findall(r'\bv\d+\b', rhs))
+                        reads_a |= set(re.findall(r'\ba\d+\b', rhs))
+                    else:
+                        # Accums write the LHS cell (or last arg of pullback) and read the rest.
+                        ma = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?(a\d+) \+= (.*)$', body_s)
+                        mp = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?ir::(?:unary|table)_pullback_of<[^>]+>\((.*), (a\d+)\);$', body_s)
+                        if ma:
+                            reads_v |= set(re.findall(r'\bv\d+\b', ma.group(2)))
+                            reads_a |= set(re.findall(r'\ba\d+\b', ma.group(2)))
+                        elif mp:
+                            reads_v |= set(re.findall(r'\bv\d+\b', mp.group(1)))
+                            reads_a |= set(re.findall(r'\ba\d+\b', mp.group(1)))
+                        else:
+                            reads_v |= set(re.findall(r'\bv\d+\b', body_s))
+                            reads_a |= set(re.findall(r'\ba\d+\b', body_s))
+                kept = []
+                for s in out:
+                    body_s = s[5:] if s.startswith("GRAD:") else s
+                    mv = re.match(r'^const double (v\d+) = ', body_s)
+                    if mv and mv.group(1) not in reads_v and \
+                            "UnaryOp)3>(1u," not in body_s and \
+                            "UnaryOp)29>" not in body_s:
+                        changed = True
+                        continue
+                    ma = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?(a\d+) \+= ', body_s)
+                    if ma and ma.group(1) not in reads_a:
+                        changed = True
+                        continue
+                    mp = re.match(r'^(?:if \(act & 0x[0-9a-f]+u\) )?ir::(?:unary|table)_pullback_of<[^>]+>\(.*, (a\d+)\);$', body_s)
+                    if mp and mp.group(1) not in reads_a:
+                        changed = True
+                        continue
+                    kept.append(s)
+                out = kept
+            return out
+
+        gnames = [g for _, g in guards]
+        # Prefix: statements needed to compute all guard masks (no packets/calls).
+        need = set(gnames)
+        prefix_idx = set()
+        for idx in range(body_end - 1, -1, -1):
+            s = all_stmts[idx]
+            mv = re.match(r'^const double (v\d+) = ', s)
+            if mv and mv.group(1) in need:
+                if not lanes_ok(s):
+                    return None
+                prefix_idx.add(idx)
+                rhs = s[s.index("=") + 1:]
+                need |= set(re.findall(r'\bv\d+\b', rhs))
+        prefix = [all_stmts[i] for i in range(body_end) if i in prefix_idx]
+        full_rest = [all_stmts[i] for i in range(len(all_stmts)) if i not in prefix_idx]
+        fast_rest = fold_and_dce(full_rest, set(gnames))
+        if len(full_rest) - len(fast_rest) < 10:
+            return None
+        return prefix, gnames, fast_rest, full_rest
+
     # The forward and the pullback in one schedule, so that a loop runs both
     # where it can (a pullback line only when kGrad).
     L.append("    (void)gb;")
-    arrays, cell_arrays = loops(
-        body + [f"lpb[i] = {result};"] + ["GRAD:" + g_ for g_ in grad], "    ")
+    all_stmts = body + [f"lpb[i] = {result};"] + ["GRAD:" + g_ for g_ in grad]
+    spec = specialize_guards(all_stmts)
+    if spec is not None:
+        prefix, gnames, fast_rest, full_rest = spec
+        rest_refs = set(gnames) | set(re.findall(r'\bv\d+\b', " ".join(fast_rest + full_rest)))
+        a0, c0 = loops(prefix, "    ", external_refs=rest_refs)
+        L.append("    int any_guard = 0;")
+        L.append("    STANLI_LANES")
+        L.append("    for (int i = 0; i < nb; ++i)")
+        cond = " | ".join(f"(({g}[i] != 0.0) ? 1 : 0)" for g in gnames)
+        L.append(f"      any_guard |= {cond};")
+        L.append("    if (!any_guard) {")
+        a1, c1 = loops(fast_rest, "      ")
+        L.append("      return;")
+        L.append("    }")
+        a2, c2 = loops(full_rest, "    ")
+        arrays = a0 | a1 | a2 | set(gnames)
+        cell_arrays = c0 | c1 | c2
+    else:
+        arrays, cell_arrays = loops(all_stmts, "    ")
     cell_decls = [f"    [[maybe_unused]] alignas(64) double a{i}[kB] = {{}};"
                   for i in cells if f"a{i}" in cell_arrays]
     val_decls = [f"    [[maybe_unused]] alignas(64) double {v}[kB];"

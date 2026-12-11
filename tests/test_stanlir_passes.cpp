@@ -5331,8 +5331,8 @@ void test_inline_stdlib_subnormal_grad() {
   };
   for (const auto& c : cases) {
     for (bool propto : {false, true}) {
-      for (uint8_t act : {uint8_t{0x1}, uint8_t{0x3}, uint8_t{0x5},
-                          uint8_t{0x7}}) {
+      for (uint8_t act :
+           {uint8_t{0x1}, uint8_t{0x3}, uint8_t{0x5}, uint8_t{0x7}}) {
         const std::string tag = std::string(c.name) +
                                 " act=" + std::to_string(act) +
                                 (propto ? " propto" : "");
@@ -5375,8 +5375,7 @@ void test_inline_stdlib_subnormal_grad() {
           std::string(c.name) + (use_jit ? " jit" : " interp");
       expect_true(mtag + " finite lp", !o.threw && std::isfinite(o.lp));
       if (!std::isnan(c.want_lp))
-        expect_true(mtag + " lp matches",
-                    std::fabs(o.lp - c.want_lp) < 1e-9);
+        expect_true(mtag + " lp matches", std::fabs(o.lp - c.want_lp) < 1e-9);
     }
   }
 }
@@ -5803,9 +5802,9 @@ void test_post_ad_cse_and_licm() {
       }
     }
     expect_count("post_ad_licm hoisted Exp(y) out of For", joint_loop_exps, 0);
-    expect_true("post_ad_licm+cse+fold left <= 1 Exp(y) outside For",
-                count_in_region(mj, fb_body, OpKind::Unary,
-                                (int)UnaryOp::Exp) <= 1);
+    expect_true(
+        "post_ad_licm+cse+fold left <= 1 Exp(y) outside For",
+        count_in_region(mj, fb_body, OpKind::Unary, (int)UnaryOp::Exp) <= 1);
     check_joint_matches_split("post_ad_licm exp loop", p,
                               {{0.5}, {-0.25}, {2.0}});
   }

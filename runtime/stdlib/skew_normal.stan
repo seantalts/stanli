@@ -25,7 +25,8 @@ functions {
     real xm2 = fmax(xm, -27.0);
     real corr = -1.1283791670955125738961589031215452 * exp(-square(xm2))
                 * inv(e_val) * dx_safe;
-    real body = log_arg + corr;
+    real body_dx = log_arg + corr;
+    real body = abs(x) > 4.0 ? body_dx : log_arg;
     return x >= c15 ? asymp : body;
   }
   void skew_normal_check1(real y, int idx) {

@@ -698,7 +698,8 @@ void test_ad_reciprocal_cse() {
     expect_valid(m, IrStage::PostAD, "recip_cse: div+log PostAD valid");
 
     const BwdDivCounts bwd_c = count_div_ops(m, m.functions[ad.bwd_fn].body);
-    expect(bwd_c.inv == 0, "recip_cse: div+log Bwd synthesizes 0 unguarded Inv");
+    expect(bwd_c.inv == 0,
+           "recip_cse: div+log Bwd synthesizes 0 unguarded Inv");
     expect(bwd_c.div == 2 && bwd_c.unary_rule_log == 0 &&
                bwd_c.binary_rule_div == 0,
            "recip_cse: div+log Bwd uses 2 safe Divs (da and factored db)");

@@ -191,6 +191,55 @@ using PrologueFn = bool (*)(const double* x, double* pre);
   y = Eigen::Map<const Eigen::ArrayXd>(neg, nb).log1p();
 }
 
+// erfc of a block's lanes, isolated out of arithmetic loops so the surrounding
+// arithmetic vectorizes under STANLI_LANES.
+[[gnu::noinline]] inline void block_erfc(const double* in, double* out,
+                                         int nb) {
+  for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
+}
+
+// Pullback of erfc(x) over a block's lanes using packet exp(-x^2) and the same
+// Dekker square-error correction as ir::erfc_slope for |x| > 2.
+[[gnu::noinline]] inline void block_erfc_pullback(const double* x,
+                                                  const double* seed,
+                                                  double* acc, int nb) {
+  alignas(64) double neg_x2[kB], ex[kB];
+  bool any_large = false;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    neg_x2[i] = -(x[i] * x[i]);
+    any_large |= std::fabs(x[i]) > 2.0;
+  }
+  block_exp(neg_x2, ex, nb);
+  constexpr double kTwoOverSqrtPi = 1.1283791670955125738961589031215452;
+  if (!any_large) {
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double slope = ex[i] == 0.0 ? -0.0 : -(kTwoOverSqrtPi * ex[i]);
+      acc[i] += seed[i] * slope;
+    }
+    return;
+  }
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double xi = x[i];
+    const double x2 = xi * xi;
+    double slope;
+    if (ex[i] == 0.0) {
+      slope = -0.0;
+    } else if (std::fabs(xi) <= 2.0) {
+      slope = -(kTwoOverSqrtPi * ex[i]);
+    } else {
+      const double c = 134217729.0 * xi;
+      const double xh = c - (c - xi);
+      const double xl = xi - xh;
+      const double e = ((xh * xh - x2) + 2.0 * xh * xl) + xl * xl;
+      slope = -(kTwoOverSqrtPi * (ex[i] * (1.0 - e)));
+    }
+    acc[i] += seed[i] * slope;
+  }
+}
+
 // The sum of a block's first m lanes: Eigen's reduction, a tree over its
 // packets.
 inline double block_sum(const double* v, int m) {

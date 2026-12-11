@@ -3341,9 +3341,8 @@ void ReverseAd::flush_recip(ValueId x) {
   if (it == pending_recip_.end()) return;
   const PendingRecip pr = it->second;
   pending_recip_.erase(it);
-  const ValueId c = pr.is_div
-                        ? b_.binary(BinaryOp::Div, pr.coeff, pr.factor)
-                        : b_.binary(BinaryOp::Mul, pr.coeff, pr.factor);
+  const ValueId c = pr.is_div ? b_.binary(BinaryOp::Div, pr.coeff, pr.factor)
+                              : b_.binary(BinaryOp::Mul, pr.coeff, pr.factor);
   if (va(x))
     contribute(x, c);
   else
