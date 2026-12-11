@@ -619,7 +619,8 @@ void register_elementwise_kernels() {
   register_kernel(OP_SUM_VEC, Kernel{sum_vec_fwd, sum_vec_bwd, nullptr});
   register_kernel(OP_SEGMENT_SUM,
                   Kernel{segment_sum_fwd, segment_sum_bwd, nullptr});
-  register_kernel(OP_PROD_VEC, Kernel{prod_vec_fwd, prod_vec_bwd, nullptr});
+  register_kernel(OP_PROD_VEC, Kernel{prod_vec_fwd, prod_vec_bwd, nullptr,
+                                      nullptr, backward_reads_in0_only});
   register_kernel(OP_EXTREMA_VEC,
                   Kernel{extrema_vec_fwd, extrema_vec_bwd, extrema_scratch});
   register_kernel(
@@ -630,7 +631,8 @@ void register_elementwise_kernels() {
                                                set_index_inplace_bwd, nullptr});
   register_kernel(OP_SLICE, Kernel{slice_fwd, slice_bwd, nullptr});
   register_kernel(OP_DYNAMIC_SLICE,
-                  Kernel{dynamic_slice_fwd, dynamic_slice_bwd, nullptr});
+                  Kernel{dynamic_slice_fwd, dynamic_slice_bwd, nullptr, nullptr,
+                         backward_reads_in1_only});
   register_kernel(OP_SET_SLICE, Kernel{set_slice_fwd, set_slice_bwd, nullptr});
   register_kernel(OP_SET_SLICE_INPLACE, Kernel{set_slice_inplace_fwd,
                                                set_slice_inplace_bwd, nullptr});

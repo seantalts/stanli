@@ -1206,6 +1206,44 @@ std::vector<AdjRange> touched_adjoint_ranges(const Module& m, uint32_t fn,
 
 namespace {
 
+// Whether `op` is a Forward CallKernel for plain OP_ADD or OP_SUB whose output
+// matches input 0's container size, so output and input 0 may share value
+// storage (`a = a +/- b` in place) and adjoint cell (`dA` is `dOut` in place,
+// leaving only `dB +/-= dOut`).
+bool is_inplace_linear_kernel(const Module& m, const Op& op) {
+  if (op.kind != OpKind::CallKernel ||
+      op.sub != (uint16_t)KernelCall::Forward || op.n_in != 2 ||
+      op.n_out != 1 || op.aux >= m.sites.size())
+    return false;
+  const KernelSite& s = m.sites[op.aux];
+  if ((s.opcode != OP_ADD && s.opcode != OP_SUB) || s.variant != 0 ||
+      s.dyn_lengths != 0 || s.stateful || s.scratch_len != 0 ||
+      s.forward == nullptr || s.backward == nullptr ||
+      (s.adjoint_mask & 1u) == 0)
+    return false;
+  const Kernel* k = find_kernel(s.opcode);
+  if (k == nullptr || k->forward != s.forward || k->backward != s.backward)
+    return false;
+  const ValueId x = m.in(op, 0), z = m.in(op, 1), y = m.out(op, 0);
+  if (x == z) return false;
+  const int64_t sz = m.type(y).size();
+  return sz >= 2 && m.type(x).size() == sz;
+}
+
+bool is_inplace_linear_op(const Module& m, const Op& op) {
+  if (is_inplace_linear_kernel(m, op)) return true;
+  if (op.kind == OpKind::Binary &&
+      ((BinaryOp)op.sub == BinaryOp::Add ||
+       (BinaryOp)op.sub == BinaryOp::Sub) &&
+      op.n_in == 2 && op.n_out == 1) {
+    const ValueId x = m.in(op, 0), z = m.in(op, 1), y = m.out(op, 0);
+    if (x == z) return false;
+    const int64_t sz = m.type(y).size();
+    return sz >= 2 && m.type(x).size() == sz;
+  }
+  return false;
+}
+
 class VersionCoalescer {
  public:
   VersionCoalescer(const Module& m, uint32_t fn_idx, const FnInfo& info,
@@ -1250,14 +1288,18 @@ class VersionCoalescer {
     croot_.resize(vals_.size());
     for (size_t i = 0; i < vals_.size(); ++i) sroot_[i] = croot_[i] = (int)i;
     copy_groups();
-    // Inserts first: they are the copies inside a trip.
+    // Inserts and in-place linear updates (OP_ADD/OP_SUB, Binary Add/Sub)
+    // first: they are the copies inside a trip.
     for (OpId oi : info_.ops) {
       const Op op = m_.op(oi);
-      if (op.kind != OpKind::Insert) continue;
-      const ValueId x = m_.in(op, 0);
-      bool once = true;
-      for (int k = 1; k < op.n_in; ++k) once = once && m_.in(op, k).v != x.v;
-      if (once) merge(x, m_.out(op), true, cell_ok);
+      if (op.kind == OpKind::Insert) {
+        const ValueId x = m_.in(op, 0);
+        bool once = true;
+        for (int k = 1; k < op.n_in; ++k) once = once && m_.in(op, k).v != x.v;
+        if (once) merge(x, m_.out(op), true, cell_ok);
+      } else if (is_inplace_linear_op(m_, op)) {
+        merge(m_.in(op, 0), m_.out(op), true, cell_ok);
+      }
     }
     for (OpId oi : info_.ops) {
       const Op op = m_.op(oi);
@@ -1558,7 +1600,8 @@ class VersionCoalescer {
       return r == small_root || r == large_root;
     };
     const auto allowed = [&](const Op& op, int pos) {
-      return (op.kind == OpKind::Insert && pos == 0) ||
+      return ((op.kind == OpKind::Insert || is_inplace_linear_op(m_, op)) &&
+              pos == 0) ||
              (op.kind == OpKind::For && pos >= 2) || op.kind == OpKind::While;
     };
     for (int j : small) {
@@ -1991,6 +2034,7 @@ class ReverseAd {
   ValueMap adjv_;  // value -> its adjoint so far in the Bwd being emitted
   // Cross-forward/reverse reciprocal CSE (non-Callback only).
   std::vector<ValueId> op_recip_;
+  std::unordered_map<uint32_t, uint32_t> inplace_linear_site_;
   std::unordered_map<uint32_t, uint32_t> region_div_count_;
   std::unordered_map<uint32_t, ValueId> bwd_recip_;
   struct PendingRecip {
@@ -2355,7 +2399,9 @@ void ReverseAd::release_defs(OpId oi) {
   for (int k = 0; k < op.n_out; ++k) {
     const ValueId y = m_.out(op, k);
     if (!versioned_[y.v]) continue;
-    if (op.kind == OpKind::Insert && same_cell(m_.in(op, 0), y)) continue;
+    if ((op.kind == OpKind::Insert || is_inplace_linear_op(m_, op)) &&
+        same_cell(m_.in(op, 0), y))
+      continue;
     b_.emit(OpKind::AdjZero, 0, {y}, {}, 0, 0, kEffect);
   }
 }
@@ -2758,17 +2804,11 @@ void ReverseAd::mark_reads(OpId oi) {
       break;
     case OpKind::CallKernel: {
       const KernelSite& s = m_.sites[op.aux];
-      uint8_t in_mask = (uint8_t)(s.primal_read_mask & 0x3Fu);
-      uint8_t out_mask = (uint8_t)(s.primal_read_mask >> 6);
-      if (s.primal_reads) {
-        const BackwardPrimalReads r = s.primal_reads(s.variant);
-        in_mask = r.input_mask;
-        out_mask = r.output_mask;
-      }
+      const BackwardPrimalReads r = kernel_primal_reads(m_, op, s);
       for (int k = 0; k < op.n_in; ++k)
-        if (in_mask & (1u << k)) need(m_.in(op, k));
+        if (r.input_mask & (1u << k)) need(m_.in(op, k));
       for (int k = 0; k < op.n_out; ++k)
-        if (out_mask & (1u << k)) need(m_.out(op, k));
+        if (r.output_mask & (1u << k)) need(m_.out(op, k));
       break;
     }
     case OpKind::Const:
@@ -3682,7 +3722,9 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
           c = mul(neg(P(y)), b_.binary(BinaryOp::Div, seed, P(in(1))));
         contribute(in(1), c);
       }
-      uint32_t active = (act(in(0)) && !va(in(0)) ? 1u : 0u) |
+      const bool inplace_lhs =
+          is_inplace_linear_op(m_, op) && same_cell(in(0), y);
+      uint32_t active = (!inplace_lhs && act(in(0)) && !va(in(0)) ? 1u : 0u) |
                         (act(in(1)) && !va(in(1)) ? 2u : 0u);
       if (active == 0) return;
       const std::vector<ValueId> ins{in(0),
@@ -3857,38 +3899,53 @@ bool summed_density_pullback(const Module& m, const Op& op) {
 }
 
 void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
-  const KernelSite& s = m_.sites[op.aux];
-  uint8_t in_mask = (uint8_t)(s.primal_read_mask & 0x3Fu);
-  uint8_t out_mask = (uint8_t)(s.primal_read_mask >> 6);
-  if (s.primal_reads) {
-    const BackwardPrimalReads r = s.primal_reads(s.variant);
-    in_mask = r.input_mask;
-    out_mask = r.output_mask;
+  uint32_t site_idx = op.aux;
+  if (is_inplace_linear_kernel(m_, op) &&
+      same_cell(m_.in(op, 0), m_.out(op, 0))) {
+    // in[0] and out share one adjoint cell: dIn0 is already dOut in place,
+    // so skip dIn0 += dOut and only update in[1] (if active).
+    if (!active(m_, m_.in(op, 1)) || (m_.sites[op.aux].adjoint_mask & 2u) == 0)
+      return;
+    settle(m_.out(op, 0));
+    auto it = inplace_linear_site_.find(op.aux);
+    if (it != inplace_linear_site_.end()) {
+      site_idx = it->second;
+    } else {
+      KernelSite inplace = m_.sites[op.aux];
+      inplace.adjoint_mask = static_cast<uint8_t>(inplace.adjoint_mask & ~1u);
+      site_idx = (uint32_t)m_.sites.size();
+      m_.sites.push_back(std::move(inplace));
+      inplace_linear_site_.emplace(op.aux, site_idx);
+    }
   }
+  const KernelSite& s = m_.sites[site_idx];
+  const BackwardPrimalReads r = kernel_primal_reads(m_, op, s);
   std::vector<ValueId> ins;
   for (int k = 0; k < op.n_in; ++k) ins.push_back(m_.in(op, k));
   for (int k = 0; k < op.n_in; ++k)
-    ins.push_back((in_mask >> k) & 1u ? pv(map, m_.in(op, k)) : m_.in(op, k));
+    ins.push_back((r.input_mask >> k) & 1u ? pv(map, m_.in(op, k))
+                                           : m_.in(op, k));
   for (int k = 0; k < op.n_out; ++k) ins.push_back(m_.out(op, k));
   for (int k = 0; k < op.n_out; ++k)
-    ins.push_back((out_mask >> k) & 1u ? pv(map, m_.out(op, k))
-                                       : m_.out(op, k));
+    ins.push_back((r.output_mask >> k) & 1u ? pv(map, m_.out(op, k))
+                                            : m_.out(op, k));
   // The kernel's additions to the adjoints of its inputs fold across the
   // loop's trips like an AdjAccum's (kCompensated).
   uint8_t fold_flag = 0;
   for (int k = 0; k < op.n_in; ++k)
-    if (fold(m_.in(op, k))) fold_flag = kCompensated;
+    if (((s.adjoint_mask >> k) & 1u) && fold(m_.in(op, k)))
+      fold_flag = kCompensated;
   if (summed_density_pullback(m_, op)) {
     const KernelCall call = opt_.multi_sweep ? KernelCall::DensityBackwardRead
                                              : KernelCall::DensityBackwardPop;
-    b_.emit(OpKind::CallKernel, (uint16_t)call, ins, {}, op.aux,
+    b_.emit(OpKind::CallKernel, (uint16_t)call, ins, {}, site_idx,
             (uint8_t)op.n_in, kEffect | fold_flag);
     return;
   }
   const KernelCall call =
       opt_.multi_sweep ? KernelCall::BackwardRead : KernelCall::BackwardPop;
-  b_.emit(OpKind::CallKernel, (uint16_t)call, ins, {}, op.aux, (uint8_t)op.n_in,
-          kEffect | kMayThrow | fold_flag);
+  b_.emit(OpKind::CallKernel, (uint16_t)call, ins, {}, site_idx,
+          (uint8_t)op.n_in, kEffect | kMayThrow | fold_flag);
 }
 
 // kCompensated on each TargetAdd that adds at least kFoldMinTerms terms

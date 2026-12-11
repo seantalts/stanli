@@ -983,6 +983,21 @@ constexpr BackwardPrimalReads backward_reads_none(uint8_t variant) {
   return BackwardPrimalReads{0, 0};
 }
 
+constexpr BackwardPrimalReads backward_reads_in0_only(uint8_t variant) {
+  (void)variant;
+  return BackwardPrimalReads{0x01u, 0};
+}
+
+constexpr BackwardPrimalReads backward_reads_in1_only(uint8_t variant) {
+  (void)variant;
+  return BackwardPrimalReads{0x02u, 0};
+}
+
+constexpr BackwardPrimalReads backward_reads_out0_only(uint8_t variant) {
+  (void)variant;
+  return BackwardPrimalReads{0, 0x01u};
+}
+
 constexpr BackwardPrimalReads backward_reads_inputs_only(uint8_t variant) {
   (void)variant;
   return BackwardPrimalReads{BackwardPrimalReads::kAllInputs, 0};
@@ -1004,6 +1019,10 @@ constexpr uint8_t kVariantGrouped = 1 << 4;
 // Immutable payload with no slot ids; the op may be treated as reading all of
 // each input.
 constexpr uint8_t kWholeInputPayload = 1 << 5;
+// Bilinear 2-input op whose backward reads in[1] only when in[0] receives an
+// adjoint, reads in[0] only when in[1] receives an adjoint, and never reads
+// output value buffers.
+constexpr uint8_t kBilinearPrimalReads = 1 << 6;
 }  // namespace op_trait
 
 // Immediates after a kMergeableIdataDensity op's outcomes: the vectorized
@@ -1054,7 +1073,20 @@ constexpr uint8_t op_traits(uint16_t opcode) {
       return op_trait::kWidenable | op_trait::kBackwardValueFree;
 
     case OP_ADD:
+    case OP_SUB:
+    case OP_NEG:
       return op_trait::kWidenable | op_trait::kBackwardValueFree;
+
+    case OP_MUL:
+      return op_trait::kWidenable | op_trait::kBilinearPrimalReads;
+
+    case OP_GEMM:
+    case OP_GEMM_BLAS:
+    case OP_MATVEC:
+    case OP_MATVEC_BLAS:
+    case OP_DIAG_MULTIPLY:
+    case OP_GROUP_DOT:
+      return op_trait::kBilinearPrimalReads;
 
     // A comparison and a select of two already-computed values. Both take
     // every mix of len-1 and len-n operands, so scalar lanes widen to one
@@ -1065,12 +1097,9 @@ constexpr uint8_t op_traits(uint16_t opcode) {
       return op_trait::kWidenable;
 
     // Shape-dispatched elementwise ops that can widen scalar lanes in place.
-    case OP_SUB:
-    case OP_MUL:
     case OP_DIV:
     case OP_POW:
     case OP_FMA:
-    case OP_NEG:
     case OP_EXPV:
     case OP_LOGV:
     case OP_INV_LOGIT:
@@ -1090,6 +1119,22 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     // Backward routes adjoints without rereading input OR output values. This
     // permits a later destructive update to reuse an input buffer, and a
     // store-produced output to become the next update's base.
+    case OP_ADD_N:
+    case OP_SUM_VEC:
+    case OP_MEAN:
+    case OP_SD:
+    case OP_VARIANCE:
+    case OP_REP_VEC:
+    case OP_CONCAT2:
+    case OP_REP_MAT:
+    case OP_CUMSUM:
+    case OP_SORT_ASC:
+    case OP_SORT_DESC:
+    case OP_ORDERING:
+    case OP_TRANSPOSE:
+    case OP_DIAG_MATRIX:
+    case OP_ADD_DIAG:
+    case OP_TRACE:
     case OP_INDEX:
     case OP_SLICE:
     case OP_SLICE_STRIDED:
@@ -1102,13 +1147,16 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     case OP_SET_SLICE_STRIDED_INPLACE:
     case OP_LOG_SUM_EXP:
     case OP_LOG_SUM_EXP_ROWS:
+    case OP_LOG_DIFF_EXP:
     case OP_SUM_ROWS:
     case OP_SEGMENT_SUM:
       return op_trait::kBackwardValueFree;
 
     case OP_PROD_VEC:
-    case OP_EXTREMA_VEC:
       return op_trait::kVariantGrouped;
+
+    case OP_EXTREMA_VEC:
+      return op_trait::kVariantGrouped | op_trait::kBackwardValueFree;
 
     case OP_CHECK_LOWER:
     case OP_CHECK_UPPER:

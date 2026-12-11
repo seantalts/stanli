@@ -547,6 +547,35 @@ struct Verifier {
             return fail("multi_sweep function cannot use popping CallKernel",
                         fn_id, r, oi);
           }
+          if (is_backward_kernel_call(op.sub)) {
+            const int n_fwd_in = static_cast<int>(op.law);
+            if (2 * n_fwd_in > static_cast<int>(op.n_in) ||
+                (static_cast<int>(op.n_in) - 2 * n_fwd_in) % 2 != 0) {
+              pop_scope();
+              return fail("backward CallKernel operand count invalid", fn_id, r,
+                          oi);
+            }
+            const int n_fwd_out =
+                (static_cast<int>(op.n_in) - 2 * n_fwd_in) / 2;
+            const uint8_t amask = m.sites[op.aux].adjoint_mask;
+            for (int k = 0; k < n_fwd_in; ++k) {
+              if (((amask >> k) & 1u) == 0) continue;
+              const ValueId in_v = m.in(op, k);
+              if (!has_adj_cell(f, in_v)) continue;
+              const uint32_t in_c = f.val_to_adj_cell[in_v.v];
+              for (int j = 0; j < n_fwd_out; ++j) {
+                const ValueId out_v = m.in(op, 2 * n_fwd_in + j);
+                if (has_adj_cell(f, out_v) &&
+                    f.val_to_adj_cell[out_v.v] == in_c) {
+                  pop_scope();
+                  return fail(
+                      "backward CallKernel writable input aliases output "
+                      "adjoint cell",
+                      fn_id, r, oi);
+                }
+              }
+            }
+          }
           if (compensated) {
             if (!is_backward_kernel_call(op.sub)) {
               pop_scope();
@@ -554,13 +583,11 @@ struct Verifier {
                           fn_id, r, oi);
             }
             const int n_fwd_in = static_cast<int>(op.law);
-            if (n_fwd_in > static_cast<int>(op.n_in)) {
-              pop_scope();
-              return fail("backward CallKernel law exceeds n_in", fn_id, r, oi);
-            }
+            const uint8_t amask = m.sites[op.aux].adjoint_mask;
             bool any_comp = false;
             for (int k = 0; k < n_fwd_in; ++k) {
-              if (has_comp_cell(f, m.in(op, k))) any_comp = true;
+              if (((amask >> k) & 1u) != 0 && has_comp_cell(f, m.in(op, k)))
+                any_comp = true;
             }
             if (!any_comp) {
               pop_scope();
@@ -1197,8 +1224,9 @@ struct Verifier {
             } else if (op.kind == OpKind::CallKernel &&
                        is_backward_kernel_call(op.sub)) {
               const int n_fwd_in = static_cast<int>(op.law);
+              const uint8_t amask = m.sites[op.aux].adjoint_mask;
               for (int k = 0; k < n_fwd_in && k < op.n_in; ++k)
-                note(m.in(op, k));
+                if (((amask >> k) & 1u) != 0) note(m.in(op, k));
             }
           }
           const int next_depth =

@@ -1058,6 +1058,51 @@ void test_joint_fwdbwd_verify() {
   }
 }
 
+void test_inplace_kernel_adj_aliasing_verify() {
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  ValueId a = b.param(Type::vec(4));
+  ValueId bv = b.param(Type::vec(4));
+  ValueId c = b.data(Type::vec(4), 0);
+  m.data_pool = {1.0, 2.0, 3.0, 4.0};
+  KernelSite add_s, sub_s;
+  expect(bind_kernel_site(stanli::OP_ADD, 0, {4, 4}, 4, {}, nullptr, &add_s),
+         "bind OP_ADD");
+  expect(bind_kernel_site(stanli::OP_SUB, 0, {4, 4}, 4, {}, nullptr, &sub_s),
+         "bind OP_SUB");
+  const uint32_t add_id = b.add_site(std::move(add_s));
+  const uint32_t sub_id = b.add_site(std::move(sub_s));
+  ValueId t = b.call_kernel(add_id, {a, c}, {Type::vec(4)})[0];
+  ValueId y = b.call_kernel(sub_id, {t, bv}, {Type::vec(4)})[0];
+  b.target_add(b.reduce(ReduceOp::Sum, y));
+
+  AdOptions jopt;
+  jopt.joint = true;
+  const AdResult ad = build_reverse_ad(m, fn, jopt);
+  expect_valid(m, IrStage::PostAD, "inplace OP_SUB FwdBwd PostAD valid");
+  lower_to_core(m);
+  expect_valid(m, IrStage::Core, "inplace OP_SUB FwdBwd Core valid");
+
+  // Re-enabling bit 0 of adjoint_mask on the aliased backward OP_SUB site must
+  // be caught by the verifier (writable input aliasing output adjoint cell).
+  Module bad = m;
+  bool found = false;
+  for (OpId oi : bad.region(bad.functions[ad.fwdbwd_fn].body).ops) {
+    const Op op = bad.op(oi);
+    if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub) &&
+        bad.sites[op.aux].opcode == stanli::OP_SUB) {
+      bad.sites[op.aux].adjoint_mask |= 1u;
+      found = true;
+      break;
+    }
+  }
+  expect(found, "found aliased backward OP_SUB site");
+  expect_invalid(bad, IrStage::Core,
+                 "backward CallKernel writable input aliasing output rejected",
+                 "writable input aliases output adjoint cell");
+}
+
 }  // namespace
 
 int main() {
@@ -1071,6 +1116,7 @@ int main() {
   test_fold_compensation_contract();
   test_ad_reciprocal_cse();
   test_joint_fwdbwd_verify();
+  test_inplace_kernel_adj_aliasing_verify();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

@@ -1707,7 +1707,12 @@ fn fold_targets(m: &Module, f: &crate::slr1::Func, o: &Op) -> Vec<(i64, i64, i64
             adj::DOT_RULE => (0..2).filter(|k| (o.law >> k) & 1 != 0).collect(),
             _ => vec![0],
         },
-        op::CALL_KERNEL => (0..o.law as usize).collect(),
+        op::CALL_KERNEL => {
+            let amask = m.sites.get(o.aux as usize).map_or(0x3F, |s| s.adjoint_mask);
+            (0..o.law as usize)
+                .filter(|k| (amask >> k) & 1 != 0)
+                .collect()
+        }
         _ => vec![],
     };
     let mut out = Vec::new();

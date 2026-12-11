@@ -385,6 +385,9 @@ void solve_bwd_t(KernelCtx& ctx) {
     default:
       break;
   }
+  divisor_var = divisor_var && ctx.in_adj[ai].data != nullptr;
+  dividend_var = dividend_var && ctx.in_adj[bi].data != nullptr;
+  if (!divisor_var && !dividend_var) return;
   const double* qr_scratch =
       (ctx.variant & 1u) && n > 0 ? ctx.scratch : nullptr;
   if constexpr (Left && Kind == SolveKind::Plain && K == kDyn) {
@@ -395,7 +398,8 @@ void solve_bwd_t(KernelCtx& ctx) {
       using Sq = FMat<kDyn, kDyn, N>;
       using Vec = FMat<kDyn, 1, N>;
       const Sq a = FCMap<kDyn, kDyn, N>(ctx.in[ai].data, n, n);
-      const Vec x = FCMap<kDyn, 1, N>(ctx.out.data, n, 1);
+      const Vec x = divisor_var ? Vec(FCMap<kDyn, 1, N>(ctx.out.data, n, 1))
+                                : Vec::Zero(n);
       const Vec g = FCMap<kDyn, 1, N>(ctx.out_adj_vec.data, n, 1);
       Sq adj_a = Sq::Zero(n, n);
       Vec adj_b = Vec::Zero(n);
@@ -410,7 +414,9 @@ void solve_bwd_t(KernelCtx& ctx) {
     }
   }
   const FMat<N, N> a = FCMap<N, N>(ctx.in[ai].data, n, n);
-  const FMat<BR, BC> x = FCMap<BR, BC>(ctx.out.data, br, bc);
+  const FMat<BR, BC> x = divisor_var
+                             ? FMat<BR, BC>(FCMap<BR, BC>(ctx.out.data, br, bc))
+                             : FMat<BR, BC>::Zero(br, bc);
   const FMat<BR, BC> g = FCMap<BR, BC>(ctx.out_adj_vec.data, br, bc);
   FMat<N, N> adj_a = FMat<N, N>::Zero(n, n);
   FMat<BR, BC> adj_b = FMat<BR, BC>::Zero(br, bc);

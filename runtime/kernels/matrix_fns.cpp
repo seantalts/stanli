@@ -3924,52 +3924,63 @@ void register_matrix_kernels() {
                   Kernel{lkjcov_fwd, lkjcov_bwd, unit_seed_scratch<4>});
   register_kernel(
       OP_BINOMIAL_LOGIT_GLM_LPMF,
-      Kernel{blglm_fwd, tail_density_bwd<3>, tail_density_scratch<3>});
+      Kernel{blglm_fwd, tail_density_bwd<3>, tail_density_scratch<3>, nullptr,
+             backward_reads_none});
   register_kernel(
       OP_CATEGORICAL_LOGIT_GLM_LPMF,
-      Kernel{clglm_fwd, recorded_tail_bwd<3>, recorded_tail_scratch<3>});
+      Kernel{clglm_fwd, recorded_tail_bwd<3>, recorded_tail_scratch<3>, nullptr,
+             backward_reads_none});
   register_kernel(OP_ORDERED_LOGISTIC_GLM_LPMF,
                   Kernel{olglm_fwd, olglm_bwd, recorded_tail_scratch<3>});
-  register_kernel(OP_DIAG_MATRIX, Kernel{diag_fwd, diag_bwd, nullptr});
-  register_kernel(OP_CHOLESKY, Kernel{chol_fwd, chol_bwd, nullptr});
-  register_kernel(OP_MATRIX_EXP,
-                  Kernel{matrix_exp_fwd, matrix_exp_bwd, nullptr});
+  register_kernel(OP_DIAG_MATRIX, Kernel{diag_fwd, diag_bwd, nullptr, nullptr,
+                                         backward_reads_none});
+  register_kernel(OP_CHOLESKY, Kernel{chol_fwd, chol_bwd, nullptr, nullptr,
+                                      backward_reads_out0_only});
+  register_kernel(OP_MATRIX_EXP, Kernel{matrix_exp_fwd, matrix_exp_bwd, nullptr,
+                                        nullptr, backward_reads_in0_only});
   register_kernel(
       OP_MATRIX_EXP_DYNAMIC,
       Kernel{matrix_exp_dynamic_fwd, matrix_exp_dynamic_bwd, nullptr});
-  register_kernel(OP_INVERSE, Kernel{inverse_fwd, inverse_bwd, nullptr});
+  register_kernel(OP_INVERSE, Kernel{inverse_fwd, inverse_bwd, nullptr, nullptr,
+                                     backward_reads_in0_only});
   register_kernel(OP_INVERSE_SPD,
-                  Kernel{inverse_spd_fwd, inverse_spd_bwd, nullptr});
-  register_kernel(OP_LOG_DETERMINANT,
-                  Kernel{log_det_fwd, log_det_bwd, nullptr});
+                  Kernel{inverse_spd_fwd, inverse_spd_bwd, nullptr, nullptr,
+                         backward_reads_in0_only});
+  register_kernel(OP_LOG_DETERMINANT, Kernel{log_det_fwd, log_det_bwd, nullptr,
+                                             nullptr, backward_reads_in0_only});
   register_kernel(OP_QUAD_FORM, Kernel{qf_fwd, qf_bwd, nullptr});
-  register_kernel(OP_ADD_DIAG, Kernel{add_diag_fwd, add_diag_bwd, nullptr});
+  register_kernel(OP_ADD_DIAG, Kernel{add_diag_fwd, add_diag_bwd, nullptr,
+                                      nullptr, backward_reads_none});
   register_kernel(OP_DIAG_MULTIPLY,
                   Kernel{diag_multiply_fwd, diag_multiply_bwd, nullptr});
   register_kernel(OP_QUAD_FORM_SYM, Kernel{qfs_fwd, qfs_bwd, nullptr});
-  register_kernel(
-      OP_MULTI_NORMAL_CHOL_LPDF,
-      Kernel{mnc_fwd, tail_density_bwd<3>, tail_density_scratch<3>});
+  register_kernel(OP_MULTI_NORMAL_CHOL_LPDF,
+                  Kernel{mnc_fwd, tail_density_bwd<3>, tail_density_scratch<3>,
+                         nullptr, backward_reads_none});
   register_kernel(OP_MULTI_NORMAL_LPDF,
-                  Kernel{mn_fwd, mn_bwd, tail_density_scratch<3>});
+                  Kernel{mn_fwd, mn_bwd, tail_density_scratch<3>, nullptr,
+                         backward_reads_none});
   register_kernel(OP_MULTI_NORMAL_PREC_LPDF,
                   Kernel{mnprec_fwd, mnprec_bwd, unit_seed_scratch<3>});
   register_kernel(OP_GEMM, Kernel{gemm_fwd, gemm_bwd, nullptr});
-  register_kernel(OP_CROSSPROD, Kernel{crossprod_fwd, crossprod_bwd, nullptr});
-  register_kernel(
-      OP_MULT_LOWER_TRI_SELF_TRANSPOSE,
-      Kernel{mlt_self_transpose_fwd, mlt_self_transpose_bwd, nullptr});
+  register_kernel(OP_CROSSPROD, Kernel{crossprod_fwd, crossprod_bwd, nullptr,
+                                       nullptr, backward_reads_in0_only});
+  register_kernel(OP_MULT_LOWER_TRI_SELF_TRANSPOSE,
+                  Kernel{mlt_self_transpose_fwd, mlt_self_transpose_bwd,
+                         nullptr, nullptr, backward_reads_in0_only});
   register_solve_kernels();
   register_kernel(OP_EIGENVALUES_SYM,
                   Kernel{eigvals_fwd, eigvals_bwd, eigvals_scratch});
   register_kernel(OP_EIGENVECTORS_SYM,
                   Kernel{eigvecs_fwd, eigvecs_bwd, eigvecs_scratch});
-  register_kernel(OP_TRANSPOSE, Kernel{transpose_fwd, transpose_bwd, nullptr});
+  register_kernel(OP_TRANSPOSE, Kernel{transpose_fwd, transpose_bwd, nullptr,
+                                       nullptr, backward_reads_none});
   register_kernel(OP_LKJ_CORR_CHOL_LPDF,
                   Kernel{lkj_fwd, lkj_bwd, unit_seed_scratch<2>});
   register_kernel(OP_LKJ_CORR_LPDF,
                   Kernel{lkjc_fwd, lkjc_bwd, unit_seed_scratch<2>});
-  Kernel normal_glm{nid_glm_fwd, nid_glm_bwd, nid_glm_scratch};
+  Kernel normal_glm{nid_glm_fwd, nid_glm_bwd, nid_glm_scratch, nullptr,
+                    backward_reads_none};
   normal_glm.derivative_mechanism = "recorded_partials";
   register_kernel(OP_NORMAL_ID_GLM_LPDF, normal_glm);
 #ifdef STANLI_ACCELERATE
@@ -3977,17 +3988,21 @@ void register_matrix_kernels() {
   register_kernel(OP_MATVEC_BLAS,
                   Kernel{matvec_blas_fwd, matvec_blas_bwd, nullptr});
   register_kernel(OP_CHOLESKY_BLAS,
-                  Kernel{chol_blas_fwd, chol_blas_bwd, chol_blas_scratch});
+                  Kernel{chol_blas_fwd, chol_blas_bwd, chol_blas_scratch,
+                         nullptr, backward_reads_out0_only});
   register_kernel(OP_MULTI_NORMAL_CHOL_LPDF_BLAS,
-                  Kernel{mnc_blas_fwd, mnc_blas_bwd, mnc_blas_scratch});
+                  Kernel{mnc_blas_fwd, mnc_blas_bwd, mnc_blas_scratch, nullptr,
+                         backward_reads_none});
   {
-    Kernel glm{nid_glm_blas_fwd, nid_glm_bwd, nid_glm_scratch};
+    Kernel glm{nid_glm_blas_fwd, nid_glm_bwd, nid_glm_scratch, nullptr,
+               backward_reads_none};
     glm.derivative_mechanism = "recorded_partials";
     register_kernel(OP_NORMAL_ID_GLM_LPDF_BLAS, glm);
   }
   register_kernel(
       OP_MULTI_NORMAL_LPDF_BLAS,
-      Kernel{mn_blas_fwd, tail_density_bwd<3>, tail_density_scratch<3>});
+      Kernel{mn_blas_fwd, tail_density_bwd<3>, tail_density_scratch<3>, nullptr,
+             backward_reads_none});
 #endif
 }
 

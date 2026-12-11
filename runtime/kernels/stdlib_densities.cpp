@@ -24,12 +24,13 @@ STANLI_STDLIB_INLINE_ONLY_LIST(STANLI_CHECK_STDLIB_INLINE)
 }  // namespace stdlib
 
 void register_stdlib_density_kernels() {
-#define STANLI_REGISTER_STDLIB(code, fn, n, tier)                             \
-  register_kernel(code,                                                       \
-                  with_cached_micro(                                          \
-                      Kernel{stdlib::density_fwd<stdlib::fn##_family>,        \
-                             dens::density_bwd<n>, dens::density_scratch<n>}, \
-                      dens::density_micro<n>));
+#define STANLI_REGISTER_STDLIB(code, fn, n, tier)                              \
+  register_kernel(                                                             \
+      code,                                                                    \
+      with_cached_micro(Kernel{stdlib::density_fwd<stdlib::fn##_family>,       \
+                               dens::density_bwd<n>, dens::density_scratch<n>, \
+                               nullptr, backward_reads_none},                  \
+                        dens::density_micro<n>));
   STANLI_STDLIB_DENSITY_LIST(STANLI_REGISTER_STDLIB)
 #undef STANLI_REGISTER_STDLIB
 }

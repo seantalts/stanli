@@ -2705,6 +2705,288 @@ void test_fused_independent_loops() {
   }
 }
 
+// Activity-aware kernel primal reads (kBackwardValueFree, kBilinearPrimalReads,
+// OP_DIV, OP_CHOLESKY, OP_MDIVIDE_LEFT_TRI_LOW) and in-place linear adjoint
+// aliasing (OP_ADD / OP_SUB).
+void test_activity_primal_reads_and_inplace_linear_adj() {
+  auto count_tape_f64 = [](const Module& m, uint32_t fn_idx) {
+    int64_t pushed = 0, popped = 0;
+    std::vector<RegionId> stack{m.functions[fn_idx].body};
+    while (!stack.empty()) {
+      const RegionId r = stack.back();
+      stack.pop_back();
+      for (OpId oi : m.region(r).ops) {
+        const ir::Op op = m.op(oi);
+        if (op.kind == OpKind::TapePushF64)
+          for (int k = 0; k < op.n_in; ++k)
+            pushed += m.type(m.in(op, k)).size();
+        if (op.kind == OpKind::TapePopF64 || op.kind == OpKind::TapeReadF64)
+          for (int k = 0; k < op.n_out; ++k)
+            popped += m.type(m.out(op, k)).size();
+        for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+      }
+    }
+    return std::pair<int64_t, int64_t>{pushed, popped};
+  };
+
+  auto eval_grad = [](const Model& M, const std::vector<double>& pt,
+                      double* lp = nullptr) {
+    auto r = runner(M);
+    std::vector<double> g(pt.size(), 0.0);
+    double v = 0.0;
+    if (M.ad.fwdbwd_fn != kNone) {
+      v = r->gradient(pt.data(), 1.0, g.data());
+    } else {
+      v = r->forward(pt.data());
+      r->backward(g.data());
+    }
+    if (lp) *lp = v;
+    return g;
+  };
+
+  auto check_model_fd = [&](const std::string& what, const Model& M,
+                            const std::vector<double>& pt, double rtol = 1e-6) {
+    const std::vector<double> g = eval_grad(M, pt);
+    auto r = runner(M);
+    const std::vector<double> fd = finite_diff(
+        [&](const std::vector<double>& p) {
+          return r->forward_double(p.data());
+        },
+        pt);
+    for (size_t k = 0; k < pt.size(); ++k)
+      expect_close(what + " fd[" + std::to_string(k) + "]", g[k], fd[k], rtol);
+  };
+
+  auto make_site = [](uint16_t opcode, uint8_t variant,
+                      const std::vector<int64_t>& in_len, int64_t out_len,
+                      std::vector<int32_t> idata = {}) {
+    KernelSite s;
+    if (!bind_kernel_site(opcode, variant, in_len, out_len, std::move(idata),
+                          nullptr, &s))
+      throw std::logic_error("bind_kernel_site failed");
+    return s;
+  };
+
+  // 1. OP_GEMM(active_A, inactive_B) inside a loop must NOT emit
+  //    TapePushF64/TapePopF64 for active_A (only inactive B is read, and B is
+  //    loop-invariant), and must produce exact gradients.
+  {
+    AdOptions jopt;
+    jopt.joint = true;
+    auto M = make(
+        [&](Builder& b) {
+          const ValueId p = b.param(Type::mat(2, 2));
+          const ValueId B = b.data(Type::mat(2, 2), 0);
+          const uint32_t gemm =
+              b.add_site(make_site(OP_GEMM, 0, {4, 4}, 4, {2, 2, 2}));
+          const auto out =
+              b.for_loop(b.constant_i32(0), b.constant_i32(3), {p},
+                         [&](ValueId, const std::vector<ValueId>& c) {
+                           const ValueId nxt = b.call_kernel(
+                               gemm, {c[0], B}, {Type::mat(2, 2)})[0];
+                           return std::vector<ValueId>{nxt};
+                         });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        jopt);
+    M->m.data_pool = {1.1, -0.3, 0.4, 0.9};
+    const auto [pushed, popped] = count_tape_f64(M->m, M->ad.fwdbwd_fn);
+    expect_true("OP_GEMM(active_A, inactive_B) pushes 0 f64 to tape",
+                pushed == 0 && popped == 0);
+    check_model_fd("OP_GEMM(active_A, inactive_B)", *M, {0.5, -0.2, 0.7, 1.3});
+  }
+
+  // 2. OP_SUB(active_A, active_B) inside a loop (with If branch + in-place
+  //    update) must NOT push A, B, or Out to tape, must alias cell(A) ==
+  //    cell(Out), clear adjoint_mask bit 0 on the backward OP_SUB site, and
+  //    produce exact gradients in FwdBwd, split Fwd/Bwd, and multi_sweep.
+  {
+    auto build_sub_loop = [&](AdOptions opt) {
+      auto M = make(
+          [&](Builder& b) {
+            const ValueId A0 = b.param(Type::vec(4));
+            const ValueId B0 = b.param(Type::vec(4));
+            const ValueId mask = b.data(Type::vec(4), 0);
+            const uint32_t sub_site =
+                b.add_site(make_site(OP_SUB, 0, {4, 4}, 4));
+            const uint32_t add_site =
+                b.add_site(make_site(OP_ADD, 0, {4, 4}, 4));
+            const ValueId C = b.data(Type::vec(4), 4);
+            // Copy A0 so A0 itself is not pinned as a function parameter.
+            const ValueId init =
+                b.call_kernel(add_site, {A0, C}, {Type::vec(4)})[0];
+            const auto out = b.for_loop(
+                b.constant_i32(0), b.constant_i32(3), {init},
+                [&](ValueId i, const std::vector<ValueId>& c) {
+                  const ValueId m_i = b.extract(mask, {i});
+                  const ValueId cond = b.cmp(CmpOp::Gt, m_i, b.constant(0.5));
+                  const auto br = b.if_else(
+                      cond,
+                      [&] {
+                        const ValueId nxt = b.call_kernel(sub_site, {c[0], B0},
+                                                          {Type::vec(4)})[0];
+                        return std::vector<ValueId>{nxt};
+                      },
+                      [&] { return std::vector<ValueId>{c[0]}; });
+                  // Also test in-place OP_ADD with inactive RHS (should elide
+                  // backward OP_ADD completely).
+                  const ValueId shifted =
+                      b.call_kernel(add_site, {br[0], C}, {Type::vec(4)})[0];
+                  return std::vector<ValueId>{shifted};
+                });
+            b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+          },
+          opt);
+      M->m.data_pool = {1.0, 0.0, 1.0, 1.0, 0.25, -0.5, 0.75, 1.0};
+      return M;
+    };
+
+    AdOptions jopt;
+    jopt.joint = true;
+    auto Mj = build_sub_loop(jopt);
+    const auto [pushed, popped] = count_tape_f64(Mj->m, Mj->ad.fwdbwd_fn);
+    expect_true("OP_SUB(active_A, active_B) pushes 0 f64 to tape",
+                pushed == 0 && popped == 0);
+
+    // Check that backward OP_SUB has adjoint_mask bit 0 cleared (in-place
+    // cell sharing) and backward OP_ADD with inactive RHS was elided.
+    int sub_bwd_inplace = 0, add_bwd_in_loop = 0;
+    const Function& fb = Mj->m.functions[Mj->ad.fwdbwd_fn];
+    std::vector<std::pair<RegionId, int>> st{{fb.body, 0}};
+    while (!st.empty()) {
+      const auto [reg, depth] = st.back();
+      st.pop_back();
+      for (OpId oi : Mj->m.region(reg).ops) {
+        const ir::Op op = Mj->m.op(oi);
+        if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub)) {
+          const KernelSite& s = Mj->m.sites[op.aux];
+          if (s.opcode == OP_SUB && (s.adjoint_mask & 1u) == 0 &&
+              (s.adjoint_mask & 2u) != 0)
+            ++sub_bwd_inplace;
+          if (s.opcode == OP_ADD && depth > 0) ++add_bwd_in_loop;
+        }
+        const int nd =
+            depth +
+            (op.kind == OpKind::For || op.kind == OpKind::While ? 1 : 0);
+        for (int k = 0; k < op.n_regions; ++k)
+          st.push_back({op.region_id(k), nd});
+      }
+    }
+    expect_true("OP_SUB backward uses in-place aliased site (bit 0 cleared)",
+                sub_bwd_inplace == 1);
+    expect_true("OP_ADD(active, inactive) in-place backward elided in loop",
+                add_bwd_in_loop == 0);
+
+    const std::vector<double> pt{1.0, 2.0, 3.0, 4.0, 0.3, -0.7, 1.1, 0.2};
+    // Exact analytical gradient: mask has 3 ones, so out = A0 + 5*C - 3*B0.
+    // d(sum(out))/dA0 = +1, d(sum(out))/dB0 = -3.
+    auto check_run = [&](const char* label, const Model& M) {
+      const std::vector<double> g = eval_grad(M, pt);
+      for (int k = 0; k < 4; ++k) {
+        expect_close(label, g[(size_t)k], 1.0, 1e-12);
+        expect_close(label, g[(size_t)k + 4], -3.0, 1e-12);
+      }
+    };
+    check_run("OP_SUB in-place FwdBwd grad", *Mj);
+    auto Ms = build_sub_loop(AdOptions{});
+    check_run("OP_SUB in-place split Fwd+Bwd grad", *Ms);
+    AdOptions mopt;
+    mopt.multi_sweep = true;
+    auto Mm = build_sub_loop(mopt);
+    check_run("OP_SUB in-place multi_sweep grad", *Mm);
+  }
+
+  // 3. OP_GEMM(active_A, active_B) inside a loop MUST still push A and B
+  //    (and NOT Out: 8 doubles per trip, not 12) and produce exact gradients.
+  {
+    AdOptions jopt;
+    jopt.joint = true;
+    auto M = make(
+        [&](Builder& b) {
+          const ValueId A0 = b.param(Type::mat(2, 2));
+          const ValueId B0 = b.param(Type::mat(2, 2));
+          const uint32_t gemm =
+              b.add_site(make_site(OP_GEMM, 0, {4, 4}, 4, {2, 2, 2}));
+          const uint32_t add = b.add_site(make_site(OP_ADD, 0, {4, 4}, 4));
+          const ValueId C = b.data(Type::mat(2, 2), 0);
+          const auto out = b.for_loop(
+              b.constant_i32(0), b.constant_i32(2), {A0, B0},
+              [&](ValueId, const std::vector<ValueId>& c) {
+                const ValueId prod =
+                    b.call_kernel(gemm, {c[0], c[1]}, {Type::mat(2, 2)})[0];
+                const ValueId nb =
+                    b.call_kernel(add, {c[1], C}, {Type::mat(2, 2)})[0];
+                return std::vector<ValueId>{prod, nb};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        jopt);
+    M->m.data_pool = {0.1, -0.2, 0.15, 0.05};
+    const auto [pushed, popped] = count_tape_f64(M->m, M->ad.fwdbwd_fn);
+    // Exactly A (4) + B (4) = 8 doubles pushed per loop body (NOT Out!).
+    expect_true("OP_GEMM(active_A, active_B) pushes A and B (8 f64), not Out",
+                pushed == 8 && popped == 8);
+    check_model_fd("OP_GEMM(active_A, active_B)", *M,
+                   {0.5, -0.3, 0.7, 0.9, -0.4, 0.6, 0.2, 1.1}, 1e-5);
+  }
+
+  // 4. OP_SUB(x, x) (identical operands) must NOT alias cells and must give 0.
+  {
+    AdOptions jopt;
+    jopt.joint = true;
+    auto M = make(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(4));
+          const ValueId c = b.data(Type::vec(4), 0);
+          const uint32_t add = b.add_site(make_site(OP_ADD, 0, {4, 4}, 4));
+          const uint32_t sub = b.add_site(make_site(OP_SUB, 0, {4, 4}, 4));
+          const ValueId a = b.call_kernel(add, {x, c}, {Type::vec(4)})[0];
+          const ValueId z = b.call_kernel(sub, {a, a}, {Type::vec(4)})[0];
+          b.target_add(b.reduce(ReduceOp::Sum, z));
+        },
+        jopt);
+    M->m.data_pool = {1.0, 2.0, 3.0, 4.0};
+    const std::vector<double> pt{0.5, -1.5, 2.5, 3.5};
+    double lp = 0.0;
+    const std::vector<double> g = eval_grad(*M, pt, &lp);
+    expect_close("OP_SUB(x, x) lp", lp, 0.0, 1e-14);
+    for (size_t k = 0; k < pt.size(); ++k)
+      expect_close("OP_SUB(x, x) grad", g[k], 0.0, 1e-14);
+  }
+
+  // 5. OP_DIV(active_A, inactive_B) and OP_MDIVIDE_LEFT_TRI_LOW(inactive_L,
+  //    active_B) inside a loop must NOT tape active_A/B or Out.
+  {
+    AdOptions jopt;
+    jopt.joint = true;
+    auto M = make(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(2));
+          const ValueId d = b.data(Type::vec(2), 0);
+          const ValueId L = b.data(Type::mat(2, 2), 2);
+          const uint32_t div_s = b.add_site(make_site(OP_DIV, 0, {2, 2}, 2));
+          const uint32_t tri_s = b.add_site(
+              make_site(OP_MDIVIDE_LEFT_TRI_LOW, 0xAu, {4, 2}, 2, {2, 1}));
+          const auto out =
+              b.for_loop(b.constant_i32(0), b.constant_i32(2), {x},
+                         [&](ValueId, const std::vector<ValueId>& c) {
+                           const ValueId q = b.call_kernel(div_s, {c[0], d},
+                                                           {Type::vec(2)})[0];
+                           const ValueId s =
+                               b.call_kernel(tri_s, {L, q}, {Type::vec(2)})[0];
+                           return std::vector<ValueId>{s};
+                         });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        jopt);
+    M->m.data_pool = {1.5, 2.5, 2.0, 0.5, 0.0, 1.25};
+    const auto [pushed, popped] = count_tape_f64(M->m, M->ad.fwdbwd_fn);
+    expect_true("OP_DIV(act, data) + OP_MDIVIDE_LEFT_TRI_LOW(data, act) 0 tape",
+                pushed == 0 && popped == 0);
+    check_model_fd("OP_DIV + OP_MDIVIDE_LEFT_TRI_LOW", *M, {1.2, -0.7});
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -2735,6 +3017,8 @@ int main() {
        test_ordered_logistic_glm_location_scratch},
       {"lazy_branch_adjoint_zeroing", test_lazy_branch_adjoint_zeroing},
       {"fused_independent_loops", test_fused_independent_loops},
+      {"activity_primal_reads_and_inplace_linear_adj",
+       test_activity_primal_reads_and_inplace_linear_adj},
   };
   for (const auto& c : cases) {
     const int before = failures;
