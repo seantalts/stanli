@@ -529,7 +529,9 @@ void slice_strided_bwd(KernelCtx& ctx) {
 // OP_GATHER:
 //   variant 0/1: out[k] = in[idata[k]] (0-based indices).
 //   variant 2:   trip-structured scalar spread: idata = {flat_idx, T, L,
-//                grouped}, out.len == T * L, 0 <= flat_idx < in[0].len.
+//                flags}, out.len == T * L, 0 <= flat_idx < in[0].len, where
+//                flags bit 0 = grouped (loop-local Extract) and bit 1 =
+//                pairwise (add_sum per trip for OP_ADD/OP_SUB/OP_MUL kernels).
 void gather_fwd(KernelCtx& ctx) {
   if (ctx.variant == 2) {
     const double v = ctx.in[0].data[ctx.idata[0]];
@@ -550,25 +552,31 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   if (ctx.variant == 2) {
     const int idx = idata[0];
     const int64_t T = idata[1], L = idata[2];
-    const bool grouped = idata[3] != 0;
+    const int flags = idata[3];
+    const bool grouped = (flags & 1) != 0;
+    const bool pairwise = (flags & 2) != 0;
     double acc = in_adj[idx];
-    if (grouped) {
-      // Loop-local Extract: each trip sums its L terms into the local
-      // Extract adjoint (starting from 0.0), then adds the trip sum into
-      // in_adj[idx] in descending trip order t = T-1 .. 0.
-      for (int64_t t = T - 1; t >= 0; --t) {
-        const double* row = out_adj + t * L;
+    for (int64_t t = T - 1; t >= 0; --t) {
+      const double* row = out_adj + t * L;
+      if (grouped) {
+        // Loop-local Extract: each trip sums its L terms into the local
+        // Extract adjoint (starting from 0.0), using add_sum when pairwise is
+        // set (OP_ADD/OP_SUB/OP_MUL kernels) or sequential addition otherwise,
+        // then adds the trip sum into in_adj[idx] in descending trip order.
         double trip = 0.0;
-        for (int64_t j = 0; j < L; ++j) trip += row[j];
+        if (pairwise)
+          add_sum(trip, L, [row](int64_t j) { return row[j]; });
+        else
+          for (int64_t j = 0; j < L; ++j) trip += row[j];
         acc += trip;
-      }
-    } else {
-      // Loop-invariant scalar: terms add directly into in_adj[idx] in
-      // descending trip order t = T-1 .. 0, ascending element order j = 0 ..
-      // L-1.
-      for (int64_t t = T - 1; t >= 0; --t) {
-        const double* row = out_adj + t * L;
-        for (int64_t j = 0; j < L; ++j) acc += row[j];
+      } else {
+        // Loop-invariant scalar: each trip adds directly into in_adj[idx] in
+        // descending trip order, using add_sum when pairwise is set or
+        // sequential addition otherwise.
+        if (pairwise)
+          add_sum(acc, L, [row](int64_t j) { return row[j]; });
+        else
+          for (int64_t j = 0; j < L; ++j) acc += row[j];
       }
     }
     in_adj[idx] = acc;

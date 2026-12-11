@@ -5864,6 +5864,7 @@ struct AliasClasses {
   vector<uint32_t> parent;
   vector<int> leaf_uses;
   vector<uint8_t> in_results;
+  vector<uint8_t> req_comp;
   std::unordered_map<uint32_t, vector<std::pair<OpId, int>>> class_uses;
 
   uint32_t find(uint32_t v) const {
@@ -5873,6 +5874,9 @@ struct AliasClasses {
   uint32_t find(ValueId v) const { return find(v.v); }
   int uses(ValueId v) const { return leaf_uses[find(v.v)]; }
   bool is_result(ValueId v) const { return in_results[find(v.v)] != 0; }
+  bool requires_compensated(ValueId v) const {
+    return v.valid() && v.v < req_comp.size() && req_comp[find(v.v)] != 0;
+  }
   const vector<std::pair<OpId, int>>& uses_of_root(uint32_t root) const {
     static const vector<std::pair<OpId, int>> kEmpty;
     const auto it = class_uses.find(root);
@@ -5903,6 +5907,7 @@ AliasClasses build_alias_classes(const Module& m, uint32_t fn_idx,
   for (size_t v = 0; v < nv; ++v) ac.parent[v] = ac.find((uint32_t)v);
   ac.leaf_uses.assign(nv, 0);
   ac.in_results.assign(nv, 0);
+  ac.req_comp.assign(nv, 0);
   for (ValueId r : m.functions[fn_idx].results) {
     if (!r.valid() || r.v >= nv) continue;
     const uint32_t root = ac.parent[r.v];
@@ -5911,6 +5916,12 @@ AliasClasses build_alias_classes(const Module& m, uint32_t fn_idx,
   }
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
+    if ((op.flags & kRequiresCompensatedAdjoint) != 0) {
+      for (int o = 0; o < op.n_out; ++o) {
+        const ValueId out_v = m.out(op, o);
+        if (out_v.valid() && out_v.v < nv) ac.req_comp[ac.parent[out_v.v]] = 1;
+      }
+    }
     for (int k = 0; k < op.n_in; ++k) {
       if (op.kind == OpKind::Copy && op.n_in == 1 && op.n_out == 1 && k == 0)
         continue;
@@ -5931,13 +5942,17 @@ AliasClasses build_alias_classes(const Module& m, uint32_t fn_idx,
 // Gather(kGatherRun). Preserves exact element values; in Default mode, active
 // invariant scalars (or constant-index Extracts of invariant containers) must
 // have a single use in a top-level loop that does not compensate that cell's
-// adjoint fold (with no conflicting reads of the same alias class/cell) and are
-// spread via OP_GATHER variant 2 (idata = {flat_idx, T, L, grouped}) so reverse
-// AD accumulates in descending trip order and ascending within-trip element
-// order (preserving per-trip sum boundaries when Extract is loop-local), active
-// external slices require non-overlapping alias-class accesses across the loop
-// body, and active scalar ops are not copied across trips. Ops that may throw
-// or call checked Stan Math functions stay in the loop.
+// adjoint fold (including across Copy/Insert aliases, with no conflicting
+// reads of the same alias class/cell) and are spread via OP_GATHER variant 2
+// (idata = {flat_idx, T, L, flags}, flags = grouped | (pairwise << 1)) so
+// reverse AD accumulates in descending trip order, preserving per-trip sum
+// boundaries when Extract is loop-local and add_sum pairwise reduction for
+// OP_ADD/OP_SUB/OP_MUL kernels (OP_DIV with an active scalar is only hoisted
+// when the active scalar is operand 0 and operand 1 is inactive, with
+// pairwise == 0); active external slices require non-overlapping alias-class
+// accesses across the loop body; and active scalar ops are not copied across
+// trips. Ops that may throw or call checked Stan Math functions stay in the
+// loop.
 int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
@@ -6013,9 +6028,10 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
   };
   // Default mode: spread an active invariant scalar (or constant-index Extract
   // of an invariant container) into a length-(T*L) OP_GATHER variant-2 kernel
-  // (idata = {flat_idx, T, L, grouped}) so reverse AD accumulates in
-  // descending trip order and ascending within-trip element order, preserving
-  // per-trip reduction boundaries when Extract is loop-local (grouped == 1).
+  // (idata = {flat_idx, T, L, flags}, flags = grouped | (pairwise << 1)) so
+  // reverse AD accumulates in descending trip order, matching per-trip sum
+  // boundaries when Extract is loop-local (grouped == 1) and add_sum pairwise
+  // reduction for OP_ADD/OP_SUB/OP_MUL kernels (pairwise == 1).
   using CellKey = std::pair<uint32_t, int64_t>;  // (base_root, flat_idx)
   std::set<CellKey> claimed_cells;
   struct ActiveScalar {
@@ -6052,13 +6068,13 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
     }
     // Compensation safety guard in Default mode: if ReverseAd would fold
     // `base`'s adjoint cell with compensated accumulation (enclosing loop,
-    // kRequiresCompensatedAdjoint, or T >= kFoldMinTerms * len(base)), keep
-    // the scalar in the loop so plain accumulation in OP_GATHER variant 2
-    // never diverges from a compensated fold.
-    const OpId base_def = I.def(base);
+    // kRequiresCompensatedAdjoint on any Copy/Insert alias, or
+    // T >= kFoldMinTerms * len(base)), keep the scalar in the loop so plain
+    // accumulation in OP_GATHER variant 2 never diverges from a compensated
+    // fold.
     const bool req_comp =
-        fn_role != FunctionRole::Callback && base_def.valid() &&
-        (m.op(base_def).flags & kRequiresCompensatedAdjoint) != 0;
+        fn_role != FunctionRole::Callback &&
+        (alias.requires_compensated(u) || alias.requires_compensated(base));
     if (in_enclosing_loop || req_comp ||
         folds_compensated(fn_role, T, len(m, base), /*in_loop=*/false))
       return false;
@@ -6298,6 +6314,15 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
       if (mode == FpMode::Fast || !I.act(u)) {
         ok = can_outside(u, 0);
       } else {
+        // OP_DIV vector/vector uses div_partials when operand 1 is active,
+        // which differs from scalar-divisor / scalar-numerator formulas in
+        // div_bwd. In Default mode, only allow spreading an active scalar
+        // numerator (k == 0) when the divisor (operand 1) is inactive.
+        if (kernel_binary && m.sites[op.aux].opcode == OP_DIV &&
+            (k != 0 || I.act(m.in(op, 1)))) {
+          ok = false;
+          break;
+        }
         ok = check_active_scalar(oi, k, u, &active_scalars[(size_t)k]);
         if (ok) {
           auto& as = active_scalars[(size_t)k];
@@ -6306,14 +6331,18 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
             ok = false;
             break;
           }
+          const bool pairwise =
+              kernel_binary && m.sites[op.aux].opcode != OP_DIV;
+          const int32_t spread_flags =
+              (as.grouped ? 1 : 0) | (pairwise ? 2 : 0);
           const int64_t base_len = len(m, as.base);
           if (as.flat_idx < 0 || as.flat_idx >= base_len ||
               as.flat_idx > INT32_MAX || !fits_i32(base_len) || T > INT32_MAX ||
               L > INT32_MAX ||
-              !bind_kernel_site(OP_GATHER, /*variant=*/2, {base_len}, total_len,
-                                {(int32_t)as.flat_idx, (int32_t)T, (int32_t)L,
-                                 as.grouped ? 1 : 0},
-                                nullptr, &as.site)) {
+              !bind_kernel_site(
+                  OP_GATHER, /*variant=*/2, {base_len}, total_len,
+                  {(int32_t)as.flat_idx, (int32_t)T, (int32_t)L, spread_flags},
+                  nullptr, &as.site)) {
             ok = false;
             break;
           }

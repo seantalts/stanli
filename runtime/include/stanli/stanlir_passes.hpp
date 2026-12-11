@@ -286,20 +286,24 @@ struct LoopTableOptions {
 // Gather, and composes constant Gather chains. In Default mode, active scalar
 // broadcasts require a single non-conflicting use (across Copy/Insert alias
 // classes) in a top-level loop that does not fold the scalar's adjoint cell
-// with compensation, and are spread via OP_GATHER variant 2 (idata =
-// {flat_idx, T, L, grouped}) so reverse AD accumulates in descending trip
-// order and ascending within-trip element order (preserving per-trip sum
-// boundaries when Extract is loop-local); active external trip slices require
-// non-overlapping alias-class accesses across the loop body; active scalar ops
-// are not copied across trips; copy-loop collapse requires injective active
-// source alias-class cells; and active Gather fusion requires injective indices
-// in the same region with either sole-use intermediate alias classes (placed at
-// the inner Gather's position, with the identity shortcut only when the source
-// alias class has sole use) or a sole-use source alias class fanning out to
-// pairwise-disjoint same-region constant Gather/Extract consumers. Fast mode
-// permits adjoint regrouping. All helpers share LoopTableOptions' max_evals
-// (across speculative retries) and cap_bytes budgets. lower_mir_model calls it;
-// run_stanlir_passes does not. Returns the total number of rewrites applied.
+// with compensation (including through Copy/Insert aliases), and are spread
+// via OP_GATHER variant 2 (idata = {flat_idx, T, L, flags} with flags =
+// grouped | (pairwise << 1)) so reverse AD accumulates in descending trip
+// order, matching per-trip sum boundaries when Extract is loop-local and
+// add_sum pairwise reduction for OP_ADD/OP_SUB/OP_MUL kernels (OP_DIV with an
+// active scalar only hoists when the active scalar is operand 0 and operand 1
+// is inactive, using sequential accumulation); active external trip slices
+// require non-overlapping alias-class accesses across the loop body; active
+// scalar ops are not copied across trips; copy-loop collapse requires injective
+// active source alias-class cells; and active Gather fusion requires injective
+// indices in the same region with either sole-use intermediate alias classes
+// (placed at the inner Gather's position, with the identity shortcut only when
+// the source alias class has sole use) or a sole-use source alias class fanning
+// out to pairwise-disjoint same-region constant Gather/Extract consumers. Fast
+// mode permits adjoint regrouping. All helpers share LoopTableOptions'
+// max_evals (across speculative retries) and cap_bytes budgets. lower_mir_model
+// calls it; run_stanlir_passes does not. Returns the total number of rewrites
+// applied.
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);
