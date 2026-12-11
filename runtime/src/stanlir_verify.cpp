@@ -50,13 +50,6 @@ bool env_falsy(const char* v) {
   return s == "false" || s == "no" || s == "off";
 }
 
-bool is_backward_kernel_call(uint16_t sub) {
-  const KernelCall call = static_cast<KernelCall>(sub);
-  return call == KernelCall::BackwardPop || call == KernelCall::BackwardRead ||
-         call == KernelCall::DensityBackwardPop ||
-         call == KernelCall::DensityBackwardRead;
-}
-
 bool types_compatible(const Type& a, const Type& b) {
   return a.elem == b.elem && a.size() == b.size();
 }
@@ -221,9 +214,11 @@ struct Verifier {
   }
 
   bool verify_region(FuncId fn_id, const Function& f, RegionId r, bool is_body,
-                     std::vector<uint8_t>& visited_reg,
+                     int loop_depth, std::vector<uint8_t>& visited_reg,
                      std::vector<uint8_t>& defined,
                      std::vector<uint8_t>& in_scope,
+                     std::vector<uint8_t>& branch_in_scope,
+                     std::vector<ValueId>* commit_branch_defs,
                      const std::vector<uint8_t>* bwd_defs) {
     if (!r.valid() || r.v >= m.regions.size())
       return fail("RegionId " + std::to_string(r.v) + " out of range", fn_id,
@@ -235,12 +230,23 @@ struct Verifier {
     visited_reg[r.v] = 1;
 
     const bool is_bwd = (f.role == FunctionRole::Bwd);
+    const bool is_fwdbwd = (f.role == FunctionRole::FwdBwd);
     const Region& reg = m.regions[r.v];
     std::vector<ValueId> scope_vals;
+    std::vector<ValueId> local_branch_vals;
     scope_vals.reserve(reg.args.size() + reg.ops.size());
 
     auto pop_scope = [&]() {
       for (ValueId v : scope_vals) in_scope[v.v] = 0;
+      for (ValueId v : local_branch_vals) branch_in_scope[v.v] = 0;
+    };
+    auto record_branch_def = [&](ValueId v) {
+      if (commit_branch_defs) {
+        commit_branch_defs->push_back(v);
+      } else if (!branch_in_scope[v.v]) {
+        branch_in_scope[v.v] = 1;
+        local_branch_vals.push_back(v);
+      }
     };
 
     for (ValueId a : reg.args) {
@@ -343,6 +349,44 @@ struct Verifier {
             pop_scope();
             return fail("undefined ValueId " + std::to_string(v.v) +
                             " referenced in Bwd",
+                        fn_id, r, oi);
+          }
+        } else if (is_fwdbwd && is_cell_operand(op, k)) {
+          const bool needs_cell =
+              op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead ||
+              (op.kind == OpKind::AdjAccum &&
+               (adj_writes(op, k) ||
+                (static_cast<AdjMode>(op.sub) == AdjMode::InsertPull &&
+                 k == 1)));
+          if (needs_cell) {
+            if (!has_adj_cell(f, v)) {
+              pop_scope();
+              return fail("FwdBwd cell operand ValueId " + std::to_string(v.v) +
+                              " has no valid adjoint cell",
+                          fn_id, r, oi);
+            }
+          } else if (!defined[v.v] && !has_adj_cell(f, v)) {
+            pop_scope();
+            return fail("FwdBwd cell placeholder ValueId " +
+                            std::to_string(v.v) + " not defined",
+                        fn_id, r, oi);
+          }
+        } else if (is_fwdbwd && is_unused_primal_operand(m, op, k)) {
+          if (!defined[v.v]) {
+            pop_scope();
+            return fail("FwdBwd unread primal placeholder ValueId " +
+                            std::to_string(v.v) + " not defined",
+                        fn_id, r, oi);
+          }
+        } else if (is_fwdbwd) {
+          // Live value operands in FwdBwd must be lexically in scope, or
+          // defined earlier in a sibling forward If branch within the same
+          // enclosing scope (read by the matching reverse If branch).
+          if (!in_scope[v.v] && !branch_in_scope[v.v]) {
+            pop_scope();
+            return fail("SSA dominance violation in FwdBwd: ValueId " +
+                            std::to_string(v.v) +
+                            " used before definition or out of scope",
                         fn_id, r, oi);
           }
         } else {
@@ -609,8 +653,9 @@ struct Verifier {
             return fail("For cannot carry kCompensated", fn_id, r, oi);
           }
           const RegionId r0 = op.region_id(0);
-          if (!verify_region(fn_id, f, r0, false, visited_reg, defined,
-                             in_scope, bwd_defs)) {
+          if (!verify_region(fn_id, f, r0, false, loop_depth + 1, visited_reg,
+                             defined, in_scope, branch_in_scope, nullptr,
+                             bwd_defs)) {
             pop_scope();
             return false;
           }
@@ -709,10 +754,12 @@ struct Verifier {
           }
           const RegionId rb_id = op.region_id(0);
           const RegionId ra_id = op.region_id(1);
-          if (!verify_region(fn_id, f, rb_id, false, visited_reg, defined,
-                             in_scope, bwd_defs) ||
-              !verify_region(fn_id, f, ra_id, false, visited_reg, defined,
-                             in_scope, bwd_defs)) {
+          if (!verify_region(fn_id, f, rb_id, false, loop_depth + 1,
+                             visited_reg, defined, in_scope, branch_in_scope,
+                             nullptr, bwd_defs) ||
+              !verify_region(fn_id, f, ra_id, false, loop_depth + 1,
+                             visited_reg, defined, in_scope, branch_in_scope,
+                             nullptr, bwd_defs)) {
             pop_scope();
             return false;
           }
@@ -788,10 +835,12 @@ struct Verifier {
             pop_scope();
             return fail("If condition must be scalar", fn_id, r, oi);
           }
+          std::vector<ValueId> branch_defs;
           for (int br = 0; br < 2; ++br) {
             const RegionId br_id = op.region_id(br);
-            if (!verify_region(fn_id, f, br_id, false, visited_reg, defined,
-                               in_scope, bwd_defs)) {
+            if (!verify_region(fn_id, f, br_id, false, loop_depth, visited_reg,
+                               defined, in_scope, branch_in_scope, &branch_defs,
+                               bwd_defs)) {
               pop_scope();
               return false;
             }
@@ -824,6 +873,7 @@ struct Verifier {
               }
             }
           }
+          for (ValueId bv : branch_defs) record_branch_def(bv);
           break;
         }
         case OpKind::TapePopF64:
@@ -951,6 +1001,7 @@ struct Verifier {
         }
         defined[y.v] = 1;
         in_scope[y.v] = 1;
+        if (commit_branch_defs) record_branch_def(y);
         scope_vals.push_back(y);
       }
     }
@@ -1033,6 +1084,7 @@ struct Verifier {
 
     std::vector<uint8_t> defined(m.types.size(), 0);
     std::vector<uint8_t> in_scope(m.types.size(), 0);
+    std::vector<uint8_t> branch_in_scope(m.types.size(), 0);
     for (ValueId p : f.params) {
       if (!check_type(p, fn_id, f.body, {})) return false;
       if (defined[p.v])
@@ -1053,7 +1105,8 @@ struct Verifier {
     }
 
     std::vector<uint8_t> visited_reg(m.regions.size(), 0);
-    return verify_region(fn_id, f, f.body, true, visited_reg, defined, in_scope,
+    return verify_region(fn_id, f, f.body, true, 0, visited_reg, defined,
+                         in_scope, branch_in_scope, nullptr,
                          f.role == FunctionRole::Bwd ? &bwd_defs : nullptr);
   }
 
@@ -1088,7 +1141,8 @@ struct Verifier {
     for (uint32_t fi = 0; fi < static_cast<uint32_t>(m.functions.size());
          ++fi) {
       const Function& bwd = m.functions[fi];
-      if (bwd.role != FunctionRole::Bwd) continue;
+      if (bwd.role != FunctionRole::Bwd && bwd.role != FunctionRole::FwdBwd)
+        continue;
       std::unordered_set<uint32_t> req_cells;
       for (ValueId v : required_vals) {
         if (has_adj_cell(bwd, v)) req_cells.insert(bwd.val_to_adj_cell[v.v]);

@@ -2493,6 +2493,7 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
   };
   std::vector<uint32_t>& regions = b.regions;
   regions.assign(1, op.first_region);
+  bool has_adj = false;
   while (!regions.empty()) {
     const Region& r = m_.regions[regions.back()];
     regions.pop_back();
@@ -2506,6 +2507,11 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
       const Op x = m_.op(oi);
       if (x.kind == OpKind::For || x.kind == OpKind::While)
         throw std::logic_error("StanLIR: a block loop holds a loop");
+      if (x.kind == OpKind::AdjZero || x.kind == OpKind::AdjRead ||
+          x.kind == OpKind::AdjAccum ||
+          (x.kind == OpKind::CallKernel &&
+           x.sub >= (uint16_t)KernelCall::BackwardPop))
+        has_adj = true;
       for (int k = 0; k < x.n_regions; ++k)
         regions.push_back(x.first_region + (uint32_t)k);
       for (int k = 0; k < x.n_out; ++k) {
@@ -2523,10 +2529,13 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
       }
     }
   }
-  // In the reverse sweep, the cells of the forward body's values.
-  if (b.reverse && op.aux > 0) {
+  // In the reverse sweep, the cells of the forward body's values; in a fused
+  // forward+reverse block loop, the cells of this body's own values.
+  const uint32_t cell_reg = b.reverse ? (op.aux > 0 ? op.aux - 1 : kNone)
+                                      : (has_adj ? op.first_region : kNone);
+  if (cell_reg != kNone) {
     std::vector<uint32_t>& fwd = b.regions;
-    fwd.assign(1, op.aux - 1);
+    fwd.assign(1, cell_reg);
     while (!fwd.empty()) {
       const Region& r = m_.regions[fwd.back()];
       fwd.pop_back();
@@ -2551,7 +2560,7 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
   // block, unless the sweep also reads it.
   std::vector<ValueId>& shadowed = b.shadowed;
   shadowed.clear();
-  if (b.reverse) {
+  if (b.reverse || has_adj) {
     std::vector<uint32_t>& read = b.read;
     std::vector<ValueId>& added = b.added;
     read.clear();
@@ -3217,8 +3226,10 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before running");
   vals_.assign((size_t)m.n_vals, 0.0);
-  if (ad.bwd_fn != kNone) {
-    const Function& bwd = m.functions[ad.bwd_fn];
+  if (ad.fwdbwd_fn != kNone || ad.bwd_fn != kNone) {
+    const uint32_t adj_fn = ad.fwdbwd_fn != kNone ? ad.fwdbwd_fn : ad.bwd_fn;
+    const uint32_t io_fn = ad.fwdbwd_fn != kNone ? ad.fwdbwd_fn : ad.fwd_fn;
+    const Function& bwd = m.functions[adj_fn];
     adj_.assign((size_t)bwd.n_adj, 0.0);
     const auto cells = [&](const std::vector<ValueId>& vs) {
       std::vector<CellAt> out;
@@ -3230,16 +3241,16 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
       }
       return out;
     };
-    param_cells_ = cells(m.functions[ad.fwd_fn].params);
-    result_cells_ = cells(m.functions[ad.fwd_fn].results);
+    param_cells_ = cells(m.functions[io_fn].params);
+    result_cells_ = cells(m.functions[io_fn].results);
     const auto values = [&](const std::vector<ValueId>& vs) {
       std::vector<CellAt> out;
       for (ValueId v : vs)
         out.push_back({(int64_t)m.val_offset[v.v], m.type(v).size()});
       return out;
     };
-    param_vals_ = values(m.functions[ad.fwd_fn].params);
-    result_vals_ = values(m.functions[ad.fwd_fn].results);
+    param_vals_ = values(m.functions[io_fn].params);
+    result_vals_ = values(m.functions[io_fn].results);
   }
   ctxs_.resize(m.sites.size() + kernel_call_ops(m));
   states_.resize(m.sites.size());
@@ -3312,18 +3323,20 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
 }
 
 int64_t InterpRunner::n_params() const {
-  const uint32_t fn = ad_.fwd_fn != kNone ? ad_.fwd_fn
-                      : lp_fn_ != kNone   ? lp_fn_
-                                          : wa_fn_;
+  const uint32_t fn = ad_.fwdbwd_fn != kNone ? ad_.fwdbwd_fn
+                      : ad_.fwd_fn != kNone  ? ad_.fwd_fn
+                      : lp_fn_ != kNone      ? lp_fn_
+                                             : wa_fn_;
   int64_t n = 0;
   for (ValueId p : m_.functions[fn].params) n += m_.type(p).size();
   return n;
 }
 
 int64_t InterpRunner::n_results() const {
-  const uint32_t fn = ad_.fwd_fn != kNone ? ad_.fwd_fn
-                      : lp_fn_ != kNone   ? lp_fn_
-                                          : wa_fn_;
+  const uint32_t fn = ad_.fwdbwd_fn != kNone ? ad_.fwdbwd_fn
+                      : ad_.fwd_fn != kNone  ? ad_.fwd_fn
+                      : lp_fn_ != kNone      ? lp_fn_
+                                             : wa_fn_;
   int64_t n = 0;
   for (ValueId r : m_.functions[fn].results) n += m_.type(r).size();
   return n;
@@ -3372,17 +3385,18 @@ inline void zero_values(double* dst, size_t n) {
 // Runs fn through direct_'s entry `entry` when its code is current, and
 // through run_or_throw otherwise. A fork leaves direct_'s entries stale:
 // run_or_throw installs the code again, and direct_ takes the new entries.
-#define STANLI_RUN_DIRECT(entry, fn)                                  \
-  do {                                                                \
-    if (direct_ && JitRunner::current(direct_)) {                     \
-      if (direct_.entry(&frame_, direct_.base) != 0) throw_failure(); \
-    } else if (direct_) {                                             \
-      direct_ = JitDirect();                                          \
-      run_or_throw(fn);                                               \
-      direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);                 \
-    } else {                                                          \
-      run_or_throw(fn);                                               \
-    }                                                                 \
+#define STANLI_RUN_DIRECT(entry, fn)                                           \
+  do {                                                                         \
+    if (direct_ && JitRunner::current(direct_)) {                              \
+      if (direct_.entry(&frame_, direct_.base) != 0) throw_failure();          \
+    } else if (direct_) {                                                      \
+      direct_ = JitDirect();                                                   \
+      run_or_throw(fn);                                                        \
+      direct_ = ad_.fwdbwd_fn != kNone ? jit_->direct(ad_.fwdbwd_fn, kNone)    \
+                                       : jit_->direct(ad_.fwd_fn, ad_.bwd_fn); \
+    } else {                                                                   \
+      run_or_throw(fn);                                                        \
+    }                                                                          \
   } while (0)
 
 void InterpRunner::load_params(const Function& fn, const double* params) {
@@ -3398,7 +3412,8 @@ void InterpRunner::set_profile(std::shared_ptr<OpProfile> prof) {
 }
 
 void InterpRunner::note_zeroed(int64_t n, uint64_t since) {
-  FnStat& s = prof_->fn[ad_.bwd_fn];
+  const uint32_t fn = ad_.fwdbwd_fn != kNone ? ad_.fwdbwd_fn : ad_.bwd_fn;
+  FnStat& s = prof_->fn[fn];
   s.zeroed += n;
   s.zero_ticks += profile_ticks() - since;
 }
@@ -3409,7 +3424,9 @@ void InterpRunner::set_jit(std::shared_ptr<const JitRunner> code) {
   // Generated code reads each site's idata and udata from the frame.
   if (jit_) {
     JitRunner::bind_sites(m_, frame_);
-    if (ad_.fwd_fn != kNone && ad_.bwd_fn != kNone)
+    if (ad_.fwdbwd_fn != kNone)
+      direct_ = jit_->direct(ad_.fwdbwd_fn, kNone);
+    else if (ad_.fwd_fn != kNone && ad_.bwd_fn != kNone)
       direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
   }
 }
@@ -3447,6 +3464,31 @@ void InterpRunner::run_or_throw(uint32_t fn) {
 }
 
 double InterpRunner::forward(const double* params) {
+  if (ad_.fwdbwd_fn != kNone) {
+    const int64_t np = n_params();
+    last_params_.assign(params, params + np);
+    if (lp_fn_ != kNone) {
+      const double lp = forward_double(params);
+      frame_.reverse_ready = true;
+      return lp;
+    }
+    prepare(0, false);
+    const double* src = params;
+    for (const CellAt& p : param_vals_) {
+      copy_values(vals_.data() + p.off, src, p.len);
+      src += p.len;
+    }
+    const uint64_t zero_start = prof_ ? profile_ticks() : 0;
+    const Function& fb = m_.functions[ad_.fwdbwd_fn];
+    const int64_t n_zero =
+        fb.n_adj_entry >= 0 ? fb.n_adj_entry : (int64_t)adj_.size();
+    zero_values(adj_.data(), (size_t)n_zero);
+    if (prof_) note_zeroed(n_zero, zero_start);
+    frame_.lp_adj = 1.0;
+    STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
+    frame_.reverse_ready = true;
+    return frame_.lp;
+  }
   prepare(0, false);
   if (ad_.bwd_fn != kNone) {
     // param_vals_ holds the forward's parameters (the constructor's).
@@ -3463,8 +3505,50 @@ double InterpRunner::forward(const double* params) {
   return frame_.lp;
 }
 
+double InterpRunner::gradient(const double* params, double lp_adj,
+                              double* grad) {
+  if (ad_.fwdbwd_fn == kNone) {
+    const double lp = forward(params);
+    run_backward(nullptr, lp_adj, grad);
+    return lp;
+  }
+  prepare(0, false);
+  eval_.unit_reverse_follows = (lp_adj == 1.0);
+  for (const CellAt& p : param_vals_) {
+    copy_values(vals_.data() + p.off, params, p.len);
+    params += p.len;
+  }
+  const uint64_t zero_start = prof_ ? profile_ticks() : 0;
+  const Function& fb = m_.functions[ad_.fwdbwd_fn];
+  const int64_t n_zero =
+      fb.n_adj_entry >= 0 ? fb.n_adj_entry : (int64_t)adj_.size();
+  zero_values(adj_.data(), (size_t)n_zero);
+  if (prof_) note_zeroed(n_zero, zero_start);
+  frame_.lp_adj = lp_adj;
+  STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
+  for (const CellAt& p : param_cells_) {
+    if (p.off >= 0)
+      copy_values(grad, adj_.data() + p.off, p.len);
+    else
+      std::fill(grad, grad + p.len, 0.0);
+    grad += p.len;
+  }
+  return frame_.lp;
+}
+
 void InterpRunner::run_backward(const double* seeds, double lp_adj,
                                 double* grad, bool continue_params) {
+  if (ad_.fwdbwd_fn != kNone) {
+    if (!frame_.reverse_ready)
+      throw std::logic_error(
+          "StanLIR: a reverse sweep needs a successful forward first");
+    if (seeds || continue_params)
+      throw std::logic_error(
+          "StanLIR: joint FwdBwd does not support seeded or continued reverse");
+    frame_.reverse_ready = false;
+    (void)gradient(last_params_.data(), lp_adj, grad);
+    return;
+  }
   if (!frame_.reverse_ready)
     throw std::logic_error(
         "StanLIR: a reverse sweep needs a successful forward first");
@@ -3622,7 +3706,8 @@ void InterpRunner::reverse_continue(const double* seeds, double lp_adj,
 }
 
 void InterpRunner::read_results(uint32_t fn, double* out) const {
-  if (fn == ad_.fwd_fn && ad_.bwd_fn != kNone) {
+  if ((fn == ad_.fwdbwd_fn && ad_.fwdbwd_fn != kNone) ||
+      (fn == ad_.fwd_fn && ad_.bwd_fn != kNone)) {
     // result_vals_ holds the forward's results (the constructor's).
     for (const CellAt& r : result_vals_) {
       copy_values(out, vals_.data() + r.off, r.len);
@@ -3639,7 +3724,9 @@ void InterpRunner::read_results(uint32_t fn, double* out) const {
 }
 
 double InterpRunner::forward_double(const double* params) {
-  const uint32_t fn = lp_fn_ != kNone ? lp_fn_ : ad_.fwd_fn;
+  const uint32_t fn = lp_fn_ != kNone          ? lp_fn_
+                      : ad_.fwdbwd_fn != kNone ? ad_.fwdbwd_fn
+                                               : ad_.fwd_fn;
   prepare(1, true);
   load_params(m_.functions[fn], params);
   run_or_throw(fn);

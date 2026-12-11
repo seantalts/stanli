@@ -2427,6 +2427,284 @@ void test_lazy_branch_adjoint_zeroing() {
   expect_close("taken g[flag]", g[64], 0.0, 1e-13);
 }
 
+void test_fused_independent_loops() {
+  auto count_kind = [](const Module& m, RegionId r, OpKind kind) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId reg) {
+      for (OpId oi : m.region(reg).ops) {
+        const ir::Op op = m.op(oi);
+        if (op.kind == kind) ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(r);
+    return n;
+  };
+  auto count_rev_for = [](const Module& m, RegionId r) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId reg) {
+      for (OpId oi : m.region(reg).ops) {
+        const ir::Op op = m.op(oi);
+        if (op.kind == OpKind::For && (op.law & kForReverse)) ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(r);
+    return n;
+  };
+
+  AdOptions jopt;
+  jopt.joint = true;
+
+  // 1. Independent For loop with TargetAdd + If + scalar Weibull/Normal math,
+  //    marked kForBlock (>= kMinBlockTrips = 8 trips to exercise fused
+  //    exec_block_for): zero tape pushes/pops, zero bit pushes/pops, zero
+  //    reverse For loops, and bit-identical Interpreter == JIT!
+  {
+    const std::vector<double> ys{0.4, 1.2, 2.5, 0.8, 3.1, 1.7,
+                                 0.6, 2.2, 1.5, 0.9, 2.8, 1.1};
+    auto build_m = [&](bool mark_block) {
+      auto M = std::make_unique<Model>();
+      M->m.data_pool = ys;
+      Builder b(M->m);
+      M->lp = b.begin_function(FunctionRole::LogProb);
+      const ValueId alpha = b.param(Type::scalar());
+      const ValueId sigma = b.param(Type::scalar());
+      const ValueId yv = b.data(Type::vec((int32_t)ys.size()), 0);
+      b.for_loop(
+          b.constant_i32(0), b.constant_i32((int32_t)ys.size() - 1), {},
+          [&](ValueId i, const std::vector<ValueId>&) {
+            const ValueId yi = b.extract(yv, {i});
+            const ValueId ratio = b.binary(BinaryOp::Div, yi, sigma);
+            const ValueId log_r = b.unary(UnaryOp::Log, ratio);
+            const ValueId cond = b.cmp(CmpOp::Gt, yi, b.constant(1.0));
+            const auto term = b.if_else(
+                cond,
+                [&] {
+                  // Weibull-like term: log(alpha/sigma) + (alpha-1)*log(y/s) -
+                  // (y/s)^alpha
+                  const ValueId t1 = b.unary(
+                      UnaryOp::Log, b.binary(BinaryOp::Div, alpha, sigma));
+                  const ValueId t2 = b.binary(
+                      BinaryOp::Mul,
+                      b.binary(BinaryOp::Sub, alpha, b.constant(1.0)), log_r);
+                  const ValueId p = b.unary(
+                      UnaryOp::Exp, b.binary(BinaryOp::Mul, alpha, log_r));
+                  return std::vector<ValueId>{b.binary(
+                      BinaryOp::Sub, b.binary(BinaryOp::Add, t1, t2), p)};
+                },
+                [&] {
+                  // Normal-like term: -0.5 * ((y - alpha)/sigma)^2 - log(sigma)
+                  const ValueId z = b.binary(
+                      BinaryOp::Div, b.binary(BinaryOp::Sub, yi, alpha), sigma);
+                  const ValueId lp =
+                      b.binary(BinaryOp::Sub,
+                               b.binary(BinaryOp::Mul, b.constant(-0.5),
+                                        b.unary(UnaryOp::Square, z)),
+                               b.unary(UnaryOp::Log, sigma));
+                  return std::vector<ValueId>{lp};
+                });
+            b.target_add(term[0]);
+            return std::vector<ValueId>{};
+          });
+      if (mark_block) {
+        for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+          if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+      }
+      M->ad = build_reverse_ad(M->m, M->lp, jopt);
+      lower_to_core(M->m);
+      return M;
+    };
+
+    auto M = build_m(true);
+    const RegionId fb_body = M->m.functions[M->ad.fwdbwd_fn].body;
+    expect_true("fused block loop has 0 TapePushF64",
+                count_kind(M->m, fb_body, OpKind::TapePushF64) == 0);
+    expect_true("fused block loop has 0 TapePopF64",
+                count_kind(M->m, fb_body, OpKind::TapePopF64) == 0);
+    expect_true("fused block loop has 0 TapePushBit",
+                count_kind(M->m, fb_body, OpKind::TapePushBit) == 0);
+    expect_true("fused block loop has 0 TapePopBit",
+                count_kind(M->m, fb_body, OpKind::TapePopBit) == 0);
+    expect_true("fused block loop has 0 reverse For",
+                count_rev_for(M->m, fb_body) == 0);
+    bool kept_block = false;
+    for (OpId oi : M->m.region(fb_body).ops)
+      if (M->m.op(oi).kind == OpKind::For && (M->m.op(oi).law & kForBlock))
+        kept_block = true;
+    expect_true("fused scalar loop keeps kForBlock", kept_block);
+
+    auto r_interp = runner(*M);
+    const std::vector<double> pt{1.7, 1.3};
+    check_fd("fused block loop fd", *r_interp, pt, 1e-6);
+    double lp_i = 0.0;
+    std::vector<double> g_i(2, 0.0);
+    lp_i = r_interp->gradient(pt.data(), 1.0, g_i.data());
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M->ad.fwdbwd_fn;
+      auto code = JitRunner::compile(M->m, e, pol, "fused_block");
+      expect_true("fused block loop JIT compiles", code && code->compiled());
+      auto r_jit = runner(*M);
+      r_jit->set_jit(code);
+      std::vector<double> g_j(2, 0.0);
+      const double lp_j = r_jit->gradient(pt.data(), 1.0, g_j.data());
+      expect_true("fused block loop lp bits match JIT",
+                  std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+      expect_true("fused block loop grad bits match JIT",
+                  std::memcmp(g_i.data(), g_j.data(), 2 * sizeof(double)) == 0);
+    }
+  }
+
+  // 2. Nested containers (ldaK5-style): outer independent for (n in 1:N) with
+  //    trip-local vector[K] built by inner loop + Reduce(LogSumExp).
+  //    Outer loop fuses with 0 outer TapePushF64/TapePopF64.
+  {
+    constexpr int K = 4, N = 12;
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId theta = b.param(Type::vec(K));
+    const ValueId phi = b.param(Type::vec(K));
+    const ValueId zeros = b.constant_vec(std::vector<double>(K, 0.0));
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId n, const std::vector<ValueId>&) {
+                 const ValueId fn_scale = b.binary(
+                     BinaryOp::Mul, b.cast(CastOp::ToF64, n), b.constant(0.1));
+                 const auto gamma = b.for_loop(
+                     b.constant_i32(0), b.constant_i32(K - 1), {zeros},
+                     [&](ValueId k, const std::vector<ValueId>& c) {
+                       const ValueId tk = b.extract(theta, {k});
+                       const ValueId pk = b.extract(phi, {k});
+                       const ValueId g = b.binary(
+                           BinaryOp::Add,
+                           b.unary(UnaryOp::Log, b.unary(UnaryOp::Exp, tk)),
+                           b.binary(BinaryOp::Mul, pk,
+                                    b.binary(BinaryOp::Add, fn_scale,
+                                             b.constant(1.0))));
+                       return std::vector<ValueId>{b.insert(c[0], {k}, g)};
+                     });
+                 b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
+                 return std::vector<ValueId>{};
+               });
+    M->ad = build_reverse_ad(M->m, M->lp, jopt);
+    lower_to_core(M->m);
+    const RegionId fb_body = M->m.functions[M->ad.fwdbwd_fn].body;
+    // Outer loop fused: no top-level reverse For and no TapePushF64 directly in
+    // the outer For body.
+    int top_rev = 0, outer_pushes = 0;
+    for (OpId oi : M->m.region(fb_body).ops) {
+      const ir::Op op = M->m.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForReverse)) ++top_rev;
+      if (op.kind == OpKind::For && !(op.law & kForReverse)) {
+        for (OpId sub : M->m.region(op, 0).ops)
+          if (M->m.op(sub).kind == OpKind::TapePushF64) ++outer_pushes;
+      }
+    }
+    expect_true("ldaK5-style outer loop fused (0 top-level rev For)",
+                top_rev == 0);
+    expect_true("ldaK5-style outer loop has 0 direct TapePushF64",
+                outer_pushes == 0);
+
+    const std::vector<double> pt{0.2, -0.5, 0.7, -0.1, 0.3, 0.8, -0.4, 0.6};
+    auto r_i = runner(*M);
+    check_fd("ldaK5-style fused fd", *r_i, pt, 1e-6);
+    std::vector<double> g_i(pt.size(), 0.0);
+    const double lp_i = r_i->gradient(pt.data(), 1.0, g_i.data());
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M->ad.fwdbwd_fn;
+      auto code = JitRunner::compile(M->m, e, pol, "fused_lda");
+      expect_true("ldaK5-style fused JIT compiles", code && code->compiled());
+      auto r_j = runner(*M);
+      r_j->set_jit(code);
+      std::vector<double> g_j(pt.size(), 0.0);
+      const double lp_j = r_j->gradient(pt.data(), 1.0, g_j.data());
+      expect_true("ldaK5-style lp bits match JIT",
+                  std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+      expect_true(
+          "ldaK5-style grad bits match JIT",
+          std::memcmp(g_i.data(), g_j.data(), pt.size() * sizeof(double)) == 0);
+    }
+  }
+
+  // 3. Early Reject mid-loop throws cleanly without corrupting subsequent
+  //    gradient calls, and -inf support boundary matches split Fwd+Bwd.
+  {
+    auto build_rej = [&](AdOptions opt) {
+      auto M = std::make_unique<Model>();
+      Builder b(M->m);
+      M->lp = b.begin_function(FunctionRole::LogProb);
+      const ValueId x = b.param(Type::scalar());
+      // Prior on x before loop.
+      b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                            b.unary(UnaryOp::Square, x)));
+      b.for_loop(
+          b.constant_i32(0), b.constant_i32(9), {},
+          [&](ValueId i, const std::vector<ValueId>&) {
+            const ValueId fi = b.cast(CastOp::ToF64, i);
+            const ValueId bad = b.cmp(CmpOp::Lt, b.binary(BinaryOp::Add, x, fi),
+                                      b.constant(0.0));
+            b.if_else(
+                bad,
+                [&] {
+                  b.reject("mid-loop reject", {x});
+                  return std::vector<ValueId>{};
+                },
+                [&] { return std::vector<ValueId>{}; });
+            const ValueId neg_inf_case = b.cmp(CmpOp::Eq, x, b.constant(0.0));
+            const auto t = b.if_else(
+                neg_inf_case,
+                [&] {
+                  return std::vector<ValueId>{
+                      b.constant(-std::numeric_limits<double>::infinity())};
+                },
+                [&] {
+                  return std::vector<ValueId>{
+                      b.unary(UnaryOp::Log, b.binary(BinaryOp::Add, x, fi))};
+                });
+            b.target_add(t[0]);
+            return std::vector<ValueId>{};
+          });
+      for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+        if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+      M->ad = build_reverse_ad(M->m, M->lp, opt);
+      lower_to_core(M->m);
+      return M;
+    };
+    auto Ms = build_rej(AdOptions{});
+    auto Mj = build_rej(jopt);
+    auto rs = runner(*Ms);
+    auto rj = runner(*Mj);
+    const std::vector<double> bad_pt{-2.5};
+    double g = 0.0;
+    expect_true(
+        "fused loop rejects mid-loop",
+        throws<std::domain_error>([&] { rj->gradient(bad_pt.data(), 1.0, &g); },
+                                  "mid-loop reject"));
+    // Next valid call must produce clean gradient (no stale state after throw).
+    const std::vector<double> good_pt{1.5};
+    double gs = 0.0, gj = 0.0;
+    const double lps = rs->forward(good_pt.data());
+    rs->backward(&gs);
+    const double lpj = rj->gradient(good_pt.data(), 1.0, &gj);
+    expect_close("post-reject lp", lpj, lps, 1e-13);
+    expect_close("post-reject grad", gj, gs, 1e-13);
+    // -inf support boundary matches split Fwd+Bwd (prior gradient preserved).
+    const std::vector<double> z_pt{0.0};
+    const double lps0 = rs->forward(z_pt.data());
+    rs->backward(&gs);
+    const double lpj0 = rj->gradient(z_pt.data(), 1.0, &gj);
+    expect_true("-inf boundary lp is -inf",
+                std::isinf(lpj0) && lpj0 < 0 && std::isinf(lps0) && lps0 < 0);
+    expect_close("-inf boundary prior grad matches split", gj, gs, 1e-13);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -2456,6 +2734,7 @@ int main() {
       {"ordered_logistic_glm_location_scratch",
        test_ordered_logistic_glm_location_scratch},
       {"lazy_branch_adjoint_zeroing", test_lazy_branch_adjoint_zeroing},
+      {"fused_independent_loops", test_fused_independent_loops},
   };
   for (const auto& c : cases) {
     const int before = failures;

@@ -150,6 +150,8 @@ const CHUNK_INSTS: usize = 2048;
 const MEASURE_OPS: usize = 64;
 /// Light loops (see `Promo`) are smaller than this.
 const LIGHT_OPS: usize = 1024;
+/// Joint `FwdBwd` functions hold both forward and reverse sweeps in one body.
+const LIGHT_OPS_FWDBWD: usize = 2048;
 /// Constants up to this many elements become immediates; longer ones are
 /// copied from `IrFrame::pool`.
 const CONST_IMMEDIATE: i64 = 16;
@@ -916,6 +918,16 @@ fn build(
         // it touches, and every write outside a nested loop also stores at
         // once, so memory holds the interpreter's values at the return.
         let light = matches!(body, FnBody::Whole) && light_body(m, f);
+        let promo = if light {
+            plans.whole.clone()
+        } else {
+            plans.range.clone()
+        };
+        let body_local = if light {
+            body_local_slots(m, f, &promo, facts)
+        } else {
+            HashSet::default()
+        };
         let mut l = Lower {
             b,
             m,
@@ -932,11 +944,9 @@ fn build(
             fail,
             uses_adj: false,
             folds: Vec::new(),
-            promo: if light {
-                plans.whole.clone()
-            } else {
-                plans.range.clone()
-            },
+            promo,
+            body_local,
+            deferred_adj: None,
             vars: Default::default(),
             shadows: Default::default(),
             marks: Default::default(),
@@ -1455,15 +1465,24 @@ fn light_loop(m: &Module, o: &Op) -> bool {
 
 /// Whether the whole body of function `f` is light, as a light loop's
 /// regions are (`light_regions`).
-/// Such a body (a solver callback's right-hand side, typically) keeps its
-/// promoted scalars in variables from its entry (see `Promo`).
+/// Such a body (a solver callback's right-hand side, or a joint `FwdBwd`
+/// model) keeps its promoted scalars in variables from its entry (see `Promo`).
 fn light_body(m: &Module, f: &crate::slr1::Func) -> bool {
-    light_regions(m, std::iter::once(f.body))
+    let limit = if f.role == crate::slr1::ROLE_FWDBWD {
+        LIGHT_OPS_FWDBWD
+    } else {
+        LIGHT_OPS
+    };
+    light_regions_limit(m, std::iter::once(f.body), limit)
 }
 
 /// Whether regions `rs` pass no pointer to a callout other than a kernel
 /// and hold fewer than `LIGHT_OPS` ops together.
 fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
+    light_regions_limit(m, rs, LIGHT_OPS)
+}
+
+fn light_regions_limit(m: &Module, rs: impl Iterator<Item = u32>, limit: usize) -> bool {
     fn calls(m: &Module, r: u32, depth: u32) -> bool {
         let ri = r as usize;
         if ri >= m.regions.len() || depth >= MAX_DEPTH {
@@ -1480,9 +1499,107 @@ fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
         if calls(m, r, 0) {
             return false;
         }
-        n += region_size(m, r, LIGHT_OPS, 0);
+        n += region_size(m, r, limit, 0);
     }
-    n < LIGHT_OPS
+    n < limit
+}
+
+/// Promoted scalar slots of a light `ROLE_FWDBWD` function that never cross
+/// the function boundary (not parameters, results, escaping values, or aliased
+/// slots). They live purely in Cranelift SSA registers with zero loads/stores
+/// to `IrFrame::vals` or `IrFrame::adj`.
+fn body_local_slots(
+    m: &Module,
+    f: &crate::slr1::Func,
+    promo: &Promo,
+    facts: &SlotFacts,
+) -> HashSet<(Sp, i64)> {
+    if f.role != crate::slr1::ROLE_FWDBWD || promo.slots.is_empty() {
+        return HashSet::default();
+    }
+    let mut io_vals = HashSet::default();
+    let mut io_adjs = HashSet::default();
+    for &v in f.params.iter().chain(f.results.iter()) {
+        io_vals.insert(m.ty(v).off);
+        if let Some(at) = cell_at(f, v) {
+            io_adjs.insert(at);
+        }
+    }
+    fn collect_defs(
+        m: &Module,
+        r: u32,
+        out: &mut HashMap<i64, u32>,
+        on_stack: &mut Vec<bool>,
+        depth: u32,
+    ) {
+        let ri = r as usize;
+        if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
+            return;
+        }
+        on_stack[ri] = true;
+        for &a in &m.regions[ri].args {
+            let t = m.ty(a);
+            if t.len == 1 {
+                out.insert(t.off, a);
+            }
+        }
+        for &oi in &m.regions[ri].ops {
+            let o = m.ops[oi as usize];
+            for k in 0..o.n_out as usize {
+                let y = m.output(&o, k);
+                let t = m.ty(y);
+                if t.len == 1 {
+                    out.insert(t.off, y);
+                }
+            }
+            for k in 0..o.n_regions as usize {
+                collect_defs(m, m.region_of(&o, k), out, on_stack, depth + 1);
+            }
+        }
+        on_stack[ri] = false;
+    }
+    let mut def_in_slot = HashMap::<i64, u32>::default();
+    let mut on_stack = vec![false; m.regions.len()];
+    collect_defs(m, f.body, &mut def_in_slot, &mut on_stack, 0);
+
+    let mut out = HashSet::default();
+    for &key in &promo.slots {
+        match key.0 {
+            Sp::Vals
+                if !io_vals.contains(&key.1)
+                    && facts.in_slot.get(&key.1) == Some(&1)
+                    && def_in_slot
+                        .get(&key.1)
+                        .is_some_and(|v| !facts.escapes.contains(v)) =>
+            {
+                out.insert(key);
+            }
+            Sp::Adj if !io_adjs.contains(&key.1) => {
+                out.insert(key);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether op `o` or any nested region touches any adjoint cell (`Sp::Adj`).
+fn touches_adj(m: &Module, o: &Op, depth: u32) -> bool {
+    if depth >= MAX_DEPTH {
+        return true;
+    }
+    match o.kind {
+        op::ADJ_ZERO | op::ADJ_READ | op::ADJ_ACCUM => true,
+        op::CALL_KERNEL => o.sub != CALL_FORWARD && o.sub != CALL_FORWARD_SAVE_SCRATCH,
+        _ => (0..o.n_regions as usize).any(|k| {
+            let ri = m.region_of(o, k) as usize;
+            ri < m.regions.len()
+                && m.regions[ri]
+                    .ops
+                    .iter()
+                    .any(|&qi| touches_adj(m, &m.ops[qi as usize], depth + 1))
+        }),
+    }
 }
 
 /// Chooses the promoted slots of function `f` (see `Promo`). With
@@ -1928,6 +2045,14 @@ struct Lower<'a, 'b> {
     /// have a compensation cell, as (start, length, compensation start).
     folds: Vec<(i64, i64, i64)>,
     promo: std::rc::Rc<Promo>,
+    /// Promoted scalar slots that never cross the function boundary (light
+    /// `ROLE_FWDBWD` functions): initialized to 0.0 in registers and never
+    /// loaded from or stored to `IrFrame::vals` / `IrFrame::adj`.
+    body_local: HashSet<(Sp, i64)>,
+    /// Deferred `Sp::Adj` promoted slots for a light `ROLE_FWDBWD` body,
+    /// initialized at `(first_adj_op_index, keys)` in `f.body` so their live
+    /// ranges do not span preceding forward-only loops.
+    deferred_adj: Option<(usize, Vec<(Sp, i64)>)>,
     /// Variables of promoted slots.
     vars: HashMap<(Sp, i64), Variable>,
     /// Native i64 shadows of integer-valued `vals` slots. `marks[slot]`
@@ -2251,8 +2376,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         if let Some(key) = self.slot_of(m, i) {
             let v = self.var_of(key);
             self.b.def_var(v, x);
-            // A held cell is stored once, after its loop (`each_holding`).
-            if self.ghost || self.held.contains(&key) {
+            // A held cell is stored once, after its loop (`each_holding`); a
+            // body-local slot lives purely in SSA registers.
+            if self.ghost || self.held.contains(&key) || self.body_local.contains(&key) {
                 return;
             }
             let base = self.light_base;
@@ -3482,7 +3608,16 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         let ops = &self.m.regions[ri].ops;
         let (mut k, mut next) = (0, 0);
+        let is_body = r == self.f.body;
         while k < ops.len() {
+            if is_body {
+                if let Some((at, _)) = self.deferred_adj {
+                    if k == at {
+                        let (_, keys) = self.deferred_adj.take().unwrap();
+                        self.load_promoted(keys);
+                    }
+                }
+            }
             if let Some(c) = chunks.and_then(|cs| cs.get(next)) {
                 if c.start == k {
                     self.call_chunk(c.offset);
@@ -5771,14 +5906,40 @@ impl<'a, 'b> Lower<'a, 'b> {
             let q = m.ops[qi as usize];
             self.touched(&q, &mut keys, &mut seen, &mut on_stack, 1);
         }
-        self.load_promoted(keys);
+        if self.f.role == crate::slr1::ROLE_FWDBWD {
+            let (adj_keys, val_keys): (Vec<_>, Vec<_>) =
+                keys.into_iter().partition(|k| k.0 == Sp::Adj);
+            self.load_promoted(val_keys);
+            if !adj_keys.is_empty() {
+                let first_adj = m.regions[body]
+                    .ops
+                    .iter()
+                    .position(|&qi| touches_adj(m, &m.ops[qi as usize], 0));
+                if let Some(at) = first_adj {
+                    if at == 0 {
+                        self.load_promoted(adj_keys);
+                    } else {
+                        self.deferred_adj = Some((at, adj_keys));
+                    }
+                }
+            }
+        } else {
+            self.load_promoted(keys);
+        }
         self.light_depth += 1;
         self.light_base = self.scopes.len();
     }
 
-    /// Defines the variables of promoted slots `keys` from memory.
+    /// Defines the variables of promoted slots `keys` from memory (or 0.0
+    /// for body-local slots that never cross the function boundary).
     fn load_promoted(&mut self, keys: Vec<(Sp, i64)>) {
         for key in keys {
+            if self.body_local.contains(&key) {
+                let v = self.var_of(key);
+                let zero = self.fconst(0.0);
+                self.b.def_var(v, zero);
+                continue;
+            }
             if key.0 == Sp::Adj {
                 self.uses_adj = true;
             }

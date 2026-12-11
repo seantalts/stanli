@@ -8106,7 +8106,8 @@ bool has_op(const Module& m, std::initializer_list<OpKind> kinds) {
 std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
                                                uint32_t fn, bool gradient,
                                                bool multi_sweep,
-                                               bool fma = true) {
+                                               bool fma = true,
+                                               bool joint = false) {
   auto p = std::make_shared<StanLirProgram>();
   p->plain_fn = fn;
   p->multi_sweep = multi_sweep;
@@ -8114,6 +8115,7 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     AdOptions opt;
     opt.multi_sweep = multi_sweep;
     opt.contract_fma = fma;
+    opt.joint = joint;
     p->ad = build_reverse_ad(*m, fn, opt);
   } else {
     note_strict_env_ignored();
@@ -8886,7 +8888,7 @@ LowerResult lower_model_once(
     // which Stan evaluates; a pass may later leave its own ops unread.
     mark_unread_ops(*m, L.fn_, wa);
     run_model_passes(*m, L.fn_, passes, wa);
-    auto p = finish_program(m, L.fn_, !wa, false);
+    auto p = finish_program(m, L.fn_, !wa, false, true, !wa);
     if (wa) p->wa_fn = L.fn_;
     p->kind = ProgramKind::Island;
     p->ins = L.ins_;

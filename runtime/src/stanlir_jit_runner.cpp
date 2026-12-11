@@ -519,21 +519,25 @@ JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
   int fwd_entry = -1, bwd_entry = -1;
   for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
     if (fwd_entry < 0 && I.entry_fn[k] == fwd) fwd_entry = k;
-    if (bwd_entry < 0 && I.entry_fn[k] == bwd) bwd_entry = k;
+    if (bwd != kNone && bwd_entry < 0 && I.entry_fn[k] == bwd) bwd_entry = k;
   }
   stanli_jit_exec* exec = I.exec.load(std::memory_order_acquire);
-  if (fwd_entry < 0 || bwd_entry < 0 || !exec || !stanli_jit_exec_current(exec))
+  if (fwd_entry < 0 || (bwd != kNone && bwd_entry < 0) || !exec ||
+      !stanli_jit_exec_current(exec))
     return d;
   const void* f = nullptr;
   const void* b = nullptr;
   const void* base = nullptr;
   const void* base_b = nullptr;
   if (stanli_jit_exec_entry(exec, (uint32_t)fwd_entry, &f, &base) !=
-          STANLI_JIT_OK ||
-      stanli_jit_exec_entry(exec, (uint32_t)bwd_entry, &b, &base_b) !=
-          STANLI_JIT_OK ||
-      base != base_b)
+      STANLI_JIT_OK)
     return d;
+  if (bwd != kNone) {
+    if (stanli_jit_exec_entry(exec, (uint32_t)bwd_entry, &b, &base_b) !=
+            STANLI_JIT_OK ||
+        base != base_b)
+      return d;
+  }
   d.exec = exec;
   d.fwd = reinterpret_cast<JitDirect::EntryFn>(const_cast<void*>(f));
   d.bwd = reinterpret_cast<JitDirect::EntryFn>(const_cast<void*>(b));
@@ -541,7 +545,7 @@ JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
   // The Jacobian entry belongs to the pair in entries FWD and BWD.
   const void* j = nullptr;
   const void* base_j = nullptr;
-  if (I.jacobian && fwd_entry == STANLI_JIT_ENTRY_FWD &&
+  if (bwd != kNone && I.jacobian && fwd_entry == STANLI_JIT_ENTRY_FWD &&
       bwd_entry == STANLI_JIT_ENTRY_BWD &&
       stanli_jit_exec_entry(exec, STANLI_JIT_ENTRY_JACOBIAN, &j, &base_j) ==
           STANLI_JIT_OK &&

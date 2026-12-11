@@ -346,8 +346,53 @@ enum class FunctionRole : uint8_t {
   Callback,
   Fwd,
   Bwd,
-  Jvp
+  Jvp,
+  FwdBwd = 7
 };
+
+inline bool is_backward_kernel_call(uint16_t sub) {
+  const KernelCall call = static_cast<KernelCall>(sub);
+  return call == KernelCall::BackwardPop || call == KernelCall::BackwardRead ||
+         call == KernelCall::DensityBackwardPop ||
+         call == KernelCall::DensityBackwardRead;
+}
+
+// Whether operand k of `op` names a value only to identify its adjoint cell
+// (never as a runtime value, and never to be remapped by CSE/copy-prop).
+inline bool is_cell_operand(const Op& op, int k) {
+  if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead) return k == 0;
+  if (op.kind == OpKind::AdjAccum) {
+    switch (static_cast<AdjMode>(op.sub)) {
+      case AdjMode::InsertPull:
+        return k == 0 || k == 1;
+      case AdjMode::BinaryRule:
+      case AdjMode::DotRule:
+        return k < 2;
+      case AdjMode::TernaryRule:
+        return k < 3;
+      case AdjMode::Whole:
+      case AdjMode::Assign:
+      case AdjMode::Index:
+      case AdjMode::Slice:
+      case AdjMode::Scatter:
+      case AdjMode::GatherFrom:
+      case AdjMode::Lp:
+      case AdjMode::SelectRoute:
+      case AdjMode::UnaryRule:
+      case AdjMode::ReduceRule:
+      case AdjMode::Count_:
+        return k == 0;
+    }
+    return k == 0;
+  }
+  if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub)) {
+    const int n = static_cast<int>(op.law);
+    if (op.n_in < 2 * n || (op.n_in - 2 * n) % 2 != 0) return false;
+    const int m_out = (static_cast<int>(op.n_in) - 2 * n) / 2;
+    return k < n || (k >= 2 * n && k < 2 * n + m_out);
+  }
+  return false;
+}
 
 // Whether the reverse AD folds compensated (kCompensated) the adjoints that
 // a value of `size` elements, defined in a function of `role`, receives
@@ -568,6 +613,62 @@ struct Module {
  private:
   std::vector<Op> ops_;
 };
+
+// Whether operand k of a post-AD op is an unread primal placeholder (emitted
+// only to keep fixed operand positions, never read at runtime).
+inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
+  if (op.kind == OpKind::AdjAccum) {
+    switch (static_cast<AdjMode>(op.sub)) {
+      case AdjMode::UnaryRule: {
+        const uint8_t r = unary_reads(static_cast<UnaryOp>(op.aux & 0xFFFFu));
+        return (k == 1 && !(r & kReadsA)) || (k == 2 && !(r & kReadsY));
+      }
+      case AdjMode::BinaryRule: {
+        const uint8_t r = binary_reads(static_cast<BinaryOp>(op.aux & 0xFFFFu));
+        return (k == 2 && !(r & kReadsA)) || (k == 3 && !(r & kReadsB)) ||
+               (k == 4 && !(r & kReadsY));
+      }
+      case AdjMode::TernaryRule:
+        return k == 6;
+      case AdjMode::ReduceRule: {
+        const uint8_t r = reduce_reads(static_cast<ReduceOp>(op.aux));
+        return (k == 1 && !(r & kReadsA)) || (k == 2 && !(r & kReadsY));
+      }
+      case AdjMode::DotRule:
+        return (k == 2 && !(op.law & 2u)) || (k == 4 && !(op.law & 1u));
+      case AdjMode::Whole:
+      case AdjMode::Assign:
+      case AdjMode::Index:
+      case AdjMode::Slice:
+      case AdjMode::Scatter:
+      case AdjMode::GatherFrom:
+      case AdjMode::InsertPull:
+      case AdjMode::Lp:
+      case AdjMode::SelectRoute:
+      case AdjMode::Count_:
+        return false;
+    }
+    return false;
+  }
+  if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub) &&
+      op.aux < m.sites.size()) {
+    const int n = static_cast<int>(op.law);
+    if (op.n_in < 2 * n || (op.n_in - 2 * n) % 2 != 0) return false;
+    const int m_out = (static_cast<int>(op.n_in) - 2 * n) / 2;
+    const KernelSite& s = m.sites[op.aux];
+    uint8_t in_mask = static_cast<uint8_t>(s.primal_read_mask & 0x3Fu);
+    uint8_t out_mask = static_cast<uint8_t>(s.primal_read_mask >> 6);
+    if (s.primal_reads) {
+      const BackwardPrimalReads r = s.primal_reads(s.variant);
+      in_mask = r.input_mask;
+      out_mask = r.output_mask;
+    }
+    if (k >= n && k < 2 * n) return ((in_mask >> (k - n)) & 1u) == 0;
+    if (k >= 2 * n + m_out && k < 2 * n + 2 * m_out)
+      return ((out_mask >> (k - 2 * n - m_out)) & 1u) == 0;
+  }
+  return false;
+}
 
 // Value-only stacks for the reverse sweep. Bwd pops (single sweep) or
 // reads below a cursor (multi-sweep); the Fwd only pushes. Storage persists
@@ -832,10 +933,13 @@ struct AdOptions {
   bool run_cleanup = true;
   // Contract multiplies into their adds (contract_fma).
   bool contract_fma = true;
+  // Emit one joint FunctionRole::FwdBwd function instead of separate Fwd/Bwd.
+  bool joint = false;
 };
 struct AdResult {
   uint32_t fwd_fn = kNone;
   uint32_t bwd_fn = kNone;
+  uint32_t fwdbwd_fn = kNone;
 };
 
 // Sets kNeedsAdjoint on the function's values: depends on a parameter and
@@ -939,6 +1043,9 @@ class InterpRunner {
   // The gradient of lp. Needs a forward since the last backward unless the
   // pair is multi-sweep.
   void backward(double* grad);
+  // Joint LogProb + gradient in one shot (uses ad_.fwdbwd_fn when present,
+  // otherwise runs forward + reverse).
+  double gradient(const double* params, double lp_adj, double* grad);
   // log_prob<double>: the plain function, values only.
   double forward_double(const double* params);
   void write_array(const double* params, double* out, WaRng* rng = nullptr);
@@ -962,7 +1069,9 @@ class InterpRunner {
   void reverse_continue(const double* seeds, double lp_adj, double* grad);
   // The results that the last forward of the AD pair (or write_array) left.
   void read_results(uint32_t fn, double* out) const;
-  uint32_t fwd_fn() const { return ad_.fwd_fn; }
+  uint32_t fwd_fn() const {
+    return ad_.fwdbwd_fn != kNone ? ad_.fwdbwd_fn : ad_.fwd_fn;
+  }
 
   IrFrame& frame() { return frame_; }
   const EvalState& eval_state() const { return eval_; }
@@ -1009,6 +1118,9 @@ class InterpRunner {
   uint32_t wa_fn_;
   std::vector<double> vals_;
   std::vector<double> adj_;
+  // Parameters saved by forward() on a joint FwdBwd runner for legacy
+  // forward()+reverse() callers.
+  std::vector<double> last_params_;
   // Per parameter and per result of the forward function, in order: its
   // adjoint cell's offset in adj_ (-1 for none) and its length.
   struct CellAt {

@@ -125,7 +125,8 @@ std::string program_text(const char* name, const stanli::ModelProgram& mp) {
   const Module& m = *p.module;
   o << "kind=" << (int)p.kind << " plain=" << p.plain_fn << " wa=" << p.wa_fn
     << " fwd=" << p.ad.fwd_fn << " bwd=" << p.ad.bwd_fn
-    << " target=" << p.has_target << " effect=" << p.has_effect << "\n";
+    << " fwdbwd=" << p.ad.fwdbwd_fn << " target=" << p.has_target
+    << " effect=" << p.has_effect << "\n";
   for (const LiveIn& in : p.ins)
     o << "in " << in.name << " " << in.len << " " << in.active << " "
       << in.static_var << "\n";

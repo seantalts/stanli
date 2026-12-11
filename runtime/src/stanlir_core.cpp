@@ -138,6 +138,12 @@ void lower_to_core(Module& m) {
     site.may_throw = false;
     site.stateful = false;
     site.adjoint_mask = 1u;
+    // Sum's pullback reads only input 1 (seed); Max/Min/LogSumExp read
+    // inputs 0 (val_x) and 1 (seed) plus output 0 (val_y).
+    site.primal_read_mask =
+        reduce_op == static_cast<uint32_t>(ReduceOp::Sum)
+            ? static_cast<uint8_t>(1u << 1)
+            : static_cast<uint8_t>((1u << 0) | (1u << 1) | (1u << 6));
     site.scratch_len = 0;
     if (fn == &reduce_generic_bwd_kernel) {
       site.idata = {static_cast<int32_t>(reduce_op)};

@@ -175,9 +175,13 @@ pub struct Region {
     pub ops: Vec<u32>,
 }
 
+pub const ROLE_FWDBWD: u8 = 7;
+
 #[derive(Debug, Default)]
 pub struct Func {
     pub body: u32,
+    /// `FunctionRole` (`stanlir.hpp`); e.g. `ROLE_FWDBWD` (7).
+    pub role: u8,
     /// A backward that reads its tape below cursors, so that it can run
     /// any number of times after one forward.
     pub multi_sweep: bool,
@@ -580,7 +584,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
     let mut functions = Vec::with_capacity(n_functions);
     for fi in 0..n_functions {
         let body = r.u32("a function")?;
-        let _role = r.u8("a function")?;
+        let role = r.u8("a function")?;
         let multi_sweep = r.u8("a function")? != 0;
         let params = r.u32s("function parameters")?;
         // Function::param_active. Activity is settled before AD: an
@@ -619,6 +623,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         }
         functions.push(Func {
             body,
+            role,
             multi_sweep,
             params,
             results,

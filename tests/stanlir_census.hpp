@@ -37,7 +37,7 @@ inline void collect_ops(const ir::Module& m, ir::RegionId region,
 inline uint32_t direct_entry(const ir::StanLirProgram& p) {
   if (p.wa_fn != ir::kNone) return p.wa_fn;
   if (p.plain_fn != ir::kNone) return p.plain_fn;
-  return p.ad.fwd_fn;
+  return p.ad.fwdbwd_fn != ir::kNone ? p.ad.fwdbwd_fn : p.ad.fwd_fn;
 }
 
 // The kernel sites that the entry function of g.s program reaches.
