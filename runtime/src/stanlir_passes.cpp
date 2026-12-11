@@ -5861,10 +5861,12 @@ class Recorder {
 // Ternary / binary kernels) loop-invariant scalars move before the loop as one
 // vector op over all T * L elements, and the body reads each trip's slice via
 // Gather(kGatherRun). Preserves exact element values; in Default mode, active
-// invariant scalars (or constant-index Extracts of invariant containers) are
-// spread via Gather so reverse AD accumulates in descending order and active
-// scalar ops are not copied across trips. Ops that may throw or call checked
-// Stan Math functions stay in the loop.
+// invariant scalars (or constant-index Extracts of invariant containers) must
+// have a single use in the loop body (with no conflicting reads of the same
+// source cell) and are spread via Gather + per-trip reversal Gather so reverse
+// AD accumulates in descending trip order and ascending within-trip element
+// order, and active scalar ops are not copied across trips. Ops that may throw
+// or call checked Stan Math functions stay in the loop.
 int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
                       int64_t* rem_doubles) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
@@ -5890,16 +5892,14 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
   // in-range index): a copy of its computation before the loop. In Default
   // mode, active scalar ops are never copied across trips.
   std::unordered_map<uint32_t, ValueId> copied;
-  vector<uint32_t> fresh;
-  std::function<ValueId(ValueId, int)> outside = [&](ValueId v,
-                                                     int depth) -> ValueId {
-    if (invariant(v)) return v;
-    if (mode == FpMode::Default && I.act(v)) return ValueId{};
-    const auto it = copied.find(v.v);
-    if (it != copied.end()) return it->second;
+  std::function<bool(ValueId, int)> can_outside = [&](ValueId v,
+                                                      int depth) -> bool {
+    if (invariant(v)) return true;
+    if (mode == FpMode::Default && I.act(v)) return false;
+    if (copied.count(v.v)) return true;
     const OpId d = I.def(v);
     if (depth > 8 || !d.valid() || I.op_region[d.v] != body || len(m, v) != 1)
-      return ValueId{};
+      return false;
     const Op op = m.op(d);
     const bool safe =
         (!(op.flags & kMayThrow) && !calls_checked_math(op)) ||
@@ -5907,89 +5907,140 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
          const_flat_index(m, I, op, 1, op.n_in - 1, m.type(m.in(op, 0))) >= 0);
     if (op.n_out != 1 || op.n_regions != 0 || !safe || !pure_kind(m, op) ||
         op.kind == OpKind::CallKernel)
-      return ValueId{};
+      return false;
+    for (int k = 0; k < op.n_in; ++k)
+      if (!can_outside(m.in(op, k), depth + 1)) return false;
+    return true;
+  };
+  std::function<ValueId(ValueId, int)> outside = [&](ValueId v,
+                                                     int depth) -> ValueId {
+    if (invariant(v)) return v;
+    const auto it = copied.find(v.v);
+    if (it != copied.end()) return it->second;
+    const OpId d = I.def(v);
+    const Op op = m.op(d);
     vector<ValueId> ins;
-    for (int k = 0; k < op.n_in; ++k) {
-      const ValueId u = outside(m.in(op, k), depth + 1);
-      if (!u.valid()) return ValueId{};
-      ins.push_back(u);
-    }
+    ins.reserve((size_t)op.n_in);
+    for (int k = 0; k < op.n_in; ++k)
+      ins.push_back(outside(m.in(op, k), depth + 1));
     const ValueId y = add_value(m, m.type(v));
     before.push_back(add_op(m, op.kind, op.sub, ins, {y}, op.aux, op.law,
                             (uint8_t)(op.flags & ~kMayThrow)));
     copied[v.v] = y;
-    fresh.push_back(v.v);
     return y;
   };
   // Default mode: spread an active invariant scalar (or constant-index Extract
-  // of an invariant container) into a length-(T*L) Gather so reverse AD
-  // accumulates into the scalar/element adjoint in descending trip order.
-  using IdxKey = std::pair<int64_t, int64_t>;  // (flat_idx, total_len)
-  using SpreadKey = std::tuple<uint32_t, int64_t, int64_t>;
+  // of an invariant container) into a length-(T*L) Gather followed by a
+  // per-trip reversal permutation Gather so reverse AD accumulates in
+  // descending trip order and ascending within-trip element order.
+  using IdxKey = std::pair<int64_t, int64_t>;    // (flat_idx, total_len)
+  using RevKey = std::pair<int64_t, int64_t>;    // (T, L)
+  using CellKey = std::pair<uint32_t, int64_t>;  // (base.v, flat_idx)
   std::map<IdxKey, ValueId> spread_idx;
-  std::map<SpreadKey, ValueId> spread_val;
-  vector<IdxKey> fresh_idx;
-  vector<SpreadKey> fresh_spread;
-  const auto resolve_scalar = [&](ValueId u, int64_t total_len,
-                                  int64_t* used_doubles) -> ValueId {
-    if (mode == FpMode::Fast || !I.act(u)) return outside(u, 0);
+  std::map<RevKey, ValueId> rev_perm_idx;
+  std::set<CellKey> claimed_cells;
+  struct ActiveScalar {
+    bool is_spread = false;
     ValueId base;
     int64_t flat_idx = 0;
+  };
+  const auto check_active_scalar = [&](OpId use_oi, int use_k, ValueId u,
+                                       ActiveScalar* out) -> bool {
+    ValueId base;
+    int64_t flat_idx = 0;
+    OpId extract_op;
     if (invariant(u)) {
       base = u;
       flat_idx = 0;
     } else {
       const OpId d = I.def(u);
-      if (!d.valid() || I.op_region[d.v] != body) return ValueId{};
+      if (!d.valid() || I.op_region[d.v] != body) return false;
       const Op dop = m.op(d);
       if (dop.kind != OpKind::Extract || dop.n_in < 2 || dop.n_out != 1)
-        return ValueId{};
+        return false;
       const ValueId src = m.in(dop, 0);
       if (!invariant(src) || !f64(m, src) ||
           m.type(src).size_class != SizeClass::Static)
-        return ValueId{};
+        return false;
       const int64_t fi =
           const_flat_index(m, I, dop, 1, dop.n_in - 1, m.type(src));
-      if (fi < 0) return ValueId{};
+      if (fi < 0) return false;
       base = src;
       flat_idx = fi;
+      extract_op = d;
     }
-    const SpreadKey sk{base.v, flat_idx, total_len};
-    auto sit = spread_val.find(sk);
-    if (sit != spread_val.end()) return sit->second;
+    if (claimed_cells.count({base.v, flat_idx})) return false;
+    // Single-use-in-loop guard: u must be read only at (use_oi, use_k) inside
+    // `body` (including nested regions), so hoisting cannot change cross-trip
+    // interleaving of contributions to its adjoint.
+    int u_body_uses = 0;
+    for (const auto& usr : I.users[u.v]) {
+      if (!I.within(I.op_region[usr.first.v], body)) continue;
+      if (usr.first != use_oi || usr.second != use_k) return false;
+      ++u_body_uses;
+    }
+    if (u_body_uses != 1) return false;
+    // If u is an Extract(base, flat_idx) inside `body`, verify no other op in
+    // `body` (including nested regions) reads `base` at the same or unknown
+    // index.
+    if (extract_op.valid()) {
+      for (const auto& usr : I.users[base.v]) {
+        if (!I.within(I.op_region[usr.first.v], body)) continue;
+        if (usr.first == extract_op && usr.second == 0) continue;
+        const Op uop = m.op(usr.first);
+        if (uop.kind == OpKind::Extract && usr.second == 0 && uop.n_in >= 2) {
+          const int64_t fi2 =
+              const_flat_index(m, I, uop, 1, uop.n_in - 1, m.type(base));
+          if (fi2 >= 0 && fi2 != flat_idx) continue;
+        }
+        return false;
+      }
+    }
+    out->is_spread = true;
+    out->base = base;
+    out->flat_idx = flat_idx;
+    return true;
+  };
+  const auto emit_spread = [&](ValueId base, int64_t flat_idx,
+                               int64_t L) -> ValueId {
+    const int64_t total_len = T * L;
     const IdxKey ik{flat_idx, total_len};
     ValueId iv_const;
     auto iit = spread_idx.find(ik);
     if (iit != spread_idx.end()) {
       iv_const = iit->second;
     } else {
-      if (rem_doubles && total_len > *rem_doubles - *used_doubles)
-        return ValueId{};
       const vector<double> idxs((size_t)total_len, (double)flat_idx);
       const auto ic =
           new_const(m, Type::vec((int32_t)total_len, Elem::I32), idxs.data());
       before.push_back(ic.first);
       iv_const = ic.second;
-      *used_doubles += total_len;
       spread_idx[ik] = iv_const;
-      fresh_idx.push_back(ik);
+    }
+    const RevKey rk{T, L};
+    ValueId pi_const;
+    auto rit = rev_perm_idx.find(rk);
+    if (rit != rev_perm_idx.end()) {
+      pi_const = rit->second;
+    } else {
+      vector<double> pi((size_t)total_len);
+      for (int64_t t = 0; t < T; ++t)
+        for (int64_t j = 0; j < L; ++j)
+          pi[(size_t)(t * L + j)] = (double)(t * L + (L - 1 - j));
+      const auto pc =
+          new_const(m, Type::vec((int32_t)total_len, Elem::I32), pi.data());
+      before.push_back(pc.first);
+      pi_const = pc.second;
+      rev_perm_idx[rk] = pi_const;
     }
     Type gt = Type::vec((int32_t)total_len);
     gt.flags = (uint8_t)(m.type(base).flags & kStaticVar);
-    const ValueId g = add_value(m, gt);
-    before.push_back(add_op(m, OpKind::Gather, 0, {base, iv_const}, {g}));
-    spread_val[sk] = g;
-    fresh_spread.push_back(sk);
-    return g;
-  };
-  const auto rollback = [&](size_t mark) {
-    before.resize(mark);
-    for (uint32_t v : fresh) copied.erase(v);
-    for (const auto& k : fresh_idx) spread_idx.erase(k);
-    for (const auto& k : fresh_spread) spread_val.erase(k);
-    fresh.clear();
-    fresh_idx.clear();
-    fresh_spread.clear();
+    const ValueId g1 = add_value(m, gt);
+    before.push_back(add_op(m, OpKind::Gather, 0, {base, iv_const}, {g1}));
+    const ValueId g2 = add_value(m, gt);
+    before.push_back(add_op(m, OpKind::Gather, 0, {g1, pi_const}, {g2}));
+    claimed_cells.insert({base.v, flat_idx});
+    return g2;
   };
   struct Slice {
     ValueId x;                // the invariant vector
@@ -6105,41 +6156,69 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode,
       ok = scalars_ok && len(m, u) == 1 && f64(m, u);
     }
     if (!ok || !first) continue;
-    vector<ValueId> scalar((size_t)op.n_in);
-    const size_t mark = before.size();
-    int64_t used_doubles = 0;
+    // Phase 1: validate every scalar operand, compute exact double budget, and
+    // check kernel rebinding before mutating Module.
+    vector<ActiveScalar> active_scalars((size_t)op.n_in);
+    std::set<IdxKey> new_idx_keys;
+    std::set<RevKey> new_rev_keys;
+    std::set<CellKey> new_cells;
+    int64_t need_doubles = 0;
+    const int64_t total_len = T * L;
     for (int k = 0; ok && k < op.n_in; ++k) {
       const ValueId u = m.in(op, k);
       if (slices.count(u.v) && len(m, u) == L) continue;
-      scalar[(size_t)k] = resolve_scalar(u, T * L, &used_doubles);
-      ok = scalar[(size_t)k].valid();
+      if (mode == FpMode::Fast || !I.act(u)) {
+        ok = can_outside(u, 0);
+      } else {
+        ok = check_active_scalar(oi, k, u, &active_scalars[(size_t)k]);
+        if (ok) {
+          const auto& as = active_scalars[(size_t)k];
+          const CellKey ck{as.base.v, as.flat_idx};
+          if (!new_cells.insert(ck).second) {
+            ok = false;
+            break;
+          }
+          const IdxKey ik{as.flat_idx, total_len};
+          if (!spread_idx.count(ik) && new_idx_keys.insert(ik).second)
+            need_doubles += total_len;
+          const RevKey rk{T, L};
+          if (!rev_perm_idx.count(rk) && new_rev_keys.insert(rk).second)
+            need_doubles += total_len;
+        }
+      }
     }
-    if (!ok) {
-      rollback(mark);
-      continue;
-    }
+    if (!ok) continue;
+    if (rem_doubles && need_doubles > *rem_doubles) continue;
     vector<int64_t> lens;
     lens.reserve((size_t)op.n_in);
     for (int k = 0; k < op.n_in; ++k) {
       const ValueId u = m.in(op, k);
       const auto it = slices.find(u.v);
-      if (it != slices.end() && len(m, u) == L)
-        lens.push_back(T * L);
+      if ((it != slices.end() && len(m, u) == L) ||
+          active_scalars[(size_t)k].is_spread)
+        lens.push_back(total_len);
       else
-        lens.push_back(len(m, scalar[(size_t)k]));
+        lens.push_back(1);
     }
     KernelSite ns;
     if (kernel) {
       const KernelSite& old_s = m.sites[op.aux];
-      if (!rebind(old_s, old_s.opcode, old_s.variant, lens, T * L, &ns)) {
-        rollback(mark);
+      if (!rebind(old_s, old_s.opcode, old_s.variant, lens, total_len, &ns))
         continue;
+    }
+    // Phase 2: commit — guaranteed to succeed.
+    if (rem_doubles) *rem_doubles -= need_doubles;
+    vector<ValueId> scalar((size_t)op.n_in);
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId u = m.in(op, k);
+      if (slices.count(u.v) && len(m, u) == L) continue;
+      if (active_scalars[(size_t)k].is_spread) {
+        scalar[(size_t)k] = emit_spread(active_scalars[(size_t)k].base,
+                                        active_scalars[(size_t)k].flat_idx, L);
+      } else {
+        scalar[(size_t)k] = outside(u, 0);
       }
     }
-    fresh.clear();
-    fresh_idx.clear();
-    fresh_spread.clear();
-    if (rem_doubles) *rem_doubles -= used_doubles;
     vector<ValueId> ins;
     ins.reserve((size_t)op.n_in);
     for (int k = 0; k < op.n_in; ++k) {
@@ -6303,23 +6382,29 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
     offset.push_back(total);
     total += len(m, s);
   }
+  vector<OpId> setup = data_defs;
+  for (int k = 0; k < 2; ++k) {
+    const OpId d = I.def(m.in(fo, k));
+    if (d.valid() && data_def_set.insert(d.v).second) setup.push_back(d);
+  }
+  const int64_t setup_n = (int64_t)setup.size();
   const int64_t ops_per_trip = std::max<int64_t>(1, (int64_t)R.ops.size());
   if (total > (int64_t)INT32_MAX || (rem_doubles && total > *rem_doubles) ||
-      (rem_evals &&
-       (*rem_evals <= 0 || (hi - lo + 1) > *rem_evals / ops_per_trip)))
+      (rem_evals && (*rem_evals <= setup_n ||
+                     (hi - lo + 1) > (*rem_evals - setup_n) / ops_per_trip)))
     return 0;
   vector<double> codes;
   {
-    vector<OpId> setup = data_defs;
-    for (int k = 0; k < 2; ++k) {
-      const OpId d = I.def(m.in(fo, k));
-      if (d.valid() && data_def_set.insert(d.v).second) setup.push_back(d);
-    }
     vector<OpId> run = setup;
     run.push_back(for_oi);
     FoldEvaluator ev(m, data, run);
-    for (OpId d : setup)
+    for (OpId d : setup) {
+      if (rem_evals) {
+        if (*rem_evals <= 0) return 0;
+        --*rem_evals;
+      }
       if (!ev.run_one(d)) return 0;
+    }
     for (size_t s = 0; s < sources.size(); ++s) {
       vector<double> v((size_t)len(m, sources[s]));
       for (size_t e = 0; e < v.size(); ++e)
@@ -6348,13 +6433,30 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
     idx.push_back((int32_t)e);
     used[s] = 1;
   }
-  vector<OpId> ops;
-  vector<ValueId> parts;
   vector<int64_t> shift(sources.size(), 0);
   int64_t at = 0;
+  int used_parts = 0;
   for (size_t s = 0; s < sources.size(); ++s) {
     if (!used[s]) continue;
     shift[s] = at - offset[s];
+    at += len(m, sources[s]);
+    ++used_parts;
+  }
+  if (!used_parts) return 0;
+  for (int32_t& e : idx) {
+    size_t s = sources.size() - 1;
+    while (offset[s] > e) --s;
+    e = (int32_t)(e + shift[s]);
+  }
+  bool is_identity = (int64_t)idx.size() == at;
+  for (size_t k = 0; is_identity && k < idx.size(); ++k)
+    is_identity = idx[k] == (int32_t)k;
+  if (!is_identity && rem_doubles && (int64_t)idx.size() > *rem_doubles)
+    return 0;
+  vector<OpId> ops;
+  vector<ValueId> parts;
+  for (size_t s = 0; s < sources.size(); ++s) {
+    if (!used[s]) continue;
     ValueId v = sources[s];
     if (m.type(v).rank != 1) {
       Type ft = Type::vec((int32_t)len(m, v));
@@ -6364,13 +6466,6 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
       v = f;
     }
     parts.push_back(v);
-    at += len(m, v);
-  }
-  if (parts.empty()) return 0;
-  for (int32_t& e : idx) {
-    size_t s = sources.size() - 1;
-    while (offset[s] > e) --s;
-    e = (int32_t)(e + shift[s]);
   }
   ValueId src = parts[0];
   if (parts.size() > 1) {
@@ -6381,14 +6476,10 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
     src = add_value(m, ct);
     ops.push_back(add_op(m, OpKind::Concat, 0, parts, {src}));
   }
-  bool is_identity = (int64_t)idx.size() == at;
-  for (size_t k = 0; is_identity && k < idx.size(); ++k)
-    is_identity = idx[k] == (int32_t)k;
   ValueId g;
   if (is_identity) {
     g = src;
   } else {
-    if (rem_doubles && (int64_t)idx.size() > *rem_doubles) return 0;
     if (rem_doubles) *rem_doubles -= (int64_t)idx.size();
     vector<double> fi(idx.begin(), idx.end());
     const auto ic =
@@ -6420,9 +6511,17 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
 // Composes Gather(Gather(x, idx1), idx2) (looking through size-preserving
 // Reshape/Copy) when both index operands are constant and in range. In Default
 // mode with an active source `x`, requires both `idx1` and `idx2` to be
-// injective so reverse scatter order is preserved. Collapses to kGatherRun
-// when the composed indices are contiguous, eliminating intermediate transpose
-// Gathers (e.g. dogs' row-major -> col-major -> row-slice round trip).
+// injective, g1/g2 and hops to lie in the same region, and either:
+//   (A) every intermediate value along the chain has sole use (placing the
+//       fused Gather at g1's exact position so x_bar is accumulated at g1's
+//       original reverse-mode point, and taking the identity shortcut only
+//       when x itself has sole use); or
+//   (B) x has sole use (g1 only) and one intermediate value fans out to
+//       pairwise-disjoint same-region constant Gather/Extract consumers (so
+//       each x_bar slot is written at most once).
+// Collapses to kGatherRun when the composed indices are contiguous,
+// eliminating intermediate transpose Gathers (e.g. dogs' row-major ->
+// col-major -> row-slice round trip).
 int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
                        int64_t* rem_doubles) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
@@ -6468,9 +6567,11 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
   };
   vector<OpId> entry;
   std::unordered_map<uint32_t, vector<OpId>> repl;
+  std::unordered_set<uint32_t> claimed_ops;
   Remap rm;
   int n = 0;
   for (OpId oi : I.ops) {
+    if (claimed_ops.count(oi.v)) continue;
     const Op g2 = m.op(oi);
     if (g2.kind != OpKind::Gather || g2.n_in != 2 || g2.n_out != 1) continue;
     ValueId src2 = m.in(g2, 0);
@@ -6480,6 +6581,8 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
     // Look through size- and element-type-preserving Reshape / Copy to an
     // underlying Gather.
     ValueId cur = src2;
+    vector<ValueId> chain_vals{src2};
+    vector<OpId> hop_ops;
     for (int hop = 0; hop < 4; ++hop) {
       const OpId d = I.def(cur);
       if (!d.valid()) break;
@@ -6492,13 +6595,20 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
             tn.size_class != SizeClass::Static || tc.size() != tn.size() ||
             tc.elem != tn.elem)
           break;
+        hop_ops.push_back(d);
         cur = next;
+        chain_vals.push_back(cur);
         continue;
       }
       break;
     }
     const OpId g1_id = I.def(cur);
     if (!g1_id.valid() || m.op(g1_id).kind != OpKind::Gather) continue;
+    if (claimed_ops.count(g1_id.v)) continue;
+    bool hop_claimed = false;
+    for (OpId h : hop_ops)
+      if (claimed_ops.count(h.v)) hop_claimed = true;
+    if (hop_claimed) continue;
     const Op g1 = m.op(g1_id);
     const ValueId x = m.in(g1, 0);
     const ValueId out = m.out(g2, 0);
@@ -6514,8 +6624,76 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
     for (size_t k = 0; bounds_ok && k < idx2.size(); ++k)
       bounds_ok = idx2[k] >= 0 && (size_t)idx2[k] < idx1.size();
     if (!bounds_ok) continue;
-    if (mode == FpMode::Default && I.act(x)) {
+    const bool active_default = (mode == FpMode::Default && I.act(x));
+    bool place_at_g1 = false;
+    if (active_default) {
       if (!is_injective(idx1) || !is_injective(idx2)) continue;
+      if (I.op_region[g1_id.v] != I.op_region[oi.v]) continue;
+      bool hops_same_region = true;
+      for (OpId h : hop_ops)
+        if (I.op_region[h.v] != I.op_region[oi.v]) hops_same_region = false;
+      if (!hops_same_region) continue;
+      // Proof A: sole-use intermediate chain -> place fused Gather at g1's
+      // exact position (preserving x_bar accumulation order even if x has
+      // other consumers).
+      ValueId fan;
+      int multi_vals = 0;
+      for (ValueId v : chain_vals) {
+        if (I.n_uses(v) != 1) {
+          fan = v;
+          ++multi_vals;
+        }
+      }
+      if (multi_vals == 0) {
+        place_at_g1 = true;
+      } else if (multi_vals == 1 && I.n_uses(x) == 1) {
+        // Proof B: x has sole use (g1 only) and one intermediate value `fan`
+        // fans out to pairwise-disjoint constant Gather/Extract consumers in
+        // the same region -> each x_bar slot is written at most once.
+        bool fan_is_result = false;
+        for (ValueId r : m.functions[fn_idx].results)
+          if (r == fan) fan_is_result = true;
+        bool disjoint_ok = !fan_is_result;
+        vector<uint8_t> touched((size_t)len(m, fan), 0);
+        for (const auto& usr : I.users[fan.v]) {
+          if (!disjoint_ok) break;
+          const OpId uoi = usr.first;
+          if (usr.second != 0 || I.op_region[uoi.v] != I.op_region[g1_id.v]) {
+            disjoint_ok = false;
+            break;
+          }
+          const Op uop = m.op(uoi);
+          if (uop.kind == OpKind::Gather) {
+            vector<int32_t> uidx;
+            if (!const_gather_indices(uop, len(m, fan), &uidx) ||
+                !is_injective(uidx)) {
+              disjoint_ok = false;
+              break;
+            }
+            for (int32_t e : uidx) {
+              if (e < 0 || (size_t)e >= touched.size() || touched[(size_t)e]) {
+                disjoint_ok = false;
+                break;
+              }
+              touched[(size_t)e] = 1;
+            }
+          } else if (uop.kind == OpKind::Extract && uop.n_in >= 2) {
+            const int64_t fi =
+                const_flat_index(m, I, uop, 1, uop.n_in - 1, m.type(fan));
+            if (fi < 0 || (size_t)fi >= touched.size() || touched[(size_t)fi]) {
+              disjoint_ok = false;
+              break;
+            }
+            touched[(size_t)fi] = 1;
+          } else {
+            disjoint_ok = false;
+            break;
+          }
+        }
+        if (!disjoint_ok) continue;
+      } else {
+        continue;
+      }
     }
     vector<int32_t> comp(idx2.size());
     bool run = true;
@@ -6524,10 +6702,22 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
       if (k > 0 && comp[k] != comp[k - 1] + 1) run = false;
     }
     vector<OpId> seq;
-    if (run && comp[0] == 0 && (int64_t)comp.size() == len(m, x) &&
+    const bool identity_ok =
+        run && comp[0] == 0 && (int64_t)comp.size() == len(m, x) &&
         same_shape(m.type(x), ot) &&
-        (m.type(x).flags & kStaticVar) == (ot.flags & kStaticVar)) {
+        (m.type(x).flags & kStaticVar) == (ot.flags & kStaticVar) &&
+        (!active_default || I.n_uses(x) == 1);
+    if (identity_ok) {
       repl[oi.v] = {};
+      claimed_ops.insert(oi.v);
+      if (place_at_g1) {
+        repl[g1_id.v] = {};
+        claimed_ops.insert(g1_id.v);
+        for (OpId h : hop_ops) {
+          repl[h.v] = {};
+          claimed_ops.insert(h.v);
+        }
+      }
       rm.set(out, x);
       ++n;
       continue;
@@ -6555,7 +6745,19 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
       seq.push_back(add_op(m, OpKind::Gather, 0, {x, ic.second}, {gv}));
     }
     if (gv != out) seq.push_back(add_op(m, OpKind::Reshape, 0, {gv}, {out}));
-    repl[oi.v] = std::move(seq);
+    if (place_at_g1) {
+      repl[g1_id.v] = std::move(seq);
+      repl[oi.v] = {};
+      claimed_ops.insert(g1_id.v);
+      claimed_ops.insert(oi.v);
+      for (OpId h : hop_ops) {
+        repl[h.v] = {};
+        claimed_ops.insert(h.v);
+      }
+    } else {
+      repl[oi.v] = std::move(seq);
+      claimed_ops.insert(oi.v);
+    }
     ++n;
   }
   if (!n) return 0;
@@ -6595,6 +6797,10 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
     snap = m;
     if (stats) snap_stats = *stats;
   }
+  // Share one evaluation budget across all follow-on attempts (including a
+  // retry after speculative rollback); table-double budget resets on rollback
+  // since rolling back `m` discards the first attempt's tables.
+  int64_t rem_evals = rec.remaining_evals();
   const auto run_post = [&](int total,
                             const vector<std::pair<size_t, OpId>>& spec_loops,
                             std::unordered_set<size_t>* failed_spec) -> int {
@@ -6602,7 +6808,6 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
       const int removed = dead_code(m, fn_idx);
       if (stats) stats->ops_removed += removed;
     }
-    int64_t rem_evals = rec.remaining_evals();
     int64_t rem_doubles = rec.remaining_doubles();
     std::unordered_map<uint32_t, size_t> spec_by_op;
     for (const auto& kv : spec_loops) spec_by_op[kv.second.v] = kv.first;

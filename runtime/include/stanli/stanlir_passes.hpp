@@ -284,12 +284,19 @@ struct LoopTableOptions {
 // After recording, the pass also hoists elementwise ops over contiguous trip
 // slices before their For loop, collapses pure copy loops into a single
 // Gather, and composes constant Gather chains. In Default mode, active scalar
-// broadcasts are spread via Gather to preserve descending reverse-trip
-// accumulation order, active scalar ops are not copied across trips, and
-// copy-loop collapse / Gather fusion require injective active sources; Fast
-// mode permits adjoint regrouping. All helpers share LoopTableOptions'
-// max_evals and cap_bytes budgets. lower_mir_model calls it;
-// run_stanlir_passes does not. Returns the total number of rewrites applied.
+// broadcasts require a single non-conflicting use in the loop body and are
+// spread via Gather plus a per-trip reversal permutation Gather so reverse AD
+// accumulates in descending trip order and ascending within-trip element
+// order, active scalar ops are not copied across trips, copy-loop collapse
+// requires injective active sources, and active Gather fusion requires
+// injective indices in the same region with either a sole-use intermediate
+// chain (placed at the inner Gather's position, with the identity shortcut
+// only when the source has sole use) or a sole-use source fanning out to
+// pairwise-disjoint same-region constant Gather/Extract consumers; Fast mode
+// permits adjoint regrouping. All helpers share LoopTableOptions' max_evals
+// (across speculative retries) and cap_bytes budgets. lower_mir_model calls
+// it; run_stanlir_passes does not. Returns the total number of rewrites
+// applied.
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);
