@@ -668,6 +668,31 @@ inline void fold_add(double& c, double x, double& e) {
   c = s;
 }
 
+// Canonical 64-lane 4x2 interleaved tree reduction, matching the Cranelift
+// JIT's 4xF64X2 reduction in rust/stanli_jit/src/lower.rs bit-for-bit.
+// Explicitly non-reassociated scalar ops (no FMA contraction / reassociation).
+inline double chunk_reduce_64(const double* buf) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  double a0 = buf[0], a1 = buf[1], a2 = buf[2], a3 = buf[3];
+  double a4 = buf[4], a5 = buf[5], a6 = buf[6], a7 = buf[7];
+  for (int k = 8; k < 64; k += 8) {
+    a0 += buf[k + 0];
+    a1 += buf[k + 1];
+    a2 += buf[k + 2];
+    a3 += buf[k + 3];
+    a4 += buf[k + 4];
+    a5 += buf[k + 5];
+    a6 += buf[k + 6];
+    a7 += buf[k + 7];
+  }
+  const double s01_0 = a0 + a2, s01_1 = a1 + a3;
+  const double s23_0 = a4 + a6, s23_1 = a5 + a7;
+  const double s0123_0 = s01_0 + s23_0, s0123_1 = s01_1 + s23_1;
+  return s0123_0 + s0123_1;
+}
+
 // The interpreter. ExecT<true, kProf> runs the ops of a block loop's body
 // (exec_block_for), where a body value holds one element per lane; the
 // accessors of ExecT<false, kProf> do not look for lanes. ExecT<kBlk, true>
@@ -2530,37 +2555,90 @@ void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes,
     }
   } restore{b};
   const int64_t limit = stop_i < b.n ? stop_i + 1 : b.n;
-  for (int64_t i = 0; i < limit; ++i) {
-    const int64_t l = b.reverse ? b.n - 1 - i : i;
+  if (b.simd_math && stop_i == b.n && b.n == kBlockLanes) {
     for (const Block::Rec& r : b.recs) {
       switch (r.kind) {
-        case Block::kLanes:
-          if (!b.rec_masks[r.mask + (size_t)l]) break;
-          if (r.comp)
-            fold_add(*r.cell, b.rec_vals[r.vals + (size_t)l], *r.comp);
-          else
-            *r.cell += b.rec_vals[r.vals + (size_t)l];
-          break;
-        case Block::kHeld:
-          for (size_t h = b.ranges[r.at + 2 * (size_t)l],
-                      e = b.ranges[r.at + 2 * (size_t)l + 1];
-               h < e; ++h) {
-            const Block::Held& a = b.held[h];
-            if (a.ow)
-              std::copy_n(a.vals, a.len, a.cell);
-            else if (a.comp)
-              for (int64_t k = 0; k < a.len; ++k)
-                fold_add(a.cell[k], a.vals[k], a.comp[k]);
+        case Block::kLanes: {
+          double buf[kBlockLanes];
+          bool any_taken = false;
+          const double* rv = b.rec_vals.data() + r.vals;
+          const uint8_t* rm = b.rec_masks.data() + r.mask;
+          for (int64_t l = 0; l < kBlockLanes; ++l) {
+            if (rm[l]) {
+              buf[l] = rv[l];
+              any_taken = true;
+            } else {
+              buf[l] = -0.0;
+            }
+          }
+          if (any_taken) {
+            const double chunk = chunk_reduce_64(buf);
+            if (r.comp)
+              fold_add(*r.cell, chunk, *r.comp);
             else
-              for (int64_t k = 0; k < a.len; ++k) a.cell[k] += a.vals[k];
+              *r.cell += chunk;
+          }
+          break;
+        }
+        case Block::kHeld:
+          for (int64_t l = 0; l < kBlockLanes; ++l) {
+            for (size_t h = b.ranges[r.at + 2 * (size_t)l],
+                        e = b.ranges[r.at + 2 * (size_t)l + 1];
+                 h < e; ++h) {
+              const Block::Held& a = b.held[h];
+              if (a.ow)
+                std::copy_n(a.vals, a.len, a.cell);
+              else if (a.comp)
+                for (int64_t k = 0; k < a.len; ++k)
+                  fold_add(a.cell[k], a.vals[k], a.comp[k]);
+              else
+                for (int64_t k = 0; k < a.len; ++k) a.cell[k] += a.vals[k];
+            }
           }
           break;
         case Block::kLater:
-          if (!b.rec_masks[r.mask + (size_t)l]) break;
-          b.lane = l;
-          lanes.exec_out_of_line(r.op, m_.op(r.op));
-          b.lane = -1;
+          for (int64_t l = 0; l < kBlockLanes; ++l) {
+            if (!b.rec_masks[r.mask + (size_t)l]) continue;
+            b.lane = l;
+            lanes.exec_out_of_line(r.op, m_.op(r.op));
+            b.lane = -1;
+          }
           break;
+      }
+    }
+  } else {
+    for (int64_t i = 0; i < limit; ++i) {
+      const int64_t l = b.reverse ? b.n - 1 - i : i;
+      for (const Block::Rec& r : b.recs) {
+        switch (r.kind) {
+          case Block::kLanes:
+            if (!b.rec_masks[r.mask + (size_t)l]) break;
+            if (r.comp)
+              fold_add(*r.cell, b.rec_vals[r.vals + (size_t)l], *r.comp);
+            else
+              *r.cell += b.rec_vals[r.vals + (size_t)l];
+            break;
+          case Block::kHeld:
+            for (size_t h = b.ranges[r.at + 2 * (size_t)l],
+                        e = b.ranges[r.at + 2 * (size_t)l + 1];
+                 h < e; ++h) {
+              const Block::Held& a = b.held[h];
+              if (a.ow)
+                std::copy_n(a.vals, a.len, a.cell);
+              else if (a.comp)
+                for (int64_t k = 0; k < a.len; ++k)
+                  fold_add(a.cell[k], a.vals[k], a.comp[k]);
+              else
+                for (int64_t k = 0; k < a.len; ++k) a.cell[k] += a.vals[k];
+            }
+            break;
+          case Block::kLater:
+            if (!b.rec_masks[r.mask + (size_t)l]) break;
+            b.lane = l;
+            lanes.exec_out_of_line(r.op, m_.op(r.op));
+            b.lane = -1;
+            break;
+        }
       }
     }
   }
@@ -3269,8 +3347,8 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
       if (overlaps_multi ||
           std::binary_search(read_offs.begin(), read_offs.end(), off))
         continue;
-      if (std::find(shadow_offs.begin(), shadow_offs.end(), off) !=
-          shadow_offs.end())
+      if (!b.simd_math && std::find(shadow_offs.begin(), shadow_offs.end(),
+                                    off) != shadow_offs.end())
         continue;
       shadow_offs.push_back(off);
       b.coff[v.v] = nc++ * B;
@@ -3359,18 +3437,53 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
     // order of every addition, stopping at the first failing trip (which
     // keeps only the ops recorded before it failed).
     const int64_t limit = stop_i < b.n ? stop_i + 1 : b.n;
-    for (int64_t i = 0; i < limit; ++i) {
-      const int64_t l = b.reverse ? b.n - 1 - i : i;
-      for (const auto& t : b.targets)
-        if (b.target_masks[t.mask + (size_t)l]) {
-          const double* x = t.len ? t.value : t.value + l;
-          for (int64_t n = 0, len = t.len ? t.len : 1; n < len; ++n) {
-            if (t.fold)
-              fold_add(f_.lp, x[n], f_.lp_comp);
-            else
-              f_.lp += x[n];
+    if (b.simd_math && stop_i == b.n && b.n == kBlockLanes) {
+      for (const auto& t : b.targets) {
+        double buf[kBlockLanes];
+        bool any_taken = false;
+        const uint8_t* m = b.target_masks.data() + t.mask;
+        if (t.len == 0) {
+          for (int64_t l = 0; l < kBlockLanes; ++l) {
+            if (m[l]) {
+              buf[l] = t.value[l];
+              any_taken = true;
+            } else {
+              buf[l] = -0.0;
+            }
+          }
+        } else {
+          const double v = t.value[0];
+          for (int64_t l = 0; l < kBlockLanes; ++l) {
+            if (m[l]) {
+              buf[l] = v;
+              any_taken = true;
+            } else {
+              buf[l] = -0.0;
+            }
           }
         }
+        if (any_taken) {
+          const double chunk = chunk_reduce_64(buf);
+          if (t.fold)
+            fold_add(f_.lp, chunk, f_.lp_comp);
+          else
+            f_.lp += chunk;
+        }
+      }
+    } else {
+      for (int64_t i = 0; i < limit; ++i) {
+        const int64_t l = b.reverse ? b.n - 1 - i : i;
+        for (const auto& t : b.targets)
+          if (b.target_masks[t.mask + (size_t)l]) {
+            const double* x = t.len ? t.value : t.value + l;
+            for (int64_t n = 0, len = t.len ? t.len : 1; n < len; ++n) {
+              if (t.fold)
+                fold_add(f_.lp, x[n], f_.lp_comp);
+              else
+                f_.lp += x[n];
+            }
+          }
+      }
     }
     if (!b.recs.empty()) flush_block(lanes, stop_i);
     if (stop_i < b.n) {

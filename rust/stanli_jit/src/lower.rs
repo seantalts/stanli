@@ -7668,6 +7668,51 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     // ---- 64-lane SIMD FOR_BLOCK lowering ------------------------------------
 
+    /// Canonical binary tree reduction of 4 `F64X2` accumulators to 1 `F64`
+    /// scalar: `((s0 + s1) + (s2 + s3))` -> `lane0 + lane1`.
+    /// Matches `chunk_reduce_64` in `runtime/src/stanlir_interp.cpp` bit-for-bit.
+    fn reduce_4x2_to_scalar(&mut self, s0: Value, s1: Value, s2: Value, s3: Value) -> Value {
+        let s01 = self.b.ins().fadd(s0, s1);
+        let s23 = self.b.ins().fadd(s2, s3);
+        let s0123 = self.b.ins().fadd(s01, s23);
+        let lo = self.b.ins().extractlane(s0123, 0);
+        let hi = self.b.ins().extractlane(s0123, 1);
+        self.b.ins().fadd(lo, hi)
+    }
+
+    /// Canonical 64-lane 4x`F64X2` interleaved tree reduction over a 512-byte
+    /// aligned stack tile or a broadcast `F64X2` scalar.
+    fn chunk_reduce_64_src(&mut self, src: BlockVecSrc) -> Value {
+        match src {
+            BlockVecSrc::Ptr(ptr) => {
+                let m = mem().with_aligned(true);
+                let mut s0 = self.b.ins().load(F64X2, m, ptr, 0);
+                let mut s1 = self.b.ins().load(F64X2, m, ptr, 16);
+                let mut s2 = self.b.ins().load(F64X2, m, ptr, 32);
+                let mut s3 = self.b.ins().load(F64X2, m, ptr, 48);
+                for step in 1..8i32 {
+                    let off = step * 64;
+                    let v0 = self.b.ins().load(F64X2, m, ptr, off);
+                    let v1 = self.b.ins().load(F64X2, m, ptr, off + 16);
+                    let v2 = self.b.ins().load(F64X2, m, ptr, off + 32);
+                    let v3 = self.b.ins().load(F64X2, m, ptr, off + 48);
+                    s0 = self.b.ins().fadd(s0, v0);
+                    s1 = self.b.ins().fadd(s1, v1);
+                    s2 = self.b.ins().fadd(s2, v2);
+                    s3 = self.b.ins().fadd(s3, v3);
+                }
+                self.reduce_4x2_to_scalar(s0, s1, s2, s3)
+            }
+            BlockVecSrc::Splat(v) => {
+                let mut s0 = v;
+                for _ in 1..8 {
+                    s0 = self.b.ins().fadd(s0, v);
+                }
+                self.reduce_4x2_to_scalar(s0, s0, s0, s0)
+            }
+        }
+    }
+
     /// Lowers a `FOR_BLOCK` loop as 64-lane SoA `F64X2` blocks plus a scalar
     /// epilogue for the trailing `trip % 64` lanes, returning `Ok(true)` if
     /// lowered or `Ok(false)` to fall back to the scalar loop path.
@@ -7687,9 +7732,20 @@ impl<'a, 'b> Lower<'a, 'b> {
         let Some(plan) = self.analyze_block_simd(body, iv_val) else {
             return Ok(false);
         };
-        if !plan.has_block_callout && !plan.has_indirect_extract && !plan.has_check_index {
-            if lr.0 == lr.1 && hr.0 == hr.1 && (hr.0 as i128 - lr.0 as i128 + 1) < 4 {
-                return Ok(false);
+        if !plan.has_block_callout
+            && !plan.has_indirect_extract
+            && !plan.has_check_index
+            && !(plan.has_adj_index && plan.has_in_body_throw)
+        {
+            if lr.0 == lr.1 && hr.0 == hr.1 {
+                let static_trip = hr.0 as i128 - lr.0 as i128 + 1;
+                if static_trip < 4 {
+                    return Ok(false);
+                }
+                if static_trip < 64 {
+                    return self
+                        .lower_for_block_reg_fused_small(body, iv_val, lo, trip, iv_range, &plan);
+                }
             }
             return self.lower_for_block_reg_fused(body, iv_val, lo, trip, iv_range, &plan);
         }
@@ -7715,13 +7771,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let mut shadow_slots: Vec<cranelift_codegen::ir::StackSlot> =
             Vec::with_capacity(plan.shadow_writes.len());
-        let mut shadow_mask_slots: Vec<Option<cranelift_codegen::ir::StackSlot>> =
+        let mut shadow_any_taken: Vec<Option<Variable>> =
             Vec::with_capacity(plan.shadow_writes.len());
         for sw in &plan.shadow_writes {
             shadow_slots.push(alloc_tile(&mut self.b));
-            let needs_mask =
-                sw.compensated && self.m.ops[sw.op_idx as usize].sub == adj::SELECT_ROUTE;
-            shadow_mask_slots.push(needs_mask.then(|| alloc_tile(&mut self.b)));
+            let needs_mask = self.m.ops[sw.op_idx as usize].sub == adj::SELECT_ROUTE;
+            shadow_any_taken.push(needs_mask.then(|| self.b.declare_var(types::I64X2)));
         }
         let scratch_a = alloc_tile(&mut self.b);
         let scratch_b = alloc_tile(&mut self.b);
@@ -7845,6 +7900,16 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
         }
 
+        if shadow_any_taken.iter().any(Option::is_some) {
+            let iz = self.iconst(0);
+            let viz = self.b.ins().splat(types::I64X2, iz);
+            for &opt_var in &shadow_any_taken {
+                if let Some(v) = opt_var {
+                    self.b.def_var(v, viz);
+                }
+            }
+        }
+
         // Lower each op in the body over 64 lanes.
         let mut shadow_idx: HashMap<(u32, u8), usize> = HashMap::default();
         for (idx, sw) in plan.shadow_writes.iter().enumerate() {
@@ -7857,7 +7922,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             &val_slots,
             &cell_slots,
             &shadow_slots,
-            &shadow_mask_slots,
+            &shadow_any_taken,
             &shadow_idx,
             scratch_a,
             scratch_b,
@@ -7865,46 +7930,38 @@ impl<'a, 'b> Lower<'a, 'b> {
             cold_replay,
         )?;
 
-        // Flush TargetAdd terms in exact trip order (matching interpreter).
+        // Flush TargetAdd terms using canonical 64-lane 4xF64X2 chunk reduction
+        // (1 two_sum or fadd per 64-lane chunk, matching stanlir_interp.cpp).
         if !plan.target_adds.is_empty() {
             let lp_at = self.o.lp as i32;
             let comp_at = self.o.lp_comp as i32;
             let any_comp = plan.target_adds.iter().any(|&(_, comp)| comp);
-            let lp_var = self.b.declare_var(F64);
-            let comp_var = self.b.declare_var(F64);
-            let lp0 = self.b.ins().load(F64, mem(), self.frame, lp_at);
-            self.b.def_var(lp_var, lp0);
-            if any_comp {
-                let c0 = self.b.ins().load(F64, mem(), self.frame, comp_at);
-                self.b.def_var(comp_var, c0);
-            }
-            let n512 = self.iconst(512);
-            self.step_loop(n512, 8, &mut |l, boff| {
-                let Ix::D(boff) = boff else { unreachable!() };
-                for &(tv, comp) in &plan.target_adds {
-                    let x = l.block_simd_load_scalar(tv, boff, &plan, &val_slots);
-                    let s = l.b.use_var(lp_var);
-                    if comp {
-                        let e = l.b.use_var(comp_var);
-                        let (ns, ne) = l.two_sum(s, x, e);
-                        l.b.def_var(lp_var, ns);
-                        l.b.def_var(comp_var, ne);
-                    } else {
-                        let ns = l.b.ins().fadd(s, x);
-                        l.b.def_var(lp_var, ns);
-                    }
+            let mut lp = self.b.ins().load(F64, mem(), self.frame, lp_at);
+            let mut comp_v = if any_comp {
+                Some(self.b.ins().load(F64, mem(), self.frame, comp_at))
+            } else {
+                None
+            };
+            for &(tv, comp) in &plan.target_adds {
+                let src = self.block_simd_vec_src(tv, &plan, &val_slots);
+                let chunk = self.chunk_reduce_64_src(src);
+                if comp {
+                    let e = comp_v.unwrap();
+                    let (ns, ne) = self.two_sum(lp, chunk, e);
+                    lp = ns;
+                    comp_v = Some(ne);
+                } else {
+                    lp = self.b.ins().fadd(lp, chunk);
                 }
-                Ok(())
-            })?;
-            let lp_fin = self.b.use_var(lp_var);
-            self.b.ins().store(mem(), lp_fin, self.frame, lp_at);
-            if any_comp {
-                let c_fin = self.b.use_var(comp_var);
+            }
+            self.b.ins().store(mem(), lp, self.frame, lp_at);
+            if let Some(c_fin) = comp_v {
                 self.b.ins().store(mem(), c_fin, self.frame, comp_at);
             }
         }
 
-        // Flush outer scalar shadow accumulations in exact trip order.
+        // Flush outer scalar shadow accumulations using canonical 64-lane
+        // 4xF64X2 chunk reduction (1 two_sum or fadd per 64-lane chunk).
         if !plan.shadow_writes.is_empty() {
             // Canonicalize by adjoint storage offset so aliased ValueIds share
             // one SSA accumulator, while selecting compensation per write.
@@ -7937,44 +7994,42 @@ impl<'a, 'b> Lower<'a, 'b> {
                     dst_mem.push((c, ec, sv, ev));
                 }
             }
-            let n512 = self.iconst(512);
-            self.step_loop(n512, 8, &mut |l, boff| {
-                let Ix::D(boff) = boff else { unreachable!() };
-                for (k, sw) in plan.shadow_writes.iter().enumerate() {
-                    let sp = l.b.ins().stack_addr(PTR, shadow_slots[k], 0);
-                    let p = l.b.ins().iadd(sp, boff);
-                    let x = l.b.ins().load(F64, mem().with_aligned(true), p, 0);
-                    let di = off_to_idx[&sw.adj_off];
-                    let (_, _, sv, ev) = dst_mem[di];
-                    let s = l.b.use_var(sv);
-                    if sw.compensated {
-                        if let Some(ev) = ev {
-                            let e = l.b.use_var(ev);
-                            let (ns, ne) = l.two_sum(s, x, e);
-                            if let Some(mslot) = shadow_mask_slots[k] {
-                                let mp = l.b.ins().stack_addr(PTR, mslot, 0);
-                                let mp = l.b.ins().iadd(mp, boff);
-                                let mv = l.b.ins().load(I64, mem().with_aligned(true), mp, 0);
-                                let taken = l.b.ins().icmp_imm_s(IntCC::NotEqual, mv, 0);
-                                let fs = l.b.ins().select(taken, ns, s);
-                                let fe = l.b.ins().select(taken, ne, e);
-                                l.b.def_var(sv, fs);
-                                l.b.def_var(ev, fe);
-                            } else {
-                                l.b.def_var(sv, ns);
-                                l.b.def_var(ev, ne);
-                            }
-                        } else {
-                            let ns = l.b.ins().fadd(s, x);
-                            l.b.def_var(sv, ns);
-                        }
+            for (k, sw) in plan.shadow_writes.iter().enumerate() {
+                let sp = self.b.ins().stack_addr(PTR, shadow_slots[k], 0);
+                let chunk = self.chunk_reduce_64_src(BlockVecSrc::Ptr(sp));
+                let di = off_to_idx[&sw.adj_off];
+                let (_, _, sv, ev) = dst_mem[di];
+                let s = self.b.use_var(sv);
+                let (ns, ne_pair) = if sw.compensated {
+                    if let Some(ev) = ev {
+                        let e = self.b.use_var(ev);
+                        let (ns, ne) = self.two_sum(s, chunk, e);
+                        (ns, Some((ev, e, ne)))
                     } else {
-                        let ns = l.b.ins().fadd(s, x);
-                        l.b.def_var(sv, ns);
+                        (self.b.ins().fadd(s, chunk), None)
+                    }
+                } else {
+                    (self.b.ins().fadd(s, chunk), None)
+                };
+                if let Some(any_var) = shadow_any_taken[k] {
+                    let av = self.b.use_var(any_var);
+                    let lo_m = self.b.ins().extractlane(av, 0);
+                    let hi_m = self.b.ins().extractlane(av, 1);
+                    let any = self.b.ins().bor(lo_m, hi_m);
+                    let taken = self.b.ins().icmp_imm_s(IntCC::NotEqual, any, 0);
+                    let fs = self.b.ins().select(taken, ns, s);
+                    self.b.def_var(sv, fs);
+                    if let Some((ev, e, ne)) = ne_pair {
+                        let fe = self.b.ins().select(taken, ne, e);
+                        self.b.def_var(ev, fe);
+                    }
+                } else {
+                    self.b.def_var(sv, ns);
+                    if let Some((ev, _, ne)) = ne_pair {
+                        self.b.def_var(ev, ne);
                     }
                 }
-                Ok(())
-            })?;
+            }
             for (c, ec, sv, ev) in dst_mem {
                 let sf = self.b.use_var(sv);
                 self.st(c, Ix::C(0), sf);
@@ -8052,13 +8107,547 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(true)
     }
 
-    /// Register-fused `F64X2` loop for `FOR_BLOCK` bodies that have no
-    /// `BLOCK_*` math callouts, no indirect `Extract`, and no `CheckIndex`.
-    /// Zero 512-byte stack tiles: every body value and body-local adjoint cell
-    /// stays in `F64X2` SSA registers, and `lp` + outer scalar shadows stay in
-    /// `F64` (or `F64X2` in `fast_mode`) SSA variables across the whole loop.
+    /// Register-fused 64-lane chunk-pairwise `F64X2` loop for `FOR_BLOCK` bodies
+    /// that have no `BLOCK_*` math callouts, no indirect `Extract`, no
+    /// `CheckIndex`, and no `AdjAccum::Index` paired with an in-body throw.
+    /// Zero 512-byte stack tiles: outer `trip / 64` chunks wrap an inner
+    /// 32-iteration `F64X2` loop accumulating into 4 rotating `F64X2` registers
+    /// per target/shadow, horizontal-adding once per 64 lanes with 1 `two_sum`
+    /// (or `fadd`) per chunk. Matches `chunk_reduce_64` in `stanlir_interp.cpp`
+    /// bit-for-bit.
     #[allow(clippy::too_many_arguments)]
     fn lower_for_block_reg_fused(
+        &mut self,
+        body: u32,
+        iv_val: u32,
+        lo: Value,
+        trip: Value,
+        iv_range: (i64, i64),
+        plan: &BlockSimdPlan,
+    ) -> Result<bool, Fail> {
+        if plan.uses_adj {
+            self.uses_adj = true;
+        }
+        self.kill_written(&[body]);
+
+        let range_chk = self.b.create_block();
+        let size_chk = self.b.create_block();
+        let scalar_full = self.b.create_block();
+        let vec_prep = self.b.create_block();
+        let chunk_head = self.b.create_block();
+        let chunk_body = self.b.create_block();
+        let inner_head = self.b.create_block();
+        let inner_body = self.b.create_block();
+        let chunk_commit = self.b.create_block();
+        let cold_replay = self.b.create_block();
+        let chunk_next = self.b.create_block();
+        let chunk_done = self.b.create_block();
+        let tail_blk = self.b.create_block();
+        let sync_iv = self.b.create_block();
+        let after = self.b.create_block();
+        self.b.set_cold_block(scalar_full);
+        self.b.set_cold_block(cold_replay);
+
+        // Match stanlir_interp.cpp exec_block_for's i32 IV range + trip >= 64 gate.
+        let i32_min = self.iconst(i32::MIN as i64);
+        let i32_max = self.iconst(i32::MAX as i64);
+        let lo_ge = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, lo, i32_min);
+        let lo_le = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, lo, i32_max);
+        let lo_ok = self.b.ins().band(lo_ge, lo_le);
+        self.b.ins().brif(lo_ok, range_chk, &[], scalar_full, &[]);
+
+        self.b.switch_to_block(range_chk);
+        let max_trip = self.b.ins().isub(i32_max, lo);
+        let max_trip = self.b.ins().iadd_imm_s(max_trip, 1);
+        let hi_ok = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedLessThanOrEqual, trip, max_trip);
+        self.b.ins().brif(hi_ok, size_chk, &[], scalar_full, &[]);
+
+        self.b.switch_to_block(size_chk);
+        let c64_init = self.iconst(64);
+        let has_chunk0 = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, trip, c64_init);
+        self.b
+            .ins()
+            .brif(has_chunk0, vec_prep, &[], scalar_full, &[]);
+
+        // Scalar fallback for trip < 64 or out-of-i32 bounds.
+        self.b.switch_to_block(scalar_full);
+        self.counted_loop(trip, body, &mut |l, t| {
+            let i = l.b.ins().iadd(lo, t);
+            let fi = l.i_to_f(i);
+            l.st_int(iv_val, i, fi, iv_range);
+            let _ = l.region(body)?;
+            Ok(())
+        })?;
+        self.b.ins().jump(after, &[]);
+
+        // Prepare outer register-held accumulators and hoisted splats.
+        self.b.switch_to_block(vec_prep);
+        let lp_at = self.o.lp as i32;
+        let comp_at = self.o.lp_comp as i32;
+        let has_lp = !plan.target_adds.is_empty();
+        let lp_any_comp = plan.target_adds.iter().any(|&(_, c)| c);
+        let lp_var = self.b.declare_var(F64);
+        let lp_comp_var = self.b.declare_var(F64);
+        let fzero = self.fconst(0.0);
+        let vzero = self.b.ins().splat(F64X2, fzero);
+        let fnz = self.fconst(-0.0);
+        let vnz = self.b.ins().splat(F64X2, fnz);
+        let zero_i = self.iconst(0);
+        let viz = self.b.ins().splat(types::I64X2, zero_i);
+        if has_lp {
+            let lp0 = self.b.ins().load(F64, mem(), self.frame, lp_at);
+            self.b.def_var(lp_var, lp0);
+            if lp_any_comp {
+                let c0 = self.b.ins().load(F64, mem(), self.frame, comp_at);
+                self.b.def_var(lp_comp_var, c0);
+            }
+        }
+
+        // Unique outer scalar shadows keyed by canonical adjoint storage offset.
+        let mut sh_off_idx: HashMap<i64, usize> = HashMap::default();
+        let mut sh_info: Vec<(Mem, Option<Mem>, Variable, Option<Variable>)> = Vec::new();
+        for sw in &plan.shadow_writes {
+            if let Some(&si) = sh_off_idx.get(&sw.adj_off) {
+                if sw.compensated && sh_info[si].1.is_none() {
+                    if let Some(ecm) = self.comp_cell_of(sw.dst) {
+                        let v = self.b.declare_var(F64);
+                        let e0 = self.ld(ecm, Ix::C(0));
+                        self.b.def_var(v, e0);
+                        sh_info[si].1 = Some(ecm);
+                        sh_info[si].3 = Some(v);
+                    }
+                }
+            } else {
+                let c = self.cell(sw.op_idx, &self.m.ops[sw.op_idx as usize], sw.dst)?;
+                let ec = sw.compensated.then(|| self.comp_cell_of(sw.dst)).flatten();
+                let sv = self.b.declare_var(F64);
+                let s0 = self.ld(c, Ix::C(0));
+                self.b.def_var(sv, s0);
+                let ev = ec.map(|ecm| {
+                    let v = self.b.declare_var(F64);
+                    let e0 = self.ld(ecm, Ix::C(0));
+                    self.b.def_var(v, e0);
+                    v
+                });
+                sh_off_idx.insert(sw.adj_off, sh_info.len());
+                sh_info.push((c, ec, sv, ev));
+            }
+        }
+        // Map (op_idx, occ) -> (shadow_writes index k, compensated) so each op
+        // gets its own 4xF64X2 chunk accumulator matching stanlir_interp.cpp.
+        let mut op_to_sh: HashMap<(u32, u8), (usize, bool)> = HashMap::default();
+        for (k, sw) in plan.shadow_writes.iter().enumerate() {
+            op_to_sh.insert((sw.op_idx, sw.occ), (k, sw.compensated));
+        }
+
+        // Pre-compute base pointers at `lo` for contiguous Extract / AdjAccum::Index.
+        let ops = self.m.regions[body as usize].ops.clone();
+        let mut extract_bases: HashMap<u32, Value> = HashMap::default();
+        let mut index_bases: HashMap<u32, Value> = HashMap::default();
+        for &oi in &ops {
+            let o = self.m.ops[oi as usize];
+            if o.kind == op::EXTRACT {
+                let base = self.m.input(&o, 0);
+                let idx = self.m.input(&o, 1);
+                let (off, wrapped) = plan.affine_iv[&idx];
+                let first = self.affine_first(lo, off, wrapped);
+                let bm = self.vm(base);
+                let (p, d) = self.addr(bm, Ix::D(first));
+                let bp = if d == 0 {
+                    p
+                } else {
+                    self.b.ins().iadd_imm_s(p, d as i64)
+                };
+                extract_bases.insert(oi, bp);
+            } else if o.kind == op::ADJ_ACCUM && o.sub == adj::INDEX {
+                let dst = self.m.input(&o, 0);
+                let idx = self.m.input(&o, 2);
+                let (off, wrapped) = plan.affine_iv[&idx];
+                let first = self.affine_first(lo, off, wrapped);
+                let c = self.cell(oi, &o, dst)?;
+                let (p, d) = self.addr(c, Ix::D(first));
+                let bp = if d == 0 {
+                    p
+                } else {
+                    self.b.ins().iadd_imm_s(p, d as i64)
+                };
+                index_bases.insert(oi, bp);
+            }
+        }
+
+        let lp_adj_x2 = if plan.uses_adj {
+            let s = self
+                .b
+                .ins()
+                .load(F64, mem(), self.frame, self.o.lp_adj as i32);
+            Some(self.b.ins().splat(F64X2, s))
+        } else {
+            None
+        };
+        let one_v = self.fconst(1.0);
+        let one_x2 = self.b.ins().splat(F64X2, one_v);
+        let two_v = self.fconst(2.0);
+        let two_x2 = self.b.ins().splat(F64X2, two_v);
+        let inf_v = self.fconst(f64::INFINITY);
+        let inf_x2 = self.b.ins().splat(F64X2, inf_v);
+        let step01 = self.b.ins().insertlane(vzero, one_v, 1);
+
+        // Chunk-local 4xF64X2 rotating accumulators for each TargetAdd and ShadowWrite.
+        let t_accs: Vec<[Variable; 4]> = (0..plan.target_adds.len())
+            .map(|_| {
+                [
+                    self.b.declare_var(F64X2),
+                    self.b.declare_var(F64X2),
+                    self.b.declare_var(F64X2),
+                    self.b.declare_var(F64X2),
+                ]
+            })
+            .collect();
+        let sh_accs: Vec<[Variable; 4]> = (0..plan.shadow_writes.len())
+            .map(|_| {
+                [
+                    self.b.declare_var(F64X2),
+                    self.b.declare_var(F64X2),
+                    self.b.declare_var(F64X2),
+                    self.b.declare_var(F64X2),
+                ]
+            })
+            .collect();
+        let sh_any: Vec<Option<Variable>> = plan
+            .shadow_writes
+            .iter()
+            .map(|sw| {
+                (self.m.ops[sw.op_idx as usize].sub == adj::SELECT_ROUTE)
+                    .then(|| self.b.declare_var(types::I64X2))
+            })
+            .collect();
+
+        let done_var = self.b.declare_var(I64);
+        let rem_var = self.b.declare_var(I64);
+        let inner_bo_var = self.b.declare_var(I64);
+        let inner_end_var = self.b.declare_var(I64);
+        let iv_x2_var = self.b.declare_var(F64X2);
+        self.b.def_var(done_var, zero_i);
+        self.b.def_var(rem_var, trip);
+        self.b.ins().jump(chunk_head, &[]);
+
+        // Outer 64-lane chunk loop: while rem >= 64.
+        self.b.switch_to_block(chunk_head);
+        let cur_rem = self.b.use_var(rem_var);
+        let c64 = self.iconst(64);
+        let have_chunk = self
+            .b
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, cur_rem, c64);
+        self.b
+            .ins()
+            .brif(have_chunk, chunk_body, &[], chunk_done, &[]);
+
+        self.b.switch_to_block(chunk_body);
+        let cur_done = self.b.use_var(done_var);
+        let base_iv = self.b.ins().iadd(lo, cur_done);
+
+        // Per-chunk contiguous bounds checks (matches SoA / interpreter).
+        for &(base_v, off, wrapped) in &plan.contig_checks {
+            let blen = self.len(base_v);
+            if blen < 64 {
+                self.b.ins().jump(cold_replay, &[]);
+                let dead = self.b.create_block();
+                self.b.switch_to_block(dead);
+            } else {
+                let first = self.affine_first(base_iv, off, wrapped);
+                let max_first = self.iconst(blen - 64);
+                let bad = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, first, max_first);
+                let ok = self.b.create_block();
+                self.b.ins().brif(bad, cold_replay, &[], ok, &[]);
+                self.b.switch_to_block(ok);
+            }
+        }
+
+        // Reset chunk accumulators to -0.0 (exact IEEE-754 additive identity).
+        for acc in &t_accs {
+            for &v in acc {
+                self.b.def_var(v, vnz);
+            }
+        }
+        for acc in &sh_accs {
+            for &v in acc {
+                self.b.def_var(v, vnz);
+            }
+        }
+        for &opt_a in &sh_any {
+            if let Some(a) = opt_a {
+                self.b.def_var(a, viz);
+            }
+        }
+
+        let start_bo = self.b.ins().ishl_imm_s(cur_done, 3);
+        let end_bo = self.b.ins().iadd_imm_s(start_bo, 512);
+        self.b.def_var(inner_bo_var, start_bo);
+        self.b.def_var(inner_end_var, end_bo);
+        let base_f = self.i_to_f(base_iv);
+        let vbase = self.b.ins().splat(F64X2, base_f);
+        let iv0 = self.b.ins().fadd(vbase, step01);
+        self.b.def_var(iv_x2_var, iv0);
+        self.b.ins().jump(inner_head, &[]);
+
+        // Inner 32-iteration F64X2 loop (64 lanes).
+        self.b.switch_to_block(inner_head);
+        let cur_bo = self.b.use_var(inner_bo_var);
+        let cur_end = self.b.use_var(inner_end_var);
+        let cont = self.b.ins().icmp(IntCC::SignedLessThan, cur_bo, cur_end);
+        self.b.ins().brif(cont, inner_body, &[], chunk_commit, &[]);
+
+        self.b.switch_to_block(inner_body);
+        let cur_iv_x2 = self.b.use_var(iv_x2_var);
+        let mut rvals: HashMap<u32, Value> = HashMap::default();
+        let mut rcells: HashMap<i64, Value> = HashMap::default();
+        let mut outer_splats: HashMap<u32, Value> = HashMap::default();
+        rvals.insert(iv_val, cur_iv_x2);
+
+        let mut iter_targets: Vec<(Value, bool)> = Vec::new();
+        let mut iter_shadows: Vec<(usize, bool, Value, Option<Value>)> = Vec::new();
+
+        self.emit_reg_fused_ops(
+            &ops,
+            plan,
+            cur_bo,
+            &extract_bases,
+            &index_bases,
+            &op_to_sh,
+            &mut rvals,
+            &mut rcells,
+            &mut outer_splats,
+            &mut iter_targets,
+            &mut iter_shadows,
+            lp_adj_x2,
+            vzero,
+            one_x2,
+            two_x2,
+            inf_x2,
+            cold_replay,
+        )?;
+
+        // Rotate 4xF64X2 chunk accumulators for TargetAdds and ShadowWrites.
+        for (idx, &(v, _comp)) in iter_targets.iter().enumerate() {
+            let acc = t_accs[idx];
+            let a0 = self.b.use_var(acc[0]);
+            let a1 = self.b.use_var(acc[1]);
+            let a2 = self.b.use_var(acc[2]);
+            let a3 = self.b.use_var(acc[3]);
+            let next = self.b.ins().fadd(a0, v);
+            self.b.def_var(acc[0], a1);
+            self.b.def_var(acc[1], a2);
+            self.b.def_var(acc[2], a3);
+            self.b.def_var(acc[3], next);
+        }
+        for &(k, _comp, v, opt_mask) in &iter_shadows {
+            let acc = sh_accs[k];
+            let a0 = self.b.use_var(acc[0]);
+            let a1 = self.b.use_var(acc[1]);
+            let a2 = self.b.use_var(acc[2]);
+            let a3 = self.b.use_var(acc[3]);
+            let next = self.b.ins().fadd(a0, v);
+            self.b.def_var(acc[0], a1);
+            self.b.def_var(acc[1], a2);
+            self.b.def_var(acc[2], a3);
+            self.b.def_var(acc[3], next);
+            if let (Some(mask_v), Some(any_v)) = (opt_mask, sh_any[k]) {
+                let ca = self.b.use_var(any_v);
+                let na = self.b.ins().bor(ca, mask_v);
+                self.b.def_var(any_v, na);
+            }
+        }
+
+        let next_bo = self.b.ins().iadd_imm_s(cur_bo, 16);
+        let next_iv = self.b.ins().fadd(cur_iv_x2, two_x2);
+        self.b.def_var(inner_bo_var, next_bo);
+        self.b.def_var(iv_x2_var, next_iv);
+        self.b.ins().jump(inner_head, &[]);
+
+        // Commit this 64-lane chunk via canonical binary tree + 1 two_sum/fadd.
+        self.b.switch_to_block(chunk_commit);
+        for (idx, &(_tv, comp)) in plan.target_adds.iter().enumerate() {
+            let acc = t_accs[idx];
+            let s0 = self.b.use_var(acc[0]);
+            let s1 = self.b.use_var(acc[1]);
+            let s2 = self.b.use_var(acc[2]);
+            let s3 = self.b.use_var(acc[3]);
+            let chunk = self.reduce_4x2_to_scalar(s0, s1, s2, s3);
+            let s = self.b.use_var(lp_var);
+            if comp {
+                let e = self.b.use_var(lp_comp_var);
+                let (ns, ne) = self.two_sum(s, chunk, e);
+                self.b.def_var(lp_var, ns);
+                self.b.def_var(lp_comp_var, ne);
+            } else {
+                let ns = self.b.ins().fadd(s, chunk);
+                self.b.def_var(lp_var, ns);
+            }
+        }
+        for (k, sw) in plan.shadow_writes.iter().enumerate() {
+            let acc = sh_accs[k];
+            let s0 = self.b.use_var(acc[0]);
+            let s1 = self.b.use_var(acc[1]);
+            let s2 = self.b.use_var(acc[2]);
+            let s3 = self.b.use_var(acc[3]);
+            let chunk = self.reduce_4x2_to_scalar(s0, s1, s2, s3);
+            let di = sh_off_idx[&sw.adj_off];
+            let (_, _, sv, ev) = sh_info[di];
+            let s = self.b.use_var(sv);
+            let (ns, ne_pair) = if sw.compensated {
+                if let Some(ev) = ev {
+                    let e = self.b.use_var(ev);
+                    let (ns, ne) = self.two_sum(s, chunk, e);
+                    (ns, Some((ev, e, ne)))
+                } else {
+                    (self.b.ins().fadd(s, chunk), None)
+                }
+            } else {
+                (self.b.ins().fadd(s, chunk), None)
+            };
+            if let Some(any_v) = sh_any[k] {
+                let av = self.b.use_var(any_v);
+                let lo_m = self.b.ins().extractlane(av, 0);
+                let hi_m = self.b.ins().extractlane(av, 1);
+                let any = self.b.ins().bor(lo_m, hi_m);
+                let taken = self.b.ins().icmp_imm_s(IntCC::NotEqual, any, 0);
+                let fs = self.b.ins().select(taken, ns, s);
+                self.b.def_var(sv, fs);
+                if let Some((ev, e, ne)) = ne_pair {
+                    let fe = self.b.ins().select(taken, ne, e);
+                    self.b.def_var(ev, fe);
+                }
+            } else {
+                self.b.def_var(sv, ns);
+                if let Some((ev, _, ne)) = ne_pair {
+                    self.b.def_var(ev, ne);
+                }
+            }
+        }
+        self.b.ins().jump(chunk_next, &[]);
+
+        // Cold replay: flush pre-chunk outer accumulators and replay the
+        // failing 64-lane chunk [lo + done, lo + done + 64) in exact scalar order.
+        self.b.switch_to_block(cold_replay);
+        if has_lp {
+            let lp_f = self.b.use_var(lp_var);
+            self.b.ins().store(mem(), lp_f, self.frame, lp_at);
+            if lp_any_comp {
+                let cf = self.b.use_var(lp_comp_var);
+                self.b.ins().store(mem(), cf, self.frame, comp_at);
+            }
+        }
+        for &(c, ec, sv, ev) in &sh_info {
+            let sf = self.b.use_var(sv);
+            self.st(c, Ix::C(0), sf);
+            if let (Some(ecm), Some(ev)) = (ec, ev) {
+                let ef = self.b.use_var(ev);
+                self.st(ecm, Ix::C(0), ef);
+            }
+        }
+        let replay_done = self.b.use_var(done_var);
+        let replay_lo = self.b.ins().iadd(lo, replay_done);
+        let c64_r = self.iconst(64);
+        self.counted_loop(c64_r, body, &mut |l, t| {
+            let i = l.b.ins().iadd(replay_lo, t);
+            let fi = l.i_to_f(i);
+            l.st_int(iv_val, i, fi, iv_range);
+            let _ = l.region(body)?;
+            Ok(())
+        })?;
+        if has_lp {
+            let lp_r = self.b.ins().load(F64, mem(), self.frame, lp_at);
+            self.b.def_var(lp_var, lp_r);
+            if lp_any_comp {
+                let cr = self.b.ins().load(F64, mem(), self.frame, comp_at);
+                self.b.def_var(lp_comp_var, cr);
+            }
+        }
+        for &(c, ec, sv, ev) in &sh_info {
+            let sr = self.ld(c, Ix::C(0));
+            self.b.def_var(sv, sr);
+            if let (Some(ecm), Some(ev)) = (ec, ev) {
+                let er = self.ld(ecm, Ix::C(0));
+                self.b.def_var(ev, er);
+            }
+        }
+        self.b.ins().jump(chunk_next, &[]);
+
+        // Advance chunk counter.
+        self.b.switch_to_block(chunk_next);
+        let d_now = self.b.use_var(done_var);
+        let r_now = self.b.use_var(rem_var);
+        let d_next = self.b.ins().iadd_imm_s(d_now, 64);
+        let r_next = self.b.ins().iadd_imm_s(r_now, -64);
+        self.b.def_var(done_var, d_next);
+        self.b.def_var(rem_var, r_next);
+        self.b.ins().jump(chunk_head, &[]);
+
+        // Loop exit: store outer register accumulators ONCE to frame memory.
+        self.b.switch_to_block(chunk_done);
+        if has_lp {
+            let lp_f = self.b.use_var(lp_var);
+            self.b.ins().store(mem(), lp_f, self.frame, lp_at);
+            if lp_any_comp {
+                let cf = self.b.use_var(lp_comp_var);
+                self.b.ins().store(mem(), cf, self.frame, comp_at);
+            }
+        }
+        for &(c, ec, sv, ev) in &sh_info {
+            let sf = self.b.use_var(sv);
+            self.st(c, Ix::C(0), sf);
+            if let (Some(ecm), Some(ev)) = (ec, ev) {
+                let ef = self.b.use_var(ev);
+                self.st(ecm, Ix::C(0), ef);
+            }
+        }
+        let rem_fin = self.b.use_var(rem_var);
+        let has_tail = self.b.ins().icmp(IntCC::SignedGreaterThan, rem_fin, zero_i);
+        self.b.ins().brif(has_tail, tail_blk, &[], sync_iv, &[]);
+
+        // Scalar epilogue for trailing trip % 64 lanes (matches interpreter).
+        self.b.switch_to_block(tail_blk);
+        let done_t = self.b.use_var(done_var);
+        let tail_lo = self.b.ins().iadd(lo, done_t);
+        self.counted_loop(rem_fin, body, &mut |l, t| {
+            let i = l.b.ins().iadd(tail_lo, t);
+            let fi = l.i_to_f(i);
+            l.st_int(iv_val, i, fi, iv_range);
+            let _ = l.region(body)?;
+            Ok(())
+        })?;
+        self.b.ins().jump(after, &[]);
+
+        // Update iv_val to lo + done - 1 when trip is a non-zero multiple of 64.
+        self.b.switch_to_block(sync_iv);
+        let done_s = self.b.use_var(done_var);
+        let last_i = self.b.ins().iadd(lo, done_s);
+        let last_i = self.b.ins().iadd_imm_s(last_i, -1);
+        let last_fi = self.i_to_f(last_i);
+        self.st_int(iv_val, last_i, last_fi, iv_range);
+        self.b.ins().jump(after, &[]);
+
+        self.b.switch_to_block(after);
+        Ok(true)
+    }
+
+    /// Register-fused 2-lane `F64X2` loop for small static `FOR_BLOCK` bodies
+    /// (`4 <= trip < 64`), where the interpreter runs in exact scalar order.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_for_block_reg_fused_small(
         &mut self,
         body: u32,
         iv_val: u32,
@@ -8758,7 +9347,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                             let vnz = self.b.ins().splat(F64X2, nz);
                             let d = self.simd_bitselect(m, sv, vnz);
                             if let Some(&(si, comp)) = op_to_sh.get(&(oi, 0)) {
-                                iter_shadows.push((si, comp, d, comp.then_some(m)));
+                                iter_shadows.push((si, comp, d, Some(m)));
                             } else {
                                 let cur = *rcells.get(&dst_off).unwrap_or(&vzero);
                                 let next = self.b.ins().fadd(cur, d);
@@ -9281,7 +9870,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         val_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
         cell_slots: &HashMap<i64, cranelift_codegen::ir::StackSlot>,
         shadow_slots: &[cranelift_codegen::ir::StackSlot],
-        shadow_mask_slots: &[Option<cranelift_codegen::ir::StackSlot>],
+        shadow_any_taken: &[Option<Variable>],
         shadow_idx: &HashMap<(u32, u8), usize>,
         scratch_a: cranelift_codegen::ir::StackSlot,
         scratch_b: cranelift_codegen::ir::StackSlot,
@@ -9723,7 +10312,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                             val_slots,
                             cell_slots,
                             shadow_slots,
-                            shadow_mask_slots,
+                            shadow_any_taken,
                             shadow_idx,
                             scratch_a,
                             scratch_b,
@@ -9736,7 +10325,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                             val_slots,
                             cell_slots,
                             shadow_slots,
-                            shadow_mask_slots,
+                            shadow_any_taken,
                             shadow_idx,
                             scratch_a,
                             scratch_b,
@@ -9808,7 +10397,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                         val_slots,
                         cell_slots,
                         shadow_slots,
-                        shadow_mask_slots,
+                        shadow_any_taken,
                         shadow_idx,
                         base_iv,
                     )?;
@@ -9828,7 +10417,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         val_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
         cell_slots: &HashMap<i64, cranelift_codegen::ir::StackSlot>,
         shadow_slots: &[cranelift_codegen::ir::StackSlot],
-        shadow_mask_slots: &[Option<cranelift_codegen::ir::StackSlot>],
+        shadow_any_taken: &[Option<Variable>],
         shadow_idx: &HashMap<(u32, u8), usize>,
         base_iv: Value,
     ) -> Result<(), Fail> {
@@ -9880,19 +10469,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let cond = self.m.input(o, 1);
                 let seed = self.m.input(o, 2);
                 let cp = self.block_simd_cell_ptr(oi, 0, dst, cell_slots, shadow_slots, shadow_idx);
-                let mp_base = shadow_idx
-                    .get(&(oi, 0))
-                    .and_then(|&k| shadow_mask_slots[k])
-                    .map(|ms| self.b.ins().stack_addr(PTR, ms, 0));
+                let any_var = shadow_idx.get(&(oi, 0)).and_then(|&k| shadow_any_taken[k]);
                 let sc = self.block_simd_vec_src(cond, plan, val_slots);
                 let ss = self.block_simd_vec_src(seed, plan, val_slots);
                 let take_true = o.aux != 0;
                 let zero_v = self.fconst(0.0);
                 let zero_x2 = self.b.ins().splat(F64X2, zero_v);
-                // A lane whose route is not taken adds -0.0, which leaves every
-                // cell value's bits (scalar code does not write it at all).
-                // Compensated shadows also record the mask so untaken lanes
-                // skip two_sum during flush.
+                // A lane whose route is not taken adds -0.0, which is the exact
+                // IEEE-754 additive identity; any_var tracks whether any lane
+                // was taken so an all-false chunk leaves the outer cell intact.
                 let nz_v = self.fconst(-0.0);
                 let nz_x2 = self.b.ins().splat(F64X2, nz_v);
                 let cc = if take_true {
@@ -9911,9 +10496,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let cur = l.b.ins().load(F64X2, mem().with_aligned(true), p, disp);
                         let out = l.b.ins().fadd(cur, d);
                         l.b.ins().store(mem().with_aligned(true), out, p, disp);
-                        if let Some(mp_base) = mp_base {
-                            let mp = l.b.ins().iadd(mp_base, boff);
-                            l.b.ins().store(mem().with_aligned(true), m, mp, disp);
+                        if let Some(av) = any_var {
+                            let cur_a = l.b.use_var(av);
+                            let next_a = l.b.ins().bor(cur_a, m);
+                            l.b.def_var(av, next_a);
                         }
                     }
                     Ok(())
@@ -10649,8 +11235,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if o.n_in != 1 || o.n_out != 1 {
                         return None;
                     }
-                    if o.sub == CAST_TO_I32 && seen_direct_outer_write {
-                        return None;
+                    if o.sub == CAST_TO_I32 {
+                        if seen_direct_outer_write {
+                            return None;
+                        }
+                        plan.has_in_body_throw = true;
                     }
                     let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
                     if self.len(x) != 1
@@ -10729,8 +11318,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                         }
                         if is_reject_only_region(rt) && is_empty_region(re) {
                             plan.reject_ifs.insert(oi, true);
+                            plan.has_in_body_throw = true;
                         } else if is_empty_region(rt) && is_reject_only_region(re) {
                             plan.reject_ifs.insert(oi, false);
+                            plan.has_in_body_throw = true;
                         } else {
                             return None;
                         }
@@ -10893,6 +11484,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                                 return None;
                             }
                             seen_direct_outer_write = true;
+                            plan.has_adj_index = true;
                         }
                         adj::UNARY_RULE => {
                             if o.n_in < 4 {
@@ -11060,6 +11652,8 @@ struct BlockSimdPlan {
     has_block_callout: bool,
     has_indirect_extract: bool,
     has_check_index: bool,
+    has_adj_index: bool,
+    has_in_body_throw: bool,
 }
 
 /// The element of an operand of `l` elements that lane `i` reads.

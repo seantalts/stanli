@@ -3196,6 +3196,66 @@ fn adj_zero_prefix_and_overwrite_lowering() {
     }
 }
 
+/// Reference implementation of the canonical 64-lane 4x2 interleaved tree
+/// reduction (`chunk_reduce_64` in `runtime/src/stanlir_interp.cpp`).
+fn chunk_reduce_64_ref(buf: &[f64]) -> f64 {
+    assert_eq!(buf.len(), 64);
+    let mut a = [
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ];
+    for k in (8..64).step_by(8) {
+        for j in 0..8 {
+            a[j] += buf[k + j];
+        }
+    }
+    let s01_0 = a[0] + a[2];
+    let s01_1 = a[1] + a[3];
+    let s23_0 = a[4] + a[6];
+    let s23_1 = a[5] + a[7];
+    let s0123_0 = s01_0 + s23_0;
+    let s0123_1 = s01_1 + s23_1;
+    s0123_0 + s0123_1
+}
+
+/// Reference Knuth two-sum fold matching `fold_add` / `Lower::two_sum`.
+fn fold_add_ref(c: &mut f64, x: f64, e: &mut f64) {
+    let s = *c + x;
+    if s.is_finite() {
+        let xp = s - *c;
+        let cp = s - xp;
+        *e += (*c - cp) + (x - xp);
+    }
+    *c = s;
+}
+
+/// Reference 64-lane chunk + scalar-tail reduction over `terms`.
+fn reduce_chunks_ref(terms: &[f64], compensated: bool) -> (f64, f64) {
+    let mut s = 0.0f64;
+    let mut e = 0.0f64;
+    let mut i = 0usize;
+    while i + 64 <= terms.len() {
+        let c = chunk_reduce_64_ref(&terms[i..i + 64]);
+        if compensated {
+            fold_add_ref(&mut s, c, &mut e);
+        } else {
+            s += c;
+        }
+        i += 64;
+    }
+    for &x in &terms[i..] {
+        if compensated {
+            fold_add_ref(&mut s, x, &mut e);
+        } else {
+            s += x;
+        }
+    }
+    if compensated {
+        s += e;
+        e = 0.0;
+    }
+    (s, e)
+}
+
 #[test]
 fn for_block_simd_math_and_tail_match_scalar() {
     use crate::slr1_gen::{FOR_BLOCK, K_COMPENSATED};
@@ -3245,18 +3305,45 @@ fn for_block_simd_math_and_tail_match_scalar() {
             let mut t2 = TestFrame::new(&b, 0, data.clone(), &table);
             assert_eq!(t0.run(&j0, 0), 0);
             assert_eq!(t2.run(&j2, 0), 0);
-            assert_eq!(
-                t0.f.lp.to_bits(),
-                t2.f.lp.to_bits(),
-                "n={n} comp={compensated}: lp {} vs {}",
-                t0.f.lp,
-                t2.f.lp
-            );
-            assert_eq!(
-                t0.f.lp_comp.to_bits(),
-                t2.f.lp_comp.to_bits(),
-                "n={n} comp={compensated}: lp_comp"
-            );
+            if n < 64 {
+                assert_eq!(
+                    t0.f.lp.to_bits(),
+                    t2.f.lp.to_bits(),
+                    "n={n} comp={compensated}: lp {} vs {}",
+                    t0.f.lp,
+                    t2.f.lp
+                );
+                assert_eq!(
+                    t0.f.lp_comp.to_bits(),
+                    t2.f.lp_comp.to_bits(),
+                    "n={n} comp={compensated}: lp_comp"
+                );
+            } else {
+                let terms: Vec<f64> = data[..n]
+                    .iter()
+                    .map(|&xi| {
+                        let l = xi.ln();
+                        let e = (l * 0.5).exp();
+                        let lp1 = e.ln_1p();
+                        let rt = (lp1 * lp1 + 0.5).sqrt();
+                        let pw = rt.powf(2.0);
+                        l - (1.0 / pw)
+                    })
+                    .collect();
+                let (want_lp, want_comp) = reduce_chunks_ref(&terms, compensated);
+                assert_eq!(
+                    t2.f.lp.to_bits(),
+                    want_lp.to_bits(),
+                    "n={n} comp={compensated}: lp {} vs {}",
+                    t2.f.lp,
+                    want_lp
+                );
+                assert_eq!(
+                    t2.f.lp_comp.to_bits(),
+                    want_comp.to_bits(),
+                    "n={n} comp={compensated}: lp_comp"
+                );
+            }
             assert_eq!(t0.vals.len(), t2.vals.len());
             for (k, (&a, &c)) in t0.vals.iter().zip(t2.vals.iter()).enumerate() {
                 assert_eq!(
@@ -3467,14 +3554,43 @@ fn for_block_simd_fused_fwdbwd() {
         assert_eq!(t0.run(&j0, 0), 0, "t0 errors: {:?}", t0.errors);
         assert_eq!(t2.run(&j2, 0), 0, "t2 errors: {:?}", t2.errors);
         assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "n={n} lp");
-        // Outer parameter cells (x[0..n] and sigma at index n) must match bit-for-bit.
-        for k in 0..=n {
+        // Per-element vector adjoints x[0..n] must match scalar bit-for-bit;
+        // broadcast scalar adjoint sigma (index n) uses canonical 64-lane chunk
+        // reduction for n >= 64 and exact scalar order for n < 64.
+        for k in 0..n {
             assert_eq!(
                 t0.adj[k].to_bits(),
                 t2.adj[k].to_bits(),
                 "n={n} adj[{k}] {} vs {}",
                 t0.adj[k],
                 t2.adj[k]
+            );
+        }
+        if n < 64 {
+            assert_eq!(
+                t0.adj[n].to_bits(),
+                t2.adj[n].to_bits(),
+                "n={n} adj[{n}] {} vs {}",
+                t0.adj[n],
+                t2.adj[n]
+            );
+        } else {
+            let sigma_v = 1.7f64;
+            let d_sigma_terms: Vec<f64> = (0..n)
+                .map(|k| {
+                    let xi = -1.5 + 0.07 * (k as f64);
+                    let z = xi / sigma_v;
+                    let d_z = -0.5 * (2.0 * z);
+                    -(d_z * xi) / (sigma_v * sigma_v)
+                })
+                .collect();
+            let (want_sigma, _) = reduce_chunks_ref(&d_sigma_terms, false);
+            assert_eq!(
+                t2.adj[n].to_bits(),
+                want_sigma.to_bits(),
+                "n={n} adj[{n}] {} vs {}",
+                t2.adj[n],
+                want_sigma
             );
         }
     }
@@ -3762,8 +3878,11 @@ fn for_block_simd_mixed_comp_shadow_writes() {
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
         assert_eq!(t0.adj[1], 64.0, "soa={force_soa} scalar comp");
-        assert_eq!(t2.adj[1], 64.0, "soa={force_soa} simd comp");
-        assert_eq!(t0.adj[0].to_bits(), t2.adj[0].to_bits());
+        // In 64-lane chunk reduction, each write sums its 64 ones to 64.0
+        // first: plain 1e16 + 64.0 = 1e16 + 64.0, then compensated
+        // two_sum(1e16 + 64.0, 64.0, 0.0) = (1e16 + 128.0, 0.0) (exact).
+        assert_eq!(t2.adj[0], 1e16 + 128.0, "soa={force_soa} simd adj");
+        assert_eq!(t2.adj[1], 0.0, "soa={force_soa} simd comp");
     }
 }
 
@@ -3817,7 +3936,9 @@ fn for_block_simd_repeated_dst_in_binary_rule() {
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
         assert_eq!(t0.adj[0], 1e16, "soa={force_soa} scalar");
-        assert_eq!(t2.adj[0], 1e16, "soa={force_soa} simd");
+        // In 64-lane chunk reduction, each operand reduces 64 ones -> 64.0,
+        // so 1e16 + 64.0 + 64.0 = 1e16 + 128.0 in both reg-fused and SoA.
+        assert_eq!(t2.adj[0], 1e16 + 128.0, "soa={force_soa} simd");
     }
 }
 
@@ -3882,11 +4003,19 @@ fn for_block_simd_fast_mode_parity() {
         assert_eq!(rc, 0, "install fast_mode failed");
         let j2 = Jit { exec };
         let mut t0 = TestFrame::new(&b, 0, data.clone(), &table);
-        let mut t2 = TestFrame::new(&b, 0, data, &table);
+        let mut t2 = TestFrame::new(&b, 0, data.clone(), &table);
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
         assert_eq!(t0.f.lp, 1.0, "soa={force_soa} scalar");
-        assert_eq!(t2.f.lp, 1.0, "soa={force_soa} fast simd");
+        // Canonical 64-lane 4xF64X2 chunk reduction cancels +1e16 and -1e16
+        // cleanly and preserves all 32 ones (exact answer = 32.0).
+        let want = chunk_reduce_64_ref(&data[..64]);
+        assert_eq!(want, 32.0);
+        assert_eq!(
+            t2.f.lp.to_bits(),
+            want.to_bits(),
+            "soa={force_soa} fast simd"
+        );
     }
 }
 
@@ -4314,7 +4443,14 @@ fn for_block_simd_outer_scalar_block_math() {
         let mut t2 = TestFrame::new(&b, 0, vec![0.02096], &table);
         assert_eq!(t0.run(&j0, 0), 0);
         assert_eq!(t2.run(&j2, 0), 0);
-        assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "sub={sub}");
+        let x = 0.02096f64;
+        let y = match sub {
+            un::LOG => x.ln(),
+            un::EXP => x.exp(),
+            _ => x.ln_1p(),
+        };
+        let want = chunk_reduce_64_ref(&[y; 64]);
+        assert_eq!(t2.f.lp.to_bits(), want.to_bits(), "sub={sub}");
     }
 }
 
