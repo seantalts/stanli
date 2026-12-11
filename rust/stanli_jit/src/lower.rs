@@ -2381,6 +2381,26 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.vars.insert(key, v);
         v
     }
+    fn mem_has_promoted(&self, m: Mem, n: i64) -> bool {
+        if !matches!(m.sp, Sp::Vals | Sp::Adj) {
+            return false;
+        }
+        let lo = m.off;
+        let hi = m.off + n;
+        if self.light_depth > 0
+            && self
+                .promo
+                .slots
+                .iter()
+                .any(|&(sp, s)| sp == m.sp && s >= lo && s < hi)
+        {
+            return true;
+        }
+        self.held
+            .iter()
+            .any(|&(sp, s)| sp == m.sp && s >= lo && s < hi)
+    }
+
     /// The address of a promoted slot, for loading or storing it.
     fn slot_addr(&mut self, key: (Sp, i64)) -> (Value, i32) {
         let base = self.field(if key.0 == Sp::Adj {
@@ -4919,6 +4939,47 @@ impl<'a, 'b> Lower<'a, 'b> {
         // included) is std::log1p.
         let checked_log1p = sub == un::LOG1P && o.aux == LOG1P_CHECKED;
         let (xm, ym) = (self.vm(x), self.vm(y));
+        // Vectorized block callout for non-throwing runtime/special unary ops
+        // (`n >= 4`). Each of these five `BLOCK_*` entry points runs the exact
+        // same scalar function per element as the interpreter, so this is
+        // bit-exact while eliminating `n` indirect cross-language calls.
+        let block_fid = match sub {
+            un::LOG1P_EXP => Some(fns::BLOCK_LOG1P_EXP),
+            un::INV_LOGIT => Some(fns::BLOCK_INV_LOGIT),
+            un::LGAMMA => Some(fns::BLOCK_LGAMMA),
+            un::DIGAMMA => Some(fns::BLOCK_DIGAMMA),
+            un::ERFC => Some(fns::BLOCK_ERFC),
+            _ => None,
+        };
+        let forward_overlap = xm.sp == ym.sp && ym.off > xm.off && ym.off < xm.off + n;
+        if n >= 4
+            && n <= i32::MAX as i64
+            && (o.flags & OP_FLAG_MAY_THROW) == 0
+            && !self.mem_has_promoted(xm, n)
+            && !self.mem_has_promoted(ym, n)
+            && !forward_overlap
+        {
+            if let Some(fid) = block_fid {
+                let (xp, xd) = self.addr(xm, Ix::C(0));
+                let src_ptr = if xd == 0 {
+                    xp
+                } else {
+                    self.b.ins().iadd_imm_s(xp, xd as i64)
+                };
+                let (yp, yd) = self.addr(ym, Ix::C(0));
+                let dst_ptr = if yd == 0 {
+                    yp
+                } else {
+                    self.b.ins().iadd_imm_s(yp, yd as i64)
+                };
+                let f = self.fn_ptr(fid);
+                let nb = self.b.ins().iconst(I32, n);
+                self.b
+                    .ins()
+                    .call_indirect(self.sigs.block_un, f, &[src_ptr, dst_ptr, nb]);
+                return Ok(());
+            }
+        }
         self.each(n, &mut |l, i| {
             let v = l.ld(xm, i);
             if checked_log1p {
@@ -7208,6 +7269,119 @@ impl<'a, 'b> Lower<'a, 'b> {
         let c = self.cell(oi, o, dst)?;
         let (xm, ym, sm) = (self.vm(x), self.vm(y), self.vm(seed));
         let ow = (o.flags & OP_FLAG_ADJ_OVERWRITE) != 0;
+        // Vectorized block pullback for `LOG1P_EXP` (slope = inv_logit(x)) and
+        // `LGAMMA` (slope = digamma(x)) on uncompensated `n >= 4` vectors:
+        // computes 64 slopes per C++ call into stack scratch and accumulates
+        // `c[i] = (ow ? 0 : c[i]) + seed[i] * slope[i]` in `F64X2` pairs.
+        let block_slope_fid = match op_ {
+            un::LOG1P_EXP => Some(fns::BLOCK_INV_LOGIT),
+            un::LGAMMA => Some(fns::BLOCK_DIGAMMA),
+            _ => None,
+        };
+        if n >= 4
+            && n <= i32::MAX as i64
+            && self.fold_comp(c).is_none()
+            && !self.mem_has_promoted(xm, n)
+            && !self.mem_has_promoted(sm, n)
+            && !self.mem_has_promoted(c, n)
+        {
+            if let Some(fid) = block_slope_fid {
+                let (xp, xd) = self.addr(xm, Ix::C(0));
+                let x_base = if xd == 0 {
+                    xp
+                } else {
+                    self.b.ins().iadd_imm_s(xp, xd as i64)
+                };
+                let (sp, sd) = self.addr(sm, Ix::C(0));
+                let s_base = if sd == 0 {
+                    sp
+                } else {
+                    self.b.ins().iadd_imm_s(sp, sd as i64)
+                };
+                let (cp, cd) = self.addr(c, Ix::C(0));
+                let c_base = if cd == 0 {
+                    cp
+                } else {
+                    self.b.ins().iadd_imm_s(cp, cd as i64)
+                };
+                let slope_slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    512,
+                    4,
+                ));
+                let slope_ptr = self.b.ins().stack_addr(PTR, slope_slot, 0);
+                let f = self.fn_ptr(fid);
+
+                let emit_accum_chunk = |l: &mut Self,
+                                        base_bytes: Value,
+                                        chunk: i64|
+                 -> Result<(), Fail> {
+                    let x_p = l.b.ins().iadd(x_base, base_bytes);
+                    let s_p = l.b.ins().iadd(s_base, base_bytes);
+                    let c_p = l.b.ins().iadd(c_base, base_bytes);
+                    let nb = l.b.ins().iconst(I32, chunk);
+                    l.b.ins()
+                        .call_indirect(l.sigs.block_un, f, &[x_p, slope_ptr, nb]);
+                    let pairs_bytes = (chunk & !1) * 8;
+                    if pairs_bytes > 0 {
+                        let lim = l.iconst(pairs_bytes);
+                        l.step_loop(lim, 16, &mut |l, boff| {
+                            let Ix::D(boff) = boff else { unreachable!() };
+                            let sp_i = l.b.ins().iadd(s_p, boff);
+                            let sl_i = l.b.ins().iadd(slope_ptr, boff);
+                            let cp_i = l.b.ins().iadd(c_p, boff);
+                            let sv = l.b.ins().load(F64X2, mem().with_aligned(false), sp_i, 0);
+                            let slv = l.b.ins().load(F64X2, mem().with_aligned(true), sl_i, 0);
+                            let d = l.b.ins().fmul(sv, slv);
+                            let out = if ow {
+                                d
+                            } else {
+                                let cur = l.b.ins().load(F64X2, mem().with_aligned(false), cp_i, 0);
+                                l.b.ins().fadd(cur, d)
+                            };
+                            l.b.ins().store(mem().with_aligned(false), out, cp_i, 0);
+                            Ok(())
+                        })?;
+                    }
+                    if (chunk & 1) != 0 {
+                        let last = (chunk - 1) * 8;
+                        let sv =
+                            l.b.ins()
+                                .load(F64, mem().with_aligned(false), s_p, last as i32);
+                        let slv =
+                            l.b.ins()
+                                .load(F64, mem().with_aligned(true), slope_ptr, last as i32);
+                        let d = l.b.ins().fmul(sv, slv);
+                        let out = if ow {
+                            d
+                        } else {
+                            let cur =
+                                l.b.ins()
+                                    .load(F64, mem().with_aligned(false), c_p, last as i32);
+                            l.b.ins().fadd(cur, d)
+                        };
+                        l.b.ins()
+                            .store(mem().with_aligned(false), out, c_p, last as i32);
+                    }
+                    Ok(())
+                };
+
+                let full_bytes = (n / 64) * 512;
+                if full_bytes > 0 {
+                    let lim = self.iconst(full_bytes);
+                    self.step_loop(lim, 512, &mut |l, boff| {
+                        let Ix::D(boff) = boff else { unreachable!() };
+                        emit_accum_chunk(l, boff, 64)
+                    })?;
+                }
+                let rem = n % 64;
+                if rem > 0 {
+                    let rem_off = self.iconst(full_bytes);
+                    emit_accum_chunk(self, rem_off, rem)?;
+                }
+                return Ok(());
+            }
+        }
         // kTwoOverSqrtPi (1.12837916709551257390) rounds to this double.
         const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
         self.each(n, &mut |l, i| {

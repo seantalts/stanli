@@ -5930,3 +5930,114 @@ fn block_simd_check_index_rejects_zero_and_accepts_size() {
     assert_eq!(t_simd.adj[0], 0.0);
     assert!(t_simd.adj[1..].iter().all(|&a| a == 1.0));
 }
+
+/// Standalone vector `op::UNARY` and `adj::UNARY_RULE` dispatch to `BLOCK_*`
+/// callouts for `n >= 4` and match scalar results bit-for-bit (including full
+/// 64-lane chunks plus odd tails, and both accumulate and overwrite modes).
+#[test]
+fn vector_unary_and_unary_rule_block_callout_parity() {
+    use crate::slr1_gen::{adj, OP_FLAG_ADJ_OVERWRITE};
+    let n = 135usize; // 2 full 64-lane chunks + odd 7-element tail
+    let mut table = callouts();
+    extern "C" fn cb_pb(code: u32, x: f64, _y: f64, seed: f64, acc: f64) -> f64 {
+        let slope = match (code & 0xFFFF) as u16 {
+            un::LOG1P_EXP => {
+                if x >= 0.0 {
+                    1.0 / (1.0 + (-x).exp())
+                } else {
+                    let ex = x.exp();
+                    ex / (1.0 + ex)
+                }
+            }
+            un::LGAMMA => x.ln() - 0.5 / x,
+            _ => 0.0,
+        };
+        acc + seed * slope
+    }
+    table[fns::UNARY_PULLBACK as usize] =
+        cb_pb as extern "C" fn(u32, f64, f64, f64, f64) -> f64 as usize;
+
+    let mut data = vec![0.0; 2 * n];
+    for i in 0..n {
+        data[i] = 0.25 + 0.05 * (i as f64); // positive so lgamma stand-in is finite
+        data[n + i] = ((i as f64) - 60.0) * 0.125;
+    }
+
+    for (uop, ow) in [
+        (un::LOG1P_EXP, false),
+        (un::LOG1P_EXP, true),
+        (un::LGAMMA, false),
+        (un::LGAMMA, true),
+    ] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let seed = b.arg(n as i32, n as u32);
+        let y = b.vec(n as i32);
+        b.emit(op::UNARY, uop, 0, &[x], &[y], 0, 0, 0);
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::UNARY_RULE,
+            0,
+            &[x, x, y, seed],
+            &[],
+            0,
+            0,
+            uop as u32,
+        );
+        if ow {
+            let last = b.ops.len() - 1;
+            b.ops[last].flags |= OP_FLAG_ADJ_OVERWRITE;
+        }
+        b.cells(fwd, &[x]);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, 2);
+        let mut tf = TestFrame::new(&b, b.functions[0].n_adj, data.clone(), &table);
+        for (i, slot) in tf.adj.iter_mut().enumerate().take(n) {
+            *slot = 0.5 * (i as f64) - 10.0;
+        }
+        assert_eq!(tf.run(&j, 0), 0);
+
+        let y_off = b.types[y as usize].2 as usize;
+        for i in 0..n {
+            let xv = data[i];
+            let sv = data[n + i];
+            let exp_y = if uop == un::LOG1P_EXP {
+                if xv > 0.0 {
+                    xv + (-xv).exp().ln_1p()
+                } else {
+                    xv.exp().ln_1p()
+                }
+            } else {
+                (xv - 0.5) * xv.ln() - xv
+            };
+            assert_eq!(
+                tf.vals[y_off + i].to_bits(),
+                exp_y.to_bits(),
+                "uop={uop} ow={ow} y[{i}] mismatch"
+            );
+            let init_adj = if ow { 0.0 } else { 0.5 * (i as f64) - 10.0 };
+            let slope = if uop == un::LOG1P_EXP {
+                if xv >= 0.0 {
+                    1.0 / (1.0 + (-xv).exp())
+                } else {
+                    let ex = xv.exp();
+                    ex / (1.0 + ex)
+                }
+            } else {
+                xv.ln() - 0.5 / xv
+            };
+            let exp_adj = if ow {
+                sv * slope
+            } else {
+                init_adj + sv * slope
+            };
+            assert_eq!(
+                tf.adj[i].to_bits(),
+                exp_adj.to_bits(),
+                "uop={uop} ow={ow} adj[{i}] mismatch"
+            );
+        }
+    }
+}

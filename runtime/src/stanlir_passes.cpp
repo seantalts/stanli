@@ -16628,11 +16628,30 @@ int pass_partition_data_select_loops(Module& m, uint32_t fn_idx,
           li.v < I.op_region.size() ? I.op_region[li.v] : RegionId{};
       if (!parent_r.valid()) continue;
 
+      // Check whether the loop indexes any Stage::Gradient vector. When it
+      // does not (e.g., scalar parameter like `bernoulli(theta)`), splitting
+      // lets `pass_fold_target_terms` collapse each partition to O(1), so we
+      // split down to N >= 4. When it does index a gradient vector, splitting
+      // converts contiguous affine SIMD into indirect gather + scatter-add, so
+      // we only split non-empty partitions when heavy transcendental work
+      // drops by at least 25%.
+      bool has_grad_extract = false;
+      for (OpId boi : body.ops) {
+        const Op bop = m.op(boi);
+        if (bop.kind == OpKind::Extract && bop.n_in >= 2 &&
+            stage.of(m.in(bop, 0)).kind == Stage::Gradient) {
+          has_grad_extract = true;
+          break;
+        }
+      }
+      const int64_t min_split_trips = has_grad_extract ? kMinTrips : 4;
+
       // Pick the first candidate that genuinely eliminates at least one heavy
       // transcendental op in at least one arm. Splitting into two loops
-      // requires N >= kMinTrips and at most one throwing arm (so exceptions
-      // are never reordered across arms); folding a 100%-constant predicate
-      // in-place never reorders iterations and needs no gather overhead.
+      // requires N >= min_split_trips and at most one throwing arm (so
+      // exceptions are never reordered across arms); folding a 100%-constant
+      // predicate in-place never reorders iterations and needs no gather
+      // overhead.
       for (ValueId chosen_cond : candidates) {
         if (eval_ops >= kMaxTotalEvals) break;
         const int h_total =
@@ -16647,7 +16666,8 @@ int pass_partition_data_select_loops(Module& m, uint32_t fn_idx,
             count_reachable_throwing_ops(m, I, body_r, chosen_cond, 1);
         const int t_false =
             count_reachable_throwing_ops(m, I, body_r, chosen_cond, 0);
-        const bool can_split = (N >= kMinTrips) && !(t_true > 0 && t_false > 0);
+        const bool can_split =
+            (N >= min_split_trips) && !(t_true > 0 && t_false > 0);
 
         // Build backward slice of `chosen_cond` (outer_ops + inner_ops).
         vector<OpId> outer_ops, inner_ops;
@@ -16739,7 +16759,20 @@ int pass_partition_data_select_loops(Module& m, uint32_t fn_idx,
         }
         if (!eval_ok) continue;
 
-        if (!can_split && !idx_true.empty() && !idx_false.empty()) continue;
+        if (!idx_true.empty() && !idx_false.empty()) {
+          if (!can_split) continue;
+          if (has_grad_extract) {
+            const int64_t unsplit_heavy = N * (int64_t)h_total;
+            const int64_t split_heavy =
+                (int64_t)idx_true.size() * (int64_t)h_true +
+                (int64_t)idx_false.size() * (int64_t)h_false;
+            const int64_t saved_heavy = unsplit_heavy - split_heavy;
+            // Splitting a gradient-vector loop turns contiguous affine SIMD
+            // into indirect gather + scatter-add; require >= 25% reduction in
+            // heavy transcendental ops.
+            if (saved_heavy * 4 < unsplit_heavy) continue;
+          }
+        }
 
         PartitionPlan plan;
         plan.loop_oi = li;

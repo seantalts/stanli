@@ -518,6 +518,41 @@ extern "C" void cb_block_pow(const double* a, const double* b, double* out,
                              int32_t nb) noexcept {
   for (int32_t i = 0; i < nb; ++i) out[i] = std::pow(a[i], b[i]);
 }
+extern "C" void cb_block_log1m(const double* in, double* out,
+                               int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i) out[i] = std::log1p(-in[i]);
+}
+extern "C" void cb_block_lgamma(const double* in, double* out,
+                                int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i) out[i] = std::lgamma(in[i]);
+}
+extern "C" void cb_block_digamma(const double* in, double* out,
+                                 int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i) out[i] = std::log(in[i]) - 0.5 / in[i];
+}
+extern "C" void cb_block_erfc(const double* in, double* out,
+                              int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
+}
+extern "C" void cb_block_log1p_exp(const double* in, double* out,
+                                   int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i) {
+    const double x = in[i];
+    out[i] = x > 0.0 ? x + std::log1p(std::exp(-x)) : std::log1p(std::exp(x));
+  }
+}
+extern "C" void cb_block_inv_logit(const double* in, double* out,
+                                   int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i) {
+    const double x = in[i];
+    if (x >= 0.0) {
+      out[i] = 1.0 / (1.0 + std::exp(-x));
+    } else {
+      const double ex = std::exp(x);
+      out[i] = ex / (1.0 + ex);
+    }
+  }
+}
 
 extern "C" int32_t cb_value_unused(stanli_jit_frame* f) noexcept {
   return store(f, std::make_exception_ptr(std::logic_error("unused")));
@@ -529,7 +564,7 @@ const void* fp(F* f) {
 }
 
 const void* const* test_fns() {
-  static const void* const table[STANLI_JIT_FN_COUNT] = {
+  static const void* const table[] = {
       fp(&cb_call_kernel), fp(&cb_tape_grow), fp(&cb_reject), fp(&cb_print),
       fp(&cb_div_zero), fp(&cb_index_err), fp(&cb_exp), fp(&cb_log),
       fp(&cb_log1p), fp(&cb_expm1), fp(&cb_sin), fp(&cb_cos), fp(&cb_tan),
@@ -546,7 +581,11 @@ const void* const* test_fns() {
       fp(&cb_dot_pullback), fp(&cb_bulk_zero), fp(&cb_bulk_copy),
       fp(&cb_bulk_fill), fp(&cb_bulk_add_adj), fp(&cb_bulk_gather),
       fp(&cb_bulk_scatter_add), fp(&cb_block_log), fp(&cb_block_exp),
-      fp(&cb_block_log1p), fp(&cb_block_pow)};
+      fp(&cb_block_log1p), fp(&cb_block_pow), fp(&cb_block_log1m),
+      fp(&cb_block_lgamma), fp(&cb_block_digamma), fp(&cb_block_erfc),
+      fp(&cb_block_log1p_exp), fp(&cb_block_inv_logit)};
+  static_assert(sizeof(table) / sizeof(table[0]) == STANLI_JIT_FN_COUNT,
+                "test_fns table must cover every STANLI_JIT_FN_* entry");
   return table;
 }
 
