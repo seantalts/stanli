@@ -1585,11 +1585,17 @@ static void check_fused_cdf_edge_cases() {
                              {true, true, true}, {}, 0x7u);
     const auto r_one = testutil::run_one_op(
         OP_LOGISTIC_LCCDF, {{1.0}, {0.2}, {1.5}}, {true, true, true}, {}, 0x7u);
-    expect_eq("logistic_lccdf {-Inf, 1.0} value", r_mix.value, r_one.value);
+    // N=2 uses Eigen block exp/log1p while N=1 uses scalar std::exp/log1p;
+    // on x86_64 SSE2 those paths can differ by 1 ULP on the finite element,
+    // while the -Inf element must still contribute exact 0 gradient.
+    expect_ulp("logistic_lccdf {-Inf, 1.0} value", r_mix.value, r_one.value, 1);
     expect_eq("logistic_lccdf {-Inf, 1.0} dy[0]", r_mix.grad[0], 0.0);
-    expect_eq("logistic_lccdf {-Inf, 1.0} dy[1]", r_mix.grad[1], r_one.grad[0]);
-    expect_eq("logistic_lccdf {-Inf, 1.0} dmu", r_mix.grad[2], r_one.grad[1]);
-    expect_eq("logistic_lccdf {-Inf, 1.0} dsig", r_mix.grad[3], r_one.grad[2]);
+    expect_ulp("logistic_lccdf {-Inf, 1.0} dy[1]", r_mix.grad[1], r_one.grad[0],
+               1);
+    expect_ulp("logistic_lccdf {-Inf, 1.0} dmu", r_mix.grad[2], r_one.grad[1],
+               1);
+    expect_ulp("logistic_lccdf {-Inf, 1.0} dsig", r_mix.grad[3], r_one.grad[2],
+               1);
 
     const auto r_both =
         testutil::run_one_op(OP_LOGISTIC_LCCDF, {{-inf, inf}, {0.0}, {1.0}},
