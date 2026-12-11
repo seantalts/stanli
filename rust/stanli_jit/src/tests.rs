@@ -3889,3 +3889,471 @@ fn for_block_simd_fast_mode_parity() {
         assert_eq!(t2.f.lp, 1.0, "soa={force_soa} fast simd");
     }
 }
+
+/// Marks every For op emitted at or after `from` with FOR_BLOCK.
+fn mark_for_block(b: &mut Builder, from: usize) {
+    use crate::slr1_gen::FOR_BLOCK;
+    for oi in from..b.ops.len() {
+        if b.ops[oi].kind == op::FOR {
+            b.ops[oi].law |= FOR_BLOCK;
+        }
+    }
+}
+
+/// A bit tape of 4096 bits for a frame, so that no push grows it.
+fn give_bit_tape(t: &mut TestFrame, words: &mut [u64]) {
+    t.f.tape_bits = words.as_mut_ptr() as usize;
+    t.f.bit_cap = (words.len() * 64) as i64;
+    t.f.bit_top = 0;
+}
+
+/// R2 Must-Fix #1: a value-producing If carrying IF_PUSH_BIT pushes one
+/// branch bit per trip. Both SIMD schedules must keep it (by running the
+/// scalar loop): 64 trips leave bit_top = 64 and the same bits, and a loop
+/// failing at trip 70 leaves the 71 bits of the scalar loop.
+#[test]
+fn for_block_simd_if_push_bit_keeps_tape() {
+    use crate::slr1_gen::IF_PUSH_BIT;
+    for &force_soa in &[false, true] {
+        for &fail_at in &[None, Some(70usize)] {
+            let n = if fail_at.is_some() { 130usize } else { 64 };
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let x = b.arg(n as i32, 0);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let zero = b.konst(0.0);
+            let half = b.konst(0.5);
+            let one = b.konst(1.0);
+            let msg = b.messages.len() as u32;
+            b.messages.push(b"neg lane".to_vec());
+            let from = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                if force_soa {
+                    let _l = b.unary(un::LOG, one);
+                }
+                let cond = b.cmp(C_GT, xi, half);
+                let sel = b.if_else(cond, 1, |_| vec![xi], |_| vec![zero]);
+                b.ops.last_mut().unwrap().law |= IF_PUSH_BIT;
+                b.target_add(sel[0]);
+                let bad = b.cmp(cmp::LT, xi, zero);
+                b.if_else(
+                    bad,
+                    0,
+                    |b| {
+                        b.emit(op::REJECT, 0, 0, &[xi], &[], 0, 0, msg);
+                        vec![]
+                    },
+                    |_| vec![],
+                );
+                vec![]
+            });
+            mark_for_block(&mut b, from);
+            b.entries[0] = fwd;
+            let mut data: Vec<f64> = (0..n).map(|k| 0.1 + 0.02 * (k as f64)).collect();
+            if let Some(f) = fail_at {
+                data[f] = -1.0;
+            }
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+            let mut w0 = vec![0u64; 64];
+            let mut w2 = vec![0u64; 64];
+            let mut t0 = TestFrame::new(&b, 0, data.clone(), &table);
+            let mut t2 = TestFrame::new(&b, 0, data, &table);
+            give_bit_tape(&mut t0, &mut w0);
+            give_bit_tape(&mut t2, &mut w2);
+            let want_rc = i32::from(fail_at.is_some());
+            assert_eq!(t0.run(&j0, 0), want_rc);
+            assert_eq!(t2.run(&j2, 0), want_rc);
+            let want_bits = fail_at.map_or(64, |f| f as i64 + 1);
+            let tag = format!("soa={force_soa} fail={fail_at:?}");
+            assert_eq!(t0.f.bit_top, want_bits, "{tag}: scalar bit_top");
+            assert_eq!(t2.f.bit_top, want_bits, "{tag}: simd bit_top");
+            assert_eq!(w0, w2, "{tag}: bits");
+            assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "{tag}: lp");
+        }
+    }
+}
+
+/// R2 Must-Fix #2: an outer AdjAccum::Whole carrying OP_FLAG_ADJ_OVERWRITE
+/// stores instead of adding: overwriting with 1 over 64 trips leaves 1, not
+/// 64, in both SIMD schedules.
+#[test]
+fn for_block_simd_adj_overwrite_outer() {
+    use crate::slr1_gen::OP_FLAG_ADJ_OVERWRITE;
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let acc = b.arg(1, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, _iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[acc, one], &[], 0, 0, 0);
+            b.ops.last_mut().unwrap().flags |= OP_FLAG_ADJ_OVERWRITE;
+            vec![]
+        });
+        b.cells(fwd, &[acc]);
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, vec![0.0], &table);
+        let mut t2 = TestFrame::new(&b, n_adj, vec![0.0], &table);
+        t0.adj[0] = 5.0;
+        t2.adj[0] = 5.0;
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.adj[0], 1.0, "soa={force_soa} scalar");
+        assert_eq!(t2.adj[0], 1.0, "soa={force_soa} simd");
+    }
+}
+
+/// R2 Must-Fix #2: a body-local cell first written by an overwriting
+/// AdjAccum::Whole (no AdjZero) must hold exactly that value: the SoA
+/// schedule must not add it to an uninitialized tile. lp = sum(1 + x[i]).
+#[test]
+fn for_block_simd_adj_overwrite_local_cell() {
+    use crate::slr1_gen::OP_FLAG_ADJ_OVERWRITE;
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let two = b.konst(2.0);
+        let from = b.ops.len();
+        let mut cell_vs = vec![];
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let z = b.binary(B_MUL, xi, two);
+            cell_vs.push(z);
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[z, one], &[], 0, 0, 0);
+            b.ops.last_mut().unwrap().flags |= OP_FLAG_ADJ_OVERWRITE;
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[z, xi], &[], 0, 0, 0);
+            let dz = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[z], &[dz], 0, 0, 0);
+            b.target_add(dz);
+            vec![]
+        });
+        b.cells(fwd, &cell_vs);
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let data: Vec<f64> = (0..n).map(|k| 0.25 * (k as f64)).collect();
+        let want: f64 = data.iter().fold(0.0, |s, &v| s + (1.0 + v));
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.adj.fill(f64::NAN);
+        t2.adj.fill(f64::NAN);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.f.lp, want, "soa={force_soa} scalar");
+        assert_eq!(t2.f.lp.to_bits(), want.to_bits(), "soa={force_soa} simd");
+    }
+}
+
+/// R2 Must-Fix #4: a SelectRoute whose route is not taken writes nothing in
+/// scalar code, so an adjoint of -0.0 stays -0.0 (bit-exact), both for an
+/// outer shadow cell and for a body-local cell (observed through 1/d = -inf).
+#[test]
+fn for_block_simd_select_route_keeps_negative_zero() {
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let acc = b.arg(1, n as u32);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let zero = b.konst(0.0);
+        let nzero = b.konst(-0.0);
+        let from = b.ops.len();
+        let mut cell_vs = vec![acc];
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            // x is positive, so the route (taken when x < 0) never is.
+            let cond = b.cmp(cmp::LT, xi, zero);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::SELECT_ROUTE,
+                0,
+                &[acc, cond, xi],
+                &[],
+                0,
+                0,
+                1,
+            );
+            let z = b.binary(B_MUL, xi, one);
+            cell_vs.push(z);
+            b.emit(op::ADJ_ACCUM, adj::ASSIGN, 0, &[z, nzero], &[], 0, 0, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::SELECT_ROUTE,
+                0,
+                &[z, cond, xi],
+                &[],
+                0,
+                0,
+                1,
+            );
+            let dz = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[z], &[dz], 0, 0, 0);
+            let inv = b.unary(U_INV, dz);
+            b.target_add(inv);
+            vec![]
+        });
+        b.cells(fwd, &cell_vs);
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let mut data: Vec<f64> = (0..n).map(|k| 1.0 + (k as f64)).collect();
+        data.push(0.0);
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.adj[0] = -0.0;
+        t2.adj[0] = -0.0;
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        let tag = format!("soa={force_soa}");
+        assert_eq!(
+            t0.adj[0].to_bits(),
+            (-0.0f64).to_bits(),
+            "{tag}: scalar outer"
+        );
+        assert_eq!(
+            t2.adj[0].to_bits(),
+            (-0.0f64).to_bits(),
+            "{tag}: simd outer"
+        );
+        assert_eq!(t0.f.lp, f64::NEG_INFINITY, "{tag}: scalar local");
+        assert_eq!(t2.f.lp, f64::NEG_INFINITY, "{tag}: simd local");
+    }
+}
+
+/// R2 Must-Fix #3: log/exp/log1p of a scalar from outside the body compute
+/// scalar libm once (as the interpreter does, lane by lane), not block math
+/// on a broadcast tile, so the sum of 64 trips matches the scalar loop.
+#[test]
+fn for_block_simd_outer_scalar_block_math() {
+    for &sub in &[un::LOG, un::EXP, un::LOG1P] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let s = b.arg(1, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, _iv, _| {
+            let l = b.unary(sub, s);
+            b.target_add(l);
+            vec![]
+        });
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let mut t0 = TestFrame::new(&b, 0, vec![0.02096], &table);
+        let mut t2 = TestFrame::new(&b, 0, vec![0.02096], &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.f.lp.to_bits(), t2.f.lp.to_bits(), "sub={sub}");
+    }
+}
+
+/// R2 Should-Fix (#3 coverage): ISub, IMul, INeg and an affine IV offset
+/// that wraps (iv + i32::MAX) use wrapping i32 arithmetic in both schedules.
+#[test]
+fn for_block_simd_int_wrapping_all_ops() {
+    let n = 64usize;
+    let imax = i32::MAX;
+    let imin = i32::MIN;
+    let want_sub = 64.0 * f64::from(imin.wrapping_sub(1));
+    let want_mul = 64.0 * f64::from(imax.wrapping_mul(2));
+    let want_neg = 64.0 * f64::from(imin.wrapping_neg());
+    let want_aff: f64 = (0..n as i32).map(|i| f64::from(i.wrapping_add(imax))).sum();
+    for &force_soa in &[false, true] {
+        for (case, want) in [
+            ("isub", want_sub),
+            ("imul", want_mul),
+            ("ineg", want_neg),
+            ("affine", want_aff),
+        ] {
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let kmax = b.konst(f64::from(imax));
+            let kmin = b.konst(f64::from(imin));
+            let one = b.konst(1.0);
+            let two = b.konst(2.0);
+            let from = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                if force_soa {
+                    let _l = b.unary(un::LOG, one);
+                }
+                let v = match case {
+                    "isub" => b.binary(B_ISUB, kmin, one),
+                    "imul" => b.binary(B_IMUL, kmax, two),
+                    "ineg" => b.unary(un::INEG, kmin),
+                    _ => {
+                        let c = b.konst(f64::from(imax));
+                        b.binary(B_IADD, iv, c)
+                    }
+                };
+                b.target_add(v);
+                vec![]
+            });
+            mark_for_block(&mut b, from);
+            b.entries[0] = fwd;
+            let slr = b.serialize(&offsets());
+            let table = callouts();
+            let j0 = jit(&slr, 0);
+            let j2 = jit(&slr, 2);
+            let mut t0 = TestFrame::new(&b, 0, vec![], &table);
+            let mut t2 = TestFrame::new(&b, 0, vec![], &table);
+            assert_eq!(t0.run(&j0, 0), 0);
+            assert_eq!(t2.run(&j2, 0), 0);
+            let tag = format!("soa={force_soa} case={case}");
+            assert_eq!(t0.f.lp, want, "{tag}: scalar");
+            assert_eq!(t2.f.lp.to_bits(), want.to_bits(), "{tag}: simd");
+        }
+    }
+}
+
+/// R2 Should-Fix (#4 coverage): two body values sharing one adjoint cell
+/// (local-cell alias) accumulate into one cell: 1 + 2 per trip, so the
+/// sum of the adjoint reads over 64 trips is 192.
+#[test]
+fn for_block_simd_aliased_local_cells() {
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let two = b.konst(2.0);
+        let from = b.ops.len();
+        let mut zs = (0, 0);
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let z1 = b.binary(B_MUL, xi, one);
+            let z2 = b.binary(B_MUL, xi, two);
+            zs = (z1, z2);
+            b.emit(op::ADJ_ZERO, 0, 0, &[z1], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[z1, one], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[z2, two], &[], 0, 0, 0);
+            let d = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[z1], &[d], 0, 0, 0);
+            b.target_add(d);
+            vec![]
+        });
+        b.cells(fwd, &[zs.0, zs.1]);
+        // Both values share cell 0 (one storage offset).
+        b.functions[fwd as usize].val_to_cell[zs.1 as usize] = 0;
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let data: Vec<f64> = (0..n).map(|k| k as f64).collect();
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t0.f.lp, 192.0, "soa={force_soa} scalar");
+        assert_eq!(t2.f.lp, 192.0, "soa={force_soa} simd");
+    }
+}
+
+/// R2 Should-Fix (#4 coverage): two AdjAccum::Index writes to overlapping
+/// slices of one outer vector at different offsets (g[i] and g[i + 1]) form
+/// a cross-trip dependency, so SIMD must keep the scalar order of additions:
+/// g[k] gets 1.0 from trip k - 1 and then 1e16 from trip k.
+#[test]
+fn for_block_simd_overlapping_index_dsts() {
+    for &force_soa in &[false, true] {
+        let n = 64usize;
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let g = b.arg(n as i32 + 1, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let big = b.konst(1e16);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let c1 = b.konst(1.0);
+            let next = b.binary(B_IADD, iv, c1);
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[g, big, iv], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[g, one, next], &[], 0, 0, 0);
+            vec![]
+        });
+        b.cells(fwd, &[g]);
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let data = vec![0.0; n + 1];
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.adj.fill(1.0);
+        t2.adj.fill(1.0);
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        // Scalar order: (1 + 1) + 1e16 = 1e16 + 2 for k in 1..n.
+        assert_eq!(t0.adj[5], 1e16 + 2.0, "soa={force_soa} scalar");
+        for k in 0..=n {
+            assert_eq!(
+                t0.adj[k].to_bits(),
+                t2.adj[k].to_bits(),
+                "soa={force_soa} adj[{k}] {} vs {}",
+                t0.adj[k],
+                t2.adj[k]
+            );
+        }
+    }
+}

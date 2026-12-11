@@ -963,6 +963,7 @@ fn build(
             tape_used: false,
             ghost: false,
             peel: target.peel,
+            block_simd: target.peel,
             reserved_ahead: false,
             foreign: None,
             guarded: false,
@@ -2099,6 +2100,10 @@ struct Lower<'a, 'b> {
     ghost: bool,
     /// Whether peeling and lazy Selects are on (see `Target::peel`).
     peel: bool,
+    /// Whether FOR_BLOCK loops may run as SIMD blocks (opt levels above 0).
+    /// Unlike `peel` it stays on inside a guarded loop copy, so the choice
+    /// matches the interpreter's on every path.
+    block_simd: bool,
     /// Integer constants in slots that this function never writes, found
     /// on first need (see `foreign_consts`).
     foreign: Option<HashMap<i64, i64>>,
@@ -6362,7 +6367,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         } else if (o.law & FOR_BLOCK) != 0
             && (o.law & LOOP_PUSH_TRIP) == 0
             && carried.is_empty()
-            && self.peel
+            && self.block_simd
             && self.try_lower_for_block(oi, o, body, args[0], lo, trip, lr, hr, iv_range)?
         {
             // Lowered as SIMD F64X2 (register-fused or 64-lane SoA) + scalar epilogue.
@@ -7607,7 +7612,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         hr: (i64, i64),
         iv_range: (i64, i64),
     ) -> Result<bool, Fail> {
-        let Some(plan) = self.analyze_block_simd(body, iv_val, iv_range) else {
+        let Some(plan) = self.analyze_block_simd(body, iv_val) else {
             return Ok(false);
         };
         if !plan.has_block_callout && !plan.has_indirect_extract && !plan.has_check_index {
@@ -8622,7 +8627,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                                 FloatCC::Equal
                             };
                             let m = self.b.ins().fcmp(cc, cv, vzero);
-                            let d = self.simd_bitselect(m, sv, vzero);
+                            // A lane whose route is not taken adds -0.0, which
+                            // leaves every cell value's bits (scalar code
+                            // does not write it at all).
+                            let nz = self.fconst(-0.0);
+                            let vnz = self.b.ins().splat(F64X2, nz);
+                            let d = self.simd_bitselect(m, sv, vnz);
                             add_dst(&mut self.b, rcells, iter_shadows, 0, dst_off, d, false);
                         }
                         adj::INDEX => {
@@ -9144,6 +9154,30 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let y = self.m.output(&o, 0);
                     let dst_ptr = self.b.ins().stack_addr(PTR, val_slots[&y], 0);
                     match o.sub {
+                        un::LOG | un::EXP | un::LOG1P
+                            if !val_slots.contains_key(&x) && !plan.const_vals.contains_key(&x) =>
+                        {
+                            // An operand from outside the body is one scalar:
+                            // the interpreter computes it lane by lane with
+                            // scalar libm (its op is not block-local), so call
+                            // scalar libm once and broadcast the result.
+                            let fid = match o.sub {
+                                un::LOG => fns::LOG,
+                                un::EXP => fns::EXP,
+                                _ => fns::LOG1P,
+                            };
+                            let vm = self.vm(x);
+                            let xs = self.ld(vm, Ix::C(0));
+                            let ys = self.call_un(fid, xs);
+                            let yv = self.b.ins().splat(F64X2, ys);
+                            self.step_loop(n512, 32, &mut |l, boff| {
+                                let Ix::D(boff) = boff else { unreachable!() };
+                                let dp = l.b.ins().iadd(dst_ptr, boff);
+                                l.b.ins().store(mem().with_aligned(true), yv, dp, 0);
+                                l.b.ins().store(mem().with_aligned(true), yv, dp, 16);
+                                Ok(())
+                            })?;
+                        }
                         un::LOG | un::EXP | un::LOG1P => {
                             let src_ptr =
                                 self.block_simd_materialize(x, plan, val_slots, scratch_a)?;
@@ -9707,6 +9741,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let take_true = o.aux != 0;
                 let zero_v = self.fconst(0.0);
                 let zero_x2 = self.b.ins().splat(F64X2, zero_v);
+                // A lane whose route is not taken adds -0.0, which leaves every
+                // cell value's bits (scalar code does not write it at all).
+                let nz_v = self.fconst(-0.0);
+                let nz_x2 = self.b.ins().splat(F64X2, nz_v);
                 let cc = if take_true {
                     FloatCC::NotEqual
                 } else {
@@ -9718,7 +9756,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let cv = l.block_simd_load_x2(sc, boff, disp);
                         let sv = l.block_simd_load_x2(ss, boff, disp);
                         let m = l.b.ins().fcmp(cc, cv, zero_x2);
-                        let d = l.simd_bitselect(m, sv, zero_x2);
+                        let d = l.simd_bitselect(m, sv, nz_x2);
                         let p = l.b.ins().iadd(cp, boff);
                         let cur = l.b.ins().load(F64X2, mem().with_aligned(true), p, disp);
                         let out = l.b.ins().fadd(cur, d);
@@ -10023,12 +10061,14 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(())
     }
 
-    fn analyze_block_simd(
-        &self,
-        body: u32,
-        iv_val: u32,
-        iv_range: (i64, i64),
-    ) -> Option<BlockSimdPlan> {
+    /// Decides whether a `FOR_BLOCK` body runs as SIMD blocks. The decision
+    /// must equal the interpreter's `block_simd_eligible`
+    /// (runtime/src/stanlir_interp.cpp), which picks `stdlib::block_*` math
+    /// for full blocks under the same rules, so that both engines give the
+    /// same bits. The only extra refusals here (Fma without a native or
+    /// contracted form, ToI32 without native rounding) occur only on x86-64
+    /// builds without AVX2, where `block_*` math is libm lane by lane anyway.
+    fn analyze_block_simd(&self, body: u32, iv_val: u32) -> Option<BlockSimdPlan> {
         let ops = &self.m.regions[body as usize].ops;
         if ops.is_empty() || ops.len() > 256 {
             return None;
@@ -10051,12 +10091,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         let mut shadow_comp_off: HashMap<i64, Option<i64>> = HashMap::default();
         let mut index_ranges: Vec<(i64, i64, i64)> = Vec::new();
 
+        // An affine offset constant must be an exact i32: the scalar loop
+        // converts it to i32, and i32 addition is exact modulo 2^32, so an
+        // in-bounds (non-negative, < 2^31) affine index equals the scalar one.
         let is_exact_int = |c: f64| -> Option<i64> {
-            if c.is_finite()
-                && c == c.trunc()
-                && c >= -(1i64 << 50) as f64
-                && c <= (1i64 << 50) as f64
-            {
+            if c.is_finite() && c == c.trunc() && c >= i32::MIN as f64 && c <= i32::MAX as f64 {
                 Some(c as i64)
             } else {
                 None
@@ -10357,54 +10396,37 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if o.sub == bin::POW {
                         plan.has_block_callout = true;
                     }
-                    // Track affine IV offsets for contiguous Extract / AdjAccum::Index,
-                    // only when iv_range + new_off cannot wrap i32.
-                    let fits_i32 = |new_off: i64| -> bool {
-                        iv_range
-                            .0
-                            .checked_add(new_off)
-                            .is_some_and(|v| v >= i32::MIN as i64 && v <= i32::MAX as i64)
-                            && iv_range
-                                .1
-                                .checked_add(new_off)
-                                .is_some_and(|v| v >= i32::MIN as i64 && v <= i32::MAX as i64)
-                    };
+                    // Track affine IV offsets for contiguous Extract / AdjAccum::Index.
+                    // The offset does not depend on the static IV range (the
+                    // interpreter's block_simd_eligible cannot see it): every
+                    // contiguous access is bounds-checked in i64 at run time
+                    // against a length of at most i32::MAX, so a lane whose
+                    // i32 index would wrap fails the check and runs the scalar
+                    // loop instead.
                     let mut is_aff = false;
                     if o.sub == bin::IADD {
                         if let (Some(&off), Some(&c)) =
                             (plan.affine_iv.get(&a), plan.const_vals.get(&b))
                         {
-                            if let Some(ci) = is_exact_int(c) {
-                                if let Some(no) = off.checked_add(ci) {
-                                    if fits_i32(no) {
-                                        plan.affine_iv.insert(y, no);
-                                        is_aff = true;
-                                    }
-                                }
+                            if let Some(no) = is_exact_int(c).and_then(|ci| off.checked_add(ci)) {
+                                plan.affine_iv.insert(y, no);
+                                is_aff = true;
                             }
                         } else if let (Some(&c), Some(&off)) =
                             (plan.const_vals.get(&a), plan.affine_iv.get(&b))
                         {
-                            if let Some(ci) = is_exact_int(c) {
-                                if let Some(no) = off.checked_add(ci) {
-                                    if fits_i32(no) {
-                                        plan.affine_iv.insert(y, no);
-                                        is_aff = true;
-                                    }
-                                }
+                            if let Some(no) = is_exact_int(c).and_then(|ci| off.checked_add(ci)) {
+                                plan.affine_iv.insert(y, no);
+                                is_aff = true;
                             }
                         }
                     } else if o.sub == bin::ISUB {
                         if let (Some(&off), Some(&c)) =
                             (plan.affine_iv.get(&a), plan.const_vals.get(&b))
                         {
-                            if let Some(ci) = is_exact_int(c) {
-                                if let Some(no) = off.checked_sub(ci) {
-                                    if fits_i32(no) {
-                                        plan.affine_iv.insert(y, no);
-                                        is_aff = true;
-                                    }
-                                }
+                            if let Some(no) = is_exact_int(c).and_then(|ci| off.checked_sub(ci)) {
+                                plan.affine_iv.insert(y, no);
+                                is_aff = true;
                             }
                         }
                     }
@@ -10504,6 +10526,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if body_vals.contains(&base) || self.len(idx) != 1 || self.len(y) != 1 {
                         return None;
                     }
+                    // Contiguous accesses are checked in i64 against the length,
+                    // which must keep every in-bounds index inside i32.
+                    if self.len(base) > i32::MAX as i64 {
+                        return None;
+                    }
                     if let Some(&off) = plan.affine_iv.get(&idx) {
                         plan.contig_checks.push((base, off));
                     } else {
@@ -10532,7 +10559,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                     plan.val_tiles.push(y);
                 }
                 op::IF => {
-                    if o.n_in != 1 || o.n_regions != 2 {
+                    // A branch bit pushed per trip is a tape effect that the
+                    // SIMD schedules do not reproduce.
+                    if o.n_in != 1 || o.n_regions != 2 || o.law & IF_PUSH_BIT != 0 {
                         return None;
                     }
                     let cond = self.m.input(o, 0);
@@ -10618,6 +10647,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     plan.uses_adj = true;
                 }
                 op::ADJ_ACCUM => {
+                    // An overwriting write (kAdjOverwrite) stores instead of
+                    // adding; the SIMD schedules only add.
+                    if o.flags & OP_FLAG_ADJ_OVERWRITE != 0 {
+                        return None;
+                    }
                     plan.uses_adj = true;
                     work_count += 1;
                     let comp = o.flags & K_COMPENSATED != 0;
@@ -10690,7 +10724,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                             let (dst, val, idx) =
                                 (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
                             let dst_off = self.adj_offset(dst)?;
-                            if self.len(dst) <= 1 || self.len(idx) != 1 || self.len(val) != 1 {
+                            if self.len(dst) <= 1
+                                || self.len(dst) > i32::MAX as i64
+                                || self.len(idx) != 1
+                                || self.len(val) != 1
+                            {
                                 return None;
                             }
                             if val == iv_val {
@@ -10832,8 +10870,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         if iv_used_non_affine {
             plan.val_tiles.push(iv_val);
         }
-        // Check stack budget (<= MAX_STACK_BUF / 2).
-        let n_tiles = plan.val_tiles.len() + plan.cell_tiles.len() + plan.shadow_writes.len() + 2;
+        // Stack budget (<= MAX_STACK_BUF / 2): the value tiles other than the
+        // IV, one for the IV whether or not it is used, the body-local cells,
+        // the shadows and two scratch tiles. The interpreter counts the same.
+        let n_vals = plan.val_tiles.iter().filter(|&&v| v != iv_val).count();
+        let n_tiles = n_vals + 1 + plan.cell_tiles.len() + plan.shadow_writes.len() + 2;
         if (n_tiles as i64) * 512 > MAX_STACK_BUF / 2 {
             return None;
         }

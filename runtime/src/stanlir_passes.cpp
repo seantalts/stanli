@@ -781,6 +781,25 @@ vector<ValueId> all_reads(const Module& m, const Op& op) {
 // ---------------------------------------------------------------------------
 // Proofs that an op cannot throw
 
+// A Gather or ScatterAdd whose constant indices are all in range.
+bool gather_indices_in_range(const Module& m, const FnInfo& I, const Op& op) {
+  const ValueId idx = m.in(op, 1);
+  const int64_t size =
+      op.kind == OpKind::Gather ? len(m, m.in(op, 0)) : len(m, m.out(op, 0));
+  const double* p = const_data(m, I, idx);
+  if (!p) return false;
+  bool ok = true;
+  for (int64_t k = 0, n = len(m, idx); ok && k < n; ++k)
+    ok = p[k] == std::trunc(p[k]) && p[k] >= 0 && p[k] < size;
+  if (op.kind == OpKind::Gather && (op.law & kGatherRun))
+    ok = ok && p[0] + (double)len(m, m.out(op, 0)) <= (double)size;
+  if (op.kind == OpKind::ScatterAdd) {
+    const int64_t lv = len(m, m.in(op, 2));
+    ok = ok && (lv == 1 || lv >= len(m, idx));
+  }
+  return ok;
+}
+
 int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
   const FnInfo I = analyze(m, fn_idx, false);
   vector<uint8_t> drop(m.num_ops(), 0);
@@ -838,22 +857,8 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
       }
       case OpKind::Gather:
       case OpKind::ScatterAdd: {
-        if (!(op.flags & kMayThrow)) break;
-        const ValueId idx = m.in(op, 1);
-        const int64_t size = op.kind == OpKind::Gather ? len(m, m.in(op, 0))
-                                                       : len(m, m.out(op, 0));
-        const double* p = const_data(m, I, idx);
-        if (!p) break;
-        bool ok = true;
-        for (int64_t k = 0, n = len(m, idx); ok && k < n; ++k)
-          ok = p[k] == std::trunc(p[k]) && p[k] >= 0 && p[k] < size;
-        if (op.kind == OpKind::Gather && (op.law & kGatherRun))
-          ok = ok && p[0] + (double)len(m, m.out(op, 0)) <= (double)size;
-        if (op.kind == OpKind::ScatterAdd) {
-          const int64_t lv = len(m, m.in(op, 2));
-          ok = ok && (lv == 1 || lv >= len(m, idx));
-        }
-        if (!ok) break;
+        if (!(op.flags & kMayThrow) || !gather_indices_in_range(m, I, op))
+          break;
         m.clear_op_flags(oi, kMayThrow);
         ++changed;
         break;
@@ -12200,6 +12205,25 @@ void inline_reject(Builder& b, MessageError err,
 
 #include "../stdlib/gen/stdlib_inline.inc"
 
+// Where a standard-library density runs its argument checks relative to its
+// early returns (optable.hpp STANLI_STDLIB_DENSITY_ARGS); First when the
+// table has no row for it.
+StdlibChecks stdlib_checks_of(uint16_t opcode) {
+  const char* fn = nullptr;
+  switch (opcode) {
+#define STANLI_CHECKS_FN(code, name, ...) \
+  case code:                              \
+    fn = #name;                           \
+    break;
+    STANLI_SCALAR_DENSITY_LIST(STANLI_CHECKS_FN)
+#undef STANLI_CHECKS_FN
+    default:
+      break;
+  }
+  const StdlibDensityArgs* row = fn ? stdlib_args(fn) : nullptr;
+  return row ? row->checks : StdlibChecks::First;
+}
+
 }  // namespace
 
 int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
@@ -12552,7 +12576,12 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
   auto is_fusible_cone_op = [&](const Op& op, int64_t N,
                                 bool allow_gather) -> bool {
     if (op.n_out != 1 || op.n_regions != 0) return false;
-    if ((op.flags & (kEffect | kKeepUnread | kMayThrow)) != 0) return false;
+    if ((op.flags & (kEffect | kKeepUnread)) != 0) return false;
+    // A gather that a Builder made carries kMayThrow until prove_no_throw
+    // runs; constant in-range indices prove it here too.
+    if ((op.flags & kMayThrow) != 0 &&
+        (op.kind != OpKind::Gather || !gather_indices_in_range(m, I, op)))
+      return false;
     const ValueId out_v = m.out(op, 0);
     if (m.type(out_v).size_class != SizeClass::Static ||
         m.type(out_v).size() != N)
@@ -12699,6 +12728,14 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
       DensityCheckSpec spec;
       if (!density_check_spec(site.opcode, spec)) continue;
 
+      // A density whose checks run after its propto early return (AfterBoth)
+      // returns 0 without validating when propto has no active argument; the
+      // fused pre-passes would validate anyway, so leave it unfused.
+      const DensityMode site_mode = DensityMode::of(site.variant);
+      if (site_mode.propto && site_mode.active == 0 &&
+          stdlib_checks_of(site.opcode) == StdlibChecks::AfterBoth)
+        continue;
+
       // Determine N > 1 from inputs; reject if any input has size 0 or
       // mismatched size or suppressed adjoint flow.
       int64_t N = 0;
@@ -12829,10 +12866,20 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
       }
       // In Default mode with N >= kFoldMinTerms (256), OP_NORMAL_LPDF and
       // OP_STD_NORMAL_LPDF have hand-fused pairwise-sum C++ kernels that avoid
-      // serial kCompensated two-sum chains. Measured on kidscore_momiq (N=434,
-      // 2-op linear predictor cone): fusing dropped speed to 0.44x vs the
-      // hand-fused kernel, whereas requiring >= 3 non-broadcast cone ops
-      // restores 1.00x parity while still fusing larger cones.
+      // serial kCompensated two-sum chains, so cones of fewer than 3
+      // non-broadcast ops stay with them. Measured on kidscore_momiq (N=434,
+      // 2-op linear predictor cone) on the Linux box (i9-13900K, Ubuntu 24.04,
+      // kernel 7.0.0-38, g++ 13.3.0 Release, rustc 1.100.1) with the command
+      // that bin/abba.sh runs in slot mode,
+      //   python3 bin/abba.py --slot --rounds 3 base-pre/build-rel/bench_grad
+      //     wt-orch-w5/build-rel/bench_grad kidscore_momiq <9 other models>
+      // against base-pre 5a5af0e99: without the cutoff (2c5ac0f710a3, the
+      // Linux commit of da48393a3) 2.598 us, 0.436x; with it (620569850a79,
+      // the Linux commit of 37d1ab411) 1.182 us, 0.959x, and 1.086x against
+      // base-main 0a3c404b0. Results on the Linux box in
+      // ~/claude/stanli-lir/runs/20261210-234018-52127.json (without) and
+      // runs/20261210-234459-53142.json, runs/20261210-234630-53504.json
+      // (with).
       const int min_cone =
           (opt.fp_mode == FpMode::Default && N >= kFoldMinTerms &&
            (site.opcode == OP_NORMAL_LPDF || site.opcode == OP_STD_NORMAL_LPDF))
@@ -12899,7 +12946,7 @@ int pass_fuse_producer_density(Module& m, uint32_t fn_idx,
                 b.emit(OpKind::Ternary, cop.sub,
                        {get_scalar(m.in(cop, 0)), get_scalar(m.in(cop, 1)),
                         get_scalar(m.in(cop, 2))},
-                       {new_y}, cop.aux);
+                       {new_y}, cop.aux, cop.law, cop.flags);
                 break;
               }
               case OpKind::Cmp:

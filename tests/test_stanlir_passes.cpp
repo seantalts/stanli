@@ -7089,9 +7089,185 @@ void test_fuse_producer_density() {
     PassOptions po;
     const int fused = pass_fuse_producer_density(opt.m, opt.fn, po);
     expect_count("cmp_select_gather cone fused", fused, 1);
+    // The gather itself must join the cone: its constant indices are in
+    // range, so it cannot throw and becomes a per-lane Extract.
+    expect_count("cmp_select_gather leaves no Gather",
+                 count(opt, OpKind::Gather), 0);
     pass_inline_stdlib_densities(opt.m, opt.fn, po);
     check_parity("fuse_producer_density cmp_select_gather", base, opt,
                  {{-0.5, 0.3, -0.2, 0.8, 0.4}}, 1e-12, true);
+  }
+
+  // 6b) A gather whose constant index can be out of range keeps its throw and
+  //     stays outside the cone.
+  {
+    constexpr int M = 16;
+    Prog p = build([&](Builder& b) {
+      const ValueId theta = b.param(Type::vec(4));
+      std::vector<int32_t> idx_v(M);
+      for (int i = 0; i < M; ++i) idx_v[i] = i % 5;
+      const ValueId g = b.gather(theta, b.constant_ivec(idx_v));
+      const ValueId mu = b.unary(UnaryOp::Exp, g);
+      const ValueId y = b.data(Type::vec(M), 0);
+      KernelSite ks;
+      const DensityMode dm{0b010, false, false};
+      if (!bind_kernel_site(OP_NORMAL_LPDF, dm.byte(), {M, M, 1}, 1, {},
+                            nullptr, &ks))
+        throw std::logic_error("missing OP_NORMAL_LPDF kernel");
+      ks.adjoint_mask = dm.active;
+      const uint32_t sid = b.add_site(std::move(ks));
+      b.target_add(
+          b.call_kernel(sid, {y, mu, b.constant(1.0)}, {Type::scalar()})[0]);
+    });
+    p.m.data_pool.assign(M, 0.5);
+    PassOptions po;
+    pass_fuse_producer_density(p.m, p.fn, po);
+    expect_count(
+        "out-of-range gather stays outside the cone",
+        count_in(p.m, p.m.functions[p.fn].body, OpKind::Gather, -1, false), 1);
+  }
+
+  // 7) cauchy_lpdf runs its argument checks after its propto early return:
+  //    with propto and no active argument it returns 0 without validating.
+  //    An inactive producer computing 0/0 must not turn that into a reject.
+  {
+    constexpr int M = 8;
+    Prog base = build([&](Builder& b) {
+      const ValueId p = b.param(Type::scalar());
+      const ValueId num = b.data(Type::vec(M), 0);
+      const ValueId den = b.data(Type::vec(M), M);
+      const ValueId y = b.data(Type::vec(M), 2 * M);
+      const ValueId mu = b.binary(BinaryOp::Div, num, den);
+      KernelSite ks;
+      const DensityMode dm{0, false, true};
+      if (!bind_kernel_site(OP_CAUCHY_LPDF, dm.byte(), {M, M, 1}, 1, {},
+                            nullptr, &ks))
+        throw std::logic_error("missing OP_CAUCHY_LPDF kernel");
+      ks.adjoint_mask = dm.active;
+      const uint32_t sid = b.add_site(std::move(ks));
+      b.target_add(
+          b.call_kernel(sid, {y, mu, b.constant(1.0)}, {Type::scalar()})[0]);
+      b.target_add(p);
+    });
+    std::vector<double> d(3 * M, 1.0);
+    d[2] = 0.0;      // num[2]
+    d[M + 2] = 0.0;  // den[2]: mu[2] = 0/0 = NaN
+    base.m.data_pool = d;
+    Prog opt = base;
+    PassOptions po;
+    expect_count("cauchy propto inactive declines fusion",
+                 pass_fuse_producer_density(opt.m, opt.fn, po), 0);
+    auto c = compile(base);
+    const Outcome o = evaluate(*c, {0.25});
+    expect_true(
+        "cauchy propto inactive unfused does not reject (" + o.error + ")",
+        !o.threw);
+    expect_true("cauchy propto inactive lp == 0.25", o.lp == 0.25);
+    check_parity("fuse_producer_density cauchy propto inactive", base, opt,
+                 {{0.25}}, 0.0, true);
+  }
+
+  // 8) inv_gamma (y <= 0) and weibull (y < 0) whole-density support: an
+  //    active y outside the support gives -Inf with every partial zero, so
+  //    fusion must be refused.
+  {
+    constexpr int M = 8;
+    struct SupportCase {
+      const char* label;
+      uint16_t opcode;
+      double bad_y;
+    };
+    for (const SupportCase& sc :
+         {SupportCase{"inv_gamma", OP_INV_GAMMA_LPDF, 0.0},
+          SupportCase{"weibull", OP_WEIBULL_LPDF, -1.0}}) {
+      const std::string tag = sc.label;
+      Prog p = build([&](Builder& b) {
+        const ValueId y = b.param(Type::vec(M));
+        const ValueId a = b.param(Type::scalar());
+        const ValueId beta = b.param(Type::scalar());
+        const ValueId x = b.data(Type::vec(M), 0);
+        const ValueId alpha = b.binary(BinaryOp::Add, a, x);
+        KernelSite ks;
+        const DensityMode dm{0b111, false, false};
+        if (!bind_kernel_site(sc.opcode, dm.byte(), {M, M, 1}, 1, {}, nullptr,
+                              &ks))
+          throw std::logic_error("missing " + tag + " kernel");
+        ks.adjoint_mask = dm.active;
+        const uint32_t sid = b.add_site(std::move(ks));
+        b.target_add(b.call_kernel(sid, {y, alpha, beta}, {Type::scalar()})[0]);
+      });
+      p.m.data_pool.assign(M, 0.5);
+      PassOptions po;
+      expect_count(tag + " with active y refuses fusion",
+                   pass_fuse_producer_density(p.m, p.fn, po), 0);
+      auto c = compile(p);
+      std::vector<double> pt(M + 2, 1.0);
+      pt[3] = sc.bad_y;
+      const Outcome o = evaluate(*c, pt);
+      expect_true(tag + " support runs (" + o.error + ")", !o.threw);
+      expect_true(tag + " support lp == -Inf", std::isinf(o.lp) && o.lp < 0.0);
+      for (int k = 0; k < M + 2; ++k) {
+        expect_true(tag + " support partial[" + std::to_string(k) + "] == 0",
+                    !o.threw && o.grad[k] == 0.0);
+      }
+    }
+  }
+
+  // 9) A cloned Fma keeps its aux, law, op flags and type flags.
+  {
+    constexpr int M = 8;
+    Prog base = build([&](Builder& b) {
+      const ValueId a = b.param(Type::scalar());
+      const ValueId slope = b.param(Type::scalar());
+      const ValueId x = b.data(Type::vec(M), 0);
+      const ValueId y = b.data(Type::vec(M), M);
+      Type mt = Type::vec(M);
+      mt.flags = kStaticVar;
+      const ValueId mu = b.emit1(
+          OpKind::Ternary, (uint16_t)TernaryOp::Fma,
+          {b.broadcast(slope, Type::vec(M)), x, b.broadcast(a, Type::vec(M))},
+          mt, kFmaContracted, 0, kRequiresCompensatedAdjoint);
+      KernelSite ks;
+      const DensityMode dm{0b010, false, false};
+      if (!bind_kernel_site(OP_NORMAL_LPDF, dm.byte(), {M, M, 1}, 1, {},
+                            nullptr, &ks))
+        throw std::logic_error("missing OP_NORMAL_LPDF kernel");
+      ks.adjoint_mask = dm.active;
+      const uint32_t sid = b.add_site(std::move(ks));
+      b.target_add(
+          b.call_kernel(sid, {y, mu, b.constant(1.0)}, {Type::scalar()})[0]);
+    });
+    std::vector<double> d(2 * M);
+    for (int i = 0; i < M; ++i) {
+      d[i] = 0.1 * i - 0.3;
+      d[M + i] = 0.2 * i;
+    }
+    base.m.data_pool = d;
+    Prog opt = base;
+    PassOptions po;
+    expect_count("flagged fma cone fused",
+                 pass_fuse_producer_density(opt.m, opt.fn, po), 1);
+    int n_fma = 0;
+    bool kept = true;
+    std::function<void(RegionId)> scan = [&](RegionId r) {
+      for (OpId oi : opt.m.region(r).ops) {
+        const ir::Op op = opt.m.op(oi);
+        if (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::Fma) {
+          ++n_fma;
+          kept = kept && op.aux == kFmaContracted &&
+                 (op.flags & kRequiresCompensatedAdjoint) != 0 &&
+                 opt.m.type(opt.m.out(op, 0)).has(kStaticVar);
+        }
+        for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+      }
+    };
+    scan(opt.m.functions[opt.fn].body);
+    // Once in the location check pre-pass, once in the density loop.
+    expect_true("flagged fma cloned into both loops", n_fma == 2);
+    expect_true("flagged fma keeps aux, op flags and type flags", kept);
+    pass_inline_stdlib_densities(opt.m, opt.fn, po);
+    check_parity("fuse_producer_density flagged fma", base, opt,
+                 {{0.3, -1.2}, {-0.7, 2.1}}, 1e-12, true);
   }
 }
 

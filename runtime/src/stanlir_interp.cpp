@@ -14,6 +14,7 @@
 #include "../kernels/stdlib_density.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <climits>
 #include <cstdlib>
@@ -555,7 +556,11 @@ struct BlockRun {
   int64_t n = 0, lane = -1;
   bool reverse = false;
   bool simd_math = false;
-  std::vector<uint8_t> simd_vals, simd_cells, simd_affine, simd_cint;
+  // Scratch of block_simd_eligible.
+  std::vector<uint8_t> simd_vals, simd_defined;
+  std::vector<int64_t> simd_cells, simd_affine, simd_cint, simd_shadow;
+  std::vector<std::pair<int64_t, int64_t>> simd_comp;
+  std::vector<std::array<int64_t, 3>> simd_index;
   std::vector<int64_t> voff, coff;
   std::vector<double> vbank, cbank;
   std::vector<uint8_t> dead;
@@ -2497,17 +2502,41 @@ void ExecT<kBlk, kProf>::flush_block(ExecT<true, kProf>& lanes,
   for (const auto& sh : b.shadows) b.coff[sh.v.v] = sh.lanes - b.cbank.data();
 }
 
-// Matches rust/stanli_jit/src/lower.rs analyze_block_simd so that full
-// 64-lane blocks call the same stdlib::block_* math functions in both engines.
+// Whether a block loop's full 64-lane blocks use the stdlib::block_* math
+// functions. This is the decision of rust/stanli_jit/src/lower.rs
+// analyze_block_simd (whether the JIT runs the body as SIMD blocks, which call
+// the same functions), rule for rule, so that both engines give the same bits.
+// Cells are compared by adjoint storage offset, as the JIT does, so that
+// values sharing a cell get the same answer. The JIT's extra refusals (an Fma
+// with no native or contracted form, ToI32 without native rounding) occur
+// only on x86-64 builds without AVX2, where block_* math is libm lane by lane.
 bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
                          BlockRun& blk) {
+  constexpr int64_t kNo = std::numeric_limits<int64_t>::min();
   const Region& body = m.regions[body_reg];
   if (body.ops.empty() || body.ops.size() > 256 || body.args.size() != 1)
     return false;
   const ValueId iv_val = body.args[0];
-  if (m.types[iv_val.v].size() != 1) return false;
-  auto has_c = [&](ValueId v) {
+  const auto len = [&](ValueId v) { return (int64_t)m.types[v.v].size(); };
+  if (len(iv_val) != 1) return false;
+  const auto has_c = [&](ValueId v) {
     return v.v < fn.val_to_adj_cell.size() && fn.val_to_adj_cell[v.v] != kNone;
+  };
+  const auto adj_offset = [&](ValueId v) -> int64_t {
+    if (!has_c(v)) return kNo;
+    const uint32_t c = fn.val_to_adj_cell[v.v];
+    if (c >= fn.adj_cell_offset.size()) return kNo;
+    const int64_t at = fn.adj_cell_offset[c];
+    if (at < 0 || at + len(v) > fn.n_adj) return kNo;
+    return at;
+  };
+  const auto comp_offset = [&](ValueId v) -> int64_t {
+    if (!has_c(v) || fn.comp_cell.empty()) return kNo;
+    const uint32_t ci = fn.val_to_adj_cell[v.v];
+    if (ci >= fn.comp_cell.size()) return kNo;
+    const uint32_t ec = fn.comp_cell[ci];
+    if (ec == kNone || ec >= fn.adj_cell_offset.size()) return kNo;
+    return fn.adj_cell_offset[ec];
   };
   auto is_empty = [&](uint32_t r) {
     const auto& rops = m.regions[r].ops;
@@ -2528,84 +2557,160 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
     }
     return has_rej;
   };
-  auto check_pure = [&](uint32_t r) {
+
+  // Values of the body (an Extract's base must come from outside), values
+  // defined by its ops, the offsets of its own cells, each value's affine
+  // offset from the induction variable and each integer constant.
+  std::vector<uint8_t>& body_vals = blk.simd_vals;
+  std::vector<uint8_t>& defined = blk.simd_defined;
+  std::vector<int64_t>& cells = blk.simd_cells;
+  std::vector<int64_t>& aff = blk.simd_affine;
+  std::vector<int64_t>& cint = blk.simd_cint;
+  body_vals.assign(m.types.size(), 0);
+  defined.assign(m.types.size(), 0);
+  aff.assign(m.types.size(), kNo);
+  cint.assign(m.types.size(), kNo);
+  cells.clear();
+  const auto is_cell = [&](int64_t off) {
+    return std::binary_search(cells.begin(), cells.end(), off);
+  };
+  const auto add_cell = [&](int64_t off) {
+    const auto it = std::lower_bound(cells.begin(), cells.end(), off);
+    if (it == cells.end() || *it != off) cells.insert(it, off);
+  };
+  body_vals[iv_val.v] = 1;
+  aff[iv_val.v] = 0;
+
+  const auto note_outs = [&](const Op& x) {
+    for (int k = 0; k < x.n_out; ++k) {
+      const ValueId y = m.out(x, k);
+      if (len(y) != 1) return false;
+      defined[y.v] = 1;
+      if (has_c(y)) {
+        const int64_t off = adj_offset(y);
+        if (off == kNo) return false;
+        add_cell(off);
+      }
+    }
+    return true;
+  };
+  for (OpId oi : body.ops) {
+    const Op x = m.op(oi);
+    if (!note_outs(x)) return false;
+    if (x.kind == OpKind::If && x.n_regions == 2 && x.n_out > 0)
+      for (uint32_t r = x.first_region; r < x.first_region + 2; ++r)
+        for (OpId ri : m.regions[r].ops)
+          if (!note_outs(m.op(ri))) return false;
+  }
+  for (OpId oi : body.ops) {
+    const Op x = m.op(oi);
+    if (x.kind == OpKind::AdjZero && x.n_in == 1) {
+      const ValueId v = m.in(x, 0);
+      if (len(v) != 1 || !defined[v.v]) return false;
+      const int64_t off = adj_offset(v);
+      if (off == kNo) return false;
+      add_cell(off);
+    }
+    if (x.kind == OpKind::AdjRead && x.n_in == 1) {
+      const int64_t off = adj_offset(m.in(x, 0));
+      if (off == kNo || !is_cell(off)) return false;
+    }
+  }
+
+  // The tiles of values other than the induction variable.
+  size_t n_vals = 0;
+  const auto check_pure = [&](uint32_t r) {
     const auto& rops = m.regions[r].ops;
     if (rops.empty() || rops.size() > 32) return false;
     for (size_t i = 0; i < rops.size(); ++i) {
       const Op x = m.op(rops[i]);
       if (x.kind == OpKind::Yield) return i + 1 == rops.size();
       if (x.flags & kMayThrow) return false;
-      for (int k = 0; k < x.n_out; ++k)
-        if (m.types[m.out(x, k).v].size() != 1) return false;
-      for (int k = 0; k < x.n_in; ++k)
-        if (m.types[m.in(x, k).v].size() != 1) return false;
+      const auto lens1 = [&] {
+        for (int k = 0; k < x.n_in; ++k)
+          if (len(m.in(x, k)) != 1) return false;
+        for (int k = 0; k < x.n_out; ++k)
+          if (len(m.out(x, k)) != 1) return false;
+        return true;
+      };
       switch (x.kind) {
         case OpKind::Const:
-        case OpKind::Cmp:
-        case OpKind::Select:
-          break;
+          if (x.n_out != 1 || !lens1()) return false;
+          body_vals[m.out(x, 0).v] = 1;
+          continue;
         case OpKind::Unary: {
           const auto u = (UnaryOp)x.sub;
-          if (u != UnaryOp::Neg && u != UnaryOp::Fabs && u != UnaryOp::Sqrt &&
-              u != UnaryOp::Square && u != UnaryOp::Inv && u != UnaryOp::INeg &&
-              u != UnaryOp::Not)
+          if (x.n_in != 1 || x.n_out != 1 || !lens1() ||
+              (u != UnaryOp::Neg && u != UnaryOp::Fabs && u != UnaryOp::Sqrt &&
+               u != UnaryOp::Square && u != UnaryOp::Inv &&
+               u != UnaryOp::INeg && u != UnaryOp::Not))
             return false;
           break;
         }
         case OpKind::Binary: {
           const auto b = (BinaryOp)x.sub;
-          if (b != BinaryOp::Add && b != BinaryOp::Sub && b != BinaryOp::Mul &&
-              b != BinaryOp::Div && b != BinaryOp::IAdd &&
-              b != BinaryOp::ISub && b != BinaryOp::IMul &&
-              b != BinaryOp::And && b != BinaryOp::Or)
+          if (x.n_in != 2 || x.n_out != 1 || !lens1() ||
+              (b != BinaryOp::Add && b != BinaryOp::Sub && b != BinaryOp::Mul &&
+               b != BinaryOp::Div && b != BinaryOp::IAdd &&
+               b != BinaryOp::ISub && b != BinaryOp::IMul &&
+               b != BinaryOp::And && b != BinaryOp::Or))
             return false;
           break;
         }
         case OpKind::Ternary:
-          if ((TernaryOp)x.sub != TernaryOp::Fma) return false;
+          if (x.n_in != 3 || x.n_out != 1 || !lens1() ||
+              (TernaryOp)x.sub != TernaryOp::Fma)
+            return false;
+          break;
+        case OpKind::Cmp:
+          if (x.n_in != 2 || x.n_out != 1 || !lens1() ||
+              x.sub > (uint16_t)CmpOp::Ne)
+            return false;
+          break;
+        case OpKind::Select:
+          if (x.n_in != 3 || x.n_out != 1 || !lens1()) return false;
           break;
         case OpKind::Cast:
           // CastOp::ToI32 may throw on NaN/out-of-range, so do not admit it
           // in a pure If arm.
-          if ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1)
+          if (x.n_in != 1 || x.n_out != 1 || !lens1() ||
+              ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1))
             return false;
           break;
         default:
           return false;
       }
+      body_vals[m.out(x, 0).v] = 1;
+      ++n_vals;
     }
     return false;
   };
 
-  std::vector<uint8_t>& body_vals = blk.simd_vals;
-  std::vector<uint8_t>& body_cells = blk.simd_cells;
-  body_vals.assign(m.types.size(), 0);
-  body_cells.assign(m.types.size(), 0);
-  body_vals[iv_val.v] = 1;
-  for (OpId oi : body.ops) {
-    const Op x = m.op(oi);
-    for (int k = 0; k < x.n_out; ++k) {
-      const ValueId y = m.out(x, k);
-      if (m.types[y.v].size() != 1) return false;
-      if (has_c(y)) body_cells[y.v] = 1;
-    }
-    if (x.kind == OpKind::AdjZero && x.n_in == 1) {
-      const ValueId v = m.in(x, 0);
-      if (m.types[v.v].size() != 1 || !has_c(v)) return false;
-      body_cells[v.v] = 1;
-    }
-    if (x.kind == OpKind::AdjRead && x.n_in == 1 && !body_cells[m.in(x, 0).v])
-      return false;
-  }
-
-  std::vector<uint8_t>& is_affine = blk.simd_affine;
-  std::vector<uint8_t>& is_const_int = blk.simd_cint;
-  is_affine.assign(m.types.size(), 0);
-  is_const_int.assign(m.types.size(), 0);
-  is_affine[iv_val.v] = 1;
+  // An affine offset constant must be an exact i32 (see lower.rs).
+  const auto int_const = [](double c) -> int64_t {
+    if (std::isfinite(c) && c == std::trunc(c) &&
+        c >= (double)std::numeric_limits<int32_t>::min() &&
+        c <= (double)std::numeric_limits<int32_t>::max())
+      return (int64_t)c;
+    return kNo;
+  };
+  // The offset of each write to a shadow (a scalar cell from outside the
+  // loop), and the compensation offset of each shadow's first compensated
+  // write.
+  std::vector<int64_t>& shadow = blk.simd_shadow;
+  std::vector<std::pair<int64_t, int64_t>>& comp_first = blk.simd_comp;
+  shadow.clear();
+  comp_first.clear();
+  // Indexed outer destinations: (offset, length, affine offset).
+  std::vector<std::array<int64_t, 3>>& index = blk.simd_index;
+  index.clear();
   bool seen_direct_outer = false;
   size_t work = 0;
-  size_t n_tiles = 2;
+  const auto lens = [&](const Op& x, int first, int count) {
+    for (int k = first; k < first + count; ++k)
+      if (len(m.in(x, k)) != 1) return false;
+    return true;
+  };
   for (OpId oi : body.ops) {
     const Op x = m.op(oi);
     switch (x.kind) {
@@ -2613,18 +2718,16 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
         if (x.n_out != 1) return false;
         const ValueId y = m.out(x, 0);
         body_vals[y.v] = 1;
-        const double c = m.pool[x.aux];
-        if (std::isfinite(c) && c == std::trunc(c) &&
-            c >= -(double)(1LL << 50) && c <= (double)(1LL << 50))
-          is_const_int[y.v] = 1;
+        cint[y.v] = int_const(m.pool[x.aux]);
         break;
       }
       case OpKind::Yield:
         if (x.n_in != 0) return false;
         break;
       case OpKind::Unary: {
-        if (x.n_in != 1 || x.n_out != 1 || (x.flags & kMayThrow)) return false;
-        if (m.types[m.in(x, 0).v].size() != 1) return false;
+        if (x.n_in != 1 || x.n_out != 1 || (x.flags & kMayThrow) ||
+            !lens(x, 0, 1))
+          return false;
         const auto u = (UnaryOp)x.sub;
         if (u != UnaryOp::Neg && u != UnaryOp::Fabs && u != UnaryOp::Sqrt &&
             u != UnaryOp::Square && u != UnaryOp::Inv && u != UnaryOp::INeg &&
@@ -2632,14 +2735,15 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
             !(u == UnaryOp::Log1p && x.aux == 0))
           return false;
         body_vals[m.out(x, 0).v] = 1;
-        ++n_tiles;
+        ++n_vals;
         ++work;
         break;
       }
       case OpKind::Binary: {
-        if (x.n_in != 2 || x.n_out != 1 || (x.flags & kMayThrow)) return false;
+        if (x.n_in != 2 || x.n_out != 1 || (x.flags & kMayThrow) ||
+            !lens(x, 0, 2))
+          return false;
         const ValueId a = m.in(x, 0), b = m.in(x, 1), y = m.out(x, 0);
-        if (m.types[a.v].size() != 1 || m.types[b.v].size() != 1) return false;
         const auto bop = (BinaryOp)x.sub;
         if (bop != BinaryOp::Add && bop != BinaryOp::Sub &&
             bop != BinaryOp::Mul && bop != BinaryOp::Div &&
@@ -2647,72 +2751,71 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
             bop != BinaryOp::IMul && bop != BinaryOp::And &&
             bop != BinaryOp::Or && bop != BinaryOp::Pow)
           return false;
-        if (bop == BinaryOp::IAdd && ((is_affine[a.v] && is_const_int[b.v]) ||
-                                      (is_const_int[a.v] && is_affine[b.v])))
-          is_affine[y.v] = 1;
-        else if (bop == BinaryOp::ISub && is_affine[a.v] && is_const_int[b.v])
-          is_affine[y.v] = 1;
+        if (bop == BinaryOp::IAdd && aff[a.v] != kNo && cint[b.v] != kNo)
+          aff[y.v] = aff[a.v] + cint[b.v];
+        else if (bop == BinaryOp::IAdd && cint[a.v] != kNo && aff[b.v] != kNo)
+          aff[y.v] = cint[a.v] + aff[b.v];
+        else if (bop == BinaryOp::ISub && aff[a.v] != kNo && cint[b.v] != kNo)
+          aff[y.v] = aff[a.v] - cint[b.v];
         body_vals[y.v] = 1;
-        ++n_tiles;
+        ++n_vals;
         ++work;
         break;
       }
       case OpKind::Ternary:
-        if (x.n_in != 3 || x.n_out != 1 || (TernaryOp)x.sub != TernaryOp::Fma)
+        if (x.n_in != 3 || x.n_out != 1 || (TernaryOp)x.sub != TernaryOp::Fma ||
+            !lens(x, 0, 3))
           return false;
-        for (int k = 0; k < 3; ++k)
-          if (m.types[m.in(x, k).v].size() != 1) return false;
         body_vals[m.out(x, 0).v] = 1;
-        ++n_tiles;
+        ++n_vals;
         ++work;
         break;
       case OpKind::Cmp:
-        if (x.n_in != 2 || x.n_out != 1 || x.sub > (uint16_t)CmpOp::Ne)
-          return false;
-        if (m.types[m.in(x, 0).v].size() != 1 ||
-            m.types[m.in(x, 1).v].size() != 1)
+        if (x.n_in != 2 || x.n_out != 1 || x.sub > (uint16_t)CmpOp::Ne ||
+            !lens(x, 0, 2))
           return false;
         body_vals[m.out(x, 0).v] = 1;
-        ++n_tiles;
+        ++n_vals;
         ++work;
         break;
       case OpKind::Select:
-        if (x.n_in != 3 || x.n_out != 1) return false;
-        for (int k = 0; k < 3; ++k)
-          if (m.types[m.in(x, k).v].size() != 1) return false;
+        if (x.n_in != 3 || x.n_out != 1 || !lens(x, 0, 3)) return false;
         body_vals[m.out(x, 0).v] = 1;
-        ++n_tiles;
+        ++n_vals;
         ++work;
         break;
       case OpKind::Cast:
-        if (x.n_in != 1 || x.n_out != 1 || m.types[m.in(x, 0).v].size() != 1 ||
+        if (x.n_in != 1 || x.n_out != 1) return false;
+        if ((CastOp)x.sub == CastOp::ToI32 && seen_direct_outer) return false;
+        if (!lens(x, 0, 1) ||
             ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1 &&
              (CastOp)x.sub != CastOp::ToI32))
           return false;
-        if ((CastOp)x.sub == CastOp::ToI32 && seen_direct_outer) return false;
         body_vals[m.out(x, 0).v] = 1;
-        ++n_tiles;
+        ++n_vals;
         ++work;
         break;
       case OpKind::Extract: {
         if (seen_direct_outer || x.n_in != 2 || x.n_out != 1) return false;
-        if (body_vals[m.in(x, 0).v] || m.types[m.in(x, 1).v].size() != 1)
-          return false;
+        const ValueId base = m.in(x, 0);
+        if (body_vals[base.v] || len(m.in(x, 1)) != 1) return false;
+        if (len(base) > std::numeric_limits<int32_t>::max()) return false;
         body_vals[m.out(x, 0).v] = 1;
-        ++n_tiles;
+        ++n_vals;
         ++work;
         break;
       }
       case OpKind::CheckIndex:
-        if (seen_direct_outer || x.n_in != 1 || x.n_out != 1 ||
-            m.types[m.in(x, 0).v].size() != 1)
+        if (seen_direct_outer || x.n_in != 1 || x.n_out != 1 || !lens(x, 0, 1))
           return false;
         body_vals[m.out(x, 0).v] = 1;
-        ++n_tiles;
+        ++n_vals;
         break;
       case OpKind::If: {
-        if (x.n_in != 1 || x.n_regions != 2 ||
-            m.types[m.in(x, 0).v].size() != 1)
+        // A branch bit pushed per trip is a tape effect that the JIT's SIMD
+        // schedules do not reproduce.
+        if (x.n_in != 1 || x.n_regions != 2 || (x.law & kIfPushBit) ||
+            !lens(x, 0, 1))
           return false;
         const uint32_t rt = x.first_region, re = x.first_region + 1;
         if (x.n_out == 0) {
@@ -2722,61 +2825,82 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
             return false;
         } else {
           if (!check_pure(rt) || !check_pure(re)) return false;
-          for (int k = 0; k < x.n_out; ++k) {
-            body_vals[m.out(x, k).v] = 1;
-            ++n_tiles;
-          }
+          for (int k = 0; k < x.n_out; ++k) body_vals[m.out(x, k).v] = 1;
+          n_vals += (size_t)x.n_out;
           ++work;
         }
         break;
       }
       case OpKind::TargetAdd:
-        if (x.n_in != 1 || m.types[m.in(x, 0).v].size() != 1) return false;
+        if (x.n_in != 1 || !lens(x, 0, 1)) return false;
         ++work;
         break;
-      case OpKind::AdjZero:
-        if (x.n_in != 1 || !body_cells[m.in(x, 0).v]) return false;
+      case OpKind::AdjZero: {
+        if (x.n_in != 1) return false;
+        const ValueId v = m.in(x, 0);
+        const int64_t off = adj_offset(v);
+        if (off == kNo || !defined[v.v] || !is_cell(off)) return false;
         break;
-      case OpKind::AdjRead:
-        if (x.n_in != 1 || x.n_out != 1 || !body_cells[m.in(x, 0).v])
-          return false;
+      }
+      case OpKind::AdjRead: {
+        if (x.n_in != 1 || x.n_out != 1) return false;
+        const int64_t off = adj_offset(m.in(x, 0));
+        if (off == kNo || !is_cell(off)) return false;
         body_vals[m.out(x, 0).v] = 1;
-        ++n_tiles;
+        ++n_vals;
         break;
+      }
       case OpKind::AdjAccum: {
+        // An overwriting write (kAdjOverwrite) stores instead of adding; the
+        // JIT's SIMD schedules only add.
+        if (x.flags & kAdjOverwrite) return false;
         ++work;
         const bool comp = (x.flags & kCompensated) != 0;
-        auto reg_dst = [&](ValueId d) {
-          if (body_cells[d.v]) return true;
-          if (m.types[d.v].size() == 1 && has_c(d)) {
-            ++n_tiles;
-            return true;
+        const bool is_assign = (AdjMode)x.sub == AdjMode::Assign;
+        // A destination is the body's own cell (by storage offset) or a
+        // scalar cell from outside the loop, which gets a shadow.
+        const auto reg_dst = [&](ValueId d) {
+          const int64_t off = adj_offset(d);
+          if (off == kNo) return false;
+          if (is_cell(off)) return defined[d.v] != 0;
+          if (is_assign || len(d) != 1) return false;
+          // Compensated writes to one shadow must share its compensation.
+          if (comp) {
+            const int64_t coff = comp_offset(d);
+            const auto it =
+                std::find_if(comp_first.begin(), comp_first.end(),
+                             [&](const auto& s) { return s.first == off; });
+            if (it == comp_first.end())
+              comp_first.push_back({off, coff});
+            else if (it->second != coff)
+              return false;
           }
-          return false;
+          shadow.push_back(off);
+          return true;
         };
         switch ((AdjMode)x.sub) {
           case AdjMode::Whole:
           case AdjMode::Assign:
-            if (x.n_in != 2 || m.types[m.in(x, 1).v].size() != 1 ||
-                !body_cells[m.in(x, 0).v])
+            if (x.n_in != 2 || !lens(x, 1, 1) || !reg_dst(m.in(x, 0)))
               return false;
             break;
           case AdjMode::Lp:
             if (x.n_in != 1 || !reg_dst(m.in(x, 0))) return false;
             break;
           case AdjMode::SelectRoute:
-            if (x.n_in != 3 || m.types[m.in(x, 1).v].size() != 1 ||
-                m.types[m.in(x, 2).v].size() != 1 || !reg_dst(m.in(x, 0)))
+            if (x.n_in != 3 || !lens(x, 1, 2) || !reg_dst(m.in(x, 0)))
               return false;
             break;
           case AdjMode::Index: {
             if (x.n_in != 3 || comp) return false;
             // AdjAccum::Index operand order: (dst, val, idx).
             const ValueId d = m.in(x, 0), v = m.in(x, 1), idx = m.in(x, 2);
-            if (!has_c(d) || m.types[d.v].size() <= 1 ||
-                m.types[idx.v].size() != 1 || m.types[v.v].size() != 1 ||
-                !is_affine[idx.v])
+            const int64_t d_off = adj_offset(d);
+            if (d_off == kNo) return false;
+            if (len(d) <= 1 || len(d) > std::numeric_limits<int32_t>::max() ||
+                len(idx) != 1 || len(v) != 1 || aff[idx.v] == kNo)
               return false;
+            index.push_back({d_off, len(d), aff[idx.v]});
             seen_direct_outer = true;
             break;
           }
@@ -2791,9 +2915,7 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
                 u != UnaryOp::Round && u != UnaryOp::INeg &&
                 u != UnaryOp::Not && u != UnaryOp::IAbs)
               return false;
-            for (int k = 1; k < 4; ++k)
-              if (m.types[m.in(x, k).v].size() != 1) return false;
-            if (!reg_dst(m.in(x, 0))) return false;
+            if (!lens(x, 1, 3) || !reg_dst(m.in(x, 0))) return false;
             break;
           }
           case AdjMode::BinaryRule: {
@@ -2802,8 +2924,7 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
             if (bop != BinaryOp::Add && bop != BinaryOp::Sub &&
                 bop != BinaryOp::Mul && bop != BinaryOp::Div)
               return false;
-            for (int k = 2; k < 6; ++k)
-              if (m.types[m.in(x, k).v].size() != 1) return false;
+            if (!lens(x, 2, 4)) return false;
             const bool act_a = ((x.aux >> 16) & 1u) != 0;
             const bool act_b = ((x.aux >> 17) & 1u) != 0;
             if (act_a && !reg_dst(m.in(x, 0))) return false;
@@ -2813,8 +2934,7 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
           case AdjMode::TernaryRule: {
             if (x.n_in < 8 || (TernaryOp)(x.aux & 0xFFFFu) != TernaryOp::Fma)
               return false;
-            for (int k = 3; k < 8; ++k)
-              if (m.types[m.in(x, k).v].size() != 1) return false;
+            if (!lens(x, 3, 5)) return false;
             const bool act_a = ((x.aux >> 16) & 1u) != 0;
             const bool act_b = ((x.aux >> 17) & 1u) != 0;
             const bool act_c = ((x.aux >> 18) & 1u) != 0;
@@ -2832,7 +2952,26 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
         return false;
     }
   }
-  return work > 0 && n_tiles * 512 <= (512 * 1024);
+  // An indexed destination may not overlap the body's cells, a shadow, or
+  // another indexed destination at a different effective offset.
+  for (size_t a = 0; a < index.size(); ++a) {
+    const int64_t ioff = index[a][0], iend = ioff + index[a][1];
+    for (int64_t c : cells)
+      if (c >= ioff && c < iend) return false;
+    for (int64_t s : shadow)
+      if (s >= ioff && s < iend) return false;
+    for (size_t b = a + 1; b < index.size(); ++b) {
+      const int64_t joff = index[b][0], jend = joff + index[b][1];
+      if (ioff < jend && joff < iend &&
+          ioff + index[a][2] != joff + index[b][2])
+        return false;
+    }
+  }
+  if (work == 0) return false;
+  // The JIT's stack budget: value tiles, the induction variable, cells,
+  // shadows and two scratch tiles, 512 bytes each.
+  const size_t n_tiles = n_vals + 1 + cells.size() + shadow.size() + 2;
+  return n_tiles * 512 <= 512 * 1024;
 }
 
 template <bool kBlk, bool kProf>
@@ -3023,6 +3162,9 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
     }
     g_block_runs.fetch_add(1, std::memory_order_relaxed);
     b.all.assign((size_t)b.n, 1);
+    // The tape's tops before the block, for a scalar replay of it.
+    const int64_t f64_top0 = f_.tape.f64_top, bit_top0 = f_.tape.bit_top,
+                  trip_top0 = f_.tape.trip_top;
     lanes.run_block(body, b.all.data());
     // Find the first failing trip in the scalar loop's order (if any).
     int64_t stop_i = b.n;
@@ -3035,10 +3177,22 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
         }
       }
     }
-    // When block_* SIMD math was active and a lane failed, replay the failing
-    // block in scalar trip order so failure prefixes use scalar libm and match
-    // the JIT's cold_replay bit-for-bit.
-    if (b.simd_math && stop_i < b.n) {
+    // When block_* SIMD math was active, or the block pushed to the tape
+    // (lane by lane, op by op, and for trips after the failing one), and a
+    // lane failed, replay the failing block in scalar trip order: failure
+    // prefixes then use scalar libm and the scalar loop's tape, matching the
+    // JIT's scalar code bit-for-bit. A block loop's body has no print, RNG
+    // draw or other effect besides the target, adjoints and tape (see
+    // mark_block_loops), and the block has flushed none of those yet.
+    const bool taped = f_.tape.f64_top != f64_top0 ||
+                       f_.tape.bit_top != bit_top0 ||
+                       f_.tape.trip_top != trip_top0;
+    if ((b.simd_math || (taped && !b.reverse)) && stop_i < b.n) {
+      // Drop what the block pushed to the tape: the replay pushes it again,
+      // trip by trip.
+      f_.tape.f64_top = f64_top0;
+      f_.tape.bit_top = bit_top0;
+      f_.tape.trip_top = trip_top0;
       const ValueId iv_arg = body.args[0];
       for (int64_t l = 0; l < b.n; ++l) {
         V(iv_arg)[0] = (double)(lo + s + l);
