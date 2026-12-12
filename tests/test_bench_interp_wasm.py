@@ -148,6 +148,19 @@ class BenchInterpWasmTest(unittest.TestCase):
                 )
             self.assertIn("my_model [compile]", str(ctx2.exception))
 
+            with self.assertRaises(RuntimeError) as ctx3:
+                biw._run_subprocess(
+                    [sys.executable, "-c",
+                     "import sys, time; sys.stderr.write('partial stderr\\n'); "
+                     "sys.stderr.flush(); time.sleep(5)"],
+                    context="my_model [timeout test]",
+                    timeout=0.1,
+                )
+            msg3 = str(ctx3.exception)
+            self.assertIn("my_model [timeout test]", msg3)
+            self.assertIn("timed out", msg3)
+            self.assertIn("partial stderr", msg3)
+
     def test_materialize_case_hashes_source_and_compiler_atomically(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -164,7 +177,6 @@ class BenchInterpWasmTest(unittest.TestCase):
             comp2.chmod(0o755)
             case = biw.ResolvedCase("m-m", "tiny", "m", "d", stan, data)
 
-            biw._FILE_HASH_CACHE.clear()
             mir1, dat1 = biw.materialize_case(case, comp1, work, timeout=10.0)
             self.assertEqual(mir1.read_text().strip(), "STANLI5:v1")
             self.assertEqual(dat1.read_text(), '{"x": 1}')
@@ -175,9 +187,8 @@ class BenchInterpWasmTest(unittest.TestCase):
             self.assertEqual(dat1, dat2)
             self.assertEqual(mir2.read_text().strip(), "STANLI5:v2")
 
-            # Modified Stan source invalidates MIR cache key.
+            # Same-path replacement of Stan source invalidates cache without clearing globals.
             stan.write_text("parameters { real x; } model { x ~ std_normal(); }")
-            biw._FILE_HASH_CACHE.clear()
             mir3, _ = biw.materialize_case(case, comp2, work, timeout=10.0)
             self.assertNotEqual(mir2, mir3)
 
@@ -262,6 +273,41 @@ class BenchInterpWasmTest(unittest.TestCase):
             )
             self.assertNotEqual(nan_proc.returncode, 0)
             self.assertIn("non-finite gradient", nan_proc.stderr)
+
+            # Non-finite gradient on a single mid-batch timed call (not the last call)
+            mid_nan_mod = root / "mid_nan.js"
+            mid_nan_mod.write_text(
+                "module.exports = async function() {\n"
+                "  const buf = new ArrayBuffer(65536);\n"
+                "  const f64 = new Float64Array(buf);\n"
+                "  let ptr = 64, calls = 0;\n"
+                "  return {\n"
+                "    HEAPF64: f64,\n"
+                "    stringToNewUTF8: () => 8,\n"
+                "    UTF8ToString: () => 'err',\n"
+                "    _malloc: (n) => { const p = ptr; ptr += ((n + 7) & ~7); return p; },\n"
+                "    _free: () => {},\n"
+                "    _stanli_model_new_with_opts: () => 1,\n"
+                "    _stanli_model_free: () => {},\n"
+                "    _stanli_n_unconstrained: () => 2,\n"
+                "    _stanli_grad: (m, q, lp, g) => {\n"
+                "      ++calls;\n"
+                "      f64[lp/8] = -1.0;\n"
+                "      // 200 warmup calls (1 + 199), then fail on timed call #2 of 5\n"
+                "      f64[g/8] = (calls === 202) ? NaN : 0.25;\n"
+                "      f64[g/8 + 1] = 0.5;\n"
+                "      return 0;\n"
+                "    },\n"
+                "  };\n"
+                "};\n"
+            )
+            mid_proc = subprocess.run(
+                [node, str(biw.BENCH_WASM_CJS), "--module", str(mid_nan_mod),
+                 "--mir", str(mir), "--data", str(dat), "--iters", "5", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(mid_proc.returncode, 0)
+            self.assertIn("non-finite gradient", mid_proc.stderr)
 
     def test_parse_bench_grad_timed_and_prep(self):
         timed_stdout = (
@@ -435,14 +481,14 @@ class BenchInterpWasmTest(unittest.TestCase):
                 dat.write_text("{}")
                 return mir, dat
 
+            def fake_probe_jit(bench_bin, mir, data, timeout, *, context=""):
+                # Simulate STANLI_ENABLE_JIT=OFF on new_n
+                return Path(bench_bin) == base_n.resolve()
+
             def fake_native_timed(bench_bin, mir, data, disable_jit, warmup_ms,
                                   measure_ms, timeout, *, context=""):
-                if disable_jit:
-                    ns = 500.0 if Path(bench_bin) == base_n.resolve() else 450.0
-                    return ns, 10, False
-                # Simulate STANLI_ENABLE_JIT=OFF on new_n -> jit_ran=False
-                jit_ran = Path(bench_bin) == base_n.resolve()
-                return 200.0, 10, jit_ran
+                ns = 500.0 if Path(bench_bin) == base_n.resolve() else 450.0
+                return ns, 10
 
             def fake_wasm_timed(node_bin, wasm_dir, mir, data, measure_ms,
                                 timeout, *, context=""):
@@ -451,6 +497,7 @@ class BenchInterpWasmTest(unittest.TestCase):
 
             buf = io.StringIO()
             with mock.patch.object(biw, "materialize_case", side_effect=fake_materialize), \
+                 mock.patch.object(biw, "_probe_native_jit_available", side_effect=fake_probe_jit), \
                  mock.patch.object(biw, "_run_native_timed", side_effect=fake_native_timed), \
                  mock.patch.object(biw, "_run_wasm_timed", side_effect=fake_wasm_timed), \
                  contextlib.redirect_stdout(buf):
@@ -471,7 +518,10 @@ class BenchInterpWasmTest(unittest.TestCase):
                     "--quiet",
                 ])
             self.assertEqual(rc, 1)
-            self.assertIn("REGRESSION", buf.getvalue())
+            md_out = buf.getvalue()
+            self.assertIn("REGRESSION", md_out)
+            self.assertIn("## Native JIT", md_out)
+            self.assertIn("Unavailable", md_out)
             saved = json.loads(json_out.read_text())
             self.assertEqual(saved["mode"], "abba")
             self.assertFalse(saved["models"][0]["native_jit_available"])

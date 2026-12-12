@@ -344,12 +344,14 @@ def resolve_suite(pdb_dir: Path, models: list[str] | None = None,
     return resolved
 
 
-_FILE_HASH_CACHE: dict[Path, str] = {}
+_FILE_HASH_CACHE: dict[tuple[Path, int, int], str] = {}
 
 
 def _file_sha256(path: Path) -> str:
     resolved = path.resolve()
-    cached = _FILE_HASH_CACHE.get(resolved)
+    st = resolved.stat()
+    cache_key = (resolved, st.st_mtime_ns, st.st_size)
+    cached = _FILE_HASH_CACHE.get(cache_key)
     if cached is not None:
         return cached
     h = hashlib.sha256()
@@ -357,7 +359,7 @@ def _file_sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     digest = h.hexdigest()
-    _FILE_HASH_CACHE[resolved] = digest
+    _FILE_HASH_CACHE[cache_key] = digest
     return digest
 
 
@@ -388,7 +390,12 @@ def _run_subprocess(cmd: list[str], *, context: str, env: dict | None = None,
         detail = f": {err}" if err else ""
         raise RuntimeError(f"{context} failed (exit {exc.returncode}){detail}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"{context} timed out after {timeout}s") from exc
+        err = exc.stderr
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", errors="replace")
+        err = (err or "").strip()
+        detail = f": {err}" if err else ""
+        raise RuntimeError(f"{context} timed out after {timeout}s{detail}") from exc
     except OSError as exc:
         raise RuntimeError(f"{context} could not start ({cmd[0]}): {exc}") from exc
 
@@ -422,16 +429,32 @@ def materialize_case(case: ResolvedCase, compiler: Path, work_dir: Path,
     return mir_path, data_path
 
 
+def _probe_native_jit_available(bench_bin: Path, mir: Path, data: Path,
+                                timeout: float,
+                                *, context: str = "native_jit_probe") -> bool:
+    """Probe JIT availability once via bench_grad <mir> <data> 1 with STANLI_JIT_STATS=1."""
+    env = dict(os.environ, **THREAD_ENV)
+    env.pop("STANLI_DISABLE_JIT", None)
+    env["STANLI_JIT_STATS"] = "1"
+    proc = _run_subprocess(
+        [str(bench_bin), str(mir), str(data), "1"],
+        context=context,
+        env=env,
+        timeout=timeout,
+        text=True,
+    )
+    return parse_jit_stats_ran(proc.stderr)
+
+
 def _run_native_timed(bench_bin: Path, mir: Path, data: Path,
                       disable_jit: bool, warmup_ms: int, measure_ms: int,
-                      timeout: float, *, context: str = "native_timed") -> tuple[float, int, bool]:
+                      timeout: float, *, context: str = "native_timed") -> tuple[float, int]:
     env = dict(os.environ, **THREAD_ENV)
+    env.pop("STANLI_JIT_STATS", None)
     if disable_jit:
         env["STANLI_DISABLE_JIT"] = "1"
-        env.pop("STANLI_JIT_STATS", None)
     else:
         env.pop("STANLI_DISABLE_JIT", None)
-        env["STANLI_JIT_STATS"] = "1"
     proc = _run_subprocess(
         [str(bench_bin), str(mir), str(data), "--timed",
          "--warmup-ms", str(warmup_ms), "--measure-ms", str(measure_ms),
@@ -441,9 +464,7 @@ def _run_native_timed(bench_bin: Path, mir: Path, data: Path,
         timeout=timeout,
         text=True,
     )
-    ns_per_grad, n_params = parse_bench_grad_timed(proc.stdout)
-    jit_ran = False if disable_jit else parse_jit_stats_ran(proc.stderr)
-    return ns_per_grad, n_params, jit_ran
+    return parse_bench_grad_timed(proc.stdout)
 
 
 def _run_native_prep(bench_bin: Path, mir: Path, data: Path,
@@ -690,6 +711,13 @@ def format_ab_markdown(report: dict) -> str:
         _emit_table("Native Interpreter (`STANLI_DISABLE_JIT=1`)", "native_interp")
         if any(r.get("native_jit") for r in report["models"]):
             _emit_table("Native JIT", "native_jit")
+        elif meta.get("include_jit") or any(
+            r.get("native_jit_available") is False for r in report["models"]
+        ):
+            lines.append("## Native JIT")
+            lines.append("")
+            lines.append("Unavailable (JIT disabled or unsupported in at least one native binary).")
+            lines.append("")
     if has_wasm:
         _emit_table("Browser WASM (Node)", "wasm")
 
@@ -776,6 +804,7 @@ def run_single_mode(args, cases: list[ResolvedCase], compiler: Path,
     wasm_dir = Path(args.wasm_dir).resolve() if args.wasm_dir else None
     wasm_sizes = measure_wasm_sizes(wasm_dir) if wasm_dir else None
 
+    jit_available: bool | None = None
     model_rows: list[dict] = []
     for idx, case in enumerate(cases, 1):
         mir, data = materialize_case(case, compiler, work_dir, args.timeout)
@@ -783,29 +812,33 @@ def run_single_mode(args, cases: list[ResolvedCase], compiler: Path,
         n_params = None
 
         if native_bin is not None:
+            if jit_available is None:
+                jit_available = _probe_native_jit_available(
+                    native_bin, mir, data, args.timeout,
+                    context=f"{case.name} [native jit probe]")
             jit_samples: list[float] = []
-            jit_ran_flags: list[bool] = []
             interp_samples: list[float] = []
             prep_s_list: list[float] = []
             fg_s_list: list[float] = []
             for r in range(args.rounds):
-                jit_ns, n_p, jit_ran = _run_native_timed(
-                    native_bin, mir, data, False, args.warmup_ms, args.measure_ms,
-                    args.timeout, context=f"{case.name} [native jit round {r + 1}]")
-                interp_ns, _, _ = _run_native_timed(
+                if jit_available:
+                    jit_ns, n_p = _run_native_timed(
+                        native_bin, mir, data, False, args.warmup_ms, args.measure_ms,
+                        args.timeout, context=f"{case.name} [native jit round {r + 1}]")
+                    jit_samples.append(jit_ns)
+                    n_params = n_p
+                interp_ns, n_p = _run_native_timed(
                     native_bin, mir, data, True, args.warmup_ms, args.measure_ms,
                     args.timeout, context=f"{case.name} [native interp round {r + 1}]")
-                jit_samples.append(jit_ns)
-                jit_ran_flags.append(jit_ran)
                 interp_samples.append(interp_ns)
-                n_params = n_p
+                if n_params is None:
+                    n_params = n_p
                 prep_rec = _run_native_prep(
                     native_bin, mir, data, True, args.timeout,
                     context=f"{case.name} [native prep round {r + 1}]")
                 prep_s_list.append(prep_rec["prep_s"])
                 if math.isfinite(prep_rec["first_grad_s"]):
                     fg_s_list.append(prep_rec["first_grad_s"])
-            jit_available = all(jit_ran_flags)
             row["native_jit_available"] = jit_available
             row["native_jit"] = summarize_samples_ns(jit_samples) if jit_available else None
             row["native_interp"] = summarize_samples_ns(interp_samples)
@@ -886,6 +919,7 @@ def run_ab_mode(args, cases: list[ResolvedCase], compiler: Path,
         if base_wasm and new_wasm else None
     )
 
+    both_jit_available: bool | None = None
     model_rows: list[dict] = []
     for idx, case in enumerate(cases, 1):
         mir, data = materialize_case(case, compiler, work_dir, args.timeout)
@@ -894,35 +928,40 @@ def run_ab_mode(args, cases: list[ResolvedCase], compiler: Path,
 
         if base_native and new_native:
             arms = {"base": base_native, "new": new_native}
+            if args.include_jit and both_jit_available is None:
+                base_jit_ok = _probe_native_jit_available(
+                    base_native, mir, data, args.timeout,
+                    context=f"{case.name} [base native jit probe]")
+                new_jit_ok = _probe_native_jit_available(
+                    new_native, mir, data, args.timeout,
+                    context=f"{case.name} [new native jit probe]")
+                both_jit_available = base_jit_ok and new_jit_ok
             interp_samples = {"base": [], "new": []}
             jit_samples = {"base": [], "new": []}
-            jit_ran_by_arm = {"base": [], "new": []}
             for r in range(args.rounds):
                 for arm in abba_order(r):
-                    ns, n_p, _ = _run_native_timed(
+                    ns, n_p = _run_native_timed(
                         arms[arm], mir, data, True, args.warmup_ms, args.measure_ms,
                         args.timeout, context=f"{case.name} [{arm} native interp round {r + 1}]")
                     interp_samples[arm].append(ns)
                     n_params = n_p
-                    if args.include_jit:
-                        j_ns, _, j_ran = _run_native_timed(
+                    if args.include_jit and both_jit_available:
+                        j_ns, _ = _run_native_timed(
                             arms[arm], mir, data, False, args.warmup_ms, args.measure_ms,
                             args.timeout, context=f"{case.name} [{arm} native jit round {r + 1}]")
                         jit_samples[arm].append(j_ns)
-                        jit_ran_by_arm[arm].append(j_ran)
             row["native_interp"] = summarize_ab(
                 interp_samples["base"], interp_samples["new"],
                 regression_threshold_pct=args.regression_threshold,
             )
             if args.include_jit:
-                both_jit = all(jit_ran_by_arm["base"]) and all(jit_ran_by_arm["new"])
-                row["native_jit_available"] = both_jit
+                row["native_jit_available"] = bool(both_jit_available)
                 row["native_jit"] = (
                     summarize_ab(
                         jit_samples["base"], jit_samples["new"],
                         regression_threshold_pct=args.regression_threshold,
                     )
-                    if both_jit else None
+                    if both_jit_available else None
                 )
 
         if base_wasm and new_wasm:
@@ -959,6 +998,7 @@ def run_ab_mode(args, cases: list[ResolvedCase], compiler: Path,
             "wasm_size_threshold_pct": args.wasm_size_threshold,
             "base_native": str(base_native) if base_native else None,
             "new_native": str(new_native) if new_native else None,
+            "include_jit": bool(args.include_jit),
             "base_wasm": str(base_wasm) if base_wasm else None,
             "new_wasm": str(new_wasm) if new_wasm else None,
             "compiler": str(compiler),

@@ -137,10 +137,8 @@ createStanli().then((M) => {
           const rc = M._stanli_grad(model, qPtr, lpPtr, gradPtr);
           if (rc !== 0)
             throw new Error(stem + ": _stanli_grad failed with status " + rc);
-          if (!Number.isFinite(M.HEAPF64[lpPtr / 8]))
-            throw new Error(stem + ": non-finite log density during timing");
+          checkFiniteGrad(M, n, lpPtr, gradPtr, stem);
         }
-        checkFiniteGrad(M, n, lpPtr, gradPtr, stem);
       };
       const fgT0 = process.hrtime.bigint();
       const rc0 = M._stanli_grad(model, qPtr, lpPtr, gradPtr);
