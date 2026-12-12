@@ -351,11 +351,15 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
     } else {
       start <- rstan_init(model, init, chains = chains, seed = seed,
                           init_r = init_r, chain_id = chain_id)
+      all_vars <- names(model_variables(model))
+      filter_pars <- if (length(exclude) > 0L && length(exclude) < length(all_vars))
+        exclude else NULL
       fit <- if (algorithm == "Fixed_param") {
         sample_model(model, chains = chains, seed = seed, warmup = 0L,
                      samples = iter - warmup, thin = thin, init = start$init,
                      init_radius = start$init_radius, refresh = refresh,
-                     fixed_param = TRUE, chain_id = chain_id)
+                     fixed_param = TRUE, chain_id = chain_id,
+                     pars = filter_pars, include = is.null(filter_pars))
       } else {
         sample_model(model, chains = chains, seed = seed, warmup = warmup,
                      samples = iter - warmup, thin = thin,
@@ -369,7 +373,8 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
                                          warmup == 0) FALSE else
                        settings$adapt_engaged,
                      adapt_metric = settings$adapt_metric,
-                     chain_id = chain_id)
+                     chain_id = chain_id,
+                     pars = filter_pars, include = is.null(filter_pars))
       }
       as_stanfit(fit, exclude = exclude)
     }

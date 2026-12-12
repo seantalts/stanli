@@ -834,6 +834,13 @@ complete_partial_inits <- function(model, values, init_radius, seed,
 #' @param show_messages `FALSE` drops those notices, and with them anything
 #'   the model itself prints, during sampling. `TRUE` (the default) shows them.
 #'   It does not apply with `fixed_param = TRUE`, which has no sampler notices.
+#' @param pars Optional character vector of variable names (base names such as
+#'   `"beta"` select all indexed elements) or exact column names (such as
+#'   `"beta[1]"`) to keep when `include = TRUE`, or to drop when
+#'   `include = FALSE`. `NULL` (the default) keeps all output columns. Dropped
+#'   columns are never allocated in the returned R draws array.
+#' @param include Logical scalar. When `TRUE` (the default), keep only the
+#'   columns matched by `pars`; when `FALSE`, exclude them.
 #' @param metric The metric: `"diag_e"` (the default), `"dense_e"` or
 #'   `"unit_e"`, as in CmdStan.
 #' @param inv_metric Optional starting inverse metric. For `"diag_e"`, a
@@ -886,7 +893,8 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                          metric = c("diag_e", "dense_e", "unit_e"),
                          inv_metric = NULL, step_size = NULL,
                          adapt_engaged = NULL, adapt_metric = TRUE,
-                         chain_id = 1L, show_messages = TRUE) {
+                         chain_id = 1L, show_messages = TRUE,
+                         pars = NULL, include = TRUE) {
   threads_per_chain <- run_threads(model, threads_per_chain, "sample_model")
   seed <- resolve_run_seed(seed)
   check_chain_id(chain_id, chains)
@@ -905,6 +913,9 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
   if (!is.null(adapt_engaged)) stanfit_flag(adapt_engaged, "adapt_engaged")
   stanfit_flag(adapt_metric, "adapt_metric")
   stanfit_flag(show_messages, "show_messages")
+  stanfit_flag(include, "include")
+  if (!is.null(pars) && (!is.character(pars) || anyNA(pars)))
+    stop("pars must be a character vector of variable names", call. = FALSE)
   check_step_size(step_size)
   if (fixed_param && (metric != "diag_e" || !is.null(inv_metric) ||
                       !is.null(step_size) || isFALSE(adapt_engaged) ||
@@ -938,9 +949,12 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                               chain_id = chain_id)))
   .Call("stanli_r_check_sample_options", opts)
   model <- with_run_seed(model, seed, threads_per_chain)
+  col_sel <- select_sample_columns(model, pars, include)
   if (fixed_param)
     return(fixed_param_fit(model, chains, seed, samples, thin, init,
-                           init_radius, refresh, chain_id))
+                           init_radius, refresh, chain_id,
+                           keep_cols = col_sel$indices,
+                           kept_columns = col_sel$columns))
   if (!is.null(pathfinder_init)) {
     init <- .Call("stanli_r_pathfinder_inits", model$ptr, as.integer(seed),
                   as.integer(chains), unname(pathfinder_init), chain_id)
@@ -962,13 +976,13 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                                 adapt_metric, as.integer(chains),
                                 model$n_unconstrained)
   res <- .Call("stanli_r_sample", model$ptr, opts, init_vec, refresh,
-               metric_opts, NULL, show_messages)
+               metric_opts, NULL, show_messages, col_sel$indices)
   algorithm_interrupt(res, "sampling")
-  run <- nuts_arrays(res, model)
+  run <- nuts_arrays(res, col_sel$columns)
   nchain <- res$chains
   structure(list(draws = run$draws, sampler = run$sampler,
                  unconstrained = run$unconstrained,
-                 columns = model$columns, max_depth = max_depth, seed = seed,
+                 columns = col_sel$columns, max_depth = max_depth, seed = seed,
                  model = model, report = run$report,
                  warmup_draws = if (isTRUE(save_warmup))
                    as.integer(ceiling(warmup / max(1, thin))) else 0L,
@@ -984,11 +998,46 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
             class = "stanli_fit")
 }
 
+# Resolve optional `pars` / `include` column filtering before sampling so
+# dropped columns are never allocated in the returned R draws array.
+select_sample_columns <- function(model, pars, include) {
+  stanfit_flag(include, "include")
+  columns <- model$columns
+  if (is.null(pars)) {
+    if (!include)
+      stop("pars must be specified when include = FALSE", call. = FALSE)
+    return(list(indices = NULL, columns = columns))
+  }
+  if (!is.character(pars) || anyNA(pars))
+    stop("pars must be a character vector of variable names", call. = FALSE)
+  variables <- model_variables(model)
+  col_vars <- if (length(columns) > 0L) column_variables(variables) else character(0)
+  var_bases <- variable_base(col_vars)
+  selected <- if (length(pars) == 0L) {
+    integer(0)
+  } else {
+    unique(unlist(lapply(pars, function(par) {
+      hit <- which(columns == par | startsWith(columns, paste0(par, "[")) |
+                     startsWith(columns, paste0(par, ":")) |
+                     col_vars == par | var_bases == par)
+      if (!length(hit)) stop("unknown variable: ", par, call. = FALSE)
+      hit
+    }), use.names = FALSE))
+  }
+  kept <- if (include) which(seq_along(columns) %in% selected) else
+    which(!(seq_along(columns) %in% selected))
+  if (!length(kept))
+    stop("pars selection leaves no columns to keep", call. = FALSE)
+  if (length(kept) == length(columns))
+    return(list(indices = NULL, columns = columns))
+  list(indices = as.integer(kept), columns = columns[kept])
+}
+
 # The (draw, chain, variable) arrays and the report of a stanli_r_sample run.
-nuts_arrays <- function(res, model) {
+nuts_arrays <- function(res, columns) {
   # C returns (draw, chain, variable) arrays directly so R avoids aperm copies.
   arr <- res$values
-  dimnames(arr) <- list(NULL, NULL, model$columns)
+  dimnames(arr) <- list(NULL, NULL, columns)
   sc <- .Call("stanli_r_sampler_columns")
   sarr <- res$stats
   dimnames(sarr) <- list(NULL, NULL, sc)
@@ -1079,10 +1128,17 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
   metric_opts <- metric_options(
     fit$metric, if (fit$metric == "unit_e") NULL else fit$inv_metric, NULL,
     FALSE, TRUE, as.integer(fit$chains), model$n_unconstrained)
+  keep_cols <- if (identical(fit$columns, model$columns)) NULL else {
+    idx <- match(fit$columns, model$columns)
+    if (anyNA(idx))
+      stop("fit columns do not match its model", call. = FALSE)
+    as.integer(idx)
+  }
   res <- .Call("stanli_r_sample", model$ptr, opts, numeric(0),
-               as.integer(refresh), metric_opts, fit$resume, show_messages)
+               as.integer(refresh), metric_opts, fit$resume, show_messages,
+               keep_cols)
   algorithm_interrupt(res, "sampling")
-  run <- nuts_arrays(res, model)
+  run <- nuts_arrays(res, fit$columns)
   out <- fit
   out$draws <- append_draws(fit$draws, run$draws)
   out$sampler <- append_draws(fit$sampler, run$sampler)

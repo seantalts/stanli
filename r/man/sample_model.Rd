@@ -27,7 +27,9 @@ sample_model(
   adapt_engaged = NULL,
   adapt_metric = TRUE,
   chain_id = 1L,
-  show_messages = TRUE
+  show_messages = TRUE,
+  pars = NULL,
+  include = TRUE
 )
 }
 \arguments{
@@ -128,6 +130,15 @@ not hold.}
 \item{show_messages}{`FALSE` drops those notices, and with them anything
 the model itself prints, during sampling. `TRUE` (the default) shows them.
 It does not apply with `fixed_param = TRUE`, which has no sampler notices.}
+
+\item{pars}{Optional character vector of variable names (base names such as
+`"beta"` select all indexed elements) or exact column names (such as
+`"beta[1]"`) to keep when `include = TRUE`, or to drop when
+`include = FALSE`. `NULL` (the default) keeps all output columns. Dropped
+columns are never allocated in the returned R draws array.}
+
+\item{include}{Logical scalar. When `TRUE` (the default), keep only the
+columns matched by `pars`; when `FALSE`, exclude them.}
 }
 \value{
 An object of class `stanli_fit`. Its `report` element contains

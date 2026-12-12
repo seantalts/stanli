@@ -257,7 +257,8 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
          "load rstan before rethinking, then load stanli.", call. = FALSE)
   register_stanfit_class()
   live_model <- model
-  stanfit_check_model(live_model, x$columns, dim(x$unconstrained)[3L])
+  model_columns <- if (!is.null(x$model$columns)) x$model$columns else x$columns
+  stanfit_check_model(live_model, model_columns, dim(x$unconstrained)[3L])
   algorithm <- fit_algorithm(x)
   nuts <- algorithm == "sampling"
   # an approximation: independent draws, no chain to diagnose
@@ -278,8 +279,27 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
     stop("exclude must be a character vector of variable names", call. = FALSE)
   # Dropped variables leave the stored draws only: the live model, and so
   # log_prob and the transforms, still know every parameter.
-  variables <- model_variables(x)
-  kept_columns <- !(column_variables(variables) %in% exclude)
+  all_variables <- model_variables(x)
+  all_col_vars <- column_variables(all_variables)
+  all_cols <- variable_columns(all_variables)
+  if (identical(x$columns, all_cols)) {
+    variables <- all_variables
+    col_vars <- all_col_vars
+  } else {
+    idx <- match(x$columns, all_cols)
+    col_vars <- all_col_vars[idx]
+    present <- unique(col_vars)
+    full_match <- vapply(present, function(v) {
+      identical(x$columns[col_vars == v], all_cols[all_col_vars == v])
+    }, logical(1))
+    if (all(full_match)) {
+      variables <- all_variables[present]
+    } else {
+      variables <- stanfit_column_layout(x$columns)$dimensions
+      col_vars <- column_variables(variables)
+    }
+  }
+  kept_columns <- !(col_vars %in% exclude)
   columns <- x$columns[kept_columns]
   # lp__ closes every fit; an approximation also has the density of the
   # approximation at each draw, as cmdstanr names it.
@@ -360,7 +380,7 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
   description <- if (is.null(live_model)) x$model else live_model
   name <- if (is.null(description$model_name)) "stanli_model" else description$model_name
   code <- if (is.null(description$model_code)) character(0) else description$model_code
-  misc <- stanfit_misc(live_model, dim(x$unconstrained)[3L], x$columns)
+  misc <- stanfit_misc(live_model, dim(x$unconstrained)[3L], model_columns)
   result <- methods::new("stanli_stanfit", model_name = name, model_pars = layout$parameters,
                par_dims = layout$dimensions, sim = simulation, stan_args = arguments,
                stanmodel = stanfit_stanmodel(name, code), mode = 0L, date = date(),

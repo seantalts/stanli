@@ -14,17 +14,17 @@
 #' @return A `draws_array`, or a plain array when posterior is absent.
 #' @export
 as_draws_array <- function(x, include_sampler = FALSE, inc_warmup = FALSE) {
-  arr <- x$draws
-  if (include_sampler) {
-    arr <- array(c(x$sampler, x$draws),
-                 dim = c(dim(x$draws)[1], dim(x$draws)[2],
-                         dim(x$sampler)[3] + dim(x$draws)[3]))
-    dimnames(arr) <- list(NULL, NULL,
-                          c(dimnames(x$sampler)[[3]], x$columns))
-  }
   rows <- post_warmup_rows(x, inc_warmup)
-  if (length(rows) != dim(arr)[1L])
-    arr <- arr[rows, , , drop = FALSE]
+  slice <- length(rows) != dim(x$draws)[1L]
+  arr <- if (slice) x$draws[rows, , , drop = FALSE] else x$draws
+  if (include_sampler) {
+    sarr <- if (slice) x$sampler[rows, , , drop = FALSE] else x$sampler
+    arr <- c(sarr, arr)
+    dim(arr) <- c(dim(sarr)[1L], dim(sarr)[2L],
+                  dim(sarr)[3L] + dim(x$draws)[3L])
+    dimnames(arr) <- list(NULL, NULL,
+                          c(dimnames(x$sampler)[[3L]], x$columns))
+  }
   # Naming the dim attribute DROPS dimnames, so the variable names have
   # to be put back afterwards -- otherwise every consumer sees an
   # unlabelled array and the columns become positional.

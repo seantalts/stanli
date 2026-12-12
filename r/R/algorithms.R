@@ -84,11 +84,9 @@ algorithm_notes <- function(res) {
 # NUTS fit has its sampler columns.
 approximation_fit <- function(model, algorithm, seed, values, diagnostics,
                               elapsed, extra = list()) {
-  ncol <- length(model$columns)
-  ndraw <- if (ncol > 0L) length(values) %/% ncol else
-    length(diagnostics[[1L]])
-  # C fills rows column-fastest; see sample_model().
-  arr <- aperm(array(values, dim = c(ncol, ndraw, 1L)), c(2, 3, 1))
+  # C returns a (draw, 1, variable) array directly so R avoids aperm copies.
+  arr <- values
+  ndraw <- dim(arr)[1L]
   dimnames(arr) <- list(NULL, NULL, model$columns)
   sarr <- array(unlist(diagnostics, use.names = FALSE),
                 dim = c(ndraw, 1L, length(diagnostics)),
@@ -108,20 +106,20 @@ approximation_fit <- function(model, algorithm, seed, values, diagnostics,
 
 # sample_model(fixed_param = TRUE), which has checked the arguments.
 fixed_param_fit <- function(model, chains, seed, samples, thin, init,
-                            init_radius, refresh, chain_id = 1L) {
+                            init_radius, refresh, chain_id = 1L,
+                            keep_cols = NULL, kept_columns = model$columns) {
   chains <- as.integer(chains)
   samples <- as.integer(samples)
   thin <- as.integer(thin)
   opts <- list(as.integer(seed), chains, samples, thin,
                as.double(init_radius), as.integer(refresh), chain_id)
   res <- .Call("stanli_r_fixed_param", model$ptr, opts,
-               algorithm_inits(model, init, chains))
+               algorithm_inits(model, init, chains), keep_cols)
   algorithm_interrupt(res, "sampling")
   algorithm_notes(res)
-  ncol <- length(model$columns)
-  arr <- aperm(array(res$values, dim = c(ncol, res$draws, res$chains)),
-               c(2, 3, 1))
-  dimnames(arr) <- list(NULL, NULL, model$columns)
+  # C returns a (draw, chain, variable) array directly so R avoids aperm copies.
+  arr <- res$values
+  dimnames(arr) <- list(NULL, NULL, kept_columns)
   # CmdStan's two columns for this sampler, both zero by definition.
   sarr <- array(0, dim = c(res$draws, res$chains, 2L),
                 dimnames = list(NULL, NULL, c("lp__", "accept_stat__")))
@@ -129,7 +127,7 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
                  unconstrained = array(numeric(0),
                                        dim = c(0L, res$chains,
                                                model$n_unconstrained)),
-                 columns = model$columns, seed = seed, chain_id = chain_id,
+                 columns = kept_columns, seed = seed, chain_id = chain_id,
                  model = model, algorithm = "fixed_param",
                  report = list(warmup_seconds = rep(0, res$chains),
                                sampling_seconds = res$seconds),
