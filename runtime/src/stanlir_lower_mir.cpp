@@ -6326,7 +6326,9 @@ Val Lowerer::stdlib_density(const mir::Expr& e,
   };
   // A check that always rejects these arguments (a size mismatch that it
   // names, say) leaves a Reject in this region, and the terms, which the
-  // shapes may not allow, never run.
+  // shapes may not allow, never run. unreachable() cannot say this: it
+  // keeps only the last reject, and the check's later conditional rejects
+  // sit in child regions.
   const RegionId region = b_.current_region();
   const size_t first_op = m_.region(region).ops.size();
   if (!family.check.empty()) call(*pick(family.check));
@@ -7858,6 +7860,21 @@ Val Lowerer::call(const mir::Expr& e) {
         map = builtin_solve_map(*solve, shape_of(args[0], false),
                                 shape_of(args[1], false));
       } catch (const std::invalid_argument& error) {
+        // Every overload of Stan Math's mdivide_left_tri_low runs
+        // check_square(A) first, so the error comes when the call runs,
+        // which may be never; the dividend stands in for the result. The
+        // other solves name their arguments differently across overloads
+        // and still refuse.
+        const Val& a = args[0];
+        if (e.name == "mdivide_left_tri_low" && a.kind == ViewKind::Matrix &&
+            a.rows != a.cols) {
+          deferred_error(MessageError::InvalidArgument,
+                         "mdivide_left_tri_low: Expecting a square matrix; "
+                         "rows of A (" +
+                             std::to_string(a.rows) + ") and columns of A (" +
+                             std::to_string(a.cols) + ") must match in size");
+          return args[1];
+        }
         refuse(e.name + ": " + error.what());
       }
       const size_t dividend = solve->solve_left ? 1 : 0;

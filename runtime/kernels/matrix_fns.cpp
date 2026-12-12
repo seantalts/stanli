@@ -1081,12 +1081,10 @@ void tail_scatter(KernelCtx& ctx, int k, const std::vector<VarV>& xs) {
 
 // Under propto, Stan Math drops the terms whose arguments are all data, so a
 // data argument has to reach it as double. Calls f with x when active, and
-// with its value otherwise. Bind=false keeps x as var, for an argument whose
-// binding cannot change which terms Stan Math keeps.
-template <bool Bind = true, typename T, typename F>
+// with its value otherwise.
+template <typename T, typename F>
 stan::math::var bind_active(bool active, const T& x, F&& f) {
-  if constexpr (Bind)
-    if (!active) return f(stan::math::value_of(x));
+  if (!active) return f(stan::math::value_of(x));
   return f(x);
 }
 
@@ -4040,6 +4038,10 @@ void register_matrix_kernels() {
   register_kernel(OP_SOFTMAX, softmax);
   register_kernel(OP_GP_COV,
                   Kernel{gp_cov_fwd, gp_cov_bwd, nullptr, make_gp_cov_state});
+  // OP_WISHART_CHOL_LPDF, OP_INV_WISHART_CHOL_LPDF, OP_LKJ_CORR_CHOL_LPDF
+  // and OP_MULTI_GP_CHOL_LPDF have no kernel: the MIR lowering inlines those
+  // densities from runtime/stdlib/matrix (stdlib_matrix.hpp) before it
+  // would emit one. The opcodes stay so that later ones keep their numbers.
   register_kernel(OP_WISHART_LPDF,
                   Kernel{wish_fwd, wish_bwd, unit_seed_scratch<3>});
   register_kernel(OP_INV_WISHART_LPDF,

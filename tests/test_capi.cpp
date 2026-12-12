@@ -4450,7 +4450,10 @@ void test_models_on_separate_threads() {
 
 // Under STAN_THREADS each thread has its own autodiff stack, and a thread
 // that a binding starts has none. multi_student_t uses the stack even in a
-// double evaluation, so the bound on b needs it to unconstrain an init. The
+// double evaluation, so the bound on b needs it to unconstrain an init. That
+// holds only while multi_student_t runs its var-tape kernel (mst_eval in
+// runtime/kernels/matrix_fns.cpp builds a var nu); when it moves to
+// runtime/stdlib/matrix this test needs another density that does. The
 // oversized local makes write_array lower that branch as one large StanLIR
 // region. Each call runs on a new thread of its own and must match the main
 // thread.

@@ -13,10 +13,11 @@ namespace stanli {
 
 namespace {
 
-constexpr const char* kPieces[] = {
+// The binary payload of the program's portable MIR.
+constexpr unsigned char kMir[] = {
 #include "../stdlib/gen/matrix_stdlib.inc"
 };
-// The densities of kPieces, so that a lookup of any other density does not
+// The densities of kMir, so that a lookup of any other density does not
 // decode the program.
 constexpr std::string_view kDensities[] = {
 #include "../stdlib/gen/matrix_stdlib_names.inc"
@@ -60,17 +61,21 @@ Role role_of(const std::string& name) {
   return r;
 }
 
+// Each family points into its Library (StdlibMatrixFamily::funs), so a
+// Library is built where it stays and cannot be copied or moved.
 struct Library {
   mir::Program program;
   std::map<std::string, const mir::FunDef*> funs;
   std::map<std::string, StdlibMatrixFamily, std::less<>> families;
+  Library();
+  Library(const Library&) = delete;
+  Library& operator=(const Library&) = delete;
 };
 
-Library decode() {
-  Library lib;
-  std::string text;
-  for (const char* piece : kPieces) text += piece;
-  lib.program = decode_program(text);
+Library::Library() {
+  Library& lib = *this;
+  lib.program = decode_program_payload(
+      std::string_view(reinterpret_cast<const char*>(kMir), sizeof kMir));
   for (const mir::FunDef& f : lib.program.fun_defs)
     lib.funs[mir::function_key(f)] = &f;
   std::map<std::string, size_t> arity;
@@ -116,11 +121,10 @@ Library decode() {
     if (lib.families.find(density) == lib.families.end())
       throw std::logic_error(std::string(density) +
                              ": no functions in runtime/stdlib/matrix");
-  return lib;
 }
 
 const Library& library() {
-  static const Library lib = decode();
+  static const Library lib;
   return lib;
 }
 

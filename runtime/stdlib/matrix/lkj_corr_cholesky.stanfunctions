@@ -32,7 +32,11 @@ real lkj_corr_cholesky_term_2(matrix L, real eta) {
 
 real lkj_corr_cholesky_term_1_2(matrix L, real eta) {
   int Km1 = rows(L) - 1;
-  vector[Km1] log_diagonals = log(diagonal(L)[2:rows(L)]);
+  // The last Km1 entries of the diagonal, which has cols(L) entries: Stan
+  // Math's diagonal().tail(Km1), for a factor with fewer columns than rows
+  // too. With cols(L) < Km1 Stan Math reads outside the diagonal; here the
+  // slice raises an index error.
+  vector[Km1] log_diagonals = log(diagonal(L)[(cols(L) - Km1 + 1):cols(L)]);
   // Km1 - k for k = 1, ..., Km1.
   vector[Km1] values = reverse(linspaced_vector(Km1, 0, max(Km1 - 1, 0)))
                        .* log_diagonals;

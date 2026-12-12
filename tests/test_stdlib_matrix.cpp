@@ -13,6 +13,7 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+#include <stanli/rejection.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/math.hpp>
@@ -428,11 +429,16 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
     return;
   }
   if (want.status != 0) return;
-  double scale = std::max(1.0, std::fabs(want.lp));
-  for (double g : want.grad) scale = std::max(scale, std::fabs(g));
+  // The scale comes from the finite values: a non-finite value must match
+  // exactly, NaN with NaN and an infinity with the same infinity.
+  double scale = 1.0;
+  for (double x : want.grad)
+    if (std::isfinite(x)) scale = std::max(scale, std::fabs(x));
+  if (std::isfinite(want.lp)) scale = std::max(scale, std::fabs(want.lp));
   const auto near = [&](double a, double b) {
-    return a == b || (std::isnan(a) && std::isnan(b)) ||
-           std::fabs(a - b) <= kTol * scale;
+    if (!std::isfinite(a) || !std::isfinite(b))
+      return a == b || (std::isnan(a) && std::isnan(b));
+    return std::fabs(a - b) <= kTol * scale;
   };
   if (!near(got.lp, want.lp)) {
     ++failures;
@@ -572,6 +578,34 @@ void wisharts() {
     errors("negative diagonal", family, {M(neg), R(5), M(chol(spd(3)))});
     errors("scale negative diagonal", family, {M(chol(spd(3))), R(5), M(neg)});
     errors("empty", family, {M(MatD(0, 0)), R(5), M(MatD(0, 0))});
+    errors("nu nan", family, {M(chol(spd(2))), R(kNaN), M(chol(spd(2)))});
+    MatD zero = chol(spd(3));
+    zero(1, 1) = 0;
+    errors("zero diagonal", family, {M(zero), R(5), M(chol(spd(3)))});
+    errors("scale zero diagonal", family, {M(chol(spd(3))), R(5), M(zero)});
+    // Non-finite entries: a NaN or +inf diagonal passes check_positive, and
+    // an infinite entry below the diagonal makes the triangular solve put
+    // 0 * inf = NaN above it, which Stan Math's lower-triangle sum skips.
+    for (double bad : {kNaN, kInf, -kInf}) {
+      const std::string b = std::isnan(bad) ? "nan" : bad > 0 ? "inf" : "-inf";
+      // (1, 0) puts the NaN above the diagonal of the solve; (k - 1, 0) is
+      // in the last row, which has no entries above it.
+      for (auto [k, i] : {std::pair{3, 1}, std::pair{3, 2}, std::pair{4, 1}}) {
+        const std::string at =
+            " K=" + std::to_string(k) + " [" + std::to_string(i) + ",0]";
+        MatD below = chol(spd(k));
+        below(i, 0) = bad;
+        every_mask("below " + b + at, family,
+                   {M(below), R(5), M(chol(spd(k)))});
+        every_mask("scale below " + b + at, family,
+                   {M(chol(spd(k))), R(5), M(below)});
+      }
+      MatD diag = chol(spd(3));
+      diag(1, 1) = bad;
+      every_mask("diagonal " + b, family, {M(diag), R(5), M(chol(spd(3)))});
+      every_mask("scale diagonal " + b, family,
+                 {M(chol(spd(3))), R(5), M(diag)});
+    }
   }
 }
 
@@ -612,6 +646,18 @@ void lkjs() {
   l = corr_chol(3);
   l(2, 2) = -0.1;
   errors("negative diagonal", kLkjCorrChol, {M(l), R(2)});
+  // A factor with fewer columns than rows passes check_cholesky_factor.
+  // Stan Math then reads the last K - 1 entries of its diagonal.
+  every_mask("3x2", kLkjCorrChol, {M(corr_chol(3).leftCols(2)), R(2.5)});
+  every_mask("3x2 eta=1", kLkjCorrChol, {M(corr_chol(3).leftCols(2)), R(1)});
+  // An infinite or NaN diagonal entry with eta == 1, where Stan Math leaves
+  // out (2 eta - 2) log L[k, k] when eta is data.
+  for (double bad : {kInf, kNaN}) {
+    l = corr_chol(3);
+    l(1, 1) = bad;
+    every_mask(std::string("eta=1 diagonal ") + (bad > 0 ? "inf" : "nan"),
+               kLkjCorrChol, {M(l), R(1)});
+  }
 }
 
 void multi_gps() {
@@ -653,6 +699,55 @@ void multi_gps() {
   MatD upper = chol(spd(3));
   upper(0, 1) = 1;
   errors("upper", kMultiGpChol, {M(rect(2, 3)), M(upper), V(positive(2))});
+  // A 3 x 2 factor passes check_cholesky_factor; mdivide_left_tri_low's
+  // check_square then rejects it, but only where that term runs.
+  every_mask("3x2", kMultiGpChol,
+             {M(rect(2, 3)), M(chol(spd(3)).leftCols(2)), V(positive(2))});
+}
+
+// A user function's fatal_error() in an argument of a stdlib density stays
+// a FatalError in both engines: only the density's own fatal_error() is
+// std::invalid_argument (stdlib_matrix.hpp).
+void user_fatal_error() {
+  const std::string mir = slurp("tests/fixtures/stdlib_matrix_fatal_error.mir");
+  const auto run = [&](const char* what, double l11, double eta,
+                       const std::string& want) {
+    const std::string data = "{\"L\":[[" + number(l11) + ",0],[0.6,0.8]]}";
+    for (bool interpreted : {false, true}) {
+      const std::string at = std::string("user fatal_error ") + what +
+                             (interpreted ? " interpreted" : "");
+      std::string got = "value";
+      try {
+        if (interpreted) {
+          const auto m =
+              stanli::oracle::prepare(mir, stanli::DataMap::from_json(data), 1);
+          stanli::oracle::evaluate(*m, {eta}, false);
+        } else {
+          stanli::CompiledModel cm =
+              stanli::compile_model(mir, stanli::DataMap::from_json(data));
+          stanli::Executor ex(std::move(cm.program));
+          ex.params_data()[0] = eta;
+          std::vector<double> grad(1);
+          ex.gradient(grad.data());
+        }
+      } catch (const stanli::FatalError& e) {
+        got = std::string("FatalError: ") + e.what();
+      } catch (const std::exception& e) {
+        got = std::string("other: ") + e.what();
+      }
+      ++compared;
+      if (got != want) {
+        ++failures;
+        std::printf("FAIL %s: got \"%s\", want \"%s\"\n", at.c_str(),
+                    got.c_str(), want.c_str());
+      }
+    }
+  };
+  run("none", 1, 2, "value");
+  // Known when the model is lowered with the data.
+  run("data", 2, 2, "FatalError: checked: L[1, 1] is 2 and eta is 2");
+  // Known only when the gradient runs.
+  run("parameter", 1, 6, "FatalError: checked: L[1, 1] is 1 and eta is 6");
 }
 
 }  // namespace
@@ -661,6 +756,7 @@ int main() {
   wisharts();
   lkjs();
   multi_gps();
+  user_fatal_error();
   std::printf("compared %d cases; %d shape cases not run\n", compared, not_run);
   return finish("test_stdlib_matrix");
 }
