@@ -1561,8 +1561,7 @@ bool IrGlmFuser::emit_loop_form(OpId glm_oi, const IrPeel& P, GlmFamily family,
       ta = *it;
       break;
     }
-    if ((o.flags & (ir::kEffect | ir::kMayThrow)) || o.n_regions != 0 ||
-        o.kind == OpKind::TargetAdd)
+    if (ir::op_is_pinned(o) || o.n_regions != 0 || o.kind == OpKind::TargetAdd)
       return false;
   }
   if (!ta.valid()) return false;

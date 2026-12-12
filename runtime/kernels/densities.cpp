@@ -11,14 +11,7 @@ void register_stdlib_density_kernels();
 
 void register_density_kernels() {
   register_fused_glm_gather_kernel();
-#define STANLI_REGISTER_DENSITY(code, fn, n, tier)                             \
-  register_kernel(code, with_cached_micro(Kernel{fn##_fwd_gen, density_bwd<n>, \
-                                                 density_scratch<n>, nullptr,  \
-                                                 backward_reads_none},         \
-                                          density_micro<n>));
-  STANLI_GRID_DENSITY_LIST(STANLI_REGISTER_DENSITY)
   register_stdlib_density_kernels();
-#undef STANLI_REGISTER_DENSITY
   // Hand-written GLM kernels (fused matrix GEMV/BLAS).
   register_kernel(OP_BERNOULLI_LOGIT_GLM_LPMF,
                   Kernel{bernoulli_logit_glm_fwd, bernoulli_logit_glm_bwd,

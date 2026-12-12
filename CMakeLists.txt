@@ -299,7 +299,6 @@ if(EMSCRIPTEN)
   # trades their straight-line speed for size.
   set_source_files_properties(
     runtime/kernels/densities_glm.cpp
-    runtime/kernels/densities_rest_b.cpp
     runtime/kernels/densities_cdf_a.cpp
     runtime/kernels/densities_cdf_b.cpp
     PROPERTIES COMPILE_OPTIONS -Oz)
@@ -660,7 +659,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities.cpp
   runtime/kernels/densities_glm.cpp
   runtime/kernels/fused_glm_gather.cpp
-  runtime/kernels/densities_rest_b.cpp
   runtime/kernels/densities_cdf_a.cpp
   runtime/kernels/densities_cdf_b.cpp
   runtime/kernels/stdlib_densities.cpp
@@ -737,6 +735,7 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_ad.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_passes.cpp
+  runtime/src/stanlir_stdlib_inline.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp

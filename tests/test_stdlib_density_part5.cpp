@@ -26,5 +26,7 @@ template void test_family<Pareto>();
 template void test_accuracy<Uniform>();
 template void test_ieee_edges<Uniform>();
 template void test_family<Uniform>();
+template void test_ieee_edges<VonMises>();
+template void test_family<VonMises>();
 
 }  // namespace stdlib_density_test

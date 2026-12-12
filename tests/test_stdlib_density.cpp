@@ -2099,6 +2099,7 @@ int main() {
   test_ieee_edges<Pareto>();
   test_ieee_edges<Rayleigh>();
   test_ieee_edges<BetaProportion>();
+  test_ieee_edges<VonMises>();
   test_family<Weibull>();
   test_family<ExpModNormal>();
   test_family<SkewNormal>();
@@ -2118,6 +2119,33 @@ int main() {
   test_family<Pareto>();
   test_family<Rayleigh>();
   test_family<BetaProportion>();
+  test_family<VonMises>();
+  // High-kappa von_mises precision & extreme-kappa stability checks:
+  // (a) at y = mu = 0, kappa = 1e6, d/dkappa = 1 - I_1(1e6)/I_0(1e6) =
+  //     5.000001250000125e-7; both scalar and vector kernels must agree to
+  //     < 1e-12 relative error.
+  // (b) at y = mu = {0, 0}, kappa = 1e308, shifted form returns finite
+  //     ~707.3577 rather than NaN or cancelling to 0.
+  {
+    const double exact_dk = 5.000001250000125e-7;
+    const Call s = run_kernel(OP_VON_MISES_LPDF, {{0.0}, {0.0}, {1e6}},
+                              DensityMode{7u, false, false});
+    const Call v =
+        run_kernel(OP_VON_MISES_LPDF, {{0.0, 0.0}, {0.0, 0.0}, {1e6}},
+                   DensityMode{7u, false, false});
+    check(s.error.empty() && v.error.empty(),
+          "von_mises kappa=1e6 runs cleanly");
+    check(std::fabs(s.grad[2][0] - exact_dk) / exact_dk < 1e-12,
+          "von_mises kappa=1e6 scalar d/dkappa matches exact to 1e-12");
+    check(std::fabs(v.grad[2][0] / 2.0 - exact_dk) / exact_dk < 1e-12,
+          "von_mises kappa=1e6 vector d/dkappa matches exact to 1e-12");
+    const Call big =
+        run_kernel(OP_VON_MISES_LPDF, {{0.0, 0.0}, {0.0, 0.0}, {1e308}},
+                   DensityMode{7u, false, false});
+    check(big.error.empty() && std::isfinite(big.lp) &&
+              std::fabs(big.lp - 707.35833157575678) < 1e-10,
+          "von_mises kappa=1e308 returns finite exact ~707.3583");
+  }
   if (failures) {
     std::printf("test_stdlib_density: %d failures\n", failures);
     return 1;

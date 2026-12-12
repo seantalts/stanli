@@ -36,6 +36,7 @@
 // cell is skipped.
 #include <stanli/message_sink.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 
@@ -420,7 +421,7 @@ void dead_code(Module& m, uint32_t fn_idx, const FnInfo& info) {
   std::vector<uint8_t> live_op(m.num_ops(), 0), live_val(m.types.size(), 0);
   for (ValueId r : fn.results) live_val[r.v] = 1;
   auto root = [](const Op& op) {
-    if (op.flags & (kEffect | kMayThrow | kKeepUnread)) return true;
+    if (op_is_pinned(op)) return true;
     return (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) !=
            0;
   };

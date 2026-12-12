@@ -164,7 +164,37 @@ void binary_bwd_for(KernelCtx& ctx, F&& f) {
     extremum_bwd<true>(ctx);
   else if constexpr (Code == OP_FMIN)
     extremum_bwd<false>(ctx);
-  else
+  else if constexpr (Code == OP_LOG_MODIFIED_BESSEL_1) {
+    if (!ctx.in_adj[0].data && ctx.in_adj[1].data) {
+      const bool s0 = ctx.in[0].len == 1, s1 = ctx.in[1].len == 1;
+      const int64_t n = ctx.out.len;
+      bool all_zero_order = true;
+      for (int64_t i = 0; i < (s0 ? 1 : n); ++i) {
+        if (ctx.in[0].data[i] != 0.0) {
+          all_zero_order = false;
+          break;
+        }
+      }
+      if (all_zero_order) {
+        const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+        if (s1) {
+          const double deriv = log_bessel_i0_deriv(ctx.in[1].data[0]);
+          double acc = 0.0;
+          for (int64_t i = n; i-- > 0;) acc += dout[i];
+          if (acc != 0.0) ctx.in_adj[1].data[0] += acc * deriv;
+        } else {
+          for (int64_t i = n; i-- > 0;) {
+            const double d = dout[i];
+            if (d != 0.0)
+              ctx.in_adj[1].data[i] +=
+                  d * log_bessel_i0_deriv(ctx.in[1].data[i]);
+          }
+        }
+        return;
+      }
+    }
+    binary_bwd(ctx, f);
+  } else
     binary_bwd(ctx, f);
 }
 

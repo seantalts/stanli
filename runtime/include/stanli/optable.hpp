@@ -279,25 +279,13 @@ namespace stanli {
 // elementwise copy, and is how the long tail gets to exist at all.
 #define STANLI_DENSITY_FULL_MASKS 1
 #define STANLI_DENSITY_PROPTO 2
-// The sub-lists are the shard boundaries. Each one is a translation unit
-// (densities_*.cpp), because the instantiations are what make this
-// expensive to compile: the tier-3 distributions below expand to about
-// 2 * 4^N copies of a stan-math template each, and one file holding all of them
-// peaked at 7.6 GB of compiler memory. Splitting is the only lever, since
-// the instantiations themselves are the product.
-//
-// Balance them by COST, not by count. A tier-3 four-argument density is
-// worth about eight tier-2 two-argument ones, which is why the lists differ
-// in length.
-#define STANLI_SCALAR_DENSITY_LIST_REST_B(X) \
-  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)
-
 // The densities whose kernel comes from the Stan standard library
 // (runtime/stdlib, kernels/stdlib_densities*.cpp) rather than from an
 // instantiation of Stan Math. They keep every other property of the list.
 // Split across two TUs (_A and _B) so Clang ASan/UBSan builds stay fast and
 // within 16 GB CI runner memory.
 #define STANLI_STDLIB_DENSITY_LIST_A(X)                                  \
+  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)                             \
   X(OP_NORMAL_LPDF, normal_lpdf, 3, 3)                                   \
   X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)                           \
   X(OP_CAUCHY_LPDF, cauchy_lpdf, 3, 3)                                   \
@@ -384,6 +372,7 @@ namespace stanli {
   X(pareto_lpdf, AfterEmpty, y, y_min, alpha)                   \
   X(rayleigh_lpdf, First, y, sigma)                             \
   X(beta_proportion_lpdf, AfterEmpty, y, mu, kappa)             \
+  X(von_mises_lpdf, First, y, mu, kappa)                        \
   X(bernoulli_lpmf, First, y, theta)                            \
   X(bernoulli_logit_lpmf, AfterEmpty, y, alpha)                 \
   X(poisson_lpmf, First, y, lambda)                             \
@@ -490,12 +479,7 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
   return nullptr;
 }
 
-// The densities whose kernel instantiates Stan Math (densities_*.cpp).
-#define STANLI_GRID_DENSITY_LIST(X) STANLI_SCALAR_DENSITY_LIST_REST_B(X)
-
-#define STANLI_SCALAR_DENSITY_LIST(X) \
-  STANLI_GRID_DENSITY_LIST(X)         \
-  STANLI_STDLIB_DENSITY_LIST(X)
+#define STANLI_SCALAR_DENSITY_LIST(X) STANLI_STDLIB_DENSITY_LIST(X)
 
 // Discrete densities: an integer outcome that rides in idata instead of
 // on a propagator edge, plus NReal real arguments that behave exactly like

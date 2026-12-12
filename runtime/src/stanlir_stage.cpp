@@ -39,7 +39,7 @@ bool StageMap::active(ValueId v) const {
 
 bool StageMap::pinned(OpId oi) const {
   const Op o = m_.op(oi);
-  return (o.flags & (kEffect | kMayThrow)) != 0 ||
+  return op_is_pinned(o) ||
          (op_traits(o.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0;
 }
 

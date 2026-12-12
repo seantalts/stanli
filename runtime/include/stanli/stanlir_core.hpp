@@ -8,6 +8,13 @@
 namespace stanli {
 namespace ir {
 
+// True when `op` must stay anchored in place (cannot be dropped, reordered
+// across effects/barriers, or speculatively hoisted/sunk): side effects,
+// potential throws, or unread ops kept to preserve Stan's AD/NaN semantics.
+inline bool op_is_pinned(const Op& op) {
+  return (op.flags & (kEffect | kMayThrow | kKeepUnread)) != 0;
+}
+
 // Lowers every function in `m` to IrStage::Core:
 //  - Rewrites OpKind::Copy -> OpKind::Reshape.
 //  - Rewrites OpKind::Reduce -> OpKind::CallKernel (Forward) invoking the
