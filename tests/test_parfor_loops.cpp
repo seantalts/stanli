@@ -22,6 +22,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace stanli;
@@ -115,8 +116,8 @@ void check_analysis() {
     const ValueId init = b.constant(0.0);
     const ValueId lo = b.constant_i32(0);
     const ValueId hi = b.constant_i32(15);
-    const auto out =
-        b.for_loop(lo, hi, {init}, [&](ValueId iv, const std::vector<ValueId>& c) {
+    const auto out = b.for_loop(
+        lo, hi, {init}, [&](ValueId iv, const std::vector<ValueId>& c) {
           const ValueId xi = b.extract(x, {iv});
           const ValueId next = b.binary(BinaryOp::Add, c[0], xi);
           b.target_add(next);
@@ -188,12 +189,14 @@ void check_analysis() {
     });
     b.set_results({});
     const ParForAnalysis a = analyze_parfor_loop(m, fn, first_for(m));
-    expect_true(stateful ? "stateful kernel refused"
-                         : "nested OP_REDUCE_SUM refused",
-                !a.safe);
+    expect_true(
+        stateful ? "stateful kernel refused" : "nested OP_REDUCE_SUM refused",
+        !a.safe);
   }
 
-  // (f) While with side effects (Reject/TargetAdd) inside body: refused.
+  // (f) Nested While inside body (even pure, without side effects): refused
+  // unconditionally to prevent non-termination in later chunks after an earlier
+  // chunk rejects.
   {
     Module m;
     Builder b(m);
@@ -202,21 +205,22 @@ void check_analysis() {
     const ValueId lo = b.constant_i32(0);
     const ValueId hi = b.constant_i32(15);
     b.for_loop(lo, hi, {}, [&](ValueId, const std::vector<ValueId>&) {
-      b.while_loop(
+      const auto w = b.while_loop(
           {b.constant_i32(0)},
           [&](const std::vector<ValueId>& c) {
             return std::make_pair(b.cmp(CmpOp::Lt, c[0], b.constant_i32(2)), c);
           },
           [&](const std::vector<ValueId>& c) {
-            b.target_add(x);
             return std::vector<ValueId>{
                 b.binary(BinaryOp::IAdd, c[0], b.constant_i32(1))};
           });
+      (void)w;
+      b.target_add(x);
       return std::vector<ValueId>{};
     });
     b.set_results({});
     const ParForAnalysis a = analyze_parfor_loop(m, fn, first_for(m));
-    expect_true("While with TargetAdd refused", !a.safe);
+    expect_true("pure nested While refused unconditionally", !a.safe);
   }
 
   // (g) Runtime (non-constant) bounds: refused.
@@ -260,51 +264,69 @@ void check_analysis() {
 // ---------------------------------------------------------------------------
 void check_bit_exact_parity(int n_captured) {
   constexpr int64_t N = 128;
-  auto m = std::make_shared<Module>();
-  m->data_pool.resize((size_t)N);
-  for (int64_t i = 0; i < N; ++i)
-    m->data_pool[(size_t)i] = 0.25 + 0.01 * double(i);
+  // Build an independent un-outlined reference module as the ground-truth
+  // oracle for lp and grad.
+  auto build_module = [&]() -> std::pair<std::shared_ptr<Module>, uint32_t> {
+    auto mod = std::make_shared<Module>();
+    mod->data_pool.resize((size_t)N);
+    for (int64_t i = 0; i < N; ++i)
+      mod->data_pool[(size_t)i] = 0.25 + 0.01 * double(i);
 
-  Builder b(*m);
-  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
-  const ValueId theta = b.param(Type::vec(n_captured), true, true);
-  const ValueId y = b.data(Type::vec((int32_t)N), 0);
+    Builder b(*mod);
+    const uint32_t fn_id = b.begin_function(FunctionRole::LogProb);
+    const ValueId theta = b.param(Type::vec(n_captured), true, true);
+    const ValueId y = b.data(Type::vec((int32_t)N), 0);
 
-  // Create `n_captured` distinct outer scalar values (testing Concat packing
-  // when n_captured > 6).
-  std::vector<ValueId> caps;
-  for (int k = 0; k < n_captured; ++k) {
-    const ValueId tk = b.extract(theta, {b.constant_i32(k)});
-    caps.push_back(b.unary(UnaryOp::Exp, tk));
-  }
-
-  const ValueId lo = b.constant_i32(0);
-  const ValueId hi = b.constant_i32((int32_t)(N - 1));
-  b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
-    const ValueId yi = b.extract(y, {iv});
-    ValueId acc = b.constant(0.0);
+    std::vector<ValueId> caps;
     for (int k = 0; k < n_captured; ++k) {
-      const ValueId diff = b.binary(BinaryOp::Sub, yi, caps[(size_t)k]);
-      const ValueId term = b.unary(UnaryOp::Log1pExp, diff);
-      acc = b.binary(BinaryOp::Add, acc, term);
+      const ValueId tk = b.extract(theta, {b.constant_i32(k)});
+      caps.push_back(b.unary(UnaryOp::Exp, tk));
     }
-    b.target_add(b.unary(UnaryOp::Neg, acc));
-    return std::vector<ValueId>{};
-  });
-  b.set_results({});
 
-  // Compile un-outlined serial reference for numerical accuracy check.
+    const ValueId lo = b.constant_i32(0);
+    const ValueId hi = b.constant_i32((int32_t)(N - 1));
+    b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+      const ValueId yi = b.extract(y, {iv});
+      ValueId acc = b.constant(0.0);
+      for (int k = 0; k < n_captured; ++k) {
+        const ValueId diff = b.binary(BinaryOp::Sub, yi, caps[(size_t)k]);
+        const ValueId term = b.unary(UnaryOp::Log1pExp, diff);
+        acc = b.binary(BinaryOp::Add, acc, term);
+      }
+      b.target_add(b.unary(UnaryOp::Neg, acc));
+      return std::vector<ValueId>{};
+    });
+    b.set_results({});
+    return {std::move(mod), fn_id};
+  };
+
   std::vector<double> x((size_t)n_captured);
   for (int k = 0; k < n_captured; ++k) x[(size_t)k] = -0.3 + 0.13 * double(k);
 
+  // Un-outlined serial oracle.
+  auto [oracle_m, oracle_fn] = build_module();
+  {
+    ParForScope disable(-1);
+    expect_true("oracle not outlined",
+                pass_outline_parfor_loops(*oracle_m, oracle_fn) == 0);
+  }
+  auto oracle_prog = compile_high_module(
+      oracle_m, oracle_fn, {LiveIn{"theta", n_captured, true, true}});
+  StanLirRunner oracle_runner(oracle_prog);
+  std::vector<double> oracle_grad((size_t)n_captured, 0.0);
+  const double oracle_lp =
+      oracle_runner.gradient(nullptr, x.data(), nullptr, oracle_grad.data());
+
+  // Outlined program.
+  auto [m, fn] = build_module();
   ParForScope force(8);
   const int outlined = pass_outline_parfor_loops(*m, fn);
   expect_true("check_bit_exact_parity(" + std::to_string(n_captured) +
                   "): outlined 1 loop",
               outlined == 1);
 
-  auto prog = compile_high_module(
-      m, fn, {LiveIn{"theta", n_captured, true, true}});
+  auto prog =
+      compile_high_module(m, fn, {LiveIn{"theta", n_captured, true, true}});
 
   double ref_lp = 0.0;
   double ref_val_lp = 0.0;
@@ -322,11 +344,21 @@ void check_bit_exact_parity(int n_captured) {
 
     for (int rep = 0; rep < 6; ++rep) {
       std::vector<double> grad((size_t)n_captured, 0.0);
-      const double lp = runner.gradient(team.get(), x.data(), nullptr, grad.data());
+      const double lp =
+          runner.gradient(team.get(), x.data(), nullptr, grad.data());
       runner.set_reduce_context(team.get());
       const double val_lp = runner.forward_values(x.data(), nullptr);
 
       expect_true("lp finite", std::isfinite(lp));
+      expect_true(
+          "lp matches un-outlined oracle",
+          std::fabs(lp - oracle_lp) <= 1e-12 * (1.0 + std::fabs(oracle_lp)));
+      for (int k = 0; k < n_captured; ++k) {
+        expect_true(
+            "grad[" + std::to_string(k) + "] matches un-outlined oracle",
+            std::fabs(grad[(size_t)k] - oracle_grad[(size_t)k]) <=
+                1e-12 * (1.0 + std::fabs(oracle_grad[(size_t)k])));
+      }
       expect_true("values_only lp bit-exact with gradient lp",
                   bits_equal(lp, val_lp));
       if (!have_ref) {
@@ -418,9 +450,9 @@ void check_deterministic_exceptions(bool fatal) {
       } catch (const std::exception& e) {
         caught = e.what();
       }
-      expect_true(std::string(fatal ? "FatalError" : "Reject") + " tpc=" +
-                      std::to_string(tpc) + " lowest chunk wins (" + caught +
-                      ")",
+      expect_true(std::string(fatal ? "FatalError" : "Reject") +
+                      " tpc=" + std::to_string(tpc) + " lowest chunk wins (" +
+                      caught + ")",
                   caught.find(expected_msg) != std::string::npos);
 
       // Recovery: valid evaluation on the same runner must succeed cleanly.
@@ -461,8 +493,8 @@ void check_mcmc_byte_identical_draws() {
   // Weak normal prior on theta.
   for (int k = 0; k < P; ++k) {
     const ValueId tk = b.extract(theta, {b.constant_i32(k)});
-    b.target_add(
-        b.binary(BinaryOp::Mul, b.constant(-0.5), b.unary(UnaryOp::Square, tk)));
+    b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                          b.unary(UnaryOp::Square, tk)));
   }
 
   // Parallelizable likelihood loop over N observations.
@@ -474,13 +506,13 @@ void check_mcmc_byte_identical_draws() {
   const ValueId hi = b.constant_i32((int32_t)(N - 1));
   b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
     const ValueId yi = b.extract(y, {iv});
-    const ValueId mu = b.binary(
-        BinaryOp::Add, t0,
-        b.binary(BinaryOp::Mul, t1, b.unary(UnaryOp::Tanh, yi)));
+    const ValueId mu =
+        b.binary(BinaryOp::Add, t0,
+                 b.binary(BinaryOp::Mul, t1, b.unary(UnaryOp::Tanh, yi)));
     const ValueId diff = b.binary(BinaryOp::Sub, yi, mu);
-    const ValueId sigma = b.unary(UnaryOp::Exp,
-                                  b.binary(BinaryOp::Add, t2,
-                                           b.binary(BinaryOp::Mul, b.constant(0.1), t3)));
+    const ValueId sigma = b.unary(
+        UnaryOp::Exp, b.binary(BinaryOp::Add, t2,
+                               b.binary(BinaryOp::Mul, b.constant(0.1), t3)));
     const ValueId z = b.binary(BinaryOp::Div, diff, sigma);
     const ValueId lp_i = b.binary(
         BinaryOp::Sub,
@@ -492,7 +524,8 @@ void check_mcmc_byte_identical_draws() {
   b.set_results({});
 
   ParForScope force(8);
-  expect_true("MCMC test loop outlined", pass_outline_parfor_loops(*m, fn) == 1);
+  expect_true("MCMC test loop outlined",
+              pass_outline_parfor_loops(*m, fn) == 1);
   auto prog = compile_high_module(m, fn, {LiveIn{"theta", P, true, true}});
 
   ModelProgram mp;
@@ -523,7 +556,8 @@ void check_mcmc_byte_identical_draws() {
       ref_draws = draws;
     } else {
       for (size_t s = 0; s < draws.size(); ++s) {
-        expect_true("draw size matches", draws[s].size() == ref_draws[s].size());
+        expect_true("draw size matches",
+                    draws[s].size() == ref_draws[s].size());
         for (size_t j = 0; j < draws[s].size(); ++j) {
           expect_true("MCMC tpc=" + std::to_string(tpc) + " draw[" +
                           std::to_string(s) + "][" + std::to_string(j) +
@@ -540,6 +574,274 @@ void check_mcmc_byte_identical_draws() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 5. Non-unit upstream seed & OP_PAR_FOR inside a top-level If branch
+// ---------------------------------------------------------------------------
+void check_non_unit_seed_and_if_branch() {
+  constexpr int64_t N = 64;
+  auto build_if_loop = [&]() -> std::pair<std::shared_ptr<Module>, uint32_t> {
+    auto m = std::make_shared<Module>();
+    m->data_pool.resize((size_t)N);
+    for (int64_t i = 0; i < N; ++i)
+      m->data_pool[(size_t)i] = 0.5 + 0.02 * double(i);
+
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    const ValueId y = b.data(Type::vec((int32_t)N), 0);
+    const ValueId cond = b.cmp(CmpOp::Gt, x, b.constant(-100.0));
+    b.if_else(
+        cond,
+        [&]() {
+          const ValueId lo = b.constant_i32(0);
+          const ValueId hi = b.constant_i32((int32_t)(N - 1));
+          b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+            const ValueId yi = b.extract(y, {iv});
+            const ValueId diff = b.binary(BinaryOp::Sub, yi, x);
+            b.target_add(b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, diff)));
+            return std::vector<ValueId>{};
+          });
+          return std::vector<ValueId>{};
+        },
+        [&]() { return std::vector<ValueId>{}; });
+    b.set_results({});
+    return {std::move(m), fn};
+  };
+
+  auto [m, fn] = build_if_loop();
+  ParForScope force(4);
+  expect_true("If-nested For outlined", pass_outline_parfor_loops(*m, fn) == 1);
+
+  // Compile non-joint Fwd/Bwd so we can invoke forward() + reverse(seed=2.5).
+  auto prog = std::make_shared<StanLirProgram>();
+  prog->plain_fn = fn;
+  prog->multi_sweep = false;
+  AdOptions ad_opt;
+  ad_opt.multi_sweep = false;
+  ad_opt.contract_fma = true;
+  ad_opt.joint = false;
+  prog->ad = build_reverse_ad(*m, fn, ad_opt);
+  lower_to_core(*m);
+  compact_pool(*m);
+  assert_module_valid(*m, IrStage::Core, "test_parfor_non_unit_seed");
+  prog->has_target = true;
+  prog->kind = ProgramKind::Island;
+  prog->ins = {LiveIn{"x", 1, true, true}};
+  prog->module = m;
+
+  const double x = 1.25;
+  double grad_unit = 0.0;
+  double grad_scaled = 0.0;
+  std::unique_ptr<ReduceExecutionContext> team;
+  if (thread_safe_build()) team = std::make_unique<ReduceExecutionContext>(4);
+  StanLirRunner runner(prog);
+  runner.set_reduce_context(team.get());
+  const double lp1 = runner.forward(&x, nullptr);
+  runner.reverse(nullptr, 1.0, &grad_unit);
+  const double lp2 = runner.forward(&x, nullptr);
+  runner.reverse(nullptr, 2.5, &grad_scaled);
+  expect_true("non-unit seed forward lp bit-exact", bits_equal(lp1, lp2));
+  expect_true("non-unit seed scales gradient by 2.5",
+              std::fabs(grad_scaled - 2.5 * grad_unit) <=
+                  1e-12 * (1.0 + std::fabs(2.5 * grad_unit)));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zero-capture loop (Arg/Const only) and mixed I32+F64 packed captures (>6)
+// ---------------------------------------------------------------------------
+void check_zero_and_mixed_packed_captures() {
+  // (a) Zero captured runtime inputs (reads only Arg data + Const).
+  {
+    constexpr int64_t N = 64;
+    auto m = std::make_shared<Module>();
+    m->data_pool.resize((size_t)N);
+    for (int64_t i = 0; i < N; ++i)
+      m->data_pool[(size_t)i] = 1.0 + 0.05 * double(i);
+
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    const ValueId y = b.data(Type::vec((int32_t)N), 0);
+    b.target_add(b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, x)));
+    b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId yi = b.extract(y, {iv});
+                 b.target_add(b.unary(UnaryOp::Log, yi));
+                 return std::vector<ValueId>{};
+               });
+    b.set_results({});
+
+    ParForScope force(4);
+    expect_true("zero-capture loop outlined",
+                pass_outline_parfor_loops(*m, fn) == 1);
+    auto prog = compile_high_module(m, fn, {LiveIn{"x", 1, true, true}});
+    const double xv = 2.0;
+    double g1 = 0.0, g4 = 0.0;
+    StanLirRunner r1(prog);
+    const double lp1 = r1.gradient(nullptr, &xv, nullptr, &g1);
+    expect_true("zero-capture grad matches -2*x", std::fabs(g1 + 4.0) < 1e-12);
+    if (thread_safe_build()) {
+      ReduceExecutionContext team(4);
+      StanLirRunner r4(prog);
+      const double lp4 = r4.gradient(&team, &xv, nullptr, &g4);
+      expect_true("zero-capture lp bit-identical tpc=1 vs 4",
+                  bits_equal(lp1, lp4));
+      expect_true("zero-capture grad bit-identical tpc=1 vs 4",
+                  bits_equal(g1, g4));
+    }
+  }
+
+  // (b) Mixed I32 + F64 packed captures (> 6 total captured inputs).
+  {
+    constexpr int64_t N = 64;
+    auto build_mixed = [&]() -> std::pair<std::shared_ptr<Module>, uint32_t> {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId theta = b.param(Type::vec(6), true, true);
+      const ValueId k_i32 = b.param(Type::scalar(Elem::I32), false, false);
+      const ValueId flag_i1 = b.param(Type::scalar(Elem::I1), false, false);
+
+      std::vector<ValueId> fcaps;
+      for (int j = 0; j < 6; ++j) {
+        const ValueId tj = b.extract(theta, {b.constant_i32(j)});
+        fcaps.push_back(b.binary(BinaryOp::Add, tj, b.constant(0.1 * j)));
+      }
+      // 8 outer captures: 2 non-F64 (k_i32, flag_i1) + 6 F64 -> forces Concat
+      // packing with Cast(ToF64) on non-F64 parts.
+      b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId idx = b.binary(BinaryOp::IAdd, iv, k_i32);
+                   const ValueId idx_f = b.cast(CastOp::ToF64, idx);
+                   ValueId acc = b.select(flag_i1, idx_f, b.constant(0.0));
+                   for (int j = 0; j < 6; ++j)
+                     acc = b.binary(BinaryOp::Add, acc, fcaps[(size_t)j]);
+                   b.target_add(b.unary(
+                       UnaryOp::Neg, b.unary(UnaryOp::Log1pExp,
+                                             b.binary(BinaryOp::Mul,
+                                                      b.constant(0.01), acc))));
+                   return std::vector<ValueId>{};
+                 });
+      b.set_results({});
+      return {std::move(m), fn};
+    };
+
+    const std::vector<LiveIn> ins = {
+        LiveIn{"theta", 6, true, true},
+        LiveIn{"k_i32", 1, false, false},
+        LiveIn{"flag_i1", 1, false, false},
+    };
+    const std::vector<double> x = {0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 3.0, 1.0};
+
+    auto [om, ofn] = build_mixed();
+    auto oprog = compile_high_module(om, ofn, ins);
+    StanLirRunner orun(oprog);
+    std::vector<double> ograd(8, 0.0);
+    const double olp = orun.gradient(nullptr, x.data(), nullptr, ograd.data());
+
+    auto [m, fn] = build_mixed();
+    ParForScope force(4);
+    expect_true("mixed I32+F64 packed loop outlined",
+                pass_outline_parfor_loops(*m, fn) == 1);
+    auto prog = compile_high_module(m, fn, ins);
+
+    StanLirRunner r1(prog);
+    std::vector<double> g1(8, 0.0);
+    const double lp1 = r1.gradient(nullptr, x.data(), nullptr, g1.data());
+    expect_true("mixed packed lp matches oracle",
+                std::fabs(lp1 - olp) <= 1e-12 * (1.0 + std::fabs(olp)));
+    for (size_t k = 0; k < 6; ++k) {
+      expect_true(
+          "mixed packed grad matches oracle",
+          std::fabs(g1[k] - ograd[k]) <= 1e-12 * (1.0 + std::fabs(ograd[k])));
+    }
+    if (thread_safe_build()) {
+      ReduceExecutionContext team(4);
+      StanLirRunner r4(prog);
+      std::vector<double> g4(8, 0.0);
+      const double lp4 = r4.gradient(&team, x.data(), nullptr, g4.data());
+      expect_true("mixed packed lp bit-identical tpc=1 vs 4",
+                  bits_equal(lp1, lp4));
+      for (size_t k = 0; k < 6; ++k) {
+        expect_true("mixed packed grad bit-identical tpc=1 vs 4",
+                    bits_equal(g1[k], g4[k]));
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Concurrent Executor clones running OP_PAR_FOR on separate teams
+// ---------------------------------------------------------------------------
+void check_concurrent_clones() {
+  if (!thread_safe_build()) return;
+  constexpr int64_t N = 96;
+  constexpr int64_t P = 3;
+  auto m = std::make_shared<Module>();
+  m->data_pool.resize((size_t)N);
+  for (int64_t i = 0; i < N; ++i)
+    m->data_pool[(size_t)i] = 0.1 + 0.02 * double(i);
+
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId theta = b.param(Type::vec((int32_t)P), true, true);
+  const ValueId y = b.data(Type::vec((int32_t)N), 0);
+  const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+  const ValueId t1 = b.extract(theta, {b.constant_i32(1)});
+  const ValueId t2 = b.extract(theta, {b.constant_i32(2)});
+  b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId yi = b.extract(y, {iv});
+               const ValueId d = b.binary(BinaryOp::Sub, yi, t0);
+               const ValueId term =
+                   b.binary(BinaryOp::Add, b.unary(UnaryOp::Square, d),
+                            b.unary(UnaryOp::Log1pExp,
+                                    b.binary(BinaryOp::Mul, t1,
+                                             b.binary(BinaryOp::Add, yi, t2))));
+               b.target_add(b.unary(UnaryOp::Neg, term));
+               return std::vector<ValueId>{};
+             });
+  b.set_results({});
+
+  ParForScope force(8);
+  expect_true("concurrent clones loop outlined",
+              pass_outline_parfor_loops(*m, fn) == 1);
+  auto prog = compile_high_module(m, fn, {LiveIn{"theta", P, true, true}});
+
+  ModelProgram mp;
+  mp.program = prog;
+  mp.slot_lens = {P};
+
+  const std::vector<double> x = {0.4, -0.7, 0.25};
+  Executor base_ex(mp);
+  base_ex.set_values(0, x.data(), x.size());
+  std::vector<double> ref_grad((size_t)P, 0.0);
+  const double ref_lp = base_ex.gradient(ref_grad.data());
+
+  Executor clone_a(base_ex);
+  Executor clone_b(base_ex);
+  bool ok_a = true, ok_b = true;
+  auto run_clone = [&](Executor& ex, bool* ok) {
+    ReduceExecutionContext team(2);
+    ex.set_reduce_context(&team);
+    for (int rep = 0; rep < 20; ++rep) {
+      ex.set_values(0, x.data(), x.size());
+      std::vector<double> g((size_t)P, 0.0);
+      const double lp = ex.gradient(g.data());
+      if (!bits_equal(lp, ref_lp)) *ok = false;
+      for (size_t k = 0; k < (size_t)P; ++k)
+        if (!bits_equal(g[k], ref_grad[k])) *ok = false;
+    }
+    ex.set_reduce_context(nullptr);
+  };
+  std::thread ta(run_clone, std::ref(clone_a), &ok_a);
+  std::thread tb(run_clone, std::ref(clone_b), &ok_b);
+  ta.join();
+  tb.join();
+  expect_true("concurrent clone A bit-exact", ok_a);
+  expect_true("concurrent clone B bit-exact", ok_b);
+}
+
 }  // namespace
 
 int main() {
@@ -549,5 +851,8 @@ int main() {
   check_deterministic_exceptions(false);
   check_deterministic_exceptions(true);
   check_mcmc_byte_identical_draws();
+  check_non_unit_seed_and_if_branch();
+  check_zero_and_mixed_packed_captures();
+  check_concurrent_clones();
   return finish("test_parfor_loops");
 }

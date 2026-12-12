@@ -47,8 +47,7 @@ int64_t env_parfor_chunks() {
 }
 
 int64_t active_parfor_override() {
-  const int64_t scoped =
-      g_forced_parfor_chunks.load(std::memory_order_relaxed);
+  const int64_t scoped = g_forced_parfor_chunks.load(std::memory_order_relaxed);
   return scoped != 0 ? scoped : env_parfor_chunks();
 }
 
@@ -199,7 +198,6 @@ double kernel_site_work_ns(const KernelSite& s) {
 struct BodyCheck {
   bool safe = true;
   bool has_target_add = false;
-  bool in_while = false;
   std::string reason;
   double trip_work_ns = 0.0;
 
@@ -238,19 +236,11 @@ struct BodyCheck {
           refuse("body contains PostAD/Core op");
           return ns;
         case OpKind::TargetAdd:
-          if (in_while) {
-            refuse("While loop contains TargetAdd");
-            return ns;
-          }
           has_target_add = true;
           ns += 2.0;
           break;
         case OpKind::Reject:
         case OpKind::FatalError:
-          if (in_while) {
-            refuse("While loop contains Reject/FatalError");
-            return ns;
-          }
           ns += 2.0;
           break;
         case OpKind::CallKernel: {
@@ -267,10 +257,6 @@ struct BodyCheck {
             refuse("body contains disallowed/nested-parallel kernel");
             return ns;
           }
-          if (in_while && (s.may_throw || is_effectful_op(s.opcode))) {
-            refuse("While loop contains effectful/throwing kernel");
-            return ns;
-          }
           ns += kernel_site_work_ns(s);
           break;
         }
@@ -285,15 +271,9 @@ struct BodyCheck {
           ns += (double)trips * inner_ns;
           break;
         }
-        case OpKind::While: {
-          const bool prev_while = in_while;
-          in_while = true;
-          const double before_ns = walk_region(m, def, op.region_id(0));
-          const double after_ns = walk_region(m, def, op.region_id(1));
-          in_while = prev_while;
-          ns += 4.0 * (before_ns + after_ns);
-          break;
-        }
+        case OpKind::While:
+          refuse("body contains While loop");
+          return ns;
         case OpKind::If: {
           const double then_ns = walk_region(m, def, op.region_id(0));
           const double else_ns = walk_region(m, def, op.region_id(1));
@@ -716,9 +696,9 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   out.spec->chunks = chunks;
   out.spec->work_ns = info.work_ns;
   for (size_t k = 0; k < out.captured_vals.size(); ++k) {
-    out.spec->bindings.push_back(ParForSpec::Binding{
-        (int)k, 0, m.type(out.captured_vals[k]).size(), cap_at[k],
-        out.captured_active[k]});
+    out.spec->bindings.push_back(
+        ParForSpec::Binding{(int)k, 0, m.type(out.captured_vals[k]).size(),
+                            cap_at[k], out.captured_active[k]});
   }
   return out;
 }
@@ -767,7 +747,8 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
       int64_t chunks = 1;
       if (override_chunks > 0) {
         chunks = std::min<int64_t>(override_chunks, info.trip_count);
-      } else if (info.work_ns >= kParForMinWorkNs) {
+      } else if (std::isfinite(info.work_ns) &&
+                 info.work_ns >= kParForMinWorkNs) {
         // Estimate active captured doubles that each chunk must zero/copy/sum
         // in its runner's gradient buffer. Keep single-thread (tpc=1) chunking
         // overhead <= ~2.5% of estimated loop work.
@@ -784,12 +765,19 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
         }
         const double per_chunk_overhead_ns =
             400.0 + 1.5 * (double)active_cap_len;
-        const int64_t max_by_overhead =
-            (int64_t)std::floor((0.025 * info.work_ns) / per_chunk_overhead_ns);
-        const int64_t want = (int64_t)std::floor(info.work_ns / kParForChunkNs);
-        const int64_t cap = std::min<int64_t>(
-            {stanli::kParForMaxChunks, info.trip_count, max_by_overhead});
-        chunks = cap >= 2 ? std::clamp<int64_t>(want, 2, cap) : 1;
+        const double cap_d = (double)std::min<int64_t>(stanli::kParForMaxChunks,
+                                                       info.trip_count);
+        const double raw_overhead =
+            std::floor((0.025 * info.work_ns) / per_chunk_overhead_ns);
+        const double raw_want = std::floor(info.work_ns / kParForChunkNs);
+        if (std::isfinite(raw_overhead) && std::isfinite(raw_want)) {
+          const int64_t max_by_overhead =
+              (int64_t)std::clamp(raw_overhead, 0.0, cap_d);
+          const int64_t want = (int64_t)std::clamp(raw_want, 0.0, cap_d);
+          const int64_t cap = std::min<int64_t>(
+              {stanli::kParForMaxChunks, info.trip_count, max_by_overhead});
+          chunks = cap >= 2 ? std::clamp<int64_t>(want, 2, cap) : 1;
+        }
       }
       if (chunks < 2) continue;
       candidates.push_back({r, oi, info, chunks});
@@ -800,8 +788,8 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
 
   int outlined = 0;
   for (const Candidate& cand : candidates) {
-    OutlinedLoop ol =
-        build_outlined_child(m, stage, def, cand.for_op, cand.info, cand.chunks);
+    OutlinedLoop ol = build_outlined_child(m, stage, def, cand.for_op,
+                                           cand.info, cand.chunks);
 
     std::vector<OpId> replacement_ops;
 
@@ -816,9 +804,23 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
     std::vector<bool> active = ol.captured_active;
 
     // KernelSite supports at most 6 operands: pack the first inputs.size()-5
-    // into one Concat vector (mirroring OP_REDUCE_SUM in stanlir_lower_mir.cpp).
+    // into one Concat vector (mirroring OP_REDUCE_SUM in
+    // stanlir_lower_mir.cpp).
     if (inputs.size() > 6) {
       const size_t packed = inputs.size() - 5;
+      if (packed > std::numeric_limits<uint16_t>::max()) continue;
+      int64_t checked_total = 0;
+      bool len_overflow = false;
+      for (size_t k = 0; k < packed; ++k) {
+        const int64_t sz = m.type(inputs[k]).size();
+        if (sz < 0 ||
+            checked_total > std::numeric_limits<int32_t>::max() - sz) {
+          len_overflow = true;
+          break;
+        }
+        checked_total += sz;
+      }
+      if (len_overflow) continue;
       std::vector<int64_t> offset(packed, 0);
       std::vector<ValueId> parts;
       int64_t total_len = 0;
@@ -1029,8 +1031,11 @@ struct ParForState : KernelState {
 
   void ensure_chunk_grads() {
     if (chunk_grads.size() == (size_t)spec.chunks) return;
-    chunk_grads.resize((size_t)spec.chunks);
-    for (auto& g : chunk_grads) g.assign((size_t)n_inputs, 0.0);
+    std::vector<std::vector<double>> tmp;
+    tmp.reserve((size_t)spec.chunks);
+    for (int64_t c = 0; c < spec.chunks; ++c)
+      tmp.emplace_back((size_t)n_inputs, 0.0);
+    chunk_grads = std::move(tmp);
   }
 
   WorkerSlot& acquire_worker() {
@@ -1220,8 +1225,8 @@ KernelState* parfor_make_state(const stanli::Op& op, const Slot* slots) {
 }  // namespace
 
 void register_parfor_loop_kernel() {
-  register_kernel(OP_PAR_FOR,
-                  {parfor_forward, parfor_backward, nullptr, parfor_make_state});
+  register_kernel(OP_PAR_FOR, {parfor_forward, parfor_backward, nullptr,
+                               parfor_make_state});
 }
 
 }  // namespace stanli
