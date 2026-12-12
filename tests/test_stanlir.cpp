@@ -6165,6 +6165,201 @@ void test_interp_flat_vm_parity() {
       expect_true("vm_jac J[" + std::to_string(k) + "]",
                   same_bits(jac_vm[k], jac_ref[k]));
   }
+
+  // Case 4: Coalesced vector Add/Sub alias (verifying coalescer produced an
+  // overlapping output/input slot and VM matches ref bit-for-bit).
+  {
+    auto M = make([](Builder& b) {
+      ValueId a = b.param(Type::vec(8));
+      ValueId c = b.param(Type::vec(8));
+      ValueId s = b.binary(BinaryOp::Add, a, c);
+      ValueId d = b.binary(BinaryOp::Sub, s, c);
+      ValueId u = b.binary(BinaryOp::Add, d, a);
+      b.target_add(u);
+    });
+    bool saw_overlap = false;
+    for (uint32_t oi = 0; oi < M->m.num_ops(); ++oi) {
+      const ir::Op op = M->m.op(OpId{oi});
+      if (op.kind != OpKind::Binary || (op.sub != (uint16_t)BinaryOp::Add &&
+                                        op.sub != (uint16_t)BinaryOp::Sub))
+        continue;
+      const ValueId y = M->m.out(op), x0 = M->m.in(op, 0), x1 = M->m.in(op, 1);
+      if (M->m.type(y).size() > 1 &&
+          (M->m.val_offset[y.v] == M->m.val_offset[x0.v] ||
+           M->m.val_offset[y.v] == M->m.val_offset[x1.v]))
+        saw_overlap = true;
+    }
+    expect_true("vm_coalesced_vec saw overlapping Add/Sub slot", saw_overlap);
+    std::vector<double> pt(16);
+    for (size_t k = 0; k < 16; ++k) pt[k] = 0.25 * (double)k - 1.75;
+    compare_model("vm_coalesced_vec", *M, {pt});
+  }
+
+  // Case 5: 9-nested-loop reject-then-retry with different bounds on the same
+  // InterpRunner (verifies loop_overflow is cleared after throwing inside >= 9
+  // nested loops).
+  {
+    auto M = make([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId bound_v = b.param(Type::scalar());
+      ValueId bound = b.cast(CastOp::ToI32, bound_v);
+      ValueId lo = b.constant_i32(1);
+      std::function<void(int)> nest = [&](int depth) {
+        if (depth == 9) {
+          ValueId neg = b.cmp(CmpOp::Lt, x, b.constant(0.0));
+          b.if_else(
+              neg,
+              [&]() -> std::vector<ValueId> {
+                b.reject("vm_nest9_reject", {x});
+                return {};
+              },
+              [&]() -> std::vector<ValueId> { return {}; });
+          b.target_add(b.unary(UnaryOp::Square, x));
+          return;
+        }
+        b.for_loop(
+            lo, bound, {},
+            [&](ValueId, const std::vector<ValueId>&) -> std::vector<ValueId> {
+              nest(depth + 1);
+              return {};
+            });
+      };
+      nest(0);
+    });
+    // First reject inside 9th nested loop (bound=1, x=-1), then succeed with
+    // bound=2 (2^9=512 inner iterations), then 0-trip bound=0, on the same
+    // runner!
+    compare_model("vm_nest9_reject_retry", *M,
+                  {{-1.0, 1.0}, {0.5, 2.0}, {1.25, 0.0}, {0.75, 1.0}});
+  }
+
+  // Case 6: set_data(nullptr) throws "StanLIR: no data bound" identically in
+  // VM and reference walker, both on a fresh runner and after a successful run
+  // with module data.
+  {
+    auto M = std::make_unique<Model>();
+    M->m.data_pool = {1.5, -2.5, 3.0};
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId d = b.data(Type::vec(3), 0);
+    b.target_add(b.binary(BinaryOp::Mul, x, d));
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+
+    auto run_null_check = [&](const std::string& tag, bool prime_first) {
+      InterpRunner r_vm(M->m, M->ad, M->lp);
+      InterpRunner r_ref(M->m, M->ad, M->lp);
+      r_vm.set_use_reference_interp(false);
+      r_ref.set_use_reference_interp(true);
+      double pt = 2.0, g_vm = 0.0, g_ref = 0.0;
+      if (prime_first) {
+        double lp_vm = r_vm.gradient(&pt, 1.0, &g_vm);
+        double lp_ref = r_ref.gradient(&pt, 1.0, &g_ref);
+        expect_true(tag + " prime lp", same_bits(lp_vm, lp_ref));
+        expect_true(tag + " prime g", same_bits(g_vm, g_ref));
+      }
+      r_vm.set_data(nullptr);
+      r_ref.set_data(nullptr);
+      std::string e_vm, e_ref;
+      try {
+        (void)r_vm.gradient(&pt, 1.0, &g_vm);
+      } catch (const std::logic_error& e) {
+        e_vm = e.what();
+      }
+      try {
+        (void)r_ref.gradient(&pt, 1.0, &g_ref);
+      } catch (const std::logic_error& e) {
+        e_ref = e.what();
+      }
+      expect_true(tag + " vm threw no data bound",
+                  e_vm.find("no data bound") != std::string::npos);
+      expect_true(tag + " exact msg parity", e_vm == e_ref);
+    };
+    run_null_check("vm_null_data_fresh", false);
+    run_null_check("vm_null_data_after_prime", true);
+  }
+
+  // Case 7: kForBlock loop (asserting kForBlock), >= 256-term compensated FMA
+  // fold (asserting kCompensated on AdjAccum.TernaryRule), CheckIndex failure,
+  // and reuse after taped rejection.
+  {
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.param(Type::scalar());
+    ValueId idx_v = b.param(Type::scalar());
+    ValueId v = b.param(Type::vec(260));
+    ValueId idx_i = b.cast(CastOp::ToI32, idx_v);
+    ValueId checked = b.check_index(idx_i, 260, "vm_idx");
+    ValueId picked =
+        b.extract(v, {b.binary(BinaryOp::ISub, checked, b.constant_i32(1))});
+    b.target_add(b.binary(BinaryOp::Mul, picked, x));
+    // >= 256-term FMA triggers kCompensated AdjAccum.TernaryRule!
+    ValueId fma_v = b.fma(x, v, y);
+    b.target_add(fma_v);
+    // Block loop with >= kMinBlockTrips (If inside keeps it as a kForBlock loop
+    // instead of whole-vectorizing, and pushes branch bits to the tape).
+    ValueId lo = b.constant_i32(0);
+    ValueId hi = b.constant_i32(259);
+    ValueId z0 = b.constant(0.0);
+    b.for_loop(
+        lo, hi, {},
+        [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+          ValueId vi = b.extract(v, {iv});
+          ValueId pos = b.cmp(CmpOp::Gt, vi, z0);
+          auto term = b.if_else(
+              pos,
+              [&]() -> std::vector<ValueId> {
+                return {b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, vi, x))};
+              },
+              [&]() -> std::vector<ValueId> {
+                return {b.binary(BinaryOp::Mul, vi, y)};
+              });
+          b.target_add(term[0]);
+          return {};
+        });
+    // Reject AFTER the taped block loop when x < -10 to test reuse after a
+    // taped rejection.
+    b.if_else(
+        b.cmp(CmpOp::Lt, x, b.constant(-10.0)),
+        [&]() -> std::vector<ValueId> {
+          b.reject("vm_after_tape_reject", {x});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> { return {}; });
+    PassOptions po;
+    po.vectorize_for_interp = true;
+    run_stanlir_passes(M->m, M->lp, po);
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+
+    bool saw_for_block = false, saw_comp_fma = false;
+    for (uint32_t oi = 0; oi < M->m.num_ops(); ++oi) {
+      const ir::Op op = M->m.op(OpId{oi});
+      if (op.kind == OpKind::For && (op.law & kForBlock)) saw_for_block = true;
+      if (op.kind == OpKind::AdjAccum &&
+          op.sub == (uint16_t)AdjMode::TernaryRule && (op.flags & kCompensated))
+        saw_comp_fma = true;
+    }
+    expect_true("vm_block_comp saw kForBlock", saw_for_block);
+    expect_true("vm_block_comp saw kCompensated TernaryRule", saw_comp_fma);
+
+    std::vector<double> ok1(263, 0.01);
+    ok1[0] = 0.25;
+    ok1[1] = -0.5;
+    ok1[2] = 5.0;  // valid 1-based index
+    std::vector<double> bad_idx = ok1;
+    bad_idx[2] = 300.0;  // CheckIndex out-of-range failure
+    std::vector<double> bad_after_tape = ok1;
+    bad_after_tape[0] = -20.0;  // Reject after taped block loop
+    std::vector<double> ok2 = ok1;
+    ok2[0] = -0.15;
+    ok2[2] = 10.0;
+    compare_model("vm_block_comp_checkidx", *M,
+                  {ok1, bad_idx, bad_after_tape, ok2});
+  }
 }
 
 int main() {

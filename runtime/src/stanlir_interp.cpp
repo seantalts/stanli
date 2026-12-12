@@ -4463,6 +4463,7 @@ enum class VmOp : uint8_t {
   // Tape
   TapePushF64S,
   TapePushF64V,
+  TapeCheckF64,
   TapePopF64S,
   TapePopF64V,
   TapeReadF64S,
@@ -4692,8 +4693,16 @@ class VmCompiler {
     }
     return f_.vals + m_.val_offset[v.v];
   }
-  bool filled(OpId oi) const {
-    return oi.v < skips_.n && skips_.skip[oi.v] != 0;
+  bool filled_const(OpId oi) const {
+    return oi.v < skips_.n && skips_.skip[oi.v] == 1;
+  }
+  bool filled_arg(OpId oi) const {
+    return f_.data != nullptr && f_.data == skips_.data && oi.v < skips_.n &&
+           skips_.skip[oi.v] == 2;
+  }
+  static bool ranges_overlap(uint32_t a0, int64_t alen, uint32_t b0,
+                             int64_t blen) {
+    return (int64_t)a0 < (int64_t)b0 + blen && (int64_t)b0 < (int64_t)a0 + alen;
   }
 
   uint32_t emit(VmOp op, uint8_t flags = 0, uint16_t aux = 0, uint32_t a = 0,
@@ -4766,7 +4775,7 @@ class VmCompiler {
   void compile_op(OpId oi, const Op& op) {
     switch (op.kind) {
       case OpKind::Const: {
-        if (filled(oi)) return;
+        if (filled_const(oi)) return;
         const ValueId y = m_.out(op);
         const int64_t len = vlen(y);
         if (len == 1)
@@ -4776,7 +4785,7 @@ class VmCompiler {
         return;
       }
       case OpKind::Arg: {
-        if (filled(oi)) return;
+        if (filled_arg(oi)) return;
         const ValueId y = m_.out(op);
         emit(VmOp::ArgCopy, 0, 0, voff(y), op.aux, (uint32_t)vlen(y));
         return;
@@ -4831,7 +4840,9 @@ class VmCompiler {
               return;
           }
         }
-        emit(VmOp::VUnary, (uint8_t)op.sub, 0, yo, xo, (uint32_t)len, op.aux);
+        const uint16_t alias = ranges_overlap(yo, len, xo, vlen(x)) ? 1u : 0u;
+        emit(VmOp::VUnary, (uint8_t)op.sub, alias, yo, xo, (uint32_t)len,
+             op.aux);
         return;
       }
       case OpKind::Binary: {
@@ -4860,9 +4871,14 @@ class VmCompiler {
               return;
           }
         }
-        const uint8_t sa = vlen(a) == 1 ? 0 : 1;
-        const uint8_t sb = vlen(b) == 1 ? 0 : 1;
-        const uint8_t strides = (uint8_t)((sa << 1) | sb);
+        const int64_t la = vlen(a), lb = vlen(b);
+        const uint8_t sa = la == 1 ? 0 : 1;
+        const uint8_t sb = lb == 1 ? 0 : 1;
+        const uint8_t alias =
+            (ranges_overlap(yo, len, ao, la) || ranges_overlap(yo, len, bo, lb))
+                ? 4u
+                : 0u;
+        const uint8_t strides = (uint8_t)((sa << 1) | sb | alias);
         switch ((BinaryOp)op.sub) {
           case BinaryOp::Add:
             emit(VmOp::VAdd, strides, 0, yo, ao, bo, (uint32_t)len);
@@ -4877,8 +4893,8 @@ class VmCompiler {
             emit(VmOp::VDiv, strides, 0, yo, ao, bo, (uint32_t)len);
             return;
           default:
-            emit(VmOp::VBinGen, (uint8_t)op.sub, strides, yo, ao, bo,
-                 (uint32_t)len);
+            emit(VmOp::VBinGen, (uint8_t)op.sub, (uint16_t)((sa << 1) | sb), yo,
+                 ao, bo, (uint32_t)len);
             return;
         }
       }
@@ -4899,12 +4915,20 @@ class VmCompiler {
           return;
         }
         if (!mix) {
-          const uint8_t sa = vlen(a) == 1 ? 0 : 1;
-          const uint8_t sb = vlen(b) == 1 ? 0 : 1;
-          const uint8_t sc = vlen(c) == 1 ? 0 : 1;
-          const uint16_t strides = (uint16_t)((sa << 2) | (sb << 1) | sc);
-          emit(VmOp::VFma, (uint8_t)op.aux, strides, voff(y), voff(a), voff(b),
-               voff(c), (uint32_t)len);
+          const int64_t la = vlen(a), lb = vlen(b), lc = vlen(c);
+          const uint32_t yo = voff(y), ao = voff(a), bo = voff(b), co = voff(c);
+          const uint8_t sa = la == 1 ? 0 : 1;
+          const uint8_t sb = lb == 1 ? 0 : 1;
+          const uint8_t sc = lc == 1 ? 0 : 1;
+          const uint16_t alias = (ranges_overlap(yo, len, ao, la) ||
+                                  ranges_overlap(yo, len, bo, lb) ||
+                                  ranges_overlap(yo, len, co, lc))
+                                     ? 8u
+                                     : 0u;
+          const uint16_t strides =
+              (uint16_t)((sa << 2) | (sb << 1) | sc | alias);
+          emit(VmOp::VFma, (uint8_t)op.aux, strides, yo, ao, bo, co,
+               (uint32_t)len);
           return;
         }
         emit_fallback(oi);
@@ -5068,6 +5092,16 @@ class VmCompiler {
       case OpKind::TapePopF64:
       case OpKind::TapeReadF64: {
         const bool read = op.kind == OpKind::TapeReadF64;
+        if (op.n_out > 1) {
+          int64_t total = 0;
+          for (int k = 0; k < op.n_out; ++k) total += vlen(m_.out(op, k));
+          if (total >= (int64_t)kNone) {
+            emit_fallback(oi);
+            return;
+          }
+          if (total > 0)
+            emit(VmOp::TapeCheckF64, read ? 1 : 0, 0, (uint32_t)total);
+        }
         for (int k = op.n_out - 1; k >= 0; --k) {
           const ValueId y = m_.out(op, k);
           const int64_t len = vlen(y);
@@ -5686,9 +5720,10 @@ struct VmScratch {
   }
 }
 
-[[gnu::noinline]] void vm_vunary(double* __restrict yv,
-                                 const double* __restrict xv, uint32_t len,
-                                 UnaryOp uop, uint32_t uaux) {
+[[gnu::noinline]] void vm_vunary_disjoint(double* __restrict yv,
+                                          const double* __restrict xv,
+                                          uint32_t len, UnaryOp uop,
+                                          uint32_t uaux) {
   switch (uop) {
     case UnaryOp::Neg:
       for (uint32_t n = 0; n < len; ++n) yv[n] = -xv[n];
@@ -5714,10 +5749,16 @@ struct VmScratch {
   }
 }
 
-[[gnu::noinline]] void vm_vadd(double* __restrict yv,
-                               const double* __restrict av,
-                               const double* __restrict bv, uint32_t len,
-                               uint8_t flags) {
+[[gnu::noinline]] void vm_vunary_alias(double* yv, const double* xv,
+                                       uint32_t len, UnaryOp uop,
+                                       uint32_t uaux) {
+  for (uint32_t n = 0; n < len; ++n) yv[n] = unary_value(uop, uaux, xv[n]);
+}
+
+[[gnu::noinline]] void vm_vadd_disjoint(double* __restrict yv,
+                                        const double* __restrict av,
+                                        const double* __restrict bv,
+                                        uint32_t len, uint8_t flags) {
   if (flags == 3) {
     for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] + bv[n];
   } else if (flags == 2) {
@@ -5732,10 +5773,17 @@ struct VmScratch {
   }
 }
 
-[[gnu::noinline]] void vm_vsub(double* __restrict yv,
-                               const double* __restrict av,
-                               const double* __restrict bv, uint32_t len,
-                               uint8_t flags) {
+[[gnu::noinline]] void vm_vadd_alias(double* yv, const double* av,
+                                     const double* bv, uint32_t len,
+                                     uint8_t flags) {
+  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
+  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] + bv[n * sb];
+}
+
+[[gnu::noinline]] void vm_vsub_disjoint(double* __restrict yv,
+                                        const double* __restrict av,
+                                        const double* __restrict bv,
+                                        uint32_t len, uint8_t flags) {
   if (flags == 3) {
     for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] - bv[n];
   } else if (flags == 2) {
@@ -5750,10 +5798,17 @@ struct VmScratch {
   }
 }
 
-[[gnu::noinline]] void vm_vmul(double* __restrict yv,
-                               const double* __restrict av,
-                               const double* __restrict bv, uint32_t len,
-                               uint8_t flags) {
+[[gnu::noinline]] void vm_vsub_alias(double* yv, const double* av,
+                                     const double* bv, uint32_t len,
+                                     uint8_t flags) {
+  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
+  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] - bv[n * sb];
+}
+
+[[gnu::noinline]] void vm_vmul_disjoint(double* __restrict yv,
+                                        const double* __restrict av,
+                                        const double* __restrict bv,
+                                        uint32_t len, uint8_t flags) {
   if (flags == 3) {
     for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] * bv[n];
   } else if (flags == 2) {
@@ -5768,10 +5823,17 @@ struct VmScratch {
   }
 }
 
-[[gnu::noinline]] void vm_vdiv(double* __restrict yv,
-                               const double* __restrict av,
-                               const double* __restrict bv, uint32_t len,
-                               uint8_t flags) {
+[[gnu::noinline]] void vm_vmul_alias(double* yv, const double* av,
+                                     const double* bv, uint32_t len,
+                                     uint8_t flags) {
+  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
+  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] * bv[n * sb];
+}
+
+[[gnu::noinline]] void vm_vdiv_disjoint(double* __restrict yv,
+                                        const double* __restrict av,
+                                        const double* __restrict bv,
+                                        uint32_t len, uint8_t flags) {
   if (flags == 3) {
     for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] / bv[n];
   } else if (flags == 2) {
@@ -5786,11 +5848,19 @@ struct VmScratch {
   }
 }
 
-[[gnu::noinline]] void vm_vfma(double* __restrict yv,
-                               const double* __restrict ap,
-                               const double* __restrict bp,
-                               const double* __restrict cp, uint32_t len,
-                               uint8_t flags, uint16_t strides) {
+[[gnu::noinline]] void vm_vdiv_alias(double* yv, const double* av,
+                                     const double* bv, uint32_t len,
+                                     uint8_t flags) {
+  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
+  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] / bv[n * sb];
+}
+
+[[gnu::noinline]] void vm_vfma_disjoint(double* __restrict yv,
+                                        const double* __restrict ap,
+                                        const double* __restrict bp,
+                                        const double* __restrict cp,
+                                        uint32_t len, uint8_t flags,
+                                        uint16_t strides) {
   const bool contracted = (flags & kFmaContracted) != 0;
   const bool neg_p = contracted && (flags & kFmaNegProduct);
   const bool neg_c = contracted && (flags & kFmaNegAddend);
@@ -5835,6 +5905,23 @@ struct VmScratch {
         break;
     }
   }
+  const uint32_t sa = (strides >> 2) & 1u, sb = (strides >> 1) & 1u,
+                 sc = strides & 1u;
+  for (uint32_t n = 0; n < len; ++n) {
+    double av = ap[n * sa], bv = bp[n * sb], cv = cp[n * sc];
+    if (neg_p) av = -av;
+    if (neg_c) cv = -cv;
+    yv[n] = contracted ? contracted_fma(av, bv, cv) : std::fma(av, bv, cv);
+  }
+}
+
+[[gnu::noinline]] void vm_vfma_alias(double* yv, const double* ap,
+                                     const double* bp, const double* cp,
+                                     uint32_t len, uint8_t flags,
+                                     uint16_t strides) {
+  const bool contracted = (flags & kFmaContracted) != 0;
+  const bool neg_p = contracted && (flags & kFmaNegProduct);
+  const bool neg_c = contracted && (flags & kFmaNegAddend);
   const uint32_t sa = (strides >> 2) & 1u, sb = (strides >> 1) & 1u,
                  sc = strides & 1u;
   for (uint32_t n = 0; n < len; ++n) {
@@ -6308,6 +6395,7 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
 
   VmLoopFrame loop_buf[8];
   size_t loop_sp = 0;
+  sc.loop_overflow.clear();
   auto push_loop = [&](VmLoopFrame lf) {
     if (loop_sp < 8) [[likely]] {
       loop_buf[loop_sp++] = lf;
@@ -6390,6 +6478,7 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
       &&L_TargetAddVComp,
       &&L_TapePushF64S,
       &&L_TapePushF64V,
+      &&L_TapeCheckF64,
       &&L_TapePopF64S,
       &&L_TapePopF64V,
       &&L_TapeReadF64S,
@@ -6560,7 +6649,12 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(VUnary)
-  vm_vunary(vals + ins.a, vals + ins.b, ins.c, (UnaryOp)ins.flags, ins.d);
+  if (ins.aux)
+    vm_vunary_alias(vals + ins.a, vals + ins.b, ins.c, (UnaryOp)ins.flags,
+                    ins.d);
+  else
+    vm_vunary_disjoint(vals + ins.a, vals + ins.b, ins.c, (UnaryOp)ins.flags,
+                       ins.d);
   VM_NEXT()
 
   VM_CASE(SAdd)
@@ -6588,19 +6682,39 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(VAdd)
-  vm_vadd(vals + ins.a, vals + ins.b, vals + ins.c, ins.d, ins.flags);
+  if (ins.flags & 4u)
+    vm_vadd_alias(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
+                  ins.flags & 3u);
+  else
+    vm_vadd_disjoint(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
+                     ins.flags);
   VM_NEXT()
 
   VM_CASE(VSub)
-  vm_vsub(vals + ins.a, vals + ins.b, vals + ins.c, ins.d, ins.flags);
+  if (ins.flags & 4u)
+    vm_vsub_alias(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
+                  ins.flags & 3u);
+  else
+    vm_vsub_disjoint(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
+                     ins.flags);
   VM_NEXT()
 
   VM_CASE(VMul)
-  vm_vmul(vals + ins.a, vals + ins.b, vals + ins.c, ins.d, ins.flags);
+  if (ins.flags & 4u)
+    vm_vmul_alias(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
+                  ins.flags & 3u);
+  else
+    vm_vmul_disjoint(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
+                     ins.flags);
   VM_NEXT()
 
   VM_CASE(VDiv)
-  vm_vdiv(vals + ins.a, vals + ins.b, vals + ins.c, ins.d, ins.flags);
+  if (ins.flags & 4u)
+    vm_vdiv_alias(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
+                  ins.flags & 3u);
+  else
+    vm_vdiv_disjoint(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
+                     ins.flags);
   VM_NEXT()
 
   VM_CASE(VBinGen) {
@@ -6633,8 +6747,12 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(VFma)
-  vm_vfma(vals + ins.a, vals + ins.b, vals + ins.c, vals + ins.d, ins.e,
-          ins.flags, ins.aux);
+  if (ins.aux & 8u)
+    vm_vfma_alias(vals + ins.a, vals + ins.b, vals + ins.c, vals + ins.d, ins.e,
+                  ins.flags, ins.aux & 7u);
+  else
+    vm_vfma_disjoint(vals + ins.a, vals + ins.b, vals + ins.c, vals + ins.d,
+                     ins.e, ins.flags, ins.aux);
   VM_NEXT()
 
   VM_CASE(SLt)
@@ -6781,6 +6899,13 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
 
   VM_CASE(TapePushF64V)
   tape.push_f64(vals + ins.a, (int64_t)ins.b);
+  VM_NEXT()
+
+  VM_CASE(TapeCheckF64) {
+    const int64_t pos = ins.flags ? tape.f64_cursor : tape.f64_top;
+    if (pos < (int64_t)ins.a) [[unlikely]]
+      throw std::logic_error("StanLIR: f64 tape underflow");
+  }
   VM_NEXT()
 
   VM_CASE(TapePopF64S)
@@ -7192,10 +7317,12 @@ int32_t run_vm_function(const VmFunc& vm, const Module& m, uint32_t fn_idx,
     frame.lp_comp = 0.0;
     const int32_t rc =
         exec_vm(vm, m, fn_idx, frame, skips, sc, fallback, fallback_data);
+    sc.loop_overflow.clear();
     if (rc == 0) frame.lp += frame.lp_comp;
     frame.lp_comp = rc == 0 ? outer_comp : 0.0;
     return rc;
   } catch (...) {
+    sc.loop_overflow.clear();
     frame.lp_comp = 0.0;
     frame.exception = std::current_exception();
     return 1;
@@ -7465,14 +7592,15 @@ void InterpRunner::run_or_throw(uint32_t fn) {
   } else if (!prof_ && !use_ref_interp_ &&
              (!prefill_ || frame_.data == prefill_->data)) {
     if (!vm_cache_) {
-      vm_cache_ = std::make_shared<VmCache>();
-      vm_cache_->slots.resize(m_.functions.size());
+      auto cache = std::make_shared<VmCache>();
+      cache->slots.resize(m_.functions.size());
+      vm_cache_ = std::move(cache);
     }
     VmCache::Slot& slot = vm_cache_->slots[fn];
     if (!slot.tried || (slot.func && slot.func->bound_data != frame_.data)) {
-      slot.tried = true;
       VmCompiler compiler(m_, m_.functions[fn], frame_, skips);
       slot.func = compiler.compile();
+      slot.tried = true;
     }
     if (slot.func) {
       status =
