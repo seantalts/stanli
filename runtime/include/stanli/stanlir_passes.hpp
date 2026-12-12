@@ -358,6 +358,13 @@ int pass_fold_loop_target_terms(Module& m, uint32_t fn_idx,
                                 PassStats* stats = nullptr,
                                 int64_t* total_eval_ops = nullptr);
 
+// Guards a pure loop-invariant `For(lo, hi) { TargetAdd(term); }` (N >= 2)
+// with `If (fabs(term) <= kMaxSafeScaledAbs / N) { TargetAdd(N * term); }
+// else { For(lo, hi) { TargetAdd(term); } }`, collapsing the hot path to O(1)
+// while preserving exact IEEE-754 overflow/Inf/NaN behavior on extreme values.
+int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx,
+                                PassStats* stats = nullptr);
+
 // Loop unswitching. A For whose body holds, at its top level, an If on a
 // condition that the loop does not define (data, or a test of a value
 // computed before the loop) becomes If(c) { the loop } else { the loop },

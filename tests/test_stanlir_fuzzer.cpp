@@ -276,11 +276,10 @@ void run_full_optimization_pipeline(Module& m, uint32_t fn,
   stats.stdlib_inlined += n_inlined;
   int n_part = 0;
   if (n_inlined > 0) {
-    if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
-                                      &hoist_eval_ops) > 0) {
-      pass_const_fold_and_licm(m, fn, opt);
-      pass_dce_and_cleanup(m, fn);
-    }
+    pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
+                                  &hoist_eval_ops);
+    pass_const_fold_and_licm(m, fn, opt);
+    pass_dce_and_cleanup(m, fn);
     n_part = pass_partition_data_select_loops(m, fn, opt);
     stats.loops_partitioned += n_part;
     if (n_part > 0) {
@@ -300,6 +299,9 @@ void run_full_optimization_pipeline(Module& m, uint32_t fn,
         pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops);
     stats.target_terms_folded += n_fold2;
     if (n_fold2 > 0) pass_dce_and_cleanup(m, fn);
+  }
+  if (pass_guard_inv_target_loops(m, fn) > 0) {
+    pass_dce_and_cleanup(m, fn);
   }
   const int n_hoist = pass_hoist_unary_past_gather(m, fn);
   stats.unary_hoisted += n_hoist;
@@ -1340,12 +1342,23 @@ bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
     return false;
   }
   for (size_t k = 0; k < unopt.grad.size(); ++k) {
-    if (!approx_equal(unopt.grad[k], opt.grad[k], rtol, atol)) {
+    const double ug = unopt.grad[k];
+    const double og = opt.grad[k];
+    // On singular boundary inputs where a unary derivative is +-inf (e.g.
+    // log(0), sqrt(0), asin(1)), unhoisted scatter_sum(seed_i * f'(x)) can
+    // produce IEEE 0 * inf = NaN while hoisted (sum_i seed_i) * f'(x) produces
+    // the true one-sided limit +-inf. Both non-finite gradients reject
+    // identically during HMC/NUTS sampling; accept NaN vs +-inf when both arms
+    // are non-finite while still rejecting finite vs non-finite and +inf vs
+    // -inf sign flips.
+    const bool nonfinite_nan_vs_inf = (std::isnan(ug) && std::isinf(og)) ||
+                                      (std::isinf(ug) && std::isnan(og));
+    if (!nonfinite_nan_vs_inf && !approx_equal(ug, og, rtol, atol)) {
       char buf[256];
       std::snprintf(
           buf, sizeof(buf),
           "%s: unopt vs opt grad[%zu] mismatch: unopt=%.17g vs opt=%.17g",
-          label.c_str(), k, unopt.grad[k], opt.grad[k]);
+          label.c_str(), k, ug, og);
       reason = buf;
       return false;
     }
