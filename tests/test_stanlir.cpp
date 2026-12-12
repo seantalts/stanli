@@ -9,6 +9,7 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/rejection.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
@@ -5907,6 +5908,265 @@ void test_m2_block_fusion_barriers() {
   }
 }
 
+void test_interp_flat_vm_parity() {
+  auto compare_model = [](const std::string& tag, const Model& M,
+                          const std::vector<std::vector<double>>& pts) {
+    InterpRunner r_vm(M.m, M.ad, M.lp, M.wa);
+    InterpRunner r_ref(M.m, M.ad, M.lp, M.wa);
+    r_vm.set_use_reference_interp(false);
+    r_ref.set_use_reference_interp(true);
+    for (size_t pi = 0; pi < pts.size(); ++pi) {
+      const auto& pt = pts[pi];
+      const std::string ptag = tag + " pt" + std::to_string(pi);
+      // 1. forward_double
+      double lp_d_vm = 0.0, lp_d_ref = 0.0;
+      std::string err_d_vm, err_d_ref, pr_d_vm, pr_d_ref;
+      int cls_d_vm = 0, cls_d_ref = 0;
+      r_vm.set_print_sink(&pr_d_vm);
+      r_ref.set_print_sink(&pr_d_ref);
+      try {
+        lp_d_vm = r_vm.forward_double(pt.data());
+      } catch (const FatalError& e) {
+        cls_d_vm = 2;
+        err_d_vm = e.what();
+      } catch (const std::domain_error& e) {
+        cls_d_vm = 1;
+        err_d_vm = e.what();
+      } catch (const std::out_of_range& e) {
+        cls_d_vm = 3;
+        err_d_vm = e.what();
+      }
+      try {
+        lp_d_ref = r_ref.forward_double(pt.data());
+      } catch (const FatalError& e) {
+        cls_d_ref = 2;
+        err_d_ref = e.what();
+      } catch (const std::domain_error& e) {
+        cls_d_ref = 1;
+        err_d_ref = e.what();
+      } catch (const std::out_of_range& e) {
+        cls_d_ref = 3;
+        err_d_ref = e.what();
+      }
+      r_vm.set_print_sink(nullptr);
+      r_ref.set_print_sink(nullptr);
+      expect_eq(ptag + " fwd_double cls", (int64_t)cls_d_vm,
+                (int64_t)cls_d_ref);
+      expect_true(ptag + " fwd_double print", pr_d_vm == pr_d_ref);
+      if (cls_d_vm != 0) {
+        expect_true(ptag + " fwd_double msg", err_d_vm == err_d_ref);
+      } else {
+        expect_true(ptag + " fwd_double lp bits", same_bits(lp_d_vm, lp_d_ref));
+      }
+
+      // 2. gradient (joint FwdBwd or Fwd + Bwd)
+      double lp_vm = 0.0, lp_ref = 0.0;
+      std::vector<double> g_vm(pt.size(), 0.0), g_ref(pt.size(), 0.0);
+      std::string err_vm, err_ref, pr_vm, pr_ref;
+      int cls_vm = 0, cls_ref = 0;
+      r_vm.set_print_sink(&pr_vm);
+      r_ref.set_print_sink(&pr_ref);
+      try {
+        lp_vm = r_vm.gradient(pt.data(), 1.0, g_vm.data());
+      } catch (const FatalError& e) {
+        cls_vm = 2;
+        err_vm = e.what();
+      } catch (const std::domain_error& e) {
+        cls_vm = 1;
+        err_vm = e.what();
+      } catch (const std::out_of_range& e) {
+        cls_vm = 3;
+        err_vm = e.what();
+      }
+      try {
+        lp_ref = r_ref.gradient(pt.data(), 1.0, g_ref.data());
+      } catch (const FatalError& e) {
+        cls_ref = 2;
+        err_ref = e.what();
+      } catch (const std::domain_error& e) {
+        cls_ref = 1;
+        err_ref = e.what();
+      } catch (const std::out_of_range& e) {
+        cls_ref = 3;
+        err_ref = e.what();
+      }
+      r_vm.set_print_sink(nullptr);
+      r_ref.set_print_sink(nullptr);
+      expect_eq(ptag + " grad cls", (int64_t)cls_vm, (int64_t)cls_ref);
+      expect_true(ptag + " print sink", pr_vm == pr_ref);
+      if (cls_vm != 0) {
+        expect_true(ptag + " grad msg", err_vm == err_ref);
+      } else {
+        expect_true(ptag + " grad lp bits", same_bits(lp_vm, lp_ref));
+        for (size_t k = 0; k < pt.size(); ++k) {
+          expect_true(ptag + " g[" + std::to_string(k) + "] bits",
+                      same_bits(g_vm[k], g_ref[k]));
+        }
+      }
+    }
+  };
+
+  // Case 1: Scalar & vector ops, signed zero, NaN, -inf, FMA, Select, Cmp,
+  // Print, Reject, FatalError (both split Fwd/Bwd and joint FwdBwd).
+  for (bool joint : {false, true}) {
+    AdOptions opt;
+    opt.joint = joint;
+    auto M = make(
+        [](Builder& b) {
+          ValueId a = b.param(Type::scalar());
+          ValueId c = b.param(Type::scalar());
+          ValueId d = b.param(Type::scalar());
+          b.print("vals=", {a, c});
+          // Reject if d < -100, FatalError if d > 100
+          ValueId neg100 = b.constant(-100.0);
+          ValueId pos100 = b.constant(100.0);
+          ValueId is_rej = b.cmp(CmpOp::Lt, d, neg100);
+          b.if_else(
+              is_rej,
+              [&]() -> std::vector<ValueId> {
+                b.reject("vm_reject_test:", {d});
+                return {};
+              },
+              [&]() -> std::vector<ValueId> { return {}; });
+          ValueId is_fat = b.cmp(CmpOp::Gt, d, pos100);
+          b.if_else(
+              is_fat,
+              [&]() -> std::vector<ValueId> {
+                b.fatal_error("vm_fatal_test:", {d});
+                return {};
+              },
+              [&]() -> std::vector<ValueId> { return {}; });
+          ValueId neg_a = b.unary(UnaryOp::Neg, a);
+          ValueId sq_a = b.unary(UnaryOp::Square, a);
+          ValueId e_c = b.unary(UnaryOp::Exp, c);
+          ValueId lg = b.unary(UnaryOp::Log1pExp, d);
+          ValueId il = b.unary(UnaryOp::InvLogit, c);
+          ValueId f1 = b.fma(a, c, d);
+          ValueId cond = b.cmp(CmpOp::Ge, a, c);
+          ValueId sel = b.select(cond, f1, b.binary(BinaryOp::Sub, neg_a, e_c));
+          ValueId mix = b.binary(
+              BinaryOp::Add, sel,
+              b.binary(BinaryOp::Mul, sq_a, b.binary(BinaryOp::Add, lg, il)));
+          b.target_add(mix);
+        },
+        opt);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    compare_model(joint ? "vm_scalar_joint" : "vm_scalar_split", *M,
+                  {
+                      {0.0, -0.0, 0.5},
+                      {-0.0, 0.0, -0.0},
+                      {1.25, -0.75, 2.0},
+                      {-2.5, 0.5, -1.0},
+                      {nan, 1.0, 0.5},
+                      {-inf, 1.0, 0.5},
+                      {1.0, 2.0, -150.0},  // Reject
+                      {1.0, 2.0, 150.0},   // FatalError
+                  });
+  }
+
+  // Case 2: Control flow: For (0-trip, small, parallel swap, nested, ForBlock
+  // with compensated fold), While (0-trip & multi-trip), and Vector FMA.
+  for (bool joint : {false, true}) {
+    AdOptions opt;
+    opt.joint = joint;
+    auto M = make(
+        [](Builder& b) {
+          ValueId x = b.param(Type::scalar());
+          ValueId y = b.param(Type::scalar());
+          ValueId v = b.param(Type::vec(80));
+          // Parallel swap loop: (u, w) = (w + x, u * y)
+          ValueId lo = b.constant_i32(0);
+          ValueId hi = b.constant_i32(4);
+          auto sw = b.for_loop(
+              lo, hi, {x, y},
+              [&](ValueId,
+                  const std::vector<ValueId>& args) -> std::vector<ValueId> {
+                ValueId nu = b.binary(BinaryOp::Add, args[1], x);
+                ValueId nw = b.binary(BinaryOp::Mul, args[0], y);
+                return {nu, nw};
+              });
+          b.target_add(b.binary(BinaryOp::Add, sw[0], sw[1]));
+          // While loop with variable trips
+          ValueId zero = b.constant_i32(0);
+          ValueId one = b.constant_i32(1);
+          ValueId lim = b.constant_i32(3);
+          auto wh = b.while_loop(
+              {zero, x},
+              [&](const std::vector<ValueId>& args)
+                  -> std::pair<ValueId, std::vector<ValueId>> {
+                ValueId cond = b.cmp(CmpOp::Lt, args[0], lim);
+                return {cond, {args[0], args[1]}};
+              },
+              [&](const std::vector<ValueId>& args) -> std::vector<ValueId> {
+                ValueId ni = b.binary(BinaryOp::IAdd, args[0], one);
+                ValueId na = b.binary(BinaryOp::Mul, args[1], y);
+                return {ni, na};
+              });
+          b.target_add(wh[1]);
+          // Vector FMA (triggers AdjFmaFold on compensated reverse!)
+          ValueId fma_v = b.fma(x, v, y);
+          b.target_add(fma_v);
+          // Block loop (>= kMinBlockTrips)
+          ValueId bhi = b.constant_i32(79);
+          b.for_loop(lo, bhi, {},
+                     [&](ValueId iv,
+                         const std::vector<ValueId>&) -> std::vector<ValueId> {
+                       ValueId vi = b.extract(v, {iv});
+                       ValueId t = b.binary(BinaryOp::Mul, vi, x);
+                       b.target_add(t);
+                       return {};
+                     });
+        },
+        opt);
+    std::vector<double> p1(82, 0.25);
+    p1[0] = 1.5;
+    p1[1] = -0.75;
+    for (size_t k = 2; k < 82; ++k) p1[k] = 0.05 * (double)k - 2.0;
+    std::vector<double> p2(82, -0.0);
+    p2[0] = -0.0;
+    p2[1] = 0.0;
+    compare_model(joint ? "vm_ctrl_joint" : "vm_ctrl_split", *M, {p1, p2});
+  }
+
+  // Case 3: Multi-sweep callback_jacobian parity.
+  {
+    AdOptions opt;
+    opt.multi_sweep = true;
+    auto M = make(
+        [](Builder& b) {
+          ValueId x = b.param(Type::vec(3));
+          ValueId y0 = b.unary(UnaryOp::Exp, b.extract(x, {b.constant_i32(0)}));
+          ValueId y1 =
+              b.binary(BinaryOp::Mul, b.extract(x, {b.constant_i32(1)}),
+                       b.extract(x, {b.constant_i32(2)}));
+          b.set_results({y0, y1});
+        },
+        opt, FunctionRole::Callback);
+    InterpRunner r_vm(M->m, M->ad, M->lp);
+    InterpRunner r_ref(M->m, M->ad, M->lp);
+    r_vm.set_use_reference_interp(false);
+    r_ref.set_use_reference_interp(true);
+    std::vector<double> in = {0.5, -1.25, 2.0};
+    double res_vm[2] = {}, res_ref[2] = {};
+    double jac_vm[6] = {}, jac_ref[6] = {};
+    const double* in_ptrs[1] = {in.data()};
+    double* cols_vm[1] = {jac_vm};
+    double* cols_ref[1] = {jac_ref};
+    int64_t strides[1] = {3};
+    JacobianIo io_vm{in_ptrs, res_vm, cols_vm, strides};
+    JacobianIo io_ref{in_ptrs, res_ref, cols_ref, strides};
+    r_vm.callback_jacobian(io_vm);
+    r_ref.callback_jacobian(io_ref);
+    for (int k = 0; k < 2; ++k)
+      expect_true("vm_jac res[" + std::to_string(k) + "]",
+                  same_bits(res_vm[k], res_ref[k]));
+    for (int k = 0; k < 6; ++k)
+      expect_true("vm_jac J[" + std::to_string(k) + "]",
+                  same_bits(jac_vm[k], jac_ref[k]));
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -5948,6 +6208,7 @@ int main() {
        test_m2_speculative_checked_block_loop},
       {"m2_prove_no_throw_e2e", test_m2_prove_no_throw_e2e},
       {"m2_block_fusion_barriers", test_m2_block_fusion_barriers},
+      {"interp_flat_vm_parity", test_interp_flat_vm_parity},
   };
   for (const auto& c : cases) {
     const int before = failures;
