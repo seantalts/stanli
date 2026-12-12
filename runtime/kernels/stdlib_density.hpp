@@ -502,8 +502,9 @@ inline double stdlib_digamma(double x) noexcept {
 #endif
 }
 
-// Composed exp_normal + division: <= 3 ULP worst-case error (well within
-// Stan's k=20 ULP contract), with exact scalar fallback for |x| > 700 or NaN.
+// Composed exp_normal + division: <= 4 ULP worst-case error (well within
+// TESTING.md's k=20 scaled-error contract), with exact scalar fallback for
+// |x| > 700 or NaN.
 [[gnu::noinline]] inline void block_inv_logit(const double* in, double* out,
                                               int nb) noexcept {
 #if defined(__wasm_simd128__)
