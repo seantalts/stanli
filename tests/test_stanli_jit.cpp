@@ -50,8 +50,8 @@
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "52 offset words");
 static_assert(STANLI_JIT_FN_COUNT == 59, "59 callouts");
-static_assert(STANLI_JIT_ABI_VERSION == 7 && STANLI_SLR1_VERSION == 4,
-              "ABI 7, SLR1 v4");
+static_assert(STANLI_JIT_ABI_VERSION == 8 && STANLI_SLR1_VERSION == 4,
+              "ABI 8, SLR1 v4");
 
 namespace {
 

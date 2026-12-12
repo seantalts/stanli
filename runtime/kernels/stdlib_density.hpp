@@ -297,7 +297,13 @@ using PrologueFn = bool (*)(const double* x, double* pre);
 
 [[gnu::noinline]] inline void block_lbeta(const double* a, const double* b,
                                           double* out, int nb) noexcept {
-  for (int i = 0; i < nb; ++i) out[i] = stan::math::lbeta(a[i], b[i]);
+  for (int i = 0; i < nb; ++i) {
+    if (a[i] < 0.0 || b[i] < 0.0) {
+      out[i] = std::numeric_limits<double>::quiet_NaN();
+      continue;
+    }
+    out[i] = stan::math::lbeta(a[i], b[i]);
+  }
 }
 
 #if defined(__clang__) || defined(__GNUC__)

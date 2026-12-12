@@ -12544,6 +12544,189 @@ void test_m5_fuse_elementwise_into_loops() {
   }
 }
 
+void test_grad_densities_codex_r1() {
+  // 1. P1 #1: pass_hoist_loop_inv_div must NOT rewrite x / d when the quotient
+  //    feeds a comparison / rejection check (e.g. 49.0 / 49.0 == 1.0 vs
+  //    49.0 * (1 / 49.0) == 0.9999999999999999 < 1.0), while smooth
+  //    TargetAdd-only uses ARE hoisted.
+  {
+    Prog cmp_prog = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(4), true, true);
+      const ValueId d = b.param(Type::scalar(), true, true);
+      b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId xi =
+                       b.emit1(OpKind::Extract, 0, {x, iv}, et, 0u, 0u, 0u);
+                   const ValueId q = b.binary(BinaryOp::Div, xi, d);
+                   const ValueId lt = b.cmp(CmpOp::Lt, q, b.constant(1.0));
+                   b.if_else(
+                       lt,
+                       [&]() -> std::vector<ValueId> {
+                         MessageSpec spec;
+                         spec.error = MessageError::Domain;
+                         spec.chunks = {"quotient < 1"};
+                         b.message(OpKind::Reject, spec, {});
+                         return {};
+                       },
+                       [&]() -> std::vector<ValueId> { return {}; });
+                   b.target_add(q);
+                   return std::vector<ValueId>{};
+                 });
+      const OpId loop_oi = b.module().region(b.current_region()).ops.back();
+      b.module().or_op_law(loop_oi, kForBlock);
+    });
+    Prog after = cmp_prog;
+    const int n = pass_hoist_loop_inv_div(after.m, after.fn);
+    expect_count("codex r1 #1: cmp-used div NOT hoisted", n, 0);
+    auto comp = compile(after, true);
+    const Outcome out = evaluate(*comp, {49.0, 49.0, 49.0, 49.0, 49.0});
+    expect_true("codex r1 #1: 49/49 does not reject", !out.threw);
+    expect_true("codex r1 #1: 49/49 lp == 4", std::fabs(out.lp - 4.0) < 1e-12);
+  }
+  {
+    Prog smooth_prog = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(4), true, true);
+      const ValueId mu = b.param(Type::scalar(), true, true);
+      const ValueId sigma = b.param(Type::scalar(), true, true);
+      b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId yi =
+                       b.emit1(OpKind::Extract, 0, {y, iv}, et, 0u, 0u, 0u);
+                   const ValueId z = b.binary(
+                       BinaryOp::Div, b.binary(BinaryOp::Sub, yi, mu), sigma);
+                   const ValueId z2 = b.unary(UnaryOp::Square, z);
+                   b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5), z2));
+                   return std::vector<ValueId>{};
+                 });
+      const OpId loop_oi = b.module().region(b.current_region()).ops.back();
+      b.module().or_op_law(loop_oi, kForBlock);
+    });
+    Prog after = smooth_prog;
+    const int n = pass_hoist_loop_inv_div(after.m, after.fn);
+    expect_count("codex r1 #1: smooth TargetAdd div hoisted", n, 1);
+    check_parity("codex r1 #1: smooth div parity", smooth_prog, after,
+                 {{1.0, 2.0, 3.0, 4.0, 1.5, 2.5}}, 1e-12, true);
+  }
+
+  // 2. P1 #2: BinaryOp::Lbeta with kMayThrow inside a potentially empty loop
+  //    guarded by an in-loop reject must NOT hoist above the loop (even after
+  //    prove_no_throw clears kMayThrow inside the loop body).
+  {
+    Prog lbeta_prog = build([&](Builder& b) {
+      const ValueId r = b.param(Type::scalar(), true, true);
+      const ValueId alpha = b.param(Type::scalar(), true, true);
+      const ValueId pos = b.cmp(CmpOp::Gt, alpha, b.constant(0.0));
+      const ValueId hi = b.select(pos, b.constant_i32(7), b.constant_i32(-1));
+      b.for_loop(b.constant_i32(0), hi, {},
+                 [&](ValueId /*iv*/, const std::vector<ValueId>&) {
+                   const ValueId bad_r = b.cmp(CmpOp::Le, r, b.constant(0.0));
+                   b.if_else(
+                       bad_r,
+                       [&]() -> std::vector<ValueId> {
+                         MessageSpec spec;
+                         spec.error = MessageError::Domain;
+                         spec.chunks = {"r <= 0"};
+                         b.message(OpKind::Reject, spec, {});
+                         return {};
+                       },
+                       [&]() -> std::vector<ValueId> { return {}; });
+                   const ValueId bad_a =
+                       b.cmp(CmpOp::Le, alpha, b.constant(0.0));
+                   b.if_else(
+                       bad_a,
+                       [&]() -> std::vector<ValueId> {
+                         MessageSpec spec;
+                         spec.error = MessageError::Domain;
+                         spec.chunks = {"alpha <= 0"};
+                         b.message(OpKind::Reject, spec, {});
+                         return {};
+                       },
+                       [&]() -> std::vector<ValueId> { return {}; });
+                   Type lt = Type::scalar(Elem::F64);
+                   lt.flags = kStaticVar;
+                   const ValueId lb =
+                       b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Lbeta,
+                               {r, alpha}, lt, 0u, 0u, kMayThrow);
+                   b.target_add(lb);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog after = lbeta_prog;
+      PassOptions opt;
+      opt.fp_mode = mode;
+      run_stanlir_passes(after.m, after.fn, opt);
+      for (bool jit : {false, true}) {
+        auto comp = compile(after, jit);
+        // alpha = -1 -> loop has 0 trips, must NOT throw!
+        const Outcome empty = evaluate(*comp, {2.0, -1.0});
+        expect_true("codex r1 #2: empty loop does not throw", !empty.threw);
+        expect_true("codex r1 #2: empty loop lp == 0",
+                    std::fabs(empty.lp) < 1e-12);
+        // alpha = 3 -> loop runs 8 trips, finite result matching before.
+        const Outcome ran = evaluate(*comp, {2.0, 3.0});
+        expect_true("codex r1 #2: nonempty loop succeeds", !ran.threw);
+        expect_true("codex r1 #2: nonempty loop lp",
+                    std::fabs(ran.lp - 8.0 * std::log(1.0 / 12.0)) < 1e-12);
+      }
+    }
+  }
+
+  // 3. P2 #4: Stable binomial_coefficient_log_f64 avoids lgamma cancellation
+  //    at N = 996977, n = 1 (exact log(996977), error < 1e-12 vs 3.4e-9).
+  {
+    const double got = stanli::binomial_coefficient_log_f64(996977.0, 1.0);
+    const double exact = std::log(996977.0);
+    expect_true("codex r1 #4: lchoose(996977, 1) precision",
+                std::fabs(got - exact) < 1e-12);
+  }
+
+  // 4. Verify vectorized neg_binomial_2_log_lpmf clears kMayThrow on Lbeta so
+  //    block_lbeta SIMD dispatch remains active.
+  {
+    Prog nb = build([&](Builder& b) {
+      const ValueId eta = b.param(Type::vec(8), true, true);
+      const ValueId phi = b.param(Type::scalar(), true, true);
+      KernelSite s;
+      const std::vector<int32_t> y{0, 1, 2, 3, 4, 5, 0, 2};
+      if (!bind_kernel_site(OP_NEG_BINOMIAL_2_LOG_LPMF,
+                            DensityMode{3, false, true}.byte(), {8, 1}, 1, y,
+                            nullptr, &s))
+        throw std::logic_error("bind OP_NEG_BINOMIAL_2_LOG_LPMF failed");
+      s.adjoint_mask = 3u;
+      s.may_throw = true;
+      const uint32_t sid = b.add_site(std::move(s));
+      const ValueId lp = b.call_kernel(sid, {eta, phi}, {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+    pass_inline_stdlib_densities(nb.m, nb.fn, PassOptions{});
+    int n_lbeta = 0, n_throw = 0;
+    std::function<void(RegionId)> scan = [&](RegionId r) {
+      for (OpId oi : nb.m.region(r).ops) {
+        const stanli::ir::Op op = nb.m.op(oi);
+        if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Lbeta) {
+          ++n_lbeta;
+          if (op.flags & kMayThrow) ++n_throw;
+        }
+        for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+      }
+    };
+    scan(nb.m.functions[nb.fn].body);
+    if (n_throw != 0) {
+      std::string out;
+      dump_region(nb.m, nb.m.functions[nb.fn].body, 0, out);
+      std::fprintf(stderr, "%s\n", out.c_str());
+    }
+    expect_true("codex r1 #2: nb2_log_lpmf emits Lbeta", n_lbeta > 0);
+    expect_count("codex r1 #2: nb2_log_lpmf clears Lbeta kMayThrow", n_throw,
+                 0);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -12643,6 +12826,7 @@ int main() {
       {"m4_vec_stdlib_semantics", test_m4_vec_stdlib_semantics},
       {"m4_partition_data_select_loops", test_m4_partition_data_select_loops},
       {"m5_fuse_elementwise_into_loops", test_m5_fuse_elementwise_into_loops},
+      {"grad_densities_codex_r1", test_grad_densities_codex_r1},
   };
   for (const auto& c : cases) {
     const int before = failures;

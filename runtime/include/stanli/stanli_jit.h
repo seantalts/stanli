@@ -22,7 +22,7 @@
 extern "C" {
 #endif
 
-#define STANLI_JIT_ABI_VERSION 7u
+#define STANLI_JIT_ABI_VERSION 8u
 /* "SLR1" read as a little-endian uint32_t. */
 #define STANLI_SLR1_MAGIC 0x31524C53u
 #define STANLI_SLR1_VERSION 4u

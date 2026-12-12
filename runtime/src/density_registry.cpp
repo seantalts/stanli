@@ -1080,4 +1080,8 @@ DensityCallPlan density_call_plan(
   return plan;
 }
 
+double binomial_coefficient_log_f64(double n, double k) {
+  return stan::math::binomial_coefficient_log(n, k);
+}
+
 }  // namespace stanli

@@ -922,6 +922,11 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
            prove_bound_at(m, I, at_oi, m.in(op, 2), is_lower, bound, strict,
                           depth + 1);
   }
+  if (op.kind == OpKind::Cast && (CastOp)op.sub == CastOp::ToF64 &&
+      op.n_in == 1) {
+    return prove_bound_at(m, I, at_oi, m.in(op, 0), is_lower, bound, strict,
+                          depth + 1);
+  }
   if (op.kind == OpKind::Extract && op.n_in >= 2) {
     return value_satisfies_bound(m, I, at_oi, m.in(op, 0), is_lower, bound,
                                  strict, depth + 1);
@@ -1326,9 +1331,19 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
       }
       case OpKind::Binary: {
         const BinaryOp b = (BinaryOp)op.sub;
-        if (!(op.flags & kMayThrow) ||
-            (b != BinaryOp::IDiv && b != BinaryOp::IMod))
+        if (!(op.flags & kMayThrow)) break;
+        if (b == BinaryOp::Lbeta) {
+          if (op.n_in == 2 &&
+              prove_bound_at(m, I, oi, m.in(op, 0), /*is_lower=*/true, 0.0,
+                             /*strict=*/false) &&
+              prove_bound_at(m, I, oi, m.in(op, 1), /*is_lower=*/true, 0.0,
+                             /*strict=*/false)) {
+            m.clear_op_flags(oi, kMayThrow);
+            ++changed;
+          }
           break;
+        }
+        if (b != BinaryOp::IDiv && b != BinaryOp::IMod) break;
         const double* p = const_data(m, I, m.in(op, 1));
         if (!p) break;
         bool ok = true;
@@ -2542,7 +2557,7 @@ class Licm {
         bool leaves = op.kind != OpKind::Yield;
         for (int j = 0; leaves && j < op.n_out; ++j)
           leaves = may_leave(m_.out(op, j));
-        if (leaves && can_hoist(op, inside, barrier, reject_barrier)) {
+        if (leaves && can_hoist(li, op, inside, barrier, reject_barrier)) {
           if (!post_ad_ && mode_ == FpMode::Default) {
             for (int j = 0; j < op.n_out; ++j) {
               if (I_.act(m_.out(op, j))) {
@@ -2656,9 +2671,22 @@ class Licm {
            (is_empty(0) && is_reject_only(1));
   }
 
-  bool can_hoist(const Op& op, const std::unordered_set<uint32_t>& inside,
-                 bool barrier, bool reject_barrier) const {
+  bool can_hoist(OpId li, const Op& op,
+                 const std::unordered_set<uint32_t>& inside, bool barrier,
+                 bool reject_barrier) const {
     bool throws = (op.flags & kMayThrow) != 0;
+    // stan::math::lbeta always throws on negative inputs even after
+    // prove_no_throw clears kMayThrow using an in-loop guard. Do not hoist
+    // Lbeta past a barrier (an in-loop guard or a potentially empty loop)
+    // unless both arguments are already proven nonnegative before the loop.
+    if (!throws && barrier && op.kind == OpKind::Binary &&
+        (BinaryOp)op.sub == BinaryOp::Lbeta && op.n_in == 2 &&
+        (!prove_bound_at(m_, I_, li, m_.in(op, 0), /*is_lower=*/true, 0.0,
+                         /*strict=*/false) ||
+         !prove_bound_at(m_, I_, li, m_.in(op, 1), /*is_lower=*/true, 0.0,
+                         /*strict=*/false))) {
+      throws = true;
+    }
     bool is_reject_guard = false;
     if (op.kind == OpKind::CheckIndex) {
       if (post_ad_) return false;
@@ -15495,9 +15523,14 @@ void inline_reject(Builder& b, MessageError err,
                                               ValueId a, ValueId x,
                                               uint8_t flags) {
   if (opcode == OP_LBETA) {
-    // Stdlib densities validate argument positivity/nonnegativity before
-    // invoking lbeta, so the inlined BinaryOp::Lbeta cannot throw.
-    return b.binary(BinaryOp::Lbeta, a, x);
+    // Preserve kMayThrow until prove_no_throw verifies nonnegativity of both
+    // arguments; LICM also re-checks nonnegativity before hoisting past guards.
+    Type out_t = Type::scalar(Elem::F64);
+    out_t.flags =
+        (uint8_t)((b.module().type(a).flags | b.module().type(x).flags) &
+                  kStaticVar);
+    return b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Lbeta, {a, x}, out_t, 0,
+                   0, (uint8_t)(flags & kMayThrow));
   }
   KernelSite s;
   if (!bind_kernel_site(opcode, 0, {1, 1}, 1, {}, nullptr, &s))
@@ -16146,9 +16179,8 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                     break;
                   }
                   if (nv > 0 && nv < Nv) {
-                    c[(size_t)k] = std::lgamma((double)Nv + 1.0) -
-                                   std::lgamma((double)nv + 1.0) -
-                                   std::lgamma((double)(Nv - nv) + 1.0);
+                    c[(size_t)k] = stanli::binomial_coefficient_log_f64(
+                        (double)Nv, (double)nv);
                     all_zero = false;
                   }
                 }
@@ -16290,14 +16322,18 @@ void emit_speculative_checked_block_loop(
   //    with exact lane-order replay on failure.
   for (const auto& chk : spec.checks) {
     if (chk.is_scalar) {
-      const ValueId bad_k = to_i1(chk.is_bad(b, spec.lo));
-      b.if_else(
-          bad_k,
-          [&]() -> std::vector<ValueId> {
-            chk.reject_at(b, spec.lo);
-            return {};
-          },
-          [&]() -> std::vector<ValueId> { return {}; });
+      if (chk.emit_inline_check) {
+        chk.emit_inline_check(b, spec.lo);
+      } else {
+        const ValueId bad_k = to_i1(chk.is_bad(b, spec.lo));
+        b.if_else(
+            bad_k,
+            [&]() -> std::vector<ValueId> {
+              chk.reject_at(b, spec.lo);
+              return {};
+            },
+            [&]() -> std::vector<ValueId> { return {}; });
+      }
     } else if (chk.is_data) {
       std::vector<ValueId> douts = b.for_loop(
           spec.lo, spec.hi, {const_i1(false)},
@@ -17322,6 +17358,122 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
   const FnInfo I = analyze(m, fn_idx);
   int hoisted = 0;
 
+  // Rewriting `x / d` to `x * (1 / d)` can change the quotient by up to 1 ULP
+  // (e.g., `49.0 / 49.0 = 1.0` vs `49.0 * (1 / 49.0) = 0.9999999999999999`).
+  // Only allow the rewrite when every transitive user of the quotient stays
+  // inside `body`, flows solely through smooth finite-value arithmetic (never
+  // comparisons, branches, rejections, casts, indices, memory stores, or
+  // boundary poles like log1m / unchecked log1p), and terminates in TargetAdd.
+  auto div_uses_only_smooth_lp = [&](RegionId body, ValueId q) -> bool {
+    vector<ValueId> worklist{q};
+    std::unordered_set<uint32_t> seen{q.v};
+    bool reached_target = false;
+    while (!worklist.empty()) {
+      const ValueId cur = worklist.back();
+      worklist.pop_back();
+      if (cur.v >= I.uses.size() || I.n_uses(cur) != I.users[cur.v].size())
+        return false;
+      for (const auto& u : I.users[cur.v]) {
+        const OpId uoi = u.first;
+        const int arg_idx = u.second;
+        if (!uoi.valid() || I.op_region[uoi.v] != body) return false;
+        const Op uop = m.op(uoi);
+        if (uop.kind == OpKind::TargetAdd) {
+          reached_target = true;
+          continue;
+        }
+        if ((uop.flags & (kMayThrow | kEffect)) != 0 || uop.n_out != 1)
+          return false;
+        bool ok = false;
+        switch (uop.kind) {
+          case OpKind::Binary: {
+            switch ((BinaryOp)uop.sub) {
+              case BinaryOp::Add:
+              case BinaryOp::Sub:
+              case BinaryOp::Mul:
+              case BinaryOp::Fmax:
+              case BinaryOp::Fmin:
+              case BinaryOp::Hypot:
+              case BinaryOp::LogSumExp:
+              case BinaryOp::LogDiffExp:
+              case BinaryOp::MultiplyLog:
+                ok = true;
+                break;
+              case BinaryOp::Div:
+                ok = (arg_idx == 0);
+                break;
+              default:
+                ok = false;
+                break;
+            }
+            break;
+          }
+          case OpKind::Ternary:
+            ok = ((TernaryOp)uop.sub == TernaryOp::Fma);
+            break;
+          case OpKind::Unary: {
+            switch ((UnaryOp)uop.sub) {
+              case UnaryOp::Neg:
+              case UnaryOp::Fabs:
+              case UnaryOp::Square:
+              case UnaryOp::Sqrt:
+              case UnaryOp::Exp:
+              case UnaryOp::Expm1:
+              case UnaryOp::Log:
+              case UnaryOp::Log1pExp:
+              case UnaryOp::InvLogit:
+              case UnaryOp::Erf:
+              case UnaryOp::Erfc:
+              case UnaryOp::Tanh:
+              case UnaryOp::Sin:
+              case UnaryOp::Cos:
+              case UnaryOp::Cosh:
+              case UnaryOp::Sinh:
+                ok = true;
+                break;
+              case UnaryOp::Log1p:
+                // Exclude poles near -1.0 (e.g. -49.0 / 49.0 = -1.0).
+                ok = prove_bound_at(m, I, uoi, m.in(uop, 0), /*is_lower=*/true,
+                                    0.0, /*strict=*/false);
+                break;
+              default:
+                ok = false;
+                break;
+            }
+            break;
+          }
+          case OpKind::Select:
+            // Only value arms (1 or 2), never the predicate (0).
+            ok = (uop.n_in == 3 && arg_idx != 0);
+            break;
+          default:
+            ok = false;
+            break;
+        }
+        if (!ok) return false;
+        const ValueId out = m.out(uop, 0);
+        if (seen.insert(out.v).second) worklist.push_back(out);
+      }
+    }
+    return reached_target;
+  };
+
+  auto is_hoistable_div = [&](RegionId body, OpId boi) -> bool {
+    const Op bop = m.op(boi);
+    if (bop.kind != OpKind::Binary || (BinaryOp)bop.sub != BinaryOp::Div ||
+        (bop.flags & kMayThrow) != 0 || bop.n_in != 2 || bop.n_out != 1)
+      return false;
+    const ValueId x = m.in(bop, 0);
+    const ValueId d = m.in(bop, 1);
+    if (m.type(d).elem != Elem::F64 ||
+        m.type(d).size_class != SizeClass::Static || m.type(d).size() != 1 ||
+        m.type(x).elem != Elem::F64 ||
+        m.type(x).size_class != SizeClass::Static || m.type(x).size() != 1 ||
+        I.within(I.region_of(d), body) || !I.within(I.region_of(x), body))
+      return false;
+    return div_uses_only_smooth_lp(body, m.out(bop, 0));
+  };
+
   std::function<void(RegionId)> walk = [&](RegionId r) {
     const vector<OpId> orig_ops = m.region(r).ops;
     // First check whether any For loop in this region has hoistable Divs.
@@ -17335,21 +17487,9 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
           m.region(op.region_id(0)).ops.size() <= 64) {
         const RegionId body = op.region_id(0);
         for (OpId boi : m.region(body).ops) {
-          const Op bop = m.op(boi);
-          if (bop.kind == OpKind::Binary &&
-              (BinaryOp)bop.sub == BinaryOp::Div &&
-              (bop.flags & kMayThrow) == 0 && bop.n_in == 2 && bop.n_out == 1) {
-            const ValueId x = m.in(bop, 0);
-            const ValueId d = m.in(bop, 1);
-            if (m.type(d).elem == Elem::F64 &&
-                m.type(d).size_class == SizeClass::Static &&
-                m.type(d).size() == 1 && m.type(x).elem == Elem::F64 &&
-                m.type(x).size_class == SizeClass::Static &&
-                m.type(x).size() == 1 && !I.within(I.region_of(d), body) &&
-                I.within(I.region_of(x), body)) {
-              region_changed = true;
-              break;
-            }
+          if (is_hoistable_div(body, boi)) {
+            region_changed = true;
+            break;
           }
         }
       }
@@ -17382,21 +17522,13 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
 
       const RegionId body = op.region_id(0);
       vector<ValueId> denoms;
+      std::unordered_set<uint32_t> safe_divs;
       for (OpId boi : m.region(body).ops) {
-        const Op bop = m.op(boi);
-        if (bop.kind == OpKind::Binary && (BinaryOp)bop.sub == BinaryOp::Div &&
-            (bop.flags & kMayThrow) == 0 && bop.n_in == 2 && bop.n_out == 1) {
-          const ValueId x = m.in(bop, 0);
-          const ValueId d = m.in(bop, 1);
-          if (m.type(d).elem == Elem::F64 &&
-              m.type(d).size_class == SizeClass::Static &&
-              m.type(d).size() == 1 && m.type(x).elem == Elem::F64 &&
-              m.type(x).size_class == SizeClass::Static &&
-              m.type(x).size() == 1 && !I.within(I.region_of(d), body) &&
-              I.within(I.region_of(x), body)) {
-            if (std::find(denoms.begin(), denoms.end(), d) == denoms.end())
-              denoms.push_back(d);
-          }
+        if (is_hoistable_div(body, boi)) {
+          safe_divs.insert(boi.v);
+          const ValueId d = m.in(m.op(boi), 1);
+          if (std::find(denoms.begin(), denoms.end(), d) == denoms.end())
+            denoms.push_back(d);
         }
       }
 
@@ -17436,10 +17568,7 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
                   for (OpId boi : orig_body_ops) {
                     const Op bop = m.op(boi);
                     if (bop.kind == OpKind::Yield) continue;
-                    if (bop.kind == OpKind::Binary &&
-                        (BinaryOp)bop.sub == BinaryOp::Div &&
-                        (bop.flags & kMayThrow) == 0 && bop.n_in == 2 &&
-                        bop.n_out == 1) {
+                    if (safe_divs.count(boi.v) != 0) {
                       auto it = inv_map.find(m.in(bop, 1).v);
                       if (it != inv_map.end()) {
                         ValueId lx = m.in(bop, 0);

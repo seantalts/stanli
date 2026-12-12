@@ -247,6 +247,10 @@ struct RuntimeIntDensity {
 double multinomial_coefficient(uint16_t opcode, const int* counts,
                                int64_t size);
 
+// Stable log binomial coefficient matching
+// stan::math::binomial_coefficient_log.
+double binomial_coefficient_log_f64(double n, double k);
+
 }  // namespace stanli
 
 #endif
