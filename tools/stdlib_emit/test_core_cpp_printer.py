@@ -3,7 +3,9 @@
 runtime/kernels/stdlib_core_emit.hpp.
 
 Usage:
-    python3 tools/stdlib_emit/test_core_cpp_printer.py BUILD_DIR
+    python3 tools/stdlib_emit/test_core_cpp_printer.py BUILD_DIR LINK_ARG...
+
+CMake passes the objects, libraries and flags that link the driver.
 
 Tests:
   1. Negative IR validation (non-Core Reduce/Copy and unknown ops rejected).
@@ -668,7 +670,7 @@ int main() {
 """
 
 
-def compile_and_run(build_dir, kernels_cpp, work):
+def compile_and_run(kernels_cpp, link_args, work):
     src = work / "test_core_cpp_driver.cpp"
     exe = work / "test_core_cpp_driver"
     src.write_text(CPP_HARNESS.replace("GENERATED_KERNELS_HERE", kernels_cpp))
@@ -689,35 +691,15 @@ def compile_and_run(build_dir, kernels_cpp, work):
     for d in inc:
         cmd.append(f"-I{d}")
     cmd.append(str(src))
-    tbb_stub = build_dir / "CMakeFiles" / "stanli_tbb_stub.dir" / "tests" / "tbb_stub.cpp.o"
-    if tbb_stub.is_file():
-        cmd.append(str(tbb_stub))
-    linked = False
-    for name in ("libstanli_test_core.dylib", "libstanli_test_core.so",
-                 "libstanli.dylib", "libstanli.so"):
-        cand = build_dir / name
-        if cand.is_file():
-            cmd += [f"-Wl,-rpath,{build_dir}", str(cand)]
-            linked = True
-            break
-    if not linked:
-        cmd.append(str(build_dir / "libstanli.a"))
-        for jit_a in (
-            build_dir / "rust" / "stanli_jit" / "release" / "libstanli_jit.a",
-            REPO / "rust" / "stanli_jit" / "target" / "release" / "libstanli_jit.a",
-        ):
-            if jit_a.is_file():
-                cmd.append(str(jit_a))
-                break
-        cmd += ["-lpthread", "-ldl", "-lm"]
+    cmd += link_args
     cmd += ["-o", str(exe)]
     subprocess.run(cmd, check=True)
     subprocess.run([str(exe)], check=True)
 
 
 def main():
-    if len(sys.argv) < 2:
-        sys.exit("usage: test_core_cpp_printer.py BUILD_DIR")
+    if len(sys.argv) < 3:
+        sys.exit("usage: test_core_cpp_printer.py BUILD_DIR LINK_ARG...")
     build_dir = pathlib.Path(sys.argv[1]).resolve()
     manifest = build_dir / "execution_manifest"
     if not manifest.is_file():
@@ -727,7 +709,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
         kernels_cpp = build_models(tool, manifest, work, n_elems=65)
-        compile_and_run(build_dir, kernels_cpp, work)
+        compile_and_run(kernels_cpp, sys.argv[2:], work)
     print("ALL core_cpp_printer TESTS PASSED!")
     return 0
 
