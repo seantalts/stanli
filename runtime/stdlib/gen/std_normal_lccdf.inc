@@ -82,12 +82,12 @@ struct std_normal_lccdf_family {
     (void)act;
     const double v3 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[0]);
     const double v5 = ir::binary_value_of<(ir::BinaryOp)2>(v3, 0x1.6a09e667f3bcdp-1);
-    const double v6 = ir::table_value_of<408u>(v5);
+    const double v6 = ir::table_value_of<OP_STD_NORMAL_LCDF_SCALAR>(v5);
     if constexpr (kGrad) {
       double a5 = 0.0;
       double a6 = 0.0;
       a6 += 1.0;
-      ir::table_pullback_of<408u>(v5, v6, a6, a5);
+      ir::table_pullback_of<OP_STD_NORMAL_LCDF_SCALAR>(v5, v6, a6, a5);
       const double v9 = ir::binary_value_of<(ir::BinaryOp)2>(a5, 0x1.6a09e667f3bcdp-1);
       const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
       g[0] += v10;

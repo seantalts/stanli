@@ -8395,7 +8395,7 @@ ValueId emit_normal_lccdf_body(Builder& b, const std::vector<ValueId>& args,
       const ValueId v8 = b.constant(0x1.6a09e667f3bcdp+0);
       const ValueId v9 = inline_binary(b, (BinaryOp)2, args[2], v8, 0u, 0u);
       const ValueId v10 = inline_binary(b, (BinaryOp)3, v7, v9, 0u, 0u);
-      const ValueId v11 = inline_unary(b, (UnaryOp)31, v10, 408u, 0u, 0u);
+      const ValueId v11 = inline_unary(b, (UnaryOp)31, v10, OP_STD_NORMAL_LCDF_SCALAR, 0u, 0u);
       return v11;
     }
     default:
@@ -8538,7 +8538,7 @@ ValueId emit_normal_lcdf_body(Builder& b, const std::vector<ValueId>& args,
       const ValueId v8 = b.constant(0x1.6a09e667f3bcdp+0);
       const ValueId v9 = inline_binary(b, (BinaryOp)2, args[2], v8, 0u, 0u);
       const ValueId v10 = inline_binary(b, (BinaryOp)3, v7, v9, 0u, 0u);
-      const ValueId v11 = inline_unary(b, (UnaryOp)31, v10, 408u, 0u, 0u);
+      const ValueId v11 = inline_unary(b, (UnaryOp)31, v10, OP_STD_NORMAL_LCDF_SCALAR, 0u, 0u);
       return v11;
     }
     default:
@@ -11663,7 +11663,7 @@ ValueId emit_std_normal_lccdf_body(Builder& b, const std::vector<ValueId>& args,
       const ValueId v3 = inline_unary(b, (UnaryOp)0, args[0], 0u, 0u, 0u);
       const ValueId v4 = b.constant(0x1.6a09e667f3bcdp-1);
       const ValueId v5 = inline_binary(b, (BinaryOp)2, v3, v4, 0u, 0u);
-      const ValueId v6 = inline_unary(b, (UnaryOp)31, v5, 408u, 0u, 0u);
+      const ValueId v6 = inline_unary(b, (UnaryOp)31, v5, OP_STD_NORMAL_LCDF_SCALAR, 0u, 0u);
       return v6;
     }
     default:
@@ -11737,7 +11737,7 @@ ValueId emit_std_normal_lcdf_body(Builder& b, const std::vector<ValueId>& args,
     case 1u: {
       const ValueId v3 = b.constant(0x1.6a09e667f3bcdp-1);
       const ValueId v4 = inline_binary(b, (BinaryOp)2, args[0], v3, 0u, 0u);
-      const ValueId v5 = inline_unary(b, (UnaryOp)31, v4, 408u, 0u, 0u);
+      const ValueId v5 = inline_unary(b, (UnaryOp)31, v4, OP_STD_NORMAL_LCDF_SCALAR, 0u, 0u);
       return v5;
     }
     default:
