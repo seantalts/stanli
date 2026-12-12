@@ -15,8 +15,10 @@
 #include <stan/io/json/json_data_handler.hpp>
 
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <sstream>
+#include <vector>
 
 namespace stanli {
 namespace {
@@ -26,76 +28,203 @@ constexpr unsigned kDataParseFlags =
     stanli_rapidjson::kParseValidateEncodingFlag |
     stanli_rapidjson::kParseFullPrecisionFlag;
 
+bool is_valid_stan_varname(const char* s, size_t len) {
+  if (len == 0) return false;
+  auto is_alpha = [](unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+  };
+  auto is_ident = [&](unsigned char c) {
+    return is_alpha(c) || (c >= '0' && c <= '9') || c == '_';
+  };
+  if (!is_alpha(static_cast<unsigned char>(s[0]))) return false;
+  for (size_t i = 1; i < len; ++i) {
+    if (!is_ident(static_cast<unsigned char>(s[i]))) return false;
+  }
+  return true;
+}
+
+// Guards stan::json::json_data_handler against malformed structures that
+// corrupt its key_stack or underflow dims.cur_dim in end_array():
+//  - Nested empty objects ({}) never push a key, yet json_data_handler's
+//    end_object() unconditionally pops key_stack, desynchronizing subsequent
+//    end_array() calls and indexing dims[-1].
+//  - Heterogeneous arrays (mixing scalars, sub-arrays, and objects) mutate
+//    slot_types_map mid-array and leave dims/values inconsistent.
+//  - Non-Stan top-level keys (invalid Stan identifiers) are skipped here so
+//    nested empty objects inside ignored metadata cannot pop key_stack.
+//  - Strings and keys are forwarded with their explicit lengths so embedded
+//    NUL bytes (\u0000) are not silently truncated.
 struct JsonFilter {
-  enum class ParsingState { Idle, Started };
+  enum class ElemKind { None, Scalar, Array, Object };
+  struct Frame {
+    bool is_object;
+    ElemKind elem_kind = ElemKind::None;
+    ElemKind leaf_kind = ElemKind::None;
+    bool has_member = false;
+  };
+
   explicit JsonFilter(stan::json::json_data_handler& h) : h_(h) {}
-  bool check_start() {
-    if (state_ == ParsingState::Idle) {
-      error_message_ = "expecting start of object ({) or array ([)";
-      return false;
+
+  bool fail(const char* msg) {
+    error_message_ = msg;
+    return false;
+  }
+
+  bool record_element(ElemKind kind) {
+    if (stack_.empty()) {
+      return fail("expecting start of object ({) or array ([)");
+    }
+    Frame& top = stack_.back();
+    if (top.is_object) return true;
+    if (top.elem_kind != ElemKind::None && top.elem_kind != kind) {
+      return fail("mixed element types in array");
+    }
+    top.elem_kind = kind;
+    if (kind == ElemKind::Scalar || kind == ElemKind::Object) {
+      if (top.leaf_kind != ElemKind::None && top.leaf_kind != kind) {
+        return fail("mixed element types in array");
+      }
+      top.leaf_kind = kind;
     }
     return true;
   }
+
+  bool skip_scalar() {
+    if (skip_depth_ == 0) skip_value_ = false;
+    return true;
+  }
+
   bool Null() {
+    if (skip_value_) return skip_scalar();
+    if (!record_element(ElemKind::Scalar)) return false;
     h_.null();
-    return check_start();
+    return true;
   }
   bool Bool(bool b) {
+    if (skip_value_) return skip_scalar();
+    if (!record_element(ElemKind::Scalar)) return false;
     h_.boolean(b);
-    return check_start();
+    return true;
   }
   bool Int(int i) {
+    if (skip_value_) return skip_scalar();
+    if (!record_element(ElemKind::Scalar)) return false;
     h_.number_int(i);
-    return check_start();
+    return true;
   }
   bool Uint(unsigned u) {
+    if (skip_value_) return skip_scalar();
+    if (!record_element(ElemKind::Scalar)) return false;
     h_.number_unsigned_int(u);
-    return check_start();
+    return true;
   }
   bool Int64(int64_t i) {
+    if (skip_value_) return skip_scalar();
+    if (!record_element(ElemKind::Scalar)) return false;
     h_.number_int64(i);
-    return check_start();
+    return true;
   }
   bool Uint64(uint64_t u) {
+    if (skip_value_) return skip_scalar();
+    if (!record_element(ElemKind::Scalar)) return false;
     h_.number_unsigned_int64(u);
-    return check_start();
+    return true;
   }
   bool Double(double d) {
+    if (skip_value_) return skip_scalar();
+    if (!record_element(ElemKind::Scalar)) return false;
     h_.number_double(d);
-    return check_start();
+    return true;
   }
-  bool RawNumber(const char*, stanli_rapidjson::SizeType, bool) { return true; }
-  bool String(const char* str, stanli_rapidjson::SizeType, bool) {
-    h_.string(str);
-    return check_start();
+  bool RawNumber(const char*, stanli_rapidjson::SizeType, bool) {
+    return true;
+  }
+  bool String(const char* str, stanli_rapidjson::SizeType len, bool) {
+    if (skip_value_) return skip_scalar();
+    if (!record_element(ElemKind::Scalar)) return false;
+    h_.string(std::string(str, len));
+    return true;
   }
   bool StartObject() {
-    state_ = ParsingState::Started;
+    if (skip_value_) {
+      ++skip_depth_;
+      return true;
+    }
+    if (!stack_.empty() && !record_element(ElemKind::Object)) return false;
     error_message_.clear();
+    stack_.push_back(Frame{/*is_object=*/true});
     h_.start_object();
     return true;
   }
-  bool Key(const char* str, stanli_rapidjson::SizeType, bool) {
-    h_.key(str);
-    return check_start();
+  bool Key(const char* str, stanli_rapidjson::SizeType len, bool) {
+    if (skip_value_) return true;
+    if (stack_.empty()) {
+      return fail("expecting start of object ({) or array ([)");
+    }
+    if (stack_.size() == 1 && !is_valid_stan_varname(str, len)) {
+      skip_value_ = true;
+      skip_depth_ = 0;
+      return true;
+    }
+    if (std::memchr(str, '\0', len) != nullptr) {
+      return fail("embedded NUL byte in key");
+    }
+    stack_.back().has_member = true;
+    h_.key(std::string(str, len));
+    return true;
   }
-  bool EndObject(stanli_rapidjson::SizeType) {
+  bool EndObject(stanli_rapidjson::SizeType member_count) {
+    if (skip_value_) {
+      --skip_depth_;
+      if (skip_depth_ == 0) skip_value_ = false;
+      return true;
+    }
+    if (stack_.empty()) return fail("unexpected end of object");
+    const bool is_nested = stack_.size() > 1;
+    const bool empty = member_count == 0 || !stack_.back().has_member;
+    if (is_nested && empty) {
+      return fail("empty object is not allowed in Stan JSON data");
+    }
+    stack_.pop_back();
     h_.end_object();
     return true;
   }
   bool StartArray() {
-    state_ = ParsingState::Started;
+    if (skip_value_) {
+      ++skip_depth_;
+      return true;
+    }
+    if (!stack_.empty() && !record_element(ElemKind::Array)) return false;
     error_message_.clear();
+    stack_.push_back(Frame{/*is_object=*/false});
     h_.start_array();
     return true;
   }
   bool EndArray(stanli_rapidjson::SizeType) {
+    if (skip_value_) {
+      --skip_depth_;
+      if (skip_depth_ == 0) skip_value_ = false;
+      return true;
+    }
+    if (stack_.empty()) return fail("unexpected end of array");
+    const ElemKind child_leaf = stack_.back().leaf_kind;
+    stack_.pop_back();
+    if (child_leaf != ElemKind::None && !stack_.empty() &&
+        !stack_.back().is_object) {
+      if (stack_.back().leaf_kind != ElemKind::None &&
+          stack_.back().leaf_kind != child_leaf) {
+        return fail("mixed element types in array");
+      }
+      stack_.back().leaf_kind = child_leaf;
+    }
     h_.end_array();
-    return check_start();
+    return true;
   }
 
   stan::json::json_data_handler& h_;
-  ParsingState state_ = ParsingState::Idle;
+  std::vector<Frame> stack_;
+  bool skip_value_ = false;
+  size_t skip_depth_ = 0;
   std::string error_message_;
 };
 

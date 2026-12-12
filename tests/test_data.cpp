@@ -138,6 +138,55 @@ int main() {
   }
   check(bad_null, "null is still rejected");
 
+  // Structural guards against Stan json_data_handler OOB / key_stack
+  // corruption on nested empty objects, mixed arrays, and embedded NULs.
+  {
+    const std::string repro(
+        "{\"y\":[ 1, 2,{\"4\": [[1,{\n}]]], \"\"{s\0\0]\":]}", 41);
+    const std::vector<std::pair<std::string, std::string>> malformed = {
+        {"fuzz reproducer", repro},
+        {"empty object in array", R"({"y": [{}]})"},
+        {"deep empty object in array", R"({"y": [{"1": [[{}]]}]})"},
+        {"empty tuple", R"({"t": {}})"},
+        {"empty nested tuple", R"({"t": {"1": {}, "2": 1}})"},
+        {"mixed scalar and object", R"({"y": [1, {"1": 2}]})"},
+        {"mixed object and scalar", R"({"y": [{"1": 2}, 1]})"},
+        {"mixed array and object", R"({"y": [[1], {"1": 2}]})"},
+        {"mixed object and array", R"({"y": [{"1": 2}, [1]]})"},
+        {"mixed sibling subarrays", R"({"y": [[1], [{"1": 2}]]})"},
+        {"mixed sibling subarrays rev", R"({"y": [[{"1": 2}], [1]]})"},
+        {"embedded NUL in Inf string", R"({"x": "Inf\u0000tail"})"},
+        {"embedded NUL in tuple key", R"({"t": {"1\u0000x": 1}})"},
+    };
+    for (const auto& [label, payload] : malformed) {
+      bool rejected = false;
+      try {
+        (void)DataMap::from_json(payload);
+      } catch (const std::exception&) {
+        rejected = true;
+      }
+      check(rejected, label + " rejected");
+    }
+
+    // Valid empty root, tuples, arrays of tuples, and non-Stan metadata keys.
+    DataMap empty = DataMap::from_json("{}");
+    check(empty.entries().empty(), "empty root object allowed");
+
+    DataMap meta = DataMap::from_json(
+        R"({"_meta": [{}, {"y": [1, 2]}], "x\u0000y": 9, "x": 5})");
+    check(meta.has("x") && meta.at("x").is_int && meta.at("x").i[0] == 5 &&
+              !meta.has("y") && !meta.has("_meta"),
+          "non-Stan metadata skipped without leaking inner keys");
+
+    DataMap tup = DataMap::from_json(
+        R"({"t": [{"1": 1, "2": [1.0, 2.0]}, {"1": 3, "2": [4.0, 5.0]}]})");
+    check(tup.at("t.1").is_int && tup.at("t.1").dims == std::vector<int64_t>{2},
+          "array of tuples int slot");
+    check(!tup.at("t.2").is_int &&
+              tup.at("t.2").dims == std::vector<int64_t>({2, 2}),
+          "array of tuples array slot");
+  }
+
   // A var_context keeps reals and ints under separate name lists, and its
   // flat values are already column-major -- the same layout the JSON reader
   // produces -- so the conversion copies rather than reorders.
