@@ -1447,15 +1447,12 @@ ValueId emit_binomial_logit_lpmf_body(Builder& b, const std::vector<ValueId>& ar
       const ValueId v13 = b.select(v9, args[2], v7);
       const ValueId v14 = inline_unary(b, (UnaryOp)1, v13, 0u, 0u, 0u);
       const ValueId v15 = inline_unary(b, (UnaryOp)3, v14, 0u, 0u, 0u);
-      const ValueId v22 = b.select(v9, args[2], v8);
-      const ValueId v23 = inline_binary(b, (BinaryOp)1, v22, v15, 0u, 0u);
-      const ValueId v30 = b.select(v9, v8, v7);
-      const ValueId v31 = inline_binary(b, (BinaryOp)1, v30, v15, 0u, 0u);
-      const ValueId v33 = inline_binary(b, (BinaryOp)1, args[1], args[0], 0u, 0u);
-      const ValueId v34 = inline_binary(b, (BinaryOp)2, v33, v31, 0u, 0u);
-      const ValueId v35_p = b.binary(BinaryOp::Mul, args[0], v23);
-      const ValueId v35 = b.binary(BinaryOp::Add, v35_p, v34);
-      return v35;
+      const ValueId v16 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+      const ValueId v22 = b.select(v9, args[0], v16);
+      const ValueId v24 = inline_binary(b, (BinaryOp)2, args[1], v15, 0u, 0u);
+      const ValueId v25_p = b.binary(BinaryOp::Mul, v22, args[2]);
+      const ValueId v25 = b.binary(BinaryOp::Sub, v25_p, v24);
+      return v25;
     }
     case 3u: {
       const ValueId v7 = inline_scalar_binary(b, OP_LCHOOSE, args[1], args[0], kMayThrow);
@@ -1465,16 +1462,13 @@ ValueId emit_binomial_logit_lpmf_body(Builder& b, const std::vector<ValueId>& ar
       const ValueId v14 = b.select(v10, args[2], v8);
       const ValueId v15 = inline_unary(b, (UnaryOp)1, v14, 0u, 0u, 0u);
       const ValueId v16 = inline_unary(b, (UnaryOp)3, v15, 0u, 0u, 0u);
-      const ValueId v23 = b.select(v10, args[2], v9);
-      const ValueId v24 = inline_binary(b, (BinaryOp)1, v23, v16, 0u, 0u);
-      const ValueId v31 = b.select(v10, v9, v8);
-      const ValueId v32 = inline_binary(b, (BinaryOp)1, v31, v16, 0u, 0u);
-      const ValueId v34 = inline_binary(b, (BinaryOp)1, args[1], args[0], 0u, 0u);
-      const ValueId v35 = inline_binary(b, (BinaryOp)2, v34, v32, 0u, 0u);
-      const ValueId v36_p = b.binary(BinaryOp::Mul, args[0], v24);
-      const ValueId v36 = b.binary(BinaryOp::Add, v36_p, v35);
-      const ValueId v37 = inline_binary(b, (BinaryOp)0, v7, v36, 0u, 0u);
-      return v37;
+      const ValueId v17 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+      const ValueId v23 = b.select(v10, args[0], v17);
+      const ValueId v25 = inline_binary(b, (BinaryOp)2, args[1], v16, 0u, 0u);
+      const ValueId v26_p = b.binary(BinaryOp::Mul, v23, args[2]);
+      const ValueId v26 = b.binary(BinaryOp::Sub, v26_p, v25);
+      const ValueId v27 = inline_binary(b, (BinaryOp)0, v7, v26, 0u, 0u);
+      return v27;
     }
     default:
       return b.constant(0.0);
