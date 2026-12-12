@@ -519,29 +519,33 @@ stanli::ChainState read_resume(const stanli_model& m, int c,
 std::string bridgestan_payload(const std::string& data_json,
                                const std::string& mir,
                                const std::string& name) {
-  rapidjson::Document data = stanli::parse_data_document(data_json);
+  stanli_rapidjson::Document data = stanli::parse_data_document(data_json);
   if (!data.IsObject())
     throw std::invalid_argument("the model's data is not a JSON object");
-  rapidjson::Document out(rapidjson::kObjectType);
+  stanli_rapidjson::Document out(stanli_rapidjson::kObjectType);
   auto& a = out.GetAllocator();
-  rapidjson::Value manifest(rapidjson::kObjectType);
+  stanli_rapidjson::Value manifest(stanli_rapidjson::kObjectType);
   manifest.AddMember("build_id",
-                     rapidjson::Value(stanli::runtime_build_id(), a), a);
-  manifest.AddMember(
-      "mir", rapidjson::Value(mir.data(), (rapidjson::SizeType)mir.size(), a),
-      a);
+                     stanli_rapidjson::Value(stanli::runtime_build_id(), a), a);
+  manifest.AddMember("mir",
+                     stanli_rapidjson::Value(
+                         mir.data(), (stanli_rapidjson::SizeType)mir.size(), a),
+                     a);
   manifest.AddMember(
       "name",
-      rapidjson::Value(name.data(), (rapidjson::SizeType)name.size(), a), a);
+      stanli_rapidjson::Value(name.data(),
+                              (stanli_rapidjson::SizeType)name.size(), a),
+      a);
   out.AddMember("__stanli", manifest, a);
   // `data` outlives the write below, so its members move rather than copy.
   for (auto& member : data.GetObject())
     if (member.name != "__stanli")
       out.AddMember(member.name.Move(), member.value.Move(), a);
-  rapidjson::StringBuffer buffer;
-  rapidjson::Writer<rapidjson::StringBuffer, rapidjson::UTF8<>,
-                    rapidjson::UTF8<>, rapidjson::CrtAllocator,
-                    rapidjson::kWriteNanAndInfFlag>
+  stanli_rapidjson::StringBuffer buffer;
+  stanli_rapidjson::Writer<stanli_rapidjson::StringBuffer,
+                           stanli_rapidjson::UTF8<>, stanli_rapidjson::UTF8<>,
+                           stanli_rapidjson::CrtAllocator,
+                           stanli_rapidjson::kWriteNanAndInfFlag>
       writer(buffer);
   out.Accept(writer);
   return std::string(buffer.GetString(), buffer.GetSize());

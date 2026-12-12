@@ -272,8 +272,8 @@ std::string base64_decode(const std::string& text, const char* field) {
 }
 
 template <class T>
-std::vector<T> manifest_array(const rapidjson::Value& obj, const char* field,
-                              bool required) {
+std::vector<T> manifest_array(const stanli_rapidjson::Value& obj,
+                              const char* field, bool required) {
   const auto it = obj.FindMember(field);
   if (it == obj.MemberEnd()) {
     if (required)
@@ -294,7 +294,8 @@ std::vector<T> manifest_array(const rapidjson::Value& obj, const char* field,
   return out;
 }
 
-std::shared_ptr<const WhitenSpec> read_whiten(const rapidjson::Value& obj) {
+std::shared_ptr<const WhitenSpec> read_whiten(
+    const stanli_rapidjson::Value& obj) {
   if (!obj.IsObject()) throw std::runtime_error("whiten is not an object");
   const auto q_hat = manifest_array<double>(obj, "q_hat", true);
   const auto perm = manifest_array<int64_t>(obj, "perm", true);
@@ -328,22 +329,22 @@ std::shared_ptr<const WhitenSpec> read_whiten(const rapidjson::Value& obj) {
       k > 0 ? b.data() : nullptr, k > 0 ? w.data() : nullptr);
 }
 
-bool read_manifest(const rapidjson::Value& root, BsManifest* out,
+bool read_manifest(const stanli_rapidjson::Value& root, BsManifest* out,
                    std::string* err) {
   auto say = [&](const std::string& s) {
     if (err != nullptr) *err = s;
     return false;
   };
-  auto text_field = [&](const char* key) -> const rapidjson::Value* {
+  auto text_field = [&](const char* key) -> const stanli_rapidjson::Value* {
     const auto it = root.FindMember(key);
     return it != root.MemberEnd() && it->value.IsString() ? &it->value
                                                           : nullptr;
   };
   if (!root.IsObject()) return say("manifest is not a JSON object");
-  const rapidjson::Value* id_field = text_field("build_id");
+  const stanli_rapidjson::Value* id_field = text_field("build_id");
   if (id_field == nullptr)
     return say("manifest has no string \"build_id\" field");
-  const rapidjson::Value* mir_field = text_field("mir");
+  const stanli_rapidjson::Value* mir_field = text_field("mir");
   if (mir_field == nullptr) return say("manifest has no string \"mir\" field");
   const std::string id(id_field->GetString(), id_field->GetStringLength());
   // A stale pair must fail loudly. The MIR dialect and the lowering that
@@ -355,7 +356,7 @@ bool read_manifest(const rapidjson::Value& root, BsManifest* out,
                "\"");
   out->build_id = id;
   out->mir.assign(mir_field->GetString(), mir_field->GetStringLength());
-  const rapidjson::Value* name_field = text_field("name");
+  const stanli_rapidjson::Value* name_field = text_field("name");
   out->name = name_field != nullptr ? std::string(name_field->GetString(),
                                                   name_field->GetStringLength())
                                     : std::string();
@@ -376,7 +377,7 @@ bool read_manifest(const rapidjson::Value& root, BsManifest* out,
 
 bool bs_read_manifest(const std::string& text, BsManifest* out,
                       std::string* err) {
-  rapidjson::Document root;
+  stanli_rapidjson::Document root;
   try {
     root = parse_data_document(text);
   } catch (const std::exception& e) {
@@ -554,7 +555,7 @@ bs_model* bs_model_construct(const char* data, unsigned int seed,
         ss << f.rdbuf();
         text = ss.str();
       }
-      rapidjson::Document root = stanli::parse_data_document(text);
+      stanli_rapidjson::Document root = stanli::parse_data_document(text);
       if (root.IsObject()) {
         const auto member = root.FindMember("__stanli");
         if (member != root.MemberEnd()) {

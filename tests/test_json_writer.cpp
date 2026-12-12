@@ -11,15 +11,15 @@ namespace {
 int failures = 0;
 
 struct Reference {
-  rapidjson::StringBuffer buffer;
-  rapidjson::Writer<rapidjson::StringBuffer> w{buffer};
+  stanli_rapidjson::StringBuffer buffer;
+  stanli_rapidjson::Writer<stanli_rapidjson::StringBuffer> w{buffer};
   void StartObject() { w.StartObject(); }
   void EndObject() { w.EndObject(); }
   void StartArray() { w.StartArray(); }
   void EndArray() { w.EndArray(); }
   void Key(const char* k) { w.Key(k); }
   void String(const char* s, size_t n) {
-    w.String(s, static_cast<rapidjson::SizeType>(n));
+    w.String(s, static_cast<stanli_rapidjson::SizeType>(n));
   }
   void String(const char* s) { w.String(s); }
   void Null() { w.Null(); }
