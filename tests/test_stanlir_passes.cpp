@@ -13196,7 +13196,8 @@ void test_trackb_compiler_perf() {
     }
     Prog before = build([&](Builder& b) {
       ValueId raw_k = b.param(Type::scalar());
-      ValueId k = b.unary(UnaryOp::Exp, raw_k);  // >= 0.0 -> 1 + k*d >= 1 > 0
+      ValueId k =
+          b.unary(UnaryOp::InvLogit, raw_k);  // in [0,1] -> 1 + k*d >= 1 > 0
       ValueId av = b.constant_vec(a_data);
       ValueId dv = b.constant_vec(d_data);
       ValueId kv = b.broadcast(k, Type::vec(N));

@@ -746,7 +746,7 @@ bool pure_subtree(const Module& m, const Op& op, bool allow_throw) {
     for (OpId oi : m.region(op, k).ops) {
       const Op x = m.op(oi);
       if (x.kind == OpKind::Yield) continue;
-      if (!allow_throw && (x.flags & kMayThrow)) return false;
+      if (!allow_throw && (x.flags & (kMayThrow | kKeepUnread))) return false;
       if (is_control(x.kind)) {
         if (x.kind == OpKind::For && (x.law & (kForReverse | kLoopPushTrip)))
           return false;
@@ -819,6 +819,62 @@ bool gather_indices_in_range(const Module& m, const FnInfo& I, const Op& op) {
 // Constants (const_data) explicitly reject NaN so NaN literals never clear
 // domain checks, and BinaryOp::Div requires a strictly-signed denominator
 // (strict=true) to exclude both +0.0 and -0.0.
+// True when every non-NaN evaluation of `v` is finite (never +-Inf), so
+// multiplying `v` by 0.0 cannot produce 0 * Inf = NaN.
+bool value_never_inf(const Module& m, const FnInfo& I, ValueId v,
+                     int depth = 0) {
+  if (depth > 6) return false;
+  if (const double* p = const_data(m, I, v)) {
+    const int64_t n = len(m, v);
+    for (int64_t k = 0; k < n; ++k)
+      if (!std::isfinite(p[k])) return false;
+    return true;
+  }
+  const OpId d = I.def(v);
+  if (!d.valid()) return false;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Unary && op.n_in == 1) {
+    switch ((UnaryOp)op.sub) {
+      case UnaryOp::InvLogit:
+      case UnaryOp::Tanh:
+      case UnaryOp::Erf:
+      case UnaryOp::Erfc:
+      case UnaryOp::Sin:
+      case UnaryOp::Cos:
+        return true;
+      case UnaryOp::Table:
+        return op.aux == OP_PHI_APPROX || op.aux == OP_PHI;
+      case UnaryOp::Neg:
+      case UnaryOp::Fabs:
+        return value_never_inf(m, I, m.in(op, 0), depth + 1);
+      default:
+        return false;
+    }
+  }
+  if (op.kind == OpKind::CallKernel && op.aux < m.sites.size()) {
+    switch (m.sites[op.aux].opcode) {
+      case OP_INV_LOGIT:
+      case OP_TANHV:
+      case OP_PHI_APPROX:
+      case OP_PHI:
+        return true;
+      default:
+        return false;
+    }
+  }
+  if ((op.kind == OpKind::Extract && op.n_in >= 2) ||
+      (op.kind == OpKind::Gather && op.n_in >= 2) ||
+      (op.kind == OpKind::Broadcast && op.n_in == 1) ||
+      (op.kind == OpKind::Copy && op.n_in == 1)) {
+    return value_never_inf(m, I, m.in(op, 0), depth + 1);
+  }
+  if (op.kind == OpKind::Select && op.n_in == 3) {
+    return value_never_inf(m, I, m.in(op, 1), depth + 1) &&
+           value_never_inf(m, I, m.in(op, 2), depth + 1);
+  }
+  return false;
+}
+
 bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
                     bool is_lower, double bound, bool strict = false,
                     int depth = 0);
@@ -1135,7 +1191,8 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
     }
     if (match_mul_op(m, op, v, &a, &b)) {
       // Never strict > 0.0 due to underflow/zero.
-      if (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) {
+      if (is_lower && (strict ? bound < 0.0 : bound <= 0.0) &&
+          value_never_inf(m, I, a) && value_never_inf(m, I, b)) {
         if ((prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
              prove_bound_at(m, I, at_oi, b, true, 0.0, false, depth + 1)) ||
             (prove_bound_at(m, I, at_oi, a, false, 0.0, false, depth + 1) &&
@@ -1155,9 +1212,10 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
   }
   if (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::Fma &&
       op.n_in == 3 && (op.aux & (kFmaNegProduct | kFmaNegAddend)) == 0) {
-    // a * b + c with a, b same sign (so a * b >= 0) and c >= bound (or >).
+    // a * b + c with a, b same sign (so a * b >= 0), no 0 * Inf = NaN, and
+    // c >= bound (or >).
     const ValueId a = m.in(op, 0), b = m.in(op, 1), c = m.in(op, 2);
-    if (is_lower) {
+    if (is_lower && value_never_inf(m, I, a) && value_never_inf(m, I, b)) {
       const bool ab_nonneg =
           (prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
            prove_bound_at(m, I, at_oi, b, true, 0.0, false, depth + 1)) ||
