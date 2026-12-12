@@ -1254,10 +1254,30 @@ struct JitDirect {
 // the plain log density and a write_array function) on it.
 class OpProfile;
 
+// The kernel contexts and states of a module's sites, which every frame
+// that runs the module's functions needs. InterpRunner owns one, and so
+// does the passes' evaluator, which runs single ops of High-stage IR.
+class SiteStorage {
+ public:
+  explicit SiteStorage(const Module& m);
+  SiteStorage(const SiteStorage&) = delete;
+  SiteStorage& operator=(const SiteStorage&) = delete;
+  // Points `frame` at this storage and at the module's pool, data, entry
+  // table and EvalState `eval`.
+  void bind(const Module& m, IrFrame& frame, EvalState& eval);
+
+ private:
+  std::vector<KernelCtx> ctxs_;
+  std::vector<std::unique_ptr<KernelState>> states_;
+  std::vector<KernelState*> state_ptrs_;
+  std::vector<const void*> site_fns_;
+};
+
+// Runs a module at IrStage::Core; the constructor verifies the stage.
 class InterpRunner {
  public:
   InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn = kNone,
-               uint32_t wa_fn = kNone, bool verify_core = true);
+               uint32_t wa_fn = kNone);
   InterpRunner(const InterpRunner&) = delete;
   InterpRunner& operator=(const InterpRunner&) = delete;
 
@@ -1364,10 +1384,7 @@ class InterpRunner {
   // The same for the values of the forward function's parameters and
   // results: their offsets in vals_.
   std::vector<CellAt> param_vals_, result_vals_;
-  std::vector<KernelCtx> ctxs_;
-  std::vector<std::unique_ptr<KernelState>> states_;
-  std::vector<KernelState*> state_ptrs_;
-  std::vector<const void*> site_fns_;
+  SiteStorage sites_;
   EvalState eval_;
   IrFrame frame_;
   std::shared_ptr<const JitRunner> jit_;

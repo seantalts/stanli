@@ -259,7 +259,10 @@ struct Affine {
 // Runs ops of `m` with the interpreter, in a function of their own that is
 // added for the evaluator's lifetime. Values persist between runs, so an op
 // may read what an earlier run computed. The module's layout is restored
-// afterwards; nothing may be appended to the pool meanwhile.
+// afterwards; nothing may be appended to the pool meanwhile. `m` may be
+// at any stage: the evaluator calls interpret() and interpret_op() on a
+// frame of its own (InterpRunner takes only IrStage::Core), and runs the
+// ops that Core does not have (Reduce, Copy) itself.
 class FoldEvaluator {
  public:
   FoldEvaluator(Module& m, const double* data, const std::vector<OpId>& ops,
@@ -294,7 +297,10 @@ class FoldEvaluator {
   std::vector<int64_t> saved_offset_;
   int64_t saved_n_ = 0;
   std::string sink_;
-  std::unique_ptr<InterpRunner> runner_;
+  std::vector<double> vals_;
+  SiteStorage sites_;
+  EvalState eval_;
+  IrFrame frame_;
 };
 
 void apply_remap(Module& m, uint32_t fn_idx, const Remap& rm);
