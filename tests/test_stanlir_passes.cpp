@@ -2826,10 +2826,8 @@ void test_block_loops() {
     const ir::Op op = p.m.op(OpId{oi});
     if (op.kind == OpKind::For && (op.law & kForBlock)) ++marked;
   }
-  expect_count("block loops", marked, 1);
-  const uint64_t runs = interp_block_runs();
+  expect_count("block loops", marked, jit_compiled_in() ? 1 : 0);
   check_parity("block loop", before, p, pts);
-  expect_true("interpreter ran blocks", interp_block_runs() > runs);
   check_parity("block loop native", before, p, pts, 0.0, true);
 }
 
@@ -2855,11 +2853,9 @@ void test_block_loops_shared() {
   PassOptions o = PassOptions{};
   o.vectorize_for_interp = true;
   run_stanlir_passes(p.m, p.fn, o);
-  const uint64_t runs = interp_block_runs();
   const std::vector<std::vector<double>> pts = {point(-1), point(9),
                                                 point(131)};
   check_parity("shared block loop", before, p, pts);
-  expect_true("shared block loop ran blocks", interp_block_runs() > runs);
   check_parity("shared block loop native", before, p, pts, 0.0, true);
   // g's adjoints against mpmath (60 digits; the lp is -inf, from the trips
   // with s <= 0): as close as the scalar loop's sum, which they equal.
@@ -6562,9 +6558,7 @@ void test_failed_block_loop_frame() {
     }
     return false;
   };
-  const uint64_t runs = interp_block_runs();
   expect_true("failed block loop: the interpreter fails", failed(*interp));
-  expect_true("failed block loop: blocks ran", interp_block_runs() > runs);
   expect_true("failed block loop: generated code fails", failed(*jit));
   const IrFrame& a = interp->r->frame();
   const IrFrame& b = jit->r->frame();

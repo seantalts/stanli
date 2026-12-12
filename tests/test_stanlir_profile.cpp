@@ -215,12 +215,10 @@ void test_block_loop() {
       },
       true);
   profile_reset();
-  const uint64_t blocks = interp_block_runs();
   auto plain = runner(M, false);
   auto prof = runner(M, true);
   const std::vector<double> x{0.3};
   expect_same("block loop", gradient(*plain, x), gradient(*prof, x));
-  expect_true("the long loop ran in blocks", interp_block_runs() > blocks);
   const auto fns = profile_snapshot();
   const ProfileFunction* fwd = role(fns, "forward");
   const ProfileFunction* bwd = role(fns, "reverse");

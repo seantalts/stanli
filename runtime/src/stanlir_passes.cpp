@@ -31,6 +31,7 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include "stanlir_passes_internal.hpp"
 
@@ -11818,6 +11819,7 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
 // scalar. The trips then share nothing but the target and the adjoints of
 // values from outside the loop.
 int mark_block_loops(Module& m, uint32_t fn_idx) {
+  if (!jit_compiled_in()) return 0;
   if (m.functions[fn_idx].role != FunctionRole::LogProb) return 0;
   int n = 0;
   walk_region(m, m.functions[fn_idx].body, [&](OpId li, RegionId) {

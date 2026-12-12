@@ -566,6 +566,7 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_verify.cpp
   runtime/src/stanlir_core.cpp
   runtime/src/stanlir_ad.cpp
+  runtime/src/stanlir_block_plan.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_passes.cpp
   runtime/src/stanlir_pipeline.cpp

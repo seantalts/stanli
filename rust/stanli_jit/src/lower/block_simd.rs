@@ -1,4 +1,5 @@
 use super::*;
+use crate::slr1::BlockSimdPlan;
 
 impl<'a, 'b> Lower<'a, 'b> {
     // ---- 64-lane SIMD FOR_BLOCK lowering ------------------------------------
@@ -91,7 +92,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_lower_for_block(
         &mut self,
-        _oi: u32,
+        oi: u32,
         o: &Op,
         body: u32,
         iv_val: u32,
@@ -101,9 +102,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         hr: (i64, i64),
         iv_range: (i64, i64),
     ) -> Result<bool, Fail> {
-        let Some(plan) = self.analyze_block_simd(body, iv_val) else {
+        let Some(plan) = self.m.block_plans.get(&(self.fn_idx, oi)) else {
             return Ok(false);
         };
+        if plan.has_cast_to_i32 && !self.native_round {
+            return Ok(false);
+        }
         let chunk_reduce = (o.law & FOR_CHUNK_REDUCE) != 0;
         if !plan.has_block_callout
             && !plan.has_indirect_extract
@@ -118,14 +122,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                 }
                 if static_trip < 64 {
                     return self
-                        .lower_for_block_reg_fused_small(body, iv_val, lo, trip, iv_range, &plan);
+                        .lower_for_block_reg_fused_small(body, iv_val, lo, trip, iv_range, plan);
                 }
             }
             if !chunk_reduce {
                 return self
-                    .lower_for_block_reg_fused_small(body, iv_val, lo, trip, iv_range, &plan);
+                    .lower_for_block_reg_fused_small(body, iv_val, lo, trip, iv_range, plan);
             }
-            return self.lower_for_block_reg_fused(body, iv_val, lo, trip, iv_range, &plan);
+            return self.lower_for_block_reg_fused(body, iv_val, lo, trip, iv_range, plan);
         }
         let is_body_const = |v: u32| -> bool {
             self.m.regions[self.f.body as usize].ops.iter().any(|&oi| {
@@ -158,7 +162,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.kill_written(&[body]);
 
         let ops = self.m.regions[body as usize].ops.clone();
-        let (stages, live_tiles) = self.plan_block_simd_stages(&ops, iv_val, &plan);
+        let (stages, live_tiles) = self.plan_block_simd_stages(&ops, iv_val, plan);
 
         // Allocate 64-lane aligned stack slots (512 bytes, 16-byte aligned)
         // ONLY for SSA values live across a stage boundary / TargetAdd / barrier.
@@ -326,7 +330,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         self.emit_block_simd_stages(
             &stages,
-            &plan,
+            plan,
             &val_slots,
             &cell_slots,
             &shadow_slots,
@@ -384,7 +388,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let srcs: Vec<(BlockVecSrc, bool)> = plan
                         .target_adds
                         .iter()
-                        .map(|&(tv, comp)| (l.block_simd_vec_src(tv, &plan, &val_slots), comp))
+                        .map(|&(tv, comp)| (l.block_simd_vec_src(tv, plan, &val_slots), comp))
                         .collect();
                     let l_var = l.b.declare_var(I64);
                     let z0 = l.iconst(0);
@@ -526,7 +530,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     None
                 };
                 for &(tv, comp) in &plan.target_adds {
-                    let src = self.block_simd_vec_src(tv, &plan, &val_slots);
+                    let src = self.block_simd_vec_src(tv, plan, &val_slots);
                     let cs = self.chunk_reduce_64_plain_src(src);
                     let lp_cur = lp_tent.unwrap();
                     if comp {
@@ -833,7 +837,13 @@ impl<'a, 'b> Lower<'a, 'b> {
             if o.kind == op::EXTRACT {
                 let base = self.m.input(&o, 0);
                 let idx = self.m.input(&o, 1);
-                let (off, wrapped) = plan.affine_iv[&idx];
+                let Some((off, wrapped)) = plan.affine_iv.get(&idx).copied() else {
+                    return bad(
+                        oi,
+                        &o,
+                        format!("block plan missing affine_iv for value {idx}"),
+                    );
+                };
                 let first = self.affine_first(lo, off, wrapped);
                 let bm = self.vm(base);
                 let (p, d) = self.addr(bm, Ix::D(first));
@@ -846,7 +856,13 @@ impl<'a, 'b> Lower<'a, 'b> {
             } else if o.kind == op::ADJ_ACCUM && o.sub == adj::INDEX {
                 let dst = self.m.input(&o, 0);
                 let idx = self.m.input(&o, 2);
-                let (off, wrapped) = plan.affine_iv[&idx];
+                let Some((off, wrapped)) = plan.affine_iv.get(&idx).copied() else {
+                    return bad(
+                        oi,
+                        &o,
+                        format!("block plan missing affine_iv for value {idx}"),
+                    );
+                };
                 let first = self.affine_first(lo, off, wrapped);
                 let c = self.cell(oi, &o, dst)?;
                 let (p, d) = self.addr(c, Ix::D(first));
@@ -1608,7 +1624,13 @@ impl<'a, 'b> Lower<'a, 'b> {
             if o.kind == op::EXTRACT {
                 let base = self.m.input(&o, 0);
                 let idx = self.m.input(&o, 1);
-                let (off, wrapped) = plan.affine_iv[&idx];
+                let Some((off, wrapped)) = plan.affine_iv.get(&idx).copied() else {
+                    return bad(
+                        oi,
+                        &o,
+                        format!("block plan missing affine_iv for value {idx}"),
+                    );
+                };
                 let first = self.affine_first(lo, off, wrapped);
                 let bm = self.vm(base);
                 let (p, d) = self.addr(bm, Ix::D(first));
@@ -1621,7 +1643,13 @@ impl<'a, 'b> Lower<'a, 'b> {
             } else if o.kind == op::ADJ_ACCUM && o.sub == adj::INDEX {
                 let dst = self.m.input(&o, 0);
                 let idx = self.m.input(&o, 2);
-                let (off, wrapped) = plan.affine_iv[&idx];
+                let Some((off, wrapped)) = plan.affine_iv.get(&idx).copied() else {
+                    return bad(
+                        oi,
+                        &o,
+                        format!("block plan missing affine_iv for value {idx}"),
+                    );
+                };
                 let first = self.affine_first(lo, off, wrapped);
                 let c = self.cell(oi, &o, dst)?;
                 let (p, d) = self.addr(c, Ix::D(first));
@@ -2101,8 +2129,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                             cold_replay,
                             opt_reject_acc,
                         )?;
-                        let yt = self.m.ops[*tops.last().unwrap() as usize];
-                        let ye = self.m.ops[*eops.last().unwrap() as usize];
+                        let Some(&yt_oi) = tops.last() else {
+                            return bad(oi, &o, "block plan pure If then-arm is empty");
+                        };
+                        let Some(&ye_oi) = eops.last() else {
+                            return bad(oi, &o, "block plan pure If else-arm is empty");
+                        };
+                        let yt = self.m.ops[yt_oi as usize];
+                        let ye = self.m.ops[ye_oi as usize];
                         let m = get_mask!(cond_v);
                         for k in 0..o.n_out as usize {
                             let tv =
@@ -3049,7 +3083,13 @@ impl<'a, 'b> Lower<'a, 'b> {
                 op::EXTRACT => {
                     let base = self.m.input(&o, 0);
                     let idx = self.m.input(&o, 1);
-                    let (off, wrapped) = plan.affine_iv[&idx];
+                    let Some((off, wrapped)) = plan.affine_iv.get(&idx).copied() else {
+                        return bad(
+                            oi,
+                            &o,
+                            format!("block plan missing affine_iv for value {idx}"),
+                        );
+                    };
                     let bm = self.vm(base);
                     let first = self.affine_first(base_iv, off, wrapped);
                     let (src_ptr, disp0) = self.addr(bm, Ix::D(first));
@@ -3098,7 +3138,13 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let dst = self.m.input(&o, 0);
                         let idx = self.m.input(&o, 2);
                         let c = self.cell(oi, &o, dst)?;
-                        let (off, wrapped) = plan.affine_iv[&idx];
+                        let Some((off, wrapped)) = plan.affine_iv.get(&idx).copied() else {
+                            return bad(
+                                oi,
+                                &o,
+                                format!("block plan missing affine_iv for value {idx}"),
+                            );
+                        };
                         let first = self.affine_first(base_iv, off, wrapped);
                         let (dst_p, disp0) = self.addr(c, Ix::D(first));
                         let dst_base = if disp0 == 0 {
@@ -3193,7 +3239,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     shadow_any_taken,
                     shadow_idx,
                     &consts,
-                );
+                )?;
             }
             Ok(())
         })
@@ -3216,7 +3262,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         shadow_any_taken: &[Option<Variable>],
         shadow_idx: &HashMap<(u32, u8), usize>,
         c: &FusedSimdConsts,
-    ) {
+    ) -> Result<(), Fail> {
         let get_x2 = |l: &mut Self, v: u32, reg_vals: &HashMap<u32, Value>| -> Value {
             if let Some(&rv) = reg_vals.get(&v) {
                 rv
@@ -3384,7 +3430,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                         shadow_any_taken,
                         shadow_idx,
                         c,
-                    );
+                    )?;
                     self.emit_fused_simd_lane_ops(
                         &eops,
                         boff,
@@ -3400,9 +3446,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                         shadow_any_taken,
                         shadow_idx,
                         c,
-                    );
-                    let yt = self.m.ops[*tops.last().unwrap() as usize];
-                    let ye = self.m.ops[*eops.last().unwrap() as usize];
+                    )?;
+                    let Some(&yt_oi) = tops.last() else {
+                        return bad(oi, &o, "block plan pure If then-arm is empty");
+                    };
+                    let Some(&ye_oi) = eops.last() else {
+                        return bad(oi, &o, "block plan pure If else-arm is empty");
+                    };
+                    let yt = self.m.ops[yt_oi as usize];
+                    let ye = self.m.ops[ye_oi as usize];
                     let cv = get_x2(self, cond, reg_vals);
                     let m = self.b.ins().fcmp(FloatCC::NotEqual, cv, c.zero_x2);
                     for k in 0..o.n_out as usize {
@@ -3674,6 +3726,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 _ => unreachable!(),
             }
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3863,7 +3916,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             op::IF => {
                 let cond = self.m.input(&o, 0);
-                let reject_on_true = plan.reject_ifs[&oi];
+                let Some(reject_on_true) = plan.reject_ifs.get(&oi).copied() else {
+                    return bad(oi, &o, format!("block plan missing reject_ifs for op {oi}"));
+                };
                 let sc = self.block_simd_vec_src(cond, plan, val_slots);
                 let zero_v = self.fconst(0.0);
                 let zero_x2 = self.b.ins().splat(F64X2, zero_v);
@@ -4005,851 +4060,6 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         Ok(())
     }
-
-    /// Decides whether a `FOR_BLOCK` body runs as SIMD blocks. The decision
-    /// must equal the interpreter's `block_simd_eligible`
-    /// (runtime/src/stanlir_interp.cpp), which picks `stdlib::block_*` math
-    /// for full blocks under the same rules, so that both engines give the
-    /// same bits. Both engines unconditionally require `FMA_CONTRACTED` on
-    /// `TernaryOp::Fma` (both top-level and inside pure `If` arms) so chunk
-    /// eligibility is identical across all architectures and compiler flags.
-    fn analyze_block_simd(&self, body: u32, iv_val: u32) -> Option<BlockSimdPlan> {
-        let ops = &self.m.regions[body as usize].ops;
-        if ops.is_empty() || ops.len() > 256 {
-            return None;
-        }
-        if self.len(iv_val) != 1 {
-            return None;
-        }
-        let mut plan = BlockSimdPlan::default();
-        let mut body_vals: HashSet<u32> = HashSet::default();
-        body_vals.insert(iv_val);
-        plan.affine_iv.insert(iv_val, (0, false));
-
-        // First pass: collect body-defined values, canonical body-local cell
-        // offsets, and check for outer AdjRead.
-        let mut body_defined: HashSet<u32> = HashSet::default();
-        let mut body_cell_offs: HashSet<i64> = HashSet::default();
-        let mut iv_used_non_affine = false;
-        let mut seen_direct_outer_write = false;
-        let mut work_count = 0usize;
-        let mut shadow_comp_off: HashMap<i64, Option<i64>> = HashMap::default();
-        let mut index_ranges: Vec<(i64, i64, Option<i64>)> = Vec::new();
-        let mut checked_idx: Vec<(u32, i64)> = Vec::new();
-
-        // An affine offset constant must be an exact i32: the scalar loop
-        // converts it to i32, and i32 addition is exact modulo 2^32, so an
-        // in-bounds (non-negative, < 2^31) affine index equals the scalar one.
-        let is_exact_int = |c: f64| -> Option<i64> {
-            if c.is_finite() && c == c.trunc() && c >= i32::MIN as f64 && c <= i32::MAX as f64 {
-                Some(c as i64)
-            } else {
-                None
-            }
-        };
-
-        let check_pure_region = |r: u32,
-                                 body_vals: &mut HashSet<u32>,
-                                 const_vals: &mut HashMap<u32, f64>,
-                                 val_tiles: &mut Vec<u32>,
-                                 iv_used_non_affine: &mut bool|
-         -> bool {
-            let rops = &self.m.regions[r as usize].ops;
-            if rops.is_empty() || rops.len() > 32 {
-                return false;
-            }
-            for (idx, &oi) in rops.iter().enumerate() {
-                let o = &self.m.ops[oi as usize];
-                for k in 0..o.n_in as usize {
-                    if self.m.input(o, k) == iv_val {
-                        *iv_used_non_affine = true;
-                    }
-                }
-                if o.kind == op::YIELD {
-                    return idx + 1 == rops.len();
-                }
-                if o.flags & OP_FLAG_MAY_THROW != 0 {
-                    return false;
-                }
-                match o.kind {
-                    op::CONST => {
-                        if o.n_out != 1 || self.len(self.m.output(o, 0)) != 1 {
-                            return false;
-                        }
-                        let y = self.m.output(o, 0);
-                        body_vals.insert(y);
-                        const_vals.insert(y, self.m.pool[o.aux as usize]);
-                    }
-                    op::UNARY => {
-                        if o.n_in != 1 || o.n_out != 1 {
-                            return false;
-                        }
-                        let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
-                        if self.len(x) != 1 || self.len(y) != 1 {
-                            return false;
-                        }
-                        if !matches!(
-                            o.sub,
-                            un::NEG
-                                | un::FABS
-                                | un::SQRT
-                                | un::SQUARE
-                                | un::INV
-                                | un::INEG
-                                | un::NOT
-                        ) {
-                            return false;
-                        }
-                        body_vals.insert(y);
-                        val_tiles.push(y);
-                    }
-                    op::BINARY => {
-                        if o.n_in != 2 || o.n_out != 1 {
-                            return false;
-                        }
-                        let (a, b, y) =
-                            (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
-                        if self.len(a) != 1 || self.len(b) != 1 || self.len(y) != 1 {
-                            return false;
-                        }
-                        if !matches!(
-                            o.sub,
-                            bin::ADD
-                                | bin::SUB
-                                | bin::MUL
-                                | bin::DIV
-                                | bin::IADD
-                                | bin::ISUB
-                                | bin::IMUL
-                                | bin::AND
-                                | bin::OR
-                        ) {
-                            return false;
-                        }
-                        body_vals.insert(y);
-                        val_tiles.push(y);
-                    }
-                    op::TERNARY => {
-                        if o.n_in != 3
-                            || o.n_out != 1
-                            || o.sub != TERNARY_FMA
-                            || o.aux & FMA_CONTRACTED == 0
-                        {
-                            return false;
-                        }
-                        let y = self.m.output(o, 0);
-                        if (0..3).any(|k| self.len(self.m.input(o, k)) != 1) || self.len(y) != 1 {
-                            return false;
-                        }
-                        body_vals.insert(y);
-                        val_tiles.push(y);
-                    }
-                    op::CMP => {
-                        if o.n_in != 2 || o.n_out != 1 || o.sub > cmp::NE {
-                            return false;
-                        }
-                        let y = self.m.output(o, 0);
-                        if self.len(self.m.input(o, 0)) != 1
-                            || self.len(self.m.input(o, 1)) != 1
-                            || self.len(y) != 1
-                        {
-                            return false;
-                        }
-                        body_vals.insert(y);
-                        val_tiles.push(y);
-                    }
-                    op::SELECT => {
-                        if o.n_in != 3 || o.n_out != 1 {
-                            return false;
-                        }
-                        let y = self.m.output(o, 0);
-                        if (0..3).any(|k| self.len(self.m.input(o, k)) != 1) || self.len(y) != 1 {
-                            return false;
-                        }
-                        body_vals.insert(y);
-                        val_tiles.push(y);
-                    }
-                    op::CAST => {
-                        if o.n_in != 1 || o.n_out != 1 {
-                            return false;
-                        }
-                        let y = self.m.output(o, 0);
-                        // CAST_TO_I32 can throw on NaN/out-of-range, so never
-                        // speculatively execute it inside a pure If arm.
-                        if self.len(self.m.input(o, 0)) != 1
-                            || self.len(y) != 1
-                            || !matches!(o.sub, CAST_TO_F64 | CAST_TO_I1)
-                        {
-                            return false;
-                        }
-                        body_vals.insert(y);
-                        val_tiles.push(y);
-                    }
-                    _ => return false,
-                }
-            }
-            false
-        };
-
-        let is_empty_region = |r: u32| -> bool {
-            let rops = &self.m.regions[r as usize].ops;
-            rops.is_empty()
-                || (rops.len() == 1
-                    && self.m.ops[rops[0] as usize].kind == op::YIELD
-                    && self.m.ops[rops[0] as usize].n_in == 0)
-        };
-        let is_reject_only_region = |r: u32| -> bool {
-            let rops = &self.m.regions[r as usize].ops;
-            let mut has_reject = false;
-            for &oi in rops {
-                let o = &self.m.ops[oi as usize];
-                match o.kind {
-                    op::REJECT => has_reject = true,
-                    op::CONST => {}
-                    op::YIELD if o.n_in == 0 => {}
-                    _ => return false,
-                }
-            }
-            has_reject
-        };
-
-        // Pre-scan body_defined, body_cell_offs, and outer AdjRead.
-        for &oi in ops {
-            let o = &self.m.ops[oi as usize];
-            for k in 0..o.n_out as usize {
-                let y = self.m.output(o, k);
-                if self.len(y) != 1 {
-                    return None;
-                }
-                body_defined.insert(y);
-                if self.has_cell(y) {
-                    body_cell_offs.insert(self.adj_offset(y)?);
-                }
-            }
-            if o.kind == op::IF && o.n_regions == 2 && o.n_out > 0 {
-                for r_idx in 0..2 {
-                    let r = self.m.region_of(o, r_idx);
-                    for &roi in &self.m.regions[r as usize].ops {
-                        let ro = &self.m.ops[roi as usize];
-                        for k in 0..ro.n_out as usize {
-                            let y = self.m.output(ro, k);
-                            if self.len(y) != 1 {
-                                return None;
-                            }
-                            body_defined.insert(y);
-                            if self.has_cell(y) {
-                                body_cell_offs.insert(self.adj_offset(y)?);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for &oi in ops {
-            let o = &self.m.ops[oi as usize];
-            if o.kind == op::ADJ_ZERO && o.n_in == 1 {
-                let v = self.m.input(o, 0);
-                if self.len(v) != 1 || !body_defined.contains(&v) {
-                    return None;
-                }
-                body_cell_offs.insert(self.adj_offset(v)?);
-            }
-            if o.kind == op::ADJ_READ && o.n_in == 1 {
-                let v = self.m.input(o, 0);
-                let off = self.adj_offset(v)?;
-                if !body_cell_offs.contains(&off) {
-                    return None;
-                }
-            }
-        }
-        plan.cell_tiles = body_cell_offs.iter().copied().collect();
-        plan.cell_tiles.sort_unstable();
-
-        // Main validation pass.
-        for &oi in ops {
-            let o = &self.m.ops[oi as usize];
-            match o.kind {
-                op::CONST => {
-                    if o.n_out != 1 {
-                        return None;
-                    }
-                    let y = self.m.output(o, 0);
-                    body_vals.insert(y);
-                    plan.const_vals.insert(y, self.m.pool[o.aux as usize]);
-                }
-                op::YIELD => {
-                    if o.n_in != 0 {
-                        return None;
-                    }
-                }
-                op::UNARY => {
-                    if o.n_in != 1 || o.n_out != 1 || o.flags & OP_FLAG_MAY_THROW != 0 {
-                        return None;
-                    }
-                    let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
-                    if self.len(x) != 1 || self.len(y) != 1 {
-                        return None;
-                    }
-                    let ok = matches!(
-                        o.sub,
-                        un::NEG | un::FABS | un::SQRT | un::SQUARE | un::INV | un::INEG | un::NOT
-                    ) || block_callout::unary_for_block_ok(o.sub, o.aux);
-                    if !ok {
-                        return None;
-                    }
-                    if block_callout::unary_fn_id(o.sub).is_some() {
-                        plan.has_block_callout = true;
-                    }
-                    if x == iv_val {
-                        iv_used_non_affine = true;
-                    }
-                    body_vals.insert(y);
-                    plan.val_tiles.push(y);
-                    work_count += 1;
-                }
-                op::BINARY => {
-                    if o.n_in != 2 || o.n_out != 1 || o.flags & OP_FLAG_MAY_THROW != 0 {
-                        return None;
-                    }
-                    let (a, b, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
-                    if self.len(a) != 1 || self.len(b) != 1 || self.len(y) != 1 {
-                        return None;
-                    }
-                    let is_bin_callout = block_callout::binary_fn_id(o.sub).is_some();
-                    if !is_bin_callout
-                        && !matches!(
-                            o.sub,
-                            bin::ADD
-                                | bin::SUB
-                                | bin::MUL
-                                | bin::DIV
-                                | bin::IADD
-                                | bin::ISUB
-                                | bin::IMUL
-                                | bin::AND
-                                | bin::OR
-                        )
-                    {
-                        return None;
-                    }
-                    if is_bin_callout {
-                        plan.has_block_callout = true;
-                    }
-                    // Track affine IV offsets for contiguous Extract / AdjAccum::Index.
-                    // Offsets wrap in i32 matching IAdd/ISub semantics; runtime checks
-                    // verify the IV range fits in i32 and the wrapped first index plus
-                    // block/loop length stays in-bounds without mid-block wrap.
-                    let mut is_aff = false;
-                    if o.sub == bin::IADD {
-                        if let (Some(&(off, _)), Some(&c)) =
-                            (plan.affine_iv.get(&a), plan.const_vals.get(&b))
-                        {
-                            if let Some(ci) = is_exact_int(c) {
-                                plan.affine_iv
-                                    .insert(y, (off.wrapping_add(ci as i32), true));
-                                is_aff = true;
-                            }
-                        } else if let (Some(&c), Some(&(off, _))) =
-                            (plan.const_vals.get(&a), plan.affine_iv.get(&b))
-                        {
-                            if let Some(ci) = is_exact_int(c) {
-                                plan.affine_iv
-                                    .insert(y, ((ci as i32).wrapping_add(off), true));
-                                is_aff = true;
-                            }
-                        }
-                    } else if o.sub == bin::ISUB {
-                        if let (Some(&(off, _)), Some(&c)) =
-                            (plan.affine_iv.get(&a), plan.const_vals.get(&b))
-                        {
-                            if let Some(ci) = is_exact_int(c) {
-                                plan.affine_iv
-                                    .insert(y, (off.wrapping_sub(ci as i32), true));
-                                is_aff = true;
-                            }
-                        }
-                    }
-                    if !is_aff && (a == iv_val || b == iv_val) {
-                        iv_used_non_affine = true;
-                    }
-                    if a == iv_val || b == iv_val {
-                        iv_used_non_affine = true;
-                    }
-                    body_vals.insert(y);
-                    plan.val_tiles.push(y);
-                    work_count += 1;
-                }
-                op::TERNARY => {
-                    if o.n_in != 3
-                        || o.n_out != 1
-                        || o.sub != TERNARY_FMA
-                        || o.aux & FMA_CONTRACTED == 0
-                    {
-                        return None;
-                    }
-                    let y = self.m.output(o, 0);
-                    for k in 0..3 {
-                        let inp = self.m.input(o, k);
-                        if self.len(inp) != 1 {
-                            return None;
-                        }
-                        if inp == iv_val {
-                            iv_used_non_affine = true;
-                        }
-                    }
-                    body_vals.insert(y);
-                    plan.val_tiles.push(y);
-                    work_count += 1;
-                }
-                op::CMP => {
-                    if o.n_in != 2 || o.n_out != 1 || o.sub > cmp::NE {
-                        return None;
-                    }
-                    let (a, b, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
-                    if self.len(a) != 1 || self.len(b) != 1 || self.len(y) != 1 {
-                        return None;
-                    }
-                    if a == iv_val || b == iv_val {
-                        iv_used_non_affine = true;
-                    }
-                    body_vals.insert(y);
-                    plan.val_tiles.push(y);
-                    work_count += 1;
-                }
-                op::SELECT => {
-                    if o.n_in != 3 || o.n_out != 1 {
-                        return None;
-                    }
-                    let y = self.m.output(o, 0);
-                    for k in 0..3 {
-                        let inp = self.m.input(o, k);
-                        if self.len(inp) != 1 {
-                            return None;
-                        }
-                        if inp == iv_val {
-                            iv_used_non_affine = true;
-                        }
-                    }
-                    body_vals.insert(y);
-                    plan.val_tiles.push(y);
-                    work_count += 1;
-                }
-                op::CAST => {
-                    if o.n_in != 1 || o.n_out != 1 {
-                        return None;
-                    }
-                    if o.sub == CAST_TO_I32 {
-                        if seen_direct_outer_write {
-                            return None;
-                        }
-                        plan.has_in_body_throw = true;
-                    }
-                    let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
-                    if self.len(x) != 1
-                        || self.len(y) != 1
-                        || !(matches!(o.sub, CAST_TO_F64 | CAST_TO_I1)
-                            || (o.sub == CAST_TO_I32 && self.native_round))
-                    {
-                        return None;
-                    }
-                    if x == iv_val {
-                        iv_used_non_affine = true;
-                    }
-                    body_vals.insert(y);
-                    plan.val_tiles.push(y);
-                    work_count += 1;
-                }
-                op::EXTRACT => {
-                    if seen_direct_outer_write || o.n_in != 2 || o.n_out != 1 {
-                        return None;
-                    }
-                    let (base, idx, y) =
-                        (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
-                    if body_vals.contains(&base) || self.len(idx) != 1 || self.len(y) != 1 {
-                        return None;
-                    }
-                    // Contiguous accesses are checked in i64 against the length,
-                    // which must keep every in-bounds index inside i32.
-                    if self.len(base) > i32::MAX as i64 {
-                        return None;
-                    }
-                    checked_idx.push((idx, self.len(base)));
-                    if let Some(&(off, wrapped)) = plan.affine_iv.get(&idx) {
-                        plan.contig_checks.push((base, off, wrapped));
-                    } else {
-                        plan.has_indirect_extract = true;
-                        if idx == iv_val {
-                            iv_used_non_affine = true;
-                        }
-                    }
-                    body_vals.insert(y);
-                    plan.val_tiles.push(y);
-                    work_count += 1;
-                }
-                op::CHECK_INDEX => {
-                    if seen_direct_outer_write || o.n_in != 1 || o.n_out != 1 {
-                        return None;
-                    }
-                    plan.has_check_index = true;
-                    let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
-                    if self.len(x) != 1 || self.len(y) != 1 {
-                        return None;
-                    }
-                    if x == iv_val {
-                        iv_used_non_affine = true;
-                    }
-                    body_vals.insert(y);
-                    plan.val_tiles.push(y);
-                }
-                op::IF => {
-                    // A branch bit pushed per trip is a tape effect that the
-                    // SIMD schedules do not reproduce.
-                    if o.n_in != 1 || o.n_regions != 2 || o.law & IF_PUSH_BIT != 0 {
-                        return None;
-                    }
-                    let cond = self.m.input(o, 0);
-                    if self.len(cond) != 1 {
-                        return None;
-                    }
-                    if cond == iv_val {
-                        iv_used_non_affine = true;
-                    }
-                    let rt = self.m.region_of(o, 0);
-                    let re = self.m.region_of(o, 1);
-                    if o.n_out == 0 {
-                        if seen_direct_outer_write {
-                            return None;
-                        }
-                        if is_reject_only_region(rt) && is_empty_region(re) {
-                            plan.reject_ifs.insert(oi, true);
-                            plan.has_in_body_throw = true;
-                        } else if is_empty_region(rt) && is_reject_only_region(re) {
-                            plan.reject_ifs.insert(oi, false);
-                            plan.has_in_body_throw = true;
-                        } else {
-                            return None;
-                        }
-                    } else {
-                        if !check_pure_region(
-                            rt,
-                            &mut body_vals,
-                            &mut plan.const_vals,
-                            &mut plan.val_tiles,
-                            &mut iv_used_non_affine,
-                        ) || !check_pure_region(
-                            re,
-                            &mut body_vals,
-                            &mut plan.const_vals,
-                            &mut plan.val_tiles,
-                            &mut iv_used_non_affine,
-                        ) {
-                            return None;
-                        }
-                        for k in 0..o.n_out as usize {
-                            let y = self.m.output(o, k);
-                            body_vals.insert(y);
-                            plan.val_tiles.push(y);
-                        }
-                        work_count += 1;
-                    }
-                }
-                op::TARGET_ADD => {
-                    if o.n_in != 1 {
-                        return None;
-                    }
-                    let v = self.m.input(o, 0);
-                    if self.len(v) != 1 {
-                        return None;
-                    }
-                    if v == iv_val {
-                        iv_used_non_affine = true;
-                    }
-                    plan.target_adds.push((v, o.flags & K_COMPENSATED != 0));
-                    work_count += 1;
-                }
-                op::ADJ_ZERO => {
-                    if o.n_in != 1 {
-                        return None;
-                    }
-                    let v = self.m.input(o, 0);
-                    let off = self.adj_offset(v)?;
-                    if !body_defined.contains(&v) || !body_cell_offs.contains(&off) {
-                        return None;
-                    }
-                    plan.uses_adj = true;
-                }
-                op::ADJ_READ => {
-                    if o.n_in != 1 || o.n_out != 1 {
-                        return None;
-                    }
-                    let off = self.adj_offset(self.m.input(o, 0))?;
-                    if !body_cell_offs.contains(&off) {
-                        return None;
-                    }
-                    let y = self.m.output(o, 0);
-                    body_vals.insert(y);
-                    plan.val_tiles.push(y);
-                    plan.uses_adj = true;
-                }
-                op::ADJ_ACCUM => {
-                    // An overwriting write (kAdjOverwrite) stores instead of
-                    // adding; the SIMD schedules only add.
-                    if o.flags & OP_FLAG_ADJ_OVERWRITE != 0 {
-                        return None;
-                    }
-                    plan.uses_adj = true;
-                    work_count += 1;
-                    let comp = o.flags & K_COMPENSATED != 0;
-                    let is_assign = o.sub == adj::ASSIGN;
-                    let mut register_dst = |dst: u32, occ: u8| -> bool {
-                        let Some(off) = self.adj_offset(dst) else {
-                            return false;
-                        };
-                        if body_cell_offs.contains(&off) {
-                            return body_defined.contains(&dst);
-                        }
-                        if is_assign || self.len(dst) != 1 {
-                            return false;
-                        }
-                        if comp {
-                            let coff = self.comp_offset(dst);
-                            if let Some(&prev) = shadow_comp_off.get(&off) {
-                                if prev != coff {
-                                    return false;
-                                }
-                            } else {
-                                shadow_comp_off.insert(off, coff);
-                            }
-                        }
-                        plan.shadow_writes.push(ShadowWrite {
-                            op_idx: oi,
-                            occ,
-                            dst,
-                            adj_off: off,
-                            compensated: comp,
-                        });
-                        true
-                    };
-                    match o.sub {
-                        adj::WHOLE | adj::ASSIGN => {
-                            if o.n_in != 2 || self.len(self.m.input(o, 1)) != 1 {
-                                return None;
-                            }
-                            if self.m.input(o, 1) == iv_val {
-                                iv_used_non_affine = true;
-                            }
-                            if !register_dst(self.m.input(o, 0), 0) {
-                                return None;
-                            }
-                        }
-                        adj::LP => {
-                            if o.n_in != 1 || !register_dst(self.m.input(o, 0), 0) {
-                                return None;
-                            }
-                        }
-                        adj::SELECT_ROUTE => {
-                            if o.n_in != 3
-                                || self.len(self.m.input(o, 1)) != 1
-                                || self.len(self.m.input(o, 2)) != 1
-                            {
-                                return None;
-                            }
-                            if self.m.input(o, 1) == iv_val || self.m.input(o, 2) == iv_val {
-                                iv_used_non_affine = true;
-                            }
-                            if !register_dst(self.m.input(o, 0), 0) {
-                                return None;
-                            }
-                        }
-                        adj::INDEX => {
-                            if o.n_in != 3 || comp {
-                                return None;
-                            }
-                            // AdjAccum::Index operand order: (dst, val, idx).
-                            let (dst, val, idx) =
-                                (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
-                            let dst_off = self.adj_offset(dst)?;
-                            if self.len(dst) <= 1
-                                || self.len(dst) > i32::MAX as i64
-                                || self.len(idx) != 1
-                                || self.len(val) != 1
-                            {
-                                return None;
-                            }
-                            if val == iv_val {
-                                iv_used_non_affine = true;
-                            }
-                            if let Some(&(off, wrapped)) = plan.affine_iv.get(&idx) {
-                                plan.contig_checks.push((dst, off, wrapped));
-                                index_ranges.push((dst_off, self.len(dst), Some(off as i64)));
-                            } else {
-                                let idx_proven = checked_idx
-                                    .iter()
-                                    .any(|&(iv, blen)| iv == idx && blen <= self.len(dst));
-                                // Pre-validation of indirect indices may jump to cold_replay;
-                                // disallow after any direct outer write unless already checked.
-                                if seen_direct_outer_write && !idx_proven {
-                                    return None;
-                                }
-                                if idx_proven {
-                                    plan.proven_indirect_adj_idx.insert(oi);
-                                }
-                                if idx == iv_val {
-                                    iv_used_non_affine = true;
-                                }
-                                plan.has_indirect_adj_index = true;
-                                index_ranges.push((dst_off, self.len(dst), None));
-                            }
-                            seen_direct_outer_write = true;
-                            plan.has_adj_index = true;
-                        }
-                        adj::UNARY_RULE => {
-                            if o.n_in < 4 {
-                                return None;
-                            }
-                            let uop = (o.aux & 0xFFFF) as u16;
-                            if !matches!(
-                                uop,
-                                un::NEG
-                                    | un::EXP
-                                    | un::LOG
-                                    | un::LOG1P
-                                    | un::LOG1M
-                                    | un::LGAMMA
-                                    | un::LOG1P_EXP
-                                    | un::SQRT
-                                    | un::SQUARE
-                                    | un::INV
-                                    | un::FABS
-                                    | un::FLOOR
-                                    | un::CEIL
-                                    | un::TRUNC
-                                    | un::ROUND
-                                    | un::INEG
-                                    | un::NOT
-                                    | un::IABS
-                            ) {
-                                return None;
-                            }
-                            if block_callout::adj_unary_slope_fn_id(uop).is_some() {
-                                plan.has_block_callout = true;
-                            }
-                            for k in 1..4 {
-                                let inp = self.m.input(o, k);
-                                if self.len(inp) != 1 {
-                                    return None;
-                                }
-                                if inp == iv_val {
-                                    iv_used_non_affine = true;
-                                }
-                            }
-                            if !register_dst(self.m.input(o, 0), 0) {
-                                return None;
-                            }
-                        }
-                        adj::BINARY_RULE => {
-                            if o.n_in < 6 {
-                                return None;
-                            }
-                            let bop = (o.aux & 0xFFFF) as u16;
-                            if !matches!(bop, bin::ADD | bin::SUB | bin::MUL | bin::DIV) {
-                                return None;
-                            }
-                            for k in 2..6 {
-                                let inp = self.m.input(o, k);
-                                if self.len(inp) != 1 {
-                                    return None;
-                                }
-                                if inp == iv_val {
-                                    iv_used_non_affine = true;
-                                }
-                            }
-                            let act_a = (o.aux >> 16) & 1 != 0;
-                            let act_b = (o.aux >> 17) & 1 != 0;
-                            if act_a && !register_dst(self.m.input(o, 0), 0) {
-                                return None;
-                            }
-                            if act_b && !register_dst(self.m.input(o, 1), 1) {
-                                return None;
-                            }
-                        }
-                        adj::TERNARY_RULE => {
-                            if o.n_in < 8 || (o.aux & 0xFFFF) as u16 != TERNARY_FMA {
-                                return None;
-                            }
-                            for k in 3..8 {
-                                let inp = self.m.input(o, k);
-                                if self.len(inp) != 1 {
-                                    return None;
-                                }
-                                if inp == iv_val {
-                                    iv_used_non_affine = true;
-                                }
-                            }
-                            let act_a = (o.aux >> 16) & 1 != 0;
-                            let act_b = (o.aux >> 17) & 1 != 0;
-                            let act_c = (o.aux >> 18) & 1 != 0;
-                            if act_a && !register_dst(self.m.input(o, 0), 0) {
-                                return None;
-                            }
-                            if act_b && !register_dst(self.m.input(o, 1), 1) {
-                                return None;
-                            }
-                            if act_c && !register_dst(self.m.input(o, 2), 2) {
-                                return None;
-                            }
-                        }
-                        _ => return None,
-                    }
-                }
-                _ => return None,
-            }
-        }
-
-        // Reject if any indexed outer destination overlaps a body-local cell,
-        // a scalar shadow cell, or another indexed destination with a different
-        // effective offset (which would create a cross-lane dependency).
-        for (idx_a, &(ioff, ilen, iaff)) in index_ranges.iter().enumerate() {
-            let iend = ioff + ilen;
-            if body_cell_offs.iter().any(|&b| b >= ioff && b < iend) {
-                return None;
-            }
-            if plan
-                .shadow_writes
-                .iter()
-                .any(|sw| sw.adj_off >= ioff && sw.adj_off < iend)
-            {
-                return None;
-            }
-            for &(joff, jlen, jaff) in &index_ranges[idx_a + 1..] {
-                let jend = joff + jlen;
-                let same_eff = match (iaff, jaff) {
-                    (Some(a), Some(b)) => ioff + a == joff + b,
-                    _ => false,
-                };
-                if ioff < jend && joff < iend && !same_eff {
-                    return None;
-                }
-            }
-        }
-
-        if work_count == 0 {
-            return None;
-        }
-        if iv_used_non_affine {
-            plan.val_tiles.push(iv_val);
-        }
-        // Stack budget (<= MAX_STACK_BUF / 2): the value tiles other than the
-        // IV, one for the IV whether or not it is used, the body-local cells,
-        // the shadows and two scratch tiles. The interpreter counts the same.
-        let n_vals = plan.val_tiles.iter().filter(|&&v| v != iv_val).count();
-        let n_tiles = n_vals + 1 + plan.cell_tiles.len() + plan.shadow_writes.len() + 2;
-        if (n_tiles as i64) * 512 > MAX_STACK_BUF / 2 {
-            return None;
-        }
-        plan.body_vals = body_vals;
-        Some(plan)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -4870,33 +4080,4 @@ struct FusedSimdConsts {
     two_x2: Value,
     inf_x2: Value,
     lp_seed_x2: Option<Value>,
-}
-
-struct ShadowWrite {
-    op_idx: u32,
-    occ: u8,
-    dst: u32,
-    adj_off: i64,
-    compensated: bool,
-}
-
-#[derive(Default)]
-struct BlockSimdPlan {
-    val_tiles: Vec<u32>,
-    body_vals: HashSet<u32>,
-    cell_tiles: Vec<i64>,
-    const_vals: HashMap<u32, f64>,
-    affine_iv: HashMap<u32, (i32, bool)>,
-    contig_checks: Vec<(u32, i32, bool)>,
-    reject_ifs: HashMap<u32, bool>,
-    target_adds: Vec<(u32, bool)>,
-    shadow_writes: Vec<ShadowWrite>,
-    uses_adj: bool,
-    has_block_callout: bool,
-    has_indirect_extract: bool,
-    has_check_index: bool,
-    has_adj_index: bool,
-    has_indirect_adj_index: bool,
-    proven_indirect_adj_idx: HashSet<u32>,
-    has_in_body_throw: bool,
 }
