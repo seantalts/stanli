@@ -841,6 +841,7 @@ int main(int argc, char** argv) {
     const unsigned scalar_mask = static_cast<unsigned>(std::stoul(argv[5]));
     stanli::CompileOptions options;
     options.cse_regroup = true;
+    options.stdlib_emit_primitives = true;
     return print_stdlib_bcast(slurp(argv[1]).c_str(), data, n_int, scalar_mask,
                               options);
   }

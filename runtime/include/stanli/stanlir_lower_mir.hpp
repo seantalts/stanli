@@ -228,6 +228,7 @@ struct MirIslandOptions {
   // transforms' terms. False gives the density that CmdStan's optimize
   // maximizes by default. write_array never adds them.
   bool include_jacobian = true;
+  bool stdlib_emit_primitives = false;
   // The caller's propto__, which `_lupdf` calls inherit.
   bool propto = true;
   // Inside a user function body that the caller is lowering: whether each

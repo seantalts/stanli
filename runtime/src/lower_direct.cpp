@@ -361,6 +361,7 @@ class DirectHost {
     o.funs = &lo_.fun_defs;
     o.in_write_array = write_array;
     o.include_jacobian = options_.include_jacobian;
+    o.stdlib_emit_primitives = options_.stdlib_emit_primitives;
     o.propto = lo_.td.propto_context();
     o.params_len = n_unconstrained_;
     if (!write_array) {

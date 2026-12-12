@@ -6021,6 +6021,11 @@ Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
       spec = &multinomial_softmax_density();
     }
   if ((int)e->args.size() != spec->arity) refuse(e->name + ": wrong arity");
+  if (opts.stdlib_emit_primitives && spec->opcode == OP_STD_NORMAL_LCDF &&
+      e->args.size() == 1 && e->args[0].unsized.depth == 0) {
+    return elementwise_unary(UnaryOp::Table, OP_STD_NORMAL_LCDF_SCALAR,
+                             to_real(expr(e->args[0])), false);
+  }
   std::vector<Val> args;
   std::vector<DensityCallArgument> plan_arguments;
   try {

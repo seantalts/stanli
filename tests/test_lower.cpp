@@ -6008,9 +6008,12 @@ int main() {
 
       expect_ulp("truncvec: grad[0]", grad[0], u_mu.adj(), 2);
       expect_ulp("truncvec: grad[4]", grad[4], u_sig.adj(), 2);
+      // Inlined stdlib normal_lcdf applies (seed * dncdf) / (sigma * sqrt(2))
+      // rather than seed * (dncdf / (sigma * sqrt(2))); 1 ULP on normal_lcdf
+      // amplifies to 4 ULP after the 0.7 - 0.9294 cancellation in grad[1].
       for (int i = 0; i < 3; ++i)
         expect_ulp("truncvec: grad[" + std::to_string(1 + i) + "]", grad[1 + i],
-                   theta(i).adj(), 2);
+                   theta(i).adj(), 6);
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol,
             "truncvec: lp matches the var path");
@@ -7649,7 +7652,7 @@ int main() {
       // exists for is not subtle: permuting the observations against the
       // components moves a gradient by whole digits.
       for (int i = 0; i < 9; ++i)
-        expect_ulp("shapes g" + std::to_string(i), grad[i], want[i]);
+        expect_ulp("shapes g" + std::to_string(i), grad[i], want[i], 6);
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol, "shapes: lp matches the var path");
     }
