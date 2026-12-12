@@ -227,8 +227,10 @@ jobs:
       - name: Run differential partition ${{ matrix.partition }}/8
         id: conformance
         continue-on-error: true
+        # The venv's interpreter, because the harness itself needs
+        # requirements.txt: it runs the mpmath arbitration.
         run: |
-          python3 harnesses/stan_conformance.py \
+          "$RUNNER_TEMP/stanli-conformance-venv/bin/python" harnesses/stan_conformance.py \
             --stanc deps/stanc3/stanc-pinned \
             --cmdstan deps/cmdstan \
             --build build-rel \

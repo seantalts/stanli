@@ -206,6 +206,54 @@ struct stanli_model {
   }
   std::vector<std::string> reduce_sum_fallbacks;
   std::unique_ptr<stanli::Executor> ex;
+  // What compile_model needs to lower log_prob again without the Jacobian
+  // (CmdStan's jacobian = false). Kept only for a model with Jacobian
+  // terms, and only until the first call that asks for that program; a
+  // whitening shares its model's.
+  struct Source {
+    std::string mir_text;
+    stanli::DataMap data;
+    uint32_t seed = 1;
+    stanli::CompileOptions options;
+  };
+  std::shared_ptr<const Source> source;
+  // log_prob without the Jacobian, compiled by the first call that asks.
+  // A failed compile leaves its message in no_jacobian_error, so later
+  // calls report it rather than compile again.
+  mutable std::mutex no_jacobian_mu;
+  std::unique_ptr<stanli::Executor> ex_no_jacobian;
+  std::string no_jacobian_error;
+  // The log_prob executor for CmdStan's jacobian flag. A model without
+  // Jacobian terms has one executor for both. Compiling again with the
+  // same source and seed gives transformed data the same draws.
+  stanli::Executor& executor(bool jacobian) {
+    if (ex->model().has_jacobian_setting(jacobian)) return *ex;
+    std::lock_guard<std::mutex> lock(no_jacobian_mu);
+    if (ex_no_jacobian) return *ex_no_jacobian;
+    if (!no_jacobian_error.empty()) throw std::runtime_error(no_jacobian_error);
+    if (!source)
+      throw std::logic_error(
+          "the model kept no source to compile without the Jacobian");
+    // Either way the source is no longer needed: drop it so the data and
+    // MIR text are not retained for the life of the handle.
+    std::shared_ptr<const Source> src = std::move(source);
+    try {
+      stanli::CompileOptions options = src->options;
+      options.include_jacobian = false;
+      stanli::ModelProgram program =
+          stanli::compile_model(src->mir_text, src->data, src->seed, options)
+              .program;
+      if (whiten) program = stanli::whiten_program(program, whiten);
+      ex_no_jacobian = std::make_unique<stanli::Executor>(std::move(program));
+      if (reduce_team) ex_no_jacobian->set_reduce_context(reduce_team.get());
+    } catch (const std::exception& e) {
+      no_jacobian_error = e.what();
+      if (no_jacobian_error.empty())
+        no_jacobian_error = "compiling without the Jacobian failed";
+      throw;
+    }
+    return *ex_no_jacobian;
+  }
   std::vector<std::string> flat_names;  // constrained, flattened
   int64_t n_con = 0;
   // write_array: a second executor over the forward-only write_array
@@ -598,6 +646,10 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     // Draws always carry the whole section, so a model whose write_array
     // could not be lowered is refused here, with the reason.
     if (m->cm.write_array) m->cm.write_array->require();
+    if (m->cm.program.jacobian_terms) {
+      m->source = std::make_shared<const stanli_model::Source>(
+          stanli_model::Source{mir_text, std::move(data), seed, options});
+    }
     data = stanli::DataMap();
     // Resume records name the posterior they continue: the program text, the
     // data text, the v1 mode byte (always 0 now that --fast-math is removed,
@@ -1233,10 +1285,23 @@ stanli_model* stanli_model_whiten_lowrank(
     m->whiten = spec;
     m->ex = std::make_unique<stanli::Executor>(
         stanli::whiten_program(inner->ex->model(), spec));
+    {
+      // The inner model drops its source once it has compiled (or failed
+      // to compile) the program without the Jacobian, so take whichever
+      // of the three it holds.
+      std::lock_guard<std::mutex> lock(inner->no_jacobian_mu);
+      m->source = inner->source;
+      m->no_jacobian_error = inner->no_jacobian_error;
+      if (inner->ex_no_jacobian)
+        m->ex_no_jacobian = std::make_unique<stanli::Executor>(
+            stanli::whiten_program(inner->ex_no_jacobian->model(), spec));
+    }
     if (m->wants_team()) {
       m->reduce_team = std::make_unique<stanli::ReduceExecutionContext>(
           m->threads_per_chain);
       m->ex->set_reduce_context(m->reduce_team.get());
+      if (m->ex_no_jacobian)
+        m->ex_no_jacobian->set_reduce_context(m->reduce_team.get());
     }
     if (inner->wa_ex)
       m->wa_ex = std::make_unique<stanli::Executor>(
@@ -2572,7 +2637,8 @@ int stanli_optimize_with_poll(stanli_model* m, const stanli_optimize_opts* opts,
 
     const stanli::AlgorithmHost host =
         algorithm_host(m, nullptr, nullptr, poll, poll_user);
-    const stanli::OptimizeResult r = stanli::run_optimize(*m->ex, host, cfg);
+    const stanli::OptimizeResult r =
+        stanli::run_optimize(m->executor(cfg.jacobian), host, cfg);
     if (r.interrupted) {
       if (interrupted != nullptr) *interrupted = 1;
       return 0;
@@ -2700,7 +2766,7 @@ int stanli_laplace_sample(stanli_model* m, const stanli_laplace_opts* opts,
     cfg.calculate_lp = opts->calculate_lp != 0;
     cfg.refresh = opts->refresh;
     const stanli::AlgorithmResult r =
-        stanli::run_laplace(*m->ex, host, mode, cfg);
+        stanli::run_laplace(m->executor(cfg.jacobian), host, mode, cfg);
     const int rc =
         algorithm_status(r, interrupted, err, err_len, "laplace failed");
     if (rc != 0 || r.interrupted) return rc;

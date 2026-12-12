@@ -41,9 +41,17 @@
 #'   gradient is not finite is redrawn up to 100 times.
 #'
 #'   `vb()` runs ADVI. `importance_resampling = TRUE`, `keep_every` other than
-#'   1 and `sample_file` are errors. `optimizing()` is always an error:
-#'   stanli's log density includes the change-of-variables Jacobian, so
-#'   it cannot return the mode rstan reports. Use [optimize_model()].
+#'   1 and `sample_file` are errors.
+#'
+#'   `optimizing()` runs [optimize_model()] with `jacobian = FALSE` and
+#'   returns the penalized maximum likelihood that rstan reports, as a list
+#'   of `par`, `value` (the log density there, without the Jacobian),
+#'   `return_code` and `theta_tilde`. It takes `init`, `seed`, `as_vector`,
+#'   `constrained` and, through `...`, `iter`; `refresh` and `verbose` are
+#'   accepted and print nothing. `algorithm` other than `"LBFGS"`,
+#'   `hessian = TRUE`, `draws` other than 0, `importance_resampling`,
+#'   `sample_file` and the optimizer's tolerances are errors, and an
+#'   optimization that does not converge is an error rather than a warning.
 #'
 #'   The caller's random seed is advanced only by the default `seed` draw, as
 #'   in rstan, and is restored afterwards.
@@ -138,7 +146,10 @@ register_stanmodel_class <- function() {
       caller <- parent.frame()
       stanmodel_vb(object, ..., .caller = caller)
     },
-    optimizing = function(object, ...) stanmodel_optimizing())
+    optimizing = function(object, ...) {
+      caller <- parent.frame()
+      stanmodel_optimizing(object, ..., .caller = caller)
+    })
   for (generic in names(implementations))
     methods::setMethod(methods::getGeneric(generic, where = asNamespace("rstan")),
                        signature = "stanli_stanmodel",
@@ -146,12 +157,66 @@ register_stanmodel_class <- function() {
   invisible(NULL)
 }
 
-stanmodel_optimizing <- function() {
-  stop("optimizing() is not available on a stanli model. stanli's log density ",
-       "always includes the change-of-variables Jacobian, so the optimum is ",
-       "not the mode rstan's optimizing() reports. Use optimize_model() on ",
-       "stanli_model(), which returns the mode of the density stanli ",
-       "evaluates.", call. = FALSE)
+# rstan's optimizing(): L-BFGS without the Jacobian, the penalized maximum
+# likelihood that rstan 2.32 always returns. Its arguments and the order of
+# its result follow rstan 2.32.7 (installed CRAN source, no code reused).
+stanmodel_optimizing <- function(object, data = list(),
+                                 seed = sample.int(.Machine$integer.max, 1),
+                                 init = "random", check_data = TRUE,
+                                 sample_file = NULL,
+                                 algorithm = c("LBFGS", "BFGS", "Newton"),
+                                 verbose = FALSE, hessian = FALSE,
+                                 as_vector = TRUE, draws = 0,
+                                 constrained = TRUE,
+                                 importance_resampling = FALSE, ...,
+                                 .caller = parent.frame()) {
+  force(seed)
+  algorithm <- match.arg(algorithm)
+  if (algorithm != "LBFGS")
+    stop("algorithm = \"", algorithm, "\" is not supported; stanli runs ",
+         "L-BFGS", call. = FALSE)
+  if (!is.null(sample_file))
+    stop("sample_file is not supported", call. = FALSE)
+  if (!identical(hessian, FALSE))
+    stop("hessian = TRUE is not supported", call. = FALSE)
+  if (!is.numeric(draws) || length(draws) != 1L || !identical(draws == 0, TRUE))
+    stop("draws other than 0 are not supported", call. = FALSE)
+  if (!identical(importance_resampling, FALSE))
+    stop("importance_resampling is not supported", call. = FALSE)
+  as_vector <- stanfit_flag(as_vector, "as_vector")
+  constrained <- stanfit_flag(constrained, "constrained")
+  dots <- list(...)
+  stanmodel_dots(dots, c("iter", "refresh"), "optimizing()")
+  iter <- if (is.null(dots$iter)) 2000 else dots$iter
+  seed <- stanmodel_seed(seed)
+  preserve_random_seed({
+    model <- stanmodel_build(object, data, seed, .caller)
+    if (is.null(model)) return(invisible(list(stanmodel = object)))
+    start <- rstan_init(model, init, chains = 1L, seed = seed)
+    fit <- optimize_model(
+      model, seed = seed, iter = iter,
+      init = if (is.null(start$init)) NULL else start$init[1L, ],
+      init_radius = start$init_radius, jacobian = FALSE)
+    par <- fit$values
+    theta_tilde <- if (constrained)
+      matrix(par, nrow = 1L, dimnames = list(NULL, names(par)))
+    else matrix(fit$unconstrained, nrow = 1L)
+    if (!as_vector) par <- stanmodel_relist(model, par)
+    list(par = par, value = fit$lp, return_code = 0L,
+         theta_tilde = theta_tilde)
+  })
+}
+
+# One row of columns as rstan's as_vector = FALSE gives it: a list with an
+# array per variable, filled in column-major order, as the columns are.
+stanmodel_relist <- function(model, par) {
+  variables <- model_variables(model)
+  owner <- column_variables(variables)
+  lapply(stats::setNames(nm = names(variables)), function(name) {
+    values <- unname(par[owner == name])
+    dims <- variables[[name]]
+    if (length(dims)) array(values, dim = dims) else values
+  })
 }
 
 stanmodel_integer <- function(x, name, minimum) {
@@ -351,11 +416,13 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
     } else {
       start <- rstan_init(model, init, chains = chains, seed = seed,
                           init_r = init_r, chain_id = chain_id)
+      filter_pars <- if (length(exclude) > 0L) exclude else NULL
       fit <- if (algorithm == "Fixed_param") {
         sample_model(model, chains = chains, seed = seed, warmup = 0L,
                      samples = iter - warmup, thin = thin, init = start$init,
                      init_radius = start$init_radius, refresh = refresh,
-                     fixed_param = TRUE, chain_id = chain_id)
+                     fixed_param = TRUE, chain_id = chain_id,
+                     pars = filter_pars, include = is.null(filter_pars))
       } else {
         sample_model(model, chains = chains, seed = seed, warmup = warmup,
                      samples = iter - warmup, thin = thin,
@@ -369,7 +436,8 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
                                          warmup == 0) FALSE else
                        settings$adapt_engaged,
                      adapt_metric = settings$adapt_metric,
-                     chain_id = chain_id)
+                     chain_id = chain_id,
+                     pars = filter_pars, include = is.null(filter_pars))
       }
       as_stanfit(fit, exclude = exclude)
     }

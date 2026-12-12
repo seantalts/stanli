@@ -19,6 +19,7 @@ inline TileCallKind tile_call_kind(uint16_t opcode) {
 #undef STANLI_TILE_DENSITY_CASE
 #define STANLI_TILE_UNARY_CASE(code, fn, value, delta, topology) case code:
     STANLI_SCALAR_UNARY_LIST(STANLI_TILE_UNARY_CASE)
+    STANLI_INTERNAL_UNARY_LIST(STANLI_TILE_UNARY_CASE)
 #undef STANLI_TILE_UNARY_CASE
     case OP_LOGIT:
     case OP_LOG1M:

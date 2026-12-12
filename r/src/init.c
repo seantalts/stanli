@@ -34,7 +34,7 @@ extern SEXP stanli_r_pathfinder_inits(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_pathfinder_mean(SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_pathfinder_mean_fallback(SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_check_sample_options(SEXP);
-extern SEXP stanli_r_sample(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP stanli_r_sample(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_sampler_columns(void);
 extern SEXP stanli_r_summary(SEXP, SEXP);
 extern SEXP stanli_r_diagnose(SEXP, SEXP, SEXP, SEXP, SEXP);
@@ -43,7 +43,7 @@ extern SEXP stanli_r_model_alive(SEXP);
 extern SEXP stanli_r_parameter_columns(SEXP);
 extern SEXP stanli_r_write_array(SEXP, SEXP);
 extern SEXP stanli_r_log_prob(SEXP, SEXP);
-extern SEXP stanli_r_fixed_param(SEXP, SEXP, SEXP);
+extern SEXP stanli_r_fixed_param(SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_walnuts(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_laplace(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_pathfinder(SEXP, SEXP, SEXP);
@@ -86,7 +86,7 @@ static const R_CallMethodDef CallEntries[] = {
      (DL_FUNC)&stanli_r_pathfinder_mean_fallback, 4},
     {"stanli_r_check_sample_options", (DL_FUNC)&stanli_r_check_sample_options,
      1},
-    {"stanli_r_sample", (DL_FUNC)&stanli_r_sample, 7},
+    {"stanli_r_sample", (DL_FUNC)&stanli_r_sample, 8},
     {"stanli_r_sampler_columns", (DL_FUNC)&stanli_r_sampler_columns, 0},
     {"stanli_r_summary", (DL_FUNC)&stanli_r_summary, 2},
     {"stanli_r_diagnose", (DL_FUNC)&stanli_r_diagnose, 5},
@@ -95,7 +95,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_r_parameter_columns", (DL_FUNC)&stanli_r_parameter_columns, 1},
     {"stanli_r_write_array", (DL_FUNC)&stanli_r_write_array, 2},
     {"stanli_r_log_prob", (DL_FUNC)&stanli_r_log_prob, 2},
-    {"stanli_r_fixed_param", (DL_FUNC)&stanli_r_fixed_param, 3},
+    {"stanli_r_fixed_param", (DL_FUNC)&stanli_r_fixed_param, 4},
     {"stanli_r_walnuts", (DL_FUNC)&stanli_r_walnuts, 3},
     {"stanli_r_laplace", (DL_FUNC)&stanli_r_laplace, 3},
     {"stanli_r_pathfinder", (DL_FUNC)&stanli_r_pathfinder, 3},

@@ -9,7 +9,7 @@ stanli_model(
   code = NULL,
   data = NULL,
   mir = NULL,
-  seed = 1,
+  seed = NULL,
   threads_per_chain = 1,
   include_paths = NULL,
   allow_interpreter = TRUE,
@@ -44,18 +44,20 @@ stanli_model(
   matrix is an error, as in CmdStan.}
 
 \item{mir}{Portable MIR text from stanli's compiler, for example the
-output of \code{stanli-compile} or Python's \code{stan_to_mir()}, for a build
+output of `stanli-compile` or Python's `stan_to_mir()`, for a build
 without the embedded compiler. Rarely needed. Stock stanc's MIR is
 refused.}
 
-\item{seed}{The model-construction seed: RNG calls in transformed data
-draw from it once, here, the way CmdStan's generated constructor does.
-[sample_model()] and [optimize_model()] forward their own `seed` here
-when transformed data drew from it, rebuilding the model for that run,
-so one seed governs a whole run as it does in CmdStan. The rebuilt
-model is the one the fit carries as `fit$model`; the object passed in
-is unchanged. A rebuilt model keeps the `threads_per_chain` it was
-built with.}
+\item{seed}{Optional model-construction seed (a nonnegative integer, or
+`NULL` to draw one from R's RNG when `transformed data` draws random
+numbers). Models whose `transformed data` has no RNG calls never touch
+`.Random.seed` when `seed` is `NULL`, and an explicit `seed` always
+leaves `.Random.seed` untouched. [sample_model()] and [optimize_model()]
+forward their own `seed` here when transformed data drew from it,
+rebuilding the model for that run, so one seed governs a whole run as
+it does in CmdStan. The rebuilt model is the one the fit carries as
+`fit$model`; the object passed in is unchanged. A rebuilt model keeps
+the `threads_per_chain` it was built with.}
 
 \item{threads_per_chain}{Positive thread count for eligible native `reduce_sum`
 calls. Defaults to 1. The model is compiled for this count, and

@@ -3913,7 +3913,7 @@ namespace pass_detail {
 // the ops that run() evaluates.
 FoldEvaluator::FoldEvaluator(Module& m, const double* data,
                              const vector<OpId>& ops, int64_t* evals)
-    : m_(m), evals_(evals) {
+    : m_(m), evals_(evals), sites_(m) {
   saved_storage_ = m.storage_of;
   saved_offset_ = m.val_offset;
   saved_n_ = m.n_vals;
@@ -3925,15 +3925,31 @@ FoldEvaluator::FoldEvaluator(Module& m, const double* data,
   f.body = region_;
   m.functions.push_back(f);
   layout(ops);
-  AdResult ad;
-  ad.fwd_fn = fn_;
-  runner_ = std::make_unique<InterpRunner>(m, ad, kNone, kNone,
-                                           /*verify_core=*/false);
-  runner_->set_print_sink(&sink_);
-  if (data) runner_->set_data(data);
+  vals_.assign((size_t)m.n_vals, 0.0);
+  frame_.vals = vals_.data();
+  frame_.n_vals = (int64_t)vals_.size();
+  sites_.bind(m, frame_, eval_);
+  frame_.print_sink = &sink_;
+  if (data) frame_.data = data;
+  // The values of Consts, and of Args when the module's own data is
+  // bound, are there before any op runs, as InterpRunner's prefill made
+  // them: a caller may run an op without running its Const operand.
+  const bool own_data = frame_.data && frame_.data == m.data_pool.data();
+  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
+    const Op op = m.op(OpId{oi});
+    const bool arg = op.kind == OpKind::Arg && own_data;
+    if ((op.kind != OpKind::Const && !arg) || op.n_out != 1) continue;
+    const ValueId y = m.out(op, 0);
+    const int64_t n = m.types[y.v].size();
+    if (!used_[y.v] || n == 0) continue;
+    const double* src = arg ? frame_.data : m.pool.data();
+    const size_t end = (size_t)op.aux + (size_t)n;
+    if (end > (arg ? m.data_pool.size() : m.pool.size())) continue;
+    std::memcpy(vals_.data() + m.val_offset[y.v], src + op.aux,
+                (size_t)n * sizeof(double));
+  }
 }
 FoldEvaluator::~FoldEvaluator() {
-  runner_.reset();
   m_.functions.pop_back();
   m_.regions.pop_back();
   m_.storage_of = std::move(saved_storage_);
@@ -3943,21 +3959,21 @@ FoldEvaluator::~FoldEvaluator() {
 // The gradient path (values_only off), whose bits the Fwd computes.
 bool FoldEvaluator::run(const vector<OpId>& ops) {
   if (evals_) *evals_ += (int64_t)ops.size();
-  if (contains_non_core(ops)) {
-    IrFrame& f = runner_->frame();
-    f.tape.reset();
-    f.lp = 0.0;
-    f.exception = nullptr;
-    return run_high_ops(ops);
-  }
+  // As InterpRunner::forward prepares a gradient's forward pass.
+  frame_.tape.reset();
+  frame_.lp = 0.0;
+  frame_.exception = nullptr;
+  if (contains_non_core(ops)) return run_high_ops(ops);
+  frame_.mode = 0;
+  frame_.reverse_ready = false;
+  eval_.values_only = false;
+  eval_.no_reverse = false;
+  eval_.unit_reverse_follows = true;
+  eval_.wa_rng = nullptr;
   m_.region(region_).ops = ops;
-  const double none = 0.0;
-  try {
-    runner_->forward(&none);
-    return true;
-  } catch (...) {
-    return false;
-  }
+  if (interpret(m_, fn_, frame_) == 0) return true;
+  frame_.exception = nullptr;
+  return false;
 }
 // Runs op `oi` on the values that earlier runs left; false when it
 // throws.
@@ -4023,7 +4039,7 @@ void FoldEvaluator::set(ValueId v, const double* x) {
 const double* FoldEvaluator::value(ValueId v) const {
   if (!used_[v.v])
     throw std::logic_error("StanLIR: fold value outside the evaluated ops");
-  return runner_->frame().vals + m_.val_offset[v.v];
+  return frame_.vals + m_.val_offset[v.v];
 }
 vector<double> FoldEvaluator::copy(ValueId v) const {
   return vector<double>(value(v), value(v) + m_.types[v.v].size());
@@ -4043,7 +4059,7 @@ bool FoldEvaluator::contains_non_core(const vector<OpId>& ops) const {
 }
 bool FoldEvaluator::run_leaf(OpId oi) {
   const Op o = m_.op(oi);
-  IrFrame& f = runner_->frame();
+  IrFrame& f = frame_;
   if (o.kind == OpKind::Copy) {
     const ValueId x = m_.in(o, 0), y = m_.out(o, 0);
     const int64_t n = m_.types[y.v].size();
@@ -4070,7 +4086,7 @@ bool FoldEvaluator::run_leaf(OpId oi) {
   return false;
 }
 void FoldEvaluator::copy_val(ValueId dst, ValueId src) {
-  IrFrame& f = runner_->frame();
+  IrFrame& f = frame_;
   const int64_t n = m_.types[dst.v].size();
   double* d = f.vals + m_.val_offset[dst.v];
   const double* s = f.vals + m_.val_offset[src.v];
@@ -4092,7 +4108,7 @@ bool FoldEvaluator::run_high_op(OpId oi) {
   const Op o = m_.op(oi);
   if (!is_control(o.kind)) return run_leaf(oi);
   if (!contains_non_core_op(oi)) return run_leaf(oi);
-  IrFrame& f = runner_->frame();
+  IrFrame& f = frame_;
   if (o.kind == OpKind::If) {
     const bool take_then = f.vals[m_.val_offset[m_.in(o, 0).v]] != 0.0;
     OpId yid;
@@ -9553,7 +9569,7 @@ constexpr int64_t kKnownLanesMax = int64_t{1} << 16;
 // OP_INV_LOGIT and OP_LOGIT take their kUnaryScalarExact variants, which
 // compute the Unary op's value and pullback. A table row (UnaryOp::Table,
 // the opcode in aux) takes its own kernel, which the same
-// STANLI_SCALAR_UNARY_LIST row generates.
+// STANLI_SCALAR_UNARY_LIST / STANLI_INTERNAL_UNARY_LIST row generates.
 struct UnaryKernel {
   uint16_t opcode;
   uint8_t reads;

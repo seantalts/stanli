@@ -87,8 +87,9 @@ nutpie_reserved <- c("model", "data", "num_draws", "num_warmup", "num_chains",
 #' [sample_model()], and the fit's `model` is the model built under it.
 #'
 #' @param model A `stanli_model`.
-#' @param chains,seed,samples Number of chains, seed, and post-warmup draws
-#'   per chain.
+#' @param chains,seed,samples Number of chains, seed (`NULL` draws from R's
+#'   RNG; an explicit integer leaves `.Random.seed` untouched), and
+#'   post-warmup draws per chain.
 #' @param warmup Warmup draws per chain. `NULL` uses nutpie's default.
 #' @param adaptation `"diag"` for a diagonal mass matrix or `"low_rank"` for
 #'   nutpie's low-rank-plus-diagonal one.
@@ -101,7 +102,7 @@ nutpie_reserved <- c("model", "data", "num_draws", "num_warmup", "num_chains",
 #'   `"nutpie"` and `adaptation` recording the choice.
 #' @seealso [bridgestan_data()]
 #' @export
-sample_nutpie <- function(model, chains = 4, seed = 1, warmup = NULL,
+sample_nutpie <- function(model, chains = 4, seed = NULL, warmup = NULL,
                           samples = 1000, adaptation = c("diag", "low_rank"),
                           save_warmup = FALSE, ...) {
   nutpie_check()
@@ -114,7 +115,7 @@ sample_nutpie <- function(model, chains = 4, seed = 1, warmup = NULL,
          " itself; remove ", if (length(clash) > 1L) "them" else "it",
          " from the call", call. = FALSE)
   adaptation <- match.arg(adaptation)
-  cstan_integer(seed, "seed", 0)
+  seed <- resolve_run_seed(seed)
   chains <- sampler_integer(chains, "chains")
   samples <- sampler_integer(samples, "samples")
   if (!is.null(warmup)) warmup <- sampler_integer(warmup, "warmup")

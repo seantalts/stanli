@@ -42,6 +42,8 @@ O0_FIXTURES = {
     "gq_udf_branch_rng",
     "gq_udf_loop_return_o0",
     "gq_function_exits",
+    "jac_reject",
+    "jac_statements",
     "paramcond_effect_ternary",
     "paramcond_intarray",
     "paramcond_local_only",

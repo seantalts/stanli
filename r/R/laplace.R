@@ -159,6 +159,7 @@ lw_latent_index <- function(model, latent) {
 }
 
 lw_check_seed <- function(seed) {
+  if (is.null(seed)) return(as.double(resolve_run_seed(NULL)))
   if ((!is.numeric(seed) && !is.integer(seed)) || length(seed) != 1L ||
       !is.finite(seed) || seed < 0 || seed > 4294967295 || floor(seed) != seed)
     stop("seed must be a single finite integer in [0, 4294967295]",
@@ -210,7 +211,8 @@ lw_pathfinder_mean <- function(model, seed, n) {
 #' @param model A `stanli_model`.
 #' @param latent Names of the latent parameters, or `NULL`.
 #' @param init An unconstrained starting point that replaces Pathfinder.
-#' @param seed Seed for Pathfinder, for the model and for the pattern probes.
+#' @param seed Seed for Pathfinder, for the model and for the pattern probes,
+#'   or `NULL` (default) to draw one from R's RNG.
 #' @param max_outer,inner_iter L-BFGS iteration limits for `theta` and `u`.
 #' @param pattern_tolerance,threshold Relative thresholds for the Hessian
 #'   pattern and for the entries of `Q`.
@@ -226,7 +228,7 @@ lw_pathfinder_mean <- function(model, seed, n) {
 #'   (`nnz_L`), the repaired eigenvalue count (`n_clipped`) and `rank`, and
 #'   timings. `perm` and `latent_index` are 1-based.
 #' @export
-laplace_whiten <- function(model, latent = NULL, init = NULL, seed = 1,
+laplace_whiten <- function(model, latent = NULL, init = NULL, seed = NULL,
                            max_outer = 60L, inner_iter = 2000L,
                            pattern_tolerance = 1e-6, threshold = 1e-6,
                            repair = c("abs", "abs_dense", "clip"), clip = NULL,
@@ -297,5 +299,5 @@ laplace_whiten <- function(model, latent = NULL, init = NULL, seed = 1,
                      pathfinder_seconds = pathfinder_seconds,
                      wall_seconds = proc.time()[["elapsed"]] - t0,
                      outer = outer, rank = r$rank, n_colours = r$n_colours,
-                     hessian = hessian, repair = repair))
+                     hessian = hessian, repair = repair, seed = seed))
 }

@@ -88,10 +88,6 @@ std::array<const char*, 4> cdf_arg_labels(Opcode code) {
     case OP_NEG_BINOMIAL_LCCDF:
       return {"Failures variable", "Shape parameter", "Inverse scale parameter",
               nullptr};
-    case OP_NORMAL_LCDF:
-    case OP_NORMAL_LCCDF:
-      return {"Random variable", "Location parameter", "Scale parameter",
-              nullptr};
     case OP_POISSON_CDF:
     case OP_POISSON_LCDF:
     case OP_POISSON_LCCDF:
@@ -106,9 +102,6 @@ std::array<const char*, 4> cdf_arg_labels(Opcode code) {
     case OP_SKEW_NORMAL_LCCDF:
       return {"Random variable", "Location parameter", "Scale parameter",
               "Shape parameter"};
-    case OP_STD_NORMAL_LCDF:
-    case OP_STD_NORMAL_LCCDF:
-      return {"Random variable", nullptr, nullptr, nullptr};
     case OP_STUDENT_T_CDF:
     case OP_STUDENT_T_LCDF:
     case OP_STUDENT_T_LCCDF:
@@ -417,48 +410,6 @@ void cdf_fwd_dispatch(Opcode code, KernelCtx& ctx, F&& f) {
 STANLI_SCALAR_CDF_LIST_A(STANLI_DEFINE_CDF_FWD_VEC)
 STANLI_SCALAR_CDF_LIST_B(STANLI_DEFINE_CDF_FWD_VEC)
 #undef STANLI_DEFINE_CDF_FWD_VEC
-
-// Math 5.4 expresses these tails as lcdf(-y, -mu, sigma). Reflect plain inputs
-// before recording (using stack storage up to kBcastStackCap) and apply the
-// chain rule to the recorded partials.
-template <int NArgs, int Reflected, typename F>
-void reflected_cdf_dispatch(Opcode code, KernelCtx& ctx, F&& f) {
-  KernelCtx reflected = ctx;
-  double stack_vals[Reflected][kBcastStackCap];
-  std::vector<double> heap_vals[Reflected];
-  for (int k = 0; k < Reflected; ++k) {
-    const int64_t n = ctx.in[k].len;
-    if (n <= kBcastStackCap) {
-      for (int64_t i = 0; i < n; ++i) stack_vals[k][i] = -ctx.in[k].data[i];
-      reflected.in[k].data = stack_vals[k];
-    } else {
-      heap_vals[k].resize(static_cast<size_t>(n));
-      for (int64_t i = 0; i < n; ++i) heap_vals[k][i] = -ctx.in[k].data[i];
-      reflected.in[k].data = heap_vals[k].data();
-    }
-  }
-  cdf_fwd_dispatch<NArgs>(code, reflected, std::forward<F>(f));
-  int64_t offset = 0;
-  for (int k = 0; k < Reflected; ++k)
-    for (int64_t i = 0; i < ctx.in[k].len; ++i, ++offset)
-      ctx.scratch[offset] = -ctx.scratch[offset];
-}
-
-void normal_lccdf_fwd_gen(KernelCtx& ctx) {
-  reflected_cdf_dispatch<3, 2>(
-      OP_NORMAL_LCCDF, ctx,
-      [](const auto& y, const auto& mu, const auto& sigma) {
-        return stan::math::normal_lcdf<stan::math::internal::normal_lccdf_func>(
-            y, mu, sigma);
-      });
-}
-
-void std_normal_lccdf_fwd_gen(KernelCtx& ctx) {
-  reflected_cdf_dispatch<1, 1>(OP_STD_NORMAL_LCCDF, ctx, [](const auto& y) {
-    return stan::math::std_normal_lcdf<
-        stan::math::internal::std_normal_lccdf_func>(y);
-  });
-}
 
 #define STANLI_DEFINE_INT_CDF_FWD_VEC(code, fn, nreal)                         \
   void fn##_fwd_gen(KernelCtx& ctx) {                                          \

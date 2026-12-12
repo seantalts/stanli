@@ -53,6 +53,16 @@ struct ModelProgram {
   // The change of variables of whiten_program: slot 0 then holds z, and the
   // executor gives the program q = q_hat + P^T L^{-T} z.
   std::shared_ptr<const WhitenSpec> whiten;
+  // log_prob: whether the model has Jacobian terms (ir::LowerResult::
+  // jacobian_terms), and whether this program leaves them out
+  // (CompileOptions::include_jacobian). A model without them has one
+  // program for both settings.
+  bool jacobian_terms = false;
+  bool jacobian_omitted = false;
+  // Whether this program gives the density for CmdStan's jacobian flag.
+  bool has_jacobian_setting(bool jacobian) const {
+    return !jacobian_terms || jacobian != jacobian_omitted;
+  }
 
   int add_slot(int64_t len) {
     slot_lens.push_back(len);

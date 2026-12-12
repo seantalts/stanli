@@ -1496,8 +1496,8 @@ Call stan_cdf_call(const In& in, unsigned active, Fn&& fn) {
 }
 
 void test_cdfs() {
-  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 45,
-        "45 stdlib CDF/LCDF/LCCDFs registered");
+  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 49,
+        "49 stdlib CDF/LCDF/LCCDFs registered");
   std::mt19937_64 rng(99);
   auto check_cdf = [&](auto KTag, const char* name, uint16_t op,
                        const std::vector<std::pair<double, double>>& bounds,
@@ -1537,10 +1537,24 @@ void test_cdfs() {
 
   check_cdf(K1, "std_normal_cdf", OP_STD_NORMAL_CDF, {{-3.0, 3.0}},
             [](const auto& y) { return stan::math::std_normal_cdf(y); });
+  check_cdf(K1, "std_normal_lcdf", OP_STD_NORMAL_LCDF, {{-6.0, 6.0}},
+            [](const auto& y) { return stan::math::std_normal_lcdf(y); });
+  check_cdf(K1, "std_normal_lccdf", OP_STD_NORMAL_LCCDF, {{-6.0, 6.0}},
+            [](const auto& y) { return stan::math::std_normal_lccdf(y); });
   check_cdf(K3, "normal_cdf", OP_NORMAL_CDF,
             {{-2.0, 2.0}, {-1.0, 1.0}, {0.5, 2.0}},
             [](const auto& y, const auto& m, const auto& s) {
               return stan::math::normal_cdf(y, m, s);
+            });
+  check_cdf(K3, "normal_lcdf", OP_NORMAL_LCDF,
+            {{-6.0, 6.0}, {-1.0, 1.0}, {0.5, 2.0}},
+            [](const auto& y, const auto& m, const auto& s) {
+              return stan::math::normal_lcdf(y, m, s);
+            });
+  check_cdf(K3, "normal_lccdf", OP_NORMAL_LCCDF,
+            {{-6.0, 6.0}, {-1.0, 1.0}, {0.5, 2.0}},
+            [](const auto& y, const auto& m, const auto& s) {
+              return stan::math::normal_lccdf(y, m, s);
             });
   check_cdf(K4, "exp_mod_normal_cdf", OP_EXP_MOD_NORMAL_CDF,
             {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
@@ -1790,6 +1804,182 @@ void test_cdfs() {
     check(u_zero.error.empty() && u_zero.lp == 0.0 &&
               u_zero.grad[0][0] == 0.0 && u_zero.grad[0][1] == 0.0,
           "uniform_cdf({-1, 0.5} | 0, 1): " + show(u_zero));
+    // std_normal_{lcdf,lccdf} and normal_{lcdf,lccdf} piecewise cutoffs,
+    // +/-inf, sigma=+inf, NaN, and domain checks.
+    {
+      const double inf = INFINITY;
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      const DensityMode all1{0x01u, false, false};
+      const DensityMode all3{0x07u, false, false};
+
+      // Sweep every piecewise branch of std_normal_lcdf/lccdf against Stan Math
+      const std::vector<double> pts = {
+          -1e300, -50.0, -42.0, -30.0, -25.0, -12.0, -6.0, -5.656854249,
+          -4.0,   -3.0,  -1.0,  0.0,   0.15,  0.5,   1.2,  2.2,
+          3.1,    3.7,   4.2,   10.0,  40.0,  1e300, -inf, inf};
+      for (double x : pts) {
+        const Call k1 = run_kernel(OP_STD_NORMAL_LCDF, {{x}}, all1);
+        const Call r1 = stan_cdf_call<1>({{x}}, 0x01u, [](const auto& y) {
+          return stan::math::std_normal_lcdf(y);
+        });
+        check(same_call(k1, r1, 0x01u), "std_normal_lcdf(" + std::to_string(x) +
+                                            "): " + show(k1) + " vs " +
+                                            show(r1));
+
+        const Call k2 = run_kernel(OP_STD_NORMAL_LCCDF, {{x}}, all1);
+        const Call r2 = stan_cdf_call<1>({{x}}, 0x01u, [](const auto& y) {
+          return stan::math::std_normal_lccdf(y);
+        });
+        check(same_call(k2, r2, 0x01u),
+              "std_normal_lccdf(" + std::to_string(x) + "): " + show(k2) +
+                  " vs " + show(r2));
+      }
+
+      // normal_{lcdf,lccdf} with sigma = +inf and y = +/-inf
+      for (double y : {-inf, -1.5, 0.0, 2.5, inf}) {
+        for (double sig : {0.7, inf}) {
+          const Call k3 = run_kernel(OP_NORMAL_LCDF, {{y}, {0.3}, {sig}}, all3);
+          const Call r3 = stan_cdf_call<3>(
+              {{y}, {0.3}, {sig}}, 0x07u,
+              [](const auto& yy, const auto& m, const auto& ss) {
+                return stan::math::normal_lcdf(yy, m, ss);
+              });
+          check(same_call(k3, r3, 0x07u),
+                "normal_lcdf edge: " + show(k3) + " vs " + show(r3));
+
+          const Call k4 =
+              run_kernel(OP_NORMAL_LCCDF, {{y}, {0.3}, {sig}}, all3);
+          const Call r4 = stan_cdf_call<3>(
+              {{y}, {0.3}, {sig}}, 0x07u,
+              [](const auto& yy, const auto& m, const auto& ss) {
+                return stan::math::normal_lccdf(yy, m, ss);
+              });
+          check(same_call(k4, r4, 0x07u),
+                "normal_lccdf edge: " + show(k4) + " vs " + show(r4));
+        }
+      }
+
+      // Empty inputs for all 4 graduated functions
+      {
+        const Call e1 = run_kernel(OP_STD_NORMAL_LCDF, {{}}, all1);
+        const Call r1 = stan_cdf_call<1>({{}}, 0x01u, [](const auto& y) {
+          return stan::math::std_normal_lcdf(y);
+        });
+        check(same_call(e1, r1, 0x01u),
+              "std_normal_lcdf empty: " + show(e1) + " vs " + show(r1));
+
+        const Call e2 = run_kernel(OP_STD_NORMAL_LCCDF, {{}}, all1);
+        const Call r2 = stan_cdf_call<1>({{}}, 0x01u, [](const auto& y) {
+          return stan::math::std_normal_lccdf(y);
+        });
+        check(same_call(e2, r2, 0x01u),
+              "std_normal_lccdf empty: " + show(e2) + " vs " + show(r2));
+
+        for (const In& ein : std::vector<In>{{{}, {0.0}, {1.0}},
+                                             {{1.0}, {}, {1.0}},
+                                             {{1.0}, {0.0}, {}},
+                                             {{}, {}, {}}}) {
+          const Call e3 = run_kernel(OP_NORMAL_LCDF, ein, all3);
+          const Call r3 = stan_cdf_call<3>(
+              ein, 0x07u, [](const auto& yy, const auto& m, const auto& ss) {
+                return stan::math::normal_lcdf(yy, m, ss);
+              });
+          check(same_call(e3, r3, 0x07u),
+                "normal_lcdf empty: " + show(e3) + " vs " + show(r3));
+
+          const Call e4 = run_kernel(OP_NORMAL_LCCDF, ein, all3);
+          const Call r4 = stan_cdf_call<3>(
+              ein, 0x07u, [](const auto& yy, const auto& m, const auto& ss) {
+                return stan::math::normal_lccdf(yy, m, ss);
+              });
+          check(same_call(e4, r4, 0x07u),
+                "normal_lccdf empty: " + show(e4) + " vs " + show(r4));
+        }
+      }
+
+      // Domain rejections (exact full-message parity with Stan Math,
+      // preserving scalar vs vector argument types, NaN sign on lccdf, and
+      // mixed scalar/vector shapes).
+      auto stan_err_1 = [](const In& in, auto&& fn) {
+        std::string err;
+        try {
+          if (in[0].size() == 1) {
+            (void)fn(in[0][0]);
+          } else {
+            Eigen::VectorXd v = Eigen::Map<const Eigen::VectorXd>(
+                in[0].data(), (Eigen::Index)in[0].size());
+            (void)fn(v);
+          }
+        } catch (const std::exception& e) {
+          err = e.what();
+        }
+        return err;
+      };
+      auto stan_err_3 = [](const In& in, auto&& fn) {
+        std::string err;
+        auto pick = [&](size_t k, auto&& cont) {
+          if (in[k].size() == 1) {
+            cont(in[k][0]);
+          } else {
+            Eigen::VectorXd v = Eigen::Map<const Eigen::VectorXd>(
+                in[k].data(), (Eigen::Index)in[k].size());
+            cont(v);
+          }
+        };
+        try {
+          pick(0, [&](const auto& a) {
+            pick(1, [&](const auto& b) {
+              pick(2, [&](const auto& c) { (void)fn(a, b, c); });
+            });
+          });
+        } catch (const std::exception& e) {
+          err = e.what();
+        }
+        return err;
+      };
+      for (const In& in1 : std::vector<In>{
+               {{qnan}}, {{-qnan}}, {{0.0, qnan}}, {{0.0, -qnan}}}) {
+        const Call k1 = run_kernel(OP_STD_NORMAL_LCDF, in1, all1);
+        const std::string r1 = stan_err_1(
+            in1, [](const auto& y) { return stan::math::std_normal_lcdf(y); });
+        check(
+            !k1.error.empty() && k1.error == r1,
+            "std_normal_lcdf reject: got=[" + k1.error + "] want=[" + r1 + "]");
+
+        const Call k2 = run_kernel(OP_STD_NORMAL_LCCDF, in1, all1);
+        const std::string r2 = stan_err_1(
+            in1, [](const auto& y) { return stan::math::std_normal_lccdf(y); });
+        check(!k2.error.empty() && k2.error == r2,
+              "std_normal_lccdf reject: got=[" + k2.error + "] want=[" + r2 +
+                  "]");
+      }
+      const std::vector<In> bad_normal_inputs = {
+          {{qnan}, {0.0}, {1.0}},           {{-qnan}, {0.0}, {1.0}},
+          {{0.0, qnan}, {0.0}, {1.0}},      {{0.0, -qnan}, {0.0}, {1.0}},
+          {{qnan}, {0.0, 1.0}, {1.0, 2.0}}, {{1.0}, {inf}, {1.0}},
+          {{1.0}, {-inf}, {1.0}},           {{1.0, 2.0}, {inf}, {1.0}},
+          {{1.0}, {0.0, inf}, {1.0, 2.0}},  {{1.0}, {0.0}, {0.0}},
+          {{1.0, 2.0}, {0.0}, {0.0}},       {{1.0, 2.0}, {0.0}, {1.0, -1.0}},
+          {{1.0}, {0.0, 1.0}, {1.0, 0.0}},
+      };
+      for (const In& in3 : bad_normal_inputs) {
+        const Call k3 = run_kernel(OP_NORMAL_LCDF, in3, all3);
+        const std::string r3 =
+            stan_err_3(in3, [](const auto& yy, const auto& m, const auto& ss) {
+              return stan::math::normal_lcdf(yy, m, ss);
+            });
+        check(!k3.error.empty() && k3.error == r3,
+              "normal_lcdf reject: got=[" + k3.error + "] want=[" + r3 + "]");
+
+        const Call k4 = run_kernel(OP_NORMAL_LCCDF, in3, all3);
+        const std::string r4 =
+            stan_err_3(in3, [](const auto& yy, const auto& m, const auto& ss) {
+              return stan::math::normal_lccdf(yy, m, ss);
+            });
+        check(!k4.error.empty() && k4.error == r4,
+              "normal_lccdf reject: got=[" + k4.error + "] want=[" + r4 + "]");
+      }
+    }
     // exp_mod_normal_{cdf,lcdf,lccdf} boundaries, +/-inf, NaN, and domain
     // checks.
     {

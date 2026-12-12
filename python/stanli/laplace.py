@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import _lib, _dptr, _native_output, _interruptible, _SamplePollCallback
-from . import _experimental, _LAPLACE_WHITENING_ADVICE
+from . import _experimental, _LAPLACE_WHITENING_ADVICE, _resolve_seed
 
 _lib.stanli_pathfinder_mean_with_poll.restype = ctypes.c_int
 _lib.stanli_pathfinder_mean_with_poll.argtypes = [
@@ -109,6 +109,7 @@ class LaplaceWhitenReport:
     n_colors: int = 0
     hessian: str = ""
     repair: str = ""
+    seed: int = 0
 
 
 def _annotated_latent(model):
@@ -227,7 +228,7 @@ def _run(model, q_start, iu, opts):
     return rep, out
 
 
-def laplace_whiten(model, latent=None, *, init=None, seed=1, max_outer=60,
+def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
                    inner_iter=2000, pattern_tolerance=1e-6,
                    threshold=1e-6, repair="abs", clip=None,
                    hessian="coloured", keep_precision=False,
@@ -313,6 +314,7 @@ def laplace_whiten(model, latent=None, *, init=None, seed=1, max_outer=60,
         clip = 1e-3 if repair == "clip" else 1e-8
     if latent is None:
         latent = _annotated_latent(model)
+    seed = _resolve_seed(seed)
     iu = _block_index(model, latent)
     n = model.n_unconstrained
     with model._lock:
@@ -361,4 +363,4 @@ def laplace_whiten(model, latent=None, *, init=None, seed=1, max_outer=60,
         gradients=gradients, pathfinder_seconds=pathfinder_seconds,
         wall_seconds=time.time() - t0, outer=outer,
         precision=out["precision"], rank=rep.rank, n_colors=rep.n_colors,
-        hessian=hessian, repair=repair)
+        hessian=hessian, repair=repair, seed=seed)

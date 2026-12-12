@@ -171,7 +171,7 @@ class DirectHost {
     cm.param_names = param_names_;
     cm.unc_params = unc_params_;
     cm.n_unconstrained = n_unconstrained_;
-    if (p_.generate_quantities.empty()) {
+    if (p_.generate_quantities.empty() || !options_.include_jacobian) {
       lower_log_prob(cm);
       return cm;
     }
@@ -360,6 +360,8 @@ class DirectHost {
     ir::MirIslandOptions o;
     o.funs = &lo_.fun_defs;
     o.in_write_array = write_array;
+    o.include_jacobian = options_.include_jacobian;
+    o.stdlib_emit_primitives = options_.stdlib_emit_primitives;
     o.propto = lo_.td.propto_context();
     o.params_len = n_unconstrained_;
     if (!write_array) {
@@ -559,6 +561,8 @@ class DirectHost {
           lo_.parameter_view(*param.stmt, slot, param.shape.con_len));
     }
     mp.parallel_blas = options_.parallel_blas;
+    mp.jacobian_terms = r.jacobian_terms;
+    mp.jacobian_omitted = r.jacobian_terms && !options_.include_jacobian;
     mp.program = r.program;
     cm.program = std::move(mp);
     cm.reduce_sum_fallbacks = r.reduce_sum_fallbacks;

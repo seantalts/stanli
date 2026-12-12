@@ -138,10 +138,10 @@ struct yule_simon_lpmf_family {
     (void)act;
     const double v7 = ir::binary_value_of<(ir::BinaryOp)0>(x[1], 0x1.0000000000000p+0);
     const double v8 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
-    const double v9 = ir::table_value_of<360u>(v7);
+    const double v9 = ir::table_value_of<OP_LGAMMA>(v7);
     const double v10 = ir::binary_value_of<(ir::BinaryOp)0>(v8, v9);
     const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], v7);
-    const double v12 = ir::table_value_of<360u>(v11);
+    const double v12 = ir::table_value_of<OP_LGAMMA>(v11);
     const double v13 = ir::binary_value_of<(ir::BinaryOp)1>(v10, v12);
     if constexpr (kGrad) {
       double sink = 0.0;
@@ -150,9 +150,9 @@ struct yule_simon_lpmf_family {
       double a13 = 0.0;
       a13 += 1.0;
       const double v15 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a13);
-      ir::table_pullback_of<360u>(v11, v12, v15, a11);
+      ir::table_pullback_of<OP_LGAMMA>(v11, v12, v15, a11);
       ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], v7, v11, a11, sink, a7);
-      ir::table_pullback_of<360u>(v7, v9, a13, a7);
+      ir::table_pullback_of<OP_LGAMMA>(v7, v9, a13, a7);
       const double v17 = ir::binary_value_of<(ir::BinaryOp)3>(a13, x[1]);
       const double v19 = ir::binary_value_of<(ir::BinaryOp)0>(v17, a7);
       g[1] += v19;
@@ -200,9 +200,9 @@ struct yule_simon_lpmf_family {
         double a13 = 0.0;
         a13 += 1.0;
         const double v15 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a13);
-        ir::table_pullback_of<360u>(v11[i], v12[i], v15, a11);
+        ir::table_pullback_of<OP_LGAMMA>(v11[i], v12[i], v15, a11);
         ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[0][i], v7[i], v11[i], a11, sink, a7);
-        ir::table_pullback_of<360u>(v7[i], v9[i], a13, a7);
+        ir::table_pullback_of<OP_LGAMMA>(v7[i], v9[i], a13, a7);
         const double v17 = ir::binary_value_of<(ir::BinaryOp)3>(a13, xb[1][i]);
         const double v19 = ir::binary_value_of<(ir::BinaryOp)0>(v17, a7);
         g[1] += v19;
@@ -216,13 +216,13 @@ struct yule_simon_lpmf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v6 = ir::table_value_of<360u>(x[0]);
+    const double v6 = ir::table_value_of<OP_LGAMMA>(x[0]);
     const double v8 = ir::binary_value_of<(ir::BinaryOp)0>(x[1], 0x1.0000000000000p+0);
     const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
-    const double v10 = ir::table_value_of<360u>(v8);
+    const double v10 = ir::table_value_of<OP_LGAMMA>(v8);
     const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9, v10);
     const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], v8);
-    const double v13 = ir::table_value_of<360u>(v12);
+    const double v13 = ir::table_value_of<OP_LGAMMA>(v12);
     const double v14 = ir::binary_value_of<(ir::BinaryOp)1>(v11, v13);
     const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(v6, v14);
     if constexpr (kGrad) {
@@ -232,9 +232,9 @@ struct yule_simon_lpmf_family {
       double a15 = 0.0;
       a15 += 1.0;
       const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
-      ir::table_pullback_of<360u>(v12, v13, v17, a12);
+      ir::table_pullback_of<OP_LGAMMA>(v12, v13, v17, a12);
       ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], v8, v12, a12, sink, a8);
-      ir::table_pullback_of<360u>(v8, v10, a15, a8);
+      ir::table_pullback_of<OP_LGAMMA>(v8, v10, a15, a8);
       const double v19 = ir::binary_value_of<(ir::BinaryOp)3>(a15, x[1]);
       const double v21 = ir::binary_value_of<(ir::BinaryOp)0>(v19, a8);
       g[1] += v21;
@@ -285,9 +285,9 @@ struct yule_simon_lpmf_family {
         double a15 = 0.0;
         a15 += 1.0;
         const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
-        ir::table_pullback_of<360u>(v12[i], v13[i], v17, a12);
+        ir::table_pullback_of<OP_LGAMMA>(v12[i], v13[i], v17, a12);
         ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[0][i], v8[i], v12[i], a12, sink, a8);
-        ir::table_pullback_of<360u>(v8[i], v10[i], a15, a8);
+        ir::table_pullback_of<OP_LGAMMA>(v8[i], v10[i], a15, a8);
         const double v19 = ir::binary_value_of<(ir::BinaryOp)3>(a15, xb[1][i]);
         const double v21 = ir::binary_value_of<(ir::BinaryOp)0>(v19, a8);
         g[1] += v21;

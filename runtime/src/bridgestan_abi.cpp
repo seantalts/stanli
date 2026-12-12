@@ -83,10 +83,11 @@ int refuse(char** error_msg, const std::string& what) {
 }
 
 const char kFlagLimitation[] =
-    "stanli supports only propto=true, jacobian=true: its graphs bake in "
-    "the dropped constants and the change-of-variables terms, so the other "
-    "flag combinations would have to be a different compilation of the "
-    "model rather than a different call";
+    "stanli's BridgeStan interface supports only propto=true, jacobian=true: "
+    "a stanli program bakes in the dropped constants and the "
+    "change-of-variables terms, so another combination needs a second "
+    "compilation of the model, which this interface does not make. stanli's "
+    "own optimize and laplace take jacobian = false";
 
 // `data` per the ABI: null or empty for no data, a path ending in ".json",
 // or a JSON literal.

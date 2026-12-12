@@ -218,12 +218,13 @@ points = [[-0.25]]
 [[case]]
 id = "udf.recursion-classification"
 category = "user_functions"
-description = "Direct recursion is either evaluated like CmdStan or reported as an explicit product refusal."
+description = "Direct recursion on a runtime parameter is refused, with a message naming the function, when stanli lowers the model."
 source = "harnesses/conformance/constructs/recursion.stan"
 data = "harnesses/conformance/constructs/empty.json"
-oracle_gate = "numeric"
-expected_accept = true
-points = [[-0.25], [2.25]]
+oracle_gate = "compile_refusal"
+expected_accept = false
+expected_phase = "construction"
+expected_refusal = "recursive user-defined function 'recursive_value' is not supported"
 
 [[case]]
 id = "callback.modern-variadic-ode"

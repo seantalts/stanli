@@ -190,12 +190,29 @@ class ConformanceReport:
     def green(self) -> bool:
         return not self.gate_issues
 
+    @property
+    def mpmath_arbitration_summary(self) -> Dict[str, object]:
+        arbitrated = [
+            result for result in self.results
+            if result.details.get("arbitrated_mpmath")
+        ]
+        closer = [
+            result for result in arbitrated
+            if result.details.get("closer_to_mpmath_than_cmdstan")
+        ]
+        return {
+            "arbitrated_mpmath": len(arbitrated),
+            "closer_to_mpmath_than_cmdstan": len(closer),
+            "cases": [result.case_id for result in arbitrated],
+        }
+
     def to_dict(self) -> Dict[str, object]:
         return {
             "schema_version": REPORT_SCHEMA_VERSION,
             "created_at": self.created_at,
             "green": self.green,
             "gate_issues": list(self.gate_issues),
+            "mpmath_arbitration": self.mpmath_arbitration_summary,
             "inventory": dict(self.inventory),
             "policy": dict(self.policy),
             "policy_stale_rules": list(self.policy_stale_rules),
@@ -474,6 +491,14 @@ def render_markdown(report: ConformanceReport) -> str:
     lines.extend(["", "Gate issues: "
                   + (", ".join(f"`{x}`" for x in report.gate_issues)
                      if report.gate_issues else "none"), ""])
+    arb_summary = report.mpmath_arbitration_summary
+    if arb_summary["arbitrated_mpmath"]:
+        lines.extend([
+            f"mpmath arbitration: `{arb_summary['arbitrated_mpmath']}` cases "
+            f"(`closer_to_mpmath_than_cmdstan`: "
+            f"`{arb_summary['closer_to_mpmath_than_cmdstan']}`)",
+            "",
+        ])
 
     if report.policy_improvements:
         lines.extend(["## Policy improvements", "",

@@ -7,7 +7,7 @@
 sample_nutpie(
   model,
   chains = 4,
-  seed = 1,
+  seed = NULL,
   warmup = NULL,
   samples = 1000,
   adaptation = c("diag", "low_rank"),
@@ -18,8 +18,9 @@ sample_nutpie(
 \arguments{
 \item{model}{A `stanli_model`.}
 
-\item{chains, seed, samples}{Number of chains, seed, and post-warmup draws
-per chain.}
+\item{chains, seed, samples}{Number of chains, seed (`NULL` draws from R's
+RNG; an explicit integer leaves `.Random.seed` untouched), and
+post-warmup draws per chain.}
 
 \item{warmup}{Warmup draws per chain. `NULL` uses nutpie's default.}
 

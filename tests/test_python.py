@@ -1167,6 +1167,49 @@ def test_sample_seed_reaches_the_sampler():
     assert not np.array_equal(a.draws(), c.draws())
 
 
+def test_default_seed_is_random_and_leaves_global_rngs_untouched():
+    import random
+    random.seed(12345)
+    np.random.seed(12345)
+    py_before = random.getstate()
+    np_before = np.random.get_state()
+
+    td_src = (
+        "transformed data { real shift = normal_rng(0, 1); } "
+        "parameters { real x; } "
+        "model { x ~ normal(shift, 1); }"
+    )
+    m1 = stanli.Model(stan_code=td_src)
+    m2 = stanli.Model(stan_code=td_src)
+    assert isinstance(m1._seed, int) and 0 <= m1._seed < 2 ** 32
+    assert isinstance(m2._seed, int) and 0 <= m2._seed < 2 ** 32
+    assert m1._seed != m2._seed
+
+    m = _normal()
+    f1 = m.sample(chains=1, warmup=20, samples=20, refresh=0)
+    f2 = m.sample(chains=1, warmup=20, samples=20, refresh=0)
+    assert isinstance(f1.seed, int) and 0 <= f1.seed < 2 ** 32
+    assert isinstance(f2.seed, int) and 0 <= f2.seed < 2 ** 32
+    assert f1.seed != f2.seed
+    assert not np.array_equal(f1.draws(), f2.draws())
+
+    # Continuing a default-seeded fit preserves its resolved seed
+    more = m.sample(continue_from=f1, samples=10, refresh=0)
+    assert more.seed == f1.seed
+
+    o1 = m.optimize()
+    o2 = m.optimize()
+    assert isinstance(o1.seed, int) and 0 <= o1.seed < 2 ** 32
+    assert isinstance(o2.seed, int) and 0 <= o2.seed < 2 ** 32
+    assert o1.seed != o2.seed
+
+    assert random.getstate() == py_before
+    np_after = np.random.get_state()
+    assert np_after[0] == np_before[0]
+    assert np.array_equal(np_after[1], np_before[1])
+    assert np_after[2:] == np_before[2:]
+
+
 def test_summary_and_diagnostics():
     m = _es()
     fit = m.sample(chains=4, seed=4, warmup=300, samples=300, refresh=0)
@@ -1468,7 +1511,7 @@ def test_generated_quantities_differ_across_chains():
 
 def test_optimize_finds_a_mode_and_feeds_sample():
     m = _es()
-    r = m.optimize(seed=1)
+    r = m.optimize(seed=1, jacobian=True)
     # Every CSV column, the way one draw of sample() comes back.
     assert "mu" in r and "tau" in r and "theta[1]" in r
     assert r["theta"].shape == (8,)
@@ -1483,16 +1526,121 @@ def test_optimize_finds_a_mode_and_feeds_sample():
     assert fit.n_draws == 20
 
 
-def test_optimize_refuses_the_jacobian_free_form():
-    # CmdStan's default is jacobian=0; stanli cannot express it, and must
-    # say so rather than return the posterior mode under that name.
-    m = _es()
-    try:
-        m.optimize(seed=1, jacobian=False)
-    except NotImplementedError as e:
-        assert "Jacobian" in str(e)
-        return
-    raise AssertionError("expected NotImplementedError for jacobian=False")
+def test_optimize_with_and_without_the_jacobian():
+    # Optima in closed form. Without the Jacobian (CmdStan's default),
+    # sigma ~ gamma(3, 2) peaks at (3 - 1) / 2 = 1, where lp = -2, and the
+    # ordered o at (-1, 1). With it, log(sigma) and log(o[2] - o[1]) join
+    # the density: sigma = 3 / 2 and o = (-a, a), a = (1 + sqrt(3)) / 2.
+    m = stanli.Model(stan_code="""
+        parameters { real<lower=0> sigma; ordered[2] o; }
+        model { sigma ~ gamma(3, 2); o[1] ~ normal(-1, 1);
+                o[2] ~ normal(1, 1); }""")
+    mle = m.optimize(seed=2)
+    assert abs(mle["sigma"] - 1) < 1e-3, mle["sigma"]
+    assert abs(mle["o[1]"] + 1) < 1e-3 and abs(mle["o[2]"] - 1) < 1e-3
+    assert abs(mle.lp + 2) < 1e-6, mle.lp
+    # The model's own log density keeps the Jacobian at that point.
+    lp, _ = m.log_prob_grad(mle.unconstrained)
+    want = math.log(mle["sigma"]) + math.log(mle["o[2]"] - mle["o[1]"])
+    assert abs((lp - mle.lp) - want) < 1e-12, (lp, mle.lp, want)
+
+    a = (1 + math.sqrt(3)) / 2
+    mode = m.optimize(seed=2, jacobian=True)
+    assert abs(mode["sigma"] - 1.5) < 1e-3, mode["sigma"]
+    assert abs(mode["o[1]"] + a) < 1e-3 and abs(mode["o[2]"] - a) < 1e-3
+    # The compiled program without the Jacobian is kept: a second run
+    # gives the same point.
+    again = m.optimize(seed=2, jacobian=False)
+    assert (again.unconstrained == mle.unconstrained).all()
+
+    # A model without Jacobian terms has one optimum for both settings.
+    plain = stanli.Model(
+        stan_code="parameters { real x; } model { x ~ normal(3, 1); }")
+    assert (plain.optimize(seed=1, jacobian=False).unconstrained
+            == plain.optimize(seed=1, jacobian=True).unconstrained).all()
+
+
+def test_jacobian_statements_under_a_parameter_branch():
+    # jacobian += through the shipped compiler, in a loop and under an if
+    # whose condition is a parameter, so the lowerer has to keep both
+    # branches. Each branch adds log(s) = u, so the optima are the ones of
+    # the gamma(3, 2) test above: s = 1 without the Jacobian, 3 / 2 with it.
+    m = stanli.Model(stan_code="""
+        parameters { real u; }
+        transformed parameters {
+          real<lower=0> s = exp(u);
+          for (k in 1:2) {
+            if (u > 0) jacobian += 0.5 * u;
+            else jacobian += 0.5 * log(s);
+          }
+        }
+        model { s ~ gamma(3, 2); }""")
+    mle = m.optimize(seed=4)
+    assert abs(mle["s"] - 1) < 1e-3, mle["s"]
+    assert abs(mle.lp + 2) < 1e-6, mle.lp
+    lp, _ = m.log_prob_grad(mle.unconstrained)
+    assert abs((lp - mle.lp) - mle.unconstrained[0]) < 1e-12, (lp, mle.lp)
+    # Each branch on its own: lp - (2u - 2 exp(u)) is the Jacobian, u.
+    for u in (-1.0, 1.0):
+        lp, _ = m.log_prob_grad(np.array([u]))
+        assert abs(lp - (2 * u - 2 * math.exp(u)) - u) < 1e-12, (u, lp)
+    mode = m.optimize(seed=4, jacobian=True)
+    assert abs(mode["s"] - 1.5) < 1e-3, mode["s"]
+    assert abs(mode.lp - (3 * math.log(1.5) - 3)) < 1e-6, mode.lp
+
+
+def test_target_without_the_jacobian():
+    # target() reads the Jacobian terms only when they are in. With them,
+    # target() = log(s) here, so lp = 4 log(s) - 2 s peaks at s = 2;
+    # without them it is 0 and lp = 2 log(s) - 2 s peaks at s = 1.
+    m = stanli.Model(stan_code="""
+        parameters { real<lower=0> s; }
+        model { real t = target(); s ~ gamma(3, 2); target += t; }""")
+    mle = m.optimize(seed=5)
+    assert abs(mle["s"] - 1) < 1e-3, mle["s"]
+    assert abs(mle.lp + 2) < 1e-6, mle.lp
+    mode = m.optimize(seed=5, jacobian=True)
+    assert abs(mode["s"] - 2) < 1e-3, mode["s"]
+    assert abs(mode.lp - (4 * math.log(2) - 4)) < 1e-6, mode.lp
+
+
+def test_reduce_sum_without_the_jacobian():
+    # y ~ normal(0, sigma) through reduce_sum, with N large enough that
+    # threads_per_chain = 2 keeps the reduction (the static work estimate
+    # is about 7 times the 60 us that two chunks need), so the program
+    # without the Jacobian runs it on the model's team. The sum is scaled
+    # by 1 / 10000, so the log(sigma) Jacobian term counts: sigma^2 peaks at
+    # S / N without it and at S / (N - 10000) with it, S = sum(y^2).
+    source = """
+        functions {
+          real part(array[] real y, int first, int last, real sigma) {
+            return normal_lpdf(y | 0, sigma);
+          }
+        }
+        data { int N; array[N] real y; }
+        parameters { real<lower=0> sigma; }
+        model { target += reduce_sum(part, y, 1000, sigma) / 10000; }"""
+    y = np.linspace(-1, 2, 100000)
+    data = {"N": len(y), "y": y.tolist()}
+    s = float(np.sum(y * y))
+    models = [stanli.Model(stan_code=source, data=data)]
+    if stanli.thread_safe():
+        models.append(stanli.Model(stan_code=source, data=data,
+                                   threads_per_chain=2))
+        assert models[1].reduce_sum_count == 1, models[1].reduce_sum_fallbacks
+    results = []
+    for m in models:
+        mle = m.optimize(seed=6)
+        mode = m.optimize(seed=6, jacobian=True)
+        want = math.sqrt(s / len(y))
+        assert abs(mle["sigma"] - want) < 1e-3, (mle["sigma"], want)
+        want = math.sqrt(s / (len(y) - 10000))
+        assert abs(mode["sigma"] - want) < 1e-3, (mode["sigma"], want)
+        results.append((mle.unconstrained, mode.unconstrained))
+    # The partition does not depend on the thread count, so the threaded
+    # model reaches the same points.
+    for a, b in zip(results[0], results[-1]):
+        np.testing.assert_array_equal(a, b)
 
 
 def test_wrong_size_raises():
@@ -2268,7 +2416,7 @@ def test_sample_rejects_bad_counts_with_clear_messages():
 
 
 def test_sample_rejects_bad_seed_and_wrong_types():
-    for seed in ("a", None, 1.5, -1, True, [1]):
+    for seed in ("a", 1.5, -1, True, [1]):
         _bad_sample_argument(ValueError, "seed must be an integer >= 0",
                              seed=seed)
     _bad_sample_argument(ValueError, "seed must be at most 4294967295",

@@ -247,7 +247,7 @@ model.unconstrain({"mu": 0.5})      # constrained values -> unconstrained vector
 lp, grad = model.log_prob_grad(q)   # log density and gradient at q
 lp, grad, hess = model.log_prob_hessian(q)   # and the (n, n) Hessian at q
 
-fit = model.sample(chains=4, seed=1, warmup=1000, samples=1000, delta=0.8,
+fit = model.sample(chains=4, seed=None, warmup=1000, samples=1000, delta=0.8,
                    max_depth=10, thin=1, save_warmup=False, inits=None,
                    init_radius=2.0, pathfinder_init=None,
                    parallel_chains=None, refresh=100, show_messages=True,
@@ -258,7 +258,8 @@ fit["theta[1]"]                     # one column, chains concatenated
 fit["lp__"]                         # sampler columns by name too
 fit.summary(); fit.diagnose(); fit.to_arviz()
 
-r = model.optimize(seed=1, iter=2000, init=None, init_radius=2.0)
+r = model.optimize(seed=None, iter=2000, jacobian=False, init=None,
+                   init_radius=2.0)
 
 f = stanli.Function("name", stan_file="functions.stan")
 mir = stanli.stan_to_mir(src, include_paths=None)
@@ -293,9 +294,11 @@ wheel embedded the compiler shipped a `stanli-compile.exe` helper instead.
 
 ## Limits
 
-- `optimize(jacobian=False)`, CmdStan's default penalized maximum likelihood,
-  raises an error. The change-of-variables Jacobian is part of the compiled
-  graph, so `optimize()` always returns the posterior mode.
+- `optimize()` defaults to `jacobian=False`, the penalized maximum
+  likelihood (matching CmdStan and cmdstanpy); pass `jacobian=True` for
+  the posterior mode of the unconstrained parameters. The first
+  `jacobian=False` call compiles the model's log density again without
+  the Jacobian terms.
 - Standalone Pathfinder, ADVI, Laplace and fixed-parameter sampling are in the
   R package only.
 - Standalone generated quantities over an earlier fit's draws are not

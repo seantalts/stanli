@@ -26,6 +26,7 @@ CASE_FIELDS = frozenset({
     "census_reason",
     "numeric_policy",
     "divergent_points",
+    "expected_refusal",
 })
 
 
@@ -48,6 +49,7 @@ class ConstructCase:
     data_sha256: str
     divergent_points: Mapping[int, str] = dataclasses.field(
         default_factory=dict)
+    expected_refusal: Optional[str] = None
 
     @property
     def case_id(self) -> str:
@@ -81,6 +83,7 @@ class ConstructCase:
             "numeric_policy": self.numeric_policy,
             "divergent_points": {str(index): cause for index, cause
                                  in sorted(self.divergent_points.items())},
+            "expected_refusal": self.expected_refusal,
             "source_sha256": self.source_sha256,
             "data_sha256": self.data_sha256,
         }
@@ -260,6 +263,28 @@ def load_construct_catalog(path: pathlib.Path,
             raise CatalogError(
                 f"construct case {case_id}: divergent_points requires a "
                 "numeric or write_array gate")
+        expected_refusal = (str(row["expected_refusal"]).strip()
+                            if row.get("expected_refusal") is not None else None)
+        if expected_refusal == "":
+            raise CatalogError(
+                f"construct case {case_id}: expected_refusal must not be empty")
+        if expected_refusal is not None and gate != "compile_refusal":
+            raise CatalogError(
+                f"construct case {case_id}: expected_refusal requires "
+                "compile_refusal gate")
+        if gate == "compile_refusal":
+            # Without the message any refusal would match, a bad_alloc or a
+            # stack limit included; without the phase a refusal in the
+            # wrong place would.
+            if expected_refusal is None:
+                raise CatalogError(
+                    f"construct case {case_id}: compile_refusal requires "
+                    "expected_refusal")
+            if expected_accept or phase not in {"compile", "construction"}:
+                raise CatalogError(
+                    f"construct case {case_id}: compile_refusal requires "
+                    "expected_accept = false and expected_phase \"compile\" "
+                    "or \"construction\"")
         if gate in {"numeric", "write_array", "semantic"} \
                 and not points and not profile:
             raise CatalogError(
@@ -283,7 +308,7 @@ def load_construct_catalog(path: pathlib.Path,
         cases.append(ConstructCase(
             case_id, category, description, source_path, data_path, gate,
             expected_accept, phase, exception, points, profile, census_reason,
-            numeric_policy, source_sha, data_sha, divergent))
+            numeric_policy, source_sha, data_sha, divergent, expected_refusal))
     ids = [case.id for case in cases]
     duplicates = sorted(case_id for case_id in set(ids)
                         if ids.count(case_id) > 1)

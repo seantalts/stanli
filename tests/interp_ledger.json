@@ -236,6 +236,7 @@
   "cause": "a fixture that its C++ test runs with other data or expects to fail: at these points both sides fail the same way",
   "models": [
    "fixtures/algebra_tol_controls",
+   "fixtures/jac_reject",
    "fixtures/region_map_calldomain",
    "fixtures/region_map_native_domain",
    "fixtures/region_map_oob",

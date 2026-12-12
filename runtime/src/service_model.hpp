@@ -13,7 +13,8 @@
 //   3. write_array(include_gq = false) draws nothing. random_var_context
 //      calls it while initializing, before the first real draw.
 //
-// propto and jacobian stay ignored, exactly as in ExecutorModel.
+// propto and jacobian stay ignored, exactly as in ExecutorModel: the
+// executor's program already has the Jacobian terms in or out.
 #ifndef STANLI_SERVICE_MODEL_HPP
 #define STANLI_SERVICE_MODEL_HPP
 

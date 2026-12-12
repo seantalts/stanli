@@ -887,9 +887,13 @@ typedef struct {
   uint32_t seed;
   int chain_id;
   int iter;
-  int jacobian; /* include the change-of-variables Jacobian, making
-                 * this the posterior MODE rather than the penalized
-                 * maximum likelihood. CmdStan defaults it off. */
+  int jacobian; /* 1 includes the change-of-variables Jacobian, making
+                 * this the posterior MODE of the unconstrained parameters;
+                 * 0 leaves it out, making it the penalized maximum
+                 * likelihood. CmdStan defaults it off;
+                 * stanli_optimize_opts_init sets 1. The first run with 0
+                 * compiles the model's log density again without the Jacobian,
+                 * once per model, when the model has any Jacobian term. */
   double init_alpha;
   double tol_obj;
   double tol_rel_obj;
@@ -901,12 +905,11 @@ typedef struct {
   const double* init; /* unconstrained, or null for a random start */
 } stanli_optimize_opts;
 
-/* CmdStan's defaults. Call before setting fields, for the same reason
- * stanli_sample_opts_init exists. */
+/* CmdStan's defaults, except jacobian = 1. Call before setting fields, for
+ * the same reason stanli_sample_opts_init exists. */
 void stanli_optimize_opts_init(stanli_optimize_opts* o);
 /* chain_id, iter >= 1, history_size >= 1, init_alpha and the five tolerances
- * > 0, init_radius. jacobian = 0 passes the check and is refused by the run,
- * because stanli cannot compute it. */
+ * > 0, init_radius. */
 int stanli_optimize_opts_check(const stanli_optimize_opts* o, char* err,
                                size_t err_len);
 
@@ -1125,7 +1128,8 @@ int stanli_fixed_param(stanli_model* m, const stanli_fixed_param_opts* opts,
 typedef struct {
   uint32_t seed;
   int draws;
-  int jacobian;     /* must be 1, for the reason stanli_optimize's must */
+  int jacobian;     /* as stanli_optimize_opts.jacobian; the mode should come
+                     * from an optimize run with the same setting */
   int calculate_lp; /* 0 leaves lp as NaN and saves an evaluation per draw */
   int refresh;
 } stanli_laplace_opts;
@@ -1136,10 +1140,10 @@ void stanli_laplace_opts_init(stanli_laplace_opts* o);
 int stanli_laplace_opts_check(const stanli_laplace_opts* o, char* err,
                               size_t err_len);
 /* `mode` is n_unconstrained doubles, normally stanli_optimize's
- * `unconstrained` from a run with jacobian = 1. `values` holds opts->draws
- * rows. `lp` and `lp_approx`, each opts->draws doubles or null, receive the
- * model's log density at each draw and the approximation's unnormalized log
- * density (CmdStan's log_p__ and log_q__). */
+ * `unconstrained` from a run with the same jacobian setting. `values` holds
+ * opts->draws rows. `lp` and `lp_approx`, each opts->draws doubles or null,
+ * receive the model's log density at each draw and the approximation's
+ * unnormalized log density (CmdStan's log_p__ and log_q__). */
 int stanli_laplace_sample(stanli_model* m, const stanli_laplace_opts* opts,
                           const double* mode, double* values, double* lp,
                           double* lp_approx, stanli_log_cb log, void* log_user,

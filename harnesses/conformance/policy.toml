@@ -138,3 +138,109 @@ id = "beta-probe-cancellation"
 reason = "The probe's two beta_lpdf terms cancel; against 80-digit values both summation orders carry tens of ULP of rounding and neither is closer at every point."
 name_regex = "^beta_lpdf$"
 abs_tol = 1e-15
+
+# The densities and CDFs that runtime/stdlib implements (the STANLI_STDLIB_*
+# lists in optable.hpp; tests/test_conformance.py keeps this list equal to
+# them) compute their partials with StanLIR arithmetic, not Stan Math's
+# templates. Where a gradient entry is near zero, a different order of the
+# same terms moves it by more than 10 ULP of a tiny number. All 754
+# mismatches of the nightly run 48987939296 were such lanes, at most
+# 9.71e-17 apart; 1e-15 leaves ten times that. max_ulp keeps the default
+# 10-ULP gate as well, and for a value of magnitude 0.5 or more 10 ULP is
+# already at least 1e-15, so the gate is no looser there. A larger difference goes to the 80-digit
+# arbitration (mpmath_arbitrate.py), which passes it only when stanli meets
+# the default-tier contract. beta_lpdf and neg_binomial_2_lpmf keep their
+# own gates above.
+[[numeric_gate]]
+id = "stdlib-density-instantiation-drift"
+reason = "runtime/stdlib densities and CDFs order their partials' terms differently from Stan Math; near-zero gradient entries move by up to 9.71e-17."
+names = [
+  "bernoulli_logit_lpmf",
+  "bernoulli_lpmf",
+  "beta_binomial_lpmf",
+  "beta_neg_binomial_lpmf",
+  "beta_proportion_lpdf",
+  "binomial_logit_lpmf",
+  "binomial_lpmf",
+  "cauchy_cdf",
+  "cauchy_lccdf",
+  "cauchy_lcdf",
+  "cauchy_lpdf",
+  "chi_square_lpdf",
+  "double_exponential_cdf",
+  "double_exponential_lccdf",
+  "double_exponential_lcdf",
+  "double_exponential_lpdf",
+  "exp_mod_normal_cdf",
+  "exp_mod_normal_lccdf",
+  "exp_mod_normal_lcdf",
+  "exp_mod_normal_lpdf",
+  "exponential_cdf",
+  "exponential_lccdf",
+  "exponential_lcdf",
+  "exponential_lpdf",
+  "frechet_cdf",
+  "frechet_lccdf",
+  "frechet_lcdf",
+  "frechet_lpdf",
+  "gamma_lpdf",
+  "gumbel_cdf",
+  "gumbel_lccdf",
+  "gumbel_lcdf",
+  "gumbel_lpdf",
+  "inv_chi_square_lpdf",
+  "inv_gamma_lpdf",
+  "logistic_cdf",
+  "logistic_lccdf",
+  "logistic_lcdf",
+  "logistic_lpdf",
+  "loglogistic_cdf",
+  "loglogistic_lpdf",
+  "lognormal_cdf",
+  "lognormal_lccdf",
+  "lognormal_lcdf",
+  "lognormal_lpdf",
+  "neg_binomial_2_log_lpmf",
+  "neg_binomial_lpmf",
+  "normal_cdf",
+  "normal_lccdf",
+  "normal_lcdf",
+  "normal_lpdf",
+  "pareto_cdf",
+  "pareto_lccdf",
+  "pareto_lcdf",
+  "pareto_lpdf",
+  "pareto_type_2_cdf",
+  "pareto_type_2_lccdf",
+  "pareto_type_2_lcdf",
+  "pareto_type_2_lpdf",
+  "poisson_log_lpmf",
+  "poisson_lpmf",
+  "rayleigh_cdf",
+  "rayleigh_lccdf",
+  "rayleigh_lcdf",
+  "rayleigh_lpdf",
+  "scaled_inv_chi_square_lpdf",
+  "skew_double_exponential_cdf",
+  "skew_double_exponential_lccdf",
+  "skew_double_exponential_lcdf",
+  "skew_double_exponential_lpdf",
+  "skew_normal_lpdf",
+  "std_normal_cdf",
+  "std_normal_lccdf",
+  "std_normal_lcdf",
+  "std_normal_lpdf",
+  "student_t_lpdf",
+  "uniform_cdf",
+  "uniform_lccdf",
+  "uniform_lcdf",
+  "uniform_lpdf",
+  "von_mises_lpdf",
+  "weibull_cdf",
+  "weibull_lccdf",
+  "weibull_lcdf",
+  "weibull_lpdf",
+  "yule_simon_lpmf",
+]
+max_ulp = 10
+abs_tol = 1e-15

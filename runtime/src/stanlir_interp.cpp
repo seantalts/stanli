@@ -233,6 +233,7 @@ double table_value(uint32_t opcode, double x) {
   case code:                                                    \
     return (VAL);
     STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_VALUE)
+    STANLI_INTERNAL_UNARY_LIST(STANLI_IR_TABLE_VALUE)
 #undef STANLI_IR_TABLE_VALUE
     default:
       break;
@@ -249,6 +250,7 @@ bool is_table_unary(uint32_t opcode) {
   switch (opcode) {
 #define STANLI_IR_TABLE_CASE(code, name, VAL, DELTA, TOPOLOGY) case code:
     STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_CASE)
+    STANLI_INTERNAL_UNARY_LIST(STANLI_IR_TABLE_CASE)
 #undef STANLI_IR_TABLE_CASE
     return true;
     default:
@@ -265,6 +267,7 @@ void table_pullback(uint32_t opcode, double x, double y, double seed,
       acc += UnaryRule<code>::delta(x, y, seed);                   \
     return;
     STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_PULLBACK)
+    STANLI_INTERNAL_UNARY_LIST(STANLI_IR_TABLE_PULLBACK)
 #undef STANLI_IR_TABLE_PULLBACK
     default:
       break;
@@ -6156,10 +6159,64 @@ struct InterpRunner::VmCache {
 // ---------------------------------------------------------------------------
 // InterpRunner
 
+SiteStorage::SiteStorage(const Module& m) {
+  ctxs_.resize(m.sites.size() + kernel_call_ops(m));
+  states_.resize(m.sites.size());
+  state_ptrs_.assign(m.sites.size(), nullptr);
+  for (size_t k = 0; k < m.sites.size(); ++k) {
+    const KernelSite& s = m.sites[k];
+    site_fns_.push_back(reinterpret_cast<const void*>(s.forward));
+    site_fns_.push_back(reinterpret_cast<const void*>(s.backward));
+    if (s.make_state) {
+      // The Op and slot lengths that make_state sizes its state from.
+      stanli::Op op;
+      op.opcode = s.opcode;
+      op.variant = s.variant;
+      op.n_in = s.n_in;
+      op.out = s.n_in;
+      op.idata = s.idata.empty() ? nullptr : s.idata.data();
+      op.n_idata = (int64_t)s.idata.size();
+      op.udata = s.udata.get();
+      std::vector<Slot> slots((size_t)s.n_in + 1);
+      for (int j = 0; j < s.n_in; ++j) {
+        op.in[j] = j;
+        slots[(size_t)j].len = s.in_len[(size_t)j];
+      }
+      slots.back().len = s.out_len;
+      states_[k].reset(s.make_state(op, slots.data()));
+      state_ptrs_[k] = states_[k].get();
+    }
+  }
+}
+
+void SiteStorage::bind(const Module& m, IrFrame& frame, EvalState& eval) {
+  frame.data = m.data_pool.empty() ? nullptr : m.data_pool.data();
+  frame.pool = m.pool.data();
+  frame.ctxs = ctxs_.data();
+  frame.n_ctxs = (int64_t)ctxs_.size();
+  frame.fns = stanli_jit_default_fns();
+  frame.site_fns = site_fns_.data();
+  frame.eval_state = &eval;
+  frame.states = state_ptrs_.data();
+  frame.module = &m;
+}
+
+namespace {
+// `m`, after checking (under STANLI_VERIFY_IR) that it is at IrStage::Core,
+// before anything is built from it.
+const Module& verified_core(const Module& m) {
+  assert_module_valid(m, IrStage::Core, "InterpRunner");
+  return m;
+}
+}  // namespace
+
 InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
-                           uint32_t wa_fn, bool verify_core)
-    : m_(m), ad_(ad), lp_fn_(logprob_fn), wa_fn_(wa_fn) {
-  if (verify_core) assert_module_valid(m_, IrStage::Core, "InterpRunner");
+                           uint32_t wa_fn)
+    : m_(verified_core(m)),
+      ad_(ad),
+      lp_fn_(logprob_fn),
+      wa_fn_(wa_fn),
+      sites_(m) {
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before running");
   vals_.assign((size_t)m.n_vals, 0.0);
@@ -6189,47 +6246,12 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     param_vals_ = values(m.functions[io_fn].params);
     result_vals_ = values(m.functions[io_fn].results);
   }
-  ctxs_.resize(m.sites.size() + kernel_call_ops(m));
-  states_.resize(m.sites.size());
-  state_ptrs_.assign(m.sites.size(), nullptr);
-  for (size_t k = 0; k < m.sites.size(); ++k) {
-    const KernelSite& s = m.sites[k];
-    site_fns_.push_back(reinterpret_cast<const void*>(s.forward));
-    site_fns_.push_back(reinterpret_cast<const void*>(s.backward));
-    if (s.make_state) {
-      // The Op and slot lengths that make_state sizes its state from.
-      stanli::Op op;
-      op.opcode = s.opcode;
-      op.variant = s.variant;
-      op.n_in = s.n_in;
-      op.out = s.n_in;
-      op.idata = s.idata.empty() ? nullptr : s.idata.data();
-      op.n_idata = (int64_t)s.idata.size();
-      op.udata = s.udata.get();
-      std::vector<Slot> slots((size_t)s.n_in + 1);
-      for (int j = 0; j < s.n_in; ++j) {
-        op.in[j] = j;
-        slots[(size_t)j].len = s.in_len[(size_t)j];
-      }
-      slots.back().len = s.out_len;
-      states_[k].reset(s.make_state(op, slots.data()));
-      state_ptrs_[k] = states_[k].get();
-    }
-  }
   frame_.vals = vals_.data();
   frame_.n_vals = (int64_t)vals_.size();
   frame_.adj = adj_.data();
   frame_.n_adj = (int64_t)adj_.size();
-  frame_.data = m.data_pool.empty() ? nullptr : m.data_pool.data();
-  frame_.pool = m.pool.data();
-  frame_.ctxs = ctxs_.data();
-  frame_.n_ctxs = (int64_t)ctxs_.size();
-  frame_.fns = stanli_jit_default_fns();
-  frame_.site_fns = site_fns_.data();
-  frame_.eval_state = &eval_;
+  sites_.bind(m, frame_, eval_);
   frame_.multi_sweep = ad.bwd_fn != kNone && m.functions[ad.bwd_fn].multi_sweep;
-  frame_.states = state_ptrs_.data();
-  frame_.module = &m;
   std::vector<uint8_t> skip = fill_once_ops(m);
   if (!skip.empty()) {
     prefill_ = std::make_shared<Prefill>();
@@ -6258,8 +6280,7 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     fill_args();
   }
   const char* ref_env = std::getenv("STANLI_INTERP_REF");
-  use_ref_interp_ =
-      !verify_core || (ref_env && ref_env[0] != '\0' && ref_env[0] != '0');
+  use_ref_interp_ = ref_env && ref_env[0] != '\0' && ref_env[0] != '0';
 }
 
 int64_t InterpRunner::n_params() const {

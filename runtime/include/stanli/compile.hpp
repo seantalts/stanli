@@ -345,6 +345,9 @@ struct CompileOptions {
   // ir::PassOptions::cse_regroup, for tools/stdlib_emit's lowering (through
   // execution_manifest --program --cse-regroup); models leave it off.
   bool cse_regroup = false;
+  // Lower internal stdlib primitives (e.g. scalar std_normal_lcdf) directly
+  // to UnaryOp::Table without domain checks, for tools/stdlib_emit.
+  bool stdlib_emit_primitives = false;
   // Lets the accelerated BLAS calls of this model use Accelerate's own
   // threads while the chains leave cores free; results can then differ by
   // rounding. Does nothing in a build without STANLI_ACCELERATE. See
@@ -366,6 +369,10 @@ struct CompileOptions {
   // Auto leaves the choice to STANLI_PARALLEL_WA: 1 or force is Force, auto
   // or empty is Auto, anything else is Off.
   ParallelWriteArray parallel_write_array = ParallelWriteArray::Auto;
+  // CmdStan's jacobian flag for log_prob (ir::MirIslandOptions::
+  // include_jacobian). False lowers log_prob alone: write_array does not
+  // depend on it, so the model's other compile provides that program.
+  bool include_jacobian = true;
 };
 CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
                             unsigned seed = 1);

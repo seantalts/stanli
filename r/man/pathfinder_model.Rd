@@ -6,7 +6,7 @@
 \usage{
 pathfinder_model(
   model,
-  seed = 1,
+  seed = NULL,
   num_paths = 1,
   draws = 1000,
   max_lbfgs_iters = 1000,
@@ -27,7 +27,8 @@ pathfinder_model(
 \arguments{
 \item{model}{A `stanli_model`.}
 
-\item{seed}{Seed.}
+\item{seed}{Optional integer seed, or `NULL` (default) to draw one from
+R's RNG.}
 
 \item{num_paths}{Must be 1. Multi-path Pathfinder, which runs several
 paths and resamples their draws by importance, is not available in this

@@ -8,7 +8,7 @@ laplace_whiten(
   model,
   latent = NULL,
   init = NULL,
-  seed = 1,
+  seed = NULL,
   max_outer = 60L,
   inner_iter = 2000L,
   pattern_tolerance = 1e-06,
@@ -26,7 +26,8 @@ laplace_whiten(
 
 \item{init}{An unconstrained starting point that replaces Pathfinder.}
 
-\item{seed}{Seed for Pathfinder, for the model and for the pattern probes.}
+\item{seed}{Seed for Pathfinder, for the model and for the pattern probes,
+or `NULL` (default) to draw one from R's RNG.}
 
 \item{max_outer, inner_iter}{L-BFGS iteration limits for `theta` and `u`.}
 

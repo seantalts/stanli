@@ -189,7 +189,7 @@ model:
 vi <- variational_model(m, algorithm = "meanfield")  # or "fullrank": ADVI
 pf <- pathfinder_model(m)                            # single-path Pathfinder
 la <- laplace_model(m)                               # normal at the posterior mode
-op <- optimize_model(m)                              # L-BFGS posterior mode
+op <- optimize_model(m)                              # L-BFGS mode (jacobian = FALSE)
 gq <- sample_model(m, fixed_param = TRUE)            # only generated quantities move
 fit <- sample_model(m, pathfinder_init = list())     # NUTS started from Pathfinder
 ```
@@ -402,9 +402,10 @@ What does not work:
 - Models compiled ahead of time inside other packages, such as rstanarm, RBesT,
   OncoBayes2 and prophet. They call their own compiled models and never call
   `sampling()` on Stan code.
-- `rstan::optimizing()`. stanli's log density always includes the
-  change-of-variables Jacobian, so the result would differ from rstan's mode.
-  The call gives an error that points you to `optimize_model()`.
+- `rstan::optimizing()` with `hessian = TRUE`, `draws` above 0, an
+  `algorithm` other than `"LBFGS"`, or the optimizer's tolerances. Plain
+  `optimizing()` works: it returns the penalized maximum likelihood, as
+  rstan does.
 - `vb()` with `importance_resampling = TRUE` or `keep_every` other than 1.
 
 `as_stanfit(fit, plain = TRUE)` returns an object of class exactly `stanfit`
@@ -433,7 +434,8 @@ fit <- sample_model(m, chains = 4, seed = 1, warmup = 1000, samples = 1000,
                     metric = "diag_e", inv_metric = NULL, step_size = NULL,
                     adapt_engaged = NULL, adapt_metric = TRUE,
                     show_messages = TRUE)
-optimize_model(m, seed = 1, iter = 2000, init = NULL, init_radius = 2)
+optimize_model(m, seed = NULL, iter = 2000, init = NULL, init_radius = 2,
+               jacobian = FALSE)
 variational_model(m, algorithm = "meanfield", iter = 10000, draws = 1000, ...)
 pathfinder_model(m, draws = 1000, ...)
 laplace_model(m, mode = NULL, draws = 1000, ...)
@@ -476,9 +478,11 @@ when V8 is not installed. webR uses that build too.
 
 ## Limits
 
-- `optimize_model()` and `laplace_model()` always include the Jacobian.
-  CmdStan's `optimize` default, `jacobian = 0` (penalized maximum likelihood),
-  is not available because the Jacobian is part of the compiled graph.
+- `optimize_model()` defaults to `jacobian = FALSE` (penalized maximum
+  likelihood, matching CmdStan and cmdstanr); pass `jacobian = TRUE` for the
+  unconstrained posterior mode. `laplace_model()` defaults to
+  `jacobian = TRUE`. The first `jacobian = FALSE` call compiles the model's
+  log density again without the Jacobian terms.
 - `pathfinder_model()` runs a single path. Multi-path Pathfinder, cmdstanr's
   default, is not available: Stan 2.40's multi-path service reads past the end
   of an array while it resamples. `num_paths` above 1 is an error, and a

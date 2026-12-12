@@ -335,5 +335,26 @@ def main():
     return 1 if failed else 0
 
 
+def test_default_seed_is_random_and_recorded():
+    import random
+    random.seed(12345)
+    np.random.seed(12345)
+    py_before = random.getstate()
+    np_before = np.random.get_state()
+
+    m = centred()
+    _, r1 = stanli.laplace_whiten(m, latent=["alpha"])
+    _, r2 = stanli.laplace_whiten(m, latent=["alpha"])
+    assert isinstance(r1.seed, int) and 0 <= r1.seed < 2 ** 32
+    assert isinstance(r2.seed, int) and 0 <= r2.seed < 2 ** 32
+    assert r1.seed != r2.seed
+
+    assert random.getstate() == py_before
+    np_after = np.random.get_state()
+    assert np_after[0] == np_before[0]
+    assert np.array_equal(np_after[1], np_before[1])
+    assert np_after[2:] == np_before[2:]
+
+
 if __name__ == "__main__":
     sys.exit(main())

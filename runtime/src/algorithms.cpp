@@ -1,4 +1,5 @@
 #include <stanli/algorithms.hpp>
+#include <stanli/estimate.hpp>
 
 #include "service_model.hpp"
 
@@ -49,10 +50,8 @@ AlgorithmResult run_fixed_param(Executor& ex, const AlgorithmHost& host,
 AlgorithmResult run_laplace(Executor& ex, const AlgorithmHost& host,
                             const double* mode, const LaplaceConfig& cfg) {
   AlgorithmResult out;
-  if (refuse(out, !cfg.jacobian,
-             "laplace without the Jacobian is not available: stanli folds "
-             "the Jacobian terms into the graph at lowering time. Pass "
-             "jacobian = true with a mode found the same way.") ||
+  if (refuse(out, !ex.model().has_jacobian_setting(cfg.jacobian),
+             jacobian_mismatch("laplace", cfg.jacobian).c_str()) ||
       refuse(out, mode == nullptr, "laplace needs a mode"))
     return out;
 
@@ -66,6 +65,8 @@ AlgorithmResult run_laplace(Executor& ex, const AlgorithmHost& host,
       Eigen::Map<const Eigen::VectorXd>(mode, (Eigen::Index)ex.n_params());
 
   detail::run_service(out, logger, "laplace", [&] {
+    // ServiceModel ignores the jacobian template flag: the executor's
+    // program, checked above, decides whether the Jacobian is in.
     return stan::services::laplace_sample<true>(
         model, theta, cfg.draws, cfg.calculate_lp, cfg.seed, cfg.refresh,
         interrupt, logger, rows, hessian_writer);

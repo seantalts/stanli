@@ -76,18 +76,27 @@ def cstr(s):
 
 # ---------------------------------------------------------------- the table
 
-_OP_LGAMMA_AUX = None
+# Opcode names by number, from the build that lowers the families. A
+# program holds a table row's opcode as a number; the generated C++ names
+# it, so that it stays right when opcodes are renumbered.
+_OPCODE_NAMES = {}
+
+
+def opcode_name(number):
+    name = _OPCODE_NAMES.get(number)
+    if name is None:
+        die(f"opcode {number} is not in the --stdlib-table listing")
+    return name
 
 
 def read_table(manifest):
-    global _OP_LGAMMA_AUX
     out = subprocess.run([str(manifest), "--stdlib-table"], check=True,
                          capture_output=True, text=True).stdout
     table, bounds = {}, []
     for line in out.splitlines():
-        mo = re.match(r'opcode OP_LGAMMA=(\d+)$', line)
+        mo = re.match(r'opcode (OP_\w+)=(\d+)$', line)
         if mo:
-            _OP_LGAMMA_AUX = int(mo.group(1))
+            _OPCODE_NAMES[int(mo.group(2))] = mo.group(1)
             continue
         b = re.match(r'bound (\w+) check=(\d+) format=(\w+)$', line)
         if b:
@@ -230,7 +239,8 @@ def lower(fam, extra, body, params, data, env):
     # --cse-regroup: a value that two terms share has one pullback with
     # the summed seed (a density's grouping is its own, not CmdStan's).
     text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
-                           "--messages", "--cse-regroup"],
+                           "--messages", "--cse-regroup",
+                           "--stdlib-primitives"],
                           check=True, capture_output=True, text=True).stdout
     return parse_program(text[:text.find("program write_array")])
 
@@ -354,7 +364,7 @@ def value_op(op, V):
     k, ins, o = op["kind"], op["ins"], (op["outs"][0] if op["outs"] else None)
     if k == "Unary" and op["sub"] == TABLE:
         # A row of the scalar unary table, its opcode known here: inlined.
-        opc = op["opc"] or f"{op['aux']}u"
+        opc = op["opc"] or opcode_name(op["aux"])
         return f"const double v{o} = ir::table_value_of<{opc}>({V(ins[0])});"
     if k == "Unary":
         return (f"const double v{o} = ir::unary_value_of<(ir::UnaryOp){op['sub']}>("
@@ -847,7 +857,7 @@ def block_op(op, consts, preat=None):
     preat = preat or {}
     k, sub, ins = op["kind"], op["sub"], op["ins"]
     if k == "Unary" and ins[0] not in consts and ins[0] not in preat:
-        if sub == TABLE and (_OP_LGAMMA_AUX is not None and op["aux"] == _OP_LGAMMA_AUX):
+        if sub == TABLE and (op.get("opc") or _OPCODE_NAMES.get(op["aux"])) == "OP_LGAMMA":
             return ("block_lgamma", (ins[0],))
         fn = _ir_ops.resolve_block_cpp_fn(
             "Unary", sub, op["aux"], op["flags"], check_may_throw_for_log1p=False)
@@ -960,7 +970,7 @@ def emit_bwd_ops(el, V, prog):
         elif sub == 9:                        # UnaryRule (dst, x, y, seed)
             dst, x, y, seed = ins
             if (op["aux"] & 0xFFFF) == TABLE:
-                grad.append(f"ir::table_pullback_of<{op['aux'] >> 16}u>("
+                grad.append(f"ir::table_pullback_of<{opcode_name(op['aux'] >> 16)}>("
                             f"{V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
             elif (op["aux"] & 0xFFFF) in TABLE_ROWS:
                 grad.append(f"ir::table_pullback_of<{TABLE_ROWS[op['aux'] & 0xFFFF]}>("
@@ -1264,7 +1274,8 @@ def emit_inline_block(ops, argat, prog, fam, ind, sink, outer_used=None,
             continue
         may_throw = "kMayThrow" if (op["flags"] & 2) else "0u"
         if k == "Unary":
-            aux_expr = op["opc"] if (op["sub"] == TABLE and op["opc"]) else f"{op['aux']}u"
+            aux_expr = (op["opc"] or opcode_name(op["aux"])) if op["sub"] == TABLE \
+                else f"{op['aux']}u"
             sink.append(
                 f"{ind}const ValueId v{o} = inline_unary(b, (UnaryOp){op['sub']}, "
                 f"{V(ins[0])}, {aux_expr}, {op['law']}u, {may_throw});")
@@ -1940,7 +1951,8 @@ def emit_family_core(fam, env, n_elems=128, int_data=None, fn_name=None):
                     else [i % 2 for i in range(n_elems)])
     dj.write_text(json.dumps(d))
     text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
-                           "--messages", "--cse-regroup", "--adj-cells"],
+                           "--messages", "--cse-regroup", "--adj-cells",
+                           "--stdlib-primitives"],
                           check=True, capture_output=True, text=True).stdout
     return core_cpp_printer.print_core_cpp(
         text, fn_name=fn_name or f"core_{fam['name']}")

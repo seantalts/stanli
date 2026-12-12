@@ -46,8 +46,9 @@
 #' [sample_model()], and the fit's `model` is the model built under it.
 #'
 #' @param model A `stanli_model`.
-#' @param chains,seed,warmup,samples Number of chains, seed, warmup
-#'   iterations and post-warmup draws per chain.
+#' @param chains,seed,warmup,samples Number of chains, seed (`NULL` draws
+#'   from R's RNG; an explicit integer leaves `.Random.seed` untouched),
+#'   warmup iterations and post-warmup draws per chain.
 #' @param max_error The largest change in the Hamiltonian allowed across one
 #'   macro step before WALNUTS halves the step. Smaller values take smaller
 #'   steps where the posterior is hard.
@@ -79,7 +80,7 @@
 #'   `sampler_backend` set to `"walnuts"`, `max_error` recording the setting
 #'   and `step_size` the adapted macro step size of each chain.
 #' @export
-sample_walnuts <- function(model, chains = 4, seed = 1, warmup = 1000,
+sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
                            samples = 1000, max_error = 0.5, init = NULL,
                            init_radius = 2, chain_id = 1L, refresh = 100,
                            pathfinder_init = NULL, ...) {
@@ -93,7 +94,7 @@ sample_walnuts <- function(model, chains = 4, seed = 1, warmup = 1000,
          " not available in sample_walnuts(): supported arguments are ",
          "model, chains, seed, warmup, samples, max_error, init, init_radius, ",
          "chain_id, refresh and pathfinder_init", call. = FALSE)
-  cstan_integer(seed, "seed", 0)
+  seed <- resolve_run_seed(seed)
   chains <- algorithm_count(chains, "chains")
   check_chain_id(chain_id, chains)
   chain_id <- as.integer(chain_id)

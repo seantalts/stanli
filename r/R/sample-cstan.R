@@ -84,8 +84,7 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
     stop("init must be a constrained list, a function, a number, a draws ",
          "object or an MCMC fit", call. = FALSE)
   metric <- match.arg(metric)
-  if (is.null(seed)) seed <- sample.int(.Machine$integer.max, 1)
-  cstan_integer(seed, "seed", 0)
+  seed <- resolve_run_seed(seed)
   model <- stanli_model(code = model_code, data = data, seed = seed,
                         threads_per_chain = threads_per_chain,
                         include_paths = include_paths)

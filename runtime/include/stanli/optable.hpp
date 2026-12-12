@@ -197,9 +197,6 @@ namespace stanli {
   X(OP_STUDENT_T_QF)                  \
   X(OP_POISSON_BINOMIAL)              \
   X(OP_HYPERGEOMETRIC_1F0)            \
-  X(OP_RESERVED_0)                    \
-  X(OP_RESERVED_1)                    \
-  X(OP_RESERVED_2)                    \
   X(OP_SEGMENT_SUM)                   \
   X(OP_TO_INT)                        \
   X(OP_CHECK_OFFSET_MULTIPLIER)       \
@@ -386,7 +383,11 @@ namespace stanli {
   X(binomial_logit_lpmf, First, n, N, alpha)                    \
   X(beta_binomial_lpmf, AfterEmpty, n, N, alpha, beta)          \
   X(std_normal_cdf, First, y)                                   \
+  X(std_normal_lcdf, First, y)                                  \
+  X(std_normal_lccdf, First, y)                                 \
   X(normal_cdf, First, y, mu, sigma)                            \
+  X(normal_lcdf, First, y, mu, sigma)                           \
+  X(normal_lccdf, First, y, mu, sigma)                          \
   X(exp_mod_normal_cdf, First, y, mu, sigma, lambda)            \
   X(exp_mod_normal_lcdf, First, y, mu, sigma, lambda)           \
   X(exp_mod_normal_lccdf, First, y, mu, sigma, lambda)          \
@@ -553,27 +554,25 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
   X(OP_INV_GAMMA_LCDF, inv_gamma_lcdf, 3)
 
 #define STANLI_SCALAR_CDF_LIST_B(X)                                 \
-  X(OP_NORMAL_LCDF, normal_lcdf, 3)                                 \
   X(OP_SCALED_INV_CHI_SQUARE_CDF, scaled_inv_chi_square_cdf, 3)     \
   X(OP_SCALED_INV_CHI_SQUARE_LCCDF, scaled_inv_chi_square_lccdf, 3) \
   X(OP_SCALED_INV_CHI_SQUARE_LCDF, scaled_inv_chi_square_lcdf, 3)   \
   X(OP_SKEW_NORMAL_CDF, skew_normal_cdf, 4)                         \
   X(OP_SKEW_NORMAL_LCCDF, skew_normal_lccdf, 4)                     \
   X(OP_SKEW_NORMAL_LCDF, skew_normal_lcdf, 4)                       \
-  X(OP_STD_NORMAL_LCDF, std_normal_lcdf, 1)                         \
   X(OP_STUDENT_T_CDF, student_t_cdf, 4)                             \
   X(OP_STUDENT_T_LCCDF, student_t_lccdf, 4)                         \
   X(OP_STUDENT_T_LCDF, student_t_lcdf, 4)
-
-#define STANLI_REFLECTED_CDF_LIST(X)  \
-  X(OP_NORMAL_LCCDF, normal_lccdf, 3) \
-  X(OP_STD_NORMAL_LCCDF, std_normal_lccdf, 1)
 
 // Elementary CDF/LCDF/LCCDFs whose kernel comes from the Stan standard library
 // (runtime/stdlib/*_{cdf,lcdf,lccdf}.stan, kernels/stdlib_densities_cdf_*.cpp).
 #define STANLI_STDLIB_CDF_LIST_A(X)                   \
   X(OP_STD_NORMAL_CDF, std_normal_cdf, 1)             \
+  X(OP_STD_NORMAL_LCDF, std_normal_lcdf, 1)           \
+  X(OP_STD_NORMAL_LCCDF, std_normal_lccdf, 1)         \
   X(OP_NORMAL_CDF, normal_cdf, 3)                     \
+  X(OP_NORMAL_LCDF, normal_lcdf, 3)                   \
+  X(OP_NORMAL_LCCDF, normal_lccdf, 3)                 \
   X(OP_EXP_MOD_NORMAL_CDF, exp_mod_normal_cdf, 4)     \
   X(OP_EXP_MOD_NORMAL_LCDF, exp_mod_normal_lcdf, 4)   \
   X(OP_EXP_MOD_NORMAL_LCCDF, exp_mod_normal_lccdf, 4) \
@@ -626,8 +625,7 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
 
 #define STANLI_GRID_CDF_LIST(X) \
   STANLI_SCALAR_CDF_LIST_A(X)   \
-  STANLI_SCALAR_CDF_LIST_B(X)   \
-  STANLI_REFLECTED_CDF_LIST(X)
+  STANLI_SCALAR_CDF_LIST_B(X)
 
 #define STANLI_SCALAR_CDF_LIST(X) \
   STANLI_GRID_CDF_LIST(X)         \
@@ -1030,6 +1028,15 @@ inline double erfc_slope(double x) {
   X(OP_POW_INT)                    \
   X(OP_PAR_FOR)
 
+// Internal UnaryOp::Table rows emitted by stdlib / lowering, not exposed as
+// Stan language builtins. Placed after STANLI_PASS_OPCODE_LIST (shifting the
+// trailing *_BLAS opcodes up by one; moving CDF rows into
+// STANLI_STDLIB_CDF_LIST_A also shifts CDF opcodes between them).
+#define STANLI_INTERNAL_UNARY_LIST(X)                  \
+  X(OP_STD_NORMAL_LCDF_SCALAR, std_normal_lcdf_scalar, \
+    std_normal_lcdf_val_scaled(x, x* x),               \
+    seed* std_normal_lcdf_dncdf_scaled(x, x* x), UnaryTopology::Chained)
+
 // The large-size forms of dense kernels, which call the system BLAS and
 // LAPACK in a STANLI_ACCELERATE build (stanli/dense_blas.hpp). Only
 // accelerate_dense_ops emits them, and only in that build. Last, so that the
@@ -1058,6 +1065,7 @@ inline double erfc_slope(double x) {
   STANLI_TAIL_INT_CDF_LIST(DENSITY)               \
   STANLI_SCALAR_UNARY_LIST(UNARY)                 \
   STANLI_PASS_OPCODE_LIST(PLAIN)                  \
+  STANLI_INTERNAL_UNARY_LIST(UNARY)               \
   STANLI_ACCELERATED_OPCODE_LIST(PLAIN)
 
 enum Opcode : uint16_t {
@@ -1229,6 +1237,7 @@ constexpr uint8_t op_traits(uint16_t opcode) {
 #define STANLI_SCALAR_UNARY_WIDENABLE(code, fn, value, delta, topology) \
   case code:
       STANLI_SCALAR_UNARY_LIST(STANLI_SCALAR_UNARY_WIDENABLE)
+      STANLI_INTERNAL_UNARY_LIST(STANLI_SCALAR_UNARY_WIDENABLE)
 #undef STANLI_SCALAR_UNARY_WIDENABLE
 #define STANLI_SCALAR_BINARY_WIDENABLE(code, fn, name) case code:
       STANLI_SCALAR_BINARY_LIST(STANLI_SCALAR_BINARY_WIDENABLE)

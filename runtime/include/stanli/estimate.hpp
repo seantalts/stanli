@@ -27,18 +27,12 @@ struct OptimizeConfig {
   uint32_t seed = 1;
   int chain_id = 1;
   int iter = 2000;
-  // MUST be true, and it is checked rather than assumed.
-  //
-  // CmdStan's `optimize` defaults to jacobian=0 -- the penalized maximum
-  // likelihood -- and stanli cannot offer that. The Jacobian terms are
-  // folded into the graph at lowering time and the adapter's log_prob
-  // ignores the template flag entirely (see model_adapter.hpp), so a
-  // `false` here would silently return the posterior MODE while claiming
-  // to be the other thing. The two differ for any constrained parameter,
-  // which is most models.
-  //
-  // Excluding them is possible in principle -- lower.cpp already collects
-  // jac_slots separately -- and would be the fix; until then this refuses.
+  // CmdStan's jacobian flag. True maximizes the posterior density of the
+  // unconstrained parameters (the mode that laplace and pathfinder use);
+  // false leaves out the Jacobian of the change of variables, giving the
+  // penalized maximum likelihood that CmdStan's optimize finds by default.
+  // The executor's program must match (ModelProgram::has_jacobian_setting;
+  // the C API picks it), and run_optimize refuses one that does not.
   bool jacobian = true;
   double init_alpha = 0.001;
   double tol_obj = 1e-12;
@@ -68,6 +62,10 @@ struct OptimizeResult {
 // iterations.
 OptimizeResult run_optimize(Executor& ex, const AlgorithmHost& host,
                             const OptimizeConfig& cfg);
+
+// Why an executor cannot run `algorithm` with CmdStan's jacobian flag set
+// to `jacobian` (ModelProgram::has_jacobian_setting is false).
+std::string jacobian_mismatch(const char* algorithm, bool jacobian);
 
 // ---- Pathfinder ------------------------------------------------------------
 // Single path, with unconstrained draws, the L-BFGS path and k-hat: what

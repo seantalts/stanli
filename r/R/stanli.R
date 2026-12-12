@@ -218,14 +218,16 @@ read_utf8_file <- function(path) {
 #'   gradients all use it.
 #'   To run with another count, build a new model with `stanli_model()`.
 #'   Requires a thread-safe runtime for values above 1.
-#' @param seed The model-construction seed: RNG calls in transformed data
-#'   draw from it once, here, the way CmdStan's generated constructor does.
-#'   [sample_model()] and [optimize_model()] forward their own `seed` here
-#'   when transformed data drew from it, rebuilding the model for that run,
-#'   so one seed governs a whole run as it does in CmdStan. The rebuilt
-#'   model is the one the fit carries as `fit$model`; the object passed in
-#'   is unchanged. A rebuilt model keeps the `threads_per_chain` it was
-#'   built with.
+#' @param seed Optional model-construction seed (a nonnegative integer, or
+#'   `NULL` to draw one from R's RNG when `transformed data` draws random
+#'   numbers). Models whose `transformed data` has no RNG calls never touch
+#'   `.Random.seed` when `seed` is `NULL`, and an explicit `seed` always
+#'   leaves `.Random.seed` untouched. [sample_model()] and [optimize_model()]
+#'   forward their own `seed` here when transformed data drew from it,
+#'   rebuilding the model for that run, so one seed governs a whole run as
+#'   it does in CmdStan. The rebuilt model is the one the fit carries as
+#'   `fit$model`; the object passed in is unchanged. A rebuilt model keeps
+#'   the `threads_per_chain` it was built with.
 #' @param include_paths Character vector of directories searched in order for
 #'   Stan `#include` files, followed by the directory containing `file` (or the
 #'   current directory for `code`). Nested includes use the same search path.
@@ -253,9 +255,11 @@ read_utf8_file <- function(path) {
 #'   instead. Either message is what to include in a bug report.
 #' @export
 stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
-                         seed = 1, threads_per_chain = 1, include_paths = NULL,
+                         seed = NULL, threads_per_chain = 1, include_paths = NULL,
                          allow_interpreter = TRUE,
                          parallel_blas = FALSE) {
+  seed_omitted <- is.null(seed)
+  if (!seed_omitted) cstan_integer(seed, "seed", 0)
   cstan_integer(threads_per_chain, "threads_per_chain")
   if (!is.logical(allow_interpreter) || length(allow_interpreter) != 1L ||
       is.na(allow_interpreter))
@@ -294,14 +298,30 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
   }
   is_mir <- TRUE
+  if (seed_omitted) {
+    has_r_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+    old_r_seed <- if (has_r_seed) {
+      get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+    }
+    initial_seed <- resolve_run_seed(NULL)
+  } else {
+    initial_seed <- seed
+  }
   model <- with_commit_note(build_model(
-    if (is_mir) mir else code, data_json, is_mir, seed,
+    if (is_mir) mir else code, data_json, is_mir, initial_seed,
     model_name = if (is.null(file)) "stanli_model" else
       tools::file_path_sans_ext(basename(file)),
     model_code = if (is.null(code)) character(0) else code,
     threads_per_chain = threads_per_chain,
     allow_interpreter = allow_interpreter, file = source_file,
     parallel_blas = parallel_blas))
+  if (seed_omitted && !.Call("stanli_r_transformed_data_rng", model$ptr)) {
+    if (has_r_seed) {
+      assign(".Random.seed", old_r_seed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
+  }
   warn_compiler_messages(.Call("stanli_r_compiler_messages", model$ptr))
   note <- .Call("stanli_r_warnings", model$ptr)
   if (nzchar(note)) warning(note, call. = FALSE)
@@ -391,6 +411,15 @@ run_threads <- function(model, threads_per_chain, caller) {
       if (threads_per_chain == 1) " thread." else " threads."),
       class = "deprecatedWarning"))
   threads_per_chain
+}
+
+# Resolve an optional run seed. NULL draws one from R's RNG (advancing
+# .Random.seed by one draw so set.seed() makes omitted-seed runs
+# reproducible); an explicit seed is validated without touching .Random.seed.
+resolve_run_seed <- function(seed) {
+  if (is.null(seed)) return(sample.int(.Machine$integer.max, 1L))
+  cstan_integer(seed, "seed", 0)
+  seed
 }
 
 # CmdStan builds the model under the run seed, so transformed data that
@@ -750,9 +779,12 @@ complete_partial_inits <- function(model, values, init_radius, seed,
 #' `(seed, chain_id + c - 1)`.
 #'
 #' @param model A `stanli_model`.
-#' @param chains,seed,warmup,samples,thin Sampler configuration. `seed` is
-#'   also the model-construction seed for this run when transformed data
-#'   draws from it; see [stanli_model()].
+#' @param chains,seed,warmup,samples,thin Sampler configuration. When `seed`
+#'   is `NULL` (default), a seed is drawn from R's RNG (advancing
+#'   `.Random.seed` by one draw so `set.seed()` makes runs reproducible); an
+#'   explicit `seed` leaves `.Random.seed` untouched. `seed` is also the
+#'   model-construction seed for this run when transformed data draws from
+#'   it; see [stanli_model()].
 #' @param delta Target acceptance statistic.
 #' @param max_depth Maximum treedepth.
 #' @param save_warmup Keep the warmup draws.
@@ -802,6 +834,13 @@ complete_partial_inits <- function(model, values, init_radius, seed,
 #' @param show_messages `FALSE` drops those notices, and with them anything
 #'   the model itself prints, during sampling. `TRUE` (the default) shows them.
 #'   It does not apply with `fixed_param = TRUE`, which has no sampler notices.
+#' @param pars Optional character vector of declared variable names (such as
+#'   `"beta"`, selecting all indexed elements of that variable) to keep when
+#'   `include = TRUE`, or to drop when
+#'   `include = FALSE`. `NULL` (the default) keeps all output columns. Dropped
+#'   columns are never allocated in the returned R draws array.
+#' @param include Logical scalar. When `TRUE` (the default), keep only the
+#'   columns matched by `pars`; when `FALSE`, exclude them.
 #' @param metric The metric: `"diag_e"` (the default), `"dense_e"` or
 #'   `"unit_e"`, as in CmdStan.
 #' @param inv_metric Optional starting inverse metric. For `"diag_e"`, a
@@ -845,7 +884,7 @@ complete_partial_inits <- function(model, values, init_radius, seed,
 #'   an adapted metric and step size. `initial_step_size` is the step size the
 #'   chains started from: `step_size` as passed, or 1.
 #' @export
-sample_model <- function(model, chains = 4, seed = 1, warmup = 1000,
+sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                          samples = 1000, thin = 1, delta = 0.8,
                          max_depth = 10, save_warmup = FALSE, init = NULL,
                          init_radius = 2, pathfinder_init = NULL,
@@ -854,9 +893,10 @@ sample_model <- function(model, chains = 4, seed = 1, warmup = 1000,
                          metric = c("diag_e", "dense_e", "unit_e"),
                          inv_metric = NULL, step_size = NULL,
                          adapt_engaged = NULL, adapt_metric = TRUE,
-                         chain_id = 1L, show_messages = TRUE) {
+                         chain_id = 1L, show_messages = TRUE,
+                         pars = NULL, include = TRUE) {
   threads_per_chain <- run_threads(model, threads_per_chain, "sample_model")
-  cstan_integer(seed, "seed", 0)
+  seed <- resolve_run_seed(seed)
   check_chain_id(chain_id, chains)
   chain_id <- as.integer(chain_id)
   opts <- list(
@@ -906,9 +946,12 @@ sample_model <- function(model, chains = 4, seed = 1, warmup = 1000,
                               chain_id = chain_id)))
   .Call("stanli_r_check_sample_options", opts)
   model <- with_run_seed(model, seed, threads_per_chain)
+  col_sel <- select_sample_columns(model, pars, include)
   if (fixed_param)
     return(fixed_param_fit(model, chains, seed, samples, thin, init,
-                           init_radius, refresh, chain_id))
+                           init_radius, refresh, chain_id,
+                           keep_cols = col_sel$indices,
+                           kept_columns = col_sel$columns))
   if (!is.null(pathfinder_init)) {
     init <- .Call("stanli_r_pathfinder_inits", model$ptr, as.integer(seed),
                   as.integer(chains), unname(pathfinder_init), chain_id)
@@ -930,13 +973,13 @@ sample_model <- function(model, chains = 4, seed = 1, warmup = 1000,
                                 adapt_metric, as.integer(chains),
                                 model$n_unconstrained)
   res <- .Call("stanli_r_sample", model$ptr, opts, init_vec, refresh,
-               metric_opts, NULL, show_messages)
+               metric_opts, NULL, show_messages, col_sel$indices)
   algorithm_interrupt(res, "sampling")
-  run <- nuts_arrays(res, model)
+  run <- nuts_arrays(res, col_sel$columns)
   nchain <- res$chains
   structure(list(draws = run$draws, sampler = run$sampler,
                  unconstrained = run$unconstrained,
-                 columns = model$columns, max_depth = max_depth, seed = seed,
+                 columns = col_sel$columns, max_depth = max_depth, seed = seed,
                  model = model, report = run$report,
                  warmup_draws = if (isTRUE(save_warmup))
                    as.integer(ceiling(warmup / max(1, thin))) else 0L,
@@ -952,11 +995,38 @@ sample_model <- function(model, chains = 4, seed = 1, warmup = 1000,
             class = "stanli_fit")
 }
 
+# Resolve optional `pars` / `include` column filtering before sampling so
+# dropped columns are never allocated in the returned R draws array.
+select_sample_columns <- function(model, pars, include) {
+  stanfit_flag(include, "include")
+  columns <- model$columns
+  if (is.null(pars)) {
+    if (!include)
+      stop("pars must be specified when include = FALSE", call. = FALSE)
+    return(list(indices = NULL, columns = columns))
+  }
+  if (!is.character(pars) || anyNA(pars))
+    stop("pars must be a character vector of variable names", call. = FALSE)
+  variables <- model_variables(model)
+  declared <- unique(variable_base(names(variables)))
+  unknown <- setdiff(pars, declared)
+  if (length(unknown))
+    stop("unknown variable: ", paste(unknown, collapse = ", "), call. = FALSE)
+  kept_vars <- if (include) declared[declared %in% pars] else
+    declared[!(declared %in% pars)]
+  col_vars <- if (length(columns) > 0L) column_variables(variables) else character(0)
+  var_bases <- variable_base(col_vars)
+  kept <- which(var_bases %in% kept_vars)
+  if (length(kept) == length(columns))
+    return(list(indices = NULL, columns = columns))
+  list(indices = as.integer(kept), columns = columns[kept])
+}
+
 # The (draw, chain, variable) arrays and the report of a stanli_r_sample run.
-nuts_arrays <- function(res, model) {
+nuts_arrays <- function(res, columns) {
   # C returns (draw, chain, variable) arrays directly so R avoids aperm copies.
   arr <- res$values
-  dimnames(arr) <- list(NULL, NULL, model$columns)
+  dimnames(arr) <- list(NULL, NULL, columns)
   sc <- .Call("stanli_r_sampler_columns")
   sarr <- res$stats
   dimnames(sarr) <- list(NULL, NULL, sc)
@@ -1047,10 +1117,17 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
   metric_opts <- metric_options(
     fit$metric, if (fit$metric == "unit_e") NULL else fit$inv_metric, NULL,
     FALSE, TRUE, as.integer(fit$chains), model$n_unconstrained)
+  keep_cols <- if (identical(fit$columns, model$columns)) NULL else {
+    idx <- match(fit$columns, model$columns)
+    if (anyNA(idx))
+      stop("fit columns do not match its model", call. = FALSE)
+    as.integer(idx)
+  }
   res <- .Call("stanli_r_sample", model$ptr, opts, numeric(0),
-               as.integer(refresh), metric_opts, fit$resume, show_messages)
+               as.integer(refresh), metric_opts, fit$resume, show_messages,
+               keep_cols)
   algorithm_interrupt(res, "sampling")
-  run <- nuts_arrays(res, model)
+  run <- nuts_arrays(res, fit$columns)
   out <- fit
   out$draws <- append_draws(fit$draws, run$draws)
   out$sampler <- append_draws(fit$sampler, run$sampler)
@@ -1242,32 +1319,50 @@ stanli_diagnose <- function(fit) {
   invisible(txt)
 }
 
-#' Find the posterior mode by L-BFGS
+#' Find a posterior mode or a penalized maximum likelihood by L-BFGS
 #'
-#' Returns the posterior MODE. CmdStan's `optimize` defaults to
-#' `jacobian=0`, the penalized maximum likelihood, which stanli cannot
-#' offer: the change-of-variables Jacobian is folded into the graph when
-#' the model is lowered.
+#' Runs the L-BFGS optimizer of CmdStan's `optimize` method.
+#'
+#' With `jacobian = FALSE`, the default (matching CmdStan, cmdstanr and
+#' `rstan::optimizing()`), the result is the penalized maximum likelihood:
+#' the mode of the density of the constrained parameters, without the
+#' change-of-variables Jacobian. With `jacobian = TRUE`, the result is the
+#' mode of the posterior density of the unconstrained parameters, which
+#' includes the log Jacobian of each change of variables; [laplace_model()]
+#' and Pathfinder use this mode. The two results differ for any constrained
+#' parameter.
+#'
+#' The first call with `jacobian = FALSE` compiles the model's log density
+#' again without the Jacobian terms, once for each model that has any.
 #'
 #' @param model A `stanli_model`.
-#' @param seed,iter Optimizer configuration.
+#' @param seed,iter Optimizer configuration. When `seed` is `NULL` (default),
+#'   a seed is drawn from R's RNG; an explicit `seed` leaves `.Random.seed`
+#'   untouched.
 #' @param init Optional start on the unconstrained scale; see
 #'   [unconstrain()] to build one from constrained values.
 #' @param init_radius Random start radius.
-#' @return A list with `values` (named), `unconstrained`, and `lp`.
+#' @param jacobian `FALSE` (default) for the penalized maximum likelihood,
+#'   `TRUE` for the posterior mode of the unconstrained parameters.
+#' @return A list with `values` (named), `unconstrained`, `lp` (the log
+#'   density at the optimum, with the Jacobian when `jacobian = TRUE`),
+#'   `jacobian`, and `seed`.
 #' @export
-optimize_model <- function(model, seed = 1, iter = 2000, init = NULL,
-                           init_radius = 2) {
-  cstan_integer(seed, "seed", 0)
+optimize_model <- function(model, seed = NULL, iter = 2000, init = NULL,
+                           init_radius = 2, jacobian = FALSE) {
+  seed <- resolve_run_seed(seed)
   iter <- sampler_integer(iter, "iter")
   init_radius <- sampler_number(init_radius, "init_radius")
+  jacobian <- stanfit_flag(jacobian, "jacobian")
   load_runtime()
   model <- with_run_seed(model, seed)
-  opts <- list(as.integer(seed), iter, TRUE, init_radius)
+  opts <- list(as.integer(seed), iter, jacobian, init_radius)
   if (!is.null(init)) check_unconstrained_init(init)
   init_vec <- if (is.null(init)) numeric(0) else as.double(init)
   r <- .Call("stanli_r_optimize", model$ptr, opts, init_vec)
   algorithm_interrupt(r, "optimization")
   names(r$values) <- model$columns
+  r$jacobian <- jacobian
+  r$seed <- seed
   r
 }

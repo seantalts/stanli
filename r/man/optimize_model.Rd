@@ -2,26 +2,50 @@
 % Please edit documentation in R/stanli.R
 \name{optimize_model}
 \alias{optimize_model}
-\title{Find the posterior mode by L-BFGS}
+\title{Find a posterior mode or a penalized maximum likelihood by L-BFGS}
 \usage{
-optimize_model(model, seed = 1, iter = 2000, init = NULL, init_radius = 2)
+optimize_model(
+  model,
+  seed = NULL,
+  iter = 2000,
+  init = NULL,
+  init_radius = 2,
+  jacobian = FALSE
+)
 }
 \arguments{
 \item{model}{A `stanli_model`.}
 
-\item{seed, iter}{Optimizer configuration.}
+\item{seed, iter}{Optimizer configuration. When `seed` is `NULL` (default),
+a seed is drawn from R's RNG; an explicit `seed` leaves `.Random.seed`
+untouched.}
 
 \item{init}{Optional start on the unconstrained scale; see
 [unconstrain()] to build one from constrained values.}
 
 \item{init_radius}{Random start radius.}
+
+\item{jacobian}{`FALSE` (default) for the penalized maximum likelihood,
+`TRUE` for the posterior mode of the unconstrained parameters.}
 }
 \value{
-A list with `values` (named), `unconstrained`, and `lp`.
+A list with `values` (named), `unconstrained`, `lp` (the log
+  density at the optimum, with the Jacobian when `jacobian = TRUE`),
+  `jacobian`, and `seed`.
 }
 \description{
-Returns the posterior MODE. CmdStan's `optimize` defaults to
-`jacobian=0`, the penalized maximum likelihood, which stanli cannot
-offer: the change-of-variables Jacobian is folded into the graph when
-the model is lowered.
+Runs the L-BFGS optimizer of CmdStan's `optimize` method.
+}
+\details{
+With `jacobian = FALSE`, the default (matching CmdStan, cmdstanr and
+`rstan::optimizing()`), the result is the penalized maximum likelihood:
+the mode of the density of the constrained parameters, without the
+change-of-variables Jacobian. With `jacobian = TRUE`, the result is the
+mode of the posterior density of the unconstrained parameters, which
+includes the log Jacobian of each change of variables; [laplace_model()]
+and Pathfinder use this mode. The two results differ for any constrained
+parameter.
+
+The first call with `jacobian = FALSE` compiles the model's log density
+again without the Jacobian terms, once for each model that has any.
 }

@@ -204,13 +204,13 @@ struct inv_gamma_lpdf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v7 = ir::table_value_of<360u>(x[1]);
+    const double v7 = ir::table_value_of<OP_LGAMMA>(x[1]);
     const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7);
     if constexpr (kGrad) {
       double a8 = 0.0;
       a8 += 1.0;
       const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a8);
-      ir::table_pullback_of<360u>(x[1], v7, v10, g[1]);
+      ir::table_pullback_of<OP_LGAMMA>(x[1], v7, v10, g[1]);
     } else {
       (void)g;
     }
@@ -236,7 +236,7 @@ struct inv_gamma_lpdf_family {
         double a8 = 0.0;
         a8 += 1.0;
         const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a8);
-        ir::table_pullback_of<360u>(xb[1][i], v7[i], v10, g[1]);
+        ir::table_pullback_of<OP_LGAMMA>(xb[1][i], v7[i], v10, g[1]);
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
@@ -297,7 +297,7 @@ struct inv_gamma_lpdf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v7 = ir::table_value_of<360u>(x[1]);
+    const double v7 = ir::table_value_of<OP_LGAMMA>(x[1]);
     const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7);
     const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
     const double v10 = (x[1]) * (v9) + (v8);
@@ -310,7 +310,7 @@ struct inv_gamma_lpdf_family {
       g[1] += a10 * v9;
       const double v13 = ir::binary_value_of<(ir::BinaryOp)3>(v12, x[2]);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a10);
-      ir::table_pullback_of<360u>(x[1], v7, v14, g[1]);
+      ir::table_pullback_of<OP_LGAMMA>(x[1], v7, v14, g[1]);
       g[2] += v13;
     } else {
       (void)g;
@@ -349,7 +349,7 @@ struct inv_gamma_lpdf_family {
         g[1] += a10 * v9[i];
         const double v13 = ir::binary_value_of<(ir::BinaryOp)3>(v12, xb[2][i]);
         const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a10);
-        ir::table_pullback_of<360u>(xb[1][i], v7[i], v14, g[1]);
+        ir::table_pullback_of<OP_LGAMMA>(xb[1][i], v7[i], v14, g[1]);
         g[2] += v13;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
@@ -496,7 +496,7 @@ struct inv_gamma_lpdf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v7 = ir::table_value_of<360u>(x[1]);
+    const double v7 = ir::table_value_of<OP_LGAMMA>(x[1]);
     const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7);
     const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
     const double v10 = (x[1]) * (v9) + (v8);
@@ -519,7 +519,7 @@ struct inv_gamma_lpdf_family {
       g[1] += a15 * v9;
       const double v22 = ir::binary_value_of<(ir::BinaryOp)3>(v21, x[2]);
       const double v23 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
-      ir::table_pullback_of<360u>(x[1], v7, v23, g[1]);
+      ir::table_pullback_of<OP_LGAMMA>(x[1], v7, v23, g[1]);
       g[2] += v22;
       g[0] += v19;
     } else {
@@ -576,7 +576,7 @@ struct inv_gamma_lpdf_family {
         g[1] += a15 * v9[i];
         const double v22 = ir::binary_value_of<(ir::BinaryOp)3>(v21, xb[2][i]);
         const double v23 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
-        ir::table_pullback_of<360u>(xb[1][i], v7[i], v23, g[1]);
+        ir::table_pullback_of<OP_LGAMMA>(xb[1][i], v7[i], v23, g[1]);
         g[2] += v22;
         g[0] += v19;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
@@ -881,7 +881,7 @@ struct inv_gamma_lpdf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v7 = ir::table_value_of<360u>(x[1]);
+    const double v7 = ir::table_value_of<OP_LGAMMA>(x[1]);
     const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7);
     const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
     const double v10 = (x[1]) * (v9) + (v8);
@@ -915,7 +915,7 @@ struct inv_gamma_lpdf_family {
       const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, x[2]);
       const double v34 = ir::binary_value_of<(ir::BinaryOp)0>(v26, v33);
       const double v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a18);
-      ir::table_pullback_of<360u>(x[1], v7, v35, g[1]);
+      ir::table_pullback_of<OP_LGAMMA>(x[1], v7, v35, g[1]);
       g[2] += v34;
       g[0] += v30;
     } else {
@@ -984,7 +984,7 @@ struct inv_gamma_lpdf_family {
         const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, xb[2][i]);
         const double v34 = ir::binary_value_of<(ir::BinaryOp)0>(v26, v33);
         const double v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a18);
-        ir::table_pullback_of<360u>(xb[1][i], v7[i], v35, g[1]);
+        ir::table_pullback_of<OP_LGAMMA>(xb[1][i], v7[i], v35, g[1]);
         g[2] += v34;
         g[0] += v30;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];

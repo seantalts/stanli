@@ -336,11 +336,13 @@ test_that("laplace_whiten validates uint32 seeds and passes large seeds through"
   iu0 <- as.double(3:14 - 1L)
 
   bad_seeds <- list(-1, -1L, NA, NA_real_, NA_integer_, NaN, Inf, -Inf, 1.5,
-                    numeric(0), integer(0), c(1, 2), "1", TRUE, NULL,
+                    numeric(0), integer(0), c(1, 2), "1", TRUE,
                     4294967296, 1e20)
   for (s in bad_seeds) {
     expect_error(laplace_whiten(m, init = numeric(n), seed = s), "seed")
     expect_error(laplace_whiten(m, seed = s), "seed")
+  }
+  for (s in c(bad_seeds, list(NULL))) {
     expect_error(
       .Call("stanli_r_pathfinder_mean", m$ptr, s, 100L, 1L, PACKAGE = "stanli"),
       "seed"

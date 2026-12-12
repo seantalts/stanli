@@ -43,10 +43,10 @@ The code is checked for syntax and type errors here. The model is
   chains consecutively, so those ids must be `k, k+1, ...`. `control` takes
   `adapt_delta`, `max_treedepth`, `stepsize`, `metric`, `adapt_engaged`
   and, as a stanli addition, `adapt_metric` (see [sample_model()]); any
-  other entry prints an error naming it, then `sampling()` messages "error in specifying
-  arguments; sampling not done" and returns an empty fit, as rstan does. A
-  model that cannot be built from the data, such as one whose transformed data
-  rejects, is reported the same way with "failed to create the sampler;
+  other entry prints an error naming it, then `sampling()` messages "error
+  in specifying arguments; sampling not done" and returns an empty fit, as
+  rstan does. A model that cannot be built from the data, such as one whose
+  transformed data rejects, is reported the same way with "failed to create the sampler;
   sampling not done". `algorithm = "HMC"`, `sample_file` and
   `diagnostic_file` are errors. `init` may be `"random"`, a radius, `"0"`, a
   list for all chains, a list of lists with one per chain, or a function
@@ -56,9 +56,17 @@ The code is checked for syntax and type errors here. The model is
   gradient is not finite is redrawn up to 100 times.
 
   `vb()` runs ADVI. `importance_resampling = TRUE`, `keep_every` other than
-  1 and `sample_file` are errors. `optimizing()` is always an error:
-  stanli's log density includes the change-of-variables Jacobian, so
-  it cannot return the mode rstan reports. Use [optimize_model()].
+  1 and `sample_file` are errors.
+
+  `optimizing()` runs [optimize_model()] with `jacobian = FALSE` and
+  returns the penalized maximum likelihood that rstan reports, as a list
+  of `par`, `value` (the log density there, without the Jacobian),
+  `return_code` and `theta_tilde`. It takes `init`, `seed`, `as_vector`,
+  `constrained` and, through `...`, `iter`; `refresh` and `verbose` are
+  accepted and print nothing. `algorithm` other than `"LBFGS"`,
+  `hessian = TRUE`, `draws` other than 0, `importance_resampling`,
+  `sample_file` and the optimizer's tolerances are errors, and an
+  optimization that does not converge is an error rather than a warning.
 
   The caller's random seed is advanced only by the default `seed` draw, as
   in rstan, and is restored afterwards.

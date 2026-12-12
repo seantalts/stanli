@@ -162,6 +162,28 @@ folding the two together let a SIGSEGV read as a coverage gap and pass the
 gate. It is separate from `harness_error` because the process that died is
 the runtime under test rather than the rig measuring it.
 
+A scalar mismatch is not final while tools/hp can compute the true value.
+`mpmath_arbitrate.py` evaluates the function at 80 digits, at the same
+double-precision inputs the engines use. A disagreeing lane then passes only
+if all three of these hold:
+
+- stanli and CmdStan are both finite;
+- stanli is within 1e-9 scaled error of CmdStan;
+- `tools/hp/contract.check` accepts stanli's value against the true value.
+
+Every other lane must still agree with CmdStan: gradient entries outside the
+active case, `outputs` and the gradient's length. A failed arbitration keeps
+the mismatch and appends its reason. Arbitration needs mpmath from
+`requirements.txt`. Without mpmath, a scalar run stops unless you pass
+`--no-mpmath-arbitration`. The families that tools/hp cannot evaluate are
+listed in `tests/test_conformance.py` (`HP_UNCOVERED_STDLIB`).
+
+A construct with `oracle_gate = "compile_refusal"` is a program that CmdStan
+runs and stanli refuses on purpose. It needs `expected_phase` and the
+`expected_refusal` message. A matching refusal is `expected_unsupported`, with
+the catalog entry as its policy. Any other refusal, or acceptance, is a
+`mismatch`.
+
 That leaves a hole the baseline closes. A lowering regression which turns a
 verified function into a compile refusal lands in `unexpected_unsupported`,
 so nothing would stop a run that quietly lost coverage. The nightly compares

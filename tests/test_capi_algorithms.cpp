@@ -795,13 +795,6 @@ void test_laplace(stanli_model* m) {
   expect("laplace without lp leaves it NaN", rc == 0 && std::isnan(lp[0]));
   o.calculate_lp = 1;
 
-  o.jacobian = 0;
-  rc = stanli_laplace_sample(m, &o, mode.data(), again.data(), nullptr, nullptr,
-                             nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                             sizeof err);
-  expect("laplace refuses jacobian = 0",
-         rc != 0 && std::strstr(err, "Jacobian") != nullptr);
-  o.jacobian = 1;
   rc = stanli_laplace_sample(m, &o, nullptr, again.data(), nullptr, nullptr,
                              nullptr, nullptr, nullptr, nullptr, nullptr, err,
                              sizeof err);
@@ -1443,6 +1436,188 @@ void test_fatal_errors_end_algorithms() {
          runs[0] == runs[1]);
 }
 
+// optimize(jacobian = 0), CmdStan's default: the mode of the density of
+// the constrained values, which the first such call compiles. Each fixture
+// states its optimum in closed form.
+struct OptimizeOut {
+  int rc = 1;
+  std::vector<double> q, values;
+  double lp = 0;
+  std::string err;
+};
+
+OptimizeOut optimize_with(stanli_model* m, int jacobian) {
+  OptimizeOut out;
+  out.q.resize((size_t)stanli_n_unconstrained(m));
+  out.values.resize((size_t)stanli_n_output_columns(m));
+  stanli_optimize_opts o;
+  stanli_optimize_opts_init(&o);
+  o.seed = 3;
+  o.jacobian = jacobian;
+  char err[4096]{};
+  out.rc = stanli_optimize(m, &o, out.q.data(), out.values.data(), &out.lp, err,
+                           sizeof err);
+  out.err = err;
+  return out;
+}
+
+void test_optimize_without_jacobian() {
+  // L-BFGS stops within about 1e-4 of an optimum with CmdStan's default
+  // tolerances, and lp is flat there to second order.
+  constexpr double kAt = 1e-3, kLp = 1e-6;
+  const double a = (1 + std::sqrt(3.0)) / 2;
+  if (stanli_model* m = load("jac_lower")) {
+    // Twice, so that the second run uses the executor the first compiled.
+    for (int round = 0; round < 2; ++round) {
+      const OptimizeOut mle = optimize_with(m, 0);
+      expect("jac_lower jacobian = 0 converges: " + mle.err, mle.rc == 0);
+      expect_near("jac_lower mle sigma", mle.values[0], 1.0, kAt);
+      expect_near("jac_lower mle o[1]", mle.values[1], -1.0, kAt);
+      expect_near("jac_lower mle o[2]", mle.values[2], 1.0, kAt);
+      expect_near("jac_lower mle lp", mle.lp, -2.0, kLp);
+      // The model's own log density keeps the Jacobian: log(sigma) +
+      // log(o[2] - o[1]) more at this point.
+      double lp = 0;
+      std::vector<double> grad(mle.q.size());
+      expect("jac_lower lp at the mle",
+             stanli_grad(m, mle.q.data(), &lp, grad.data()) == 0);
+      expect_near(
+          "jac_lower log Jacobian at the mle", lp - mle.lp,
+          std::log(mle.values[0]) + std::log(mle.values[2] - mle.values[1]),
+          1e-12);
+      const OptimizeOut map = optimize_with(m, 1);
+      expect("jac_lower jacobian = 1 converges: " + map.err, map.rc == 0);
+      expect_near("jac_lower map sigma", map.values[0], 1.5, kAt);
+      expect_near("jac_lower map o[1]", map.values[1], -a, kAt);
+      expect_near("jac_lower map o[2]", map.values[2], a, kAt);
+    }
+
+    // Laplace about the mode without the Jacobian: log(sigma) has
+    // precision 2 there (-d2/du2 of 2u - 2e^u at u = 0), and 3 with the
+    // Jacobian at its own mode (of 3u - 2e^u).
+    for (int jacobian : {0, 1}) {
+      const OptimizeOut mode = optimize_with(m, jacobian);
+      stanli_laplace_opts o;
+      stanli_laplace_opts_init(&o);
+      o.draws = 4000;
+      o.seed = 11;
+      o.jacobian = jacobian;
+      const int64_t width = stanli_n_output_columns(m);
+      std::vector<double> values((size_t)(o.draws * width));
+      char err[4096]{};
+      const int rc = stanli_laplace_sample(
+          m, &o, mode.q.data(), values.data(), nullptr, nullptr, nullptr,
+          nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+      expect(std::string("jac_lower laplace runs: ") + err, rc == 0);
+      if (rc == 0) {
+        const Moments u = moments(values, o.draws, width, 0, true);
+        const double var = jacobian ? 1.0 / 3 : 0.5;
+        expect_near("jac_lower laplace var log(sigma), jacobian = " +
+                        std::to_string(jacobian),
+                    u.sd * u.sd, var, 5 * var * std::sqrt(2.0 / o.draws));
+      }
+    }
+
+    // A whitening of the model (q = z / 2) whitens the program without the
+    // Jacobian too; the rows stay in the model's terms. m has compiled that
+    // program and dropped its source, so the whitening takes the program;
+    // a fresh model's whitening takes the source and compiles it later.
+    const std::vector<double> q_hat(3, 0.0), values(3, 2.0);
+    const std::vector<int64_t> perm{0, 1, 2}, col_ptr{0, 1, 2, 3},
+        row_idx{0, 1, 2};
+    stanli_model* fresh = load("jac_lower");
+    for (stanli_model* inner : {m, fresh}) {
+      if (inner == nullptr) continue;
+      const std::string which = inner == m ? "compiled" : "fresh";
+      char err[4096]{};
+      stanli_model* w = stanli_model_whiten(inner, q_hat.data(), 3, perm.data(),
+                                            col_ptr.data(), row_idx.data(),
+                                            values.data(), 3, err, sizeof err);
+      expect("jac_lower (" + which + ") whitens: " + err, w != nullptr);
+      if (w == nullptr) continue;
+      const OptimizeOut mle = optimize_with(w, 0);
+      expect("whitened jac_lower (" + which +
+                 ") jacobian = 0 converges: " + mle.err,
+             mle.rc == 0);
+      expect_near("whitened jac_lower (" + which + ") mle sigma", mle.values[0],
+                  1.0, kAt);
+      expect_near("whitened jac_lower (" + which + ") mle o[2]", mle.values[2],
+                  1.0, kAt);
+      stanli_model_free(w);
+    }
+    // The fresh model still compiles its own program after its whitening
+    // did.
+    if (fresh != nullptr) {
+      const OptimizeOut mle = optimize_with(fresh, 0);
+      expect("fresh jac_lower jacobian = 0 converges: " + mle.err, mle.rc == 0);
+      expect_near("fresh jac_lower mle sigma", mle.values[0], 1.0, kAt);
+      stanli_model_free(fresh);
+    }
+    stanli_model_free(m);
+  }
+
+  if (stanli_model* m = load("jac_simplex")) {
+    const OptimizeOut mle = optimize_with(m, 0);
+    expect("jac_simplex jacobian = 0 converges: " + mle.err, mle.rc == 0);
+    for (int k = 0; k < 3; ++k)
+      expect_near("jac_simplex mle theta[" + std::to_string(k + 1) + "]",
+                  mle.values[(size_t)k], (k + 1) / 6.0, kAt);
+    const OptimizeOut map = optimize_with(m, 1);
+    expect("jac_simplex jacobian = 1 converges: " + map.err, map.rc == 0);
+    expect("jac_simplex: the Jacobian moves the optimum",
+           std::fabs(map.values[0] - 1 / 6.0) > 1e-2);
+    stanli_model_free(m);
+  }
+
+  if (stanli_model* m = load("jac_statements")) {
+    const OptimizeOut mle = optimize_with(m, 0);
+    expect("jac_statements jacobian = 0 converges: " + mle.err, mle.rc == 0);
+    for (int k = 0; k < 3; ++k)
+      expect_near("jac_statements mle parameter " + std::to_string(k + 1),
+                  mle.q[(size_t)k], 0.0, kAt);
+    expect_near("jac_statements mle lp", mle.lp, -6.0, kLp);
+    const OptimizeOut map = optimize_with(m, 1);
+    expect("jac_statements jacobian = 1 converges: " + map.err, map.rc == 0);
+    for (int k = 0; k < 3; ++k)
+      expect_near("jac_statements map parameter " + std::to_string(k + 1),
+                  map.q[(size_t)k], std::log(1.5), kAt);
+    expect_near("jac_statements map lp", map.lp, 3 * (3 * std::log(1.5) - 3),
+                kLp);
+    stanli_model_free(m);
+  }
+
+  if (stanli_model* m = load("jac_reject")) {
+    const OptimizeOut mle = optimize_with(m, 0);
+    expect("jac_reject jacobian = 0 skips the term: " + mle.err, mle.rc == 0);
+    expect_near("jac_reject mle sigma", mle.values[0], 1.0, kAt);
+    const OptimizeOut map = optimize_with(m, 1);
+    expect("jac_reject jacobian = 1 evaluates the term", map.rc != 0);
+    stanli_model_free(m);
+  }
+
+  if (stanli_model* m = load("jac_tdata")) {
+    const OptimizeOut mle = optimize_with(m, 0);
+    const OptimizeOut map = optimize_with(m, 1);
+    expect("jac_tdata converges: " + mle.err + map.err,
+           mle.rc == 0 && map.rc == 0);
+    // Both rows read mu from the one write_array program, so comparing
+    // them proves nothing; s = exp(mu - 1) at the optimum without the
+    // Jacobian shows that the second compile drew the same mu.
+    const double mu = map.values[1];
+    expect("jac_tdata draws mu", mu != 0);
+    expect_near("jac_tdata map s", map.values[0], std::exp(mu), kAt);
+    expect_near("jac_tdata mle s", mle.values[0], std::exp(mu - 1), kAt);
+    stanli_model_free(m);
+  }
+
+  // A model without Jacobian terms runs either way on its one program.
+  if (stanli_model* m = load("alg_noparam")) {
+    const OptimizeOut none = optimize_with(m, 0);
+    expect("alg_noparam jacobian = 0 runs: " + none.err, none.rc == 0);
+    stanli_model_free(m);
+  }
+}
+
 int main() {
   if (!embedded_stanc_matches_build()) return 1;
   test_fatal_errors_end_algorithms();
@@ -1473,6 +1648,7 @@ int main() {
   test_interruptible_estimates();
   test_optimize_chain_ids();
   test_optimize_validates_init();
+  test_optimize_without_jacobian();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

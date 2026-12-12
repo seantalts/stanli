@@ -84,11 +84,9 @@ algorithm_notes <- function(res) {
 # NUTS fit has its sampler columns.
 approximation_fit <- function(model, algorithm, seed, values, diagnostics,
                               elapsed, extra = list()) {
-  ncol <- length(model$columns)
-  ndraw <- if (ncol > 0L) length(values) %/% ncol else
-    length(diagnostics[[1L]])
-  # C fills rows column-fastest; see sample_model().
-  arr <- aperm(array(values, dim = c(ncol, ndraw, 1L)), c(2, 3, 1))
+  # C returns a (draw, 1, variable) array directly so R avoids aperm copies.
+  arr <- values
+  ndraw <- dim(arr)[1L]
   dimnames(arr) <- list(NULL, NULL, model$columns)
   sarr <- array(unlist(diagnostics, use.names = FALSE),
                 dim = c(ndraw, 1L, length(diagnostics)),
@@ -108,20 +106,20 @@ approximation_fit <- function(model, algorithm, seed, values, diagnostics,
 
 # sample_model(fixed_param = TRUE), which has checked the arguments.
 fixed_param_fit <- function(model, chains, seed, samples, thin, init,
-                            init_radius, refresh, chain_id = 1L) {
+                            init_radius, refresh, chain_id = 1L,
+                            keep_cols = NULL, kept_columns = model$columns) {
   chains <- as.integer(chains)
   samples <- as.integer(samples)
   thin <- as.integer(thin)
   opts <- list(as.integer(seed), chains, samples, thin,
                as.double(init_radius), as.integer(refresh), chain_id)
   res <- .Call("stanli_r_fixed_param", model$ptr, opts,
-               algorithm_inits(model, init, chains))
+               algorithm_inits(model, init, chains), keep_cols)
   algorithm_interrupt(res, "sampling")
   algorithm_notes(res)
-  ncol <- length(model$columns)
-  arr <- aperm(array(res$values, dim = c(ncol, res$draws, res$chains)),
-               c(2, 3, 1))
-  dimnames(arr) <- list(NULL, NULL, model$columns)
+  # C returns a (draw, chain, variable) array directly so R avoids aperm copies.
+  arr <- res$values
+  dimnames(arr) <- list(NULL, NULL, kept_columns)
   # CmdStan's two columns for this sampler, both zero by definition.
   sarr <- array(0, dim = c(res$draws, res$chains, 2L),
                 dimnames = list(NULL, NULL, c("lp__", "accept_stat__")))
@@ -129,7 +127,7 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
                  unconstrained = array(numeric(0),
                                        dim = c(0L, res$chains,
                                                model$n_unconstrained)),
-                 columns = model$columns, seed = seed, chain_id = chain_id,
+                 columns = kept_columns, seed = seed, chain_id = chain_id,
                  model = model, algorithm = "fixed_param",
                  report = list(warmup_seconds = rep(0, res$chains),
                                sampling_seconds = res$seconds),
@@ -149,8 +147,9 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
 #' @param model A `stanli_model`.
 #' @param algorithm `"meanfield"` for independent normals, `"fullrank"` for a
 #'   normal with a full covariance matrix.
-#' @param seed Seed. Also the model-construction seed for this run when
-#'   transformed data draws from it; see [stanli_model()].
+#' @param seed Optional integer seed, or `NULL` (default) to draw one from
+#'   R's RNG. Also the model-construction seed for this run when transformed
+#'   data draws from it; see [stanli_model()].
 #' @param iter Maximum number of iterations.
 #' @param grad_samples,elbo_samples Monte Carlo draws for each gradient and
 #'   for each evaluation of the lower bound.
@@ -188,13 +187,14 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
 #'   the wall time of the run.
 #' @export
 variational_model <- function(model, algorithm = c("meanfield", "fullrank"),
-                              seed = 1, iter = 10000, grad_samples = 1,
+                              seed = NULL, iter = 10000, grad_samples = 1,
                               elbo_samples = 100, eta = 1,
                               adapt_engaged = TRUE, adapt_iter = 50,
                               tol_rel_obj = 0.01, eval_elbo = 100,
                               draws = 1000, init = NULL, init_radius = 2,
                               refresh = 100) {
   algorithm <- match.arg(algorithm)
+  seed <- resolve_run_seed(seed)
   # The runtime checks the ranges. Its options call draws output_samples,
   # and refresh is not one of them, so those two are checked here.
   opts <- list(
@@ -231,7 +231,8 @@ variational_model <- function(model, algorithm = c("meanfield", "fullrank"),
 #' Pathfinder, what CmdStan's `pathfinder` method runs with `num_paths = 1`.
 #'
 #' @param model A `stanli_model`.
-#' @param seed Seed.
+#' @param seed Optional integer seed, or `NULL` (default) to draw one from
+#'   R's RNG.
 #' @param num_paths Must be 1. Multi-path Pathfinder, which runs several
 #'   paths and resamples their draws by importance, is not available in this
 #'   version; see Details.
@@ -265,13 +266,14 @@ variational_model <- function(model, algorithm = c("meanfield", "fullrank"),
 #'   element holds `lp__`, `lp_approx__`, and `path__`, which is 1 on every
 #'   draw.
 #' @export
-pathfinder_model <- function(model, seed = 1, num_paths = 1, draws = 1000,
+pathfinder_model <- function(model, seed = NULL, num_paths = 1, draws = 1000,
                              max_lbfgs_iters = 1000, num_elbo_draws = 25,
                              history_size = 5, init_alpha = 0.001,
                              tol_obj = 1e-12, tol_rel_obj = 1e4,
                              tol_grad = 1e-8, tol_rel_grad = 1e7,
                              tol_param = 1e-8, calculate_lp = TRUE,
                              init = NULL, init_radius = 2, refresh = 0) {
+  seed <- resolve_run_seed(seed)
   num_paths <- algorithm_count(num_paths, "num_paths")
   if (num_paths != 1L)
     stop("multi-path Pathfinder is not available in this version: Stan ",
@@ -317,15 +319,17 @@ pathfinder_model <- function(model, seed = 1, num_paths = 1, draws = 1000,
 #' method.
 #'
 #' @param model A `stanli_model`.
-#' @param seed Seed.
+#' @param seed Optional integer seed, or `NULL` (default) to draw one from
+#'   R's RNG.
 #' @param draws Number of draws.
 #' @param mode The mode to expand around: the result of [optimize_model()],
 #'   or a point on the unconstrained scale (see [unconstrain()]). `NULL` runs
 #'   [optimize_model()] with `seed`, `iter`, `init` and `init_radius`.
-#' @param jacobian Must be `TRUE`. As for [optimize_model()], the
-#'   change-of-variables Jacobian is part of the compiled model, so the mode
-#'   and the curvature are those of the posterior on the unconstrained scale.
-#'   CmdStan's `laplace` has the same default.
+#' @param jacobian `TRUE`, the default as in CmdStan's `laplace`, expands
+#'   the posterior density of the unconstrained parameters, with the
+#'   change-of-variables Jacobian. `FALSE` expands the density without it,
+#'   about a penalized maximum likelihood. The mode must come from
+#'   [optimize_model()] with the same `jacobian`.
 #' @param iter,init,init_radius Settings for the optimizer when `mode` is
 #'   `NULL`.
 #' @param calculate_lp Evaluate the log density at each draw. `FALSE` leaves
@@ -341,25 +345,29 @@ pathfinder_model <- function(model, seed = 1, num_paths = 1, draws = 1000,
 #'   the approximation's unnormalized log density there. `mode` holds the
 #'   unconstrained point that was expanded around.
 #' @export
-laplace_model <- function(model, seed = 1, draws = 1000, mode = NULL,
+laplace_model <- function(model, seed = NULL, draws = 1000, mode = NULL,
                           jacobian = TRUE, iter = 2000, init = NULL,
                           init_radius = 2, calculate_lp = TRUE, refresh = 0) {
-  if (!stanfit_flag(jacobian, "jacobian"))
-    stop("jacobian = FALSE is unsupported: stanli's compiled graph includes ",
-         "the parameter-transform Jacobian", call. = FALSE)
+  seed <- resolve_run_seed(seed)
+  jacobian <- stanfit_flag(jacobian, "jacobian")
   # Checked here because a NULL mode runs the optimizer first.
   draws <- algorithm_count(draws, "draws")
   load_runtime()
   model <- with_run_seed(model, seed)
   if (is.null(mode))
     mode <- optimize_model(model, seed = seed, iter = iter, init = init,
-                           init_radius = init_radius)
-  if (is.list(mode)) mode <- mode$unconstrained
+                           init_radius = init_radius, jacobian = jacobian)
+  if (is.list(mode)) {
+    if (!is.null(mode$jacobian) && !identical(mode$jacobian, jacobian))
+      stop("mode was found with jacobian = ", mode$jacobian,
+           "; pass the same jacobian to laplace_model()", call. = FALSE)
+    mode <- mode$unconstrained
+  }
   if (!is.numeric(mode) || length(mode) != model$n_unconstrained ||
       any(!is.finite(mode)))
     stop("mode must be the result of optimize_model() or ",
          model$n_unconstrained, " finite unconstrained values", call. = FALSE)
-  opts <- list(as.integer(seed), draws, TRUE,
+  opts <- list(as.integer(seed), draws, jacobian,
                stanfit_flag(calculate_lp, "calculate_lp"),
                algorithm_count(refresh, "refresh", 0L))
   started <- proc.time()[["elapsed"]]

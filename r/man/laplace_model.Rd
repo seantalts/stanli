@@ -6,7 +6,7 @@
 \usage{
 laplace_model(
   model,
-  seed = 1,
+  seed = NULL,
   draws = 1000,
   mode = NULL,
   jacobian = TRUE,
@@ -20,7 +20,8 @@ laplace_model(
 \arguments{
 \item{model}{A `stanli_model`.}
 
-\item{seed}{Seed.}
+\item{seed}{Optional integer seed, or `NULL` (default) to draw one from
+R's RNG.}
 
 \item{draws}{Number of draws.}
 
@@ -28,10 +29,11 @@ laplace_model(
 or a point on the unconstrained scale (see [unconstrain()]). `NULL` runs
 [optimize_model()] with `seed`, `iter`, `init` and `init_radius`.}
 
-\item{jacobian}{Must be `TRUE`. As for [optimize_model()], the
-change-of-variables Jacobian is part of the compiled model, so the mode
-and the curvature are those of the posterior on the unconstrained scale.
-CmdStan's `laplace` has the same default.}
+\item{jacobian}{`TRUE`, the default as in CmdStan's `laplace`, expands
+the posterior density of the unconstrained parameters, with the
+change-of-variables Jacobian. `FALSE` expands the density without it,
+about a penalized maximum likelihood. The mode must come from
+[optimize_model()] with the same `jacobian`.}
 
 \item{iter, init, init_radius}{Settings for the optimizer when `mode` is
 `NULL`.}

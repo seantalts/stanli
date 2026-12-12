@@ -156,14 +156,58 @@ void extremum_bwd(KernelCtx& ctx) {
   if (a1) extremum_side<Maximum>(ctx, 1, a0, a1);
 }
 
-// The selection functions take the direct backward; the discarded branch
-// keeps their nested-tape instantiation out of the binary.
+// Closed-form pure-double backward matching
+// deps/math/stan/math/rev/fun/log_inv_logit_diff.hpp:
+//   da -= dout * (inv(expm1(b - a)) + inv_logit(a))
+//   db -= dout * (inv(expm1(a - b)) + inv_logit(b))
+// Iterates descending so broadcast scalar adjoints accumulate in the exact
+// reverse-sweep order of Stan Math's tape.
+void log_inv_logit_diff_bwd(KernelCtx& ctx) {
+  const bool a0 = ctx.in_adj[0].data != nullptr;
+  const bool a1 = ctx.in_adj[1].data != nullptr;
+  if (!a0 && !a1) return;
+  const bool s0 = ctx.in[0].len == 1, s1 = ctx.in[1].len == 1;
+  const int64_t n = ctx.out.len;
+  const double* x = ctx.in[0].data;
+  const double* y = ctx.in[1].data;
+  const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  double acc0 = 0.0;
+  double acc1 = 0.0;
+  for (int64_t i = n; i-- > 0;) {
+    const double a = x[s0 ? 0 : i];
+    const double b = y[s1 ? 0 : i];
+    const double d = dout[i];
+    if (a0) {
+      const double da = d * (stan::math::inv(stan::math::expm1(b - a)) +
+                             stan::math::inv_logit(a));
+      if (s0)
+        acc0 -= da;
+      else
+        ctx.in_adj[0].data[i] -= da;
+    }
+    if (a1) {
+      const double db = d * (stan::math::inv(stan::math::expm1(a - b)) +
+                             stan::math::inv_logit(b));
+      if (s1)
+        acc1 -= db;
+      else
+        ctx.in_adj[1].data[i] -= db;
+    }
+  }
+  if (a0 && s0) ctx.in_adj[0].data[0] += acc0;
+  if (a1 && s1) ctx.in_adj[1].data[0] += acc1;
+}
+
+// The selection functions and log_inv_logit_diff take the direct backward; the
+// discarded branch keeps their nested-tape instantiation out of the binary.
 template <uint16_t Code, typename F>
 void binary_bwd_for(KernelCtx& ctx, F&& f) {
   if constexpr (Code == OP_FMAX)
     extremum_bwd<true>(ctx);
   else if constexpr (Code == OP_FMIN)
     extremum_bwd<false>(ctx);
+  else if constexpr (Code == OP_LOG_INV_LOGIT_DIFF)
+    log_inv_logit_diff_bwd(ctx);
   else if constexpr (Code == OP_LOG_MODIFIED_BESSEL_1) {
     if (!ctx.in_adj[0].data && ctx.in_adj[1].data) {
       const bool s0 = ctx.in[0].len == 1, s1 = ctx.in[1].len == 1;
@@ -199,7 +243,7 @@ void binary_bwd_for(KernelCtx& ctx, F&& f) {
 }
 
 constexpr bool direct_binary_backward(uint16_t code) {
-  return code == OP_FMAX || code == OP_FMIN;
+  return code == OP_FMAX || code == OP_FMIN || code == OP_LOG_INV_LOGIT_DIFF;
 }
 
 #define STANLI_DEFINE_BINARY(code, name, fn)                                  \

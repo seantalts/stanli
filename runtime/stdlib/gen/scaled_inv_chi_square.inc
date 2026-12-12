@@ -515,7 +515,7 @@ struct scaled_inv_chi_square_lpdf_family {
     (void)act;
     const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, x[1]);
     const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v8);
-    const double v10 = ir::table_value_of<360u>(v8);
+    const double v10 = ir::table_value_of<OP_LGAMMA>(v8);
     const double v11 = (v8) * (v9) + (-(v10));
     const double v12 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
     const double v13 = (x[1]) * (v12) + (v11);
@@ -560,7 +560,7 @@ struct scaled_inv_chi_square_lpdf_family {
       const double v48 = ir::binary_value_of<(ir::BinaryOp)2>(a23, v8);
       const double v49 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a23);
       a8 += a23 * v9;
-      ir::table_pullback_of<360u>(v8, v10, v49, a8);
+      ir::table_pullback_of<OP_LGAMMA>(v8, v10, v49, a8);
       ir::unary_pullback_of<(ir::UnaryOp)2>(0u, v8, v9, v48, a8);
       const double v51 = ir::binary_value_of<(ir::BinaryOp)2>(a8, 0x1.0000000000000p-1);
       const double v52 = ir::binary_value_of<(ir::BinaryOp)0>(v44, v51);
@@ -652,7 +652,7 @@ struct scaled_inv_chi_square_lpdf_family {
         const double v48 = ir::binary_value_of<(ir::BinaryOp)2>(a23, v8[i]);
         const double v49 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a23);
         a8 += a23 * v9[i];
-        ir::table_pullback_of<360u>(v8[i], v10[i], v49, a8);
+        ir::table_pullback_of<OP_LGAMMA>(v8[i], v10[i], v49, a8);
         ir::unary_pullback_of<(ir::UnaryOp)2>(0u, v8[i], v9[i], v48, a8);
         const double v51 = ir::binary_value_of<(ir::BinaryOp)2>(a8, 0x1.0000000000000p-1);
         const double v52 = ir::binary_value_of<(ir::BinaryOp)0>(v44, v51);
