@@ -639,13 +639,10 @@ STANLI_INT_CDF_LIST(STANLI_DECLARE_FWD)
 STANLI_TWO_INT_CDF_LIST(STANLI_DECLARE_FWD)
 #undef STANLI_DECLARE_FWD
 
-// Hand-written GLM kernels.
+// Pure-double GLM forwards (runtime/kernels/glm_kernels.cpp).
 void bernoulli_logit_glm_fwd(KernelCtx&);
-void bernoulli_logit_glm_bwd(KernelCtx&);
 void poisson_log_glm_fwd(KernelCtx&);
-void poisson_log_glm_bwd(KernelCtx&);
 void neg_binomial_2_log_glm_fwd(KernelCtx&);
-void neg_binomial_2_log_glm_bwd(KernelCtx&);
 }  // namespace dens
 }  // namespace stanli
 

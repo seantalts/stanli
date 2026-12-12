@@ -414,6 +414,7 @@ struct Verifier {
       // Op-specific invariants (exhaustive switch for -Werror=switch-enum).
       const bool compensated = (op.flags & kCompensated) != 0;
       const bool adj_overwrite = (op.flags & kAdjOverwrite) != 0;
+      const bool keep_unread = (op.flags & kKeepUnread) != 0;
       if (adj_overwrite && compensated) {
         pop_scope();
         return fail("op cannot carry both kAdjOverwrite and kCompensated",
@@ -425,6 +426,17 @@ struct Verifier {
         return fail(
             std::string(op_kind_name(op.kind)) + " cannot carry kAdjOverwrite",
             fn_id, r, oi);
+      }
+      if (keep_unread && (op.n_out == 0 || op.kind == OpKind::Yield ||
+                          op.kind == OpKind::For || op.kind == OpKind::While ||
+                          op.kind == OpKind::If || op.kind == OpKind::Const ||
+                          op.kind == OpKind::Arg || op.kind == OpKind::Rng ||
+                          op.kind == OpKind::AdjRead)) {
+        pop_scope();
+        return fail(std::string(op_kind_name(op.kind)) +
+                        " cannot carry kKeepUnread (requires non-control "
+                        "value-producing op)",
+                    fn_id, r, oi);
       }
       switch (op.kind) {
         case OpKind::Const: {
@@ -825,6 +837,65 @@ struct Verifier {
                                       out_v)) {
                 pop_scope();
                 return false;
+              }
+            }
+          }
+          if ((op.law & kForBlock) != 0) {
+            if ((op.law & kForReverse) == 0 &&
+                (op.n_out != 0 || body.args.size() != 1)) {
+              pop_scope();
+              return fail(
+                  "forward kForBlock For must have n_out=0 and a single iv "
+                  "region arg",
+                  fn_id, r, oi);
+            }
+            std::vector<RegionId> stack{r0};
+            while (!stack.empty()) {
+              const RegionId cur = stack.back();
+              stack.pop_back();
+              for (OpId boi : m.regions[cur.v].ops) {
+                const Op bop = m.op(boi);
+                if (bop.kind == OpKind::For || bop.kind == OpKind::While) {
+                  pop_scope();
+                  return fail("kForBlock For body cannot contain nested loop",
+                              fn_id, cur, boi);
+                }
+                if (bop.kind == OpKind::Print || bop.kind == OpKind::Rng ||
+                    bop.kind == OpKind::FatalError) {
+                  pop_scope();
+                  return fail(
+                      "kForBlock For body cannot contain Print, Rng, or "
+                      "FatalError",
+                      fn_id, cur, boi);
+                }
+                if (bop.kind == OpKind::CallKernel &&
+                    bop.aux < m.sites.size() &&
+                    (m.sites[bop.aux].stateful ||
+                     m.sites[bop.aux].make_state != nullptr)) {
+                  pop_scope();
+                  return fail(
+                      "kForBlock For body cannot contain stateful CallKernel",
+                      fn_id, cur, boi);
+                }
+                if (bop.kind == OpKind::AdjZero &&
+                    ((bop.law & kAdjZeroPrefix) != 0 ||
+                     (bop.n_in >= 1 && m.types[m.in(bop, 0).v].size() != 1))) {
+                  pop_scope();
+                  return fail(
+                      "kForBlock For body AdjZero must target scalar cell only",
+                      fn_id, cur, boi);
+                }
+                for (int k = 0; k < bop.n_out; ++k) {
+                  if (m.types[m.out(bop, k).v].size() != 1) {
+                    pop_scope();
+                    return fail(
+                        "kForBlock For body ops must produce scalar outputs "
+                        "only",
+                        fn_id, cur, boi);
+                  }
+                }
+                for (int k = 0; k < bop.n_regions; ++k)
+                  stack.push_back(bop.region_id(k));
               }
             }
           }

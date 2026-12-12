@@ -2743,6 +2743,105 @@ int main() {
   check_multinomial_density();
   check_multinomial_logit_densities();
   check_dirichlet_recorder();
+  // Pure-double GLM edge cases: scalar Poisson normalization, extreme NB2
+  // (phi=1e300, eta=-100 and eta=1000), and scalar intercept NaN diagnostic.
+  {
+    using namespace stanli;
+    using stan::math::var;
+    // 1. Scalar y in poisson_log_glm_lpmf (!propto): lgamma(y + 1) subtracted
+    //    once (matching Stan Math), not N times.
+    {
+      const int N = 4, P = 2;
+      const std::vector<double> X = {0.1, 0.2, 0.3, 0.4, -0.5, 0.6, -0.7, 0.8};
+      const std::vector<double> alpha = {0.25};
+      const std::vector<double> beta = {0.5, -0.3};
+      std::vector<int> idata = {3, 3, 3, 3};
+      append_glm_layout(idata, N, P, kGlmScalarFirstOutcome);
+      auto r = testutil::run_one_op(OP_POISSON_LOG_GLM_LPMF, {X, alpha, beta},
+                                    {true, true, true}, idata, 0x07u);
+      stan::math::nested_rev_autodiff nested;
+      Eigen::Matrix<var, -1, -1> Xv(N, P);
+      for (int i = 0; i < N * P; ++i) Xv.data()[i] = X[(size_t)i];
+      var av = alpha[0];
+      Eigen::Matrix<var, -1, 1> bv(P);
+      for (int j = 0; j < P; ++j) bv(j) = beta[(size_t)j];
+      var lp = stan::math::poisson_log_glm_lpmf<false>(3, Xv, av, bv);
+      stan::math::grad(lp.vi_);
+      expect_true("poisson_log_glm scalar y lp",
+                  std::fabs(r.value - lp.val()) <= 1e-12);
+      expect_true("poisson_log_glm scalar y dalpha",
+                  std::fabs(r.grad[(size_t)(N * P)] - av.adj()) <= 1e-12);
+    }
+    // 2. neg_binomial_2_log_glm extreme phi=1e300, eta=-100 (no premature
+    //    underflow of exp(eta - log(phi)) before multiplying by y + phi).
+    {
+      const std::vector<double> X = {0.0};
+      const std::vector<double> alpha = {-100.0};
+      const std::vector<double> beta = {0.0};
+      const std::vector<double> phi = {1e300};
+      std::vector<int> idata = {0};
+      append_glm_layout(idata, 1, 1, 0);
+      auto r = testutil::run_one_op(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF,
+                                    {X, alpha, beta, phi},
+                                    {false, true, false, false}, idata, 0x02u);
+      const double want = -std::exp(-100.0);
+      expect_true("nb2_glm phi=1e300 eta=-100 dalpha",
+                  std::fabs(r.grad[0] - want) <= std::fabs(want) * 1e-12);
+    }
+    // 3. neg_binomial_2_log_glm eta=1000: preserves Stan Math NaN pullback.
+    {
+      const std::vector<double> X = {0.0};
+      const std::vector<double> alpha = {1000.0};
+      const std::vector<double> beta = {0.0};
+      const std::vector<double> phi = {2.0};
+      std::vector<int> idata = {1};
+      append_glm_layout(idata, 1, 1, 0);
+      auto r = testutil::run_one_op(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF,
+                                    {X, alpha, beta, phi},
+                                    {false, true, false, false}, idata, 0x02u);
+      expect_true("nb2_glm eta=1000 dalpha is NaN", std::isnan(r.grad[0]));
+    }
+    // 4. Scalar NaN intercept diagnostic has no [1] index.
+    for (uint16_t op : {OP_BERNOULLI_LOGIT_GLM_LPMF, OP_POISSON_LOG_GLM_LPMF,
+                        OP_NEG_BINOMIAL_2_LOG_GLM_LPMF}) {
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      std::vector<std::vector<double>> args = {{1.0}, {qnan}, {0.5}};
+      std::vector<bool> active = {false, true, true};
+      uint8_t variant = 0x06u;
+      if (op == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF) {
+        args.push_back({2.0});
+        active.push_back(false);
+      }
+      std::vector<int> idata = {1};
+      append_glm_layout(idata, 1, 1, 0);
+      std::string msg;
+      try {
+        (void)testutil::run_one_op(op, args, active, idata, variant);
+      } catch (const std::domain_error& e) {
+        msg = e.what();
+      }
+      expect_true("glm scalar NaN intercept message",
+                  msg.find("Intercept is nan") != std::string::npos);
+    }
+    // 5. poisson_log_glm compensated sum precision across 1,024 rows with
+    //    one dominant row (eta[0]=37, rest=0): retains all 1,023 unit rows.
+    {
+      constexpr int N = 1024;
+      std::vector<double> X(N, 0.0);
+      X[0] = 37.0;
+      const std::vector<double> alpha = {0.0};
+      const std::vector<double> beta = {1.0};
+      std::vector<int> idata(N, 0);
+      append_glm_layout(idata, N, 1, 0);
+      auto r = testutil::run_one_op(OP_POISSON_LOG_GLM_LPMF, {X, alpha, beta},
+                                    {false, true, false}, idata, 0x02u);
+      const double want = -std::exp(37.0) - static_cast<double>(N - 1);
+      expect_true("poisson_log_glm 1024-row compensated lp",
+                  std::fabs(r.value - want) <= 2.0);
+      expect_true("poisson_log_glm 1024-row compensated dalpha",
+                  std::fabs(r.grad[0] - want) <= 2.0);
+    }
+  }
   check_probit_alias();
   check_wiener_fixed_observation();
   check_ordered_probit_edges();

@@ -7766,10 +7766,10 @@ int main() {
     X << 0.3, -0.2, 1.1, 0.4, -0.5, 0.9, 0.2, 0.7;
     var want = stan::math::poisson_log_glm_lpmf<false>(3, X, alpha, beta);
     want.grad();
-    check(lp == want.val(), "glm scalar outcome value");
-    check(grad[0] == alpha.adj() && grad[1] == beta(0).adj() &&
-              grad[2] == beta(1).adj(),
-          "glm scalar outcome gradients");
+    expect_ulp("glm scalar outcome value", lp, want.val(), 1);
+    expect_ulp("glm scalar outcome grad[0]", grad[0], alpha.adj(), 1);
+    expect_ulp("glm scalar outcome grad[1]", grad[1], beta(0).adj(), 1);
+    expect_ulp("glm scalar outcome grad[2]", grad[2], beta(1).adj(), 1);
     stan::math::recover_memory();
   }
 

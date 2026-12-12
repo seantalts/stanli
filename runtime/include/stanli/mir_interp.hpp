@@ -3779,6 +3779,9 @@ class MirInterp {
   }
 };
 
+extern template class MirInterp<double>;
+extern template class MirInterp<stan::math::var>;
+
 }  // namespace stanli
 
 #endif

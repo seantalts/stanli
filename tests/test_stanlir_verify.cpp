@@ -2033,6 +2033,207 @@ void test_for_chunk_reduce_flag_legality() {
   }
 }
 
+void test_for_block_and_keep_unread_invariants() {
+  // 1. Invalid: forward kForBlock with carried outputs (n_out != 0).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(16));
+    const ValueId zero = b.constant(0.0);
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(15), {zero},
+                   [&](ValueId iv, const std::vector<ValueId>& carried) {
+                     const ValueId s = b.binary(BinaryOp::Add, carried[0],
+                                                b.extract(x, {iv}));
+                     return std::vector<ValueId>{s};
+                   });
+    b.target_add(out[0]);
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    expect_invalid(m, IrStage::High, "for_block: carried outputs rejected",
+                   "forward kForBlock For must have n_out=0");
+  }
+
+  // 2. Invalid: kForBlock body with nested loop.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(16));
+    b.for_loop(b.constant_i32(0), b.constant_i32(15), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                            [&](ValueId, const std::vector<ValueId>&) {
+                              b.target_add(b.extract(x, {iv}));
+                              return std::vector<ValueId>{};
+                            });
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    expect_invalid(m, IrStage::High, "for_block: nested loop rejected",
+                   "kForBlock For body cannot contain nested loop");
+  }
+
+  // 3. Invalid: kForBlock body with non-scalar output.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(16));
+    b.for_loop(b.constant_i32(0), b.constant_i32(15), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId v = b.unary(UnaryOp::Neg, x);
+                 b.target_add(b.extract(v, {iv}));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    expect_invalid(m, IrStage::High, "for_block: non-scalar body op rejected",
+                   "kForBlock For body ops must produce scalar outputs only");
+  }
+
+  // 4. Invalid: kForBlock body with Print / FatalError.
+  {
+    Module m;
+    m.messages.push_back({});
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 b.emit(OpKind::Print, 0, {}, {});
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    expect_invalid(m, IrStage::High, "for_block: Print in body rejected",
+                   "kForBlock For body cannot contain Print, Rng, or");
+  }
+
+  // 5. Invalid: kForBlock body with stateful CallKernel.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(8));
+    KernelSite site;
+    site.stateful = true;
+    const uint32_t sid = (uint32_t)m.sites.size();
+    m.sites.push_back(site);
+    b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 b.emit(OpKind::CallKernel, (uint16_t)KernelCall::Forward, {xi},
+                        {}, sid);
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    expect_invalid(m, IrStage::High, "for_block: stateful CallKernel rejected",
+                   "kForBlock For body cannot contain stateful CallKernel");
+  }
+
+  // 5b. Invalid: kForBlock body with vector AdjZero.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Bwd);
+    const ValueId x = b.param(Type::vec(8));
+    const RegionId rev_body{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    const RegionId saved = b.current_region();
+    b.set_region(rev_body);
+    b.emit(OpKind::AdjZero, 0, {x}, {});
+    b.emit(OpKind::Yield, 0, {}, {});
+    b.set_region(saved);
+    b.emit(OpKind::For, 0, {b.constant_i32(8)}, {}, 0,
+           (uint8_t)(kForReverse | kForBlock), 0, 1, rev_body);
+    Function& f = m.functions[fn];
+    f.n_adj_cells = 1;
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[x.v] = 0;
+    f.adj_cell_offset = {0};
+    f.n_adj = 8;
+    expect_invalid(m, IrStage::PostAD, "for_block: vector AdjZero rejected",
+                   "kForBlock For body AdjZero must target scalar cell only");
+  }
+
+  // 5c. Invalid: kForBlock body with kAdjZeroPrefix AdjZero.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Bwd);
+    const RegionId rev_body{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    const RegionId saved = b.current_region();
+    b.set_region(rev_body);
+    b.emit(OpKind::AdjZero, 0, {}, {}, 1u, kAdjZeroPrefix);
+    b.emit(OpKind::Yield, 0, {}, {});
+    b.set_region(saved);
+    b.emit(OpKind::For, 0, {b.constant_i32(8)}, {}, 0,
+           (uint8_t)(kForReverse | kForBlock), 0, 1, rev_body);
+    m.functions[fn].n_adj = 4;
+    expect_invalid(m, IrStage::PostAD,
+                   "for_block: kAdjZeroPrefix AdjZero rejected",
+                   "kForBlock For body AdjZero must target scalar cell only");
+  }
+
+  // 6. Valid: kKeepUnread on value-producing Unary op.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    (void)b.unary(UnaryOp::Lgamma, x);
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::Unary)
+        m.or_op_flags(oi, (uint8_t)(kMayThrow | kKeepUnread));
+    expect_valid(m, IrStage::High, "keep_unread: valid on Unary");
+  }
+
+  // 7. Invalid: kKeepUnread on non-value-producing op (TargetAdd).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    b.target_add(x);
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::TargetAdd)
+        m.or_op_flags(oi, (uint8_t)kKeepUnread);
+    expect_invalid(m, IrStage::High, "keep_unread: illegal on TargetAdd",
+                   "cannot carry kKeepUnread");
+  }
+
+  // 8. Invalid: kKeepUnread on Const and For.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    (void)b.constant(1.0);
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::Const)
+        m.or_op_flags(oi, (uint8_t)kKeepUnread);
+    expect_invalid(m, IrStage::High, "keep_unread: illegal on Const",
+                   "cannot carry kKeepUnread");
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId zero = b.constant(0.0);
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(3), {zero},
+                   [&](ValueId, const std::vector<ValueId>& c) { return c; });
+    b.target_add(out[0]);
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_flags(oi, (uint8_t)kKeepUnread);
+    expect_invalid(m, IrStage::High, "keep_unread: illegal on For",
+                   "cannot carry kKeepUnread");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2053,6 +2254,7 @@ int main() {
   test_comp_cell_partial_adj_zero_preserves_untouched_elements();
   test_comp_cell_consecutive_loops_and_backedge_flush();
   test_for_chunk_reduce_flag_legality();
+  test_for_block_and_keep_unread_invariants();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

@@ -8,20 +8,26 @@ using namespace dens;
 
 void register_fused_glm_gather_kernel();
 void register_stdlib_density_kernels();
+void register_dirichlet_kernel();
 
 void register_density_kernels() {
   register_fused_glm_gather_kernel();
   register_stdlib_density_kernels();
-  // Hand-written GLM kernels (fused matrix GEMV/BLAS).
-  register_kernel(OP_BERNOULLI_LOGIT_GLM_LPMF,
-                  Kernel{bernoulli_logit_glm_fwd, bernoulli_logit_glm_bwd,
-                         density_scratch<3>, nullptr, backward_reads_none});
-  register_kernel(OP_POISSON_LOG_GLM_LPMF,
-                  Kernel{poisson_log_glm_fwd, poisson_log_glm_bwd,
-                         density_scratch<3>, nullptr, backward_reads_none});
-  register_kernel(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF,
-                  Kernel{neg_binomial_2_log_glm_fwd, neg_binomial_2_log_glm_bwd,
-                         density_scratch<4>, nullptr, backward_reads_none});
+  register_dirichlet_kernel();
+  // Hand-written pure-double GLM kernels reusing density_bwd<N> so StanLIR AD
+  // recognizes their saved-partials pullback by function pointer.
+  Kernel bern_glm{bernoulli_logit_glm_fwd, density_bwd<3>, density_scratch<3>,
+                  nullptr, backward_reads_none};
+  bern_glm.derivative_mechanism = "closed form";
+  register_kernel(OP_BERNOULLI_LOGIT_GLM_LPMF, bern_glm);
+  Kernel pois_glm{poisson_log_glm_fwd, density_bwd<3>, density_scratch<3>,
+                  nullptr, backward_reads_none};
+  pois_glm.derivative_mechanism = "closed form";
+  register_kernel(OP_POISSON_LOG_GLM_LPMF, pois_glm);
+  Kernel nb2_glm{neg_binomial_2_log_glm_fwd, density_bwd<4>, density_scratch<4>,
+                 nullptr, backward_reads_none};
+  nb2_glm.derivative_mechanism = "closed form";
+  register_kernel(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, nb2_glm);
 #define STANLI_REGISTER_CDF(code, fn, n)                                       \
   register_kernel(code, with_cached_micro(Kernel{fn##_fwd_gen, density_bwd<n>, \
                                                  density_scratch<n>, nullptr,  \
