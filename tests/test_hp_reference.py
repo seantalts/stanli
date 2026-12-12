@@ -75,10 +75,6 @@ class GateAgreement(unittest.TestCase):
         import verify_refs
         rng = random.Random(7)
         for _ in range(200):
-            n = rng.randint(1, 8)
-            a = [rng.uniform(-1e3, 1e3) * rng.choice([1, 1e-6]) for _ in range(n)]
-            b = [x * (1 + rng.uniform(-1e-9, 1e-9)) for x in a]
-            self.assertEqual(metrics.grad_error(a, b), verify_refs.fast_dev([0.0] + a, [0.0] + b)[0])
             x, y = rng.uniform(-1e4, 1e4), rng.uniform(-1e4, 1e4)
             self.assertEqual(metrics.lp_error(x, y), verify_refs.pair_dev(x, y)[0])
 

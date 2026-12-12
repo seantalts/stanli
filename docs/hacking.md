@@ -203,8 +203,7 @@ Step by step:
 
 5. **The passes rewrite each program, and AD differentiates it.**
    `run_model_passes` in `stanlir_lower_mir.cpp` sets the order. For
-   `log_prob`, fast mode first unrolls small density loops, and every mode
-   then records its loops once with data known and parameters unknown, and
+   `log_prob`, it first records its loops once with data known and parameters unknown, and
    replaces each by a loop over table rows (`pass_loop_data_tables`). Both
    programs then go through `run_stanlir_passes`: dead-code removal,
    splitting of target sums, store forwarding, constant folding and
@@ -212,9 +211,7 @@ Step by step:
    of a GP covariance kernel with the jitter on its diagonal, shared
    eigendecompositions and the selection of Accelerate kernels. `log_prob`
    then gets the fused GLM pass
-   ([`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp)), the
-   observation collapse in fast mode
-   ([`stanlir_collapse.cpp`](../runtime/src/stanlir_collapse.cpp)), and,
+   ([`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp)), and,
    when the build has no JIT or `STANLI_DISABLE_JIT` is set, a pass that
    turns simple loops into vector ops for the interpreter. stanli then
    turns a multiply whose only use is an add or a subtract in the same
@@ -261,7 +258,7 @@ To follow three small models through these layers, read
 | [`runtime/src/mir_decode.cpp`](../runtime/src/mir_decode.cpp), [`portable_mir_reader.cpp`](../runtime/src/portable_mir_reader.cpp), [`mir_reader.cpp`](../runtime/src/mir_reader.cpp) | Decodes compact portable MIR into the MIR representation, then resolves names and validates it. |
 | [`runtime/src/lower.cpp`](../runtime/src/lower.cpp), [`lower_direct.cpp`](../runtime/src/lower_direct.cpp), [`lower_host.cpp`](../runtime/src/lower_host.cpp), [`lower_solver_hooks.cpp`](../runtime/src/lower_solver_hooks.cpp) | `compile_model`: prepares the data, lays out the parameters and output columns, and asks the StanLIR lowerer for the two programs. |
 | [`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp), [`callback_compile.cpp`](../runtime/src/callback_compile.cpp) | The one MIR-to-StanLIR lowerer, for whole models, solver callbacks and standalone functions. |
-| [`runtime/src/stanlir_passes.cpp`](../runtime/src/stanlir_passes.cpp), [`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp), [`stanlir_collapse.cpp`](../runtime/src/stanlir_collapse.cpp) | The StanLIR passes. |
+| [`runtime/src/stanlir_passes.cpp`](../runtime/src/stanlir_passes.cpp), [`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp) | The StanLIR passes. |
 | [`runtime/src/stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp) | Reverse-mode AD on StanLIR, and the SLR1 serialization that the JIT reads. |
 | [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp), [`rust/stanli_jit/`](../rust/stanli_jit/README.md), [`stanlir_profile.cpp`](../runtime/src/stanlir_profile.cpp) | Running a program: the `Executor`, the runner, the interpreter, the Cranelift JIT, and the interpreter's op profiler. |
 | [`runtime/src/reduce_sum.cpp`](../runtime/src/reduce_sum.cpp), [`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp), [`whiten.cpp`](../runtime/src/whiten.cpp) | `reduce_sum` child programs and their deterministic parallel loops; the change of variables for Laplace whitening (`whiten_program`). |

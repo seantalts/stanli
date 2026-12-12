@@ -305,8 +305,7 @@ class CiPolicyTest(unittest.TestCase):
         # only the build; the failed test still fails the job.
         names = [step.get("name") for step in self.jobs["build"]["steps"]]
         for name in ("Restore posteriordb (models and data only)",
-                     "Corpus verification against CmdStan references",
-                     "Fast-mode corpus verification against CmdStan references"):
+                     "Corpus verification against CmdStan references"):
             with self.subTest(step=name):
                 step = self.step("build", name)
                 self.assertGreater(names.index(name), names.index("Tests"))

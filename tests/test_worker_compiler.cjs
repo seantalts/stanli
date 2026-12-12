@@ -65,13 +65,6 @@ async function reply(request) {
     throw new Error("a small clean model reported compiler messages: " +
                     JSON.stringify(plain.warnings));
 
-  const slow = await reply({cmd: "compile", code: fastCode});
-  const fast = await reply({cmd: "compile", code: fastCode, fastMath: true});
-  if (slow.fastMath !== false || fast.fastMath !== true)
-    throw new Error("compile did not report fastMath");
-  if (!fast.mir.startsWith("STANLI5:") || fast.mir === slow.mir)
-    throw new Error("fastMath did not change the compiled MIR");
-
   const warned = await reply({cmd: "compile", code: warningCode});
   if (warned.warnings.length !== 1 ||
       !warned.warnings[0].includes("chained comparison"))

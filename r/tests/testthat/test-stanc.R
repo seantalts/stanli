@@ -172,7 +172,6 @@ test_that("V8 and QuickJSR give the same MIR, warnings and errors", {
     model { y ~ normal(a + b * x, sigma); }"
   cases <- list(
     valid = list(code = regression),
-    fast = list(code = regression, fast_math = TRUE),
     warning = list(code = "parameters { @foo real mu; } model { mu ~ normal(0, 1); }"),
     include = list(code = paste0("functions {\n#include twice.stanfunctions\n}\n",
                                  "parameters { real mu; }\n",
@@ -511,62 +510,4 @@ test_that("runtime asset names match the five published targets", {
   actual <- mapply(stanli:::runtime_asset, os, arch, USE.NAMES = FALSE)
 
   expect_equal(actual, published)
-})
-
-test_that("fast_math selects the fast producer in every compile path", {
-  seen <- NULL
-  run_stanc <- function(compiler, args, stdout, stderr) {
-    seen <<- args
-    con <- file(stdout, open = "wb")
-    writeChar("STANLI5:ZmFrZQ==", con, eos = NULL, useBytes = TRUE)
-    close(con)
-    write_messages(args)
-    0L
-  }
-  stanli:::mir_from_binary("fake", "model {}", run_stanc = run_stanc)
-  expect_length(seen, 3)
-  stanli:::mir_from_binary("fake", "model {}", run_stanc = run_stanc,
-                           fast_math = TRUE)
-  expect_identical(seen[[1]], "--fast-math")
-  expect_length(seen, 4)
-
-  for (engine in installed_js_engines()) {
-    js <- bare_js_context(engine)
-    js$eval("globalThis.__calls = [];
-    globalThis.stanli_compile = function() {
-      globalThis.__calls.push('plain'); return {result: 'STANLI5:cGxhaW4='};
-    };
-    globalThis.stanli_compile_fast = function() {
-      globalThis.__calls.push('fast'); return {result: 'STANLI5:ZmFzdA=='};
-    }; 0")
-    restore <- use_js_compiler(engine, js$ctx)
-    on.exit(restore(), add = TRUE)
-    expect_identical(stanli:::mir_from_js("model {}", engine = engine),
-                     "STANLI5:cGxhaW4=")
-    expect_identical(stanli:::mir_from_js("model {}", fast_math = TRUE,
-                                          engine = engine),
-                     "STANLI5:ZmFzdA==")
-    expect_identical(jsonlite::fromJSON(js$eval("JSON.stringify(__calls)")),
-                     c("plain", "fast"))
-
-    js$eval("delete globalThis.stanli_compile_fast; 0")
-    expect_error(stanli:::mir_from_js("model {}", fast_math = TRUE,
-                                      engine = engine), "fast_math")
-    restore()
-  }
-})
-
-test_that("the bundled JavaScript compiler fuses multiply-adds only in fast mode", {
-  skip_without_js_compiler()
-
-  code <- "
-    data { int<lower=0> N; vector[N] x; vector[N] y; }
-    parameters { real a; real b; real<lower=0> sigma; }
-    model { y ~ normal(a + b * x, sigma); }"
-  plain <- stanli:::mir_from_js(code)
-  fast <- stanli:::mir_from_js(code, fast_math = TRUE)
-  expect_false(identical(plain, fast))
-  expect_true(raw_contains(portable_payload(fast), "fma"))
-  expect_false(raw_contains(portable_payload(plain), "fma"))
-  expect_identical(stanli:::stanc_mir(code, fast_math = FALSE), plain)
 })

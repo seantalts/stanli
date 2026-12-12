@@ -115,34 +115,6 @@ let arithmetic_preservation_test () =
   require (has_call "fma" explicit)
     "an explicit fused operation lost its source semantics"
 
-let fast_math_test () =
-  let code = {|
-    parameters { real a; real b; real z; }
-    model { target += a * b + z; }
-  |} in
-  let compile_fast ~fast_math code =
-    match Stanli_pipeline.compile_mir ~fast_math ~model_name:"fast_math_test" code with
-    | {result= Ok mir; _} -> mir
-    | {result= Error _; _} -> failwith "Stan source did not compile" in
-  let default = compile_fast ~fast_math:false code in
-  let fast = compile_fast ~fast_math:true code in
-  require (not (has_call "fma" default))
-    "fast_math=false fused a multiply-add";
-  require (has_call "fma" fast)
-    "fast_math=true did not run partial evaluation";
-  require (String.equal (encode default) (encode (compile code)))
-    "fast_math=false changed the default output";
-  let portable ?fast_math () =
-    match
-      Stanli_pipeline.compile_portable ?fast_math ~model_name:"fast_math_test" code
-    with
-    | {result= Ok encoded; _} -> encoded
-    | {result= Error _; _} -> failwith "Stan source did not compile" in
-  require (String.equal (portable ()) (portable ~fast_math:false ()))
-    "an explicit fast_math=false differs from the default";
-  require (not (String.equal (portable ()) (portable ~fast_math:true ())))
-    "fast_math=true left the portable encoding unchanged"
-
 let matching_loop =
   {|
     data {
@@ -312,10 +284,6 @@ let tuple_tests () =
       real first = draw_pair_rng(mu).1;
     }
   |} in
-  let fast =
-    match Stanli_pipeline.compile_mir ~fast_math:true ~model_name:"tuples" effect_once with
-    | {result= Ok mir; _} -> mir
-    | {result= Error _; _} -> failwith "Stan source did not compile" in
   List.iter
     (fun (label, mir) ->
       check_tuple_boundaries mir;
@@ -323,7 +291,7 @@ let tuple_tests () =
         (label ^ ": a tuple call in transformed data did not run exactly once");
       require (List.length (calls_of "draw_pair_rng" mir.generate_quantities) = 3)
         (label ^ ": a generated-quantities tuple call was duplicated or lost"))
-    [("O1", compile effect_once); ("fast math", fast); ("O0", compile_o0 effect_once)];
+    [("O1", compile effect_once); ("O0", compile_o0 effect_once)];
   let guarded = {|
     functions {
       tuple(real, int) advance(real x) { return (x - 1, x > 0); }
@@ -382,14 +350,19 @@ let tuple_tests () =
 
 (* Partial evaluation fuses a real a * b + c into fma. An integer one stays
    integer arithmetic, because fma returns a real. *)
-let fast_math_integer_test () =
+let partial_eval_integer_test () =
   let code = {|
     data { int d; int i; int j; array[10] real x; }
     parameters { real a; }
     model { target += a * x[d * (i - 1) + j]; target += a * a + x[1]; }
   |} in
   let mir =
-    match Stanli_pipeline.compile_mir ~fast_math:true ~model_name:"fast_math_int" code with
+    match
+      Stanli_pipeline.compile_mir_with_passes
+        ~passes:
+          {Stanli_pipeline.default_pass_selection with partial_evaluation= true}
+        ~model_name:"partial_eval_int" code
+    with
     | {result= Ok mir; _} -> mir
     | {result= Error _; _} -> failwith "Stan source did not compile" in
   let rec int_fma (e : Expr.Typed.t) =
@@ -408,7 +381,7 @@ let fast_math_integer_test () =
 (* Partial evaluation must not rewrite an expression into one that throws for
    inputs the original accepts, that computes something else, or that skips a
    bounds check. *)
-let fast_math_domain_test () =
+let partial_eval_domain_test () =
   let code = {|
     data { real x; int n; matrix[2, 2] A; matrix[2, 2] B; vector[5] v; }
     transformed data {
@@ -424,7 +397,12 @@ let fast_math_domain_test () =
     }
   |} in
   let mir =
-    match Stanli_pipeline.compile_mir ~fast_math:true ~model_name:"fast_math_domain" code with
+    match
+      Stanli_pipeline.compile_mir_with_passes
+        ~passes:
+          {Stanli_pipeline.default_pass_selection with partial_evaluation= true}
+        ~model_name:"partial_eval_domain" code
+    with
     | {result= Ok mir; _} -> mir
     | {result= Error _; _} -> failwith "Stan source did not compile" in
   let rec expr f (e : Expr.Typed.t) =
@@ -466,9 +444,8 @@ let () =
   require (materialized () > 0 && materialized () < List.length builtin_sets / 2)
     "simple compilation forced unrelated built-in overloads";
   arithmetic_preservation_test ();
-  fast_math_test ();
-  fast_math_integer_test ();
-  fast_math_domain_test ();
+  partial_eval_integer_test ();
+  partial_eval_domain_test ();
   tuple_tests ();
   List.iter (fun code ->
       match (Stanli_pipeline.compile_mir_with_passes

@@ -19,7 +19,6 @@
 - Models with dense linear algebra, ODE solvers or sequential recurrences
   spend much of their time in Stan Math in both engines, so they gain less.
   Most of them are still faster than CmdStan.
-- [Fast mode](#fast-mode) is <!--gen:fast_cmdstan_fast-->4.27x<!--/gen--> faster than CmdStan in geometric mean.
 
 All timings were measured on <!--gen:benchmark_hardware-->Apple M3 Ultra<!--/gen-->.
 
@@ -492,49 +491,6 @@ With loop vectorization on, the median model's gradient is 2.12x faster in Stanl
 | `sw_dist_sigma` | 3.92x | 2.06x |
 | `ch14_m14_4` | 5.79x | 3.09x |
 <!--/gen-->
-
-## Fast mode
-
-<!--gen:fast_lead-->
-The fast mode run is from 2026-11-13 (Stanli source `b4247512`), with models
-compiled and run in fast mode (`corpus_bench.py --fast-math`). The default
-mode run is from 2026-12-06 (Stanli source `f32ed2f3`). The two runs used
-different binaries, so the comparison below is between runs.
-<!--/gen-->
-
-| Fast mode | Result |
-| --- | ---: |
-| Models with paired gradient timings | <!--gen:fast_population-->346<!--/gen--> |
-| Median speedup over default mode | <!--gen:fast_median-->1.03x<!--/gen--> |
-| Geometric-mean speedup over default mode | <!--gen:fast_geomean-->1.60x<!--/gen--> |
-| Models at least 2x faster than default mode | <!--gen:fast_ge_two-->76<!--/gen--> |
-| Models at least 10x faster | <!--gen:fast_ge_ten-->29<!--/gen--> |
-| Models at least 100x faster | <!--gen:fast_ge_hundred-->4<!--/gen--> |
-| Models faster than CmdStan in fast mode | <!--gen:fast_beats_fast-->338<!--/gen--> |
-| Models faster than CmdStan in default mode | <!--gen:fast_beats_default-->344<!--/gen--> |
-
-The large gains come from models whose likelihood repeats over the data. Fast
-mode evaluates such a term once per distinct row or group.
-In fast mode, <!--gen:fast_slowest-->the slowest model, `s2_multinomial`, is 5.01x slower.<!--/gen-->
-
-The largest gains, gradient time in microseconds:
-
-<!--gen:fast_top_table-->
-| model | default | fast | fast vs default |
-| --- | ---: | ---: | ---: |
-| `radon_pooled` | 23.7 | 0.0754 | 314x faster |
-| `nes` | 13.3 | 0.0727 | 183x faster |
-| `logearn_interaction_z` | 5.55 | 0.0509 | 109x faster |
-| `logearn_interaction` | 5.53 | 0.0511 | 108x faster |
-| `logearn_logheight_male` | 3.88 | 0.0446 | 87x faster |
-| `logearn_height_male` | 3.79 | 0.0448 | 85x faster |
-| `nes_logit_model` | 6.76 | 0.101 | 67x faster |
-| `earn_height` | 2.5 | 0.0382 | 66x faster |
-<!--/gen-->
-
-The fast-mode table for each model, the raw observations and the build
-identity are in
-[`output/corpus-performance-fast/`](../output/corpus-performance-fast/README.md).
 
 <a id="how-we-measure"></a>
 

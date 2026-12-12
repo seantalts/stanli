@@ -254,7 +254,7 @@ double multinomial_coefficient(uint16_t opcode, const int* counts,
 // Math's exact error). Never throws.
 std::shared_ptr<const LpmfNormCache> build_lpmf_norm_cache(
     uint16_t opcode, uint8_t variant, const int64_t* in_len, int n_in,
-    int64_t out_len, const int* idata, int64_t n_idata, bool fast_mode);
+    int64_t out_len, const int* idata, int64_t n_idata);
 
 }  // namespace stanli
 

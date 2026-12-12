@@ -730,11 +730,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/message_sink.cpp
   runtime/src/executor_pool.cpp
   runtime/src/data.cpp
-  runtime/src/data_var_context.cpp
-  # Fast-mode observation collapse. Last, so that adding to it does not move
-  # the code the default path runs.
-  runtime/src/collapse_linear.cpp
-  runtime/kernels/collapse_kernels.cpp)
+  runtime/src/data_var_context.cpp)
 # StanLIR IR, passes, verifier, AD, interpreter, JIT runner and MIR lowering
 # live in their own object library so pure IR unit tests and StanLIR-only
 # rebuilds do not compile heavy Stan Math kernel translation units.
@@ -751,7 +747,6 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_jit_runner.cpp
   runtime/src/stanlir_fuse_glm.cpp
   runtime/src/stanlir_reroll.cpp
-  runtime/src/stanlir_collapse.cpp
   runtime/src/stanlir_profile.cpp)
 if(MSVC)
   set_source_files_properties(${STANLI_IR_SOURCES}
@@ -1913,11 +1908,11 @@ set(STANLI_TESTS
   test_ode_adjoint_direct
   test_structured_checks
   test_mir_unary_fallback test_mir_binary_fallback test_mir_reduction_fallback
-  test_fast_math test_pass_dump
+  test_pass_dump
   test_function_registry test_function_shape
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
-  test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_background_jit
   test_stanlir_reroll test_stanlir_profile
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
@@ -2148,9 +2143,6 @@ find_package(Python3 3.11 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
   add_test(NAME test_corpus_sampling_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_corpus_sampling.py
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_fast_sampling_check
-           COMMAND ${Python3_EXECUTABLE} tests/test_fast_sampling_check.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_corpus_sampling
            COMMAND ${Python3_EXECUTABLE} tools/check_corpus_sampling.py
@@ -2552,7 +2544,7 @@ endif()
 list(APPEND STANLI_DEBUG_SWITCH_TESTS
   test_execution_report test_sampler_parity test_lower
   test_structured_checks
-  test_fast_math test_stanlir_fuse_glm
+  test_stanlir_fuse_glm
   test_solve_reuse test_cross_path test_write_array
   test_odevariadic test_algebra test_brmsmono
   test_wa_parallel_switches test_pass_dump_switches
@@ -2604,7 +2596,7 @@ endforeach()
 # without running the heavy Stan Math density-oracle shards or full corpus.
 set(STANLI_SAN_PR_TESTS
   test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
-  test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
   test_stanli_jit test_row_kernel test_reduce_sum
   test_wa_parallel)

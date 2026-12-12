@@ -561,7 +561,6 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
                                size_t err_len) {
   const uint32_t seed = opts.seed;
   const int threads_per_chain = opts.threads_per_chain;
-  const bool fast_math = opts.fast_math != 0;
   try {
     if (threads_per_chain < 1)
       throw std::invalid_argument("threads_per_chain must be positive");
@@ -573,7 +572,6 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     stanli::DataMap data = stanli::DataMap::from_json(data_json);
     stanli::CompileOptions options;
     options.reduce_sum_threads = threads_per_chain;
-    options.fast_math = fast_math;
     options.parallel_blas = opts.parallel_blas != 0;
     options.allow_interpreter = opts.allow_interpreter != 0;
     options.execution_report = opts.execution_report != 0;
@@ -596,13 +594,11 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     if (m->cm.write_array) m->cm.write_array->require();
     data = stanli::DataMap();
     // Resume records name the posterior they continue: the program text, the
-    // data text, fast_math, and the construction seed only when transformed
-    // data drew from it (otherwise the seed changes nothing).
+    // data text, and the construction seed only when transformed data drew
+    // from it (otherwise the seed changes nothing).
     Fnv1a hash;
     hash.add_string(mir_text);
     hash.add_string(data_json);
-    const unsigned char fast = fast_math ? 1 : 0;
-    hash.add(&fast, 1);
     if (m->cm.transformed_data_draws) hash.add(&seed, sizeof seed);
     m->resume_hash = hash.h;
     m->reduce_sum_count = (int)m->cm.reduce_sum_chunks.size();
@@ -646,7 +642,6 @@ void stanli_model_opts_init(stanli_model_opts* o) {
   *o = stanli_model_opts{};
   o->seed = 1;
   o->threads_per_chain = 1;
-  o->fast_math = 0;
   o->allow_interpreter = 1;
   o->execution_report = 0;
   o->parallel_write_array = STANLI_PARALLEL_WA_AUTO;
@@ -690,10 +685,8 @@ static stanli_model* model_new_from_stan(const char* stan_code,
                                          const stanli_model_opts& opts,
                                          char* err, size_t err_len) {
 #ifdef STANLI_EMBED_STANC
-  const bool fast_math = opts.fast_math != 0;
   const stanli::StancResult compiled = stanli::embedded_stanc_compile(
-      stan_code, filename, nullptr, 0,
-      stanli::kStancModelOnly | (fast_math ? stanli::kStancFastMath : 0));
+      stan_code, filename, nullptr, 0, stanli::kStancModelOnly);
   if (!compiled.mir) {
     put_err(err, err_len, compiled.error.c_str());
     return nullptr;
@@ -733,8 +726,7 @@ stanli_model* stanli_model_new_from_stan_named(const char* stan_code,
 static stanli_compilation* compile_stan(const char* stan_code,
                                         const char* filename,
                                         const char* const* include_paths,
-                                        size_t include_path_count,
-                                        int fast_math, int flags) {
+                                        size_t include_path_count, int flags) {
   try {
     auto c = std::make_unique<stanli_compilation>();
     if (stan_code == nullptr ||
@@ -750,14 +742,12 @@ static stanli_compilation* compile_stan(const char* stan_code,
     }
 #ifdef STANLI_EMBED_STANC
     stanli::StancResult compiled = stanli::embedded_stanc_compile(
-        stan_code, filename, include_paths, include_path_count,
-        flags | (fast_math ? stanli::kStancFastMath : 0));
+        stan_code, filename, include_paths, include_path_count, flags);
     c->messages = compiler_messages(compiled);
     c->mir = std::move(compiled.mir);
     c->error = std::move(compiled.error);
 #else
     (void)filename;
-    (void)fast_math;
     (void)flags;
     c->error = "this build does not embed stanc3";
 #endif
@@ -802,18 +792,16 @@ const char* stanli_compilation_message(const stanli_compilation* c, int64_t i) {
 stanli_compilation* stanli_compile_stan(const char* stan_code,
                                         const char* filename,
                                         const char* const* include_paths,
-                                        size_t include_path_count,
-                                        int fast_math) {
+                                        size_t include_path_count) {
   return compile_stan(stan_code, filename, include_paths, include_path_count,
-                      fast_math, 0);
+                      0);
 }
 
 stanli_compilation* stanli_compile_stan_for_model(
     const char* stan_code, const char* filename,
-    const char* const* include_paths, size_t include_path_count,
-    int fast_math) {
+    const char* const* include_paths, size_t include_path_count) {
   return compile_stan(stan_code, filename, include_paths, include_path_count,
-                      fast_math, stanli::kStancModelOnly);
+                      stanli::kStancModelOnly);
 }
 
 void stanli_compilation_free(stanli_compilation* c) { delete c; }
@@ -1083,11 +1071,11 @@ int64_t stanli_type_part(const stanli_data_declarations* d, int64_t type,
 
 char* stanli_stan_to_mir_with_opts(const char* stan_code,
                                    const char* const* include_paths,
-                                   size_t include_path_count, int fast_math,
-                                   char* err, size_t err_len) {
+                                   size_t include_path_count, char* err,
+                                   size_t err_len) {
   std::unique_ptr<stanli_compilation, void (*)(stanli_compilation*)> c(
-      stanli_compile_stan(stan_code, nullptr, include_paths, include_path_count,
-                          fast_math),
+      stanli_compile_stan(stan_code, nullptr, include_paths,
+                          include_path_count),
       stanli_compilation_free);
   if (c == nullptr) {
     put_err(err, err_len, "out of memory");
@@ -2958,7 +2946,6 @@ namespace {
 const stanli_field_layout kFieldLayouts[] = {
     STANLI_FIELD(stanli_model_opts, seed),
     STANLI_FIELD(stanli_model_opts, threads_per_chain),
-    STANLI_FIELD(stanli_model_opts, fast_math),
     STANLI_FIELD(stanli_model_opts, allow_interpreter),
     STANLI_FIELD(stanli_model_opts, execution_report),
     STANLI_FIELD(stanli_model_opts, parallel_write_array),

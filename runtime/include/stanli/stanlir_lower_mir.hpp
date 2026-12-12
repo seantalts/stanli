@@ -317,11 +317,9 @@ struct MirIslandOptions {
 
 // The StanLIR passes that a whole-model program runs before reverse AD
 // (lower_mir_model), in order: per-trip data tables, run_stanlir_passes,
-// GLM gather fusion, the fast-math collapse, the interpreter's loop
-// vectorization and FMA fusion.
+// GLM gather fusion, and the interpreter's loop vectorization.
 struct ModelPasses {
   bool enabled = true;
-  bool fast_math = false;  // FpMode::Fast and the sufficient-statistic collapse
   bool cse_regroup = false;  // PassOptions::cse_regroup
   bool vectorize_for_interp = false;
   // STANLI_DUMP_PASSES-style hook: called with each stage's name after it

@@ -4399,7 +4399,7 @@ AdResult ReverseAd::run() {
       fb.val_to_adj_cell.resize(m_.types.size(), kNone);
     }
     sync_comp_cells(res.fwdbwd_fn);
-    run_post_ad_passes(m_, res.fwdbwd_fn, FpMode::Default);
+    run_post_ad_passes(m_, res.fwdbwd_fn);
     pass_optimize_adj_zeroing(m_, res.fwdbwd_fn, src.params, src.results);
     layout_values(m_);
     for (const auto& [src_oi, ad_oi] : for_pairs_) {

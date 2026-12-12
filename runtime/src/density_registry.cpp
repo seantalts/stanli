@@ -559,7 +559,7 @@ double multinomial_coefficient(uint16_t opcode, const int* counts,
 
 std::shared_ptr<const LpmfNormCache> build_lpmf_norm_cache(
     uint16_t opcode, uint8_t variant, const int64_t* in_len, int n_in,
-    int64_t out_len, const int* idata, int64_t n_idata, bool fast_mode) {
+    int64_t out_len, const int* idata, int64_t n_idata) {
   const DensityMode mode = DensityMode::of(variant);
   if (mode.propto || idata == nullptr || n_idata <= 0 || in_len == nullptr)
     return nullptr;
@@ -578,7 +578,6 @@ std::shared_ptr<const LpmfNormCache> build_lpmf_norm_cache(
         if (idata[i] < 0) return nullptr;
       }
       auto cache = std::make_shared<LpmfNormCache>();
-      cache->fast_mode = fast_mode;
       cache->per_elem.resize(static_cast<size_t>(n_idata));
       for (int64_t i = 0; i < n_idata; ++i)
         cache->per_elem[static_cast<size_t>(i)] =
@@ -618,7 +617,6 @@ std::shared_ptr<const LpmfNormCache> build_lpmf_norm_cache(
         if (Ni < 0 || ni < 0 || ni > Ni) return nullptr;
       }
       auto cache = std::make_shared<LpmfNormCache>();
-      cache->fast_mode = fast_mode;
       cache->per_elem.resize(static_cast<size_t>(len));
       double seq_sum = 0.0;
       for (int64_t i = 0; i < len; ++i) {
@@ -644,7 +642,6 @@ std::shared_ptr<const LpmfNormCache> build_lpmf_norm_cache(
       for (int64_t i = 0; i < n_idata; ++i)
         if (idata[i] < 0) return nullptr;
       auto cache = std::make_shared<LpmfNormCache>();
-      cache->fast_mode = fast_mode;
       cache->sum = multinomial_coefficient(opcode, idata, n_idata);
       return cache;
     }
@@ -659,7 +656,6 @@ std::shared_ptr<const LpmfNormCache> build_lpmf_norm_cache(
       for (int64_t i = 0; i < outcomes; ++i)
         if (layout.outcomes[i] < 0) return nullptr;
       auto cache = std::make_shared<LpmfNormCache>();
-      cache->fast_mode = fast_mode;
       double s = 0.0;
       for (int64_t i = 0; i < outcomes; ++i) {
         const double v = stan::math::lgamma(layout.outcomes[i] + 1.0);

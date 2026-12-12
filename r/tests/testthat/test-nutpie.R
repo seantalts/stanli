@@ -143,17 +143,13 @@ test_that("a model without data samples", {
   expect_equal(s$mean[s$variable == "x"], 1, tolerance = 0.3)
 })
 
-test_that("MIR models sample: fast_math and includes", {
+test_that("MIR models sample with includes", {
   skip_without_nutpie()
   data <- list(N = 4L, x = c(1, 2, 3, 4), y = c(1.1, 1.9, 3.2, 3.9))
   code <- "
     data { int<lower=0> N; vector[N] x; vector[N] y; }
     parameters { real a; real b; real<lower=0> sigma; }
     model { y ~ normal(a + b * x, sigma); }"
-  fast <- stanli_model(code = code, data = data, fast_math = TRUE)
-  expect_true(fast$source$is_mir)
-  fit <- sample_nutpie(fast, chains = 2, warmup = 200, samples = 100)
-  expect_identical(dim(fit$draws), c(100L, 2L, 3L))
 
   root <- tempfile("nutpie includes ")
   dir.create(root)

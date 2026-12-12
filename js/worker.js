@@ -1,7 +1,7 @@
 // The sampling worker: stanc3 (js_of_ocaml) compiles the model to MIR,
 // stanli.wasm lowers it and runs NUTS or WALNUTS. Everything heavy lives
 // here so the page never blocks. Protocol: {cmd: "run", code, dataJson,
-// seed, warmup, samples, delta, sampler, maxError, pathfinderInit, fastMath} in;
+// seed, warmup, samples, delta, sampler, maxError, pathfinderInit} in;
 // {status} progress
 // messages and one {done} or {error} out. `sampler` is "nuts",
 // "walnuts" or "pathfinder".
@@ -19,10 +19,9 @@ function ensureStanc() {
 }
 
 // The MIR and the compiler's warnings. Throws on a compile error.
-function compileMir(code, fastMath) {
+function compileMir(code) {
   ensureStanc();
-  const sc = fastMath ? globalThis.stanli_compile_fast("embedded_model", code)
-                      : globalThis.stanli_compile("embedded_model", code);
+  const sc = globalThis.stanli_compile("embedded_model", code);
   if (sc.errors) throw new Error(Array.from(sc.errors).join("\n"));
   const warnings = Array.from(sc.warnings || [], String);
   return { mir: String(sc.result), warnings };
@@ -241,8 +240,8 @@ onmessage = async (e) => {
       // Compile once here, sample everywhere: chain workers take the MIR
       // and never load the compiler.
       say("compiling Stan -> MIR (stanc3)");
-      const sc = compileMir(req.code, !!req.fastMath);
-      postMessage({ done: { mir: sc.mir, fastMath: !!req.fastMath,
+      const sc = compileMir(req.code);
+      postMessage({ done: { mir: sc.mir,
                             warnings: sc.warnings,
                             ms: { stanc: performance.now() - t0 } } });
       return;
@@ -255,7 +254,7 @@ onmessage = async (e) => {
     let mir = req.mir;
     if (!mir) {
       say("compiling Stan -> MIR (stanc3)");
-      ({ mir } = compileMir(req.code, !!req.fastMath));
+      ({ mir } = compileMir(req.code));
     }
     const tStanc = performance.now();
 
@@ -277,8 +276,6 @@ onmessage = async (e) => {
       M._stanli_model_opts_init(optsPtr);
       new Uint32Array(M.HEAPF64.buffer, optsPtr + mo.fields.seed, 1)[0] =
           (req.seed ?? 1) >>> 0;
-      new Int32Array(M.HEAPF64.buffer, optsPtr + mo.fields.fast_math, 1)[0] =
-          req.fastMath ? 1 : 0;
       model = M._stanli_model_new_with_opts(mirPtr, dataPtr, optsPtr,
                                             errPtr, errLen);
       M._free(optsPtr); optsPtr = 0;
@@ -422,7 +419,6 @@ onmessage = async (e) => {
       postMessage({
         done: {
           names, samples, generatedStart, pathfinder: pf,
-          fastMath: !!req.fastMath,
           sampler: pathfinder ? "pathfinder" : walnuts ? "walnuts" : "nuts",
           maxDepth: pathfinder ? null : 10,
           samplerStats: samplerStats ? samplerStats.buffer : null,

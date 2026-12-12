@@ -911,7 +911,6 @@ template <int K, int kI>
     CompensatedSum l = lp, s[kR > 0 ? kR : 1];
     for (int r = 0; r < kR; ++r) s[r] = gs[r];
     const unsigned act = fam_active;
-    const bool norm_in_loop = use_norm && !norm->fast_mode;
     for (int64_t n0 = 0; n0 < N; n0 += kB) {
       const int m = (int)std::min<int64_t>(kB, N - n0);
       const int nb = std::min(kB, (m + 3) & ~3);
@@ -945,7 +944,7 @@ template <int K, int kI>
           if ((act >> (kI + r)) & 1)
             std::fill(gb[kI + r], gb[kI + r] + nb, 0.0);
       block(xb, pre, lpb, gb, act, nb);
-      if (norm_in_loop) {
+      if (use_norm) {
         const double* np = norm->per_elem.data() + n0;
         STANLI_LANES
         for (int i = 0; i < m; ++i) lpb[i] += d.norm_sign * np[i];
@@ -961,7 +960,6 @@ template <int K, int kI>
         }
       }
     }
-    if (use_norm && norm->fast_mode) l.add(d.norm_sign * norm->sum);
     lp = l;
     for (int r = 0; r < kR; ++r) gs[r] = s[r];
   };

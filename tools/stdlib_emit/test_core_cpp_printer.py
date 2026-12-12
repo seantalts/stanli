@@ -376,9 +376,6 @@ int main() {
     for (int i = 0; i < 8; ++i) check(near(out[i], stan::math::inv_logit(in_unit[i])), "block_inv_logit");
   }
 
-  for (bool fast_mode : {false, true}) {
-    const char* mode = fast_mode ? "Fast" : "Default";
-
     // 1. normal(y[N], mu[N], sigma) — regular + edge (-0.0, 0.0)
     {
       std::vector<double> x(2 * N + 1);
@@ -394,8 +391,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_normal(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "normal(Fast)" : "normal(Default)", lp, g, ref_lp, ref_g);
+      core_normal(x.data(), &lp, g.data());
+      check_pair(\"normal\", lp, g, ref_lp, ref_g);
 
       // Competing Rejects: y[3] = NaN AND sigma = -1.0 -> must throw Random variable[4] (1-based)
       // and leave lp/grad untouched!
@@ -406,7 +403,7 @@ int main() {
       std::vector<double> g_sent(x.size(), 7.25);
       std::string err;
       try {
-        core_normal(x_bad.data(), &lp_sent, g_sent.data(), fast_mode);
+        core_normal(x_bad.data(), &lp_sent, g_sent.data());
       } catch (const std::exception& e) {
         err = e.what();
       }
@@ -431,8 +428,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_gamma(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "gamma(Fast)" : "gamma(Default)", lp, g, ref_lp, ref_g);
+      core_gamma(x.data(), &lp, g.data());
+      check_pair(\"gamma\", lp, g, ref_lp, ref_g);
     }
 
     // 3. beta(y[N], alpha[N], beta_p) + competing Rejects (alpha[2] = -1 AND y[0] = 2)
@@ -450,8 +447,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_beta(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "beta(Fast)" : "beta(Default)", lp, g, ref_lp, ref_g);
+      core_beta(x.data(), &lp, g.data());
+      check_pair(\"beta\", lp, g, ref_lp, ref_g);
 
       auto x_bad = x;
       x_bad[0] = 2.0;          // y[1] out of [0,1] (check3)
@@ -460,7 +457,7 @@ int main() {
       std::vector<double> g_sent(x.size(), 3.5);
       std::string err;
       try {
-        core_beta(x_bad.data(), &lp_sent, g_sent.data(), fast_mode);
+        core_beta(x_bad.data(), &lp_sent, g_sent.data());
       } catch (const std::exception& e) {
         err = e.what();
       }
@@ -486,8 +483,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_student_t(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "student_t(Fast)" : "student_t(Default)", lp, g, ref_lp, ref_g);
+      core_student_t(x.data(), &lp, g.data());
+      check_pair(\"student_t\", lp, g, ref_lp, ref_g);
     }
 
     // 5. bernoulli_logit(y[N], alpha[N]) — includes 0.0, -0.0, +Inf, -Inf
@@ -509,8 +506,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_bernoulli_logit(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "bernoulli_logit(Fast)" : "bernoulli_logit(Default)",
+      core_bernoulli_logit(x.data(), &lp, g.data());
+      check_pair(\"bernoulli_logit\",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -527,8 +524,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_exponential(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "exponential(Fast)" : "exponential(Default)",
+      core_exponential(x.data(), &lp, g.data());
+      check_pair(\"exponential\",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -540,7 +537,7 @@ int main() {
       x[N] = 2.0;
       double lp = 12.5;
       std::vector<double> g(N + 1, 3.25);
-      core_oos_density(x.data(), &lp, g.data(), fast_mode);
+      core_oos_density(x.data(), &lp, g.data());
       check(std::isinf(lp) && lp < 0.0, "any_oos sets lp = -inf");
       bool preserved = true;
       for (double gi : g) preserved &= (gi == 3.25);
@@ -558,8 +555,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(1, 0.0);
-      core_bernoulli_logit_1(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "bernoulli_logit_1(Fast)" : "bernoulli_logit_1(Default)",
+      core_bernoulli_logit_1(x.data(), &lp, g.data());
+      check_pair(\"bernoulli_logit_1\",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -580,8 +577,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(3 * U, 0.0);
-      core_hook_uniform(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "hook_uniform_in(Fast)" : "hook_uniform_in(Default)",
+      core_hook_uniform(x.data(), &lp, g.data());
+      check_pair(\"hook_uniform_in\",
                  lp, g, ref_lp, ref_g);
 
       // Out-of-support: y[0] = 2.0, alpha[0] = 0.0, beta[0] = 1.0 with active prior!
@@ -591,7 +588,7 @@ int main() {
       x_oos[2 * U] = 1.0;
       double lp_prior = 9.5;
       std::vector<double> g_prior(3 * U, 2.75);
-      core_hook_uniform(x_oos.data(), &lp_prior, g_prior.data(), fast_mode);
+      core_hook_uniform(x_oos.data(), &lp_prior, g_prior.data());
       check(std::isinf(lp_prior) && lp_prior < 0.0,
             "hook_uniform out-of-support sets lp = -inf");
       bool preserved = true;
@@ -614,8 +611,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(3 * N, 0.0);
-      core_hook_gamma(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "hook_gamma(Fast)" : "hook_gamma(Default)",
+      core_hook_gamma(x.data(), &lp, g.data());
+      check_pair(\"hook_gamma\",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -634,8 +631,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(N, 0.0);
-      core_hook_poisson(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "hook_poisson(Fast)" : "hook_poisson(Default)",
+      core_hook_poisson(x.data(), &lp, g.data());
+      check_pair(\"hook_poisson\",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -655,13 +652,12 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(N, 0.0);
-      core_hook_binomial(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "hook_binomial(Fast)" : "hook_binomial(Default)",
+      core_hook_binomial(x.data(), &lp, g.data());
+      check_pair(\"hook_binomial\",
                  lp, g, ref_lp, ref_g);
     }
 
-    std::printf("[PASS] all 12 models + edge cases in %s mode\n", mode);
-  }
+  std::printf("[PASS] all 12 models + edge cases\n");
 
   return g_fail ? 1 : 0;
 }

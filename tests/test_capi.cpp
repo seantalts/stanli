@@ -2717,13 +2717,13 @@ void expect_metric_options() {
 void test_source_include_paths() {
   char err[8192]{};
   expect_true("null include array is rejected",
-              stanli_stan_to_mir_with_opts("model {}", nullptr, 1, 0, err,
+              stanli_stan_to_mir_with_opts("model {}", nullptr, 1, err,
                                            sizeof err) == nullptr);
   expect_true("null include array names the error",
               std::strstr(err, "include_paths") != nullptr);
   const char* null_path[] = {nullptr};
   expect_true("null include element is rejected",
-              stanli_stan_to_mir_with_opts("model {}", null_path, 1, 0, err,
+              stanli_stan_to_mir_with_opts("model {}", null_path, 1, err,
                                            sizeof err) == nullptr);
   if (!stanli_has_embedded_stanc()) return;
 
@@ -2731,7 +2731,7 @@ void test_source_include_paths() {
   // OCaml minor heap. All arguments must remain live until the callback ends.
   const std::vector<const char*> paths(1024, "tests/compiler");
   const char* code = "#include portable_include.stan\n";
-  char* mir = stanli_stan_to_mir_with_opts(code, paths.data(), paths.size(), 0,
+  char* mir = stanli_stan_to_mir_with_opts(code, paths.data(), paths.size(),
                                            err, sizeof err);
   expect_true(std::string("embedded nested includes: ") + err, mir != nullptr);
   if (mir) {
@@ -2747,13 +2747,12 @@ void test_source_include_paths() {
       stanli_model_free(model);
     }
   }
-  mir = stanli_stan_to_mir_with_opts(code, nullptr, 0, 0, err, sizeof err);
+  mir = stanli_stan_to_mir_with_opts(code, nullptr, 0, err, sizeof err);
   expect_true("include paths do not leak between calls", mir == nullptr);
   stanli_string_free(mir);
   expect_true("missing include keeps its filename",
               std::strstr(err, "portable_include.stan") != nullptr);
-  mir =
-      stanli_stan_to_mir_with_opts("model {}", nullptr, 0, 0, err, sizeof err);
+  mir = stanli_stan_to_mir_with_opts("model {}", nullptr, 0, err, sizeof err);
   expect_true("compiler recovers after include error", mir != nullptr);
   stanli_string_free(mir);
 
@@ -2767,7 +2766,7 @@ void test_source_include_paths() {
   std::vector<double> lp(2), grads[2];
   for (int i = 0; i < 2; ++i) {
     char* m = stanli_stan_to_mir_with_opts(sources[i].c_str(), multinma_paths,
-                                           i == 0 ? 1 : 0, 0, err, sizeof err);
+                                           i == 0 ? 1 : 0, err, sizeof err);
     expect_true(std::string("multinma compiles: ") + err, m != nullptr);
     if (!m) return;
     stanli_model* model =
@@ -2784,73 +2783,6 @@ void test_source_include_paths() {
   }
   expect_true("unflattened multinma matches the flattened corpus model",
               lp[0] == lp[1] && grads[0] == grads[1] && !grads[0].empty());
-}
-
-void test_fast_math_options() {
-  stanli_model_opts defaults;
-  stanli_model_opts_init(&defaults);
-  expect_true("opts default seed", defaults.seed == 1);
-  expect_true("opts default threads", defaults.threads_per_chain == 1);
-  expect_true("opts default fast_math off", defaults.fast_math == 0);
-  expect_true("opts default allows the interpreter",
-              defaults.allow_interpreter == 1);
-  if (!stanli_has_embedded_stanc()) return;
-
-  char err[8192]{};
-  const std::string code = slurp("tests/compiler/portable_fast_math.stan");
-  const char* data = "{\"N\":4,\"x\":[1,2,3,4],\"y\":[1.1,1.9,3.2,3.9]}";
-  char* plain = stanli_stan_to_mir_with_opts(code.c_str(), nullptr, 0, 0, err,
-                                             sizeof err);
-  expect_true(std::string("mir without fast math: ") + err, plain != nullptr);
-  char* fast = stanli_stan_to_mir_with_opts(code.c_str(), nullptr, 0, 1, err,
-                                            sizeof err);
-  expect_true(std::string("mir with fast math: ") + err, fast != nullptr);
-  if (plain && fast) {
-    expect_true("fast_math 1 changes the MIR", std::strcmp(plain, fast) != 0);
-  }
-  const char* include_paths[] = {"tests/compiler"};
-  char* fast_inc = stanli_stan_to_mir_with_opts(
-      "#include portable_include.stan\n", include_paths, 1, 1, err, sizeof err);
-  expect_true(std::string("fast math with includes: ") + err,
-              fast_inc != nullptr);
-  stanli_string_free(fast_inc);
-
-  const double q[3] = {0.3, 0.7, -0.2};
-  double lp_plain = 0, lp_fast = 0, g_plain[3]{}, g_fast[3]{};
-  stanli_model* a = stanli_model_new_from_stan_with_opts(
-      code.c_str(), data, nullptr, err, sizeof err);
-  expect_true(std::string("model without opts: ") + err, a != nullptr);
-  stanli_model_opts fast_opts = defaults;
-  fast_opts.fast_math = 1;
-  stanli_model* b = stanli_model_new_from_stan_with_opts(
-      code.c_str(), data, &fast_opts, err, sizeof err);
-  expect_true(std::string("model with fast math from source: ") + err,
-              b != nullptr);
-  stanli_model* c = nullptr;
-  if (fast)
-    c = stanli_model_new_with_opts(fast, data, &fast_opts, err, sizeof err);
-  expect_true(std::string("model with fast math from MIR: ") + err,
-              c != nullptr);
-  stanli_model* d = stanli_model_new_from_stan_with_opts(
-      code.c_str(), data, nullptr, err, sizeof err);
-  expect_true(std::string("null opts mean defaults: ") + err, d != nullptr);
-  if (a && b && c && d) {
-    expect_true("grad plain", stanli_grad(a, q, &lp_plain, g_plain) == 0);
-    expect_true("grad fast", stanli_grad(b, q, &lp_fast, g_fast) == 0);
-    expect_near("fast lp", lp_fast, lp_plain);
-    for (int i = 0; i < 3; ++i) expect_near("fast grad", g_fast[i], g_plain[i]);
-    double lp_c = 0, lp_d = 0, g_c[3]{}, g_d[3]{};
-    expect_true("grad from fast MIR", stanli_grad(c, q, &lp_c, g_c) == 0);
-    expect_true("grad null opts", stanli_grad(d, q, &lp_d, g_d) == 0);
-    expect_near("fast MIR agrees with fast source", lp_c, lp_fast);
-    expect_true("null opts agree with defaults", lp_d == lp_plain);
-  }
-  stanli_model_free(a);
-  stanli_model_free(b);
-  stanli_model_free(c);
-  stanli_model_free(d);
-  stanli_string_free(plain);
-  stanli_string_free(fast);
 }
 
 // parallel_blas is off by default, and a model built with it gives the same
@@ -3092,7 +3024,7 @@ struct Compilation {
 Compilation compile(const std::string& code, const char* filename) {
   Compilation out;
   stanli_compilation* c =
-      stanli_compile_stan(code.c_str(), filename, nullptr, 0, 0);
+      stanli_compile_stan(code.c_str(), filename, nullptr, 0);
   if (c == nullptr) return out;
   out.ok = stanli_compilation_mir(c) != nullptr;
   if (out.ok) out.mir = stanli_compilation_mir(c);
@@ -3411,9 +3343,9 @@ void expect_compile_for_model_prunes_functions() {
   const char* code =
       "functions { real never_called_from_the_model(real x) { return x; } }\n"
       "parameters { real mu; } model { mu ~ normal(0, 1); }\n";
-  stanli_compilation* full = stanli_compile_stan(code, nullptr, nullptr, 0, 0);
+  stanli_compilation* full = stanli_compile_stan(code, nullptr, nullptr, 0);
   stanli_compilation* model =
-      stanli_compile_stan_for_model(code, nullptr, nullptr, 0, 0);
+      stanli_compile_stan_for_model(code, nullptr, nullptr, 0);
   const char* a = full ? stanli_compilation_mir(full) : nullptr;
   const char* b = model ? stanli_compilation_mir(model) : nullptr;
   expect_true("both compilations give MIR", a != nullptr && b != nullptr);
@@ -4407,7 +4339,7 @@ void test_out_of_range_accessors() {
 
   stanli_compilation* c =
       stanli_compile_stan("parameters { real x; } model { x ~ normal(0, 1); }",
-                          nullptr, nullptr, 0, 0);
+                          nullptr, nullptr, 0);
   expect_true("compilation", c != nullptr);
   if (c == nullptr) return;
   for (int64_t i : {(int64_t)-1, stanli_compilation_n_messages(c)}) {
@@ -4654,8 +4586,7 @@ generated quantities {
   }
   stanli_model_free(m);
 
-  char* mir =
-      stanli_stan_to_mir_with_opts(code, nullptr, 0, 0, err, sizeof err);
+  char* mir = stanli_stan_to_mir_with_opts(code, nullptr, 0, err, sizeof err);
   char* payload = mir == nullptr ? nullptr
                                  : stanli_bridgestan_data("{}", mir, "lkj", err,
                                                           sizeof err);
@@ -4890,7 +4821,6 @@ int main() {
   test_bridgestan_constrain_skips_blocks();
   test_tuple_array_parameters();
   test_declaration_annotations();
-  test_fast_math_options();
   test_parallel_blas_option();
   test_source_include_paths();
   test_reduce_sum_threads();

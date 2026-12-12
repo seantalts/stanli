@@ -2718,15 +2718,13 @@ void test_m3_shipped_pipeline_parity() {
   auto run_both = [&](const std::string& tag, const std::vector<Stmt>& body,
                       const MirIslandOptions& o,
                       const std::map<std::string, std::vector<double>>& vals,
-                      bool fast_math, bool expect_throw, double want_lp = 0.0,
+                      bool expect_throw, double want_lp = 0.0,
                       bool check_want = false,
                       bool assert_rule_c_fired = false) {
     ModelPasses p_off;
     p_off.enabled = false;
-    p_off.fast_math = fast_math;
     ModelPasses p_on;
     p_on.enabled = true;
-    p_on.fast_math = fast_math;
     bool saw_target_fold = false;
     p_on.after_stage = [&](const char* name, const Module&, uint32_t) {
       if (std::string(name) == "fold_loop_target_terms" ||
@@ -2815,11 +2813,11 @@ void test_m3_shipped_pipeline_parity() {
               if_(c3, {assign("v3", var("lp"))}, {assign("v3", var("l1mp"))}),
               target(add(add(var("v1"), var("v2")), var("v3")))}),
     };
-    run_both("shipped Fast Rule C safe", body, o, {{"p", {0.35}}}, true, false,
-             0.0, false, true);
+    run_both("shipped Rule C safe", body, o, {{"p", {0.35}}}, false, 0.0, false,
+             true);
   }
 
-  // 1b) Fast Rule C unsafe alternating +/-1e308 Select -> stays finite 0.0.
+  // 1b) Rule C unsafe alternating +/-1e308 Select -> stays finite 0.0.
   {
     MirIslandOptions o;
     o.bind_extern = [&](const std::string& name, OuterValue* ov) {
@@ -2834,8 +2832,8 @@ void test_m3_shipped_pipeline_parity() {
                       lit_int(1));
     Expr sel = make_ternary(is_odd, var("x"), fun("PMinus__", {var("x")}));
     std::vector<Stmt> body = {for_("i", lit_int(1), lit_int(8), {target(sel)})};
-    run_both("shipped Fast Rule C +/-1e308", body, o, {{"x", {1e308}}}, true,
-             false, 0.0, true);
+    run_both("shipped Rule C +/-1e308", body, o, {{"x", {1e308}}}, false, 0.0,
+             true);
   }
 
   // 2) Directly nested For loops with TargetAdd.
@@ -2854,11 +2852,7 @@ void test_m3_shipped_pipeline_parity() {
                    {target(fun("log", {var("p")}))}),
               target(fun("log1m", {var("p")}))}),
     };
-    for (bool fast_math : {false, true}) {
-      run_both(
-          fast_math ? "shipped nested For [Fast]" : "shipped nested For [Def]",
-          body, o, {{"p", {0.4}}}, fast_math, false);
-    }
+    run_both("shipped nested For", body, o, {{"p", {0.4}}}, false);
   }
 
   // 3) Failing CheckIndex inside a check-only loop (no TargetAdd inside loop).
@@ -2889,7 +2883,7 @@ void test_m3_shipped_pipeline_parity() {
         target(var("x")),
     };
     run_both("shipped failing check-only CheckIndex", body, o,
-             {{"x", {1.0}}, {"v", {10.0, 20.0, 30.0}}}, false, true);
+             {{"x", {1.0}}, {"v", {10.0, 20.0, 30.0}}}, true);
   }
 }
 

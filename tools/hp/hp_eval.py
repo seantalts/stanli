@@ -9,8 +9,8 @@
                       [--grad-index I,I,...] [--wa COLUMN_OR_VARIABLE ...] [-v]
 
 For each recorded point the model is evaluated with mpmath at --dps digits.
-The arms are the recorded CmdStan values, stanli default and stanli
---fast-math (--check, by default build-rel/stanli_check). Up to
+The arms are the recorded CmdStan values and stanli (--check, by default
+build-rel/stanli_check). Up to
 --full-grad-max unconstrained parameters the reference gradient is by central
 finite differences; above that it is --dirs directional derivatives along seeded unit vectors, compared with
 the arm's gradient projected on the same vectors. --grad-index adds, for a
@@ -82,11 +82,9 @@ def alarm(_s, _f):
     raise Timeout()
 
 
-def stanli(check, stan, dj, point, fast, wa=False):
+def stanli(check, stan, dj, point, wa=False):
     """(lp and gradient, {column: value} or None), or (None, None) if the run failed."""
     cmd = [check, str(stan), str(dj), "--point", str(point)]
-    if fast:
-        cmd.append("--fast-math")
     if wa:
         cmd.append("--wa-values")
     p = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=900)
@@ -343,10 +341,9 @@ def run_model(model, args, refs, tmp, res):
                 entry["wa_error"] = "Unsupported: %s" % e
         wa_arms = {}
         if not args.skip_stanli and str(pt).isdigit() and int(pt) <= 4:
-            for label, fast in (("default", False), ("fast", True)):
-                vals, wa_arms[label] = stanli(args.check, stan, dj, pt, fast, args.wa is not None)
-                entry["arms"][label] = arm_errors(vals, hp_lp, hp_grad, dirs, scale)
-                entry["gate"][label] = gate_arm(vals, gref, rv)
+            vals, wa_arms["default"] = stanli(args.check, stan, dj, pt, args.wa is not None)
+            entry["arms"]["default"] = arm_errors(vals, hp_lp, hp_grad, dirs, scale)
+            entry["gate"]["default"] = gate_arm(vals, gref, rv)
         if str(pt) in engine:
             vals = [float(x) for x in engine[str(pt)]]
             entry["arms"]["engine"] = arm_errors(vals, hp_lp, hp_grad, dirs, scale)
@@ -439,7 +436,7 @@ def main():
                 print("%-28s pt%s %s %s" % (m, pt, o.get("skipped", ""), o.get("mismatch", "")))
                 continue
             row = "%-28s n=%-5d pt%s %-11s" % (m, res["n"], pt, o.get("method", "-"))
-            for a in ("cmdstan", "default", "fast"):
+            for a in ("cmdstan", "default"):
                 e = o["arms"].get(a, {})
                 row += "  %s lp %s grad %s" % (a[:4], fmt(e.get("lp")), fmt(e.get("grad")))
             print(row)
@@ -447,7 +444,7 @@ def main():
             for name, s in o.get("wa_scores", {}).items():
                 print("%-28s pt%s wa %s truth %.17g  ULPs of scale from it: %s" % (
                     m, pt, name, s["truth"], "  ".join(
-                        "%s %.1f" % (a[:4], s[a]) for a in ("cmdstan", "default", "fast") if a in s)))
+                        "%s %.1f" % (a[:4], s[a]) for a in ("cmdstan", "default") if a in s)))
             for name, fn in o.get("wa_refused", {}).items():
                 if name in (args.wa or ()):
                     print("%-28s pt%s wa %s not scored: it depends on %s" % (m, pt, name, fn))

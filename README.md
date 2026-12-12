@@ -63,8 +63,7 @@ example in their language.
   sampling.
 - Generated quantities, with every CSV column CmdStan would write.
 - Calls to pure Stan functions directly from Python or C++.
-- Optional [fast mode](docs/fast-mode.md) and
-  [within-chain `reduce_sum`](docs/native-reduce-sum.md) threads.
+- [Within-chain `reduce_sum`](docs/native-reduce-sum.md) threads.
 - Wheels for macOS (arm64, x86_64), Linux (manylinux_2_28 x86_64 and
   aarch64) and Windows x86_64, plus WebAssembly for browsers and Node.
 
@@ -130,7 +129,6 @@ The full index is [docs/README.md](docs/README.md).
 - [Coming from cmdstanr](docs/from-cmdstanr.md)
 - [Teaching with stanli](docs/teaching.md), including brms and
   Rethinking
-- [Fast mode](docs/fast-mode.md)
 - [Within-chain `reduce_sum` parallelism](docs/native-reduce-sum.md)
 
 ### Trust

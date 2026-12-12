@@ -1,8 +1,6 @@
 """Error metrics, validity and comparison flags for the high-precision reference.
 
-The log density and full-gradient metrics are the fast-mode gate's
-(TESTING.md#fast-mode). The directional metric is for models too large for
-full finite differences.
+The directional metric is for models too large for full finite differences.
 """
 import math
 import random

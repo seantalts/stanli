@@ -337,11 +337,10 @@ class CoreCppPrinter:
                              if c != pcell and self.cell_vals.get(c, {c}) <= local_vals}
         L = [
             f"inline void {self.fn_name}(const double* params, double* lp_out,",
-            "    double* grad_out, bool fast_mode = false) {",
+            "    double* grad_out) {",
             "  using namespace stanli;",
             "  using namespace stanli::stdlib_core;",
             "  CoreContext ctx;",
-            "  ctx.fast_mode = fast_mode;",
             (f"  {self._decl_vec(f'a{pcell}', param_len, zero=True)}" if self._is_vec(0)
              else f"  double a{pcell} = 0.0;"),
         ]
@@ -636,7 +635,7 @@ class CoreCppPrinter:
         def acc_sc(dc, expr, force_add=False):
             ds, cc = self._as(dc), self.comp_of.get(dc)
             if comp and (force_add or not ow) and cc is not None:
-                return f"if (ctx.fast_mode) {ds} += ({expr}); else fold_add({ds}, ({expr}), {self._as(cc)});"
+                return f"fold_add({ds}, ({expr}), {self._as(cc)});"
             return f"{ds} {'+=' if force_add else op_s} ({expr});"
 
         def reduce_blk(dc, buf):
@@ -645,11 +644,10 @@ class CoreCppPrinter:
                 if comp and cc is not None:
                     cs = self._as(cc)
                     L.append(f"{ind}{{ if (_nb == 64) {{ const double _cs = chunk_reduce_64_plain({buf}); "
-                             f"if (ctx.fast_mode) {ds} += _cs; "
-                             f"else if (!try_combine_chunk_comp({ds}, {cs}, _cs, {ds}, {cs})) "
+                             f"if (!try_combine_chunk_comp({ds}, {cs}, _cs, {ds}, {cs})) "
                              f"{{ for (int _i = 0; _i < 64; ++_i) fold_add({ds}, {buf}[_i], {cs}); }} "
                              f"}} else {{ for (int _i = 0; _i < _nb; ++_i) "
-                             f"{{ if (ctx.fast_mode) {ds} += {buf}[_i]; else fold_add({ds}, {buf}[_i], {cs}); }} }} }}")
+                             f"{{ fold_add({ds}, {buf}[_i], {cs}); }} }} }}")
                 else:
                     L.append(f"{ind}{ds} += block_sum({buf}, _nb);")
             else:
@@ -915,8 +913,7 @@ class CoreCppPrinter:
                         ds = f"a{d}[{fi}]" if self._c_is_vec(d) else self._as(d)
                         cs = f"a{cc}[{fi}]" if (cc is not None and self._c_is_vec(cc)) else (self._as(cc) if cc is not None else "")
                         if comp and cc is not None:
-                            L.append(f"{ind}  if (ctx.fast_mode) {ds} += _s; "
-                                     f"else fold_add({ds}, _s, {cs});")
+                            L.append(f"{ind}  fold_add({ds}, _s, {cs});")
                         else:
                             L.append(f"{ind}  {ds} += _s;")
                     else:

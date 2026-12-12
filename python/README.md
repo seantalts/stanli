@@ -45,11 +45,6 @@ model = stanli.Model(stan_file="models/model.stan", data="data.json",
 A model keeps its compiled includes, so stanli does not read the included
 files again when you sample.
 
-`Model(..., fast_math=True)` turns on
-[fast mode](https://github.com/seantalts/stanli/blob/main/docs/fast-mode.md).
-Gradients are faster, and results can differ from the default in the last
-bits.
-
 ## Sampling and diagnostics
 
 Four chains run in parallel by default. R-hat needs more than one chain. Each
@@ -244,7 +239,7 @@ import stanli
 model = stanli.Model(stan_file="model.stan", data="data.json")
 model = stanli.Model(stan_code=src, data={"J": 8, "y": y, "sigma": sigma},
                      threads_per_chain=1, include_paths=None,
-                     fast_math=False, allow_interpreter=True)
+                     allow_interpreter=True)
 
 model.n_unconstrained               # length of the unconstrained vector
 model.constrained_names             # ['mu', 'tau', 'theta[1]', ...]
@@ -266,7 +261,7 @@ fit.summary(); fit.diagnose(); fit.to_arviz()
 r = model.optimize(seed=1, iter=2000, init=None, init_radius=2.0)
 
 f = stanli.Function("name", stan_file="functions.stan")
-mir = stanli.stan_to_mir(src, include_paths=None, fast_math=False)
+mir = stanli.stan_to_mir(src, include_paths=None)
 bs = stanli.bridgestan_model(stan_file="model.stan", data="data.json")
 lib, text = stanli.runtime_path(), stanli.bridgestan_data(stan_file="model.stan")
 ```
