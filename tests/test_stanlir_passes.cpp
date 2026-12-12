@@ -12585,6 +12585,35 @@ void test_grad_densities_codex_r1() {
     expect_true("codex r1 #1: 49/49 does not reject", !out.threw);
     expect_true("codex r1 #1: 49/49 lp == 4", std::fabs(out.lp - 4.0) < 1e-12);
   }
+  // 1b. Codex R2 P1: target += log(1 - x[i] / d) at x[i] = d = 49 must keep
+  //     exact -inf (not rewrite to 49 * (1/49) = 0.9999999999999999 -> -36.74).
+  {
+    Prog log_pole = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(4), true, true);
+      const ValueId d = b.param(Type::scalar(), true, true);
+      b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId xi =
+                       b.emit1(OpKind::Extract, 0, {x, iv}, et, 0u, 0u, 0u);
+                   const ValueId q = b.binary(BinaryOp::Div, xi, d);
+                   const ValueId one_m_q =
+                       b.binary(BinaryOp::Sub, b.constant(1.0), q);
+                   b.target_add(b.unary(UnaryOp::Log, one_m_q));
+                   return std::vector<ValueId>{};
+                 });
+      const OpId loop_oi = b.module().region(b.current_region()).ops.back();
+      b.module().or_op_law(loop_oi, kForBlock);
+    });
+    Prog after = log_pole;
+    const int n = pass_hoist_loop_inv_div(after.m, after.fn);
+    expect_count("codex r2 #1: log(1 - x/d) NOT hoisted", n, 0);
+    auto comp = compile(after, true);
+    const Outcome out = evaluate(*comp, {49.0, 49.0, 49.0, 49.0, 49.0});
+    expect_true("codex r2 #1: log(1 - 49/49) stays -inf",
+                !out.threw && std::isinf(out.lp) && out.lp < 0.0);
+  }
   {
     Prog smooth_prog = build([&](Builder& b) {
       const ValueId y = b.param(Type::vec(4), true, true);

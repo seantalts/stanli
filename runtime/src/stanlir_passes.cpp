@@ -17395,8 +17395,6 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
               case BinaryOp::Fmin:
               case BinaryOp::Hypot:
               case BinaryOp::LogSumExp:
-              case BinaryOp::LogDiffExp:
-              case BinaryOp::MultiplyLog:
                 ok = true;
                 break;
               case BinaryOp::Div:
@@ -17416,10 +17414,8 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
               case UnaryOp::Neg:
               case UnaryOp::Fabs:
               case UnaryOp::Square:
-              case UnaryOp::Sqrt:
               case UnaryOp::Exp:
               case UnaryOp::Expm1:
-              case UnaryOp::Log:
               case UnaryOp::Log1pExp:
               case UnaryOp::InvLogit:
               case UnaryOp::Erf:
