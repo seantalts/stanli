@@ -6835,13 +6835,10 @@ void test_inline_stdlib_scalar_and_vector() {
       }
     }
     // Vector (N > 1, direct TargetAdd): graduated families inline to kForBlock
-    // loops; non-graduated families stay on their C++ kernel unless
-    // inline_all_vec_stdlib is enabled.
+    // loops by default; non-graduated families (weibull) stay on their C++
+    // kernel unless inline_all_vec_stdlib is enabled.
     {
-      const bool graduated = f.op == OP_INV_GAMMA_LPDF ||
-                             f.op == OP_STD_NORMAL_LPDF ||
-                             f.op == OP_GAMMA_LPDF || f.op == OP_BETA_LPDF ||
-                             f.op == OP_LOGNORMAL_LPDF;
+      const bool graduated = f.op != OP_WEIBULL_LPDF;
       const Prog vec_before =
           stdlib_density_prog(f.op, f.arity, 8, DensityMode{all, false, false});
       Prog vec_after = vec_before;
@@ -6955,22 +6952,16 @@ void test_inline_stdlib_lpmf_dispatch() {
       check_parity(tag, before, after, c.pts, 1e-12, false);
       check_parity(tag + " jit", before, after, c.pts, 1e-12, true);
     }
-    // Vector (N = 8, summed): graduated LPMFs (bernoulli, binomial,
-    // binomial_logit) inline to StanLIR loops; bernoulli_logit stays on its
-    // native C++ kernel by default.
+    // Vector (N = 8, summed): all graduated LPMFs (bernoulli, bernoulli_logit,
+    // binomial, binomial_logit) inline to StanLIR loops by default.
     {
-      const bool graduated = c.op != OP_BERNOULLI_LOGIT_LPMF;
       const Prog vec_before =
           build_lpmf(c.op, c.vec_idata, 8, DensityMode{1, false, false});
       Prog vec_after = vec_before;
       const int n = pass_inline_stdlib_densities(vec_after.m, vec_after.fn,
                                                  PassOptions{});
-      expect_count(std::string(c.name) + " vector default dispatch", n,
-                   graduated ? 1 : 0);
-      if (c.op == OP_BERNOULLI_LOGIT_LPMF)
-        expect_count(std::string(c.name) + " vector CallKernel kept",
-                     count(vec_after, OpKind::CallKernel), 1);
-      else if (c.op == OP_BERNOULLI_LPMF)
+      expect_count(std::string(c.name) + " vector default dispatch", n, 1);
+      if (c.op == OP_BERNOULLI_LPMF || c.op == OP_BERNOULLI_LOGIT_LPMF)
         expect_count(std::string(c.name) + " vector CallKernel removed",
                      count(vec_after, OpKind::CallKernel), 0);
     }
@@ -7796,29 +7787,7 @@ void test_remat_tape() {
   }
 }
 
-void test_lpmf_norm_cache() {
-  // 1. Valid !propto discrete LPMFs get LpmfNormCache attached to udata and
-  // match uncached Default mode bit-for-bit (0 ULP), while propto sites stay
-  // uncached.
-  auto make_lpmf_prog = [](uint16_t opcode, uint8_t variant,
-                           const std::vector<int32_t>& idata, Type in_type,
-                           Type out_type) {
-    return build([&](Builder& b) {
-      ValueId p = b.param(in_type);
-      KernelSite s;
-      const bool bound = bind_kernel_site(opcode, variant, {in_type.size()},
-                                          out_type.size(), idata, nullptr, &s);
-      expect_true("lpmf site bound", bound);
-      const uint32_t si = (uint32_t)b.module().sites.size();
-      b.module().sites.push_back(std::move(s));
-      ValueId lp = b.call_kernel(si, {p}, {out_type})[0];
-      if (out_type.size() > 1) {
-        lp = b.reduce(ReduceOp::Sum, lp);
-      }
-      b.target_add(lp);
-    });
-  };
-
+void test_inline_int_error_messages() {
   auto binom_idata = [](const std::vector<int32_t>& n,
                         const std::vector<int32_t>& N, int scalar_mask) {
     std::vector<int32_t> idata;
@@ -7827,168 +7796,6 @@ void test_lpmf_norm_cache() {
     idata.push_back(scalar_mask);
     return idata;
   };
-
-  // Vector poisson_lpmf (!propto)
-  {
-    Prog base = make_lpmf_prog(OP_POISSON_LPMF,
-                               DensityMode::all_active(1, false).byte(),
-                               {0, 1, 3, 7, 12}, Type::vec(5), Type::scalar());
-    Prog cached = base;
-    const int n =
-        pass_precompute_lpmf_norms(cached.m, cached.fn, FpMode::Default);
-    expect_count("poisson vec cached count", n, 1);
-    expect_true("poisson vec udata set", cached.m.sites[0].udata != nullptr);
-    check_parity("lpmf_norm poisson vec", base, cached,
-                 {{0.5, 1.2, 2.3, 4.1, 8.7}, {0.1, 0.2, 0.3, 0.4, 0.5}});
-  }
-  // Scalar poisson_log_lpmf (!propto) and propto=true (must stay null)
-  {
-    Prog base = make_lpmf_prog(OP_POISSON_LOG_LPMF,
-                               DensityMode::all_active(1, false).byte(), {5},
-                               Type::scalar(), Type::scalar());
-    Prog cached = base;
-    expect_count(
-        "poisson_log scalar cached",
-        pass_precompute_lpmf_norms(cached.m, cached.fn, FpMode::Default), 1);
-    expect_true("poisson_log scalar udata set",
-                cached.m.sites[0].udata != nullptr);
-    check_parity("lpmf_norm poisson_log scalar", base, cached,
-                 {{-1.5}, {0.0}, {2.3}});
-
-    Prog prop = make_lpmf_prog(OP_POISSON_LOG_LPMF,
-                               DensityMode::all_active(1, true).byte(), {5},
-                               Type::scalar(), Type::scalar());
-    expect_count("poisson_log propto not cached",
-                 pass_precompute_lpmf_norms(prop.m, prop.fn, FpMode::Default),
-                 0);
-    expect_true("poisson_log propto udata null",
-                prop.m.sites[0].udata == nullptr);
-  }
-  // Scalar binomial_lpmf and vector binomial_logit_lpmf (!propto)
-  {
-    Prog base_s = make_lpmf_prog(
-        OP_BINOMIAL_LPMF, DensityMode::all_active(1, false).byte(),
-        binom_idata({3}, {10}, 3), Type::scalar(), Type::scalar());
-    Prog cached_s = base_s;
-    expect_count(
-        "binomial scalar cached",
-        pass_precompute_lpmf_norms(cached_s.m, cached_s.fn, FpMode::Default),
-        1);
-    expect_true("binomial scalar udata set",
-                cached_s.m.sites[0].udata != nullptr);
-    check_parity("lpmf_norm binomial scalar", base_s, cached_s,
-                 {{0.2}, {0.5}, {0.85}});
-
-    Prog base_v = make_lpmf_prog(
-        OP_BINOMIAL_LOGIT_LPMF, DensityMode::all_active(1, false).byte(),
-        binom_idata({0, 2, 5, 10}, {10, 10, 10, 10}, 0), Type::vec(4),
-        Type::scalar());
-    Prog cached_v = base_v;
-    expect_count(
-        "binomial_logit vec cached",
-        pass_precompute_lpmf_norms(cached_v.m, cached_v.fn, FpMode::Default),
-        1);
-    expect_true("binomial_logit vec udata set",
-                cached_v.m.sites[0].udata != nullptr);
-    check_parity("lpmf_norm binomial_logit vec", base_v, cached_v,
-                 {{-1.2, 0.3, 0.8, 2.1}, {0.0, -0.5, 1.5, -2.0}});
-  }
-  // Invalid idata: must NOT throw at prep time, must leave udata null, and
-  // must still throw std::domain_error at runtime!
-  {
-    Prog bad_pois = make_lpmf_prog(OP_POISSON_LPMF,
-                                   DensityMode::all_active(1, false).byte(),
-                                   {1, -2, 3}, Type::vec(3), Type::scalar());
-    const int n1 =
-        pass_precompute_lpmf_norms(bad_pois.m, bad_pois.fn, FpMode::Default);
-    expect_count("invalid poisson not cached", n1, 0);
-    expect_true("invalid poisson udata null",
-                bad_pois.m.sites[0].udata == nullptr);
-    AdResult ad1 = build_reverse_ad(bad_pois.m, bad_pois.fn);
-    lower_to_core(bad_pois.m);
-    InterpRunner r1(bad_pois.m, ad1, bad_pois.fn);
-    bool threw1 = false;
-    try {
-      const double x[3] = {1.0, 1.0, 1.0};
-      r1.forward(x);
-    } catch (const std::domain_error&) {
-      threw1 = true;
-    }
-    expect_true("invalid poisson still throws domain_error at runtime", threw1);
-
-    Prog bad_bin = make_lpmf_prog(
-        OP_BINOMIAL_LPMF, DensityMode::all_active(1, false).byte(),
-        binom_idata({5}, {3}, 3), Type::scalar(), Type::scalar());
-    const int n2 =
-        pass_precompute_lpmf_norms(bad_bin.m, bad_bin.fn, FpMode::Default);
-    expect_count("invalid binomial not cached", n2, 0);
-    expect_true("invalid binomial udata null",
-                bad_bin.m.sites[0].udata == nullptr);
-    AdResult ad2 = build_reverse_ad(bad_bin.m, bad_bin.fn);
-    lower_to_core(bad_bin.m);
-    InterpRunner r2(bad_bin.m, ad2, bad_bin.fn);
-    bool threw2 = false;
-    try {
-      const double x[1] = {0.5};
-      r2.forward(x);
-    } catch (const std::domain_error&) {
-      threw2 = true;
-    }
-    expect_true("invalid binomial still throws domain_error at runtime",
-                threw2);
-  }
-  // LpmfNormCache lifecycle: equivalent-key sharing, different-key nonsharing,
-  // repeated evals, cloned runners, and endpoint (y=0) cases.
-  {
-    const uint8_t mode = DensityMode::all_active(1, false).byte();
-    Prog p = build([&](Builder& b) {
-      const ValueId x1 = b.param(Type::vec(3));
-      const ValueId x2 = b.param(Type::vec(3));
-      const ValueId x3 = b.param(Type::vec(3));
-      auto add_site = [&](const std::vector<int32_t>& idata) {
-        KernelSite s;
-        expect_true("lifecycle bind",
-                    bind_kernel_site(OP_POISSON_LPMF, mode, {3}, 1, idata,
-                                     nullptr, &s));
-        const uint32_t si = (uint32_t)b.module().sites.size();
-        b.module().sites.push_back(std::move(s));
-        return si;
-      };
-      const uint32_t s0 = add_site({0, 1, 5});
-      const uint32_t s1 = add_site({0, 1, 5});
-      const uint32_t s2 = add_site({0, 2, 5});
-      b.target_add(b.call_kernel(s0, {x1}, {Type::scalar()})[0]);
-      b.target_add(b.call_kernel(s1, {x2}, {Type::scalar()})[0]);
-      b.target_add(b.call_kernel(s2, {x3}, {Type::scalar()})[0]);
-    });
-    const int n_cached = pass_precompute_lpmf_norms(p.m, p.fn, FpMode::Default);
-    expect_count("lifecycle 3 sites cached", n_cached, 3);
-    expect_true("equivalent-key sites share cache ptr",
-                p.m.sites[0].udata != nullptr &&
-                    p.m.sites[0].udata == p.m.sites[1].udata);
-    expect_true("different-key site has distinct cache ptr",
-                p.m.sites[2].udata != nullptr &&
-                    p.m.sites[2].udata != p.m.sites[0].udata);
-    AdResult ad = build_reverse_ad(p.m, p.fn);
-    lower_to_core(p.m);
-    InterpRunner r_orig(p.m, ad, p.fn);
-    InterpRunner r_clone(p.m, ad, p.fn);
-    const double pts[2][9] = {
-        {1.0, 2.0, 3.0, 1.5, 2.5, 3.5, 0.5, 1.2, 4.0},
-        {2.0, 0.5, 6.0, 0.8, 3.0, 1.2, 1.1, 2.2, 3.3},
-    };
-    for (int rep = 0; rep < 3; ++rep) {
-      for (const auto& pt : pts) {
-        std::vector<double> g1(9), g2(9);
-        const double v1 = r_orig.gradient(pt, 1.0, g1.data());
-        const double v2 = r_clone.gradient(pt, 1.0, g2.data());
-        expect_true("cloned runner lp exact", v1 == v2);
-        for (int i = 0; i < 9; ++i)
-          expect_true("cloned runner grad exact",
-                      g1[(size_t)i] == g2[(size_t)i]);
-      }
-    }
-  }
   // Must-Fix #7: scalar integer inline checks print actual offending value
   // (-17, INT_MIN), never literal -1, for BOTH static-idata and
   // runtime-outcome.
@@ -12818,7 +12625,7 @@ int main() {
       {"prune_dead_if_outputs", test_prune_dead_if_outputs},
       {"post_ad_cse_and_licm", test_post_ad_cse_and_licm},
       {"remat_tape", test_remat_tape},
-      {"lpmf_norm_cache", test_lpmf_norm_cache},
+      {"inline_int_error_messages", test_inline_int_error_messages},
       {"loop_data_hoist_and_spec", test_loop_data_hoist_and_spec},
       {"zero_table_data_check_elim", test_zero_table_data_check_elim},
       {"o1_data_scalar_reduction", test_o1_data_scalar_reduction},

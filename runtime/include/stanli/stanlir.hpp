@@ -266,6 +266,7 @@ inline uint8_t binary_reads(BinaryOp op) {
     case BinaryOp::LogSumExp:
     case BinaryOp::LogDiffExp:
     case BinaryOp::MultiplyLog:
+    case BinaryOp::Lbeta:
       return kReadsA | kReadsB;
     case BinaryOp::Div:
     case BinaryOp::Pow:
@@ -413,7 +414,8 @@ inline bool adj_accum_supports_overwrite(const Op& op) {
              bop == static_cast<uint16_t>(BinaryOp::Hypot) ||
              bop == static_cast<uint16_t>(BinaryOp::LogSumExp) ||
              bop == static_cast<uint16_t>(BinaryOp::LogDiffExp) ||
-             bop == static_cast<uint16_t>(BinaryOp::MultiplyLog);
+             bop == static_cast<uint16_t>(BinaryOp::MultiplyLog) ||
+             bop == static_cast<uint16_t>(BinaryOp::Lbeta);
     }
     case AdjMode::TernaryRule:
       return true;

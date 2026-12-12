@@ -49,7 +49,7 @@
 
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "52 offset words");
-static_assert(STANLI_JIT_FN_COUNT == 58, "58 callouts");
+static_assert(STANLI_JIT_FN_COUNT == 59, "59 callouts");
 static_assert(STANLI_JIT_ABI_VERSION == 7 && STANLI_SLR1_VERSION == 4,
               "ABI 7, SLR1 v4");
 
@@ -554,6 +554,12 @@ extern "C" void cb_block_inv_logit(const double* in, double* out,
   }
 }
 
+extern "C" void cb_block_lbeta(const double* a, const double* b, double* out,
+                               int32_t nb) noexcept {
+  for (int32_t i = 0; i < nb; ++i)
+    out[i] = std::lgamma(a[i]) + std::lgamma(b[i]) - std::lgamma(a[i] + b[i]);
+}
+
 extern "C" int32_t cb_value_unused(stanli_jit_frame* f) noexcept {
   return store(f, std::make_exception_ptr(std::logic_error("unused")));
 }
@@ -583,7 +589,7 @@ const void* const* test_fns() {
       fp(&cb_bulk_scatter_add), fp(&cb_block_log), fp(&cb_block_exp),
       fp(&cb_block_log1p), fp(&cb_block_pow), fp(&cb_block_log1m),
       fp(&cb_block_lgamma), fp(&cb_block_digamma), fp(&cb_block_erfc),
-      fp(&cb_block_log1p_exp), fp(&cb_block_inv_logit)};
+      fp(&cb_block_log1p_exp), fp(&cb_block_inv_logit), fp(&cb_block_lbeta)};
   static_assert(sizeof(table) / sizeof(table[0]) == STANLI_JIT_FN_COUNT,
                 "test_fns table must cover every STANLI_JIT_FN_* entry");
   return table;

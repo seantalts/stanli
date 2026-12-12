@@ -160,8 +160,8 @@ void test_shared_parameter_fuses() {
   const Run fast = run("fast_math_shared", on);
   test_unsetenv("STANLI_NO_COLLAPSE");
   expect_true("default options match explicit false", same_bits(base, slow));
-  expect_true("default fuses the loop",
-              slow.normal == 1 && slow.normal_in_loops == 0);
+  expect_true("default inlines the fused normal call",
+              slow.normal == 0 && slow.normal_in_loops == 0);
   expect_true("default fused gradient matches Stan Math",
               close(slow, shared_reference()));
   expect_true("fast gradient without the collapse matches default",
@@ -181,8 +181,8 @@ void test_observations_collapse() {
   on.fast_math = true;
   const Run slow = run("fast_math_shared", off);
   const Run fast = run("fast_math_shared", on);
-  expect_true("default fuses the loop into one normal call",
-              slow.normal == 1 && slow.normal_in_loops == 0);
+  expect_true("default inlines the fused normal call",
+              slow.normal == 0 && slow.normal_in_loops == 0);
   expect_true("default has no quadratic form", slow.quadratic == 0);
   expect_true("fast collapses the fused density",
               fast.normal == 0 && fast.quadratic == 1);

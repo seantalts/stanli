@@ -17,8 +17,6 @@
 // Deliberately depend on the kernel-facing layouts rather than on the
 // program and runner headers: otherwise any edit to those reinstantiates
 // every density shard.
-#include "density_fused.hpp"
-
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -386,19 +384,11 @@ int64_t density_scratch(const Op& op, const Slot* slots) {
 // share -- propto and per-argument activity from the variant byte,
 // elementwise output, the partials stashed for density_bwd to contract --
 // lives in density_fwd_v.
-#define STANLI_DEFINE_DENSITY_FWD(code, fn, n, tier)                        \
-  void fn##_fwd_gen(KernelCtx& ctx) {                                       \
-    if constexpr (has_fused_kernel(code)) {                                 \
-      if (fused_density_active()) {                                         \
-        fused_kernel_for(code)(ctx);                                        \
-        return;                                                             \
-      }                                                                     \
-    }                                                                       \
-    if constexpr (!(has_fused_kernel(code) && kFusedOnly)) {                \
-      density_fwd_v<n, tier>(                                               \
-          ctx, [](const auto&... a) { return stan::math::fn<true>(a...); }, \
-          [](const auto&... a) { return stan::math::fn<false>(a...); });    \
-    }                                                                       \
+#define STANLI_DEFINE_DENSITY_FWD(code, fn, n, tier)                      \
+  void fn##_fwd_gen(KernelCtx& ctx) {                                     \
+    density_fwd_v<n, tier>(                                               \
+        ctx, [](const auto&... a) { return stan::math::fn<true>(a...); }, \
+        [](const auto&... a) { return stan::math::fn<false>(a...); });    \
   }
 
 // Distribution functions: one form, no propto, and no elementwise
@@ -650,10 +640,7 @@ STANLI_INT_CDF_LIST(STANLI_DECLARE_FWD)
 STANLI_TWO_INT_CDF_LIST(STANLI_DECLARE_FWD)
 #undef STANLI_DECLARE_FWD
 
-// Hand-tuned native LPMF kernels (inline-only in stdlib) and GLM kernels.
-void bernoulli_logit_fwd(KernelCtx&);
-void binomial_fwd(KernelCtx&);
-void binomial_logit_fwd(KernelCtx&);
+// Hand-written GLM kernels.
 void bernoulli_logit_glm_fwd(KernelCtx&);
 void bernoulli_logit_glm_bwd(KernelCtx&);
 void poisson_log_glm_fwd(KernelCtx&);

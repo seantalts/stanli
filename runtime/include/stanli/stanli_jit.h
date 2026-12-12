@@ -280,6 +280,7 @@ typedef enum stanli_jit_fn_id {
   STANLI_JIT_FN_BLOCK_ERFC,      /* stanli_jit_block_unary_fn */
   STANLI_JIT_FN_BLOCK_LOG1P_EXP, /* stanli_jit_block_unary_fn */
   STANLI_JIT_FN_BLOCK_INV_LOGIT, /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_LBETA,     /* stanli_jit_block_binary_fn */
   STANLI_JIT_FN_COUNT
 } stanli_jit_fn_id;
 

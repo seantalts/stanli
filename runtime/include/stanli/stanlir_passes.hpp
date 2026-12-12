@@ -420,14 +420,6 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt,
                                  PassStats* stats = nullptr);
 
-// Attaches precomputed LpmfNormCache payloads to KernelSite::udata for
-// discrete LPMF sites whose integer arguments in idata are valid and in domain
-// and whose DensityMode has !propto. Invalid idata is left uncached so runtime
-// domain checks preserve Stan Math error semantics. Returns the number of
-// sites populated.
-int pass_precompute_lpmf_norms(Module& m, uint32_t fn_idx,
-                               FpMode mode = FpMode::Default);
-
 // Hoists pure elementwise unary ops (OpKind::Unary or pure 1-in/1-out unary
 // CallKernel) above a Gather with constant in-range indices when the number of
 // distinct gathered elements U is smaller than the output length ny:
@@ -449,6 +441,13 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx,
 // CallKernel(OP_POW_INT, {a}) using exact binary exponentiation in forward and
 // division-free n * a^(n-1) in backward. Returns the number of ops lowered.
 int pass_lower_pow_int(Module& m, uint32_t fn_idx);
+
+// Hoists loop-invariant scalar F64 denominators out of kForBlock For loops:
+// Binary.Div(x, d) -> Binary.Mul(x, inv_d) where inv_d = 1.0 / d is computed
+// once outside the loop (guarded by 1e-150 < |d| < 1e150 for runtime d so
+// subnormal/extreme scales keep the exact Div path). Eliminates per-lane fdiv
+// in both forward and reverse passes (e.g. normal, cauchy, student_t).
+int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx);
 
 // Specification of one argument check for a single-pass speculative checked
 // loop. `is_bad(b, iv)` emits a branchless scalar I1 condition (nonzero =

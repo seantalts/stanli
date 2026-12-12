@@ -671,6 +671,7 @@ fn callouts() -> Vec<usize> {
     t[fns::BLOCK_ERFC as usize] = cb_block_erfc as BlockUnary as usize;
     t[fns::BLOCK_LOG1P_EXP as usize] = cb_block_log1p_exp as BlockUnary as usize;
     t[fns::BLOCK_INV_LOGIT as usize] = cb_block_inv_logit as BlockUnary as usize;
+    t[fns::BLOCK_LBETA as usize] = cb_block_lbeta as BlockBinary as usize;
     t
 }
 
@@ -740,6 +741,16 @@ extern "C" fn cb_block_inv_logit(inp: *const f64, out: *mut f64, nb: i32) {
             ex / (1.0 + ex)
         };
         unsafe { *out.add(i) = y };
+    }
+}
+extern "C" fn cb_block_lbeta(a: *const f64, b: *const f64, out: *mut f64, nb: i32) {
+    let lg = |x: f64| (x - 0.5) * x.ln() - x;
+    for i in 0..nb as usize {
+        unsafe {
+            let av = *a.add(i);
+            let bv = *b.add(i);
+            *out.add(i) = lg(av) + lg(bv) - lg(av + bv);
+        }
     }
 }
 
@@ -1482,7 +1493,7 @@ fn abi_matches_the_header() {
         "} stanli_jit_fn_id;",
         "STANLI_JIT_FN_",
     );
-    let want: [(&str, u32); 59] = [
+    let want: [(&str, u32); 60] = [
         ("CALL_KERNEL", fns::CALL_KERNEL),
         ("TAPE_GROW", fns::TAPE_GROW),
         ("REJECT", fns::REJECT),
@@ -1541,6 +1552,7 @@ fn abi_matches_the_header() {
         ("BLOCK_ERFC", fns::BLOCK_ERFC),
         ("BLOCK_LOG1P_EXP", fns::BLOCK_LOG1P_EXP),
         ("BLOCK_INV_LOGIT", fns::BLOCK_INV_LOGIT),
+        ("BLOCK_LBETA", fns::BLOCK_LBETA),
         ("COUNT", fns::COUNT),
     ];
     assert_eq!(ids.len(), want.len());

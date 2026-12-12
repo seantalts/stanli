@@ -248,21 +248,6 @@ int print_stdlib_table() {
   }
   STANLI_STDLIB_DENSITY_LIST(STANLI_PRINT_STDLIB)
 #undef STANLI_PRINT_STDLIB
-#define STANLI_PRINT_STDLIB_INLINE(code, fn, n)                             \
-  {                                                                         \
-    const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);          \
-    listed.push_back(#fn);                                                  \
-    if (r)                                                                  \
-      std::printf(                                                          \
-          "family %s opcode=%s arity=%d inline-only checks=%s "             \
-          "args=%s\n",                                                      \
-          #fn, #code, n, kChecks[(int)r->checks], r->names);                \
-    else                                                                    \
-      std::printf("family %s opcode=%s arity=%d no-args-row\n", #fn, #code, \
-                  n);                                                       \
-  }
-  STANLI_STDLIB_INLINE_ONLY_LIST(STANLI_PRINT_STDLIB_INLINE)
-#undef STANLI_PRINT_STDLIB_INLINE
 #define STANLI_PRINT_STDLIB_LPMF(code, fn, n_int, n_real, tier)                \
   {                                                                            \
     const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);             \
@@ -277,22 +262,6 @@ int print_stdlib_table() {
   }
   STANLI_STDLIB_LPMF_LIST(STANLI_PRINT_STDLIB_LPMF)
 #undef STANLI_PRINT_STDLIB_LPMF
-#define STANLI_PRINT_STDLIB_LPMF_INLINE(code, fn, n_int, n_real)              \
-  {                                                                           \
-    const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);            \
-    listed.push_back(#fn);                                                    \
-    if (r)                                                                    \
-      std::printf(                                                            \
-          "family %s opcode=%s arity=%d n_int=%d inline-only checks=%s "      \
-          "args=%s\n",                                                        \
-          #fn, #code, (n_int) + (n_real), n_int, kChecks[(int)r->checks],     \
-          r->names);                                                          \
-    else                                                                      \
-      std::printf("family %s opcode=%s arity=%d n_int=%d no-args-row\n", #fn, \
-                  #code, (n_int) + (n_real), n_int);                          \
-  }
-  STANLI_STDLIB_LPMF_INLINE_ONLY_LIST(STANLI_PRINT_STDLIB_LPMF_INLINE)
-#undef STANLI_PRINT_STDLIB_LPMF_INLINE
 #define STANLI_PRINT_STDLIB_CDF(code, fn, n)                                   \
   {                                                                            \
     const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);             \
