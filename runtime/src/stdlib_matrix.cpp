@@ -53,7 +53,8 @@ Role role_of(const std::string& name) {
     end = at - 1;
   }
   if (end <= 5 || name.compare(end - 5, 5, "_term") != 0)
-    throw std::logic_error(name + ": not <base>_check, <base>_term[_<i>...] "
+    throw std::logic_error(name +
+                           ": not <base>_check, <base>_term[_<i>...] "
                            "or a stdlib_ helper");
   r.base = name.substr(0, end - 5);
   return r;
@@ -108,8 +109,9 @@ Library decode() {
     if (family.terms.empty())
       throw std::logic_error(density + ": no terms in runtime/stdlib/matrix");
   if (lib.families.size() != std::size(kDensities))
-    throw std::logic_error("runtime/stdlib/matrix: the families differ from "
-                           "matrix_stdlib_names.inc");
+    throw std::logic_error(
+        "runtime/stdlib/matrix: the families differ from "
+        "matrix_stdlib_names.inc");
   for (std::string_view density : kDensities)
     if (lib.families.find(density) == lib.families.end())
       throw std::logic_error(std::string(density) +
@@ -124,9 +126,8 @@ const Library& library() {
 
 bool takes(const mir::UnsizedView& formal, const mir::UnsizedView& actual) {
   if (formal.depth != actual.depth) return false;
-  return formal.leaf == actual.leaf ||
-         (formal.leaf == mir::UnsizedLeaf::Real &&
-          actual.leaf == mir::UnsizedLeaf::Int);
+  return formal.leaf == actual.leaf || (formal.leaf == mir::UnsizedLeaf::Real &&
+                                        actual.leaf == mir::UnsizedLeaf::Int);
 }
 
 }  // namespace

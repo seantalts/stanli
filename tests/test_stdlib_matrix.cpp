@@ -177,10 +177,9 @@ Outcome run_stanli(int family, const std::vector<Arg>& args, int mask,
     stanli::Executor ex(std::move(cm.program));
     const std::vector<double> q = point(args);
     if (ex.n_params() != (int64_t)q.size())
-      throw std::logic_error("the fixture has " +
-                             std::to_string(ex.n_params()) +
-                             " parameters, the test " +
-                             std::to_string(q.size()));
+      throw std::logic_error(
+          "the fixture has " + std::to_string(ex.n_params()) +
+          " parameters, the test " + std::to_string(q.size()));
     std::copy(q.begin(), q.end(), ex.params_data());
     out.grad.assign(q.size(), 0.0);
     out.lp = ex.gradient(out.grad.data());
@@ -299,8 +298,7 @@ var call(int family, const T&... x) {
     }
     if constexpr (kind<A>() == 'M' && kind<B>() == 'M' && kind<C>() == 'V') {
       if (family == kMultiGp) return sm::multi_gp_lpdf<P>(a, b, c);
-      if (family == kMultiGpChol)
-        return sm::multi_gp_cholesky_lpdf<P>(a, b, c);
+      if (family == kMultiGpChol) return sm::multi_gp_cholesky_lpdf<P>(a, b, c);
     }
   }
   if constexpr (sizeof...(T) == 4) {
@@ -363,8 +361,9 @@ Outcome run_stan_math(int family, const std::vector<Arg>& args, int mask,
     for (int k = 0; k < (int)args.size(); ++k) {
       if (!on(k)) continue;
       const Arg& x = args[(size_t)k];
-      const int64_t n =
-          x.type == 'M' ? x.m.size() : x.type == 'V' ? x.v.size() : 1;
+      const int64_t n = x.type == 'M'   ? x.m.size()
+                        : x.type == 'V' ? x.v.size()
+                                        : 1;
       // Each slot holds its argument's values first (point()).
       const int64_t at = offset(args, k);
       for (int64_t i = 0; i < n; ++i)
@@ -415,10 +414,11 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
   ++compared;
   if (interp.status != want.status || interp.message != want.message) {
     ++failures;
-    std::printf("FAIL %s interpreted: got status %d \"%s\", want status %d "
-                "\"%s\"\n",
-                at.c_str(), interp.status, interp.message.c_str(), want.status,
-                want.message.c_str());
+    std::printf(
+        "FAIL %s interpreted: got status %d \"%s\", want status %d "
+        "\"%s\"\n",
+        at.c_str(), interp.status, interp.message.c_str(), want.status,
+        want.message.c_str());
   }
   if (got.status != want.status || got.message != want.message) {
     ++failures;
@@ -447,8 +447,8 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
   for (size_t i = 0; i < want.grad.size() && i < got.grad.size(); ++i)
     if (!near(got.grad[i], want.grad[i])) {
       ++failures;
-      std::printf("FAIL %s: gradient %zu got %.17g want %.17g\n", at.c_str(),
-                  i, got.grad[i], want.grad[i]);
+      std::printf("FAIL %s: gradient %zu got %.17g want %.17g\n", at.c_str(), i,
+                  got.grad[i], want.grad[i]);
     }
 }
 
@@ -481,9 +481,10 @@ void shape_errors(const std::string& what, int family,
                   const std::vector<Arg>& args) {
   if (!on_kernel(family)) return errors(what, family, args);
   ++not_run;
-  std::printf("NOT RUN %s %s: the kernel skips Stan Math's shape checks "
-              "(stanli-uka)\n",
-              kNames[family], what.c_str());
+  std::printf(
+      "NOT RUN %s %s: the kernel skips Stan Math's shape checks "
+      "(stanli-uka)\n",
+      kNames[family], what.c_str());
 }
 
 // ------------------------------------------------------------- the inputs
@@ -559,7 +560,8 @@ void wisharts() {
       every_mask("K=" + std::to_string(k), family,
                  {M(chol(spd(k))), R(k + 1.5), M(chol(spd(k)))});
     errors("nu small", family, {M(chol(spd(3))), R(1.5), M(chol(spd(3)))});
-    shape_errors("size mismatch", family, {M(chol(spd(2))), R(5), M(chol(spd(3)))});
+    shape_errors("size mismatch", family,
+                 {M(chol(spd(2))), R(5), M(chol(spd(3)))});
     shape_errors("not square", family, {M(rect(2, 3)), R(5), M(chol(spd(2)))});
     MatD upper = chol(spd(3));
     upper(0, 2) = 0.5;
@@ -568,8 +570,7 @@ void wisharts() {
     MatD neg = chol(spd(3));
     neg(1, 1) = -1;
     errors("negative diagonal", family, {M(neg), R(5), M(chol(spd(3)))});
-    errors("scale negative diagonal", family,
-           {M(chol(spd(3))), R(5), M(neg)});
+    errors("scale negative diagonal", family, {M(chol(spd(3))), R(5), M(neg)});
     errors("empty", family, {M(MatD(0, 0)), R(5), M(MatD(0, 0))});
   }
 }
@@ -618,8 +619,7 @@ void multi_gps() {
     for (auto [kk, n] : {std::pair{1, 1}, std::pair{2, 3}, std::pair{3, 2}}) {
       const MatD sigma = spd(n);
       every_mask("K=" + std::to_string(kk) + " N=" + std::to_string(n), family,
-                 {M(rect(kk, n)),
-                  M(family == kMultiGp ? sigma : chol(sigma)),
+                 {M(rect(kk, n)), M(family == kMultiGp ? sigma : chol(sigma)),
                   V(positive(kk))});
     }
     const MatD s3 = family == kMultiGp ? spd(3) : chol(spd(3));
