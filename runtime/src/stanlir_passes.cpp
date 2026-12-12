@@ -273,6 +273,14 @@ struct UserLists {
   }
 };
 
+struct ConstBoundsSummary {
+  bool valid = false;
+  double lo = INFINITY;
+  double hi = -INFINITY;
+  bool all_finite = false;
+  bool no_nan = false;
+};
+
 struct FnInfo {
   vector<OpId> def_op;
   vector<RegionId> def_region;
@@ -286,6 +294,7 @@ struct FnInfo {
   vector<uint32_t> op_pos;
   vector<RegionId> regions;
   vector<OpId> ops;  // pre-order
+  mutable std::unordered_map<uint32_t, ConstBoundsSummary> const_bounds;
 
   OpId def(ValueId v) const {
     return v.v < def_op.size() ? def_op[v.v] : OpId{};
@@ -841,26 +850,33 @@ bool const_min_max(const Module& m, const FnInfo& I, ValueId v, double* lo_out,
     }
     break;
   }
-  const double* p = const_or_data_ptr(m, I, v);
-  if (!p) return false;
-  const int64_t n = len(m, v);
-  if (n <= 0) return false;
-  double lo = INFINITY, hi = -INFINITY;
-  bool all_fin = true, no_nan = true;
-  for (int64_t k = 0; k < n; ++k) {
-    if (std::isnan(p[k])) {
-      no_nan = false;
-      all_fin = false;
-    } else {
-      if (!std::isfinite(p[k])) all_fin = false;
-      if (p[k] < lo) lo = p[k];
-      if (p[k] > hi) hi = p[k];
+  auto it = I.const_bounds.find(v.v);
+  if (it == I.const_bounds.end()) {
+    ConstBoundsSummary entry;
+    const double* p = const_or_data_ptr(m, I, v);
+    const int64_t n = len(m, v);
+    if (p && n > 0) {
+      entry.valid = true;
+      entry.all_finite = true;
+      entry.no_nan = true;
+      for (int64_t k = 0; k < n; ++k) {
+        if (std::isnan(p[k])) {
+          entry.no_nan = false;
+          entry.all_finite = false;
+        } else {
+          if (!std::isfinite(p[k])) entry.all_finite = false;
+          if (p[k] < entry.lo) entry.lo = p[k];
+          if (p[k] > entry.hi) entry.hi = p[k];
+        }
+      }
     }
+    it = I.const_bounds.emplace(v.v, entry).first;
   }
-  if (lo_out) *lo_out = lo;
-  if (hi_out) *hi_out = hi;
-  if (all_finite_out) *all_finite_out = all_fin;
-  if (no_nan_out) *no_nan_out = no_nan;
+  if (!it->second.valid) return false;
+  if (lo_out) *lo_out = it->second.lo;
+  if (hi_out) *hi_out = it->second.hi;
+  if (all_finite_out) *all_finite_out = it->second.all_finite;
+  if (no_nan_out) *no_nan_out = it->second.no_nan;
   return true;
 }
 
@@ -993,15 +1009,14 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
                            ValueId v, bool is_lower, double bound,
                            bool strict = false, int depth = 0) {
   if (depth > 8) return false;
-  if (const double* p = const_or_data_ptr(m, I, v)) {
-    const int64_t n = len(m, v);
-    for (int64_t k = 0; k < n; ++k) {
-      if (std::isnan(p[k])) return false;
-      if (is_lower ? (strict ? !(p[k] > bound) : !(p[k] >= bound))
-                   : (strict ? !(p[k] < bound) : !(p[k] <= bound)))
-        return false;
+  {
+    double lo = 0.0, hi = 0.0;
+    bool all_fin = false, no_nan = false;
+    if (const_min_max(m, I, v, &lo, &hi, &all_fin, &no_nan)) {
+      if (!no_nan) return false;
+      return is_lower ? (strict ? (lo > bound) : (lo >= bound))
+                      : (strict ? (hi < bound) : (hi <= bound));
     }
-    return true;
   }
   const OpId d = I.def(v);
   if (!d.valid()) return false;
@@ -1055,10 +1070,15 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       return prove_bound_at(m, I, at_oi, a, !is_lower, -bound, strict,
                             depth + 1);
     if (match_add_op(m, op, v, &a, &b)) {
-      if ((prove_bound_at(m, I, at_oi, a, is_lower, bound, strict, depth + 1) &&
-           prove_bound_at(m, I, at_oi, b, is_lower, 0.0, false, depth + 1)) ||
-          (prove_bound_at(m, I, at_oi, a, is_lower, 0.0, false, depth + 1) &&
-           prove_bound_at(m, I, at_oi, b, is_lower, bound, strict, depth + 1)))
+      // Do not propagate strict=true for nonzero bound (e.g. 1e308 + 2 rounds
+      // back to 1e308). For bound == 0.0, a > 0 && b >= 0 => a + b >= a > 0.0.
+      if ((!strict || bound == 0.0) &&
+          ((prove_bound_at(m, I, at_oi, a, is_lower, bound, strict,
+                           depth + 1) &&
+            prove_bound_at(m, I, at_oi, b, is_lower, 0.0, false, depth + 1)) ||
+           (prove_bound_at(m, I, at_oi, a, is_lower, 0.0, false, depth + 1) &&
+            prove_bound_at(m, I, at_oi, b, is_lower, bound, strict,
+                           depth + 1))))
         return true;
       // Convex combination p * c1 + (1 - p) * c2 with p in [0, 1] and
       // c1, c2 finite constants in [0, 1] stays in [0, 1] in IEEE-754.
@@ -1081,21 +1101,20 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       return false;
     }
     if (match_sub_op(m, op, v, &a, &b)) {
+      // Do not propagate strict=true for nonzero bound (e.g. 1e308 - (-2)
+      // rounds back to 1e308). For bound == 0.0, x > y => fl(x - y) > 0.0.
+      if (strict && bound != 0.0) return false;
       double lo = 0.0, hi = 0.0;
       bool all_fin = false, no_nan = false;
       if (const_min_max(m, I, a, &lo, &hi, &all_fin, &no_nan) && all_fin) {
         if (is_lower) {
           const double target = lo - bound;
-          if (std::isfinite(target) &&
-              (strict ? (lo - target >= bound && (target + bound) == lo)
-                      : (lo - target >= bound)))
+          if (std::isfinite(target) && (lo - target >= bound))
             return prove_bound_at(m, I, at_oi, b, /*is_lower=*/false, target,
                                   strict, depth + 1);
         } else {
           const double target = hi - bound;
-          if (std::isfinite(target) &&
-              (strict ? (hi - target <= bound && (target + bound) == hi)
-                      : (hi - target <= bound)))
+          if (std::isfinite(target) && (hi - target <= bound))
             return prove_bound_at(m, I, at_oi, b, /*is_lower=*/true, target,
                                   strict, depth + 1);
         }
@@ -1186,9 +1205,7 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       case OP_CONSTRAIN_POS_ORDERED:
         return is_lower && (strict ? bound < 0.0 : bound <= 0.0);
       case OP_TANHV:
-      case OP_CONSTRAIN_UNIT_VECTOR:
       case OP_CONSTRAIN_CHOL_CORR:
-      case OP_CONSTRAIN_CORR_MATRIX:
         return (is_lower && (strict ? bound < -1.0 : bound <= -1.0)) ||
                (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
       case OP_CONSTRAIN_LOWER:
@@ -1500,15 +1517,32 @@ bool for_reject_guard_implies_bound(const Module& m, const FnInfo& I,
   return false;
 }
 
+// Returns true only if a Forward CallKernel density site is statically
+// non-empty and guaranteed to execute its Stan Math domain checks rather than
+// early-returning on zero-size or propto-with-no-active-args.
+bool density_kernel_always_checks(const Module& m, const Op& g) {
+  if (g.kind != OpKind::CallKernel ||
+      (KernelCall)g.sub != KernelCall::Forward || g.aux >= m.sites.size())
+    return false;
+  const KernelSite& site = m.sites[g.aux];
+  if (site.dyn_lengths != 0 || site.dyn_extent_in >= 0 || site.out_len <= 0)
+    return false;
+  for (int k = 0; k < site.n_in; ++k) {
+    if (k >= (int)site.in_len.size() || site.in_len[(size_t)k] <= 0)
+      return false;
+  }
+  const DensityMode dm = DensityMode::of(site.variant);
+  if (dm.propto && dm.active == 0) return false;
+  return true;
+}
+
 // Checks whether a dominating Forward CallKernel density op `g` already
 // validated a bound on `x` (either directly as an operand, or via
 // Extract/Gather of that operand).
 bool call_kernel_implies_bound(const Module& m, const FnInfo& I, const Op& g,
                                ValueId x, bool is_lower, double bound,
                                bool strict) {
-  if (g.kind != OpKind::CallKernel ||
-      (KernelCall)g.sub != KernelCall::Forward || g.aux >= m.sites.size())
-    return false;
+  if (!density_kernel_always_checks(m, g)) return false;
   if (!is_lower) return false;
   auto matches_arg = [&](int k) -> bool {
     if (k >= g.n_in) return false;
@@ -1523,7 +1557,7 @@ bool call_kernel_implies_bound(const Module& m, const FnInfo& I, const Op& g,
     }
     return false;
   };
-  const bool want_pos = strict ? bound <= 0.0 : bound <= 0.0;
+  const bool want_pos = bound <= 0.0;
   const bool want_nonneg = strict ? bound < 0.0 : bound <= 0.0;
   switch (m.sites[g.aux].opcode) {
     case OP_NORMAL_LPDF:
@@ -1534,9 +1568,12 @@ bool call_kernel_implies_bound(const Module& m, const FnInfo& I, const Op& g,
     case OP_EXPONENTIAL_LPDF:
       return (want_nonneg && matches_arg(0)) || (want_pos && matches_arg(1));
     case OP_GAMMA_LPDF:
+      // gamma_lpdf runs check_positive_finite on y, alpha, beta.
+      return want_pos && (matches_arg(0) || matches_arg(1) || matches_arg(2));
     case OP_INV_GAMMA_LPDF:
-      return (want_nonneg && matches_arg(0)) ||
-             (want_pos && (matches_arg(1) || matches_arg(2)));
+      // inv_gamma_lpdf only runs check_not_nan on y (returns -inf for y <= 0);
+      // alpha and beta are check_positive_finite.
+      return want_pos && (matches_arg(1) || matches_arg(2));
     case OP_LOGNORMAL_LPDF:
       return (want_nonneg && matches_arg(0)) || (want_pos && matches_arg(2));
     case OP_BETA_LPDF:
@@ -1914,9 +1951,7 @@ bool for_reject_guard_implies_prop(const Module& m, const FnInfo& I,
 
 bool call_kernel_implies_prop(const Module& m, const FnInfo& I, const Op& g,
                               ValueId x, ValProp prop) {
-  if (g.kind != OpKind::CallKernel ||
-      (KernelCall)g.sub != KernelCall::Forward || g.aux >= m.sites.size())
-    return false;
+  if (!density_kernel_always_checks(m, g)) return false;
   auto matches_arg = [&](int k) -> bool {
     if (k >= g.n_in) return false;
     const ValueId a = m.in(g, k);
@@ -1933,6 +1968,9 @@ bool call_kernel_implies_prop(const Module& m, const FnInfo& I, const Op& g,
   const bool want_nn = prop == ValProp::NotNan;
   switch (m.sites[g.aux].opcode) {
     case OP_NORMAL_LPDF:
+      // normal_lpdf runs check_not_nan(y), check_finite(mu),
+      // check_positive(sigma) (accepts sigma = +Inf -> NOT Finite!).
+      return (want_nn && (matches_arg(0) || matches_arg(2))) || matches_arg(1);
     case OP_CAUCHY_LPDF:
     case OP_LOGNORMAL_LPDF:
       return (want_nn && matches_arg(0)) || matches_arg(1) || matches_arg(2);
@@ -1944,10 +1982,11 @@ bool call_kernel_implies_prop(const Module& m, const FnInfo& I, const Op& g,
     case OP_EXPONENTIAL_LPDF:
       return (want_nn && matches_arg(0)) || matches_arg(1);
     case OP_UNIFORM_LPDF:
-    case OP_GAMMA_LPDF:
     case OP_INV_GAMMA_LPDF:
     case OP_BETA_LPDF:
       return (want_nn && matches_arg(0)) || matches_arg(1) || matches_arg(2);
+    case OP_GAMMA_LPDF:
+      return matches_arg(0) || matches_arg(1) || matches_arg(2);
     default:
       return false;
   }
@@ -2098,15 +2137,6 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
                prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
                              depth + 1) &&
                prove_prop_at(m, I, at_oi, m.in(op, 2), ValProp::Finite,
-                             depth + 1);
-      case OP_CONSTRAIN_SIMPLEX:
-      case OP_CONSTRAIN_STOCHASTIC_COLUMN:
-      case OP_CONSTRAIN_STOCHASTIC_ROW:
-        return op.n_in >= 1 && prove_prop_at(m, I, at_oi, m.in(op, 0),
-                                             ValProp::Finite, depth + 1);
-      case OP_CONSTRAIN_SUM_TO_ZERO:
-        return prop == ValProp::NotNan && op.n_in >= 1 &&
-               prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::Finite,
                              depth + 1);
       default:
         break;
@@ -2774,14 +2804,6 @@ bool expand_to_leaf_guards(const Module& m, uint32_t fn_idx, const FnInfo& I,
               return true;
             }
           }
-          break;
-        case OP_CONSTRAIN_SIMPLEX:
-        case OP_CONSTRAIN_STOCHASTIC_COLUMN:
-        case OP_CONSTRAIN_STOCHASTIC_ROW:
-          if (op.n_in >= 1 &&
-              expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
-                                    ValProp::Finite, leaves, depth + 1))
-            return true;
           break;
         default:
           break;
