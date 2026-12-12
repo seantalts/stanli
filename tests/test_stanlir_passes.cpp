@@ -10433,14 +10433,17 @@ void test_hoist_unary_past_gather() {
     check_parity("partial_gather_exp_smooth", before, after,
                  {{0.25, -0.5}, {1.5, 0.75}}, 1e-13, true);
     for (bool native : {false, true}) {
-      bool ran = false;
-      auto c_before = compile(before, native, &ran);
-      if (native && !ran) continue;
-      auto c_after = compile(after, native, &ran);
+      bool ran_b = false, ran_a = false;
+      auto c_before = compile(before, native, &ran_b);
+      if (native && !ran_b) continue;
+      auto c_after = compile(after, native, &ran_a);
+      if (native) expect_true("partial_gather_exp after jit ran", ran_a);
       const Outcome ob = evaluate(*c_before, {1000.0, 0.0});
       const Outcome oa = evaluate(*c_after, {1000.0, 0.0});
       const std::string tag =
           native ? "partial_gather_exp_jit" : "partial_gather_exp_interp";
+      expect_true(tag + ": lp matches",
+                  ob.lp == oa.lp && ob.lp_double == oa.lp_double);
       expect_true(tag + ": unhoisted grad[0] is NaN", std::isnan(ob.grad[0]));
       expect_true(tag + ": hoisted grad[0] is +Inf",
                   std::isinf(oa.grad[0]) && oa.grad[0] > 0.0);
@@ -10467,19 +10470,24 @@ void test_hoist_unary_past_gather() {
     check_parity("shifted_lse_asin_smooth", before, after,
                  {{0.25, -0.3}, {0.7, 0.1}}, 1e-13, true);
     for (bool native : {false, true}) {
-      bool ran = false;
-      auto c_before = compile(before, native, &ran);
-      if (native && !ran) continue;
-      auto c_after = compile(after, native, &ran);
+      bool ran_b = false, ran_a = false;
+      auto c_before = compile(before, native, &ran_b);
+      if (native && !ran_b) continue;
+      auto c_after = compile(after, native, &ran_a);
+      if (native) expect_true("shifted_lse_asin after jit ran", ran_a);
       const Outcome ob = evaluate(*c_before, {1.0, 0.0});
       const Outcome oa = evaluate(*c_after, {1.0, 0.0});
       const std::string tag =
           native ? "shifted_lse_asin_jit" : "shifted_lse_asin_interp";
-      expect_true(tag + ": lp finite",
-                  std::isfinite(ob.lp) && std::isfinite(oa.lp));
+      expect_true(tag + ": lp finite and matching",
+                  std::isfinite(ob.lp) && std::isfinite(oa.lp) &&
+                      std::abs(ob.lp - oa.lp) <= 1e-13 &&
+                      std::abs(ob.lp_double - oa.lp_double) <= 1e-13);
       expect_true(tag + ": unhoisted grad[0] is NaN", std::isnan(ob.grad[0]));
       expect_true(tag + ": hoisted grad[0] is +Inf",
                   std::isinf(oa.grad[0]) && oa.grad[0] > 0.0);
+      expect_true(tag + ": grad[1] matches",
+                  std::abs(ob.grad[1] - oa.grad[1]) <= 1e-13);
     }
   }
 
@@ -10539,19 +10547,27 @@ void test_hoist_unary_past_gather() {
     check_parity("ldaK5_log_simplex_smooth", before, after,
                  {{0.2, 0.5, 0.3}, {0.1, 0.15, 0.75}}, 1e-13, true);
     for (bool native : {false, true}) {
-      bool ran = false;
-      auto c_before = compile(before, native, &ran);
-      if (native && !ran) continue;
-      auto c_after = compile(after, native, &ran);
+      bool ran_b = false, ran_a = false;
+      auto c_before = compile(before, native, &ran_b);
+      if (native && !ran_b) continue;
+      auto c_after = compile(after, native, &ran_a);
+      if (native) expect_true("ldaK5_log_simplex after jit ran", ran_a);
       const Outcome ob = evaluate(*c_before, {0.0, 0.4, 0.6});
       const Outcome oa = evaluate(*c_after, {0.0, 0.4, 0.6});
       const std::string tag = native ? "ldaK5_log_simplex_zero_jit"
                                      : "ldaK5_log_simplex_zero_interp";
-      expect_true(tag + ": lp is -Inf", std::isinf(ob.lp) && ob.lp < 0.0 &&
-                                            std::isinf(oa.lp) && oa.lp < 0.0);
+      expect_true(tag + ": lp is -Inf",
+                  std::isinf(ob.lp) && ob.lp < 0.0 && std::isinf(oa.lp) &&
+                      oa.lp < 0.0 && std::isinf(ob.lp_double) &&
+                      ob.lp_double < 0.0 && std::isinf(oa.lp_double) &&
+                      oa.lp_double < 0.0);
       expect_true(tag + ": unhoisted grad[0] is NaN", std::isnan(ob.grad[0]));
       expect_true(tag + ": hoisted grad[0] is +Inf",
                   std::isinf(oa.grad[0]) && oa.grad[0] > 0.0);
+      expect_true(tag + ": grad[1] matches",
+                  std::abs(ob.grad[1] - oa.grad[1]) <= 1e-13);
+      expect_true(tag + ": grad[2] matches",
+                  std::abs(ob.grad[2] - oa.grad[2]) <= 1e-13);
     }
   }
 }
@@ -14311,6 +14327,125 @@ void test_poisson_o1_fold() {
                  1e-12);
     check_parity("guard_inv_target_loops jit bits", opt, opt,
                  {{0.0, 1.5}, {dbl_max, -mid_step}}, 0.0, true);
+  }
+
+  // 4) Regression: pass_guard_inv_target_loops preserves kCompensated on the
+  //    fast path for N >= kFoldMinTerms (1e20 + 257*1 - 1e20 == 257.0).
+  {
+    constexpr int N = 257;
+    Prog base = build([&](Builder& b) {
+      ValueId p = b.param(Type::vec(2));
+      ValueId a = b.extract(p, {i32(b, 0)});
+      ValueId q = b.extract(p, {i32(b, 1)});
+      ValueId big = b.binary(BinaryOp::Add, b.constant(1e20), a);
+      ValueId term = b.binary(BinaryOp::Add, b.constant(1.0), q);
+      b.target_add(big);
+      b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                 [&](ValueId, const std::vector<ValueId>&) {
+                   b.target_add(term);
+                   return std::vector<ValueId>{};
+                 });
+      b.target_add(b.unary(UnaryOp::Neg, big));
+    });
+    Prog opt = base;
+    expect_true("guard_inv_target_loops compensated fires",
+                pass_guard_inv_target_loops(opt.m, opt.fn) == 1);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_guard_inv_target_loops_comp");
+    check_parity("guard_inv_target_loops_comp parity", base, opt,
+                 {{0.0, 0.0}, {1.5, 0.25}}, 1e-12);
+    auto c_opt = compile(opt, false);
+    const Outcome oo = evaluate(*c_opt, {0.0, 0.0});
+    expect_true("guard_inv_target_loops_comp exact 257", oo.lp == 257.0);
+  }
+
+  // 5) Regression: B2 MultiplyLog does NOT hoist a late nonzero trip (d[0]==0)
+  //    ahead of an unbounded residual TargetAdd(DBL_MAX).
+  {
+    Prog base = build([&](Builder& b) {
+      ValueId inv = b.param(Type::scalar());
+      ValueId d = b.constant_vec({0.0, 0.0, 1.0});
+      ValueId huge = b.constant(dbl_max);
+      b.for_loop(i32(b, 0), i32(b, 2), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   ValueId di = b.extract(d, {iv});
+                   b.target_add(b.binary(BinaryOp::MultiplyLog, di, inv));
+                   b.target_add(huge);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog opt = base;
+    PassOptions po;
+    int64_t eval_ops = 0;
+    pass_fold_loop_target_terms(opt.m, opt.fn, po, nullptr, &eval_ops);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_b2_late_nonfinite");
+    check_parity("b2_late_nonfinite parity", base, opt, {{0.0}, {1.0}}, 1e-12);
+  }
+
+  // 6) Regression: B2 compensation split keeps hi_c and lo_c same-sign even
+  //    when inv is proven positive & finite, so small inv (1e-300) yields +Inf
+  //    gradient instead of (+Inf) + (-Inf) = NaN.
+  {
+    const double d0 = std::ldexp(1.0, 280);
+    const double d1 = 3.0 * std::ldexp(1.0, 226);
+    Prog base = build([&](Builder& b) {
+      ValueId inv = b.param(Type::scalar());
+      ValueId d = b.constant_vec({d0, d1, 0.0, 0.0});
+      ValueId pos = b.cmp(CmpOp::Gt, inv, b.constant(0.0));
+      ValueId fin = b.unary(
+          UnaryOp::Not,
+          b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, inv), b.constant(pos_inf)));
+      ValueId ok = b.binary(BinaryOp::And, pos, fin);
+      b.if_else(
+          ok,
+          [&]() -> std::vector<ValueId> {
+            b.for_loop(i32(b, 0), i32(b, 3), {},
+                       [&](ValueId iv, const std::vector<ValueId>&) {
+                         ValueId di = b.extract(d, {iv});
+                         b.target_add(b.binary(BinaryOp::MultiplyLog, di, inv));
+                         return std::vector<ValueId>{};
+                       });
+            return {};
+          },
+          [&]() -> std::vector<ValueId> { return {}; });
+    });
+    Prog opt = base;
+    PassOptions po;
+    int64_t eval_ops = 0;
+    pass_fold_loop_target_terms(opt.m, opt.fn, po, nullptr, &eval_ops);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_b2_same_sign_split");
+    check_parity("b2_same_sign_split parity", base, opt, {{1e-300}, {1.5}},
+                 1e-12);
+  }
+
+  // 7) Regression: opposite-sign B2 MultiplyLog terms on the same active inv
+  //    must not be folded into separate (+Inf) + (-Inf) = NaN pullbacks near
+  //    DBL_MIN.
+  {
+    Prog base = build([&](Builder& b) {
+      ValueId inv = b.param(Type::scalar());
+      ValueId d = b.constant_vec({2.0, 3.0, 0.0, 0.0});
+      ValueId e = b.constant_vec({2.5, 2.0, 0.0, 0.0});
+      b.for_loop(i32(b, 0), i32(b, 3), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   ValueId di = b.extract(d, {iv});
+                   ValueId ei = b.extract(e, {iv});
+                   b.target_add(b.binary(BinaryOp::MultiplyLog, di, inv));
+                   b.target_add(b.unary(
+                       UnaryOp::Neg, b.binary(BinaryOp::MultiplyLog, ei, inv)));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog opt = base;
+    PassOptions po;
+    int64_t eval_ops = 0;
+    pass_fold_loop_target_terms(opt.m, opt.fn, po, nullptr, &eval_ops);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_b2_opposite_sign_lmult");
+    check_parity("b2_opposite_sign_lmult parity", base, opt, {{1e-308}, {1.5}},
+                 1e-12);
   }
 }
 
