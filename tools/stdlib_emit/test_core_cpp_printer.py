@@ -328,28 +328,24 @@ int main() {
       buf_small[i] = 0.25;
       buf_neg[i] = -1e14;
     }
-    CompensatedSum cs_def, cs_fast;
-    cs_def.add_chunk_64(buf_pos, false);
-    cs_def.add_chunk_64(buf_small, false);
-    cs_def.add_chunk_64(buf_neg, false);
-    cs_fast.add_chunk_64(buf_pos, true);
-    cs_fast.add_chunk_64(buf_small, true);
-    cs_fast.add_chunk_64(buf_neg, true);
-    check(near(cs_def.value(), 16.0, 1e-12), "CompensatedSum Default finite");
-    check(std::isfinite(cs_fast.value()), "CompensatedSum Fast finite");
+    CompensatedSum cs_def;
+    cs_def.add_chunk_64(buf_pos);
+    cs_def.add_chunk_64(buf_small);
+    cs_def.add_chunk_64(buf_neg);
+    check(near(cs_def.value(), 16.0, 1e-12), "CompensatedSum finite");
 
-    // Cold !isfinite replay in Default mode (Inf + finite -> Inf, not NaN).
+    // Cold !isfinite replay (Inf + finite -> Inf, not NaN).
     double buf[64];
     for (int i = 0; i < 64; ++i) buf[i] = 1.0;
     buf[7] = std::numeric_limits<double>::infinity();
     CompensatedSum cs_inf;
-    cs_inf.add_chunk_64(buf, false);
+    cs_inf.add_chunk_64(buf);
     check(std::isinf(cs_inf.value()) && cs_inf.value() > 0, "CompensatedSum cold Inf replay");
 
     // NaN propagation.
     buf[3] = std::numeric_limits<double>::quiet_NaN();
     CompensatedSum cs_nan;
-    cs_nan.add_chunk_64(buf, false);
+    cs_nan.add_chunk_64(buf);
     check(std::isnan(cs_nan.value()), "CompensatedSum cold NaN replay");
 
     // block_* transcendental parity.
@@ -392,7 +388,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
       core_normal(x.data(), &lp, g.data());
-      check_pair(\"normal\", lp, g, ref_lp, ref_g);
+      check_pair("normal", lp, g, ref_lp, ref_g);
 
       // Competing Rejects: y[3] = NaN AND sigma = -1.0 -> must throw Random variable[4] (1-based)
       // and leave lp/grad untouched!
@@ -429,7 +425,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
       core_gamma(x.data(), &lp, g.data());
-      check_pair(\"gamma\", lp, g, ref_lp, ref_g);
+      check_pair("gamma", lp, g, ref_lp, ref_g);
     }
 
     // 3. beta(y[N], alpha[N], beta_p) + competing Rejects (alpha[2] = -1 AND y[0] = 2)
@@ -448,7 +444,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
       core_beta(x.data(), &lp, g.data());
-      check_pair(\"beta\", lp, g, ref_lp, ref_g);
+      check_pair("beta", lp, g, ref_lp, ref_g);
 
       auto x_bad = x;
       x_bad[0] = 2.0;          // y[1] out of [0,1] (check3)
@@ -484,7 +480,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
       core_student_t(x.data(), &lp, g.data());
-      check_pair(\"student_t\", lp, g, ref_lp, ref_g);
+      check_pair("student_t", lp, g, ref_lp, ref_g);
     }
 
     // 5. bernoulli_logit(y[N], alpha[N]) — includes 0.0, -0.0, +Inf, -Inf
@@ -507,7 +503,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
       core_bernoulli_logit(x.data(), &lp, g.data());
-      check_pair(\"bernoulli_logit\",
+      check_pair("bernoulli_logit",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -525,7 +521,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
       core_exponential(x.data(), &lp, g.data());
-      check_pair(\"exponential\",
+      check_pair("exponential",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -556,7 +552,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(1, 0.0);
       core_bernoulli_logit_1(x.data(), &lp, g.data());
-      check_pair(\"bernoulli_logit_1\",
+      check_pair("bernoulli_logit_1",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -578,7 +574,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(3 * U, 0.0);
       core_hook_uniform(x.data(), &lp, g.data());
-      check_pair(\"hook_uniform_in\",
+      check_pair("hook_uniform_in",
                  lp, g, ref_lp, ref_g);
 
       // Out-of-support: y[0] = 2.0, alpha[0] = 0.0, beta[0] = 1.0 with active prior!
@@ -612,7 +608,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(3 * N, 0.0);
       core_hook_gamma(x.data(), &lp, g.data());
-      check_pair(\"hook_gamma\",
+      check_pair("hook_gamma",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -632,7 +628,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(N, 0.0);
       core_hook_poisson(x.data(), &lp, g.data());
-      check_pair(\"hook_poisson\",
+      check_pair("hook_poisson",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -653,7 +649,7 @@ int main() {
       double lp = 0.0;
       std::vector<double> g(N, 0.0);
       core_hook_binomial(x.data(), &lp, g.data());
-      check_pair(\"hook_binomial\",
+      check_pair("hook_binomial",
                  lp, g, ref_lp, ref_g);
     }
 
