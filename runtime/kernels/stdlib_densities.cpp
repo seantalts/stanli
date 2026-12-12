@@ -6,6 +6,7 @@
 namespace stanli {
 namespace stdlib {
 
+#include "../stdlib/gen/cauchy.inc"
 #include "../stdlib/gen/chi_square.inc"
 #include "../stdlib/gen/double_exponential.inc"
 #include "../stdlib/gen/exponential.inc"
@@ -13,9 +14,12 @@ namespace stdlib {
 #include "../stdlib/gen/inv_chi_square.inc"
 #include "../stdlib/gen/inv_gamma.inc"
 #include "../stdlib/gen/logistic.inc"
+#include "../stdlib/gen/lognormal.inc"
+#include "../stdlib/gen/normal.inc"
 #include "../stdlib/gen/pareto_type_2.inc"
 #include "../stdlib/gen/scaled_inv_chi_square.inc"
 #include "../stdlib/gen/skew_double_exponential.inc"
+#include "../stdlib/gen/std_normal.inc"
 #include "../stdlib/gen/uniform.inc"
 #include "../stdlib/gen/weibull.inc"
 
@@ -24,15 +28,6 @@ namespace stdlib {
                 fn##_family::kArgs == n);
 STANLI_STDLIB_DENSITY_LIST_A(STANLI_CHECK_STDLIB)
 #undef STANLI_CHECK_STDLIB
-#define STANLI_CHECK_STDLIB_INLINE(code, fn, n) \
-  static_assert(stdlib_args(#fn) && stdlib_args(#fn)->count() == n);
-STANLI_STDLIB_INLINE_ONLY_LIST(STANLI_CHECK_STDLIB_INLINE)
-#undef STANLI_CHECK_STDLIB_INLINE
-#define STANLI_CHECK_STDLIB_LPMF_INLINE(code, fn, n_int, n_real) \
-  static_assert(stdlib_args(#fn) &&                              \
-                stdlib_args(#fn)->count() == (n_int) + (n_real));
-STANLI_STDLIB_LPMF_INLINE_ONLY_LIST(STANLI_CHECK_STDLIB_LPMF_INLINE)
-#undef STANLI_CHECK_STDLIB_LPMF_INLINE
 
 }  // namespace stdlib
 

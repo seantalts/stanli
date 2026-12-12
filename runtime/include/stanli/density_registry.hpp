@@ -247,14 +247,9 @@ struct RuntimeIntDensity {
 double multinomial_coefficient(uint16_t opcode, const int* counts,
                                int64_t size);
 
-// Builds an LpmfNormCache for a discrete LPMF kernel site when !mode.propto
-// and all integer arguments in `idata` are valid and in domain. Returns
-// nullptr if the opcode is unsupported, propto is on, sizes are inconsistent,
-// or any integer value is out of domain (leaving runtime checks to throw Stan
-// Math's exact error). Never throws.
-std::shared_ptr<const LpmfNormCache> build_lpmf_norm_cache(
-    uint16_t opcode, uint8_t variant, const int64_t* in_len, int n_in,
-    int64_t out_len, const int* idata, int64_t n_idata);
+// Stable log binomial coefficient matching
+// stan::math::binomial_coefficient_log.
+double binomial_coefficient_log_f64(double n, double k);
 
 }  // namespace stanli
 

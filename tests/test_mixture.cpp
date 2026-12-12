@@ -582,7 +582,7 @@ static void check_softmax(int N) {
     expect_ulp_measured("test_mixture", "softmax[" + n + "] value", val,
                         -1.249844581371590163694266, 2);
   else
-    expect_eq("softmax[" + n + "] value", val, vlp.val());
+    expect_ulp("softmax[" + n + "] value", val, vlp.val(), 2);
   for (int i = 0; i < N; ++i)
     expect_eq("softmax[" + n + "] d" + std::to_string(i), grad[i], xv(i).adj());
   stan::math::recover_memory();

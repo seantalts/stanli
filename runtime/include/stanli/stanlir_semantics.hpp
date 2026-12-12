@@ -12,6 +12,7 @@
 
 #include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/inv_logit.hpp>
+#include <stan/math/prim/fun/lbeta.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 #include <stan/math/prim/fun/log1p.hpp>
 #include <stan/math/prim/fun/log1p_exp.hpp>
@@ -440,6 +441,8 @@ STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
     return special_value(STANLI_JIT_SPECIAL_LOG_DIFF_EXP, a, b, 0.0);
   } else if constexpr (op == BinaryOp::MultiplyLog) {
     return special_value(STANLI_JIT_SPECIAL_MULTIPLY_LOG, a, b, 0.0);
+  } else if constexpr (op == BinaryOp::Lbeta) {
+    return stan::math::lbeta(a, b);
   } else {
     (void)a;
     (void)b;
@@ -489,6 +492,8 @@ inline double binary_value(BinaryOp op, double a, double b) {
       return binary_value_of<BinaryOp::LogDiffExp>(a, b);
     case BinaryOp::MultiplyLog:
       return binary_value_of<BinaryOp::MultiplyLog>(a, b);
+    case BinaryOp::Lbeta:
+      return binary_value_of<BinaryOp::Lbeta>(a, b);
     case BinaryOp::Count_:
       break;
   }
@@ -555,6 +560,10 @@ STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
     special_pullback(id, a, b, 0.0, y, t, adj);
     ca = adj[0];
     cb = adj[1];
+  } else if constexpr (op == BinaryOp::Lbeta) {
+    const double dab = stan::math::digamma(a + b);
+    ca += t * (stan::math::digamma(a) - dab);
+    cb += t * (stan::math::digamma(b) - dab);
   }
 }
 
@@ -596,6 +605,9 @@ inline void binary_pullback(BinaryOp op, uint8_t law, double a, double b,
       break;
     case BinaryOp::MultiplyLog:
       binary_pullback_of<BinaryOp::MultiplyLog>(law, a, b, y, t, ca, cb);
+      break;
+    case BinaryOp::Lbeta:
+      binary_pullback_of<BinaryOp::Lbeta>(law, a, b, y, t, ca, cb);
       break;
     default:
       break;

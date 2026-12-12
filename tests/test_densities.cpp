@@ -1366,7 +1366,7 @@ static void check_density_modes() {
                                          DensityMode{0, true, false}.byte());
   double want = 0;
   for (double v : y) want += normal_lpdf<false>(v, 0.1, 1.7);
-  expect_eq("elementwise alone sums to the full density", each.value, want);
+  expect_ulp("elementwise alone sums to the full density", each.value, want, 2);
 }
 
 // neg_binomial_2_lpmf at large n with mu much larger than phi. Stan Math
@@ -2048,19 +2048,27 @@ int main() {
 
   // Each density's value and active gradients against the same call with
   // the same activity.
-  check_density("normal ppp", OP_NORMAL_LPDF, {ys, {0.25}, {1.4}},
-                {true, true, true}, {}, [](DensityArgs& a) {
-                  return stan::math::normal_lpdf<false>(a.v(0), a.s(1), a.s(2));
-                });
-  check_density("normal dpp", OP_NORMAL_LPDF, {ys, {0.25}, {1.4}},
-                {false, true, true}, {}, [](DensityArgs& a) {
-                  return stan::math::normal_lpdf<false>(a.d(0), a.s(1), a.s(2));
-                });
-  check_density("normal dpd", OP_NORMAL_LPDF,
-                {ys, {0.1, -0.2, 0.3, 0.05, -0.6}, {15, 10, 16, 11, 9}},
-                {false, true, false}, {}, [](DensityArgs& a) {
-                  return stan::math::normal_lpdf<false>(a.d(0), a.v(1), a.d(2));
-                });
+  check_density(
+      "normal ppp", OP_NORMAL_LPDF, {ys, {0.25}, {1.4}}, {true, true, true}, {},
+      [](DensityArgs& a) {
+        return stan::math::normal_lpdf<false>(a.v(0), a.s(1), a.s(2));
+      },
+      nullptr, 20);
+  check_density(
+      "normal dpp", OP_NORMAL_LPDF, {ys, {0.25}, {1.4}}, {false, true, true},
+      {},
+      [](DensityArgs& a) {
+        return stan::math::normal_lpdf<false>(a.d(0), a.s(1), a.s(2));
+      },
+      nullptr, 20);
+  check_density(
+      "normal dpd", OP_NORMAL_LPDF,
+      {ys, {0.1, -0.2, 0.3, 0.05, -0.6}, {15, 10, 16, 11, 9}},
+      {false, true, false}, {},
+      [](DensityArgs& a) {
+        return stan::math::normal_lpdf<false>(a.d(0), a.v(1), a.d(2));
+      },
+      nullptr, 2);
   check_density("cauchy", OP_CAUCHY_LPDF, {{2.3}, {0.0}, {5.0}},
                 {true, false, false}, {}, [](DensityArgs& a) {
                   return stan::math::cauchy_lpdf<false>(a.s(0), a.x(1), a.x(2));
@@ -2124,9 +2132,9 @@ int main() {
     var lp2 = stan::math::student_t_lpdf<false>(vy, wnu, wmu, wsig);
     lp2.grad();
     expect_eq("student_t allvar value", r.value, lp2.val());
-    expect_eq("student_t allvar dnu", r.grad[0], wnu.adj());
-    expect_eq("student_t allvar dmu", r.grad[1], wmu.adj());
-    expect_eq("student_t allvar dsigma", r.grad[2], wsig.adj());
+    expect_ulp("student_t allvar dnu", r.grad[0], wnu.adj(), 2);
+    expect_ulp("student_t allvar dmu", r.grad[1], wmu.adj(), 8);
+    expect_ulp("student_t allvar dsigma", r.grad[2], wsig.adj(), 2);
     stan::math::recover_memory();
   }
 

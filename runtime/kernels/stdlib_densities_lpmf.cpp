@@ -6,8 +6,11 @@ namespace stanli {
 namespace stdlib {
 
 #include "../stdlib/gen/bernoulli.inc"
+#include "../stdlib/gen/bernoulli_logit.inc"
 #include "../stdlib/gen/beta_binomial.inc"
 #include "../stdlib/gen/beta_neg_binomial.inc"
+#include "../stdlib/gen/binomial.inc"
+#include "../stdlib/gen/binomial_logit.inc"
 #include "../stdlib/gen/neg_binomial.inc"
 #include "../stdlib/gen/neg_binomial_2.inc"
 #include "../stdlib/gen/neg_binomial_2_log.inc"

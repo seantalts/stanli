@@ -295,6 +295,17 @@ using PrologueFn = bool (*)(const double* x, double* pre);
   for (int i = 0; i < nb; ++i) out[i] = stan::math::lgamma(in[i]);
 }
 
+[[gnu::noinline]] inline void block_lbeta(const double* a, const double* b,
+                                          double* out, int nb) noexcept {
+  for (int i = 0; i < nb; ++i) {
+    if (a[i] < 0.0 || b[i] < 0.0) {
+      out[i] = std::numeric_limits<double>::quiet_NaN();
+      continue;
+    }
+    out[i] = stan::math::lbeta(a[i], b[i]);
+  }
+}
+
 #if defined(__clang__) || defined(__GNUC__)
 [[gnu::noinline, gnu::const]]
 #endif
@@ -499,6 +510,10 @@ template <int K, int kI>
     ia[0] = {ctx.idata, ctx.n_idata};
   } else if constexpr (kI == 2) {
     const IntGroups groups = int_groups(ctx.idata, ctx.n_idata, 2);
+    if (!groups.group[0].scalar && !groups.group[1].scalar &&
+        groups.group[0].count != groups.group[1].count)
+      throw std::invalid_argument(std::string(d.name) +
+                                  ": inputs do not have the same size");
     ia[0] = {groups.group[0].values, groups.group[0].count};
     ia[1] = {groups.group[1].values, groups.group[1].count};
   }
@@ -538,14 +553,7 @@ template <int K, int kI>
     for (int t = 0; t < d.n_terms; ++t)
       if (!mode.propto || (d.term_args[t] & fam_active) != 0) keep |= 1u << t;
   }
-  const LpmfNormCache* norm = nullptr;
-  if constexpr (kI > 0) {
-    if (d.norm_terms != 0u && !mode.propto)
-      norm = static_cast<const LpmfNormCache*>(ctx.udata);
-  }
   const bool had_keep = keep != 0;
-  const bool use_norm = norm != nullptr && (keep & d.norm_terms) != 0;
-  if (use_norm) keep &= ~d.norm_terms;
   double x[K], g[K];
   const auto load_k = [&](int k, int64_t n) {
     if (k < kI)
@@ -562,17 +570,7 @@ template <int K, int kI>
   constexpr double kNegInf = -std::numeric_limits<double>::infinity();
   if (!mode.elementwise && N == 1 && !empty) {
     load(0);
-    if (run_checks) {
-      if (norm == nullptr) {
-        d.check_scalar(x);
-      } else {
-        for (int c = 0; c < d.n_checks; ++c) {
-          const DensityCheckDesc& ch = d.checks[c];
-          if ((ch.args & ~kIntMask) == 0) continue;
-          ch.check(x, 0.0);
-        }
-      }
-    }
+    if (run_checks) d.check_scalar(x);
     if (!had_keep || (d.has_support && d.support(x) == kNegInf)) {
       ctx.out.data[0] = !had_keep ? 0.0 : kNegInf;
       if (grad) std::fill(ctx.scratch, ctx.scratch + kR + 1, 0.0);
@@ -587,7 +585,6 @@ template <int K, int kI>
       val = grad ? d.element_grad(variant, x, nullptr, g, fam_active)
                  : d.element_val(variant, x, nullptr, g, fam_active);
     }
-    if (use_norm) val += d.norm_sign * norm->per_elem[0];
     ctx.out.data[0] = val;
     if (!grad) return;
     for (int r = 0; r < kR; ++r)
@@ -598,7 +595,6 @@ template <int K, int kI>
   if (!mode.elementwise && run_checks) {
     for (int c = 0; c < d.n_checks; ++c) {
       const DensityCheckDesc& ch = d.checks[c];
-      if (norm != nullptr && (ch.args & ~kIntMask) == 0) continue;
       int64_t len = 1;
       for (int k = 0; k < K; ++k)
         if ((ch.args >> k) & 1) len = arg_len[k] == 1 ? len : arg_len[k];
@@ -644,17 +640,7 @@ template <int K, int kI>
     double* connected = ctx.scratch + (int64_t)kR * M;
     for (int64_t n = 0; n < M; ++n) {
       load(n);
-      if (run_checks) {
-        if (norm == nullptr) {
-          d.check_scalar(x);
-        } else {
-          for (int c = 0; c < d.n_checks; ++c) {
-            const DensityCheckDesc& ch = d.checks[c];
-            if ((ch.args & ~kIntMask) == 0) continue;
-            ch.check(x, 0.0);
-          }
-        }
-      }
+      if (run_checks) d.check_scalar(x);
       if (had_keep && outside_support()) {
         ctx.out.data[n] = kNegInf;
         if (grad) {
@@ -663,9 +649,7 @@ template <int K, int kI>
         }
         continue;
       }
-      double val = element();
-      if (use_norm) val += d.norm_sign * norm->per_elem[(size_t)n];
-      ctx.out.data[n] = val;
+      ctx.out.data[n] = element();
       if (grad) {
         for (int r = 0; r < kR; ++r)
           ctx.scratch[(int64_t)r * M + n] =
@@ -889,7 +873,6 @@ template <int K, int kI>
       for (int r = 0; r < kR; ++r)
         if (ra[r].len != 1)
           std::fill(ctx.scratch + off[r], ctx.scratch + off[r] + N, 0.0);
-    if (use_norm) lp.add(d.norm_sign * norm->sum);
   }
   const auto loop = [&](auto G) {
     constexpr bool kGrad = decltype(G)::value;
@@ -944,11 +927,6 @@ template <int K, int kI>
           if ((act >> (kI + r)) & 1)
             std::fill(gb[kI + r], gb[kI + r] + nb, 0.0);
       block(xb, pre, lpb, gb, act, nb);
-      if (use_norm) {
-        const double* np = norm->per_elem.data() + n0;
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) lpb[i] += d.norm_sign * np[i];
-      }
       l.add(block_sum(lpb, m));
       if constexpr (kGrad) {
         for (int r = 0; r < kR; ++r) {

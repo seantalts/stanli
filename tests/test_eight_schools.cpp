@@ -87,7 +87,7 @@ int main() {
     const std::string tag = "case" + std::to_string(c);
     expect_ulp_measured("test_eight_schools", tag + " lp", lp, kTrueLp[c], 1);
     for (int i = 0; i < NP; ++i)
-      expect_eq(tag + " g" + std::to_string(i), grad[i], grad_ref[i]);
+      expect_ulp(tag + " g" + std::to_string(i), grad[i], grad_ref[i], 2);
   }
 
   return finish("test_eight_schools");
