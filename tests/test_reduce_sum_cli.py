@@ -39,9 +39,11 @@ with tempfile.TemporaryDirectory() as directory:
             [binary, str(repo/'tests/fixtures/reduce_sum_parallel_probe.stan'),
              str(path), '--warmup', '2', '--samples', '2', '--max-depth', '3'],
             capture_output=True, text=True, check=True, timeout=60).stderr
-    # The hint needs twice the smallest chunk worth splitting off. The model
-    # is four vector ops per element, which reaches that above 18750.
-    assert ('reduce_sum over 32768 elements runs its 8 chunks on one thread'
+    # The hint needs twice the smallest chunk worth splitting off. With
+    # value-returning stdlib density inlining active, the inlined student_t
+    # loop estimates 12 chunks at N=32768 while staying below the threshold at
+    # N=64.
+    assert ('reduce_sum over 32768 elements runs its 12 chunks on one thread'
             in single(n))
     assert 'on one thread' not in single(64)
 print('PASS: within-chain CLI teams, sampling, CSV, and validation')
