@@ -978,6 +978,10 @@ with nothing else running. Keep the raw samples, hashes and build settings,
 and check numerical parity separately. These focused runs do not replace the
 corpus run or change its published tables.
 
+For repeatable native interpreter (`STANLI_DISABLE_JIT=1`) and browser WASM
+gradient benchmarks (including paired ABBA comparisons and WASM binary size
+tracking), see [Interpreter & Browser WASM Benchmarks](interpreter-wasm-benchmarks.md).
+
 ### Corpus benchmark build cache
 
 The key for a cache entry covers the `.stan` bytes, the stanc binary and

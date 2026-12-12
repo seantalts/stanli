@@ -1,7 +1,8 @@
 // Gradient throughput for the WASM build, under Node.
 //
 //   node tools/bench_wasm.cjs [--module build-wasm/stanli.js]
-//                             [--iters N] [--filter SUBSTR]
+//                             [--iters N] [--target-ms N] [--filter SUBSTR]
+//                             [--mir PATH --data PATH] [--json]
 //
 // The native benchmarks (tools/bench_grad.cpp, docs/benchmarks.md) say
 // nothing about the browser build: it is a different compiler, a different
@@ -19,8 +20,10 @@ const path = require("path");
 const repo = path.resolve(__dirname, "..");
 const args = process.argv.slice(2);
 let modPath = path.join(repo, "build-wasm", "stanli.js");
-let iters = 0;  // 0 = auto-calibrate to ~1s per model
+let iters = 0;  // 0 = auto-calibrate to ~targetMs per model
+let targetMs = 1000;
 let filter = "";
+let jsonOut = false;
 // --mir/--data time a model that is not a fixture, which is how a big
 // vectorized shape (radon_pooled and friends) gets measured without
 // making this tool depend on a posteriordb checkout.
@@ -28,9 +31,11 @@ let adhocMir = null, adhocData = null;
 for (let i = 0; i < args.length; ++i) {
   if (args[i] === "--module") modPath = path.resolve(args[++i]);
   else if (args[i] === "--iters") iters = parseInt(args[++i], 10);
+  else if (args[i] === "--target-ms") targetMs = parseFloat(args[++i]);
   else if (args[i] === "--filter") filter = args[++i];
   else if (args[i] === "--mir") adhocMir = path.resolve(args[++i]);
   else if (args[i] === "--data") adhocData = path.resolve(args[++i]);
+  else if (args[i] === "--json") jsonOut = true;
 }
 
 // (fixture stem, data file or null). Chosen to span the shapes the
@@ -89,16 +94,21 @@ function loadModel(M, stem, dataFile) {
 
 createStanli().then((M) => {
   const rows = [];
-  const work = adhocMir ? [[path.basename(adhocMir, ".sexp"), null]] : MODELS;
+  const work = adhocMir
+      ? [[path.basename(adhocMir, path.extname(adhocMir)), null]]
+      : MODELS;
   for (const [stem, dataFile] of work) {
     if (filter && !stem.includes(filter)) continue;
     let model;
+    const prepT0 = process.hrtime.bigint();
     try {
       model = adhocMir ? loadAdhoc(M) : loadModel(M, stem, dataFile);
     } catch (e) {
+      if (jsonOut) throw e;
       console.log(stem.padEnd(14) + "SKIP " + e.message.slice(0, 60));
       continue;
     }
+    const prepS = Number(process.hrtime.bigint() - prepT0) / 1e9;
     const n = Number(M._stanli_n_unconstrained(model));
     const qPtr = M._malloc(8 * n);
     const lpPtr = M._malloc(8);
@@ -111,33 +121,53 @@ createStanli().then((M) => {
     const run = (k) => {
       for (let j = 0; j < k; ++j) M._stanli_grad(model, qPtr, lpPtr, gradPtr);
     };
-    run(200);  // warm the JIT and the wasm tier-up before timing anything
+    const fgT0 = process.hrtime.bigint();
+    M._stanli_grad(model, qPtr, lpPtr, gradPtr);
+    const firstGradNs = Number(process.hrtime.bigint() - fgT0);
+    const firstGradS = firstGradNs / 1e9;
+    // Warm up the JS JIT and WASM tier-up without spending many seconds on large models.
+    const warmCount = Math.max(5, Math.min(200, Math.round(100e6 / Math.max(firstGradNs, 1))));
+    run(warmCount);
     let k = iters;
     if (!k) {
+      const targetNs = Math.max(10, targetMs) * 1e6;
+      const calCount = Math.max(3, Math.min(200, Math.round(50e6 / Math.max(firstGradNs, 1))));
       const t = process.hrtime.bigint();
-      run(200);
-      const per = Number(process.hrtime.bigint() - t) / 200;
-      k = Math.max(200, Math.min(200000, Math.round(1e9 / per)));
+      run(calCount);
+      const per = Number(process.hrtime.bigint() - t) / calCount;
+      k = Math.max(3, Math.min(200000, Math.round(targetNs / Math.max(per, 1))));
     }
     const t0 = process.hrtime.bigint();
     run(k);
     const ns = Number(process.hrtime.bigint() - t0) / k;
-    rows.push([stem, n, ns]);
+    rows.push({ model: stem, params: n, ns_per_grad: ns, iters: k,
+                prep_s: prepS, first_grad_s: firstGradS });
     M._free(qPtr);
     M._free(lpPtr);
     M._free(gradPtr);
     M._stanli_model_free(model);
   }
 
+  let logsum = 0;
+  for (const r of rows) logsum += Math.log(r.ns_per_grad);
+  const geomean = rows.length ? Math.exp(logsum / rows.length) : null;
+
+  if (jsonOut) {
+    console.log(JSON.stringify({
+      protocol: "stanli-wasm-bench-v1",
+      rows,
+      geomean_ns: geomean,
+    }));
+    return;
+  }
+
   console.log("model".padEnd(14) + "params".padStart(8) +
               "ns/gradient".padStart(14));
-  let logsum = 0;
-  for (const [stem, n, ns] of rows) {
-    console.log(stem.padEnd(14) + String(n).padStart(8) +
-                ns.toFixed(0).padStart(14));
-    logsum += Math.log(ns);
+  for (const r of rows) {
+    console.log(r.model.padEnd(14) + String(r.params).padStart(8) +
+                r.ns_per_grad.toFixed(0).padStart(14));
   }
-  if (rows.length)
+  if (geomean !== null)
     console.log("geomean".padEnd(14) + "".padStart(8) +
-                Math.exp(logsum / rows.length).toFixed(0).padStart(14));
+                geomean.toFixed(0).padStart(14));
 });
