@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <typeinfo>
@@ -175,6 +176,9 @@ inline double point(int64_t i, int variant = 0) {
 }
 
 inline void put_bits(std::ostringstream& o, double v) {
+  // IEEE-754 quiet NaN sign/payload bits are unspecified between the
+  // interpreter and Cranelift JIT (e.g. aarch64 Linux background JIT).
+  if (std::isnan(v)) v = std::numeric_limits<double>::quiet_NaN();
   uint64_t bits;
   std::memcpy(&bits, &v, sizeof bits);
   o << " " << hex(bits);
