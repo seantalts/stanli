@@ -59,7 +59,7 @@ compile_bundled <- function(name, code) {
 }
 
 portable_payload <- function(mir) {
-  stopifnot(startsWith(mir, "STANLI5:"))
+  stopifnot(startsWith(mir, "STANLI6:"))
   jsonlite::base64_dec(substring(mir, 9L))
 }
 
@@ -81,7 +81,7 @@ second <- compile_bundled("unicode_bundled", unicode_source)
 stopifnot(
   length(first$errors) == 0L,
   is.character(first$result), length(first$result) == 1L,
-  startsWith(first$result, "STANLI5:"),
+  startsWith(first$result, "STANLI6:"),
   !grepl("[\r\n]$", first$result),
   validUTF8(first$result),
   raw_contains(portable_payload(first$result), "π"),
@@ -113,7 +113,7 @@ generated quantities {
 }"
 runtime_compilation <- compile_bundled("runtime_bundled", runtime_source)
 stopifnot(length(runtime_compilation$errors) == 0L,
-          startsWith(runtime_compilation$result, "STANLI5:"))
+          startsWith(runtime_compilation$result, "STANLI6:"))
 
 # `mir` is the public compatibility seam on the runtime version that owns this
 # producer. The appended transform_inits section is backward-compatible for

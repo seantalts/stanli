@@ -809,6 +809,10 @@ void unmangle(Program& prog) {
     unmangle(f.name);
     for (std::string& arg : f.arg_names) unmangle(arg);
     for (Stmt& s : f.body) unmangle(s);
+    // @vjp(g) names a function, which keeps the name its definition has.
+    for (FunAnnotation& a : f.annotations)
+      if (a.name == "vjp")
+        for (std::string& arg : a.args) unmangle(arg);
   }
   for (OutputVar& var : prog.output_vars) {
     unmangle(var.name);

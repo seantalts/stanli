@@ -22,7 +22,11 @@ namespace mir {
 namespace detail {
 namespace {
 
-constexpr std::string_view kMagic = "STANLI5:";
+// The envelope of each version that wire_version accepts.
+constexpr std::string_view kMagicV5 = "STANLI5:";
+constexpr std::string_view kMagicV6 = "STANLI6:";
+constexpr size_t kMagicSize = 8;
+static_assert(kMagicV5.size() == kMagicSize && kMagicV6.size() == kMagicSize);
 constexpr size_t kMaxInputBytes = size_t{256} * 1024 * 1024;
 constexpr size_t kMaxStringBytes = size_t{16} * 1024 * 1024;
 constexpr size_t kMaxTotalStringBytes = size_t{256} * 1024 * 1024;
@@ -47,9 +51,8 @@ int base64_value(unsigned char byte) {
 std::string decode_payload(std::string_view wire) {
   if (wire.size() > kMaxInputBytes)
     fail_wire(0, "input exceeds 268435456 bytes");
-  if (wire.size() < kMagic.size() || wire.substr(0, kMagic.size()) != kMagic)
-    fail_wire(0, "missing STANLI5 header");
-  const std::string_view encoded = wire.substr(kMagic.size());
+  if (!wire_version(wire)) fail_wire(0, "missing STANLI5 or STANLI6 header");
+  const std::string_view encoded = wire.substr(kMagicSize);
   if (encoded.size() % 4 != 0)
     fail_wire(wire.size(), "base64 length is not a multiple of 4");
 
@@ -71,7 +74,7 @@ std::string decode_payload(std::string_view wire) {
     const int b = base64_value(c1);
     const int c = c2 == '=' ? -2 : base64_value(c2);
     const int d = c3 == '=' ? -2 : base64_value(c3);
-    const size_t wire_offset = kMagic.size() + offset;
+    const size_t wire_offset = kMagicSize + offset;
     if (a < 0 || b < 0 || c == -1 || d == -1)
       fail_wire(wire_offset, "invalid base64 character");
     if (!last && (c < 0 || d < 0))
@@ -619,7 +622,7 @@ Stmt read_stmt(Reader& reader) {
   return value;
 }
 
-FunDef read_fun(Reader& reader) {
+FunDef read_fun(Reader& reader, WireVersion version) {
   Reader::Depth depth(reader);
   FunDef value;
   value.name = reader.string();
@@ -631,6 +634,13 @@ FunDef read_fun(Reader& reader) {
     reader.fail("function argument field lengths disagree");
   value.results = reader.list<UnsizedView>([&] { return read_view(reader); });
   value.body = read_stmts(reader);
+  if (version >= WireVersion::V6)
+    value.annotations = reader.list<FunAnnotation>([&] {
+      FunAnnotation annotation;
+      annotation.name = reader.string();
+      annotation.args = read_strings(reader);
+      return annotation;
+    });
   return value;
 }
 
@@ -695,7 +705,7 @@ WireTupleLeaf read_tuple_leaf(Reader& reader) {
   return leaf;
 }
 
-Program read_program(Reader& reader) {
+Program read_program(Reader& reader, WireVersion version) {
   Program result;
   Interface interface;
   size_t position = 0;
@@ -709,7 +719,8 @@ Program read_program(Reader& reader) {
   if (result.transformed_parameters_begin > result.generated_quantities_begin ||
       result.generated_quantities_begin > result.generate_quantities.size())
     reader.fail("write_array section boundaries out of order");
-  result.fun_defs = reader.list<FunDef>([&] { return read_fun(reader); });
+  result.fun_defs =
+      reader.list<FunDef>([&] { return read_fun(reader, version); });
   result.output_vars = reader.list<OutputVar>(
       [&] { return read_output_var(reader, interface); });
   result.transform_inits = read_stmts(reader);
@@ -723,13 +734,21 @@ Program read_program(Reader& reader) {
 
 }  // namespace
 
-Program read_portable_program(std::string_view bytes) {
-  return read_portable_payload(decode_payload(bytes));
+std::optional<WireVersion> wire_version(std::string_view text) {
+  const std::string_view magic = text.substr(0, kMagicSize);
+  if (magic == kMagicV6) return WireVersion::V6;
+  if (magic == kMagicV5) return WireVersion::V5;
+  return std::nullopt;
 }
 
-Program read_portable_payload(std::string_view payload) {
+Program read_portable_program(std::string_view bytes) {
+  const std::string payload = decode_payload(bytes);
+  return read_portable_payload(payload, *wire_version(bytes));
+}
+
+Program read_portable_payload(std::string_view payload, WireVersion version) {
   Reader reader(payload);
-  Program result = read_program(reader);
+  Program result = read_program(reader, version);
   reader.finish();
   validate_portable_program(result);
   finalize_program(result);

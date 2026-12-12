@@ -55,6 +55,7 @@ enum class OpKind : uint16_t {
   Copy = 38,
   CheckIndex = 39,
   DotRun = 40,
+  CustomVjp = 41,
   Count_,
 };
 inline constexpr size_t kOpKindCount = static_cast<size_t>(OpKind::Count_);
@@ -143,6 +144,8 @@ inline constexpr const char* op_kind_name(OpKind v) {
       return "CheckIndex";
     case OpKind::DotRun:
       return "DotRun";
+    case OpKind::CustomVjp:
+      return "CustomVjp";
     case OpKind::Count_:
       break;
   }
@@ -650,6 +653,8 @@ inline constexpr OpTraits kOpTraits[kOpKindCount] = {
     // DotRun
     {kStageHigh | kStagePostAD | kStageCore, kTraitPure | kTraitPassesPointers,
      4, 4, 1, 1, 0},
+    // CustomVjp
+    {kStageHigh, kTraitHasRegions, 2, -1, 1, -1, 1},
 };
 
 inline constexpr const OpTraits& op_traits(OpKind kind) {

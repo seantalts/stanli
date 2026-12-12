@@ -45,9 +45,17 @@ let prune_portable_procedures (mir : Middle.Program.Typed.t) =
     List.fold_left (List.fold_left referenced_stmt) Function_names.empty
       [mir.prepare_data; mir.log_prob; mir.generate_quantities; mir.transform_inits] in
   let bodies = Hashtbl.create 16 in
+  (* A function with @vjp(g) reaches g, which a reverse sweep calls in its
+     place, though no body names g. *)
+  let pullbacks = Hashtbl.create 16 in
   List.iter
     (fun (fn : Middle.Stmt.Located.t Middle.Program.fun_def) ->
-      Option.iter (Hashtbl.add bodies fn.fdname) fn.fdbody)
+      Option.iter (Hashtbl.add bodies fn.fdname) fn.fdbody;
+      List.iter
+        (fun (a : Middle.Annotation.t) ->
+          if String.equal a.name "vjp" then
+            List.iter (Hashtbl.add pullbacks fn.fdname) a.args)
+        fn.fdannotations)
     mir.functions_block;
   (* Each reached name's bodies are read once. *)
   let rec closure reached = function
@@ -55,7 +63,8 @@ let prune_portable_procedures (mir : Middle.Program.Typed.t) =
     | name :: rest when Function_names.mem name reached -> closure reached rest
     | name :: rest ->
         let found =
-          List.fold_left referenced_stmt Function_names.empty
+          List.fold_left referenced_stmt
+            (Function_names.of_list (Hashtbl.find_all pullbacks name))
             (Hashtbl.find_all bodies name) in
         closure
           (Function_names.add name reached)
@@ -71,10 +80,11 @@ let prune_portable_procedures (mir : Middle.Program.Typed.t) =
         mir.functions_block }
 
 let compile_mir_at_level
-    ?(include_source = Driver.Flags.default.include_source) ~optimization_level
-    ~model_name (code : string) =
+    ?(include_source = Driver.Flags.default.include_source)
+    ?(stdlib_mode = false) ~optimization_level ~model_name (code : string) =
   let flags =
-    {Driver.Flags.default with optimization_level; include_source} in
+    {Driver.Flags.default with optimization_level; include_source; stdlib_mode}
+  in
   let warnings = ref [] in
   let output : Driver.Entry.other_output -> unit = function
     | Warnings emitted -> warnings := !warnings @ emitted
@@ -121,10 +131,11 @@ let production_settings passes =
   ; block_fixing= false }
 
 (* [settings = None] returns the transformed O0 MIR. *)
-let compile_with_settings ?include_source ?(prune_unused_sections = true)
-    ?(model_only = false) ~settings ~model_name code =
+let compile_with_settings ?include_source ?stdlib_mode
+    ?(prune_unused_sections = true) ?(model_only = false) ~settings ~model_name
+    code =
   let compiled =
-    compile_mir_at_level ?include_source
+    compile_mir_at_level ?include_source ?stdlib_mode
       ~optimization_level:Analysis_and_optimization.Optimize.O0 ~model_name code
   in
   let result =
@@ -151,17 +162,17 @@ let compile_with_settings ?include_source ?(prune_unused_sections = true)
           | Ok optimized -> Ok optimized ) ) in
   {result; warnings= compiled.warnings}
 
-let compile_mir_with_passes_uncached ?include_source ?prune_unused_sections
-    ?model_only ~passes ~model_name code =
-  compile_with_settings ?include_source ?prune_unused_sections ?model_only
-    ~settings:(Some (production_settings passes)) ~model_name code
+let compile_mir_with_passes_uncached ?include_source ?stdlib_mode
+    ?prune_unused_sections ?model_only ~passes ~model_name code =
+  compile_with_settings ?include_source ?stdlib_mode ?prune_unused_sections
+    ?model_only ~settings:(Some (production_settings passes)) ~model_name code
 
-let compile_mir_with_passes ?include_source ?(cache_signatures = true)
-    ?prune_unused_sections ?model_only
-    ~passes ~model_name code =
+let compile_mir_with_passes ?include_source ?stdlib_mode
+    ?(cache_signatures = true) ?prune_unused_sections ?model_only ~passes
+    ~model_name code =
   let compile () =
-    compile_mir_with_passes_uncached ?include_source ?prune_unused_sections ?model_only
-      ~passes ~model_name code in
+    compile_mir_with_passes_uncached ?include_source ?stdlib_mode
+      ?prune_unused_sections ?model_only ~passes ~model_name code in
   if cache_signatures then
     Frontend.SignatureMismatch.with_stanlib_cache compile
   else compile ()
@@ -219,22 +230,25 @@ let parse_pass_override = function
         (String.split_on_char ',' spec)
       |> Result.map (fun settings -> Only settings)
 
-let compile_mir ?include_source ?model_only ?passes ~model_name code =
+let compile_mir ?include_source ?stdlib_mode ?model_only ?passes ~model_name
+    code =
   let shipping () =
-    compile_mir_with_passes ?include_source ?model_only
+    compile_mir_with_passes ?include_source ?stdlib_mode ?model_only
       ~passes:default_pass_selection ~model_name code in
   let only settings =
     Frontend.SignatureMismatch.with_stanlib_cache (fun () ->
-        compile_with_settings ?include_source ?model_only ~settings ~model_name
-          code) in
+        compile_with_settings ?include_source ?stdlib_mode ?model_only ~settings
+          ~model_name code) in
   match passes with
   | None | Some Shipping -> shipping ()
   | Some No_passes -> only None
   | Some (Only settings) -> only (Some {settings with preserve_stability= true})
 
-let compile_portable ?include_source ?model_only ?passes ~model_name code =
+let compile_portable ?include_source ?stdlib_mode ?model_only ?passes
+    ~model_name code =
   let compiled =
-    compile_mir ?include_source ?model_only ?passes ~model_name code in
+    compile_mir ?include_source ?stdlib_mode ?model_only ?passes ~model_name
+      code in
   let result =
     match compiled.result with
     | Error error -> Error error

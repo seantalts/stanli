@@ -118,7 +118,7 @@ if (compilerPath) {
       unicode_ok <- eval_js('(() => {
         const mir = Module.FS.readFile("/tmp/portable-bundled.mir",
                                        {encoding: "utf8"});
-        if (!mir.startsWith("STANLI5:"))
+        if (!mir.startsWith("STANLI6:"))
           return "FAIL missing portable envelope";
         const payload = Uint8Array.from(atob(mir.slice(8)),
                                         c => c.charCodeAt(0));
@@ -131,7 +131,7 @@ if (compilerPath) {
         }
         return "FAIL UTF-8 changed";
       })()')
-      good <- if (!startsWith(mir, "STANLI5:")) {
+      good <- if (!startsWith(mir, "STANLI6:")) {
         "FAIL missing portable envelope"
       } else {
         unicode_ok
@@ -162,7 +162,7 @@ if (compilerPath) {
           return("FAIL missing include lost its filename")
         "ok"
       }
-      portable_includes <- check_includes("STANLI5:")
+      portable_includes <- check_includes("STANLI6:")
 
       instrumented <- eval_js('(() => {
         const portable = globalThis.stanli_compile;
@@ -185,7 +185,7 @@ if (compilerPath) {
       warning_mir <- mir_from_webr(eval_js, warning_source, "webr_warning")
       warning_calls <- eval_js(
         'JSON.stringify(globalThis.__stanli_helper_calls)')
-      warning_ok <- if (!startsWith(warning_mir, "STANLI5:")) {
+      warning_ok <- if (!startsWith(warning_mir, "STANLI6:")) {
         "FAIL warning source produced no portable MIR"
       } else if (!grepl('"warnings":[1-9]', warning_calls)) {
         "FAIL portable warning was not observed"

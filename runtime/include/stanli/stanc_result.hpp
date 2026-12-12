@@ -16,6 +16,9 @@ struct StancResult {
 };
 
 inline constexpr int kStancModelOnly = 1;
+// stanc3's --stdlib, for compiling stanli's Stan standard library
+// (stanc_embed.ml's flag_stdlib).
+inline constexpr int kStancStdlib = 2;
 
 // Defined in stanc_embed_c.cpp, linked only into builds with
 // STANLI_EMBED_STANC. `passes` is stanli-compile's --passes spec; null or

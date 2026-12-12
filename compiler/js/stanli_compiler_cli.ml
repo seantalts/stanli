@@ -1,18 +1,22 @@
 let () =
   let model_only = ref false in
+  let stdlib_mode = ref false in
   let include_paths = ref [] in
   let filename = ref None in
   let messages_json = ref None in
   let model = ref None in
   let passes = ref None in
   let usage =
-    "usage: stanli_compiler_cli [--model-only] [--passes SPEC] [--include-path DIR]... [--filename NAME] [--messages-json PATH] MODEL.stan" in
+    "usage: stanli_compiler_cli [--model-only] [--stdlib] [--passes SPEC] [--include-path DIR]... [--filename NAME] [--messages-json PATH] MODEL.stan" in
   let set_passes spec =
     match Stanli_pipeline.parse_pass_override spec with
     | Ok selected -> passes := Some selected
     | Error message -> raise (Arg.Bad ("--passes: " ^ message)) in
   Arg.parse
     [ ("--model-only", Arg.Set model_only, "compile only model entry points")
+    ; ( "--stdlib"
+      , Arg.Set stdlib_mode
+      , "compile stanli's Stan standard library (stanc3's --stdlib)" )
     ; ( "--passes"
       , Arg.String set_passes
       , "none, o1 (the shipping passes), or a comma-separated list of \
@@ -39,7 +43,8 @@ let () =
   let path = Option.get !model in
   let code = In_channel.with_open_bin path In_channel.input_all in
   let compilation =
-    Stanli_pipeline.compile_portable ~model_only:!model_only ?passes:!passes ~model_name:"embedded_model" code
+    Stanli_pipeline.compile_portable ~model_only:!model_only
+      ~stdlib_mode:!stdlib_mode ?passes:!passes ~model_name:"embedded_model" code
       ~include_source:
         (Frontend.Include_files.FileSystemPaths
            (List.rev !include_paths @ [Filename.dirname path]))

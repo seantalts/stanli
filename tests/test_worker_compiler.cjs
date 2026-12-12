@@ -56,7 +56,7 @@ async function reply(request) {
 
 (async () => {
   const plain = await reply({cmd: "compile", code});
-  if (typeof plain.mir !== "string" || !plain.mir.startsWith("STANLI5:"))
+  if (typeof plain.mir !== "string" || !plain.mir.startsWith("STANLI6:"))
     throw new Error("worker did not return portable MIR");
   if (JSON.stringify(imports) !==
       JSON.stringify(["stanli.js", "stanli-compiler.js"]))

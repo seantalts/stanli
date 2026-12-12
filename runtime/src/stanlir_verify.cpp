@@ -1191,6 +1191,84 @@ struct Verifier {
                         fn_id, r, oi);
           }
           break;
+        case OpKind::CustomVjp: {
+          // Inputs: aux differentiable arguments, then one primal result
+          // per output. The pullback takes one adjoint per output and
+          // yields one adjoint per differentiable argument.
+          const int n_diff = static_cast<int>(op.aux);
+          if (compensated || n_diff < 1 || n_diff + op.n_out != op.n_in) {
+            pop_scope();
+            return fail(
+                "CustomVjp needs aux >= 1 differentiable arguments "
+                "and one primal result per output",
+                fn_id, r, oi);
+          }
+          for (int k = 0; k < op.n_out; ++k)
+            if (!verify_yield_types(fn_id, r, oi, "CustomVjp primal/out",
+                                    m.in(op, n_diff + k), m.out(op, k))) {
+              pop_scope();
+              return false;
+            }
+          const RegionId pb_id = op.region_id(0);
+          std::vector<ValueId> branch_defs;
+          if (!verify_region(fn_id, f, pb_id, false, loop_depth, visited_reg,
+                             defined, in_scope, branch_in_scope, &branch_defs,
+                             bwd_defs)) {
+            pop_scope();
+            return false;
+          }
+          const Region& pb = m.regions[pb_id.v];
+          if (pb.args.size() != static_cast<size_t>(op.n_out)) {
+            pop_scope();
+            return fail("CustomVjp pullback needs one argument per output",
+                        fn_id, pb_id, oi);
+          }
+          for (int k = 0; k < op.n_out; ++k)
+            if (!verify_yield_types(fn_id, pb_id, oi, "CustomVjp out/adjoint",
+                                    m.out(op, k),
+                                    pb.args[static_cast<size_t>(k)])) {
+              pop_scope();
+              return false;
+            }
+          if (pb.ops.empty() || m.op(pb.ops.back()).kind != OpKind::Yield ||
+              m.op(pb.ops.back()).n_in != n_diff) {
+            pop_scope();
+            return fail(
+                "CustomVjp pullback must end with a Yield of one "
+                "adjoint per differentiable argument",
+                fn_id, pb_id, oi);
+          }
+          const Op y = m.op(pb.ops.back());
+          for (int k = 0; k < n_diff; ++k)
+            if (!verify_yield_types(fn_id, pb_id, pb.ops.back(),
+                                    "CustomVjp argument/adjoint", m.in(op, k),
+                                    m.in(y, k))) {
+              pop_scope();
+              return false;
+            }
+          // A reverse sweep runs the pullback: it computes, and only that.
+          std::vector<RegionId> stack{pb_id};
+          while (!stack.empty()) {
+            const RegionId cur = stack.back();
+            stack.pop_back();
+            for (OpId inner : m.regions[cur.v].ops) {
+              const Op x = m.op(inner);
+              const uint16_t t = op_traits(x.kind).traits;
+              if (x.kind == OpKind::CustomVjp ||
+                  (t & (kTraitSideEffect | kTraitWritesAdj | kTraitReadsTape |
+                        kTraitNonDet)) != 0) {
+                pop_scope();
+                return fail(std::string("CustomVjp pullback cannot hold ") +
+                                op_kind_name(x.kind),
+                            fn_id, cur, inner);
+              }
+              for (int k = 0; k < x.n_regions; ++k)
+                stack.push_back(x.region_id(k));
+            }
+          }
+          for (ValueId bv : branch_defs) record_branch_def(bv);
+          break;
+        }
         case OpKind::Count_:
           pop_scope();
           return fail("invalid OpKind::Count_", fn_id, r, oi);

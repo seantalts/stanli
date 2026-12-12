@@ -323,7 +323,7 @@ The tools you will reach for most:
   value never proves that a kernel builds no tape.
 - `STANLI_DUMP_PASSES=<dir>`: a developer switch read by anything that
   compiles a model. Today it writes only the input MIR, as
-  `<dir>/00-mir.txt` (an encoded `STANLI5:` document).
+  `<dir>/00-mir.txt` (an encoded `STANLI6:` document).
   `STANLI_DUMP_PASSES=-` writes it to stdout instead, between the lines
   `;; mir` and `;; end mir`. The StanLIR passes have a hook for a dump
   after each stage (`ModelPasses::after_stage` in

@@ -21,7 +21,7 @@ function fail(message) {
 }
 
 function portablePayload(encoded, name) {
-  if (!encoded.startsWith("STANLI5:"))
+  if (!encoded.startsWith("STANLI6:"))
     fail(name + ": missing compact portable-MIR envelope");
   const text = encoded.slice(8);
   const payload = Buffer.from(text, "base64");
@@ -52,7 +52,7 @@ if (typeof classic.stanli_compile !== "function")
 const classicResult = classic.stanli_compile(
     "embedded_model", "parameters { real x; } model { x ~ std_normal(); }");
 if (classicResult.errors ||
-    !String(classicResult.result).startsWith("STANLI5:"))
+    !String(classicResult.result).startsWith("STANLI6:"))
   fail("classic-script portable compilation failed");
 
 const models = [

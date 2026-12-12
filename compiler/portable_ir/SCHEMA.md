@@ -1,4 +1,4 @@
-# Stanli portable MIR v5
+# Stanli portable MIR v6
 
 This document defines the stanli-owned wire representation of the MIR slice
 consumed by the C++ runtime. It is not a serialization of every stanc3 MIR
@@ -27,7 +27,9 @@ What remains of tuples is a call that returns several values, a function
 that returns them, the shape of an array of tuples printed by `print`, and
 the tuple types of the model's inputs and outputs, each a typed field
 described below.
-None of the older versions is accepted by this runtime; a `STANLI<n>:`
+v6 (`STANLI6:`) adds each function definition's annotation list, which
+carries `@vjp(f_vjp)`. The runtime reads v6, and v5 as a v6 document whose
+functions have no annotations. No older version is accepted; a `STANLI<n>:`
 document of another version is rejected with a request to recompile the
 model. It is the only MIR the runtime reads: the stanc3 S-expression reader
 was retired, and an S-expression input is rejected like any other text.
@@ -37,23 +39,24 @@ was retired, and an S-expression input is rejected like any other text.
 A canonical document is:
 
 ```text
-STANLI5:<base64 payload>
+STANLI6:<base64 payload>
 ```
 
-`STANLI5:` is the eight-byte ASCII version marker. The remainder is standard
+`STANLI6:` is the eight-byte ASCII version marker. The remainder is standard
 RFC 4648 base64 using `A-Z`, `a-z`, `0-9`, `+`, and `/`, with required `=`
 padding. There is no whitespace, BOM, or final newline.
 
 The decoder dispatches as follows:
 
-1. An exact `STANLI5:` prefix selects this decoder.
+1. An exact `STANLI6:` prefix selects this decoder, and an exact `STANLI5:`
+   prefix selects it without the function annotation lists.
 2. Any other `STANLI` prefix is a document of another version and is
    rejected with a request to recompile the model.
 3. Every other input, stock stanc's S-expression MIR included, is rejected
    with an error that names the compilers that write this format.
 
-Once the v5 prefix is seen, malformed base64 or a malformed payload is a hard
-v5 error.
+Once a v5 or v6 prefix is seen, malformed base64 or a malformed payload is a
+hard error.
 
 Canonical base64 has exactly one spelling. Padding may occur only in the final
 quartet, and unused tail bits must be zero. A decoder rejects non-canonical
@@ -360,7 +363,13 @@ list<UnsizedView> arg_views
 list<bool> arg_data_only
 list<UnsizedView> results
 list<Stmt> body
+list<FunAnnotation> annotations
 ```
+
+A `FunAnnotation` is `string name` followed by `list<string> args`: the
+declaration annotations on the definition in source order, with their
+arguments, so `@vjp(f_vjp)` is `vjp` with the one argument `f_vjp`. The list
+is empty for an unannotated function, and absent from a v5 document.
 
 The three argument lists must have identical lengths. `results` is empty
 for a void function, one view for an ordinary function, and one view per
@@ -542,7 +551,7 @@ and anything deeper is rejected as nested too deeply.
 For a fixed stanc3 revision, source, include map, and pass selection, every
 producer must emit identical bytes. Canonical encoding requires:
 
-1. the exact `STANLI5:` prefix;
+1. the exact `STANLI6:` prefix;
 2. the tag numbers and field order in this document;
 3. little-endian fixed-width scalars;
 4. original list order;
@@ -558,4 +567,4 @@ user functions, warnings, and frontend errors. Windows uses the same encoder
 and participates in the same byte comparison.
 
 A future incompatible layout gets a new ASCII header and a new decoder. It
-must never reuse `STANLI5:` with different tag meanings or field order.
+must never reuse `STANLI6:` with different tag meanings or field order.

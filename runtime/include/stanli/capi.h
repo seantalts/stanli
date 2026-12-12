@@ -113,7 +113,7 @@ typedef struct {
 } stanli_model_opts;
 void stanli_model_opts_init(stanli_model_opts* o);
 
-/* Compile stanli portable MIR (the STANLI5 text that stanli-compile, the
+/* Compile stanli portable MIR (the STANLI6 text that stanli-compile, the
  * embedded compiler, stanli_compile_stan and the JavaScript compiler write)
  * against JSON data (CmdStan conventions). Any other text, including stock
  * stanc's --debug-optimized-mir S-expressions, fails with a message that

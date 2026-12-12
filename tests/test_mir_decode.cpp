@@ -380,7 +380,11 @@ json write_fun_def(const mir::FunDef& value) {
           {"arg_views", write_array(value.arg_views, write_unsized)},
           {"arg_data_only", write_bools(value.arg_data_only)},
           {"results", write_array(value.results, write_unsized)},
-          {"body", write_array(value.body, write_stmt)}};
+          {"body", write_array(value.body, write_stmt)},
+          {"annotations",
+           write_array(value.annotations, [](const mir::FunAnnotation& a) {
+             return json{{"name", a.name}, {"args", write_strings(a.args)}};
+           })}};
 }
 
 json write_output_var(const mir::OutputVar& value) {
@@ -1580,6 +1584,58 @@ void check_output_annotations() {
         "compiled model carries output annotations");
 }
 
+// v6 carries each function's annotations with their arguments; v5, which
+// has no such list, still reads as a program whose functions have none.
+void check_function_annotations() {
+  mir::Program program = decode_program(slurp("tests/fixtures/boundfn.mir"));
+  check(!program.fun_defs.empty() && program.fun_defs[0].annotations.empty() &&
+            program.fun_defs[0].vjp_fn() == nullptr,
+        "fixture has an unannotated function");
+  if (program.fun_defs.empty()) return;
+  const std::vector<mir::FunAnnotation> want = {{"vjp", {"g_vjp"}},
+                                                {"extern", {}}};
+  program.fun_defs[0].annotations = want;
+  const std::string text = write_v2(program);
+  check(text.rfind("STANLI6:", 0) == 0, "the writer writes v6");
+  const mir::Program decoded = decode_program(text);
+  const mir::FunDef& f = decoded.fun_defs[0];
+  check(f.annotations.size() == 2 && f.annotations[0].name == "vjp" &&
+            f.annotations[0].args == want[0].args &&
+            f.annotations[1].name == "extern" && f.annotations[1].args.empty(),
+        "portable reader keeps function annotations and their arguments");
+  check(f.vjp_fn() != nullptr && *f.vjp_fn() == "g_vjp",
+        "vjp_fn names the @vjp pullback");
+  for (size_t i = 1; i < decoded.fun_defs.size(); ++i)
+    check(decoded.fun_defs[i].annotations.empty(),
+          "unannotated functions stay empty");
+  // The v6 bytes under the v5 header misread from the first annotation
+  // list on.
+  expect_error("STANLI5:" + text.substr(8), "portable mir at byte",
+               "a v5 header reads the v5 layout");
+  // A program without functions has the same payload in both versions.
+  mir::Program no_functions = program;
+  no_functions.fun_defs.clear();
+  const std::string v6 = write_v2(no_functions);
+  check(write_program_object(decode_program("STANLI5:" + v6.substr(8))) ==
+            write_program_object(decode_program(v6)),
+        "a v5 document decodes as v6 without function annotations");
+  // A v5 document with functions: the reader takes no annotation lists, and
+  // every function decodes as it was written, without annotations.
+  const std::string v5 = write_v2(program, {}, 5);
+  check(v5.rfind("STANLI5:", 0) == 0, "the writer writes v5 on request");
+  const mir::Program from_v5 = decode_program(v5);
+  check(from_v5.fun_defs.size() == program.fun_defs.size(),
+        "a v5 document keeps its functions");
+  for (const mir::FunDef& g : from_v5.fun_defs)
+    check(g.annotations.empty() && g.vjp_fn() == nullptr,
+          "a v5 function has no annotations");
+  mir::Program unannotated = program;
+  for (mir::FunDef& g : unannotated.fun_defs) g.annotations.clear();
+  check(write_program_object(from_v5) ==
+            write_program_object(decode_program(write_v2(unannotated))),
+        "a v5 document with functions decodes as v6 without annotations");
+}
+
 void check_structural_rejections() {
   mir::Expr indexed;
   indexed.kind = mir::Expr::Indexed;
@@ -1797,7 +1853,7 @@ void check_structural_rejections() {
 }
 
 void check_v2_rejections() {
-  expect_error("STANLI6:", "is from a different stanli compiler",
+  expect_error("STANLI7:", "is from a different stanli compiler",
                "unknown portable version");
   expect_error("STANLI4:AAAAAA==", "is from a different stanli compiler",
                "retired portable v4 envelope");
@@ -2083,6 +2139,7 @@ int main() {
   check_exact_float_bits();
   check_nullary_math_constants();
   check_output_annotations();
+  check_function_annotations();
   check_structural_rejections();
   check_v2_rejections();
 

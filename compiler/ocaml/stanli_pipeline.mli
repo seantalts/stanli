@@ -36,16 +36,20 @@ val parse_pass_override : string -> (pass_override, string) result
 
 val compile_mir :
      ?include_source:Frontend.Include_files.t
+  -> ?stdlib_mode:bool
   -> ?model_only:bool
   -> ?passes:pass_override
   -> model_name:string
   -> string
   -> Middle.Program.Typed.t compilation
 (** Parse, typecheck, apply the Stan Math MIR transform, and run the exact
-    optimization policy selected by stanli, or [passes] when given. *)
+    optimization policy selected by stanli, or [passes] when given.
+    [stdlib_mode] is stanc3's [--stdlib], for compiling stanli's Stan standard
+    library: it defaults to false, as for every user model. *)
 
 val compile_mir_with_passes :
      ?include_source:Frontend.Include_files.t
+  -> ?stdlib_mode:bool
   -> ?cache_signatures:bool
   -> ?prune_unused_sections:bool
   -> ?model_only:bool
@@ -58,12 +62,14 @@ val compile_mir_with_passes :
 
 val compile_portable :
      ?include_source:Frontend.Include_files.t
+  -> ?stdlib_mode:bool
   -> ?model_only:bool
   -> ?passes:pass_override
   -> model_name:string
   -> string
   -> string compilation
-(** Compile Stan source and encode canonical compact portable MIR v3.
+(** Compile Stan source and encode canonical compact portable MIR v6.
     [model_only] permits removal of functions unreachable from the model's
-    entry points. The default preserves every exported function for the
-    public function API. *)
+    entry points, keeping the pullback that a reached function's [@vjp] names.
+    The default preserves every exported function for the public function
+    API. *)

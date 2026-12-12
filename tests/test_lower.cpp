@@ -41,13 +41,15 @@
 #include <utility>
 #include <vector>
 
-// Bytes that operator new hands out while g_count_allocations is set. The
-// replacement routes every form through malloc and free, so allocations made
-// inside the runtime library are counted too.
-static std::atomic<bool> g_count_allocations{false};
+// Bytes that operator new hands out on a thread while that thread has set
+// g_count_allocations. The replacement routes every form through malloc and
+// free, so allocations made inside the runtime library are counted too. The
+// flag is per thread so that other threads, such as a background JIT compile
+// that an earlier test started, add nothing to a count.
+static thread_local bool g_count_allocations = false;
 static std::atomic<int64_t> g_allocated_bytes{0};
 static void* counted_alloc(std::size_t n) {
-  if (g_count_allocations.load(std::memory_order_relaxed))
+  if (g_count_allocations)
     g_allocated_bytes.fetch_add(static_cast<int64_t>(n),
                                 std::memory_order_relaxed);
   if (void* p = std::malloc(n == 0 ? 1 : n)) return p;
@@ -2339,10 +2341,14 @@ static void test_udf_param_branch() {
 static int64_t size_query_prep_bytes(const std::string& mir, int n) {
   using namespace stanli;
   DataMap data = DataMap::from_json("{\"N\":" + std::to_string(n) + "}");
+  // Allocations are counted on this thread only, so write_array is lowered
+  // here too.
+  CompileOptions options;
+  options.parallel_write_array = ParallelWriteArray::Off;
   g_allocated_bytes.store(0);
-  g_count_allocations.store(true);
-  CompiledModel cm = compile_model(mir, data);
-  g_count_allocations.store(false);
+  g_count_allocations = true;
+  CompiledModel cm = compile_model(mir, data, 1, options);
+  g_count_allocations = false;
   return g_allocated_bytes.load();
 }
 
@@ -2413,10 +2419,10 @@ static void test_block_hold_reuses_long_buffers() {
   bool same = true;
   for (int k = 0; k < 8; ++k) {
     g_allocated_bytes.store(0);
-    g_count_allocations.store(true);
+    g_count_allocations = true;
     r.forward(x.data());
     r.backward(g.data());
-    g_count_allocations.store(false);
+    g_count_allocations = false;
     bytes.push_back(g_allocated_bytes.load());
     if (k == 0) g0 = g;
     same = same && g == g0;
@@ -9501,10 +9507,10 @@ int main() {
     }
     // Verify 0 heap allocations on subsequent gradients.
     g_allocated_bytes.store(0);
-    g_count_allocations.store(true);
+    g_count_allocations = true;
     double gi2[3] = {};
     const double lpi2 = ri.gradient(pt, 1.0, gi2);
-    g_count_allocations.store(false);
+    g_count_allocations = false;
     check(g_allocated_bytes.load() == 0,
           "block_inline_fwdbwd: 0 allocs after first gradient");
     check(std::memcmp(&lpi, &lpi2, sizeof(double)) == 0 &&

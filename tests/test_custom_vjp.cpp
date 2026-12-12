@@ -1,0 +1,782 @@
+// @vjp(g) on a user function f: the gradient comes from g, not from f's
+// body. Each model below compiles through the embedded stanc3, and each
+// pullback differs from the true derivative on purpose (most return twice
+// it), so a gradient that matches the pullback shows that g ran and f's
+// body was not differentiated. The log density is always f's.
+//
+// ctest runs this file with the interpreter (test_custom_vjp) and with
+// every program on the JIT (test_custom_vjp_jit), both with
+// STANLI_VERIFY_IR=1. The log density gradient is a joint Fwd/Bwd
+// function; reduce_sum's partial sums take the split Fwd and Bwd.
+
+#include "expect.hpp"
+#include "portable_mir_writer.hpp"
+
+#include <stanli/compile.hpp>
+#include <stanli/mir_decode.hpp>
+#include <stanli/stanc_result.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_runner.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace stanli;
+
+namespace {
+
+struct Run {
+  double lp = 0;
+  std::vector<double> grad;
+  // In the joint gradient function: For loops, and tape pops and reads
+  // (the reverse sweep of a loop reading the values that it saved).
+  int loops = 0, pops = 0;
+};
+
+int count_ops(const ir::Module& m, ir::RegionId r,
+              std::initializer_list<ir::OpKind> kinds) {
+  int n = 0;
+  for (ir::OpId oi : m.region(r).ops) {
+    const ir::Op op = m.op(oi);
+    for (ir::OpKind k : kinds) n += op.kind == k;
+    for (int k = 0; k < op.n_regions; ++k)
+      n += count_ops(m, op.region_id(k), kinds);
+  }
+  return n;
+}
+
+// The MIR for src. stanc3 gives no warning, or only ones that contain
+// `warning`.
+std::string stanc(const std::string& name, const std::string& src,
+                  int flags = 0, const std::string& warning = {}) {
+  const StancResult r = embedded_stanc_compile(
+      src.c_str(), (name + ".stan").c_str(), nullptr, 0, flags);
+  if (!r.mir) {
+    std::fprintf(stderr, "%s: stanc3: %s\n", name.c_str(), r.error.c_str());
+    throw std::runtime_error(name + " did not compile");
+  }
+  bool expected = true;
+  for (const auto& w : r.warnings)
+    expected =
+        expected && !warning.empty() && w.find(warning) != std::string::npos;
+  expect_true(name + ": stanc3 gave no unexpected warning", expected);
+  return *r.mir;
+}
+
+CompiledModel compile_source(const std::string& name, const std::string& src,
+                             const std::string& data_json, int flags = 0,
+                             const CompileOptions& options = {}) {
+  return compile_model(stanc(name, src, flags), DataMap::from_json(data_json),
+                       1, options);
+}
+
+// The message of the error that `compile` throws, or empty.
+template <class F>
+std::string error_of(F compile) {
+  try {
+    compile();
+  } catch (const std::exception& e) {
+    return e.what();
+  }
+  return {};
+}
+
+void expect_refused(const std::string& what, const std::string& error,
+                    const std::string& want) {
+  expect_true(what + ": refused with '" + want + "', got '" + error + "'",
+              error.find(want) != std::string::npos);
+}
+
+Run run(const std::string& name, const std::string& src,
+        const std::string& data_json, const std::vector<double>& q,
+        int flags = 0, const CompileOptions& options = {},
+        size_t reduce_sums = 0) {
+  CompiledModel cm = compile_source(name, src, data_json, flags, options);
+  Run r;
+  const ir::StanLirProgram& p = *cm.program.program;
+  if (p.ad.fwdbwd_fn != ir::kNone) {
+    const ir::RegionId body = p.module->functions[p.ad.fwdbwd_fn].body;
+    r.loops = count_ops(*p.module, body, {ir::OpKind::For});
+    r.pops = count_ops(*p.module, body,
+                       {ir::OpKind::TapePopF64, ir::OpKind::TapeReadF64});
+  }
+  expect_true(name + ": " + std::to_string(reduce_sums) +
+                  " reduce_sum over chunk programs",
+              cm.reduce_sum_chunks.size() == reduce_sums);
+  Executor ex(std::move(cm.program));
+  if (ex.n_params() != (int64_t)q.size())
+    throw std::runtime_error(name + ": " + std::to_string(ex.n_params()) +
+                             " parameters");
+  // A copy that takes only the gradient at another point.
+  Executor fresh(ex);
+  for (size_t k = 0; k < q.size(); ++k) ex.params_data()[k] = q[k];
+  r.grad.assign(q.size(), 0.0);
+  r.lp = ex.gradient(r.grad.data());
+  // Gradients at another point and then at q again, on the same executor,
+  // give the same bits as a first gradient at each: nothing that one
+  // gradient's pullback computed is reused by the next.
+  const auto same = [&](double lp_a, const std::vector<double>& a, double lp_b,
+                        const std::vector<double>& b) {
+    return std::memcmp(&lp_a, &lp_b, sizeof(double)) == 0 &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+  };
+  std::vector<double> other(q.size()), first_other(q.size()), again(q.size());
+  for (size_t k = 0; k < q.size(); ++k) {
+    ex.params_data()[k] = q[k] + 0.375;
+    fresh.params_data()[k] = q[k] + 0.375;
+  }
+  const double lp_other = ex.gradient(other.data());
+  const double lp_first_other = fresh.gradient(first_other.data());
+  expect_true(name + ": a second gradient, at another point, as a first",
+              same(lp_other, other, lp_first_other, first_other));
+  for (size_t k = 0; k < q.size(); ++k) ex.params_data()[k] = q[k];
+  const double lp_again = ex.gradient(again.data());
+  expect_true(name + ": the same gradient after one at another point",
+              same(lp_again, again, r.lp, r.grad));
+  return r;
+}
+
+// Sums in the models may associate differently from these references.
+void near(const std::string& what, double got, double want) {
+  const double tol = 1e-13 * std::max(1.0, std::fabs(want));
+  if (!(std::fabs(got - want) <= tol)) {
+    std::fprintf(stderr, "FAIL %s: got %.17g want %.17g\n", what.c_str(), got,
+                 want);
+    ++failures;
+  }
+}
+
+void check(const std::string& name, const Run& r, double lp,
+           const std::vector<double>& grad) {
+  near(name + ": log density", r.lp, lp);
+  expect_true(name + ": gradient size", r.grad.size() == grad.size());
+  for (size_t k = 0; k < grad.size() && k < r.grad.size(); ++k)
+    near(name + ": gradient " + std::to_string(k), r.grad[k], grad[k]);
+}
+
+// A model whose functions block holds f, f_vjp and `more`.
+std::string with_f(const std::string& more, const std::string& rest) {
+  return R"(
+functions {
+  real f_vjp(real x, real y, real dy) { return dy * 3 * x; }
+  @vjp(f_vjp)
+  real f(real x) { return x * x; }
+)" + more +
+         "}\n" + rest;
+}
+
+// f(x) = x^2 with the pullback 3x: the gradient is 3x, where the control
+// model, the same f without @vjp, has 2x. --model-only keeps f_vjp, which
+// no body calls.
+void scalar() {
+  // write_array runs the primal alone.
+  const std::string model = with_f("", R"(
+parameters { real theta; }
+model { target += f(theta); }
+generated quantities { real ft = f(theta); }
+)");
+  const std::string control = R"(
+functions { real f(real x) { return x * x; } }
+parameters { real theta; }
+model { target += f(theta); }
+)";
+  for (double t : {-1.25, 0.5, 2.0}) {
+    check("scalar", run("scalar", model, "{}", {t}), t * t, {3 * t});
+    check("scalar --model-only",
+          run("scalar_model_only", model, "{}", {t}, kStancModelOnly), t * t,
+          {3 * t});
+    check("control", run("control", control, "{}", {t}), t * t, {2 * t});
+  }
+
+  // One executor, gradients at several points: each takes the pullback at
+  // its own point. write_array gives ft = f(theta), the primal's value.
+  CompiledModel cm = compile_source("scalar", model, "{}");
+  expect_true("scalar: write_array compiled",
+              cm.write_array && !cm.write_array->truncated);
+  const std::vector<std::string> names =
+      cm.write_array ? CompiledModel::csv_names(cm.write_array->columns)
+                     : std::vector<std::string>{};
+  std::optional<Executor> wa;
+  if (cm.write_array) wa.emplace(cm.write_array->program);
+  Executor ex(std::move(cm.program));
+  for (double t : {0.5, -1.25, 2.0, 0.5}) {
+    ex.params_data()[0] = t;
+    double g = 0;
+    const double lp = ex.gradient(&g);
+    const std::string at = "scalar at " + std::to_string(t);
+    near(at + ": log density", lp, t * t);
+    near(at + ": gradient", g, 3 * t);
+    if (!wa) continue;
+    wa->params_data()[0] = t;
+    wa->run_forward_only();
+    std::vector<double> row;
+    for (const auto& c : cm.write_array->columns) {
+      const double* p = wa->value_ptr(c.slot);
+      row.insert(row.end(), p, p + c.len);
+    }
+    const auto it = std::find(names.begin(), names.end(), "ft");
+    expect_true(at + ": write_array has ft",
+                it != names.end() && row.size() == names.size());
+    if (it != names.end() && row.size() == names.size())
+      near(at + ": write_array ft", row[(size_t)(it - names.begin())], t * t);
+  }
+}
+
+// f in a loop over data, in branches on the parameter, inside another
+// function, and with a data argument (no derivative, so no pullback).
+void nested() {
+  const std::string loop = with_f("", R"(
+data { int N; vector[N] x; }
+parameters { real theta; }
+model { for (i in 1:N) target += f(theta * x[i]); }
+)");
+  // Enough trips that the loop stays rolled: the reverse sweep pops the
+  // values that the pullback captures.
+  std::vector<double> xs;
+  for (int i = 0; i < 64; ++i) xs.push_back(0.125 * (i % 17) - 1.0);
+  std::string data = "{\"N\": 64, \"x\": [";
+  for (size_t i = 0; i < xs.size(); ++i)
+    data += (i ? ", " : "") + std::to_string(xs[i]);
+  data += "]}";
+  const double t = 0.7;
+  double lp = 0, g = 0;
+  for (double x : xs) {
+    lp += (t * x) * (t * x);
+    g += 3 * (t * x) * x;
+  }
+  const Run looped = run("loop", loop, data, {t});
+  check("loop", looped, lp, {g});
+  expect_true("loop: rolled", looped.loops > 0);
+
+  const std::string branch = with_f("", R"(
+parameters { real theta; }
+model {
+  if (theta > 0) target += f(theta);
+  else target += 2 * f(theta - 1);
+}
+)");
+  check("branch then", run("branch", branch, "{}", {1.5}), 2.25, {4.5});
+  check("branch else", run("branch", branch, "{}", {-0.5}), 2 * 2.25,
+        {2 * 3 * -1.5});
+
+  const std::string inner =
+      with_f("  real outer(real x) { return f(x) + x; }\n", R"(
+parameters { real theta; }
+model { target += outer(theta); }
+)");
+  check("inside a function", run("inner", inner, "{}", {1.5}), 2.25 + 1.5,
+        {4.5 + 1});
+
+  const std::string inactive = with_f("", R"(
+data { real c; }
+parameters { real theta; }
+model { target += f(c) + f(theta); }
+)");
+  check("inactive call", run("inactive", inactive, "{\"c\": 3}", {0.5}),
+        9 + 0.25, {1.5});
+}
+
+// An int actual of a real formal, and an int array for a real array: the
+// adjoint input is the actual cast to real.
+void int_actuals() {
+  const std::string model = R"(
+functions {
+  tuple(real, real) k_vjp(real a, real b, real y, real dy) {
+    return (2 * dy * b, 2 * dy * a);
+  }
+  @vjp(k_vjp)
+  real k(real a, real b) { return a * b; }
+  tuple(array[] real, real) r_vjp(array[] real xs, real t, real y, real dy) {
+    return (rep_array(2 * dy * t, size(xs)), 2 * dy * sum(xs));
+  }
+  @vjp(r_vjp)
+  real r(array[] real xs, real t) { return t * sum(xs); }
+}
+data { int n; array[2] int nd; }
+parameters { real theta; }
+model { target += k(2, theta) + k(n, theta) + r(nd, theta); }
+)";
+  const double t = 0.3;
+  check("int actuals", run("ints", model, R"({"n": 3, "nd": [1, 2]})", {t}),
+        8 * t, {2 * 2 + 2 * 3 + 2 * 3});
+}
+
+// A value that each trip carries to the next, in a for loop and in a while
+// loop: the reverse sweep pops the values that the pullback captures. The
+// same recurrence in reduce_sum_static's chunks takes the split sweeps.
+void recurrence() {
+  const std::string fns = R"(
+functions {
+  real w_vjp(real x, real y, real dy) { return 2 * dy * cos(x); }
+  @vjp(w_vjp)
+  real w(real x) { return sin(x); }
+  real chain(array[] real xs, int start, int end, real theta) {
+    real s = theta;
+    for (i in 1:size(xs)) s = w(0.9 * s + xs[i]);
+    return s;
+  }
+}
+data { int N; array[N] real x; }
+parameters { real theta; }
+)";
+  std::vector<double> xs;
+  for (int i = 0; i < 64; ++i) xs.push_back(0.0625 * (i % 23) - 0.5);
+  std::string data = "{\"N\": 64, \"x\": [";
+  for (size_t i = 0; i < xs.size(); ++i)
+    data += (i ? ", " : "") + std::to_string(xs[i]);
+  data += "]}";
+  // The value and the derivative under the pullback, from theta over
+  // xs[lo, hi).
+  const auto chain = [&](double t, size_t lo, size_t hi, double* d) {
+    double s = t;
+    *d = 1;
+    for (size_t i = lo; i < hi; ++i) {
+      const double u = 0.9 * s + std::stod(std::to_string(xs[i]));
+      *d *= 2 * std::cos(u) * 0.9;
+      s = std::sin(u);
+    }
+    return s;
+  };
+  const double t = 0.4;
+  double d = 0;
+  const double s = chain(t, 0, xs.size(), &d);
+  const Run looped = run("recurrence for", fns + R"(
+model {
+  real s = theta;
+  for (i in 1:N) s = w(0.9 * s + x[i]);
+  target += s;
+}
+)",
+                         data, {t});
+  check("recurrence for", looped, s, {d});
+  expect_true("recurrence for: rolled, with tape pops",
+              looped.loops > 0 && looped.pops > 0);
+  const Run whiled = run("recurrence while", fns + R"(
+model {
+  real s = theta;
+  int i = 1;
+  // s is a sine, so the second test always holds; it keeps the loop a
+  // run-time while, which a known trip count would unroll.
+  while (i <= N && s > -2) {
+    s = w(0.9 * s + x[i]);
+    i += 1;
+  }
+  target += s;
+}
+)",
+                         data, {t});
+  check("recurrence while", whiled, s, {d});
+  expect_true("recurrence while: tape pops", whiled.pops > 0);
+
+  CompileOptions chunks;
+  chunks.reduce_sum_threads = 2;
+  chunks.reduce_sum_min_chunk_ns = 0;
+  double d1 = 0, d2 = 0;
+  const double s1 = chain(t, 0, 32, &d1), s2 = chain(t, 32, 64, &d2);
+  check("recurrence reduce_sum_static",
+        run("recurrence chunks", fns + R"(
+model { target += reduce_sum_static(chain, x, 32, theta); }
+)",
+            data, {t}, 0, chunks, 1),
+        s1 + s2, {d1 + d2});
+}
+
+// Two arguments and a tuple of two reals: the pullback returns a tuple.
+// Using only one component gives the other a zero adjoint.
+void tuple_real_real() {
+  const std::string fns = R"(
+functions {
+  tuple(real, real) g_vjp(real a, real b, tuple(real, real) y,
+                          tuple(real, real) dy) {
+    return (2 * (dy.1 * b + dy.2), 2 * (dy.1 * a + dy.2));
+  }
+  @vjp(g_vjp)
+  tuple(real, real) g(real a, real b) { return (a * b, a + b); }
+}
+parameters { real a; real b; }
+)";
+  const double a = 0.75, b = -1.5;
+  check("tuple(real, real)",
+        run("tuple2", fns + R"(
+model {
+  tuple(real, real) t = g(a, b);
+  target += t.1 + 5 * t.2;
+}
+)",
+            "{}", {a, b}),
+        a * b + 5 * (a + b), {2 * (b + 5), 2 * (a + 5)});
+  check("tuple(real, real), one component used",
+        run("tuple2_one", fns + R"(
+model {
+  tuple(real, real) t = g(a, b);
+  target += t.1;
+}
+)",
+            "{}", {a, b}),
+        a * b, {2 * b, 2 * a});
+}
+
+// A real and a vector in, a real and a vector out.
+void tuple_real_vector() {
+  const std::string model = R"(
+functions {
+  tuple(real, vector) h_vjp(real s, vector v, tuple(real, vector) y,
+                            tuple(real, vector) dy) {
+    return (2 * (dy.1 * sum(v) + dot_product(dy.2, v)),
+            2 * (dy.1 * s + s * dy.2));
+  }
+  @vjp(h_vjp)
+  tuple(real, vector) h(real s, vector v) { return (s * sum(v), s * v); }
+}
+data { vector[3] w; }
+parameters { real s; vector[3] v; }
+model {
+  tuple(real, vector[3]) t = h(s, v);
+  target += t.1 + dot_product(w, t.2);
+}
+)";
+  const double s = 1.25;
+  const std::vector<double> v = {0.5, -2.0, 1.5}, w = {1.0, 3.0, -0.5};
+  double sum_v = 0, wv = 0;
+  for (int i = 0; i < 3; ++i) {
+    sum_v += v[i];
+    wv += w[i] * v[i];
+  }
+  std::vector<double> g = {2 * (sum_v + wv)};
+  for (int i = 0; i < 3; ++i) g.push_back(2 * (s + s * w[i]));
+  check("tuple(real, vector)",
+        run("tuple_vec", model, "{\"w\": [1.0, 3.0, -0.5]}",
+            {s, v[0], v[1], v[2]}),
+        s * sum_v + s * wv, g);
+}
+
+// data arguments take no adjoint: the pullback returns one per other
+// argument. A call with only data actuals has no pullback.
+void mixed_data() {
+  const std::string model = R"(
+functions {
+  tuple(real, vector) m_vjp(real c, real x, vector d, vector y, real r,
+                            real dr) {
+    return (2 * dr * c, 2 * dr * d);
+  }
+  @vjp(m_vjp)
+  real m(data real c, real x, data vector d, vector y) {
+    return c * x + dot_product(d, y);
+  }
+}
+data { real c; vector[2] d; real xd; vector[2] yd; }
+parameters { real x; vector[2] y; }
+model { target += m(c, x, d, y) + m(c, xd, d, yd); }
+)";
+  const double c = 1.5, x = -0.5;
+  const std::vector<double> d = {2.0, -1.0}, y = {0.25, 0.75}, yd = {1.0, 2.0};
+  const double xd = 4.0;
+  const double lp =
+      c * x + d[0] * y[0] + d[1] * y[1] + c * xd + d[0] * yd[0] + d[1] * yd[1];
+  check("data arguments",
+        run("mixed", model,
+            R"({"c": 1.5, "d": [2.0, -1.0], "xd": 4.0, "yd": [1.0, 2.0]})",
+            {x, y[0], y[1]}),
+        lp, {2 * c, 2 * d[0], 2 * d[1]});
+}
+
+// A matrix argument, and a vector result whose pullback reads the primal
+// result y.
+void containers() {
+  const std::string model = R"(
+functions {
+  matrix q_vjp(matrix A, real y, real dy) { return 4 * dy * A; }
+  @vjp(q_vjp)
+  real q(matrix A) { return sum(A .* A); }
+  vector e_vjp(vector v, vector y, vector dy) { return 2 * (dy .* y); }
+  @vjp(e_vjp)
+  vector e(vector v) { return exp(v); }
+}
+parameters { matrix[2, 2] A; vector[3] v; }
+model { target += q(A) + sum(e(v)); }
+)";
+  const std::vector<double> A = {0.5, -1.0, 1.5, 2.0}, v = {0.1, -0.4, 0.9};
+  double lp = 0;
+  std::vector<double> g;
+  for (double a : A) {
+    lp += a * a;
+    g.push_back(4 * a);
+  }
+  for (double x : v) {
+    lp += std::exp(x);
+    g.push_back(2 * std::exp(x));
+  }
+  check("matrix and vector",
+        run("containers", model, "{}",
+            {A[0], A[1], A[2], A[3], v[0], v[1], v[2]}),
+        lp, g);
+}
+
+// One name for the pullbacks of two overloads of p; and two functions
+// with the same body and different pullbacks, which must stay apart.
+void overloads_and_same_body() {
+  const std::string model = R"(
+functions {
+  real ov(real x, real y, real dy) { return 2 * dy * x; }
+  vector ov(vector v, real y, real dy) { return 3 * dy * v; }
+  @vjp(ov)
+  real p(real x) { return x * x; }
+  @vjp(ov)
+  real p(vector v) { return dot_self(v); }
+  real a_vjp(real x, real y, real dy) { return 3 * dy * x; }
+  real b_vjp(real x, real y, real dy) { return 5 * dy * x; }
+  @vjp(a_vjp)
+  real a(real x) { return x * x; }
+  @vjp(b_vjp)
+  real b(real x) { return x * x; }
+}
+parameters { real t; vector[2] v; }
+model { target += p(t) + p(v) + a(t) + b(t); }
+)";
+  const double t = 0.8;
+  const std::vector<double> v = {1.5, -0.5};
+  const double vv = v[0] * v[0] + v[1] * v[1];
+  check("overloads, same bodies",
+        run("overloads", model, "{}", {t, v[0], v[1]}), 3 * t * t + vv,
+        {2 * t + 3 * t + 5 * t, 3 * v[0], 3 * v[1]});
+}
+
+// An _lpdf: target += and ~ both use the pullback; with ~ the constant
+// term drops out of the density, not out of the derivative.
+void density() {
+  const std::string model = R"(
+functions {
+  real foo_vjp(real y, real mu, real r, real dr) { return 2 * dr * (y - mu); }
+  @vjp(foo_vjp)
+  real foo_lpdf(data real y, real mu) { return -0.5 * square(y - mu) - 1; }
+}
+data { real y; }
+parameters { real mu; }
+model { target += foo_lpdf(y | mu); y ~ foo(mu); }
+)";
+  const double y = 1.0, mu = 0.25;
+  const double lp1 = -0.5 * (y - mu) * (y - mu) - 1;
+  const Run r = run("density", model, "{\"y\": 1.0}", {mu});
+  near("density: gradient", r.grad.at(0), 2 * 2 * (y - mu));
+  // `~` may drop the -1, which does not depend on mu.
+  expect_true("density: log density",
+              std::fabs(r.lp - 2 * lp1) < 1e-13 ||
+                  std::fabs(r.lp - (2 * lp1 + 1)) < 1e-13);
+}
+
+// reduce_sum's chunks are programs of their own, with split Fwd and Bwd
+// sweeps.
+void partial_sums() {
+  const std::string model = with_f(R"(
+  real partial(array[] real xs, int start, int end, real theta) {
+    real s = 0;
+    for (i in 1:size(xs)) s += f(theta * xs[i]);
+    return s;
+  }
+)",
+                                   R"(
+data { int N; array[N] real x; }
+parameters { real theta; }
+model { target += reduce_sum(partial, x, 2, theta); }
+)");
+  const std::vector<double> xs = {0.5, -1.0, 2.0, 0.25, 1.5, -0.75};
+  const double t = -0.6;
+  double lp = 0, g = 0;
+  for (double x : xs) {
+    lp += (t * x) * (t * x);
+    g += 3 * (t * x) * x;
+  }
+  CompileOptions chunks;
+  chunks.reduce_sum_threads = 2;
+  chunks.reduce_sum_min_chunk_ns = 0;
+  check("reduce_sum",
+        run("partial", model,
+            R"({"N": 6, "x": [0.5, -1.0, 2.0, 0.25, 1.5, -0.75]})", {t}, 0,
+            chunks, 1),
+        lp, {g});
+
+  // The call at the top level of the partial sum, outside any loop: each of
+  // the three chunks adds size(xs) * f(theta).
+  const std::string top = with_f(R"(
+  real partial(array[] real xs, int start, int end, real theta) {
+    return size(xs) * f(theta);
+  }
+)",
+                                 R"(
+data { int N; array[N] real x; }
+parameters { real theta; }
+model { target += reduce_sum(partial, x, 2, theta); }
+)");
+  check("reduce_sum, top level",
+        run("partial_top", top,
+            R"({"N": 6, "x": [0.5, -1.0, 2.0, 0.25, 1.5, -0.75]})", {t}, 0,
+            chunks, 1),
+        6 * t * t, {6 * 3 * t});
+}
+
+// A forward declaration without the annotation and a definition with it:
+// the call takes the pullback.
+void forward_declaration() {
+  const std::string model = R"(
+functions {
+  real f(real x);
+  real f_vjp(real x, real y, real dy) { return dy * 3 * x; }
+  @vjp(f_vjp)
+  real f(real x) { return x * x; }
+}
+parameters { real theta; }
+model { target += f(theta); }
+)";
+  // stanc3 warns that the declaration is not needed.
+  CompiledModel cm = compile_model(
+      stanc("fwd_decl", model, 0, "Forward declaration"), DataMap{});
+  Executor ex(std::move(cm.program));
+  for (double t : {1.5, -0.5}) {
+    ex.params_data()[0] = t;
+    double g = 0;
+    const double lp = ex.gradient(&g);
+    near("forward declaration: log density", lp, t * t);
+    near("forward declaration: gradient", g, 3 * t);
+  }
+}
+
+// A solver differentiates its callback itself, so a @vjp call in an ODE
+// right-hand side or an algebraic system does not compile.
+void solver_callbacks() {
+  const std::string fns = R"(
+functions {
+  real f_vjp(real x, real y, real dy) { return dy * 3 * x; }
+  @vjp(f_vjp)
+  real f(real x) { return x * x; }
+  vector rhs(real t, vector y, real k) { return -k * f(y[1]) * y; }
+  vector sys(vector x, real k) { return [f(x[1]) - k]'; }
+}
+parameters { real<lower=0> k; }
+)";
+  const std::string want =
+      "@vjp function 'f' is not supported inside "
+      "solver callbacks";
+  expect_refused("ODE right-hand side", error_of([&] {
+                   (void)compile_source("ode_vjp", fns + R"(
+model {
+  array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0, {1.0}, k);
+  target += ys[1][1];
+}
+)",
+                                        "{}");
+                 }),
+                 want);
+  expect_refused("algebraic system", error_of([&] {
+                   (void)compile_source("algebra_vjp", fns + R"(
+model {
+  vector[1] x = solve_newton(sys, [1.0]', k);
+  target += x[1];
+}
+)",
+                                        "{}");
+                 }),
+                 want);
+}
+
+// stanc3 checks @vjp's pullback and suffix itself, so these reach the
+// runtime only in MIR that another producer wrote: the model's MIR with
+// the annotation changed.
+void malformed_mir() {
+  const std::string mir =
+      stanc("malformed", with_f("  real other(real x) { return x; }\n", R"(
+parameters { real theta; }
+model { target += f(theta); }
+)"));
+  const auto edit = [&](const std::string& name,
+                        const std::function<void(mir::FunDef&)>& change) {
+    mir::Program program = decode_program(mir);
+    for (mir::FunDef& g : program.fun_defs)
+      if (g.name == name) change(g);
+    return portable_writer::write_v2(program);
+  };
+  const auto compile = [](const std::string& text) {
+    return error_of([&] { (void)compile_model(text, DataMap{}); });
+  };
+  expect_refused(
+      "missing @vjp function",
+      compile(edit(
+          "f", [](mir::FunDef& g) { g.annotations = {{"vjp", {"absent"}}}; })),
+      "f: no definition of its @vjp function absent takes these "
+      "argument types");
+  // other(real) is not f's pullback, which takes (real, real, real).
+  expect_refused(
+      "mismatched @vjp function",
+      compile(edit(
+          "f", [](mir::FunDef& g) { g.annotations = {{"vjp", {"other"}}}; })),
+      "f: no definition of its @vjp function other takes these "
+      "argument types");
+  // An _lp primal adds to target, which no pullback can differentiate.
+  const std::string lp_mir = stanc("malformed_lp", R"(
+functions { real f_lp(real x) { target += x; return x * x; } }
+parameters { real theta; }
+model { target += f_lp(theta); }
+)");
+  mir::Program lp_program = decode_program(lp_mir);
+  for (mir::FunDef& g : lp_program.fun_defs)
+    if (g.name == "f_lp") g.annotations = {{"vjp", {"f_vjp"}}};
+  expect_refused("_lp primal", compile(portable_writer::write_v2(lp_program)),
+                 "@vjp function 'f_lp' adds to target or to the Jacobian");
+}
+
+// A pullback runs once per gradient and may only compute: one that prints
+// does not compile, and the error names it.
+void printing_pullback() {
+  const std::string model = R"(
+functions {
+  real f_vjp(real x, real y, real dy) { print("dy = ", dy); return 3 * dy * x; }
+  @vjp(f_vjp)
+  real f(real x) { return x * x; }
+}
+parameters { real theta; }
+model { target += f(theta); }
+)";
+  std::string error;
+  try {
+    (void)compile_source("printing", model, "{}");
+  } catch (const std::exception& e) {
+    error = e.what();
+  }
+  expect_true("printing pullback: refused, got '" + error + "'",
+              error.find("f_vjp, the @vjp function of f, may print") !=
+                  std::string::npos);
+}
+
+}  // namespace
+
+int main() {
+  const std::vector<void (*)()> cases = {scalar,
+                                         nested,
+                                         int_actuals,
+                                         recurrence,
+                                         tuple_real_real,
+                                         tuple_real_vector,
+                                         mixed_data,
+                                         containers,
+                                         overloads_and_same_body,
+                                         density,
+                                         partial_sums,
+                                         printing_pullback,
+                                         forward_declaration,
+                                         solver_callbacks,
+                                         malformed_mir};
+  for (auto c : cases) {
+    try {
+      c();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "FAIL: %s\n", e.what());
+      ++failures;
+    }
+  }
+  return finish("test_custom_vjp");
+}

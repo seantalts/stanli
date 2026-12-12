@@ -46,7 +46,8 @@ pub mod op {
     pub const COPY: u16 = 38;
     pub const CHECK_INDEX: u16 = 39;
     pub const DOT_RUN: u16 = 40;
-    pub const COUNT: u16 = 41;
+    pub const CUSTOM_VJP: u16 = 41;
+    pub const COUNT: u16 = 42;
 
     pub fn name(kind: u16) -> &'static str {
         const NAMES: [&str; COUNT as usize] = [
@@ -91,6 +92,7 @@ pub mod op {
             "Copy",
             "CheckIndex",
             "DotRun",
+            "CustomVjp",
         ];
         NAMES.get(kind as usize).copied().unwrap_or("?")
     }
@@ -138,6 +140,7 @@ pub const CORE_LEGAL: [bool; op::COUNT as usize] = [
     false, // Copy
     true,  // CheckIndex
     true,  // DotRun
+    false, // CustomVjp
 ];
 
 pub mod un {

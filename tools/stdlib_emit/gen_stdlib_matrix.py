@@ -46,7 +46,7 @@ def compile_program(tool, work):
     subprocess.run([str(tool), "--vectorize-loops", "on", "--output",
                     str(out), str(SRC)], check=True)
     text = out.read_text()
-    if not text.startswith("STANLI5:"):
+    if not text.startswith("STANLI6:"):
         sys.exit(f"gen_stdlib_matrix: {SRC.name}: not portable MIR")
     return text
 
@@ -69,9 +69,9 @@ def emit_names(names):
 
 
 def emit(text):
-    """The payload that the STANLI5: envelope's base64 encodes, as the
+    """The payload that the STANLI6: envelope's base64 encodes, as the
     numbers of an unsigned char initializer (decode_program_payload)."""
-    payload = base64.b64decode(text[len("STANLI5:"):].strip(), validate=True)
+    payload = base64.b64decode(text[len("STANLI6:"):].strip(), validate=True)
     lines = list(HEADER)
     for i in range(0, len(payload), PIECE):
         lines.append(",".join(str(b) for b in payload[i:i + PIECE]) + ",")

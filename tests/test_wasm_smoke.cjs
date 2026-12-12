@@ -205,7 +205,7 @@ createStanli().then((M) => {
       fail(name + " compile: " + Array.from(compiled.errors).join("\n"));
     }
     const mir = String(compiled.result);
-    if (!mir.startsWith("STANLI5:")) {
+    if (!mir.startsWith("STANLI6:")) {
       fail(name + " compile returned malformed MIR");
     }
     return mir;

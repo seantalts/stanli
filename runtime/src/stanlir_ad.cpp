@@ -44,6 +44,7 @@
 
 // dens::density_bwd, whose summed pullback gen_kernel can emit inline.
 #include "../kernels/densities_impl.hpp"
+#include "stanlir_passes_internal.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -132,6 +133,9 @@ struct FnInfo {
   std::vector<RegionId> region_parent;
   std::vector<uint32_t> region_depth;
   std::vector<uint8_t> region_repeated, in_fn;
+  // A region inside a CustomVjp's pullback: the reverse sweep copies its
+  // ops (gen_custom_vjp), and the planners leave them alone.
+  std::vector<uint8_t> in_pullback;
   std::vector<RegionId> op_region;
   std::vector<uint32_t> op_pos;
   std::vector<std::vector<std::pair<OpId, int>>> uses;
@@ -140,8 +144,9 @@ struct FnInfo {
 };
 
 void walk(const Module& m, FnInfo& in, RegionId r, RegionId parent,
-          uint32_t depth, bool repeated) {
+          uint32_t depth, bool repeated, bool pullback) {
   in.in_fn[r.v] = 1;
+  in.in_pullback[r.v] = pullback ? 1 : 0;
   in.region_parent[r.v] = parent;
   in.region_depth[r.v] = depth;
   in.region_repeated[r.v] = repeated ? 1 : 0;
@@ -168,7 +173,8 @@ void walk(const Module& m, FnInfo& in, RegionId r, RegionId parent,
       in.defined[y.v] = 1;
     }
     for (int k = 0; k < op.n_regions; ++k)
-      walk(m, in, op.region_id(k), r, depth + 1, repeated || is_loop(op.kind));
+      walk(m, in, op.region_id(k), r, depth + 1, repeated || is_loop(op.kind),
+           pullback || op.kind == OpKind::CustomVjp);
   }
 }
 
@@ -185,6 +191,7 @@ FnInfo analyze(const Module& m, uint32_t fn_idx) {
   in.region_depth.assign(nr, 0);
   in.region_repeated.assign(nr, 0);
   in.in_fn.assign(nr, 0);
+  in.in_pullback.assign(nr, 0);
   in.op_region.assign(no, RegionId{});
   in.op_pos.assign(no, 0);
   const Function& fn = m.functions[fn_idx];
@@ -193,7 +200,7 @@ FnInfo analyze(const Module& m, uint32_t fn_idx) {
     in.is_arg[p.v] = 1;
     in.defined[p.v] = 1;
   }
-  walk(m, in, fn.body, RegionId{}, 0, false);
+  walk(m, in, fn.body, RegionId{}, 0, false, false);
   return in;
 }
 
@@ -224,6 +231,8 @@ void compute_activity(Module& m, uint32_t fn_idx) {
   std::vector<uint32_t> sinks;
   for (OpId oi : info.ops) {
     const Op op = m.op(oi);
+    // A pullback computes adjoints, not values: nothing in it is active.
+    if (info.in_pullback[info.op_region[oi.v].v]) continue;
     switch (op.kind) {
       case OpKind::For: {
         const Region& body = m.region(op, 0);
@@ -263,6 +272,13 @@ void compute_activity(Module& m, uint32_t fn_idx) {
         sinks.push_back(m.in(op, 0).v);
         break;
       case OpKind::Yield:
+        break;
+      case OpKind::CustomVjp:
+        // The derivative is the pullback's: it reaches the outputs from the
+        // differentiable inputs only, and the primal ops that compute the
+        // values stay inactive.
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < (int)op.aux; ++j) edge(m.in(op, j), m.out(op, k));
         break;
       case OpKind::CallKernel: {
         // A kernel without a pullback cannot pass a derivative on, and
@@ -363,17 +379,19 @@ void compute_activity(Module& m, uint32_t fn_idx) {
     if (!info.defined[v]) continue;
     uint8_t& flags = m.types[v].flags;
     flags = (uint8_t)(flags & ~kNeedsAdjoint);
-    if (from_param[v] && to_sink[v]) flags |= kNeedsAdjoint;
+    if (from_param[v] && to_sink[v] && !info.in_pullback[info.def_region[v].v])
+      flags |= kNeedsAdjoint;
   }
   // A kernel's pullback reads the adjoint of every output it has: when one
   // output of a multi-output kernel receives an adjoint (the Jacobian of
   // `lower_bound_jacobian`, say) and another does not (its value, unused),
   // the other still gets a cell, which stays zero.
+  // A CustomVjp's pullback likewise takes an adjoint for every output.
   for (OpId oi : info.ops) {
     const Op op = m.op(oi);
-    if (op.kind != OpKind::CallKernel || op.n_out < 2 ||
-        m.sites[op.aux].backward == nullptr)
-      continue;
+    const bool kernel =
+        op.kind == OpKind::CallKernel && m.sites[op.aux].backward != nullptr;
+    if (!(kernel || op.kind == OpKind::CustomVjp) || op.n_out < 2) continue;
     bool any = false;
     for (int k = 0; k < op.n_out; ++k)
       any = any || m.type(m.out(op, k)).has(kNeedsAdjoint);
@@ -1005,6 +1023,7 @@ class VersionCoalescer {
         case OpKind::Copy:
         case OpKind::CheckIndex:
         case OpKind::DotRun:
+        case OpKind::CustomVjp:
         case OpKind::Count_:
           break;
       }
@@ -1322,6 +1341,7 @@ int64_t static_trips(const Module& m, const std::vector<OpId>& def_op,
       case OpKind::AdjRead:
       case OpKind::AdjAccum:
       case OpKind::CheckIndex:
+      case OpKind::CustomVjp:
       case OpKind::Count_:
         return false;
     }
@@ -1426,6 +1446,7 @@ class ReverseAd {
   void gen_while(OpId oi, ValueMap& map);
   void gen_if(OpId oi, ValueMap& map);
   void gen_kernel(const Op& op, ValueMap& map);
+  void gen_custom_vjp(const Op& op, const ValueMap& map);
   ValueId pv(const ValueMap& map, ValueId v) const {
     auto it = map.find(v.v);
     return it == map.end() ? v : it->second;
@@ -2044,6 +2065,7 @@ bool ReverseAd::reads(const Op& op, uint8_t mask) const {
     case OpKind::AdjRead:
     case OpKind::AdjAccum:
     case OpKind::CheckIndex:
+    case OpKind::CustomVjp:
     case OpKind::Count_:
       return false;
   }
@@ -2060,6 +2082,7 @@ void ReverseAd::plan_in_place() {
     if (op.kind != OpKind::Insert) continue;
     const ValueId x = m_.in(op, 0), y = m_.out(op);
     const RegionId r = info_.op_region[oi.v];
+    if (info_.in_pullback[r.v]) continue;
     if (pinned.count(x.v) || info_.def_region[x.v] != r ||
         overwriter_[x.v].valid() || m_.type(x).size() != m_.type(y).size())
       continue;
@@ -2269,6 +2292,8 @@ bool ReverseAd::value_rule(OpId oi, int k) const {
   if (op.kind == OpKind::Yield) return true;
   if (is_control(op.kind)) return false;
   if (!pb_[oi.v]) return true;
+  // gen_custom_vjp contributes each pullback result as a value.
+  if (op.kind == OpKind::CustomVjp) return true;
   // A scalar operand of an elementwise op over a container gets the sum of
   // the elements' contributions; the rules here are scalar.
   if (op.n_out != 1 || m_.type(m_.out(op)).rank != 0) return false;
@@ -2338,6 +2363,7 @@ bool ReverseAd::value_rule(OpId oi, int k) const {
     case OpKind::AdjRead:
     case OpKind::AdjAccum:
     case OpKind::CheckIndex:
+    case OpKind::CustomVjp:
     case OpKind::Count_:
       return false;
   }
@@ -2447,6 +2473,12 @@ bool ReverseAd::pullback(const Op& op) const {
       return act_in(0);
     case OpKind::DotRun:
       return out_act && (act_in(0) || act_in(2));
+    case OpKind::CustomVjp: {
+      bool any_out = false, any_in = false;
+      for (int k = 0; k < op.n_out; ++k) any_out |= active(m_, m_.out(op, k));
+      for (int k = 0; k < (int)op.aux; ++k) any_in |= act_in(k);
+      return any_out && any_in;
+    }
     case OpKind::Const:
     case OpKind::Arg:
     case OpKind::Cmp:
@@ -2611,6 +2643,21 @@ void ReverseAd::mark_reads(OpId oi) {
         if (r.output_mask & (1u << k)) need(m_.out(op, k));
       break;
     }
+    case OpKind::CustomVjp: {
+      // The pullback reads the values that it captures from outside.
+      std::function<void(RegionId)> scan = [&](RegionId r) {
+        for (OpId ioi : m_.region(r).ops) {
+          const Op iop = m_.op(ioi);
+          for (int k = 0; k < iop.n_in; ++k) {
+            const ValueId v = m_.in(iop, k);
+            if (!info_.in_pullback[info_.def_region[v.v].v]) need(v);
+          }
+          for (int k = 0; k < iop.n_regions; ++k) scan(iop.region_id(k));
+        }
+      };
+      scan(op.region_id(0));
+      break;
+    }
     case OpKind::Const:
     case OpKind::Arg:
     case OpKind::Cmp:
@@ -2713,6 +2760,7 @@ bool ReverseAd::remat_op(OpId oi) const {
     case OpKind::AdjZero:
     case OpKind::AdjRead:
     case OpKind::AdjAccum:
+    case OpKind::CustomVjp:
     case OpKind::Count_:
       return false;
   }
@@ -2862,6 +2910,7 @@ void ReverseAd::plan_fused_loops() {
               }
               outer_reads.push_back(v);
             }
+            if (bop.kind == OpKind::CustomVjp) continue;  // its pullback
             for (int k = 0; k < bop.n_regions; ++k)
               check_body(bop.region_id(k));
           }
@@ -2875,6 +2924,7 @@ void ReverseAd::plan_fused_loops() {
           continue;
         }
       }
+      if (op.kind == OpKind::CustomVjp) continue;  // its pullback
       const bool next_non_fused = in_non_fused || is_loop(op.kind);
       for (int k = 0; k < op.n_regions; ++k)
         plan_region(op.region_id(k), next_non_fused);
@@ -3109,6 +3159,11 @@ void ReverseAd::clone_into(RegionId src, RegionId dst, bool emit_yield) {
       emit_fused_for(oi, dst);
       continue;
     }
+    if (op.kind == OpKind::CustomVjp) {
+      // The forward is the primal's values; the pullback runs in the Bwd.
+      for (OpId c : custom_vjp_forward(m_, op)) m_.region(dst).ops.push_back(c);
+      continue;
+    }
     bool changed = false;
     if (is_control(op.kind)) {
       const uint32_t first = (uint32_t)m_.regions.size();
@@ -3277,6 +3332,10 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     case OpKind::CallKernel:
       flush_all_recips();
       gen_kernel(op, map);
+      return;
+    case OpKind::CustomVjp:
+      flush_all_recips();
+      gen_custom_vjp(op, map);
       return;
     case OpKind::TargetAdd:
       accum(AdjMode::Lp, {in(0)});
@@ -3664,6 +3723,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     case OpKind::AdjRead:
     case OpKind::AdjAccum:
     case OpKind::CheckIndex:
+    case OpKind::CustomVjp:
     case OpKind::Count_:
       throw std::logic_error("StanLIR: no pullback for this op");
   }
@@ -3694,6 +3754,37 @@ bool summed_density_pullback(const Module& m, const Op& op) {
   int64_t partials = 0;
   for (int k = 0; k < op.n_in; ++k) partials += m.type(m.in(op, k)).size();
   return s.scratch_len == partials + 1;
+}
+
+// The user's pullback, copied into the reverse sweep: its arguments are the
+// outputs' adjoints, the values that it captures are the Fwd's (saved or
+// shared, as `map` says), and its results add to the adjoints of the
+// differentiable inputs.
+void ReverseAd::gen_custom_vjp(const Op& op, const ValueMap& map) {
+  const Region& pr = m_.region(op, 0);
+  const std::vector<ValueId> args = pr.args;
+  const std::vector<OpId> ops = pr.ops;
+  ValueMap vmap = map;
+  for (int k = 0; k < op.n_out; ++k)
+    vmap[args[(size_t)k].v] = seed_of(m_.out(op, k));
+  std::vector<ValueId> dx;
+  for (OpId ioi : ops) {
+    const Op iop = m_.op(ioi);
+    if (iop.kind == OpKind::Yield) {
+      for (int j = 0; j < iop.n_in; ++j) dx.push_back(pv(vmap, m_.in(iop, j)));
+      continue;
+    }
+    const OpId c = pass_detail::clone_op(m_, ioi, vmap);
+    m_.region(b_.current_region()).ops.push_back(c);
+  }
+  for (int j = 0; j < (int)op.aux; ++j) {
+    const ValueId x = m_.in(op, j);
+    if (!active(m_, x)) continue;
+    if (va(x))
+      contribute(x, dx[(size_t)j]);
+    else
+      accum(AdjMode::Whole, {x, dx[(size_t)j]});
+  }
 }
 
 void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
@@ -4527,6 +4618,9 @@ AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
                         "build_reverse_ad:pre_ad");
   ReverseAd ad(m, fn_idx, opt);
   AdResult res = ad.run();
+  // The derived functions hold the pullbacks now; the source keeps its
+  // primal.
+  strip_custom_vjps(m, m.functions[fn_idx].body);
   assert_module_valid(m, IrStage::PostAD, "build_reverse_ad:exit");
   return res;
 }

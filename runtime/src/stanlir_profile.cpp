@@ -179,6 +179,7 @@ std::string op_key(const Module& m, const Op& op, bool comp_cell) {
     case OpKind::Copy:
     case OpKind::CheckIndex:
     case OpKind::DotRun:
+    case OpKind::CustomVjp:
     case OpKind::Count_:
       break;
   }
@@ -288,6 +289,7 @@ int64_t op_elems(const Module& m, const Op& op) {
     case OpKind::Reshape:
     case OpKind::Concat:
     case OpKind::Copy:
+    case OpKind::CustomVjp:
       return outs();
     case OpKind::Count_:
       return 0;

@@ -287,6 +287,8 @@ struct BodyCheck {
         case OpKind::Yield:
         case OpKind::Copy:
         case OpKind::Reshape:
+        // Its forward is a copy; its pullback runs only in a reverse sweep.
+        case OpKind::CustomVjp:
           break;
         case OpKind::Unary: {
           const int64_t len = op.n_out > 0 ? m.type(m.out(op, 0)).size() : 1;

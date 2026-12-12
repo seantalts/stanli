@@ -596,7 +596,11 @@ module Wire = struct
     | Other of int * expr list
 
   type fn =
-    {fname: string; arg_views: view list; results: view list; body: stmt list}
+    { fname: string
+    ; arg_views: view list
+    ; results: view list
+    ; body: stmt list
+    ; annotations: (string * string list) list }
 
   type program =
     { inputs: string list
@@ -629,8 +633,8 @@ module Wire = struct
     Buffer.contents out
 
   let read encoded =
-    let prefix = "STANLI5:" in
-    if not (String.starts_with ~prefix encoded) then failwith "missing STANLI5:";
+    let prefix = "STANLI6:" in
+    if not (String.starts_with ~prefix encoded) then failwith "missing STANLI6:";
     let s =
       decode_base64
         (String.sub encoded (String.length prefix)
@@ -753,7 +757,12 @@ module Wire = struct
           let arg_views = list view in
           ignore (list bool);
           let results = list view in
-          {fname; arg_views; results; body= list stmt}) in
+          let body = list stmt in
+          let annotations =
+            list (fun () ->
+                let name = string () in
+                (name, list string)) in
+          {fname; arg_views; results; body; annotations}) in
     ignore
       (list (fun () ->
            ignore (string ()); ignore (u8 ()); sized (); ignore (list string)));
@@ -1205,7 +1214,60 @@ let pass_override_tests () =
         ("the unknown-pass error does not name the pass and the valid names: "
        ^ message)
 
+(* @vjp(g) on f: g, which no body calls, survives --model-only pruning along
+   with what g calls; the annotation reaches the wire with its argument; it
+   draws no warning. And --stdlib reaches stanc3's typechecker. *)
+let vjp_tests () =
+  let model = {|
+    functions {
+      real scale(real x) { return 3 * x; }
+      real f_vjp(real x, real y, real dy) { return dy * scale(x); }
+      real unrelated(real x) { return x; }
+      @vjp(f_vjp)
+      real f(real x) { return x * x; }
+    }
+    parameters { real x; }
+    model { target += f(x); }
+  |} in
+  let names mir =
+    List.map (fun fn -> fn.Program.fdname) mir.Program.functions_block in
+  let pruned = names (compile ~model_only:true model) in
+  List.iter
+    (fun name -> require (List.mem name pruned) ("pruning lost " ^ name))
+    ["f"; "f_vjp"; "scale"];
+  require (not (List.mem "unrelated" pruned)) "pruning kept an unused UDF";
+  let compiled =
+    Stanli_pipeline.compile_portable ~model_name:"vjp_test" model in
+  require (compiled.warnings = []) "@vjp drew a warning";
+  let encoded =
+    match compiled.result with
+    | Ok encoded -> encoded
+    | Error _ -> failwith "the @vjp model did not compile" in
+  let program = Wire.read encoded in
+  require
+    ((find_function program "f").annotations = [("vjp", ["f_vjp"])])
+    "the wire lost f's @vjp(f_vjp)";
+  require ((find_function program "f_vjp").annotations = [])
+    "an unannotated function has annotations on the wire";
+  let shadow = {|
+    functions {
+      real normal_lpdf(real y, real mu, real sigma) {
+        return -0.5 * square((y - mu) / sigma) - log(sigma);
+      }
+    }
+  |} in
+  let compiles ~stdlib_mode =
+    Result.is_ok
+      (Stanli_pipeline.compile_portable ~stdlib_mode ~model_name:"stdlib_test"
+         shadow)
+        .result in
+  require (compiles ~stdlib_mode:true) "--stdlib did not allow normal_lpdf";
+  require
+    (not (compiles ~stdlib_mode:false))
+    "a user model redefined normal_lpdf without --stdlib"
+
 let () =
+  vjp_tests ();
   pass_override_tests ();
   tuple_wire_tests ();
   tuple_print_test ();
