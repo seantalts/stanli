@@ -131,9 +131,9 @@ not hold.}
 the model itself prints, during sampling. `TRUE` (the default) shows them.
 It does not apply with `fixed_param = TRUE`, which has no sampler notices.}
 
-\item{pars}{Optional character vector of variable names (base names such as
-`"beta"` select all indexed elements) or exact column names (such as
-`"beta[1]"`) to keep when `include = TRUE`, or to drop when
+\item{pars}{Optional character vector of declared variable names (such as
+`"beta"`, selecting all indexed elements of that variable) to keep when
+`include = TRUE`, or to drop when
 `include = FALSE`. `NULL` (the default) keeps all output columns. Dropped
 columns are never allocated in the returned R draws array.}
 

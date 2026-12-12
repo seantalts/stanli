@@ -834,9 +834,9 @@ complete_partial_inits <- function(model, values, init_radius, seed,
 #' @param show_messages `FALSE` drops those notices, and with them anything
 #'   the model itself prints, during sampling. `TRUE` (the default) shows them.
 #'   It does not apply with `fixed_param = TRUE`, which has no sampler notices.
-#' @param pars Optional character vector of variable names (base names such as
-#'   `"beta"` select all indexed elements) or exact column names (such as
-#'   `"beta[1]"`) to keep when `include = TRUE`, or to drop when
+#' @param pars Optional character vector of declared variable names (such as
+#'   `"beta"`, selecting all indexed elements of that variable) to keep when
+#'   `include = TRUE`, or to drop when
 #'   `include = FALSE`. `NULL` (the default) keeps all output columns. Dropped
 #'   columns are never allocated in the returned R draws array.
 #' @param include Logical scalar. When `TRUE` (the default), keep only the
@@ -913,9 +913,6 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
   if (!is.null(adapt_engaged)) stanfit_flag(adapt_engaged, "adapt_engaged")
   stanfit_flag(adapt_metric, "adapt_metric")
   stanfit_flag(show_messages, "show_messages")
-  stanfit_flag(include, "include")
-  if (!is.null(pars) && (!is.character(pars) || anyNA(pars)))
-    stop("pars must be a character vector of variable names", call. = FALSE)
   check_step_size(step_size)
   if (fixed_param && (metric != "diag_e" || !is.null(inv_metric) ||
                       !is.null(step_size) || isFALSE(adapt_engaged) ||
@@ -1011,23 +1008,15 @@ select_sample_columns <- function(model, pars, include) {
   if (!is.character(pars) || anyNA(pars))
     stop("pars must be a character vector of variable names", call. = FALSE)
   variables <- model_variables(model)
+  declared <- unique(variable_base(names(variables)))
+  unknown <- setdiff(pars, declared)
+  if (length(unknown))
+    stop("unknown variable: ", paste(unknown, collapse = ", "), call. = FALSE)
+  kept_vars <- if (include) declared[declared %in% pars] else
+    declared[!(declared %in% pars)]
   col_vars <- if (length(columns) > 0L) column_variables(variables) else character(0)
   var_bases <- variable_base(col_vars)
-  selected <- if (length(pars) == 0L) {
-    integer(0)
-  } else {
-    unique(unlist(lapply(pars, function(par) {
-      hit <- which(columns == par | startsWith(columns, paste0(par, "[")) |
-                     startsWith(columns, paste0(par, ":")) |
-                     col_vars == par | var_bases == par)
-      if (!length(hit)) stop("unknown variable: ", par, call. = FALSE)
-      hit
-    }), use.names = FALSE))
-  }
-  kept <- if (include) which(seq_along(columns) %in% selected) else
-    which(!(seq_along(columns) %in% selected))
-  if (!length(kept))
-    stop("pars selection leaves no columns to keep", call. = FALSE)
+  kept <- which(var_bases %in% kept_vars)
   if (length(kept) == length(columns))
     return(list(indices = NULL, columns = columns))
   list(indices = as.integer(kept), columns = columns[kept])

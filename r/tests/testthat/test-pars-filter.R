@@ -31,7 +31,7 @@ test_that("sample_model pars inclusion matches unfiltered draws bit-for-bit", {
   full <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 40,
                        refresh = 0)
 
-  # Base names (scalar + vector + matrix)
+  # Whole declared variable names (scalar + vector + matrix)
   sub_base <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 40,
                            refresh = 0, pars = c("alpha", "beta"))
   expect_identical(sub_base$columns, c("alpha", "beta[1]", "beta[2]", "beta[3]"))
@@ -41,30 +41,42 @@ test_that("sample_model pars inclusion matches unfiltered draws bit-for-bit", {
                    full$draws[, , sub_base$columns, drop = FALSE])
   expect_identical(sub_base$sampler, full$sampler)
 
-  # Exact indexed element names (preserved in model column order)
-  sub_idx <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 40,
-                          refresh = 0, pars = c("gq[1]", "M[2,1]", "beta[2]"))
-  expect_identical(sub_idx$columns, c("beta[2]", "M[2,1]", "gq[1]"))
-  expect_identical(dim(sub_idx$draws), c(40L, 2L, 3L))
-  expect_identical(sub_idx$draws,
-                   full$draws[, , sub_idx$columns, drop = FALSE])
+  # Variable order follows model column order and duplicates deduplicate cleanly
+  sub_ord <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 40,
+                          refresh = 0, pars = c("gq", "M", "beta", "beta"))
+  expect_identical(sub_ord$columns,
+                   c("beta[1]", "beta[2]", "beta[3]",
+                     "M[1,1]", "M[2,1]", "M[1,2]", "M[2,2]",
+                     "gq[1]", "gq[2]"))
+  expect_identical(dim(sub_ord$draws), c(40L, 2L, 9L))
+  expect_identical(sub_ord$draws,
+                   full$draws[, , sub_ord$columns, drop = FALSE])
 
-  # Overlapping base + indexed element names deduplicate cleanly
-  sub_dup <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 40,
-                          refresh = 0, pars = c("beta", "beta[2]"))
-  expect_identical(sub_dup$columns, c("beta[1]", "beta[2]", "beta[3]"))
-  expect_identical(sub_dup$draws,
-                   full$draws[, , sub_dup$columns, drop = FALSE])
-
-  # Downstream summary and diagnostics work on filtered fits
+  # Downstream summary, extract, cstanfit metadata, and diagnostics work
   s <- summary(sub_base)
   expect_identical(s$variable, sub_base$columns)
   expect_equal(s$mean, summary(full)$mean[match(sub_base$columns, full$columns)])
+  ext <- extract(sub_base)
+  expect_identical(sort(names(ext)), c("alpha", "beta", "lp__"))
+  expect_identical(dim(ext$beta), c(80L, 3L))
+  expect_equal(ext$beta, extract(full)$beta)
+  meta <- as_cstanfit(sub_base)$metadata()
+  expect_identical(meta$stan_variables, c("lp__", "alpha", "beta"))
+  expect_identical(meta$stan_variable_sizes,
+                   list(lp__ = 1L, alpha = 1L, beta = 3L))
   diag_txt <- capture.output(stanli_diagnose(sub_base))
   expect_true(length(diag_txt) > 0L)
+
+  # Boundary shapes: chains = 1, samples = 1
+  sub_1 <- sample_model(m, chains = 1, seed = 1, warmup = 20, samples = 1,
+                        refresh = 0, pars = c("alpha", "gq"))
+  full_1 <- sample_model(m, chains = 1, seed = 1, warmup = 20, samples = 1,
+                         refresh = 0)
+  expect_identical(dim(sub_1$draws), c(1L, 1L, 3L))
+  expect_identical(sub_1$draws, full_1$draws[, , sub_1$columns, drop = FALSE])
 })
 
-test_that("sample_model include = FALSE excludes variables and indexed elements", {
+test_that("sample_model include = FALSE excludes declared variables", {
   m <- pars_filter_model()
   full <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 40,
                        refresh = 0)
@@ -77,14 +89,62 @@ test_that("sample_model include = FALSE excludes variables and indexed elements"
   expect_identical(excl_tp$draws,
                    full$draws[, , excl_tp$columns, drop = FALSE])
 
-  # Exclude a mix of base names and exact indexed elements
+  # Exclude multiple declared variables
   excl_mix <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 40,
-                           refresh = 0, pars = c("tp", "beta[2]", "M"),
+                           refresh = 0, pars = c("tp", "beta", "M"),
                            include = FALSE)
-  expect_identical(excl_mix$columns,
-                   c("alpha", "beta[1]", "beta[3]", "gq[1]", "gq[2]"))
+  expect_identical(excl_mix$columns, c("alpha", "gq[1]", "gq[2]"))
   expect_identical(excl_mix$draws,
                    full$draws[, , excl_mix$columns, drop = FALSE])
+
+  # Empty selection (n_keep = 0) returns 0-column draws array with sampler intact
+  excl_all <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 40,
+                           refresh = 0,
+                           pars = c("alpha", "beta", "M", "tp", "gq"),
+                           include = FALSE)
+  expect_identical(excl_all$columns, character(0))
+  expect_identical(dim(excl_all$draws), c(40L, 2L, 0L))
+  expect_identical(excl_all$sampler, full$sampler)
+  expect_identical(as_cstanfit(excl_all)$metadata()$stan_variables, "lp__")
+
+  empty_inc <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 40,
+                            refresh = 0, pars = character(0), include = TRUE)
+  expect_identical(empty_inc$columns, character(0))
+  expect_identical(dim(empty_inc$draws), c(40L, 2L, 0L))
+  expect_identical(empty_inc$sampler, full$sampler)
+})
+
+test_that("sample_model handles zero-size declared variables cleanly", {
+  skip_without_runtime()
+  zero_code <- "
+  parameters {
+    real alpha;
+  }
+  transformed parameters {
+    vector[0] z;
+  }
+  model {
+    alpha ~ std_normal();
+  }
+  "
+  m <- stanli_model(code = zero_code)
+  fit_both <- sample_model(m, chains = 2, seed = 1, warmup = 20, samples = 15,
+                           refresh = 0, pars = c("alpha", "z"))
+  expect_identical(fit_both$columns, "alpha")
+  expect_identical(dim(fit_both$draws), c(15L, 2L, 1L))
+
+  fit_zero_only <- sample_model(m, chains = 2, seed = 1, warmup = 20,
+                                samples = 15, refresh = 0, pars = "z")
+  expect_identical(fit_zero_only$columns, character(0))
+  expect_identical(dim(fit_zero_only$draws), c(15L, 2L, 0L))
+  expect_identical(fit_zero_only$sampler, fit_both$sampler)
+
+  if (requireNamespace("rstan", quietly = TRUE)) {
+    sm <- as_stanmodel(zero_code)
+    sf <- rstan::sampling(sm, chains = 2, iter = 35, warmup = 20, seed = 1,
+                          refresh = 0, pars = "z", include = FALSE)
+    expect_identical(dimnames(as.array(sf))$parameters, c("alpha", "lp__"))
+  }
 })
 
 test_that("sample_more preserves filtered columns and matches unfiltered runs", {
@@ -92,18 +152,19 @@ test_that("sample_more preserves filtered columns and matches unfiltered runs", 
   full <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 20,
                        refresh = 0)
   sub <- sample_model(m, chains = 2, seed = 1, warmup = 30, samples = 20,
-                      refresh = 0, pars = c("alpha", "gq[1]"))
+                      refresh = 0, pars = c("alpha", "gq"))
 
   more_full <- sample_more(full, samples = 15, refresh = 0)
   more_sub <- sample_more(sub, samples = 15, refresh = 0)
 
-  expect_identical(more_sub$columns, c("alpha", "gq[1]"))
-  expect_identical(dim(more_sub$draws), c(35L, 2L, 2L))
+  expect_identical(more_sub$columns, c("alpha", "gq[1]", "gq[2]"))
+  expect_identical(dim(more_sub$draws), c(35L, 2L, 3L))
   expect_identical(more_sub$draws,
-                   more_full$draws[, , c("alpha", "gq[1]"), drop = FALSE])
+                   more_full$draws[, , c("alpha", "gq[1]", "gq[2]"),
+                                   drop = FALSE])
 })
 
-test_that("sample_model rejects invalid or empty pars/include selections", {
+test_that("sample_model rejects invalid pars/include selections", {
   m <- pars_filter_model()
   run <- function(...) sample_model(m, chains = 1, seed = 1, warmup = 20,
                                     samples = 10, refresh = 0, ...)
@@ -111,11 +172,10 @@ test_that("sample_model rejects invalid or empty pars/include selections", {
   expect_error(run(pars = "nonesuch"), "unknown variable: nonesuch")
   expect_error(run(pars = "nonesuch", include = FALSE),
                "unknown variable: nonesuch")
+  # Indexed element names are rejected (whole declared variable names only)
+  expect_error(run(pars = "beta[2]"), "unknown variable: beta\\[2\\]")
   expect_error(run(pars = "beta[99]"), "unknown variable: beta\\[99\\]")
-  expect_error(run(pars = character(0)), "no columns")
   expect_error(run(pars = NULL, include = FALSE), "pars must be specified")
-  expect_error(run(pars = c("alpha", "beta", "M", "tp", "gq"), include = FALSE),
-               "no columns")
   expect_error(run(pars = 1), "character vector")
   expect_error(run(pars = NA_character_), "character vector")
   expect_error(run(pars = c("alpha", NA)), "character vector")
@@ -141,11 +201,12 @@ test_that("fixed_param_fit uses C transpose and supports pars/include filtering"
                tolerance = 1e-12)
 
   fp_sub <- sample_model(m, chains = 2, seed = 1, samples = 25, refresh = 0,
-                         fixed_param = TRUE, pars = c("alpha", "gq[2]"))
-  expect_identical(fp_sub$columns, c("alpha", "gq[2]"))
-  expect_identical(dim(fp_sub$draws), c(25L, 2L, 2L))
+                         fixed_param = TRUE, pars = c("alpha", "gq"))
+  expect_identical(fp_sub$columns, c("alpha", "gq[1]", "gq[2]"))
+  expect_identical(dim(fp_sub$draws), c(25L, 2L, 3L))
   expect_identical(fp_sub$draws,
-                   fp_full$draws[, , c("alpha", "gq[2]"), drop = FALSE])
+                   fp_full$draws[, , c("alpha", "gq[1]", "gq[2]"),
+                                 drop = FALSE])
 
   fp_excl <- sample_model(m, chains = 2, seed = 1, samples = 25, refresh = 0,
                           fixed_param = TRUE, pars = "tp", include = FALSE)

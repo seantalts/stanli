@@ -116,8 +116,15 @@ cstan_diagnostics <- function(x, inc_warmup = FALSE, format = "draws_array") {
 }
 
 cstan_metadata <- function(x) {
+  vars <- model_variables(x)
+  if (!is.null(x$model$columns) && !identical(x$columns, x$model$columns)) {
+    all_col_vars <- if (length(x$model$columns) > 0L)
+      column_variables(vars) else character(0)
+    kept_vars <- unique(all_col_vars[match(x$columns, x$model$columns)])
+    vars <- vars[names(vars) %in% kept_vars]
+  }
   layout <- variable_layout(c(list(lp__ = integer(0)),
-                              variable_groups(model_variables(x))))
+                              variable_groups(vars)))
   list(method = "sample", algorithm = "hmc",
     engine = if (is_walnuts_fit(x)) "walnuts" else "nuts",
     model_name = x$model$model_name, iter_warmup = x$warmup, iter_sampling = x$samples,

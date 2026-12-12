@@ -1509,7 +1509,8 @@ static const int* parse_keep_cols(SEXP keep_cols, int64_t ncol,
   int* out = (int*)R_alloc((size_t)(n > 0 ? n : 1), sizeof(int));
   for (R_xlen_t i = 0; i < n; ++i) {
     const int v = in[i];
-    if (v == NA_INTEGER || v < 1 || (int64_t)v > ncol)
+    if (v == NA_INTEGER) error("keep_cols must not contain NA");
+    if (v < 1 || (int64_t)v > ncol)
       error("keep_cols index %d out of range [1, %lld]", v, (long long)ncol);
     out[i] = v - 1;
   }
@@ -1948,8 +1949,7 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   const int* col_idx = parse_keep_cols(keep_cols, width, &n_keep);
   const size_t vals_len = (size_t)(o.chains * rows * width);
   double* vals_buf =
-      (double*)malloc((vals_len > 0 ? vals_len : 1) * sizeof(double));
-  if (vals_buf == NULL) error("stanli: out of memory allocating draw buffers");
+      (double*)R_alloc(vals_len > 0 ? vals_len : 1, sizeof(double));
   run_log log;
   run_log_init(&log, o.refresh > 0);
   int interrupted = 0;
@@ -1959,17 +1959,15 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
                     sample_poll, NULL, &interrupted, err, sizeof err);
   flush_messages();
   if (rc != 0) {
-    free(vals_buf);
     UNPROTECT(1);
     error("fixed_param failed: %s", err[0] ? err : "(no message)");
   }
   if (interrupted) {
-    free(vals_buf);
     UNPROTECT(1);
     return interrupted_result();
   }
-  SEXP vals = PROTECT(transpose_draws_3d_free(vals_buf, o.chains, rows, width,
-                                              col_idx, n_keep));
+  SEXP vals = PROTECT(
+      transpose_draws_3d_buf(vals_buf, o.chains, rows, width, col_idx, n_keep));
   SEXP values[5];
   values[0] = vals;
   values[1] = PROTECT(ScalarInteger(o.chains));
@@ -2104,8 +2102,7 @@ SEXP stanli_r_laplace(SEXP m, SEXP optlist, SEXP mode) {
   const int64_t width = p_n_output_columns(mm);
   const size_t vals_len = (size_t)(o.draws * width);
   double* vals_buf =
-      (double*)malloc((vals_len > 0 ? vals_len : 1) * sizeof(double));
-  if (vals_buf == NULL) error("stanli: out of memory allocating draw buffers");
+      (double*)R_alloc(vals_len > 0 ? vals_len : 1, sizeof(double));
   SEXP values[4];
   values[1] = PROTECT(allocVector(REALSXP, (R_xlen_t)o.draws));
   values[2] = PROTECT(allocVector(REALSXP, (R_xlen_t)o.draws));
@@ -2117,16 +2114,15 @@ SEXP stanli_r_laplace(SEXP m, SEXP optlist, SEXP mode) {
       run_logger, &log, sample_poll, NULL, &interrupted, err, sizeof err);
   flush_messages();
   if (rc != 0) {
-    free(vals_buf);
     UNPROTECT(2);
     error("laplace failed: %s", err[0] ? err : "(no message)");
   }
   if (interrupted) {
-    free(vals_buf);
     UNPROTECT(2);
     return interrupted_result();
   }
-  values[0] = PROTECT(transpose_draws_3d(vals_buf, 1, o.draws, width));
+  values[0] =
+      PROTECT(transpose_draws_3d_buf(vals_buf, 1, o.draws, width, NULL, width));
   values[3] = PROTECT(mkString(log.notes));
   const char* names[] = {"values", "lp", "lp_approx", "notes"};
   SEXP out = named_list(4, names, values);
@@ -2233,8 +2229,7 @@ SEXP stanli_r_variational(SEXP m, SEXP optlist, SEXP init) {
   const int64_t width = p_n_output_columns(mm);
   const size_t vals_len = (size_t)(o.output_samples * width);
   double* vals_buf =
-      (double*)malloc((vals_len > 0 ? vals_len : 1) * sizeof(double));
-  if (vals_buf == NULL) error("stanli: out of memory allocating draw buffers");
+      (double*)R_alloc(vals_len > 0 ? vals_len : 1, sizeof(double));
   SEXP values[5];
   values[0] = PROTECT(allocVector(REALSXP, (R_xlen_t)width));
   values[2] = PROTECT(allocVector(REALSXP, (R_xlen_t)o.output_samples));
@@ -2247,16 +2242,15 @@ SEXP stanli_r_variational(SEXP m, SEXP optlist, SEXP init) {
       run_logger, &log, sample_poll, NULL, &interrupted, err, sizeof err);
   flush_messages();
   if (rc != 0) {
-    free(vals_buf);
     UNPROTECT(3);
     error("variational inference failed: %s", err[0] ? err : "(no message)");
   }
   if (interrupted) {
-    free(vals_buf);
     UNPROTECT(3);
     return interrupted_result();
   }
-  values[1] = PROTECT(transpose_draws_3d(vals_buf, 1, o.output_samples, width));
+  values[1] = PROTECT(transpose_draws_3d_buf(vals_buf, 1, o.output_samples,
+                                             width, NULL, width));
   values[4] = PROTECT(mkString(log.notes));
   const char* names[] = {"mean", "values", "lp", "lp_approx", "notes"};
   SEXP out = named_list(5, names, values);

@@ -351,9 +351,7 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
     } else {
       start <- rstan_init(model, init, chains = chains, seed = seed,
                           init_r = init_r, chain_id = chain_id)
-      all_vars <- names(model_variables(model))
-      filter_pars <- if (length(exclude) > 0L && length(exclude) < length(all_vars))
-        exclude else NULL
+      filter_pars <- if (length(exclude) > 0L) exclude else NULL
       fit <- if (algorithm == "Fixed_param") {
         sample_model(model, chains = chains, seed = seed, warmup = 0L,
                      samples = iter - warmup, thin = thin, init = start$init,
