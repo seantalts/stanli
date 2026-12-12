@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <string_view>
@@ -182,13 +183,153 @@ using PrologueFn = bool (*)(const double* x, double* pre);
 #endif
 
 // log and exp of a block's first nb lanes: Eigen's packet functions where
-// they are faster than libm's (NEON; AVX2 builds), libm's otherwise (the
+// they are faster than libm's (NEON; AVX2 builds), branch-free SIMD128
+// polynomials on WASM (Eigen 5.0.1 has no WASM SIMD128 packet math, so its
+// Array::exp/log fall back to scalar musl libm), and libm's otherwise (the
 // SSE2 baseline of x86-64, where Eigen's packet log takes 4 ns an element
-// and glibc's log 2.9), a whole block as a fixed-size array. The choice is
-// the build's, so both engines take the same one.
-#if defined(__x86_64__) && !defined(__AVX2__)
+// and glibc's log 2.9). The choice is the build's, so both engines take the
+// same one.
+#if defined(__wasm_simd128__)
+namespace wasm_math {
+
+// exp(x) for |x| <= 700: range reduction by ln(2) + degree-13 Taylor
+// polynomial (first neglected term r^14 / 14! < 5e-18, <= 1 ULP).
+[[gnu::always_inline]] inline double exp_normal(double x) noexcept {
+  constexpr double kInvLn2 = 1.44269504088896338700e+00;
+  constexpr double kLn2Hi = 6.93147180369123816490e-01;
+  constexpr double kLn2Lo = 1.90821492927058770002e-10;
+  const double k = std::rint(x * kInvLn2);
+  const double r = (x - k * kLn2Hi) - k * kLn2Lo;
+  const double r2 = r * r;
+  const double r4 = r2 * r2;
+  const double r8 = r4 * r4;
+  // Estrin evaluation of sum_{n=0}^{13} r^n / n! for low latency on f64x2.
+  const double p01 = 1.0 + r;
+  const double p23 = 0.5 + r * (1.0 / 6.0);
+  const double p45 = (1.0 / 24.0) + r * (1.0 / 120.0);
+  const double p67 = (1.0 / 720.0) + r * (1.0 / 5040.0);
+  const double p89 = (1.0 / 40320.0) + r * (1.0 / 362880.0);
+  const double p1011 = (1.0 / 3628800.0) + r * (1.0 / 39916800.0);
+  const double p1213 = (1.0 / 479001600.0) + r * (1.0 / 6227020800.0);
+  const double q03 = p01 + r2 * p23;
+  const double q47 = p45 + r2 * p67;
+  const double q811 = p89 + r2 * p1011;
+  const double p = (q03 + r4 * q47) + r8 * (q811 + r4 * p1213);
+  const int64_t bits = (static_cast<int64_t>(k) + 1023) << 52;
+  double scale;
+  std::memcpy(&scale, &bits, sizeof scale);
+  return p * scale;
+}
+
+// fdlibm e_log.c minimax polynomial for positive normal x (<= 1 ULP).
+[[gnu::always_inline]] inline double log_normal(double x) noexcept {
+  constexpr double kLn2Hi = 6.93147180369123816490e-01;
+  constexpr double kLn2Lo = 1.90821492927058770002e-10;
+  constexpr double Lg1 = 6.666666666666735130e-01;
+  constexpr double Lg2 = 3.999999999940941908e-01;
+  constexpr double Lg3 = 2.857142874366239149e-01;
+  constexpr double Lg4 = 2.222219843214978396e-01;
+  constexpr double Lg5 = 1.818357216161805012e-01;
+  constexpr double Lg6 = 1.531383769920937332e-01;
+  constexpr double Lg7 = 1.479819860511658591e-01;
+  uint64_t ix;
+  std::memcpy(&ix, &x, sizeof ix);
+  // Reduce m to [sqrt(2)/2, sqrt(2)] without branches.
+  const int64_t k =
+      static_cast<int64_t>((ix + 0x00095f619980c433ULL) >> 52) - 1023;
+  const uint64_t mbits = ix - (static_cast<uint64_t>(k) << 52);
+  double m;
+  std::memcpy(&m, &mbits, sizeof m);
+  const double f = m - 1.0;
+  const double s = f / (2.0 + f);
+  const double z = s * s;
+  const double w = z * z;
+  const double t1 = w * (Lg2 + w * (Lg4 + w * Lg6));
+  const double t2 = z * (Lg1 + w * (Lg3 + w * (Lg5 + w * Lg7)));
+  const double R = t2 + t1;
+  const double hfsq = 0.5 * f * f;
+  const double dk = static_cast<double>(k);
+  return dk * kLn2Hi - ((hfsq - (s * (hfsq + R) + dk * kLn2Lo)) - f);
+}
+
+// fdlibm s_log1p.c minimax polynomial for u in [0, 1] (<= 1 ULP).
+[[gnu::always_inline]] inline double log1p_unit(double u) noexcept {
+  constexpr double kLn2Hi = 6.93147180369123816490e-01;
+  constexpr double kLn2Lo = 1.90821492927058770002e-10;
+  constexpr double kSqrt2 = 1.41421356237309514547e+00;
+  constexpr double Lp1 = 6.666666666666735130e-01;
+  constexpr double Lp2 = 3.999999999940941908e-01;
+  constexpr double Lp3 = 2.857142874366239149e-01;
+  constexpr double Lp4 = 2.222219843214978396e-01;
+  constexpr double Lp5 = 1.818357216161805012e-01;
+  constexpr double Lp6 = 1.531383769920937332e-01;
+  constexpr double Lp7 = 1.479819860511658591e-01;
+  const double u1 = 1.0 + u;
+  const bool big = u1 >= kSqrt2;
+  const double k = big ? 1.0 : 0.0;
+  const double c = big ? (u - (u1 - 1.0)) / u1 : 0.0;
+  const double f = big ? 0.5 * u1 - 1.0 : u;
+  const double hfsq = 0.5 * f * f;
+  const double s = f / (2.0 + f);
+  const double z = s * s;
+  const double w = z * z;
+  const double t1 = w * (Lp2 + w * (Lp4 + w * Lp6));
+  const double t2 = z * (Lp1 + w * (Lp3 + w * (Lp5 + w * Lp7)));
+  const double R = t2 + t1;
+  return k * kLn2Hi - ((hfsq - (s * (hfsq + R) + (k * kLn2Lo + c))) - f);
+}
+
+}  // namespace wasm_math
+
+[[gnu::noinline]] inline void block_log(const double* __restrict in,
+                                        double* __restrict out, int nb) {
+  constexpr double kMinNorm = 2.2250738585072014e-308;
+  constexpr double kMaxNorm = 1.7976931348623157e+308;
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const bool ok = (x >= kMinNorm) & (x <= kMaxNorm);
+    special |= ok ? 0 : 1;
+    out[i] = wasm_math::log_normal(ok ? x : 1.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double x = in[i];
+      if (!(x >= kMinNorm && x <= kMaxNorm)) out[i] = std::log(x);
+    }
+  }
+}
+
+[[gnu::noinline]] inline void block_exp(const double* __restrict in,
+                                        double* __restrict out, int nb) {
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const bool ok = std::fabs(x) <= 700.0;
+    special |= ok ? 0 : 1;
+    out[i] = wasm_math::exp_normal(ok ? x : 0.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double x = in[i];
+      if (!(std::fabs(x) <= 700.0)) out[i] = std::exp(x);
+    }
+  }
+}
+#elif defined(__x86_64__) && !defined(__AVX2__)
 [[gnu::noinline]] inline void block_log(const double* in, double* out, int nb) {
   for (int i = 0; i < nb; ++i) out[i] = std::log(in[i]);
+}
+[[gnu::noinline]] inline void block_exp(const double* in, double* out, int nb) {
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).exp();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).exp();
 }
 #else
 [[gnu::noinline]] inline void block_log(const double* in, double* out, int nb) {
@@ -200,7 +341,6 @@ using PrologueFn = bool (*)(const double* x, double* pre);
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log();
 }
-#endif
 [[gnu::noinline]] inline void block_exp(const double* in, double* out, int nb) {
   if (nb == kB) {
     Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
@@ -210,6 +350,7 @@ using PrologueFn = bool (*)(const double* x, double* pre);
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).exp();
 }
+#endif
 
 // log1p of a block's lanes through Eigen's packet log1p. Stan Math's log1p
 // (aux kLog1pChecked) throws for x < -1: when a lane is below, the lanes run
@@ -229,7 +370,22 @@ using PrologueFn = bool (*)(const double* x, double* pre);
 [[gnu::noinline]] inline void block_log1p_unchecked(const double* in,
                                                     double* out,
                                                     int nb) noexcept {
-#if defined(__x86_64__) && !defined(__AVX2__)
+#if defined(__wasm_simd128__)
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double u = in[i];
+    const bool ok = (u >= 0.0) & (u <= 1.0);
+    special |= ok ? 0 : 1;
+    out[i] = wasm_math::log1p_unit(ok ? u : 0.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double u = in[i];
+      if (!(u >= 0.0 && u <= 1.0)) out[i] = std::log1p(u);
+    }
+  }
+#elif defined(__x86_64__) && !defined(__AVX2__)
   for (int i = 0; i < nb; ++i) out[i] = std::log1p(in[i]);
 #else
   if (nb == kB) {
@@ -320,12 +476,49 @@ inline double stdlib_digamma(double x) noexcept {
 
 [[gnu::noinline]] inline void block_log1p_exp(const double* in, double* out,
                                               int nb) noexcept {
+#if defined(__wasm_simd128__)
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const double a = std::fabs(x);
+    const bool ok = a <= 700.0;
+    special |= ok ? 0 : 1;
+    const double u = wasm_math::exp_normal(ok ? -a : 0.0);
+    const double l = wasm_math::log1p_unit(u);
+    out[i] = (x > 0.0 ? x : 0.0) + l;
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      if (!(std::fabs(in[i]) <= 700.0)) out[i] = stan::math::log1p_exp(in[i]);
+    }
+  }
+#else
   for (int i = 0; i < nb; ++i) out[i] = stan::math::log1p_exp(in[i]);
+#endif
 }
 
 [[gnu::noinline]] inline void block_inv_logit(const double* in, double* out,
                                               int nb) noexcept {
+#if defined(__wasm_simd128__)
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const double a = std::fabs(x);
+    const bool ok = a <= 700.0;
+    special |= ok ? 0 : 1;
+    const double u = wasm_math::exp_normal(ok ? -a : 0.0);
+    out[i] = (x >= 0.0 ? 1.0 : u) / (1.0 + u);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      if (!(std::fabs(in[i]) <= 700.0)) out[i] = stan::math::inv_logit(in[i]);
+    }
+  }
+#else
   for (int i = 0; i < nb; ++i) out[i] = stan::math::inv_logit(in[i]);
+#endif
 }
 
 // erfc of a block's lanes, isolated out of arithmetic loops so the surrounding

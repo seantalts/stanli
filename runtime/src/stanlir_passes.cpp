@@ -15759,7 +15759,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
     for (size_t i = 0; i < orig_ops.size(); ++i) {
       const Op op = m.op(orig_ops[i]);
       if (op.n_regions > 0) continue;
-      const int64_t N = classify_call(op, /*allow_vec=*/true);
+      const int64_t N = classify_call(op, /*allow_vec=*/opt.inline_vec_stdlib);
       if (N <= 1) continue;
       const ValueId old_out = m.out(op, 0);
       if (old_out.v >= I.uses.size() || I.uses[old_out.v] != 1 ||
