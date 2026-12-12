@@ -3,6 +3,8 @@
 
 #include <stanli/mir.hpp>
 
+#include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace stanli {
@@ -29,9 +31,17 @@ UnsizedView declaration_view(const SizedType& type);
 // kind-specific shapes and redundant type metadata before finalization.
 void validate_portable_program(const Program& program);
 
+// The portable MIR versions this runtime reads. A v5 document is a v6
+// document without each function's annotation list.
+enum class WireVersion : uint8_t { V5 = 5, V6 = 6 };
+inline constexpr WireVersion kWireVersion = WireVersion::V6;
+// The version whose envelope `text` starts with, if this runtime reads it.
+std::optional<WireVersion> wire_version(std::string_view text);
+
 Program read_portable_program(std::string_view bytes);
-// The same from the payload that the envelope's base64 encodes.
-Program read_portable_payload(std::string_view payload);
+// The same from the payload that a current (v6) envelope's base64 encodes.
+Program read_portable_payload(std::string_view payload,
+                              WireVersion version = kWireVersion);
 
 }  // namespace detail
 }  // namespace mir

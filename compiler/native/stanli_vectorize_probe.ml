@@ -1,5 +1,5 @@
 let usage =
-  "usage: stanli-vectorize-probe --vectorize-loops off|on \
+  "usage: stanli-vectorize-probe --vectorize-loops off|on [--stdlib] \
    --output OUT MODEL.stan"
 
 let fail_usage message =
@@ -12,10 +12,15 @@ let enabled_value option = function
   | "on" -> true
   | value -> fail_usage ("unknown " ^ option ^ " value: " ^ value)
 
+let stdlib_mode = ref false
+
 let rec parse_args index vectorize output model =
   if index = Array.length Sys.argv then (vectorize, output, model)
   else
     match Sys.argv.(index) with
+    | "--stdlib" ->
+        stdlib_mode := true;
+        parse_args (index + 1) vectorize output model
     | "--vectorize-loops" when index + 1 < Array.length Sys.argv ->
         let enabled = enabled_value "vectorize-loops" Sys.argv.(index + 1) in
         parse_args (index + 2) (Some enabled) output model
@@ -50,7 +55,7 @@ let () =
       prerr_endline message;
       exit 1 in
   let compilation =
-    Stanli_pipeline.compile_mir_with_passes
+    Stanli_pipeline.compile_mir_with_passes ~stdlib_mode:!stdlib_mode
       ~passes:
         { Stanli_pipeline.vectorize_loops= vectorize
         ; partial_evaluation= false }

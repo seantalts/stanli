@@ -804,6 +804,11 @@ inline void collect_names(const Stmt& s, std::set<std::string>* names) {
   for (const Stmt& child : s.body) collect_names(child, names);
 }
 
+struct FunAnnotation {
+  std::string name;
+  std::vector<std::string> args;
+};
+
 struct FunDef {
   std::string name;
   // The signature that tells this overload apart, when the name has more
@@ -817,6 +822,15 @@ struct FunDef {
   // call of a function with more than one result is a MultiAssign's call.
   std::vector<UnsizedView> results;
   std::vector<Stmt> body;
+  // The declaration annotations on the definition, in source order, with
+  // their arguments: `@vjp(f_vjp)` is {"vjp", {"f_vjp"}}.
+  std::vector<FunAnnotation> annotations;
+  // The pullback that `@vjp(name)` names, or null without one.
+  const std::string* vjp_fn() const {
+    for (const FunAnnotation& a : annotations)
+      if (a.name == "vjp" && a.args.size() == 1) return &a.args[0];
+    return nullptr;
+  }
 };
 
 // A variable write_array emits: a parameter, transformed parameter or

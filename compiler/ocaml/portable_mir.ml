@@ -80,7 +80,8 @@ type wire_fun =
   ; f_arg_views: unsized_view list
   ; f_arg_data_only: bool list
   ; f_results: unsized_view list
-  ; f_body: wire_stmt list }
+  ; f_body: wire_stmt list
+  ; f_annotations: (string * string list) list }
 
 type tuple_leaf =
   {tl_variable: string; tl_base: string; tl_path: (int * int) list}
@@ -831,7 +832,10 @@ let fun_of_t names (definition : Stmt.Located.t Program.fun_def) =
       | ReturnType typ -> result_views typ)
   ; f_body=
       Option.value_map definition.fdbody ~default:[] ~f:(fun s ->
-          [single names String.Map.empty s]) }
+          [single names String.Map.empty s])
+  ; f_annotations=
+      List.map definition.fdannotations ~f:(fun (a : Annotation.t) ->
+          (a.name, a.args)) }
 
 (* Once the compiler passes a tuple argument as one argument per leaf, two
    definitions stanc3 told apart, f(tuple(real, real)) and f(real, real), can
@@ -1243,7 +1247,12 @@ let add_v2_fun buffer fn =
   add_v2_list add_v2_view buffer fn.f_arg_views;
   add_v2_list add_v2_bool buffer fn.f_arg_data_only;
   add_v2_list add_v2_view buffer fn.f_results;
-  add_v2_list add_v2_stmt buffer fn.f_body
+  add_v2_list add_v2_stmt buffer fn.f_body;
+  add_v2_list
+    (fun buffer (name, args) ->
+      add_v2_string buffer name;
+      add_v2_list add_v2_string buffer args)
+    buffer fn.f_annotations
 
 let add_v2_input buffer (name, sized) =
   add_v2_string buffer name;
@@ -1380,4 +1389,4 @@ let encode (program : Program.Typed.t) =
     (List.concat_map ~f:tuple_leaves_of
        (inputs
        @ List.map outputs ~f:(fun (name, _, sized, _) -> (name, sized))));
-  "STANLI5:" ^ encode_base64 (Buffer.contents buffer)
+  "STANLI6:" ^ encode_base64 (Buffer.contents buffer)

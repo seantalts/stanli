@@ -86,7 +86,7 @@ def test_annotations_reach_the_model_on_every_compile_path():
 
 def test_mir_argument_keeps_annotations():
     portable = quiet(stanli.stan_to_mir, TWO_LATENT)
-    assert portable.startswith("STANLI5:")
+    assert portable.startswith("STANLI6:")
     from_portable = quiet(stanli.Model, mir=portable, data=SMALL)
     assert from_portable.parameter_annotations() == {
         "a": ["latent"], "mu": ["latent", "foo"]}

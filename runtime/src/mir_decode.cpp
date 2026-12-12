@@ -93,20 +93,19 @@ mir::Program rename_shadowed(mir::Program program) {
 }
 
 mir::Program decode_text(std::string_view text) {
-  constexpr std::string_view magic = "STANLI5:";
-  if (text.substr(0, magic.size()) == magic)
+  if (mir::detail::wire_version(text))
     return rename_shadowed(mir::detail::read_portable_program(text));
   if (text.substr(0, 6) == "STANLI")
     throw std::runtime_error(
         "mir: portable MIR " + std::string(text.substr(0, 8)) +
-        " is from a different stanli compiler; this runtime reads STANLI5: "
-        "recompile the model");
+        " is from a different stanli compiler; this runtime reads STANLI5 and "
+        "STANLI6; recompile the model");
 
   size_t first = 0;
   while (first < text.size() && is_space(text[first])) ++first;
   if (first == text.size()) throw mir::MirError("mir: empty input");
   throw mir::MirError(
-      "mir: not portable MIR. stanli reads only the STANLI5 portable MIR "
+      "mir: not portable MIR. stanli reads only the STANLI6 portable MIR "
       "that its own compiler writes: stanli-compile, stan_to_mir() in "
       "Python, or the embedded compiler. Stock stanc's s-expression MIR "
       "(--debug-optimized-mir) is no longer read");

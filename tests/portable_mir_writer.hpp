@@ -62,7 +62,7 @@ inline std::string encode_base64(std::string_view bytes) {
 }
 
 inline std::string v2_wire(std::string_view payload) {
-  return "STANLI5:" + encode_base64(payload);
+  return "STANLI6:" + encode_base64(payload);
 }
 
 inline void append_bool(std::string& bytes, bool value) {
@@ -313,6 +313,11 @@ inline void append_fun(std::string& bytes, const mir::FunDef& value) {
   append_bools(bytes, value.arg_data_only);
   append_list(bytes, value.results, append_view);
   append_stmt_list(bytes, value.body);
+  append_list(bytes, value.annotations,
+              [](std::string& out, const mir::FunAnnotation& annotation) {
+                append_string(out, annotation.name);
+                append_strings(out, annotation.args);
+              });
 }
 
 // What a program's tuple input and output variables add on the wire: their
