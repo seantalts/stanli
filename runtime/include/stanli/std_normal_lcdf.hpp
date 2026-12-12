@@ -1,4 +1,4 @@
-// Pure-double Stan-Math-exact std_normal_lcdf value and derivative helpers.
+// Pure-double std_normal_lcdf value and derivative helpers.
 // Matches deps/math/stan/math/prim/prob/{std_normal,normal}_lcdf.hpp:
 // Cody (1969) far-tail value, piecewise degree-6 Taylor polynomials, and
 // Abramowitz & Stegun (1964) 7.1.26 derivative.
@@ -14,8 +14,8 @@ namespace stanli {
 
 // Cold far-tail Cody (1969) value for std_normal_lcdf (scaled_y <= -4.0).
 // Kept out of line so Clang under -fno-math-errno never speculates pow()/log()
-// on ordinary inputs (scaled_y > -4.0), while preserving Stan Math's exact
-// formula bit-for-bit.
+// on ordinary inputs (scaled_y > -4.0). Value branches match Stan Math
+// bit-for-bit; derivative polynomials use t2*t2 / t4*t2 rather than pow(t,4/6).
 [[gnu::noinline]] inline double std_normal_lcdf_far_tail_val(double scaled_y,
                                                              double x2) {
   static const double kLogMax = std::log(std::numeric_limits<double>::max());
@@ -147,19 +147,13 @@ inline double std_normal_lcdf_val(double x) {
   return std_normal_lcdf_val_scaled(scaled_y, scaled_y * scaled_y);
 }
 
-inline double std_normal_lcdf_deriv(double x) {
-  const double scaled_y = x * stan::math::INV_SQRT_TWO;
-  return std_normal_lcdf_dncdf_scaled(scaled_y, scaled_y * scaled_y) *
-         stan::math::INV_SQRT_TWO;
-}
-
 inline double std_normal_lcdf_val_deriv(double x, double* deriv) {
   const double scaled_y = x * stan::math::INV_SQRT_TWO;
   const double x2 = scaled_y * scaled_y;
   const double val = std_normal_lcdf_val_scaled(scaled_y, x2);
   if (deriv) {
-    *deriv = std_normal_lcdf_dncdf_scaled(scaled_y, x2) *
-             stan::math::INV_SQRT_TWO;
+    *deriv =
+        std_normal_lcdf_dncdf_scaled(scaled_y, x2) * stan::math::INV_SQRT_TWO;
   }
   return val;
 }

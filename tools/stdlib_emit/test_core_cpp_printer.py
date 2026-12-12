@@ -98,7 +98,7 @@ def lower_stan(tool, manifest, work, name, stan_src, data_dict):
         check=True)
     res = subprocess.run(
         [str(manifest), str(sexp), str(dj), "--program", "--messages",
-         "--cse-regroup", "--adj-cells"],
+         "--cse-regroup", "--adj-cells", "--stdlib-primitives"],
         check=True, capture_output=True, text=True)
     return res.stdout
 

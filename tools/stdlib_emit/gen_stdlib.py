@@ -239,7 +239,8 @@ def lower(fam, extra, body, params, data, env):
     # --cse-regroup: a value that two terms share has one pullback with
     # the summed seed (a density's grouping is its own, not CmdStan's).
     text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
-                           "--messages", "--cse-regroup"],
+                           "--messages", "--cse-regroup",
+                           "--stdlib-primitives"],
                           check=True, capture_output=True, text=True).stdout
     return parse_program(text[:text.find("program write_array")])
 
@@ -1950,7 +1951,8 @@ def emit_family_core(fam, env, n_elems=128, int_data=None, fn_name=None):
                     else [i % 2 for i in range(n_elems)])
     dj.write_text(json.dumps(d))
     text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
-                           "--messages", "--cse-regroup", "--adj-cells"],
+                           "--messages", "--cse-regroup", "--adj-cells",
+                           "--stdlib-primitives"],
                           check=True, capture_output=True, text=True).stdout
     return core_cpp_printer.print_core_cpp(
         text, fn_name=fn_name or f"core_{fam['name']}")

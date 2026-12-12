@@ -21,6 +21,7 @@ functions {
       reject("normal_lcdf: Scale parameter is ", sigma, ", but must be positive!");
     }
   }
+  // Under stdlib_emit_primitives, std_normal_lcdf(scaled_y) takes x / sqrt(2).
   real normal_lcdf_t1(real y, real mu, real sigma) {
     return std_normal_lcdf((y - mu) / (sigma * 1.414213562373095048801688724209698079));
   }

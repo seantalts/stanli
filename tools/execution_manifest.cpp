@@ -855,10 +855,12 @@ int main(int argc, char** argv) {
         options.cse_regroup = true;
       } else if (flag == "--adj-cells") {
         g_adj_cells = true;
+      } else if (flag == "--stdlib-primitives") {
+        options.stdlib_emit_primitives = true;
       } else {
         std::fprintf(stderr,
                      "execution_manifest --program accepts only --messages, "
-                     "--cse-regroup, and --adj-cells\n");
+                     "--cse-regroup, --adj-cells, and --stdlib-primitives\n");
         return 2;
       }
     }

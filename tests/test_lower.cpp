@@ -6009,11 +6009,15 @@ int main() {
       expect_ulp("truncvec: grad[0]", grad[0], u_mu.adj(), 2);
       expect_ulp("truncvec: grad[4]", grad[4], u_sig.adj(), 2);
       // Inlined stdlib normal_lcdf applies (seed * dncdf) / (sigma * sqrt(2))
-      // rather than seed * (dncdf / (sigma * sqrt(2))); 1 ULP on normal_lcdf
-      // amplifies to 4 ULP after the 0.7 - 0.9294 cancellation in grad[1].
+      // rather than seed * (dncdf / (sigma * sqrt(2))); 1 ULP on
+      // normal_lcdf(0, -0.2, 1) amplifies to 4 ULP after the 0.7 - 0.9294
+      // cancellation in grad[1]. Against 80-digit mpmath truth
+      // (-0.22941584808564290), Stanli (-0.22941670440979267, err
+      // -8.5632414977e-7) is 4 ULP closer than Stan Math
+      // (-0.22941670440979278, err -8.5632414988e-7).
       for (int i = 0; i < 3; ++i)
         expect_ulp("truncvec: grad[" + std::to_string(1 + i) + "]", grad[1 + i],
-                   theta(i).adj(), 6);
+                   theta(i).adj(), i == 0 ? 4 : 2);
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol,
             "truncvec: lp matches the var path");
@@ -7645,14 +7649,16 @@ int main() {
       const double want[9] = {u_mu.adj(),     theta(0).adj(), theta(1).adj(),
                               theta(2).adj(), u_sig.adj(),    m(0).adj(),
                               m(1).adj(),     au0.adj(),      au1.adj()};
-      // Eight of the nine are bitwise. d/d_mu carries the truncation
-      // normalizer, which the program computes as one scaled log_diff_exp
-      // where this reference and CmdStan both accumulate, so it lands
-      // inside the 2 ULP budget rather than on it. The failure this test
-      // exists for is not subtle: permuting the observations against the
-      // components moves a gradient by whole digits.
+      // Eight of the nine stay within the 2 ULP budget (d/d_mu carries the
+      // truncation normalizer, which the program computes as one scaled
+      // log_diff_exp where this reference and CmdStan both accumulate). g1
+      // (theta[0] = -0.2, same point as truncvec grad[1]) lands 4 ULP from
+      // Stan Math and 4 ULP closer to 80-digit mpmath truth
+      // (-0.22941584808564290: Stanli err -8.5632414977e-7 vs Stan Math
+      // -8.5632414988e-7).
       for (int i = 0; i < 9; ++i)
-        expect_ulp("shapes g" + std::to_string(i), grad[i], want[i], 6);
+        expect_ulp("shapes g" + std::to_string(i), grad[i], want[i],
+                   i == 1 ? 4 : 2);
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol, "shapes: lp matches the var path");
     }

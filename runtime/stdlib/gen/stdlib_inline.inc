@@ -8304,17 +8304,18 @@ void emit_normal_lccdf_check_0(Builder& b, const std::vector<ValueId>& args,
   b.if_else(
       v4,
       [&]() -> std::vector<ValueId> {
-        const ValueId v15 = b.cmp((CmpOp)2, idx_val, v1);
+        const ValueId v19 = inline_unary(b, (UnaryOp)0, args[0], 0u, 0u, 0u);
+        const ValueId v17 = b.cmp((CmpOp)2, idx_val, v1);
         b.if_else(
-            v15,
+            v17,
             [&]() -> std::vector<ValueId> {
-              inline_reject(b, MessageError::Domain, {"normal_lccdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {idx_val, args[0]});
+              inline_reject(b, MessageError::Domain, {"normal_lccdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {idx_val, v19});
               return {};
             },
             [&]() -> std::vector<ValueId> {
               return {};
             });
-        inline_reject(b, MessageError::Domain, {"normal_lccdf: Random variable is ", ", but must be not nan!"}, {false}, {args[0]});
+        inline_reject(b, MessageError::Domain, {"normal_lccdf: Random variable is ", ", but must be not nan!"}, {false}, {v19});
         return {};
       },
       [&]() -> std::vector<ValueId> {
@@ -11636,17 +11637,18 @@ void emit_std_normal_lccdf_check_0(Builder& b, const std::vector<ValueId>& args,
   b.if_else(
       v4,
       [&]() -> std::vector<ValueId> {
-        const ValueId v15 = b.cmp((CmpOp)2, idx_val, v1);
+        const ValueId v19 = inline_unary(b, (UnaryOp)0, args[0], 0u, 0u, 0u);
+        const ValueId v17 = b.cmp((CmpOp)2, idx_val, v1);
         b.if_else(
-            v15,
+            v17,
             [&]() -> std::vector<ValueId> {
-              inline_reject(b, MessageError::Domain, {"std_normal_lccdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {idx_val, args[0]});
+              inline_reject(b, MessageError::Domain, {"std_normal_lccdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {idx_val, v19});
               return {};
             },
             [&]() -> std::vector<ValueId> {
               return {};
             });
-        inline_reject(b, MessageError::Domain, {"std_normal_lccdf: Random variable is ", ", but must be not nan!"}, {false}, {args[0]});
+        inline_reject(b, MessageError::Domain, {"std_normal_lccdf: Random variable is ", ", but must be not nan!"}, {false}, {v19});
         return {};
       },
       [&]() -> std::vector<ValueId> {

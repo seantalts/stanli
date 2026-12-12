@@ -33,12 +33,13 @@ struct normal_lccdf_family {
   [[gnu::always_inline]] static void normal_lccdf_check1(const double* x, double idx) {
     const double v4 = (x[0] != x[0]) ? 1.0 : 0.0;
     if (v4 != 0.0) {
-      const double v15 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v15 != 0.0) {
-        reject(MessageError::Domain, {"normal_lccdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {idx, x[0]});
+      const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[0]);
+      const double v17 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v17 != 0.0) {
+        reject(MessageError::Domain, {"normal_lccdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {idx, v19});
       } else {
       }
-      reject(MessageError::Domain, {"normal_lccdf: Random variable is ", ", but must be not nan!"}, {false}, {x[0]});
+      reject(MessageError::Domain, {"normal_lccdf: Random variable is ", ", but must be not nan!"}, {false}, {v19});
     } else {
     }
     (void)x;

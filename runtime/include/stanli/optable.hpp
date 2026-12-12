@@ -1029,12 +1029,13 @@ inline double erfc_slope(double x) {
   X(OP_PAR_FOR)
 
 // Internal UnaryOp::Table rows emitted by stdlib / lowering, not exposed as
-// Stan language builtins. Placed after STANLI_PASS_OPCODE_LIST so no existing
-// opcodes shift.
-#define STANLI_INTERNAL_UNARY_LIST(X)                                        \
-  X(OP_STD_NORMAL_LCDF_SCALAR, std_normal_lcdf_scalar,                       \
-    std_normal_lcdf_val_scaled(x, x * x),                                    \
-    seed * std_normal_lcdf_dncdf_scaled(x, x * x), UnaryTopology::Chained)
+// Stan language builtins. Placed after STANLI_PASS_OPCODE_LIST (shifting the
+// trailing *_BLAS opcodes up by one; moving CDF rows into
+// STANLI_STDLIB_CDF_LIST_A also shifts CDF opcodes between them).
+#define STANLI_INTERNAL_UNARY_LIST(X)                  \
+  X(OP_STD_NORMAL_LCDF_SCALAR, std_normal_lcdf_scalar, \
+    std_normal_lcdf_val_scaled(x, x* x),               \
+    seed* std_normal_lcdf_dncdf_scaled(x, x* x), UnaryTopology::Chained)
 
 // The large-size forms of dense kernels, which call the system BLAS and
 // LAPACK in a STANLI_ACCELERATE build (stanli/dense_blas.hpp). Only
