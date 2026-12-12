@@ -3,6 +3,10 @@
 #include "densities_impl.hpp"
 #include "stdlib_density.hpp"
 
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
 namespace stanli {
 namespace stdlib {
 
@@ -137,49 +141,132 @@ void density_fwd<normal_lpdf_family>(KernelCtx& ctx) {
         CompensatedSum sum_z;
         CompensatedSum sum_gs;
         constexpr int64_t kBlk = kB;
-        alignas(64) double z2_buf[kBlk];
-        alignas(64) double gs_buf[kBlk];
-        alignas(64) double z_buf[kBlk];
         bool ok_scalar = true;
         if (y_len == N_sum && mu_len == N_sum) {
           for (int64_t n0 = 0; n0 < N_sum; n0 += kBlk) {
             const int m = static_cast<int>(std::min<int64_t>(kBlk, N_sum - n0));
             const double* __restrict yp = y + n0;
             const double* __restrict mp = mu + n0;
+            double blk_z2 = 0.0;
+            double blk_gs = 0.0;
             if (!act_y && act_mu) {
               double* __restrict gmp = gmu + n0;
-              STANLI_LANES
-              for (int i = 0; i < m; ++i) {
+#if defined(__wasm_simd128__)
+              v128_t acc0 = wasm_f64x2_splat(0.0);
+              v128_t acc1 = wasm_f64x2_splat(0.0);
+              v128_t gs0 = wasm_f64x2_splat(0.0);
+              v128_t gs1 = wasm_f64x2_splat(0.0);
+              const v128_t vinv = wasm_f64x2_splat(inv_sigma);
+              const v128_t vone = wasm_f64x2_splat(1.0);
+              int i = 0;
+              for (; i + 4 <= m; i += 4) {
+                const v128_t z0 =
+                    wasm_f64x2_mul(wasm_f64x2_sub(wasm_v128_load(yp + i),
+                                                  wasm_v128_load(mp + i)),
+                                   vinv);
+                const v128_t z1 =
+                    wasm_f64x2_mul(wasm_f64x2_sub(wasm_v128_load(yp + i + 2),
+                                                  wasm_v128_load(mp + i + 2)),
+                                   vinv);
+                const v128_t sq0 = wasm_f64x2_mul(z0, z0);
+                const v128_t sq1 = wasm_f64x2_mul(z1, z1);
+                acc0 = wasm_f64x2_add(acc0, sq0);
+                acc1 = wasm_f64x2_add(acc1, sq1);
+                if (act_s) {
+                  gs0 = wasm_f64x2_add(gs0, wasm_f64x2_sub(sq0, vone));
+                  gs1 = wasm_f64x2_add(gs1, wasm_f64x2_sub(sq1, vone));
+                }
+                wasm_v128_store(gmp + i, wasm_f64x2_mul(z0, vinv));
+                wasm_v128_store(gmp + i + 2, wasm_f64x2_mul(z1, vinv));
+              }
+              const v128_t acc = wasm_f64x2_add(acc0, acc1);
+              blk_z2 = wasm_f64x2_extract_lane(acc, 0) +
+                       wasm_f64x2_extract_lane(acc, 1);
+              if (act_s) {
+                const v128_t gs = wasm_f64x2_add(gs0, gs1);
+                blk_gs = wasm_f64x2_extract_lane(gs, 0) +
+                         wasm_f64x2_extract_lane(gs, 1);
+              }
+              for (; i < m; ++i) {
                 const double z = (yp[i] - mp[i]) * inv_sigma;
                 const double z2 = z * z;
-                z2_buf[i] = z2;
-                if (act_s) gs_buf[i] = z2 - 1.0;
+                blk_z2 += z2;
+                if (act_s) blk_gs += z2 - 1.0;
                 gmp[i] = z * inv_sigma;
               }
-            } else if (!act_y && !act_mu) {
-              STANLI_LANES
+#else
               for (int i = 0; i < m; ++i) {
                 const double z = (yp[i] - mp[i]) * inv_sigma;
                 const double z2 = z * z;
-                z2_buf[i] = z2;
-                if (act_s) gs_buf[i] = z2 - 1.0;
+                blk_z2 += z2;
+                if (act_s) blk_gs += z2 - 1.0;
+                gmp[i] = z * inv_sigma;
               }
+#endif
+            } else if (!act_y && !act_mu) {
+#if defined(__wasm_simd128__)
+              v128_t acc0 = wasm_f64x2_splat(0.0);
+              v128_t acc1 = wasm_f64x2_splat(0.0);
+              v128_t gs0 = wasm_f64x2_splat(0.0);
+              v128_t gs1 = wasm_f64x2_splat(0.0);
+              const v128_t vinv = wasm_f64x2_splat(inv_sigma);
+              const v128_t vone = wasm_f64x2_splat(1.0);
+              int i = 0;
+              for (; i + 4 <= m; i += 4) {
+                const v128_t z0 =
+                    wasm_f64x2_mul(wasm_f64x2_sub(wasm_v128_load(yp + i),
+                                                  wasm_v128_load(mp + i)),
+                                   vinv);
+                const v128_t z1 =
+                    wasm_f64x2_mul(wasm_f64x2_sub(wasm_v128_load(yp + i + 2),
+                                                  wasm_v128_load(mp + i + 2)),
+                                   vinv);
+                const v128_t sq0 = wasm_f64x2_mul(z0, z0);
+                const v128_t sq1 = wasm_f64x2_mul(z1, z1);
+                acc0 = wasm_f64x2_add(acc0, sq0);
+                acc1 = wasm_f64x2_add(acc1, sq1);
+                if (act_s) {
+                  gs0 = wasm_f64x2_add(gs0, wasm_f64x2_sub(sq0, vone));
+                  gs1 = wasm_f64x2_add(gs1, wasm_f64x2_sub(sq1, vone));
+                }
+              }
+              const v128_t acc = wasm_f64x2_add(acc0, acc1);
+              blk_z2 = wasm_f64x2_extract_lane(acc, 0) +
+                       wasm_f64x2_extract_lane(acc, 1);
+              if (act_s) {
+                const v128_t gs = wasm_f64x2_add(gs0, gs1);
+                blk_gs = wasm_f64x2_extract_lane(gs, 0) +
+                         wasm_f64x2_extract_lane(gs, 1);
+              }
+              for (; i < m; ++i) {
+                const double z = (yp[i] - mp[i]) * inv_sigma;
+                const double z2 = z * z;
+                blk_z2 += z2;
+                if (act_s) blk_gs += z2 - 1.0;
+              }
+#else
+              for (int i = 0; i < m; ++i) {
+                const double z = (yp[i] - mp[i]) * inv_sigma;
+                const double z2 = z * z;
+                blk_z2 += z2;
+                if (act_s) blk_gs += z2 - 1.0;
+              }
+#endif
             } else {
               double* __restrict gyp = gy + n0;
               double* __restrict gmp = gmu + n0;
-              STANLI_LANES
               for (int i = 0; i < m; ++i) {
                 const double z = (yp[i] - mp[i]) * inv_sigma;
                 const double z2 = z * z;
-                z2_buf[i] = z2;
-                if (act_s) gs_buf[i] = z2 - 1.0;
+                blk_z2 += z2;
+                if (act_s) blk_gs += z2 - 1.0;
                 const double g = z * inv_sigma;
                 if (act_y) gyp[i] = -g;
                 if (act_mu) gmp[i] = g;
               }
             }
-            sum_z2.add(block_sum(z2_buf, m));
-            if (act_s) sum_gs.add(block_sum(gs_buf, m));
+            sum_z2.add(blk_z2);
+            if (act_s) sum_gs.add(blk_gs);
           }
         } else if (y_len == N_sum && mu_len == 1) {
           const double m0 = mu[0];
@@ -191,18 +278,19 @@ void density_fwd<normal_lpdf_family>(KernelCtx& ctx) {
                   static_cast<int>(std::min<int64_t>(kBlk, N_sum - n0));
               const double* __restrict yp = y + n0;
               double* __restrict gyp = gy + n0;
+              double blk_z2 = 0.0, blk_z = 0.0, blk_gs = 0.0;
               STANLI_LANES
               for (int i = 0; i < m; ++i) {
                 const double z = (yp[i] - m0) * inv_sigma;
                 const double z2 = z * z;
-                z2_buf[i] = z2;
-                if (act_mu) z_buf[i] = z;
-                if (act_s) gs_buf[i] = z2 - 1.0;
+                blk_z2 += z2;
+                blk_z += z;
+                blk_gs += z2 - 1.0;
                 if (act_y) gyp[i] = -z * inv_sigma;
               }
-              sum_z2.add(block_sum(z2_buf, m));
-              if (act_mu) sum_z.add(block_sum(z_buf, m));
-              if (act_s) sum_gs.add(block_sum(gs_buf, m));
+              sum_z2.add(blk_z2);
+              if (act_mu) sum_z.add(blk_z);
+              if (act_s) sum_gs.add(blk_gs);
             }
           }
         } else {
@@ -216,18 +304,19 @@ void density_fwd<normal_lpdf_family>(KernelCtx& ctx) {
                   static_cast<int>(std::min<int64_t>(kBlk, N_sum - n0));
               const double* __restrict mp = mu + n0;
               double* __restrict gmp = gmu + n0;
+              double blk_z2 = 0.0, blk_z = 0.0, blk_gs = 0.0;
               STANLI_LANES
               for (int i = 0; i < m; ++i) {
                 const double z = (y0 - mp[i]) * inv_sigma;
                 const double z2 = z * z;
-                z2_buf[i] = z2;
-                if (act_y) z_buf[i] = z;
-                if (act_s) gs_buf[i] = z2 - 1.0;
+                blk_z2 += z2;
+                blk_z += z;
+                blk_gs += z2 - 1.0;
                 if (act_mu) gmp[i] = z * inv_sigma;
               }
-              sum_z2.add(block_sum(z2_buf, m));
-              if (act_y) sum_z.add(block_sum(z_buf, m));
-              if (act_s) sum_gs.add(block_sum(gs_buf, m));
+              sum_z2.add(blk_z2);
+              if (act_y) sum_z.add(blk_z);
+              if (act_s) sum_gs.add(blk_gs);
             }
           }
         }

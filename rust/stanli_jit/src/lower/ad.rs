@@ -571,15 +571,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         let c = self.cell(oi, o, dst)?;
         let (xm, ym, sm) = (self.vm(x), self.vm(y), self.vm(seed));
         let ow = (o.flags & OP_FLAG_ADJ_OVERWRITE) != 0;
-        // Vectorized block pullback for `LOG1P_EXP` (slope = inv_logit(x)) and
-        // `LGAMMA` (slope = digamma(x)) on uncompensated `n >= 4` vectors:
-        // computes 64 slopes per C++ call into stack scratch and accumulates
+        // Vectorized block pullback for unary ops with a registered block slope
+        // callout on uncompensated `n >= 4` vectors: computes 64 slopes per C++
+        // call into stack scratch and accumulates
         // `c[i] = (ow ? 0 : c[i]) + seed[i] * slope[i]` in `F64X2` pairs.
-        let block_slope_fid = match op_ {
-            un::LOG1P_EXP => Some(fns::BLOCK_INV_LOGIT),
-            un::LGAMMA => Some(fns::BLOCK_DIGAMMA),
-            _ => None,
-        };
+        let block_slope_fid = block_callout::adj_unary_slope_fn_id(op_);
         if n >= 4
             && n <= i32::MAX as i64
             && self.fold_comp(c).is_none()

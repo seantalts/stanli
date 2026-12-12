@@ -334,6 +334,193 @@ pub mod special {
     pub const COUNT: u32 = 5;
 }
 
+pub mod block_callout {
+    use super::{bin, fns, op, un};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct BlockCalloutMeta {
+        pub name: &'static str,
+        pub op_kind: u16,
+        pub sub: u16,
+        pub fn_id: u32,
+        pub arity: u8,
+        pub for_block_req_aux0: bool,
+        pub vec_callout: bool,
+        pub adj_slope_fn_id: Option<u32>,
+    }
+
+    pub const COUNT: usize = 11;
+    pub const ALL: [BlockCalloutMeta; COUNT] = [
+        BlockCalloutMeta {
+            name: "BLOCK_LOG",
+            op_kind: op::UNARY,
+            sub: un::LOG,
+            fn_id: fns::BLOCK_LOG,
+            arity: 1,
+            for_block_req_aux0: false,
+            vec_callout: false,
+            adj_slope_fn_id: None,
+        },
+        BlockCalloutMeta {
+            name: "BLOCK_EXP",
+            op_kind: op::UNARY,
+            sub: un::EXP,
+            fn_id: fns::BLOCK_EXP,
+            arity: 1,
+            for_block_req_aux0: false,
+            vec_callout: false,
+            adj_slope_fn_id: None,
+        },
+        BlockCalloutMeta {
+            name: "BLOCK_LOG1P",
+            op_kind: op::UNARY,
+            sub: un::LOG1P,
+            fn_id: fns::BLOCK_LOG1P,
+            arity: 1,
+            for_block_req_aux0: true,
+            vec_callout: false,
+            adj_slope_fn_id: None,
+        },
+        BlockCalloutMeta {
+            name: "BLOCK_POW",
+            op_kind: op::BINARY,
+            sub: bin::POW,
+            fn_id: fns::BLOCK_POW,
+            arity: 2,
+            for_block_req_aux0: false,
+            vec_callout: false,
+            adj_slope_fn_id: None,
+        },
+        BlockCalloutMeta {
+            name: "BLOCK_LOG1M",
+            op_kind: op::UNARY,
+            sub: un::LOG1M,
+            fn_id: fns::BLOCK_LOG1M,
+            arity: 1,
+            for_block_req_aux0: false,
+            vec_callout: false,
+            adj_slope_fn_id: None,
+        },
+        BlockCalloutMeta {
+            name: "BLOCK_LGAMMA",
+            op_kind: op::UNARY,
+            sub: un::LGAMMA,
+            fn_id: fns::BLOCK_LGAMMA,
+            arity: 1,
+            for_block_req_aux0: false,
+            vec_callout: true,
+            adj_slope_fn_id: Some(fns::BLOCK_DIGAMMA),
+        },
+        BlockCalloutMeta {
+            name: "BLOCK_DIGAMMA",
+            op_kind: op::UNARY,
+            sub: un::DIGAMMA,
+            fn_id: fns::BLOCK_DIGAMMA,
+            arity: 1,
+            for_block_req_aux0: false,
+            vec_callout: true,
+            adj_slope_fn_id: None,
+        },
+        BlockCalloutMeta {
+            name: "BLOCK_ERFC",
+            op_kind: op::UNARY,
+            sub: un::ERFC,
+            fn_id: fns::BLOCK_ERFC,
+            arity: 1,
+            for_block_req_aux0: false,
+            vec_callout: true,
+            adj_slope_fn_id: None,
+        },
+        BlockCalloutMeta {
+            name: "BLOCK_LOG1P_EXP",
+            op_kind: op::UNARY,
+            sub: un::LOG1P_EXP,
+            fn_id: fns::BLOCK_LOG1P_EXP,
+            arity: 1,
+            for_block_req_aux0: false,
+            vec_callout: true,
+            adj_slope_fn_id: Some(fns::BLOCK_INV_LOGIT),
+        },
+        BlockCalloutMeta {
+            name: "BLOCK_INV_LOGIT",
+            op_kind: op::UNARY,
+            sub: un::INV_LOGIT,
+            fn_id: fns::BLOCK_INV_LOGIT,
+            arity: 1,
+            for_block_req_aux0: false,
+            vec_callout: true,
+            adj_slope_fn_id: None,
+        },
+        BlockCalloutMeta {
+            name: "BLOCK_LBETA",
+            op_kind: op::BINARY,
+            sub: bin::LBETA,
+            fn_id: fns::BLOCK_LBETA,
+            arity: 2,
+            for_block_req_aux0: false,
+            vec_callout: false,
+            adj_slope_fn_id: None,
+        },
+    ];
+
+    pub const fn unary_fn_id(sub: u16) -> Option<u32> {
+        match sub {
+            un::LOG => Some(fns::BLOCK_LOG),
+            un::EXP => Some(fns::BLOCK_EXP),
+            un::LOG1P => Some(fns::BLOCK_LOG1P),
+            un::LOG1M => Some(fns::BLOCK_LOG1M),
+            un::LGAMMA => Some(fns::BLOCK_LGAMMA),
+            un::DIGAMMA => Some(fns::BLOCK_DIGAMMA),
+            un::ERFC => Some(fns::BLOCK_ERFC),
+            un::LOG1P_EXP => Some(fns::BLOCK_LOG1P_EXP),
+            un::INV_LOGIT => Some(fns::BLOCK_INV_LOGIT),
+            _ => None,
+        }
+    }
+
+    pub const fn unary_for_block_ok(sub: u16, aux: u32) -> bool {
+        match sub {
+            un::LOG1P => aux == 0,
+            un::LOG
+            | un::EXP
+            | un::LOG1M
+            | un::LGAMMA
+            | un::DIGAMMA
+            | un::ERFC
+            | un::LOG1P_EXP
+            | un::INV_LOGIT => true,
+            _ => false,
+        }
+    }
+
+    pub const fn binary_fn_id(sub: u16) -> Option<u32> {
+        match sub {
+            bin::POW => Some(fns::BLOCK_POW),
+            bin::LBETA => Some(fns::BLOCK_LBETA),
+            _ => None,
+        }
+    }
+
+    pub const fn vec_unary_fn_id(sub: u16) -> Option<u32> {
+        match sub {
+            un::LGAMMA => Some(fns::BLOCK_LGAMMA),
+            un::DIGAMMA => Some(fns::BLOCK_DIGAMMA),
+            un::ERFC => Some(fns::BLOCK_ERFC),
+            un::LOG1P_EXP => Some(fns::BLOCK_LOG1P_EXP),
+            un::INV_LOGIT => Some(fns::BLOCK_INV_LOGIT),
+            _ => None,
+        }
+    }
+
+    pub const fn adj_unary_slope_fn_id(sub: u16) -> Option<u32> {
+        match sub {
+            un::LGAMMA => Some(fns::BLOCK_DIGAMMA),
+            un::LOG1P_EXP => Some(fns::BLOCK_INV_LOGIT),
+            _ => None,
+        }
+    }
+}
+
 pub const FOR_REVERSE: u8 = 1 << 0;
 pub const LOOP_PUSH_TRIP: u8 = 1 << 1;
 pub const FOR_BLOCK: u8 = 1 << 2;

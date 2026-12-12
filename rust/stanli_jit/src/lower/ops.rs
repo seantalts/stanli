@@ -901,17 +901,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         let checked_log1p = sub == un::LOG1P && o.aux == LOG1P_CHECKED;
         let (xm, ym) = (self.vm(x), self.vm(y));
         // Vectorized block callout for non-throwing runtime/special unary ops
-        // (`n >= 4`). Each of these five `BLOCK_*` entry points runs the exact
+        // (`n >= 4`). Each `vec_callout` entry in `block_callout` runs the exact
         // same scalar function per element as the interpreter, so this is
         // bit-exact while eliminating `n` indirect cross-language calls.
-        let block_fid = match sub {
-            un::LOG1P_EXP => Some(fns::BLOCK_LOG1P_EXP),
-            un::INV_LOGIT => Some(fns::BLOCK_INV_LOGIT),
-            un::LGAMMA => Some(fns::BLOCK_LGAMMA),
-            un::DIGAMMA => Some(fns::BLOCK_DIGAMMA),
-            un::ERFC => Some(fns::BLOCK_ERFC),
-            _ => None,
-        };
+        let block_fid = block_callout::vec_unary_fn_id(sub);
         let forward_overlap = xm.sp == ym.sp && ym.off > xm.off && ym.off < xm.off + n;
         if n >= 4
             && n <= i32::MAX as i64

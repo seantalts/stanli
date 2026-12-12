@@ -7,7 +7,7 @@ Run `python3 tools/ir_schema/gen_ir.py` to regenerate:
 """
 
 from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 # Pipeline legality stages (bit positions).
 STAGES: Tuple[Tuple[str, str, int], ...] = (
@@ -209,8 +209,73 @@ ADJ_MODES: Tuple[Tuple[int, str, str], ...] = (
     (13, "DotRule", "DOT_RULE"),
 )
 
+@dataclass(frozen=True)
+class BlockCalloutDef:
+  """Single-source metadata for 64-lane BLOCK_* SIMD callouts (ABI 6-7)."""
+  name: str                            # JIT_FNS suffix, e.g. "BLOCK_LOG"
+  op_kind: str                         # "Unary" or "Binary"
+  sub: str                             # C++ sub-op name in UNARY_OPS / BINARY_OPS
+  jit_fn_id: int                       # Stable numeric ID in stanli_jit_fn_id
+  arity: int                           # 1 (block_unary_fn) or 2 (block_binary_fn)
+  c_fn: str                            # Unchecked C++ stdlib fn name (stanli::stdlib::*)
+  jit_wrapper: str                     # C++ extern "C" wrapper in stanlir_interp.cpp
+  checked_c_fn: Optional[str] = None   # Checked C++ stdlib fn name, if any
+  checked_cond: Optional[str] = None   # None | "aux_log1p_checked" | "may_throw"
+  for_block_req_aux0: bool = False     # True if JIT kForBlock requires o.aux == 0
+  vec_callout: bool = False            # True if bit-exact scalar-vector callout (ops.rs)
+  adj_slope_fn: Optional[str] = None   # BLOCK_* name for UnaryRule pullback slope
+  emit_core_cpp: bool = True           # True if stdlib_core_emit.hpp / gen_stdlib emits it
+
+
+# Single-source BLOCK_* callout registry.
+# Numeric jit_fn_id values 48..58 must stay stable (zero ABI bump).
+BLOCK_CALLOUTS: Tuple[BlockCalloutDef, ...] = (
+    BlockCalloutDef(
+        "BLOCK_LOG", "Unary", "Log", 48, 1, "block_log", "jit_block_log",
+    ),
+    BlockCalloutDef(
+        "BLOCK_EXP", "Unary", "Exp", 49, 1, "block_exp", "jit_block_exp",
+    ),
+    BlockCalloutDef(
+        "BLOCK_LOG1P", "Unary", "Log1p", 50, 1, "block_log1p_unchecked", "jit_block_log1p",
+        checked_c_fn="block_log1p", checked_cond="aux_log1p_checked",
+        for_block_req_aux0=True,
+    ),
+    BlockCalloutDef(
+        "BLOCK_POW", "Binary", "Pow", 51, 2, "block_pow", "jit_block_pow",
+    ),
+    BlockCalloutDef(
+        "BLOCK_LOG1M", "Unary", "Log1m", 52, 1, "block_log1m_unchecked", "jit_block_log1m",
+        checked_c_fn="block_log1m", checked_cond="may_throw",
+    ),
+    BlockCalloutDef(
+        "BLOCK_LGAMMA", "Unary", "Lgamma", 53, 1, "block_lgamma", "jit_block_lgamma",
+        vec_callout=True, adj_slope_fn="BLOCK_DIGAMMA",
+    ),
+    BlockCalloutDef(
+        "BLOCK_DIGAMMA", "Unary", "Digamma", 54, 1, "block_digamma", "jit_block_digamma",
+        vec_callout=True,
+    ),
+    BlockCalloutDef(
+        "BLOCK_ERFC", "Unary", "Erfc", 55, 1, "block_erfc", "jit_block_erfc",
+        vec_callout=True,
+    ),
+    BlockCalloutDef(
+        "BLOCK_LOG1P_EXP", "Unary", "Log1pExp", 56, 1, "block_log1p_exp", "jit_block_log1p_exp",
+        vec_callout=True, adj_slope_fn="BLOCK_INV_LOGIT",
+    ),
+    BlockCalloutDef(
+        "BLOCK_INV_LOGIT", "Unary", "InvLogit", 57, 1, "block_inv_logit", "jit_block_inv_logit",
+        vec_callout=True,
+    ),
+    BlockCalloutDef(
+        "BLOCK_LBETA", "Binary", "Lbeta", 58, 2, "block_lbeta", "jit_block_lbeta",
+        emit_core_cpp=False,
+    ),
+)
+
 # stanli_jit_fn_id table (stanli_jit.h). Must match the C enum order exactly.
-JIT_FNS: Tuple[Tuple[int, str], ...] = (
+_JIT_FNS_BASE: Tuple[Tuple[int, str], ...] = (
     (0, "CALL_KERNEL"),
     (1, "TAPE_GROW"),
     (2, "REJECT"),
@@ -259,17 +324,10 @@ JIT_FNS: Tuple[Tuple[int, str], ...] = (
     (45, "BULK_ADD_ADJ"),
     (46, "BULK_GATHER"),
     (47, "BULK_SCATTER_ADD"),
-    (48, "BLOCK_LOG"),
-    (49, "BLOCK_EXP"),
-    (50, "BLOCK_LOG1P"),
-    (51, "BLOCK_POW"),
-    (52, "BLOCK_LOG1M"),
-    (53, "BLOCK_LGAMMA"),
-    (54, "BLOCK_DIGAMMA"),
-    (55, "BLOCK_ERFC"),
-    (56, "BLOCK_LOG1P_EXP"),
-    (57, "BLOCK_INV_LOGIT"),
-    (58, "BLOCK_LBETA"),
+)
+
+JIT_FNS: Tuple[Tuple[int, str], ...] = _JIT_FNS_BASE + tuple(
+    (bc.jit_fn_id, bc.name) for bc in BLOCK_CALLOUTS
 )
 
 # stanli_jit_special_id (stanli_jit.h).
@@ -331,6 +389,45 @@ CTX_FLAGS: Tuple[Tuple[str, str, int], ...] = (
 )
 
 
+UNARY_ID_BY_NAME: Dict[str, int] = {name: idx for idx, name, _ in UNARY_OPS}
+BINARY_ID_BY_NAME: Dict[str, int] = {name: idx for idx, name, _ in BINARY_OPS}
+BLOCK_UNARY_BY_SUB: Dict[int, BlockCalloutDef] = {
+    UNARY_ID_BY_NAME[bc.sub]: bc
+    for bc in BLOCK_CALLOUTS
+    if bc.op_kind == "Unary" and bc.emit_core_cpp
+}
+BLOCK_BINARY_BY_SUB: Dict[int, BlockCalloutDef] = {
+    BINARY_ID_BY_NAME[bc.sub]: bc
+    for bc in BLOCK_CALLOUTS
+    if bc.op_kind == "Binary" and bc.emit_core_cpp
+}
+
+
+def resolve_block_cpp_fn(
+    op_kind: str,
+    sub: int,
+    aux: int,
+    flags: int,
+    *,
+    check_may_throw_for_log1p: bool = True,
+) -> Optional[str]:
+  """Resolve the C++ `block_*` stdlib helper name for a core-emit op, or None."""
+  if op_kind == "Unary":
+    bc = BLOCK_UNARY_BY_SUB.get(sub)
+  elif op_kind == "Binary":
+    bc = BLOCK_BINARY_BY_SUB.get(sub)
+  else:
+    return None
+  if bc is None:
+    return None
+  if bc.checked_cond == "aux_log1p_checked":
+    is_checked = (aux == 1 and bool(flags & 2)) if check_may_throw_for_log1p else (aux == 1)
+    return bc.checked_c_fn if is_checked else bc.c_fn
+  if bc.checked_cond == "may_throw":
+    return bc.checked_c_fn if (flags & 2) else bc.c_fn
+  return bc.c_fn
+
+
 def validate_schema() -> None:
   """Sanity-check contiguous IDs, unique names, and valid stage/trait refs."""
   stage_names = {s[0] for s in STAGES}
@@ -373,3 +470,42 @@ def validate_schema() -> None:
       ("JIT_SPECIAL", JIT_SPECIAL),
   ):
     check_seq(seq, name)
+
+  # Validate BLOCK_CALLOUTS consistency against UNARY_OPS, BINARY_OPS, JIT_FNS.
+  unary_names = {u[1] for u in UNARY_OPS}
+  binary_names = {b[1] for b in BINARY_OPS}
+  bc_by_name = {bc.name: bc for bc in BLOCK_CALLOUTS}
+  if len(bc_by_name) != len(BLOCK_CALLOUTS):
+    raise ValueError("BLOCK_CALLOUTS: duplicate name")
+  seen_sub = set()
+  for bc in BLOCK_CALLOUTS:
+    if not bc.name.startswith("BLOCK_"):
+      raise ValueError(f"BLOCK_CALLOUTS {bc.name}: name must start with BLOCK_")
+    if bc.op_kind == "Unary":
+      if bc.arity != 1:
+        raise ValueError(f"BLOCK_CALLOUTS {bc.name}: Unary must have arity 1")
+      if bc.sub not in unary_names:
+        raise ValueError(f"BLOCK_CALLOUTS {bc.name}: unknown UnaryOp {bc.sub}")
+    elif bc.op_kind == "Binary":
+      if bc.arity != 2:
+        raise ValueError(f"BLOCK_CALLOUTS {bc.name}: Binary must have arity 2")
+      if bc.sub not in binary_names:
+        raise ValueError(f"BLOCK_CALLOUTS {bc.name}: unknown BinaryOp {bc.sub}")
+    else:
+      raise ValueError(f"BLOCK_CALLOUTS {bc.name}: invalid op_kind {bc.op_kind}")
+    key = (bc.op_kind, bc.sub)
+    if key in seen_sub:
+      raise ValueError(f"BLOCK_CALLOUTS {bc.name}: duplicate (op_kind, sub) {key}")
+    seen_sub.add(key)
+    if (bc.checked_c_fn is None) != (bc.checked_cond is None):
+      raise ValueError(f"BLOCK_CALLOUTS {bc.name}: checked_c_fn and checked_cond must both be set or None")
+    if bc.checked_cond not in (None, "aux_log1p_checked", "may_throw"):
+      raise ValueError(f"BLOCK_CALLOUTS {bc.name}: unknown checked_cond {bc.checked_cond}")
+    if bc.adj_slope_fn is not None:
+      if bc.op_kind != "Unary":
+        raise ValueError(f"BLOCK_CALLOUTS {bc.name}: adj_slope_fn only valid for Unary")
+      slope = bc_by_name.get(bc.adj_slope_fn)
+      if slope is None or slope.arity != 1:
+        raise ValueError(f"BLOCK_CALLOUTS {bc.name}: invalid adj_slope_fn {bc.adj_slope_fn}")
+    if JIT_FNS[bc.jit_fn_id] != (bc.jit_fn_id, bc.name):
+      raise ValueError(f"BLOCK_CALLOUTS {bc.name}: mismatch with JIT_FNS[{bc.jit_fn_id}]")

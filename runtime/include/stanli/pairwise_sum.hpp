@@ -370,28 +370,29 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
         continue;
       }
       for (int l = 0; l < L; ++l)
-        two_sum_finite_into(sum[l * n_slots + s[l]], value(k + l),
-                            error[l * n_slots + s[l]]);
+        two_sum_into(sum[l * n_slots + s[l]], value(k + l),
+                     error[l * n_slots + s[l]]);
       k += L;
     }
     for (; k < n; ++k) {
       const auto s = static_cast<int64_t>(slot(k));
-      two_sum_finite_into(sum[s], value(k), error[s]);
+      two_sum_into(sum[s], value(k), error[s]);
     }
     for (int64_t s = 0; s < n_slots; ++s) {
       double total = slots[s], e = comp[s];
       bool ok = true;
       for (int l = 0; l < L; ++l) {
-        if (!std::isfinite(sum[l * n_slots + s])) {
+        if (!std::isfinite(sum[l * n_slots + s]) ||
+            !std::isfinite(error[l * n_slots + s])) {
           ok = false;
           break;
         }
         two_sum_finite_into(total, sum[l * n_slots + s], e);
-        if (!std::isfinite(total)) {
+        e += error[l * n_slots + s];
+        if (!std::isfinite(total) || !std::isfinite(e)) {
           ok = false;
           break;
         }
-        e += error[l * n_slots + s];
       }
       if (ok) {
         slots[s] = total;
