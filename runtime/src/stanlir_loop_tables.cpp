@@ -284,6 +284,9 @@ class Recorder {
           return;
         }
         break;
+      // Its region, a pullback, runs only in a reverse sweep.
+      case OpKind::CustomVjp:
+        break;
       case OpKind::Const:
       case OpKind::Arg:
       case OpKind::Unary:
@@ -886,6 +889,7 @@ class Recorder {
       case OpKind::Copy:
       case OpKind::CheckIndex:
       case OpKind::DotRun:
+      case OpKind::CustomVjp:
       case OpKind::Count_:
         break;
     }

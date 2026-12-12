@@ -754,6 +754,7 @@ class Reroller {
         case OpKind::Copy:
         case OpKind::CheckIndex:
         case OpKind::DotRun:
+        case OpKind::CustomVjp:
         case OpKind::Count_:
           itself();
           break;

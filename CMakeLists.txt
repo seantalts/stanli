@@ -1771,6 +1771,21 @@ stanli_add_test(test_stdlib_density SOURCES
   tests/test_stdlib_density_part1.cpp tests/test_stdlib_density_part2.cpp
   tests/test_stdlib_density_part3.cpp tests/test_stdlib_density_part4.cpp
   tests/test_stdlib_density_part5.cpp)
+# @vjp functions, compiled from Stan source by the embedded stanc3: once on
+# the interpreter and once with every program on the JIT, both verifying the
+# IR after each pass.
+if(STANLI_EMBED_OBJECT)
+  stanli_add_test(test_custom_vjp)
+  stanli_embed_stanc(test_custom_vjp)
+  set_tests_properties(test_custom_vjp PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
+  if(STANLI_ENABLE_JIT)
+    add_test(NAME test_custom_vjp_jit COMMAND test_custom_vjp
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_custom_vjp_jit PROPERTIES ENVIRONMENT
+                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
+  endif()
+endif()
 # The parts of these two that check the environment switches themselves,
 # which only a build that reads the switches can run.
 if(STANLI_DEBUG_SWITCHES)

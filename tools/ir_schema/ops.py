@@ -48,7 +48,7 @@ class OpDef:
   regions: int = 0
 
 
-# Wire IDs 0..40 must stay stable for SLR1 binary compatibility.
+# Wire IDs 0..41 must stay stable for SLR1 binary compatibility.
 # Reduce and Copy are lowered away by lower_to_core and forbidden in Core.
 OPS: Tuple[OpDef, ...] = (
     OpDef(0, "Const", "CONST", ALL_STAGES, ("Pure",), 0, 0, 1, 1),
@@ -92,6 +92,14 @@ OPS: Tuple[OpDef, ...] = (
     OpDef(38, "Copy", "COPY", PRE_CORE_STAGES, ("Pure",), 1, 1, 1, 1),
     OpDef(39, "CheckIndex", "CHECK_INDEX", ALL_STAGES, ("MayThrow",), 1, 1, 1, 1),
     OpDef(40, "DotRun", "DOT_RUN", ALL_STAGES, ("Pure", "PassesPointers"), 4, 4, 1, 1),
+    # A call of a function with a custom pullback (@vjp). Inputs: the m
+    # differentiable arguments (aux = m), then the q primal results, which
+    # the parent computes inline. Outputs: q values equal to those results.
+    # Region 0 is the pullback, with one argument per output (its adjoint)
+    # and a Yield of one adjoint per differentiable argument. Not Pure:
+    # calls of different functions on equal inputs must stay apart.
+    # build_reverse_ad replaces it, so it never reaches PostAD or Core.
+    OpDef(41, "CustomVjp", "CUSTOM_VJP", ("High",), ("HasRegions",), 2, None, 1, None, regions=1),
 )
 
 # Sub-op enumerations: (id, C++ name, Rust const name).

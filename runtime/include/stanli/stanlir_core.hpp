@@ -5,6 +5,8 @@
 
 #include <stanli/stanlir.hpp>
 
+#include <vector>
+
 namespace stanli {
 namespace ir {
 
@@ -15,7 +17,19 @@ inline bool op_is_pinned(const Op& op) {
   return (op.flags & (kEffect | kMayThrow | kKeepUnread)) != 0;
 }
 
+// What CustomVjp `op` computes without a reverse sweep: one new Copy of each
+// primal result (inputs aux, aux + 1, ...) into the matching output. The
+// ops are returned for the caller to place where `op` was.
+std::vector<OpId> custom_vjp_forward(Module& m, const Op& op);
+
+// Replaces each CustomVjp in the regions under `root`, nested ones
+// included, with custom_vjp_forward's copies, dropping its pullback.
+void strip_custom_vjps(Module& m, RegionId root);
+
 // Lowers every function in `m` to IrStage::Core:
+//  - Replaces each CustomVjp with copies of its primal results
+//    (strip_custom_vjps); a function that a reverse sweep differentiates
+//    has none left by then.
 //  - Rewrites OpKind::Copy -> OpKind::Reshape.
 //  - Rewrites OpKind::Reduce -> OpKind::CallKernel (Forward) invoking the
 //    single-source C++ reduce_row_value kernel.

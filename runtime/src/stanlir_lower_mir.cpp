@@ -990,6 +990,15 @@ class Lowerer {
   Val indexed(const mir::Expr& e);
   Val call(const mir::Expr& e);
   Val user_call(const mir::Expr& e, const mir::FunDef& f, bool void_call);
+  // A call of a function with `@vjp(g)`: the primal's values, and a
+  // CustomVjp whose pullback is g's body. Null when f has no pullback here
+  // (no differentiable argument is a var, or write_array).
+  std::optional<Val> custom_vjp_call(const mir::FunDef& f,
+                                     const std::vector<Val>& args,
+                                     const std::vector<bool>& vars,
+                                     bool propto);
+  // How many pullbacks enclose the lowering: one copies no other.
+  int pullback_depth_ = 0;
   bool autodiff(const mir::Expr& e) const;
   // Whether any argument of the call is autodiff.
   bool any_autodiff(const mir::Expr& call) const;
@@ -6376,11 +6385,138 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
     }
   }
   pending_formal_exprs_ = std::move(formal_exprs);
-  const std::optional<Val> out =
-      function_body(f, args, vars, frame().propto && mir::inherits_propto(e));
+  const bool propto = frame().propto && mir::inherits_propto(e);
+  std::optional<Val> out = custom_vjp_call(f, args, vars, propto);
+  if (!out) out = function_body(f, args, vars, propto);
   if (void_call) return known_scalar(0, true);
   if (!out) refuse(f.name + " returned no value");
   return *out;
+}
+
+std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
+                                            const std::vector<Val>& args,
+                                            const std::vector<bool>& vars,
+                                            bool propto) {
+  const std::string* g_name = f.vjp_fn();
+  if (g_name == nullptr || opts.in_write_array || pullback_depth_ > 0 ||
+      m_.functions[fn_].role == FunctionRole::Callback || f.results.empty())
+    return std::nullopt;
+  // stanc3's rule: the arguments that are neither data nor integers take
+  // an adjoint, and g returns one per such argument, in order.
+  std::vector<size_t> diff;
+  bool any_var = false;
+  for (size_t k = 0; k < f.arg_views.size(); ++k) {
+    if (f.arg_data_only[k] || f.arg_views[k].leaf == mir::UnsizedLeaf::Int)
+      continue;
+    diff.push_back(k);
+    any_var = any_var || vars[k];
+  }
+  if (!any_var) return std::nullopt;
+  std::vector<mir::UnsizedView> g_views = f.arg_views;
+  g_views.insert(g_views.end(), f.results.begin(), f.results.end());
+  g_views.insert(g_views.end(), f.results.begin(), f.results.end());
+  const mir::FunDef* g = nullptr;
+  for (const auto& [key, def] : *funs_) {
+    if (def->name != *g_name || def->arg_views.size() != g_views.size())
+      continue;
+    bool same = true;
+    for (size_t k = 0; same && k < g_views.size(); ++k)
+      same = def->arg_views[k].depth == g_views[k].depth &&
+             def->arg_views[k].leaf == g_views[k].leaf;
+    if (same) g = def;
+  }
+  if (g == nullptr || g->results.size() != diff.size())
+    refuse(f.name + ": no definition of its @vjp function " + *g_name +
+           " takes these argument types");
+
+  // The primal, inline: its values, which the model reads, and no
+  // derivative (the CustomVjp's activity starts at its arguments).
+  pending_formal_exprs_.clear();
+  const std::optional<Val> primal = function_body(f, args, vars, propto);
+  std::vector<Val> z = f.results.size() > 1 ? results_ : std::vector<Val>{};
+  if (f.results.size() == 1) {
+    if (!primal) refuse(f.name + " returned no value");
+    z.push_back(*primal);
+  }
+  std::vector<ValueId> zv;
+  for (const Val& v : z) {
+    if (v.is_int) refuse(f.name + ": @vjp of an integer result");
+    zv.push_back(materialize(v));
+  }
+
+  // The pullback: g(args..., z..., dy...) over the outputs' adjoints, as
+  // plain values.
+  const RegionId parent = b_.current_region();
+  const RegionId pr{(uint32_t)m_.regions.size()};
+  m_.regions.emplace_back();
+  std::vector<Val> g_args = args;
+  for (const Val& v : z) {
+    Val c = v;
+    c.known = false;
+    c.kv.clear();
+    c.v = materialize(v);
+    g_args.push_back(c);
+  }
+  for (size_t k = 0; k < z.size(); ++k) {
+    Type t = m_.type(zv[k]);
+    t.flags = 0;
+    const ValueId dy = b_.new_value(t);
+    m_.region(pr).args.push_back(dy);
+    Val d = z[k];
+    d.known = false;
+    d.kv.clear();
+    d.v = dy;
+    g_args.push_back(d);
+  }
+  b_.set_region(pr);
+  ++pullback_depth_;
+  pending_formal_exprs_.clear();
+  const std::optional<Val> g_out =
+      function_body(*g, g_args, std::vector<bool>(g_args.size(), false), false);
+  --pullback_depth_;
+  std::vector<Val> dx = g->results.size() > 1 ? results_ : std::vector<Val>{};
+  if (g->results.size() == 1) {
+    if (!g_out) refuse(*g_name + " returned no value");
+    dx.push_back(*g_out);
+  }
+  std::vector<ValueId> dxv;
+  for (const Val& v : dx) dxv.push_back(materialize(v));
+  b_.emit(OpKind::Yield, 0, dxv, {});
+  b_.set_region(parent);
+  // The reverse sweep runs the pullback once for each gradient: it may
+  // compute, and nothing else.
+  std::vector<RegionId> stack{pr};
+  while (!stack.empty()) {
+    const RegionId cur = stack.back();
+    stack.pop_back();
+    for (OpId oi : m_.region(cur).ops) {
+      const Op op = m_.op(oi);
+      if (op_traits(op.kind).traits & kTraitSideEffect)
+        refuse(*g_name + ", the @vjp function of " + f.name + ", may " +
+               (op.kind == OpKind::Print ? "print" : "raise an error") +
+               " for this model's data, and a pullback cannot");
+      for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+    }
+  }
+
+  std::vector<ValueId> ins;
+  for (size_t k : diff) ins.push_back(materialize(args[k]));
+  ins.insert(ins.end(), zv.begin(), zv.end());
+  std::vector<ValueId> outs;
+  std::vector<Val> ys;
+  for (size_t k = 0; k < z.size(); ++k) {
+    Type t = m_.type(zv[k]);
+    t.flags = kStaticVar;
+    outs.push_back(b_.new_value(t));
+    Val y = z[k];
+    y.known = false;
+    y.kv.clear();
+    y.v = outs.back();
+    ys.push_back(y);
+  }
+  b_.emit(OpKind::CustomVjp, 0, ins, outs, (uint32_t)diff.size(), 0, 0, 1, pr);
+  if (f.results.size() > 1) results_ = ys;
+  return ys.front();
 }
 
 std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
@@ -9271,6 +9407,7 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
         case OpKind::AdjZero:
         case OpKind::AdjRead:
         case OpKind::DotRun:
+        case OpKind::CustomVjp:
         case OpKind::Count_:
           return no("op kind " + std::to_string((int)op.kind));
       }

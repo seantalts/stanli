@@ -664,6 +664,7 @@ class IrGlmFuser {
         return op.n_in == 1 && ival(m_.in(op, 0), iv, n, out, depth + 1);
       case OpKind::Copy:
       case OpKind::DotRun:
+      case OpKind::CustomVjp:
       case OpKind::Count_:
         return false;
     }
@@ -968,6 +969,7 @@ class IrGlmFuser {
         case OpKind::Copy:
         case OpKind::CheckIndex:
         case OpKind::DotRun:
+        case OpKind::CustomVjp:
         case OpKind::Count_:
           return false;
       }

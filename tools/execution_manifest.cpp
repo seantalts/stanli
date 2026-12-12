@@ -30,7 +30,6 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <iterator>
 #include <sstream>
 #include <string>
 
@@ -60,20 +59,6 @@ std::string type_text(const stanli::ir::Type& t) {
   return o.str();
 }
 
-// OpKind's names, in enum order.
-constexpr const char* kOpKindNames[] = {
-    "Const",        "Arg",         "Unary",       "Binary",      "Ternary",
-    "Cmp",          "Select",      "Cast",        "Extract",     "Insert",
-    "Gather",       "ScatterAdd",  "Broadcast",   "Reshape",     "Concat",
-    "Reduce",       "CallKernel",  "For",         "While",       "If",
-    "Yield",        "TargetAdd",   "Reject",      "FatalError",  "Print",
-    "Rng",          "TapePushF64", "TapePopF64",  "TapePushBit", "TapePopBit",
-    "TapePushTrip", "TapePopTrip", "TapeReadF64", "TapeReadBit", "TapeReadTrip",
-    "AdjAccum",     "AdjZero",     "AdjRead",     "Copy",        "CheckIndex",
-    "DotRun"};
-static_assert(std::size(kOpKindNames) == (size_t)stanli::ir::OpKind::Count_,
-              "kOpKindNames must name every OpKind");
-
 void print_region(std::ostringstream& o, const stanli::ir::Module& m,
                   stanli::ir::RegionId region, int depth) {
   using namespace stanli::ir;
@@ -89,7 +74,7 @@ void print_region(std::ostringstream& o, const stanli::ir::Module& m,
       const ValueId v = m.out(op, k);
       o << " %" << v.v << ":" << type_text(m.type(v));
     }
-    o << " = " << kOpKindNames[(size_t)op.kind] << "." << op.sub
+    o << " = " << stanli::ir::op_kind_name(op.kind) << "." << op.sub
       << " law=" << (int)op.law << " flags=" << (int)op.flags
       << " aux=" << op.aux;
     if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng)

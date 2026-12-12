@@ -1066,6 +1066,8 @@ class Exec {
     }
     case OpKind::Copy:
       throw std::logic_error("StanLIR: non-Core op Copy must be lowered");
+    case OpKind::CustomVjp:
+      throw std::logic_error("StanLIR: non-Core op CustomVjp must be lowered");
     case OpKind::Concat: {
       double* yv = V(out(op));
       for (int k = 0; k < op.n_in; ++k) {

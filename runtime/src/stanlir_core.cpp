@@ -89,7 +89,51 @@ struct BwdKeyHash {
 
 }  // namespace
 
+std::vector<OpId> custom_vjp_forward(Module& m, const Op& op) {
+  std::vector<OpId> copies;
+  for (int k = 0; k < op.n_out; ++k) {
+    Op copy;
+    copy.kind = OpKind::Copy;
+    copy.n_in = 1;
+    copy.n_out = 1;
+    const ValueId from = m.in(op, static_cast<int>(op.aux) + k);
+    const ValueId to = m.out(op, k);
+    copy.first_in = static_cast<uint32_t>(m.operands.size());
+    m.operands.push_back(from);
+    copy.first_out = static_cast<uint32_t>(m.operands.size());
+    m.operands.push_back(to);
+    copies.push_back(m.add_op(copy));
+  }
+  return copies;
+}
+
+void strip_custom_vjps(Module& m, RegionId root) {
+  std::vector<RegionId> stack{root};
+  while (!stack.empty()) {
+    const RegionId r = stack.back();
+    stack.pop_back();
+    const std::vector<OpId> ops = m.region(r).ops;
+    std::vector<OpId> kept;
+    bool stripped = false;
+    for (OpId oi : ops) {
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::CustomVjp) {
+        kept.push_back(oi);
+        for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+        continue;
+      }
+      stripped = true;
+      for (OpId copy : custom_vjp_forward(m, op)) kept.push_back(copy);
+    }
+    if (stripped) m.region(r).ops = std::move(kept);
+  }
+}
+
 void lower_to_core(Module& m) {
+  for (const Function& f : m.functions)
+    if (f.body.valid() && f.body.v < m.regions.size())
+      strip_custom_vjps(m, f.body);
+
   std::unordered_map<FwdKey, uint32_t, FwdKeyHash> fwd_sites;
   std::unordered_map<BwdKey, uint32_t, BwdKeyHash> bwd_sites;
 
@@ -268,6 +312,7 @@ void lower_to_core(Module& m) {
         case OpKind::AdjRead:
         case OpKind::CheckIndex:
         case OpKind::DotRun:
+        case OpKind::CustomVjp:  // stripped above
         case OpKind::Count_:
           break;
       }

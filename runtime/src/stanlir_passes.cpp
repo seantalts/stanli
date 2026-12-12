@@ -198,6 +198,13 @@ void derivative_edges(const Module& m, const vector<OpId>& ops, F&& edge_any) {
   for (OpId oi : ops) {
     const Op op = m.op(oi);
     switch (op.kind) {
+      case OpKind::CustomVjp:
+        // A derivative reaches the results from the differentiable
+        // arguments only, through the pullback; the primal results that
+        // the op passes on carry none.
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < (int)op.aux; ++j) edge(m.in(op, j), m.out(op, k));
+        break;
       case OpKind::For: {
         const Region& body = m.region(op, 0);
         const std::optional<Op> y = yield_of(m, body);
@@ -2640,6 +2647,7 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
       case OpKind::AdjRead:
       case OpKind::Copy:
       case OpKind::DotRun:
+      case OpKind::CustomVjp:
       case OpKind::Count_:
         break;
     }
@@ -3744,6 +3752,7 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
       case OpKind::Copy:
       case OpKind::CheckIndex:
       case OpKind::DotRun:
+      case OpKind::CustomVjp:
       case OpKind::Count_:
         break;
     }
@@ -3845,6 +3854,7 @@ int scalarize_uniform_constants(Module& m, uint32_t fn_idx, AnalysisCache& C) {
       case OpKind::Copy:
       case OpKind::CheckIndex:
       case OpKind::DotRun:
+      case OpKind::CustomVjp:
       case OpKind::Count_:
         continue;
     }
@@ -5561,6 +5571,8 @@ class Cse {
       case OpKind::Copy:
       case OpKind::CheckIndex:
       case OpKind::DotRun:
+      // Never reached: not pure, so no two of them merge.
+      case OpKind::CustomVjp:
       case OpKind::Count_:
         key.push_back(op.aux);
         break;
@@ -6350,6 +6362,7 @@ void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
             case OpKind::AdjRead:
             case OpKind::CheckIndex:
             case OpKind::DotRun:
+            case OpKind::CustomVjp:
             case OpKind::Count_:
               ok = false;
               break;
@@ -6609,6 +6622,7 @@ bool trip_values(const Module& m, const FnInfo& I, const Op& op, ValueId iv,
     case OpKind::Copy:
     case OpKind::CheckIndex:
     case OpKind::DotRun:
+    case OpKind::CustomVjp:
     case OpKind::Count_:
       return false;
   }
@@ -8860,6 +8874,7 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
       case OpKind::AdjRead:
       case OpKind::AdjAccum:
       case OpKind::CheckIndex:
+      case OpKind::CustomVjp:
       case OpKind::Count_:
         return false;
     }
@@ -9848,6 +9863,7 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
           case OpKind::Copy:
           case OpKind::CheckIndex:
           case OpKind::DotRun:
+          case OpKind::CustomVjp:
           case OpKind::Count_:
             return false;
         }
@@ -10157,6 +10173,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
         case OpKind::Copy:
         case OpKind::CheckIndex:
         case OpKind::DotRun:
+        case OpKind::CustomVjp:
         case OpKind::Count_:
           return false;
       }
@@ -10567,6 +10584,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
           case OpKind::Copy:
           case OpKind::CheckIndex:
           case OpKind::DotRun:
+          case OpKind::CustomVjp:
           case OpKind::Count_:
             return -1;
         }
@@ -11145,6 +11163,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
           case OpKind::AdjRead:
           case OpKind::Copy:
           case OpKind::DotRun:
+          case OpKind::CustomVjp:
           case OpKind::Count_:
             ok = false;
             break;
@@ -12083,6 +12102,7 @@ bool calls_checked_math(const Op& op) {
     case OpKind::Copy:
     case OpKind::CheckIndex:
     case OpKind::DotRun:
+    case OpKind::CustomVjp:
     case OpKind::Count_:
       return false;
   }
@@ -12170,6 +12190,7 @@ bool value_dependent_pullback(const Module& m, const Op& op) {
     case OpKind::Copy:
     case OpKind::CheckIndex:
     case OpKind::DotRun:
+    case OpKind::CustomVjp:
     case OpKind::Count_:
       return false;
   }
@@ -12856,6 +12877,7 @@ bool unit_partials(const Op& op) {
     case OpKind::AdjRead:
     case OpKind::CheckIndex:
     case OpKind::DotRun:
+    case OpKind::CustomVjp:
     case OpKind::Count_:
       return false;
   }

@@ -74,6 +74,15 @@ void StageMap::op(OpId oi, uint16_t depth) {
       return;
     case OpKind::Yield:
       return;
+    case OpKind::CustomVjp: {
+      // The pullback's arguments are the results' adjoints, new on every
+      // gradient (and every trip of the loops around the op).
+      const Region& pullback = m_.region(o, 0);
+      for (ValueId a : pullback.args)
+        set(a, Stage::Gradient, depth ? LoopLevel(depth - 1).through() : 0);
+      walk(o.region_id(0), depth);
+      break;
+    }
     case OpKind::Rng:
       // A draw differs on every call and on every trip of the loops around
       // it.
