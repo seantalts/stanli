@@ -18,6 +18,9 @@ concurrency:
 jobs:
   dev-setup:
     name: Dev setup (${{ matrix.os }})
+    permissions:
+      contents: read
+      actions: write
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
@@ -172,10 +175,16 @@ jobs:
         shell: pwsh
 
       - name: Save completed C++ compilation
+        id: save-ccache
         if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
           key: ${{ steps.ccache.outputs.cache-primary-key }}
 
       - name: Run the tests

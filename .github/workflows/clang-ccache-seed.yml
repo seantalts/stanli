@@ -47,6 +47,10 @@ env:
 jobs:
   seed:
     name: manylinux x86_64 Clang cache
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     # A manual dispatch on another ref is useful for syntax inspection but
     # must not publish a cache that looks like the trusted main seed.
     if: github.ref == 'refs/heads/main'
@@ -163,10 +167,16 @@ jobs:
           ccache -s
 
       - name: Save the completed PR compiler cache
+        id: save-ccache
         if: steps.compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
       # ccache entries are content-addressed, so objects from an unfinished
@@ -205,10 +215,16 @@ jobs:
           ccache -s
 
       - name: Save the completed oracle compiler cache
+        id: save-oracle-ccache
         if: steps.oracle-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache-oracle
+          key: ${{ steps.oracle-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-oracle-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
           key: ${{ steps.oracle-cache.outputs.cache-primary-key }}
 
       - name: Save the partial oracle compiler cache
@@ -222,6 +238,10 @@ jobs:
 
   seed-asan:
     name: ubuntu x86_64 Clang ASan+UBSan cache
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -271,6 +291,8 @@ jobs:
           sudo mkswap /mnt/swapfile-asan
           sudo swapon /mnt/swapfile-asan
 
+      - name: Snapshot main's compiler cache
+        run: python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-seed-asan.snapshot"
       - name: Compile the san_pr object graph under ASan+UBSan
         id: build-asan
         timeout-minutes: 45
@@ -293,11 +315,25 @@ jobs:
             stanli_tbb_stub
           ccache -s
 
+      # This build is a subset of the wheels asan job, but in recent main
+      # runs it saved the shared key first, so the wheels asan job saved
+      # nothing. Most hits of the other readers come from these files.
+      - name: Trim the compiler cache to the files this build used
+        if: steps.asan-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-seed-asan.snapshot"
+          CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
       - name: Save the completed ASan compiler cache
+        id: save-ccache
         if: steps.asan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache
+          key: ${{ steps.asan-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
           key: ${{ steps.asan-cache.outputs.cache-primary-key }}
 
       - name: Save the partial ASan compiler cache

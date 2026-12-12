@@ -1,0 +1,60 @@
+name: Delete superseded cache entries
+description: >-
+  After a job saves a cache on main, delete the older entries of the same
+  key family and version on main, with the family rule of
+  tools/prune_caches.py. Without this, the old and new entries both count
+  toward the 10 GB limit until the prune caches workflow runs. The job needs
+  the actions write permission.
+inputs:
+  key:
+    description: The key that the job just saved.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Delete superseded cache entries
+      if: github.ref == 'refs/heads/main'
+      uses: actions/github-script@v7
+      env:
+        KEY: ${{ inputs.key }}
+      with:
+        script: |
+          const PARTIAL = /-partial-[0-9]+(?:-[0-9]+)?$/;
+          const HASH = /[-:][0-9a-f]{16,}$/;
+          const family = (key) => {
+            const base = key.replace(PARTIAL, '');
+            const stripped = base.replace(HASH, '');
+            return stripped === base ? null : stripped;
+          };
+          const key = process.env.KEY;
+          const name = family(key);
+          const ref = 'refs/heads/main';
+          if (name === null) {
+            core.info(`${key} has no hash suffix`);
+            return;
+          }
+          try {
+            const entries = (await github.paginate(
+              github.rest.actions.getActionsCacheList,
+              {...context.repo, key: name, ref, per_page: 100},
+            )).filter((item) => item.ref === ref && family(item.key) === name);
+            for (const saved of entries.filter((item) => item.key === key)) {
+              const created = Date.parse(saved.created_at);
+              for (const old of entries) {
+                if (old.version !== saved.version || Date.parse(old.created_at) >= created) {
+                  continue;
+                }
+                // As in tools/prune_caches.py: another job still reads it.
+                if (Date.parse(old.last_accessed_at) > created) {
+                  core.info(`keep ${old.id} (read after newer entry) ${old.key}`);
+                  continue;
+                }
+                await github.rest.actions.deleteActionsCacheById(
+                  {...context.repo, cache_id: old.id});
+                const size = (old.size_in_bytes / 1e6).toFixed(1);
+                core.info(`deleted ${old.id} ${size} MB ${old.key}`);
+              }
+            }
+          } catch (error) {
+            core.warning(`could not delete superseded entries of ${key}: ${error.message}`);
+          }

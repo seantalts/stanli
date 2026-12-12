@@ -113,6 +113,9 @@ ENTRIES = [
           "2026-11-17T00:00:00Z"),
     entry(43, f"windows-embed-payload-v1-2.5.2-5.5.2-{H1[:40]}-2026-47-{H2}",
           "2026-11-18T00:00:00Z"),
+    # The ASan job's partial keys also end in the run attempt.
+    entry(45, f"ccache-asan-{H3}-{H1}-partial-19876543210-1",
+          "2026-11-18T08:00:00Z"),
     # A branch entry that a run read within the last 3 hours stays.
     entry(44, f"ccache-asan-{H3}-{H2}", "2026-11-01T00:00:00Z",
           ref="refs/heads/feature", accessed="2026-11-18T09:30:00Z"),
@@ -142,10 +145,10 @@ class PrunePlanTest(unittest.TestCase):
     def test_deletes_exactly_the_superseded_and_dead_entries(self):
         deleted = {int(line.split()[1]) for line in self.plan().splitlines()
                    if line.startswith("delete ")}
-        self.assertEqual(deleted, {1, 13, 15, 19, 21, 22, 23, 25, 31, 42})
+        self.assertEqual(deleted, {1, 13, 15, 19, 21, 22, 23, 25, 31, 42, 45})
 
     def test_reports_the_total_freed(self):
-        self.assertIn("would free 212.0 MB", self.plan())
+        self.assertIn("would free 257.0 MB", self.plan())
 
 
 if __name__ == "__main__":

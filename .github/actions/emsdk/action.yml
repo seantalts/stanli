@@ -1,0 +1,25 @@
+name: Install emsdk
+description: >-
+  Install an Emscripten SDK release at a fixed path. em++ passes the SDK's
+  include directories on every compile command line, so a path that changes
+  between runs gives ccache a new key for every object. The install takes
+  about 25 seconds, which does not justify a 450 MB cache entry.
+inputs:
+  version:
+    description: The Emscripten SDK release, such as 6.0.6.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install emsdk
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        dir="$HOME/emsdk"
+        tools/with_retry.sh git clone -q --depth 1 https://github.com/emscripten-core/emsdk.git "$dir"
+        tools/with_retry.sh "$dir/emsdk" install "$VERSION"
+        "$dir/emsdk" activate "$VERSION"
+        source "$dir/emsdk_env.sh"
+        { echo "$dir"; echo "$dir/upstream/emscripten"; } >> "$GITHUB_PATH"
+        { echo "EMSDK=$EMSDK"; echo "EMSDK_NODE=$EMSDK_NODE"; } >> "$GITHUB_ENV"

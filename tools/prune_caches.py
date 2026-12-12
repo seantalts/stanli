@@ -13,11 +13,13 @@ branch, which only a later run on the same branch can read, and GitHub
 deletes the branch when its pull request merges.
 
 A family is the key without its trailing hex hash, which follows a `-` or a
-`:`, and without the seed's `-partial-<run id>` suffix. Keys without such a
-hash are never deleted. Within one ref (main or one pull request), an
-entry is kept when it is less than 30 minutes old, when a job read it after
-a newer family member existed (two jobs share the prefix), or when its
-version differs from the newest member's (a different set of paths).
+`:`, and without a `-partial-<run id>` or `-partial-<run id>-<attempt>`
+suffix. Keys without such a hash are never deleted. Within one ref (main
+or one pull request), an entry is kept when it is less than 30 minutes
+old, when a job read it after a newer family member existed (two jobs
+share the prefix), or when its version differs from the newest member's
+(a different set of paths). .github/actions/drop-superseded-caches applies
+the same rule right after a job saves on main.
 """
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -30,7 +32,8 @@ import sys
 MAIN = "refs/heads/main"
 GRACE = timedelta(minutes=30)
 BRANCH_IDLE = timedelta(hours=3)
-PARTIAL = re.compile(r"-partial-[0-9]+$")
+# The seed ends partial keys in a run id, the ASan job in a run id and attempt.
+PARTIAL = re.compile(r"-partial-[0-9]+(?:-[0-9]+)?$")
 # setup-msys2 writes a colon before its hash (`...-files:<hash>`).
 HASH = re.compile(r"[-:][0-9a-f]{16,}$")
 PULL = re.compile(r"^refs/pull/([0-9]+)/merge$")
