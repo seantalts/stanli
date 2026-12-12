@@ -8643,137 +8643,7 @@ LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
   return unrolled.ok ? unrolled : r;
 }
 
-// stanlir_passes.cpp: a long Gather of an active real
-// container at constant in-range indices becomes a call of OP_GATHER.
-int pass_gather_kernels(Module& m, uint32_t fn_idx);
-
 namespace {
-
-// The passes of a whole-model program, on its plain function before AD.
-void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
-                      bool forward_only) {
-  if (!passes.enabled) return;
-  const auto stage = [&](const char* name) {
-    assert_function_valid(m, FuncId{fn}, IrStage::High, name);
-    if (passes.after_stage) passes.after_stage(name, m, fn);
-  };
-  stage("lower");
-  PassOptions opt;
-  opt.cse_regroup = passes.cse_regroup;
-  int64_t hoist_table_bytes = 0;
-  int64_t hoist_eval_ops = 0;
-  if (!forward_only) {
-    pass_loop_data_tables(m, fn, opt);
-    stage("loop_data_tables");
-    if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
-                                      &hoist_eval_ops) > 0) {
-      stage("loop_data_hoist_and_spec");
-      pass_loop_data_tables(m, fn, opt);
-      stage("loop_data_tables_post_hoist");
-    }
-  }
-  // A forward-only program runs once per draw, which does not repay the
-  // preparation time and code size of copying loops.
-  opt.unswitch = !forward_only;
-  // An unrolled loop of scalar density calls becomes one vector call
-  // before the other passes merge or hoist parts of its trips.
-  if (!forward_only) {
-    pass_reroll_densities(m, fn);
-    stage("reroll_densities");
-  }
-  run_stanlir_passes(m, fn, opt);
-  stage("stanlir_passes");
-  if (forward_only) {
-    pass_fuse_run_dots(m, fn, false);
-    stage("fuse_run_dots");
-    return;
-  }
-  if (pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops) > 0) {
-    stage("fold_loop_target_terms");
-  }
-  // An unrolled loop of scalar density calls adds its terms as the vector
-  // call that the graph engine rerolled it into did.
-  pass_sum_density_runs(m, fn);
-  stage("sum_density_runs");
-  // Before the GLM fusion, which then sees the whole-container ops of a
-  // vectorized loop (mu[n] += r[J[n]] * Z[n]) as it sees those that the
-  // compiler vectorized.
-  if (passes.vectorize_for_interp) {
-    pass_vectorize_for_interp(m, fn, nullptr);
-    stage("vectorize_for_interp");
-  }
-  // The rows that pass_reroll_densities and the loop vectorizer batch from
-  // the trips of a rating scale or partial credit model.
-  const FuseGlmOptions glm = fuse_glm_options_from_env();
-  if (glm.enabled) {
-    pass_fuse_categorical_glm(m, fn);
-    stage("fuse_categorical_glm");
-    pass_fuse_glm_gather(m, fn, glm);
-    stage("fuse_glm_gather");
-  }
-  pass_fuse_run_dots(m, fn, true);
-  stage("fuse_run_dots");
-  JitPolicy jit_pol;
-  jit_pol.apply_env();
-  // When the Cranelift JIT is unavailable at runtime (no-JIT builds, WASM, or
-  // processes that cannot map executable memory), keep vectorized (N > 1)
-  // stdlib densities as AOT-compiled C++ SIMD kernel calls rather than
-  // expanding them into interpreted kForBlock loops. Under
-  // STANLI_DISABLE_JIT=1 (JitMode::Off) in a JIT-compiled build, avoid probing
-  // executable memory (preserving a probe-free opt-out for seccomp) while
-  // keeping the same IR as JIT-on so check_jit_bits verifies exact
-  // interpreter-vs-JIT bit parity.
-  opt.inline_vec_stdlib =
-      jit_compiled_in() && (jit_pol.mode == JitMode::Off || jit_available());
-  const int n_inlined = pass_inline_stdlib_densities(m, fn, opt);
-  stage("inline_stdlib_densities");
-  if (n_inlined > 0) {
-    if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
-                                      &hoist_eval_ops) > 0) {
-      stage("loop_data_hoist_and_spec_post_stdlib");
-    }
-    pass_const_fold_and_licm(m, fn, opt);
-    pass_dce_and_cleanup(m, fn);
-    stage("licm_post_stdlib_hoist");
-    if (pass_partition_data_select_loops(m, fn, opt) > 0) {
-      stage("partition_data_select_loops");
-      pass_cse(m, fn, opt);
-      pass_dce_and_cleanup(m, fn);
-      stage("cse_post_partition");
-    }
-  }
-  const int n_fused = pass_fuse_elementwise_into_loops(m, fn, opt);
-  if (n_fused > 0) {
-    stage("fuse_elementwise_into_loops");
-    if (opt.const_fold || opt.licm) pass_const_fold_and_licm(m, fn, opt);
-    if (opt.cse) pass_cse(m, fn, opt);
-    pass_dce_and_cleanup(m, fn);
-    stage("cleanup_post_fuse_elementwise");
-  }
-  if (n_inlined > 0 || n_fused > 0) {
-    if (pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops) > 0) {
-      stage("fold_loop_target_terms_post_stdlib");
-      pass_dce_and_cleanup(m, fn);
-    }
-  }
-  if (pass_guard_inv_target_loops(m, fn) > 0) {
-    stage("guard_inv_target_loops");
-    pass_dce_and_cleanup(m, fn);
-  }
-  if (pass_hoist_loop_inv_div(m, fn) > 0) {
-    stage("hoist_loop_inv_div");
-    pass_dce_and_cleanup(m, fn);
-  }
-  if (pass_hoist_unary_past_gather(m, fn) > 0) {
-    stage("hoist_unary_past_gather");
-  }
-  if (pass_lower_pow_int(m, fn) > 0) {
-    pass_dce_and_cleanup(m, fn);
-    stage("lower_pow_int");
-  }
-  pass_gather_kernels(m, fn);
-  stage("gather_kernels");
-}
 
 LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                                const std::vector<Val>& args,
@@ -8830,7 +8700,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
         refuse("callback changes target/Jacobian state");
       L.builder().set_results({L.materialize(*out)});
       mark_unread_ops(*m, L.fn_, false);
-      run_model_passes(*m, L.fn_, chunk_passes, false);
+      run_model_pipeline(*m, L.fn_, chunk_passes, false, false);
       auto p = finish_program(m, L.fn_, true, false);
       p->kind = ProgramKind::Function;
       p->ins = std::move(ins);
@@ -8957,10 +8827,7 @@ LowerResult lower_model_once(
     // Before any pass: the ops that nothing reads now are the model's own,
     // which Stan evaluates; a pass may later leave its own ops unread.
     mark_unread_ops(*m, L.fn_, wa);
-    run_model_passes(*m, L.fn_, passes, wa);
-    if (!wa && passes.enabled) {
-      pass_outline_parfor_loops(*m, L.fn_);
-    }
+    run_model_pipeline(*m, L.fn_, passes, wa, !wa);
     auto p = finish_program(m, L.fn_, !wa, false, true, !wa);
     if (wa) p->wa_fn = L.fn_;
     p->kind = ProgramKind::Island;

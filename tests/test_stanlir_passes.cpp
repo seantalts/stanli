@@ -21,6 +21,7 @@
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
+#include "../runtime/src/stanlir_passes_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -38,11 +39,6 @@
 
 using namespace stanli;
 using namespace stanli::ir;
-
-// stanlir_passes.cpp; run_model_passes calls it last.
-namespace stanli::ir {
-int pass_gather_kernels(Module& m, uint32_t fn_idx);
-}
 
 namespace {
 
@@ -10204,6 +10200,229 @@ void test_licm_reject_hoisting() {
   }
 }
 
+// The same proof under every pass: log1m(x) in the arm of If(x <= 1), alone
+// and inside a loop that runs zero or two times. Whatever the passes move,
+// x = 2 must not throw where the program did not.
+void test_domain_proof_scope_all_passes() {
+  for (int shape = 0; shape < 3; ++shape) {
+    const std::string what = "domain scope, shape " + std::to_string(shape);
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::scalar(), true, false);
+      const ValueId theta = b.param(Type::scalar());
+      const auto guarded = [&] {
+        b.if_else(
+            b.cmp(CmpOp::Le, x, b.constant(1.0)),
+            [&] {
+              Type lt = Type::scalar(Elem::F64);
+              lt.flags = kStaticVar;
+              const ValueId lm =
+                  b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {x}, lt, 0u,
+                          0u, kMayThrow);
+              b.target_add(b.binary(BinaryOp::Mul, lm, theta));
+              return std::vector<ValueId>{};
+            },
+            [&] { return std::vector<ValueId>{}; });
+      };
+      if (shape == 0) {
+        guarded();
+      } else {
+        b.for_loop(i32(b, 1), i32(b, shape == 1 ? 0 : 2), {},
+                   [&](ValueId, const std::vector<ValueId>&) {
+                     guarded();
+                     return std::vector<ValueId>{};
+                   });
+      }
+      b.target_add(theta);
+    });
+    Prog after = before;
+    run_stanlir_passes(after.m, after.fn, PassOptions{});
+    check_parity(what, before, after, {{2.0, 0.5}, {0.25, 0.5}, {1.0, 0.5}},
+                 1e-15);
+    check_parity(what + " native", before, after,
+                 {{2.0, 0.5}, {0.25, 0.5}, {1.0, 0.5}}, 1e-15, true);
+  }
+}
+
+// ValueFacts joins elements into an interval over the numbers, with NaN and
+// Inf tracked apart.
+void test_value_facts_join() {
+  pass_detail::ValueFacts f;
+  f.known = f.not_nan = f.not_inf = true;
+  for (double x : {-2.0, 0.5, 3.0}) f.add(x);
+  expect_true("facts: interval", f.lo == -2.0 && f.hi == 3.0);
+  expect_true("facts: absolute values", f.min_abs == 0.5 && f.max_abs == 3.0);
+  expect_true("facts: finite and nonzero", f.finite() && f.neq_zero());
+  f.add(kNaN);
+  expect_true("facts: NaN leaves the interval",
+              !f.not_nan && f.not_inf && f.lo == -2.0 && f.hi == 3.0);
+  f.add(-kInf);
+  expect_true("facts: -Inf widens it", !f.not_inf && f.lo == -kInf);
+  f.add(0.0);
+  expect_true("facts: zero", !f.neq_zero() && !f.finite());
+  pass_detail::ValueFacts nan_only;
+  nan_only.known = nan_only.not_nan = nan_only.not_inf = true;
+  nan_only.add(kNaN);
+  expect_true("facts: no number gives an empty interval",
+              nan_only.lo > nan_only.hi);
+}
+
+// Two guards that each prove half of a fact prove it together: x >= 0 and
+// x != 0 give x > 0, so x <= 0 folds to false; not NaN and not Inf give
+// finite, so |x| == Inf folds to false. One guard alone folds nothing.
+void test_guards_meet() {
+  for (int which = 0; which < 4; ++which) {
+    const bool bound_goal = which < 2;
+    const bool both = which % 2 == 1;
+    const std::string what =
+        std::string(bound_goal ? "strict bound" : "finite") +
+        (both ? " from two guards" : " from one guard");
+    const auto reject_if = [](Builder& b, ValueId cond, const char* msg) {
+      b.if_else(
+          cond,
+          [&] {
+            b.reject(msg);
+            return std::vector<ValueId>{};
+          },
+          [&] { return std::vector<ValueId>{}; });
+    };
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::scalar());
+      ValueId probe;
+      if (bound_goal) {
+        reject_if(b, b.cmp(CmpOp::Lt, x, b.constant(0.0)), "x < 0");
+        if (both) reject_if(b, b.cmp(CmpOp::Eq, x, b.constant(0.0)), "x == 0");
+        probe = b.cmp(CmpOp::Le, x, b.constant(0.0));
+      } else {
+        reject_if(b, b.cmp(CmpOp::Ne, x, x), "x is NaN");
+        if (both)
+          reject_if(
+              b, b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, x), b.constant(kInf)),
+              "x is Inf");
+        probe = b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, x), b.constant(kInf));
+      }
+      b.target_add(b.select(probe, b.constant(1.0), x));
+    });
+    Prog after = before;
+    pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+    const int guards = (both ? 2 : 1);
+    expect_count(what + ": comparisons left", count(after, OpKind::Cmp),
+                 both ? guards : guards + 1);
+    check_parity(what, before, after, {{0.5}, {3.0}, {-1.0}, {0.0}}, 0.0);
+  }
+}
+
+// AnalysisCache builds the analyses once and keeps them until a pass
+// reports a change, or until the module grows without a report.
+void test_analysis_cache() {
+  Prog p = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    b.target_add(b.unary(UnaryOp::Exp, x));
+  });
+  pass_detail::AnalysisCache C(p.m, p.fn);
+  const size_t n_ops = C.info(false).ops.size();
+  C.info(false);
+  expect_count("cache: one build for two requests", (int)C.builds(), 1);
+  const ValueId x = p.m.functions[p.fn].params[0];
+  expect_true("cache: activity added to the cached analyses",
+              C.info(true).act(x));
+  expect_count("cache: activity costs no rebuild", (int)C.builds(), 1);
+  expect_count("cache: changed(0) keeps the analyses", C.changed(0), 0);
+  C.info(false);
+  expect_count("cache: still one build", (int)C.builds(), 1);
+  C.changed(2);
+  C.info(false);
+  expect_count("cache: a reported change rebuilds", (int)C.builds(), 2);
+  // An op appended to the body without a report: the module grew.
+  {
+    Type t = Type::scalar();
+    const ValueId y = pass_detail::add_value(p.m, t);
+    const OpId oi = pass_detail::add_op(p.m, OpKind::Unary,
+                                        (uint16_t)UnaryOp::Neg, {x}, {y});
+    std::vector<OpId>& body = p.m.region(p.m.functions[p.fn].body).ops;
+    body.insert(body.begin(), oi);
+  }
+  expect_count("cache: an unreported new op is seen",
+               (int)C.info(false).ops.size(), (int)n_ops + 1);
+  expect_count("cache: and rebuilt", (int)C.builds(), 3);
+  // An unreported change that keeps the sizes: only STANLI_VERIFY_IR sees
+  // it, and then the next request throws.
+  std::vector<OpId>& body = p.m.region(p.m.functions[p.fn].body).ops;
+  std::swap(body[0], body[1]);
+  bool threw = false;
+  try {
+    C.info(false);
+  } catch (const std::logic_error&) {
+    threw = true;
+  }
+  expect_true("cache: STANLI_VERIFY_IR catches an unreported change",
+              threw == verify_ir_enabled());
+}
+
+// A Reject guard in a loop proves log1m(x) cannot throw below it, and
+// prove_no_throw clears the op's kMayThrow. log1m still checks x <= 1 when it
+// runs, so the cleared flag holds only below the guard: LICM must not move
+// the op in front of a loop that runs zero times, where it would reject
+// x = 2 that the loop never reads. The same op behind a guard outside the
+// loop may move.
+void test_licm_keeps_proof_scope() {
+  for (bool guard_outside : {false, true}) {
+    const std::string what =
+        guard_outside ? "proof scope (outer guard)" : "proof scope";
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::scalar(), true, false);
+      const ValueId theta = b.param(Type::scalar());
+      const auto guard = [&] {
+        b.if_else(
+            b.cmp(CmpOp::Gt, x, b.constant(1.0)),
+            [&] {
+              b.reject("x > 1");
+              return std::vector<ValueId>{};
+            },
+            [&] { return std::vector<ValueId>{}; });
+      };
+      if (guard_outside) guard();
+      b.for_loop(
+          i32(b, 1), i32(b, 0), {}, [&](ValueId, const std::vector<ValueId>&) {
+            if (!guard_outside) guard();
+            Type lt = Type::scalar(Elem::F64);
+            lt.flags = kStaticVar;
+            const ValueId lm = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                       {x}, lt, 0u, 0u, kMayThrow);
+            b.target_add(b.binary(BinaryOp::Mul, lm, theta));
+            return std::vector<ValueId>{};
+          });
+      b.target_add(theta);
+    });
+    Prog after = before;
+    pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+    const auto loop = find_op(after, OpKind::For);
+    expect_true(what + ": loop exists", loop.has_value());
+    if (!loop) continue;
+    const int in_loop = count_in(after.m, loop->region_id(0), OpKind::Unary,
+                                 (int)UnaryOp::Log1m, true);
+    expect_count(what + ": log1m count",
+                 count(after, OpKind::Unary, (int)UnaryOp::Log1m), 1);
+    expect_count(what + ": log1m stays in the loop", in_loop,
+                 guard_outside ? 0 : 1);
+    bool cleared = false;
+    for (uint32_t k = 0; k < (uint32_t)after.m.num_ops(); ++k) {
+      const ir::Op op = after.m.op(OpId{k});
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log1m)
+        cleared = !(op.flags & kMayThrow);
+    }
+    expect_true(what + ": the guard proved log1m", cleared);
+    if (guard_outside) continue;
+    for (bool jit : {false, true}) {
+      auto cb = compile(before, jit);
+      auto ca = compile(after, jit);
+      const Outcome ob = evaluate(*cb, {2.0, 0.5});
+      const Outcome oa = evaluate(*ca, {2.0, 0.5});
+      expect_true(what + ": x = 2 does not throw", !ob.threw && !oa.threw);
+      expect_true(what + ": same target", ob.lp == oa.lp);
+    }
+  }
+}
+
 void test_hoist_unary_past_gather() {
   // 1. Full coverage (U == nx): OP_LOGV(Gather(x, idx)) -> Gather(OP_LOGV(x),
   // idx)
@@ -14540,6 +14759,11 @@ int main() {
       {"vectorize_int_density_and_multi_target",
        test_vectorize_int_density_and_multi_target},
       {"licm_reject_hoisting", test_licm_reject_hoisting},
+      {"domain_proof_scope_all_passes", test_domain_proof_scope_all_passes},
+      {"value_facts_join", test_value_facts_join},
+      {"guards_meet", test_guards_meet},
+      {"analysis_cache", test_analysis_cache},
+      {"licm_keeps_proof_scope", test_licm_keeps_proof_scope},
       {"hoist_unary_past_gather", test_hoist_unary_past_gather},
       {"lower_pow_int", test_lower_pow_int},
       {"vectorize_strip_mine", test_vectorize_strip_mine},

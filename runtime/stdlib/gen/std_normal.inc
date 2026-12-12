@@ -78,17 +78,19 @@ struct std_normal_lpdf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v1 = ir::unary_value_of<(ir::UnaryOp)9>(0u, x[0]);
-    const double v3 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p-1, v1);
+    const double v3 = ir::unary_value_of<(ir::UnaryOp)9>(0u, x[0]);
+    const double v5 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p-1, v3);
     if constexpr (kGrad) {
-      double a3 = 0.0;
-      a3 += 1.0;
-      const double v5 = ir::binary_value_of<(ir::BinaryOp)2>(a3, -0x1.0000000000000p-1);
-      ir::unary_pullback_of<(ir::UnaryOp)9>(0u, x[0], v1, v5, g[0]);
+      double a5 = 0.0;
+      a5 += 1.0;
+      const double v7 = ir::binary_value_of<(ir::BinaryOp)2>(a5, -0x1.0000000000000p-1);
+      const double v9 = ir::binary_value_of<(ir::BinaryOp)2>(v7, 0x1.0000000000000p+1);
+      const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(v9, x[0]);
+      g[0] += v10;
     } else {
       (void)g;
     }
-    return v3;
+    return v5;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -114,17 +116,19 @@ struct std_normal_lpdf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v1 = ir::unary_value_of<(ir::UnaryOp)9>(0u, x[0]);
-    const double v5 = (-0x1.0000000000000p-1) * (v1) + (-0x1.d67f1c864beb5p-1);
+    const double v3 = ir::unary_value_of<(ir::UnaryOp)9>(0u, x[0]);
+    const double v6 = (-0x1.0000000000000p-1) * (v3) + (-0x1.d67f1c864beb5p-1);
     if constexpr (kGrad) {
-      double a5 = 0.0;
-      a5 += 1.0;
-      const double v7 = ir::binary_value_of<(ir::BinaryOp)2>(a5, -0x1.0000000000000p-1);
-      ir::unary_pullback_of<(ir::UnaryOp)9>(0u, x[0], v1, v7, g[0]);
+      double a6 = 0.0;
+      a6 += 1.0;
+      const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(a6, -0x1.0000000000000p-1);
+      const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(v8, 0x1.0000000000000p+1);
+      const double v11 = ir::binary_value_of<(ir::BinaryOp)2>(v10, x[0]);
+      g[0] += v11;
     } else {
       (void)g;
     }
-    return v5;
+    return v6;
   }
   template <bool kGrad>
   static void v1_block(const double* const* xb, const double* pre,
@@ -146,7 +150,7 @@ struct std_normal_lpdf_family {
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 2u:
         return 0u;
@@ -154,6 +158,10 @@ struct std_normal_lpdf_family {
         return 1u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

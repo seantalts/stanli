@@ -164,12 +164,13 @@ struct exponential_lccdf_family {
     const double v5 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[1]);
     const double v6 = ir::binary_value_of<(ir::BinaryOp)2>(v5, x[0]);
     if constexpr (kGrad) {
-      double sink = 0.0;
       double a6 = 0.0;
       a6 += 1.0;
       const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(a6, x[0]);
-      ir::binary_pullback_of<(ir::BinaryOp)2>(0, v5, x[0], v6, a6, sink, g[0]);
-      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, x[1], v5, v8, g[1]);
+      const double v9 = ir::binary_value_of<(ir::BinaryOp)2>(a6, v5);
+      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8);
+      g[1] += v10;
+      g[0] += v9;
     } else {
       (void)g;
     }
@@ -195,12 +196,16 @@ struct exponential_lccdf_family {
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 1u:
         return 0u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

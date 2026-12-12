@@ -36,6 +36,7 @@
 #include <stan/math/prim/fun/lbeta.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -471,9 +472,32 @@ namespace wasm_math {
 #endif
 }
 
-[[gnu::noinline]] inline void block_lgamma(const double* in, double* out,
-                                           int nb) noexcept {
-  for (int i = 0; i < nb; ++i) out[i] = stan::math::lgamma(in[i]);
+inline const double* lgamma_int_table() noexcept {
+  static constexpr int kLgammaIntTableN = 513;
+  static const auto kLgammaIntTable = []() {
+    std::array<double, kLgammaIntTableN> t{};
+    t[0] = std::numeric_limits<double>::infinity();
+    for (int k = 1; k < kLgammaIntTableN; ++k)
+      t[(size_t)k] = stan::math::lgamma(static_cast<double>(k));
+    return t;
+  }();
+  return kLgammaIntTable.data();
+}
+
+inline void block_lgamma(const double* __restrict in, double* __restrict out,
+                         int nb) noexcept {
+  const double* __restrict tbl = lgamma_int_table();
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    if (__builtin_expect(x >= 1.0 && x < 512.0, 1)) {
+      const int k = static_cast<int>(x);
+      if (__builtin_expect(static_cast<double>(k) == x, 1)) {
+        out[i] = tbl[(size_t)k];
+        continue;
+      }
+    }
+    out[i] = stan::math::lgamma(x);
+  }
 }
 
 [[gnu::noinline]] inline void block_lbeta(const double* a, const double* b,
@@ -844,7 +868,7 @@ template <int K, int kI>
   };
   const unsigned all_scalar = (1u << K) - 1;
   unsigned scalars = all_scalar;
-  if (!mode.elementwise && N > 1) {
+  if (!mode.elementwise && N >= 8) {
     scalars = 0;
     for (int k = 0; k < K; ++k) scalars |= (arg_len[k] == 1 ? 1u : 0u) << k;
   }
@@ -861,6 +885,152 @@ template <int K, int kI>
   if (mode.elementwise) {
     const int64_t M = ctx.out.len;
     double* connected = ctx.scratch + (int64_t)kR * M;
+    if (M >= 8) {
+      bool fast_ok = true;
+      if (run_checks) {
+        for (int c = 0; c < d.n_checks && fast_ok; ++c) {
+          const DensityCheckDesc& ch = d.checks[c];
+          int64_t len = 1;
+          for (int k = 0; k < K; ++k)
+            if ((ch.args >> k) & 1) len = arg_len[k] == 1 ? len : arg_len[k];
+          for (int k = 0; k < K; ++k)
+            if ((ch.args >> k) & 1 && arg_len[k] == 0) len = 0;
+          const bool bad =
+              len == 1 ? [&] {
+                for (int k = 0; k < K; ++k)
+                  if ((ch.args >> k) & 1) load_k(k, 0);
+                return ch.fails(x);
+              }()
+                       : any_block<K, kI>(ia, ra, ch.args, len, ch.fails_block);
+          if (bad) fast_ok = false;
+        }
+      }
+      if (fast_ok && had_keep && d.has_support) {
+        if (any_block<K, kI>(ia, ra, (1u << K) - 1, M, d.outside_support_block))
+          fast_ok = false;
+      }
+      if (fast_ok) {
+        if (!had_keep) {
+          std::fill(ctx.out.data, ctx.out.data + M, 0.0);
+          if (grad) {
+            std::fill(ctx.scratch, ctx.scratch + (int64_t)kR * M, 0.0);
+            std::fill(connected, connected + M, mode.active != 0 ? 1.0 : 0.0);
+          }
+          return;
+        }
+        unsigned ew_scalars = 0;
+        for (int k = 0; k < K; ++k)
+          ew_scalars |= (arg_len[k] == 1 ? 1u : 0u) << k;
+        unsigned ew_var = d.variant_fn(keep, ew_scalars);
+        const unsigned ew_once = d.call_variant_fn(keep, ew_scalars);
+        load(0);
+        double once_val = 0.0;
+        double once_g[K] = {};
+        bool has_once = (ew_once != d.none_variant);
+        if (has_once) {
+          once_val = grad ? d.element_grad(ew_once, x, pre, once_g, fam_active)
+                          : d.element_val(ew_once, x, pre, once_g, fam_active);
+          bool once_fin = std::isfinite(once_val);
+          if (grad && once_fin)
+            for (int r = 0; r < kR; ++r)
+              if (ra[r].len == 1 && ((fam_active >> (kI + r)) & 1) &&
+                  !std::isfinite(once_g[kI + r]))
+                once_fin = false;
+          if (!once_fin) {
+            has_once = false;
+            once_val = 0.0;
+            std::fill(once_g, once_g + K, 0.0);
+            ew_var = d.variant_fn(keep, (1u << K) - 1);
+          }
+        }
+        if (ew_var == d.none_variant) {
+          std::fill(ctx.out.data, ctx.out.data + M, once_val);
+          if (grad) {
+            for (int r = 0; r < kR; ++r) {
+              const double gv =
+                  ((fam_active >> (kI + r)) & 1) ? once_g[kI + r] : 0.0;
+              std::fill(ctx.scratch + (int64_t)r * M,
+                        ctx.scratch + (int64_t)r * M + M, gv);
+            }
+            std::fill(connected, connected + M, mode.active != 0 ? 1.0 : 0.0);
+          }
+          return;
+        }
+        const auto ew_loop = [&](auto G) {
+          constexpr bool kGrad = decltype(G)::value;
+          const unsigned v = d.fallback_fn(ew_var);
+          const BlockFn block = kGrad ? d.block_grad(v) : d.block_val(v);
+          alignas(64) double xbuf[K][kB];
+          alignas(64) double gb[K][kB];
+          alignas(64) double lpb[kB];
+          const double* xb[K];
+          for (int k = 0; k < kI; ++k)
+            if (ia[k].len == 1)
+              std::fill(xbuf[k], xbuf[k] + kB,
+                        static_cast<double>(ia[k].data[0]));
+          for (int r = 0; r < kR; ++r)
+            if (ra[r].len == 1)
+              std::fill(xbuf[kI + r], xbuf[kI + r] + kB, ra[r].data[0]);
+          const unsigned act = fam_active;
+          const double conn_v = mode.active != 0 ? 1.0 : 0.0;
+          for (int64_t n0 = 0; n0 < M; n0 += kB) {
+            const int m = (int)std::min<int64_t>(kB, M - n0);
+            const int nb = std::min(kB, (m + 3) & ~3);
+            for (int k = 0; k < kI; ++k) {
+              if (ia[k].len == 1) {
+                xb[k] = xbuf[k];
+              } else {
+                STANLI_LANES
+                for (int i = 0; i < m; ++i)
+                  xbuf[k][i] = static_cast<double>(ia[k].data[n0 + i]);
+                if (m < nb)
+                  std::fill(xbuf[k] + m, xbuf[k] + nb,
+                            static_cast<double>(ia[k].data[n0]));
+                xb[k] = xbuf[k];
+              }
+            }
+            for (int r = 0; r < kR; ++r) {
+              const int k = kI + r;
+              if (ra[r].len == 1) {
+                xb[k] = xbuf[k];
+              } else if (m == nb) {
+                xb[k] = ra[r].data + n0;
+              } else {
+                std::copy(ra[r].data + n0, ra[r].data + n0 + m, xbuf[k]);
+                std::fill(xbuf[k] + m, xbuf[k] + nb, ra[r].data[n0]);
+                xb[k] = xbuf[k];
+              }
+            }
+
+            block(xb, pre, lpb, gb, act, nb);
+            double* __restrict outp = ctx.out.data + n0;
+            if (has_once) {
+              STANLI_LANES
+              for (int i = 0; i < m; ++i) outp[i] = lpb[i] + once_val;
+            } else {
+              std::copy(lpb, lpb + m, outp);
+            }
+            if constexpr (kGrad) {
+              for (int r = 0; r < kR; ++r) {
+                double* __restrict sp = ctx.scratch + (int64_t)r * M + n0;
+                if (!((act >> (kI + r)) & 1)) {
+                  std::fill(sp, sp + m, 0.0);
+                } else if (has_once && once_g[kI + r] != 0.0) {
+                  const double og = once_g[kI + r];
+                  STANLI_LANES
+                  for (int i = 0; i < m; ++i) sp[i] = gb[kI + r][i] + og;
+                } else {
+                  std::copy(gb[kI + r], gb[kI + r] + m, sp);
+                }
+              }
+              std::fill(connected + n0, connected + n0 + m, conn_v);
+            }
+          }
+        };
+        grad ? ew_loop(std::true_type{}) : ew_loop(std::false_type{});
+        return;
+      }
+    }
     for (int64_t n = 0; n < M; ++n) {
       load(n);
       if (run_checks) d.check_scalar(x);
@@ -1081,27 +1251,50 @@ template <int K, int kI>
     if (outside) return no_gradient(kNegInf);
   }
   load(0);
+  unsigned run_variant = variant;
+  bool used_once = false;
   CompensatedSum lp, gs[kR > 0 ? kR : 1];
   if (once != d.none_variant) {
     std::fill(g, g + K, 0.0);
     const double v = grad ? d.element_grad(once, x, pre, g, fam_active)
                           : d.element_val(once, x, pre, g, fam_active);
-    lp.add((double)N * v);
-    if (grad)
+    const double nv = (double)N * v;
+    bool once_fin = std::isfinite(nv);
+    if (grad && once_fin)
       for (int r = 0; r < kR; ++r)
-        if (ra[r].len == 1) gs[r].add((double)N * g[kI + r]);
+        if (ra[r].len == 1 && ((fam_active >> (kI + r)) & 1) &&
+            !std::isfinite((double)N * g[kI + r]))
+          once_fin = false;
+    if (once_fin) {
+      used_once = true;
+      lp.add(nv);
+      if (grad)
+        for (int r = 0; r < kR; ++r)
+          if (ra[r].len == 1) gs[r].add((double)N * g[kI + r]);
+    } else {
+      // Non-finite scalar-only term or derivative (e.g. subnormal scale):
+      // evaluate all terms together without splitting.
+      run_variant = keep ? d.variant_fn(keep, all_scalar) : d.none_variant;
+    }
   }
-  if (variant == d.none_variant) {
+  if (run_variant == d.none_variant) {
     if (grad)
       for (int r = 0; r < kR; ++r)
         if (ra[r].len != 1)
           std::fill(ctx.scratch + off[r], ctx.scratch + off[r] + N, 0.0);
   }
-  const auto loop = [&](auto G) {
+  const auto loop = [&](auto G, unsigned start_v, bool allow_prologue,
+                        bool allow_retry) {
     constexpr bool kGrad = decltype(G)::value;
-    unsigned v = variant;
-    if (const PrologueFn p = kGrad ? d.prologue_grad(v) : d.prologue_val(v)) {
-      if (!p(x, pre)) v = d.fallback_fn(v);
+    unsigned v = start_v;
+    bool used_prologue = false;
+    if (allow_prologue) {
+      if (const PrologueFn p = kGrad ? d.prologue_grad(v) : d.prologue_val(v)) {
+        if (p(x, pre))
+          used_prologue = true;
+        else
+          v = d.fallback_fn(v);
+      }
     }
     const BlockFn block = kGrad ? d.block_grad(v) : d.block_val(v);
     alignas(64) double xbuf[K][kB];
@@ -1145,10 +1338,7 @@ template <int K, int kI>
           xb[k] = xbuf[k];
         }
       }
-      if constexpr (kGrad)
-        for (int r = 0; r < kR; ++r)
-          if ((act >> (kI + r)) & 1)
-            std::fill(gb[kI + r], gb[kI + r] + nb, 0.0);
+
       block(xb, pre, lpb, gb, act, nb);
       l.add(block_sum(lpb, m));
       if constexpr (kGrad) {
@@ -1161,11 +1351,52 @@ template <int K, int kI>
         }
       }
     }
+    if (allow_retry &&
+        ((used_prologue && v != d.fallback_fn(v)) || used_once)) {
+      bool ok = std::isfinite(l.value());
+      if constexpr (kGrad) {
+        if (ok) {
+          for (int r = 0; r < kR; ++r) {
+            if (!((act >> (kI + r)) & 1)) continue;
+            if (ra[r].len == 1) {
+              if (!std::isfinite(s[r].value())) {
+                ok = false;
+                break;
+              }
+            } else {
+              const double* p = ctx.scratch + off[r];
+              for (int64_t i = 0; i < N; ++i) {
+                if (!std::isfinite(p[i])) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (!ok) break;
+            }
+          }
+        }
+      }
+      if (!ok) return false;
+    }
     lp = l;
     for (int r = 0; r < kR; ++r) gs[r] = s[r];
+    return true;
   };
-  if (variant != d.none_variant)
-    grad ? loop(std::true_type{}) : loop(std::false_type{});
+  if (run_variant != d.none_variant) {
+    const bool ok = grad ? loop(std::true_type{}, run_variant, true, true)
+                         : loop(std::false_type{}, run_variant, true, true);
+    if (!ok) {
+      lp = CompensatedSum{};
+      for (int r = 0; r < kR; ++r) gs[r] = CompensatedSum{};
+      const unsigned fb =
+          used_once ? (keep ? d.variant_fn(keep, all_scalar) : d.none_variant)
+                    : d.fallback_fn(run_variant);
+      if (fb != d.none_variant) {
+        grad ? loop(std::true_type{}, fb, false, false)
+             : loop(std::false_type{}, fb, false, false);
+      }
+    }
+  }
   ctx.out.data[0] = lp.value();
   if (!grad) return;
   for (int r = 0; r < kR; ++r)

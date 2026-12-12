@@ -171,14 +171,34 @@ struct UserLists {
   }
 };
 
-struct ConstBoundsSummary {
-  bool valid = false;
+// What is known about every element of a value. [lo, hi] bounds the
+// non-NaN elements, and [min_abs, max_abs] their absolute values; an empty
+// interval (lo > hi) means no element is a number. not_nan and not_inf hold
+// for every element. Facts that hold only below a guard are proved at a
+// program point instead (prove_bound_at, prove_prop_at).
+struct ValueFacts {
+  bool known = false;  // false: nothing is known, and the rest is unset
   double lo = INFINITY;
   double hi = -INFINITY;
-  double abs_lo = INFINITY;
-  double abs_hi = 0.0;
-  bool all_finite = false;
-  bool no_nan = false;
+  double min_abs = INFINITY;
+  double max_abs = 0.0;
+  bool not_nan = false;
+  bool not_inf = false;
+
+  bool finite() const { return not_nan && not_inf; }
+  bool neq_zero() const { return min_abs > 0.0; }
+  // The join with one more element x.
+  void add(double x) {
+    if (std::isnan(x)) {
+      not_nan = false;
+      return;
+    }
+    if (std::isinf(x)) not_inf = false;
+    lo = std::min(lo, x);
+    hi = std::max(hi, x);
+    min_abs = std::min(min_abs, std::fabs(x));
+    max_abs = std::max(max_abs, std::fabs(x));
+  }
 };
 
 struct FnInfo {
@@ -194,7 +214,9 @@ struct FnInfo {
   std::vector<uint32_t> op_pos;
   std::vector<RegionId> regions;
   std::vector<OpId> ops;
-  mutable std::unordered_map<uint32_t, ConstBoundsSummary> const_bounds;
+  // value_facts, by value. AnalysisCache clears it for each pass, since a
+  // pass may read other data.
+  mutable std::unordered_map<uint32_t, ValueFacts> facts;
 
   OpId def(ValueId v) const {
     return v.v < def_op.size() ? def_op[v.v] : OpId{};
@@ -278,6 +300,50 @@ class FoldEvaluator {
 void apply_remap(Module& m, uint32_t fn_idx, const Remap& rm);
 int drop_ops(Module& m, uint32_t fn_idx, const std::vector<uint8_t>& drop);
 FnInfo analyze(const Module& m, uint32_t fn_idx, bool activity = true);
+
+// The analyses of one function, built when a pass first asks for them and
+// shared by the passes that follow until the IR changes. A pass reports how
+// many changes it made (changed); any change drops the analyses, and so does
+// a change in the number of ops, values, operands, regions or constants that
+// a pass forgot to count. Under STANLI_VERIFY_IR every reuse is checked
+// against a fresh analyze. Do not hold the FnInfo across a call that may
+// change the IR.
+class AnalysisCache {
+ public:
+  AnalysisCache(const Module& m, uint32_t fn_idx) : m_(m), fn_(fn_idx) {}
+  AnalysisCache(const AnalysisCache&) = delete;
+  AnalysisCache& operator=(const AnalysisCache&) = delete;
+
+  // With activity, FnInfo::act works too.
+  const FnInfo& info(bool activity);
+  // Returns n; drops the analyses when n > 0.
+  int changed(int n) {
+    if (n > 0) invalidate();
+    return n;
+  }
+  void invalidate() { info_.reset(); }
+  // How many times the FnInfo was built from scratch.
+  int64_t builds() const { return builds_; }
+
+ private:
+  struct Stamp {
+    size_t ops = 0, values = 0, operands = 0, regions = 0, pool = 0;
+    bool operator==(const Stamp& o) const {
+      return ops == o.ops && values == o.values && operands == o.operands &&
+             regions == o.regions && pool == o.pool;
+    }
+  };
+  Stamp stamp() const {
+    return {m_.num_ops(), m_.types.size(), m_.operands.size(),
+            m_.regions.size(), m_.pool.size()};
+  }
+
+  const Module& m_;
+  uint32_t fn_;
+  std::optional<FnInfo> info_;
+  Stamp at_;
+  int64_t builds_ = 0;
+};
 bool const_scalar(const Module& m, const FnInfo& I, ValueId v, double* x);
 bool for_bounds(const Module& m, const FnInfo& I, const Op& op, int64_t* lo,
                 int64_t* hi);
@@ -289,6 +355,9 @@ bool pure_kind(const Module& m, const Op& op);
 std::vector<ValueId> all_reads(const Module& m, const Op& op);
 int dead_code(Module& m, uint32_t fn_idx);
 int copy_propagate(Module& m, uint32_t fn_idx);
+// With a cache shared by the passes around them.
+int dead_code(Module& m, uint32_t fn_idx, AnalysisCache& C);
+int copy_propagate(Module& m, uint32_t fn_idx, AnalysisCache& C);
 bool rebind(const KernelSite& old, uint16_t opcode, uint8_t variant,
             const std::vector<int64_t>& in_len, int64_t out_len,
             KernelSite* out);
@@ -317,6 +386,13 @@ bool match_twosum_carried_loop(const Module& m, const FnInfo& I, const Op& loop,
                                ValueId* y_sum_out, ValueId* y_comp_out);
 int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats);
 bool calls_checked_math(const Op& op);
+// Whether op may throw when it runs at `at` instead of where it is: its
+// flags say so, or it checks a domain (Lbeta, Log1m, checked Log1p) that the
+// guards dominating `at` do not prove. A proof that cleared kMayThrow on such
+// an op holds only where the op was. hoist_root and hoist_to: as `at` will be
+// once hoist_root moves in front of hoist_to.
+bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
+                     OpId hoist_root = {}, OpId hoist_to = {});
 OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
 bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len);
 ValueId inline_const_i1(Builder& b, bool v);

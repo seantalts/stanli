@@ -735,6 +735,7 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_ad.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_passes.cpp
+  runtime/src/stanlir_pipeline.cpp
   runtime/src/stanlir_loop_tables.cpp
   runtime/src/stanlir_stdlib_inline.cpp
   runtime/src/stanlir_lower_mir.cpp

@@ -224,11 +224,14 @@ struct cauchy_lcdf_family {
       ir::binary_pullback_of<(ir::BinaryOp)7>(0, 0x1.0000000000000p+0, v9, v11, v17, sink, a9);
       const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9);
       const double v20 = ir::binary_value_of<(ir::BinaryOp)3>(v19, x[2]);
+      const double v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8);
       const double v23 = (v8 == 0x0.0p+0) ? 1.0 : 0.0;
       const double v24 = (v23 != 0.0) ? v19 : v20;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(v9, v24);
+      const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(v21, v24);
+      const double v26 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v20);
       g[2] += v25;
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v7, v20, g[0], g[1]);
+      g[1] += v26;
+      g[0] += v20;
     } else {
       (void)g;
     }
@@ -241,15 +244,14 @@ struct cauchy_lcdf_family {
     (void)pre;
     (void)gb;
     (void)act;
-    alignas(64) double v7[kB];
     alignas(64) double v8[kB];
     alignas(64) double v9[kB];
     alignas(64) double v11[kB];
     alignas(64) double v13[kB];
     alignas(64) double v14[kB];
     for (int i = 0; i < nb; ++i) {
-      v7[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
-      v8[i] = ir::binary_value_of<(ir::BinaryOp)3>(v7[i], xb[2][i]);
+      const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
+      v8[i] = ir::binary_value_of<(ir::BinaryOp)3>(v7, xb[2][i]);
       v9[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8[i]);
       v11[i] = ir::binary_value_of<(ir::BinaryOp)7>(0x1.0000000000000p+0, v9[i]);
       v13[i] = ir::binary_value_of<(ir::BinaryOp)2>(v11[i], 0x1.45f306dc9c883p-2);
@@ -271,23 +273,30 @@ struct cauchy_lcdf_family {
         ir::binary_pullback_of<(ir::BinaryOp)7>(0, 0x1.0000000000000p+0, v9[i], v11[i], v17, sink, a9);
         const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9);
         const double v20 = ir::binary_value_of<(ir::BinaryOp)3>(v19, xb[2][i]);
+        const double v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8[i]);
         const double v23 = (v8[i] == 0x0.0p+0) ? 1.0 : 0.0;
         const double v24 = (v23 != 0.0) ? v19 : v20;
-        const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(v9[i], v24);
+        const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(v21, v24);
+        const double v26 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v20);
         g[2] += v25;
-        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v7[i], v20, g[0], g[1]);
+        g[1] += v26;
+        g[0] += v20;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 1u:
         return 0u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

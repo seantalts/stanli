@@ -76,11 +76,19 @@ def cstr(s):
 
 # ---------------------------------------------------------------- the table
 
+_OP_LGAMMA_AUX = None
+
+
 def read_table(manifest):
+    global _OP_LGAMMA_AUX
     out = subprocess.run([str(manifest), "--stdlib-table"], check=True,
                          capture_output=True, text=True).stdout
     table, bounds = {}, []
     for line in out.splitlines():
+        mo = re.match(r'opcode OP_LGAMMA=(\d+)$', line)
+        if mo:
+            _OP_LGAMMA_AUX = int(mo.group(1))
+            continue
         b = re.match(r'bound (\w+) check=(\d+) format=(\w+)$', line)
         if b:
             bounds.append((b.group(1), int(b.group(2)), b.group(3)))
@@ -313,8 +321,9 @@ class Code:
     """Names of values while emitting: arguments x[k], constants as
     literals, prologue values pre[j], the rest locals."""
 
-    def __init__(self, pool, consts, argat, ops=()):
+    def __init__(self, pool, consts, argat, ops=(), preat=None):
         self.pool, self.consts, self.argat = pool, consts, argat
+        self.preat = preat or {}
         self.names = {}
         # Values that are 0 or 1: comparisons, and casts of them.
         self.bools = set()
@@ -333,6 +342,8 @@ class Code:
             return self.names[i]
         if i in self.consts:
             return lit(self.pool[self.consts[i]])
+        if i in self.preat:
+            return f"pre[{self.preat[i]}]"
         if i in self.argat:
             return f"x[{self.argat[i]}]"
         return f"v{i}"
@@ -654,7 +665,9 @@ def emit_any_lane(L, name, body, cond):
 # ------------------------------------------------------------- the terms
 
 
-def lower_element(fam, keep, env):
+def _compile_element_probe(fam, keep, env):
+    """Compile the scalar probe for (fam, keep) once; return (name, sexp, dj)."""
+    tool, _, work = env
     name = f"{fam['base']}_element_{keep}"
     rem = keep
     calls = []
@@ -669,19 +682,135 @@ def lower_element(fam, keep, env):
     args = fam["args"]
     elem = (f"  real {name}({', '.join('real ' + a for a in args)}) {{\n"
             f"    return {' + '.join(calls)};\n  }}\n")
-    prog = lower(fam, elem, f"  target += {name}({', '.join(args)});\n", args,
-                 None, env)
+    funcs = fam["functions"].rstrip()[:-1] + elem + "}\n"
+    stan = work / f"{name}.stan"
+    stan.write_text(funcs +
+                    "parameters {\n" + "".join(f"  real {a};\n" for a in args) +
+                    "}\nmodel {\n" + f"  target += {name}({', '.join(args)});\n" + "}\n")
+    sexp = work / f"{name}.sexp"
+    subprocess.run([str(tool), "--vectorize-loops", "on", "--output", str(sexp),
+                    str(stan)], check=True)
+    dj = work / f"{name}.json"
+    dj.write_text("{}")
+    return name, sexp, dj
+
+
+def _extract_elem_dict(name, keep, prog, fam, n_pre=0, grad_slots=None,
+                       prologue=None, bcast_mask=0):
+    args = fam["args"]
+    K = len(args)
     fwd, bwd = fwd_bwd_ops(prog)
     for op in fwd + bwd:
         if op["regions"]:
             die(f"{name}: a term has control flow ({op['kind']}); terms must "
                 "be straight-line")
     consts, argat = param_map(fwd + bwd, args, args)
+    preat = {}
+    if K == 1 and fam["n_int"] == 0 and not any(op["kind"] == "Extract" and op["ins"][0] == 0 for op in fwd):
+        argat[0] = 0
     for op in fwd:
-        if op["kind"] == "Extract" and op["ins"][0] == 0:
-            argat[op["outs"][0]] = int(prog["pool"][consts[op["ins"][1]]])
+        if op["kind"] == "Extract" and op["ins"][0] in (0, 1):
+            idx = int(prog["pool"][consts[op["ins"][1]]])
+            if op["ins"][0] == 1:
+                argat[op["outs"][0]] = idx
+            elif idx < K:
+                argat[op["outs"][0]] = idx
+            else:
+                preat[op["outs"][0]] = idx - K
     return dict(name=name, keep=keep, prog=prog, fwd=fwd, bwd=bwd,
-                consts=consts, argat=argat)
+                consts=consts, argat=argat, preat=preat, n_pre=n_pre,
+                grad_slots=grad_slots or [], prologue=prologue,
+                bcast_mask=bcast_mask)
+
+
+def lower_element(fam, keep, env, probe_cache=None):
+    _, manifest, _ = env
+    if probe_cache is not None and keep in probe_cache:
+        name, sexp, dj = probe_cache[keep]
+    else:
+        name, sexp, dj = _compile_element_probe(fam, keep, env)
+        if probe_cache is not None:
+            probe_cache[keep] = (name, sexp, dj)
+    text = subprocess.run(
+        [str(manifest), str(sexp), str(dj), "--stdlib-bcast",
+         str(fam["n_int"]), "0"],
+        check=True, capture_output=True, text=True).stdout
+    prog = parse_program(text)
+    return _extract_elem_dict(name, keep, prog, fam)
+
+
+def lower_element_bcast(fam, keep, smask, env, probe_cache):
+    """Run C++ StanLIR broadcast-hoisting passes via execution_manifest --stdlib-bcast."""
+    _, manifest, _ = env
+    if keep not in probe_cache:
+        probe_cache[keep] = _compile_element_probe(fam, keep, env)
+    name, sexp, dj = probe_cache[keep]
+    text = subprocess.run(
+        [str(manifest), str(sexp), str(dj), "--stdlib-bcast",
+         str(fam["n_int"]), str(smask)],
+        check=True, capture_output=True, text=True).stdout
+    if text.strip() == "no_hoist":
+        return None
+    # Split sections: bcast_meta + program prologue_val + (bcast_grad_slot* + program prologue_grad_j)* + program log_prob
+    m_meta = re.match(r'^bcast_meta k=(\d+) n_pre=(\d+) guard=(-?\d+) pre (.*)$', text, re.M)
+    if not m_meta:
+        die(f"{name}: malformed bcast_meta from execution_manifest")
+    n_pre = int(m_meta.group(2))
+    guard_id = int(m_meta.group(3))
+    pre_val_ids = [int(x) for x in m_meta.group(4).split()]
+    m_lmul = re.search(r'^bcast_lmul_pos (.*)$', text, re.M)
+    lmul_pos = [int(x) for x in m_lmul.group(1).split()] if m_lmul else []
+
+    # Find each "program <pname>" block
+    prog_starts = [(m.start(), m.group(1)) for m in re.finditer(r'^program (\S+) ', text, re.M)]
+    progs = {}
+    for idx, (pos, pname) in enumerate(prog_starts):
+        end = prog_starts[idx + 1][0] if idx + 1 < len(prog_starts) else len(text)
+        # Trim any trailing bcast_grad_slot lines belonging to the next section
+        chunk = text[pos:end]
+        cut = re.search(r'^bcast_grad_slot ', chunk, re.M)
+        if cut:
+            chunk = chunk[:cut.start()]
+        progs[pname] = parse_program(chunk)
+
+    grad_slots = []
+    for m in re.finditer(r'^bcast_grad_slot pre_idx=(\d+) arg=(\d+) slot=(\d+)$', text, re.M):
+        grad_slots.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+
+    pro_val = progs["prologue_val"]
+    pro_ops = pro_val["fns"][0]
+    pro_consts, _ = param_map(pro_ops, fam["args"], fam["args"])
+    pro_argat = {}
+    used_sc = 0
+    for op in pro_ops:
+        if op["kind"] == "Extract" and op["ins"][0] == 0:
+            k_ = int(pro_val["pool"][pro_consts[op["ins"][1]]])
+            pro_argat[op["outs"][0]] = k_
+    # Determine which scalar args are actually used by prologue_val ops (after C++ DCE)
+    pro_used_vals = set(pre_val_ids)
+    if guard_id >= 0:
+        pro_used_vals.add(guard_id)
+    used_values(pro_ops, pro_used_vals)
+    for vid_, k_ in pro_argat.items():
+        if vid_ in pro_used_vals:
+            used_sc |= (1 << k_)
+    for k_ in lmul_pos:
+        used_sc |= (1 << k_)
+
+    pro_grads = {}
+    for pname, pg in progs.items():
+        if pname.startswith("prologue_grad_"):
+            j_ = int(pname[len("prologue_grad_"):])
+            pro_grads[j_] = _extract_elem_dict(f"{name}_pg{j_}", keep, pg, fam)
+
+    prologue = dict(val_prog=pro_val, val_ops=pro_ops, val_consts=pro_consts,
+                    val_argat=pro_argat, guard_id=guard_id, lmul_pos=lmul_pos,
+                    pre_val_ids=pre_val_ids,
+                    grad_progs=pro_grads, grad_slots=grad_slots,
+                    n_slots=max([n_pre] + [s + 1 for _, _, s in grad_slots]))
+    return _extract_elem_dict(f"{name}_s{used_sc}", keep, progs["log_prob"], fam,
+                              n_pre=n_pre, grad_slots=grad_slots,
+                              prologue=prologue, bcast_mask=used_sc)
 
 
 _SIMD_UNARY = frozenset((0, 8, 9, 10, 20, 21, 22, 23, 24, 28))
@@ -712,16 +841,20 @@ def is_simd_loop(ops):
     return True
 
 
-def block_op(op, consts):
+def block_op(op, consts, preat=None):
     """Return (fn_name, in_ids) if a forward op dispatches to a block_* SIMD
     helper in stdlib_density.hpp, else None."""
+    preat = preat or {}
     k, sub, ins = op["kind"], op["sub"], op["ins"]
-    if k == "Unary" and ins[0] not in consts:
+    if k == "Unary" and ins[0] not in consts and ins[0] not in preat:
+        if sub == TABLE and (_OP_LGAMMA_AUX is not None and op["aux"] == _OP_LGAMMA_AUX):
+            return ("block_lgamma", (ins[0],))
         fn = _ir_ops.resolve_block_cpp_fn(
             "Unary", sub, op["aux"], op["flags"], check_may_throw_for_log1p=False)
         if fn is not None:
             return (fn, (ins[0],))
-    if k == "Binary" and ins[0] not in consts and ins[1] not in consts:
+    if (k == "Binary" and ins[0] not in consts and ins[1] not in consts
+            and ins[0] not in preat and ins[1] not in preat):
         fn = _ir_ops.resolve_block_cpp_fn(
             "Binary", sub, op["aux"], op["flags"], check_may_throw_for_log1p=False)
         if fn is not None:
@@ -732,14 +865,17 @@ def block_op(op, consts):
 class BlockCode:
     """Lane-indexed names of values inside v<id>_block."""
 
-    def __init__(self, pool, consts, argat, bools, fwd_defs, need_buf, track=None):
+    def __init__(self, pool, consts, argat, bools, fwd_defs, need_buf, track=None, preat=None):
         self.pool, self.consts, self.argat = pool, consts, argat
+        self.preat = preat or {}
         self.bools, self.fwd_defs, self.need_buf = bools, fwd_defs, need_buf
         self.track = track
 
     def __call__(self, i):
         if i in self.consts:
             return lit(self.pool[self.consts[i]])
+        if i in self.preat:
+            return f"pre[{self.preat[i]}]"
         if i in self.argat:
             return f"xb[{self.argat[i]}][i]"
         if self.track is not None and i in self.fwd_defs:
@@ -754,7 +890,10 @@ def emit_bwd_ops(el, V, prog):
     """Emit straight-line pullback statements using value lookup V."""
     decl, grad, reads = set(), [], {}
 
+    preat = el.get("preat") or {}
     def cell(i):
+        if i in preat:
+            return f"apre[{preat[i]}]"
         if i in el["argat"]:
             return f"g[{el['argat'][i]}]"
         decl.add(i)
@@ -810,9 +949,14 @@ def emit_bwd_ops(el, V, prog):
             cmp_op = "!=" if op["aux"] != 0 else "=="
             grad.append(f"{cell(dst)} += ({V(c)} {cmp_op} 0.0) ? {T(seed)} : 0.0;")
         elif sub == 2:                        # Index into the parameters
-            if reads.get(ins[1]) not in el["argat"]:
+            r_ = reads.get(ins[1])
+            if r_ not in el["argat"] and r_ not in preat:
                 k_ = int(prog["pool"][el["consts"][ins[2]]])
-                grad.append(f"g[{k_}] += {T(ins[1])};")
+                n_args = el.get("n_args")
+                if n_args is not None and k_ >= n_args:
+                    grad.append(f"apre[{k_ - n_args}] += {T(ins[1])};")
+                else:
+                    grad.append(f"g[{k_}] += {T(ins[1])};")
         elif sub == 9:                        # UnaryRule (dst, x, y, seed)
             dst, x, y, seed = ins
             if (op["aux"] & 0xFFFF) == TABLE:
@@ -842,18 +986,85 @@ def emit_bwd_ops(el, V, prog):
                     grad.append(line)
         else:
             die(f"{el['name']}: unsupported AdjAccum mode {sub}")
+    for j_, arg_k, slot_ in el.get("grad_slots") or ():
+        grad.append(f"g[{arg_k}] += apre[{j_}] * pre[{slot_}];")
     return decl, grad
+
+
+def emit_prologue(fam, el, vid, L):
+    """Dumb 1-to-1 C++17 emission of v<vid>_prologue<kGrad>(x, pre) from C++ IR."""
+    pro = el["prologue"]
+    pv = pro["val_prog"]
+    V = Code(pv["pool"], pro["val_consts"], pro["val_argat"], pro["val_ops"])
+    L.append("  template <bool kGrad>")
+    L.append(f"  static bool v{vid}_prologue(const double* x, double* pre) {{")
+    L.append("    (void)x;")
+    for k_ in pro.get("lmul_pos", ()):
+        L.append(f"    if (!(x[{k_}] > 0.0)) return false;")
+    guard_emitted = False
+    for op in pro["val_ops"]:
+        k, ins = op["kind"], op["ins"]
+        if k == "Const" or (k == "Extract" and ins[0] == 0):
+            continue
+        line = value_op(op, V)
+        if line is None:
+            die(f"{el['name']}: unsupported prologue op {k}")
+        L.append("    " + line)
+        if pro["guard_id"] >= 0 and not guard_emitted and pro["guard_id"] in op["outs"]:
+            L.append(f"    if (!({V(pro['guard_id'])} != 0.0)) return false;")
+            guard_emitted = True
+    if pro["guard_id"] >= 0 and not guard_emitted:
+        L.append(f"    if (!({V(pro['guard_id'])} != 0.0)) return false;")
+    for j, pid in enumerate(pro["pre_val_ids"]):
+        L.append(f"    pre[{j}] = {V(pid)};")
+    fin_checks = " || ".join(f"!std::isfinite(pre[{j}])" for j in range(len(pro["pre_val_ids"])))
+    L.append(f"    if ({fin_checks}) return false;")
+    if pro["grad_slots"]:
+        L.append("    if constexpr (kGrad) {")
+        by_j = {}
+        for j_, arg_k, slot_ in pro["grad_slots"]:
+            by_j.setdefault(j_, []).append((arg_k, slot_))
+        for j_, pairs in sorted(by_j.items()):
+            pg = pro["grad_progs"][j_]
+            pg["n_args"] = len(fam["args"])
+            Vg = Code(pg["prog"]["pool"], pg["consts"], pg["argat"], pg["fwd"] + pg["bwd"])
+            L.append("      {")
+            for op in pg["fwd"]:
+                k, ins = op["kind"], op["ins"]
+                if k == "Const" or (k == "Extract" and ins[0] in (0, 1)) or k == "TargetAdd":
+                    continue
+                line = value_op(op, Vg)
+                if line is None:
+                    die(f"{el['name']}: unsupported prologue_grad op {k}")
+                L.append("        " + line)
+            decl, grad = emit_bwd_ops(pg, Vg, pg["prog"])
+            L.append("        double g[kArgs] = {};")
+            if any("sink" in g_ for g_ in grad):
+                L.append("        double sink = 0.0;")
+            for i in sorted(decl):
+                L.append(f"        double a{i} = 0.0;")
+            L += ["        " + g_ for g_ in grad]
+            for arg_k, slot_ in pairs:
+                L.append(f"        pre[{slot_}] = g[{arg_k}];")
+                L.append(f"        if (!std::isfinite(pre[{slot_}])) return false;")
+            L.append("      }")
+        L.append("    }")
+    L.append("    return true;")
+    L.append("  }")
 
 
 def emit_variant(fam, el, vid, L):
     """Dumb 1-to-1 C++17 emission of one lowered element (value + pullback)
     and its block loop (dispatching transcendental forward ops to block_*)."""
+    el["n_args"] = len(fam["args"])
+    preat = el.get("preat") or {}
+    n_pre = el.get("n_pre", 0)
     prog = el["prog"]
-    V = Code(prog["pool"], el["consts"], el["argat"], el["fwd"] + el["bwd"])
+    V = Code(prog["pool"], el["consts"], el["argat"], el["fwd"] + el["bwd"], preat=preat)
     body, fwd_ops, res_id = [], [], None
     for op in el["fwd"]:
         k, ins = op["kind"], op["ins"]
-        if k == "Const" or (k == "Extract" and ins[0] == 0):
+        if k == "Const" or (k == "Extract" and ins[0] in (0, 1)):
             continue
         if k == "TargetAdd":
             res_id = ins[0]
@@ -873,6 +1084,8 @@ def emit_variant(fam, el, vid, L):
     L.append("    (void)act;")
     L += ["    " + b for b in body]
     L.append("    if constexpr (kGrad) {")
+    if n_pre > 0 and any("apre[" in g_ for g_ in grad):
+        L.append(f"      double apre[{n_pre}] = {{}};")
     if any("sink" in g_ for g_ in grad):
         L.append("      double sink = 0.0;")
     for i in sorted(decl):
@@ -893,7 +1106,7 @@ def emit_variant(fam, el, vid, L):
     stages, def_stage, need_buf = [], {}, set()
     fwd_defs = {op["outs"][0] for op in fwd_ops if op["outs"]}
     for op in fwd_ops:
-        bop = block_op(op, el["consts"])
+        bop = block_op(op, el["consts"], preat)
         if bop is not None:
             bfn, bins = bop
             out_id = op["outs"][0]
@@ -932,9 +1145,9 @@ def emit_variant(fam, el, vid, L):
     if stages[-1][0] == "loop" and res_id in def_stage and def_stage[res_id] != len(stages) - 1:
         need_buf.add(res_id)
     Vb_bwd = BlockCode(prog["pool"], el["consts"], el["argat"], V.bools,
-                       fwd_defs, need_buf, track=need_buf)
+                       fwd_defs, need_buf, track=need_buf, preat=preat)
     bwd_decl, bwd_grad = emit_bwd_ops(el, Vb_bwd, prog)
-    Vb = BlockCode(prog["pool"], el["consts"], el["argat"], V.bools, fwd_defs, need_buf)
+    Vb = BlockCode(prog["pool"], el["consts"], el["argat"], V.bools, fwd_defs, need_buf, preat=preat)
     for i in sorted(need_buf):
         L.append(f"    alignas(64) double v{i}[kB];")
     for si, st in enumerate(stages):
@@ -968,6 +1181,8 @@ def emit_variant(fam, el, vid, L):
         L.append("      STANLI_LANES")
     L.append("      for (int i = 0; i < nb; ++i) {")
     L.append("        double g[kArgs] = {};")
+    if n_pre > 0 and any("apre[" in g_ for g_ in bwd_grad):
+        L.append(f"        double apre[{n_pre}] = {{}};")
     if any("sink" in g_ for g_ in bwd_grad):
         L.append("        double sink = 0.0;")
     for i in sorted(bwd_decl):
@@ -1025,7 +1240,7 @@ def emit_inline_block(ops, argat, prog, fam, ind, sink, outer_used=None,
         k, ins = op["kind"], op["ins"]
         o = op["outs"][0] if op["outs"] else None
         if k == "Extract":
-            if ins[0] != 0:
+            if o not in argat:
                 die(f"{fam['name']}: Extract from a value other than the parameters")
             continue
         if k == "Const":
@@ -1492,18 +1707,97 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
             active = real_act << n_int
             keeps.add(sum(1 << t for t, m in enumerate(masks) if m & active))
         keeps = sorted(k for k in keeps if k)
+    # Restrict scalar-broadcast hoisting (once_keeps + C++ LICM/div-hoist
+    # variants) to the 18 high-ROI Stan LPDF/LPMF families: trims libstanli.a
+    # growth from +1.68 MB (all 36 families) to +467 KB while retaining 3.4x-8.5x
+    # broadcast speedups on normal/student_t/exponential/gamma/poisson.
+    BCAST_FAMILIES = frozenset({
+        "normal", "std_normal", "student_t", "exponential", "gamma", "beta",
+        "lognormal", "cauchy", "poisson", "poisson_log", "bernoulli",
+        "bernoulli_logit", "binomial", "binomial_logit", "weibull",
+        "double_exponential", "logistic", "inv_gamma",
+    })
+    enable_bcast = (not fam["no_propto"]) and K > 1 and (fam["base"] in BCAST_FAMILIES)
+    is_mult = fam["no_propto"] and name.endswith("_cdf")
+    all_scalar = (1 << K) - 1
+    combined_masks = sorted(fam.get("combined", {}).keys())
+    # Collect reachable once_keeps and loop_keeps when scalar-only parameter
+    # terms hoist out of the block loop via call_variant (y=arg 0 is vector,
+    # i.e. (sc & 1) == 0). Never split a cancellation-sensitive combined term.
+    once_keeps, loop_keeps = set(), set()
+    if enable_bcast and not is_mult:
+        for keep in keeps:
+            for sc in range(0, all_scalar, 2):  # (sc & 1) == 0: y is vector
+                ko = sum(1 << t for t, m in enumerate(masks)
+                         if ((keep >> t) & 1) and (m & ~sc) == 0)
+                for cm in combined_masks:
+                    if (keep & cm) == cm and (ko & cm) != cm:
+                        ko &= ~cm
+                kl = keep & ~ko
+                if ko:
+                    once_keeps.add(ko)
+                if kl:
+                    loop_keeps.add(kl)
+    all_keeps = sorted(set(keeps) | once_keeps | loop_keeps)
+
     NONE = 0xFFFF
+    probe_cache = {}
     lowered, variants = {}, {}
-    for keep in keeps:
-        el = lower_element(fam, keep, env)
+    next_vid = 0
+    for keep in all_keeps:
+        el = lower_element(fam, keep, env, probe_cache=probe_cache)
         lowered[keep] = el
-        vid = len(variants)
+        vid = next_vid
+        next_vid += 1
         variants[keep] = vid
         L.append(f"  // {el['name']}")
         emit_variant(fam, el, vid, L)
-    L.append("  static constexpr int kPre = 1;")
+
+    # C++-pass-driven broadcast-hoisted variants for loop_keeps (high-ROI LPDF/LPMF).
+    bcast_variants = {}  # keep -> list of (used_sc, vid)
+    fallbacks = {}       # vid -> base_vid
+    prologues = []       # list of vid with prologue_fn
+    max_pre = 1
+    if enable_bcast:
+        cand_keeps = sorted(loop_keeps) if loop_keeps else list(keeps)
+        for keep in cand_keeps:
+            keep_args = 0
+            for t, m in enumerate(masks):
+                if (keep >> t) & 1:
+                    keep_args |= m
+            param_bits = keep_args & ~1  # parameters 1..K-1 (y=arg 0 is vector)
+            if not param_bits:
+                continue
+            # Probe the full parameter-broadcast mask; C++ DCE shrinks
+            # bel["bcast_mask"] to the exact subset of scalar params actually
+            # hoisted (e.g. sigma alone for normal/cauchy/logistic, nu+sigma
+            # for student_t), covering both all-scalar and regression patterns
+            # without emitting redundant partial-subset variants.
+            seen_sc = set()
+            for smask in (param_bits,):
+                if any(((keep >> t) & 1) and (m & ~smask) == 0
+                       for t, m in enumerate(masks)):
+                    continue
+                bel = lower_element_bcast(fam, keep, smask, env, probe_cache)
+                if bel is None:
+                    continue
+                usc = bel["bcast_mask"]
+                if usc == 0 or usc in seen_sc:
+                    continue
+                seen_sc.add(usc)
+                vid = next_vid
+                next_vid += 1
+                max_pre = max(max_pre, bel["prologue"]["n_slots"])
+                L.append(f"  // {bel['name']} (broadcast-hoisted via C++ StanLIR)")
+                emit_prologue(fam, bel, vid, L)
+                emit_variant(fam, bel, vid, L)
+                bcast_variants.setdefault(keep, []).append((usc, vid))
+                fallbacks[vid] = variants[keep]
+                prologues.append(vid)
+
+    L.append(f"  static constexpr int kPre = {max_pre};")
     L.append(f"  static constexpr unsigned kNone = {NONE};")
-    L.append("  static unsigned variant(unsigned keep, unsigned) {")
+    L.append("  static unsigned base_variant(unsigned keep) {")
     L.append("    switch (keep) {")
     for keep, vid in variants.items():
         L.append(f"      case {keep}u:")
@@ -1511,15 +1805,62 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     L.append("    }")
     L.append("    return kNone;")
     L.append("  }")
-    L.append("  static unsigned call_variant(unsigned, unsigned) { return kNone; }")
+    L.append("  static unsigned variant(unsigned keep, unsigned scalars) {")
+    if not is_mult and once_keeps:
+        L.append(f"    if ((scalars & 1u) == 0u && scalars != 0u && scalars != {all_scalar}u) {{")
+        L.append("      unsigned ko = 0u;")
+        for t, m in enumerate(masks):
+            L.append(f"      if (((keep >> {t}) & 1u) && ({hex(m)}u & ~scalars) == 0u) ko |= {1 << t}u;")
+        for cm in combined_masks:
+            L.append(f"      if ((keep & {hex(cm)}u) == {hex(cm)}u && (ko & {hex(cm)}u) != {hex(cm)}u) ko &= ~{hex(cm)}u;")
+        L.append("      keep &= ~ko;")
+        L.append("      if (keep == 0u) return kNone;")
+        L.append("    }")
+    else:
+        L.append("    (void)scalars;")
+    if bcast_variants:
+        L.append(f"    if ((scalars & 1u) == 0u && scalars != 0u && scalars != {all_scalar}u) {{")
+        L.append("      switch (keep) {")
+        for keep, items in sorted(bcast_variants.items()):
+            L.append(f"        case {keep}u:")
+            # Match highest-popcount used_sc subset of scalars first.
+            for usc, vid in sorted(items, key=lambda kv: (-bin(kv[0]).count("1"), kv[0])):
+                L.append(f"          if ((scalars & {hex(usc)}u) == {hex(usc)}u) return {vid}u;")
+            L.append("          break;")
+        L.append("      }")
+        L.append("    }")
+    L.append("    return base_variant(keep);")
+    L.append("  }")
+    if not is_mult and once_keeps:
+        L.append("  static unsigned call_variant(unsigned keep, unsigned scalars) {")
+        L.append(f"    if ((scalars & 1u) != 0u || scalars == 0u || scalars == {all_scalar}u) return kNone;")
+        L.append("    unsigned ko = 0u;")
+        for t, m in enumerate(masks):
+            L.append(f"    if (((keep >> {t}) & 1u) && ({hex(m)}u & ~scalars) == 0u) ko |= {1 << t}u;")
+        for cm in combined_masks:
+            L.append(f"    if ((keep & {hex(cm)}u) == {hex(cm)}u && (ko & {hex(cm)}u) != {hex(cm)}u) ko &= ~{hex(cm)}u;")
+        L.append("    return ko ? base_variant(ko) : kNone;")
+        L.append("  }")
+    else:
+        L.append("  static unsigned call_variant(unsigned, unsigned) { return kNone; }")
     L.append("  template <bool kGrad>")
     L.append("  static bool prologue(unsigned, const double*, double*) { return true; }")
-    L.append("  static unsigned fallback(unsigned v) { return v; }")
+    if fallbacks:
+        L.append("  static unsigned fallback(unsigned v) {")
+        L.append("    switch (v) {")
+        for vid, bvid in sorted(fallbacks.items()):
+            L.append(f"      case {vid}u:")
+            L.append(f"        return {bvid}u;")
+        L.append("    }")
+        L.append("    return v;")
+        L.append("  }")
+    else:
+        L.append("  static unsigned fallback(unsigned v) { return v; }")
     L.append("  template <bool kGrad>")
     L.append("  static double element(unsigned v, const double* x, const double* pre,")
     L.append("                        double* g, unsigned act) {")
     L.append("    switch (v) {")
-    for vid in variants.values():
+    for vid in range(next_vid):
         L.append(f"      case {vid}u:")
         L.append(f"        return v{vid}<kGrad>(x, pre, g, act);")
     L.append("    }")
@@ -1528,14 +1869,24 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     L.append("  template <bool kGrad>")
     L.append("  static BlockFn block_fn(unsigned v) {")
     L.append("    switch (v) {")
-    for vid in variants.values():
+    for vid in range(next_vid):
         L.append(f"      case {vid}u:")
         L.append(f"        return &v{vid}_block<kGrad>;")
     L.append("    }")
     L.append("    return nullptr;")
     L.append("  }")
     L.append("  template <bool kGrad>")
-    L.append("  static PrologueFn prologue_fn(unsigned) { return nullptr; }")
+    if prologues:
+        L.append("  static PrologueFn prologue_fn(unsigned v) {")
+        L.append("    switch (v) {")
+        for vid in prologues:
+            L.append(f"      case {vid}u:")
+            L.append(f"        return &v{vid}_prologue<kGrad>;")
+        L.append("    }")
+        L.append("    return nullptr;")
+        L.append("  }")
+    else:
+        L.append("  static PrologueFn prologue_fn(unsigned) { return nullptr; }")
     L.append("};")
     if lowered_out is not None:
         lowered_out.update(lowered)

@@ -254,7 +254,9 @@ struct uniform_lpdf_family {
       a9 += 1.0;
       const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9);
       const double v12 = ir::binary_value_of<(ir::BinaryOp)3>(v11, v7);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[2], x[1], v7, v12, g[2], g[1]);
+      const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
+      g[2] += v12;
+      g[1] += v13;
     } else {
       (void)g;
     }
@@ -287,7 +289,9 @@ struct uniform_lpdf_family {
         a9 += 1.0;
         const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9);
         const double v12 = ir::binary_value_of<(ir::BinaryOp)3>(v11, v7[i]);
-        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[2][i], xb[1][i], v7[i], v12, g[2], g[1]);
+        const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
+        g[2] += v12;
+        g[1] += v13;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
@@ -336,7 +340,9 @@ struct uniform_lpdf_family {
       a9 += 1.0;
       const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9);
       const double v12 = ir::binary_value_of<(ir::BinaryOp)3>(v11, v7);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[2], x[1], v7, v12, g[2], g[1]);
+      const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
+      g[2] += v12;
+      g[1] += v13;
     } else {
       (void)g;
     }
@@ -369,14 +375,16 @@ struct uniform_lpdf_family {
         a9 += 1.0;
         const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9);
         const double v12 = ir::binary_value_of<(ir::BinaryOp)3>(v11, v7[i]);
-        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[2][i], xb[1][i], v7[i], v12, g[2], g[1]);
+        const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
+        g[2] += v12;
+        g[1] += v13;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 1u:
         return 0u;
@@ -386,6 +394,10 @@ struct uniform_lpdf_family {
         return 2u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

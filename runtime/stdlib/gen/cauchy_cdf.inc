@@ -201,11 +201,14 @@ struct cauchy_cdf_family {
       ir::binary_pullback_of<(ir::BinaryOp)7>(0, 0x1.0000000000000p+0, v9, v11, v15, sink, a9);
       const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a9);
       const double v18 = ir::binary_value_of<(ir::BinaryOp)3>(v17, x[2]);
+      const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8);
       const double v21 = (v8 == 0x0.0p+0) ? 1.0 : 0.0;
       const double v22 = (v21 != 0.0) ? v17 : v18;
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(v9, v22);
+      const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(v19, v22);
+      const double v24 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v18);
       g[2] += v23;
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v7, v18, g[0], g[1]);
+      g[1] += v24;
+      g[0] += v18;
     } else {
       (void)g;
     }
@@ -230,12 +233,16 @@ struct cauchy_cdf_family {
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 1u:
         return 0u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

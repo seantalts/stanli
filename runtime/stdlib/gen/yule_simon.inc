@@ -136,29 +136,30 @@ struct yule_simon_lpmf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v6 = ir::binary_value_of<(ir::BinaryOp)0>(x[1], 0x1.0000000000000p+0);
-    const double v7 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
-    const double v8 = ir::table_value_of<360u>(v6);
-    const double v9 = ir::binary_value_of<(ir::BinaryOp)0>(v7, v8);
-    const double v10 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], v6);
-    const double v11 = ir::table_value_of<360u>(v10);
-    const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(v9, v11);
+    const double v7 = ir::binary_value_of<(ir::BinaryOp)0>(x[1], 0x1.0000000000000p+0);
+    const double v8 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
+    const double v9 = ir::table_value_of<360u>(v7);
+    const double v10 = ir::binary_value_of<(ir::BinaryOp)0>(v8, v9);
+    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], v7);
+    const double v12 = ir::table_value_of<360u>(v11);
+    const double v13 = ir::binary_value_of<(ir::BinaryOp)1>(v10, v12);
     if constexpr (kGrad) {
       double sink = 0.0;
-      double a6 = 0.0;
-      double a10 = 0.0;
-      double a12 = 0.0;
-      a12 += 1.0;
-      const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a12);
-      ir::table_pullback_of<360u>(v10, v11, v14, a10);
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], v6, v10, a10, g[0], a6);
-      ir::table_pullback_of<360u>(v6, v8, a12, a6);
-      ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v7, a12, g[1]);
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[1], 0x1.0000000000000p+0, v6, a6, g[1], sink);
+      double a7 = 0.0;
+      double a11 = 0.0;
+      double a13 = 0.0;
+      a13 += 1.0;
+      const double v15 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a13);
+      ir::table_pullback_of<360u>(v11, v12, v15, a11);
+      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], v7, v11, a11, sink, a7);
+      ir::table_pullback_of<360u>(v7, v9, a13, a7);
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)3>(a13, x[1]);
+      const double v19 = ir::binary_value_of<(ir::BinaryOp)0>(v17, a7);
+      g[1] += v19;
     } else {
       (void)g;
     }
-    return v12;
+    return v13;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -167,38 +168,44 @@ struct yule_simon_lpmf_family {
     (void)pre;
     (void)gb;
     (void)act;
-    alignas(64) double v6[kB];
     alignas(64) double v7[kB];
     alignas(64) double v8[kB];
+    alignas(64) double v9[kB];
     alignas(64) double v10[kB];
     alignas(64) double v11[kB];
+    alignas(64) double v12[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v6[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[1][i], 0x1.0000000000000p+0);
+      v7[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[1][i], 0x1.0000000000000p+0);
     }
-    block_log(xb[1], v7, nb);
+    block_log(xb[1], v8, nb);
+    block_lgamma(v7, v9, nb);
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v8[i] = ir::table_value_of<360u>(v6[i]);
-      const double v9 = ir::binary_value_of<(ir::BinaryOp)0>(v7[i], v8[i]);
-      v10[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[0][i], v6[i]);
-      v11[i] = ir::table_value_of<360u>(v10[i]);
-      const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(v9, v11[i]);
-      lpb[i] = v12;
+      v10[i] = ir::binary_value_of<(ir::BinaryOp)0>(v8[i], v9[i]);
+      v11[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[0][i], v7[i]);
+    }
+    block_lgamma(v11, v12, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v13 = ir::binary_value_of<(ir::BinaryOp)1>(v10[i], v12[i]);
+      lpb[i] = v13;
     }
     if constexpr (kGrad) {
       for (int i = 0; i < nb; ++i) {
         double g[kArgs] = {};
         double sink = 0.0;
-        double a6 = 0.0;
-        double a10 = 0.0;
-        double a12 = 0.0;
-        a12 += 1.0;
-        const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a12);
-        ir::table_pullback_of<360u>(v10[i], v11[i], v14, a10);
-        ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[0][i], v6[i], v10[i], a10, g[0], a6);
-        ir::table_pullback_of<360u>(v6[i], v8[i], a12, a6);
-        ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v7[i], a12, g[1]);
-        ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v6[i], a6, g[1], sink);
+        double a7 = 0.0;
+        double a11 = 0.0;
+        double a13 = 0.0;
+        a13 += 1.0;
+        const double v15 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a13);
+        ir::table_pullback_of<360u>(v11[i], v12[i], v15, a11);
+        ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[0][i], v7[i], v11[i], a11, sink, a7);
+        ir::table_pullback_of<360u>(v7[i], v9[i], a13, a7);
+        const double v17 = ir::binary_value_of<(ir::BinaryOp)3>(a13, xb[1][i]);
+        const double v19 = ir::binary_value_of<(ir::BinaryOp)0>(v17, a7);
+        g[1] += v19;
         for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
@@ -209,32 +216,32 @@ struct yule_simon_lpmf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v5 = ir::table_value_of<360u>(x[0]);
-    const double v7 = ir::binary_value_of<(ir::BinaryOp)0>(x[1], 0x1.0000000000000p+0);
-    const double v8 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
-    const double v9 = ir::table_value_of<360u>(v7);
-    const double v10 = ir::binary_value_of<(ir::BinaryOp)0>(v8, v9);
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], v7);
-    const double v12 = ir::table_value_of<360u>(v11);
-    const double v13 = ir::binary_value_of<(ir::BinaryOp)1>(v10, v12);
-    const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v5, v13);
+    const double v6 = ir::table_value_of<360u>(x[0]);
+    const double v8 = ir::binary_value_of<(ir::BinaryOp)0>(x[1], 0x1.0000000000000p+0);
+    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
+    const double v10 = ir::table_value_of<360u>(v8);
+    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9, v10);
+    const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], v8);
+    const double v13 = ir::table_value_of<360u>(v12);
+    const double v14 = ir::binary_value_of<(ir::BinaryOp)1>(v11, v13);
+    const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(v6, v14);
     if constexpr (kGrad) {
       double sink = 0.0;
-      double a7 = 0.0;
-      double a11 = 0.0;
-      double a14 = 0.0;
-      a14 += 1.0;
-      const double v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a14);
-      ir::table_pullback_of<360u>(v11, v12, v16, a11);
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], v7, v11, a11, g[0], a7);
-      ir::table_pullback_of<360u>(v7, v9, a14, a7);
-      ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v8, a14, g[1]);
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[1], 0x1.0000000000000p+0, v7, a7, g[1], sink);
-      ir::table_pullback_of<360u>(x[0], v5, a14, g[0]);
+      double a8 = 0.0;
+      double a12 = 0.0;
+      double a15 = 0.0;
+      a15 += 1.0;
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
+      ir::table_pullback_of<360u>(v12, v13, v17, a12);
+      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], v8, v12, a12, sink, a8);
+      ir::table_pullback_of<360u>(v8, v10, a15, a8);
+      const double v19 = ir::binary_value_of<(ir::BinaryOp)3>(a15, x[1]);
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)0>(v19, a8);
+      g[1] += v21;
     } else {
       (void)g;
     }
-    return v14;
+    return v15;
   }
   template <bool kGrad>
   static void v1_block(const double* const* xb, const double* pre,
@@ -243,48 +250,54 @@ struct yule_simon_lpmf_family {
     (void)pre;
     (void)gb;
     (void)act;
-    alignas(64) double v5[kB];
-    alignas(64) double v7[kB];
+    alignas(64) double v6[kB];
     alignas(64) double v8[kB];
     alignas(64) double v9[kB];
+    alignas(64) double v10[kB];
     alignas(64) double v11[kB];
     alignas(64) double v12[kB];
+    alignas(64) double v13[kB];
+    block_lgamma(xb[0], v6, nb);
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v5[i] = ir::table_value_of<360u>(xb[0][i]);
-      v7[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[1][i], 0x1.0000000000000p+0);
+      v8[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[1][i], 0x1.0000000000000p+0);
     }
-    block_log(xb[1], v8, nb);
+    block_log(xb[1], v9, nb);
+    block_lgamma(v8, v10, nb);
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v9[i] = ir::table_value_of<360u>(v7[i]);
-      const double v10 = ir::binary_value_of<(ir::BinaryOp)0>(v8[i], v9[i]);
-      v11[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[0][i], v7[i]);
-      v12[i] = ir::table_value_of<360u>(v11[i]);
-      const double v13 = ir::binary_value_of<(ir::BinaryOp)1>(v10, v12[i]);
-      const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v5[i], v13);
-      lpb[i] = v14;
+      v11[i] = ir::binary_value_of<(ir::BinaryOp)0>(v9[i], v10[i]);
+      v12[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[0][i], v8[i]);
+    }
+    block_lgamma(v12, v13, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v14 = ir::binary_value_of<(ir::BinaryOp)1>(v11[i], v13[i]);
+      const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(v6[i], v14);
+      lpb[i] = v15;
     }
     if constexpr (kGrad) {
       for (int i = 0; i < nb; ++i) {
         double g[kArgs] = {};
         double sink = 0.0;
-        double a7 = 0.0;
-        double a11 = 0.0;
-        double a14 = 0.0;
-        a14 += 1.0;
-        const double v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a14);
-        ir::table_pullback_of<360u>(v11[i], v12[i], v16, a11);
-        ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[0][i], v7[i], v11[i], a11, g[0], a7);
-        ir::table_pullback_of<360u>(v7[i], v9[i], a14, a7);
-        ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v8[i], a14, g[1]);
-        ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v7[i], a7, g[1], sink);
-        ir::table_pullback_of<360u>(xb[0][i], v5[i], a14, g[0]);
+        double a8 = 0.0;
+        double a12 = 0.0;
+        double a15 = 0.0;
+        a15 += 1.0;
+        const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
+        ir::table_pullback_of<360u>(v12[i], v13[i], v17, a12);
+        ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[0][i], v8[i], v12[i], a12, sink, a8);
+        ir::table_pullback_of<360u>(v8[i], v10[i], a15, a8);
+        const double v19 = ir::binary_value_of<(ir::BinaryOp)3>(a15, xb[1][i]);
+        const double v21 = ir::binary_value_of<(ir::BinaryOp)0>(v19, a8);
+        g[1] += v21;
         for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 2u:
         return 0u;
@@ -292,6 +305,10 @@ struct yule_simon_lpmf_family {
         return 1u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

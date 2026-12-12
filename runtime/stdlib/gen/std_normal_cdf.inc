@@ -80,22 +80,23 @@ struct std_normal_cdf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v1 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[0]);
-    const double v3 = ir::binary_value_of<(ir::BinaryOp)2>(v1, 0x1.6a09e667f3bcdp-1);
-    const double v4 = ir::unary_value_of<(ir::UnaryOp)19>(0u, v3);
-    const double v6 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, v4);
+    const double v3 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[0]);
+    const double v5 = ir::binary_value_of<(ir::BinaryOp)2>(v3, 0x1.6a09e667f3bcdp-1);
+    const double v6 = ir::unary_value_of<(ir::UnaryOp)19>(0u, v5);
+    const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, v6);
     if constexpr (kGrad) {
-      double a3 = 0.0;
-      double a6 = 0.0;
-      a6 += 1.0;
-      const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(a6, 0x1.0000000000000p-1);
-      ir::unary_pullback_of<(ir::UnaryOp)19>(0u, v3, v4, v8, a3);
-      const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(a3, 0x1.6a09e667f3bcdp-1);
-      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, x[0], v1, v10, g[0]);
+      double a5 = 0.0;
+      double a8 = 0.0;
+      a8 += 1.0;
+      const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(a8, 0x1.0000000000000p-1);
+      ir::unary_pullback_of<(ir::UnaryOp)19>(0u, v5, v6, v10, a5);
+      const double v12 = ir::binary_value_of<(ir::BinaryOp)2>(a5, 0x1.6a09e667f3bcdp-1);
+      const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
+      g[0] += v13;
     } else {
       (void)g;
     }
-    return v6;
+    return v8;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -104,42 +105,46 @@ struct std_normal_cdf_family {
     (void)pre;
     (void)gb;
     (void)act;
-    alignas(64) double v1[kB];
-    alignas(64) double v3[kB];
-    alignas(64) double v4[kB];
+    alignas(64) double v5[kB];
+    alignas(64) double v6[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v1[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[0][i]);
-      v3[i] = ir::binary_value_of<(ir::BinaryOp)2>(v1[i], 0x1.6a09e667f3bcdp-1);
+      const double v3 = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[0][i]);
+      v5[i] = ir::binary_value_of<(ir::BinaryOp)2>(v3, 0x1.6a09e667f3bcdp-1);
     }
-    block_erfc(v3, v4, nb);
+    block_erfc(v5, v6, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v6 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, v4[i]);
-      lpb[i] = v6;
+      const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, v6[i]);
+      lpb[i] = v8;
     }
     if constexpr (kGrad) {
       for (int i = 0; i < nb; ++i) {
         double g[kArgs] = {};
-        double a3 = 0.0;
-        double a6 = 0.0;
-        a6 += 1.0;
-        const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(a6, 0x1.0000000000000p-1);
-        ir::unary_pullback_of<(ir::UnaryOp)19>(0u, v3[i], v4[i], v8, a3);
-        const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(a3, 0x1.6a09e667f3bcdp-1);
-        ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[0][i], v1[i], v10, g[0]);
+        double a5 = 0.0;
+        double a8 = 0.0;
+        a8 += 1.0;
+        const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(a8, 0x1.0000000000000p-1);
+        ir::unary_pullback_of<(ir::UnaryOp)19>(0u, v5[i], v6[i], v10, a5);
+        const double v12 = ir::binary_value_of<(ir::BinaryOp)2>(a5, 0x1.6a09e667f3bcdp-1);
+        const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
+        g[0] += v13;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 1u:
         return 0u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

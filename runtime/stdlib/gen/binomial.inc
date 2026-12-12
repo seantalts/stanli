@@ -167,38 +167,36 @@ struct binomial_lpmf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v8 = (x[0] == 0x0.0p+0) ? 1.0 : 0.0;
-    const double v13 = (v8 != 0.0) ? 0x1.0000000000000p+0 : x[2];
-    const double v14 = (x[0] == x[1]) ? 1.0 : 0.0;
-    const double v19 = (v14 != 0.0) ? 0x0.0p+0 : x[2];
-    const double v20 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v13);
-    const double v21 = ir::binary_value_of<(ir::BinaryOp)2>(x[0], v20);
-    const double v22 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
-    const double v23 = ir::unary_value_of<(ir::UnaryOp)29>(0u, v19);
-    const double v24 = ir::binary_value_of<(ir::BinaryOp)2>(v22, v23);
-    const double v31 = (v8 != 0.0) ? 0x0.0p+0 : v21;
-    const double v37 = (v14 != 0.0) ? 0x0.0p+0 : v24;
-    const double v38 = ir::binary_value_of<(ir::BinaryOp)0>(v31, v37);
+    const double v9 = (x[0] == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v11 = (v9 != 0.0) ? 0x1.0000000000000p+0 : x[2];
+    const double v12 = (x[0] == x[1]) ? 1.0 : 0.0;
+    const double v13 = (v12 != 0.0) ? 0x0.0p+0 : x[2];
+    const double v14 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v11);
+    const double v15 = ir::binary_value_of<(ir::BinaryOp)2>(x[0], v14);
+    const double v16 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)29>(0u, v13);
+    const double v18 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v17);
+    const double v19 = (v9 != 0.0) ? 0x0.0p+0 : v15;
+    const double v20 = (v12 != 0.0) ? 0x0.0p+0 : v18;
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)0>(v19, v20);
     if constexpr (kGrad) {
-      double sink = 0.0;
-      double a19 = 0.0;
-      double a38 = 0.0;
-      a38 += 1.0;
-      const double v41 = (v14 != 0.0) ? 0x0.0p+0 : a38;
-      const double v43 = (v8 != 0.0) ? 0x0.0p+0 : a38;
-      const double v44 = ir::binary_value_of<(ir::BinaryOp)2>(v41, v23);
-      const double v45 = ir::binary_value_of<(ir::BinaryOp)2>(v41, v22);
-      ir::unary_pullback_of<(ir::UnaryOp)29>(0u, v19, v23, v45, a19);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[1], x[0], v22, v44, g[1], g[0]);
-      const double v46 = ir::binary_value_of<(ir::BinaryOp)2>(v43, x[0]);
-      ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[0], v20, v21, v43, g[0], sink);
-      const double v47 = ir::binary_value_of<(ir::BinaryOp)3>(v46, v13);
-      g[2] += (v14 == 0.0) ? a19 : 0.0;
-      g[2] += (v8 == 0.0) ? v47 : 0.0;
+      double a13 = 0.0;
+      double a21 = 0.0;
+      a21 += 1.0;
+      const double v24 = (v12 != 0.0) ? 0x0.0p+0 : a21;
+      const double v26 = (v9 != 0.0) ? 0x0.0p+0 : a21;
+      const double v27 = ir::binary_value_of<(ir::BinaryOp)2>(v24, v16);
+      ir::unary_pullback_of<(ir::UnaryOp)29>(0u, v13, v17, v27, a13);
+      const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(v26, x[0]);
+      const double v29 = ir::binary_value_of<(ir::BinaryOp)3>(v28, v11);
+      const double v32 = (v12 != 0.0) ? 0x0.0p+0 : a13;
+      const double v34 = (v9 != 0.0) ? 0x0.0p+0 : v29;
+      const double v35 = ir::binary_value_of<(ir::BinaryOp)0>(v32, v34);
+      g[2] += v35;
     } else {
       (void)g;
     }
-    return v38;
+    return v21;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -207,54 +205,52 @@ struct binomial_lpmf_family {
     (void)pre;
     (void)gb;
     (void)act;
-    alignas(64) double v8[kB];
+    alignas(64) double v9[kB];
+    alignas(64) double v11[kB];
+    alignas(64) double v12[kB];
     alignas(64) double v13[kB];
     alignas(64) double v14[kB];
-    alignas(64) double v19[kB];
-    alignas(64) double v20[kB];
-    alignas(64) double v21[kB];
-    alignas(64) double v22[kB];
-    alignas(64) double v23[kB];
+    alignas(64) double v15[kB];
+    alignas(64) double v16[kB];
+    alignas(64) double v17[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v8[i] = (xb[0][i] == 0x0.0p+0) ? 1.0 : 0.0;
-      v13[i] = (v8[i] != 0.0) ? 0x1.0000000000000p+0 : xb[2][i];
-      v14[i] = (xb[0][i] == xb[1][i]) ? 1.0 : 0.0;
-      v19[i] = (v14[i] != 0.0) ? 0x0.0p+0 : xb[2][i];
+      v9[i] = (xb[0][i] == 0x0.0p+0) ? 1.0 : 0.0;
+      v11[i] = (v9[i] != 0.0) ? 0x1.0000000000000p+0 : xb[2][i];
+      v12[i] = (xb[0][i] == xb[1][i]) ? 1.0 : 0.0;
+      v13[i] = (v12[i] != 0.0) ? 0x0.0p+0 : xb[2][i];
     }
-    block_log(v13, v20, nb);
+    block_log(v11, v14, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v21[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v20[i]);
-      v22[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[1][i], xb[0][i]);
+      v15[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v14[i]);
+      v16[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[1][i], xb[0][i]);
     }
-    block_log1m(v19, v23, nb);
+    block_log1m(v13, v17, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v24 = ir::binary_value_of<(ir::BinaryOp)2>(v22[i], v23[i]);
-      const double v31 = (v8[i] != 0.0) ? 0x0.0p+0 : v21[i];
-      const double v37 = (v14[i] != 0.0) ? 0x0.0p+0 : v24;
-      const double v38 = ir::binary_value_of<(ir::BinaryOp)0>(v31, v37);
-      lpb[i] = v38;
+      const double v18 = ir::binary_value_of<(ir::BinaryOp)2>(v16[i], v17[i]);
+      const double v19 = (v9[i] != 0.0) ? 0x0.0p+0 : v15[i];
+      const double v20 = (v12[i] != 0.0) ? 0x0.0p+0 : v18;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)0>(v19, v20);
+      lpb[i] = v21;
     }
     if constexpr (kGrad) {
       for (int i = 0; i < nb; ++i) {
         double g[kArgs] = {};
-        double sink = 0.0;
-        double a19 = 0.0;
-        double a38 = 0.0;
-        a38 += 1.0;
-        const double v41 = (v14[i] != 0.0) ? 0x0.0p+0 : a38;
-        const double v43 = (v8[i] != 0.0) ? 0x0.0p+0 : a38;
-        const double v44 = ir::binary_value_of<(ir::BinaryOp)2>(v41, v23[i]);
-        const double v45 = ir::binary_value_of<(ir::BinaryOp)2>(v41, v22[i]);
-        ir::unary_pullback_of<(ir::UnaryOp)29>(0u, v19[i], v23[i], v45, a19);
-        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], xb[0][i], v22[i], v44, g[1], g[0]);
-        const double v46 = ir::binary_value_of<(ir::BinaryOp)2>(v43, xb[0][i]);
-        ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[0][i], v20[i], v21[i], v43, g[0], sink);
-        const double v47 = ir::binary_value_of<(ir::BinaryOp)3>(v46, v13[i]);
-        g[2] += (v14[i] == 0.0) ? a19 : 0.0;
-        g[2] += (v8[i] == 0.0) ? v47 : 0.0;
+        double a13 = 0.0;
+        double a21 = 0.0;
+        a21 += 1.0;
+        const double v24 = (v12[i] != 0.0) ? 0x0.0p+0 : a21;
+        const double v26 = (v9[i] != 0.0) ? 0x0.0p+0 : a21;
+        const double v27 = ir::binary_value_of<(ir::BinaryOp)2>(v24, v16[i]);
+        ir::unary_pullback_of<(ir::UnaryOp)29>(0u, v13[i], v17[i], v27, a13);
+        const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(v26, xb[0][i]);
+        const double v29 = ir::binary_value_of<(ir::BinaryOp)3>(v28, v11[i]);
+        const double v32 = (v12[i] != 0.0) ? 0x0.0p+0 : a13;
+        const double v34 = (v9[i] != 0.0) ? 0x0.0p+0 : v29;
+        const double v35 = ir::binary_value_of<(ir::BinaryOp)0>(v32, v34);
+        g[2] += v35;
         for (int k = 2; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
@@ -265,43 +261,38 @@ struct binomial_lpmf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v7 = stan::math::binomial_coefficient_log(x[1], x[0]);
-    const double v9 = (x[0] == 0x0.0p+0) ? 1.0 : 0.0;
-    const double v14 = (v9 != 0.0) ? 0x1.0000000000000p+0 : x[2];
-    const double v15 = (x[0] == x[1]) ? 1.0 : 0.0;
-    const double v20 = (v15 != 0.0) ? 0x0.0p+0 : x[2];
-    const double v21 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v14);
-    const double v22 = ir::binary_value_of<(ir::BinaryOp)2>(x[0], v21);
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
-    const double v24 = ir::unary_value_of<(ir::UnaryOp)29>(0u, v20);
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(v23, v24);
-    const double v32 = (v9 != 0.0) ? 0x0.0p+0 : v22;
-    const double v38 = (v15 != 0.0) ? 0x0.0p+0 : v25;
-    const double v39 = ir::binary_value_of<(ir::BinaryOp)0>(v32, v38);
-    const double v40 = ir::binary_value_of<(ir::BinaryOp)0>(v7, v39);
+    const double v8 = stan::math::binomial_coefficient_log(x[1], x[0]);
+    const double v10 = (x[0] == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v12 = (v10 != 0.0) ? 0x1.0000000000000p+0 : x[2];
+    const double v13 = (x[0] == x[1]) ? 1.0 : 0.0;
+    const double v14 = (v13 != 0.0) ? 0x0.0p+0 : x[2];
+    const double v15 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v12);
+    const double v16 = ir::binary_value_of<(ir::BinaryOp)2>(x[0], v15);
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
+    const double v18 = ir::unary_value_of<(ir::UnaryOp)29>(0u, v14);
+    const double v19 = ir::binary_value_of<(ir::BinaryOp)2>(v17, v18);
+    const double v20 = (v10 != 0.0) ? 0x0.0p+0 : v16;
+    const double v21 = (v13 != 0.0) ? 0x0.0p+0 : v19;
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)0>(v20, v21);
+    const double v23 = ir::binary_value_of<(ir::BinaryOp)0>(v8, v22);
     if constexpr (kGrad) {
-      double sink = 0.0;
-      double a7 = 0.0;
-      double a20 = 0.0;
-      double a40 = 0.0;
-      a40 += 1.0;
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v7, v39, v40, a40, a7, sink);
-      const double v43 = (v15 != 0.0) ? 0x0.0p+0 : a40;
-      const double v45 = (v9 != 0.0) ? 0x0.0p+0 : a40;
-      const double v46 = ir::binary_value_of<(ir::BinaryOp)2>(v43, v24);
-      const double v47 = ir::binary_value_of<(ir::BinaryOp)2>(v43, v23);
-      ir::unary_pullback_of<(ir::UnaryOp)29>(0u, v20, v24, v47, a20);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[1], x[0], v23, v46, g[1], g[0]);
-      const double v48 = ir::binary_value_of<(ir::BinaryOp)2>(v45, x[0]);
-      ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[0], v21, v22, v45, g[0], sink);
-      const double v49 = ir::binary_value_of<(ir::BinaryOp)3>(v48, v14);
-      g[2] += (v15 == 0.0) ? a20 : 0.0;
-      g[2] += (v9 == 0.0) ? v49 : 0.0;
-      if (a7 != 0.0) { const double d_ab_7 = stdlib_digamma(x[1] - x[0] + 1.0); g[1] += a7 * (stdlib_digamma(x[1] + 1.0) - d_ab_7); g[0] += a7 * (d_ab_7 - stdlib_digamma(x[0] + 1.0)); }
+      double a14 = 0.0;
+      double a23 = 0.0;
+      a23 += 1.0;
+      const double v26 = (v13 != 0.0) ? 0x0.0p+0 : a23;
+      const double v28 = (v10 != 0.0) ? 0x0.0p+0 : a23;
+      const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(v26, v17);
+      ir::unary_pullback_of<(ir::UnaryOp)29>(0u, v14, v18, v29, a14);
+      const double v30 = ir::binary_value_of<(ir::BinaryOp)2>(v28, x[0]);
+      const double v31 = ir::binary_value_of<(ir::BinaryOp)3>(v30, v12);
+      const double v34 = (v13 != 0.0) ? 0x0.0p+0 : a14;
+      const double v36 = (v10 != 0.0) ? 0x0.0p+0 : v31;
+      const double v37 = ir::binary_value_of<(ir::BinaryOp)0>(v34, v36);
+      g[2] += v37;
     } else {
       (void)g;
     }
-    return v40;
+    return v23;
   }
   template <bool kGrad>
   static void v1_block(const double* const* xb, const double* pre,
@@ -310,68 +301,61 @@ struct binomial_lpmf_family {
     (void)pre;
     (void)gb;
     (void)act;
-    alignas(64) double v7[kB];
-    alignas(64) double v9[kB];
+    alignas(64) double v8[kB];
+    alignas(64) double v10[kB];
+    alignas(64) double v12[kB];
+    alignas(64) double v13[kB];
     alignas(64) double v14[kB];
     alignas(64) double v15[kB];
-    alignas(64) double v20[kB];
-    alignas(64) double v21[kB];
-    alignas(64) double v22[kB];
-    alignas(64) double v23[kB];
-    alignas(64) double v24[kB];
-    alignas(64) double v39[kB];
-    alignas(64) double v40[kB];
+    alignas(64) double v16[kB];
+    alignas(64) double v17[kB];
+    alignas(64) double v18[kB];
     for (int i = 0; i < nb; ++i) {
-      v7[i] = stan::math::binomial_coefficient_log(xb[1][i], xb[0][i]);
-      v9[i] = (xb[0][i] == 0x0.0p+0) ? 1.0 : 0.0;
-      v14[i] = (v9[i] != 0.0) ? 0x1.0000000000000p+0 : xb[2][i];
-      v15[i] = (xb[0][i] == xb[1][i]) ? 1.0 : 0.0;
-      v20[i] = (v15[i] != 0.0) ? 0x0.0p+0 : xb[2][i];
+      v8[i] = stan::math::binomial_coefficient_log(xb[1][i], xb[0][i]);
+      v10[i] = (xb[0][i] == 0x0.0p+0) ? 1.0 : 0.0;
+      v12[i] = (v10[i] != 0.0) ? 0x1.0000000000000p+0 : xb[2][i];
+      v13[i] = (xb[0][i] == xb[1][i]) ? 1.0 : 0.0;
+      v14[i] = (v13[i] != 0.0) ? 0x0.0p+0 : xb[2][i];
     }
-    block_log(v14, v21, nb);
+    block_log(v12, v15, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v22[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v21[i]);
-      v23[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[1][i], xb[0][i]);
+      v16[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], v15[i]);
+      v17[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[1][i], xb[0][i]);
     }
-    block_log1m(v20, v24, nb);
+    block_log1m(v14, v18, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(v23[i], v24[i]);
-      const double v32 = (v9[i] != 0.0) ? 0x0.0p+0 : v22[i];
-      const double v38 = (v15[i] != 0.0) ? 0x0.0p+0 : v25;
-      v39[i] = ir::binary_value_of<(ir::BinaryOp)0>(v32, v38);
-      v40[i] = ir::binary_value_of<(ir::BinaryOp)0>(v7[i], v39[i]);
-      lpb[i] = v40[i];
+      const double v19 = ir::binary_value_of<(ir::BinaryOp)2>(v17[i], v18[i]);
+      const double v20 = (v10[i] != 0.0) ? 0x0.0p+0 : v16[i];
+      const double v21 = (v13[i] != 0.0) ? 0x0.0p+0 : v19;
+      const double v22 = ir::binary_value_of<(ir::BinaryOp)0>(v20, v21);
+      const double v23 = ir::binary_value_of<(ir::BinaryOp)0>(v8[i], v22);
+      lpb[i] = v23;
     }
     if constexpr (kGrad) {
       for (int i = 0; i < nb; ++i) {
         double g[kArgs] = {};
-        double sink = 0.0;
-        double a7 = 0.0;
-        double a20 = 0.0;
-        double a40 = 0.0;
-        a40 += 1.0;
-        ir::binary_pullback_of<(ir::BinaryOp)0>(0, v7[i], v39[i], v40[i], a40, a7, sink);
-        const double v43 = (v15[i] != 0.0) ? 0x0.0p+0 : a40;
-        const double v45 = (v9[i] != 0.0) ? 0x0.0p+0 : a40;
-        const double v46 = ir::binary_value_of<(ir::BinaryOp)2>(v43, v24[i]);
-        const double v47 = ir::binary_value_of<(ir::BinaryOp)2>(v43, v23[i]);
-        ir::unary_pullback_of<(ir::UnaryOp)29>(0u, v20[i], v24[i], v47, a20);
-        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], xb[0][i], v23[i], v46, g[1], g[0]);
-        const double v48 = ir::binary_value_of<(ir::BinaryOp)2>(v45, xb[0][i]);
-        ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[0][i], v21[i], v22[i], v45, g[0], sink);
-        const double v49 = ir::binary_value_of<(ir::BinaryOp)3>(v48, v14[i]);
-        g[2] += (v15[i] == 0.0) ? a20 : 0.0;
-        g[2] += (v9[i] == 0.0) ? v49 : 0.0;
-        if (a7 != 0.0) { const double d_ab_7 = stdlib_digamma(xb[1][i] - xb[0][i] + 1.0); g[1] += a7 * (stdlib_digamma(xb[1][i] + 1.0) - d_ab_7); g[0] += a7 * (d_ab_7 - stdlib_digamma(xb[0][i] + 1.0)); }
+        double a14 = 0.0;
+        double a23 = 0.0;
+        a23 += 1.0;
+        const double v26 = (v13[i] != 0.0) ? 0x0.0p+0 : a23;
+        const double v28 = (v10[i] != 0.0) ? 0x0.0p+0 : a23;
+        const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(v26, v17[i]);
+        ir::unary_pullback_of<(ir::UnaryOp)29>(0u, v14[i], v18[i], v29, a14);
+        const double v30 = ir::binary_value_of<(ir::BinaryOp)2>(v28, xb[0][i]);
+        const double v31 = ir::binary_value_of<(ir::BinaryOp)3>(v30, v12[i]);
+        const double v34 = (v13[i] != 0.0) ? 0x0.0p+0 : a14;
+        const double v36 = (v10[i] != 0.0) ? 0x0.0p+0 : v31;
+        const double v37 = ir::binary_value_of<(ir::BinaryOp)0>(v34, v36);
+        g[2] += v37;
         for (int k = 2; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 2u:
         return 0u;
@@ -379,6 +363,10 @@ struct binomial_lpmf_family {
         return 1u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>
