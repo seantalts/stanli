@@ -6,7 +6,14 @@ This document tracks repeatable performance benchmarks for:
 2. **Browser WebAssembly runtime** (`build-wasm/stanli.js` + `build-wasm/stanli.wasm`, executed under Node via [`tools/bench_wasm.cjs`](../tools/bench_wasm.cjs)), where the interpreter is the sole execution engine.
 3. **WASM artifact size** (`stanli.wasm` and `stanli.js`, raw and level-9 gzip bytes).
 
-All measurements use **Default compiler mode only** (`stanli-compile` with no `--fast-math`).
+All measurements use Stanli's default compiler mode (`stanli-compile`).
+
+## Prerequisites
+
+- A local `posteriordb` checkout at `deps/posteriordb` (or passed via `--pdb PATH`).
+- A built `stanli-compile` binary (auto-detected beside `--native-bench` / `--base-native`, in `deps/stanc3/stanli-compile`, or `build-rel/stanli-compile`; override with `--compiler PATH`).
+- For native runs: a release `bench_grad` binary (`build-rel/bench_grad`).
+- For WASM runs: Node.js (`node`) and a release WASM build directory (`build-wasm/` containing `stanli.js` and `stanli.wasm`).
 
 ## Curated Suite
 
@@ -18,13 +25,15 @@ All measurements use **Default compiler mode only** (`stanli-compile` with no `-
 
 ## How to Run
 
-### Single-build baseline
+### Single-build baseline (all 13 models)
 
 ```sh
 python3 tools/bench_interp_wasm.py \
   --native-bench build-rel/bench_grad \
   --wasm-dir build-wasm \
   --rounds 5 \
+  --warmup-ms 150 \
+  --measure-ms 200 \
   --json-out /tmp/interp_wasm_baseline.json \
   --tsv-out /tmp/interp_wasm_baseline.tsv
 ```

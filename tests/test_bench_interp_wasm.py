@@ -6,7 +6,10 @@ import contextlib
 import gzip
 import io
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -91,6 +94,174 @@ class BenchInterpWasmTest(unittest.TestCase):
         slow_ok = biw.summarize_ab([1000.0, 1000.0, 1000.0], [1080.0, 1070.0, 1090.0],
                                    regression_threshold_pct=10.0)
         self.assertFalse(slow_ok["regression"])
+
+        # Non-proportional samples: arm medians are both 200, but 2 of 3 paired
+        # rounds are 10% slower -> paired median ratio is 10/11 (0.909x), +10%.
+        nonprop = biw.summarize_ab([100.0, 200.0, 300.0], [110.0, 200.0, 330.0],
+                                   regression_threshold_pct=5.0)
+        self.assertAlmostEqual(nonprop["median_ratio"], 1.0)
+        self.assertAlmostEqual(nonprop["speedup"], 10.0 / 11.0)
+        self.assertAlmostEqual(nonprop["paired_speedup_median"], 10.0 / 11.0)
+        self.assertAlmostEqual(nonprop["delta_pct"], 10.0)
+        self.assertTrue(nonprop["regression"])
+
+        with self.assertRaises(ValueError):
+            biw.summarize_ab([100.0, 200.0], [100.0])
+
+    def test_parse_jit_stats_ran(self):
+        self.assertTrue(biw.parse_jit_stats_ran(
+            "stanli_jit summary: compiled=1 fallback=0 jit_runs=100 interp_runs=0\n"
+        ))
+        self.assertFalse(biw.parse_jit_stats_ran(
+            "stanli_jit summary: compiled=0 fallback=1 jit_runs=0 interp_runs=5\n"
+        ))
+        self.assertFalse(biw.parse_jit_stats_ran(""))
+
+    def test_explicit_compiler_does_not_fallback_and_stderr_is_surfaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "does-not-exist"
+            with self.assertRaises(FileNotFoundError):
+                biw.find_compiler(missing, [])
+
+            nonexec = root / "stanli-compile"
+            nonexec.write_text("#!/bin/sh\n")
+            nonexec.chmod(0o644)
+            with self.assertRaises(PermissionError):
+                biw.find_compiler(nonexec, [])
+
+            with self.assertRaises(RuntimeError) as ctx:
+                biw._run_subprocess(
+                    [sys.executable, "-c",
+                     "import sys; sys.stderr.write('boom details\\n'); sys.exit(7)"],
+                    context="my_model [new native interp round 2]",
+                )
+            msg = str(ctx.exception)
+            self.assertIn("my_model [new native interp round 2]", msg)
+            self.assertIn("exit 7", msg)
+            self.assertIn("boom details", msg)
+
+            with self.assertRaises(RuntimeError) as ctx2:
+                biw._run_subprocess(
+                    [str(missing)],
+                    context="my_model [compile]",
+                )
+            self.assertIn("my_model [compile]", str(ctx2.exception))
+
+    def test_materialize_case_hashes_source_and_compiler_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stan = root / "m.stan"
+            data = root / "d.json"
+            work = root / "work"
+            comp1 = root / "comp1"
+            comp2 = root / "comp2"
+            stan.write_text("model { }")
+            data.write_text('{"x": 1}')
+            comp1.write_text("#!/bin/sh\necho STANLI5:v1\n")
+            comp2.write_text("#!/bin/sh\necho STANLI5:v2\n")
+            comp1.chmod(0o755)
+            comp2.chmod(0o755)
+            case = biw.ResolvedCase("m-m", "tiny", "m", "d", stan, data)
+
+            biw._FILE_HASH_CACHE.clear()
+            mir1, dat1 = biw.materialize_case(case, comp1, work, timeout=10.0)
+            self.assertEqual(mir1.read_text().strip(), "STANLI5:v1")
+            self.assertEqual(dat1.read_text(), '{"x": 1}')
+
+            # Different compiler produces a distinct hashed MIR file (no stale reuse).
+            mir2, dat2 = biw.materialize_case(case, comp2, work, timeout=10.0)
+            self.assertNotEqual(mir1, mir2)
+            self.assertEqual(dat1, dat2)
+            self.assertEqual(mir2.read_text().strip(), "STANLI5:v2")
+
+            # Modified Stan source invalidates MIR cache key.
+            stan.write_text("parameters { real x; } model { x ~ std_normal(); }")
+            biw._FILE_HASH_CACHE.clear()
+            mir3, _ = biw.materialize_case(case, comp2, work, timeout=10.0)
+            self.assertNotEqual(mir2, mir3)
+
+    def test_bench_wasm_cjs_legacy_json_and_error_checks(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mir = root / "example.mir"
+            dat = root / "example.json"
+            mir.write_text("STANLI5:stub")
+            dat.write_text("{}")
+
+            def write_stub(name: str, grad_body: str) -> Path:
+                p = root / name
+                p.write_text(
+                    "module.exports = async function() {\n"
+                    "  const buf = new ArrayBuffer(65536);\n"
+                    "  const f64 = new Float64Array(buf);\n"
+                    "  let ptr = 64;\n"
+                    "  return {\n"
+                    "    HEAPF64: f64,\n"
+                    "    stringToNewUTF8: () => 8,\n"
+                    "    UTF8ToString: () => 'err',\n"
+                    "    _malloc: (n) => { const p = ptr; ptr += ((n + 7) & ~7); return p; },\n"
+                    "    _free: () => {},\n"
+                    "    _stanli_model_new_with_opts: () => 1,\n"
+                    "    _stanli_model_free: () => {},\n"
+                    "    _stanli_n_unconstrained: () => 2,\n"
+                    f"    _stanli_grad: (m, q, lp, g) => {{ {grad_body} }},\n"
+                    "  };\n"
+                    "};\n"
+                )
+                return p
+
+            ok_mod = write_stub(
+                "ok.js",
+                "f64[lp/8] = -1.5; f64[g/8] = 0.25; f64[g/8 + 1] = -0.5; return 0;"
+            )
+            # Legacy CLI: example.mir stays example.mir for --filter matching
+            legacy = subprocess.run(
+                [node, str(biw.BENCH_WASM_CJS), "--module", str(ok_mod),
+                 "--mir", str(mir), "--data", str(dat),
+                 "--filter", "example.mir", "--iters", "5"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("example.mir", legacy.stdout)
+            self.assertIn("geomean", legacy.stdout)
+
+            # --json mode with --target-ms
+            js_proc = subprocess.run(
+                [node, str(biw.BENCH_WASM_CJS), "--module", str(ok_mod),
+                 "--mir", str(mir), "--data", str(dat),
+                 "--target-ms", "20", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            parsed = biw.parse_bench_wasm_output(js_proc.stdout)
+            self.assertEqual(parsed["n_params"], 2)
+            self.assertGreater(parsed["ns_per_grad"], 0.0)
+            self.assertIsNotNone(parsed["prep_s"])
+
+            # Non-zero status fails cleanly with model name
+            err_mod = write_stub("err.js", "return 2;")
+            err_proc = subprocess.run(
+                [node, str(biw.BENCH_WASM_CJS), "--module", str(err_mod),
+                 "--mir", str(mir), "--data", str(dat), "--iters", "5", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(err_proc.returncode, 0)
+            self.assertIn("example", err_proc.stderr)
+
+            # Non-finite gradient fails cleanly with model name
+            nan_mod = write_stub(
+                "nan.js",
+                "f64[lp/8] = -1.0; f64[g/8] = NaN; f64[g/8 + 1] = 0.0; return 0;"
+            )
+            nan_proc = subprocess.run(
+                [node, str(biw.BENCH_WASM_CJS), "--module", str(nan_mod),
+                 "--mir", str(mir), "--data", str(dat), "--iters", "5", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(nan_proc.returncode, 0)
+            self.assertIn("non-finite gradient", nan_proc.stderr)
 
     def test_parse_bench_grad_timed_and_prep(self):
         timed_stdout = (
@@ -241,6 +412,11 @@ class BenchInterpWasmTest(unittest.TestCase):
 
             compiler = root / "stanli-compile"
             compiler.write_text("#!/bin/sh\n")
+            compiler.chmod(0o755)
+            base_n = root / "bench_base"
+            new_n = root / "bench_new"
+            base_n.write_text("#!/bin/sh\n")
+            new_n.write_text("#!/bin/sh\n")
             base_w = root / "wbase"
             new_w = root / "wnew"
             base_w.mkdir()
@@ -259,17 +435,31 @@ class BenchInterpWasmTest(unittest.TestCase):
                 dat.write_text("{}")
                 return mir, dat
 
-            def fake_wasm_timed(node_bin, wasm_dir, mir, data, measure_ms, timeout):
+            def fake_native_timed(bench_bin, mir, data, disable_jit, warmup_ms,
+                                  measure_ms, timeout, *, context=""):
+                if disable_jit:
+                    ns = 500.0 if Path(bench_bin) == base_n.resolve() else 450.0
+                    return ns, 10, False
+                # Simulate STANLI_ENABLE_JIT=OFF on new_n -> jit_ran=False
+                jit_ran = Path(bench_bin) == base_n.resolve()
+                return 200.0, 10, jit_ran
+
+            def fake_wasm_timed(node_bin, wasm_dir, mir, data, measure_ms,
+                                timeout, *, context=""):
                 ns = 1000.0 if Path(wasm_dir) == base_w.resolve() else 1200.0
                 return {"ns_per_grad": ns, "n_params": 10, "prep_s": 0.01, "first_grad_s": 0.001}
 
             buf = io.StringIO()
             with mock.patch.object(biw, "materialize_case", side_effect=fake_materialize), \
+                 mock.patch.object(biw, "_run_native_timed", side_effect=fake_native_timed), \
                  mock.patch.object(biw, "_run_wasm_timed", side_effect=fake_wasm_timed), \
                  contextlib.redirect_stdout(buf):
                 rc = biw.main([
+                    "--base-native", str(base_n),
+                    "--new-native", str(new_n),
                     "--base-wasm", str(base_w),
                     "--new-wasm", str(new_w),
+                    "--include-jit",
                     "--pdb", str(root / "pdb"),
                     "--compiler", str(compiler),
                     "--models", "eight_schools_noncentered",
@@ -284,6 +474,8 @@ class BenchInterpWasmTest(unittest.TestCase):
             self.assertIn("REGRESSION", buf.getvalue())
             saved = json.loads(json_out.read_text())
             self.assertEqual(saved["mode"], "abba")
+            self.assertFalse(saved["models"][0]["native_jit_available"])
+            self.assertIsNone(saved["models"][0]["native_jit"])
             self.assertEqual(len(saved["regressions"]), 1)
             self.assertTrue(tsv_out.is_file())
 

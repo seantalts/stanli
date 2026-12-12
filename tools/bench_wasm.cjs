@@ -20,8 +20,8 @@ const path = require("path");
 const repo = path.resolve(__dirname, "..");
 const args = process.argv.slice(2);
 let modPath = path.join(repo, "build-wasm", "stanli.js");
-let iters = 0;  // 0 = auto-calibrate to ~targetMs per model
-let targetMs = 1000;
+let iters = 0;  // 0 = auto-calibrate (~1s legacy, or --target-ms when passed)
+let targetMs = null;
 let filter = "";
 let jsonOut = false;
 // --mir/--data time a model that is not a fixture, which is how a big
@@ -92,10 +92,23 @@ function loadModel(M, stem, dataFile) {
   return model;
 }
 
+function checkFiniteGrad(M, n, lpPtr, gradPtr, stem) {
+  const lp = M.HEAPF64[lpPtr / 8];
+  if (!Number.isFinite(lp))
+    throw new Error(stem + ": non-finite log density (" + lp + ")");
+  const base = gradPtr / 8;
+  for (let i = 0; i < n; ++i) {
+    const g = M.HEAPF64[base + i];
+    if (!Number.isFinite(g))
+      throw new Error(stem + ": non-finite gradient at index " + i + " (" + g + ")");
+  }
+}
+
 createStanli().then((M) => {
   const rows = [];
   const work = adhocMir
-      ? [[path.basename(adhocMir, path.extname(adhocMir)), null]]
+      ? [[jsonOut ? path.basename(adhocMir, path.extname(adhocMir))
+                  : path.basename(adhocMir, ".sexp"), null]]
       : MODELS;
   for (const [stem, dataFile] of work) {
     if (filter && !stem.includes(filter)) continue;
@@ -113,39 +126,64 @@ createStanli().then((M) => {
     const qPtr = M._malloc(8 * n);
     const lpPtr = M._malloc(8);
     const gradPtr = M._malloc(8 * n);
-    // A fixed, non-zero point: zeros can sit exactly on a branch boundary
-    // and is not where a sampler spends its time.
-    for (let i = 0; i < n; ++i)
-      M.HEAPF64[qPtr / 8 + i] = 0.1 + 0.05 * (i % 7) - 0.15 * (i % 3);
+    try {
+      // A fixed, non-zero point: zeros can sit exactly on a branch boundary
+      // and is not where a sampler spends its time.
+      for (let i = 0; i < n; ++i)
+        M.HEAPF64[qPtr / 8 + i] = 0.1 + 0.05 * (i % 7) - 0.15 * (i % 3);
 
-    const run = (k) => {
-      for (let j = 0; j < k; ++j) M._stanli_grad(model, qPtr, lpPtr, gradPtr);
-    };
-    const fgT0 = process.hrtime.bigint();
-    M._stanli_grad(model, qPtr, lpPtr, gradPtr);
-    const firstGradNs = Number(process.hrtime.bigint() - fgT0);
-    const firstGradS = firstGradNs / 1e9;
-    // Warm up the JS JIT and WASM tier-up without spending many seconds on large models.
-    const warmCount = Math.max(5, Math.min(200, Math.round(100e6 / Math.max(firstGradNs, 1))));
-    run(warmCount);
-    let k = iters;
-    if (!k) {
-      const targetNs = Math.max(10, targetMs) * 1e6;
-      const calCount = Math.max(3, Math.min(200, Math.round(50e6 / Math.max(firstGradNs, 1))));
-      const t = process.hrtime.bigint();
-      run(calCount);
-      const per = Number(process.hrtime.bigint() - t) / calCount;
-      k = Math.max(3, Math.min(200000, Math.round(targetNs / Math.max(per, 1))));
+      const run = (k) => {
+        for (let j = 0; j < k; ++j) {
+          const rc = M._stanli_grad(model, qPtr, lpPtr, gradPtr);
+          if (rc !== 0)
+            throw new Error(stem + ": _stanli_grad failed with status " + rc);
+          if (!Number.isFinite(M.HEAPF64[lpPtr / 8]))
+            throw new Error(stem + ": non-finite log density during timing");
+        }
+        checkFiniteGrad(M, n, lpPtr, gradPtr, stem);
+      };
+      const fgT0 = process.hrtime.bigint();
+      const rc0 = M._stanli_grad(model, qPtr, lpPtr, gradPtr);
+      const firstGradNs = Number(process.hrtime.bigint() - fgT0);
+      if (rc0 !== 0)
+        throw new Error(stem + ": first _stanli_grad failed with status " + rc0);
+      checkFiniteGrad(M, n, lpPtr, gradPtr, stem);
+      const firstGradS = firstGradNs / 1e9;
+
+      if (targetMs === null) {
+        // Legacy warmup and ~1s auto-calibration behavior.
+        run(199);
+      } else {
+        const warmCount = Math.max(5, Math.min(200, Math.round(100e6 / Math.max(firstGradNs, 1))));
+        run(warmCount);
+      }
+      let k = iters;
+      if (!k) {
+        if (targetMs === null) {
+          const t = process.hrtime.bigint();
+          run(200);
+          const per = Number(process.hrtime.bigint() - t) / 200;
+          k = Math.max(200, Math.min(200000, Math.round(1e9 / Math.max(per, 1))));
+        } else {
+          const targetNs = Math.max(10, targetMs) * 1e6;
+          const calCount = Math.max(3, Math.min(200, Math.round(50e6 / Math.max(firstGradNs, 1))));
+          const t = process.hrtime.bigint();
+          run(calCount);
+          const per = Number(process.hrtime.bigint() - t) / calCount;
+          k = Math.max(3, Math.min(200000, Math.round(targetNs / Math.max(per, 1))));
+        }
+      }
+      const t0 = process.hrtime.bigint();
+      run(k);
+      const ns = Number(process.hrtime.bigint() - t0) / k;
+      rows.push({ model: stem, params: n, ns_per_grad: ns, iters: k,
+                  prep_s: prepS, first_grad_s: firstGradS });
+    } finally {
+      M._free(qPtr);
+      M._free(lpPtr);
+      M._free(gradPtr);
+      M._stanli_model_free(model);
     }
-    const t0 = process.hrtime.bigint();
-    run(k);
-    const ns = Number(process.hrtime.bigint() - t0) / k;
-    rows.push({ model: stem, params: n, ns_per_grad: ns, iters: k,
-                prep_s: prepS, first_grad_s: firstGradS });
-    M._free(qPtr);
-    M._free(lpPtr);
-    M._free(gradPtr);
-    M._stanli_model_free(model);
   }
 
   let logsum = 0;
@@ -170,4 +208,7 @@ createStanli().then((M) => {
   if (geomean !== null)
     console.log("geomean".padEnd(14) + "".padStart(8) +
                 geomean.toFixed(0).padStart(14));
+}).catch((err) => {
+  console.error(err && err.message ? err.message : String(err));
+  process.exit(1);
 });

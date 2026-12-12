@@ -17,12 +17,14 @@ import argparse
 import csv
 from dataclasses import dataclass
 import gzip
+import hashlib
 import io
 import json
 import math
 import os
 from pathlib import Path
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -119,18 +121,24 @@ def summarize_samples_ns(samples_ns: list[float]) -> dict:
 
 def summarize_ab(base_samples_ns: list[float], new_samples_ns: list[float],
                  regression_threshold_pct: float = 5.0) -> dict:
+    if len(base_samples_ns) != len(new_samples_ns):
+        raise ValueError(
+            f"unequal ABBA sample counts: base={len(base_samples_ns)}, "
+            f"new={len(new_samples_ns)}"
+        )
     base = summarize_samples_ns(base_samples_ns)
     new = summarize_samples_ns(new_samples_ns)
-    speedup = base["median_us"] / new["median_us"]
     paired_ratios = [b / n for b, n in zip(base_samples_ns, new_samples_ns)]
-    paired_speedup = statistics.median(paired_ratios) if paired_ratios else speedup
-    delta_pct = (new["median_us"] - base["median_us"]) / base["median_us"] * 100.0
+    paired_speedup = statistics.median(paired_ratios)
+    median_ratio = base["median_us"] / new["median_us"]
+    delta_pct = (1.0 / paired_speedup - 1.0) * 100.0
     regression = delta_pct > regression_threshold_pct
     return {
         "base": base,
         "new": new,
-        "speedup": speedup,
+        "speedup": paired_speedup,
         "paired_speedup_median": paired_speedup,
+        "median_ratio": median_ratio,
         "delta_pct": delta_pct,
         "regression": regression,
     }
@@ -250,20 +258,39 @@ def parse_bench_wasm_output(stdout: str) -> dict:
     raise ValueError(f"could not parse bench_wasm.cjs output: {stdout!r}")
 
 
+_JIT_SUMMARY_RE = re.compile(
+    r"stanli_jit summary:.*\bcompiled=(\d+).*\bjit_runs=(\d+)"
+)
+
+
+def parse_jit_stats_ran(stderr: str) -> bool:
+    """Return True if STANLI_JIT_STATS=1 stderr proves JIT compiled and ran."""
+    for line in stderr.splitlines():
+        m = _JIT_SUMMARY_RE.search(line)
+        if m and int(m.group(1)) > 0 and int(m.group(2)) > 0:
+            return True
+    return False
+
+
 def find_compiler(explicit: Path | None, native_hints: list[Path | None]) -> Path:
-    candidates: list[Path] = []
     if explicit is not None:
-        candidates.append(Path(explicit))
+        cand = Path(explicit)
+        if not cand.is_file():
+            raise FileNotFoundError(f"explicit --compiler not found: {cand}")
+        if not os.access(cand, os.X_OK):
+            raise PermissionError(f"explicit --compiler is not executable: {cand}")
+        return cand.resolve()
+    candidates: list[Path] = []
     for hint in native_hints:
         if hint is not None:
             candidates.append(Path(hint).resolve().parent / "stanli-compile")
     candidates.append(REPO / "deps" / "stanc3" / "stanli-compile")
     candidates.append(REPO / "build-rel" / "stanli-compile")
     for cand in candidates:
-        if cand.is_file():
+        if cand.is_file() and os.access(cand, os.X_OK):
             return cand.resolve()
     raise FileNotFoundError(
-        "could not locate stanli-compile; pass --compiler PATH")
+        "could not locate executable stanli-compile; pass --compiler PATH")
 
 
 def resolve_suite(pdb_dir: Path, models: list[str] | None = None,
@@ -317,71 +344,142 @@ def resolve_suite(pdb_dir: Path, models: list[str] | None = None,
     return resolved
 
 
+_FILE_HASH_CACHE: dict[Path, str] = {}
+
+
+def _file_sha256(path: Path) -> str:
+    resolved = path.resolve()
+    cached = _FILE_HASH_CACHE.get(resolved)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    with resolved.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    _FILE_HASH_CACHE[resolved] = digest
+    return digest
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _run_subprocess(cmd: list[str], *, context: str, env: dict | None = None,
+                    timeout: float = 120.0, text: bool = True) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            cmd, env=env, capture_output=True, text=text, check=True, timeout=timeout,
+        )
+    except subprocess.CalledProcessError as exc:
+        err = exc.stderr
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", errors="replace")
+        err = (err or "").strip()
+        detail = f": {err}" if err else ""
+        raise RuntimeError(f"{context} failed (exit {exc.returncode}){detail}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{context} timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise RuntimeError(f"{context} could not start ({cmd[0]}): {exc}") from exc
+
+
 def materialize_case(case: ResolvedCase, compiler: Path, work_dir: Path,
                      timeout: float) -> tuple[Path, Path]:
     case_dir = work_dir / case.name
     case_dir.mkdir(parents=True, exist_ok=True)
-    mir_path = case_dir / f"{case.model_name}.mir"
-    data_path = case_dir / f"{case.data_name}.json"
+    data_key = _file_sha256(case.data_path)[:12]
+    mir_key = hashlib.sha256(
+        f"{_file_sha256(case.stan_path)}:{_file_sha256(compiler)}".encode()
+    ).hexdigest()[:12]
+    mir_path = case_dir / f"{case.model_name}.{mir_key}.mir"
+    data_path = case_dir / f"{case.data_name}.{data_key}.json"
     if not data_path.is_file():
         if case.data_path.suffix == ".zip":
             with zipfile.ZipFile(case.data_path) as archive:
-                data_path.write_bytes(archive.read(archive.namelist()[0]))
+                payload = archive.read(archive.namelist()[0])
         else:
-            data_path.write_bytes(case.data_path.read_bytes())
+            payload = case.data_path.read_bytes()
+        _atomic_write_bytes(data_path, payload)
     if not mir_path.is_file():
-        # Default compiler mode only (--fast-math was removed).
-        proc = subprocess.run(
+        # Default compiler mode only.
+        proc = _run_subprocess(
             [str(compiler), str(case.stan_path)],
-            capture_output=True, check=True, timeout=timeout,
+            context=f"{case.name} [compile]",
+            timeout=timeout,
+            text=False,
         )
-        mir_path.write_bytes(proc.stdout)
+        _atomic_write_bytes(mir_path, proc.stdout)
     return mir_path, data_path
 
 
 def _run_native_timed(bench_bin: Path, mir: Path, data: Path,
                       disable_jit: bool, warmup_ms: int, measure_ms: int,
-                      timeout: float) -> tuple[float, int]:
+                      timeout: float, *, context: str = "native_timed") -> tuple[float, int, bool]:
     env = dict(os.environ, **THREAD_ENV)
     if disable_jit:
         env["STANLI_DISABLE_JIT"] = "1"
+        env.pop("STANLI_JIT_STATS", None)
     else:
         env.pop("STANLI_DISABLE_JIT", None)
-    proc = subprocess.run(
+        env["STANLI_JIT_STATS"] = "1"
+    proc = _run_subprocess(
         [str(bench_bin), str(mir), str(data), "--timed",
          "--warmup-ms", str(warmup_ms), "--measure-ms", str(measure_ms),
          "--points", "1"],
-        env=env, capture_output=True, text=True, check=True, timeout=timeout,
+        context=context,
+        env=env,
+        timeout=timeout,
+        text=True,
     )
-    return parse_bench_grad_timed(proc.stdout)
+    ns_per_grad, n_params = parse_bench_grad_timed(proc.stdout)
+    jit_ran = False if disable_jit else parse_jit_stats_ran(proc.stderr)
+    return ns_per_grad, n_params, jit_ran
 
 
 def _run_native_prep(bench_bin: Path, mir: Path, data: Path,
-                     disable_jit: bool, timeout: float) -> dict:
+                     disable_jit: bool, timeout: float,
+                     *, context: str = "native_prep") -> dict:
     env = dict(os.environ, **THREAD_ENV)
     if disable_jit:
         env["STANLI_DISABLE_JIT"] = "1"
     else:
         env.pop("STANLI_DISABLE_JIT", None)
-    proc = subprocess.run(
+    proc = _run_subprocess(
         [str(bench_bin), str(mir), str(data), "--prep"],
-        env=env, capture_output=True, text=True, check=True, timeout=timeout,
+        context=context,
+        env=env,
+        timeout=timeout,
+        text=True,
     )
     return parse_bench_grad_prep(proc.stdout)
 
 
 def _run_wasm_timed(node_bin: str, wasm_dir: Path, mir: Path, data: Path,
-                    measure_ms: int, timeout: float) -> dict:
+                    measure_ms: int, timeout: float,
+                    *, context: str = "wasm_timed") -> dict:
     mod_js = Path(wasm_dir) / "stanli.js"
     env = dict(os.environ, **THREAD_ENV)
-    proc = subprocess.run(
+    proc = _run_subprocess(
         [node_bin, str(BENCH_WASM_CJS),
          "--module", str(mod_js),
          "--mir", str(mir),
          "--data", str(data),
          "--target-ms", str(measure_ms),
          "--json"],
-        env=env, capture_output=True, text=True, check=True, timeout=timeout,
+        context=context,
+        env=env,
+        timeout=timeout,
+        text=True,
     )
     return parse_bench_wasm_output(proc.stdout)
 
@@ -490,7 +588,8 @@ def format_single_markdown(report: dict) -> str:
             ratio = (interp["median_us"] / jit["median_us"]
                      if jit and interp else None)
             cols += [
-                f"{_fmt_us(jit['median_us'])} ({_fmt_range(jit)})" if jit else "-",
+                (f"{_fmt_us(jit['median_us'])} ({_fmt_range(jit)})" if jit
+                 else ("unavailable" if row.get("native_jit_available") is False else "-")),
                 f"{_fmt_us(interp['median_us'])} ({_fmt_range(interp)})" if interp else "-",
                 f"{ratio:.2f}x" if ratio is not None else "-",
                 f"{prep['prep_median_ms']:.2f}" if prep else "-",
@@ -685,22 +784,30 @@ def run_single_mode(args, cases: list[ResolvedCase], compiler: Path,
 
         if native_bin is not None:
             jit_samples: list[float] = []
+            jit_ran_flags: list[bool] = []
             interp_samples: list[float] = []
             prep_s_list: list[float] = []
             fg_s_list: list[float] = []
-            for _ in range(args.rounds):
-                jit_ns, n_p = _run_native_timed(
-                    native_bin, mir, data, False, args.warmup_ms, args.measure_ms, args.timeout)
-                interp_ns, _ = _run_native_timed(
-                    native_bin, mir, data, True, args.warmup_ms, args.measure_ms, args.timeout)
+            for r in range(args.rounds):
+                jit_ns, n_p, jit_ran = _run_native_timed(
+                    native_bin, mir, data, False, args.warmup_ms, args.measure_ms,
+                    args.timeout, context=f"{case.name} [native jit round {r + 1}]")
+                interp_ns, _, _ = _run_native_timed(
+                    native_bin, mir, data, True, args.warmup_ms, args.measure_ms,
+                    args.timeout, context=f"{case.name} [native interp round {r + 1}]")
                 jit_samples.append(jit_ns)
+                jit_ran_flags.append(jit_ran)
                 interp_samples.append(interp_ns)
                 n_params = n_p
-                prep_rec = _run_native_prep(native_bin, mir, data, True, args.timeout)
+                prep_rec = _run_native_prep(
+                    native_bin, mir, data, True, args.timeout,
+                    context=f"{case.name} [native prep round {r + 1}]")
                 prep_s_list.append(prep_rec["prep_s"])
                 if math.isfinite(prep_rec["first_grad_s"]):
                     fg_s_list.append(prep_rec["first_grad_s"])
-            row["native_jit"] = summarize_samples_ns(jit_samples)
+            jit_available = all(jit_ran_flags)
+            row["native_jit_available"] = jit_available
+            row["native_jit"] = summarize_samples_ns(jit_samples) if jit_available else None
             row["native_interp"] = summarize_samples_ns(interp_samples)
             row["native_prep"] = {
                 "prep_median_ms": statistics.median(prep_s_list) * 1000.0,
@@ -711,9 +818,10 @@ def run_single_mode(args, cases: list[ResolvedCase], compiler: Path,
         if wasm_dir is not None:
             wasm_samples: list[float] = []
             wasm_prep_list: list[float] = []
-            for _ in range(args.rounds):
+            for r in range(args.rounds):
                 wrec = _run_wasm_timed(
-                    args.node, wasm_dir, mir, data, args.measure_ms, args.timeout)
+                    args.node, wasm_dir, mir, data, args.measure_ms, args.timeout,
+                    context=f"{case.name} [wasm round {r + 1}]")
                 wasm_samples.append(wrec["ns_per_grad"])
                 if n_params is None:
                     n_params = wrec["n_params"]
@@ -730,7 +838,8 @@ def run_single_mode(args, cases: list[ResolvedCase], compiler: Path,
 
     gm: dict = {}
     if native_bin is not None:
-        jit_gm = geomean([r["native_jit"]["median_us"] for r in model_rows])
+        jit_vals = [r["native_jit"]["median_us"] for r in model_rows if r.get("native_jit")]
+        jit_gm = geomean(jit_vals) if len(jit_vals) == len(model_rows) else None
         interp_gm = geomean([r["native_interp"]["median_us"] for r in model_rows])
         gm["native_jit_us"] = jit_gm
         gm["native_interp_us"] = interp_gm
@@ -787,24 +896,33 @@ def run_ab_mode(args, cases: list[ResolvedCase], compiler: Path,
             arms = {"base": base_native, "new": new_native}
             interp_samples = {"base": [], "new": []}
             jit_samples = {"base": [], "new": []}
+            jit_ran_by_arm = {"base": [], "new": []}
             for r in range(args.rounds):
                 for arm in abba_order(r):
-                    ns, n_p = _run_native_timed(
-                        arms[arm], mir, data, True, args.warmup_ms, args.measure_ms, args.timeout)
+                    ns, n_p, _ = _run_native_timed(
+                        arms[arm], mir, data, True, args.warmup_ms, args.measure_ms,
+                        args.timeout, context=f"{case.name} [{arm} native interp round {r + 1}]")
                     interp_samples[arm].append(ns)
                     n_params = n_p
                     if args.include_jit:
-                        j_ns, _ = _run_native_timed(
-                            arms[arm], mir, data, False, args.warmup_ms, args.measure_ms, args.timeout)
+                        j_ns, _, j_ran = _run_native_timed(
+                            arms[arm], mir, data, False, args.warmup_ms, args.measure_ms,
+                            args.timeout, context=f"{case.name} [{arm} native jit round {r + 1}]")
                         jit_samples[arm].append(j_ns)
+                        jit_ran_by_arm[arm].append(j_ran)
             row["native_interp"] = summarize_ab(
                 interp_samples["base"], interp_samples["new"],
                 regression_threshold_pct=args.regression_threshold,
             )
             if args.include_jit:
-                row["native_jit"] = summarize_ab(
-                    jit_samples["base"], jit_samples["new"],
-                    regression_threshold_pct=args.regression_threshold,
+                both_jit = all(jit_ran_by_arm["base"]) and all(jit_ran_by_arm["new"])
+                row["native_jit_available"] = both_jit
+                row["native_jit"] = (
+                    summarize_ab(
+                        jit_samples["base"], jit_samples["new"],
+                        regression_threshold_pct=args.regression_threshold,
+                    )
+                    if both_jit else None
                 )
 
         if base_wasm and new_wasm:
@@ -813,7 +931,8 @@ def run_ab_mode(args, cases: list[ResolvedCase], compiler: Path,
             for r in range(args.rounds):
                 for arm in abba_order(r):
                     wrec = _run_wasm_timed(
-                        args.node, warms[arm], mir, data, args.measure_ms, args.timeout)
+                        args.node, warms[arm], mir, data, args.measure_ms, args.timeout,
+                        context=f"{case.name} [{arm} wasm round {r + 1}]")
                     wasm_samples[arm].append(wrec["ns_per_grad"])
                     if n_params is None:
                         n_params = wrec["n_params"]
