@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string>
 #include <vector>
@@ -2236,6 +2237,91 @@ void test_for_block_and_keep_unread_invariants() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// CustomVjp: x -> z = x * x, whose pullback yields 3 * x * dy. `body` adds
+// ops to the pullback before its Yield, and `extra_yields` makes the Yield
+// pass that many adjoints beyond the one it needs.
+
+using PullbackBody = std::function<void(Builder&, ValueId x, ValueId dy)>;
+
+void build_custom_vjp(Module& m, const PullbackBody& body,
+                      int extra_yields = 0) {
+  Builder b(m);
+  b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::scalar());
+  const ValueId z = b.binary(BinaryOp::Mul, x, x);
+  const RegionId parent = b.current_region();
+  const RegionId pr{static_cast<uint32_t>(m.regions.size())};
+  m.regions.emplace_back();
+  Type adj = Type::scalar();
+  adj.flags = 0;
+  const ValueId dy = b.new_value(adj);
+  m.region(pr).args.push_back(dy);
+  b.set_region(pr);
+  if (body) body(b, x, dy);
+  const ValueId dx =
+      b.binary(BinaryOp::Mul, b.binary(BinaryOp::Mul, b.constant(3.0), x), dy);
+  std::vector<ValueId> yields{dx};
+  for (int k = 0; k < extra_yields; ++k) yields.push_back(dx);
+  b.emit(OpKind::Yield, 0, yields, {});
+  b.set_region(parent);
+  Type yt = Type::scalar();
+  yt.flags = kStaticVar;
+  const ValueId y = b.new_value(yt);
+  b.emit(OpKind::CustomVjp, 0, {x, z}, {y}, 1, 0, 0, 1, pr);
+  b.target_add(y);
+}
+
+void test_custom_vjp_rules() {
+  {
+    Module m;
+    build_custom_vjp(m, nullptr);
+    expect_valid(m, IrStage::High, "custom_vjp: valid baseline");
+  }
+  {
+    Module m;
+    build_custom_vjp(m, nullptr, 1);
+    expect_invalid(m, IrStage::High, "custom_vjp: Yield arity",
+                   "CustomVjp pullback must end with a Yield of one adjoint");
+  }
+  {
+    Module m;
+    build_custom_vjp(
+        m, [](Builder& b, ValueId, ValueId dy) { b.print("dy = ", {dy}); });
+    expect_invalid(m, IrStage::High, "custom_vjp: Print in the pullback",
+                   "CustomVjp pullback cannot hold");
+  }
+  {
+    Module m;
+    build_custom_vjp(m,
+                     [](Builder& b, ValueId, ValueId) { b.reject("never"); });
+    expect_invalid(m, IrStage::High, "custom_vjp: Reject in the pullback",
+                   "CustomVjp pullback cannot hold");
+  }
+  {
+    // A CustomVjp inside the pullback, itself well formed.
+    Module m;
+    build_custom_vjp(m, [&m](Builder& b, ValueId x, ValueId) {
+      const ValueId z = b.binary(BinaryOp::Mul, x, x);
+      const RegionId parent = b.current_region();
+      const RegionId pr{static_cast<uint32_t>(m.regions.size())};
+      m.regions.emplace_back();
+      Type adj = Type::scalar();
+      adj.flags = 0;
+      const ValueId dy = b.new_value(adj);
+      m.region(pr).args.push_back(dy);
+      b.set_region(pr);
+      b.emit(OpKind::Yield, 0, {dy}, {});
+      b.set_region(parent);
+      Type yt = Type::scalar();
+      yt.flags = 0;
+      b.emit(OpKind::CustomVjp, 0, {x, z}, {b.new_value(yt)}, 1, 0, 0, 1, pr);
+    });
+    expect_invalid(m, IrStage::High, "custom_vjp: nested CustomVjp",
+                   "CustomVjp pullback cannot hold CustomVjp");
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -2255,6 +2341,7 @@ int main() {
   test_comp_cell_consecutive_loops_and_backedge_flush();
   test_for_chunk_reduce_flag_legality();
   test_for_block_and_keep_unread_invariants();
+  test_custom_vjp_rules();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

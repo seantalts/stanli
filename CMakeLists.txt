@@ -2438,7 +2438,11 @@ set(STANLI_TSAN_THREADED_TESTS
   test_wa_parallel test_wa_parallel_switches test_wa_parallel_abi
   test_bridgestan test_stanlir_background_jit
   test_row_kernel test_parfor_loops test_reduce_sum test_stanlir_fuse_glm
-  test_jit_unload)
+  test_jit_unload
+  # Runs reduce_sum on 2 threads. It exists only with STANLI_EMBED_STANC,
+  # which the CI sanitizer jobs do not set, so only a local sanitizer build
+  # with the embedded stanc3 runs it.
+  test_custom_vjp)
 foreach(_stanli_tsan_test IN LISTS STANLI_TSAN_THREADED_TESTS)
   if(TEST ${_stanli_tsan_test})
     set_property(TEST ${_stanli_tsan_test} APPEND PROPERTY
@@ -2471,7 +2475,11 @@ set(STANLI_SAN_PR_TESTS
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
-  test_wa_parallel)
+  test_wa_parallel
+  # These two exist only with STANLI_EMBED_STANC (the second also needs the
+  # JIT). The CI sanitizer jobs do not set it, so only a local sanitizer
+  # build with the embedded stanc3 runs them.
+  test_custom_vjp test_custom_vjp_jit)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY
@@ -2489,7 +2497,7 @@ foreach(_stanli_target
         test_capi test_pool test_multichain
         test_wa_parallel test_wa_parallel_abi test_bridgestan
         test_stanlir_background_jit test_row_kernel test_parfor_loops test_reduce_sum
-        test_stanlir_fuse_glm test_jit_unload)
+        test_stanlir_fuse_glm test_jit_unload test_custom_vjp)
   if(TARGET ${_stanli_target})
     list(APPEND _stanli_tsan_targets ${_stanli_target})
   endif()

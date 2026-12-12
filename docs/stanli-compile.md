@@ -90,7 +90,7 @@ that does not compile and with 2 for a bad command line.
 
 ## Making sure the MIR matches the runtime
 
-Portable MIR is text of the form `STANLI5:` followed by standard base64,
+Portable MIR is text of the form `STANLI6:` followed by standard base64,
 with `=` padding and no line breaks. The base64 decodes to a binary
 encoding of the program. It is written by
 [`compiler/ocaml/portable_mir.ml`](../compiler/ocaml/portable_mir.ml) and

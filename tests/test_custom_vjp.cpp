@@ -10,14 +10,20 @@
 // function; reduce_sum's partial sums take the split Fwd and Bwd.
 
 #include "expect.hpp"
+#include "portable_mir_writer.hpp"
 
 #include <stanli/compile.hpp>
+#include <stanli/mir_decode.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,17 +51,46 @@ int count_ops(const ir::Module& m, ir::RegionId r,
   return n;
 }
 
-CompiledModel compile_source(const std::string& name, const std::string& src,
-                             const std::string& data_json, int flags = 0,
-                             const CompileOptions& options = {}) {
+// The MIR for src. stanc3 gives no warning, or only ones that contain
+// `warning`.
+std::string stanc(const std::string& name, const std::string& src,
+                  int flags = 0, const std::string& warning = {}) {
   const StancResult r = embedded_stanc_compile(
       src.c_str(), (name + ".stan").c_str(), nullptr, 0, flags);
   if (!r.mir) {
     std::fprintf(stderr, "%s: stanc3: %s\n", name.c_str(), r.error.c_str());
     throw std::runtime_error(name + " did not compile");
   }
-  expect_true(name + ": stanc3 gave no warning", r.warnings.empty());
-  return compile_model(*r.mir, DataMap::from_json(data_json), 1, options);
+  bool expected = true;
+  for (const auto& w : r.warnings)
+    expected =
+        expected && !warning.empty() && w.find(warning) != std::string::npos;
+  expect_true(name + ": stanc3 gave no unexpected warning", expected);
+  return *r.mir;
+}
+
+CompiledModel compile_source(const std::string& name, const std::string& src,
+                             const std::string& data_json, int flags = 0,
+                             const CompileOptions& options = {}) {
+  return compile_model(stanc(name, src, flags), DataMap::from_json(data_json),
+                       1, options);
+}
+
+// The message of the error that `compile` throws, or empty.
+template <class F>
+std::string error_of(F compile) {
+  try {
+    compile();
+  } catch (const std::exception& e) {
+    return e.what();
+  }
+  return {};
+}
+
+void expect_refused(const std::string& what, const std::string& error,
+                    const std::string& want) {
+  expect_true(what + ": refused with '" + want + "', got '" + error + "'",
+              error.find(want) != std::string::npos);
 }
 
 Run run(const std::string& name, const std::string& src,
@@ -78,9 +113,32 @@ Run run(const std::string& name, const std::string& src,
   if (ex.n_params() != (int64_t)q.size())
     throw std::runtime_error(name + ": " + std::to_string(ex.n_params()) +
                              " parameters");
+  // A copy that takes only the gradient at another point.
+  Executor fresh(ex);
   for (size_t k = 0; k < q.size(); ++k) ex.params_data()[k] = q[k];
   r.grad.assign(q.size(), 0.0);
   r.lp = ex.gradient(r.grad.data());
+  // Gradients at another point and then at q again, on the same executor,
+  // give the same bits as a first gradient at each: nothing that one
+  // gradient's pullback computed is reused by the next.
+  const auto same = [&](double lp_a, const std::vector<double>& a, double lp_b,
+                        const std::vector<double>& b) {
+    return std::memcmp(&lp_a, &lp_b, sizeof(double)) == 0 &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+  };
+  std::vector<double> other(q.size()), first_other(q.size()), again(q.size());
+  for (size_t k = 0; k < q.size(); ++k) {
+    ex.params_data()[k] = q[k] + 0.375;
+    fresh.params_data()[k] = q[k] + 0.375;
+  }
+  const double lp_other = ex.gradient(other.data());
+  const double lp_first_other = fresh.gradient(first_other.data());
+  expect_true(name + ": a second gradient, at another point, as a first",
+              same(lp_other, other, lp_first_other, first_other));
+  for (size_t k = 0; k < q.size(); ++k) ex.params_data()[k] = q[k];
+  const double lp_again = ex.gradient(again.data());
+  expect_true(name + ": the same gradient after one at another point",
+              same(lp_again, again, r.lp, r.grad));
   return r;
 }
 
@@ -134,6 +192,39 @@ model { target += f(theta); }
           run("scalar_model_only", model, "{}", {t}, kStancModelOnly), t * t,
           {3 * t});
     check("control", run("control", control, "{}", {t}), t * t, {2 * t});
+  }
+
+  // One executor, gradients at several points: each takes the pullback at
+  // its own point. write_array gives ft = f(theta), the primal's value.
+  CompiledModel cm = compile_source("scalar", model, "{}");
+  expect_true("scalar: write_array compiled",
+              cm.write_array && !cm.write_array->truncated);
+  const std::vector<std::string> names =
+      cm.write_array ? CompiledModel::csv_names(cm.write_array->columns)
+                     : std::vector<std::string>{};
+  std::optional<Executor> wa;
+  if (cm.write_array) wa.emplace(cm.write_array->program);
+  Executor ex(std::move(cm.program));
+  for (double t : {0.5, -1.25, 2.0, 0.5}) {
+    ex.params_data()[0] = t;
+    double g = 0;
+    const double lp = ex.gradient(&g);
+    const std::string at = "scalar at " + std::to_string(t);
+    near(at + ": log density", lp, t * t);
+    near(at + ": gradient", g, 3 * t);
+    if (!wa) continue;
+    wa->params_data()[0] = t;
+    wa->run_forward_only();
+    std::vector<double> row;
+    for (const auto& c : cm.write_array->columns) {
+      const double* p = wa->value_ptr(c.slot);
+      row.insert(row.end(), p, p + c.len);
+    }
+    const auto it = std::find(names.begin(), names.end(), "ft");
+    expect_true(at + ": write_array has ft",
+                it != names.end() && row.size() == names.size());
+    if (it != names.end() && row.size() == names.size())
+      near(at + ": write_array ft", row[(size_t)(it - names.begin())], t * t);
   }
 }
 
@@ -509,6 +600,133 @@ model { target += reduce_sum(partial, x, 2, theta); }
             R"({"N": 6, "x": [0.5, -1.0, 2.0, 0.25, 1.5, -0.75]})", {t}, 0,
             chunks, 1),
         lp, {g});
+
+  // The call at the top level of the partial sum, outside any loop: each of
+  // the three chunks adds size(xs) * f(theta).
+  const std::string top = with_f(R"(
+  real partial(array[] real xs, int start, int end, real theta) {
+    return size(xs) * f(theta);
+  }
+)",
+                                 R"(
+data { int N; array[N] real x; }
+parameters { real theta; }
+model { target += reduce_sum(partial, x, 2, theta); }
+)");
+  check("reduce_sum, top level",
+        run("partial_top", top,
+            R"({"N": 6, "x": [0.5, -1.0, 2.0, 0.25, 1.5, -0.75]})", {t}, 0,
+            chunks, 1),
+        6 * t * t, {6 * 3 * t});
+}
+
+// A forward declaration without the annotation and a definition with it:
+// the call takes the pullback.
+void forward_declaration() {
+  const std::string model = R"(
+functions {
+  real f(real x);
+  real f_vjp(real x, real y, real dy) { return dy * 3 * x; }
+  @vjp(f_vjp)
+  real f(real x) { return x * x; }
+}
+parameters { real theta; }
+model { target += f(theta); }
+)";
+  // stanc3 warns that the declaration is not needed.
+  CompiledModel cm = compile_model(
+      stanc("fwd_decl", model, 0, "Forward declaration"), DataMap{});
+  Executor ex(std::move(cm.program));
+  for (double t : {1.5, -0.5}) {
+    ex.params_data()[0] = t;
+    double g = 0;
+    const double lp = ex.gradient(&g);
+    near("forward declaration: log density", lp, t * t);
+    near("forward declaration: gradient", g, 3 * t);
+  }
+}
+
+// A solver differentiates its callback itself, so a @vjp call in an ODE
+// right-hand side or an algebraic system does not compile.
+void solver_callbacks() {
+  const std::string fns = R"(
+functions {
+  real f_vjp(real x, real y, real dy) { return dy * 3 * x; }
+  @vjp(f_vjp)
+  real f(real x) { return x * x; }
+  vector rhs(real t, vector y, real k) { return -k * f(y[1]) * y; }
+  vector sys(vector x, real k) { return [f(x[1]) - k]'; }
+}
+parameters { real<lower=0> k; }
+)";
+  const std::string want =
+      "@vjp function 'f' is not supported inside "
+      "solver callbacks";
+  expect_refused("ODE right-hand side", error_of([&] {
+                   (void)compile_source("ode_vjp", fns + R"(
+model {
+  array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0, {1.0}, k);
+  target += ys[1][1];
+}
+)",
+                                        "{}");
+                 }),
+                 want);
+  expect_refused("algebraic system", error_of([&] {
+                   (void)compile_source("algebra_vjp", fns + R"(
+model {
+  vector[1] x = solve_newton(sys, [1.0]', k);
+  target += x[1];
+}
+)",
+                                        "{}");
+                 }),
+                 want);
+}
+
+// stanc3 checks @vjp's pullback and suffix itself, so these reach the
+// runtime only in MIR that another producer wrote: the model's MIR with
+// the annotation changed.
+void malformed_mir() {
+  const std::string mir =
+      stanc("malformed", with_f("  real other(real x) { return x; }\n", R"(
+parameters { real theta; }
+model { target += f(theta); }
+)"));
+  const auto edit = [&](const std::string& name,
+                        const std::function<void(mir::FunDef&)>& change) {
+    mir::Program program = decode_program(mir);
+    for (mir::FunDef& g : program.fun_defs)
+      if (g.name == name) change(g);
+    return portable_writer::write_v2(program);
+  };
+  const auto compile = [](const std::string& text) {
+    return error_of([&] { (void)compile_model(text, DataMap{}); });
+  };
+  expect_refused(
+      "missing @vjp function",
+      compile(edit(
+          "f", [](mir::FunDef& g) { g.annotations = {{"vjp", {"absent"}}}; })),
+      "f: no definition of its @vjp function absent takes these "
+      "argument types");
+  // other(real) is not f's pullback, which takes (real, real, real).
+  expect_refused(
+      "mismatched @vjp function",
+      compile(edit(
+          "f", [](mir::FunDef& g) { g.annotations = {{"vjp", {"other"}}}; })),
+      "f: no definition of its @vjp function other takes these "
+      "argument types");
+  // An _lp primal adds to target, which no pullback can differentiate.
+  const std::string lp_mir = stanc("malformed_lp", R"(
+functions { real f_lp(real x) { target += x; return x * x; } }
+parameters { real theta; }
+model { target += f_lp(theta); }
+)");
+  mir::Program lp_program = decode_program(lp_mir);
+  for (mir::FunDef& g : lp_program.fun_defs)
+    if (g.name == "f_lp") g.annotations = {{"vjp", {"f_vjp"}}};
+  expect_refused("_lp primal", compile(portable_writer::write_v2(lp_program)),
+                 "@vjp function 'f_lp' adds to target or to the Jacobian");
 }
 
 // A pullback runs once per gradient and may only compute: one that prints
@@ -537,11 +755,21 @@ model { target += f(theta); }
 }  // namespace
 
 int main() {
-  const std::vector<void (*)()> cases = {
-      scalar,     nested,          int_actuals,
-      recurrence, tuple_real_real, tuple_real_vector,
-      mixed_data, containers,      overloads_and_same_body,
-      density,    partial_sums,    printing_pullback};
+  const std::vector<void (*)()> cases = {scalar,
+                                         nested,
+                                         int_actuals,
+                                         recurrence,
+                                         tuple_real_real,
+                                         tuple_real_vector,
+                                         mixed_data,
+                                         containers,
+                                         overloads_and_same_body,
+                                         density,
+                                         partial_sums,
+                                         printing_pullback,
+                                         forward_declaration,
+                                         solver_callbacks,
+                                         malformed_mir};
   for (auto c : cases) {
     try {
       c();

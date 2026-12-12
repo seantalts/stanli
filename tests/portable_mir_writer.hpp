@@ -306,13 +306,16 @@ inline void append_strings(std::string& bytes,
   });
 }
 
-inline void append_fun(std::string& bytes, const mir::FunDef& value) {
+// v5 has no annotation list on a function definition.
+inline void append_fun(std::string& bytes, const mir::FunDef& value,
+                       int version = 6) {
   append_string(bytes, value.name);
   append_strings(bytes, value.arg_names);
   append_list(bytes, value.arg_views, append_view);
   append_bools(bytes, value.arg_data_only);
   append_list(bytes, value.results, append_view);
   append_stmt_list(bytes, value.body);
+  if (version < 6) return;
   append_list(bytes, value.annotations,
               [](std::string& out, const mir::FunAnnotation& annotation) {
                 append_string(out, annotation.name);
@@ -327,8 +330,10 @@ struct WireTuples {
   std::vector<mir::detail::WireTupleLeaf> leaves;
 };
 
+// The program as a v6 document, or with version 5 as a v5 one, which drops
+// the functions' annotations.
 inline std::string write_v2(const mir::Program& value,
-                            const WireTuples& tuples = {}) {
+                            const WireTuples& tuples = {}, int version = 6) {
   const auto append_type = [&](std::string& out, const std::string& name,
                                const mir::SizedType& type) {
     const auto found = tuples.types.find(name);
@@ -350,8 +355,8 @@ inline std::string write_v2(const mir::Program& value,
              static_cast<uint32_t>(value.transformed_parameters_begin));
   append_u32(payload, static_cast<uint32_t>(value.generated_quantities_begin));
   append_list(payload, value.fun_defs,
-              [](std::string& out, const mir::FunDef& definition) {
-                append_fun(out, definition);
+              [&](std::string& out, const mir::FunDef& definition) {
+                append_fun(out, definition, version);
               });
   append_list(payload, value.output_vars,
               [&](std::string& out, const mir::OutputVar& var) {
@@ -375,6 +380,7 @@ inline std::string write_v2(const mir::Program& value,
                       append_u32(slots, static_cast<uint32_t>(slot.component));
                     });
               });
+  if (version < 6) return "STANLI5:" + encode_base64(payload);
   return v2_wire(payload);
 }
 

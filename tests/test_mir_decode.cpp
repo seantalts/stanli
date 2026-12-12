@@ -1619,6 +1619,21 @@ void check_function_annotations() {
   check(write_program_object(decode_program("STANLI5:" + v6.substr(8))) ==
             write_program_object(decode_program(v6)),
         "a v5 document decodes as v6 without function annotations");
+  // A v5 document with functions: the reader takes no annotation lists, and
+  // every function decodes as it was written, without annotations.
+  const std::string v5 = write_v2(program, {}, 5);
+  check(v5.rfind("STANLI5:", 0) == 0, "the writer writes v5 on request");
+  const mir::Program from_v5 = decode_program(v5);
+  check(from_v5.fun_defs.size() == program.fun_defs.size(),
+        "a v5 document keeps its functions");
+  for (const mir::FunDef& g : from_v5.fun_defs)
+    check(g.annotations.empty() && g.vjp_fn() == nullptr,
+          "a v5 function has no annotations");
+  mir::Program unannotated = program;
+  for (mir::FunDef& g : unannotated.fun_defs) g.annotations.clear();
+  check(write_program_object(from_v5) ==
+            write_program_object(decode_program(write_v2(unannotated))),
+        "a v5 document with functions decodes as v6 without annotations");
 }
 
 void check_structural_rejections() {

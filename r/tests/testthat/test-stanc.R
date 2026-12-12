@@ -4,7 +4,7 @@
 # exercises source compilation.
 
 portable_payload <- function(mir) {
-  expect_true(startsWith(mir, "STANLI5:"))
+  expect_true(startsWith(mir, "STANLI6:"))
   jsonlite::base64_dec(substring(mir, 9L))
 }
 
@@ -197,7 +197,7 @@ test_that("V8 and QuickJSR give the same MIR, warnings and errors", {
     qjs <- run(cases[[label]], "QuickJSR")
     expect_identical(qjs, v8, label = paste("QuickJSR", label))
   }
-  expect_true(startsWith(run(cases$valid, "QuickJSR")$value, "STANLI5:"))
+  expect_true(startsWith(run(cases$valid, "QuickJSR")$value, "STANLI6:"))
   expect_false(identical(run(cases$valid, "QuickJSR")$value,
                          run(cases$fast, "QuickJSR")$value))
   expect_match(run(cases$warning, "QuickJSR")$warnings, "Unknown annotation")

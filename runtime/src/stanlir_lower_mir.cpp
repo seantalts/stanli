@@ -58,6 +58,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -997,7 +998,8 @@ class Lowerer {
                                      const std::vector<Val>& args,
                                      const std::vector<bool>& vars,
                                      bool propto);
-  // How many pullbacks enclose the lowering: one copies no other.
+  // How many @vjp primals and pullbacks enclose the lowering: a @vjp call
+  // inside one runs its primal alone.
   int pullback_depth_ = 0;
   bool autodiff(const mir::Expr& e) const;
   // Whether any argument of the call is autodiff.
@@ -6398,9 +6400,23 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
                                             const std::vector<bool>& vars,
                                             bool propto) {
   const std::string* g_name = f.vjp_fn();
+  // write_array and a pullback take no derivative, so the primal alone
+  // serves; so does a primal that another primal calls, whose results no
+  // derivative leaves.
   if (g_name == nullptr || opts.in_write_array || pullback_depth_ > 0 ||
-      m_.functions[fn_].role == FunctionRole::Callback || f.results.empty())
+      f.results.empty())
     return std::nullopt;
+  // A primal that adds to target or to the Jacobian would have those terms
+  // differentiated through its body, while its result takes the pullback.
+  const auto ends_with = [&](std::string_view suffix) {
+    return f.name.size() >= suffix.size() &&
+           std::string_view(f.name).substr(f.name.size() - suffix.size()) ==
+               suffix;
+  };
+  if (ends_with("_lp") || ends_with("_jacobian"))
+    refuse("@vjp function '" + f.name +
+           "' adds to target or to the Jacobian, which a pullback cannot "
+           "differentiate");
   // stanc3's rule: the arguments that are neither data nor integers take
   // an adjoint, and g returns one per such argument, in order.
   std::vector<size_t> diff;
@@ -6412,6 +6428,12 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
     any_var = any_var || vars[k];
   }
   if (!any_var) return std::nullopt;
+  // A solver differentiates its callback with its own AD, which cannot run
+  // a pullback. Differentiating the primal instead would give f different
+  // derivatives in different places.
+  if (m_.functions[fn_].role == FunctionRole::Callback)
+    refuse("@vjp function '" + f.name +
+           "' is not supported inside solver callbacks");
   std::vector<mir::UnsizedView> g_views = f.arg_views;
   g_views.insert(g_views.end(), f.results.begin(), f.results.end());
   g_views.insert(g_views.end(), f.results.begin(), f.results.end());
@@ -6430,9 +6452,19 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
            " takes these argument types");
 
   // The primal, inline: its values, which the model reads, and no
-  // derivative (the CustomVjp's activity starts at its arguments).
-  pending_formal_exprs_.clear();
-  const std::optional<Val> primal = function_body(f, args, vars, propto);
+  // derivative (the CustomVjp's activity starts at its arguments). It keeps
+  // the formal expressions that user_call found, as a plain call would.
+  // A @vjp call inside it takes no pullback: no derivative leaves z.
+  struct Depth {
+    int& d;
+    explicit Depth(int& depth) : d(depth) { ++d; }
+    ~Depth() { --d; }
+  };
+  std::optional<Val> primal;
+  {
+    const Depth depth(pullback_depth_);
+    primal = function_body(f, args, vars, propto);
+  }
   std::vector<Val> z = f.results.size() > 1 ? results_ : std::vector<Val>{};
   if (f.results.size() == 1) {
     if (!primal) refuse(f.name + " returned no value");
@@ -6469,11 +6501,6 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
     g_args.push_back(d);
   }
   b_.set_region(pr);
-  struct Depth {
-    int& d;
-    explicit Depth(int& depth) : d(depth) { ++d; }
-    ~Depth() { --d; }
-  };
   std::optional<Val> g_out;
   {
     const Depth depth(pullback_depth_);
