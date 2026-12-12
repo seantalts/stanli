@@ -1036,12 +1036,14 @@ void qfs_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 // afterwards. Shared by the multivariate densities below and by the tail
 // densities further down.
 VarM tail_m(const KernelCtx& ctx, int k, int64_t rows, int64_t cols) {
+  assert(rows >= 0 && cols >= 0 && ctx.in[k].len >= rows * cols);
   VarM M(rows, cols);
   for (int64_t j = 0; j < cols; ++j)
     for (int64_t i = 0; i < rows; ++i) M(i, j) = ctx.in[k].data[j * rows + i];
   return M;
 }
 VarV tail_v(const KernelCtx& ctx, int k, int64_t n) {
+  assert(n >= 0 && ctx.in[k].len >= n);
   VarV v(n);
   for (int64_t i = 0; i < n; ++i) v(i) = ctx.in[k].data[i];
   return v;
@@ -3055,11 +3057,12 @@ int64_t wiener_packed_scratch(const Op& op, const Slot* slots) {
 // lognormal hyperparameters for the scales, and the LKJ shape.
 template <bool Grad>
 double lkjcov_eval(KernelCtx& ctx) {
-  const int64_t K = ctx.idata[0];
+  const int64_t rows = ctx.idata[0];
+  const int64_t cols = ctx.n_idata >= 2 ? ctx.idata[1] : rows;
   const bool propto = density_mode(ctx).propto;
   stan::math::nested_rev_autodiff nested;
   using stan::math::var;
-  VarM S = tail_m(ctx, 0, K, K);
+  VarM S = tail_m(ctx, 0, rows, cols);
   VarV mu = tail_v(ctx, 1, ctx.in[1].len);
   VarV sig = tail_v(ctx, 2, ctx.in[2].len);
   var eta = ctx.in[3].data[0];

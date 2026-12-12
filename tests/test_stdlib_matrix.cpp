@@ -464,33 +464,15 @@ void every_mask(const std::string& what, int family,
     for (bool propto : {false, true}) compare(what, family, args, mask, propto);
 }
 
-// The densities that still run a var-tape kernel. Those kernels read K x K
-// values from each matrix and skip Stan Math's check_square and
-// check_size_match (bead stanli-uka), so their shape errors are not
-// compared; not_run() prints each case left out.
-bool on_kernel(int family) {
-  const std::string name = kNames[family];
-  return name == "wishart" || name == "inv_wishart" || name == "lkj_corr" ||
-         name == "multi_gp";
-}
-
-int not_run = 0;
-
 // Errors: with every argument data and with every argument a parameter.
 void errors(const std::string& what, int family, const std::vector<Arg>& args) {
   for (int mask : {0, (1 << args.size()) - 1})
     for (bool propto : {false, true}) compare(what, family, args, mask, propto);
 }
 
-// A shape error: not compared for a density on a kernel (on_kernel).
 void shape_errors(const std::string& what, int family,
                   const std::vector<Arg>& args) {
-  if (!on_kernel(family)) return errors(what, family, args);
-  ++not_run;
-  std::printf(
-      "NOT RUN %s %s: the kernel skips Stan Math's shape checks "
-      "(stanli-uka)\n",
-      kNames[family], what.c_str());
+  errors(what, family, args);
 }
 
 // ------------------------------------------------------------- the inputs
@@ -757,6 +739,6 @@ int main() {
   lkjs();
   multi_gps();
   user_fatal_error();
-  std::printf("compared %d cases; %d shape cases not run\n", compared, not_run);
+  std::printf("compared %d cases\n", compared);
   return finish("test_stdlib_matrix");
 }

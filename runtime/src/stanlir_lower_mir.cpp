@@ -6317,12 +6317,9 @@ Val Lowerer::stdlib_density(const mir::Expr& e,
     return f;
   };
   const auto call = [&](const mir::FunDef& f) {
-    if (inline_too_deep()) refuse("function inlining too deep");
-    ++inline_depth_;
+    check_inline_depth();
     pending_formal_exprs_.clear();
-    std::optional<Val> out = function_body(f, args, active, false);
-    --inline_depth_;
-    return out;
+    return function_body(f, args, active, false);
   };
   // A check that always rejects these arguments (a size mismatch that it
   // names, say) leaves a Reject in this region, and the terms, which the
