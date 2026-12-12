@@ -49,14 +49,14 @@ typedef struct stanli_model stanli_model;
  * from the wrong seed with the wrong step size. A binding must compare
  * this against the value it was compiled against before calling
  * anything, and refuse on a mismatch. */
-#define STANLI_ABI_VERSION 7
+#define STANLI_ABI_VERSION 8
 int stanli_abi_version(void);
 
 /* 1 if this build embeds stanc3, else 0. */
 int stanli_has_embedded_stanc(void);
 
 /* Model construction options. Call stanli_model_opts_init before setting
- * fields: seed 1, one thread per chain, fast_math 0, allow_interpreter 1,
+ * fields: seed 1, one thread per chain, allow_interpreter 1,
  * execution_report 0, parallel_write_array STANLI_PARALLEL_WA_AUTO,
  * parallel_blas 0.
  *
@@ -70,13 +70,6 @@ int stanli_has_embedded_stanc(void);
  * persistent worker team owned by this handle. Sampling clones get their own
  * teams. One thread runs the same chunks serially. Ineligible calls stay
  * serial.
- *
- * fast_math opts this model into numerics that may differ from CmdStan in the
- * last bits in exchange for speed. For a model built from Stan source it also
- * selects the compile-time rewrites that stanc3 applies, such as fused
- * multiply-add; for a model built from MIR text the rewrites are whatever the
- * MIR was compiled with, so compile it with stanli_stan_to_mir_with_opts
- * using the same setting. Default models are unchanged.
  *
  * allow_interpreter 0 makes construction fail, naming the parts, when parts
  * of the model have no compiled path and would run through the MIR
@@ -113,7 +106,6 @@ typedef enum {
 typedef struct {
   uint32_t seed;
   int threads_per_chain;
-  int fast_math;
   int allow_interpreter;
   int execution_report;
   int parallel_write_array; /* a stanli_parallel_wa */
@@ -161,11 +153,11 @@ stanli_model* stanli_model_new_from_stan_named(const char* stan_code,
  * array and its strings are borrowed for this call only. A null array is valid
  * only when include_path_count is zero. Nested includes use the same search
  * path. Stan's preprocessor owns expansion, cycle detection, and diagnostics.
- * fast_math is the setting of stanli_model_opts. */
+ */
 char* stanli_stan_to_mir_with_opts(const char* stan_code,
                                    const char* const* include_paths,
-                                   size_t include_path_count, int fast_math,
-                                   char* err, size_t err_len);
+                                   size_t include_path_count, char* err,
+                                   size_t err_len);
 
 /* What the compiler says besides the MIR: a warning from stanc3. Value 1
  * was a notice that O1 had been skipped; no release after 0.30.1 reports
@@ -184,8 +176,7 @@ typedef struct stanli_compilation stanli_compilation;
 stanli_compilation* stanli_compile_stan(const char* stan_code,
                                         const char* filename,
                                         const char* const* include_paths,
-                                        size_t include_path_count,
-                                        int fast_math);
+                                        size_t include_path_count);
 /* The MIR, or null when compilation failed. */
 const char* stanli_compilation_mir(const stanli_compilation* c);
 /* The error, or null when compilation succeeded. */
@@ -201,7 +192,7 @@ void stanli_compilation_free(stanli_compilation* c);
  * the model cannot reach, which standalone functions would need. */
 stanli_compilation* stanli_compile_stan_for_model(
     const char* stan_code, const char* filename,
-    const char* const* include_paths, size_t include_path_count, int fast_math);
+    const char* const* include_paths, size_t include_path_count);
 
 /* The data block's declarations, read from MIR before any data, so that a
  * host can write each value the way its declaration needs. Variable i has a

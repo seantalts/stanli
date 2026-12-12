@@ -13,7 +13,7 @@
 //
 // The default is the baseline copy, so results do not change. STANLI_ISA=avx2
 // selects the AVX2 copy for the whole process, for testing and benchmarks,
-// when the CPU can run it. A model's fast_math option does not select it.
+// when the CPU can run it.
 #include <cpuid.h>
 #include <stanli/message_sink.hpp>
 

@@ -37,7 +37,6 @@ val parse_pass_override : string -> (pass_override, string) result
 val compile_mir :
      ?include_source:Frontend.Include_files.t
   -> ?model_only:bool
-  -> ?fast_math:bool
   -> ?passes:pass_override
   -> model_name:string
   -> string
@@ -60,7 +59,6 @@ val compile_mir_with_passes :
 val compile_portable :
      ?include_source:Frontend.Include_files.t
   -> ?model_only:bool
-  -> ?fast_math:bool
   -> ?passes:pass_override
   -> model_name:string
   -> string

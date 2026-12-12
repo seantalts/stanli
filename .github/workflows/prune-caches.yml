@@ -5,7 +5,12 @@
 # removes the least recently used entries, which has included the main Clang
 # ccache that every pull request restores. tools/prune_caches.py keeps the
 # newest entry of each key family on main and in each open pull request, and
-# removes entries of closed pull requests.
+# removes entries of closed pull requests and stale branch entries.
+#
+# The workflow_run trigger fires only when a whole run on main completes. A
+# main run can take two hours, and superseded entries pile up while it is in
+# progress, so the schedule also runs every 20 minutes. The script keeps
+# entries younger than 30 minutes.
 name: prune caches
 
 on:
@@ -19,7 +24,7 @@ on:
     types: [completed]
     branches: [main]
   schedule:
-    - cron: '20 */6 * * *'
+    - cron: '*/20 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:

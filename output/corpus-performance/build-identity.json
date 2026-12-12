@@ -1,17 +1,16 @@
 {
-  "runtime_base": "f32ed2f317c6f17fc8192928d4b784122daae8db",
+  "runtime_base": "5d29285d29bd60c01565e7b28ba283a3a80248f8",
   "files": {
-    "build-rel/CMakeCache.txt": "fe074f16ca81d2665a09fdb8d6582c71810843ed5ffc885b21b867dcb5a7f170",
-    "build-rel/bench_grad": "c99eff7eb4cafa2173d51d286448fb64cc51562fc11b7584481a8a69afe9eb6c",
-    "build-rel/stanli_check": "f536e4baa8159f330393c266cb9db85670f42a11313fc7b6d10c51a21a03d2b0",
-    "build-rel/stanli_run": "424baa60760331fb444b2cdd6e683b324e8c258474faabd13148e298e3db279b",
-    "build-rel/libstanli.dylib": "62e7651ac48c977972bfa566483d7f43a58ad0ab88a2460f6acef28cf61b3e9c",
-    "deps/stanc3/stanc": "250ebfad2db7e87a514f94476ce9edeb363103da8a9a2fabb37ffe8a0d1d32b3",
+    "build-rel/CMakeCache.txt": "73d20d75f7c21b0691d41760e300458a1212cc4b4692171e0c9e09f8313c90e1",
+    "build-rel/bench_grad": "8eeb870d75458fc7292b4ab5b192320b7522a5a3603ec9262496240508a6b66d",
+    "build-rel/stanli_check": "afef9865881785d8eeb08688e67c2e5046c4490bf1996cbe8e701bf773647d0d",
+    "build-rel/libstanli.dylib": "68956cf35ecc35e135731f4454bff80129f7bbf876f07f53b12bd04764f1ce07",
+    "deps/stanc3/stanc": "d1608b1aa3898859a5bec9b44876e4c4837240e0dbd1b2316dcd3e460b2bcd00",
     "deps/stanc3/stanc-pinned": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
-    "deps/stanc3/embed/ca97a660f0075697/stanc_embed.o": "0167275ddbb2e74f0f59a93958b9de7ba8c1e10d23ab8fc27c92354e62573378",
-    "deps/stanc3/embed/ca97a660f0075697/stanc_embed.o.stamp": "1d7c226f3428ef528540becf89af97cba3e761cc5cf35282dbbdb01bfb920994",
-    "deps/stanc3/embed/ca97a660f0075697/stanli-vectorize-probe": "b45fee08fac6fae4d796704b557f2678dee9a98fdd9806692db1ce7aa0b94825",
-    "deps/stanc3/embed/ca97a660f0075697/stanli-vectorize-probe.stamp": "1d7c226f3428ef528540becf89af97cba3e761cc5cf35282dbbdb01bfb920994"
+    "deps/stanc3/embed/9a719341802ff586/stanc_embed.o": "9a95bbc6587b014fe2858a13db4ce79e183ac6e3cc553f596abf90a29966fd5c",
+    "deps/stanc3/embed/9a719341802ff586/stanc_embed.o.stamp": "2a95554e1c84ebe0ea9ef4c00442527cd2f34e796c7f63d18530953324dfa4c6",
+    "deps/stanc3/embed/9a719341802ff586/stanli-vectorize-probe": "f696a0bd4810b04691da828b8b3dc215f85651d10fd7b3f043f534e8f9a3fd7a",
+    "deps/stanc3/embed/9a719341802ff586/stanli-vectorize-probe.stamp": "2a95554e1c84ebe0ea9ef4c00442527cd2f34e796c7f63d18530953324dfa4c6"
   },
   "configuration": [
     "CMAKE_BUILD_TYPE:STRING=Release",
@@ -31,15 +30,19 @@
     "STANLI_ACCELERATE:BOOL=ON",
     "STANLI_AVX2_KERNELS:BOOL=OFF",
     "STANLI_BASH:FILEPATH=/bin/bash",
-    "STANLI_DEBUG_SWITCHES:BOOL=ON",
-    "STANLI_EMBED_STANC:BOOL=ON",
+    "STANLI_CARGO:FILEPATH=/opt/homebrew/bin/cargo",
+    "STANLI_DEBUG_SWITCHES:BOOL=OFF",
+    "STANLI_EMBED_STANC:BOOL=OFF",
+    "STANLI_ENABLE_JIT:UNINITIALIZED=ON",
     "STANLI_FUZZ:BOOL=OFF",
     "STANLI_LIT_JOBS:STRING=24",
     "STANLI_PORTABLE_COMPILER:FILEPATH=",
+    "STANLI_RUSTC:FILEPATH=/opt/homebrew/bin/rustc",
+    "STANLI_RUST_TARGET:STRING=",
     "STANLI_SANITIZE:STRING=",
     "STANLI_SHARED_TEST_RUNTIME:BOOL=ON",
-    "STANLI_STANC_EXECUTABLE:FILEPATH=/Users/xitrium/claud/stanli-4fail/deps/stanc3/stanc",
-    "STANLI_STAN_DENSITY_ORACLE:BOOL=OFF",
+    "STANLI_STANC_EXECUTABLE:FILEPATH=/Users/xitrium/claud/stanli-lir/wt-orch-main-base/deps/stanc3/stanc",
+    "STANLI_STAN_DENSITY_ORACLE:BOOL=ON",
     "STANLI_THREADS:BOOL=ON",
     "STANLI_WASM_SIDE:BOOL=OFF"
   ],
@@ -47,5 +50,5 @@
     "Apple M3 Ultra",
     "103079215104"
   ],
-  "numerical_replay": "references recorded against CmdStan 2.40.0 (d3d5df6a2256), math 5252d51d47c1, on Darwin arm64\n111 models retain per-model recording provenance overrides\nULP gate: every value of 416 main models within 10 scaled ULP of CmdStan, 114 models with measured exceptions on Darwin arm64\ntrue-value gate: 455 ledger entries of 89 models within max(bound, 10) scaled ULP of their 80-digit values, on every platform; 0 of them have their own bound on Darwin arm64\n\n416/416 models within 1e-09 of the CmdStan references at all 3 evaluation points (1504551 values compared); worst hbayesdm_dd_hyperbolic at 5.29e-10 (3749168 ulp)\n"
+  "numerical_replay": "references recorded against CmdStan 2.40.0 (d3d5df6a2256), math 5252d51d47c1, on Darwin arm64\n111 models retain per-model recording provenance overrides\ndefault tier: PR #752 contract (k=20, kappa_max=2^19) + 1e-09 scaled error\ndefault true-value gate: 534 ledger entries of 96 models under PR #752 contract (|y-t| <= max(k*U*S, |c-t|) or <= 10 ULP of CmdStan, k=20, kappa_max=2^19)\n\n416/416 models within 1e-09 of the CmdStan references at all 3 evaluation points (1504551 values compared); worst hbayesdm_dd_hyperbolic at 5.29e-10 (3749170 ulp)\n"
 }

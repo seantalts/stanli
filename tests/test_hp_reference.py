@@ -75,10 +75,6 @@ class GateAgreement(unittest.TestCase):
         import verify_refs
         rng = random.Random(7)
         for _ in range(200):
-            n = rng.randint(1, 8)
-            a = [rng.uniform(-1e3, 1e3) * rng.choice([1, 1e-6]) for _ in range(n)]
-            b = [x * (1 + rng.uniform(-1e-9, 1e-9)) for x in a]
-            self.assertEqual(metrics.grad_error(a, b), verify_refs.fast_dev([0.0] + a, [0.0] + b)[0])
             x, y = rng.uniform(-1e4, 1e4), rng.uniform(-1e4, 1e4)
             self.assertEqual(metrics.lp_error(x, y), verify_refs.pair_dev(x, y)[0])
 
@@ -573,39 +569,33 @@ class Report(unittest.TestCase):
 
     def result(self, model, errs):
         points = {}
-        for pt, (c, d, f) in enumerate(errs):
+        for pt, (c, d) in enumerate(errs):
             points[str(pt)] = {"arms": {"cmdstan": {"lp": c, "grad": c},
-                                        "default": {"lp": d, "grad": d},
-                                        "fast": {"lp": f, "grad": f}}, "method": "fd"}
+                                        "default": {"lp": d, "grad": d}}, "method": "fd"}
         return {"model": model, "n": 3, "points": points}
 
     def test_summary_takes_max_over_points(self):
-        r = self.result("m", [(1e-16, 2e-16, 3e-16), (1e-15, 1e-15, 5e-14)])
+        r = self.result("m", [(1e-16, 2e-16), (1e-15, 5e-14)])
         row = self.report.summarize({"m": r})["m"]
-        self.assertEqual(row["fast", "lp"], 5e-14)
-        self.assertEqual(row["default", "grad"], 1e-15)
+        self.assertEqual(row["cmdstan", "lp"], 1e-15)
+        self.assertEqual(row["default", "lp"], 5e-14)
+        self.assertEqual(row["default", "grad"], 5e-14)
         self.assertEqual(row["validity"], "valid")
 
     def test_excluded_point_is_not_scored(self):
-        r = self.result("s2_com_poisson", [(1e-16, 1e-16, 1e-16), (0.9, 0.9, 0.9)])
+        r = self.result("s2_com_poisson", [(1e-16, 1e-16), (0.9, 0.9)])
         row = self.report.summarize({"s2_com_poisson": r})["s2_com_poisson"]
         self.assertEqual(row["default", "grad"], 1e-16)
         self.assertEqual(row["default", "lp"], 0.9)
         self.assertEqual(row["validity"], "gate_fail")
 
     def test_rejection_is_counted_not_scored(self):
-        r = self.result("m", [(1e-16, 1e-16, 1e-16)])
-        r["points"]["0"]["arms"]["fast"] = {"rejected": True}
+        r = self.result("m", [(1e-16, 1e-16)])
+        r["points"]["0"]["arms"]["default"] = {"rejected": True}
         row = self.report.summarize({"m": r})["m"]
-        self.assertEqual(row["fast", "rej"], 1)
-        self.assertIsNone(row["fast", "lp"])
+        self.assertEqual(row["default", "rej"], 1)
+        self.assertIsNone(row["default", "lp"])
         self.assertEqual(row["rej_parity"], 1)
-
-    def test_driver_names_the_restoring_switch(self):
-        t = {"COLLAPSE": {"restores": True, "changes": True}, "CSE": {"restores": False, "changes": False}}
-        self.assertEqual(self.report.drivers({"toggles": t}), "collapse")
-        t["COLLAPSE"]["restores"] = False
-        self.assertIn("collapse", self.report.drivers({"toggles": t}))
 
 
 STANC = REPO / "deps" / "stanc3" / "stanc"

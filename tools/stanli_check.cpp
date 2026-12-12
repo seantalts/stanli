@@ -21,11 +21,8 @@
 //   --stanli-compile P  run the stanli-compile at P
 //   --mir P             read portable MIR from P, keeping model.stan as the
 //                       report/ledger identity
-// --fast-math compiles the model with per-model fast math: the stanli
-// compiler (embedded or stanli-compile) runs its fast-math rewrites and the
-// runtime is told fast math is on. --passes SPEC runs the given stanc3 passes
-// instead of the shipping ones (stanli-compile --passes: none, o1, or a
-// comma-separated list).
+// --passes SPEC runs the given stanc3 passes instead of the shipping ones
+// (stanli-compile --passes: none, o1, or a comma-separated list).
 //
 // stanli_check --emit-mir model.stan [--passes SPEC] prints the model's
 // portable MIR, with every function kept, and exits. The MIR test fixtures
@@ -195,7 +192,7 @@ int main(int argc, char** argv) {
       if (std::string(argv[i]) == "--passes") passes = argv[++i];
     try {
       const std::string mir = stanli::tooling::compile_source(
-          "", argv[2], false, passes, /*model_only=*/false);
+          "", argv[2], passes, /*model_only=*/false);
       std::fwrite(mir.data(), 1, mir.size(), stdout);
       return 0;
     } catch (const std::exception& e) {
@@ -208,7 +205,7 @@ int main(int argc, char** argv) {
                  "usage: stanli_check model.stan data.json "
                  "[--stanli-compile PATH | --mir PATH]\n"
                  "       [--point N | --points N,N,...] [--sweep K] "
-                 "[--columns] [--fast-math] [--passes SPEC] [--interp]\n"
+                 "[--columns] [--passes SPEC] [--interp]\n"
                  "       [--paths] [--cross [--cross-one lp|grad|wa] "
                  "[--draw-variant N] [--cross-points N] [--cross-rel-tol T]\n"
                  "        [--cross-corpus] [--ledger PATH]]\n"
@@ -228,7 +225,6 @@ int main(int argc, char** argv) {
   bool interp_only = false;
   bool paths_only = false;
   bool cross = false;
-  bool fast_math = false;
   std::string passes;
   std::string cross_one;
   std::string ledger_path = "tests/cross_path_ledger.json";
@@ -254,8 +250,6 @@ int main(int argc, char** argv) {
       paths_only = true;
     else if (a == "--cross")
       cross = true;
-    else if (a == "--fast-math")
-      fast_math = true;
     else if (a == "--passes" && i + 1 < argc)
       passes = argv[++i];
     else if (a == "--cross-one" && i + 1 < argc)
@@ -277,6 +271,11 @@ int main(int argc, char** argv) {
                    "stanli_check: --stanc was removed; stanli reads only "
                    "portable MIR from stanli-compile or the embedded "
                    "compiler\n");
+      return 2;
+    } else if (a == "--fast-math") {
+      std::fprintf(stderr,
+                   "stanli_check: --fast-math was removed; stanli runs in a "
+                   "single accurate default mode\n");
       return 2;
     } else if (a == "--stanli-compile" && i + 1 < argc)
       compiler = argv[++i];
@@ -318,9 +317,9 @@ int main(int argc, char** argv) {
 
   std::string mir;
   try {
-    mir = mir_path.empty() ? stanli::tooling::compile_source(compiler, argv[1],
-                                                             fast_math, passes)
-                           : read_mir(mir_path);
+    mir = mir_path.empty()
+              ? stanli::tooling::compile_source(compiler, argv[1], passes)
+              : read_mir(mir_path);
     if (mir.empty())
       throw std::runtime_error(mir_path.empty()
                                    ? "the Stan compiler exited without output"
@@ -520,7 +519,6 @@ int main(int argc, char** argv) {
     stanli::DataMap data = stanli::DataMap::from_json_file(argv[2]);
     stage = "model";
     stanli::CompileOptions compile_options;
-    compile_options.fast_math = fast_math;
     if (!dump_stages.empty() || !dump_dir.empty()) {
       compile_options.dump_passes = dump_dir.empty() ? "-" : dump_dir;
       compile_options.dump_stages = dump_stages;

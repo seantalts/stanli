@@ -30,7 +30,7 @@ R writes the model source to a temporary file named `model.stan`, in UTF-8,
 and runs:
 
 ```
-stanli-compile [--fast-math] [--filename NAME] [--include-path DIR]... \
+stanli-compile [--filename NAME] [--include-path DIR]... \
   --messages-json FILE SOURCE
 ```
 
@@ -38,7 +38,6 @@ The flags always come in this order, and the source path is always last.
 
 | Flag | When R passes it | Meaning |
 | --- | --- | --- |
-| `--fast-math` | `fast_math = TRUE` | Run the fast-math rewrites. See [Fast mode](fast-mode.md). |
 | `--filename NAME` | The model came from a file | Print `NAME` as the file name in errors and warnings. Without it, the compiler prints `string`. |
 | `--include-path DIR` | The model has an `#include`, or the user passed `include_paths` | A folder to search for included files. R passes it once per folder, in search order. The list is the user's folders followed by the model file's folder, or the working directory for inline code. All paths are absolute. |
 | `--messages-json FILE` | Always | Write the warnings to `FILE` as JSON. |
@@ -119,8 +118,7 @@ stanc3 fork revision that commit pins.
    `stanli-compile`.
 
 A compiler built from stanc.js instead must call the `stanli_compile`
-export of the `stanc.js` from the same commit (`stanli_compile_fast` for
-`--fast-math`). That export takes the include files as a map from name to
+export of the `stanc.js` from the same commit. That export takes the include files as a map from name to
 source, so the wrapper has to read them from the `--include-path` folders
 itself. [`r/R/stanc.R`](../r/R/stanc.R) does this for the JavaScript path.
 

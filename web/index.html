@@ -193,7 +193,7 @@ graph and runs Stan Dynamic HMC,
 <a href="https://arxiv.org/abs/2506.18746">WALNUTS</a>, or
 <a href="https://arxiv.org/abs/2108.03782">Pathfinder</a>.</p>
 <p class="sub">The Python and R packages are
-<a href="https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md"><!--gen:corpus_median-->2.31x<!--/gen--> faster than CmdStan</a> on a typical model.</p>
+<a href="https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md"><!--gen:corpus_median-->2.69x<!--/gen--> faster than CmdStan</a> on a typical model.</p>
 <div>
 <a href="https://github.com/seantalts/stanli">github.com/seantalts/stanli</a>
 &middot; <a href="https://www.npmjs.com/package/@seantalts/stanli">npm</a>
@@ -225,8 +225,6 @@ graph and runs Stan Dynamic HMC,
   <label>warmup <input id="warmup" type="number" min="0" inputmode="numeric" value="1000"></label>
   <label>samples <input id="samples" type="number" min="1" inputmode="numeric" value="1000"></label>
   <label>seed <input id="seed" type="number" inputmode="numeric" value="1"></label>
-  <label title="Fused multiply-add rewriting and faster kernels; results can differ from CmdStan in the last bits">
-    <input id="fastmath" type="checkbox"> fast math</label>
   <label id="deltalab">delta <input id="delta" type="number" step="any" value="0.8"></label>
   <label id="maxerrlab" hidden>max err <input id="maxerr" type="number" step="any" value="0.5"></label>
   <label id="initlab">init <select id="initmethod">
@@ -950,7 +948,6 @@ $("run").onclick = async () => {
     samples: parseInt($("samples").value, 10) || 1000,
     delta: parseFloat($("delta").value) || 0.8,
     maxError: parseFloat($("maxerr").value) || 0,
-    fastMath: $("fastmath").checked,
     pathfinderInit: $("initmethod").value === "pathfinder" && mode === "nuts"
         ? {
             numIterations: parseInt($("pfiterations").value, 10),
@@ -965,7 +962,7 @@ $("run").onclick = async () => {
     // MIR, in its own worker, all simultaneously.
     $("status").textContent = "compiling (stanc3)";
     const tWall = performance.now();
-    const compiled = await compile({ code: opts.code, fastMath: opts.fastMath });
+    const compiled = await compile({ code: opts.code });
     const runOpts = { ...opts, mir: compiled.mir };
     if (mode === "both") {
       await runCompare(runOpts, nChains, seed, compiled, tWall);
@@ -1986,7 +1983,7 @@ Stanli optimizes your model in tens of milliseconds and then interprets the resu
 <a href="https://github.com/seantalts/stanli/blob/main/docs/how-it-works.md">How
 it works</a></p>
 <p><b>And it's fast!</b> For a typical model, the native Python and R packages compute gradients
-<a href="https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md"><!--gen:corpus_median-->2.31x<!--/gen--> faster than CmdStan</a>.
+<a href="https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md"><!--gen:corpus_median-->2.69x<!--/gen--> faster than CmdStan</a>.
 Stanli analyzes your model before it runs and lays out its gradient storage as one flat array.
 You can read about that and the other optimizations
 <a href="https://github.com/seantalts/stanli/blob/main/runtime/src/OPTIMIZATIONS.md">here</a>.</p>

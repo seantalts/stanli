@@ -36,7 +36,6 @@
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/structured_check.hpp>
-#include <stanli/stanlir_collapse.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -8659,13 +8658,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   };
   stage("lower");
   PassOptions opt;
-  // The floating-point modes are described in stanlir_passes.hpp.
-  opt.fp_mode = passes.fast_math ? FpMode::Fast : FpMode::Default;
   opt.cse_regroup = passes.cse_regroup;
-  if (!forward_only && opt.fp_mode == FpMode::Fast) {
-    pass_unroll_density_loops(m, fn, opt);
-    stage("unroll_density_loops");
-  }
   int64_t hoist_table_bytes = 0;
   int64_t hoist_eval_ops = 0;
   if (!forward_only) {
@@ -8681,17 +8674,9 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   // A forward-only program runs once per draw, which does not repay the
   // preparation time and code size of copying loops.
   opt.unswitch = !forward_only;
-  // Defer FMA fusion until after collapse, rerolling and GLM fusion (line
-  // below runs pass_fuse_fma in fast mode): fusing a * b - c into Fma early
-  // hides the Sub that pass_fuse_categorical_glm matches on width-2 items.
-  // opt.fuse_fma also stays false during pass_inline_stdlib_densities; the
-  // final contract_fma stage still contracts newly introduced arithmetic.
-  if (!forward_only) opt.fuse_fma = false;
   // An unrolled loop of scalar density calls becomes one vector call
-  // before the other passes merge or hoist parts of its trips. Fast mode
-  // keeps the scalar calls for pass_collapse, which evaluates each distinct
-  // row once.
-  if (!forward_only && opt.fp_mode != FpMode::Fast) {
+  // before the other passes merge or hoist parts of its trips.
+  if (!forward_only) {
     pass_reroll_densities(m, fn);
     stage("reroll_densities");
   }
@@ -8706,32 +8691,14 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     stage("fold_loop_target_terms");
   }
   // An unrolled loop of scalar density calls adds its terms as the vector
-  // call that the graph engine rerolled it into did. Fast mode leaves them
-  // to collapse.
-  if (opt.fp_mode != FpMode::Fast) {
-    pass_sum_density_runs(m, fn);
-    stage("sum_density_runs");
-  }
-  // Collapse goes first: it evaluates a density once per distinct row and
-  // only takes a term when that pays, and it does not read the fused GLM
-  // kernel. Whatever scalar density runs collapse leaves behind are then
-  // rerolled into vector calls (and summed) so downstream GLM fusion and
-  // the JIT see the same compact form as default mode instead of thousands
-  // of straight-line scalar calls.
-  if (passes.fast_math) {
-    pass_collapse(m, fn);
-    stage("collapse");
-    if (pass_reroll_densities(m, fn) > 0) {
-      stage("reroll_densities");
-    }
-    pass_sum_density_runs(m, fn);
-    stage("sum_density_runs");
-  }
+  // call that the graph engine rerolled it into did.
+  pass_sum_density_runs(m, fn);
+  stage("sum_density_runs");
   // Before the GLM fusion, which then sees the whole-container ops of a
   // vectorized loop (mu[n] += r[J[n]] * Z[n]) as it sees those that the
   // compiler vectorized.
   if (passes.vectorize_for_interp) {
-    pass_vectorize_for_interp(m, fn, nullptr, opt.fp_mode);
+    pass_vectorize_for_interp(m, fn, nullptr);
     stage("vectorize_for_interp");
   }
   // The rows that pass_reroll_densities and the loop vectorizer batch from
@@ -8742,10 +8709,6 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     stage("fuse_categorical_glm");
     pass_fuse_glm_gather(m, fn, glm);
     stage("fuse_glm_gather");
-  }
-  if (passes.fast_math) {
-    pass_fuse_fma(m, fn, true);
-    stage("fuse_fma");
   }
   pass_fuse_run_dots(m, fn, true);
   stage("fuse_run_dots");
@@ -8772,7 +8735,6 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     if (opt.const_fold || opt.licm) pass_const_fold_and_licm(m, fn, opt);
     if (opt.cse) pass_cse(m, fn, opt);
     pass_dce_and_cleanup(m, fn);
-    if (passes.fast_math) pass_fuse_fma(m, fn, true);
     stage("cleanup_post_fuse_elementwise");
   }
   if (n_inlined > 0 || n_fused > 0) {
@@ -8785,7 +8747,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     stage("hoist_loop_inv_div");
     pass_dce_and_cleanup(m, fn);
   }
-  if (pass_hoist_unary_past_gather(m, fn, opt.fp_mode) > 0) {
+  if (pass_hoist_unary_past_gather(m, fn) > 0) {
     stage("hoist_unary_past_gather");
   }
   if (pass_lower_pow_int(m, fn) > 0) {

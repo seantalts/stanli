@@ -49,7 +49,6 @@ extern "C" {
 #define STANLI_JIT_SITE_DIRECT_COMP 0xFFFCu
 
 /* stanli_jit_options.flags */
-#define STANLI_JIT_FLAG_FAST_MODE (1u << 0)
 #define STANLI_JIT_FLAG_VECTORIZE (1u << 1)
 #define STANLI_JIT_FLAG_VERIFY_IR (1u << 2)
 

@@ -123,13 +123,10 @@ js_compile_wrapper <- "globalThis.__stanli_r_compile = function (request) {
       return {present: true, value: common[name]};
     return {present: false, value: null};
   }
-  var name = q.fast ? 'stanli_compile_fast' : 'stanli_compile';
+  var name = 'stanli_compile';
   var found = exported(name);
   if (!found.present)
-    return JSON.stringify({e: q.fast
-                                ? 'fast_math needs a stanc.js with the ' +
-                                  'stanli_compile_fast export'
-                                : 'no stanli_compile() export',
+    return JSON.stringify({e: 'no stanli_compile() export',
                            c: 'JavaScript compiler'});
   var compile = found.value;
   if (typeof compile !== 'function')
@@ -178,13 +175,13 @@ js_compiler <- function(engine = NULL) {
 
 # `engine` is for tests; by default the first installed engine is used.
 mir_from_js <- function(code, name = "stanli_model", include_paths = character(),
-                        fast_math = FALSE, file = NULL, engine = NULL) {
+                        file = NULL, engine = NULL) {
   compile <- js_compiler(engine)
   includes <- stan_include_sources(code, include_paths)
   # An empty list would become a JSON array.
   if (!length(includes)) includes <- structure(list(), names = character())
   request <- jsonlite::toJSON(
-    list(fast = isTRUE(fast_math), src = enc2utf8(code),
+    list(src = enc2utf8(code),
          name = enc2utf8(name), includes = includes, named = !is.null(file),
          file = if (is.null(file)) "" else enc2utf8(file)),
     auto_unbox = TRUE)
@@ -258,7 +255,7 @@ silent_compiler_failure <- function(compiler, status, r_warnings) {
 }
 
 mir_from_binary <- function(compiler, code, run_stanc = system2,
-                            include_paths = character(), fast_math = FALSE,
+                            include_paths = character(),
                             file = NULL) {
   work <- tempfile("stanli-compile-")
   if (!dir.create(work))
@@ -274,7 +271,7 @@ mir_from_binary <- function(compiler, code, run_stanc = system2,
   include_args <- as.vector(rbind(rep("--include-path", length(include_paths)),
                                   shQuote(include_paths)))
   name_args <- if (is.null(file)) character() else c("--filename", shQuote(file))
-  args <- c(if (fast_math) "--fast-math", name_args, include_args,
+  args <- c(name_args, include_args,
             "--messages-json", shQuote(messages_file), shQuote(source))
   r_warnings <- character()
   status <- tryCatch(
@@ -319,7 +316,7 @@ webr_eval_js <- function() {
 }
 
 mir_from_webr <- function(eval_js, code, name = "stanli_model",
-                          include_paths = character(), fast_math = FALSE,
+                          include_paths = character(),
                           file = NULL) {
   if (is.null(stanc_js_ctx$webr_loaded)) {
     js <- stanc_js_path()
@@ -368,12 +365,10 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
         return {present: true, value: common[name]};
       return {present: false, value: null};
     }
-    const fast = %s;
-    const name = fast ? 'stanli_compile_fast' : 'stanli_compile';
+    const name = 'stanli_compile';
     const found = exported(name);
     if (!found.present)
-      return done(fast ? 'JavaScript compiler: fast_math needs a stanc.js with the stanli_compile_fast export'
-                       : 'JavaScript compiler: no stanli_compile() export', []);
+      return done('JavaScript compiler: no stanli_compile() export', []);
     const compile = found.value;
     if (typeof compile !== 'function')
       return done(name + ': export is not a function', []);
@@ -392,7 +387,6 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
       return done(name + ': ' + String(e), []);
     }
   })()", src_js, paste(include_js, collapse = "\n"),
-    if (isTRUE(fast_math)) "true" else "false",
     file_js, name_js, name_js, mirf_js))
   # V8 hands every value back as a string, webR as the R scalar.
   if (isTRUE(as.logical(failed)))
@@ -404,16 +398,15 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
   read_compiler_output(mirf)
 }
 
-stanc_mir <- function(code, include_paths = character(), fast_math = FALSE,
+stanc_mir <- function(code, include_paths = character(),
                       file = NULL) {
   compiler <- find_native_compiler()
   if (!is.null(compiler))
     return(mir_from_binary(compiler, code, include_paths = include_paths,
-                           fast_math = fast_math, file = file))
+                           file = file))
   ejs <- webr_eval_js()
   if (!is.null(ejs))
     return(mir_from_webr(ejs, code, include_paths = include_paths,
-                         fast_math = fast_math, file = file))
-  mir_from_js(code, include_paths = include_paths, fast_math = fast_math,
-              file = file)
+                         file = file))
+  mir_from_js(code, include_paths = include_paths, file = file)
 }

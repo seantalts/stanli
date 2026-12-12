@@ -3,7 +3,9 @@
 runtime/kernels/stdlib_core_emit.hpp.
 
 Usage:
-    python3 tools/stdlib_emit/test_core_cpp_printer.py BUILD_DIR
+    python3 tools/stdlib_emit/test_core_cpp_printer.py BUILD_DIR LINK_ARG...
+
+CMake passes the objects, libraries and flags that link the driver.
 
 Tests:
   1. Negative IR validation (non-Core Reduce/Copy and unknown ops rejected).
@@ -328,28 +330,24 @@ int main() {
       buf_small[i] = 0.25;
       buf_neg[i] = -1e14;
     }
-    CompensatedSum cs_def, cs_fast;
-    cs_def.add_chunk_64(buf_pos, false);
-    cs_def.add_chunk_64(buf_small, false);
-    cs_def.add_chunk_64(buf_neg, false);
-    cs_fast.add_chunk_64(buf_pos, true);
-    cs_fast.add_chunk_64(buf_small, true);
-    cs_fast.add_chunk_64(buf_neg, true);
-    check(near(cs_def.value(), 16.0, 1e-12), "CompensatedSum Default finite");
-    check(std::isfinite(cs_fast.value()), "CompensatedSum Fast finite");
+    CompensatedSum cs_def;
+    cs_def.add_chunk_64(buf_pos);
+    cs_def.add_chunk_64(buf_small);
+    cs_def.add_chunk_64(buf_neg);
+    check(near(cs_def.value(), 16.0, 1e-12), "CompensatedSum finite");
 
-    // Cold !isfinite replay in Default mode (Inf + finite -> Inf, not NaN).
+    // Cold !isfinite replay (Inf + finite -> Inf, not NaN).
     double buf[64];
     for (int i = 0; i < 64; ++i) buf[i] = 1.0;
     buf[7] = std::numeric_limits<double>::infinity();
     CompensatedSum cs_inf;
-    cs_inf.add_chunk_64(buf, false);
+    cs_inf.add_chunk_64(buf);
     check(std::isinf(cs_inf.value()) && cs_inf.value() > 0, "CompensatedSum cold Inf replay");
 
     // NaN propagation.
     buf[3] = std::numeric_limits<double>::quiet_NaN();
     CompensatedSum cs_nan;
-    cs_nan.add_chunk_64(buf, false);
+    cs_nan.add_chunk_64(buf);
     check(std::isnan(cs_nan.value()), "CompensatedSum cold NaN replay");
 
     // block_* transcendental parity.
@@ -376,9 +374,6 @@ int main() {
     for (int i = 0; i < 8; ++i) check(near(out[i], stan::math::inv_logit(in_unit[i])), "block_inv_logit");
   }
 
-  for (bool fast_mode : {false, true}) {
-    const char* mode = fast_mode ? "Fast" : "Default";
-
     // 1. normal(y[N], mu[N], sigma) — regular + edge (-0.0, 0.0)
     {
       std::vector<double> x(2 * N + 1);
@@ -394,8 +389,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_normal(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "normal(Fast)" : "normal(Default)", lp, g, ref_lp, ref_g);
+      core_normal(x.data(), &lp, g.data());
+      check_pair("normal", lp, g, ref_lp, ref_g);
 
       // Competing Rejects: y[3] = NaN AND sigma = -1.0 -> must throw Random variable[4] (1-based)
       // and leave lp/grad untouched!
@@ -406,7 +401,7 @@ int main() {
       std::vector<double> g_sent(x.size(), 7.25);
       std::string err;
       try {
-        core_normal(x_bad.data(), &lp_sent, g_sent.data(), fast_mode);
+        core_normal(x_bad.data(), &lp_sent, g_sent.data());
       } catch (const std::exception& e) {
         err = e.what();
       }
@@ -431,8 +426,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_gamma(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "gamma(Fast)" : "gamma(Default)", lp, g, ref_lp, ref_g);
+      core_gamma(x.data(), &lp, g.data());
+      check_pair("gamma", lp, g, ref_lp, ref_g);
     }
 
     // 3. beta(y[N], alpha[N], beta_p) + competing Rejects (alpha[2] = -1 AND y[0] = 2)
@@ -450,8 +445,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_beta(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "beta(Fast)" : "beta(Default)", lp, g, ref_lp, ref_g);
+      core_beta(x.data(), &lp, g.data());
+      check_pair("beta", lp, g, ref_lp, ref_g);
 
       auto x_bad = x;
       x_bad[0] = 2.0;          // y[1] out of [0,1] (check3)
@@ -460,7 +455,7 @@ int main() {
       std::vector<double> g_sent(x.size(), 3.5);
       std::string err;
       try {
-        core_beta(x_bad.data(), &lp_sent, g_sent.data(), fast_mode);
+        core_beta(x_bad.data(), &lp_sent, g_sent.data());
       } catch (const std::exception& e) {
         err = e.what();
       }
@@ -486,8 +481,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_student_t(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "student_t(Fast)" : "student_t(Default)", lp, g, ref_lp, ref_g);
+      core_student_t(x.data(), &lp, g.data());
+      check_pair("student_t", lp, g, ref_lp, ref_g);
     }
 
     // 5. bernoulli_logit(y[N], alpha[N]) — includes 0.0, -0.0, +Inf, -Inf
@@ -509,8 +504,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_bernoulli_logit(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "bernoulli_logit(Fast)" : "bernoulli_logit(Default)",
+      core_bernoulli_logit(x.data(), &lp, g.data());
+      check_pair("bernoulli_logit",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -527,8 +522,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(x.size(), 0.0);
-      core_exponential(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "exponential(Fast)" : "exponential(Default)",
+      core_exponential(x.data(), &lp, g.data());
+      check_pair("exponential",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -540,7 +535,7 @@ int main() {
       x[N] = 2.0;
       double lp = 12.5;
       std::vector<double> g(N + 1, 3.25);
-      core_oos_density(x.data(), &lp, g.data(), fast_mode);
+      core_oos_density(x.data(), &lp, g.data());
       check(std::isinf(lp) && lp < 0.0, "any_oos sets lp = -inf");
       bool preserved = true;
       for (double gi : g) preserved &= (gi == 3.25);
@@ -558,8 +553,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(1, 0.0);
-      core_bernoulli_logit_1(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "bernoulli_logit_1(Fast)" : "bernoulli_logit_1(Default)",
+      core_bernoulli_logit_1(x.data(), &lp, g.data());
+      check_pair("bernoulli_logit_1",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -580,8 +575,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(3 * U, 0.0);
-      core_hook_uniform(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "hook_uniform_in(Fast)" : "hook_uniform_in(Default)",
+      core_hook_uniform(x.data(), &lp, g.data());
+      check_pair("hook_uniform_in",
                  lp, g, ref_lp, ref_g);
 
       // Out-of-support: y[0] = 2.0, alpha[0] = 0.0, beta[0] = 1.0 with active prior!
@@ -591,7 +586,7 @@ int main() {
       x_oos[2 * U] = 1.0;
       double lp_prior = 9.5;
       std::vector<double> g_prior(3 * U, 2.75);
-      core_hook_uniform(x_oos.data(), &lp_prior, g_prior.data(), fast_mode);
+      core_hook_uniform(x_oos.data(), &lp_prior, g_prior.data());
       check(std::isinf(lp_prior) && lp_prior < 0.0,
             "hook_uniform out-of-support sets lp = -inf");
       bool preserved = true;
@@ -614,8 +609,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(3 * N, 0.0);
-      core_hook_gamma(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "hook_gamma(Fast)" : "hook_gamma(Default)",
+      core_hook_gamma(x.data(), &lp, g.data());
+      check_pair("hook_gamma",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -634,8 +629,8 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(N, 0.0);
-      core_hook_poisson(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "hook_poisson(Fast)" : "hook_poisson(Default)",
+      core_hook_poisson(x.data(), &lp, g.data());
+      check_pair("hook_poisson",
                  lp, g, ref_lp, ref_g);
     }
 
@@ -655,20 +650,19 @@ int main() {
       });
       double lp = 0.0;
       std::vector<double> g(N, 0.0);
-      core_hook_binomial(x.data(), &lp, g.data(), fast_mode);
-      check_pair(fast_mode ? "hook_binomial(Fast)" : "hook_binomial(Default)",
+      core_hook_binomial(x.data(), &lp, g.data());
+      check_pair("hook_binomial",
                  lp, g, ref_lp, ref_g);
     }
 
-    std::printf("[PASS] all 12 models + edge cases in %s mode\n", mode);
-  }
+  std::printf("[PASS] all 12 models + edge cases\n");
 
   return g_fail ? 1 : 0;
 }
 """
 
 
-def compile_and_run(build_dir, kernels_cpp, work):
+def compile_and_run(kernels_cpp, link_args, work):
     src = work / "test_core_cpp_driver.cpp"
     exe = work / "test_core_cpp_driver"
     src.write_text(CPP_HARNESS.replace("GENERATED_KERNELS_HERE", kernels_cpp))
@@ -689,35 +683,15 @@ def compile_and_run(build_dir, kernels_cpp, work):
     for d in inc:
         cmd.append(f"-I{d}")
     cmd.append(str(src))
-    tbb_stub = build_dir / "CMakeFiles" / "stanli_tbb_stub.dir" / "tests" / "tbb_stub.cpp.o"
-    if tbb_stub.is_file():
-        cmd.append(str(tbb_stub))
-    linked = False
-    for name in ("libstanli_test_core.dylib", "libstanli_test_core.so",
-                 "libstanli.dylib", "libstanli.so"):
-        cand = build_dir / name
-        if cand.is_file():
-            cmd += [f"-Wl,-rpath,{build_dir}", str(cand)]
-            linked = True
-            break
-    if not linked:
-        cmd.append(str(build_dir / "libstanli.a"))
-        for jit_a in (
-            build_dir / "rust" / "stanli_jit" / "release" / "libstanli_jit.a",
-            REPO / "rust" / "stanli_jit" / "target" / "release" / "libstanli_jit.a",
-        ):
-            if jit_a.is_file():
-                cmd.append(str(jit_a))
-                break
-        cmd += ["-lpthread", "-ldl", "-lm"]
+    cmd += link_args
     cmd += ["-o", str(exe)]
     subprocess.run(cmd, check=True)
     subprocess.run([str(exe)], check=True)
 
 
 def main():
-    if len(sys.argv) < 2:
-        sys.exit("usage: test_core_cpp_printer.py BUILD_DIR")
+    if len(sys.argv) < 3:
+        sys.exit("usage: test_core_cpp_printer.py BUILD_DIR LINK_ARG...")
     build_dir = pathlib.Path(sys.argv[1]).resolve()
     manifest = build_dir / "execution_manifest"
     if not manifest.is_file():
@@ -727,7 +701,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
         kernels_cpp = build_models(tool, manifest, work, n_elems=65)
-        compile_and_run(build_dir, kernels_cpp, work)
+        compile_and_run(kernels_cpp, sys.argv[2:], work)
     print("ALL core_cpp_printer TESTS PASSED!")
     return 0
 

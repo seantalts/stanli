@@ -42,11 +42,11 @@ test_that("bridgestan_data handles a model with no data", {
 
 test_that("bridgestan_data passes a MIR model through unchanged", {
   skip_without_runtime()
-  fast <- stanli_model(code = bridgestan_code, fast_math = TRUE,
-                       data = list(N = 2L, y = c(1, 2)))
-  expect_true(fast$source$is_mir)
-  parsed <- parse_bridgestan_data(bridgestan_data(fast))
-  expect_identical(parsed$`__stanli`$mir, fast$source$code)
+  model <- stanli_model(code = bridgestan_code,
+                        data = list(N = 2L, y = c(1, 2)))
+  expect_true(model$source$is_mir)
+  parsed <- parse_bridgestan_data(bridgestan_data(model))
+  expect_identical(parsed$`__stanli`$mir, model$source$code)
 })
 
 test_that("bridgestan_data replaces a manifest already in the data", {

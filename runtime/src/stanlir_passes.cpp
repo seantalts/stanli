@@ -518,11 +518,9 @@ FnInfo analyze(const Module& m, uint32_t fn_idx, bool activity = true) {
 }
 
 // Whether a pass may change how the adjoint of `v` is accumulated.
-// Only Fast mode regroups an active value's adjoint; Default mode makes
-// only the exact merges of whole-number adjoints (Cse's term phases).
-bool may_regroup(const FnInfo& I, FpMode mode, ValueId v) {
-  return mode == FpMode::Fast || !I.act(v);
-}
+// Only inactive values may be regrouped freely; active values make only
+// the exact merges of whole-number adjoints (Cse's term phases).
+bool may_regroup(const FnInfo& I, ValueId v) { return !I.act(v); }
 
 // ---------------------------------------------------------------------------
 // Constants and integer ranges
@@ -1509,7 +1507,6 @@ int eval_summary_cmp(CmpOp sub, const DataSummary& s, bool abs_wrapped,
 
 int algebraic_identities(Module& m, uint32_t fn_idx, const PassOptions& opt,
                          PassStats* st) {
-  const FpMode mode = opt.fp_mode;
   const double* data = opt.data_ptr;
   int64_t data_size = opt.data_size;
   if (!data && !m.data_pool.empty()) {
@@ -1565,7 +1562,7 @@ int algebraic_identities(Module& m, uint32_t fn_idx, const PassOptions& opt,
   // mode allows (a single-use x receives exactly what out would have).
   auto forward_to = [&](ValueId out, ValueId x) {
     if (!same_shape(m.type(out), m.type(x))) return false;
-    if (!may_regroup(I, mode, x) && I.n_uses(x) != 1) return false;
+    if (!may_regroup(I, x) && I.n_uses(x) != 1) return false;
     rm.set(out, x);
     ++n;
     return true;
@@ -1594,8 +1591,7 @@ int algebraic_identities(Module& m, uint32_t fn_idx, const PassOptions& opt,
             break;
           case BinaryOp::Pow:
             // pow's pullback t * y * b / x is not exactly t.
-            if (const_all(m, I, b, 1.0) && may_regroup(I, mode, a))
-              forward_to(y, a);
+            if (const_all(m, I, b, 1.0) && may_regroup(I, a)) forward_to(y, a);
             break;
           case BinaryOp::IAdd:
             if (const_all(m, I, b, 0.0) && forward_to(y, a)) break;
@@ -2470,11 +2466,10 @@ int fold_constants(Module& m, uint32_t fn_idx, const PassOptions& opt,
 
 class Licm {
  public:
-  Licm(Module& m, uint32_t fn_idx, const PassOptions& opt)
+  Licm(Module& m, uint32_t fn_idx, const PassOptions&)
       : m_(m),
         post_ad_(m.functions[fn_idx].role == FunctionRole::FwdBwd),
         I_(analyze(m, fn_idx, !post_ad_)),
-        mode_(opt.fp_mode),
         fn_(fn_idx) {
     if (post_ad_) {
       aliased_ = aliased_storage_values(m_);
@@ -2539,7 +2534,7 @@ class Licm {
     }
     const auto may_leave = [&](ValueId v) {
       if (post_ad_) return true;
-      return !I_.act(v) || mode_ == FpMode::Fast ||
+      return !I_.act(v) ||
              (runs_once && m_.functions[fn_].role != FunctionRole::Callback);
     };
     vector<OpId> up;
@@ -2558,7 +2553,7 @@ class Licm {
         for (int j = 0; leaves && j < op.n_out; ++j)
           leaves = may_leave(m_.out(op, j));
         if (leaves && can_hoist(li, op, inside, barrier, reject_barrier)) {
-          if (!post_ad_ && mode_ == FpMode::Default) {
+          if (!post_ad_) {
             for (int j = 0; j < op.n_out; ++j) {
               if (I_.act(m_.out(op, j))) {
                 m_.or_op_flags(oi, kRequiresCompensatedAdjoint);
@@ -2717,9 +2712,9 @@ class Licm {
     // indices) is a load: moving it saves nothing, and the vectorizer reads
     // such Extracts in the loop as elements at known indices, for a lane
     // Gather or an interleaved chain. As in Cse (PR #755), it stays next
-    // to its reader outside Fast.
-    if (!post_ad_ && mode_ != FpMode::Fast && op.kind == OpKind::Extract &&
-        op.n_out == 1 && I_.act(m_.out(op, 0))) {
+    // to its reader.
+    if (!post_ad_ && op.kind == OpKind::Extract && op.n_out == 1 &&
+        I_.act(m_.out(op, 0))) {
       bool static_read = true;
       for (int k = 1; static_read && k < op.n_in; ++k)
         static_read = const_data(m_, I_, m_.in(op, k)) != nullptr;
@@ -2733,7 +2728,6 @@ class Licm {
   Module& m_;
   bool post_ad_;
   FnInfo I_;
-  FpMode mode_;
   uint32_t fn_;
   vector<uint8_t> aliased_;
   vector<uint8_t> cell_ref_;
@@ -3110,7 +3104,6 @@ class Cse {
       : m_(m),
         post_ad_(m.functions[fn_idx].role == FunctionRole::FwdBwd),
         I_(analyze(m, fn_idx, !post_ad_)),
-        mode_(opt.fp_mode),
         regroup_(opt.cse_regroup),
         fn_(fn_idx),
         drop_(m.num_ops(), 0) {
@@ -3128,7 +3121,7 @@ class Cse {
   int run() {
     const RegionId body = m_.functions[fn_].body;
     scope(body);
-    if (!post_ad_ && mode_ == FpMode::Default && whole_values()) {
+    if (!post_ad_ && whole_values()) {
       // The term phases rewrite operands in place and record their merges
       // in rm_ and drop_: keep what the value walk left, to run them again
       // when a merge would leave a mixed sum (block_mixed).
@@ -3536,7 +3529,7 @@ class Cse {
         const ValueId y = m_.out(op, j);
         // PR #755: a static read of an active value stays next to its reader.
         if (all_const_idx && I_.act(y)) return false;
-        if (!regroup_ && !may_regroup(I_, mode_, y)) {
+        if (!regroup_ && !may_regroup(I_, y)) {
           if (!guarded) return false;
           *guarded = true;
         }
@@ -3636,7 +3629,6 @@ class Cse {
   Module& m_;
   bool post_ad_;
   FnInfo I_;
-  FpMode mode_;
   bool regroup_;
   uint32_t fn_;
   vector<uint8_t> aliased_;
@@ -3726,7 +3718,7 @@ bool exact_forward(const Module& m, const FnInfo& I, OpId w, OpId e) {
   return read;
 }
 
-int forward_stores(Module& m, uint32_t fn_idx, FpMode mode, PassStats* st) {
+int forward_stores(Module& m, uint32_t fn_idx, PassStats* st) {
   const FnInfo I = analyze(m, fn_idx);
   Remap rm;
   int n = 0;
@@ -3748,7 +3740,7 @@ int forward_stores(Module& m, uint32_t fn_idx, FpMode mode, PassStats* st) {
         if (rel == IndexRel::Same) {
           const ValueId v = m.in(w, w.n_in - 1);
           if (len(m, v) == 1 && m.type(v).elem == m.type(y).elem &&
-              ((may_regroup(I, mode, v) && may_regroup(I, mode, y)) ||
+              ((may_regroup(I, v) && may_regroup(I, y)) ||
                (src == m.in(e, 0) && exact_forward(m, I, d, oi)))) {
             rm.set(y, v);
             ++n;
@@ -3764,7 +3756,7 @@ int forward_stores(Module& m, uint32_t fn_idx, FpMode mode, PassStats* st) {
       if (w.kind == OpKind::Broadcast && w.n_in == 1) {
         const ValueId s = m.in(w, 0);
         if (len(m, s) == 1 && m.type(s).elem == m.type(y).elem &&
-            may_regroup(I, mode, s)) {
+            may_regroup(I, s)) {
           rm.set(y, s);
           ++n;
         }
@@ -3798,7 +3790,7 @@ int forward_stores(Module& m, uint32_t fn_idx, FpMode mode, PassStats* st) {
           const int64_t lp = len(m, part);
           if (k < off + lp) {
             if (lp == 1 && m.type(part).elem == m.type(y).elem &&
-                may_regroup(I, mode, part)) {
+                may_regroup(I, part)) {
               rm.set(y, part);
               ++n;
             }
@@ -3811,8 +3803,8 @@ int forward_stores(Module& m, uint32_t fn_idx, FpMode mode, PassStats* st) {
       }
       break;
     }
-    if (!done && src != m.in(e, 0) && may_regroup(I, mode, y) &&
-        may_regroup(I, mode, src)) {
+    if (!done && src != m.in(e, 0) && may_regroup(I, y) &&
+        may_regroup(I, src)) {
       m.operands[e.first_in] = src;
       ++n;
     }
@@ -3863,8 +3855,7 @@ int elide_overwritten_stores(Module& m, uint32_t fn_idx, PassStats* st) {
 
 // A chain of single-use Inserts with constant indices that writes every
 // element of its container becomes one Concat of the values that remain.
-int concat_full_extent_stores(Module& m, uint32_t fn_idx, FpMode mode,
-                              PassStats* st) {
+int concat_full_extent_stores(Module& m, uint32_t fn_idx, PassStats* st) {
   const FnInfo I = analyze(m, fn_idx);
   std::unordered_map<uint32_t, std::pair<OpId, OpId>>
       replace;  // tail op -> (concat op, reshape op or invalid)
@@ -3914,7 +3905,7 @@ int concat_full_extent_stores(Module& m, uint32_t fn_idx, FpMode mode,
       cur = d;
     }
     if (!ok || covered != size || chain.size() < 2) continue;
-    if (mode != FpMode::Fast) {
+    {
       std::unordered_set<uint32_t> seen;
       bool distinct = true;
       for (ValueId v : at)
@@ -3990,65 +3981,8 @@ vector<int64_t> operand_lengths(const Module& m, const Op& op) {
 // ---------------------------------------------------------------------------
 // Passes
 
-void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
+void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions&,
                             PassStats* stats) {
-  if (opt.fp_mode == FpMode::Fast) {
-    const FnInfo I = analyze(m, fn_idx, false);
-    std::unordered_map<uint32_t, vector<OpId>> replace;
-    auto plain_add = [&](ValueId v) {
-      const OpId d = I.def(v);
-      if (!d.valid()) return false;
-      const Op op = m.op(d);
-      return op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
-             op.law == 0 && op.n_in == 2 && len(m, v) == 1 && f64(m, v) &&
-             len(m, m.in(op, 0)) == 1 && len(m, m.in(op, 1)) == 1 &&
-             f64(m, m.in(op, 0)) && f64(m, m.in(op, 1));
-    };
-    for (OpId oi : I.ops) {
-      const Op op = m.op(oi);
-      if (op.kind != OpKind::TargetAdd || op.n_in != 1) continue;
-      const ValueId x = m.in(op, 0);
-      if (!plain_add(x) || I.n_uses(x) != 1) continue;
-      vector<ValueId> leaves;
-      std::function<void(ValueId, bool)> flatten = [&](ValueId v, bool root) {
-        if (plain_add(v) && (root || I.n_uses(v) == 1)) {
-          const Op a = m.op(I.def(v));
-          flatten(m.in(a, 0), false);
-          flatten(m.in(a, 1), false);
-          return;
-        }
-        leaves.push_back(v);
-      };
-      flatten(x, true);
-      vector<OpId> adds;
-      for (ValueId leaf : leaves) {
-        double z;
-        if (const_scalar(m, I, leaf, &z) && z == 0.0 && !std::signbit(z))
-          continue;
-        adds.push_back(
-            add_op(m, OpKind::TargetAdd, 0, {leaf}, {}, 0, 0, op.flags));
-      }
-      if (stats) stats->target_terms_split += (int)leaves.size();
-      replace[oi.v] = std::move(adds);
-    }
-    if (!replace.empty()) {
-      vector<RegionId> regions;
-      walk_regions(m, m.functions[fn_idx].body,
-                   [&](RegionId r) { regions.push_back(r); });
-      for (RegionId r : regions) {
-        vector<OpId> ops;
-        for (OpId oi : m.region(r).ops) {
-          const auto it = replace.find(oi.v);
-          if (it == replace.end())
-            ops.push_back(oi);
-          else
-            ops.insert(ops.end(), it->second.begin(), it->second.end());
-        }
-        m.region(r).ops = std::move(ops);
-      }
-      dead_code(m, fn_idx);
-    }
-  }
   // Repeated terms of one region.
   vector<RegionId> regions;
   walk_regions(m, m.functions[fn_idx].body,
@@ -4900,7 +4834,7 @@ namespace {
 //   end needs no slot write; a block that records nothing and leaves every
 //   unknown slot as it was is dropped.
 
-int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats);
+int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats);
 OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
 bool calls_checked_math(const Op& op);
 bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len);
@@ -5304,7 +5238,7 @@ class Recorder {
     if (!vec_done_) {
       vec_done_ = true;
       Module trial = m_;
-      if (vectorize_loops(trial, fn_, opt_.fp_mode, nullptr)) {
+      if (vectorize_loops(trial, fn_, nullptr)) {
         // A vectorized loop is no longer in the function; op indices are
         // stable, since passes only append ops.
         std::unordered_set<uint32_t> kept;
@@ -6555,7 +6489,7 @@ AliasClasses build_alias_classes(const Module& m, uint32_t fn_idx,
 // accesses across the loop body; and active scalar ops are not copied across
 // trips. Ops that may throw or call checked Stan Math functions stay in the
 // loop.
-int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
+int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
     return 0;
@@ -6594,7 +6528,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
   std::function<bool(ValueId, int)> can_outside = [&](ValueId v,
                                                       int depth) -> bool {
     if (invariant(v)) return true;
-    if (mode == FpMode::Default && I.act(v)) return false;
+    if (I.act(v)) return false;
     if (copied.count(v.v)) return true;
     const OpId d = I.def(v);
     if (depth > 8 || !d.valid() || I.op_region[d.v] != body || len(m, v) != 1)
@@ -6909,11 +6843,10 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, FpMode mode) {
       const ValueId u = m.in(op, k);
       const auto sit = slices.find(u.v);
       if (sit != slices.end() && len(m, u) == L) {
-        if (mode == FpMode::Default && I.act(u))
-          ok = check_active_slice(oi, u, sit->second, L);
+        if (I.act(u)) ok = check_active_slice(oi, u, sit->second, L);
         continue;
       }
-      if (mode == FpMode::Fast || !I.act(u)) {
+      if (!I.act(u)) {
         ok = can_outside(u, 0);
       } else {
         // OP_DIV vector/vector uses div_partials when operand 1 is active,
@@ -7191,7 +7124,7 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
     const int64_t e = (int64_t)c;
     size_t s = sources.size() - 1;
     while (offset[s] > e) --s;
-    if (opt.fp_mode == FpMode::Default && I.act(sources[s])) {
+    if (I.act(sources[s])) {
       const int64_t elem_off = e - offset[s];
       if (!seen_active_cells.insert({alias.find(sources[s]), elem_off}).second)
         return 0;
@@ -7288,8 +7221,7 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
 // Collapses to kGatherRun when the composed indices are contiguous,
 // eliminating intermediate transpose Gathers (e.g. dogs' row-major ->
 // col-major -> row-slice round trip).
-int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
-                       int64_t* rem_doubles) {
+int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   const AliasClasses alias = build_alias_classes(m, fn_idx, I);
   const auto const_gather_indices = [&](const Op& g, int64_t src_len,
@@ -7391,7 +7323,7 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, FpMode mode,
     for (size_t k = 0; bounds_ok && k < idx2.size(); ++k)
       bounds_ok = idx2[k] >= 0 && (size_t)idx2[k] < idx1.size();
     if (!bounds_ok) continue;
-    const bool active_default = (mode == FpMode::Default && I.act(x));
+    const bool active_default = I.act(x);
     bool place_at_g1 = false;
     if (active_default) {
       if (!is_injective(idx1) || !is_injective(idx2)) continue;
@@ -7595,7 +7527,7 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
     });
     int slice_changes = 0;
     for (auto it = fors.rbegin(); it != fors.rend(); ++it) {
-      const int h = hoist_trip_slices(m, fn_idx, *it, opt.fp_mode);
+      const int h = hoist_trip_slices(m, fn_idx, *it);
       if (h) {
         dead_code(m, fn_idx);
         slice_changes += h;
@@ -7614,7 +7546,7 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
       if (!failed_spec->empty()) return 0;
     }
     if (slice_changes) {
-      slice_changes += fuse_const_gathers(m, fn_idx, opt.fp_mode, &rem_doubles);
+      slice_changes += fuse_const_gathers(m, fn_idx, &rem_doubles);
       const int removed = dead_code(m, fn_idx);
       if (stats) stats->ops_removed += removed;
       total += slice_changes;
@@ -9417,8 +9349,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                 const bool inv_finite = provably_finite(m, I, inv);
                 const bool same_sign = !(ds.any_pos && ds.any_neg);
                 const bool sign_safe =
-                    inv_finite ? (same_sign || opt.fp_mode == FpMode::Fast)
-                               : (!ds.any_zero && same_sign);
+                    inv_finite ? same_sign : (!ds.any_zero && same_sign);
                 const bool bound_safe =
                     (ds.all_zero && inv_finite) ||
                     (std::isfinite(ds.sum_abs) &&
@@ -9522,8 +9453,8 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             const bool same_sign = !(ds.any_pos && ds.any_neg);
             const bool bound_safe =
                 std::isfinite(ds.sum_abs) && ds.sum_abs <= kMaxSafeScaledAbs;
-            if (ds.ok && ds.all_finite && std::isfinite(ds.sum) &&
-                (same_sign || opt.fp_mode == FpMode::Fast) && bound_safe) {
+            if (ds.ok && ds.all_finite && std::isfinite(ds.sum) && same_sign &&
+                bound_safe) {
               if (!ds.all_zero) {
                 const double val = neg ? -ds.sum : ds.sum;
                 local_hoisted.push_back({true, {}, val, op.flags, true});
@@ -10561,12 +10492,11 @@ int fold_constants_post_ad(Module& m, uint32_t fn_idx) {
 
 }  // namespace
 
-void run_post_ad_passes(Module& m, uint32_t fn_idx, FpMode mode) {
+void run_post_ad_passes(Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size() ||
       m.functions[fn_idx].role != FunctionRole::FwdBwd)
     return;
   PassOptions opt;
-  opt.fp_mode = mode;
   {
     Cse cse(m, fn_idx, opt);
     cse.run();
@@ -10666,9 +10596,9 @@ void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
                                      const PassOptions& opt, PassStats* stats) {
   if (opt.store_forward) {
     for (int round = 0; round < 4; ++round) {
-      int changed = forward_stores(m, fn_idx, opt.fp_mode, stats);
+      int changed = forward_stores(m, fn_idx, stats);
       changed += elide_overwritten_stores(m, fn_idx, stats);
-      changed += concat_full_extent_stores(m, fn_idx, opt.fp_mode, stats);
+      changed += concat_full_extent_stores(m, fn_idx, stats);
       if (!changed) break;
       dead_code(m, fn_idx);
     }
@@ -10691,97 +10621,6 @@ void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
       ++stats->inplace_coalesced;
     }
   }
-}
-
-void pass_fuse_fma(Module& m, uint32_t fn_idx, bool allow_fma,
-                   PassStats* stats) {
-  if (!allow_fma) return;
-  const FnInfo I = analyze(m, fn_idx);
-  std::unordered_map<uint32_t, vector<OpId>> before;  // op -> new ops
-  int fused = 0;
-  // Mul(a, b) that this op may absorb: single use, same region, F64, and
-  // the size of the result (a product that broadcasts would sum its
-  // adjoint over the elements first).
-  auto product = [&](ValueId p, OpId at, const Op& add) -> OpId {
-    const OpId d = I.def(p);
-    if (!d.valid() || I.n_uses(p) != 1) return OpId{};
-    const Op mul = m.op(d);
-    if (mul.kind != OpKind::Binary || (BinaryOp)mul.sub != BinaryOp::Mul ||
-        mul.n_in != 2 || mul.flags != 0 ||
-        I.op_region[d.v] != I.op_region[at.v])
-      return OpId{};
-    if (!f64(m, m.in(mul, 0)) || !f64(m, m.in(mul, 1)) || !f64(m, p) ||
-        len(m, p) != len(m, m.out(add, 0)))
-      return OpId{};
-    return d;
-  };
-  // -x: a new constant when x is one, otherwise a Neg op before `at`.
-  auto negate = [&](ValueId x, OpId at) {
-    if (const double* p = const_data(m, I, x)) {
-      vector<double> v(p, p + len(m, x));
-      for (double& e : v) e = -e;
-      const auto c = new_const(m, m.type(x), v.data());
-      before[at.v].push_back(c.first);
-      return c.second;
-    }
-    Type t = m.type(x);
-    t.flags = (uint8_t)(t.flags & kStaticVar);
-    const ValueId y = add_value(m, t);
-    before[at.v].push_back(
-        add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Neg, {x}, {y}));
-    return y;
-  };
-  for (OpId oi : I.ops) {
-    const Op op = m.op(oi);
-    if (op.kind != OpKind::Binary || op.n_in != 2 || op.n_out != 1) continue;
-    const BinaryOp b = (BinaryOp)op.sub;
-    if ((b != BinaryOp::Add && b != BinaryOp::Sub) || op.law != 0) continue;
-    const ValueId y = m.out(op, 0), l = m.in(op, 0), r = m.in(op, 1);
-    if (!f64(m, y) || !f64(m, l) || !f64(m, r)) continue;
-    OpId mi = product(l, oi, op);
-    bool left = true;
-    if (!mi.valid()) {
-      mi = product(r, oi, op);
-      left = false;
-    }
-    if (!mi.valid()) continue;
-    const Op mul = m.op(mi);
-    ValueId a = m.in(mul, 0), bb = m.in(mul, 1);
-    ValueId c = left ? r : l;
-    if (b == BinaryOp::Sub) {
-      if (left) {
-        c = negate(c, oi);  // a * b - c
-      } else if (const_data(m, I, bb) && !const_data(m, I, a)) {
-        bb = negate(bb, oi);  // c - a * b
-      } else {
-        a = negate(a, oi);
-      }
-    }
-    Op rw = m.op(oi);
-    rw.kind = OpKind::Ternary;
-    rw.sub = (uint16_t)TernaryOp::Fma;
-    rw.law = 0;
-    m.replace_op(oi, rw);
-    set_ins(m, oi, {a, bb, c});
-    ++fused;
-  }
-  if (!before.empty()) {
-    vector<RegionId> regions;
-    walk_regions(m, m.functions[fn_idx].body,
-                 [&](RegionId r) { regions.push_back(r); });
-    for (RegionId r : regions) {
-      vector<OpId> ops;
-      for (OpId oi : m.region(r).ops) {
-        const auto it = before.find(oi.v);
-        if (it != before.end())
-          ops.insert(ops.end(), it->second.begin(), it->second.end());
-        ops.push_back(oi);
-      }
-      m.region(r).ops = std::move(ops);
-    }
-  }
-  if (fused) dead_code(m, fn_idx);
-  if (stats) stats->fma_fused += fused;
 }
 
 void pass_dense_blas(Module& m, uint32_t fn_idx, PassStats* stats) {
@@ -11222,7 +11061,7 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
 // lanes are finite data at arguments that it accepts whatever their finite
 // value (accepts_any_finite), the other operands loop-invariant. The first
 // error that a failing call raises then stays the same.
-int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
+int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
   const bool kernels = m.functions[fn_idx].role != FunctionRole::Callback;
   const FnInfo I = analyze(m, fn_idx);
   std::unordered_map<uint32_t, vector<OpId>> replace;
@@ -11522,7 +11361,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
           invariant = true;
           active = ut->second.second;
         }
-        if (invariant && active && lane_op && mode == FpMode::Default) {
+        if (invariant && active && lane_op) {
           ValueId& g = spread[v.v];
           if (!g.valid()) {
             if (!zero_index.valid()) {
@@ -12153,7 +11992,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
               break;
             }
             uint8_t variant = (uint8_t)(op.law & 0x0Fu);
-            if (mode == FpMode::Fast) variant |= 0x80u;
             vector<int32_t> idata = {(int32_t)sg->second.start0,
                                      (int32_t)sg->second.width, (int32_t)trip};
             if ((SumGrouping)(op.law & 0x0Fu) == SumGrouping::Phased)
@@ -12203,7 +12041,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
                 break;
               }
               uint8_t variant = (uint8_t)(site->variant & 0x0Fu);
-              if (mode == FpMode::Fast) variant |= 0x80u;
               vector<int32_t> idata = {(int32_t)sg->second.start0,
                                        (int32_t)sg->second.width,
                                        (int32_t)trip};
@@ -12454,7 +12291,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
             const auto ut = uniform.find(v.v);
             const bool active =
                 ut != uniform.end() ? ut->second.second : I.act(u);
-            if (!active || !lane_op || mode == FpMode::Fast) {
+            if (!active || !lane_op) {
               *w = u;
               return true;
             }
@@ -13137,8 +12974,7 @@ int mark_block_loops(Module& m, uint32_t fn_idx) {
   return n;
 }
 
-void vectorize_for_interp(Module& m, uint32_t fn_idx, FpMode mode,
-                          PassStats* stats) {
+void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
   int rerolled = 0;
   if (m.functions[fn_idx].role != FunctionRole::Callback &&
       (rerolled = reroll_add_chains(m, fn_idx)) != 0)
@@ -13149,7 +12985,7 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, FpMode mode,
     Module trial = m;
     PassStats ts = stats ? *stats : PassStats{};
     unroll_inner_loops(trial, fn_idx, owners, &ts);
-    const int n = vectorize_loops(trial, fn_idx, mode, &ts);
+    const int n = vectorize_loops(trial, fn_idx, &ts);
     // A vectorized loop is no longer in the function; op indices are
     // stable, since the passes only append ops.
     const FnInfo T = analyze(trial, fn_idx);
@@ -13165,13 +13001,12 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, FpMode mode,
     // been the reason that some of them did not.
     owners = std::move(kept);
   }
-  if (vectorized < 0) vectorized = vectorize_loops(m, fn_idx, mode, stats);
+  if (vectorized < 0) vectorized = vectorize_loops(m, fn_idx, stats);
   if (vectorized || rerolled) {
     // The vectorized loops' Gathers, constants and elementwise ops have not
     // seen the passes that ran before: fold what depends only on data,
     // merge repeated reads and forward stores into the new containers.
     PassOptions o;
-    o.fp_mode = mode;
     o.inplace_coalesce = false;
     pass_const_fold_and_licm(m, fn_idx, o, stats);
     if (vectorized) {
@@ -13264,9 +13099,8 @@ bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out) {
   return true;
 }
 
-void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
-                               FpMode mode) {
-  vectorize_for_interp(m, fn_idx, mode, stats);
+void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
+  vectorize_for_interp(m, fn_idx, stats);
 }
 
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
@@ -13644,76 +13478,6 @@ int unroll_inner_loops(Module& m, uint32_t fn_idx,
 }
 
 }  // namespace
-
-int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
-                              const PassOptions& opt, int64_t max_trips,
-                              int64_t max_ops, PassStats* stats) {
-  const double* data = opt.data_ptr;
-  int64_t data_size = opt.data_size;
-  if (!data && !m.data_pool.empty()) {
-    data = m.data_pool.data();
-    data_size = (int64_t)m.data_pool.size();
-  }
-  // A bound that a Const or a scalar data Arg defines.
-  const auto bounds = [&](const FnInfo& I, const Op& op, int64_t* lo,
-                          int64_t* hi) {
-    int64_t b[2];
-    for (int k = 0; k < 2; ++k) {
-      const ValueId v = m.in(op, k);
-      double x;
-      const OpId d = I.def(v);
-      if (const_scalar(m, I, v, &x)) {
-      } else if (d.valid() && m.op(d).kind == OpKind::Arg && data &&
-                 len(m, v) == 1 && (int64_t)m.op(d).aux < data_size) {
-        x = data[m.op(d).aux];
-      } else {
-        return false;
-      }
-      const auto y = narrow<int32_t>(x);
-      if (!y) return false;
-      b[k] = *y;
-    }
-    *lo = b[0];
-    *hi = b[1];
-    return true;
-  };
-  const FnInfo I = analyze(m, fn_idx);
-  vector<OpId> loops;
-  for (OpId oi : I.ops) {
-    const Op op = m.op(oi);
-    int64_t lo = 0, hi = 0;
-    if (op.kind != OpKind::For || op.law != 0 || op.n_regions != 1 ||
-        !bounds(I, op, &lo, &hi) || hi <= lo || hi - lo + 1 > max_trips)
-      continue;
-    const Region& body = m.region(op, 0);
-    if (body.args.empty() || (size_t)op.n_in != body.args.size() + 1) continue;
-    bool ok = true, density = false;
-    int64_t n_ops = 0;
-    walk_region(m, op.region_id(0), [&](OpId x, RegionId) {
-      const Op e = m.op(x);
-      ++n_ops;
-      // The copies run every op in its original order, effects included;
-      // a kernel with state keeps it per site, so its copies would not
-      // share it.
-      if (is_loop(e.kind) || stateful_kernel(m, e) || e.kind == OpKind::Rng)
-        ok = false;
-      if (e.kind == OpKind::CallKernel &&
-          has_op_trait(m.sites[e.aux].opcode, op_trait::kMergeableAnyDensity))
-        density = true;
-    });
-    if (ok && density && n_ops * (hi - lo + 1) <= max_ops) loops.push_back(oi);
-  }
-  int unrolled = 0;
-  for (OpId oi : loops) {
-    const FnInfo J = analyze(m, fn_idx);
-    int64_t lo = 0, hi = 0;
-    if (!bounds(J, m.op(oi), &lo, &hi)) continue;
-    peel_trips(m, J, oi, lo, hi);
-    ++unrolled;
-  }
-  if (unrolled) pass_dce_and_cleanup(m, fn_idx, stats);
-  return unrolled;
-}
 
 // ---------------------------------------------------------------------------
 // Dot products of runs
@@ -14338,8 +14102,6 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     assert_function_valid(m, FuncId{fn_idx}, IrStage::High, pass_name);
   };
   check("run_stanlir_passes:entry");
-  // FMA rounds once where CmdStan rounds twice: Fast mode only.
-  const bool allow_fma = opt.fuse_fma && opt.fp_mode == FpMode::Fast;
   if (opt.dce) {
     pass_dce_and_cleanup(m, fn_idx, &st);
     check("dce_and_cleanup");
@@ -14390,10 +14152,8 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     const PassStats before = st;
     pass_split_target_sums(m, fn_idx, opt, &st);
     check("split_target_sums_post_cse");
-    // Default mode only scales terms, which leaves nothing dead when it
-    // scales none.
-    if (opt.dce && (opt.fp_mode == FpMode::Fast ||
-                    st.target_terms_scaled != before.target_terms_scaled)) {
+    // Scaling terms leaves nothing dead when none were scaled.
+    if (opt.dce && st.target_terms_scaled != before.target_terms_scaled) {
       pass_dce_and_cleanup(m, fn_idx, &st);
       check("dce_post_split_target_sums");
     }
@@ -14424,11 +14184,9 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     check("eigen_share");
   }
   if (opt.vectorize_for_interp) {
-    vectorize_for_interp(m, fn_idx, opt.fp_mode, &st);
+    vectorize_for_interp(m, fn_idx, &st);
     check("vectorize_for_interp");
   }
-  pass_fuse_fma(m, fn_idx, allow_fma, &st);
-  check("fuse_fma");
   if (opt.dense_blas) {
     pass_dense_blas(m, fn_idx, &st);
     check("dense_blas");
@@ -14470,7 +14228,7 @@ bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len) {
 }
 
 // Upper bound on max_i |adj(v)[i]| proven structurally from forward uses of v,
-// or +inf when unknown/unbounded. Used in FpMode::Default to ensure hoisting a
+// or +inf when unknown/unbounded. Used to ensure hoisting a
 // unary op past Gather cannot overflow scatter_sum(seed) before multiplying by
 // the unary derivative (e.g. sum(1e308 * (log(gather(x, idx)) - log(1e308)))).
 double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
@@ -14781,13 +14539,13 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
 
 }  // namespace
 
-int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx, FpMode fp_mode) {
+int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
   const FunctionRole role = m.functions.at(fn_idx).role;
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
       role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
     return 0;
 
-  // Safe ceiling for ny * max_seed_bound(y) in FpMode::Default: keeps
+  // Safe ceiling for ny * max_seed_bound(y): keeps
   // scatter_sum(seed) > 200 orders of magnitude below DBL_MAX (~1.8e308).
   constexpr double kMaxSafeSeedSum = 1e100;
 
@@ -14940,10 +14698,10 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx, FpMode fp_mode) {
     }
 
     // Reverse-mode safety: hoisting regroups scatter_sum(seed[i] * f'(x[idx]))
-    // into scatter_sum(seed[i]) * f'(x[j]). Inactive x has no pullback; in
-    // FpMode::Default with active x, require a structurally proven upper bound
-    // on sum_i |seed[i]| so scatter_sum(seed) cannot overflow DBL_MAX.
-    if (I.act(x) && fp_mode != FpMode::Fast) {
+    // into scatter_sum(seed[i]) * f'(x[j]). Inactive x has no pullback; for
+    // active x, require a structurally proven upper bound on sum_i |seed[i]|
+    // so scatter_sum(seed) cannot overflow DBL_MAX.
+    if (I.act(x)) {
       const double sb = max_seed_bound(m, fn_idx, I, y);
       if (!std::isfinite(sb) ||
           sb * static_cast<double>(seed_terms) > kMaxSafeSeedSum)
@@ -16123,9 +15881,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         } else {
           const Op ta_op = m.op(orig_ops[vit->second]);
           const uint8_t ta_flags =
-              (opt.fp_mode == FpMode::Default)
-                  ? (uint8_t)((ta_op.flags & ~kEffect) | kCompensated)
-                  : (uint8_t)(ta_op.flags & ~(kEffect | kCompensated));
+              (uint8_t)((ta_op.flags & ~kEffect) | kCompensated);
           if (emit_stdlib_density_vec_inline(opcode, b, full_args, N,
                                              full_active, mode.propto, ta_flags,
                                              data_mask)) {
@@ -16243,8 +15999,6 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
     if (opt.dce) pass_dce_and_cleanup(m, fn_idx, st);
     if (opt.cse) pass_cse(m, fn_idx, opt, st);
   }
-  const bool allow_fma = opt.fp_mode == FpMode::Fast && opt.fuse_fma;
-  pass_fuse_fma(m, fn_idx, allow_fma, st);
   if (opt.dce) pass_dce_and_cleanup(m, fn_idx, st);
   mark_block_loops(m, fn_idx);
   assert_function_valid(m, FuncId{fn_idx}, IrStage::High,

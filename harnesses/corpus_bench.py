@@ -344,9 +344,8 @@ def stanli_compile(name, stan, work, runner, args, setup):
     work.mkdir(exist_ok=True)
     source, mir = work / f"{name}.stan", work / "model.sexp"
     source.write_bytes(stan.read_bytes())
-    fast = ["--fast-math"] if getattr(args, "fast_math", False) else []
     setup_phase(runner, setup, "stanli_compile", f"{name}/stanli-mir",
-        [args.vectorize_probe, "--vectorize-loops", "on", *fast, "--output", mir, source],
+        [args.vectorize_probe, "--vectorize-loops", "on", "--output", mir, source],
         args.build_timeout)
     return mir, source
 
@@ -690,7 +689,7 @@ def run_config(args):
     config = {k: str(v) if isinstance(v, pathlib.Path) else v for k, v in vars(args).items()
               if k not in ("resume", "output", "build_cache", "no_build_cache", "build_jobs",
                            "points_file")}
-    for flag in ("fast_math", "allow_unpinned_cmdstan", "models"):
+    for flag in ("allow_unpinned_cmdstan", "models"):
         if not config.get(flag):
             config.pop(flag, None)
     return config
@@ -719,7 +718,6 @@ def measure_model(name, stan, data, directory, manifest, runner, args, build=Non
     record = dict(model=name, inputs=inputs, row=row,
                   gradients=[], setup={}, preparation_s=[], status="failed")
     notes, build = [], {} if build is None else build
-    fast = ["--fast-math"] if getattr(args, "fast_math", False) else []
     source = directory / name / f"{name}.stan"
     try:
         commands, source = build_model(name, stan, data, directory / name, runner, args,
@@ -733,8 +731,8 @@ def measure_model(name, stan, data, directory, manifest, runner, args, build=Non
                     commands[engine] + ["--timed", "--warmup-ms", str(args.warmup_ms),
                                         "--measure-ms", str(args.measure_ms),
                                         *(["--points-file", str(points)] if points
-                                          else ["--points", str(args.points)])]
-                    + (fast if engine == "stanli" else []), args.gradient_timeout)
+                                          else ["--points", str(args.points)])],
+                    args.gradient_timeout)
                 pair[engine] = parse_timing(runner.text(event), args.warmup_ms, args.measure_ms,
                                              args.points)
                 pair[engine]["event"] = event["id"]
@@ -751,7 +749,7 @@ def measure_model(name, stan, data, directory, manifest, runner, args, build=Non
         # Binding existing MIR excludes the separately measured source compiler.
         for i in range(args.rounds):
             event = runner.require(f"{name}/prepare/{i}",
-                                   commands["stanli"] + ["--prep"] + fast,
+                                   commands["stanli"] + ["--prep"],
                                    args.gradient_timeout)
             try:
                 duration = float(runner.text(event).splitlines()[-1].split()[0])
@@ -819,8 +817,6 @@ def main(argv=None):
                         help="compiler for the CmdStan model header")
     parser.add_argument("--stancflags", default="", help="flags for CmdStan header generation")
     parser.add_argument("--vectorize-probe", type=pathlib.Path, default=VECTORIZE_PROBE)
-    parser.add_argument("--fast-math", action="store_true",
-                        help="build stanli MIR in fast mode and run bench_grad --fast-math")
     parser.add_argument("--build-cache", type=pathlib.Path,
                         help="directory of reusable CmdStan builds "
                              f"(default: $STANLI_BENCH_CACHE or {DEFAULT_CACHE})")

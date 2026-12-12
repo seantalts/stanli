@@ -231,11 +231,6 @@ read_utf8_file <- function(path) {
 #'   current directory for `code`). Nested includes use the same search path.
 #'   Included source is compiled once and retained when sampling rebuilds the
 #'   model, even if the files later change or move. Ignored when `mir` is supplied.
-#' @param fast_math `TRUE` opts this model into fast mode: the Stan source is
-#'   compiled with fused multiply-add rewriting and the runtime may use faster,
-#'   less exactly rounded evaluation, so results can differ from the default
-#'   in the last bits. Defaults to `FALSE`. With `mir`, use MIR compiled in
-#'   fast mode.
 #' @param allow_interpreter `FALSE` makes it an error, naming the parts, when
 #'   part of the model has no compiled path and would run through the much
 #'   slower MIR interpreter. Defaults to `TRUE`.
@@ -259,11 +254,9 @@ read_utf8_file <- function(path) {
 #' @export
 stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = 1, threads_per_chain = 1, include_paths = NULL,
-                         fast_math = FALSE, allow_interpreter = TRUE,
+                         allow_interpreter = TRUE,
                          parallel_blas = FALSE) {
   cstan_integer(threads_per_chain, "threads_per_chain")
-  if (!is.logical(fast_math) || length(fast_math) != 1L || is.na(fast_math))
-    stop("fast_math must be TRUE or FALSE", call. = FALSE)
   if (!is.logical(allow_interpreter) || length(allow_interpreter) != 1L ||
       is.na(allow_interpreter))
     stop("allow_interpreter must be TRUE or FALSE", call. = FALSE)
@@ -287,9 +280,8 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     # without the embedded compiler uses stanli-compile beside it or the
     # bundled JavaScript compiler.
     mir <- with_commit_note(if (.Call("stanli_r_has_embedded_stanc"))
-      embedded_mir(code, paths, fast_math, source_file, model_only = TRUE) else
-      stanc_mir(code, include_paths = paths, fast_math = fast_math,
-                file = source_file))
+      embedded_mir(code, paths, source_file, model_only = TRUE) else
+      stanc_mir(code, include_paths = paths, file = source_file))
   }
   data_json <- if (is.null(data)) {
     "{}"
@@ -307,7 +299,7 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     model_name = if (is.null(file)) "stanli_model" else
       tools::file_path_sans_ext(basename(file)),
     model_code = if (is.null(code)) character(0) else code,
-    threads_per_chain = threads_per_chain, fast_math = fast_math,
+    threads_per_chain = threads_per_chain,
     allow_interpreter = allow_interpreter, file = source_file,
     parallel_blas = parallel_blas))
   warn_compiler_messages(.Call("stanli_r_compiler_messages", model$ptr))
@@ -335,14 +327,13 @@ stanli_check_syntax <- function(code, include_paths = NULL) {
   if (grepl("#include", code, fixed = TRUE) || !is.null(include_paths))
     paths <- stan_include_paths(include_paths, NULL)
   if (.Call("stanli_r_has_embedded_stanc"))
-    embedded_mir(code, paths, FALSE, NULL) else
+    embedded_mir(code, paths, NULL) else
     stanc_mir(code, include_paths = paths)
   invisible(TRUE)
 }
 
-embedded_mir <- function(code, paths, fast_math, file, model_only = FALSE) {
-  mir <- .Call("stanli_r_stan_to_mir", code, paths, fast_math, file,
-               model_only)
+embedded_mir <- function(code, paths, file, model_only = FALSE) {
+  mir <- .Call("stanli_r_stan_to_mir", code, paths, file, model_only)
   warn_compiler_messages(attr(mir, "messages", exact = TRUE))
   attr(mir, "messages") <- NULL
   mir
@@ -360,11 +351,11 @@ looks_like_path <- function(x) {
 # vector length and the columns along with the draws.
 build_model <- function(code, data_json, is_mir, seed,
                         model_name = "stanli_model", model_code = character(0),
-                        threads_per_chain = 1, fast_math = FALSE,
+                        threads_per_chain = 1,
                         allow_interpreter = TRUE, file = NULL,
                         whitening = NULL, parallel_blas = FALSE) {
   ptr <- .Call("stanli_r_model_new", code, data_json, is_mir,
-               as.numeric(seed), as.integer(threads_per_chain), fast_math,
+               as.numeric(seed), as.integer(threads_per_chain),
                allow_interpreter, file, parallel_blas)
   if (!is.null(whitening)) ptr <- apply_whitening(ptr, whitening)
   variables <- runtime_variables(ptr, parameters = FALSE)
@@ -377,7 +368,7 @@ build_model <- function(code, data_json, is_mir, seed,
                  source = list(code = code, data_json = data_json,
                                is_mir = is_mir),
                  seed = seed, threads_per_chain = threads_per_chain,
-                 fast_math = fast_math, allow_interpreter = allow_interpreter,
+                 allow_interpreter = allow_interpreter,
                  parallel_blas = parallel_blas,
                  reduce_sum_count = .Call("stanli_r_reduce_sum_count", ptr),
                  reduce_sum_fallbacks =
@@ -413,7 +404,7 @@ with_run_seed <- function(model, seed, threads_per_chain = model$threads_per_cha
     return(model)
   build_model(model$source$code, model$source$data_json,
               model$source$is_mir, seed, model$model_name, model$model_code,
-              threads_per_chain, model$fast_math,
+              threads_per_chain,
               !isFALSE(model$allow_interpreter), whitening = model$whitening,
               parallel_blas = isTRUE(model$parallel_blas))
 }

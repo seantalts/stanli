@@ -26,6 +26,9 @@ jobs:
   # Ubuntu's package has it.
   libfuzzer:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -118,12 +121,18 @@ jobs:
           ccache -s
 
       - name: Save the compiler cache
+        id: save-ccache
         if: >-
-          always() && steps.build.outcome == 'success' &&
+          always() && github.ref == 'refs/heads/main' && steps.build.outcome == 'success' &&
           steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Fuzz

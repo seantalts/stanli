@@ -2,7 +2,7 @@
 """Print, compare and take interpreter op profiles (bench_grad --profile).
 
   profile_report.py run MODEL [--bench build-rel/bench_grad] [--evals N]
-                    [--out FILE] [--fast-math]
+                    [--out FILE]
   profile_report.py show PROFILE.jsonl [--top N] [--role ROLE]
   profile_report.py diff BASE.jsonl CAND.jsonl [--top N] [--role ROLE]
 
@@ -210,14 +210,13 @@ def run(args):
         src = work / f"{args.model}.stan"
         shutil.copyfile(stan, src)
         mir = work / f"{args.model}.mir"
-        fast = ["--fast-math"] if args.fast_math else []
-        subprocess.run([str(toolchain.vectorize_probe()), "--vectorize-loops", "on", *fast,
+        subprocess.run([str(toolchain.vectorize_probe()), "--vectorize-loops", "on",
                         "--output", str(mir), str(src)], check=True)
         out = pathlib.Path(args.out) if args.out else work / "profile.jsonl"
         cmd = [str(args.bench), str(mir), str(data)]
         if args.evals:
             cmd.append(str(args.evals))
-        cmd += ["--profile", "--profile-out", str(out), *fast]
+        cmd += ["--profile", "--profile-out", str(out)]
         if points:
             cmd += ["--points-file", str(points)]
         env = {k: v for k, v in os.environ.items() if not k.startswith("STANLI_")}
@@ -244,7 +243,6 @@ def main(argv=None):
     r.add_argument("--bench", type=pathlib.Path, default=REPO / "build-rel" / "bench_grad")
     r.add_argument("--evals", type=int, help="gradients to profile (default: 0.25 s)")
     r.add_argument("--out", help="keep the JSON lines here")
-    r.add_argument("--fast-math", action="store_true")
     s = sub.add_parser("show")
     s.add_argument("profile")
     d = sub.add_parser("diff")

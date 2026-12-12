@@ -29,8 +29,7 @@ bridgestan_data <- function(model) {
     stop("model must be a stanli_model", call. = FALSE)
   load_runtime()
   mir <- if (isTRUE(model$source$is_mir)) model$source$code else
-    suppressWarnings(embedded_mir(model$source$code, character(),
-                                  model$fast_math, NULL))
+    suppressWarnings(embedded_mir(model$source$code, character(), NULL))
   .Call("stanli_r_bridgestan_data", model$source$data_json, mir,
         model$model_name)
 }

@@ -50,7 +50,6 @@ static std::string slurp(const char* p) {
 }
 
 int benchmark_main(int argc, char** argv) {
-  bool fast_math = false;
   stanli::ParallelWriteArray parallel_wa = stanli::ParallelWriteArray::Auto;
   std::vector<char*> kept;
   std::vector<long> checkpoints;
@@ -69,8 +68,6 @@ int benchmark_main(int argc, char** argv) {
       profile_out = argv[++i];
     } else if (i >= 4 && profile && arg == "--points-file" && i + 1 < argc) {
       points_file = argv[++i];
-    } else if (i >= 4 && arg == "--fast-math") {
-      fast_math = true;
     } else if (i >= 4 && arg.rfind("--parallel-wa=", 0) == 0) {
       const std::string mode = arg.substr(sizeof("--parallel-wa=") - 1);
       if (mode == "auto") {
@@ -104,7 +101,7 @@ int benchmark_main(int argc, char** argv) {
   if (argc < 3 + !profile) {
     std::fprintf(stderr,
                  "usage: bench_grad model.mir data.json N|--prep|--timed "
-                 "[--fast-math] [--parallel-wa=auto|off|force] "
+                 "[--parallel-wa=auto|off|force] "
                  "[--gradients N,N,... (with --prep)] [--warmup-ms N "
                  "--measure-ms N --points N | "
                  "--points-file PATH]\n"
@@ -165,7 +162,6 @@ int benchmark_main(int argc, char** argv) {
     mir_bytes = static_cast<int64_t>(mir_text.size());
     pt = prep_now();
     stanli::CompileOptions compile_options;
-    compile_options.fast_math = fast_math;
     compile_options.parallel_write_array = parallel_wa;
     cm = stanli::compile_model(mir_text, data, 1, compile_options);
     compile_ns = prep_ns(pt);

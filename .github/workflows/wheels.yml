@@ -280,6 +280,10 @@ jobs:
   # Extra build configuration for downstream embedding; run after merge.
   no-stdio:
     name: runtime without stdio
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     if: >-
       github.event_name != 'pull_request' &&
       !startsWith(github.ref, 'refs/tags/')
@@ -297,7 +301,8 @@ jobs:
       - run: ./deps/fetch.sh
       - run: which ccache || sudo apt-get install -y ccache
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        id: compiler-cache
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: >-
@@ -307,9 +312,25 @@ jobs:
         run: |
           export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=300M
           ./tools/check_no_stdio.sh
+      - name: Save the compiler cache
+        id: save-ccache
+        if: github.ref == 'refs/heads/main' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
   build:
     name: build (${{ matrix.plat }})
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     needs: changes
     if: >-
       !startsWith(github.ref, 'refs/tags/') &&
@@ -380,11 +401,36 @@ jobs:
             ccache-${{ matrix.plat }}-${{ github.event_name == 'pull_request' && 'release-clang-v6' || 'release-v4' }}-${{ steps.toolchain.outputs.id }}-${{ github.event_name == 'pull_request' && hashFiles('CMakeLists.txt', '.github/manylinux/**', '.github/workflows/clang-ccache-seed.yml', '.github/workflows/wheels.yml', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') || hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-${{ matrix.plat }}-${{ github.event_name == 'pull_request' && 'release-clang-v6' || 'release-v4' }}-${{ steps.toolchain.outputs.id }}-
 
-      - name: System packages (macOS)
-        if: matrix.container == ''
+      - name: System packages (macOS arm64)
+        if: matrix.plat == 'macosx_11_0_arm64'
+        timeout-minutes: 10
         run: |
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list ccache >/dev/null 2>&1 || brew install ccache
+
+      # Homebrew no longer builds bottles for Intel macOS, so brew install
+      # compiles ccache and its toolchain from source and runs past the job
+      # timeout. Use the ccache project's universal binary instead.
+      - name: System packages (macOS Intel)
+        if: matrix.plat == 'macosx_10_15_x86_64'
+        timeout-minutes: 10
+        env:
+          CCACHE_VERSION: 4.14.4
+          CCACHE_SHA256: de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
+        run: |
+          if ! command -v cmake >/dev/null; then
+            echo "cmake is not installed on this runner image." >&2
+            echo "Homebrew would build it from source here, so install it another way." >&2
+            exit 1
+          fi
+          name="ccache-$CCACHE_VERSION-darwin"
+          archive="$RUNNER_TEMP/$name.tar.gz"
+          tools/with_retry.sh curl -fsSL -o "$archive" \
+            "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/$name.tar.gz"
+          echo "$CCACHE_SHA256  $archive" | shasum -a 256 -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/ccache" --version
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
 
       # Not the runner's system python: Homebrew marks it externally
       # managed, so pip refuses to install the build tooling into it.
@@ -557,7 +603,7 @@ jobs:
       # ccache -c then recounts the size counters; at its default size limit
       # it deletes nothing.
       - name: Trim the compiler cache to the files this build used
-        if: github.event_name != 'pull_request' && steps.compiler-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.compiler-cache.outputs.cache-hit != 'true'
         run: |
           python3 tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-build.snapshot"
           CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
@@ -566,10 +612,16 @@ jobs:
       # can reuse these objects instead of rebuilding the whole runtime.
       # Pull requests save only the delta below.
       - name: Save the completed compiler cache
-        if: github.event_name != 'pull_request' && steps.compiler-cache.outputs.cache-hit != 'true'
+        id: save-ccache
+        if: github.ref == 'refs/heads/main' && steps.compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
       - name: Collect the compiler cache delta
@@ -674,17 +726,6 @@ jobs:
           # Default tier: Pro-FMA + Cranelift JIT under PR #752 contract (k=20, kappa_max=2^19).
           python3 tools/verify_refs.py deps/posteriordb \
             --check build-rel/stanli_check --jobs 4
-
-      # The same replay with every model compiled in fast mode, held to the
-      # fast-mode gate in TESTING.md: fast mode may reorder sums and use
-      # closed forms, so it is judged on the size of its error against the
-      # same CmdStan references, not on their last bits. Linux x86-64 only
-      # until fast mode has been replayed on the other platforms.
-      - name: Fast-mode corpus verification against CmdStan references
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.runtime == 'linux-x86_64' }}
-        run: |
-          python3 tools/verify_refs.py deps/posteriordb \
-            --check build-rel/stanli_check --fast-math --jobs 4
 
       - name: Wheel
         run: ./tools/build_wheel.sh
@@ -944,6 +985,10 @@ jobs:
   # with the same compiler and -j as the Linux x86-64 leg of build.
   oracle:
     name: differential tests against Stan Math
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     needs: changes
     if: >-
       !startsWith(github.ref, 'refs/tags/') &&
@@ -1092,10 +1137,16 @@ jobs:
       # Keep successful compilation when a test fails, so its retry can
       # reuse these objects. Pull requests save only the delta below.
       - name: Save the completed compiler cache
-        if: github.event_name != 'pull_request' && steps.oracle-cache.outputs.cache-hit != 'true'
+        id: save-ccache
+        if: github.ref == 'refs/heads/main' && steps.oracle-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache-oracle
+          key: ${{ steps.oracle-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
           key: ${{ steps.oracle-cache.outputs.cache-primary-key }}
 
       - name: Collect the compiler cache delta
@@ -1180,6 +1231,7 @@ jobs:
           restore-keys: ccache-macosx_11_0_arm64-release-v4-${{ steps.toolchain.outputs.id }}-
 
       - name: System packages
+        timeout-minutes: 10
         run: |
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list ccache >/dev/null 2>&1 || brew install ccache
@@ -1650,14 +1702,14 @@ jobs:
         shell: pwsh
 
       - name: Save the prepared opam switch and packages
-        if: steps.opam-cache.outputs.cache-hit != 'true'
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && steps.opam-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.OPAMROOT }}
           key: ${{ steps.opam-cache.outputs.cache-primary-key }}
 
       - name: Save the built compilers and source state
-        if: steps.stanc-cache.outputs.cache-hit != 'true'
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && steps.stanc-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -1704,6 +1756,10 @@ jobs:
   # Python checks that main and manual runs exercise.
   windows:
     name: win_amd64
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     needs: [changes, embed-probe, stanc-embed-windows]
     # stanc-embed-windows is skipped when embed-probe found its payload, and
     # a skipped need skips this job unless the condition names the results.
@@ -2012,17 +2068,23 @@ jobs:
       # ccache -c then recounts the size counters; at its default size limit
       # it deletes nothing.
       - name: Trim the compiler cache to the files this build used
-        if: github.event_name != 'pull_request' && steps.compiler-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.compiler-cache.outputs.cache-hit != 'true'
         run: |
           python tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-windows.snapshot"
           CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
 
       # Last, and only when every step passed, as actions/cache did here.
       - name: Save the completed compiler cache
-        if: github.event_name != 'pull_request' && steps.compiler-cache.outputs.cache-hit != 'true'
+        id: save-ccache
+        if: github.ref == 'refs/heads/main' && steps.compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
   # The sanitizer builds do not embed stanc, but their CTest suites include
@@ -2100,6 +2162,10 @@ jobs:
   # not paying for instrumentation, and the CTest suite is the target.
   asan:
     name: ctest under AddressSanitizer and UBSan signed overflow
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     needs: [stanc-linux, browser-compiler]
     if: >-
       github.event_name != 'pull_request' &&
@@ -2207,6 +2273,8 @@ jobs:
           sudo mkswap /mnt/swapfile-asan
           sudo swapon /mnt/swapfile-asan
           swapon --show && free -h
+      - name: Snapshot main's compiler cache
+        run: python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-asan.snapshot"
       - name: Build with -fsanitize=address,signed-integer-overflow
         id: asan_build
         run: |
@@ -2265,23 +2333,39 @@ jobs:
           free -h && swapon --show && df -h / /mnt
           du -sh build-asan
           ccache -s
+      # Main only, before saving: this build compiles every target of the
+      # seed and of san-pr-asan with the same flags.
+      - name: Trim the compiler cache to the files this build used
+        if: >-
+          always() && github.ref == 'refs/heads/main' &&
+          steps.asan_build.outcome == 'success' &&
+          steps.asan-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-asan.snapshot"
+          CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
       # A completed compile owns the canonical immutable key. Saving an
       # interrupted cache there would freeze it as an exact hit forever.
       - name: Save the complete compiler cache
+        id: save-ccache
         if: >-
-          always() &&
+          always() && github.ref == 'refs/heads/main' &&
           steps.asan_build.outcome == 'success' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache
           key: ${{ steps.asan-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
+          key: ${{ steps.asan-cache.outputs.cache-primary-key }}
       # Preserve partial progress under a unique fallback key. The next run
       # restores it through restore-keys and, once complete, promotes its
       # contents by saving the canonical key above.
       - name: Save partial compiler progress
         if: >-
-          always() &&
+          always() && github.ref == 'refs/heads/main' &&
           steps.asan_build.outcome == 'failure' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -2312,6 +2396,10 @@ jobs:
   # job uses the portable compiler without the embedded OCaml runtime.)
   tsan:
     name: threaded tests under ThreadSanitizer
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     needs: [stanc-linux, browser-compiler]
     if: >-
       github.event_name != 'pull_request' &&
@@ -2411,15 +2499,21 @@ jobs:
           cmake --build build-tsan -j4 --target stanli_tsan_tests
           ccache -s
       - name: Trim the compiler cache to the files this build used
-        if: github.event_name != 'pull_request' && steps.tsan-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.tsan-cache.outputs.cache-hit != 'true'
         run: |
           python3 tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-tsan.snapshot"
           CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
       - name: Save the completed compiler cache
-        if: steps.tsan-cache.outputs.cache-hit != 'true'
+        id: save-ccache
+        if: github.ref == 'refs/heads/main' && steps.tsan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache
+          key: ${{ steps.tsan-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
           key: ${{ steps.tsan-cache.outputs.cache-primary-key }}
       - name: ctest
         run: >-
@@ -2705,6 +2799,10 @@ jobs:
   # the Cranelift JIT.
   jit-off:
     name: native tests without Cranelift JIT (Region Interpreter)
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     needs: [stanc-linux, browser-compiler]
     if: >-
       github.event_name != 'pull_request' &&
@@ -2771,6 +2869,8 @@ jobs:
             "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
           install -m 755 browser-compilers/stanli_compiler_cli \
             deps/stanc3/stanli-compile
+      - name: Snapshot main's compiler cache
+        run: python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-jit-off.snapshot"
       - name: Configure and build with STANLI_ENABLE_JIT=OFF
         run: |
           export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=400M
@@ -2786,11 +2886,24 @@ jobs:
             -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
           cmake --build build-jit-off -j3
           ccache -s
+      # Main only, before saving: this build compiles every target that
+      # this job builds, so files that it did not read are stale.
+      - name: Trim the compiler cache to the files this build used
+        if: github.ref == 'refs/heads/main' && steps.jit-off-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-jit-off.snapshot"
+          CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
       - name: Save the completed compiler cache
-        if: steps.jit-off-cache.outputs.cache-hit != 'true'
+        id: save-ccache
+        if: github.ref == 'refs/heads/main' && steps.jit-off-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .ccache
+          key: ${{ steps.jit-off-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
           key: ${{ steps.jit-off-cache.outputs.cache-primary-key }}
       - name: ctest
         run: ctest --test-dir build-jit-off --timeout 600 --parallel "$(nproc)" --output-on-failure
@@ -2800,6 +2913,10 @@ jobs:
   # compilation and sampling with the matching browser compiler.
   wasm:
     name: wasm (browser build)
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     if: >-
       github.event_name != 'pull_request' &&
       !startsWith(github.ref, 'refs/tags/')
@@ -2812,28 +2929,8 @@ jobs:
         with:
           name: browser-compilers
           path: browser-compilers
-      # actions-cache-folder is not just a download cache: it pins WHERE emsdk
-      # lands. Without it the action installs to
-      # /home/runner/work/_temp/<random-uuid>/emsdk-main, a different uuid
-      # every run, and emcc bakes that path into the -isystem flags of every
-      # compile -- so ccache hashes a different command line each run and
-      # misses everything. Measured on this repo: the two Emscripten jobs sat
-      # at 0/84 and 2/86 hits while the AddressSanitizer job, whose clang
-      # lives at a stable /usr/bin path, hit 119/152.
-      # actions-cache-folder only chooses WHERE setup-emsdk puts its downloads;
-      # nothing persists that folder between runs on its own, so the action
-      # re-downloaded every time and logged "No cached files found at path
-      # .../emsdk-cache". This is the step that makes the input mean anything.
-      # It does NOT pin the install path -- emsdk is still unpacked under
-      # $RUNNER_TEMP/<uuid> -- which is what CCACHE_BASEDIR above is for.
-      - name: Cache the emsdk download
-        uses: actions/cache@v4
+      - uses: ./.github/actions/emsdk
         with:
-          path: emsdk-cache
-          key: emsdk-${{ runner.os }}-${{ runner.arch }}-6.0.6-v1
-      - uses: mymindstorm/setup-emsdk@v14
-        with:
-          actions-cache-folder: emsdk-cache
           version: 6.0.6
       - name: Fingerprint the Emscripten compiler
         id: toolchain
@@ -2841,7 +2938,8 @@ jobs:
           fingerprint=$(em++ --version | sha256sum | cut -d' ' -f1)
           echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        id: compiler-cache
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           # Keep this prefix disjoint from ccache-wasm-webr below. The old
@@ -2864,11 +2962,6 @@ jobs:
         run: |
           which ccache || sudo apt-get install -y ccache
           export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
-          # /home/runner/work, NOT $GITHUB_WORKSPACE. setup-emsdk unpacks to
-          # $RUNNER_TEMP (/home/runner/work/_temp/<uuid>/emsdk-main), which is a
-          # SIBLING of the workspace, not inside it -- so a basedir of the
-          # workspace leaves exactly the paths that vary untouched. Measured:
-          # with the workspace as basedir the hit rate stayed at 1/84.
           export CCACHE_BASEDIR="$(dirname "$RUNNER_TEMP")"
           ccache -z
           emcmake cmake -B build-wasm -DCMAKE_BUILD_TYPE=Release \
@@ -2890,6 +2983,19 @@ jobs:
           path: |
             build-wasm/stanli.js
             build-wasm/stanli.wasm
+      # Main only, and last, which is when actions/cache saved it.
+      - name: Save the compiler cache
+        id: save-ccache
+        if: github.ref == 'refs/heads/main' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
   # The webR runtime: libstanli.so as an Emscripten side module, the
   # artifact stanli_install() downloads on emscripten-wasm32 (webR under
@@ -2902,6 +3008,10 @@ jobs:
   # the same release, so the load test answers the exact ABI question.
   wasm-webr:
     name: webR runtime
+    permissions:
+      contents: read
+      packages: read
+      actions: write
     if: >-
       github.event_name != 'pull_request' &&
       !startsWith(github.ref, 'refs/tags/')
@@ -2914,28 +3024,8 @@ jobs:
         with:
           name: browser-compilers
           path: browser-compilers
-      # actions-cache-folder is not just a download cache: it pins WHERE emsdk
-      # lands. Without it the action installs to
-      # /home/runner/work/_temp/<random-uuid>/emsdk-main, a different uuid
-      # every run, and emcc bakes that path into the -isystem flags of every
-      # compile -- so ccache hashes a different command line each run and
-      # misses everything. Measured on this repo: the two Emscripten jobs sat
-      # at 0/84 and 2/86 hits while the AddressSanitizer job, whose clang
-      # lives at a stable /usr/bin path, hit 119/152.
-      # actions-cache-folder only chooses WHERE setup-emsdk puts its downloads;
-      # nothing persists that folder between runs on its own, so the action
-      # re-downloaded every time and logged "No cached files found at path
-      # .../emsdk-cache". This is the step that makes the input mean anything.
-      # It does NOT pin the install path -- emsdk is still unpacked under
-      # $RUNNER_TEMP/<uuid> -- which is what CCACHE_BASEDIR above is for.
-      - name: Cache the emsdk download
-        uses: actions/cache@v4
+      - uses: ./.github/actions/emsdk
         with:
-          path: emsdk-cache
-          key: emsdk-${{ runner.os }}-${{ runner.arch }}-4.0.8-v1
-      - uses: mymindstorm/setup-emsdk@v14
-        with:
-          actions-cache-folder: emsdk-cache
           version: 4.0.8
       - name: Fingerprint the Emscripten compiler
         id: toolchain
@@ -2943,7 +3033,8 @@ jobs:
           fingerprint=$(em++ --version | sha256sum | cut -d' ' -f1)
           echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        id: compiler-cache
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: >-
@@ -2962,11 +3053,6 @@ jobs:
         run: |
           which ccache || sudo apt-get install -y ccache
           export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
-          # /home/runner/work, NOT $GITHUB_WORKSPACE. setup-emsdk unpacks to
-          # $RUNNER_TEMP (/home/runner/work/_temp/<uuid>/emsdk-main), which is a
-          # SIBLING of the workspace, not inside it -- so a basedir of the
-          # workspace leaves exactly the paths that vary untouched. Measured:
-          # with the workspace as basedir the hit rate stayed at 1/84.
           export CCACHE_BASEDIR="$(dirname "$RUNNER_TEMP")"
           ccache -z
           emcmake cmake -B build-wasm-side -DCMAKE_BUILD_TYPE=Release \
@@ -3011,6 +3097,19 @@ jobs:
         with:
           name: runtime-emscripten-wasm32
           path: runtime-dist/*.tar.gz
+      # Main only, and last, which is when actions/cache saved it.
+      - name: Save the compiler cache
+        id: save-ccache
+        if: github.ref == 'refs/heads/main' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
   # One exact-source compiler build shared by pull-request parity, Pages, and
   # npm. The stanli producer and its native CLI compile the same OCaml modules.

@@ -974,8 +974,7 @@ def fail_detail(proc, got):
     return detail
 
 
-def probe_point(model, stan, dj, check_bin, point, timeout,
-                fast_math=False, opts=None):
+def probe_point(model, stan, dj, check_bin, point, timeout, opts=None):
     """Evaluate a point with no recorded reference. (status, detail).
 
     No CmdStan values means no parity check, so the bar here is only what
@@ -1019,7 +1018,6 @@ def probe_point(model, stan, dj, check_bin, point, timeout,
     try:
         proc = subprocess.run(
             [str(check_bin), str(stan), str(dj), "--point", str(point)]
-            + (["--fast-math"] if fast_math else [])
             + (list(opts.args) if opts else []),
             **kwargs)
     except subprocess.TimeoutExpired:
@@ -1055,48 +1053,7 @@ def worst_pair(rv, gv, floor=1.0):
     return worst, worst_ulp
 
 
-# Fast mode (TESTING.md, "Fast mode"): lp and the gradient are held to
-# FAST_MAX_REL, the gradient as a whole against its largest entry; every
-# other output keeps the default gate.
-FAST_MAX_REL = 1e-12
 WA_MAX_REL = 1e-9
-# Fast-mode points allowed past FAST_MAX_REL, each with the limit it is held
-# to and the 80-digit reference result that justifies it.
-FAST_HP_CHECKED = {
-    "epinow2_estimate_infections": (
-        1e-10, "point 0: the 14-day generation-time PMF tail loses 7 digits "
-               "in double; fast is 8.651e-9 of the largest gradient entry "
-               "from the 80-digit gradient, CmdStan 8.646e-9"),
-    "hbayesdm_dd_hyperbolic": (
-        1e-9, "points 0-2: Stan Math's +-20 bernoulli_logit cutoff puts "
-              "CmdStan at 9.0e-12 (lp) and 1.9e-10 (grad) from the 80-digit "
-              "reference; collapsed fast mode keeps the exact tail and is "
-              "within 1.0e-15 (lp) and 2.1e-16 (grad), matching default mode"),
-}
-
-
-def fast_dev(rv, gv):
-    """(worst deviation, worst ULP distance) under the fast-mode metric.
-
-    Element 0 is lp, scored as pair_dev scores it. The rest is the
-    gradient, scored as one vector: the largest absolute difference over
-    the largest absolute entry on either side (at least 1). A coordinate
-    that cancels to nearly zero is then judged against the gradient it
-    belongs to and not against itself. A coordinate that is nonfinite on
-    one side only, or in a different way, is an infinite deviation, as in
-    pair_dev.
-    """
-    worst, worst_ulp = pair_dev(rv[0], gv[0]) if rv else (0.0, 0)
-    diff, scale = 0.0, 1.0
-    for a, b in zip(rv[1:], gv[1:]):
-        rel, ulp = pair_dev(a, b)
-        worst_ulp = max(worst_ulp, ulp)
-        if rel == math.inf:
-            return (math.inf, worst_ulp)
-        if a - a == 0.0 and b - b == 0.0:
-            diff = max(diff, abs(a - b))
-            scale = max(scale, abs(a), abs(b))
-    return (max(worst, diff / scale), worst_ulp)
 
 
 def density_interpreted(status):
@@ -1109,7 +1066,7 @@ def density_interpreted(status):
 
 
 def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
-                strict=False, fast_math=False, opts=None, floored=None,
+                strict=False, opts=None, floored=None,
                 notes=None, wa_gap=False, truth=None, truth_measured=None,
                 failed=None, truth_platform=None, max_rel=WA_MAX_REL):
     """Replay one recorded point. (status, worst, worst_ulp, n, detail).
@@ -1150,8 +1107,6 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     error and the worst ULP distance, for the gate replay_model applies.
     """
     cmd = [str(check_bin), str(stan), str(dj), "--point", str(point)]
-    if fast_math:
-        cmd.append("--fast-math")
     if opts:
         cmd += list(opts.args)
     want_wa = "values" in pt and not no_wa
@@ -1244,10 +1199,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     if excused:
         scored = excuse_by_truth(model, point, rv, scored, list(labels),
                                  excused, max_rel, floor, notes)
-    if fast_math:
-        worst, worst_ulp = fast_dev(rv, scored)[0], fast_dev(rv, gv)[1]
-    else:
-        worst, worst_ulp = worst_pair(rv, scored, floor)[0], worst_pair(rv, gv, floor)[1]
+    worst, worst_ulp = worst_pair(rv, scored, floor)[0], worst_pair(rv, gv, floor)[1]
     where = (worst_values(rv, scored, floor,
                           lambda i: density_label(i, opts))[0],
              worst_values(rv, gv, floor,
@@ -1321,21 +1273,13 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                                       max_rel, floor, notes)
         wworst, wulp = worst_pair(wref, wscored, floor)[0], worst_pair(wref, wgot, floor)[1]
         n += len(wref)
-        if fast_math:
-            # These outputs keep the default gate, so they are judged here
-            # and kept out of the deviation the fast gate reads.
-            if wworst >= WA_MAX_REL:
-                return ("WA_GATE", worst, worst_ulp, n,
-                        f"point {point}: write_array {wworst:.2e}, "
-                        f"allowed {WA_MAX_REL:.1e}")
-        else:
-            wwhere = (worst_values(wref, wscored, floor,
-                                   lambda i: column_label(columns[i], opts))[0],
-                      worst_values(wref, wgot, floor,
-                                   lambda i: column_label(columns[i], opts))[1])
-            where = tuple(b if dev > a_dev else a for a, b, a_dev, dev in
-                          zip(where, wwhere, (worst, worst_ulp), (wworst, wulp)))
-            worst, worst_ulp = max(worst, wworst), max(worst_ulp, wulp)
+        wwhere = (worst_values(wref, wscored, floor,
+                               lambda i: column_label(columns[i], opts))[0],
+                  worst_values(wref, wgot, floor,
+                               lambda i: column_label(columns[i], opts))[1])
+        where = tuple(b if dev > a_dev else a for a, b, a_dev, dev in
+                      zip(where, wwhere, (worst, worst_ulp), (wworst, wulp)))
+        worst, worst_ulp = max(worst, wworst), max(worst_ulp, wulp)
     return ("OK", worst, worst_ulp, n, where)
 
 
@@ -1365,7 +1309,7 @@ def worst_values(rv, gv, floor, label):
 
 
 def check_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
-                no_wa=False, fast_math=False, opts=None, truth=None,
+                no_wa=False, opts=None, truth=None,
                 truth_measured=None, truth_platform=None):
     """Replay one model, under whatever KNOWN_GAPS says about it.
 
@@ -1373,7 +1317,7 @@ def check_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
     write_array, and any failure there is the model's result.
     """
     args = (model, ref, pdb, check_bin, tmp, timeout, max_rel)
-    rest = (fast_math, opts)
+    rest = (opts,)
     held = {"truth": truth, "truth_measured": truth_measured,
             "truth_platform": truth_platform}
     gap = KNOWN_GAPS.get(model)
@@ -1399,7 +1343,7 @@ def check_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
 
 
 def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
-                 no_wa=False, fast_math=False, opts=None, wa_gap=False,
+                 no_wa=False, opts=None, wa_gap=False,
                  truth=None, truth_measured=None, truth_platform=None):
     """Replay every point of one model.
 
@@ -1476,7 +1420,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
             done = {point: pool.submit(
                         check_point, model, stan, dj, check_bin, point,
                         ref["points"][str(point)], timeout, no_wa, strict,
-                        fast_math, opts, floored=floored[point], notes=notes,
+                        opts, floored=floored[point], notes=notes,
                         wa_gap=wa_gap, truth=truth,
                         truth_measured=point_truth[point],
                         failed=point_failed[point],
@@ -1494,13 +1438,13 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
             notes.append(f"QUARANTINE {model} point {point}: "
                          f"{QUARANTINED[(model, point)]}")
             status, detail = probe_point(model, stan, dj, check_bin, point,
-                                         timeout, fast_math, opts)
+                                         timeout, opts)
             if status != "OK":
                 return stop(status, f"point {point}: {detail}")
             continue
         if pt is None:
             status, detail = probe_point(model, stan, dj, check_bin, point,
-                                         timeout, fast_math, opts)
+                                         timeout, opts)
             if status != "OK":
                 return stop(status, f"point {point}: {detail}")
             notes.append(f"UNREFERENCED {model} point {point}: ran clean, "
@@ -1513,7 +1457,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
         else:
             status, rel, ulp, n, detail = check_point(
                 model, stan, dj, check_bin, point, pt, timeout, no_wa, strict,
-                fast_math, floored=floored[point], notes=notes,
+                floored=floored[point], notes=notes,
                 wa_gap=wa_gap, truth=truth, truth_measured=truth_measured,
                 failed=point_failed[point], truth_platform=truth_platform,
                 max_rel=max_rel)
@@ -1524,19 +1468,13 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
         # A point with failing values skips the checks below: the scaled
         # error of such a value would stop the replay and hide the others.
         if not point_failed[point]:
-            # The values of a documented model that keep the clean gate get
-            # the default-mode one in fast mode too.
-            gate = (max(max_rel, WA_MAX_REL) if fast_math and floored[point]
-                    else max_rel)
-            if fast_math and model in FAST_HP_CHECKED:
-                gate = max(gate, FAST_HP_CHECKED[model][0])
-            if rel >= gate:
+            if rel >= max_rel:
                 # The other points still run, so that one replay measures
                 # every value's distance from its true value.
                 if over_gate is None:
                     over_gate = (rel, ulp,
                                  f"point {point}: {rel:.2e} ({ulp} ulp) "
-                                 f"over {n} values, allowed {gate:.1e}, "
+                                 f"over {n} values, allowed {max_rel:.1e}, "
                                  f"worst at {detail[0]}")
                 continue
         if floored[point] is None:
@@ -2066,13 +2004,7 @@ def main():
     ap.add_argument("--check", type=pathlib.Path,
                     default=default_check_bin())
     ap.add_argument("--max-rel", type=float, default=None,
-                    help="gate on lp and gradients (default 1e-9, or "
-                         f"{FAST_MAX_REL:g} with --fast-math)")
-    ap.add_argument("--fast-math", action="store_true",
-                    help="replay with stanli_check --fast-math under the "
-                         "fast-mode gate (TESTING.md): the gradient is "
-                         "scored against its largest entry and the true "
-                         "values do not apply")
+                    help="gate on lp and gradients (default 1e-9)")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--target-platform", default=native_platform(),
                     help="runtime platform for reference selection (default: "
@@ -2111,7 +2043,7 @@ def main():
     if args.pdb is None:
         ap.error("the posteriordb checkout is required without --corpus")
     if args.max_rel is None:
-        args.max_rel = FAST_MAX_REL if args.fast_math else 1e-9
+        args.max_rel = 1e-9
 
     pdb = args.pdb / "posterior_database"
     if args.wa_headers and args.wa_report:
@@ -2159,21 +2091,16 @@ def main():
     overrides = sum(refs[m]["recorded"] != recorded for m in models)
     if overrides:
         print(f"{overrides} models retain per-model recording provenance overrides")
-    if args.fast_math:
-        print(f"fast mode: lp and gradient (against its largest entry) "
-              f"within {args.max_rel:.0e}; other outputs within "
-              f"{WA_MAX_REL:.0e}")
     if compiler:
         print(f"runtime compiler: {compiler}; references selected before evaluation")
-    if args.fast_math or args.no_wa:
-        print("true values off: fast mode and --no-wa replays keep their "
-              "own gates")
+    if args.no_wa:
+        print("true values off: --no-wa replays keep their own gates")
     else:
         print(f"default tier: PR #752 contract (k={hp_contract.K}, "
               f"kappa_max=2^19) + {args.max_rel:.0e} scaled error")
     # The true values do not depend on the platform, so they hold on every
     # platform.
-    truth = ({} if args.fast_math or args.no_wa
+    truth = ({} if args.no_wa
              else truth_section(load_ulp_ledger(), "main"))
     if not args.models and set(truth) - set(refs):
         print("true values for models with no reference: "
@@ -2192,7 +2119,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         futs = [pool.submit(check_model, m, refs[m], pdb, check_bin, tmp,
                             args.timeout, args.max_rel, args.no_wa,
-                            args.fast_math, truth=truth.get(m),
+                            truth=truth.get(m),
                             truth_measured=truth_measured[m],
                             truth_platform=args.target_platform)
                 for m in models]

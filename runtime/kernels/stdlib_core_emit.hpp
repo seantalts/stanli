@@ -126,36 +126,26 @@ inline bool try_combine_chunk_comp(double dst, double dst_comp, double cs,
 }
 
 // M1 chunk-tree + outer two_sum accumulator with cold !isfinite scalar-order
-// replay in Default mode, and plain reduction in Fast mode.
+// replay.
 struct CompensatedSum {
   double sum = 0.0;
   double comp = 0.0;
 
-  void add(double x, bool fast_mode = false) {
-    if (fast_mode) {
-      sum += x;
-    } else {
-      fold_add(sum, x, comp);
-    }
-  }
+  void add(double x) { fold_add(sum, x, comp); }
 
-  void add_chunk_64(const double* buf, bool fast_mode = false) {
+  void add_chunk_64(const double* buf) {
     const double cs = chunk_reduce_64_plain(buf);
-    if (fast_mode) {
-      sum += cs;
-      return;
-    }
     if (!try_combine_chunk_comp(sum, comp, cs, sum, comp)) {
       for (int i = 0; i < kB; ++i) fold_add(sum, buf[i], comp);
     }
   }
 
-  void add_block(const double* buf, int nb, bool fast_mode = false) {
+  void add_block(const double* buf, int nb) {
     if (nb == kB) {
-      add_chunk_64(buf, fast_mode);
+      add_chunk_64(buf);
       return;
     }
-    for (int i = 0; i < nb; ++i) add(buf[i], fast_mode);
+    for (int i = 0; i < nb; ++i) add(buf[i]);
   }
 
   double value() const { return std::isfinite(sum) ? (sum + comp) : sum; }
@@ -319,14 +309,13 @@ struct CoreContext {
   double lp = 0.0;
   double lp_comp = 0.0;
   double lp_adj = 1.0;
-  bool fast_mode = false;
   bool any_oos = false;
   std::vector<double> tape_f64;
   std::vector<uint8_t> tape_bit;
   std::vector<int64_t> tape_trip;
 
   void add_target(double x, bool compensated) {
-    if (compensated && !fast_mode) {
+    if (compensated) {
       fold_add(lp, x, lp_comp);
     } else {
       lp += x;
@@ -336,7 +325,7 @@ struct CoreContext {
   void add_target_block(const double* buf, int nb, bool compensated) {
     if (nb == kB) {
       const double cs = chunk_reduce_64_plain(buf);
-      if (!compensated || fast_mode) {
+      if (!compensated) {
         lp += cs;
         return;
       }
