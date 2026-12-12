@@ -230,12 +230,6 @@ createStanli().then((M) => {
   }
 
   if (portableCompile) {
-    const exported = require(compilerPath);
-    const fastCompile =
-        (exported && exported.stanli_compile_fast) ||
-        globalThis.stanli_compile_fast;
-    if (typeof fastCompile !== "function")
-      fail("browser compiler did not export stanli_compile_fast()");
     for (const name of ["_stanli_model_opts_init", "_stanli_model_new_with_opts",
                         "_stanli_model_new_from_stan_with_opts",
                         "_stanli_stan_to_mir_with_opts"])
@@ -247,19 +241,16 @@ createStanli().then((M) => {
       "model { y ~ normal(a + b * x, sigma); }"].join("\n");
     const regData = '{"N": 4, "x": [1, 2, 3, 4], "y": [1.1, 1.9, 3.2, 3.9]}';
     const plainMir = String(portableCompile("reg", code).result);
-    const fastMir = String(fastCompile("reg", code).result);
-    if (fastMir === plainMir) fail("fast compile left the MIR unchanged");
 
-    const buildWithOpts = (mirText, fastMath) => {
+    const buildWithOpts = (mirText) => {
       const mirP = M.stringToNewUTF8(mirText);
       const dataP = M.stringToNewUTF8(regData);
-      const optsP = M._malloc(28);
+      const optsP = M._malloc(24);
       M._stanli_model_opts_init(optsP);
-      const fields = new Int32Array(M.HEAPF64.buffer, optsP, 7);
-      if (fields[0] !== 1 || fields[1] !== 1 || fields[2] !== 0 || fields[3] !== 1 ||
-          fields[4] !== 0 || fields[5] !== 0 || fields[6] !== 0)
+      const fields = new Int32Array(M.HEAPF64.buffer, optsP, 6);
+      if (fields[0] !== 1 || fields[1] !== 1 || fields[2] !== 1 ||
+          fields[3] !== 0 || fields[4] !== 0 || fields[5] !== 0)
         fail("model_opts_init wrote " + Array.from(fields));
-      fields[2] = fastMath ? 1 : 0;
       const m = M._stanli_model_new_with_opts(mirP, dataP, optsP, errPtr,
                                               errLen);
       M._free(mirP);
@@ -281,19 +272,11 @@ createStanli().then((M) => {
       M._free(g);
       return out;
     };
-    const defaultModel = buildWithOpts(plainMir, false);
-    const fastModel = buildWithOpts(fastMir, true);
+    const defaultModel = buildWithOpts(plainMir);
     const reference = evaluate(defaultModel);
-    const quick = evaluate(fastModel);
-    const close = (a, b) => Math.abs(a - b) <= 1e-12 * Math.max(1, Math.abs(b));
-    if (!Number.isFinite(reference.lp) || !close(quick.lp, reference.lp))
-      fail("fast lp " + quick.lp + " vs " + reference.lp);
-    quick.grad.forEach((v, i) => {
-      if (!close(v, reference.grad[i]))
-        fail("fast grad[" + i + "] " + v + " vs " + reference.grad[i]);
-    });
+    if (!Number.isFinite(reference.lp))
+      fail("default lp " + reference.lp);
     M._stanli_model_free(defaultModel);
-    M._stanli_model_free(fastModel);
   }
 
   console.log("test_wasm OK  lp(0) = " + lp.toFixed(6) + "  mean(mu) = " +

@@ -105,7 +105,7 @@ let split mir =
    the model, with the data in hand.
 
    Three O1 passes are off. Turning them off changed no byte of portable MIR
-   for any of the 2,873 corpus and test models, in the default, fast-math
+   for any of the 2,873 corpus and test models, in the default
    and model-only modes. optimize_soa rewrites only reverse_mode_log_prob,
    which is dropped before the suite runs. allow_uninitialized_decls turns
    Default into Uninit, and the encoder writes both the same way. For
@@ -219,12 +219,10 @@ let parse_pass_override = function
         (String.split_on_char ',' spec)
       |> Result.map (fun settings -> Only settings)
 
-let compile_mir ?include_source ?model_only ?(fast_math = false) ?passes
-    ~model_name code =
+let compile_mir ?include_source ?model_only ?passes ~model_name code =
   let shipping () =
     compile_mir_with_passes ?include_source ?model_only
-      ~passes:{default_pass_selection with partial_evaluation= fast_math}
-      ~model_name code in
+      ~passes:default_pass_selection ~model_name code in
   let only settings =
     Frontend.SignatureMismatch.with_stanlib_cache (fun () ->
         compile_with_settings ?include_source ?model_only ~settings ~model_name
@@ -234,11 +232,9 @@ let compile_mir ?include_source ?model_only ?(fast_math = false) ?passes
   | Some No_passes -> only None
   | Some (Only settings) -> only (Some {settings with preserve_stability= true})
 
-let compile_portable ?include_source ?model_only ?fast_math ?passes ~model_name
-    code =
+let compile_portable ?include_source ?model_only ?passes ~model_name code =
   let compiled =
-    compile_mir ?include_source ?model_only ?fast_math ?passes ~model_name code
-  in
+    compile_mir ?include_source ?model_only ?passes ~model_name code in
   let result =
     match compiled.result with
     | Error error -> Error error

@@ -1,5 +1,5 @@
 let usage =
-  "usage: stanli-vectorize-probe --vectorize-loops off|on [--fast-math] \
+  "usage: stanli-vectorize-probe --vectorize-loops off|on \
    --output OUT MODEL.stan"
 
 let fail_usage message =
@@ -12,8 +12,6 @@ let enabled_value option = function
   | "on" -> true
   | value -> fail_usage ("unknown " ^ option ^ " value: " ^ value)
 
-let fast_math = ref false
-
 let rec parse_args index vectorize output model =
   if index = Array.length Sys.argv then (vectorize, output, model)
   else
@@ -21,9 +19,6 @@ let rec parse_args index vectorize output model =
     | "--vectorize-loops" when index + 1 < Array.length Sys.argv ->
         let enabled = enabled_value "vectorize-loops" Sys.argv.(index + 1) in
         parse_args (index + 2) (Some enabled) output model
-    | "--fast-math" ->
-        fast_math := true;
-        parse_args (index + 1) vectorize output model
     | "--output" when index + 1 < Array.length Sys.argv ->
         parse_args (index + 2) vectorize (Some Sys.argv.(index + 1)) model
     | ("--vectorize-loops" | "--output") as option ->
@@ -58,7 +53,7 @@ let () =
     Stanli_pipeline.compile_mir_with_passes
       ~passes:
         { Stanli_pipeline.vectorize_loops= vectorize
-        ; partial_evaluation= !fast_math }
+        ; partial_evaluation= false }
       ~model_name:"embedded_model" code
       ~include_source:
         (Frontend.Include_files.FileSystemPaths [Filename.dirname model]) in

@@ -8,9 +8,7 @@ STANLI_JIT_FORCE=1 (every program compiles before its first run) and once
 with STANLI_DISABLE_JIT=1, and compares the output text: lp, the gradient
 and the write_array values, each printed with 17 significant digits, and the
 error messages. NaN prints without its sign, which is the one documented
-difference (rust/stanli_jit/README.md). It does this in the default mode and
-again with --fast-math, since a fast-math program switches engines the same
-way.
+difference (rust/stanli_jit/README.md).
 
 Both runs must exit with 0, and the forced run (with STANLI_JIT_STATS=1)
 must have compiled every program that it ran: at least one compiled, none
@@ -28,7 +26,7 @@ other BLAS and Eigen blocking and round differently, whichever path runs
 
     tools/check_jit_bits.py --check STANLI_CHECK [--pdb deps/posteriordb]
                             [--models a,b] [--shard I/N] [--jobs N]
-                            [--no-fixtures] [--modes default,fast-math]
+                            [--no-fixtures]
 
 The corpus is corpus_inventory's: posteriordb when --pdb holds a checkout,
 and the local collections under tests/ always. The MIR fixtures under
@@ -83,7 +81,7 @@ def fixture_cases():
     return {c.name: c for c in map(FixtureCase, sorted(FIXTURES.glob("*.mir")))}
 
 POINTS = "0,1,2,3,4"
-MODES = {"default": [], "fast-math": ["--fast-math"]}
+MODES = {"default": []}
 SWITCHES = ("STANLI_DISABLE_JIT", "STANLI_JIT_FORCE", "STANLI_JIT_STATS",
             "STANLI_JIT_SYNC")
 SUMMARY = re.compile(r"stanli_jit summary: compiled=(\d+) fallback=(\d+) "
@@ -181,7 +179,7 @@ def main():
     ap.add_argument("--no-fixtures", action="store_true",
                     help="leave out the MIR fixtures of tests/fixtures")
     ap.add_argument("--modes", default=",".join(MODES),
-                    help="comma-separated: default, fast-math")
+                    help="comma-separated: default")
     a = ap.parse_args()
     cases = corpus_cases(a.pdb, "all")
     if not a.no_fixtures:

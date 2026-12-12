@@ -482,7 +482,6 @@ void test_ssa_chained_check_index_blocks_licm() {
   expect_valid(m, IrStage::High, "check_index_licm: initial IR valid");
 
   PassOptions opt;
-  opt.fp_mode = FpMode::Fast;
   run_stanlir_passes(m, fn, opt);
   expect_valid(m, IrStage::High, "check_index_licm: post-passes IR valid");
 
@@ -543,7 +542,6 @@ void test_fold_compensation_contract() {
   });
 
   PassOptions opt;
-  opt.fp_mode = FpMode::Default;
   opt.vectorize_for_interp = false;
   run_stanlir_passes(m, fn, opt);
   expect_valid(m, IrStage::High, "fold_contract: post-passes High valid");

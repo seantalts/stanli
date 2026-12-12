@@ -137,37 +137,11 @@ globalThis.Worker = class {
   const regressionData = { N: 4, x: [1, 2, 3, 4], y: [1.1, 1.9, 3.2, 3.9] };
   const base = { data: regressionData, warmup: 200, samples: 200, seed: 5 };
   const plain = await compile({ code: regression });
-  const quick = await compile({ code: regression, fastMath: true });
-  assert.equal(plain.fastMath, false);
-  assert.equal(quick.fastMath, true);
-  assert.notEqual(quick.mir, plain.mir);
-  assert.equal((await compile({ code: regression, fastMath: false })).mir,
-               plain.mir);
-
   const unset = await sample({ ...base, mir: plain.mir });
-  const off = await sample({ ...base, mir: plain.mir, fastMath: false });
-  assert.equal(unset.fastMath, false);
-  assert.equal(off.fastMath, false);
-  for (const name of unset.names)
-    assert.deepEqual(off.columns[name], unset.columns[name]);
+  assert(unset.samplerStats.every(Number.isFinite));
+  for (const name of unset.names) assert(unset.columns[name].every(Number.isFinite));
 
-  const fromMir = await sample({ ...base, mir: quick.mir, fastMath: true });
-  const fromCode = await sample({ ...base, code: regression, fastMath: true });
-  for (const fit of [fromMir, fromCode]) {
-    assert.equal(fit.fastMath, true);
-    assert.deepEqual(fit.names, unset.names);
-    assert(fit.samplerStats.every(Number.isFinite));
-    for (const name of fit.names) assert(fit.columns[name].every(Number.isFinite));
-  }
-  for (const name of fromMir.names)
-    assert.deepEqual(fromCode.columns[name], fromMir.columns[name]);
-  for (const bad of [1, "yes"])
-    assert.throws(() => sample({ ...base, mir: plain.mir, fastMath: bad }),
-                  /fastMath must be true or false/);
-  assert.throws(() => compile({ code: regression, fastMath: 1 }),
-                /fastMath must be true or false/);
-
-  console.log("test_worker_diagnostics OK: clean, failing, short, and unsupported fits; fast mode");
+  console.log("test_worker_diagnostics OK: clean, failing, short, and unsupported fits");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

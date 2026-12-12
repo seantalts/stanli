@@ -26,23 +26,17 @@
 namespace stanli {
 namespace ir {
 
-enum class FpMode : uint8_t {
-  Default,
-  Fast,
-};
-
 struct PassOptions {
-  FpMode fp_mode = FpMode::Default;
   bool const_fold = true;
   bool licm = true;
   // Loop unswitching (pass_unswitch_loops).
   bool unswitch = true;
   bool cse = true;
-  // Lets Cse merge identical parameter-dependent values outside Fast, so
-  // that their adjoints are summed before one pullback (at the cost of
-  // CmdStan's grouping). tools/stdlib_emit lowers its densities with it: a
-  // value that two terms share (log(lambda)) then has one pullback with the
-  // summed seed, where two pullbacks could each overflow.
+  // Lets Cse merge identical parameter-dependent values, so that their
+  // adjoints are summed before one pullback (at the cost of CmdStan's
+  // grouping). tools/stdlib_emit lowers its densities with it: a value that
+  // two terms share (log(lambda)) then has one pullback with the summed seed,
+  // where two pullbacks could each overflow.
   bool cse_regroup = false;
   bool eigen_share = true;
   bool target_sums = true;
@@ -51,7 +45,6 @@ struct PassOptions {
   // Counts the Inserts that build_reverse_ad's coalesce_versions can update
   // in place; the IR is not changed (see pass_forward_stores_and_inplace).
   bool inplace_coalesce = true;
-  bool fuse_fma = true;  // FpMode::Fast only
   bool dense_blas = true;
   bool vectorize_for_interp = false;
   bool dce = true;
@@ -78,7 +71,6 @@ struct PassStats {
   int stores_forwarded = 0;
   int dead_stores_elided = 0;
   int inplace_coalesced = 0;
-  int fma_fused = 0;
   int dense_blas_rewrites = 0;
   int loops_vectorized = 0;
   int branches_folded = 0;
@@ -97,14 +89,11 @@ struct PassStats {
   int64_t record_visits = 0;
 };
 
-// Fast: a scalar sum a + b + ... whose partial sums nothing else reads
-// becomes one TargetAdd per term, without the terms that are the constant
-// +0.0. Default and Fast: k TargetAdds of one value in one region become one
-// TargetAdd of k * value.
+// k TargetAdds of one value in one region become one TargetAdd of k * value.
 void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
                             PassStats* stats = nullptr);
 
-// Default mode. A run of more than kPlainSumMax TargetAdds in
+// A run of more than kPlainSumMax TargetAdds in
 // the function's top-level region becomes one TargetAdd of the sum of their
 // terms, placed where the last one was. Each term must be a scalar call of
 // one density kernel (the same opcode and variant), read only by its own
@@ -146,8 +135,7 @@ void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
 // dominator-scoped CSE across Fwd -> Bwd, LICM out of For loops,
 // CSE of newly hoisted ops, DCE, and dead-tape pruning + ALU rematerialization.
 // Call before layout_values.
-void run_post_ad_passes(Module& m, uint32_t fn_idx,
-                        FpMode mode = FpMode::Default);
+void run_post_ad_passes(Module& m, uint32_t fn_idx);
 
 // Post-CSE dead-tape pruning and cost-based ALU rematerialization for paired
 // forward/reverse For loops in a joint FunctionRole::FwdBwd function.
@@ -174,12 +162,6 @@ void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
                                      const PassOptions& opt,
                                      PassStats* stats = nullptr);
 
-// a * b + c, c + a * b, a * b - c and c - a * b become TernaryOp::Fma when
-// the product has no other use, is in the same region and has the result's
-// size. Does nothing when `allow_fma` is false.
-void pass_fuse_fma(Module& m, uint32_t fn_idx, bool allow_fma,
-                   PassStats* stats = nullptr);
-
 // accelerate_dense_ops on CallKernel sites: a large dense op gets the
 // kernel that calls Accelerate. Does nothing in a build without
 // STANLI_ACCELERATE or where the accelerated kernels are off.
@@ -191,8 +173,7 @@ void pass_dense_blas(Module& m, uint32_t fn_idx, PassStats* stats = nullptr);
 // generated code; the adjoint sums of a value read twice per trip may be
 // grouped differently.
 void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
-                               PassStats* stats = nullptr,
-                               FpMode mode = FpMode::Default);
+                               PassStats* stats = nullptr);
 
 // The site of `s`'s call over `rows` rows, when `s` has a rows form that
 // vectorize_loops and pass_reroll_densities batch trips into: OP_CUMSUM,
@@ -383,19 +364,6 @@ int pass_fold_loop_target_terms(Module& m, uint32_t fn_idx,
 int pass_unswitch_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
                         PassStats* stats = nullptr);
 
-// Fast mode: a For loop with at most `max_trips` trips, whose bounds are
-// constants or scalar data, whose body calls a density and holds no loop, no
-// stateful kernel and no Rng, and whose trips hold at most `max_ops` ops in
-// all, is unrolled. Its trips then run every op in the same order, effects
-// included, so the values do not change; the later passes see one
-// straight-line copy per trip, so a branch on data folds and fast-mode CSE
-// merges the calls that repeat.
-// Returns the number of loops unrolled.
-int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
-                              const PassOptions& opt, int64_t max_trips = 32,
-                              int64_t max_ops = 4096,
-                              PassStats* stats = nullptr);
-
 // OP_DOT (variant 0 or kDotEigen) of a run Gather (kGatherRun) that only
 // the dot reads, in the same region, becomes one DotRun that reads the run
 // in the Gather's base, so the run is never copied, saved on the tape or
@@ -425,8 +393,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
 // and whose DensityMode has !propto. Invalid idata is left uncached so runtime
 // domain checks preserve Stan Math error semantics. Returns the number of
 // sites populated.
-int pass_precompute_lpmf_norms(Module& m, uint32_t fn_idx,
-                               FpMode mode = FpMode::Default);
+int pass_precompute_lpmf_norms(Module& m, uint32_t fn_idx);
 
 // Hoists pure elementwise unary ops (OpKind::Unary or pure 1-in/1-out unary
 // CallKernel) above a Gather with constant in-range indices when the number of
@@ -436,13 +403,11 @@ int pass_precompute_lpmf_norms(Module& m, uint32_t fn_idx,
 //       Unary(Gather(x, idx)) -> Gather(Unary(Gather(x, unique_idx)), remap)
 // Using compact unique_idx guarantees that unreferenced elements of x are never
 // evaluated (100% NaN/domain safe) and admits large source tables (nx >= ny)
-// with a compact repeated subset (small U). When x is active in
-// FpMode::Default, hoisting is restricted to consumers whose backward seed is
-// structurally proven range-bounded so scatter_sum(seed) cannot overflow
-// DBL_MAX before applying the unary pullback. Returns the number of ops
-// hoisted.
-int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx,
-                                 FpMode fp_mode = FpMode::Default);
+// with a compact repeated subset (small U). When x is active, hoisting is
+// restricted to consumers whose backward seed is structurally proven
+// range-bounded so scatter_sum(seed) cannot overflow DBL_MAX before applying
+// the unary pullback. Returns the number of ops hoisted.
+int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx);
 
 // Lowers elementwise Binary.Pow / OP_POW(a, b) with vector length >= 4 and
 // constant small non-negative integer exponents (0 <= b[i] <= 32) to

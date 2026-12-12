@@ -30,7 +30,6 @@ inline std::string report_compilation(const stanli::StancResult& result) {
 namespace stanli::tooling {
 
 inline stanli::StancResult embedded_stanc(const std::string& model,
-                                          bool fast_math = false,
                                           const std::string& passes = "",
                                           bool model_only = true) {
   std::string src;
@@ -45,9 +44,7 @@ inline stanli::StancResult embedded_stanc(const std::string& model,
   }
   return stanli::embedded_stanc_compile(
       src.c_str(), model.c_str(), nullptr, 0,
-      (model_only ? stanli::kStancModelOnly : 0) |
-          (fast_math ? stanli::kStancFastMath : 0),
-      passes.c_str());
+      model_only ? stanli::kStancModelOnly : 0, passes.c_str());
 }
 
 }  // namespace stanli::tooling
@@ -60,15 +57,13 @@ namespace stanli::tooling {
 // run_portable_compiler.
 inline std::string compile_source(const std::string& compiler,
                                   const std::string& model,
-                                  bool fast_math = false,
                                   const std::string& passes = "",
                                   bool model_only = true) {
   if (!compiler.empty())
     return report_compilation(
-        run_portable_compiler(compiler, model, fast_math, passes, model_only));
+        run_portable_compiler(compiler, model, passes, model_only));
 #ifdef STANLI_EMBED_STANC
-  return report_compilation(
-      embedded_stanc(model, fast_math, passes, model_only));
+  return report_compilation(embedded_stanc(model, passes, model_only));
 #else
   const std::string found = find_portable_compiler(executable_directory());
   if (found.empty())
@@ -76,7 +71,7 @@ inline std::string compile_source(const std::string& compiler,
         "this build does not embed stanc3 and no stanli-compile is beside "
         "the executable or on PATH; pass --stanli-compile PATH");
   return report_compilation(
-      run_portable_compiler(found, model, fast_math, passes, model_only));
+      run_portable_compiler(found, model, passes, model_only));
 #endif
 }
 

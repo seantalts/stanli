@@ -30,7 +30,6 @@ std::string run_emit_mir(const std::string& stanli_check,
 // such as unused functions.
 stanli::StancResult run_portable_compiler(const std::string& compiler,
                                           const std::string& model,
-                                          bool fast_math = false,
                                           const std::string& passes = "",
                                           bool model_only = true);
 

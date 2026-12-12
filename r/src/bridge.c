@@ -301,7 +301,6 @@ static const stanli_field_layout k_layouts[] = {
     LAYOUT(stanli_variational_opts, init),
     LAYOUT(stanli_model_opts, seed),
     LAYOUT(stanli_model_opts, threads_per_chain),
-    LAYOUT(stanli_model_opts, fast_math),
     LAYOUT(stanli_model_opts, allow_interpreter),
     LAYOUT(stanli_model_opts, execution_report),
     LAYOUT(stanli_model_opts, parallel_write_array),
@@ -536,8 +535,8 @@ static void flush_messages_cb(void* unused) {
 }
 
 SEXP stanli_r_model_new(SEXP code, SEXP data_json, SEXP is_mir, SEXP seed,
-                        SEXP threads_per_chain, SEXP fast_math,
-                        SEXP allow_interpreter, SEXP file, SEXP parallel_blas) {
+                        SEXP threads_per_chain, SEXP allow_interpreter,
+                        SEXP file, SEXP parallel_blas) {
   require_loaded();
   char err[8192];
   err[0] = '\0';
@@ -549,7 +548,6 @@ SEXP stanli_r_model_new(SEXP code, SEXP data_json, SEXP is_mir, SEXP seed,
   if (threads < 1) error("threads_per_chain must be positive");
   stanli_model_opts opts = {construction_seed,
                             threads,
-                            asLogical(fast_math) == TRUE,
                             asLogical(allow_interpreter) == TRUE,
                             0,
                             0,
@@ -647,8 +645,8 @@ SEXP stanli_r_has_embedded_stanc(void) {
   return ScalarLogical(p_has_embedded_stanc());
 }
 
-SEXP stanli_r_stan_to_mir(SEXP code, SEXP include_paths, SEXP fast_math,
-                          SEXP file, SEXP model_only) {
+SEXP stanli_r_stan_to_mir(SEXP code, SEXP include_paths, SEXP file,
+                          SEXP model_only) {
   require_loaded();
   const size_t count = (size_t)XLENGTH(include_paths);
   const char** paths = (const char**)R_alloc(count, sizeof(char*));
@@ -658,9 +656,8 @@ SEXP stanli_r_stan_to_mir(SEXP code, SEXP include_paths, SEXP fast_math,
       asLogical(model_only) == TRUE && p_compile_stan_for_model != NULL
           ? p_compile_stan_for_model
           : p_compile_stan;
-  stanli_compilation* c =
-      compile(Rf_translateCharUTF8(STRING_ELT(code, 0)), file_label(file),
-              paths, count, asLogical(fast_math) == TRUE);
+  stanli_compilation* c = compile(Rf_translateCharUTF8(STRING_ELT(code, 0)),
+                                  file_label(file), paths, count);
   flush_messages();
   if (c == NULL) error("stanli: out of memory compiling Stan source");
   const char* mir = p_compilation_mir(c);

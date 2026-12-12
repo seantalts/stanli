@@ -39,16 +39,6 @@ Columns cover the full CmdStan CSV: parameters, transformed parameters and
 generated quantities, with RNG draws seeded from `seed`. With no generated
 quantities, `generatedStart === fit.names.length`.
 
-`fastMath: true` turns on [fast mode](https://github.com/seantalts/stanli/blob/main/docs/fast-mode.md).
-Gradients are faster, and results can differ from the default in the last
-bits. `fit.fastMath` reports the mode that a fit ran in. If you precompile a
-`mir`, give `compile()` and `sample()` the same value:
-
-```js
-const { mir } = await compile({ code, fastMath: true });
-const fit = await sample({ mir, data, fastMath: true });
-```
-
 ## Sampling and diagnostics
 
 Each `sample()` call runs one chain. stanli keeps a pool of workers, one per
@@ -104,8 +94,8 @@ mode does no PSIS resampling.
 
 | Function | Does |
 | --- | --- |
-| `sample({code \| mir, data, seed, warmup, samples, delta, sampler, maxError, pathfinderInit, fastMath, onProgress, onLive})` | Compile (unless `mir` is given) and draw. Defaults: `seed` 1, `warmup` 1000, `samples` 1000, `delta` 0.8, `sampler` `"nuts"`. |
-| `compile({code, fastMath})` | Compile Stan source to portable MIR once, for reuse across `sample()` calls. Returns `{mir, warnings}`. |
+| `sample({code \| mir, data, seed, warmup, samples, delta, sampler, maxError, pathfinderInit, onProgress, onLive})` | Compile (unless `mir` is given) and draw. Defaults: `seed` 1, `warmup` 1000, `samples` 1000, `delta` 0.8, `sampler` `"nuts"`. |
+| `compile({code})` | Compile Stan source to portable MIR once, for reuse across `sample()` calls. Returns `{mir, warnings}`. |
 | `diagnose(fit \| fits)` | Text diagnostic report for NUTS fits. |
 | `diagnoseReport(fit \| fits)` | `{ text, failed, unavailable }`: the report and its verdict as counts. |
 | `preload({chains})` | Start loading the compiler and WASM runtime in the background. |

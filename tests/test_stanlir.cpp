@@ -5059,15 +5059,16 @@ void test_chunk_reduce_64() {
   // 8. Codex R4 Must-Fix #1: Outer two_sum producing non-finite compensation
   //    even when ns = dst + cs is finite (N=256, lane 0 = -3 * 2^970,
   //    lanes 64 & 65 = DBL_MAX / 2, all others 0). Both Interp and forced JIT
-  //    (reg-fused & SoA, Default & Fast) must replay chunk 1 and return exact
-  //    finite 0x1.ffffffffffffep+1023 for both value and gradient.
+  //    (reg-fused & SoA, before & after post-AD passes) must replay chunk 1
+  //    and return exact finite 0x1.ffffffffffffep+1023 for both value and
+  //    gradient.
   for (const bool force_soa : {false, true}) {
-    for (const bool fast_mode : {false, true}) {
+    for (const bool post_ad : {false, true}) {
       constexpr int N = 256;
       const double want = 0x1.ffffffffffffep+1023;
       const std::string tag =
           "r4_mf1_twosum_comp_ovf soa=" + std::to_string((int)force_soa) +
-          " fast=" + std::to_string((int)fast_mode);
+          " post_ad=" + std::to_string((int)post_ad);
       Module m;
       Builder b(m);
       const uint32_t plain_fn = b.begin_function(FunctionRole::LogProb);
@@ -5099,9 +5100,9 @@ void test_chunk_reduce_64() {
       opt.joint = true;
       const AdResult ad = build_reverse_ad(m, plain_fn, opt);
       const uint32_t fb_fn = ad.fwdbwd_fn;
-      if (fast_mode) {
-        run_post_ad_passes(m, plain_fn, FpMode::Fast);
-        run_post_ad_passes(m, fb_fn, FpMode::Fast);
+      if (post_ad) {
+        run_post_ad_passes(m, plain_fn);
+        run_post_ad_passes(m, fb_fn);
         layout_values(m);
       }
 
@@ -5334,7 +5335,6 @@ void test_m2_expanded_block_simd_parity() {
                    });
         mark_blocks(*M, M->lp);
         PassOptions popt;
-        popt.fp_mode = fast ? FpMode::Fast : FpMode::Default;
         run_stanlir_passes(M->m, M->lp, popt);
         AdOptions aopt;
         aopt.joint = joint;
@@ -5492,7 +5492,6 @@ void test_m2_speculative_checked_block_loop() {
     emit_speculative_checked_block_loop(b, spec);
 
     PassOptions popt;
-    popt.fp_mode = fast ? FpMode::Fast : FpMode::Default;
     run_stanlir_passes(M->m, M->lp, popt);
     // 2 runtime vector check loops + Loop 2 are all marked kForBlock.
     expect_true(tag + " check loops + Loop 2 marked kForBlock",

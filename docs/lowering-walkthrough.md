@@ -323,10 +323,6 @@ scaled second element, the density and an `lgamma` call.
 `DataOnly`, so stanli computes it when the model loads, and its values
 become constants of the program.
 
-In [fast mode](fast-mode.md), a pass unrolls a short loop like this one
-that calls a density (at most 32 trips), so the later passes see one
-straight-line copy per trip. The default mode keeps the loop.
-
 ### The backward of a loop
 
 The dot product's derivative with respect to `w` needs the values of `s`

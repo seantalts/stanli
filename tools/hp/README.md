@@ -1,9 +1,7 @@
 # tools/hp
 
 A high-precision reference for stanli's log density and gradient, used to
-measure how far CmdStan, stanli and stanli `--fast-math` each are from the
-true value. The results of the 2026-10-09 run are in
-[`notes/performance/2026-10-09-fast-mode-hp-accuracy.md`](../../notes/performance/2026-10-09-fast-mode-hp-accuracy.md).
+measure how far CmdStan and stanli each are from the true value.
 
 The reference is an mpmath interpreter over stanli's MIR (`stanc --O0
 --debug-optimized-mir`). It evaluates `log_prob_propto_jacobian` at 80 digits
@@ -23,10 +21,10 @@ it ([The default gate](#the-default-gate)).
 
 For each of the three recorded points it prints, per arm (`cmds` CmdStan
 reference values, `defa` `build-rel/stanli_check` or the binary that
-`--check` names, `fast` the same with `--fast-math`), the log-density and
+`--check` names), the log-density and
 gradient error. Build `stanli_check` first. `--dps-check` repeats point 0
 at twice the precision to show that the reference has converged.
-`--no-grad` skips gradients, `--skip-stanli` skips the two stanli arms.
+`--no-grad` skips gradients, `--skip-stanli` skips the stanli arm.
 
 Gradients: up to `--full-grad-max` (300) unconstrained parameters the
 reference is a central finite difference per coordinate at step
@@ -258,14 +256,6 @@ the old bound, or stanli more than 5 ULP farther from it than CmdStan.
 `--only` limits the run to some models. A refreshed entry keeps its
 `platform_bounds`, which `tools/verify_refs.py --truth-bounds-from` writes
 from replay logs of other platforms. The tool adds no entries.
-
-## Attribution
-
-    PYTHONPATH=... tools/hp/attribute.py /tmp/hp MODEL...
-
-Reruns `--fast-math` on the stored reference with one pass disabled at a time
-through the `STANLI_NO_*` switches (collapse, CSE, partition, re-roll, fused
-density, GP diagonal fusion, islands).
 
 ## Other files
 

@@ -93,30 +93,13 @@ void segment_sum_bwd(KernelCtx& ctx) {
 
 // OP_SLIDING_SUM: out[t] = sum(x[start0 + t .. start0 + t + W - 1]) for
 // t = 0..trip-1. idata = {start0, W, trip [, phase]}.
-// Low 4 bits of variant carry SumGrouping; bit 7 (0x80) enables Fast-mode
-// O(N) sliding window updates when W >= 8 and inputs are finite.
+// Low 4 bits of variant carry SumGrouping.
 void sliding_sum_fwd(KernelCtx& ctx) {
   const int64_t start0 = ctx.idata[0];
   const int64_t W = ctx.idata[1];
   const int64_t trip = ctx.idata[2];
   const double* x = ctx.in[0].data + start0;
   double* out = ctx.out.data;
-  const bool fast = (ctx.variant & 0x80u) != 0;
-  if (fast && W >= 8 && trip >= 4) {
-    bool all_fin = true;
-    const int64_t span = trip + W - 1;
-    for (int64_t i = 0; i < span; ++i) all_fin &= std::isfinite(x[i]);
-    if (all_fin) {
-      double acc = 0.0;
-      for (int64_t j = 0; j < W; ++j) acc += x[j];
-      out[0] = acc;
-      for (int64_t t = 1; t < trip; ++t) {
-        acc += x[t + W - 1] - x[t - 1];
-        out[t] = acc;
-      }
-      return;
-    }
-  }
   const SumGrouping grouping = (SumGrouping)(ctx.variant & 0x0Fu);
   const int64_t phase = ctx.n_idata >= 4 ? ctx.idata[3] : 0;
   if (grouping == SumGrouping::InOrder && W <= kPlainSumMax) {
@@ -141,20 +124,6 @@ void sliding_sum_bwd(KernelCtx& ctx) {
       ctx.out_adj_vec.data != nullptr ? ctx.out_adj_vec.data : &ctx.out_adj;
   double* dx = ctx.in_adj[0].data + start0;
   const int64_t span = trip + W - 1;
-  const bool fast = (ctx.variant & 0x80u) != 0;
-  if (fast && W >= 8 && trip >= 4) {
-    bool all_fin = true;
-    for (int64_t t = 0; t < trip; ++t) all_fin &= std::isfinite(dout[t]);
-    if (all_fin) {
-      double win = 0.0;
-      for (int64_t k = 0; k < span; ++k) {
-        if (k < trip) win += dout[k];
-        if (k >= W) win -= dout[k - W];
-        dx[k] += win;
-      }
-      return;
-    }
-  }
   // Exact descending-trip accumulation order matching the rolled backward loop.
   for (int64_t k = 0; k < span; ++k) {
     const int64_t t_lo = k >= W ? k - W + 1 : 0;

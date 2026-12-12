@@ -50,9 +50,8 @@ changes against all of these priorities:
   condition (`tools/hp/contract.py`), or within 10 ULP of CmdStan, wherever
   the ledger stores that value; and within 1e-9 relative error of CmdStan
   for every value. It allows FMA, vectorized reductions and reassociation,
-  and CI enforces it on the shipped build. **Fast** (`--fast-math`): 1e-12
-  relative error plus the sampling checks. The strict tier is gone, and
-  `STANLI_STRICT` is ignored. Use CmdStan as the independent oracle for
+  and CI enforces it on the shipped build. The strict and fast tiers are gone,
+  and `STANLI_STRICT` is ignored. Use CmdStan as the independent oracle for
   semantics in every tier: preserve rejection behavior, shapes, names, and
   non-finite classifications. Order of operations, the form of a
   partial derivative and the association of a sum are free wherever the

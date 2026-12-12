@@ -38,7 +38,7 @@ _BIN = pathlib.Path(__file__).parent / "_bin"
 
 # The C ABI this module's ctypes declarations are written against: must
 # equal STANLI_ABI_VERSION in runtime/include/stanli/capi.h.
-_ABI_VERSION = 7
+_ABI_VERSION = 8
 
 # stanli_compiler_message_kind in capi.h.
 _COMPILER_WARNING = 0
@@ -155,7 +155,6 @@ class _ModelOpts(ctypes.Structure):
     """Mirrors stanli_model_opts in runtime/include/stanli/capi.h."""
     _fields_ = [("seed", ctypes.c_uint32),
                 ("threads_per_chain", ctypes.c_int),
-                ("fast_math", ctypes.c_int),
                 ("allow_interpreter", ctypes.c_int),
                 ("execution_report", ctypes.c_int),
                 ("parallel_write_array", ctypes.c_int),
@@ -268,7 +267,7 @@ def _load_lib():
     lib.stanli_compile_stan.restype = ctypes.c_void_p
     lib.stanli_compile_stan.argtypes = [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p),
-        ctypes.c_size_t, ctypes.c_int]
+        ctypes.c_size_t]
     lib.stanli_compilation_mir.restype = ctypes.c_char_p
     lib.stanli_compilation_mir.argtypes = [ctypes.c_void_p]
     lib.stanli_compilation_error.restype = ctypes.c_char_p
@@ -706,7 +705,7 @@ def _pathfinder_init_options(value):
 
 
 def _compiler_command(model_path: pathlib.Path, include_paths=(),
-                      fast_math=False, filename=None, messages_json=None):
+                      filename=None, messages_json=None):
     """The argv for the packaged stanli-compile."""
     suffix = ".exe" if sys.platform == "win32" else ""
     portable = _BIN / ("stanli-compile" + suffix)
@@ -714,8 +713,6 @@ def _compiler_command(model_path: pathlib.Path, include_paths=(),
         raise RuntimeError("the bundled Stan compiler is missing "
                            f"(expected {portable.name} in {_BIN})")
     flags = [arg for path in include_paths for arg in ("--include-path", path)]
-    if fast_math:
-        flags.insert(0, "--fast-math")
     if filename is not None:
         flags.extend(["--filename", filename])
     if messages_json is not None:
@@ -745,12 +742,12 @@ def _read_compiler_messages(path):
     return [(_COMPILER_WARNING, text) for text in messages["warnings"]]
 
 
-def _stanc_mir(model_path: pathlib.Path, include_paths=(), fast_math=False,
+def _stanc_mir(model_path: pathlib.Path, include_paths=(),
                filename=None) -> str:
     import tempfile
     with tempfile.TemporaryDirectory(prefix="stanli-messages-") as tmpdir:
         messages = pathlib.Path(tmpdir) / "messages.json"
-        argv = _compiler_command(model_path, include_paths, fast_math,
+        argv = _compiler_command(model_path, include_paths,
                                  filename, messages)
         try:
             r = subprocess.run(argv, capture_output=True, text=True,
@@ -780,7 +777,7 @@ def _stanc_mir(model_path: pathlib.Path, include_paths=(), fast_math=False,
     return r.stdout
 
 
-def _subprocess_mir(stan_code: str, include_paths=(), fast_math=False,
+def _subprocess_mir(stan_code: str, include_paths=(),
                     filename=None) -> str:
     """Compile source in an isolated directory and remove every side effect."""
     import tempfile
@@ -790,8 +787,6 @@ def _subprocess_mir(stan_code: str, include_paths=(), fast_math=False,
         # of text-mode files on Windows.
         source.write_bytes(stan_code.encode("utf-8"))
         extra = {} if filename is None else {"filename": filename}
-        if fast_math:
-            return _stanc_mir(source, include_paths, True, **extra)
         return (_stanc_mir(source, include_paths, **extra) if include_paths
                 else _stanc_mir(source, **extra))
 
@@ -835,7 +830,7 @@ def _read_stan_source(stan_file, stan_code, include_paths):
     return stan_code, paths
 
 
-def stan_to_mir(stan_code: str, include_paths=None, fast_math=False) -> str:
+def stan_to_mir(stan_code: str, include_paths=None) -> str:
     """Stan source to optimized-MIR text, without building a model.
 
     The first half of compiling a model, on its own. Useful when the MIR
@@ -846,28 +841,15 @@ def stan_to_mir(stan_code: str, include_paths=None, fast_math=False) -> str:
     ``include_paths`` is a directory or an iterable of directories searched
     in order for ``#include`` files, followed by the current directory.
     Nested includes use the same search path.
-
-    ``fast_math=True`` compiles with the opt-in fast mode: the compiler
-    rewrites expressions into fused multiply-adds, and the results can
-    differ from the default in the last bits.
     """
-    fast_math = _check_fast_math(fast_math)
     stan_code, paths = _read_stan_source(None, stan_code, include_paths)
-    return _compile_stan(stan_code, paths, fast_math)
+    return _compile_stan(stan_code, paths)
 
 
-def _check_fast_math(value):
-    if not isinstance(value, bool):
-        raise TypeError("fast_math must be True or False")
-    return value
-
-
-def _compile_stan(stan_code, include_paths, fast_math=False, filename=None):
+def _compile_stan(stan_code, include_paths, filename=None):
     include_paths = include_paths if "#include" in stan_code else []
     if not _lib.stanli_has_embedded_stanc():
         extra = {} if filename is None else {"filename": filename}
-        if fast_math:
-            return _subprocess_mir(stan_code, include_paths, True, **extra)
         return (_subprocess_mir(stan_code, include_paths, **extra)
                 if include_paths else _subprocess_mir(stan_code, **extra))
     paths = (ctypes.c_char_p * len(include_paths))(
@@ -875,7 +857,7 @@ def _compile_stan(stan_code, include_paths, fast_math=False, filename=None):
     with _native_output():
         c = _lib.stanli_compile_stan(
             stan_code.encode(), None if filename is None else filename.encode(),
-            paths, len(paths), int(fast_math))
+            paths, len(paths))
     if not c:
         raise MemoryError("stanli could not allocate a compilation")
     try:
@@ -1636,12 +1618,6 @@ class Model:
     Nested includes use the same search path. Included source is compiled
     once and retained for later sampling, even if its files change or move.
 
-    ``fast_math=True`` opts this model into fast mode: source is compiled
-    with fused multiply-add rewriting and the runtime may use faster,
-    less exactly rounded evaluation. Results can differ from the default in
-    the last bits. Pass the same ``fast_math`` with ``mir=`` that was used
-    to produce it with ``stan_to_mir``.
-
     ``parallel_blas=True`` lets this model's large dense operations, which a
     macOS build on Apple silicon runs through Apple's Accelerate on macOS 15
     or later, use Accelerate's own threads while the chains that run in
@@ -1660,7 +1636,7 @@ class Model:
 
     def __init__(self, stan_file=None, data=None, stan_code=None, mir=None,
                  seed=1, threads_per_chain=1, include_paths=None,
-                 fast_math=False, allow_interpreter=True,
+                 allow_interpreter=True,
                  parallel_blas=False, _parallel_write_array="auto"):
         self._lock = threading.RLock()
         threads_per_chain = _threads_per_chain(threads_per_chain)
@@ -1669,7 +1645,6 @@ class Model:
                              + ", ".join(_PARALLEL_WRITE_ARRAY))
         self._parallel_write_array = _PARALLEL_WRITE_ARRAY[_parallel_write_array]
         seed = _seed_arg(seed)
-        self._fast_math = _check_fast_math(fast_math)
         if not isinstance(allow_interpreter, bool):
             raise TypeError("allow_interpreter must be True or False")
         self._allow_interpreter = allow_interpreter
@@ -1681,8 +1656,7 @@ class Model:
             self._label = _source_label(stan_file, stan_code)
             stan_code, paths = _read_stan_source(stan_file, stan_code, include_paths)
             if "#include" in stan_code or not _lib.stanli_has_embedded_stanc():
-                mir = _compile_stan(stan_code, paths, self._fast_math,
-                                    self._label)
+                mir = _compile_stan(stan_code, paths, self._label)
         self._source = (mir, stan_code, _data_to_json(data))
         self._whitening = None
         self._m = None
@@ -1714,7 +1688,7 @@ class Model:
     def _construct(self, seed, threads_per_chain):
         mir, stan_code, data_json = self._source
         err = ctypes.create_string_buffer(8192)
-        opts = _ModelOpts(seed, threads_per_chain, int(self._fast_math),
+        opts = _ModelOpts(seed, threads_per_chain,
                           int(self._allow_interpreter), 0,
                           self._parallel_write_array, int(self._parallel_blas))
         with _native_output():
@@ -1769,17 +1743,10 @@ class Model:
         density, gradient and constrain/unconstrain maps as this object.
         Unconstrained parameter names are ``z.1``, ``z.2``, ... for a
         whitened model.
-
-        The log density is the one the runtime computes by default;
-        ``fast_math`` is a runtime option BridgeStan has no way to pass, so
-        a model built with it is refused.
         """
-        if self._fast_math:
-            raise ValueError("a fast_math model has no BridgeStan route: "
-                             "the option is not part of the manifest")
         mir, stan_code, data_json = self._source
         if mir is None:
-            mir = _compile_stan(stan_code, [], False, self._label)
+            mir = _compile_stan(stan_code, [], self._label)
         if name is None:
             name = (pathlib.Path(self._label).stem if self._label
                     else "stanli_model")
@@ -1860,7 +1827,6 @@ class Model:
             lowrank = (c.copy(), B.copy(), W.copy())
         out = Model.__new__(Model)
         out._lock = threading.RLock()
-        out._fast_math = self._fast_math
         out._allow_interpreter = self._allow_interpreter
         out._parallel_write_array = self._parallel_write_array
         out._parallel_blas = self._parallel_blas
@@ -1886,11 +1852,6 @@ class Model:
         raise TypeError(
             "stanli models cannot be copied or pickled; build another with "
             "Model(...)")
-
-    @property
-    def fast_math(self):
-        """Whether this model was built in fast mode."""
-        return self._fast_math
 
     @property
     def parallel_blas(self):

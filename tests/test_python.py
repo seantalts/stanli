@@ -2057,38 +2057,6 @@ model { y ~ normal(a + b * x, sigma); }
 FAST_MATH_DATA = {"N": 4, "x": [1, 2, 3, 4], "y": [1.1, 1.9, 3.2, 3.9]}
 
 
-def test_fast_math_is_off_by_default_and_opt_in():
-    q = np.array([0.3, 0.7, -0.2])
-    default_mir = stanli.stan_to_mir(FAST_MATH_SOURCE)
-    assert stanli.stan_to_mir(FAST_MATH_SOURCE, fast_math=False) == default_mir
-    fast_mir = stanli.stan_to_mir(FAST_MATH_SOURCE, fast_math=True)
-    assert fast_mir != default_mir
-
-    default = stanli.Model(stan_code=FAST_MATH_SOURCE, data=FAST_MATH_DATA)
-    assert default.fast_math is False
-    fast = stanli.Model(stan_code=FAST_MATH_SOURCE, data=FAST_MATH_DATA,
-                        fast_math=True)
-    assert fast.fast_math is True
-    from_mir = stanli.Model(mir=fast_mir, data=FAST_MATH_DATA, fast_math=True)
-    lp, grad = default.log_prob_grad(q)
-    for model in (fast, from_mir):
-        fast_lp, fast_grad = model.log_prob_grad(q)
-        np.testing.assert_allclose(fast_lp, lp, rtol=1e-12)
-        np.testing.assert_allclose(fast_grad, grad, rtol=1e-12)
-
-    fast._prepare_run(7)
-    assert fast.fast_math is True
-    np.testing.assert_allclose(fast.log_prob_grad(q)[0], lp, rtol=1e-12)
-    for bad in (1, "yes", None):
-        try:
-            stanli.Model(stan_code=FAST_MATH_SOURCE, data=FAST_MATH_DATA,
-                         fast_math=bad)
-        except TypeError as exc:
-            assert "fast_math" in str(exc)
-        else:
-            raise AssertionError(f"fast_math={bad!r} was accepted")
-
-
 def test_parallel_blas_is_off_by_default_and_opt_in():
     q = np.array([0.3, 0.7, -0.2])
     default = stanli.Model(stan_code=FAST_MATH_SOURCE, data=FAST_MATH_DATA)
@@ -2110,24 +2078,6 @@ def test_parallel_blas_is_off_by_default_and_opt_in():
             assert "parallel_blas" in str(exc)
         else:
             raise AssertionError(f"parallel_blas={bad!r} was accepted")
-
-
-def test_fast_math_reaches_the_subprocess_compiler():
-    suffix = ".exe" if sys.platform == "win32" else ""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        compiler_dir = pathlib.Path(tmpdir)
-        portable = compiler_dir / ("stanli-compile" + suffix)
-        source = compiler_dir / "model.stan"
-        source.write_text("model {}", encoding="utf-8")
-        with mock.patch.object(stanli, "_BIN", compiler_dir):
-            portable.touch()
-            assert stanli._compiler_command(source, fast_math=True) == [
-                str(portable), "--fast-math", str(source)]
-            assert stanli._compiler_command(source) == [str(portable), str(source)]
-            assert stanli._compiler_command(
-                source, ["inc"], fast_math=True) == [
-                    str(portable), "--fast-math", "--include-path", "inc",
-                    str(source)]
 
 
 METRIC_SOURCE = """
@@ -2608,7 +2558,7 @@ def test_struct_mirrors_are_checked_against_the_runtime():
     stanli._check_layouts(stanli._lib)
 
     class Wrong(ctypes.Structure):
-        _fields_ = [("seed", ctypes.c_uint32), ("fast_math", ctypes.c_int)]
+        _fields_ = [("seed", ctypes.c_uint32), ("allow_interpreter", ctypes.c_int)]
 
     try:
         stanli._check_layouts(stanli._lib, {"stanli_model_opts": Wrong})

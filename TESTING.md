@@ -19,7 +19,6 @@ a result is checked against, the changes that it allows, and its gate.
 | tier | checked against | allows | gate | status |
 | --- | --- | --- | --- | --- |
 | `default` | the true value, from an 80-digit evaluation ([`tools/hp`](tools/hp/README.md)), and CmdStan's value | any change that keeps every value within the gate: FMA, vectorized or blocked reductions, SIMD kernels, reassociation and other algebraic rewrites | [the default gate](#the-default-tier) on every value that the ledger stores a true value for, and 1e-9 relative error against CmdStan on every value ([the replay](#the-rule)) | CI runs it on the shipped build in every pull request and after every merge |
-| `fast` | CmdStan's value, and the true value | approximate transcendental functions and closed forms over observations | [fast mode](#fast-mode): 1e-12 relative error, and the sampling checks | opt-in, `--fast-math` |
 
 The goal is to be accurate, not to match Stan Math. stanli does not have to
 compute in CmdStan's order or match CmdStan's bits. Where the ledger stores
@@ -262,8 +261,7 @@ every corpus model at five points, once with every program compiled
 compares lp, the gradient, the write_array values and the error messages
 as text with 17 significant digits. NaN prints without its sign, which is
 the one difference that the JIT allows (rust/stanli_jit/README.md). It
-does this in the default mode and with `--fast-math`, and it also runs the
-MIR fixtures under `tests/fixtures`. Both runs must exit with 0, and the
+also runs the MIR fixtures under `tests/fixtures`. Both runs must exit with 0, and the
 forced run must compile every program that it runs. The cases that cannot
 (fixtures without data, programs that stanli rejects, and programs that the
 JIT does not take) are listed in `tools/check_jit_bits_expected.json` with
@@ -400,7 +398,7 @@ bound on this platform is 10 or less and stanli is within it, or the value
 passes the default gate by its first clause or by being no farther from the
 true value than CmdStan. The run then prints a `TRUE VALUE EXCUSES` line
 with the value's distance from CmdStan and from its true value. Every other
-value keeps the 1e-9 limit. Fast mode, `--no-wa` and the local corpora use
+value keeps the 1e-9 limit. `--no-wa` and the local corpora use
 no true values, so they excuse nothing.
 
 | limit | applies to |
@@ -412,7 +410,7 @@ no true values, so they excuse nothing.
 The checks are the same on every platform, because the true values do not
 depend on the platform. The bounds can, through each platform's libm. The
 three points are the same parameter values on every platform. The replay in
-WebAssembly and the replay in fast mode do not use the true values.
+WebAssembly does not use the true values.
 
 Windows runs the `fixtures` corpus and the other local corpora in CTest. It
 does not run the main corpus.
@@ -427,7 +425,6 @@ that lists its exceptions.
 | a model's values against their true values, where the ledger stores them | the default gate, or at least 10 ULP | the bounds of `true_values` in [`tests/ulp_ledger.json`](tests/ulp_ledger.json) |
 | a model's values against CmdStan | 1e-9 relative error | `ILL_CONDITIONED` and `MISMATCH_OUTPUTS` in [`tools/verify_refs.py`](tools/verify_refs.py), and a value that its true value excuses. They name <!--gen:testing_floored_models-->6<!--/gen--> models, which the table below marks. |
 | two gradient entries of the `fixtures` corpus against a value computed from the model's outputs | 2 ULP | none (`INDEPENDENT_VALUES` in `tools/verify_refs.py`) |
-| a model in [fast mode](#fast-mode) against CmdStan | 1e-12 relative error | `FAST_HP_CHECKED` in `tools/verify_refs.py` (1 model) |
 | stanli's execution paths against each other | every bit | [`tests/cross_path_ledger.json`](tests/cross_path_ledger.json) |
 | one kernel against the Stan Math call that it replaces | every bit | the budget written at the assertion |
 | a generated signature case against BridgeStan | 10 ULP | the per-case entries of the conformance baseline |
@@ -1007,7 +1004,6 @@ To run the post-merge jobs on a branch, use
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
 | [corpus replay](#every-model) | log density, gradient and `write_array` rows of <!--gen:testing_models-->416<!--/gen--> models at 3 points | recorded CmdStan values and stored true values, as [the replay](#the-rule) checks them | PR on Linux x86-64, and on macOS arm64 when the PR can change its values. Post-merge on macOS arm64 and x86-64, Linux aarch64 and Linux GCC | parameter values away from the 3 points, anything on Windows, and values without a true value beyond 1e-9 |
-| [fast-mode replay](#fast-mode) | the same models compiled in fast mode | the same references, fast-mode limits | PR and post-merge, Linux x86-64 only | macOS, Windows and ARM |
 | [local corpus replays](#the-local-corpora) | log density, gradient and outputs of the function, signature, fixture and other local models | recorded CmdStan values | PR (CTest) | signatures and sizes the generators exclude |
 | [stanc3 good models](#stan-language-coverage) | the 1,382 models in stanc3's `good` integration tests at up to 5 points | recorded CmdStan values and messages, within 1e-9, with a ledger of known differences | PR (CTest) | models whose generated data CmdStan rejects |
 | [stanc3 bad models](#stan-language-coverage) | compile errors of the 1,200 models in stanc3's `bad` integration tests | stanc3's expected output, with a ledger of known differences | PR (CTest) | |
@@ -1217,33 +1213,6 @@ The oracle has limits:
   finite difference of its value is ledgered as `gradient_only`.
 - The interpreter is slow on large models: ctsem takes about 90 seconds, so
   such models only run by hand.
-
-### Fast mode
-
-Fast mode (`fast_math`, see [docs/fast-mode.md](docs/fast-mode.md)) is the
-[fast tier](#three-tiers). It may add up sums in a different order and replace
-arithmetic over observations with closed forms. The true values do not
-apply to it.
-`tools/verify_refs.py --fast-math` replays the same points against the same
-CmdStan references. At each point:
-
-- The log density must be within 1e-12 relative error.
-- Take the largest gradient difference and divide it by the largest gradient
-  entry, or by 1 if that is larger. The result must be below 1e-12, which is
-  about 4,500 ULP of the largest entry.
-- Rejections and non-finite values must match.
-- Outputs keep the 1e-9 limit.
-
-One model has a wider limit. `FAST_HP_CHECKED` allows
-`epinow2_estimate_infections` 1e-10, because an 80-digit evaluation shows that
-fast mode is about as close to the true value as CmdStan there. The
-ill-conditioned models and the known mismatches keep the limits from the big
-table.
-
-[`tests/test_stanlir_collapse.cpp`](tests/test_stanlir_collapse.cpp) builds
-log densities, collapses a copy of each, and requires the log density and
-every gradient component of the two to agree to rounding.
-[docs/fast-mode.md](docs/fast-mode.md#how-accurate) has the measured accuracy.
 
 ### Samplers and other algorithms
 

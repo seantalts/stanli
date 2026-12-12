@@ -8,7 +8,7 @@
 //        [--sampler-stats] [--chains N] [--num-threads N] [--threads-per-chain
 //        N] [--thin N]
 //        [--save-warmup] [--init-radius X] [--summary] [--timings]
-//        [--timings-json PATH] [--fast-math]
+//        [--timings-json PATH]
 //
 // --timings prints the prep, sampling and output seconds to stderr;
 // --timings-json writes them to PATH as {"prep_s", "sample_s", "output_s"}.
@@ -60,8 +60,7 @@ int main(int argc, char** argv) {
         "[--sampler-stats] "
         "[--chains N] [--num-threads N] [--threads-per-chain N] [--thin N] "
         "[--save-warmup] [--init-radius X] [--summary] [--timings] "
-        "[--timings-json PATH] "
-        "[--fast-math]\n");
+        "[--timings-json PATH]\n");
     return 2;
   }
   std::string model = argv[1], datafile = argv[2];
@@ -74,7 +73,6 @@ int main(int argc, char** argv) {
   bool want_summary = false;
   bool want_timings = false;
   std::string timings_json;
-  bool fast_math = false;
   int n_chains = 1;
   // 0 means "one thread per chain", resolved once n_chains is known.
   // Threading does not change the draws -- they are byte-identical to a
@@ -92,10 +90,6 @@ int main(int argc, char** argv) {
       want_stats = true;
       continue;
     }
-    if (k == "--fast-math") {
-      fast_math = true;
-      continue;
-    }
     if (k == "--summary") {
       want_summary = true;
       continue;
@@ -103,6 +97,12 @@ int main(int argc, char** argv) {
     if (k == "--save-warmup") {
       cfg.save_warmup = true;
       continue;
+    }
+    if (k == "--fast-math") {
+      std::fprintf(stderr,
+                   "stanli_run: --fast-math was removed; stanli runs in a "
+                   "single accurate default mode\n");
+      return 2;
     }
     if (i + 1 >= argc) break;
     const std::string v = argv[++i];
@@ -164,14 +164,12 @@ int main(int argc, char** argv) {
   try {
     using Clock = std::chrono::steady_clock;
     const auto timing_start = want_timings ? Clock::now() : Clock::time_point{};
-    const std::string mir =
-        stanli::tooling::compile_source(compiler, model, fast_math);
+    const std::string mir = stanli::tooling::compile_source(compiler, model);
     if (mir.empty())
       throw std::runtime_error("the Stan compiler exited without output");
     stanli::DataMap data = stanli::DataMap::from_json_file(datafile);
     stanli::CompileOptions compile_options;
     compile_options.reduce_sum_threads = threads_per_chain;
-    compile_options.fast_math = fast_math;
     stanli::CompiledModel cm =
         stanli::compile_model(mir, data, cfg.seed, compile_options);
     // The CSV carries the whole section; refuse rather than write short rows.

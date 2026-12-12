@@ -948,20 +948,19 @@ void test_lpmfs() {
               for (const auto& rv : rin) ilens.push_back((int64_t)rv.size());
               const bool expect_cache =
                   ilens[0] == 1 || (int64_t)y.size() == ilens[0];
-              for (bool fast : {false, true}) {
+              {
                 auto cache =
                     build_lpmf_norm_cache(op, dm.byte(), ilens.data(), kR, 1,
-                                          y.data(), (int64_t)y.size(), fast);
+                                          y.data(), (int64_t)y.size());
                 if (expect_cache)
                   check(cache != nullptr,
-                        tag + " norm(fast=" + std::to_string(fast) +
-                            ") expected non-null cache");
+                        tag + " norm expected non-null cache");
                 if (cache) {
                   const Call cgot =
                       run_lpmf_kernel(op, y, rin, dm, cache.get());
-                  check(same_call(cgot, want, act),
-                        tag + " norm(fast=" + std::to_string(fast) +
-                            ") got=" + show(cgot) + " want=" + show(want));
+                  check(
+                      same_call(cgot, want, act),
+                      tag + " norm got=" + show(cgot) + " want=" + show(want));
                 }
               }
             }
@@ -1069,19 +1068,17 @@ void test_lpmfs() {
             if (!propto) {
               std::vector<int64_t> ilens;
               for (const auto& rv : rin) ilens.push_back((int64_t)rv.size());
-              for (bool fast : {false, true}) {
-                auto cache = build_lpmf_norm_cache(op, dm.byte(), ilens.data(),
-                                                   kR, 1, idata.data(),
-                                                   (int64_t)idata.size(), fast);
-                check(cache != nullptr,
-                      tag + " norm(fast=" + std::to_string(fast) +
-                          ") expected non-null cache");
+              {
+                auto cache =
+                    build_lpmf_norm_cache(op, dm.byte(), ilens.data(), kR, 1,
+                                          idata.data(), (int64_t)idata.size());
+                check(cache != nullptr, tag + " norm expected non-null cache");
                 if (cache) {
                   const Call cgot =
                       run_lpmf_kernel(op, idata, rin, dm, cache.get());
-                  check(same_call(cgot, want, act),
-                        tag + " norm(fast=" + std::to_string(fast) +
-                            ") got=" + show(cgot) + " want=" + show(want));
+                  check(
+                      same_call(cgot, want, act),
+                      tag + " norm got=" + show(cgot) + " want=" + show(want));
                 }
               }
             }
@@ -1205,7 +1202,7 @@ void test_lpmfs() {
       const int64_t ilen1[1] = {1};
       auto cache_pos = build_lpmf_norm_cache(
           OP_BINOMIAL_LOGIT_LPMF, DensityMode{1, false, false}.byte(), ilen1, 1,
-          1, id_pos.data(), (int64_t)id_pos.size(), false);
+          1, id_pos.data(), (int64_t)id_pos.size());
       check(cache_pos != nullptr, "binomial_logit pos-tail cache created");
       for (const LpmfNormCache* cptr :
            std::vector<const LpmfNormCache*>{nullptr, cache_pos.get()}) {
@@ -1350,13 +1347,13 @@ void test_lpmfs() {
 
       auto cache_p_sc =
           build_lpmf_norm_cache(OP_BINOMIAL_LPMF, dm.byte(), ilen1, 1, 1,
-                                id_big.data(), (int64_t)id_big.size(), false);
+                                id_big.data(), (int64_t)id_big.size());
       auto cache_p_vec =
           build_lpmf_norm_cache(OP_BINOMIAL_LPMF, dm.byte(), ilenN, 1, 1,
-                                id_big.data(), (int64_t)id_big.size(), false);
+                                id_big.data(), (int64_t)id_big.size());
       auto cache_l_sc =
           build_lpmf_norm_cache(OP_BINOMIAL_LOGIT_LPMF, dm.byte(), ilen1, 1, 1,
-                                id_big.data(), (int64_t)id_big.size(), false);
+                                id_big.data(), (int64_t)id_big.size());
       check(cache_p_sc != nullptr && cache_p_vec != nullptr &&
                 cache_l_sc != nullptr,
             "binomial cancellation caches created");

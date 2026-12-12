@@ -2,7 +2,7 @@
 """Score the true values of tests/ulp_ledger.json, and refresh them.
 
   tools/hp/ledger_accuracy.py [HP_DIR] [--check BIN] [--only MODEL ...]
-      [--switch NAME ...] [--fast-math] [--json OUT]
+      [--switch NAME ...] [--json OUT]
       [--census] [--write-true-values] [--add-true-values]
 
 With no mode, the script runs stanli_check at the points of each entry in
@@ -56,14 +56,12 @@ import metrics  # noqa: E402
 from common import REPO, load_case, v  # noqa: E402
 
 
-def run(check, stan, dj, pt, env_extra, fast):
+def run(check, stan, dj, pt, env_extra):
     """lp and gradient, followed by {column: value} of the write_array row
     (None if it failed), or None if the run failed."""
     env = dict(os.environ)
     env.update(env_extra)
     cmd = [check, str(stan), str(dj), "--point", str(pt), "--wa-values"]
-    if fast:
-        cmd.append("--fast-math")
     p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
     got = v.parse_status(p.stdout)
     if not got or got[0] != "OK":
@@ -412,7 +410,7 @@ def score_entries(a, truth_values, configs, refs, tmp):
             continue
         stan, dj, ref = load_case(model, tmp, refs)
         pts = sorted({int(p) for e in truth_values[model].values() for p in e["points"]})
-        got = {name: {p: run(a.check, stan, dj, p, env, a.fast_math) for p in pts}
+        got = {name: {p: run(a.check, stan, dj, p, env) for p in pts}
                for name, env in configs}
         for lab, entry in sorted(truth_values[model].items()):
             row = {"model": model, "label": lab,
@@ -446,7 +444,7 @@ def census(a, configs, refs, tmp):
             rv = [float(x) for x in rp["values"]]
             S = max([abs(x) for x in rv[1:] if math.isfinite(x)] or [0])
             for name, env in configs:
-                gv = run(a.check, stan, dj, p, env, a.fast_math)
+                gv = run(a.check, stan, dj, p, env)
                 for i in range(len(rv)):
                     r = score(p, i, abs(rv[0]) if i == 0 else S, rv, gv, hpt)
                     if r is None:
@@ -469,7 +467,6 @@ def main():
     ap.add_argument("--ledger", default=str(REPO / "tests" / "ulp_ledger.json"))
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--switch", nargs="*", default=[])
-    ap.add_argument("--fast-math", action="store_true")
     ap.add_argument("--census", action="store_true",
                     help="score every value of the --only models at every point and count, per "
                          "configuration, how often stanli is closer to the truth than CmdStan")

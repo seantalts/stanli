@@ -79,10 +79,6 @@ directory when you use `code`). `sample_cstan()` and `cstan_model()` take
 `include_paths` too. The model keeps the included code after it compiles, so
 later sampling does not read those files again.
 
-`stanli_model(..., fast_math = TRUE)` turns on
-[fast mode](../docs/fast-mode.md). Gradients are faster, and results can
-differ from the default in the last bits.
-
 ## Sampling and diagnostics
 
 Chains run in parallel by default. Each chain has its own executor and
@@ -422,7 +418,7 @@ model, so `log_prob()` and the other model methods do not work on it.
 stanli_install(); stanli_available(); stanli_runtime_path()
 
 m <- stanli_model(file = NULL, code = NULL, data = NULL, mir = NULL, seed = 1,
-                  threads_per_chain = 1, include_paths = NULL, fast_math = FALSE,
+                  threads_per_chain = 1, include_paths = NULL,
                   allow_interpreter = TRUE)
 stanli_check_syntax(code)
 log_prob_grad(m, q)                 # log density and gradient

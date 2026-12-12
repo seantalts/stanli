@@ -25,7 +25,6 @@ function makeMockWasm(overrides = {}) {
   let nextFn = 1;
   let constrainCalls = 0;
   let lastModelOptsSeed = null;
-  let lastModelOptsFastMath = null;
 
   const alloc = (bytes) => {
     const n = Math.max(8, Number(bytes));
@@ -48,13 +47,12 @@ function makeMockWasm(overrides = {}) {
   };
 
   const layouts = [
-    ["stanli_model_opts", "seed", 0, 4, 28],
-    ["stanli_model_opts", "threads_per_chain", 4, 4, 28],
-    ["stanli_model_opts", "fast_math", 8, 4, 28],
-    ["stanli_model_opts", "allow_interpreter", 12, 4, 28],
-    ["stanli_model_opts", "execution_report", 16, 4, 28],
-    ["stanli_model_opts", "parallel_write_array", 20, 4, 28],
-    ["stanli_model_opts", "parallel_blas", 24, 4, 28],
+    ["stanli_model_opts", "seed", 0, 4, 24],
+    ["stanli_model_opts", "threads_per_chain", 4, 4, 24],
+    ["stanli_model_opts", "allow_interpreter", 8, 4, 24],
+    ["stanli_model_opts", "execution_report", 12, 4, 24],
+    ["stanli_model_opts", "parallel_write_array", 16, 4, 24],
+    ["stanli_model_opts", "parallel_blas", 20, 4, 24],
   ];
   // Static layout table in low memory (not tracked in liveAllocs).
   const allocStatic = (bytes) => {
@@ -109,7 +107,6 @@ function makeMockWasm(overrides = {}) {
     },
     _stanli_model_new_with_opts: (_mir, _data, optsPtr, errPtr, errLen) => {
       lastModelOptsSeed = new Uint32Array(buf, optsPtr, 1)[0];
-      lastModelOptsFastMath = new Int32Array(buf, optsPtr + 8, 1)[0];
       if (overrides.failModelNew) {
         writeCString(errPtr, "bad data json", errLen);
         return 0;
@@ -182,7 +179,7 @@ function makeMockWasm(overrides = {}) {
       assert.equal(liveModels.size, 0, label + ": leaked models: " + liveModels.size);
       assert.equal(liveFns.size, 0, label + ": leaked functions: " + liveFns.size);
     },
-    stats: () => ({ constrainCalls, lastModelOptsSeed, lastModelOptsFastMath }),
+    stats: () => ({ constrainCalls, lastModelOptsSeed }),
   };
 }
 
@@ -210,12 +207,11 @@ async function runWorker(overrides, req) {
   // 1. Model creation error must free errPtr/optsPtr/mirPtr/dataPtr.
   {
     const { final, mock } = await runWorker({ failModelNew: true }, {
-      mir: "STANLI5:dummy", dataJson: "{}", seed: 42, fastMath: true,
+      mir: "STANLI5:dummy", dataJson: "{}", seed: 42,
       warmup: 2, samples: 4, sampler: "walnuts",
     });
     assert.match(final.error, /bad data json/);
     assert.equal(mock.stats().lastModelOptsSeed, 42);
-    assert.equal(mock.stats().lastModelOptsFastMath, 1);
     mock.assertClean("failModelNew");
   }
 

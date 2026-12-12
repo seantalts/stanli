@@ -1,7 +1,7 @@
 open Conversion
 open Js_of_ocaml
 
-let compile_portable ~model_only ~fast_math name code includes filename :
+let compile_portable ~model_only name code includes filename :
     stancReturn Js.t =
   let includes, include_reader_warnings = get_includes_lenient includes in
   let flags =
@@ -16,7 +16,7 @@ let compile_portable ~model_only ~fast_math name code includes filename :
       wrap_error ~color_output:false ~warnings:include_reader_warnings message
   | Ok {name; code; driver_flags; color_output} ->
       let compilation =
-        Stanli_pipeline.compile_portable ~model_only ~fast_math ~model_name:name code
+        Stanli_pipeline.compile_portable ~model_only ~model_name:name code
           ~include_source:driver_flags.include_source in
       let warnings = include_reader_warnings @ compilation.warnings in
       let printed_filename = driver_flags.filename_in_msg in
@@ -43,11 +43,8 @@ let () =
     (Js.Unsafe.callback dump_stan_math_signatures);
   Js.export "dump_stan_math_distributions"
     (Js.Unsafe.callback dump_stan_math_distributions);
-  let export_portable js_name ~model_only ~fast_math =
+  let export_portable js_name ~model_only =
     Js.export js_name
-      (Js.Unsafe.callback_with_arity 4
-         (compile_portable ~model_only ~fast_math)) in
-  export_portable "stanli_compile" ~model_only:false ~fast_math:false;
-  export_portable "stanli_compile_model" ~model_only:true ~fast_math:false;
-  export_portable "stanli_compile_fast" ~model_only:false ~fast_math:true;
-  export_portable "stanli_compile_model_fast" ~model_only:true ~fast_math:true
+      (Js.Unsafe.callback_with_arity 4 (compile_portable ~model_only)) in
+  export_portable "stanli_compile" ~model_only:false;
+  export_portable "stanli_compile_model" ~model_only:true

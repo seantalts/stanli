@@ -32,7 +32,6 @@ pub const ERR_RELOC: i32 = define("STANLI_JIT_ERR_RELOC") as i32;
 pub const ERR_UNSUPPORTED: i32 = define("STANLI_JIT_ERR_UNSUPPORTED") as i32;
 pub const ERR_INTERNAL: i32 = define("STANLI_JIT_ERR_INTERNAL") as i32;
 
-pub const FLAG_FAST_MODE: u32 = define("STANLI_JIT_FLAG_FAST_MODE") as u32;
 pub const FLAG_VECTORIZE: u32 = define("STANLI_JIT_FLAG_VECTORIZE") as u32;
 pub const FLAG_VERIFY_IR: u32 = define("STANLI_JIT_FLAG_VERIFY_IR") as u32;
 

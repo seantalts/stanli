@@ -503,13 +503,9 @@ void binomial_vector_fwd(KernelCtx& ctx) {
   thread_local std::vector<double> values;  // kept between calls
   if (static_cast<int64_t>(values.size()) < len)
     values.resize(static_cast<size_t>(len));
-  const bool use_fast_sum =
-      !density_mode(ctx).propto && norm != nullptr && norm->fast_mode;
   const bool active =
-      binomial_terms<Logit>(ctx, len, values.data(), ctx.scratch, use_fast_sum);
-  double total = pairwise_sum(values.data(), len);
-  if (use_fast_sum && len > 0) total += norm->sum;
-  ctx.out.data[0] = total;
+      binomial_terms<Logit>(ctx, len, values.data(), ctx.scratch, false);
+  ctx.out.data[0] = pairwise_sum(values.data(), len);
   if (active) ctx.scratch[len] = 1.0;
 }
 
@@ -573,7 +569,6 @@ void binomial_scalar_fwd(KernelCtx& ctx, const IntGroups& groups,
     return;
   }
   const int64_t len = std::max(g1.count, g2.count);
-  const bool use_fast_sum = !propto && norm != nullptr && norm->fast_mode;
   const auto coef_at = [&](int64_t i, int Ni, int ni) -> double {
     if (propto) return 0.0;
     return norm != nullptr ? norm->per_elem[static_cast<size_t>(i)]
@@ -596,8 +591,6 @@ void binomial_scalar_fwd(KernelCtx& ctx, const IntGroups& groups,
       // observations are all-failure or all-success, so aggregating counts
       // preserves representable sums even when per-observation terms underflow.
       logp = binomial_logit_lik(sum_n, sum_fail, t, la, lb);
-    } else if (use_fast_sum) {
-      logp = norm->sum + binomial_logit_lik(sum_n, sum_fail, t, la, lb);
     } else if (len == 1) {
       const int ni = g1.at(0), Ni = g2.at(0);
       logp = coef_at(0, Ni, ni) +
@@ -641,8 +634,6 @@ void binomial_scalar_fwd(KernelCtx& ctx, const IntGroups& groups,
     double logp = 0.0;
     if (propto) {
       logp = sum_lik();
-    } else if (use_fast_sum) {
-      logp = norm->sum + sum_lik();
     } else if (len == 1) {
       logp = elem_term(0);
     } else {
