@@ -273,6 +273,14 @@ struct UserLists {
   }
 };
 
+struct ConstBoundsSummary {
+  bool valid = false;
+  double lo = INFINITY;
+  double hi = -INFINITY;
+  bool all_finite = false;
+  bool no_nan = false;
+};
+
 struct FnInfo {
   vector<OpId> def_op;
   vector<RegionId> def_region;
@@ -286,6 +294,7 @@ struct FnInfo {
   vector<uint32_t> op_pos;
   vector<RegionId> regions;
   vector<OpId> ops;  // pre-order
+  mutable std::unordered_map<uint32_t, ConstBoundsSummary> const_bounds;
 
   OpId def(ValueId v) const {
     return v.v < def_op.size() ? def_op[v.v] : OpId{};
@@ -814,19 +823,200 @@ bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
                     bool is_lower, double bound, bool strict = false,
                     int depth = 0);
 
+// Returns known element data for a Const or a data Arg backed by m.data_pool.
+const double* const_or_data_ptr(const Module& m, const FnInfo& I, ValueId v) {
+  if (const double* p = const_data(m, I, v)) return p;
+  if (m.data_pool.empty()) return nullptr;
+  const OpId d = I.def(v);
+  if (!d.valid()) return nullptr;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Arg &&
+      (int64_t)op.aux + len(m, v) <= (int64_t)m.data_pool.size())
+    return m.data_pool.data() + op.aux;
+  return nullptr;
+}
+
+bool const_min_max(const Module& m, const FnInfo& I, ValueId v, double* lo_out,
+                   double* hi_out, bool* all_finite_out, bool* no_nan_out) {
+  for (int hop = 0; hop < 4; ++hop) {
+    const OpId d = I.def(v);
+    if (!d.valid()) break;
+    const Op op = m.op(d);
+    if ((op.kind == OpKind::Broadcast || op.kind == OpKind::Reshape ||
+         op.kind == OpKind::Copy) &&
+        op.n_in >= 1) {
+      v = m.in(op, 0);
+      continue;
+    }
+    break;
+  }
+  auto it = I.const_bounds.find(v.v);
+  if (it == I.const_bounds.end()) {
+    ConstBoundsSummary entry;
+    const double* p = const_or_data_ptr(m, I, v);
+    const int64_t n = len(m, v);
+    if (p && n > 0) {
+      entry.valid = true;
+      entry.all_finite = true;
+      entry.no_nan = true;
+      for (int64_t k = 0; k < n; ++k) {
+        if (std::isnan(p[k])) {
+          entry.no_nan = false;
+          entry.all_finite = false;
+        } else {
+          if (!std::isfinite(p[k])) entry.all_finite = false;
+          if (p[k] < entry.lo) entry.lo = p[k];
+          if (p[k] > entry.hi) entry.hi = p[k];
+        }
+      }
+    }
+    it = I.const_bounds.emplace(v.v, entry).first;
+  }
+  if (!it->second.valid) return false;
+  if (lo_out) *lo_out = it->second.lo;
+  if (hi_out) *hi_out = it->second.hi;
+  if (all_finite_out) *all_finite_out = it->second.all_finite;
+  if (no_nan_out) *no_nan_out = it->second.no_nan;
+  return true;
+}
+
+// Helpers that unify scalar Binary/Unary ops with their vectorized CallKernel
+// counterparts (OP_ADD, OP_SUB, OP_MUL, OP_NEG) so bound/prop/leaf analyses
+// work identically on scalar and vectorized StanLIR IR.
+bool is_kernel_fwd(const Module& m, const Op& op, ValueId v,
+                   uint16_t* opc_out) {
+  if (op.kind != OpKind::CallKernel ||
+      (KernelCall)op.sub != KernelCall::Forward || op.aux >= m.sites.size() ||
+      op.n_out < 1 || m.out(op, 0) != v)
+    return false;
+  if (opc_out) *opc_out = m.sites[op.aux].opcode;
+  return true;
+}
+
+bool match_neg_op(const Module& m, const Op& op, ValueId v, ValueId* a_out) {
+  if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Neg &&
+      op.n_in == 1) {
+    *a_out = m.in(op, 0);
+    return true;
+  }
+  uint16_t opc = 0;
+  if (is_kernel_fwd(m, op, v, &opc) && opc == OP_NEG && op.n_in == 1) {
+    *a_out = m.in(op, 0);
+    return true;
+  }
+  return false;
+}
+
+bool match_add_op(const Module& m, const Op& op, ValueId v, ValueId* a_out,
+                  ValueId* b_out) {
+  if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
+      op.n_in == 2) {
+    *a_out = m.in(op, 0);
+    *b_out = m.in(op, 1);
+    return true;
+  }
+  uint16_t opc = 0;
+  if (is_kernel_fwd(m, op, v, &opc) && opc == OP_ADD && op.n_in == 2) {
+    *a_out = m.in(op, 0);
+    *b_out = m.in(op, 1);
+    return true;
+  }
+  return false;
+}
+
+bool match_sub_op(const Module& m, const Op& op, ValueId v, ValueId* a_out,
+                  ValueId* b_out) {
+  if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Sub &&
+      op.n_in == 2) {
+    *a_out = m.in(op, 0);
+    *b_out = m.in(op, 1);
+    return true;
+  }
+  uint16_t opc = 0;
+  if (is_kernel_fwd(m, op, v, &opc) && opc == OP_SUB && op.n_in == 2) {
+    *a_out = m.in(op, 0);
+    *b_out = m.in(op, 1);
+    return true;
+  }
+  return false;
+}
+
+bool match_mul_op(const Module& m, const Op& op, ValueId v, ValueId* a_out,
+                  ValueId* b_out) {
+  if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Mul &&
+      op.n_in == 2) {
+    *a_out = m.in(op, 0);
+    *b_out = m.in(op, 1);
+    return true;
+  }
+  uint16_t opc = 0;
+  if (is_kernel_fwd(m, op, v, &opc) && opc == OP_MUL && op.n_in == 2) {
+    *a_out = m.in(op, 0);
+    *b_out = m.in(op, 1);
+    return true;
+  }
+  return false;
+}
+
+// Matches `1.0 - p` (either Sub/OP_SUB(1.0, p) or Add/OP_ADD(1.0, Neg(p))).
+ValueId match_one_minus(const Module& m, const FnInfo& I, ValueId v) {
+  const OpId d = I.def(v);
+  if (!d.valid()) return ValueId{};
+  const Op op = m.op(d);
+  auto is_one = [&](ValueId c) {
+    double lo = 0.0, hi = 0.0;
+    bool fin = false, nn = false;
+    return const_min_max(m, I, c, &lo, &hi, &fin, &nn) && fin && lo == 1.0 &&
+           hi == 1.0;
+  };
+  ValueId a{}, b{};
+  if (match_sub_op(m, op, v, &a, &b) && is_one(a)) return b;
+  if (match_add_op(m, op, v, &a, &b)) {
+    for (int side = 0; side < 2; ++side) {
+      if (!is_one(side == 0 ? a : b)) continue;
+      const ValueId other = side == 0 ? b : a;
+      const OpId od = I.def(other);
+      if (!od.valid()) continue;
+      ValueId inner{};
+      if (match_neg_op(m, m.op(od), other, &inner)) return inner;
+    }
+  }
+  return ValueId{};
+}
+
+// Matches `v = p * c` (or `c * p`) where `c` is a finite constant in [0, 1].
+bool match_mul_unit_const(const Module& m, const FnInfo& I, ValueId v,
+                          ValueId* var_out) {
+  const OpId d = I.def(v);
+  if (!d.valid()) return false;
+  const Op op = m.op(d);
+  ValueId a{}, b{};
+  if (!match_mul_op(m, op, v, &a, &b)) return false;
+  ValueId ops[2] = {a, b};
+  for (int side = 0; side < 2; ++side) {
+    double lo = 0.0, hi = 0.0;
+    bool all_fin = false, no_nan = false;
+    if (const_min_max(m, I, ops[side], &lo, &hi, &all_fin, &no_nan) &&
+        all_fin && lo >= 0.0 && hi <= 1.0) {
+      *var_out = ops[1 - side];
+      return true;
+    }
+  }
+  return false;
+}
+
 bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
                            ValueId v, bool is_lower, double bound,
                            bool strict = false, int depth = 0) {
-  if (depth > 6) return false;
-  if (const double* p = const_data(m, I, v)) {
-    const int64_t n = len(m, v);
-    for (int64_t k = 0; k < n; ++k) {
-      if (std::isnan(p[k])) return false;
-      if (is_lower ? (strict ? !(p[k] > bound) : !(p[k] >= bound))
-                   : (strict ? !(p[k] < bound) : !(p[k] <= bound)))
-        return false;
+  if (depth > 8) return false;
+  {
+    double lo = 0.0, hi = 0.0;
+    bool all_fin = false, no_nan = false;
+    if (const_min_max(m, I, v, &lo, &hi, &all_fin, &no_nan)) {
+      if (!no_nan) return false;
+      return is_lower ? (strict ? (lo > bound) : (lo >= bound))
+                      : (strict ? (hi < bound) : (hi <= bound));
     }
-    return true;
   }
   const OpId d = I.def(v);
   if (!d.valid()) return false;
@@ -874,45 +1064,104 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
         return false;
     }
   }
+  {
+    ValueId a{}, b{};
+    if (match_neg_op(m, op, v, &a))
+      return prove_bound_at(m, I, at_oi, a, !is_lower, -bound, strict,
+                            depth + 1);
+    if (match_add_op(m, op, v, &a, &b)) {
+      // Do not propagate strict=true for nonzero bound (e.g. 1e308 + 2 rounds
+      // back to 1e308). For bound == 0.0, a > 0 && b >= 0 => a + b >= a > 0.0.
+      if ((!strict || bound == 0.0) &&
+          ((prove_bound_at(m, I, at_oi, a, is_lower, bound, strict,
+                           depth + 1) &&
+            prove_bound_at(m, I, at_oi, b, is_lower, 0.0, false, depth + 1)) ||
+           (prove_bound_at(m, I, at_oi, a, is_lower, 0.0, false, depth + 1) &&
+            prove_bound_at(m, I, at_oi, b, is_lower, bound, strict,
+                           depth + 1))))
+        return true;
+      // Convex combination p * c1 + (1 - p) * c2 with p in [0, 1] and
+      // c1, c2 finite constants in [0, 1] stays in [0, 1] in IEEE-754.
+      if ((is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||
+          (!is_lower && (strict ? bound > 1.0 : bound >= 1.0))) {
+        ValueId va{}, vb{};
+        if (match_mul_unit_const(m, I, a, &va) &&
+            match_mul_unit_const(m, I, b, &vb)) {
+          ValueId p{};
+          if (match_one_minus(m, I, vb) == va)
+            p = va;
+          else if (match_one_minus(m, I, va) == vb)
+            p = vb;
+          if (p.valid() &&
+              prove_bound_at(m, I, at_oi, p, true, 0.0, false, depth + 1) &&
+              prove_bound_at(m, I, at_oi, p, false, 1.0, false, depth + 1))
+            return true;
+        }
+      }
+      return false;
+    }
+    if (match_sub_op(m, op, v, &a, &b)) {
+      // Do not propagate strict=true for nonzero bound (e.g. 1e308 - (-2)
+      // rounds back to 1e308). For bound == 0.0, x > y => fl(x - y) > 0.0.
+      if (strict && bound != 0.0) return false;
+      double lo = 0.0, hi = 0.0;
+      bool all_fin = false, no_nan = false;
+      if (const_min_max(m, I, a, &lo, &hi, &all_fin, &no_nan) && all_fin) {
+        if (is_lower) {
+          const double target = lo - bound;
+          if (std::isfinite(target) && (lo - target >= bound))
+            return prove_bound_at(m, I, at_oi, b, /*is_lower=*/false, target,
+                                  strict, depth + 1);
+        } else {
+          const double target = hi - bound;
+          if (std::isfinite(target) && (hi - target <= bound))
+            return prove_bound_at(m, I, at_oi, b, /*is_lower=*/true, target,
+                                  strict, depth + 1);
+        }
+      }
+      if (const_min_max(m, I, b, &lo, &hi, &all_fin, &no_nan) && all_fin &&
+          bound == 0.0) {
+        if (is_lower)
+          return prove_bound_at(m, I, at_oi, a, true, hi, strict, depth + 1);
+        return prove_bound_at(m, I, at_oi, a, false, lo, strict, depth + 1);
+      }
+      return false;
+    }
+    if (match_mul_op(m, op, v, &a, &b)) {
+      // Never strict > 0.0 due to underflow/zero.
+      if (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) {
+        if ((prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
+             prove_bound_at(m, I, at_oi, b, true, 0.0, false, depth + 1)) ||
+            (prove_bound_at(m, I, at_oi, a, false, 0.0, false, depth + 1) &&
+             prove_bound_at(m, I, at_oi, b, false, 0.0, false, depth + 1)))
+          return true;
+      }
+      if (!is_lower && (strict ? bound > 1.0 : bound >= 1.0)) {
+        // Product of two values in [0, 1] is <= 1.0.
+        if (prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
+            prove_bound_at(m, I, at_oi, a, false, 1.0, false, depth + 1) &&
+            prove_bound_at(m, I, at_oi, b, true, 0.0, false, depth + 1) &&
+            prove_bound_at(m, I, at_oi, b, false, 1.0, false, depth + 1))
+          return true;
+      }
+      return false;
+    }
+  }
   if (op.kind == OpKind::Binary && op.n_in == 2) {
     const ValueId a = m.in(op, 0), b = m.in(op, 1);
-    switch ((BinaryOp)op.sub) {
-      case BinaryOp::Add:
-        return (prove_bound_at(m, I, at_oi, a, is_lower, bound, strict,
-                               depth + 1) &&
-                prove_bound_at(m, I, at_oi, b, is_lower, 0.0, false,
+    if ((BinaryOp)op.sub == BinaryOp::Div) {
+      // Denominator MUST be strictly > 0 or strictly < 0 to exclude -0.0
+      // (e.g. square(x) / sqrt(-0.0) == -Inf!).
+      if (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) {
+        return (prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
+                prove_bound_at(m, I, at_oi, b, true, 0.0, /*strict=*/true,
                                depth + 1)) ||
-               (prove_bound_at(m, I, at_oi, a, is_lower, 0.0, false,
-                               depth + 1) &&
-                prove_bound_at(m, I, at_oi, b, is_lower, bound, strict,
+               (prove_bound_at(m, I, at_oi, a, false, 0.0, false, depth + 1) &&
+                prove_bound_at(m, I, at_oi, b, false, 0.0, /*strict=*/true,
                                depth + 1));
-      case BinaryOp::Mul:
-        // Never strict > 0.0 due to underflow/zero.
-        if (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) {
-          return (prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
-                  prove_bound_at(m, I, at_oi, b, true, 0.0, false,
-                                 depth + 1)) ||
-                 (prove_bound_at(m, I, at_oi, a, false, 0.0, false,
-                                 depth + 1) &&
-                  prove_bound_at(m, I, at_oi, b, false, 0.0, false, depth + 1));
-        }
-        return false;
-      case BinaryOp::Div:
-        // Denominator MUST be strictly > 0 or strictly < 0 to exclude -0.0
-        // (e.g. square(x) / sqrt(-0.0) == -Inf!).
-        if (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) {
-          return (prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
-                  prove_bound_at(m, I, at_oi, b, true, 0.0, /*strict=*/true,
-                                 depth + 1)) ||
-                 (prove_bound_at(m, I, at_oi, a, false, 0.0, false,
-                                 depth + 1) &&
-                  prove_bound_at(m, I, at_oi, b, false, 0.0, /*strict=*/true,
-                                 depth + 1));
-        }
-        return false;
-      default:
-        return false;
+      }
     }
+    return false;
   }
   if (op.kind == OpKind::Select && op.n_in == 3) {
     return prove_bound_at(m, I, at_oi, m.in(op, 1), is_lower, bound, strict,
@@ -925,22 +1174,78 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
     return prove_bound_at(m, I, at_oi, m.in(op, 0), is_lower, bound, strict,
                           depth + 1);
   }
-  if (op.kind == OpKind::Extract && op.n_in >= 2) {
-    return value_satisfies_bound(m, I, at_oi, m.in(op, 0), is_lower, bound,
-                                 strict, depth + 1);
+  if ((op.kind == OpKind::Extract && op.n_in >= 2) ||
+      (op.kind == OpKind::Gather && op.n_in >= 2) ||
+      ((op.kind == OpKind::Reshape || op.kind == OpKind::Broadcast ||
+        op.kind == OpKind::Copy) &&
+       op.n_in >= 1)) {
+    return prove_bound_at(m, I, at_oi, m.in(op, 0), is_lower, bound, strict,
+                          depth + 1);
   }
-  if (op.kind == OpKind::CallKernel && op.aux < m.sites.size()) {
+  if (op.kind == OpKind::Insert && op.n_in >= 3) {
+    return prove_bound_at(m, I, at_oi, m.in(op, 0), is_lower, bound, strict,
+                          depth + 1) &&
+           prove_bound_at(m, I, at_oi, m.in(op, op.n_in - 1), is_lower, bound,
+                          strict, depth + 1);
+  }
+  if (op.kind == OpKind::CallKernel &&
+      (KernelCall)op.sub == KernelCall::Forward && op.aux < m.sites.size() &&
+      op.n_out >= 1 && m.out(op, 0) == v) {
     switch (m.sites[op.aux].opcode) {
+      case OP_GATHER:
+        return op.n_in >= 1 &&
+               prove_bound_at(m, I, at_oi, m.in(op, 0), is_lower, bound, strict,
+                              depth + 1);
       case OP_INV_LOGIT:
+      case OP_PHI:
+      case OP_PHI_APPROX:
+      case OP_CONSTRAIN_SIMPLEX:
+      case OP_CONSTRAIN_STOCHASTIC_COLUMN:
+      case OP_CONSTRAIN_STOCHASTIC_ROW:
         return (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||
                (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
       case OP_EXPV:
       case OP_SQUARE:
       case OP_SQRT:
+      case OP_CONSTRAIN_POS_ORDERED:
         return is_lower && (strict ? bound < 0.0 : bound <= 0.0);
       case OP_TANHV:
+      case OP_CONSTRAIN_CHOL_CORR:
         return (is_lower && (strict ? bound < -1.0 : bound <= -1.0)) ||
                (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
+      case OP_CONSTRAIN_LOWER:
+        // exp(x) + lb: exp(-1000) == 0.0, so non-strict >= lb only.
+        if (is_lower && op.n_in >= 2) {
+          double lo = 0.0, hi = 0.0;
+          bool all_fin = false, no_nan = false;
+          if (const_min_max(m, I, m.in(op, 1), &lo, &hi, &all_fin, &no_nan) &&
+              all_fin)
+            return strict ? bound < lo : bound <= lo;
+        }
+        return false;
+      case OP_CONSTRAIN_UPPER:
+        if (!is_lower && op.n_in >= 2) {
+          double lo = 0.0, hi = 0.0;
+          bool all_fin = false, no_nan = false;
+          if (const_min_max(m, I, m.in(op, 1), &lo, &hi, &all_fin, &no_nan) &&
+              all_fin)
+            return strict ? bound > hi : bound >= hi;
+        }
+        return false;
+      case OP_CONSTRAIN_LU:
+        if (op.n_in >= 3) {
+          double lo = 0.0, hi = 0.0;
+          bool all_fin = false, no_nan = false;
+          if (is_lower &&
+              const_min_max(m, I, m.in(op, 1), &lo, &hi, &all_fin, &no_nan) &&
+              all_fin)
+            return strict ? bound < lo : bound <= lo;
+          if (!is_lower &&
+              const_min_max(m, I, m.in(op, 2), &lo, &hi, &all_fin, &no_nan) &&
+              all_fin)
+            return strict ? bound > hi : bound >= hi;
+        }
+        return false;
       default:
         return false;
     }
@@ -1217,17 +1522,86 @@ bool for_reject_guard_implies_bound(const Module& m, const FnInfo& I,
   return false;
 }
 
+// Returns true only if a Forward CallKernel density site is statically
+// non-empty and guaranteed to execute its Stan Math domain checks rather than
+// early-returning on zero-size or propto-with-no-active-args.
+bool density_kernel_always_checks(const Module& m, const Op& g) {
+  if (g.kind != OpKind::CallKernel ||
+      (KernelCall)g.sub != KernelCall::Forward || g.aux >= m.sites.size())
+    return false;
+  const KernelSite& site = m.sites[g.aux];
+  if (site.dyn_lengths != 0 || site.dyn_extent_in >= 0 || site.out_len <= 0)
+    return false;
+  for (int k = 0; k < site.n_in; ++k) {
+    if (k >= (int)site.in_len.size() || site.in_len[(size_t)k] <= 0)
+      return false;
+  }
+  const DensityMode dm = DensityMode::of(site.variant);
+  if (dm.propto && dm.active == 0) return false;
+  return true;
+}
+
+// Checks whether a dominating Forward CallKernel density op `g` already
+// validated a bound on `x` (either directly as an operand, or via
+// Extract/Gather of that operand).
+bool call_kernel_implies_bound(const Module& m, const FnInfo& I, const Op& g,
+                               ValueId x, bool is_lower, double bound,
+                               bool strict) {
+  if (!density_kernel_always_checks(m, g)) return false;
+  if (!is_lower) return false;
+  auto matches_arg = [&](int k) -> bool {
+    if (k >= g.n_in) return false;
+    const ValueId a = m.in(g, k);
+    if (a == x) return true;
+    const OpId xd = I.def(x);
+    if (xd.valid()) {
+      const Op xop = m.op(xd);
+      if ((xop.kind == OpKind::Extract || xop.kind == OpKind::Gather) &&
+          xop.n_in >= 2 && m.in(xop, 0) == a)
+        return true;
+    }
+    return false;
+  };
+  const bool want_pos = bound <= 0.0;
+  const bool want_nonneg = strict ? bound < 0.0 : bound <= 0.0;
+  switch (m.sites[g.aux].opcode) {
+    case OP_NORMAL_LPDF:
+    case OP_CAUCHY_LPDF:
+      return want_pos && matches_arg(2);
+    case OP_STUDENT_T_LPDF:
+      return want_pos && (matches_arg(1) || matches_arg(3));
+    case OP_EXPONENTIAL_LPDF:
+      return (want_nonneg && matches_arg(0)) || (want_pos && matches_arg(1));
+    case OP_GAMMA_LPDF:
+      // gamma_lpdf runs check_positive_finite on y, alpha, beta.
+      return want_pos && (matches_arg(0) || matches_arg(1) || matches_arg(2));
+    case OP_INV_GAMMA_LPDF:
+      // inv_gamma_lpdf only runs check_not_nan on y (returns -inf for y <= 0);
+      // alpha and beta are check_positive_finite.
+      return want_pos && (matches_arg(1) || matches_arg(2));
+    case OP_LOGNORMAL_LPDF:
+      return (want_nonneg && matches_arg(0)) || (want_pos && matches_arg(2));
+    case OP_BETA_LPDF:
+      return want_pos && (matches_arg(1) || matches_arg(2));
+    default:
+      return false;
+  }
+}
+
 bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
                     bool is_lower, double bound, bool strict, int depth) {
-  if (depth > 6) return false;
+  if (depth > 8) return false;
   if (value_satisfies_bound(m, I, at_oi, x, is_lower, bound, strict, depth))
     return true;
   RegionId cur_r = I.op_region[at_oi.v];
   uint32_t cur_pos = I.op_pos[at_oi.v];
-  for (int guard = 0; cur_r.valid() && guard < 1 << 16; ++guard) {
+  for (int guard = 0; cur_r.valid() && guard < 16; ++guard) {
     const auto& rops = m.region(cur_r).ops;
-    for (uint32_t p = 0; p < cur_pos && p < rops.size(); ++p) {
-      const Op g = m.op(rops[p]);
+    const uint32_t end_p = std::min<uint32_t>(cur_pos, (uint32_t)rops.size());
+    const uint32_t start_p =
+        (rops.size() > 256 && end_p > 64) ? (end_p - 64) : 0u;
+    for (uint32_t p = end_p; p > start_p; --p) {
+      const Op g = m.op(rops[p - 1]);
       if (g.kind == OpKind::If && g.n_in == 1 && g.n_regions == 2) {
         const ValueId cond = m.in(g, 0);
         if (region_always_rejects(m, g.region_id(0)) &&
@@ -1242,6 +1616,10 @@ bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
       } else if (g.kind == OpKind::For && g.n_out == 0 && g.n_regions == 1 &&
                  for_reject_guard_implies_bound(m, I, g, x, is_lower, bound,
                                                 strict)) {
+        return true;
+      } else if (g.kind == OpKind::CallKernel &&
+                 call_kernel_implies_bound(m, I, g, x, is_lower, bound,
+                                           strict)) {
         return true;
       }
     }
@@ -1264,9 +1642,573 @@ bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Non-NaN and finiteness proofs (orthogonal to non-NaN bound proofs above).
+//
+// `prove_bound_at` proves a bound holds for every non-NaN element of `x`.
+// Folding domain checks (e.g. `x >= 0`, `x != x`, `fabs(x) == +Inf`) also
+// requires knowing whether `x` can be NaN or +/-Inf.
+
+enum class ValProp : uint8_t { NotNan = 0, Finite = 1 };
+
+bool prove_prop_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                   ValProp prop, int depth = 0);
+
+// Matches `fabs(x) == +Inf` (in either operand order).
+bool match_is_inf_cmp(const Module& m, const FnInfo& I, const Op& op,
+                      ValueId* x_out) {
+  if (op.kind != OpKind::Cmp || (CmpOp)op.sub != CmpOp::Eq || op.n_in != 2)
+    return false;
+  for (int side = 0; side < 2; ++side) {
+    const double* cp = const_data(m, I, m.in(op, 1 - side));
+    if (!cp || len(m, m.in(op, 1 - side)) != 1 || !std::isinf(*cp) ||
+        !(*cp > 0.0))
+      continue;
+    const OpId fd = I.def(m.in(op, side));
+    if (!fd.valid()) continue;
+    const Op fop = m.op(fd);
+    if (fop.kind == OpKind::Unary && (UnaryOp)fop.sub == UnaryOp::Fabs &&
+        fop.n_in == 1) {
+      if (x_out) *x_out = m.in(fop, 0);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool cond_implies_not_inf(const Module& m, const FnInfo& I, ValueId cond,
+                          bool want_true, ValueId x, int depth = 0) {
+  if (depth > 8) return false;
+  const OpId d = I.def(cond);
+  if (!d.valid()) return false;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not &&
+      op.n_in == 1)
+    return cond_implies_not_inf(m, I, m.in(op, 0), !want_true, x, depth + 1);
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    const auto bop = (BinaryOp)op.sub;
+    if (bop == BinaryOp::Or && !want_true)
+      return cond_implies_not_inf(m, I, m.in(op, 0), false, x, depth + 1) ||
+             cond_implies_not_inf(m, I, m.in(op, 1), false, x, depth + 1);
+    if (bop == BinaryOp::And && want_true)
+      return cond_implies_not_inf(m, I, m.in(op, 0), true, x, depth + 1) ||
+             cond_implies_not_inf(m, I, m.in(op, 1), true, x, depth + 1);
+  }
+  if (op.kind == OpKind::Cmp && op.n_in == 2) {
+    ValueId ix{};
+    if (!want_true && match_is_inf_cmp(m, I, op, &ix) && ix == x) return true;
+  }
+  return false;
+}
+
+bool cond_implies_prop(const Module& m, const FnInfo& I, ValueId cond,
+                       bool want_true, ValueId x, ValProp prop, int depth = 0) {
+  if (depth > 8) return false;
+  const OpId d = I.def(cond);
+  if (!d.valid()) return false;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not &&
+      op.n_in == 1)
+    return cond_implies_prop(m, I, m.in(op, 0), !want_true, x, prop, depth + 1);
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    const auto bop = (BinaryOp)op.sub;
+    const ValueId a = m.in(op, 0), b = m.in(op, 1);
+    if (bop == BinaryOp::Or && !want_true) {
+      if (cond_implies_prop(m, I, a, false, x, prop, depth + 1) ||
+          cond_implies_prop(m, I, b, false, x, prop, depth + 1))
+        return true;
+      if (prop == ValProp::Finite) {
+        // !(is_inf(x) || isnan(x)) or !(!(x > 0) || is_inf(x)) -> finite(x).
+        if ((cond_implies_not_inf(m, I, a, false, x, depth + 1) &&
+             cond_implies_prop(m, I, b, false, x, ValProp::NotNan,
+                               depth + 1)) ||
+            (cond_implies_not_inf(m, I, b, false, x, depth + 1) &&
+             cond_implies_prop(m, I, a, false, x, ValProp::NotNan, depth + 1)))
+          return true;
+      }
+      return false;
+    }
+    if (bop == BinaryOp::And && want_true) {
+      if (cond_implies_prop(m, I, a, true, x, prop, depth + 1) ||
+          cond_implies_prop(m, I, b, true, x, prop, depth + 1))
+        return true;
+      if (prop == ValProp::Finite) {
+        // Finite lower & upper bounds both true -> finite(x).
+        if (cond_implies_bound(m, I, cond, true, x, true, -1e300, false,
+                               depth + 1) &&
+            cond_implies_bound(m, I, cond, true, x, false, 1e300, false,
+                               depth + 1) &&
+            (cond_implies_prop(m, I, a, true, x, ValProp::NotNan, depth + 1) ||
+             cond_implies_prop(m, I, b, true, x, ValProp::NotNan, depth + 1)))
+          return true;
+      }
+      return false;
+    }
+  }
+  if (op.kind == OpKind::Cmp && op.n_in == 2) {
+    const ValueId lhs = m.in(op, 0), rhs = m.in(op, 1);
+    const CmpOp cmp = (CmpOp)op.sub;
+    // Unwrap short-circuit Select + Eq/Ne(0) patterns from stdlib checks.
+    if (cmp == CmpOp::Eq || cmp == CmpOp::Ne) {
+      const bool is_ne = cmp == CmpOp::Ne;
+      const bool eff_true = is_ne ? want_true : !want_true;
+      auto unwrap_i1 = [&](ValueId w) -> ValueId {
+        const OpId wd = I.def(w);
+        if (!wd.valid()) return ValueId{};
+        const Op wop = m.op(wd);
+        if (wop.kind == OpKind::Cast && (CastOp)wop.sub == CastOp::ToI32 &&
+            wop.n_in == 1 && m.type(m.in(wop, 0)).elem == Elem::I1)
+          return m.in(wop, 0);
+        return ValueId{};
+      };
+      for (int side = 0; side < 2; ++side) {
+        const ValueId val = side == 0 ? lhs : rhs;
+        const ValueId zero = side == 0 ? rhs : lhs;
+        if (!const_all(m, I, zero, 0.0)) continue;
+        if (const ValueId b = unwrap_i1(val); b.valid()) {
+          if (cond_implies_prop(m, I, b, eff_true, x, prop, depth + 1))
+            return true;
+          continue;
+        }
+        const OpId vd = I.def(val);
+        if (!vd.valid()) continue;
+        const Op vop = m.op(vd);
+        if (vop.kind == OpKind::Select && vop.n_in == 3) {
+          const ValueId sc = m.in(vop, 0), st = m.in(vop, 1), sf = m.in(vop, 2);
+          // Short-circuit And: Select(c1, Cast<ToI32>(c2), 0)
+          if (eff_true && const_all(m, I, sf, 0.0)) {
+            if (const ValueId c2 = unwrap_i1(st); c2.valid()) {
+              if (cond_implies_prop(m, I, sc, true, x, prop, depth + 1) ||
+                  cond_implies_prop(m, I, c2, true, x, prop, depth + 1))
+                return true;
+              if (prop == ValProp::Finite &&
+                  cond_implies_bound(m, I, cond, want_true, x, true, -1e300,
+                                     false, depth + 1) &&
+                  cond_implies_bound(m, I, cond, want_true, x, false, 1e300,
+                                     false, depth + 1) &&
+                  (cond_implies_prop(m, I, sc, true, x, ValProp::NotNan,
+                                     depth + 1) ||
+                   cond_implies_prop(m, I, c2, true, x, ValProp::NotNan,
+                                     depth + 1)))
+                return true;
+            }
+          }
+          // Short-circuit Or: Select(c1, 1, Cast<ToI32>(c2))
+          if (!eff_true && const_all(m, I, st, 1.0)) {
+            if (const ValueId c2 = unwrap_i1(sf); c2.valid()) {
+              if (cond_implies_prop(m, I, sc, false, x, prop, depth + 1) ||
+                  cond_implies_prop(m, I, c2, false, x, prop, depth + 1))
+                return true;
+              if (prop == ValProp::Finite &&
+                  ((cond_implies_not_inf(m, I, sc, false, x, depth + 1) &&
+                    cond_implies_prop(m, I, c2, false, x, ValProp::NotNan,
+                                      depth + 1)) ||
+                   (cond_implies_not_inf(m, I, c2, false, x, depth + 1) &&
+                    cond_implies_prop(m, I, sc, false, x, ValProp::NotNan,
+                                      depth + 1))))
+                return true;
+            }
+          }
+        }
+      }
+    }
+    if (prop == ValProp::NotNan) {
+      if (lhs == x && rhs == x) {
+        if (cmp == CmpOp::Ne && !want_true) return true;
+        if (cmp == CmpOp::Eq && want_true) return true;
+      }
+      // Any true ordered comparison `x <cmp> c` (with non-NaN c) implies
+      // !isnan(x).
+      if (want_true &&
+          (cmp == CmpOp::Lt || cmp == CmpOp::Le || cmp == CmpOp::Gt ||
+           cmp == CmpOp::Ge || cmp == CmpOp::Eq)) {
+        const double* cp = nullptr;
+        if (lhs == x && len(m, rhs) == 1)
+          cp = const_data(m, I, rhs);
+        else if (rhs == x && len(m, lhs) == 1)
+          cp = const_data(m, I, lhs);
+        if (cp && !std::isnan(*cp)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool for_or_guard_implies_prop(const Module& m, const FnInfo& I, ValueId cond,
+                               ValueId x, ValProp prop) {
+  const OpId fd = I.def(cond);
+  if (!fd.valid()) return false;
+  const Op fop = m.op(fd);
+  if (fop.kind != OpKind::For || fop.n_out != 1 || fop.n_in != 3 ||
+      fop.n_regions != 1)
+    return false;
+  int64_t lo1 = 0, hi1 = -1;
+  if (!for_bounds(m, I, fop, &lo1, &hi1) || lo1 > hi1) return false;
+  if (!const_all(m, I, m.in(fop, 2), 0.0)) return false;
+  const Region& r1 = m.region(fop.region_id(0));
+  if (r1.args.size() != 2 || r1.ops.empty()) return false;
+  const ValueId iv1 = r1.args[0], acc = r1.args[1];
+  const Op yop = m.op(r1.ops.back());
+  if (yop.kind != OpKind::Yield || yop.n_in != 1) return false;
+  const OpId ord = I.def(m.in(yop, 0));
+  if (!ord.valid()) return false;
+  const Op orop = m.op(ord);
+  if (orop.kind != OpKind::Binary || (BinaryOp)orop.sub != BinaryOp::Or ||
+      orop.n_in != 2)
+    return false;
+  ValueId bad_i{};
+  if (m.in(orop, 0) == acc)
+    bad_i = m.in(orop, 1);
+  else if (m.in(orop, 1) == acc)
+    bad_i = m.in(orop, 0);
+  else
+    return false;
+
+  if (cond_implies_prop(m, I, bad_i, false, x, prop)) return true;
+
+  // Whole-vector check: For(0..len(x)-1) checking Extract(x, iv1).
+  const int64_t lx = len(m, x);
+  if (lx >= 1 && lo1 == 0 && hi1 == lx - 1) {
+    for (OpId oi : r1.ops) {
+      const Op eop = m.op(oi);
+      if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
+          m.in(eop, 0) == x && m.in(eop, 1) == iv1 &&
+          cond_implies_prop(m, I, bad_i, false, m.out(eop, 0), prop))
+        return true;
+    }
+  }
+
+  const OpId xd = I.def(x);
+  if (!xd.valid()) return false;
+  const Op xop = m.op(xd);
+  if (xop.kind != OpKind::Extract || xop.n_in != 2) return false;
+  const ValueId vec = m.in(xop, 0), idx = m.in(xop, 1);
+  if (!loop_idx_in_range(m, I, idx, lo1, hi1)) return false;
+  for (OpId oi : r1.ops) {
+    const Op eop = m.op(oi);
+    if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
+        m.in(eop, 0) == vec && m.in(eop, 1) == iv1 &&
+        cond_implies_prop(m, I, bad_i, false, m.out(eop, 0), prop))
+      return true;
+  }
+  return false;
+}
+
+bool for_reject_guard_implies_prop(const Module& m, const FnInfo& I,
+                                   const Op& fop, ValueId x, ValProp prop) {
+  if (fop.kind != OpKind::For || fop.n_out != 0 || fop.n_regions != 1)
+    return false;
+  int64_t lo1 = 0, hi1 = -1;
+  if (!for_bounds(m, I, fop, &lo1, &hi1) || lo1 > hi1) return false;
+  const Region& r1 = m.region(fop.region_id(0));
+  if (r1.args.size() != 1 || r1.ops.empty()) return false;
+  const ValueId iv1 = r1.args[0];
+
+  const int64_t lx = len(m, x);
+  const bool whole_vec = lx >= 1 && lo1 == 0 && hi1 == lx - 1;
+  bool checked_extract = false;
+  ValueId vec{};
+  bool idx_ok = false;
+  auto init_extract = [&]() {
+    if (checked_extract) return;
+    checked_extract = true;
+    const OpId xd = I.def(x);
+    if (!xd.valid()) return;
+    const Op xop = m.op(xd);
+    if (xop.kind != OpKind::Extract || xop.n_in != 2) return;
+    vec = m.in(xop, 0);
+    idx_ok = loop_idx_in_range(m, I, m.in(xop, 1), lo1, hi1);
+  };
+
+  for (OpId oi : r1.ops) {
+    const Op g = m.op(oi);
+    if (g.kind != OpKind::If || g.n_in != 1 || g.n_regions != 2) continue;
+    const ValueId cond = m.in(g, 0);
+    bool want_true = false;
+    if (region_always_rejects(m, g.region_id(0)))
+      want_true = false;
+    else if (region_always_rejects(m, g.region_id(1)))
+      want_true = true;
+    else
+      continue;
+    if (cond_implies_prop(m, I, cond, want_true, x, prop)) return true;
+    if (whole_vec) {
+      for (OpId eoi : r1.ops) {
+        const Op eop = m.op(eoi);
+        if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
+            m.in(eop, 0) == x && m.in(eop, 1) == iv1 &&
+            cond_implies_prop(m, I, cond, want_true, m.out(eop, 0), prop))
+          return true;
+      }
+    }
+    init_extract();
+    if (!idx_ok) continue;
+    for (OpId eoi : r1.ops) {
+      const Op eop = m.op(eoi);
+      if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
+          m.in(eop, 0) == vec && m.in(eop, 1) == iv1 &&
+          cond_implies_prop(m, I, cond, want_true, m.out(eop, 0), prop))
+        return true;
+    }
+  }
+  return false;
+}
+
+bool call_kernel_implies_prop(const Module& m, const FnInfo& I, const Op& g,
+                              ValueId x, ValProp prop) {
+  if (!density_kernel_always_checks(m, g)) return false;
+  auto matches_arg = [&](int k) -> bool {
+    if (k >= g.n_in) return false;
+    const ValueId a = m.in(g, k);
+    if (a == x) return true;
+    const OpId xd = I.def(x);
+    if (xd.valid()) {
+      const Op xop = m.op(xd);
+      if ((xop.kind == OpKind::Extract || xop.kind == OpKind::Gather) &&
+          xop.n_in >= 2 && m.in(xop, 0) == a)
+        return true;
+    }
+    return false;
+  };
+  const bool want_nn = prop == ValProp::NotNan;
+  switch (m.sites[g.aux].opcode) {
+    case OP_NORMAL_LPDF:
+      // normal_lpdf runs check_not_nan(y), check_finite(mu),
+      // check_positive(sigma) (accepts sigma = +Inf -> NOT Finite!).
+      return (want_nn && (matches_arg(0) || matches_arg(2))) || matches_arg(1);
+    case OP_CAUCHY_LPDF:
+    case OP_LOGNORMAL_LPDF:
+      return (want_nn && matches_arg(0)) || matches_arg(1) || matches_arg(2);
+    case OP_STD_NORMAL_LPDF:
+      return want_nn && matches_arg(0);
+    case OP_STUDENT_T_LPDF:
+      return (want_nn && matches_arg(0)) || matches_arg(1) || matches_arg(2) ||
+             matches_arg(3);
+    case OP_EXPONENTIAL_LPDF:
+      return (want_nn && matches_arg(0)) || matches_arg(1);
+    case OP_UNIFORM_LPDF:
+    case OP_INV_GAMMA_LPDF:
+    case OP_BETA_LPDF:
+      return (want_nn && matches_arg(0)) || matches_arg(1) || matches_arg(2);
+    case OP_GAMMA_LPDF:
+      return matches_arg(0) || matches_arg(1) || matches_arg(2);
+    default:
+      return false;
+  }
+}
+
+bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
+                          ValueId v, ValProp prop, int depth) {
+  if (depth > 8) return false;
+  const Type& tv = m.type(v);
+  if (tv.elem == Elem::I32 || tv.elem == Elem::I1) return true;
+  {
+    double lo = 0.0, hi = 0.0;
+    bool all_fin = false, no_nan = false;
+    if (const_min_max(m, I, v, &lo, &hi, &all_fin, &no_nan))
+      return prop == ValProp::Finite ? all_fin : no_nan;
+  }
+  const OpId d = I.def(v);
+  if (!d.valid()) return false;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Cast && (CastOp)op.sub == CastOp::ToF64 &&
+      op.n_in == 1) {
+    const Elem src = m.type(m.in(op, 0)).elem;
+    if (src == Elem::I32 || src == Elem::I1) return true;
+  }
+  if ((op.kind == OpKind::Extract && op.n_in >= 2) ||
+      (op.kind == OpKind::Gather && op.n_in >= 2) ||
+      ((op.kind == OpKind::Reshape || op.kind == OpKind::Broadcast ||
+        op.kind == OpKind::Copy) &&
+       op.n_in >= 1))
+    return prove_prop_at(m, I, at_oi, m.in(op, 0), prop, depth + 1);
+  if (op.kind == OpKind::Insert && op.n_in >= 3)
+    return prove_prop_at(m, I, at_oi, m.in(op, 0), prop, depth + 1) &&
+           prove_prop_at(m, I, at_oi, m.in(op, op.n_in - 1), prop, depth + 1);
+  if (op.kind == OpKind::Select && op.n_in == 3)
+    return prove_prop_at(m, I, at_oi, m.in(op, 1), prop, depth + 1) &&
+           prove_prop_at(m, I, at_oi, m.in(op, 2), prop, depth + 1);
+  if (op.kind == OpKind::Unary && op.n_in == 1) {
+    const ValueId a = m.in(op, 0);
+    switch ((UnaryOp)op.sub) {
+      case UnaryOp::InvLogit:
+      case UnaryOp::Tanh:
+      case UnaryOp::Erf:
+      case UnaryOp::Erfc:
+        return prove_prop_at(m, I, at_oi, a, ValProp::NotNan, depth + 1);
+      case UnaryOp::Neg:
+      case UnaryOp::Fabs:
+      case UnaryOp::Log1pExp:
+        return prove_prop_at(m, I, at_oi, a, prop, depth + 1);
+      case UnaryOp::Exp:
+      case UnaryOp::Square:
+        return prop == ValProp::NotNan &&
+               prove_prop_at(m, I, at_oi, a, ValProp::NotNan, depth + 1);
+      case UnaryOp::Sqrt:
+        return prove_prop_at(m, I, at_oi, a, prop, depth + 1) &&
+               prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1);
+      default:
+        return false;
+    }
+  }
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    const ValueId a = m.in(op, 0), b = m.in(op, 1);
+    switch ((BinaryOp)op.sub) {
+      case BinaryOp::Add:
+      case BinaryOp::Sub:
+        if (prop == ValProp::NotNan) {
+          return (prove_prop_at(m, I, at_oi, a, ValProp::Finite, depth + 1) &&
+                  prove_prop_at(m, I, at_oi, b, ValProp::NotNan, depth + 1)) ||
+                 (prove_prop_at(m, I, at_oi, a, ValProp::NotNan, depth + 1) &&
+                  prove_prop_at(m, I, at_oi, b, ValProp::Finite, depth + 1));
+        }
+        break;
+      case BinaryOp::Mul:
+        if (prop == ValProp::NotNan) {
+          return prove_prop_at(m, I, at_oi, a, ValProp::Finite, depth + 1) &&
+                 prove_prop_at(m, I, at_oi, b, ValProp::Finite, depth + 1);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  if (op.kind == OpKind::CallKernel &&
+      (KernelCall)op.sub == KernelCall::Forward && op.aux < m.sites.size() &&
+      op.n_out >= 1 && m.out(op, 0) == v) {
+    switch (m.sites[op.aux].opcode) {
+      case OP_GATHER:
+      case OP_NEG:
+        return op.n_in >= 1 &&
+               prove_prop_at(m, I, at_oi, m.in(op, 0), prop, depth + 1);
+      case OP_ADD:
+      case OP_SUB:
+        if (prop == ValProp::NotNan && op.n_in == 2) {
+          const ValueId a = m.in(op, 0), b = m.in(op, 1);
+          return (prove_prop_at(m, I, at_oi, a, ValProp::Finite, depth + 1) &&
+                  prove_prop_at(m, I, at_oi, b, ValProp::NotNan, depth + 1)) ||
+                 (prove_prop_at(m, I, at_oi, a, ValProp::NotNan, depth + 1) &&
+                  prove_prop_at(m, I, at_oi, b, ValProp::Finite, depth + 1));
+        }
+        break;
+      case OP_MUL:
+        if (prop == ValProp::NotNan && op.n_in == 2)
+          return prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::Finite,
+                               depth + 1) &&
+                 prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
+                               depth + 1);
+        break;
+      case OP_FMA:
+        if (prop == ValProp::NotNan && op.n_in == 3)
+          return prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::Finite,
+                               depth + 1) &&
+                 prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
+                               depth + 1) &&
+                 prove_prop_at(m, I, at_oi, m.in(op, 2), ValProp::Finite,
+                               depth + 1);
+        break;
+      case OP_ADD_N:
+        if (prop == ValProp::NotNan && op.n_in >= 2) {
+          bool ok = true;
+          for (int k = 0; k < op.n_in && ok; ++k)
+            ok = prove_prop_at(m, I, at_oi, m.in(op, k), ValProp::Finite,
+                               depth + 1);
+          if (ok) return true;
+        }
+        break;
+      case OP_INV_LOGIT:
+      case OP_TANHV:
+      case OP_PHI:
+      case OP_PHI_APPROX:
+        return op.n_in >= 1 && prove_prop_at(m, I, at_oi, m.in(op, 0),
+                                             ValProp::NotNan, depth + 1);
+      case OP_EXPV:
+      case OP_SQUARE:
+      case OP_CONSTRAIN_POS_ORDERED:
+        return prop == ValProp::NotNan && op.n_in >= 1 &&
+               prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::NotNan,
+                             depth + 1);
+      case OP_CONSTRAIN_LOWER:
+      case OP_CONSTRAIN_UPPER:
+        return prop == ValProp::NotNan && op.n_in >= 2 &&
+               prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::NotNan,
+                             depth + 1) &&
+               prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
+                             depth + 1);
+      case OP_CONSTRAIN_LU:
+        return op.n_in >= 3 &&
+               prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::NotNan,
+                             depth + 1) &&
+               prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
+                             depth + 1) &&
+               prove_prop_at(m, I, at_oi, m.in(op, 2), ValProp::Finite,
+                             depth + 1);
+      default:
+        break;
+    }
+  }
+  // A non-NaN value bounded both below and above by finite constants is finite.
+  if (prop == ValProp::Finite &&
+      prove_bound_at(m, I, at_oi, v, true, -1e300, false, depth + 1) &&
+      prove_bound_at(m, I, at_oi, v, false, 1e300, false, depth + 1) &&
+      prove_prop_at(m, I, at_oi, v, ValProp::NotNan, depth + 1))
+    return true;
+  return false;
+}
+
+bool prove_prop_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                   ValProp prop, int depth) {
+  if (depth > 8) return false;
+  if (value_satisfies_prop(m, I, at_oi, x, prop, depth)) return true;
+  RegionId cur_r = I.op_region[at_oi.v];
+  uint32_t cur_pos = I.op_pos[at_oi.v];
+  for (int guard = 0; cur_r.valid() && guard < 16; ++guard) {
+    const auto& rops = m.region(cur_r).ops;
+    const uint32_t end_p = std::min<uint32_t>(cur_pos, (uint32_t)rops.size());
+    const uint32_t start_p =
+        (rops.size() > 256 && end_p > 64) ? (end_p - 64) : 0u;
+    for (uint32_t p = end_p; p > start_p; --p) {
+      const Op g = m.op(rops[p - 1]);
+      if (g.kind == OpKind::If && g.n_in == 1 && g.n_regions == 2) {
+        const ValueId cond = m.in(g, 0);
+        if (region_always_rejects(m, g.region_id(0)) &&
+            (cond_implies_prop(m, I, cond, false, x, prop) ||
+             for_or_guard_implies_prop(m, I, cond, x, prop)))
+          return true;
+        if (region_always_rejects(m, g.region_id(1)) &&
+            cond_implies_prop(m, I, cond, true, x, prop))
+          return true;
+      } else if (g.kind == OpKind::For && g.n_out == 0 && g.n_regions == 1 &&
+                 for_reject_guard_implies_prop(m, I, g, x, prop)) {
+        return true;
+      } else if (g.kind == OpKind::CallKernel &&
+                 call_kernel_implies_prop(m, I, g, x, prop)) {
+        return true;
+      }
+    }
+    const OpId owner = I.region_owner[cur_r.v];
+    if (!owner.valid()) break;
+    const Op oop = m.op(owner);
+    if (oop.kind == OpKind::If && oop.n_in == 1 && oop.n_regions == 2) {
+      const ValueId cond = m.in(oop, 0);
+      if (cur_r == oop.region_id(0) &&
+          cond_implies_prop(m, I, cond, true, x, prop))
+        return true;
+      if (cur_r == oop.region_id(1) &&
+          (cond_implies_prop(m, I, cond, false, x, prop) ||
+           for_or_guard_implies_prop(m, I, cond, x, prop)))
+        return true;
+    }
+    cur_r = I.region_parent[cur_r.v];
+    cur_pos = I.op_pos[owner.v];
+  }
+  return false;
+}
+
 int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
   const FnInfo I = analyze(m, fn_idx, false);
   vector<uint8_t> drop(m.num_ops(), 0);
+  vector<std::pair<OpId, OpId>> const_replace;
   Remap rm;
   int changed = 0;
   for (OpId oi : I.ops) {
@@ -1378,10 +2320,80 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
         }
         break;
       }
+      case OpKind::Cmp: {
+        if (op.n_in != 2 || op.n_out != 1 || len(m, m.out(op, 0)) != 1) break;
+        const ValueId y = m.out(op, 0);
+        if (m.type(y).elem != Elem::I1) break;
+        const ValueId lhs = m.in(op, 0), rhs = m.in(op, 1);
+        CmpOp cmp = (CmpOp)op.sub;
+        int folded = -1;  // 0 = false, 1 = true
+        if (lhs == rhs && (cmp == CmpOp::Ne || cmp == CmpOp::Eq)) {
+          if (prove_prop_at(m, I, oi, lhs, ValProp::NotNan))
+            folded = (cmp == CmpOp::Eq) ? 1 : 0;
+        } else {
+          ValueId ix{};
+          if (match_is_inf_cmp(m, I, op, &ix) &&
+              prove_prop_at(m, I, oi, ix, ValProp::Finite)) {
+            folded = 0;
+          } else {
+            ValueId x{};
+            const double* cp = nullptr;
+            if (len(m, rhs) == 1 && (cp = const_data(m, I, rhs)) != nullptr) {
+              x = lhs;
+            } else if (len(m, lhs) == 1 &&
+                       (cp = const_data(m, I, lhs)) != nullptr) {
+              x = rhs;
+              switch (cmp) {
+                case CmpOp::Lt:
+                  cmp = CmpOp::Gt;
+                  break;
+                case CmpOp::Le:
+                  cmp = CmpOp::Ge;
+                  break;
+                case CmpOp::Gt:
+                  cmp = CmpOp::Lt;
+                  break;
+                case CmpOp::Ge:
+                  cmp = CmpOp::Le;
+                  break;
+                default:
+                  break;
+              }
+            }
+            if (cp && !std::isnan(*cp) && x.valid() &&
+                const_data(m, I, x) == nullptr) {
+              const double c = *cp;
+              if (cmp == CmpOp::Ge || cmp == CmpOp::Gt || cmp == CmpOp::Le ||
+                  cmp == CmpOp::Lt) {
+                const bool is_lower = (cmp == CmpOp::Ge || cmp == CmpOp::Gt);
+                const bool strict = (cmp == CmpOp::Gt || cmp == CmpOp::Lt);
+                if (prove_prop_at(m, I, oi, x, ValProp::NotNan) &&
+                    prove_bound_at(m, I, oi, x, is_lower, c, strict)) {
+                  folded = 1;
+                } else if (prove_bound_at(m, I, oi, x, !is_lower, c, !strict)) {
+                  // For ordered comparisons, NaN also evaluates to false, so
+                  // proving the opposite bound for non-NaN x suffices for
+                  // false.
+                  folded = 0;
+                }
+              } else if (cmp == CmpOp::Eq) {
+                if (prove_bound_at(m, I, oi, x, true, c, /*strict=*/true) ||
+                    prove_bound_at(m, I, oi, x, false, c, /*strict=*/true))
+                  folded = 0;
+              }
+            }
+          }
+        }
+        if (folded >= 0) {
+          const double val = folded ? 1.0 : 0.0;
+          const_replace.push_back({oi, const_op_for(m, y, &val)});
+          ++changed;
+        }
+        break;
+      }
       case OpKind::Const:
       case OpKind::Arg:
       case OpKind::Ternary:
-      case OpKind::Cmp:
       case OpKind::Select:
       case OpKind::Broadcast:
       case OpKind::Reshape:
@@ -1415,9 +2427,601 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
         break;
     }
   }
+  if (!const_replace.empty()) {
+    std::unordered_map<uint32_t, OpId> rep;
+    for (const auto& [old_op, new_op] : const_replace) rep[old_op.v] = new_op;
+    vector<RegionId> regions;
+    walk_regions(m, m.functions[fn_idx].body,
+                 [&](RegionId r) { regions.push_back(r); });
+    for (RegionId r : regions) {
+      for (OpId& oi : m.region(r).ops) {
+        const auto it = rep.find(oi.v);
+        if (it != rep.end()) oi = it->second;
+      }
+    }
+  }
   if (!rm.empty()) apply_remap(m, fn_idx, rm);
   const int dropped = drop_ops(m, fn_idx, drop);
   if (st) st->ops_removed += dropped;
+  return changed;
+}
+
+// ---------------------------------------------------------------------------
+// Leaf-guard hoisting for O(N) Loop-1 domain-check loops.
+//
+// When a Loop-1 check loop (For(lo..hi) with n_out == 0 containing only pure
+// ops + rejecting If guards) checks conditions whose bounds are already proven
+// for non-NaN values (e.g. binomial_lpmf checking 0 <= p[i] <= 1 where
+// p = inv_logit(eta), or lognormal_lpdf checking y[i] >= 0 where y is from
+// OP_CONSTRAIN_LOWER), the loop can only reject if some input leaf is NaN or
+// non-finite. When the total leaf element count K << N (K * 4 <= N, K <= 64),
+// wrap the loop in `if (any_bad_leaf) { <exact Loop 1> }` so the normal path
+// executes in O(K) while NaN/Inf inputs still run the exact Loop 1 and throw
+// the identical Stan error and index.
+
+struct LeafGuard {
+  ValueId val{};
+  ValProp prop = ValProp::NotNan;
+};
+
+bool value_dominates_op(const Module& m, uint32_t fn_idx, const FnInfo& I,
+                        ValueId v, OpId at_oi) {
+  const RegionId target_r = I.op_region[at_oi.v];
+  const OpId d = I.def(v);
+  if (!d.valid()) {
+    // Function parameter or region argument of target_r / ancestor region.
+    for (ValueId p : m.functions[fn_idx].params)
+      if (p == v) return true;
+    RegionId r = target_r;
+    for (int guard = 0; r.valid() && guard < 1 << 16; ++guard) {
+      for (ValueId a : m.region(r).args)
+        if (a == v) return true;
+      r = I.region_parent[r.v];
+    }
+    return false;
+  }
+  const RegionId def_r = I.op_region[d.v];
+  if (def_r == target_r) return I.op_pos[d.v] < I.op_pos[at_oi.v];
+  RegionId r = I.region_parent[target_r.v];
+  for (int guard = 0; r.valid() && guard < 1 << 16; ++guard) {
+    if (r == def_r) return true;
+    r = I.region_parent[r.v];
+  }
+  return false;
+}
+
+bool collect_required_check_props(const Module& m, const FnInfo& I, OpId at_oi,
+                                  ValueId cond, bool want_false,
+                                  vector<LeafGuard>* reqs, int depth = 0) {
+  if (depth > 8) return false;
+  if (const double* cp = const_data(m, I, cond)) {
+    if (len(m, cond) == 1) {
+      const bool val = *cp != 0.0;
+      return want_false ? !val : val;
+    }
+  }
+  const OpId d = I.def(cond);
+  if (!d.valid()) return false;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not &&
+      op.n_in == 1)
+    return collect_required_check_props(m, I, at_oi, m.in(op, 0), !want_false,
+                                        reqs, depth + 1);
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    const auto bop = (BinaryOp)op.sub;
+    if (bop == BinaryOp::Or && want_false)
+      return collect_required_check_props(m, I, at_oi, m.in(op, 0), true, reqs,
+                                          depth + 1) &&
+             collect_required_check_props(m, I, at_oi, m.in(op, 1), true, reqs,
+                                          depth + 1);
+    if (bop == BinaryOp::And && !want_false)
+      return collect_required_check_props(m, I, at_oi, m.in(op, 0), false, reqs,
+                                          depth + 1) &&
+             collect_required_check_props(m, I, at_oi, m.in(op, 1), false, reqs,
+                                          depth + 1);
+    return false;
+  }
+  if (op.kind == OpKind::Cmp && op.n_in == 2) {
+    const ValueId lhs = m.in(op, 0), rhs = m.in(op, 1);
+    CmpOp cmp = (CmpOp)op.sub;
+    if (lhs == rhs) {
+      if (cmp == CmpOp::Ne && want_false) {
+        reqs->push_back({lhs, ValProp::NotNan});
+        return true;
+      }
+      if (cmp == CmpOp::Eq && !want_false) {
+        reqs->push_back({lhs, ValProp::NotNan});
+        return true;
+      }
+      return false;
+    }
+    ValueId ix{};
+    if (want_false && match_is_inf_cmp(m, I, op, &ix)) {
+      reqs->push_back({ix, ValProp::Finite});
+      return true;
+    }
+    ValueId x{};
+    const double* cp = nullptr;
+    if (len(m, rhs) == 1 && (cp = const_data(m, I, rhs)) != nullptr) {
+      x = lhs;
+    } else if (len(m, lhs) == 1 && (cp = const_data(m, I, lhs)) != nullptr) {
+      x = rhs;
+      switch (cmp) {
+        case CmpOp::Lt:
+          cmp = CmpOp::Gt;
+          break;
+        case CmpOp::Le:
+          cmp = CmpOp::Ge;
+          break;
+        case CmpOp::Gt:
+          cmp = CmpOp::Lt;
+          break;
+        case CmpOp::Ge:
+          cmp = CmpOp::Le;
+          break;
+        default:
+          break;
+      }
+    }
+    if (!cp || std::isnan(*cp) || !x.valid()) return false;
+    const double c = *cp;
+    if (cmp == CmpOp::Ge || cmp == CmpOp::Gt || cmp == CmpOp::Le ||
+        cmp == CmpOp::Lt) {
+      const bool is_lower = (cmp == CmpOp::Ge || cmp == CmpOp::Gt);
+      const bool strict = (cmp == CmpOp::Gt || cmp == CmpOp::Lt);
+      if (!want_false) {
+        // Want `x <cmp> c` to be TRUE: need bound for non-NaN x + NotNan(x).
+        if (!prove_bound_at(m, I, d, x, is_lower, c, strict)) return false;
+        reqs->push_back({x, ValProp::NotNan});
+        return true;
+      } else {
+        // Want `x <cmp> c` to be FALSE: opposite bound for non-NaN x suffices.
+        return prove_bound_at(m, I, d, x, !is_lower, c, !strict);
+      }
+    }
+  }
+  return false;
+}
+
+void add_leaf_guard(vector<LeafGuard>* leaves, ValueId v, ValProp prop) {
+  for (auto& lg : *leaves) {
+    if (lg.val == v) {
+      if (prop == ValProp::Finite) lg.prop = ValProp::Finite;
+      return;
+    }
+  }
+  leaves->push_back({v, prop});
+}
+
+bool expand_to_leaf_guards(const Module& m, uint32_t fn_idx, const FnInfo& I,
+                           OpId loop_oi, ValueId v, ValProp prop,
+                           vector<LeafGuard>* leaves, int depth = 0) {
+  if (depth > 12) return false;
+  if (!value_dominates_op(m, fn_idx, I, v, loop_oi)) return false;
+  if (prove_prop_at(m, I, loop_oi, v, prop)) return true;
+
+  // If `v` is bounded both below and above by finite constants for non-NaN
+  // values, then NotNan(v) implies Finite(v).
+  if (prop == ValProp::Finite &&
+      prove_bound_at(m, I, loop_oi, v, true, -1e300, false) &&
+      prove_bound_at(m, I, loop_oi, v, false, 1e300, false))
+    prop = ValProp::NotNan;
+
+  const OpId d = I.def(v);
+  if (d.valid()) {
+    const Op op = m.op(d);
+    if ((op.kind == OpKind::Gather && op.n_in >= 2) ||
+        (op.kind == OpKind::Extract && op.n_in >= 2) ||
+        ((op.kind == OpKind::Reshape || op.kind == OpKind::Broadcast ||
+          op.kind == OpKind::Copy) &&
+         op.n_in >= 1)) {
+      if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0), prop,
+                                leaves, depth + 1))
+        return true;
+    } else if (op.kind == OpKind::Insert && op.n_in >= 3) {
+      vector<LeafGuard> tmp = *leaves;
+      if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0), prop, &tmp,
+                                depth + 1) &&
+          expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, op.n_in - 1),
+                                prop, &tmp, depth + 1)) {
+        *leaves = std::move(tmp);
+        return true;
+      }
+    } else if (op.kind == OpKind::Select && op.n_in == 3) {
+      vector<LeafGuard> tmp = *leaves;
+      if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1), prop, &tmp,
+                                depth + 1) &&
+          expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 2), prop, &tmp,
+                                depth + 1)) {
+        *leaves = std::move(tmp);
+        return true;
+      }
+    } else if (op.kind == OpKind::Unary && op.n_in == 1) {
+      const ValueId a = m.in(op, 0);
+      switch ((UnaryOp)op.sub) {
+        case UnaryOp::InvLogit:
+        case UnaryOp::Tanh:
+        case UnaryOp::Erf:
+        case UnaryOp::Erfc:
+          if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, a, ValProp::NotNan,
+                                    leaves, depth + 1))
+            return true;
+          break;
+        case UnaryOp::Neg:
+        case UnaryOp::Fabs:
+        case UnaryOp::Log1pExp:
+          if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, a, prop, leaves,
+                                    depth + 1))
+            return true;
+          break;
+        case UnaryOp::Exp:
+        case UnaryOp::Square:
+          if (prop == ValProp::NotNan &&
+              expand_to_leaf_guards(m, fn_idx, I, loop_oi, a, ValProp::NotNan,
+                                    leaves, depth + 1))
+            return true;
+          break;
+        default:
+          break;
+      }
+    } else if (op.kind == OpKind::Binary && op.n_in == 2 &&
+               prop == ValProp::NotNan) {
+      const ValueId a = m.in(op, 0), b = m.in(op, 1);
+      const auto bop = (BinaryOp)op.sub;
+      if (bop == BinaryOp::Add || bop == BinaryOp::Sub) {
+        // finite + not_nan is guaranteed not_nan (finite +/- Inf = +/-Inf).
+        {
+          vector<LeafGuard> tmp = *leaves;
+          if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, a, ValProp::Finite,
+                                    &tmp, depth + 1) &&
+              expand_to_leaf_guards(m, fn_idx, I, loop_oi, b, ValProp::NotNan,
+                                    &tmp, depth + 1)) {
+            *leaves = std::move(tmp);
+            return true;
+          }
+        }
+        {
+          vector<LeafGuard> tmp = *leaves;
+          if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, a, ValProp::NotNan,
+                                    &tmp, depth + 1) &&
+              expand_to_leaf_guards(m, fn_idx, I, loop_oi, b, ValProp::Finite,
+                                    &tmp, depth + 1)) {
+            *leaves = std::move(tmp);
+            return true;
+          }
+        }
+      } else if (bop == BinaryOp::Mul) {
+        vector<LeafGuard> tmp = *leaves;
+        if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, a, ValProp::Finite,
+                                  &tmp, depth + 1) &&
+            expand_to_leaf_guards(m, fn_idx, I, loop_oi, b, ValProp::Finite,
+                                  &tmp, depth + 1)) {
+          *leaves = std::move(tmp);
+          return true;
+        }
+      }
+    } else if (op.kind == OpKind::CallKernel &&
+               (KernelCall)op.sub == KernelCall::Forward &&
+               op.aux < m.sites.size() && op.n_out >= 1 && m.out(op, 0) == v) {
+      switch (m.sites[op.aux].opcode) {
+        case OP_GATHER:
+        case OP_NEG:
+          if (op.n_in >= 1 &&
+              expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0), prop,
+                                    leaves, depth + 1))
+            return true;
+          break;
+        case OP_ADD:
+        case OP_SUB:
+          if (prop == ValProp::NotNan && op.n_in == 2) {
+            const ValueId a = m.in(op, 0), b = m.in(op, 1);
+            {
+              vector<LeafGuard> tmp = *leaves;
+              if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, a,
+                                        ValProp::Finite, &tmp, depth + 1) &&
+                  expand_to_leaf_guards(m, fn_idx, I, loop_oi, b,
+                                        ValProp::NotNan, &tmp, depth + 1)) {
+                *leaves = std::move(tmp);
+                return true;
+              }
+            }
+            {
+              vector<LeafGuard> tmp = *leaves;
+              if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, a,
+                                        ValProp::NotNan, &tmp, depth + 1) &&
+                  expand_to_leaf_guards(m, fn_idx, I, loop_oi, b,
+                                        ValProp::Finite, &tmp, depth + 1)) {
+                *leaves = std::move(tmp);
+                return true;
+              }
+            }
+          }
+          break;
+        case OP_MUL:
+          if (prop == ValProp::NotNan && op.n_in == 2) {
+            vector<LeafGuard> tmp = *leaves;
+            if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
+                                      ValProp::Finite, &tmp, depth + 1) &&
+                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1),
+                                      ValProp::Finite, &tmp, depth + 1)) {
+              *leaves = std::move(tmp);
+              return true;
+            }
+          }
+          break;
+        case OP_FMA:
+          if (prop == ValProp::NotNan && op.n_in == 3) {
+            vector<LeafGuard> tmp = *leaves;
+            if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
+                                      ValProp::Finite, &tmp, depth + 1) &&
+                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1),
+                                      ValProp::Finite, &tmp, depth + 1) &&
+                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 2),
+                                      ValProp::Finite, &tmp, depth + 1)) {
+              *leaves = std::move(tmp);
+              return true;
+            }
+          }
+          break;
+        case OP_ADD_N:
+          if (prop == ValProp::NotNan && op.n_in >= 2) {
+            vector<LeafGuard> tmp = *leaves;
+            bool ok = true;
+            for (int k = 0; k < op.n_in && ok; ++k)
+              ok = expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, k),
+                                         ValProp::Finite, &tmp, depth + 1);
+            if (ok) {
+              *leaves = std::move(tmp);
+              return true;
+            }
+          }
+          break;
+        case OP_INV_LOGIT:
+        case OP_TANHV:
+        case OP_PHI:
+        case OP_PHI_APPROX:
+          if (op.n_in >= 1 &&
+              expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
+                                    ValProp::NotNan, leaves, depth + 1))
+            return true;
+          break;
+        case OP_EXPV:
+        case OP_SQUARE:
+        case OP_CONSTRAIN_POS_ORDERED:
+          if (prop == ValProp::NotNan && op.n_in >= 1 &&
+              expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
+                                    ValProp::NotNan, leaves, depth + 1))
+            return true;
+          break;
+        case OP_CONSTRAIN_LOWER:
+        case OP_CONSTRAIN_UPPER:
+          if (prop == ValProp::NotNan && op.n_in >= 2) {
+            vector<LeafGuard> tmp = *leaves;
+            if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
+                                      ValProp::NotNan, &tmp, depth + 1) &&
+                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1),
+                                      ValProp::Finite, &tmp, depth + 1)) {
+              *leaves = std::move(tmp);
+              return true;
+            }
+          }
+          break;
+        case OP_CONSTRAIN_LU:
+          if (op.n_in >= 3) {
+            vector<LeafGuard> tmp = *leaves;
+            if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
+                                      ValProp::NotNan, &tmp, depth + 1) &&
+                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1),
+                                      ValProp::Finite, &tmp, depth + 1) &&
+                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 2),
+                                      ValProp::Finite, &tmp, depth + 1)) {
+              *leaves = std::move(tmp);
+              return true;
+            }
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  // Base case: stop at a small static F64 leaf value dominating the loop.
+  const Type& tv = m.type(v);
+  if (tv.size_class == SizeClass::Static && tv.elem == Elem::F64 &&
+      tv.size() >= 1 && tv.size() <= 64) {
+    add_leaf_guard(leaves, v, prop);
+    return true;
+  }
+  return false;
+}
+
+int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
+                                     PassStats* st) {
+  const FunctionRole role = m.functions.at(fn_idx).role;
+  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
+      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
+    return 0;
+
+  const FnInfo I = analyze(m, fn_idx, false);
+  std::unordered_set<uint32_t> drop_loops;
+  std::unordered_map<uint32_t, vector<LeafGuard>> wrap_loops;
+
+  for (OpId foi : I.ops) {
+    const Op fop = m.op(foi);
+    if (fop.kind != OpKind::For || fop.n_out != 0 || fop.n_regions != 1)
+      continue;
+    int64_t lo = 0, hi = -1;
+    if (!for_bounds(m, I, fop, &lo, &hi) || lo > hi) continue;
+    const int64_t N = hi - lo + 1;
+    if (N < 16) continue;
+    // Skip if already wrapped inside an If guard (idempotence).
+    const OpId parent_op = I.region_owner[I.op_region[foi.v].v];
+    if (parent_op.valid() && m.op(parent_op).kind == OpKind::If) continue;
+
+    const Region& r1 = m.region(fop.region_id(0));
+    if (r1.args.size() != 1 || r1.ops.empty()) continue;
+    const ValueId iv = r1.args[0];
+
+    bool ok = true;
+    int n_guards = 0;
+    vector<LeafGuard> raw_reqs;
+    for (OpId oi : r1.ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Yield) continue;
+      if (op.kind == OpKind::If && op.n_in == 1 && op.n_out == 0 &&
+          op.n_regions == 2) {
+        const bool t_rej = region_always_rejects(m, op.region_id(0));
+        const bool e_rej = region_always_rejects(m, op.region_id(1));
+        auto region_empty = [&](RegionId rr) {
+          for (OpId xoi : m.region(rr).ops)
+            if (m.op(xoi).kind != OpKind::Yield) return false;
+          return true;
+        };
+        if (t_rej && region_empty(op.region_id(1))) {
+          if (!collect_required_check_props(m, I, oi, m.in(op, 0),
+                                            /*want_false=*/true, &raw_reqs)) {
+            ok = false;
+            break;
+          }
+          ++n_guards;
+          continue;
+        }
+        if (e_rej && region_empty(op.region_id(0))) {
+          if (!collect_required_check_props(m, I, oi, m.in(op, 0),
+                                            /*want_false=*/false, &raw_reqs)) {
+            ok = false;
+            break;
+          }
+          ++n_guards;
+          continue;
+        }
+        ok = false;
+        break;
+      }
+      if (op.n_regions > 0 || (op.flags & (kEffect | kMayThrow)) != 0) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok || n_guards == 0) continue;
+
+    // Unwrap Extract(vec, iv) -> vec and expand each requirement to leaves.
+    vector<LeafGuard> leaves;
+    for (const LeafGuard& req : raw_reqs) {
+      ValueId target = req.val;
+      const OpId td = I.def(target);
+      if (td.valid()) {
+        const Op top = m.op(td);
+        if (top.kind == OpKind::Extract && top.n_in == 2 && m.in(top, 1) == iv)
+          target = m.in(top, 0);
+      }
+      if (!expand_to_leaf_guards(m, fn_idx, I, foi, target, req.prop,
+                                 &leaves)) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+
+    int64_t K = 0;
+    for (const LeafGuard& lg : leaves) K += len(m, lg.val);
+    if (K == 0) {
+      drop_loops.insert(foi.v);
+    } else if (K <= 64 && K * 4 <= N) {
+      wrap_loops.emplace(foi.v, std::move(leaves));
+    }
+  }
+
+  if (drop_loops.empty() && wrap_loops.empty()) return 0;
+
+  int changed = 0;
+  Builder b(m);
+  auto emit_scalar_bad = [&](Builder& bb, ValueId x, ValProp prop) -> ValueId {
+    const ValueId is_nan = bb.cmp(CmpOp::Ne, x, x);
+    if (prop == ValProp::NotNan) return is_nan;
+    const ValueId ax = bb.unary(UnaryOp::Fabs, x);
+    const ValueId inf = bb.constant(std::numeric_limits<double>::infinity());
+    const ValueId is_inf = bb.cmp(CmpOp::Eq, ax, inf);
+    return bb.binary(BinaryOp::Or, is_inf, is_nan);
+  };
+  auto emit_const_i1 = [&](Builder& bb, bool v) -> ValueId {
+    const uint32_t at = (uint32_t)bb.module().pool.size();
+    bb.module().pool.push_back(v ? 1.0 : 0.0);
+    Type t = Type::scalar(Elem::I1);
+    t.flags = kData;
+    return bb.emit1(OpKind::Const, 0, {}, t, at);
+  };
+
+  vector<RegionId> regions;
+  walk_regions(m, m.functions[fn_idx].body,
+               [&](RegionId r) { regions.push_back(r); });
+  for (RegionId r : regions) {
+    bool touches = false;
+    for (OpId oi : m.region(r).ops) {
+      if (drop_loops.count(oi.v) || wrap_loops.count(oi.v)) {
+        touches = true;
+        break;
+      }
+    }
+    if (!touches) continue;
+    const vector<OpId> orig_ops = m.region(r).ops;
+    m.region(r).ops.clear();
+    b.set_region(r);
+    for (OpId oi : orig_ops) {
+      if (drop_loops.count(oi.v)) {
+        ++changed;
+        if (st) ++st->ops_removed;
+        continue;
+      }
+      auto wit = wrap_loops.find(oi.v);
+      if (wit == wrap_loops.end()) {
+        m.region(r).ops.push_back(oi);
+        continue;
+      }
+      ValueId any_bad{};
+      auto or_bad = [&](ValueId c) {
+        any_bad = any_bad.valid() ? b.binary(BinaryOp::Or, any_bad, c) : c;
+      };
+      for (const LeafGuard& lg : wit->second) {
+        const int64_t L = len(m, lg.val);
+        if (L == 1) {
+          or_bad(emit_scalar_bad(b, lg.val, lg.prop));
+        } else if (L <= 4) {
+          for (int64_t k = 0; k < L; ++k) {
+            Type et = Type::scalar(Elem::F64);
+            et.flags = (uint8_t)(m.type(lg.val).flags & kStaticVar);
+            const ValueId e =
+                b.emit1(OpKind::Extract, 0,
+                        {lg.val, b.constant_i32((int32_t)k)}, et, 0, 0, 0u);
+            or_bad(emit_scalar_bad(b, e, lg.prop));
+          }
+        } else {
+          vector<ValueId> outs = b.for_loop(
+              b.constant_i32(0), b.constant_i32((int32_t)(L - 1)),
+              {emit_const_i1(b, false)},
+              [&](ValueId iv,
+                  const vector<ValueId>& carried) -> vector<ValueId> {
+                Type et = Type::scalar(Elem::F64);
+                et.flags = (uint8_t)(m.type(lg.val).flags & kStaticVar);
+                const ValueId e =
+                    b.emit1(OpKind::Extract, 0, {lg.val, iv}, et, 0, 0, 0u);
+                return {b.binary(BinaryOp::Or, carried[0],
+                                 emit_scalar_bad(b, e, lg.prop))};
+              });
+          or_bad(outs[0]);
+        }
+      }
+      b.if_else(
+          any_bad,
+          [&]() -> vector<ValueId> {
+            m.region(b.current_region()).ops.push_back(oi);
+            return {};
+          },
+          [&]() -> vector<ValueId> { return {}; });
+      ++changed;
+    }
+  }
   return changed;
 }
 
@@ -14173,6 +15777,9 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   }
   // After CSE, which would merge the Selects of equal values and so make
   // density calls share an operand that reroll_add_chains needs distinct.
+  if (hoist_check_loops_to_leaf_guards(m, fn_idx, &st) > 0) {
+    check("hoist_check_loops_to_leaf_guards");
+  }
   st.branches_folded += ifs_to_selects(m, fn_idx);
   check("ifs_to_selects");
   if (opt.gp_cov_fusion) {
@@ -16000,6 +17607,8 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
     if (opt.cse) pass_cse(m, fn_idx, opt, st);
   }
   if (opt.dce) pass_dce_and_cleanup(m, fn_idx, st);
+  if (hoist_check_loops_to_leaf_guards(m, fn_idx, st) > 0 && opt.dce)
+    pass_dce_and_cleanup(m, fn_idx, st);
   mark_block_loops(m, fn_idx);
   assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
                         "inline_stdlib_densities");

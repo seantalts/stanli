@@ -2624,14 +2624,14 @@ void test_model_loop_snapshot_unroll() {
 }
 
 void test_post_stdlib_target_fold() {
-  // Lower a counted loop calling normal_lpdf(0.25 * i | mu, 1.3) with
+  // Lower a counted loop calling normal_lpdf(1.0 / i | mu, 1.3) with
   // vectorize_for_interp = false so the scalar density stays in the loop until
   // pass_inline_stdlib_densities inlines it, then pass_loop_data_hoist_and_spec
-  // eliminates the dead domain check on 0.25 * i and
+  // eliminates the dead domain check on 1.0 / i and
   // fold_loop_target_terms_post_stdlib fires to hoist the loop-invariant
   // normalizing term.
   constexpr int N = 8;
-  Expr yi = mul(lit_real(0.25), var("i", kInt, true));
+  Expr yi = fun("divide", {lit_real(1.0), var("i", kInt, true)});
   Expr call = fun("normal_lpdf", {yi, var("mu"), lit_real(1.3)});
   call.fn_suffix = mir::FnSuffix::Lpdf;
   std::vector<Stmt> body = {for_("i", lit_int(1), lit_int(N), {target(call)})};
@@ -2674,7 +2674,7 @@ void test_post_stdlib_target_fold() {
   const double mu = 0.4, sigma = 1.3;
   double ss = 0.0;
   for (int i = 1; i <= N; ++i) {
-    const double yv = 0.25 * i;
+    const double yv = 1.0 / (double)i;
     ss += (yv - mu) * (yv - mu);
   }
   const double want_lp = -0.5 * ss / (sigma * sigma) - N * std::log(sigma) -

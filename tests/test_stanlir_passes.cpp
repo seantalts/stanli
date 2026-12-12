@@ -11686,6 +11686,474 @@ void test_prove_no_throw_log1p_log1m() {
   }
 }
 
+void test_transform_bound_check_elim() {
+  auto count_kind = [](const Module& m, uint32_t fn_idx, OpKind kind) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const ir::Op op = m.op(oi);
+        if (op.kind == kind) ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(m.functions[fn_idx].body);
+    return n;
+  };
+  auto count_top_level_for = [](const Module& m, uint32_t fn_idx) {
+    int n = 0;
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+      if (m.op(oi).kind == OpKind::For) ++n;
+    return n;
+  };
+  auto emit_unit_interval_check_loop = [](Builder& b, ValueId vec, int64_t N) {
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+        [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+          ValueId e = b.emit1(OpKind::Extract, 0, {vec, iv}, Type::scalar());
+          ValueId ge0 = b.cmp(CmpOp::Ge, e, b.constant(0.0));
+          ValueId le1 = b.cmp(CmpOp::Le, e, b.constant(1.0));
+          ValueId bad =
+              b.unary(UnaryOp::Not, b.binary(BinaryOp::And, ge0, le1));
+          b.if_else(
+              bad,
+              [&]() -> std::vector<ValueId> {
+                b.reject("prob out of [0, 1]");
+                return {};
+              },
+              []() -> std::vector<ValueId> { return {}; });
+          return {};
+        });
+  };
+  auto emit_nonneg_check_loop = [](Builder& b, ValueId vec, int64_t N) {
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+        [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+          ValueId e = b.emit1(OpKind::Extract, 0, {vec, iv}, Type::scalar());
+          ValueId ge0 = b.cmp(CmpOp::Ge, e, b.constant(0.0));
+          ValueId bad = b.unary(UnaryOp::Not, ge0);
+          b.if_else(
+              bad,
+              [&]() -> std::vector<ValueId> {
+                b.reject("y < 0");
+                return {};
+              },
+              []() -> std::vector<ValueId> { return {}; });
+          return {};
+        });
+  };
+  auto bind_and_call = [](Builder& b, uint16_t opcode, uint8_t variant,
+                          const std::vector<ValueId>& ins,
+                          const std::vector<int64_t>& in_lens,
+                          const std::vector<Type>& out_types,
+                          int64_t out_len) -> std::vector<ValueId> {
+    KernelSite site;
+    if (!bind_kernel_site(opcode, variant, in_lens, out_len, {}, nullptr,
+                          &site))
+      throw std::runtime_error("bind_kernel_site failed");
+    uint32_t sid = b.add_site(std::move(site));
+    return b.call_kernel(sid, ins, out_types);
+  };
+
+  // 1. Positive: prior OP_NORMAL_LPDF(eta) + OP_INV_LOGIT(eta) -> [0, 1]
+  //    check loop is unconditionally eliminated (0 Reject ops).
+  {
+    constexpr int64_t N = 32;
+    Prog p = build([&](Builder& b) {
+      ValueId eta = b.param(Type::vec(N));
+      ValueId lp =
+          bind_and_call(b, OP_NORMAL_LPDF, DensityMode::all_active(3).byte(),
+                        {eta, b.constant(0.0), b.constant(1.0)}, {N, 1, 1},
+                        {Type::scalar()}, 1)[0];
+      b.target_add(lp);
+      ValueId prob =
+          bind_and_call(b, OP_INV_LOGIT, 0, {eta}, {N}, {Type::vec(N)}, N)[0];
+      emit_unit_interval_check_loop(b, prob, N);
+      b.target_add(b.reduce(ReduceOp::Sum, prob));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("prior not_nan + inv_logit eliminates Reject ops",
+                count_kind(p.m, p.fn, OpKind::Reject) == 0);
+    expect_true("prior not_nan + inv_logit eliminates For loop",
+                count_kind(p.m, p.fn, OpKind::For) == 0);
+  }
+
+  // 2. Positive: OP_CONSTRAIN_LU(raw, 0, 2.0) + not_nan guard -> Y - ndt >= 0
+  //    check loop is unconditionally eliminated.
+  {
+    constexpr int64_t N = 32;
+    Prog p = build([&](Builder& b) {
+      ValueId raw = b.param(Type::scalar());
+      auto lu = bind_and_call(b, OP_CONSTRAIN_LU, 0,
+                              {raw, b.constant(0.0), b.constant(2.0)},
+                              {1, 1, 1}, {Type::scalar(), Type::scalar()}, 1);
+      ValueId ndt = lu[0];
+      b.target_add(lu[1]);
+      // Prior checks not_nan(ndt) (like uniform_lpdf(ndt | 0, min_Y)).
+      b.if_else(
+          b.cmp(CmpOp::Ne, ndt, ndt),
+          [&]() -> std::vector<ValueId> {
+            b.reject("ndt is NaN");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      std::vector<double> y_vals((size_t)N, 2.5);
+      y_vals[0] = 2.0;
+      ValueId Y = b.constant_vec(y_vals);
+      ValueId diff =
+          bind_and_call(b, OP_SUB, 0, {Y, ndt}, {N, 1}, {Type::vec(N)}, N)[0];
+      emit_nonneg_check_loop(b, diff, N);
+      b.target_add(b.reduce(ReduceOp::Sum, diff));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("constrain_lu + Y - ndt >= 0 eliminates Loop-1 For",
+                count_kind(p.m, p.fn, OpKind::For) == 0);
+    // Only the initial not_nan(ndt) Reject remains.
+    expect_true("constrain_lu + Y - ndt >= 0 keeps only prior not_nan guard",
+                count_kind(p.m, p.fn, OpKind::Reject) == 1);
+    auto c = compile(p);
+    expect_true("constrain_lu finite input accepts",
+                !evaluate(*c, {0.3}).threw);
+    expect_true("constrain_lu extreme -1000 accepts",
+                !evaluate(*c, {-1000.0}).threw);
+    expect_true("constrain_lu extreme +1000 accepts",
+                !evaluate(*c, {1000.0}).threw);
+    expect_true("constrain_lu NaN input still rejects",
+                evaluate(*c, {std::numeric_limits<double>::quiet_NaN()}).threw);
+  }
+
+  // 3. Positive + Adversarial: leaf-guard hoisting for inv_logit(a + bS * S)
+  //    into 64-elem [0, 1] check loop, and convex combination
+  //    p * sens + (1 - p) * (1 - spec).
+  {
+    constexpr int64_t N = 64;
+    Prog p = build([&](Builder& b) {
+      ValueId a = b.param(Type::scalar());
+      ValueId bS = b.param(Type::scalar());
+      std::vector<double> s_vals((size_t)N, 1.5);
+      ValueId S = b.constant_vec(s_vals);
+      ValueId prod =
+          bind_and_call(b, OP_MUL, 0, {bS, S}, {1, N}, {Type::vec(N)}, N)[0];
+      ValueId eta =
+          bind_and_call(b, OP_ADD, 0, {a, prod}, {1, N}, {Type::vec(N)}, N)[0];
+      ValueId prob =
+          bind_and_call(b, OP_INV_LOGIT, 0, {eta}, {N}, {Type::vec(N)}, N)[0];
+      // Convex combination: p * 0.75 + (1 - p) * 0.0005.
+      ValueId t1 = bind_and_call(b, OP_MUL, 0, {prob, b.constant(0.75)}, {N, 1},
+                                 {Type::vec(N)}, N)[0];
+      ValueId omp = bind_and_call(b, OP_SUB, 0, {b.constant(1.0), prob}, {1, N},
+                                  {Type::vec(N)}, N)[0];
+      ValueId t2 = bind_and_call(b, OP_MUL, 0, {omp, b.constant(0.0005)},
+                                 {N, 1}, {Type::vec(N)}, N)[0];
+      ValueId ps =
+          bind_and_call(b, OP_ADD, 0, {t1, t2}, {N, N}, {Type::vec(N)}, N)[0];
+      emit_unit_interval_check_loop(b, ps, N);
+      b.target_add(b.reduce(ReduceOp::Sum, ps));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    // The 64-trip check loop must be hoisted inside a scalar If guard
+    // (0 top-level For loops).
+    expect_true("leaf-guard hoisting wraps 64-trip check loop inside If",
+                count_top_level_for(p.m, p.fn) == 0);
+    expect_true("leaf-guard hoisting preserves exact Reject inside cold branch",
+                count_kind(p.m, p.fn, OpKind::Reject) == 1);
+
+    auto c = compile(p);
+    const double kInf = std::numeric_limits<double>::infinity();
+    const double kNan = std::numeric_limits<double>::quiet_NaN();
+    expect_true("leaf-guard normal finite accepts",
+                !evaluate(*c, {0.5, -0.3}).threw);
+    expect_true("leaf-guard (+Inf, +Inf) -> inv_logit(+Inf)=1 accepts",
+                !evaluate(*c, {kInf, kInf}).threw);
+    expect_true("leaf-guard (+Inf, -Inf) -> NaN still rejects",
+                evaluate(*c, {kInf, -kInf}).threw);
+    expect_true("leaf-guard (NaN, 0) still rejects",
+                evaluate(*c, {kNan, 0.0}).threw);
+  }
+
+  // 4. Negative / Adversarial: OP_CONSTRAIN_LOWER(raw, 0.0) into strict
+  //    check_positive_finite (`!(x > 0) || fabs(x) == +Inf`) MUST NOT drop
+  //    strict > 0 or finiteness checks: underflow exp(-1000) == 0.0, overflow
+  //    exp(+1000) == +Inf, and NaN MUST ALL STILL REJECT.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId raw = b.param(Type::scalar());
+      KernelSite site;
+      if (!bind_kernel_site(OP_CONSTRAIN_LOWER, 0, {1, 1}, 1, {}, nullptr,
+                            &site))
+        throw std::runtime_error("bind OP_CONSTRAIN_LOWER failed");
+      uint32_t sid = b.add_site(std::move(site));
+      auto res = b.call_kernel(sid, {raw, b.constant(0.0)},
+                               {Type::scalar(), Type::scalar()});
+      ValueId sigma = res[0];
+      b.target_add(res[1]);
+      ValueId not_pos =
+          b.unary(UnaryOp::Not, b.cmp(CmpOp::Gt, sigma, b.constant(0.0)));
+      ValueId is_inf =
+          b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, sigma),
+                b.constant(std::numeric_limits<double>::infinity()));
+      ValueId bad = b.binary(BinaryOp::Or, not_pos, is_inf);
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("sigma must be positive finite");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      b.target_add(b.unary(UnaryOp::Log, sigma));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("constrain_lower strict >0 && finite keeps Reject",
+                count_kind(p.m, p.fn, OpKind::Reject) == 1);
+    auto c = compile(p);
+    expect_true("constrain_lower normal accepts", !evaluate(*c, {0.5}).threw);
+    expect_true("constrain_lower underflow exp(-1000)==0 rejects >0",
+                evaluate(*c, {-1000.0}).threw);
+    expect_true("constrain_lower overflow exp(+1000)==+Inf rejects finite",
+                evaluate(*c, {1000.0}).threw);
+    expect_true("constrain_lower NaN rejects",
+                evaluate(*c, {std::numeric_limits<double>::quiet_NaN()}).threw);
+  }
+
+  // 5. Negative / Adversarial: OP_CONSTRAIN_LOWER(raw, 0.0) into `>= 0` check
+  //    WITHOUT prior not_nan MUST still reject NaN, while accepting -1000 (0)
+  //    and +1000 (+Inf).
+  {
+    Prog p = build([](Builder& b) {
+      ValueId raw = b.param(Type::scalar());
+      KernelSite site;
+      if (!bind_kernel_site(OP_CONSTRAIN_LOWER, 0, {1, 1}, 1, {}, nullptr,
+                            &site))
+        throw std::runtime_error("bind OP_CONSTRAIN_LOWER failed");
+      uint32_t sid = b.add_site(std::move(site));
+      auto res = b.call_kernel(sid, {raw, b.constant(0.0)},
+                               {Type::scalar(), Type::scalar()});
+      ValueId y = res[0];
+      b.target_add(res[1]);
+      ValueId bad = b.unary(UnaryOp::Not, b.cmp(CmpOp::Ge, y, b.constant(0.0)));
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("y must be >= 0");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      b.target_add(y);
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("constrain_lower unguarded >=0 keeps Reject for NaN",
+                count_kind(p.m, p.fn, OpKind::Reject) == 1);
+    auto c = compile(p);
+    expect_true("constrain_lower >=0 underflow 0 accepts",
+                !evaluate(*c, {-1000.0}).threw);
+    expect_true("constrain_lower >=0 overflow +Inf accepts",
+                !evaluate(*c, {1000.0}).threw);
+    expect_true("constrain_lower >=0 NaN still rejects",
+                evaluate(*c, {std::numeric_limits<double>::quiet_NaN()}).threw);
+  }
+
+  // 6. Codex R1 P1 #1: OP_CONSTRAIN_SIMPLEX on finite raw {1.7e308, 1.7e308}
+  //    overflows prefix to +Inf and yields NaN; MUST NOT drop [0, 1] check.
+  {
+    Prog p = build([&](Builder& b) {
+      ValueId raw = b.param(Type::vec(2));
+      // Guard raw as finite first to prove simplex is NOT inferred NotNan.
+      b.for_loop(
+          b.constant_i32(0), b.constant_i32(1), {},
+          [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+            ValueId e = b.emit1(OpKind::Extract, 0, {raw, iv}, Type::scalar());
+            ValueId bad = b.binary(
+                BinaryOp::Or,
+                b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, e),
+                      b.constant(std::numeric_limits<double>::infinity())),
+                b.cmp(CmpOp::Ne, e, e));
+            b.if_else(
+                bad,
+                [&]() -> std::vector<ValueId> {
+                  b.reject("raw not finite");
+                  return {};
+                },
+                []() -> std::vector<ValueId> { return {}; });
+            return {};
+          });
+      KernelSite site;
+      if (!bind_kernel_site(OP_CONSTRAIN_SIMPLEX, 0, {2}, 3, {1, 2, 3}, nullptr,
+                            &site))
+        throw std::runtime_error("bind OP_CONSTRAIN_SIMPLEX failed");
+      uint32_t sid = b.add_site(std::move(site));
+      auto res = b.call_kernel(sid, {raw}, {Type::vec(3), Type::scalar()});
+      ValueId s = res[0];
+      b.target_add(res[1]);
+      emit_unit_interval_check_loop(b, s, 3);
+      b.target_add(b.reduce(ReduceOp::Sum, s));
+    });
+    run_stanlir_passes(p.m, p.fn);
+    auto c = compile(p);
+    expect_true("simplex normal finite accepts",
+                !evaluate(*c, {0.1, -0.2}).threw);
+    expect_true("simplex overflow {1.7e308, 1.7e308} -> NaN still rejects",
+                evaluate(*c, {1.7e308, 1.7e308}).threw);
+  }
+
+  // 7. Codex R1 P1 #2: OP_CONSTRAIN_UNIT_VECTOR on subnormal {2.5e-162, 0.0}
+  //    produces 1.125 > 1.0; MUST NOT drop [-1, 1] check.
+  {
+    Prog p = build([&](Builder& b) {
+      ValueId raw = b.param(Type::vec(2));
+      KernelSite site;
+      if (!bind_kernel_site(OP_CONSTRAIN_UNIT_VECTOR, 0, {2}, 2, {1, 2, 2},
+                            nullptr, &site))
+        throw std::runtime_error("bind OP_CONSTRAIN_UNIT_VECTOR failed");
+      uint32_t sid = b.add_site(std::move(site));
+      auto res = b.call_kernel(sid, {raw}, {Type::vec(2), Type::scalar()});
+      ValueId u = res[0];
+      b.target_add(res[1]);
+      ValueId u0 =
+          b.emit1(OpKind::Extract, 0, {u, b.constant_i32(0)}, Type::scalar());
+      ValueId bad = b.cmp(CmpOp::Gt, u0, b.constant(1.0));
+      b.if_else(
+          bad,
+          [&]() -> std::vector<ValueId> {
+            b.reject("unit_vector > 1");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      b.target_add(u0);
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("unit_vector keeps > 1.0 Reject",
+                count_kind(p.m, p.fn, OpKind::Reject) == 1);
+    auto c = compile(p);
+    expect_true("unit_vector normal accepts", !evaluate(*c, {3.0, 4.0}).threw);
+    expect_true("unit_vector subnormal {2.5e-162, 0} -> 1.125 still rejects",
+                evaluate(*c, {2.5e-162, 0.0}).threw);
+  }
+
+  // 8. Codex R1 P1 #3: dominating OP_NORMAL_LPDF(y, mu, sigma) accepts
+  //    sigma = +Inf, so a subsequent check_positive_finite(sigma) MUST keep
+  //    the finiteness check and still reject sigma = +Inf.
+  {
+    Prog p = build([&](Builder& b) {
+      ValueId sigma = b.param(Type::scalar());
+      ValueId lp =
+          bind_and_call(b, OP_NORMAL_LPDF, DensityMode::all_active(3).byte(),
+                        {b.constant(0.5), b.constant(0.0), sigma}, {1, 1, 1},
+                        {Type::scalar()}, 1)[0];
+      b.target_add(lp);
+      ValueId is_inf =
+          b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, sigma),
+                b.constant(std::numeric_limits<double>::infinity()));
+      b.if_else(
+          is_inf,
+          [&]() -> std::vector<ValueId> {
+            b.reject("sigma must be finite");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      b.target_add(sigma);
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("normal_lpdf sigma does not drop subsequent is_inf Reject",
+                count_kind(p.m, p.fn, OpKind::Reject) == 1);
+    auto c = compile(p);
+    expect_true("normal_lpdf + finite check accepts finite sigma",
+                !evaluate(*c, {1.5}).threw);
+    expect_true("normal_lpdf + finite check still rejects sigma = +Inf",
+                evaluate(*c, {std::numeric_limits<double>::infinity()}).threw);
+  }
+
+  // 9. Codex R1 P1 #4: strict subtraction rounding: 1e308 - (-2.0) == 1e308,
+  //    so `1e308 - b > 1e308` with `b < 0` MUST NOT fold to true.
+  {
+    Prog p = build([&](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      b.if_else(
+          b.unary(UnaryOp::Not, b.cmp(CmpOp::Lt, x, b.constant(0.0))),
+          [&]() -> std::vector<ValueId> {
+            b.reject("x must be < 0");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      ValueId diff = b.binary(BinaryOp::Sub, b.constant(1e308), x);
+      b.if_else(
+          b.unary(UnaryOp::Not, b.cmp(CmpOp::Gt, diff, b.constant(1e308))),
+          [&]() -> std::vector<ValueId> {
+            b.reject("1e308 - x must be > 1e308");
+            return {};
+          },
+          []() -> std::vector<ValueId> { return {}; });
+      b.target_add(diff);
+    });
+    run_stanlir_passes(p.m, p.fn);
+    expect_true("strict sub nonzero bound keeps Reject",
+                count_kind(p.m, p.fn, OpKind::Reject) == 2);
+    auto c = compile(p);
+    expect_true("strict sub 1e308 - (-2.0) == 1e308 still rejects > 1e308",
+                evaluate(*c, {-2.0}).threw);
+  }
+
+  // 10. Codex R1 #6: cold-branch exact first-failing index/message parity on
+  //     leaf-hoisted Loop 1 when lanes 0..4 are valid (+Inf) and lane 5 is NaN.
+  {
+    constexpr int64_t N = 32;
+    auto build_case = [&]() {
+      return build([&](Builder& b) {
+        ValueId a = b.param(Type::scalar());
+        ValueId bS = b.param(Type::scalar());
+        std::vector<double> s_vals((size_t)N, 1.0);
+        s_vals[5] = -1.0;
+        ValueId S = b.constant_vec(s_vals);
+        ValueId prod =
+            bind_and_call(b, OP_MUL, 0, {bS, S}, {1, N}, {Type::vec(N)}, N)[0];
+        ValueId eta = bind_and_call(b, OP_ADD, 0, {a, prod}, {1, N},
+                                    {Type::vec(N)}, N)[0];
+        ValueId prob =
+            bind_and_call(b, OP_INV_LOGIT, 0, {eta}, {N}, {Type::vec(N)}, N)[0];
+        b.for_loop(
+            b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+            [&](ValueId iv,
+                const std::vector<ValueId>&) -> std::vector<ValueId> {
+              ValueId idx1 = b.binary(BinaryOp::IAdd, iv, b.constant_i32(1));
+              ValueId e =
+                  b.emit1(OpKind::Extract, 0, {prob, iv}, Type::scalar());
+              ValueId ge0 = b.cmp(CmpOp::Ge, e, b.constant(0.0));
+              ValueId le1 = b.cmp(CmpOp::Le, e, b.constant(1.0));
+              ValueId bad =
+                  b.unary(UnaryOp::Not, b.binary(BinaryOp::And, ge0, le1));
+              b.if_else(
+                  bad,
+                  [&]() -> std::vector<ValueId> {
+                    MessageSpec spec;
+                    spec.error = MessageError::Domain;
+                    spec.chunks = {"prob[", "] invalid"};
+                    spec.shapes.emplace_back();
+                    spec.shapes.back().integer = true;
+                    b.message(OpKind::Reject, spec, {idx1});
+                    return {};
+                  },
+                  []() -> std::vector<ValueId> { return {}; });
+              return {};
+            });
+        b.target_add(b.reduce(ReduceOp::Sum, prob));
+      });
+    };
+    Prog p_ref = build_case();
+    Prog p_opt = build_case();
+    run_stanlir_passes(p_opt.m, p_opt.fn);
+    expect_true("cold-branch parity test hoisted Loop 1",
+                count_top_level_for(p_opt.m, p_opt.fn) == 0);
+    auto c_ref = compile(p_ref);
+    auto c_opt = compile(p_opt);
+    const double kInf = std::numeric_limits<double>::infinity();
+    Outcome o_ref = evaluate(*c_ref, {kInf, kInf});
+    Outcome o_opt = evaluate(*c_opt, {kInf, kInf});
+    expect_true("cold-branch parity both reject at lane 5",
+                o_ref.threw && o_opt.threw);
+    expect_true("cold-branch parity exact message & 1-based index 6",
+                o_ref.error == o_opt.error &&
+                    o_opt.error.find("prob[6] invalid") != std::string::npos);
+  }
+}
+
 void test_m4_vec_stdlib_semantics() {
   std::function<void(const Module&, RegionId,
                      const std::function<void(const ir::Op&)>&)>
@@ -12612,6 +13080,7 @@ int main() {
       {"lower_pow_int", test_lower_pow_int},
       {"vectorize_strip_mine", test_vectorize_strip_mine},
       {"prove_no_throw_log1p_log1m", test_prove_no_throw_log1p_log1m},
+      {"transform_bound_check_elim", test_transform_bound_check_elim},
       {"m4_vec_stdlib_semantics", test_m4_vec_stdlib_semantics},
       {"m4_partition_data_select_loops", test_m4_partition_data_select_loops},
       {"m5_fuse_elementwise_into_loops", test_m5_fuse_elementwise_into_loops},
