@@ -1,12 +1,11 @@
-// Shared machinery for the density kernel shards.
+// Shared machinery for the legacy density and CDF kernel shards.
 //
-// One translation unit used to hold all of this and every instantiation
-// it drives: every list entry times every activity mask times every
-// scalar-or-vector shape of its arguments, which peaked at 7.6 GB of
-// compiler memory and took most of an hour on a CI runner while the other
-// cores idled. The definitions now
-// live in densities_*.cpp, one shard per group, and this header is what
-// they share. Nothing here instantiates anything on its own.
+// Elementary continuous densities and CDFs live in runtime/stdlib/
+// (stdlib_densities*.cpp). The remaining Stan Math-backed special-function
+// and discrete CDFs live in densities_cdf_a.cpp (2 instantiations per CDF:
+// all-scalar fast path and all-vector broadcast path). Remaining density
+// shards live in densities_*.cpp and share this header without instantiating
+// anything on its own.
 //
 // The generated forwards are `<fn>_fwd_gen` in namespace stanli::dens,
 // which is a named namespace rather than an anonymous one because
@@ -391,162 +390,6 @@ int64_t density_scratch(const Op& op, const Slot* slots) {
         [](const auto&... a) { return stan::math::fn<false>(a...); });    \
   }
 
-// Distribution functions: one form, no propto, and no elementwise
-// variant either. No lowering emits the elementwise mode for a cdf, so it
-// cannot arrive -- writing
-// this separately from density_fwd_v is what keeps the per-lane binding
-// from being instantiated for 75 functions that will never use it. It is
-// not merely wasted code: some cdfs do not survive being handed a bare
-// scalar rvar where their vector overload expects a container.
-template <int NArgs, typename F>
-void cdf_fwd(KernelCtx& ctx, F&& f) {
-  // Cannot happen today -- no lowering emits the elementwise mode for a cdf
-  // -- but the failure if it ever did
-  // would be silent: out would be len N and only element 0 written. Say
-  // so instead. The branch costs nothing next to an incomplete beta.
-  if (density_mode(ctx).elementwise)
-    throw std::runtime_error("cdf: elementwise variant not implemented");
-  // Tier 0: no propto family, so the first lambda is never instantiated; it
-  // exists to satisfy the shared signature.
-  density_fwd_sum<NArgs, 0, 0>(
-      ctx, [](const auto&...) { return 0.0; }, std::forward<F>(f));
-}
-
-template <bool IsCcdf>
-inline void logistic_cdf_fused_fwd(KernelCtx& ctx) {
-  static constexpr const char* fn = IsCcdf ? "logistic_lccdf" : "logistic_lcdf";
-  const DensityMode mode = density_mode(ctx);
-  if (mode.elementwise)
-    throw std::runtime_error("cdf: elementwise variant not implemented");
-  const int64_t ny = ctx.in[0].len, nmu = ctx.in[1].len, nsig = ctx.in[2].len;
-  const double* y = ctx.in[0].data;
-  const double* mu = ctx.in[1].data;
-  const double* sig = ctx.in[2].data;
-  {
-    int64_t expected = 1;
-    bool mismatch = false;
-    for (int64_t len : {ny, nmu, nsig}) {
-      if (len == 1) continue;
-      if (expected == 1)
-        expected = len;
-      else if (len != expected)
-        mismatch = true;
-    }
-    if (mismatch) {
-      stan::math::check_consistent_sizes(
-          fn, "Random variable", Eigen::Map<const Eigen::VectorXd>(y, ny),
-          "Location parameter", Eigen::Map<const Eigen::VectorXd>(mu, nmu),
-          "Scale parameter", Eigen::Map<const Eigen::VectorXd>(sig, nsig));
-    }
-  }
-  for (int64_t i = 0; i < ny; ++i)
-    stan::math::check_not_nan(fn, "Random variable", y[i]);
-  for (int64_t i = 0; i < nmu; ++i)
-    stan::math::check_finite(fn, "Location parameter", mu[i]);
-  for (int64_t i = 0; i < nsig; ++i)
-    stan::math::check_positive_finite(fn, "Scale parameter", sig[i]);
-  double* dy = ctx.scratch;
-  double* dmu = dy + ny;
-  double* dsig = dmu + nmu;
-  double* connected = dsig + nsig;
-  if (ny == 0 || nmu == 0 || nsig == 0) {
-    ctx.out.data[0] = 0.0;
-    *connected = 0.0;
-    return;
-  }
-  const int64_t N = std::max({ny, nmu, nsig});
-  const bool need_grad = !values_only(ctx);
-  const bool y_act = need_grad && mode.is_active(0);
-  const bool mu_act = need_grad && mode.is_active(1);
-  const bool sig_act = need_grad && mode.is_active(2);
-  if (y_act && ny == 1) dy[0] = 0.0;
-  if (mu_act && nmu == 1) dmu[0] = 0.0;
-  if (sig_act && nsig == 1) dsig[0] = 0.0;
-  if constexpr (!IsCcdf) {
-    for (int64_t i = 0; i < ny; ++i) {
-      if (y[i] == stan::math::NEGATIVE_INFTY) {
-        ctx.out.data[0] = stan::math::NEGATIVE_INFTY;
-        *connected = 0.0;
-        return;
-      }
-    }
-  }
-  double P = 0.0;
-  double dy_sum = 0.0, dmu_sum = 0.0, dsig_sum = 0.0;
-  const int64_t sy = ny == 1 ? 0 : 1;
-  const int64_t smu = nmu == 1 ? 0 : 1;
-  const int64_t ssig = nsig == 1 ? 0 : 1;
-  for (int64_t n = 0; n < N; ++n) {
-    const double yn = y[n * sy];
-    if constexpr (IsCcdf) {
-      if (yn == stan::math::NEGATIVE_INFTY) {
-        if (y_act && ny > 1) dy[n] = 0.0;
-        if (mu_act && nmu > 1) dmu[n] = 0.0;
-        if (sig_act && nsig > 1) dsig[n] = 0.0;
-        continue;
-      }
-    }
-    if (yn == stan::math::INFTY) {
-      if constexpr (IsCcdf) {
-        ctx.out.data[0] = stan::math::NEGATIVE_INFTY;
-        *connected = 0.0;
-        return;
-      } else {
-        if (y_act && ny > 1) dy[n] = 0.0;
-        if (mu_act && nmu > 1) dmu[n] = 0.0;
-        if (sig_act && nsig > 1) dsig[n] = 0.0;
-        continue;
-      }
-    }
-    const double mun = mu[n * smu];
-    const double sign = sig[n * ssig];
-    const double inv_sig = 1.0 / sign;
-    const double z = (yn - mun) * inv_sig;
-    // Exact log-scale form:
-    //   lcdf:  log(inv_logit(z))  = -log1p_exp(-z),  d/dz =  inv_logit(-z)
-    //   lccdf: log(inv_logit(-z)) = -log1p_exp( z),  d/dz = -inv_logit( z)
-    const double u = IsCcdf ? z : -z;
-    double log_p, q;
-    if (u > 0.0) {
-      const double emu = std::exp(-u);
-      log_p = -(u + std::log1p(emu));
-      q = 1.0 / (1.0 + emu);
-    } else {
-      const double eu = std::exp(u);
-      log_p = -std::log1p(eu);
-      q = eu / (1.0 + eu);
-    }
-    P += log_p;
-    if (need_grad) {
-      const double g_y = (IsCcdf ? -q : q) * inv_sig;
-      if (y_act) {
-        if (ny > 1)
-          dy[n] = g_y;
-        else
-          dy_sum += g_y;
-      }
-      if (mu_act) {
-        if (nmu > 1)
-          dmu[n] = -g_y;
-        else
-          dmu_sum -= g_y;
-      }
-      if (sig_act) {
-        const double g_sig = -z * g_y;
-        if (nsig > 1)
-          dsig[n] = g_sig;
-        else
-          dsig_sum += g_sig;
-      }
-    }
-  }
-  if (y_act && ny == 1) dy[0] = dy_sum;
-  if (mu_act && nmu == 1) dmu[0] = dmu_sum;
-  if (sig_act && nsig == 1) dsig[0] = dsig_sum;
-  ctx.out.data[0] = P;
-  *connected = 1.0;
-}
-
 inline void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
   static constexpr const char* fn = "poisson_lcdf";
   const DensityMode mode = density_mode(ctx);
@@ -603,33 +446,6 @@ inline void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
   ctx.out.data[0] = P;
   *connected = 1.0;
 }
-
-#define STANLI_DEFINE_CDF_FWD(code, fn, n)                                  \
-  void fn##_fwd_gen(KernelCtx& ctx) {                                       \
-    if constexpr (code == OP_LOGISTIC_LCDF) {                               \
-      logistic_cdf_fused_fwd<false>(ctx);                                   \
-      return;                                                               \
-    } else if constexpr (code == OP_LOGISTIC_LCCDF) {                       \
-      logistic_cdf_fused_fwd<true>(ctx);                                    \
-      return;                                                               \
-    }                                                                       \
-    cdf_fwd<n>(ctx, [](const auto&... a) { return stan::math::fn(a...); }); \
-  }
-
-// Integer-outcome cdfs. Same as above with the count read from idata,
-// the way the lpmfs read theirs -- a whole vector of outcomes in one
-// call, since the summed form is the only one these have.
-#define STANLI_DEFINE_INT_CDF_FWD(code, fn, nreal)                             \
-  void fn##_fwd_gen(KernelCtx& ctx) {                                          \
-    if constexpr (code == OP_POISSON_LCDF) {                                   \
-      poisson_lcdf_fused_fwd(ctx);                                             \
-      return;                                                                  \
-    }                                                                          \
-    Eigen::Map<const Eigen::VectorXi> y(                                       \
-        ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));                    \
-    cdf_fwd<nreal>(ctx,                                                        \
-                   [&](const auto&... a) { return stan::math::fn(y, a...); }); \
-  }
 
 // Declarations of everything the shards define, so registration in
 // densities.cpp can name them without seeing their bodies.

@@ -3508,6 +3508,487 @@ void emit_exp_mod_normal_lpdf_vec_inline(Builder& b, const std::vector<ValueId>&
   emit_stdlib_vec_checked_loop(b, spec);
 }
 
+// exp_mod_normal_lccdf_check1(y, idx)
+void emit_exp_mod_normal_lccdf_check_0(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = b.cmp((CmpOp)5, args[0], args[0]);
+  b.if_else(
+      v4,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v15 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v15,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"exp_mod_normal_lccdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {idx_val, args[0]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"exp_mod_normal_lccdf: Random variable is ", ", but must be not nan!"}, {false}, {args[0]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// exp_mod_normal_lccdf_check2(mu, idx)
+void emit_exp_mod_normal_lccdf_check_1(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = inline_unary(b, (UnaryOp)10, args[1], 0u, 0u, 0u);
+  const ValueId v5 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v6 = b.cmp((CmpOp)4, v4, v5);
+  const ValueId v10 = b.constant_i32(1);
+  const ValueId v11 = b.cmp((CmpOp)5, args[1], args[1]);
+  const ValueId v15 = inline_cast(b, (CastOp)1, v11, 0u);
+  const ValueId v16 = b.select(v6, v10, v15);
+  const ValueId v18 = b.cmp((CmpOp)5, v16, v1);
+  b.if_else(
+      v18,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v26 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v26,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"exp_mod_normal_lccdf: Location parameter[", "] is ", ", but must be finite!"}, {true, false}, {idx_val, args[1]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"exp_mod_normal_lccdf: Location parameter is ", ", but must be finite!"}, {false}, {args[1]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// exp_mod_normal_lccdf_check3(sigma, idx)
+void emit_exp_mod_normal_lccdf_check_2(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = b.constant(0x0.0p+0);
+  const ValueId v5 = b.cmp((CmpOp)2, args[2], v4);
+  const ValueId v8 = inline_unary(b, (UnaryOp)28, v5, 0u, 0u, 0u);
+  const ValueId v12 = b.constant_i32(1);
+  const ValueId v13 = inline_unary(b, (UnaryOp)10, args[2], 0u, 0u, 0u);
+  const ValueId v14 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v15 = b.cmp((CmpOp)4, v13, v14);
+  const ValueId v19 = inline_cast(b, (CastOp)1, v15, 0u);
+  const ValueId v20 = b.select(v8, v12, v19);
+  const ValueId v22 = b.cmp((CmpOp)5, v20, v1);
+  b.if_else(
+      v22,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v30 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v30,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"exp_mod_normal_lccdf: Scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {idx_val, args[2]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"exp_mod_normal_lccdf: Scale parameter is ", ", but must be positive finite!"}, {false}, {args[2]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// exp_mod_normal_lccdf_check4(lambda, idx)
+void emit_exp_mod_normal_lccdf_check_3(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = b.constant(0x0.0p+0);
+  const ValueId v5 = b.cmp((CmpOp)2, args[3], v4);
+  const ValueId v8 = inline_unary(b, (UnaryOp)28, v5, 0u, 0u, 0u);
+  const ValueId v12 = b.constant_i32(1);
+  const ValueId v13 = inline_unary(b, (UnaryOp)10, args[3], 0u, 0u, 0u);
+  const ValueId v14 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v15 = b.cmp((CmpOp)4, v13, v14);
+  const ValueId v19 = inline_cast(b, (CastOp)1, v15, 0u);
+  const ValueId v20 = b.select(v8, v12, v19);
+  const ValueId v22 = b.cmp((CmpOp)5, v20, v1);
+  b.if_else(
+      v22,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v30 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v30,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"exp_mod_normal_lccdf: Inv_scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {idx_val, args[3]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"exp_mod_normal_lccdf: Inv_scale parameter is ", ", but must be positive finite!"}, {false}, {args[3]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// exp_mod_normal_lccdf_support(y, mu, sigma, lambda)
+ValueId emit_exp_mod_normal_lccdf_support(Builder& b, const std::vector<ValueId>& args) {
+  (void)args;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v3 = b.constant_i32(1);
+  const ValueId v9 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v10 = b.cmp((CmpOp)4, args[0], v9);
+  const ValueId v14 = b.constant(-std::numeric_limits<double>::infinity());
+  const ValueId v16 = b.constant(std::numeric_limits<double>::quiet_NaN());
+  const ValueId v18 = b.select(v10, v14, v16);
+  const ValueId v19 = b.select(v10, v3, v1);
+  const ValueId v21 = b.cmp((CmpOp)4, v19, v1);
+  const ValueId v22 = b.constant(0x0.0p+0);
+  const ValueId v23 = b.select(v21, v22, v18);
+  return v23;
+}
+ValueId emit_exp_mod_normal_lccdf_body(Builder& b, const std::vector<ValueId>& args,
+                         unsigned keep) {
+  (void)args;
+  switch (keep) {
+    case 1u: {
+      const ValueId v9 = b.constant(-std::numeric_limits<double>::infinity());
+      const ValueId v10 = b.cmp((CmpOp)4, args[0], v9);
+      const ValueId v11 = b.constant(0x1.0000000000000p+0);
+      const ValueId v12 = b.constant(0x0.0p+0);
+      const ValueId v13 = b.select(v10, v11, v12);
+      const ValueId v14 = b.constant(0x0.0p+0);
+      const ValueId v15 = b.cmp((CmpOp)5, v13, v14);
+      const ValueId v16 = b.select(v15, args[1], args[0]);
+      const ValueId v17 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+      const ValueId v18 = inline_binary(b, (BinaryOp)1, v16, args[1], 0u, 0u);
+      const ValueId v19 = inline_binary(b, (BinaryOp)2, args[3], args[2], 0u, 0u);
+      const ValueId v20 = b.constant(0x1.6a09e667f3bcdp-1);
+      const ValueId v21 = inline_binary(b, (BinaryOp)2, v18, v20, 0u, 0u);
+      const ValueId v22 = inline_binary(b, (BinaryOp)2, v21, v17, 0u, 0u);
+      const ValueId v23_p = b.binary(BinaryOp::Mul, v19, v20);
+      const ValueId v23 = b.binary(BinaryOp::Sub, v22, v23_p);
+      const ValueId v24 = inline_unary(b, (UnaryOp)18, v23, 0u, 0u, 0u);
+      const ValueId v25 = b.constant(0x1.0000000000000p+0);
+      const ValueId v26 = inline_binary(b, (BinaryOp)0, v25, v24, 0u, 0u);
+      const ValueId v27 = b.constant(0x1.0000000000000p-1);
+      const ValueId v28 = inline_binary(b, (BinaryOp)2, v27, v26, 0u, 0u);
+      const ValueId v29 = inline_unary(b, (UnaryOp)9, v19, 0u, 0u, 0u);
+      const ValueId v30 = inline_binary(b, (BinaryOp)2, args[3], v18, 0u, 0u);
+      const ValueId v31_p = b.binary(BinaryOp::Mul, v27, v29);
+      const ValueId v31 = b.binary(BinaryOp::Sub, v31_p, v30);
+      const ValueId v32 = inline_unary(b, (UnaryOp)1, v31, 0u, 0u, 0u);
+      const ValueId v33 = inline_unary(b, (UnaryOp)18, v22, 0u, 0u, 0u);
+      const ValueId v34_p = b.binary(BinaryOp::Mul, v27, v33);
+      const ValueId v34 = b.binary(BinaryOp::Sub, v27, v34_p);
+      const ValueId v35_p = b.binary(BinaryOp::Mul, v32, v28);
+      const ValueId v35 = b.binary(BinaryOp::Add, v35_p, v34);
+      const ValueId v36 = inline_unary(b, (UnaryOp)2, v35, 0u, 0u, 0u);
+      const ValueId v37 = b.select(v15, v14, v36);
+      return v37;
+    }
+    default:
+      return b.constant(0.0);
+  }
+}
+ValueId emit_exp_mod_normal_lccdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  (void)active_mask;
+  (void)propto;
+  const unsigned keep = 1u;
+  const ValueId idx0 = b.constant_i32(0);
+  emit_exp_mod_normal_lccdf_check_0(b, args, idx0);
+  emit_exp_mod_normal_lccdf_check_1(b, args, idx0);
+  emit_exp_mod_normal_lccdf_check_2(b, args, idx0);
+  emit_exp_mod_normal_lccdf_check_3(b, args, idx0);
+  if (keep == 0) return b.constant(0.0);
+  const ValueId outside = inline_outside_from_support(
+      b, emit_exp_mod_normal_lccdf_support(b, args));
+  return b.if_else(
+      outside,
+      [&]() -> std::vector<ValueId> {
+        return {b.constant(-std::numeric_limits<double>::infinity())};
+      },
+      [&]() -> std::vector<ValueId> { return {emit_exp_mod_normal_lccdf_body(b, args, keep)}; })[0];
+}
+void emit_exp_mod_normal_lccdf_vec_inline(Builder& b, const std::vector<ValueId>& args,
+                            int64_t N, uint8_t active_mask, bool propto,
+                            uint8_t target_add_flags, uint32_t data_mask) {
+  (void)active_mask;
+  (void)propto;
+  const unsigned keep = 1u;
+  StdlibVecLoopSpec spec;
+  spec.args = &args;
+  spec.n_int = 0;
+  spec.N = N;
+  spec.data_mask = data_mask;
+  spec.target_add_flags = target_add_flags;
+  spec.checks.push_back({0x1u, 0, emit_exp_mod_normal_lccdf_check_0});
+  spec.checks.push_back({0x2u, 1, emit_exp_mod_normal_lccdf_check_1});
+  spec.checks.push_back({0x4u, 2, emit_exp_mod_normal_lccdf_check_2});
+  spec.checks.push_back({0x8u, 3, emit_exp_mod_normal_lccdf_check_3});
+  if (keep == 0) {
+    emit_stdlib_vec_checked_loop(b, spec);
+    return;
+  }
+  spec.support_arg_mask = 0xfu;
+  spec.emit_support = emit_exp_mod_normal_lccdf_support;
+  spec.emit_body = [keep](Builder& b, const std::vector<ValueId>& rargs) -> ValueId {
+    return emit_exp_mod_normal_lccdf_body(b, rargs, keep);
+  };
+  emit_stdlib_vec_checked_loop(b, spec);
+}
+
+// exp_mod_normal_lcdf_check1(y, idx)
+void emit_exp_mod_normal_lcdf_check_0(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = b.cmp((CmpOp)5, args[0], args[0]);
+  b.if_else(
+      v4,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v15 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v15,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"exp_mod_normal_lcdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {idx_val, args[0]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"exp_mod_normal_lcdf: Random variable is ", ", but must be not nan!"}, {false}, {args[0]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// exp_mod_normal_lcdf_check2(mu, idx)
+void emit_exp_mod_normal_lcdf_check_1(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = inline_unary(b, (UnaryOp)10, args[1], 0u, 0u, 0u);
+  const ValueId v5 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v6 = b.cmp((CmpOp)4, v4, v5);
+  const ValueId v10 = b.constant_i32(1);
+  const ValueId v11 = b.cmp((CmpOp)5, args[1], args[1]);
+  const ValueId v15 = inline_cast(b, (CastOp)1, v11, 0u);
+  const ValueId v16 = b.select(v6, v10, v15);
+  const ValueId v18 = b.cmp((CmpOp)5, v16, v1);
+  b.if_else(
+      v18,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v26 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v26,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"exp_mod_normal_lcdf: Location parameter[", "] is ", ", but must be finite!"}, {true, false}, {idx_val, args[1]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"exp_mod_normal_lcdf: Location parameter is ", ", but must be finite!"}, {false}, {args[1]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// exp_mod_normal_lcdf_check3(sigma, idx)
+void emit_exp_mod_normal_lcdf_check_2(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = b.constant(0x0.0p+0);
+  const ValueId v5 = b.cmp((CmpOp)2, args[2], v4);
+  const ValueId v8 = inline_unary(b, (UnaryOp)28, v5, 0u, 0u, 0u);
+  const ValueId v12 = b.constant_i32(1);
+  const ValueId v13 = inline_unary(b, (UnaryOp)10, args[2], 0u, 0u, 0u);
+  const ValueId v14 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v15 = b.cmp((CmpOp)4, v13, v14);
+  const ValueId v19 = inline_cast(b, (CastOp)1, v15, 0u);
+  const ValueId v20 = b.select(v8, v12, v19);
+  const ValueId v22 = b.cmp((CmpOp)5, v20, v1);
+  b.if_else(
+      v22,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v30 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v30,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"exp_mod_normal_lcdf: Scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {idx_val, args[2]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"exp_mod_normal_lcdf: Scale parameter is ", ", but must be positive finite!"}, {false}, {args[2]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// exp_mod_normal_lcdf_check4(lambda, idx)
+void emit_exp_mod_normal_lcdf_check_3(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = b.constant(0x0.0p+0);
+  const ValueId v5 = b.cmp((CmpOp)2, args[3], v4);
+  const ValueId v8 = inline_unary(b, (UnaryOp)28, v5, 0u, 0u, 0u);
+  const ValueId v12 = b.constant_i32(1);
+  const ValueId v13 = inline_unary(b, (UnaryOp)10, args[3], 0u, 0u, 0u);
+  const ValueId v14 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v15 = b.cmp((CmpOp)4, v13, v14);
+  const ValueId v19 = inline_cast(b, (CastOp)1, v15, 0u);
+  const ValueId v20 = b.select(v8, v12, v19);
+  const ValueId v22 = b.cmp((CmpOp)5, v20, v1);
+  b.if_else(
+      v22,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v30 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v30,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"exp_mod_normal_lcdf: Inv_scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {idx_val, args[3]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"exp_mod_normal_lcdf: Inv_scale parameter is ", ", but must be positive finite!"}, {false}, {args[3]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// exp_mod_normal_lcdf_support(y, mu, sigma, lambda)
+ValueId emit_exp_mod_normal_lcdf_support(Builder& b, const std::vector<ValueId>& args) {
+  (void)args;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v3 = b.constant_i32(1);
+  const ValueId v9 = b.constant(-std::numeric_limits<double>::infinity());
+  const ValueId v10 = b.cmp((CmpOp)4, args[0], v9);
+  const ValueId v16 = b.constant(std::numeric_limits<double>::quiet_NaN());
+  const ValueId v18 = b.select(v10, v9, v16);
+  const ValueId v19 = b.select(v10, v3, v1);
+  const ValueId v21 = b.cmp((CmpOp)4, v19, v1);
+  const ValueId v22 = b.constant(0x0.0p+0);
+  const ValueId v23 = b.select(v21, v22, v18);
+  return v23;
+}
+ValueId emit_exp_mod_normal_lcdf_body(Builder& b, const std::vector<ValueId>& args,
+                         unsigned keep) {
+  (void)args;
+  switch (keep) {
+    case 1u: {
+      const ValueId v9 = b.constant(std::numeric_limits<double>::infinity());
+      const ValueId v10 = b.cmp((CmpOp)4, args[0], v9);
+      const ValueId v11 = b.constant(0x1.0000000000000p+0);
+      const ValueId v12 = b.constant(0x0.0p+0);
+      const ValueId v13 = b.select(v10, v11, v12);
+      const ValueId v14 = b.constant(0x0.0p+0);
+      const ValueId v15 = b.cmp((CmpOp)5, v13, v14);
+      const ValueId v16 = b.select(v15, args[1], args[0]);
+      const ValueId v17 = inline_unary(b, (UnaryOp)24, args[2], 0u, 0u, 0u);
+      const ValueId v18 = inline_binary(b, (BinaryOp)1, v16, args[1], 0u, 0u);
+      const ValueId v19 = inline_binary(b, (BinaryOp)2, args[3], args[2], 0u, 0u);
+      const ValueId v20 = b.constant(0x1.6a09e667f3bcdp-1);
+      const ValueId v21 = inline_binary(b, (BinaryOp)2, v18, v20, 0u, 0u);
+      const ValueId v22 = inline_binary(b, (BinaryOp)2, v21, v17, 0u, 0u);
+      const ValueId v23_p = b.binary(BinaryOp::Mul, v19, v20);
+      const ValueId v23 = b.binary(BinaryOp::Sub, v22, v23_p);
+      const ValueId v24 = inline_unary(b, (UnaryOp)18, v23, 0u, 0u, 0u);
+      const ValueId v25 = b.constant(0x1.0000000000000p+0);
+      const ValueId v26 = inline_binary(b, (BinaryOp)0, v25, v24, 0u, 0u);
+      const ValueId v27 = b.constant(0x1.0000000000000p-1);
+      const ValueId v28 = inline_binary(b, (BinaryOp)2, v27, v26, 0u, 0u);
+      const ValueId v29 = inline_unary(b, (UnaryOp)9, v19, 0u, 0u, 0u);
+      const ValueId v30 = inline_binary(b, (BinaryOp)2, args[3], v18, 0u, 0u);
+      const ValueId v31_p = b.binary(BinaryOp::Mul, v27, v29);
+      const ValueId v31 = b.binary(BinaryOp::Sub, v31_p, v30);
+      const ValueId v32 = inline_unary(b, (UnaryOp)1, v31, 0u, 0u, 0u);
+      const ValueId v33 = inline_unary(b, (UnaryOp)18, v22, 0u, 0u, 0u);
+      const ValueId v34_p = b.binary(BinaryOp::Mul, v27, v33);
+      const ValueId v34 = b.binary(BinaryOp::Add, v34_p, v27);
+      const ValueId v35_p = b.binary(BinaryOp::Mul, v32, v28);
+      const ValueId v35 = b.binary(BinaryOp::Sub, v34, v35_p);
+      const ValueId v36 = inline_unary(b, (UnaryOp)2, v35, 0u, 0u, 0u);
+      const ValueId v37 = b.select(v15, v14, v36);
+      return v37;
+    }
+    default:
+      return b.constant(0.0);
+  }
+}
+ValueId emit_exp_mod_normal_lcdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  (void)active_mask;
+  (void)propto;
+  const unsigned keep = 1u;
+  const ValueId idx0 = b.constant_i32(0);
+  emit_exp_mod_normal_lcdf_check_0(b, args, idx0);
+  emit_exp_mod_normal_lcdf_check_1(b, args, idx0);
+  emit_exp_mod_normal_lcdf_check_2(b, args, idx0);
+  emit_exp_mod_normal_lcdf_check_3(b, args, idx0);
+  if (keep == 0) return b.constant(0.0);
+  const ValueId outside = inline_outside_from_support(
+      b, emit_exp_mod_normal_lcdf_support(b, args));
+  return b.if_else(
+      outside,
+      [&]() -> std::vector<ValueId> {
+        return {b.constant(-std::numeric_limits<double>::infinity())};
+      },
+      [&]() -> std::vector<ValueId> { return {emit_exp_mod_normal_lcdf_body(b, args, keep)}; })[0];
+}
+void emit_exp_mod_normal_lcdf_vec_inline(Builder& b, const std::vector<ValueId>& args,
+                            int64_t N, uint8_t active_mask, bool propto,
+                            uint8_t target_add_flags, uint32_t data_mask) {
+  (void)active_mask;
+  (void)propto;
+  const unsigned keep = 1u;
+  StdlibVecLoopSpec spec;
+  spec.args = &args;
+  spec.n_int = 0;
+  spec.N = N;
+  spec.data_mask = data_mask;
+  spec.target_add_flags = target_add_flags;
+  spec.checks.push_back({0x1u, 0, emit_exp_mod_normal_lcdf_check_0});
+  spec.checks.push_back({0x2u, 1, emit_exp_mod_normal_lcdf_check_1});
+  spec.checks.push_back({0x4u, 2, emit_exp_mod_normal_lcdf_check_2});
+  spec.checks.push_back({0x8u, 3, emit_exp_mod_normal_lcdf_check_3});
+  if (keep == 0) {
+    emit_stdlib_vec_checked_loop(b, spec);
+    return;
+  }
+  spec.support_arg_mask = 0xfu;
+  spec.emit_support = emit_exp_mod_normal_lcdf_support;
+  spec.emit_body = [keep](Builder& b, const std::vector<ValueId>& rargs) -> ValueId {
+    return emit_exp_mod_normal_lcdf_body(b, rargs, keep);
+  };
+  emit_stdlib_vec_checked_loop(b, spec);
+}
+
 // exponential_check1(y, idx)
 void emit_exponential_lpdf_check_0(Builder& b, const std::vector<ValueId>& args,
                           ValueId idx_val) {
@@ -12017,6 +12498,8 @@ bool has_stdlib_density_inline(uint16_t opcode) {
     case OP_DOUBLE_EXPONENTIAL_LCCDF:
     case OP_DOUBLE_EXPONENTIAL_LCDF:
     case OP_EXP_MOD_NORMAL_LPDF:
+    case OP_EXP_MOD_NORMAL_LCCDF:
+    case OP_EXP_MOD_NORMAL_LCDF:
     case OP_EXPONENTIAL_LPDF:
     case OP_EXPONENTIAL_CDF:
     case OP_EXPONENTIAL_LCCDF:
@@ -12086,6 +12569,8 @@ bool has_stdlib_density_vec_inline(uint16_t opcode) {
     case OP_DOUBLE_EXPONENTIAL_LCCDF:
     case OP_DOUBLE_EXPONENTIAL_LCDF:
     case OP_EXP_MOD_NORMAL_LPDF:
+    case OP_EXP_MOD_NORMAL_LCCDF:
+    case OP_EXP_MOD_NORMAL_LCDF:
     case OP_EXPONENTIAL_LPDF:
     case OP_EXPONENTIAL_LCCDF:
     case OP_FRECHET_LPDF:
@@ -12233,6 +12718,14 @@ ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,
     case OP_EXP_MOD_NORMAL_LPDF:
       if (args.size() == 4)
         return emit_exp_mod_normal_lpdf_inline(b, args, active_mask, propto);
+      break;
+    case OP_EXP_MOD_NORMAL_LCCDF:
+      if (args.size() == 4)
+        return emit_exp_mod_normal_lccdf_inline(b, args, active_mask, propto);
+      break;
+    case OP_EXP_MOD_NORMAL_LCDF:
+      if (args.size() == 4)
+        return emit_exp_mod_normal_lcdf_inline(b, args, active_mask, propto);
       break;
     case OP_EXPONENTIAL_LPDF:
       if (args.size() == 2)
@@ -12534,6 +13027,20 @@ bool emit_stdlib_density_vec_inline(uint16_t opcode, Builder& b,
     case OP_EXP_MOD_NORMAL_LPDF:
       if (args.size() == 4) {
         emit_exp_mod_normal_lpdf_vec_inline(b, args, N, active_mask, propto,
+                                      target_add_flags, data_mask);
+        return true;
+      }
+      break;
+    case OP_EXP_MOD_NORMAL_LCCDF:
+      if (args.size() == 4) {
+        emit_exp_mod_normal_lccdf_vec_inline(b, args, N, active_mask, propto,
+                                      target_add_flags, data_mask);
+        return true;
+      }
+      break;
+    case OP_EXP_MOD_NORMAL_LCDF:
+      if (args.size() == 4) {
+        emit_exp_mod_normal_lcdf_vec_inline(b, args, N, active_mask, propto,
                                       target_add_flags, data_mask);
         return true;
       }

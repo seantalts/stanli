@@ -1496,8 +1496,8 @@ Call stan_cdf_call(const In& in, unsigned active, Fn&& fn) {
 }
 
 void test_cdfs() {
-  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 42,
-        "42 stdlib CDF/LCDF/LCCDFs registered");
+  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 45,
+        "45 stdlib CDF/LCDF/LCCDFs registered");
   std::mt19937_64 rng(99);
   auto check_cdf = [&](auto KTag, const char* name, uint16_t op,
                        const std::vector<std::pair<double, double>>& bounds,
@@ -1541,6 +1541,21 @@ void test_cdfs() {
             {{-2.0, 2.0}, {-1.0, 1.0}, {0.5, 2.0}},
             [](const auto& y, const auto& m, const auto& s) {
               return stan::math::normal_cdf(y, m, s);
+            });
+  check_cdf(K4, "exp_mod_normal_cdf", OP_EXP_MOD_NORMAL_CDF,
+            {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
+            [](const auto& y, const auto& m, const auto& s, const auto& l) {
+              return stan::math::exp_mod_normal_cdf(y, m, s, l);
+            });
+  check_cdf(K4, "exp_mod_normal_lcdf", OP_EXP_MOD_NORMAL_LCDF,
+            {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
+            [](const auto& y, const auto& m, const auto& s, const auto& l) {
+              return stan::math::exp_mod_normal_lcdf(y, m, s, l);
+            });
+  check_cdf(K4, "exp_mod_normal_lccdf", OP_EXP_MOD_NORMAL_LCCDF,
+            {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
+            [](const auto& y, const auto& m, const auto& s, const auto& l) {
+              return stan::math::exp_mod_normal_lccdf(y, m, s, l);
             });
   check_cdf(K2, "exponential_cdf", OP_EXPONENTIAL_CDF, {{0.1, 3.0}, {0.2, 2.0}},
             [](const auto& y, const auto& b) {
@@ -1775,6 +1790,87 @@ void test_cdfs() {
     check(u_zero.error.empty() && u_zero.lp == 0.0 &&
               u_zero.grad[0][0] == 0.0 && u_zero.grad[0][1] == 0.0,
           "uniform_cdf({-1, 0.5} | 0, 1): " + show(u_zero));
+    // exp_mod_normal_{cdf,lcdf,lccdf} boundaries, +/-inf, NaN, and domain
+    // checks.
+    {
+      const double inf = INFINITY;
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      const DensityMode all4{0x0Fu, false, false};
+
+      // y = -inf
+      const Call emn_cdf_ninf = run_kernel(OP_EXP_MOD_NORMAL_CDF,
+                                           {{-inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_cdf_ninf.error.empty() && emn_cdf_ninf.lp == 0.0 &&
+                emn_cdf_ninf.grad[0][0] == 0.0 &&
+                emn_cdf_ninf.grad[1][0] == 0.0 &&
+                emn_cdf_ninf.grad[2][0] == 0.0 &&
+                emn_cdf_ninf.grad[3][0] == 0.0,
+            "exp_mod_normal_cdf(-inf): " + show(emn_cdf_ninf));
+      const Call emn_lcdf_ninf = run_kernel(
+          OP_EXP_MOD_NORMAL_LCDF, {{-inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_lcdf_ninf.error.empty() && emn_lcdf_ninf.lp == -inf,
+            "exp_mod_normal_lcdf(-inf): " + show(emn_lcdf_ninf));
+      const Call emn_lccdf_ninf = run_kernel(
+          OP_EXP_MOD_NORMAL_LCCDF, {{-inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_lccdf_ninf.error.empty() && emn_lccdf_ninf.lp == 0.0 &&
+                emn_lccdf_ninf.grad[0][0] == 0.0 &&
+                emn_lccdf_ninf.grad[2][0] == 0.0 &&
+                emn_lccdf_ninf.grad[3][0] == 0.0,
+            "exp_mod_normal_lccdf(-inf): " + show(emn_lccdf_ninf));
+
+      // y = +inf (cdf gives 1 with zero partials, not NaN)
+      const Call emn_cdf_pinf =
+          run_kernel(OP_EXP_MOD_NORMAL_CDF, {{inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_cdf_pinf.error.empty() && emn_cdf_pinf.lp == 1.0 &&
+                emn_cdf_pinf.grad[0][0] == 0.0 &&
+                emn_cdf_pinf.grad[1][0] == 0.0 &&
+                emn_cdf_pinf.grad[2][0] == 0.0 &&
+                emn_cdf_pinf.grad[3][0] == 0.0,
+            "exp_mod_normal_cdf(+inf): " + show(emn_cdf_pinf));
+      const Call emn_lcdf_pinf = run_kernel(OP_EXP_MOD_NORMAL_LCDF,
+                                            {{inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_lcdf_pinf.error.empty() && emn_lcdf_pinf.lp == 0.0 &&
+                emn_lcdf_pinf.grad[0][0] == 0.0 &&
+                emn_lcdf_pinf.grad[2][0] == 0.0 &&
+                emn_lcdf_pinf.grad[3][0] == 0.0,
+            "exp_mod_normal_lcdf(+inf): " + show(emn_lcdf_pinf));
+      const Call emn_lccdf_pinf = run_kernel(
+          OP_EXP_MOD_NORMAL_LCCDF, {{inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_lccdf_pinf.error.empty() && emn_lccdf_pinf.lp == -inf,
+            "exp_mod_normal_lccdf(+inf): " + show(emn_lccdf_pinf));
+
+      // Domain rejections: NaN y, non-finite mu, sigma <= 0, lambda <= 0
+      // (scalar & vector).
+      for (uint16_t op : {OP_EXP_MOD_NORMAL_CDF, OP_EXP_MOD_NORMAL_LCDF,
+                          OP_EXP_MOD_NORMAL_LCCDF}) {
+        const Call bad_y = run_kernel(op, {{qnan}, {0.0}, {1.0}, {0.5}}, all4);
+        check(bad_y.error.find("Random variable is ") != std::string::npos,
+              "exp_mod_normal NaN y reject: " + bad_y.error);
+        const Call bad_mu = run_kernel(op, {{1.0}, {inf}, {1.0}, {0.5}}, all4);
+        check(bad_mu.error.find("Location parameter is ") != std::string::npos,
+              "exp_mod_normal inf mu reject: " + bad_mu.error);
+        const Call bad_sig_s =
+            run_kernel(op, {{1.0}, {0.0}, {-1.0}, {0.5}}, all4);
+        check(
+            bad_sig_s.error.find("Scale parameter is -1") != std::string::npos,
+            "exp_mod_normal scalar sigma<=0 reject: " + bad_sig_s.error);
+        const Call bad_sig_v =
+            run_kernel(op, {{1.0, 2.0}, {0.0}, {-1.0, 1.0}, {0.5}}, all4);
+        check(bad_sig_v.error.find("Scale parameter[1] is -1") !=
+                  std::string::npos,
+              "exp_mod_normal vec sigma<=0 reject: " + bad_sig_v.error);
+        const Call bad_lam_s =
+            run_kernel(op, {{1.0}, {0.0}, {1.0}, {0.0}}, all4);
+        check(bad_lam_s.error.find("Inv_scale parameter is 0") !=
+                  std::string::npos,
+              "exp_mod_normal scalar lambda<=0 reject: " + bad_lam_s.error);
+        const Call bad_lam_v =
+            run_kernel(op, {{1.0, 2.0}, {0.0}, {1.0}, {-0.5, 0.5}}, all4);
+        check(bad_lam_v.error.find("Inv_scale parameter[1] is -0.5") !=
+                  std::string::npos,
+              "exp_mod_normal vec lambda<=0 reject: " + bad_lam_v.error);
+      }
+    }
   }
 }
 

@@ -163,7 +163,6 @@ target_compile_options(stanmath INTERFACE -ffp-contract=off)
 if(NOT EMSCRIPTEN AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   set_property(SOURCE
     runtime/kernels/densities_cdf_a.cpp
-    runtime/kernels/densities_cdf_b.cpp
     APPEND PROPERTY COMPILE_OPTIONS -fmath-errno)
 endif()
 
@@ -299,7 +298,6 @@ if(EMSCRIPTEN)
   # trades their straight-line speed for size.
   set_source_files_properties(
     runtime/kernels/densities_cdf_a.cpp
-    runtime/kernels/densities_cdf_b.cpp
     PROPERTIES COMPILE_OPTIONS -Oz)
   # stan-math's rev core includes TBB 2020 headers unconditionally, and
   # that TBB predates wasm: its machine layer selects by OS macro and
@@ -494,7 +492,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/glm_kernels.cpp
   runtime/kernels/fused_glm_gather.cpp
   runtime/kernels/densities_cdf_a.cpp
-  runtime/kernels/densities_cdf_b.cpp
   runtime/kernels/stdlib_densities.cpp
   runtime/kernels/stdlib_densities_b.cpp
   runtime/kernels/stdlib_densities_lpmf.cpp
