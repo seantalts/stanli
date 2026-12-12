@@ -5,6 +5,7 @@
 #include "oplist.hpp"
 
 #include <stanli/density_registry.hpp>
+#include <stanli/function_registry.hpp>
 #include "oplist.hpp"
 #include <stanli/optable.hpp>
 
@@ -2114,6 +2115,224 @@ static void check_collapsed_legacy_cdfs() {
   }
 }
 
+
+static void check_matrix_density_shape_errors() {
+  using stanli::DensityCallArgument;
+  using stanli::DensityCallPlan;
+  using stanli::FunctionContainerKind;
+  using stanli::FunctionFamily;
+  using stanli::FunctionSpec;
+  using stanli::density_call_plan;
+  using stanli::function_spec;
+
+  auto mat_arg = [](int64_t r, int64_t c, bool active) {
+    DensityCallArgument a;
+    a.shape.container = FunctionContainerKind::Matrix;
+    a.shape.dimensions = {r, c};
+    a.shape.storage_size = r * c;
+    a.data_only = !active;
+    a.active = active;
+    return a;
+  };
+  auto vec_arg = [](int64_t n, bool active) {
+    DensityCallArgument a;
+    a.shape.container = FunctionContainerKind::Vector;
+    a.shape.dimensions = {n};
+    a.shape.storage_size = n;
+    a.data_only = !active;
+    a.active = active;
+    return a;
+  };
+  auto scalar_arg = [](bool active) {
+    DensityCallArgument a;
+    a.shape.container = FunctionContainerKind::Scalar;
+    a.shape.storage_size = 1;
+    a.scalar = true;
+    a.data_only = !active;
+    a.active = active;
+    return a;
+  };
+
+  // Build an SPD-like matrix of size r x c (diagonal 2, off-diagonal 0.2).
+  auto make_mat = [](int64_t r, int64_t c) {
+    Eigen::MatrixXd m(r, c);
+    for (int64_t j = 0; j < c; ++j)
+      for (int64_t i = 0; i < r; ++i) m(i, j) = (i == j) ? 2.0 : 0.2;
+    return m;
+  };
+  auto flat_mat = [](const Eigen::MatrixXd& m) {
+    return std::vector<double>(m.data(), m.data() + m.size());
+  };
+
+  struct Outcome {
+    int kind = 0;  // 0=ok, 1=invalid_argument, 2=domain_error, 3=other
+    std::string msg;
+    double val = 0.0;
+  };
+  auto capture = [](auto&& fn) -> Outcome {
+    Outcome o;
+    try {
+      o.val = fn();
+    } catch (const std::invalid_argument& e) {
+      o.kind = 1;
+      o.msg = e.what();
+    } catch (const std::domain_error& e) {
+      o.kind = 2;
+      o.msg = e.what();
+    } catch (const std::exception& e) {
+      o.kind = 3;
+      o.msg = e.what();
+    }
+    return o;
+  };
+  auto expect_same_err = [&](const std::string& tag, const Outcome& got,
+                             const Outcome& want, int want_kind) {
+    if (got.kind != want_kind || want.kind != want_kind ||
+        got.msg != want.msg) {
+      ++failures;
+      std::printf(
+          "FAIL %s: got (kind=%d, \"%s\") want (kind=%d, \"%s\")\n",
+          tag.c_str(), got.kind, got.msg.c_str(), want.kind, want.msg.c_str());
+    }
+  };
+
+  // 1. wishart_lpdf & inv_wishart_lpdf shape/non-square checks.
+  struct WishCase {
+    int64_t wr, wc, sr, sc;
+  };
+  const WishCase wish_cases[] = {
+      {3, 3, 2, 2}, {2, 2, 3, 3}, {2, 3, 2, 2},
+      {3, 2, 3, 3}, {2, 2, 2, 3}, {3, 3, 3, 2},
+  };
+  for (bool inv : {false, true}) {
+    const char* name = inv ? "inv_wishart_lpdf" : "wishart_lpdf";
+    const FunctionSpec* fs = function_spec(name, FunctionFamily::Density);
+    expect_true(std::string(name) + " spec found", fs && fs->density());
+    const auto& spec = *fs->density();
+    for (const WishCase& tc : wish_cases) {
+      const Eigen::MatrixXd W = make_mat(tc.wr, tc.wc);
+      const Eigen::MatrixXd S = make_mat(tc.sr, tc.sc);
+      const double nu = 5.0;
+      for (bool propto : {false, true}) {
+        for (bool act : {true, false}) {
+          const DensityCallPlan plan = density_call_plan(
+              spec, {mat_arg(tc.wr, tc.wc, act), scalar_arg(act),
+                     mat_arg(tc.sr, tc.sc, act)},
+              propto);
+          const Outcome got = capture([&]() {
+            return stanli::testutil::run_one_op(
+                       spec.opcode, {flat_mat(W), {nu}, flat_mat(S)},
+                       {act, act, act}, plan.idata, plan.variant)
+                .value;
+          });
+          const Outcome want = capture([&]() {
+            if (inv)
+              return propto ? stan::math::inv_wishart_lpdf<true>(W, nu, S)
+                            : stan::math::inv_wishart_lpdf<false>(W, nu, S);
+            return propto ? stan::math::wishart_lpdf<true>(W, nu, S)
+                          : stan::math::wishart_lpdf<false>(W, nu, S);
+          });
+          const std::string tag = std::string(name) + " W(" +
+                                  std::to_string(tc.wr) + "x" +
+                                  std::to_string(tc.wc) + ") S(" +
+                                  std::to_string(tc.sr) + "x" +
+                                  std::to_string(tc.sc) + ")";
+          expect_same_err(tag, got, want, 1);
+        }
+      }
+    }
+  }
+
+  // 2. lkj_corr_lpdf non-square checks.
+  {
+    const FunctionSpec* fs =
+        function_spec("lkj_corr_lpdf", FunctionFamily::Density);
+    expect_true("lkj_corr_lpdf spec found", fs && fs->density());
+    const auto& spec = *fs->density();
+    const std::pair<int64_t, int64_t> lkj_cases[] = {
+        {2, 3}, {3, 2}, {0, 2}, {2, 0}};
+    for (const auto& [r, c] : lkj_cases) {
+      const Eigen::MatrixXd L = make_mat(r, c);
+      const double eta = 2.0;
+      for (bool propto : {false, true}) {
+        for (bool act : {true, false}) {
+          const DensityCallPlan plan = density_call_plan(
+              spec, {mat_arg(r, c, act), scalar_arg(act)}, propto);
+          const Outcome got = capture([&]() {
+            return stanli::testutil::run_one_op(
+                       spec.opcode, {flat_mat(L), {eta}}, {act, act},
+                       plan.idata, plan.variant)
+                .value;
+          });
+          const Outcome want = capture([&]() {
+            return propto ? stan::math::lkj_corr_lpdf<true>(L, eta)
+                          : stan::math::lkj_corr_lpdf<false>(L, eta);
+          });
+          const std::string tag = "lkj_corr_lpdf (" + std::to_string(r) + "x" +
+                                  std::to_string(c) + ")";
+          expect_same_err(tag, got, want, 1);
+        }
+      }
+    }
+  }
+
+  // 3. multi_gp_lpdf shape, non-square, w-length, and K=0 / N=0 checks.
+  {
+    const FunctionSpec* fs =
+        function_spec("multi_gp_lpdf", FunctionFamily::Density);
+    expect_true("multi_gp_lpdf spec found", fs && fs->density());
+    const auto& spec = *fs->density();
+    struct MgpCase {
+      int64_t yr, yc, sr, sc, wn;
+      int want_kind;
+    };
+    const MgpCase mgp_cases[] = {
+        {2, 3, 2, 2, 2, 1},  // y.cols() != Sigma.rows() (OOB read before fix)
+        {2, 2, 3, 3, 2, 1},  // y.cols() != Sigma.rows()
+        {2, 3, 3, 2, 2, 1},  // Sigma non-square (OOB read before fix)
+        {2, 3, 3, 4, 2, 1},  // Sigma non-square
+        {3, 2, 2, 2, 2, 1},  // y.rows() != w.size() (OOB read before fix)
+        {2, 2, 2, 2, 3, 1},  // y.rows() != w.size()
+        {0, 2, 2, 2, 0, 0},  // K = 0: valid, returns 0
+        {2, 0, 0, 0, 2, 2},  // N = 0: domain_error (Kernel rows is 0)
+    };
+    for (const MgpCase& tc : mgp_cases) {
+      const Eigen::MatrixXd y = make_mat(tc.yr, tc.yc);
+      const Eigen::MatrixXd S = make_mat(tc.sr, tc.sc);
+      const Eigen::VectorXd w = Eigen::VectorXd::Ones(tc.wn);
+      const std::vector<double> wv(w.data(), w.data() + w.size());
+      for (bool propto : {false, true}) {
+        for (bool act : {true, false}) {
+          const DensityCallPlan plan = density_call_plan(
+              spec, {mat_arg(tc.yr, tc.yc, act), mat_arg(tc.sr, tc.sc, act),
+                     vec_arg(tc.wn, act)},
+              propto);
+          const Outcome got = capture([&]() {
+            return stanli::testutil::run_one_op(
+                       spec.opcode, {flat_mat(y), flat_mat(S), wv},
+                       {act, act, act}, plan.idata, plan.variant)
+                .value;
+          });
+          const Outcome want = capture([&]() {
+            return propto ? stan::math::multi_gp_lpdf<true>(y, S, w)
+                          : stan::math::multi_gp_lpdf<false>(y, S, w);
+          });
+          const std::string tag =
+              "multi_gp_lpdf y(" + std::to_string(tc.yr) + "x" +
+              std::to_string(tc.yc) + ") S(" + std::to_string(tc.sr) + "x" +
+              std::to_string(tc.sc) + ") w(" + std::to_string(tc.wn) + ")";
+          if (tc.want_kind == 0) {
+            expect_true(tag + " ok", got.kind == 0 && want.kind == 0);
+            expect_eq(tag + " val", got.val, want.val);
+          } else {
+            expect_same_err(tag, got, want, tc.want_kind);
+          }
+        }
+      }
+    }
+  }
+}
+
 int main() {
   check_fused_cdf_edge_cases();
   check_neg_binomial_2_cancellation();
@@ -3120,5 +3339,6 @@ int main() {
   check_wiener_fixed_observation();
   check_ordered_probit_edges();
   check_collapsed_legacy_cdfs();
+  check_matrix_density_shape_errors();
   return finish("test_densities");
 }

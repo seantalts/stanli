@@ -1769,7 +1769,7 @@ void mlt_self_transpose_bwd(KernelCtx& ctx) {
 }
 
 // ---- lkj_corr_lpdf(y | eta) ---------------------------------------------
-// in = {y, eta}; idata = {K}. eta is an ordinary differentiable shape
+// in = {y, eta}; idata = {rows, cols}. eta is an ordinary differentiable shape
 // parameter (activity bit 1); binding it as data used to zero d(lp)/d(eta)
 // silently and, under propto, drop normalization terms that are not
 // constant when eta is a parameter -- a 0.5% CmdStan gradient divergence
@@ -1779,13 +1779,12 @@ void mlt_self_transpose_bwd(KernelCtx& ctx) {
 // for its check (notes/execution/2026-12-12-stdlib-matrix-densities.md).
 template <bool Grad>
 double lkj_eval(KernelCtx& ctx) {
-  const int64_t K = ctx.idata[0];
+  const int64_t rows = ctx.idata[0];
+  const int64_t cols = ctx.n_idata >= 2 ? ctx.idata[1] : rows;
   const bool propto = density_mode(ctx).propto;
   stan::math::nested_rev_autodiff nested;
   using stan::math::var;
-  VarM L(K, K);
-  for (int64_t j = 0; j < K; ++j)
-    for (int64_t i = 0; i < K; ++i) L(i, j) = ctx.in[0].data[j * K + i];
+  VarM L = tail_m(ctx, 0, rows, cols);
   var eta(ctx.in[1].data[0]);
   var out;
   const auto call = [&](const auto& l, const auto& shape) -> var {
@@ -2102,14 +2101,17 @@ int64_t eigvecs_scratch(const Op& op, const Slot*) { return op.idata[0]; }
 enum WishKind { kWishart, kInvWishart };
 template <bool Grad, WishKind Kind>
 double wish_eval(KernelCtx& ctx) {
-  const int64_t K = ctx.idata[0];
+  const int64_t w_rows = ctx.idata[0];
+  const int64_t w_cols = ctx.n_idata >= 2 ? ctx.idata[1] : w_rows;
+  const int64_t s_rows = ctx.n_idata >= 4 ? ctx.idata[2] : w_rows;
+  const int64_t s_cols = ctx.n_idata >= 4 ? ctx.idata[3] : s_rows;
   const bool propto = density_mode(ctx).propto;
   const unsigned mask = density_mode(ctx).active & 0x7u;
   stan::math::nested_rev_autodiff nested;
   using stan::math::var;
-  VarM W = tail_m(ctx, 0, K, K);
+  VarM W = tail_m(ctx, 0, w_rows, w_cols);
   var nu = ctx.in[1].data[0];
-  VarM S = tail_m(ctx, 2, K, K);
+  VarM S = tail_m(ctx, 2, s_rows, s_cols);
   const auto call = [](auto propto_tag, const auto& w, const auto& n,
                        const auto& s) -> var {
     constexpr bool P = decltype(propto_tag)::value;
@@ -2151,14 +2153,16 @@ STANLI_WISH_KERNEL(iwish, kInvWishart)
 // (notes/execution/2026-12-12-stdlib-matrix-densities.md).
 template <bool Grad>
 double mgp_eval(KernelCtx& ctx) {
-  const int64_t K = ctx.idata[0], N = ctx.idata[1];
+  const int64_t y_rows = ctx.idata[0], y_cols = ctx.idata[1];
+  const int64_t s_rows = ctx.n_idata >= 4 ? ctx.idata[2] : y_cols;
+  const int64_t s_cols = ctx.n_idata >= 4 ? ctx.idata[3] : s_rows;
   const bool propto = density_mode(ctx).propto;
   stan::math::nested_rev_autodiff nested;
   using stan::math::var;
   const unsigned mask = density_mode(ctx).active & 0x7u;
-  VarM y = tail_m(ctx, 0, K, N);
-  VarM S = tail_m(ctx, 1, N, N);
-  VarV w = tail_v(ctx, 2, K);
+  VarM y = tail_m(ctx, 0, y_rows, y_cols);
+  VarM S = tail_m(ctx, 1, s_rows, s_cols);
+  VarV w = tail_v(ctx, 2, ctx.in[2].len);
   // y enters only the term that also takes Sigma and w, so y's binding
   // matters only when all three are data.
   var out;
