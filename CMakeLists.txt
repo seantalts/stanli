@@ -1907,6 +1907,7 @@ set(STANLI_TESTS
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
   test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_fuzzer
   test_stanlir_background_jit
   test_stanlir_reroll test_stanlir_profile
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
@@ -2603,7 +2604,7 @@ endforeach()
 # without running the heavy Stan Math density-oracle shards or full corpus.
 set(STANLI_SAN_PR_TESTS
   test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
-  test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_lower test_stanlir_fuse_glm test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
   test_stanli_jit test_row_kernel test_reduce_sum
   test_wa_parallel)
