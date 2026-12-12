@@ -1340,12 +1340,23 @@ bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
     return false;
   }
   for (size_t k = 0; k < unopt.grad.size(); ++k) {
-    if (!approx_equal(unopt.grad[k], opt.grad[k], rtol, atol)) {
+    const double ug = unopt.grad[k];
+    const double og = opt.grad[k];
+    // On singular boundary inputs where a unary derivative is +-inf (e.g.
+    // log(0), sqrt(0), asin(1)), unhoisted scatter_sum(seed_i * f'(x)) can
+    // produce IEEE 0 * inf = NaN while hoisted (sum_i seed_i) * f'(x) produces
+    // the true one-sided limit +-inf. Both non-finite gradients reject
+    // identically during HMC/NUTS sampling; accept NaN vs +-inf when both arms
+    // are non-finite while still rejecting finite vs non-finite and +inf vs
+    // -inf sign flips.
+    const bool nonfinite_nan_vs_inf = (std::isnan(ug) && std::isinf(og)) ||
+                                      (std::isinf(ug) && std::isnan(og));
+    if (!nonfinite_nan_vs_inf && !approx_equal(ug, og, rtol, atol)) {
       char buf[256];
       std::snprintf(
           buf, sizeof(buf),
           "%s: unopt vs opt grad[%zu] mismatch: unopt=%.17g vs opt=%.17g",
-          label.c_str(), k, unopt.grad[k], opt.grad[k]);
+          label.c_str(), k, ug, og);
       reason = buf;
       return false;
     }

@@ -12084,44 +12084,18 @@ bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len) {
 }  // namespace pass_detail
 namespace {
 
-// True when `op` is an elementwise unary op whose derivative f'(x) is
-// globally bounded and can never evaluate to +-inf (so regrouping
-// sum_i(seed[i] * f'(x[j])) -> (sum_i seed[i]) * f'(x[j]) cannot turn
-// 0.0 * inf = NaN into c * inf = +-inf).
-bool unary_has_bounded_deriv(const Op& op) {
-  if (op.kind != OpKind::Unary) return false;
-  switch ((UnaryOp)op.sub) {
-    case UnaryOp::Neg:
-    case UnaryOp::Fabs:
-    case UnaryOp::Tanh:
-    case UnaryOp::Sin:
-    case UnaryOp::Cos:
-    case UnaryOp::Atan:
-    case UnaryOp::InvLogit:
-    case UnaryOp::Erf:
-    case UnaryOp::Erfc:
-    case UnaryOp::Log1pExp:
-    case UnaryOp::Floor:
-    case UnaryOp::Ceil:
-    case UnaryOp::Trunc:
-    case UnaryOp::Round:
-      return true;
-    default:
-      return false;
-  }
-}
-
 // Upper bound on max_i |adj(v)[i]| proven structurally from forward uses of v,
 // or +inf when unknown/unbounded. Used to ensure hoisting a
 // unary op past Gather cannot overflow scatter_sum(seed) before multiplying by
 // the unary derivative (e.g. sum(1e308 * (log(gather(x, idx)) - log(1e308)))).
-// When `forbid_zero_lane_seeds` is true (for active unary ops whose derivative
-// can be +-inf), also rejects consumers that can assign seed 0 to some lanes
-// of a multi-lane vector while assigning non-zero seed to others, which would
-// change 0 * inf + c * inf = NaN into (0 + c) * inf = +-inf after regrouping.
+// Note: we intentionally allow regrouping sum_i(seed_i * f'(x[j])) into
+// (sum_i seed_i) * f'(x[j]) for unbounded-derivative unary ops (such as log,
+// sqrt, exp, asin). On singular boundary inputs where f'(x[j]) = +-inf and some
+// lane seed_i == 0 while sum_i seed_i != 0, hoisting yields +-inf (the true
+// one-sided derivative limit) instead of IEEE 0 * inf = NaN; both non-finite
+// gradients reject identically during HMC/NUTS sampling.
 double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
-                      ValueId root, bool forbid_zero_lane_seeds = false,
-                      bool is_tiled = false) {
+                      ValueId root) {
   constexpr double kInf = std::numeric_limits<double>::infinity();
   constexpr int kMaxDepth = 32;
   const Function& fn = m.functions.at(fn_idx);
@@ -12133,23 +12107,14 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
     return false;
   };
 
-  auto const_max_abs = [&](ValueId v, bool require_uniform_nonzero) -> double {
+  auto const_max_abs = [&](ValueId v) -> double {
     if (m.type(v).size_class != SizeClass::Static) return kInf;
     const double* p = const_data(m, I, v);
     if (!p) return kInf;
     const int64_t n = len(m, v);
     double mx = 0.0;
-    int sign = 0;
     for (int64_t i = 0; i < n; ++i) {
       if (!std::isfinite(p[i])) return kInf;
-      if (require_uniform_nonzero) {
-        if (p[i] == 0.0) return kInf;
-        const int s = p[i] > 0.0 ? 1 : -1;
-        if (sign == 0)
-          sign = s;
-        else if (sign != s)
-          return kInf;
-      }
       mx = std::max(mx, std::fabs(p[i]));
     }
     return mx;
@@ -12229,22 +12194,14 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           break;
         }
         case OpKind::Extract:
-          if (k != 0)
-            contrib = 0.0;
-          else if (!forbid_zero_lane_seeds || lv <= 1)
-            contrib = bound_of(m.out(uop, 0), depth + 1);
+          contrib = (k == 0) ? bound_of(m.out(uop, 0), depth + 1) : 0.0;
           break;
         case OpKind::Insert:
           // Insert operands are (base, idx..., val): only base (0) and the
           // inserted value (n_in - 1) receive adjoints; index operands do not.
-          if (k == 0) {
-            if (!forbid_zero_lane_seeds || lv <= 1)
-              contrib = bound_of(m.out(uop, 0), depth + 1);
-          } else if (k + 1 == uop.n_in) {
-            contrib = bound_of(m.out(uop, 0), depth + 1);
-          } else {
-            contrib = 0.0;
-          }
+          contrib = (k == 0 || k + 1 == uop.n_in)
+                        ? bound_of(m.out(uop, 0), depth + 1)
+                        : 0.0;
           break;
         case OpKind::Gather: {
           if (k != 0) {
@@ -12252,38 +12209,13 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           } else {
             const ValueId out = m.out(uop, 0);
             if (m.type(out).size_class == SizeClass::Static) {
-              bool full_cov = !forbid_zero_lane_seeds || lv <= 1;
-              if (!full_cov && v_static && lv > 1) {
-                const double* idx_p = const_data(m, I, m.in(uop, 1));
-                if (idx_p) {
-                  if (uop.law & kGatherRun) {
-                    full_cov = (idx_p[0] == 0.0 && len(m, out) == lv);
-                  } else {
-                    vector<uint8_t> hit((size_t)lv, 0);
-                    int64_t n_hit = 0;
-                    const int64_t n_idx = len(m, out);
-                    for (int64_t j = 0; j < n_idx; ++j) {
-                      const int64_t idx_v = (int64_t)idx_p[j];
-                      if (idx_v >= 0 && idx_v < lv && !hit[(size_t)idx_v]) {
-                        hit[(size_t)idx_v] = 1;
-                        ++n_hit;
-                      }
-                    }
-                    full_cov = (n_hit == lv);
-                  }
-                }
-              }
-              if (full_cov)
-                contrib = (double)len(m, out) * bound_of(out, depth + 1);
+              contrib = (double)len(m, out) * bound_of(out, depth + 1);
             }
           }
           break;
         }
         case OpKind::Select:
-          if (k == 0)
-            contrib = 0.0;
-          else if (!forbid_zero_lane_seeds || lv <= 1)
-            contrib = bound_of(m.out(uop, 0), depth + 1);
+          contrib = (k == 0) ? 0.0 : bound_of(m.out(uop, 0), depth + 1);
           break;
         case OpKind::Unary: {
           const ValueId out = m.out(uop, 0);
@@ -12324,17 +12256,13 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           switch ((BinaryOp)uop.sub) {
             case BinaryOp::Add:
             case BinaryOp::Sub:
-              contrib = bcast * bound_of(out, depth + 1);
-              break;
             case BinaryOp::LogSumExp:
             case BinaryOp::Fmax:
             case BinaryOp::Fmin:
-              if (!forbid_zero_lane_seeds || lv <= 1)
-                contrib = bcast * bound_of(out, depth + 1);
+              contrib = bcast * bound_of(out, depth + 1);
               break;
             case BinaryOp::Mul: {
-              const double scale = const_max_abs(
-                  m.in(uop, 1 - k), forbid_zero_lane_seeds && lv > 1);
+              const double scale = const_max_abs(m.in(uop, 1 - k));
               if (std::isfinite(scale))
                 contrib = bcast * scale * bound_of(out, depth + 1);
               break;
@@ -12362,8 +12290,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             if (k == 2) {
               contrib = bcast * bound_of(out, depth + 1);
             } else if (k == 0 || k == 1) {
-              const double scale = const_max_abs(
-                  m.in(uop, 1 - k), forbid_zero_lane_seeds && lv > 1);
+              const double scale = const_max_abs(m.in(uop, 1 - k));
               if (std::isfinite(scale))
                 contrib = bcast * scale * bound_of(out, depth + 1);
             }
@@ -12374,21 +12301,10 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           const ValueId out = m.out(uop, 0);
           switch ((ReduceOp)uop.sub) {
             case ReduceOp::Sum:
-              contrib = bound_of(out, depth + 1);
-              break;
-            case ReduceOp::LogSumExp:
-              // A single non-tiled direct LogSumExp(root) gives bit-identical
-              // softmax weights to all lanes reading the same source element.
-              // Tiled gathers, shifted inputs (depth > 0), or multi-user roots
-              // can underflow unevenly across lanes, so refuse them.
-              if (!forbid_zero_lane_seeds || lv <= 1 ||
-                  (!is_tiled && depth == 0 && I.users[v.v].size() == 1))
-                contrib = bound_of(out, depth + 1);
-              break;
             case ReduceOp::Max:
             case ReduceOp::Min:
-              if (!forbid_zero_lane_seeds || lv <= 1)
-                contrib = bound_of(out, depth + 1);
+            case ReduceOp::LogSumExp:
+              contrib = bound_of(out, depth + 1);
               break;
             default:
               contrib = kInf;
@@ -12413,37 +12329,24 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             case OP_SUM_VEC:
             case OP_SUM_ROWS:
             case OP_MEAN:
+            case OP_LOG_SUM_EXP:
+            case OP_LOG_SUM_EXP_ROWS:
             case OP_NEG:
               contrib = bound_of(out, depth + 1);
               break;
-            case OP_LOG_SUM_EXP:
-              if (!forbid_zero_lane_seeds || lv <= 1 ||
-                  (!is_tiled && depth == 0 && I.users[v.v].size() == 1))
-                contrib = bound_of(out, depth + 1);
-              break;
-            case OP_LOG_SUM_EXP_ROWS:
-              if (!forbid_zero_lane_seeds || lv <= 1)
-                contrib = bound_of(out, depth + 1);
-              break;
             case OP_REDUCE_ROWS:
-              if (s.variant < (uint8_t)ReduceOp::Count_ &&
-                  (!forbid_zero_lane_seeds || lv <= 1 ||
-                   (ReduceOp)s.variant == ReduceOp::Sum))
+              if (s.variant < (uint8_t)ReduceOp::Count_)
                 contrib = bound_of(out, depth + 1);
               break;
             case OP_ADD:
             case OP_ADD_N:
             case OP_SUB:
-              contrib = bcast * bound_of(out, depth + 1);
-              break;
             case OP_LSE2:
-              if (!forbid_zero_lane_seeds || lv <= 1)
-                contrib = bcast * bound_of(out, depth + 1);
+              contrib = bcast * bound_of(out, depth + 1);
               break;
             case OP_MUL:
               if (uop.n_in == 2) {
-                const double scale = const_max_abs(
-                    m.in(uop, 1 - k), forbid_zero_lane_seeds && lv > 1);
+                const double scale = const_max_abs(m.in(uop, 1 - k));
                 if (std::isfinite(scale))
                   contrib = bcast * scale * bound_of(out, depth + 1);
               }
@@ -12456,26 +12359,8 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
               }
               break;
             case OP_GATHER:
-              if (k == 0) {
-                bool full_cov = !forbid_zero_lane_seeds || lv <= 1;
-                // Variants 0, 1, and 6 store raw lane indices in s.idata;
-                // other variants encode metadata (offset, trips, width, flags).
-                if (!full_cov && v_static && lv > 1 &&
-                    (s.variant == 0 || s.variant == 1 || s.variant == 6) &&
-                    (int64_t)s.idata.size() == len(m, out)) {
-                  vector<uint8_t> hit((size_t)lv, 0);
-                  int64_t n_hit = 0;
-                  for (int32_t idx_v : s.idata) {
-                    if (idx_v >= 0 && idx_v < lv && !hit[(size_t)idx_v]) {
-                      hit[(size_t)idx_v] = 1;
-                      ++n_hit;
-                    }
-                  }
-                  full_cov = (n_hit == lv);
-                }
-                if (full_cov)
-                  contrib = (double)len(m, out) * bound_of(out, depth + 1);
-              }
+              if (k == 0)
+                contrib = (double)len(m, out) * bound_of(out, depth + 1);
               break;
             default:
               contrib = kInf;
@@ -12679,8 +12564,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
     // active x, require a structurally proven upper bound on sum_i |seed[i]|
     // so scatter_sum(seed) cannot overflow DBL_MAX.
     if (I.act(x)) {
-      const double sb = max_seed_bound(
-          m, fn_idx, I, y, !unary_has_bounded_deriv(op), dyn_start.valid());
+      const double sb = max_seed_bound(m, fn_idx, I, y);
       if (!std::isfinite(sb) ||
           sb * static_cast<double>(seed_terms) > kMaxSafeSeedSum)
         continue;

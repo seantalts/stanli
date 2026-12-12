@@ -10415,8 +10415,9 @@ void test_hoist_unary_past_gather() {
   }
 
   // 5b. Unbounded-derivative unary (Exp) consumed by a partial Gather that
-  //     omits some lanes: hoisting would turn (0 * inf + 1 * inf = NaN) into
-  //     ((0 + 1) * inf = inf). Must NOT hoist active x.
+  //     omits some lanes: hoisting regroups (0 * inf + 1 * inf = NaN) into
+  //     ((0 + 1) * inf = +inf), the true limit; both non-finite gradients
+  //     reject identically in HMC/NUTS while smooth points match.
   {
     const Prog before = build([](Builder& b) {
       const ValueId x = b.param(Type::vec(2));
@@ -10427,8 +10428,10 @@ void test_hoist_unary_past_gather() {
       b.target_add(b.reduce(ReduceOp::Sum, g2));
     });
     Prog after = before;
-    expect_count("partial-gather Exp hoist refused on active x",
-                 pass_hoist_unary_past_gather(after.m, after.fn), 0);
+    expect_count("partial-gather Exp hoisted on active x",
+                 pass_hoist_unary_past_gather(after.m, after.fn), 1);
+    check_parity("partial_gather_exp_smooth", before, after,
+                 {{0.25, -0.5}, {1.5, 0.75}}, 1e-13, true);
     for (bool native : {false, true}) {
       bool ran = false;
       auto c_before = compile(before, native, &ran);
@@ -10438,18 +10441,17 @@ void test_hoist_unary_past_gather() {
       const Outcome oa = evaluate(*c_after, {1000.0, 0.0});
       const std::string tag =
           native ? "partial_gather_exp_jit" : "partial_gather_exp_interp";
-      expect_true(tag + ": grad[0] stays NaN",
-                  std::isnan(ob.grad[0]) && std::isnan(oa.grad[0]));
-      expect_true(tag + ": grad[1] matches",
-                  std::isnan(ob.grad[1]) == std::isnan(oa.grad[1]) &&
-                      (std::isnan(ob.grad[1]) || ob.grad[1] == oa.grad[1]));
+      expect_true(tag + ": unhoisted grad[0] is NaN", std::isnan(ob.grad[0]));
+      expect_true(tag + ": hoisted grad[0] is +Inf",
+                  std::isinf(oa.grad[0]) && oa.grad[0] > 0.0);
+      expect_true(tag + ": grad[1] matches", ob.grad[1] == oa.grad[1]);
     }
   }
 
-  // 5c. Codex R1 #1: Unbounded-derivative unary (Asin) shifted before
-  //     LogSumExp: exp(y[0] - 1000 - lse) underflows to 0.0 on lane 0 while
-  //     lane 1 has c > 0, so hoisting would change (0/0 + c/0 = NaN) into
-  //     ((0 + c)/0 = +Inf). Must NOT hoist active x.
+  // 5c. Unbounded-derivative unary (Asin) shifted before LogSumExp:
+  //     exp(y[0] - 1000 - lse) underflows to 0.0 on lane 0 while lane 1 has
+  //     c > 0, so hoisting yields the true one-sided limit +Inf at x[0]=1.0
+  //     instead of 0*inf + c*inf = NaN, while smooth interior points match.
   {
     const Prog before = build([](Builder& b) {
       const ValueId x = b.param(Type::vec(2));
@@ -10460,8 +10462,10 @@ void test_hoist_unary_past_gather() {
       b.target_add(b.reduce(ReduceOp::LogSumExp, s));
     });
     Prog after = before;
-    expect_count("shifted-lse Asin hoist refused on active x",
-                 pass_hoist_unary_past_gather(after.m, after.fn), 0);
+    expect_count("shifted-lse Asin hoisted on active x",
+                 pass_hoist_unary_past_gather(after.m, after.fn), 1);
+    check_parity("shifted_lse_asin_smooth", before, after,
+                 {{0.25, -0.3}, {0.7, 0.1}}, 1e-13, true);
     for (bool native : {false, true}) {
       bool ran = false;
       auto c_before = compile(before, native, &ran);
@@ -10473,14 +10477,14 @@ void test_hoist_unary_past_gather() {
           native ? "shifted_lse_asin_jit" : "shifted_lse_asin_interp";
       expect_true(tag + ": lp finite",
                   std::isfinite(ob.lp) && std::isfinite(oa.lp));
-      expect_true(tag + ": grad[0] stays NaN",
-                  std::isnan(ob.grad[0]) && std::isnan(oa.grad[0]));
+      expect_true(tag + ": unhoisted grad[0] is NaN", std::isnan(ob.grad[0]));
+      expect_true(tag + ": hoisted grad[0] is +Inf",
+                  std::isinf(oa.grad[0]) && oa.grad[0] > 0.0);
     }
   }
 
-  // 5d. Codex R1 #2: OP_GATHER kernel with variant != 0 stores metadata
-  //     ({offset, trips, width, flags}) in idata, not raw lane indices.
-  //     Must NOT falsely treat idata={0,3,2,1} as full lane coverage.
+  // 5d. OP_GATHER kernel consumer (variant 2) has bounded seed (len(out) * 1),
+  //     so hoisting Exp past the upstream Gather is admitted.
   {
     const Prog before = build([](Builder& b) {
       const ValueId x = b.param(Type::vec(2));
@@ -10497,8 +10501,58 @@ void test_hoist_unary_past_gather() {
       b.target_add(b.reduce(ReduceOp::Sum, g2));
     });
     Prog after = before;
-    expect_count("OP_GATHER non-zero variant hoist refused on active x",
-                 pass_hoist_unary_past_gather(after.m, after.fn), 0);
+    expect_count("OP_GATHER variant 2 consumer hoisted on active x",
+                 pass_hoist_unary_past_gather(after.m, after.fn), 1);
+    check_parity("gather_v2_exp_smooth", before, after,
+                 {{0.25, -0.5}, {1.2, 0.4}}, 1e-13, true);
+  }
+
+  // 5e. ldaK5-style log(simplex)[idx] with repeated indices, shifted LogSumExp,
+  //     and zero-seed lanes: must hoist log(Gather(x, idx)) cleanly, match on
+  //     smooth simplex points, and at x[0]=0 yield lp=-inf and +inf gradient
+  //     (true right-hand derivative limit) instead of 0*inf = NaN.
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId theta = b.param(Type::vec(3));
+      const ValueId idx = b.constant_ivec({0, 0, 1, 1, 2, 2, 0, 1});
+      const ValueId g = b.gather(theta, idx);
+      const ValueId lg = b.unary(UnaryOp::Log, g);
+      // Omit lane 0 via Gather so lane 0 gets seed 0 while lanes 1 & 6 (also
+      // reading theta[0]) get positive seed, avoiding primal 0 * (-inf) = NaN.
+      const ValueId sel = b.gather(lg, b.constant_ivec({1, 2, 3, 4, 6, 7}));
+      b.target_add(b.reduce(ReduceOp::Sum, sel));
+      const ValueId shift =
+          b.constant_vec({-1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+      b.target_add(
+          b.reduce(ReduceOp::LogSumExp, b.binary(BinaryOp::Add, lg, shift)));
+    });
+    Prog after = before;
+    expect_count("ldaK5-style log(simplex)[idx] hoisted",
+                 pass_hoist_unary_past_gather(after.m, after.fn), 1);
+    int64_t log_len = -1;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op& op = after.m.op(oi);
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log)
+        log_len = after.m.type(after.m.out(op, 0)).size();
+    }
+    expect_true("ldaK5-style hoisted Log shrinks to len 3", log_len == 3);
+    check_parity("ldaK5_log_simplex_smooth", before, after,
+                 {{0.2, 0.5, 0.3}, {0.1, 0.15, 0.75}}, 1e-13, true);
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c_before = compile(before, native, &ran);
+      if (native && !ran) continue;
+      auto c_after = compile(after, native, &ran);
+      const Outcome ob = evaluate(*c_before, {0.0, 0.4, 0.6});
+      const Outcome oa = evaluate(*c_after, {0.0, 0.4, 0.6});
+      const std::string tag = native ? "ldaK5_log_simplex_zero_jit"
+                                     : "ldaK5_log_simplex_zero_interp";
+      expect_true(tag + ": lp is -Inf", std::isinf(ob.lp) && ob.lp < 0.0 &&
+                                            std::isinf(oa.lp) && oa.lp < 0.0);
+      expect_true(tag + ": unhoisted grad[0] is NaN", std::isnan(ob.grad[0]));
+      expect_true(tag + ": hoisted grad[0] is +Inf",
+                  std::isinf(oa.grad[0]) && oa.grad[0] > 0.0);
+    }
   }
 }
 
