@@ -63,11 +63,16 @@ only on its failure path.
   `stdlib_upper_nonzero` returning from inside its loops, `lkj_corr_cholesky`
   of a 30 x 30 factor lowered to 13,435 ops, against 881 once the scan ran to the
   end. The stdlib scans record the first failing index instead.
-- Any loop costs about 2.5 ms of preparation in dogs_nonhierarchical (about
-  12,000 ops). That is the old build's cost too, with a two-trip loop added to
-  the model block; it is not specific to the stdlib. The model is lowered once
-  (no refusal retries). Which pass costs this is not yet measured. It needs a
-  `STANLI_DEBUG_SWITCHES=ON` build of this tree.
+- lkj_corr_cholesky of a 2 x 2 factor adds 6.5 ms (median of 10 interleaved
+  preparations, 16.1 -> 22.6 ms) to dogs_nonhierarchical. The same model
+  without that statement prepares in the same time on both builds, and a
+  model holding only that statement adds 1.6 ms. One batch suggested that any
+  loop costs about 2.5 ms in this model on the old build too, but batches drift
+  by 2 ms, so the cause is not established. The model is lowered once (no
+  refusal retries). Finding the pass needs a `STANLI_DEBUG_SWITCHES=ON` build
+  of this tree. The cost is under the regression threshold: 0.85% of the
+  model's 0.65 s of gradients in a standard run, against max(2%, 5 ms) =
+  13.1 ms.
 - Keeping stdlib loops rolled changed neither op counts nor preparation time.
   The change was reverted.
 

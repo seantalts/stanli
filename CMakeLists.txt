@@ -2278,6 +2278,13 @@ if(Python3_Interpreter_FOUND)
                      --check $<TARGET_FILE:stanli_check> --jobs 4
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
+    # The matrix-argument densities again with every program on the JIT,
+    # whose small programs the default policy may leave to the interpreter.
+    add_test(NAME test_stdlib_matrix_jit
+             COMMAND $<TARGET_FILE:test_stdlib_matrix>
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_stdlib_matrix_jit PROPERTIES ENVIRONMENT
+                         "STANLI_JIT_FORCE=1")
     # The generator reads its numbers from its own copy of the header
     # (rust/stanli_jit/src/header.rs), so the copy must be the runtime's.
     add_test(NAME test_jit_header_copy
