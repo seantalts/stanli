@@ -60,7 +60,6 @@ paths and hashes in raw records unchanged.
 | Document | Contents / use |
 | --- | --- |
 | [Generated Stan conformance harness](../../harnesses/conformance/README.md) | Fixture scope, provenance or test workflow. |
-| [Model from rmsb](../../tests/rmsb/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from brms](../../tests/brms/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from cogmod](../../tests/cogmod/README.md) | Fixture scope, provenance or test workflow. |
 | [Model from ctsem](../../tests/ctsem/README.md) | Fixture scope, provenance or test workflow. |
@@ -75,6 +74,7 @@ paths and hashes in raw records unchanged.
 | [Model from EcoEnsemble](../../tests/ecoensemble/README.md) | Fixture scope, provenance or test workflow. |
 | [Model from bayesdfa](../../tests/bayesdfa/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from walker](../../tests/walker/README.md) | Fixture scope, provenance or test workflow. |
+| [Model from rmsb](../../tests/rmsb/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from bmgarch](../../tests/bmgarch/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from hBayesDM](../../tests/hbayesdm/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from stan-dev/example-models](../../tests/examplemodels/README.md) | Fixture scope, provenance or test workflow. |
