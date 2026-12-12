@@ -2,12 +2,17 @@
 // and the same map built from a Stan var_context instead.
 #include "expect.hpp"
 
+#include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+
+#include "../runtime/src/data_document.hpp"
 
 #include <stan/io/dump.hpp>
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -139,16 +144,19 @@ int main() {
   check(bad_null, "null is still rejected");
 
   // Structural guards against Stan json_data_handler OOB / key_stack
-  // corruption on nested empty objects, mixed arrays, and embedded NULs.
+  // corruption, silent mis-shaping, and stack overflow.
   {
     const std::string repro(
         "{\"y\":[ 1, 2,{\"4\": [[1,{\n}]]], \"\"{s\0\0]\":]}", 41);
+    const std::string deep_nest = "{\"y\": " + std::string(10000, '[') + "1" +
+                                  std::string(10000, ']') + "}";
     const std::vector<std::pair<std::string, std::string>> malformed = {
         {"fuzz reproducer", repro},
         {"empty object in array", R"({"y": [{}]})"},
         {"deep empty object in array", R"({"y": [{"1": [[{}]]}]})"},
         {"empty tuple", R"({"t": {}})"},
         {"empty nested tuple", R"({"t": {"1": {}, "2": 1}})"},
+        {"empty nested object under non-Stan key", R"({"_meta": [{}]})"},
         {"mixed scalar and object", R"({"y": [1, {"1": 2}]})"},
         {"mixed object and scalar", R"({"y": [{"1": 2}, 1]})"},
         {"mixed array and object", R"({"y": [[1], {"1": 2}]})"},
@@ -156,7 +164,29 @@ int main() {
         {"mixed sibling subarrays", R"({"y": [[1], [{"1": 2}]]})"},
         {"mixed sibling subarrays rev", R"({"y": [[{"1": 2}], [1]]})"},
         {"embedded NUL in Inf string", R"({"x": "Inf\u0000tail"})"},
+        {"embedded NUL in top-level key", R"({"x\u0000y": 9})"},
         {"embedded NUL in tuple key", R"({"t": {"1\u0000x": 1}})"},
+        {"sibling depth 3 vs 2", R"({"y": [[[1]], [1]]})"},
+        {"sibling depth 2 vs 3", R"({"y": [[1], [[2]]]})"},
+        {"sibling depth empty vs 3", R"({"y": [[], [[1]]]})"},
+        {"sibling depth 3 empty vs 2 empty", R"({"y": [[[]], []]})"},
+        {"sibling depth 2 empty vs 3 empty", R"({"y": [[], [[]]]})"},
+        {"tuple array slot scalar vs array",
+         R"({"y": [{"1": 1}, {"1": [1]}]})"},
+        {"tuple array slot array vs scalar",
+         R"({"y": [{"1": [1]}, {"1": 1}]})"},
+        {"tuple array slot rank 1 vs rank 2",
+         R"({"y": [{"1": [1]}, {"1": [[1]]}]})"},
+        {"tuple array slot rank 2 vs rank 1",
+         R"({"y": [{"1": [[1]]}, {"1": [1]}]})"},
+        {"tuple array mismatched keys", R"({"y": [{"1": 1}, {"2": 1}]})"},
+        {"tuple array missing key", R"({"y": [{"1": 1, "2": 2}, {"1": 1}]})"},
+        {"duplicate key in tuple", R"({"t": {"1": 1, "1": 2}})"},
+        {"duplicate key in tuple array", R"({"y": [{"1": 1, "1": 2}]})"},
+        {"non-object root array", R"([1])"},
+        {"non-object root empty array", R"([])"},
+        {"non-object root array of objects", R"([{"1": 1}])"},
+        {"deep nesting 10000", deep_nest},
     };
     for (const auto& [label, payload] : malformed) {
       bool rejected = false;
@@ -168,23 +198,161 @@ int main() {
       check(rejected, label + " rejected");
     }
 
-    // Valid empty root, tuples, arrays of tuples, and non-Stan metadata keys.
+    // Error messages include top-level variable name and clear root errors.
+    {
+      std::string msg;
+      try {
+        (void)DataMap::from_json(R"({"myvar": [[1], [{"1": 2}]]})");
+      } catch (const std::exception& e) {
+        msg = e.what();
+      }
+      check(msg.find("myvar") != std::string::npos,
+            "filter error message includes variable name: " + msg);
+    }
+    {
+      std::string msg;
+      try {
+        (void)DataMap::from_json("[1]");
+      } catch (const std::exception& e) {
+        msg = e.what();
+      }
+      check(msg.find("expecting JSON object") != std::string::npos,
+            "non-object root reports expecting JSON object: " + msg);
+    }
+
+    // Valid empty root, non-finite arrays, tuples, nested tuples, arrays of
+    // tuples, and empty arrays.
     DataMap empty = DataMap::from_json("{}");
     check(empty.entries().empty(), "empty root object allowed");
 
-    DataMap meta = DataMap::from_json(
-        R"({"_meta": [{}, {"y": [1, 2]}], "x\u0000y": 9, "x": 5})");
-    check(meta.has("x") && meta.at("x").is_int && meta.at("x").i[0] == 5 &&
-              !meta.has("y") && !meta.has("_meta"),
-          "non-Stan metadata skipped without leaking inner keys");
+    DataMap nf_mix =
+        DataMap::from_json(R"({"y": [1, "Inf"], "M": [[1, 2], [3.5, "NaN"]]})");
+    check(!nf_mix.at("y").is_int && nf_mix.at("y").r.size() == 2 &&
+              nf_mix.at("y").r[0] == 1.0 && nf_mix.at("y").r[1] == inf,
+          "mixed int and Inf string array");
+    check(!nf_mix.at("M").is_int &&
+              nf_mix.at("M").dims == std::vector<int64_t>({2, 2}) &&
+              nf_mix.at("M").r[1] == 3.5 && std::isnan(nf_mix.at("M").r[3]),
+          "mixed int/real/NaN matrix");
 
-    DataMap tup = DataMap::from_json(
+    DataMap nested_tup =
+        DataMap::from_json(R"({"t": {"1": {"1": 1, "2": 2.5}, "2": 3}})");
+    check(nested_tup.at("t.1.1").is_int && nested_tup.at("t.1.1").i[0] == 1 &&
+              !nested_tup.at("t.1.2").is_int &&
+              nested_tup.at("t.1.2").r[0] == 2.5 &&
+              nested_tup.at("t.2").is_int && nested_tup.at("t.2").i[0] == 3,
+          "nested tuple");
+
+    DataMap tup_arr =
+        DataMap::from_json(R"({"t": {"1": [1, 2], "2": [3, 4]}})");
+    check(tup_arr.at("t.1").is_int &&
+              tup_arr.at("t.1").dims == std::vector<int64_t>{2} &&
+              tup_arr.at("t.1").i == std::vector<int>({1, 2}) &&
+              tup_arr.at("t.2").i == std::vector<int>({3, 4}),
+          "tuple holding arrays");
+
+    DataMap aot = DataMap::from_json(
         R"({"t": [{"1": 1, "2": [1.0, 2.0]}, {"1": 3, "2": [4.0, 5.0]}]})");
-    check(tup.at("t.1").is_int && tup.at("t.1").dims == std::vector<int64_t>{2},
+    check(aot.at("t.1").is_int && aot.at("t.1").dims == std::vector<int64_t>{2},
           "array of tuples int slot");
-    check(!tup.at("t.2").is_int &&
-              tup.at("t.2").dims == std::vector<int64_t>({2, 2}),
+    check(!aot.at("t.2").is_int &&
+              aot.at("t.2").dims == std::vector<int64_t>({2, 2}),
           "array of tuples array slot");
+
+    DataMap aot2d = DataMap::from_json(R"({"t": [[{"1": 1}], [{"1": 2}]]})");
+    check(aot2d.at("t.1").is_int &&
+              aot2d.at("t.1").dims == std::vector<int64_t>({2, 1}) &&
+              aot2d.at("t.1").i == std::vector<int>({1, 2}),
+          "array of arrays of tuples");
+
+    DataMap empties = DataMap::from_json(R"({"t": [], "y": [[], []]})");
+    check(empties.at("t").dims == std::vector<int64_t>{0} &&
+              empties.at("t").i.empty() &&
+              empties.at("y").dims == std::vector<int64_t>({2, 0}) &&
+              empties.at("y").i.empty(),
+          "empty 1D and 2D arrays");
+
+    // BridgeStan document path: parse_data_document + data_from_document.
+    {
+      auto valid_doc = stanli::parse_data_document(
+          R"({"x": 42, "t": [{"1": 1}, {"1": 2}]})");
+      DataMap from_doc = stanli::data_from_document(valid_doc);
+      check(from_doc.at("x").is_int && from_doc.at("x").i[0] == 42 &&
+                from_doc.at("t.1").dims == std::vector<int64_t>{2},
+            "data_from_document valid");
+
+      for (const std::string& bad_doc_json :
+           {std::string(R"({"y": [{}]})"),
+            std::string(R"({"y": [[1], [{"1": 2}]]})"),
+            std::string(R"({"y": [{"1": 1}, {"2": 1}]})"), deep_nest}) {
+        bool rejected = false;
+        try {
+          auto bad_doc = stanli::parse_data_document(bad_doc_json);
+          (void)stanli::data_from_document(bad_doc);
+        } catch (const std::exception&) {
+          rejected = true;
+        }
+        check(rejected, "data_from_document rejects malformed input");
+      }
+    }
+
+    // File path: DataMap::from_json_file on malformed and valid temp files.
+    {
+      const auto tmp_dir = std::filesystem::temp_directory_path();
+      const auto valid_path = tmp_dir / "stanli_test_data_valid.json";
+      const auto bad_path = tmp_dir / "stanli_test_data_bad.json";
+      {
+        std::ofstream f(valid_path);
+        f << R"({"a": [1, 2], "t": {"1": 3}})";
+      }
+      {
+        std::ofstream f(bad_path);
+        f << R"({"y": [{}]})";
+      }
+      DataMap fvalid = DataMap::from_json_file(valid_path.string());
+      check(fvalid.at("a").dims == std::vector<int64_t>{2} &&
+                fvalid.at("t.1").i[0] == 3,
+            "from_json_file valid");
+      bool file_rejected = false;
+      try {
+        (void)DataMap::from_json_file(bad_path.string());
+      } catch (const std::exception&) {
+        file_rejected = true;
+      }
+      check(file_rejected, "from_json_file rejects malformed nested {}");
+      std::filesystem::remove(valid_path);
+      std::filesystem::remove(bad_path);
+    }
+
+    // Parameter init path: unconstrain_inits_json on valid and malformed JSON.
+    {
+      stanli::CompiledModel empty_model;
+      for (const char* valid_init :
+           {R"({"x": 1})", static_cast<const char*>(nullptr)}) {
+        std::string msg;
+        try {
+          stanli::unconstrain_inits_json(empty_model, valid_init, nullptr);
+        } catch (const std::exception& e) {
+          msg = e.what();
+        }
+        check(msg.find("no inverse parameter transforms") != std::string::npos,
+              "unconstrain_inits_json accepts valid JSON before transform: " +
+                  msg);
+      }
+
+      for (const char* bad_init :
+           {R"({"y": [{}]})", R"({"y": [1, {"1": 2}]})"}) {
+        std::string msg;
+        try {
+          stanli::unconstrain_inits_json(empty_model, bad_init, nullptr);
+        } catch (const std::exception& e) {
+          msg = e.what();
+        }
+        check(msg.find("Error in JSON parsing") != std::string::npos,
+              std::string("unconstrain_inits_json rejects ") + bad_init + ": " +
+                  msg);
+      }
+    }
   }
 
   // A var_context keeps reals and ints under separate name lists, and its
