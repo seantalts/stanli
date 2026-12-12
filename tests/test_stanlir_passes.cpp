@@ -12535,9 +12535,10 @@ void test_inline_value_returning_vec_stdlib() {
                  count(after, OpKind::CallKernel), 0);
     int n_carried_for = 0;
     walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
-      if (op.kind == OpKind::For && op.n_out == 1) ++n_carried_for;
+      if (op.kind == OpKind::For && op.n_out == 2) ++n_carried_for;
     });
-    expect_true("val-vec bernoulli emitted carried For", n_carried_for >= 1);
+    expect_true("val-vec bernoulli emitted TwoSum carried For",
+                n_carried_for >= 1);
 
     // Run downstream prep-time hoist + data-partitioning on the carried loop.
     pass_loop_data_hoist_and_spec(after.m, after.fn, opt);
@@ -12755,8 +12756,156 @@ void test_inline_value_returning_vec_stdlib() {
     bad_p[5] = -0.1;
     const Outcome ob = evaluate(*compiled, bad_p);
     expect_true("elem-vec bernoulli reject throws", ob.threw);
-    expect_true("elem-vec bernoulli reject names Probability parameter[6]",
-                ob.error.find("Probability parameter[6]") != std::string::npos);
+    expect_true(
+        "elem-vec bernoulli reject uses scalar diagnostic shape",
+        ob.error.find("Probability parameter is ") != std::string::npos &&
+            ob.error.find("Probability parameter[") == std::string::npos);
+  }
+
+  // 6. Elementwise OP_BERNOULLI_LPMF guards (Codex R1 #4 & #5):
+  //    - invalid y (not in {0, 1}) stays on the kernel
+  //    - mixed y with broadcast scalar p (len(p) == 1) stays on the kernel
+  {
+    std::vector<int32_t> y_bad(64, 0);
+    y_bad[3] = 2;
+    Prog prog_bad_y = build([&](Builder& b) {
+      const ValueId p = b.param(Type::vec(64), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_BERNOULLI_LPMF,
+                            (uint8_t)(DensityMode{1, false, false}.byte() |
+                                      DensityMode::kElementwiseBit),
+                            {64}, 64, y_bad, nullptr, &site))
+        throw std::logic_error("missing elementwise bernoulli_lpmf");
+      site.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId ev = b.call_kernel(sid, {p}, {Type::vec(64)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum, ev));
+    });
+    expect_count("elem-vec bernoulli invalid y not inlined",
+                 pass_inline_stdlib_densities(prog_bad_y.m, prog_bad_y.fn,
+                                              PassOptions{}),
+                 0);
+
+    std::vector<int32_t> y_mix(64);
+    for (int i = 0; i < 64; ++i) y_mix[(size_t)i] = i & 1;
+    Prog prog_scalar_p = build([&](Builder& b) {
+      const ValueId p = b.param(Type::scalar(), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_BERNOULLI_LPMF,
+                            (uint8_t)(DensityMode{1, false, false}.byte() |
+                                      DensityMode::kElementwiseBit),
+                            {1}, 64, y_mix, nullptr, &site))
+        throw std::logic_error("missing elementwise bernoulli_lpmf");
+      site.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId ev = b.call_kernel(sid, {p}, {Type::vec(64)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum, ev));
+    });
+    expect_count("elem-vec bernoulli mixed-y scalar-p not inlined",
+                 pass_inline_stdlib_densities(prog_scalar_p.m, prog_scalar_p.fn,
+                                              PassOptions{}),
+                 0);
+  }
+
+  // 7. Compensated Knuth TwoSum accuracy on N=4096 value-returning
+  //    std_normal_lpdf with y[0] = 2^27 (Codex R1 #2):
+  //    Plain summation rounds away ~3,764 log units; TwoSum retains the full
+  //    normalizing sum to < 1e-9 (interp + JIT).
+  {
+    constexpr int N = 4096;
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(N), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_STD_NORMAL_LPDF,
+                            DensityMode{1, false, false}.byte(), {N}, 1, {},
+                            nullptr, &site))
+        throw std::logic_error("missing std_normal_lpdf");
+      site.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId ll = b.call_kernel(sid, {y}, {Type::scalar()})[0];
+      // Value-returning use: add 0.0 before TargetAdd so it is not direct-TA.
+      b.target_add(b.binary(BinaryOp::Add, ll, b.constant(0.0)));
+    });
+    Prog after = before;
+    expect_count("val-vec std_normal_lpdf N=4096 inlined",
+                 pass_inline_stdlib_densities(after.m, after.fn, PassOptions{}),
+                 1);
+    expect_count("val-vec std_normal_lpdf N=4096 CallKernel",
+                 count(after, OpKind::CallKernel), 0);
+
+    std::vector<double> pt((size_t)N, 0.0);
+    pt[0] = std::ldexp(1.0, 27);  // 2^27 => -0.5 * y[0]^2 = -2^53
+    const double exact_lp =
+        -0.5 * pt[0] * pt[0] -
+        0.5 * (double)N * std::log(2.0 * 3.14159265358979323846);
+    for (bool jit : {false, true}) {
+      auto compiled = compile(after, jit);
+      const Outcome out = evaluate(*compiled, pt);
+      const std::string tag = jit ? "val-vec std_normal_lpdf 2^27 jit"
+                                  : "val-vec std_normal_lpdf 2^27 interp";
+      expect_true(tag + " no throw", !out.threw);
+      expect_true(tag + " compensated lp within 1e-9",
+                  std::abs(out.lp - exact_lp) < 1e-9);
+      expect_true(tag + " y[0] grad exact -2^27", out.grad[0] == -pt[0]);
+      expect_true(tag + " y[1] grad exact 0", out.grad[1] == 0.0);
+    }
+  }
+
+  // 8. Partitioned 2-carried Knuth TwoSum loop over [2^54, -2^54, 1, -1] with
+  //    alternating Stage::Data predicates (Codex R1 #2/#3b):
+  //    Splitting threads (sum, comp) across the two halves and yields exact
+  //    0.0.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(4), true, true);
+      const ValueId flag = b.constant_ivec({1, 0, 1, 0});
+      std::vector<ValueId> outs = b.for_loop(
+          b.constant_i32(0), b.constant_i32(3),
+          {b.constant(0.0), b.constant(0.0)},
+          [&](ValueId iv,
+              const std::vector<ValueId>& carried) -> std::vector<ValueId> {
+            const ValueId f = b.emit1(OpKind::Extract, 0, {flag, iv},
+                                      Type::scalar(Elem::I32));
+            const ValueId cond = b.cmp(CmpOp::Eq, f, b.constant_i32(1));
+            const ValueId xi =
+                b.emit1(OpKind::Extract, 0, {x, iv}, Type::scalar(Elem::F64));
+            // Heavy op gated by Stage::Data cond so partition triggers.
+            const ValueId a = b.binary(BinaryOp::Add, xi,
+                                       b.unary(UnaryOp::Log, b.constant(1.0)));
+            const ValueId c = b.binary(
+                BinaryOp::Add, xi, b.unary(UnaryOp::Log1m, b.constant(0.0)));
+            const ValueId term = b.select(cond, a, c);
+            const ValueId s = b.binary(BinaryOp::Add, carried[0], term);
+            const ValueId v = b.binary(BinaryOp::Sub, s, carried[0]);
+            const ValueId e = b.binary(BinaryOp::Add,
+                                       b.binary(BinaryOp::Sub, carried[0],
+                                                b.binary(BinaryOp::Sub, s, v)),
+                                       b.binary(BinaryOp::Sub, term, v));
+            const ValueId fin =
+                b.cmp(CmpOp::Lt, b.unary(UnaryOp::Fabs, s),
+                      b.constant(std::numeric_limits<double>::infinity()));
+            const ValueId e_safe = b.select(fin, e, b.constant(0.0));
+            const ValueId nc = b.binary(BinaryOp::Add, carried[1], e_safe);
+            return {s, nc};
+          });
+      b.target_add(b.binary(BinaryOp::Add, outs[0], outs[1]));
+    });
+    Prog after = before;
+    const int n_part =
+        pass_partition_data_select_loops(after.m, after.fn, PassOptions{});
+    expect_true("partitioned TwoSum loop split", n_part >= 1);
+    const double big = std::ldexp(1.0, 54);
+    const std::vector<double> pt = {big, -big, 1.0, -1.0};
+    for (bool jit : {false, true}) {
+      auto compiled = compile(after, jit);
+      const Outcome out = evaluate(*compiled, pt);
+      const std::string tag = jit ? "partitioned TwoSum cancellation jit"
+                                  : "partitioned TwoSum cancellation interp";
+      expect_true(tag + " no throw", !out.threw);
+      expect_true(tag + " exact 0.0", out.lp == 0.0);
+      for (int k = 0; k < 4; ++k)
+        expect_true(tag + " unit grad", out.grad[(size_t)k] == 1.0);
+    }
   }
 }
 
