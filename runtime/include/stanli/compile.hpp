@@ -312,6 +312,9 @@ struct CompiledModel {
   // that log_prob cuts into chunks, which a chain's team may run in
   // parallel.
   std::vector<int64_t> row_chunks;
+  // The number of chunks of each auto-parallelized kParallelSafe For loop
+  // (parfor_loop.hpp) outlined into OP_PAR_FOR.
+  std::vector<int64_t> parfor_chunks;
   // Set when a serial compile has a reduce_sum that threads_per_chain > 1
   // might split.
   std::string reduce_sum_notice;

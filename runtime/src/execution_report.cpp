@@ -5,6 +5,7 @@
 #include <stanli/dae.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/ode_adjoint.hpp>
+#include <stanli/parfor_loop.hpp>
 #include <stanli/quadrature.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -128,6 +129,17 @@ struct Report {
         str("site", id + "/child/" + std::to_string(i));
         stanlir(*reduction.children[i].program,
                 id + "/child/" + std::to_string(i), reverse, depth + 1);
+        w.EndObject();
+      }
+      w.EndArray();
+    } else if (code == OP_PAR_FOR) {
+      const auto& pf = *static_cast<const ParForSpec*>(data);
+      w.Key("children");
+      w.StartArray();
+      if (pf.program) {
+        w.StartObject();
+        str("site", id + "/child/0");
+        stanlir(*pf.program, id + "/child/0", reverse, depth + 1);
         w.EndObject();
       }
       w.EndArray();
