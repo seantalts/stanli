@@ -366,6 +366,10 @@ struct CompileOptions {
   // Auto leaves the choice to STANLI_PARALLEL_WA: 1 or force is Force, auto
   // or empty is Auto, anything else is Off.
   ParallelWriteArray parallel_write_array = ParallelWriteArray::Auto;
+  // CmdStan's jacobian flag for log_prob (ir::MirIslandOptions::
+  // include_jacobian). False lowers log_prob alone: write_array does not
+  // depend on it, so the model's other compile provides that program.
+  bool include_jacobian = true;
 };
 CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
                             unsigned seed = 1);

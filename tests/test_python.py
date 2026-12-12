@@ -1526,16 +1526,38 @@ def test_optimize_finds_a_mode_and_feeds_sample():
     assert fit.n_draws == 20
 
 
-def test_optimize_refuses_the_jacobian_free_form():
-    # CmdStan's default is jacobian=0; stanli cannot express it, and must
-    # say so rather than return the posterior mode under that name.
-    m = _es()
-    try:
-        m.optimize(seed=1, jacobian=False)
-    except NotImplementedError as e:
-        assert "Jacobian" in str(e)
-        return
-    raise AssertionError("expected NotImplementedError for jacobian=False")
+def test_optimize_with_and_without_the_jacobian():
+    # Optima in closed form. Without the Jacobian (CmdStan's default),
+    # sigma ~ gamma(3, 2) peaks at (3 - 1) / 2 = 1, where lp = -2, and the
+    # ordered o at (-1, 1). With it, log(sigma) and log(o[2] - o[1]) join
+    # the density: sigma = 3 / 2 and o = (-a, a), a = (1 + sqrt(3)) / 2.
+    m = stanli.Model(stan_code="""
+        parameters { real<lower=0> sigma; ordered[2] o; }
+        model { sigma ~ gamma(3, 2); o[1] ~ normal(-1, 1);
+                o[2] ~ normal(1, 1); }""")
+    mle = m.optimize(seed=2, jacobian=False)
+    assert abs(mle["sigma"] - 1) < 1e-3, mle["sigma"]
+    assert abs(mle["o[1]"] + 1) < 1e-3 and abs(mle["o[2]"] - 1) < 1e-3
+    assert abs(mle.lp + 2) < 1e-6, mle.lp
+    # The model's own log density keeps the Jacobian at that point.
+    lp, _ = m.log_prob_grad(mle.unconstrained)
+    want = math.log(mle["sigma"]) + math.log(mle["o[2]"] - mle["o[1]"])
+    assert abs((lp - mle.lp) - want) < 1e-12, (lp, mle.lp, want)
+
+    a = (1 + math.sqrt(3)) / 2
+    mode = m.optimize(seed=2)
+    assert abs(mode["sigma"] - 1.5) < 1e-3, mode["sigma"]
+    assert abs(mode["o[1]"] + a) < 1e-3 and abs(mode["o[2]"] - a) < 1e-3
+    # The compiled program without the Jacobian is kept: a second run
+    # gives the same point.
+    again = m.optimize(seed=2, jacobian=False)
+    assert (again.unconstrained == mle.unconstrained).all()
+
+    # A model without Jacobian terms has one optimum for both settings.
+    plain = stanli.Model(
+        stan_code="parameters { real x; } model { x ~ normal(3, 1); }")
+    assert (plain.optimize(seed=1, jacobian=False).unconstrained
+            == plain.optimize(seed=1).unconstrained).all()
 
 
 def test_wrong_size_raises():

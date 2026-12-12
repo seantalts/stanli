@@ -2046,19 +2046,21 @@ class Model:
         unconstrained point and lp attached. `.unconstrained` is what
         `sample(inits=...)` takes.
 
-        Returns the posterior MODE. CmdStan's `optimize` defaults to
-        `jacobian=0`, the penalized maximum likelihood, which stanli
-        cannot offer: the Jacobian terms are folded into the graph at
-        lowering time. `jacobian=False` raises rather than quietly
-        returning the other quantity -- the two differ for any
-        constrained parameter, which is most models.
+        `jacobian=True` (the default here) returns the posterior mode of
+        the unconstrained parameters, the point that Laplace and
+        Pathfinder start from. `jacobian=False` leaves out the Jacobian of
+        the change of variables and returns the penalized maximum
+        likelihood, which is CmdStan's and cmdstanpy's default. The two
+        differ for any constrained parameter. The first `jacobian=False`
+        call compiles the model's log density again without the Jacobian
+        terms, once per model, when the model has any.
         """
         opts = _OptimizeOpts()
         _lib.stanli_optimize_opts_init(ctypes.byref(opts))
         resolved_seed = _resolve_seed(seed)
         opts.seed = resolved_seed
         opts.iter = _int_arg("iter", iter)
-        opts.jacobian = 1
+        opts.jacobian = int(bool(jacobian))
         opts.init_radius = _real_arg("init_radius", init_radius)
         err = ctypes.create_string_buffer(4096)
         if _lib.stanli_optimize_opts_check(ctypes.byref(opts), err, len(err)):
@@ -2066,12 +2068,6 @@ class Model:
         if init is not None:
             _reject_named_start("init", init)
         self._prepare_run(opts.seed)
-        if not jacobian:
-            raise NotImplementedError(
-                "stanli folds the Jacobian into the graph at lowering "
-                "time, so the penalized maximum likelihood (CmdStan's "
-                "jacobian=0) is not available; optimize() returns the "
-                "posterior mode")
         init_arr = None
         if init is not None:
             init_arr = np.ascontiguousarray(init, dtype=np.float64)

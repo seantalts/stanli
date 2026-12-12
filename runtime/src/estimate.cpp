@@ -13,15 +13,17 @@ namespace stanli {
 
 namespace {
 
-// run_optimize refuses the Jacobian-free form before it gets here, so only
-// the Jacobian form is ever instantiated.
+// The executor's program decides whether the density has the Jacobian
+// (ExecutorModel ignores the flag); `jacobian` names the same choice to
+// Stan's optimizer, as CmdStan's optimize does.
+template <bool jacobian>
 int run_lbfgs(ExecutorModel& model, std::vector<double>& cont,
               const OptimizeConfig& cfg, detail::ThrottledPoll& poll,
               double* lp_out, std::string* msg) {
   using Optimizer =
       stan::optimization::BFGSLineSearch<ExecutorModel,
                                          stan::optimization::LBFGSUpdate<>,
-                                         double, Eigen::Dynamic, true>;
+                                         double, Eigen::Dynamic, jacobian>;
   std::vector<int> disc;
   std::stringstream ss;
   Optimizer opt(model, cont, disc, &ss);
@@ -57,16 +59,20 @@ int run_lbfgs(ExecutorModel& model, std::vector<double>& cont,
 
 }  // namespace
 
+std::string jacobian_mismatch(const char* algorithm, bool jacobian) {
+  return std::string(algorithm) +
+         " with jacobian = " + (jacobian ? "true" : "false") +
+         " needs the log density compiled for that setting; this executor's " +
+         "program " + (jacobian ? "leaves out" : "includes") +
+         " the Jacobian terms";
+}
+
 OptimizeResult run_optimize(Executor& ex, const AlgorithmHost& host,
                             const OptimizeConfig& cfg) {
   OptimizeResult out;
-  if (!cfg.jacobian) {
+  if (!ex.model().has_jacobian_setting(cfg.jacobian)) {
     out.return_code = 1;
-    out.message =
-        "optimize without the Jacobian (CmdStan's default, the penalized "
-        "maximum likelihood) is not available: stanli folds the Jacobian "
-        "terms into the graph at lowering time. Pass jacobian = true for "
-        "the posterior mode.";
+    out.message = jacobian_mismatch("optimize", cfg.jacobian);
     return out;
   }
   ExecutorModel model(ex);
@@ -77,7 +83,10 @@ OptimizeResult run_optimize(Executor& ex, const AlgorithmHost& host,
   detail::ThrottledPoll poll(&host.poll);
   try {
     poll.check();
-    out.return_code = run_lbfgs(model, cont, cfg, poll, &out.lp, &out.message);
+    out.return_code =
+        cfg.jacobian
+            ? run_lbfgs<true>(model, cont, cfg, poll, &out.lp, &out.message)
+            : run_lbfgs<false>(model, cont, cfg, poll, &out.lp, &out.message);
   } catch (const detail::Interrupted&) {
     out.interrupted = true;
     return out;

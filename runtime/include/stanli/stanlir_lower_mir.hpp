@@ -110,6 +110,11 @@ struct LowerResult {
   std::vector<std::string> reduce_sum_fallbacks;
   std::vector<int64_t> reduce_sum_chunks;
   std::string reduce_sum_notice;
+  // Whole-model log_prob programs: whether the model has a Jacobian term
+  // (a constrained parameter, `jacobian +=` or a `_jacobian` transform),
+  // whether or not MirIslandOptions::include_jacobian added it. Without
+  // one, the programs for both settings are the same.
+  bool jacobian_terms = false;
 };
 
 // How a whole-model log_prob program lowers reduce_sum. Nothing here
@@ -218,6 +223,11 @@ struct ParamRead {
 struct MirIslandOptions {
   const FunMap* funs = nullptr;
   bool in_write_array = false;
+  // CmdStan's jacobian__: whether log_prob adds the log Jacobian of each
+  // parameter's change of variables, `jacobian +=` terms and the `_jacobian`
+  // transforms' terms. False gives the density that CmdStan's optimize
+  // maximizes by default. write_array never adds them.
+  bool include_jacobian = true;
   // The caller's propto__, which `_lupdf` calls inherit.
   bool propto = true;
   // Inside a user function body that the caller is lowering: whether each

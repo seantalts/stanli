@@ -402,9 +402,10 @@ What does not work:
 - Models compiled ahead of time inside other packages, such as rstanarm, RBesT,
   OncoBayes2 and prophet. They call their own compiled models and never call
   `sampling()` on Stan code.
-- `rstan::optimizing()`. stanli's log density always includes the
-  change-of-variables Jacobian, so the result would differ from rstan's mode.
-  The call gives an error that points you to `optimize_model()`.
+- `rstan::optimizing()` with `hessian = TRUE`, `draws` above 0, an
+  `algorithm` other than `"LBFGS"`, or the optimizer's tolerances. Plain
+  `optimizing()` works: it returns the penalized maximum likelihood, as
+  rstan does.
 - `vb()` with `importance_resampling = TRUE` or `keep_every` other than 1.
 
 `as_stanfit(fit, plain = TRUE)` returns an object of class exactly `stanfit`
@@ -476,9 +477,10 @@ when V8 is not installed. webR uses that build too.
 
 ## Limits
 
-- `optimize_model()` and `laplace_model()` always include the Jacobian.
-  CmdStan's `optimize` default, `jacobian = 0` (penalized maximum likelihood),
-  is not available because the Jacobian is part of the compiled graph.
+- `optimize_model()` and `laplace_model()` default to `jacobian = TRUE`.
+  CmdStan's `optimize` default, `jacobian = 0` (penalized maximum
+  likelihood), needs `jacobian = FALSE`. The first such call compiles the
+  model's log density again without the Jacobian terms.
 - `pathfinder_model()` runs a single path. Multi-path Pathfinder, cmdstanr's
   default, is not available: Stan 2.40's multi-path service reads past the end
   of an array while it resamples. `num_paths` above 1 is an error, and a

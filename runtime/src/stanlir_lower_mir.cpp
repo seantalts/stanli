@@ -1164,6 +1164,8 @@ class Lowerer {
   std::vector<Val> param_vals_;
   // The sum of the Jacobian terms so far, in read order (CmdStan's lp__).
   std::optional<Val> jac_sum_;
+  // LowerResult::jacobian_terms.
+  bool jacobian_terms_ = false;
   // write_array's columns in emission order.
   std::vector<Val> columns_;
   std::vector<WriteColumn> column_info_;
@@ -3219,9 +3221,13 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
 void Lowerer::target_add(const mir::Stmt& s) {
   if (m_.functions[fn_].role == FunctionRole::Callback)
     refuse("target += in a callback");
-  // CmdStan's write_array runs with jacobian__ = false, so it skips
-  // `jacobian +=` without evaluating the term.
-  if (opts.in_write_array && s.jacobian) return;
+  // CmdStan's write_array runs with jacobian__ = false, as does log_prob
+  // without the Jacobian, and skips `jacobian +=` without evaluating the
+  // term.
+  if (s.jacobian) {
+    if (!opts.in_write_array) jacobian_terms_ = true;
+    if (opts.in_write_array || !opts.include_jacobian) return;
+  }
   const Val v = to_real(expr(s.target));
   if (!v.scalar() && v.len == 0) return;
   // write_array runs an _lp function's `target +=` against a local
@@ -3421,7 +3427,8 @@ void Lowerer::read_param(const mir::Stmt& s) {
     con.v = ys[0];
     con.known = false;
     con.kv.clear();
-    if (!opts.in_write_array) {
+    if (!opts.in_write_array) jacobian_terms_ = true;
+    if (!opts.in_write_array && opts.include_jacobian) {
       Val jac = known_scalar(0.0, false);
       jac.known = false;
       jac.kv.clear();
@@ -6670,6 +6677,10 @@ Val Lowerer::transform(const mir::Expr& e, const CallableTransformSpec& tr) {
   if (tr.direction == TransformDirection::Jacobian && !opts.in_write_array) {
     if (m_.functions[fn_].role == FunctionRole::Callback)
       refuse(e.name + ": a Jacobian term in a callback");
+    jacobian_terms_ = true;
+  }
+  if (tr.direction == TransformDirection::Jacobian && !opts.in_write_array &&
+      opts.include_jacobian) {
     Val jac = known_scalar(0.0, false);
     jac.known = false;
     jac.kv.clear();
@@ -8675,6 +8686,10 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
     auto m = std::make_shared<Module>();
     Lowerer L(*m, funs);
     L.opts.funs = funs;
+    // MirIslandOptions::include_jacobian does not matter here: a partial sum
+    // function is an _lpdf or _lpmf function, and Stan allows `jacobian +=`
+    // and calls of `_jacobian` functions only in transformed parameters and
+    // in other `_jacobian` functions.
     L.roll_first_ = true;
     L.unroll_loops_ = &unroll_loops;
     L.local_shapes = local_shapes;
@@ -8845,6 +8860,7 @@ LowerResult lower_model_once(
     r.reduce_sum_fallbacks = std::move(L.reduce_sum_fallbacks_);
     r.reduce_sum_chunks = std::move(L.reduce_sum_chunks_);
     r.reduce_sum_notice = std::move(L.reduce_sum_notice_);
+    r.jacobian_terms = L.jacobian_terms_;
     return r;
   } catch (const Refuse& r) {
     // A loop nested in the refused one that made a known integer unknown

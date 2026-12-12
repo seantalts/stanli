@@ -586,10 +586,42 @@ test_that("vb runs ADVI and returns a stanfit", {
   expect_error(rstan::vb(m, data = normal_data(), not_an_argument = 1), "not_an_argument")
 })
 
-test_that("optimizing stops and names the alternative", {
-  m <- stanmodel_fixture()
-  expect_error(rstan::optimizing(m, data = normal_data()), "optimize_model")
-  expect_error(rstan::optimizing(m, data = normal_data()), "Jacobian")
+test_that("optimizing returns the penalized maximum likelihood as rstan does", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  # Without the Jacobian, each gamma(3, 2) peaks at (3 - 1) / 2 = 1, where
+  # lp = 3 * (2 log(1) - 2) = -6; with it, the optimum would be 3 / 2.
+  m <- as_stanmodel("
+    parameters { real<lower=0> sigma; vector<lower=0>[2] v; }
+    model { sigma ~ gamma(3, 2); v ~ gamma(3, 2); }
+    generated quantities { real s2 = square(sigma); }",
+    model_name = "jacobian_fixture")
+  fit <- rstan::optimizing(m, seed = 4)
+  expect_identical(names(fit), c("par", "value", "return_code", "theta_tilde"))
+  expect_identical(names(fit$par), c("sigma", "v[1]", "v[2]", "s2"))
+  expect_equal(unname(fit$par), c(1, 1, 1, 1), tolerance = 1e-3)
+  expect_equal(fit$value, -6, tolerance = 1e-6)
+  expect_identical(fit$return_code, 0L)
+  expect_identical(dim(fit$theta_tilde), c(1L, 4L))
+  expect_identical(colnames(fit$theta_tilde), names(fit$par))
+  expect_identical(rstan::optimizing(m, seed = 4)$par, fit$par)
+
+  listed <- rstan::optimizing(m, seed = 4, as_vector = FALSE)
+  expect_identical(names(listed$par), c("sigma", "v", "s2"))
+  expect_identical(dim(listed$par$v), 2L)
+  expect_equal(as.vector(listed$par$v), unname(fit$par[c("v[1]", "v[2]")]))
+  expect_identical(dim(rstan::optimizing(m, seed = 4,
+                                         constrained = FALSE)$theta_tilde),
+                   c(1L, 3L))
+  start <- rstan::optimizing(m, seed = 4, iter = 1,
+                             init = list(sigma = 1, v = c(1, 1)))
+  expect_equal(unname(start$par), c(1, 1, 1, 1), tolerance = 1e-6)
+
+  expect_error(rstan::optimizing(m, hessian = TRUE), "hessian")
+  expect_error(rstan::optimizing(m, draws = 10), "draws")
+  expect_error(rstan::optimizing(m, algorithm = "Newton"), "Newton")
+  expect_error(rstan::optimizing(m, tol_obj = 1e-8), "tol_obj")
+  expect_error(rstan::optimizing(m, sample_file = tempfile()), "sample_file")
 })
 
 test_that("as_stanfit(plain = TRUE) gives a bare stanfit", {

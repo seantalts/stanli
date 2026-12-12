@@ -126,8 +126,11 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
   std::optional<stan::math::ChainableStack> autodiff_stack_of_caller;
   if (thread_safe_build() && stan::math::ChainableStack::instance_ == nullptr)
     autodiff_stack_of_caller.emplace();
+  // The program without the Jacobian is a second compile of a model that
+  // was reported already.
   const bool report_enabled =
-      options.execution_report || execution_reporting_enabled();
+      options.include_jacobian &&
+      (options.execution_report || execution_reporting_enabled());
   ExecutionTrace execution_trace;
   std::optional<ExecutionTraceScope> execution_scope;
   if (report_enabled) execution_scope.emplace(execution_trace);

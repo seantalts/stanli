@@ -2,9 +2,16 @@
 % Please edit documentation in R/stanli.R
 \name{optimize_model}
 \alias{optimize_model}
-\title{Find the posterior mode by L-BFGS}
+\title{Find a posterior mode or a penalized maximum likelihood by L-BFGS}
 \usage{
-optimize_model(model, seed = NULL, iter = 2000, init = NULL, init_radius = 2)
+optimize_model(
+  model,
+  seed = NULL,
+  iter = 2000,
+  init = NULL,
+  init_radius = 2,
+  jacobian = TRUE
+)
 }
 \arguments{
 \item{model}{A `stanli_model`.}
@@ -17,13 +24,28 @@ untouched.}
 [unconstrain()] to build one from constrained values.}
 
 \item{init_radius}{Random start radius.}
+
+\item{jacobian}{`TRUE` for the posterior mode of the unconstrained
+parameters, `FALSE` for the penalized maximum likelihood.}
 }
 \value{
-A list with `values` (named), `unconstrained`, `lp`, and `seed`.
+A list with `values` (named), `unconstrained`, `lp` (the log
+  density at the optimum, with the Jacobian when `jacobian = TRUE`),
+  `jacobian`, and `seed`.
 }
 \description{
-Returns the posterior MODE. CmdStan's `optimize` defaults to
-`jacobian=0`, the penalized maximum likelihood, which stanli cannot
-offer: the change-of-variables Jacobian is folded into the graph when
-the model is lowered.
+Runs the L-BFGS optimizer of CmdStan's `optimize` method.
+}
+\details{
+With `jacobian = TRUE`, the default here, the result is the mode of the
+posterior density of the unconstrained parameters, which includes the
+log Jacobian of each change of variables. [laplace_model()] and
+Pathfinder use this mode. With `jacobian = FALSE`, the result is the
+penalized maximum likelihood: the mode of the density of the constrained
+parameters, without the Jacobian. CmdStan, cmdstanr and
+`rstan::optimizing()` use `jacobian = FALSE` by default. The two
+results differ for any constrained parameter.
+
+The first call with `jacobian = FALSE` compiles the model's log density
+again without the Jacobian terms, once for each model that has any.
 }

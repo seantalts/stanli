@@ -35,6 +35,55 @@ expect_approximation_fit <- function(fit, algorithm, draws, sampler) {
   expect_true(fit$report$sampling_seconds >= 0)
 }
 
+# Optima in closed form. Without the Jacobian, sigma ~ gamma(3, 2) peaks at
+# (3 - 1) / 2 = 1 with lp = 2 log(1) - 2 = -2, and the ordered o at (-1, 1).
+# With it, log(sigma) and log(o[2] - o[1]) join the density: sigma = 3 / 2
+# and o = (-a, a) with a = (1 + sqrt(3)) / 2.
+jacobian_code <- "
+  parameters { real<lower=0> sigma; ordered[2] o; }
+  model { sigma ~ gamma(3, 2); o[1] ~ normal(-1, 1); o[2] ~ normal(1, 1); }
+  generated quantities { real s2 = square(sigma); }"
+
+test_that("optimize_model finds the optimum with and without the Jacobian", {
+  skip_without_runtime()
+  model <- stanli_model(code = jacobian_code)
+  a <- (1 + sqrt(3)) / 2
+  mle <- optimize_model(model, seed = 2, jacobian = FALSE)
+  expect_false(mle$jacobian)
+  expect_equal(unname(mle$values[c("sigma", "o[1]", "o[2]", "s2")]),
+               c(1, -1, 1, 1), tolerance = 1e-3)
+  expect_equal(mle$lp, -2, tolerance = 1e-6)
+  # The model's own log density keeps the Jacobian at that point.
+  lp <- log_prob_grad(model, mle$unconstrained)$lp
+  expect_equal(lp - mle$lp,
+               log(mle$values[["sigma"]]) +
+                 log(mle$values[["o[2]"]] - mle$values[["o[1]"]]),
+               tolerance = 1e-12)
+
+  map <- optimize_model(model, seed = 2)
+  expect_true(map$jacobian)
+  expect_equal(unname(map$values[c("sigma", "o[1]", "o[2]")]), c(1.5, -a, a),
+               tolerance = 1e-3)
+  expect_error(optimize_model(model, jacobian = NA), "jacobian must be")
+})
+
+test_that("laplace_model expands the density with or without the Jacobian", {
+  skip_without_runtime()
+  model <- stanli_model(code = jacobian_code)
+  # log(sigma) has precision 2 at the optimum without the Jacobian, 3 with it.
+  for (jacobian in c(FALSE, TRUE)) {
+    fit <- laplace_model(model, seed = 5, draws = 4000, jacobian = jacobian)
+    expect_equal(fit$mode[1L], if (jacobian) log(1.5) else 0, tolerance = 1e-3)
+    want <- if (jacobian) 1 / 3 else 1 / 2
+    expect_equal(stats::var(log(fit$draws[, 1L, "sigma"])), want,
+                 tolerance = 5 * sqrt(2 / 4000))
+  }
+  mle <- optimize_model(model, seed = 2, jacobian = FALSE)
+  expect_error(laplace_model(model, mode = mle), "jacobian = FALSE")
+  expect_identical(dim(laplace_model(model, mode = mle, jacobian = FALSE,
+                                     draws = 5)$draws), c(5L, 1L, 4L))
+})
+
 test_that("laplace_model draws from the normal approximation at the mode", {
   skip_without_runtime()
   model <- gaussian_model()
@@ -54,7 +103,6 @@ test_that("laplace_model draws from the normal approximation at the mode", {
   expect_true(all(is.nan(
     laplace_model(model, draws = 5, calculate_lp = FALSE)$sampler[, 1L, "lp__"])))
 
-  expect_error(laplace_model(model, jacobian = FALSE), "jacobian = FALSE")
   expect_error(laplace_model(model, mode = c(1, 2)), "mode must be")
   expect_error(laplace_model(model, draws = 0), "draws must be")
 })

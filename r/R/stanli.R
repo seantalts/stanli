@@ -1319,12 +1319,21 @@ stanli_diagnose <- function(fit) {
   invisible(txt)
 }
 
-#' Find the posterior mode by L-BFGS
+#' Find a posterior mode or a penalized maximum likelihood by L-BFGS
 #'
-#' Returns the posterior MODE. CmdStan's `optimize` defaults to
-#' `jacobian=0`, the penalized maximum likelihood, which stanli cannot
-#' offer: the change-of-variables Jacobian is folded into the graph when
-#' the model is lowered.
+#' Runs the L-BFGS optimizer of CmdStan's `optimize` method.
+#'
+#' With `jacobian = TRUE`, the default here, the result is the mode of the
+#' posterior density of the unconstrained parameters, which includes the
+#' log Jacobian of each change of variables. [laplace_model()] and
+#' Pathfinder use this mode. With `jacobian = FALSE`, the result is the
+#' penalized maximum likelihood: the mode of the density of the constrained
+#' parameters, without the Jacobian. CmdStan, cmdstanr and
+#' `rstan::optimizing()` use `jacobian = FALSE` by default. The two
+#' results differ for any constrained parameter.
+#'
+#' The first call with `jacobian = FALSE` compiles the model's log density
+#' again without the Jacobian terms, once for each model that has any.
 #'
 #' @param model A `stanli_model`.
 #' @param seed,iter Optimizer configuration. When `seed` is `NULL` (default),
@@ -1333,21 +1342,27 @@ stanli_diagnose <- function(fit) {
 #' @param init Optional start on the unconstrained scale; see
 #'   [unconstrain()] to build one from constrained values.
 #' @param init_radius Random start radius.
-#' @return A list with `values` (named), `unconstrained`, `lp`, and `seed`.
+#' @param jacobian `TRUE` for the posterior mode of the unconstrained
+#'   parameters, `FALSE` for the penalized maximum likelihood.
+#' @return A list with `values` (named), `unconstrained`, `lp` (the log
+#'   density at the optimum, with the Jacobian when `jacobian = TRUE`),
+#'   `jacobian`, and `seed`.
 #' @export
 optimize_model <- function(model, seed = NULL, iter = 2000, init = NULL,
-                           init_radius = 2) {
+                           init_radius = 2, jacobian = TRUE) {
   seed <- resolve_run_seed(seed)
   iter <- sampler_integer(iter, "iter")
   init_radius <- sampler_number(init_radius, "init_radius")
+  jacobian <- stanfit_flag(jacobian, "jacobian")
   load_runtime()
   model <- with_run_seed(model, seed)
-  opts <- list(as.integer(seed), iter, TRUE, init_radius)
+  opts <- list(as.integer(seed), iter, jacobian, init_radius)
   if (!is.null(init)) check_unconstrained_init(init)
   init_vec <- if (is.null(init)) numeric(0) else as.double(init)
   r <- .Call("stanli_r_optimize", model$ptr, opts, init_vec)
   algorithm_interrupt(r, "optimization")
   names(r$values) <- model$columns
+  r$jacobian <- jacobian
   r$seed <- seed
   r
 }

@@ -293,9 +293,11 @@ wheel embedded the compiler shipped a `stanli-compile.exe` helper instead.
 
 ## Limits
 
-- `optimize(jacobian=False)`, CmdStan's default penalized maximum likelihood,
-  raises an error. The change-of-variables Jacobian is part of the compiled
-  graph, so `optimize()` always returns the posterior mode.
+- `optimize()` defaults to `jacobian=True`, the posterior mode of the
+  unconstrained parameters. CmdStan and cmdstanpy default to
+  `jacobian=False`, the penalized maximum likelihood; pass it to get that.
+  The first such call compiles the model's log density again without the
+  Jacobian terms.
 - Standalone Pathfinder, ADVI, Laplace and fixed-parameter sampling are in the
   R package only.
 - Standalone generated quantities over an earlier fit's draws are not

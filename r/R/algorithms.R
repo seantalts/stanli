@@ -325,10 +325,11 @@ pathfinder_model <- function(model, seed = NULL, num_paths = 1, draws = 1000,
 #' @param mode The mode to expand around: the result of [optimize_model()],
 #'   or a point on the unconstrained scale (see [unconstrain()]). `NULL` runs
 #'   [optimize_model()] with `seed`, `iter`, `init` and `init_radius`.
-#' @param jacobian Must be `TRUE`. As for [optimize_model()], the
-#'   change-of-variables Jacobian is part of the compiled model, so the mode
-#'   and the curvature are those of the posterior on the unconstrained scale.
-#'   CmdStan's `laplace` has the same default.
+#' @param jacobian `TRUE`, the default as in CmdStan's `laplace`, expands
+#'   the posterior density of the unconstrained parameters, with the
+#'   change-of-variables Jacobian. `FALSE` expands the density without it,
+#'   about a penalized maximum likelihood. The mode must come from
+#'   [optimize_model()] with the same `jacobian`.
 #' @param iter,init,init_radius Settings for the optimizer when `mode` is
 #'   `NULL`.
 #' @param calculate_lp Evaluate the log density at each draw. `FALSE` leaves
@@ -348,22 +349,25 @@ laplace_model <- function(model, seed = NULL, draws = 1000, mode = NULL,
                           jacobian = TRUE, iter = 2000, init = NULL,
                           init_radius = 2, calculate_lp = TRUE, refresh = 0) {
   seed <- resolve_run_seed(seed)
-  if (!stanfit_flag(jacobian, "jacobian"))
-    stop("jacobian = FALSE is unsupported: stanli's compiled graph includes ",
-         "the parameter-transform Jacobian", call. = FALSE)
+  jacobian <- stanfit_flag(jacobian, "jacobian")
   # Checked here because a NULL mode runs the optimizer first.
   draws <- algorithm_count(draws, "draws")
   load_runtime()
   model <- with_run_seed(model, seed)
   if (is.null(mode))
     mode <- optimize_model(model, seed = seed, iter = iter, init = init,
-                           init_radius = init_radius)
-  if (is.list(mode)) mode <- mode$unconstrained
+                           init_radius = init_radius, jacobian = jacobian)
+  if (is.list(mode)) {
+    if (!is.null(mode$jacobian) && !identical(mode$jacobian, jacobian))
+      stop("mode was found with jacobian = ", mode$jacobian,
+           "; pass the same jacobian to laplace_model()", call. = FALSE)
+    mode <- mode$unconstrained
+  }
   if (!is.numeric(mode) || length(mode) != model$n_unconstrained ||
       any(!is.finite(mode)))
     stop("mode must be the result of optimize_model() or ",
          model$n_unconstrained, " finite unconstrained values", call. = FALSE)
-  opts <- list(as.integer(seed), draws, TRUE,
+  opts <- list(as.integer(seed), draws, jacobian,
                stanfit_flag(calculate_lp, "calculate_lp"),
                algorithm_count(refresh, "refresh", 0L))
   started <- proc.time()[["elapsed"]]

@@ -80,7 +80,9 @@ AlgorithmResult run_fixed_param(Executor& ex, const AlgorithmHost& host,
 struct LaplaceConfig {
   uint32_t seed = 1;
   int draws = 1000;
-  // Must be true, for the reason OptimizeConfig::jacobian must be.
+  // CmdStan's jacobian flag, as OptimizeConfig::jacobian: the mode must
+  // come from an optimize with the same setting, and the executor's
+  // program must match it.
   bool jacobian = true;
   bool calculate_lp = true;
   int refresh = 0;

@@ -16,10 +16,10 @@ installed the optional workflow packages.
 | `fit$draws("mu")` | `posterior::subset_draws(as_draws_array(fit), variable = "mu")` |
 | `fit$diagnostic_summary()` or `fit$cmdstan_diagnose()` | `stanli_diagnose(fit)` prints a report; `fit$report` holds per-chain timings, divergence counts, and treedepth counts. |
 | `fit$sampler_diagnostics()` | `fit$sampler` is the raw array, including `lp__`; `bayesplot::nuts_params(fit)` gives the plotting table, excluding `lp__` by default. |
-| `m$optimize(data = data, jacobian = TRUE)` | `optimize_model(m)` includes the Jacobian of the parameter transforms. CmdStan's default `jacobian = FALSE` gives penalized maximum likelihood and has no stanli equivalent. |
+| `m$optimize(data = data)` | `optimize_model(m, jacobian = FALSE)` gives the penalized maximum likelihood, cmdstanr's default. `optimize_model(m)` defaults to `jacobian = TRUE`, the posterior mode of the unconstrained parameters, which is `m$optimize(data = data, jacobian = TRUE)`. |
 | `m$pathfinder(data = data, num_paths = 1, draws = 1000)` | `pathfinder_model(m, draws = 1000)` runs single-path Pathfinder. cmdstanr's default of four paths with PSIS resampling has no equivalent; see below. `sample_model(m, pathfinder_init = list())` uses the same single path to initialize NUTS. |
 | `m$variational(data = data, algorithm = "meanfield", iter = 10000, draws = 1000)` | `variational_model(m, algorithm = "meanfield", iter = 10000, draws = 1000)`; `"fullrank"` likewise. |
-| `m$laplace(data = data, mode = opt, draws = 1000)` | `laplace_model(m, mode = optimize_model(m), draws = 1000)`, or leave `mode` out to find it first. It always includes the Jacobian, which is also cmdstanr's default. |
+| `m$laplace(data = data, mode = opt, draws = 1000)` | `laplace_model(m, mode = optimize_model(m), draws = 1000)`, or leave `mode` out to find it first. Both default to `jacobian = TRUE`, as cmdstanr's `laplace()` does; pass `jacobian = FALSE` to both for the other setting. |
 | `m$sample(data = data, fixed_param = TRUE)` | `sample_model(m, fixed_param = TRUE)` |
 | `fit$draws()` of those fits, with `lp__` and `lp_approx__` | `as_draws_array(fit, include_sampler = TRUE)`; the two columns are also in `fit$sampler`. |
 | `fit$loo()` | `loo::loo(fit)` with pointwise `log_lik` in generated quantities. |
@@ -177,7 +177,6 @@ and reattach it as `fit$model`. For an `as_stanfit()` result, see
 - cmdstanr's `$output()` and per-chain CSV files. stanli keeps draws in
   memory. There are also no output files for single-path Pathfinder and no
   ADVI diagnostic file. To print ADVI's lower-bound trace, use `refresh = 1`.
-- Optimization and `laplace()` with `jacobian = FALSE`.
 - A `mode` for `laplace()` given as constrained values in a file. Pass the
   result of `unconstrain()` instead.
 - Multi-path Pathfinder (`num_paths` above 1, with PSIS resampling); see

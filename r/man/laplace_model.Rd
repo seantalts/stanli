@@ -29,10 +29,11 @@ R's RNG.}
 or a point on the unconstrained scale (see [unconstrain()]). `NULL` runs
 [optimize_model()] with `seed`, `iter`, `init` and `init_radius`.}
 
-\item{jacobian}{Must be `TRUE`. As for [optimize_model()], the
-change-of-variables Jacobian is part of the compiled model, so the mode
-and the curvature are those of the posterior on the unconstrained scale.
-CmdStan's `laplace` has the same default.}
+\item{jacobian}{`TRUE`, the default as in CmdStan's `laplace`, expands
+the posterior density of the unconstrained parameters, with the
+change-of-variables Jacobian. `FALSE` expands the density without it,
+about a penalized maximum likelihood. The mode must come from
+[optimize_model()] with the same `jacobian`.}
 
 \item{iter, init, init_radius}{Settings for the optimizer when `mode` is
 `NULL`.}
