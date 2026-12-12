@@ -1,17 +1,31 @@
-"""High-precision mpmath arbitration for scalar/density conformance mismatches.
+"""High-precision arbitration of scalar conformance mismatches.
 
-When Stanli and CmdStan/BridgeStan disagree beyond tight ULP tolerance on a
-scalar or density case that has an mpmath reference evaluator (via tools/hp),
-this module evaluates the exact mathematical value and gradient at high
-precision (>= 50 decimal digits, default 80) and arbitrates the disagreement:
+When Stanli and CmdStan (through BridgeStan) disagree beyond the case gate
+on a generated scalar case, and tools/hp has an 80-digit evaluator for the
+function, this module computes the true value and gradient at the point and
+decides whether Stanli's answer meets the project's numerical contract
+(TESTING.md#the-default-tier). A disagreeing lane passes only when all
+three of these hold:
 
-- Passes when every disagreeing lane is either within the case gate tolerance
-  of the mpmath value OR strictly closer to mpmath than CmdStan.
-- Fails when any disagreeing lane is outside tolerance of mpmath AND not
-  strictly closer to mpmath than CmdStan.
+- Stanli and CmdStan agree on the lane's class (finite, NaN, +inf, -inf),
+  and both are finite. Arbitration never upgrades a non-finite lane, so
+  CmdStan's non-finite classifications stay the reference.
+- Stanli is within 1e-9 scaled error of CmdStan (tools/numerical_gates.py,
+  measured with tools/hp/metrics.lp_error).
+- tools/hp/contract.check gives "pass" or "cmdstan" against the true value.
 
-Degrades gracefully to ``None`` (no arbitration) when mpmath is not installed
-or the function has no high-precision reference evaluator.
+Arbitration judges only the value and the active gradient lanes. Every
+other lane (inactive gradient entries, outputs and the gradient's length)
+must still agree with CmdStan under compare_observations, or the point
+stays a mismatch.
+
+The engines evaluate the function at x = fl(c + fl(p * theta)) in double
+precision; the reference evaluates it at that same double x, and
+differentiates in x and multiplies by p (the chain rule), so a mismatch at
+an ill-conditioned point is not blamed on a different input.
+
+tools/hp sets the precision on mpmath's global context, so every
+evaluation holds _MP_LOCK: the scalar runner evaluates shards on threads.
 """
 
 from __future__ import annotations
@@ -20,36 +34,49 @@ import dataclasses
 import math
 import pathlib
 import sys
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .compare import Gate, Observation, _finite_agrees
+from .compare import (Expectation, Gate, Observation, compare_numeric,
+                      compare_observations)
 from .generate import GeneratedCase, ScalarCaseSpec
 from .signatures import AtomicType
+from .status import ResultStatus
 
 DEFAULT_MPMATH_DPS = 80
 MIN_MPMATH_DPS = 50
 
 _REPO = pathlib.Path(__file__).resolve().parent.parent.parent
-_HP_DIR = _REPO / "tools" / "hp"
+_TOOLS_DIR = _REPO / "tools"
+_HP_DIR = _TOOLS_DIR / "hp"
+
+# mpmath.mp is one context for the whole process. workdps changes it for
+# every thread, so a thread that leaves workdps can drop another thread's
+# evaluation to 53 bits without any error.
+_MP_LOCK = threading.Lock()
 
 
 @dataclasses.dataclass(frozen=True)
 class MpmathReference:
-    """High-precision reference value and active-slice gradient."""
+    """The true value and active-slice gradient, or why there is none.
+
+    value and gradient hold mpf numbers at `dps` digits. When tools/hp
+    rejected the point (a Stan domain error, an mpmath domain error or a
+    complex result), value is None and `error` says why; arbitration then
+    fails and the mismatch stands."""
 
     value: Any
     gradient: Tuple[Any, ...]
     dps: int = DEFAULT_MPMATH_DPS
+    error: Optional[str] = None
 
 
 @dataclasses.dataclass(frozen=True)
 class MpmathArbitration:
     """Outcome of arbitrating a Stanli vs CmdStan mismatch against mpmath."""
 
-    arbitrated_mpmath: bool
     passed: bool
     closer_to_mpmath_than_cmdstan: bool
-    within_mpmath_tolerance: bool
     dps: int
     worst_stanli_err: float
     worst_cmdstan_err: float
@@ -58,10 +85,8 @@ class MpmathArbitration:
 
     def to_dict(self) -> Dict[str, object]:
         return {
-            "arbitrated_mpmath": self.arbitrated_mpmath,
             "passed": self.passed,
             "closer_to_mpmath_than_cmdstan": self.closer_to_mpmath_than_cmdstan,
-            "within_mpmath_tolerance": self.within_mpmath_tolerance,
             "dps": self.dps,
             "worst_stanli_err": self.worst_stanli_err,
             "worst_cmdstan_err": self.worst_cmdstan_err,
@@ -73,119 +98,179 @@ class MpmathArbitration:
 MpmathEvaluator = Callable[[GeneratedCase, int], Optional[MpmathReference]]
 
 
-def _load_hp_modules():
-    """Lazily import mpmath and tools/hp evaluators; return None if unavailable."""
-    try:
+class _HpModules:
+    def __init__(self) -> None:
         import mpmath  # type: ignore[import-not-found]
-    except ImportError:
-        return None
-    hp_path = str(_HP_DIR)
-    if hp_path not in sys.path:
-        sys.path.insert(0, hp_path)
-    try:
+        for path in (str(_HP_DIR), str(_TOOLS_DIR)):
+            if path not in sys.path:
+                sys.path.insert(0, path)
+        import contract  # type: ignore[import-not-found]
+        import metrics  # type: ignore[import-not-found]
         import mpdens  # type: ignore[import-not-found]
         import mpextra  # type: ignore[import-not-found]
         import mpfun  # type: ignore[import-not-found]
+        import numerical_gates  # type: ignore[import-not-found]
         from mpvals import StanReject, Unsupported  # type: ignore[import-not-found]
-    except ImportError:
-        return None
-    return mpmath, mpdens, mpfun, mpextra, StanReject, Unsupported
+        self.mpmath = mpmath
+        self.contract = contract
+        self.metrics = metrics
+        self.mpdens = mpdens
+        self.mpextra = mpextra
+        self.mpfun = mpfun
+        self.cmdstan_limit = numerical_gates.DEFAULT.limit
+        self.StanReject = StanReject
+        self.Unsupported = Unsupported
 
 
-def _resolve_hp_callable(name: str, mpdens, mpfun, mpextra):
-    """Return a callable (args, ads) -> mpf for a scalar/density signature, or None."""
+_HP: Optional[_HpModules] = None
+_HP_ERROR: Optional[str] = None
+_HP_LOAD_LOCK = threading.Lock()
+
+
+def _hp() -> Optional[_HpModules]:
+    """mpmath and the tools/hp modules, or None when mpmath is missing."""
+    global _HP, _HP_ERROR
+    with _HP_LOAD_LOCK:
+        if _HP is None and _HP_ERROR is None:
+            try:
+                _HP = _HpModules()
+            except ImportError as exc:
+                _HP_ERROR = str(exc)
+        return _HP
+
+
+def mpmath_available() -> bool:
+    """Whether arbitration can run: mpmath and tools/hp import."""
+    return _hp() is not None
+
+
+def mpmath_unavailable_reason() -> Optional[str]:
+    """The import error that turned arbitration off, or None."""
+    _hp()
+    return _HP_ERROR
+
+
+def _resolve_hp_callable(name: str, hp: _HpModules):
+    """A callable (args, ads) -> mpf for a scalar signature, or None."""
     for suffix, propto in (("_lpdf", False), ("_lpmf", False),
                            ("_lupdf", True), ("_lupmf", True)):
         if name.endswith(suffix):
             base = name[:-len(suffix)]
-            if base in mpdens.TERMS:
-                return lambda args, ads, b=base, p=propto: mpdens.lpdf(b, args, ads, p)
-            extra_dens = getattr(mpextra, "EXTRA_DENS", {})
-            if base in extra_dens:
-                fn = extra_dens[base]
+            if base in hp.mpdens.TERMS:
+                return lambda args, ads, b=base, p=propto: \
+                    hp.mpdens.lpdf(b, args, ads, p)
+            if base in hp.mpextra.EXTRA_DENS:
+                fn = hp.mpextra.EXTRA_DENS[base]
                 return lambda args, ads, f=fn, p=propto: f(args, ads, p)
             return None
-    if name in mpfun.F:
-        fn = mpfun.F[name]
+    if name in hp.mpextra.CDFS:
+        fn = hp.mpextra.CDFS[name]
         return lambda args, _ads, f=fn: f(*args)
-    extra_funs = getattr(mpextra, "EXTRA_FUNS", {})
-    if name in extra_funs:
-        fn = extra_funs[name]
+    if name.endswith("_cdf") and name[:-len("_cdf")] + "_lcdf" in hp.mpextra.CDFS:
+        # A CDF is the exponential of its log CDF, also when vectorized:
+        # Stan's _cdf is the product and its _lcdf the sum of the logs.
+        fn = hp.mpextra.CDFS[name[:-len("_cdf")] + "_lcdf"]
+        return lambda args, _ads, f=fn: hp.mpmath.exp(f(*args))
+    if name in hp.mpfun.F:
+        fn = hp.mpfun.F[name]
         return lambda args, _ads, f=fn: f(*args)
     return None
+
+
+def has_hp_evaluator(name: str) -> bool:
+    """Whether tools/hp can evaluate the function `name`."""
+    hp = _hp()
+    return hp is not None and _resolve_hp_callable(name, hp) is not None
+
+
+class _Domain(Exception):
+    """tools/hp has no real value at this point."""
 
 
 def evaluate_scalar_case_mpmath(case: GeneratedCase, point_index: int,
                                 dps: int = DEFAULT_MPMATH_DPS) \
         -> Optional[MpmathReference]:
-    """Evaluate a generated scalar/density case at high precision via mpmath."""
+    """The true value and gradient of a generated scalar case at a point.
+
+    None when mpmath is missing, the case is not a scalar case or tools/hp
+    has no evaluator for the function. A point where tools/hp has no real
+    value gives a reference whose `error` says why. Any other exception is
+    a bug in this module or tools/hp and propagates."""
     if dps < MIN_MPMATH_DPS:
         raise ValueError(f"mpmath dps must be >= {MIN_MPMATH_DPS}, got {dps}")
     if not isinstance(case.spec, ScalarCaseSpec):
         return None
-    loaded = _load_hp_modules()
-    if loaded is None:
+    hp = _hp()
+    if hp is None:
         return None
-    mpmath, mpdens, mpfun, mpextra, StanReject, Unsupported = loaded
-    evaluator = _resolve_hp_callable(
-        case.spec.signature.name, mpdens, mpfun, mpextra)
+    evaluator = _resolve_hp_callable(case.spec.signature.name, hp)
     if evaluator is None:
         return None
 
     spec = case.spec
-    active_point = case.active_slice(case.points[point_index])
-    mp = mpmath.mp
-    mpf = mpmath.mpf
+    theta = case.active_slice(case.points[point_index])
+    perturbation = float(spec.perturbation)
+    mpmath = hp.mpmath
+    mp, mpf = mpmath.mp, mpmath.mpf
 
-    try:
-        with mp.workdps(dps):
-            theta = [mpf(value) for value in active_point]
+    # The engines' inputs, rounded as the generated Stan source computes
+    # them: center + perturbation * theta[k] in double precision.
+    rounded: List[float] = []
+    for index, argument in enumerate(spec.signature.arguments):
+        if (isinstance(argument, AtomicType) and argument.name == "real"
+                and index not in spec.data_positions):
+            rounded.append(float(spec.centers[index])
+                           + perturbation * float(theta[len(rounded)]))
+
+    with _MP_LOCK, mp.workdps(dps):
+        def build_args(xs: Sequence[Any]) -> Tuple[List[Any], List[bool]]:
+            args: List[Any] = []
+            ads: List[bool] = []
+            lane = 0
+            for index, (argument, center) in enumerate(
+                    zip(spec.signature.arguments, spec.centers)):
+                if not isinstance(argument, AtomicType):
+                    raise hp.Unsupported(f"non-scalar argument {argument}")
+                if argument.name == "int":
+                    args.append(int(center))
+                    ads.append(False)
+                elif index in spec.data_positions:
+                    args.append(mpf(float(center)))
+                    ads.append(False)
+                else:
+                    args.append(xs[lane])
+                    ads.append(True)
+                    lane += 1
+            return args, ads
+
+        def evaluate(xs: Sequence[Any]):
+            args, ads = build_args(xs)
+            raw = evaluator(args, ads)
+            if isinstance(raw, (int, float)):
+                raw = mpf(raw)
+            if not isinstance(raw, mpmath.mpf):
+                raise _Domain(f"tools/hp returned {type(raw).__name__} "
+                              f"{raw!r}, not a real number")
+            return raw
+
+        try:
+            x = [mpf(value) for value in rounded]
             weight = mpf(case.weight)
-            perturb = mpf(spec.perturbation)
-
-            def build_args(theta_vec: Sequence[Any]) -> Tuple[List[Any], List[bool]]:
-                args: List[Any] = []
-                ads: List[bool] = []
-                lane = 0
-                for index, (argument, center) in enumerate(
-                        zip(spec.signature.arguments, spec.centers)):
-                    if (isinstance(argument, AtomicType)
-                            and argument.name == "real"
-                            and index not in spec.data_positions):
-                        args.append(mpf(center) + perturb * theta_vec[lane])
-                        ads.append(True)
-                        lane += 1
-                    elif isinstance(argument, AtomicType) and argument.name == "int":
-                        args.append(int(center))
-                        ads.append(False)
-                    elif isinstance(argument, AtomicType) and argument.name == "real":
-                        args.append(mpf(center))
-                        ads.append(False)
-                    else:
-                        raise Unsupported(f"non-scalar argument {argument}")
-                return args, ads
-
-            def eval_weighted(theta_vec: Sequence[Any]):
-                args, ads = build_args(theta_vec)
-                raw = evaluator(args, ads)
-                return weight * mpf(raw)
-
-            hp_value = eval_weighted(theta)
-            h = mpf(10) ** (-(dps // 3))
-            two_h = mpf(2) * h
-            hp_gradient = []
-            for lane in range(len(theta)):
-                plus = list(theta)
-                minus = list(theta)
-                plus[lane] = theta[lane] + h
-                minus[lane] = theta[lane] - h
-                deriv = (eval_weighted(plus) - eval_weighted(minus)) / two_h
-                hp_gradient.append(deriv)
-            return MpmathReference(
-                value=hp_value, gradient=tuple(hp_gradient), dps=dps)
-    except (StanReject, Unsupported, ValueError, TypeError,
-            ZeroDivisionError, OverflowError, ArithmeticError):
-        return None
+            value = weight * evaluate(x)
+            gradient = []
+            for lane, x_lane in enumerate(x):
+                h = mpf(10) ** (-(dps // 3)) * max(mpf(1), abs(x_lane))
+                plus, minus = list(x), list(x)
+                plus[lane] = x_lane + h
+                minus[lane] = x_lane - h
+                derivative = (evaluate(plus) - evaluate(minus)) / (2 * h)
+                gradient.append(weight * mpf(perturbation) * derivative)
+        except hp.Unsupported:
+            return None
+        except (hp.StanReject, _Domain, ValueError, ArithmeticError) as exc:
+            return MpmathReference(value=None, gradient=(), dps=dps,
+                                   error=f"{type(exc).__name__}: {exc}")
+        return MpmathReference(value=value, gradient=tuple(gradient), dps=dps)
 
 
 def default_mpmath_evaluator(dps: int = DEFAULT_MPMATH_DPS) -> MpmathEvaluator:
@@ -200,13 +285,22 @@ def default_mpmath_evaluator(dps: int = DEFAULT_MPMATH_DPS) -> MpmathEvaluator:
     return _evaluate
 
 
-def _hp_abs_error(actual: float, target: Any) -> Any:
-    """High-precision |actual - target| when target is an mpf, else float."""
-    if not math.isfinite(actual):
-        return math.inf
-    if hasattr(target, "_mpf_"):
-        return abs(type(target)(actual) - target)
-    return abs(actual - float(target))
+def _class(value: float) -> str:
+    if math.isnan(value):
+        return "nan"
+    if math.isinf(value):
+        return "+inf" if value > 0 else "-inf"
+    return "finite"
+
+
+def _failed(reference: MpmathReference, reason: str,
+            lanes: Sequence[Dict[str, object]] = ()) -> MpmathArbitration:
+    return MpmathArbitration(
+        passed=False, closer_to_mpmath_than_cmdstan=False,
+        dps=reference.dps, worst_stanli_err=math.nan,
+        worst_cmdstan_err=math.nan,
+        reason=f"mpmath arbitration failed at {reference.dps} dps: {reason}",
+        lanes=tuple(lanes))
 
 
 def arbitrate_observations(
@@ -216,130 +310,119 @@ def arbitrate_observations(
         gate: Gate,
         parameter_offset: int = 0,
         parameter_count: Optional[int] = None) -> MpmathArbitration:
-    """Arbitrate a numeric mismatch between Stanli and CmdStan using mpmath."""
-    lanes_to_check: List[Tuple[str, float, float, Any]] = []
-    if (stanli.value is not None and reference.value is not None
-            and mpmath_ref.value is not None):
-        lanes_to_check.append(
-            ("value", stanli.value, reference.value, mpmath_ref.value))
-
+    """Whether Stanli's disagreeing lanes meet the contract (module doc)."""
+    hp = _hp()
+    if hp is None:
+        raise RuntimeError("arbitration needs mpmath and tools/hp: "
+                           + str(_HP_ERROR))
+    if mpmath_ref.error is not None or mpmath_ref.value is None:
+        return _failed(mpmath_ref, "no 80-digit value at this point: "
+                       + str(mpmath_ref.error))
+    if not (stanli.accepted and reference.accepted
+            and stanli.value is not None and reference.value is not None):
+        return _failed(mpmath_ref, "both engines must return a value")
+    if len(stanli.gradient) != len(reference.gradient):
+        return _failed(mpmath_ref, (
+            f"gradient length {len(stanli.gradient)} differs from "
+            f"CmdStan's {len(reference.gradient)}"))
     count = (len(mpmath_ref.gradient) if parameter_count is None
-             else min(parameter_count, len(mpmath_ref.gradient)))
-    for local_idx in range(count):
-        abs_idx = parameter_offset + local_idx
-        if abs_idx < len(stanli.gradient) and abs_idx < len(reference.gradient):
-            lanes_to_check.append((
-                f"gradient[{abs_idx}]",
-                stanli.gradient[abs_idx],
-                reference.gradient[abs_idx],
-                mpmath_ref.gradient[local_idx],
-            ))
+             else parameter_count)
+    if count != len(mpmath_ref.gradient) \
+            or parameter_offset + count > len(reference.gradient):
+        return _failed(mpmath_ref, (
+            f"the 80-digit gradient has {len(mpmath_ref.gradient)} lanes, "
+            f"the active case {count} at offset {parameter_offset}"))
 
-    lane_reports: List[Dict[str, object]] = []
-    all_passed = True
-    any_closer = False
-    all_within_tol = True
-    worst_stanli_err = 0.0
-    worst_cmdstan_err = 0.0
+    # (path, stanli, cmdstan, truth, floor). The floor of a gradient entry
+    # is the largest reference gradient entry (tools/hp/contract.py).
+    grad_floor = max((abs(float(g)) for g in mpmath_ref.gradient),
+                     default=0.0)
+    lanes: List[Tuple[str, float, float, Any, float]] = [
+        ("value", stanli.value, reference.value, mpmath_ref.value, 0.0)]
+    lanes.extend(
+        (f"gradient[{parameter_offset + k}]",
+         stanli.gradient[parameter_offset + k],
+         reference.gradient[parameter_offset + k],
+         mpmath_ref.gradient[k], grad_floor)
+        for k in range(count))
+
+    reports: List[Dict[str, object]] = []
     first_failure: Optional[str] = None
-
-    for path, s_val, r_val, hp_val in lanes_to_check:
-        if math.isfinite(s_val) and math.isfinite(r_val):
-            agrees, _, _, _ = _finite_agrees(s_val, r_val, gate)
-            if agrees:
-                continue
-
-        hp_float = float(hp_val)
-        if not math.isfinite(s_val) or not math.isfinite(hp_float):
-            s_err_f = math.inf
-            r_err_f = (math.inf if not math.isfinite(r_val)
-                       or not math.isfinite(hp_float)
-                       else float(_hp_abs_error(r_val, hp_val)))
-            within_tol = False
-            closer = False
-            lane_passed = False
+    worst_stanli = worst_cmdstan = 0.0
+    any_closer = False
+    for path, ours, cmdstan, truth, floor in lanes:
+        if compare_numeric(ours, cmdstan, gate).agrees:
+            continue
+        lane: Dict[str, object] = {
+            "path": path, "stanli": ours, "reference": cmdstan,
+            "mpmath": float(truth), "floor": floor}
+        if _class(ours) != "finite" or _class(cmdstan) != "finite" \
+                or _class(float(truth)) != "finite":
+            lane.update(passed=False, why=(
+                f"non-finite lane (stanli {_class(ours)}, CmdStan "
+                f"{_class(cmdstan)}, mpmath {_class(float(truth))}); CmdStan's "
+                "classification stands"))
         else:
-            s_err = _hp_abs_error(s_val, hp_val)
-            r_err = _hp_abs_error(r_val, hp_val)
-            s_err_f = float(s_err)
-            r_err_f = float(r_err)
-            within_tol, _, _, _ = _finite_agrees(s_val, hp_float, gate)
-            closer = bool(s_err < r_err)
-            lane_passed = within_tol or closer
+            scaled = hp.metrics.lp_error(ours, cmdstan)
+            verdict = hp.contract.check(ours, truth, 0.0, floor, cmdstan)
+            stanli_err = float(verdict["err"])
+            cmdstan_err = float(hp.contract.check(
+                cmdstan, truth, 0.0, floor)["err"])
+            within_cmdstan = scaled <= hp.cmdstan_limit
+            meets_contract = verdict["verdict"] in ("pass", "cmdstan")
+            closer = stanli_err < cmdstan_err
+            any_closer = any_closer or closer
+            worst_stanli = max(worst_stanli, stanli_err)
+            worst_cmdstan = max(worst_cmdstan, cmdstan_err)
+            lane.update(
+                stanli_err=stanli_err, cmdstan_err=cmdstan_err,
+                scaled_error_vs_cmdstan=scaled,
+                contract_verdict=verdict["verdict"],
+                closer_to_mpmath_than_cmdstan=closer,
+                passed=within_cmdstan and meets_contract)
+            if not within_cmdstan:
+                lane["why"] = (f"scaled error {scaled:.3e} from CmdStan "
+                               f"exceeds {hp.cmdstan_limit:g}")
+            elif not meets_contract:
+                lane["why"] = (
+                    f"contract verdict {verdict['verdict']}: |stanli - true| "
+                    f"= {stanli_err:.3e} > bound {verdict['bound']:.3e} and "
+                    f"> |CmdStan - true| = {cmdstan_err:.3e}")
+        reports.append(lane)
+        if not lane["passed"] and first_failure is None:
+            first_failure = f"{path}: {lane['why']}"
 
-        worst_stanli_err = max(worst_stanli_err, s_err_f)
-        worst_cmdstan_err = max(worst_cmdstan_err, r_err_f)
-        if closer:
-            any_closer = True
-        if not within_tol:
-            all_within_tol = False
-        if not lane_passed:
-            all_passed = False
-            if first_failure is None:
-                first_failure = (
-                    f"{path}: stanli_err={s_err_f:.3e} >= "
-                    f"cmdstan_err={r_err_f:.3e} (outside mpmath tolerance)"
-                )
+    if first_failure is not None:
+        return _failed(mpmath_ref, first_failure, reports)
 
-        lane_reports.append({
-            "path": path,
-            "stanli": s_val,
-            "reference": r_val,
-            "mpmath": hp_float,
-            "stanli_err": s_err_f,
-            "cmdstan_err": r_err_f,
-            "within_mpmath_tolerance": within_tol,
-            "closer_to_mpmath_than_cmdstan": closer,
-            "passed": lane_passed,
-        })
-
-    if not lane_reports:
-        return MpmathArbitration(
-            arbitrated_mpmath=True,
-            passed=False,
-            closer_to_mpmath_than_cmdstan=False,
-            within_mpmath_tolerance=False,
-            dps=mpmath_ref.dps,
-            worst_stanli_err=0.0,
-            worst_cmdstan_err=0.0,
-            reason="arbitrated_mpmath: mismatch had no comparable mpmath lanes",
-            lanes=(),
-        )
-
-    if all_passed:
-        if any_closer and not all_within_tol:
-            reason = (
-                f"arbitrated_mpmath (closer_to_mpmath_than_cmdstan): "
-                f"stanli_err={worst_stanli_err:.3e} < "
-                f"cmdstan_err={worst_cmdstan_err:.3e} at {mpmath_ref.dps} dps"
-            )
-        elif any_closer:
-            reason = (
-                f"arbitrated_mpmath (within tolerance and "
-                f"closer_to_mpmath_than_cmdstan): "
-                f"stanli_err={worst_stanli_err:.3e}, "
-                f"cmdstan_err={worst_cmdstan_err:.3e} at {mpmath_ref.dps} dps"
-            )
-        else:
-            reason = (
-                f"arbitrated_mpmath (within mpmath tolerance): "
-                f"stanli_err={worst_stanli_err:.3e}, "
-                f"cmdstan_err={worst_cmdstan_err:.3e} at {mpmath_ref.dps} dps"
-            )
-    else:
-        reason = (
-            f"arbitrated_mpmath failed at {mpmath_ref.dps} dps: "
-            + (first_failure or "stanli less accurate than CmdStan")
-        )
-
+    # Every lane outside the arbitrated ones must agree as compare_observations
+    # sees it. Copy Stanli's observation, put CmdStan's numbers on the lanes
+    # that arbitration judges, and require the rest to verify.
+    masked_gradient = list(stanli.gradient)
+    for k in range(count):
+        masked_gradient[parameter_offset + k] = \
+            reference.gradient[parameter_offset + k]
+    masked = dataclasses.replace(stanli, value=reference.value,
+                                 gradient=tuple(masked_gradient))
+    rest = compare_observations(masked, reference, Expectation(), gate)
+    if rest.status != ResultStatus.VERIFIED:
+        return _failed(mpmath_ref,
+                       "lanes outside the arbitrated value and active "
+                       "gradient disagree with CmdStan: " + rest.reason,
+                       reports)
+    if not reports:
+        # compare_observations said MISMATCH, yet every lane agrees here.
+        return _failed(mpmath_ref, "no disagreeing lane to arbitrate")
     return MpmathArbitration(
-        arbitrated_mpmath=True,
-        passed=all_passed,
-        closer_to_mpmath_than_cmdstan=all_passed and any_closer,
-        within_mpmath_tolerance=all_passed and all_within_tol,
+        passed=True,
+        closer_to_mpmath_than_cmdstan=any_closer,
         dps=mpmath_ref.dps,
-        worst_stanli_err=worst_stanli_err,
-        worst_cmdstan_err=worst_cmdstan_err,
-        reason=reason,
-        lanes=tuple(lane_reports),
-    )
+        worst_stanli_err=worst_stanli,
+        worst_cmdstan_err=worst_cmdstan,
+        reason=(f"arbitrated_mpmath: {len(reports)} lane(s) meet the "
+                f"default-tier contract at {mpmath_ref.dps} dps "
+                f"(worst |stanli - true| {worst_stanli:.3e}, "
+                f"|CmdStan - true| {worst_cmdstan:.3e}"
+                + ("; closer_to_mpmath_than_cmdstan)" if any_closer
+                   else ")")),
+        lanes=tuple(reports))

@@ -1202,26 +1202,40 @@ class Lowerer {
   }
   // Runtime Ifs being lowered.
   int runtime_ifs_ = 0;
-  int inline_depth_ = 0;
-  std::vector<std::string> active_udfs_;
+  // The user functions whose bodies are being inlined, outermost first.
+  // function_body pushes and pops it (ActiveUdfGuard), so its size is the
+  // inlining depth, and a refusal that a try_int catches cannot leave it
+  // deeper. A FunDef's address names one overload: funs_ and the callback
+  // entry points hold them for the whole lowering.
+  std::vector<const mir::FunDef*> active_udfs_;
   // Whether one more inlined call would recurse past kInlineDepthMax or
   // need more stack than this thread has (nesting_limit: each level holds
   // tens of kilobytes until its body is lowered).
   bool inline_too_deep() const {
     const size_t functions = funs_ ? funs_->size() : 0;
-    return (size_t)inline_depth_ >=
+    return active_udfs_.size() >=
                std::max(functions, (size_t)kInlineDepthMax) ||
-           (unsigned)inline_depth_ >= nesting_limit();
+           active_udfs_.size() >= nesting_limit();
   }
-  bool is_active_udf(const std::string& name) const {
-    return std::find(active_udfs_.begin(), active_udfs_.end(), name) !=
-           active_udfs_.end();
-  }
-  void check_inline_depth(const mir::FunDef& f) const {
+  // Refuses a call that would inline one level too deep. When a function
+  // is on the stack more than once, the call is in a recursion, whichever
+  // function the call itself names, and the message names the function
+  // whose second frame is outermost (b, not a, in a -> b -> c -> b). Two
+  // overloads of one name are different functions. Recursion that ends at
+  // a known bound unrolls below the limit and never gets here.
+  void check_inline_depth() const {
     if (!inline_too_deep()) return;
-    if (is_active_udf(f.name))
-      refuse("recursive user-defined function '" + f.name +
-             "' is not supported");
+    std::set<const mir::FunDef*> seen;
+    const mir::FunDef* recurring = nullptr;
+    for (const mir::FunDef* g : active_udfs_)
+      if (!seen.insert(g).second) {
+        recurring = g;
+        break;
+      }
+    if (recurring)
+      refuse("recursive user-defined function '" + recurring->name +
+             "' is not supported beyond inlining depth " +
+             std::to_string(active_udfs_.size()));
     refuse("function inlining too deep");
   }
 
@@ -1250,8 +1264,6 @@ class Lowerer {
     size_t reduce_sum_fallbacks = 0, reduce_sum_chunks = 0, param_vals = 0;
     size_t columns = 0, column_info = 0, ins = 0, rolled = 0;
     RegionId reject_region;
-    int inline_depth = 0;
-    std::vector<std::string> active_udfs;
     bool track_target = false, compensate_next_loop = false;
     bool roll_next_loop = false, iter_terms = false, prebinding = false;
     // The refusal state (t_*) at the loop.
@@ -1461,10 +1473,10 @@ struct RuntimeIfGuard {
 };
 
 struct ActiveUdfGuard {
-  std::vector<std::string>& stack;
-  ActiveUdfGuard(std::vector<std::string>& s, const std::string& name)
+  std::vector<const mir::FunDef*>& stack;
+  ActiveUdfGuard(std::vector<const mir::FunDef*>& s, const mir::FunDef& f)
       : stack(s) {
-    stack.push_back(name);
+    stack.push_back(&f);
   }
   ~ActiveUdfGuard() { stack.pop_back(); }
 };
@@ -2087,8 +2099,6 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.ins = ins_.size();
   at.rolled = rolled_.size();
   at.reject_region = reject_region_;
-  at.inline_depth = inline_depth_;
-  at.active_udfs = active_udfs_;
   at.track_target = track_target_;
   at.compensate_next_loop = compensate_next_loop_;
   at.roll_next_loop = roll_next_loop_;
@@ -2138,8 +2148,6 @@ void Lowerer::restore_snapshot(LoopSnapshot& at) {
   ins_.resize(at.ins);
   rolled_.resize(at.rolled);
   reject_region_ = at.reject_region;
-  inline_depth_ = at.inline_depth;
-  active_udfs_ = std::move(at.active_udfs);
   track_target_ = at.track_target;
   compensate_next_loop_ = at.compensate_next_loop;
   roll_next_loop_ = at.roll_next_loop;
@@ -4750,11 +4758,9 @@ Val Lowerer::reduce_sum(const mir::Expr& e) {
     return *chunked;
   args[1] = known_scalar(1, true);
   args[2] = known_scalar((double)n, true);
-  check_inline_depth(f);
-  ++inline_depth_;
+  check_inline_depth();
   const size_t first_op = m_.num_ops();
   const std::optional<Val> out = function_body(f, args, vars, propto);
-  --inline_depth_;
   if (!out || !out->scalar() || out->is_int)
     refuse("reduce_sum: partial sum is not a real");
   // A serial compile of a call that has work enough for two chunks says
@@ -5051,11 +5057,9 @@ Val Lowerer::map_rect(const mir::Expr& e) {
     std::vector<long> row(ints.kv.begin() + job * int_width,
                           ints.kv.begin() + (job + 1) * int_width);
     args.push_back(known_int_array(row, {int_width}));
-    check_inline_depth(f);
-    ++inline_depth_;
+    check_inline_depth();
     const std::optional<Val> out = function_body(
         f, args, {shared_var, jobs_var, false, false}, frame().propto);
-    --inline_depth_;
     if (!out || out->kind != ViewKind::Vector)
       refuse("map_rect: callback result is not a vector");
     if (out->len == 0) continue;
@@ -6261,7 +6265,7 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
                        bool void_call) {
   if (f.arg_names.size() != e.args.size())
     refuse("call of " + f.name + " with the wrong number of arguments");
-  check_inline_depth(f);
+  check_inline_depth();
   std::vector<Val> args;
   std::vector<bool> vars;
   std::map<std::string, mir::Expr> formal_exprs;
@@ -6278,11 +6282,9 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
         formal_exprs.emplace(f.arg_names[k], std::move(literal));
     }
   }
-  ++inline_depth_;
   pending_formal_exprs_ = std::move(formal_exprs);
   const std::optional<Val> out =
       function_body(f, args, vars, frame().propto && mir::inherits_propto(e));
-  --inline_depth_;
   if (void_call) return known_scalar(0, true);
   if (!out) refuse(f.name + " returned no value");
   return *out;
@@ -6292,7 +6294,7 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
                                           const std::vector<Val>& args,
                                           const std::vector<bool>& arg_var,
                                           bool propto, const Val* result) {
-  ActiveUdfGuard active_udf(active_udfs_, f.name);
+  ActiveUdfGuard active_udf(active_udfs_, f);
   Frame fr;
   fr.scope_base = scopes_.size();
   fr.typed = true;

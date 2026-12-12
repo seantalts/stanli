@@ -299,7 +299,6 @@ return_kind = "tuple"
         self.assertIsNone(policy.numeric_gate_for(ordinary))
         self.assertEqual(policy.numeric_gate_for(normal).id,
                          "stdlib-density-instantiation-drift")
-        self.assertEqual(policy.numeric_gate_for(normal).rel_tol, 1e-12)
         self.assertEqual(policy.numeric_gate_for(exp_mod_cdf).id,
                          "stdlib-density-instantiation-drift")
         self.assertEqual(policy.numeric_gate_for(beta).id,
@@ -313,6 +312,58 @@ return_kind = "tuple"
                          policy.numeric_gate_for(ode))
         with self.assertRaises(PolicyError):
             policy.numeric_gate_named("missing")
+
+    def test_stdlib_drift_gate_loosens_only_near_zero_lanes(self):
+        import types
+        from conformance.scalar_runner import _gate as scalar_gate
+        policy = load_policy(DEFAULT_POLICY)
+        rule = policy.numeric_gate_named("stdlib-density-instantiation-drift")
+        self.assertEqual((rule.max_ulp, rule.abs_tol, rule.rel_tol),
+                         (10, 1e-15, 0.0))
+        case = types.SimpleNamespace(spec=types.SimpleNamespace(
+            signature=parse_signature(
+                "normal_lpdf(real, real, real) => real")))
+        gate = scalar_gate(policy, case)
+        ulp = 2.0 ** -52
+        # Values of order one keep the default 10-ULP gate exactly.
+        self.assertTrue(compare_numeric(1.0, 1.0 + 10 * ulp, gate).agrees)
+        self.assertFalse(compare_numeric(1.0, 1.0 + 11 * ulp, gate).agrees)
+        self.assertFalse(compare_numeric(100.0, 100.0 * (1 + 11 * ulp),
+                                         gate).agrees)
+        # The largest near-zero drift that the nightly measured passes.
+        self.assertTrue(compare_numeric(1e-18, 1e-18 + 9.71e-17,
+                                        gate).agrees)
+        self.assertFalse(compare_numeric(0.0, 2e-15, gate).agrees)
+
+    def test_stdlib_drift_gate_lists_every_stdlib_family(self):
+        # The rule's names are the STANLI_STDLIB_* lists in optable.hpp,
+        # less the two families with gates of their own. A family that
+        # graduates to runtime/stdlib must join the rule in the same change.
+        import re
+        source = (REPO / "runtime/include/stanli/optable.hpp").read_text()
+
+        def entries(macro):
+            match = re.search(r"#define " + macro + r"\(X\)(.*?)\n(?!\s*X\()",
+                              source, re.S)
+            self.assertIsNotNone(match, macro)
+            return set(re.findall(r"X\(OP_\w+,\s*(\w+)", match.group(1)))
+
+        stdlib = set()
+        for macro in ("STANLI_STDLIB_DENSITY_LIST_A",
+                      "STANLI_STDLIB_DENSITY_LIST_B",
+                      "STANLI_STDLIB_LPMF_LIST",
+                      "STANLI_STDLIB_CDF_LIST_A",
+                      "STANLI_STDLIB_CDF_LIST_B"):
+            found = entries(macro)
+            self.assertTrue(found, macro)
+            stdlib |= found
+        own_gates = {"beta_lpdf", "neg_binomial_2_lpmf"}
+        self.assertLessEqual(own_gates, stdlib)
+        rule = load_policy(DEFAULT_POLICY).numeric_gate_named(
+            "stdlib-density-instantiation-drift")
+        names = list(rule.matchers["names"])
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(names), stdlib - own_gates)
 
 
 class ConstructCatalogTests(unittest.TestCase):
@@ -357,32 +408,103 @@ class ConstructCatalogTests(unittest.TestCase):
         self.assertEqual(outcome.status, ResultStatus.UNEXPECTED_UNSUPPORTED)
         self.assertIn("cataloged evaluation phase", outcome.reason)
 
-    def test_compile_refusal_verifies_expected_recursion_message(self):
+    def test_cataloged_compile_refusal_is_expected_unsupported(self):
+        from conformance.construct_runner import _result
         catalog = load_construct_catalog(DEFAULT_CONSTRUCTS, REPO)
         case = next(case for case in catalog.cases
                     if case.id == "udf.recursion-classification")
         self.assertEqual(case.oracle_gate, "compile_refusal")
         self.assertFalse(case.expected_accept)
-        self.assertEqual(case.expected_phase, "compile")
+        # stanli lowers a model when its data is bound, which the worker
+        # reports as the construction phase (model_worker.py).
+        self.assertEqual(case.expected_phase, "construction")
         self.assertIn("recursive user-defined function 'recursive_value'",
-                      case.expected_refusal or "")
+                      case.expected_refusal)
         reference = {"accepted": True, "parameter_count": 1,
                      "parameter_names": ["theta"]}
-        good = _construction_outcome(
-            case, reference,
+        message = ("recursive user-defined function 'recursive_value' is "
+                   "not supported beyond inlining depth 64")
+
+        def outcome(**stanli):
+            return _construction_outcome(case, reference, stanli)
+
+        # CmdStan runs the program, so a refusal is a capability gap that
+        # the catalog names, not verified parity.
+        good = outcome(accepted=False, phase="construction", message=message)
+        self.assertEqual(good.status, ResultStatus.EXPECTED_UNSUPPORTED)
+        self.assertEqual(good.details["stanli_description"]["message"],
+                         message)
+        result = _result(case, good.status, good.reason, good.details, None,
+                         0.0)
+        self.assertEqual(result.policy_rule,
+                         "constructs.toml:udf.recursion-classification")
+        self.assertEqual(result.policy_reason, case.expected_refusal)
+        self.assertFalse(result.status.is_blocking)
+        # The row survives the report: JSON, markdown and the baseline.
+        report = _report([result])
+        self.assertTrue(report.green)
+        reread = ConformanceReport.from_dict(
+            json.loads(json.dumps(report.to_dict())))
+        self.assertEqual(reread.results[0].policy_reason,
+                         case.expected_refusal)
+        self.assertIn("Expected unsupported", render_markdown(reread))
+        record = snapshot_for(reread)["classifications"][case.inventory_id]
+        self.assertEqual(record, {
+            "status": "expected_unsupported", "reason": good.reason,
+            "policy_rule": "constructs.toml:udf.recursion-classification",
+            "policy_reason": case.expected_refusal})
+        # The reason is fixed text: the baseline stores it.
+        other = outcome(accepted=False, phase="construction",
+                        message=message.replace("64", "12"))
+        self.assertEqual(other.reason, good.reason)
+        # Another message, another phase, or acceptance block.
+        for stanli in (
+                {"accepted": False, "phase": "construction",
+                 "message": "function inlining too deep"},
+                {"accepted": False, "phase": "construction",
+                 "message": "std::bad_alloc"},
+                {"accepted": False, "phase": "compile", "message": message},
+                {"accepted": True, "parameter_count": 1,
+                 "parameter_names": ["theta"]}):
+            self.assertEqual(outcome(**stanli).status, ResultStatus.MISMATCH,
+                             stanli)
+        # When CmdStan refuses as well, the semantic comparison decides.
+        both = _construction_outcome(
+            case, {"accepted": False, "phase": "construction",
+                   "exception_category": "domain_error", "message": "x"},
             {"accepted": False, "phase": "construction",
-             "message": "recursive user-defined function 'recursive_value' is not supported"})
-        self.assertEqual(good.status, ResultStatus.VERIFIED)
-        wrong_msg = _construction_outcome(
-            case, reference,
-            {"accepted": False, "phase": "construction",
-             "message": "function inlining too deep"})
-        self.assertEqual(wrong_msg.status, ResultStatus.MISMATCH)
-        accepted = _construction_outcome(
-            case, reference,
-            {"accepted": True, "parameter_count": 1,
-             "parameter_names": ["theta"]})
-        self.assertEqual(accepted.status, ResultStatus.MISMATCH)
+             "exception_category": "domain_error", "message": "x"})
+        self.assertEqual(both.status, ResultStatus.VERIFIED)
+
+    def test_catalog_requires_compile_refusal_message_and_phase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "m.stan").write_text("parameters { real x; }\n")
+            (root / "d.json").write_text("{}")
+            catalog = root / "c.toml"
+            head = ('schema_version = 1\ncatalog_version = "t"\n'
+                    '[[case]]\nid = "c"\ncategory = "k"\n'
+                    'description = "d"\nsource = "m.stan"\n'
+                    'data = "d.json"\noracle_gate = "compile_refusal"\n')
+            for rows, message in (
+                    ('expected_accept = false\n'
+                     'expected_phase = "construction"\n',
+                     "requires expected_refusal"),
+                    ('expected_accept = false\n'
+                     'expected_phase = "evaluation"\n'
+                     'expected_refusal = "no"\n',
+                     "expected_phase"),
+                    ('expected_accept = true\nexpected_refusal = "no"\n',
+                     "expected_accept = false")):
+                catalog.write_text(head + rows)
+                with self.assertRaisesRegex(CatalogError, message):
+                    load_construct_catalog(catalog, root)
+            catalog.write_text(head + 'expected_accept = false\n'
+                               'expected_phase = "construction"\n'
+                               'expected_refusal = "no"\n')
+            self.assertEqual(
+                load_construct_catalog(catalog, root).cases[0]
+                .expected_refusal, "no")
 
     def test_divergent_points_accept_only_their_recorded_mismatch(self):
         catalog = load_construct_catalog(DEFAULT_CONSTRUCTS, REPO)
@@ -1519,130 +1641,468 @@ for line in sys.stdin:
 
 
 
-class MpmathArbitrationTests(unittest.TestCase):
-    def _scalar_case(self, sig_text="normal_lpdf(real, real, real) => real"):
-        from conformance.generate import make_scalar_shards, scalar_case_for
-        sig = parse_signature(sig_text)
-        spec = scalar_case_for(sig)
-        self.assertIsNotNone(spec)
-        shard = make_scalar_shards((spec,), shard_size=8)[0]
-        return shard.cases[0]
+ULP1 = 2.0 ** -52  # one ULP of a number in [1, 2)
 
-    def _client(self, value, gradient):
-        class _Client:
-            def request(self, payload):
-                del payload
-                return {"accepted": True, "value": value,
+
+def _require_mpmath(test: unittest.TestCase) -> None:
+    """Skip without mpmath, unless CI asked for it (STANLI_REQUIRE_MPMATH)."""
+    from conformance.mpmath_arbitrate import (mpmath_available,
+                                              mpmath_unavailable_reason)
+    if mpmath_available():
+        return
+    reason = f"mpmath is not importable: {mpmath_unavailable_reason()}"
+    if os.environ.get("STANLI_REQUIRE_MPMATH") == "1":
+        test.fail(reason + " (STANLI_REQUIRE_MPMATH=1)")
+    test.skipTest(reason)
+
+
+def _scalar_case(sig_text="normal_lpdf(real, real, real) => real"):
+    spec = scalar_case_for(parse_signature(sig_text))
+    assert spec is not None, sig_text
+    return make_scalar_shards((spec,), shard_size=8)[0].cases[0]
+
+
+def _client(value, gradient, outputs=None):
+    class _Client:
+        def request(self, payload):
+            del payload
+            response = {"accepted": True, "value": value,
                         "gradient": list(gradient)}
-        return _Client()
+            if outputs is not None:
+                response.update(outputs=list(outputs), output_names=["c"])
+            return response
+    return _Client()
 
-    def test_pass_via_mpmath_when_stanli_is_closer_than_cmdstan(self):
-        from conformance.evaluate import evaluate_generated_case
-        from conformance.mpmath_arbitrate import MpmathReference
-        from conformance.report import render_markdown
 
-        case = self._scalar_case()
-        # Exact mpmath truth: value=1.0, grad=(2.0, 3.0, 4.0).
-        # CmdStan drifts by 1e-10 on grad[0]; Stanli is only 1e-13 off
-        # (outside 10 ULP of mpmath, but strictly closer than CmdStan).
-        ref_client = self._client(1.0, (2.0 + 1e-10, 3.0, 4.0))
-        stanli_client = self._client(1.0, (2.0 + 1e-13, 3.0, 4.0))
+def _fixed(value, gradient):
+    from conformance.mpmath_arbitrate import MpmathReference
 
-        def hp_eval(_case, _point_index):
-            return MpmathReference(value=1.0, gradient=(2.0, 3.0, 4.0), dps=80)
+    def evaluate(_case, _point_index):
+        return MpmathReference(value=value, gradient=tuple(gradient), dps=80)
+    return evaluate
 
-        result = evaluate_generated_case(
-            case, ref_client, stanli_client, Gate(max_ulp=10),
-            mpmath_evaluator=hp_eval)
+
+class MpmathArbitrationTests(unittest.TestCase):
+    """The arbitration rule, with chosen true values."""
+
+    def setUp(self):
+        _require_mpmath(self)
+
+    def _evaluate(self, reference, stanli, truth):
+        return evaluate_generated_case(
+            _scalar_case(), reference, stanli, Gate(max_ulp=10),
+            mpmath_evaluator=_fixed(*truth))
+
+    def test_no_worse_than_cmdstan_within_1e9_passes(self):
+        # CmdStan's grad[0] is 1e-10 from the truth and stanli's 1e-13:
+        # outside the contract's bound, but no farther than CmdStan and
+        # within 1e-9 of it, the contract's second clause.
+        result = self._evaluate(_client(1.0, (2.0 + 1e-10, 3.0, 4.0)),
+                                _client(1.0, (2.0 + 1e-13, 3.0, 4.0)),
+                                (1.0, (2.0, 3.0, 4.0)))
         self.assertEqual(result.status, ResultStatus.VERIFIED)
-        self.assertTrue(result.details.get("arbitrated_mpmath"))
-        self.assertTrue(result.details.get("closer_to_mpmath_than_cmdstan"))
+        self.assertTrue(result.details["arbitrated_mpmath"])
+        self.assertTrue(result.details["closer_to_mpmath_than_cmdstan"])
         self.assertIn("arbitrated_mpmath", result.reason)
-        self.assertIn("closer_to_mpmath_than_cmdstan", result.reason)
+        point = result.details["points"][0]
+        self.assertIn("gradient[0]", point["comparison_reason"])
+        lane, = point["mpmath_arbitration"]["lanes"]
+        self.assertEqual(lane["contract_verdict"], "cmdstan")
 
         report = _report([result])
         self.assertTrue(report.green)
-        payload = report.to_dict()
-        self.assertEqual(payload["mpmath_arbitration"]["arbitrated_mpmath"], 1)
         self.assertEqual(
-            payload["mpmath_arbitration"]["closer_to_mpmath_than_cmdstan"], 1)
-        md = render_markdown(report)
-        self.assertIn("mpmath arbitration", md)
-        self.assertIn("closer_to_mpmath_than_cmdstan", md)
+            report.to_dict()["mpmath_arbitration"]["arbitrated_mpmath"], 1)
+        self.assertIn("mpmath arbitration", render_markdown(report))
 
-    def test_pass_via_mpmath_when_stanli_is_within_mpmath_tolerance(self):
-        from conformance.evaluate import evaluate_generated_case
-        from conformance.mpmath_arbitrate import MpmathReference
-
-        case = self._scalar_case()
-        # Stanli is within 5 ULP of mpmath; CmdStan is 25 ULP away.
-        eps = 2.0 ** -52
-        ref_client = self._client(1.0 + 25 * eps, (2.0, 3.0, 4.0))
-        stanli_client = self._client(1.0 + 5 * eps, (2.0, 3.0, 4.0))
-
-        def hp_eval(_case, _point_index):
-            return MpmathReference(value=1.0, gradient=(2.0, 3.0, 4.0), dps=80)
-
-        result = evaluate_generated_case(
-            case, ref_client, stanli_client, Gate(max_ulp=10),
-            mpmath_evaluator=hp_eval)
+    def test_within_the_contract_bound_passes(self):
+        # 5 ULP from the truth is inside 20 * 2^-53 * |t|; CmdStan is 25.
+        result = self._evaluate(_client(1.0 + 25 * ULP1, (2.0, 3.0, 4.0)),
+                                _client(1.0 + 5 * ULP1, (2.0, 3.0, 4.0)),
+                                (1.0, (2.0, 3.0, 4.0)))
         self.assertEqual(result.status, ResultStatus.VERIFIED)
-        self.assertTrue(result.details.get("arbitrated_mpmath"))
-        self.assertTrue(result.details.get("closer_to_mpmath_than_cmdstan"))
+        lane, = result.details["points"][0]["mpmath_arbitration"]["lanes"]
+        self.assertEqual(lane["contract_verdict"], "pass")
 
-    def test_fail_via_mpmath_when_stanli_is_less_accurate_than_cmdstan(self):
-        from conformance.evaluate import evaluate_generated_case
+    def test_fifty_percent_error_never_passes_against_fifty_one(self):
+        # Closer to the truth than CmdStan, so the contract alone says
+        # "cmdstan"; the 1e-9 bound against CmdStan rejects it.
+        result = self._evaluate(_client(1.51, (2.0, 3.0, 4.0)),
+                                _client(1.50, (2.0, 3.0, 4.0)),
+                                (1.0, (2.0, 3.0, 4.0)))
+        self.assertEqual(result.status, ResultStatus.MISMATCH)
+        self.assertNotIn("arbitrated_mpmath", result.details)
+        point = result.details["points"][0]
+        lane, = point["mpmath_arbitration"]["lanes"]
+        self.assertEqual(lane["contract_verdict"], "cmdstan")
+        self.assertFalse(lane["passed"])
+        # The comparison's reason survives, followed by arbitration's.
+        self.assertTrue(result.reason.startswith("value:"), result.reason)
+        self.assertIn("scaled error", result.reason)
+
+    def test_farther_than_cmdstan_outside_the_bound_fails(self):
+        # stanli is 40 half-ULPs below the truth, CmdStan 20 above it.
+        result = self._evaluate(_client(1.0 + 10 * ULP1, (2.0, 3.0, 4.0)),
+                                _client(1.0 - 40 * ULP1 / 2, (2.0, 3.0, 4.0)),
+                                (1.0, (2.0, 3.0, 4.0)))
+        self.assertEqual(result.status, ResultStatus.MISMATCH)
+        lane, = result.details["points"][0]["mpmath_arbitration"]["lanes"]
+        self.assertEqual(lane["contract_verdict"], "fail")
+        self.assertLess(lane["scaled_error_vs_cmdstan"], 1e-9)
+        self.assertIn("contract verdict fail", result.reason)
+        self.assertNotIn("arbitrated_mpmath", result.details)
+        self.assertEqual(
+            _report([result]).to_dict()["mpmath_arbitration"]
+            ["arbitrated_mpmath"], 0)
+
+    def test_a_case_counts_as_arbitrated_only_when_it_verifies(self):
+        class _PerPoint:
+            def __init__(self, values):
+                self.values = iter(values)
+
+            def request(self, payload):
+                del payload
+                return {"accepted": True, "value": next(self.values),
+                        "gradient": [2.0, 3.0, 4.0]}
+
+        # Point 0 is arbitrated to a pass; point 1 fails arbitration.
+        result = evaluate_generated_case(
+            _scalar_case(),
+            _PerPoint([1.0 + 30 * ULP1, 1.51, 1.0]),
+            _PerPoint([1.0 + ULP1, 1.50, 1.0]), Gate(max_ulp=10),
+            mpmath_evaluator=_fixed(1.0, (2.0, 3.0, 4.0)))
+        self.assertEqual(result.status, ResultStatus.MISMATCH)
+        attempts = result.details["mpmath_arbitration"]
+        self.assertEqual([entry["passed"] for entry in attempts],
+                         [True, False])
+        self.assertNotIn("arbitrated_mpmath", result.details)
+        self.assertEqual(_report([result]).mpmath_arbitration_summary
+                         ["arbitrated_mpmath"], 0)
+
+    def test_cmdstan_nonfinite_classification_stands(self):
+        from conformance.mpmath_arbitrate import (MpmathReference,
+                                                  arbitrate_observations)
+        truth = MpmathReference(value=1.0, gradient=(2.0,), dps=80)
+        for cmdstan, ours in ((math.nan, 1.0), (math.inf, 1.0),
+                              (-math.inf, 1.0), (1.0 + 30 * ULP1, math.nan),
+                              (math.nan, math.nan)):
+            arbitration = arbitrate_observations(
+                Observation(True, ours, (2.0,)),
+                Observation(True, cmdstan, (2.0,)), truth, Gate(max_ulp=10))
+            self.assertFalse(arbitration.passed, (cmdstan, ours))
+            self.assertIn("non-finite", arbitration.reason)
+        # A finite truth does not excuse a finite stanli where CmdStan is
+        # infinite in a gradient lane either.
+        arbitration = arbitrate_observations(
+            Observation(True, 1.0, (1e300,)), Observation(True, 1.0, (math.inf,)),
+            MpmathReference(value=1.0, gradient=(1e300,), dps=80),
+            Gate(max_ulp=10))
+        self.assertFalse(arbitration.passed)
+
+    def test_lanes_outside_the_active_case_must_agree(self):
+        from conformance.mpmath_arbitrate import (MpmathReference,
+                                                  arbitrate_observations)
+        truth = MpmathReference(value=1.0, gradient=(2.0, 3.0), dps=80)
+        cmdstan = Observation(True, 1.0 + 30 * ULP1, (2.0, 3.0, 0.0, 0.7))
+
+        def arbitrate(gradient):
+            return arbitrate_observations(
+                Observation(True, 1.0 + ULP1, gradient), cmdstan, truth,
+                Gate(max_ulp=10), parameter_offset=0, parameter_count=2)
+
+        self.assertTrue(arbitrate((2.0, 3.0, 0.0, 0.7)).passed)
+        leaked = arbitrate((2.0, 3.0, 1e-3, 0.7))
+        self.assertFalse(leaked.passed)
+        self.assertIn("lanes outside", leaked.reason)
+        self.assertIn("gradient[2]", leaked.reason)
+        self.assertFalse(arbitrate((2.0, 3.0, 0.0, 0.5)).passed)
+        short = arbitrate((2.0, 3.0, 0.0))
+        self.assertFalse(short.passed)
+        self.assertIn("gradient length", short.reason)
+
+    def test_outputs_must_agree(self):
+        reference = _client(1.0 + 30 * ULP1, (2.0, 3.0, 4.0), outputs=[5.0])
+        truth = (1.0, (2.0, 3.0, 4.0))
+        same = self._evaluate(
+            reference, _client(1.0 + ULP1, (2.0, 3.0, 4.0), outputs=[5.0]),
+            truth)
+        self.assertEqual(same.status, ResultStatus.VERIFIED)
+        other = self._evaluate(
+            reference, _client(1.0 + ULP1, (2.0, 3.0, 4.0), outputs=[6.0]),
+            truth)
+        self.assertEqual(other.status, ResultStatus.MISMATCH)
+        self.assertIn("lanes outside", other.reason)
+        self.assertIn("outputs", other.reason)
+
+    def test_a_point_without_a_true_value_stays_a_mismatch(self):
         from conformance.mpmath_arbitrate import MpmathReference
+        result = evaluate_generated_case(
+            _scalar_case(), _client(1.0 + 30 * ULP1, (2.0, 3.0, 4.0)),
+            _client(1.0, (2.0, 3.0, 4.0)), Gate(max_ulp=10),
+            mpmath_evaluator=lambda _c, _i: MpmathReference(
+                value=None, gradient=(), error="StanReject: sigma <= 0"))
+        self.assertEqual(result.status, ResultStatus.MISMATCH)
+        self.assertTrue(result.reason.startswith("value:"), result.reason)
+        self.assertIn("StanReject: sigma <= 0", result.reason)
 
-        case = self._scalar_case()
-        # CmdStan is 1e-13 from mpmath; Stanli has a real 1e-6 regression.
-        ref_client = self._client(1.0, (2.0 + 1e-13, 3.0, 4.0))
-        stanli_client = self._client(1.0, (2.0 + 1e-6, 3.0, 4.0))
-
-        def hp_eval(_case, _point_index):
-            return MpmathReference(value=1.0, gradient=(2.0, 3.0, 4.0), dps=80)
+    def test_an_evaluator_bug_is_a_harness_error_for_the_point(self):
+        def broken(_case, _point_index):
+            raise TypeError("unsupported operand type(s)")
 
         result = evaluate_generated_case(
-            case, ref_client, stanli_client, Gate(max_ulp=10),
-            mpmath_evaluator=hp_eval)
-        self.assertEqual(result.status, ResultStatus.MISMATCH)
-        self.assertTrue(result.details.get("arbitrated_mpmath"))
-        self.assertFalse(result.details.get("closer_to_mpmath_than_cmdstan"))
-        self.assertIn("arbitrated_mpmath failed", result.reason)
+            _scalar_case(), _client(1.0 + 30 * ULP1, (2.0, 3.0, 4.0)),
+            _client(1.0, (2.0, 3.0, 4.0)), Gate(max_ulp=10),
+            mpmath_evaluator=broken)
+        self.assertEqual(result.status, ResultStatus.HARNESS_ERROR)
+        self.assertIn("TypeError: unsupported operand", result.reason)
+
+
+class MpmathArbitrationWithoutMpmathTests(unittest.TestCase):
+    """What does not need mpmath itself."""
 
     def test_missing_mpmath_evaluator_preserves_mismatch(self):
-        from conformance.evaluate import evaluate_generated_case
-
-        case = self._scalar_case()
-        ref_client = self._client(1.0, (2.0, 3.0, 4.0))
-        stanli_client = self._client(1.0, (2.0 + 1e-6, 3.0, 4.0))
-
         result = evaluate_generated_case(
-            case, ref_client, stanli_client, Gate(max_ulp=10),
+            _scalar_case(), _client(1.0, (2.0, 3.0, 4.0)),
+            _client(1.0, (2.0 + 1e-6, 3.0, 4.0)), Gate(max_ulp=10),
             mpmath_evaluator=lambda _c, _i: None)
         self.assertEqual(result.status, ResultStatus.MISMATCH)
         self.assertNotIn("arbitrated_mpmath", result.details)
+        self.assertNotIn("mpmath_arbitration", result.details)
 
     def test_mpmath_dps_requires_high_precision(self):
         from conformance.mpmath_arbitrate import default_mpmath_evaluator
-
         with self.assertRaises(ValueError):
             default_mpmath_evaluator(dps=20)
 
-    def test_live_mpmath_scalar_evaluator_when_available(self):
-        try:
-            import mpmath  # noqa: F401
-        except ImportError:
-            self.skipTest("mpmath not installed")
-        from conformance.mpmath_arbitrate import evaluate_scalar_case_mpmath
+    def test_arbitration_is_off_and_reported_without_mpmath(self):
+        from conformance import scalar_runner
+        custom = _fixed(1.0, (2.0,))
+        with mock.patch.object(scalar_runner, "mpmath_available",
+                               return_value=False):
+            self.assertIsNone(
+                scalar_runner._mpmath_evaluator_for(True, None, 80))
+            self.assertIs(
+                scalar_runner._mpmath_evaluator_for(True, custom, 80), custom)
+        with mock.patch.object(scalar_runner, "mpmath_available",
+                               return_value=True):
+            self.assertIsNotNone(
+                scalar_runner._mpmath_evaluator_for(True, None, 80))
+            self.assertIsNone(
+                scalar_runner._mpmath_evaluator_for(False, None, 80))
+            self.assertIsNone(
+                scalar_runner._mpmath_evaluator_for(False, custom, 80))
 
-        case = self._scalar_case("normal_lpdf(real, real, real) => real")
-        hp_ref = evaluate_scalar_case_mpmath(case, 0, dps=80)
-        self.assertIsNotNone(hp_ref)
-        self.assertEqual(hp_ref.dps, 80)
-        self.assertEqual(len(hp_ref.gradient), case.parameter_count)
-        self.assertTrue(math.isfinite(float(hp_ref.value)))
-        self.assertTrue(all(math.isfinite(float(g)) for g in hp_ref.gradient))
+
+# Families that runtime/stdlib implements and tools/hp has no 80-digit
+# evaluator for, so their mismatches are not arbitrated. Adding an
+# evaluator to tools/hp removes a name here; a new gap fails the test.
+HP_UNCOVERED_STDLIB = frozenset({
+    "beta_neg_binomial_lpmf", "beta_proportion_lpdf",
+    "double_exponential_cdf", "double_exponential_lccdf",
+    "double_exponential_lcdf", "exp_mod_normal_cdf", "exp_mod_normal_lccdf",
+    "exp_mod_normal_lcdf", "frechet_cdf", "frechet_lccdf", "frechet_lcdf",
+    "loglogistic_cdf", "loglogistic_lpdf", "neg_binomial_lpmf",
+    "pareto_cdf", "pareto_lccdf", "pareto_lcdf", "pareto_lpdf",
+    "pareto_type_2_cdf", "pareto_type_2_lccdf", "pareto_type_2_lcdf",
+    "pareto_type_2_lpdf", "rayleigh_cdf", "rayleigh_lccdf",
+    "rayleigh_lcdf", "rayleigh_lpdf", "scaled_inv_chi_square_lpdf",
+    "skew_double_exponential_cdf", "skew_double_exponential_lccdf",
+    "skew_double_exponential_lcdf", "skew_double_exponential_lpdf",
+    "yule_simon_lpmf",
+})
+
+
+class LiveMpmathTests(unittest.TestCase):
+    """The 80-digit evaluator itself, against closed forms."""
+
+    def setUp(self):
+        _require_mpmath(self)
+        import mpmath
+        self.mp = mpmath
+
+    def _inputs(self, case, point_index):
+        # The engines' inputs: center + perturbation * theta in doubles.
+        theta = case.active_slice(case.points[point_index])
+        return [float(c) + case.spec.perturbation * float(t)
+                for c, t in zip(case.spec.centers, theta)]
+
+    def assertClose(self, got, want, digits=40):
+        mp = self.mp
+        with mp.workdps(80):
+            scale = max(abs(mp.mpf(want)), mp.mpf(1))
+            self.assertLess(abs(mp.mpf(got) - mp.mpf(want)) / scale,
+                            mp.mpf(10) ** -digits, (got, want))
+
+    def test_normal_lpdf_value_and_gradient_match_the_closed_form(self):
+        from conformance.mpmath_arbitrate import evaluate_scalar_case_mpmath
+        mp = self.mp
+        case = _scalar_case("normal_lpdf(real, real, real) => real")
+        for point_index in range(len(case.points)):
+            got = evaluate_scalar_case_mpmath(case, point_index, dps=80)
+            self.assertIsNone(got.error)
+            self.assertEqual(len(got.gradient), case.parameter_count)
+            y, mu, sigma = self._inputs(case, point_index)
+            with mp.workdps(80):
+                y, mu, sigma = mp.mpf(y), mp.mpf(mu), mp.mpf(sigma)
+                w, p = mp.mpf(case.weight), mp.mpf(case.spec.perturbation)
+                z = (y - mu) / sigma
+                value = w * (-z * z / 2 - mp.log(sigma)
+                             - mp.log(2 * mp.pi) / 2)
+                # The analytic partials, times d(x)/d(theta) = p.
+                gradient = (w * p * (-z / sigma), w * p * (z / sigma),
+                            w * p * (z * z / sigma - 1 / sigma))
+            self.assertClose(got.value, value)
+            for ours, analytic in zip(got.gradient, gradient):
+                self.assertClose(ours, analytic)
+
+    def test_inputs_are_rounded_like_the_engines(self):
+        from conformance.mpmath_arbitrate import evaluate_scalar_case_mpmath
+        mp = self.mp
+        case = _scalar_case("normal_lpdf(real, real, real) => real")
+        got = evaluate_scalar_case_mpmath(case, 1, dps=80)
+        theta = case.active_slice(case.points[1])
+        with mp.workdps(80):
+            p = mp.mpf(case.spec.perturbation)
+            exact = [mp.mpf(c) + p * mp.mpf(t)
+                     for c, t in zip(case.spec.centers, theta)]
+            rounded = [mp.mpf(x) for x in self._inputs(case, 1)]
+            # The point is one where rounding moves the input ...
+            self.assertNotEqual(exact, rounded)
+            y, mu, sigma = exact
+            z = (y - mu) / sigma
+            at_exact = mp.mpf(case.weight) * (
+                -z * z / 2 - mp.log(sigma) - mp.log(2 * mp.pi) / 2)
+            # ... and the reference is not the value at the unrounded one.
+            self.assertGreater(abs(got.value - at_exact), mp.mpf(10) ** -30)
+
+    def test_cdfs_resolve_and_match_closed_forms(self):
+        from conformance.mpmath_arbitrate import evaluate_scalar_case_mpmath
+        mp = self.mp
+        forms = {
+            "normal_cdf": lambda y, m, s: mp.ncdf((y - m) / s),
+            "weibull_lccdf": lambda y, a, s: -((y / s) ** a),
+            # Through exp(weibull_lcdf): tools/hp has no weibull_cdf.
+            "weibull_cdf": lambda y, a, s: -mp.expm1(-((y / s) ** a)),
+            "normal_lcdf": lambda y, m, s: mp.log(mp.ncdf((y - m) / s)),
+        }
+        for name, form in forms.items():
+            case = _scalar_case(f"{name}(real, real, real) => real")
+            got = evaluate_scalar_case_mpmath(case, 1, dps=80)
+            self.assertIsNotNone(got, name)
+            self.assertIsNone(got.error, name)
+            with mp.workdps(80):
+                want = mp.mpf(case.weight) * form(
+                    *[mp.mpf(x) for x in self._inputs(case, 1)])
+            self.assertClose(got.value, want)
+
+    def test_every_stdlib_family_with_an_evaluator_evaluates(self):
+        from conformance.mpmath_arbitrate import (evaluate_scalar_case_mpmath,
+                                                  has_hp_evaluator)
+        import re
+        source = (REPO / "runtime/include/stanli/optable.hpp").read_text()
+        arities = {}
+        for macro, pattern in (
+                ("STANLI_STDLIB_DENSITY_LIST_[AB]",
+                 r"X\(OP_\w+,\s*(\w+),\s*(\d+),\s*\d+\)"),
+                ("STANLI_STDLIB_CDF_LIST_[AB]", r"X\(OP_\w+,\s*(\w+),\s*(\d+)\)")):
+            for body in re.findall(r"#define " + macro + r"\(X\)(.*?)\n(?!\s*X\()",
+                                   source, re.S):
+                for name, reals in re.findall(pattern, body):
+                    arities[name] = (0, int(reals))
+        lpmf = re.search(r"#define STANLI_STDLIB_LPMF_LIST\(X\)(.*?)\n(?!\s*X\()",
+                         source, re.S).group(1)
+        for name, ints, reals in re.findall(
+                r"X\(OP_\w+,\s*(\w+),\s*(\d+),\s*(\d+),\s*\d+\)", lpmf):
+            arities[name] = (int(ints), int(reals))
+        self.assertEqual(len(arities), 84)
+        uncovered = set()
+        for name, (ints, reals) in sorted(arities.items()):
+            if not has_hp_evaluator(name):
+                uncovered.add(name)
+                continue
+            case = _scalar_case(
+                f"{name}({', '.join(['int'] * ints + ['real'] * reals)})"
+                " => real")
+            for point_index in range(len(case.points)):
+                got = evaluate_scalar_case_mpmath(case, point_index, dps=50)
+                self.assertIsNone(got.error, (name, point_index))
+                self.assertTrue(
+                    all(self.mp.isfinite(x)
+                        for x in (got.value,) + got.gradient),
+                    (name, point_index))
+        self.assertEqual(uncovered, HP_UNCOVERED_STDLIB)
+
+    def test_live_arbitration_end_to_end(self):
+        from conformance.mpmath_arbitrate import (default_mpmath_evaluator,
+                                                  evaluate_scalar_case_mpmath)
+        case = _scalar_case("weibull_lccdf(real, real, real) => real")
+        truth = evaluate_scalar_case_mpmath(case, 0)
+        value = float(truth.value)
+        gradient = tuple(float(g) for g in truth.gradient)
+        cmdstan = _client(value * (1 + 30 * 2.0 ** -53), gradient)
+        result = evaluate_generated_case(
+            dataclasses.replace(case, points=case.points[:1]), cmdstan,
+            _client(value, gradient), Gate(max_ulp=10),
+            mpmath_evaluator=default_mpmath_evaluator())
+        self.assertEqual(result.status, ResultStatus.VERIFIED, result.reason)
+        self.assertTrue(result.details["arbitrated_mpmath"])
+        worse = evaluate_generated_case(
+            dataclasses.replace(case, points=case.points[:1]), cmdstan,
+            _client(value * (1 - 40 * 2.0 ** -53), gradient),
+            Gate(max_ulp=10), mpmath_evaluator=default_mpmath_evaluator())
+        self.assertEqual(worse.status, ResultStatus.MISMATCH)
+
+    def test_threads_do_not_change_each_others_precision(self):
+        # tools/hp works in mpmath's one global context. Hold thread A
+        # inside an 80-digit evaluation and start thread B at 50 digits:
+        # B must not begin (and set the precision to 50) until A is done.
+        import threading
+        from conformance import mpmath_arbitrate
+        mp = self.mp.mp
+        case = _scalar_case("normal_lcdf(real, real, real) => real")
+        real_resolve = mpmath_arbitrate._resolve_hp_callable
+        a_inside, release = threading.Event(), threading.Event()
+        b_entered = threading.Event()
+        seen = {}
+
+        def resolve(name, hp):
+            fn = real_resolve(name, hp)
+
+            def held(args, ads):
+                who = threading.current_thread().name
+                if who == "A" and not a_inside.is_set():
+                    a_inside.set()
+                    release.wait(10)
+                    seen["A"] = mp.prec
+                elif who == "B":
+                    b_entered.set()
+                return fn(args, ads)
+            return held
+
+        def run(dps):
+            seen[threading.current_thread().name + "_result"] = (
+                mpmath_arbitrate.evaluate_scalar_case_mpmath(case, 1, dps))
+
+        before = mp.dps
+        with mock.patch.object(mpmath_arbitrate, "_resolve_hp_callable",
+                               resolve):
+            a = threading.Thread(target=run, args=(80,), name="A")
+            b = threading.Thread(target=run, args=(50,), name="B")
+            a.start()
+            self.assertTrue(a_inside.wait(10))
+            b.start()
+            # With the lock B cannot get here; without it B enters at once.
+            entered_early = b_entered.wait(0.5)
+            release.set()
+            a.join(10)
+            b.join(10)
+        self.assertFalse(entered_early,
+                         "B evaluated while A held the 80-digit context")
+        with self.mp.workdps(80):
+            self.assertEqual(seen["A"], mp.prec)
+        self.assertEqual(mp.dps, before)
+        serial = mpmath_arbitrate.evaluate_scalar_case_mpmath(case, 1, 80)
+        self.assertEqual(seen["A_result"].value._mpf_, serial.value._mpf_)
 
 
 if __name__ == "__main__":

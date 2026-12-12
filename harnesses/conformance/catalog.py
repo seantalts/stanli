@@ -272,6 +272,19 @@ def load_construct_catalog(path: pathlib.Path,
             raise CatalogError(
                 f"construct case {case_id}: expected_refusal requires "
                 "compile_refusal gate")
+        if gate == "compile_refusal":
+            # Without the message any refusal would match, a bad_alloc or a
+            # stack limit included; without the phase a refusal in the
+            # wrong place would.
+            if expected_refusal is None:
+                raise CatalogError(
+                    f"construct case {case_id}: compile_refusal requires "
+                    "expected_refusal")
+            if expected_accept or phase not in {"compile", "construction"}:
+                raise CatalogError(
+                    f"construct case {case_id}: compile_refusal requires "
+                    "expected_accept = false and expected_phase \"compile\" "
+                    "or \"construction\"")
         if gate in {"numeric", "write_array", "semantic"} \
                 and not points and not profile:
             raise CatalogError(

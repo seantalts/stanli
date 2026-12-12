@@ -139,15 +139,21 @@ reason = "The probe's two beta_lpdf terms cancel; against 80-digit values both s
 name_regex = "^beta_lpdf$"
 abs_tol = 1e-15
 
-# Graduated StanLIR stdlib density and CDF families lower directly to StanLIR
-# arithmetic rather than calling Stan Math's C++ templates. On near-zero
-# gradient lanes or cancelling terms, equivalent algebra and summation order
-# can differ by >10 ULP while staying <= 9.71e-17 absolute / <= 5.89e-14
-# relative (matching wiener-instantiation-drift above). beta_lpdf and
-# neg_binomial_2_lpmf retain their own dedicated gates above.
+# The densities and CDFs that runtime/stdlib implements (the STANLI_STDLIB_*
+# lists in optable.hpp; tests/test_conformance.py keeps this list equal to
+# them) compute their partials with StanLIR arithmetic, not Stan Math's
+# templates. Where a gradient entry is near zero, a different order of the
+# same terms moves it by more than 10 ULP of a tiny number. All 754
+# mismatches of the nightly run 48987939296 were such lanes, at most
+# 9.71e-17 apart; 1e-15 leaves ten times that. max_ulp keeps the default
+# 10-ULP gate as well, and for a value of magnitude 0.5 or more 10 ULP is
+# already at least 1e-15, so the gate is no looser there. A larger difference goes to the 80-digit
+# arbitration (mpmath_arbitrate.py), which passes it only when stanli meets
+# the default-tier contract. beta_lpdf and neg_binomial_2_lpmf keep their
+# own gates above.
 [[numeric_gate]]
 id = "stdlib-density-instantiation-drift"
-reason = "Graduated StanLIR stdlib density/CDF algebraic and summation-order drift on near-zero gradient lanes (<= ~1e-16 abs, <= ~6e-14 rel)."
+reason = "runtime/stdlib densities and CDFs order their partials' terms differently from Stan Math; near-zero gradient entries move by up to 9.71e-17."
 names = [
   "bernoulli_logit_lpmf",
   "bernoulli_lpmf",
@@ -232,4 +238,5 @@ names = [
   "weibull_lpdf",
   "yule_simon_lpmf",
 ]
-rel_tol = 1e-12
+max_ulp = 10
+abs_tol = 1e-15

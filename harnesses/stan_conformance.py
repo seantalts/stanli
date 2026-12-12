@@ -43,7 +43,9 @@ from conformance.runner import (  # noqa: E402
     run_inventory,
 )
 from conformance.mpmath_arbitrate import (DEFAULT_MPMATH_DPS,  # noqa: E402
-                                          MIN_MPMATH_DPS)
+                                          MIN_MPMATH_DPS,
+                                          mpmath_available,
+                                          mpmath_unavailable_reason)
 from conformance.scalar_runner import run_scalar_phase  # noqa: E402
 from conformance.signatures import SignatureParseError, load_inventory  # noqa: E402
 
@@ -172,6 +174,10 @@ def _print_summary(report, output: pathlib.Path, failure_limit: int) -> None:
     summary = ", ".join(f"{name}={count}" for name, count in counts.items()
                         if count)
     print(f"{'GREEN' if report.green else 'RED'}: {summary or 'no cases'}")
+    unavailable = report.tools.get("mpmath_unavailable_reason")
+    if unavailable:
+        print("WARNING: mpmath arbitration was requested but is off: "
+              f"{unavailable}")
     arb = report.mpmath_arbitration_summary
     if arb["arbitrated_mpmath"]:
         print(f"arbitrated_mpmath={arb['arbitrated_mpmath']} "
@@ -269,6 +275,14 @@ def _run(args) -> int:
     if mode == "scalar":
         if args.cmdstan is None:
             raise ReportError("--mode scalar requires --cmdstan")
+        if not args.no_mpmath_arbitration and not mpmath_available():
+            # Arbitration is on by default; running without it must be a
+            # choice someone made, not a missing package.
+            raise ReportError(
+                "mpmath arbitration needs mpmath ("
+                + str(mpmath_unavailable_reason())
+                + "); install harnesses/conformance/requirements.txt or "
+                "pass --no-mpmath-arbitration")
         cache_root = args.resume or args.output / "cache"
         report = run_scalar_phase(
             report, inventory, policy, args.cmdstan, args.stanc, args.build,

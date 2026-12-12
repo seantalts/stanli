@@ -12,7 +12,8 @@ from typing import Mapping, Optional, Sequence, Tuple
 from .compare import DEFAULT_GATE, Gate
 from .evaluate import evaluate_generated_case
 from .mpmath_arbitrate import (DEFAULT_MPMATH_DPS, MpmathEvaluator,
-                               default_mpmath_evaluator)
+                               default_mpmath_evaluator, mpmath_available,
+                               mpmath_unavailable_reason)
 from .generate import (GeneratedCase, GeneratedShard, VectorizedCaseSpec,
                        generated_inventory, make_scalar_shards,
                        make_subshard_source)
@@ -56,6 +57,20 @@ def _gate(policy: CapabilityPolicy, case) -> Gate:
         return DEFAULT_GATE
     return Gate(max_ulp=numeric.max_ulp, abs_tol=numeric.abs_tol,
                 rel_tol=numeric.rel_tol)
+
+
+def _mpmath_evaluator_for(requested: bool,
+                          evaluator: Optional[MpmathEvaluator],
+                          dps: int) -> Optional[MpmathEvaluator]:
+    """The evaluator that arbitration uses, or None when it is off.
+
+    Without mpmath the default evaluator has nothing to evaluate with, so
+    arbitration is off, and run_scalar_phase reports that and why."""
+    if not requested:
+        return None
+    if evaluator is not None:
+        return evaluator
+    return default_mpmath_evaluator(dps=dps) if mpmath_available() else None
 
 
 def _repro(case, stanc: pathlib.Path, cmdstan: pathlib.Path,
@@ -304,11 +319,9 @@ def run_scalar_phase(report: ConformanceReport, inventory: Inventory,
         builds = tuple(pool.map(
             lambda shard: _build_one(shard, cmdstan, stanc, cache_root,
                                      deps, versions, policy), shards))
-    active_mpmath_evaluator = (
-        mpmath_evaluator if mpmath_evaluator is not None
-        else (default_mpmath_evaluator(dps=mpmath_dps)
-              if mpmath_arbitration else None)
-    )
+    active_mpmath_evaluator = _mpmath_evaluator_for(
+        mpmath_arbitration, mpmath_evaluator, mpmath_dps)
+    arbitration_on = active_mpmath_evaluator is not None
 
     def evaluate_one(pair):
         shard, reference = pair
@@ -348,8 +361,12 @@ def run_scalar_phase(report: ConformanceReport, inventory: Inventory,
              for result in replacements.values()),
          "stanli_retry_shards": len(retry_shards),
          "stanli_transport_identity": identity,
-         "mpmath_arbitration_enabled": bool(active_mpmath_evaluator is not None),
-         "mpmath_dps": mpmath_dps if active_mpmath_evaluator is not None else None,
+         "mpmath_arbitration_enabled": arbitration_on,
+         "mpmath_arbitration_requested": mpmath_arbitration,
+         "mpmath_unavailable_reason": (
+             mpmath_unavailable_reason()
+             if mpmath_arbitration and not arbitration_on else None),
+         "mpmath_dps": mpmath_dps if arbitration_on else None,
          "arbitrated_mpmath_cases": sum(
              bool(result.details.get("arbitrated_mpmath"))
              for result in replacements.values()),

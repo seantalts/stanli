@@ -72,7 +72,8 @@ def _compact_observation(observation: Observation,
 def _point_outcome(case: GeneratedCase, point_index: int,
                    reference_client: RequestClient,
                    stanli_client: RequestClient, gate: Gate,
-                   mpmath_evaluator: Optional[MpmathEvaluator] = None)         -> _PointResult:
+                   mpmath_evaluator: Optional[MpmathEvaluator] = None) \
+        -> _PointResult:
     payload = {"active_case": case.active_case,
                "point": list(case.points[point_index])}
     details = _active_point(case, point_index)
@@ -136,21 +137,37 @@ def _point_outcome(case: GeneratedCase, point_index: int,
     if (outcome.status == ResultStatus.MISMATCH
             and stanli.accepted and reference.accepted
             and mpmath_evaluator is not None):
-        mpmath_ref = mpmath_evaluator(case, point_index)
-        if mpmath_ref is not None:
-            arb = arbitrate_observations(
-                stanli, reference, mpmath_ref, gate,
-                parameter_offset=case.parameter_offset,
-                parameter_count=case.parameter_count)
+        arb = None
+        try:
+            mpmath_ref = mpmath_evaluator(case, point_index)
+            if mpmath_ref is not None:
+                arb = arbitrate_observations(
+                    stanli, reference, mpmath_ref, gate,
+                    parameter_offset=case.parameter_offset,
+                    parameter_count=case.parameter_count)
+        except Exception as exc:  # a bug in the evaluator or tools/hp
+            # Blocking and per point: a broken oracle has measured nothing,
+            # and an exception here must not end the whole shard's thread.
+            outcome_details["mpmath_arbitration"] = {
+                "passed": False, "error": f"{type(exc).__name__}: {exc}"}
+            outcome = dataclasses.replace(
+                outcome, status=ResultStatus.HARNESS_ERROR,
+                reason=(f"{outcome.reason}; mpmath arbitration raised "
+                        f"{type(exc).__name__}: {exc}"))
+        if arb is not None:
             outcome_details["mpmath_arbitration"] = arb.to_dict()
-            outcome_details["arbitrated_mpmath"] = True
-            outcome_details["closer_to_mpmath_than_cmdstan"] = (
-                arb.closer_to_mpmath_than_cmdstan)
             if arb.passed:
+                outcome_details["arbitrated_mpmath"] = True
+                outcome_details["closer_to_mpmath_than_cmdstan"] = (
+                    arb.closer_to_mpmath_than_cmdstan)
+                outcome_details["comparison_reason"] = outcome.reason
                 outcome = dataclasses.replace(
                     outcome, status=ResultStatus.VERIFIED, reason=arb.reason)
             else:
-                outcome = dataclasses.replace(outcome, reason=arb.reason)
+                # The comparison's reason names the lane that failed the
+                # gate; the arbitration's says why mpmath did not excuse it.
+                outcome = dataclasses.replace(
+                    outcome, reason=f"{outcome.reason}; {arb.reason}")
     if "reference" in outcome_details:
         outcome_details["reference"] = _compact_observation(reference, case)
     if "stanli" in outcome_details:
@@ -217,11 +234,12 @@ def evaluate_generated_case(
     reason = chosen.reason
     if status == ResultStatus.EXPECTED_UNSUPPORTED and policy_rule is not None:
         reason = policy_rule.reason
-    arbitrated_points = [
+    attempted = [
         outcome.details["mpmath_arbitration"]
         for outcome in outcomes
         if isinstance(outcome.details.get("mpmath_arbitration"), dict)
     ]
+    arbitrated_points = [entry for entry in attempted if entry.get("passed")]
     case_details: Dict[str, object] = {
         "domain_profile": case.spec.domain_profile,
         "active_case": case.active_case,
@@ -235,13 +253,17 @@ def evaluate_generated_case(
             "reason": chosen.reason,
         },
     }
-    if arbitrated_points:
+    if attempted:
+        case_details["mpmath_arbitration"] = attempted
+    if arbitrated_points and status == ResultStatus.VERIFIED:
+        # Only a case that verified because arbitration turned its
+        # mismatching points into passes counts. A failed attempt, or a
+        # passed one beside a point that still fails, leaves it a mismatch.
         case_details["arbitrated_mpmath"] = True
         case_details["closer_to_mpmath_than_cmdstan"] = any(
             bool(entry.get("closer_to_mpmath_than_cmdstan"))
             for entry in arbitrated_points
         )
-        case_details["mpmath_arbitration"] = arbitrated_points
     return CaseResult(
         case_id=case.case_id,
         inventory_id=case.inventory_id,

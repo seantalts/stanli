@@ -126,24 +126,31 @@ def _construction_outcome(case: ConstructCase,
             comparison, details={**common, **dict(comparison.details)})
 
     if case.oracle_gate == "compile_refusal":
-        if not stanli_accepted:
-            message = str(stanli.get("message", "unknown rejection"))
-            if (case.expected_refusal is not None
-                    and case.expected_refusal not in message):
-                return OutcomeComparison(
-                    ResultStatus.MISMATCH,
-                    f"stanli refused during compile/construction, but message "
-                    f"{message!r} did not match expected refusal "
-                    f"{case.expected_refusal!r}.",
-                    common)
+        # CmdStan runs this program and stanli is cataloged to refuse it: a
+        # known capability gap, so expected_unsupported (_evaluate_case adds
+        # the catalog entry as its policy). The reason is fixed text because
+        # the baseline stores it; the live message stays in the details.
+        if stanli_accepted:
             return OutcomeComparison(
-                ResultStatus.VERIFIED,
-                f"stanli reported the expected compile refusal: {message}",
+                ResultStatus.MISMATCH,
+                "stanli accepted a cataloged compile_refusal case; if it now "
+                "supports the program, catalog it with a numeric gate.",
                 common)
+        message = str(stanli.get("message", "unknown rejection"))
+        phase = stanli.get("phase")
+        if phase != case.expected_phase:
+            return OutcomeComparison(
+                ResultStatus.MISMATCH,
+                f"stanli refused in phase {phase!r}, not the cataloged "
+                f"{case.expected_phase!r}: {message}", common)
+        if case.expected_refusal not in message:
+            return OutcomeComparison(
+                ResultStatus.MISMATCH,
+                f"stanli refused with {message!r}, not the cataloged "
+                f"{case.expected_refusal!r}.", common)
         return OutcomeComparison(
-            ResultStatus.MISMATCH,
-            "stanli accepted a cataloged compile_refusal case.",
-            common)
+            ResultStatus.EXPECTED_UNSUPPORTED,
+            "stanli refuses this program as cataloged.", common)
 
     if not stanli_accepted:
         # A construction-time refusal is a coverage gap whatever the catalog
@@ -204,7 +211,13 @@ def _stanli_transport_outcome(case: ConstructCase,
 def _result(case: ConstructCase, status: ResultStatus, reason: str,
             details: Mapping[str, object], repro: Optional[str],
             started: float) -> CaseResult:
+    # A cataloged refusal is the construct catalog's policy, as a
+    # classification rule is the scalar inventory's.
+    expected = (status == ResultStatus.EXPECTED_UNSUPPORTED
+                and case.oracle_gate == "compile_refusal")
     return CaseResult(
+        policy_rule=f"constructs.toml:{case.id}" if expected else None,
+        policy_reason=case.expected_refusal if expected else None,
         case_id=case.case_id,
         inventory_id=case.inventory_id,
         family=case.category,

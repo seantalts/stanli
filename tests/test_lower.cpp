@@ -9522,7 +9522,8 @@ int main() {
     };
     auto user_fn_call = [&](const std::string& name,
                             std::vector<mir::Expr> args) {
-      return pw::call(name, kReal, std::move(args), mir::Expr::Lib::UserDefined);
+      return pw::call(name, kReal, std::move(args),
+                      mir::Expr::Lib::UserDefined);
     };
     auto return_stmt = [&](mir::Expr value) {
       mir::Stmt st;
@@ -9566,9 +9567,9 @@ int main() {
       fn.arg_views = {kReal};
       fn.arg_data_only = {false};
       fn.results = {kReal};
-      fn.body.push_back(if_stmt(
-          pw::call("Leq__", kInt, {param_var("x"), pw::lit_real(0.0)}),
-          {return_stmt(pw::lit_real(0.0))}));
+      fn.body.push_back(
+          if_stmt(pw::call("Leq__", kInt, {param_var("x"), pw::lit_real(0.0)}),
+                  {return_stmt(pw::lit_real(0.0))}));
       fn.body.push_back(return_stmt(user_fn_call(
           "recursive_value",
           {pw::call("Minus__", kReal, {param_var("x"), pw::lit_real(1.0)})})));
@@ -9601,9 +9602,9 @@ int main() {
       fa.arg_views = {kReal};
       fa.arg_data_only = {false};
       fa.results = {kReal};
-      fa.body.push_back(if_stmt(
-          pw::call("Leq__", kInt, {param_var("x"), pw::lit_real(0.0)}),
-          {return_stmt(pw::lit_real(0.0))}));
+      fa.body.push_back(
+          if_stmt(pw::call("Leq__", kInt, {param_var("x"), pw::lit_real(0.0)}),
+                  {return_stmt(pw::lit_real(0.0))}));
       fa.body.push_back(return_stmt(user_fn_call(
           "mut_b",
           {pw::call("Minus__", kReal, {param_var("x"), pw::lit_real(1.0)})})));
@@ -9614,9 +9615,9 @@ int main() {
       fb.arg_views = {kReal};
       fb.arg_data_only = {false};
       fb.results = {kReal};
-      fb.body.push_back(if_stmt(
-          pw::call("Leq__", kInt, {param_var("x"), pw::lit_real(0.0)}),
-          {return_stmt(pw::lit_real(0.0))}));
+      fb.body.push_back(
+          if_stmt(pw::call("Leq__", kInt, {param_var("x"), pw::lit_real(0.0)}),
+                  {return_stmt(pw::lit_real(0.0))}));
       fb.body.push_back(return_stmt(user_fn_call(
           "mut_a",
           {pw::call("Minus__", kReal, {param_var("x"), pw::lit_real(1.0)})})));
@@ -9632,15 +9633,85 @@ int main() {
         (void)compile_model(pw::write_v2(prog), DataMap());
       } catch (const std::exception& e) {
         got_msg = e.what();
-        refused_cleanly =
-            (got_msg.find("recursive user-defined function 'mut_a' is not "
-                          "supported") != std::string::npos ||
-             got_msg.find("recursive user-defined function 'mut_b' is not "
-                          "supported") != std::string::npos);
+        // mut_a -> mut_b -> mut_a: mut_a's second frame is outermost.
+        refused_cleanly = got_msg.find(
+                              "recursive user-defined function 'mut_a' is not "
+                              "supported") != std::string::npos;
       }
       check(refused_cleanly,
             "mutual recursion emits clean explicit refusal (got: " + got_msg +
                 ")");
+    }
+
+    // A one-argument real function whose body is `return <body>;`.
+    auto real_fn = [&](const std::string& name, mir::Expr body,
+                       std::vector<mir::Stmt> before = {}) {
+      mir::FunDef fn;
+      fn.name = name;
+      fn.arg_names = {"x"};
+      fn.arg_views = {kReal};
+      fn.arg_data_only = {false};
+      fn.results = {kReal};
+      fn.body = std::move(before);
+      fn.body.push_back(return_stmt(std::move(body)));
+      return fn;
+    };
+    auto refusal = [&](mir::Program prog) {
+      try {
+        (void)compile_model(pw::write_v2(prog), DataMap());
+      } catch (const std::exception& e) {
+        return std::string(e.what());
+      }
+      return std::string("(compiled)");
+    };
+    auto names = [](const std::string& msg, const std::string& fn) {
+      return msg.find("recursive user-defined function '" + fn +
+                      "' is not supported") != std::string::npos;
+    };
+    auto x_minus_1 = [&] {
+      return pw::call("Minus__", kReal, {param_var("x"), pw::lit_real(1.0)});
+    };
+
+    // 2b. f(x) = helper(x) + f(x - 1): the call that reaches the depth
+    // limit may be helper's, which is not recursive. The message still
+    // names f.
+    {
+      mir::Program prog = base_program("theta");
+      prog.fun_defs.push_back(real_fn("helper", param_var("x")));
+      prog.fun_defs.push_back(
+          real_fn("f", pw::call("Plus__", kReal,
+                                {user_fn_call("helper", {param_var("x")}),
+                                 user_fn_call("f", {x_minus_1()})})));
+      prog.log_prob.push_back(
+          target_pe(user_fn_call("f", {param_var("theta")})));
+      const std::string msg = refusal(std::move(prog));
+      check(names(msg, "f") && !names(msg, "helper"),
+            "recursion through a helper names the recursive function (got: " +
+                msg + ")");
+    }
+
+    // 2c. ov(real) calls the other overload ov(int, real), which calls the
+    // unbounded rec. The two overloads share a name but are different
+    // functions, so only rec is recursive.
+    {
+      mir::Program prog = base_program("theta");
+      prog.fun_defs.push_back(
+          real_fn("rec", user_fn_call("rec", {x_minus_1()})));
+      mir::FunDef ov_int;
+      ov_int.name = "ov";
+      ov_int.arg_names = {"n", "x"};
+      ov_int.arg_views = {kInt, kReal};
+      ov_int.arg_data_only = {true, false};
+      ov_int.results = {kReal};
+      ov_int.body.push_back(return_stmt(user_fn_call("rec", {param_var("x")})));
+      prog.fun_defs.push_back(std::move(ov_int));
+      prog.fun_defs.push_back(
+          real_fn("ov", user_fn_call("ov", {pw::lit_int(1), param_var("x")})));
+      prog.log_prob.push_back(
+          target_pe(user_fn_call("ov", {param_var("theta")})));
+      const std::string msg = refusal(std::move(prog));
+      check(names(msg, "rec") && !names(msg, "ov"),
+            "a call between overloads is not recursion (got: " + msg + ")");
     }
 
     // 3. Bounded compile-time recursion rec(40, mu) must still unfold & run.
@@ -9652,15 +9723,14 @@ int main() {
       fn.arg_views = {kInt, kReal};
       fn.arg_data_only = {true, false};
       fn.results = {kReal};
-      fn.body.push_back(if_stmt(
-          pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(0)}),
-          {return_stmt(param_var("x"))}));
+      fn.body.push_back(
+          if_stmt(pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(0)}),
+                  {return_stmt(param_var("x"))}));
       fn.body.push_back(return_stmt(pw::call(
           "tanh", kReal,
-          {user_fn_call(
-              "rec",
-              {pw::call("Minus__", kInt, {pw::var("n", kInt), pw::lit_int(1)}),
-               param_var("x")})})));
+          {user_fn_call("rec", {pw::call("Minus__", kInt,
+                                         {pw::var("n", kInt), pw::lit_int(1)}),
+                                param_var("x")})})));
       prog.fun_defs.push_back(std::move(fn));
       prog.log_prob.push_back(
           target_pe(user_fn_call("rec", {pw::lit_int(40), param_var("mu")})));
