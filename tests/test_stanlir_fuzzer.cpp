@@ -301,7 +301,6 @@ void run_full_optimization_pipeline(Module& m, uint32_t fn,
     stats.target_terms_folded += n_fold2;
     if (n_fold2 > 0) pass_dce_and_cleanup(m, fn);
   }
-  pass_precompute_lpmf_norms(m, fn);
   const int n_hoist = pass_hoist_unary_past_gather(m, fn);
   stats.unary_hoisted += n_hoist;
   const int n_pow = pass_lower_pow_int(m, fn);
