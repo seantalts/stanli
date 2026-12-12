@@ -10,6 +10,7 @@ from typing import Dict, Mapping, Optional, Protocol, Tuple
 from .compare import (Expectation, Gate, NumericComparison, Observation,
                       OutcomeComparison, compare_observations)
 from .generate import GeneratedCase
+from .mpmath_arbitrate import MpmathEvaluator, arbitrate_observations
 from .policy import ClassificationRule
 from .status import CaseResult, ResultStatus
 
@@ -70,7 +71,8 @@ def _compact_observation(observation: Observation,
 
 def _point_outcome(case: GeneratedCase, point_index: int,
                    reference_client: RequestClient,
-                   stanli_client: RequestClient, gate: Gate) -> _PointResult:
+                   stanli_client: RequestClient, gate: Gate,
+                   mpmath_evaluator: Optional[MpmathEvaluator] = None)         -> _PointResult:
     payload = {"active_case": case.active_case,
                "point": list(case.points[point_index])}
     details = _active_point(case, point_index)
@@ -131,6 +133,24 @@ def _point_outcome(case: GeneratedCase, point_index: int,
                 details), reference, stanli)
     outcome = compare_observations(stanli, reference, Expectation(), gate)
     outcome_details = dict(outcome.details)
+    if (outcome.status == ResultStatus.MISMATCH
+            and stanli.accepted and reference.accepted
+            and mpmath_evaluator is not None):
+        mpmath_ref = mpmath_evaluator(case, point_index)
+        if mpmath_ref is not None:
+            arb = arbitrate_observations(
+                stanli, reference, mpmath_ref, gate,
+                parameter_offset=case.parameter_offset,
+                parameter_count=case.parameter_count)
+            outcome_details["mpmath_arbitration"] = arb.to_dict()
+            outcome_details["arbitrated_mpmath"] = True
+            outcome_details["closer_to_mpmath_than_cmdstan"] = (
+                arb.closer_to_mpmath_than_cmdstan)
+            if arb.passed:
+                outcome = dataclasses.replace(
+                    outcome, status=ResultStatus.VERIFIED, reason=arb.reason)
+            else:
+                outcome = dataclasses.replace(outcome, reason=arb.reason)
     if "reference" in outcome_details:
         outcome_details["reference"] = _compact_observation(reference, case)
     if "stanli" in outcome_details:
@@ -140,14 +160,17 @@ def _point_outcome(case: GeneratedCase, point_index: int,
     return _PointResult(comparison, reference, stanli)
 
 
-def evaluate_generated_case(case: GeneratedCase,
-                            reference_client: RequestClient,
-                            stanli_client: RequestClient, gate: Gate,
-                            policy_rule: Optional[ClassificationRule] = None,
-                            repro_command: Optional[str] = None) -> CaseResult:
+def evaluate_generated_case(
+        case: GeneratedCase,
+        reference_client: RequestClient,
+        stanli_client: RequestClient, gate: Gate,
+        policy_rule: Optional[ClassificationRule] = None,
+        repro_command: Optional[str] = None,
+        mpmath_evaluator: Optional[MpmathEvaluator] = None) -> CaseResult:
     started = time.monotonic()
     point_results = [
-        _point_outcome(case, index, reference_client, stanli_client, gate)
+        _point_outcome(case, index, reference_client, stanli_client, gate,
+                       mpmath_evaluator=mpmath_evaluator)
         for index in range(len(case.points))
     ]
     outcomes = [item.comparison for item in point_results]
@@ -194,6 +217,31 @@ def evaluate_generated_case(case: GeneratedCase,
     reason = chosen.reason
     if status == ResultStatus.EXPECTED_UNSUPPORTED and policy_rule is not None:
         reason = policy_rule.reason
+    arbitrated_points = [
+        outcome.details["mpmath_arbitration"]
+        for outcome in outcomes
+        if isinstance(outcome.details.get("mpmath_arbitration"), dict)
+    ]
+    case_details: Dict[str, object] = {
+        "domain_profile": case.spec.domain_profile,
+        "active_case": case.active_case,
+        "parameter_offset": case.parameter_offset,
+        "parameter_count": case.parameter_count,
+        "weight": case.weight,
+        "points": [dict(outcome.details) for outcome in outcomes],
+        "selected_outcome": {
+            "point_index": chosen.details.get("point_index"),
+            "status": chosen.status.value,
+            "reason": chosen.reason,
+        },
+    }
+    if arbitrated_points:
+        case_details["arbitrated_mpmath"] = True
+        case_details["closer_to_mpmath_than_cmdstan"] = any(
+            bool(entry.get("closer_to_mpmath_than_cmdstan"))
+            for entry in arbitrated_points
+        )
+        case_details["mpmath_arbitration"] = arbitrated_points
     return CaseResult(
         case_id=case.case_id,
         inventory_id=case.inventory_id,
@@ -205,18 +253,6 @@ def evaluate_generated_case(case: GeneratedCase,
         policy_reason=policy_rule.reason if policy_rule else None,
         repro_command=repro_command,
         probe_attempted=True,
-        details={
-            "domain_profile": case.spec.domain_profile,
-            "active_case": case.active_case,
-            "parameter_offset": case.parameter_offset,
-            "parameter_count": case.parameter_count,
-            "weight": case.weight,
-            "points": [dict(outcome.details) for outcome in outcomes],
-            "selected_outcome": {
-                "point_index": chosen.details.get("point_index"),
-                "status": chosen.status.value,
-                "reason": chosen.reason,
-            },
-        },
+        details=case_details,
         timings={"evaluation_seconds": time.monotonic() - started},
     )

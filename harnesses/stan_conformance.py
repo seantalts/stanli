@@ -42,6 +42,8 @@ from conformance.runner import (  # noqa: E402
     partition_manifest,
     run_inventory,
 )
+from conformance.mpmath_arbitrate import (DEFAULT_MPMATH_DPS,  # noqa: E402
+                                          MIN_MPMATH_DPS)
 from conformance.scalar_runner import run_scalar_phase  # noqa: E402
 from conformance.signatures import SignatureParseError, load_inventory  # noqa: E402
 
@@ -134,6 +136,10 @@ def _parser() -> argparse.ArgumentParser:
                         help="partition manifest for --aggregate")
     parser.add_argument("--failure-limit", type=int, default=40,
                         help="maximum blocking rows printed (all remain in JSON)")
+    parser.add_argument("--no-mpmath-arbitration", action="store_true",
+                        help="disable high-precision mpmath arbitration on scalar mismatches")
+    parser.add_argument("--mpmath-dps", type=int, default=DEFAULT_MPMATH_DPS,
+                        help=f"decimal digits of precision for mpmath arbitration (>= {MIN_MPMATH_DPS})")
     return parser
 
 
@@ -166,6 +172,11 @@ def _print_summary(report, output: pathlib.Path, failure_limit: int) -> None:
     summary = ", ".join(f"{name}={count}" for name, count in counts.items()
                         if count)
     print(f"{'GREEN' if report.green else 'RED'}: {summary or 'no cases'}")
+    arb = report.mpmath_arbitration_summary
+    if arb["arbitrated_mpmath"]:
+        print(f"arbitrated_mpmath={arb['arbitrated_mpmath']} "
+              f"(closer_to_mpmath_than_cmdstan="
+              f"{arb['closer_to_mpmath_than_cmdstan']})")
     blocking = [result for result in report.results if result.status.is_blocking]
     for result in blocking[:max(0, failure_limit)]:
         print(f"FAIL {result.status.value} {result.case_id}: {result.reason}")
@@ -218,6 +229,9 @@ def _run(args) -> int:
         raise ReportError("--timeout must be positive")
     if args.scalar_shard_size < 1:
         raise ReportError("--scalar-shard-size must be positive")
+    if args.mpmath_dps < MIN_MPMATH_DPS:
+        raise ReportError(
+            f"--mpmath-dps must be at least {MIN_MPMATH_DPS}")
     inventory = load_inventory(args.stanc)
     catalog = load_construct_catalog(args.constructs, REPO)
     if args.write_manifest is not None:
@@ -261,7 +275,9 @@ def _run(args) -> int:
             REPO / "deps", cache_root, python_executable=args.stanli_python,
             pythonpath=args.stanli_pythonpath,
             shard_size=args.scalar_shard_size, jobs=args.jobs,
-            timeout=args.timeout)
+            timeout=args.timeout,
+            mpmath_arbitration=not args.no_mpmath_arbitration,
+            mpmath_dps=args.mpmath_dps)
         report = run_construct_phase(
             report, catalog, policy, args.cmdstan, args.stanc, REPO / "deps",
             cache_root, REPO, python_executable=args.stanli_python,

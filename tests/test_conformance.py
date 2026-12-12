@@ -1517,5 +1517,133 @@ for line in sys.stdin:
         self.assertEqual(identity["bridgestan_version"], "test-bridge")
 
 
+
+
+class MpmathArbitrationTests(unittest.TestCase):
+    def _scalar_case(self, sig_text="normal_lpdf(real, real, real) => real"):
+        from conformance.generate import make_scalar_shards, scalar_case_for
+        sig = parse_signature(sig_text)
+        spec = scalar_case_for(sig)
+        self.assertIsNotNone(spec)
+        shard = make_scalar_shards((spec,), shard_size=8)[0]
+        return shard.cases[0]
+
+    def _client(self, value, gradient):
+        class _Client:
+            def request(self, payload):
+                del payload
+                return {"accepted": True, "value": value,
+                        "gradient": list(gradient)}
+        return _Client()
+
+    def test_pass_via_mpmath_when_stanli_is_closer_than_cmdstan(self):
+        from conformance.evaluate import evaluate_generated_case
+        from conformance.mpmath_arbitrate import MpmathReference
+        from conformance.report import render_markdown
+
+        case = self._scalar_case()
+        # Exact mpmath truth: value=1.0, grad=(2.0, 3.0, 4.0).
+        # CmdStan drifts by 1e-10 on grad[0]; Stanli is only 1e-13 off
+        # (outside 10 ULP of mpmath, but strictly closer than CmdStan).
+        ref_client = self._client(1.0, (2.0 + 1e-10, 3.0, 4.0))
+        stanli_client = self._client(1.0, (2.0 + 1e-13, 3.0, 4.0))
+
+        def hp_eval(_case, _point_index):
+            return MpmathReference(value=1.0, gradient=(2.0, 3.0, 4.0), dps=80)
+
+        result = evaluate_generated_case(
+            case, ref_client, stanli_client, Gate(max_ulp=10),
+            mpmath_evaluator=hp_eval)
+        self.assertEqual(result.status, ResultStatus.VERIFIED)
+        self.assertTrue(result.details.get("arbitrated_mpmath"))
+        self.assertTrue(result.details.get("closer_to_mpmath_than_cmdstan"))
+        self.assertIn("arbitrated_mpmath", result.reason)
+        self.assertIn("closer_to_mpmath_than_cmdstan", result.reason)
+
+        report = _report([result])
+        self.assertTrue(report.green)
+        payload = report.to_dict()
+        self.assertEqual(payload["mpmath_arbitration"]["arbitrated_mpmath"], 1)
+        self.assertEqual(
+            payload["mpmath_arbitration"]["closer_to_mpmath_than_cmdstan"], 1)
+        md = render_markdown(report)
+        self.assertIn("mpmath arbitration", md)
+        self.assertIn("closer_to_mpmath_than_cmdstan", md)
+
+    def test_pass_via_mpmath_when_stanli_is_within_mpmath_tolerance(self):
+        from conformance.evaluate import evaluate_generated_case
+        from conformance.mpmath_arbitrate import MpmathReference
+
+        case = self._scalar_case()
+        # Stanli is within 5 ULP of mpmath; CmdStan is 25 ULP away.
+        eps = 2.0 ** -52
+        ref_client = self._client(1.0 + 25 * eps, (2.0, 3.0, 4.0))
+        stanli_client = self._client(1.0 + 5 * eps, (2.0, 3.0, 4.0))
+
+        def hp_eval(_case, _point_index):
+            return MpmathReference(value=1.0, gradient=(2.0, 3.0, 4.0), dps=80)
+
+        result = evaluate_generated_case(
+            case, ref_client, stanli_client, Gate(max_ulp=10),
+            mpmath_evaluator=hp_eval)
+        self.assertEqual(result.status, ResultStatus.VERIFIED)
+        self.assertTrue(result.details.get("arbitrated_mpmath"))
+        self.assertTrue(result.details.get("closer_to_mpmath_than_cmdstan"))
+
+    def test_fail_via_mpmath_when_stanli_is_less_accurate_than_cmdstan(self):
+        from conformance.evaluate import evaluate_generated_case
+        from conformance.mpmath_arbitrate import MpmathReference
+
+        case = self._scalar_case()
+        # CmdStan is 1e-13 from mpmath; Stanli has a real 1e-6 regression.
+        ref_client = self._client(1.0, (2.0 + 1e-13, 3.0, 4.0))
+        stanli_client = self._client(1.0, (2.0 + 1e-6, 3.0, 4.0))
+
+        def hp_eval(_case, _point_index):
+            return MpmathReference(value=1.0, gradient=(2.0, 3.0, 4.0), dps=80)
+
+        result = evaluate_generated_case(
+            case, ref_client, stanli_client, Gate(max_ulp=10),
+            mpmath_evaluator=hp_eval)
+        self.assertEqual(result.status, ResultStatus.MISMATCH)
+        self.assertTrue(result.details.get("arbitrated_mpmath"))
+        self.assertFalse(result.details.get("closer_to_mpmath_than_cmdstan"))
+        self.assertIn("arbitrated_mpmath failed", result.reason)
+
+    def test_missing_mpmath_evaluator_preserves_mismatch(self):
+        from conformance.evaluate import evaluate_generated_case
+
+        case = self._scalar_case()
+        ref_client = self._client(1.0, (2.0, 3.0, 4.0))
+        stanli_client = self._client(1.0, (2.0 + 1e-6, 3.0, 4.0))
+
+        result = evaluate_generated_case(
+            case, ref_client, stanli_client, Gate(max_ulp=10),
+            mpmath_evaluator=lambda _c, _i: None)
+        self.assertEqual(result.status, ResultStatus.MISMATCH)
+        self.assertNotIn("arbitrated_mpmath", result.details)
+
+    def test_mpmath_dps_requires_high_precision(self):
+        from conformance.mpmath_arbitrate import default_mpmath_evaluator
+
+        with self.assertRaises(ValueError):
+            default_mpmath_evaluator(dps=20)
+
+    def test_live_mpmath_scalar_evaluator_when_available(self):
+        try:
+            import mpmath  # noqa: F401
+        except ImportError:
+            self.skipTest("mpmath not installed")
+        from conformance.mpmath_arbitrate import evaluate_scalar_case_mpmath
+
+        case = self._scalar_case("normal_lpdf(real, real, real) => real")
+        hp_ref = evaluate_scalar_case_mpmath(case, 0, dps=80)
+        self.assertIsNotNone(hp_ref)
+        self.assertEqual(hp_ref.dps, 80)
+        self.assertEqual(len(hp_ref.gradient), case.parameter_count)
+        self.assertTrue(math.isfinite(float(hp_ref.value)))
+        self.assertTrue(all(math.isfinite(float(g)) for g in hp_ref.gradient))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,8 @@ from typing import Mapping, Optional, Sequence, Tuple
 
 from .compare import DEFAULT_GATE, Gate
 from .evaluate import evaluate_generated_case
+from .mpmath_arbitrate import (DEFAULT_MPMATH_DPS, MpmathEvaluator,
+                               default_mpmath_evaluator)
 from .generate import (GeneratedCase, GeneratedShard, VectorizedCaseSpec,
                        generated_inventory, make_scalar_shards,
                        make_subshard_source)
@@ -109,7 +111,8 @@ def _evaluate_shard(shard: GeneratedShard, reference: ReferenceBuild,
                     cmdstan: pathlib.Path, build: pathlib.Path,
                     python_executable: pathlib.Path,
                     pythonpath: Optional[pathlib.Path], timeout: float,
-                    worker_path: Optional[pathlib.Path] = None) \
+                    worker_path: Optional[pathlib.Path] = None,
+                    mpmath_evaluator: Optional[MpmathEvaluator] = None) \
         -> Tuple[CaseResult, ...]:
     repros = {case.case_id: _repro(case, stanc, cmdstan, build)
               for case in shard.cases}
@@ -214,7 +217,8 @@ def _evaluate_shard(shard: GeneratedShard, reference: ReferenceBuild,
                                 case.spec.signature)
                             result = evaluate_generated_case(
                                 case, ref, ours, _gate(policy, case),
-                                policy_rule, repros[case.case_id])
+                                policy_rule, repros[case.case_id],
+                                mpmath_evaluator=mpmath_evaluator)
                             result = dataclasses.replace(
                                 result,
                                 details={
@@ -262,7 +266,11 @@ def run_scalar_phase(report: ConformanceReport, inventory: Inventory,
                      python_executable: pathlib.Path = pathlib.Path(sys.executable),
                      pythonpath: Optional[pathlib.Path] = None,
                      shard_size: int = 128, jobs: int = 1,
-                     timeout: float = 60.0) -> ConformanceReport:
+                     timeout: float = 60.0,
+                     mpmath_arbitration: bool = True,
+                     mpmath_dps: int = DEFAULT_MPMATH_DPS,
+                     mpmath_evaluator: Optional[MpmathEvaluator] = None) \
+        -> ConformanceReport:
     """Replace generator-gap rows for the selected scalar subset."""
     if jobs < 1:
         raise ValueError("jobs must be positive")
@@ -296,11 +304,18 @@ def run_scalar_phase(report: ConformanceReport, inventory: Inventory,
         builds = tuple(pool.map(
             lambda shard: _build_one(shard, cmdstan, stanc, cache_root,
                                      deps, versions, policy), shards))
+    active_mpmath_evaluator = (
+        mpmath_evaluator if mpmath_evaluator is not None
+        else (default_mpmath_evaluator(dps=mpmath_dps)
+              if mpmath_arbitration else None)
+    )
+
     def evaluate_one(pair):
         shard, reference = pair
         return _evaluate_shard(
             shard, reference, policy, stanc, cmdstan, build,
-            python_executable, pythonpath, timeout)
+            python_executable, pythonpath, timeout,
+            mpmath_evaluator=active_mpmath_evaluator)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         evaluated = tuple(pool.map(evaluate_one, zip(shards, builds)))
@@ -332,7 +347,15 @@ def run_scalar_phase(report: ConformanceReport, inventory: Inventory,
              and bool(result.details["stanli_shard"].get("retry"))
              for result in replacements.values()),
          "stanli_retry_shards": len(retry_shards),
-         "stanli_transport_identity": identity})
+         "stanli_transport_identity": identity,
+         "mpmath_arbitration_enabled": bool(active_mpmath_evaluator is not None),
+         "mpmath_dps": mpmath_dps if active_mpmath_evaluator is not None else None,
+         "arbitrated_mpmath_cases": sum(
+             bool(result.details.get("arbitrated_mpmath"))
+             for result in replacements.values()),
+         "closer_to_mpmath_than_cmdstan_cases": sum(
+             bool(result.details.get("closer_to_mpmath_than_cmdstan"))
+             for result in replacements.values())})
 
 
 def _replace(report: ConformanceReport, replacements: Mapping[str, CaseResult],
