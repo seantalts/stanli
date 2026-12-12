@@ -47,6 +47,7 @@
 #include <stanli/stanlir_verify.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
@@ -273,18 +274,19 @@ void run_full_optimization_pipeline(Module& m, uint32_t fn,
 
   const int n_inlined = pass_inline_stdlib_densities(m, fn, opt);
   stats.stdlib_inlined += n_inlined;
+  int n_part = 0;
   if (n_inlined > 0) {
     if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
                                       &hoist_eval_ops) > 0) {
       pass_const_fold_and_licm(m, fn, opt);
       pass_dce_and_cleanup(m, fn);
     }
-  }
-  const int n_part = pass_partition_data_select_loops(m, fn, opt);
-  stats.loops_partitioned += n_part;
-  if (n_part > 0) {
-    pass_cse(m, fn, opt);
-    pass_dce_and_cleanup(m, fn);
+    n_part = pass_partition_data_select_loops(m, fn, opt);
+    stats.loops_partitioned += n_part;
+    if (n_part > 0) {
+      pass_cse(m, fn, opt);
+      pass_dce_and_cleanup(m, fn);
+    }
   }
   const int n_fused = pass_fuse_elementwise_into_loops(m, fn, opt);
   stats.loops_fused += n_fused;
@@ -507,7 +509,7 @@ ValueId emit_random_binary(Builder& b, Rng& rng, ValueId a, ValueId c) {
 GeneratedCase gen_arith_vector_dag(Rng& rng, int max_ops) {
   GeneratedCase gc;
   gc.archetype = "arith_vector_dag";
-  const int32_t vec_len = static_cast<int32_t>(rng.pick<int>({4, 6, 8}));
+  const int32_t vec_len = static_cast<int32_t>(rng.pick<int>({4, 6, 8, 16}));
   const int n_scalar_p = static_cast<int>(rng.uniform_int(1, 3));
   const int n_vec_p = static_cast<int>(rng.uniform_int(1, 2));
 
@@ -856,6 +858,17 @@ GeneratedCase gen_conditionals_and_partition(Rng& rng, int /*max_ops*/) {
         return br;
       });
   b.target_add(loop_out[0]);
+
+  // Add a scalar stdlib density prior on p_s so pass_inline_stdlib_densities
+  // fires and enables production-gated pass_partition_data_select_loops.
+  KernelSite prior_site;
+  const DensityMode prior_mode{1, false, false};
+  if (bind_kernel_site(OP_STD_NORMAL_LPDF, prior_mode.byte(), {1}, 1, {},
+                       nullptr, &prior_site)) {
+    prior_site.adjoint_mask = prior_mode.active;
+    const uint32_t ps = b.add_site(prior_site);
+    b.target_add(b.call_kernel(ps, {p_s}, {Type::scalar()})[0]);
+  }
   return gc;
 }
 
@@ -1572,15 +1585,20 @@ void print_usage() {
 }
 
 uint64_t parse_u64_arg(const char* flag, const char* raw) {
-  if (!raw || *raw == '\0' || *raw == '-') {
-    std::fprintf(stderr, "invalid unsigned integer for %s: '%s'\n", flag,
-                 raw ? raw : "");
+  if (!raw) {
+    std::fprintf(stderr, "invalid unsigned integer for %s: ''\n", flag);
+    std::exit(2);
+  }
+  const char* p = raw;
+  while (std::isspace(static_cast<unsigned char>(*p))) ++p;
+  if (*p == '\0' || *p == '-' || *p == '+') {
+    std::fprintf(stderr, "invalid unsigned integer for %s: '%s'\n", flag, raw);
     std::exit(2);
   }
   errno = 0;
   char* end = nullptr;
-  const unsigned long long v = std::strtoull(raw, &end, 10);
-  if (errno != 0 || end == raw || *end != '\0') {
+  const unsigned long long v = std::strtoull(p, &end, 10);
+  if (errno != 0 || end == p || *end != '\0') {
     std::fprintf(stderr, "invalid unsigned integer for %s: '%s'\n", flag, raw);
     std::exit(2);
   }
@@ -1666,6 +1684,7 @@ int main(int argc, char** argv) {
     require_gt0("target_terms_folded", stats.target_terms_folded);
     require_gt0("unary_hoisted", stats.unary_hoisted);
     require_gt0("pow_int_lowered", stats.pow_int_lowered);
+    require_gt0("gather_kernels", stats.gather_kernels);
     if (cfg.enable_jit && jit_available()) {
       require_gt0("jit_compiles", stats.jit_compiles);
       require_gt0("jit_native_runs", stats.jit_native_runs);
