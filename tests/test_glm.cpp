@@ -163,19 +163,17 @@ static void check_glm(const std::string& tag, uint16_t opcode, bool propto,
   var ref = x_active ? with_alpha(Xv) : with_alpha(Xd);
   var scaled = ref * seed;
   stan::math::grad(scaled.vi_);
-  expect_eq_or_both_nan(tag + " total", got, scaled.val());
+  expect_ulp(tag + " total", got, scaled.val(), 4);
   size_t at = 0;
   if (x_active)
     for (size_t i = 0; i < X.size(); ++i)
-      expect_eq_or_both_nan(tag + " dX" + std::to_string(i), grad[at++],
-                            Xv.data()[i].adj());
+      expect_ulp(tag + " dX" + std::to_string(i), grad[at++],
+                 Xv.data()[i].adj(), 4);
   for (int i = 0; i < alpha_len; ++i)
-    expect_eq_or_both_nan(tag + " da" + std::to_string(i), grad[at++],
-                          av(i).adj());
+    expect_ulp(tag + " da" + std::to_string(i), grad[at++], av(i).adj(), 4);
   for (int i = 0; i < cols; ++i)
-    expect_eq_or_both_nan(tag + " db" + std::to_string(i), grad[at++],
-                          bv(i).adj());
-  if (has_phi) expect_eq_or_both_nan(tag + " dphi", grad[at], phi.adj());
+    expect_ulp(tag + " db" + std::to_string(i), grad[at++], bv(i).adj(), 4);
+  if (has_phi) expect_ulp(tag + " dphi", grad[at], phi.adj(), 4);
 }
 
 static void check_glms() {

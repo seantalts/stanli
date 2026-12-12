@@ -1,0 +1,1246 @@
+use super::*;
+
+impl<'a, 'b> Lower<'a, 'b> {
+    // ---- adjoints ----
+
+    pub(super) fn put_adj(&mut self, ow: bool, m: Mem, i: Ix, x: Value) {
+        if ow {
+            self.st(m, i, x);
+        } else {
+            self.acc(m, i, x);
+        }
+    }
+
+    pub(super) fn put_adj_neg(&mut self, ow: bool, m: Mem, i: Ix, x: Value) {
+        if ow {
+            let z = self.b.ins().f64const(0.0);
+            let nx = self.b.ins().fsub(z, x);
+            self.st(m, i, nx);
+        } else {
+            self.dec(m, i, x);
+        }
+    }
+
+    pub(super) fn adj_accum(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let need = |n: u16| -> Result<(), Fail> {
+            if o.n_in < n {
+                return bad(oi, o, format!("adjoint mode {} needs {n} operands", o.sub));
+            }
+            Ok(())
+        };
+        let ow = (o.flags & OP_FLAG_ADJ_OVERWRITE) != 0;
+        match o.sub {
+            adj::WHOLE => {
+                need(2)?;
+                let (dst, src) = (self.m.input(o, 0), self.m.input(o, 1));
+                let c = self.cell(oi, o, dst)?;
+                let s = self.vm(src);
+                let (ld, ls) = (self.len(dst), self.len(src));
+                if ld == ls {
+                    if ow {
+                        self.copy(c, s, ld)?;
+                    } else if !self.bulk_add(c, s, ld) {
+                        self.each(ld, &mut |l, i| {
+                            let x = l.ld(s, i);
+                            l.acc(c, i, x);
+                            Ok(())
+                        })?;
+                    }
+                } else if ld == 1 {
+                    if ow {
+                        let sum = self.b.declare_var(F64);
+                        let z = self.fconst(0.0);
+                        self.b.def_var(sum, z);
+                        self.each(ls, &mut |l, i| {
+                            let x = l.ld(s, i);
+                            let cur = l.b.use_var(sum);
+                            let next = l.b.ins().fadd(cur, x);
+                            l.b.def_var(sum, next);
+                            Ok(())
+                        })?;
+                        let total = self.b.use_var(sum);
+                        self.st(c, Ix::C(0), total);
+                    } else {
+                        self.each_holding(ls, &[c], &mut |l, i| {
+                            let x = l.ld(s, i);
+                            l.acc(c, Ix::C(0), x);
+                            Ok(())
+                        })?;
+                    }
+                } else if ls == 1 {
+                    if ow {
+                        let x = self.ld(s, Ix::C(0));
+                        if ld >= BULK_MIN && self.unpromoted(c, ld) {
+                            self.bulk_fill(c, ld, Some(x));
+                        } else {
+                            self.each(ld, &mut |l, i| {
+                                l.st(c, i, x);
+                                Ok(())
+                            })?;
+                        }
+                    } else {
+                        self.each(ld, &mut |l, i| {
+                            let x = l.ld(s, Ix::C(0));
+                            l.acc(c, i, x);
+                            Ok(())
+                        })?;
+                    }
+                } else {
+                    return bad(oi, o, "adjoint size mismatch");
+                }
+            }
+            adj::ASSIGN => {
+                need(2)?;
+                let (dst, src) = (self.m.input(o, 0), self.m.input(o, 1));
+                if self.len(src) < self.len(dst) {
+                    return bad(oi, o, "source shorter than the cell");
+                }
+                let c = self.cell(oi, o, dst)?;
+                let s = self.vm(src);
+                self.copy(c, s, self.len(dst))?;
+            }
+            adj::INDEX => {
+                if self.skip_adj_index {
+                    return Ok(());
+                }
+                need(2)?;
+                let dst = self.m.input(o, 0);
+                let c = self.cell(oi, o, dst)?;
+                let at = self.flat_index(oi, o, 2, o.n_in as usize - 2, dst)?;
+                let sm = self.vm(self.m.input(o, 1));
+                let x = self.ld(sm, Ix::C(0));
+                self.acc(c, at, x);
+            }
+            adj::SLICE => {
+                need(2)?;
+                let (dst, src) = (self.m.input(o, 0), self.m.input(o, 1));
+                let ld = self.len(dst);
+                if o.aux as i64 + ld > self.len(src) {
+                    return bad(oi, o, "slice outside the source");
+                }
+                let c = self.cell(oi, o, dst)?;
+                let s = self.vm(src);
+                let s = s.shift(o.aux as i64);
+                if ow {
+                    self.copy(c, s, ld)?;
+                } else if !self.bulk_add(c, s, ld) {
+                    self.each(ld, &mut |l, i| {
+                        let x = l.ld(s, i);
+                        l.acc(c, i, x);
+                        Ok(())
+                    })?;
+                }
+            }
+            adj::SCATTER => {
+                need(3)?;
+                let (dst, src, idx) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
+                let (n_idx, ls, size) = (self.len(idx), self.len(src), self.len(dst));
+                let c = self.cell(oi, o, dst)?;
+                let (sm, im) = (self.vm(src), self.vm(idx));
+                // A run by its start (kGatherRun), or by Const indices that
+                // run up by one (`const_run`).
+                let start = if o.law & GATHER_RUN != 0 {
+                    if n_idx != 1 {
+                        return bad(oi, o, "a run scatter takes one start");
+                    }
+                    Some(self.run_start_of(idx, im, ls, size)?)
+                } else {
+                    if ls != 1 && ls < n_idx {
+                        return bad(oi, o, "source shorter than the indices");
+                    }
+                    let run = self.const_run(idx, n_idx, size).filter(|_| ls >= n_idx);
+                    run.map(|k| self.iconst(k))
+                };
+                let ks = self.const_indices(idx, size).filter(|_| n_idx <= UNROLL);
+                if let Some(start) = start {
+                    let ls = if o.law & GATHER_RUN != 0 { ls } else { n_idx };
+                    // Distinct cells: the order of the additions does not matter.
+                    let mut one = |l: &mut Self, n: Ix| {
+                        let at = l.run_index(start, n);
+                        let x = l.ld(sm, n);
+                        l.acc(c, Ix::D(at), x);
+                        Ok(())
+                    };
+                    if ls >= BULK_MIN && self.unpromoted(c, size) && self.unpromoted(sm, ls) {
+                        let dst = self.b.ins().iadd_imm_s(c.base, c.off * 8);
+                        let sh = self.b.ins().ishl_imm_s(start, 3);
+                        let dst = self.b.ins().iadd(dst, sh);
+                        let src = self.mem_ptr(sm);
+                        let k = self.iconst(ls);
+                        self.bulk2(fns::BULK_ADD_ADJ, dst, src, k);
+                    } else if ls >= 2 * COPY_CHUNK
+                        && self.unpromoted(c, size)
+                        && self.unpromoted(sm, ls)
+                    {
+                        self.each_x2(
+                            ls,
+                            &mut |l, n| {
+                                let at = Ix::D(l.run_index(start, n));
+                                let x = l.ld2(sm, n);
+                                let y = l.ld2(c, at);
+                                let s = l.b.ins().fadd(y, x);
+                                l.st2(c, at, s);
+                                Ok(())
+                            },
+                            &mut one,
+                        )?;
+                    } else {
+                        self.each(ls, &mut one)?;
+                    }
+                } else if let Some(ks) = ks {
+                    let desc = o.law & DESCENDING != 0;
+                    for k in 0..n_idx {
+                        let n = if desc { n_idx - 1 - k } else { k };
+                        let x = self.ld(sm, bix(ls, Ix::C(n)));
+                        self.acc(c, Ix::C(ks[n as usize]), x);
+                    }
+                } else {
+                    let desc = o.law & DESCENDING != 0;
+                    if !desc
+                        && n_idx >= BULK_MIN
+                        && ls >= n_idx
+                        && self.unpromoted(c, size)
+                        && self.unpromoted(sm, n_idx)
+                        && self.unpromoted(im, n_idx)
+                    {
+                        let (d, p) = (self.mem_ptr(c), self.mem_ptr(sm));
+                        self.bulk_index(fns::BULK_SCATTER_ADD, d, p, size, im, n_idx)?;
+                    } else if n_idx > UNROLL
+                        && self.unpromoted(c, size)
+                        && self.unpromoted(sm, ls)
+                        && self.unpromoted(im, n_idx)
+                        && Self::apart(c, size, sm, ls)
+                    {
+                        self.scatter_runs(c, sm, im, ls, n_idx, size, desc)?;
+                    } else {
+                        self.each(n_idx, &mut |l, k| {
+                            let n = if desc { l.rev(n_idx, k) } else { k };
+                            let raw = l.ld(im, n);
+                            let at = l.checked_index(raw, size)?;
+                            let x = l.ld(sm, bix(ls, n));
+                            l.acc(c, Ix::D(at), x);
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+            adj::GATHER_FROM => {
+                need(3)?;
+                let (dst, src, idx) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
+                let (n_idx, size, ld) = (self.len(idx), self.len(src), self.len(dst));
+                if ld != 1 && ld < n_idx {
+                    return bad(oi, o, "cell shorter than the indices");
+                }
+                let c = self.cell(oi, o, dst)?;
+                let (sm, im) = (self.vm(src), self.vm(idx));
+                self.each(n_idx, &mut |l, n| {
+                    let raw = l.ld(im, n);
+                    let at = l.checked_index(raw, size)?;
+                    let x = l.ld(sm, Ix::D(at));
+                    l.acc(c, bix(ld, n), x);
+                    Ok(())
+                })?;
+            }
+            adj::INSERT_PULL => {
+                need(2)?;
+                let (dst, xp) = (self.m.input(o, 0), self.m.input(o, 1));
+                let cv = self.cell(oi, o, dst)?;
+                let cx = self.cell(oi, o, xp)?;
+                let (lv, size) = (self.len(dst), self.len(xp));
+                let zero = self.fconst(0.0);
+                if o.law & INSERT_RUN != 0 {
+                    need(3)?;
+                    let idx = self.m.input(o, 2);
+                    if self.len(idx) != 1 || lv < 1 {
+                        return bad(
+                            oi,
+                            o,
+                            "a run insert pullback takes one start and non-empty value",
+                        );
+                    }
+                    let im = self.vm(idx);
+                    let start = self.run_start_of(idx, im, lv, size)?;
+                    let disjoint = Self::apart(cv, lv, cx, size);
+                    let mut one = |l: &mut Self, k: Ix| {
+                        let at = l.run_index(start, k);
+                        let x = l.ld(cx, Ix::D(at));
+                        l.acc(cv, k, x);
+                        l.st(cx, Ix::D(at), zero);
+                        Ok(())
+                    };
+                    if lv >= BULK_MIN
+                        && disjoint
+                        && self.unpromoted(cv, lv)
+                        && self.unpromoted(cx, size)
+                    {
+                        let src = self.mem_ptr(cx);
+                        let sh = self.b.ins().ishl_imm_s(start, 3);
+                        let src = self.b.ins().iadd(src, sh);
+                        let dst = self.mem_ptr(cv);
+                        let k = self.iconst(lv);
+                        self.bulk2(fns::BULK_ADD_ADJ, dst, src, k);
+                        let f = self.fn_ptr(fns::BULK_ZERO);
+                        self.b
+                            .ins()
+                            .call_indirect(self.sigs.bulk_zero, f, &[src, k]);
+                    } else if lv >= 2 * COPY_CHUNK
+                        && disjoint
+                        && self.unpromoted(cv, lv)
+                        && self.unpromoted(cx, size)
+                    {
+                        let zeros = self.b.ins().splat(F64X2, zero);
+                        self.each_x2(
+                            lv,
+                            &mut |l, k| {
+                                let at = Ix::D(l.run_index(start, k));
+                                let x = l.ld2(cx, at);
+                                let y = l.ld2(cv, k);
+                                let s = l.b.ins().fadd(y, x);
+                                l.st2(cv, k, s);
+                                l.st2(cx, at, zeros);
+                                Ok(())
+                            },
+                            &mut one,
+                        )?;
+                    } else {
+                        self.each(lv, &mut one)?;
+                    }
+                } else if o.n_in == 3 && self.m.ty(self.m.input(o, 2)).rank >= 1 {
+                    let idx = self.m.input(o, 2);
+                    let n_idx = self.len(idx);
+                    if lv != 1 && lv < n_idx {
+                        return bad(oi, o, "cell shorter than the indices");
+                    }
+                    let im = self.vm(idx);
+                    self.each(n_idx, &mut |l, j| {
+                        let k = l.rev(n_idx, j);
+                        let raw = l.ld(im, k);
+                        let at = l.checked_index(raw, size)?;
+                        let x = l.ld(cx, Ix::D(at));
+                        l.acc(cv, bix(lv, k), x);
+                        l.st(cx, Ix::D(at), zero);
+                        Ok(())
+                    })?;
+                } else {
+                    if lv < 1 {
+                        return bad(oi, o, "an empty cell");
+                    }
+                    let at = self.flat_index(oi, o, 2, o.n_in as usize - 2, xp)?;
+                    let x = self.ld(cx, at);
+                    self.acc(cv, Ix::C(0), x);
+                    self.st(cx, at, zero);
+                }
+            }
+            adj::LP => {
+                need(1)?;
+                let dst = self.m.input(o, 0);
+                let c = self.cell(oi, o, dst)?;
+                let ld = self.len(dst);
+                let t = self
+                    .b
+                    .ins()
+                    .load(F64, mem(), self.frame, self.o.lp_adj as i32);
+                if ow && ld >= BULK_MIN && self.unpromoted(c, ld) {
+                    self.bulk_fill(c, ld, Some(t));
+                } else {
+                    self.each(ld, &mut |l, i| {
+                        l.put_adj(ow, c, i, t);
+                        Ok(())
+                    })?;
+                }
+            }
+            adj::SELECT_ROUTE => {
+                need(3)?;
+                let (dst, cnd, seed) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
+                let (lc, ld, n) = (self.len(cnd), self.len(dst), self.len(seed));
+                self.bcast(oi, o, &[cnd, dst], n)?;
+                let cd = self.cell(oi, o, dst)?;
+                let (cm, sm) = (self.vm(cnd), self.vm(seed));
+                let want = o.aux != 0;
+                if ld == 1 && self.fold_comp(cd).is_none() {
+                    self.each_holding(n, &[cd], &mut |l, i| {
+                        let cv = l.ld(cm, bix(lc, i));
+                        let nz = l.nonzero(cv);
+                        let hit = if want {
+                            nz
+                        } else {
+                            l.b.ins().bxor_imm_u(nz, 1)
+                        };
+                        l.cold_if(hit, false, |l| {
+                            let x = l.ld(sm, i);
+                            l.acc(cd, Ix::C(0), x);
+                            Ok(())
+                        })
+                    })?;
+                } else {
+                    self.each(n, &mut |l, i| {
+                        let cv = l.ld(cm, bix(lc, i));
+                        let nz = l.nonzero(cv);
+                        let hit = if want {
+                            nz
+                        } else {
+                            l.b.ins().bxor_imm_u(nz, 1)
+                        };
+                        l.cold_if(hit, false, |l| {
+                            let x = l.ld(sm, i);
+                            l.acc(cd, bix(ld, i), x);
+                            Ok(())
+                        })
+                    })?;
+                }
+            }
+            adj::UNARY_RULE => self.unary_rule(oi, o)?,
+            adj::BINARY_RULE => self.binary_rule(oi, o)?,
+            adj::TERNARY_RULE => {
+                need(8)?;
+                let top = (o.aux & 0xFFFF) as u16;
+                if top != TERNARY_FMA && top != TERNARY_LOG_MIX {
+                    return bad(oi, o, "unknown ternary op");
+                }
+                let neg_product = o.aux & RULE_NEG_PRODUCT != 0;
+                let neg_addend = o.aux & RULE_NEG_ADDEND != 0;
+                let (a, b, c) = (self.m.input(o, 3), self.m.input(o, 4), self.m.input(o, 5));
+                let seed = self.m.input(o, 7);
+                let n = self.len(seed);
+                self.bcast(oi, o, &[a, b, c], n)?;
+                let (la, lb, lc) = (self.len(a), self.len(b), self.len(c));
+                let mut cells = [None; 3];
+                for (k, cell) in cells.iter_mut().enumerate() {
+                    if (o.aux >> (16 + k)) & 1 != 0 {
+                        let d = self.m.input(o, k);
+                        self.bcast(oi, o, &[d], n)?;
+                        *cell = Some(self.cell(oi, o, d)?);
+                    }
+                }
+                let (am, bm, sm) = (self.vm(a), self.vm(b), self.vm(seed));
+                let (cm, ym) = (self.vm(c), self.vm(self.m.input(o, 6)));
+                self.each(n, &mut |l, i| {
+                    let t = l.ld(sm, i);
+                    let (ia, ib) = (bix(la, i), bix(lb, i));
+                    if top == TERNARY_LOG_MIX {
+                        // log_mix_rule through special_pullback on
+                        // {ca, cb, cc} (0 for an inactive operand).
+                        let ic = bix(lc, i);
+                        let slot = l.tmp_slot();
+                        let zero = l.fconst(0.0);
+                        for (k, at) in [ia, ib, ic].into_iter().enumerate() {
+                            let x = match cells[k] {
+                                Some(cl) if !ow => l.ld(cl, at),
+                                _ => zero,
+                            };
+                            l.b.ins().stack_store(PTR, x, slot, 8 * k as i32);
+                        }
+                        let adjp = l.b.ins().stack_addr(PTR, slot, 0);
+                        let av = l.ld(am, ia);
+                        let bv = l.ld(bm, ib);
+                        let cv = l.ld(cm, ic);
+                        let yv = l.ld(ym, i);
+                        let f = l.fn_ptr(fns::SPECIAL_PULLBACK);
+                        let id = l.b.ins().iconst(I32, SPECIAL_LOG_MIX);
+                        l.b.ins().call_indirect(
+                            l.sigs.special_pb,
+                            f,
+                            &[id, av, bv, cv, yv, t, adjp],
+                        );
+                        for (k, at) in [ia, ib, ic].into_iter().enumerate() {
+                            if let Some(cl) = cells[k] {
+                                let x = l.b.ins().stack_load(PTR, F64, slot, 8 * k as i32);
+                                l.st(cl, at, x);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    // A contracted -(a * b) + c or a * b - c negates the
+                    // terms; c + (-x) rounds like c - x.
+                    if let Some(ca) = cells[0] {
+                        let bv = l.ld(bm, ib);
+                        let mut x = l.b.ins().fmul(t, bv);
+                        if neg_product {
+                            x = l.b.ins().fneg(x);
+                        }
+                        l.put_adj(ow, ca, ia, x);
+                    }
+                    if let Some(cb) = cells[1] {
+                        let av = l.ld(am, ia);
+                        let mut x = l.b.ins().fmul(t, av);
+                        if neg_product {
+                            x = l.b.ins().fneg(x);
+                        }
+                        l.put_adj(ow, cb, ib, x);
+                    }
+                    if let Some(cc) = cells[2] {
+                        let x = if neg_addend { l.b.ins().fneg(t) } else { t };
+                        l.put_adj(ow, cc, bix(lc, i), x);
+                    }
+                    Ok(())
+                })?;
+            }
+            adj::DOT_RULE => {
+                // dot_pullback into each active side's cell at its run; the
+                // Fwd checked both runs. `plan` pins the cells and values.
+                need(7)?;
+                let n = o.aux as i64;
+                let tm = self.vm(self.m.input(o, 6));
+                let t = self.ld(tm, Ix::C(0));
+                for (bit, dst, start, other, other_start) in [(1u8, 0, 3, 4, 5), (2u8, 1, 5, 2, 3)]
+                {
+                    if o.law & bit == 0 {
+                        continue;
+                    }
+                    let dst = self.m.input(o, dst);
+                    let sm = self.vm(self.m.input(o, start));
+                    let sv = self.ld(sm, Ix::C(0));
+                    let s0 = self.as_i64(sv);
+                    let om = self.vm(self.m.input(o, other_start));
+                    let ov = self.ld(om, Ix::C(0));
+                    let s1 = self.as_i64(ov);
+                    let c = self.cell(oi, o, dst)?;
+                    let folded = self.fold_comp(c).is_some();
+                    let cp = if folded {
+                        self.fold_buffer(n)?
+                    } else {
+                        let cp = self.cell_ptr(oi, o, dst)?;
+                        let sh = self.b.ins().ishl_imm_s(s0, 3);
+                        self.b.ins().iadd(cp, sh)
+                    };
+                    let xp = self.run_ptr(self.m.input(o, other), s1);
+                    let f = self.fn_ptr(fns::DOT_PULLBACK);
+                    let nv = self.iconst(n);
+                    self.b
+                        .ins()
+                        .call_indirect(self.sigs.dot_pb, f, &[cp, xp, nv, t]);
+                    if folded {
+                        self.fold_from(cp, c, Some(s0), n)?;
+                    }
+                }
+            }
+            s => return bad(oi, o, format!("unknown adjoint mode {s}")),
+        }
+        Ok(())
+    }
+
+    pub(super) fn unary_rule(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_in < 4 {
+            return bad(oi, o, "UnaryRule needs (dst, x, y, seed)");
+        }
+        let (dst, x, y, seed) = (
+            self.m.input(o, 0),
+            self.m.input(o, 1),
+            self.m.input(o, 2),
+            self.m.input(o, 3),
+        );
+        // UnaryOp in bits 0..15, a table row's graph opcode in 16..31.
+        let code = o.aux;
+        let op_ = code & 0xFFFF;
+        if op_ >= un::COUNT as u32 {
+            return bad(oi, o, format!("unknown unary op {op_}"));
+        }
+        let op_ = op_ as u16;
+        match op_ {
+            un::FLOOR | un::CEIL | un::TRUNC | un::ROUND | un::INEG | un::NOT | un::IABS => {
+                return Ok(())
+            }
+            _ => {}
+        }
+        // The interpreter's unary_pullback for the rules that are Stan Math
+        // functions (digamma, logistic_slope, log1m's rule) or graph table
+        // rows (Inv, Expm1, Erf, Erfc, Atan, Asin, Acos and Table), whose
+        // arithmetic groups differently from the textbook form.
+        let via_runtime = matches!(
+            op_,
+            un::LGAMMA
+                | un::DIGAMMA
+                | un::LOG1P_EXP
+                | un::INV_LOGIT
+                | un::LOG1M
+                | un::TABLE
+                | un::INV
+                | un::EXPM1
+                | un::ERF
+                | un::ERFC
+                | un::ATAN
+                | un::ASIN
+                | un::ACOS
+        );
+        let n = self.len(seed);
+        for v in [dst, x, y] {
+            if self.len(v) < n {
+                return bad(oi, o, "operand shorter than the seed");
+            }
+        }
+        let c = self.cell(oi, o, dst)?;
+        let (xm, ym, sm) = (self.vm(x), self.vm(y), self.vm(seed));
+        let ow = (o.flags & OP_FLAG_ADJ_OVERWRITE) != 0;
+        // Vectorized block pullback for `LOG1P_EXP` (slope = inv_logit(x)) and
+        // `LGAMMA` (slope = digamma(x)) on uncompensated `n >= 4` vectors:
+        // computes 64 slopes per C++ call into stack scratch and accumulates
+        // `c[i] = (ow ? 0 : c[i]) + seed[i] * slope[i]` in `F64X2` pairs.
+        let block_slope_fid = match op_ {
+            un::LOG1P_EXP => Some(fns::BLOCK_INV_LOGIT),
+            un::LGAMMA => Some(fns::BLOCK_DIGAMMA),
+            _ => None,
+        };
+        if n >= 4
+            && n <= i32::MAX as i64
+            && self.fold_comp(c).is_none()
+            && !self.mem_has_promoted(xm, n)
+            && !self.mem_has_promoted(sm, n)
+            && !self.mem_has_promoted(c, n)
+        {
+            if let Some(fid) = block_slope_fid {
+                let (xp, xd) = self.addr(xm, Ix::C(0));
+                let x_base = if xd == 0 {
+                    xp
+                } else {
+                    self.b.ins().iadd_imm_s(xp, xd as i64)
+                };
+                let (sp, sd) = self.addr(sm, Ix::C(0));
+                let s_base = if sd == 0 {
+                    sp
+                } else {
+                    self.b.ins().iadd_imm_s(sp, sd as i64)
+                };
+                let (cp, cd) = self.addr(c, Ix::C(0));
+                let c_base = if cd == 0 {
+                    cp
+                } else {
+                    self.b.ins().iadd_imm_s(cp, cd as i64)
+                };
+                let slope_slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    512,
+                    4,
+                ));
+                let slope_ptr = self.b.ins().stack_addr(PTR, slope_slot, 0);
+                let f = self.fn_ptr(fid);
+
+                let emit_accum_chunk = |l: &mut Self,
+                                        base_bytes: Value,
+                                        chunk: i64|
+                 -> Result<(), Fail> {
+                    let x_p = l.b.ins().iadd(x_base, base_bytes);
+                    let s_p = l.b.ins().iadd(s_base, base_bytes);
+                    let c_p = l.b.ins().iadd(c_base, base_bytes);
+                    let nb = l.b.ins().iconst(I32, chunk);
+                    l.b.ins()
+                        .call_indirect(l.sigs.block_un, f, &[x_p, slope_ptr, nb]);
+                    let pairs_bytes = (chunk & !1) * 8;
+                    if pairs_bytes > 0 {
+                        let lim = l.iconst(pairs_bytes);
+                        l.step_loop(lim, 16, &mut |l, boff| {
+                            let Ix::D(boff) = boff else { unreachable!() };
+                            let sp_i = l.b.ins().iadd(s_p, boff);
+                            let sl_i = l.b.ins().iadd(slope_ptr, boff);
+                            let cp_i = l.b.ins().iadd(c_p, boff);
+                            let sv = l.b.ins().load(F64X2, mem().with_aligned(false), sp_i, 0);
+                            let slv = l.b.ins().load(F64X2, mem().with_aligned(true), sl_i, 0);
+                            let d = l.b.ins().fmul(sv, slv);
+                            let out = if ow {
+                                d
+                            } else {
+                                let cur = l.b.ins().load(F64X2, mem().with_aligned(false), cp_i, 0);
+                                l.b.ins().fadd(cur, d)
+                            };
+                            l.b.ins().store(mem().with_aligned(false), out, cp_i, 0);
+                            Ok(())
+                        })?;
+                    }
+                    if (chunk & 1) != 0 {
+                        let last = (chunk - 1) * 8;
+                        let sv =
+                            l.b.ins()
+                                .load(F64, mem().with_aligned(false), s_p, last as i32);
+                        let slv =
+                            l.b.ins()
+                                .load(F64, mem().with_aligned(true), slope_ptr, last as i32);
+                        let d = l.b.ins().fmul(sv, slv);
+                        let out = if ow {
+                            d
+                        } else {
+                            let cur =
+                                l.b.ins()
+                                    .load(F64, mem().with_aligned(false), c_p, last as i32);
+                            l.b.ins().fadd(cur, d)
+                        };
+                        l.b.ins()
+                            .store(mem().with_aligned(false), out, c_p, last as i32);
+                    }
+                    Ok(())
+                };
+
+                let full_bytes = (n / 64) * 512;
+                if full_bytes > 0 {
+                    let lim = self.iconst(full_bytes);
+                    self.step_loop(lim, 512, &mut |l, boff| {
+                        let Ix::D(boff) = boff else { unreachable!() };
+                        emit_accum_chunk(l, boff, 64)
+                    })?;
+                }
+                let rem = n % 64;
+                if rem > 0 {
+                    let rem_off = self.iconst(full_bytes);
+                    emit_accum_chunk(self, rem_off, rem)?;
+                }
+                return Ok(());
+            }
+        }
+        // kTwoOverSqrtPi (1.12837916709551257390) rounds to this double.
+        const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
+        self.each(n, &mut |l, i| {
+            let t = l.ld(sm, i);
+            let xv = l.ld(xm, i);
+            if via_runtime {
+                let yv = l.ld(ym, i);
+                let cur = if ow { l.fconst(0.0) } else { l.ld(c, i) };
+                let f = l.fn_ptr(fns::UNARY_PULLBACK);
+                let k = l.b.ins().iconst(I32, code as i64);
+                let call =
+                    l.b.ins()
+                        .call_indirect(l.sigs.unary_pb, f, &[k, xv, yv, t, cur]);
+                let next = l.b.inst_results(call)[0];
+                l.st(c, i, next);
+                return Ok(());
+            }
+            match op_ {
+                un::NEG => l.put_adj_neg(ow, c, i, t),
+                un::EXP => {
+                    let yv = l.ld(ym, i);
+                    let v = l.b.ins().fmul(t, yv);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::LOG => {
+                    let v = l.b.ins().fdiv(t, xv);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::LOG1P => {
+                    let one = l.fconst(1.0);
+                    let d = l.b.ins().fadd(one, xv);
+                    let v = l.b.ins().fdiv(t, d);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::EXPM1 => {
+                    let yv = l.ld(ym, i);
+                    let one = l.fconst(1.0);
+                    let d = l.b.ins().fadd(yv, one);
+                    let v = l.b.ins().fmul(t, d);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::SIN => {
+                    let cs = l.call_un(fns::COS, xv);
+                    let v = l.b.ins().fmul(t, cs);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::COS => {
+                    let s = l.call_un(fns::SIN, xv);
+                    let ns = l.b.ins().fneg(s);
+                    let v = l.b.ins().fmul(t, ns);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::TAN => {
+                    let yv = l.ld(ym, i);
+                    let yy = l.b.ins().fmul(yv, yv);
+                    let one = l.fconst(1.0);
+                    let d = l.b.ins().fadd(one, yy);
+                    let v = l.b.ins().fmul(t, d);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::SQRT => {
+                    let yv = l.ld(ym, i);
+                    let nz = l.nonzero(yv);
+                    if ow {
+                        let nz_b = l.b.create_block();
+                        let z_b = l.b.create_block();
+                        let done = l.b.create_block();
+                        l.b.set_cold_block(z_b);
+                        l.b.ins().brif(nz, nz_b, &[], z_b, &[]);
+                        l.b.switch_to_block(nz_b);
+                        let two = l.fconst(2.0);
+                        let d = l.b.ins().fmul(two, yv);
+                        let v = l.b.ins().fdiv(t, d);
+                        l.st(c, i, v);
+                        l.b.ins().jump(done, &[]);
+                        l.b.switch_to_block(z_b);
+                        let z = l.fconst(0.0);
+                        l.st(c, i, z);
+                        l.b.ins().jump(done, &[]);
+                        l.b.switch_to_block(done);
+                    } else {
+                        l.cold_if(nz, false, |l| {
+                            let two = l.fconst(2.0);
+                            let d = l.b.ins().fmul(two, yv);
+                            let v = l.b.ins().fdiv(t, d);
+                            l.acc(c, i, v);
+                            Ok(())
+                        })?;
+                    }
+                }
+                un::SQUARE => {
+                    let two = l.fconst(2.0);
+                    let t2 = l.b.ins().fmul(t, two);
+                    let v = l.b.ins().fmul(t2, xv);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::FABS => {
+                    // fabs_rule: NaN poisons the cell; zero drops the seed.
+                    let nan = l.is_nan(xv);
+                    let z = l.fconst(0.0);
+                    let pos = l.b.ins().fcmp(FloatCC::GreaterThan, xv, z);
+                    let neg = l.b.ins().fcmp(FloatCC::LessThan, xv, z);
+                    let cur = if ow { z } else { l.ld(c, i) };
+                    let plus = if ow { t } else { l.b.ins().fadd(cur, t) };
+                    let minus = if ow {
+                        l.b.ins().fneg(t)
+                    } else {
+                        l.b.ins().fsub(cur, t)
+                    };
+                    let qnan = l.fconst(f64::from_bits(0x7FF8_0000_0000_0000));
+                    let r = l.b.ins().select(neg, minus, cur);
+                    let r = l.b.ins().select(pos, plus, r);
+                    let r = l.b.ins().select(nan, qnan, r);
+                    l.st(c, i, r);
+                }
+                un::TANH => {
+                    let ch = l.call_un(fns::COSH, xv);
+                    let d = l.b.ins().fmul(ch, ch);
+                    let v = l.b.ins().fdiv(t, d);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::SINH => {
+                    let ch = l.call_un(fns::COSH, xv);
+                    let v = l.b.ins().fmul(t, ch);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::COSH => {
+                    let sh = l.call_un(fns::SINH, xv);
+                    let v = l.b.ins().fmul(t, sh);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::ATAN => {
+                    let xx = l.b.ins().fmul(xv, xv);
+                    let one = l.fconst(1.0);
+                    let d = l.b.ins().fadd(one, xx);
+                    let v = l.b.ins().fdiv(t, d);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::ASIN | un::ACOS => {
+                    let xx = l.b.ins().fmul(xv, xv);
+                    let one = l.fconst(1.0);
+                    let d = l.b.ins().fsub(one, xx);
+                    let s = l.b.ins().sqrt(d);
+                    let s = if op_ == un::ACOS {
+                        l.b.ins().fneg(s)
+                    } else {
+                        s
+                    };
+                    let v = l.b.ins().fdiv(t, s);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::ERF | un::ERFC => {
+                    let k = if op_ == un::ERF {
+                        TWO_OVER_SQRT_PI
+                    } else {
+                        -TWO_OVER_SQRT_PI
+                    };
+                    let kc = l.fconst(k);
+                    let tk = l.b.ins().fmul(t, kc);
+                    let xx = l.b.ins().fmul(xv, xv);
+                    let nxx = l.b.ins().fneg(xx);
+                    let e = l.call_un(fns::EXP, nxx);
+                    let v = l.b.ins().fmul(tk, e);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::INV => {
+                    let nt = l.b.ins().fneg(t);
+                    let xx = l.b.ins().fmul(xv, xv);
+                    let v = l.b.ins().fdiv(nt, xx);
+                    l.put_adj(ow, c, i, v);
+                }
+                un::LOGIT => {
+                    let xx = l.b.ins().fmul(xv, xv);
+                    let d = l.b.ins().fsub(xv, xx);
+                    let v = l.b.ins().fdiv(t, d);
+                    l.put_adj(ow, c, i, v);
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn binary_rule(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_in < 6 {
+            return bad(oi, o, "BinaryRule needs (dst_a, dst_b, a, b, y, seed)");
+        }
+        let (da, db, a, b, y, seed) = (
+            self.m.input(o, 0),
+            self.m.input(o, 1),
+            self.m.input(o, 2),
+            self.m.input(o, 3),
+            self.m.input(o, 4),
+            self.m.input(o, 5),
+        );
+        let act_a = (o.aux >> 16) & 1 != 0;
+        let act_b = (o.aux >> 17) & 1 != 0;
+        let bop = (o.aux & 0xFFFF) as u16;
+        if bop >= bin::COUNT {
+            return bad(oi, o, format!("unknown binary op {bop}"));
+        }
+        let via_runtime = matches!(
+            bop,
+            bin::LOG_SUM_EXP | bin::LOG_DIFF_EXP | bin::MULTIPLY_LOG | bin::LBETA
+        );
+        if !via_runtime
+            && !matches!(
+                bop,
+                bin::ADD
+                    | bin::SUB
+                    | bin::MUL
+                    | bin::DIV
+                    | bin::POW
+                    | bin::FMAX
+                    | bin::FMIN
+                    | bin::ATAN2
+                    | bin::HYPOT
+            )
+        {
+            return Ok(()); // integer and logical ops have no pullback
+        }
+        let n = self.len(seed);
+        self.bcast(oi, o, &[a, b], n)?;
+        if self.len(y) < n {
+            return bad(oi, o, "result shorter than the seed");
+        }
+        let (la, lb) = (self.len(a), self.len(b));
+        let ca = if act_a {
+            if self.len(da) < la {
+                return bad(oi, o, "cell shorter than its operand");
+            }
+            Some(self.cell(oi, o, da)?)
+        } else {
+            None
+        };
+        let cb = if act_b {
+            if self.len(db) < lb {
+                return bad(oi, o, "cell shorter than its operand");
+            }
+            Some(self.cell(oi, o, db)?)
+        } else {
+            None
+        };
+        let law = o.law;
+        let ow = (o.flags & OP_FLAG_ADJ_OVERWRITE) != 0;
+        let (am, bm, ym, sm) = (self.vm(a), self.vm(b), self.vm(y), self.vm(seed));
+        // A broadcast operand's cell takes an addition on every trip.
+        let clear = |c: Mem, other: Option<Mem>, lo: i64| {
+            other.is_none_or(|d| (d.sp, d.off) == (c.sp, c.off) || Self::apart(c, 1, d, lo))
+        };
+        let held: Vec<Mem> = if ow {
+            Vec::new()
+        } else {
+            [(ca, la, cb, lb), (cb, lb, ca, la)]
+                .iter()
+                .filter_map(|&(c, l, d, ld)| c.filter(|&c| l == 1 && clear(c, d, ld)))
+                .collect()
+        };
+        self.each_holding(n, &held, &mut |l, i| {
+            let (ia, ib) = (bix(la, i), bix(lb, i));
+            let av = l.ld(am, ia);
+            let bv = l.ld(bm, ib);
+            let t = l.ld(sm, i);
+            if via_runtime {
+                // binary_pullback on {ra, rb}; an inactive side's sink is
+                // dropped, and no rule reads one side's adjoint for the other.
+                let slot = l.tmp_slot();
+                let zero = l.fconst(0.0);
+                let ra = match ca {
+                    Some(c) if !ow => l.ld(c, ia),
+                    _ => zero,
+                };
+                let rb = match cb {
+                    Some(c) if !ow => l.ld(c, ib),
+                    _ => zero,
+                };
+                l.b.ins().stack_store(PTR, ra, slot, 0);
+                l.b.ins().stack_store(PTR, rb, slot, 8);
+                let adjp = l.b.ins().stack_addr(PTR, slot, 0);
+                let yv = l.ld(ym, i);
+                let f = l.fn_ptr(fns::BINARY_PULLBACK);
+                let k = l.b.ins().iconst(I32, bop as i64);
+                let lw = l.b.ins().iconst(I32, law as i64);
+                l.b.ins()
+                    .call_indirect(l.sigs.binary_pb, f, &[k, lw, av, bv, yv, t, adjp]);
+                if let Some(c) = ca {
+                    let x = l.b.ins().stack_load(PTR, F64, slot, 0);
+                    l.st(c, ia, x);
+                }
+                if let Some(c) = cb {
+                    let x = l.b.ins().stack_load(PTR, F64, slot, 8);
+                    l.st(c, ib, x);
+                }
+                return Ok(());
+            }
+            // `ra += x` for an inactive side writes a local sink: skip it.
+            let add_a = |l: &mut Self, x: Value| {
+                if let Some(c) = ca {
+                    l.put_adj(ow, c, ia, x);
+                }
+            };
+            let add_b = |l: &mut Self, x: Value| {
+                if let Some(c) = cb {
+                    l.put_adj(ow, c, ib, x);
+                }
+            };
+            match bop {
+                bin::ADD => {
+                    add_a(l, t);
+                    add_b(l, t);
+                }
+                bin::SUB => {
+                    add_a(l, t);
+                    if let Some(c) = cb {
+                        l.put_adj_neg(ow, c, ib, t);
+                    }
+                }
+                bin::MUL => {
+                    let x = l.b.ins().fmul(t, bv);
+                    add_a(l, x);
+                    let x = l.b.ins().fmul(t, av);
+                    add_b(l, x);
+                }
+                bin::DIV => {
+                    let (pa, pb) = if law == DIV_SAFE_GROUPING {
+                        // div_partials: da = u / b; db = -out * da, or
+                        // -out * u where out = 0 (u / b may overflow).
+                        let yv = l.ld(ym, i);
+                        let ret = l.b.ins().fdiv(t, bv);
+                        let ny = l.b.ins().fneg(yv);
+                        let z = l.fconst(0.0);
+                        let is0 = l.b.ins().fcmp(FloatCC::Equal, yv, z);
+                        let f = l.b.ins().select(is0, t, ret);
+                        (ret, l.b.ins().fmul(ny, f))
+                    } else {
+                        // div_partials_replay. Only the grouping that it
+                        // returns is computed: the other costs a division.
+                        let da_ = l.b.ins().fdiv(t, bv);
+                        let b2 = l.b.ins().fmul(bv, bv);
+                        let ab2 = l.b.ins().fabs(b2);
+                        let inf = l.fconst(f64::INFINITY);
+                        let fin = l.b.ins().fcmp(FloatCC::LessThan, ab2, inf);
+                        let z = l.fconst(0.0);
+                        let nz = l.b.ins().fcmp(FloatCC::NotEqual, b2, z);
+                        let ok = l.b.ins().band(fin, nz);
+                        let (usual, other) = (l.b.create_block(), l.b.create_block());
+                        let join = l.b.create_block();
+                        let pb = l.b.append_block_param(join, F64);
+                        l.b.set_cold_block(other);
+                        l.b.ins().brif(ok, usual, &[], other, &[]);
+                        l.b.switch_to_block(usual);
+                        let ua = l.b.ins().fmul(t, av);
+                        let nua = l.b.ins().fneg(ua);
+                        let p1 = l.b.ins().fdiv(nua, b2);
+                        l.b.ins().jump(join, &[p1.into()]);
+                        l.b.switch_to_block(other);
+                        let nub = l.b.ins().fneg(da_);
+                        let ab = l.b.ins().fdiv(av, bv);
+                        let p2 = l.b.ins().fmul(nub, ab);
+                        l.b.ins().jump(join, &[p2.into()]);
+                        l.b.switch_to_block(join);
+                        (da_, pb)
+                    };
+                    add_a(l, pa);
+                    add_b(l, pb);
+                }
+                bin::POW => l.pow_rule(law, ow, t, av, bv, ym, i, ca, ia, cb, ib),
+                bin::FMAX | bin::FMIN => {
+                    let maximum = bop == bin::FMAX;
+                    // extremum_rule: which operand is a var comes from law.
+                    let a_var = law == 0 || law & 1 != 0;
+                    let b_var = law == 0 || law & 2 != 0;
+                    let an = l.is_nan(av);
+                    let bn = l.is_nan(bv);
+                    let both = l.b.ins().band(an, bn);
+                    let cc = match (maximum, a_var && !b_var) {
+                        (true, true) => FloatCC::GreaterThanOrEqual,
+                        (true, false) => FloatCC::GreaterThan,
+                        (false, true) => FloatCC::LessThanOrEqual,
+                        (false, false) => FloatCC::LessThan,
+                    };
+                    let cmp = l.b.ins().fcmp(cc, av, bv);
+                    // a wins: y is NaN, or (x not NaN and the comparison).
+                    let not_an = l.b.ins().bxor_imm_u(an, 1);
+                    let by_cmp = l.b.ins().band(not_an, cmp);
+                    let a_wins = l.b.ins().bor(bn, by_cmp);
+                    let nan_b = l.b.create_block();
+                    let route = l.b.create_block();
+                    let wa = l.b.create_block();
+                    let wb = l.b.create_block();
+                    let done = l.b.create_block();
+                    l.b.ins().brif(both, nan_b, &[], route, &[]);
+                    l.b.switch_to_block(nan_b);
+                    let qnan = l.fconst(f64::from_bits(0x7FF8_0000_0000_0000));
+                    if a_var {
+                        if let Some(c) = ca {
+                            l.st(c, ia, qnan);
+                        }
+                    }
+                    if b_var {
+                        if let Some(c) = cb {
+                            l.st(c, ib, qnan);
+                        }
+                    }
+                    l.b.ins().jump(done, &[]);
+                    l.b.switch_to_block(route);
+                    l.b.ins().brif(a_wins, wa, &[], wb, &[]);
+                    l.b.switch_to_block(wa);
+                    if a_var {
+                        add_a(l, t);
+                    }
+                    l.b.ins().jump(done, &[]);
+                    l.b.switch_to_block(wb);
+                    if b_var {
+                        add_b(l, t);
+                    }
+                    l.b.ins().jump(done, &[]);
+                    l.b.switch_to_block(done);
+                }
+                bin::ATAN2 => {
+                    let aa = l.b.ins().fmul(av, av);
+                    let bb = l.b.ins().fmul(bv, bv);
+                    let d = l.b.ins().fadd(aa, bb);
+                    let tb = l.b.ins().fmul(t, bv);
+                    let x = l.b.ins().fdiv(tb, d);
+                    add_a(l, x);
+                    let nt = l.b.ins().fneg(t);
+                    let ta = l.b.ins().fmul(nt, av);
+                    let x = l.b.ins().fdiv(ta, d);
+                    add_b(l, x);
+                }
+                _ => {
+                    // Hypot.
+                    let yv = l.ld(ym, i);
+                    let ta = l.b.ins().fmul(t, av);
+                    let x = l.b.ins().fdiv(ta, yv);
+                    add_a(l, x);
+                    let tb = l.b.ins().fmul(t, bv);
+                    let x = l.b.ins().fdiv(tb, yv);
+                    add_b(l, x);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// pow_rule(law, t, a, b, y): a zero base takes pow_zero_base_partial
+    /// and leaves b alone.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pow_rule(
+        &mut self,
+        law: u8,
+        ow: bool,
+        t: Value,
+        av: Value,
+        bv: Value,
+        ym: Mem,
+        i: Ix,
+        ca: Option<Mem>,
+        ia: Ix,
+        cb: Option<Mem>,
+        ib: Ix,
+    ) {
+        let z = self.fconst(0.0);
+        let zero_base = self.b.ins().fcmp(FloatCC::Equal, av, z);
+        let zb = self.b.create_block();
+        let nzb = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(zero_base, zb, &[], nzb, &[]);
+
+        self.b.switch_to_block(zb);
+        if let Some(c) = ca {
+            let p = if law == 0 {
+                // kPowZeroBaseGuarded
+                self.fconst(0.0)
+            } else {
+                let base2 = self.b.ins().fmul(av, av);
+                let nt = self.b.ins().fneg(t);
+                let m1 = self.b.ins().fdiv(nt, base2);
+                let m2 = if law == 2 {
+                    self.fconst(f64::from_bits(0x7FF8_0000_0000_0000))
+                } else {
+                    let two = self.fconst(-2.0);
+                    let num = self.b.ins().fmul(two, t);
+                    let b3 = self.b.ins().fmul(base2, av);
+                    self.b.ins().fdiv(num, b3)
+                };
+                let half = self.fconst(-0.5);
+                let num = self.b.ins().fmul(half, t);
+                let sq = self.b.ins().sqrt(av);
+                let den = self.b.ins().fmul(av, sq);
+                let mh = self.b.ins().fdiv(num, den);
+                let mut r = self.fconst(0.0);
+                for (e, v) in [(-0.5, mh), (-2.0, m2), (-1.0, m1), (1.0, t)] {
+                    let ec = self.fconst(e);
+                    let is = self.b.ins().fcmp(FloatCC::Equal, bv, ec);
+                    r = self.b.ins().select(is, v, r);
+                }
+                r
+            };
+            self.put_adj(ow, c, ia, p);
+        }
+        if ow {
+            if let Some(c) = cb {
+                self.st(c, ib, z);
+            }
+        }
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(nzb);
+        let yv = self.ld(ym, i);
+        let m = self.b.ins().fmul(t, yv);
+        if let Some(c) = ca {
+            let inf = self.fconst(f64::INFINITY);
+            let one = self.fconst(1.0);
+            let dbl_min = self.fconst(f64::MIN_POSITIVE);
+            let y_abs = self.b.ins().fabs(yv);
+            let y_sub = self.b.ins().fcmp(FloatCC::LessThan, y_abs, dbl_min);
+            let a_pos = self.b.ins().fcmp(FloatCC::GreaterThan, av, z);
+            let a_lt1 = self.b.ins().fcmp(FloatCC::LessThan, av, one);
+            let b_abs = self.b.ins().fabs(bv);
+            let b_fin = self.b.ins().fcmp(FloatCC::LessThan, b_abs, inf);
+            let u0 = self.b.ins().band(y_sub, a_pos);
+            let u1 = self.b.ins().band(a_lt1, b_fin);
+            let underflow = self.b.ins().band(u0, u1);
+            let uf_blk = self.b.create_block();
+            let norm_blk = self.b.create_block();
+            let ca_done = self.b.create_block();
+            self.b.ins().brif(underflow, uf_blk, &[], norm_blk, &[]);
+
+            self.b.switch_to_block(uf_blk);
+            let bm1 = self.b.ins().fsub(bv, one);
+            let p = self.call_bin(fns::POW, av, bm1);
+            let bp = self.b.ins().fmul(bv, p);
+            let bp_abs = self.b.ins().fabs(bp);
+            let bp_fin = self.b.ins().fcmp(FloatCC::LessThan, bp_abs, inf);
+            let t_bp = self.b.ins().fmul(t, bp);
+            let tp = self.b.ins().fmul(t, p);
+            let tp_b = self.b.ins().fmul(tp, bv);
+            let x_uf = self.b.ins().select(bp_fin, t_bp, tp_b);
+            self.put_adj(ow, c, ia, x_uf);
+            self.b.ins().jump(ca_done, &[]);
+
+            self.b.switch_to_block(norm_blk);
+            let mb = self.b.ins().fmul(m, bv);
+            let x = self.b.ins().fdiv(mb, av);
+            self.put_adj(ow, c, ia, x);
+            self.b.ins().jump(ca_done, &[]);
+
+            self.b.switch_to_block(ca_done);
+        }
+        if let Some(c) = cb {
+            let lg = self.call_un(fns::LOG, av);
+            let x = self.b.ins().fmul(m, lg);
+            self.put_adj(ow, c, ib, x);
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+}

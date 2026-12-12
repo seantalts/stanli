@@ -252,7 +252,6 @@ void run_call(const KernelCall& call, double* reg, EvalState* state) {
 void register_elementwise_kernels();
 void register_density_kernels();
 void register_probability_fns_kernels();
-void register_legacy_kernels();
 void register_matrix_kernels();
 void register_library_kernels();
 void register_algebra_kernels();
@@ -274,7 +273,6 @@ static void register_all_kernels() {
   register_elementwise_kernels();
   register_density_kernels();
   register_probability_fns_kernels();
-  register_legacy_kernels();
   register_matrix_kernels();
   register_library_kernels();
   register_algebra_kernels();

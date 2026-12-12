@@ -298,7 +298,6 @@ if(EMSCRIPTEN)
   # times summed/elementwise: 21 MB of object at -O3. The browser build
   # trades their straight-line speed for size.
   set_source_files_properties(
-    runtime/kernels/densities_glm.cpp
     runtime/kernels/densities_cdf_a.cpp
     runtime/kernels/densities_cdf_b.cpp
     PROPERTIES COMPILE_OPTIONS -Oz)
@@ -551,7 +550,8 @@ if(STANLI_ENABLE_JIT)
         -DSTANLI_API=${_stanli_jit_api_names}
         -P ${_stanli_jit_isolate_deps})
   endif()
-  file(GLOB _stanli_jit_sources CONFIGURE_DEPENDS ${_stanli_jit_dir}/src/*.rs)
+  file(GLOB_RECURSE _stanli_jit_sources CONFIGURE_DEPENDS
+       ${_stanli_jit_dir}/src/*.rs)
   add_custom_command(
     OUTPUT ${_stanli_jit_final}
     COMMAND ${STANLI_CARGO} ${_stanli_jit_config} ${_stanli_jit_args}
@@ -653,11 +653,12 @@ set_source_files_properties(runtime/src/build_id.cpp PROPERTIES
 # used to make a clean native build do the expensive half of its work twice.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/execution_report.cpp
+  runtime/src/mir_interp.cpp
   runtime/src/kernel_registry.cpp
   runtime/src/stanlir_model_runner.cpp
   runtime/kernels/elementwise.cpp
   runtime/kernels/densities.cpp
-  runtime/kernels/densities_glm.cpp
+  runtime/kernels/glm_kernels.cpp
   runtime/kernels/fused_glm_gather.cpp
   runtime/kernels/densities_cdf_a.cpp
   runtime/kernels/densities_cdf_b.cpp
@@ -667,7 +668,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/stdlib_densities_cdf_a.cpp
   runtime/kernels/stdlib_densities_cdf_b.cpp
   runtime/kernels/probability_fns.cpp
-  runtime/kernels/legacy_fns.cpp
   runtime/kernels/matrix_fns.cpp
   runtime/kernels/dlm_obs.cpp
   runtime/kernels/library_fns.cpp
@@ -735,6 +735,7 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_ad.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_passes.cpp
+  runtime/src/stanlir_loop_tables.cpp
   runtime/src/stanlir_stdlib_inline.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
