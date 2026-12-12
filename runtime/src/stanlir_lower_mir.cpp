@@ -8712,10 +8712,10 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   }
   pass_fuse_run_dots(m, fn, true);
   stage("fuse_run_dots");
-#if defined(__EMSCRIPTEN__)
-  // Browser/webR WASM has no JIT: keep vectorized (N > 1) stdlib densities as
-  // AOT-compiled C++ SIMD128 kernel calls rather than expanding them into
-  // interpreted kForBlock loops.
+#if !defined(STANLI_HAS_JIT)
+  // Interpreter-only builds (including Browser/webR WASM) have no JIT: keep
+  // vectorized (N > 1) stdlib densities as AOT-compiled C++ SIMD kernel calls
+  // rather than expanding them into interpreted kForBlock loops.
   opt.inline_vec_stdlib = false;
 #endif
   const int n_inlined = pass_inline_stdlib_densities(m, fn, opt);
