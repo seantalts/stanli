@@ -1323,14 +1323,14 @@ stanli_diagnose <- function(fit) {
 #'
 #' Runs the L-BFGS optimizer of CmdStan's `optimize` method.
 #'
-#' With `jacobian = TRUE`, the default here, the result is the mode of the
-#' posterior density of the unconstrained parameters, which includes the
-#' log Jacobian of each change of variables. [laplace_model()] and
-#' Pathfinder use this mode. With `jacobian = FALSE`, the result is the
-#' penalized maximum likelihood: the mode of the density of the constrained
-#' parameters, without the Jacobian. CmdStan, cmdstanr and
-#' `rstan::optimizing()` use `jacobian = FALSE` by default. The two
-#' results differ for any constrained parameter.
+#' With `jacobian = FALSE`, the default (matching CmdStan, cmdstanr and
+#' `rstan::optimizing()`), the result is the penalized maximum likelihood:
+#' the mode of the density of the constrained parameters, without the
+#' change-of-variables Jacobian. With `jacobian = TRUE`, the result is the
+#' mode of the posterior density of the unconstrained parameters, which
+#' includes the log Jacobian of each change of variables; [laplace_model()]
+#' and Pathfinder use this mode. The two results differ for any constrained
+#' parameter.
 #'
 #' The first call with `jacobian = FALSE` compiles the model's log density
 #' again without the Jacobian terms, once for each model that has any.
@@ -1342,14 +1342,14 @@ stanli_diagnose <- function(fit) {
 #' @param init Optional start on the unconstrained scale; see
 #'   [unconstrain()] to build one from constrained values.
 #' @param init_radius Random start radius.
-#' @param jacobian `TRUE` for the posterior mode of the unconstrained
-#'   parameters, `FALSE` for the penalized maximum likelihood.
+#' @param jacobian `FALSE` (default) for the penalized maximum likelihood,
+#'   `TRUE` for the posterior mode of the unconstrained parameters.
 #' @return A list with `values` (named), `unconstrained`, `lp` (the log
 #'   density at the optimum, with the Jacobian when `jacobian = TRUE`),
 #'   `jacobian`, and `seed`.
 #' @export
 optimize_model <- function(model, seed = NULL, iter = 2000, init = NULL,
-                           init_radius = 2, jacobian = TRUE) {
+                           init_radius = 2, jacobian = FALSE) {
   seed <- resolve_run_seed(seed)
   iter <- sampler_integer(iter, "iter")
   init_radius <- sampler_number(init_radius, "init_radius")

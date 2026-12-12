@@ -10,7 +10,7 @@ optimize_model(
   iter = 2000,
   init = NULL,
   init_radius = 2,
-  jacobian = TRUE
+  jacobian = FALSE
 )
 }
 \arguments{
@@ -25,8 +25,8 @@ untouched.}
 
 \item{init_radius}{Random start radius.}
 
-\item{jacobian}{`TRUE` for the posterior mode of the unconstrained
-parameters, `FALSE` for the penalized maximum likelihood.}
+\item{jacobian}{`FALSE` (default) for the penalized maximum likelihood,
+`TRUE` for the posterior mode of the unconstrained parameters.}
 }
 \value{
 A list with `values` (named), `unconstrained`, `lp` (the log
@@ -37,14 +37,14 @@ A list with `values` (named), `unconstrained`, `lp` (the log
 Runs the L-BFGS optimizer of CmdStan's `optimize` method.
 }
 \details{
-With `jacobian = TRUE`, the default here, the result is the mode of the
-posterior density of the unconstrained parameters, which includes the
-log Jacobian of each change of variables. [laplace_model()] and
-Pathfinder use this mode. With `jacobian = FALSE`, the result is the
-penalized maximum likelihood: the mode of the density of the constrained
-parameters, without the Jacobian. CmdStan, cmdstanr and
-`rstan::optimizing()` use `jacobian = FALSE` by default. The two
-results differ for any constrained parameter.
+With `jacobian = FALSE`, the default (matching CmdStan, cmdstanr and
+`rstan::optimizing()`), the result is the penalized maximum likelihood:
+the mode of the density of the constrained parameters, without the
+change-of-variables Jacobian. With `jacobian = TRUE`, the result is the
+mode of the posterior density of the unconstrained parameters, which
+includes the log Jacobian of each change of variables; [laplace_model()]
+and Pathfinder use this mode. The two results differ for any constrained
+parameter.
 
 The first call with `jacobian = FALSE` compiles the model's log density
 again without the Jacobian terms, once for each model that has any.

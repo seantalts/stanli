@@ -1511,7 +1511,7 @@ def test_generated_quantities_differ_across_chains():
 
 def test_optimize_finds_a_mode_and_feeds_sample():
     m = _es()
-    r = m.optimize(seed=1)
+    r = m.optimize(seed=1, jacobian=True)
     # Every CSV column, the way one draw of sample() comes back.
     assert "mu" in r and "tau" in r and "theta[1]" in r
     assert r["theta"].shape == (8,)
@@ -1535,7 +1535,7 @@ def test_optimize_with_and_without_the_jacobian():
         parameters { real<lower=0> sigma; ordered[2] o; }
         model { sigma ~ gamma(3, 2); o[1] ~ normal(-1, 1);
                 o[2] ~ normal(1, 1); }""")
-    mle = m.optimize(seed=2, jacobian=False)
+    mle = m.optimize(seed=2)
     assert abs(mle["sigma"] - 1) < 1e-3, mle["sigma"]
     assert abs(mle["o[1]"] + 1) < 1e-3 and abs(mle["o[2]"] - 1) < 1e-3
     assert abs(mle.lp + 2) < 1e-6, mle.lp
@@ -1545,7 +1545,7 @@ def test_optimize_with_and_without_the_jacobian():
     assert abs((lp - mle.lp) - want) < 1e-12, (lp, mle.lp, want)
 
     a = (1 + math.sqrt(3)) / 2
-    mode = m.optimize(seed=2)
+    mode = m.optimize(seed=2, jacobian=True)
     assert abs(mode["sigma"] - 1.5) < 1e-3, mode["sigma"]
     assert abs(mode["o[1]"] + a) < 1e-3 and abs(mode["o[2]"] - a) < 1e-3
     # The compiled program without the Jacobian is kept: a second run
@@ -1557,7 +1557,7 @@ def test_optimize_with_and_without_the_jacobian():
     plain = stanli.Model(
         stan_code="parameters { real x; } model { x ~ normal(3, 1); }")
     assert (plain.optimize(seed=1, jacobian=False).unconstrained
-            == plain.optimize(seed=1).unconstrained).all()
+            == plain.optimize(seed=1, jacobian=True).unconstrained).all()
 
 
 def test_jacobian_statements_under_a_parameter_branch():
@@ -1575,7 +1575,7 @@ def test_jacobian_statements_under_a_parameter_branch():
           }
         }
         model { s ~ gamma(3, 2); }""")
-    mle = m.optimize(seed=4, jacobian=False)
+    mle = m.optimize(seed=4)
     assert abs(mle["s"] - 1) < 1e-3, mle["s"]
     assert abs(mle.lp + 2) < 1e-6, mle.lp
     lp, _ = m.log_prob_grad(mle.unconstrained)
@@ -1584,7 +1584,7 @@ def test_jacobian_statements_under_a_parameter_branch():
     for u in (-1.0, 1.0):
         lp, _ = m.log_prob_grad(np.array([u]))
         assert abs(lp - (2 * u - 2 * math.exp(u)) - u) < 1e-12, (u, lp)
-    mode = m.optimize(seed=4)
+    mode = m.optimize(seed=4, jacobian=True)
     assert abs(mode["s"] - 1.5) < 1e-3, mode["s"]
     assert abs(mode.lp - (3 * math.log(1.5) - 3)) < 1e-6, mode.lp
 
@@ -1596,10 +1596,10 @@ def test_target_without_the_jacobian():
     m = stanli.Model(stan_code="""
         parameters { real<lower=0> s; }
         model { real t = target(); s ~ gamma(3, 2); target += t; }""")
-    mle = m.optimize(seed=5, jacobian=False)
+    mle = m.optimize(seed=5)
     assert abs(mle["s"] - 1) < 1e-3, mle["s"]
     assert abs(mle.lp + 2) < 1e-6, mle.lp
-    mode = m.optimize(seed=5)
+    mode = m.optimize(seed=5, jacobian=True)
     assert abs(mode["s"] - 2) < 1e-3, mode["s"]
     assert abs(mode.lp - (4 * math.log(2) - 4)) < 1e-6, mode.lp
 
@@ -1630,8 +1630,8 @@ def test_reduce_sum_without_the_jacobian():
         assert models[1].reduce_sum_count == 1, models[1].reduce_sum_fallbacks
     results = []
     for m in models:
-        mle = m.optimize(seed=6, jacobian=False)
-        mode = m.optimize(seed=6)
+        mle = m.optimize(seed=6)
+        mode = m.optimize(seed=6, jacobian=True)
         want = math.sqrt(s / len(y))
         assert abs(mle["sigma"] - want) < 1e-3, (mle["sigma"], want)
         want = math.sqrt(s / (len(y) - 10000))

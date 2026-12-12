@@ -598,7 +598,7 @@ test_that("summary and diagnostics read the fit's draws", {
 test_that("optimize finds a mode the sampler can start from", {
   skip_without_runtime()
   m <- es_model()
-  o <- optimize_model(m, seed = 1)
+  o <- optimize_model(m, seed = 1, jacobian = TRUE)
   expect_length(o$unconstrained, m$n_unconstrained)
   # The reported lp must be the model's lp there, not the objective the
   # optimizer minimizes.

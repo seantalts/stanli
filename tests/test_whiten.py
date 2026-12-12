@@ -308,7 +308,7 @@ def test_invalid_factors_are_rejected():
 
 
 def laplace_factor(inner):
-    mode = inner.optimize(seed=3)
+    mode = inner.optimize(seed=3, jacobian=True)
     q_hat = np.array(mode.unconstrained)
     _, _, h = inner.log_prob_hessian(q_hat)
     w, v = np.linalg.eigh(-(h + h.T) / 2)

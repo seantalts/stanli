@@ -48,7 +48,7 @@ test_that("optimize_model finds the optimum with and without the Jacobian", {
   skip_without_runtime()
   model <- stanli_model(code = jacobian_code)
   a <- (1 + sqrt(3)) / 2
-  mle <- optimize_model(model, seed = 2, jacobian = FALSE)
+  mle <- optimize_model(model, seed = 2)
   expect_false(mle$jacobian)
   expect_equal(unname(mle$values[c("sigma", "o[1]", "o[2]", "s2")]),
                c(1, -1, 1, 1), tolerance = 1e-3)
@@ -60,7 +60,7 @@ test_that("optimize_model finds the optimum with and without the Jacobian", {
                  log(mle$values[["o[2]"]] - mle$values[["o[1]"]]),
                tolerance = 1e-12)
 
-  map <- optimize_model(model, seed = 2)
+  map <- optimize_model(model, seed = 2, jacobian = TRUE)
   expect_true(map$jacobian)
   expect_equal(unname(map$values[c("sigma", "o[1]", "o[2]")]), c(1.5, -a, a),
                tolerance = 1e-3)
@@ -78,7 +78,7 @@ test_that("laplace_model expands the density with or without the Jacobian", {
     expect_equal(stats::var(log(fit$draws[, 1L, "sigma"])), want,
                  tolerance = 5 * sqrt(2 / 4000))
   }
-  mle <- optimize_model(model, seed = 2, jacobian = FALSE)
+  mle <- optimize_model(model, seed = 2)
   expect_error(laplace_model(model, mode = mle), "jacobian = FALSE")
   expect_identical(dim(laplace_model(model, mode = mle, jacobian = FALSE,
                                      draws = 5)$draws), c(5L, 1L, 4L))
@@ -95,7 +95,7 @@ test_that("laplace_model draws from the normal approximation at the mode", {
   expect_false(identical(laplace_model(model, seed = 12, draws = 200)$draws,
                          fit$draws))
   # a mode from optimize_model(), or a bare unconstrained point
-  mode <- optimize_model(model, seed = 3)
+  mode <- optimize_model(model, seed = 3, jacobian = TRUE)
   from_list <- laplace_model(model, seed = 11, draws = 50, mode = mode)
   from_point <- laplace_model(model, seed = 11, draws = 50,
                               mode = mode$unconstrained)

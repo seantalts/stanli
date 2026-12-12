@@ -2037,7 +2037,7 @@ class Model:
         return found
 
     @_one_call_at_a_time
-    def optimize(self, *, seed=None, iter=2000, jacobian=True, init=None,
+    def optimize(self, *, seed=None, iter=2000, jacobian=False, init=None,
                  init_radius=2.0):
         """The mode by L-BFGS -- the same optimizer CmdStan's `optimize` runs.
 
@@ -2046,14 +2046,14 @@ class Model:
         unconstrained point and lp attached. `.unconstrained` is what
         `sample(inits=...)` takes.
 
-        `jacobian=True` (the default here) returns the posterior mode of
-        the unconstrained parameters, the point that Laplace and
-        Pathfinder start from. `jacobian=False` leaves out the Jacobian of
-        the change of variables and returns the penalized maximum
-        likelihood, which is CmdStan's and cmdstanpy's default. The two
-        differ for any constrained parameter. The first `jacobian=False`
-        call compiles the model's log density again without the Jacobian
-        terms, once per model, when the model has any.
+        `jacobian=False` (the default, matching CmdStan and cmdstanpy)
+        leaves out the Jacobian of the change of variables and returns
+        the penalized maximum likelihood. `jacobian=True` returns the
+        posterior mode of the unconstrained parameters, the point that
+        Laplace and Pathfinder start from. The two differ for any
+        constrained parameter. The first `jacobian=False` call compiles
+        the model's log density again without the Jacobian terms, once
+        per model, when the model has any.
         """
         opts = _OptimizeOpts()
         _lib.stanli_optimize_opts_init(ctypes.byref(opts))

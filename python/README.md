@@ -258,7 +258,8 @@ fit["theta[1]"]                     # one column, chains concatenated
 fit["lp__"]                         # sampler columns by name too
 fit.summary(); fit.diagnose(); fit.to_arviz()
 
-r = model.optimize(seed=None, iter=2000, init=None, init_radius=2.0)
+r = model.optimize(seed=None, iter=2000, jacobian=False, init=None,
+                   init_radius=2.0)
 
 f = stanli.Function("name", stan_file="functions.stan")
 mir = stanli.stan_to_mir(src, include_paths=None)
@@ -293,11 +294,11 @@ wheel embedded the compiler shipped a `stanli-compile.exe` helper instead.
 
 ## Limits
 
-- `optimize()` defaults to `jacobian=True`, the posterior mode of the
-  unconstrained parameters. CmdStan and cmdstanpy default to
-  `jacobian=False`, the penalized maximum likelihood; pass it to get that.
-  The first such call compiles the model's log density again without the
-  Jacobian terms.
+- `optimize()` defaults to `jacobian=False`, the penalized maximum
+  likelihood (matching CmdStan and cmdstanpy); pass `jacobian=True` for
+  the posterior mode of the unconstrained parameters. The first
+  `jacobian=False` call compiles the model's log density again without
+  the Jacobian terms.
 - Standalone Pathfinder, ADVI, Laplace and fixed-parameter sampling are in the
   R package only.
 - Standalone generated quantities over an earlier fit's draws are not
