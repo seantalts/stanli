@@ -510,5 +510,70 @@ int main() {
     stan::math::recover_memory();
   }
 
+  // Exhaustive Stan Math var oracle comparison for closed-form
+  // OP_LOG_INV_LOGIT_DIFF backward across all edge cases (a == b, a < b,
+  // a > b, +/-750, +/-inf, NaN, active lhs/rhs/both, and broadcast shapes).
+  {
+    auto expect_same = [](const std::string& label, double got, double want) {
+      if (std::isnan(got) && std::isnan(want)) return;
+      if (got == 0.0 && want == 0.0) return;
+      expect_eq(label, got, want);
+    };
+    const double inf = std::numeric_limits<double>::infinity();
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<double> edges = {-inf,  -750.0, -50.0, -2.0, -1e-8, 0.0,
+                                       1e-8,  2.0,    50.0,  750.0, inf,  qnan};
+    for (double av : edges) {
+      for (double bv : edges) {
+        for (int mask = 1; mask <= 3; ++mask) {
+          const bool act_a = (mask & 1) != 0;
+          const bool act_b = (mask & 2) != 0;
+          auto r = stanli::testutil::run_op_sum(
+              OP_LOG_INV_LOGIT_DIFF, 1, {{av}, {bv}}, {act_a, act_b});
+          var va = av, vb = bv;
+          var lp = (act_a && act_b)
+                       ? stan::math::log_inv_logit_diff(va, vb)
+                       : (act_a ? stan::math::log_inv_logit_diff(va, bv)
+                                : stan::math::log_inv_logit_diff(av, vb));
+          lp.grad();
+          const std::string tag = "log_inv_logit_diff(" + std::to_string(av) +
+                                  "," + std::to_string(bv) + ") m=" +
+                                  std::to_string(mask);
+          expect_same(tag + " val", r.value, lp.val());
+          size_t gi = 0;
+          if (act_a) expect_same(tag + " ga", r.grad[gi++], va.adj());
+          if (act_b) expect_same(tag + " gb", r.grad[gi++], vb.adj());
+          stan::math::recover_memory();
+        }
+      }
+    }
+    // Broadcast scalar-vs-vector and vector-vs-scalar shapes
+    const std::vector<double> va_vec = {3.5, 0.2, -1.5, 10.0, 0.0, -750.0};
+    const std::vector<double> vb_vec = {1.2, -0.5, -3.0, 9.9, 0.0, -751.0};
+    for (int shape = 0; shape < 3; ++shape) {
+      const std::vector<double> lhs = (shape == 1) ? std::vector<double>{2.5} : va_vec;
+      const std::vector<double> rhs = (shape == 2) ? std::vector<double>{-1.0} : vb_vec;
+      const int64_t n = static_cast<int64_t>(va_vec.size());
+      auto r = stanli::testutil::run_op_sum(OP_LOG_INV_LOGIT_DIFF, n,
+                                            {lhs, rhs}, {true, true});
+      std::vector<var> a_vars(lhs.begin(), lhs.end());
+      std::vector<var> b_vars(rhs.begin(), rhs.end());
+      var lp = 0.0;
+      for (int64_t i = 0; i < n; ++i)
+        lp += stan::math::log_inv_logit_diff(
+            a_vars[lhs.size() == 1 ? 0 : (size_t)i],
+            b_vars[rhs.size() == 1 ? 0 : (size_t)i]);
+      lp.grad();
+      const std::string tag = "log_inv_logit_diff bcast=" + std::to_string(shape);
+      expect_same(tag + " val", r.value, lp.val());
+      size_t gi = 0;
+      for (size_t i = 0; i < a_vars.size(); ++i)
+        expect_same(tag + " ga" + std::to_string(i), r.grad[gi++], a_vars[i].adj());
+      for (size_t i = 0; i < b_vars.size(); ++i)
+        expect_same(tag + " gb" + std::to_string(i), r.grad[gi++], b_vars[i].adj());
+      stan::math::recover_memory();
+    }
+  }
+
   return finish("test_scalar_binary");
 }
