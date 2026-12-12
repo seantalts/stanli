@@ -955,7 +955,8 @@ class CacheBudgetTest(unittest.TestCase):
     of the run that saved it, and an entry under a branch or tag ref is
     readable only by later runs on that same ref."""
 
-    # Entries of these families are 100 MB to 1.3 GB.
+    # Compiler caches and toolchain downloads. Most entries are 50 MB to
+    # 1.3 GB, and a branch run that misses saves a new one.
     LARGE = ("ccache-", "cargo-target-", "emsdk-", "stanc-toolchain-",
              "stanc-dune-", "windows-opam-", "windows-embed-v",
              "windows-dev-ccache-", "conformance-deps-")
