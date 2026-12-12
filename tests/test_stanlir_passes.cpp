@@ -14176,6 +14176,144 @@ void test_trackb_compiler_perf() {
   }
 }
 
+void test_poisson_o1_fold() {
+  const double pos_inf = std::numeric_limits<double>::infinity();
+  const double neg_inf = -pos_inf;
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double dbl_max = std::numeric_limits<double>::max();
+
+  auto run_full_stdlib_pipeline = [](Prog& p) {
+    PassOptions po;
+    int64_t hoist_bytes = 0, hoist_ops = 0;
+    const int n_in = pass_inline_stdlib_densities(p.m, p.fn, po);
+    expect_true("poisson_o1_fold inlined stdlib density", n_in > 0);
+    pass_loop_data_hoist_and_spec(p.m, p.fn, po, nullptr, &hoist_bytes,
+                                  &hoist_ops);
+    pass_const_fold_and_licm(p.m, p.fn, po);
+    pass_dce_and_cleanup(p.m, p.fn);
+    if (pass_partition_data_select_loops(p.m, p.fn, po) > 0) {
+      pass_cse(p.m, p.fn, po);
+      pass_dce_and_cleanup(p.m, p.fn);
+    }
+    pass_fold_loop_target_terms(p.m, p.fn, po, nullptr, &hoist_ops);
+    pass_dce_and_cleanup(p.m, p.fn);
+    pass_guard_inv_target_loops(p.m, p.fn);
+    pass_dce_and_cleanup(p.m, p.fn);
+  };
+
+  auto count_bool_or_loops = [](const Prog& p) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : p.m.region(r).ops) {
+        const stanli::ir::Op op = p.m.op(oi);
+        if (op.kind == OpKind::For && op.n_out == 1 &&
+            p.m.type(p.m.out(op, 0)).elem == Elem::I1)
+          ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(p.m.functions[p.fn].body);
+    return n;
+  };
+
+  auto make_pois = [](uint16_t opcode, const std::vector<int32_t>& ys,
+                      bool propto) {
+    return build([&](Builder& b) {
+      ValueId rate = b.param(Type::scalar());
+      KernelSite site;
+      if (!bind_kernel_site(opcode, DensityMode{1, false, propto}.byte(), {1},
+                            1, ys, nullptr, &site))
+        throw std::runtime_error("no poisson kernel");
+      site.adjoint_mask = 1;
+      ValueId lp = b.call_kernel(b.add_site(std::move(site)), {rate},
+                                 {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+  };
+
+  // 1) poisson_lpmf with mixed zeros & nonzeros, all-zero, and all-nonzero y.
+  for (const auto& [label, ys, propto] :
+       std::vector<std::tuple<std::string, std::vector<int32_t>, bool>>{
+           {"poisson_mixed_propto", {0, 1, 2, 0, 5, 3, 0, 4}, true},
+           {"poisson_mixed_full", {0, 1, 2, 0, 5, 3, 0, 4}, false},
+           {"poisson_all_zero", {0, 0, 0, 0, 0, 0}, true},
+           {"poisson_all_nonzero", {1, 2, 3, 4, 5, 6}, true},
+           {"poisson_large_y_full", {1000, 1000, 1000, 1000}, false},
+       }) {
+    Prog base = make_pois(OP_POISSON_LPMF, ys, propto);
+    Prog opt = base;
+    run_full_stdlib_pipeline(opt);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          ("test_poisson_o1_" + label).c_str());
+    // OOS boolean Or-reduction loop must be completely collapsed to O(1).
+    expect_count(label + " 0 boolean Or loops", count_bool_or_loops(opt), 0);
+    // Only the cold overflow fallback For loop (for -lambda) remains.
+    expect_true(label + " at most 1 cold For loop",
+                count(opt, OpKind::For) <= 1);
+    check_parity(
+        label + " parity", base, opt,
+        {{0.25}, {1.5}, {4.0}, {1000.0}, {0.0}, {pos_inf}, {-1.0}, {qnan}},
+        1e-11);
+    check_parity(label + " jit bits", opt, opt,
+                 {{0.25}, {1.5}, {4.0}, {0.0}, {pos_inf}}, 0.0, true);
+  }
+
+  // 2) poisson_log_lpmf with mixed zeros & nonzeros and all-zero y.
+  for (const auto& [label, ys] :
+       std::vector<std::pair<std::string, std::vector<int32_t>>>{
+           {"poisson_log_mixed", {0, 1, 2, 0, 5, 3}},
+           {"poisson_log_all_zero", {0, 0, 0, 0}},
+       }) {
+    Prog base = make_pois(OP_POISSON_LOG_LPMF, ys, true);
+    Prog opt = base;
+    run_full_stdlib_pipeline(opt);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          ("test_poisson_o1_" + label).c_str());
+    expect_count(label + " 0 boolean Or loops", count_bool_or_loops(opt), 0);
+    check_parity(label + " parity", base, opt,
+                 {{-2.0}, {0.0}, {2.5}, {neg_inf}, {pos_inf}, {qnan}}, 1e-11);
+    check_parity(label + " jit bits", opt, opt,
+                 {{-2.0}, {0.0}, {2.5}, {neg_inf}, {pos_inf}}, 0.0, true);
+  }
+
+  // 3) pass_guard_inv_target_loops: O(1) hot path + exact overflow fallback
+  //    at DBL_MAX / 2^970 / Inf / NaN.
+  {
+    constexpr int N = 16;
+    Prog base = build([&](Builder& b) {
+      ValueId p = b.param(Type::vec(2));
+      ValueId init_lp = b.extract(p, {i32(b, 0)});
+      ValueId x = b.extract(p, {i32(b, 1)});
+      b.target_add(init_lp);
+      b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                 [&](ValueId, const std::vector<ValueId>&) {
+                   b.target_add(b.unary(UnaryOp::Neg, x));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog opt = base;
+    expect_true("guard_inv_target_loops fires once",
+                pass_guard_inv_target_loops(opt.m, opt.fn) == 1);
+    // Idempotent: second call must not re-guard the cold fallback loop.
+    expect_true("guard_inv_target_loops is idempotent",
+                pass_guard_inv_target_loops(opt.m, opt.fn) == 0);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "test_guard_inv_target_loops");
+    const double mid_step = std::ldexp(1.0, 970) / 4.0;
+    check_parity("guard_inv_target_loops parity", base, opt,
+                 {{0.0, 1.5},
+                  {10.0, 0.0},
+                  {dbl_max, -mid_step},
+                  {dbl_max, 0.1 * dbl_max},
+                  {0.0, pos_inf},
+                  {0.0, neg_inf},
+                  {0.0, qnan}},
+                 1e-12);
+    check_parity("guard_inv_target_loops jit bits", opt, opt,
+                 {{0.0, 1.5}, {dbl_max, -mid_step}}, 0.0, true);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -14279,6 +14417,7 @@ int main() {
        test_inline_value_returning_vec_stdlib},
       {"grad_densities_codex_r1", test_grad_densities_codex_r1},
       {"trackb_compiler_perf", test_trackb_compiler_perf},
+      {"poisson_o1_fold", test_poisson_o1_fold},
   };
   for (const auto& c : cases) {
     const int before = failures;

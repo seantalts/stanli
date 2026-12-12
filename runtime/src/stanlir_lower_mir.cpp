@@ -8731,10 +8731,10 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
                                       &hoist_eval_ops) > 0) {
       stage("loop_data_hoist_and_spec_post_stdlib");
-      pass_const_fold_and_licm(m, fn, opt);
-      pass_dce_and_cleanup(m, fn);
-      stage("licm_post_stdlib_hoist");
     }
+    pass_const_fold_and_licm(m, fn, opt);
+    pass_dce_and_cleanup(m, fn);
+    stage("licm_post_stdlib_hoist");
     if (pass_partition_data_select_loops(m, fn, opt) > 0) {
       stage("partition_data_select_loops");
       pass_cse(m, fn, opt);
@@ -8755,6 +8755,10 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
       stage("fold_loop_target_terms_post_stdlib");
       pass_dce_and_cleanup(m, fn);
     }
+  }
+  if (pass_guard_inv_target_loops(m, fn) > 0) {
+    stage("guard_inv_target_loops");
+    pass_dce_and_cleanup(m, fn);
   }
   if (pass_hoist_loop_inv_div(m, fn) > 0) {
     stage("hoist_loop_inv_div");

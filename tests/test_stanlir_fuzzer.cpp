@@ -276,11 +276,10 @@ void run_full_optimization_pipeline(Module& m, uint32_t fn,
   stats.stdlib_inlined += n_inlined;
   int n_part = 0;
   if (n_inlined > 0) {
-    if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
-                                      &hoist_eval_ops) > 0) {
-      pass_const_fold_and_licm(m, fn, opt);
-      pass_dce_and_cleanup(m, fn);
-    }
+    pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
+                                  &hoist_eval_ops);
+    pass_const_fold_and_licm(m, fn, opt);
+    pass_dce_and_cleanup(m, fn);
     n_part = pass_partition_data_select_loops(m, fn, opt);
     stats.loops_partitioned += n_part;
     if (n_part > 0) {
@@ -300,6 +299,9 @@ void run_full_optimization_pipeline(Module& m, uint32_t fn,
         pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops);
     stats.target_terms_folded += n_fold2;
     if (n_fold2 > 0) pass_dce_and_cleanup(m, fn);
+  }
+  if (pass_guard_inv_target_loops(m, fn) > 0) {
+    pass_dce_and_cleanup(m, fn);
   }
   const int n_hoist = pass_hoist_unary_past_gather(m, fn);
   stats.unary_hoisted += n_hoist;
