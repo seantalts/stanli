@@ -1203,6 +1203,7 @@ class Lowerer {
   // Runtime Ifs being lowered.
   int runtime_ifs_ = 0;
   int inline_depth_ = 0;
+  std::vector<std::string> active_udfs_;
   // Whether one more inlined call would recurse past kInlineDepthMax or
   // need more stack than this thread has (nesting_limit: each level holds
   // tens of kilobytes until its body is lowered).
@@ -1211,6 +1212,17 @@ class Lowerer {
     return (size_t)inline_depth_ >=
                std::max(functions, (size_t)kInlineDepthMax) ||
            (unsigned)inline_depth_ >= nesting_limit();
+  }
+  bool is_active_udf(const std::string& name) const {
+    return std::find(active_udfs_.begin(), active_udfs_.end(), name) !=
+           active_udfs_.end();
+  }
+  void check_inline_depth(const mir::FunDef& f) const {
+    if (!inline_too_deep()) return;
+    if (is_active_udf(f.name))
+      refuse("recursive user-defined function '" + f.name +
+             "' is not supported");
+    refuse("function inlining too deep");
   }
 
   // A rolled loop of a whole model whose body refuses is unrolled where it
@@ -1239,6 +1251,7 @@ class Lowerer {
     size_t columns = 0, column_info = 0, ins = 0, rolled = 0;
     RegionId reject_region;
     int inline_depth = 0;
+    std::vector<std::string> active_udfs;
     bool track_target = false, compensate_next_loop = false;
     bool roll_next_loop = false, iter_terms = false, prebinding = false;
     // The refusal state (t_*) at the loop.
@@ -1445,6 +1458,15 @@ struct RuntimeIfGuard {
   int& depth;
   explicit RuntimeIfGuard(int& d) : depth(d) { ++depth; }
   ~RuntimeIfGuard() { --depth; }
+};
+
+struct ActiveUdfGuard {
+  std::vector<std::string>& stack;
+  ActiveUdfGuard(std::vector<std::string>& s, const std::string& name)
+      : stack(s) {
+    stack.push_back(name);
+  }
+  ~ActiveUdfGuard() { stack.pop_back(); }
 };
 }  // namespace
 
@@ -2066,6 +2088,7 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.rolled = rolled_.size();
   at.reject_region = reject_region_;
   at.inline_depth = inline_depth_;
+  at.active_udfs = active_udfs_;
   at.track_target = track_target_;
   at.compensate_next_loop = compensate_next_loop_;
   at.roll_next_loop = roll_next_loop_;
@@ -2116,6 +2139,7 @@ void Lowerer::restore_snapshot(LoopSnapshot& at) {
   rolled_.resize(at.rolled);
   reject_region_ = at.reject_region;
   inline_depth_ = at.inline_depth;
+  active_udfs_ = std::move(at.active_udfs);
   track_target_ = at.track_target;
   compensate_next_loop_ = at.compensate_next_loop;
   roll_next_loop_ = at.roll_next_loop;
@@ -4726,7 +4750,7 @@ Val Lowerer::reduce_sum(const mir::Expr& e) {
     return *chunked;
   args[1] = known_scalar(1, true);
   args[2] = known_scalar((double)n, true);
-  if (inline_too_deep()) refuse("function inlining too deep");
+  check_inline_depth(f);
   ++inline_depth_;
   const size_t first_op = m_.num_ops();
   const std::optional<Val> out = function_body(f, args, vars, propto);
@@ -5027,7 +5051,7 @@ Val Lowerer::map_rect(const mir::Expr& e) {
     std::vector<long> row(ints.kv.begin() + job * int_width,
                           ints.kv.begin() + (job + 1) * int_width);
     args.push_back(known_int_array(row, {int_width}));
-    if (inline_too_deep()) refuse("function inlining too deep");
+    check_inline_depth(f);
     ++inline_depth_;
     const std::optional<Val> out = function_body(
         f, args, {shared_var, jobs_var, false, false}, frame().propto);
@@ -6237,7 +6261,7 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
                        bool void_call) {
   if (f.arg_names.size() != e.args.size())
     refuse("call of " + f.name + " with the wrong number of arguments");
-  if (inline_too_deep()) refuse("function inlining too deep");
+  check_inline_depth(f);
   std::vector<Val> args;
   std::vector<bool> vars;
   std::map<std::string, mir::Expr> formal_exprs;
@@ -6268,6 +6292,7 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
                                           const std::vector<Val>& args,
                                           const std::vector<bool>& arg_var,
                                           bool propto, const Val* result) {
+  ActiveUdfGuard active_udf(active_udfs_, f.name);
   Frame fr;
   fr.scope_base = scopes_.size();
   fr.typed = true;

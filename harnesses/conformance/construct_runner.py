@@ -125,6 +125,26 @@ def _construction_outcome(case: ConstructCase,
         return dataclasses.replace(
             comparison, details={**common, **dict(comparison.details)})
 
+    if case.oracle_gate == "compile_refusal":
+        if not stanli_accepted:
+            message = str(stanli.get("message", "unknown rejection"))
+            if (case.expected_refusal is not None
+                    and case.expected_refusal not in message):
+                return OutcomeComparison(
+                    ResultStatus.MISMATCH,
+                    f"stanli refused during compile/construction, but message "
+                    f"{message!r} did not match expected refusal "
+                    f"{case.expected_refusal!r}.",
+                    common)
+            return OutcomeComparison(
+                ResultStatus.VERIFIED,
+                f"stanli reported the expected compile refusal: {message}",
+                common)
+        return OutcomeComparison(
+            ResultStatus.MISMATCH,
+            "stanli accepted a cataloged compile_refusal case.",
+            common)
+
     if not stanli_accepted:
         # A construction-time refusal is a coverage gap whatever the catalog
         # expected of the accepted case. stanli said no, loudly, at compile

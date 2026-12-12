@@ -275,9 +275,9 @@ return_kind = "tuple"
         import types
         from conformance.scalar_runner import _gate as scalar_gate
         policy = load_policy(DEFAULT_POLICY)
-        normal = parse_signature("normal_lpdf(real, real, real) => real")
+        ordinary = parse_signature("sin(real) => real")
         case = types.SimpleNamespace(spec=types.SimpleNamespace(
-            signature=normal))
+            signature=ordinary))
         gate = scalar_gate(policy, case)
         self.assertEqual(gate.max_ulp, 10)
         self.assertTrue(compare_numeric(1.0, 1.0 + 10 * 2.0 ** -52,
@@ -288,10 +288,24 @@ return_kind = "tuple"
     def test_numeric_gate_is_narrow(self):
         policy = load_policy(DEFAULT_POLICY)
         ode = parse_signature("ode_rk45(real, real) => real")
+        ordinary = parse_signature("sin(real) => real")
         normal = parse_signature("normal_lpdf(real, real, real) => real")
+        exp_mod_cdf = parse_signature(
+            "exp_mod_normal_cdf(real, real, real, real) => real")
+        beta = parse_signature("beta_lpdf(real, real, real) => real")
+        nb2 = parse_signature("neg_binomial_2_lpmf(int, real, real) => real")
         # O(rtol) discretization error each side; see the policy comment.
         self.assertEqual(policy.numeric_gate_for(ode).rel_tol, 1e-6)
-        self.assertIsNone(policy.numeric_gate_for(normal))
+        self.assertIsNone(policy.numeric_gate_for(ordinary))
+        self.assertEqual(policy.numeric_gate_for(normal).id,
+                         "stdlib-density-instantiation-drift")
+        self.assertEqual(policy.numeric_gate_for(normal).rel_tol, 1e-12)
+        self.assertEqual(policy.numeric_gate_for(exp_mod_cdf).id,
+                         "stdlib-density-instantiation-drift")
+        self.assertEqual(policy.numeric_gate_for(beta).id,
+                         "beta-probe-cancellation")
+        self.assertEqual(policy.numeric_gate_for(nb2).id,
+                         "neg-binomial-2-mu-partial-cancellation")
         wiener = parse_signature(
             "wiener_lpdf(real, real, real, real, real) => real")
         self.assertEqual(policy.numeric_gate_for(wiener).rel_tol, 1e-12)
@@ -342,6 +356,33 @@ class ConstructCatalogTests(unittest.TestCase):
         # the evaluation comparison instead.
         self.assertEqual(outcome.status, ResultStatus.UNEXPECTED_UNSUPPORTED)
         self.assertIn("cataloged evaluation phase", outcome.reason)
+
+    def test_compile_refusal_verifies_expected_recursion_message(self):
+        catalog = load_construct_catalog(DEFAULT_CONSTRUCTS, REPO)
+        case = next(case for case in catalog.cases
+                    if case.id == "udf.recursion-classification")
+        self.assertEqual(case.oracle_gate, "compile_refusal")
+        self.assertFalse(case.expected_accept)
+        self.assertEqual(case.expected_phase, "compile")
+        self.assertIn("recursive user-defined function 'recursive_value'",
+                      case.expected_refusal or "")
+        reference = {"accepted": True, "parameter_count": 1,
+                     "parameter_names": ["theta"]}
+        good = _construction_outcome(
+            case, reference,
+            {"accepted": False, "phase": "construction",
+             "message": "recursive user-defined function 'recursive_value' is not supported"})
+        self.assertEqual(good.status, ResultStatus.VERIFIED)
+        wrong_msg = _construction_outcome(
+            case, reference,
+            {"accepted": False, "phase": "construction",
+             "message": "function inlining too deep"})
+        self.assertEqual(wrong_msg.status, ResultStatus.MISMATCH)
+        accepted = _construction_outcome(
+            case, reference,
+            {"accepted": True, "parameter_count": 1,
+             "parameter_names": ["theta"]})
+        self.assertEqual(accepted.status, ResultStatus.MISMATCH)
 
     def test_divergent_points_accept_only_their_recorded_mismatch(self):
         catalog = load_construct_catalog(DEFAULT_CONSTRUCTS, REPO)

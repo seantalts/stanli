@@ -9506,6 +9506,176 @@ int main() {
               std::memcmp(gi, gi2, 3 * sizeof(double)) == 0,
           "block_inline_fwdbwd: repeatable lp and grad bits");
   }
+  // Recursive UDF refusal (stanli-r9k): unbounded direct and mutual recursion
+  // must emit an explicit refusal naming the recursive UDF instead of
+  // "function inlining too deep", while bounded compile-time recursion
+  // (rec(40, mu)) must continue to unfold and evaluate accurately.
+  {
+    namespace pw = stanli::portable_writer;
+    const mir::UnsizedView kReal = pw::view(mir::UnsizedLeaf::Real);
+    const mir::UnsizedView kInt = pw::view(mir::UnsizedLeaf::Int);
+
+    auto param_var = [&](const std::string& name) {
+      mir::Expr e = pw::var(name, kReal);
+      e.data_only = false;
+      return e;
+    };
+    auto user_fn_call = [&](const std::string& name,
+                            std::vector<mir::Expr> args) {
+      return pw::call(name, kReal, std::move(args), mir::Expr::Lib::UserDefined);
+    };
+    auto return_stmt = [&](mir::Expr value) {
+      mir::Stmt st;
+      st.kind = mir::Stmt::Return;
+      st.has_init = true;
+      st.rhs = std::move(value);
+      return st;
+    };
+    auto if_stmt = [&](mir::Expr cond, std::vector<mir::Stmt> then_body) {
+      mir::Stmt st;
+      st.kind = mir::Stmt::IfElse;
+      st.cond = std::move(cond);
+      st.body.push_back(pw::block(std::move(then_body)));
+      return st;
+    };
+    auto target_pe = [&](mir::Expr rhs) {
+      mir::Stmt st;
+      st.kind = mir::Stmt::TargetPE;
+      st.target = std::move(rhs);
+      return st;
+    };
+    auto base_program = [&](const std::string& param_name) {
+      mir::Program prog;
+      mir::Stmt decl;
+      decl.kind = mir::Stmt::Decl;
+      decl.decl_id = param_name;
+      decl.decl_type.base = "SReal";
+      decl.decl_data_only = false;
+      decl.has_init = true;
+      decl.read_transform = mir::Transform{mir::Transform::Identity, {}};
+      prog.log_prob.push_back(std::move(decl));
+      return prog;
+    };
+
+    // 1. Direct recursion on a runtime parameter (mirrors recursion.stan).
+    {
+      mir::Program prog = base_program("theta");
+      mir::FunDef fn;
+      fn.name = "recursive_value";
+      fn.arg_names = {"x"};
+      fn.arg_views = {kReal};
+      fn.arg_data_only = {false};
+      fn.results = {kReal};
+      fn.body.push_back(if_stmt(
+          pw::call("Leq__", kInt, {param_var("x"), pw::lit_real(0.0)}),
+          {return_stmt(pw::lit_real(0.0))}));
+      fn.body.push_back(return_stmt(user_fn_call(
+          "recursive_value",
+          {pw::call("Minus__", kReal, {param_var("x"), pw::lit_real(1.0)})})));
+      prog.fun_defs.push_back(std::move(fn));
+      prog.log_prob.push_back(
+          target_pe(user_fn_call("recursive_value", {param_var("theta")})));
+
+      bool refused_cleanly = false;
+      std::string got_msg;
+      try {
+        (void)compile_model(pw::write_v2(prog), DataMap());
+      } catch (const std::exception& e) {
+        got_msg = e.what();
+        refused_cleanly =
+            got_msg.find(
+                "recursive user-defined function 'recursive_value' is not "
+                "supported") != std::string::npos;
+      }
+      check(refused_cleanly,
+            "direct recursion emits clean explicit refusal (got: " + got_msg +
+                ")");
+    }
+
+    // 2. Mutual recursion (mut_a -> mut_b -> mut_a) on a runtime parameter.
+    {
+      mir::Program prog = base_program("theta");
+      mir::FunDef fa;
+      fa.name = "mut_a";
+      fa.arg_names = {"x"};
+      fa.arg_views = {kReal};
+      fa.arg_data_only = {false};
+      fa.results = {kReal};
+      fa.body.push_back(if_stmt(
+          pw::call("Leq__", kInt, {param_var("x"), pw::lit_real(0.0)}),
+          {return_stmt(pw::lit_real(0.0))}));
+      fa.body.push_back(return_stmt(user_fn_call(
+          "mut_b",
+          {pw::call("Minus__", kReal, {param_var("x"), pw::lit_real(1.0)})})));
+
+      mir::FunDef fb;
+      fb.name = "mut_b";
+      fb.arg_names = {"x"};
+      fb.arg_views = {kReal};
+      fb.arg_data_only = {false};
+      fb.results = {kReal};
+      fb.body.push_back(if_stmt(
+          pw::call("Leq__", kInt, {param_var("x"), pw::lit_real(0.0)}),
+          {return_stmt(pw::lit_real(0.0))}));
+      fb.body.push_back(return_stmt(user_fn_call(
+          "mut_a",
+          {pw::call("Minus__", kReal, {param_var("x"), pw::lit_real(1.0)})})));
+
+      prog.fun_defs.push_back(std::move(fa));
+      prog.fun_defs.push_back(std::move(fb));
+      prog.log_prob.push_back(
+          target_pe(user_fn_call("mut_a", {param_var("theta")})));
+
+      bool refused_cleanly = false;
+      std::string got_msg;
+      try {
+        (void)compile_model(pw::write_v2(prog), DataMap());
+      } catch (const std::exception& e) {
+        got_msg = e.what();
+        refused_cleanly =
+            (got_msg.find("recursive user-defined function 'mut_a' is not "
+                          "supported") != std::string::npos ||
+             got_msg.find("recursive user-defined function 'mut_b' is not "
+                          "supported") != std::string::npos);
+      }
+      check(refused_cleanly,
+            "mutual recursion emits clean explicit refusal (got: " + got_msg +
+                ")");
+    }
+
+    // 3. Bounded compile-time recursion rec(40, mu) must still unfold & run.
+    {
+      mir::Program prog = base_program("mu");
+      mir::FunDef fn;
+      fn.name = "rec";
+      fn.arg_names = {"n", "x"};
+      fn.arg_views = {kInt, kReal};
+      fn.arg_data_only = {true, false};
+      fn.results = {kReal};
+      fn.body.push_back(if_stmt(
+          pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(0)}),
+          {return_stmt(param_var("x"))}));
+      fn.body.push_back(return_stmt(pw::call(
+          "tanh", kReal,
+          {user_fn_call(
+              "rec",
+              {pw::call("Minus__", kInt, {pw::var("n", kInt), pw::lit_int(1)}),
+               param_var("x")})})));
+      prog.fun_defs.push_back(std::move(fn));
+      prog.log_prob.push_back(
+          target_pe(user_fn_call("rec", {pw::lit_int(40), param_var("mu")})));
+
+      CompiledModel cm = compile_model(pw::write_v2(prog), DataMap());
+      Executor ex(std::move(cm.program));
+      ex.params_data()[0] = 0.5;
+      double grad = 0.0;
+      const double lp = ex.gradient(&grad);
+      double want = 0.5;
+      for (int i = 0; i < 40; ++i) want = std::tanh(want);
+      check(std::abs(lp - want) < 1e-12,
+            "bounded compile-time recursion rec(40, mu) matches 40x tanh");
+    }
+  }
   if (failures == 0) std::printf("test_lower OK\n");
   return failures == 0 ? 0 : 1;
 }
