@@ -594,11 +594,15 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     if (m->cm.write_array) m->cm.write_array->require();
     data = stanli::DataMap();
     // Resume records name the posterior they continue: the program text, the
-    // data text, and the construction seed only when transformed data drew
-    // from it (otherwise the seed changes nothing).
+    // data text, the v1 mode byte (always 0 now that --fast-math is removed,
+    // preserved so existing default-mode resume records remain valid), and the
+    // construction seed only when transformed data drew from it (otherwise the
+    // seed changes nothing).
     Fnv1a hash;
     hash.add_string(mir_text);
     hash.add_string(data_json);
+    const unsigned char mode = 0;
+    hash.add(&mode, 1);
     if (m->cm.transformed_data_draws) hash.add(&seed, sizeof seed);
     m->resume_hash = hash.h;
     m->reduce_sum_count = (int)m->cm.reduce_sum_chunks.size();

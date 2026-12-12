@@ -38,7 +38,7 @@ _BIN = pathlib.Path(__file__).parent / "_bin"
 
 # The C ABI this module's ctypes declarations are written against: must
 # equal STANLI_ABI_VERSION in runtime/include/stanli/capi.h.
-_ABI_VERSION = 7
+_ABI_VERSION = 8
 
 # stanli_compiler_message_kind in capi.h.
 _COMPILER_WARNING = 0
@@ -1746,7 +1746,7 @@ class Model:
         """
         mir, stan_code, data_json = self._source
         if mir is None:
-            mir = _compile_stan(stan_code, [], False, self._label)
+            mir = _compile_stan(stan_code, [], self._label)
         if name is None:
             name = (pathlib.Path(self._label).stem if self._label
                     else "stanli_model")

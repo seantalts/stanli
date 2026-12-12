@@ -98,6 +98,12 @@ int main(int argc, char** argv) {
       cfg.save_warmup = true;
       continue;
     }
+    if (k == "--fast-math") {
+      std::fprintf(stderr,
+                   "stanli_run: --fast-math was removed; stanli runs in a "
+                   "single accurate default mode\n");
+      return 2;
+    }
     if (i + 1 >= argc) break;
     const std::string v = argv[++i];
     if (k == "--timings-json") {

@@ -49,7 +49,7 @@ typedef struct stanli_model stanli_model;
  * from the wrong seed with the wrong step size. A binding must compare
  * this against the value it was compiled against before calling
  * anything, and refuse on a mismatch. */
-#define STANLI_ABI_VERSION 7
+#define STANLI_ABI_VERSION 8
 int stanli_abi_version(void);
 
 /* 1 if this build embeds stanc3, else 0. */

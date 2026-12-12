@@ -272,6 +272,11 @@ int main(int argc, char** argv) {
                    "portable MIR from stanli-compile or the embedded "
                    "compiler\n");
       return 2;
+    } else if (a == "--fast-math") {
+      std::fprintf(stderr,
+                   "stanli_check: --fast-math was removed; stanli runs in a "
+                   "single accurate default mode\n");
+      return 2;
     } else if (a == "--stanli-compile" && i + 1 < argc)
       compiler = argv[++i];
     else if (a == "--mir" && i + 1 < argc)

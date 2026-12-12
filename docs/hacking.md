@@ -846,7 +846,7 @@ The runtime's `STANLI_*` environment variables that turn a pass off, force
 an engine, set a tuning limit or print a diagnostic are developer switches,
 read through `debug_env()` in
 [`debug_switch.hpp`](../runtime/include/stanli/debug_switch.hpp). Examples
-are `STANLI_NO_COLLAPSE`, `STANLI_NO_DATA_PRELOAD`,
+are `STANLI_NO_DATA_PRELOAD`,
 `STANLI_NO_ODE_DIRECT_RK`, `STANLI_NO_QUADRATURE_DIRECT`,
 `STANLI_DISABLE_FUSED_GLM`, `STANLI_NO_ACCELERATE`, `STANLI_PARALLEL_WA`,
 `STANLI_DUMP_PASSES`, `STANLI_EXECUTION_REPORT` and `STANLI_PROFILE`. Build and tool
