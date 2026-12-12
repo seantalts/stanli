@@ -1645,22 +1645,15 @@ def main():
                 # raising the cutoff to 96 bloated IR 4.8x (3283 -> 15772 ops/run),
                 # tripled prep time (19.5 -> 57.7 ms), and slowed JIT grad 1.26x.
                 sup = sup_box[0] if sup_box else None
-                emit_scalar = fam["inline_only"] or len(fwd_ops) <= 45
-
-                def has_lbeta_call(ops_list):
-                    for o in ops_list:
-                        if o["kind"] == "CallKernel" and o.get("opc") == "OP_LBETA":
-                            return True
-                        for _, rops in o.get("regions", []):
-                            if has_lbeta_call(rops):
-                                return True
-                    return False
+                emit_scalar = (
+                    fam["name"].endswith(("_lpdf", "_lpmf")) or
+                    len(fwd_ops) <= 45
+                )
 
                 emit_vec = (
-                    (fam["name"].endswith("_lpdf") or
-                     fam["name"].endswith("_lpmf") or
-                     (fam["name"].endswith(("_lcdf", "_lccdf")) and len(fwd_ops) <= 45))
-                    and not has_lbeta_call(fwd_ops)
+                    fam["name"].endswith("_lpdf") or
+                    fam["name"].endswith("_lpmf") or
+                    (fam["name"].endswith(("_lcdf", "_lccdf")) and len(fwd_ops) <= 45)
                 )
                 if emit_scalar or emit_vec:
                     ibody = []

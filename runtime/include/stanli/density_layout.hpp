@@ -201,19 +201,6 @@ inline void append_vectorized_layout(std::vector<int>& idata, int width,
   return v;
 }
 
-// ---- precomputed LPMF normalizers -----------------------------------------
-// Attached to KernelSite::udata by pass_precompute_lpmf_norms for discrete
-// LPMF sites with !DensityMode::propto and valid data-stage integer arguments.
-// per_elem[i] stores the exact double value Stan Math computes for element i
-// (lgamma(n[i] + 1.0) for Poisson, binomial_coefficient_log(N[i], n[i]) for
-// Binomial/Beta-Binomial) and is added per-element so the block summation
-// matches the uncached kernel. Left null whenever any integer argument
-// is out of domain so runtime checks raise Stan Math's exact error.
-struct LpmfNormCache {
-  double sum = 0.0;
-  std::vector<double> per_elem;
-};
-
 struct Kernel;
 struct KernelCtx;
 

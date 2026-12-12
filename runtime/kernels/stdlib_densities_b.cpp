@@ -5,13 +5,16 @@
 namespace stanli {
 namespace stdlib {
 
+#include "../stdlib/gen/beta.inc"
 #include "../stdlib/gen/beta_proportion.inc"
 #include "../stdlib/gen/exp_mod_normal.inc"
+#include "../stdlib/gen/gamma.inc"
 #include "../stdlib/gen/gumbel.inc"
 #include "../stdlib/gen/loglogistic.inc"
 #include "../stdlib/gen/pareto.inc"
 #include "../stdlib/gen/rayleigh.inc"
 #include "../stdlib/gen/skew_normal.inc"
+#include "../stdlib/gen/student_t.inc"
 
 #define STANLI_CHECK_STDLIB(code, fn, n, tier)                        \
   static_assert(stdlib_args(#fn) && stdlib_args(#fn)->count() == n && \

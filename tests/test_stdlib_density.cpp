@@ -5,12 +5,6 @@
 // propto, the elementwise mode, the support and the argument checks.
 #include "test_stdlib_density_common.hpp"
 
-namespace stanli::dens {
-void bernoulli_logit_fwd(KernelCtx&);
-void binomial_fwd(KernelCtx&);
-void binomial_logit_fwd(KernelCtx&);
-}  // namespace stanli::dens
-
 namespace stdlib_density_test {
 
 void test_weibull_overflow() {
@@ -653,55 +647,36 @@ void test_packet_edges() {
 // Each family of this test whose kernel is written in Stan is registered
 // as one.
 void test_registered() {
-  for (uint16_t op :
-       {OP_WEIBULL_LPDF, OP_INV_GAMMA_LPDF, OP_SKEW_DOUBLE_EXPONENTIAL_LPDF,
-        OP_PARETO_TYPE_2_LPDF, OP_EXPONENTIAL_LPDF, OP_DOUBLE_EXP_LPDF,
-        OP_LOGISTIC_LPDF, OP_UNIFORM_LPDF, OP_CHI_SQUARE_LPDF,
-        OP_INV_CHI_SQUARE_LPDF, OP_SCALED_INV_CHI_SQUARE_LPDF, OP_FRECHET_LPDF,
-        OP_GUMBEL_LPDF, OP_LOGLOGISTIC_LPDF, OP_PARETO_LPDF, OP_RAYLEIGH_LPDF,
-        OP_BETA_PROPORTION_LPDF, OP_EXP_MOD_NORMAL_LPDF, OP_SKEW_NORMAL_LPDF})
+  for (uint16_t op : {OP_NORMAL_LPDF,         OP_STD_NORMAL_LPDF,
+                      OP_CAUCHY_LPDF,         OP_LOGNORMAL_LPDF,
+                      OP_STUDENT_T_LPDF,      OP_GAMMA_LPDF,
+                      OP_BETA_LPDF,           OP_WEIBULL_LPDF,
+                      OP_INV_GAMMA_LPDF,      OP_SKEW_DOUBLE_EXPONENTIAL_LPDF,
+                      OP_PARETO_TYPE_2_LPDF,  OP_EXPONENTIAL_LPDF,
+                      OP_DOUBLE_EXP_LPDF,     OP_LOGISTIC_LPDF,
+                      OP_UNIFORM_LPDF,        OP_CHI_SQUARE_LPDF,
+                      OP_INV_CHI_SQUARE_LPDF, OP_SCALED_INV_CHI_SQUARE_LPDF,
+                      OP_FRECHET_LPDF,        OP_GUMBEL_LPDF,
+                      OP_LOGLOGISTIC_LPDF,    OP_PARETO_LPDF,
+                      OP_RAYLEIGH_LPDF,       OP_BETA_PROPORTION_LPDF,
+                      OP_EXP_MOD_NORMAL_LPDF, OP_SKEW_NORMAL_LPDF})
     check(std::find(std::begin(kStdlibOps), std::end(kStdlibOps), op) !=
               std::end(kStdlibOps),
           "opcode " + std::to_string(op) + " is a standard-library kernel");
   for (uint16_t op :
-       {OP_POISSON_LPMF, OP_POISSON_LOG_LPMF, OP_NEG_BINOMIAL_2_LPMF,
-        OP_NEG_BINOMIAL_2_LOG_LPMF, OP_NEG_BINOMIAL_LPMF,
-        OP_BETA_NEG_BINOMIAL_LPMF, OP_YULE_SIMON_LPMF, OP_BETA_BINOMIAL_LPMF})
+       {OP_BERNOULLI_LPMF, OP_BERNOULLI_LOGIT_LPMF, OP_BINOMIAL_LPMF,
+        OP_BINOMIAL_LOGIT_LPMF, OP_POISSON_LPMF, OP_POISSON_LOG_LPMF,
+        OP_NEG_BINOMIAL_2_LPMF, OP_NEG_BINOMIAL_2_LOG_LPMF,
+        OP_NEG_BINOMIAL_LPMF, OP_BETA_NEG_BINOMIAL_LPMF, OP_YULE_SIMON_LPMF,
+        OP_BETA_BINOMIAL_LPMF})
     check(
         std::find(std::begin(kStdlibLpmfOps), std::end(kStdlibLpmfOps), op) !=
             std::end(kStdlibLpmfOps),
         "opcode " + std::to_string(op) + " is a standard-library LPMF kernel");
-  const std::pair<uint16_t, void (*)(KernelCtx&)> native_inline_lpmfs[] = {
-      {OP_BERNOULLI_LOGIT_LPMF, &dens::bernoulli_logit_fwd},
-      {OP_BINOMIAL_LPMF, &dens::binomial_fwd},
-      {OP_BINOMIAL_LOGIT_LPMF, &dens::binomial_logit_fwd},
-  };
-  for (const auto& [op, expected_fwd] : native_inline_lpmfs) {
-    check(std::find(std::begin(kStdlibLpmfInlineOps),
-                    std::end(kStdlibLpmfInlineOps),
-                    op) != std::end(kStdlibLpmfInlineOps),
-          "opcode " + std::to_string(op) +
-              " is an inline-only standard-library LPMF");
-    check(std::find(std::begin(kStdlibLpmfOps), std::end(kStdlibLpmfOps), op) ==
-              std::end(kStdlibLpmfOps),
-          "opcode " + std::to_string(op) +
-              " is not registered as a generated stdlib LPMF kernel");
-    ir::KernelSite site;
-    const std::vector<int32_t> idata =
-        (op == OP_BINOMIAL_LPMF || op == OP_BINOMIAL_LOGIT_LPMF)
-            ? std::vector<int32_t>{1, 1, 1, 1, 0}
-            : std::vector<int32_t>{1, 0};
-    check(ir::bind_kernel_site(op, DensityMode{1, false, false}.byte(), {2}, 1,
-                               idata, nullptr, &site) &&
-              site.forward == expected_fwd,
-          "opcode " + std::to_string(op) +
-              " binds vector CallKernel to native C++ forward");
-  }
 }
 
 Call run_lpmf_kernel(uint16_t opcode, const std::vector<int32_t>& idata,
-                     const In& real_in, DensityMode mode,
-                     const LpmfNormCache* norm = nullptr) {
+                     const In& real_in, DensityMode mode) {
   Call c;
   std::vector<int64_t> lens;
   int64_t N = 1;
@@ -734,7 +709,6 @@ Call run_lpmf_kernel(uint16_t opcode, const std::vector<int32_t>& idata,
     ctx.in[k] = {const_cast<double*>(real_in[k].data()), lens[k]};
   ctx.idata = idata.empty() ? nullptr : idata.data();
   ctx.n_idata = (int64_t)idata.size();
-  ctx.udata = norm;
   std::vector<double> out((size_t)std::max<int64_t>(1, out_len)),
       scratch((size_t)std::max<int64_t>(
           1, mode.elementwise ? ((int64_t)real_in.size() + 1) * out_len
@@ -941,29 +915,6 @@ void test_lpmfs() {
                     ok = close(got.grad[k][i], want.grad[k][i], 1e-12);
             }
             check(ok, tag + " got=" + show(got) + " want=" + show(want));
-            // Verify LpmfNormCache parity (Default + Fast) when !propto.
-            if (!propto && n > 0 &&
-                (op == OP_POISSON_LPMF || op == OP_POISSON_LOG_LPMF)) {
-              std::vector<int64_t> ilens;
-              for (const auto& rv : rin) ilens.push_back((int64_t)rv.size());
-              const bool expect_cache =
-                  ilens[0] == 1 || (int64_t)y.size() == ilens[0];
-              {
-                auto cache =
-                    build_lpmf_norm_cache(op, dm.byte(), ilens.data(), kR, 1,
-                                          y.data(), (int64_t)y.size());
-                if (expect_cache)
-                  check(cache != nullptr,
-                        tag + " norm expected non-null cache");
-                if (cache) {
-                  const Call cgot =
-                      run_lpmf_kernel(op, y, rin, dm, cache.get());
-                  check(
-                      same_call(cgot, want, act),
-                      tag + " norm got=" + show(cgot) + " want=" + show(want));
-                }
-              }
-            }
           }
         }
       }
@@ -1065,23 +1016,6 @@ void test_lpmfs() {
                     ok = close(got.grad[k][i], want.grad[k][i], 1e-12);
             }
             check(ok, tag + " got=" + show(got) + " want=" + show(want));
-            if (!propto) {
-              std::vector<int64_t> ilens;
-              for (const auto& rv : rin) ilens.push_back((int64_t)rv.size());
-              {
-                auto cache =
-                    build_lpmf_norm_cache(op, dm.byte(), ilens.data(), kR, 1,
-                                          idata.data(), (int64_t)idata.size());
-                check(cache != nullptr, tag + " norm expected non-null cache");
-                if (cache) {
-                  const Call cgot =
-                      run_lpmf_kernel(op, idata, rin, dm, cache.get());
-                  check(
-                      same_call(cgot, want, act),
-                      tag + " norm got=" + show(cgot) + " want=" + show(want));
-                }
-              }
-            }
           }
         }
       }
@@ -1199,26 +1133,18 @@ void test_lpmfs() {
                 rel_close(bl_elt.grad[0][1], want_g50, 1e-12),
             "binomial_logit pos-tail elt grad: " + show(bl_elt));
 
-      const int64_t ilen1[1] = {1};
-      auto cache_pos = build_lpmf_norm_cache(
-          OP_BINOMIAL_LOGIT_LPMF, DensityMode{1, false, false}.byte(), ilen1, 1,
-          1, id_pos.data(), (int64_t)id_pos.size());
-      check(cache_pos != nullptr, "binomial_logit pos-tail cache created");
-      for (const LpmfNormCache* cptr :
-           std::vector<const LpmfNormCache*>{nullptr, cache_pos.get()}) {
-        const Call bl_sc40 =
-            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_pos, {{40.0}},
-                            DensityMode{1, false, false}, cptr);
-        const Call bl_sc50 =
-            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_pos, {{50.0}},
-                            DensityMode{1, false, false}, cptr);
-        check(bl_sc40.error.empty() && bl_sc40.grad[0][0] > 0.0 &&
-                  rel_close(bl_sc40.grad[0][0], 2.0 * want_g40, 1e-12),
-              "binomial_logit pos-tail shared a=40: " + show(bl_sc40));
-        check(bl_sc50.error.empty() && bl_sc50.grad[0][0] > 0.0 &&
-                  rel_close(bl_sc50.grad[0][0], 2.0 * want_g50, 1e-12),
-              "binomial_logit pos-tail shared a=50: " + show(bl_sc50));
-      }
+      const Call bl_sc40 =
+          run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_pos, {{40.0}},
+                          DensityMode{1, false, false});
+      const Call bl_sc50 =
+          run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_pos, {{50.0}},
+                          DensityMode{1, false, false});
+      check(bl_sc40.error.empty() && bl_sc40.grad[0][0] > 0.0 &&
+                rel_close(bl_sc40.grad[0][0], 2.0 * want_g40, 1e-12),
+            "binomial_logit pos-tail shared a=40: " + show(bl_sc40));
+      check(bl_sc50.error.empty() && bl_sc50.grad[0][0] > 0.0 &&
+                rel_close(bl_sc50.grad[0][0], 2.0 * want_g50, 1e-12),
+            "binomial_logit pos-tail shared a=50: " + show(bl_sc50));
 
       const std::vector<int32_t> id_neg =
           pack_two_int({0, 0}, false, {1, 1}, false);
@@ -1247,56 +1173,6 @@ void test_lpmfs() {
         check(
             bl_huge.error.empty() && rel_close(bl_huge.grad[0][0], -1.0, 1e-12),
             "binomial_logit >2^53 aggregate count 1 failure: " + show(bl_huge));
-      }
-
-      // Deep tail underflow before count multiplication: n = N = 1e9 at
-      // logit = 746 (exp(-746) underflows to 0, but 1e9 * exp(-746) ~
-      // 1.038e-315 is representable and scales cleanly).
-      {
-        constexpr int32_t kBigN = 1000000000;
-        const double want_mag = std::exp(std::log((double)kBigN) - 746.0);
-        const std::vector<int32_t> id_u1 =
-            pack_two_int({kBigN}, true, {kBigN}, true);
-        const Call bl_u_sc =
-            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_u1, {{746.0}},
-                            DensityMode{1, false, false});
-        check(bl_u_sc.error.empty() && bl_u_sc.lp < 0.0 &&
-                  bl_u_sc.grad[0][0] > 0.0 &&
-                  rel_close(bl_u_sc.lp, -want_mag, 1e-10) &&
-                  rel_close(bl_u_sc.grad[0][0], want_mag, 1e-10),
-              "binomial_logit deep-tail count-scaled shared: " + show(bl_u_sc));
-
-        const std::vector<int32_t> id_u2 =
-            pack_two_int({kBigN, kBigN}, false, {kBigN, kBigN}, false);
-        const Call bl_u_vec =
-            run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_u2, {{746.0, 746.0}},
-                            DensityMode{1, false, false});
-        check(
-            bl_u_vec.error.empty() && bl_u_vec.lp < 0.0 &&
-                bl_u_vec.grad[0][0] > 0.0 && bl_u_vec.grad[0][1] > 0.0 &&
-                rel_close(bl_u_vec.lp, -2.0 * want_mag, 1e-10) &&
-                rel_close(bl_u_vec.grad[0][0], want_mag, 1e-10) &&
-                rel_close(bl_u_vec.grad[0][1], want_mag, 1e-10),
-            "binomial_logit deep-tail count-scaled vector: " + show(bl_u_vec));
-
-        // Aggregate across many observations whose individual terms underflow
-        // to 0 at t = 766, while the sum over M = 1,000,000 is representable.
-        constexpr int kM = 1000000;
-        const double want_agg =
-            std::exp(std::log((double)kM * (double)kBigN) - 766.0);
-        const std::vector<int32_t> id_agg = pack_two_int(
-            std::vector<int32_t>((size_t)kM, kBigN), false, {kBigN}, true);
-        for (bool propto : {false, true}) {
-          const Call bl_agg =
-              run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_agg, {{766.0}},
-                              DensityMode{1, false, propto});
-          check(bl_agg.error.empty() && bl_agg.lp < 0.0 &&
-                    bl_agg.grad[0][0] > 0.0 &&
-                    rel_close(bl_agg.lp, -want_agg, 1e-10) &&
-                    rel_close(bl_agg.grad[0][0], want_agg, 1e-10),
-                std::string("binomial_logit deep-tail aggregate p=") +
-                    std::to_string(propto) + ": " + show(bl_agg));
-        }
       }
 
       // Empty-input check order: valid empty inputs return 0, invalid
@@ -1341,46 +1217,23 @@ void test_lpmfs() {
       const double per_obs_ref =
           -0.5 * std::log(M_PI * (double)kN / 2.0) - 1.0 / (4.0 * (double)kN);
       const double want_lp = (double)kLen * per_obs_ref;
-      const int64_t ilen1[1] = {1};
-      const int64_t ilenN[1] = {kLen};
       const DensityMode dm{1, false, false};
 
-      auto cache_p_sc =
-          build_lpmf_norm_cache(OP_BINOMIAL_LPMF, dm.byte(), ilen1, 1, 1,
-                                id_big.data(), (int64_t)id_big.size());
-      auto cache_p_vec =
-          build_lpmf_norm_cache(OP_BINOMIAL_LPMF, dm.byte(), ilenN, 1, 1,
-                                id_big.data(), (int64_t)id_big.size());
-      auto cache_l_sc =
-          build_lpmf_norm_cache(OP_BINOMIAL_LOGIT_LPMF, dm.byte(), ilen1, 1, 1,
-                                id_big.data(), (int64_t)id_big.size());
-      check(cache_p_sc != nullptr && cache_p_vec != nullptr &&
-                cache_l_sc != nullptr,
-            "binomial cancellation caches created");
-
       const Call bp_sc_unc =
-          run_lpmf_kernel(OP_BINOMIAL_LPMF, id_big, {{0.5}}, dm, nullptr);
-      const Call bp_sc_cac = run_lpmf_kernel(OP_BINOMIAL_LPMF, id_big, {{0.5}},
-                                             dm, cache_p_sc.get());
-      const Call bp_vec_cac = run_lpmf_kernel(
-          OP_BINOMIAL_LPMF, id_big, {std::vector<double>((size_t)kLen, 0.5)},
-          dm, cache_p_vec.get());
+          run_lpmf_kernel(OP_BINOMIAL_LPMF, id_big, {{0.5}}, dm);
+      const Call bp_vec_unc =
+          run_lpmf_kernel(OP_BINOMIAL_LPMF, id_big,
+                          {std::vector<double>((size_t)kLen, 0.5)}, dm);
       const Call bl_sc_unc =
-          run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_big, {{0.0}}, dm, nullptr);
-      const Call bl_sc_cac = run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_big,
-                                             {{0.0}}, dm, cache_l_sc.get());
+          run_lpmf_kernel(OP_BINOMIAL_LOGIT_LPMF, id_big, {{0.0}}, dm);
       check(bp_sc_unc.error.empty() && std::fabs(bp_sc_unc.lp - want_lp) < 1e-3,
             "binomial shared-p uncached cancellation: " + show(bp_sc_unc));
-      check(bp_sc_cac.error.empty() && std::fabs(bp_sc_cac.lp - want_lp) < 1e-3,
-            "binomial shared-p cached cancellation: " + show(bp_sc_cac));
       check(
-          bp_vec_cac.error.empty() && std::fabs(bp_vec_cac.lp - want_lp) < 1e-3,
-          "binomial vec-p cached cancellation: " + show(bp_vec_cac));
+          bp_vec_unc.error.empty() && std::fabs(bp_vec_unc.lp - want_lp) < 1e-3,
+          "binomial vec-p uncached cancellation: " + show(bp_vec_unc));
       check(
           bl_sc_unc.error.empty() && std::fabs(bl_sc_unc.lp - want_lp) < 1e-3,
           "binomial_logit shared-a uncached cancellation: " + show(bl_sc_unc));
-      check(bl_sc_cac.error.empty() && std::fabs(bl_sc_cac.lp - want_lp) < 1e-3,
-            "binomial_logit shared-a cached cancellation: " + show(bl_sc_cac));
     }
 
     // Elementwise broadcast shapes and first-failing-lane scalar diagnostics

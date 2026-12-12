@@ -199,7 +199,8 @@ pub mod bin {
     pub const LOG_SUM_EXP: u16 = 17;
     pub const LOG_DIFF_EXP: u16 = 18;
     pub const MULTIPLY_LOG: u16 = 19;
-    pub const COUNT: u16 = 20;
+    pub const LBETA: u16 = 20;
+    pub const COUNT: u16 = 21;
 }
 
 pub mod ternary {
@@ -320,7 +321,8 @@ pub mod fns {
     pub const BLOCK_ERFC: u32 = 55;
     pub const BLOCK_LOG1P_EXP: u32 = 56;
     pub const BLOCK_INV_LOGIT: u32 = 57;
-    pub const COUNT: u32 = 58;
+    pub const BLOCK_LBETA: u32 = 58;
+    pub const COUNT: u32 = 59;
 }
 
 pub mod special {

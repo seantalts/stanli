@@ -298,9 +298,6 @@ if(EMSCRIPTEN)
   # times summed/elementwise: 21 MB of object at -O3. The browser build
   # trades their straight-line speed for size.
   set_source_files_properties(
-    runtime/kernels/density_fused.cpp
-    runtime/kernels/densities_common.cpp
-    runtime/kernels/densities_lpmf.cpp
     runtime/kernels/densities_glm.cpp
     runtime/kernels/densities_rest_b.cpp
     runtime/kernels/densities_cdf_a.cpp
@@ -661,9 +658,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/stanlir_model_runner.cpp
   runtime/kernels/elementwise.cpp
   runtime/kernels/densities.cpp
-  runtime/kernels/density_fused.cpp
-  runtime/kernels/densities_common.cpp
-  runtime/kernels/densities_lpmf.cpp
   runtime/kernels/densities_glm.cpp
   runtime/kernels/fused_glm_gather.cpp
   runtime/kernels/densities_rest_b.cpp
@@ -1941,11 +1935,6 @@ stanli_add_test(test_stdlib_density SOURCES
   tests/test_stdlib_density_part1.cpp tests/test_stdlib_density_part2.cpp
   tests/test_stdlib_density_part3.cpp tests/test_stdlib_density_part4.cpp
   tests/test_stdlib_density_part5.cpp)
-if(STANLI_STAN_DENSITY_ORACLE)
-  stanli_add_test(test_density_fused OPTIMIZED)
-  # CI selects the tests of an oracle build by label (ctest -L).
-  set_property(TEST test_density_fused APPEND PROPERTY LABELS stan_math_oracle)
-endif()
 # The parts of these two that check the environment switches themselves,
 # which only a build that reads the switches can run.
 if(STANLI_DEBUG_SWITCHES)
@@ -2665,7 +2654,6 @@ set(STANLI_LONG_TESTS
   test_blas_chains_gp_parallel_filled 150
   test_blas_chains_gp 120
   test_wa_parallel 60
-  test_density_fused 60
   test_interp_oracle 50
   test_write_array 45
   test_cross_path 40

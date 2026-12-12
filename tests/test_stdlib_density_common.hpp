@@ -581,8 +581,6 @@ inline constexpr uint16_t kStdlibOps[] = {
     STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_OPCODE)};
 inline constexpr uint16_t kStdlibLpmfOps[] = {
     STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_OPCODE)};
-inline constexpr uint16_t kStdlibLpmfInlineOps[] = {
-    STANLI_STDLIB_LPMF_INLINE_ONLY_LIST(STANLI_STDLIB_OPCODE)};
 inline constexpr uint16_t kStdlibCdfOps[] = {
     STANLI_STDLIB_CDF_LIST(STANLI_STDLIB_OPCODE)};
 #undef STANLI_STDLIB_OPCODE

@@ -8,8 +8,6 @@
 //
 // Matrices live in slots column-major, matching Eigen and the rest of the
 // pipeline, so a flat slot maps straight onto Map<MatrixXd>.
-#include "density_fused.hpp"
-
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_registry.hpp>
@@ -2300,11 +2298,9 @@ void check_multinomial_counts(const KernelCtx& ctx, const char* fn,
 }
 
 // A second input is the coefficient, which the plan computed once; otherwise
-// fall back to a precomputed LpmfNormCache in udata before recomputing.
+// compute it directly.
 double multinomial_coefficient_of(const KernelCtx& ctx, uint16_t opcode) {
   if (ctx.n_in == 2) return ctx.in[1].data[0];
-  if (const auto* norm = static_cast<const LpmfNormCache*>(ctx.udata))
-    return norm->sum;
   return multinomial_coefficient(opcode, ctx.idata, ctx.n_idata);
 }
 
@@ -2655,42 +2651,198 @@ STANLI_TAIL_KERNEL(mst, mst_eval, kMst, 4)
 STANLI_TAIL_KERNEL(mstc, mst_eval, kMstChol, 4)
 STANLI_TAIL_KERNEL(dirmult, mult_eval, kDirichletMultinomial, 1)
 #undef STANLI_TAIL_KERNEL
+double* ordered_aligned_tls_work(std::size_t count) {
+  thread_local std::vector<double> buf;
+  const std::size_t need = count + 8;
+  if (buf.size() < need) buf.resize(need);
+  double* p = buf.data();
+  while (reinterpret_cast<std::uintptr_t>(p) % 64 != 0) ++p;
+  return p;
+}
+
+struct OrderedOut {
+  double* lambda_buf;
+  int64_t lambda_len;
+  double* cut_buf;
+  int64_t cut_len;
+  double* connected;
+  double* value;
+};
+
+void zero_ordered(const OrderedOut& o) {
+  *o.value = 0.0;
+  std::fill_n(o.lambda_buf, static_cast<std::size_t>(o.lambda_len), 0.0);
+  std::fill_n(o.cut_buf, static_cast<std::size_t>(o.cut_len), 0.0);
+  *o.connected = 0.0;
+}
+
+template <typename Lambda>
+void ordered_logistic_summed(const Lambda& lambda_val, const int* y,
+                             Eigen::Index N, int K, const double* cut,
+                             double* work, const OrderedOut& o) {
+  using Arr = Eigen::Map<Eigen::ArrayXd, Eigen::Aligned64>;
+  using OutView = Eigen::Map<Eigen::Array<double, -1, 1>>;
+  const Eigen::Index S = (N + 7) & ~Eigen::Index{7};
+  Arr cuts_y1(work, N), cuts_y2(work + S, N), cut1(work + 2 * S, N),
+      cut2(work + 3 * S, N), exp_m_abs_cut1(work + 4 * S, N),
+      exp_m_abs_cut2(work + 5 * S, N), exp_cuts_diff(work + 6 * S, N),
+      inv_logit_neg_cut2(work + 7 * S, N), inv_logit_neg_cut1(work + 8 * S, N),
+      d1(work + 9 * S, N), d2(work + 10 * S, N);
+  for (Eigen::Index i = 0; i < N; ++i) {
+    const int c = y[i];
+    cuts_y1(i) = c != K ? cut[c - 1] : INFINITY;
+    cuts_y2(i) = c != 1 ? cut[c - 2] : -INFINITY;
+  }
+  cut2 = lambda_val - cuts_y2;
+  cut1 = lambda_val - cuts_y1;
+  auto m_log_1p_exp_cut1 =
+      (cut1 > 0.0).select(-cut1, 0) - (-cut1.abs()).exp().log1p();
+  auto m_log_1p_exp_m_cut2 =
+      (cut2 <= 0.0).select(cut2, 0) - (-cut2.abs()).exp().log1p();
+  Eigen::Map<const Eigen::Matrix<int, Eigen::Dynamic, 1>> y_vec(y, N);
+  auto log1m_exp_cuts_diff = stan::math::log1m_exp(cut1 - cut2);
+  d1 = y_vec.cwiseEqual(1).select(
+      m_log_1p_exp_cut1,
+      y_vec.cwiseEqual(K).select(
+          m_log_1p_exp_m_cut2,
+          m_log_1p_exp_m_cut2 + log1m_exp_cuts_diff + m_log_1p_exp_cut1));
+  for (Eigen::Index i = 0; i < N; ++i) {
+    if (y[i] != 1 && y[i] != K && cut1(i) == cut2(i) &&
+        cuts_y2(i) < cuts_y1(i)) {
+      const double delta = cuts_y2(i) - cuts_y1(i);
+      const double em1 = std::expm1(delta);
+      const double l1m = std::log(-em1);
+      d1(i) = (cut2(i) <= 0.0 ? cut2(i) : 0.0) -
+              std::log1p(std::exp(-std::abs(cut2(i)))) + l1m +
+              (cut1(i) > 0.0 ? -cut1(i) : 0.0) -
+              std::log1p(std::exp(-std::abs(cut1(i))));
+    }
+  }
+  const double logp = pairwise_sum(d1.data(), N);
+  exp_m_abs_cut1 = (-cut1.abs()).exp();
+  exp_m_abs_cut2 = (-cut2.abs()).exp();
+  exp_cuts_diff = stan::math::exp(cuts_y2 - cuts_y1);
+  inv_logit_neg_cut2 = (cut2 > 0).select(exp_m_abs_cut2 / (1 + exp_m_abs_cut2),
+                                         1 / (1 + exp_m_abs_cut2));
+  inv_logit_neg_cut1 = (cut1 > 0).select(exp_m_abs_cut1 / (1 + exp_m_abs_cut1),
+                                         1 / (1 + exp_m_abs_cut1));
+  d1 = inv_logit_neg_cut2 - exp_cuts_diff / (exp_cuts_diff - 1);
+  d2 = 1 / (1 - exp_cuts_diff) - inv_logit_neg_cut1;
+  bool close_cuts = false;
+  for (Eigen::Index i = 0; i < N; ++i) {
+    if (exp_cuts_diff(i) == 1.0 && cuts_y2(i) < cuts_y1(i)) {
+      close_cuts = true;
+      const double em1 = std::expm1(cuts_y2(i) - cuts_y1(i));
+      d1(i) = inv_logit_neg_cut2(i) - (1.0 + em1) / em1;
+      d2(i) = -1.0 / em1 - inv_logit_neg_cut1(i);
+    }
+  }
+  if (o.lambda_len == 1) {
+    o.lambda_buf[0] = close_cuts ? inv_logit_neg_cut2.coeff(0) +
+                                       inv_logit_neg_cut1.coeff(0) - 1.0
+                                 : d1.coeff(0) - d2.coeff(0);
+  } else if (close_cuts) {
+    for (Eigen::Index i = 0; i < N; ++i) {
+      o.lambda_buf[i] =
+          (exp_cuts_diff(i) == 1.0 && cuts_y2(i) < cuts_y1(i))
+              ? inv_logit_neg_cut2(i) + inv_logit_neg_cut1(i) - 1.0
+              : d1(i) - d2(i);
+    }
+  } else {
+    OutView(o.lambda_buf, o.lambda_len) = d1 - d2;
+  }
+  thread_local std::vector<double> sums;
+  sums.assign(static_cast<std::size_t>(K) + 1, 0.0);
+  scatter_add(
+      sums.data(), K + 1, 2 * N,
+      [y](Eigen::Index k) { return y[k / 2] - k % 2; },
+      [&](Eigen::Index k) {
+        return k % 2 == 0 ? d2.coeff(k / 2) : -d1.coeff(k / 2);
+      });
+  std::copy(sums.begin() + 1, sums.begin() + K, o.cut_buf);
+  *o.value = logp;
+  *o.connected = 1.0;
+}
+
+void ordered_logistic_lpmf_fused(KernelCtx& ctx, int64_t n) {
+  static constexpr const char* function = "ordered_logistic";
+  const int* y = ctx.idata;
+  const int64_t L = ctx.in[0].len, C = ctx.in[1].len;
+  const double* lambda = ctx.in[0].data;
+  const double* cut = ctx.in[1].data;
+  OrderedOut o{ctx.scratch,         L,           ctx.scratch + L, C,
+               ctx.scratch + L + C, ctx.out.data};
+  const bool scalar_lambda = L == 1;
+  const Eigen::Map<const Eigen::ArrayXd> lambda_vec(lambda, L);
+  const auto yvec = [&] { return std::vector<int>(y, y + n); };
+  const auto cut_vec = [&] {
+    return Eigen::Map<const Eigen::VectorXd>(cut, C);
+  };
+  const auto check_lambda = [&] {
+    if (scalar_lambda)
+      stan::math::check_finite(function, "Location parameter", lambda[0]);
+    else
+      stan::math::check_finite(function, "Location parameter", lambda_vec);
+  };
+  if (!scalar_lambda && n != L)
+    stan::math::check_consistent_sizes(function, "Integers", yvec(),
+                                       "Locations", lambda_vec);
+  const bool lambda_ok =
+      scalar_lambda ? std::isfinite(lambda[0]) : lambda_vec.isFinite().all();
+  if (!lambda_ok) check_lambda();
+  if (L == 0) {
+    zero_ordered(o);
+    return;
+  }
+  const int K = static_cast<int>(C) + 1;
+  bool y_ok = true;
+  for (int64_t i = 0; i < n; ++i) y_ok = y_ok && y[i] >= 1 && y[i] <= K;
+  if (!y_ok)
+    stan::math::check_bounded(function, "Random variable", yvec(), 1, K);
+  bool cuts_ok = true;
+  for (int64_t i = 1; i < C; ++i) cuts_ok = cuts_ok && cut[i] > cut[i - 1];
+  if (C >= 1) cuts_ok = cuts_ok && std::isfinite(cut[0]);
+  if (C >= 2) cuts_ok = cuts_ok && std::isfinite(cut[C - 1]);
+  if (!cuts_ok) {
+    stan::math::check_ordered(function, "Cut-points", cut_vec());
+    if (K > 1) {
+      if (K > 2)
+        stan::math::check_finite(function, "Final cut-point", cut[K - 2]);
+      stan::math::check_finite(function, "First cut-point", cut[0]);
+    }
+  }
+  if (n != (scalar_lambda ? 1 : L))
+    stan::math::check_size_match(function, "Integers", n, "Locations", L);
+  const Eigen::Index N = scalar_lambda ? 1 : static_cast<Eigen::Index>(L);
+  constexpr Eigen::Index kStack = 512;
+  const Eigen::Index stride = (N + 7) & ~Eigen::Index{7};
+  const auto run = [&](const auto& lambda_val) {
+    if (N <= kStack) {
+      alignas(64) double work[11 * kStack];
+      ordered_logistic_summed(lambda_val, y, N, K, cut, work, o);
+    } else {
+      ordered_logistic_summed(
+          lambda_val, y, N, K, cut,
+          ordered_aligned_tls_work(static_cast<std::size_t>(11 * stride)), o);
+    }
+  };
+  if (scalar_lambda)
+    run(lambda[0]);
+  else
+    run(lambda_vec);
+}
+
 void ologistic_fwd(KernelCtx& ctx) {
   // Arrays of cutpoint vectors retain the general nested-tape path. For a
-  // shared cutpoint vector, Stan Math's propagator can write its partials
-  // straight to scratch; no autodiff tape or second density evaluation is
-  // needed. Keep both operands active, as in ordered_eval, so propto and
-  // validation semantics are unchanged.
+  // shared cutpoint vector, the fused kernel writes its partials straight to
+  // scratch; no autodiff tape or second density evaluation is needed.
   const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
   if (layout.is_array(0) ||
       (density_mode(ctx).propto && (density_mode(ctx).active & 0x3u) == 0)) {
     ctx.out.data[0] = ordered_eval<false, kOrderedLogistic>(ctx);
     return;
   }
-  if (dens::fused_density_active()) {
-    dens::ordered_logistic_lpmf_fused(ctx, layout.n_outcomes);
-    return;
-  }
-  if constexpr (!dens::kFusedOnly) {
-    sink s = recorded_tail_sink<2>(ctx);
-    sink_scope active(s);
-    const std::vector<int> y(layout.outcomes,
-                             layout.outcomes + layout.n_outcomes);
-    const auto cuts = as_rvar(ctx.in[1]);
-    const auto call = [&](const auto& location) {
-      record_probability_call([&] {
-        return density_mode(ctx).propto
-                   ? stan::math::ordered_logistic_lpmf<true>(y, location, cuts)
-                   : stan::math::ordered_logistic_lpmf<false>(y, location,
-                                                              cuts);
-      });
-    };
-    if (ctx.in[0].len == 1)
-      call(rvar(ctx.in[0].data[0]));
-    else
-      call(as_rvar(ctx.in[0]));
-    ctx.out.data[0] = s.value;
-  }
+  ordered_logistic_lpmf_fused(ctx, layout.n_outcomes);
 }
 void ologistic_bwd(KernelCtx& ctx) {
   if (vectorized_layout(ctx.idata, ctx.n_idata, 1).is_array(0)) {
