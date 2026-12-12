@@ -60,7 +60,7 @@ paths and hashes in raw records unchanged.
 | Document | Contents / use |
 | --- | --- |
 | [Generated Stan conformance harness](../../harnesses/conformance/README.md) | Fixture scope, provenance or test workflow. |
-| [Censored ordinal regression benchmarks](../../harnesses/ordinal/README.md) | Fixture scope, provenance or test workflow. |
+| [Model from rmsb](../../tests/rmsb/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from brms](../../tests/brms/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from cogmod](../../tests/cogmod/README.md) | Fixture scope, provenance or test workflow. |
 | [Model from ctsem](../../tests/ctsem/README.md) | Fixture scope, provenance or test workflow. |

@@ -1770,6 +1770,20 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "rmsb_ormcon_logistic": {
+  "max_rel": 9.43689570931383e-14,
+  "max_ulp": 1700,
+  "n_values": 85,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "rmsb_ormcon_probit": {
+  "max_rel": 9.691084958024043e-14,
+  "max_ulp": 444,
+  "n_values": 85,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "rstanarm_glm_gaussian": {
   "max_rel": 5.495739993651755e-16,
   "max_ulp": 4,

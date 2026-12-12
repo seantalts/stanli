@@ -118,5 +118,6 @@ dates in the R package boot (License "Unlimited"). The BSD text is in
 - `tests/hbayesdm/`: hBayesDM 2.0.1, GPL-3, by Woo-Young Ahn, Nate Haines and Lei Zhang with contributions from Jinwoo Jeong, Harhim Park, Jaeyeong Yang and Jethro Lee. The four models have no `#include` and are copied as published.
 
 - `tests/bmgarch/`: bmgarch 2.1.0, GPL (>= 3), by Philippe Rast and Stephen Martin. The two models' `#include` lines are replaced by the text of the files they name; nothing else is edited.
+- `tests/rmsb/`: rmsb 2.0-0 (`harrelfe/rmsb` commit `5ec10045e0ca90f63c680c33fc359ca9aec1c45d`), GPL (>= 3), by Frank Harrell and contributors. `inst/stan/ormcon.stan` has no `#include` and is copied verbatim, with synthetic data from `tools/gen_rmsb_data.py`; license text in `tests/rmsb/licenses/GPL-3`.
 - `tests/walker/`: walker 1.0.10, GPL (>= 3), by Jouni Helske. The two models have no `#include` and are copied as published.
 - `tests/bayesdfa/`: bayesdfa 1.3.4, GPL (>= 3), by Eric J. Ward, Sean C. Anderson, Luis A. Damiano, Michael J. Malick and Philina A. English, with contributors. The model has no `#include` and is copied as published.

@@ -129,7 +129,7 @@ jobs:
               tests/regressions/*|tests/oncobayes2/*|tests/rstanarm/*) echo true ;;
               tests/multinma/*|tests/epinow2/*|tests/mlumr/*|tests/rbioacc/*) echo true ;;
               tests/beeguts/*|tests/hdbayes/*|tests/ecoensemble/*|tests/hbayesdm/*) echo true ;;
-              tests/bmgarch/*|tests/walker/*|tests/bayesdfa/*) echo true ;;
+              tests/bmgarch/*|tests/walker/*|tests/bayesdfa/*|tests/rmsb/*) echo true ;;
               *) echo false ;;
             esac
           }
