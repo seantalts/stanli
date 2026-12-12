@@ -17602,6 +17602,20 @@ struct ScopedStdlibVecOut {
 
 }  // namespace
 
+bool is_lgamma_discrete_lpmf(uint16_t opcode) {
+  switch (opcode) {
+    case OP_POISSON_LPMF:
+    case OP_POISSON_LOG_LPMF:
+    case OP_BINOMIAL_LPMF:
+    case OP_BINOMIAL_LOGIT_LPMF:
+    case OP_NEG_BINOMIAL_2_LPMF:
+    case OP_NEG_BINOMIAL_2_LOG_LPMF:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool stdlib_vec_inline_graduated(uint16_t opcode) {
   switch (opcode) {
     case OP_BERNOULLI_LPMF:
@@ -17843,7 +17857,8 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         m.region(r).ops.push_back(oi);
         continue;
       }
-      const int64_t elem_bern_N = is_elementwise_bernoulli(op);
+      const int64_t elem_bern_N =
+          opt.inline_vec_stdlib ? is_elementwise_bernoulli(op) : 0;
       if (elem_bern_N > 1) {
         const KernelSite site = m.site(op.site_id());
         const ValueId p_v = m.in(op, 0);
@@ -17942,7 +17957,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       }
       const auto vit = vec_ta_of.find(i);
       const bool is_vec_ta = vit != vec_ta_of.end();
-      const int64_t N = classify_call(op, /*allow_vec=*/true);
+      const int64_t N = classify_call(op, /*allow_vec=*/opt.inline_vec_stdlib);
       if (N > 0) {
         const KernelSite site = m.site(op.site_id());
         const vector<ValueId> ins = ins_of(m, op);
@@ -18028,7 +18043,8 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
             ++n_inlined;
             continue;
           }
-        } else {
+        } else if (opt.inline_all_vec_stdlib ||
+                   !is_lgamma_discrete_lpmf(opcode)) {
           ValueId res{};
           ScopedStdlibVecOut guard(&res);
           if (emit_stdlib_density_vec_inline(opcode, b, full_args, N,

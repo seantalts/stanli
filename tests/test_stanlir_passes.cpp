@@ -13686,6 +13686,53 @@ void test_trackb_compiler_perf() {
                     std::isnan(r1.grad[2]) && std::isnan(r0.grad[3]) &&
                     std::isnan(r1.grad[3]));
   }
+
+  // 4. Value-returning vectorized lgamma discrete LPMF (e.g.
+  //    stanguide_changepoint poisson_lpmf) stays on the optimized C++ kernel
+  //    instead of expanding into a scalar carried-TwoSum loop, and
+  //    opt.inline_vec_stdlib=false disables ALL N>1 stdlib inlining (including
+  //    value-returning calls and elementwise bernoulli).
+  {
+    const std::vector<int32_t> y(16, 3);
+    Prog pois = build([&](Builder& b) {
+      ValueId rate = b.param(Type::vec(16), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_POISSON_LPMF,
+                            DensityMode{1, false, false}.byte(), {16}, 1, y,
+                            nullptr, &site))
+        throw std::logic_error("missing poisson_lpmf");
+      site.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(site);
+      ValueId lp = b.call_kernel(sid, {rate}, {Type::scalar()})[0];
+      b.target_add(b.binary(BinaryOp::Add, lp, b.constant(1.0)));
+    });
+    PassOptions po;
+    const int n_pois = pass_inline_stdlib_densities(pois.m, pois.fn, po);
+    expect_count("val-vec poisson_lpmf stays on C++ kernel", n_pois, 0);
+    expect_count("val-vec poisson_lpmf CallKernel preserved",
+                 count(pois, OpKind::CallKernel), 1);
+
+    const std::vector<int32_t> yb = {1, 0, 1, 0, 0, 1, 0, 1};
+    Prog val_norm = build([&](Builder& b) {
+      ValueId p = b.param(Type::vec(8), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_BERNOULLI_LPMF,
+                            DensityMode{1, false, false}.byte(), {8}, 1, yb,
+                            nullptr, &site))
+        throw std::logic_error("missing bernoulli_lpmf");
+      site.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(site);
+      ValueId lp = b.call_kernel(sid, {p}, {Type::scalar()})[0];
+      b.target_add(b.binary(BinaryOp::Add, lp, b.constant(1.0)));
+    });
+    PassOptions no_vec;
+    no_vec.inline_vec_stdlib = false;
+    expect_count("inline_vec_stdlib=false skips val-vec bernoulli",
+                 pass_inline_stdlib_densities(val_norm.m, val_norm.fn, no_vec),
+                 0);
+    expect_count("inline_vec_stdlib=false keeps CallKernel",
+                 count(val_norm, OpKind::CallKernel), 1);
+  }
 }
 
 int main() {

@@ -106,6 +106,36 @@ void check_analysis() {
     }
   }
 
+  // (a2) Large kForBlock leaf SIMD loop (e.g. radon_pooled N=12573) must NOT
+  // be auto-outlined by the heuristic (would strip kForBlock SIMD and regress
+  // single-thread speed by >7x), though ParForScope(4) still overrides it.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(12573), true, true);
+    const ValueId lo = b.constant_i32(0);
+    const ValueId hi = b.constant_i32(12572);
+    b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+      const ValueId xi = b.extract(x, {iv});
+      const ValueId sq = b.unary(UnaryOp::Square, xi);
+      b.target_add(b.unary(UnaryOp::Neg, sq));
+      return std::vector<ValueId>{};
+    });
+    b.set_results({});
+    m.or_op_law(first_for(m), kForBlock);
+    {
+      ParForScope off_override(0);
+      expect_true("large kForBlock loop not auto-outlined",
+                  pass_outline_parfor_loops(m, fn) == 0);
+    }
+    {
+      ParForScope force(4);
+      expect_true("ParForScope(4) still outlines kForBlock loop when forced",
+                  pass_outline_parfor_loops(m, fn) == 1);
+    }
+  }
+
   // (b) Carried scalar (also covers target() reads, which lower as carried
   // scalar): refused.
   {

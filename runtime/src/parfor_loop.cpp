@@ -742,6 +742,11 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
         continue;
       }
       if (op.kind != OpKind::For) continue;
+      // Do not auto-outline kForBlock leaf SIMD loops (e.g. vectorized density
+      // loops like radon_pooled): Cranelift 64-lane SIMD executes them in ~1-2
+      // ns/trip, whereas outlining strips kForBlock and adds chunk-buffer copy
+      // overhead. Explicit ParForScope overrides still work for tests.
+      if (override_chunks == 0 && (op.law & kForBlock) != 0) continue;
       const ParForAnalysis info = analyze_parfor_loop_impl(m, def, oi);
       if (!info.safe) continue;
       int64_t chunks = 1;
