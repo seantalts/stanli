@@ -1,0 +1,66 @@
+// log_inv_logit_diff(a, b) = log(inv_logit(a) - inv_logit(b)) for a > b.
+// Stan Math's prim/fun/log_inv_logit_diff.hpp computes
+//   a - log1p_exp(a) + log1m_exp(b - a) - log1p_exp(b),
+// with a branch for a = +inf, where its first two terms give NaN. Here
+// a - log1p_exp(a) is log_inv_logit(a), which is 0 at a = +inf, so the same
+// formula needs no branch and the vector forms are vector expressions. For
+// a > 0 it is also more accurate: a - log1p_exp(a) subtracts two numbers
+// near a (a = 30 loses 13 digits of the term), and log_inv_logit(a) is
+// -log1p(exp(-a)). For a < 0 the two are the same operations. NaN, a <= b
+// and infinite arguments give Stan Math's values.
+//
+// The derivative with respect to a is written
+//   inv_logit(-a) + 1 / expm1(a - b),
+// a sum of two positive terms. Stan Math's
+//   -(1 / expm1(b - a) + inv_logit(a))
+// is the same number, but for large a both of its terms are near 1 and
+// cancel (a = 30, b = 0 loses 13 digits). The derivative with respect to
+// b, -(1 / expm1(a - b) + inv_logit(b)), is Stan Math's. Neither reads y.
+//
+// The vector forms serve every container shape: the lowering applies a
+// function that has real and vector forms of the same arity to each
+// element of a row vector, a matrix or an array through its vector form
+// (runtime/stdlib/README.md).
+
+tuple(real, real) log_inv_logit_diff_vjp(real a, real b, real y, real dy) {
+  real r = inv(expm1(a - b));
+  return (dy * (inv_logit(-a) + r), -(dy * (r + inv_logit(b))));
+}
+
+@vjp(log_inv_logit_diff_vjp)
+real log_inv_logit_diff(real a, real b) {
+  return log_inv_logit(a) + log1m_exp(b - a) - log1p_exp(b);
+}
+
+tuple(vector, vector) log_inv_logit_diff_vjp(vector a, vector b, vector y,
+                                             vector dy) {
+  vector[rows(a)] r = inv(expm1(a - b));
+  return (dy .* (inv_logit(-a) + r), -(dy .* (r + inv_logit(b))));
+}
+
+@vjp(log_inv_logit_diff_vjp)
+vector log_inv_logit_diff(vector a, vector b) {
+  return log_inv_logit(a) + log1m_exp(b - a) - log1p_exp(b);
+}
+
+tuple(vector, real) log_inv_logit_diff_vjp(vector a, real b, vector y,
+                                           vector dy) {
+  vector[rows(a)] r = inv(expm1(a - b));
+  return (dy .* (inv_logit(-a) + r), -sum(dy .* (r + inv_logit(b))));
+}
+
+@vjp(log_inv_logit_diff_vjp)
+vector log_inv_logit_diff(vector a, real b) {
+  return log_inv_logit(a) + log1m_exp(b - a) - log1p_exp(b);
+}
+
+tuple(real, vector) log_inv_logit_diff_vjp(real a, vector b, vector y,
+                                           vector dy) {
+  vector[rows(b)] r = inv(expm1(a - b));
+  return (sum(dy .* (inv_logit(-a) + r)), -(dy .* (r + inv_logit(b))));
+}
+
+@vjp(log_inv_logit_diff_vjp)
+vector log_inv_logit_diff(real a, vector b) {
+  return log_inv_logit(a) + log1m_exp(b - a) - log1p_exp(b);
+}

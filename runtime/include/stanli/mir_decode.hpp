@@ -15,7 +15,7 @@ namespace stanli {
 mir::Program decode_program(std::string_view text);
 
 // The same from the binary payload that an envelope's base64 encodes, for
-// MIR that the runtime embeds (runtime/stdlib/gen/matrix_stdlib.inc).
+// MIR that the runtime embeds (runtime/stdlib/gen/stdlib_mir.inc).
 mir::Program decode_program_payload(std::string_view payload);
 
 }  // namespace stanli

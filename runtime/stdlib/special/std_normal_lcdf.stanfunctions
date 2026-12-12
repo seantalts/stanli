@@ -1,0 +1,139 @@
+// std_normal_lcdf, after Stan Math's prim/prob/std_normal_lcdf.hpp.
+//
+// std_normal_lcdf_scaled(s) is log Phi(sqrt(2) s): Stan Math's
+// std_normal_lcdf of y = sqrt(2) s, which first computes s = y / sqrt(2).
+// It takes s so that a caller that already divides by sigma sqrt(2)
+// (normal_lcdf) rounds as Stan Math does. Its value is W. J. Cody's (1969)
+// rational approximation in the far lower tail and erfc elsewhere, as in
+// Stan Math. Its derivative is Stan Math's too: piecewise degree-6
+// polynomials, and Abramowitz and Stegun (1964) 7.1.26 with a cubic
+// correction in [-29, 0.1], where it needs no exp(). It reads only s, so
+// the reverse sweep keeps nothing but s.
+
+// d/ds of std_normal_lcdf_scaled, times dy (Stan Math's dncdf_log).
+real std_normal_lcdf_scaled_vjp(real s, real y, real dy) {
+  real x2 = s * s;
+  real d;
+  if (s > 2.9) {
+    real t = 1.0 / (1.0 + 0.3275911 * s);
+    real t2 = t * t;
+    real t4 = t2 * t2;
+    real exp_m_x2 = exp(-x2);
+    // 0.5641... is Stan Math's INV_SQRT_PI.
+    d = 0.564189583547756286948079451560772586 * exp_m_x2
+        / (1.0 - exp_m_x2 * (0.254829592 - 0.284496736 * t + 1.421413741 * t2
+                             - 1.453152027 * t2 * t + 1.061405429 * t4));
+  } else if (s > 2.5) {
+    real t = s - 2.7;
+    real t2 = t * t;
+    real t4 = t2 * t2;
+    real t6 = t4 * t2;
+    d = 0.0003849882382 - 0.002079084702 * t + 0.005229340880 * t2
+        - 0.008029540137 * t2 * t + 0.008232190507 * t4
+        - 0.005692364250 * t4 * t + 0.002399496363 * t6;
+  } else if (s > 2.1) {
+    real t = s - 2.3;
+    real t2 = t * t;
+    real t4 = t2 * t2;
+    real t6 = t4 * t2;
+    d = 0.002846135439 - 0.01310032351 * t + 0.02732189391 * t2
+        - 0.03326906904 * t2 * t + 0.02482478940 * t4
+        - 0.009883071924 * t4 * t - 0.0002771362254 * t6;
+  } else if (s > 1.5) {
+    real t = s - 1.85;
+    real t2 = t * t;
+    real t4 = t2 * t2;
+    real t6 = t4 * t2;
+    d = 0.01849212058 - 0.06876280470 * t + 0.1099906382 * t2
+        - 0.09274533184 * t2 * t + 0.03543327418 * t4
+        + 0.005644855518 * t4 * t - 0.01111434424 * t6;
+  } else if (s > 0.8) {
+    real t = s - 1.15;
+    real t2 = t * t;
+    real t4 = t2 * t2;
+    real t6 = t4 * t2;
+    d = 0.1585747034 - 0.3898677543 * t + 0.3515963775 * t2
+        - 0.09748053605 * t2 * t - 0.04347986191 * t4
+        + 0.02182506378 * t4 * t + 0.01074751427 * t6;
+  } else if (s > 0.1) {
+    real t = s - 0.45;
+    real t2 = t * t;
+    real t4 = t2 * t2;
+    real t6 = t4 * t2;
+    d = 0.6245634904 - 0.9521866949 * t + 0.3986215682 * t2
+        + 0.04700850676 * t2 * t - 0.03478651979 * t4
+        - 0.01772675404 * t4 * t + 0.0006577254811 * t6;
+  } else if (s < -29.0) {
+    real inv_x2 = 1.0 / x2;
+    d = -2.0 * s / (1.0 + inv_x2 * (-0.5 + inv_x2 * (0.75 + inv_x2 * -1.875)));
+  } else if (!is_nan(s)) {
+    real t = 1.0 / (1.0 - 0.3275911 * s);
+    real t2 = t * t;
+    real t4 = t2 * t2;
+    // 1.1283... is 2 INV_SQRT_PI.
+    d = 1.12837916709551257389615890312154517
+        / (0.254829592 * t - 0.284496736 * t2 + 1.421413741 * t2 * t
+           - 1.453152027 * t4 + 1.061405429 * t4 * t);
+    if (s < -17.0) {
+      d += 0.0001263257217272 * x2 * s + 0.0123586859488623 * x2
+           - 0.0860505264736028 * s - 1.252783383752970;
+    } else if (s < -7.0) {
+      d += 0.000471585349920831 * x2 * s + 0.0296839305424034 * x2
+           + 0.207402143352332 * s + 0.425316974683324;
+    } else if (s < -3.9) {
+      d += -0.0006972280656443 * x2 * s + 0.0068218494628567 * x2
+           + 0.0585761964460277 * s + 0.1034397670201370;
+    } else if (s < -2.1) {
+      d += -0.0018742199480885 * x2 * s - 0.0097119598291202 * x2
+           - 0.0170137970924080 * s - 0.0100428567412041;
+    }
+  } else {
+    d = positive_infinity();
+  }
+  return dy * d;
+}
+
+@vjp(std_normal_lcdf_scaled_vjp)
+real std_normal_lcdf_scaled(real s) {
+  if (s > -4.0) {
+    real e = erfc(abs(s));
+    if (s > 0.0) {
+      real v = log1p(-0.5 * e);
+      return is_nan(v) ? 0.0 : v;
+    }
+    // -0.6931... is Stan Math's LOG_HALF.
+    return log(e) + -0.693147180559945309417232121458176568;
+  }
+  // 709.78... is log(DBL_MAX): past it s^10 overflows.
+  if (10.0 * log(abs(s)) < 709.782712893384) {
+    real x2 = s * s;
+    real x4 = pow(s, 4.0);
+    real x6 = pow(s, 6.0);
+    real x8 = pow(s, 8.0);
+    real x10 = pow(s, 10.0);
+    real temp_p = 0.000658749161529837803157 + 0.0160837851487422766278 / x2
+                  + 0.125781726111229246204 / x4
+                  + 0.360344899949804439429 / x6
+                  + 0.305326634961232344035 / x8
+                  + 0.0163153871373020978498 / x10;
+    real temp_q = -0.00233520497626869185443 - 0.0605183413124413191178 / x2
+                  - 0.527905102951428412248 / x4
+                  - 1.87295284992346047209 / x6
+                  - 2.56852019228982242072 / x8 - 1.0 / x10;
+    return -0.693147180559945309417232121458176568
+           + log(0.564189583547756286948079451560772586 + (temp_p / temp_q) / x2)
+           - log(-s) - x2;
+  }
+  return negative_infinity();
+}
+
+real std_normal_lcdf(real y) {
+  check_not_nan("std_normal_lcdf", "Random variable", y);
+  // 0.7071... is Stan Math's INV_SQRT_TWO.
+  return std_normal_lcdf_scaled(y * 0.707106781186547524400844362104849039);
+}
+
+real std_normal_lccdf(real y) {
+  check_not_nan("std_normal_lccdf", "Random variable", y);
+  return std_normal_lcdf_scaled((-y) * 0.707106781186547524400844362104849039);
+}

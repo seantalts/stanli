@@ -1,0 +1,36 @@
+// wishart_lpdf(W | nu, S), after Stan Math's prim/prob/wishart_lpdf.hpp.
+// Stan Math factors W and S with LDLT_factor; a Cholesky factor of each
+// one's symmetric part gives the same values and derivatives.
+real wishart_lpdf(matrix W, real nu, matrix S) {
+  int k = rows(W);
+  if (rows(W) != rows(S))
+    fatal_error("wishart_lpdf: Rows of random variable (", rows(W),
+                ") and columns of scale parameter (", rows(S),
+                ") must match in size");
+  check_greater("wishart_lpdf", "Degrees of freedom parameter", nu, k - 1);
+  check_square("wishart_lpdf", "random variable", W);
+  check_square("wishart_lpdf", "scale parameter", S);
+  check_symmetric("wishart_lpdf", "random variable", W);
+  check_symmetric("wishart_lpdf", "scale parameter", S);
+  check_ldlt_factor("wishart_lpdf", "LDLT_Factor of random variable", W);
+  check_ldlt_factor("wishart_lpdf", "LDLT_Factor of scale parameter", S);
+  real lp = 0;
+  if (include_summand(nu)) {
+    // 0.3465... is Stan Math's HALF_LOG_TWO.
+    lp -= nu * k * 0.34657359027997265471;
+    lp -= lmgamma(k, 0.5 * nu);
+  }
+  if (include_summand(nu, S) || include_summand(S, W)) {
+    matrix[k, k] L_S = cholesky_decompose(symmetric_part(S));
+    if (include_summand(nu, S))
+      lp -= 0.5 * nu * log_determinant_chol(L_S);
+    // trace(S \ W) = trace(L_S \ (L_S \ W)') for S = L_S L_S'.
+    if (include_summand(S, W))
+      lp -= 0.5 * trace(mdivide_left_tri_low(L_S,
+                                             mdivide_left_tri_low(L_S, W)'));
+  }
+  if (include_summand(W, nu) && nu != k + 1)
+    lp += 0.5 * (nu - k - 1.0)
+          * log_determinant_chol(cholesky_decompose(symmetric_part(W)));
+  return lp;
+}

@@ -55,6 +55,9 @@ struct MessageShape {
   bool matrix_leaf = false;
   bool column_major = false;
   bool integer = false;
+  // Printed as std::to_string prints it, with six decimals: a stdlib
+  // function's fixed6(x), as Stan Math prints the bound of check_greater.
+  bool fixed6 = false;
 };
 
 // A printed array of tuples whose leaves are separate values: `depth` array
@@ -129,7 +132,9 @@ std::string render_message(const MessageSpec& spec, std::size_t value_count,
     std::copy(prefix.begin(), prefix.end(), index.begin());
     const auto scalar = [&] {
       const double x = value(k, message_offset(s, index));
-      if (s.integer)
+      if (s.fixed6)
+        out << std::to_string(x);
+      else if (s.integer)
         out << static_cast<int64_t>(x);
       else
         out << x;

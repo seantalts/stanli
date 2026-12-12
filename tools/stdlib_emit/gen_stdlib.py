@@ -1968,7 +1968,10 @@ def main():
     a = ap.parse_args()
     manifest = a.build.resolve() / "execution_manifest"
     table = read_table(manifest)
-    found = sorted((REPO / "runtime" / "stdlib").glob("*.stan"))
+    # stdlib.stan is the Stan library that gen_stdlib_mir.py compiles to
+    # portable MIR, not a density family.
+    found = sorted(p for p in (REPO / "runtime" / "stdlib").glob("*.stan")
+                   if p.name != "stdlib.stan")
     names = {p.stem for p in found} | {
         p.stem + sfx for p in found for sfx in ("_lpdf", "_lpmf")}
     for fn in table:

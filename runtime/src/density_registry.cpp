@@ -1064,13 +1064,6 @@ DensityCallPlan density_call_plan(
   if (spec.shape == DensityShape::FirstMatrixRows) {
     const auto [rows, cols] = matrix_dimensions(0);
     plan.idata = {as_int_extent(rows), as_int_extent(cols)};
-    if (spec.opcode == OP_WISHART_LPDF || spec.opcode == OP_INV_WISHART_LPDF ||
-        spec.opcode == OP_WISHART_CHOL_LPDF ||
-        spec.opcode == OP_INV_WISHART_CHOL_LPDF) {
-      const auto [s_rows, s_cols] = matrix_dimensions(2);
-      plan.idata.push_back(as_int_extent(s_rows));
-      plan.idata.push_back(as_int_extent(s_cols));
-    }
   } else if (spec.shape == DensityShape::FirstMatrixDimensions) {
     const auto [rows, cols] = matrix_dimensions(0);
     const auto [s_rows, s_cols] = matrix_dimensions(1);

@@ -1,9 +1,9 @@
-// For lkj_corr_cholesky (and lkj_corr when it moves here).
+// Math shared by the stdlib functions.
 
 // Stan Math's do_lkj_constant(eta, K) (prim/prob/lkj_corr_log.hpp):
-// Lewandowski, Kurowicka, and Joe (2009) theorem 5. log(pi) and log(2) are
-// Stan Math's LOG_PI and LOG_TWO.
-real stdlib_lkj_constant(real eta, int K) {
+// Lewandowski, Kurowicka, and Joe (2009) theorem 5. 1.1447... and 0.6931...
+// are Stan Math's LOG_PI and LOG_TWO.
+real lkj_constant(real eta, int K) {
   int Km1 = K - 1;
   real constant;
   if (eta == 1.0) {
@@ -26,4 +26,17 @@ real stdlib_lkj_constant(real eta, int K) {
                   + lgamma(eta + 0.5 * (Km1 - k));
   }
   return constant;
+}
+
+// The symmetric part of a, whose Cholesky factor gives the derivative of a
+// function of a symmetric matrix as Stan Math's LDLT_factor<var> spreads it
+// over both triangles.
+matrix symmetric_part(matrix a) {
+  return 0.5 * (a + a');
+}
+
+// The log determinant of a symmetric positive-definite matrix from its
+// Cholesky factor (Stan Math's log_determinant_ldlt).
+real log_determinant_chol(matrix L) {
+  return 2 * sum(log(diagonal(L)));
 }

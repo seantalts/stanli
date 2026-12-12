@@ -1028,6 +1028,10 @@ inline double erfc_slope(double x) {
   X(OP_POW_INT)                    \
   X(OP_PAR_FOR)
 
+// Kernels that only a runtime/stdlib function's intrinsic emits
+// (stdlib_mir.hpp). OP_LDLT_D: ldlt_d(matrix), values only.
+#define STANLI_STDLIB_OPCODE_LIST(X) X(OP_LDLT_D)
+
 // Internal UnaryOp::Table rows emitted by stdlib / lowering, not exposed as
 // Stan language builtins. Placed after STANLI_PASS_OPCODE_LIST (shifting the
 // trailing *_BLAS opcodes up by one; moving CDF rows into
@@ -1065,6 +1069,7 @@ inline double erfc_slope(double x) {
   STANLI_TAIL_INT_CDF_LIST(DENSITY)               \
   STANLI_SCALAR_UNARY_LIST(UNARY)                 \
   STANLI_PASS_OPCODE_LIST(PLAIN)                  \
+  STANLI_STDLIB_OPCODE_LIST(PLAIN)                \
   STANLI_INTERNAL_UNARY_LIST(UNARY)               \
   STANLI_ACCELERATED_OPCODE_LIST(PLAIN)
 

@@ -73,15 +73,6 @@ MatD spd(int n, double shift) {
   return (0.5 * (s + s.transpose())).eval();
 }
 MatD chol(const MatD& s) { return s.llt().matrixL(); }
-MatD corr_chol(int n, double shift) {
-  MatD l = MatD::Zero(n, n);
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j <= i; ++j)
-      l(i, j) = j == i ? 1.5 + 0.1 * i : 0.4 * std::cos(0.7 * i + j + shift);
-    l.row(i) /= l.row(i).norm();
-  }
-  return l;
-}
 std::vector<double> wave(int n, double shift, double scale = 1.0) {
   std::vector<double> v((size_t)n);
   for (int i = 0; i < n; ++i)
@@ -351,38 +342,8 @@ std::vector<Case> cases() {
                  mode(0x7, false),
                  3});
   const std::vector<int> k_idata{K};
-  const struct {
-    const char* name;
-    uint16_t opcode;
-  } wisharts[] = {{"wishart", OP_WISHART_LPDF},
-                  {"inv_wishart", OP_INV_WISHART_LPDF}};
-  for (const auto& w : wisharts)
-    for (unsigned active : {0x7u, 0x1u, 0x5u, 0x2u})
-      for (bool propto : {false, true})
-        out.push_back({std::string(w.name) + "[" + std::to_string(active) +
-                           (propto ? " propto]" : "]"),
-                       w.opcode,
-                       {flat(W), {K + 1.5}, flat(S)},
-                       k_idata,
-                       mode(active, propto),
-                       3});
-  const int N = 4;
-  const MatD Sn = spd(N, 0.6);
-  MatD ygp(K, N);
-  for (int j = 0; j < N; ++j)
-    for (int i = 0; i < K; ++i) ygp(i, j) = std::cos(0.3 * i + 0.7 * j);
-  const std::vector<double> wgp{0.7, 1.3, 2.1};
-  for (unsigned active : {0x7u, 0x1u, 0x6u})
-    for (bool propto : {false, true}) {
-      const std::string tag =
-          "[" + std::to_string(active) + (propto ? " propto]" : "]");
-      out.push_back({"multi_gp" + tag,
-                     OP_MULTI_GP_LPDF,
-                     {flat(ygp), flat(Sn), wgp},
-                     {K, N},
-                     mode(active, propto),
-                     3});
-    }
+  // wishart, inv_wishart, multi_gp and lkj_corr are runtime/stdlib Stan
+  // functions, which test_stdlib_matrix compares with Stan Math.
   for (bool propto : {false, true})
     out.push_back(
         {std::string("dirichlet_multinomial") + (propto ? "[propto]" : ""),
@@ -400,19 +361,6 @@ std::vector<Case> cases() {
            k_idata,
            mode(active, propto),
            4});
-  const MatD Lc = corr_chol(K, 0.4);
-  const MatD Rc = Lc * Lc.transpose();
-  for (unsigned active : {0x3u, 0x1u, 0x2u})
-    for (bool propto : {false, true}) {
-      const std::string tag =
-          "[" + std::to_string(active) + (propto ? " propto]" : "]");
-      out.push_back({"lkj_corr" + tag,
-                     OP_LKJ_CORR_LPDF,
-                     {flat(Rc), {2.5}},
-                     k_idata,
-                     mode(active, propto),
-                     2});
-    }
   out.push_back({"von_mises_cdf",
                  OP_VON_MISES_CDF,
                  {{0.4, -1.1, 2.0}, {0.3}, {1.6}},
@@ -505,29 +453,6 @@ void stan_math_oracle() {
       expect_bits("mnprec oracle dOmega", r.adj[2][(size_t)i],
                   Ov.data()[i].adj());
   }
-  {
-    stan::math::nested_rev_autodiff nested;
-    const MatD L = corr_chol(K, 0.4);
-    const MatD R = L * L.transpose();
-    Eigen::Matrix<var, -1, -1> Lv(K, K);
-    for (int i = 0; i < K * K; ++i) Lv.data()[i] = R.data()[i];
-    var eta = 2.5;
-    var lp = stan::math::lkj_corr_lpdf<false>(Lv, eta);
-    lp.grad();
-    Options fast;
-    fast.unit = true;
-    const Run r = run({"lkj oracle",
-                       OP_LKJ_CORR_LPDF,
-                       {flat(R), {2.5}},
-                       {K},
-                       mode(0x3, false),
-                       2},
-                      fast);
-    expect_bits("lkj oracle value", r.value, lp.val());
-    expect_bits("lkj oracle deta", r.adj[1][0], eta.adj());
-    for (int i = 0; i < K * K; ++i)
-      expect_bits("lkj oracle dL", r.adj[0][(size_t)i], Lv.data()[i].adj());
-  }
 }
 
 void rejections() {
@@ -569,25 +494,6 @@ void rejections() {
                   mvt,
                   mode(0x7, false),
                   3});
-  compare_reject({"wishart nu small",
-                  OP_WISHART_LPDF,
-                  {flat(S), {1.0}, flat(S)},
-                  {K},
-                  mode(0x7, false),
-                  3});
-  const MatD L = corr_chol(K, 0.4);
-  compare_reject({"lkj eta<0",
-                  OP_LKJ_CORR_LPDF,
-                  {flat(L * L.transpose()), {-1.0}},
-                  {K},
-                  mode(0x3, false),
-                  2});
-  compare_reject({"lkj_corr not corr",
-                  OP_LKJ_CORR_LPDF,
-                  {flat(S), {2.0}},
-                  {K},
-                  mode(0x3, false),
-                  2});
   compare_reject({"dirichlet_multinomial alpha<0",
                   OP_DIRICHLET_MULTINOMIAL_LPMF,
                   {{0.8, -1.0, 2.6}},
@@ -705,13 +611,6 @@ int main() {
                    mode(0x7, false),
                    3},
                   0, 1);
-    compare_alias({"wishart W=S",
-                   OP_WISHART_LPDF,
-                   {flat(S), {K + 1.5}, flat(S)},
-                   {K},
-                   mode(0x7, false),
-                   3},
-                  0, 2);
   }
   stan_math_oracle();
   rejections();

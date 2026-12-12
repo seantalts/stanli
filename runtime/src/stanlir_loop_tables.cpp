@@ -845,6 +845,10 @@ class Recorder {
         return instance(oi) >= 0;
       case OpKind::Rng:
         return fail(Fail::Stop);
+      // Its region, a pullback, runs only in a reverse sweep: the op is
+      // copied with it, as a control op is.
+      case OpKind::CustomVjp:
+        return opaque(oi);
       case OpKind::TargetAdd: {
         // Adding a known +0.0 changes nothing: the target starts at +0.0,
         // and in round-to-nearest no sum of terms makes it -0.0.
@@ -889,7 +893,6 @@ class Recorder {
       case OpKind::Copy:
       case OpKind::CheckIndex:
       case OpKind::DotRun:
-      case OpKind::CustomVjp:
       case OpKind::Count_:
         break;
     }

@@ -62,6 +62,16 @@ loop it matches a scalar reference bit for bit but runs about 4–5× slower
 than clang, because it keeps every value in memory
 ([results](../../../notes/execution/2026-12-06-stanlir-jit-crate.md)).
 
+Functions written in Stan under `runtime/stdlib` (`runtime/stdlib/README.md`)
+replace Stan Math where they are as accurate and fast: all eight
+matrix-argument densities, `std_normal_lcdf`/`lccdf` of a real and
+`log_inv_logit_diff`, the last two with a hand-written derivative (`@vjp`).
+The dense densities first waited for a values-only LDLT
+([2026-12-12, matrix densities](../../../notes/execution/2026-12-12-stdlib-matrix-densities.md));
+with it they prepare in 2–5 ms, and their gradients are level or faster
+([2026-12-12, one stdlib program](../../../notes/execution/2026-12-12-stdlib-unified-mir.md)).
+The scalar density families of `gen_stdlib.py` are next.
+
 Dynamic storage, general call frames/recursion, some active-density solver
 inputs, and preparation/initialization remain distinct contracts. Verify exact
 current admission in source/tests before treating a historical refusal as open.

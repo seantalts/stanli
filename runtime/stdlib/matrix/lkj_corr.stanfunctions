@@ -1,0 +1,17 @@
+// lkj_corr_lpdf(y | eta), after Stan Math's prim/prob/lkj_corr_lpdf.hpp.
+// Stan Math sums the logarithms of the LDLT factor's D, the log determinant
+// of y; twice the sum of those of the Cholesky factor's diagonal is the
+// same, with the same derivative.
+real lkj_corr_lpdf(matrix y, real eta) {
+  check_positive("lkj_corr_lpdf", "Shape parameter", eta);
+  check_corr_matrix("lkj_corr_lpdf", "Correlation matrix", y);
+  int k = rows(y);
+  if (k == 0) return 0;
+  real lp = 0;
+  if (include_summand(eta)) lp += lkj_constant(eta, k);
+  // Stan Math leaves this out when eta is data and 1, where it is zero:
+  // the log determinant of a matrix that passed the check is finite.
+  if (include_summand(y, eta))
+    lp += (eta - 1.0) * log_determinant_chol(cholesky_decompose(y));
+  return lp;
+}

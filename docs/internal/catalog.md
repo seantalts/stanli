@@ -97,6 +97,7 @@ paths and hashes in raw records unchanged.
 
 | Document | Contents / use |
 | --- | --- |
+| [2026-12-12 · One stdlib MIR program, the dense matrix densities, and `@vjp` special functions](../../notes/execution/2026-12-12-stdlib-unified-mir.md) | Stage 2B-1: `stdlib.stan` compiled to one embedded program, dispatch by Stan name, the five intrinsics, all eight matrix densities off their kernels (preparation, memory and gradient table by K), `std_normal_lcdf` and `log_inv_logit_diff` as `@vjp` functions, rmsb timings, the `loop_data_tables` region bug, what Stage 2B-2 inherits. |
 | [2026-12-12 · Matrix-argument densities as stdlib Stan functions](../../notes/execution/2026-12-12-stdlib-matrix-densities.md) | Four Cholesky-form densities moved from var-tape kernels to `runtime/stdlib/matrix`; why the dense forms wait for an LDLT primitive (preparation and gradient table by K), per-loop preparation cost, the remaining kernels' missing shape checks. |
 | [2026-12-06 · StanLIR milestone 0B: Cranelift JIT crate](../../notes/execution/2026-12-06-stanlir-jit-crate.md) | Dated results, proof limits and linked evidence: SLR1/ABI 1 alignment with 0A, bitwise conformance with `InterpRunner`, bitwise GLM check, speed against clang, size, the `__muldc3` link hazard. |
 | [stanli_jit crate guide](../../rust/stanli_jit/README.md) | C ABI and SLR1 decoding, ops it cannot lower, differences from the interpreter, Fable A3 platform choices, prelink step, Windows UCRT64 considerations, open items. |

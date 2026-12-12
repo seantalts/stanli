@@ -42,7 +42,7 @@
 #include <stanli/stanlir_parfor.hpp>
 #include <stanli/parfor_loop.hpp>
 #include <stanli/reduce_sum.hpp>
-#include <stanli/stdlib_matrix.hpp>
+#include <stanli/stdlib_mir.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -839,6 +839,25 @@ class Lowerer {
 
   // --- statements
   void stmts(const std::vector<mir::Stmt>& list, size_t from = 0);
+  // Whether the ops that `region` gained from position `from` on include a
+  // Reject, which always throws, in a function body whose results all have
+  // values. The rest of the statement list never runs, and lowering it
+  // could refuse shapes that the reject names (a stdlib density's size
+  // check, then its terms).
+  bool rejected_since(RegionId region, size_t from) {
+    if (frames_.size() < 2 || b_.current_region() != region) return false;
+    const std::vector<OpId>& ops = m_.region(region).ops;
+    bool rejected = false;
+    for (size_t k = from; k < ops.size() && !rejected; ++k)
+      rejected = m_.op(ops[k]).kind == OpKind::Reject ||
+                 m_.op(ops[k]).kind == OpKind::FatalError;
+    if (!rejected) return false;
+    // A frame without result views (a callback's) has one result.
+    const size_t n = std::max<size_t>(1, frame().result_views.size());
+    for (size_t k = 0; k < n; ++k)
+      if (find_local(result_key(k)) == nullptr) return false;
+    return true;
+  }
   // A declaration whose extent is known only at run time but takes one of
   // a few values that the expression shows: lowers list[k..] once per
   // value, inside an If on the extent, so each version has static shapes.
@@ -1085,12 +1104,23 @@ class Lowerer {
   std::optional<Val> var_pow(const Val& a, const Val& b);
   Val compare(CmpOp op, const Val& a, const Val& b);
   Val density(const mir::Expr& e, const DensitySpec& spec);
-  // A density of runtime/stdlib/matrix: its check, then the sum of the
-  // terms that propto keeps given which arguments are autodiff
-  // (stdlib_matrix.hpp), each inlined as a call of the family's function.
-  Val stdlib_density(const mir::Expr& e, const StdlibMatrixFamily& family,
-                     const std::vector<Val>& args,
-                     const std::vector<bool>& active, bool propto);
+  // A call of a Stan function that runtime/stdlib defines (stdlib_mir.hpp):
+  // the stdlib function `f`, inlined, through its pullback when it has
+  // one. With `flat`, f is the vector form of an elementwise function, and
+  // each container argument goes in as a vector of its elements.
+  std::optional<Val> stdlib_call(const mir::Expr& e, const mir::FunDef& f,
+                                 bool elementwise);
+  // A stdlib intrinsic (include_summand, any_empty, stanli_idx, fixed6,
+  // ldlt_d) called inside a stdlib function.
+  Val stdlib_intrinsic_call(const mir::Expr& e);
+  // What any_empty() and stanli_idx() give inside the stdlib call being
+  // lowered: whether any of its container arguments is empty, and the
+  // element that a vectorized check reads (0: a scalar argument).
+  struct StdlibContext {
+    bool any_empty = false;
+    Val idx;
+  };
+  std::vector<StdlibContext> stdlib_context_;
   // A density whose integer arguments write_array computes as it runs
   // (OP_RUNTIME_INT_DENSITY, density_registry.hpp).
   Val runtime_int_density(const mir::Expr& e, const DensitySpec& spec);
@@ -1226,8 +1256,8 @@ class Lowerer {
   // deeper. A FunDef's address names one overload: funs_ and the callback
   // entry points hold them for the whole lowering.
   std::vector<const mir::FunDef*> active_udfs_;
-  // Inside a runtime/stdlib/matrix function: fatal_error() there is Stan
-  // Math's std::invalid_argument.
+  // Inside a runtime/stdlib function: fatal_error() there is Stan Math's
+  // std::invalid_argument, and the stdlib intrinsics are defined.
   int stdlib_depth_ = 0;
   // Whether one more inlined call would recurse past kInlineDepthMax or
   // need more stack than this thread has (nesting_limit: each level holds
@@ -2631,7 +2661,10 @@ bool Lowerer::version_extent(const std::vector<mir::Stmt>& list, size_t k) {
 void Lowerer::stmts(const std::vector<mir::Stmt>& list, size_t from) {
   for (size_t k = from; k < list.size(); ++k) {
     if (version_extent(list, k)) return;
+    const RegionId region = b_.current_region();
+    const size_t before = m_.region(region).ops.size();
     stmt(list[k]);
+    if (rejected_since(region, before)) return;
     const FlagState state = flags();
     if (state == FlagState::Set) return;
     if (state == FlagState::Runtime) {
@@ -3717,10 +3750,19 @@ void Lowerer::message(const mir::Stmt& s, MessageAction action) {
   std::vector<ValueId> values;
   std::vector<MessageShape> shapes;
   MessageSpec spec = lower_message_arguments(
-      s.fn_args, s.print_layout, [&](const mir::Expr& argument) {
-        const Val v = expr(argument);
+      s.fn_args, s.print_layout, [&](const mir::Expr& message_argument) {
+        // A stdlib message prints fixed6(x) as std::to_string(x).
+        const bool fixed6 =
+            stdlib_depth_ > 0 && message_argument.kind == mir::Expr::FunApp &&
+            message_argument.fn_lib == mir::Expr::Lib::StanLib &&
+            message_argument.name == "fixed6" &&
+            message_argument.args.size() == 1;
+        const mir::Expr& argument =
+            fixed6 ? message_argument.args[0] : message_argument;
+        const Val v = fixed6 ? to_real(expr(argument)) : expr(argument);
         values.push_back(materialize(v));
         MessageShape shape;
+        shape.fixed6 = fixed6;
         shape.integer = message_integer(argument);
         if (v.kind == ViewKind::Array) {
           shape.dims = v.dims;
@@ -3738,8 +3780,8 @@ void Lowerer::message(const mir::Stmt& s, MessageAction action) {
   OpKind kind = action == MessageAction::Print    ? OpKind::Print
                 : action == MessageAction::Reject ? OpKind::Reject
                                                   : OpKind::FatalError;
-  // A stdlib density's fatal_error() is Stan Math's std::invalid_argument
-  // (stdlib_matrix.hpp), which deferred_error raises the same way.
+  // A stdlib function's fatal_error() is Stan Math's std::invalid_argument
+  // (stdlib_mir.hpp), which deferred_error raises the same way.
   if (stdlib_depth_ > 0 && action == MessageAction::Fatal) {
     spec.error = MessageError::InvalidArgument;
     kind = OpKind::Reject;
@@ -6124,15 +6166,6 @@ Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
     const DensityCallPlan plan = density_call_plan(
         *spec, plan_arguments, e->fn_propto && frame().propto);
     if (plan.empty_result) return known_scalar(0.0, false);
-    if (const StdlibMatrixFamily* family = stdlib_matrix_family(e->name)) {
-      if (spec->integer_args != 0 || plan.data_term)
-        refuse(e->name + ": a stdlib density with integer arguments");
-      std::vector<bool> active;
-      for (const DensityCallArgument& a : plan_arguments)
-        active.push_back(a.active);
-      return stdlib_density(*e, *family, args, active,
-                            e->fn_propto && frame().propto);
-    }
     if (plan.data_term) args.push_back(known_scalar(*plan.data_term, false));
     std::vector<int32_t> idata(plan.idata.begin(), plan.idata.end());
     return kernel(spec->opcode, args, Val{}, plan.variant, plan.activity_mask,
@@ -6297,72 +6330,106 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   return out;
 }
 
-Val Lowerer::stdlib_density(const mir::Expr& e,
-                            const StdlibMatrixFamily& family,
-                            const std::vector<Val>& args,
-                            const std::vector<bool>& active, bool propto) {
-  std::vector<mir::UnsizedView> views;
-  uint32_t active_mask = 0;
+std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
+                                        const mir::FunDef& f,
+                                        bool elementwise) {
+  if (f.arg_names.size() != e.args.size())
+    refuse("call of " + f.name + " with the wrong number of arguments");
+  check_inline_depth();
+  StdlibContext context;
+  context.idx = known_scalar(0, true);
+  std::vector<Val> args;
+  std::vector<bool> vars;
+  // For an elementwise call, the containers' shape, which the result takes.
+  std::optional<Val> shape;
   for (size_t k = 0; k < e.args.size(); ++k) {
-    views.push_back(e.args[k].unsized);
-    if (active[k]) active_mask |= 1u << k;
+    Val v = expr(e.args[k]);
+    if (!v.scalar()) {
+      context.any_empty = context.any_empty || v.len == 0;
+      if (elementwise) {
+        // Containers of different extents: Stan Math's size check rejects
+        // the call (stdlib_overload).
+        if (shape && (shape->len != v.len || shape->rows != v.rows ||
+                      shape->cols != v.cols || shape->dims != v.dims))
+          return std::nullopt;
+        if (!shape) shape = v;
+        v.kind = ViewKind::Vector;
+        v.leaf = ViewKind::Flat;
+        v.dims.clear();
+        v.rows = v.cols = 0;
+      }
+    }
+    if (v.is_int && f.arg_views[k].leaf != mir::UnsizedLeaf::Int)
+      v = to_real(v);
+    vars.push_back(!v.is_int && autodiff(e.args[k]));
+    args.push_back(std::move(v));
   }
-  // The family's functions call each other, not the model's.
+  const bool propto = e.fn_propto && frame().propto;
+  // The stdlib's functions call each other, not the model's.
   struct Scope {
     Lowerer& l;
     const FunMap* funs;
-    explicit Scope(Lowerer& lowerer, const FunMap* inner)
-        : l(lowerer), funs(lowerer.funs_) {
-      l.funs_ = inner;
+    Scope(Lowerer& lowerer, StdlibContext c) : l(lowerer), funs(lowerer.funs_) {
+      l.funs_ = &stdlib_functions();
       ++l.stdlib_depth_;
+      l.stdlib_context_.push_back(std::move(c));
     }
     ~Scope() {
       l.funs_ = funs;
       --l.stdlib_depth_;
+      l.stdlib_context_.pop_back();
     }
-  } scope(*this, family.funs);
-  const auto pick = [&](const std::vector<const mir::FunDef*>& overloads) {
-    const mir::FunDef* f = stdlib_matrix_overload(overloads, views);
-    if (f == nullptr)
-      refuse(e.name + ": no stdlib function takes these argument types");
-    return f;
-  };
-  const auto call = [&](const mir::FunDef& f) {
-    check_inline_depth();
-    pending_formal_exprs_.clear();
-    return function_body(f, args, active, false);
-  };
-  // A check that always rejects these arguments (a size mismatch that it
-  // names, say) leaves a Reject in this region, and the terms, which the
-  // shapes may not allow, never run. unreachable() cannot say this: it
-  // keeps only the last reject, and the check's later conditional rejects
-  // sit in child regions.
-  const RegionId region = b_.current_region();
-  const size_t first_op = m_.region(region).ops.size();
-  if (!family.check.empty()) call(*pick(family.check));
-  for (size_t k = first_op; k < m_.region(region).ops.size(); ++k)
-    if (m_.op(m_.region(region).ops[k]).kind == OpKind::Reject)
-      return known_scalar(0.0, false);
-  std::optional<Val> total;
-  for (const StdlibMatrixFamily::Term& term : family.terms) {
-    if (propto && (term.gate & active_mask) == 0) continue;
-    const mir::FunDef& f = *pick(term.overloads);
-    const std::optional<Val> value = call(f);
-    if (!value || !value->scalar()) refuse(f.name + " returned no real");
-    if (!total) {
-      total = value;
-    } else if (total->known && value->known) {
-      total = known_scalar(total->kv[0] + value->kv[0], false);
-    } else {
-      Val sum = known_scalar(0.0, false);
-      sum.known = false;
-      sum.kv.clear();
-      sum.v =
-          b_.binary(BinaryOp::Add, materialize(*total), materialize(*value));
-      total = sum;
-    }
+  } scope(*this, std::move(context));
+  pending_formal_exprs_.clear();
+  std::optional<Val> out = custom_vjp_call(f, args, vars, propto);
+  if (!out) out = function_body(f, args, vars, propto);
+  if (!out) refuse(f.name + " returned no value");
+  if (!shape) return *out;
+  Val r = *shape;
+  r.v = out->v;
+  r.is_int = false;
+  r.known = out->known;
+  r.kv = out->kv;
+  return r;
+}
+
+Val Lowerer::stdlib_intrinsic_call(const mir::Expr& e) {
+  const StdlibContext* context =
+      stdlib_context_.empty() ? nullptr : &stdlib_context_.back();
+  if (e.name == "include_summand") {
+    // Stan Math's include_summand<propto, T...>: without propto, or when
+    // any of the arguments is autodiff. Known now, so the branch that it
+    // guards is lowered only where it runs.
+    bool keep = !frame().propto;
+    for (const mir::Expr& a : e.args) keep = keep || autodiff(a);
+    return known_scalar(keep ? 1 : 0, true);
   }
-  return total ? *total : known_scalar(0.0, false);
+  if (e.name == "any_empty")
+    return known_scalar(context && context->any_empty ? 1 : 0, true);
+  if (e.name == "stanli_idx")
+    return context ? context->idx : known_scalar(0, true);
+  // fixed6 formats its argument in a message (message()); elsewhere it is
+  // the value.
+  if (e.name == "fixed6" && e.args.size() == 1) return to_real(expr(e.args[0]));
+  if (e.name == "ldlt_d" && e.args.size() == 1) {
+    const Val a = to_real(expr(e.args[0]));
+    if (a.kind != ViewKind::Matrix || a.rows != a.cols)
+      refuse("ldlt_d of a matrix that is not square");
+    Val out;
+    out.kind = ViewKind::Vector;
+    out.len = a.rows;
+    if (a.known) {
+      const Eigen::VectorXd d = stdlib_ldlt_d(
+          Eigen::Map<const Eigen::MatrixXd>(a.kv.data(), a.rows, a.cols));
+      out.known = true;
+      out.kv.assign(d.data(), d.data() + d.size());
+      return out;
+    }
+    // A check reads it: no derivative.
+    return kernel(OP_LDLT_D, {a}, out, 0, 0, {(int32_t)a.rows}, e.name);
+  }
+  refuse("stdlib intrinsic " + e.name + " with " +
+         std::to_string(e.args.size()) + " arguments");
 }
 
 Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
@@ -6431,9 +6498,14 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
   // A solver differentiates its callback with its own AD, which cannot run
   // a pullback. Differentiating the primal instead would give f different
   // derivatives in different places.
-  if (m_.functions[fn_].role == FunctionRole::Callback)
+  if (m_.functions[fn_].role == FunctionRole::Callback) {
+    // A stdlib function's primal is the function itself, so the solver's
+    // AD may differentiate it there: a model that calls std_normal_lcdf in
+    // an ODE right-hand side compiles as it did with Stan Math's kernel.
+    if (stdlib_depth_ > 0) return std::nullopt;
     refuse("@vjp function '" + f.name +
            "' is not supported inside solver callbacks");
+  }
   std::vector<mir::UnsizedView> g_views = f.arg_views;
   g_views.insert(g_views.end(), f.results.begin(), f.results.end());
   g_views.insert(g_views.end(), f.results.begin(), f.results.end());
@@ -7436,6 +7508,28 @@ Val Lowerer::call(const mir::Expr& e) {
       if (opts.higher_order(e, calls, &out)) return from_region(out);
     }
     refuse("higher-order call " + e.name);
+  }
+  if (e.fn_lib == mir::Expr::Lib::StanLib) {
+    if (stdlib_depth_ > 0 && stdlib_intrinsic(e.name))
+      return stdlib_intrinsic_call(e);
+    // gen_stdlib.py's probe lowers the older scalar families with
+    // std_normal_lcdf as its table primitive (stdlib_emit_primitives).
+    if (!opts.stdlib_emit_primitives) {
+      std::vector<mir::UnsizedView> views;
+      for (const mir::Expr& a : e.args) views.push_back(a.unsized);
+      bool elementwise = false;
+      const mir::FunDef* f = stdlib_overload(e.name, views, &elementwise);
+      // A solver callback differentiates what it calls, so a function that
+      // reaches @vjp would lose its pullback there (std_normal_lcdf's is
+      // Stan Math's approximate dncdf, which its primal's derivative misses
+      // by up to 6e-5). It calls Stan Math's function, as CmdStan does.
+      if (f && m_.functions[fn_].role == FunctionRole::Callback &&
+          stdlib_reaches_vjp(e.name))
+        f = nullptr;
+      if (f)
+        if (std::optional<Val> out = stdlib_call(e, *f, elementwise))
+          return std::move(*out);
+    }
   }
   if (e.fn_lib == mir::Expr::Lib::UserDefined) {
     if (!funs_) refuse("user function " + e.name + " without bodies");
