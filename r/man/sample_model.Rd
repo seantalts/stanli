@@ -7,7 +7,7 @@
 sample_model(
   model,
   chains = 4,
-  seed = 1,
+  seed = NULL,
   warmup = 1000,
   samples = 1000,
   thin = 1,
@@ -33,9 +33,12 @@ sample_model(
 \arguments{
 \item{model}{A `stanli_model`.}
 
-\item{chains, seed, warmup, samples, thin}{Sampler configuration. `seed` is
-also the model-construction seed for this run when transformed data
-draws from it; see [stanli_model()].}
+\item{chains, seed, warmup, samples, thin}{Sampler configuration. When `seed`
+is `NULL` (default), a seed is drawn from R's RNG (advancing
+`.Random.seed` by one draw so `set.seed()` makes runs reproducible); an
+explicit `seed` leaves `.Random.seed` untouched. `seed` is also the
+model-construction seed for this run when transformed data draws from
+it; see [stanli_model()].}
 
 \item{delta}{Target acceptance statistic.}
 
@@ -66,10 +69,6 @@ each phase, plus the first and last transition of the phase. Set to 0 to
 suppress the progress lines and the timing and sampler-problem summaries.
 The sampler's own notices (a rejected proposal, too few warmup iterations
 to adapt) print whatever `refresh` is, as in CmdStan.}
-
-\item{show_messages}{`FALSE` drops those notices, and with them anything
-the model itself prints, during sampling. `TRUE` (the default) shows them.
-It does not apply with `fixed_param = TRUE`, which has no sampler notices.}
 
 \item{threads_per_chain}{Deprecated. Set the thread count when building
 the model, with `stanli_model(threads_per_chain = )`; sampling uses the
@@ -125,6 +124,10 @@ draws, chain for chain, as four one-chain runs with `chain_id = 1:4` and
 the same `seed`. With `pathfinder_init` the starts of all chains come from
 one Pathfinder run seeded by the first chain's id, so that equality does
 not hold.}
+
+\item{show_messages}{`FALSE` drops those notices, and with them anything
+the model itself prints, during sampling. `TRUE` (the default) shows them.
+It does not apply with `fixed_param = TRUE`, which has no sampler notices.}
 }
 \value{
 An object of class `stanli_fit`. Its `report` element contains

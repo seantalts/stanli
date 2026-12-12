@@ -218,14 +218,16 @@ read_utf8_file <- function(path) {
 #'   gradients all use it.
 #'   To run with another count, build a new model with `stanli_model()`.
 #'   Requires a thread-safe runtime for values above 1.
-#' @param seed The model-construction seed: RNG calls in transformed data
-#'   draw from it once, here, the way CmdStan's generated constructor does.
-#'   [sample_model()] and [optimize_model()] forward their own `seed` here
-#'   when transformed data drew from it, rebuilding the model for that run,
-#'   so one seed governs a whole run as it does in CmdStan. The rebuilt
-#'   model is the one the fit carries as `fit$model`; the object passed in
-#'   is unchanged. A rebuilt model keeps the `threads_per_chain` it was
-#'   built with.
+#' @param seed Optional model-construction seed (a nonnegative integer, or
+#'   `NULL` to draw one from R's RNG when `transformed data` draws random
+#'   numbers). Models whose `transformed data` has no RNG calls never touch
+#'   `.Random.seed` when `seed` is `NULL`, and an explicit `seed` always
+#'   leaves `.Random.seed` untouched. [sample_model()] and [optimize_model()]
+#'   forward their own `seed` here when transformed data drew from it,
+#'   rebuilding the model for that run, so one seed governs a whole run as
+#'   it does in CmdStan. The rebuilt model is the one the fit carries as
+#'   `fit$model`; the object passed in is unchanged. A rebuilt model keeps
+#'   the `threads_per_chain` it was built with.
 #' @param include_paths Character vector of directories searched in order for
 #'   Stan `#include` files, followed by the directory containing `file` (or the
 #'   current directory for `code`). Nested includes use the same search path.
@@ -253,9 +255,11 @@ read_utf8_file <- function(path) {
 #'   instead. Either message is what to include in a bug report.
 #' @export
 stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
-                         seed = 1, threads_per_chain = 1, include_paths = NULL,
+                         seed = NULL, threads_per_chain = 1, include_paths = NULL,
                          allow_interpreter = TRUE,
                          parallel_blas = FALSE) {
+  seed_omitted <- is.null(seed)
+  if (!seed_omitted) cstan_integer(seed, "seed", 0)
   cstan_integer(threads_per_chain, "threads_per_chain")
   if (!is.logical(allow_interpreter) || length(allow_interpreter) != 1L ||
       is.na(allow_interpreter))
@@ -294,14 +298,25 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
   }
   is_mir <- TRUE
+  initial_seed <- if (seed_omitted) 1L else seed
   model <- with_commit_note(build_model(
-    if (is_mir) mir else code, data_json, is_mir, seed,
+    if (is_mir) mir else code, data_json, is_mir, initial_seed,
     model_name = if (is.null(file)) "stanli_model" else
       tools::file_path_sans_ext(basename(file)),
     model_code = if (is.null(code)) character(0) else code,
     threads_per_chain = threads_per_chain,
     allow_interpreter = allow_interpreter, file = source_file,
     parallel_blas = parallel_blas))
+  if (seed_omitted && .Call("stanli_r_transformed_data_rng", model$ptr)) {
+    seed <- resolve_run_seed(NULL)
+    model <- with_commit_note(build_model(
+      if (is_mir) mir else code, data_json, is_mir, seed,
+      model_name = model$model_name,
+      model_code = model$model_code,
+      threads_per_chain = threads_per_chain,
+      allow_interpreter = allow_interpreter, file = source_file,
+      parallel_blas = parallel_blas))
+  }
   warn_compiler_messages(.Call("stanli_r_compiler_messages", model$ptr))
   note <- .Call("stanli_r_warnings", model$ptr)
   if (nzchar(note)) warning(note, call. = FALSE)
@@ -391,6 +406,15 @@ run_threads <- function(model, threads_per_chain, caller) {
       if (threads_per_chain == 1) " thread." else " threads."),
       class = "deprecatedWarning"))
   threads_per_chain
+}
+
+# Resolve an optional run seed. NULL draws one from R's RNG (advancing
+# .Random.seed by one draw so set.seed() makes omitted-seed runs
+# reproducible); an explicit seed is validated without touching .Random.seed.
+resolve_run_seed <- function(seed) {
+  if (is.null(seed)) return(sample.int(.Machine$integer.max, 1L))
+  cstan_integer(seed, "seed", 0)
+  seed
 }
 
 # CmdStan builds the model under the run seed, so transformed data that
@@ -750,9 +774,12 @@ complete_partial_inits <- function(model, values, init_radius, seed,
 #' `(seed, chain_id + c - 1)`.
 #'
 #' @param model A `stanli_model`.
-#' @param chains,seed,warmup,samples,thin Sampler configuration. `seed` is
-#'   also the model-construction seed for this run when transformed data
-#'   draws from it; see [stanli_model()].
+#' @param chains,seed,warmup,samples,thin Sampler configuration. When `seed`
+#'   is `NULL` (default), a seed is drawn from R's RNG (advancing
+#'   `.Random.seed` by one draw so `set.seed()` makes runs reproducible); an
+#'   explicit `seed` leaves `.Random.seed` untouched. `seed` is also the
+#'   model-construction seed for this run when transformed data draws from
+#'   it; see [stanli_model()].
 #' @param delta Target acceptance statistic.
 #' @param max_depth Maximum treedepth.
 #' @param save_warmup Keep the warmup draws.
@@ -845,7 +872,7 @@ complete_partial_inits <- function(model, values, init_radius, seed,
 #'   an adapted metric and step size. `initial_step_size` is the step size the
 #'   chains started from: `step_size` as passed, or 1.
 #' @export
-sample_model <- function(model, chains = 4, seed = 1, warmup = 1000,
+sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                          samples = 1000, thin = 1, delta = 0.8,
                          max_depth = 10, save_warmup = FALSE, init = NULL,
                          init_radius = 2, pathfinder_init = NULL,
@@ -856,7 +883,7 @@ sample_model <- function(model, chains = 4, seed = 1, warmup = 1000,
                          adapt_engaged = NULL, adapt_metric = TRUE,
                          chain_id = 1L, show_messages = TRUE) {
   threads_per_chain <- run_threads(model, threads_per_chain, "sample_model")
-  cstan_integer(seed, "seed", 0)
+  seed <- resolve_run_seed(seed)
   check_chain_id(chain_id, chains)
   chain_id <- as.integer(chain_id)
   opts <- list(
@@ -1250,15 +1277,17 @@ stanli_diagnose <- function(fit) {
 #' the model is lowered.
 #'
 #' @param model A `stanli_model`.
-#' @param seed,iter Optimizer configuration.
+#' @param seed,iter Optimizer configuration. When `seed` is `NULL` (default),
+#'   a seed is drawn from R's RNG; an explicit `seed` leaves `.Random.seed`
+#'   untouched.
 #' @param init Optional start on the unconstrained scale; see
 #'   [unconstrain()] to build one from constrained values.
 #' @param init_radius Random start radius.
-#' @return A list with `values` (named), `unconstrained`, and `lp`.
+#' @return A list with `values` (named), `unconstrained`, `lp`, and `seed`.
 #' @export
-optimize_model <- function(model, seed = 1, iter = 2000, init = NULL,
+optimize_model <- function(model, seed = NULL, iter = 2000, init = NULL,
                            init_radius = 2) {
-  cstan_integer(seed, "seed", 0)
+  seed <- resolve_run_seed(seed)
   iter <- sampler_integer(iter, "iter")
   init_radius <- sampler_number(init_radius, "init_radius")
   load_runtime()
@@ -1269,5 +1298,6 @@ optimize_model <- function(model, seed = 1, iter = 2000, init = NULL,
   r <- .Call("stanli_r_optimize", model$ptr, opts, init_vec)
   algorithm_interrupt(r, "optimization")
   names(r$values) <- model$columns
+  r$seed <- seed
   r
 }

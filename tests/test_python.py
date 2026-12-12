@@ -1167,6 +1167,49 @@ def test_sample_seed_reaches_the_sampler():
     assert not np.array_equal(a.draws(), c.draws())
 
 
+def test_default_seed_is_random_and_leaves_global_rngs_untouched():
+    import random
+    random.seed(12345)
+    np.random.seed(12345)
+    py_before = random.getstate()
+    np_before = np.random.get_state()
+
+    td_src = (
+        "transformed data { real shift = normal_rng(0, 1); } "
+        "parameters { real x; } "
+        "model { x ~ normal(shift, 1); }"
+    )
+    m1 = stanli.Model(stan_code=td_src)
+    m2 = stanli.Model(stan_code=td_src)
+    assert isinstance(m1._seed, int) and 0 <= m1._seed < 2 ** 32
+    assert isinstance(m2._seed, int) and 0 <= m2._seed < 2 ** 32
+    assert m1._seed != m2._seed
+
+    m = _normal()
+    f1 = m.sample(chains=1, warmup=20, samples=20, refresh=0)
+    f2 = m.sample(chains=1, warmup=20, samples=20, refresh=0)
+    assert isinstance(f1.seed, int) and 0 <= f1.seed < 2 ** 32
+    assert isinstance(f2.seed, int) and 0 <= f2.seed < 2 ** 32
+    assert f1.seed != f2.seed
+    assert not np.array_equal(f1.draws(), f2.draws())
+
+    # Continuing a default-seeded fit preserves its resolved seed
+    more = m.sample(continue_from=f1, samples=10, refresh=0)
+    assert more.seed == f1.seed
+
+    o1 = m.optimize()
+    o2 = m.optimize()
+    assert isinstance(o1.seed, int) and 0 <= o1.seed < 2 ** 32
+    assert isinstance(o2.seed, int) and 0 <= o2.seed < 2 ** 32
+    assert o1.seed != o2.seed
+
+    assert random.getstate() == py_before
+    np_after = np.random.get_state()
+    assert np_after[0] == np_before[0]
+    assert np.array_equal(np_after[1], np_before[1])
+    assert np_after[2:] == np_before[2:]
+
+
 def test_summary_and_diagnostics():
     m = _es()
     fit = m.sample(chains=4, seed=4, warmup=300, samples=300, refresh=0)
@@ -2268,7 +2311,7 @@ def test_sample_rejects_bad_counts_with_clear_messages():
 
 
 def test_sample_rejects_bad_seed_and_wrong_types():
-    for seed in ("a", None, 1.5, -1, True, [1]):
+    for seed in ("a", 1.5, -1, True, [1]):
         _bad_sample_argument(ValueError, "seed must be an integer >= 0",
                              seed=seed)
     _bad_sample_argument(ValueError, "seed must be at most 4294967295",

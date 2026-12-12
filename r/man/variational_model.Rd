@@ -7,7 +7,7 @@
 variational_model(
   model,
   algorithm = c("meanfield", "fullrank"),
-  seed = 1,
+  seed = NULL,
   iter = 10000,
   grad_samples = 1,
   elbo_samples = 100,
@@ -28,8 +28,9 @@ variational_model(
 \item{algorithm}{`"meanfield"` for independent normals, `"fullrank"` for a
 normal with a full covariance matrix.}
 
-\item{seed}{Seed. Also the model-construction seed for this run when
-transformed data draws from it; see [stanli_model()].}
+\item{seed}{Optional integer seed, or `NULL` (default) to draw one from
+R's RNG. Also the model-construction seed for this run when transformed
+data draws from it; see [stanli_model()].}
 
 \item{iter}{Maximum number of iterations.}
 

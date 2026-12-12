@@ -4,12 +4,14 @@
 \alias{optimize_model}
 \title{Find the posterior mode by L-BFGS}
 \usage{
-optimize_model(model, seed = 1, iter = 2000, init = NULL, init_radius = 2)
+optimize_model(model, seed = NULL, iter = 2000, init = NULL, init_radius = 2)
 }
 \arguments{
 \item{model}{A `stanli_model`.}
 
-\item{seed, iter}{Optimizer configuration.}
+\item{seed, iter}{Optimizer configuration. When `seed` is `NULL` (default),
+a seed is drawn from R's RNG; an explicit `seed` leaves `.Random.seed`
+untouched.}
 
 \item{init}{Optional start on the unconstrained scale; see
 [unconstrain()] to build one from constrained values.}
@@ -17,7 +19,7 @@ optimize_model(model, seed = 1, iter = 2000, init = NULL, init_radius = 2)
 \item{init_radius}{Random start radius.}
 }
 \value{
-A list with `values` (named), `unconstrained`, and `lp`.
+A list with `values` (named), `unconstrained`, `lp`, and `seed`.
 }
 \description{
 Returns the posterior MODE. CmdStan's `optimize` defaults to

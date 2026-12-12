@@ -16,6 +16,7 @@ import operator
 import os
 import pathlib
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -1384,6 +1385,7 @@ class OptimizeResult(dict):
     """
     unconstrained = None
     lp = None
+    seed = None
 
     def __init__(self, data, variables=None):
         super().__init__(data)
@@ -1456,6 +1458,12 @@ def _seed_arg(seed):
     return n
 
 
+def _resolve_seed(seed):
+    if seed is None:
+        return secrets.randbits(32)
+    return _seed_arg(seed)
+
+
 def _real_arg(name, value):
     if (isinstance(value, (bool, np.bool_))
             or not isinstance(value, numbers.Real)):
@@ -1510,7 +1518,7 @@ def _inv_metric_buffer(inv_metric, metric, chains, n):
 # What sample(continue_from=) takes from the fit and refuses from the caller,
 # with the defaults that mean "not passed".
 _CONTINUE_FIXED = {
-    "chains": 4, "seed": 1, "warmup": 1000, "delta": 0.8, "max_depth": 10,
+    "chains": 4, "seed": None, "warmup": 1000, "delta": 0.8, "max_depth": 10,
     "thin": 1, "save_warmup": False, "inits": None, "init_radius": 2.0,
     "pathfinder_init": None, "metric": "diag_e", "inv_metric": None,
     "step_size": None, "adapt_engaged": None, "adapt_metric": True,
@@ -1635,7 +1643,7 @@ class Model:
     """
 
     def __init__(self, stan_file=None, data=None, stan_code=None, mir=None,
-                 seed=1, threads_per_chain=1, include_paths=None,
+                 seed=None, threads_per_chain=1, include_paths=None,
                  allow_interpreter=True,
                  parallel_blas=False, _parallel_write_array="auto"):
         self._lock = threading.RLock()
@@ -1644,7 +1652,7 @@ class Model:
             raise ValueError("_parallel_write_array must be one of "
                              + ", ".join(_PARALLEL_WRITE_ARRAY))
         self._parallel_write_array = _PARALLEL_WRITE_ARRAY[_parallel_write_array]
-        seed = _seed_arg(seed)
+        seed = _resolve_seed(seed)
         if not isinstance(allow_interpreter, bool):
             raise TypeError("allow_interpreter must be True or False")
         self._allow_interpreter = allow_interpreter
@@ -2029,7 +2037,7 @@ class Model:
         return found
 
     @_one_call_at_a_time
-    def optimize(self, *, seed=1, iter=2000, jacobian=True, init=None,
+    def optimize(self, *, seed=None, iter=2000, jacobian=True, init=None,
                  init_radius=2.0):
         """The mode by L-BFGS -- the same optimizer CmdStan's `optimize` runs.
 
@@ -2047,7 +2055,8 @@ class Model:
         """
         opts = _OptimizeOpts()
         _lib.stanli_optimize_opts_init(ctypes.byref(opts))
-        opts.seed = _seed_arg(seed)
+        resolved_seed = _resolve_seed(seed)
+        opts.seed = resolved_seed
         opts.iter = _int_arg("iter", iter)
         opts.jacobian = 1
         opts.init_radius = _real_arg("init_radius", init_radius)
@@ -2088,10 +2097,11 @@ class Model:
                              variables)
         out.unconstrained = q
         out.lp = lp.value
+        out.seed = resolved_seed
         return out
 
     @_one_call_at_a_time
-    def sample(self, *, chains=4, seed=1, warmup=1000, samples=1000,
+    def sample(self, *, chains=4, seed=None, warmup=1000, samples=1000,
                delta=0.8, max_depth=10, thin=1, save_warmup=False,
                inits=None, init_radius=2.0, pathfinder_init=None,
                parallel_chains=None, refresh=100, show_messages=True,
@@ -2211,7 +2221,7 @@ class Model:
                 f"and the model keeps that count. Build the model with "
                 f"Model(..., threads_per_chain={threads_per_chain}) instead.",
                 DeprecationWarning)
-        seed = _seed_arg(seed)
+        seed = _resolve_seed(seed)
         if inits is not None:
             _reject_named_start("inits", inits)
         if metric not in _METRICS:

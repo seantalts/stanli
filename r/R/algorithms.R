@@ -149,8 +149,9 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
 #' @param model A `stanli_model`.
 #' @param algorithm `"meanfield"` for independent normals, `"fullrank"` for a
 #'   normal with a full covariance matrix.
-#' @param seed Seed. Also the model-construction seed for this run when
-#'   transformed data draws from it; see [stanli_model()].
+#' @param seed Optional integer seed, or `NULL` (default) to draw one from
+#'   R's RNG. Also the model-construction seed for this run when transformed
+#'   data draws from it; see [stanli_model()].
 #' @param iter Maximum number of iterations.
 #' @param grad_samples,elbo_samples Monte Carlo draws for each gradient and
 #'   for each evaluation of the lower bound.
@@ -188,13 +189,14 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
 #'   the wall time of the run.
 #' @export
 variational_model <- function(model, algorithm = c("meanfield", "fullrank"),
-                              seed = 1, iter = 10000, grad_samples = 1,
+                              seed = NULL, iter = 10000, grad_samples = 1,
                               elbo_samples = 100, eta = 1,
                               adapt_engaged = TRUE, adapt_iter = 50,
                               tol_rel_obj = 0.01, eval_elbo = 100,
                               draws = 1000, init = NULL, init_radius = 2,
                               refresh = 100) {
   algorithm <- match.arg(algorithm)
+  seed <- resolve_run_seed(seed)
   # The runtime checks the ranges. Its options call draws output_samples,
   # and refresh is not one of them, so those two are checked here.
   opts <- list(
@@ -231,7 +233,8 @@ variational_model <- function(model, algorithm = c("meanfield", "fullrank"),
 #' Pathfinder, what CmdStan's `pathfinder` method runs with `num_paths = 1`.
 #'
 #' @param model A `stanli_model`.
-#' @param seed Seed.
+#' @param seed Optional integer seed, or `NULL` (default) to draw one from
+#'   R's RNG.
 #' @param num_paths Must be 1. Multi-path Pathfinder, which runs several
 #'   paths and resamples their draws by importance, is not available in this
 #'   version; see Details.
@@ -265,13 +268,14 @@ variational_model <- function(model, algorithm = c("meanfield", "fullrank"),
 #'   element holds `lp__`, `lp_approx__`, and `path__`, which is 1 on every
 #'   draw.
 #' @export
-pathfinder_model <- function(model, seed = 1, num_paths = 1, draws = 1000,
+pathfinder_model <- function(model, seed = NULL, num_paths = 1, draws = 1000,
                              max_lbfgs_iters = 1000, num_elbo_draws = 25,
                              history_size = 5, init_alpha = 0.001,
                              tol_obj = 1e-12, tol_rel_obj = 1e4,
                              tol_grad = 1e-8, tol_rel_grad = 1e7,
                              tol_param = 1e-8, calculate_lp = TRUE,
                              init = NULL, init_radius = 2, refresh = 0) {
+  seed <- resolve_run_seed(seed)
   num_paths <- algorithm_count(num_paths, "num_paths")
   if (num_paths != 1L)
     stop("multi-path Pathfinder is not available in this version: Stan ",
@@ -317,7 +321,8 @@ pathfinder_model <- function(model, seed = 1, num_paths = 1, draws = 1000,
 #' method.
 #'
 #' @param model A `stanli_model`.
-#' @param seed Seed.
+#' @param seed Optional integer seed, or `NULL` (default) to draw one from
+#'   R's RNG.
 #' @param draws Number of draws.
 #' @param mode The mode to expand around: the result of [optimize_model()],
 #'   or a point on the unconstrained scale (see [unconstrain()]). `NULL` runs
@@ -341,9 +346,10 @@ pathfinder_model <- function(model, seed = 1, num_paths = 1, draws = 1000,
 #'   the approximation's unnormalized log density there. `mode` holds the
 #'   unconstrained point that was expanded around.
 #' @export
-laplace_model <- function(model, seed = 1, draws = 1000, mode = NULL,
+laplace_model <- function(model, seed = NULL, draws = 1000, mode = NULL,
                           jacobian = TRUE, iter = 2000, init = NULL,
                           init_radius = 2, calculate_lp = TRUE, refresh = 0) {
+  seed <- resolve_run_seed(seed)
   if (!stanfit_flag(jacobian, "jacobian"))
     stop("jacobian = FALSE is unsupported: stanli's compiled graph includes ",
          "the parameter-transform Jacobian", call. = FALSE)

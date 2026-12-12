@@ -7,7 +7,7 @@
 sample_walnuts(
   model,
   chains = 4,
-  seed = 1,
+  seed = NULL,
   warmup = 1000,
   samples = 1000,
   max_error = 0.5,
@@ -22,8 +22,9 @@ sample_walnuts(
 \arguments{
 \item{model}{A `stanli_model`.}
 
-\item{chains, seed, warmup, samples}{Number of chains, seed, warmup
-iterations and post-warmup draws per chain.}
+\item{chains, seed, warmup, samples}{Number of chains, seed (`NULL` draws
+from R's RNG; an explicit integer leaves `.Random.seed` untouched),
+warmup iterations and post-warmup draws per chain.}
 
 \item{max_error}{The largest change in the Hamiltonian allowed across one
 macro step before WALNUTS halves the step. Smaller values take smaller

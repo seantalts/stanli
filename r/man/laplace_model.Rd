@@ -6,7 +6,7 @@
 \usage{
 laplace_model(
   model,
-  seed = 1,
+  seed = NULL,
   draws = 1000,
   mode = NULL,
   jacobian = TRUE,
@@ -20,7 +20,8 @@ laplace_model(
 \arguments{
 \item{model}{A `stanli_model`.}
 
-\item{seed}{Seed.}
+\item{seed}{Optional integer seed, or `NULL` (default) to draw one from
+R's RNG.}
 
 \item{draws}{Number of draws.}
 
