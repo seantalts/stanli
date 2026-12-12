@@ -463,6 +463,12 @@ struct SpeculativeCheckedLoopSpec {
   bool is_var = false;
   // Optional flags for the post-loop TargetAdd(local_lp) (e.g. kCompensated).
   uint8_t target_add_flags = 0;
+  // Optional output pointer for value-returning vectorized densities (e.g.
+  // inside log_sum_exp, Add, Select). When non-null, emits a scalar-carried
+  // For(lo, hi, {0.0}) accumulator loop (guarded by If(any_oos) { yield -inf }
+  // else { Loop 2; yield acc }) instead of TargetAdd, and writes the resulting
+  // scalar F64 ValueId to *out_value.
+  ValueId* out_value = nullptr;
 };
 
 // Emits a two-phase checked block loop into `b`'s current region:
