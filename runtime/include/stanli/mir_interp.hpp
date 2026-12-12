@@ -37,6 +37,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/kernel_call.hpp>
+#include <stanli/stdlib_matrix.hpp>
 #include <stanli/structured_check.hpp>
 
 #include <stan/math.hpp>
@@ -719,14 +720,15 @@ class MirInterp {
                                    : values.back().dims;
                 shapes.push_back(std::move(shape));
               });
-          execute_message(
-              *action,
-              render_message(
-                  spec, values.size(),
-                  [&](size_t k) -> const MessageShape& { return shapes[k]; },
-                  [&](size_t k, int64_t i) {
-                    return val(values[k].r[static_cast<size_t>(i)]);
-                  }));
+          const std::string message = render_message(
+              spec, values.size(),
+              [&](size_t k) -> const MessageShape& { return shapes[k]; },
+              [&](size_t k, int64_t i) {
+                return val(values[k].r[static_cast<size_t>(i)]);
+              });
+          if (stdlib_ && *action == MessageAction::Fatal)
+            throw_message(MessageError::InvalidArgument, message);
+          execute_message(*action, message);
           return;
         }
         if (mir::internal_name(st) == "FnReadData") {
@@ -979,6 +981,11 @@ class MirInterp {
       result.r = {T(0.0)};
       return result;
     }
+    if (const StdlibMatrixFamily* family = stdlib_matrix_family(e.name)) {
+      if (spec.integer_args != 0 || plan.data_term)
+        fail(e.name + ": a stdlib density with integer arguments", e.raw);
+      return stdlib_density_eval(e, *family, values, plan_arguments, propto(e));
+    }
 
     std::vector<std::vector<T>> inputs;
     inputs.reserve(e.args.size() - (size_t)spec.integer_args);
@@ -1001,6 +1008,55 @@ class MirInterp {
     result.r = {run_kernel_call(e, spec.opcode, plan.variant,
                                 plan.activity_mask, std::move(plan.idata),
                                 std::move(inputs), 1)[0]};
+    return result;
+  }
+
+  // A density of runtime/stdlib/matrix, as Lowerer::stdlib_density lowers
+  // it: the family's check, then the sum of the terms that propto keeps
+  // given which arguments are autodiff.
+  Value stdlib_density_eval(const mir::Expr& e,
+                            const StdlibMatrixFamily& family,
+                            const std::vector<Value>& values,
+                            const std::vector<DensityCallArgument>& arguments,
+                            bool propto) {
+    std::vector<mir::UnsizedView> views;
+    std::vector<bool> types;
+    uint32_t active = 0;
+    for (size_t k = 0; k < e.args.size(); ++k) {
+      views.push_back(e.args[k].unsized);
+      types.push_back(arguments[k].active);
+      if (arguments[k].active) active |= 1u << k;
+    }
+    const auto run = [&](const std::vector<const mir::FunDef*>& overloads) {
+      const mir::FunDef* f = stdlib_matrix_overload(overloads, views);
+      if (f == nullptr)
+        fail(e.name + ": no stdlib function takes these argument types", e.raw);
+      // The family's functions call each other, not the model's.
+      MirInterp sub(*family.funs, where_, hooks_);
+      sub.native_extrema_ = native_extrema_;
+      sub.udf_depth_ = udf_depth_ + 1;
+      sub.propto_ctx_ = false;
+      sub.model_types_ = model_types_;
+      sub.stdlib_ = true;
+      sub.bind_argument_types(*f, &types);
+      for (size_t i = 0; i < values.size(); ++i)
+        sub.env_[f->arg_names[i]] = values[i];
+      if (sub.exec_all(f->body) == Flow::Return)
+        return std::move(sub.returned_);
+      return Value{};
+    };
+    if (!family.check.empty()) run(family.check);
+    Value result;
+    for (const StdlibMatrixFamily::Term& term : family.terms) {
+      if (propto && (term.gate & active) == 0) continue;
+      const Value value = run(term.overloads);
+      if (value.r.size() != 1) fail(e.name + ": a term returned no real");
+      if (result.r.empty())
+        result.r = value.r;
+      else
+        result.r[0] = result.r[0] + value.r[0];
+    }
+    if (result.r.empty()) result.r = {T(0.0)};
     return result;
   }
 
@@ -1630,6 +1686,9 @@ class MirInterp {
   bool propto_ctx_ = true;
   bool refuse_propto_ = false;
   bool model_types_ = false;
+  // Inside a runtime/stdlib/matrix function: fatal_error() there is Stan
+  // Math's std::invalid_argument (stdlib_matrix.hpp).
+  bool stdlib_ = false;
   bool propto(const mir::Expr& e) const {
     const bool on = e.fn_propto && propto_ctx_;
     if (on && refuse_propto_)
@@ -2134,6 +2193,7 @@ class MirInterp {
     sub.propto_ctx_ = propto;
     sub.refuse_propto_ = refuse_propto_;
     sub.model_types_ = model_types_;
+    sub.stdlib_ = stdlib_;
     return sub;
   }
 

@@ -13,6 +13,10 @@ namespace stanli {
 // rejected with an error that names the compilers that write portable MIR.
 mir::Program decode_program(std::string_view text);
 
+// The same from the binary payload that an envelope's base64 encodes, for
+// MIR that the runtime embeds (runtime/stdlib/gen/matrix_stdlib.inc).
+mir::Program decode_program_payload(std::string_view payload);
+
 }  // namespace stanli
 
 #endif

@@ -1724,15 +1724,15 @@ void test_release_defs_moving_ops() {
 // ---------------------------------------------------------------------------
 // 13. A kernel call whose output's adjoint is the sweep's seed carries
 // KernelSite::unit_seed (build_reverse_ad), and its forward then keeps the
-// gradient for the backward. lkj_corr_cholesky_lpdf(L | eta) with
-// L = [1, 0; r, sqrt(1 - r^2)]:
-//   direct:  target += lkj
-//   chain:   target += lkj + r
-//   loop:    for 3 trips, target += lkj (each trip)
-//   scaled:  target += 2 * lkj          (no mark)
-//   twice:   target += lkj; target += lkj (no mark)
-//   carried: acc = acc + lkj over 3 trips; target += acc (no mark)
-//   one:     target += lkj * 1          (no mark; the replay's reference)
+// gradient for the backward. dm = dirichlet_multinomial_lpmf({3, 5} | alpha)
+// with alpha = [r, eta]:
+//   direct:  target += dm
+//   chain:   target += dm + r
+//   loop:    for 3 trips, target += dm (each trip)
+//   scaled:  target += 2 * dm          (no mark)
+//   twice:   target += dm; target += dm (no mark)
+//   carried: acc = acc + dm over 3 trips; target += acc (no mark)
+//   one:     target += dm * 1          (no mark; the replay's reference)
 
 enum class SeedShape { Direct, Chain, Loop, Scaled, Twice, Carried, One };
 
@@ -1746,46 +1746,41 @@ SeedModel unit_seed_model(SeedShape shape) {
   SeedModel out;
   out.M = make([&](Builder& b) {
     KernelSite site;
-    const bool bound = bind_kernel_site(OP_LKJ_CORR_CHOL_LPDF,
-                                        DensityMode{0x3, false, false}.byte(),
-                                        {4, 1}, 1, {2}, nullptr, &site);
-    expect_true("lkj site binds", bound);
+    const bool bound = bind_kernel_site(OP_DIRICHLET_MULTINOMIAL_LPMF,
+                                        DensityMode{0x1, false, false}.byte(),
+                                        {2}, 1, {3, 5}, nullptr, &site);
+    expect_true("dirichlet_multinomial site binds", bound);
     out.plain_scratch = site.scratch_len;
     out.site = b.add_site(site);
     const ValueId r = b.param(Type::scalar());
     const ValueId eta = b.param(Type::scalar());
-    const auto factor = [&] {
-      const ValueId d =
-          b.unary(UnaryOp::Sqrt, b.binary(BinaryOp::Sub, b.constant(1.0),
-                                          b.binary(BinaryOp::Mul, r, r)));
-      return b.concat({b.constant(1.0), r, b.constant(0.0), d});
-    };
-    // The loop reads one factor, so that a trip saves nothing on the tape
+    const auto prior = [&] { return b.concat({r, eta}); };
+    // The loop reads one prior, so that a trip saves nothing on the tape
     // above the kernel's scratch.
-    const ValueId outer_L = shape == SeedShape::Loop ? factor() : ValueId{};
-    const auto lkj = [&] {
-      const ValueId L = outer_L.valid() ? outer_L : factor();
-      return b.call_kernel(out.site, {L, eta}, {Type::scalar()})[0];
+    const ValueId outer = shape == SeedShape::Loop ? prior() : ValueId{};
+    const auto dm = [&] {
+      const ValueId alpha = outer.valid() ? outer : prior();
+      return b.call_kernel(out.site, {alpha}, {Type::scalar()})[0];
     };
     switch (shape) {
       case SeedShape::Direct:
-        b.target_add(lkj());
+        b.target_add(dm());
         break;
       case SeedShape::Chain:
-        b.target_add(b.binary(BinaryOp::Add, lkj(), r));
+        b.target_add(b.binary(BinaryOp::Add, dm(), r));
         break;
       case SeedShape::Loop:
         b.for_loop(b.constant_i32(1), b.constant_i32(3), {},
                    [&](ValueId, const std::vector<ValueId>&) {
-                     b.target_add(lkj());
+                     b.target_add(dm());
                      return std::vector<ValueId>{};
                    });
         break;
       case SeedShape::Scaled:
-        b.target_add(b.binary(BinaryOp::Mul, lkj(), b.constant(2.0)));
+        b.target_add(b.binary(BinaryOp::Mul, dm(), b.constant(2.0)));
         break;
       case SeedShape::Twice: {
-        const ValueId t = lkj();
+        const ValueId t = dm();
         b.target_add(t);
         b.target_add(t);
         break;
@@ -1794,26 +1789,27 @@ SeedModel unit_seed_model(SeedShape shape) {
         const auto acc = b.for_loop(
             b.constant_i32(1), b.constant_i32(3), {b.constant(0.0)},
             [&](ValueId, const std::vector<ValueId>& c) {
-              return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], lkj())};
+              return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], dm())};
             });
         b.target_add(acc[0]);
         break;
       }
       case SeedShape::One:
-        b.target_add(b.binary(BinaryOp::Mul, lkj(), b.constant(1.0)));
+        b.target_add(b.binary(BinaryOp::Mul, dm(), b.constant(1.0)));
         break;
     }
   });
   return out;
 }
 
-double lkj_reference(double r, double eta) {
-  // log density of lkj_corr_cholesky for K = 2: the normalizing constant
-  // of LKJ(eta) for K = 2 plus (K - k - 1 + 2 eta - 2) log L[k][k].
-  const double d = std::sqrt(1 - r * r);
-  const double log_c = -std::log(2.0) * (2 * eta - 1) + std::lgamma(2 * eta) -
-                       2 * std::lgamma(eta);
-  return log_c + (2 * eta - 2) * std::log(d);
+double dm_reference(double r, double eta) {
+  // dirichlet_multinomial_lpmf(ns | alpha) = log N + lbeta(sum(alpha), N)
+  //   - sum over n_i > 0 of (log n_i + lbeta(alpha_i, n_i)), N = sum(ns).
+  const auto lbeta = [](double a, double b) {
+    return std::lgamma(a) + std::lgamma(b) - std::lgamma(a + b);
+  };
+  return std::log(8.0) + lbeta(r + eta, 8.0) - std::log(3.0) - lbeta(r, 3.0) -
+         std::log(5.0) - lbeta(eta, 5.0);
 }
 
 void test_unit_seed_marking() {
@@ -1822,7 +1818,7 @@ void test_unit_seed_marking() {
     SeedShape shape;
     const char* name;
     bool marked;
-    double lkj_terms;  // the lkj terms that the target adds
+    double dm_terms;  // the dm terms that the target adds
     double r_terms;
   };
   const Case cases[] = {
@@ -1877,11 +1873,10 @@ void test_unit_seed_marking() {
       expect_true(t + " tape consumed", r->frame().tape.f64_top == 0 &&
                                             r->frame().tape.trip_top == 0);
       expect_ulp(t + " lp", lp,
-                 c.lkj_terms * lkj_reference(x[0], x[1]) + c.r_terms * x[0],
-                 64);
+                 c.dm_terms * dm_reference(x[0], x[1]) + c.r_terms * x[0], 64);
       const std::vector<double> fd = finite_diff(
           [&](const std::vector<double>& p) {
-            return c.lkj_terms * lkj_reference(p[0], p[1]) + c.r_terms * p[0];
+            return c.dm_terms * dm_reference(p[0], p[1]) + c.r_terms * p[0];
           },
           x);
       for (size_t k = 0; k < x.size(); ++k)

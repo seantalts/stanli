@@ -724,7 +724,10 @@ Program read_program(Reader& reader) {
 }  // namespace
 
 Program read_portable_program(std::string_view bytes) {
-  const std::string payload = decode_payload(bytes);
+  return read_portable_payload(decode_payload(bytes));
+}
+
+Program read_portable_payload(std::string_view payload) {
   Reader reader(payload);
   Program result = read_program(reader);
   reader.finish();

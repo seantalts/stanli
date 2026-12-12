@@ -1,0 +1,29 @@
+// For lkj_corr_cholesky (and lkj_corr when it moves here).
+
+// Stan Math's do_lkj_constant(eta, K) (prim/prob/lkj_corr_log.hpp):
+// Lewandowski, Kurowicka, and Joe (2009) theorem 5. log(pi) and log(2) are
+// Stan Math's LOG_PI and LOG_TWO.
+real stdlib_lkj_constant(real eta, int K) {
+  int Km1 = K - 1;
+  real constant;
+  if (eta == 1.0) {
+    vector[Km1 %/% 2] denominator;
+    for (k in 1:(Km1 %/% 2)) denominator[k] = lgamma(2.0 * k);
+    constant = -sum(denominator);
+    if (K % 2 == 1) {
+      constant -= 0.25 * (K * K - 1) * 1.14472988584940017414
+                  - 0.25 * (Km1 * Km1) * 0.69314718055994530942
+                  - Km1 * lgamma(0.5 * (K + 1));
+    } else {
+      constant -= 0.25 * K * (K - 2) * 1.14472988584940017414
+                  + 0.25 * (3 * K * K - 4 * K) * 0.69314718055994530942
+                  + K * lgamma(0.5 * K) - Km1 * lgamma(1.0 * K);
+    }
+  } else {
+    constant = Km1 * lgamma(eta + 0.5 * Km1);
+    for (k in 1:Km1)
+      constant -= 0.5 * k * 1.14472988584940017414
+                  + lgamma(eta + 0.5 * (Km1 - k));
+  }
+  return constant;
+}

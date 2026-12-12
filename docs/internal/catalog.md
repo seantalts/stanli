@@ -60,7 +60,6 @@ paths and hashes in raw records unchanged.
 | Document | Contents / use |
 | --- | --- |
 | [Generated Stan conformance harness](../../harnesses/conformance/README.md) | Fixture scope, provenance or test workflow. |
-| [Censored ordinal regression benchmarks](../../harnesses/ordinal/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from brms](../../tests/brms/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from cogmod](../../tests/cogmod/README.md) | Fixture scope, provenance or test workflow. |
 | [Model from ctsem](../../tests/ctsem/README.md) | Fixture scope, provenance or test workflow. |
@@ -75,6 +74,7 @@ paths and hashes in raw records unchanged.
 | [Model from EcoEnsemble](../../tests/ecoensemble/README.md) | Fixture scope, provenance or test workflow. |
 | [Model from bayesdfa](../../tests/bayesdfa/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from walker](../../tests/walker/README.md) | Fixture scope, provenance or test workflow. |
+| [Model from rmsb](../../tests/rmsb/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from bmgarch](../../tests/bmgarch/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from hBayesDM](../../tests/hbayesdm/README.md) | Fixture scope, provenance or test workflow. |
 | [Models from stan-dev/example-models](../../tests/examplemodels/README.md) | Fixture scope, provenance or test workflow. |
@@ -97,6 +97,7 @@ paths and hashes in raw records unchanged.
 
 | Document | Contents / use |
 | --- | --- |
+| [2026-12-12 · Matrix-argument densities as stdlib Stan functions](../../notes/execution/2026-12-12-stdlib-matrix-densities.md) | Four Cholesky-form densities moved from var-tape kernels to `runtime/stdlib/matrix`; why the dense forms wait for an LDLT primitive (preparation and gradient table by K), per-loop preparation cost, the remaining kernels' missing shape checks. |
 | [2026-12-06 · StanLIR milestone 0B: Cranelift JIT crate](../../notes/execution/2026-12-06-stanlir-jit-crate.md) | Dated results, proof limits and linked evidence: SLR1/ABI 1 alignment with 0A, bitwise conformance with `InterpRunner`, bitwise GLM check, speed against clang, size, the `__muldc3` link hazard. |
 | [stanli_jit crate guide](../../rust/stanli_jit/README.md) | C ABI and SLR1 decoding, ops it cannot lower, differences from the interpreter, Fable A3 platform choices, prelink step, Windows UCRT64 considerations, open items. |
 | [2026-09-29 · Bounded nested real arrays](../../notes/execution/2026-09-29-bounded-nested-arrays.md) | Fixed inner shapes with changing outer length, multi-axis indexing and sum proofs, remaining layout limits, native/oracle evidence. |

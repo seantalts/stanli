@@ -72,7 +72,7 @@ example in their language.
 - Speed. Across <!--gen:benchmark_models-->402<!--/gen--> models, the median
   gradient is <!--gen:corpus_median-->2.69x<!--/gen--> faster than CmdStan's
   ([benchmarks](docs/benchmarks.md)).
-- Model coverage. We compare <!--gen:corpus_reference_models-->416<!--/gen-->
+- Model coverage. We compare <!--gen:corpus_reference_models-->418<!--/gen-->
   models with CmdStan's recorded answers at three points each. In the
   posteriordb subset, <!--gen:corpus_verified-->118/120<!--/gen--> models
   match CmdStan's log density and full gradient.

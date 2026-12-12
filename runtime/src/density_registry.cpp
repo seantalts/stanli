@@ -1062,11 +1062,20 @@ DensityCallPlan density_call_plan(
   }
 
   if (spec.shape == DensityShape::FirstMatrixRows) {
-    plan.idata = {as_int_extent(matrix_dimensions(0).first)};
+    const auto [rows, cols] = matrix_dimensions(0);
+    plan.idata = {as_int_extent(rows), as_int_extent(cols)};
+    if (spec.opcode == OP_WISHART_LPDF || spec.opcode == OP_INV_WISHART_LPDF ||
+        spec.opcode == OP_WISHART_CHOL_LPDF ||
+        spec.opcode == OP_INV_WISHART_CHOL_LPDF) {
+      const auto [s_rows, s_cols] = matrix_dimensions(2);
+      plan.idata.push_back(as_int_extent(s_rows));
+      plan.idata.push_back(as_int_extent(s_cols));
+    }
   } else if (spec.shape == DensityShape::FirstMatrixDimensions) {
     const auto [rows, cols] = matrix_dimensions(0);
-    (void)matrix_dimensions(1);
-    plan.idata = {as_int_extent(rows), as_int_extent(cols)};
+    const auto [s_rows, s_cols] = matrix_dimensions(1);
+    plan.idata = {as_int_extent(rows), as_int_extent(cols),
+                  as_int_extent(s_rows), as_int_extent(s_cols)};
   } else if (spec.shape == DensityShape::LastMatrixRowsAndRepetitions ||
              spec.shape == DensityShape::VectorizedVectors) {
     const VectorizedDensityLayout layout =

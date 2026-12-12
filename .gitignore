@@ -82,6 +82,7 @@ tests/ecoensemble/*.hpp
 tests/examplemodels/*.hpp
 tests/stanguide/*.hpp
 tests/bayesdfa/*.hpp
+tests/rmsb/*.hpp
 tests/walker/*.hpp
 tests/bmgarch/*.hpp
 tests/hbayesdm/*.hpp

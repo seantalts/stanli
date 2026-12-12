@@ -112,18 +112,30 @@ mir::Program decode_text(std::string_view text) {
       "(--debug-optimized-mir) is no longer read");
 }
 
-}  // namespace
-
-mir::Program decode_program(std::string_view text) {
+// Deeply nested MIR decodes again on a large stack.
+template <typename F>
+mir::Program on_any_stack(const F& decode) {
   try {
-    return decode_text(text);
+    return decode();
   } catch (const NestingTooDeep&) {
   }
   try {
-    return run_on_large_stack([&] { return decode_text(text); });
+    return run_on_large_stack([&] { return decode(); });
   } catch (const NestingTooDeep& e) {
     throw CompileError(e.what());
   }
+}
+
+}  // namespace
+
+mir::Program decode_program(std::string_view text) {
+  return on_any_stack([&] { return decode_text(text); });
+}
+
+mir::Program decode_program_payload(std::string_view payload) {
+  return on_any_stack([&] {
+    return rename_shadowed(mir::detail::read_portable_payload(payload));
+  });
 }
 
 }  // namespace stanli

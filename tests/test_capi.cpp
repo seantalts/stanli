@@ -4449,8 +4449,11 @@ void test_models_on_separate_threads() {
 }
 
 // Under STAN_THREADS each thread has its own autodiff stack, and a thread
-// that a binding starts has none. lkj_corr_cholesky uses the stack even in a
-// double evaluation, so the bound on b needs it to unconstrain an init. The
+// that a binding starts has none. multi_student_t uses the stack even in a
+// double evaluation, so the bound on b needs it to unconstrain an init. That
+// holds only while multi_student_t runs its var-tape kernel (mst_eval in
+// runtime/kernels/matrix_fns.cpp builds a var nu); when it moves to
+// runtime/stdlib/matrix this test needs another density that does. The
 // oversized local makes write_array lower that branch as one large StanLIR
 // region. Each call runs on a new thread of its own and must match the main
 // thread.
@@ -4460,7 +4463,7 @@ void test_evaluation_on_new_threads() {
 parameters {
   cholesky_factor_corr[2] L;
   real x;
-  real<lower=lkj_corr_cholesky_lpdf(L | 2)> b;
+  real<lower=multi_student_t_lpdf([L[2, 1]]' | 4, [0]', [[1]])> b;
 }
 model {
   L ~ lkj_corr_cholesky(2);

@@ -1036,12 +1036,14 @@ void qfs_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 // afterwards. Shared by the multivariate densities below and by the tail
 // densities further down.
 VarM tail_m(const KernelCtx& ctx, int k, int64_t rows, int64_t cols) {
+  assert(rows >= 0 && cols >= 0 && ctx.in[k].len >= rows * cols);
   VarM M(rows, cols);
   for (int64_t j = 0; j < cols; ++j)
     for (int64_t i = 0; i < rows; ++i) M(i, j) = ctx.in[k].data[j * rows + i];
   return M;
 }
 VarV tail_v(const KernelCtx& ctx, int k, int64_t n) {
+  assert(n >= 0 && ctx.in[k].len >= n);
   VarV v(n);
   for (int64_t i = 0; i < n; ++i) v(i) = ctx.in[k].data[i];
   return v;
@@ -1081,12 +1083,10 @@ void tail_scatter(KernelCtx& ctx, int k, const std::vector<VarV>& xs) {
 
 // Under propto, Stan Math drops the terms whose arguments are all data, so a
 // data argument has to reach it as double. Calls f with x when active, and
-// with its value otherwise. Bind=false keeps x as var, for an argument whose
-// binding cannot change which terms Stan Math keeps.
-template <bool Bind = true, typename T, typename F>
+// with its value otherwise.
+template <typename T, typename F>
 stan::math::var bind_active(bool active, const T& x, F&& f) {
-  if constexpr (Bind)
-    if (!active) return f(stan::math::value_of(x));
+  if (!active) return f(stan::math::value_of(x));
   return f(x);
 }
 
@@ -1770,32 +1770,28 @@ void mlt_self_transpose_bwd(KernelCtx& ctx) {
     ctx.in_adj[0].data[i] += local.data()[i];
 }
 
-// ---- lkj_corr_cholesky_lpdf(L | eta) --------------------------------------
-// in = {L, eta}; idata = {K}. eta is an ordinary differentiable shape
+// ---- lkj_corr_lpdf(y | eta) ---------------------------------------------
+// in = {y, eta}; idata = {rows, cols}. eta is an ordinary differentiable shape
 // parameter (activity bit 1); binding it as data used to zero d(lp)/d(eta)
 // silently and, under propto, drop normalization terms that are not
 // constant when eta is a parameter -- a 0.5% CmdStan gradient divergence
 // found by the signature-reference gate. The double binding remains the
-// data fast path and keeps that instantiation's tape unchanged.
-template <bool Grad, bool Chol = true>
+// data fast path. lkj_corr_cholesky is a stdlib density
+// (runtime/stdlib/matrix); this one waits for a values-only LDLT primitive
+// for its check (notes/execution/2026-12-12-stdlib-matrix-densities.md).
+template <bool Grad>
 double lkj_eval(KernelCtx& ctx) {
-  const int64_t K = ctx.idata[0];
+  const int64_t rows = ctx.idata[0];
+  const int64_t cols = ctx.n_idata >= 2 ? ctx.idata[1] : rows;
   const bool propto = density_mode(ctx).propto;
   stan::math::nested_rev_autodiff nested;
   using stan::math::var;
-  VarM L(K, K);
-  for (int64_t j = 0; j < K; ++j)
-    for (int64_t i = 0; i < K; ++i) L(i, j) = ctx.in[0].data[j * K + i];
+  VarM L = tail_m(ctx, 0, rows, cols);
   var eta(ctx.in[1].data[0]);
   var out;
   const auto call = [&](const auto& l, const auto& shape) -> var {
-    if constexpr (Chol) {
-      return propto ? stan::math::lkj_corr_cholesky_lpdf<true>(l, shape)
-                    : stan::math::lkj_corr_cholesky_lpdf<false>(l, shape);
-    } else {
-      return propto ? stan::math::lkj_corr_lpdf<true>(l, shape)
-                    : stan::math::lkj_corr_lpdf<false>(l, shape);
-    }
+    return propto ? stan::math::lkj_corr_lpdf<true>(l, shape)
+                  : stan::math::lkj_corr_lpdf<false>(l, shape);
   };
   if (density_mode(ctx).is_active(1))
     out = call(L, eta);
@@ -1805,21 +1801,12 @@ double lkj_eval(KernelCtx& ctx) {
                     [&](const auto& l) { return call(l, ctx.in[1].data[0]); });
   return finish_replayed_density<Grad>(ctx, out, L, eta);
 }
-void lkj_fwd(KernelCtx& ctx) {
+void lkjc_fwd(KernelCtx& ctx) {
   unit_seed_clear(ctx);
   ctx.out.data[0] = lkj_eval<false>(ctx);
 }
-void lkj_bwd(KernelCtx& ctx) {
-  if (!unit_seed_bwd<2>(ctx)) lkj_eval<true>(ctx);
-}
-// lkj_corr takes the correlation matrix itself where the cholesky form
-// takes its factor: identical argument shapes, so identical kernel.
-void lkjc_fwd(KernelCtx& ctx) {
-  unit_seed_clear(ctx);
-  ctx.out.data[0] = lkj_eval<false, false>(ctx);
-}
 void lkjc_bwd(KernelCtx& ctx) {
-  if (!unit_seed_bwd<2>(ctx)) lkj_eval<true, false>(ctx);
+  if (!unit_seed_bwd<2>(ctx)) lkj_eval<true>(ctx);
 }
 
 // ---- normal_id_glm_lpdf(y | X, alpha, beta, sigma) ------------------------
@@ -2109,40 +2096,39 @@ int64_t eigvecs_scratch(const Op& op, const Slot*) { return op.idata[0]; }
 // Without propto it is one instantiation. Under propto a data argument goes
 // in as double where that changes which terms Stan Math keeps (bind_active);
 // otherwise its partials are computed and dropped.
-// ---- wishart family: (matrix W, real nu, matrix S), four of them --------
-enum WishKind { kWishart, kInvWishart, kWishartChol, kInvWishartChol };
+// ---- wishart and inv_wishart: (matrix W, real nu, matrix S) -------------
+// Their Cholesky forms are stdlib densities (runtime/stdlib/matrix); these
+// wait for a values-only LDLT primitive for their checks
+// (notes/execution/2026-12-12-stdlib-matrix-densities.md).
+enum WishKind { kWishart, kInvWishart };
 template <bool Grad, WishKind Kind>
 double wish_eval(KernelCtx& ctx) {
-  const int64_t K = ctx.idata[0];
+  const int64_t w_rows = ctx.idata[0];
+  const int64_t w_cols = ctx.n_idata >= 2 ? ctx.idata[1] : w_rows;
+  const int64_t s_rows = ctx.n_idata >= 4 ? ctx.idata[2] : w_rows;
+  const int64_t s_cols = ctx.n_idata >= 4 ? ctx.idata[3] : s_rows;
   const bool propto = density_mode(ctx).propto;
   const unsigned mask = density_mode(ctx).active & 0x7u;
   stan::math::nested_rev_autodiff nested;
   using stan::math::var;
-  VarM W = tail_m(ctx, 0, K, K);
+  VarM W = tail_m(ctx, 0, w_rows, w_cols);
   var nu = ctx.in[1].data[0];
-  VarM S = tail_m(ctx, 2, K, K);
+  VarM S = tail_m(ctx, 2, s_rows, s_cols);
   const auto call = [](auto propto_tag, const auto& w, const auto& n,
                        const auto& s) -> var {
     constexpr bool P = decltype(propto_tag)::value;
     if constexpr (Kind == kWishart)
       return stan::math::wishart_lpdf<P>(w, n, s);
-    else if constexpr (Kind == kInvWishart)
-      return stan::math::inv_wishart_lpdf<P>(w, n, s);
-    else if constexpr (Kind == kWishartChol)
-      return stan::math::wishart_cholesky_lpdf<P>(w, n, s);
     else
-      return stan::math::inv_wishart_cholesky_lpdf<P>(w, n, s);
+      return stan::math::inv_wishart_lpdf<P>(w, n, s);
   };
-  // The Cholesky forms keep one term for nu alone and one for all three
-  // arguments together, so only nu's binding matters there.
-  constexpr bool chol = Kind == kWishartChol || Kind == kInvWishartChol;
   var out;
   if (!propto) {
     out = call(std::false_type{}, W, nu, S);
   } else {
-    out = bind_active<!chol>(mask & 1u, W, [&](const auto& w) {
+    out = bind_active(mask & 1u, W, [&](const auto& w) {
       return bind_active(mask & 2u, nu, [&](const auto& n) {
-        return bind_active<!chol>(mask & 4u, S, [&](const auto& s) {
+        return bind_active(mask & 4u, S, [&](const auto& s) {
           return call(std::true_type{}, w, n, s);
         });
       });
@@ -2161,44 +2147,45 @@ double wish_eval(KernelCtx& ctx) {
   }
 STANLI_WISH_KERNEL(wish, kWishart)
 STANLI_WISH_KERNEL(iwish, kInvWishart)
-STANLI_WISH_KERNEL(wishc, kWishartChol)
-STANLI_WISH_KERNEL(iwishc, kInvWishartChol)
 #undef STANLI_WISH_KERNEL
 
 // ---- multi_gp: (matrix y, matrix Sigma, vector w), y K x N, Sigma N x N --
-enum GpKind { kMultiGp, kMultiGpChol };
-template <bool Grad, GpKind Kind>
+// multi_gp_cholesky is a stdlib density (runtime/stdlib/matrix); this one
+// waits for a values-only LDLT primitive for its check
+// (notes/execution/2026-12-12-stdlib-matrix-densities.md).
+template <bool Grad>
 double mgp_eval(KernelCtx& ctx) {
-  const int64_t K = ctx.idata[0], N = ctx.idata[1];
+  const int64_t y_rows = ctx.idata[0], y_cols = ctx.idata[1];
+  const int64_t s_rows = ctx.n_idata >= 4 ? ctx.idata[2] : y_cols;
+  const int64_t s_cols = ctx.n_idata >= 4 ? ctx.idata[3] : s_rows;
   const bool propto = density_mode(ctx).propto;
   stan::math::nested_rev_autodiff nested;
   using stan::math::var;
   const unsigned mask = density_mode(ctx).active & 0x7u;
-  VarM y = tail_m(ctx, 0, K, N);
-  VarM S = tail_m(ctx, 1, N, N);
-  VarV w = tail_v(ctx, 2, K);
-  const auto call = [](auto propto_tag, const auto& a, const auto& b,
-                       const auto& c) -> var {
-    constexpr bool P = decltype(propto_tag)::value;
-    if constexpr (Kind == kMultiGp)
-      return stan::math::multi_gp_lpdf<P>(a, b, c);
-    else
-      return stan::math::multi_gp_cholesky_lpdf<P>(a, b, c);
-  };
+  VarM y = tail_m(ctx, 0, y_rows, y_cols);
+  VarM S = tail_m(ctx, 1, s_rows, s_cols);
+  VarV w = tail_v(ctx, 2, ctx.in[2].len);
   // y enters only the term that also takes Sigma and w, so y's binding
   // matters only when all three are data.
   var out;
   if (!propto) {
-    out = call(std::false_type{}, y, S, w);
+    out = stan::math::multi_gp_lpdf<false>(y, S, w);
   } else {
     out = bind_active(mask & 2u, S, [&](const auto& b) {
       return bind_active(mask & 4u, w, [&](const auto& c) {
-        return call(std::true_type{}, y, b, c);
+        return stan::math::multi_gp_lpdf<true>(y, b, c);
       });
     });
   }
   const double value = finish_replayed_density<Grad>(ctx, out, y, S, w);
   return propto && mask == 0 ? 0.0 : value;
+}
+void mgp_fwd(KernelCtx& ctx) {
+  unit_seed_clear(ctx);
+  ctx.out.data[0] = mgp_eval<false>(ctx);
+}
+void mgp_bwd(KernelCtx& ctx) {
+  if (!unit_seed_bwd<3>(ctx)) mgp_eval<true>(ctx);
 }
 
 // ---- multi_student_t: (vector y, real nu, vector mu, matrix Sigma) ------
@@ -2602,8 +2589,6 @@ double wiener_run(KernelCtx& ctx, unsigned active, WienerPass pass) {
   void name##_bwd(KernelCtx& ctx) {                      \
     if (!unit_seed_bwd<nargs>(ctx)) fn<true, kind>(ctx); \
   }
-STANLI_TAIL_KERNEL(mgp, mgp_eval, kMultiGp, 3)
-STANLI_TAIL_KERNEL(mgpc, mgp_eval, kMultiGpChol, 3)
 STANLI_TAIL_KERNEL(mst, mst_eval, kMst, 4)
 STANLI_TAIL_KERNEL(mstc, mst_eval, kMstChol, 4)
 STANLI_TAIL_KERNEL(dirmult, mult_eval, kDirichletMultinomial, 1)
@@ -3072,11 +3057,12 @@ int64_t wiener_packed_scratch(const Op& op, const Slot* slots) {
 // lognormal hyperparameters for the scales, and the LKJ shape.
 template <bool Grad>
 double lkjcov_eval(KernelCtx& ctx) {
-  const int64_t K = ctx.idata[0];
+  const int64_t rows = ctx.idata[0];
+  const int64_t cols = ctx.n_idata >= 2 ? ctx.idata[1] : rows;
   const bool propto = density_mode(ctx).propto;
   stan::math::nested_rev_autodiff nested;
   using stan::math::var;
-  VarM S = tail_m(ctx, 0, K, K);
+  VarM S = tail_m(ctx, 0, rows, cols);
   VarV mu = tail_v(ctx, 1, ctx.in[1].len);
   VarV sig = tail_v(ctx, 2, ctx.in[2].len);
   var eta = ctx.in[3].data[0];
@@ -4059,18 +4045,16 @@ void register_matrix_kernels() {
   register_kernel(OP_SOFTMAX, softmax);
   register_kernel(OP_GP_COV,
                   Kernel{gp_cov_fwd, gp_cov_bwd, nullptr, make_gp_cov_state});
+  // OP_WISHART_CHOL_LPDF, OP_INV_WISHART_CHOL_LPDF, OP_LKJ_CORR_CHOL_LPDF
+  // and OP_MULTI_GP_CHOL_LPDF have no kernel: the MIR lowering inlines those
+  // densities from runtime/stdlib/matrix (stdlib_matrix.hpp) before it
+  // would emit one. The opcodes stay so that later ones keep their numbers.
   register_kernel(OP_WISHART_LPDF,
                   Kernel{wish_fwd, wish_bwd, unit_seed_scratch<3>});
   register_kernel(OP_INV_WISHART_LPDF,
                   Kernel{iwish_fwd, iwish_bwd, unit_seed_scratch<3>});
-  register_kernel(OP_WISHART_CHOL_LPDF,
-                  Kernel{wishc_fwd, wishc_bwd, unit_seed_scratch<3>});
-  register_kernel(OP_INV_WISHART_CHOL_LPDF,
-                  Kernel{iwishc_fwd, iwishc_bwd, unit_seed_scratch<3>});
   register_kernel(OP_MULTI_GP_LPDF,
                   Kernel{mgp_fwd, mgp_bwd, unit_seed_scratch<3>});
-  register_kernel(OP_MULTI_GP_CHOL_LPDF,
-                  Kernel{mgpc_fwd, mgpc_bwd, unit_seed_scratch<3>});
   register_kernel(OP_MULTI_STUDENT_T_LPDF,
                   Kernel{mst_fwd, mst_bwd, unit_seed_scratch<4>});
   register_kernel(OP_MULTI_STUDENT_T_CHOL_LPDF,
@@ -4155,8 +4139,6 @@ void register_matrix_kernels() {
                   Kernel{eigvecs_fwd, eigvecs_bwd, eigvecs_scratch});
   register_kernel(OP_TRANSPOSE, Kernel{transpose_fwd, transpose_bwd, nullptr,
                                        nullptr, backward_reads_none});
-  register_kernel(OP_LKJ_CORR_CHOL_LPDF,
-                  Kernel{lkj_fwd, lkj_bwd, unit_seed_scratch<2>});
   register_kernel(OP_LKJ_CORR_LPDF,
                   Kernel{lkjc_fwd, lkjc_bwd, unit_seed_scratch<2>});
   Kernel normal_glm{nid_glm_fwd, nid_glm_bwd, nid_glm_scratch, nullptr,

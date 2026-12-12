@@ -1,0 +1,46 @@
+// lkj_corr_cholesky_lpdf(L | eta), after Stan Math's
+// prim/prob/lkj_corr_cholesky_lpdf.hpp.
+// runtime/include/stanli/stdlib_matrix.hpp says what each function name
+// means.
+void lkj_corr_cholesky_check(matrix L, real eta) {
+  if (!(eta > 0))
+    reject("lkj_corr_cholesky_lpdf: Shape parameter is ", eta,
+           ", but must be positive!");
+  if (!(cols(L) <= rows(L)))
+    reject("lkj_corr_cholesky_lpdf: columns and rows of Cholesky factor ",
+           "is ", cols(L), ", but must be less than or equal to ", rows(L),
+           ".000000");
+  if (cols(L) == 0)
+    reject("lkj_corr_cholesky_lpdf: columns of Cholesky factor is 0, but ",
+           "must be positive!");
+  {
+    array[2] int at = stdlib_upper_nonzero(L);
+    if (at[1] > 0)
+      reject("lkj_corr_cholesky_lpdf: Random variable is not lower ",
+             "triangular; Random variable[", at[1], ",", at[2], "]=",
+             L[at[1], at[2]]);
+    at[1] = stdlib_first_nonpositive(diagonal(L));
+    if (at[1] > 0)
+      reject("lkj_corr_cholesky_lpdf: Random variable[", at[1], "] is ",
+             L[at[1], at[1]], ", but must be positive!");
+  }
+}
+
+real lkj_corr_cholesky_term_2(matrix L, real eta) {
+  return stdlib_lkj_constant(eta, rows(L));
+}
+
+real lkj_corr_cholesky_term_1_2(matrix L, real eta) {
+  int Km1 = rows(L) - 1;
+  // The last Km1 entries of the diagonal, which has cols(L) entries: Stan
+  // Math's diagonal().tail(Km1), for a factor with fewer columns than rows
+  // too. With cols(L) < Km1 Stan Math reads outside the diagonal; here the
+  // slice raises an index error.
+  vector[Km1] log_diagonals = log(diagonal(L)[(cols(L) - Km1 + 1):cols(L)]);
+  // Km1 - k for k = 1, ..., Km1.
+  vector[Km1] values = reverse(linspaced_vector(Km1, 0, max(Km1 - 1, 0)))
+                       .* log_diagonals;
+  // Stan Math leaves out the eta term when eta is data and 1, where it is
+  // zero.
+  return sum(values + (2.0 * eta - 2.0) * log_diagonals);
+}

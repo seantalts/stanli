@@ -19,6 +19,7 @@
 #include <stanli/execution_report.hpp>
 #include <stanli/large_stack.hpp>
 #include <stanli/message_sink.hpp>
+#include <stanli/mir_decode.hpp>
 #include <stanli/threading.hpp>
 
 #include <stan/math/rev/core/chainablestack.hpp>
@@ -218,7 +219,8 @@ const Fixture* find(const std::vector<Fixture>& fixtures, const char* name) {
 }
 
 void test_corpus_equivalence(const std::vector<Fixture>& fixtures) {
-  int with_wa = 0, ran_parallel = 0, ran_by_default = 0, threw = 0;
+  int with_wa = 0, with_wa_shallow = 0, ran_parallel = 0, ran_by_default = 0,
+      threw = 0;
   int visited = 0;
   for (size_t i = 0; i < fixtures.size(); i += kStride) {
     const Fixture& f = fixtures[i];
@@ -233,10 +235,15 @@ void test_corpus_equivalence(const std::vector<Fixture>& fixtures) {
     ran_parallel += par.parallel;
     ran_by_default += fallback.parallel;
     threw += par.text.compare(0, 6, "THROWS") == 0;
+    // A program nested deeper than kInlineNesting lowers on the large
+    // stack, which the second thread does not have (write_array_alongside).
+    const bool shallow =
+        stanli::decode_program(f.mir).nesting <= stanli::kInlineNesting;
+    with_wa_shallow += par.has_write_array && shallow;
     if (par.has_write_array)
-      expect(par.parallel == kThreaded,
+      expect(par.parallel == (kThreaded && shallow),
              "write_array lowered on a second thread exactly when threads "
-             "are available: " +
+             "are available and the program is not too deep: " +
                  f.name);
   }
   std::printf(
@@ -245,7 +252,7 @@ void test_corpus_equivalence(const std::vector<Fixture>& fixtures) {
       visited, fixtures.size(), with_wa, ran_parallel, ran_by_default, threw);
   expect(with_wa >= 100 / static_cast<int>(kStride),
          "enough fixtures reach write_array");
-  expect(ran_parallel == (kThreaded ? with_wa : 0),
+  expect(ran_parallel == (kThreaded ? with_wa_shallow : 0),
          "every write_array of the corpus took the forced path");
   expect(ran_by_default < with_wa,
          "the default leaves small models on one thread");

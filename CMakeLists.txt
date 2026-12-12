@@ -570,6 +570,7 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_loop_tables.cpp
   runtime/src/stanlir_stdlib_inline.cpp
   runtime/src/stanlir_lower_mir.cpp
+  runtime/src/stdlib_matrix.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
   runtime/src/stanlir_fuse_glm.cpp
@@ -1721,7 +1722,7 @@ set(STANLI_TESTS
   test_execution_report test_json_writer test_rng
   test_executor test_recorder test_densities test_tile_calls
   test_matvec test_eigen
-  test_mnc test_stan240 test_unit_seed
+  test_mnc test_stan240 test_unit_seed test_stdlib_matrix
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
   test_model_adapter test_sampler_parity
   test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
@@ -2277,6 +2278,13 @@ if(Python3_Interpreter_FOUND)
                      --check $<TARGET_FILE:stanli_check> --jobs 4
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
+    # The matrix-argument densities again with every program on the JIT,
+    # whose small programs the default policy may leave to the interpreter.
+    add_test(NAME test_stdlib_matrix_jit
+             COMMAND $<TARGET_FILE:test_stdlib_matrix>
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_stdlib_matrix_jit PROPERTIES ENVIRONMENT
+                         "STANLI_JIT_FORCE=1")
     # The generator reads its numbers from its own copy of the header
     # (rust/stanli_jit/src/header.rs), so the copy must be the runtime's.
     add_test(NAME test_jit_header_copy
@@ -2301,6 +2309,14 @@ if(Python3_Interpreter_FOUND)
     get_filename_component(_stanli_embed_dir "${STANLI_EMBED_OBJECT}"
                            DIRECTORY)
     set_tests_properties(test_stdlib_generated PROPERTIES ENVIRONMENT
+      "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
+    # The same for the matrix-argument densities (runtime/stdlib/matrix),
+    # whose portable MIR the build embeds as it is.
+    add_test(NAME test_stdlib_matrix_generated
+             COMMAND ${Python3_EXECUTABLE}
+                     tools/stdlib_emit/gen_stdlib_matrix.py --check
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_stdlib_matrix_generated PROPERTIES ENVIRONMENT
       "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
     if(STANLI_STAN_DENSITY_ORACLE)
       # The driver links what a stanli_add_test executable links. The

@@ -30,6 +30,8 @@ UnsizedView declaration_view(const SizedType& type);
 void validate_portable_program(const Program& program);
 
 Program read_portable_program(std::string_view bytes);
+// The same from the payload that the envelope's base64 encodes.
+Program read_portable_payload(std::string_view payload);
 
 }  // namespace detail
 }  // namespace mir
