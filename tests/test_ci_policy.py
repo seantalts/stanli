@@ -1,5 +1,6 @@
 """Exercise workflow routing and the actual required-gate shell (needs PyYAML)."""
 import ast
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -495,13 +496,14 @@ class CiPolicyTest(unittest.TestCase):
                 # Right after the build, like the save of main's cache.
                 between = steps[build + 1:names.index(collect["name"])]
                 self.assertTrue(all(step.get("uses", "").startswith("actions/cache/save@")
+                                    or step.get("uses") == CacheBudgetTest.DROP
                                     or step["name"] == self.TRIM for step in between),
                                 between)
                 self.assertLess(names.index(collect["name"]), names.index(save["name"]))
                 for step in (restore, apply, collect, save):
                     self.assertIn("github.event_name == 'pull_request'", step["if"])
                 # On main, the trim step uses the snapshot too.
-                if name in self.TRIM_JOBS:
+                if ("wheels.yml", name) in self.TRIM_JOBS:
                     self.assertNotIn("if", snapshot)
                 else:
                     self.assertIn("github.event_name == 'pull_request'", snapshot["if"])
@@ -518,8 +520,24 @@ class CiPolicyTest(unittest.TestCase):
 
     TRIM = "Trim the compiler cache to the files this build used"
     # Jobs whose main build compiles every target that any reader of its
-    # cache family builds, with the same flags, and their readers.
-    TRIM_JOBS = {"build": {"mac-replay"}, "windows": set(), "tsan": {"san-pr-tsan"}}
+    # cache family builds, with the same flags, and their readers, by
+    # (workflow, job). seed-asan is the exception: it builds a subset, but
+    # in recent main runs it saved the shared key before the wheels asan
+    # job, which then saved nothing, so most hits of the readers come from
+    # the seed's files.
+    TRIM_JOBS = {
+        ("wheels.yml", "build"): {("wheels.yml", "mac-replay")},
+        ("wheels.yml", "windows"): set(),
+        ("wheels.yml", "tsan"): {("wheels.yml", "san-pr-tsan")},
+        ("wheels.yml", "jit-off"): set(),
+        ("wheels.yml", "asan"): {("wheels.yml", "san-pr-asan"),
+                                 ("clang-ccache-seed.yml", "seed-asan")},
+        ("clang-ccache-seed.yml", "seed-asan"): {("wheels.yml", "asan"),
+                                                 ("wheels.yml", "san-pr-asan")},
+    }
+    FAMILY = {"build": "release-v4", "windows": "release-v2",
+              "tsan": "tsan-clang-o1-g1-v1", "jit-off": "jit-off-clang-v1",
+              "asan": "asan-clang-o1-g1-v3", "seed-asan": "asan-clang-o1-g1-v3"}
 
     def test_main_trims_only_caches_whose_saver_builds_everything(self):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
@@ -527,42 +545,47 @@ class CiPolicyTest(unittest.TestCase):
                 trims = [step for step in job.get("steps", [])
                          if "ccache_delta.py trim" in step.get("run", "")]
                 with self.subTest(workflow=path.name, job=name):
-                    expected = path.name == "wheels.yml" and name in self.TRIM_JOBS
+                    expected = (path.name, name) in self.TRIM_JOBS
                     self.assertEqual(len(trims), 1 if expected else 0)
-        for name, readers in self.TRIM_JOBS.items():
-            with self.subTest(job=name):
-                steps = self.jobs[name]["steps"]
+        for (source, name), readers in self.TRIM_JOBS.items():
+            with self.subTest(workflow=source, job=name):
+                job = workflow(source)["jobs"][name]
+                steps = job["steps"]
                 names = [step.get("name") for step in steps]
-                trim = self.step(name, self.TRIM)
-                snapshot = self.step(name, "Snapshot main's compiler cache")
-                save = self.step(name, "Save the completed compiler cache")
+                trim = next(step for step in steps if step.get("name") == self.TRIM)
+                snapshot = next(step for step in steps
+                                if step.get("name") == "Snapshot main's compiler cache")
+                save = steps[names.index(trim["name"]) + 1]
+                self.assertTrue(save["uses"].startswith("actions/cache/save@"))
+                self.assertEqual(save["with"]["path"], ".ccache")
                 build = next(i for i, step in enumerate(steps)
                              if "--build" in step.get("run", ""))
                 self.assertNotIn("if", snapshot)
                 self.assertLess(names.index(snapshot["name"]), build)
                 self.assertGreater(names.index(trim["name"]), build)
-                self.assertEqual(names.index(trim["name"]) + 1, names.index(save["name"]))
                 snapshot_file = re.search(r'"\$RUNNER_TEMP/[\w.-]+"', snapshot["run"])[0]
                 self.assertIn(f"trim .ccache {snapshot_file}", trim["run"])
                 self.assertIn("ccache -c", trim["run"])
-                for event in ("pull_request", "push"):
-                    context = {"github.event_name": event}
-                    context.update({key: "false" for key in re.findall(
-                        r"steps\.[\w-]+\.outputs\.cache-hit", trim["if"])})
-                    self.assertEqual(expression(trim["if"], context), event == "push")
+                # The trim runs exactly when the save after it runs.
+                for event, ref, trims in (
+                        ("pull_request", "refs/pull/1/merge", False),
+                        ("push", "refs/heads/main", True),
+                        ("workflow_dispatch", "refs/heads/feature", False)):
+                    context = CacheBudgetTest.Run({"github.event_name": event,
+                                                   "github.ref": ref})
+                    runs = expression(job.get("if", "true"), context)
+                    self.assertEqual(bool(runs and expression(trim["if"], context)), trims)
+                    self.assertEqual(bool(runs and expression(save["if"], context)), trims)
                 # Every restore of this family is the saver's or a listed reader's.
-                main = next(step for step in steps
-                            if step.get("uses", "").startswith("actions/cache/restore@")
-                            and step["with"]["path"] == ".ccache")
-                family = re.search(r"ccache-[\w${}.' |&=-]*?(release-v4|release-v2|"
-                                   r"tsan-clang-o1-g1-v1)", main["with"]["key"])[1]
+                marker = f"ccache-{self.FAMILY[name]}" if name not in (
+                    "build", "windows") else self.FAMILY[name]
                 users = set()
                 for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
                     for other, job in workflow(path.name)["jobs"].items():
-                        if any(family in step.get("with", {}).get("key", "")
+                        if any(marker in step.get("with", {}).get("key", "")
                                for step in job.get("steps", [])):
                             users.add((path.name, other))
-                self.assertEqual(users, {("wheels.yml", job) for job in readers | {name}})
+                self.assertEqual(users, readers | {(source, name)})
                 if name == "tsan":
                     def commands(step):
                         return [line for line in self.step(*step)["run"].splitlines()
@@ -945,6 +968,272 @@ class CiPolicyTest(unittest.TestCase):
                 with self.subTest(job=job, result=result):
                     self.assertNotEqual(
                         self.gate("false", dict(expected, **{job: result}), "101"), 0)
+
+
+class CacheBudgetTest(unittest.TestCase):
+    """Only main saves the large caches. GitHub stores a cache under the ref
+    of the run that saved it, and an entry under a branch or tag ref is
+    readable only by later runs on that same ref."""
+
+    # Compiler caches and toolchain downloads. Most entries are 50 MB to
+    # 1.3 GB, and a branch run that misses saves a new one.
+    LARGE = ("ccache-", "cargo-target-", "emsdk-", "stanc-toolchain-",
+             "stanc-dune-", "windows-opam-", "windows-embed-v",
+             "windows-dev-ccache-", "conformance-deps-")
+    NOT_MAIN = (("workflow_dispatch", "refs/heads/feature"),
+                ("push", "refs/tags/v1.0.0"))
+
+    class Run(dict):
+        """Every step succeeded and every cache missed."""
+
+        def __missing__(self, key):
+            if re.fullmatch(r"steps\.[\w-]+\.outputs\.cache-hit", key):
+                return "false"
+            if re.fullmatch(r"steps\.[\w-]+\.outcome", key):
+                return "success"
+            if re.fullmatch(r"needs\.[\w-]+\.result", key):
+                return "success"
+            if re.fullmatch(r"(?:steps|needs)\.[\w.-]+|matrix\.[\w-]+", key):
+                return ""
+            raise KeyError(key)
+
+    def step_lists(self):
+        """(source, job name, job, steps) for each workflow job and each
+        composite action."""
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for name, job in workflow(path.name)["jobs"].items():
+                yield path.name, name, job, job.get("steps", [])
+        for path in sorted((ROOT / ".github/actions").glob("*/action.yml")):
+            action = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+            yield path.parent.name, "composite", {}, action["runs"].get("steps", [])
+
+    def callers(self, action, name):
+        """Every value that a workflow passes to input `name` of `action`."""
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for job in workflow(path.name)["jobs"].values():
+                for step in job.get("steps", []):
+                    if step.get("uses") == f"./.github/actions/{action}":
+                        yield step["with"][name]
+
+    def literal_keys(self, key, steps, jobs, source):
+        """Follow a key through inputs and outputs to its literal text."""
+        match = re.fullmatch(r"\$\{\{ *inputs\.([\w-]+) *\}\}", key.strip())
+        if match:
+            return [self.literal_key(value, [], {})
+                    for value in self.callers(source, match[1])]
+        return [self.literal_key(key, steps, jobs)]
+
+    def literal_key(self, key, steps, jobs):
+        """Follow a key through step and job outputs to its literal text."""
+        key = " ".join(key.split())
+        for _ in range(4):
+            match = re.match(r"\$\{\{ *(steps|needs)\.([\w-]+)\.outputs\.([\w-]+) *\}\}",
+                             key)
+            if not match:
+                return key
+            kind, owner, output = match.groups()
+            rest = key[match.end():]
+            if kind == "needs":
+                job = jobs[owner]
+                key = " ".join(job["outputs"][output].split()) + rest
+                steps = job["steps"]
+                continue
+            step = next(step for step in steps if step.get("id") == owner)
+            if output == "cache-primary-key":
+                key = " ".join(step["with"]["key"].split()) + rest
+                continue
+            written = re.search(rf'echo "{re.escape(output)}=([^"]*)"', step.get("run", ""))
+            self.assertIsNotNone(written, (owner, output))
+            key = written[1] + rest
+        return key
+
+    def test_only_main_saves_large_caches(self):
+        for source, name, job, steps in self.step_lists():
+            jobs = workflow(source)["jobs"] if source.endswith(".yml") else {}
+            for step in steps:
+                uses = step.get("uses", "")
+                trims = "ccache_delta.py trim" in step.get("run", "")
+                if not (uses.startswith("actions/cache@")
+                        or uses.startswith("actions/cache/save@") or trims):
+                    continue
+                with self.subTest(source=source, job=name, step=step.get("name")):
+                    if not trims:
+                        if step["with"]["path"].endswith("-delta"):
+                            continue
+                        keys = self.literal_keys(step["with"]["key"], steps, jobs, source)
+                        self.assertTrue(keys)
+                        for key in keys:
+                            self.assertFalse(key.startswith("${{"), key)
+                        if not any(key.startswith(self.LARGE)
+                                   and not key.startswith("ccache-delta-")
+                                   for key in keys):
+                            continue
+                        # A combined step saves on every ref that runs it.
+                        self.assertFalse(uses.startswith("actions/cache@"), keys)
+                    guards = step.get("if", "") + job.get("if", "")
+                    self.assertIn("github.ref == 'refs/heads/main'", guards)
+                    for event, ref in self.NOT_MAIN:
+                        run = self.Run({"github.event_name": event, "github.ref": ref})
+                        runs = (expression(job.get("if", "true"), run)
+                                and expression(step.get("if", "true"), run))
+                        self.assertFalse(runs, (event, ref))
+
+    def test_pull_requests_still_save_the_compiler_toolchains(self):
+        action = yaml.load((ROOT / ".github/actions/stanc-embed/action.yml").read_text(),
+                           Loader=yaml.BaseLoader)
+        steps = action["runs"]["steps"] + workflow("wheels.yml")["jobs"][
+            "stanc-embed-windows"]["steps"]
+        pr = self.Run({"github.event_name": "pull_request",
+                       "github.ref": "refs/pull/1/merge",
+                       "steps.stanc-toolchain.outputs.os": "Linux"})
+        saves = [step for step in steps
+                 if step.get("uses", "").startswith("actions/cache/save@")]
+        self.assertEqual(len(saves), 5)
+        for step in saves:
+            with self.subTest(step=step["name"]):
+                self.assertTrue(expression(step.get("if", "true"), pr))
+
+    DROP = "./.github/actions/drop-superseded-caches"
+    # Families whose main entry changes with most pushes. Each job that
+    # saves one deletes the entries that its save supersedes. Readers of
+    # these families also restore by prefix; cargo-target-* is read by
+    # exact key only, so the prune workflow keeps its older entries while
+    # pull requests still read them.
+    DROPPED = ("ccache-", "windows-dev-ccache-")
+
+    def test_main_deletes_the_entries_that_its_save_supersedes(self):
+        covered = 0
+        for source, name, job, steps in self.step_lists():
+            if not source.endswith(".yml"):
+                continue
+            top = workflow(source)
+            jobs = top["jobs"]
+            for index, step in enumerate(steps):
+                uses = step.get("uses", "")
+                with self.subTest(source=source, job=name, step=step.get("name")):
+                    if uses == self.DROP:
+                        save = steps[index - 1]
+                        self.assertTrue(save.get("uses", "").startswith("actions/cache/save@"))
+                        self.assertEqual(step["with"]["key"], save["with"]["key"])
+                        for key in self.literal_keys(save["with"]["key"], steps, jobs, source):
+                            self.assertTrue(key.startswith(self.DROPPED), key)
+                        restore = re.match(r"\$\{\{ steps\.([\w-]+)\.outputs\.cache-primary-key",
+                                           save["with"]["key"])[1]
+                        restore = next(item for item in steps if item.get("id") == restore)
+                        self.assertIn("restore-keys", restore["with"])
+                        self.assertEqual(step["if"],
+                                         f"!cancelled() && steps.{save['id']}.outcome == 'success'")
+                        # A job permissions block replaces the workflow's.
+                        permissions = job.get("permissions", {})
+                        self.assertEqual(permissions.get("actions"), "write")
+                        for scope, level in top.get("permissions", {}).items():
+                            if scope != "actions":
+                                self.assertEqual(permissions.get(scope), level, scope)
+                        continue
+                    if not uses.startswith("actions/cache/save@"):
+                        continue
+                    if step["with"]["path"].endswith("-delta") or "-partial-" in step["with"]["key"]:
+                        continue
+                    keys = self.literal_keys(step["with"]["key"], steps, jobs, source)
+                    if not all(key.startswith(self.DROPPED)
+                               and not key.startswith("ccache-delta-") for key in keys):
+                        continue
+                    covered += 1
+                    self.assertIn("github.ref == 'refs/heads/main'",
+                                  step.get("if", "") + job.get("if", ""))
+                    following = steps[index + 1] if index + 1 < len(steps) else {}
+                    self.assertEqual(following.get("uses"), self.DROP)
+        self.assertEqual(covered, 14)
+
+    def drop_script(self):
+        action = yaml.load((ROOT / ".github/actions/drop-superseded-caches/action.yml")
+                           .read_text(), Loader=yaml.BaseLoader)
+        [step] = action["runs"]["steps"]
+        self.assertEqual(step["if"], "github.ref == 'refs/heads/main'")
+        self.assertTrue(step["uses"].startswith("actions/github-script@"))
+        return step["with"]["script"]
+
+    def test_the_pruner_and_the_jobs_share_the_family_rule(self):
+        spec = importlib.util.spec_from_file_location("prune", ROOT / "tools/prune_caches.py")
+        prune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prune)
+        script = self.drop_script()
+        self.assertIn(f"/{prune.PARTIAL.pattern}/", script)
+        self.assertIn(f"/{prune.HASH.pattern}/", script)
+
+    def test_a_save_deletes_only_older_entries_of_its_family_on_main(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        h1, h2, h3 = "1" * 64, "2" * 64, "3" * 64
+        main = "refs/heads/main"
+
+        def entry(id, key, created, ref=main, version="v1", accessed=None):
+            return {"id": id, "key": key, "ref": ref, "version": version,
+                    "created_at": created, "last_accessed_at": accessed or created,
+                    "size_in_bytes": id * 1000000}
+
+        saved = f"ccache-asan-{h3}-{h2}"
+        entries = [
+            entry(1, saved, "2026-12-12T10:00:00Z"),
+            # Superseded: an older hash, and a partial save of the old hash.
+            entry(2, f"ccache-asan-{h3}-{h1}", "2026-12-12T08:00:00Z"),
+            entry(3, f"ccache-asan-{h3}-{h1}-partial-19876543210-1", "2026-12-12T07:00:00Z"),
+            entry(4, f"ccache-asan-{h3}-{h1}-partial-19876543210", "2026-12-12T07:00:00Z"),
+            # Another version, another ref, a newer entry, another family.
+            entry(5, f"ccache-asan-{h3}-{h1}", "2026-12-12T08:00:00Z", version="v2"),
+            entry(6, f"ccache-asan-{h3}-{h1}", "2026-12-12T08:00:00Z",
+                  ref="refs/pull/1/merge"),
+            entry(7, f"ccache-asan-{h3}-{h3}", "2026-12-12T11:00:00Z"),
+            entry(8, f"ccache-asan-{h1}-{h1}", "2026-12-12T08:00:00Z"),
+            # Read after the new entry existed: another job still uses it.
+            entry(9, f"ccache-asan-{h3}-{h3[:40]}", "2026-12-12T08:00:00Z",
+                  accessed="2026-12-12T10:30:00Z"),
+        ]
+        harness = """
+const entries = JSON.parse(process.env.ENTRIES);
+const deleted = [];
+const github = {
+  paginate: async (method, params) => method(params),
+  rest: {actions: {
+    getActionsCacheList: (params) => entries.filter(
+      (e) => e.key.startsWith(params.key) && e.ref === params.ref),
+    deleteActionsCacheById: async (params) => { deleted.push(params.cache_id); },
+  }},
+};
+const context = {repo: {owner: 'o', repo: 'r'}};
+const core = {info: () => {}, warning: (m) => { throw new Error(m); }};
+(async () => {
+""" + self.drop_script() + """
+})().then(() => console.log(JSON.stringify(deleted.sort((a, b) => a - b))),
+          (error) => { console.error(error); process.exit(1); });
+"""
+        result = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                                env=dict(os.environ, KEY=saved,
+                                         ENTRIES=json.dumps(entries)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [2, 3, 4])
+
+    def test_emscripten_installs_at_a_fixed_path_without_a_cache(self):
+        for name in ("wasm", "wasm-webr"):
+            with self.subTest(job=name):
+                steps = workflow("wheels.yml")["jobs"][name]["steps"]
+                uses = [step.get("uses", "") for step in steps]
+                self.assertIn("./.github/actions/emsdk", uses)
+                self.assertFalse(any("setup-emsdk" in item for item in uses))
+                self.assertFalse(any(step.get("with", {}).get("key", "").startswith("emsdk-")
+                                     for step in steps))
+        action = (ROOT / ".github/actions/emsdk/action.yml").read_text()
+        self.assertIn('dir="$HOME/emsdk"', action)
+
+    def test_the_cmdstan_submodules_are_shallow(self):
+        script = (ROOT / "harnesses/conformance/fetch_cmdstan.sh").read_text()
+        self.assertIn("submodule update --init --recursive --force -q --depth 1", script)
+
+    def test_prune_runs_often_enough_to_follow_a_long_main_run(self):
+        prune = workflow("prune-caches.yml")
+        self.assertEqual([item["cron"] for item in prune["on"]["schedule"]],
+                         ["*/20 * * * *"])
 
 
 class NetworkRetryTest(unittest.TestCase):

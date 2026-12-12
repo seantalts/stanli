@@ -180,15 +180,16 @@ runs:
 
     # Save as soon as compiler validation succeeds, even if later runtime
     # tests fail or the job is cancelled. PR writes stay scoped to that PR.
+    # Other refs do not save: only later runs on the same ref could read it.
     - name: Save the OCaml toolchain
-      if: steps.stanc-cache.outputs.cache-hit != 'true' && steps.stanc-toolchain.outputs.os == 'Linux' && steps.opam-cache.outputs.cache-hit != 'true'
+      if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && steps.stanc-cache.outputs.cache-hit != 'true' && steps.stanc-toolchain.outputs.os == 'Linux' && steps.opam-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: .ci-opam
         key: ${{ steps.opam-cache.outputs.cache-primary-key }}
 
     - name: Save the incremental stanc3 build
-      if: steps.stanc-cache.outputs.cache-hit != 'true' && steps.stanc-toolchain.outputs.os == 'Linux' && steps.stanc-build-cache.outputs.cache-hit != 'true'
+      if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && steps.stanc-cache.outputs.cache-hit != 'true' && steps.stanc-toolchain.outputs.os == 'Linux' && steps.stanc-build-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: deps/stanc3-src

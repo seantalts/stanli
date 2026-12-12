@@ -2484,9 +2484,23 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(test_stdlib_generated PROPERTIES ENVIRONMENT
       "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
     if(STANLI_STAN_DENSITY_ORACLE)
+      # The driver links what a stanli_add_test executable links. The
+      # shipped libstanli hides the internal symbols that the driver calls.
+      set(_core_cpp_link $<TARGET_OBJECTS:stanli_tbb_stub>
+          -Wl,-rpath,$<TARGET_FILE_DIR:${STANLI_TEST_RUNTIME_TARGET}>
+          $<TARGET_FILE:${STANLI_TEST_RUNTIME_TARGET}>)
+      if(NOT STANLI_TEST_RUNTIME_TARGET STREQUAL "stanli_test_runtime")
+        list(APPEND _core_cpp_link $<TARGET_FILE:sundials>)
+        if(STANLI_ENABLE_JIT)
+          list(APPEND _core_cpp_link $<TARGET_FILE:stanli_jit>)
+        endif()
+        if(STANLI_ACCELERATE)
+          list(APPEND _core_cpp_link -Wl,-framework,Accelerate)
+        endif()
+      endif()
       add_test(NAME test_core_cpp_printer
                COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/test_core_cpp_printer.py
-                       ${CMAKE_BINARY_DIR}
+                       ${CMAKE_BINARY_DIR} ${_core_cpp_link} -lpthread -ldl -lm
                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
       set_tests_properties(test_core_cpp_printer PROPERTIES
         LABELS "stan_math_oracle"

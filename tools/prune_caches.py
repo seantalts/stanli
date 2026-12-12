@@ -7,16 +7,19 @@ eviction does not know which entries are current and has removed the main
 Clang ccache that pull requests restore. This script deletes every entry
 of a key family except the newest, on main and within each open pull
 request, every entry that belongs to a closed or merged pull request, and
-every entry of a branch that no longer exists. A workflow_dispatch run on
-a branch saves entries under that branch, and GitHub deletes the branch
-when its pull request merges.
+every entry of a branch that no longer exists or that no run has read for
+3 hours. A workflow_dispatch run on a branch saves entries under that
+branch, which only a later run on the same branch can read, and GitHub
+deletes the branch when its pull request merges.
 
 A family is the key without its trailing hex hash, which follows a `-` or a
-`:`, and without the seed's `-partial-<run id>` suffix. Keys without such a
-hash are never deleted. Within one ref (main or one pull request), an
-entry is kept when it is less than 30 minutes old, when a job read it after
-a newer family member existed (two jobs share the prefix), or when its
-version differs from the newest member's (a different set of paths).
+`:`, and without a `-partial-<run id>` or `-partial-<run id>-<attempt>`
+suffix. Keys without such a hash are never deleted. Within one ref (main
+or one pull request), an entry is kept when it is less than 30 minutes
+old, when a job read it after a newer family member existed (two jobs
+share the prefix), or when its version differs from the newest member's
+(a different set of paths). .github/actions/drop-superseded-caches applies
+the same rule right after a job saves on main.
 """
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -28,7 +31,9 @@ import sys
 
 MAIN = "refs/heads/main"
 GRACE = timedelta(minutes=30)
-PARTIAL = re.compile(r"-partial-[0-9]+$")
+BRANCH_IDLE = timedelta(hours=3)
+# The seed ends partial keys in a run id, the ASan job in a run id and attempt.
+PARTIAL = re.compile(r"-partial-[0-9]+(?:-[0-9]+)?$")
 # setup-msys2 writes a colon before its hash (`...-files:<hash>`).
 HASH = re.compile(r"[-:][0-9a-f]{16,}$")
 PULL = re.compile(r"^refs/pull/([0-9]+)/merge$")
@@ -67,6 +72,8 @@ def plan(entries, pr_state, branch_exists, now):
         match = BRANCH.match(ref)
         if match and not branch_exists(match[1]):
             doomed.append((item, f"branch {match[1]} is deleted"))
+        elif match and now - when(item["lastAccessedAt"]) > BRANCH_IDLE:
+            doomed.append((item, f"branch {match[1]} entry unread for 3 hours"))
     for members in groups.values():
         members.sort(key=lambda item: when(item["createdAt"]))
         newest = members[-1]

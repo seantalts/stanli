@@ -62,7 +62,9 @@ verify_head() {
 }
 
 fetch_pinned "$cmdstan_dir" https://github.com/stan-dev/cmdstan.git "$CMDSTAN_SHA"
-git -C "$cmdstan_dir" submodule update --init --recursive --force -q
+# Shallow: the full Stan and Stan Math histories are over 1 GB, and the
+# conformance cache would carry them.
+git -C "$cmdstan_dir" submodule update --init --recursive --force -q --depth 1
 verify_head "$cmdstan_dir" "$CMDSTAN_SHA" CmdStan
 verify_head "$cmdstan_dir/stan" "$STAN_SHA" Stan
 verify_head "$cmdstan_dir/stan/lib/stan_math" "$MATH_SHA" 'Stan Math'
