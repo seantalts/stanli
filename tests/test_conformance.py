@@ -2014,7 +2014,7 @@ class LiveMpmathTests(unittest.TestCase):
         for name, ints, reals in re.findall(
                 r"X\(OP_\w+,\s*(\w+),\s*(\d+),\s*(\d+),\s*\d+\)", lpmf):
             arities[name] = (int(ints), int(reals))
-        self.assertEqual(len(arities), 84)
+        self.assertEqual(len(arities), 88)
         uncovered = set()
         for name, (ints, reals) in sorted(arities.items()):
             if not has_hp_evaluator(name):
