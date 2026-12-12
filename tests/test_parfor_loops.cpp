@@ -640,7 +640,15 @@ void check_non_unit_seed_and_if_branch() {
   runner.reverse(nullptr, 1.0, &grad_unit);
   const double lp2 = runner.forward(&x, nullptr);
   runner.reverse(nullptr, 2.5, &grad_scaled);
+  // d/dx [sum_{i=0}^{63} -(y_i - x)^2] = 2 * sum_{i=0}^{63} (y_i - x)
+  // = 2 * (64 * (0.5 + 0.02 * 63 / 2) - 64 * 1.25) = 2 * (72.32 - 80) = -15.36.
+  constexpr double kExpectedUnitGrad = -15.36;
+  constexpr double kExpectedScaledGrad = -38.4;
   expect_true("non-unit seed forward lp bit-exact", bits_equal(lp1, lp2));
+  expect_true("unit seed gradient matches exact analytical -15.36",
+              std::fabs(grad_unit - kExpectedUnitGrad) <= 1e-11);
+  expect_true("non-unit seed gradient matches exact analytical -38.4",
+              std::fabs(grad_scaled - kExpectedScaledGrad) <= 1e-11);
   expect_true("non-unit seed scales gradient by 2.5",
               std::fabs(grad_scaled - 2.5 * grad_unit) <=
                   1e-12 * (1.0 + std::fabs(2.5 * grad_unit)));
