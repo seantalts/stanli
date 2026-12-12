@@ -36,6 +36,157 @@ void register_stdlib_lpmf_kernels();
 void register_stdlib_cdf_a_kernels();
 void register_stdlib_cdf_b_kernels();
 
+#if defined(__EMSCRIPTEN__)
+// Fast scalar-sigma path for vectorized normal_lpdf on WASM (where there is no
+// JIT to inline normal_lpdf and hoist log(sigma) / (1/sigma)). Computes
+// log(sigma) and 1/sigma once per call instead of N times, and fuses the
+// finiteness check with the single SIMD128 pass (falling back to the generic
+// stdlib kernel on any non-finite input or edge case for identical errors).
+template <>
+void stdlib::density_fwd<stdlib::normal_lpdf_family>(KernelCtx& ctx) {
+  static constexpr stdlib::DensityDesc kDesc =
+      stdlib::make_density_desc_impl<stdlib::normal_lpdf_family>(
+          std::make_integer_sequence<int,
+                                     stdlib::normal_lpdf_family::kChecks>{});
+  const auto fallback = [&]() {
+    stdlib::density_fwd_impl<stdlib::normal_lpdf_family::kArgs, 0>(ctx, kDesc);
+  };
+  const DensityMode mode = density_mode(ctx);
+  const int64_t y_len = ctx.in[0].len;
+  const int64_t mu_len = ctx.in[1].len;
+  const int64_t s_len = ctx.in[2].len;
+  const int64_t N = std::max(y_len, mu_len);
+  if (mode.elementwise || s_len != 1 || N <= 1 || y_len == 0 || mu_len == 0 ||
+      (y_len != 1 && mu_len != 1 && y_len != mu_len) ||
+      (mode.propto && (mode.active & 7u) == 0)) {
+    fallback();
+    return;
+  }
+  const double sigma = ctx.in[2].data[0];
+  if (!(sigma > 0.0) || !std::isfinite(sigma)) {
+    fallback();
+    return;
+  }
+  const double inv_sigma = 1.0 / sigma;
+  if (!(inv_sigma >= 1e-150 && inv_sigma <= 1e150)) {
+    fallback();
+    return;
+  }
+  const double* __restrict y = ctx.in[0].data;
+  const double* __restrict mu = ctx.in[1].data;
+  const bool grad = !values_only(ctx);
+  const bool act_y = grad && ((mode.active & 1u) != 0);
+  const bool act_mu = grad && ((mode.active & 2u) != 0);
+  const bool act_s = grad && ((mode.active & 4u) != 0);
+  const int64_t off_y = 0;
+  const int64_t off_mu = y_len;
+  const int64_t off_s = y_len + mu_len;
+  const int64_t n_partials = off_s + 1;
+  double* __restrict gy = ctx.scratch + off_y;
+  double* __restrict gmu = ctx.scratch + off_mu;
+
+  double sum_z2 = 0.0;
+  double sum_z = 0.0;
+  constexpr int64_t kBlk = 64;
+  if (y_len == N && mu_len == N) {
+    for (int64_t n0 = 0; n0 < N; n0 += kBlk) {
+      const int64_t m = std::min<int64_t>(kBlk, N - n0);
+      double b_z2 = 0.0;
+      const double* __restrict yp = y + n0;
+      const double* __restrict mp = mu + n0;
+      if (!act_y && act_mu) {
+        double* __restrict gmp = gmu + n0;
+        STANLI_LANES
+        for (int64_t i = 0; i < m; ++i) {
+          const double z = (yp[i] - mp[i]) * inv_sigma;
+          b_z2 += z * z;
+          gmp[i] = z * inv_sigma;
+        }
+      } else if (!act_y && !act_mu) {
+        STANLI_LANES
+        for (int64_t i = 0; i < m; ++i) {
+          const double z = (yp[i] - mp[i]) * inv_sigma;
+          b_z2 += z * z;
+        }
+      } else {
+        double* __restrict gyp = gy + n0;
+        double* __restrict gmp = gmu + n0;
+        STANLI_LANES
+        for (int64_t i = 0; i < m; ++i) {
+          const double z = (yp[i] - mp[i]) * inv_sigma;
+          b_z2 += z * z;
+          const double g = z * inv_sigma;
+          if (act_y) gyp[i] = -g;
+          if (act_mu) gmp[i] = g;
+        }
+      }
+      sum_z2 += b_z2;
+    }
+  } else if (y_len == N && mu_len == 1) {
+    const double m0 = mu[0];
+    if (!std::isfinite(m0)) {
+      fallback();
+      return;
+    }
+    for (int64_t n0 = 0; n0 < N; n0 += kBlk) {
+      const int64_t m = std::min<int64_t>(kBlk, N - n0);
+      double b_z2 = 0.0, b_z = 0.0;
+      const double* __restrict yp = y + n0;
+      double* __restrict gyp = gy + n0;
+      STANLI_LANES
+      for (int64_t i = 0; i < m; ++i) {
+        const double z = (yp[i] - m0) * inv_sigma;
+        b_z2 += z * z;
+        b_z += z;
+        if (act_y) gyp[i] = -z * inv_sigma;
+      }
+      sum_z2 += b_z2;
+      sum_z += b_z;
+    }
+  } else {
+    // y_len == 1 && mu_len == N
+    const double y0 = y[0];
+    if (!std::isfinite(y0)) {
+      fallback();
+      return;
+    }
+    for (int64_t n0 = 0; n0 < N; n0 += kBlk) {
+      const int64_t m = std::min<int64_t>(kBlk, N - n0);
+      double b_z2 = 0.0, b_z = 0.0;
+      const double* __restrict mp = mu + n0;
+      double* __restrict gmp = gmu + n0;
+      STANLI_LANES
+      for (int64_t i = 0; i < m; ++i) {
+        const double z = (y0 - mp[i]) * inv_sigma;
+        b_z2 += z * z;
+        b_z += z;
+        if (act_mu) gmp[i] = z * inv_sigma;
+      }
+      sum_z2 += b_z2;
+      sum_z += b_z;
+    }
+  }
+
+  if (!std::isfinite(sum_z2) || !std::isfinite(sum_z)) {
+    fallback();
+    return;
+  }
+
+  double lp = -0.5 * sum_z2;
+  if (!mode.propto || ((mode.active & 4u) != 0))
+    lp -= static_cast<double>(N) * std::log(sigma);
+  if (!mode.propto)
+    lp += static_cast<double>(N) * (-0.918938533204672741780329736405617639);
+  ctx.out.data[0] = lp;
+  if (!grad) return;
+  if (y_len == 1) ctx.scratch[off_y] = act_y ? -sum_z * inv_sigma : 0.0;
+  if (mu_len == 1) ctx.scratch[off_mu] = act_mu ? sum_z * inv_sigma : 0.0;
+  ctx.scratch[off_s] =
+      act_s ? (sum_z2 - static_cast<double>(N)) * inv_sigma : 0.0;
+  ctx.scratch[n_partials] = mode.active != 0 ? 1.0 : 0.0;
+}
+#endif
+
 void register_stdlib_density_kernels() {
 #define STANLI_REGISTER_STDLIB(code, fn, n, tier)                              \
   register_kernel(                                                             \

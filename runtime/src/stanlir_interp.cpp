@@ -5745,10 +5745,40 @@ struct VmScratch {
       for (uint32_t n = 0; n < len; ++n) yv[n] = -xv[n];
       break;
     case UnaryOp::Exp:
+#if defined(__wasm_simd128__)
+      if (len >= 4) {
+        stanli::stdlib::block_exp(xv, yv, (int)len);
+        break;
+      }
+#endif
       for (uint32_t n = 0; n < len; ++n) yv[n] = std::exp(xv[n]);
       break;
     case UnaryOp::Log:
+#if defined(__wasm_simd128__)
+      if (len >= 4) {
+        stanli::stdlib::block_log(xv, yv, (int)len);
+        break;
+      }
+#endif
       for (uint32_t n = 0; n < len; ++n) yv[n] = std::log(xv[n]);
+      break;
+    case UnaryOp::InvLogit:
+#if defined(__wasm_simd128__)
+      if (len >= 4) {
+        stanli::stdlib::block_inv_logit(xv, yv, (int)len);
+        break;
+      }
+#endif
+      for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::inv_logit(xv[n]);
+      break;
+    case UnaryOp::Log1pExp:
+#if defined(__wasm_simd128__)
+      if (len >= 4) {
+        stanli::stdlib::block_log1p_exp(xv, yv, (int)len);
+        break;
+      }
+#endif
+      for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::log1p_exp(xv[n]);
       break;
     case UnaryOp::Sqrt:
       for (uint32_t n = 0; n < len; ++n) yv[n] = std::sqrt(xv[n]);
