@@ -71,6 +71,7 @@ jobs:
         run: manylinux-install-clang
 
       - name: Set up Rust toolchain for Cranelift JIT
+        id: rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo crates
@@ -82,6 +83,24 @@ jobs:
             ~/.cargo/git/db
           key: cargo-manylinux_2_28_x86_64-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
           restore-keys: cargo-manylinux_2_28_x86_64-
+
+      # Reuse the Linux x86-64 build leg's cargo target cache (same path so
+      # GitHub's cache version matches). On an exact Rust-source hit, touching
+      # libstanli_jit_prelinked.a skips recompiling stanli_jit altogether.
+      - name: Restore the JIT's cargo target directory
+        id: cargo-target
+        uses: actions/cache/restore@v4
+        with:
+          path: build-rel/rust
+          key: cargo-target-v2-manylinux_2_28_x86_64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
+          restore-keys: cargo-target-v2-manylinux_2_28_x86_64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
+
+      - name: Refresh exact-hit prelinked JIT archive timestamp
+        if: steps.cargo-target.outputs.cache-hit == 'true'
+        run: |
+          if [ -f build-rel/rust/libstanli_jit_prelinked.a ]; then
+            touch build-rel/rust/libstanli_jit_prelinked.a
+          fi
 
       - name: Fingerprint Clang
         id: toolchain
@@ -189,6 +208,19 @@ jobs:
         with:
           path: .ccache
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}-partial-${{ github.run_id }}
+
+      # Reuse the JIT archive just built/verified in build-rel so build-oracle
+      # never compiles Rust a second time in the same seed run.
+      - name: Reuse JIT cargo target for build-oracle
+        run: |
+          if [ -d build-rel/rust ]; then
+            mkdir -p build-oracle
+            rm -rf build-oracle/rust
+            mv build-rel/rust build-oracle/rust
+            if [ -f build-oracle/rust/libstanli_jit_prelinked.a ]; then
+              touch build-oracle/rust/libstanli_jit_prelinked.a
+            fi
+          fi
 
       # The oracle job rebuilds everything with Stan Math's own density
       # kernels and the developer switches kept. Its build directory has the

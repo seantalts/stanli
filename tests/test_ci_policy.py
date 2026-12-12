@@ -594,7 +594,7 @@ class CiPolicyTest(unittest.TestCase):
                         commands(("san-pr-tsan",
                                   "Build tsan_threaded targets under TSan (JIT on)")))
         build_run = self.step("build", "Configure and build")["run"]
-        self.assertIn("macosx_10_15_x86_64) ccache_maxsize=350M", build_run)
+        self.assertIn("macosx_11_0_arm64|macosx_10_15_x86_64) ccache_maxsize=700M", build_run)
 
     def cache_step(self, steps, name):
         return next(step for step in steps if step.get("name") == name)
@@ -914,12 +914,65 @@ class CiPolicyTest(unittest.TestCase):
         build_cargo = self.cache_step(self.jobs["build"]["steps"],
                                       "Restore the JIT's cargo target directory")
         self.assertEqual(cargo["with"]["path"], build_cargo["with"]["path"])
-        self.assertEqual(render(cargo["with"]["key"], pr_context),
-                         render(build_cargo["with"]["key"], main_context))
-        self.assertTrue(expression(build_cargo["if"], {"matrix.plat": "macosx_11_0_arm64"}))
+        for field in ("key", "restore-keys"):
+            self.assertEqual(render(cargo["with"][field], pr_context),
+                             render(build_cargo["with"][field], main_context))
+        self.assertNotIn("if", build_cargo)
         self.assertIn("CCACHE_MAXSIZE=700M",
                       self.step("mac-replay", "Configure and build stanli_check")["run"])
         self.assertIn("ccache_maxsize=700M", self.step("build", "Configure and build")["run"])
+
+    def test_cargo_target_caches_align_across_readers_and_savers(self):
+        build_cargo = self.cache_step(self.jobs["build"]["steps"],
+                                      "Restore the JIT's cargo target directory")
+        # Every exact cargo-target-v2 key must cover the header embedded via
+        # include_bytes! and the CMake scripts that prelink/isolate the archive,
+        # because exact hits skip invoking cargo on Unix Make builds.
+        for required in (
+            "'rust/stanli_jit/Cargo.toml'",
+            "'rust/stanli_jit/src/**'",
+            "'rust/stanli_jit/include/**'",
+            "'cmake/StanliJit.cmake'",
+            "'cmake/StanliJitCoffArchive.cmake'",
+        ):
+            self.assertIn(required, build_cargo["with"]["key"])
+        linux_ctx = {"matrix.plat": "manylinux_2_28_x86_64"}
+        seed_steps = workflow("clang-ccache-seed.yml")["jobs"]["seed"]["steps"]
+        for label, steps in (
+            ("oracle", self.jobs["oracle"]["steps"]),
+            ("clang-ccache-seed", seed_steps),
+        ):
+            with self.subTest(reader=label):
+                reader = self.cache_step(steps, "Restore the JIT's cargo target directory")
+                self.assertEqual(reader["with"]["path"], build_cargo["with"]["path"])
+                for field in ("key", "restore-keys"):
+                    self.assertEqual(self.render(reader["with"][field], {}),
+                                     self.render(build_cargo["with"][field], linux_ctx))
+        win_cargo = self.cache_step(self.jobs["windows"]["steps"],
+                                    "Restore the JIT's cargo target directory")
+        for required in ("'rust/stanli_jit/include/**'", "'cmake/StanliJit.cmake'"):
+            self.assertIn(required, win_cargo["with"]["key"])
+        tsan_cargo = self.cache_step(self.jobs["tsan"]["steps"],
+                                     "Restore the JIT's cargo target directory")
+        pr_tsan_cargo = self.cache_step(self.jobs["san-pr-tsan"]["steps"],
+                                        "Restore the JIT's cargo target directory")
+        for required in ("'rust/stanli_jit/include/**'", "'cmake/StanliJit.cmake'"):
+            self.assertIn(required, tsan_cargo["with"]["key"])
+        self.assertEqual(pr_tsan_cargo["with"]["path"], tsan_cargo["with"]["path"])
+        for field in ("key", "restore-keys"):
+            self.assertEqual(pr_tsan_cargo["with"][field], tsan_cargo["with"][field])
+        # cargo test --release shares build-rel/rust and runs before the save.
+        build_steps = self.jobs["build"]["steps"]
+        test_idx = next(i for i, s in enumerate(build_steps)
+                        if s.get("name") == "Rust JIT unit tests")
+        save_idx = next(i for i, s in enumerate(build_steps)
+                        if s.get("name") == "Save the JIT's cargo target directory")
+        self.assertLess(test_idx, save_idx)
+        self.assertIn("cargo test --release", build_steps[test_idx]["run"])
+        self.assertIn("--target-dir build-rel/rust", build_steps[test_idx]["run"])
+        win_build = self.step("windows", "Configure and build")["run"]
+        self.assertIn("cargo test --release", win_build)
+        self.assertIn("--target-dir build-rel/rust", win_build)
 
     def test_intel_mac_installs_nothing_with_homebrew(self):
         # Homebrew has no Intel macOS bottles, so brew install builds from
@@ -1093,12 +1146,10 @@ class CacheBudgetTest(unittest.TestCase):
                 self.assertTrue(expression(step.get("if", "true"), pr))
 
     DROP = "./.github/actions/drop-superseded-caches"
-    # Families whose main entry changes with most pushes. Each job that
-    # saves one deletes the entries that its save supersedes. Readers of
-    # these families also restore by prefix; cargo-target-* is read by
-    # exact key only, so the prune workflow keeps its older entries while
-    # pull requests still read them.
-    DROPPED = ("ccache-", "windows-dev-ccache-")
+    # Families whose main entry changes with pushes and whose readers also
+    # restore by prefix. Each job that saves one deletes the entries that its
+    # save supersedes (keeping entries another job read after the new save).
+    DROPPED = ("ccache-", "windows-dev-ccache-", "cargo-target-v2-")
 
     def test_main_deletes_the_entries_that_its_save_supersedes(self):
         covered = 0
@@ -1142,7 +1193,7 @@ class CacheBudgetTest(unittest.TestCase):
                                   step.get("if", "") + job.get("if", ""))
                     following = steps[index + 1] if index + 1 < len(steps) else {}
                     self.assertEqual(following.get("uses"), self.DROP)
-        self.assertEqual(covered, 14)
+        self.assertEqual(covered, 17)
 
     def drop_script(self):
         action = yaml.load((ROOT / ".github/actions/drop-superseded-caches/action.yml")
