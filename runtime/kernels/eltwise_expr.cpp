@@ -95,8 +95,9 @@ void add_bwd_vector(KernelCtx& ctx) {
       if (ctx.out.len == 1) {
         ctx.in_adj[k].data[0] += ctx.out_adj;
       } else {
+        const double* __restrict dout = ctx.out_adj_vec.data;
         add_sum(ctx.in_adj[k].data[0], ctx.out.len,
-                [&](int64_t i) { return ctx.out_adj_vec.data[i]; });
+                [dout](int64_t i) { return dout[i]; });
       }
     } else if (ow) {
       dx_a(ctx, k) = dout_a(ctx);
@@ -141,8 +142,9 @@ void sub_bwd_vector(KernelCtx& ctx) {
       if (ctx.out.len == 1) {
         ctx.in_adj[0].data[0] += ctx.out_adj;
       } else {
+        const double* __restrict dout = ctx.out_adj_vec.data;
         add_sum(ctx.in_adj[0].data[0], ctx.out.len,
-                [&](int64_t i) { return ctx.out_adj_vec.data[i]; });
+                [dout](int64_t i) { return dout[i]; });
       }
     } else if (ow) {
       dx_a(ctx, 0) = dout_a(ctx);
@@ -156,8 +158,9 @@ void sub_bwd_vector(KernelCtx& ctx) {
       if (ctx.out.len == 1) {
         ctx.in_adj[1].data[0] -= ctx.out_adj;
       } else {
+        const double* __restrict dout = ctx.out_adj_vec.data;
         add_sum(ctx.in_adj[1].data[0], ctx.out.len,
-                [&](int64_t i) { return -ctx.out_adj_vec.data[i]; });
+                [dout](int64_t i) { return -dout[i]; });
       }
     } else if (ow) {
       dx_a(ctx, 1) = -dout_a(ctx);
@@ -230,9 +233,10 @@ void mul_bwd_vector(KernelCtx& ctx) {
   if (ctx.in_adj[0].data) {
     if (s0) {
       if (ow) ctx.in_adj[0].data[0] = 0.0;
-      add_sum(ctx.in_adj[0].data[0], ctx.out.len, [&](int64_t i) {
-        return ctx.out_adj_vec.data[i] * ctx.in[1].data[i];
-      });
+      const double* __restrict dout = ctx.out_adj_vec.data;
+      const double* __restrict x1 = ctx.in[1].data;
+      add_sum(ctx.in_adj[0].data[0], ctx.out.len,
+              [dout, x1](int64_t i) { return dout[i] * x1[i]; });
     } else if (s1) {
       if (ow)
         dx_a(ctx, 0) = dout_a(ctx) * ctx.in[1].data[0];
@@ -247,9 +251,10 @@ void mul_bwd_vector(KernelCtx& ctx) {
   if (ctx.in_adj[1].data) {
     if (s1) {
       if (ow) ctx.in_adj[1].data[0] = 0.0;
-      add_sum(ctx.in_adj[1].data[0], ctx.out.len, [&](int64_t i) {
-        return ctx.out_adj_vec.data[i] * ctx.in[0].data[i];
-      });
+      const double* __restrict dout = ctx.out_adj_vec.data;
+      const double* __restrict x0 = ctx.in[0].data;
+      add_sum(ctx.in_adj[1].data[0], ctx.out.len,
+              [dout, x0](int64_t i) { return dout[i] * x0[i]; });
     } else if (s0) {
       if (ow)
         dx_a(ctx, 1) = dout_a(ctx) * ctx.in[0].data[0];

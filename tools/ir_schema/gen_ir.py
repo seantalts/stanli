@@ -213,6 +213,40 @@ def gen_cpp() -> str:
       "          static_cast<uint8_t>(stage)) != 0;",
       "}",
       "",
+      "struct BlockCalloutInfo {",
+      "  const char* name;",
+      "  OpKind op_kind;",
+      "  uint16_t sub;",
+      "  uint32_t jit_fn_id;",
+      "  uint8_t arity;",
+      "  bool for_block_req_aux0;",
+      "  bool vec_callout;",
+      "  int32_t adj_slope_fn_id;  // -1 if none",
+      "};",
+      "",
+      f"inline constexpr size_t kBlockCalloutCount = {len(ops.BLOCK_CALLOUTS)};",
+      "inline constexpr BlockCalloutInfo kBlockCallouts[kBlockCalloutCount] = {",
+  ])
+  bc_id_by_name = {bc.name: bc.jit_fn_id for bc in ops.BLOCK_CALLOUTS}
+  for bc in ops.BLOCK_CALLOUTS:
+    sub_expr = (
+        f"static_cast<uint16_t>(UnaryOp::{bc.sub})"
+        if bc.op_kind == "Unary"
+        else f"static_cast<uint16_t>(BinaryOp::{bc.sub})"
+    )
+    slope_id = -1 if bc.adj_slope_fn is None else bc_id_by_name[bc.adj_slope_fn]
+    req_aux0 = "true" if bc.for_block_req_aux0 else "false"
+    vec_c = "true" if bc.vec_callout else "false"
+    parts.append(
+        f'    {{"{bc.name}", OpKind::{bc.op_kind}, {sub_expr},'
+    )
+    parts.append(
+        f"     STANLI_JIT_FN_{bc.name}, {bc.arity}, {req_aux0}, {vec_c}, {slope_id}}},"
+    )
+  parts.append("};")
+  parts.append("")
+
+  parts.extend([
       "static_assert(kCompensated == STANLI_SLR1_OP_COMPENSATED,",
       '              "kCompensated must match stanli_jit.h");',
       f"static_assert(STANLI_JIT_FN_COUNT == {len(ops.JIT_FNS)},",
@@ -224,6 +258,11 @@ def gen_cpp() -> str:
       f"static_assert(stanli::kDynamicRange == {_fmt_u8_expr(ops.DYN_RANGE)},",
       '              "DYN_RANGE must match kernel_types.hpp");',
   ])
+  for bc in ops.BLOCK_CALLOUTS:
+    parts.append(
+        f"static_assert(STANLI_JIT_FN_{bc.name} == {bc.jit_fn_id},"
+    )
+    parts.append(f'              "{bc.name} id must match stanli_jit.h");')
   for cpp_name, rust_name, val in ops.CTX_FLAGS:
     parts.append(
         f"static_assert(stanli::{cpp_name} == {_fmt_u8_expr(val)},"
@@ -233,6 +272,39 @@ def gen_cpp() -> str:
       "",
       "}  // namespace ir",
       "}  // namespace stanli",
+      "",
+      "// X-macros for single-source BLOCK_* JIT callout wiring.",
+      "// clang-format off",
+      "#define STANLI_BLOCK_UNARY_CALLOUTS(X) \\",
+  ])
+  unary_bcs = [bc for bc in ops.BLOCK_CALLOUTS if bc.arity == 1]
+  for i, bc in enumerate(unary_bcs):
+    cont = " \\" if i + 1 < len(unary_bcs) else ""
+    parts.append(
+        f"  X({bc.name}, {bc.jit_wrapper}, {bc.c_fn}, {bc.sub}){cont}"
+    )
+  parts.append("")
+  parts.append("#define STANLI_BLOCK_BINARY_CALLOUTS(X) \\")
+  binary_bcs = [bc for bc in ops.BLOCK_CALLOUTS if bc.arity == 2]
+  for i, bc in enumerate(binary_bcs):
+    cont = " \\" if i + 1 < len(binary_bcs) else ""
+    parts.append(
+        f"  X({bc.name}, {bc.jit_wrapper}, {bc.c_fn}, {bc.sub}){cont}"
+    )
+  parts.append("")
+  parts.append("#define STANLI_BLOCK_CALLOUTS(X) \\")
+  for i, bc in enumerate(ops.BLOCK_CALLOUTS):
+    abi_ty = (
+        "stanli_jit_block_unary_fn"
+        if bc.arity == 1
+        else "stanli_jit_block_binary_fn"
+    )
+    cont = " \\" if i + 1 < len(ops.BLOCK_CALLOUTS) else ""
+    parts.append(
+        f"  X({bc.name}, {bc.jit_wrapper}, {bc.c_fn}, {bc.arity}, {abi_ty}){cont}"
+    )
+  parts.extend([
+      "// clang-format on",
       "",
       "#endif",
       "",
@@ -319,6 +391,110 @@ def gen_rust() -> str:
   parts.append(_fmt_rs_mod("fns", ops.JIT_FNS, ty="u32"))
   parts.append("")
   parts.append(_fmt_rs_mod("special", ops.JIT_SPECIAL, ty="u32"))
+  parts.append("")
+
+  unary_rust = {cpp: rs for _, cpp, rs in ops.UNARY_OPS}
+  binary_rust = {cpp: rs for _, cpp, rs in ops.BINARY_OPS}
+  parts.extend([
+      "pub mod block_callout {",
+      "    use super::{bin, fns, op, un};",
+      "",
+      "    #[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+      "    pub struct BlockCalloutMeta {",
+      "        pub name: &'static str,",
+      "        pub op_kind: u16,",
+      "        pub sub: u16,",
+      "        pub fn_id: u32,",
+      "        pub arity: u8,",
+      "        pub for_block_req_aux0: bool,",
+      "        pub vec_callout: bool,",
+      "        pub adj_slope_fn_id: Option<u32>,",
+      "    }",
+      "",
+      f"    pub const COUNT: usize = {len(ops.BLOCK_CALLOUTS)};",
+      "    pub const ALL: [BlockCalloutMeta; COUNT] = [",
+  ])
+  for bc in ops.BLOCK_CALLOUTS:
+    op_const = "op::UNARY" if bc.op_kind == "Unary" else "op::BINARY"
+    sub_const = (
+        f"un::{unary_rust[bc.sub]}"
+        if bc.op_kind == "Unary"
+        else f"bin::{binary_rust[bc.sub]}"
+    )
+    req_aux0 = "true" if bc.for_block_req_aux0 else "false"
+    vec_c = "true" if bc.vec_callout else "false"
+    slope = (
+        "None"
+        if bc.adj_slope_fn is None
+        else f"Some(fns::{bc.adj_slope_fn})"
+    )
+    parts.extend([
+        "        BlockCalloutMeta {",
+        f'            name: "{bc.name}",',
+        f"            op_kind: {op_const},",
+        f"            sub: {sub_const},",
+        f"            fn_id: fns::{bc.name},",
+        f"            arity: {bc.arity},",
+        f"            for_block_req_aux0: {req_aux0},",
+        f"            vec_callout: {vec_c},",
+        f"            adj_slope_fn_id: {slope},",
+        "        },",
+    ])
+  parts.append("    ];")
+  parts.append("")
+  parts.append("    pub const fn unary_fn_id(sub: u16) -> Option<u32> {")
+  parts.append("        match sub {")
+  for bc in ops.BLOCK_CALLOUTS:
+    if bc.op_kind == "Unary":
+      parts.append(f"            un::{unary_rust[bc.sub]} => Some(fns::{bc.name}),")
+  parts.append("            _ => None,")
+  parts.append("        }")
+  parts.append("    }")
+  parts.append("")
+  parts.append("    pub const fn unary_for_block_ok(sub: u16, aux: u32) -> bool {")
+  parts.append("        match sub {")
+  req_aux0_bcs = [bc for bc in ops.BLOCK_CALLOUTS if bc.op_kind == "Unary" and bc.for_block_req_aux0]
+  no_req_bcs = [bc for bc in ops.BLOCK_CALLOUTS if bc.op_kind == "Unary" and not bc.for_block_req_aux0]
+  for bc in req_aux0_bcs:
+    parts.append(f"            un::{unary_rust[bc.sub]} => aux == 0,")
+  if no_req_bcs:
+    for i, bc in enumerate(no_req_bcs):
+      prefix = "            " if i == 0 else "            | "
+      suffix = " => true," if i + 1 == len(no_req_bcs) else ""
+      parts.append(f"{prefix}un::{unary_rust[bc.sub]}{suffix}")
+  parts.append("            _ => false,")
+  parts.append("        }")
+  parts.append("    }")
+  parts.append("")
+  parts.append("    pub const fn binary_fn_id(sub: u16) -> Option<u32> {")
+  parts.append("        match sub {")
+  for bc in ops.BLOCK_CALLOUTS:
+    if bc.op_kind == "Binary":
+      parts.append(f"            bin::{binary_rust[bc.sub]} => Some(fns::{bc.name}),")
+  parts.append("            _ => None,")
+  parts.append("        }")
+  parts.append("    }")
+  parts.append("")
+  parts.append("    pub const fn vec_unary_fn_id(sub: u16) -> Option<u32> {")
+  parts.append("        match sub {")
+  for bc in ops.BLOCK_CALLOUTS:
+    if bc.op_kind == "Unary" and bc.vec_callout:
+      parts.append(f"            un::{unary_rust[bc.sub]} => Some(fns::{bc.name}),")
+  parts.append("            _ => None,")
+  parts.append("        }")
+  parts.append("    }")
+  parts.append("")
+  parts.append("    pub const fn adj_unary_slope_fn_id(sub: u16) -> Option<u32> {")
+  parts.append("        match sub {")
+  for bc in ops.BLOCK_CALLOUTS:
+    if bc.op_kind == "Unary" and bc.adj_slope_fn is not None:
+      parts.append(
+          f"            un::{unary_rust[bc.sub]} => Some(fns::{bc.adj_slope_fn}),"
+      )
+  parts.append("            _ => None,")
+  parts.append("        }")
+  parts.append("    }")
+  parts.append("}")
   parts.append("")
 
   for _, rust_name, val in ops.FOR_LAW:

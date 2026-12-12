@@ -43,6 +43,10 @@ import sys
 import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+_IR_SCHEMA_DIR = str(REPO / "tools" / "ir_schema")
+if _IR_SCHEMA_DIR not in sys.path:
+    sys.path.insert(0, _IR_SCHEMA_DIR)
+import ops as _ir_ops  # noqa: E402
 VAL = re.compile(r'%(\d+):e(\d)r(\d)l\d+f(\d+)s\d+(?:\[(\d+(?:x\d+)*)\])?')
 OPL = re.compile(r'^(\s*)(.*?)=\s*(\w+)\.(\d+) law=(\d+) flags=(\d+) aux=(\d+)'
                  r'(?: \((OP_\w+)\))?(.*)$')
@@ -713,26 +717,15 @@ def block_op(op, consts):
     helper in stdlib_density.hpp, else None."""
     k, sub, ins = op["kind"], op["sub"], op["ins"]
     if k == "Unary" and ins[0] not in consts:
-        if sub == 1:
-            return ("block_exp", (ins[0],))
-        if sub == 2:
-            return ("block_log", (ins[0],))
-        if sub == 3:
-            return ("block_log1p" if op["aux"] == 1 else "block_log1p_unchecked", (ins[0],))
-        if sub == 17:
-            return ("block_lgamma", (ins[0],))
-        if sub == 19:
-            return ("block_erfc", (ins[0],))
-        if sub == 25:
-            return ("block_inv_logit", (ins[0],))
-        if sub == 29:
-            return ("block_log1m" if (op["flags"] & 2) else "block_log1m_unchecked", (ins[0],))
-        if sub == 32:
-            return ("block_digamma", (ins[0],))
-        if sub == 33:
-            return ("block_log1p_exp", (ins[0],))
-    if k == "Binary" and sub == 4 and ins[0] not in consts and ins[1] not in consts:
-        return ("block_pow", (ins[0], ins[1]))
+        fn = _ir_ops.resolve_block_cpp_fn(
+            "Unary", sub, op["aux"], op["flags"], check_may_throw_for_log1p=False)
+        if fn is not None:
+            return (fn, (ins[0],))
+    if k == "Binary" and ins[0] not in consts and ins[1] not in consts:
+        fn = _ir_ops.resolve_block_cpp_fn(
+            "Binary", sub, op["aux"], op["flags"], check_may_throw_for_log1p=False)
+        if fn is not None:
+            return (fn, (ins[0], ins[1]))
     return None
 
 

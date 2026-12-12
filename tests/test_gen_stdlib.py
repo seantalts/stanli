@@ -161,6 +161,53 @@ class DumbCppEmitterTest(unittest.TestCase):
         self.assertIn("STANLI_LANES", code2)
         self.assertIn("lpb[i] = v0<kGrad>(x, pre, g, act);", code2)
 
+    def test_block_callout_schema_zero_drift(self):
+        import pathlib
+        import re
+        import sys
+        repo = pathlib.Path(__file__).resolve().parents[1]
+        for d in (repo / "tools" / "ir_schema", repo / "tools" / "stdlib_emit"):
+            if str(d) not in sys.path:
+                sys.path.insert(0, str(d))
+        import core_cpp_printer as ccp
+        import ops as ir_ops
+
+        ir_ops.validate_schema()
+
+        # Verify every BLOCK_* enum entry in stanli_jit.h matches ops.BLOCK_CALLOUTS.
+        jit_h = (repo / "runtime" / "include" / "stanli" / "stanli_jit.h").read_text(
+            encoding="utf-8"
+        )
+        m = re.search(r"typedef enum\s+stanli_jit_fn_id\s*\{(.*?)\}\s*stanli_jit_fn_id;", jit_h, re.S)
+        self.assertIsNotNone(m)
+        enum_names = re.findall(r"STANLI_JIT_FN_([A-Z0-9_]+)", m.group(1))
+        enum_names = [n for n in enum_names if n != "COUNT"]
+        self.assertEqual(len(enum_names), len(ir_ops.JIT_FNS))
+        header_blocks = [(i, n) for i, n in enumerate(enum_names) if n.startswith("BLOCK_")]
+        schema_blocks = [(bc.jit_fn_id, bc.name) for bc in ir_ops.BLOCK_CALLOUTS]
+        self.assertEqual(header_blocks, schema_blocks)
+
+        # Verify core_cpp_printer and gen_stdlib derive directly from ops.BLOCK_CALLOUTS.
+        for bc in ir_ops.BLOCK_CALLOUTS:
+            if not bc.emit_core_cpp:
+                continue
+            if bc.op_kind == "Unary":
+                sub = ir_ops.UNARY_ID_BY_NAME[bc.sub]
+                self.assertIn(sub, ccp.BLOCK_UNARY_SUBS)
+                op_unchecked = {"kind": "Unary", "sub": sub, "ins": [1], "aux": 0, "flags": 0}
+                self.assertEqual(g.block_op(op_unchecked, set()), (bc.c_fn, (1,)))
+                if bc.checked_cond == "aux_log1p_checked":
+                    op_checked = {"kind": "Unary", "sub": sub, "ins": [1], "aux": 1, "flags": 2}
+                    self.assertEqual(g.block_op(op_checked, set()), (bc.checked_c_fn, (1,)))
+                elif bc.checked_cond == "may_throw":
+                    op_checked = {"kind": "Unary", "sub": sub, "ins": [1], "aux": 0, "flags": 2}
+                    self.assertEqual(g.block_op(op_checked, set()), (bc.checked_c_fn, (1,)))
+            else:
+                sub = ir_ops.BINARY_ID_BY_NAME[bc.sub]
+                self.assertIn(sub, ccp.BLOCK_BINARY_SUBS)
+                op_bin = {"kind": "Binary", "sub": sub, "ins": [1, 2], "aux": 0, "flags": 0}
+                self.assertEqual(g.block_op(op_bin, set()), (bc.c_fn, (1, 2)))
+
 
 if __name__ == "__main__":
     unittest.main()

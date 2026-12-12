@@ -2723,19 +2723,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         let o = &self.m.ops[oi as usize];
         match o.kind {
             op::CONST | op::YIELD | op::TARGET_ADD => true,
-            op::UNARY => !matches!(
-                o.sub,
-                un::LOG
-                    | un::EXP
-                    | un::LOG1P
-                    | un::LOG1M
-                    | un::LGAMMA
-                    | un::DIGAMMA
-                    | un::ERFC
-                    | un::LOG1P_EXP
-                    | un::INV_LOGIT
-            ),
-            op::BINARY => o.sub != bin::POW && o.sub != bin::LBETA,
+            op::UNARY => block_callout::unary_fn_id(o.sub).is_none(),
+            op::BINARY => block_callout::binary_fn_id(o.sub).is_none(),
             op::TERNARY | op::CMP | op::SELECT | op::ADJ_ZERO | op::ADJ_READ => true,
             op::CAST => o.sub != CAST_TO_I32,
             op::EXTRACT => plan.affine_iv.contains_key(&self.m.input(o, 1)),
@@ -2748,7 +2737,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                 | adj::BINARY_RULE
                 | adj::TERNARY_RULE => true,
                 adj::INDEX => plan.affine_iv.contains_key(&self.m.input(o, 2)),
-                adj::UNARY_RULE => !matches!((o.aux & 0xFFFF) as u16, un::LGAMMA | un::LOG1P_EXP),
+                adj::UNARY_RULE => {
+                    block_callout::adj_unary_slope_fn_id((o.aux & 0xFFFF) as u16).is_none()
+                }
                 _ => false,
             },
             _ => false,
@@ -3734,17 +3725,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 } else {
                     let src_ptr =
                         self.block_simd_materialize(x, plan, val_slots, scratch_a, block_n)?;
-                    let fid = match o.sub {
-                        un::LOG => fns::BLOCK_LOG,
-                        un::EXP => fns::BLOCK_EXP,
-                        un::LOG1P => fns::BLOCK_LOG1P,
-                        un::LOG1M => fns::BLOCK_LOG1M,
-                        un::LGAMMA => fns::BLOCK_LGAMMA,
-                        un::DIGAMMA => fns::BLOCK_DIGAMMA,
-                        un::ERFC => fns::BLOCK_ERFC,
-                        un::LOG1P_EXP => fns::BLOCK_LOG1P_EXP,
-                        _ => fns::BLOCK_INV_LOGIT,
-                    };
+                    let fid = block_callout::unary_fn_id(o.sub)
+                        .expect("block SIMD unary barrier must be in block_callout registry");
                     let f = self.fn_ptr(fid);
                     let nb = self.b.ins().iconst(I32, block_n);
                     self.b
@@ -3753,18 +3735,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                 }
             }
             op::BINARY => {
-                debug_assert!(o.sub == bin::POW || o.sub == bin::LBETA);
+                let fid = block_callout::binary_fn_id(o.sub)
+                    .expect("block SIMD binary barrier must be in block_callout registry");
                 let a = self.m.input(&o, 0);
                 let b = self.m.input(&o, 1);
                 let y = self.m.output(&o, 0);
                 let dst_ptr = self.b.ins().stack_addr(PTR, val_slots[&y], 0);
                 let pa = self.block_simd_materialize(a, plan, val_slots, scratch_a, block_n)?;
                 let pb = self.block_simd_materialize(b, plan, val_slots, scratch_b, block_n)?;
-                let fid = if o.sub == bin::POW {
-                    fns::BLOCK_POW
-                } else {
-                    fns::BLOCK_LBETA
-                };
                 let f = self.fn_ptr(fid);
                 let nb = self.b.ins().iconst(I32, block_n);
                 self.b
@@ -4000,11 +3978,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let src_ptr =
                     self.block_simd_materialize(x, plan, val_slots, scratch_b, block_n)?;
                 let slope_ptr = self.b.ins().stack_addr(PTR, scratch_a, 0);
-                let fid = if uop == un::LGAMMA {
-                    fns::BLOCK_DIGAMMA
-                } else {
-                    fns::BLOCK_INV_LOGIT
-                };
+                let fid = block_callout::adj_unary_slope_fn_id(uop)
+                    .expect("block SIMD adj unary barrier must be in block_callout registry");
                 let f = self.fn_ptr(fid);
                 let nb = self.b.ins().iconst(I32, block_n);
                 self.b
@@ -4315,40 +4290,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if self.len(x) != 1 || self.len(y) != 1 {
                         return None;
                     }
-                    let ok = match o.sub {
-                        un::NEG
-                        | un::FABS
-                        | un::SQRT
-                        | un::SQUARE
-                        | un::INV
-                        | un::INEG
-                        | un::NOT
-                        | un::LOG
-                        | un::EXP
-                        | un::LOG1M
-                        | un::LGAMMA
-                        | un::DIGAMMA
-                        | un::ERFC
-                        | un::LOG1P_EXP
-                        | un::INV_LOGIT => true,
-                        un::LOG1P => o.aux == 0,
-                        _ => false,
-                    };
+                    let ok = matches!(
+                        o.sub,
+                        un::NEG | un::FABS | un::SQRT | un::SQUARE | un::INV | un::INEG | un::NOT
+                    ) || block_callout::unary_for_block_ok(o.sub, o.aux);
                     if !ok {
                         return None;
                     }
-                    if matches!(
-                        o.sub,
-                        un::LOG
-                            | un::EXP
-                            | un::LOG1P
-                            | un::LOG1M
-                            | un::LGAMMA
-                            | un::DIGAMMA
-                            | un::ERFC
-                            | un::LOG1P_EXP
-                            | un::INV_LOGIT
-                    ) {
+                    if block_callout::unary_fn_id(o.sub).is_some() {
                         plan.has_block_callout = true;
                     }
                     if x == iv_val {
@@ -4366,23 +4315,24 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if self.len(a) != 1 || self.len(b) != 1 || self.len(y) != 1 {
                         return None;
                     }
-                    if !matches!(
-                        o.sub,
-                        bin::ADD
-                            | bin::SUB
-                            | bin::MUL
-                            | bin::DIV
-                            | bin::IADD
-                            | bin::ISUB
-                            | bin::IMUL
-                            | bin::AND
-                            | bin::OR
-                            | bin::POW
-                            | bin::LBETA
-                    ) {
+                    let is_bin_callout = block_callout::binary_fn_id(o.sub).is_some();
+                    if !is_bin_callout
+                        && !matches!(
+                            o.sub,
+                            bin::ADD
+                                | bin::SUB
+                                | bin::MUL
+                                | bin::DIV
+                                | bin::IADD
+                                | bin::ISUB
+                                | bin::IMUL
+                                | bin::AND
+                                | bin::OR
+                        )
+                    {
                         return None;
                     }
-                    if o.sub == bin::POW || o.sub == bin::LBETA {
+                    if is_bin_callout {
                         plan.has_block_callout = true;
                     }
                     // Track affine IV offsets for contiguous Extract / AdjAccum::Index.
@@ -4781,7 +4731,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                             ) {
                                 return None;
                             }
-                            if matches!(uop, un::LGAMMA | un::LOG1P_EXP) {
+                            if block_callout::adj_unary_slope_fn_id(uop).is_some() {
                                 plan.has_block_callout = true;
                             }
                             for k in 1..4 {

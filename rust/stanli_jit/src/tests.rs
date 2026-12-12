@@ -1562,6 +1562,49 @@ fn abi_matches_the_header() {
     }
 }
 
+#[test]
+fn block_callout_registry_matches_helpers() {
+    use crate::slr1_gen::{bin, block_callout, op, un};
+
+    assert_eq!(block_callout::ALL.len(), block_callout::COUNT);
+    for meta in &block_callout::ALL {
+        assert!(meta.name.starts_with("BLOCK_"));
+        if meta.op_kind == op::UNARY {
+            assert_eq!(meta.arity, 1);
+            assert_eq!(block_callout::unary_fn_id(meta.sub), Some(meta.fn_id));
+            assert!(block_callout::unary_for_block_ok(meta.sub, 0));
+            assert_eq!(
+                block_callout::unary_for_block_ok(meta.sub, 1),
+                !meta.for_block_req_aux0
+            );
+            assert_eq!(
+                block_callout::vec_unary_fn_id(meta.sub),
+                if meta.vec_callout {
+                    Some(meta.fn_id)
+                } else {
+                    None
+                }
+            );
+            assert_eq!(
+                block_callout::adj_unary_slope_fn_id(meta.sub),
+                meta.adj_slope_fn_id
+            );
+        } else {
+            assert_eq!(meta.op_kind, op::BINARY);
+            assert_eq!(meta.arity, 2);
+            assert_eq!(block_callout::binary_fn_id(meta.sub), Some(meta.fn_id));
+            assert!(!meta.vec_callout);
+            assert!(meta.adj_slope_fn_id.is_none());
+        }
+    }
+    // Non-block ops must return None / false.
+    assert_eq!(block_callout::unary_fn_id(un::NEG), None);
+    assert!(!block_callout::unary_for_block_ok(un::NEG, 0));
+    assert_eq!(block_callout::binary_fn_id(bin::ADD), None);
+    assert_eq!(block_callout::vec_unary_fn_id(un::LOG), None);
+    assert_eq!(block_callout::adj_unary_slope_fn_id(un::EXP), None);
+}
+
 /// Runs entry 0 once at opt level 2 and returns its status and frame.
 fn run_once(b: &Builder, data: &[f64], setup: &dyn Fn(&mut TestFrame)) -> (i32, Box<TestFrame>) {
     let slr = b.serialize(&offsets());

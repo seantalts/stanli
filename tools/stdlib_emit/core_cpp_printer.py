@@ -7,8 +7,15 @@ Joint FwdBwd) and prints every StanLIR-Core op 1-to-1 into portable C++17
 backed by `runtime/kernels/stdlib_core_emit.hpp`.
 """
 import json
+import pathlib
 import re
 import struct
+import sys
+
+_IR_SCHEMA_DIR = str(pathlib.Path(__file__).resolve().parents[1] / "ir_schema")
+if _IR_SCHEMA_DIR not in sys.path:
+    sys.path.insert(0, _IR_SCHEMA_DIR)
+import ops as _ir_ops  # noqa: E402
 
 VAL_RE = re.compile(r'%(\d+):e(\d)r(\d)l\d+f(\d+)s\d+(?:\[(\d+(?:x\d+)*)\])?')
 OP_RE = re.compile(
@@ -34,9 +41,11 @@ KNOWN_CORE_OPS = frozenset((
     "TapeReadBit", "TapeReadTrip", "AdjAccum", "AdjZero", "AdjRead",
     "CheckIndex", "DotRun"))
 BLOCK_UNARY = {
-    1: "block_exp", 2: "block_log", 17: "block_lgamma", 19: "block_erfc",
-    25: "block_inv_logit", 32: "block_digamma", 33: "block_log1p_exp",
+    sub: bc.c_fn for sub, bc in _ir_ops.BLOCK_UNARY_BY_SUB.items()
+    if bc.checked_cond is None
 }
+BLOCK_UNARY_SUBS = frozenset(_ir_ops.BLOCK_UNARY_BY_SUB.keys())
+BLOCK_BINARY_SUBS = frozenset(_ir_ops.BLOCK_BINARY_BY_SUB.keys())
 VEC_SAFE_UNARY = frozenset((0, 8, 9, 10, 20, 21, 22, 23, 24, 28))
 VEC_SAFE_BINARY = frozenset((0, 1, 2, 3, 5, 6, 9, 10, 11, 14, 15))
 KERNEL_FWD = {
@@ -580,16 +589,18 @@ class CoreCppPrinter:
                 L.append(f"{bi}STANLI_LANES")
                 L.append(f"{bi}for (int _i = 0; _i < _nb; ++_i) "
                          f"v{out}[_i] = {self._v(o['ins'][0])}[{self._flat_idx(o['ins'][0], o['ins'][1:], '_i', local)}];")
-            elif k == "Unary" and o["sub"] in (1, 2, 3, 17, 19, 25, 29, 32, 33) and o["ins"][0] in local:
+            elif k == "Unary" and o["sub"] in BLOCK_UNARY_SUBS and o["ins"][0] in local:
                 out, x, sub = o["outs"][0], o["ins"][0], o["sub"]
                 L.append(f"{bi}alignas(64) double v{out}[64];")
-                fn = ("block_log1p" if (o["aux"] == 1 and (o["flags"] & 2)) else "block_log1p_unchecked") if sub == 3 else (
-                     ("block_log1m" if (o["flags"] & 2) else "block_log1m_unchecked") if sub == 29 else BLOCK_UNARY[sub])
+                fn = _ir_ops.resolve_block_cpp_fn(
+                    "Unary", sub, o["aux"], o["flags"], check_may_throw_for_log1p=True)
                 L.append(f"{bi}{fn}(v{x}, v{out}, _nb);")
-            elif k == "Binary" and o["sub"] == 4 and all(x in local for x in o["ins"]):
+            elif k == "Binary" and o["sub"] in BLOCK_BINARY_SUBS and all(x in local for x in o["ins"]):
                 out = o["outs"][0]
                 L.append(f"{bi}alignas(64) double v{out}[64];")
-                L.append(f"{bi}block_pow(v{o['ins'][0]}, v{o['ins'][1]}, v{out}, _nb);")
+                fn = _ir_ops.resolve_block_cpp_fn(
+                    "Binary", o["sub"], o["aux"], o["flags"], check_may_throw_for_log1p=True)
+                L.append(f"{bi}{fn}(v{o['ins'][0]}, v{o['ins'][1]}, v{out}, _nb);")
             elif k in ("Unary", "Binary", "Ternary", "Cmp", "Select", "Cast"):
                 out = o["outs"][0]
                 L.append(f"{bi}alignas(64) double v{out}[64];")
