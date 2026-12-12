@@ -1,0 +1,29 @@
+// Shared by the runtime/stdlib/matrix families (matrix.stan includes it
+// first): where one of Stan Math's argument checks fails, for the family's
+// check to name in its own message. Stan functions cannot take strings, so
+// each family writes its messages itself.
+
+// The scans below run to the end rather than return from inside a loop:
+// with an early return the lowering copies the loop body once per entry
+// (kronecker_gp, a 30 x 30 factor: 13,435 ops instead of 881).
+
+// The first entry above the diagonal of y that is not zero, in the order of
+// Stan Math's check_lower_triangular (column by column), or {0, 0}.
+array[] int stdlib_upper_nonzero(matrix y) {
+  array[2] int at = {0, 0};
+  for (n in 2:cols(y)) {
+    for (m in 1:min(n - 1, rows(y))) {
+      if (at[1] == 0 && y[m, n] != 0) at = {m, n};
+    }
+  }
+  return at;
+}
+
+// The first i with !(x[i] > 0), or 0 (check_positive).
+int stdlib_first_nonpositive(vector x) {
+  int at = 0;
+  for (i in 1:rows(x)) {
+    if (at == 0 && !(x[i] > 0)) at = i;
+  }
+  return at;
+}

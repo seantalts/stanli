@@ -1,0 +1,423 @@
+diff --git a/runtime/stdlib/matrix/wishart.stanfunctions b/runtime/stdlib/matrix/wishart.stanfunctions
+new file mode 100644
+index 000000000..d883a730c
+--- /dev/null
++++ b/runtime/stdlib/matrix/wishart.stanfunctions
+@@ -0,0 +1,73 @@
++// wishart_lpdf(W | nu, S), after Stan Math's prim/prob/wishart_lpdf.hpp.
++// runtime/include/stanli/stdlib_matrix.hpp says what each function name means. Stan
++// Math factors W and S with LDLT_factor; a Cholesky factor of each one's
++// symmetric part gives the same values and derivatives.
++void wishart_check(matrix W, real nu, matrix S) {
++  int k = rows(W);
++  if (rows(W) != rows(S))
++    fatal_error("wishart_lpdf: Rows of random variable (", rows(W),
++                ") and columns of scale parameter (", rows(S),
++                ") must match in size");
++  if (!(nu > k - 1))
++    reject("wishart_lpdf: Degrees of freedom parameter is ", nu,
++           ", but must be greater than ", k - 1, ".000000");
++  if (rows(W) != cols(W))
++    fatal_error("wishart_lpdf: Expecting a square matrix; rows of random ",
++                "variable (", rows(W), ") and columns of random variable (",
++                cols(W), ") must match in size");
++  if (rows(S) != cols(S))
++    fatal_error("wishart_lpdf: Expecting a square matrix; rows of scale ",
++                "parameter (", rows(S), ") and columns of scale parameter (",
++                cols(S), ") must match in size");
++  {
++    array[2] int at = stdlib_asymmetric(W);
++    if (at[1] > 0)
++      reject("wishart_lpdf: random variable is not symmetric. random ",
++             "variable[", at[1], ",", at[2], "] = ", W[at[1], at[2]],
++             ", but random variable[", at[2], ",", at[1], "] = ",
++             W[at[2], at[1]]);
++    at = stdlib_asymmetric(S);
++    if (at[1] > 0)
++      reject("wishart_lpdf: scale parameter is not symmetric. scale ",
++             "parameter[", at[1], ",", at[2], "] = ", S[at[1], at[2]],
++             ", but scale parameter[", at[2], ",", at[1], "] = ",
++             S[at[2], at[1]]);
++  }
++  {
++    vector[k] d = stdlib_ldlt_d(W);
++    if (stdlib_first_nonpositive(d) > 0)
++      reject("wishart_lpdf: LDLT_Factor of random variable is not ",
++             "positive definite.  last conditional variance is ", d[k],
++             ".");
++    d = stdlib_ldlt_d(S);
++    if (stdlib_first_nonpositive(d) > 0)
++      reject("wishart_lpdf: LDLT_Factor of scale parameter is not ",
++             "positive definite.  last conditional variance is ", d[k],
++             ".");
++  }
++}
++
++real wishart_term_2(matrix W, real nu, matrix S) {
++  int k = rows(W);
++  return -(nu * k * 0.34657359027997265471) - lmgamma(k, 0.5 * nu);
++}
++
++real wishart_term_2_3(matrix W, real nu, matrix S) {
++  return -0.5 * nu
++         * (2 * sum(log(diagonal(cholesky_decompose(
++              stdlib_symmetric_part(S))))));
++}
++
++real wishart_term_1_3(matrix W, real nu, matrix S) {
++  // trace(S \ W) = trace(L \ (L \ W)') for S = L L'.
++  matrix[rows(S), cols(S)] l = cholesky_decompose(stdlib_symmetric_part(S));
++  return -0.5 * trace(mdivide_left_tri_low(l, mdivide_left_tri_low(l, W)'));
++}
++
++real wishart_term_1_2(matrix W, real nu, matrix S) {
++  int k = rows(W);
++  if (nu == k + 1) return 0;
++  return 0.5 * (nu - k - 1.0)
++         * (2 * sum(log(diagonal(cholesky_decompose(
++              stdlib_symmetric_part(W))))));
++}
+diff --git a/runtime/stdlib/matrix/inv_wishart.stanfunctions b/runtime/stdlib/matrix/inv_wishart.stanfunctions
+new file mode 100644
+index 000000000..a495bae22
+--- /dev/null
++++ b/runtime/stdlib/matrix/inv_wishart.stanfunctions
+@@ -0,0 +1,76 @@
++// inv_wishart_lpdf(W | nu, S), after Stan Math's
++// prim/prob/inv_wishart_lpdf.hpp. runtime/include/stanli/stdlib_matrix.hpp says what
++// each function name means. Stan Math factors W and S with LDLT_factor; a
++// Cholesky factor of each one's symmetric part gives the same values and
++// derivatives.
++void inv_wishart_check(matrix W, real nu, matrix S) {
++  int k = rows(S);
++  if (rows(W) != rows(S))
++    fatal_error("inv_wishart_lpdf: Rows of random variable (", rows(W),
++                ") and columns of scale parameter (", rows(S),
++                ") must match in size");
++  if (rows(W) != cols(W))
++    fatal_error("inv_wishart_lpdf: Expecting a square matrix; rows of ",
++                "random variable (", rows(W),
++                ") and columns of random variable (", cols(W),
++                ") must match in size");
++  if (rows(S) != cols(S))
++    fatal_error("inv_wishart_lpdf: Expecting a square matrix; rows of ",
++                "scale parameter (", rows(S),
++                ") and columns of scale parameter (", cols(S),
++                ") must match in size");
++  if (!(nu > k - 1))
++    reject("inv_wishart_lpdf: Degrees of freedom parameter is ", nu,
++           ", but must be greater than ", k - 1, ".000000");
++  {
++    array[2] int at = stdlib_asymmetric(W);
++    if (at[1] > 0)
++      reject("inv_wishart_lpdf: random variable is not symmetric. random ",
++             "variable[", at[1], ",", at[2], "] = ", W[at[1], at[2]],
++             ", but random variable[", at[2], ",", at[1], "] = ",
++             W[at[2], at[1]]);
++    at = stdlib_asymmetric(S);
++    if (at[1] > 0)
++      reject("inv_wishart_lpdf: scale parameter is not symmetric. scale ",
++             "parameter[", at[1], ",", at[2], "] = ", S[at[1], at[2]],
++             ", but scale parameter[", at[2], ",", at[1], "] = ",
++             S[at[2], at[1]]);
++  }
++  {
++    vector[k] d = stdlib_ldlt_d(W);
++    if (stdlib_first_nonpositive(d) > 0)
++      reject("inv_wishart_lpdf: LDLT_Factor of random variable is not ",
++             "positive definite.  last conditional variance is ", d[k],
++             ".");
++    d = stdlib_ldlt_d(S);
++    if (stdlib_first_nonpositive(d) > 0)
++      reject("inv_wishart_lpdf: LDLT_Factor of scale parameter is not ",
++             "positive definite.  last conditional variance is ", d[k],
++             ".");
++  }
++}
++
++real inv_wishart_term_2(matrix W, real nu, matrix S) {
++  return -lmgamma(rows(S), 0.5 * nu);
++}
++
++real inv_wishart_term_2_3(matrix W, real nu, matrix S) {
++  int k = rows(S);
++  return 0.5 * nu
++         * (2 * sum(log(diagonal(cholesky_decompose(
++              stdlib_symmetric_part(S))))))
++         - nu * k * 0.34657359027997265471;
++}
++
++real inv_wishart_term_1_2_3(matrix W, real nu, matrix S) {
++  int k = rows(S);
++  return -0.5 * (nu + k + 1.0)
++         * (2 * sum(log(diagonal(cholesky_decompose(
++              stdlib_symmetric_part(W))))));
++}
++
++real inv_wishart_term_1_3(matrix W, real nu, matrix S) {
++  // trace(W \ S) = trace(L \ (L \ S)') for W = L L'.
++  matrix[rows(W), cols(W)] l = cholesky_decompose(stdlib_symmetric_part(W));
++  return -0.5 * trace(mdivide_left_tri_low(l, mdivide_left_tri_low(l, S)'));
++}
+diff --git a/runtime/stdlib/matrix/lkj_corr.stanfunctions b/runtime/stdlib/matrix/lkj_corr.stanfunctions
+new file mode 100644
+index 000000000..11e25f76c
+--- /dev/null
++++ b/runtime/stdlib/matrix/lkj_corr.stanfunctions
+@@ -0,0 +1,45 @@
++// lkj_corr_lpdf(y | eta), after Stan Math's prim/prob/lkj_corr_lpdf.hpp.
++// runtime/include/stanli/stdlib_matrix.hpp says what each function name means. Stan
++// Math sums the logarithms of the LDLT factor's D, the log determinant of y;
++// twice the sum of those of the Cholesky factor's diagonal is the same, with
++// the same derivative.
++void lkj_corr_check(matrix y, real eta) {
++  int k = rows(y);
++  if (!(eta > 0))
++    reject("lkj_corr_lpdf: Shape parameter is ", eta,
++           ", but must be positive!");
++  if (rows(y) != cols(y))
++    fatal_error("lkj_corr_lpdf: Expecting a square matrix; rows of ",
++                "Correlation matrix (", rows(y),
++                ") and columns of Correlation matrix (", cols(y),
++                ") must match in size");
++  for (i in 1:k) {
++    if (!(abs(y[i, i] - 1.0) <= 1e-8))
++      reject("lkj_corr_lpdf: Correlation matrix is not a valid ",
++             "correlation matrix. Correlation matrix(", i, ",", i, ") is ",
++             y[i, i], ", but should be near 1.0");
++  }
++  if (k > 0) {
++    array[2] int at = stdlib_asymmetric(y);
++    if (at[1] > 0)
++      reject("lkj_corr_lpdf: Correlation matrix is not symmetric. ",
++             "Correlation matrix[", at[1], ",", at[2], "] = ",
++             y[at[1], at[2]], ", but Correlation matrix[", at[2], ",",
++             at[1], "] = ", y[at[2], at[1]]);
++    // check_pos_definite: its NaN check and its 1 x 1 test cannot fail
++    // once the diagonal is near 1 and y is symmetric.
++    if (stdlib_first_nonpositive(stdlib_ldlt_d(y)) > 0)
++      reject("lkj_corr_lpdf: Correlation matrix is not positive definite.");
++  }
++}
++
++real lkj_corr_term_2(matrix y, real eta) {
++  if (rows(y) == 0) return 0;
++  return stdlib_lkj_constant(eta, rows(y));
++}
++
++real lkj_corr_term_1_2(matrix y, real eta) {
++  if (rows(y) == 0) return 0;
++  // Stan Math leaves this out when eta is data and 1, where it is zero.
++  return (eta - 1.0) * (2 * sum(log(diagonal(cholesky_decompose(y)))));
++}
+diff --git a/runtime/stdlib/matrix/multi_gp.stanfunctions b/runtime/stdlib/matrix/multi_gp.stanfunctions
+new file mode 100644
+index 000000000..89c6a751e
+--- /dev/null
++++ b/runtime/stdlib/matrix/multi_gp.stanfunctions
+@@ -0,0 +1,83 @@
++// multi_gp_lpdf(y | Sigma, w), after Stan Math's
++// prim/prob/multi_gp_lpdf.hpp. runtime/include/stanli/stdlib_matrix.hpp says what each
++// function name means. Stan Math factors Sigma with LDLT_factor; a Cholesky
++// factor of its symmetric part gives the same values and derivatives.
++void multi_gp_check(matrix y, matrix Sigma, vector w) {
++  if (rows(y) != rows(w))
++    fatal_error("multi_gp_lpdf: Size of random variable (rows y) (",
++                rows(y), ") and Size of kernel scales (w) (", rows(w),
++                ") must match in size");
++  if (cols(y) != rows(Sigma))
++    fatal_error("multi_gp_lpdf: Size of random variable (", cols(y),
++                ") and rows of covariance parameter (", rows(Sigma),
++                ") must match in size");
++  if (rows(Sigma) == 0)
++    reject("multi_gp_lpdf: Kernel rows is 0, but must be positive!");
++  // Stan Math scans a dense matrix row by row and y' column by column.
++  for (i in 1:rows(Sigma)) {
++    for (j in 1:cols(Sigma)) {
++      if (is_inf(Sigma[i, j]) || is_nan(Sigma[i, j]))
++        reject("multi_gp_lpdf: Kernel[", i, ", ", j, "] is ", Sigma[i, j],
++               ", but must be finite!");
++    }
++  }
++  if (rows(Sigma) != cols(Sigma))
++    fatal_error("multi_gp_lpdf: Expecting a square matrix; rows of Kernel (",
++                rows(Sigma), ") and columns of Kernel (", cols(Sigma),
++                ") must match in size");
++  {
++    array[2] int at = stdlib_asymmetric(Sigma);
++    if (at[1] > 0)
++      reject("multi_gp_lpdf: Kernel is not symmetric. Kernel[", at[1], ",",
++             at[2], "] = ", Sigma[at[1], at[2]], ", but Kernel[", at[2],
++             ",", at[1], "] = ", Sigma[at[2], at[1]]);
++  }
++  for (i in 1:rows(w)) {
++    if (!(w[i] > 0 && !is_inf(w[i])))
++      reject("multi_gp_lpdf: Kernel scales[", i, "] is ", w[i],
++             ", but must be positive finite!");
++  }
++  // check_finite of y': the elements of y in storage order, named by
++  // their place in y'.
++  for (k in 1:rows(y)) {
++    for (n in 1:cols(y)) {
++      if (is_inf(y[k, n]) || is_nan(y[k, n]))
++        reject("multi_gp_lpdf: Random variable[", n, ", ", k, "] is ",
++               y[k, n], ", but must be finite!");
++    }
++  }
++  {
++    vector[rows(Sigma)] d = stdlib_ldlt_d(Sigma);
++    if (stdlib_first_nonpositive(d) > 0)
++      reject("multi_gp_lpdf: LDLT_Factor of Sigma is not positive ",
++             "definite.  last conditional variance is ", d[rows(Sigma)],
++             ".");
++  }
++}
++
++real multi_gp_term(matrix y, matrix Sigma, vector w) {
++  if (rows(y) == 0) return 0;
++  return -0.91893853320467274178 * (rows(y) * cols(y));
++}
++
++real multi_gp_term_2(matrix y, matrix Sigma, vector w) {
++  if (rows(y) == 0) return 0;
++  return -0.5
++         * (2 * sum(log(diagonal(cholesky_decompose(
++              stdlib_symmetric_part(Sigma))))))
++         * rows(y);
++}
++
++real multi_gp_term_3(matrix y, matrix Sigma, vector w) {
++  if (rows(y) == 0) return 0;
++  return (0.5 * cols(y)) * sum(log(w));
++}
++
++real multi_gp_term_1_2_3(matrix y, matrix Sigma, vector w) {
++  if (rows(y) == 0) return 0;
++  // trace_gen_inv_quad_form_ldlt(w, Sigma, y'): the sum over the rows y_i
++  // of w_i y_i Sigma^-1 y_i', the squared norms of the columns of L \ y'.
++  matrix[rows(Sigma), cols(Sigma)] l
++      = cholesky_decompose(stdlib_symmetric_part(Sigma));
++  return -0.5 * dot_product(w, columns_dot_self(mdivide_left_tri_low(l, y')));
++}
+diff --git a/runtime/stdlib/matrix/stdlib_checks.stanfunctions b/runtime/stdlib/matrix/stdlib_checks.stanfunctions
+new file mode 100644
+index 000000000..e90a533b5
+--- /dev/null
++++ b/runtime/stdlib/matrix/stdlib_checks.stanfunctions
+@@ -0,0 +1,116 @@
++// Shared by the runtime/stdlib/matrix families (matrix.stan includes it
++// first): where one of Stan Math's argument checks fails, for the family's
++// check to name in its own message. Stan functions cannot take strings, so
++// each family writes its messages itself.
++
++// The scans below run to the end rather than return from inside a loop:
++// the lowering keeps a loop without an early exit rolled (one StanLIR For),
++// where an early return would unroll it into a copy per entry.
++
++// The first entry above the diagonal of y that is not zero, in the order of
++// Stan Math's check_lower_triangular (column by column), or {0, 0}.
++array[] int stdlib_upper_nonzero(matrix y) {
++  array[2] int at = {0, 0};
++  for (n in 2:cols(y)) {
++    for (m in 1:min(n - 1, rows(y))) {
++      if (at[1] == 0 && y[m, n] != 0) at = {m, n};
++    }
++  }
++  return at;
++}
++
++// The first i with !(x[i] > 0), or 0 (check_positive).
++int stdlib_first_nonpositive(vector x) {
++  int at = 0;
++  for (i in 1:rows(x)) {
++    if (at == 0 && !(x[i] > 0)) at = i;
++  }
++  return at;
++}
++
++// The first m < n, row by row, with !(|y[m, n] - y[n, m]| <= 1e-8), or
++// {0, 0} (check_symmetric with Stan Math's CONSTRAINT_TOLERANCE).
++array[] int stdlib_asymmetric(matrix y) {
++  int k = rows(y);
++  array[2] int at = {0, 0};
++  for (m in 1:k) {
++    for (n in (m + 1):k) {
++      if (at[1] == 0 && !(abs(y[m, n] - y[n, m]) <= 1e-8)) at = {m, n};
++    }
++  }
++  return at;
++}
++
++// The diagonal D of the pivoted LDL' factorization of the lower triangle of
++// a, as Eigen's LDLT computes it for Stan Math's LDLT_factor (Eigen
++// ldlt_inplace<Lower>::unblocked), in pivot order. Stan Math's
++// check_ldlt_factor accepts a when every element of D is positive, and
++// otherwise names D's last element.
++vector stdlib_ldlt_d(matrix a) {
++  int n = rows(a);
++  matrix[n, n] m = a;
++  vector[n] t;
++  // Eigen stops at a zero (or NaN) first pivot, whose diagonal is then
++  // all zero.
++  int stopped = 0;
++  if (n <= 1) return diagonal(m);
++  for (k in 1:n) {
++    if (stopped == 0) {
++      // The largest diagonal element of the trailing corner; the first on
++      // a tie.
++      int p = k;
++      real biggest = abs(m[k, k]);
++      for (i in (k + 1):n) {
++        if (abs(m[i, i]) > biggest) {
++          biggest = abs(m[i, i]);
++          p = i;
++        }
++      }
++      if (p != k) {
++        for (j in 1:(k - 1)) {
++          real s = m[k, j];
++          m[k, j] = m[p, j];
++          m[p, j] = s;
++        }
++        for (i in (p + 1):n) {
++          real s = m[i, k];
++          m[i, k] = m[i, p];
++          m[i, p] = s;
++        }
++        {
++          real s = m[k, k];
++          m[k, k] = m[p, p];
++          m[p, p] = s;
++        }
++        for (i in (k + 1):(p - 1)) {
++          real s = m[i, k];
++          m[i, k] = m[p, i];
++          m[p, i] = s;
++        }
++      }
++      if (k > 1) {
++        for (j in 1:(k - 1)) t[j] = m[j, j] * m[k, j];
++        m[k, k] -= dot_product(m[k, 1:(k - 1)], t[1:(k - 1)]);
++        for (i in (k + 1):n) {
++          m[i, k] -= dot_product(m[i, 1:(k - 1)], t[1:(k - 1)]);
++        }
++      }
++      {
++        real akk = m[k, k];
++        if (k == 1 && !(abs(akk) > 0)) {
++          stopped = 1;
++        } else if (abs(akk) > 0) {
++          for (i in (k + 1):n) m[i, k] /= akk;
++        }
++      }
++    }
++  }
++  return diagonal(m);
++}
++
++// The symmetric part of a, whose cholesky_decompose gives the derivative of
++// a function of an LDLT_factor<var> as Stan Math distributes it: to both
++// triangles, for a symmetric a with the same value.
++matrix stdlib_symmetric_part(matrix a) {
++  return 0.5 * (a + a');
++}

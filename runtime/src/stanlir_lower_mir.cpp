@@ -42,6 +42,7 @@
 #include <stanli/stanlir_parfor.hpp>
 #include <stanli/parfor_loop.hpp>
 #include <stanli/reduce_sum.hpp>
+#include <stanli/stdlib_matrix.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -1073,6 +1074,12 @@ class Lowerer {
   std::optional<Val> var_pow(const Val& a, const Val& b);
   Val compare(CmpOp op, const Val& a, const Val& b);
   Val density(const mir::Expr& e, const DensitySpec& spec);
+  // A density of runtime/stdlib/matrix: its check, then the sum of the
+  // terms that propto keeps given which arguments are autodiff
+  // (stdlib_matrix.hpp), each inlined as a call of the family's function.
+  Val stdlib_density(const mir::Expr& e, const StdlibMatrixFamily& family,
+                     const std::vector<Val>& args,
+                     const std::vector<bool>& active, bool propto);
   // A density whose integer arguments write_array computes as it runs
   // (OP_RUNTIME_INT_DENSITY, density_registry.hpp).
   Val runtime_int_density(const mir::Expr& e, const DensitySpec& spec);
@@ -1208,6 +1215,9 @@ class Lowerer {
   // deeper. A FunDef's address names one overload: funs_ and the callback
   // entry points hold them for the whole lowering.
   std::vector<const mir::FunDef*> active_udfs_;
+  // Inside a runtime/stdlib/matrix function: fatal_error() there is Stan
+  // Math's std::invalid_argument.
+  int stdlib_depth_ = 0;
   // Whether one more inlined call would recurse past kInlineDepthMax or
   // need more stack than this thread has (nesting_limit: each level holds
   // tens of kilobytes until its body is lowered).
@@ -3714,9 +3724,15 @@ void Lowerer::message(const mir::Stmt& s, MessageAction action) {
       });
   spec.error = message_error(action);
   spec.shapes = std::move(shapes);
-  const OpKind kind = action == MessageAction::Print    ? OpKind::Print
-                      : action == MessageAction::Reject ? OpKind::Reject
-                                                        : OpKind::FatalError;
+  OpKind kind = action == MessageAction::Print    ? OpKind::Print
+                : action == MessageAction::Reject ? OpKind::Reject
+                                                  : OpKind::FatalError;
+  // A stdlib density's fatal_error() is Stan Math's std::invalid_argument
+  // (stdlib_matrix.hpp), which deferred_error raises the same way.
+  if (stdlib_depth_ > 0 && action == MessageAction::Fatal) {
+    spec.error = MessageError::InvalidArgument;
+    kind = OpKind::Reject;
+  }
   b_.message(kind, spec, values);
 }
 
@@ -6097,6 +6113,15 @@ Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
     const DensityCallPlan plan = density_call_plan(
         *spec, plan_arguments, e->fn_propto && frame().propto);
     if (plan.empty_result) return known_scalar(0.0, false);
+    if (const StdlibMatrixFamily* family = stdlib_matrix_family(e->name)) {
+      if (spec->integer_args != 0 || plan.data_term)
+        refuse(e->name + ": a stdlib density with integer arguments");
+      std::vector<bool> active;
+      for (const DensityCallArgument& a : plan_arguments)
+        active.push_back(a.active);
+      return stdlib_density(*e, *family, args, active,
+                            e->fn_propto && frame().propto);
+    }
     if (plan.data_term) args.push_back(known_scalar(*plan.data_term, false));
     std::vector<int32_t> idata(plan.idata.begin(), plan.idata.end());
     return kernel(spec->opcode, args, Val{}, plan.variant, plan.activity_mask,
@@ -6259,6 +6284,75 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   Val out;
   out.v = b_.call_kernel(at, ins, {Type::scalar()})[0];
   return out;
+}
+
+Val Lowerer::stdlib_density(const mir::Expr& e,
+                            const StdlibMatrixFamily& family,
+                            const std::vector<Val>& args,
+                            const std::vector<bool>& active, bool propto) {
+  std::vector<mir::UnsizedView> views;
+  uint32_t active_mask = 0;
+  for (size_t k = 0; k < e.args.size(); ++k) {
+    views.push_back(e.args[k].unsized);
+    if (active[k]) active_mask |= 1u << k;
+  }
+  // The family's functions call each other, not the model's.
+  struct Scope {
+    Lowerer& l;
+    const FunMap* funs;
+    explicit Scope(Lowerer& lowerer, const FunMap* inner)
+        : l(lowerer), funs(lowerer.funs_) {
+      l.funs_ = inner;
+      ++l.stdlib_depth_;
+    }
+    ~Scope() {
+      l.funs_ = funs;
+      --l.stdlib_depth_;
+    }
+  } scope(*this, family.funs);
+  const auto pick = [&](const std::vector<const mir::FunDef*>& overloads) {
+    const mir::FunDef* f = stdlib_matrix_overload(overloads, views);
+    if (f == nullptr)
+      refuse(e.name + ": no stdlib function takes these argument types");
+    return f;
+  };
+  const auto call = [&](const mir::FunDef& f) {
+    if (inline_too_deep()) refuse("function inlining too deep");
+    ++inline_depth_;
+    pending_formal_exprs_.clear();
+    std::optional<Val> out = function_body(f, args, active, false);
+    --inline_depth_;
+    return out;
+  };
+  // A check that always rejects these arguments (a size mismatch that it
+  // names, say) leaves a Reject in this region, and the terms, which the
+  // shapes may not allow, never run.
+  const RegionId region = b_.current_region();
+  const size_t first_op = m_.region(region).ops.size();
+  if (!family.check.empty()) call(*pick(family.check));
+  for (size_t k = first_op; k < m_.region(region).ops.size(); ++k)
+    if (m_.op(m_.region(region).ops[k]).kind == OpKind::Reject)
+      return known_scalar(0.0, false);
+  std::optional<Val> total;
+  for (const StdlibMatrixFamily::Term& term : family.terms) {
+    if (propto && (term.gate & active_mask) == 0) continue;
+    const mir::FunDef& f = *pick(term.overloads);
+    const std::optional<Val> value = call(f);
+    if (!value || !value->scalar()) refuse(f.name + " returned no real");
+    if (!total) {
+      total = value;
+    } else if (total->known && value->known) {
+      total = known_scalar(total->kv[0] + value->kv[0], false);
+    } else {
+      Val sum = known_scalar(0.0, false);
+      sum.known = false;
+      sum.kv.clear();
+      sum.v =
+          b_.binary(BinaryOp::Add, materialize(*total), materialize(*value));
+      total = sum;
+    }
+  }
+  return total ? *total : known_scalar(0.0, false);
 }
 
 Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,

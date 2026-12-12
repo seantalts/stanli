@@ -354,20 +354,15 @@ std::vector<Case> cases() {
   const struct {
     const char* name;
     uint16_t opcode;
-    bool chol;
-  } wisharts[] = {{"wishart", OP_WISHART_LPDF, false},
-                  {"inv_wishart", OP_INV_WISHART_LPDF, false},
-                  {"wishart_cholesky", OP_WISHART_CHOL_LPDF, true},
-                  {"inv_wishart_cholesky", OP_INV_WISHART_CHOL_LPDF, true}};
+  } wisharts[] = {{"wishart", OP_WISHART_LPDF},
+                  {"inv_wishart", OP_INV_WISHART_LPDF}};
   for (const auto& w : wisharts)
     for (unsigned active : {0x7u, 0x1u, 0x5u, 0x2u})
       for (bool propto : {false, true})
         out.push_back({std::string(w.name) + "[" + std::to_string(active) +
                            (propto ? " propto]" : "]"),
                        w.opcode,
-                       {flat(w.chol ? chol(W) : W),
-                        {K + 1.5},
-                        flat(w.chol ? chol(S) : S)},
+                       {flat(W), {K + 1.5}, flat(S)},
                        k_idata,
                        mode(active, propto),
                        3});
@@ -384,12 +379,6 @@ std::vector<Case> cases() {
       out.push_back({"multi_gp" + tag,
                      OP_MULTI_GP_LPDF,
                      {flat(ygp), flat(Sn), wgp},
-                     {K, N},
-                     mode(active, propto),
-                     3});
-      out.push_back({"multi_gp_cholesky" + tag,
-                     OP_MULTI_GP_CHOL_LPDF,
-                     {flat(ygp), flat(chol(Sn)), wgp},
                      {K, N},
                      mode(active, propto),
                      3});
@@ -417,12 +406,6 @@ std::vector<Case> cases() {
     for (bool propto : {false, true}) {
       const std::string tag =
           "[" + std::to_string(active) + (propto ? " propto]" : "]");
-      out.push_back({"lkj_corr_cholesky" + tag,
-                     OP_LKJ_CORR_CHOL_LPDF,
-                     {flat(Lc), {2.5}},
-                     k_idata,
-                     mode(active, propto),
-                     2});
       out.push_back({"lkj_corr" + tag,
                      OP_LKJ_CORR_LPDF,
                      {flat(Rc), {2.5}},
@@ -525,16 +508,17 @@ void stan_math_oracle() {
   {
     stan::math::nested_rev_autodiff nested;
     const MatD L = corr_chol(K, 0.4);
+    const MatD R = L * L.transpose();
     Eigen::Matrix<var, -1, -1> Lv(K, K);
-    for (int i = 0; i < K * K; ++i) Lv.data()[i] = L.data()[i];
+    for (int i = 0; i < K * K; ++i) Lv.data()[i] = R.data()[i];
     var eta = 2.5;
-    var lp = stan::math::lkj_corr_cholesky_lpdf<false>(Lv, eta);
+    var lp = stan::math::lkj_corr_lpdf<false>(Lv, eta);
     lp.grad();
     Options fast;
     fast.unit = true;
     const Run r = run({"lkj oracle",
-                       OP_LKJ_CORR_CHOL_LPDF,
-                       {flat(L), {2.5}},
+                       OP_LKJ_CORR_LPDF,
+                       {flat(R), {2.5}},
                        {K},
                        mode(0x3, false),
                        2},
@@ -591,9 +575,10 @@ void rejections() {
                   {K},
                   mode(0x7, false),
                   3});
+  const MatD L = corr_chol(K, 0.4);
   compare_reject({"lkj eta<0",
-                  OP_LKJ_CORR_CHOL_LPDF,
-                  {flat(corr_chol(K, 0.4)), {-1.0}},
+                  OP_LKJ_CORR_LPDF,
+                  {flat(L * L.transpose()), {-1.0}},
                   {K},
                   mode(0x3, false),
                   2});

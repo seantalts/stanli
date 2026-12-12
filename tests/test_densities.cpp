@@ -2970,50 +2970,35 @@ int main() {
     }
   }
 
-  // lkj_corr(_cholesky): eta is a differentiable shape parameter. The fixed
+  // lkj_corr: eta is a differentiable shape parameter. The fixed
   // registry mask used to exclude it, and the kernel bound it as a plain
   // double, so d(lp)/d(eta) was silently zero -- found as a 0.5% CmdStan
   // gradient divergence by the signature-reference gate. Both arguments
   // active; every partial must match the var reference bitwise.
+  // lkj_corr_cholesky is a stdlib density, which test_stdlib_matrix covers.
   {
     using stan::math::var;
-    const double c = 0.3, s = std::sqrt(1.0 - 0.09);
-    const std::vector<double> Lc = {1, c, 0, s};  // column-major 2x2 lower
-    const std::vector<double> R = {1, c, c, 1};   // the correlation itself
+    const double c = 0.3;
+    const std::vector<double> R = {1, c, c, 1};  // a 2x2 correlation
     const std::vector<double> eta = {1.4};
-    struct Lkj {
-      uint16_t opcode;
-      const char* tag;
-      const std::vector<double>* m;
-      bool chol;
-    };
-    const Lkj kLkj[] = {{stanli::OP_LKJ_CORR_CHOL_LPDF, "lkj_chol", &Lc, true},
-                        {stanli::OP_LKJ_CORR_LPDF, "lkj_corr", &R, false}};
-    for (const Lkj& k : kLkj) {
-      for (const bool propto : {false, true}) {
-        const uint8_t variant = (uint8_t)((propto ? 0x80u : 0u) | 0x3u);
-        auto r = stanli::testutil::run_one_op(k.opcode, {*k.m, eta},
-                                              {true, true}, {2}, variant);
-        stan::math::nested_rev_autodiff nested;
-        Eigen::Matrix<var, -1, -1> Mv(2, 2);
-        for (int i = 0; i < 4; ++i) Mv.data()[i] = (*k.m)[(size_t)i];
-        var etav = eta[0];
-        var lp;
-        if (k.chol) {
-          lp = propto ? stan::math::lkj_corr_cholesky_lpdf<true>(Mv, etav)
-                      : stan::math::lkj_corr_cholesky_lpdf<false>(Mv, etav);
-        } else {
-          lp = propto ? stan::math::lkj_corr_lpdf<true>(Mv, etav)
+    for (const bool propto : {false, true}) {
+      const uint8_t variant = (uint8_t)((propto ? 0x80u : 0u) | 0x3u);
+      auto r = stanli::testutil::run_one_op(stanli::OP_LKJ_CORR_LPDF, {R, eta},
+                                            {true, true}, {2}, variant);
+      stan::math::nested_rev_autodiff nested;
+      Eigen::Matrix<var, -1, -1> Mv(2, 2);
+      for (int i = 0; i < 4; ++i) Mv.data()[i] = R[(size_t)i];
+      var etav = eta[0];
+      var lp = propto ? stan::math::lkj_corr_lpdf<true>(Mv, etav)
                       : stan::math::lkj_corr_lpdf<false>(Mv, etav);
-        }
-        stan::math::grad(lp.vi_);
-        const std::string tag = std::string(k.tag) + (propto ? " propto" : "");
-        expect_eq(tag + " value", r.value, lp.val());
-        for (int i = 0; i < 4; ++i)
-          expect_eq(tag + " dM" + std::to_string(i), r.grad[(size_t)i],
-                    Mv.data()[i].adj());
-        expect_eq(tag + " deta", r.grad[4], etav.adj());
-      }
+      stan::math::grad(lp.vi_);
+      const std::string tag =
+          std::string("lkj_corr") + (propto ? " propto" : "");
+      expect_eq(tag + " value", r.value, lp.val());
+      for (int i = 0; i < 4; ++i)
+        expect_eq(tag + " dM" + std::to_string(i), r.grad[(size_t)i],
+                  Mv.data()[i].adj());
+      expect_eq(tag + " deta", r.grad[4], etav.adj());
     }
   }
 

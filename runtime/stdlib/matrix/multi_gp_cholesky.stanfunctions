@@ -1,0 +1,66 @@
+// multi_gp_cholesky_lpdf(y | L, w), after Stan Math's
+// prim/prob/multi_gp_cholesky_lpdf.hpp.
+// runtime/include/stanli/stdlib_matrix.hpp says what each function name
+// means.
+void multi_gp_cholesky_check(matrix y, matrix L, vector w) {
+  if (rows(y) != rows(w))
+    fatal_error("multi_gp_cholesky_lpdf: Size of random variable (rows y) (",
+                rows(y), ") and Size of kernel scales (w) (", rows(w),
+                ") must match in size");
+  if (cols(y) != rows(L))
+    fatal_error("multi_gp_cholesky_lpdf: Size of random variable (",
+                cols(y), ") and rows of covariance parameter (", rows(L),
+                ") must match in size");
+  // Stan Math scans a dense matrix row by row.
+  for (k in 1:rows(y)) {
+    for (n in 1:cols(y)) {
+      if (is_inf(y[k, n]) || is_nan(y[k, n]))
+        reject("multi_gp_cholesky_lpdf: Random variable[", k, ", ", n,
+               "] is ", y[k, n], ", but must be finite!");
+    }
+  }
+  if (!(cols(L) <= rows(L)))
+    reject("multi_gp_cholesky_lpdf: columns and rows of Cholesky factor ",
+           "is ", cols(L), ", but must be less than or equal to ", rows(L),
+           ".000000");
+  if (cols(L) == 0)
+    reject("multi_gp_cholesky_lpdf: columns of Cholesky factor is 0, but ",
+           "must be positive!");
+  {
+    array[2] int at = stdlib_upper_nonzero(L);
+    if (at[1] > 0)
+      reject("multi_gp_cholesky_lpdf: Cholesky decomposition of kernel ",
+             "matrix is not lower triangular; Cholesky decomposition of ",
+             "kernel matrix[", at[1], ",", at[2], "]=", L[at[1], at[2]]);
+    at[1] = stdlib_first_nonpositive(diagonal(L));
+    if (at[1] > 0)
+      reject("multi_gp_cholesky_lpdf: Cholesky decomposition of kernel ",
+             "matrix[", at[1], "] is ", L[at[1], at[1]],
+             ", but must be positive!");
+  }
+  for (i in 1:rows(w)) {
+    if (!(w[i] > 0 && !is_inf(w[i])))
+      reject("multi_gp_cholesky_lpdf: Kernel scales[", i, "] is ", w[i],
+             ", but must be positive finite!");
+  }
+}
+
+real multi_gp_cholesky_term(matrix y, matrix L, vector w) {
+  if (rows(y) == 0) return 0;
+  return -0.91893853320467274178 * (rows(y) * cols(y));
+}
+
+real multi_gp_cholesky_term_2(matrix y, matrix L, vector w) {
+  if (rows(y) == 0) return 0;
+  return -sum(log(diagonal(L))) * rows(y);
+}
+
+real multi_gp_cholesky_term_3(matrix y, matrix L, vector w) {
+  if (rows(y) == 0) return 0;
+  return 0.5 * cols(y) * sum(log(w));
+}
+
+real multi_gp_cholesky_term_1_2_3(matrix y, matrix L, vector w) {
+  if (rows(y) == 0) return 0;
+  return -0.5 * dot_product(w, columns_dot_self(mdivide_left_tri_low(L, y')));
+}
