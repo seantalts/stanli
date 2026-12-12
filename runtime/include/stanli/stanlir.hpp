@@ -1322,6 +1322,10 @@ class InterpRunner {
   // which must come from profile_open for this runner's module. Generated
   // code is not profiled: a profiled runner must not have set_jit's code.
   void set_profile(std::shared_ptr<OpProfile> prof);
+  // Forces the reference StanLIR-Core tree-walker instead of the flat bytecode
+  // VM (also enabled by STANLI_INTERP_REF=1).
+  void set_use_reference_interp(bool ref) { use_ref_interp_ = ref; }
+  bool use_reference_interp() const { return use_ref_interp_; }
   int64_t n_params() const;
   int64_t n_results() const;
 
@@ -1381,6 +1385,10 @@ class InterpRunner {
   struct Prefill;
   std::shared_ptr<Prefill> prefill_;
   std::shared_ptr<OpProfile> prof_;
+  // Lazily compiled flat bytecode per function (stanlir_interp.cpp).
+  struct VmCache;
+  std::shared_ptr<VmCache> vm_cache_;
+  bool use_ref_interp_ = false;
 };
 
 }  // namespace ir
