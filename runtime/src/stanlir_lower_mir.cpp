@@ -40,6 +40,7 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_parfor.hpp>
+#include <stanli/parfor_loop.hpp>
 #include <stanli/reduce_sum.hpp>
 
 #include <algorithm>
@@ -8941,6 +8942,9 @@ LowerResult lower_model_once(
     // which Stan evaluates; a pass may later leave its own ops unread.
     mark_unread_ops(*m, L.fn_, wa);
     run_model_passes(*m, L.fn_, passes, wa);
+    if (!wa && passes.enabled) {
+      pass_outline_parfor_loops(*m, L.fn_);
+    }
     auto p = finish_program(m, L.fn_, !wa, false, true, !wa);
     if (wa) p->wa_fn = L.fn_;
     p->kind = ProgramKind::Island;

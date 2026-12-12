@@ -196,11 +196,13 @@ struct stanli_model {
   int reduce_sum_count = 0;
   // Row-separable kernel calls that log_prob cuts into chunks.
   int row_chunk_count = 0;
+  // Auto-parallelized kParallelSafe For loops outlined into OP_PAR_FOR.
+  int parfor_count = 0;
   // Whether a chain's team could run anything: a reduce_sum, or a chunked
-  // row kernel with threads_per_chain > 1.
+  // row kernel / outlined parfor loop with threads_per_chain > 1.
   bool wants_team() const {
     return reduce_sum_count > 0 ||
-           (threads_per_chain > 1 && row_chunk_count > 0);
+           (threads_per_chain > 1 && (row_chunk_count > 0 || parfor_count > 0));
   }
   std::vector<std::string> reduce_sum_fallbacks;
   std::unique_ptr<stanli::Executor> ex;
@@ -607,6 +609,7 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     m->resume_hash = hash.h;
     m->reduce_sum_count = (int)m->cm.reduce_sum_chunks.size();
     m->row_chunk_count = (int)m->cm.row_chunks.size();
+    m->parfor_count = (int)m->cm.parfor_chunks.size();
     m->reduce_sum_fallbacks.assign(m->cm.reduce_sum_fallbacks.begin(),
                                    m->cm.reduce_sum_fallbacks.end());
     m->ex = std::make_unique<stanli::Executor>(std::move(m->cm.program));
@@ -1211,6 +1214,7 @@ stanli_model* stanli_model_whiten_lowrank(
     m->threads_per_chain = inner->threads_per_chain;
     m->reduce_sum_count = inner->reduce_sum_count;
     m->row_chunk_count = inner->row_chunk_count;
+    m->parfor_count = inner->parfor_count;
     m->reduce_sum_fallbacks = inner->reduce_sum_fallbacks;
     m->flat_names = inner->flat_names;
     m->n_con = inner->n_con;

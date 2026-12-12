@@ -15,6 +15,7 @@
 #include <stanli/execution_report.hpp>
 #include <stanli/large_stack.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/parfor_loop.hpp>
 #include <stanli/row_kernel.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
@@ -565,6 +566,11 @@ class DirectHost {
     cm.reduce_sum_notice = r.reduce_sum_notice;
     if (r.program && r.program->module)
       for (const ir::KernelSite& site : r.program->module->sites) {
+        if (site.opcode == OP_PAR_FOR && site.udata) {
+          const auto& pf = *static_cast<const ParForSpec*>(site.udata.get());
+          if (pf.chunks > 1) cm.parfor_chunks.push_back(pf.chunks);
+          continue;
+        }
         const Kernel* k = find_kernel(site.opcode);
         if (!k || !k->row_cost) continue;
         const RowPlan plan =
