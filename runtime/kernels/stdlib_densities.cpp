@@ -85,42 +85,52 @@ void stdlib::density_fwd<stdlib::normal_lpdf_family>(KernelCtx& ctx) {
   double* __restrict gy = ctx.scratch + off_y;
   double* __restrict gmu = ctx.scratch + off_mu;
 
-  double sum_z2 = 0.0;
-  double sum_z = 0.0;
-  constexpr int64_t kBlk = 64;
+  stdlib::CompensatedSum sum_z2;
+  stdlib::CompensatedSum sum_z;
+  stdlib::CompensatedSum sum_gs;
+  constexpr int64_t kBlk = stdlib::kB;
+  alignas(64) double z2_buf[kBlk];
+  alignas(64) double gs_buf[kBlk];
+  alignas(64) double z_buf[kBlk];
   if (y_len == N && mu_len == N) {
     for (int64_t n0 = 0; n0 < N; n0 += kBlk) {
-      const int64_t m = std::min<int64_t>(kBlk, N - n0);
-      double b_z2 = 0.0;
+      const int m = static_cast<int>(std::min<int64_t>(kBlk, N - n0));
       const double* __restrict yp = y + n0;
       const double* __restrict mp = mu + n0;
       if (!act_y && act_mu) {
         double* __restrict gmp = gmu + n0;
         STANLI_LANES
-        for (int64_t i = 0; i < m; ++i) {
+        for (int i = 0; i < m; ++i) {
           const double z = (yp[i] - mp[i]) * inv_sigma;
-          b_z2 += z * z;
+          const double z2 = z * z;
+          z2_buf[i] = z2;
+          if (act_s) gs_buf[i] = z2 - 1.0;
           gmp[i] = z * inv_sigma;
         }
       } else if (!act_y && !act_mu) {
         STANLI_LANES
-        for (int64_t i = 0; i < m; ++i) {
+        for (int i = 0; i < m; ++i) {
           const double z = (yp[i] - mp[i]) * inv_sigma;
-          b_z2 += z * z;
+          const double z2 = z * z;
+          z2_buf[i] = z2;
+          if (act_s) gs_buf[i] = z2 - 1.0;
         }
       } else {
         double* __restrict gyp = gy + n0;
         double* __restrict gmp = gmu + n0;
         STANLI_LANES
-        for (int64_t i = 0; i < m; ++i) {
+        for (int i = 0; i < m; ++i) {
           const double z = (yp[i] - mp[i]) * inv_sigma;
-          b_z2 += z * z;
+          const double z2 = z * z;
+          z2_buf[i] = z2;
+          if (act_s) gs_buf[i] = z2 - 1.0;
           const double g = z * inv_sigma;
           if (act_y) gyp[i] = -g;
           if (act_mu) gmp[i] = g;
         }
       }
-      sum_z2 += b_z2;
+      sum_z2.add(stdlib::block_sum(z2_buf, m));
+      if (act_s) sum_gs.add(stdlib::block_sum(gs_buf, m));
     }
   } else if (y_len == N && mu_len == 1) {
     const double m0 = mu[0];
@@ -129,19 +139,21 @@ void stdlib::density_fwd<stdlib::normal_lpdf_family>(KernelCtx& ctx) {
       return;
     }
     for (int64_t n0 = 0; n0 < N; n0 += kBlk) {
-      const int64_t m = std::min<int64_t>(kBlk, N - n0);
-      double b_z2 = 0.0, b_z = 0.0;
+      const int m = static_cast<int>(std::min<int64_t>(kBlk, N - n0));
       const double* __restrict yp = y + n0;
       double* __restrict gyp = gy + n0;
       STANLI_LANES
-      for (int64_t i = 0; i < m; ++i) {
+      for (int i = 0; i < m; ++i) {
         const double z = (yp[i] - m0) * inv_sigma;
-        b_z2 += z * z;
-        b_z += z;
+        const double z2 = z * z;
+        z2_buf[i] = z2;
+        if (act_mu) z_buf[i] = z;
+        if (act_s) gs_buf[i] = z2 - 1.0;
         if (act_y) gyp[i] = -z * inv_sigma;
       }
-      sum_z2 += b_z2;
-      sum_z += b_z;
+      sum_z2.add(stdlib::block_sum(z2_buf, m));
+      if (act_mu) sum_z.add(stdlib::block_sum(z_buf, m));
+      if (act_s) sum_gs.add(stdlib::block_sum(gs_buf, m));
     }
   } else {
     // y_len == 1 && mu_len == N
@@ -151,38 +163,43 @@ void stdlib::density_fwd<stdlib::normal_lpdf_family>(KernelCtx& ctx) {
       return;
     }
     for (int64_t n0 = 0; n0 < N; n0 += kBlk) {
-      const int64_t m = std::min<int64_t>(kBlk, N - n0);
-      double b_z2 = 0.0, b_z = 0.0;
+      const int m = static_cast<int>(std::min<int64_t>(kBlk, N - n0));
       const double* __restrict mp = mu + n0;
       double* __restrict gmp = gmu + n0;
       STANLI_LANES
-      for (int64_t i = 0; i < m; ++i) {
+      for (int i = 0; i < m; ++i) {
         const double z = (y0 - mp[i]) * inv_sigma;
-        b_z2 += z * z;
-        b_z += z;
+        const double z2 = z * z;
+        z2_buf[i] = z2;
+        if (act_y) z_buf[i] = z;
+        if (act_s) gs_buf[i] = z2 - 1.0;
         if (act_mu) gmp[i] = z * inv_sigma;
       }
-      sum_z2 += b_z2;
-      sum_z += b_z;
+      sum_z2.add(stdlib::block_sum(z2_buf, m));
+      if (act_y) sum_z.add(stdlib::block_sum(z_buf, m));
+      if (act_s) sum_gs.add(stdlib::block_sum(gs_buf, m));
     }
   }
 
-  if (!std::isfinite(sum_z2) || !std::isfinite(sum_z)) {
+  const double total_z2 = sum_z2.value();
+  const double total_z = sum_z.value();
+  const double total_gs = sum_gs.value();
+  if (!std::isfinite(total_z2) || !std::isfinite(total_z) ||
+      !std::isfinite(total_gs)) {
     fallback();
     return;
   }
 
-  double lp = -0.5 * sum_z2;
+  double lp = -0.5 * total_z2;
   if (!mode.propto || ((mode.active & 4u) != 0))
     lp -= static_cast<double>(N) * std::log(sigma);
   if (!mode.propto)
     lp += static_cast<double>(N) * (-0.918938533204672741780329736405617639);
   ctx.out.data[0] = lp;
   if (!grad) return;
-  if (y_len == 1) ctx.scratch[off_y] = act_y ? -sum_z * inv_sigma : 0.0;
-  if (mu_len == 1) ctx.scratch[off_mu] = act_mu ? sum_z * inv_sigma : 0.0;
-  ctx.scratch[off_s] =
-      act_s ? (sum_z2 - static_cast<double>(N)) * inv_sigma : 0.0;
+  if (y_len == 1) ctx.scratch[off_y] = act_y ? -total_z * inv_sigma : 0.0;
+  if (mu_len == 1) ctx.scratch[off_mu] = act_mu ? total_z * inv_sigma : 0.0;
+  ctx.scratch[off_s] = act_s ? total_gs * inv_sigma : 0.0;
   ctx.scratch[n_partials] = mode.active != 0 ? 1.0 : 0.0;
 }
 #endif

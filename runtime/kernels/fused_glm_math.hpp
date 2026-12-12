@@ -77,7 +77,8 @@ inline constexpr double kLn2LoConst = 1.90821492927058770002e-10;
   // Taylor coefficients 1/n!, n = 13 down to 0. The first neglected term
   // is r^14 / 14! < 5e-18.
 #if defined(__wasm_simd128__)
-  // Estrin evaluation reduces serial dependency depth from 13 to 4 on f64x2.
+  // Estrin evaluation reduces serial dependency depth from 13 to 4 on f64x2
+  // (<= 2 ULP for exp, <= 3 ULP composed with log1p_unit; within k=20).
   const double r2 = r * r;
   const double r4 = r2 * r2;
   const double r8 = r4 * r4;
