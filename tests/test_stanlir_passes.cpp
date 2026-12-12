@@ -12493,6 +12493,273 @@ void test_m5_fuse_elementwise_into_loops() {
   }
 }
 
+void test_inline_value_returning_vec_stdlib() {
+  std::function<void(const Module&, RegionId,
+                     const std::function<void(const ir::Op&)>&)>
+      walk_ops = [&](const Module& m, RegionId r,
+                     const std::function<void(const ir::Op&)>& fn) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          fn(op);
+          for (int k = 0; k < op.n_regions; ++k)
+            walk_ops(m, op.region_id(k), fn);
+        }
+      };
+
+  // 1. Value-returning bernoulli_lpmf(y | p_vec) inside log_sum_exp (mixture /
+  //    capture-recapture pattern): inline + data check elim + data-partition
+  //    on For(n_out == 1) + Interp/JIT parity + domain error ordering.
+  {
+    const std::vector<int32_t> y = {1, 0, 1, 0, 0, 1, 0, 1};
+    const Prog before = build([&](Builder& b) {
+      const ValueId omega = b.param(Type::scalar(), true, true);
+      const ValueId p = b.param(Type::vec(8), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_BERNOULLI_LPMF,
+                            DensityMode{1, false, false}.byte(), {8}, 1, y,
+                            nullptr, &site))
+        throw std::logic_error("missing bernoulli_lpmf");
+      site.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId ll = b.call_kernel(sid, {p}, {Type::scalar()})[0];
+      const ValueId a =
+          b.binary(BinaryOp::Add, b.unary(UnaryOp::Log, omega), ll);
+      const ValueId b0 = b.unary(UnaryOp::Log1m, omega);
+      b.target_add(b.binary(BinaryOp::LogSumExp, a, b0));
+    });
+    Prog after = before;
+    PassOptions opt;
+    const int n = pass_inline_stdlib_densities(after.m, after.fn, opt);
+    expect_count("val-vec bernoulli inlined", n, 1);
+    expect_count("val-vec bernoulli CallKernel",
+                 count(after, OpKind::CallKernel), 0);
+    int n_carried_for = 0;
+    walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
+      if (op.kind == OpKind::For && op.n_out == 1) ++n_carried_for;
+    });
+    expect_true("val-vec bernoulli emitted carried For", n_carried_for >= 1);
+
+    // Run downstream prep-time hoist + data-partitioning on the carried loop.
+    pass_loop_data_hoist_and_spec(after.m, after.fn, opt);
+    pass_const_fold_and_licm(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+    const int n_part = pass_partition_data_select_loops(after.m, after.fn, opt);
+    expect_true("val-vec bernoulli partitioned", n_part >= 1);
+
+    const std::vector<double> pt = {0.6,  0.2, 0.8, 0.35, 0.7,
+                                    0.15, 0.9, 0.4, 0.55};
+    check_parity("val-vec bernoulli lse", before, after, {pt}, 1e-12, false);
+    check_parity("val-vec bernoulli lse jit", before, after, {pt}, 1e-12, true);
+    check_parity("val-vec bernoulli lse interp==jit", after, after, {pt}, 0.0,
+                 true);
+
+    // Domain rejection on p[3] (1-based index 4).
+    auto compiled = compile(after);
+    std::vector<double> bad_p = pt;
+    bad_p[1 + 3] = 1.5;
+    const Outcome ob = evaluate(*compiled, bad_p);
+    expect_true("val-vec bernoulli reject throws", ob.threw);
+    expect_true("val-vec bernoulli reject names Probability parameter[4]",
+                ob.error.find("Probability parameter[4]") != std::string::npos);
+  }
+
+  // 2. Value-returning bernoulli_lpmf(y | p_scalar) inside log_sum_exp:
+  //    data-partitioning + fold_carried_add_invariant_loops collapses both
+  //    y==1 and y==0 loops to O(1) (zero For loops remaining).
+  {
+    const std::vector<int32_t> y = {1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1};
+    const Prog before = build([&](Builder& b) {
+      const ValueId omega = b.param(Type::scalar(), true, true);
+      const ValueId p = b.param(Type::scalar(), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_BERNOULLI_LPMF,
+                            DensityMode{1, false, false}.byte(), {1}, 1, y,
+                            nullptr, &site))
+        throw std::logic_error("missing bernoulli_lpmf");
+      site.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId ll = b.call_kernel(sid, {p}, {Type::scalar()})[0];
+      const ValueId a =
+          b.binary(BinaryOp::Add, b.unary(UnaryOp::Log, omega), ll);
+      const ValueId b0 = b.unary(UnaryOp::Log1m, omega);
+      b.target_add(b.binary(BinaryOp::LogSumExp, a, b0));
+    });
+    Prog after = before;
+    PassOptions opt;
+    expect_count("val-vec scalar-p bernoulli inlined",
+                 pass_inline_stdlib_densities(after.m, after.fn, opt), 1);
+    pass_loop_data_hoist_and_spec(after.m, after.fn, opt);
+    pass_const_fold_and_licm(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+    pass_partition_data_select_loops(after.m, after.fn, opt);
+    pass_const_fold_and_licm(after.m, after.fn, opt);
+    pass_fold_loop_target_terms(after.m, after.fn, opt);
+    pass_dce_and_cleanup(after.m, after.fn);
+
+    expect_count("val-vec scalar-p bernoulli O(1) zero For loops",
+                 count(after, OpKind::For), 0);
+    const std::vector<double> pt = {0.4, 0.65};
+    check_parity("val-vec scalar-p bernoulli", before, after, {pt}, 1e-12,
+                 false);
+    check_parity("val-vec scalar-p bernoulli jit", before, after, {pt}, 1e-12,
+                 true);
+  }
+
+  // 3. Value-returning outside-support (any_oos) on lognormal_lpdf feeding
+  //    log_sum_exp: when y contains 0.0, Loop 2 MUST NOT execute in fwd or bwd,
+  //    so log_sum_exp(-inf, log(0.3)) == log(0.3) with exact 0.0 density grads
+  //    and preserved prior gradient (-mu = -2.0).
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(4), true, true);
+      const ValueId mu = b.param(Type::scalar(), true, true);
+      const ValueId sigma = b.param(Type::scalar(), true, true);
+      // Prior on mu: -0.5 * mu^2 -> d/dmu = -mu.
+      b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                            b.unary(UnaryOp::Square, mu)));
+      KernelSite site;
+      if (!bind_kernel_site(OP_LOGNORMAL_LPDF,
+                            DensityMode{7, false, false}.byte(), {4, 1, 1}, 1,
+                            {}, nullptr, &site))
+        throw std::logic_error("missing lognormal_lpdf");
+      site.adjoint_mask = 7u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId ll =
+          b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0];
+      b.target_add(
+          b.binary(BinaryOp::LogSumExp, ll, b.constant(std::log(0.3))));
+    });
+    Prog after = before;
+    expect_count("val-vec lognormal inlined",
+                 pass_inline_stdlib_densities(after.m, after.fn, PassOptions{}),
+                 1);
+    expect_count("val-vec lognormal CallKernel",
+                 count(after, OpKind::CallKernel), 0);
+
+    // Valid in-support point.
+    const std::vector<double> in_pt = {1.0, 0.5, 2.0, 1.5, 2.0, 1.5};
+    check_parity("val-vec lognormal in-support", before, after, {in_pt}, 1e-12,
+                 false);
+    check_parity("val-vec lognormal in-support jit", before, after, {in_pt},
+                 1e-12, true);
+
+    // Out-of-support point (y[1] == 0.0): must yield finite -0.5*4 + log(0.3)
+    // with exact 0.0 grads on y and sigma, and exact -2.0 grad on mu!
+    const std::vector<double> oos_pt = {1.0, 0.0, 2.0, 1.5, 2.0, 1.5};
+    for (bool jit : {false, true}) {
+      auto compiled = compile(after, jit);
+      const Outcome out = evaluate(*compiled, oos_pt);
+      const std::string tag =
+          jit ? "val-vec lognormal oos jit" : "val-vec lognormal oos interp";
+      expect_true(tag + " no throw", !out.threw);
+      expect_true(tag + " lp",
+                  std::abs(out.lp - (-2.0 + std::log(0.3))) < 1e-12);
+      expect_true(tag + " y[0..3] grads exact 0",
+                  out.grad[0] == 0.0 && out.grad[1] == 0.0 &&
+                      out.grad[2] == 0.0 && out.grad[3] == 0.0);
+      expect_true(tag + " mu prior grad",
+                  std::abs(out.grad[4] - (-2.0)) < 1e-12);
+      expect_true(tag + " sigma grad exact 0", out.grad[5] == 0.0);
+    }
+  }
+
+  // 4. Domain rejection ordering on value-returning normal_lpdf inside
+  //    log_sum_exp (competing vector y[2]=NaN vs scalar sigma=-1.0).
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(6), true, true);
+      const ValueId mu = b.param(Type::vec(6), true, true);
+      const ValueId sigma = b.param(Type::scalar(), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{7, false, false}.byte(),
+                            {6, 6, 1}, 1, {}, nullptr, &site))
+        throw std::logic_error("missing normal_lpdf");
+      site.adjoint_mask = 7u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId ll =
+          b.call_kernel(sid, {y, mu, sigma}, {Type::scalar()})[0];
+      b.target_add(b.binary(BinaryOp::LogSumExp, ll, b.constant(-1.0)));
+    });
+    Prog after = before;
+    PassOptions opt;
+    opt.inline_all_vec_stdlib = true;
+    expect_count("val-vec normal inlined",
+                 pass_inline_stdlib_densities(after.m, after.fn, opt), 1);
+    expect_count("val-vec normal CallKernel", count(after, OpKind::CallKernel),
+                 0);
+
+    const std::vector<double> valid_pt = {
+        0.1, -0.5, 1.2, 0.3,  -1.1, 0.7,  // y[6]
+        0.0, 0.2,  0.5, -0.3, 0.1,  0.4,  // mu[6]
+        1.5                               // sigma
+    };
+    check_parity("val-vec normal lse", before, after, {valid_pt}, 1e-12, false);
+    check_parity("val-vec normal lse jit", before, after, {valid_pt}, 1e-12,
+                 true);
+
+    auto compiled = compile(after);
+    std::vector<double> bad_both = valid_pt;
+    bad_both[2] = std::numeric_limits<double>::quiet_NaN();
+    bad_both[12] = -1.0;
+    const Outcome ob = evaluate(*compiled, bad_both);
+    expect_true("val-vec normal competing reject throws", ob.threw);
+    expect_true("val-vec normal competing reject names Random variable[3]",
+                ob.error.find("Random variable[3]") != std::string::npos);
+
+    std::vector<double> bad_sigma = valid_pt;
+    bad_sigma[12] = -1.0;
+    const Outcome os = evaluate(*compiled, bad_sigma);
+    expect_true("val-vec normal scalar reject throws", os.threw);
+    expect_true("val-vec normal scalar reject names Scale parameter",
+                os.error.find("Scale parameter is ") != std::string::npos &&
+                    os.error.find("Scale parameter[") == std::string::npos);
+  }
+
+  // 5. Elementwise OP_BERNOULLI_LPMF (both all-zero y and mixed-y N=64):
+  //    parity, boundary probabilities (0/0-free grads), and domain rejection.
+  {
+    std::vector<int32_t> y_mix(64);
+    for (int i = 0; i < 64; ++i) y_mix[(size_t)i] = (i % 3 == 0) ? 1 : 0;
+    const Prog before = build([&](Builder& b) {
+      const ValueId p = b.param(Type::vec(64), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_BERNOULLI_LPMF,
+                            (uint8_t)(DensityMode{1, false, false}.byte() |
+                                      DensityMode::kElementwiseBit),
+                            {64}, 64, y_mix, nullptr, &site))
+        throw std::logic_error("missing elementwise bernoulli_lpmf");
+      site.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId ev = b.call_kernel(sid, {p}, {Type::vec(64)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum, ev));
+    });
+    Prog after = before;
+    expect_count("elem-vec bernoulli inlined",
+                 pass_inline_stdlib_densities(after.m, after.fn, PassOptions{}),
+                 1);
+    expect_count("elem-vec bernoulli CallKernel",
+                 count(after, OpKind::CallKernel), 0);
+
+    std::vector<double> pt(64);
+    for (int i = 0; i < 64; ++i) pt[(size_t)i] = 0.1 + 0.8 * ((double)i / 63.0);
+    // Boundary probabilities: p[0]=1.0 (y[0]=1) and p[1]=0.0 (y[1]=0).
+    pt[0] = 1.0;
+    pt[1] = 0.0;
+    check_parity("elem-vec bernoulli boundary", before, after, {pt}, 1e-12,
+                 false);
+    check_parity("elem-vec bernoulli boundary jit", before, after, {pt}, 1e-12,
+                 true);
+
+    auto compiled = compile(after);
+    std::vector<double> bad_p = pt;
+    bad_p[5] = -0.1;
+    const Outcome ob = evaluate(*compiled, bad_p);
+    expect_true("elem-vec bernoulli reject throws", ob.threw);
+    expect_true("elem-vec bernoulli reject names Probability parameter[6]",
+                ob.error.find("Probability parameter[6]") != std::string::npos);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -12591,6 +12858,8 @@ int main() {
       {"m4_vec_stdlib_semantics", test_m4_vec_stdlib_semantics},
       {"m4_partition_data_select_loops", test_m4_partition_data_select_loops},
       {"m5_fuse_elementwise_into_loops", test_m5_fuse_elementwise_into_loops},
+      {"inline_value_returning_vec_stdlib",
+       test_inline_value_returning_vec_stdlib},
   };
   for (const auto& c : cases) {
     const int before = failures;
