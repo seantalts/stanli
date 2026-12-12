@@ -126,9 +126,14 @@ class BenchInterpWasmTest(unittest.TestCase):
 
             nonexec = root / "stanli-compile"
             nonexec.write_text("#!/bin/sh\n")
-            nonexec.chmod(0o644)
-            with self.assertRaises(PermissionError):
-                biw.find_compiler(nonexec, [])
+            if os.name != "nt":
+                nonexec.chmod(0o644)
+                with self.assertRaises(PermissionError):
+                    biw.find_compiler(nonexec, [])
+            else:
+                with mock.patch("os.access", return_value=False):
+                    with self.assertRaises(PermissionError):
+                        biw.find_compiler(nonexec, [])
 
             with self.assertRaises(RuntimeError) as ctx:
                 biw._run_subprocess(
@@ -167,14 +172,20 @@ class BenchInterpWasmTest(unittest.TestCase):
             stan = root / "m.stan"
             data = root / "d.json"
             work = root / "work"
-            comp1 = root / "comp1"
-            comp2 = root / "comp2"
+            if os.name == "nt":
+                comp1 = root / "comp1.cmd"
+                comp2 = root / "comp2.cmd"
+                comp1.write_text("@echo off\r\necho STANLI5:v1\r\n")
+                comp2.write_text("@echo off\r\necho STANLI5:v2\r\n")
+            else:
+                comp1 = root / "comp1"
+                comp2 = root / "comp2"
+                comp1.write_text("#!/bin/sh\necho STANLI5:v1\n")
+                comp2.write_text("#!/bin/sh\necho STANLI5:v2\n")
+                comp1.chmod(0o755)
+                comp2.chmod(0o755)
             stan.write_text("model { }")
             data.write_text('{"x": 1}')
-            comp1.write_text("#!/bin/sh\necho STANLI5:v1\n")
-            comp2.write_text("#!/bin/sh\necho STANLI5:v2\n")
-            comp1.chmod(0o755)
-            comp2.chmod(0o755)
             case = biw.ResolvedCase("m-m", "tiny", "m", "d", stan, data)
 
             mir1, dat1 = biw.materialize_case(case, comp1, work, timeout=10.0)
