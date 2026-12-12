@@ -11560,6 +11560,56 @@ void test_prove_no_throw_log1p_log1m() {
                 count_may_throw_unary(p.m, p.fn, UnaryOp::Log1m) == 1);
   }
 
+  // 7. Unread Log1p(Expm1(x)) and Log1m(InvLogit(x)) marked with kKeepUnread
+  //    must NOT have kMayThrow cleared or be deleted by DCE, because their
+  //    pullbacks are singular at the boundary (-1 / +1), producing 0 * inf =
+  //    NaN gradients on extreme-tail / +-inf inputs.
+  {
+    auto make_unread = [](bool is_log1m) {
+      return build([&](Builder& b) {
+        ValueId x = b.param(Type::scalar());
+        if (is_log1m) {
+          ValueId il = b.unary(UnaryOp::InvLogit, x);
+          (void)b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {il},
+                        Type::scalar(), 0, 0, kMayThrow);
+        } else {
+          ValueId em = b.unary(UnaryOp::Expm1, x);
+          (void)b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {em},
+                        Type::scalar(), kLog1pChecked, 0, kMayThrow);
+        }
+        b.target_add(x);
+      });
+    };
+    for (bool is_log1m : {false, true}) {
+      Prog unopt = make_unread(is_log1m);
+      mark_unread_ops(unopt.m, unopt.fn, false);
+      Prog opt = unopt;
+      run_stanlir_passes(opt.m, opt.fn);
+      const UnaryOp uop = is_log1m ? UnaryOp::Log1m : UnaryOp::Log1p;
+      expect_true(is_log1m ? "unread log1m(inv_logit(x)) keeps kMayThrow"
+                           : "unread log1p(expm1(x)) keeps kMayThrow",
+                  count_may_throw_unary(opt.m, opt.fn, uop) == 1);
+      const double inf = std::numeric_limits<double>::infinity();
+      const std::vector<double> xs =
+          is_log1m ? std::vector<double>{0.5, 1000.0, inf}
+                   : std::vector<double>{0.5, -1000.0, -inf};
+      auto c0 = compile(unopt);
+      auto c1 = compile(opt);
+      for (double xv : xs) {
+        const Outcome r0 = evaluate(*c0, {xv});
+        const Outcome r1 = evaluate(*c1, {xv});
+        const bool expect_nan = (xv != 0.5);
+        expect_true("unread tail grad matches unopt NaN/finite",
+                    !r0.threw && !r1.threw &&
+                        std::isnan(r0.grad[0]) == expect_nan &&
+                        std::isnan(r1.grad[0]) == expect_nan);
+        if (!expect_nan)
+          expect_true("unread normal grad matches",
+                      std::abs(r0.grad[0] - r1.grad[0]) <= 1e-12);
+      }
+    }
+  }
+
   // 7. Dominating Loop 1 Or-reduction guard clears Log1m kMayThrow in Loop 2
   //    for both affine iv and partitioned const-index-vector Extracts, and
   //    keeps kMayThrow if the const index vector contains an out-of-range idx.
@@ -12517,6 +12567,165 @@ void test_grad_densities_codex_r1() {
   }
 }
 
+void test_trackb_compiler_perf() {
+  // 1. Scalar-sum !propto discrete LPMF constant normalizing-term hoisting
+  //    (OP_POISSON_LPMF returning a scalar value, not directly consumed by
+  //    TargetAdd) rewrites to propto=true + Const(-sum(lgamma(y+1))) + Add and
+  //    matches unoptimized value/gradient/throw semantics including OOS & edge
+  //    cases.
+  {
+    const std::vector<int32_t> y_vals = {0, 1, 2, 4, 0, 3, 5, 2};
+    auto make_pois = [&](const std::vector<int32_t>& ys) {
+      return build([&](Builder& b) {
+        ValueId th = b.param(Type::vec(2));
+        ValueId e = b.extract(th, {i32(b, 0)});
+        ValueId l = b.extract(th, {i32(b, 1)});
+        std::vector<ValueId> lanes = {e, e, e, e, l, l, l, l};
+        ValueId rate = b.concat(lanes);
+        KernelSite site;
+        if (!bind_kernel_site(OP_POISSON_LPMF,
+                              DensityMode{1, false, false}.byte(), {8}, 1, ys,
+                              nullptr, &site))
+          throw std::runtime_error("no poisson_lpmf kernel");
+        site.adjoint_mask = 1;
+        ValueId lp = b.call_kernel(b.add_site(std::move(site)), {rate},
+                                   {Type::scalar()})[0];
+        b.target_add(b.binary(BinaryOp::Add, lp, b.constant(1.5)));
+      });
+    };
+    Prog unopt = make_pois(y_vals);
+    Prog opt = unopt;
+    PassOptions po;
+    pass_inline_stdlib_densities(opt.m, opt.fn, po);
+    bool found_propto = false;
+    for (OpId oi : opt.m.region(opt.m.functions[opt.fn].body).ops) {
+      const ir::Op op = opt.m.op(oi);
+      if (op.kind == OpKind::CallKernel &&
+          opt.m.site(op.site_id()).opcode == OP_POISSON_LPMF) {
+        const DensityMode dm =
+            DensityMode::of(opt.m.site(op.site_id()).variant);
+        found_propto = dm.propto && !dm.elementwise;
+      }
+    }
+    expect_true("scalar-sum poisson_lpmf hoisted to propto=true", found_propto);
+    check_parity("scalar-sum poisson_lpmf normal/oos/throw", unopt, opt,
+                 {{1.2, 3.5}, {0.5, 0.5}, {0.0, 2.0}, {-1.0, 2.0}}, 1e-12);
+
+    // Negative integer count must NOT hoist and must still reject identically.
+    Prog neg_y = make_pois({0, -1, 2, 4, 0, 3, 5, 2});
+    Prog neg_y_opt = neg_y;
+    pass_inline_stdlib_densities(neg_y_opt.m, neg_y_opt.fn, po);
+    check_parity("scalar-sum poisson_lpmf negative y rejects", neg_y, neg_y_opt,
+                 {{1.2, 3.5}});
+  }
+
+  // 2. Elementwise log_mix (scalar/broadcast theta) + elementwise scalar-sigma
+  //    normal_lpdf fast paths match scalar loop semantics including boundaries
+  //    theta=0, theta=1, out-of-range theta, and sigma<=0.
+  {
+    const int N = 16;
+    std::vector<double> y_data((size_t)N);
+    for (int i = 0; i < N; ++i) y_data[(size_t)i] = -2.0 + 0.3 * i;
+    Prog scalar_loop = build([&](Builder& b) {
+      ValueId p = b.param(Type::vec(5));
+      ValueId mu1 = b.extract(p, {i32(b, 0)});
+      ValueId mu2 = b.extract(p, {i32(b, 1)});
+      ValueId s1 = b.extract(p, {i32(b, 2)});
+      ValueId s2 = b.extract(p, {i32(b, 3)});
+      ValueId th = b.extract(p, {i32(b, 4)});
+      ValueId yv = b.constant_vec(y_data);
+      b.for_loop(
+          i32(b, 0), i32(b, N - 1), {},
+          [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+            ValueId yn = b.extract(yv, {iv});
+            KernelSite ks1, ks2;
+            if (!bind_kernel_site(OP_NORMAL_LPDF,
+                                  DensityMode{6, false, false}.byte(),
+                                  {1, 1, 1}, 1, {}, nullptr, &ks1) ||
+                !bind_kernel_site(OP_NORMAL_LPDF,
+                                  DensityMode{6, false, false}.byte(),
+                                  {1, 1, 1}, 1, {}, nullptr, &ks2))
+              throw std::runtime_error("no normal_lpdf kernel");
+            ks1.adjoint_mask = 6;
+            ks2.adjoint_mask = 6;
+            ValueId l1 = b.call_kernel(b.add_site(std::move(ks1)),
+                                       {yn, mu1, s1}, {Type::scalar()})[0];
+            ValueId l2 = b.call_kernel(b.add_site(std::move(ks2)),
+                                       {yn, mu2, s2}, {Type::scalar()})[0];
+            ValueId mix =
+                b.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix,
+                        {th, l1, l2}, Type::scalar(), 0, 0, kMayThrow);
+            b.target_add(mix);
+            return {};
+          });
+    });
+    Prog vec = scalar_loop;
+    run_stanlir_passes(vec.m, vec.fn);
+    check_parity("elementwise log_mix + scalar-sigma normal_lpdf parity",
+                 scalar_loop, vec,
+                 {{-1.0, 1.5, 0.8, 1.2, 0.35},
+                  {-1.0, 1.5, 0.8, 1.2, 0.0},
+                  {-1.0, 1.5, 0.8, 1.2, 1.0},
+                  {-1.0, 1.5, 0.8, 1.2, -0.1},
+                  {-1.0, 1.5, 0.8, 1.2, 1.1},
+                  {-1.0, 1.5, -0.5, 1.2, 0.5}},
+                 1e-12);
+  }
+
+  // 3. pass_fuse_elementwise_into_loops fuses multi-use BinaryOp::Div across a
+  //    check loop and a body loop, eliminating the top-level vector division.
+  {
+    const int N = 16;
+    std::vector<double> a_data((size_t)N), d_data((size_t)N);
+    for (int i = 0; i < N; ++i) {
+      a_data[(size_t)i] = 1.0 + 0.5 * i;
+      d_data[(size_t)i] = 0.25 * (i + 1);
+    }
+    Prog before = build([&](Builder& b) {
+      ValueId k = b.param(Type::scalar());
+      ValueId av = b.constant_vec(a_data);
+      ValueId dv = b.constant_vec(d_data);
+      ValueId kv = b.broadcast(k, Type::vec(N));
+      ValueId one = b.broadcast(b.constant(1.0), Type::vec(N));
+      ValueId denom =
+          b.binary(BinaryOp::Add, one, b.binary(BinaryOp::Mul, kv, dv));
+      ValueId ev = b.binary(BinaryOp::Div, av, denom);
+      // Check loop (use 1)
+      b.for_loop(
+          i32(b, 0), i32(b, N - 1), {},
+          [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+            ValueId x = b.extract(ev, {iv});
+            b.if_else(
+                b.cmp(CmpOp::Ne, x, x),
+                [&]() -> std::vector<ValueId> {
+                  b.reject("nan");
+                  return {};
+                },
+                []() -> std::vector<ValueId> { return {}; });
+            return {};
+          });
+      // Body loop (use 2)
+      b.for_loop(
+          i32(b, 0), i32(b, N - 1), {},
+          [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+            ValueId x = b.extract(ev, {iv});
+            b.target_add(b.unary(UnaryOp::Log1pExp, x));
+            return {};
+          });
+    });
+    Prog after = before;
+    PassOptions po;
+    const int fused = pass_fuse_elementwise_into_loops(after.m, after.fn, po);
+    expect_true("multi-use Div fused into check+body loops", fused > 0);
+    expect_count("top-level vector Div eliminated",
+                 count_in(after.m, after.m.functions[after.fn].body,
+                          OpKind::Binary, (int)BinaryOp::Div, /*nested=*/false),
+                 0);
+    check_parity("multi-use Div loop fusion parity", before, after,
+                 {{0.5}, {2.0}, {0.0}}, 1e-12);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -12616,6 +12825,7 @@ int main() {
       {"m4_partition_data_select_loops", test_m4_partition_data_select_loops},
       {"m5_fuse_elementwise_into_loops", test_m5_fuse_elementwise_into_loops},
       {"grad_densities_codex_r1", test_grad_densities_codex_r1},
+      {"trackb_compiler_perf", test_trackb_compiler_perf},
   };
   for (const auto& c : cases) {
     const int before = failures;
