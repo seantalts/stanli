@@ -197,9 +197,6 @@ namespace stanli {
   X(OP_STUDENT_T_QF)                  \
   X(OP_POISSON_BINOMIAL)              \
   X(OP_HYPERGEOMETRIC_1F0)            \
-  X(OP_RESERVED_0)                    \
-  X(OP_RESERVED_1)                    \
-  X(OP_RESERVED_2)                    \
   X(OP_SEGMENT_SUM)                   \
   X(OP_TO_INT)                        \
   X(OP_CHECK_OFFSET_MULTIPLIER)       \

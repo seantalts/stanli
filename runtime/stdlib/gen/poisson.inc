@@ -200,7 +200,7 @@ struct poisson_lpmf_family {
     const double v6 = ir::binary_value_of<(ir::BinaryOp)19>(x[0], x[1]);
     const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(v6, x[1]);
     const double v9 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], 0x1.0000000000000p+0);
-    const double v10 = ir::table_value_of<360u>(v9);
+    const double v10 = ir::table_value_of<OP_LGAMMA>(v9);
     const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10);
     const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(v7, v11);
     if constexpr (kGrad) {
@@ -345,7 +345,7 @@ struct poisson_lpmf_family {
     const double v11 = (v9 != 0.0) ? 0x0.0p+0 : v10;
     const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(v11, x[1]);
     const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], 0x1.0000000000000p+0);
-    const double v15 = ir::table_value_of<360u>(v14);
+    const double v15 = ir::table_value_of<OP_LGAMMA>(v14);
     const double v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v15);
     const double v17 = ir::binary_value_of<(ir::BinaryOp)0>(v12, v16);
     if constexpr (kGrad) {

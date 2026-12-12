@@ -151,7 +151,7 @@ struct inv_chi_square_lpdf_family {
     (void)act;
     const double v5 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[1]);
     const double v7 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, x[1]);
-    const double v8 = ir::table_value_of<360u>(v7);
+    const double v8 = ir::table_value_of<OP_LGAMMA>(v7);
     const double v10 = (v5) * (0x1.62e42fefa39efp-2) + (-(v8));
     const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(v7, 0x1.0000000000000p+0);
     const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
@@ -169,7 +169,7 @@ struct inv_chi_square_lpdf_family {
       ir::binary_pullback_of<(ir::BinaryOp)0>(0, v7, 0x1.0000000000000p+0, v12, v20, a7, sink);
       const double v21 = ir::binary_value_of<(ir::BinaryOp)2>(a15, 0x1.62e42fefa39efp-2);
       const double v22 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
-      ir::table_pullback_of<360u>(v7, v8, v22, a7);
+      ir::table_pullback_of<OP_LGAMMA>(v7, v8, v22, a7);
       const double v24 = ir::binary_value_of<(ir::BinaryOp)2>(a7, 0x1.0000000000000p-1);
       const double v25 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v21);
       const double v26 = ir::binary_value_of<(ir::BinaryOp)0>(v24, v25);
@@ -226,7 +226,7 @@ struct inv_chi_square_lpdf_family {
         ir::binary_pullback_of<(ir::BinaryOp)0>(0, v7[i], 0x1.0000000000000p+0, v12[i], v20, a7, sink);
         const double v21 = ir::binary_value_of<(ir::BinaryOp)2>(a15, 0x1.62e42fefa39efp-2);
         const double v22 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
-        ir::table_pullback_of<360u>(v7[i], v8[i], v22, a7);
+        ir::table_pullback_of<OP_LGAMMA>(v7[i], v8[i], v22, a7);
         const double v24 = ir::binary_value_of<(ir::BinaryOp)2>(a7, 0x1.0000000000000p-1);
         const double v25 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v21);
         const double v26 = ir::binary_value_of<(ir::BinaryOp)0>(v24, v25);
@@ -321,7 +321,7 @@ struct inv_chi_square_lpdf_family {
     (void)act;
     const double v5 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[1]);
     const double v7 = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, x[1]);
-    const double v8 = ir::table_value_of<360u>(v7);
+    const double v8 = ir::table_value_of<OP_LGAMMA>(v7);
     const double v10 = (v5) * (0x1.62e42fefa39efp-2) + (-(v8));
     const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(v7, 0x1.0000000000000p+0);
     const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
@@ -347,7 +347,7 @@ struct inv_chi_square_lpdf_family {
       ir::binary_pullback_of<(ir::BinaryOp)0>(0, v7, 0x1.0000000000000p+0, v12, v30, a7, sink);
       const double v31 = ir::binary_value_of<(ir::BinaryOp)2>(a18, 0x1.62e42fefa39efp-2);
       const double v32 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a18);
-      ir::table_pullback_of<360u>(v7, v8, v32, a7);
+      ir::table_pullback_of<OP_LGAMMA>(v7, v8, v32, a7);
       const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(a7, 0x1.0000000000000p-1);
       const double v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v31);
       const double v36 = ir::binary_value_of<(ir::BinaryOp)0>(v34, v35);
@@ -413,7 +413,7 @@ struct inv_chi_square_lpdf_family {
         ir::binary_pullback_of<(ir::BinaryOp)0>(0, v7[i], 0x1.0000000000000p+0, v12[i], v30, a7, sink);
         const double v31 = ir::binary_value_of<(ir::BinaryOp)2>(a18, 0x1.62e42fefa39efp-2);
         const double v32 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a18);
-        ir::table_pullback_of<360u>(v7[i], v8[i], v32, a7);
+        ir::table_pullback_of<OP_LGAMMA>(v7[i], v8[i], v32, a7);
         const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(a7, 0x1.0000000000000p-1);
         const double v35 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v31);
         const double v36 = ir::binary_value_of<(ir::BinaryOp)0>(v34, v35);

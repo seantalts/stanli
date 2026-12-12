@@ -818,7 +818,10 @@ int print_stdlib_table() {
   for (const stanli::StdlibCheckBoundFormat& r :
        stanli::kStdlibCheckBoundFormats)
     std::printf("bound %s check=%d format=ToString\n", r.fn, r.check);
-  std::printf("opcode OP_LGAMMA=%u\n", (unsigned)stanli::OP_LGAMMA);
+  // Every opcode's number in this build, so that the generator can name an
+  // opcode that a program holds only as a number (a table row's aux).
+  for (uint16_t c = 1; c < stanli::OP_COUNT_; ++c)
+    std::printf("opcode %s=%u\n", stanli::opcode_name(c), (unsigned)c);
   return 0;
 }
 
