@@ -3931,6 +3931,23 @@ FoldEvaluator::FoldEvaluator(Module& m, const double* data,
   sites_.bind(m, frame_, eval_);
   frame_.print_sink = &sink_;
   if (data) frame_.data = data;
+  // The values of Consts, and of Args when the module's own data is
+  // bound, are there before any op runs, as InterpRunner's prefill made
+  // them: a caller may run an op without running its Const operand.
+  const bool own_data = frame_.data && frame_.data == m.data_pool.data();
+  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
+    const Op op = m.op(OpId{oi});
+    const bool arg = op.kind == OpKind::Arg && own_data;
+    if ((op.kind != OpKind::Const && !arg) || op.n_out != 1) continue;
+    const ValueId y = m.out(op, 0);
+    const int64_t n = m.types[y.v].size();
+    if (!used_[y.v] || n == 0) continue;
+    const double* src = arg ? frame_.data : m.pool.data();
+    const size_t end = (size_t)op.aux + (size_t)n;
+    if (end > (arg ? m.data_pool.size() : m.pool.size())) continue;
+    std::memcpy(vals_.data() + m.val_offset[y.v], src + op.aux,
+                (size_t)n * sizeof(double));
+  }
 }
 FoldEvaluator::~FoldEvaluator() {
   m_.functions.pop_back();

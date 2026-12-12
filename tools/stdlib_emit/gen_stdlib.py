@@ -76,7 +76,6 @@ def cstr(s):
 
 # ---------------------------------------------------------------- the table
 
-_OP_LGAMMA_AUX = None
 # Opcode names by number, from the build that lowers the families. A
 # program holds a table row's opcode as a number; the generated C++ names
 # it, so that it stays right when opcodes are renumbered.
@@ -91,7 +90,6 @@ def opcode_name(number):
 
 
 def read_table(manifest):
-    global _OP_LGAMMA_AUX
     out = subprocess.run([str(manifest), "--stdlib-table"], check=True,
                          capture_output=True, text=True).stdout
     table, bounds = {}, []
@@ -99,8 +97,6 @@ def read_table(manifest):
         mo = re.match(r'opcode (OP_\w+)=(\d+)$', line)
         if mo:
             _OPCODE_NAMES[int(mo.group(2))] = mo.group(1)
-            if mo.group(1) == "OP_LGAMMA":
-                _OP_LGAMMA_AUX = int(mo.group(2))
             continue
         b = re.match(r'bound (\w+) check=(\d+) format=(\w+)$', line)
         if b:
@@ -860,7 +856,7 @@ def block_op(op, consts, preat=None):
     preat = preat or {}
     k, sub, ins = op["kind"], op["sub"], op["ins"]
     if k == "Unary" and ins[0] not in consts and ins[0] not in preat:
-        if sub == TABLE and (_OP_LGAMMA_AUX is not None and op["aux"] == _OP_LGAMMA_AUX):
+        if sub == TABLE and (op.get("opc") or _OPCODE_NAMES.get(op["aux"])) == "OP_LGAMMA":
             return ("block_lgamma", (ins[0],))
         fn = _ir_ops.resolve_block_cpp_fn(
             "Unary", sub, op["aux"], op["flags"], check_may_throw_for_log1p=False)
