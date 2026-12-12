@@ -6360,6 +6360,112 @@ void test_interp_flat_vm_parity() {
     compare_model("vm_block_comp_checkidx", *M,
                   {ok1, bad_idx, bad_after_tape, ok2});
   }
+
+  // Case 8: True parallel-swap carried loop directly yielding (w, u) in
+  // reverse order (exercises VmOp::AssignParallel).
+  {
+    auto M = make([](Builder& b) {
+      ValueId u0 = b.param(Type::scalar());
+      ValueId w0 = b.param(Type::scalar());
+      ValueId lo = b.constant_i32(0);
+      ValueId hi = b.constant_i32(2);  // 3 swaps -> (w0, u0)
+      auto sw = b.for_loop(
+          lo, hi, {u0, w0},
+          [&](ValueId, const std::vector<ValueId>& args)
+              -> std::vector<ValueId> { return {args[1], args[0]}; });
+      ValueId c3 = b.constant(3.0);
+      b.target_add(
+          b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, sw[0], c3), sw[1]));
+    });
+    compare_model("vm_direct_parallel_swap", *M, {{1.5, -2.25}, {0.0, -0.0}});
+  }
+
+  // Case 9: Partial-overlap vector Add (output overlaps input at shifted
+  // offset) + multi-output TapePopF64 / TapeReadF64 underflow atomicity (tape
+  // cursor and output slots remain unmutated on failure).
+  {
+    // 9a. Partial-overlap vector Add: y at [1..4) overlaps a at [0..3) and
+    // scalar b at [2] (tests alias-safe element-by-element execution).
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId a = b.param(Type::vec(3));
+    ValueId s = b.param(Type::scalar());
+    ValueId y = b.binary(BinaryOp::Add, a, s);
+    b.target_add(y);
+    // Assign explicit partial-overlap layout: a=[0..3), s=[2], y=[1..4).
+    m.val_offset.resize(m.types.size(), 0);
+    m.storage_of.resize(m.types.size());
+    for (uint32_t i = 0; i < (uint32_t)m.types.size(); ++i) m.storage_of[i] = i;
+    m.val_offset[a.v] = 0;
+    m.val_offset[s.v] = 2;
+    m.val_offset[y.v] = 1;
+    m.n_vals = 4;
+    AdResult ad;
+    ad.fwd_fn = fn;
+    InterpRunner r_vm(m, ad, fn);
+    InterpRunner r_ref(m, ad, fn);
+    r_vm.set_use_reference_interp(false);
+    r_ref.set_use_reference_interp(true);
+    const double pt[4] = {1.0, 2.0, 3.0, 5.0};
+    const double lp_vm = r_vm.forward_double(pt);
+    const double lp_ref = r_ref.forward_double(pt);
+    expect_true("vm_partial_overlap lp bits", same_bits(lp_vm, lp_ref));
+    for (int k = 0; k < 4; ++k)
+      expect_true("vm_partial_overlap vals[" + std::to_string(k) + "]",
+                  same_bits(r_vm.frame().vals[k], r_ref.frame().vals[k]));
+
+    // 9b. Multi-output TapePopF64 and TapeReadF64 underflow atomicity:
+    // 2 outputs (vec(2) + scalar = 3 elems total) with only 1 elem on tape.
+    for (bool is_read : {false, true}) {
+      Module tm;
+      Builder tb(tm);
+      const uint32_t tfn = tb.begin_function(FunctionRole::Bwd);
+      ValueId o0 = tb.new_value(Type::vec(2));
+      ValueId o1 = tb.new_value(Type::scalar());
+      tb.emit(is_read ? OpKind::TapeReadF64 : OpKind::TapePopF64, 0, {},
+              {o0, o1});
+      layout_values(tm);
+      AdResult tad;
+      tad.fwd_fn = tfn;
+      tad.bwd_fn = tfn;
+      InterpRunner t_vm(tm, tad, tfn);
+      InterpRunner t_ref(tm, tad, tfn);
+      t_vm.set_use_reference_interp(false);
+      t_ref.set_use_reference_interp(true);
+      const auto run_underflow = [&](InterpRunner& r, const std::string& tag) {
+        const double sentinel = -123.5;
+        for (int64_t k = 0; k < tm.n_vals; ++k) r.frame().vals[k] = sentinel;
+        r.frame().tape.reset();
+        const double one = 42.0;
+        r.frame().tape.push_f64(&one, 1);
+        r.frame().tape.rewind_cursors();
+        r.frame().reverse_ready = true;
+        std::string err;
+        try {
+          double g = 0.0;
+          r.backward(&g);
+        } catch (const std::logic_error& e) {
+          err = e.what();
+        }
+        expect_true(tag + " threw underflow",
+                    err.find("f64 tape underflow") != std::string::npos);
+        expect_eq(tag + " f64_top unchanged", r.frame().tape.f64_top,
+                  (int64_t)1);
+        expect_eq(tag + " f64_cursor unchanged", r.frame().tape.f64_cursor,
+                  (int64_t)1);
+        for (int64_t k = 0; k < tm.n_vals; ++k)
+          expect_true(tag + " out[" + std::to_string(k) + "] unmutated",
+                      same_bits(r.frame().vals[k], sentinel));
+        return err;
+      };
+      const std::string tag =
+          is_read ? "vm_tape_read_underflow" : "vm_tape_pop_underflow";
+      const std::string e_vm = run_underflow(t_vm, tag + "_vm");
+      const std::string e_ref = run_underflow(t_ref, tag + "_ref");
+      expect_true(tag + " msg parity", e_vm == e_ref);
+    }
+  }
 }
 
 int main() {
