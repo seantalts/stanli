@@ -13504,7 +13504,8 @@ void test_trackb_compiler_perf() {
       Prog pbig = make_pois({1000000, 1000000}, /*scalar_lam=*/true);
       auto cbig = compile(pbig);
       const Outcome r = evaluate(*cbig, {1000000.0});
-      const double ref = 2.0 * stan::math::poisson_lpmf(1000000, 1000000.0);
+      const double ref = 2.0 * (1000000.0 * std::log(1000000.0) - 1000000.0 -
+                                std::lgamma(1000001.0));
       expect_true(
           "poisson_lpmf y=1e6 lam=1e6 lane-level cancellation",
           !r.threw && std::abs(r.lp - ref) <= 1e-11 && r.grad[0] == 0.0);
@@ -13533,8 +13534,9 @@ void test_trackb_compiler_perf() {
       });
       auto ccomp = compile(pcomp);
       const Outcome r = evaluate(*ccomp, {1000000.0, 1e-10});
-      const double ref =
-          stan::math::poisson_lpmf(1000000, 1000000.0) - 999.0 * 1e-10;
+      const double ref = (1000000.0 * std::log(1000000.0) - 1000000.0 -
+                          std::lgamma(1000001.0)) -
+                         999.0 * 1e-10;
       expect_true("poisson_lpmf compensated sum preserves tiny middle rates",
                   !r.threw && std::abs(r.lp - ref) <= 1e-12);
     }
