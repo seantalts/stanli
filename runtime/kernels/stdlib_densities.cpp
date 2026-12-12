@@ -75,11 +75,13 @@ void density_fwd<normal_lpdf_family>(KernelCtx& ctx) {
         double* s1 = grad ? ctx.scratch + N : nullptr;
         double* s2 = grad ? ctx.scratch + 2 * N : nullptr;
         double* conn = grad ? ctx.scratch + 3 * N : nullptr;
+        const bool add_base = !mode.propto || keep_log_sigma;
         for (int64_t i = 0; i < N; ++i) {
           const double yi = ylen == 1 ? yptr[0] : yptr[i];
           const double mi = mlen == 1 ? mptr[0] : mptr[i];
           const double d = (yi - mi) / sigma;
-          out[i] = (keep_quad ? (-0.5 * (d * d)) : 0.0) + base;
+          const double q = keep_quad ? (-0.5 * (d * d)) : 0.0;
+          out[i] = add_base ? (q + base) : q;
           if (grad) {
             const double g_mu = d / sigma;
             s0[i] = (act & 1u) ? (0.0 - g_mu) : 0.0;

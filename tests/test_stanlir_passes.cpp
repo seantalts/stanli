@@ -13036,55 +13036,98 @@ void test_grad_densities_codex_r1() {
 }
 
 void test_trackb_compiler_perf() {
-  // 1. Scalar-sum !propto discrete LPMF constant normalizing-term hoisting
-  //    (OP_POISSON_LPMF returning a scalar value, not directly consumed by
-  //    TargetAdd) rewrites to propto=true + Const(-sum(lgamma(y+1))) + Add and
-  //    matches unoptimized value/gradient/throw semantics including OOS & edge
-  //    cases.
+  // 1. Vectorized poisson_lpmf fast path handles both propto and !propto with
+  //    per-lane lgamma lookup, compensated reduction, and exact y / lam - 1.0
+  //    partials: verify parity on normal, OOS, negative, large-y cancellation,
+  //    exact 49/49 - 1 == 0.0 gradient, and compensated tiny-rate sums.
   {
-    const std::vector<int32_t> y_vals = {0, 1, 2, 4, 0, 3, 5, 2};
-    auto make_pois = [&](const std::vector<int32_t>& ys) {
+    auto make_pois = [&](const std::vector<int32_t>& ys, bool scalar_lam) {
       return build([&](Builder& b) {
-        ValueId th = b.param(Type::vec(2));
-        ValueId e = b.extract(th, {i32(b, 0)});
-        ValueId l = b.extract(th, {i32(b, 1)});
-        std::vector<ValueId> lanes = {e, e, e, e, l, l, l, l};
-        ValueId rate = b.concat(lanes);
+        const int n = (int)ys.size();
+        ValueId rate{};
+        if (scalar_lam) {
+          rate = b.param(Type::scalar());
+        } else {
+          ValueId th = b.param(Type::vec(2));
+          ValueId e = b.extract(th, {i32(b, 0)});
+          ValueId l = b.extract(th, {i32(b, 1)});
+          std::vector<ValueId> lanes((size_t)n);
+          for (int i = 0; i < n; ++i) lanes[(size_t)i] = (i < n / 2) ? e : l;
+          rate = b.concat(lanes);
+        }
         KernelSite site;
         if (!bind_kernel_site(OP_POISSON_LPMF,
-                              DensityMode{1, false, false}.byte(), {8}, 1, ys,
-                              nullptr, &site))
+                              DensityMode{1, false, false}.byte(),
+                              {scalar_lam ? 1 : n}, 1, ys, nullptr, &site))
           throw std::runtime_error("no poisson_lpmf kernel");
         site.adjoint_mask = 1;
         ValueId lp = b.call_kernel(b.add_site(std::move(site)), {rate},
                                    {Type::scalar()})[0];
-        b.target_add(b.binary(BinaryOp::Add, lp, b.constant(1.5)));
+        b.target_add(lp);
       });
     };
-    Prog unopt = make_pois(y_vals);
-    Prog opt = unopt;
-    PassOptions po;
-    pass_inline_stdlib_densities(opt.m, opt.fn, po);
-    bool found_propto = false;
-    for (OpId oi : opt.m.region(opt.m.functions[opt.fn].body).ops) {
-      const ir::Op op = opt.m.op(oi);
-      if (op.kind == OpKind::CallKernel &&
-          opt.m.site(op.site_id()).opcode == OP_POISSON_LPMF) {
-        const DensityMode dm =
-            DensityMode::of(opt.m.site(op.site_id()).variant);
-        found_propto = dm.propto && !dm.elementwise;
-      }
-    }
-    expect_true("scalar-sum poisson_lpmf hoisted to propto=true", found_propto);
-    check_parity("scalar-sum poisson_lpmf normal/oos/throw", unopt, opt,
+    const std::vector<int32_t> y_vals = {0, 1, 2, 4, 0, 3, 5, 2};
+    Prog p = make_pois(y_vals, /*scalar_lam=*/false);
+    Prog opt = p;
+    run_stanlir_passes(opt.m, opt.fn);
+    check_parity("vectorized poisson_lpmf normal/oos/throw", p, opt,
                  {{1.2, 3.5}, {0.5, 0.5}, {0.0, 2.0}, {-1.0, 2.0}}, 1e-12);
 
-    // Negative integer count must NOT hoist and must still reject identically.
-    Prog neg_y = make_pois({0, -1, 2, 4, 0, 3, 5, 2});
-    Prog neg_y_opt = neg_y;
-    pass_inline_stdlib_densities(neg_y_opt.m, neg_y_opt.fn, po);
-    check_parity("scalar-sum poisson_lpmf negative y rejects", neg_y, neg_y_opt,
-                 {{1.2, 3.5}});
+    // Exact y/lam - 1 == 0.0 at y=[49,49], lam=49.
+    {
+      Prog p49 = make_pois({49, 49}, /*scalar_lam=*/true);
+      auto c49 = compile(p49);
+      const Outcome r = evaluate(*c49, {49.0});
+      expect_true("poisson_lpmf y=[49,49] lam=49 exact zero grad",
+                  !r.threw && r.grad[0] == 0.0);
+    }
+
+    // Large-y cancellation at y=[1e6, 1e6], lam=[1e6, 1e6]: lp must stay
+    // accurate near -2 * 0.5 * log(2*pi*1e6) ~= -15.667, not lose 10+ digits.
+    {
+      Prog pbig = make_pois({1000000, 1000000}, /*scalar_lam=*/true);
+      auto cbig = compile(pbig);
+      const Outcome r = evaluate(*cbig, {1000000.0});
+      const double ref = 2.0 * stan::math::poisson_lpmf(1000000, 1000000.0);
+      expect_true(
+          "poisson_lpmf y=1e6 lam=1e6 lane-level cancellation",
+          !r.threw && std::abs(r.lp - ref) <= 1e-11 && r.grad[0] == 0.0);
+    }
+
+    // Compensated reduction across 64-lane blocks: large first term plus many
+    // tiny terms must not lose the tiny terms.
+    {
+      std::vector<int32_t> y_comp(1000, 0);
+      y_comp[0] = 1000000;
+      Prog pcomp = build([&](Builder& b) {
+        ValueId th = b.param(Type::vec(2));
+        ValueId big = b.extract(th, {i32(b, 0)});
+        ValueId tiny = b.extract(th, {i32(b, 1)});
+        std::vector<ValueId> lanes(1000, tiny);
+        lanes[0] = big;
+        ValueId rate = b.concat(lanes);
+        KernelSite site;
+        if (!bind_kernel_site(OP_POISSON_LPMF,
+                              DensityMode{1, false, false}.byte(), {1000}, 1,
+                              y_comp, nullptr, &site))
+          throw std::runtime_error("no poisson_lpmf kernel");
+        site.adjoint_mask = 1;
+        b.target_add(b.call_kernel(b.add_site(std::move(site)), {rate},
+                                   {Type::scalar()})[0]);
+      });
+      auto ccomp = compile(pcomp);
+      const Outcome r = evaluate(*ccomp, {1000000.0, 1e-10});
+      const double ref =
+          stan::math::poisson_lpmf(1000000, 1000000.0) - 999.0 * 1e-10;
+      expect_true("poisson_lpmf compensated sum preserves tiny middle rates",
+                  !r.threw && std::abs(r.lp - ref) <= 1e-12);
+    }
+
+    // Negative integer count must still reject identically.
+    Prog neg_y = make_pois({0, -1, 2, 4, 0, 3, 5, 2}, /*scalar_lam=*/false);
+    auto cneg = compile(neg_y);
+    expect_true("poisson_lpmf negative y rejects",
+                evaluate(*cneg, {1.2, 3.5}).threw);
   }
 
   // 2. Elementwise log_mix (scalar/broadcast theta) + elementwise scalar-sigma
@@ -13141,7 +13184,9 @@ void test_trackb_compiler_perf() {
   }
 
   // 3. pass_fuse_elementwise_into_loops fuses multi-use BinaryOp::Div across a
-  //    check loop and a body loop, eliminating the top-level vector division.
+  //    check loop and a body loop when the denominator is statically proven
+  //    strictly non-zero, and refuses when the denominator may be zero so
+  //    partial-lane loops preserve 0/0 = NaN singular pullbacks.
   {
     const int N = 16;
     std::vector<double> a_data((size_t)N), d_data((size_t)N);
@@ -13150,7 +13195,8 @@ void test_trackb_compiler_perf() {
       d_data[(size_t)i] = 0.25 * (i + 1);
     }
     Prog before = build([&](Builder& b) {
-      ValueId k = b.param(Type::scalar());
+      ValueId raw_k = b.param(Type::scalar());
+      ValueId k = b.unary(UnaryOp::Exp, raw_k);  // >= 0.0 -> 1 + k*d >= 1 > 0
       ValueId av = b.constant_vec(a_data);
       ValueId dv = b.constant_vec(d_data);
       ValueId kv = b.broadcast(k, Type::vec(N));
@@ -13184,13 +13230,42 @@ void test_trackb_compiler_perf() {
     Prog after = before;
     PassOptions po;
     const int fused = pass_fuse_elementwise_into_loops(after.m, after.fn, po);
-    expect_true("multi-use Div fused into check+body loops", fused > 0);
+    expect_true("multi-use Div with proven nonzero denom fused", fused > 0);
     expect_count("top-level vector Div eliminated",
                  count_in(after.m, after.m.functions[after.fn].body,
                           OpKind::Binary, (int)BinaryOp::Div, /*nested=*/false),
                  0);
     check_parity("multi-use Div loop fusion parity", before, after,
-                 {{0.5}, {2.0}, {0.0}}, 1e-12);
+                 {{0.5}, {-1.0}, {0.0}}, 1e-12);
+
+    // Negative control: active 4-lane a / [1, 1, 0, 0] with partial 2-lane
+    // loop extracts must NOT fuse, preserving 0/0 = NaN adjoints on lanes 2-3.
+    Prog partial = build([&](Builder& b) {
+      ValueId a = b.param(Type::vec(4));
+      ValueId den = b.constant_vec({1.0, 1.0, 0.0, 0.0});
+      ValueId q = b.binary(BinaryOp::Div, a, den);
+      b.for_loop(
+          i32(b, 0), i32(b, 1), {},
+          [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+            b.target_add(b.extract(q, {iv}));
+            return {};
+          });
+    });
+    Prog partial_after = partial;
+    pass_fuse_elementwise_into_loops(partial_after.m, partial_after.fn, po);
+    expect_count("partial-lane Div with zero denom NOT fused",
+                 count_in(partial_after.m,
+                          partial_after.m.functions[partial_after.fn].body,
+                          OpKind::Binary, (int)BinaryOp::Div, /*nested=*/false),
+                 1);
+    auto c0 = compile(partial);
+    auto c1 = compile(partial_after);
+    const Outcome r0 = evaluate(*c0, {1.0, 2.0, 3.0, 4.0});
+    const Outcome r1 = evaluate(*c1, {1.0, 2.0, 3.0, 4.0});
+    expect_true("partial-lane Div preserves NaN adjoint on zero-denom lanes",
+                !r0.threw && !r1.threw && std::isnan(r0.grad[2]) &&
+                    std::isnan(r1.grad[2]) && std::isnan(r0.grad[3]) &&
+                    std::isnan(r1.grad[3]));
   }
 }
 

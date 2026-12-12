@@ -1060,6 +1060,12 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       case UnaryOp::Neg:
         return prove_bound_at(m, I, at_oi, a, !is_lower, -bound, strict,
                               depth + 1);
+      case UnaryOp::Table:
+        if (op.aux == OP_PHI_APPROX || op.aux == OP_PHI) {
+          return (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||
+                 (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
+        }
+        return false;
       default:
         return false;
     }
@@ -1146,6 +1152,22 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       }
       return false;
     }
+  }
+  if (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::Fma &&
+      op.n_in == 3 && (op.aux & (kFmaNegProduct | kFmaNegAddend)) == 0) {
+    // a * b + c with a, b same sign (so a * b >= 0) and c >= bound (or >).
+    const ValueId a = m.in(op, 0), b = m.in(op, 1), c = m.in(op, 2);
+    if (is_lower) {
+      const bool ab_nonneg =
+          (prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
+           prove_bound_at(m, I, at_oi, b, true, 0.0, false, depth + 1)) ||
+          (prove_bound_at(m, I, at_oi, a, false, 0.0, false, depth + 1) &&
+           prove_bound_at(m, I, at_oi, b, false, 0.0, false, depth + 1));
+      if (ab_nonneg &&
+          prove_bound_at(m, I, at_oi, c, true, bound, strict, depth + 1))
+        return true;
+    }
+    return false;
   }
   if (op.kind == OpKind::Binary && op.n_in == 2) {
     const ValueId a = m.in(op, 0), b = m.in(op, 1);
@@ -4277,7 +4299,7 @@ class Licm {
   bool can_hoist(OpId li, const Op& op,
                  const std::unordered_set<uint32_t>& inside, bool barrier,
                  bool reject_barrier) const {
-    bool throws = (op.flags & kMayThrow) != 0;
+    bool throws = (op.flags & (kMayThrow | kKeepUnread)) != 0;
     // stan::math::lbeta always throws on negative inputs even after
     // prove_no_throw clears kMayThrow using an in-loop guard. Do not hoist
     // Lbeta past a barrier (an in-loop guard or a potentially empty loop)
@@ -17505,39 +17527,28 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                  (op.flags & (kEffect | kKeepUnread)) == 0 && op.n_out == 1 &&
                  op.n_regions == 0) {
         // Hoist compile-time constant integer normalizing terms (lchoose /
-        // -lgamma(y+1)) out of !propto discrete LPMF calls (both elementwise
-        // vector calls and value-returning scalar-sum calls) into a Const +
-        // propto CallKernel + Add, avoiding redundant per-eval lgamma calls.
+        // -lgamma(y+1)) out of elementwise !propto discrete LPMF calls into a
+        // Const vector + propto CallKernel + Add, avoiding redundant per-eval
+        // lgamma calls without any runtime cache sidecar.
         const KernelSite site = m.site(op.site_id());
         const DensityMode mode = DensityMode::of(site.variant);
         const ValueId old_out = m.out(op, 0);
         const Type out_t = m.type(old_out);
-        if (!mode.propto && mode.active != 0 && !site.stateful &&
-            site.make_state == nullptr && site.dyn_lengths == 0 &&
-            site.dyn_extent_in < 0 && out_t.size_class == SizeClass::Static &&
-            out_t.elem == Elem::F64 &&
-            (mode.elementwise ? out_t.size() > 1 : out_t.size() == 1) &&
+        if (mode.elementwise && !mode.propto && mode.active != 0 &&
+            !site.stateful && site.make_state == nullptr &&
+            site.dyn_lengths == 0 && site.dyn_extent_in < 0 &&
+            out_t.size_class == SizeClass::Static && out_t.elem == Elem::F64 &&
+            out_t.size() > 1 &&
             (site.opcode == OP_BINOMIAL_LOGIT_LPMF ||
              site.opcode == OP_BINOMIAL_LPMF ||
              site.opcode == OP_POISSON_LPMF ||
              site.opcode == OP_POISSON_LOG_LPMF)) {
-          int64_t len = mode.elementwise ? out_t.size() : 1;
-          if (!mode.elementwise) {
-            for (int k = 0; k < op.n_in; ++k) {
-              const Type& it = m.type(m.in(op, k));
-              if (it.size_class != SizeClass::Static) {
-                len = 0;
-                break;
-              }
-              if (it.size() > len) len = it.size();
-            }
-          }
-          bool ok = len > 1;
+          const int64_t len = out_t.size();
+          std::vector<double> c((size_t)len, 0.0);
+          bool ok = true;
           bool all_zero = true;
-          std::vector<double> c(mode.elementwise && ok ? (size_t)len : 0u, 0.0);
-          double c_sum = 0.0;
-          if (ok && (site.opcode == OP_BINOMIAL_LOGIT_LPMF ||
-                     site.opcode == OP_BINOMIAL_LPMF)) {
+          if (site.opcode == OP_BINOMIAL_LOGIT_LPMF ||
+              site.opcode == OP_BINOMIAL_LPMF) {
             IntGroups groups;
             if (!try_int_groups(site.idata.data(), (int64_t)site.idata.size(),
                                 2, &groups)) {
@@ -17557,18 +17568,14 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                     break;
                   }
                   if (nv > 0 && nv < Nv) {
-                    const double term = stanli::binomial_coefficient_log_f64(
+                    c[(size_t)k] = stanli::binomial_coefficient_log_f64(
                         (double)Nv, (double)nv);
-                    if (mode.elementwise)
-                      c[(size_t)k] = term;
-                    else
-                      c_sum += term;
                     all_zero = false;
                   }
                 }
               }
             }
-          } else if (ok) {
+          } else {
             const int64_t ilen = (int64_t)site.idata.size();
             if (ilen != 1 && ilen != len) {
               ok = false;
@@ -17580,11 +17587,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                   break;
                 }
                 if (yv > 1) {
-                  const double term = -std::lgamma((double)yv + 1.0);
-                  if (mode.elementwise)
-                    c[(size_t)k] = term;
-                  else
-                    c_sum += term;
+                  c[(size_t)k] = -std::lgamma((double)yv + 1.0);
                   all_zero = false;
                 }
               }
@@ -17593,8 +17596,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
           if (ok) {
             b.set_region(r);
             KernelSite psite = site;
-            psite.variant =
-                DensityMode{mode.active, mode.elementwise, true}.byte();
+            psite.variant = DensityMode{mode.active, true, true}.byte();
             const uint32_t psid = b.add_site(std::move(psite));
             const vector<ValueId> ins = ins_of(m, op);
             if (all_zero) {
@@ -17604,8 +17606,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
               const ValueId lp_p =
                   b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
                           ins, out_t, psid, op.law, op.flags);
-              const ValueId c_val =
-                  mode.elementwise ? b.constant_vec(c) : b.constant(c_sum);
+              const ValueId c_val = b.constant_vec(c);
               b.emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {c_val, lp_p},
                      {old_out});
             }
@@ -18410,8 +18411,8 @@ bool is_pure_elementwise_producer(const Module& m, const FnInfo& I,
   OpKind ek;
   uint16_t es;
   if (try_elementwise_kernel_op(m, I, op, &ek, &es)) return true;
-  if ((op.flags & (kEffect | kMayThrow)) != 0 || op.n_regions != 0 ||
-      op.n_out != 1 || calls_checked_math(op))
+  if ((op.flags & (kEffect | kMayThrow | kKeepUnread)) != 0 ||
+      op.n_regions != 0 || op.n_out != 1 || calls_checked_math(op))
     return false;
   switch (op.kind) {
     case OpKind::Unary:
@@ -18514,7 +18515,24 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
 
       const uint32_t n_uses = I.n_uses(vec);
       if (n_uses == 0) continue;
-      if (n_uses > 1) {
+      const bool is_div =
+          prod.kind == OpKind::Binary && (BinaryOp)prod.sub == BinaryOp::Div;
+      if (is_div) {
+        // Never duplicate Div widely (cap at 2 uses, e.g. check + body loop).
+        // When active, require a statically proven strictly non-zero
+        // denominator so fusing into partial-lane loops cannot drop 0/0 = NaN
+        // singular pullbacks on unextracted lanes.
+        if (n_uses > 2) continue;
+        if (I.act(vec)) {
+          const ValueId den = m.in(prod, 1);
+          const bool nonzero =
+              prove_bound_at(m, I, prod_oi, den, /*is_lower=*/true, 0.0,
+                             /*strict=*/true) ||
+              prove_bound_at(m, I, prod_oi, den, /*is_lower=*/false, 0.0,
+                             /*strict=*/true);
+          if (!nonzero) continue;
+        }
+      } else if (n_uses > 1) {
         if (n_uses > kMaxCheapUses || !is_cheap_algebraic_producer(m, I, prod))
           continue;
       }
