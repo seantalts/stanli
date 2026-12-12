@@ -1,7 +1,8 @@
 // Differential verification fuzzer for StanLIR.
 //
 // Generates small, valid random StanLIR programs covering:
-//   - Scalar & vector arithmetic, transcendentals, broadcasting, Gather/Extract/
+//   - Scalar & vector arithmetic, transcendentals, broadcasting,
+//   Gather/Extract/
 //     Insert, Reduce::Sum / LogSumExp, and small-integer Pow;
 //   - Counted & nested For loops (including n_out == 0 kForBlock loops, carried
 //     accumulators, loop-invariant subexpressions, target-term folding, and
@@ -46,8 +47,10 @@
 #include <stanli/stanlir_verify.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -64,6 +67,11 @@
 
 using namespace stanli;
 using namespace stanli::ir;
+
+// Declared in stanlir_passes.cpp; run_model_passes calls it last.
+namespace stanli::ir {
+int pass_gather_kernels(Module& m, uint32_t fn_idx);
+}  // namespace stanli::ir
 
 namespace {
 
@@ -90,19 +98,19 @@ struct Rng {
     return lo + static_cast<int64_t>(next_u64() % span);
   }
 
-  bool coin(double p = 0.5) {
-    return uniform_real(0.0, 1.0) < p;
-  }
+  bool coin(double p = 0.5) { return uniform_real(0.0, 1.0) < p; }
 
   double uniform_real(double lo, double hi) {
     // 53-bit uniform in [0, 1).
-    const double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+    const double u =
+        static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
     return lo + u * (hi - lo);
   }
 
   template <typename T>
   const T& pick(const std::vector<T>& v) {
-    return v[static_cast<size_t>(uniform_int(0, static_cast<int64_t>(v.size()) - 1))];
+    return v[static_cast<size_t>(
+        uniform_int(0, static_cast<int64_t>(v.size()) - 1))];
   }
 };
 
@@ -121,10 +129,11 @@ void dump_region(const Module& m, RegionId r, int depth, std::string& out) {
   for (OpId oi : m.region(r).ops) {
     const ir::Op op = m.op(oi);
     out += std::string(static_cast<size_t>(depth) * 2, ' ') + "op" +
-           std::to_string(oi.v) + " kind=" + std::to_string(static_cast<int>(op.kind)) +
+           std::to_string(oi.v) +
+           " kind=" + std::to_string(static_cast<int>(op.kind)) +
            " sub=" + std::to_string(op.sub) + " law=" + std::to_string(op.law) +
-           " flags=" + std::to_string(op.flags) + " aux=" + std::to_string(op.aux) +
-           " in:";
+           " flags=" + std::to_string(op.flags) +
+           " aux=" + std::to_string(op.aux) + " in:";
     for (int k = 0; k < op.n_in; ++k)
       out += " v" + std::to_string(m.in(op, k).v);
     out += " out:";
@@ -133,7 +142,8 @@ void dump_region(const Module& m, RegionId r, int depth, std::string& out) {
     out += "\n";
     for (int k = 0; k < op.n_regions; ++k) {
       const Region& reg = m.region(op, k);
-      out += std::string(static_cast<size_t>(depth) * 2 + 2, ' ') + "region args:";
+      out +=
+          std::string(static_cast<size_t>(depth) * 2 + 2, ' ') + "region args:";
       for (ValueId a : reg.args) out += " v" + std::to_string(a.v);
       out += "\n";
       dump_region(m, op.region_id(k), depth + 2, out);
@@ -158,12 +168,38 @@ struct GeneratedCase {
   double opt_rtol = 1e-9;
 };
 
+enum class ThrowKind : uint8_t {
+  None,
+  Domain,
+  Internal,
+};
+
+ThrowKind classify_exception(const std::exception& e) {
+  if (dynamic_cast<const std::domain_error*>(&e) != nullptr)
+    return ThrowKind::Domain;
+  return ThrowKind::Internal;
+}
+
+const char* throw_kind_name(ThrowKind k) {
+  switch (k) {
+    case ThrowKind::None:
+      return "none";
+    case ThrowKind::Domain:
+      return "domain_error";
+    case ThrowKind::Internal:
+      return "internal_error";
+  }
+  return "?";
+}
+
 struct EvalOutcome {
   bool threw = false;
+  ThrowKind throw_kind = ThrowKind::None;
   std::string error;
   double lp = 0.0;
   std::vector<double> grad;
   bool threw_double = false;
+  ThrowKind throw_kind_double = ThrowKind::None;
   std::string error_double;
   double lp_double = 0.0;
 };
@@ -198,6 +234,7 @@ struct FuzzStats {
   int64_t fd_components_checked = 0;
   int64_t jit_compiles = 0;
   int64_t jit_fallbacks = 0;
+  int64_t jit_native_runs = 0;
   int64_t unopt_throws = 0;
   int64_t stdlib_inlined = 0;
   int64_t loops_partitioned = 0;
@@ -205,6 +242,7 @@ struct FuzzStats {
   int64_t target_terms_folded = 0;
   int64_t pow_int_lowered = 0;
   int64_t unary_hoisted = 0;
+  int64_t gather_kernels = 0;
   int64_t joint_ad_cases = 0;
 };
 
@@ -213,8 +251,7 @@ struct FuzzStats {
 
 void run_full_optimization_pipeline(Module& m, uint32_t fn,
                                     bool inline_all_vec_stdlib,
-                                    FuzzStats& stats,
-                                    bool verbose) {
+                                    FuzzStats& stats, bool verbose) {
   PassOptions opt;
   opt.inline_all_vec_stdlib = inline_all_vec_stdlib;
   int64_t hoist_table_bytes = 0;
@@ -268,10 +305,14 @@ void run_full_optimization_pipeline(Module& m, uint32_t fn,
   const int n_pow = pass_lower_pow_int(m, fn);
   stats.pow_int_lowered += n_pow;
   if (n_pow > 0) pass_dce_and_cleanup(m, fn);
+  const int n_gather = pass_gather_kernels(m, fn);
+  stats.gather_kernels += n_gather;
 
   if (verbose) {
-    std::printf("  passes: inlined=%d part=%d fused=%d fold=%d hoist=%d pow=%d\n",
-                n_inlined, n_part, n_fused, n_fold1, n_hoist, n_pow);
+    std::printf(
+        "  passes: inlined=%d part=%d fused=%d fold=%d hoist=%d pow=%d "
+        "gather=%d\n",
+        n_inlined, n_part, n_fused, n_fold1, n_hoist, n_pow, n_gather);
   }
 }
 
@@ -341,6 +382,9 @@ std::unique_ptr<CompiledProgram> compile_module(const Module& src, uint32_t fn,
     } else {
       cp->jit_fallback = code ? code->fallback() : "null";
       ++stats.jit_fallbacks;
+      err_out = std::string(tag) + ": JIT compile failed/fell back (" +
+                cp->jit_fallback + ")";
+      return nullptr;
     }
   }
   return cp;
@@ -359,6 +403,7 @@ EvalOutcome run_eval(InterpRunner& r, bool joint, const std::vector<double>& x,
     }
   } catch (const std::exception& e) {
     o.threw = true;
+    o.throw_kind = classify_exception(e);
     o.error = std::string(typeid(e).name()) + ": " + e.what();
   }
   if (run_double) {
@@ -366,6 +411,7 @@ EvalOutcome run_eval(InterpRunner& r, bool joint, const std::vector<double>& x,
       o.lp_double = r.forward_double(x.data());
     } catch (const std::exception& e) {
       o.threw_double = true;
+      o.throw_kind_double = classify_exception(e);
       o.error_double = std::string(typeid(e).name()) + ": " + e.what();
     }
   }
@@ -389,56 +435,52 @@ void add_param_bounds(GeneratedCase& gc, int64_t count, double lo, double hi,
 // domain/edge cases on boundary points).
 ValueId emit_random_unary(Builder& b, Rng& rng, ValueId x) {
   static const UnaryOp kOps[] = {
-      UnaryOp::Neg,      UnaryOp::Square,  UnaryOp::Fabs,     UnaryOp::Exp,
-      UnaryOp::Expm1,    UnaryOp::Log1pExp, UnaryOp::InvLogit, UnaryOp::Sin,
-      UnaryOp::Cos,      UnaryOp::Tanh,    UnaryOp::Erfc,     UnaryOp::Sqrt,
-      UnaryOp::Log,      UnaryOp::Log1p,   UnaryOp::Log1m,    UnaryOp::Lgamma,
+      UnaryOp::Neg,     UnaryOp::Square,   UnaryOp::Fabs,     UnaryOp::Exp,
+      UnaryOp::Expm1,   UnaryOp::Log1pExp, UnaryOp::InvLogit, UnaryOp::Sin,
+      UnaryOp::Cos,     UnaryOp::Tanh,     UnaryOp::Erfc,     UnaryOp::Sqrt,
+      UnaryOp::Log,     UnaryOp::Log1p,    UnaryOp::Log1m,    UnaryOp::Lgamma,
       UnaryOp::Digamma,
   };
-  const int idx = static_cast<int>(rng.uniform_int(0, static_cast<int64_t>(std::size(kOps)) - 1));
+  const int idx = static_cast<int>(
+      rng.uniform_int(0, static_cast<int64_t>(std::size(kOps)) - 1));
   const UnaryOp op = kOps[idx];
-  // For domain-restricted ops, optionally wrap x in a positive/bounded
-  // transform so smooth interior points stay finite while boundary inputs
-  // still reach singular domains.
+  // Keep domain-restricted unary ops well-defined on smooth interior points
+  // (while boundary inputs like NaN / +-Inf / extreme tails still hit edge
+  // domains) so unread ops cannot produce 0 * NaN on smooth interior points.
   if (op == UnaryOp::Log || op == UnaryOp::Sqrt || op == UnaryOp::Lgamma ||
       op == UnaryOp::Digamma) {
-    if (rng.coin(0.7)) {
-      ValueId pos = b.unary(UnaryOp::Log1pExp, x);
-      return b.unary(op, b.binary(BinaryOp::Add, pos,
-                                  b.module().type(x).rank == 0
-                                      ? b.constant(0.25)
-                                      : b.broadcast(b.constant(0.25),
-                                                    b.module().type(x))));
-    }
+    ValueId pos = b.unary(UnaryOp::Log1pExp, x);
+    return b.unary(
+        op, b.binary(BinaryOp::Add, pos,
+                     b.module().type(x).rank == 0
+                         ? b.constant(0.25)
+                         : b.broadcast(b.constant(0.25), b.module().type(x))));
   } else if (op == UnaryOp::Log1p) {
-    if (rng.coin(0.7)) {
-      ValueId pos = b.unary(UnaryOp::InvLogit, x);
-      return b.unary(op, pos);
-    }
+    ValueId pos = b.unary(UnaryOp::InvLogit, x);
+    return b.unary(op, pos);
   } else if (op == UnaryOp::Log1m) {
-    if (rng.coin(0.7)) {
-      ValueId scaled = b.binary(
-          BinaryOp::Mul, b.unary(UnaryOp::InvLogit, x),
-          b.module().type(x).rank == 0
-              ? b.constant(0.8)
-              : b.broadcast(b.constant(0.8), b.module().type(x)));
-      return b.unary(op, scaled);
-    }
+    ValueId scaled =
+        b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, x),
+                 b.module().type(x).rank == 0
+                     ? b.constant(0.8)
+                     : b.broadcast(b.constant(0.8), b.module().type(x)));
+    return b.unary(op, scaled);
   }
   return b.unary(op, x);
 }
 
 ValueId emit_random_binary(Builder& b, Rng& rng, ValueId a, ValueId c) {
   static const BinaryOp kOps[] = {
-      BinaryOp::Add,       BinaryOp::Sub,  BinaryOp::Mul,  BinaryOp::Div,
-      BinaryOp::Fmax,      BinaryOp::Fmin, BinaryOp::LogSumExp, BinaryOp::Pow,
+      BinaryOp::Add,  BinaryOp::Sub,  BinaryOp::Mul,       BinaryOp::Div,
+      BinaryOp::Fmax, BinaryOp::Fmin, BinaryOp::LogSumExp, BinaryOp::Pow,
   };
   const BinaryOp op =
       kOps[rng.uniform_int(0, static_cast<int64_t>(std::size(kOps)) - 1)];
   if (op == BinaryOp::Div && rng.coin(0.75)) {
     // Keep denominator away from 0 at smooth points.
     const Type t = b.module().type(c);
-    ValueId one = t.rank == 0 ? b.constant(1.0) : b.broadcast(b.constant(1.0), t);
+    ValueId one =
+        t.rank == 0 ? b.constant(1.0) : b.broadcast(b.constant(1.0), t);
     c = b.binary(BinaryOp::Add, b.unary(UnaryOp::Square, c), one);
   } else if (op == BinaryOp::Pow) {
     const Type t = b.module().type(a);
@@ -494,6 +536,26 @@ GeneratedCase gen_arith_vector_dag(Rng& rng, int max_ops) {
   vecs.push_back(d_vec);
   scalars.push_back(b.constant(rng.uniform_real(-1.5, 1.5)));
 
+  // Ensure small-integer vector Pow (pass_lower_pow_int) and repeated-index
+  // Unary(Gather(...)) (pass_hoist_unary_past_gather) are both exercised
+  // reliably in the default smoke run.
+  if (rng.coin(0.5)) {
+    ValueId base = b.binary(BinaryOp::Add, b.unary(UnaryOp::Log1pExp, vecs[0]),
+                            b.broadcast(b.constant(0.5), Type::vec(vec_len)));
+    const double exp_k = static_cast<double>(rng.uniform_int(2, 4));
+    std::vector<double> ev(static_cast<size_t>(vec_len), exp_k);
+    ValueId pw = b.binary(BinaryOp::Pow, base, b.constant_vec(ev));
+    vecs.push_back(pw);
+    b.target_add(b.reduce(ReduceOp::Sum, pw));
+  } else {
+    std::vector<int32_t> idx(static_cast<size_t>(vec_len));
+    for (int32_t k = 0; k < vec_len; ++k) idx[static_cast<size_t>(k)] = k % 2;
+    ValueId g = b.gather(vecs[0], b.constant_ivec(idx));
+    ValueId ug = b.unary(UnaryOp::Tanh, g);
+    vecs.push_back(ug);
+    b.target_add(b.reduce(ReduceOp::Sum, ug));
+  }
+
   const int n_ops = static_cast<int>(rng.uniform_int(6, std::max(8, max_ops)));
   for (int step = 0; step < n_ops; ++step) {
     const int choice = static_cast<int>(rng.uniform_int(0, 7));
@@ -523,7 +585,8 @@ GeneratedCase gen_arith_vector_dag(Rng& rng, int max_ops) {
     } else if (choice == 6) {
       // Gather with repeated indices (exercises pass_hoist_unary_past_gather).
       ValueId v = rng.pick(vecs);
-      const int32_t uniq = static_cast<int32_t>(rng.uniform_int(2, std::max<int32_t>(2, vec_len / 2)));
+      const int32_t uniq = static_cast<int32_t>(
+          rng.uniform_int(2, std::max<int32_t>(2, vec_len / 2)));
       std::vector<int32_t> idx;
       idx.reserve(static_cast<size_t>(vec_len));
       for (int32_t k = 0; k < vec_len; ++k) {
@@ -567,9 +630,12 @@ GeneratedCase gen_nested_loops(Rng& rng, int max_ops) {
 
   // Data pool: N doubles for d_vec, N doubles for weights, N ints (as doubles)
   // for data-cond.
-  for (int i = 0; i < N; ++i) gc.m.data_pool.push_back(rng.uniform_real(-1.5, 1.5));
-  for (int i = 0; i < N; ++i) gc.m.data_pool.push_back(rng.uniform_real(0.1, 2.0));
-  for (int i = 0; i < N; ++i) gc.m.data_pool.push_back(rng.coin(0.5) ? 1.0 : 0.0);
+  for (int i = 0; i < N; ++i)
+    gc.m.data_pool.push_back(rng.uniform_real(-1.5, 1.5));
+  for (int i = 0; i < N; ++i)
+    gc.m.data_pool.push_back(rng.uniform_real(0.1, 2.0));
+  for (int i = 0; i < N; ++i)
+    gc.m.data_pool.push_back(rng.coin(0.5) ? 1.0 : 0.0);
 
   Builder b(gc.m);
   gc.fn = b.begin_function(FunctionRole::LogProb);
@@ -587,7 +653,8 @@ GeneratedCase gen_nested_loops(Rng& rng, int max_ops) {
 
   // Single-use elementwise vector producer feeding a For loop
   // (targets pass_fuse_elementwise_into_loops).
-  ValueId scaled = b.binary(BinaryOp::Mul, p_vec, b.broadcast(p_a, Type::vec(N)));
+  ValueId scaled =
+      b.binary(BinaryOp::Mul, p_vec, b.broadcast(p_a, Type::vec(N)));
   ValueId shifted = b.binary(BinaryOp::Add, scaled, d_x);
   ValueId prod_vec = rng.coin(0.5) ? b.unary(UnaryOp::Tanh, shifted)
                                    : b.unary(UnaryOp::Log1pExp, shifted);
@@ -604,19 +671,20 @@ GeneratedCase gen_nested_loops(Rng& rng, int max_ops) {
                ValueId f_i = b.extract(d_flag, {iv});
                ValueId cond = b.cmp(CmpOp::Gt, f_i, b.constant(0.5));
                ValueId sel_inv = b.select(cond, inv1, inv2);
-               ValueId term = b.binary(BinaryOp::Add,
-                                       b.binary(BinaryOp::Mul, w_i, inv1),
-                                       sel_inv);
+               ValueId term = b.binary(
+                   BinaryOp::Add, b.binary(BinaryOp::Mul, w_i, inv1), sel_inv);
                term = b.binary(BinaryOp::Add, term,
                                b.binary(BinaryOp::Mul, v_i, b.constant(0.5)));
                if (rng.coin(0.5)) {
-                 term = b.binary(BinaryOp::Sub, term, b.unary(UnaryOp::Square, v_i));
+                 term = b.binary(BinaryOp::Sub, term,
+                                 b.unary(UnaryOp::Square, v_i));
                }
                b.target_add(term);
                return std::vector<ValueId>{};
              });
 
-  // Loop 2: Nested For loop with carried scalar accumulator and/or vector Insert.
+  // Loop 2: Nested For loop with carried scalar accumulator and/or vector
+  // Insert.
   if (rng.coin(0.8) && max_ops >= 10) {
     const bool carry_vec = rng.coin(0.5);
     std::vector<ValueId> init = {b.constant(0.0)};
@@ -736,40 +804,41 @@ GeneratedCase gen_conditionals_and_partition(Rng& rng, int /*max_ops*/) {
 
   // Data-partitioned For(0, N-1) loop with heavy transcendental in one arm
   // (directly exercises pass_partition_data_select_loops).
-  b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
-             [&](ValueId iv, const std::vector<ValueId>&) {
-               ValueId x_i = b.extract(p_vec, {iv});
-               ValueId d_i = b.extract(d_vals, {iv});
-               ValueId bit_i = b.extract(d_bits, {iv});
-               ValueId cond = b.cmp(CmpOp::Gt, bit_i, b.constant(0.5));
-               ValueId shifted = b.binary(BinaryOp::Add, x_i, p_s);
-               if (use_select) {
-                 ValueId t_arm = b.unary(UnaryOp::Log1pExp, shifted);
-                 ValueId f_arm = b.binary(BinaryOp::Mul,
-                                          b.unary(UnaryOp::Erfc, x_i), d_i);
-                 b.target_add(b.select(cond, t_arm, f_arm));
-               } else {
-                 auto res = b.if_else(
-                     cond,
-                     [&]() {
-                       ValueId pos = b.binary(BinaryOp::Add,
-                                              b.unary(UnaryOp::Log1pExp, shifted),
-                                              b.constant(0.5));
-                       return std::vector<ValueId>{b.unary(UnaryOp::Lgamma, pos)};
-                     },
-                     [&]() {
-                       return std::vector<ValueId>{
-                           b.binary(BinaryOp::Mul, shifted, d_i)};
-                     });
-                 b.target_add(res[0]);
-               }
-               return std::vector<ValueId>{};
-             });
+  b.for_loop(
+      b.constant_i32(0), b.constant_i32(N - 1), {},
+      [&](ValueId iv, const std::vector<ValueId>&) {
+        ValueId x_i = b.extract(p_vec, {iv});
+        ValueId d_i = b.extract(d_vals, {iv});
+        ValueId bit_i = b.extract(d_bits, {iv});
+        ValueId cond = b.cmp(CmpOp::Gt, bit_i, b.constant(0.5));
+        ValueId shifted = b.binary(BinaryOp::Add, x_i, p_s);
+        if (use_select) {
+          ValueId t_arm = b.unary(UnaryOp::Log1pExp, shifted);
+          ValueId f_arm =
+              b.binary(BinaryOp::Mul, b.unary(UnaryOp::Erfc, x_i), d_i);
+          b.target_add(b.select(cond, t_arm, f_arm));
+        } else {
+          auto res = b.if_else(
+              cond,
+              [&]() {
+                ValueId pos =
+                    b.binary(BinaryOp::Add, b.unary(UnaryOp::Log1pExp, shifted),
+                             b.constant(0.5));
+                return std::vector<ValueId>{b.unary(UnaryOp::Lgamma, pos)};
+              },
+              [&]() {
+                return std::vector<ValueId>{
+                    b.binary(BinaryOp::Mul, shifted, d_i)};
+              });
+          b.target_add(res[0]);
+        }
+        return std::vector<ValueId>{};
+      });
 
-  // Loop with loop-invariant data/param condition (exercises pass_unswitch_loops).
-  ValueId inv_cond =
-      rng.coin(0.5) ? b.cmp(CmpOp::Gt, d_flag, b.constant(0.5))
-                    : b.cmp(CmpOp::Ge, p_s, b.constant(0.0));
+  // Loop with loop-invariant data/param condition (exercises
+  // pass_unswitch_loops).
+  ValueId inv_cond = rng.coin(0.5) ? b.cmp(CmpOp::Gt, d_flag, b.constant(0.5))
+                                   : b.cmp(CmpOp::Ge, p_s, b.constant(0.0));
   auto loop_out = b.for_loop(
       b.constant_i32(0), b.constant_i32(5), {b.constant(0.0)},
       [&](ValueId iv, const std::vector<ValueId>& c) {
@@ -836,7 +905,11 @@ GeneratedCase gen_stdlib_densities(Rng& rng, int /*max_ops*/) {
         {"beta", OP_BETA_LPDF, 3, {0.15, 0.5, 0.5}, {0.85, 2.5, 2.5}},
         {"lognormal", OP_LOGNORMAL_LPDF, 3, {0.3, -1.0, 0.4}, {2.0, 1.0, 2.0}},
         {"cauchy", OP_CAUCHY_LPDF, 3, {-1.5, -1.0, 0.4}, {1.5, 1.0, 2.0}},
-        {"student_t", OP_STUDENT_T_LPDF, 4, {-1.5, 0.8, -1.0, 0.4}, {1.5, 4.0, 1.0, 2.0}},
+        {"student_t",
+         OP_STUDENT_T_LPDF,
+         4,
+         {-1.5, 0.8, -1.0, 0.4},
+         {1.5, 4.0, 1.0, 2.0}},
         {"weibull", OP_WEIBULL_LPDF, 3, {0.3, 0.5, 0.4}, {2.0, 2.5, 2.0}},
     };
     const ContFam& fam =
@@ -846,8 +919,8 @@ GeneratedCase gen_stdlib_densities(Rng& rng, int /*max_ops*/) {
                    (propto ? "_propto" : "");
 
     const uint8_t max_mask = static_cast<uint8_t>((1u << fam.arity) - 1u);
-    const uint8_t act_mask =
-        static_cast<uint8_t>(rng.uniform_int(1, static_cast<int64_t>(max_mask)));
+    const uint8_t act_mask = static_cast<uint8_t>(
+        rng.uniform_int(1, static_cast<int64_t>(max_mask)));
     const DensityMode mode{act_mask, false, propto};
 
     // Optionally feed an elementwise producer expression into arg 1 (e.g.
@@ -862,7 +935,8 @@ GeneratedCase gen_stdlib_densities(Rng& rng, int /*max_ops*/) {
       const bool act = mode.is_active(k);
       // Mix scalar-broadcast and vector arguments when vec_len > 1.
       const int32_t arg_len =
-          (vec_len > 1 && k > 0 && !producer_arg1 && rng.coin(0.4)) ? 1 : vec_len;
+          (vec_len > 1 && k > 0 && !producer_arg1 && rng.coin(0.4)) ? 1
+                                                                    : vec_len;
       const Type t = arg_len == 1 ? Type::scalar() : Type::vec(arg_len);
       if (k == 1 && producer_arg1) {
         const int64_t data_off = static_cast<int64_t>(gc.m.data_pool.size());
@@ -873,9 +947,10 @@ GeneratedCase gen_stdlib_densities(Rng& rng, int /*max_ops*/) {
         ValueId slope = b.param(Type::scalar(), true, true);
         add_param_bounds(gc, 1, -0.8, 0.8);
         add_param_bounds(gc, 1, -0.8, 0.8);
-        ValueId mu = b.binary(
-            BinaryOp::Add, b.broadcast(a, Type::vec(vec_len)),
-            b.binary(BinaryOp::Mul, b.broadcast(slope, Type::vec(vec_len)), x_d));
+        ValueId mu =
+            b.binary(BinaryOp::Add, b.broadcast(a, Type::vec(vec_len)),
+                     b.binary(BinaryOp::Mul,
+                              b.broadcast(slope, Type::vec(vec_len)), x_d));
         ins.push_back(mu);
         lens.push_back(vec_len);
       } else if (!act && rng.coin(0.6)) {
@@ -895,7 +970,8 @@ GeneratedCase gen_stdlib_densities(Rng& rng, int /*max_ops*/) {
 
     KernelSite site;
     if (!bind_kernel_site(fam.op, mode.byte(), lens, 1, {}, nullptr, &site)) {
-      throw std::logic_error(std::string("missing stdlib kernel for ") + fam.name);
+      throw std::logic_error(std::string("missing stdlib kernel for ") +
+                             fam.name);
     }
     site.adjoint_mask = mode.active;
     const uint32_t s = b.add_site(site);
@@ -957,7 +1033,8 @@ GeneratedCase gen_stdlib_densities(Rng& rng, int /*max_ops*/) {
     KernelSite site;
     if (!bind_kernel_site(fam.op, mode.byte(), {vec_len}, 1, idata, nullptr,
                           &site)) {
-      throw std::logic_error(std::string("missing LPMF kernel for ") + fam.name);
+      throw std::logic_error(std::string("missing LPMF kernel for ") +
+                             fam.name);
     }
     site.adjoint_mask = mode.active;
     const uint32_t s = b.add_site(site);
@@ -976,7 +1053,8 @@ GeneratedCase gen_while_scatter_dot(Rng& rng, int /*max_ops*/) {
   const int32_t run_n = static_cast<int32_t>(rng.uniform_int(3, N - 1));
   const int32_t run_start = static_cast<int32_t>(rng.uniform_int(0, N - run_n));
 
-  for (int i = 0; i < N; ++i) gc.m.data_pool.push_back(rng.uniform_real(-1.5, 1.5));
+  for (int i = 0; i < N; ++i)
+    gc.m.data_pool.push_back(rng.uniform_real(-1.5, 1.5));
 
   Builder b(gc.m);
   gc.fn = b.begin_function(FunctionRole::LogProb);
@@ -1004,8 +1082,7 @@ GeneratedCase gen_while_scatter_dot(Rng& rng, int /*max_ops*/) {
       },
       [&](const std::vector<ValueId>& fwd) {
         ValueId next_x = b.binary(BinaryOp::Mul, fwd[0], p_w);
-        ValueId next_step =
-            b.binary(BinaryOp::IAdd, fwd[1], b.constant_i32(1));
+        ValueId next_step = b.binary(BinaryOp::IAdd, fwd[1], b.constant_i32(1));
         return std::vector<ValueId>{next_x, next_step};
       });
   b.target_add(b.unary(UnaryOp::Square, w_out[0]));
@@ -1031,7 +1108,8 @@ GeneratedCase gen_while_scatter_dot(Rng& rng, int /*max_ops*/) {
 }
 
 GeneratedCase generate_case(uint64_t seed, int case_idx, int max_ops) {
-  Rng rng(seed ^ (static_cast<uint64_t>(case_idx + 1) * 0x9e3779b97f4a7c15ULL));
+  const uint64_t uid = static_cast<uint64_t>(case_idx) + 1ULL;
+  Rng rng(seed ^ (uid * 0x9e3779b97f4a7c15ULL));
   const int arch = case_idx % 5;
   GeneratedCase gc;
   switch (arch) {
@@ -1095,20 +1173,23 @@ std::vector<EvalPoint> make_eval_points(const GeneratedCase& gc, Rng& rng) {
   make_special("neg_zero", [&](size_t i) {
     return (i % 2 == 0) ? -0.0 : gc.smooth_lo[i] * 0.5 + gc.smooth_hi[i] * 0.5;
   });
+  const size_t nan_lane =
+      static_cast<size_t>(rng.uniform_int(0, static_cast<int64_t>(P) - 1));
   make_special("inject_nan", [&](size_t i) {
-    return (i == static_cast<size_t>(rng.uniform_int(0, static_cast<int64_t>(P) - 1)))
-               ? kNaN
-               : 0.5 * (gc.smooth_lo[i] + gc.smooth_hi[i]);
+    return (i == nan_lane) ? kNaN : 0.5 * (gc.smooth_lo[i] + gc.smooth_hi[i]);
   });
   make_special("pos_inf", [&](size_t i) {
-    return (i == 0 || i == P - 1) ? kInf : 0.5 * (gc.smooth_lo[i] + gc.smooth_hi[i]);
+    return (i == 0 || i == P - 1) ? kInf
+                                  : 0.5 * (gc.smooth_lo[i] + gc.smooth_hi[i]);
   });
   make_special("neg_inf", [&](size_t i) {
-    return (i == 0 || i == P - 1) ? -kInf : 0.5 * (gc.smooth_lo[i] + gc.smooth_hi[i]);
+    return (i == 0 || i == P - 1) ? -kInf
+                                  : 0.5 * (gc.smooth_lo[i] + gc.smooth_hi[i]);
   });
   make_special("extreme_tails", [&](size_t i) {
     static const double kTails[] = {40.0, -40.0, 1e-12, -1e-12, 1e12, -1e12};
-    return kTails[(i + static_cast<size_t>(rng.next_u64())) % std::size(kTails)];
+    return kTails[(i + static_cast<size_t>(rng.next_u64())) %
+                  std::size(kTails)];
   });
   return pts;
 }
@@ -1119,7 +1200,8 @@ std::vector<EvalPoint> make_eval_points(const GeneratedCase& gc, Rng& rng) {
 bool approx_equal(double a, double b, double rtol, double atol) {
   if (std::isnan(a) || std::isnan(b)) return std::isnan(a) && std::isnan(b);
   if (std::isinf(a) || std::isinf(b))
-    return std::isinf(a) && std::isinf(b) && (std::signbit(a) == std::signbit(b));
+    return std::isinf(a) && std::isinf(b) &&
+           (std::signbit(a) == std::signbit(b));
   const double diff = std::fabs(a - b);
   const double scale = std::max({1.0, std::fabs(a), std::fabs(b)});
   return diff <= std::max(atol, rtol * scale);
@@ -1141,7 +1223,14 @@ std::string format_vec(const std::vector<double>& v) {
 
 bool check_interp_vs_jit(const EvalOutcome& interp, const EvalOutcome& jit,
                          const std::string& label, std::string& reason) {
-  if (interp.threw != jit.threw) {
+  if (interp.throw_kind == ThrowKind::Internal ||
+      jit.throw_kind == ThrowKind::Internal) {
+    reason = label + ": unexpected internal exception (interp=" +
+             (interp.threw ? interp.error : "ok") +
+             ", jit=" + (jit.threw ? jit.error : "ok") + ")";
+    return false;
+  }
+  if (interp.threw != jit.threw || interp.throw_kind != jit.throw_kind) {
     reason = label + ": interp vs JIT throw mismatch (interp=" +
              (interp.threw ? interp.error : "ok") +
              ", jit=" + (jit.threw ? jit.error : "ok") + ")";
@@ -1150,11 +1239,12 @@ bool check_interp_vs_jit(const EvalOutcome& interp, const EvalOutcome& jit,
   if (interp.threw) return true;
   if (!same_bits_or_both_nan(interp.lp, jit.lp)) {
     char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "%s: interp vs JIT lp bit mismatch: interp=%.17g (0x%016" PRIx64
-                  ") vs jit=%.17g (0x%016" PRIx64 ")",
-                  label.c_str(), interp.lp, bits_u64(interp.lp), jit.lp,
-                  bits_u64(jit.lp));
+    std::snprintf(
+        buf, sizeof(buf),
+        "%s: interp vs JIT lp bit mismatch: interp=%.17g (0x%016" PRIx64
+        ") vs jit=%.17g (0x%016" PRIx64 ")",
+        label.c_str(), interp.lp, bits_u64(interp.lp), jit.lp,
+        bits_u64(jit.lp));
     reason = buf;
     return false;
   }
@@ -1176,21 +1266,50 @@ bool check_interp_vs_jit(const EvalOutcome& interp, const EvalOutcome& jit,
 bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
                         double rtol, const std::string& label,
                         std::string& reason) {
-  if (unopt.threw != opt.threw) {
-    reason = label + ": unopt vs opt throw mismatch (unopt=" +
+  if (unopt.throw_kind == ThrowKind::Internal ||
+      opt.throw_kind == ThrowKind::Internal) {
+    reason = label + ": unexpected internal AD exception (unopt=" +
              (unopt.threw ? unopt.error : "ok") +
              ", opt=" + (opt.threw ? opt.error : "ok") + ")";
     return false;
   }
-  if (unopt.threw_double != opt.threw_double) {
+  if (unopt.throw_kind_double == ThrowKind::Internal ||
+      opt.throw_kind_double == ThrowKind::Internal) {
+    reason = label + ": unexpected internal forward_double exception (unopt=" +
+             (unopt.threw_double ? unopt.error_double : "ok") +
+             ", opt=" + (opt.threw_double ? opt.error_double : "ok") + ")";
+    return false;
+  }
+  if (unopt.threw != opt.threw || unopt.throw_kind != opt.throw_kind) {
+    reason = label + ": unopt vs opt throw mismatch (unopt=[" +
+             throw_kind_name(unopt.throw_kind) + "] " +
+             (unopt.threw ? unopt.error : "ok") + ", opt=[" +
+             throw_kind_name(opt.throw_kind) + "] " +
+             (opt.threw ? opt.error : "ok") + ")";
+    return false;
+  }
+  if (unopt.threw_double != opt.threw_double ||
+      unopt.throw_kind_double != opt.throw_kind_double) {
     reason = label + ": unopt vs opt forward_double throw mismatch (unopt=" +
              (unopt.threw_double ? unopt.error_double : "ok") +
              ", opt=" + (opt.threw_double ? opt.error_double : "ok") + ")";
     return false;
   }
-  if (unopt.threw) return true;
 
   const double atol = 1e-10;
+  // Always compare forward_double outcomes independently even if AD threw.
+  if (!unopt.threw_double &&
+      !approx_equal(unopt.lp_double, opt.lp_double, rtol, atol)) {
+    char buf[256];
+    std::snprintf(
+        buf, sizeof(buf),
+        "%s: unopt vs opt lp_double mismatch: unopt=%.17g vs opt=%.17g",
+        label.c_str(), unopt.lp_double, opt.lp_double);
+    reason = buf;
+    return false;
+  }
+  if (unopt.threw) return true;
+
   if (!approx_equal(unopt.lp, opt.lp, rtol, atol)) {
     char buf[256];
     std::snprintf(buf, sizeof(buf),
@@ -1199,20 +1318,13 @@ bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
     reason = buf;
     return false;
   }
-  if (!unopt.threw_double && !approx_equal(unopt.lp_double, opt.lp_double, rtol, atol)) {
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "%s: unopt vs opt lp_double mismatch: unopt=%.17g vs opt=%.17g",
-                  label.c_str(), unopt.lp_double, opt.lp_double);
-    reason = buf;
-    return false;
-  }
   for (size_t k = 0; k < unopt.grad.size(); ++k) {
     if (!approx_equal(unopt.grad[k], opt.grad[k], rtol, atol)) {
       char buf[256];
-      std::snprintf(buf, sizeof(buf),
-                    "%s: unopt vs opt grad[%zu] mismatch: unopt=%.17g vs opt=%.17g",
-                    label.c_str(), k, unopt.grad[k], opt.grad[k]);
+      std::snprintf(
+          buf, sizeof(buf),
+          "%s: unopt vs opt grad[%zu] mismatch: unopt=%.17g vs opt=%.17g",
+          label.c_str(), k, unopt.grad[k], opt.grad[k]);
       reason = buf;
       return false;
     }
@@ -1221,8 +1333,8 @@ bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
 }
 
 // Central finite-difference check on smooth interior points.
-// Uses two step sizes (h and h/2) to confirm local smoothness (avoiding false
-// positives at kinks like fabs(0) or fmax ties) before asserting AD == FD.
+// Computes independent finite differences (at h and h/2) BEFORE checking AD's
+// finiteness, so a non-finite AD gradient at a smooth finite derivative fails.
 bool check_reverse_ad_vs_fd(InterpRunner& r, const EvalOutcome& ad_out,
                             const std::vector<double>& x,
                             const std::vector<uint8_t>& param_active,
@@ -1252,7 +1364,6 @@ bool check_reverse_ad_vs_fd(InterpRunner& r, const EvalOutcome& ad_out,
       }
       continue;
     }
-    if (!std::isfinite(ad_out.grad[k])) continue;
     const double h1 = 1e-6 * std::max(1.0, std::fabs(x[k]));
     const double h2 = 0.5 * h1;
 
@@ -1278,10 +1389,20 @@ bool check_reverse_ad_vs_fd(InterpRunner& r, const EvalOutcome& ad_out,
     if (std::fabs(fd1 - fd2) > 1e-4 * fd_scale) continue;
     const double f_mag = std::max({1.0, std::fabs(f_hi2), std::fabs(f_lo2)});
     const double roundoff = 1e-12 * f_mag / h2;
-    const double scale = std::max({1.0, std::fabs(ad_out.grad[k]), std::fabs(fd2)});
-    if (roundoff > 1e-5 * scale) continue;
+    if (roundoff > 1e-5 * fd_scale) continue;
 
     ++stats.fd_components_checked;
+    if (!std::isfinite(ad_out.grad[k])) {
+      char buf[256];
+      std::snprintf(buf, sizeof(buf),
+                    "%s: AD grad[%zu] is non-finite (%.17g) at smooth finite "
+                    "FD=%.17g (fd1=%.17g)",
+                    label.c_str(), k, ad_out.grad[k], fd2, fd1);
+      reason = buf;
+      return false;
+    }
+    const double scale =
+        std::max({1.0, std::fabs(ad_out.grad[k]), std::fabs(fd2)});
     const double err = std::fabs(ad_out.grad[k] - fd2);
     if (err > 1e-4 * scale) {
       char buf[256];
@@ -1358,8 +1479,26 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
                                "opt", err, stats);
   if (!opt_cp) return fail_case(err, nullptr, &opt_mod);
 
-  Rng pt_rng(cfg.seed ^ (static_cast<uint64_t>(case_idx + 1) * 0x517cc1b727220a95ULL));
+  const uint64_t pt_uid = static_cast<uint64_t>(case_idx) + 1ULL;
+  Rng pt_rng(cfg.seed ^ (pt_uid * 0x517cc1b727220a95ULL));
   const std::vector<EvalPoint> pts = make_eval_points(gc, pt_rng);
+
+  auto run_jit_checked = [&](CompiledProgram& cp, const std::vector<double>& x,
+                             const std::string& label, EvalOutcome& out) {
+    const int64_t before_jit = cp.jit_code->jit_runs();
+    const int64_t before_interp = cp.jit_code->interp_runs();
+    out = run_eval(*cp.jit_runner, cp.joint, x, false);
+    const int64_t delta_jit = cp.jit_code->jit_runs() - before_jit;
+    const int64_t delta_interp = cp.jit_code->interp_runs() - before_interp;
+    stats.jit_native_runs += delta_jit;
+    if (delta_jit <= 0 || delta_interp > 0) {
+      err = label + ": JIT arm did not execute natively (jit_runs+=" +
+            std::to_string(delta_jit) +
+            ", interp_runs+=" + std::to_string(delta_interp) + ")";
+      return false;
+    }
+    return true;
+  };
 
   for (const EvalPoint& pt : pts) {
     ++stats.total_evals;
@@ -1383,18 +1522,22 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
 
     // 2. Interpreter vs Cranelift JIT bit-identity on Unoptimized.
     if (unopt_cp->jit_compiled) {
-      const EvalOutcome unopt_jit =
-          run_eval(*unopt_cp->jit_runner, unopt_cp->joint, pt.x, false);
-      if (!check_interp_vs_jit(unopt_interp, unopt_jit,
-                               pt.label + " (unopt)", err)) {
+      EvalOutcome unopt_jit;
+      if (!run_jit_checked(*unopt_cp, pt.x, pt.label + " (unopt)", unopt_jit)) {
+        return fail_case(err, &pt, &opt_mod);
+      }
+      if (!check_interp_vs_jit(unopt_interp, unopt_jit, pt.label + " (unopt)",
+                               err)) {
         return fail_case(err, &pt, &opt_mod);
       }
     }
 
     // 3. Interpreter vs Cranelift JIT bit-identity on Optimized.
     if (opt_cp->jit_compiled) {
-      const EvalOutcome opt_jit =
-          run_eval(*opt_cp->jit_runner, opt_cp->joint, pt.x, false);
+      EvalOutcome opt_jit;
+      if (!run_jit_checked(*opt_cp, pt.x, pt.label + " (opt)", opt_jit)) {
+        return fail_case(err, &pt, &opt_mod);
+      }
       if (!check_interp_vs_jit(opt_interp, opt_jit, pt.label + " (opt)", err)) {
         return fail_case(err, &pt, &opt_mod);
       }
@@ -1428,6 +1571,39 @@ void print_usage() {
       "  --verbose     print per-case details and IR dumps on failure\n");
 }
 
+uint64_t parse_u64_arg(const char* flag, const char* raw) {
+  if (!raw || *raw == '\0' || *raw == '-') {
+    std::fprintf(stderr, "invalid unsigned integer for %s: '%s'\n", flag,
+                 raw ? raw : "");
+    std::exit(2);
+  }
+  errno = 0;
+  char* end = nullptr;
+  const unsigned long long v = std::strtoull(raw, &end, 10);
+  if (errno != 0 || end == raw || *end != '\0') {
+    std::fprintf(stderr, "invalid unsigned integer for %s: '%s'\n", flag, raw);
+    std::exit(2);
+  }
+  return static_cast<uint64_t>(v);
+}
+
+int parse_int_arg(const char* flag, const char* raw, int min_val, int max_val) {
+  if (!raw || *raw == '\0') {
+    std::fprintf(stderr, "invalid integer for %s: '%s'\n", flag,
+                 raw ? raw : "");
+    std::exit(2);
+  }
+  errno = 0;
+  char* end = nullptr;
+  const long long v = std::strtoll(raw, &end, 10);
+  if (errno != 0 || end == raw || *end != '\0' || v < min_val || v > max_val) {
+    std::fprintf(stderr, "invalid integer for %s: '%s' (expected %d..%d)\n",
+                 flag, raw, min_val, max_val);
+    std::exit(2);
+  }
+  return static_cast<int>(v);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1442,13 +1618,13 @@ int main(int argc, char** argv) {
       return argv[++i];
     };
     if (arg == "--seed") {
-      cfg.seed = std::strtoull(next_arg("--seed"), nullptr, 10);
+      cfg.seed = parse_u64_arg("--seed", next_arg("--seed"));
     } else if (arg == "--cases") {
-      cfg.cases = std::atoi(next_arg("--cases"));
+      cfg.cases = parse_int_arg("--cases", next_arg("--cases"), 1, INT_MAX);
     } else if (arg == "--case") {
-      cfg.single_case = std::atoi(next_arg("--case"));
+      cfg.single_case = parse_int_arg("--case", next_arg("--case"), 0, INT_MAX);
     } else if (arg == "--max-ops") {
-      cfg.max_ops = std::atoi(next_arg("--max-ops"));
+      cfg.max_ops = parse_int_arg("--max-ops", next_arg("--max-ops"), 4, 512);
     } else if (arg == "--no-jit") {
       cfg.enable_jit = false;
     } else if (arg == "--verbose") {
@@ -1474,22 +1650,49 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Non-vacuous pass & JIT coverage assertions for the default CI smoke run.
+  if (cfg.single_case < 0 && cfg.seed == 42 && cfg.cases >= 80) {
+    auto require_gt0 = [&](const char* what, int64_t n) {
+      if (n <= 0) {
+        ++failures;
+        std::printf("FAIL smoke coverage: %s fired %" PRId64
+                    " times (expected > 0)\n",
+                    what, n);
+      }
+    };
+    require_gt0("stdlib_inlined", stats.stdlib_inlined);
+    require_gt0("loops_partitioned", stats.loops_partitioned);
+    require_gt0("loops_fused", stats.loops_fused);
+    require_gt0("target_terms_folded", stats.target_terms_folded);
+    require_gt0("unary_hoisted", stats.unary_hoisted);
+    require_gt0("pow_int_lowered", stats.pow_int_lowered);
+    if (cfg.enable_jit && jit_available()) {
+      require_gt0("jit_compiles", stats.jit_compiles);
+      require_gt0("jit_native_runs", stats.jit_native_runs);
+    }
+  }
+
   const double elapsed =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
           .count();
-  std::printf(
-      "test_stanlir_fuzzer: seed=%" PRIu64 " cases=%d failed=%d evals=%" PRId64
-      " (smooth=%" PRId64 " boundary=%" PRId64 " throws=%" PRId64
-      ") fd_components=%" PRId64 " jit_compiled=%" PRId64
-      " jit_fallback=%" PRId64 " joint_ad=%" PRId64 " | passes: inlined=%" PRId64
-      " part=%" PRId64 " fused=%" PRId64 " folded=%" PRId64 " hoist=%" PRId64
-      " pow_int=%" PRId64 " | elapsed=%.2fs\n",
-      cfg.seed, stats.cases_run, stats.cases_failed, stats.total_evals,
-      stats.smooth_evals, stats.boundary_evals, stats.unopt_throws,
-      stats.fd_components_checked, stats.jit_compiles, stats.jit_fallbacks,
-      stats.joint_ad_cases, stats.stdlib_inlined, stats.loops_partitioned,
-      stats.loops_fused, stats.target_terms_folded, stats.unary_hoisted,
-      stats.pow_int_lowered, elapsed);
+  const char* jit_status = !cfg.enable_jit
+                               ? "disabled"
+                               : (jit_available() ? "active" : "unavailable");
+  std::printf("test_stanlir_fuzzer: seed=%" PRIu64
+              " cases=%d failed=%d evals=%" PRId64 " (smooth=%" PRId64
+              " boundary=%" PRId64 " throws=%" PRId64 ") fd_components=%" PRId64
+              " jit=%s (compiled=%" PRId64 " native_runs=%" PRId64
+              " fallback=%" PRId64 ") joint_ad=%" PRId64
+              " | passes: inlined=%" PRId64 " part=%" PRId64 " fused=%" PRId64
+              " folded=%" PRId64 " hoist=%" PRId64 " pow_int=%" PRId64
+              " gather=%" PRId64 " | elapsed=%.2fs\n",
+              cfg.seed, stats.cases_run, stats.cases_failed, stats.total_evals,
+              stats.smooth_evals, stats.boundary_evals, stats.unopt_throws,
+              stats.fd_components_checked, jit_status, stats.jit_compiles,
+              stats.jit_native_runs, stats.jit_fallbacks, stats.joint_ad_cases,
+              stats.stdlib_inlined, stats.loops_partitioned, stats.loops_fused,
+              stats.target_terms_folded, stats.unary_hoisted,
+              stats.pow_int_lowered, stats.gather_kernels, elapsed);
 
   return finish("test_stanlir_fuzzer");
 }
