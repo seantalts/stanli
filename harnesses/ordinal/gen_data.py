@@ -15,6 +15,11 @@ import random
 import statistics
 
 
+def upper_bound(y, k):
+    """The row for Y <= c with c at or above level y (Y > k - 1 at the top)."""
+    return (y, 0, -1) if y < k else (k - 1, 0, 1)
+
+
 def generate(n=1000, p=3, k=50, n_clusters=30, seed=807):
     rng = random.Random(seed)
     beta = [0.5, -0.3, 0.2, 0.1, -0.1][:p] + [0.0] * max(0, p - 5)
@@ -36,12 +41,18 @@ def generate(n=1000, p=3, k=50, n_clusters=30, seed=807):
         elif u < 0.9:  # interval of up to five levels around y
             a = max(1, y - rng.randrange(1, 4))
             b = min(k, y + rng.randrange(1, 4))
-            row = (a - 1, b, 1) if 1 < a and b < k else (
-                (b, 0, -1) if a == 1 else (a - 1, 0, 1))
+            if 1 < a and b < k:
+                row = (a - 1, b, 1)
+            elif a == 1 and b < k:  # Y <= b
+                row = (b, 0, -1)
+            elif a > 1:  # b == k: Y > a - 1
+                row = (a - 1, 0, 1)
+            else:  # every level (only for a small k): a bound instead
+                row = upper_bound(y, k)
         elif u < 0.95:  # Y > c for some c below y
             row = (y - 1, 0, 1) if y > 1 else (1, 0, -1)
         else:  # Y <= c for some c at or above y
-            row = (y, 0, -1) if y < k else (k - 1, 0, 1)
+            row = upper_bound(y, k)
         X.append(x)
         cluster.append(c + 1)
         lo.append(row[0])

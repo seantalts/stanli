@@ -1519,22 +1519,39 @@ void test_optimize_without_jacobian() {
     }
 
     // A whitening of the model (q = z / 2) whitens the program without the
-    // Jacobian too; the rows stay in the model's terms.
+    // Jacobian too; the rows stay in the model's terms. m has compiled that
+    // program and dropped its source, so the whitening takes the program;
+    // a fresh model's whitening takes the source and compiles it later.
     const std::vector<double> q_hat(3, 0.0), values(3, 2.0);
     const std::vector<int64_t> perm{0, 1, 2}, col_ptr{0, 1, 2, 3},
         row_idx{0, 1, 2};
-    char err[4096]{};
-    stanli_model* w =
-        stanli_model_whiten(m, q_hat.data(), 3, perm.data(), col_ptr.data(),
-                            row_idx.data(), values.data(), 3, err, sizeof err);
-    expect(std::string("jac_lower whitens: ") + err, w != nullptr);
-    if (w != nullptr) {
+    stanli_model* fresh = load("jac_lower");
+    for (stanli_model* inner : {m, fresh}) {
+      if (inner == nullptr) continue;
+      const std::string which = inner == m ? "compiled" : "fresh";
+      char err[4096]{};
+      stanli_model* w = stanli_model_whiten(inner, q_hat.data(), 3, perm.data(),
+                                            col_ptr.data(), row_idx.data(),
+                                            values.data(), 3, err, sizeof err);
+      expect("jac_lower (" + which + ") whitens: " + err, w != nullptr);
+      if (w == nullptr) continue;
       const OptimizeOut mle = optimize_with(w, 0);
-      expect("whitened jac_lower jacobian = 0 converges: " + mle.err,
+      expect("whitened jac_lower (" + which +
+                 ") jacobian = 0 converges: " + mle.err,
              mle.rc == 0);
-      expect_near("whitened jac_lower mle sigma", mle.values[0], 1.0, kAt);
-      expect_near("whitened jac_lower mle o[2]", mle.values[2], 1.0, kAt);
+      expect_near("whitened jac_lower (" + which + ") mle sigma", mle.values[0],
+                  1.0, kAt);
+      expect_near("whitened jac_lower (" + which + ") mle o[2]", mle.values[2],
+                  1.0, kAt);
       stanli_model_free(w);
+    }
+    // The fresh model still compiles its own program after its whitening
+    // did.
+    if (fresh != nullptr) {
+      const OptimizeOut mle = optimize_with(fresh, 0);
+      expect("fresh jac_lower jacobian = 0 converges: " + mle.err, mle.rc == 0);
+      expect_near("fresh jac_lower mle sigma", mle.values[0], 1.0, kAt);
+      stanli_model_free(fresh);
     }
     stanli_model_free(m);
   }
@@ -1583,8 +1600,11 @@ void test_optimize_without_jacobian() {
     const OptimizeOut map = optimize_with(m, 1);
     expect("jac_tdata converges: " + mle.err + map.err,
            mle.rc == 0 && map.rc == 0);
+    // Both rows read mu from the one write_array program, so comparing
+    // them proves nothing; s = exp(mu - 1) at the optimum without the
+    // Jacobian shows that the second compile drew the same mu.
     const double mu = map.values[1];
-    expect("jac_tdata draws mu", mu != 0 && mle.values[1] == mu);
+    expect("jac_tdata draws mu", mu != 0);
     expect_near("jac_tdata map s", map.values[0], std::exp(mu), kAt);
     expect_near("jac_tdata mle s", mle.values[0], std::exp(mu - 1), kAt);
     stanli_model_free(m);

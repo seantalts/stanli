@@ -1560,6 +1560,89 @@ def test_optimize_with_and_without_the_jacobian():
             == plain.optimize(seed=1).unconstrained).all()
 
 
+def test_jacobian_statements_under_a_parameter_branch():
+    # jacobian += through the shipped compiler, in a loop and under an if
+    # whose condition is a parameter, so the lowerer has to keep both
+    # branches. Each branch adds log(s) = u, so the optima are the ones of
+    # the gamma(3, 2) test above: s = 1 without the Jacobian, 3 / 2 with it.
+    m = stanli.Model(stan_code="""
+        parameters { real u; }
+        transformed parameters {
+          real<lower=0> s = exp(u);
+          for (k in 1:2) {
+            if (u > 0) jacobian += 0.5 * u;
+            else jacobian += 0.5 * log(s);
+          }
+        }
+        model { s ~ gamma(3, 2); }""")
+    mle = m.optimize(seed=4, jacobian=False)
+    assert abs(mle["s"] - 1) < 1e-3, mle["s"]
+    assert abs(mle.lp + 2) < 1e-6, mle.lp
+    lp, _ = m.log_prob_grad(mle.unconstrained)
+    assert abs((lp - mle.lp) - mle.unconstrained[0]) < 1e-12, (lp, mle.lp)
+    # Each branch on its own: lp - (2u - 2 exp(u)) is the Jacobian, u.
+    for u in (-1.0, 1.0):
+        lp, _ = m.log_prob_grad(np.array([u]))
+        assert abs(lp - (2 * u - 2 * math.exp(u)) - u) < 1e-12, (u, lp)
+    mode = m.optimize(seed=4)
+    assert abs(mode["s"] - 1.5) < 1e-3, mode["s"]
+    assert abs(mode.lp - (3 * math.log(1.5) - 3)) < 1e-6, mode.lp
+
+
+def test_target_without_the_jacobian():
+    # target() reads the Jacobian terms only when they are in. With them,
+    # target() = log(s) here, so lp = 4 log(s) - 2 s peaks at s = 2;
+    # without them it is 0 and lp = 2 log(s) - 2 s peaks at s = 1.
+    m = stanli.Model(stan_code="""
+        parameters { real<lower=0> s; }
+        model { real t = target(); s ~ gamma(3, 2); target += t; }""")
+    mle = m.optimize(seed=5, jacobian=False)
+    assert abs(mle["s"] - 1) < 1e-3, mle["s"]
+    assert abs(mle.lp + 2) < 1e-6, mle.lp
+    mode = m.optimize(seed=5)
+    assert abs(mode["s"] - 2) < 1e-3, mode["s"]
+    assert abs(mode.lp - (4 * math.log(2) - 4)) < 1e-6, mode.lp
+
+
+def test_reduce_sum_without_the_jacobian():
+    # y ~ normal(0, sigma) through reduce_sum, with N large enough that
+    # threads_per_chain = 2 keeps the reduction (the static work estimate
+    # is about 7 times the 60 us that two chunks need), so the program
+    # without the Jacobian runs it on the model's team. The sum is scaled
+    # by 1 / 10000, so the log(sigma) Jacobian term counts: sigma^2 peaks at
+    # S / N without it and at S / (N - 10000) with it, S = sum(y^2).
+    source = """
+        functions {
+          real part(array[] real y, int first, int last, real sigma) {
+            return normal_lpdf(y | 0, sigma);
+          }
+        }
+        data { int N; array[N] real y; }
+        parameters { real<lower=0> sigma; }
+        model { target += reduce_sum(part, y, 1000, sigma) / 10000; }"""
+    y = np.linspace(-1, 2, 100000)
+    data = {"N": len(y), "y": y.tolist()}
+    s = float(np.sum(y * y))
+    models = [stanli.Model(stan_code=source, data=data)]
+    if stanli.thread_safe():
+        models.append(stanli.Model(stan_code=source, data=data,
+                                   threads_per_chain=2))
+        assert models[1].reduce_sum_count == 1, models[1].reduce_sum_fallbacks
+    results = []
+    for m in models:
+        mle = m.optimize(seed=6, jacobian=False)
+        mode = m.optimize(seed=6)
+        want = math.sqrt(s / len(y))
+        assert abs(mle["sigma"] - want) < 1e-3, (mle["sigma"], want)
+        want = math.sqrt(s / (len(y) - 10000))
+        assert abs(mode["sigma"] - want) < 1e-3, (mode["sigma"], want)
+        results.append((mle.unconstrained, mode.unconstrained))
+    # The partition does not depend on the thread count, so the threaded
+    # model reaches the same points.
+    for a, b in zip(results[0], results[-1]):
+        np.testing.assert_array_equal(a, b)
+
+
 def test_wrong_size_raises():
     m = stanli.Model(
         stan_code="parameters { real x; } model { x ~ normal(0, 1); }")

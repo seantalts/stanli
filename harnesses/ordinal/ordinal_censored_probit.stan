@@ -29,10 +29,12 @@ transformed parameters {
   vector[k - 1] alpha;
   vector[N] log_lik;
   {
-    real at_least = 1;
+    // Sum from the top level down, so that P(Y >= j) keeps its relative
+    // accuracy when it is small; 1 minus a running sum would lose it.
+    real at_least = 0;
     for (j in 2:k) {
-      at_least -= pi[j - 1];
-      alpha[j - 1] = inv_Phi(at_least);
+      at_least += pi[k + 2 - j];
+      alpha[k + 1 - j] = inv_Phi(at_least);
     }
     vector[N] eta = X * beta + sigma_c * z_c[cluster];
     for (n in 1:N) {

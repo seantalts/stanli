@@ -65,13 +65,11 @@ AlgorithmResult run_laplace(Executor& ex, const AlgorithmHost& host,
       Eigen::Map<const Eigen::VectorXd>(mode, (Eigen::Index)ex.n_params());
 
   detail::run_service(out, logger, "laplace", [&] {
-    return cfg.jacobian
-               ? stan::services::laplace_sample<true>(
-                     model, theta, cfg.draws, cfg.calculate_lp, cfg.seed,
-                     cfg.refresh, interrupt, logger, rows, hessian_writer)
-               : stan::services::laplace_sample<false>(
-                     model, theta, cfg.draws, cfg.calculate_lp, cfg.seed,
-                     cfg.refresh, interrupt, logger, rows, hessian_writer);
+    // ServiceModel ignores the jacobian template flag: the executor's
+    // program, checked above, decides whether the Jacobian is in.
+    return stan::services::laplace_sample<true>(
+        model, theta, cfg.draws, cfg.calculate_lp, cfg.seed, cfg.refresh,
+        interrupt, logger, rows, hessian_writer);
   });
   if (out.return_code != 0 || out.interrupted) return out;
   out.n_columns = (int64_t)model.n_columns();

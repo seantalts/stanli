@@ -5,8 +5,9 @@
 // log_prob<propto, jacobian, var>.
 //
 // propto and jacobian template flags are ignored: the graph is fixed at
-// compile time, Jacobian terms included and each density's propto choice
-// baked into its variant bits.
+// compile time. Whether it has the Jacobian terms is a compile option
+// (CompileOptions::include_jacobian, checked with has_jacobian_setting()),
+// and each density's propto choice is baked into its variant bits.
 #ifndef STANLI_MODEL_ADAPTER_HPP
 #define STANLI_MODEL_ADAPTER_HPP
 

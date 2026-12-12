@@ -44,7 +44,8 @@ parameters {
   vector[Nc] z_c;
 }
 transformed parameters {
-  vector[k - 1] alpha = logit(1 - cumulative_sum(pi[1:(k - 1)]));
+  // P(Y >= j) summed from the top level down, as in the probit model.
+  vector[k - 1] alpha = logit(reverse(cumulative_sum(reverse(pi[2:k]))));
   vector[N] log_lik;
   {
     vector[N] eta = X * beta + sigma_c * z_c[cluster];
