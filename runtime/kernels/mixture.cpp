@@ -389,17 +389,23 @@ void special_ew_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.out.len;
   if (id == STANLI_JIT_SPECIAL_LOG_MIX && ctx.n_in == 3 && ctx.in[0].len == 1 &&
       n > 0) {
-    const double* out_adj_begin = ctx.out_adj_vec.data;
-    const double* out_adj_end = out_adj_begin + n;
-    auto aliases_out = [&](const double* p) {
-      return p != nullptr && p >= out_adj_begin && p < out_adj_end;
-    };
+    const double* out_adj = ctx.out_adj_vec.data;
     double* a_adj = ctx.in_adj[0].data;
     double* b_adj = ctx.in_adj[1].data;
     double* c_adj = ctx.in_adj[2].data;
-    if (!aliases_out(a_adj) && !aliases_out(b_adj) && !aliases_out(c_adj) &&
-        a_adj != b_adj && a_adj != c_adj &&
-        (b_adj == nullptr || b_adj != c_adj)) {
+    const int64_t b_adj_len = ctx.in_adj[1].len;
+    const int64_t c_adj_len = ctx.in_adj[2].len;
+    auto overlaps = [](const double* p1, int64_t l1, const double* p2,
+                       int64_t l2) {
+      if (!p1 || !p2 || l1 <= 0 || l2 <= 0) return false;
+      return p1 < p2 + l2 && p2 < p1 + l1;
+    };
+    if (!overlaps(a_adj, 1, out_adj, n) &&
+        !overlaps(b_adj, b_adj_len, out_adj, n) &&
+        !overlaps(c_adj, c_adj_len, out_adj, n) &&
+        !overlaps(a_adj, 1, b_adj, b_adj_len) &&
+        !overlaps(a_adj, 1, c_adj, c_adj_len) &&
+        !overlaps(b_adj, b_adj_len, c_adj, c_adj_len)) {
       const double theta = ctx.in[0].data[0];
       const double* b_ptr = ctx.in[1].data;
       const double* c_ptr = ctx.in[2].data;
