@@ -225,35 +225,40 @@ struct uniform_cdf_family {
     (void)pre;
     (void)act;
     const double v7 = (x[0] > x[2]) ? 1.0 : 0.0;
-    const double v11 = (v7 != 0.0) ? x[2] : x[0];
-    const double v12 = (x[0] < x[1]) ? 1.0 : 0.0;
-    const double v16 = (v12 != 0.0) ? x[1] : v11;
-    const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(v16, x[1]);
-    const double v18 = ir::binary_value_of<(ir::BinaryOp)1>(x[2], x[1]);
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)3>(v17, v18);
-    const double v25 = (v7 != 0.0) ? 0x1.0000000000000p+0 : v19;
-    const double v31 = (v12 != 0.0) ? 0x0.0p+0 : v25;
+    const double v8 = (v7 != 0.0) ? x[2] : x[0];
+    const double v9 = (x[0] < x[1]) ? 1.0 : 0.0;
+    const double v10 = (v9 != 0.0) ? x[1] : v8;
+    const double v11 = ir::binary_value_of<(ir::BinaryOp)1>(v10, x[1]);
+    const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(x[2], x[1]);
+    const double v13 = ir::binary_value_of<(ir::BinaryOp)3>(v11, v12);
+    const double v15 = (v7 != 0.0) ? 0x1.0000000000000p+0 : v13;
+    const double v17 = (v9 != 0.0) ? 0x0.0p+0 : v15;
     if constexpr (kGrad) {
-      double sink = 0.0;
-      double a31 = 0.0;
-      a31 += 1.0;
-      const double v34 = (v12 != 0.0) ? 0x0.0p+0 : a31;
-      const double v36 = (v7 != 0.0) ? 0x0.0p+0 : v34;
-      const double v37 = ir::binary_value_of<(ir::BinaryOp)3>(v36, v18);
-      const double v38 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19);
-      const double v40 = (v19 == 0x0.0p+0) ? 1.0 : 0.0;
-      const double v41 = (v40 != 0.0) ? v36 : v37;
-      const double v42 = ir::binary_value_of<(ir::BinaryOp)2>(v38, v41);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[2], x[1], v18, v42, g[2], g[1]);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, v16, x[1], v17, v37, sink, g[1]);
-      g[1] += (v12 != 0.0) ? v37 : 0.0;
-      const double v44 = (v12 != 0.0) ? 0x0.0p+0 : v37;
-      g[2] += (v7 != 0.0) ? v44 : 0.0;
-      g[0] += (v7 == 0.0) ? v44 : 0.0;
+      double a17 = 0.0;
+      a17 += 1.0;
+      const double v20 = (v9 != 0.0) ? 0x0.0p+0 : a17;
+      const double v22 = (v7 != 0.0) ? 0x0.0p+0 : v20;
+      const double v23 = ir::binary_value_of<(ir::BinaryOp)3>(v22, v12);
+      const double v24 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v13);
+      const double v26 = (v13 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v27 = (v26 != 0.0) ? v22 : v23;
+      const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(v24, v27);
+      const double v29 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v28);
+      const double v30 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v23);
+      const double v31 = ir::binary_value_of<(ir::BinaryOp)0>(v29, v30);
+      const double v33 = (v9 != 0.0) ? v23 : 0x0.0p+0;
+      const double v34 = ir::binary_value_of<(ir::BinaryOp)0>(v31, v33);
+      const double v36 = (v9 != 0.0) ? 0x0.0p+0 : v23;
+      const double v38 = (v7 != 0.0) ? v36 : 0x0.0p+0;
+      const double v39 = ir::binary_value_of<(ir::BinaryOp)0>(v28, v38);
+      const double v41 = (v7 != 0.0) ? 0x0.0p+0 : v36;
+      g[2] += v39;
+      g[1] += v34;
+      g[0] += v41;
     } else {
       (void)g;
     }
-    return v31;
+    return v17;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -275,12 +280,16 @@ struct uniform_cdf_family {
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 1u:
         return 0u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

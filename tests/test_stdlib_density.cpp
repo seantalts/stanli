@@ -151,6 +151,9 @@ void test_subnormal_and_large_scale() {
   }
 }
 
+Call run_lpmf_kernel(uint16_t opcode, const std::vector<int32_t>& idata,
+                     const In& real_in, DensityMode mode);
+
 void test_codex_regressions() {
   // 1. Scalar-denominator reciprocal hoisting must not overflow where a / b is
   //    finite (a = 4.196423646320406e307, b = 0.23343381386622516 -> a/b =
@@ -243,6 +246,87 @@ void test_codex_regressions() {
               close(gv.grad[0][1], -1.5, 1e-12) &&
               close(gv.grad[1][0], 3.0, 1e-12),
           "pareto_type_2 1e-308 vector dy/dmu: " + show(gv));
+  }
+  // 5. Broadcast once-hoisting must never split cancellation-sensitive combined
+  //    terms (neg_binomial_2_log t2_3): scalar y=2, active scalar eta=1e20,
+  //    vector phi=1e-20 must match expanded-vector baseline (-8, grad -8e-20),
+  //    and elementwise eta=1e308, phi=1 must stay finite (no +inf - inf = NaN).
+  {
+    const std::vector<int32_t> y_sc = {2};
+    const std::vector<int32_t> y_vc = {2, 2, 2, 2, 2, 2, 2, 2};
+    const In nb_sc = {{1e20}, std::vector<double>(8, 1e-20)};
+    const In nb_vc = {std::vector<double>(8, 1e20),
+                      std::vector<double>(8, 1e-20)};
+    const Call gs = run_lpmf_kernel(OP_NEG_BINOMIAL_2_LOG_LPMF, y_sc, nb_sc,
+                                    DensityMode{0b01, false, true});
+    const Call gv = run_lpmf_kernel(OP_NEG_BINOMIAL_2_LOG_LPMF, y_vc, nb_vc,
+                                    DensityMode{0b01, false, true});
+    check(gs.error.empty() && gv.error.empty() && close(gs.lp, gv.lp, 1e-12) &&
+              close(gs.lp, -8.0, 1e-6),
+          "neg_binomial_2_log sum y=2,eta=1e20,phi=1e-20 lp: " + show(gs) +
+              " vs " + show(gv));
+    double gv_eta_sum = 0.0;
+    for (double x : gv.grad[0]) gv_eta_sum += x;
+    check(close(gs.grad[0][0], gv_eta_sum, 1e-12) &&
+              close(gs.grad[0][0], -8e-20, 1e-6),
+          "neg_binomial_2_log sum y=2,eta=1e20,phi=1e-20 g_eta: " + show(gs) +
+              " vs " + show(gv));
+
+    const In ew_sc = {{1e308}, {1.0, 1.0, 1.0, 1.0}};
+    const In ew_vc = {{1e308, 1e308, 1e308, 1e308}, {1.0, 1.0, 1.0, 1.0}};
+    const Call egs = run_lpmf_kernel(OP_NEG_BINOMIAL_2_LOG_LPMF, {2}, ew_sc,
+                                     DensityMode{0b01, true, true});
+    const Call egv = run_lpmf_kernel(OP_NEG_BINOMIAL_2_LOG_LPMF, {2, 2, 2, 2},
+                                     ew_vc, DensityMode{0b01, true, true});
+    check(egs.error.empty() && egv.error.empty() && std::isfinite(egs.elt[0]) &&
+              close(egs.elt[0], egv.elt[0], 1e-12),
+          "neg_binomial_2_log ew y=2,eta=1e308,phi=1: " + show(egs) + " vs " +
+              show(egv));
+  }
+  // 6. Summed normal_lpdf with 8x y=1e-308, mu=0, active scalar sigma=1e-308:
+  //    once-hoisted N*(-1/sigma) overflows to -inf while quadratic adjoint is
+  //    +inf -> must fall back to full keep without once/prologue and match
+  //    expanded-vector baseline (g_sigma == 0.0, finite).
+  {
+    const In n_sc = {std::vector<double>(8, 1e-308), {0.0}, {1e-308}};
+    const In n_vc = {std::vector<double>(8, 1e-308),
+                     std::vector<double>(8, 0.0),
+                     std::vector<double>(8, 1e-308)};
+    const Call gs =
+        run_kernel(OP_NORMAL_LPDF, n_sc, DensityMode{0b100, false, true});
+    const Call gv =
+        run_kernel(OP_NORMAL_LPDF, n_vc, DensityMode{0b100, false, true});
+    check(gs.error.empty() && gv.error.empty() && std::isfinite(gs.lp) &&
+              close(gs.lp, gv.lp, 1e-12),
+          "normal 8x 1e-308/1e-308 lp: " + show(gs) + " vs " + show(gv));
+    check(std::isfinite(gs.grad[2][0]) && std::abs(gs.grad[2][0]) <= 1e-12,
+          "normal 8x 1e-308/1e-308 g_sigma: " + show(gs) + " vs " + show(gv));
+  }
+  // 7. block_lgamma range check before double->int cast (y=INT32_MAX -> y+1 =
+  //    2147483648.0 must not UB) and Poisson y=49 at lambda=49 accuracy.
+  {
+    const std::vector<int32_t> y_big = {INT32_MAX, 49, 0, 512};
+    const Call gs = run_lpmf_kernel(OP_POISSON_LPMF, y_big, {{49.0}},
+                                    DensityMode{0b01, false, false});
+    const Call gv =
+        run_lpmf_kernel(OP_POISSON_LPMF, y_big, {{49.0, 49.0, 49.0, 49.0}},
+                        DensityMode{0b01, false, false});
+    check(gs.error.empty() && gv.error.empty() && close(gs.lp, gv.lp, 1e-12),
+          "poisson INT32_MAX lp: " + show(gs) + " vs " + show(gv));
+
+    const std::vector<int32_t> y49(8, 49);
+    const std::vector<double> lam49(8, 49.0);
+    const Call g49s = run_lpmf_kernel(OP_POISSON_LPMF, y49, {{49.0}},
+                                      DensityMode{0b01, false, false});
+    const Call g49v = run_lpmf_kernel(OP_POISSON_LPMF, y49, {lam49},
+                                      DensityMode{0b01, false, false});
+    check(g49s.error.empty() && g49v.error.empty() &&
+              close(g49s.lp, g49v.lp, 1e-13),
+          "poisson y=49,lam=49 lp: " + show(g49s) + " vs " + show(g49v));
+    double g49v_sum = 0.0;
+    for (double x : g49v.grad[0]) g49v_sum += x;
+    check(close(g49s.grad[0][0], g49v_sum, 1e-13),
+          "poisson y=49,lam=49 g_lam: " + show(g49s) + " vs " + show(g49v));
   }
 }
 
@@ -1412,8 +1496,8 @@ Call stan_cdf_call(const In& in, unsigned active, Fn&& fn) {
 }
 
 void test_cdfs() {
-  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 42,
-        "42 stdlib CDF/LCDF/LCCDFs registered");
+  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 45,
+        "45 stdlib CDF/LCDF/LCCDFs registered");
   std::mt19937_64 rng(99);
   auto check_cdf = [&](auto KTag, const char* name, uint16_t op,
                        const std::vector<std::pair<double, double>>& bounds,
@@ -1457,6 +1541,21 @@ void test_cdfs() {
             {{-2.0, 2.0}, {-1.0, 1.0}, {0.5, 2.0}},
             [](const auto& y, const auto& m, const auto& s) {
               return stan::math::normal_cdf(y, m, s);
+            });
+  check_cdf(K4, "exp_mod_normal_cdf", OP_EXP_MOD_NORMAL_CDF,
+            {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
+            [](const auto& y, const auto& m, const auto& s, const auto& l) {
+              return stan::math::exp_mod_normal_cdf(y, m, s, l);
+            });
+  check_cdf(K4, "exp_mod_normal_lcdf", OP_EXP_MOD_NORMAL_LCDF,
+            {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
+            [](const auto& y, const auto& m, const auto& s, const auto& l) {
+              return stan::math::exp_mod_normal_lcdf(y, m, s, l);
+            });
+  check_cdf(K4, "exp_mod_normal_lccdf", OP_EXP_MOD_NORMAL_LCCDF,
+            {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
+            [](const auto& y, const auto& m, const auto& s, const auto& l) {
+              return stan::math::exp_mod_normal_lccdf(y, m, s, l);
             });
   check_cdf(K2, "exponential_cdf", OP_EXPONENTIAL_CDF, {{0.1, 3.0}, {0.2, 2.0}},
             [](const auto& y, const auto& b) {
@@ -1691,6 +1790,87 @@ void test_cdfs() {
     check(u_zero.error.empty() && u_zero.lp == 0.0 &&
               u_zero.grad[0][0] == 0.0 && u_zero.grad[0][1] == 0.0,
           "uniform_cdf({-1, 0.5} | 0, 1): " + show(u_zero));
+    // exp_mod_normal_{cdf,lcdf,lccdf} boundaries, +/-inf, NaN, and domain
+    // checks.
+    {
+      const double inf = INFINITY;
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      const DensityMode all4{0x0Fu, false, false};
+
+      // y = -inf
+      const Call emn_cdf_ninf = run_kernel(OP_EXP_MOD_NORMAL_CDF,
+                                           {{-inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_cdf_ninf.error.empty() && emn_cdf_ninf.lp == 0.0 &&
+                emn_cdf_ninf.grad[0][0] == 0.0 &&
+                emn_cdf_ninf.grad[1][0] == 0.0 &&
+                emn_cdf_ninf.grad[2][0] == 0.0 &&
+                emn_cdf_ninf.grad[3][0] == 0.0,
+            "exp_mod_normal_cdf(-inf): " + show(emn_cdf_ninf));
+      const Call emn_lcdf_ninf = run_kernel(
+          OP_EXP_MOD_NORMAL_LCDF, {{-inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_lcdf_ninf.error.empty() && emn_lcdf_ninf.lp == -inf,
+            "exp_mod_normal_lcdf(-inf): " + show(emn_lcdf_ninf));
+      const Call emn_lccdf_ninf = run_kernel(
+          OP_EXP_MOD_NORMAL_LCCDF, {{-inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_lccdf_ninf.error.empty() && emn_lccdf_ninf.lp == 0.0 &&
+                emn_lccdf_ninf.grad[0][0] == 0.0 &&
+                emn_lccdf_ninf.grad[2][0] == 0.0 &&
+                emn_lccdf_ninf.grad[3][0] == 0.0,
+            "exp_mod_normal_lccdf(-inf): " + show(emn_lccdf_ninf));
+
+      // y = +inf (cdf gives 1 with zero partials, not NaN)
+      const Call emn_cdf_pinf =
+          run_kernel(OP_EXP_MOD_NORMAL_CDF, {{inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_cdf_pinf.error.empty() && emn_cdf_pinf.lp == 1.0 &&
+                emn_cdf_pinf.grad[0][0] == 0.0 &&
+                emn_cdf_pinf.grad[1][0] == 0.0 &&
+                emn_cdf_pinf.grad[2][0] == 0.0 &&
+                emn_cdf_pinf.grad[3][0] == 0.0,
+            "exp_mod_normal_cdf(+inf): " + show(emn_cdf_pinf));
+      const Call emn_lcdf_pinf = run_kernel(OP_EXP_MOD_NORMAL_LCDF,
+                                            {{inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_lcdf_pinf.error.empty() && emn_lcdf_pinf.lp == 0.0 &&
+                emn_lcdf_pinf.grad[0][0] == 0.0 &&
+                emn_lcdf_pinf.grad[2][0] == 0.0 &&
+                emn_lcdf_pinf.grad[3][0] == 0.0,
+            "exp_mod_normal_lcdf(+inf): " + show(emn_lcdf_pinf));
+      const Call emn_lccdf_pinf = run_kernel(
+          OP_EXP_MOD_NORMAL_LCCDF, {{inf}, {0.0}, {1.0}, {0.5}}, all4);
+      check(emn_lccdf_pinf.error.empty() && emn_lccdf_pinf.lp == -inf,
+            "exp_mod_normal_lccdf(+inf): " + show(emn_lccdf_pinf));
+
+      // Domain rejections: NaN y, non-finite mu, sigma <= 0, lambda <= 0
+      // (scalar & vector).
+      for (uint16_t op : {OP_EXP_MOD_NORMAL_CDF, OP_EXP_MOD_NORMAL_LCDF,
+                          OP_EXP_MOD_NORMAL_LCCDF}) {
+        const Call bad_y = run_kernel(op, {{qnan}, {0.0}, {1.0}, {0.5}}, all4);
+        check(bad_y.error.find("Random variable is ") != std::string::npos,
+              "exp_mod_normal NaN y reject: " + bad_y.error);
+        const Call bad_mu = run_kernel(op, {{1.0}, {inf}, {1.0}, {0.5}}, all4);
+        check(bad_mu.error.find("Location parameter is ") != std::string::npos,
+              "exp_mod_normal inf mu reject: " + bad_mu.error);
+        const Call bad_sig_s =
+            run_kernel(op, {{1.0}, {0.0}, {-1.0}, {0.5}}, all4);
+        check(
+            bad_sig_s.error.find("Scale parameter is -1") != std::string::npos,
+            "exp_mod_normal scalar sigma<=0 reject: " + bad_sig_s.error);
+        const Call bad_sig_v =
+            run_kernel(op, {{1.0, 2.0}, {0.0}, {-1.0, 1.0}, {0.5}}, all4);
+        check(bad_sig_v.error.find("Scale parameter[1] is -1") !=
+                  std::string::npos,
+              "exp_mod_normal vec sigma<=0 reject: " + bad_sig_v.error);
+        const Call bad_lam_s =
+            run_kernel(op, {{1.0}, {0.0}, {1.0}, {0.0}}, all4);
+        check(bad_lam_s.error.find("Inv_scale parameter is 0") !=
+                  std::string::npos,
+              "exp_mod_normal scalar lambda<=0 reject: " + bad_lam_s.error);
+        const Call bad_lam_v =
+            run_kernel(op, {{1.0, 2.0}, {0.0}, {1.0}, {-0.5, 0.5}}, all4);
+        check(bad_lam_v.error.find("Inv_scale parameter[1] is -0.5") !=
+                  std::string::npos,
+              "exp_mod_normal vec lambda<=0 reject: " + bad_lam_v.error);
+      }
+    }
   }
 }
 

@@ -1,13 +1,552 @@
-// Distribution functions, first half.
+// Distribution functions (special-function and discrete CDF/LCDF/LCCDFs).
+// Elementary continuous CDFs live in runtime/stdlib/
+// (stdlib_densities_cdf_{a,b}.cpp).
 //
-// One of the density shards: see densities_impl.hpp for why they
-// are split and what they share.
+// Each remaining CDF uses two all-active recorder instantiations rather than
+// the 2^NArgs scalar-vs-vector template grid:
+//   1. An all-scalar fast path when every argument is scalar (len == 1, and
+//      IntGroup::scalar for grouped integer arguments), passing scalar rvar /
+//      int directly to Stan Math with zero Eigen temporaries and exact scalar
+//      error messages.
+//   2. An all-vector path for vector and mixed scalar/vector calls,
+//      broadcasting scalar inputs to length N, summing their N partials back
+//      with pairwise_sum, and rewriting Stan Math "[1] is " diagnostics to
+//      " is " when a scalar argument triggers a domain error.
 #include "densities_impl.hpp"
+
+#include <stanli/density_layout.hpp>
+
+#include <array>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace stanli {
 namespace dens {
 
-STANLI_SCALAR_CDF_LIST_A(STANLI_DEFINE_CDF_FWD)
+namespace {
+
+constexpr int64_t kBcastStackCap = 64;
+
+// Stan Math parameter labels per legacy CDF, ordered by (int args..., real
+// args...), used only on std::domain_error in mixed scalar/vector calls to
+// strip "[1]" when the failing argument was scalar.
+std::array<const char*, 4> cdf_arg_labels(Opcode code) {
+  switch (code) {
+    case OP_BERNOULLI_CDF:
+    case OP_BERNOULLI_LCDF:
+    case OP_BERNOULLI_LCCDF:
+      return {"Random variable", "Probability parameter", nullptr, nullptr};
+    case OP_BETA_BINOMIAL_CDF:
+    case OP_BETA_BINOMIAL_LCDF:
+    case OP_BETA_BINOMIAL_LCCDF:
+      return {"Successes variable", "Population size parameter",
+              "First prior sample size parameter",
+              "Second prior sample size parameter"};
+    case OP_BETA_CDF:
+    case OP_BETA_LCDF:
+    case OP_BETA_LCCDF:
+      return {"Random variable", "First shape parameter",
+              "Second shape parameter", nullptr};
+    case OP_BETA_NEG_BINOMIAL_CDF:
+    case OP_BETA_NEG_BINOMIAL_LCDF:
+    case OP_BETA_NEG_BINOMIAL_LCCDF:
+      return {"Failures variable", "Number of successes parameter",
+              "Prior success parameter", "Prior failure parameter"};
+    case OP_BETA_PROPORTION_LCDF:
+    case OP_BETA_PROPORTION_LCCDF:
+      return {"Random variable", "Location parameter", "Precision parameter",
+              nullptr};
+    case OP_BINOMIAL_CDF:
+    case OP_BINOMIAL_LCDF:
+    case OP_BINOMIAL_LCCDF:
+      return {"Successes variable", "Population size parameter",
+              "Probability parameter", nullptr};
+    case OP_CHI_SQUARE_CDF:
+    case OP_CHI_SQUARE_LCDF:
+    case OP_CHI_SQUARE_LCCDF:
+    case OP_INV_CHI_SQUARE_CDF:
+    case OP_INV_CHI_SQUARE_LCDF:
+    case OP_INV_CHI_SQUARE_LCCDF:
+      return {"Random variable", "Degrees of freedom parameter", nullptr,
+              nullptr};
+    case OP_GAMMA_CDF:
+    case OP_GAMMA_LCDF:
+    case OP_GAMMA_LCCDF:
+      return {"Random variable", "Shape parameter", "Inverse scale parameter",
+              nullptr};
+    case OP_INV_GAMMA_CDF:
+    case OP_INV_GAMMA_LCDF:
+    case OP_INV_GAMMA_LCCDF:
+      return {"Random variable", "Shape parameter", "Scale parameter", nullptr};
+    case OP_NEG_BINOMIAL_2_CDF:
+      return {"Random variable", "Location parameter", "Precision parameter",
+              nullptr};
+    case OP_NEG_BINOMIAL_CDF:
+    case OP_NEG_BINOMIAL_LCDF:
+    case OP_NEG_BINOMIAL_LCCDF:
+      return {"Failures variable", "Shape parameter", "Inverse scale parameter",
+              nullptr};
+    case OP_NORMAL_LCDF:
+    case OP_NORMAL_LCCDF:
+      return {"Random variable", "Location parameter", "Scale parameter",
+              nullptr};
+    case OP_POISSON_CDF:
+    case OP_POISSON_LCDF:
+    case OP_POISSON_LCCDF:
+      return {"Random variable", "Rate parameter", nullptr, nullptr};
+    case OP_SCALED_INV_CHI_SQUARE_CDF:
+    case OP_SCALED_INV_CHI_SQUARE_LCDF:
+    case OP_SCALED_INV_CHI_SQUARE_LCCDF:
+      return {"Random variable", "Degrees of freedom parameter",
+              "Scale parameter", nullptr};
+    case OP_SKEW_NORMAL_CDF:
+    case OP_SKEW_NORMAL_LCDF:
+    case OP_SKEW_NORMAL_LCCDF:
+      return {"Random variable", "Location parameter", "Scale parameter",
+              "Shape parameter"};
+    case OP_STD_NORMAL_LCDF:
+    case OP_STD_NORMAL_LCCDF:
+      return {"Random variable", nullptr, nullptr, nullptr};
+    case OP_STUDENT_T_CDF:
+    case OP_STUDENT_T_LCDF:
+    case OP_STUDENT_T_LCCDF:
+      return {"Random variable", "Degrees of freedom parameter",
+              "Location parameter", "Scale parameter"};
+    case OP_YULE_SIMON_CDF:
+    case OP_YULE_SIMON_LCDF:
+    case OP_YULE_SIMON_LCCDF:
+      return {"Outcome variable", "Shape parameter", nullptr, nullptr};
+    default:
+      return {nullptr, nullptr, nullptr, nullptr};
+  }
+}
+
+// True for Stan Math CDFs that check size_zero(...) BEFORE parameter domain
+// checks (so an empty vector paired with an invalid scalar returns 0/1 without
+// throwing). All other legacy CDFs check scalar domains before size_zero.
+constexpr bool cdf_checks_after_empty(Opcode code) {
+  switch (code) {
+    case OP_BETA_CDF:
+    case OP_BETA_LCDF:
+    case OP_BETA_LCCDF:
+    case OP_BETA_BINOMIAL_CDF:
+    case OP_BETA_BINOMIAL_LCDF:
+    case OP_BETA_BINOMIAL_LCCDF:
+    case OP_BETA_NEG_BINOMIAL_CDF:
+    case OP_BETA_NEG_BINOMIAL_LCDF:
+    case OP_BETA_NEG_BINOMIAL_LCCDF:
+    case OP_BETA_PROPORTION_LCDF:
+    case OP_BETA_PROPORTION_LCCDF:
+    case OP_YULE_SIMON_CDF:
+    case OP_YULE_SIMON_LCDF:
+    case OP_YULE_SIMON_LCCDF:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[noreturn]] void rewrite_scalar_arg_error(Opcode code,
+                                           const std::array<bool, 4>& is_scalar,
+                                           const std::domain_error& e) {
+  const auto labels = cdf_arg_labels(code);
+  std::string msg = e.what();
+  for (size_t k = 0; k < 4; ++k) {
+    if (!is_scalar[k] || labels[k] == nullptr) continue;
+    const size_t label_len = std::strlen(labels[k]);
+    std::string needle;
+    needle.reserve(label_len + 7);
+    needle.append(labels[k], label_len);
+    needle.append("[1] is ");
+    const size_t pos = msg.find(needle);
+    if (pos != std::string::npos) {
+      msg.erase(pos + label_len, 3);  // strip "[1]"
+      throw std::domain_error(msg);
+    }
+  }
+  throw;
+}
+
+struct RealArgBuf {
+  double stack_in[kBcastStackCap];
+  double stack_grad[kBcastStackCap];
+  std::vector<double> heap_in;
+  std::vector<double> heap_grad;
+  const double* in_ptr = nullptr;
+  int64_t in_len = 0;
+  double* grad_ptr = nullptr;
+  bool broadcast = false;
+
+  void prepare(const Desc& d, int64_t target_len, bool collapse_to_zero) {
+    if (collapse_to_zero && d.len == 1) {
+      in_ptr = d.data;
+      in_len = 0;
+      grad_ptr = nullptr;
+      broadcast = false;
+      return;
+    }
+    if (d.len == 1 && target_len > 1) {
+      broadcast = true;
+      in_len = target_len;
+      if (target_len <= kBcastStackCap) {
+        std::fill_n(stack_in, target_len, d.data[0]);
+        std::fill_n(stack_grad, target_len, 0.0);
+        in_ptr = stack_in;
+        grad_ptr = stack_grad;
+      } else {
+        heap_in.assign(static_cast<size_t>(target_len), d.data[0]);
+        heap_grad.assign(static_cast<size_t>(target_len), 0.0);
+        in_ptr = heap_in.data();
+        grad_ptr = heap_grad.data();
+      }
+      return;
+    }
+    in_ptr = d.data;
+    in_len = d.len;
+    grad_ptr = nullptr;
+    broadcast = false;
+  }
+
+  Eigen::Map<const Eigen::Matrix<rvar, -1, 1>> view() const {
+    return Eigen::Map<const Eigen::Matrix<rvar, -1, 1>>(
+        reinterpret_cast<const rvar*>(in_ptr), in_len);
+  }
+};
+
+struct IntArgBuf {
+  int stack_in[kBcastStackCap];
+  std::vector<int> heap_in;
+  const int* ptr = nullptr;
+  int64_t len = 0;
+
+  void prepare(const int* data, int64_t n, bool can_broadcast,
+               int64_t target_len, bool collapse_to_zero) {
+    if (collapse_to_zero && can_broadcast && n == 1) {
+      ptr = data;
+      len = 0;
+      return;
+    }
+    if (can_broadcast && n == 1 && target_len > 1) {
+      len = target_len;
+      if (target_len <= kBcastStackCap) {
+        std::fill_n(stack_in, target_len, data[0]);
+        ptr = stack_in;
+      } else {
+        heap_in.assign(static_cast<size_t>(target_len), data[0]);
+        ptr = heap_in.data();
+      }
+      return;
+    }
+    ptr = data;
+    len = n;
+  }
+
+  Eigen::Map<const Eigen::VectorXi> view() const {
+    return Eigen::Map<const Eigen::VectorXi>(ptr,
+                                             static_cast<Eigen::Index>(len));
+  }
+};
+
+struct BroadcastPlan {
+  int64_t target_len = 1;
+  bool collapse_to_zero = false;
+};
+
+template <int NArgs>
+bool all_real_scalar(const KernelCtx& ctx) {
+  for (int k = 0; k < NArgs; ++k)
+    if (ctx.in[k].len != 1) return false;
+  return true;
+}
+
+template <int NArgs>
+BroadcastPlan plan_broadcast(const KernelCtx& ctx, int64_t int_len0 = -1,
+                             bool int0_scalar = true, int64_t int_len1 = -1,
+                             bool int1_scalar = true) {
+  bool has_zero = false;
+  bool has_non_scalar_one = false;
+  int64_t first_vec_len = -1;
+  auto observe = [&](int64_t n, bool scalar_ok) {
+    if (n < 0) return;
+    if (n == 0)
+      has_zero = true;
+    else if (n > 1) {
+      if (first_vec_len < 0) first_vec_len = n;
+    } else if (n == 1 && !scalar_ok)
+      has_non_scalar_one = true;
+  };
+  observe(int_len0, int0_scalar);
+  observe(int_len1, int1_scalar);
+  for (int k = 0; k < NArgs; ++k) observe(ctx.in[k].len, true);
+  // If any arg is empty and no other arg is a non-scalar container, collapse
+  // scalar (len-1) args to len-0 so check_consistent_sizes sees matching empty
+  // vectors. Otherwise leave lengths intact so check_consistent_sizes throws.
+  if (has_zero) return {1, first_vec_len < 0 && !has_non_scalar_one};
+  // Broadcast scalar args to the FIRST non-scalar container length so that if
+  // two non-scalar containers disagree, Stan Math's check_consistent_sizes
+  // still reports the exact second conflicting container and first size.
+  return {first_vec_len > 1 ? first_vec_len : 1, false};
+}
+
+template <int NArgs, typename F, size_t... Is>
+void call_scalar_impl(const KernelCtx& ctx, F&& f, std::index_sequence<Is...>) {
+  record_probability_call([&] { return f(rvar(ctx.in[Is].data[0])...); });
+}
+
+template <int NArgs, typename F>
+void cdf_fwd_scalar(KernelCtx& ctx, F&& f) {
+  if (density_mode(ctx).elementwise)
+    throw std::runtime_error("cdf: elementwise variant not implemented");
+  sink s;
+  for (int k = 0; k < NArgs; ++k) {
+    s.buf[k] = ctx.scratch + k;
+    s.len[k] = 1;
+  }
+  s.connected = ctx.scratch + NArgs;
+  {
+    sink_scope active(s);
+    call_scalar_impl<NArgs>(ctx, std::forward<F>(f),
+                            std::make_index_sequence<NArgs>{});
+  }
+  ctx.out.data[0] = s.value;
+}
+
+// Validate scalar (len == 1) arguments before collapsing them to length 0 on
+// empty-vector calls for CDFs whose Stan Math domain checks run before
+// size_zero(). Uses safe in-domain placeholder values for empty arguments so
+// only actual scalar arguments can fail, throwing exact scalar messages.
+// Note: this evaluates the scalar CDF at the placeholder (0.5), so extreme
+// valid parameters that fail series convergence at 0.5 could throw on an
+// empty call whereas CmdStan returns 0 after its checks pass.
+template <int NArgs, typename F, size_t... Is>
+void precheck_empty_scalars_impl(const KernelCtx& ctx, F&& f,
+                                 std::index_sequence<Is...>) {
+  double dummy[NArgs + 1] = {};
+  sink s;
+  for (int k = 0; k < NArgs; ++k) {
+    s.buf[k] = dummy + k;
+    s.len[k] = 1;
+  }
+  s.connected = dummy + NArgs;
+  sink_scope active(s);
+  record_probability_call([&] {
+    return f(rvar(ctx.in[Is].len == 1 ? ctx.in[Is].data[0] : 0.5)...);
+  });
+}
+
+template <int NArgs, typename F>
+void precheck_empty_scalars(const KernelCtx& ctx, F&& f) {
+  precheck_empty_scalars_impl<NArgs>(ctx, std::forward<F>(f),
+                                     std::make_index_sequence<NArgs>{});
+}
+
+template <int NArgs, typename F, size_t... Is>
+void call_vec_impl(const std::array<RealArgBuf, NArgs>& bufs, F&& f,
+                   std::index_sequence<Is...>) {
+  record_probability_call([&] { return f(bufs[Is].view()...); });
+}
+
+template <int NArgs, typename F>
+void cdf_fwd_vec_planned(Opcode code, KernelCtx& ctx, const BroadcastPlan& plan,
+                         const std::array<bool, 4>& is_scalar, F&& f) {
+  if (density_mode(ctx).elementwise)
+    throw std::runtime_error("cdf: elementwise variant not implemented");
+
+  std::array<RealArgBuf, NArgs> bufs;
+  sink s;
+  int64_t off = 0;
+  for (int k = 0; k < NArgs; ++k) {
+    bufs[k].prepare(ctx.in[k], plan.target_len, plan.collapse_to_zero);
+    if (bufs[k].broadcast) {
+      s.buf[k] = bufs[k].grad_ptr;
+      s.len[k] = bufs[k].in_len;
+    } else {
+      s.buf[k] = ctx.scratch + off;
+      s.len[k] = bufs[k].in_len;
+    }
+    off += ctx.in[k].len;
+  }
+  s.connected = ctx.scratch + off;
+
+  try {
+    sink_scope active(s);
+    call_vec_impl<NArgs>(bufs, std::forward<F>(f),
+                         std::make_index_sequence<NArgs>{});
+  } catch (const std::domain_error& e) {
+    rewrite_scalar_arg_error(code, is_scalar, e);
+  }
+
+  off = 0;
+  for (int k = 0; k < NArgs; ++k) {
+    if (bufs[k].broadcast) {
+      ctx.scratch[off] = pairwise_sum(bufs[k].grad_ptr, bufs[k].in_len);
+    }
+    off += ctx.in[k].len;
+  }
+  ctx.out.data[0] = s.value;
+}
+
+template <int NArgs, typename F>
+void cdf_fwd_dispatch(Opcode code, KernelCtx& ctx, F&& f) {
+  if (all_real_scalar<NArgs>(ctx)) {
+    cdf_fwd_scalar<NArgs>(ctx, std::forward<F>(f));
+    return;
+  }
+  const BroadcastPlan plan = plan_broadcast<NArgs>(ctx);
+  if (plan.collapse_to_zero && !cdf_checks_after_empty(code)) {
+    bool any_scalar = false;
+    for (int k = 0; k < NArgs; ++k)
+      if (ctx.in[k].len == 1) any_scalar = true;
+    if (any_scalar) precheck_empty_scalars<NArgs>(ctx, f);
+  }
+  std::array<bool, 4> is_scalar = {false, false, false, false};
+  for (int k = 0; k < NArgs; ++k) is_scalar[k] = (ctx.in[k].len == 1);
+  cdf_fwd_vec_planned<NArgs>(code, ctx, plan, is_scalar, std::forward<F>(f));
+}
+
+}  // namespace
+
+#define STANLI_DEFINE_CDF_FWD_VEC(code, fn, n)                             \
+  void fn##_fwd_gen(KernelCtx& ctx) {                                      \
+    cdf_fwd_dispatch<n>(                                                   \
+        code, ctx, [](const auto&... a) { return stan::math::fn(a...); }); \
+  }
+
+STANLI_SCALAR_CDF_LIST_A(STANLI_DEFINE_CDF_FWD_VEC)
+STANLI_SCALAR_CDF_LIST_B(STANLI_DEFINE_CDF_FWD_VEC)
+#undef STANLI_DEFINE_CDF_FWD_VEC
+
+// Math 5.4 expresses these tails as lcdf(-y, -mu, sigma). Reflect plain inputs
+// before recording (using stack storage up to kBcastStackCap) and apply the
+// chain rule to the recorded partials.
+template <int NArgs, int Reflected, typename F>
+void reflected_cdf_dispatch(Opcode code, KernelCtx& ctx, F&& f) {
+  KernelCtx reflected = ctx;
+  double stack_vals[Reflected][kBcastStackCap];
+  std::vector<double> heap_vals[Reflected];
+  for (int k = 0; k < Reflected; ++k) {
+    const int64_t n = ctx.in[k].len;
+    if (n <= kBcastStackCap) {
+      for (int64_t i = 0; i < n; ++i) stack_vals[k][i] = -ctx.in[k].data[i];
+      reflected.in[k].data = stack_vals[k];
+    } else {
+      heap_vals[k].resize(static_cast<size_t>(n));
+      for (int64_t i = 0; i < n; ++i) heap_vals[k][i] = -ctx.in[k].data[i];
+      reflected.in[k].data = heap_vals[k].data();
+    }
+  }
+  cdf_fwd_dispatch<NArgs>(code, reflected, std::forward<F>(f));
+  int64_t offset = 0;
+  for (int k = 0; k < Reflected; ++k)
+    for (int64_t i = 0; i < ctx.in[k].len; ++i, ++offset)
+      ctx.scratch[offset] = -ctx.scratch[offset];
+}
+
+void normal_lccdf_fwd_gen(KernelCtx& ctx) {
+  reflected_cdf_dispatch<3, 2>(
+      OP_NORMAL_LCCDF, ctx,
+      [](const auto& y, const auto& mu, const auto& sigma) {
+        return stan::math::normal_lcdf<stan::math::internal::normal_lccdf_func>(
+            y, mu, sigma);
+      });
+}
+
+void std_normal_lccdf_fwd_gen(KernelCtx& ctx) {
+  reflected_cdf_dispatch<1, 1>(OP_STD_NORMAL_LCCDF, ctx, [](const auto& y) {
+    return stan::math::std_normal_lcdf<
+        stan::math::internal::std_normal_lccdf_func>(y);
+  });
+}
+
+#define STANLI_DEFINE_INT_CDF_FWD_VEC(code, fn, nreal)                         \
+  void fn##_fwd_gen(KernelCtx& ctx) {                                          \
+    if constexpr (code == OP_POISSON_LCDF) {                                   \
+      poisson_lcdf_fused_fwd(ctx);                                             \
+    } else {                                                                   \
+      if (ctx.n_idata == 1 && all_real_scalar<nreal>(ctx)) {                   \
+        const int y_scalar = ctx.idata[0];                                     \
+        cdf_fwd_scalar<nreal>(ctx, [&](const auto&... a) {                     \
+          return stan::math::fn(y_scalar, a...);                               \
+        });                                                                    \
+        return;                                                                \
+      }                                                                        \
+      const BroadcastPlan plan = plan_broadcast<nreal>(ctx, ctx.n_idata);      \
+      if (plan.collapse_to_zero && !cdf_checks_after_empty(code)) {            \
+        bool any_scalar = (ctx.n_idata == 1);                                  \
+        for (int k = 0; k < nreal; ++k)                                        \
+          if (ctx.in[k].len == 1) any_scalar = true;                           \
+        if (any_scalar) {                                                      \
+          const int y_chk = (ctx.n_idata == 1) ? ctx.idata[0] : 0;             \
+          precheck_empty_scalars<nreal>(ctx, [&](const auto&... a) {           \
+            return stan::math::fn(y_chk, a...);                                \
+          });                                                                  \
+        }                                                                      \
+      }                                                                        \
+      IntArgBuf y_buf;                                                         \
+      y_buf.prepare(ctx.idata, ctx.n_idata, true, plan.target_len,             \
+                    plan.collapse_to_zero);                                    \
+      const auto y = y_buf.view();                                             \
+      std::array<bool, 4> is_scalar = {ctx.n_idata == 1, false, false, false}; \
+      for (int k = 0; k < nreal; ++k) is_scalar[k + 1] = (ctx.in[k].len == 1); \
+      cdf_fwd_vec_planned<nreal>(                                              \
+          code, ctx, plan, is_scalar,                                          \
+          [&](const auto&... a) { return stan::math::fn(y, a...); });          \
+    }                                                                          \
+  }
+
+STANLI_INT_CDF_LIST(STANLI_DEFINE_INT_CDF_FWD_VEC)
+#undef STANLI_DEFINE_INT_CDF_FWD_VEC
+
+#define STANLI_DEFINE_TWO_INT_CDF_FWD_VEC(code, fn, nreal)                   \
+  void fn##_fwd_gen(KernelCtx& ctx) {                                        \
+    const IntGroups groups = int_groups(ctx.idata, ctx.n_idata, 2);          \
+    if (groups.group[0].scalar && groups.group[1].scalar &&                  \
+        all_real_scalar<nreal>(ctx)) {                                       \
+      const int n_scalar = groups.group[0].values[0];                        \
+      const int N_scalar = groups.group[1].values[0];                        \
+      cdf_fwd_scalar<nreal>(ctx, [&](const auto&... a) {                     \
+        return stan::math::fn(n_scalar, N_scalar, a...);                     \
+      });                                                                    \
+      return;                                                                \
+    }                                                                        \
+    const BroadcastPlan plan = plan_broadcast<nreal>(                        \
+        ctx, groups.group[0].count, groups.group[0].scalar,                  \
+        groups.group[1].count, groups.group[1].scalar);                      \
+    if (plan.collapse_to_zero && !cdf_checks_after_empty(code)) {            \
+      bool any_scalar = groups.group[0].scalar || groups.group[1].scalar;    \
+      for (int k = 0; k < nreal; ++k)                                        \
+        if (ctx.in[k].len == 1) any_scalar = true;                           \
+      if (any_scalar) {                                                      \
+        const int n_chk =                                                    \
+            groups.group[0].scalar ? groups.group[0].values[0] : 0;          \
+        const int N_chk =                                                    \
+            groups.group[1].scalar ? groups.group[1].values[0] : 1;          \
+        precheck_empty_scalars<nreal>(ctx, [&](const auto&... a) {           \
+          return stan::math::fn(n_chk, N_chk, a...);                         \
+        });                                                                  \
+      }                                                                      \
+    }                                                                        \
+    IntArgBuf n_buf, N_buf;                                                  \
+    n_buf.prepare(groups.group[0].values, groups.group[0].count,             \
+                  groups.group[0].scalar, plan.target_len,                   \
+                  plan.collapse_to_zero);                                    \
+    N_buf.prepare(groups.group[1].values, groups.group[1].count,             \
+                  groups.group[1].scalar, plan.target_len,                   \
+                  plan.collapse_to_zero);                                    \
+    const auto n = n_buf.view();                                             \
+    const auto N = N_buf.view();                                             \
+    std::array<bool, 4> is_scalar = {groups.group[0].scalar,                 \
+                                     groups.group[1].scalar, false, false};  \
+    for (int k = 0; k < nreal; ++k) is_scalar[k + 2] = (ctx.in[k].len == 1); \
+    cdf_fwd_vec_planned<nreal>(                                              \
+        code, ctx, plan, is_scalar,                                          \
+        [&](const auto&... a) { return stan::math::fn(n, N, a...); });       \
+  }
+
+STANLI_TWO_INT_CDF_LIST(STANLI_DEFINE_TWO_INT_CDF_FWD_VEC)
+#undef STANLI_DEFINE_TWO_INT_CDF_FWD_VEC
 
 }  // namespace dens
 }  // namespace stanli

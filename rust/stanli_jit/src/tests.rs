@@ -433,7 +433,797 @@ impl Builder {
                 u32_(&mut w, c);
             }
         }
+        self.write_test_block_plans(&mut w);
         w
+    }
+
+    /// Test-only PLN1 emitter for synthetic `FOR_BLOCK` loops constructed by
+    /// `tests::Builder` (production modules get their plans from C++
+    /// `plan_module_block_loops` in `stanlir_block_plan.cpp`).
+    fn write_test_block_plans(&self, w: &mut Vec<u8>) {
+        use crate::slr1_gen::{
+            adj, bin, block_callout, cmp, un, FMA_CONTRACTED, FOR_BLOCK, FOR_REVERSE, IF_PUSH_BIT,
+            K_COMPENSATED, LOOP_PUSH_TRIP,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        const CAST_TO_F64: u16 = 0;
+        const CAST_TO_I32: u16 = 1;
+        const CAST_TO_I1: u16 = 2;
+        const TERNARY_FMA: u16 = 0;
+        const OP_FLAG_MAY_THROW: u8 = 1 << 0;
+        const OP_FLAG_ADJ_OVERWRITE: u8 = 1 << 3;
+
+        let inp = |o: &OpRec, k: usize| self.operands[o.first_in as usize + k];
+        let outp = |o: &OpRec, k: usize| self.operands[o.first_out as usize + k];
+        let len = |v: u32| self.types[v as usize].1 as i64;
+        let is_exact_int = |c: f64| -> Option<i64> {
+            if c.is_finite() && c == c.trunc() && c >= i32::MIN as f64 && c <= i32::MAX as f64 {
+                Some(c as i64)
+            } else {
+                None
+            }
+        };
+
+        let mut plans: Vec<(u32, u32, crate::slr1::BlockSimdPlan)> = Vec::new();
+        for (fi, f) in self.functions.iter().enumerate() {
+            let has_cell =
+                |v: u32| (v as usize) < f.val_to_cell.len() && f.val_to_cell[v as usize] != NONE;
+            let adj_off = |v: u32| -> Option<i64> {
+                if !has_cell(v) {
+                    return None;
+                }
+                let c = f.val_to_cell[v as usize] as usize;
+                let &at = f.cells.get(c)?;
+                if at < 0 || at + len(v) > f.n_adj {
+                    None
+                } else {
+                    Some(at)
+                }
+            };
+            let comp_off = |v: u32| -> Option<i64> {
+                if !has_cell(v) {
+                    return None;
+                }
+                let ci = f.val_to_cell[v as usize] as usize;
+                let &ec = f.comp.get(ci)?;
+                if ec == NONE {
+                    None
+                } else {
+                    f.cells.get(ec as usize).copied()
+                }
+            };
+            let mut stack = vec![f.body];
+            while let Some(ri) = stack.pop() {
+                for &oi in &self.regions[ri as usize].1 {
+                    let o = &self.ops[oi as usize];
+                    for k in 0..o.n_regions as u32 {
+                        stack.push(o.first_region + k);
+                    }
+                    if o.kind != op::FOR
+                        || (o.law & FOR_BLOCK) == 0
+                        || (o.law & (FOR_REVERSE | LOOP_PUSH_TRIP)) != 0
+                        || o.n_out != 0
+                        || o.n_regions != 1
+                    {
+                        continue;
+                    }
+                    let body = o.first_region as usize;
+                    let (bargs, bops) = (&self.regions[body].0, &self.regions[body].1);
+                    if bops.is_empty() || bops.len() > 256 || bargs.len() != 1 || len(bargs[0]) != 1
+                    {
+                        continue;
+                    }
+                    let iv = bargs[0];
+                    let mut p = crate::slr1::BlockSimdPlan::default();
+                    let mut defined = HashSet::new();
+                    let mut cells = HashSet::new();
+                    let mut ok = true;
+                    for &boi in bops {
+                        let bo = &self.ops[boi as usize];
+                        for k in 0..bo.n_out as usize {
+                            let y = outp(bo, k);
+                            if len(y) != 1 {
+                                ok = false;
+                            }
+                            defined.insert(y);
+                            if has_cell(y) {
+                                if let Some(off) = adj_off(y) {
+                                    cells.insert(off);
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        }
+                        if bo.kind == op::IF && bo.n_regions == 2 && bo.n_out > 0 {
+                            for r in bo.first_region..bo.first_region + 2 {
+                                for &roi in &self.regions[r as usize].1 {
+                                    let ro = &self.ops[roi as usize];
+                                    for k in 0..ro.n_out as usize {
+                                        let y = outp(ro, k);
+                                        if len(y) != 1 {
+                                            ok = false;
+                                        }
+                                        defined.insert(y);
+                                        if has_cell(y) {
+                                            if let Some(off) = adj_off(y) {
+                                                cells.insert(off);
+                                            } else {
+                                                ok = false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for &boi in bops {
+                        let bo = &self.ops[boi as usize];
+                        if bo.kind == op::ADJ_ZERO && bo.n_in == 1 {
+                            let v = inp(bo, 0);
+                            if len(v) != 1 || !defined.contains(&v) {
+                                ok = false;
+                            } else if let Some(off) = adj_off(v) {
+                                cells.insert(off);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if bo.kind == op::ADJ_READ
+                            && (bo.n_in != 1
+                                || adj_off(inp(bo, 0)).is_none_or(|o| !cells.contains(&o)))
+                        {
+                            ok = false;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    p.cell_tiles = cells.iter().copied().collect();
+                    p.cell_tiles.sort_unstable();
+                    p.body_vals.insert(iv);
+                    p.affine_iv.insert(iv, (0, false));
+                    let mut iv_non_aff = false;
+                    let mut seen_outer = false;
+                    let mut work = 0usize;
+                    let mut sh_comp: HashMap<i64, Option<i64>> = HashMap::new();
+                    let mut idx_ranges: Vec<(i64, i64, Option<i64>)> = Vec::new();
+                    let mut checked_idx: Vec<(u32, i64)> = Vec::new();
+
+                    let is_empty = |r: u32| {
+                        let rops = &self.regions[r as usize].1;
+                        rops.is_empty()
+                            || (rops.len() == 1
+                                && self.ops[rops[0] as usize].kind == op::YIELD
+                                && self.ops[rops[0] as usize].n_in == 0)
+                    };
+                    let is_rej = |r: u32| {
+                        let mut rej = false;
+                        for &roi in &self.regions[r as usize].1 {
+                            let ro = &self.ops[roi as usize];
+                            match ro.kind {
+                                op::REJECT => rej = true,
+                                op::CONST => {}
+                                op::YIELD if ro.n_in == 0 => {}
+                                _ => return false,
+                            }
+                        }
+                        rej
+                    };
+                    let check_pure = |r: u32,
+                                      p: &mut crate::slr1::BlockSimdPlan,
+                                      iv_na: &mut bool| {
+                        let rops = &self.regions[r as usize].1;
+                        if rops.is_empty() || rops.len() > 32 {
+                            return false;
+                        }
+                        for (i, &roi) in rops.iter().enumerate() {
+                            let ro = &self.ops[roi as usize];
+                            for k in 0..ro.n_in as usize {
+                                if inp(ro, k) == iv {
+                                    *iv_na = true;
+                                }
+                            }
+                            if ro.kind == op::YIELD {
+                                return i + 1 == rops.len();
+                            }
+                            if ro.flags & OP_FLAG_MAY_THROW != 0 {
+                                return false;
+                            }
+                            let y = if ro.n_out == 1 {
+                                outp(ro, 0)
+                            } else {
+                                return false;
+                            };
+                            if len(y) != 1 || (0..ro.n_in as usize).any(|k| len(inp(ro, k)) != 1) {
+                                return false;
+                            }
+                            match ro.kind {
+                                op::CONST => {
+                                    p.body_vals.insert(y);
+                                    p.const_vals.insert(y, self.pool[ro.aux as usize]);
+                                    continue;
+                                }
+                                op::UNARY
+                                    if matches!(
+                                        ro.sub,
+                                        un::NEG
+                                            | un::FABS
+                                            | un::SQRT
+                                            | un::SQUARE
+                                            | un::INV
+                                            | un::INEG
+                                            | un::NOT
+                                    ) => {}
+                                op::BINARY
+                                    if matches!(
+                                        ro.sub,
+                                        bin::ADD
+                                            | bin::SUB
+                                            | bin::MUL
+                                            | bin::DIV
+                                            | bin::IADD
+                                            | bin::ISUB
+                                            | bin::IMUL
+                                            | bin::AND
+                                            | bin::OR
+                                    ) => {}
+                                op::TERNARY
+                                    if ro.sub == TERNARY_FMA && (ro.aux & FMA_CONTRACTED) != 0 => {}
+                                op::CMP if ro.sub <= cmp::NE => {}
+                                op::SELECT => {}
+                                op::CAST if matches!(ro.sub, CAST_TO_F64 | CAST_TO_I1) => {}
+                                _ => return false,
+                            }
+                            p.body_vals.insert(y);
+                            p.val_tiles.push(y);
+                        }
+                        false
+                    };
+
+                    for &boi in bops {
+                        let bo = &self.ops[boi as usize];
+                        let note_iv = |bo: &OpRec, from: usize, to: usize, iv_na: &mut bool| {
+                            for k in from..to {
+                                if inp(bo, k) == iv {
+                                    *iv_na = true;
+                                }
+                            }
+                        };
+                        match bo.kind {
+                            op::CONST if bo.n_out == 1 => {
+                                let y = outp(bo, 0);
+                                p.body_vals.insert(y);
+                                p.const_vals.insert(y, self.pool[bo.aux as usize]);
+                            }
+                            op::YIELD if bo.n_in == 0 => {}
+                            op::UNARY
+                                if bo.n_in == 1
+                                    && bo.n_out == 1
+                                    && (bo.flags & OP_FLAG_MAY_THROW) == 0
+                                    && len(inp(bo, 0)) == 1 =>
+                            {
+                                let inline = matches!(
+                                    bo.sub,
+                                    un::NEG
+                                        | un::FABS
+                                        | un::SQRT
+                                        | un::SQUARE
+                                        | un::INV
+                                        | un::INEG
+                                        | un::NOT
+                                );
+                                if !inline && !block_callout::unary_for_block_ok(bo.sub, bo.aux) {
+                                    ok = false;
+                                    break;
+                                }
+                                if block_callout::unary_fn_id(bo.sub).is_some() {
+                                    p.has_block_callout = true;
+                                }
+                                note_iv(bo, 0, 1, &mut iv_non_aff);
+                                let y = outp(bo, 0);
+                                p.body_vals.insert(y);
+                                p.val_tiles.push(y);
+                                work += 1;
+                            }
+                            op::BINARY
+                                if bo.n_in == 2
+                                    && bo.n_out == 1
+                                    && (bo.flags & OP_FLAG_MAY_THROW) == 0
+                                    && len(inp(bo, 0)) == 1
+                                    && len(inp(bo, 1)) == 1 =>
+                            {
+                                let call = block_callout::binary_fn_id(bo.sub).is_some();
+                                if !call
+                                    && !matches!(
+                                        bo.sub,
+                                        bin::ADD
+                                            | bin::SUB
+                                            | bin::MUL
+                                            | bin::DIV
+                                            | bin::IADD
+                                            | bin::ISUB
+                                            | bin::IMUL
+                                            | bin::AND
+                                            | bin::OR
+                                    )
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                if call {
+                                    p.has_block_callout = true;
+                                }
+                                let (a, b, y) = (inp(bo, 0), inp(bo, 1), outp(bo, 0));
+                                if bo.sub == bin::IADD {
+                                    if let (Some(&(off, _)), Some(&c)) =
+                                        (p.affine_iv.get(&a), p.const_vals.get(&b))
+                                    {
+                                        if let Some(ci) = is_exact_int(c) {
+                                            p.affine_iv
+                                                .insert(y, (off.wrapping_add(ci as i32), true));
+                                        }
+                                    } else if let (Some(&c), Some(&(off, _))) =
+                                        (p.const_vals.get(&a), p.affine_iv.get(&b))
+                                    {
+                                        if let Some(ci) = is_exact_int(c) {
+                                            p.affine_iv
+                                                .insert(y, ((ci as i32).wrapping_add(off), true));
+                                        }
+                                    }
+                                } else if bo.sub == bin::ISUB {
+                                    if let (Some(&(off, _)), Some(&c)) =
+                                        (p.affine_iv.get(&a), p.const_vals.get(&b))
+                                    {
+                                        if let Some(ci) = is_exact_int(c) {
+                                            p.affine_iv
+                                                .insert(y, (off.wrapping_sub(ci as i32), true));
+                                        }
+                                    }
+                                }
+                                note_iv(bo, 0, 2, &mut iv_non_aff);
+                                p.body_vals.insert(y);
+                                p.val_tiles.push(y);
+                                work += 1;
+                            }
+                            op::TERNARY
+                                if bo.n_in == 3
+                                    && bo.n_out == 1
+                                    && bo.sub == TERNARY_FMA
+                                    && (bo.aux & FMA_CONTRACTED) != 0
+                                    && (0..3).all(|k| len(inp(bo, k)) == 1) =>
+                            {
+                                note_iv(bo, 0, 3, &mut iv_non_aff);
+                                let y = outp(bo, 0);
+                                p.body_vals.insert(y);
+                                p.val_tiles.push(y);
+                                work += 1;
+                            }
+                            op::CMP
+                                if bo.n_in == 2
+                                    && bo.n_out == 1
+                                    && bo.sub <= cmp::NE
+                                    && len(inp(bo, 0)) == 1
+                                    && len(inp(bo, 1)) == 1 =>
+                            {
+                                note_iv(bo, 0, 2, &mut iv_non_aff);
+                                let y = outp(bo, 0);
+                                p.body_vals.insert(y);
+                                p.val_tiles.push(y);
+                                work += 1;
+                            }
+                            op::SELECT
+                                if bo.n_in == 3
+                                    && bo.n_out == 1
+                                    && (0..3).all(|k| len(inp(bo, k)) == 1) =>
+                            {
+                                note_iv(bo, 0, 3, &mut iv_non_aff);
+                                let y = outp(bo, 0);
+                                p.body_vals.insert(y);
+                                p.val_tiles.push(y);
+                                work += 1;
+                            }
+                            op::CAST
+                                if bo.n_in == 1
+                                    && bo.n_out == 1
+                                    && len(inp(bo, 0)) == 1
+                                    && matches!(bo.sub, CAST_TO_F64 | CAST_TO_I1 | CAST_TO_I32) =>
+                            {
+                                if bo.sub == CAST_TO_I32 {
+                                    if seen_outer {
+                                        ok = false;
+                                        break;
+                                    }
+                                    p.has_in_body_throw = true;
+                                    p.has_cast_to_i32 = true;
+                                }
+                                note_iv(bo, 0, 1, &mut iv_non_aff);
+                                let y = outp(bo, 0);
+                                p.body_vals.insert(y);
+                                p.val_tiles.push(y);
+                                work += 1;
+                            }
+                            op::EXTRACT if !seen_outer && bo.n_in == 2 && bo.n_out == 1 => {
+                                let (base, idx, y) = (inp(bo, 0), inp(bo, 1), outp(bo, 0));
+                                if p.body_vals.contains(&base)
+                                    || len(idx) != 1
+                                    || len(base) > i32::MAX as i64
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                checked_idx.push((idx, len(base)));
+                                if let Some(&(off, wrapped)) = p.affine_iv.get(&idx) {
+                                    p.contig_checks.push((base, off, wrapped));
+                                } else {
+                                    p.has_indirect_extract = true;
+                                    if idx == iv {
+                                        iv_non_aff = true;
+                                    }
+                                }
+                                p.body_vals.insert(y);
+                                p.val_tiles.push(y);
+                                work += 1;
+                            }
+                            op::CHECK_INDEX
+                                if !seen_outer
+                                    && bo.n_in == 1
+                                    && bo.n_out == 1
+                                    && len(inp(bo, 0)) == 1 =>
+                            {
+                                p.has_check_index = true;
+                                note_iv(bo, 0, 1, &mut iv_non_aff);
+                                let y = outp(bo, 0);
+                                p.body_vals.insert(y);
+                                p.val_tiles.push(y);
+                            }
+                            op::IF
+                                if bo.n_in == 1
+                                    && bo.n_regions == 2
+                                    && (bo.law & IF_PUSH_BIT) == 0
+                                    && len(inp(bo, 0)) == 1 =>
+                            {
+                                note_iv(bo, 0, 1, &mut iv_non_aff);
+                                let (rt, re) = (bo.first_region, bo.first_region + 1);
+                                if bo.n_out == 0 {
+                                    if seen_outer {
+                                        ok = false;
+                                        break;
+                                    }
+                                    if is_rej(rt) && is_empty(re) {
+                                        p.reject_ifs.insert(boi, true);
+                                        p.has_in_body_throw = true;
+                                    } else if is_empty(rt) && is_rej(re) {
+                                        p.reject_ifs.insert(boi, false);
+                                        p.has_in_body_throw = true;
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    if !check_pure(rt, &mut p, &mut iv_non_aff)
+                                        || !check_pure(re, &mut p, &mut iv_non_aff)
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                    for k in 0..bo.n_out as usize {
+                                        let y = outp(bo, k);
+                                        p.body_vals.insert(y);
+                                        p.val_tiles.push(y);
+                                    }
+                                    work += 1;
+                                }
+                            }
+                            op::TARGET_ADD if bo.n_in == 1 && len(inp(bo, 0)) == 1 => {
+                                note_iv(bo, 0, 1, &mut iv_non_aff);
+                                p.target_adds
+                                    .push((inp(bo, 0), (bo.flags & K_COMPENSATED) != 0));
+                                work += 1;
+                            }
+                            op::ADJ_ZERO if bo.n_in == 1 => {
+                                p.uses_adj = true;
+                            }
+                            op::ADJ_READ if bo.n_in == 1 && bo.n_out == 1 => {
+                                let y = outp(bo, 0);
+                                p.body_vals.insert(y);
+                                p.val_tiles.push(y);
+                                p.uses_adj = true;
+                            }
+                            op::ADJ_ACCUM if (bo.flags & OP_FLAG_ADJ_OVERWRITE) == 0 => {
+                                p.uses_adj = true;
+                                work += 1;
+                                let comp = (bo.flags & K_COMPENSATED) != 0;
+                                let is_assign = bo.sub == adj::ASSIGN;
+                                let mut reg_dst = |dst: u32, occ: u8| -> bool {
+                                    let Some(off) = adj_off(dst) else {
+                                        return false;
+                                    };
+                                    if cells.contains(&off) {
+                                        return defined.contains(&dst);
+                                    }
+                                    if is_assign || len(dst) != 1 {
+                                        return false;
+                                    }
+                                    if comp {
+                                        let coff = comp_off(dst);
+                                        if let Some(&prev) = sh_comp.get(&off) {
+                                            if prev != coff {
+                                                return false;
+                                            }
+                                        } else {
+                                            sh_comp.insert(off, coff);
+                                        }
+                                    }
+                                    p.shadow_writes.push(crate::slr1::ShadowWrite {
+                                        op_idx: boi,
+                                        occ,
+                                        dst,
+                                        adj_off: off,
+                                        compensated: comp,
+                                    });
+                                    true
+                                };
+                                match bo.sub {
+                                    adj::WHOLE | adj::ASSIGN
+                                        if bo.n_in == 2 && len(inp(bo, 1)) == 1 =>
+                                    {
+                                        note_iv(bo, 1, 2, &mut iv_non_aff);
+                                        if !reg_dst(inp(bo, 0), 0) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    adj::LP if bo.n_in == 1 => {
+                                        if !reg_dst(inp(bo, 0), 0) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    adj::SELECT_ROUTE
+                                        if bo.n_in == 3
+                                            && len(inp(bo, 1)) == 1
+                                            && len(inp(bo, 2)) == 1 =>
+                                    {
+                                        note_iv(bo, 1, 3, &mut iv_non_aff);
+                                        if !reg_dst(inp(bo, 0), 0) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    adj::INDEX if bo.n_in == 3 && !comp => {
+                                        let (dst, val, idx) = (inp(bo, 0), inp(bo, 1), inp(bo, 2));
+                                        let Some(doff) = adj_off(dst) else {
+                                            ok = false;
+                                            break;
+                                        };
+                                        if len(dst) <= 1
+                                            || len(dst) > i32::MAX as i64
+                                            || len(idx) != 1
+                                            || len(val) != 1
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
+                                        if val == iv {
+                                            iv_non_aff = true;
+                                        }
+                                        if let Some(&(off, wrapped)) = p.affine_iv.get(&idx) {
+                                            p.contig_checks.push((dst, off, wrapped));
+                                            idx_ranges.push((doff, len(dst), Some(off as i64)));
+                                        } else {
+                                            let proven = checked_idx
+                                                .iter()
+                                                .any(|&(v, bl)| v == idx && bl <= len(dst));
+                                            if seen_outer && !proven {
+                                                ok = false;
+                                                break;
+                                            }
+                                            if proven {
+                                                p.proven_indirect_adj_idx.insert(boi);
+                                            }
+                                            if idx == iv {
+                                                iv_non_aff = true;
+                                            }
+                                            p.has_indirect_adj_index = true;
+                                            idx_ranges.push((doff, len(dst), None));
+                                        }
+                                        seen_outer = true;
+                                        p.has_adj_index = true;
+                                    }
+                                    adj::UNARY_RULE
+                                        if bo.n_in >= 4 && (1..4).all(|k| len(inp(bo, k)) == 1) =>
+                                    {
+                                        let uop = (bo.aux & 0xFFFF) as u16;
+                                        if !matches!(
+                                            uop,
+                                            un::NEG
+                                                | un::EXP
+                                                | un::LOG
+                                                | un::LOG1P
+                                                | un::LOG1M
+                                                | un::LGAMMA
+                                                | un::LOG1P_EXP
+                                                | un::SQRT
+                                                | un::SQUARE
+                                                | un::INV
+                                                | un::FABS
+                                                | un::FLOOR
+                                                | un::CEIL
+                                                | un::TRUNC
+                                                | un::ROUND
+                                                | un::INEG
+                                                | un::NOT
+                                                | un::IABS
+                                        ) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        if block_callout::adj_unary_slope_fn_id(uop).is_some() {
+                                            p.has_block_callout = true;
+                                        }
+                                        note_iv(bo, 1, 4, &mut iv_non_aff);
+                                        if !reg_dst(inp(bo, 0), 0) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    adj::BINARY_RULE
+                                        if bo.n_in >= 6 && (2..6).all(|k| len(inp(bo, k)) == 1) =>
+                                    {
+                                        let bop = (bo.aux & 0xFFFF) as u16;
+                                        if !matches!(bop, bin::ADD | bin::SUB | bin::MUL | bin::DIV)
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
+                                        note_iv(bo, 2, 6, &mut iv_non_aff);
+                                        if (bo.aux >> 16) & 1 != 0 && !reg_dst(inp(bo, 0), 0) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        if (bo.aux >> 17) & 1 != 0 && !reg_dst(inp(bo, 1), 1) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    adj::TERNARY_RULE
+                                        if bo.n_in >= 8
+                                            && (bo.aux & 0xFFFF) as u16 == TERNARY_FMA
+                                            && (3..8).all(|k| len(inp(bo, k)) == 1) =>
+                                    {
+                                        note_iv(bo, 3, 8, &mut iv_non_aff);
+                                        if (bo.aux >> 16) & 1 != 0 && !reg_dst(inp(bo, 0), 0) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        if (bo.aux >> 17) & 1 != 0 && !reg_dst(inp(bo, 1), 1) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        if (bo.aux >> 18) & 1 != 0 && !reg_dst(inp(bo, 2), 2) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok || work == 0 {
+                        continue;
+                    }
+                    for (ia, &(ioff, ilen, iaff)) in idx_ranges.iter().enumerate() {
+                        let iend = ioff + ilen;
+                        if cells.iter().any(|&c| c >= ioff && c < iend)
+                            || p.shadow_writes.iter().any(|sw| sw.adj_off >= ioff && sw.adj_off < iend)
+                            || idx_ranges[ia + 1..].iter().any(|&(joff, jlen, jaff)| {
+                                ioff < joff + jlen
+                                    && joff < iend
+                                    && !matches!((iaff, jaff), (Some(a), Some(b)) if ioff + a == joff + b)
+                            })
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    if iv_non_aff {
+                        p.val_tiles.push(iv);
+                    }
+                    let n_vals = p.val_tiles.iter().filter(|&&v| v != iv).count();
+                    if (n_vals + 1 + p.cell_tiles.len() + p.shadow_writes.len() + 2) * 512
+                        > 512 * 1024
+                    {
+                        continue;
+                    }
+                    plans.push((fi as u32, oi, p));
+                }
+            }
+        }
+        if plans.is_empty() {
+            return;
+        }
+        let u8_ = |w: &mut Vec<u8>, x: u8| w.push(x);
+        let u32_ = |w: &mut Vec<u8>, x: u32| w.extend_from_slice(&x.to_le_bytes());
+        let i32_ = |w: &mut Vec<u8>, x: i32| w.extend_from_slice(&x.to_le_bytes());
+        let i64_ = |w: &mut Vec<u8>, x: i64| w.extend_from_slice(&x.to_le_bytes());
+        u32_(w, crate::slr1::BLOCK_PLAN_MAGIC);
+        u32_(w, plans.len() as u32);
+        for (fi, oi, p) in &plans {
+            u32_(w, *fi);
+            u32_(w, *oi);
+            let flags = u8::from(p.uses_adj)
+                | (u8::from(p.has_block_callout) << 1)
+                | (u8::from(p.has_indirect_extract) << 2)
+                | (u8::from(p.has_check_index) << 3)
+                | (u8::from(p.has_adj_index) << 4)
+                | (u8::from(p.has_indirect_adj_index) << 5)
+                | (u8::from(p.has_in_body_throw) << 6)
+                | (u8::from(p.has_cast_to_i32) << 7);
+            u8_(w, flags);
+            u32_(w, p.val_tiles.len() as u32);
+            for &v in &p.val_tiles {
+                u32_(w, v);
+            }
+            u32_(w, p.body_vals.len() as u32);
+            for &v in &p.body_vals {
+                u32_(w, v);
+            }
+            u32_(w, p.cell_tiles.len() as u32);
+            for &c in &p.cell_tiles {
+                i64_(w, c);
+            }
+            u32_(w, p.const_vals.len() as u32);
+            for (&v, &c) in &p.const_vals {
+                u32_(w, v);
+                i64_(w, c.to_bits() as i64);
+            }
+            u32_(w, p.affine_iv.len() as u32);
+            for (&v, &(off, wr)) in &p.affine_iv {
+                u32_(w, v);
+                i32_(w, off);
+                u8_(w, u8::from(wr));
+            }
+            u32_(w, p.contig_checks.len() as u32);
+            for &(b, off, wr) in &p.contig_checks {
+                u32_(w, b);
+                i32_(w, off);
+                u8_(w, u8::from(wr));
+            }
+            u32_(w, p.reject_ifs.len() as u32);
+            for (&roi, &on_t) in &p.reject_ifs {
+                u32_(w, roi);
+                u8_(w, u8::from(on_t));
+            }
+            u32_(w, p.target_adds.len() as u32);
+            for &(v, c) in &p.target_adds {
+                u32_(w, v);
+                u8_(w, u8::from(c));
+            }
+            u32_(w, p.shadow_writes.len() as u32);
+            for sw in &p.shadow_writes {
+                u32_(w, sw.op_idx);
+                u8_(w, sw.occ);
+                u32_(w, sw.dst);
+                i64_(w, sw.adj_off);
+                u8_(w, u8::from(sw.compensated));
+            }
+            u32_(w, p.proven_indirect_adj_idx.len() as u32);
+            for &poi in &p.proven_indirect_adj_idx {
+                u32_(w, poi);
+            }
+        }
     }
 }
 

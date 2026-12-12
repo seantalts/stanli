@@ -1,0 +1,207 @@
+// The canonical pass schedule of a whole-model program (stanlir_passes.hpp:
+// run_model_pipeline). Lowering (stanlir_lower_mir.cpp) builds the plain
+// function; this file decides which passes run on it and in what order;
+// finish_program then differentiates it (build_reverse_ad) and lowers it to
+// core ops (lower_to_core).
+//
+// The phases, in order:
+//
+//   1. Normalize     the function as lowered ("lower").
+//   2. Prep-Data     loops over data become tables built at preparation.
+//   3. Scalar/Loop   rerolling, the fixed point of run_stanlir_passes, the
+//                    density sums and the GLM and dot fusions.
+//   4. Stdlib-Inline vectorized stdlib densities become StanLIR loops, and
+//                    the passes that the inlined loops expose run again.
+//   5. Loop cleanup  elementwise fusion and the hoists that need the fused
+//                    loops; then whole-container gathers become kernels.
+//   6. ParFor        a long log_prob loop becomes a parallel kernel call.
+//   7. AD and core   finish_program: build_reverse_ad, lower_to_core.
+//
+// Stdlib inlining runs after the scalar fixed point, not before it: the
+// fixed point sees one CallKernel per density, which the reroll and fusion
+// passes match, and the inlined loops then get the cleanup that they need.
+//
+// Each stage reports its name to ModelPasses::after_stage (--dump-passes).
+// A stage that changes nothing reports nothing when its pass says so. The
+// names are part of the dump format: keep them stable.
+#include <stanli/parfor_loop.hpp>
+#include <stanli/stanlir_fuse_glm.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_verify.hpp>
+
+#include <cstdint>
+
+namespace stanli {
+namespace ir {
+
+namespace {
+
+class ModelPipeline {
+ public:
+  ModelPipeline(Module& m, uint32_t fn, const ModelPasses& passes)
+      : m_(m), fn_(fn), passes_(passes) {
+    opt_.cse_regroup = passes.cse_regroup;
+  }
+
+  void run(bool forward_only, bool outline_parfor) {
+    stage("lower");
+    if (!forward_only) prep_data();
+    // A forward-only program runs once per draw, which does not repay the
+    // preparation time and code size of copying loops.
+    opt_.unswitch = !forward_only;
+    if (forward_only) {
+      run_stanlir_passes(m_, fn_, opt_);
+      stage("stanlir_passes");
+      pass_fuse_run_dots(m_, fn_, false);
+      stage("fuse_run_dots");
+      return;
+    }
+    scalar_and_loop();
+    const int n_inlined = stdlib_inline();
+    loop_cleanup(n_inlined);
+    if (outline_parfor) pass_outline_parfor_loops(m_, fn_);
+  }
+
+ private:
+  void stage(const char* name) {
+    assert_function_valid(m_, FuncId{fn_}, IrStage::High, name);
+    if (passes_.after_stage) passes_.after_stage(name, m_, fn_);
+  }
+
+  bool hoist_and_spec() {
+    return pass_loop_data_hoist_and_spec(m_, fn_, opt_, nullptr,
+                                         &hoist_table_bytes_,
+                                         &hoist_eval_ops_) > 0;
+  }
+
+  bool fold_loop_target_terms() {
+    return pass_fold_loop_target_terms(m_, fn_, opt_, nullptr,
+                                       &hoist_eval_ops_) > 0;
+  }
+
+  // 2. Prep-Data.
+  void prep_data() {
+    pass_loop_data_tables(m_, fn_, opt_);
+    stage("loop_data_tables");
+    if (hoist_and_spec()) {
+      stage("loop_data_hoist_and_spec");
+      pass_loop_data_tables(m_, fn_, opt_);
+      stage("loop_data_tables_post_hoist");
+    }
+  }
+
+  // 3. Scalar/Loop fixed point.
+  void scalar_and_loop() {
+    // An unrolled loop of scalar density calls becomes one vector call
+    // before the other passes merge or hoist parts of its trips.
+    pass_reroll_densities(m_, fn_);
+    stage("reroll_densities");
+    run_stanlir_passes(m_, fn_, opt_);
+    stage("stanlir_passes");
+    if (fold_loop_target_terms()) stage("fold_loop_target_terms");
+    // An unrolled loop of scalar density calls adds its terms as the vector
+    // call that the graph engine rerolled it into did.
+    pass_sum_density_runs(m_, fn_);
+    stage("sum_density_runs");
+    // Before the GLM fusion, which then sees the whole-container ops of a
+    // vectorized loop (mu[n] += r[J[n]] * Z[n]) as it sees those that the
+    // compiler vectorized.
+    if (passes_.vectorize_for_interp) {
+      pass_vectorize_for_interp(m_, fn_, nullptr);
+      stage("vectorize_for_interp");
+    }
+    // The rows that pass_reroll_densities and the loop vectorizer batch from
+    // the trips of a rating scale or partial credit model.
+    const FuseGlmOptions glm = fuse_glm_options_from_env();
+    if (glm.enabled) {
+      pass_fuse_categorical_glm(m_, fn_);
+      stage("fuse_categorical_glm");
+      pass_fuse_glm_gather(m_, fn_, glm);
+      stage("fuse_glm_gather");
+    }
+    pass_fuse_run_dots(m_, fn_, true);
+    stage("fuse_run_dots");
+  }
+
+  // 4. Stdlib-Inline. Returns the number of densities inlined.
+  int stdlib_inline() {
+    JitPolicy jit_pol;
+    jit_pol.apply_env();
+    // When the Cranelift JIT is unavailable at runtime (no-JIT builds, WASM,
+    // or processes that cannot map executable memory), keep vectorized
+    // (N > 1) stdlib densities as AOT-compiled C++ SIMD kernel calls rather
+    // than expanding them into interpreted kForBlock loops. Under
+    // STANLI_DISABLE_JIT=1 (JitMode::Off) in a JIT-compiled build, avoid
+    // probing executable memory (preserving a probe-free opt-out for
+    // seccomp) while keeping the same IR as JIT-on so check_jit_bits
+    // verifies exact interpreter-vs-JIT bit parity.
+    opt_.inline_vec_stdlib =
+        jit_compiled_in() && (jit_pol.mode == JitMode::Off || jit_available());
+    const int n_inlined = pass_inline_stdlib_densities(m_, fn_, opt_);
+    stage("inline_stdlib_densities");
+    if (n_inlined == 0) return 0;
+    if (hoist_and_spec()) stage("loop_data_hoist_and_spec_post_stdlib");
+    pass_const_fold_and_licm(m_, fn_, opt_);
+    pass_dce_and_cleanup(m_, fn_);
+    stage("licm_post_stdlib_hoist");
+    if (pass_partition_data_select_loops(m_, fn_, opt_) > 0) {
+      stage("partition_data_select_loops");
+      pass_cse(m_, fn_, opt_);
+      pass_dce_and_cleanup(m_, fn_);
+      stage("cse_post_partition");
+    }
+    return n_inlined;
+  }
+
+  // 5. Loop cleanup.
+  void loop_cleanup(int n_inlined) {
+    const int n_fused = pass_fuse_elementwise_into_loops(m_, fn_, opt_);
+    if (n_fused > 0) {
+      stage("fuse_elementwise_into_loops");
+      if (opt_.const_fold || opt_.licm) pass_const_fold_and_licm(m_, fn_, opt_);
+      if (opt_.cse) pass_cse(m_, fn_, opt_);
+      pass_dce_and_cleanup(m_, fn_);
+      stage("cleanup_post_fuse_elementwise");
+    }
+    if ((n_inlined > 0 || n_fused > 0) && fold_loop_target_terms()) {
+      stage("fold_loop_target_terms_post_stdlib");
+      pass_dce_and_cleanup(m_, fn_);
+    }
+    if (pass_guard_inv_target_loops(m_, fn_) > 0) {
+      stage("guard_inv_target_loops");
+      pass_dce_and_cleanup(m_, fn_);
+    }
+    if (pass_hoist_loop_inv_div(m_, fn_) > 0) {
+      stage("hoist_loop_inv_div");
+      pass_dce_and_cleanup(m_, fn_);
+    }
+    if (pass_hoist_unary_past_gather(m_, fn_) > 0)
+      stage("hoist_unary_past_gather");
+    if (pass_lower_pow_int(m_, fn_) > 0) {
+      pass_dce_and_cleanup(m_, fn_);
+      stage("lower_pow_int");
+    }
+    pass_gather_kernels(m_, fn_);
+    stage("gather_kernels");
+  }
+
+  Module& m_;
+  const uint32_t fn_;
+  const ModelPasses& passes_;
+  PassOptions opt_;
+  int64_t hoist_table_bytes_ = 0;
+  int64_t hoist_eval_ops_ = 0;
+};
+
+}  // namespace
+
+void run_model_pipeline(Module& m, uint32_t fn_idx, const ModelPasses& passes,
+                        bool forward_only, bool outline_parfor) {
+  if (!passes.enabled) return;
+  ModelPipeline(m, fn_idx, passes).run(forward_only, outline_parfor);
+}
+
+}  // namespace ir
+}  // namespace stanli

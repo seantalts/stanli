@@ -36,6 +36,7 @@
 #include <stan/math/prim/fun/lbeta.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -471,9 +472,32 @@ namespace wasm_math {
 #endif
 }
 
-[[gnu::noinline]] inline void block_lgamma(const double* in, double* out,
-                                           int nb) noexcept {
-  for (int i = 0; i < nb; ++i) out[i] = stan::math::lgamma(in[i]);
+inline const double* lgamma_int_table() noexcept {
+  static constexpr int kLgammaIntTableN = 513;
+  static const auto kLgammaIntTable = []() {
+    std::array<double, kLgammaIntTableN> t{};
+    t[0] = std::numeric_limits<double>::infinity();
+    for (int k = 1; k < kLgammaIntTableN; ++k)
+      t[(size_t)k] = stan::math::lgamma(static_cast<double>(k));
+    return t;
+  }();
+  return kLgammaIntTable.data();
+}
+
+inline void block_lgamma(const double* __restrict in, double* __restrict out,
+                         int nb) noexcept {
+  const double* __restrict tbl = lgamma_int_table();
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    if (__builtin_expect(x >= 1.0 && x < 512.0, 1)) {
+      const int k = static_cast<int>(x);
+      if (__builtin_expect(static_cast<double>(k) == x, 1)) {
+        out[i] = tbl[(size_t)k];
+        continue;
+      }
+    }
+    out[i] = stan::math::lgamma(x);
+  }
 }
 
 [[gnu::noinline]] inline void block_lbeta(const double* a, const double* b,
@@ -844,7 +868,7 @@ template <int K, int kI>
   };
   const unsigned all_scalar = (1u << K) - 1;
   unsigned scalars = all_scalar;
-  if (!mode.elementwise && N > 1) {
+  if (!mode.elementwise && N >= 8) {
     scalars = 0;
     for (int k = 0; k < K; ++k) scalars |= (arg_len[k] == 1 ? 1u : 0u) << k;
   }
@@ -1081,27 +1105,50 @@ template <int K, int kI>
     if (outside) return no_gradient(kNegInf);
   }
   load(0);
+  unsigned run_variant = variant;
+  bool used_once = false;
   CompensatedSum lp, gs[kR > 0 ? kR : 1];
   if (once != d.none_variant) {
     std::fill(g, g + K, 0.0);
     const double v = grad ? d.element_grad(once, x, pre, g, fam_active)
                           : d.element_val(once, x, pre, g, fam_active);
-    lp.add((double)N * v);
-    if (grad)
+    const double nv = (double)N * v;
+    bool once_fin = std::isfinite(nv);
+    if (grad && once_fin)
       for (int r = 0; r < kR; ++r)
-        if (ra[r].len == 1) gs[r].add((double)N * g[kI + r]);
+        if (ra[r].len == 1 && ((fam_active >> (kI + r)) & 1) &&
+            !std::isfinite((double)N * g[kI + r]))
+          once_fin = false;
+    if (once_fin) {
+      used_once = true;
+      lp.add(nv);
+      if (grad)
+        for (int r = 0; r < kR; ++r)
+          if (ra[r].len == 1) gs[r].add((double)N * g[kI + r]);
+    } else {
+      // Non-finite scalar-only term or derivative (e.g. subnormal scale):
+      // evaluate all terms together without splitting.
+      run_variant = keep ? d.variant_fn(keep, all_scalar) : d.none_variant;
+    }
   }
-  if (variant == d.none_variant) {
+  if (run_variant == d.none_variant) {
     if (grad)
       for (int r = 0; r < kR; ++r)
         if (ra[r].len != 1)
           std::fill(ctx.scratch + off[r], ctx.scratch + off[r] + N, 0.0);
   }
-  const auto loop = [&](auto G) {
+  const auto loop = [&](auto G, unsigned start_v, bool allow_prologue,
+                        bool allow_retry) {
     constexpr bool kGrad = decltype(G)::value;
-    unsigned v = variant;
-    if (const PrologueFn p = kGrad ? d.prologue_grad(v) : d.prologue_val(v)) {
-      if (!p(x, pre)) v = d.fallback_fn(v);
+    unsigned v = start_v;
+    bool used_prologue = false;
+    if (allow_prologue) {
+      if (const PrologueFn p = kGrad ? d.prologue_grad(v) : d.prologue_val(v)) {
+        if (p(x, pre))
+          used_prologue = true;
+        else
+          v = d.fallback_fn(v);
+      }
     }
     const BlockFn block = kGrad ? d.block_grad(v) : d.block_val(v);
     alignas(64) double xbuf[K][kB];
@@ -1145,10 +1192,7 @@ template <int K, int kI>
           xb[k] = xbuf[k];
         }
       }
-      if constexpr (kGrad)
-        for (int r = 0; r < kR; ++r)
-          if ((act >> (kI + r)) & 1)
-            std::fill(gb[kI + r], gb[kI + r] + nb, 0.0);
+
       block(xb, pre, lpb, gb, act, nb);
       l.add(block_sum(lpb, m));
       if constexpr (kGrad) {
@@ -1161,11 +1205,52 @@ template <int K, int kI>
         }
       }
     }
+    if (allow_retry &&
+        ((used_prologue && v != d.fallback_fn(v)) || used_once)) {
+      bool ok = std::isfinite(l.value());
+      if constexpr (kGrad) {
+        if (ok) {
+          for (int r = 0; r < kR; ++r) {
+            if (!((act >> (kI + r)) & 1)) continue;
+            if (ra[r].len == 1) {
+              if (!std::isfinite(s[r].value())) {
+                ok = false;
+                break;
+              }
+            } else {
+              const double* p = ctx.scratch + off[r];
+              for (int64_t i = 0; i < N; ++i) {
+                if (!std::isfinite(p[i])) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (!ok) break;
+            }
+          }
+        }
+      }
+      if (!ok) return false;
+    }
     lp = l;
     for (int r = 0; r < kR; ++r) gs[r] = s[r];
+    return true;
   };
-  if (variant != d.none_variant)
-    grad ? loop(std::true_type{}) : loop(std::false_type{});
+  if (run_variant != d.none_variant) {
+    const bool ok = grad ? loop(std::true_type{}, run_variant, true, true)
+                         : loop(std::false_type{}, run_variant, true, true);
+    if (!ok) {
+      lp = CompensatedSum{};
+      for (int r = 0; r < kR; ++r) gs[r] = CompensatedSum{};
+      const unsigned fb =
+          used_once ? (keep ? d.variant_fn(keep, all_scalar) : d.none_variant)
+                    : d.fallback_fn(run_variant);
+      if (fb != d.none_variant) {
+        grad ? loop(std::true_type{}, fb, false, false)
+             : loop(std::false_type{}, fb, false, false);
+      }
+    }
+  }
   ctx.out.data[0] = lp.value();
   if (!grad) return;
   for (int r = 0; r < kR; ++r)

@@ -161,18 +161,18 @@ struct poisson_lpmf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v5 = ir::binary_value_of<(ir::BinaryOp)19>(x[0], x[1]);
-    const double v6 = ir::binary_value_of<(ir::BinaryOp)1>(v5, x[1]);
+    const double v6 = ir::binary_value_of<(ir::BinaryOp)19>(x[0], x[1]);
+    const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(v6, x[1]);
     if constexpr (kGrad) {
       double sink = 0.0;
-      double a6 = 0.0;
-      a6 += 1.0;
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, v5, x[1], v6, a6, sink, g[1]);
-      ir::binary_pullback_of<(ir::BinaryOp)19>(0, x[0], x[1], v5, a6, g[0], g[1]);
+      double a7 = 0.0;
+      a7 += 1.0;
+      ir::binary_pullback_of<(ir::BinaryOp)1>(0, v6, x[1], v7, a7, sink, g[1]);
+      ir::binary_pullback_of<(ir::BinaryOp)19>(0, x[0], x[1], v6, a7, sink, g[1]);
     } else {
       (void)g;
     }
-    return v6;
+    return v7;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -197,26 +197,22 @@ struct poisson_lpmf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v5 = ir::binary_value_of<(ir::BinaryOp)19>(x[0], x[1]);
-    const double v6 = ir::binary_value_of<(ir::BinaryOp)1>(v5, x[1]);
-    const double v8 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], 0x1.0000000000000p+0);
-    const double v9 = ir::table_value_of<360u>(v8);
-    const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v6, v10);
+    const double v6 = ir::binary_value_of<(ir::BinaryOp)19>(x[0], x[1]);
+    const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(v6, x[1]);
+    const double v9 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], 0x1.0000000000000p+0);
+    const double v10 = ir::table_value_of<360u>(v9);
+    const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10);
+    const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(v7, v11);
     if constexpr (kGrad) {
       double sink = 0.0;
-      double a8 = 0.0;
-      double a11 = 0.0;
-      a11 += 1.0;
-      const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a11);
-      ir::table_pullback_of<360u>(v8, v9, v13, a8);
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], 0x1.0000000000000p+0, v8, a8, g[0], sink);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, v5, x[1], v6, a11, sink, g[1]);
-      ir::binary_pullback_of<(ir::BinaryOp)19>(0, x[0], x[1], v5, a11, g[0], g[1]);
+      double a12 = 0.0;
+      a12 += 1.0;
+      ir::binary_pullback_of<(ir::BinaryOp)1>(0, v6, x[1], v7, a12, sink, g[1]);
+      ir::binary_pullback_of<(ir::BinaryOp)19>(0, x[0], x[1], v6, a12, sink, g[1]);
     } else {
       (void)g;
     }
-    return v11;
+    return v12;
   }
   template <bool kGrad>
   static void v1_block(const double* const* xb, const double* pre,
@@ -225,19 +221,194 @@ struct poisson_lpmf_family {
     (void)pre;
     (void)gb;
     (void)act;
+    alignas(64) double v6[kB];
+    alignas(64) double v7[kB];
+    alignas(64) double v9[kB];
+    alignas(64) double v10[kB];
+    for (int i = 0; i < nb; ++i) {
+      v6[i] = ir::binary_value_of<(ir::BinaryOp)19>(xb[0][i], xb[1][i]);
+      v7[i] = ir::binary_value_of<(ir::BinaryOp)1>(v6[i], xb[1][i]);
+      v9[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[0][i], 0x1.0000000000000p+0);
+    }
+    block_lgamma(v9, v10, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10[i]);
+      const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(v7[i], v11);
+      lpb[i] = v12;
+    }
+    if constexpr (kGrad) {
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double sink = 0.0;
+        double a12 = 0.0;
+        a12 += 1.0;
+        ir::binary_pullback_of<(ir::BinaryOp)1>(0, v6[i], xb[1][i], v7[i], a12, sink, g[1]);
+        ir::binary_pullback_of<(ir::BinaryOp)19>(0, xb[0][i], xb[1][i], v6[i], a12, sink, g[1]);
+        for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
+      }
+    }
+  }
+  // poisson_element_1_s2 (broadcast-hoisted via C++ StanLIR)
+  template <bool kGrad>
+  static bool v2_prologue(const double* x, double* pre) {
+    (void)x;
+    if (!(x[1] > 0.0)) return false;
+    const double v5 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
+    pre[0] = v5;
+    if (!std::isfinite(pre[0])) return false;
+    if constexpr (kGrad) {
+      {
+        const double v5 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
+        double g[kArgs] = {};
+        double a5 = 0.0;
+        a5 += 1.0;
+        const double v7 = ir::binary_value_of<(ir::BinaryOp)3>(a5, x[1]);
+        g[1] += v7;
+        pre[1] = g[1];
+        if (!std::isfinite(pre[1])) return false;
+      }
+    }
+    return true;
+  }
+  template <bool kGrad>
+  [[gnu::always_inline]] static inline double v2(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
+    (void)pre;
+    (void)act;
+    const double v9 = (x[0] == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(x[0], pre[0]);
+    const double v11 = (v9 != 0.0) ? 0x0.0p+0 : v10;
+    const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(v11, x[1]);
+    if constexpr (kGrad) {
+      double apre[1] = {};
+      double a12 = 0.0;
+      a12 += 1.0;
+      const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a12);
+      const double v16 = (v9 != 0.0) ? 0x0.0p+0 : a12;
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)2>(v16, x[0]);
+      apre[0] += v17;
+      g[1] += v14;
+      g[1] += apre[0] * pre[1];
+    } else {
+      (void)g;
+    }
+    return v12;
+  }
+  template <bool kGrad>
+  static void v2_block(const double* const* xb, const double* pre,
+                         double* __restrict lpb, double (*__restrict gb)[kB],
+                         unsigned act, int nb) {
+    (void)pre;
+    (void)gb;
+    (void)act;
+    STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       double x[kArgs];
       for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
       double g[kArgs] = {};
-      lpb[i] = v1<kGrad>(x, pre, g, act);
+      lpb[i] = v2<kGrad>(x, pre, g, act);
       if constexpr (kGrad) {
         for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
-  static constexpr int kPre = 1;
+  // poisson_element_3_s2 (broadcast-hoisted via C++ StanLIR)
+  template <bool kGrad>
+  static bool v3_prologue(const double* x, double* pre) {
+    (void)x;
+    if (!(x[1] > 0.0)) return false;
+    const double v5 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
+    pre[0] = v5;
+    if (!std::isfinite(pre[0])) return false;
+    if constexpr (kGrad) {
+      {
+        const double v5 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
+        double g[kArgs] = {};
+        double a5 = 0.0;
+        a5 += 1.0;
+        const double v7 = ir::binary_value_of<(ir::BinaryOp)3>(a5, x[1]);
+        g[1] += v7;
+        pre[1] = g[1];
+        if (!std::isfinite(pre[1])) return false;
+      }
+    }
+    return true;
+  }
+  template <bool kGrad>
+  [[gnu::always_inline]] static inline double v3(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
+    (void)pre;
+    (void)act;
+    const double v9 = (x[0] == 0x0.0p+0) ? 1.0 : 0.0;
+    const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(x[0], pre[0]);
+    const double v11 = (v9 != 0.0) ? 0x0.0p+0 : v10;
+    const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(v11, x[1]);
+    const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], 0x1.0000000000000p+0);
+    const double v15 = ir::table_value_of<360u>(v14);
+    const double v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v15);
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)0>(v12, v16);
+    if constexpr (kGrad) {
+      double apre[1] = {};
+      double a17 = 0.0;
+      a17 += 1.0;
+      const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a17);
+      const double v21 = (v9 != 0.0) ? 0x0.0p+0 : a17;
+      const double v22 = ir::binary_value_of<(ir::BinaryOp)2>(v21, x[0]);
+      apre[0] += v22;
+      g[1] += v19;
+      g[1] += apre[0] * pre[1];
+    } else {
+      (void)g;
+    }
+    return v17;
+  }
+  template <bool kGrad>
+  static void v3_block(const double* const* xb, const double* pre,
+                         double* __restrict lpb, double (*__restrict gb)[kB],
+                         unsigned act, int nb) {
+    (void)pre;
+    (void)gb;
+    (void)act;
+    alignas(64) double v9[kB];
+    alignas(64) double v12[kB];
+    alignas(64) double v14[kB];
+    alignas(64) double v15[kB];
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      v9[i] = (xb[0][i] == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(xb[0][i], pre[0]);
+      const double v11 = (v9[i] != 0.0) ? 0x0.0p+0 : v10;
+      v12[i] = ir::binary_value_of<(ir::BinaryOp)1>(v11, xb[1][i]);
+      v14[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[0][i], 0x1.0000000000000p+0);
+    }
+    block_lgamma(v14, v15, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v15[i]);
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)0>(v12[i], v16);
+      lpb[i] = v17;
+    }
+    if constexpr (kGrad) {
+      STANLI_LANES
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double apre[1] = {};
+        double a17 = 0.0;
+        a17 += 1.0;
+        const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a17);
+        const double v21 = (v9[i] != 0.0) ? 0x0.0p+0 : a17;
+        const double v22 = ir::binary_value_of<(ir::BinaryOp)2>(v21, xb[0][i]);
+        apre[0] += v22;
+        g[1] += v19;
+        g[1] += apre[0] * pre[1];
+        for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
+      }
+    }
+  }
+  static constexpr int kPre = 2;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 1u:
         return 0u;
@@ -246,10 +417,32 @@ struct poisson_lpmf_family {
     }
     return kNone;
   }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    if ((scalars & 1u) == 0u && scalars != 0u && scalars != 3u) {
+      switch (keep) {
+        case 1u:
+          if ((scalars & 0x2u) == 0x2u) return 2u;
+          break;
+        case 3u:
+          if ((scalars & 0x2u) == 0x2u) return 3u;
+          break;
+      }
+    }
+    return base_variant(keep);
+  }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>
   static bool prologue(unsigned, const double*, double*) { return true; }
-  static unsigned fallback(unsigned v) { return v; }
+  static unsigned fallback(unsigned v) {
+    switch (v) {
+      case 2u:
+        return 0u;
+      case 3u:
+        return 1u;
+    }
+    return v;
+  }
   template <bool kGrad>
   static double element(unsigned v, const double* x, const double* pre,
                         double* g, unsigned act) {
@@ -258,6 +451,10 @@ struct poisson_lpmf_family {
         return v0<kGrad>(x, pre, g, act);
       case 1u:
         return v1<kGrad>(x, pre, g, act);
+      case 2u:
+        return v2<kGrad>(x, pre, g, act);
+      case 3u:
+        return v3<kGrad>(x, pre, g, act);
     }
     return 0.0;
   }
@@ -268,9 +465,21 @@ struct poisson_lpmf_family {
         return &v0_block<kGrad>;
       case 1u:
         return &v1_block<kGrad>;
+      case 2u:
+        return &v2_block<kGrad>;
+      case 3u:
+        return &v3_block<kGrad>;
     }
     return nullptr;
   }
   template <bool kGrad>
-  static PrologueFn prologue_fn(unsigned) { return nullptr; }
+  static PrologueFn prologue_fn(unsigned v) {
+    switch (v) {
+      case 2u:
+        return &v2_prologue<kGrad>;
+      case 3u:
+        return &v3_prologue<kGrad>;
+    }
+    return nullptr;
+  }
 };

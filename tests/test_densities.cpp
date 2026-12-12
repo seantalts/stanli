@@ -1825,6 +1825,295 @@ static void check_ordered_probit_edges() {
   }
 }
 
+static void check_collapsed_legacy_cdfs() {
+  using namespace stanli;
+  using stan::math::var;
+  auto catch_domain_msg = [](auto&& fn) {
+    std::string msg;
+    try {
+      fn();
+    } catch (const std::domain_error& e) {
+      msg = e.what();
+    }
+    return msg;
+  };
+
+  // (a) All-scalar domain error messages must say "is ", NOT "[1] is ".
+  {
+    const std::string m1 = catch_domain_msg([&] {
+      (void)testutil::run_one_op(OP_GAMMA_LCDF, {{1.0}, {-1.0}, {1.0}},
+                                 {true, true, true}, {}, 0x07u);
+    });
+    expect_true("gamma_lcdf scalar err",
+                m1.find("Shape parameter is -1") != std::string::npos);
+
+    const std::string m2 = catch_domain_msg([&] {
+      (void)testutil::run_one_op(OP_BETA_CDF, {{0.5}, {-1.0}, {2.0}},
+                                 {true, true, true}, {}, 0x07u);
+    });
+    expect_true("beta_cdf scalar err",
+                m2.find("First shape parameter is -1") != std::string::npos);
+
+    const std::string m3 = catch_domain_msg([&] {
+      (void)testutil::run_one_op(OP_STUDENT_T_LCCDF,
+                                 {{0.5}, {5.0}, {0.0}, {-1.0}},
+                                 {true, true, true, true}, {}, 0x0Fu);
+    });
+    expect_true("student_t_lccdf scalar err",
+                m3.find("Scale parameter is -1") != std::string::npos);
+
+    const std::string m4 = catch_domain_msg([&] {
+      (void)testutil::run_one_op(OP_NORMAL_LCCDF, {{0.5}, {0.0}, {-1.0}},
+                                 {true, true, true}, {}, 0x07u);
+    });
+    expect_true("normal_lccdf scalar err",
+                m4.find("Scale parameter is -1") != std::string::npos);
+
+    const std::string m5 = catch_domain_msg([&] {
+      (void)testutil::run_one_op(OP_BERNOULLI_LCDF, {{2.0}}, {true}, {1},
+                                 0x01u);
+    });
+    expect_true("bernoulli_lcdf scalar err",
+                m5.find("Probability parameter is 2") != std::string::npos);
+
+    const std::string m6 = catch_domain_msg([&] {
+      (void)testutil::run_one_op(
+          OP_BINOMIAL_LCDF, {{0.5}}, {true},
+          testutil::int_groups_idata({{{1}, true}, {{-1}, true}}), 0x01u);
+    });
+    expect_true(
+        "binomial_lcdf scalar N err",
+        m6.find("Population size parameter is -1") != std::string::npos);
+  }
+
+  // (b) Mixed scalar/vector domain error messages: scalar arg omits [1],
+  //     vector arg keeps [1].
+  {
+    const std::string ms = catch_domain_msg([&] {
+      (void)testutil::run_one_op(OP_GAMMA_LCDF, {{1.0, 2.0}, {-1.0}, {1.0}},
+                                 {true, true, true}, {}, 0x07u);
+    });
+    expect_true("gamma_lcdf mixed scalar err",
+                ms.find("Shape parameter is -1") != std::string::npos);
+
+    const std::string mv = catch_domain_msg([&] {
+      (void)testutil::run_one_op(OP_GAMMA_LCDF, {{-1.0, 2.0}, {1.0}, {1.0}},
+                                 {true, true, true}, {}, 0x07u);
+    });
+    expect_true("gamma_lcdf mixed vec err keeps [1]",
+                mv.find("Random variable[1] is -1") != std::string::npos);
+
+    const std::string mn = catch_domain_msg([&] {
+      (void)testutil::run_one_op(OP_NORMAL_LCCDF, {{1.0, 2.0}, {0.0}, {-1.0}},
+                                 {true, true, true}, {}, 0x07u);
+    });
+    expect_true("normal_lccdf mixed scalar err",
+                mn.find("Scale parameter is -1") != std::string::npos);
+
+    const std::string mb = catch_domain_msg([&] {
+      (void)testutil::run_one_op(
+          OP_BINOMIAL_LCDF, {{0.5}}, {true},
+          testutil::int_groups_idata({{{1, 2}}, {{-1}, true}}), 0x01u);
+    });
+    expect_true(
+        "binomial_lcdf mixed scalar N err",
+        mb.find("Population size parameter is -1") != std::string::npos);
+  }
+
+  // (c) Mixed scalar/vector n = 0, 1, 64, 65 (stack vs heap boundary)
+  //     matching Stan Math values and gradients.
+  for (int n : {0, 1, 64, 65}) {
+    std::vector<double> y_pos((size_t)n), y_unit((size_t)n), y_real((size_t)n);
+    std::vector<int> y_bin((size_t)n), y_bern((size_t)n);
+    for (int i = 0; i < n; ++i) {
+      y_pos[(size_t)i] = 0.5 + 0.03 * i;
+      y_unit[(size_t)i] = 0.1 + 0.8 * (i + 0.5) / std::max(1, n);
+      y_real[(size_t)i] = -1.5 + 0.05 * i;
+      y_bin[(size_t)i] = i % 6;
+      y_bern[(size_t)i] = i % 2;
+    }
+
+    // gamma_lcdf(y_pos | 2.1, 1.3)
+    {
+      auto r = testutil::run_one_op(OP_GAMMA_LCDF, {y_pos, {2.1}, {1.3}},
+                                    {true, true, true}, {}, 0x07u);
+      stan::math::nested_rev_autodiff nested;
+      Eigen::Matrix<var, -1, 1> yv(n);
+      for (int i = 0; i < n; ++i) yv(i) = y_pos[(size_t)i];
+      var a = 2.1, b = 1.3;
+      var lp = stan::math::gamma_lcdf(yv, a, b);
+      stan::math::grad(lp.vi_);
+      const std::string tag = "gamma_lcdf n=" + std::to_string(n);
+      expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-11);
+      expect_true(tag + " da", std::fabs(r.grad[(size_t)n] - a.adj()) <= 1e-10);
+      expect_true(tag + " db",
+                  std::fabs(r.grad[(size_t)n + 1] - b.adj()) <= 1e-10);
+    }
+
+    // beta_cdf(y_unit | 2.2, 3.1)
+    {
+      auto r = testutil::run_one_op(OP_BETA_CDF, {y_unit, {2.2}, {3.1}},
+                                    {true, true, true}, {}, 0x07u);
+      stan::math::nested_rev_autodiff nested;
+      Eigen::Matrix<var, -1, 1> yv(n);
+      for (int i = 0; i < n; ++i) yv(i) = y_unit[(size_t)i];
+      var a = 2.2, b = 3.1;
+      var lp = stan::math::beta_cdf(yv, a, b);
+      stan::math::grad(lp.vi_);
+      const std::string tag = "beta_cdf n=" + std::to_string(n);
+      expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-12);
+      expect_true(tag + " da", std::fabs(r.grad[(size_t)n] - a.adj()) <= 1e-12);
+      expect_true(tag + " db",
+                  std::fabs(r.grad[(size_t)n + 1] - b.adj()) <= 1e-12);
+    }
+
+    // student_t_lccdf(y_real | 5.0, 0.2, 1.5)
+    {
+      auto r = testutil::run_one_op(OP_STUDENT_T_LCCDF,
+                                    {y_real, {5.0}, {0.2}, {1.5}},
+                                    {true, true, true, true}, {}, 0x0Fu);
+      stan::math::nested_rev_autodiff nested;
+      Eigen::Matrix<var, -1, 1> yv(n);
+      for (int i = 0; i < n; ++i) yv(i) = y_real[(size_t)i];
+      var nu = 5.0, mu = 0.2, s = 1.5;
+      var lp = stan::math::student_t_lccdf(yv, nu, mu, s);
+      stan::math::grad(lp.vi_);
+      const std::string tag = "student_t_lccdf n=" + std::to_string(n);
+      expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-11);
+      expect_true(tag + " dnu",
+                  std::fabs(r.grad[(size_t)n] - nu.adj()) <= 1e-10);
+      expect_true(tag + " dmu",
+                  std::fabs(r.grad[(size_t)n + 1] - mu.adj()) <= 1e-10);
+      expect_true(tag + " ds",
+                  std::fabs(r.grad[(size_t)n + 2] - s.adj()) <= 1e-10);
+    }
+
+    // normal_lccdf(y_real | 0.3, 1.2)
+    {
+      auto r = testutil::run_one_op(OP_NORMAL_LCCDF, {y_real, {0.3}, {1.2}},
+                                    {true, true, true}, {}, 0x07u);
+      stan::math::nested_rev_autodiff nested;
+      Eigen::Matrix<var, -1, 1> yv(n);
+      for (int i = 0; i < n; ++i) yv(i) = y_real[(size_t)i];
+      var mu = 0.3, s = 1.2;
+      var lp = stan::math::normal_lccdf(yv, mu, s);
+      stan::math::grad(lp.vi_);
+      const std::string tag = "normal_lccdf n=" + std::to_string(n);
+      expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-11);
+      expect_true(tag + " dmu",
+                  std::fabs(r.grad[(size_t)n] - mu.adj()) <= 1e-10);
+      expect_true(tag + " ds",
+                  std::fabs(r.grad[(size_t)n + 1] - s.adj()) <= 1e-10);
+    }
+
+    // bernoulli_lcdf(y_bern | 0.35)
+    {
+      auto r = testutil::run_one_op(OP_BERNOULLI_LCDF, {{0.35}}, {true}, y_bern,
+                                    0x01u);
+      stan::math::nested_rev_autodiff nested;
+      var th = 0.35;
+      var lp = stan::math::bernoulli_lcdf(y_bern, th);
+      stan::math::grad(lp.vi_);
+      const std::string tag = "bernoulli_lcdf n=" + std::to_string(n);
+      expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-11);
+      expect_true(tag + " dth", std::fabs(r.grad[0] - th.adj()) <= 1e-10);
+    }
+
+    // binomial_lcdf(y_bin | 10, 0.4)
+    {
+      auto r = testutil::run_one_op(
+          OP_BINOMIAL_LCDF, {{0.4}}, {true},
+          testutil::int_groups_idata({{y_bin, n == 1}, {{10}, true}}), 0x01u);
+      stan::math::nested_rev_autodiff nested;
+      var th = 0.4;
+      var lp = stan::math::binomial_lcdf(y_bin, 10, th);
+      stan::math::grad(lp.vi_);
+      const std::string tag = "binomial_lcdf n=" + std::to_string(n);
+      expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-11);
+      expect_true(tag + " dth", std::fabs(r.grad[0] - th.adj()) <= 1e-10);
+    }
+  }
+
+  // (d) Empty-vector + invalid scalar parameter must still reject for CDFs
+  //     that check domains before size_zero(), and return 1.0 for beta_cdf.
+  {
+    const std::string mg = catch_domain_msg([&] {
+      (void)testutil::run_one_op(OP_GAMMA_LCDF, {{}, {-1.0}, {1.0}},
+                                 {true, true, true}, {}, 0x07u);
+    });
+    expect_true("gamma_lcdf empty+bad scalar rejects",
+                mg.find("Shape parameter is -1") != std::string::npos);
+
+    const std::string mb = catch_domain_msg([&] {
+      (void)testutil::run_one_op(
+          OP_BINOMIAL_LCDF, {{0.5}}, {true},
+          testutil::int_groups_idata({{{}}, {{-1}, true}}), 0x01u);
+    });
+    expect_true(
+        "binomial_lcdf empty+bad scalar N rejects",
+        mb.find("Population size parameter is -1") != std::string::npos);
+
+    auto rb = testutil::run_one_op(OP_BETA_CDF, {{}, {-1.0}, {1.0}},
+                                   {true, true, true}, {}, 0x07u);
+    expect_true("beta_cdf empty+bad scalar matches Stan Math (1.0)",
+                rb.value == 1.0);
+
+    // 1-int pre-check (poisson_cdf checks before size_zero) vs after-empty
+    // int CDF (yule_simon_cdf checks size_zero before domain checks).
+    const std::string mp = catch_domain_msg([&] {
+      (void)testutil::run_one_op(OP_POISSON_CDF, {{-1.0}}, {true}, {}, 0x01u);
+    });
+    expect_true("poisson_cdf empty+bad scalar rejects",
+                mp.find("Rate parameter is -1") != std::string::npos);
+
+    auto ry =
+        testutil::run_one_op(OP_YULE_SIMON_CDF, {{-1.0}}, {true}, {}, 0x01u);
+    expect_true("yule_simon_cdf empty+bad scalar matches Stan Math (1.0)",
+                ry.value == 1.0);
+  }
+
+  // (e) Scalar int y broadcast against a vector parameter, and mismatched
+  //     non-scalar container sizes with a scalar argument.
+  {
+    const std::vector<double> lam = {1.5, 2.5, 3.5};
+    auto r = testutil::run_one_op(OP_POISSON_CDF, {lam}, {true}, {3}, 0x01u);
+    stan::math::nested_rev_autodiff nested;
+    Eigen::Matrix<var, -1, 1> lamv(3);
+    for (int i = 0; i < 3; ++i) lamv(i) = lam[(size_t)i];
+    var lp = stan::math::poisson_cdf(3, lamv);
+    stan::math::grad(lp.vi_);
+    expect_true("poisson_cdf scalar int y broadcast val",
+                std::fabs(r.value - lp.val()) <= 1e-12);
+    for (int i = 0; i < 3; ++i)
+      expect_true("poisson_cdf scalar int y broadcast dlam",
+                  std::fabs(r.grad[(size_t)i] - lamv(i).adj()) <= 1e-11);
+
+    std::string mm1, mm2;
+    try {
+      (void)testutil::run_one_op(OP_GAMMA_LCDF,
+                                 {{0.5}, {1.0, 2.0, 3.0}, {1.0, 2.0}},
+                                 {true, true, true}, {}, 0x07u);
+    } catch (const std::invalid_argument& e) {
+      mm1 = e.what();
+    }
+    try {
+      (void)testutil::run_one_op(OP_GAMMA_LCDF,
+                                 {{0.5}, {1.0, 2.0}, {1.0, 2.0, 3.0}},
+                                 {true, true, true}, {}, 0x07u);
+    } catch (const std::invalid_argument& e) {
+      mm2 = e.what();
+    }
+    expect_true(
+        "gamma_lcdf mismatch (1,3,2) names Inverse scale",
+        mm1.find("has size = 3, but Inverse scale parameter has size 2") !=
+            std::string::npos);
+    expect_true(
+        "gamma_lcdf mismatch (1,2,3) names Inverse scale",
+        mm2.find("has size = 2, but Inverse scale parameter has size 3") !=
+            std::string::npos);
+  }
+}
+
 int main() {
   check_fused_cdf_edge_cases();
   check_neg_binomial_2_cancellation();
@@ -2845,5 +3134,6 @@ int main() {
   check_probit_alias();
   check_wiener_fixed_observation();
   check_ordered_probit_edges();
+  check_collapsed_legacy_cdfs();
   return finish("test_densities");
 }

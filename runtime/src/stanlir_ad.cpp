@@ -36,7 +36,9 @@
 // cell is skipped.
 #include <stanli/message_sink.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 
@@ -4431,18 +4433,21 @@ AdResult ReverseAd::run() {
     run_post_ad_passes(m_, res.fwdbwd_fn);
     pass_optimize_adj_zeroing(m_, res.fwdbwd_fn, src.params, src.results);
     layout_values(m_);
-    for (const auto& [src_oi, ad_oi] : for_pairs_) {
-      const Op sop = m_.op(src_oi);
-      const Op aop = m_.op(ad_oi);
-      if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
-          (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
-          sop.n_out == 0 && (aop.law & kForBlock) &&
-          !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
-          block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
-          block_simd_eligible(m_, m_.functions[res.fwdbwd_fn],
-                              aop.first_region)) {
-        m_.or_op_law(src_oi, kForChunkReduce);
-        m_.or_op_law(ad_oi, kForChunkReduce);
+    if (jit_compiled_in()) {
+      for (const auto& [src_oi, ad_oi] : for_pairs_) {
+        const Op sop = m_.op(src_oi);
+        const Op aop = m_.op(ad_oi);
+        if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
+            (sop.law & kForBlock) &&
+            !(sop.law & (kForReverse | kLoopPushTrip)) && sop.n_out == 0 &&
+            (aop.law & kForBlock) &&
+            !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
+            block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
+            block_simd_eligible(m_, m_.functions[res.fwdbwd_fn],
+                                aop.first_region)) {
+          m_.or_op_law(src_oi, kForChunkReduce);
+          m_.or_op_law(ad_oi, kForChunkReduce);
+        }
       }
     }
     return res;
@@ -4488,17 +4493,19 @@ AdResult ReverseAd::run() {
     fwd_fn.comp_cell = bwd.comp_cell;
   }
   layout_values(m_);
-  for (const auto& [src_oi, ad_oi] : for_pairs_) {
-    const Op sop = m_.op(src_oi);
-    const Op aop = m_.op(ad_oi);
-    if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
-        (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
-        sop.n_out == 0 && (aop.law & kForBlock) &&
-        !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
-        block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
-        block_simd_eligible(m_, m_.functions[res.fwd_fn], aop.first_region)) {
-      m_.or_op_law(src_oi, kForChunkReduce);
-      m_.or_op_law(ad_oi, kForChunkReduce);
+  if (jit_compiled_in()) {
+    for (const auto& [src_oi, ad_oi] : for_pairs_) {
+      const Op sop = m_.op(src_oi);
+      const Op aop = m_.op(ad_oi);
+      if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
+          (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
+          sop.n_out == 0 && (aop.law & kForBlock) &&
+          !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
+          block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
+          block_simd_eligible(m_, m_.functions[res.fwd_fn], aop.first_region)) {
+        m_.or_op_law(src_oi, kForChunkReduce);
+        m_.or_op_law(ad_oi, kForChunkReduce);
+      }
     }
   }
   return res;
@@ -4706,6 +4713,63 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
   for (const Function& f : m.functions) {
     w.u32((uint32_t)f.comp_cell.size());
     for (uint32_t c : f.comp_cell) w.u32(c);
+  }
+  // Optional trailing PLN1 section: precomputed 64-lane SIMD BlockLoopPlans
+  // for forward kForBlock loops (single source of truth shared with Cranelift).
+  const std::vector<BlockLoopPlanEntry> plans = plan_module_block_loops(m);
+  if (!plans.empty()) {
+    // "PLN1" little-endian.
+    w.u32(0x314E4C50u);
+    w.u32((uint32_t)plans.size());
+    for (const BlockLoopPlanEntry& e : plans) {
+      w.u32(e.fn_idx);
+      w.u32(e.op_idx);
+      const BlockLoopPlan& p = e.plan;
+      w.u8(p.flags);
+      w.u32((uint32_t)p.val_tiles.size());
+      for (uint32_t v : p.val_tiles) w.u32(v);
+      w.u32((uint32_t)p.body_vals.size());
+      for (uint32_t v : p.body_vals) w.u32(v);
+      w.u32((uint32_t)p.cell_tiles.size());
+      for (int64_t off : p.cell_tiles) w.i64(off);
+      w.u32((uint32_t)p.const_vals.size());
+      for (const auto& c : p.const_vals) {
+        w.u32(c.val);
+        w.f64(c.value);
+      }
+      w.u32((uint32_t)p.affine_iv.size());
+      for (const auto& a : p.affine_iv) {
+        w.u32(a.val);
+        w.i32(a.off);
+        w.u8(a.wrapped ? 1 : 0);
+      }
+      w.u32((uint32_t)p.contig_checks.size());
+      for (const auto& c : p.contig_checks) {
+        w.u32(c.base);
+        w.i32(c.off);
+        w.u8(c.wrapped ? 1 : 0);
+      }
+      w.u32((uint32_t)p.reject_ifs.size());
+      for (const auto& r : p.reject_ifs) {
+        w.u32(r.op_idx);
+        w.u8(r.reject_on_true ? 1 : 0);
+      }
+      w.u32((uint32_t)p.target_adds.size());
+      for (const auto& t : p.target_adds) {
+        w.u32(t.val);
+        w.u8(t.compensated ? 1 : 0);
+      }
+      w.u32((uint32_t)p.shadow_writes.size());
+      for (const BlockShadowWrite& sw : p.shadow_writes) {
+        w.u32(sw.op_idx);
+        w.u8(sw.occ);
+        w.u32(sw.dst);
+        w.i64(sw.adj_off);
+        w.u8(sw.compensated ? 1 : 0);
+      }
+      w.u32((uint32_t)p.proven_indirect_adj_idx.size());
+      for (uint32_t oi : p.proven_indirect_adj_idx) w.u32(oi);
+    }
   }
   return std::move(w.out);
 }

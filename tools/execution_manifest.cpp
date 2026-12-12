@@ -20,6 +20,10 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_passes.hpp>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <algorithm>
 #include <cstdint>
@@ -232,6 +236,538 @@ int print_programs(const char* mir, const stanli::DataMap& data,
 // The standard-library densities, for tools/stdlib_emit/gen_stdlib.py: a
 // line per STANLI_STDLIB_DENSITY_LIST entry, its row of
 // STANLI_STDLIB_DENSITY_ARGS, and a line per row that the list lacks.
+
+std::string module_program_text(
+    const char* name, const std::shared_ptr<stanli::ir::StanLirProgram>& sp) {
+  stanli::ModelProgram mp;
+  mp.program = sp;
+  return program_text(name, mp);
+}
+
+// Helper: build a map from ValueId.v -> OpId for all Const ops in a region.
+void collect_consts_rec(
+    const stanli::ir::Module& m, stanli::ir::RegionId r,
+    std::unordered_map<uint32_t, stanli::ir::OpId>& const_def) {
+  for (stanli::ir::OpId oi : m.region(r).ops) {
+    const stanli::ir::Op op = m.op(oi);
+    if (op.kind == stanli::ir::OpKind::Const && op.n_out == 1) {
+      const_def[m.out(op, 0).v] = oi;
+    }
+    for (uint16_t k = 0; k < op.n_regions; ++k)
+      collect_consts_rec(m, op.region_id(k), const_def);
+  }
+}
+
+// Clone a straight-line op from `src` into `b` using `vmap`, lazily cloning
+// any Const operand from `const_def`. Propagates kNeedsAdjoint / kStaticVar
+// from inputs.
+stanli::ir::OpId clone_straight_op(
+    const stanli::ir::Module& src, stanli::ir::OpId oi, stanli::ir::Builder& b,
+    std::unordered_map<uint32_t, stanli::ir::ValueId>& vmap,
+    const std::unordered_map<uint32_t, stanli::ir::OpId>& const_def) {
+  using namespace stanli::ir;
+  auto resolve = [&](ValueId v) -> ValueId {
+    auto it = vmap.find(v.v);
+    if (it != vmap.end()) return it->second;
+    auto cit = const_def.find(v.v);
+    if (cit != const_def.end()) {
+      const Op cop = src.op(cit->second);
+      const Type ct = src.type(v);
+      ValueId nv = (ct.elem == Elem::I32)
+                       ? b.constant_i32(static_cast<int32_t>(src.pool[cop.aux]))
+                       : b.constant(src.pool[cop.aux]);
+      vmap[v.v] = nv;
+      return nv;
+    }
+    throw std::runtime_error("stdlib-bcast: unresolved value %" +
+                             std::to_string(v.v));
+  };
+  const Op op = src.op(oi);
+  if (op.kind == OpKind::Const) {
+    if (op.n_out == 1) resolve(src.out(op, 0));
+    return OpId{};
+  }
+  if (op.kind == OpKind::Yield) return OpId{};
+  if (op.kind == OpKind::TargetAdd) {
+    b.target_add(resolve(src.in(op, 0)));
+    return OpId{};
+  }
+  std::vector<ValueId> ins;
+  ins.reserve(op.n_in);
+  bool any_act = false;
+  bool any_sv = false;
+  for (uint16_t k = 0; k < op.n_in; ++k) {
+    ValueId iv = resolve(src.in(op, k));
+    ins.push_back(iv);
+    const uint8_t fl = b.module().type(iv).flags;
+    if (fl & kNeedsAdjoint) any_act = true;
+    if (fl & kStaticVar) any_sv = true;
+  }
+  std::vector<ValueId> outs;
+  outs.reserve(op.n_out);
+  for (uint16_t k = 0; k < op.n_out; ++k) {
+    Type t = src.type(src.out(op, k));
+    if (t.elem == Elem::F64) {
+      if (any_act)
+        t.flags |= kNeedsAdjoint;
+      else
+        t.flags &= ~kNeedsAdjoint;
+      if (any_sv)
+        t.flags |= kStaticVar;
+      else
+        t.flags &= ~kStaticVar;
+    } else {
+      t.flags &= ~(kNeedsAdjoint | kStaticVar);
+    }
+    outs.push_back(b.new_value(t));
+  }
+  uint32_t aux = op.aux;
+  if (op.kind == OpKind::CallKernel) aux = b.add_site(src.sites[op.aux]);
+  OpId noi = b.emit(op.kind, op.sub, ins, outs, aux, op.law, op.flags);
+  for (uint16_t k = 0; k < op.n_out; ++k) vmap[src.out(op, k).v] = outs[k];
+  return noi;
+}
+
+int print_stdlib_bcast(const char* mir, const stanli::DataMap& data, int n_int,
+                       unsigned scalar_mask,
+                       const stanli::CompileOptions& options) {
+  using namespace stanli::ir;
+  try {
+    const auto cm = stanli::compile_model(mir, data, 1, options);
+    if (!cm.program.program || !cm.program.program->module)
+      throw std::runtime_error("stdlib-bcast: no log_prob program");
+    const Module& src = *cm.program.program->module;
+    const uint32_t plain_idx = cm.program.program->plain_fn;
+    const Function& fn0 = src.functions[plain_idx];
+    const int K = static_cast<int>(cm.program.slot_lens[0]);
+
+    std::unordered_map<uint32_t, OpId> src_consts;
+    collect_consts_rec(src, fn0.body, src_consts);
+
+    // Map src Extract(%0, k) -> k (for K == 1, %0 itself may be used directly)
+    std::unordered_map<uint32_t, int> src_arg_of_val;
+    std::vector<ValueId> src_arg_val((size_t)K);
+    for (OpId oi : src.region(fn0.body).ops) {
+      const Op op = src.op(oi);
+      if (op.kind == OpKind::Extract && op.n_in == 2 &&
+          src.in(op, 0) == fn0.params[0]) {
+        const Op cop = src.op(src_consts.at(src.in(op, 1).v));
+        const int k = static_cast<int>(src.pool[cop.aux]);
+        src_arg_of_val[src.out(op, 0).v] = k;
+        src_arg_val[(size_t)k] = src.out(op, 0);
+      }
+    }
+    if (K == 1 && !src_arg_val[0].valid()) {
+      src_arg_of_val[fn0.params[0].v] = 0;
+      src_arg_val[0] = fn0.params[0];
+    }
+
+    // Case 1: scalar_mask == 0 -> baseline element with dead data-arg pullback
+    // DCE.
+    if (scalar_mask == 0u) {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::vec(K, Elem::F64), true, true);
+      const ValueId p_int =
+          (n_int > 0) ? b.param(Type::vec(n_int, Elem::F64), false, false)
+                      : ValueId{};
+      std::unordered_map<uint32_t, ValueId> vmap;
+      vmap[fn0.params[0].v] = p;
+      for (int k = 0; k < K; ++k) {
+        const ValueId xk = (k < n_int) ? b.extract(p_int, {b.constant_i32(k)})
+                                       : b.extract(p, {b.constant_i32(k)});
+        if (k < n_int) m->types[xk.v].flags = kData;
+        if (src_arg_val[(size_t)k].valid()) vmap[src_arg_val[(size_t)k].v] = xk;
+      }
+      for (OpId oi : src.region(fn0.body).ops) {
+        const Op op = src.op(oi);
+        if (op.kind == OpKind::Const) continue;
+        if (op.kind == OpKind::Extract && op.n_in == 2 &&
+            src.in(op, 0) == fn0.params[0])
+          continue;
+        clone_straight_op(src, oi, b, vmap, src_consts);
+      }
+      auto prog = make_program(m, fn, /*gradient=*/true, /*multi_sweep=*/false);
+      std::fputs(module_program_text("log_prob", prog).c_str(), stdout);
+      return 0;
+    }
+
+    // Case 2: scalar_mask != 0 -> build canonical For(1..64) loop with scalar
+    // args outside and vector args indexed inside, then run C++ StanLIR passes
+    // (pass_const_fold_and_licm, pass_cse, pass_dce_and_cleanup,
+    // pass_hoist_loop_inv_div).
+    constexpr int32_t kN = 64;
+    std::vector<int32_t> off((size_t)K);
+    int32_t total_len = 0;
+    for (int k = 0; k < K; ++k) {
+      off[(size_t)k] = total_len;
+      total_len += ((scalar_mask >> k) & 1u) ? 1 : kN;
+    }
+
+    Module m_loop;
+    Builder b(m_loop);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(total_len, Elem::F64), true, true);
+    std::vector<ValueId> arg_v((size_t)K);
+    std::unordered_map<uint32_t, int> loop_scalar_arg_of;
+    std::unordered_map<uint32_t, int> loop_vec_arg_of;
+    for (int k = 0; k < K; ++k) {
+      const bool is_sc = ((scalar_mask >> k) & 1u) != 0u;
+      const bool is_act = (k >= n_int);
+      if (is_sc) {
+        arg_v[(size_t)k] = b.extract(p, {b.constant_i32(off[(size_t)k])});
+        loop_scalar_arg_of[arg_v[(size_t)k].v] = k;
+      } else {
+        arg_v[(size_t)k] = b.gather_run(p, b.constant_i32(off[(size_t)k]), kN);
+        loop_vec_arg_of[arg_v[(size_t)k].v] = k;
+      }
+      if (!is_act)
+        m_loop.types[arg_v[(size_t)k].v].flags &= ~(kNeedsAdjoint | kStaticVar);
+    }
+
+    // Record scalar args used as RHS of rewritten MultiplyLog(data_a, scalar_b)
+    // so emit_prologue guards x[k] > 0.0 BEFORE evaluating log(x[k]).
+    std::vector<int> lmul_guarded_args;
+    std::unordered_set<int> lmul_guarded_arg_set;
+
+    const size_t before_for = m_loop.region(b.current_region()).ops.size();
+    b.for_loop(
+        b.constant_i32(1), b.constant_i32(kN), {},
+        [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+          const ValueId iv0 = b.binary(BinaryOp::Sub, iv, b.constant_i32(1));
+          std::unordered_map<uint32_t, ValueId> vmap;
+          for (int k = 0; k < K; ++k) {
+            if (!src_arg_val[(size_t)k].valid()) continue;
+            if ((scalar_mask >> k) & 1u) {
+              vmap[src_arg_val[(size_t)k].v] = arg_v[(size_t)k];
+            } else {
+              const ValueId ek = b.extract(arg_v[(size_t)k], {iv0});
+              if (k < n_int)
+                m_loop.types[ek.v].flags &= ~(kNeedsAdjoint | kStaticVar);
+              vmap[src_arg_val[(size_t)k].v] = ek;
+            }
+          }
+          for (OpId oi : src.region(fn0.body).ops) {
+            const Op op = src.op(oi);
+            if (op.kind == OpKind::Const) continue;
+            if (op.kind == OpKind::Extract && op.n_in == 2 &&
+                src.in(op, 0) == fn0.params[0])
+              continue;
+            // Lower MultiplyLog(data_a, scalar_b) -> Select(a == 0, 0, a *
+            // log(b)) ONLY when left operand a is inactive/data (so an active a
+            // never drops its log(b) derivative at a == 0). C++ LICM then
+            // hoists log(b) and AD produces a * (1/b).
+            if (op.kind == OpKind::Binary &&
+                (BinaryOp)op.sub == BinaryOp::MultiplyLog && op.n_in == 2) {
+              const ValueId yv = vmap.at(src.in(op, 0).v);
+              const bool lhs_is_data = (m_loop.types[yv.v].flags &
+                                        (kNeedsAdjoint | kStaticVar)) == 0;
+              auto rhs_it = src_arg_of_val.find(src.in(op, 1).v);
+              if (lhs_is_data && rhs_it != src_arg_of_val.end() &&
+                  ((scalar_mask >> rhs_it->second) & 1u)) {
+                if (lmul_guarded_arg_set.insert(rhs_it->second).second)
+                  lmul_guarded_args.push_back(rhs_it->second);
+                const ValueId lamv = vmap.at(src.in(op, 1).v);
+                const ValueId c0 = b.constant(0.0);
+                const ValueId eq0 = b.cmp(CmpOp::Eq, yv, c0);
+                const ValueId lg = b.unary(UnaryOp::Log, lamv);
+                // Early prologue guard x[k] > 0.0 runs BEFORE log(lam), so
+                // clear kMayThrow so pass_const_fold_and_licm hoists it.
+                const OpId lg_oi = m_loop.region(b.current_region()).ops.back();
+                m_loop.clear_op_flags(lg_oi, kMayThrow);
+                const ValueId prod = b.binary(BinaryOp::Mul, yv, lg);
+                const ValueId sel = b.select(eq0, c0, prod);
+                vmap[src.out(op, 0).v] = sel;
+                continue;
+              }
+            }
+            clone_straight_op(src, oi, b, vmap, src_consts);
+          }
+          return {};
+        });
+    const OpId for_oi = m_loop.region(b.current_region()).ops.back();
+    m_loop.or_op_law(for_oi, kForBlock);
+
+    // Run C++ StanLIR passes!
+    PassOptions popt;
+    popt.cse_regroup = true;
+    popt.licm = true;
+    popt.const_fold = true;
+    popt.cse = true;
+    pass_const_fold_and_licm(m_loop, fn, popt);
+    pass_cse(m_loop, fn, popt);
+    pass_dce_and_cleanup(m_loop, fn);
+    pass_hoist_loop_inv_div(m_loop, fn);
+    pass_dce_and_cleanup(m_loop, fn);
+
+    // Inspect m_loop to separate prologue ops, guard, and loop body ops.
+    std::unordered_map<uint32_t, OpId> loop_consts;
+    collect_consts_rec(m_loop, m_loop.functions[fn].body, loop_consts);
+
+    std::vector<OpId> prologue_ops;
+    std::vector<ValueId> guards;
+    RegionId loop_body{};
+    const Region& root_reg = m_loop.region(m_loop.functions[fn].body);
+    for (OpId oi : root_reg.ops) {
+      const Op op = m_loop.op(oi);
+      if (op.kind == OpKind::For) {
+        loop_body = op.region_id(0);
+        break;
+      }
+      if (op.kind == OpKind::If) {
+        guards.push_back(m_loop.in(op, 0));
+        const Region& then_reg = m_loop.region(op.region_id(0));
+        for (OpId toi : then_reg.ops) {
+          const Op top = m_loop.op(toi);
+          if (top.kind == OpKind::For) {
+            loop_body = top.region_id(0);
+            break;
+          }
+          prologue_ops.push_back(toi);
+        }
+        break;
+      }
+      prologue_ops.push_back(oi);
+    }
+    if (!loop_body.valid()) {
+      std::fputs("no_hoist\n", stdout);
+      return 0;
+    }
+
+    // Collect values defined in prologue_ops (excluding Const, p, arg_v[k]).
+    std::unordered_set<uint32_t> pro_defs;
+    for (OpId oi : prologue_ops) {
+      const Op op = m_loop.op(oi);
+      if (op.kind == OpKind::Const) continue;
+      for (uint16_t j = 0; j < op.n_out; ++j) {
+        const ValueId v = m_loop.out(op, j);
+        if (loop_scalar_arg_of.count(v.v) || loop_vec_arg_of.count(v.v))
+          continue;
+        pro_defs.insert(v.v);
+      }
+    }
+
+    // Find all prologue-defined values used inside loop_body, in deterministic
+    // order.
+    std::vector<ValueId> pre_vals;
+    std::unordered_set<uint32_t> pre_seen;
+    for (OpId oi : m_loop.region(loop_body).ops) {
+      const Op op = m_loop.op(oi);
+      for (uint16_t j = 0; j < op.n_in; ++j) {
+        const ValueId v = m_loop.in(op, j);
+        if (pro_defs.count(v.v) && pre_seen.insert(v.v).second)
+          pre_vals.push_back(v);
+      }
+    }
+
+    // Only emit a broadcast-hoisted variant when the C++ passes hoisted at
+    // least one expensive op (Div, Pow, Log, Exp, Sqrt, Table/lgamma, etc.),
+    // avoiding code bloat for trivial add/sub/neg/mul-only prologues.
+    auto is_profitable_hoist = [&](OpId oi) -> bool {
+      const Op op = m_loop.op(oi);
+      if (op.kind == OpKind::CallKernel) return true;
+      if (op.kind == OpKind::Binary) {
+        const BinaryOp bo = static_cast<BinaryOp>(op.sub);
+        return bo == BinaryOp::Div || bo == BinaryOp::Pow ||
+               bo == BinaryOp::Lbeta || bo == BinaryOp::MultiplyLog ||
+               bo == BinaryOp::LogSumExp || bo == BinaryOp::LogDiffExp ||
+               bo == BinaryOp::Hypot;
+      }
+      if (op.kind == OpKind::Unary) {
+        const UnaryOp uo = static_cast<UnaryOp>(op.sub);
+        return uo != UnaryOp::Neg && uo != UnaryOp::Fabs &&
+               uo != UnaryOp::Square && uo != UnaryOp::Not;
+      }
+      return false;
+    };
+    bool profitable = !guards.empty() || !lmul_guarded_args.empty();
+    if (!profitable) {
+      for (OpId oi : prologue_ops) {
+        if (is_profitable_hoist(oi)) {
+          profitable = true;
+          break;
+        }
+      }
+    }
+    if (pre_vals.empty() || !profitable) {
+      std::fputs("no_hoist\n", stdout);
+      return 0;
+    }
+
+    const int P = static_cast<int>(pre_vals.size());
+
+    // 1. Build prologue_val module: computes guard (if any) and
+    // pre_vals[0..P-1].
+    auto m_pro = std::make_shared<Module>();
+    Builder b_pro(*m_pro);
+    const uint32_t fn_pro = b_pro.begin_function(FunctionRole::LogProb);
+    const ValueId p_pro = b_pro.param(Type::vec(K, Elem::F64), true, true);
+    std::unordered_map<uint32_t, ValueId> pro_vmap;
+    std::vector<ValueId> pro_x((size_t)K);
+    for (int k = 0; k < K; ++k) {
+      pro_x[(size_t)k] = b_pro.extract(p_pro, {b_pro.constant_i32(k)});
+      if (k < n_int)
+        m_pro->types[pro_x[(size_t)k].v].flags &= ~(kNeedsAdjoint | kStaticVar);
+      if ((scalar_mask >> k) & 1u)
+        pro_vmap[arg_v[(size_t)k].v] = pro_x[(size_t)k];
+    }
+    for (OpId oi : prologue_ops) {
+      const Op op = m_loop.op(oi);
+      if (op.kind == OpKind::Const) continue;
+      if (op.n_out == 1 && (loop_scalar_arg_of.count(m_loop.out(op, 0).v) ||
+                            loop_vec_arg_of.count(m_loop.out(op, 0).v)))
+        continue;
+      clone_straight_op(m_loop, oi, b_pro, pro_vmap, loop_consts);
+    }
+    ValueId guard_out{};
+    for (ValueId g : guards) {
+      const ValueId gv = pro_vmap.at(g.v);
+      guard_out =
+          guard_out.valid() ? b_pro.binary(BinaryOp::And, guard_out, gv) : gv;
+    }
+    std::vector<ValueId> pro_results;
+    if (guard_out.valid()) pro_results.push_back(guard_out);
+    for (ValueId pv : pre_vals) pro_results.push_back(pro_vmap.at(pv.v));
+    b_pro.set_results(pro_results);
+    pass_dce_and_cleanup(*m_pro, fn_pro);
+
+    std::ostringstream out_ss;
+    out_ss << "bcast_meta k=" << K << " n_pre=" << P << " guard="
+           << (guard_out.valid() ? static_cast<int>(guard_out.v) : -1)
+           << " pre";
+    for (ValueId pv : pre_vals) out_ss << " " << pro_vmap.at(pv.v).v;
+    out_ss << "\n";
+    if (!lmul_guarded_args.empty()) {
+      out_ss << "bcast_lmul_pos";
+      for (int k : lmul_guarded_args) out_ss << " " << k;
+      out_ss << "\n";
+    }
+    {
+      auto sp = make_program(m_pro, fn_pro, /*gradient=*/false, false);
+      out_ss << module_program_text("prologue_val", sp);
+    }
+
+    // 2. Build prologue_grad_j for each active pre_vals[j].
+    int next_slot = P;
+    for (int j = 0; j < P; ++j) {
+      if ((m_loop.type(pre_vals[(size_t)j]).flags &
+           (kStaticVar | kNeedsAdjoint)) == 0)
+        continue;
+      auto m_pg = std::make_shared<Module>();
+      Builder b_pg(*m_pg);
+      const uint32_t fn_pg = b_pg.begin_function(FunctionRole::LogProb);
+      const ValueId p_pg = b_pg.param(Type::vec(K, Elem::F64), true, true);
+      std::unordered_map<uint32_t, ValueId> pg_vmap;
+      for (int k = 0; k < K; ++k) {
+        const ValueId xk = b_pg.extract(p_pg, {b_pg.constant_i32(k)});
+        if (k < n_int) m_pg->types[xk.v].flags &= ~(kNeedsAdjoint | kStaticVar);
+        if ((scalar_mask >> k) & 1u) pg_vmap[arg_v[(size_t)k].v] = xk;
+      }
+      for (OpId oi : prologue_ops) {
+        const Op op = m_loop.op(oi);
+        if (op.kind == OpKind::Const) continue;
+        if (op.n_out == 1 && (loop_scalar_arg_of.count(m_loop.out(op, 0).v) ||
+                              loop_vec_arg_of.count(m_loop.out(op, 0).v)))
+          continue;
+        clone_straight_op(m_loop, oi, b_pg, pg_vmap, loop_consts);
+      }
+      b_pg.target_add(pg_vmap.at(pre_vals[(size_t)j].v));
+      pass_dce_and_cleanup(*m_pg, fn_pg);
+      auto sp_pg = make_program(m_pg, fn_pg, /*gradient=*/true, false);
+
+      // Find which scalar args k receive an AdjAccum.2 %0 ... at index k.
+      const Module& pgm = *sp_pg->module;
+      const uint32_t bwd_idx = (sp_pg->ad.fwdbwd_fn != kNone)
+                                   ? sp_pg->ad.fwdbwd_fn
+                                   : sp_pg->ad.bwd_fn;
+      if (bwd_idx == kNone || bwd_idx >= pgm.functions.size()) continue;
+      const Function& pg_fb = pgm.functions[bwd_idx];
+      std::unordered_map<uint32_t, OpId> pg_consts;
+      collect_consts_rec(pgm, pgm.functions[fn_pg].body, pg_consts);
+      collect_consts_rec(pgm, pg_fb.body, pg_consts);
+      std::vector<int> touched_args;
+      for (OpId oi : pgm.region(pg_fb.body).ops) {
+        const Op op = pgm.op(oi);
+        if (op.kind == OpKind::AdjAccum && op.sub == 2 && op.n_in == 3 &&
+            pgm.in(op, 0) == p_pg) {
+          auto cit = pg_consts.find(pgm.in(op, 2).v);
+          if (cit != pg_consts.end()) {
+            const int k = static_cast<int>(pgm.pool[pgm.op(cit->second).aux]);
+            if (k >= n_int &&
+                std::find(touched_args.begin(), touched_args.end(), k) ==
+                    touched_args.end()) {
+              touched_args.push_back(k);
+            }
+          }
+        }
+      }
+      if (!touched_args.empty()) {
+        for (int k : touched_args) {
+          out_ss << "bcast_grad_slot pre_idx=" << j << " arg=" << k
+                 << " slot=" << next_slot++ << "\n";
+        }
+        const std::string pname = "prologue_grad_" + std::to_string(j);
+        out_ss << module_program_text(pname.c_str(), sp_pg);
+      }
+    }
+
+    // 3. Build element module: K + P inputs (x[0..K-1], pre[0..P-1]).
+    auto m_elem = std::make_shared<Module>();
+    Builder b_el(*m_elem);
+    const uint32_t fn_el = b_el.begin_function(FunctionRole::LogProb);
+    const ValueId p_el = b_el.param(Type::vec(K + P, Elem::F64), true, true);
+    const ValueId p_el_int =
+        (n_int > 0) ? b_el.param(Type::vec(n_int, Elem::F64), false, false)
+                    : ValueId{};
+    std::unordered_map<uint32_t, ValueId> el_vmap;
+    std::vector<ValueId> el_x((size_t)K);
+    for (int k = 0; k < K; ++k) {
+      el_x[(size_t)k] = (k < n_int)
+                            ? b_el.extract(p_el_int, {b_el.constant_i32(k)})
+                            : b_el.extract(p_el, {b_el.constant_i32(k)});
+      if (k < n_int) m_elem->types[el_x[(size_t)k].v].flags = kData;
+      if ((scalar_mask >> k) & 1u)
+        el_vmap[arg_v[(size_t)k].v] = el_x[(size_t)k];
+    }
+    for (int j = 0; j < P; ++j) {
+      const ValueId pj = b_el.extract(p_el, {b_el.constant_i32(K + j)});
+      if ((m_loop.type(pre_vals[(size_t)j]).flags &
+           (kStaticVar | kNeedsAdjoint)) == 0)
+        m_elem->types[pj.v].flags &= ~(kNeedsAdjoint | kStaticVar);
+      el_vmap[pre_vals[(size_t)j].v] = pj;
+    }
+    const ValueId loop_iv = m_loop.region(loop_body).args[0];
+    std::unordered_set<uint32_t> iv_vals = {loop_iv.v};
+    for (OpId oi : m_loop.region(loop_body).ops) {
+      const Op op = m_loop.op(oi);
+      if (op.kind == OpKind::Const || op.kind == OpKind::Yield) continue;
+      // Skip iv0 = iv - 1
+      if (op.kind == OpKind::Binary && op.n_in == 2 &&
+          iv_vals.count(m_loop.in(op, 0).v)) {
+        if (op.n_out == 1) iv_vals.insert(m_loop.out(op, 0).v);
+        continue;
+      }
+      // Map Extract(vec_k, iv0) -> el_x[k]
+      if (op.kind == OpKind::Extract && op.n_in == 2) {
+        auto vit = loop_vec_arg_of.find(m_loop.in(op, 0).v);
+        if (vit != loop_vec_arg_of.end()) {
+          el_vmap[m_loop.out(op, 0).v] = el_x[(size_t)vit->second];
+          continue;
+        }
+      }
+      clone_straight_op(m_loop, oi, b_el, el_vmap, loop_consts);
+    }
+    auto sp_el = make_program(m_elem, fn_el, /*gradient=*/true, false);
+    out_ss << module_program_text("log_prob", sp_el);
+    std::fputs(out_ss.str().c_str(), stdout);
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+  }
+}
+
 int print_stdlib_table() {
   static const char* const kChecks[] = {"First", "AfterEmpty", "AfterBoth"};
   std::vector<std::string> listed;
@@ -282,6 +818,7 @@ int print_stdlib_table() {
   for (const stanli::StdlibCheckBoundFormat& r :
        stanli::kStdlibCheckBoundFormats)
     std::printf("bound %s check=%d format=ToString\n", r.fn, r.check);
+  std::printf("opcode OP_LGAMMA=%u\n", (unsigned)stanli::OP_LGAMMA);
   return 0;
 }
 
@@ -296,6 +833,14 @@ int main(int argc, char** argv) {
     return 2;
   }
   stanli::DataMap data = stanli::DataMap::from_json(slurp(argv[2]));
+  if (argc >= 6 && std::string(argv[3]) == "--stdlib-bcast") {
+    const int n_int = std::stoi(argv[4]);
+    const unsigned scalar_mask = static_cast<unsigned>(std::stoul(argv[5]));
+    stanli::CompileOptions options;
+    options.cse_regroup = true;
+    return print_stdlib_bcast(slurp(argv[1]).c_str(), data, n_int, scalar_mask,
+                              options);
+  }
   if (argc >= 4 && std::string(argv[3]) == "--program") {
     stanli::CompileOptions options;
     for (int i = 4; i < argc; ++i) {

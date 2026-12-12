@@ -612,8 +612,9 @@ double evaluate_packed_all_integer_density(AllIntegerDensity density,
 // Stan Math's check_consistent_sizes over the arguments that the density's
 // function names: the first container sets the size, and the first container
 // of another size is the error. The kernels bind a one-element argument as a
-// scalar, so this check is the only place where it is still a container. An
-// argument whose length is set only when the call runs is left out.
+// scalar (or broadcast it in mixed-shape CDF calls), so this check is the only
+// place where it is still a container. An argument whose length is set only
+// when the call runs is left out.
 void check_consistent_density_sizes(
     const DensitySpec& spec,
     const std::vector<DensityCallArgument>& arguments) {

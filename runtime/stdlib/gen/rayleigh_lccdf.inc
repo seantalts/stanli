@@ -156,12 +156,12 @@ struct rayleigh_lccdf_family {
       const double v12 = ir::binary_value_of<(ir::BinaryOp)2>(v10, 0x1.0000000000000p+1);
       const double v13 = ir::binary_value_of<(ir::BinaryOp)2>(v12, v5);
       const double v14 = ir::binary_value_of<(ir::BinaryOp)3>(v13, x[1]);
-      g[0] += v14;
       const double v15 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v5);
       const double v17 = (v5 == 0x0.0p+0) ? 1.0 : 0.0;
       const double v18 = (v17 != 0.0) ? v13 : v14;
       const double v19 = ir::binary_value_of<(ir::BinaryOp)2>(v15, v18);
       g[1] += v19;
+      g[0] += v14;
     } else {
       (void)g;
     }
@@ -187,12 +187,16 @@ struct rayleigh_lccdf_family {
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 1u:
         return 0u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

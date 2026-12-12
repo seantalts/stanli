@@ -221,30 +221,29 @@ struct beta_binomial_lpmf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v9 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], x[2]);
-    const double v10 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v10, x[3]);
-    const double v12 = stan::math::lbeta(v9, v11);
-    const double v13 = stan::math::lbeta(x[2], x[3]);
-    const double v14 = ir::binary_value_of<(ir::BinaryOp)1>(v12, v13);
+    const double v10 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], x[2]);
+    const double v11 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
+    const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(v11, x[3]);
+    const double v13 = stan::math::lbeta(v10, v12);
+    const double v14 = stan::math::lbeta(x[2], x[3]);
+    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(v13, v14);
     if constexpr (kGrad) {
       double sink = 0.0;
-      double a9 = 0.0;
-      double a11 = 0.0;
+      double a10 = 0.0;
       double a12 = 0.0;
       double a13 = 0.0;
       double a14 = 0.0;
-      a14 += 1.0;
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, v12, v13, v14, a14, a12, a13);
-      if (a13 != 0.0) { const double d_ab_13 = stdlib_digamma(x[2] + x[3]); g[2] += a13 * (stdlib_digamma(x[2]) - d_ab_13); g[3] += a13 * (stdlib_digamma(x[3]) - d_ab_13); }
-      if (a12 != 0.0) { const double d_ab_12 = stdlib_digamma(v9 + v11); a9 += a12 * (stdlib_digamma(v9) - d_ab_12); a11 += a12 * (stdlib_digamma(v11) - d_ab_12); }
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v10, x[3], v11, a11, sink, g[3]);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[1], x[0], v10, a11, g[1], g[0]);
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], x[2], v9, a9, g[0], g[2]);
+      double a15 = 0.0;
+      a15 += 1.0;
+      ir::binary_pullback_of<(ir::BinaryOp)1>(0, v13, v14, v15, a15, a13, a14);
+      if (a14 != 0.0) { const double d_ab_14 = stdlib_digamma(x[2] + x[3]); g[2] += a14 * (stdlib_digamma(x[2]) - d_ab_14); g[3] += a14 * (stdlib_digamma(x[3]) - d_ab_14); }
+      if (a13 != 0.0) { const double d_ab_13 = stdlib_digamma(v10 + v12); a10 += a13 * (stdlib_digamma(v10) - d_ab_13); a12 += a13 * (stdlib_digamma(v12) - d_ab_13); }
+      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v11, x[3], v12, a12, sink, g[3]);
+      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], x[2], v10, a10, sink, g[2]);
     } else {
       (void)g;
     }
-    return v14;
+    return v15;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -269,35 +268,31 @@ struct beta_binomial_lpmf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v9 = stan::math::binomial_coefficient_log(x[1], x[0]);
-    const double v10 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], x[2]);
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
-    const double v12 = ir::binary_value_of<(ir::BinaryOp)0>(v11, x[3]);
-    const double v13 = stan::math::lbeta(v10, v12);
-    const double v14 = stan::math::lbeta(x[2], x[3]);
-    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(v13, v14);
-    const double v16 = ir::binary_value_of<(ir::BinaryOp)0>(v9, v15);
+    const double v10 = stan::math::binomial_coefficient_log(x[1], x[0]);
+    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(x[0], x[2]);
+    const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
+    const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(v12, x[3]);
+    const double v14 = stan::math::lbeta(v11, v13);
+    const double v15 = stan::math::lbeta(x[2], x[3]);
+    const double v16 = ir::binary_value_of<(ir::BinaryOp)1>(v14, v15);
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v16);
     if constexpr (kGrad) {
       double sink = 0.0;
-      double a9 = 0.0;
-      double a10 = 0.0;
-      double a12 = 0.0;
+      double a11 = 0.0;
       double a13 = 0.0;
       double a14 = 0.0;
-      double a16 = 0.0;
-      a16 += 1.0;
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v9, v15, v16, a16, a9, sink);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, v13, v14, v15, a16, a13, a14);
-      if (a14 != 0.0) { const double d_ab_14 = stdlib_digamma(x[2] + x[3]); g[2] += a14 * (stdlib_digamma(x[2]) - d_ab_14); g[3] += a14 * (stdlib_digamma(x[3]) - d_ab_14); }
-      if (a13 != 0.0) { const double d_ab_13 = stdlib_digamma(v10 + v12); a10 += a13 * (stdlib_digamma(v10) - d_ab_13); a12 += a13 * (stdlib_digamma(v12) - d_ab_13); }
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v11, x[3], v12, a12, sink, g[3]);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[1], x[0], v11, a12, g[1], g[0]);
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], x[2], v10, a10, g[0], g[2]);
-      if (a9 != 0.0) { const double d_ab_9 = stdlib_digamma(x[1] - x[0] + 1.0); g[1] += a9 * (stdlib_digamma(x[1] + 1.0) - d_ab_9); g[0] += a9 * (d_ab_9 - stdlib_digamma(x[0] + 1.0)); }
+      double a15 = 0.0;
+      double a17 = 0.0;
+      a17 += 1.0;
+      ir::binary_pullback_of<(ir::BinaryOp)1>(0, v14, v15, v16, a17, a14, a15);
+      if (a15 != 0.0) { const double d_ab_15 = stdlib_digamma(x[2] + x[3]); g[2] += a15 * (stdlib_digamma(x[2]) - d_ab_15); g[3] += a15 * (stdlib_digamma(x[3]) - d_ab_15); }
+      if (a14 != 0.0) { const double d_ab_14 = stdlib_digamma(v11 + v13); a11 += a14 * (stdlib_digamma(v11) - d_ab_14); a13 += a14 * (stdlib_digamma(v13) - d_ab_14); }
+      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v12, x[3], v13, a13, sink, g[3]);
+      ir::binary_pullback_of<(ir::BinaryOp)0>(0, x[0], x[2], v11, a11, sink, g[2]);
     } else {
       (void)g;
     }
-    return v16;
+    return v17;
   }
   template <bool kGrad>
   static void v1_block(const double* const* xb, const double* pre,
@@ -318,7 +313,7 @@ struct beta_binomial_lpmf_family {
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 2u:
         return 0u;
@@ -326,6 +321,10 @@ struct beta_binomial_lpmf_family {
         return 1u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

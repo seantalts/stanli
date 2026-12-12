@@ -208,9 +208,11 @@ struct gumbel_lcdf_family {
       const double v18 = (v9 == 0x0.0p+0) ? 1.0 : 0.0;
       const double v19 = (v18 != 0.0) ? v14 : v15;
       const double v20 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v19);
-      g[2] += v20;
       const double v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v15);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[0], x[1], v7, v21, g[0], g[1]);
+      const double v22 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v21);
+      g[2] += v20;
+      g[1] += v22;
+      g[0] += v21;
     } else {
       (void)g;
     }
@@ -223,13 +225,12 @@ struct gumbel_lcdf_family {
     (void)pre;
     (void)gb;
     (void)act;
-    alignas(64) double v7[kB];
     alignas(64) double v9[kB];
     alignas(64) double v10[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v7[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
-      const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7[i]);
+      const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
+      const double v8 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v7);
       v9[i] = ir::binary_value_of<(ir::BinaryOp)3>(v8, xb[2][i]);
     }
     block_exp(v9, v10, nb);
@@ -251,21 +252,27 @@ struct gumbel_lcdf_family {
         const double v18 = (v9[i] == 0x0.0p+0) ? 1.0 : 0.0;
         const double v19 = (v18 != 0.0) ? v14 : v15;
         const double v20 = ir::binary_value_of<(ir::BinaryOp)2>(v16, v19);
-        g[2] += v20;
         const double v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v15);
-        ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[0][i], xb[1][i], v7[i], v21, g[0], g[1]);
+        const double v22 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v21);
+        g[2] += v20;
+        g[1] += v22;
+        g[0] += v21;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 1u:
         return 0u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

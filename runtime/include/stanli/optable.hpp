@@ -387,6 +387,9 @@ namespace stanli {
   X(beta_binomial_lpmf, AfterEmpty, n, N, alpha, beta)          \
   X(std_normal_cdf, First, y)                                   \
   X(normal_cdf, First, y, mu, sigma)                            \
+  X(exp_mod_normal_cdf, First, y, mu, sigma, lambda)            \
+  X(exp_mod_normal_lcdf, First, y, mu, sigma, lambda)           \
+  X(exp_mod_normal_lccdf, First, y, mu, sigma, lambda)          \
   X(exponential_cdf, First, y, beta)                            \
   X(exponential_lcdf, First, y, beta)                           \
   X(exponential_lccdf, First, y, beta)                          \
@@ -539,9 +542,6 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
   X(OP_CHI_SQUARE_CDF, chi_square_cdf, 2)               \
   X(OP_CHI_SQUARE_LCCDF, chi_square_lccdf, 2)           \
   X(OP_CHI_SQUARE_LCDF, chi_square_lcdf, 2)             \
-  X(OP_EXP_MOD_NORMAL_CDF, exp_mod_normal_cdf, 4)       \
-  X(OP_EXP_MOD_NORMAL_LCCDF, exp_mod_normal_lccdf, 4)   \
-  X(OP_EXP_MOD_NORMAL_LCDF, exp_mod_normal_lcdf, 4)     \
   X(OP_GAMMA_CDF, gamma_cdf, 3)                         \
   X(OP_GAMMA_LCCDF, gamma_lccdf, 3)                     \
   X(OP_GAMMA_LCDF, gamma_lcdf, 3)                       \
@@ -571,23 +571,26 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
 
 // Elementary CDF/LCDF/LCCDFs whose kernel comes from the Stan standard library
 // (runtime/stdlib/*_{cdf,lcdf,lccdf}.stan, kernels/stdlib_densities_cdf_*.cpp).
-#define STANLI_STDLIB_CDF_LIST_A(X)               \
-  X(OP_STD_NORMAL_CDF, std_normal_cdf, 1)         \
-  X(OP_NORMAL_CDF, normal_cdf, 3)                 \
-  X(OP_EXPONENTIAL_CDF, exponential_cdf, 2)       \
-  X(OP_EXPONENTIAL_LCDF, exponential_lcdf, 2)     \
-  X(OP_EXPONENTIAL_LCCDF, exponential_lccdf, 2)   \
-  X(OP_WEIBULL_CDF, weibull_cdf, 3)               \
-  X(OP_WEIBULL_LCDF, weibull_lcdf, 3)             \
-  X(OP_WEIBULL_LCCDF, weibull_lccdf, 3)           \
-  X(OP_LOGISTIC_CDF, logistic_cdf, 3)             \
-  X(OP_LOGISTIC_LCDF, logistic_lcdf, 3)           \
-  X(OP_LOGISTIC_LCCDF, logistic_lccdf, 3)         \
-  X(OP_LOGNORMAL_CDF, lognormal_cdf, 3)           \
-  X(OP_LOGNORMAL_LCDF, lognormal_lcdf, 3)         \
-  X(OP_LOGNORMAL_LCCDF, lognormal_lccdf, 3)       \
-  X(OP_PARETO_TYPE_2_CDF, pareto_type_2_cdf, 4)   \
-  X(OP_PARETO_TYPE_2_LCDF, pareto_type_2_lcdf, 4) \
+#define STANLI_STDLIB_CDF_LIST_A(X)                   \
+  X(OP_STD_NORMAL_CDF, std_normal_cdf, 1)             \
+  X(OP_NORMAL_CDF, normal_cdf, 3)                     \
+  X(OP_EXP_MOD_NORMAL_CDF, exp_mod_normal_cdf, 4)     \
+  X(OP_EXP_MOD_NORMAL_LCDF, exp_mod_normal_lcdf, 4)   \
+  X(OP_EXP_MOD_NORMAL_LCCDF, exp_mod_normal_lccdf, 4) \
+  X(OP_EXPONENTIAL_CDF, exponential_cdf, 2)           \
+  X(OP_EXPONENTIAL_LCDF, exponential_lcdf, 2)         \
+  X(OP_EXPONENTIAL_LCCDF, exponential_lccdf, 2)       \
+  X(OP_WEIBULL_CDF, weibull_cdf, 3)                   \
+  X(OP_WEIBULL_LCDF, weibull_lcdf, 3)                 \
+  X(OP_WEIBULL_LCCDF, weibull_lccdf, 3)               \
+  X(OP_LOGISTIC_CDF, logistic_cdf, 3)                 \
+  X(OP_LOGISTIC_LCDF, logistic_lcdf, 3)               \
+  X(OP_LOGISTIC_LCCDF, logistic_lccdf, 3)             \
+  X(OP_LOGNORMAL_CDF, lognormal_cdf, 3)               \
+  X(OP_LOGNORMAL_LCDF, lognormal_lcdf, 3)             \
+  X(OP_LOGNORMAL_LCCDF, lognormal_lccdf, 3)           \
+  X(OP_PARETO_TYPE_2_CDF, pareto_type_2_cdf, 4)       \
+  X(OP_PARETO_TYPE_2_LCDF, pareto_type_2_lcdf, 4)     \
   X(OP_PARETO_TYPE_2_LCCDF, pareto_type_2_lccdf, 4)
 
 #define STANLI_STDLIB_CDF_LIST_B(X)                                     \

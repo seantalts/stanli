@@ -29,6 +29,19 @@
 //!   u32 n, { u8 flags; u32 n, i64 dims[n] } shapes[n]; u8 tuple } per message
 //! u8 jacobian, u32 n_zero, { i64 begin, end } per zeroed adjoint range
 //! { u32 n, u32 comp_cell[n] } per function (n is 0 or n_adj_cells)
+//! [optional trailing PLN1 section:
+//!   u32 magic (= 0x314E4C50 "PLN1"), u32 n_plans,
+//!   { u32 fn_idx, u32 op_idx, u8 flags,
+//!     u32 n, u32 val_tiles[n],
+//!     u32 n, u32 body_vals[n],
+//!     u32 n, i64 cell_tiles[n],
+//!     u32 n, { u32 val, f64 value } const_vals[n],
+//!     u32 n, { u32 val, i32 off, u8 wrapped } affine_iv[n],
+//!     u32 n, { u32 base, i32 off, u8 wrapped } contig_checks[n],
+//!     u32 n, { u32 op_idx, u8 reject_on_true } reject_ifs[n],
+//!     u32 n, { u32 val, u8 comp } target_adds[n],
+//!     u32 n, { u32 op_idx, u8 occ, u32 dst, i64 adj_off, u8 comp } shadow_writes[n],
+//!     u32 n, u32 proven_indirect_adj_idx[n] } per plan]
 //! ```
 //!
 //! Version 2 added the parameter activity bytes, the site's adjoint mask
@@ -45,8 +58,12 @@
 //! value's storage against `n_vals`. Whether an op makes sense is checked
 //! when it is lowered, and only for ops that a compiled entry can reach.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::header::define;
 use crate::{ERR_BAD_ABI, ERR_BAD_IR, ERR_TOO_LARGE};
+
+pub const BLOCK_PLAN_MAGIC: u32 = 0x314E_4C50; // "PLN1" little-endian
 
 pub type Fail = (i32, String);
 
@@ -220,6 +237,39 @@ pub struct Site {
     pub scratch_len: i64,
 }
 
+#[derive(Clone, Debug)]
+pub struct ShadowWrite {
+    pub op_idx: u32,
+    pub occ: u8,
+    pub dst: u32,
+    pub adj_off: i64,
+    pub compensated: bool,
+}
+
+/// Verified 64-lane SIMD plan for one forward `FOR_BLOCK` loop, computed in
+/// C++ (`plan_block_loop`) and carried in SLR1's trailing `PLN1` section.
+#[derive(Clone, Debug, Default)]
+pub struct BlockSimdPlan {
+    pub val_tiles: Vec<u32>,
+    pub body_vals: HashSet<u32>,
+    pub cell_tiles: Vec<i64>,
+    pub const_vals: HashMap<u32, f64>,
+    pub affine_iv: HashMap<u32, (i32, bool)>,
+    pub contig_checks: Vec<(u32, i32, bool)>,
+    pub reject_ifs: HashMap<u32, bool>,
+    pub target_adds: Vec<(u32, bool)>,
+    pub shadow_writes: Vec<ShadowWrite>,
+    pub uses_adj: bool,
+    pub has_block_callout: bool,
+    pub has_indirect_extract: bool,
+    pub has_check_index: bool,
+    pub has_adj_index: bool,
+    pub has_indirect_adj_index: bool,
+    pub proven_indirect_adj_idx: HashSet<u32>,
+    pub has_in_body_throw: bool,
+    pub has_cast_to_i32: bool,
+}
+
 #[derive(Debug)]
 pub struct Module {
     pub entries: [u32; SLR1_ENTRY_COUNT],
@@ -236,6 +286,8 @@ pub struct Module {
     pub pool: Vec<f64>,
     pub sites: Vec<Site>,
     pub messages: Vec<Vec<u8>>,
+    /// Precomputed 64-lane SIMD plans keyed by `(func_idx, op_idx)`.
+    pub block_plans: HashMap<(u32, u32), BlockSimdPlan>,
 }
 
 impl Module {
@@ -776,6 +828,183 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
             f.comp_cell.push(c);
         }
     }
+    // Optional trailing PLN1 section: precomputed 64-lane SIMD BlockLoopPlans.
+    let mut block_plans: HashMap<(u32, u32), BlockSimdPlan> = HashMap::new();
+    if buf.len() - r.at >= 4 && buf[r.at..r.at + 4] == BLOCK_PLAN_MAGIC.to_le_bytes() {
+        r.at += 4;
+        let n_plans = r.count(9, "block loop plans")?;
+        for _ in 0..n_plans {
+            let fn_idx = r.u32("block plan fn_idx")?;
+            let op_idx = r.u32("block plan op_idx")?;
+            if fn_idx as usize >= functions.len() {
+                return bad(format!(
+                    "block plan fn_idx {fn_idx} out of range ({})",
+                    functions.len()
+                ));
+            }
+            if op_idx as usize >= ops.len() {
+                return bad(format!(
+                    "block plan op_idx {op_idx} out of range ({})",
+                    ops.len()
+                ));
+            }
+            let loop_op = ops[op_idx as usize];
+            if loop_op.kind != crate::slr1_gen::op::FOR
+                || (loop_op.law & crate::slr1_gen::FOR_BLOCK) == 0
+                || (loop_op.law & (crate::slr1_gen::FOR_REVERSE | crate::slr1_gen::LOOP_PUSH_TRIP))
+                    != 0
+                || loop_op.n_out != 0
+                || loop_op.n_regions != 1
+            {
+                return bad(format!(
+                    "block plan op_idx {op_idx} is not an eligible forward FOR_BLOCK op"
+                ));
+            }
+            if block_plans.contains_key(&(fn_idx, op_idx)) {
+                return bad(format!(
+                    "duplicate block plan for (fn_idx={fn_idx}, op_idx={op_idx})"
+                ));
+            }
+            let flags = r.u8("block plan flags")?;
+            let check_val = |v: u32, what: &str| -> Result<(), Fail> {
+                if v as usize >= types.len() {
+                    return bad(format!("block plan {what} value {v} out of range"));
+                }
+                Ok(())
+            };
+            let check_op = |oi: u32, what: &str| -> Result<(), Fail> {
+                if oi as usize >= ops.len() {
+                    return bad(format!("block plan {what} op {oi} out of range"));
+                }
+                Ok(())
+            };
+            let n_adj = functions[fn_idx as usize].n_adj;
+            let check_adj = |off: i64, what: &str| -> Result<(), Fail> {
+                if off < 0 || off >= n_adj {
+                    return bad(format!(
+                        "block plan {what} adj offset {off} out of range (n_adj={n_adj})"
+                    ));
+                }
+                Ok(())
+            };
+            let val_tiles = r.u32s("block plan val_tiles")?;
+            for &v in &val_tiles {
+                check_val(v, "val_tiles")?;
+            }
+            let body_vals_vec = r.u32s("block plan body_vals")?;
+            let mut body_vals = HashSet::with_capacity(body_vals_vec.len());
+            for v in body_vals_vec {
+                check_val(v, "body_vals")?;
+                body_vals.insert(v);
+            }
+            let n_cell_tiles = r.count(8, "block plan cell_tiles")?;
+            let mut cell_tiles = Vec::with_capacity(n_cell_tiles);
+            for _ in 0..n_cell_tiles {
+                let off = r.i64("block plan cell_tile")?;
+                check_adj(off, "cell_tiles")?;
+                cell_tiles.push(off);
+            }
+            let n_const_vals = r.count(12, "block plan const_vals")?;
+            let mut const_vals = HashMap::with_capacity(n_const_vals);
+            for _ in 0..n_const_vals {
+                let v = r.u32("block plan const val")?;
+                let c = r.f64("block plan const value")?;
+                check_val(v, "const_vals")?;
+                if const_vals.insert(v, c).is_some() {
+                    return bad(format!("duplicate block plan const_vals key {v}"));
+                }
+            }
+            let n_affine = r.count(9, "block plan affine_iv")?;
+            let mut affine_iv = HashMap::with_capacity(n_affine);
+            for _ in 0..n_affine {
+                let v = r.u32("block plan affine val")?;
+                let off = r.i32("block plan affine off")?;
+                let wrapped = r.u8("block plan affine wrapped")? != 0;
+                check_val(v, "affine_iv")?;
+                if affine_iv.insert(v, (off, wrapped)).is_some() {
+                    return bad(format!("duplicate block plan affine_iv key {v}"));
+                }
+            }
+            let n_contig = r.count(9, "block plan contig_checks")?;
+            let mut contig_checks = Vec::with_capacity(n_contig);
+            for _ in 0..n_contig {
+                let base = r.u32("block plan contig base")?;
+                let off = r.i32("block plan contig off")?;
+                let wrapped = r.u8("block plan contig wrapped")? != 0;
+                check_val(base, "contig_checks")?;
+                contig_checks.push((base, off, wrapped));
+            }
+            let n_reject = r.count(5, "block plan reject_ifs")?;
+            let mut reject_ifs = HashMap::with_capacity(n_reject);
+            for _ in 0..n_reject {
+                let roi = r.u32("block plan reject op")?;
+                let on_true = r.u8("block plan reject dir")? != 0;
+                check_op(roi, "reject_ifs")?;
+                if reject_ifs.insert(roi, on_true).is_some() {
+                    return bad(format!("duplicate block plan reject_ifs key {roi}"));
+                }
+            }
+            let n_tadds = r.count(5, "block plan target_adds")?;
+            let mut target_adds = Vec::with_capacity(n_tadds);
+            for _ in 0..n_tadds {
+                let v = r.u32("block plan target_add val")?;
+                let comp = r.u8("block plan target_add comp")? != 0;
+                check_val(v, "target_adds")?;
+                target_adds.push((v, comp));
+            }
+            let n_shadows = r.count(18, "block plan shadow_writes")?;
+            let mut shadow_writes = Vec::with_capacity(n_shadows);
+            for _ in 0..n_shadows {
+                let soi = r.u32("block plan shadow op")?;
+                let occ = r.u8("block plan shadow occ")?;
+                if occ >= 3 {
+                    return bad(format!("block plan shadow occ {occ} out of range"));
+                }
+                let dst = r.u32("block plan shadow dst")?;
+                let adj_off = r.i64("block plan shadow adj_off")?;
+                let compensated = r.u8("block plan shadow comp")? != 0;
+                check_op(soi, "shadow_writes")?;
+                check_val(dst, "shadow_writes")?;
+                check_adj(adj_off, "shadow_writes")?;
+                shadow_writes.push(ShadowWrite {
+                    op_idx: soi,
+                    occ,
+                    dst,
+                    adj_off,
+                    compensated,
+                });
+            }
+            let proven_vec = r.u32s("block plan proven_indirect_adj_idx")?;
+            let mut proven_indirect_adj_idx = HashSet::with_capacity(proven_vec.len());
+            for poi in proven_vec {
+                check_op(poi, "proven_indirect_adj_idx")?;
+                proven_indirect_adj_idx.insert(poi);
+            }
+            block_plans.insert(
+                (fn_idx, op_idx),
+                BlockSimdPlan {
+                    val_tiles,
+                    body_vals,
+                    cell_tiles,
+                    const_vals,
+                    affine_iv,
+                    contig_checks,
+                    reject_ifs,
+                    target_adds,
+                    shadow_writes,
+                    uses_adj: (flags & (1 << 0)) != 0,
+                    has_block_callout: (flags & (1 << 1)) != 0,
+                    has_indirect_extract: (flags & (1 << 2)) != 0,
+                    has_check_index: (flags & (1 << 3)) != 0,
+                    has_adj_index: (flags & (1 << 4)) != 0,
+                    has_indirect_adj_index: (flags & (1 << 5)) != 0,
+                    proven_indirect_adj_idx,
+                    has_in_body_throw: (flags & (1 << 6)) != 0,
+                    has_cast_to_i32: (flags & (1 << 7)) != 0,
+                },
+            );
+        }
+    }
     if r.at != buf.len() {
         return bad(format!(
             "{} trailing bytes after the SLR1 module",
@@ -795,5 +1024,6 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         pool,
         sites,
         messages,
+        block_plans,
     })
 }

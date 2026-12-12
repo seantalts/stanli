@@ -531,6 +531,19 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
                              const PassOptions& opt = {});
 
+// A long Gather of an active real container at constant in-range indices
+// becomes a call of OP_GATHER.
+int pass_gather_kernels(Module& m, uint32_t fn_idx);
+
+struct ModelPasses;  // stanlir_lower_mir.hpp
+
+// The canonical pass schedule of a whole-model program's plain function,
+// before AD (stanlir_pipeline.cpp). `forward_only`: a write_array program,
+// which gets only the scalar passes. `outline_parfor`: whether a long
+// log_prob loop may become a parallel kernel call afterwards.
+void run_model_pipeline(Module& m, uint32_t fn_idx, const ModelPasses& passes,
+                        bool forward_only, bool outline_parfor);
+
 }  // namespace ir
 }  // namespace stanli
 

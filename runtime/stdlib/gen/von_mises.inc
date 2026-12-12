@@ -241,14 +241,16 @@ struct von_mises_lpdf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)6>(0u, v7);
     const double v9 = ir::binary_value_of<(ir::BinaryOp)2>(x[2], v8);
     if constexpr (kGrad) {
-      double sink = 0.0;
       double a7 = 0.0;
       double a9 = 0.0;
       a9 += 1.0;
-      const double v11 = ir::binary_value_of<(ir::BinaryOp)2>(a9, x[2]);
-      ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[2], v8, v9, a9, g[2], sink);
-      ir::unary_pullback_of<(ir::UnaryOp)6>(0u, v7, v8, v11, a7);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[1], x[0], v7, a7, g[1], g[0]);
+      const double v11 = ir::binary_value_of<(ir::BinaryOp)2>(a9, v8);
+      const double v12 = ir::binary_value_of<(ir::BinaryOp)2>(a9, x[2]);
+      ir::unary_pullback_of<(ir::UnaryOp)6>(0u, v7, v8, v12, a7);
+      const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a7);
+      g[2] += v11;
+      g[1] += a7;
+      g[0] += v14;
     } else {
       (void)g;
     }
@@ -279,26 +281,28 @@ struct von_mises_lpdf_family {
     (void)act;
     const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
     const double v8 = ir::unary_value_of<(ir::UnaryOp)6>(0u, v7);
-    const double v11 = stan::math::log_modified_bessel_first_kind(0x0.0p+0, x[2]);
-    const double v12 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v11);
-    const double v13 = (x[2]) * (v8) + (v12);
+    const double v10 = stan::math::log_modified_bessel_first_kind(0x0.0p+0, x[2]);
+    const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10);
+    const double v12 = (x[2]) * (v8) + (v11);
     if constexpr (kGrad) {
       double a7 = 0.0;
       double a8 = 0.0;
+      double a10 = 0.0;
       double a11 = 0.0;
       double a12 = 0.0;
-      double a13 = 0.0;
-      a13 += 1.0;
-      const double v15 = ir::binary_value_of<(ir::BinaryOp)2>(a13, x[2]);
-      g[2] += a13 * v8;
-      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, v11, v12, a13, a11);
-      if (a11 != 0.0) { g[2] += a11 * stanli::log_bessel_i0_deriv(x[2]); }
-      ir::unary_pullback_of<(ir::UnaryOp)6>(0u, v7, v8, v15, a7);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[1], x[0], v7, a7, g[1], g[0]);
+      a12 += 1.0;
+      const double v14 = ir::binary_value_of<(ir::BinaryOp)2>(a12, x[2]);
+      g[2] += a12 * v8;
+      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, v10, v11, a12, a10);
+      if (a10 != 0.0) { g[2] += a10 * stanli::log_bessel_i0_deriv(x[2]); }
+      ir::unary_pullback_of<(ir::UnaryOp)6>(0u, v7, v8, v14, a7);
+      const double v16 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a7);
+      g[1] += a7;
+      g[0] += v16;
     } else {
       (void)g;
     }
-    return v13;
+    return v12;
   }
   template <bool kGrad>
   static void v1_block(const double* const* xb, const double* pre,
@@ -325,27 +329,29 @@ struct von_mises_lpdf_family {
     (void)act;
     const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
     const double v8 = ir::unary_value_of<(ir::UnaryOp)6>(0u, v7);
-    const double v11 = (x[2]) * (v8) + (-0x1.d67f1c864beb5p+0);
-    const double v13 = stan::math::log_modified_bessel_first_kind(0x0.0p+0, x[2]);
-    const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v13);
-    const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(v11, v14);
+    const double v10 = (x[2]) * (v8) + (-0x1.d67f1c864beb5p+0);
+    const double v12 = stan::math::log_modified_bessel_first_kind(0x0.0p+0, x[2]);
+    const double v13 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v12);
+    const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v13);
     if constexpr (kGrad) {
       double a7 = 0.0;
       double a8 = 0.0;
-      double a10 = 0.0;
-      double a13 = 0.0;
-      double a15 = 0.0;
-      a15 += 1.0;
-      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, v13, v14, a15, a13);
-      if (a13 != 0.0) { g[2] += a13 * stanli::log_bessel_i0_deriv(x[2]); }
-      const double v17 = ir::binary_value_of<(ir::BinaryOp)2>(a15, x[2]);
-      g[2] += a15 * v8;
-      ir::unary_pullback_of<(ir::UnaryOp)6>(0u, v7, v8, v17, a7);
-      ir::binary_pullback_of<(ir::BinaryOp)1>(0, x[1], x[0], v7, a7, g[1], g[0]);
+      double a9 = 0.0;
+      double a12 = 0.0;
+      double a14 = 0.0;
+      a14 += 1.0;
+      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, v12, v13, a14, a12);
+      if (a12 != 0.0) { g[2] += a12 * stanli::log_bessel_i0_deriv(x[2]); }
+      const double v16 = ir::binary_value_of<(ir::BinaryOp)2>(a14, x[2]);
+      g[2] += a14 * v8;
+      ir::unary_pullback_of<(ir::UnaryOp)6>(0u, v7, v8, v16, a7);
+      const double v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a7);
+      g[1] += a7;
+      g[0] += v18;
     } else {
       (void)g;
     }
-    return v15;
+    return v14;
   }
   template <bool kGrad>
   static void v2_block(const double* const* xb, const double* pre,
@@ -366,7 +372,7 @@ struct von_mises_lpdf_family {
   }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
-  static unsigned variant(unsigned keep, unsigned) {
+  static unsigned base_variant(unsigned keep) {
     switch (keep) {
       case 1u:
         return 0u;
@@ -376,6 +382,10 @@ struct von_mises_lpdf_family {
         return 2u;
     }
     return kNone;
+  }
+  static unsigned variant(unsigned keep, unsigned scalars) {
+    (void)scalars;
+    return base_variant(keep);
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

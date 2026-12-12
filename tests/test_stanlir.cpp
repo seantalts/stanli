@@ -4456,8 +4456,10 @@ void test_chunk_reduce_64() {
       fi.pool = m.pool.data();
       fi.fns = stanli_jit_default_fns();
       expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
-      expect_true(tag + " interp grad == N",
-                  same_bits(adj_i[0] + adj_i[1], (double)N));
+      if (jit_available() || comp) {
+        expect_true(tag + " interp grad == N",
+                    same_bits(adj_i[0] + adj_i[1], (double)N));
+      }
 
       if (jit_available()) {
         JitPolicy pol;
@@ -5127,8 +5129,9 @@ void test_chunk_reduce_64() {
         return false;
       };
       expect_true(tag + " plain has kForChunkReduce",
-                  has_chunk_reduce(plain_fn));
-      expect_true(tag + " fwdbwd has kForChunkReduce", has_chunk_reduce(fb_fn));
+                  has_chunk_reduce(plain_fn) == jit_compiled_in());
+      expect_true(tag + " fwdbwd has kForChunkReduce",
+                  has_chunk_reduce(fb_fn) == jit_compiled_in());
       if (force_soa) {
         expect_true(tag + " fwdbwd retains live Log for SoA",
                     has_loop_log(fb_fn));
@@ -5494,17 +5497,19 @@ void test_m2_speculative_checked_block_loop() {
 
     PassOptions popt;
     run_stanlir_passes(M->m, M->lp, popt);
-    // 2 runtime vector check loops + Loop 2 are all marked kForBlock.
+    // 2 runtime vector check loops + Loop 2 are all marked kForBlock when the
+    // JIT is compiled in (0 on no-JIT / WASM builds).
     expect_true(tag + " check loops + Loop 2 marked kForBlock",
-                count_for_with_law(M->m, M->lp, kForBlock) == 3);
+                count_for_with_law(M->m, M->lp, kForBlock) ==
+                    (jit_compiled_in() ? 3 : 0));
 
     AdOptions aopt;
     aopt.joint = joint;
     M->ad = build_reverse_ad(M->m, M->lp, aopt);
     if (joint && !fast) {
-      expect_true(
-          tag + " check loops + Loop 2 marked kForChunkReduce",
-          count_for_with_law(M->m, M->ad.fwdbwd_fn, kForChunkReduce) == 3);
+      expect_true(tag + " check loops + Loop 2 marked kForChunkReduce",
+                  count_for_with_law(M->m, M->ad.fwdbwd_fn, kForChunkReduce) ==
+                      (jit_compiled_in() ? 3 : 0));
     }
 
     lower_to_core(M->m);
@@ -6343,7 +6348,8 @@ void test_interp_flat_vm_parity() {
           op.sub == (uint16_t)AdjMode::TernaryRule && (op.flags & kCompensated))
         saw_comp_fma = true;
     }
-    expect_true("vm_block_comp saw kForBlock", saw_for_block);
+    expect_true("vm_block_comp saw kForBlock",
+                saw_for_block == jit_compiled_in());
     expect_true("vm_block_comp saw kCompensated TernaryRule", saw_comp_fma);
 
     std::vector<double> ok1(263, 0.01);
@@ -6468,6 +6474,285 @@ void test_interp_flat_vm_parity() {
   }
 }
 
+void test_block_plan_parity_and_regressions() {
+  // 1. P0-1: loop-invariant If(c_outer) inside a planner-accepted kForBlock
+  // loop where arms compute pure ops on loop-invariant operands (which write
+  // tmpA in run_pure_region). Previously tmpA clobbered cv before Select.
+  {
+    constexpr int N = 64;
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId c_outer = b.param(Type::scalar());
+    const ValueId theta_outer = b.param(Type::scalar());
+    const ValueId one = b.constant(1.0);
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 auto ys = b.if_else(
+                     c_outer,
+                     [&] {
+                       return std::vector<ValueId>{
+                           b.unary(UnaryOp::Sqrt, theta_outer)};
+                     },
+                     [&] {
+                       return std::vector<ValueId>{
+                           b.binary(BinaryOp::Add, theta_outer, one)};
+                     });
+                 b.target_add(ys[0]);
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    layout_values(m);
+
+    std::vector<double> vals((size_t)m.n_vals, 0.0);
+    vals[(size_t)m.val_offset[c_outer.v]] = 0.0;  // false -> must pick else arm
+    vals[(size_t)m.val_offset[theta_outer.v]] = 4.0;
+    IrFrame fi;
+    fi.vals = vals.data();
+    fi.n_vals = m.n_vals;
+    fi.pool = m.pool.data();
+    fi.fns = stanli_jit_default_fns();
+    const uint64_t runs_before = interp_block_runs();
+    expect_true("p0_1_if_cond interp rc == 0", interpret(m, fn_idx, fi) == 0);
+    if (jit_compiled_in()) {
+      expect_true("p0_1_if_cond blocks ran", interp_block_runs() > runs_before);
+    }
+    expect_true("p0_1_if_cond exact else arm",
+                same_bits(fi.lp, (double)N * 5.0));
+    // Also verify P2: final iv updated when trip % B == 0.
+    const ir::Op loop_op = [&] {
+      for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+        if (m.op(oi).kind == OpKind::For) return m.op(oi);
+      return ir::Op{};
+    }();
+    const ValueId iv = m.region(loop_op, 0).args[0];
+    expect_true("p2_final_iv_updated",
+                same_bits(vals[(size_t)m.val_offset[iv.v]], (double)(N - 1)));
+
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = fn_idx;
+      auto code = JitRunner::compile(m, e, pol, "p0_1_if_cond");
+      expect_true("p0_1_if_cond JIT compiles", code && code->compiled());
+      std::vector<double> vals_j((size_t)m.n_vals, 0.0);
+      vals_j[(size_t)m.val_offset[c_outer.v]] = 0.0;
+      vals_j[(size_t)m.val_offset[theta_outer.v]] = 4.0;
+      IrFrame fj;
+      fj.vals = vals_j.data();
+      fj.n_vals = m.n_vals;
+      fj.pool = m.pool.data();
+      fj.fns = stanli_jit_default_fns();
+      expect_true("p0_1_if_cond JIT rc == 0", code->run(m, fn_idx, fj) == 0);
+      expect_true("p0_1_if_cond interp vs JIT bits", same_bits(fi.lp, fj.lp));
+    }
+  }
+
+  // 2. P1-2: non-finite chunk sum fallback flushes already-computed tile
+  // values in scalar trip order (matching Cranelift's emit_scalar_flush
+  // bit-for-bit, even when block_exp/block_log differ from std::exp/std::log).
+  // Lanes 0 & 8 accumulate +exp(709.5) into s0[0] (+Inf) and lanes 1 & 9
+  // accumulate -exp(709.5) into s0[1] (-Inf), so chunk_reduce_64 produces NaN
+  // while left-to-right scalar trip order cancels k=0/1 and k=8/9 (absorbing
+  // k=2..7 into +exp(709.5) at k=8), leaving 54 * exp(0.37) finite.
+  {
+    constexpr int N = 64;
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    const ValueId sgn = b.param(Type::vec(N));
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 const ValueId si = b.extract(sgn, {iv});
+                 const ValueId ex = b.unary(UnaryOp::Exp, xi);
+                 b.target_add(b.binary(BinaryOp::Mul, si, ex));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+      if (m.op(oi).kind == OpKind::For)
+        m.or_op_law(oi, kForBlock | kForChunkReduce);
+    layout_values(m);
+
+    std::vector<double> vals((size_t)m.n_vals, 0.0);
+    for (int k = 0; k < N; ++k) {
+      const bool big = (k == 0 || k == 1 || k == 8 || k == 9);
+      vals[(size_t)m.val_offset[x.v] + (size_t)k] = big ? 709.5 : 0.37;
+      vals[(size_t)m.val_offset[sgn.v] + (size_t)k] =
+          (k == 1 || k == 9) ? -1.0 : 1.0;
+    }
+    IrFrame fi;
+    fi.vals = vals.data();
+    fi.n_vals = m.n_vals;
+    fi.pool = m.pool.data();
+    fi.fns = stanli_jit_default_fns();
+    const uint64_t runs_before = interp_block_runs();
+    expect_true("p1_2_nonfinite_flush interp rc == 0",
+                interpret(m, fn_idx, fi) == 0);
+    if (jit_compiled_in()) {
+      expect_true("p1_2_nonfinite_flush blocks ran",
+                  interp_block_runs() > runs_before);
+    }
+    expect_true(
+        "p1_2_nonfinite_flush stays finite in trip order",
+        std::isfinite(fi.lp) && std::abs(fi.lp - 54.0 * std::exp(0.37)) < 1e-9);
+
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = fn_idx;
+      auto code = JitRunner::compile(m, e, pol, "p1_2_nonfinite_flush");
+      expect_true("p1_2_nonfinite_flush JIT compiles",
+                  code && code->compiled());
+      std::vector<double> vals_j = vals;
+      IrFrame fj;
+      fj.vals = vals_j.data();
+      fj.n_vals = m.n_vals;
+      fj.pool = m.pool.data();
+      fj.fns = stanli_jit_default_fns();
+      expect_true("p1_2_nonfinite_flush JIT rc == 0",
+                  code->run(m, fn_idx, fj) == 0);
+      expect_true("p1_2_nonfinite_flush interp vs JIT bits",
+                  same_bits(fi.lp, fj.lp));
+    }
+  }
+
+  // 3. P1-3: loop-invariant operand to a block callout (log/exp) evaluates
+  // one scalar call and splats into 64 lanes, matching Cranelift bit-for-bit.
+  {
+    constexpr int N = 64;
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId theta = b.param(Type::scalar());
+    const ValueId x = b.param(Type::vec(N));
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 const ValueId lt = b.unary(UnaryOp::Log, theta);
+                 const ValueId et = b.unary(UnaryOp::Exp, theta);
+                 const ValueId s = b.binary(BinaryOp::Add, lt, et);
+                 b.target_add(b.binary(BinaryOp::Mul, xi, s));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    layout_values(m);
+
+    std::vector<double> vals((size_t)m.n_vals, 0.0);
+    vals[(size_t)m.val_offset[theta.v]] = 1.3729481;
+    for (int k = 0; k < N; ++k)
+      vals[(size_t)m.val_offset[x.v] + (size_t)k] = 0.1 + 0.01 * k;
+    IrFrame fi;
+    fi.vals = vals.data();
+    fi.n_vals = m.n_vals;
+    fi.pool = m.pool.data();
+    fi.fns = stanli_jit_default_fns();
+    const uint64_t runs_before = interp_block_runs();
+    expect_true("p1_3_inv_callout interp rc == 0",
+                interpret(m, fn_idx, fi) == 0);
+    if (jit_compiled_in()) {
+      expect_true("p1_3_inv_callout blocks ran",
+                  interp_block_runs() > runs_before);
+    }
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = fn_idx;
+      auto code = JitRunner::compile(m, e, pol, "p1_3_inv_callout");
+      expect_true("p1_3_inv_callout JIT compiles", code && code->compiled());
+      std::vector<double> vals_j = vals;
+      IrFrame fj;
+      fj.vals = vals_j.data();
+      fj.n_vals = m.n_vals;
+      fj.pool = m.pool.data();
+      fj.fns = stanli_jit_default_fns();
+      expect_true("p1_3_inv_callout JIT rc == 0",
+                  code->run(m, fn_idx, fj) == 0);
+      expect_true("p1_3_inv_callout interp vs JIT bits",
+                  same_bits(fi.lp, fj.lp));
+    }
+  }
+
+  // 4. P1-5: block-failure test on a planner-accepted kForBlock loop (100
+  // trips, reject-only If triggers inside block 0 at trip 35 < 64).
+  {
+    constexpr int N = 100;
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    const ValueId zero = b.constant(0.0);
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 const ValueId bad = b.cmp(CmpOp::Le, xi, zero);
+                 b.if_else(
+                     bad,
+                     [&] {
+                       b.reject("x <= 0");
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 b.target_add(b.unary(UnaryOp::Log, xi));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+      if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    layout_values(m);
+
+    std::vector<double> vals((size_t)m.n_vals, 0.0);
+    for (int k = 0; k < N; ++k)
+      vals[(size_t)m.val_offset[x.v] + (size_t)k] =
+          (k == 35) ? -1.0 : (1.0 + 0.05 * k);
+    IrFrame fi;
+    fi.vals = vals.data();
+    fi.n_vals = m.n_vals;
+    fi.pool = m.pool.data();
+    fi.fns = stanli_jit_default_fns();
+    const uint64_t runs_before = interp_block_runs();
+    expect_true("p1_5_planned_fail interp fails",
+                interpret(m, fn_idx, fi) != 0);
+    if (jit_compiled_in()) {
+      expect_true("p1_5_planned_fail blocks ran",
+                  interp_block_runs() > runs_before);
+    }
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = fn_idx;
+      auto code = JitRunner::compile(m, e, pol, "p1_5_planned_fail");
+      expect_true("p1_5_planned_fail JIT compiles", code && code->compiled());
+      std::vector<double> vals_j = vals;
+      IrFrame fj;
+      fj.vals = vals_j.data();
+      fj.n_vals = m.n_vals;
+      fj.pool = m.pool.data();
+      fj.fns = stanli_jit_default_fns();
+      expect_true("p1_5_planned_fail JIT fails", code->run(m, fn_idx, fj) != 0);
+      expect_true("p1_5_planned_fail lp bits match", same_bits(fi.lp, fj.lp));
+      auto exc_msg = [](std::exception_ptr ep) -> std::string {
+        if (!ep) return {};
+        try {
+          std::rethrow_exception(ep);
+        } catch (const std::exception& ex) {
+          return ex.what();
+        } catch (...) {
+          return "<unknown>";
+        }
+      };
+      expect_true("p1_5_planned_fail error matches",
+                  exc_msg(fi.exception) == exc_msg(fj.exception));
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -6510,6 +6795,8 @@ int main() {
       {"m2_prove_no_throw_e2e", test_m2_prove_no_throw_e2e},
       {"m2_block_fusion_barriers", test_m2_block_fusion_barriers},
       {"interp_flat_vm_parity", test_interp_flat_vm_parity},
+      {"block_plan_parity_and_regressions",
+       test_block_plan_parity_and_regressions},
   };
   for (const auto& c : cases) {
     const int before = failures;

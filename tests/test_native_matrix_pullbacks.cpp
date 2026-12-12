@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <random>
@@ -1118,6 +1119,400 @@ static void test_mult_lower_tri_self_transpose_pullback() {
         }
 }
 
+// ---- pure-double library pullbacks (stanli-tux) ---------------------------
+// Each case runs the kernel forward and backward and compares the value and
+// input adjoints with Stan Math's reverse mode on Matrix<var> inputs, for
+// every pattern of active and data inputs. A second backward call must add
+// the same adjoint again (the kernels accumulate with +=).
+using VarMat = Eigen::Matrix<Var, -1, -1>;
+using LibRef = std::function<std::vector<Var>(std::vector<VarVec>&)>;
+struct LibRun {
+  std::vector<double> out;
+  std::vector<std::vector<double>> adj;
+};
+static LibRun run_lib(uint16_t opcode, const std::vector<int>& idata,
+                      std::vector<std::vector<double>> in, int64_t out_len,
+                      const std::vector<double>& seed, unsigned active) {
+  using namespace stanli;
+  const Kernel* k = find_kernel(opcode);
+  LibRun r;
+  r.out.assign(out_len, 0.0);
+  r.adj.resize(in.size());
+  if (!k || !k->forward || !k->backward) {
+    expect_true("library kernel registered", false);
+    return r;
+  }
+  KernelCtx ctx{};
+  ctx.n_in = static_cast<int>(in.size());
+  for (size_t i = 0; i < in.size(); ++i)
+    ctx.in[i] = Desc{in[i].data(), static_cast<int64_t>(in[i].size())};
+  ctx.out = Desc{r.out.data(), out_len};
+  ctx.idata = idata.data();
+  ctx.n_idata = static_cast<int64_t>(idata.size());
+  k->forward(ctx);
+  std::vector<double> seed_copy = seed;
+  // Matrix and vector results take a seed vector even when they have one
+  // entry.
+  const bool vector_out =
+      opcode == OP_CHOL2INV || opcode == OP_CSR_MATRIX_TIMES_VECTOR ||
+      opcode == OP_CSR_TO_DENSE_MATRIX || opcode == OP_HMM_HIDDEN_STATE_PROB;
+  if (!vector_out)
+    ctx.out_adj = seed[0];
+  else
+    ctx.out_adj_vec = Desc{seed_copy.data(), out_len};
+  std::vector<std::vector<double>> twice(in.size());
+  for (size_t i = 0; i < in.size(); ++i) {
+    r.adj[i].assign(in[i].size(), 0.0);
+    const bool on = (active >> i) & 1u;
+    ctx.in_adj[i] = Desc{on ? r.adj[i].data() : nullptr,
+                         static_cast<int64_t>(in[i].size())};
+  }
+  k->backward(ctx);
+  for (size_t i = 0; i < in.size(); ++i) {
+    twice[i] = r.adj[i];
+    if (ctx.in_adj[i].data) ctx.in_adj[i].data = twice[i].data();
+  }
+  k->backward(ctx);
+  // Not bitwise: the second call may contract adj + w * x into an FMA.
+  for (size_t i = 0; i < in.size(); ++i)
+    for (size_t j = 0; j < in[i].size(); ++j) {
+      const double g = twice[i][j], want = 2 * r.adj[i][j];
+      if (g == want || (std::isnan(g) && std::isnan(want)) ||
+          std::abs(g - want) <= 1e-15 * std::abs(want))
+        continue;
+      report_mismatch("library pullback accumulates op " +
+                          std::to_string(opcode) + " d" + std::to_string(i),
+                      g, want, "second call");
+    }
+  return r;
+}
+// Relative to the largest reference entry of the same input: the native
+// pullbacks reassociate products, so entries near zero differ absolutely.
+static void lib_close(const std::string& tag, const std::vector<double>& got,
+                      const std::vector<double>& want, double rel = 1e-11) {
+  double scale = 0.0;
+  for (double w : want)
+    if (std::isfinite(w)) scale = std::max(scale, std::abs(w));
+  for (size_t i = 0; i < want.size(); ++i) {
+    const double g = got[i], w = want[i];
+    if (g == w || (std::isnan(g) && std::isnan(w))) continue;
+    if (std::isfinite(g) && std::isfinite(w) && std::abs(g - w) <= rel * scale)
+      continue;
+    report_mismatch(tag + "[" + std::to_string(i) + "]", g, w, "library");
+  }
+}
+static void lib_case(const std::string& tag, uint16_t opcode,
+                     const std::vector<int>& idata,
+                     const std::vector<std::vector<double>>& in,
+                     int64_t out_len, const LibRef& ref,
+                     unsigned adjoint_inputs = ~0u, double rel = 1e-11) {
+  std::vector<double> seed(out_len);
+  for (int64_t i = 0; i < out_len; ++i)
+    seed[i] = out_len == 1 ? 1.25 : std::cos(0.7 * i + 0.3);
+  const unsigned n = static_cast<unsigned>(in.size());
+  for (unsigned active = 1; active < (1u << n); ++active) {
+    if ((active & adjoint_inputs) != active) continue;
+    stan::math::nested_rev_autodiff nested;
+    std::vector<VarVec> xs(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+      xs[i].resize(in[i].size());
+      for (size_t j = 0; j < in[i].size(); ++j) xs[i](j) = in[i][j];
+    }
+    const std::vector<Var> outs = ref(xs);
+    Var loss = 0;
+    for (int64_t i = 0; i < out_len; ++i) loss += outs[i] * seed[i];
+    stan::math::grad(loss.vi_);
+    const LibRun got = run_lib(opcode, idata, in, out_len, seed, active);
+    const std::string t = tag + " mask " + std::to_string(active);
+    std::vector<double> want_out(out_len);
+    for (int64_t i = 0; i < out_len; ++i) want_out[i] = outs[i].val();
+    lib_close(t + " value", got.out, want_out);
+    for (unsigned k = 0; k < n; ++k) {
+      std::vector<double> want(in[k].size(), 0.0);
+      if ((active >> k) & 1u)
+        for (size_t j = 0; j < in[k].size(); ++j) want[j] = xs[k](j).adj();
+      lib_close(t + " d" + std::to_string(k), got.adj[k], want, rel);
+    }
+  }
+}
+static VarMat as_mat(VarVec& v, int r, int c) {
+  return Eigen::Map<VarMat>(v.data(), r, c);
+}
+static std::vector<Var> flat(const VarMat& m) {
+  return std::vector<Var>(m.data(), m.data() + m.size());
+}
+static std::vector<double> wave(int n, double phase, double scale = 1.0) {
+  std::vector<double> v(n);
+  for (int i = 0; i < n; ++i) v[i] = scale * std::sin(1.3 * i + phase);
+  return v;
+}
+// Pinned value and adjoints from one kernel run, all inputs active.
+static void lib_expect(
+    const std::string& tag, uint16_t opcode, const std::vector<int>& idata,
+    const std::vector<std::vector<double>>& in, double seed, double value,
+    const std::vector<std::pair<std::pair<int, int>, double>>& adjoints) {
+  const LibRun r = run_lib(opcode, idata, in, 1, {seed}, ~0u);
+  lib_close(tag + " value", r.out, {value});
+  // Relative to the largest pinned adjoint, so that a pinned 0 allows
+  // rounding noise from the SVD.
+  std::vector<double> got, want;
+  for (const auto& [at, w] : adjoints) {
+    got.push_back(r.adj[at.first][at.second]);
+    want.push_back(w);
+  }
+  lib_close(tag + " adjoint", got, want, 1e-13);
+}
+
+static void test_library_pullbacks() {
+  using namespace stanli;
+  for (int n : {1, 2, 3, 5}) {
+    const std::string N = std::to_string(n);
+    std::vector<double> a = wave(n * n, 0.4);
+    for (int i = 0; i < n; ++i) a[i * n + i] += 2.0;
+    lib_case("determinant n" + N, OP_DETERMINANT, {n}, {a}, 1, [n](auto& xs) {
+      return std::vector<Var>{stan::math::determinant(as_mat(xs[0], n, n))};
+    });
+    Mat g = Eigen::Map<Mat>(a.data(), n, n);
+    Mat spd = g * g.transpose() + Mat::Identity(n, n);
+    std::vector<double> s(spd.data(), spd.data() + spd.size());
+    lib_case("log_determinant_spd n" + N, OP_LOG_DETERMINANT_SPD, {n}, {s}, 1,
+             [n](auto& xs) {
+               return std::vector<Var>{
+                   stan::math::log_determinant_spd(as_mat(xs[0], n, n))};
+             });
+    std::vector<double> L(n * n, 0.0);
+    for (int c = 0; c < n; ++c)
+      for (int r = c; r < n; ++r)
+        L[c * n + r] = r == c ? 1.5 + 0.1 * r : std::sin(r + 2.0 * c);
+    lib_case("chol2inv n" + N, OP_CHOL2INV, {n}, {L}, n * n, [n](auto& xs) {
+      return flat(stan::math::chol2inv(as_mat(xs[0], n, n)));
+    });
+    for (int m : {1, 2, 4}) {
+      const std::string NM = N + "x" + std::to_string(m);
+      const std::vector<double> A = wave(n * n, 0.1), B = wave(n * m, 0.9);
+      lib_case("trace_quad_form " + NM, OP_TRACE_QUAD_FORM, {n, m}, {A, B}, 1,
+               [n, m](auto& xs) {
+                 return std::vector<Var>{stan::math::trace_quad_form(
+                     as_mat(xs[0], n, n), as_mat(xs[1], n, m))};
+               });
+      // D is not symmetric: dB = A B D + A^T B D^T needs the transposes in
+      // the right places.
+      const std::vector<double> D = wave(m * m, 2.1);
+      lib_case(
+          "trace_gen_quad_form " + NM, OP_TRACE_GEN_QUAD_FORM,
+          {m, m, n, n, n, m}, {D, A, B}, 1, [n, m](auto& xs) {
+            return std::vector<Var>{stan::math::trace_gen_quad_form(
+                as_mat(xs[0], m, m), as_mat(xs[1], n, n), as_mat(xs[2], n, m))};
+          });
+      const std::vector<double> C = wave(m * n, 1.7);
+      lib_case("trace_dot " + NM, OP_TRACE_DOT, {n, m, m, n}, {B, C}, 1,
+               [n, m](auto& xs) {
+                 return std::vector<Var>{stan::math::trace_dot(
+                     as_mat(xs[0], n, m), as_mat(xs[1], m, n))};
+               });
+      lib_case("trace " + NM, OP_TRACE, {n, m}, {B}, 1, [n, m](auto& xs) {
+        return std::vector<Var>{stan::math::trace(as_mat(xs[0], n, m))};
+      });
+    }
+    std::vector<double> x = wave(n, 0.2), y = wave(n, 1.1);
+    x[0] = 0.0;  // norm1 takes sign(0) = 0
+    lib_case("norm1 n" + N, OP_NORM1, {}, {x}, 1, [](auto& xs) {
+      return std::vector<Var>{stan::math::norm1(xs[0])};
+    });
+    lib_case("norm2 n" + N, OP_NORM2, {}, {y}, 1, [](auto& xs) {
+      return std::vector<Var>{stan::math::norm2(xs[0])};
+    });
+    lib_case("distance n" + N, OP_DISTANCE, {}, {x, y}, 1, [](auto& xs) {
+      return std::vector<Var>{stan::math::distance(xs[0], xs[1])};
+    });
+    // log_mix over one vector and over arrays of vectors: lambda[a] is the
+    // a-th block of n entries, one per component of theta.
+    std::vector<double> theta(n);
+    for (int i = 0; i < n; ++i) theta[i] = (i + 1.0) / (n * (n + 1) / 2.0);
+    lib_case("log_mix vector n" + N, OP_LOG_MIX_VEC, {-1, n},
+             {theta, wave(n, 0.5, 3.0)}, 1, [](auto& xs) {
+               return std::vector<Var>{stan::math::log_mix(xs[0], xs[1])};
+             });
+    for (int arrays : {1, 2, 3, 7}) {
+      lib_case("log_mix arrays n" + N + " a" + std::to_string(arrays),
+               OP_LOG_MIX_VEC, {arrays, n}, {theta, wave(n * arrays, 0.8, 4.0)},
+               1, [n, arrays](auto& xs) {
+                 std::vector<VarVec> lam(arrays);
+                 for (int a = 0; a < arrays; ++a)
+                   lam[a] = xs[1].segment(a * n, n);
+                 return std::vector<Var>{stan::math::log_mix(xs[0], lam)};
+               });
+    }
+  }
+  // CSR 3x4 with an empty row; csr_to_dense also names column 3 twice in
+  // row 0, where Stan keeps the last weight. Columns are sorted within each
+  // row for the comparison with csr_matrix_times_vector: Stan Math's reverse
+  // mode misplaces the weight adjoints of a row whose columns are not sorted
+  // (pinned separately below).
+  {
+    const int m = 3, n = 4;
+    const std::vector<int> v = {1, 3, 1, 2, 4}, u = {1, 3, 3, 6};
+    std::vector<int> idata = {m, n, (int)v.size()};
+    idata.insert(idata.end(), v.begin(), v.end());
+    idata.push_back((int)u.size());
+    idata.insert(idata.end(), u.begin(), u.end());
+    const std::vector<double> w = {1.5, -2.0, 0.5, 3.0, -1.25};
+    const std::vector<double> b = {0.3, -0.7, 1.1, 2.0};
+    lib_case("csr_matrix_times_vector", OP_CSR_MATRIX_TIMES_VECTOR, idata,
+             {w, b}, m, [&](auto& xs) {
+               VarVec r = stan::math::csr_matrix_times_vector(m, n, xs[0], v, u,
+                                                              xs[1]);
+               return std::vector<Var>(r.data(), r.data() + r.size());
+             });
+    lib_case("csr_to_dense_matrix", OP_CSR_TO_DENSE_MATRIX, idata, {w}, m * n,
+             [&](auto& xs) {
+               return flat(stan::math::csr_to_dense_matrix(m, n, xs[0], v, u));
+             });
+    const std::vector<int> vd = {3, 3, 2, 4, 1};
+    std::vector<int> idd = {m, n, (int)vd.size()};
+    idd.insert(idd.end(), vd.begin(), vd.end());
+    idd.push_back((int)u.size());
+    idd.insert(idd.end(), u.begin(), u.end());
+    lib_case("csr_to_dense_matrix duplicate", OP_CSR_TO_DENSE_MATRIX, idd, {w},
+             m * n, [&](auto& xs) {
+               return flat(stan::math::csr_to_dense_matrix(m, n, xs[0], vd, u));
+             });
+    // Unsorted row 2 (columns 2, 4, 1): d w[idx] = dy[row] * b[v[idx] - 1].
+    const std::vector<int> vu = {1, 3, 2, 4, 1};
+    std::vector<int> idu = {m, n, (int)vu.size()};
+    idu.insert(idu.end(), vu.begin(), vu.end());
+    idu.push_back((int)u.size());
+    idu.insert(idu.end(), u.begin(), u.end());
+    const std::vector<double> dy = {0.5, -1.0, 2.0};
+    const LibRun r =
+        run_lib(OP_CSR_MATRIX_TIMES_VECTOR, idu, {w, b}, m, dy, 3u);
+    lib_close("csr_matrix_times_vector unsorted dw", r.adj[0],
+              {0.5 * b[0], 0.5 * b[2], 2.0 * b[1], 2.0 * b[3], 2.0 * b[0]},
+              1e-15);
+    lib_close("csr_matrix_times_vector unsorted db", r.adj[1],
+              {0.5 * w[0] + 2.0 * w[4], 2.0 * w[2], 0.5 * w[1], 2.0 * w[3]},
+              1e-15);
+  }
+  {
+    const int k = 3, steps = 4;
+    std::vector<double> lo = wave(k * steps, 0.3), gamma(k * k),
+                        rho(k, 1.0 / k);
+    for (int r = 0; r < k; ++r)
+      for (int c = 0; c < k; ++c) gamma[c * k + r] = r == c ? 0.6 : 0.2;
+    const Mat want = stan::math::hmm_hidden_state_prob(
+        Eigen::Map<Mat>(lo.data(), k, steps),
+        Eigen::Map<Mat>(gamma.data(), k, k), Eigen::Map<Vec>(rho.data(), k));
+    const LibRun r =
+        run_lib(OP_HMM_HIDDEN_STATE_PROB, {k, steps}, {lo, gamma, rho},
+                k * steps, std::vector<double>(k * steps, 1.0), ~0u);
+    lib_close("hmm_hidden_state_prob value", r.out,
+              std::vector<double>(want.data(), want.data() + want.size()));
+    for (const auto& a : r.adj)
+      lib_close("hmm_hidden_state_prob adj", a, std::vector<double>(a.size()));
+  }
+
+  // Reproducers from review. Each pins the true derivative; where Stan Math
+  // is finite it agrees.
+  // trace_dot(A, B) = sum_ij A_ij B_ji, so dA = B^T and dB = A^T. With
+  // column-major B = {7, 9, 10, 11}, dA(1, 0) is B(0, 1) = 10, not B[1] = 9.
+  lib_expect("trace_dot 2x2", OP_TRACE_DOT, {2, 2, 2, 2},
+             {{1, 2, 3, 4}, {7, 9, 10, 11}}, 1.0,
+             1 * 7 + 3 * 9 + 2 * 10 + 4 * 11,
+             {{{0, 1}, 10}, {{0, 2}, 9}, {{1, 1}, 3}, {{1, 2}, 2}});
+  // log_mix with theta = [0, 1], lambda = [1000, 0]: the value is 0,
+  // d/dlambda = [0, 1] and d/dtheta[1] = 1. Normalizing by
+  // sum theta_m exp(lambda_m - 1000) underflows to 0 and gave NaN, and
+  // theta[0] * exp(1000) gives 0 * inf = NaN (as in Stan Math).
+  lib_expect("log_mix underflow", OP_LOG_MIX_VEC, {-1, 2}, {{0, 1}, {1000, 0}},
+             1.0, 0.0, {{{1, 0}, 0.0}, {{1, 1}, 1.0}, {{0, 1}, 1.0}});
+  // distance(x, x) gives 0 in Stan Math; norm2(0) gives 0/0 = NaN in Stan Math.
+  lib_expect("distance zero", OP_DISTANCE, {}, {{1, 2}, {1, 2}}, 1.0, 0.0,
+             {{{0, 0}, 0.0}, {{0, 1}, 0.0}, {{1, 0}, 0.0}});
+  lib_case("norm2 zero", OP_NORM2, {}, {{0, 0, 0}}, 1,
+           [](auto& xs) { return std::vector<Var>{stan::math::norm2(xs[0])}; });
+  // D = A = N = [[0, 1], [0, 0]] and B = I: the value tr(N N) is 0 and
+  // dB = A B D + A^T B D^T = N N + N^T N^T = 0. Swapping the transposes gives
+  // N N^T + N^T N = I.
+  lib_expect("trace_gen_quad_form nonsymmetric D", OP_TRACE_GEN_QUAD_FORM,
+             {2, 2, 2, 2, 2, 2}, {{0, 0, 1, 0}, {0, 0, 1, 0}, {1, 0, 0, 1}},
+             1.0, 0.0,
+             {{{2, 0}, 0.0}, {{2, 1}, 0.0}, {{2, 2}, 0.0}, {{2, 3}, 0.0}});
+  // Singular determinants match Stan Math's partialPivLu inverse transpose.
+  lib_case(
+      "determinant singular", OP_DETERMINANT, {3},
+      {{1, 0, 0, 0, 1, 0, 0, 0, 0}}, 1, [](auto& xs) {
+        return std::vector<Var>{stan::math::determinant(as_mat(xs[0], 3, 3))};
+      });
+  // chol2inv with L = [[1e-155, 0], [1e-130, 1]]: Y00 = 1e310 overflows,
+  // and the seed is on Y11 alone. dL = -L^{-T} M (dY + dY^T) M^T with
+  // M = L^{-1} is finite (dL11 = -2); forming Y (dY + dY^T) first gave
+  // inf * 0 = NaN.
+  {
+    const std::vector<double> L = {1e-155, 1e-130, 0, 1};
+    const std::vector<double> seed = {0, 0, 0, 1};
+    const LibRun r = run_lib(OP_CHOL2INV, {2}, {L}, 4, seed, 1u);
+    stan::math::nested_rev_autodiff nested;
+    VarVec x(4);
+    for (int i = 0; i < 4; ++i) x(i) = L[i];
+    VarMat y = stan::math::chol2inv(as_mat(x, 2, 2));
+    Var loss = y(1, 1);
+    stan::math::grad(loss.vi_);
+    lib_close("chol2inv extreme value", r.out,
+              {y.data()[0].val(), y.data()[1].val(), y.data()[2].val(),
+               y.data()[3].val()});
+    for (int i : {0, 1, 3}) {
+      expect_true("chol2inv extreme finite", std::isfinite(r.adj[0][i]));
+      if (std::isfinite(x(i).adj()))
+        lib_close("chol2inv extreme d" + std::to_string(i), {r.adj[0][i]},
+                  {x(i).adj()}, 1e-14);
+    }
+    expect_true("chol2inv ignores upper", r.adj[0][2] == 0.0);
+  }
+}
+
+// chol2inv over scales where Y = L^{-T} L^{-1} overflows or underflows
+// while M = L^{-1} does not: a unit seed on each Y entry in turn, at two
+// weights. Wherever Stan Math's tape is finite the kernel must agree, and
+// must itself be finite.
+static void test_chol2inv_scales() {
+  using namespace stanli;
+  int checked = 0;
+  for (int n : {2, 3})
+    for (double diag : {1e-150, 1.0, 1e140})
+      for (double off : {0.0, 1e-130, 1.0, 1e120})
+        for (int at = 0; at < n * n; ++at)
+          for (double weight : {1.0, 1e300}) {
+            std::vector<double> L(n * n, 0.0);
+            for (int c = 0; c < n; ++c)
+              for (int r = c; r < n; ++r)
+                L[c * n + r] = r == c ? diag * (1 + 0.25 * r) : off * (r - c);
+            std::vector<double> seed(n * n, 0.0);
+            seed[at] = weight;
+            stan::math::nested_rev_autodiff nested;
+            VarVec x(n * n);
+            for (int i = 0; i < n * n; ++i) x(i) = L[i];
+            VarMat y = stan::math::chol2inv(as_mat(x, n, n));
+            Var loss = y.data()[at] * weight;
+            stan::math::grad(loss.vi_);
+            const LibRun r = run_lib(OP_CHOL2INV, {n}, {L}, n * n, seed, 1u);
+            char tag[96];
+            std::snprintf(tag, sizeof tag,
+                          "chol2inv scales n%d diag %g off %g seed %d w %g", n,
+                          diag, off, at, weight);
+            std::vector<double> got, want;
+            for (int c = 0; c < n; ++c)
+              for (int i = c; i < n; ++i) {
+                const double w = x(c * n + i).adj();
+                if (!std::isfinite(w)) continue;
+                got.push_back(r.adj[0][c * n + i]);
+                want.push_back(w);
+                ++checked;
+              }
+            lib_close(tag, got, want, 1e-12);
+          }
+  std::printf("chol2inv scales: %d finite Stan adjoints compared\n", checked);
+}
+
 int main(int argc, char** argv) {
   // Optional local UBSan diagnostic: the pinned Stan Math blocked routine
   // itself binds an empty Eigen block reference at its final panel. The
@@ -1191,6 +1586,8 @@ int main(int argc, char** argv) {
   test_add_diag_scalar_reverse_order();
   test_mult_lower_tri_self_transpose_pullback();
   fixed_small_vs_dynamic();
+  test_library_pullbacks();
+  test_chol2inv_scales();
 
   return finish("test_native_matrix_pullbacks");
 }
