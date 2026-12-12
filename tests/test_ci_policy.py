@@ -545,11 +545,14 @@ class CiPolicyTest(unittest.TestCase):
                 snapshot_file = re.search(r'"\$RUNNER_TEMP/[\w.-]+"', snapshot["run"])[0]
                 self.assertIn(f"trim .ccache {snapshot_file}", trim["run"])
                 self.assertIn("ccache -c", trim["run"])
-                for event in ("pull_request", "push"):
-                    context = {"github.event_name": event}
+                for event, ref, trims in (
+                        ("pull_request", "refs/pull/1/merge", False),
+                        ("push", "refs/heads/main", True),
+                        ("workflow_dispatch", "refs/heads/feature", False)):
+                    context = {"github.event_name": event, "github.ref": ref}
                     context.update({key: "false" for key in re.findall(
                         r"steps\.[\w-]+\.outputs\.cache-hit", trim["if"])})
-                    self.assertEqual(expression(trim["if"], context), event == "push")
+                    self.assertEqual(expression(trim["if"], context), trims)
                 # Every restore of this family is the saver's or a listed reader's.
                 main = next(step for step in steps
                             if step.get("uses", "").startswith("actions/cache/restore@")
@@ -945,6 +948,134 @@ class CiPolicyTest(unittest.TestCase):
                 with self.subTest(job=job, result=result):
                     self.assertNotEqual(
                         self.gate("false", dict(expected, **{job: result}), "101"), 0)
+
+
+class CacheBudgetTest(unittest.TestCase):
+    """Only main saves the large caches. GitHub stores a cache under the ref
+    of the run that saved it, and an entry under a branch or tag ref is
+    readable only by later runs on that same ref."""
+
+    # Entries of these families are 100 MB to 1.3 GB.
+    LARGE = ("ccache-", "cargo-target-", "emsdk-", "stanc-toolchain-",
+             "stanc-dune-", "windows-opam-", "windows-embed-v",
+             "windows-dev-ccache-", "conformance-deps-")
+    NOT_MAIN = (("workflow_dispatch", "refs/heads/feature"),
+                ("push", "refs/tags/v1.0.0"))
+
+    class Run(dict):
+        """Every step succeeded and every cache missed."""
+
+        def __missing__(self, key):
+            if re.fullmatch(r"steps\.[\w-]+\.outputs\.cache-hit", key):
+                return "false"
+            if re.fullmatch(r"steps\.[\w-]+\.outcome", key):
+                return "success"
+            if re.fullmatch(r"needs\.[\w-]+\.result", key):
+                return "success"
+            if re.fullmatch(r"(?:steps|needs)\.[\w.-]+|matrix\.[\w-]+", key):
+                return ""
+            raise KeyError(key)
+
+    def step_lists(self):
+        """(source, job name, job, steps) for each workflow job and each
+        composite action."""
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for name, job in workflow(path.name)["jobs"].items():
+                yield path.name, name, job, job.get("steps", [])
+        for path in sorted((ROOT / ".github/actions").glob("*/action.yml")):
+            action = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+            yield path.parent.name, "composite", {}, action["runs"].get("steps", [])
+
+    def callers(self, action, name):
+        """Every value that a workflow passes to input `name` of `action`."""
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for job in workflow(path.name)["jobs"].values():
+                for step in job.get("steps", []):
+                    if step.get("uses") == f"./.github/actions/{action}":
+                        yield step["with"][name]
+
+    def literal_keys(self, key, steps, jobs, source):
+        """Follow a key through inputs and outputs to its literal text."""
+        match = re.fullmatch(r"\$\{\{ *inputs\.([\w-]+) *\}\}", key.strip())
+        if match:
+            return [self.literal_key(value, [], {})
+                    for value in self.callers(source, match[1])]
+        return [self.literal_key(key, steps, jobs)]
+
+    def literal_key(self, key, steps, jobs):
+        """Follow a key through step and job outputs to its literal text."""
+        key = " ".join(key.split())
+        for _ in range(4):
+            match = re.match(r"\$\{\{ *(steps|needs)\.([\w-]+)\.outputs\.([\w-]+) *\}\}",
+                             key)
+            if not match:
+                return key
+            kind, owner, output = match.groups()
+            rest = key[match.end():]
+            if kind == "needs":
+                job = jobs[owner]
+                key = " ".join(job["outputs"][output].split()) + rest
+                steps = job["steps"]
+                continue
+            step = next(step for step in steps if step.get("id") == owner)
+            if output == "cache-primary-key":
+                key = " ".join(step["with"]["key"].split()) + rest
+                continue
+            written = re.search(rf'echo "{re.escape(output)}=([^"]*)"', step.get("run", ""))
+            self.assertIsNotNone(written, (owner, output))
+            key = written[1] + rest
+        return key
+
+    def test_only_main_saves_large_caches(self):
+        for source, name, job, steps in self.step_lists():
+            jobs = workflow(source)["jobs"] if source.endswith(".yml") else {}
+            for step in steps:
+                uses = step.get("uses", "")
+                trims = "ccache_delta.py trim" in step.get("run", "")
+                if not (uses.startswith("actions/cache@")
+                        or uses.startswith("actions/cache/save@") or trims):
+                    continue
+                with self.subTest(source=source, job=name, step=step.get("name")):
+                    if not trims:
+                        if step["with"]["path"].endswith("-delta"):
+                            continue
+                        keys = self.literal_keys(step["with"]["key"], steps, jobs, source)
+                        self.assertTrue(keys)
+                        for key in keys:
+                            self.assertFalse(key.startswith("${{"), key)
+                        if not any(key.startswith(self.LARGE)
+                                   and not key.startswith("ccache-delta-")
+                                   for key in keys):
+                            continue
+                        # A combined step saves on every ref that runs it.
+                        self.assertFalse(uses.startswith("actions/cache@"), keys)
+                    guards = step.get("if", "") + job.get("if", "")
+                    self.assertIn("github.ref == 'refs/heads/main'", guards)
+                    for event, ref in self.NOT_MAIN:
+                        run = self.Run({"github.event_name": event, "github.ref": ref})
+                        runs = (expression(job.get("if", "true"), run)
+                                and expression(step.get("if", "true"), run))
+                        self.assertFalse(runs, (event, ref))
+
+    def test_pull_requests_still_save_the_compiler_toolchains(self):
+        action = yaml.load((ROOT / ".github/actions/stanc-embed/action.yml").read_text(),
+                           Loader=yaml.BaseLoader)
+        steps = action["runs"]["steps"] + workflow("wheels.yml")["jobs"][
+            "stanc-embed-windows"]["steps"]
+        pr = self.Run({"github.event_name": "pull_request",
+                       "github.ref": "refs/pull/1/merge",
+                       "steps.stanc-toolchain.outputs.os": "Linux"})
+        saves = [step for step in steps
+                 if step.get("uses", "").startswith("actions/cache/save@")]
+        self.assertEqual(len(saves), 5)
+        for step in saves:
+            with self.subTest(step=step["name"]):
+                self.assertTrue(expression(step.get("if", "true"), pr))
+
+    def test_prune_runs_often_enough_to_follow_a_long_main_run(self):
+        prune = workflow("prune-caches.yml")
+        self.assertEqual([item["cron"] for item in prune["on"]["schedule"]],
+                         ["*/20 * * * *"])
 
 
 class NetworkRetryTest(unittest.TestCase):

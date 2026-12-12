@@ -64,7 +64,8 @@ jobs:
 
       # deps/pins.env is in the key, so advancing any pin rolls this cache.
       - name: Restore pinned Stan and CmdStan sources
-        uses: actions/cache@v4
+        id: deps-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             deps/math
@@ -142,6 +143,19 @@ jobs:
           name: conformance-runtime-linux-x86_64
           path: python/stanli/_bin/
 
+      # Main only, and last, which is when actions/cache saved it.
+      - name: Save pinned Stan and CmdStan sources
+        if: github.ref == 'refs/heads/main' && steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+            deps/stanc3
+            deps/cmdstan
+            deps/bridgestan
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+
   partition:
     needs: inventory
     runs-on: ubuntu-24.04
@@ -157,7 +171,8 @@ jobs:
       # job built and saved -- including the source-built stanc, whose
       # provenance file makes the revalidation below a no-op.
       - name: Restore pinned Stan and CmdStan sources
-        uses: actions/cache@v4
+        id: deps-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             deps/math
@@ -234,6 +249,19 @@ jobs:
           path: |
             conformance-part-${{ matrix.partition }}/
             !conformance-part-${{ matrix.partition }}/cache/
+
+      # Main only, and last, which is when actions/cache saved it.
+      - name: Save pinned Stan and CmdStan sources
+        if: github.ref == 'refs/heads/main' && steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+            deps/stanc3
+            deps/cmdstan
+            deps/bridgestan
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
 
   aggregate:
     needs: [inventory, partition]

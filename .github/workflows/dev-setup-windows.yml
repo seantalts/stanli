@@ -152,14 +152,14 @@ jobs:
       # Commit successful preparation now, even if the C++ build or tests
       # fail later. Never publish a partially prepared toolchain.
       - name: Save prepared opam switch and packages
-        if: steps.opam-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.opam-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.OPAMROOT }}
           key: ${{ steps.opam-cache.outputs.cache-primary-key }}
 
       - name: Save prepared Stan compilers and source state
-        if: steps.stanc-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.stanc-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -172,7 +172,7 @@ jobs:
         shell: pwsh
 
       - name: Save completed C++ compilation
-        if: steps.ccache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.CCACHE_DIR }}

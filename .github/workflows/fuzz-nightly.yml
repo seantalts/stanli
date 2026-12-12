@@ -119,7 +119,7 @@ jobs:
 
       - name: Save the compiler cache
         if: >-
-          always() && steps.build.outcome == 'success' &&
+          always() && github.ref == 'refs/heads/main' && steps.build.outcome == 'success' &&
           steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
