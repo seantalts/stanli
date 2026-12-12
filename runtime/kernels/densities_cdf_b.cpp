@@ -6,6 +6,8 @@
 // are split and what they share.
 #include "densities_impl.hpp"
 
+#include <stanli/density_layout.hpp>
+
 namespace stanli {
 namespace dens {
 
@@ -47,6 +49,28 @@ void std_normal_lccdf_fwd_gen(KernelCtx& ctx) {
 }
 
 STANLI_INT_CDF_LIST(STANLI_DEFINE_INT_CDF_FWD)
+
+template <typename F>
+void with_int_group(const IntGroup& g, F&& f) {
+  if (g.scalar)
+    f(g.values[0]);
+  else
+    f(Eigen::Map<const Eigen::VectorXi>(g.values, g.count));
+}
+
+#define STANLI_DEFINE_TWO_INT_CDF_FWD(code, fn, nreal)              \
+  void fn##_fwd_gen(KernelCtx& ctx) {                               \
+    const IntGroups groups = int_groups(ctx.idata, ctx.n_idata, 2); \
+    with_int_group(groups.group[0], [&](const auto& n) {            \
+      with_int_group(groups.group[1], [&](const auto& N) {          \
+        cdf_fwd<nreal>(ctx, [&](const auto&... a) {                 \
+          return stan::math::fn(n, N, a...);                        \
+        });                                                         \
+      });                                                           \
+    });                                                             \
+  }
+STANLI_TWO_INT_CDF_LIST(STANLI_DEFINE_TWO_INT_CDF_FWD)
+#undef STANLI_DEFINE_TWO_INT_CDF_FWD
 
 }  // namespace dens
 }  // namespace stanli

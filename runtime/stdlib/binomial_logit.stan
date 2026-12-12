@@ -34,8 +34,8 @@ functions {
     real neg_alpha = -alpha;
     real neg_abs = alpha < 0.0 ? alpha : neg_alpha;
     real l1pe = log1p(exp(neg_abs));
-    real log_p = (alpha < 0.0 ? alpha : 0.0) - l1pe;
-    real log_1mp = (alpha < 0.0 ? 0.0 : neg_alpha) - l1pe;
-    return n * log_p + (N - n) * log_1mp;
+    real n_minus_N = n - N;
+    real coef = alpha < 0.0 ? n : n_minus_N;
+    return coef * alpha - N * l1pe;
   }
 }

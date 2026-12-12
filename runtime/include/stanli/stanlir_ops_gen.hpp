@@ -283,6 +283,7 @@ enum class BinaryOp : uint16_t {
   LogSumExp = 17,
   LogDiffExp = 18,
   MultiplyLog = 19,
+  Lbeta = 20,
   Count_,
 };
 inline constexpr const char* binary_op_name(BinaryOp v) {
@@ -327,6 +328,8 @@ inline constexpr const char* binary_op_name(BinaryOp v) {
       return "LogDiffExp";
     case BinaryOp::MultiplyLog:
       return "MultiplyLog";
+    case BinaryOp::Lbeta:
+      return "Lbeta";
     case BinaryOp::Count_:
       break;
   }
@@ -663,7 +666,7 @@ inline constexpr bool op_legal_in(OpKind kind, StageMask stage) {
 
 static_assert(kCompensated == STANLI_SLR1_OP_COMPENSATED,
               "kCompensated must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_COUNT == 58,
+static_assert(STANLI_JIT_FN_COUNT == 59,
               "JIT_FNS count must match stanli_jit.h");
 static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
               "JIT_SPECIAL must match stanli_jit.h");

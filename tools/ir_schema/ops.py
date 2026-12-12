@@ -153,6 +153,7 @@ BINARY_OPS: Tuple[Tuple[int, str, str], ...] = (
     (17, "LogSumExp", "LOG_SUM_EXP"),
     (18, "LogDiffExp", "LOG_DIFF_EXP"),
     (19, "MultiplyLog", "MULTIPLY_LOG"),
+    (20, "Lbeta", "LBETA"),
 )
 
 TERNARY_OPS: Tuple[Tuple[int, str, str], ...] = (
@@ -268,6 +269,7 @@ JIT_FNS: Tuple[Tuple[int, str], ...] = (
     (55, "BLOCK_ERFC"),
     (56, "BLOCK_LOG1P_EXP"),
     (57, "BLOCK_INV_LOGIT"),
+    (58, "BLOCK_LBETA"),
 )
 
 # stanli_jit_special_id (stanli_jit.h).

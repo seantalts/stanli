@@ -3443,6 +3443,34 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     }
     case OpKind::Binary: {
       const BinaryOp vop = (BinaryOp)op.sub;
+      if (!is_callback() && vop == BinaryOp::Lbeta) {
+        if (m_.type(y).size() == 0) return;
+        const ValueId a_p = P(in(0));
+        const ValueId b_p = P(in(1));
+        if (act(in(0)) || act(in(1))) {
+          const ValueId ab = b_.binary(BinaryOp::Add, a_p, b_p);
+          const ValueId dab = b_.unary(UnaryOp::Digamma, ab);
+          if (act(in(0))) {
+            const ValueId da = b_.unary(UnaryOp::Digamma, a_p);
+            const ValueId diff = b_.binary(BinaryOp::Sub, da, dab);
+            const ValueId contrib = mul(seed, diff);
+            if (va(in(0)))
+              contribute(in(0), contrib);
+            else
+              accum(AdjMode::Whole, {in(0), contrib});
+          }
+          if (act(in(1))) {
+            const ValueId db = b_.unary(UnaryOp::Digamma, b_p);
+            const ValueId diff = b_.binary(BinaryOp::Sub, db, dab);
+            const ValueId contrib = mul(seed, diff);
+            if (va(in(1)))
+              contribute(in(1), contrib);
+            else
+              accum(AdjMode::Whole, {in(1), contrib});
+          }
+        }
+        return;
+      }
       if (!is_callback() && vop == BinaryOp::Div) {
         if (m_.type(y).size() == 0) return;
         const ValueId r = get_bwd_recip(oi, map);

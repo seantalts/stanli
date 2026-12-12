@@ -8685,8 +8685,6 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   if (forward_only) {
     pass_fuse_run_dots(m, fn, false);
     stage("fuse_run_dots");
-    pass_precompute_lpmf_norms(m, fn);
-    stage("precompute_lpmf_norms");
     return;
   }
   if (pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops) > 0) {
@@ -8745,8 +8743,10 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
       pass_dce_and_cleanup(m, fn);
     }
   }
-  pass_precompute_lpmf_norms(m, fn);
-  stage("precompute_lpmf_norms");
+  if (pass_hoist_loop_inv_div(m, fn) > 0) {
+    stage("hoist_loop_inv_div");
+    pass_dce_and_cleanup(m, fn);
+  }
   if (pass_hoist_unary_past_gather(m, fn) > 0) {
     stage("hoist_unary_past_gather");
   }

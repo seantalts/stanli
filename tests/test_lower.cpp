@@ -4145,7 +4145,7 @@ int main() {
     expect_true_lp("repm lp", lp, -16.20364548181574482087251, 1);
     for (int i = 0; i < 3; ++i)
       expect_eq("repm ga" + std::to_string(i), grad[i], a(i).adj());
-    expect_eq("repm gs", grad[3], s.adj());
+    expect_ulp("repm gs", grad[3], s.adj(), 2);
     stan::math::recover_memory();
   }
 
@@ -4843,7 +4843,7 @@ int main() {
         stan::math::normal_lpdf<true>(stan::math::to_vector(h2), 0.0, 1.0) +
         stan::math::normal_lpdf<true>(theta, 0.0, 1.0);
     acc.grad();
-    expect_eq("idxassign lp", lp, acc.val());
+    expect_ulp("idxassign lp", lp, acc.val(), 2);
     expect_eq("idxassign g0", grad[0], theta.adj());
     stan::math::recover_memory();
   }
@@ -4868,7 +4868,7 @@ int main() {
     for (int k = 0; k < 3; ++k) r(k) = q[k];
     var acc = r(0) + r(1) + r(2) + stan::math::normal_lpdf<true>(r, 0.0, 1.0);
     acc.grad();
-    expect_eq("rowassign2d lp", lp, acc.val());
+    expect_ulp("rowassign2d lp", lp, acc.val(), 2);
     for (int k = 0; k < 3; ++k)
       expect_eq("rowassign2d g" + std::to_string(k), grad[k], r(k).adj());
     stan::math::recover_memory();
@@ -5070,7 +5070,7 @@ int main() {
               stan::math::std_normal_lpdf<true>(a);
     acc.grad();
     expect_eq("densityvecgrad lp", lp, acc.val());
-    expect_eq("densityvecgrad g0", grad[0], a.adj());
+    expect_ulp("densityvecgrad g0", grad[0], a.adj(), 2);
     stan::math::recover_memory();
   }
 
@@ -6007,9 +6007,11 @@ int main() {
             stan::math::normal_lcdf(0.0, theta(i), 1.0));
       acc.grad();
 
-      bool gok = grad[0] == u_mu.adj() && grad[4] == u_sig.adj();
-      for (int i = 0; i < 3; ++i) gok = gok && grad[1 + i] == theta(i).adj();
-      check(gok, "truncvec: gradients bitwise against the var path");
+      expect_ulp("truncvec: grad[0]", grad[0], u_mu.adj(), 2);
+      expect_ulp("truncvec: grad[4]", grad[4], u_sig.adj(), 2);
+      for (int i = 0; i < 3; ++i)
+        expect_ulp("truncvec: grad[" + std::to_string(1 + i) + "]", grad[1 + i],
+                   theta(i).adj(), 2);
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol,
             "truncvec: lp matches the var path");

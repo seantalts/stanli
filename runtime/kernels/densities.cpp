@@ -19,24 +19,6 @@ void register_density_kernels() {
   STANLI_GRID_DENSITY_LIST(STANLI_REGISTER_DENSITY)
   register_stdlib_density_kernels();
 #undef STANLI_REGISTER_DENSITY
-  // Hand-tuned native LPMF kernels (direct-TargetAdd binomial/binomial_logit
-  // graduate to unified StanLIR vectorized lowering; fallback kernels remain
-  // for indirect/elementwise/deep-tail calls).
-  register_kernel(OP_BERNOULLI_LOGIT_LPMF,
-                  with_cached_micro(
-                      Kernel{bernoulli_logit_fwd, density_bwd<1>,
-                             density_scratch<1>, nullptr, backward_reads_none},
-                      density_micro<1>));
-  register_kernel(
-      OP_BINOMIAL_LPMF,
-      with_cached_micro(Kernel{binomial_fwd, density_bwd<1>, density_scratch<1>,
-                               nullptr, backward_reads_none},
-                        density_micro<1>));
-  register_kernel(OP_BINOMIAL_LOGIT_LPMF,
-                  with_cached_micro(
-                      Kernel{binomial_logit_fwd, density_bwd<1>,
-                             density_scratch<1>, nullptr, backward_reads_none},
-                      density_micro<1>));
   // Hand-written GLM kernels (fused matrix GEMV/BLAS).
   register_kernel(OP_BERNOULLI_LOGIT_GLM_LPMF,
                   Kernel{bernoulli_logit_glm_fwd, bernoulli_logit_glm_bwd,

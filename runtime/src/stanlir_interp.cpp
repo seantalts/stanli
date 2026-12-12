@@ -554,6 +554,7 @@ struct Skips {
 // threw and their errors.
 struct BlockRun {
   int64_t n = 0, lane = -1;
+  int64_t vec_n = stanli::stdlib::kB;
   bool reverse = false;
   bool simd_math = false;
   bool chunk_reduce = false;
@@ -1042,43 +1043,44 @@ inline int32_t ExecT<kBlk, kProf>::exec(OpId oi, const Op& op) {
       double* yv = V(y);
       const int64_t len = L(y);
       if constexpr (kBlk) {
-        if (blk_ && blk_->simd_math && len == stanli::stdlib::kB &&
+        if (blk_ && blk_->simd_math && len == blk_->vec_n &&
             (op.flags & kMayThrow) == 0) {
+          const int nb = (int)len;
           const auto uop = (UnaryOp)op.sub;
           if (uop == UnaryOp::Log) {
-            stanli::stdlib::block_log(xv, yv, stanli::stdlib::kB);
+            stanli::stdlib::block_log(xv, yv, nb);
             return 0;
           }
           if (uop == UnaryOp::Exp) {
-            stanli::stdlib::block_exp(xv, yv, stanli::stdlib::kB);
+            stanli::stdlib::block_exp(xv, yv, nb);
             return 0;
           }
           if (uop == UnaryOp::Log1p && op.aux == 0) {
-            stanli::stdlib::block_log1p_unchecked(xv, yv, stanli::stdlib::kB);
+            stanli::stdlib::block_log1p_unchecked(xv, yv, nb);
             return 0;
           }
           if (uop == UnaryOp::Log1m) {
-            stanli::stdlib::block_log1m_unchecked(xv, yv, stanli::stdlib::kB);
+            stanli::stdlib::block_log1m_unchecked(xv, yv, nb);
             return 0;
           }
           if (uop == UnaryOp::Lgamma) {
-            stanli::stdlib::block_lgamma(xv, yv, stanli::stdlib::kB);
+            stanli::stdlib::block_lgamma(xv, yv, nb);
             return 0;
           }
           if (uop == UnaryOp::Digamma) {
-            stanli::stdlib::block_digamma(xv, yv, stanli::stdlib::kB);
+            stanli::stdlib::block_digamma(xv, yv, nb);
             return 0;
           }
           if (uop == UnaryOp::Erfc) {
-            stanli::stdlib::block_erfc(xv, yv, stanli::stdlib::kB);
+            stanli::stdlib::block_erfc(xv, yv, nb);
             return 0;
           }
           if (uop == UnaryOp::Log1pExp) {
-            stanli::stdlib::block_log1p_exp(xv, yv, stanli::stdlib::kB);
+            stanli::stdlib::block_log1p_exp(xv, yv, nb);
             return 0;
           }
           if (uop == UnaryOp::InvLogit) {
-            stanli::stdlib::block_inv_logit(xv, yv, stanli::stdlib::kB);
+            stanli::stdlib::block_inv_logit(xv, yv, nb);
             return 0;
           }
         }
@@ -3072,7 +3074,8 @@ bool block_simd_eligible(const Module& m, const Function& fn, uint32_t body_reg,
             bop != BinaryOp::Mul && bop != BinaryOp::Div &&
             bop != BinaryOp::IAdd && bop != BinaryOp::ISub &&
             bop != BinaryOp::IMul && bop != BinaryOp::And &&
-            bop != BinaryOp::Or && bop != BinaryOp::Pow)
+            bop != BinaryOp::Or && bop != BinaryOp::Pow &&
+            bop != BinaryOp::Lbeta)
           return false;
         if (bop == BinaryOp::IAdd && aff[a.v] != kNo && cint[b.v] != kNo)
           aff[y.v] = (int64_t)(int32_t)((uint32_t)(int32_t)aff[a.v] +
@@ -3348,14 +3351,27 @@ int32_t ExecT<kBlk, kProf>::exec_block_for(OpId loop_oi, const Op& op) {
     if (body.args.size() != 1 || op.n_out != 0)
       throw std::logic_error("StanLIR: a block loop carries values");
   }
+  auto is_const_bound = [&](ValueId v) {
+    for (OpId oi : m_.region(fn_.body).ops) {
+      const Op def = m_.op(oi);
+      if (def.n_out == 1 && m_.out(def, 0) == v)
+        return def.kind == OpKind::Const;
+    }
+    return false;
+  };
+  b.vec_n = (!b.reverse && (op.law & kLoopPushTrip) == 0 && trip > 8 &&
+             trip < kBlockLanes && is_const_bound(in(op, 0)) &&
+             is_const_bound(in(op, 1)))
+                ? (trip & ~int64_t{3})
+                : kBlockLanes;
   b.simd_math = !b.reverse && (op.law & kLoopPushTrip) == 0 &&
-                trip >= kBlockLanes &&
-                lo >= std::numeric_limits<int32_t>::min() &&
+                trip >= b.vec_n && lo >= std::numeric_limits<int32_t>::min() &&
                 lo <= std::numeric_limits<int32_t>::max() &&
                 trip <= (int64_t)std::numeric_limits<int32_t>::max() - lo + 1 &&
                 block_simd_eligible(m_, fn_, op.first_region, b);
-  b.chunk_reduce = b.simd_math && (op.law & kForChunkReduce) != 0;
-  const int64_t B = kBlockLanes;
+  b.chunk_reduce =
+      b.simd_math && b.vec_n == kBlockLanes && (op.law & kForChunkReduce) != 0;
+  const int64_t B = b.simd_math ? b.vec_n : kBlockLanes;
   struct Reset {
     Block& b;
     size_t& depth;
@@ -5283,6 +5299,10 @@ extern "C" void jit_block_inv_logit(const double* in, double* out,
                                     int32_t nb) noexcept {
   stanli::stdlib::block_inv_logit(in, out, nb);
 }
+extern "C" void jit_block_lbeta(const double* a, const double* b, double* out,
+                                int32_t nb) noexcept {
+  stanli::stdlib::block_lbeta(a, b, out, nb);
+}
 
 template <typename F>
 const void* fn_ptr(F* f) {
@@ -5333,17 +5353,21 @@ STANLI_JIT_CHECK_FN(jit_block_digamma, stanli_jit_block_unary_fn);
 STANLI_JIT_CHECK_FN(jit_block_erfc, stanli_jit_block_unary_fn);
 STANLI_JIT_CHECK_FN(jit_block_log1p_exp, stanli_jit_block_unary_fn);
 STANLI_JIT_CHECK_FN(jit_block_inv_logit, stanli_jit_block_unary_fn);
+STANLI_JIT_CHECK_FN(jit_block_lbeta, stanli_jit_block_binary_fn);
 #undef STANLI_JIT_CHECK_FN
-static_assert(
-    STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
-        STANLI_JIT_FN_MESSAGE_SPEC == 33 &&
-        STANLI_JIT_FN_CALL_KERNEL_DYN == 34 &&
-        STANLI_JIT_FN_DOT_PULLBACK == 41 && STANLI_JIT_FN_BULK_ZERO == 42 &&
-        STANLI_JIT_FN_BULK_ADD_ADJ == 45 &&
-        STANLI_JIT_FN_BULK_SCATTER_ADD == 47 && STANLI_JIT_FN_BLOCK_LOG == 48 &&
-        STANLI_JIT_FN_BLOCK_POW == 51 && STANLI_JIT_FN_BLOCK_LOG1M == 52 &&
-        STANLI_JIT_FN_BLOCK_INV_LOGIT == 57 && STANLI_JIT_FN_COUNT == 58,
-    "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
+static_assert(STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
+                  STANLI_JIT_FN_MESSAGE_SPEC == 33 &&
+                  STANLI_JIT_FN_CALL_KERNEL_DYN == 34 &&
+                  STANLI_JIT_FN_DOT_PULLBACK == 41 &&
+                  STANLI_JIT_FN_BULK_ZERO == 42 &&
+                  STANLI_JIT_FN_BULK_ADD_ADJ == 45 &&
+                  STANLI_JIT_FN_BULK_SCATTER_ADD == 47 &&
+                  STANLI_JIT_FN_BLOCK_LOG == 48 &&
+                  STANLI_JIT_FN_BLOCK_POW == 51 &&
+                  STANLI_JIT_FN_BLOCK_LOG1M == 52 &&
+                  STANLI_JIT_FN_BLOCK_INV_LOGIT == 57 &&
+                  STANLI_JIT_FN_BLOCK_LBETA == 58 && STANLI_JIT_FN_COUNT == 59,
+              "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "frame offsets changed: update rust/stanli_jit/src/slr1.rs");
 static_assert(offsetof(stanli_jit_frame_offsets, states) == 29 * 4 &&
@@ -5416,6 +5440,7 @@ extern "C" const void* const* stanli_jit_default_fns() noexcept {
       fn_ptr(&jit_block_digamma),
       fn_ptr(&jit_block_erfc),
       fn_ptr(&jit_block_log1p_exp),
-      fn_ptr(&jit_block_inv_logit)};
+      fn_ptr(&jit_block_inv_logit),
+      fn_ptr(&jit_block_lbeta)};
   return table;
 }

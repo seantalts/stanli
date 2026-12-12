@@ -658,6 +658,33 @@ ValueId emit_beta_binomial_lpmf_inline(Builder& b, const std::vector<ValueId>& a
       },
       [&]() -> std::vector<ValueId> { return {emit_beta_binomial_lpmf_body(b, rargs, keep)}; })[0];
 }
+void emit_beta_binomial_lpmf_vec_inline(Builder& b, const std::vector<ValueId>& args,
+                            int64_t N, uint8_t active_mask, bool propto,
+                            uint8_t target_add_flags, uint32_t data_mask) {
+  static constexpr unsigned kTermArgs[2] = {0x3, 0xf};
+  unsigned keep = 0;
+  for (int t = 0; t < 2; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  StdlibVecLoopSpec spec;
+  spec.args = &args;
+  spec.n_int = 2;
+  spec.N = N;
+  spec.data_mask = data_mask;
+  spec.target_add_flags = target_add_flags;
+  spec.checks.push_back({0x2u, 1, emit_beta_binomial_lpmf_check_0});
+  spec.checks.push_back({0x4u, 2, emit_beta_binomial_lpmf_check_1});
+  spec.checks.push_back({0x8u, 3, emit_beta_binomial_lpmf_check_2});
+  if (keep == 0) {
+    emit_stdlib_vec_checked_loop(b, spec);
+    return;
+  }
+  spec.support_arg_mask = 0x3u;
+  spec.emit_support = emit_beta_binomial_lpmf_support;
+  spec.emit_body = [keep](Builder& b, const std::vector<ValueId>& rargs) -> ValueId {
+    return emit_beta_binomial_lpmf_body(b, rargs, keep);
+  };
+  emit_stdlib_vec_checked_loop(b, spec);
+}
 
 // beta_neg_binomial_check1(y, idx)
 void emit_beta_neg_binomial_lpmf_check_0(Builder& b, const std::vector<ValueId>& args,
@@ -848,6 +875,32 @@ ValueId emit_beta_neg_binomial_lpmf_inline(Builder& b, const std::vector<ValueId
   std::vector<ValueId> rargs = args;
   rargs[0] = inline_cast(b, CastOp::ToF64, args[0], 0u);
   return emit_beta_neg_binomial_lpmf_body(b, rargs, keep);
+}
+void emit_beta_neg_binomial_lpmf_vec_inline(Builder& b, const std::vector<ValueId>& args,
+                            int64_t N, uint8_t active_mask, bool propto,
+                            uint8_t target_add_flags, uint32_t data_mask) {
+  static constexpr unsigned kTermArgs[2] = {0x1, 0xf};
+  unsigned keep = 0;
+  for (int t = 0; t < 2; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  StdlibVecLoopSpec spec;
+  spec.args = &args;
+  spec.n_int = 1;
+  spec.N = N;
+  spec.data_mask = data_mask;
+  spec.target_add_flags = target_add_flags;
+  spec.checks.push_back({0x1u, 0, emit_beta_neg_binomial_lpmf_check_0});
+  spec.checks.push_back({0x2u, 1, emit_beta_neg_binomial_lpmf_check_1});
+  spec.checks.push_back({0x4u, 2, emit_beta_neg_binomial_lpmf_check_2});
+  spec.checks.push_back({0x8u, 3, emit_beta_neg_binomial_lpmf_check_3});
+  if (keep == 0) {
+    emit_stdlib_vec_checked_loop(b, spec);
+    return;
+  }
+  spec.emit_body = [keep](Builder& b, const std::vector<ValueId>& rargs) -> ValueId {
+    return emit_beta_neg_binomial_lpmf_body(b, rargs, keep);
+  };
+  emit_stdlib_vec_checked_loop(b, spec);
 }
 
 // beta_proportion_check1(mu, idx)
@@ -1394,15 +1447,12 @@ ValueId emit_binomial_logit_lpmf_body(Builder& b, const std::vector<ValueId>& ar
       const ValueId v13 = b.select(v9, args[2], v7);
       const ValueId v14 = inline_unary(b, (UnaryOp)1, v13, 0u, 0u, 0u);
       const ValueId v15 = inline_unary(b, (UnaryOp)3, v14, 0u, 0u, 0u);
-      const ValueId v22 = b.select(v9, args[2], v8);
-      const ValueId v23 = inline_binary(b, (BinaryOp)1, v22, v15, 0u, 0u);
-      const ValueId v30 = b.select(v9, v8, v7);
-      const ValueId v31 = inline_binary(b, (BinaryOp)1, v30, v15, 0u, 0u);
-      const ValueId v33 = inline_binary(b, (BinaryOp)1, args[1], args[0], 0u, 0u);
-      const ValueId v34 = inline_binary(b, (BinaryOp)2, v33, v31, 0u, 0u);
-      const ValueId v35_p = b.binary(BinaryOp::Mul, args[0], v23);
-      const ValueId v35 = b.binary(BinaryOp::Add, v35_p, v34);
-      return v35;
+      const ValueId v16 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+      const ValueId v22 = b.select(v9, args[0], v16);
+      const ValueId v24 = inline_binary(b, (BinaryOp)2, args[1], v15, 0u, 0u);
+      const ValueId v25_p = b.binary(BinaryOp::Mul, v22, args[2]);
+      const ValueId v25 = b.binary(BinaryOp::Sub, v25_p, v24);
+      return v25;
     }
     case 3u: {
       const ValueId v7 = inline_scalar_binary(b, OP_LCHOOSE, args[1], args[0], kMayThrow);
@@ -1412,16 +1462,13 @@ ValueId emit_binomial_logit_lpmf_body(Builder& b, const std::vector<ValueId>& ar
       const ValueId v14 = b.select(v10, args[2], v8);
       const ValueId v15 = inline_unary(b, (UnaryOp)1, v14, 0u, 0u, 0u);
       const ValueId v16 = inline_unary(b, (UnaryOp)3, v15, 0u, 0u, 0u);
-      const ValueId v23 = b.select(v10, args[2], v9);
-      const ValueId v24 = inline_binary(b, (BinaryOp)1, v23, v16, 0u, 0u);
-      const ValueId v31 = b.select(v10, v9, v8);
-      const ValueId v32 = inline_binary(b, (BinaryOp)1, v31, v16, 0u, 0u);
-      const ValueId v34 = inline_binary(b, (BinaryOp)1, args[1], args[0], 0u, 0u);
-      const ValueId v35 = inline_binary(b, (BinaryOp)2, v34, v32, 0u, 0u);
-      const ValueId v36_p = b.binary(BinaryOp::Mul, args[0], v24);
-      const ValueId v36 = b.binary(BinaryOp::Add, v36_p, v35);
-      const ValueId v37 = inline_binary(b, (BinaryOp)0, v7, v36, 0u, 0u);
-      return v37;
+      const ValueId v17 = inline_binary(b, (BinaryOp)1, args[0], args[1], 0u, 0u);
+      const ValueId v23 = b.select(v10, args[0], v17);
+      const ValueId v25 = inline_binary(b, (BinaryOp)2, args[1], v16, 0u, 0u);
+      const ValueId v26_p = b.binary(BinaryOp::Mul, v23, args[2]);
+      const ValueId v26 = b.binary(BinaryOp::Sub, v26_p, v25);
+      const ValueId v27 = inline_binary(b, (BinaryOp)0, v7, v26, 0u, 0u);
+      return v27;
     }
     default:
       return b.constant(0.0);
@@ -3370,6 +3417,20 @@ ValueId emit_exp_mod_normal_lpdf_body(Builder& b, const std::vector<ValueId>& ar
     default:
       return b.constant(0.0);
   }
+}
+ValueId emit_exp_mod_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[3] = {0x0, 0x8, 0xf};
+  unsigned keep = 0;
+  for (int t = 0; t < 3; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  const ValueId idx0 = b.constant_i32(0);
+  emit_exp_mod_normal_lpdf_check_0(b, args, idx0);
+  emit_exp_mod_normal_lpdf_check_1(b, args, idx0);
+  emit_exp_mod_normal_lpdf_check_2(b, args, idx0);
+  emit_exp_mod_normal_lpdf_check_3(b, args, idx0);
+  if (keep == 0) return b.constant(0.0);
+  return emit_exp_mod_normal_lpdf_body(b, args, keep);
 }
 void emit_exp_mod_normal_lpdf_vec_inline(Builder& b, const std::vector<ValueId>& args,
                             int64_t N, uint8_t active_mask, bool propto,
@@ -6988,6 +7049,334 @@ ValueId emit_neg_binomial_lpmf_inline(Builder& b, const std::vector<ValueId>& ar
   rargs[0] = inline_cast(b, CastOp::ToF64, args[0], 0u);
   return emit_neg_binomial_lpmf_body(b, rargs, keep);
 }
+void emit_neg_binomial_lpmf_vec_inline(Builder& b, const std::vector<ValueId>& args,
+                            int64_t N, uint8_t active_mask, bool propto,
+                            uint8_t target_add_flags, uint32_t data_mask) {
+  static constexpr unsigned kTermArgs[2] = {0x3, 0x7};
+  unsigned keep = 0;
+  for (int t = 0; t < 2; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  StdlibVecLoopSpec spec;
+  spec.args = &args;
+  spec.n_int = 1;
+  spec.N = N;
+  spec.data_mask = data_mask;
+  spec.target_add_flags = target_add_flags;
+  spec.checks.push_back({0x1u, 0, emit_neg_binomial_lpmf_check_0});
+  spec.checks.push_back({0x2u, 1, emit_neg_binomial_lpmf_check_1});
+  spec.checks.push_back({0x4u, 2, emit_neg_binomial_lpmf_check_2});
+  if (keep == 0) {
+    emit_stdlib_vec_checked_loop(b, spec);
+    return;
+  }
+  spec.emit_body = [keep](Builder& b, const std::vector<ValueId>& rargs) -> ValueId {
+    return emit_neg_binomial_lpmf_body(b, rargs, keep);
+  };
+  emit_stdlib_vec_checked_loop(b, spec);
+}
+
+// neg_binomial_2_check1(y, idx)
+void emit_neg_binomial_2_lpmf_check_0(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v8 = b.cmp((CmpOp)0, args[0], v1);
+  b.if_else(
+      v8,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v13 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v13,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"neg_binomial_2_lpmf: Failures variable[", "] is ", ", but must be >= 0!"}, {true, true}, {idx_val, args[0]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"neg_binomial_2_lpmf: Failures variable is ", ", but must be >= 0!"}, {true}, {args[0]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// neg_binomial_2_check2(mu, idx)
+void emit_neg_binomial_2_lpmf_check_1(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = b.constant(0x0.0p+0);
+  const ValueId v5 = b.cmp((CmpOp)2, args[1], v4);
+  const ValueId v8 = inline_unary(b, (UnaryOp)28, v5, 0u, 0u, 0u);
+  const ValueId v12 = b.constant_i32(1);
+  const ValueId v13 = inline_unary(b, (UnaryOp)10, args[1], 0u, 0u, 0u);
+  const ValueId v14 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v15 = b.cmp((CmpOp)4, v13, v14);
+  const ValueId v19 = inline_cast(b, (CastOp)1, v15, 0u);
+  const ValueId v20 = b.select(v8, v12, v19);
+  const ValueId v22 = b.cmp((CmpOp)5, v20, v1);
+  b.if_else(
+      v22,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v30 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v30,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"neg_binomial_2_lpmf: Location parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {idx_val, args[1]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"neg_binomial_2_lpmf: Location parameter is ", ", but must be positive finite!"}, {false}, {args[1]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// neg_binomial_2_check3(phi, idx)
+void emit_neg_binomial_2_lpmf_check_2(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = b.constant(0x0.0p+0);
+  const ValueId v5 = b.cmp((CmpOp)2, args[2], v4);
+  const ValueId v8 = inline_unary(b, (UnaryOp)28, v5, 0u, 0u, 0u);
+  const ValueId v12 = b.constant_i32(1);
+  const ValueId v13 = inline_unary(b, (UnaryOp)10, args[2], 0u, 0u, 0u);
+  const ValueId v14 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v15 = b.cmp((CmpOp)4, v13, v14);
+  const ValueId v19 = inline_cast(b, (CastOp)1, v15, 0u);
+  const ValueId v20 = b.select(v8, v12, v19);
+  const ValueId v22 = b.cmp((CmpOp)5, v20, v1);
+  b.if_else(
+      v22,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v30 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v30,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"neg_binomial_2_lpmf: Precision parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {idx_val, args[2]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"neg_binomial_2_lpmf: Precision parameter is ", ", but must be positive finite!"}, {false}, {args[2]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+ValueId emit_neg_binomial_2_lpmf_body(Builder& b, const std::vector<ValueId>& args,
+                         unsigned keep) {
+  (void)args;
+  switch (keep) {
+    case 5u: {
+      const ValueId v7 = b.constant(0x0.0p+0);
+      const ValueId v8 = b.cmp((CmpOp)4, args[0], v7);
+      const ValueId v12 = b.constant(0x1.0000000000000p+0);
+      const ValueId v13 = b.select(v8, v12, args[0]);
+      const ValueId v20 = b.select(v8, v12, args[2]);
+      const ValueId v22 = inline_binary(b, (BinaryOp)0, v13, v12, 0u, 0u);
+      const ValueId v23 = inline_scalar_binary(b, OP_LBETA, v20, v22, kMayThrow);
+      const ValueId v24 = inline_unary(b, (UnaryOp)0, v23, 0u, 0u, 0u);
+      const ValueId v25 = inline_binary(b, (BinaryOp)0, v13, v20, 0u, 0u);
+      const ValueId v26 = inline_unary(b, (UnaryOp)2, v25, 0u, 0u, 0u);
+      const ValueId v27 = inline_binary(b, (BinaryOp)1, v24, v26, 0u, 0u);
+      const ValueId v34 = b.select(v8, v7, v27);
+      const ValueId v35 = b.cmp((CmpOp)2, args[1], args[2]);
+      const ValueId v41 = b.select(v35, v12, v7);
+      const ValueId v43 = b.cmp((CmpOp)5, v41, v7);
+      const ValueId v47 = b.select(v43, args[1], args[2]);
+      const ValueId v53 = b.select(v43, args[2], args[1]);
+      const ValueId v54 = inline_binary(b, (BinaryOp)3, v53, v47, 0u, 0u);
+      const ValueId v55 = inline_unary(b, (UnaryOp)3, v54, 1u, 0u, kMayThrow);
+      const ValueId v56 = inline_unary(b, (UnaryOp)0, v55, 0u, 0u, 0u);
+      const ValueId v57 = inline_unary(b, (UnaryOp)2, v53, 0u, 0u, 0u);
+      const ValueId v58 = inline_unary(b, (UnaryOp)2, v47, 0u, 0u, 0u);
+      const ValueId v59 = inline_binary(b, (BinaryOp)1, v57, v58, 0u, 0u);
+      const ValueId v60 = inline_binary(b, (BinaryOp)0, v59, v56, 0u, 0u);
+      const ValueId v61 = b.constant(0x1.0624dd2f1a9fcp-10);
+      const ValueId v62 = b.cmp((CmpOp)0, v54, v61);
+      const ValueId v68 = b.select(v62, v12, v7);
+      const ValueId v75 = b.select(v43, v7, v68);
+      const ValueId v77 = b.cmp((CmpOp)5, v75, v7);
+      const ValueId v82 = b.select(v77, v54, v7);
+      const ValueId v83 = inline_unary(b, (UnaryOp)0, args[1], 0u, 0u, 0u);
+      const ValueId v84 = b.constant(0x1.999999999999ap-3);
+      const ValueId v86 = b.constant(0x1.0000000000000p-2);
+      const ValueId v87_p = b.binary(BinaryOp::Mul, v82, v84);
+      const ValueId v87 = b.binary(BinaryOp::Sub, v86, v87_p);
+      const ValueId v89 = b.constant(0x1.5555555555555p-2);
+      const ValueId v90_p = b.binary(BinaryOp::Mul, v82, v87);
+      const ValueId v90 = b.binary(BinaryOp::Sub, v89, v90_p);
+      const ValueId v92 = b.constant(0x1.0000000000000p-1);
+      const ValueId v93_p = b.binary(BinaryOp::Mul, v82, v90);
+      const ValueId v93 = b.binary(BinaryOp::Sub, v92, v93_p);
+      const ValueId v96_p = b.binary(BinaryOp::Mul, v82, v93);
+      const ValueId v96 = b.binary(BinaryOp::Sub, v12, v96_p);
+      const ValueId v97 = inline_binary(b, (BinaryOp)2, v83, v96, 0u, 0u);
+      const ValueId v103 = b.select(v43, v60, v56);
+      const ValueId v104 = inline_binary(b, (BinaryOp)2, args[2], v103, 0u, 0u);
+      const ValueId v110 = b.select(v77, v97, v104);
+      const ValueId v113 = inline_binary(b, (BinaryOp)0, v58, v55, 0u, 0u);
+      const ValueId v114 = inline_binary(b, (BinaryOp)2, args[0], v113, 0u, 0u);
+      const ValueId v121 = b.select(v8, v7, v114);
+      const ValueId v122 = inline_binary(b, (BinaryOp)1, v110, v121, 0u, 0u);
+      const ValueId v123 = inline_binary(b, (BinaryOp)0, v34, v122, 0u, 0u);
+      return v123;
+    }
+    case 6u: {
+      const ValueId v7 = b.cmp((CmpOp)2, args[1], args[2]);
+      const ValueId v11 = b.constant(0x1.0000000000000p+0);
+      const ValueId v12 = b.constant(0x0.0p+0);
+      const ValueId v13 = b.select(v7, v11, v12);
+      const ValueId v15 = b.cmp((CmpOp)5, v13, v12);
+      const ValueId v19 = b.select(v15, args[1], args[2]);
+      const ValueId v25 = b.select(v15, args[2], args[1]);
+      const ValueId v26 = inline_binary(b, (BinaryOp)3, v25, v19, 0u, 0u);
+      const ValueId v27 = inline_unary(b, (UnaryOp)3, v26, 1u, 0u, kMayThrow);
+      const ValueId v28 = inline_unary(b, (UnaryOp)0, v27, 0u, 0u, 0u);
+      const ValueId v29 = inline_unary(b, (UnaryOp)2, v25, 0u, 0u, 0u);
+      const ValueId v30 = inline_unary(b, (UnaryOp)2, v19, 0u, 0u, 0u);
+      const ValueId v31 = inline_binary(b, (BinaryOp)1, v29, v30, 0u, 0u);
+      const ValueId v32 = inline_binary(b, (BinaryOp)0, v31, v28, 0u, 0u);
+      const ValueId v33 = b.constant(0x1.0624dd2f1a9fcp-10);
+      const ValueId v34 = b.cmp((CmpOp)0, v26, v33);
+      const ValueId v40 = b.select(v34, v11, v12);
+      const ValueId v47 = b.select(v15, v12, v40);
+      const ValueId v49 = b.cmp((CmpOp)5, v47, v12);
+      const ValueId v54 = b.select(v49, v26, v12);
+      const ValueId v55 = inline_unary(b, (UnaryOp)0, args[1], 0u, 0u, 0u);
+      const ValueId v56 = b.constant(0x1.999999999999ap-3);
+      const ValueId v58 = b.constant(0x1.0000000000000p-2);
+      const ValueId v59_p = b.binary(BinaryOp::Mul, v54, v56);
+      const ValueId v59 = b.binary(BinaryOp::Sub, v58, v59_p);
+      const ValueId v61 = b.constant(0x1.5555555555555p-2);
+      const ValueId v62_p = b.binary(BinaryOp::Mul, v54, v59);
+      const ValueId v62 = b.binary(BinaryOp::Sub, v61, v62_p);
+      const ValueId v64 = b.constant(0x1.0000000000000p-1);
+      const ValueId v65_p = b.binary(BinaryOp::Mul, v54, v62);
+      const ValueId v65 = b.binary(BinaryOp::Sub, v64, v65_p);
+      const ValueId v68_p = b.binary(BinaryOp::Mul, v54, v65);
+      const ValueId v68 = b.binary(BinaryOp::Sub, v11, v68_p);
+      const ValueId v69 = inline_binary(b, (BinaryOp)2, v55, v68, 0u, 0u);
+      const ValueId v75 = b.select(v15, v32, v28);
+      const ValueId v76 = inline_binary(b, (BinaryOp)2, args[2], v75, 0u, 0u);
+      const ValueId v82 = b.select(v49, v69, v76);
+      const ValueId v88 = b.select(v15, v28, v32);
+      const ValueId v89 = inline_binary(b, (BinaryOp)2, args[0], v88, 0u, 0u);
+      const ValueId v91 = b.cmp((CmpOp)4, args[0], v12);
+      const ValueId v96 = b.select(v91, v12, v89);
+      const ValueId v97 = inline_binary(b, (BinaryOp)0, v96, v82, 0u, 0u);
+      return v97;
+    }
+    case 7u: {
+      const ValueId v7 = b.cmp((CmpOp)2, args[1], args[2]);
+      const ValueId v11 = b.constant(0x1.0000000000000p+0);
+      const ValueId v12 = b.constant(0x0.0p+0);
+      const ValueId v13 = b.select(v7, v11, v12);
+      const ValueId v15 = b.cmp((CmpOp)5, v13, v12);
+      const ValueId v19 = b.select(v15, args[1], args[2]);
+      const ValueId v25 = b.select(v15, args[2], args[1]);
+      const ValueId v26 = inline_binary(b, (BinaryOp)3, v25, v19, 0u, 0u);
+      const ValueId v27 = inline_unary(b, (UnaryOp)3, v26, 1u, 0u, kMayThrow);
+      const ValueId v28 = inline_unary(b, (UnaryOp)0, v27, 0u, 0u, 0u);
+      const ValueId v29 = inline_unary(b, (UnaryOp)2, v25, 0u, 0u, 0u);
+      const ValueId v30 = inline_unary(b, (UnaryOp)2, v19, 0u, 0u, 0u);
+      const ValueId v31 = inline_binary(b, (BinaryOp)1, v29, v30, 0u, 0u);
+      const ValueId v32 = inline_binary(b, (BinaryOp)0, v31, v28, 0u, 0u);
+      const ValueId v33 = b.constant(0x1.0624dd2f1a9fcp-10);
+      const ValueId v34 = b.cmp((CmpOp)0, v26, v33);
+      const ValueId v40 = b.select(v34, v11, v12);
+      const ValueId v47 = b.select(v15, v12, v40);
+      const ValueId v49 = b.cmp((CmpOp)5, v47, v12);
+      const ValueId v54 = b.select(v49, v26, v12);
+      const ValueId v55 = inline_unary(b, (UnaryOp)0, args[1], 0u, 0u, 0u);
+      const ValueId v56 = b.constant(0x1.999999999999ap-3);
+      const ValueId v58 = b.constant(0x1.0000000000000p-2);
+      const ValueId v59_p = b.binary(BinaryOp::Mul, v54, v56);
+      const ValueId v59 = b.binary(BinaryOp::Sub, v58, v59_p);
+      const ValueId v61 = b.constant(0x1.5555555555555p-2);
+      const ValueId v62_p = b.binary(BinaryOp::Mul, v54, v59);
+      const ValueId v62 = b.binary(BinaryOp::Sub, v61, v62_p);
+      const ValueId v64 = b.constant(0x1.0000000000000p-1);
+      const ValueId v65_p = b.binary(BinaryOp::Mul, v54, v62);
+      const ValueId v65 = b.binary(BinaryOp::Sub, v64, v65_p);
+      const ValueId v68_p = b.binary(BinaryOp::Mul, v54, v65);
+      const ValueId v68 = b.binary(BinaryOp::Sub, v11, v68_p);
+      const ValueId v69 = inline_binary(b, (BinaryOp)2, v55, v68, 0u, 0u);
+      const ValueId v75 = b.select(v15, v32, v28);
+      const ValueId v76 = inline_binary(b, (BinaryOp)2, args[2], v75, 0u, 0u);
+      const ValueId v82 = b.select(v49, v69, v76);
+      const ValueId v88 = b.select(v15, v28, v32);
+      const ValueId v89 = inline_binary(b, (BinaryOp)2, args[0], v88, 0u, 0u);
+      const ValueId v91 = b.cmp((CmpOp)4, args[0], v12);
+      const ValueId v96 = b.select(v91, v12, v89);
+      const ValueId v97 = inline_binary(b, (BinaryOp)0, v96, v82, 0u, 0u);
+      const ValueId v104 = b.select(v91, v11, args[0]);
+      const ValueId v111 = b.select(v91, v11, args[2]);
+      const ValueId v113 = inline_binary(b, (BinaryOp)0, v104, v11, 0u, 0u);
+      const ValueId v114 = inline_scalar_binary(b, OP_LBETA, v111, v113, kMayThrow);
+      const ValueId v115 = inline_unary(b, (UnaryOp)0, v114, 0u, 0u, 0u);
+      const ValueId v116 = inline_binary(b, (BinaryOp)0, v104, v111, 0u, 0u);
+      const ValueId v117 = inline_unary(b, (UnaryOp)2, v116, 0u, 0u, 0u);
+      const ValueId v118 = inline_binary(b, (BinaryOp)1, v115, v117, 0u, 0u);
+      const ValueId v125 = b.select(v91, v12, v118);
+      const ValueId v126 = inline_binary(b, (BinaryOp)0, v97, v125, 0u, 0u);
+      return v126;
+    }
+    default:
+      return b.constant(0.0);
+  }
+}
+ValueId emit_neg_binomial_2_lpmf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[3] = {0x5, 0x3, 0x7};
+  unsigned keep = 0;
+  for (int t = 0; t < 3; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  const ValueId idx0 = b.constant_i32(0);
+  emit_neg_binomial_2_lpmf_check_0(b, args, idx0);
+  emit_neg_binomial_2_lpmf_check_1(b, args, idx0);
+  emit_neg_binomial_2_lpmf_check_2(b, args, idx0);
+  if (keep == 0) return b.constant(0.0);
+  std::vector<ValueId> rargs = args;
+  rargs[0] = inline_cast(b, CastOp::ToF64, args[0], 0u);
+  return emit_neg_binomial_2_lpmf_body(b, rargs, keep);
+}
+void emit_neg_binomial_2_lpmf_vec_inline(Builder& b, const std::vector<ValueId>& args,
+                            int64_t N, uint8_t active_mask, bool propto,
+                            uint8_t target_add_flags, uint32_t data_mask) {
+  static constexpr unsigned kTermArgs[3] = {0x5, 0x3, 0x7};
+  unsigned keep = 0;
+  for (int t = 0; t < 3; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  StdlibVecLoopSpec spec;
+  spec.args = &args;
+  spec.n_int = 1;
+  spec.N = N;
+  spec.data_mask = data_mask;
+  spec.target_add_flags = target_add_flags;
+  spec.checks.push_back({0x1u, 0, emit_neg_binomial_2_lpmf_check_0});
+  spec.checks.push_back({0x2u, 1, emit_neg_binomial_2_lpmf_check_1});
+  spec.checks.push_back({0x4u, 2, emit_neg_binomial_2_lpmf_check_2});
+  if (keep == 0) {
+    emit_stdlib_vec_checked_loop(b, spec);
+    return;
+  }
+  spec.emit_body = [keep](Builder& b, const std::vector<ValueId>& rargs) -> ValueId {
+    return emit_neg_binomial_2_lpmf_body(b, rargs, keep);
+  };
+  emit_stdlib_vec_checked_loop(b, spec);
+}
 
 // neg_binomial_2_log_check1(y, idx)
 void emit_neg_binomial_2_log_lpmf_check_0(Builder& b, const std::vector<ValueId>& args,
@@ -7188,6 +7577,31 @@ ValueId emit_neg_binomial_2_log_lpmf_inline(Builder& b, const std::vector<ValueI
   std::vector<ValueId> rargs = args;
   rargs[0] = inline_cast(b, CastOp::ToF64, args[0], 0u);
   return emit_neg_binomial_2_log_lpmf_body(b, rargs, keep);
+}
+void emit_neg_binomial_2_log_lpmf_vec_inline(Builder& b, const std::vector<ValueId>& args,
+                            int64_t N, uint8_t active_mask, bool propto,
+                            uint8_t target_add_flags, uint32_t data_mask) {
+  static constexpr unsigned kTermArgs[3] = {0x5, 0x3, 0x7};
+  unsigned keep = 0;
+  for (int t = 0; t < 3; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  StdlibVecLoopSpec spec;
+  spec.args = &args;
+  spec.n_int = 1;
+  spec.N = N;
+  spec.data_mask = data_mask;
+  spec.target_add_flags = target_add_flags;
+  spec.checks.push_back({0x1u, 0, emit_neg_binomial_2_log_lpmf_check_0});
+  spec.checks.push_back({0x2u, 1, emit_neg_binomial_2_log_lpmf_check_1});
+  spec.checks.push_back({0x4u, 2, emit_neg_binomial_2_log_lpmf_check_2});
+  if (keep == 0) {
+    emit_stdlib_vec_checked_loop(b, spec);
+    return;
+  }
+  spec.emit_body = [keep](Builder& b, const std::vector<ValueId>& rargs) -> ValueId {
+    return emit_neg_binomial_2_log_lpmf_body(b, rargs, keep);
+  };
+  emit_stdlib_vec_checked_loop(b, spec);
 }
 
 // normal_check1(y, idx)
@@ -10342,6 +10756,20 @@ ValueId emit_skew_normal_lpdf_body(Builder& b, const std::vector<ValueId>& args,
       return b.constant(0.0);
   }
 }
+ValueId emit_skew_normal_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[4] = {0x0, 0x4, 0x7, 0xf};
+  unsigned keep = 0;
+  for (int t = 0; t < 4; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  const ValueId idx0 = b.constant_i32(0);
+  emit_skew_normal_lpdf_check_0(b, args, idx0);
+  emit_skew_normal_lpdf_check_1(b, args, idx0);
+  emit_skew_normal_lpdf_check_2(b, args, idx0);
+  emit_skew_normal_lpdf_check_3(b, args, idx0);
+  if (keep == 0) return b.constant(0.0);
+  return emit_skew_normal_lpdf_body(b, args, keep);
+}
 void emit_skew_normal_lpdf_vec_inline(Builder& b, const std::vector<ValueId>& args,
                             int64_t N, uint8_t active_mask, bool propto,
                             uint8_t target_add_flags, uint32_t data_mask) {
@@ -11454,6 +11882,7 @@ bool has_stdlib_density_inline(uint16_t opcode) {
     case OP_DOUBLE_EXPONENTIAL_CDF:
     case OP_DOUBLE_EXPONENTIAL_LCCDF:
     case OP_DOUBLE_EXPONENTIAL_LCDF:
+    case OP_EXP_MOD_NORMAL_LPDF:
     case OP_EXPONENTIAL_LPDF:
     case OP_EXPONENTIAL_CDF:
     case OP_EXPONENTIAL_LCCDF:
@@ -11475,6 +11904,7 @@ bool has_stdlib_density_inline(uint16_t opcode) {
     case OP_LOGNORMAL_LPDF:
     case OP_LOGNORMAL_CDF:
     case OP_NEG_BINOMIAL_LPMF:
+    case OP_NEG_BINOMIAL_2_LPMF:
     case OP_NEG_BINOMIAL_2_LOG_LPMF:
     case OP_NORMAL_LPDF:
     case OP_NORMAL_CDF:
@@ -11491,6 +11921,7 @@ bool has_stdlib_density_inline(uint16_t opcode) {
     case OP_SKEW_DOUBLE_EXPONENTIAL_CDF:
     case OP_SKEW_DOUBLE_EXPONENTIAL_LCCDF:
     case OP_SKEW_DOUBLE_EXPONENTIAL_LCDF:
+    case OP_SKEW_NORMAL_LPDF:
     case OP_STD_NORMAL_LPDF:
     case OP_STD_NORMAL_CDF:
     case OP_STUDENT_T_LPDF:
@@ -11508,6 +11939,8 @@ bool has_stdlib_density_vec_inline(uint16_t opcode) {
     case OP_BERNOULLI_LPMF:
     case OP_BERNOULLI_LOGIT_LPMF:
     case OP_BETA_LPDF:
+    case OP_BETA_BINOMIAL_LPMF:
+    case OP_BETA_NEG_BINOMIAL_LPMF:
     case OP_BETA_PROPORTION_LPDF:
     case OP_BINOMIAL_LPMF:
     case OP_BINOMIAL_LOGIT_LPMF:
@@ -11533,6 +11966,9 @@ bool has_stdlib_density_vec_inline(uint16_t opcode) {
     case OP_LOGISTIC_LCDF:
     case OP_LOGLOGISTIC_LPDF:
     case OP_LOGNORMAL_LPDF:
+    case OP_NEG_BINOMIAL_LPMF:
+    case OP_NEG_BINOMIAL_2_LPMF:
+    case OP_NEG_BINOMIAL_2_LOG_LPMF:
     case OP_NORMAL_LPDF:
     case OP_PARETO_LPDF:
     case OP_PARETO_LCCDF:
@@ -11571,6 +12007,8 @@ int stdlib_inline_n_int(uint16_t opcode) {
     case OP_BINOMIAL_LOGIT_LPMF:
       return 2;
     case OP_NEG_BINOMIAL_LPMF:
+      return 1;
+    case OP_NEG_BINOMIAL_2_LPMF:
       return 1;
     case OP_NEG_BINOMIAL_2_LOG_LPMF:
       return 1;
@@ -11657,6 +12095,10 @@ ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,
       if (args.size() == 3)
         return emit_double_exponential_lcdf_inline(b, args, active_mask, propto);
       break;
+    case OP_EXP_MOD_NORMAL_LPDF:
+      if (args.size() == 4)
+        return emit_exp_mod_normal_lpdf_inline(b, args, active_mask, propto);
+      break;
     case OP_EXPONENTIAL_LPDF:
       if (args.size() == 2)
         return emit_exponential_lpdf_inline(b, args, active_mask, propto);
@@ -11741,6 +12183,10 @@ ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,
       if (args.size() == 3)
         return emit_neg_binomial_lpmf_inline(b, args, active_mask, propto);
       break;
+    case OP_NEG_BINOMIAL_2_LPMF:
+      if (args.size() == 3)
+        return emit_neg_binomial_2_lpmf_inline(b, args, active_mask, propto);
+      break;
     case OP_NEG_BINOMIAL_2_LOG_LPMF:
       if (args.size() == 3)
         return emit_neg_binomial_2_log_lpmf_inline(b, args, active_mask, propto);
@@ -11805,6 +12251,10 @@ ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,
       if (args.size() == 4)
         return emit_skew_double_exponential_lcdf_inline(b, args, active_mask, propto);
       break;
+    case OP_SKEW_NORMAL_LPDF:
+      if (args.size() == 4)
+        return emit_skew_normal_lpdf_inline(b, args, active_mask, propto);
+      break;
     case OP_STD_NORMAL_LPDF:
       if (args.size() == 1)
         return emit_std_normal_lpdf_inline(b, args, active_mask, propto);
@@ -11858,6 +12308,20 @@ bool emit_stdlib_density_vec_inline(uint16_t opcode, Builder& b,
     case OP_BETA_LPDF:
       if (args.size() == 3) {
         emit_beta_lpdf_vec_inline(b, args, N, active_mask, propto,
+                                      target_add_flags, data_mask);
+        return true;
+      }
+      break;
+    case OP_BETA_BINOMIAL_LPMF:
+      if (args.size() == 4) {
+        emit_beta_binomial_lpmf_vec_inline(b, args, N, active_mask, propto,
+                                      target_add_flags, data_mask);
+        return true;
+      }
+      break;
+    case OP_BETA_NEG_BINOMIAL_LPMF:
+      if (args.size() == 4) {
+        emit_beta_neg_binomial_lpmf_vec_inline(b, args, N, active_mask, propto,
                                       target_add_flags, data_mask);
         return true;
       }
@@ -12033,6 +12497,27 @@ bool emit_stdlib_density_vec_inline(uint16_t opcode, Builder& b,
     case OP_LOGNORMAL_LPDF:
       if (args.size() == 3) {
         emit_lognormal_lpdf_vec_inline(b, args, N, active_mask, propto,
+                                      target_add_flags, data_mask);
+        return true;
+      }
+      break;
+    case OP_NEG_BINOMIAL_LPMF:
+      if (args.size() == 3) {
+        emit_neg_binomial_lpmf_vec_inline(b, args, N, active_mask, propto,
+                                      target_add_flags, data_mask);
+        return true;
+      }
+      break;
+    case OP_NEG_BINOMIAL_2_LPMF:
+      if (args.size() == 3) {
+        emit_neg_binomial_2_lpmf_vec_inline(b, args, N, active_mask, propto,
+                                      target_add_flags, data_mask);
+        return true;
+      }
+      break;
+    case OP_NEG_BINOMIAL_2_LOG_LPMF:
+      if (args.size() == 3) {
+        emit_neg_binomial_2_log_lpmf_vec_inline(b, args, N, active_mask, propto,
                                       target_add_flags, data_mask);
         return true;
       }

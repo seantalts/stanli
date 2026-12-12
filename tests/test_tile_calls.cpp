@@ -7,8 +7,6 @@
 #include <stanli/optable.hpp>
 #include <stanli/tile_call.hpp>
 
-#include "../runtime/kernels/density_fused.hpp"
-
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -311,23 +309,6 @@ void test_clean_tiles() {
           for (int trial = 0; trial < 4; ++trial) test_kernel(e, v, lanes, rng);
   }
   clean_inputs = false;
-#ifndef STANLI_FUSED_ONLY
-  if (!stanli::dens::fused_density_enabled()) return;
-#endif
-  // normal_lpdf runs whole tiles of clean lanes as one batch.
-  const size_t before = stanli::dens::fused_density_batched_lanes();
-  clean_inputs = true;
-  Rng rng(7);
-  const Entry normal{stanli::OP_NORMAL_LPDF, "normal_lpdf", 3};
-  for (unsigned m = 1; m < 8; ++m)
-    for (int trial = 0; trial < 4; ++trial)
-      test_kernel(normal, (uint8_t)m, 64, rng);
-  clean_inputs = false;
-  check(
-      stanli::dens::fused_density_batched_lanes() > before,
-      "normal_lpdf batches clean tiles (" +
-          std::to_string(stanli::dens::fused_density_batched_lanes() - before) +
-          " lanes)");
 }
 
 void test_unmarked_kernels() {

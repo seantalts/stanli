@@ -289,16 +289,7 @@ namespace stanli {
 // Balance them by COST, not by count. A tier-3 four-argument density is
 // worth about eight tier-2 two-argument ones, which is why the lists differ
 // in length.
-#define STANLI_SCALAR_DENSITY_LIST_COMMON_A(X) \
-  X(OP_NORMAL_LPDF, normal_lpdf, 3, 3)         \
-  X(OP_CAUCHY_LPDF, cauchy_lpdf, 3, 3)         \
-  X(OP_GAMMA_LPDF, gamma_lpdf, 3, 3)           \
-  X(OP_BETA_LPDF, beta_lpdf, 3, 3)             \
-  X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3, 3)   \
-  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)
-
 #define STANLI_SCALAR_DENSITY_LIST_REST_B(X) \
-  X(OP_STUDENT_T_LPDF, student_t_lpdf, 4, 3) \
   X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)
 
 // The densities whose kernel comes from the Stan standard library
@@ -307,6 +298,10 @@ namespace stanli {
 // Split across two TUs (_A and _B) so Clang ASan/UBSan builds stay fast and
 // within 16 GB CI runner memory.
 #define STANLI_STDLIB_DENSITY_LIST_A(X)                                  \
+  X(OP_NORMAL_LPDF, normal_lpdf, 3, 3)                                   \
+  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)                           \
+  X(OP_CAUCHY_LPDF, cauchy_lpdf, 3, 3)                                   \
+  X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3, 3)                             \
   X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)                                 \
   X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)                             \
   X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4, 2) \
@@ -321,6 +316,9 @@ namespace stanli {
   X(OP_FRECHET_LPDF, frechet_lpdf, 3, 2)
 
 #define STANLI_STDLIB_DENSITY_LIST_B(X)                  \
+  X(OP_STUDENT_T_LPDF, student_t_lpdf, 4, 3)             \
+  X(OP_GAMMA_LPDF, gamma_lpdf, 3, 3)                     \
+  X(OP_BETA_LPDF, beta_lpdf, 3, 3)                       \
   X(OP_GUMBEL_LPDF, gumbel_lpdf, 3, 2)                   \
   X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3, 2)         \
   X(OP_PARETO_LPDF, pareto_lpdf, 3, 2)                   \
@@ -333,25 +331,16 @@ namespace stanli {
   STANLI_STDLIB_DENSITY_LIST_A(X)     \
   STANLI_STDLIB_DENSITY_LIST_B(X)
 
-// Densities whose scalar (N == 1) calls inline into High-stage StanLIR from
-// runtime/stdlib/<base>.stan while N > 1 calls keep their existing kernels
-// (e.g. hand-fused SIMD kernels).
-#define STANLI_STDLIB_INLINE_ONLY_LIST(X)   \
-  X(OP_NORMAL_LPDF, normal_lpdf, 3)         \
-  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1) \
-  X(OP_STUDENT_T_LPDF, student_t_lpdf, 4)   \
-  X(OP_GAMMA_LPDF, gamma_lpdf, 3)           \
-  X(OP_BETA_LPDF, beta_lpdf, 3)             \
-  X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3)   \
-  X(OP_CAUCHY_LPDF, cauchy_lpdf, 3)
-
 // Discrete densities (LPMFs) whose kernel comes from the Stan standard library
-// (runtime/stdlib, kernels/stdlib_densities.cpp). Each entry carries
+// (runtime/stdlib, kernels/stdlib_densities_lpmf.cpp). Each entry carries
 // (opcode, fn, n_int, n_real, tier): n_int leading integer arguments ride in
 // idata (flat for 1-int, IntGroups for 2-int) and n_real real arguments ride
 // in ctx.in[0..n_real-1].
 #define STANLI_STDLIB_LPMF_LIST(X)                                \
   X(OP_BERNOULLI_LPMF, bernoulli_lpmf, 1, 1, 3)                   \
+  X(OP_BERNOULLI_LOGIT_LPMF, bernoulli_logit_lpmf, 1, 1, 3)       \
+  X(OP_BINOMIAL_LPMF, binomial_lpmf, 2, 1, 3)                     \
+  X(OP_BINOMIAL_LOGIT_LPMF, binomial_logit_lpmf, 2, 1, 3)         \
   X(OP_POISSON_LPMF, poisson_lpmf, 1, 1, 3)                       \
   X(OP_POISSON_LOG_LPMF, poisson_log_lpmf, 1, 1, 3)               \
   X(OP_NEG_BINOMIAL_2_LPMF, neg_binomial_2_lpmf, 1, 2, 3)         \
@@ -360,14 +349,6 @@ namespace stanli {
   X(OP_BETA_NEG_BINOMIAL_LPMF, beta_neg_binomial_lpmf, 1, 3, 2)   \
   X(OP_YULE_SIMON_LPMF, yule_simon_lpmf, 1, 1, 2)                 \
   X(OP_BETA_BINOMIAL_LPMF, beta_binomial_lpmf, 2, 2, 2)
-
-// Discrete densities (LPMFs) whose scalar (N == 1) calls inline into
-// High-stage StanLIR from runtime/stdlib/<base>.stan while fallback calls keep
-// their native C++ kernels in densities_lpmf.cpp.
-#define STANLI_STDLIB_LPMF_INLINE_ONLY_LIST(X)           \
-  X(OP_BERNOULLI_LOGIT_LPMF, bernoulli_logit_lpmf, 1, 1) \
-  X(OP_BINOMIAL_LPMF, binomial_lpmf, 2, 1)               \
-  X(OP_BINOMIAL_LOGIT_LPMF, binomial_logit_lpmf, 2, 1)
 
 // For each standard-library density: where Stan Math runs its argument
 // checks relative to its early returns of 0, for an empty argument and for
@@ -510,9 +491,7 @@ constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
 }
 
 // The densities whose kernel instantiates Stan Math (densities_*.cpp).
-#define STANLI_GRID_DENSITY_LIST(X)      \
-  STANLI_SCALAR_DENSITY_LIST_COMMON_A(X) \
-  STANLI_SCALAR_DENSITY_LIST_REST_B(X)
+#define STANLI_GRID_DENSITY_LIST(X) STANLI_SCALAR_DENSITY_LIST_REST_B(X)
 
 #define STANLI_SCALAR_DENSITY_LIST(X) \
   STANLI_GRID_DENSITY_LIST(X)         \
