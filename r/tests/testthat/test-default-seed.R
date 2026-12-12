@@ -137,3 +137,41 @@ test_that("explicit seed leaves .Random.seed untouched across native functions",
     expect_null(random_state())
   })
 })
+
+test_that("sample_model on a transformed-data RNG model built with seed = NULL respects set.seed()", {
+  skip_without_runtime()
+  td_code <- "
+    transformed data {
+      real z = normal_rng(0, 1);
+    }
+    parameters { real x; }
+    model { x ~ normal(z, 1); }
+  "
+  set.seed(12345)
+  m1 <- stanli_model(code = td_code)
+  f1 <- sample_model(m1, chains = 1, warmup = 10, samples = 10, show_messages = FALSE)
+  set.seed(12345)
+  m2 <- stanli_model(code = td_code)
+  f2 <- sample_model(m2, chains = 1, warmup = 10, samples = 10, show_messages = FALSE)
+  expect_identical(f1$seed, f2$seed)
+  expect_identical(f1$draws, f2$draws)
+})
+
+test_that("sample_more keeps the original fit seed when seed was defaulted", {
+  skip_without_runtime()
+  m <- stanli_model(code = "parameters { real x; } model { x ~ std_normal(); }")
+  f1 <- sample_model(m, chains = 1, warmup = 10, samples = 10, show_messages = FALSE)
+  f2 <- sample_more(f1, samples = 5, show_messages = FALSE)
+  expect_identical(f2$seed, f1$seed)
+})
+
+test_that("laplace_whiten default seed = NULL respects set.seed() and records seed", {
+  skip_without_runtime()
+  m <- stanli_model(code = "parameters { real mu; real x; } model { mu ~ std_normal(); x ~ normal(mu, 1); }")
+  set.seed(777)
+  w1 <- laplace_whiten(m, latent = "x")
+  set.seed(777)
+  w2 <- laplace_whiten(m, latent = "x")
+  expect_identical(w1$report$seed, w2$report$seed)
+  expect_true(is.integer(w1$report$seed) || is.numeric(w1$report$seed))
+})

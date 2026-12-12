@@ -298,7 +298,15 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
   }
   is_mir <- TRUE
-  initial_seed <- if (seed_omitted) 1L else seed
+  if (seed_omitted) {
+    has_r_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+    old_r_seed <- if (has_r_seed) {
+      get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+    }
+    initial_seed <- resolve_run_seed(NULL)
+  } else {
+    initial_seed <- seed
+  }
   model <- with_commit_note(build_model(
     if (is_mir) mir else code, data_json, is_mir, initial_seed,
     model_name = if (is.null(file)) "stanli_model" else
@@ -307,15 +315,12 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     threads_per_chain = threads_per_chain,
     allow_interpreter = allow_interpreter, file = source_file,
     parallel_blas = parallel_blas))
-  if (seed_omitted && .Call("stanli_r_transformed_data_rng", model$ptr)) {
-    seed <- resolve_run_seed(NULL)
-    model <- with_commit_note(build_model(
-      if (is_mir) mir else code, data_json, is_mir, seed,
-      model_name = model$model_name,
-      model_code = model$model_code,
-      threads_per_chain = threads_per_chain,
-      allow_interpreter = allow_interpreter, file = source_file,
-      parallel_blas = parallel_blas))
+  if (seed_omitted && !.Call("stanli_r_transformed_data_rng", model$ptr)) {
+    if (has_r_seed) {
+      assign(".Random.seed", old_r_seed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
   }
   warn_compiler_messages(.Call("stanli_r_compiler_messages", model$ptr))
   note <- .Call("stanli_r_warnings", model$ptr)
