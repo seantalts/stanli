@@ -17,44 +17,24 @@ namespace {
 // Apply one vector operation per array leaf. Interpreted arrays use
 // first-index-fast storage; graph and register arrays use outer-major.
 template <typename F>
-void grouped_unary(KernelCtx& ctx, F&& f, bool backward) {
+void grouped_unary_fwd(KernelCtx& ctx, F&& f) {
   const int64_t groups = ctx.idata[0], width = ctx.idata[1];
   const bool interleaved = ctx.idata[2] != 0;
   const auto cell = [&](int64_t g, int64_t j) {
     return interleaved ? j * groups + g : g * width + j;
   };
+  Eigen::VectorXd input(width), output(width);
   for (int64_t g = 0; g < groups; ++g) {
-    Eigen::VectorXd input(width), output(width), adjoint(width),
-        upstream(width);
     for (int64_t j = 0; j < width; ++j) input[j] = ctx.in[0].data[cell(g, j)];
-    KernelCtx leaf = ctx;
-    leaf.idata = nullptr;
-    leaf.n_idata = 0;
-    leaf.in[0] = {input.data(), width};
-    leaf.out = {output.data(), width};
-    if (backward) {
-      if (!ctx.in_adj[0].data) return;
-      adjoint.setZero();
-      for (int64_t j = 0; j < width; ++j)
-        upstream[j] =
-            ctx.out.len == 1 ? ctx.out_adj : ctx.out_adj_vec.data[cell(g, j)];
-      leaf.in_adj[0] = {adjoint.data(), width};
-      leaf.out_adj_vec = {upstream.data(), width};
-      if (width == 1) leaf.out_adj = upstream[0];
-      legacy_bwd_vec_in(leaf, f);
-      for (int64_t j = 0; j < width; ++j)
-        ctx.in_adj[0].data[cell(g, j)] += adjoint[j];
-    } else {
-      output = f(input);
-      for (int64_t j = 0; j < width; ++j) ctx.out.data[cell(g, j)] = output[j];
-    }
+    output = f(input);
+    for (int64_t j = 0; j < width; ++j) ctx.out.data[cell(g, j)] = output[j];
   }
 }
 
 void softmax_fwd(KernelCtx& ctx) {
   if (ctx.n_idata == 3) {
-    grouped_unary(
-        ctx, [](const auto& x) { return stan::math::softmax(x); }, false);
+    grouped_unary_fwd(ctx,
+                      [](const auto& x) { return stan::math::softmax(x); });
     return;
   }
   Eigen::Map<const Eigen::VectorXd> x(ctx.in[0].data, ctx.in[0].len);
@@ -215,8 +195,8 @@ void dirichlet_bwd(KernelCtx& ctx) {
 
 void log_softmax_fwd(KernelCtx& ctx) {
   if (ctx.n_idata == 3) {
-    grouped_unary(
-        ctx, [](const auto& x) { return stan::math::log_softmax(x); }, false);
+    grouped_unary_fwd(ctx,
+                      [](const auto& x) { return stan::math::log_softmax(x); });
     return;
   }
   Eigen::Map<const Eigen::VectorXd> x(ctx.in[0].data, ctx.in[0].len);
@@ -224,20 +204,27 @@ void log_softmax_fwd(KernelCtx& ctx) {
   out = stan::math::log_softmax(x);
 }
 void log_softmax_bwd(KernelCtx& ctx) {
-  if (ctx.n_idata == 3) {
-    grouped_unary(
-        ctx, [](const auto& x) { return stan::math::log_softmax(x); }, true);
+  if (!ctx.in_adj[0].data) return;
+  const double* out_adj =
+      ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  if (ctx.n_idata != 3) {
+    log_softmax_rule(ctx.in[0].len, ctx.out.data, out_adj, ctx.in_adj[0].data);
     return;
   }
-  legacy_bwd_vec_in(ctx,
-                    [](const auto& x) { return stan::math::log_softmax(x); });
+  const int64_t groups = ctx.idata[0], width = ctx.idata[1];
+  const bool interleaved = ctx.idata[2] != 0;
+  for (int64_t g = 0; g < groups; ++g) {
+    const int64_t base = interleaved ? g : g * width;
+    log_softmax_rule(width, ctx.out.data + base, out_adj + base,
+                     ctx.in_adj[0].data + base, interleaved ? groups : 1);
+  }
 }
 
 }  // namespace
 
 void register_legacy_kernels() {
   Kernel log_softmax{log_softmax_fwd, log_softmax_bwd, nullptr};
-  log_softmax.derivative_mechanism = "nested_tape";
+  log_softmax.derivative_mechanism = "closed form";
   register_kernel(OP_LOG_SOFTMAX, log_softmax);
   Kernel softmax{softmax_fwd, softmax_bwd, nullptr};
   softmax.derivative_mechanism = "closed form";

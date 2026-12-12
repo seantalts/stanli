@@ -21,6 +21,7 @@ namespace stdlib {
 #include "../stdlib/gen/skew_double_exponential.inc"
 #include "../stdlib/gen/std_normal.inc"
 #include "../stdlib/gen/uniform.inc"
+#include "../stdlib/gen/von_mises.inc"
 #include "../stdlib/gen/weibull.inc"
 
 #define STANLI_CHECK_STDLIB(code, fn, n, tier)                        \
@@ -259,6 +260,225 @@ void density_fwd<normal_lpdf_family>(KernelCtx& ctx) {
   }
 #endif
   fallback();
+}
+
+// Unified specialization for von_mises_lpdf (both summed and elementwise,
+// scalar or vector kappa): hoists the Bessel I_0 value and derivative out of
+// the lane loop when kappa is scalar (k_len == 1) so broadcast scalar kappa
+// evaluates Bessel once per call instead of N times, and uses the shifted
+// -2*kappa*sin^2((mu-y)/2) - (log(I_0(kappa)) - kappa) form for kappa >= 7.75
+// across all shapes so scalar, broadcast, and tiled vector calls are bitwise
+// consistent and free of catastrophic cancellation at large kappa (1e6, 1e308).
+template <>
+void density_fwd<von_mises_lpdf_family>(KernelCtx& ctx) {
+  static constexpr DensityDesc kDesc =
+      make_density_desc_impl<von_mises_lpdf_family>(
+          std::make_integer_sequence<int, von_mises_lpdf_family::kChecks>{});
+  const auto fallback = [&]() {
+    density_fwd_impl<von_mises_lpdf_family::kArgs,
+                     detail::IntArgsTrait<von_mises_lpdf_family>::value>(ctx,
+                                                                         kDesc);
+  };
+
+  const DensityMode mode = density_mode(ctx);
+  const int64_t y_len = ctx.in[0].len;
+  const int64_t mu_len = ctx.in[1].len;
+  const int64_t k_len = ctx.in[2].len;
+  if (y_len <= 0 || mu_len <= 0 || k_len <= 0) {
+    fallback();
+    return;
+  }
+  const int64_t N =
+      mode.elementwise ? ctx.out.len : std::max({y_len, mu_len, k_len});
+  if (N <= 0 || (y_len != 1 && y_len != N) || (mu_len != 1 && mu_len != N) ||
+      (k_len != 1 && k_len != N)) {
+    fallback();
+    return;
+  }
+
+  const double* yptr = ctx.in[0].data;
+  const double* mptr = ctx.in[1].data;
+  const double* kptr = ctx.in[2].data;
+  for (int64_t i = 0; i < y_len; ++i) {
+    if (!std::isfinite(yptr[i])) {
+      fallback();
+      return;
+    }
+  }
+  for (int64_t i = 0; i < mu_len; ++i) {
+    if (!std::isfinite(mptr[i])) {
+      fallback();
+      return;
+    }
+  }
+  for (int64_t i = 0; i < k_len; ++i) {
+    if (!(kptr[i] >= 0.0) || !std::isfinite(kptr[i])) {
+      fallback();
+      return;
+    }
+  }
+
+  const bool grad = !values_only(ctx);
+  const unsigned act = mode.active & 7u;
+  if (mode.propto && act == 0u) {
+    if (mode.elementwise) {
+      std::fill_n(ctx.out.data, N, 0.0);
+      if (grad) std::fill_n(ctx.scratch, 4 * N, 0.0);
+    } else {
+      ctx.out.data[0] = 0.0;
+      if (grad) std::fill_n(ctx.scratch, y_len + mu_len + k_len + 1, 0.0);
+    }
+    return;
+  }
+
+  const bool act_y = (act & 1u) != 0u;
+  const bool act_mu = (act & 2u) != 0u;
+  const bool act_k = (act & 4u) != 0u;
+  const bool keep_const = !mode.propto;
+  const bool keep_bessel = !mode.propto || act_k;
+  constexpr double kNegLog2Pi = -1.837877066409345483560659472811235279723;
+
+  struct KappaPrep {
+    bool use_shifted;
+    double base;
+    double deriv_term;  // one_minus_ratio if use_shifted, else -ratio
+  };
+  auto prep_kappa = [&](double kappa) -> KappaPrep {
+    const bool use_shifted = keep_bessel && kappa >= 7.75;
+    const double neg_log_i0 =
+        keep_bessel
+            ? -(use_shifted
+                    ? log_bessel_i0_minus_z(kappa)
+                    : stan::math::log_modified_bessel_first_kind(0.0, kappa))
+            : 0.0;
+    const double base = (keep_const ? kNegLog2Pi : 0.0) + neg_log_i0;
+    const double deriv_term =
+        (grad && act_k) ? (use_shifted ? one_minus_log_bessel_i0_deriv(kappa)
+                                       : -log_bessel_i0_deriv(kappa))
+                        : 0.0;
+    return {use_shifted, base, deriv_term};
+  };
+
+  const KappaPrep scalar_kp = k_len == 1 ? prep_kappa(kptr[0]) : KappaPrep{};
+
+  auto eval_lane = [&](double yi, double mi, double kappa, const KappaPrep& kp,
+                       double& lp_i, double& gy_i, double& gmu_i,
+                       double& gk_i) {
+    const double diff = mi - yi;
+    if (kp.use_shifted) {
+      const double sh = std::sin(0.5 * diff);
+      const double s2_val = -2.0 * (sh * sh);
+      lp_i = kappa * s2_val + kp.base;
+      if (grad) {
+        if (act_y || act_mu) {
+          const double ks = kappa * std::sin(diff);
+          gy_i = act_y ? ks : 0.0;
+          gmu_i = act_mu ? -ks : 0.0;
+        } else {
+          gy_i = 0.0;
+          gmu_i = 0.0;
+        }
+        gk_i = act_k ? (s2_val + kp.deriv_term) : 0.0;
+      }
+    } else {
+      const double c = std::cos(diff);
+      lp_i = kappa * c + kp.base;
+      if (grad) {
+        if (act_y || act_mu) {
+          const double ks = kappa * std::sin(diff);
+          gy_i = act_y ? ks : 0.0;
+          gmu_i = act_mu ? -ks : 0.0;
+        } else {
+          gy_i = 0.0;
+          gmu_i = 0.0;
+        }
+        gk_i = act_k ? (c + kp.deriv_term) : 0.0;
+      }
+    }
+  };
+
+  if (mode.elementwise) {
+    double* out = ctx.out.data;
+    double* s0 = grad ? ctx.scratch : nullptr;
+    double* s1 = grad ? ctx.scratch + N : nullptr;
+    double* s2 = grad ? ctx.scratch + 2 * N : nullptr;
+    double* conn = grad ? ctx.scratch + 3 * N : nullptr;
+    for (int64_t i = 0; i < N; ++i) {
+      const double yi = y_len == 1 ? yptr[0] : yptr[i];
+      const double mi = mu_len == 1 ? mptr[0] : mptr[i];
+      const double kappa = k_len == 1 ? kptr[0] : kptr[i];
+      const KappaPrep kp = k_len == 1 ? scalar_kp : prep_kappa(kappa);
+      double lp_i = 0.0, gy_i = 0.0, gmu_i = 0.0, gk_i = 0.0;
+      eval_lane(yi, mi, kappa, kp, lp_i, gy_i, gmu_i, gk_i);
+      out[i] = lp_i;
+      if (grad) {
+        s0[i] = gy_i;
+        s1[i] = gmu_i;
+        s2[i] = gk_i;
+        conn[i] = act != 0u ? 1.0 : 0.0;
+      }
+    }
+    return;
+  }
+
+  // Summed mode.
+  const int64_t off_y = 0;
+  const int64_t off_mu = y_len;
+  const int64_t off_k = y_len + mu_len;
+  const int64_t off_conn = off_k + k_len;
+  double* gy = grad ? ctx.scratch + off_y : nullptr;
+  double* gmu = grad ? ctx.scratch + off_mu : nullptr;
+  double* gk = grad ? ctx.scratch + off_k : nullptr;
+  CompensatedSum sum_lp;
+  CompensatedSum sum_gy;
+  CompensatedSum sum_gmu;
+  CompensatedSum sum_gk;
+
+  for (int64_t i = 0; i < N; ++i) {
+    const double yi = y_len == 1 ? yptr[0] : yptr[i];
+    const double mi = mu_len == 1 ? mptr[0] : mptr[i];
+    const double kappa = k_len == 1 ? kptr[0] : kptr[i];
+    const KappaPrep kp = k_len == 1 ? scalar_kp : prep_kappa(kappa);
+    double lp_i = 0.0, gy_i = 0.0, gmu_i = 0.0, gk_i = 0.0;
+    eval_lane(yi, mi, kappa, kp, lp_i, gy_i, gmu_i, gk_i);
+    sum_lp.add(lp_i);
+    if (grad) {
+      if (act_y) {
+        if (y_len == 1)
+          sum_gy.add(gy_i);
+        else
+          gy[i] = gy_i;
+      }
+      if (act_mu) {
+        if (mu_len == 1)
+          sum_gmu.add(gmu_i);
+        else
+          gmu[i] = gmu_i;
+      }
+      if (act_k) {
+        if (k_len == 1)
+          sum_gk.add(gk_i);
+        else
+          gk[i] = gk_i;
+      }
+    }
+  }
+
+  ctx.out.data[0] = sum_lp.value();
+  if (!grad) return;
+  if (!act_y)
+    std::fill_n(gy, y_len, 0.0);
+  else if (y_len == 1)
+    gy[0] = sum_gy.value();
+  if (!act_mu)
+    std::fill_n(gmu, mu_len, 0.0);
+  else if (mu_len == 1)
+    gmu[0] = sum_gmu.value();
+  if (!act_k)
+    std::fill_n(gk, k_len, 0.0);
+  else if (k_len == 1)
+    gk[0] = sum_gk.value();
+  ctx.scratch[off_conn] = act != 0u ? 1.0 : 0.0;
 }
 
 }  // namespace stdlib

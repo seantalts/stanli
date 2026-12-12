@@ -549,6 +549,30 @@ struct BetaProportion {
   }
 };
 
+struct VonMises {
+  static constexpr const char* kName = "von_mises";
+  static constexpr uint16_t kOp = OP_VON_MISES_LPDF;
+  static constexpr int K = 3;
+  template <bool P, class... A>
+  static auto f(const A&... a) {
+    return stan::math::von_mises_lpdf<P>(a...);
+  }
+  static constexpr double lo[K] = {-3.0, -3.0, 0.0}, hi[K] = {3.0, 3.0, 10.0};
+  static In tail() {
+    return {{0.2, -1.5, 0.0, 2.5, 1.0, -0.5},
+            {-0.3, 1.2, 0.0, -2.5, 1.0, 0.5},
+            {0.0, 1e-8, 7.75, 500.0, 1e5, 1e-15}};
+  }
+  static In outside() { return {}; }
+  static std::vector<In> bad() {
+    return {{{INFINITY}, {0.0}, {1.0}},   {{0.0, -INFINITY}, {0.0}, {1.0}},
+            {{NAN}, {0.0}, {1.0}},        {{0.0}, {INFINITY}, {1.0}},
+            {{0.0}, {0.0, NAN}, {1.0}},   {{0.0}, {0.0}, {-0.1}},
+            {{0.0}, {0.0}, {1.0, -1e-9}}, {{0.0}, {0.0}, {INFINITY}},
+            {{0.0}, {0.0}, {NAN}}};
+  }
+};
+
 inline std::string show(const Call& c) {
   if (!c.error.empty()) return "'" + c.error + "'";
   std::string s = "lp " + std::to_string(c.lp);

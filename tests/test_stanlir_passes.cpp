@@ -10157,6 +10157,51 @@ void test_licm_reject_hoisting() {
           count_in(after.m, loop->region_id(0), OpKind::Reject, -1, true), 1);
     }
   }
+  // 3) Preceding loop-varying checked Log1m blocks hoisting of a later
+  //    invariant Reject guard so the exception order is preserved.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId xv = b.param(Type::vec(4));
+      const ValueId flag = b.param(Type::scalar());
+      b.for_loop(i32(b, 0), i32(b, 3), {},
+                 [&](ValueId i, const std::vector<ValueId>&) {
+                   const ValueId xi = b.extract(xv, {i});
+                   Type lt = Type::scalar(Elem::F64);
+                   lt.flags = kStaticVar;
+                   const ValueId lm =
+                       b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {xi},
+                               lt, 0u, 0u, kMayThrow);
+                   b.if_else(
+                       b.cmp(CmpOp::Gt, flag, b.constant(0.0)),
+                       [&] {
+                         b.reject("flag_reject");
+                         return std::vector<ValueId>{};
+                       },
+                       [&] { return std::vector<ValueId>{}; });
+                   b.target_add(lm);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+    const auto loop = find_op(after, OpKind::For);
+    expect_true("reject log1m barrier: loop exists", loop.has_value());
+    if (loop) {
+      expect_count(
+          "reject log1m barrier: Reject stays inside loop",
+          count_in(after.m, loop->region_id(0), OpKind::Reject, -1, true), 1);
+    }
+    for (bool jit : {false, true}) {
+      auto cb = compile(before, jit);
+      auto ca = compile(after, jit);
+      const Outcome ob = evaluate(*cb, {2.0, 0.5, 0.5, 0.5, 1.0});
+      const Outcome oa = evaluate(*ca, {2.0, 0.5, 0.5, 0.5, 1.0});
+      expect_true("reject log1m barrier: both throw", ob.threw && oa.threw);
+      expect_true("reject log1m barrier: same exception message",
+                  ob.error == oa.error &&
+                      oa.error.find("flag_reject") == std::string::npos);
+    }
+  }
 }
 
 void test_hoist_unary_past_gather() {
@@ -10367,6 +10412,93 @@ void test_hoist_unary_past_gather() {
     pt[60] = 3.25;
     check_parity("hoist_unary_nx_ge_ny_compact", before, after, {pt}, 1e-13,
                  true);
+  }
+
+  // 5b. Unbounded-derivative unary (Exp) consumed by a partial Gather that
+  //     omits some lanes: hoisting would turn (0 * inf + 1 * inf = NaN) into
+  //     ((0 + 1) * inf = inf). Must NOT hoist active x.
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(2));
+      const ValueId g1 = b.gather(x, b.constant_ivec({0, 0, 1, 1}));
+      const ValueId y = b.unary(UnaryOp::Exp, g1);
+      // Lane 1 (which reads x[0]) is omitted -> seed[1] == 0, seed[0] == 1.
+      const ValueId g2 = b.gather(y, b.constant_ivec({0, 2}));
+      b.target_add(b.reduce(ReduceOp::Sum, g2));
+    });
+    Prog after = before;
+    expect_count("partial-gather Exp hoist refused on active x",
+                 pass_hoist_unary_past_gather(after.m, after.fn), 0);
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c_before = compile(before, native, &ran);
+      if (native && !ran) continue;
+      auto c_after = compile(after, native, &ran);
+      const Outcome ob = evaluate(*c_before, {1000.0, 0.0});
+      const Outcome oa = evaluate(*c_after, {1000.0, 0.0});
+      const std::string tag =
+          native ? "partial_gather_exp_jit" : "partial_gather_exp_interp";
+      expect_true(tag + ": grad[0] stays NaN",
+                  std::isnan(ob.grad[0]) && std::isnan(oa.grad[0]));
+      expect_true(tag + ": grad[1] matches",
+                  std::isnan(ob.grad[1]) == std::isnan(oa.grad[1]) &&
+                      (std::isnan(ob.grad[1]) || ob.grad[1] == oa.grad[1]));
+    }
+  }
+
+  // 5c. Codex R1 #1: Unbounded-derivative unary (Asin) shifted before
+  //     LogSumExp: exp(y[0] - 1000 - lse) underflows to 0.0 on lane 0 while
+  //     lane 1 has c > 0, so hoisting would change (0/0 + c/0 = NaN) into
+  //     ((0 + c)/0 = +Inf). Must NOT hoist active x.
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(2));
+      const ValueId g = b.gather(x, b.constant_ivec({0, 0, 1, 1}));
+      const ValueId y = b.unary(UnaryOp::Asin, g);
+      const ValueId shift = b.constant_vec({-1000.0, 0.0, 0.0, 0.0});
+      const ValueId s = b.binary(BinaryOp::Add, y, shift);
+      b.target_add(b.reduce(ReduceOp::LogSumExp, s));
+    });
+    Prog after = before;
+    expect_count("shifted-lse Asin hoist refused on active x",
+                 pass_hoist_unary_past_gather(after.m, after.fn), 0);
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c_before = compile(before, native, &ran);
+      if (native && !ran) continue;
+      auto c_after = compile(after, native, &ran);
+      const Outcome ob = evaluate(*c_before, {1.0, 0.0});
+      const Outcome oa = evaluate(*c_after, {1.0, 0.0});
+      const std::string tag =
+          native ? "shifted_lse_asin_jit" : "shifted_lse_asin_interp";
+      expect_true(tag + ": lp finite",
+                  std::isfinite(ob.lp) && std::isfinite(oa.lp));
+      expect_true(tag + ": grad[0] stays NaN",
+                  std::isnan(ob.grad[0]) && std::isnan(oa.grad[0]));
+    }
+  }
+
+  // 5d. Codex R1 #2: OP_GATHER kernel with variant != 0 stores metadata
+  //     ({offset, trips, width, flags}) in idata, not raw lane indices.
+  //     Must NOT falsely treat idata={0,3,2,1} as full lane coverage.
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(2));
+      const ValueId g1 = b.gather(x, b.constant_ivec({0, 0, 1, 1}));
+      const ValueId y = b.unary(UnaryOp::Exp, g1);
+      KernelSite gs;
+      expect_true(
+          "bind OP_GATHER variant 2",
+          bind_kernel_site(OP_GATHER, 2, {4}, 6, {0, 3, 2, 1}, nullptr, &gs));
+      gs.adjoint_mask = 1u;
+      gs.may_throw = false;
+      const ValueId g2 =
+          b.call_kernel(b.add_site(std::move(gs)), {y}, {Type::vec(6)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum, g2));
+    });
+    Prog after = before;
+    expect_count("OP_GATHER non-zero variant hoist refused on active x",
+                 pass_hoist_unary_past_gather(after.m, after.fn), 0);
   }
 }
 
@@ -13397,6 +13529,261 @@ void test_grad_densities_codex_r1() {
       expect_true("codex r1 #2: nonempty loop succeeds", !ran.threw);
       expect_true("codex r1 #2: nonempty loop lp",
                   std::fabs(ran.lp - 8.0 * std::log(1.0 / 12.0)) < 1e-12);
+    }
+  }
+
+  // 2b. UnaryOp::Log1m with kMayThrow inside a loop guarded by an in-loop
+  //     reject must NOT hoist above the loop/guard even after prove_no_throw
+  //     clears kMayThrow inside the body (exercises both inactive 0-trip and
+  //     active known-nonempty hoist paths, direct and nested inside an If),
+  //     while a self-contained invariant If(x <= 1) { Log1m(x) } MAY hoist.
+  {
+    // (i) Inactive data `x` in a potentially empty loop: without
+    // op_may_throw_at
+    //     re-checking Log1m at the loop header, LICM hoists Log1m (and the
+    //     nested If) out of the 0-trip loop and throws when x = 2.0, flag = -1.
+    for (bool nested_if : {false, true}) {
+      Prog log1m_prog = build([&](Builder& b) {
+        b.module().data_pool.push_back(2.0);
+        const ValueId x = b.data(Type::scalar(), 0);
+        const ValueId flag = b.param(Type::scalar(), true, true);
+        const ValueId run = b.cmp(CmpOp::Gt, flag, b.constant(0.0));
+        const ValueId hi = b.select(run, b.constant_i32(3), b.constant_i32(-1));
+        b.for_loop(
+            b.constant_i32(0), hi, {},
+            [&](ValueId /*iv*/, const std::vector<ValueId>&) {
+              const ValueId bad_x = b.cmp(CmpOp::Gt, x, b.constant(1.0));
+              b.if_else(
+                  bad_x,
+                  [&]() -> std::vector<ValueId> {
+                    MessageSpec spec;
+                    spec.error = MessageError::Domain;
+                    spec.chunks = {"x > 1"};
+                    b.message(OpKind::Reject, spec, {});
+                    return {};
+                  },
+                  [&]() -> std::vector<ValueId> { return {}; });
+              auto emit_log1m = [&]() {
+                return b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {x},
+                               Type::scalar(Elem::F64), 0u, 0u, kMayThrow);
+              };
+              if (nested_if) {
+                const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.5));
+                const ValueId r = b.if_else(
+                    c, [&]() -> std::vector<ValueId> { return {emit_log1m()}; },
+                    [&]() -> std::vector<ValueId> {
+                      return {b.constant(0.0)};
+                    })[0];
+                b.target_add(r);
+              } else {
+                b.target_add(emit_log1m());
+              }
+              return std::vector<ValueId>{};
+            });
+      });
+      Prog after = log1m_prog;
+      run_stanlir_passes(after.m, after.fn, PassOptions{});
+      const auto loop = find_op(after, OpKind::For);
+      const std::string tag =
+          nested_if ? "licm_log1m_inactive_nested" : "licm_log1m_inactive";
+      expect_true(tag + ": loop exists", loop.has_value());
+      if (loop) {
+        const int in_loop = count_in(after.m, loop->region_id(0), OpKind::Unary,
+                                     (int)UnaryOp::Log1m, true);
+        const int total = count(after, OpKind::Unary, (int)UnaryOp::Log1m);
+        expect_count(tag + ": zero Log1m outside loop", total - in_loop, 0);
+      }
+      for (bool jit : {false, true}) {
+        auto comp = compile(after, jit);
+        // x = 2.0 (data), flag = -1.0 -> 0-trip loop must NOT throw!
+        const Outcome empty = evaluate(*comp, {-1.0});
+        expect_true(tag + ": empty loop does not throw", !empty.threw);
+        expect_true(tag + ": empty loop lp == 0", std::fabs(empty.lp) < 1e-12);
+        // x = 2.0 (data), flag = 1.0 -> guarded 4-trip loop must throw!
+        const Outcome rej = evaluate(*comp, {1.0});
+        expect_true(tag + ": guarded loop rejects x = 2.0", rej.threw);
+      }
+    }
+
+    // (ii) Active param `x` in a known-nonempty loop (runs_once == true) with
+    //      a Print + Reject barrier before Log1m: must NOT hoist Log1m ahead
+    //      of the Print/Reject guard (must throw "guard", not log1m's error).
+    for (bool nested_if : {false, true}) {
+      Prog log1m_prog = build([&](Builder& b) {
+        const ValueId x = b.param(Type::scalar(), true, true);
+        const ValueId flag = b.param(Type::scalar(), true, true);
+        b.for_loop(
+            b.constant_i32(0), b.constant_i32(3), {},
+            [&](ValueId /*iv*/, const std::vector<ValueId>&) {
+              b.print("step", {x});
+              const ValueId bad_x = b.cmp(CmpOp::Gt, x, b.constant(1.0));
+              b.if_else(
+                  bad_x,
+                  [&]() -> std::vector<ValueId> {
+                    b.reject("guard_x_gt_1");
+                    return {};
+                  },
+                  [&]() -> std::vector<ValueId> { return {}; });
+              auto emit_log1m = [&]() {
+                Type lt = Type::scalar(Elem::F64);
+                lt.flags = kStaticVar;
+                return b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {x}, lt,
+                               0u, 0u, kMayThrow);
+              };
+              if (nested_if) {
+                const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.5));
+                const ValueId r = b.if_else(
+                    c, [&]() -> std::vector<ValueId> { return {emit_log1m()}; },
+                    [&]() -> std::vector<ValueId> {
+                      return {b.constant(0.0)};
+                    })[0];
+                b.target_add(r);
+              } else {
+                b.target_add(emit_log1m());
+              }
+              return std::vector<ValueId>{};
+            });
+      });
+      Prog after_licm = log1m_prog;
+      // Directly exercise prove_no_throw -> Licm (before loop peeling) to
+      // verify Licm itself never hoists Log1m past the in-loop Print/Reject
+      // barrier even when runs_once == true and prove_no_throw clears
+      // kMayThrow.
+      pass_const_fold_and_licm(after_licm.m, after_licm.fn, PassOptions{});
+      const auto loop = find_op(after_licm, OpKind::For);
+      const std::string tag =
+          nested_if ? "licm_log1m_active_nested" : "licm_log1m_active";
+      expect_true(tag + ": loop exists", loop.has_value());
+      if (loop) {
+        const int in_loop = count_in(after_licm.m, loop->region_id(0),
+                                     OpKind::Unary, (int)UnaryOp::Log1m, true);
+        const int total = count(after_licm, OpKind::Unary, (int)UnaryOp::Log1m);
+        expect_count(tag + ": zero Log1m outside loop", total - in_loop, 0);
+      }
+      Prog after = log1m_prog;
+      run_stanlir_passes(after.m, after.fn, PassOptions{});
+      for (bool jit : {false, true}) {
+        auto comp = compile(after, jit);
+        const Outcome rej = evaluate(*comp, {2.0, 1.0});
+        expect_true(
+            tag + ": throws guard message",
+            rej.threw && rej.error.find("guard_x_gt_1") != std::string::npos);
+        const Outcome ok = evaluate(*comp, {0.25, 1.0});
+        expect_true(tag + ": valid loop succeeds", !ok.threw);
+        expect_true(tag + ": valid loop lp",
+                    std::fabs(ok.lp - 4.0 * std::log(0.75)) < 1e-12);
+        expect_true(tag + ": valid loop grad[0]",
+                    ok.grad.size() == 2 &&
+                        std::fabs(ok.grad[0] - (-4.0 / 0.75)) < 1e-12);
+      }
+    }
+
+    // (iii) Self-contained invariant If(x <= 1.0) { Log1m(x) } inside a known
+    //       nonempty loop MAY hoist with its own guard intact.
+    {
+      Prog self_guarded = build([&](Builder& b) {
+        const ValueId x = b.param(Type::scalar(), true, true);
+        b.for_loop(
+            b.constant_i32(0), b.constant_i32(3), {},
+            [&](ValueId /*iv*/, const std::vector<ValueId>&) {
+              const ValueId ok_x = b.cmp(CmpOp::Le, x, b.constant(1.0));
+              const ValueId r = b.if_else(
+                  ok_x,
+                  [&]() -> std::vector<ValueId> {
+                    Type lt = Type::scalar(Elem::F64);
+                    lt.flags = kStaticVar;
+                    return {b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                    {x}, lt, 0u, 0u, kMayThrow)};
+                  },
+                  [&]() -> std::vector<ValueId> {
+                    return {b.constant(0.0)};
+                  })[0];
+              b.target_add(r);
+              return std::vector<ValueId>{};
+            });
+      });
+      Prog after = self_guarded;
+      run_stanlir_passes(after.m, after.fn, PassOptions{});
+      const auto loop = find_op(after, OpKind::For);
+      if (loop) {
+        const int in_loop = count_in(after.m, loop->region_id(0), OpKind::Unary,
+                                     (int)UnaryOp::Log1m, true);
+        expect_count("licm_log1m_self_guarded: hoisted out of loop", in_loop,
+                     0);
+      }
+      for (bool jit : {false, true}) {
+        auto comp = compile(after, jit);
+        const Outcome oob = evaluate(*comp, {2.0});
+        expect_true("licm_log1m_self_guarded: x=2.0 does not throw",
+                    !oob.threw && std::fabs(oob.lp) < 1e-12);
+        const Outcome ok = evaluate(*comp, {0.25});
+        expect_true(
+            "licm_log1m_self_guarded: x=0.25 matches",
+            !ok.threw && std::fabs(ok.lp - 4.0 * std::log(0.75)) < 1e-12);
+      }
+    }
+
+    // (iv) Codex R2 #2: Compound operand Log1m(exp(a)) inside a hoisted If
+    //      whose recursive bound proof (exp(a) <= 1 <- a <= 0) must NOT reuse
+    //      an earlier in-loop reject guard `if (a > 0) reject("guard")`.
+    {
+      Prog rec_prog = build([&](Builder& b) {
+        const ValueId a = b.param(Type::scalar(), true, true);
+        const ValueId flag = b.param(Type::scalar(), true, true);
+        b.for_loop(
+            b.constant_i32(0), b.constant_i32(3), {},
+            [&](ValueId /*iv*/, const std::vector<ValueId>&) {
+              b.print("step", {a});
+              const ValueId bad_a = b.cmp(CmpOp::Gt, a, b.constant(0.0));
+              b.if_else(
+                  bad_a,
+                  [&]() -> std::vector<ValueId> {
+                    b.reject("guard_a_gt_0");
+                    return {};
+                  },
+                  [&]() -> std::vector<ValueId> { return {}; });
+              const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.5));
+              const ValueId r = b.if_else(
+                  c,
+                  [&]() -> std::vector<ValueId> {
+                    const ValueId ea = b.unary(UnaryOp::Exp, a);
+                    Type lt = Type::scalar(Elem::F64);
+                    lt.flags = kStaticVar;
+                    return {b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                    {ea}, lt, 0u, 0u, kMayThrow)};
+                  },
+                  [&]() -> std::vector<ValueId> {
+                    return {b.constant(0.0)};
+                  })[0];
+              b.target_add(r);
+              return std::vector<ValueId>{};
+            });
+      });
+      Prog after_licm = rec_prog;
+      pass_const_fold_and_licm(after_licm.m, after_licm.fn, PassOptions{});
+      const auto loop = find_op(after_licm, OpKind::For);
+      expect_true("licm_log1m_exp_rec: loop exists", loop.has_value());
+      if (loop) {
+        const int in_loop = count_in(after_licm.m, loop->region_id(0),
+                                     OpKind::Unary, (int)UnaryOp::Log1m, true);
+        const int total = count(after_licm, OpKind::Unary, (int)UnaryOp::Log1m);
+        expect_count("licm_log1m_exp_rec: zero Log1m outside loop",
+                     total - in_loop, 0);
+      }
+      Prog after = rec_prog;
+      run_stanlir_passes(after.m, after.fn, PassOptions{});
+      for (bool jit : {false, true}) {
+        auto comp = compile(after, jit);
+        const Outcome rej = evaluate(*comp, {1.0, 1.0});
+        expect_true(
+            "licm_log1m_exp_rec: throws guard message",
+            rej.threw && rej.error.find("guard_a_gt_0") != std::string::npos);
+        const Outcome ok = evaluate(*comp, {-1.0, 1.0});
+        expect_true(
+            "licm_log1m_exp_rec: valid loop succeeds",
+            !ok.threw &&
+                std::fabs(ok.lp - 4.0 * std::log1p(-std::exp(-1.0))) < 1e-12);
+      }
     }
   }
 

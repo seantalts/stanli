@@ -369,9 +369,65 @@ static void backward_tests() {
               compared, skipped.size());
 }
 
+static void log_softmax_edge_tests() {
+  const Kernel* k = find_kernel(OP_LOG_SOFTMAX);
+  check(k != nullptr, "OP_LOG_SOFTMAX registered");
+  if (!k) return;
+  auto run_case = [&](std::vector<double> x, std::vector<double> dy) {
+    std::vector<double> y(x.size(), 0.0);
+    std::vector<double> dx(x.size(), 0.0);
+    KernelCtx ctx{};
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{x.data(), static_cast<int64_t>(x.size())};
+    ctx.out = Desc{y.data(), static_cast<int64_t>(y.size())};
+    k->forward(ctx);
+    ctx.in_adj[0] = Desc{dx.data(), static_cast<int64_t>(dx.size())};
+    ctx.out_adj_vec = Desc{dy.data(), static_cast<int64_t>(dy.size())};
+    k->backward(ctx);
+    return dx;
+  };
+  // Cancelling 1e308 seeds must not overflow sum(dy) to +/-inf.
+  {
+    const std::vector<double> x = {0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> dy = {1e308, 1e308, -1e308, -1e308};
+    const auto dx = run_case(x, dy);
+    for (size_t i = 0; i < 4; ++i)
+      check(dx[i] == dy[i],
+            "log_softmax cancelling 1e308 seeds stay exact and finite");
+  }
+  // Large + small cancelling seeds must preserve unit-seed precision.
+  {
+    const std::vector<double> x = {0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> dy = {1e16, 1.0, -1e16, 1.0};
+    const auto dx = run_case(x, dy);
+    check(std::fabs(dx[1] - 0.5) < 1e-15 && std::fabs(dx[3] - 0.5) < 1e-15,
+          "log_softmax [1e16, 1, -1e16, 1] preserves cancellation");
+  }
+  // Equal 1e308 seeds must multiply by p_i before unscaling so [1e308, 1e308]
+  // yields exact 0.0 rather than overflowing sum(dy) to +inf.
+  {
+    const std::vector<double> x = {0.0, 0.0};
+    const std::vector<double> dy = {1e308, 1e308};
+    const auto dx = run_case(x, dy);
+    check(dx[0] == 0.0 && dx[1] == 0.0,
+          "log_softmax [1e308, 1e308] yields exact 0.0");
+  }
+  // Cancelling 1e308 seeds with a tiny residual 1e-100 must not underflow the
+  // residual when scaled by 2^-max_exp.
+  {
+    const std::vector<double> x = {0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> dy = {0.0, 1e308, -1e308, 1e-100};
+    const auto dx = run_case(x, dy);
+    check(std::fabs(dx[0] - (-2.5e-101)) < 1e-115 &&
+              std::fabs(dx[3] - 7.5e-101) < 1e-115,
+          "log_softmax [0, 1e308, -1e308, 1e-100] preserves tiny residual");
+  }
+}
+
 int main() {
   forward_tests();
   backward_tests();
+  log_softmax_edge_tests();
   if (failures == 0) std::printf("test_micro OK\n");
   return failures != 0;
 }

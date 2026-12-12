@@ -11220,6 +11220,214 @@ void emit_student_t_lpdf_vec_inline(Builder& b, const std::vector<ValueId>& args
   emit_stdlib_vec_checked_loop(b, spec);
 }
 
+// von_mises_check1(y, idx)
+void emit_von_mises_lpdf_check_0(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = inline_unary(b, (UnaryOp)10, args[0], 0u, 0u, 0u);
+  const ValueId v5 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v6 = b.cmp((CmpOp)4, v4, v5);
+  const ValueId v10 = b.constant_i32(1);
+  const ValueId v11 = b.cmp((CmpOp)5, args[0], args[0]);
+  const ValueId v15 = inline_cast(b, (CastOp)1, v11, 0u);
+  const ValueId v16 = b.select(v6, v10, v15);
+  const ValueId v18 = b.cmp((CmpOp)5, v16, v1);
+  b.if_else(
+      v18,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v26 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v26,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"von_mises_lpdf: Random variable[", "] is ", ", but must be finite!"}, {true, false}, {idx_val, args[0]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"von_mises_lpdf: Random variable is ", ", but must be finite!"}, {false}, {args[0]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// von_mises_check2(mu, idx)
+void emit_von_mises_lpdf_check_1(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = inline_unary(b, (UnaryOp)10, args[1], 0u, 0u, 0u);
+  const ValueId v5 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v6 = b.cmp((CmpOp)4, v4, v5);
+  const ValueId v10 = b.constant_i32(1);
+  const ValueId v11 = b.cmp((CmpOp)5, args[1], args[1]);
+  const ValueId v15 = inline_cast(b, (CastOp)1, v11, 0u);
+  const ValueId v16 = b.select(v6, v10, v15);
+  const ValueId v18 = b.cmp((CmpOp)5, v16, v1);
+  b.if_else(
+      v18,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v26 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v26,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"von_mises_lpdf: Location parameter[", "] is ", ", but must be finite!"}, {true, false}, {idx_val, args[1]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"von_mises_lpdf: Location parameter is ", ", but must be finite!"}, {false}, {args[1]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// von_mises_check3(kappa, idx)
+void emit_von_mises_lpdf_check_2(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = b.constant(0x0.0p+0);
+  const ValueId v5 = b.cmp((CmpOp)3, args[2], v4);
+  const ValueId v8 = inline_unary(b, (UnaryOp)28, v5, 0u, 0u, 0u);
+  b.if_else(
+      v8,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v19 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v19,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"von_mises_lpdf: Scale parameter[", "] is ", ", but must be nonnegative!"}, {true, false}, {idx_val, args[2]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"von_mises_lpdf: Scale parameter is ", ", but must be nonnegative!"}, {false}, {args[2]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+// von_mises_check4(kappa, idx)
+void emit_von_mises_lpdf_check_3(Builder& b, const std::vector<ValueId>& args,
+                          ValueId idx_val) {
+  (void)args;
+  (void)idx_val;
+  const ValueId v1 = b.constant_i32(0);
+  const ValueId v4 = inline_unary(b, (UnaryOp)10, args[2], 0u, 0u, 0u);
+  const ValueId v5 = b.constant(std::numeric_limits<double>::infinity());
+  const ValueId v6 = b.cmp((CmpOp)4, v4, v5);
+  const ValueId v10 = b.constant_i32(1);
+  const ValueId v11 = b.cmp((CmpOp)5, args[2], args[2]);
+  const ValueId v15 = inline_cast(b, (CastOp)1, v11, 0u);
+  const ValueId v16 = b.select(v6, v10, v15);
+  const ValueId v18 = b.cmp((CmpOp)5, v16, v1);
+  b.if_else(
+      v18,
+      [&]() -> std::vector<ValueId> {
+        const ValueId v26 = b.cmp((CmpOp)2, idx_val, v1);
+        b.if_else(
+            v26,
+            [&]() -> std::vector<ValueId> {
+              inline_reject(b, MessageError::Domain, {"von_mises_lpdf: Scale parameter[", "] is ", ", but must be finite!"}, {true, false}, {idx_val, args[2]});
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              return {};
+            });
+        inline_reject(b, MessageError::Domain, {"von_mises_lpdf: Scale parameter is ", ", but must be finite!"}, {false}, {args[2]});
+        return {};
+      },
+      [&]() -> std::vector<ValueId> {
+        return {};
+      });
+}
+ValueId emit_von_mises_lpdf_body(Builder& b, const std::vector<ValueId>& args,
+                         unsigned keep) {
+  (void)args;
+  switch (keep) {
+    case 1u: {
+      const ValueId v7 = inline_binary(b, (BinaryOp)1, args[1], args[0], 0u, 0u);
+      const ValueId v8 = inline_unary(b, (UnaryOp)6, v7, 0u, 0u, 0u);
+      const ValueId v9 = inline_binary(b, (BinaryOp)2, args[2], v8, 0u, 0u);
+      return v9;
+    }
+    case 5u: {
+      const ValueId v1 = b.constant_i32(0);
+      const ValueId v7 = inline_binary(b, (BinaryOp)1, args[1], args[0], 0u, 0u);
+      const ValueId v8 = inline_unary(b, (UnaryOp)6, v7, 0u, 0u, 0u);
+      const ValueId v11 = inline_scalar_binary(b, OP_LOG_MODIFIED_BESSEL_1, v1, args[2], kMayThrow);
+      const ValueId v12 = inline_unary(b, (UnaryOp)0, v11, 0u, 0u, 0u);
+      const ValueId v13_p = b.binary(BinaryOp::Mul, args[2], v8);
+      const ValueId v13 = b.binary(BinaryOp::Add, v13_p, v12);
+      return v13;
+    }
+    case 7u: {
+      const ValueId v1 = b.constant_i32(0);
+      const ValueId v7 = inline_binary(b, (BinaryOp)1, args[1], args[0], 0u, 0u);
+      const ValueId v8 = inline_unary(b, (UnaryOp)6, v7, 0u, 0u, 0u);
+      const ValueId v10 = b.constant(-0x1.d67f1c864beb5p+0);
+      const ValueId v11_p = b.binary(BinaryOp::Mul, args[2], v8);
+      const ValueId v11 = b.binary(BinaryOp::Add, v11_p, v10);
+      const ValueId v13 = inline_scalar_binary(b, OP_LOG_MODIFIED_BESSEL_1, v1, args[2], kMayThrow);
+      const ValueId v14 = inline_unary(b, (UnaryOp)0, v13, 0u, 0u, 0u);
+      const ValueId v15 = inline_binary(b, (BinaryOp)0, v11, v14, 0u, 0u);
+      return v15;
+    }
+    default:
+      return b.constant(0.0);
+  }
+}
+ValueId emit_von_mises_lpdf_inline(Builder& b, const std::vector<ValueId>& args,
+                          uint8_t active_mask, bool propto) {
+  static constexpr unsigned kTermArgs[3] = {0x7, 0x0, 0x4};
+  unsigned keep = 0;
+  for (int t = 0; t < 3; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  const ValueId idx0 = b.constant_i32(0);
+  emit_von_mises_lpdf_check_0(b, args, idx0);
+  emit_von_mises_lpdf_check_1(b, args, idx0);
+  emit_von_mises_lpdf_check_2(b, args, idx0);
+  emit_von_mises_lpdf_check_3(b, args, idx0);
+  if (keep == 0) return b.constant(0.0);
+  return emit_von_mises_lpdf_body(b, args, keep);
+}
+void emit_von_mises_lpdf_vec_inline(Builder& b, const std::vector<ValueId>& args,
+                            int64_t N, uint8_t active_mask, bool propto,
+                            uint8_t target_add_flags, uint32_t data_mask) {
+  static constexpr unsigned kTermArgs[3] = {0x7, 0x0, 0x4};
+  unsigned keep = 0;
+  for (int t = 0; t < 3; ++t)
+    if (!propto || (kTermArgs[t] & active_mask) != 0) keep |= 1u << t;
+  StdlibVecLoopSpec spec;
+  spec.args = &args;
+  spec.n_int = 0;
+  spec.N = N;
+  spec.data_mask = data_mask;
+  spec.target_add_flags = target_add_flags;
+  spec.checks.push_back({0x1u, 0, emit_von_mises_lpdf_check_0});
+  spec.checks.push_back({0x2u, 1, emit_von_mises_lpdf_check_1});
+  spec.checks.push_back({0x4u, 2, emit_von_mises_lpdf_check_2});
+  spec.checks.push_back({0x4u, 2, emit_von_mises_lpdf_check_3});
+  if (keep == 0) {
+    emit_stdlib_vec_checked_loop(b, spec);
+    return;
+  }
+  spec.emit_body = [keep](Builder& b, const std::vector<ValueId>& rargs) -> ValueId {
+    return emit_von_mises_lpdf_body(b, rargs, keep);
+  };
+  emit_stdlib_vec_checked_loop(b, spec);
+}
+
 // weibull_check1(y, idx)
 void emit_weibull_lpdf_check_0(Builder& b, const std::vector<ValueId>& args,
                           ValueId idx_val) {
@@ -11925,6 +12133,7 @@ bool has_stdlib_density_inline(uint16_t opcode) {
     case OP_STD_NORMAL_LPDF:
     case OP_STD_NORMAL_CDF:
     case OP_STUDENT_T_LPDF:
+    case OP_VON_MISES_LPDF:
     case OP_WEIBULL_LPDF:
     case OP_WEIBULL_LCCDF:
     case OP_YULE_SIMON_LPMF:
@@ -11983,6 +12192,7 @@ bool has_stdlib_density_vec_inline(uint16_t opcode) {
     case OP_SKEW_NORMAL_LPDF:
     case OP_STD_NORMAL_LPDF:
     case OP_STUDENT_T_LPDF:
+    case OP_VON_MISES_LPDF:
     case OP_WEIBULL_LPDF:
     case OP_WEIBULL_LCCDF:
     case OP_YULE_SIMON_LPMF:
@@ -12266,6 +12476,10 @@ ValueId emit_stdlib_density_inline(uint16_t opcode, Builder& b,
     case OP_STUDENT_T_LPDF:
       if (args.size() == 4)
         return emit_student_t_lpdf_inline(b, args, active_mask, propto);
+      break;
+    case OP_VON_MISES_LPDF:
+      if (args.size() == 3)
+        return emit_von_mises_lpdf_inline(b, args, active_mask, propto);
       break;
     case OP_WEIBULL_LPDF:
       if (args.size() == 3)
@@ -12616,6 +12830,13 @@ bool emit_stdlib_density_vec_inline(uint16_t opcode, Builder& b,
     case OP_STUDENT_T_LPDF:
       if (args.size() == 4) {
         emit_student_t_lpdf_vec_inline(b, args, N, active_mask, propto,
+                                      target_add_flags, data_mask);
+        return true;
+      }
+      break;
+    case OP_VON_MISES_LPDF:
+      if (args.size() == 3) {
+        emit_von_mises_lpdf_vec_inline(b, args, N, active_mask, propto,
                                       target_add_flags, data_mask);
         return true;
       }

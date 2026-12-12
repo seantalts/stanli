@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 
 namespace stanli {
 namespace ir {

@@ -37,9 +37,9 @@ stanli_rapidjson::Document parse(const std::string& text) {
 bool has(const std::string& text, const char* pattern) {
   return text.find(pattern) != std::string::npos;
 }
-// A program of two parameters that returns their log_softmax through one
-// kernel call. Without `registered_backward` the site keeps the registered
-// forward but not its backward.
+// A program of two parameters that calls a nested-tape kernel
+// (OP_HYPERGEOMETRIC_1F0). Without `registered_backward` the site keeps the
+// registered forward but not its backward.
 stanli::ModelProgram softmax_program(bool registered_backward) {
   using namespace stanli;
   ensure_kernels_registered();
@@ -48,13 +48,14 @@ stanli::ModelProgram softmax_program(bool registered_backward) {
   const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
   const ir::ValueId x = b.param(ir::Type::vec(2), true, true);
   ir::KernelSite site;
-  if (!ir::bind_kernel_site(OP_LOG_SOFTMAX, 0, {2}, 2, {}, nullptr, &site))
+  if (!ir::bind_kernel_site(OP_HYPERGEOMETRIC_1F0, 0, {2, 2}, 2, {}, nullptr,
+                            &site))
     std::abort();
   // Metadata belongs to the registered function; a different retained
   // function pointer must not borrow its classification.
   if (!registered_backward) site.backward = nullptr;
   const std::vector<ir::ValueId> y =
-      b.call_kernel(b.add_site(std::move(site)), {x}, {ir::Type::vec(2)});
+      b.call_kernel(b.add_site(std::move(site)), {x, x}, {ir::Type::vec(2)});
   b.set_results(y);
   auto p = ir::make_program(m, fn, true, false);
   p->kind = ir::ProgramKind::Function;

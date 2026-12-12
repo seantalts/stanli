@@ -450,12 +450,18 @@ ValueId emit_random_unary(Builder& b, Rng& rng, ValueId x) {
   // domains) so unread ops cannot produce 0 * NaN on smooth interior points.
   if (op == UnaryOp::Log || op == UnaryOp::Sqrt || op == UnaryOp::Lgamma ||
       op == UnaryOp::Digamma) {
-    ValueId pos = b.unary(UnaryOp::Log1pExp, x);
+    ValueId base = (op == UnaryOp::Lgamma) ? b.unary(UnaryOp::Tanh, x) : x;
+    ValueId pos = b.unary(UnaryOp::Log1pExp, base);
     return b.unary(
         op, b.binary(BinaryOp::Add, pos,
                      b.module().type(x).rank == 0
                          ? b.constant(0.25)
                          : b.broadcast(b.constant(0.25), b.module().type(x))));
+  } else if (op == UnaryOp::Exp || op == UnaryOp::Expm1 ||
+             op == UnaryOp::Square) {
+    // Keep deep DAG chains from overflowing unread ops to +inf at smooth
+    // interior points (where 0 * inf = NaN in AD while FD only sees target).
+    return b.unary(op, b.unary(UnaryOp::Tanh, x));
   } else if (op == UnaryOp::Log1p) {
     ValueId pos = b.unary(UnaryOp::InvLogit, x);
     return b.unary(op, pos);
@@ -477,16 +483,19 @@ ValueId emit_random_binary(Builder& b, Rng& rng, ValueId a, ValueId c) {
   };
   const BinaryOp op =
       kOps[rng.uniform_int(0, static_cast<int64_t>(std::size(kOps)) - 1)];
-  if (op == BinaryOp::Div && rng.coin(0.75)) {
-    // Keep denominator away from 0 at smooth points.
+  if (op == BinaryOp::Div) {
+    // Keep denominator away from 0 at smooth points so unread Div ops
+    // (pinned by mark_unread_ops) do not poison AD with 0/0 = NaN while FD
+    // sees a smooth target.
     const Type t = b.module().type(c);
     ValueId one =
         t.rank == 0 ? b.constant(1.0) : b.broadcast(b.constant(1.0), t);
     c = b.binary(BinaryOp::Add, b.unary(UnaryOp::Square, c), one);
   } else if (op == BinaryOp::Pow) {
     const Type t = b.module().type(a);
-    // Keep base positive at smooth points; sometimes use small integer exponent
-    // to exercise pass_lower_pow_int.
+    // Keep base positive and exponent bounded at smooth points so unread Pow
+    // ops do not overflow to +inf and poison AD with 0 * inf = NaN; sometimes
+    // use a small integer exponent to exercise pass_lower_pow_int.
     ValueId half =
         t.rank == 0 ? b.constant(0.5) : b.broadcast(b.constant(0.5), t);
     a = b.binary(BinaryOp::Add, b.unary(UnaryOp::Log1pExp, a), half);
@@ -494,7 +503,7 @@ ValueId emit_random_binary(Builder& b, Rng& rng, ValueId a, ValueId c) {
       const double exp_k = static_cast<double>(rng.uniform_int(0, 5));
       std::vector<double> ev(static_cast<size_t>(t.dims[0]), exp_k);
       c = b.constant_vec(ev);
-    } else if (rng.coin(0.7)) {
+    } else {
       ValueId k =
           t.rank == 0 ? b.constant(0.5) : b.broadcast(b.constant(0.5), t);
       c = b.binary(BinaryOp::Mul, b.unary(UnaryOp::Tanh, c), k);

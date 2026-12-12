@@ -106,6 +106,156 @@ inline void softmax_rule(int64_t n, const double* p, const double* out_adj,
     in_adj[k * stride] += p[k * stride] * (out_adj[k * stride] - d);
 }
 
+// rev/fun/log_softmax.hpp for a Matrix<var> argument:
+// in_adj += out_adj - sum(out_adj) * exp(out).
+// Uses power-of-2 scaled Neumaier compensated summation for sum(out_adj) so
+// large cancelling seeds (e.g. [1e308, 1e308, -1e308, -1e308] or
+// [1e16, 1, -1e16, 1]) neither overflow nor lose cancellation precision.
+// Elements sit `stride` apart.
+inline void log_softmax_rule(int64_t n, const double* out,
+                             const double* out_adj, double* in_adj,
+                             int64_t stride = 1) {
+  if (n == 0) return;
+  double max_abs = 0.0;
+  bool all_finite = true;
+  for (int64_t k = 0; k < n; ++k) {
+    const double v = out_adj[k * stride];
+    if (!std::isfinite(v)) {
+      all_finite = false;
+      break;
+    }
+    const double a = std::fabs(v);
+    if (a > max_abs) max_abs = a;
+  }
+  if (!all_finite || max_abs == 0.0) {
+    double s = out_adj[0];
+    for (int64_t k = 1; k < n; ++k) s += out_adj[k * stride];
+    for (int64_t k = 0; k < n; ++k)
+      in_adj[k * stride] += out_adj[k * stride] - s * std::exp(out[k * stride]);
+    return;
+  }
+  int exp = 0;
+  (void)std::frexp(max_abs, &exp);
+  const double split = exp > -512 ? std::ldexp(1.0, exp - 512) : 0.0;
+  double big_sum = 0.0;
+  double big_comp = 0.0;
+  double small_sum = 0.0;
+  double small_comp = 0.0;
+  auto neumaier_add = [](double& sum, double& comp, double v) {
+    const double t = sum + v;
+    if (std::fabs(sum) >= std::fabs(v))
+      comp += (sum - t) + v;
+    else
+      comp += (v - t) + sum;
+    sum = t;
+  };
+  for (int64_t k = 0; k < n; ++k) {
+    const double raw = out_adj[k * stride];
+    if (std::fabs(raw) >= split) {
+      neumaier_add(big_sum, big_comp, std::ldexp(raw, -exp));
+    } else {
+      neumaier_add(small_sum, small_comp, raw);
+    }
+  }
+  const double s_big = big_sum + big_comp;
+  const double s_small = small_sum + small_comp;
+  for (int64_t k = 0; k < n; ++k) {
+    const double p = std::exp(out[k * stride]);
+    const double prod = std::ldexp(s_big * p, exp) + s_small * p;
+    in_adj[k * stride] += out_adj[k * stride] - prod;
+  }
+}
+
+// Shifted log(I_0(z)) - z for z >= 7.75, matching Stan Math's
+// log_modified_bessel_first_kind(0, z) polynomial coefficients without adding
+// and subtracting z (avoiding catastrophic cancellation for large z).
+inline double log_bessel_i0_minus_z(double z) {
+  const double inv_z = 1.0 / z;
+  double p = 0.0;
+  if (z < 500.0) {
+    static constexpr double P[22] = {
+        3.98942280401425088e-01,  4.98677850604961985e-02,
+        2.80506233928312623e-02,  2.92211225166047873e-02,
+        4.44207299493659561e-02,  1.30970574605856719e-01,
+        -3.35052280231727022e+00, 2.33025711583514727e+02,
+        -1.13366350697172355e+04, 4.24057674317867331e+05,
+        -1.23157028595698731e+07, 2.80231938155267516e+08,
+        -5.01883999713777929e+09, 7.08029243015109113e+10,
+        -7.84261082124811106e+11, 6.76825737854096565e+12,
+        -4.49034849696138065e+13, 2.24155239966958995e+14,
+        -8.13426467865659318e+14, 2.02391097391687777e+15,
+        -3.08675715295370878e+15, 2.17587543863819074e+15};
+    p = P[21];
+    for (int i = 20; i >= 0; --i) p = p * inv_z + P[i];
+  } else {
+    static constexpr double P[5] = {
+        3.98942280401432905e-01, 4.98677850491434560e-02,
+        2.80506308916506102e-02, 2.92179096853915176e-02,
+        4.53371208762579442e-02};
+    p = P[4];
+    for (int i = 3; i >= 0; --i) p = p * inv_z + P[i];
+  }
+  return std::log(p) - 0.5 * std::log(z);
+}
+
+// 1 - d/dz log(I_0(z)) = 1 - I_1(z)/I_0(z) for z >= 0, evaluated directly
+// from Stan Math's asymptotic polynomial for z >= 7.75 to avoid cancellation
+// in log(I_1(z)) - log(I_0(z)) and in 1 - I_1(z)/I_0(z).
+inline double one_minus_log_bessel_i0_deriv(double z) {
+  if (z == 0.0) return 1.0;
+  if (z < 7.75) {
+    return 1.0 - std::exp(stan::math::log_modified_bessel_first_kind(1.0, z) -
+                          stan::math::log_modified_bessel_first_kind(0.0, z));
+  }
+  const double inv_z = 1.0 / z;
+  double p = 0.0;
+  double dp = 0.0;
+  if (z < 500.0) {
+    static constexpr double P[22] = {
+        3.98942280401425088e-01,  4.98677850604961985e-02,
+        2.80506233928312623e-02,  2.92211225166047873e-02,
+        4.44207299493659561e-02,  1.30970574605856719e-01,
+        -3.35052280231727022e+00, 2.33025711583514727e+02,
+        -1.13366350697172355e+04, 4.24057674317867331e+05,
+        -1.23157028595698731e+07, 2.80231938155267516e+08,
+        -5.01883999713777929e+09, 7.08029243015109113e+10,
+        -7.84261082124811106e+11, 6.76825737854096565e+12,
+        -4.49034849696138065e+13, 2.24155239966958995e+14,
+        -8.13426467865659318e+14, 2.02391097391687777e+15,
+        -3.08675715295370878e+15, 2.17587543863819074e+15};
+    p = P[21];
+    dp = 21.0 * P[21];
+    for (int i = 20; i >= 1; --i) {
+      p = p * inv_z + P[i];
+      dp = dp * inv_z + static_cast<double>(i) * P[i];
+    }
+    p = p * inv_z + P[0];
+  } else {
+    static constexpr double P[5] = {
+        3.98942280401432905e-01, 4.98677850491434560e-02,
+        2.80506308916506102e-02, 2.92179096853915176e-02,
+        4.53371208762579442e-02};
+    p = P[4];
+    dp = 4.0 * P[4];
+    for (int i = 3; i >= 1; --i) {
+      p = p * inv_z + P[i];
+      dp = dp * inv_z + static_cast<double>(i) * P[i];
+    }
+    p = p * inv_z + P[0];
+  }
+  return 0.5 * inv_z + (inv_z * inv_z) * (dp / p);
+}
+
+// d/dz log(I_0(z)) = I_1(z)/I_0(z) for z >= 0.
+inline double log_bessel_i0_deriv(double z) {
+  if (z == 0.0) return 0.0;
+  if (z < 7.75) {
+    return std::exp(stan::math::log_modified_bessel_first_kind(1.0, z) -
+                    stan::math::log_modified_bessel_first_kind(0.0, z));
+  }
+  return 1.0 - one_minus_log_bessel_i0_deriv(z);
+}
+
 inline void lse2_rule(double t, double va, double vb, double& adj_a,
                       double& adj_b) {
   adj_a += t * stan::math::inv_logit(va - vb);

@@ -380,6 +380,8 @@ def value_op(op, V):
             return f"const double v{o} = stan::math::lbeta({V(ins[0])}, {V(ins[1])});"
         if op["opc"] == "OP_LCHOOSE":
             return f"const double v{o} = stan::math::binomial_coefficient_log({V(ins[0])}, {V(ins[1])});"
+        if op["opc"] == "OP_LOG_MODIFIED_BESSEL_1":
+            return f"const double v{o} = stan::math::log_modified_bessel_first_kind({V(ins[0])}, {V(ins[1])});"
     return None
 
 
@@ -795,6 +797,13 @@ def emit_bwd_ops(el, V, prog):
                     f"{cell(da)} += {cell(dy)} * (stdlib_digamma({V(a_)} + 1.0) - d_ab_{dy}); "
                     f"{cell(db)} += {cell(dy)} * (d_ab_{dy} - stdlib_digamma({V(b_)} + 1.0)); }}")
                 continue
+            if op["opc"] == "OP_LOG_MODIFIED_BESSEL_1":
+                if V(a_) != "0x0.0p+0":
+                    die(f"{el['name']}: OP_LOG_MODIFIED_BESSEL_1 pullback only supports order 0")
+                grad.append(
+                    f"if ({cell(dy)} != 0.0) {{ "
+                    f"{cell(db)} += {cell(dy)} * stanli::log_bessel_i0_deriv({V(b_)}); }}")
+                continue
             die(f"{el['name']}: unsupported pullback CallKernel {op['opc']}")
         if k != "AdjAccum":
             die(f"{el['name']}: unsupported pullback op {k}")
@@ -1089,7 +1098,8 @@ def emit_inline_block(ops, argat, prog, fam, ind, sink, outer_used=None,
             sink.append(
                 f"{ind}const ValueId v{o} = b.select({V(ins[0])}, {V(ins[1])}, "
                 f"{V(ins[2])});")
-        elif k == "CallKernel" and op["sub"] == 0 and op["opc"] in ("OP_LBETA", "OP_LCHOOSE"):
+        elif k == "CallKernel" and op["sub"] == 0 and op["opc"] in (
+                "OP_LBETA", "OP_LCHOOSE", "OP_LOG_MODIFIED_BESSEL_1"):
             sink.append(
                 f"{ind}const ValueId v{o} = inline_scalar_binary(b, {op['opc']}, "
                 f"{V(ins[0])}, {V(ins[1])}, {may_throw});")

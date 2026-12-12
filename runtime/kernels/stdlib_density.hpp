@@ -21,6 +21,7 @@
 #ifndef STANLI_KERNELS_STDLIB_DENSITY_HPP
 #define STANLI_KERNELS_STDLIB_DENSITY_HPP
 
+#include <stanli/adjoint_rules.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/message.hpp>
@@ -432,7 +433,29 @@ namespace wasm_math {
 [[gnu::noinline]] inline void block_log1m_unchecked(const double* in,
                                                     double* out,
                                                     int nb) noexcept {
-#if defined(__x86_64__) && !defined(__AVX2__)
+#if defined(__wasm_simd128__)
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const bool ok = (x >= -1.0) & (x < 1.0);
+    special |= ok ? 0 : 1;
+    const double xs = ok ? x : 0.0;
+    const bool use_log = xs > 0.25;
+    const double r_small = wasm_math::log1p_unit(use_log ? 0.0 : -xs);
+    const double u1 = use_log ? (1.0 - xs) : 1.0;
+    const double c = use_log ? ((1.0 - u1) - xs) : 0.0;
+    const double r_large = wasm_math::log_normal(u1) + c / u1;
+    const double r = use_log ? r_large : r_small;
+    out[i] = (x == 0.0) ? -x : r;
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double x = in[i];
+      if (!(x >= -1.0 && x < 1.0)) out[i] = std::log1p(-x);
+    }
+  }
+#elif defined(__x86_64__) && !defined(__AVX2__)
   for (int i = 0; i < nb; ++i) out[i] = std::log1p(-in[i]);
 #else
   alignas(64) double neg[kB];
