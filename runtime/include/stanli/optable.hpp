@@ -1040,7 +1040,8 @@ inline double erfc_slope(double x) {
   X(OP_FUSED_GLM_GATHER)           \
   X(OP_SPECIAL_ELEMENTWISE)        \
   X(OP_SLIDING_SUM)                \
-  X(OP_POW_INT)
+  X(OP_POW_INT)                    \
+  X(OP_PAR_FOR)
 
 // The large-size forms of dense kernels, which call the system BLAS and
 // LAPACK in a STANLI_ACCELERATE build (stanli/dense_blas.hpp). Only
@@ -1324,6 +1325,7 @@ constexpr bool is_effectful_op(uint16_t opcode) {
     case OP_PRINT:
     case OP_REJECT:
     case OP_REDUCE_SUM:
+    case OP_PAR_FOR:
       return true;
     default:
       return false;

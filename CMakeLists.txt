@@ -714,6 +714,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/sparse_factor.cpp
   runtime/src/laplace.cpp
   runtime/src/reduce_sum.cpp
+  runtime/src/parfor_loop.cpp
   runtime/src/stanlir_parfor.cpp
   runtime/src/row_kernel.cpp
   runtime/src/blas_threads.cpp
@@ -1907,12 +1908,13 @@ set(STANLI_TESTS
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
   test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_fuzzer
   test_stanlir_background_jit
   test_stanlir_reroll test_stanlir_profile
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_udf_activity
-  test_reduce_sum test_row_kernel
+  test_reduce_sum test_row_kernel test_parfor_loops
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
   test_init_interp test_constrain_structured test_csr_times_vector
   test_hmm_marginal
@@ -1930,6 +1932,7 @@ endif()
 add_test(NAME test_stanlir_stage COMMAND test_stanlir_stage
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
+stanli_add_test(test_rapidjson_ns SOURCES tests/test_rapidjson_ns_stock.cpp)
 stanli_add_test(test_micro)
 stanli_add_test(test_stdlib_density SOURCES
   tests/test_stdlib_density_part1.cpp tests/test_stdlib_density_part2.cpp
@@ -2571,7 +2574,7 @@ set(STANLI_TSAN_THREADED_TESTS
   test_capi test_pool test_multichain
   test_wa_parallel test_wa_parallel_switches test_wa_parallel_abi
   test_bridgestan test_stanlir_background_jit
-  test_row_kernel test_reduce_sum test_stanlir_fuse_glm
+  test_row_kernel test_parfor_loops test_reduce_sum test_stanlir_fuse_glm
   test_jit_unload)
 foreach(_stanli_tsan_test IN LISTS STANLI_TSAN_THREADED_TESTS)
   if(TEST ${_stanli_tsan_test})
@@ -2602,9 +2605,9 @@ endforeach()
 # without running the heavy Stan Math density-oracle shards or full corpus.
 set(STANLI_SAN_PR_TESTS
   test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
-  test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_lower test_stanlir_fuse_glm test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
-  test_stanli_jit test_row_kernel test_reduce_sum
+  test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
   test_wa_parallel)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
@@ -2622,7 +2625,7 @@ set(_stanli_tsan_targets)
 foreach(_stanli_target
         test_capi test_pool test_multichain
         test_wa_parallel test_wa_parallel_abi test_bridgestan
-        test_stanlir_background_jit test_row_kernel test_reduce_sum
+        test_stanlir_background_jit test_row_kernel test_parfor_loops test_reduce_sum
         test_stanlir_fuse_glm test_jit_unload)
   if(TARGET ${_stanli_target})
     list(APPEND _stanli_tsan_targets ${_stanli_target})

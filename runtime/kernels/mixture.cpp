@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -345,6 +346,37 @@ void log_mix_fwd(KernelCtx& ctx) {
 void special_ew_fwd(KernelCtx& ctx) {
   const uint32_t id = (uint32_t)ctx.idata[0];
   const int64_t n = ctx.out.len;
+  if (id == STANLI_JIT_SPECIAL_LOG_MIX && ctx.n_in == 3 && n > 0) {
+    const double* a_ptr = ctx.in[0].data;
+    const double* b_ptr = ctx.in[1].data;
+    const double* c_ptr = ctx.in[2].data;
+    const int64_t a_len = ctx.in[0].len;
+    const int64_t b_len = ctx.in[1].len;
+    const int64_t c_len = ctx.in[2].len;
+    bool has_cached = false;
+    uint64_t prev_theta_bits = 0;
+    double log_t = 0.0;
+    double log1m_t = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+      const double theta = a_len == 1 ? a_ptr[0] : a_ptr[i];
+      const double b = b_len == 1 ? b_ptr[0] : b_ptr[i];
+      const double c = c_len == 1 ? c_ptr[0] : c_ptr[i];
+      if (std::isnan(b) || std::isnan(c) || !(theta >= 0.0 && theta <= 1.0)) {
+        ctx.out.data[i] = stan::math::log_mix(theta, b, c);
+      } else {
+        uint64_t theta_bits = 0;
+        std::memcpy(&theta_bits, &theta, sizeof(theta_bits));
+        if (!has_cached || theta_bits != prev_theta_bits) {
+          has_cached = true;
+          prev_theta_bits = theta_bits;
+          log_t = std::log(theta);
+          log1m_t = stan::math::log1m(theta);
+        }
+        ctx.out.data[i] = stan::math::log_sum_exp(log_t + b, log1m_t + c);
+      }
+    }
+    return;
+  }
   const auto at = [&](int k, int64_t i) {
     return k < ctx.n_in ? ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i] : 0.0;
   };
@@ -355,6 +387,62 @@ void special_ew_fwd(KernelCtx& ctx) {
 void special_ew_bwd(KernelCtx& ctx) {
   const uint32_t id = (uint32_t)ctx.idata[0];
   const int64_t n = ctx.out.len;
+  if (id == STANLI_JIT_SPECIAL_LOG_MIX && ctx.n_in == 3 && ctx.in[0].len == 1 &&
+      n > 0) {
+    const double* out_adj = ctx.out_adj_vec.data;
+    double* a_adj = ctx.in_adj[0].data;
+    double* b_adj = ctx.in_adj[1].data;
+    double* c_adj = ctx.in_adj[2].data;
+    const int64_t b_adj_len = ctx.in_adj[1].len;
+    const int64_t c_adj_len = ctx.in_adj[2].len;
+    auto overlaps = [](const double* p1, int64_t l1, const double* p2,
+                       int64_t l2) {
+      if (!p1 || !p2 || l1 <= 0 || l2 <= 0) return false;
+      return p1 < p2 + l2 && p2 < p1 + l1;
+    };
+    if (!overlaps(a_adj, 1, out_adj, n) &&
+        !overlaps(b_adj, b_adj_len, out_adj, n) &&
+        !overlaps(c_adj, c_adj_len, out_adj, n) &&
+        !overlaps(a_adj, 1, b_adj, b_adj_len) &&
+        !overlaps(a_adj, 1, c_adj, c_adj_len) &&
+        !overlaps(b_adj, b_adj_len, c_adj, c_adj_len)) {
+      const double theta = ctx.in[0].data[0];
+      const double* b_ptr = ctx.in[1].data;
+      const double* c_ptr = ctx.in[2].data;
+      const int64_t b_len = ctx.in[1].len;
+      const int64_t c_len = ctx.in[2].len;
+      const bool b_scalar = ctx.in_adj[1].len == 1;
+      const bool c_scalar = ctx.in_adj[2].len == 1;
+      double acc_a = a_adj ? *a_adj : 0.0;
+      double acc_b = (b_adj && b_scalar) ? *b_adj : 0.0;
+      double acc_c = (c_adj && c_scalar) ? *c_adj : 0.0;
+      for (int64_t i = 0; i < n; ++i) {
+        const double b = b_len == 1 ? b_ptr[0] : b_ptr[i];
+        const double c = c_len == 1 ? c_ptr[0] : c_ptr[i];
+        double adj[3] = {acc_a, b_adj ? (b_scalar ? acc_b : b_adj[i]) : 0.0,
+                         c_adj ? (c_scalar ? acc_c : c_adj[i]) : 0.0};
+        ir::special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, theta, b, c,
+                             ctx.out.data[i], ctx.out_adj_vec.data[i], adj);
+        acc_a = adj[0];
+        if (b_adj) {
+          if (b_scalar)
+            acc_b = adj[1];
+          else
+            b_adj[i] = adj[1];
+        }
+        if (c_adj) {
+          if (c_scalar)
+            acc_c = adj[2];
+          else
+            c_adj[i] = adj[2];
+        }
+      }
+      if (a_adj) *a_adj = acc_a;
+      if (b_adj && b_scalar) *b_adj = acc_b;
+      if (c_adj && c_scalar) *c_adj = acc_c;
+      return;
+    }
+  }
   const auto at = [&](int k, int64_t i) {
     return k < ctx.n_in ? ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i] : 0.0;
   };

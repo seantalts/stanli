@@ -268,6 +268,7 @@ void register_mixture_kernels();
 void register_message_kernels();
 void register_rng_kernel();
 void register_reduce_sum_kernel();
+void register_parfor_loop_kernel();
 
 static void register_all_kernels() {
   register_elementwise_kernels();
@@ -289,6 +290,7 @@ static void register_all_kernels() {
   register_scalar_unary_ad_kernels();
   register_mixture_kernels();
   register_reduce_sum_kernel();
+  register_parfor_loop_kernel();
 }
 
 // A built-in opcode registered twice is a build defect. The registration

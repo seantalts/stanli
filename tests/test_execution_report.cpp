@@ -28,8 +28,8 @@ std::string slurp(const char* name) {
   s << f.rdbuf();
   return s.str();
 }
-rapidjson::Document parse(const std::string& text) {
-  rapidjson::Document d;
+stanli_rapidjson::Document parse(const std::string& text) {
+  stanli_rapidjson::Document d;
   d.Parse(text.c_str());
   if (d.HasParseError()) throw std::runtime_error("invalid report JSON");
   return d;

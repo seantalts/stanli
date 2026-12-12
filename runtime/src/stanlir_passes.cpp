@@ -746,7 +746,7 @@ bool pure_subtree(const Module& m, const Op& op, bool allow_throw) {
     for (OpId oi : m.region(op, k).ops) {
       const Op x = m.op(oi);
       if (x.kind == OpKind::Yield) continue;
-      if (!allow_throw && (x.flags & kMayThrow)) return false;
+      if (!allow_throw && (x.flags & (kMayThrow | kKeepUnread))) return false;
       if (is_control(x.kind)) {
         if (x.kind == OpKind::For && (x.law & (kForReverse | kLoopPushTrip)))
           return false;
@@ -819,6 +819,62 @@ bool gather_indices_in_range(const Module& m, const FnInfo& I, const Op& op) {
 // Constants (const_data) explicitly reject NaN so NaN literals never clear
 // domain checks, and BinaryOp::Div requires a strictly-signed denominator
 // (strict=true) to exclude both +0.0 and -0.0.
+// True when every non-NaN evaluation of `v` is finite (never +-Inf), so
+// multiplying `v` by 0.0 cannot produce 0 * Inf = NaN.
+bool value_never_inf(const Module& m, const FnInfo& I, ValueId v,
+                     int depth = 0) {
+  if (depth > 6) return false;
+  if (const double* p = const_data(m, I, v)) {
+    const int64_t n = len(m, v);
+    for (int64_t k = 0; k < n; ++k)
+      if (!std::isfinite(p[k])) return false;
+    return true;
+  }
+  const OpId d = I.def(v);
+  if (!d.valid()) return false;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Unary && op.n_in == 1) {
+    switch ((UnaryOp)op.sub) {
+      case UnaryOp::InvLogit:
+      case UnaryOp::Tanh:
+      case UnaryOp::Erf:
+      case UnaryOp::Erfc:
+      case UnaryOp::Sin:
+      case UnaryOp::Cos:
+        return true;
+      case UnaryOp::Table:
+        return op.aux == OP_PHI_APPROX || op.aux == OP_PHI;
+      case UnaryOp::Neg:
+      case UnaryOp::Fabs:
+        return value_never_inf(m, I, m.in(op, 0), depth + 1);
+      default:
+        return false;
+    }
+  }
+  if (op.kind == OpKind::CallKernel && op.aux < m.sites.size()) {
+    switch (m.sites[op.aux].opcode) {
+      case OP_INV_LOGIT:
+      case OP_TANHV:
+      case OP_PHI_APPROX:
+      case OP_PHI:
+        return true;
+      default:
+        return false;
+    }
+  }
+  if ((op.kind == OpKind::Extract && op.n_in >= 2) ||
+      (op.kind == OpKind::Gather && op.n_in >= 2) ||
+      (op.kind == OpKind::Broadcast && op.n_in == 1) ||
+      (op.kind == OpKind::Copy && op.n_in == 1)) {
+    return value_never_inf(m, I, m.in(op, 0), depth + 1);
+  }
+  if (op.kind == OpKind::Select && op.n_in == 3) {
+    return value_never_inf(m, I, m.in(op, 1), depth + 1) &&
+           value_never_inf(m, I, m.in(op, 2), depth + 1);
+  }
+  return false;
+}
+
 bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
                     bool is_lower, double bound, bool strict = false,
                     int depth = 0);
@@ -1060,6 +1116,12 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       case UnaryOp::Neg:
         return prove_bound_at(m, I, at_oi, a, !is_lower, -bound, strict,
                               depth + 1);
+      case UnaryOp::Table:
+        if (op.aux == OP_PHI_APPROX || op.aux == OP_PHI) {
+          return (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||
+                 (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
+        }
+        return false;
       default:
         return false;
     }
@@ -1129,7 +1191,8 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
     }
     if (match_mul_op(m, op, v, &a, &b)) {
       // Never strict > 0.0 due to underflow/zero.
-      if (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) {
+      if (is_lower && (strict ? bound < 0.0 : bound <= 0.0) &&
+          value_never_inf(m, I, a) && value_never_inf(m, I, b)) {
         if ((prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
              prove_bound_at(m, I, at_oi, b, true, 0.0, false, depth + 1)) ||
             (prove_bound_at(m, I, at_oi, a, false, 0.0, false, depth + 1) &&
@@ -1146,6 +1209,23 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       }
       return false;
     }
+  }
+  if (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::Fma &&
+      op.n_in == 3 && (op.aux & (kFmaNegProduct | kFmaNegAddend)) == 0) {
+    // a * b + c with a, b same sign (so a * b >= 0), no 0 * Inf = NaN, and
+    // c >= bound (or >).
+    const ValueId a = m.in(op, 0), b = m.in(op, 1), c = m.in(op, 2);
+    if (is_lower && value_never_inf(m, I, a) && value_never_inf(m, I, b)) {
+      const bool ab_nonneg =
+          (prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1) &&
+           prove_bound_at(m, I, at_oi, b, true, 0.0, false, depth + 1)) ||
+          (prove_bound_at(m, I, at_oi, a, false, 0.0, false, depth + 1) &&
+           prove_bound_at(m, I, at_oi, b, false, 0.0, false, depth + 1));
+      if (ab_nonneg &&
+          prove_bound_at(m, I, at_oi, c, true, bound, strict, depth + 1))
+        return true;
+    }
+    return false;
   }
   if (op.kind == OpKind::Binary && op.n_in == 2) {
     const ValueId a = m.in(op, 0), b = m.in(op, 1);
@@ -2271,7 +2351,7 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
       }
       case OpKind::Binary: {
         const BinaryOp b = (BinaryOp)op.sub;
-        if (!(op.flags & kMayThrow)) break;
+        if (!(op.flags & kMayThrow) || (op.flags & kKeepUnread)) break;
         if (b == BinaryOp::Lbeta) {
           if (op.n_in == 2 &&
               prove_bound_at(m, I, oi, m.in(op, 0), /*is_lower=*/true, 0.0,
@@ -2296,7 +2376,8 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
       }
       case OpKind::Cast: {
         // ToI32 of an I1 (0 or 1) is never NaN or out of range.
-        if (!(op.flags & kMayThrow) || (CastOp)op.sub != CastOp::ToI32 ||
+        if (!(op.flags & kMayThrow) || (op.flags & kKeepUnread) ||
+            (CastOp)op.sub != CastOp::ToI32 ||
             m.type(m.in(op, 0)).elem != Elem::I1)
           break;
         m.clear_op_flags(oi, kMayThrow);
@@ -2307,13 +2388,16 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
         const auto uop = (UnaryOp)op.sub;
         if (op.n_in != 1) break;
         const ValueId x = m.in(op, 0);
+        const bool keep_unread = (op.flags & kKeepUnread) != 0;
         if (uop == UnaryOp::Log1p &&
-            ((op.flags & kMayThrow) || op.aux == kLog1pChecked) &&
+            (((op.flags & kMayThrow) && !keep_unread) ||
+             op.aux == kLog1pChecked) &&
             prove_bound_at(m, I, oi, x, /*is_lower=*/true, -1.0)) {
-          m.clear_op_flags(oi, kMayThrow);
+          if (!keep_unread) m.clear_op_flags(oi, kMayThrow);
           if (op.aux == kLog1pChecked) m.set_op_aux(oi, 0);
           ++changed;
         } else if (uop == UnaryOp::Log1m && (op.flags & kMayThrow) &&
+                   !keep_unread &&
                    prove_bound_at(m, I, oi, x, /*is_lower=*/false, 1.0)) {
           m.clear_op_flags(oi, kMayThrow);
           ++changed;
@@ -4273,7 +4357,7 @@ class Licm {
   bool can_hoist(OpId li, const Op& op,
                  const std::unordered_set<uint32_t>& inside, bool barrier,
                  bool reject_barrier) const {
-    bool throws = (op.flags & kMayThrow) != 0;
+    bool throws = (op.flags & (kMayThrow | kKeepUnread)) != 0;
     // stan::math::lbeta always throws on negative inputs even after
     // prove_no_throw clears kMayThrow using an in-loop guard. Do not hoist
     // Lbeta past a barrier (an in-loop guard or a potentially empty loop)
@@ -4342,7 +4426,7 @@ class Licm {
 // Dead code, control folding and loop-carried values
 
 bool dce_root(const Op& op) {
-  if (op.flags & (kEffect | kMayThrow)) return true;
+  if (op.flags & (kEffect | kMayThrow | kKeepUnread)) return true;
   if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) return true;
   if (op.kind == OpKind::For && (op.law & kLoopPushTrip)) return true;
   if (op.kind == OpKind::While && (op.law & kLoopPushTrip)) return true;
@@ -17518,6 +17602,20 @@ struct ScopedStdlibVecOut {
 
 }  // namespace
 
+bool is_lgamma_discrete_lpmf(uint16_t opcode) {
+  switch (opcode) {
+    case OP_POISSON_LPMF:
+    case OP_POISSON_LOG_LPMF:
+    case OP_BINOMIAL_LPMF:
+    case OP_BINOMIAL_LOGIT_LPMF:
+    case OP_NEG_BINOMIAL_2_LPMF:
+    case OP_NEG_BINOMIAL_2_LOG_LPMF:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool stdlib_vec_inline_graduated(uint16_t opcode) {
   switch (opcode) {
     case OP_BERNOULLI_LPMF:
@@ -17717,7 +17815,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
     for (size_t i = 0; i < orig_ops.size(); ++i) {
       const Op op = m.op(orig_ops[i]);
       if (op.n_regions > 0) continue;
-      const int64_t N = classify_call(op, /*allow_vec=*/true);
+      const int64_t N = classify_call(op, /*allow_vec=*/opt.inline_vec_stdlib);
       if (N <= 1) continue;
       const ValueId old_out = m.out(op, 0);
       if (old_out.v >= I.uses.size() || I.uses[old_out.v] != 1 ||
@@ -17759,7 +17857,8 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         m.region(r).ops.push_back(oi);
         continue;
       }
-      const int64_t elem_bern_N = is_elementwise_bernoulli(op);
+      const int64_t elem_bern_N =
+          opt.inline_vec_stdlib ? is_elementwise_bernoulli(op) : 0;
       if (elem_bern_N > 1) {
         const KernelSite site = m.site(op.site_id());
         const ValueId p_v = m.in(op, 0);
@@ -17858,7 +17957,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       }
       const auto vit = vec_ta_of.find(i);
       const bool is_vec_ta = vit != vec_ta_of.end();
-      const int64_t N = classify_call(op, /*allow_vec=*/true);
+      const int64_t N = classify_call(op, /*allow_vec=*/opt.inline_vec_stdlib);
       if (N > 0) {
         const KernelSite site = m.site(op.site_id());
         const vector<ValueId> ins = ins_of(m, op);
@@ -17944,7 +18043,8 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
             ++n_inlined;
             continue;
           }
-        } else {
+        } else if (opt.inline_all_vec_stdlib ||
+                   !is_lgamma_discrete_lpmf(opcode)) {
           ValueId res{};
           ScopedStdlibVecOut guard(&res);
           if (emit_stdlib_density_vec_inline(opcode, b, full_args, N,
@@ -19082,8 +19182,8 @@ bool is_pure_elementwise_producer(const Module& m, const FnInfo& I,
   OpKind ek;
   uint16_t es;
   if (try_elementwise_kernel_op(m, I, op, &ek, &es)) return true;
-  if ((op.flags & (kEffect | kMayThrow)) != 0 || op.n_regions != 0 ||
-      op.n_out != 1 || calls_checked_math(op))
+  if ((op.flags & (kEffect | kMayThrow | kKeepUnread)) != 0 ||
+      op.n_regions != 0 || op.n_out != 1 || calls_checked_math(op))
     return false;
   switch (op.kind) {
     case OpKind::Unary:
@@ -19118,7 +19218,8 @@ bool is_cheap_algebraic_producer(const Module& m, const FnInfo& I,
   switch (op.kind) {
     case OpKind::Binary: {
       const auto b = (BinaryOp)op.sub;
-      return b == BinaryOp::Add || b == BinaryOp::Sub || b == BinaryOp::Mul;
+      return b == BinaryOp::Add || b == BinaryOp::Sub || b == BinaryOp::Mul ||
+             b == BinaryOp::Div;
     }
     case OpKind::Unary: {
       const auto u = (UnaryOp)op.sub;
@@ -19185,7 +19286,24 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
 
       const uint32_t n_uses = I.n_uses(vec);
       if (n_uses == 0) continue;
-      if (n_uses > 1) {
+      const bool is_div =
+          prod.kind == OpKind::Binary && (BinaryOp)prod.sub == BinaryOp::Div;
+      if (is_div) {
+        // Never duplicate Div widely (cap at 2 uses, e.g. check + body loop).
+        // When active, require a statically proven strictly non-zero
+        // denominator so fusing into partial-lane loops cannot drop 0/0 = NaN
+        // singular pullbacks on unextracted lanes.
+        if (n_uses > 2) continue;
+        if (I.act(vec)) {
+          const ValueId den = m.in(prod, 1);
+          const bool nonzero =
+              prove_bound_at(m, I, prod_oi, den, /*is_lower=*/true, 0.0,
+                             /*strict=*/true) ||
+              prove_bound_at(m, I, prod_oi, den, /*is_lower=*/false, 0.0,
+                             /*strict=*/true);
+          if (!nonzero) continue;
+        }
+      } else if (n_uses > 1) {
         if (n_uses > kMaxCheapUses || !is_cheap_algebraic_producer(m, I, prod))
           continue;
       }
