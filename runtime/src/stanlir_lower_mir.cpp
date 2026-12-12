@@ -6469,11 +6469,18 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
     g_args.push_back(d);
   }
   b_.set_region(pr);
-  ++pullback_depth_;
-  pending_formal_exprs_.clear();
-  const std::optional<Val> g_out =
-      function_body(*g, g_args, std::vector<bool>(g_args.size(), false), false);
-  --pullback_depth_;
+  struct Depth {
+    int& d;
+    explicit Depth(int& depth) : d(depth) { ++d; }
+    ~Depth() { --d; }
+  };
+  std::optional<Val> g_out;
+  {
+    const Depth depth(pullback_depth_);
+    pending_formal_exprs_.clear();
+    g_out = function_body(*g, g_args, std::vector<bool>(g_args.size(), false),
+                          false);
+  }
   std::vector<Val> dx = g->results.size() > 1 ? results_ : std::vector<Val>{};
   if (g->results.size() == 1) {
     if (!g_out) refuse(*g_name + " returned no value");
@@ -6499,8 +6506,14 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
     }
   }
 
+  // An int actual of a real formal (`f(2, theta)`, an int array for a real
+  // array) takes its adjoint as a real.
   std::vector<ValueId> ins;
-  for (size_t k : diff) ins.push_back(materialize(args[k]));
+  for (size_t k : diff) {
+    ValueId x = materialize(args[k]);
+    if (m_.type(x).elem != Elem::F64) x = b_.cast(CastOp::ToF64, x);
+    ins.push_back(x);
+  }
   ins.insert(ins.end(), zv.begin(), zv.end());
   std::vector<ValueId> outs;
   std::vector<Val> ys;
