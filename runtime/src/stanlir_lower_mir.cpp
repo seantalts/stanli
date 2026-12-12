@@ -8713,12 +8713,18 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   }
   pass_fuse_run_dots(m, fn, true);
   stage("fuse_run_dots");
-#if !defined(STANLI_HAS_JIT)
-  // Interpreter-only builds (including Browser/webR WASM) have no JIT: keep
-  // vectorized (N > 1) stdlib densities as AOT-compiled C++ SIMD kernel calls
-  // rather than expanding them into interpreted kForBlock loops.
-  opt.inline_vec_stdlib = false;
-#endif
+  JitPolicy jit_pol;
+  jit_pol.apply_env();
+  // When the Cranelift JIT is unavailable at runtime (no-JIT builds, WASM, or
+  // processes that cannot map executable memory), keep vectorized (N > 1)
+  // stdlib densities as AOT-compiled C++ SIMD kernel calls rather than
+  // expanding them into interpreted kForBlock loops. Under
+  // STANLI_DISABLE_JIT=1 (JitMode::Off) in a JIT-compiled build, avoid probing
+  // executable memory (preserving a probe-free opt-out for seccomp) while
+  // keeping the same IR as JIT-on so check_jit_bits verifies exact
+  // interpreter-vs-JIT bit parity.
+  opt.inline_vec_stdlib =
+      jit_compiled_in() && (jit_pol.mode == JitMode::Off || jit_available());
   const int n_inlined = pass_inline_stdlib_densities(m, fn, opt);
   stage("inline_stdlib_densities");
   if (n_inlined > 0) {

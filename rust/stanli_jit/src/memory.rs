@@ -180,11 +180,12 @@ fn page_size() -> usize {
 // ---------------------------------------------------------------------------
 // The availability probe.
 
-/// 0 = not probed, 1 = available, 2 = unavailable. Paired with the origin of
-/// the probe, so a forked child probes again.
-static PROBE_STATE: AtomicU64 = AtomicU64::new(0);
-static PROBE_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
-static PROBE_PID: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Packed `(epoch_30 << 34) | (pid_32 << 2) | state_2`, where `state_2` is
+/// 0 = not probed, 1 = available, 2 = unavailable. Publishing the process
+/// identity and probe result in one atomic word prevents a concurrent reader
+/// in a forked child from combining the child's origin with the parent's
+/// inherited probe state.
+static PROBE_CACHE: AtomicU64 = AtomicU64::new(0);
 
 /// A tiny function that returns 42, in this host's machine code.
 fn probe_code() -> &'static [u8] {
@@ -213,18 +214,14 @@ fn run_probe() -> bool {
 pub fn available() -> bool {
     ensure_fork_tracking();
     let o = origin();
-    let state = PROBE_STATE.load(Ordering::Acquire);
-    if state != 0
-        && PROBE_EPOCH.load(Ordering::Acquire) == o.epoch
-        && PROBE_PID.load(Ordering::Acquire) == o.pid as u64
-    {
+    let key = ((o.epoch & 0x3fff_ffff) << 34) | (u64::from(o.pid) << 2);
+    let cached = PROBE_CACHE.load(Ordering::Acquire);
+    let state = cached & 0b11;
+    if state != 0 && (cached & !0b11) == key {
         return state == 1;
     }
     let ok = run_probe();
-    // Benign race: two threads may both probe and store the same answer.
-    PROBE_EPOCH.store(o.epoch, Ordering::Release);
-    PROBE_PID.store(o.pid as u64, Ordering::Release);
-    PROBE_STATE.store(if ok { 1 } else { 2 }, Ordering::Release);
+    PROBE_CACHE.store(key | if ok { 1 } else { 2 }, Ordering::Release);
     ok
 }
 

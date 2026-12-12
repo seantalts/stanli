@@ -54,9 +54,11 @@ struct PassOptions {
   const double* data_ptr = nullptr;
   int64_t data_size = 0;
   // When true, pass_inline_stdlib_densities inlines vectorized (N > 1) calls
-  // into StanLIR kForBlock loops (for the Cranelift JIT). Disabled on
-  // interpreter-only builds (!STANLI_HAS_JIT, including WASM) where the
-  // AOT-compiled C++ stdlib_densities kernels run vectorized SIMD directly.
+  // into StanLIR kForBlock loops (for the Cranelift JIT, and under
+  // STANLI_DISABLE_JIT=1 in JIT-compiled builds for bit-parity testing without
+  // probing executable memory). Disabled when the JIT is unavailable at
+  // runtime (no-JIT builds, WASM, or W^X-restricted processes) so AOT-compiled
+  // C++ stdlib_densities kernels run SIMD directly.
   bool inline_vec_stdlib = true;
   // When true, pass_inline_stdlib_densities inlines vectorized (N > 1) calls
   // for all supported stdlib families, not just the graduated set (for tests).

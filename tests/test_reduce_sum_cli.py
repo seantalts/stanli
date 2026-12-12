@@ -40,10 +40,14 @@ with tempfile.TemporaryDirectory() as directory:
              str(path), '--warmup', '2', '--samples', '2', '--max-depth', '3'],
             capture_output=True, text=True, check=True, timeout=60).stderr
     # The hint needs twice the smallest chunk worth splitting off. With
-    # value-returning stdlib density inlining active, the inlined student_t
-    # loop estimates 12 chunks at N=32768 while staying below the threshold at
-    # N=64.
+    # value-returning stdlib density inlining active (JIT builds), the inlined
+    # student_t loop estimates 12 chunks at N=32768; without it (no-JIT builds,
+    # where vectorized stdlib densities remain C++ kernel calls), it estimates
+    # 8 chunks. Both stay below the threshold at N=64.
+    hint = single(n)
     assert ('reduce_sum over 32768 elements runs its 12 chunks on one thread'
-            in single(n))
+            in hint or
+            'reduce_sum over 32768 elements runs its 8 chunks on one thread'
+            in hint), f'unexpected reduce_sum hint: {hint!r}'
     assert 'on one thread' not in single(64)
 print('PASS: within-chain CLI teams, sampling, CSV, and validation')

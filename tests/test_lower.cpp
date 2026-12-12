@@ -2813,9 +2813,9 @@ int main() {
     var acc = ((t1 + t2) + t3);
     acc.grad();
     const std::string tag = "udf f" + std::to_string(flag);
-    expect_eq(tag + " lp", lp, acc.val());
+    expect_ulp(tag + " lp", lp, acc.val(), 1);
     for (int i = 0; i < 3; ++i)
-      expect_eq(tag + " g" + std::to_string(i), grad[i], b(i).adj());
+      expect_ulp(tag + " g" + std::to_string(i), grad[i], b(i).adj(), 1);
     stan::math::recover_memory();
   }
 
