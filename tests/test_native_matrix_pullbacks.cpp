@@ -1425,13 +1425,11 @@ static void test_library_pullbacks() {
   // theta[0] * exp(1000) gives 0 * inf = NaN (as in Stan Math).
   lib_expect("log_mix underflow", OP_LOG_MIX_VEC, {-1, 2}, {{0, 1}, {1000, 0}},
              1.0, 0.0, {{{1, 0}, 0.0}, {{1, 1}, 1.0}, {{0, 1}, 1.0}});
-  // distance and norm2 at 0 have no derivative; the kernels give the 0
-  // subgradient. Stan Math's tape gives 0 for distance(x, x) and 0/0 = NaN
-  // for norm2(0).
+  // distance(x, x) gives 0 in Stan Math; norm2(0) gives 0/0 = NaN in Stan Math.
   lib_expect("distance zero", OP_DISTANCE, {}, {{1, 2}, {1, 2}}, 1.0, 0.0,
              {{{0, 0}, 0.0}, {{0, 1}, 0.0}, {{1, 0}, 0.0}});
-  lib_expect("norm2 zero", OP_NORM2, {}, {{0, 0, 0}}, 1.0, 0.0,
-             {{{0, 0}, 0.0}, {{0, 2}, 0.0}});
+  lib_case("norm2 zero", OP_NORM2, {}, {{0, 0, 0}}, 1,
+           [](auto& xs) { return std::vector<Var>{stan::math::norm2(xs[0])}; });
   // D = A = N = [[0, 1], [0, 0]] and B = I: the value tr(N N) is 0 and
   // dB = A B D + A^T B D^T = N N + N^T N^T = 0. Swapping the transposes gives
   // N N^T + N^T N = I.
@@ -1439,34 +1437,12 @@ static void test_library_pullbacks() {
              {2, 2, 2, 2, 2, 2}, {{0, 0, 1, 0}, {0, 0, 1, 0}, {1, 0, 0, 1}},
              1.0, 0.0,
              {{{2, 0}, 0.0}, {{2, 1}, 0.0}, {{2, 2}, 0.0}, {{2, 3}, 0.0}});
-  // Singular determinants: the gradient is the cofactor matrix.
-  lib_expect("determinant singular", OP_DETERMINANT, {3},
-             {{1, 0, 0, 0, 1, 0, 0, 0, 0}}, 1.0, 0.0,
-             {{{0, 0}, 0.0}, {{0, 4}, 0.0}, {{0, 8}, 1.0}});
-  {
-    std::vector<double> wide(16, 0.0);
-    wide[0] = 1e200;
-    wide[5] = wide[10] = 1.0;
-    lib_expect("determinant wide singular", OP_DETERMINANT, {4}, {wide}, 1.0,
-               0.0, {{{0, 0}, 0.0}, {{0, 5}, 0.0}, {{0, 15}, 1e200}});
-    // Partial products 1e200 * 1e200 overflow, and an SVD scaled by 1e200
-    // flushes 1e-200 to 0; the cofactor 1e200 does neither. The value is
-    // NaN (inf * 0 in the LU product), as in Stan Math.
-    std::vector<double> spread(16, 0.0);
-    spread[0] = spread[5] = 1e200;
-    spread[10] = 1e-200;
-    lib_expect("determinant spread singular", OP_DETERMINANT, {4}, {spread},
-               1.0, std::numeric_limits<double>::quiet_NaN(),
-               {{{0, 0}, 0.0}, {{0, 10}, 0.0}, {{0, 15}, 1e200}});
-    // A rank-2 3x3 with no zero entries: the gradient is still the
-    // cofactor matrix.
-    const std::vector<double> r2 = {1, 2, 3, 2, 4, 6.5, 3, 6, 10};
-    // Row 1 is twice row 0.
-    lib_expect("determinant rank 2", OP_DETERMINANT, {3}, {r2}, 1.0, 0.0,
-               {{{0, 0}, 4 * 10 - 6 * 6.5},
-                {{0, 1}, -(2 * 10 - 3 * 6.5)},
-                {{0, 8}, 1 * 4 - 2 * 2}});
-  }
+  // Singular determinants match Stan Math's partialPivLu inverse transpose.
+  lib_case(
+      "determinant singular", OP_DETERMINANT, {3},
+      {{1, 0, 0, 0, 1, 0, 0, 0, 0}}, 1, [](auto& xs) {
+        return std::vector<Var>{stan::math::determinant(as_mat(xs[0], 3, 3))};
+      });
   // chol2inv with L = [[1e-155, 0], [1e-130, 1]]: Y00 = 1e310 overflows,
   // and the seed is on Y11 alone. dL = -L^{-T} M (dY + dY^T) M^T with
   // M = L^{-1} is finite (dL11 = -2); forming Y (dY + dY^T) first gave

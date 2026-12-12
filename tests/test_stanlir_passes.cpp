@@ -6530,7 +6530,8 @@ void test_failed_block_loop_frame() {
     const ir::Op op = p.m.op(OpId{oi});
     if (op.kind == OpKind::For && (op.law & kForBlock)) ++blocks;
   }
-  expect_count("failed block loop: block loops", blocks, 1);
+  expect_count("failed block loop: block loops", blocks,
+               jit_compiled_in() ? 1 : 0);
   std::vector<double> x(3 * (size_t)n);
   for (int k = 0; k < n; ++k) {
     x[(size_t)k] = 0.3 * std::sin(1.3 * k);
@@ -12669,7 +12670,9 @@ void test_m4_vec_stdlib_semantics() {
     walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
       if (op.kind == OpKind::For && (op.law & kForBlock)) ++n_block_loops;
     });
-    expect_true("m4 normal vec has kForBlock", n_block_loops >= 1);
+    expect_true("m4 normal vec has kForBlock", jit_compiled_in()
+                                                   ? (n_block_loops >= 1)
+                                                   : (n_block_loops == 0));
 
     // Valid point: parity against reference + bitwise Interp == JIT.
     const std::vector<double> valid_pt = {
@@ -12807,7 +12810,9 @@ void test_m4_partition_data_select_loops() {
     // Verify each hot loop has at most 1 transcendental (Log xor Log1m).
     int log_only_loops = 0, log1m_only_loops = 0;
     walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
-      if (op.kind != OpKind::For || !(op.law & kForBlock)) return;
+      if (op.kind != OpKind::For ||
+          (jit_compiled_in() && !(op.law & kForBlock)))
+        return;
       int n_log = 0, n_log1m = 0;
       walk_ops(after.m, op.region_id(0), [&](const ir::Op& bop) {
         if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::Log)
@@ -13013,7 +13018,8 @@ void test_m5_fuse_elementwise_into_loops() {
       expect_count("m5 gamma 0 vector Ternary left",
                    count_vec_kind(after, OpKind::Ternary), 0);
       expect_true("m5 gamma kForBlock preserved",
-                  count_block_loops(after) >= 1);
+                  jit_compiled_in() ? (count_block_loops(after) >= 1)
+                                    : (count_block_loops(after) == 0));
 
       const std::vector<double> pt = {
           0.5, 1.2, 0.8, 2.3, 1.1, 0.4, 1.7, 0.9,  // y[8]
@@ -13061,7 +13067,7 @@ void test_m5_fuse_elementwise_into_loops() {
     expect_count("m5 single-use 0 vector Unary left",
                  count_vec_kind(after, OpKind::Unary), 0);
     expect_count("m5 single-use kForBlock preserved", count_block_loops(after),
-                 1);
+                 jit_compiled_in() ? 1 : 0);
     const std::vector<double> pt = {0.1, -0.2, 0.5, -0.7, 0.0, 0.3, -0.4, 0.8};
     check_parity("m5 single-use exp", before, after, {pt}, 1e-12, false);
     check_parity("m5 single-use exp jit", before, after, {pt}, 1e-12, true);

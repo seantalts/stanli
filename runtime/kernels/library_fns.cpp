@@ -88,68 +88,12 @@ void determinant_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   if (n == 0) return;
   const double w = ctx.out_adj;
-  if (n == 1) {
-    ctx.in_adj[0].data[0] += w;
-    return;
-  }
   const CMapMat a(ctx.in[0].data, n, n);
+  // Match Stan Math's reverse-mode determinant(m): partialPivLu inverse
+  // transpose scaled by (adj * det), including NaN on singular matrices.
   const Eigen::PartialPivLU<Mat<double>> lu(a);
-  const double det = lu.determinant();
-  if (det != 0.0 && std::isfinite(det)) {
-    const Mat<double> inv_a = lu.inverse();
-    if (inv_a.allFinite()) {
-      MapMat<double>(ctx.in_adj[0].data, n, n) += (w * det) * inv_a.transpose();
-      return;
-    }
-  }
-  // A singular or ill-conditioned A has no usable inverse, but the gradient
-  // is still its cofactor matrix. Scale row i by 2^-e_i (exact) so that its
-  // largest entry is near 1: Eigen's SVD scales by the largest entry of the
-  // whole matrix, which would flush 1e-200 to 0 beside 1e200. With
-  // B = diag(2^-e) A = U S V^T,
-  //   cof(A)_ij = 2^(sum_m e_m - e_i) cof(B)_ij,
-  //   cof(B) = det(U) det(V) sum_k (prod_{m != k} s_m) u_k v_k^T.
-  // Products are kept as mantissa and exponent, so nothing overflows or
-  // underflows unless the cofactor itself does.
-  std::vector<int> row_exp(static_cast<size_t>(n), 0);
-  long total_exp = 0;
-  Mat<double> b(a);
-  for (int64_t i = 0; i < n; ++i) {
-    const double big = b.row(i).cwiseAbs().maxCoeff();
-    if (big == 0.0 || !std::isfinite(big)) continue;
-    std::frexp(big, &row_exp[i]);
-    b.row(i) *= std::ldexp(1.0, -row_exp[i]);
-    total_exp += row_exp[i];
-  }
-  const Eigen::JacobiSVD<Mat<double>> svd(
-      b, Eigen::ComputeFullU | Eigen::ComputeFullV);
-  const Vec<double>& s = svd.singularValues();
-  Vec<double> mant(n);
-  std::vector<long> expo(static_cast<size_t>(n), 0);
-  long top = std::numeric_limits<long>::min();
-  for (int64_t k = 0; k < n; ++k) {
-    mant(k) = 1.0;
-    for (int64_t m = 0; m < n; ++m) {
-      if (m == k) continue;
-      int e = 0;
-      mant(k) = std::frexp(mant(k) * s(m), &e);
-      expo[k] += e;
-    }
-    if (mant(k) != 0.0) top = std::max(top, expo[k]);
-  }
-  if (top == std::numeric_limits<long>::min()) return;  // rank below n - 1
-  const long lim = std::numeric_limits<int>::max() / 4;
-  const auto shift = [lim](double x, long e) {
-    return std::ldexp(x, static_cast<int>(std::clamp(e, -lim, lim)));
-  };
-  for (int64_t k = 0; k < n; ++k) mant(k) = shift(mant(k), expo[k] - top);
-  const double sign = svd.matrixU().determinant() * svd.matrixV().determinant();
-  const Mat<double> cof =
-      sign * (svd.matrixU() * mant.asDiagonal() * svd.matrixV().transpose());
-  MapMat<double> da(ctx.in_adj[0].data, n, n);
-  for (int64_t j = 0; j < n; ++j)
-    for (int64_t i = 0; i < n; ++i)
-      da(i, j) += w * shift(cof(i, j), top + total_exp - row_exp[i]);
+  MapMat<double>(ctx.in_adj[0].data, n, n) +=
+      (w * lu.determinant()) * lu.inverse().transpose();
 }
 
 void log_det_spd_fwd(KernelCtx& ctx) {
@@ -330,10 +274,8 @@ void norm2_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data == nullptr) return;
   const int64_t n = ctx.in[0].len;
   const double v = ctx.out.data[0];
-  // At x = 0 the norm has no derivative; give 0, its smallest subgradient,
-  // as distance(x, x) does (Stan Math's norm2 gives 0/0 = NaN). Divide
-  // before scaling, as Stan does.
-  if (v == 0.0) return;
+  // Match Stan Math's norm2 reverse-mode: divide before scaling (including
+  // 0/0 = NaN at x = 0).
   const double w = ctx.out_adj;
   for (int64_t i = 0; i < n; ++i)
     ctx.in_adj[0].data[i] += w * (ctx.in[0].data[i] / v);
