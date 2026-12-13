@@ -211,7 +211,7 @@ def summarize(proc, status_path=None):
                 "message": f"killed above {MAX_RSS_KB // 1024 // 1024} GB RSS"}
     parsed = good.parse_output(out)
     pre = parsed["pre"]
-    res = {"wall": wall, "code": code}
+    res = {"wall": wall, "code": code, "has_propto": records.has_propto}
     if pre and pre[0] == "COMPILE_FAIL":
         res.update(state="compile_fail", message=pre[1][:300],
                    error=(records.compile or {}).get("error"))
@@ -406,7 +406,9 @@ def compare(c, i):
             return "agree_1e-8"
         return "disagree"
     order = ("identical", "same_class", "differ")
-    if lp_w and max(lp_w) > TOLS[1] and len(lp_pairs) >= 2:
+    if (c.get("has_propto") and lp_w and max(lp_w) > TOLS[1]
+            and len(lp_pairs) == len(lp_w) and len(lp_pairs) >= 2
+            and len({b for _, b in lp_pairs}) >= 2):
         off = lp_pairs[0][0] - lp_pairs[0][1]
         shifted = [worst_rel([repr(a - off)], [repr(b)]) for a, b in lp_pairs]
         if max(shifted) <= TOLS[1]:

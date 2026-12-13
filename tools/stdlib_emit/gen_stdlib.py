@@ -1215,6 +1215,17 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
                     once_map[(bvid, sc)] = ovid
                     ltext, lel = lower_element_text(fam, rkeep, env, sc, "loop")
                     lvid = intern_elem(ltext, lel)
+                    # Guarantee exact once/loop partition: if `once` took all
+                    # terms (ovid == bvid), `loop` must be empty; and whenever
+                    # `once` is non-empty, `loop` must differ from `base`.
+                    if ovid == bvid:
+                        assert lvid == NONE, (
+                            f"{fam['base']} keep={rkeep} sc={sc}: once==base "
+                            f"but loop is non-empty (vid {lvid})")
+                    else:
+                        assert lvid != bvid, (
+                            f"{fam['base']} keep={rkeep} sc={sc}: once is "
+                            f"non-empty (vid {ovid}) but loop==base")
                     loop_map[(bvid, sc)] = lvid
                     if lvid != NONE and lvid not in loop_rep:
                         loop_rep[lvid] = (rkeep, sc)
@@ -1259,6 +1270,7 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     L.append("    unsigned bv = base_variant(keep);")
     L.append("    if (bv == kNone) return kNone;")
     if once_map:
+        assert K < 9, f"{fam['base']}: K={K} overflows 8-bit scalars key"
         L.append(f"    if ((scalars & 1u) == 0u && scalars != 0u && scalars != {all_scalar}u) {{")
         L.append("      switch ((bv << 8) | scalars) {")
         for (bvid, sc), lvid in sorted(loop_map.items()):

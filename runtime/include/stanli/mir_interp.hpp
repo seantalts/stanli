@@ -1062,7 +1062,13 @@ class MirInterp {
     sub.model_types_ = model_types_;
     sub.stdlib_ = true;
     sub.stdlib_any_empty_ = any_empty;
-    std::vector<Value> out = sub.invoke(*f, std::move(values), types);
+    const bool any_var =
+        std::any_of(types.begin(), types.end(), [](bool b) { return b; });
+    std::optional<mir::FunDef> check_only;
+    if (sub.propto_ctx_ && !any_var && !shape)
+      check_only = mir::density_check_only_prefix(*f);
+    std::vector<Value> out =
+        sub.invoke(check_only ? *check_only : *f, std::move(values), types);
     if (out.size() != 1) fail(e.name + " returned no value", e.raw);
     if (shape) out[0].dims = *shape;
     return std::move(out[0]);
@@ -2747,6 +2753,18 @@ class MirInterp {
     }
     if (e.fn_lib == mir::Expr::Lib::StanLib) {
       if (stdlib_ && stdlib_intrinsic(e.name)) return stdlib_intrinsic_eval(e);
+      if (!stdlib_) {
+        const DensitySpec* dspec =
+            registered != nullptr ? registered->density() : nullptr;
+        if (dspec == nullptr && registered == nullptr) {
+          if (const FunctionSpec* named =
+                  function_spec(e.name, e.args.size(), FunctionFamily::Density);
+              named != nullptr)
+            dspec = named->density();
+        }
+        if (dspec != nullptr && find_kernel(dspec->opcode) != nullptr)
+          return density_eval(e, *dspec);
+      }
       if (std::optional<Value> out = stdlib_call(e)) return std::move(*out);
     }
     if (e.fn_lib == mir::Expr::Lib::UserDefined) return call_udf(e);

@@ -13,6 +13,8 @@
 #include "lowering_digest.hpp"
 #include "stanlir_census.hpp"
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -9760,6 +9762,161 @@ int main() {
             "bounded compile-time recursion rec(40, mu) matches 40x tanh");
     }
   }
+
+  // Direct unit tests for ir::prune_additive_terms (P1 #5).
+  {
+    auto eval_fn = [](ir::Module& m, uint32_t fn,
+                      const std::vector<double>& args) -> double {
+      ir::layout_values(m);
+      std::vector<double> vals((size_t)m.n_vals, 0.0);
+      const auto& params = m.functions[fn].params;
+      for (size_t i = 0; i < args.size(); ++i)
+        vals[(size_t)m.val_offset[params[i].v]] = args[i];
+      ir::IrFrame frame;
+      frame.vals = vals.data();
+      frame.n_vals = m.n_vals;
+      frame.pool = m.pool.data();
+      const int32_t rc = ir::interpret(m, fn, frame);
+      check(rc == 0, "prune_additive_terms test interpret rc == 0");
+      return vals[(size_t)m.val_offset[m.functions[fn].results[0].v]];
+    };
+
+    // (a) For accumulator rewrite: drops data init and data loop delta,
+    // keeps active init and active loop delta.
+    {
+      ir::Module m;
+      ir::Builder b(m);
+      const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
+      const ir::ValueId p = b.param(ir::Type::scalar(), true, true);
+      const ir::ValueId d = b.param(ir::Type::scalar(), false, false);
+      const size_t start = m.region(b.current_region()).ops.size();
+      const ir::ValueId init = b.binary(ir::BinaryOp::Add, d, p);
+      const ir::ValueId lo = b.constant_i32(1);
+      const ir::ValueId hi = b.constant_i32(3);
+      const auto outs = b.for_loop(
+          lo, hi, {init},
+          [&](ir::ValueId, const std::vector<ir::ValueId>& c) {
+            const ir::ValueId d_term = b.binary(ir::BinaryOp::Mul, d, d);
+            const ir::ValueId p_term = b.binary(ir::BinaryOp::Mul, p, p);
+            const ir::ValueId delta =
+                b.binary(ir::BinaryOp::Add, d_term, p_term);
+            return std::vector<ir::ValueId>{
+                b.binary(ir::BinaryOp::Add, c[0], delta)};
+          });
+      const ir::ValueId pruned = ir::prune_additive_terms(
+          m, b, start, outs[0], {{p, 1u}, {d, 2u}}, 1u,
+          ir::AdditivePruneMode::DropIfDisjoint);
+      check(pruned.valid(), "prune For: result valid");
+      b.set_results({pruned});
+      ir::VerifyError err;
+      check(ir::verify_module(m, ir::IrStage::High, &err),
+            "prune For: verify OK (" + err.message + ")");
+      const double got = eval_fn(m, fn, {2.0, 10.0});
+      // Expected: p + 3 * p^2 = 2 + 12 = 14 (d=10 and 3*d^2=300 dropped).
+      check(std::abs(got - 14.0) < 1e-12,
+            "prune For: got " + std::to_string(got) + " want 14");
+    }
+
+    // (b) If arm yield rewrite: drops data terms in both arms.
+    {
+      ir::Module m;
+      ir::Builder b(m);
+      const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
+      const ir::ValueId p = b.param(ir::Type::scalar(), true, true);
+      const ir::ValueId d = b.param(ir::Type::scalar(), false, false);
+      const size_t start = m.region(b.current_region()).ops.size();
+      const ir::ValueId cond = b.cmp(ir::CmpOp::Gt, d, b.constant(0.0));
+      const auto outs = b.if_else(
+          cond,
+          [&]() {
+            return std::vector<ir::ValueId>{b.binary(
+                ir::BinaryOp::Add, b.binary(ir::BinaryOp::Mul, d, d),
+                b.binary(ir::BinaryOp::Mul, p, b.constant(2.0)))};
+          },
+          [&]() {
+            return std::vector<ir::ValueId>{b.binary(
+                ir::BinaryOp::Add, d,
+                b.binary(ir::BinaryOp::Mul, p, b.constant(3.0)))};
+          });
+      const ir::ValueId pruned = ir::prune_additive_terms(
+          m, b, start, outs[0], {{p, 1u}, {d, 2u}}, 1u,
+          ir::AdditivePruneMode::DropIfDisjoint);
+      check(pruned.valid(), "prune If: result valid");
+      b.set_results({pruned});
+      ir::VerifyError err;
+      check(ir::verify_module(m, ir::IrStage::High, &err),
+            "prune If: verify OK (" + err.message + ")");
+      const double got_t = eval_fn(m, fn, {2.0, 5.0});
+      const double got_f = eval_fn(m, fn, {2.0, -5.0});
+      check(std::abs(got_t - 4.0) < 1e-12 && std::abs(got_f - 6.0) < 1e-12,
+            "prune If: arms match active-only terms");
+    }
+
+    // (c) Hoist into root region: lp = (p + d1) - p2; if (cond) lp += active.
+    // The pruned (p - p2) must be hoisted into root_r BEFORE the If op so SSA
+    // dominance holds.
+    {
+      ir::Module m;
+      ir::Builder b(m);
+      const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
+      const ir::ValueId p = b.param(ir::Type::scalar(), true, true);
+      const ir::ValueId p2 = b.param(ir::Type::scalar(), true, true);
+      const ir::ValueId d1 = b.param(ir::Type::scalar(), false, false);
+      const size_t start = m.region(b.current_region()).ops.size();
+      const ir::ValueId lp0 =
+          b.binary(ir::BinaryOp::Sub, b.binary(ir::BinaryOp::Add, p, d1), p2);
+      const ir::ValueId cond = b.cmp(ir::CmpOp::Gt, d1, b.constant(0.0));
+      const auto outs = b.if_else(
+          cond,
+          [&]() {
+            const ir::ValueId active = b.binary(ir::BinaryOp::Mul, p, p2);
+            return std::vector<ir::ValueId>{
+                b.binary(ir::BinaryOp::Add, lp0, active)};
+          },
+          [&]() { return std::vector<ir::ValueId>{lp0}; });
+      const ir::ValueId pruned = ir::prune_additive_terms(
+          m, b, start, outs[0], {{p, 1u}, {p2, 2u}, {d1, 4u}}, 3u,
+          ir::AdditivePruneMode::DropIfDisjoint);
+      check(pruned.valid(), "prune hoist: result valid");
+      b.set_results({pruned});
+      ir::VerifyError err;
+      check(ir::verify_module(m, ir::IrStage::High, &err),
+            "prune hoist: verify OK (" + err.message + ")");
+      const double got_t = eval_fn(m, fn, {5.0, 2.0, 100.0});
+      const double got_f = eval_fn(m, fn, {5.0, 2.0, -100.0});
+      // True arm: (5 - 2) + 5*2 = 13. False arm: 5 - 2 = 3 (d1 dropped).
+      check(std::abs(got_t - 13.0) < 1e-12 && std::abs(got_f - 3.0) < 1e-12,
+            "prune hoist: got_t=" + std::to_string(got_t) +
+                " got_f=" + std::to_string(got_f));
+    }
+
+    // (d) Keep terms with non-finite constants: -inf + active and -inf + data
+    // must keep -inf under DropIfDisjoint.
+    {
+      ir::Module m;
+      ir::Builder b(m);
+      const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
+      const ir::ValueId p = b.param(ir::Type::scalar(), true, true);
+      const ir::ValueId d = b.param(ir::Type::scalar(), false, false);
+      const size_t start = m.region(b.current_region()).ops.size();
+      const ir::ValueId ninf =
+          b.constant(-std::numeric_limits<double>::infinity());
+      const ir::ValueId sum =
+          b.binary(ir::BinaryOp::Add, b.binary(ir::BinaryOp::Add, ninf, d), p);
+      const ir::ValueId pruned = ir::prune_additive_terms(
+          m, b, start, sum, {{p, 1u}, {d, 2u}}, 1u,
+          ir::AdditivePruneMode::DropIfDisjoint);
+      check(pruned.valid(), "prune nonfinite: result valid");
+      b.set_results({pruned});
+      ir::VerifyError err;
+      check(ir::verify_module(m, ir::IrStage::High, &err),
+            "prune nonfinite: verify OK (" + err.message + ")");
+      const double got = eval_fn(m, fn, {2.0, 10.0});
+      check(std::isinf(got) && got < 0.0,
+            "prune nonfinite: -inf kept (got " + std::to_string(got) + ")");
+    }
+  }
+
   if (failures == 0) std::printf("test_lower OK\n");
   return failures == 0 ? 0 : 1;
 }

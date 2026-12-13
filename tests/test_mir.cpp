@@ -1940,13 +1940,10 @@ int main(int argc, char** argv) {
         call("normal_lpdf", {real(0.3), real(0.2), real(1.5)}, true));
     check(a.r.size() == 1 && std::abs(a.r[0] - full) <= 1e-15,
           "stdlib density without propto in MirInterp");
-    // Without explicit include_summand guards, MirInterp evaluates the full
-    // textbook density (up to an additive constant for propto=true; StanLIR
-    // prunes Stage::Data terms automatically during lowering).
-    check(b.r.size() == 1 && std::abs(b.r[0] - full) <= 1e-15 && kept != full,
-          "stdlib density propto evaluates cleanly in MirInterp");
-    check(c.r.size() == 1 && std::abs(c.r[0] - full) <= 1e-15,
-          "stdlib density propto of data only evaluates cleanly in MirInterp");
+    check(b.r.size() == 1 && std::abs(b.r[0] - kept) <= 1e-15 && kept != full,
+          "stdlib density propto drops the data terms in MirInterp");
+    check(c.r.size() == 1 && c.r[0] == 0.0,
+          "stdlib density propto of data only is 0 in MirInterp");
   }
 
   // rows()/cols() answer from the MIR type, not from the storage rank.

@@ -405,7 +405,8 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
             if math.isfinite(wl) and math.isfinite(gl):
                 lp_pairs.append((wl, gl))
     lp_offset = 0.0
-    if len(lp_pairs) >= 2 and len({w for w, _ in lp_pairs}) >= 2:
+    if (status is not None and status.has_propto
+            and len(lp_pairs) >= 2 and len({w for w, _ in lp_pairs}) >= 2):
         w0, g0 = lp_pairs[0]
         if abs(g0 - w0) / max(1.0, abs(w0)) > 1e-9:
             cand = g0 - w0

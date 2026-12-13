@@ -288,10 +288,15 @@ void test_ieee_edges() {
           const Call got = run_kernel(
               R::kOp, in, DensityMode{(uint8_t)active, false, propto});
           const Call want = stan_call<R>(in, active, propto);
+          auto same_nonfinite_lp = [](double a, double b) {
+            if (std::isfinite(a) && std::isfinite(b)) return true;
+            return a == b || (std::isnan(a) && std::isnan(b));
+          };
           bool ok = propto
                         ? (same_grads(got, want, active) &&
-                           (active != 0u || !got.error.empty() ||
-                            close(got.lp, want.lp, 1e-13)))
+                           (!got.error.empty() ||
+                            (same_nonfinite_lp(got.lp, want.lp) &&
+                             (active != 0u || close(got.lp, want.lp, 1e-13)))))
                         : same_call(got, want, active);
           if (!ok && got.error.empty() && want.error.empty()) {
             const std::string lbl(label);

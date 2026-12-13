@@ -428,6 +428,22 @@ struct StdlibPartCall {
 ValueId lower_stdlib_part(Builder& b, uint32_t fn, const mir::FunDef& f,
                           const StdlibPartCall& call);
 
+
+enum class AdditivePruneMode : uint8_t {
+  DropIfDisjoint = 0,
+  DropIfTouches = 1,
+};
+
+// Prunes top-level additive sub-expressions from scalar F64 `result` over the
+// ops emitted in `b.current_region()` from `start_op` onward.
+// - DropIfDisjoint: drops finite terms with (dep & mask) == 0.
+// - DropIfTouches: drops terms with (dep & mask) != 0.
+// Returns invalid ValueId{} if all additive terms were pruned (meaning 0.0).
+ValueId prune_additive_terms(
+    Module& m, Builder& b, size_t start_op, ValueId result,
+    const std::vector<std::pair<ValueId, uint32_t>>& seed_deps, uint32_t mask,
+    AdditivePruneMode mode);
+
 }  // namespace ir
 }  // namespace stanli
 

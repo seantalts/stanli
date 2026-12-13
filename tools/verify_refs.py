@@ -1065,11 +1065,64 @@ def density_interpreted(status):
                for note in (status.compile or {}).get("interpreter_fallbacks", []))
 
 
+def score_density_values(model, point, rv, gv, floor, opts, floored, notes,
+                         truth, truth_measured, truth_platform, failed,
+                         max_rel):
+    """Score density lp + gradient values for one point.
+
+    Returns (status, worst, worst_ulp, where_or_detail).
+    """
+    labels = {("lp" if i == 0 else f"grad[{i}]"): (a, b)
+              for i, (a, b) in enumerate(zip(rv, gv))}
+    if truth:
+        density_truth = {label: entry for label, entry in truth.items()
+                         if entry_kind(label) != "wa"}
+        got_density = {label: b for label, (_, b) in labels.items()}
+        cmdstan_density = {label: a for label, (a, _) in labels.items()}
+        failed += default_truth_gate(density_truth, point, got_density,
+                                     truth_measured, truth_platform,
+                                     cmdstan_density)
+    # The scaled-error gate reads `scored`, in which the values that have
+    # their own floor (floored_outputs) are set to CmdStan's after being
+    # held to that floor here. Every ULP count still reads gv.
+    scored = gv
+    if floored:
+        kept = [i for i in floored.indices if i < len(rv)]
+        fworst = max([pair_dev(rv[i], gv[i])[0] for i in kept] or [0.0])
+        for i in kept:
+            dev = pair_dev(rv[i], gv[i])[0]
+            if dev >= floored.gate_of(i):
+                return ("GATE", dev, 0,
+                        f"point {point}: {dev:.2e} at "
+                        f"{density_label(i, opts)}, allowed "
+                        f"{floored.gate_of(i):.1e} ({floored.reason})")
+        if fworst >= WA_MAX_REL and notes is not None:
+            lp_gate = (f", lp {floored.lp_gate:.1e}" if floored.lp_gate
+                       else "")
+            notes.append(f"FLOORED {model} point {point}: {fworst:.2e} over "
+                         f"{len(kept)} values allowed {floored.gate:.1e}"
+                         f"{lp_gate} ({floored.reason})")
+        scored = [rv[i] if i in floored.indices else v for i, v in enumerate(gv)]
+    excused = truth_excused(truth, point,
+                            {label: b for label, (_, b) in labels.items()},
+                            truth_platform,
+                            cmdstan_values={label: a for label, (a, _) in labels.items()})
+    if excused:
+        scored = excuse_by_truth(model, point, rv, scored, list(labels),
+                                 excused, max_rel, floor, notes)
+    worst, worst_ulp = worst_pair(rv, scored, floor)[0], worst_pair(rv, gv, floor)[1]
+    where = (worst_values(rv, scored, floor,
+                          lambda i: density_label(i, opts))[0],
+             worst_values(rv, gv, floor,
+                          lambda i: density_label(i, opts))[1])
+    return ("OK", worst, worst_ulp, where)
+
+
 def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                 strict=False, opts=None, floored=None,
                 notes=None, wa_gap=False, truth=None, truth_measured=None,
                 failed=None, truth_platform=None, max_rel=WA_MAX_REL,
-                propto_lp_state=None):
+                lp_info=None):
     """Replay one recorded point. (status, worst, worst_ulp, n, detail).
 
     The values that fail the true-value gate, or an INDEPENDENT_VALUES
@@ -1162,68 +1215,12 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     if strict and not all(math.isfinite(x) for x in rv + gv):
         return ("NONFINITE", 0.0, 0, 0, f"point {point}: lp/gradient is nonfinite")
     floor = opts.scale_floor if opts else 1.0
-    # Stan's log_prob<propto=true> is defined up to an additive constant
-    # independent of the parameters. When point 0 has a constant lp shift
-    # (e.g. Stage::Data pruning dropping -log(sqrt(2*pi)) in lognormal_lupdf),
-    # record the offset at point 0 and verify lp(p) - lp(0) against
-    # ref_lp(p) - ref_lp(0) under the exact same gate at all remaining points.
-    if propto_lp_state is not None and rv and math.isfinite(rv[0]) and math.isfinite(gv[0]):
-        if "offset" not in propto_lp_state:
-            if pair_dev(rv[0], gv[0], floor)[0] >= max_rel:
-                ref0 = rv[0]
-                if truth and "lp" in truth:
-                    pt_t = truth["lp"].get("points", {}).get(str(point), {}).get("lp")
-                    if pt_t and "value" in pt_t:
-                        ref0 = float(hp_metrics.exact(pt_t["value"]))
-                propto_lp_state["offset"] = gv[0] - ref0
-                propto_lp_state["confirmed"] = 0
-                gv = [ref0] + gv[1:]
-        else:
-            gv = [gv[0] - propto_lp_state["offset"]] + gv[1:]
-            propto_lp_state["confirmed"] += 1
-    labels = {("lp" if i == 0 else f"grad[{i}]"): (a, b)
-              for i, (a, b) in enumerate(zip(rv, gv))}
-    if truth:
-        density_truth = {label: entry for label, entry in truth.items()
-                         if entry_kind(label) != "wa"}
-        got_density = {label: b for label, (_, b) in labels.items()}
-        cmdstan_density = {label: a for label, (a, _) in labels.items()}
-        failed += default_truth_gate(density_truth, point, got_density,
-                                     truth_measured, truth_platform,
-                                     cmdstan_density)
-    # The scaled-error gate reads `scored`, in which the values that have
-    # their own floor (floored_outputs) are set to CmdStan's after being
-    # held to that floor here. Every ULP count still reads gv.
-    scored = gv
-    if floored:
-        kept = [i for i in floored.indices if i < len(rv)]
-        fworst = max([pair_dev(rv[i], gv[i])[0] for i in kept] or [0.0])
-        for i in kept:
-            dev = pair_dev(rv[i], gv[i])[0]
-            if dev >= floored.gate_of(i):
-                return ("GATE", dev, 0, len(rv),
-                        f"point {point}: {dev:.2e} at "
-                        f"{density_label(i, opts)}, allowed "
-                        f"{floored.gate_of(i):.1e} ({floored.reason})")
-        if fworst >= WA_MAX_REL and notes is not None:
-            lp_gate = (f", lp {floored.lp_gate:.1e}" if floored.lp_gate
-                       else "")
-            notes.append(f"FLOORED {model} point {point}: {fworst:.2e} over "
-                         f"{len(kept)} values allowed {floored.gate:.1e}"
-                         f"{lp_gate} ({floored.reason})")
-        scored = [rv[i] if i in floored.indices else v for i, v in enumerate(gv)]
-    excused = truth_excused(truth, point,
-                            {label: b for label, (_, b) in labels.items()},
-                            truth_platform,
-                            cmdstan_values={label: a for label, (a, _) in labels.items()})
-    if excused:
-        scored = excuse_by_truth(model, point, rv, scored, list(labels),
-                                 excused, max_rel, floor, notes)
-    worst, worst_ulp = worst_pair(rv, scored, floor)[0], worst_pair(rv, gv, floor)[1]
-    where = (worst_values(rv, scored, floor,
-                          lambda i: density_label(i, opts))[0],
-             worst_values(rv, gv, floor,
-                          lambda i: density_label(i, opts))[1])
+    d_status, worst, worst_ulp, where = score_density_values(
+        model, point, rv, gv, floor, opts, floored, notes,
+        truth, truth_measured, truth_platform, failed, max_rel)
+    if d_status != "OK":
+        return (d_status, worst, worst_ulp, len(rv), where)
+    non_density_start = len(failed)
     for i, expected in (opts.independent if opts else {}).items():
         label = density_label(i, opts)
         wa = parse_wa(proc.stdout)
@@ -1267,6 +1264,15 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                                          truth_measured, truth_platform,
                                          cmdstan_wa)
         if "wa" not in pt:
+            if lp_info is not None:
+                lp_info.update(
+                    has_propto=status.has_propto,
+                    rv=rv,
+                    gv=gv,
+                    floor=floor,
+                    n=n,
+                    non_density_failed=list(failed[non_density_start:]),
+                )
             return ("OK", worst, worst_ulp, n, where)
         names, vals = wa
         if names != pt["wa"]["names"]:
@@ -1300,6 +1306,17 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         where = tuple(b if dev > a_dev else a for a, b, a_dev, dev in
                       zip(where, wwhere, (worst, worst_ulp), (wworst, wulp)))
         worst, worst_ulp = max(worst, wworst), max(worst_ulp, wulp)
+        if lp_info is not None:
+            lp_info["wa"] = (wworst, wulp, wwhere)
+    if lp_info is not None:
+        lp_info.update(
+            has_propto=status.has_propto,
+            rv=rv,
+            gv=gv,
+            floor=floor,
+            n=n,
+            non_density_failed=list(failed[non_density_start:]),
+        )
     return ("OK", worst, worst_ulp, n, where)
 
 
@@ -1424,12 +1441,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
     point_failed = {point: [] for point in POINTS}
     failures = []
     over_gate = None
-    distinct_ref_lps = {
-        float(pt["values"][0])
-        for pt in ref["points"].values()
-        if "values" in pt and pt["values"] and math.isfinite(float(pt["values"][0]))
-    }
-    propto_lp_state = {} if len(distinct_ref_lps) >= 2 else None
+    point_lp = {point: {} for point in POINTS}
 
     def stop(status, detail):
         if over_gate is not None and status != "GATE":
@@ -1439,7 +1451,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
         return (model, status, worst, worst_ulp, total, detail, notes)
 
     done = {}
-    if opts and propto_lp_state is None:
+    if opts:
         # One dict per point: the workers would race on a shared one.
         point_truth = {point: {} for point in POINTS}
         with concurrent.futures.ThreadPoolExecutor(len(POINTS)) as pool:
@@ -1450,7 +1462,8 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                         wa_gap=wa_gap, truth=truth,
                         truth_measured=point_truth[point],
                         failed=point_failed[point],
-                        truth_platform=truth_platform, max_rel=max_rel)
+                        truth_platform=truth_platform, max_rel=max_rel,
+                        lp_info=point_lp[point])
                     for point in POINTS if str(point) in ref["points"]
                     and (model, point) not in QUARANTINED}
     for point in POINTS:
@@ -1486,7 +1499,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                 opts, floored=floored[point], notes=notes,
                 wa_gap=wa_gap, truth=truth, truth_measured=truth_measured,
                 failed=point_failed[point], truth_platform=truth_platform,
-                max_rel=max_rel, propto_lp_state=propto_lp_state)
+                max_rel=max_rel, lp_info=point_lp[point])
         total += n
         failures += point_failed[point]
         if status != "OK":
@@ -1505,11 +1518,59 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                 continue
         if floored[point] is None:
             worst, worst_ulp = max(worst, rel), max(worst_ulp, ulp)
-    if (propto_lp_state is not None and "offset" in propto_lp_state
-            and propto_lp_state.get("confirmed", 0) < 1):
-        return stop("GATE",
-                    f"propto lp offset {propto_lp_state['offset']:.6g} could "
-                    f"not be confirmed across >= 2 evaluation points")
+    # Stan's log_prob<propto=true> is defined up to an additive constant
+    # independent of the parameters. Only when the model MIR actually uses
+    # propto (~ / _lupdf / _lupmf), verify whether ONE constant offset C
+    # derived from the first finite point makes ALL evaluated points pass the
+    # exact same gate (lp(p) - lp(p0) == ref_lp(p) - ref_lp(p0)).
+    evaluated = [p for p in POINTS if "rv" in point_lp[p]]
+    if ((over_gate is not None or failures) and evaluated
+            and all(point_lp[p]["has_propto"] for p in evaluated)):
+        finite_pts = [
+            p for p in evaluated
+            if point_lp[p]["rv"] and math.isfinite(point_lp[p]["rv"][0])
+            and math.isfinite(point_lp[p]["gv"][0])
+        ]
+        distinct_refs = {point_lp[p]["rv"][0] for p in finite_pts}
+        if len(finite_pts) >= 2 and len(distinct_refs) >= 2:
+            p0 = finite_pts[0]
+            ref0 = point_lp[p0]["rv"][0]
+            if truth and "lp" in truth:
+                pt_t = truth["lp"].get("points", {}).get(str(p0), {}).get("lp")
+                if pt_t and "value" in pt_t:
+                    ref0 = float(hp_metrics.exact(pt_t["value"]))
+            offset = point_lp[p0]["gv"][0] - ref0
+            new_worst, new_ulp = 0.0, 0
+            new_failures, new_over = [], None
+            new_truth = {}
+            all_ok = True
+            for p in evaluated:
+                info = point_lp[p]
+                gv_s = list(info["gv"])
+                if gv_s and math.isfinite(gv_s[0]):
+                    gv_s[0] = gv_s[0] - offset
+                pf = []
+                st, rel, ulp, where = score_density_values(
+                    model, p, info["rv"], gv_s, info["floor"], opts,
+                    floored[p], None, truth, new_truth, truth_platform,
+                    pf, max_rel)
+                pf.extend(info["non_density_failed"])
+                if "wa" in info:
+                    wworst, wulp, wwhere = info["wa"]
+                    where = tuple(b if dev > a_dev else a for a, b, a_dev, dev in
+                                  zip(where, wwhere, (rel, ulp), (wworst, wulp)))
+                    rel, ulp = max(rel, wworst), max(ulp, wulp)
+                if st != "OK" or pf or rel >= max_rel:
+                    all_ok = False
+                    break
+                if floored[p] is None:
+                    new_worst = max(new_worst, rel)
+                    new_ulp = max(new_ulp, ulp)
+            if all_ok:
+                worst, worst_ulp = new_worst, new_ulp
+                failures, over_gate = new_failures, new_over
+                for label, got in new_truth.items():
+                    truth_measured[label] = max(truth_measured.get(label, 0.0), got)
     if over_gate is not None:
         worst, worst_ulp = over_gate[0], over_gate[1]
         return stop("GATE", over_gate[2])

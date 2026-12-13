@@ -6469,12 +6469,7 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   return out;
 }
 
-namespace {
-
-enum class AdditivePruneMode : uint8_t {
-  DropIfDisjoint = 0,
-  DropIfTouches = 1,
-};
+}  // namespace
 
 // Prunes top-level additive sub-expressions from scalar F64 `result` over the
 // ops emitted in `b.current_region()` from `start_op` onward.
@@ -6490,7 +6485,6 @@ ValueId prune_additive_terms(
     AdditivePruneMode mode) {
   if (!result.valid()) return result;
   const RegionId root_r = b.current_region();
-  const size_t n_ops_init = m.region(root_r).ops.size();
 
   std::unordered_map<uint32_t, uint32_t> dep;
   std::unordered_map<uint32_t, bool> nonfinite;
@@ -6682,11 +6676,16 @@ ValueId prune_additive_terms(
   bool dummy_changed = false;
   analyze_region(root_r, start_op, dummy_changed);
 
+  // Exact complement partition between DropIfDisjoint (loop / propto) and
+  // DropIfTouches (once): a leaf term belongs to `once` iff it is finite and
+  // disjoint from `mask`; everything else (non-finite or touching `mask`)
+  // belongs to `loop`.
+  auto is_once_leaf = [&](ValueId v) -> bool {
+    return !nf_of(v) && (dep_of(v) & mask) == 0u;
+  };
   auto is_drop = [&](ValueId v) -> bool {
-    if (mode == AdditivePruneMode::DropIfDisjoint) {
-      return !nf_of(v) && (dep_of(v) & mask) == 0u;
-    }
-    return (dep_of(v) & mask) != 0u;
+    return mode == AdditivePruneMode::DropIfDisjoint ? is_once_leaf(v)
+                                                     : !is_once_leaf(v);
   };
   auto cond_allows = [&](ValueId c) -> bool {
     return (dep_of(c) & mask) == 0u;
@@ -6719,8 +6718,9 @@ ValueId prune_additive_terms(
   // Key: (v.v << 32) | ins_r.r
   std::unordered_map<uint64_t, ValueId> memo;
 
-  std::function<ValueId(ValueId, RegionId, OpId)> prune =
-      [&](ValueId v, RegionId ins_r, OpId before_op) -> ValueId {
+  std::function<ValueId(ValueId, RegionId, OpId, OpId)> prune =
+      [&](ValueId v, RegionId ins_r, OpId before_op,
+          OpId root_before) -> ValueId {
     if (!v.valid()) return ValueId{};
     if (mode == AdditivePruneMode::DropIfDisjoint && is_drop(v))
       return ValueId{};
@@ -6728,10 +6728,11 @@ ValueId prune_additive_terms(
     if (dit == def_op.end()) return is_drop(v) ? ValueId{} : v;
     // If v is defined in root_r while we are inside a nested region, hoist
     // its pruned version into root_r right before the enclosing root op so
-    // both arms of an If share the exact same ValueId.
+    // SSA dominance holds and both arms of an If share the same ValueId.
     const RegionId vr = def_reg[v.v];
-    if (vr == root_r && ins_r != root_r && before_op.valid()) {
+    if (vr == root_r && ins_r != root_r) {
       ins_r = root_r;
+      before_op = root_before;
     }
     const uint64_t mkey = (uint64_t(v.v) << 32) | uint64_t(ins_r.v);
     const auto mit = memo.find(mkey);
@@ -6739,7 +6740,6 @@ ValueId prune_additive_terms(
 
     const OpId oi = dit->second;
     const Op op = m.op(oi);
-    const OpId child_before = (ins_r == root_r) ? before_op : before_op;
     ValueId res = v;
 
     if (op.kind == OpKind::Binary &&
@@ -6748,8 +6748,8 @@ ValueId prune_additive_terms(
         m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
       const ValueId lhs = m.in(op, 0);
       const ValueId rhs = m.in(op, 1);
-      const ValueId pl = prune(lhs, ins_r, child_before);
-      const ValueId pr = prune(rhs, ins_r, child_before);
+      const ValueId pl = prune(lhs, ins_r, before_op, root_before);
+      const ValueId pr = prune(rhs, ins_r, before_op, root_before);
       if ((BinaryOp)op.sub == BinaryOp::Add) {
         if (!pl.valid() && !pr.valid())
           res = ValueId{};
@@ -6760,7 +6760,7 @@ ValueId prune_additive_terms(
         else if (pl == lhs && pr == rhs)
           res = v;
         else
-          res = insert_op_in(ins_r, child_before,
+          res = insert_op_in(ins_r, before_op,
                              [&] { return b.binary(BinaryOp::Add, pl, pr); });
       } else {
         if (!pl.valid() && !pr.valid())
@@ -6768,24 +6768,24 @@ ValueId prune_additive_terms(
         else if (!pr.valid())
           res = pl;
         else if (!pl.valid())
-          res = insert_op_in(ins_r, child_before,
+          res = insert_op_in(ins_r, before_op,
                              [&] { return b.unary(UnaryOp::Neg, pr); });
         else if (pl == lhs && pr == rhs)
           res = v;
         else
-          res = insert_op_in(ins_r, child_before,
+          res = insert_op_in(ins_r, before_op,
                              [&] { return b.binary(BinaryOp::Sub, pl, pr); });
       }
     } else if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Neg &&
                m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
       const ValueId arg = m.in(op, 0);
-      const ValueId pa = prune(arg, ins_r, child_before);
+      const ValueId pa = prune(arg, ins_r, before_op, root_before);
       if (!pa.valid())
         res = ValueId{};
       else if (pa == arg)
         res = v;
       else
-        res = insert_op_in(ins_r, child_before,
+        res = insert_op_in(ins_r, before_op,
                            [&] { return b.unary(UnaryOp::Neg, pa); });
     } else if (op.kind == OpKind::Select && m.type(v).size() == 1 &&
                m.type(v).elem == Elem::F64) {
@@ -6793,14 +6793,14 @@ ValueId prune_additive_terms(
       if (cond_allows(cond)) {
         const ValueId tv = m.in(op, 1);
         const ValueId fv = m.in(op, 2);
-        const ValueId pt = prune(tv, ins_r, child_before);
-        const ValueId pf = prune(fv, ins_r, child_before);
+        const ValueId pt = prune(tv, ins_r, before_op, root_before);
+        const ValueId pf = prune(fv, ins_r, before_op, root_before);
         if (!pt.valid() && !pf.valid())
           res = ValueId{};
         else if (pt == tv && pf == fv)
           res = v;
         else
-          res = insert_op_in(ins_r, child_before, [&] {
+          res = insert_op_in(ins_r, before_op, [&] {
             const ValueId z = b.constant(0.0);
             return b.select(cond, pt.valid() ? pt : z, pf.valid() ? pf : z);
           });
@@ -6816,20 +6816,9 @@ ValueId prune_additive_terms(
         const OpId y1_oi = m.region(r1).ops.back();
         const ValueId yt = m.in(m.op(y0_oi), j);
         const ValueId yf = m.in(m.op(y1_oi), j);
-        // For outer values defined in root_r, place hoisted ops before oi.
-        const OpId hoist_before = (vr == root_r) ? oi : before_op;
-        const ValueId pt =
-            prune(yt, (def_reg.count(yt.v) && def_reg[yt.v] == root_r) ? root_r
-                                                                       : r0,
-                  (def_reg.count(yt.v) && def_reg[yt.v] == root_r)
-                      ? hoist_before
-                      : y0_oi);
-        const ValueId pf =
-            prune(yf, (def_reg.count(yf.v) && def_reg[yf.v] == root_r) ? root_r
-                                                                       : r1,
-                  (def_reg.count(yf.v) && def_reg[yf.v] == root_r)
-                      ? hoist_before
-                      : y1_oi);
+        const OpId next_root = (vr == root_r) ? oi : root_before;
+        const ValueId pt = prune(yt, r0, y0_oi, next_root);
+        const ValueId pf = prune(yf, r1, y1_oi, next_root);
         if (!pt.valid() && !pf.valid()) {
           res = ValueId{};
         } else if (pt == pf) {
@@ -6846,6 +6835,10 @@ ValueId prune_additive_terms(
           m.operands[m.op(y0_oi).first_in + (uint32_t)j] = nt;
           m.operands[m.op(y1_oi).first_in + (uint32_t)j] = nf;
           res = v;
+        } else if (mode == AdditivePruneMode::DropIfTouches) {
+          // Mixed-arm If with use_count > 1 is kept whole by DropIfDisjoint,
+          // so DropIfTouches must drop it to prevent double-counting.
+          res = ValueId{};
         }
       }
     } else if (op.kind == OpKind::For && op.n_regions == 1 &&
@@ -6873,9 +6866,9 @@ ValueId prune_additive_terms(
           else if (!is_sub && n1 == acc)
             delta = n0;
           if (delta.valid()) {
-            const ValueId p_init =
-                prune(init, root_r, (vr == root_r) ? oi : before_op);
-            const ValueId p_delta = prune(delta, r_body, y_oi);
+            const OpId next_root = (vr == root_r) ? oi : root_before;
+            const ValueId p_init = prune(init, root_r, next_root, next_root);
+            const ValueId p_delta = prune(delta, r_body, y_oi, next_root);
             if (!p_init.valid() && !p_delta.valid()) {
               res = ValueId{};
             } else if (!p_delta.valid()) {
@@ -6885,7 +6878,7 @@ ValueId prune_additive_terms(
                 const ValueId ni =
                     p_init.valid()
                         ? p_init
-                        : insert_op_in(root_r, (vr == root_r) ? oi : before_op,
+                        : insert_op_in(root_r, next_root,
                                        [&] { return b.constant(0.0); });
                 m.operands[op.first_in + (uint32_t)(2 + j)] = ni;
               }
@@ -6915,16 +6908,15 @@ ValueId prune_additive_terms(
     return res;
   };
 
-  (void)n_ops_init;
-  const ValueId final_res = prune(result, root_r, OpId{});
+  const ValueId final_res = prune(result, root_r, OpId{}, OpId{});
 
-  // Sweep ops in root_r[start_op..) that became dead after additive pruning
-  // (including pure math ops marked kTraitMayThrow such as log1m or
-  // mdivide_left_tri_low whose checks already ran). Never remove any op with
-  // kTraitSideEffect (Reject, FatalError, Print, TargetAdd, Rng).
+  // Sweep pure dead math ops in root_r[start_op..) after additive pruning.
+  // Never remove any op with kTraitSideEffect or kTraitMayThrow (Reject,
+  // FatalError, CheckIndex, Print, TargetAdd, Rng).
   std::function<bool(OpId)> has_side_effect = [&](OpId oi) -> bool {
     const Op op = m.op(oi);
-    if ((op_traits(op.kind).traits & kTraitSideEffect) != 0) return true;
+    if ((op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0)
+      return true;
     for (int k = 0; k < op.n_regions; ++k) {
       for (OpId sub : m.region(op.region_id(k)).ops) {
         if (has_side_effect(sub)) return true;
@@ -6964,7 +6956,7 @@ ValueId prune_additive_terms(
   return final_res;
 }
 
-}  // namespace
+namespace {
 
 std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
                                         const mir::FunDef& f,
@@ -7019,8 +7011,15 @@ std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
   } scope(*this, std::move(context), f.name);
   pending_formal_exprs_.clear();
   const size_t start_op = m_.region(b_.current_region()).ops.size();
-  std::optional<Val> out = custom_vjp_call(f, args, vars, propto);
-  if (!out) out = function_body(f, args, vars, propto);
+  const bool any_var =
+      std::any_of(vars.begin(), vars.end(), [](bool v) { return v; });
+  std::optional<mir::FunDef> check_only;
+  if (propto && !any_var && !shape)
+    check_only = mir::density_check_only_prefix(f);
+  const mir::FunDef& target_f = check_only ? *check_only : f;
+  std::optional<Val> out =
+      check_only ? std::nullopt : custom_vjp_call(f, args, vars, propto);
+  if (!out) out = function_body(target_f, args, vars, propto);
   if (!out) refuse(f.name + " returned no value");
   if (propto && !shape && out->scalar() && !out->is_int) {
     if (out->known) {
@@ -7172,8 +7171,15 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
   }
   pending_formal_exprs_ = std::move(formal_exprs);
   const bool propto = frame().propto && mir::inherits_propto(e);
-  std::optional<Val> out = custom_vjp_call(f, args, vars, propto);
-  if (!out) out = function_body(f, args, vars, propto);
+  const bool any_var =
+      std::any_of(vars.begin(), vars.end(), [](bool v) { return v; });
+  std::optional<mir::FunDef> check_only;
+  if (stdlib_depth_ > 0 && propto && !any_var && !void_call)
+    check_only = mir::density_check_only_prefix(f);
+  const mir::FunDef& target_f = check_only ? *check_only : f;
+  std::optional<Val> out =
+      check_only ? std::nullopt : custom_vjp_call(f, args, vars, propto);
+  if (!out) out = function_body(target_f, args, vars, propto);
   if (void_call) return known_scalar(0, true);
   if (!out) refuse(f.name + " returned no value");
   return *out;

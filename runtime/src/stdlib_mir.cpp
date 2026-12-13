@@ -409,15 +409,26 @@ class Splitter {
     d_.checks.push_back(std::move(c));
   }
 
+  // Single source of truth for the three Stan Math densities that return 0.0
+  // for all-data propto BEFORE running domain checks
+  // (prim/prob/{cauchy,double_exponential,skew_double_exponential}_lpdf.hpp).
+  static bool is_propto_before_checks(std::string_view name) {
+    static constexpr std::string_view kAfterBoth[] = {
+        "cauchy_lpdf",
+        "double_exponential_lpdf",
+        "skew_double_exponential_lpdf",
+    };
+    for (std::string_view n : kAfterBoth)
+      if (name == n) return true;
+    return false;
+  }
+
   // Stan Math's order: the checks before both returns, after empty, or
-  // after both empty and all-data propto (cauchy, double_exponential,
-  // skew_double_exponential).
+  // after both empty and all-data propto.
   void order(int empty_at) {
     const int n = (int)d_.checks.size();
     const bool empty_last = empty_at < 0 || empty_at == n;
-    if (!d_.no_propto &&
-        (f_.name == "cauchy_lpdf" || f_.name == "double_exponential_lpdf" ||
-         f_.name == "skew_double_exponential_lpdf")) {
+    if (!d_.no_propto && is_propto_before_checks(f_.name)) {
       d_.order = StdlibDensity::Order::AfterBoth;
     } else if (n == 0 || empty_last) {
       d_.order = StdlibDensity::Order::First;

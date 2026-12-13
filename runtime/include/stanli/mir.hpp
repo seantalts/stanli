@@ -1168,6 +1168,89 @@ class OutputCursor {
   std::optional<size_t> part_taken_;
 };
 
+
+inline bool is_density_name(std::string_view name) {
+  auto ends = [&](std::string_view suf) {
+    return name.size() > suf.size() &&
+           name.substr(name.size() - suf.size()) == suf;
+  };
+  return ends("_lpdf") || ends("_lpmf") || ends("_lupdf") || ends("_lupmf");
+}
+
+inline bool expr_has_check_or_density(const Expr& e) {
+  if (e.kind == Expr::FunApp) {
+    if (is_density_name(e.name) ||
+        (e.name.size() >= 6 && e.name.compare(0, 6, "check_") == 0))
+      return true;
+  }
+  for (const auto& a : e.args)
+    if (expr_has_check_or_density(a)) return true;
+  return false;
+}
+
+inline bool stmt_has_check_or_control(const Stmt& s, bool is_tail) {
+  if (s.kind == Stmt::NRFunApp) return true;
+  if (s.kind == Stmt::Return) {
+    if (!is_tail) return true;
+    return expr_has_check_or_density(s.rhs);
+  }
+  if (expr_has_check_or_density(s.init) || expr_has_check_or_density(s.rhs) ||
+      expr_has_check_or_density(s.target) ||
+      expr_has_check_or_density(s.lower) ||
+      expr_has_check_or_density(s.upper) || expr_has_check_or_density(s.cond))
+    return true;
+  for (const auto& e : s.lhs_idx)
+    if (expr_has_check_or_density(e)) return true;
+  for (const auto& e : s.fn_args)
+    if (expr_has_check_or_density(e)) return true;
+  for (const auto& sub : s.body)
+    if (stmt_has_check_or_control(sub, false)) return true;
+  return false;
+}
+
+// For a propto=true density call whose arguments are all data (no autodiff),
+// Stan Math runs domain/shape checks and returns 0.0 before evaluating dead
+// summands. Trim the pure-math tail after the last check/early-return so dead
+// summands (e.g. mdivide_left_tri_low on a 3x2 Cholesky factor) are never
+// lowered or evaluated.
+inline std::optional<FunDef> density_check_only_prefix(const FunDef& f) {
+  if (!is_density_name(f.name) || f.body.empty()) return std::nullopt;
+  const std::vector<Stmt>* stmts = &f.body;
+  bool wrapped = false;
+  if (stmts->size() == 1 && ((*stmts)[0].kind == Stmt::Block ||
+                             (*stmts)[0].kind == Stmt::SList)) {
+    stmts = &(*stmts)[0].body;
+    wrapped = true;
+  }
+  if (stmts->empty()) return std::nullopt;
+  if (stmts->back().kind == Stmt::Return &&
+      expr_has_check_or_density(stmts->back().rhs))
+    return std::nullopt;
+  int last_keep = -1;
+  for (int i = 0; i < static_cast<int>(stmts->size()); ++i) {
+    const bool is_tail = (i + 1 == static_cast<int>(stmts->size()));
+    if (stmt_has_check_or_control((*stmts)[static_cast<size_t>(i)], is_tail))
+      last_keep = i;
+  }
+  if (last_keep + 1 >= static_cast<int>(stmts->size())) return std::nullopt;
+  FunDef trimmed = f;
+  std::vector<Stmt> body(stmts->begin(), stmts->begin() + last_keep + 1);
+  Stmt ret;
+  ret.kind = Stmt::Return;
+  ret.has_init = true;
+  ret.rhs.kind = Expr::LitReal;
+  ret.rhs.lit = 0.0;
+  ret.rhs.data_only = true;
+  ret.rhs.unsized.leaf = UnsizedLeaf::Real;
+  body.push_back(std::move(ret));
+  if (wrapped) {
+    trimmed.body[0].body = std::move(body);
+  } else {
+    trimmed.body = std::move(body);
+  }
+  return trimmed;
+}
+
 }  // namespace mir
 }  // namespace stanli
 
