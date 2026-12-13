@@ -8222,3 +8222,112 @@ fn parent_message_args_slot_ignores_chunked_child_region() {
     assert_eq!(t.errors.len(), 41);
     assert_eq!(t.errors[0], "message kind=0 id=0 [1.0] [2.0]");
 }
+
+#[test]
+fn large_stack_frame_probestack() {
+    // Swapping two carried N-element vectors in a dynamic-trip For loop
+    // triggers an overlapping parallel assignment (`assign`), allocating a
+    // single 2 * N * 8-byte ExplicitSlot in Cranelift (a constant 3-trip loop
+    // would unroll 3x):
+    //   - N = 1024 -> 16,384 B (16 KiB < 20 KiB, x86-64 unrolled inline probe;
+    //     AArch64 unrolls at most three 4 KiB probes)
+    //   - N = 2048 -> 32,768 B (32 KiB >= x86-64 20 KiB cutoff, looped probe)
+    // Well past Windows' 4 KB guard page / 8 KB __chkstk threshold.
+    for &(n, expected_slot_bytes) in &[(1024usize, 16384u32), (2048usize, 32768u32)] {
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let y = b.arg(n as i32, n as u32);
+        let hi = b.arg(1, (2 * n) as u32);
+        let lo = b.konst(1.0);
+        let iv = b.scalar();
+        let ca = b.vec(n as i32);
+        let cb = b.vec(n as i32);
+        let r = b.region(vec![iv, ca, cb]);
+        b.cur.push(r);
+        b.yield_(&[cb, ca]);
+        b.cur.pop();
+        let out_a = b.vec(n as i32);
+        let out_b = b.vec(n as i32);
+        b.emit(op::FOR, 0, 0, &[lo, hi, x, y], &[out_a, out_b], r, 1, 0);
+        let swapped = [out_a, out_b];
+        let zero = b.konst(0.0);
+        let nm1 = b.konst((n - 1) as f64);
+        let sum = b.for_loop(zero, nm1, &[zero], |b, iv, c| {
+            let a = b.extract(swapped[0], iv);
+            let bv = b.extract(swapped[1], iv);
+            let two = b.konst(2.0);
+            let scaled = b.binary(B_MUL, bv, two);
+            let term = b.binary(B_ADD, a, scaled);
+            vec![b.binary(B_ADD, c[0], term)]
+        })[0];
+        b.target_add(sum);
+        b.entries[0] = fwd;
+
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).expect("decode");
+        let clif = crate::lower::function_clif(&m, 0, 1).expect("function_clif");
+        let total_slot_bytes: u32 = clif
+            .lines()
+            .filter_map(|line| {
+                let (_, rest) = line.split_once("explicit_slot ")?;
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .sum();
+        let slot_marker = format!("explicit_slot {expected_slot_bytes}");
+        assert!(
+            clif.contains(&slot_marker),
+            "expected `{slot_marker}` in CLIF for N={n}, got:\n{clif}"
+        );
+        // N = 1024 must stay strictly below Cranelift's x86-64 20 KiB loop
+        // threshold (PROBE_MAX_UNROLL = 4 * 4 KiB; AArch64 unrolls at most
+        // three 4 KiB probes) so x86-64 exercises unrolled inline probes;
+        // N = 2048 must stay >= 32 KiB so both architectures use the loop.
+        let max_expected = if expected_slot_bytes < 20480 {
+            20480
+        } else {
+            expected_slot_bytes + 4096
+        };
+        assert!(
+            total_slot_bytes >= expected_slot_bytes && total_slot_bytes < max_expected,
+            "expected total explicit_slot bytes in [{expected_slot_bytes}, {max_expected}) for N={n}, got {total_slot_bytes}:\n{clif}"
+        );
+
+        let mut data = Vec::with_capacity(2 * n + 1);
+        let mut want = 0.0f64;
+        for i in 0..n {
+            let xi = 0.25 + 0.001 * (i as f64);
+            let yi = -0.5 + 0.002 * (i as f64);
+            data.push(xi);
+            want += yi + xi * 2.0;
+        }
+        for i in 0..n {
+            data.push(-0.5 + 0.002 * (i as f64));
+        }
+        data.push(3.0);
+
+        // Execute on a fresh thread so Windows starts with minimal committed
+        // stack pages and genuinely exercises inline stack probing.
+        for opt_level in [0u32, 1, 2] {
+            let got = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let table = callouts();
+                    let j = jit(&slr, opt_level);
+                    let mut tf = TestFrame::new(&b, 0, data.clone(), &table);
+                    assert_eq!(tf.run(&j, 0), 0);
+                    tf.f.lp
+                })
+                .join()
+                .expect("worker thread panicked")
+            });
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "N={n} opt_level={opt_level}: got {got}, want {want}"
+            );
+        }
+    }
+}
