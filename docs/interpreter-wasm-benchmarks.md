@@ -55,40 +55,44 @@ python3 tools/bench_interp_wasm.py \
 
 Each round runs fresh single-threaded processes (`STAN_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, etc.) in interleaved AB / BA order, reporting per-model medians, `min..max` ranges across rounds, exact `base / new` speedups, WASM binary size deltas, and regression flags.
 
-## Recorded Baseline (`790f84676`)
+## Recorded Baseline (`7ae88bc23`)
 
-- **Commit:** `790f84676` (`origin/main`)
-- **Host:** Apple Silicon `arm64`, Darwin 25.6.0
+- **Commit:** `7ae88bc23` (`origin/main`)
+- **Host:** Apple M3 Ultra (`arm64`), Darwin 25.6.0
 - **Protocol:** 5 rounds per model, native warmup 150 ms / measure 200 ms (`bench_grad --timed --points 1`), interpreter prep via `bench_grad --prep` (`STANLI_DISABLE_JIT=1`), WASM target window 200 ms (`node tools/bench_wasm.cjs --target-ms 200 --json`, Emscripten 6.0.6)
+- **Builds:** `build-rel` configured with `-DSTANLI_ENABLE_JIT=ON -DSTANLI_EMBED_STANC=ON`; `build-wasm` configured as in the `wheels.yml` browser job. That native build embeds stanc3, so it has no `stanli-compile`. `--compiler` named a wrapper that runs the build's `stanli-vectorize-probe --vectorize-loops on`, the compiler that `harnesses/corpus_bench.py` uses.
 
-### WASM Binary Size (`790f84676`)
+### WASM Binary Size (`7ae88bc23`)
 
 | Artifact | Raw size | Gzip size (level 9) |
 | --- | ---: | ---: |
-| `stanli.wasm` | 18,386,126 B (17.53 MiB) | 4,324,414 B (4.12 MiB) |
+| `stanli.wasm` | 15,684,330 B (14.96 MiB) | 3,878,255 B (3.70 MiB) |
 | `stanli.js` | 79,946 B (0.08 MiB) | 21,052 B (0.02 MiB) |
 
-### Per-Model Latencies (`790f84676`)
+`stanli.wasm` is 2,701,796 B (14.7%) smaller than at `790f84676` (18,386,126 B) and 4,746,136 B (23.2%) smaller than before StanLIR (`5a5af0e99`, 20,430,466 B).
+
+### Per-Model Latencies (`7ae88bc23`)
 
 | Tier | Model | Params | JIT µs/grad (min..max) | Interp µs/grad (min..max) | Interp/JIT | Prep ms | 1st-grad µs | WASM µs/grad (min..max) | WASM/Interp | WASM prep ms |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tiny | `eight_schools-eight_schools_noncentered` | 10 | 0.129 (0.128..0.139) | 0.435 (0.428..0.448) | 3.37x | 1.09 | 17.25 | 0.855 (0.853..0.867) | 1.97x | 43.45 |
-| tiny | `eight_schools-eight_schools_centered` | 10 | 0.131 (0.129..0.133) | 0.415 (0.412..0.426) | 3.17x | 1.03 | 17.92 | 0.840 (0.823..0.864) | 2.02x | 41.76 |
-| tiny | `kidiq-kidscore_momhs` | 3 | 0.881 (0.871..0.888) | 1.141 (1.126..1.152) | 1.30x | 1.07 | 21.08 | 2.100 (2.052..2.112) | 1.84x | 42.16 |
-| tiny | `arK-arK` | 7 | 1.157 (1.134..1.177) | 1.903 (1.860..1.921) | 1.64x | 1.86 | 25.42 | 3.268 (3.243..3.322) | 1.72x | 51.17 |
-| tiny | `earnings-logearn_interaction` | 5 | 4.266 (4.205..4.323) | 4.814 (4.721..4.841) | 1.13x | 1.02 | 28.12 | 7.438 (7.329..7.606) | 1.55x | 43.02 |
-| tiny | `radon_mn-radon_variable_intercept_noncentered` | 89 | 2.865 (2.851..2.883) | 3.629 (3.558..3.649) | 1.27x | 1.83 | 34.92 | 7.197 (7.014..7.459) | 1.98x | 46.67 |
-| medium | `nes1972-nes` | 10 | 10.26 (10.18..10.33) | 11.26 (11.02..11.32) | 1.10x | 3.63 | 36.58 | 17.65 (17.43..17.91) | 1.57x | 50.55 |
-| medium | `wells_data-wells_daae_c_model` | 6 | 13.81 (13.63..14.15) | 13.90 (13.67..13.96) | 1.01x | 1.86 | 28.71 | 34.09 (34.00..34.69) | 2.45x | 45.04 |
-| medium | `butterfly-multi_occupancy` | 106 | 15.47 (14.98..15.74) | 25.70 (25.66..25.95) | 1.66x | 15.24 | 92.00 | 66.21 (66.06..67.51) | 2.58x | 88.69 |
-| medium | `radon_all-radon_pooled` | 3 | 23.96 (23.55..24.05) | 24.24 (23.91..24.51) | 1.01x | 5.62 | 43.88 | 40.90 (39.93..41.20) | 1.69x | 53.72 |
-| large | `science_irt-grsm_latent_reg_irt` | 408 | 65.00 (63.77..65.06) | 67.27 (66.46..67.97) | 1.03x | 7.04 | 119.7 | 131.6 (129.2..134.5) | 1.96x | 71.80 |
-| large | `ecdc0401-covid19imperial_v2` | 51 | 150.6 (150.4..151.1) | 544.7 (538.7..552.4) | 3.62x | 46.19 | 623.4 | 740.0 (736.5..741.9) | 1.36x | 213.65 |
-| large | `election88-election88_full` | 90 | 201.4 (199.5..203.6) | 204.2 (202.8..204.8) | 1.01x | 13.36 | 270.8 | 342.1 (338.4..344.1) | 1.68x | 68.29 |
-| **geomean** | | | **6.242** | **9.481** | **1.52x** | - | - | **17.49** | **1.84x** | - |
+| tiny | `eight_schools-eight_schools_noncentered` | 10 | 0.078 (0.075..0.084) | 0.539 (0.495..0.563) | 6.89x | 1.70 | 26.12 | 0.498 (0.466..0.502) | 0.92x | 43.63 |
+| tiny | `eight_schools-eight_schools_centered` | 10 | 0.097 (0.095..0.105) | 0.595 (0.550..0.628) | 6.14x | 1.75 | 30.17 | 0.489 (0.473..0.492) | 0.82x | 44.34 |
+| tiny | `kidiq-kidscore_momhs` | 3 | 0.766 (0.741..0.814) | 18.24 (17.55..19.54) | 23.82x | 1.83 | 57.58 | 1.124 (1.118..1.217) | 0.06x | 42.52 |
+| tiny | `arK-arK` | 7 | 0.694 (0.647..0.717) | 9.805 (9.319..10.45) | 14.12x | 4.89 | 53.08 | 2.007 (1.766..2.333) | 0.20x | 51.99 |
+| tiny | `earnings-logearn_interaction` | 5 | 2.242 (2.103..2.315) | 51.04 (47.99..52.67) | 22.77x | 1.90 | 81.38 | 5.981 (5.458..6.028) | 0.12x | 44.73 |
+| tiny | `radon_mn-radon_variable_intercept_noncentered` | 89 | 2.318 (2.240..2.481) | 34.63 (33.83..36.79) | 14.94x | 3.19 | 86.08 | 5.327 (5.190..5.428) | 0.15x | 47.80 |
+| medium | `nes1972-nes` | 10 | 10.12 (9.710..10.75) | 83.77 (79.85..88.40) | 8.28x | 7.09 | 131.8 | 13.24 (12.93..13.67) | 0.16x | 51.34 |
+| medium | `wells_data-wells_daae_c_model` | 6 | 13.50 (12.68..13.86) | 12.94 (12.46..13.84) | 0.96x | 1.90 | 29.12 | 29.62 (27.28..29.79) | 2.29x | 46.76 |
+| medium | `butterfly-multi_occupancy` | 106 | 13.19 (12.63..13.97) | 17.94 (16.59..18.55) | 1.36x | 13.72 | 127.5 | 61.66 (59.82..73.48) | 3.44x | 88.24 |
+| medium | `radon_all-radon_pooled` | 3 | 11.98 (11.45..12.80) | 370.0 (346.0..385.4) | 30.87x | 8.15 | 404.5 | 25.61 (24.22..26.91) | 0.07x | 57.61 |
+| large | `science_irt-grsm_latent_reg_irt` | 408 | 60.89 (57.70..64.33) | 73.13 (70.97..76.79) | 1.20x | 7.25 | 126.7 | 129.6 (125.7..134.7) | 1.77x | 72.93 |
+| large | `ecdc0401-covid19imperial_v2` | 51 | 147.4 (135.6..151.4) | 339.4 (336.4..367.1) | 2.30x | 58.67 | 1142.3 | 526.3 (508.1..568.1) | 1.55x | 199.34 |
+| large | `election88-election88_full` | 90 | 181.7 (170.7..186.4) | 613.5 (591.1..647.3) | 3.38x | 29.26 | 736.0 | 256.9 (251.2..264.9) | 0.42x | 72.03 |
+| **geomean** |  |  | **4.811** | **29.18** | **6.07x** | - | - | **12.54** | **0.43x** | - |
 
 ### Key Takeaways
 
-- Across the 13-model suite, the native interpreter is **1.52x** slower than native JIT (geomean), and browser WASM is **1.84x** slower than the native interpreter (**2.80x** slower than native JIT).
-- Models with heavy loop/dispatch overhead (`ecdc0401-covid19imperial_v2` at **3.62x**, `eight_schools` at **3.17x–3.37x**, `butterfly-multi_occupancy` at **1.66x**, `arK` at **1.64x**) show the largest gap between interpreter and JIT and are the primary targets for flat pre-decoded bytecode VM improvements.
-- Large vectorized models (`radon_all-radon_pooled`, `wells_data-wells_daae_c_model`, `election88-election88_full`) are within **1.01x** of native JIT on the native interpreter, while WASM still pays **1.68x–2.45x** due to scalar/libm execution in WASM.
+- Native JIT gradients are 1.30x faster than at `790f84676` (geomean over the suite), and WASM gradients are 1.39x faster.
+- With `STANLI_DISABLE_JIT=1`, the native interpreter is 6.07x slower than native JIT (suite geomean 29.18 µs against 4.811 µs). It is slowest relative to JIT on `radon_all-radon_pooled` (30.9x), `kidiq-kidscore_momhs` (23.8x) and `earnings-logearn_interaction` (22.8x). WASM is also interpreted, yet it is faster than the native interpreter on 9 of 13 models.
+- The previous version of this report (`790f84676`, in Git history) recorded the interpreter at 1.52x of JIT. Its interpreter and first-gradient figures are not comparable with these. A `5d29285d2` build (the parent of `790f84676`) takes 433 µs per gradient on `radon_all-radon_pooled` with `STANLI_DISABLE_JIT=1`, and that report listed 24.24 µs. `7ae88bc23` takes 346–383 µs. So these runs show no regression in the interpreter. They do show that the native JIT-less path runs much slower than the WASM interpreter on the same MIR.
+- First-gradient latency, which falls before background JIT compilation finishes, is 26–1142 µs on this suite. The largest are `ecdc0401-covid19imperial_v2` (1142 µs), `election88-election88_full` (736 µs) and `radon_all-radon_pooled` (404.5 µs).

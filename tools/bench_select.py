@@ -31,7 +31,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 from corpus_inventory import corpus_cases, materialize_data
 
-CONTROLS = ("i319_pois_re", "sw_ar", "eight_schools_noncentered", "hmm_example",
+CONTROLS = ("i319_pois_re2", "sw_ar", "eight_schools_noncentered", "hmm_example",
             "one_comp_mm_elim_abs", "gpcm_latent_reg_irt", "cm_lba2",
             "mlumr_survival_mspline_relaxed", "hierarchical_gp", "kronecker_gp",
             "oncobayes2_blrm_exnex_combo3")

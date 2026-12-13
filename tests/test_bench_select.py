@@ -136,7 +136,7 @@ def relative_spread(summary):
 class ControlTests(unittest.TestCase):
     def test_the_control_set_is_pinned(self):
         self.assertEqual(select.CONTROLS, (
-            "i319_pois_re", "sw_ar", "eight_schools_noncentered", "hmm_example",
+            "i319_pois_re2", "sw_ar", "eight_schools_noncentered", "hmm_example",
             "one_comp_mm_elim_abs", "gpcm_latent_reg_irt", "cm_lba2",
             "mlumr_survival_mspline_relaxed", "hierarchical_gp", "kronecker_gp",
             "oncobayes2_blrm_exnex_combo3"))
