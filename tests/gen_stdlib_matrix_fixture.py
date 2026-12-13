@@ -36,9 +36,13 @@ FAMILIES = [
     ("multi_student_t", "VRVM"),
     ("multi_student_t_cholesky", "VRVM"),
     ("lkj_cov", "MVVR"),
+    ("multi_normal_prec", "VVM"),
+    ("multinomial", "AV"),
+    ("multinomial_logit", "AV"),
+    ("dirichlet_multinomial", "AV"),
 ]
 SLOTS = 4
-NAME = {"M": "m", "V": "v", "R": "r"}
+NAME = {"M": "m", "V": "v", "R": "r", "A": "a"}
 
 
 def text():
@@ -49,6 +53,8 @@ def text():
         out.append(f"  int R{k};")
         out.append(f"  int C{k};")
         out.append(f"  int N{k};")
+    out.append("  int A1;")
+    out.append("  array[A1] int a1_d;")
     for k in range(1, SLOTS + 1):
         out.append(f"  matrix[R{k}, C{k}] m{k}_d;")
         out.append(f"  vector[N{k}] v{k}_d;")
@@ -63,11 +69,21 @@ def text():
     out.append("model {")
     first = True
     for f, (name, types) in enumerate(FAMILIES, start=1):
-        for mask in range(1 << len(types)):
+        is_pmf = types[0] == "A"
+        suf = ("lupmf", "lpmf") if is_pmf else ("lupdf", "lpdf")
+        n_bits = len(types) - (1 if is_pmf else 0)
+        for mask in range(1 << n_bits):
             for propto in (0, 1):
-                args = [NAME[t] + str(k + 1) + ("_p" if mask >> k & 1 else "_d")
-                        for k, t in enumerate(types)]
-                call = (f"{name}_{'lupdf' if propto else 'lpdf'}"
+                args = []
+                bit = 0
+                for k, t in enumerate(types):
+                    if t == "A":
+                        args.append(f"a{k + 1}_d")
+                    else:
+                        args.append(NAME[t] + str(k + 1) +
+                                    ("_p" if mask >> bit & 1 else "_d"))
+                        bit += 1
+                call = (f"{name}_{suf[0] if propto else suf[1]}"
                         f"({args[0]} | {', '.join(args[1:])})")
                 kw = "if" if first else "else if"
                 first = False
@@ -79,7 +95,7 @@ def text():
 
 
 def data():
-    d = {"family": 8, "mask": 1, "propto": 0}
+    d = {"family": 8, "mask": 1, "propto": 0, "A1": 0, "a1_d": []}
     shapes = {1: (2, 3, 0), 2: (3, 3, 0), 3: (0, 0, 2)}
     for k in range(1, SLOTS + 1):
         r, c, n = shapes.get(k, (0, 0, 0))

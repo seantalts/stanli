@@ -297,70 +297,9 @@ std::vector<Case> cases() {
   std::vector<Case> out;
   const int K = 3;
   const MatD S = spd(K, 0.2), W = spd(K, 1.1);
-  const std::vector<int> mvt = testutil::vectorized_idata({}, K, {1, 1}, 0);
-  const std::vector<int> mvt_array =
-      testutil::vectorized_idata({}, K, {2, 1}, 1);
-  const std::vector<double> y = wave(K, 0.3), mu = wave(K, 1.7, 0.5);
-  std::vector<double> y2 = y;
-  for (double v : wave(K, 2.9)) y2.push_back(v);
-  for (unsigned active : {0xfu, 0xeu, 0x5u, 0x8u})
-    for (bool propto : {false, true}) {
-      const std::string tag =
-          "[" + std::to_string(active) + (propto ? " propto]" : "]");
-      out.push_back({"multi_student_t" + tag,
-                     OP_MULTI_STUDENT_T_LPDF,
-                     {y, {4.5}, mu, flat(S)},
-                     mvt,
-                     mode(active, propto),
-                     4});
-      out.push_back({"multi_student_t_cholesky" + tag,
-                     OP_MULTI_STUDENT_T_CHOL_LPDF,
-                     {y, {4.5}, mu, flat(chol(S))},
-                     mvt,
-                     mode(active, propto),
-                     4});
-    }
-  out.push_back({"multi_student_t array",
-                 OP_MULTI_STUDENT_T_LPDF,
-                 {y2, {6.0}, mu, flat(S)},
-                 mvt_array,
-                 mode(0xf, false),
-                 4});
-  for (unsigned active : {0x7u, 0x1u, 0x4u, 0x6u})
-    for (bool propto : {false, true})
-      out.push_back({"multi_normal_prec[" + std::to_string(active) +
-                         (propto ? " propto]" : "]"),
-                     OP_MULTI_NORMAL_PREC_LPDF,
-                     {y, mu, flat(S)},
-                     mvt,
-                     mode(active, propto),
-                     3});
-  out.push_back({"multi_normal_prec array",
-                 OP_MULTI_NORMAL_PREC_LPDF,
-                 {y2, mu, flat(S)},
-                 mvt_array,
-                 mode(0x7, false),
-                 3});
-  const std::vector<int> k_idata{K};
+  // multi_student_t, multi_normal_prec, dirichlet_multinomial, lkj_cov,
   // wishart, inv_wishart, multi_gp and lkj_corr are runtime/stdlib Stan
   // functions, which test_stdlib_matrix compares with Stan Math.
-  for (bool propto : {false, true})
-    out.push_back(
-        {std::string("dirichlet_multinomial") + (propto ? "[propto]" : ""),
-         OP_DIRICHLET_MULTINOMIAL_LPMF,
-         {{0.8, 1.9, 2.6, 0.4}},
-         {3, 0, 5, 1},
-         mode(0x1, propto),
-         1});
-  for (unsigned active : {0xfu, 0x1u, 0x8u})
-    for (bool propto : {false, true})
-      out.push_back(
-          {"lkj_cov[" + std::to_string(active) + (propto ? " propto]" : "]"),
-           OP_LKJ_COV_LPDF,
-           {flat(S), wave(K, 0.1, 0.2), wave(K, 0.9, 0.3), {1.7}},
-           k_idata,
-           mode(active, propto),
-           4});
   out.push_back({"von_mises_cdf",
                  OP_VON_MISES_CDF,
                  {{0.4, -1.1, 2.0}, {0.3}, {1.6}},
@@ -394,129 +333,52 @@ std::vector<Case> cases() {
 // fast path must give for a seed of 1.
 void stan_math_oracle() {
   using stan::math::var;
-  const int K = 3;
-  const MatD S = spd(K, 0.2);
-  const std::vector<double> y = wave(K, 0.3), mu = wave(K, 1.7, 0.5);
-  const std::vector<int> mvt = testutil::vectorized_idata({}, K, {1, 1}, 0);
   {
     stan::math::nested_rev_autodiff nested;
-    Eigen::Matrix<var, -1, 1> yv(K), muv(K);
-    Eigen::Matrix<var, -1, -1> Sv(K, K);
-    for (int i = 0; i < K; ++i) yv(i) = y[(size_t)i], muv(i) = mu[(size_t)i];
-    for (int i = 0; i < K * K; ++i) Sv.data()[i] = S.data()[i];
-    var nu = 4.5;
-    var lp = stan::math::multi_student_t_lpdf<false>(yv, nu, muv, Sv);
+    var y = 0.4, mu = 0.3, kappa = 1.6;
+    var lp = stan::math::von_mises_lcdf(y, mu, kappa);
     lp.grad();
     Options fast;
     fast.unit = true;
-    const Run r = run({"mst oracle",
-                       OP_MULTI_STUDENT_T_LPDF,
-                       {y, {4.5}, mu, flat(S)},
-                       mvt,
-                       mode(0xf, false),
-                       4},
-                      fast);
-    check(r.ready == 1.0, "mst oracle took the fast path");
-    expect_bits("mst oracle value", r.value, lp.val());
-    for (int i = 0; i < K; ++i) {
-      expect_bits("mst oracle dy", r.adj[0][(size_t)i], yv(i).adj());
-      expect_bits("mst oracle dmu", r.adj[2][(size_t)i], muv(i).adj());
-    }
-    expect_bits("mst oracle dnu", r.adj[1][0], nu.adj());
-    for (int i = 0; i < K * K; ++i)
-      expect_bits("mst oracle dSigma", r.adj[3][(size_t)i], Sv.data()[i].adj());
-  }
-  {
-    stan::math::nested_rev_autodiff nested;
-    Eigen::Matrix<var, -1, 1> yv(K), muv(K);
-    Eigen::Matrix<var, -1, -1> Ov(K, K);
-    for (int i = 0; i < K; ++i) yv(i) = y[(size_t)i], muv(i) = mu[(size_t)i];
-    for (int i = 0; i < K * K; ++i) Ov.data()[i] = S.data()[i];
-    var lp = stan::math::multi_normal_prec_lpdf<false>(yv, muv, Ov);
-    lp.grad();
-    Options fast;
-    fast.unit = true;
-    const Run r = run({"mnprec oracle",
-                       OP_MULTI_NORMAL_PREC_LPDF,
-                       {y, mu, flat(S)},
-                       mvt,
-                       mode(0x7, false),
+    const Run r = run({"von_mises_lcdf oracle",
+                       OP_VON_MISES_LCDF,
+                       {{0.4}, {0.3}, {1.6}},
+                       {},
+                       0,
                        3},
                       fast);
-    check(r.ready == 1.0, "mnprec oracle took the fast path");
-    expect_bits("mnprec oracle value", r.value, lp.val());
-    for (int i = 0; i < K; ++i) {
-      expect_bits("mnprec oracle dy", r.adj[0][(size_t)i], yv(i).adj());
-      expect_bits("mnprec oracle dmu", r.adj[1][(size_t)i], muv(i).adj());
-    }
-    for (int i = 0; i < K * K; ++i)
-      expect_bits("mnprec oracle dOmega", r.adj[2][(size_t)i],
-                  Ov.data()[i].adj());
+    check(r.ready == 1.0, "von_mises_lcdf oracle took the fast path");
+    expect_bits("von_mises_lcdf oracle value", r.value, lp.val());
+    expect_bits("von_mises_lcdf oracle dy", r.adj[0][0], y.adj());
+    expect_bits("von_mises_lcdf oracle dmu", r.adj[1][0], mu.adj());
+    expect_bits("von_mises_lcdf oracle dkappa", r.adj[2][0], kappa.adj());
   }
 }
 
 void rejections() {
-  const int K = 3;
-  const MatD S = spd(K, 0.2);
-  const std::vector<int> mvt = testutil::vectorized_idata({}, K, {1, 1}, 0);
-  const std::vector<double> y = wave(K, 0.3), mu = wave(K, 1.7, 0.5);
-  MatD asym = S;
-  asym(0, 1) += 0.5;
-  std::vector<double> nan_y = y;
-  nan_y[1] = kNaN;
-  compare_reject({"mst nu<0",
-                  OP_MULTI_STUDENT_T_LPDF,
-                  {y, {-1.0}, mu, flat(S)},
-                  mvt,
-                  mode(0xf, false),
-                  4});
-  compare_reject({"mst nu=inf",
-                  OP_MULTI_STUDENT_T_LPDF,
-                  {y, {kInf}, mu, flat(S)},
-                  mvt,
-                  mode(0xf, false),
-                  4});
-  compare_reject({"mst asymmetric",
-                  OP_MULTI_STUDENT_T_LPDF,
-                  {y, {4.0}, mu, flat(asym)},
-                  mvt,
-                  mode(0xf, false),
-                  4});
-  compare_reject({"mst nan y",
-                  OP_MULTI_STUDENT_T_LPDF,
-                  {nan_y, {4.0}, mu, flat(S)},
-                  mvt,
-                  mode(0xf, false),
-                  4});
-  compare_reject({"mnprec asymmetric",
-                  OP_MULTI_NORMAL_PREC_LPDF,
-                  {y, mu, flat(asym)},
-                  mvt,
-                  mode(0x7, false),
-                  3});
-  compare_reject({"dirichlet_multinomial alpha<0",
-                  OP_DIRICHLET_MULTINOMIAL_LPMF,
-                  {{0.8, -1.0, 2.6}},
-                  {3, 0, 5},
-                  mode(0x1, false),
-                  1});
   compare_reject({"von_mises_cdf kappa<0",
                   OP_VON_MISES_CDF,
                   {{0.4}, {0.3}, {-1.6}},
                   {},
                   0,
                   3});
+  compare_reject({"neg_binomial_2_lcdf phi<0",
+                  OP_NEG_BINOMIAL_2_LCDF,
+                  {{2.0}, {-1.0}},
+                  {3},
+                  0,
+                  2});
   // A backward after a rejected forward must not find the earlier
   // evaluation's adjoints: the stale flag is set before this forward.
   Options fast;
   fast.unit = true;
   fast.stale_ready = 1.0;
   const Run r = run({"stale",
-                     OP_MULTI_STUDENT_T_LPDF,
-                     {y, {-1.0}, mu, flat(S)},
-                     mvt,
-                     mode(0xf, false),
-                     4},
+                     OP_VON_MISES_CDF,
+                     {{0.4}, {0.3}, {-1.6}},
+                     {},
+                     0,
+                     3},
                     fast);
   check(r.ready == 0.0, "rejected forward clears a stale flag");
 }
@@ -530,20 +392,15 @@ struct Model {
   testutil::Fills fills;
 };
 Model mst_model(bool weighted) {
-  const int K = 3;
   Model m;
   OpList& g = m.g;
-  const int y = g.add_slot(K, true);
-  const int nu = g.add_slot(1, true);
-  const int mu = g.add_slot(K, true);
-  const int sigma = g.add_slot(K * K, false);
+  const int y = g.add_slot(1, true);
+  const int mu = g.add_slot(1, true);
+  const int kappa = g.add_slot(1, true);
   const int lp = g.add_slot(1, false);
-  testutil::add_density(g, OP_MULTI_STUDENT_T_LPDF, {y, nu, mu, sigma}, lp,
-                        testutil::vectorized_idata({}, K, {1, 1}, 0));
-  g.ops.back().variant = mode(0x7, false);
-  m.fills.push_back({sigma, flat(spd(K, 0.2))});
+  testutil::add_density(g, OP_VON_MISES_LCDF, {y, mu, kappa}, lp, {});
   const int other = g.add_slot(1, false);
-  g.add_op(OP_NEG, {nu}, other);
+  g.add_op(OP_NEG, {kappa}, other);
   int term = lp;
   if (weighted) {
     const int two = g.add_slot(1, false);
@@ -592,26 +449,13 @@ void executor_tests() {
 
 int main() {
   for (const Case& c : cases()) compare(c);
-  {
-    const int K = 3;
-    const MatD S = spd(K, 0.2);
-    const std::vector<double> y = wave(K, 0.3);
-    // y and mu are the same slot.
-    compare_alias({"mst y=mu",
-                   OP_MULTI_STUDENT_T_LPDF,
-                   {y, {4.5}, y, flat(S)},
-                   testutil::vectorized_idata({}, K, {1, 1}, 0),
-                   mode(0xf, false),
-                   4},
-                  0, 2);
-    compare_alias({"mnprec y=mu",
-                   OP_MULTI_NORMAL_PREC_LPDF,
-                   {y, y, flat(S)},
-                   testutil::vectorized_idata({}, K, {1, 1}, 0),
-                   mode(0x7, false),
-                   3},
-                  0, 1);
-  }
+  compare_alias({"von_mises y=mu",
+                 OP_VON_MISES_LCDF,
+                 {{0.4}, {0.4}, {1.6}},
+                 {},
+                 0,
+                 3},
+                0, 1);
   stan_math_oracle();
   rejections();
   executor_tests();

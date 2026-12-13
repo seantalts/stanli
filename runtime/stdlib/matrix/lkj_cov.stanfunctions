@@ -1,0 +1,42 @@
+// lkj_cov_lpdf(y | mu, sigma, eta), after Stan Math's
+// prim/prob/lkj_cov_lpdf.hpp.
+real lkj_cov_lpdf(matrix y, vector mu, vector sigma, real eta) {
+  if (rows(mu) != rows(sigma))
+    fatal_error("lkj_cov_lpdf: Rows of location parameter (", rows(mu),
+                ") and columns of scale parameter (", rows(sigma),
+                ") must match in size");
+  check_square("lkj_cov_lpdf", "random variable", y);
+  if (rows(y) != rows(mu))
+    fatal_error("lkj_cov_lpdf: Rows of random variable (", rows(y),
+                ") and rows of location parameter (", rows(mu),
+                ") must match in size");
+  check_positive("lkj_cov_lpdf", "Shape parameter", eta);
+  check_finite_vector("lkj_cov_lpdf", "Location parameter", mu);
+  check_finite_vector("lkj_cov_lpdf", "Scale parameter", sigma);
+  check_finite_rows("lkj_cov_lpdf", "Covariance matrix", y);
+  int K = rows(y);
+  real lp = 0;
+  vector[K] sds = sqrt(diagonal(y));
+  for (k in 1:K) {
+    check_nonnegative("lognormal_lpdf", "Random variable", sds[k]);
+    check_positive_finite("lognormal_lpdf", "Scale parameter", sigma[k]);
+    if (include_summand(y, mu, sigma)) {
+      if (sds[k] == 0) {
+        lp += negative_infinity();
+      } else {
+        real log_sd = log(sds[k]);
+        lp += -0.918938533204672741780329736405617639
+              - 0.5 * square((log_sd - mu[k]) / sigma[k]);
+        if (include_summand(sigma)) lp -= log(sigma[k]);
+        if (include_summand(y)) lp -= log_sd;
+      }
+    }
+  }
+  matrix[K, K] R = quad_form_diag(y, inv(sds));
+  check_corr_matrix("lkj_corr_lpdf", "Correlation matrix", R);
+  if (K == 0) return lp;
+  if (include_summand(eta)) lp += lkj_constant(eta, K);
+  if (include_summand(y, eta))
+    lp += (eta - 1.0) * log_determinant_chol(cholesky_decompose(R));
+  return lp;
+}

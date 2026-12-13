@@ -1746,21 +1746,15 @@ SeedModel unit_seed_model(SeedShape shape) {
   SeedModel out;
   out.M = make([&](Builder& b) {
     KernelSite site;
-    const bool bound = bind_kernel_site(OP_DIRICHLET_MULTINOMIAL_LPMF,
-                                        DensityMode{0x1, false, false}.byte(),
-                                        {2}, 1, {3, 5}, nullptr, &site);
-    expect_true("dirichlet_multinomial site binds", bound);
+    const bool bound = bind_kernel_site(OP_NEG_BINOMIAL_2_LCDF, 0, {1, 1}, 1,
+                                        {3}, nullptr, &site);
+    expect_true("neg_binomial_2_lcdf site binds", bound);
     out.plain_scratch = site.scratch_len;
     out.site = b.add_site(site);
     const ValueId r = b.param(Type::scalar());
     const ValueId eta = b.param(Type::scalar());
-    const auto prior = [&] { return b.concat({r, eta}); };
-    // The loop reads one prior, so that a trip saves nothing on the tape
-    // above the kernel's scratch.
-    const ValueId outer = shape == SeedShape::Loop ? prior() : ValueId{};
     const auto dm = [&] {
-      const ValueId alpha = outer.valid() ? outer : prior();
-      return b.call_kernel(out.site, {alpha}, {Type::scalar()})[0];
+      return b.call_kernel(out.site, {r, eta}, {Type::scalar()})[0];
     };
     switch (shape) {
       case SeedShape::Direct:
@@ -1802,14 +1796,16 @@ SeedModel unit_seed_model(SeedShape shape) {
   return out;
 }
 
-double dm_reference(double r, double eta) {
-  // dirichlet_multinomial_lpmf(ns | alpha) = log N + lbeta(sum(alpha), N)
-  //   - sum over n_i > 0 of (log n_i + lbeta(alpha_i, n_i)), N = sum(ns).
-  const auto lbeta = [](double a, double b) {
-    return std::lgamma(a) + std::lgamma(b) - std::lgamma(a + b);
-  };
-  return std::log(8.0) + lbeta(r + eta, 8.0) - std::log(3.0) - lbeta(r, 3.0) -
-         std::log(5.0) - lbeta(eta, 5.0);
+double dm_reference(double mu, double phi) {
+  // neg_binomial_2_lcdf(3 | mu, phi): log sum_{k=0}^3 pmf(k | mu, phi).
+  double sum = 0.0;
+  for (int k = 0; k <= 3; ++k) {
+    const double lp = std::lgamma(k + phi) - std::lgamma(k + 1.0) -
+                      std::lgamma(phi) + k * std::log(mu / (mu + phi)) +
+                      phi * std::log(phi / (mu + phi));
+    sum += std::exp(lp);
+  }
+  return std::log(sum);
 }
 
 void test_unit_seed_marking() {

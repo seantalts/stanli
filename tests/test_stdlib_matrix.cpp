@@ -52,15 +52,26 @@ enum Family {
   kMultiStudentT,
   kMultiStudentTChol,
   kLkjCov,
+  kMultiNormalPrec,
+  kMultinomial,
+  kMultinomialLogit,
+  kDirichletMultinomial,
 };
 constexpr int kSlots = 4;
 
 struct Arg {
-  char type = 'R';  // M matrix, V vector, R real
+  char type = 'R';  // M matrix, V vector, R real, A int array
   MatD m;
   VecD v;
   double r = 0;
+  std::vector<int> a;
 };
+Arg A(std::vector<int> v) {
+  Arg a;
+  a.type = 'A';
+  a.a = std::move(v);
+  return a;
+}
 Arg M(MatD m) {
   Arg a;
   a.type = 'M';
@@ -115,11 +126,21 @@ std::string vector_json(const VecD& v) {
   return s + "]";
 }
 
+std::string int_array_json(const std::vector<int>& v) {
+  std::string s = "[";
+  for (size_t i = 0; i < v.size(); ++i)
+    s += (i ? "," : "") + std::to_string(v[i]);
+  return s + "]";
+}
+
 std::string data_json(int family, const std::vector<Arg>& args, int mask,
                       bool propto) {
   std::string s = "{\"family\":" + std::to_string(family) +
                   ",\"mask\":" + std::to_string(mask) +
                   ",\"propto\":" + (propto ? "1" : "0");
+  const std::vector<int> a1 =
+      (!args.empty() && args[0].type == 'A') ? args[0].a : std::vector<int>{};
+  s += ",\"A1\":" + std::to_string(a1.size()) + ",\"a1_d\":" + int_array_json(a1);
   for (int k = 0; k < kSlots; ++k) {
     const std::string n = std::to_string(k + 1);
     const bool has = k < (int)args.size();
@@ -225,6 +246,10 @@ Outcome run_interp(int family, const std::vector<Arg>& args, int mask,
 // vars in `vars` in storage order.
 template <typename F>
 void bind(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
+  if (a.type == 'A') {
+    f(a.a);
+    return;
+  }
   if (a.type == 'R') {
     if (active) {
       var x = a.r;
@@ -262,7 +287,9 @@ void bind(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
 template <typename T>
 constexpr char kind() {
   using U = std::decay_t<T>;
-  if constexpr (std::is_arithmetic_v<U> || std::is_same_v<U, var>)
+  if constexpr (std::is_same_v<U, std::vector<int>>)
+    return 'A';
+  else if constexpr (std::is_arithmetic_v<U> || std::is_same_v<U, var>)
     return 'R';
   else if constexpr (U::ColsAtCompileTime == 1)
     return 'V';
@@ -280,6 +307,13 @@ var call(int family, const T&... x) {
     const auto& [a, b] = t;
     using A = decltype(a);
     using B = decltype(b);
+    if constexpr (kind<A>() == 'A' && kind<B>() == 'V') {
+      if (family == kMultinomial) return sm::multinomial_lpmf<P>(a, b);
+      if (family == kMultinomialLogit)
+        return sm::multinomial_logit_lpmf<P>(a, b);
+      if (family == kDirichletMultinomial)
+        return sm::dirichlet_multinomial_lpmf<P>(a, b);
+    }
     if constexpr (kind<A>() == 'M' && kind<B>() == 'R') {
       if (family == kLkjCorr) return sm::lkj_corr_lpdf<P>(a, b);
       if (family == kLkjCorrChol) return sm::lkj_corr_cholesky_lpdf<P>(a, b);
@@ -296,6 +330,10 @@ var call(int family, const T&... x) {
       if (family == kWishartChol) return sm::wishart_cholesky_lpdf<P>(a, b, c);
       if (family == kInvWishartChol)
         return sm::inv_wishart_cholesky_lpdf<P>(a, b, c);
+    }
+    if constexpr (kind<A>() == 'V' && kind<B>() == 'V' && kind<C>() == 'M') {
+      if (family == kMultiNormalPrec)
+        return sm::multi_normal_prec_lpdf<P>(a, b, c);
     }
     if constexpr (kind<A>() == 'M' && kind<B>() == 'M' && kind<C>() == 'V') {
       if (family == kMultiGp) return sm::multi_gp_lpdf<P>(a, b, c);
@@ -335,7 +373,11 @@ Outcome run_stan_math(int family, const std::vector<Arg>& args, int mask,
       lp = propto ? call<true>(family, x...) : call<false>(family, x...);
     };
     const auto a = [&](int k) -> const Arg& { return args[(size_t)k]; };
-    const auto on = [&](int k) { return ((mask >> k) & 1) != 0; };
+    const bool has_int_first = !args.empty() && args[0].type == 'A';
+    const auto on = [&](int k) {
+      if (has_int_first) return k > 0 && (((mask >> (k - 1)) & 1) != 0);
+      return ((mask >> k) & 1) != 0;
+    };
     if (args.size() == 2) {
       bind(a(0), on(0), &vars, [&](const auto& x0) {
         bind(a(1), on(1), &vars, [&](const auto& x1) { finish(x0, x1); });
@@ -397,7 +439,11 @@ const char* kNames[] = {"",
                         "multi_gp_cholesky",
                         "multi_student_t",
                         "multi_student_t_cholesky",
-                        "lkj_cov"};
+                        "lkj_cov",
+                        "multi_normal_prec",
+                        "multinomial",
+                        "multinomial_logit",
+                        "dirichlet_multinomial"};
 
 int compared = 0;
 
@@ -460,13 +506,15 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
 
 void every_mask(const std::string& what, int family,
                 const std::vector<Arg>& args) {
-  for (int mask = 0; mask < (1 << args.size()); ++mask)
+  const size_t n_bits = args.size() - ((!args.empty() && args[0].type == 'A') ? 1 : 0);
+  for (int mask = 0; mask < (1 << n_bits); ++mask)
     for (bool propto : {false, true}) compare(what, family, args, mask, propto);
 }
 
 // Errors: with every argument data and with every argument a parameter.
 void errors(const std::string& what, int family, const std::vector<Arg>& args) {
-  for (int mask : {0, (1 << args.size()) - 1})
+  const size_t n_bits = args.size() - ((!args.empty() && args[0].type == 'A') ? 1 : 0);
+  for (int mask : {0, (1 << n_bits) - 1})
     for (bool propto : {false, true}) compare(what, family, args, mask, propto);
 }
 
@@ -800,8 +848,179 @@ void user_fatal_error() {
 
 }  // namespace
 
+
+
+
+void multi_normal_precs() {
+  for (int k : {1, 2, 3, 4}) {
+    every_mask("K=" + std::to_string(k), kMultiNormalPrec,
+               {V(VecD::LinSpaced(k, -0.5, 0.8)),
+                V(VecD::LinSpaced(k, 0.1, -0.4)), M(spd(k))});
+  }
+  errors("empty", kMultiNormalPrec, {V(VecD(0)), V(VecD(0)), M(MatD(0, 0))});
+  shape_errors("y/mu mismatch", kMultiNormalPrec,
+               {V(VecD::Zero(2)), V(VecD::Zero(3)), M(spd(3))});
+  shape_errors("y/P rows", kMultiNormalPrec,
+               {V(VecD::Zero(3)), V(VecD::Zero(3)), M(spd(2))});
+  shape_errors("y/P cols", kMultiNormalPrec,
+               {V(VecD::Zero(3)), V(VecD::Zero(3)), M(rect(3, 2))});
+  VecD bad_mu = VecD::Zero(3);
+  bad_mu(1) = kInf;
+  errors("mu inf", kMultiNormalPrec, {V(VecD::Zero(3)), V(bad_mu), M(spd(3))});
+  VecD bad_y = VecD::Zero(3);
+  bad_y(2) = kNaN;
+  errors("y nan", kMultiNormalPrec, {V(bad_y), V(VecD::Zero(3)), M(spd(3))});
+  MatD asym = spd(3);
+  asym(0, 1) += 0.5;
+  errors("asymmetric", kMultiNormalPrec,
+         {V(VecD::Zero(3)), V(VecD::Zero(3)), M(asym)});
+  MatD indef = spd(3);
+  indef(2, 2) = -1.0;
+  errors("indefinite", kMultiNormalPrec,
+         {V(VecD::Zero(3)), V(VecD::Zero(3)), M(indef)});
+}
+
+void multinomials() {
+  VecD simplex3(3);
+  simplex3 << 0.2, 0.3, 0.5;
+  VecD simplex_zero(3);
+  simplex_zero << 0.0, 0.4, 0.6;
+  VecD simplex1(1);
+  simplex1 << 1.0;
+  every_mask("K=3", kMultinomial, {A({2, 0, 5}), V(simplex3)});
+  every_mask("K=3 zero prob/count", kMultinomial,
+             {A({0, 3, 2}), V(simplex_zero)});
+  every_mask("K=3 all zero counts", kMultinomial, {A({0, 0, 0}), V(simplex3)});
+  every_mask("K=1", kMultinomial, {A({4}), V(simplex1)});
+  shape_errors("size mismatch", kMultinomial, {A({1, 2}), V(simplex3)});
+  errors("neg count", kMultinomial, {A({1, -1, 2}), V(simplex3)});
+  shape_errors("empty", kMultinomial, {A({}), V(VecD(0))});
+  VecD bad_sum(3);
+  bad_sum << 0.2, 0.3, 0.4;
+  errors("bad sum", kMultinomial, {A({1, 2, 3}), V(bad_sum)});
+  VecD neg_prob(3);
+  neg_prob << -0.2, 0.6, 0.6;
+  errors("neg prob", kMultinomial, {A({1, 2, 3}), V(neg_prob)});
+
+  VecD logits3(3);
+  logits3 << -1.2, 0.4, 2.1;
+  every_mask("K=3", kMultinomialLogit, {A({2, 0, 5}), V(logits3)});
+  every_mask("K=3 all zero counts", kMultinomialLogit,
+             {A({0, 0, 0}), V(logits3)});
+  every_mask("K=1", kMultinomialLogit, {A({4}), V(VecD::Constant(1, 0.5))});
+  shape_errors("size mismatch", kMultinomialLogit, {A({1, 2}), V(logits3)});
+  errors("neg count", kMultinomialLogit, {A({1, -1, 2}), V(logits3)});
+  VecD bad_logit = logits3;
+  bad_logit(1) = kInf;
+  errors("logit inf", kMultinomialLogit, {A({1, 2, 3}), V(bad_logit)});
+
+  every_mask("K=3", kDirichletMultinomial, {A({2, 0, 5}), V(positive(3))});
+  every_mask("K=3 all zero counts", kDirichletMultinomial,
+             {A({0, 0, 0}), V(positive(3))});
+  every_mask("K=1", kDirichletMultinomial, {A({4}), V(positive(1))});
+  shape_errors("size mismatch", kDirichletMultinomial,
+               {A({1, 2}), V(positive(3))});
+  errors("neg count", kDirichletMultinomial, {A({1, -1, 2}), V(positive(3))});
+  VecD bad_alpha = positive(3);
+  bad_alpha(1) = -0.5;
+  errors("alpha<=0", kDirichletMultinomial, {A({1, 2, 3}), V(bad_alpha)});
+  bad_alpha(1) = kInf;
+  errors("alpha inf", kDirichletMultinomial, {A({1, 2, 3}), V(bad_alpha)});
+}
+
+void multi_student_ts() {
+  for (int family : {kMultiStudentT, kMultiStudentTChol}) {
+    const auto sig = [&](int k) {
+      return family == kMultiStudentT ? spd(k) : chol(spd(k));
+    };
+    for (int k : {1, 2, 3, 4}) {
+      every_mask("K=" + std::to_string(k), family,
+                 {V(VecD::LinSpaced(k, -0.4, 0.7)), R(4.5),
+                  V(VecD::LinSpaced(k, 0.2, -0.3)), M(sig(k))});
+    }
+    every_mask("empty", family, {V(VecD(0)), R(4.5), V(VecD(0)), M(MatD(0, 0))});
+    errors("nu<=0", family, {V(VecD::Zero(3)), R(0.0), V(VecD::Zero(3)), M(sig(3))});
+    errors("nu nan", family, {V(VecD::Zero(3)), R(kNaN), V(VecD::Zero(3)), M(sig(3))});
+    errors("nu inf", family, {V(VecD::Zero(3)), R(kInf), V(VecD::Zero(3)), M(sig(3))});
+    shape_errors("y/mu mismatch", family,
+                 {V(VecD::Zero(2)), R(3.0), V(VecD::Zero(3)), M(sig(3))});
+    shape_errors("y/S rows", family,
+                 {V(VecD::Zero(3)), R(3.0), V(VecD::Zero(3)), M(sig(2))});
+    shape_errors("y/S cols", family,
+                 {V(VecD::Zero(3)), R(3.0), V(VecD::Zero(3)), M(rect(3, 2))});
+    VecD bad_mu = VecD::Zero(3);
+    bad_mu(1) = kInf;
+    errors("mu inf", family, {V(VecD::Zero(3)), R(3.0), V(bad_mu), M(sig(3))});
+    VecD bad_y = VecD::Zero(3);
+    bad_y(2) = kNaN;
+    errors("y nan", family, {V(bad_y), R(3.0), V(VecD::Zero(3)), M(sig(3))});
+  }
+  MatD asym = spd(3);
+  asym(0, 1) += 0.5;
+  errors("asymmetric", kMultiStudentT,
+         {V(VecD::Zero(3)), R(3.0), V(VecD::Zero(3)), M(asym)});
+  MatD indef = spd(3);
+  indef(2, 2) = -1.0;
+  errors("indefinite", kMultiStudentT,
+         {V(VecD::Zero(3)), R(3.0), V(VecD::Zero(3)), M(indef)});
+  MatD upper = chol(spd(3));
+  upper(0, 1) = 0.5;
+  errors("upper", kMultiStudentTChol,
+         {V(VecD::Zero(3)), R(3.0), V(VecD::Zero(3)), M(upper)});
+  MatD neg_d = chol(spd(3));
+  neg_d(1, 1) = -0.5;
+  errors("neg diag", kMultiStudentTChol,
+         {V(VecD::Zero(3)), R(3.0), V(VecD::Zero(3)), M(neg_d)});
+}
+
+void lkj_covs() {
+  for (int k : {1, 2, 3, 4}) {
+    every_mask("K=" + std::to_string(k), kLkjCov,
+               {M(spd(k)), V(VecD::LinSpaced(k, -0.3, 0.5)), V(positive(k)),
+                R(2.5)});
+  }
+  every_mask("corr eta=1", kLkjCov,
+             {M(corr(3)), V(VecD::Zero(3)), V(positive(3)), R(1.0)});
+  every_mask("empty", kLkjCov,
+             {M(MatD(0, 0)), V(VecD(0)), V(VecD(0)), R(2.5)});
+  shape_errors("mu/sigma mismatch", kLkjCov,
+               {M(spd(3)), V(VecD::Zero(2)), V(positive(3)), R(2.0)});
+  shape_errors("not square", kLkjCov,
+               {M(rect(2, 3)), V(VecD::Zero(2)), V(positive(2)), R(2.0)});
+  shape_errors("y/mu mismatch", kLkjCov,
+               {M(spd(3)), V(VecD::Zero(2)), V(positive(2)), R(2.0)});
+  errors("eta<=0", kLkjCov,
+         {M(spd(3)), V(VecD::Zero(3)), V(positive(3)), R(0.0)});
+  errors("eta nan", kLkjCov,
+         {M(spd(3)), V(VecD::Zero(3)), V(positive(3)), R(kNaN)});
+  VecD bad_mu = VecD::Zero(3);
+  bad_mu(1) = kInf;
+  errors("mu inf", kLkjCov, {M(spd(3)), V(bad_mu), V(positive(3)), R(2.0)});
+  VecD bad_sig = positive(3);
+  bad_sig(2) = -1.0;
+  errors("sigma<=0", kLkjCov, {M(spd(3)), V(VecD::Zero(3)), V(bad_sig), R(2.0)});
+  bad_sig(2) = kInf;
+  errors("sigma inf", kLkjCov, {M(spd(3)), V(VecD::Zero(3)), V(bad_sig), R(2.0)});
+  MatD bad_y = spd(3);
+  bad_y(0, 2) = kNaN;
+  errors("y nan", kLkjCov, {M(bad_y), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
+  MatD asym = spd(3);
+  asym(0, 1) += 0.5;
+  errors("asymmetric", kLkjCov, {M(asym), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
+  MatD indef = spd(3);
+  indef(0, 1) = indef(1, 0) = 10.0;
+  errors("indefinite", kLkjCov, {M(indef), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
+  MatD neg_diag = spd(3);
+  neg_diag(1, 1) = -1.0;
+  errors("neg diag", kLkjCov, {M(neg_diag), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
+}
+
 int main() {
   wisharts();
+  lkj_covs();
+  multi_student_ts();
+  multi_normal_precs();
+  multinomials();
   lkjs();
   multi_gps();
   user_fatal_error();
