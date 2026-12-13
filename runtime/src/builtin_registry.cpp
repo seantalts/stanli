@@ -1907,7 +1907,7 @@ int evaluate_integer_unary_builtin(const BuiltinSpec& spec, int value) {
     case OP_NEG:
       return int_negate(value);
     case OP_ABS:
-      return value < 0 ? -value : value;
+      return int_abs(value);
     case OP_TO_INT:
       return value;
     default:

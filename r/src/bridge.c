@@ -88,8 +88,6 @@ static __typeof__(stanli_reduce_sum_fallback)* p_reduce_sum_fallback;
 static __typeof__(stanli_n_field_layouts)* p_n_field_layouts;
 static __typeof__(stanli_field_layouts)* p_field_layouts;
 static __typeof__(stanli_model_new_with_opts)* p_model_new_with_opts;
-static __typeof__(stanli_model_new_from_stan_named)*
-    p_model_new_from_stan_named;
 static __typeof__(stanli_compile_stan)* p_compile_stan;
 /* Optional: runtimes before stanli_compile_stan_for_model and the data
  * declarations fall back to stanli_compile_stan and to writing data
@@ -113,11 +111,6 @@ static __typeof__(stanli_compilation_n_messages)* p_compilation_n_messages;
 static __typeof__(stanli_compilation_message_kind)* p_compilation_message_kind;
 static __typeof__(stanli_compilation_message)* p_compilation_message;
 static __typeof__(stanli_compilation_free)* p_compilation_free;
-static __typeof__(stanli_model_n_compiler_messages)*
-    p_model_n_compiler_messages;
-static __typeof__(stanli_model_compiler_message_kind)*
-    p_model_compiler_message_kind;
-static __typeof__(stanli_model_compiler_message)* p_model_compiler_message;
 static __typeof__(stanli_n_variables)* p_n_variables;
 static __typeof__(stanli_variable_name)* p_variable_name;
 static __typeof__(stanli_variable_n_dims)* p_variable_n_dims;
@@ -157,8 +150,6 @@ static __typeof__(stanli_param_block_size)* p_param_block_size;
 static __typeof__(stanli_variable_n_annotations)* p_variable_n_annotations;
 static __typeof__(stanli_variable_annotation)* p_variable_annotation;
 static __typeof__(stanli_unconstrain_inits)* p_unconstrain_inits;
-static __typeof__(stanli_n_constrained)* p_n_constrained;
-static __typeof__(stanli_constrained_name)* p_constrained_name;
 static __typeof__(stanli_constrain)* p_constrain;
 static __typeof__(stanli_sample_opts_init)* p_sample_opts_init;
 static __typeof__(stanli_n_stored_draws)* p_n_stored_draws;
@@ -369,7 +360,6 @@ SEXP stanli_bridge_load(SEXP path) {
   }
 
   BIND("stanli_model_new_with_opts", p_model_new_with_opts);
-  BIND("stanli_model_new_from_stan_named", p_model_new_from_stan_named);
   BIND("stanli_compile_stan", p_compile_stan);
   BIND_OPTIONAL("stanli_compile_stan_for_model", p_compile_stan_for_model);
   BIND_OPTIONAL("stanli_data_declarations_new", p_data_declarations_new);
@@ -390,9 +380,6 @@ SEXP stanli_bridge_load(SEXP path) {
   BIND("stanli_compilation_message_kind", p_compilation_message_kind);
   BIND("stanli_compilation_message", p_compilation_message);
   BIND("stanli_compilation_free", p_compilation_free);
-  BIND("stanli_model_n_compiler_messages", p_model_n_compiler_messages);
-  BIND("stanli_model_compiler_message_kind", p_model_compiler_message_kind);
-  BIND("stanli_model_compiler_message", p_model_compiler_message);
   BIND("stanli_n_variables", p_n_variables);
   BIND("stanli_variable_name", p_variable_name);
   BIND("stanli_variable_n_dims", p_variable_n_dims);
@@ -432,8 +419,6 @@ SEXP stanli_bridge_load(SEXP path) {
   BIND_OPTIONAL("stanli_variable_n_annotations", p_variable_n_annotations);
   BIND_OPTIONAL("stanli_variable_annotation", p_variable_annotation);
   BIND("stanli_unconstrain_inits", p_unconstrain_inits);
-  BIND("stanli_n_constrained", p_n_constrained);
-  BIND("stanli_constrained_name", p_constrained_name);
   BIND("stanli_constrain", p_constrain);
   BIND("stanli_sample_opts_init", p_sample_opts_init);
   BIND("stanli_n_stored_draws", p_n_stored_draws);
@@ -534,14 +519,13 @@ static void flush_messages_cb(void* unused) {
   flush_messages();
 }
 
-SEXP stanli_r_model_new(SEXP code, SEXP data_json, SEXP is_mir, SEXP seed,
+SEXP stanli_r_model_new(SEXP mir, SEXP data_json, SEXP seed,
                         SEXP threads_per_chain, SEXP allow_interpreter,
-                        SEXP file, SEXP parallel_blas) {
+                        SEXP parallel_blas) {
   require_loaded();
   char err[8192];
   err[0] = '\0';
-  stanli_model* m;
-  const char* text = CHAR(STRING_ELT(code, 0));
+  const char* text = CHAR(STRING_ELT(mir, 0));
   const char* data = CHAR(STRING_ELT(data_json, 0));
   const uint32_t construction_seed = (uint32_t)asReal(seed);
   const int threads = asInteger(threads_per_chain);
@@ -552,11 +536,7 @@ SEXP stanli_r_model_new(SEXP code, SEXP data_json, SEXP is_mir, SEXP seed,
                             0,
                             0,
                             asLogical(parallel_blas) == TRUE};
-  const char* label = file_label(file);
-  if (asLogical(is_mir))
-    m = p_model_new_with_opts(text, data, &opts, err, sizeof err);
-  else
-    m = p_model_new_from_stan_named(text, label, data, &opts, err, sizeof err);
+  stanli_model* m = p_model_new_with_opts(text, data, &opts, err, sizeof err);
   flush_messages();
   if (m == NULL) error("%s", err[0] ? err : "stanli: model compilation failed");
   SEXP ext = PROTECT(R_MakeExternalPtr(m, R_NilValue, R_NilValue));
@@ -599,18 +579,6 @@ static void set_compiler_message(SEXP out, int64_t i,
   SET_STRING_ELT(VECTOR_ELT(out, 0), (R_xlen_t)i,
                  mkChar(kind == STANLI_COMPILER_WARNING ? "warning" : "other"));
   SET_STRING_ELT(VECTOR_ELT(out, 1), (R_xlen_t)i, mkCharCE(text, CE_UTF8));
-}
-
-SEXP stanli_r_compiler_messages(SEXP m) {
-  require_loaded();
-  const stanli_model* mm = model_ptr(m);
-  const int64_t n = p_model_n_compiler_messages(mm);
-  SEXP out = PROTECT(compiler_messages(n));
-  for (int64_t i = 0; i < n; ++i)
-    set_compiler_message(out, i, p_model_compiler_message_kind(mm, i),
-                         p_model_compiler_message(mm, i));
-  UNPROTECT(1);
-  return out;
 }
 
 /* list(name = character, dims = list of integer vectors): the constrained
@@ -791,19 +759,6 @@ SEXP stanli_r_warnings(SEXP m) {
 /* Read-only validity check for handles serialized through saveRDS(). */
 SEXP stanli_r_model_alive(SEXP m) {
   return ScalarLogical(TYPEOF(m) == EXTPTRSXP && R_ExternalPtrAddr(m) != NULL);
-}
-
-/* Declared parameters only: inverse transforms ignore TP/GQ list entries,
- * just as RStan's variable context does. */
-SEXP stanli_r_parameter_columns(SEXP m) {
-  require_loaded();
-  stanli_model* mm = model_ptr(m);
-  const int64_t n = p_n_constrained(mm);
-  SEXP names = PROTECT(allocVector(STRSXP, (R_xlen_t)n));
-  for (int64_t i = 0; i < n; ++i)
-    SET_STRING_ELT(names, (R_xlen_t)i, mkChar(p_constrained_name(mm, i)));
-  UNPROTECT(1);
-  return names;
 }
 
 /* RStan constrain_pars includes transformed parameters and generated

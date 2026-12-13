@@ -1360,65 +1360,70 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
     }
 
-    /// One iteration of the loop over `body`: a scope whose dirty slots are
-    /// stored at its end, unless it is `fast`.
-    pub(super) fn iteration(
-        &mut self,
-        fast: bool,
-        body: u32,
-        f: impl FnOnce(&mut Self) -> Result<(), Fail>,
-    ) -> Result<(), Fail> {
-        self.push_scope(true, fast);
-        self.scopes.last_mut().unwrap().body = body;
-        // The last iteration after fast ones (`counted_loop`).
-        if !fast && self.peeled_last {
-            self.scopes.last_mut().unwrap().peeled = true;
-            self.peeled_last = false;
-        }
-        f(self)?;
-        self.flush_loop();
-        self.pop_scope();
-        Ok(())
-    }
-
-    /// `trip` iterations of `body` (given the iteration number), with the
-    /// dirty slots stored after each. When `peel` allows, the last
-    /// iteration is a separate copy, and the others store nothing and may
-    /// defer Select arms (see `Scope::fast` and `lazy_on`).
+    /// `trip` iterations of `body` (given the iteration number `0..trip`) with
+    /// a single loop body. Promoted slots written by the body stay in SSA
+    /// variables across all iterations and are flushed to memory once on the
+    /// `trip > 0` exit block (`after_loop`).
     pub(super) fn counted_loop(
         &mut self,
         trip: Value,
         body_region: u32,
         body: &mut dyn FnMut(&mut Self, Value) -> Result<(), Fail>,
     ) -> Result<(), Fail> {
-        let peel = self.peel
-            && region_size(self.m, body_region, PEEL_OPS, 0) < PEEL_OPS
-            && !nests_loop(self.m, body_region, 0);
-        if !peel {
-            return self.count_loop(trip, &mut |l, t| {
-                let Ix::D(t) = t else { unreachable!() };
-                l.iteration(false, body_region, |l| body(l, t))
-            });
+        let var: Variable = self.b.declare_var(I64);
+        let zero = self.iconst(0);
+        self.b.def_var(var, zero);
+        let bodyb = self.b.create_block();
+        let after_loop = self.b.create_block();
+        let exit = self.b.create_block();
+        let any = self.b.ins().icmp(IntCC::SignedLessThan, zero, trip);
+        self.b.ins().brif(any, bodyb, &[], exit, &[]);
+        self.b.switch_to_block(bodyb);
+        self.push_scope(true);
+        self.scopes.last_mut().unwrap().body = body_region;
+        // Pre-seed actively promoted `Adj` keys touched anywhere in the body
+        // so a cold failure edge positioned before an adjoint write in program
+        // order still flushes updates carried around the backedge from prior
+        // trips. Gated on active promotion (`light_depth > 0` or `held`) so a
+        // later non-light loop never flushes a stale SSA variable left over in
+        // `self.vars` from an earlier light loop.
+        if (self.light_depth > 0 || !self.held.is_empty())
+            && body_region != NONE
+            && (body_region as usize) < self.m.regions.len()
+        {
+            let mut keys = Vec::new();
+            let mut seen = HashSet::default();
+            let mut on_stack = vec![false; self.m.regions.len()];
+            on_stack[body_region as usize] = true;
+            for &a in &self.m.regions[body_region as usize].args {
+                self.touched_value(a, &mut keys, &mut seen);
+            }
+            for &qi in &self.m.regions[body_region as usize].ops {
+                let q = self.m.ops[qi as usize];
+                self.touched(&q, &mut keys, &mut seen, &mut on_stack, 1);
+            }
+            let fail_adj: Vec<(Sp, i64)> = keys
+                .into_iter()
+                .filter(|k| {
+                    k.0 == Sp::Adj
+                        && self.vars.contains_key(k)
+                        && ((self.light_depth > 0 && self.promo.slots.contains(k))
+                            || self.held.contains(k))
+                })
+                .collect();
+            self.scopes.last_mut().unwrap().fail_adj_keys = fail_adj;
         }
-        #[cfg(test)]
-        if self.op_insts.is_none() {
-            let n = region_size(self.m, body_region, usize::MAX, 0);
-            PEELED.with(|p| p.borrow_mut().push(n));
-        }
-        let last = self.b.ins().iadd_imm_s(trip, -1);
-        self.count_loop(last, &mut |l, t| {
-            let Ix::D(t) = t else { unreachable!() };
-            l.iteration(true, body_region, |l| body(l, t))
-        })?;
-        let fin = self.b.create_block();
-        let after = self.b.create_block();
-        let any = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, trip, 0);
-        self.b.ins().brif(any, fin, &[], after, &[]);
-        self.b.switch_to_block(fin);
-        self.peeled_last = true;
-        self.iteration(false, body_region, |l| body(l, last))?;
-        self.b.ins().jump(after, &[]);
-        self.b.switch_to_block(after);
+        let i = self.b.use_var(var);
+        body(self, i)?;
+        let next = self.b.ins().iadd_imm_s(i, 1);
+        self.b.def_var(var, next);
+        let more = self.b.ins().icmp(IntCC::SignedLessThan, next, trip);
+        self.b.ins().brif(more, bodyb, &[], after_loop, &[]);
+        self.b.switch_to_block(after_loop);
+        self.flush_loop();
+        self.pop_scope();
+        self.b.ins().jump(exit, &[]);
+        self.b.switch_to_block(exit);
         Ok(())
     }
 
@@ -1659,7 +1664,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// wrote (see `foreign_consts`), a check of their slots chooses between
     /// a copy that knows their values and a plain copy for any other frame.
     pub(super) fn lower_for(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
-        let facts = if self.peel && !self.guarded {
+        let facts = if self.opt && !self.guarded {
             self.foreign_consts(o)
         } else {
             Vec::new()
@@ -1685,8 +1690,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.guarded = true;
         for (blk, specialize) in [(known, true), (plain, false)] {
             self.b.switch_to_block(blk);
-            self.push_scope(false, false);
-            let peel = self.peel;
+            self.push_scope(false);
+            let opt = self.opt;
             if specialize {
                 // The slot equals the constant, so its shadow is exact.
                 for &(v, c) in &facts {
@@ -1695,10 +1700,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.scopes.last_mut().unwrap().marked.push(slot);
                 }
             } else {
-                self.peel = false;
+                self.opt = false;
             }
             let r = self.lower_for_body(oi, o);
-            self.peel = peel;
+            self.opt = opt;
             self.pop_scope();
             r?;
             self.b.ins().jump(merge, &[]);
@@ -1826,7 +1831,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let done = self.b.create_block();
         self.b.ins().jump(header, &[]);
         self.b.switch_to_block(header);
-        self.push_scope(true, false);
+        self.push_scope(true);
         let y = self.region(before)?;
         let Some(yi) = y else {
             return bad(oi, o, "the before region ends without a Yield");
@@ -1890,7 +1895,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let outs = self.outs(o);
         for (blk, k) in [(then_b, 0), (else_b, 1)] {
             self.b.switch_to_block(blk);
-            self.push_scope(false, false);
+            self.push_scope(false);
             let y = self.region(self.m.region_of(o, k))?;
             if !outs.is_empty() {
                 let ys = self.yield_of(oi, o, y, 0, outs.len())?;

@@ -61,3 +61,122 @@ test_that("model sampling exactly preserves draws, diagnostics, RNG and starts",
   expect_identical(first$draws(),second$draws())
   expect_identical(first$sampler_diagnostics(),second$sampler_diagnostics())
 })
+
+test_that("cstan_model caches MIR across repeated sample calls", {
+  skip_without_runtime()
+  root <- tempfile("cstan-includes")
+  dir.create(file.path(root, "functions"), recursive = TRUE)
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+  writeLines("real twice(real x) { return 2 * x; }",
+             file.path(root, "functions", "twice.stan"))
+  code <- "
+functions {
+#include functions/twice.stan
+}
+parameters { real mu; }
+model { mu ~ normal(twice(1.5), 1); }
+"
+  compiles <- 0L
+  real_compile <- stanli:::compile_stan_mir
+  testthat::local_mocked_bindings(
+    compile_stan_mir = function(...) {
+      compiles <<- compiles + 1L
+      real_compile(...)
+    },
+    .package = "stanli"
+  )
+
+  model <- cstan_model(code, include_paths = root)
+  fit1 <- model$sample(chains = 1, iter_warmup = 20, iter_sampling = 20,
+                       seed = 7, refresh = 0)
+  expect_identical(compiles, 1L)
+
+  # Deleting the #include file does not break subsequent $sample() calls.
+  unlink(file.path(root, "functions", "twice.stan"))
+  fit2 <- model$sample(chains = 1, iter_warmup = 20, iter_sampling = 20,
+                       seed = 7, refresh = 0)
+  expect_identical(compiles, 1L)
+  expect_identical(fit2$draws(), fit1$draws())
+
+  # Compiler warnings are emitted once on first $sample(), not repeated.
+  warn_code <- "parameters { real mu; } model { real half = 1 / 2; mu ~ normal(half, 1); }"
+  wm <- cstan_model(warn_code)
+  expect_warning(
+    wm$sample(chains = 1, iter_warmup = 20, iter_sampling = 20, seed = 1, refresh = 0),
+    "integer division"
+  )
+  expect_no_warning(
+    wm$sample(chains = 1, iter_warmup = 20, iter_sampling = 20, seed = 2, refresh = 0)
+  )
+
+  # Failed data validation after compilation preserves cached MIR on retry.
+  dir2 <- tempfile("cstan-retry-")
+  dir.create(file.path(dir2, "functions"), recursive = TRUE)
+  on.exit(unlink(dir2, recursive = TRUE), add = TRUE)
+  writeLines("real shift_x(real x) { return x + 2.0; }",
+             file.path(dir2, "functions", "shift.stan"))
+  data_code <- paste(
+    "functions { #include functions/shift.stan }",
+    "data { real mu; }",
+    "parameters { real x; }",
+    "model { x ~ normal(shift_x(mu), 1); }",
+    sep = "\n"
+  )
+  dm <- cstan_model(data_code, include_paths = dir2)
+  expect_error(dm$sample(data = list(), chains = 1, iter_warmup = 10,
+                         iter_sampling = 10, seed = 1, refresh = 0))
+  unlink(file.path(dir2, "functions", "shift.stan"))
+  fit_retry <- dm$sample(data = list(mu = 1.0), chains = 1, iter_warmup = 10,
+                         iter_sampling = 10, seed = 1, refresh = 0)
+  expect_identical(dim(fit_retry$draws())[1L], 10L)
+
+  # Nested sample_cstan() inside an init callback uses its own include_paths.
+  dir_a <- tempfile("cstan-inc-a-")
+  dir_b <- tempfile("cstan-inc-b-")
+  dir.create(file.path(dir_a, "functions"), recursive = TRUE)
+  dir.create(file.path(dir_b, "functions"), recursive = TRUE)
+  on.exit(unlink(c(dir_a, dir_b), recursive = TRUE), add = TRUE)
+  writeLines("real val() { return 0.0; }", file.path(dir_a, "functions", "v.stan"))
+  writeLines("real val() { return 100.0; }", file.path(dir_b, "functions", "v.stan"))
+  nested_code <- paste(
+    "functions { #include functions/v.stan }",
+    "parameters { real x; }",
+    "model { x ~ normal(val(), 0.01); }",
+    sep = "\n"
+  )
+  outer_m <- cstan_model(nested_code, include_paths = dir_a)
+  inner_mean <- NULL
+  outer_fit <- outer_m$sample(
+    chains = 1, iter_warmup = 20, iter_sampling = 20, seed = 1, refresh = 0,
+    init = function() {
+      inner_fit <- sample_cstan(nested_code, include_paths = dir_b,
+                                chains = 1, iter_warmup = 20, iter_sampling = 20,
+                                seed = 2, refresh = 0)
+      inner_mean <<- mean(inner_fit$draws()[, , "x"])
+      list(x = 0.0)
+    }
+  )
+  expect_gt(inner_mean, 90.0)
+  expect_lt(abs(mean(outer_fit$draws()[, , "x"])), 5.0)
+
+  # A warning handler building another model during compilation cannot poison the cache.
+  warn_outer <- "parameters { real outer_x; } model { real half = 1 / 2; outer_x ~ normal(half, 1); }"
+  inner_code <- "parameters { real inner_y; } model { inner_y ~ normal(0, 1); }"
+  wm_reent <- cstan_model(warn_outer)
+  handler_ran <- FALSE
+  withCallingHandlers(
+    wm_reent$sample(chains = 1, iter_warmup = 10, iter_sampling = 10, seed = 1, refresh = 0),
+    warning = function(w) {
+      if (!handler_ran) {
+        handler_ran <<- TRUE
+        stanli_model(code = inner_code)
+      }
+      invokeRestart("muffleWarning")
+    }
+  )
+  expect_true(handler_ran)
+  fit_cached <- wm_reent$sample(chains = 1, iter_warmup = 10, iter_sampling = 10,
+                                seed = 2, refresh = 0)
+  expect_true("outer_x" %in% dimnames(fit_cached$draws())$variable)
+  expect_false("inner_y" %in% dimnames(fit_cached$draws())$variable)
+})

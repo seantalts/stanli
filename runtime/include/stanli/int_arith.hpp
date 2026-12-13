@@ -45,6 +45,8 @@ inline int int_negate(int a) {
   return static_cast<int>(0u - static_cast<uint32_t>(a));
 }
 
+inline int int_abs(int a) { return a < 0 ? int_negate(a) : a; }
+
 }  // namespace stanli
 
 #endif

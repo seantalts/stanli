@@ -879,14 +879,17 @@ class Exec {
     case OpKind::Const: {
       if (filled(oi)) return 0;
       const ValueId y = out(op);
-      std::memcpy(V(y), m_.pool.data() + op.aux, (size_t)L(y) * sizeof(double));
+      if (const int64_t n = L(y); n > 0)
+        std::memcpy(V(y), m_.pool.data() + op.aux, (size_t)n * sizeof(double));
       return 0;
     }
     case OpKind::Arg: {
+      const ValueId y = out(op);
+      const int64_t n = L(y);
+      if (n == 0) return 0;
       if (!f_.data) throw std::logic_error("StanLIR: no data bound");
       if (f_.data == skips_.data && filled(oi)) return 0;
-      const ValueId y = out(op);
-      std::memcpy(V(y), f_.data + op.aux, (size_t)L(y) * sizeof(double));
+      std::memcpy(V(y), f_.data + op.aux, (size_t)n * sizeof(double));
       return 0;
     }
     case OpKind::Unary: {
@@ -3530,7 +3533,8 @@ class VmCompiler {
       case OpKind::Arg: {
         if (filled_arg(oi)) return;
         const ValueId y = m_.out(op);
-        emit(VmOp::ArgCopy, 0, 0, voff(y), op.aux, (uint32_t)vlen(y));
+        if (const int64_t len = vlen(y); len > 0)
+          emit(VmOp::ArgCopy, 0, 0, voff(y), op.aux, (uint32_t)len);
         return;
       }
       case OpKind::Unary: {
@@ -5377,8 +5381,10 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(ArgCopy)
-  if (!f.data) throw std::logic_error("StanLIR: no data bound");
-  std::memcpy(vals + ins.a, f.data + ins.b, (size_t)ins.c * sizeof(double));
+  if (ins.c > 0) {
+    if (!f.data) throw std::logic_error("StanLIR: no data bound");
+    std::memcpy(vals + ins.a, f.data + ins.b, (size_t)ins.c * sizeof(double));
+  }
   VM_NEXT()
 
   VM_CASE(SCopy)

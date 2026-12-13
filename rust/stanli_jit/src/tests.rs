@@ -1,6 +1,6 @@
 //! Differential tests of the lowering's loop optimizations.
 //!
-//! Opt level 0 lowers loops plainly: no peeled last iteration, no deferred
+//! Opt level 0 lowers loops plainly: no deferred
 //! Select arms and no loop copies chosen by constant checks. The runtime's
 //! conformance suite checks that lowering against the interpreter. These
 //! tests run the same modules at opt levels 0 and 2 and require the whole
@@ -441,749 +441,46 @@ impl Builder {
     /// `tests::Builder` (production modules get their plans from C++
     /// `plan_module_block_loops` in `stanlir_block_plan.cpp`).
     fn write_test_block_plans(&self, w: &mut Vec<u8>) {
-        use crate::slr1_gen::{
-            adj, bin, block_callout, cmp, un, FMA_CONTRACTED, FOR_BLOCK, FOR_REVERSE, IF_PUSH_BIT,
-            K_COMPENSATED, LOOP_PUSH_TRIP,
-        };
-        use std::collections::{HashMap, HashSet};
-
-        const CAST_TO_F64: u16 = 0;
-        const CAST_TO_I32: u16 = 1;
-        const CAST_TO_I1: u16 = 2;
-        const TERNARY_FMA: u16 = 0;
-        const OP_FLAG_MAY_THROW: u8 = 1 << 0;
-        const OP_FLAG_ADJ_OVERWRITE: u8 = 1 << 3;
-
-        let inp = |o: &OpRec, k: usize| self.operands[o.first_in as usize + k];
-        let outp = |o: &OpRec, k: usize| self.operands[o.first_out as usize + k];
-        let len = |v: u32| self.types[v as usize].1 as i64;
-        let is_exact_int = |c: f64| -> Option<i64> {
-            if c.is_finite() && c == c.trunc() && c >= i32::MIN as f64 && c <= i32::MAX as f64 {
-                Some(c as i64)
-            } else {
-                None
-            }
-        };
-
-        let mut plans: Vec<(u32, u32, crate::slr1::BlockSimdPlan)> = Vec::new();
+        use crate::slr1::BLOCK_PLAN_MAGIC;
+        let mut plans = Vec::new();
         for (fi, f) in self.functions.iter().enumerate() {
-            let has_cell =
-                |v: u32| (v as usize) < f.val_to_cell.len() && f.val_to_cell[v as usize] != NONE;
-            let adj_off = |v: u32| -> Option<i64> {
-                if !has_cell(v) {
-                    return None;
-                }
-                let c = f.val_to_cell[v as usize] as usize;
-                let &at = f.cells.get(c)?;
-                if at < 0 || at + len(v) > f.n_adj {
-                    None
-                } else {
-                    Some(at)
-                }
-            };
-            let comp_off = |v: u32| -> Option<i64> {
-                if !has_cell(v) {
-                    return None;
-                }
-                let ci = f.val_to_cell[v as usize] as usize;
-                let &ec = f.comp.get(ci)?;
-                if ec == NONE {
-                    None
-                } else {
-                    f.cells.get(ec as usize).copied()
-                }
-            };
             let mut stack = vec![f.body];
             while let Some(ri) = stack.pop() {
                 for &oi in &self.regions[ri as usize].1 {
                     let o = &self.ops[oi as usize];
-                    for k in 0..o.n_regions as u32 {
-                        stack.push(o.first_region + k);
+                    stack.extend(o.first_region..o.first_region + o.n_regions as u32);
+                    if let Some(p) = self.collect_test_block_plan(f, oi) {
+                        plans.push((fi as u32, oi, p));
                     }
-                    if o.kind != op::FOR
-                        || (o.law & FOR_BLOCK) == 0
-                        || (o.law & (FOR_REVERSE | LOOP_PUSH_TRIP)) != 0
-                        || o.n_out != 0
-                        || o.n_regions != 1
-                    {
-                        continue;
-                    }
-                    let body = o.first_region as usize;
-                    let (bargs, bops) = (&self.regions[body].0, &self.regions[body].1);
-                    if bops.is_empty() || bops.len() > 256 || bargs.len() != 1 || len(bargs[0]) != 1
-                    {
-                        continue;
-                    }
-                    let iv = bargs[0];
-                    let mut p = crate::slr1::BlockSimdPlan::default();
-                    let mut defined = HashSet::new();
-                    let mut cells = HashSet::new();
-                    let mut ok = true;
-                    for &boi in bops {
-                        let bo = &self.ops[boi as usize];
-                        for k in 0..bo.n_out as usize {
-                            let y = outp(bo, k);
-                            if len(y) != 1 {
-                                ok = false;
-                            }
-                            defined.insert(y);
-                            if has_cell(y) {
-                                if let Some(off) = adj_off(y) {
-                                    cells.insert(off);
-                                } else {
-                                    ok = false;
-                                }
-                            }
-                        }
-                        if bo.kind == op::IF && bo.n_regions == 2 && bo.n_out > 0 {
-                            for r in bo.first_region..bo.first_region + 2 {
-                                for &roi in &self.regions[r as usize].1 {
-                                    let ro = &self.ops[roi as usize];
-                                    for k in 0..ro.n_out as usize {
-                                        let y = outp(ro, k);
-                                        if len(y) != 1 {
-                                            ok = false;
-                                        }
-                                        defined.insert(y);
-                                        if has_cell(y) {
-                                            if let Some(off) = adj_off(y) {
-                                                cells.insert(off);
-                                            } else {
-                                                ok = false;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for &boi in bops {
-                        let bo = &self.ops[boi as usize];
-                        if bo.kind == op::ADJ_ZERO && bo.n_in == 1 {
-                            let v = inp(bo, 0);
-                            if len(v) != 1 || !defined.contains(&v) {
-                                ok = false;
-                            } else if let Some(off) = adj_off(v) {
-                                cells.insert(off);
-                            } else {
-                                ok = false;
-                            }
-                        }
-                        if bo.kind == op::ADJ_READ
-                            && (bo.n_in != 1
-                                || adj_off(inp(bo, 0)).is_none_or(|o| !cells.contains(&o)))
-                        {
-                            ok = false;
-                        }
-                    }
-                    if !ok {
-                        continue;
-                    }
-                    p.cell_tiles = cells.iter().copied().collect();
-                    p.cell_tiles.sort_unstable();
-                    p.body_vals.insert(iv);
-                    p.affine_iv.insert(iv, (0, false));
-                    let mut iv_non_aff = false;
-                    let mut seen_outer = false;
-                    let mut work = 0usize;
-                    let mut sh_comp: HashMap<i64, Option<i64>> = HashMap::new();
-                    let mut idx_ranges: Vec<(i64, i64, Option<i64>)> = Vec::new();
-                    let mut checked_idx: Vec<(u32, i64)> = Vec::new();
-
-                    let is_empty = |r: u32| {
-                        let rops = &self.regions[r as usize].1;
-                        rops.is_empty()
-                            || (rops.len() == 1
-                                && self.ops[rops[0] as usize].kind == op::YIELD
-                                && self.ops[rops[0] as usize].n_in == 0)
-                    };
-                    let is_rej = |r: u32| {
-                        let mut rej = false;
-                        for &roi in &self.regions[r as usize].1 {
-                            let ro = &self.ops[roi as usize];
-                            match ro.kind {
-                                op::REJECT => rej = true,
-                                op::CONST => {}
-                                op::YIELD if ro.n_in == 0 => {}
-                                _ => return false,
-                            }
-                        }
-                        rej
-                    };
-                    let check_pure = |r: u32,
-                                      p: &mut crate::slr1::BlockSimdPlan,
-                                      iv_na: &mut bool| {
-                        let rops = &self.regions[r as usize].1;
-                        if rops.is_empty() || rops.len() > 32 {
-                            return false;
-                        }
-                        for (i, &roi) in rops.iter().enumerate() {
-                            let ro = &self.ops[roi as usize];
-                            for k in 0..ro.n_in as usize {
-                                if inp(ro, k) == iv {
-                                    *iv_na = true;
-                                }
-                            }
-                            if ro.kind == op::YIELD {
-                                return i + 1 == rops.len();
-                            }
-                            if ro.flags & OP_FLAG_MAY_THROW != 0 {
-                                return false;
-                            }
-                            let y = if ro.n_out == 1 {
-                                outp(ro, 0)
-                            } else {
-                                return false;
-                            };
-                            if len(y) != 1 || (0..ro.n_in as usize).any(|k| len(inp(ro, k)) != 1) {
-                                return false;
-                            }
-                            match ro.kind {
-                                op::CONST => {
-                                    p.body_vals.insert(y);
-                                    p.const_vals.insert(y, self.pool[ro.aux as usize]);
-                                    continue;
-                                }
-                                op::UNARY
-                                    if matches!(
-                                        ro.sub,
-                                        un::NEG
-                                            | un::FABS
-                                            | un::SQRT
-                                            | un::SQUARE
-                                            | un::INV
-                                            | un::INEG
-                                            | un::NOT
-                                    ) => {}
-                                op::BINARY
-                                    if matches!(
-                                        ro.sub,
-                                        bin::ADD
-                                            | bin::SUB
-                                            | bin::MUL
-                                            | bin::DIV
-                                            | bin::IADD
-                                            | bin::ISUB
-                                            | bin::IMUL
-                                            | bin::AND
-                                            | bin::OR
-                                    ) => {}
-                                op::TERNARY
-                                    if ro.sub == TERNARY_FMA && (ro.aux & FMA_CONTRACTED) != 0 => {}
-                                op::CMP if ro.sub <= cmp::NE => {}
-                                op::SELECT => {}
-                                op::CAST if matches!(ro.sub, CAST_TO_F64 | CAST_TO_I1) => {}
-                                _ => return false,
-                            }
-                            p.body_vals.insert(y);
-                            p.val_tiles.push(y);
-                        }
-                        false
-                    };
-
-                    for &boi in bops {
-                        let bo = &self.ops[boi as usize];
-                        let note_iv = |bo: &OpRec, from: usize, to: usize, iv_na: &mut bool| {
-                            for k in from..to {
-                                if inp(bo, k) == iv {
-                                    *iv_na = true;
-                                }
-                            }
-                        };
-                        match bo.kind {
-                            op::CONST if bo.n_out == 1 => {
-                                let y = outp(bo, 0);
-                                p.body_vals.insert(y);
-                                p.const_vals.insert(y, self.pool[bo.aux as usize]);
-                            }
-                            op::YIELD if bo.n_in == 0 => {}
-                            op::UNARY
-                                if bo.n_in == 1
-                                    && bo.n_out == 1
-                                    && (bo.flags & OP_FLAG_MAY_THROW) == 0
-                                    && len(inp(bo, 0)) == 1 =>
-                            {
-                                let inline = matches!(
-                                    bo.sub,
-                                    un::NEG
-                                        | un::FABS
-                                        | un::SQRT
-                                        | un::SQUARE
-                                        | un::INV
-                                        | un::INEG
-                                        | un::NOT
-                                );
-                                if !inline && !block_callout::unary_for_block_ok(bo.sub, bo.aux) {
-                                    ok = false;
-                                    break;
-                                }
-                                if block_callout::unary_fn_id(bo.sub).is_some() {
-                                    p.has_block_callout = true;
-                                }
-                                note_iv(bo, 0, 1, &mut iv_non_aff);
-                                let y = outp(bo, 0);
-                                p.body_vals.insert(y);
-                                p.val_tiles.push(y);
-                                work += 1;
-                            }
-                            op::BINARY
-                                if bo.n_in == 2
-                                    && bo.n_out == 1
-                                    && (bo.flags & OP_FLAG_MAY_THROW) == 0
-                                    && len(inp(bo, 0)) == 1
-                                    && len(inp(bo, 1)) == 1 =>
-                            {
-                                let call = block_callout::binary_fn_id(bo.sub).is_some();
-                                if !call
-                                    && !matches!(
-                                        bo.sub,
-                                        bin::ADD
-                                            | bin::SUB
-                                            | bin::MUL
-                                            | bin::DIV
-                                            | bin::IADD
-                                            | bin::ISUB
-                                            | bin::IMUL
-                                            | bin::AND
-                                            | bin::OR
-                                    )
-                                {
-                                    ok = false;
-                                    break;
-                                }
-                                if call {
-                                    p.has_block_callout = true;
-                                }
-                                let (a, b, y) = (inp(bo, 0), inp(bo, 1), outp(bo, 0));
-                                if bo.sub == bin::IADD {
-                                    if let (Some(&(off, _)), Some(&c)) =
-                                        (p.affine_iv.get(&a), p.const_vals.get(&b))
-                                    {
-                                        if let Some(ci) = is_exact_int(c) {
-                                            p.affine_iv
-                                                .insert(y, (off.wrapping_add(ci as i32), true));
-                                        }
-                                    } else if let (Some(&c), Some(&(off, _))) =
-                                        (p.const_vals.get(&a), p.affine_iv.get(&b))
-                                    {
-                                        if let Some(ci) = is_exact_int(c) {
-                                            p.affine_iv
-                                                .insert(y, ((ci as i32).wrapping_add(off), true));
-                                        }
-                                    }
-                                } else if bo.sub == bin::ISUB {
-                                    if let (Some(&(off, _)), Some(&c)) =
-                                        (p.affine_iv.get(&a), p.const_vals.get(&b))
-                                    {
-                                        if let Some(ci) = is_exact_int(c) {
-                                            p.affine_iv
-                                                .insert(y, (off.wrapping_sub(ci as i32), true));
-                                        }
-                                    }
-                                }
-                                note_iv(bo, 0, 2, &mut iv_non_aff);
-                                p.body_vals.insert(y);
-                                p.val_tiles.push(y);
-                                work += 1;
-                            }
-                            op::TERNARY
-                                if bo.n_in == 3
-                                    && bo.n_out == 1
-                                    && bo.sub == TERNARY_FMA
-                                    && (bo.aux & FMA_CONTRACTED) != 0
-                                    && (0..3).all(|k| len(inp(bo, k)) == 1) =>
-                            {
-                                note_iv(bo, 0, 3, &mut iv_non_aff);
-                                let y = outp(bo, 0);
-                                p.body_vals.insert(y);
-                                p.val_tiles.push(y);
-                                work += 1;
-                            }
-                            op::CMP
-                                if bo.n_in == 2
-                                    && bo.n_out == 1
-                                    && bo.sub <= cmp::NE
-                                    && len(inp(bo, 0)) == 1
-                                    && len(inp(bo, 1)) == 1 =>
-                            {
-                                note_iv(bo, 0, 2, &mut iv_non_aff);
-                                let y = outp(bo, 0);
-                                p.body_vals.insert(y);
-                                p.val_tiles.push(y);
-                                work += 1;
-                            }
-                            op::SELECT
-                                if bo.n_in == 3
-                                    && bo.n_out == 1
-                                    && (0..3).all(|k| len(inp(bo, k)) == 1) =>
-                            {
-                                note_iv(bo, 0, 3, &mut iv_non_aff);
-                                let y = outp(bo, 0);
-                                p.body_vals.insert(y);
-                                p.val_tiles.push(y);
-                                work += 1;
-                            }
-                            op::CAST
-                                if bo.n_in == 1
-                                    && bo.n_out == 1
-                                    && len(inp(bo, 0)) == 1
-                                    && matches!(bo.sub, CAST_TO_F64 | CAST_TO_I1 | CAST_TO_I32) =>
-                            {
-                                if bo.sub == CAST_TO_I32 {
-                                    if seen_outer {
-                                        ok = false;
-                                        break;
-                                    }
-                                    p.has_in_body_throw = true;
-                                    p.has_cast_to_i32 = true;
-                                }
-                                note_iv(bo, 0, 1, &mut iv_non_aff);
-                                let y = outp(bo, 0);
-                                p.body_vals.insert(y);
-                                p.val_tiles.push(y);
-                                work += 1;
-                            }
-                            op::EXTRACT if !seen_outer && bo.n_in == 2 && bo.n_out == 1 => {
-                                let (base, idx, y) = (inp(bo, 0), inp(bo, 1), outp(bo, 0));
-                                if p.body_vals.contains(&base)
-                                    || len(idx) != 1
-                                    || len(base) > i32::MAX as i64
-                                {
-                                    ok = false;
-                                    break;
-                                }
-                                checked_idx.push((idx, len(base)));
-                                if let Some(&(off, wrapped)) = p.affine_iv.get(&idx) {
-                                    p.contig_checks.push((base, off, wrapped));
-                                } else {
-                                    p.has_indirect_extract = true;
-                                    if idx == iv {
-                                        iv_non_aff = true;
-                                    }
-                                }
-                                p.body_vals.insert(y);
-                                p.val_tiles.push(y);
-                                work += 1;
-                            }
-                            op::CHECK_INDEX
-                                if !seen_outer
-                                    && bo.n_in == 1
-                                    && bo.n_out == 1
-                                    && len(inp(bo, 0)) == 1 =>
-                            {
-                                p.has_check_index = true;
-                                note_iv(bo, 0, 1, &mut iv_non_aff);
-                                let y = outp(bo, 0);
-                                p.body_vals.insert(y);
-                                p.val_tiles.push(y);
-                            }
-                            op::IF
-                                if bo.n_in == 1
-                                    && bo.n_regions == 2
-                                    && (bo.law & IF_PUSH_BIT) == 0
-                                    && len(inp(bo, 0)) == 1 =>
-                            {
-                                note_iv(bo, 0, 1, &mut iv_non_aff);
-                                let (rt, re) = (bo.first_region, bo.first_region + 1);
-                                if bo.n_out == 0 {
-                                    if seen_outer {
-                                        ok = false;
-                                        break;
-                                    }
-                                    if is_rej(rt) && is_empty(re) {
-                                        p.reject_ifs.insert(boi, true);
-                                        p.has_in_body_throw = true;
-                                    } else if is_empty(rt) && is_rej(re) {
-                                        p.reject_ifs.insert(boi, false);
-                                        p.has_in_body_throw = true;
-                                    } else {
-                                        ok = false;
-                                        break;
-                                    }
-                                } else {
-                                    if !check_pure(rt, &mut p, &mut iv_non_aff)
-                                        || !check_pure(re, &mut p, &mut iv_non_aff)
-                                    {
-                                        ok = false;
-                                        break;
-                                    }
-                                    for k in 0..bo.n_out as usize {
-                                        let y = outp(bo, k);
-                                        p.body_vals.insert(y);
-                                        p.val_tiles.push(y);
-                                    }
-                                    work += 1;
-                                }
-                            }
-                            op::TARGET_ADD if bo.n_in == 1 && len(inp(bo, 0)) == 1 => {
-                                note_iv(bo, 0, 1, &mut iv_non_aff);
-                                p.target_adds
-                                    .push((inp(bo, 0), (bo.flags & K_COMPENSATED) != 0));
-                                work += 1;
-                            }
-                            op::ADJ_ZERO if bo.n_in == 1 => {
-                                p.uses_adj = true;
-                            }
-                            op::ADJ_READ if bo.n_in == 1 && bo.n_out == 1 => {
-                                let y = outp(bo, 0);
-                                p.body_vals.insert(y);
-                                p.val_tiles.push(y);
-                                p.uses_adj = true;
-                            }
-                            op::ADJ_ACCUM if (bo.flags & OP_FLAG_ADJ_OVERWRITE) == 0 => {
-                                p.uses_adj = true;
-                                work += 1;
-                                let comp = (bo.flags & K_COMPENSATED) != 0;
-                                let is_assign = bo.sub == adj::ASSIGN;
-                                let mut reg_dst = |dst: u32, occ: u8| -> bool {
-                                    let Some(off) = adj_off(dst) else {
-                                        return false;
-                                    };
-                                    if cells.contains(&off) {
-                                        return defined.contains(&dst);
-                                    }
-                                    if is_assign || len(dst) != 1 {
-                                        return false;
-                                    }
-                                    if comp {
-                                        let coff = comp_off(dst);
-                                        if let Some(&prev) = sh_comp.get(&off) {
-                                            if prev != coff {
-                                                return false;
-                                            }
-                                        } else {
-                                            sh_comp.insert(off, coff);
-                                        }
-                                    }
-                                    p.shadow_writes.push(crate::slr1::ShadowWrite {
-                                        op_idx: boi,
-                                        occ,
-                                        dst,
-                                        adj_off: off,
-                                        compensated: comp,
-                                    });
-                                    true
-                                };
-                                match bo.sub {
-                                    adj::WHOLE | adj::ASSIGN
-                                        if bo.n_in == 2 && len(inp(bo, 1)) == 1 =>
-                                    {
-                                        note_iv(bo, 1, 2, &mut iv_non_aff);
-                                        if !reg_dst(inp(bo, 0), 0) {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                    adj::LP if bo.n_in == 1 => {
-                                        if !reg_dst(inp(bo, 0), 0) {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                    adj::SELECT_ROUTE
-                                        if bo.n_in == 3
-                                            && len(inp(bo, 1)) == 1
-                                            && len(inp(bo, 2)) == 1 =>
-                                    {
-                                        note_iv(bo, 1, 3, &mut iv_non_aff);
-                                        if !reg_dst(inp(bo, 0), 0) {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                    adj::INDEX if bo.n_in == 3 && !comp => {
-                                        let (dst, val, idx) = (inp(bo, 0), inp(bo, 1), inp(bo, 2));
-                                        let Some(doff) = adj_off(dst) else {
-                                            ok = false;
-                                            break;
-                                        };
-                                        if len(dst) <= 1
-                                            || len(dst) > i32::MAX as i64
-                                            || len(idx) != 1
-                                            || len(val) != 1
-                                        {
-                                            ok = false;
-                                            break;
-                                        }
-                                        if val == iv {
-                                            iv_non_aff = true;
-                                        }
-                                        if let Some(&(off, wrapped)) = p.affine_iv.get(&idx) {
-                                            p.contig_checks.push((dst, off, wrapped));
-                                            idx_ranges.push((doff, len(dst), Some(off as i64)));
-                                        } else {
-                                            let proven = checked_idx
-                                                .iter()
-                                                .any(|&(v, bl)| v == idx && bl <= len(dst));
-                                            if seen_outer && !proven {
-                                                ok = false;
-                                                break;
-                                            }
-                                            if proven {
-                                                p.proven_indirect_adj_idx.insert(boi);
-                                            }
-                                            if idx == iv {
-                                                iv_non_aff = true;
-                                            }
-                                            p.has_indirect_adj_index = true;
-                                            idx_ranges.push((doff, len(dst), None));
-                                        }
-                                        seen_outer = true;
-                                        p.has_adj_index = true;
-                                    }
-                                    adj::UNARY_RULE
-                                        if bo.n_in >= 4 && (1..4).all(|k| len(inp(bo, k)) == 1) =>
-                                    {
-                                        let uop = (bo.aux & 0xFFFF) as u16;
-                                        if !matches!(
-                                            uop,
-                                            un::NEG
-                                                | un::EXP
-                                                | un::LOG
-                                                | un::LOG1P
-                                                | un::LOG1M
-                                                | un::LGAMMA
-                                                | un::LOG1P_EXP
-                                                | un::SQRT
-                                                | un::SQUARE
-                                                | un::INV
-                                                | un::FABS
-                                                | un::FLOOR
-                                                | un::CEIL
-                                                | un::TRUNC
-                                                | un::ROUND
-                                                | un::INEG
-                                                | un::NOT
-                                                | un::IABS
-                                        ) {
-                                            ok = false;
-                                            break;
-                                        }
-                                        if block_callout::adj_unary_slope_fn_id(uop).is_some() {
-                                            p.has_block_callout = true;
-                                        }
-                                        note_iv(bo, 1, 4, &mut iv_non_aff);
-                                        if !reg_dst(inp(bo, 0), 0) {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                    adj::BINARY_RULE
-                                        if bo.n_in >= 6 && (2..6).all(|k| len(inp(bo, k)) == 1) =>
-                                    {
-                                        let bop = (bo.aux & 0xFFFF) as u16;
-                                        if !matches!(bop, bin::ADD | bin::SUB | bin::MUL | bin::DIV)
-                                        {
-                                            ok = false;
-                                            break;
-                                        }
-                                        note_iv(bo, 2, 6, &mut iv_non_aff);
-                                        if (bo.aux >> 16) & 1 != 0 && !reg_dst(inp(bo, 0), 0) {
-                                            ok = false;
-                                            break;
-                                        }
-                                        if (bo.aux >> 17) & 1 != 0 && !reg_dst(inp(bo, 1), 1) {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                    adj::TERNARY_RULE
-                                        if bo.n_in >= 8
-                                            && (bo.aux & 0xFFFF) as u16 == TERNARY_FMA
-                                            && (3..8).all(|k| len(inp(bo, k)) == 1) =>
-                                    {
-                                        note_iv(bo, 3, 8, &mut iv_non_aff);
-                                        if (bo.aux >> 16) & 1 != 0 && !reg_dst(inp(bo, 0), 0) {
-                                            ok = false;
-                                            break;
-                                        }
-                                        if (bo.aux >> 17) & 1 != 0 && !reg_dst(inp(bo, 1), 1) {
-                                            ok = false;
-                                            break;
-                                        }
-                                        if (bo.aux >> 18) & 1 != 0 && !reg_dst(inp(bo, 2), 2) {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                    _ => {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            _ => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !ok || work == 0 {
-                        continue;
-                    }
-                    for (ia, &(ioff, ilen, iaff)) in idx_ranges.iter().enumerate() {
-                        let iend = ioff + ilen;
-                        if cells.iter().any(|&c| c >= ioff && c < iend)
-                            || p.shadow_writes.iter().any(|sw| sw.adj_off >= ioff && sw.adj_off < iend)
-                            || idx_ranges[ia + 1..].iter().any(|&(joff, jlen, jaff)| {
-                                ioff < joff + jlen
-                                    && joff < iend
-                                    && !matches!((iaff, jaff), (Some(a), Some(b)) if ioff + a == joff + b)
-                            })
-                        {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        continue;
-                    }
-                    if iv_non_aff {
-                        p.val_tiles.push(iv);
-                    }
-                    let n_vals = p.val_tiles.iter().filter(|&&v| v != iv).count();
-                    if (n_vals + 1 + p.cell_tiles.len() + p.shadow_writes.len() + 2) * 512
-                        > 512 * 1024
-                    {
-                        continue;
-                    }
-                    plans.push((fi as u32, oi, p));
                 }
             }
         }
         if plans.is_empty() {
             return;
         }
-        let u8_ = |w: &mut Vec<u8>, x: u8| w.push(x);
         let u32_ = |w: &mut Vec<u8>, x: u32| w.extend_from_slice(&x.to_le_bytes());
-        let i32_ = |w: &mut Vec<u8>, x: i32| w.extend_from_slice(&x.to_le_bytes());
         let i64_ = |w: &mut Vec<u8>, x: i64| w.extend_from_slice(&x.to_le_bytes());
-        u32_(w, crate::slr1::BLOCK_PLAN_MAGIC);
+        u32_(w, BLOCK_PLAN_MAGIC);
         u32_(w, plans.len() as u32);
         for (fi, oi, p) in &plans {
             u32_(w, *fi);
             u32_(w, *oi);
-            let flags = u8::from(p.uses_adj)
-                | (u8::from(p.has_block_callout) << 1)
-                | (u8::from(p.has_indirect_extract) << 2)
-                | (u8::from(p.has_check_index) << 3)
-                | (u8::from(p.has_adj_index) << 4)
-                | (u8::from(p.has_indirect_adj_index) << 5)
-                | (u8::from(p.has_in_body_throw) << 6)
-                | (u8::from(p.has_cast_to_i32) << 7);
-            u8_(w, flags);
+            w.push(
+                u8::from(p.uses_adj)
+                    | (u8::from(p.has_block_callout) << 1)
+                    | (u8::from(p.has_indirect_extract) << 2)
+                    | (u8::from(p.has_check_index) << 3)
+                    | (u8::from(p.has_adj_index) << 4)
+                    | (u8::from(p.has_indirect_adj_index) << 5)
+                    | (u8::from(p.has_in_body_throw) << 6)
+                    | (u8::from(p.has_cast_to_i32) << 7),
+            );
             u32_(w, p.val_tiles.len() as u32);
-            for &v in &p.val_tiles {
-                u32_(w, v);
-            }
+            p.val_tiles.iter().for_each(|&v| u32_(w, v));
             u32_(w, p.body_vals.len() as u32);
-            for &v in &p.body_vals {
-                u32_(w, v);
-            }
+            p.body_vals.iter().for_each(|&v| u32_(w, v));
             u32_(w, p.cell_tiles.len() as u32);
-            for &c in &p.cell_tiles {
-                i64_(w, c);
-            }
+            p.cell_tiles.iter().for_each(|&c| i64_(w, c));
             u32_(w, p.const_vals.len() as u32);
             for (&v, &c) in &p.const_vals {
                 u32_(w, v);
@@ -1192,38 +489,517 @@ impl Builder {
             u32_(w, p.affine_iv.len() as u32);
             for (&v, &(off, wr)) in &p.affine_iv {
                 u32_(w, v);
-                i32_(w, off);
-                u8_(w, u8::from(wr));
+                w.extend_from_slice(&off.to_le_bytes());
+                w.push(u8::from(wr));
             }
             u32_(w, p.contig_checks.len() as u32);
             for &(b, off, wr) in &p.contig_checks {
                 u32_(w, b);
-                i32_(w, off);
-                u8_(w, u8::from(wr));
+                w.extend_from_slice(&off.to_le_bytes());
+                w.push(u8::from(wr));
             }
             u32_(w, p.reject_ifs.len() as u32);
             for (&roi, &on_t) in &p.reject_ifs {
                 u32_(w, roi);
-                u8_(w, u8::from(on_t));
+                w.push(u8::from(on_t));
             }
             u32_(w, p.target_adds.len() as u32);
             for &(v, c) in &p.target_adds {
                 u32_(w, v);
-                u8_(w, u8::from(c));
+                w.push(u8::from(c));
             }
             u32_(w, p.shadow_writes.len() as u32);
             for sw in &p.shadow_writes {
                 u32_(w, sw.op_idx);
-                u8_(w, sw.occ);
+                w.push(sw.occ);
                 u32_(w, sw.dst);
                 i64_(w, sw.adj_off);
-                u8_(w, u8::from(sw.compensated));
+                w.push(u8::from(sw.compensated));
             }
             u32_(w, p.proven_indirect_adj_idx.len() as u32);
-            for &poi in &p.proven_indirect_adj_idx {
-                u32_(w, poi);
+            p.proven_indirect_adj_idx.iter().for_each(|&v| u32_(w, v));
+        }
+    }
+
+    fn collect_test_block_plan(&self, f: &FnRec, oi: u32) -> Option<crate::slr1::BlockSimdPlan> {
+        use crate::slr1::{BlockSimdPlan, ShadowWrite};
+        use crate::slr1_gen::{
+            adj, bin, block_callout, cast, cmp, ternary, un, FMA_CONTRACTED, FOR_BLOCK,
+            FOR_REVERSE, IF_PUSH_BIT, K_COMPENSATED, LOOP_PUSH_TRIP, OP_FLAG_ADJ_OVERWRITE,
+            OP_FLAG_MAY_THROW,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        const IN_UN: &[u16] = &[
+            un::NEG,
+            un::FABS,
+            un::SQRT,
+            un::SQUARE,
+            un::INV,
+            un::INEG,
+            un::NOT,
+        ];
+        const IN_BIN: &[u16] = &[
+            bin::ADD,
+            bin::SUB,
+            bin::MUL,
+            bin::DIV,
+            bin::IADD,
+            bin::ISUB,
+            bin::IMUL,
+            bin::AND,
+            bin::OR,
+        ];
+        const ADJ_UN_OK: &[u16] = &[
+            un::NEG,
+            un::EXP,
+            un::LOG,
+            un::LOG1P,
+            un::LOG1M,
+            un::LGAMMA,
+            un::LOG1P_EXP,
+            un::SQRT,
+            un::SQUARE,
+            un::INV,
+            un::FABS,
+            un::FLOOR,
+            un::CEIL,
+            un::TRUNC,
+            un::ROUND,
+            un::INEG,
+            un::NOT,
+            un::IABS,
+        ];
+        const ADJ_BIN_OK: &[u16] = &[bin::ADD, bin::SUB, bin::MUL, bin::DIV];
+
+        let o = &self.ops[oi as usize];
+        if o.kind != op::FOR
+            || (o.law & FOR_BLOCK) == 0
+            || (o.law & (FOR_REVERSE | LOOP_PUSH_TRIP)) != 0
+            || o.n_out != 0
+            || o.n_regions != 1
+        {
+            return None;
+        }
+        let (bargs, bops) = (
+            &self.regions[o.first_region as usize].0,
+            &self.regions[o.first_region as usize].1,
+        );
+        let len = |v: u32| self.types[v as usize].1 as i64;
+        if bops.is_empty() || bops.len() > 256 || bargs.len() != 1 || len(bargs[0]) != 1 {
+            return None;
+        }
+        let inp = |x: &OpRec, k: usize| self.operands[x.first_in as usize + k];
+        let outp = |x: &OpRec, k: usize| self.operands[x.first_out as usize + k];
+        let has_cell = |v: u32| f.val_to_cell.get(v as usize).is_some_and(|&c| c != NONE);
+        let adj_off = |v: u32| -> Option<i64> {
+            let &c = f.val_to_cell.get(v as usize)?;
+            let &at = (c != NONE).then(|| f.cells.get(c as usize)).flatten()?;
+            (at >= 0 && at + len(v) <= f.n_adj).then_some(at)
+        };
+        let comp_off = |v: u32| -> Option<i64> {
+            let &ci = f.val_to_cell.get(v as usize)?;
+            let &ec = (ci != NONE).then(|| f.comp.get(ci as usize)).flatten()?;
+            (ec != NONE)
+                .then(|| f.cells.get(ec as usize).copied())
+                .flatten()
+        };
+        let exact_i32 = |c: f64| {
+            (c.is_finite() && c == c.trunc() && c >= i32::MIN as f64 && c <= i32::MAX as f64)
+                .then_some(c as i32)
+        };
+        let sc = |x: &OpRec, from: usize, to: usize| (from..to).all(|k| len(inp(x, k)) == 1);
+        let s1 = |x: &OpRec, ni: u16| x.n_in == ni && x.n_out == 1 && sc(x, 0, ni as usize);
+
+        let iv = bargs[0];
+        let mut p = BlockSimdPlan::default();
+        let (mut defined, mut cells) = (HashSet::new(), HashSet::new());
+        let mut note_outs = |x: &OpRec| -> bool {
+            (0..x.n_out as usize).all(|k| {
+                let y = outp(x, k);
+                if len(y) != 1 {
+                    return false;
+                }
+                defined.insert(y);
+                !has_cell(y)
+                    || adj_off(y).is_some_and(|off| {
+                        cells.insert(off);
+                        true
+                    })
+            })
+        };
+        for &boi in bops {
+            let bo = &self.ops[boi as usize];
+            if !note_outs(bo) {
+                return None;
+            }
+            if bo.kind == op::IF && bo.n_regions == 2 && bo.n_out > 0 {
+                for r in bo.first_region..bo.first_region + 2 {
+                    if !self.regions[r as usize]
+                        .1
+                        .iter()
+                        .all(|&roi| note_outs(&self.ops[roi as usize]))
+                    {
+                        return None;
+                    }
+                }
             }
         }
+        for &boi in bops {
+            let bo = &self.ops[boi as usize];
+            if bo.kind == op::ADJ_ZERO {
+                if bo.n_in != 1 || len(inp(bo, 0)) != 1 || !defined.contains(&inp(bo, 0)) {
+                    return None;
+                }
+                cells.insert(adj_off(inp(bo, 0))?);
+            }
+        }
+        p.cell_tiles = cells.iter().copied().collect();
+        p.cell_tiles.sort_unstable();
+        p.body_vals.insert(iv);
+        p.affine_iv.insert(iv, (0, false));
+
+        let (mut iv_na, mut seen_outer, mut work) = (false, false, 0usize);
+        let mut sh_comp: HashMap<i64, Option<i64>> = HashMap::new();
+        let mut idx_ranges: Vec<(i64, i64, Option<i64>)> = Vec::new();
+        let mut checked_idx: Vec<(u32, i64)> = Vec::new();
+        let is_rej = |r: u32| {
+            let rops = &self.regions[r as usize].1;
+            rops.iter()
+                .any(|&i| self.ops[i as usize].kind == op::REJECT)
+                && rops.iter().all(|&i| {
+                    let ro = &self.ops[i as usize];
+                    matches!(ro.kind, op::REJECT | op::CONST)
+                        || (ro.kind == op::YIELD && ro.n_in == 0)
+                })
+        };
+        let is_empty = |r: u32| {
+            let rops = &self.regions[r as usize].1;
+            rops.is_empty()
+                || (rops.len() == 1
+                    && self.ops[rops[0] as usize].kind == op::YIELD
+                    && self.ops[rops[0] as usize].n_in == 0)
+        };
+        let check_pure = |r: u32, p: &mut BlockSimdPlan, iv_na: &mut bool| -> bool {
+            let rops = &self.regions[r as usize].1;
+            if rops.is_empty() || rops.len() > 32 {
+                return false;
+            }
+            for (i, &roi) in rops.iter().enumerate() {
+                let ro = &self.ops[roi as usize];
+                *iv_na |= (0..ro.n_in as usize).any(|k| inp(ro, k) == iv);
+                if ro.kind == op::YIELD {
+                    return i + 1 == rops.len();
+                }
+                if ro.flags & OP_FLAG_MAY_THROW != 0 || ro.n_out != 1 {
+                    return false;
+                }
+                let y = outp(ro, 0);
+                if len(y) != 1 || !sc(ro, 0, ro.n_in as usize) {
+                    return false;
+                }
+                let ok = match ro.kind {
+                    op::CONST => {
+                        p.body_vals.insert(y);
+                        p.const_vals.insert(y, self.pool[ro.aux as usize]);
+                        continue;
+                    }
+                    op::UNARY => IN_UN.contains(&ro.sub),
+                    op::BINARY => IN_BIN.contains(&ro.sub),
+                    op::TERNARY => ro.sub == ternary::FMA && (ro.aux & FMA_CONTRACTED) != 0,
+                    op::CMP => ro.sub <= cmp::NE,
+                    op::SELECT => true,
+                    op::CAST => matches!(ro.sub, cast::TO_F64 | cast::TO_I1),
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+                p.body_vals.insert(y);
+                p.val_tiles.push(y);
+            }
+            false
+        };
+
+        for &boi in bops {
+            let bo = &self.ops[boi as usize];
+            let mut push_val = |p: &mut BlockSimdPlan, y: u32, w: usize| {
+                p.body_vals.insert(y);
+                p.val_tiles.push(y);
+                work += w;
+            };
+            let mut note_iv = |from: usize, to: usize| {
+                iv_na |= (from..to).any(|k| inp(bo, k) == iv);
+            };
+            match bo.kind {
+                op::CONST if bo.n_out == 1 => {
+                    let y = outp(bo, 0);
+                    p.body_vals.insert(y);
+                    p.const_vals.insert(y, self.pool[bo.aux as usize]);
+                }
+                op::YIELD if bo.n_in == 0 => {}
+                op::UNARY if s1(bo, 1) && (bo.flags & OP_FLAG_MAY_THROW) == 0 => {
+                    if !IN_UN.contains(&bo.sub)
+                        && !block_callout::unary_for_block_ok(bo.sub, bo.aux)
+                    {
+                        return None;
+                    }
+                    p.has_block_callout |= block_callout::unary_fn_id(bo.sub).is_some();
+                    note_iv(0, 1);
+                    push_val(&mut p, outp(bo, 0), 1);
+                }
+                op::BINARY if s1(bo, 2) && (bo.flags & OP_FLAG_MAY_THROW) == 0 => {
+                    let call = block_callout::binary_fn_id(bo.sub).is_some();
+                    if !call && !IN_BIN.contains(&bo.sub) {
+                        return None;
+                    }
+                    p.has_block_callout |= call;
+                    let (a, b, y) = (inp(bo, 0), inp(bo, 1), outp(bo, 0));
+                    let aff_c = |v: u32| p.const_vals.get(&v).and_then(|&c| exact_i32(c));
+                    if bo.sub == bin::IADD {
+                        if let (Some(&(off, _)), Some(ci)) = (p.affine_iv.get(&a), aff_c(b)) {
+                            p.affine_iv.insert(y, (off.wrapping_add(ci), true));
+                        } else if let (Some(ci), Some(&(off, _))) = (aff_c(a), p.affine_iv.get(&b))
+                        {
+                            p.affine_iv.insert(y, (ci.wrapping_add(off), true));
+                        }
+                    } else if bo.sub == bin::ISUB {
+                        if let (Some(&(off, _)), Some(ci)) = (p.affine_iv.get(&a), aff_c(b)) {
+                            p.affine_iv.insert(y, (off.wrapping_sub(ci), true));
+                        }
+                    }
+                    note_iv(0, 2);
+                    push_val(&mut p, y, 1);
+                }
+                op::TERNARY
+                    if s1(bo, 3) && bo.sub == ternary::FMA && (bo.aux & FMA_CONTRACTED) != 0 =>
+                {
+                    note_iv(0, 3);
+                    push_val(&mut p, outp(bo, 0), 1);
+                }
+                op::CMP if s1(bo, 2) && bo.sub <= cmp::NE => {
+                    note_iv(0, 2);
+                    push_val(&mut p, outp(bo, 0), 1);
+                }
+                op::SELECT if s1(bo, 3) => {
+                    note_iv(0, 3);
+                    push_val(&mut p, outp(bo, 0), 1);
+                }
+                op::CAST
+                    if s1(bo, 1) && matches!(bo.sub, cast::TO_F64 | cast::TO_I1 | cast::TO_I32) =>
+                {
+                    if bo.sub == cast::TO_I32 {
+                        if seen_outer {
+                            return None;
+                        }
+                        p.has_in_body_throw = true;
+                        p.has_cast_to_i32 = true;
+                    }
+                    note_iv(0, 1);
+                    push_val(&mut p, outp(bo, 0), 1);
+                }
+                op::EXTRACT if !seen_outer && bo.n_in == 2 && bo.n_out == 1 => {
+                    let (base, idx, y) = (inp(bo, 0), inp(bo, 1), outp(bo, 0));
+                    if p.body_vals.contains(&base) || len(idx) != 1 || len(base) > i32::MAX as i64 {
+                        return None;
+                    }
+                    checked_idx.push((idx, len(base)));
+                    if let Some(&(off, wr)) = p.affine_iv.get(&idx) {
+                        p.contig_checks.push((base, off, wr));
+                    } else {
+                        p.has_indirect_extract = true;
+                        iv_na |= idx == iv;
+                    }
+                    push_val(&mut p, y, 1);
+                }
+                op::CHECK_INDEX if !seen_outer && s1(bo, 1) => {
+                    p.has_check_index = true;
+                    note_iv(0, 1);
+                    push_val(&mut p, outp(bo, 0), 0);
+                }
+                op::IF
+                    if bo.n_in == 1
+                        && bo.n_regions == 2
+                        && (bo.law & IF_PUSH_BIT) == 0
+                        && sc(bo, 0, 1) =>
+                {
+                    note_iv(0, 1);
+                    let (rt, re) = (bo.first_region, bo.first_region + 1);
+                    if bo.n_out == 0 {
+                        if seen_outer {
+                            return None;
+                        }
+                        if is_rej(rt) && is_empty(re) {
+                            p.reject_ifs.insert(boi, true);
+                        } else if is_empty(rt) && is_rej(re) {
+                            p.reject_ifs.insert(boi, false);
+                        } else {
+                            return None;
+                        }
+                        p.has_in_body_throw = true;
+                    } else if check_pure(rt, &mut p, &mut iv_na)
+                        && check_pure(re, &mut p, &mut iv_na)
+                    {
+                        for k in 0..bo.n_out as usize {
+                            push_val(&mut p, outp(bo, k), 0);
+                        }
+                        work += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                op::TARGET_ADD if bo.n_in == 1 && sc(bo, 0, 1) => {
+                    note_iv(0, 1);
+                    p.target_adds
+                        .push((inp(bo, 0), (bo.flags & K_COMPENSATED) != 0));
+                    work += 1;
+                }
+                op::ADJ_ZERO if bo.n_in == 1 => p.uses_adj = true,
+                op::ADJ_READ
+                    if bo.n_in == 1
+                        && bo.n_out == 1
+                        && adj_off(inp(bo, 0)).is_some_and(|off| cells.contains(&off)) =>
+                {
+                    push_val(&mut p, outp(bo, 0), 0);
+                    p.uses_adj = true;
+                }
+                op::ADJ_ACCUM if (bo.flags & OP_FLAG_ADJ_OVERWRITE) == 0 => {
+                    p.uses_adj = true;
+                    work += 1;
+                    let comp = (bo.flags & K_COMPENSATED) != 0;
+                    let mut reg_dst = |dst: u32, occ: u8| -> bool {
+                        let Some(off) = adj_off(dst) else {
+                            return false;
+                        };
+                        if cells.contains(&off) {
+                            return defined.contains(&dst);
+                        }
+                        if bo.sub == adj::ASSIGN || len(dst) != 1 {
+                            return false;
+                        }
+                        if comp {
+                            let coff = comp_off(dst);
+                            if *sh_comp.entry(off).or_insert(coff) != coff {
+                                return false;
+                            }
+                        }
+                        p.shadow_writes.push(ShadowWrite {
+                            op_idx: boi,
+                            occ,
+                            dst,
+                            adj_off: off,
+                            compensated: comp,
+                        });
+                        true
+                    };
+                    let ok = match bo.sub {
+                        adj::WHOLE | adj::ASSIGN if bo.n_in == 2 && sc(bo, 1, 2) => {
+                            note_iv(1, 2);
+                            reg_dst(inp(bo, 0), 0)
+                        }
+                        adj::LP if bo.n_in == 1 => reg_dst(inp(bo, 0), 0),
+                        adj::SELECT_ROUTE if bo.n_in == 3 && sc(bo, 1, 3) => {
+                            note_iv(1, 3);
+                            reg_dst(inp(bo, 0), 0)
+                        }
+                        adj::INDEX if bo.n_in == 3 && !comp => {
+                            let (dst, val, idx) = (inp(bo, 0), inp(bo, 1), inp(bo, 2));
+                            let doff = adj_off(dst)?;
+                            if len(dst) <= 1
+                                || len(dst) > i32::MAX as i64
+                                || len(idx) != 1
+                                || len(val) != 1
+                            {
+                                return None;
+                            }
+                            iv_na |= val == iv;
+                            if let Some(&(off, wr)) = p.affine_iv.get(&idx) {
+                                p.contig_checks.push((dst, off, wr));
+                                idx_ranges.push((doff, len(dst), Some(off as i64)));
+                            } else {
+                                let proven = checked_idx
+                                    .iter()
+                                    .any(|&(v, bl)| v == idx && bl <= len(dst));
+                                if seen_outer && !proven {
+                                    return None;
+                                }
+                                if proven {
+                                    p.proven_indirect_adj_idx.insert(boi);
+                                }
+                                iv_na |= idx == iv;
+                                p.has_indirect_adj_index = true;
+                                idx_ranges.push((doff, len(dst), None));
+                            }
+                            seen_outer = true;
+                            p.has_adj_index = true;
+                            true
+                        }
+                        adj::UNARY_RULE if bo.n_in >= 4 && sc(bo, 1, 4) => {
+                            let uop = (bo.aux & 0xFFFF) as u16;
+                            if !ADJ_UN_OK.contains(&uop) {
+                                return None;
+                            }
+                            p.has_block_callout |=
+                                block_callout::adj_unary_slope_fn_id(uop).is_some();
+                            note_iv(1, 4);
+                            reg_dst(inp(bo, 0), 0)
+                        }
+                        adj::BINARY_RULE if bo.n_in >= 6 && sc(bo, 2, 6) => {
+                            if !ADJ_BIN_OK.contains(&((bo.aux & 0xFFFF) as u16)) {
+                                return None;
+                            }
+                            note_iv(2, 6);
+                            (0..2u8).all(|k| {
+                                (bo.aux >> (16 + k)) & 1 == 0 || reg_dst(inp(bo, k as usize), k)
+                            })
+                        }
+                        adj::TERNARY_RULE
+                            if bo.n_in >= 8
+                                && (bo.aux & 0xFFFF) as u16 == ternary::FMA
+                                && sc(bo, 3, 8) =>
+                        {
+                            note_iv(3, 8);
+                            (0..3u8).all(|k| {
+                                (bo.aux >> (16 + k)) & 1 == 0 || reg_dst(inp(bo, k as usize), k)
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if work == 0 {
+            return None;
+        }
+        // Reject overlapping AdjAccum::Index ranges at distinct offsets.
+        let overlaps = idx_ranges.iter().enumerate().any(|(ia, &(io, il, iaff))| {
+            let ie = io + il;
+            cells.iter().any(|&c| c >= io && c < ie)
+                || p.shadow_writes
+                    .iter()
+                    .any(|sw| sw.adj_off >= io && sw.adj_off < ie)
+                || idx_ranges[ia + 1..].iter().any(|&(jo, jl, jaff)| {
+                    io < jo + jl
+                        && jo < ie
+                        && !matches!((iaff, jaff), (Some(a), Some(b)) if io + a == jo + b)
+                })
+        });
+        if overlaps {
+            return None;
+        }
+        if iv_na {
+            p.val_tiles.push(iv);
+        }
+        let n_vals = p.val_tiles.iter().filter(|&&v| v != iv).count();
+        let n_sh = p.shadow_writes.len();
+        if (n_vals + 1 + p.cell_tiles.len() + n_sh + 2) * 512 > 512 * 1024 {
+            return None;
+        }
+        Some(p)
     }
 }
 
@@ -3094,16 +2870,8 @@ fn kernel_calls_outside_loops_are_capped() {
     assert_eq!(rc, 0, "{msg}");
 }
 
-/// The body sizes of the loops that compiling `b` at opt level 2 peels.
-fn peeled(b: &Builder) -> Vec<usize> {
-    crate::lower::PEELED.with(|p| p.borrow_mut().clear());
-    let (rc, msg) = compile_status(b);
-    assert_eq!(rc, 0, "{msg}");
-    crate::lower::PEELED.with(|p| p.borrow().clone())
-}
-
-/// Peeling copies a loop's body, so only loops that nest no loop are
-/// peeled: a copy of an outer loop would copy the loops it nests. This
+/// Counted loops lower with a single loop body (no peeled last-iteration copy)
+/// and flush dirty promoted scalars once on the `trip > 0` exit block. This
 /// holds inside and outside light regions (a kernel call makes a loop not
 /// light). Every case computes the bits of the plain lowering.
 #[test]
@@ -3134,12 +2902,448 @@ fn only_loops_that_nest_no_loop_are_peeled() {
         });
         b.target_add(out[0]);
         b.entries[0] = fwd;
-        // The inner body: Extract, Mul, Add and Yield.
-        assert_eq!(peeled(&b), vec![4], "light {light}");
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        // Single copy of the inner loop body (one fmul, not two from peeling).
+        assert_eq!(
+            clif.matches("fmul ").count(),
+            1,
+            "light {light}: expected single loop body:\n{clif}"
+        );
+        // End-to-end compile check for both light and kernel-containing cases.
+        let _compiled = jit(&slr, 2);
         if light {
             let mut data = xs.to_vec();
             data.push((xs.len() - 1) as f64);
             same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+        }
+    }
+}
+
+/// `Select(cond, log1p_checked(x), log1p_checked(-x))` inside a non-unrolled
+/// loop must NEVER be made lazy (both when `OP_FLAG_MAY_THROW` is set and
+/// when a raw SLR1 sets only `LOG1P_CHECKED`), so `opt_level = 2` matches
+/// `opt_level = 0` and throws when the untaken arm has `x < -1`.
+/// Also verifies that swapping `LOG1P_CHECKED` for pure unchecked `LOG1P`
+/// in the exact same loop shape DOES trigger `lazy_select`.
+#[test]
+fn select_log1p_checked_throws_on_untaken_arm() {
+    use crate::slr1_gen::{LOG1P_CHECKED, OP_FLAG_MAY_THROW};
+    let build_case = |checked: bool, with_flag: bool| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(4, 0);
+        // Runtime upper bound prevents constant-trip unrolling so lazy_plan runs.
+        let hi_arg = b.arg(1, 4);
+        let lo = b.konst(0.0);
+        let hi = b.extract(hi_arg, lo);
+        let z = b.konst(0.0);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let cond = b.cmp(C_GT, xi, z);
+            let neg_xi = b.unary(U_NEG, xi);
+            let a = b.scalar();
+            b.emit(
+                op::UNARY,
+                U_LOG1P,
+                0,
+                &[xi],
+                &[a],
+                0,
+                0,
+                if checked { LOG1P_CHECKED } else { 0 },
+            );
+            if with_flag {
+                b.ops.last_mut().unwrap().flags = OP_FLAG_MAY_THROW;
+            }
+            let bb = b.scalar();
+            b.emit(
+                op::UNARY,
+                U_LOG1P,
+                0,
+                &[neg_xi],
+                &[bb],
+                0,
+                0,
+                if checked { LOG1P_CHECKED } else { 0 },
+            );
+            if with_flag {
+                b.ops.last_mut().unwrap().flags = OP_FLAG_MAY_THROW;
+            }
+            let s = b.select(cond, a, bb);
+            vec![b.binary(B_ADD, c[0], s)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        (b, fwd)
+    };
+
+    // Positive control: unchecked log1p in this exact non-unrolled loop IS
+    // split across two separate lazy_select arm blocks (no eager `op::SELECT`).
+    let lazy_selects = {
+        let (b, fwd) = build_case(false, false);
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        let call_blocks = clif_block_lines(&clif)
+            .into_iter()
+            .filter(|(name, lines)| {
+                !name.contains("cold") && lines.iter().any(|l| l.contains("call_indirect sig0,"))
+            })
+            .count();
+        assert_eq!(
+            call_blocks, 2,
+            "positive control: unchecked log1p should trigger lazy_select:\n{clif}"
+        );
+        clif.matches("= select ").count()
+    };
+
+    for with_flag in [true, false] {
+        let (b, fwd) = build_case(true, with_flag);
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        // Checked log1p must stay eager: one extra `= select ` instruction
+        // compared to the lazy positive control.
+        assert_eq!(
+            clif.matches("= select ").count(),
+            lazy_selects + 1,
+            "with_flag={with_flag}: checked log1p must stay eager:\n{clif}"
+        );
+
+        // Valid inputs: |x| < 1 so both arms are in domain.
+        let ok_data = [0.25, -0.5, 0.75, -0.1, 3.0];
+        assert_eq!(same_at_levels(&b, 0, &ok_data, &|_| {}, &[0]), vec![0]);
+
+        // Untaken arm out of domain: x[2] = 2.0 > 0, so cond is true and taken
+        // arm is log1p(2.0) (valid), while untaken arm is log1p(-2.0) (throws!).
+        let bad_data = [0.25, -0.5, 2.0, -0.1, 3.0];
+        assert_eq!(same_at_levels(&b, 0, &bad_data, &|_| {}, &[0]), vec![1]);
+    }
+}
+
+/// Splits Cranelift text IR into `(block_name, trimmed_lines)` pairs.
+fn clif_block_lines(clif: &str) -> Vec<(String, Vec<&str>)> {
+    let mut blocks = Vec::new();
+    let mut cur: Option<(String, Vec<&str>)> = None;
+    for line in clif.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("block") && trimmed.contains(':') {
+            if let Some(prev) = cur.take() {
+                blocks.push(prev);
+            }
+            let name = trimmed.split(['(', ':']).next().unwrap().to_string();
+            cur = Some((name, Vec::new()));
+        } else if let Some((_, ref mut lines)) = cur {
+            lines.push(trimmed);
+        }
+    }
+    if let Some(prev) = cur {
+        blocks.push(prev);
+    }
+    blocks
+}
+
+/// Finds the natural loop blocks containing `seed_idx` from actual CFG edges
+/// (`jump`/`brif` targets) in `blocks`: returns the block indices reachable
+/// backwards from the innermost backedge latch to its loop header (always
+/// containing both the header and the latch).
+fn clif_natural_loop_blocks(blocks: &[(String, Vec<&str>)], seed_idx: usize) -> Vec<usize> {
+    use std::collections::{HashMap, HashSet};
+    let name_to_idx: HashMap<&str, usize> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| (name.as_str(), i))
+        .collect();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    for (i, (_, lines)) in blocks.iter().enumerate() {
+        for line in lines {
+            if !(line.starts_with("jump ") || line.starts_with("brif ")) {
+                continue;
+            }
+            for tok in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if let Some(&dst) = name_to_idx.get(tok) {
+                    if !succs[i].contains(&dst) {
+                        succs[i].push(dst);
+                        preds[dst].push(i);
+                    }
+                }
+            }
+        }
+    }
+    // Collect every backedge `(latch -> header)` (edge to a lower-or-equal
+    // block index in RPO/layout order) whose natural loop contains `seed_idx`,
+    // and pick the smallest (innermost) one.
+    let mut best: Option<Vec<usize>> = None;
+    for (latch, latch_succs) in succs.iter().enumerate() {
+        for &header in latch_succs {
+            if header > latch {
+                continue;
+            }
+            let mut in_loop: HashSet<usize> = [header, latch].into_iter().collect();
+            let mut stack = vec![latch];
+            while let Some(cur) = stack.pop() {
+                if cur == header {
+                    continue;
+                }
+                for &p in &preds[cur] {
+                    if in_loop.insert(p) {
+                        stack.push(p);
+                    }
+                }
+            }
+            if in_loop.contains(&seed_idx) {
+                let mut sorted: Vec<usize> = in_loop.into_iter().collect();
+                sorted.sort_unstable();
+                if best.as_ref().is_none_or(|b| sorted.len() < b.len()) {
+                    best = Some(sorted);
+                }
+            }
+        }
+    }
+    best.expect("expected natural loop containing seed block")
+}
+
+/// Regression test for single-body post-loop dirty flush and decoupled
+/// `lazy_select` across:
+/// - `trip = 0, 1, 2, 10` (verifying `trip == 0` leaves memory untouched),
+/// - nested loops,
+/// - conditional `If`-arm writes (both arm-only and loop+arm written slots),
+/// - `>= 256`-op loop bodies (previously excluded by `PEEL_OPS = 256`).
+#[test]
+fn lazy_select_and_postloop_flush_without_peeling() {
+    // 1. Single loop with lazy_select, conditional If-arm writes, and escaping
+    //    scalar slots across trip = 0, 1, 2, 10.
+    {
+        let xs = [0.5, -1.25, 2.0, -0.75, 1.5, -0.25, 0.8, -1.1, 0.3, 1.2];
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let nb = b.arg(1, xs.len() as u32);
+        let lo = b.konst(0.0);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let one = b.konst(1.0);
+        let mut arm_only = 0u32;
+        let mut loop_and_arm = 0u32;
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let pos = b.cmp(C_GT, xi, z);
+            // Lazy select candidate: pure exp on each arm, non-escaping.
+            let neg_xi = b.unary(U_NEG, xi);
+            let ea = b.unary(U_EXP, xi);
+            let eb = b.unary(U_EXP, neg_xi);
+            let sel = b.select(pos, ea, eb);
+            // Escaping scalar written unconditionally in the loop body.
+            let uncond = b.binary(B_ADD, c[0], sel);
+            loop_and_arm = uncond;
+            // Conditional If-arm write to an escaping scalar.
+            let r = b.if_else(
+                pos,
+                1,
+                |b| {
+                    let t = b.binary(B_MUL, xi, xi);
+                    arm_only = t;
+                    vec![b.binary(B_ADD, t, one)]
+                },
+                |b| vec![b.binary(B_ADD, xi, one)],
+            );
+            vec![b.binary(B_ADD, uncond, r[0])]
+        });
+        b.target_add(out[0]);
+        // Second function reads `arm_only` and `loop_and_arm` so neither is
+        // loop-local and both must be flushed to `vals`.
+        let second = b.begin_function();
+        b.target_add(arm_only);
+        b.target_add(loop_and_arm);
+        b.entries[0] = fwd;
+        b.entries[1] = second;
+
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        // Only one copy of the loop body (two exp callouts total: one per arm
+        // of the single lazy_select, NOT four from peeling).
+        let exp_calls = clif_block_lines(&clif)
+            .iter()
+            .filter(|(name, _)| !name.contains("cold"))
+            .flat_map(|(_, lines)| lines.iter())
+            .filter(|l| l.contains("call_indirect sig0,"))
+            .count();
+        assert_eq!(
+            exp_calls, 2,
+            "expected 2 exp callouts (single lazy_select body):\n{clif}"
+        );
+
+        let table = callouts();
+        let j2 = jit(&slr, 2);
+        for trip in [0i64, 1, 2, 10] {
+            let mut data = xs.to_vec();
+            data.push((trip - 1) as f64);
+            assert_eq!(same_at_levels(&b, 0, &data, &|_| {}, &[0, 1]), vec![0, 0]);
+            if trip == 0 {
+                // Verify trip == 0 does NOT overwrite pre-existing memory.
+                let mut t = TestFrame::new(&b, 0, data, &table);
+                let arm_slot = b.types[arm_only as usize].2 as usize;
+                let la_slot = b.types[loop_and_arm as usize].2 as usize;
+                t.vals[arm_slot] = 42.5;
+                t.vals[la_slot] = -99.25;
+                assert_eq!(t.run(&j2, 0), 0);
+                assert_eq!(t.vals[arm_slot], 42.5);
+                assert_eq!(t.vals[la_slot], -99.25);
+            }
+        }
+    }
+
+    // 2. Nested loops with lazy_select and escaping dirty scalar: single body,
+    //    zero in-loop stores for the inner loop's dirty promoted scalar.
+    {
+        let xs = [0.5, -1.25, 2.0, -0.75];
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let nb = b.arg(1, xs.len() as u32);
+        let lo = b.konst(0.0);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let mut inner_esc = 0u32;
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let inner = b.for_loop(lo, hi, &[c[0]], |b, jv, d| {
+                let xj = b.extract(x, jv);
+                let prod = b.binary(B_MUL, xi, xj);
+                let pos = b.cmp(C_GT, prod, z);
+                let neg_p = b.unary(U_NEG, prod);
+                let ea = b.unary(U_EXP, prod);
+                let eb = b.unary(U_EXP, neg_p);
+                let sel = b.select(pos, ea, eb);
+                let acc = b.binary(B_ADD, d[0], sel);
+                inner_esc = acc;
+                vec![acc]
+            });
+            vec![inner[0]]
+        });
+        b.target_add(out[0]);
+        let second = b.begin_function();
+        b.target_add(inner_esc);
+        b.entries[0] = fwd;
+        b.entries[1] = second;
+
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        assert_eq!(
+            clif.matches("fmul ").count(),
+            1,
+            "nested loop must not duplicate inner body:\n{clif}"
+        );
+        // Every block in the inner natural loop (found via real CFG edges,
+        // including header and latch) must have zero stores; the store lives
+        // on after_loop.
+        let blocks = clif_block_lines(&clif);
+        let fmul_idx = blocks
+            .iter()
+            .position(|(_, lines)| lines.iter().any(|l| l.contains("fmul ")))
+            .expect("inner loop fmul block");
+        let loop_blks = clif_natural_loop_blocks(&blocks, fmul_idx);
+        assert!(
+            loop_blks.len() >= 2,
+            "expected natural loop with header and latch, got {loop_blks:?}:\n{clif}"
+        );
+        for &bi in &loop_blks {
+            let (name, lines) = &blocks[bi];
+            assert!(
+                !lines.iter().any(|l| l.starts_with("store")),
+                "inner loop block {name} must have zero in-loop stores:\n{clif}"
+            );
+        }
+        for trip in [0i64, 1, 2, 4] {
+            let mut data = xs.to_vec();
+            data.push((trip - 1) as f64);
+            assert_eq!(same_at_levels(&b, 0, &data, &|_| {}, &[0, 1]), vec![0, 0]);
+        }
+    }
+
+    // 3. Large (>= 256-op) loop body: single body (no duplication), lazy_select
+    //    still active, zero in-loop stores for dirty promoted scalar.
+    {
+        let xs = [0.25, -0.5, 0.75, -0.1, 0.4, -0.6];
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let nb = b.arg(1, xs.len() as u32);
+        let lo = b.konst(0.0);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let c_small = b.konst(0.001);
+        let mut esc = 0u32;
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let mut acc = xi;
+            // 260 ops in the loop body (>= old PEEL_OPS = 256).
+            for _ in 0..260 {
+                acc = b.binary(B_ADD, acc, c_small);
+            }
+            let pos = b.cmp(C_GT, acc, z);
+            let neg_a = b.unary(U_NEG, acc);
+            let ea = b.unary(U_EXP, acc);
+            let eb = b.unary(U_EXP, neg_a);
+            let sel = b.select(pos, ea, eb);
+            let next = b.binary(B_ADD, c[0], sel);
+            esc = next;
+            vec![next]
+        });
+        b.target_add(out[0]);
+        let second = b.begin_function();
+        b.target_add(esc);
+        b.entries[0] = fwd;
+        b.entries[1] = second;
+
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        // Single copy of the 260-op chain (260 + 1 = 261 fadds, not 522).
+        let fadds = clif.matches("fadd ").count();
+        assert!(
+            fadds <= 265,
+            "expected single copy of >=256-op loop body, got {fadds} fadds"
+        );
+        // lazy_select splits the two exp callouts into separate blocks.
+        let blocks = clif_block_lines(&clif);
+        let call_blocks: Vec<_> = blocks
+            .iter()
+            .filter(|(_, lines)| lines.iter().any(|l| l.contains("call_indirect sig0,")))
+            .collect();
+        assert_eq!(
+            call_blocks.len(),
+            2,
+            "expected lazy_select to place the 2 exp callouts in separate blocks:\n{clif}"
+        );
+        // Every block in the >=256-op natural loop CFG (including header and
+        // latch) must have zero in-loop stores.
+        let body_idx = blocks
+            .iter()
+            .position(|(_, lines)| lines.iter().filter(|l| l.contains("fadd ")).count() > 200)
+            .expect("loop body block");
+        let loop_blks = clif_natural_loop_blocks(&blocks, body_idx);
+        assert!(
+            loop_blks.len() >= 2,
+            "expected natural loop with header and latch, got {loop_blks:?}"
+        );
+        for &bi in &loop_blks {
+            let (name, lines) = &blocks[bi];
+            assert!(
+                !lines.iter().any(|l| l.starts_with("store")),
+                "expected zero in-loop stores in >=256-op loop block {name}"
+            );
+        }
+
+        for trip in [0i64, 1, 2, 6] {
+            let mut data = xs.to_vec();
+            data.push((trip - 1) as f64);
+            assert_eq!(same_at_levels(&b, 0, &data, &|_| {}, &[0, 1]), vec![0, 0]);
         }
     }
 }
@@ -6211,6 +6415,135 @@ fn failing_callout_flushes_promoted_adjoints() {
     );
 }
 
+/// Regression test for backedge-carried promoted adjoints: when a failing
+/// check/callout appears BEFORE `ADJ_ACCUM` in a non-unrolled counted loop
+/// body, failing on trip 5 must still flush the adjoint updates accumulated on
+/// completed trips 0..5 bit-for-bit.
+#[test]
+fn failing_callout_before_adj_accum_flushes_prior_trips() {
+    use crate::slr1_gen::{adj, K_COMPENSATED, LOG1P_CHECKED, OP_FLAG_MAY_THROW};
+    let n = 10usize;
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.arg(n as i32, 0);
+    let dst = b.arg(1, n as u32);
+    let hi_arg = b.arg(1, (n + 1) as u32);
+    let lo = b.konst(0.0);
+    let hi = b.extract(hi_arg, lo);
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let xi = b.extract(x, iv);
+        // Failing check runs BEFORE the adjoint accumulation in body order!
+        let y = b.scalar();
+        b.emit(op::UNARY, U_LOG1P, 0, &[xi], &[y], 0, 0, LOG1P_CHECKED);
+        b.ops.last_mut().unwrap().flags = OP_FLAG_MAY_THROW;
+        let oi = b.ops.len();
+        b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[dst, xi], &[], 0, 0, 0);
+        b.ops[oi].flags |= K_COMPENSATED;
+        b.target_add(y);
+        vec![]
+    });
+    b.cells(fwd, &[dst]);
+    {
+        let f = &mut b.functions[fwd as usize];
+        let comp_cell = f.cells.len() as u32;
+        f.cells.push(f.n_adj);
+        f.n_adj += 1;
+        f.comp = vec![u32::MAX; f.cells.len()];
+        f.comp[0] = comp_cell;
+    }
+    b.entries[0] = fwd;
+    let mut data = vec![0.0; n + 2];
+    for (k, d) in data[..n].iter_mut().enumerate() {
+        *d = if k == 5 {
+            -2.0
+        } else {
+            1.5 + 0.25 * (k as f64)
+        };
+    }
+    data[n + 1] = (n - 1) as f64;
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let n_adj = b.functions[fwd as usize].n_adj;
+    let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+    assert_eq!(t0.run(&j0, 0), 1);
+    assert_eq!(t2.run(&j2, 0), 1);
+    // Completed trips 0..5 accumulated 1.5 + 1.75 + 2.0 + 2.25 + 2.5 = 10.0
+    // after LOG1P_CHECKED; failing on trip 5 (x[5] = -2.0) must flush those
+    // backedge-carried updates bit-for-bit.
+    assert_eq!(t2.adj[0].to_bits(), t0.adj[0].to_bits());
+    assert_eq!(t2.adj[1].to_bits(), t0.adj[1].to_bits());
+    assert_eq!(
+        t2.adj[0], 10.0,
+        "completed prior trips' adjoint updates must equal 10.0 on fail"
+    );
+}
+
+/// Regression test for Codex R2 P1: an earlier light loop leaves a promoted
+/// `Adj` variable in `self.vars`. A subsequent non-light loop (containing a
+/// `CALL_KERNEL` that updates the same adjoint in memory before failing on
+/// trip 2) must NOT flush the stale SSA variable from the earlier light loop
+/// over the newer in-memory adjoint updates.
+#[test]
+fn non_light_loop_fail_does_not_clobber_adj_with_prior_light_loop_ssa() {
+    use crate::slr1_gen::{adj, LOG1P_CHECKED, OP_FLAG_MAY_THROW};
+    let n = 4usize;
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x1 = b.arg(n as i32, 0);
+    let x2 = b.arg(n as i32, n as u32);
+    let dst = b.arg(1, (2 * n) as u32);
+    let hi_arg = b.arg(1, (2 * n + 1) as u32);
+    let lo = b.konst(0.0);
+    let hi = b.extract(hi_arg, lo);
+    // Loop 1 (light): promotes `dst`'s adjoint cell into `self.vars` and adds
+    // 1.0 + 1.0 + 1.0 + 1.0 = 4.0, flushed on after_loop.
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let v = b.extract(x1, iv);
+        b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[dst, v], &[], 0, 0, 0);
+        vec![]
+    });
+    // Loop 2 (non-light: >= LIGHT_OPS = 1024 ops in its body): updates `dst`'s
+    // adjoint directly in memory (+10.0 on trips 0 and 1 -> 24.0), then fails
+    // on trip 2 via LOG1P_CHECKED(-2.0). Must keep 24.0, NOT clobber back to
+    // 4.0 from Loop 1's stale SSA variable in `self.vars`!
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let v = b.extract(x2, iv);
+        let mut pad = v;
+        for _ in 0..1030 {
+            pad = b.binary(B_ADD, pad, lo);
+        }
+        let z = b.scalar();
+        b.emit(op::UNARY, U_LOG1P, 0, &[pad], &[z], 0, 0, LOG1P_CHECKED);
+        b.ops.last_mut().unwrap().flags = OP_FLAG_MAY_THROW;
+        b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[dst, pad], &[], 0, 0, 0);
+        vec![]
+    });
+    b.cells(fwd, &[dst]);
+    b.entries[0] = fwd;
+    // x1 = [1, 1, 1, 1] (sum = 4.0)
+    // x2 = [10, 10, -2, 10] (trips 0..2 add +20.0 -> 24.0; trip 2 fails)
+    let data = vec![1.0, 1.0, 1.0, 1.0, 10.0, 10.0, -2.0, 10.0, 0.0, 3.0];
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let n_adj = b.functions[fwd as usize].n_adj;
+    let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+    assert_eq!(t0.run(&j0, 0), 1);
+    assert_eq!(t2.run(&j2, 0), 1);
+    assert_eq!(t0.adj[0], 24.0);
+    assert_eq!(
+        t2.adj[0].to_bits(),
+        t0.adj[0].to_bits(),
+        "non-light loop fail must preserve 24.0, not clobber with stale 4.0"
+    );
+}
+
 /// M2 Part 2: Sub-loop register fusion between `BLOCK_*` callouts keeps
 /// intermediate algebraic SSA values in `F64X2` Cranelift registers and only
 /// allocates 512-byte stack tiles for values live across stage boundaries
@@ -7078,5 +7411,145 @@ fn lazy_select_does_not_defer_checked_log1p() {
         assert_eq!(tf.run(&j, 0), 0);
         assert_eq!(tf.f.lp, 126.0);
         assert!(tf.errors.is_empty());
+    }
+}
+
+/// Regression test for `OP_FLAG_MAY_THROW` bitmask alignment: bit 1
+/// (`slr1_gen::OP_FLAG_MAY_THROW`) must disqualify SIMD block planning (both
+/// top-level and inside pure `IF` arms), while bit 0 (`OP_FLAG_EFFECT`) must
+/// not be mistaken for `OP_FLAG_MAY_THROW`.
+#[test]
+fn for_block_op_flag_may_throw_uses_bit1_not_bit0() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, OP_FLAG_EFFECT, OP_FLAG_MAY_THROW};
+    assert_eq!(OP_FLAG_EFFECT, 1 << 0);
+    assert_eq!(OP_FLAG_MAY_THROW, 1 << 1);
+    let n = 64usize;
+    for &in_if in &[false, true] {
+        for &(flag, expect_simd) in &[(OP_FLAG_MAY_THROW, false), (OP_FLAG_EFFECT, true)] {
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let x = b.arg(n as i32, 0);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let one = b.konst(1.0);
+            let zero = b.konst(0.0);
+            let from = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                let y = if in_if {
+                    let cond = b.cmp(C_GT, one, zero);
+                    b.if_else(
+                        cond,
+                        1,
+                        |b| {
+                            let y = b.unary(un::NEG, xi);
+                            b.ops.last_mut().unwrap().flags |= flag;
+                            vec![y]
+                        },
+                        |_| vec![xi],
+                    )[0]
+                } else {
+                    let y = b.unary(un::NEG, xi);
+                    b.ops.last_mut().unwrap().flags |= flag;
+                    y
+                };
+                b.target_add(y);
+                vec![]
+            });
+            for oi in from..b.ops.len() {
+                if b.ops[oi].kind == op::FOR {
+                    b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                }
+            }
+            b.entries[0] = fwd;
+            let slr = b.serialize(&offsets());
+            let mut data = vec![0.0; n];
+            data[0] = -1e16;
+            data[1] = -1.0;
+            data[8] = 1e16;
+            let table = callouts();
+            let j2 = jit(&slr, 2);
+            let m = crate::slr1::decode(&slr).expect("decode");
+            let clif = crate::lower::function_clif(&m, 0, 2).expect("function_clif");
+            assert_eq!(
+                clif.contains("f64x2"),
+                expect_simd,
+                "in_if={in_if} flag={flag:#x} expect_simd={expect_simd}\n{clif}"
+            );
+            let mut tf = TestFrame::new(&b, 0, data, &table);
+            assert_eq!(tf.run(&j2, 0), 0);
+            let want: f64 = if expect_simd { 1.0 } else { 0.0 };
+            assert_eq!(
+                tf.f.lp.to_bits(),
+                want.to_bits(),
+                "in_if={in_if} flag={flag:#x}: lp={} want={want}",
+                tf.f.lp
+            );
+        }
+    }
+}
+
+/// Regression test for `zero_cells` invalidation: `ADJ_ZERO c; ADJ_ACCUM WHOLE c += v;
+/// ADJ_ACCUM LP c` must yield `v + seed` (not `seed` alone) on both the register-fused
+/// and tile-stage SIMD paths.
+#[test]
+fn for_block_simd_adj_zero_whole_then_lp_accumulates() {
+    use crate::slr1_gen::{adj, FOR_CHUNK_REDUCE};
+    let n = 64usize;
+    let seed = 2.5_f64;
+    let v_val = 3.0_f64;
+    for &force_soa in &[false, true] {
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let from = b.ops.len();
+        let mut cell_v = 0u32;
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let c = b.binary(B_MUL, xi, one);
+            cell_v = c;
+            b.emit(op::ADJ_ZERO, 0, 0, &[c], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[c, xi], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, adj::LP, 0, &[c], &[], 0, 0, 0);
+            let d = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[c], &[d], 0, 0, 0);
+            b.target_add(d);
+            vec![]
+        });
+        b.cells(fwd, &[cell_v]);
+        mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_CHUNK_REDUCE;
+            }
+        }
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).expect("decode");
+        let clif = crate::lower::function_clif(&m, 0, 2).expect("function_clif");
+        assert!(
+            clif.contains("f64x2"),
+            "force_soa={force_soa} should use SIMD"
+        );
+        let data = vec![v_val; n];
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.f.lp_adj = seed;
+        t2.f.lp_adj = seed;
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        let want = (n as f64) * (v_val + seed);
+        assert_eq!(t0.f.lp, want, "force_soa={force_soa} O0");
+        assert_eq!(t2.f.lp, want, "force_soa={force_soa} O2");
     }
 }

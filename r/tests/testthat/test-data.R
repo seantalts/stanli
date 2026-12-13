@@ -8,9 +8,6 @@ echo_draw <- function(model, name) {
 }
 
 test_that("non-finite reals go out in the spellings Stan's reader accepts", {
-  expect_equal(stanli:::json_scalar(Inf), "\"Infinity\"")
-  expect_equal(stanli:::json_scalar(-Inf), "\"-Infinity\"")
-  expect_equal(stanli:::json_scalar(NaN), "\"NaN\"")
   expect_equal(stanli:::to_json(list(lb = -Inf, ub = 3.5)),
                "{\"lb\": \"-Infinity\", \"ub\": 3.5}")
   expect_equal(stanli:::to_json(list(y = c(1.5, Inf, NaN))),
@@ -363,16 +360,13 @@ test_that("complex data goes out as cmdstanr writes it and gets the runtime's me
                  fixed = TRUE)
 })
 
-test_that("to_json and json_scalar preserve double precision, reject NA_character_, and escape strings", {
+test_that("to_json preserves double precision, rejects NA_character_, and escapes strings", {
   big <- c(.Machine$double.xmax, 1e300, -1e-300, 1 / 3)
   j <- stanli:::to_json(list(x = big))
   # Must not truncate to 15 digits or fail to round-trip DBL_MAX.
   expect_match(j, "1.7976931348623157e\\+308")
-  expect_equal(stanli:::json_scalar(.Machine$double.xmax), "1.7976931348623157e+308")
-  expect_error(stanli:::json_scalar(NA_character_), "NA")
   expect_error(stanli:::to_json(list(s = NA_character_)),
                "Variable 's' has NA values.", fixed = TRUE)
-  expect_equal(stanli:::json_scalar("a\"b\\c\nd\te"), "\"a\\\"b\\\\c\\nd\\te\"")
   expect_equal(stanli:::to_json(list(s = "a\"b\\c\nd\te")),
                "{\"s\": \"a\\\"b\\\\c\\nd\\te\"}")
   # Large matrix serialized in row-major order without aperm.

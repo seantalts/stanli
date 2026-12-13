@@ -58,8 +58,7 @@ scale that the replay gate uses for write_array. With no names it only
 stores the row, which `ledger_accuracy.py` reads.
 
 Errors, in `metrics.py`: log density `|a-b| / max(|a|,|b|,1)`; full gradient
-`max|g-r| / max(1, max|g|, max|r|)` (the fast gate in
-[TESTING.md](../../TESTING.md#fast-mode)); directional `|g.v - D| / max(1,
+`max|g-r| / max(1, max|g|, max|r|)`; directional `|g.v - D| / max(1,
 |g_cmdstan|_2)` with `|v| = 1`, where `g` is the arm's gradient and `D` the
 reference derivative.
 
@@ -189,14 +188,11 @@ density. A model that needs one stops with `Unsupported`.
 
 `survey.py` runs `hp_eval.py` once per model and skips models that already
 have a JSON file, so an interrupted run resumes. A model that exceeds
-`--timeout` is recorded as a timeout, with the points it finished. `report.py` prints coverage, the validity gate, error quantiles and
-the models where fast mode differs from default.
+`--timeout` is recorded as a timeout, with the points it finished. `report.py` prints coverage, the validity gate and error quantiles.
 
 Validity: a model is used for conclusions only if every CmdStan and stanli
 default error is below 1e-12. Otherwise it is `ill_conditioned` (a member of
-`verify_refs.ILL_CONDITIONED`) or `gate_fail`. Fast is `fast_worse` when its
-error exceeds twice the default error and 1e-14, `fast_better` for the
-mirror image.
+`verify_refs.ILL_CONDITIONED`) or `gate_fail`.
 
 ## The accuracy columns of TESTING.md
 
@@ -259,7 +255,7 @@ from replay logs of other platforms. The tool adds no entries.
 
 ## Other files
 
-`census.py`, `census_report.py` and the `probe_*.cpp` files record why
+`census.py` and `census_report.py` record why
 multiprecision stanli (Stan Math with a wider scalar type) was not used.
 `mpinterp.py` is the interpreter; `mpdens.py`, `mpextra.py`, `mpfun.py`,
 `mptrans.py` and `mpvals.py` hold densities, transforms, functions and value

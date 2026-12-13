@@ -2,8 +2,9 @@
 // Algorithm selection and tolerances live in QuadratureSpec; callback
 // execution is shared with ODE/algebra through RetainedCallback and its
 // compiled StanLIR program (callback_runner.hpp).
+#include "solver_common.hpp"
+
 #include <stanli/stanlir_model_runner.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/quadrature.hpp>
 
@@ -244,7 +245,6 @@ KernelState* make_quadrature_state(const Op&, const Slot*) {
 
 struct MirIntegrand {
   const QuadratureSpec* spec;
-  EvalState* eval_state = nullptr;
   mutable CallbackRunner* workspace = nullptr;
   mutable CallbackRunner local_workspace;
 
@@ -281,15 +281,14 @@ struct MirIntegrand {
 template <typename T_a, typename T_b, typename T_theta>
 auto integrate(const QuadratureSpec& spec, const T_a& a, const T_b& b,
                const Eigen::Matrix<T_theta, Eigen::Dynamic, 1>& theta,
-               const double* controls, EvalState* state,
-               CallbackRunner* workspace) {
+               const double* controls, CallbackRunner* workspace) {
   const double relative = controls ? controls[0] : spec.relative_tolerance;
   const bool modern = spec.method != mir::QuadratureMethod::Integrate1D;
   const double absolute =
       controls && modern ? controls[1] : spec.absolute_tolerance;
   const int steps =
       controls && modern ? static_cast<int>(controls[2]) : spec.max_steps;
-  const MirIntegrand f{&spec, state, workspace};
+  const MirIntegrand f{&spec, workspace};
   switch (spec.method) {
     case mir::QuadratureMethod::Integrate1D:
       return stan::math::integrate_1d_impl(f, a, b, relative, nullptr, theta);
@@ -396,7 +395,22 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
     return out;
   };
 
-  if constexpr (ActiveTheta) {
+  auto write_endpoint_partials = [&]() {
+    const int64_t scratch_len = 2 + ctx.in[2].len;
+    std::fill(ctx.scratch, ctx.scratch + scratch_len, 0.0);
+    if constexpr (ActiveA) {
+      if (!stan::math::is_inf(a)) ctx.scratch[0] = -eval_f_plain(a, 0.0);
+    }
+    if constexpr (ActiveB) {
+      if (!stan::math::is_inf(b)) ctx.scratch[1] = eval_f_plain(b, 0.0);
+    }
+  };
+
+  if constexpr (!ActiveTheta) {
+    ctx.out.data[0] = run_integrator(eval_f_plain);
+    if constexpr (ActiveA || ActiveB) write_endpoint_partials();
+    return;
+  } else {
     // ws.row[j] holds parameter j's partial.
     const bool use_cache = spec.parameter_count > 0 &&
                            n_th <= QuadratureWorkspace::kNodeCacheMaxParams &&
@@ -404,8 +418,6 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
     ws.row.resize(n_th);
     // f at (x, xc), leaving d f / d theta in ws.row.
     auto eval_gradient = [&](double x, double xc) -> double {
-      // The inputs are x, xc, theta (when n_th > 0) and x_r (when
-      // present), read in place.
       const double* inputs[4] = {&x, &xc, nullptr, nullptr};
       size_t n_inputs = 2;
       if (n_th) inputs[n_inputs++] = theta;
@@ -413,9 +425,20 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
       double fx = 0.0;
       double* cols[4] = {nullptr, nullptr, n_th ? ws.row.data() : nullptr,
                          nullptr};
-      const int64_t stride[4] = {0, 0, (int64_t)n_th, 0};
+      const int64_t stride[4] = {0, 0, static_cast<int64_t>(n_th), 0};
       cb.jacobian(ir::JacobianIo{inputs, &fx, cols, stride});
       return fx;
+    };
+    auto integrate_param_grads = [&](auto&& make_grad_fn) {
+      write_endpoint_partials();
+      for (size_t j = 0; j < n_th; ++j) {
+        const double adj_j = run_integrator(make_grad_fn(j));
+        if (stan::math::is_nan(adj_j)) {
+          stan::math::throw_domain_error("gradient_of_f", "The gradient of f",
+                                         j, "is nan for parameter ", "");
+        }
+        ctx.scratch[2 + static_cast<int64_t>(j)] = adj_j;
+      }
     };
 
     if (use_cache) {
@@ -461,25 +484,14 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
         }
         return false;
       };
-
-      auto eval_f_cached = [&](double x, double xc) -> double {
+      ctx.out.data[0] = run_integrator([&](double x, double xc) -> double {
         double fx = 0.0;
         const double* g = nullptr;
         eval_node(x, xc, &fx, &g);
         return fx;
-      };
-      ctx.out.data[0] = run_integrator(eval_f_cached);
-
-      const int64_t scratch_len = 2 + ctx.in[2].len;
-      std::fill(ctx.scratch, ctx.scratch + scratch_len, 0.0);
-      if constexpr (ActiveA) {
-        if (!stan::math::is_inf(a)) ctx.scratch[0] = -eval_f_plain(a, 0.0);
-      }
-      if constexpr (ActiveB) {
-        if (!stan::math::is_inf(b)) ctx.scratch[1] = eval_f_plain(b, 0.0);
-      }
-      for (size_t j = 0; j < n_th; ++j) {
-        auto eval_grad = [&](double x, double xc) -> double {
+      });
+      integrate_param_grads([&](size_t j) {
+        return [&, j](double x, double xc) -> double {
           double fx = 0.0;
           const double* g = nullptr;
           if (eval_node(x, xc, &fx, &g)) return g[j];
@@ -487,52 +499,19 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
           if (stan::math::is_nan(gj) && fx == 0.0) gj = 0.0;
           return gj;
         };
-        const double adj_j = run_integrator(eval_grad);
-        if (stan::math::is_nan(adj_j)) {
-          stan::math::throw_domain_error("gradient_of_f", "The gradient of f",
-                                         j, "is nan for parameter ", "");
-        }
-        ctx.scratch[2 + static_cast<int64_t>(j)] = adj_j;
-      }
+      });
       return;
     }
 
     ctx.out.data[0] = run_integrator(eval_f_plain);
-    const int64_t scratch_len = 2 + ctx.in[2].len;
-    std::fill(ctx.scratch, ctx.scratch + scratch_len, 0.0);
-    if constexpr (ActiveA) {
-      if (!stan::math::is_inf(a)) ctx.scratch[0] = -eval_f_plain(a, 0.0);
-    }
-    if constexpr (ActiveB) {
-      if (!stan::math::is_inf(b)) ctx.scratch[1] = eval_f_plain(b, 0.0);
-    }
-    for (int j = 0; j < spec.parameter_count; ++j) {
-      auto eval_grad = [&](double x, double xc) -> double {
+    integrate_param_grads([&](size_t j) {
+      return [&, j](double x, double xc) -> double {
         const double fx = eval_gradient(x, xc);
-        double g = ws.row[(size_t)j];
+        double g = ws.row[j];
         if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
         return g;
       };
-      const double adj_j = run_integrator(eval_grad);
-      if (stan::math::is_nan(adj_j)) {
-        stan::math::throw_domain_error("gradient_of_f", "The gradient of f",
-                                       static_cast<size_t>(j),
-                                       "is nan for parameter ", "");
-      }
-      ctx.scratch[2 + j] = adj_j;
-    }
-  } else {
-    ctx.out.data[0] = run_integrator(eval_f_plain);
-    if constexpr (ActiveA || ActiveB) {
-      const int64_t scratch_len = 2 + ctx.in[2].len;
-      std::fill(ctx.scratch, ctx.scratch + scratch_len, 0.0);
-      if constexpr (ActiveA) {
-        if (!stan::math::is_inf(a)) ctx.scratch[0] = -eval_f_plain(a, 0.0);
-      }
-      if constexpr (ActiveB) {
-        if (!stan::math::is_inf(b)) ctx.scratch[1] = eval_f_plain(b, 0.0);
-      }
-    }
+    });
   }
 }
 
@@ -551,9 +530,8 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
     const double b = ctx.in[1].data[0];
     Eigen::Matrix<double, Eigen::Dynamic, 1> theta(spec.parameter_count);
     for (int i = 0; i < spec.parameter_count; ++i) theta(i) = ctx.in[2].data[i];
-    ctx.out.data[0] =
-        integrate(spec, a, b, theta, ctx.n_in == 4 ? ctx.in[3].data : nullptr,
-                  ctx.eval_state, ws);
+    ctx.out.data[0] = integrate(spec, a, b, theta,
+                                ctx.n_in == 4 ? ctx.in[3].data : nullptr, ws);
     return;
   } else {
     if (spec.direct_adj_enabled &&
@@ -575,9 +553,8 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
     for (int i = 0; i < spec.parameter_count; ++i)
       theta(i) = T(ctx.in[2].data[i]);
 
-    auto integral =
-        integrate(spec, a, b, theta, ctx.n_in == 4 ? ctx.in[3].data : nullptr,
-                  ctx.eval_state, ws);
+    auto integral = integrate(spec, a, b, theta,
+                              ctx.n_in == 4 ? ctx.in[3].data : nullptr, ws);
     ctx.out.data[0] = stan::math::value_of(integral);
     const int64_t scratch_len = 2 + ctx.in[2].len;
     std::fill(ctx.scratch, ctx.scratch + scratch_len, 0.0);
@@ -601,51 +578,23 @@ void quadrature_fwd(KernelCtx& ctx) {
        solver_activity(ctx).any()))
     throw std::invalid_argument(
         "runtime quadrature controls require a value-only solve");
-  if (values_only(ctx)) {
-    quadrature_eval<false, false, false>(ctx, spec);
-    return;
-  }
-  switch (solver_activity(ctx).byte() & 0x7u) {
-    case 0:
-      quadrature_eval<false, false, false>(ctx, spec);
-      break;
-    case 1:
-      quadrature_eval<true, false, false>(ctx, spec);
-      break;
-    case 2:
-      quadrature_eval<false, true, false>(ctx, spec);
-      break;
-    case 3:
-      quadrature_eval<true, true, false>(ctx, spec);
-      break;
-    case 4:
-      quadrature_eval<false, false, true>(ctx, spec);
-      break;
-    case 5:
-      quadrature_eval<true, false, true>(ctx, spec);
-      break;
-    case 6:
-      quadrature_eval<false, true, true>(ctx, spec);
-      break;
-    case 7:
-      quadrature_eval<true, true, true>(ctx, spec);
-      break;
-  }
+  const uint8_t mask =
+      values_only(ctx) ? 0
+                       : static_cast<uint8_t>(solver_activity(ctx).byte() & 7u);
+  dispatch_bool_mask<3>(mask, [&](auto a, auto b, auto th) {
+    quadrature_eval<a.value, b.value, th.value>(ctx, spec);
+  });
 }
 
 void quadrature_bwd(KernelCtx& ctx) {
-  if (!solver_activity(ctx).any()) return;
-  int64_t at = 0;
-  for (int k = 0; k < ctx.n_in; ++k) {
-    for (int64_t i = 0; i < ctx.in[k].len; ++i, ++at)
-      if (ctx.in_adj[k].data != nullptr)
-        ctx.in_adj[k].data[i] += ctx.out_adj * ctx.scratch[at];
-  }
+  scatter_jacobian_bwd(
+      ctx, 0, std::min(ctx.n_in, 3),
+      static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u));
 }
 
 int64_t quadrature_scratch(const Op& op, const Slot* slots) {
-  if (!solver_activity(op).any()) return 0;
-  return sum_in_lens(op, slots);
+  return jacobian_scratch(op, slots, 0, std::min<int>(op.n_in, 3),
+                          solver_activity(op).any());
 }
 
 }  // namespace

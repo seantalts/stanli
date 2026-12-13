@@ -22,7 +22,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let has_dirty = self
             .scopes
             .iter()
-            .any(|s| s.dirty.iter().any(|key| key.0 != Sp::Vals));
+            .any(|s| !s.fail_adj_keys.is_empty() || s.dirty.iter().any(|key| key.0 != Sp::Vals));
         let cont = self.b.create_block();
         if !has_dirty {
             self.b.ins().brif(status, self.fail, &[], cont, &[]);
@@ -461,7 +461,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.b.set_cold_block(zero_b);
             self.b.ins().brif(skip, zero_b, &[], body, &[]);
             self.b.switch_to_block(zero_b);
-            self.push_scope(false, false);
+            self.push_scope(false);
             for (k, &lk) in lens.iter().enumerate() {
                 let orig = self.m.input(o, k);
                 if (variant >> k) & 1 != 0 && (mask >> k) & 1 != 0 && self.has_cell(orig) {
@@ -482,7 +482,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.b.ins().brif(skip, done, &[], body, &[]);
         }
         self.b.switch_to_block(body);
-        self.push_scope(false, false);
+        self.push_scope(false);
         let out0 = self.m.input(o, 2 * n);
         let seed = if self.has_cell(out0) && self.len(out0) > 0 {
             let c = self.cell(oi, o, out0)?;
