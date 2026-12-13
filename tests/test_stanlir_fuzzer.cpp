@@ -470,8 +470,8 @@ ValueId emit_random_unary(Builder& b, Rng& rng, ValueId x) {
     const Type tx = b.module().type(x);
     ValueId scale =
         tx.rank == 0 ? b.constant(0.8) : b.broadcast(b.constant(0.8), tx);
-    ValueId scaled = b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, x),
-                              scale);
+    ValueId scaled =
+        b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, x), scale);
     return b.unary(op, scaled);
   }
   return b.unary(op, x);
