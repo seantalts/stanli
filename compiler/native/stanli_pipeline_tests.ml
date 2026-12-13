@@ -2079,21 +2079,21 @@ let streaming_encoder_edge_tests () =
   require (String.length encoded_else > 128 * 1024)
     "depth-128 nested else-chain encoded output unexpectedly short";
 
-  (* 6. Depth-512 nested then-chain of IfElse encodes in linear time. *)
+  (* 6. Depth-4096 nested then-chain of IfElse encodes in linear time. *)
   let skip_stmt : Stmt.Located.t = {pattern= Skip; meta= loc} in
   let rec wrap_then_chain n leaf : Stmt.Located.t =
     if n = 0 then leaf
     else
       { pattern= IfElse (cond, wrap_then_chain (n - 1) leaf, Some skip_stmt)
       ; meta= loc } in
-  let deep_then_prog = mk_prog [wrap_then_chain 512 skip_stmt] in
+  let deep_then_prog = mk_prog [wrap_then_chain 4096 skip_stmt] in
   let t0 = Sys.time () in
   let encoded_then = encode deep_then_prog in
   let dt = Sys.time () -. t0 in
-  require (dt <= 0.5)
-    (Printf.sprintf "depth-512 nested then-chain took %.3fs (> 0.5s)" dt);
+  require (dt <= 0.25)
+    (Printf.sprintf "depth-4096 nested then-chain took %.3fs (> 0.25s)" dt);
   require (String.length encoded_then > 0)
-    "depth-512 nested then-chain encoded output empty"
+    "depth-4096 nested then-chain encoded output empty"
 
 let () =
   vjp_tests ();
