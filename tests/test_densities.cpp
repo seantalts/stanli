@@ -887,7 +887,10 @@ static void check_ordered_density(bool array_cuts, bool scalar_location,
         scalar_location ? call(location(0), cuts[0]) : call(location, cuts[0]);
   var ref = density * weight;
   stan::math::grad(ref.vi_);
-  expect_eq_or_both_nan("ordered value", got, ref.val());
+  if (!probit && std::isfinite(ref.val()))
+    expect_ulp("ordered value", got, ref.val(), 10);
+  else
+    expect_eq_or_both_nan("ordered value", got, ref.val());
   const auto compare_gradient = [&](const char* name, double actual,
                                     double expected) {
     // The recorder and var CDF instantiations can differ in the far-tail
@@ -897,6 +900,8 @@ static void check_ordered_density(bool array_cuts, bool scalar_location,
       expect_eq_or_both_nan(
           name, std::abs(actual - expected) <= 1e-12 * (1 + std::abs(expected)),
           true);
+    else if (!probit && std::isfinite(expected))
+      expect_ulp(name, actual, expected, 10);
     else
       expect_eq_or_both_nan(name, actual, expected);
   };

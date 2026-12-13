@@ -1,11 +1,12 @@
 // DAE solve op. Stan Math's IDAS wrapper performs the state solve and forward
 // sensitivities; the retained callback is evaluated by its compiled StanLIR
-// program, with the MIR interpreter as the coverage-preserving fallback.
+// program.
+#include "solver_common.hpp"
+
 #include <stanli/dae.hpp>
-#include <stanli/stanlir_model_runner.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/math.hpp>
 
@@ -19,16 +20,14 @@ using stan::math::var;
 
 struct DaeResidual {
   const DaeSpec* spec;
-  EvalState* eval_state = nullptr;
   mutable CallbackRunner runner{spec->prog};
 
   template <typename T_y, typename T_yp, typename T_param>
   Eigen::Matrix<stan::return_type_t<T_y, T_yp, T_param>, Eigen::Dynamic, 1>
   operator()(double t, const Eigen::Matrix<T_y, Eigen::Dynamic, 1>& y,
-             const Eigen::Matrix<T_yp, Eigen::Dynamic, 1>& yp,
-             std::ostream* msgs, const std::vector<T_param>& theta,
-             const std::vector<double>& x_r,
-             const std::vector<int>& x_i) const {
+             const Eigen::Matrix<T_yp, Eigen::Dynamic, 1>& yp, std::ostream*,
+             const std::vector<T_param>& theta, const std::vector<double>& x_r,
+             const std::vector<int>&) const {
     using T = stan::return_type_t<T_y, T_yp, T_param>;
     Eigen::Matrix<T, Eigen::Dynamic, 1> out(y.size());
     if (spec->prog) {
@@ -43,16 +42,16 @@ struct DaeResidual {
 template <typename T_y0, typename T_yp0, typename T_theta>
 auto solve(const DaeSpec& spec, const double* y_values, const double* yp_values,
            int64_t states, const double* theta_values, int64_t parameters,
-           const double* controls, EvalState* state) {
+           const double* controls) {
   Eigen::Matrix<T_y0, Eigen::Dynamic, 1> y0(states);
   Eigen::Matrix<T_yp0, Eigen::Dynamic, 1> yp0(states);
   for (int64_t i = 0; i < states; ++i) {
-    y0((Eigen::Index)i) = y_values[i];
-    yp0((Eigen::Index)i) = yp_values[i];
+    y0(static_cast<Eigen::Index>(i)) = y_values[i];
+    yp0(static_cast<Eigen::Index>(i)) = yp_values[i];
   }
   std::vector<T_theta> theta(theta_values, theta_values + parameters);
   return stan::math::dae_tol(
-      DaeResidual{&spec, state}, y0, yp0, spec.t0, spec.ts,
+      DaeResidual{&spec}, y0, yp0, spec.t0, spec.ts,
       controls ? controls[0] : spec.rtol, controls ? controls[1] : spec.atol,
       controls ? static_cast<long>(controls[2]) : spec.max_steps, nullptr,
       theta, spec.x_r, spec.x_i);
@@ -63,10 +62,10 @@ void dae_fwd_data(KernelCtx& ctx, const DaeSpec& spec) {
   const int64_t P = ctx.in[2].len;
   const auto solution = solve<double, double, double>(
       spec, ctx.in[0].data, ctx.in[1].data, S, ctx.in[2].data, P,
-      ctx.n_in == 4 ? ctx.in[3].data : nullptr, ctx.eval_state);
+      ctx.n_in == 4 ? ctx.in[3].data : nullptr);
   for (size_t n = 0; n < solution.size(); ++n)
     for (int64_t i = 0; i < S; ++i)
-      ctx.out.data[(int64_t)n * S + i] = solution[n][i];
+      ctx.out.data[static_cast<int64_t>(n) * S + i] = solution[n][i];
 }
 
 // Keep the typed input containers alive while harvesting their adjoints.
@@ -85,40 +84,22 @@ void dae_fwd_active(KernelCtx& ctx, const DaeSpec& spec) {
   std::vector<T_theta> theta(ctx.in[2].data, ctx.in[2].data + P);
   stan::math::nested_rev_autodiff nested;
   const auto solution = stan::math::dae_tol(
-      DaeResidual{&spec, ctx.eval_state}, y0, yp0, spec.t0, spec.ts, spec.rtol,
-      spec.atol, spec.max_steps, nullptr, theta, spec.x_r, spec.x_i);
+      DaeResidual{&spec}, y0, yp0, spec.t0, spec.ts, spec.rtol, spec.atol,
+      spec.max_steps, nullptr, theta, spec.x_r, spec.x_i);
   for (size_t n = 0; n < solution.size(); ++n)
     for (int64_t i = 0; i < S; ++i)
-      ctx.out.data[(int64_t)n * S + i] = solution[n][i].val();
+      ctx.out.data[static_cast<int64_t>(n) * S + i] = solution[n][i].val();
   double* J = ctx.scratch;
   stan::math::set_zero_all_adjoints_nested();
   for (int64_t o = ctx.out.len; o-- > 0;) {
-    auto* output = solution[(size_t)(o / S)][(Eigen::Index)(o % S)].vi_;
-    output->adj_ = 1.0;
-    output->chain();
-    for (int64_t i = 0; i < S; ++i) {
-      if constexpr (YAutodiff) {
-        J[o * W + i] = y0(i).adj();
-        y0(i).vi_->adj_ = 0.0;
-      } else {
-        J[o * W + i] = 0.0;
-      }
-      if constexpr (YpAutodiff) {
-        J[o * W + S + i] = yp0(i).adj();
-        yp0(i).vi_->adj_ = 0.0;
-      } else {
-        J[o * W + S + i] = 0.0;
-      }
-    }
-    for (int64_t i = 0; i < P; ++i) {
-      if constexpr (ThetaAutodiff) {
-        J[o * W + 2 * S + i] = theta[(size_t)i].adj();
-        theta[(size_t)i].vi_->adj_ = 0.0;
-      } else {
-        J[o * W + 2 * S + i] = 0.0;
-      }
-    }
-    output->adj_ = 0.0;
+    auto* output =
+        solution[static_cast<size_t>(o / S)][static_cast<Eigen::Index>(o % S)]
+            .vi_;
+    harvest_precomputed_jacobian_row(output, J + o * W, [&](double* row) {
+      solver_detail::harvest_var_slice(row, y0, S);
+      solver_detail::harvest_var_slice(row + S, yp0, S);
+      solver_detail::harvest_var_slice(row + 2 * S, theta, P);
+    });
   }
 }
 
@@ -132,60 +113,27 @@ void dae_fwd(KernelCtx& ctx) {
   if (ctx.in[1].len != S)
     throw std::invalid_argument(
         "dae: initial state and derivative differ in size");
-  if (values_only(ctx)) {
+  const uint8_t mask =
+      values_only(ctx)
+          ? 0
+          : static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u);
+  if (mask == 0) {
     dae_fwd_data(ctx, spec);
     return;
   }
-  switch (solver_activity(ctx).byte() & 0x7u) {
-    case 0:
-      dae_fwd_data(ctx, spec);
-      break;
-    case 1:
-      dae_fwd_active<true, false, false>(ctx, spec);
-      break;
-    case 2:
-      dae_fwd_active<false, true, false>(ctx, spec);
-      break;
-    case 3:
-      dae_fwd_active<true, true, false>(ctx, spec);
-      break;
-    case 4:
-      dae_fwd_active<false, false, true>(ctx, spec);
-      break;
-    case 5:
-      dae_fwd_active<true, false, true>(ctx, spec);
-      break;
-    case 6:
-      dae_fwd_active<false, true, true>(ctx, spec);
-      break;
-    default:
-      dae_fwd_active<true, true, true>(ctx, spec);
-      break;
-  }
+  dispatch_bool_mask<3>(mask, [&](auto y, auto yp, auto th) {
+    if constexpr (y.value || yp.value || th.value)
+      dae_fwd_active<y.value, yp.value, th.value>(ctx, spec);
+  });
 }
 
 void dae_bwd(KernelCtx& ctx) {
-  const SolverActivity active = solver_activity(ctx);
-  if (!active.any()) return;
-  const int64_t S = ctx.in[0].len, P = ctx.in[2].len, W = 2 * S + P;
-  for (int64_t o = ctx.out.len; o-- > 0;) {
-    const double adjoint = ctx.out_adj_vec.data[o];
-    if (active.is_active(0) && ctx.in_adj[0].data)
-      for (int64_t i = 0; i < S; ++i)
-        ctx.in_adj[0].data[i] += adjoint * ctx.scratch[o * W + i];
-    if (active.is_active(1) && ctx.in_adj[1].data)
-      for (int64_t i = 0; i < S; ++i)
-        ctx.in_adj[1].data[i] += adjoint * ctx.scratch[o * W + S + i];
-    if (active.is_active(2) && ctx.in_adj[2].data)
-      for (int64_t i = 0; i < P; ++i)
-        ctx.in_adj[2].data[i] += adjoint * ctx.scratch[o * W + 2 * S + i];
-  }
+  scatter_jacobian_bwd(
+      ctx, 0, 3, static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u));
 }
 
 int64_t dae_scratch(const Op& op, const Slot* slots) {
-  if (!solver_activity(op).any()) return 0;
-  const int64_t S = slots[op.in[0]].len;
-  return slots[op.out].len * (2 * S + slots[op.in[2]].len);
+  return jacobian_scratch(op, slots, 0, 3, solver_activity(op).any());
 }
 
 }  // namespace
