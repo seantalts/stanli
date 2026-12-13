@@ -2,6 +2,8 @@
 # (or eagerly loading) the plotting and workflow packages.
 register_ecosystem_methods <- function() {
   methods <- list(
+    posterior = c("as_draws", "as_draws_array", "as_draws_df",
+                  "as_draws_matrix", "as_draws_list", "as_draws_rvars"),
     bayesplot = c("nuts_params", "log_posterior", "rhat", "neff_ratio"),
     loo = c("loo", "loo_compare"),
     tidybayes = "tidy_draws",
@@ -253,4 +255,58 @@ bridge_sampler.stanli_fit <- function(samples, repetitions = 1, method = "normal
 #' @rdname stanli-ecosystem
 launch_shinystan.stanli_fit <- function(object, ...) {
   shinystan::launch_shinystan(as_stanfit(object), ...)
+}
+
+as_draws.stanli_fit <- function(x, include_sampler = FALSE,
+                                inc_warmup = FALSE, ...) {
+  posterior::as_draws_array(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}
+
+as_draws_array.stanli_fit <- function(x, include_sampler = FALSE,
+                                      inc_warmup = FALSE, ...) {
+  posterior::as_draws_array(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}
+
+as_draws_df.stanli_fit <- function(x, include_sampler = FALSE,
+                                   inc_warmup = FALSE, ...) {
+  posterior::as_draws_df(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}
+
+as_draws_matrix.stanli_fit <- function(x, include_sampler = FALSE,
+                                       inc_warmup = FALSE, ...) {
+  posterior::as_draws_matrix(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}
+
+as_draws_list.stanli_fit <- function(x, include_sampler = FALSE,
+                                     inc_warmup = FALSE, ...) {
+  posterior::as_draws_list(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}
+
+as_draws_rvars.stanli_fit <- function(x, include_sampler = FALSE,
+                                      inc_warmup = FALSE, ...) {
+  posterior::as_draws_rvars(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
 }

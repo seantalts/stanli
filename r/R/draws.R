@@ -14,6 +14,15 @@
 #' @return A `draws_array`, or a plain array when posterior is absent.
 #' @export
 as_draws_array <- function(x, include_sampler = FALSE, inc_warmup = FALSE) {
+  arr <- fit_draws_raw_array(x, include_sampler = include_sampler,
+                             inc_warmup = inc_warmup)
+  if (requireNamespace("posterior", quietly = TRUE)) {
+    return(posterior::as_draws_array(arr))
+  }
+  arr
+}
+
+fit_draws_raw_array <- function(x, include_sampler = FALSE, inc_warmup = FALSE) {
   rows <- post_warmup_rows(x, inc_warmup)
   slice <- length(rows) != dim(x$draws)[1L]
   arr <- if (slice) x$draws[rows, , , drop = FALSE] else x$draws
@@ -31,9 +40,6 @@ as_draws_array <- function(x, include_sampler = FALSE, inc_warmup = FALSE) {
   vars <- dimnames(arr)[[3]]
   names(dim(arr)) <- c("iteration", "chain", "variable")
   dimnames(arr) <- list(iteration = NULL, chain = NULL, variable = vars)
-  if (requireNamespace("posterior", quietly = TRUE)) {
-    return(posterior::as_draws_array(arr))
-  }
   arr
 }
 
