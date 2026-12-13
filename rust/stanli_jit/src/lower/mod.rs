@@ -2868,8 +2868,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         } else {
             self.local_slots()
         };
+        // `local_slots()` holds `Sp::Vals` offsets only; never skip a dirty
+        // `Sp::Adj` or `Sp::Frame` store that happens to share an offset.
         for key in now {
-            if self.ghost || local.contains(&key.1) {
+            if self.ghost || (key.0 == Sp::Vals && local.contains(&key.1)) {
                 continue;
             }
             let v = self.var_of(key);

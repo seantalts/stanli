@@ -449,6 +449,34 @@ extern "C" int32_t cb_binary_value(stanli_jit_frame* f, uint32_t op, double a,
   *y = bin_ref((uint16_t)op, a, b);
   return 0;
 }
+extern "C" int32_t cb_special_value(stanli_jit_frame*, uint32_t id, double a,
+                                    double b, double c, double* y) noexcept {
+  if (id == STANLI_JIT_SPECIAL_LOG_MIX) {
+    const double m = b > c ? b : c;
+    *y = m + std::log(a * std::exp(b - m) + (1.0 - a) * std::exp(c - m));
+  } else {
+    *y = 0.0;
+  }
+  return 0;
+}
+extern "C" void cb_special_pullback(uint32_t id, double a, double b, double c,
+                                    double, double seed, double* adj) noexcept {
+  if (id == STANLI_JIT_SPECIAL_LOG_MIX) {
+    const bool swap = !(b > c);
+    const double th = swap ? 1.0 - a : a;
+    const double la = swap ? c : b;
+    const double lb = swap ? b : c;
+    const double e = std::exp(lb - la);
+    const double one_m_exp = swap ? -(1.0 - e) : (1.0 - e);
+    const double one_m_t_prod = (1.0 - th) * e;
+    const double one_d = 1.0 / (th + one_m_t_prod);
+    const double w_b = swap ? one_m_t_prod : th;
+    const double w_c = swap ? th : one_m_t_prod;
+    adj[2] += seed * (w_c * one_d);
+    adj[1] += seed * (w_b * one_d);
+    adj[0] += seed * (one_m_exp * one_d);
+  }
+}
 extern "C" void cb_binary_pullback(uint32_t op, uint32_t law, double a,
                                    double b, double y, double seed,
                                    double* adj) noexcept {
@@ -578,10 +606,10 @@ const void* const* test_fns() {
       fp(&cb_floor), fp(&cb_ceil), fp(&cb_trunc), fp(&cb_round), fp(&cb_fabs),
       fp(&cb_tanh), fp(&cb_sinh), fp(&cb_cosh), fp(&cb_atan), fp(&cb_asin),
       fp(&cb_acos),
-      // TABLE_VALUE, TABLE_PULLBACK, SPECIAL_VALUE, SPECIAL_PULLBACK: no
-      // test emits them.
-      fp(&cb_value_unused), fp(&cb_value_unused), fp(&cb_value_unused),
-      fp(&cb_value_unused), fp(&cb_message_spec), fp(&cb_call_kernel_dyn),
+      // TABLE_VALUE, TABLE_PULLBACK unused; SPECIAL_VALUE / SPECIAL_PULLBACK
+      // used by log_mix tests.
+      fp(&cb_value_unused), fp(&cb_value_unused), fp(&cb_special_value),
+      fp(&cb_special_pullback), fp(&cb_message_spec), fp(&cb_call_kernel_dyn),
       fp(&cb_check_index), fp(&cb_unary_value), fp(&cb_unary_pullback),
       fp(&cb_binary_value), fp(&cb_binary_pullback), fp(&cb_dot_value),
       fp(&cb_dot_pullback), fp(&cb_bulk_zero), fp(&cb_bulk_copy),
@@ -687,8 +715,13 @@ enum Bin : uint16_t {
   bIMod,
   bAnd,
   bOr,
-  bTripCount
+  bTripCount,
+  bLogSumExp,
+  bLogDiffExp,
+  bMultiplyLog,
+  bLbeta
 };
+enum Tern : uint16_t { tFma, tLogMix };
 static_assert(bIMod == 13, "cb_binary_value names IMod by number");
 enum CmpOp : uint16_t { cLt, cLe, cGt, cGe, cEq, cNe };
 enum Adj : uint16_t {
@@ -2851,6 +2884,12 @@ void binary_pullback_ref(uint16_t op, uint8_t law, double a, double b, double y,
       ca += t * a / y;
       cb += t * b / y;
       break;
+    case bLbeta:
+      // Synthetic distinct slopes for standalone JIT test (checks plumbing
+      // and aliased cell accumulation without linking Stan Math).
+      ca += t * (a + 1.0);
+      cb += t * (2.0 * b + 3.0);
+      break;
     default:
       break;
   }
@@ -3378,6 +3417,80 @@ void test_glm(int64_t N, bool print) {
       t_jit * 1e6, t_jit / t_ref);
 }
 
+// Regression: aliased adjoint cells in BinaryRule(Lbeta) and
+// TernaryRule(LogMix) must accumulate both/all operand deltas rather than
+// overwriting the earlier operand's delta, bit-for-bit across opt levels.
+void test_aliased_lbeta_and_log_mix() {
+  // 1) Aliased BinaryRule(bLbeta): both operands share cell x.
+  for (int opt : {0, 1, 2}) {
+    const std::vector<double> xs = {0.5, 1.25, 2.75, 5.0};
+    const std::vector<double> ts = {1.0, -0.5, 2.25, 0.75};
+    const int32_t n = (int32_t)xs.size();
+    Slr1Builder b;
+    const uint32_t fn = b.begin_function();
+    const uint32_t x = b.arg(vec(n), 0);
+    const uint32_t t = b.arg(vec(n), (uint32_t)n);
+    const uint32_t y = b.value(vec(n));
+    b.adj(aBinaryRule, {x, x, x, x, y, t},
+          (uint32_t)bLbeta | (1u << 16) | (1u << 17), 0);
+    b.cells(fn, {x});
+    b.entries[STANLI_JIT_ENTRY_BWD] = fn;
+    Jit j;
+    CHECK_EQ_I(compile(j, b.serialize(), opt), 0);
+    if (j.rc != 0) continue;
+    Machine m(b);
+    std::vector<double> data = xs;
+    data.insert(data.end(), ts.begin(), ts.end());
+    m.set_data(data);
+    for (size_t k = 0; k < m.adj.size(); ++k) m.adj[k] = 0.125;
+    CHECK_EQ_I(run(j, m, STANLI_JIT_ENTRY_BWD), 0);
+    for (int32_t i = 0; i < n; ++i) {
+      double ref = 0.125;
+      binary_pullback_ref(bLbeta, 0, xs[(size_t)i], xs[(size_t)i], 0.0,
+                          ts[(size_t)i], ref, ref);
+      CHECK(same_value(m.adj[(size_t)i], ref));
+    }
+  }
+
+  // 2) Aliased TernaryRule(tLogMix): both log-density operands share cell x.
+  for (int opt : {0, 1, 2}) {
+    const std::vector<double> ws = {0.2, 0.5, 0.8};
+    const std::vector<double> xs = {-1.2, 0.4, 2.1};
+    const std::vector<double> ts = {1.0, -0.75, 1.5};
+    const int32_t n = (int32_t)xs.size();
+    Slr1Builder b;
+    const uint32_t fn = b.begin_function();
+    const uint32_t w = b.arg(vec(n), 0);
+    const uint32_t x = b.arg(vec(n), (uint32_t)n);
+    const uint32_t t = b.arg(vec(n), 2 * (uint32_t)n);
+    const uint32_t y = b.emit1(kTernary, tLogMix, {w, x, x}, vec(n));
+    b.adj(aTernaryRule, {w, x, x, w, x, x, y, t},
+          (uint32_t)tLogMix | (1u << 16) | (1u << 17) | (1u << 18), 0);
+    b.cells(fn, {w, x});
+    b.entries[STANLI_JIT_ENTRY_BWD] = fn;
+    Jit j;
+    CHECK_EQ_I(compile(j, b.serialize(), opt), 0);
+    if (j.rc != 0) continue;
+    Machine m(b);
+    std::vector<double> data = ws;
+    data.insert(data.end(), xs.begin(), xs.end());
+    data.insert(data.end(), ts.begin(), ts.end());
+    m.set_data(data);
+    for (size_t k = 0; k < m.adj.size(); ++k) m.adj[k] = 0.25;
+    CHECK_EQ_I(run(j, m, STANLI_JIT_ENTRY_BWD), 0);
+    for (int32_t i = 0; i < n; ++i) {
+      double d[3] = {-0.0, -0.0, -0.0};
+      cb_special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, ws[(size_t)i],
+                          xs[(size_t)i], xs[(size_t)i], 0.0, ts[(size_t)i], d);
+      const double ref_w = 0.25 + d[0];
+      const double ref_x = (0.25 + d[1]) + d[2];
+      CHECK(same_value(m.adj[(size_t)i], ref_w));
+      CHECK(same_value(m.adj[(size_t)(n + i)], ref_x));
+      CHECK(std::abs(m.adj[(size_t)(n + i)] - (0.25 + ts[(size_t)i])) <= 1e-13);
+    }
+  }
+}
+
 // Compile latency for straight-line modules of n scalar ops.
 void bench_compile_latency() {
   for (int n : {10, 100, 1000}) {
@@ -3438,6 +3551,7 @@ int main(int argc, char** argv) {
   test_containers();
   test_adjoints();
   test_rules();
+  test_aliased_lbeta_and_log_mix();
   test_pow_underflow_jit();
   test_opt_levels();
   test_threads();

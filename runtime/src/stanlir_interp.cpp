@@ -2766,14 +2766,19 @@ int32_t Exec::exec_if(const Op& op) {
         const int64_t ja = lca == 1 ? 0 : n, jb = lcb == 1 ? 0 : n,
                       jc = lcc == 1 ? 0 : n;
         if (mix) {
-          double adj[3] = {(!ow && ca) ? ca[ja] : 0.0,
-                           (!ow && cb) ? cb[jb] : 0.0,
-                           (!ow && cc) ? cc[jc] : 0.0};
+          const double z = ow ? 0.0 : -0.0;
+          double d[3] = {z, z, z};
           special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, av[ia], bv[ib], cv[ic],
-                           yv[ly == 1 ? 0 : n], t, adj);
-          if (ca) ca[ja] = adj[0];
-          if (cb) cb[jb] = adj[1];
-          if (cc) cc[jc] = adj[2];
+                           yv[ly == 1 ? 0 : n], t, d);
+          if (ow) {
+            if (ca) ca[ja] = d[0];
+            if (cb) cb[jb] = d[1];
+            if (cc) cc[jc] = d[2];
+          } else {
+            if (ca) ca[ja] += d[0];
+            if (cb) cb[jb] += d[1];
+            if (cc) cc[jc] += d[2];
+          }
           continue;
         }
         // A contracted -(a * b) + c or a * b - c negates the terms.

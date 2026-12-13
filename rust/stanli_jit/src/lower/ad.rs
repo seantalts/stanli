@@ -418,17 +418,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let t = l.ld(sm, i);
                     let (ia, ib) = (bix(la, i), bix(lb, i));
                     if top == TERNARY_LOG_MIX {
-                        // log_mix_rule through special_pullback on
-                        // {ca, cb, cc} (0 for an inactive operand).
+                        // Compute pure per-operand deltas through
+                        // special_pullback, then apply each via put_adj so
+                        // aliased cells accumulate rather than overwrite and
+                        // kCompensated folds each term.
                         let ic = bix(lc, i);
                         let slot = l.tmp_slot();
-                        let zero = l.fconst(0.0);
-                        for (k, at) in [ia, ib, ic].into_iter().enumerate() {
-                            let x = match cells[k] {
-                                Some(cl) if !ow => l.ld(cl, at),
-                                _ => zero,
-                            };
-                            l.b.ins().stack_store(PTR, x, slot, 8 * k as i32);
+                        let init = l.fconst(if ow { 0.0 } else { -0.0 });
+                        for k in 0..3 {
+                            l.b.ins().stack_store(PTR, init, slot, 8 * k);
                         }
                         let adjp = l.b.ins().stack_addr(PTR, slot, 0);
                         let av = l.ld(am, ia);
@@ -445,7 +443,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                         for (k, at) in [ia, ib, ic].into_iter().enumerate() {
                             if let Some(cl) = cells[k] {
                                 let x = l.b.ins().stack_load(PTR, F64, slot, 8 * k as i32);
-                                l.st(cl, at, x);
+                                l.put_adj(ow, cl, at, x);
                             }
                         }
                         return Ok(());
@@ -944,20 +942,14 @@ impl<'a, 'b> Lower<'a, 'b> {
             let bv = l.ld(bm, ib);
             let t = l.ld(sm, i);
             if via_runtime {
-                // binary_pullback on {ra, rb}; an inactive side's sink is
-                // dropped, and no rule reads one side's adjoint for the other.
+                // Compute pure per-operand deltas through binary_pullback,
+                // then apply each via put_adj so aliased cells (e.g.
+                // lbeta(x, x)) accumulate rather than overwrite and
+                // kCompensated folds each term.
                 let slot = l.tmp_slot();
-                let zero = l.fconst(0.0);
-                let ra = match ca {
-                    Some(c) if !ow => l.ld(c, ia),
-                    _ => zero,
-                };
-                let rb = match cb {
-                    Some(c) if !ow => l.ld(c, ib),
-                    _ => zero,
-                };
-                l.b.ins().stack_store(PTR, ra, slot, 0);
-                l.b.ins().stack_store(PTR, rb, slot, 8);
+                let init = l.fconst(if ow { 0.0 } else { -0.0 });
+                l.b.ins().stack_store(PTR, init, slot, 0);
+                l.b.ins().stack_store(PTR, init, slot, 8);
                 let adjp = l.b.ins().stack_addr(PTR, slot, 0);
                 let yv = l.ld(ym, i);
                 let f = l.fn_ptr(fns::BINARY_PULLBACK);
@@ -967,11 +959,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .call_indirect(l.sigs.binary_pb, f, &[k, lw, av, bv, yv, t, adjp]);
                 if let Some(c) = ca {
                     let x = l.b.ins().stack_load(PTR, F64, slot, 0);
-                    l.st(c, ia, x);
+                    l.put_adj(ow, c, ia, x);
                 }
                 if let Some(c) = cb {
                     let x = l.b.ins().stack_load(PTR, F64, slot, 8);
-                    l.st(c, ib, x);
+                    l.put_adj(ow, c, ib, x);
                 }
                 return Ok(());
             }

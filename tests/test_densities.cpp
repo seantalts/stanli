@@ -4,6 +4,9 @@
 #include "expect.hpp"
 #include "oplist.hpp"
 
+#include <fstream>
+#include <sstream>
+#include <stanli/compile.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/function_registry.hpp>
 #include "oplist.hpp"
@@ -1543,6 +1546,75 @@ static void check_ordered_probit_edges() {
                           0.0);
     expect_eq_or_both_nan("oprobit 0-len g0", grad[0], 0.0);
     expect_eq_or_both_nan("oprobit 0-len g1", grad[1], 0.0);
+  }
+
+  // Empty outcome array (n_outcomes == 0) with scalar location (n == 1) must
+  // never index layout.outcomes[0], must return 0 and zero gradients for valid
+  // inputs, and must still reject invalid cutpoints or location.
+  for (int array_mask : {0, 1}) {
+    OpList g;
+    const int ls = g.add_slot(1, true), cs = g.add_slot(2, true);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
+             testutil::vectorized_idata({}, 2, {1}, array_mask));
+    g.ops.back().variant = 0x03u;
+    g.result_slot = out;
+    OpListRunner ex(std::move(g));
+    ex.param_ptr(ls)[0] = 0.25;
+    ex.param_ptr(cs)[0] = -0.5;
+    ex.param_ptr(cs)[1] = 0.5;
+    double grad[3] = {99.0, 99.0, 99.0};
+    const std::string tag =
+        array_mask ? "oprobit empty-y array-c" : "oprobit empty-y shared-c";
+    expect_eq_or_both_nan(tag + " val", ex.gradient(grad), 0.0);
+    expect_eq_or_both_nan(tag + " val-only", ex.forward_value_only(), 0.0);
+    expect_eq_or_both_nan(tag + " dloc", grad[0], 0.0);
+    expect_eq_or_both_nan(tag + " dc0", grad[1], 0.0);
+    expect_eq_or_both_nan(tag + " dc1", grad[2], 0.0);
+
+    // Invalid cutpoints (unordered) and non-finite location must still throw.
+    const auto expect_bad = [&](const char* what) {
+      bool threw = false;
+      try {
+        (void)ex.forward_value_only();
+      } catch (const std::domain_error&) {
+        threw = true;
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      expect_eq_or_both_nan(tag + " " + what, threw, true);
+    };
+    ex.param_ptr(cs)[0] = 0.8;
+    ex.param_ptr(cs)[1] = 0.2;
+    expect_bad("unordered cuts");
+    ex.param_ptr(cs)[0] = -0.5;
+    ex.param_ptr(cs)[1] = 0.5;
+    ex.param_ptr(ls)[0] = std::numeric_limits<double>::quiet_NaN();
+    expect_bad("nan loc");
+  }
+
+  // End-to-end Stan model with empty array[0] int y and scalar real lambda.
+  {
+    std::ifstream in("tests/fixtures/oprobit_empty_y.mir");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string mir = ss.str();
+    expect_eq_or_both_nan("oprobit e2e mir loaded", !mir.empty(), true);
+    if (!mir.empty()) {
+      CompiledModel cm = compile_model(mir, DataMap::from_json("{\"y\": []}"));
+      Executor ex(std::move(cm.program));
+      ex.params_data()[0] = 0.3;
+      ex.params_data()[1] = -0.5;
+      ex.params_data()[2] = 0.0;
+      double grad[3] = {99.0, 99.0, 99.0};
+      // ordered[2] contributes a Jacobian of c_raw[2] = 0.0 -> log_jacobian=0.
+      expect_eq_or_both_nan("oprobit e2e empty-y val", ex.gradient(grad), 0.0);
+      expect_eq_or_both_nan("oprobit e2e empty-y val-only",
+                            ex.forward_value_only(), 0.0);
+      expect_eq_or_both_nan("oprobit e2e empty-y dlambda", grad[0], 0.0);
+      expect_eq_or_both_nan("oprobit e2e empty-y dc0", grad[1], 0.0);
+      expect_eq_or_both_nan("oprobit e2e empty-y dc1", grad[2], 1.0);
+    }
   }
 
   // Multi-call reuse + NaN/±Inf/unordered rejection + recovery + parallel

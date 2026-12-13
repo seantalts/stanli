@@ -213,5 +213,53 @@ int main() {
     expect_close("write_array data solve x2", wa_value("z_data.2"), data_x2);
   }
 
+  // Regression: variadic solve_newton_tol / solve_powell_tol must not leak
+  // CallbackRunner / StanLirProgram strong refs inside Stan Math's arena
+  // reverse_pass_callback across repeated gradient evaluations.
+  {
+    CompiledModel vcm =
+        compile_model(slurp("tests/fixtures/algebra_shared.mir"), DataMap{});
+    const AlgebraSpec* newton_spec = nullptr;
+    const AlgebraSpec* powell_spec = nullptr;
+    for (const ir::KernelSite* site : testutil::direct_sites(vcm.program)) {
+      if (site->opcode != OP_ALGEBRA_SOLVER || (site->variant & 1u) == 0)
+        continue;
+      const auto* sp = static_cast<const AlgebraSpec*>(site->udata.get());
+      if (sp && sp->variadic) {
+        if (sp->solver == AlgebraSpec::Newton && !newton_spec)
+          newton_spec = sp;
+        else if (sp->solver == AlgebraSpec::Powell && !powell_spec)
+          powell_spec = sp;
+      }
+    }
+    expect_true("found active variadic newton spec",
+                newton_spec && newton_spec->prog != nullptr);
+    expect_true("found active variadic powell spec",
+                powell_spec && powell_spec->prog != nullptr);
+    if (newton_spec && powell_spec) {
+      const long before_newton = newton_spec->prog.use_count();
+      const long before_powell = powell_spec->prog.use_count();
+      Executor vex(std::move(vcm.program));
+      for (int rep = 0; rep < 20; ++rep) {
+        const double gate = 1.0;
+        const double w = 0.5 + 0.1 * rep;
+        vex.params_data()[0] = gate;
+        vex.params_data()[1] = w;
+        double g[2] = {0.0, 0.0};
+        const double lp = vex.gradient(g);
+        // gate > 0 -> 8 solver calls each returning w, plus -0.5*(gate^2 + w^2)
+        expect_close("variadic lp", lp, -0.5 * (gate * gate + w * w) + 8.0 * w);
+        expect_close("variadic d/dgate", g[0], -gate);
+        expect_close("variadic d/dwanted", g[1], -w + 8.0);
+      }
+      expect_true("variadic value-only finite",
+                  std::isfinite(vex.forward_value_only()));
+      expect_true("variadic newton prog.use_count unchanged",
+                  newton_spec->prog.use_count() == before_newton);
+      expect_true("variadic powell prog.use_count unchanged",
+                  powell_spec->prog.use_count() == before_powell);
+    }
+  }
+
   return finish("test_algebra");
 }

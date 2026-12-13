@@ -468,7 +468,8 @@ void scatter_add(double* slots, int64_t n_slots, int64_t n, const Slot& slot,
   // Visit each used entry once more, by slot or by value, whichever is fewer.
   const auto finish = [&](size_t s) {
     Correction& c = corrections[s];
-    if (c.count > kPairwiseBlock) slots[s] += c.error;
+    if (c.count > kPairwiseBlock && std::isfinite(slots[s]))
+      slots[s] += c.error;
     c = Correction{};
   };
   if (n_slots <= n) {

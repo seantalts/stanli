@@ -556,10 +556,10 @@ STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
         op == BinaryOp::LogSumExp    ? STANLI_JIT_SPECIAL_LOG_SUM_EXP
         : op == BinaryOp::LogDiffExp ? STANLI_JIT_SPECIAL_LOG_DIFF_EXP
                                      : STANLI_JIT_SPECIAL_MULTIPLY_LOG;
-    double adj[3] = {ca, cb, 0.0};
+    double adj[3] = {-0.0, -0.0, -0.0};
     special_pullback(id, a, b, 0.0, y, t, adj);
-    ca = adj[0];
-    cb = adj[1];
+    ca += adj[0];
+    cb += adj[1];
   } else if constexpr (op == BinaryOp::Lbeta) {
     const double dab = stan::math::digamma(a + b);
     ca += t * (stan::math::digamma(a) - dab);

@@ -2044,6 +2044,37 @@ double ordered_eval(KernelCtx& ctx) {
   const int64_t cuts_count = layout.count[0];
   const bool cuts_array = layout.is_array(0);
   const bool propto = density_mode(ctx).propto;
+  if constexpr (Kind == kOrderedProbit) {
+    // Stan Math's ordered_probit_lpmf sets N = size(lambda), so an empty
+    // outcome array with a scalar location would index y[0] out of bounds.
+    if (N == 0 && ctx.in[0].len == 1) {
+      if constexpr (Grad) return 0.0;
+      constexpr const char* fn = "ordered_probit";
+      auto data_cuts = mvt_vectors<double>(ctx.in[1], K, cuts_count);
+      with_mvt_argument(data_cuts, cuts_array, [&](const auto& cutpoints) {
+        stan::math::check_nonzero_size(fn, "Cut-points", cutpoints);
+        const int64_t c_l = stan::math::size_mvt(cutpoints);
+        if (c_l > 1)
+          stan::math::check_size_match(fn, "Length of location variables ", 1,
+                                       "Number of cutpoint vectors ", c_l);
+        stan::vector_seq_view<std::decay_t<decltype(cutpoints)>> c_vec(
+            cutpoints);
+        const int64_t k_dim = c_vec[0].size() + 1;
+        stan::math::check_nonzero_size(fn, "First cutpoint set", c_vec[0]);
+        for (int64_t i = 0; i < c_l; ++i) {
+          stan::math::check_size_match(fn, "One cutpoint set", k_dim - 1,
+                                       "First cutpoint set", c_vec[i].size());
+          stan::math::check_ordered(fn, "Cut-points", c_vec[i]);
+          if (k_dim > 2)
+            stan::math::check_finite(fn, "Final cut point",
+                                     c_vec[i].coeff(k_dim - 2));
+          stan::math::check_finite(fn, "First cut point", c_vec[i].coeff(0));
+        }
+      });
+      stan::math::check_finite(fn, "Location parameter", ctx.in[0].data[0]);
+      return 0.0;
+    }
+  }
   std::vector<int> y(ctx.idata, ctx.idata + N);
   if constexpr (Kind == kOrderedLogistic) {
     if (propto && (density_mode(ctx).active & 0x3u) == 0) {
@@ -2436,8 +2467,8 @@ void oprobit_fwd(KernelCtx& ctx) {
   const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
   const double* locs = ctx.in[0].data;
   const double* cut = ctx.in[1].data;
-  bool ok =
-      width > 0 && (n == 1 || layout.n_outcomes == n || layout.n_outcomes == 1);
+  bool ok = width > 0 && layout.n_outcomes > 0 &&
+            (n == 1 || layout.n_outcomes == n || layout.n_outcomes == 1);
   if (ok) {
     const int max_y = static_cast<int>(width) + 1;
     for (int64_t i = 0; i < layout.n_outcomes; ++i)
@@ -2448,6 +2479,10 @@ void oprobit_fwd(KernelCtx& ctx) {
     for (int64_t i = 0; i < n; ++i) ok = ok && std::isfinite(locs[i]);
   }
   if (!ok) oprobit_validate_slow(ctx, layout);
+  if (layout.n_outcomes == 0) {
+    ctx.out.data[0] = 0.0;
+    return;
+  }
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
   const bool scalar_y = layout.n_outcomes == 1;
   // The cumulative probabilities come from the std_normal_lcdf kernel,
@@ -2502,6 +2537,7 @@ void oprobit_bwd(KernelCtx& ctx) {
   }
   const int64_t n = ctx.in[0].len, width = ctx.in[1].len;
   const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
+  if (layout.n_outcomes == 0) return;
   const bool scalar_y = layout.n_outcomes == 1;
   double* locations = ctx.scratch + 4 * n;
   double* cuts = locations + n;
