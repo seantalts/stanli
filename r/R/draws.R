@@ -6,6 +6,8 @@
 #' `draws_array` with dimensions (iteration, chain, variable). Without
 #' posterior installed this is still a plain array with the same
 #' dimensions and dimnames, which is what most consumers actually read.
+#' For generic dispatch over arbitrary draw formats when `posterior` is
+#' attached, call `posterior::as_draws_array()` (or `posterior::as_draws*()`).
 #'
 #' @param x A `stanli_fit`.
 #' @param include_sampler Append the seven sampler columns (`lp__`,

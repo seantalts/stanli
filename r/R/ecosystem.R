@@ -2,8 +2,6 @@
 # (or eagerly loading) the plotting and workflow packages.
 register_ecosystem_methods <- function() {
   methods <- list(
-    posterior = c("as_draws", "as_draws_array", "as_draws_df",
-                  "as_draws_matrix", "as_draws_list", "as_draws_rvars"),
     bayesplot = c("nuts_params", "log_posterior", "rhat", "neff_ratio"),
     loo = c("loo", "loo_compare"),
     tidybayes = "tidy_draws",

@@ -2416,7 +2416,7 @@ void ReverseAd::assign_cells() {
   // Compute each cell class's LCA owning region across all its values.
   std::vector<uint32_t> roots;
   std::map<uint32_t, RegionId> class_owner;  // root -> owning region
-  for (size_t v = 0; v < m_.types.size(); ++v) {
+  for (size_t v = 0; v < info_.defined.size(); ++v) {
     if (!info_.defined[v] || !active(m_, ValueId{(uint32_t)v}) || va_[v])
       continue;
     const uint32_t root = cell_class(ValueId{(uint32_t)v});
@@ -2443,7 +2443,7 @@ void ReverseAd::assign_cells() {
   fn.n_adj_entry = offset;
   for (uint32_t root : roots)
     if (class_owner[root] != fn.body) assign_root(root);
-  for (size_t v = 0; v < m_.types.size(); ++v) {
+  for (size_t v = 0; v < info_.defined.size(); ++v) {
     if (!info_.defined[v] || !active(m_, ValueId{(uint32_t)v}) || va_[v])
       continue;
     fn.val_to_adj_cell[v] = class_id_[cell_class(ValueId{(uint32_t)v})];
