@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -3585,6 +3586,246 @@ void test_bridgestan_constrain_skips_blocks() {
 // constrained draw at q and the log density come from reference BridgeStan
 // 2.9.0 on the same model; the unconstrained values are one block per
 // declared parameter, element by element as stanc3 reads them.
+
+void test_one_tuple_calls_and_effects() {
+  if (!stanli_has_embedded_stanc()) return;
+
+  // 1-tuple-returning functions (plain, nested, and array of 1-tuples).
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  tuple(real,) single_real(real x) { return (x + 1.0,); }\n"
+        "  tuple(tuple(real,),) nested_single(real x) { return ((2.0 * x,),); "
+        "}\n"
+        "  array[] tuple(real,) arr_single(real x) { return {(x,), (3.0 * "
+        "x,)}; }\n"
+        "}\n"
+        "parameters { real x; }\n"
+        "model {\n"
+        "  tuple(real,) a = single_real(x);\n"
+        "  tuple(tuple(real,),) b = nested_single(x);\n"
+        "  array[2] tuple(real,) c = arr_single(x);\n"
+        "  real s = a.1 + b.1.1 + c[1].1 + c[2].1;\n"
+        "  target += -0.5 * square(s);\n"
+        "}\n",
+        "one_tuple_calls.stan");
+    expect_true("1-tuple model compiles: " + c.error, c.ok);
+    if (c.ok) {
+      char message[256] = "";
+      char* payload = stanli_bridgestan_data(
+          nullptr, c.mir.c_str(), "one_tuple_calls", message, sizeof message);
+      expect_true(std::string("1-tuple payload: ") + message,
+                  payload != nullptr);
+      if (payload != nullptr) {
+        char* err = nullptr;
+        bs_model* m = bs_model_construct(payload, 1, &err);
+        stanli_string_free(payload);
+        expect_true(std::string("1-tuple construct: ") + (err ? err : ""),
+                    m != nullptr);
+        bs_free_error_msg(err);
+        err = nullptr;
+        if (m != nullptr) {
+          const double q[1] = {1.5};
+          double lp = 0.0;
+          double grad[1] = {0.0};
+          const bool ok =
+              bs_log_density_gradient(m, true, true, q, &lp, grad, &err) == 0;
+          expect_true(std::string("1-tuple log_prob_grad: ") + (err ? err : ""),
+                      ok);
+          bs_free_error_msg(err);
+          // s = 7*x + 1 = 11.5 => lp = -66.125, grad = -80.5
+          expect_near("1-tuple log_prob", lp, -66.125);
+          expect_near("1-tuple grad", grad[0], -80.5);
+          bs_model_destruct(m);
+        }
+      }
+    }
+  }
+
+  // Side-effect retention in foreach over tuple array and indexed tuple
+  // projection.
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  real bump_lp(real x) {\n"
+        "    target += -square(x);\n"
+        "    return x;\n"
+        "  }\n"
+        "}\n"
+        "parameters { real x; }\n"
+        "model {\n"
+        "  real acc = 0.0;\n"
+        "  for (el in {(1, bump_lp(x)), (2, bump_lp(x))}) {\n"
+        "    acc += el.1;\n"
+        "  }\n"
+        "  real v = {(1.0, bump_lp(x))}[1].1;\n"
+        "  target += -0.5 * square(x) + 0.0 * (acc + v);\n"
+        "}\n",
+        "tuple_effects.stan");
+    expect_true("tuple effects model compiles: " + c.error, c.ok);
+    if (c.ok) {
+      char message[256] = "";
+      char* payload = stanli_bridgestan_data(
+          nullptr, c.mir.c_str(), "tuple_effects", message, sizeof message);
+      expect_true(std::string("tuple effects payload: ") + message,
+                  payload != nullptr);
+      if (payload != nullptr) {
+        char* err = nullptr;
+        bs_model* m = bs_model_construct(payload, 1, &err);
+        stanli_string_free(payload);
+        expect_true(std::string("tuple effects construct: ") + (err ? err : ""),
+                    m != nullptr);
+        bs_free_error_msg(err);
+        err = nullptr;
+        if (m != nullptr) {
+          const double q[1] = {2.0};
+          double lp = 0.0;
+          double grad[1] = {0.0};
+          const bool ok =
+              bs_log_density_gradient(m, true, true, q, &lp, grad, &err) == 0;
+          expect_true(
+              std::string("tuple effects log_prob_grad: ") + (err ? err : ""),
+              ok);
+          bs_free_error_msg(err);
+          // 3 * (-x^2) + (-0.5 * x^2) = -3.5 * x^2; at x=2: lp=-14, grad=-14
+          expect_near("tuple effects log_prob", lp, -14.0);
+          expect_near("tuple effects grad", grad[0], -14.0);
+          bs_model_destruct(m);
+        }
+      }
+    }
+  }
+}
+
+void test_tuple_array_rng_order() {
+  if (!stanli_has_embedded_stanc()) return;
+
+  const Compilation tuple_c = compile(
+      "parameters { real x; }\n"
+      "model { x ~ std_normal(); }\n"
+      "generated quantities {\n"
+      "  array[2] tuple(real, real) a = {\n"
+      "    (normal_rng(0, 1), normal_rng(10, 1)),\n"
+      "    (normal_rng(100, 1), normal_rng(1000, 1))\n"
+      "  };\n"
+      "}\n",
+      "tuple_rng_order.stan");
+  const Compilation ref_c = compile(
+      "parameters { real x; }\n"
+      "model { x ~ std_normal(); }\n"
+      "generated quantities {\n"
+      "  real r1 = normal_rng(0, 1);\n"
+      "  real r2 = normal_rng(10, 1);\n"
+      "  real r3 = normal_rng(100, 1);\n"
+      "  real r4 = normal_rng(1000, 1);\n"
+      "}\n",
+      "ref_rng_order.stan");
+  expect_true("tuple rng order compiles: " + tuple_c.error, tuple_c.ok);
+  expect_true("ref rng order compiles: " + ref_c.error, ref_c.ok);
+  if (!tuple_c.ok || !ref_c.ok) return;
+
+  auto draw_gq = [&](const std::string& mir, const char* name) {
+    std::vector<double> out;
+    char message[256] = "";
+    char* payload = stanli_bridgestan_data(nullptr, mir.c_str(), name, message,
+                                           sizeof message);
+    expect_true(std::string(name) + " payload: " + message, payload != nullptr);
+    if (payload == nullptr) return out;
+    char* err = nullptr;
+    bs_model* m = bs_model_construct(payload, 1, &err);
+    stanli_string_free(payload);
+    expect_true(std::string(name) + " construct: " + (err ? err : ""),
+                m != nullptr);
+    bs_free_error_msg(err);
+    err = nullptr;
+    if (m == nullptr) return out;
+    const double q[1] = {0.25};
+    out.assign((size_t)bs_param_num(m, false, true), 0.0);
+    bs_rng* rng = bs_rng_construct(12345, &err);
+    expect_true(std::string(name) + " rng: " + (err ? err : ""),
+                rng != nullptr);
+    bs_free_error_msg(err);
+    err = nullptr;
+    if (rng != nullptr) {
+      const bool ok =
+          bs_param_constrain(m, false, true, q, out.data(), rng, &err) == 0;
+      expect_true(std::string(name) + " constrain: " + (err ? err : ""), ok);
+      bs_free_error_msg(err);
+      bs_rng_destruct(rng);
+    }
+    bs_model_destruct(m);
+    return out;
+  };
+
+  const std::vector<double> got = draw_gq(tuple_c.mir, "tuple_rng_order");
+  const std::vector<double> ref = draw_gq(ref_c.mir, "ref_rng_order");
+  expect_true("tuple rng order output size == 5",
+              got.size() == 5 && ref.size() == 5);
+  if (got.size() == 5 && ref.size() == 5) {
+    // [0] is x; [1..4] are a.1:1, a.1:2, a.2:1, a.2:2 in row-major order.
+    for (size_t i = 1; i < 5; ++i) {
+      expect_true("tuple rng draw " + std::to_string(i) + " exact match",
+                  got[i] == ref[i]);
+    }
+  }
+}
+
+void test_include_error_no_fd_leak() {
+  if (!stanli_has_embedded_stanc()) return;
+
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() /
+                       ("stanli_inc_fd_test_" + std::to_string(std::rand()));
+  fs::create_directories(dir);
+  const fs::path inc_file = dir / "bad_inc.stan";
+  {
+    std::ofstream out(inc_file);
+    out << "real broken_syntax = ;\n";
+  }
+  const std::string dir_str = dir.string();
+  const char* paths[1] = {dir_str.c_str()};
+  const char* code =
+      "#include <bad_inc.stan>\n"
+      "parameters { real y; }\n"
+      "model { y ~ std_normal(); }\n";
+
+  auto compile_once = [&]() {
+    stanli_compilation* c = stanli_compile_stan(code, "inc_err.stan", paths, 1);
+    expect_true("include error returned compilation object", c != nullptr);
+    if (c != nullptr) {
+      expect_true("include error failed as expected",
+                  stanli_compilation_mir(c) == nullptr &&
+                      stanli_compilation_error(c) != nullptr);
+      stanli_compilation_free(c);
+    }
+  };
+
+  // Warm up once before measuring open FDs.
+  compile_once();
+
+#ifdef __linux__
+  auto count_open_fds = []() {
+    size_t n = 0;
+    for (const auto& entry : fs::directory_iterator("/proc/self/fd")) {
+      (void)entry;
+      ++n;
+    }
+    return n;
+  };
+  const size_t before = count_open_fds();
+  for (int i = 0; i < 40; ++i) compile_once();
+  const size_t after = count_open_fds();
+  expect_true("include syntax error leaked FDs: before=" +
+                  std::to_string(before) + " after=" + std::to_string(after),
+              after <= before);
+#else
+  for (int i = 0; i < 5; ++i) compile_once();
+#endif
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 void test_tuple_array_parameters() {
   if (!stanli_has_embedded_stanc()) return;
   const Compilation c = compile(
@@ -4823,6 +5064,9 @@ int main() {
   test_tuple_names();
   test_bridgestan_constrain_skips_blocks();
   test_tuple_array_parameters();
+  test_one_tuple_calls_and_effects();
+  test_tuple_array_rng_order();
+  test_include_error_no_fd_leak();
   test_declaration_annotations();
   test_parallel_blas_option();
   test_source_include_paths();

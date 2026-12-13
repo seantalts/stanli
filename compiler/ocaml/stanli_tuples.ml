@@ -105,8 +105,15 @@ let rec path_tree ?(path = []) (t : UnsizedType.t) =
     | _ -> unsupported "tuple type"
 
 let name_tree base t = map_tree (Portable_mir.tuple_leaf_name base) (path_tree t)
-let flat_type t = UnsizedType.UTuple (leaves (type_tree t))
-let flat_ad ad t = UnsizedType.TupleAD (leaves (ad_tree ad t))
+let flat_type t =
+  match leaves (type_tree t) with
+  | [leaf_t] -> leaf_t
+  | parts -> UnsizedType.UTuple parts
+
+let flat_ad ad t =
+  match leaves (ad_tree ad t) with
+  | [leaf_ad] -> leaf_ad
+  | levels -> UnsizedType.TupleAD levels
 
 let rec flat_fun_type (t : UnsizedType.t) =
   match t with
@@ -114,8 +121,7 @@ let rec flat_fun_type (t : UnsizedType.t) =
       let args =
         List.concat_map
           (fun (ad, t) ->
-            if is_tuple t then
-              List.combine (leaves (ad_tree ad t)) (leaves (type_tree t))
+            if is_tuple t then leaves (zip_tree (ad_tree ad t) (type_tree t))
             else [(ad, flat_fun_type t)])
           args in
       let rt =
@@ -184,16 +190,23 @@ type pre = stmt list ref
 let emit (pre : pre) stmt = pre := stmt :: !pre
 let stmt loc pattern : stmt = {pattern; meta= loc}
 
-let counter = ref 0
+(* Per-run mutable state passed explicitly through the pass so no state is
+   retained globally and independent namespaces number temporaries cleanly. *)
+type state =
+  { mutable counter: int
+  ; temporaries: (string, unit) Hashtbl.t
+  ; mutable scopes: (string, expr tree option) Hashtbl.t list }
 
-let fresh () =
-  incr counter;
-  "tuple.tmp" ^ string_of_int !counter
+let make_state ?(counter = 0) ?(temporaries = Hashtbl.create 16) ?(scopes = [])
+    () =
+  {counter; temporaries; scopes}
 
-let temporaries = Hashtbl.create 16
+let fresh state =
+  state.counter <- state.counter + 1;
+  "tuple.tmp" ^ string_of_int state.counter
 
-let declare pre loc name adlevel type_ =
-  Hashtbl.replace temporaries name ();
+let declare state pre loc name adlevel type_ =
+  Hashtbl.replace state.temporaries name ();
   emit pre
     (stmt loc
        (Decl
@@ -207,41 +220,46 @@ let assign loc name indices type_ rhs : stmt =
   stmt loc (Assignment ((LVariable name, indices), type_, rhs))
 
 (* Evaluate a non-tuple expression once, into a temporary. *)
-let copy pre (e : expr) =
-  let name = fresh () in
-  declare pre e.meta.loc name e.meta.adlevel e.meta.type_;
+let copy state pre (e : expr) =
+  let name = fresh state in
+  declare state pre e.meta.loc name e.meta.adlevel e.meta.type_;
   emit pre (assign e.meta.loc name [] e.meta.type_ e);
   variable name e.meta.type_ e.meta.adlevel e.meta.loc
 
-let hoist pre (e : expr) =
-  match e.pattern with Var _ | Lit _ -> e | _ -> copy pre e
+let hoist state pre (e : expr) =
+  match e.pattern with Var _ | Lit _ -> e | _ -> copy state pre e
+
+(* Hoist every effectful leaf in left-to-right tree order into [pre], leaving
+   pure leaves and already-hoisted variables untouched. *)
+let hoist_effectful state pre tree =
+  map_tree
+    (fun (leaf : expr) -> if effectful leaf then hoist state pre leaf else leaf)
+    tree
 
 (* ---- scopes ------------------------------------------------------------ *)
 
 (* A name bound to its leaf variables, or to None when it is not a tuple (or
    a tuple left unsplit) in this scope. *)
-let scopes : (string, expr tree option) Hashtbl.t list ref = ref []
-
-let lookup name =
+let lookup state name =
   let rec go = function
     | [] -> None
     | scope :: rest -> (
         match Hashtbl.find_opt scope name with
         | Some binding -> binding
         | None -> go rest) in
-  go !scopes
+  go state.scopes
 
-let bind name binding =
-  match !scopes with
+let bind state name binding =
+  match state.scopes with
   | scope :: _ -> Hashtbl.replace scope name binding
   | [] -> ()
 
-let scoped f =
-  scopes := Hashtbl.create 8 :: !scopes;
-  Fun.protect ~finally:(fun () -> scopes := List.tl !scopes) f
+let scoped state f =
+  state.scopes <- Hashtbl.create 8 :: state.scopes;
+  Fun.protect ~finally:(fun () -> state.scopes <- List.tl state.scopes) f
 
 (* Bind a tuple name to its leaves; returns (name, type, adlevel) per leaf. *)
-let bind_tuple name (t : UnsizedType.t) ad loc =
+let bind_tuple state name (t : UnsizedType.t) ad loc =
   let names = name_tree name t in
   let types = type_tree t in
   let ads = ad_tree ad t in
@@ -249,7 +267,7 @@ let bind_tuple name (t : UnsizedType.t) ad loc =
     map_tree
       (fun ((n, ty), a) -> (n, ty, a))
       (zip_tree (zip_tree names types) ads) in
-  bind name (Some (map_tree (fun (n, ty, a) -> variable n ty a loc) triples));
+  bind state name (Some (map_tree (fun (n, ty, a) -> variable n ty a loc) triples));
   leaves triples
 
 (* ---- expression rewriting --------------------------------------------- *)
@@ -264,7 +282,7 @@ let make_tuple (parts : expr list) type_ adlevel loc =
   mk (FunApp (CompilerInternal FnMakeTuple, parts)) type_ adlevel loc
 
 (* A non-tuple expression with every tuple inside it gone. *)
-let rec rewrite (pre : pre) (e : expr) : expr =
+let rec rewrite state (pre : pre) (e : expr) : expr =
   if is_tuple_expr e then unsupported "a tuple value in this position";
   let meta = e.meta in
   match e.pattern with
@@ -274,46 +292,46 @@ let rec rewrite (pre : pre) (e : expr) : expr =
       | _ -> e)
   | Lit _ -> e
   | TupleProjection (inner, k) -> (
-      match project pre inner k with
+      match project state pre inner k with
       | Leaf leaf -> {leaf with meta= {leaf.meta with type_= meta.type_}}
       | Node _ -> unsupported "tuple projection")
   | Indexed (base, indices) -> (
       let projected =
         match base.pattern with TupleProjection _ -> true | _ -> false in
-      let base' = rewrite pre base in
-      let indices' = rewrite_indices pre indices in
+      let base' = rewrite state pre base in
+      let indices' = rewrite_indices state pre indices in
       match base'.pattern with
       | Indexed (root, first) when projected && all_single first ->
           {e with pattern= Indexed (root, first @ indices')}
       | _ -> {e with pattern= Indexed (base', indices')})
-  | FunApp (kind, args) -> rewrite_call pre e kind args
+  | FunApp (kind, args) -> rewrite_call state pre e kind args
   | TernaryIf (cond, a, b) ->
-      let cond' = rewrite pre cond in
+      let cond' = rewrite state pre cond in
       let pre_a = ref [] and pre_b = ref [] in
-      let a' = rewrite pre_a a in
-      let b' = rewrite pre_b b in
+      let a' = rewrite state pre_a a in
+      let b' = rewrite state pre_b b in
       if List.is_empty !pre_a && List.is_empty !pre_b then
         {e with pattern= TernaryIf (cond', a', b')}
       else
         (* Each branch's statements run only when it is taken. *)
-        let name = fresh () in
-        declare pre meta.loc name meta.adlevel meta.type_;
+        let name = fresh state in
+        declare state pre meta.loc name meta.adlevel meta.type_;
         let arm p v =
           stmt meta.loc (Block (List.rev (assign meta.loc name [] meta.type_ v :: !p)))
         in
         emit pre (stmt meta.loc (IfElse (cond', arm pre_a a', Some (arm pre_b b'))));
         variable name meta.type_ meta.adlevel meta.loc
   | EAnd (a, b) | EOr (a, b) ->
-      let a' = rewrite pre a in
+      let a' = rewrite state pre a in
       let pre_b = ref [] in
-      let b' = rewrite pre_b b in
+      let b' = rewrite state pre_b b in
       let is_and = match e.pattern with EAnd _ -> true | _ -> false in
       if List.is_empty !pre_b then
         {e with pattern= (if is_and then EAnd (a', b') else EOr (a', b'))}
       else
         (* The right side's statements run only when it is evaluated. *)
-        let name = fresh () in
-        declare pre meta.loc name DataOnly UInt;
+        let name = fresh state in
+        declare state pre meta.loc name DataOnly UInt;
         let set v = assign meta.loc name [] UInt v in
         let right =
           stmt meta.loc
@@ -324,100 +342,118 @@ let rec rewrite (pre : pre) (e : expr) : expr =
         if is_and then emit pre (stmt meta.loc (IfElse (a', right, None)))
         else emit pre (stmt meta.loc (IfElse (a', set one, Some right)));
         variable name UInt DataOnly meta.loc
-  | Promotion (inner, ut, ad) -> {e with pattern= Promotion (rewrite pre inner, ut, ad)}
+  | Promotion (inner, ut, ad) ->
+      {e with pattern= Promotion (rewrite state pre inner, ut, ad)}
 
-and rewrite_indices pre indices =
+and rewrite_indices state pre indices =
   List.map
     (fun (index : expr Index.t) ->
       match index with
       | All -> Index.All
-      | Single i -> Single (rewrite pre i)
-      | Upfrom i -> Upfrom (rewrite pre i)
+      | Single i -> Single (rewrite state pre i)
+      | Upfrom i -> Upfrom (rewrite state pre i)
       | Between (l, u) ->
-          let l = rewrite pre l in
-          let u = rewrite pre u in
+          let l = rewrite state pre l in
+          let u = rewrite state pre u in
           Between (l, u)
-      | MultiIndex i -> MultiIndex (rewrite pre i))
+      | MultiIndex i -> MultiIndex (rewrite state pre i))
     indices
 
 (* Arguments of a call, each tuple argument spread into its leaves. *)
-and spread pre args =
+and spread state pre args =
   List.concat_map
-    (fun (a : expr) -> if is_tuple_expr a then leaves (value_of pre a) else [rewrite pre a])
+    (fun (a : expr) ->
+      if is_tuple_expr a then leaves (value_of state pre a)
+      else [rewrite state pre a])
     args
 
-and rewrite_call pre (e : expr) kind args =
+and rewrite_call state pre (e : expr) kind args =
   let has_tuple_arg = List.exists is_tuple_expr args in
   let kind' =
     match kind with
     | Fun_kind.CompilerInternal internal ->
-        Fun_kind.CompilerInternal (Internal_fun.map (rewrite pre) internal)
+        Fun_kind.CompilerInternal (Internal_fun.map (rewrite state pre) internal)
     | kind -> kind in
   match kind with
   | (CompilerInternal FnLength | StanLib ("size", _)) when has_tuple_arg -> (
-      (* An array of tuples is as long as each of its leaves. *)
+      (* An array of tuples is as long as each of its leaves; hoist effectful
+         leaves before discarding the tail so side effects are preserved. *)
       match args with
       | [a] -> (
-          match leaves (value_of pre a) with
+          let tree = hoist_effectful state pre (value_of state pre a) in
+          match leaves tree with
           | first :: _ -> {e with pattern= FunApp (kind', [first])}
           | [] -> unsupported "empty tuple")
       | _ -> unsupported "size of a tuple")
-  | UserDefined _ -> {e with pattern= FunApp (kind', spread pre args)}
+  | UserDefined _ -> {e with pattern= FunApp (kind', spread state pre args)}
   | StanLib _ when has_tuple_arg && higher_order args ->
-      {e with pattern= FunApp (kind', spread pre args)}
+      {e with pattern= FunApp (kind', spread state pre args)}
   | _ when has_tuple_arg -> unsupported "a library function taking a tuple"
   | _ ->
-      let args' = List.map (rewrite pre) args in
+      let args' = List.map (rewrite state pre) args in
       {e with pattern= FunApp (kind', args')}
 
 (* Component k of a tuple expression. *)
-and project pre (inner : expr) k : expr tree =
+and project state pre (inner : expr) k : expr tree =
   match inner.pattern with
   | FunApp (CompilerInternal FnMakeTuple, parts)
     when k >= 1 && k <= List.length parts ->
       (* Every component still runs, in order, for its draws and effects. *)
-      let any_effect = List.exists effectful parts in
       let values =
         List.map
-          (fun part ->
-            let v = value_of pre part in
-            if any_effect && effectful part then hoist_value pre part v else v)
+          (fun part -> hoist_effectful state pre (value_of state pre part))
           parts in
       List.nth values (k - 1)
   | _ -> (
-      match value_of pre inner with
-      | Node parts when k >= 1 && k <= List.length parts -> List.nth parts (k - 1)
+      match value_of state pre inner with
+      | Node parts when k >= 1 && k <= List.length parts ->
+          let parts = List.map (hoist_effectful state pre) parts in
+          List.nth parts (k - 1)
       | _ -> unsupported "tuple projection")
 
 (* The leaves of an expression, which may be of tuple type. *)
-and value_of pre (e : expr) : expr tree =
-  if not (is_tuple_expr e) then Leaf (rewrite pre e)
+and value_of state pre (e : expr) : expr tree =
+  if not (is_tuple_expr e) then Leaf (rewrite state pre e)
   else
     let meta = e.meta in
     match e.pattern with
     | Var name -> (
-        match lookup name with
+        match lookup state name with
         | Some tree -> tree
         | None -> unsupported ("tuple variable " ^ name))
-    | TupleProjection (inner, k) -> project pre inner k
+    | TupleProjection (inner, k) -> project state pre inner k
     | Indexed (base, indices) ->
-        let tree = value_of pre base in
-        let indices = rewrite_indices pre indices in
+        let tree = value_of state pre base in
+        let indices = rewrite_indices state pre indices in
         let indices =
           if List.length (leaves tree) > 1 then
-            List.map (Index.map (fun i -> if effectful i then hoist pre i else i)) indices
+            List.map
+              (Index.map (fun i -> if effectful i then hoist state pre i else i))
+              indices
           else indices in
         let typed = zip_tree (type_tree meta.type_) (ad_tree meta.adlevel meta.type_) in
         map_tree
           (fun (leaf, (type_, adlevel)) -> index_leaf leaf indices type_ adlevel)
           (zip_tree tree typed)
     | FunApp (CompilerInternal FnMakeTuple, parts) ->
-        Node (List.map (value_of pre) parts)
+        Node (List.map (value_of state pre) parts)
     | FunApp (CompilerInternal FnMakeArray, elements) ->
-        let values = List.map (fun el -> leaves (value_of pre el)) elements in
         let types = type_tree meta.type_ in
         let ads = ad_tree meta.adlevel meta.type_ in
         let typed = leaves (zip_tree types ads) in
+        (* Transposing row-major elements into column-major leaf arrays would
+           reorder side effects across rows; hoist effectful leaves in
+           row-major order first. *)
+        let hoist_elements =
+          List.length elements > 1 && List.length typed > 1
+          && List.exists effectful elements in
+        let values =
+          List.map
+            (fun el ->
+              let v = value_of state pre el in
+              let v = if hoist_elements then hoist_effectful state pre v else v in
+              leaves v)
+            elements in
         let columns =
           List.mapi
             (fun k (type_, adlevel) ->
@@ -431,13 +467,13 @@ and value_of pre (e : expr) : expr tree =
               mk (FunApp (CompilerInternal FnMakeArray, column)) type_ adlevel meta.loc)
             typed in
         refill types columns
-    | FunApp ((UserDefined _ | StanLib _), _) -> bind_call pre e
+    | FunApp ((UserDefined _ | StanLib _), _) -> bind_call state pre e
     | TernaryIf (cond, a, b) ->
-        let cond' = rewrite pre cond in
-        let result = temporary_tree pre e in
+        let cond' = rewrite state pre cond in
+        let result = temporary_tree state pre e in
         let arm v =
           let p = ref [] in
-          let value = value_of p v in
+          let value = value_of state p v in
           let stores = assign_leaves meta.loc result value in
           stmt meta.loc (Block (List.rev !p @ stores)) in
         let arm_a = arm a in
@@ -446,7 +482,7 @@ and value_of pre (e : expr) : expr tree =
         result
     | Promotion (inner, ut, ad) ->
         (* A tuple promotion promotes each leaf to its component's type. *)
-        let tree = value_of pre inner in
+        let tree = value_of state pre inner in
         let targets = zip_tree (type_tree meta.type_) (ad_tree meta.adlevel meta.type_) in
         let scalars = zip_tree (type_tree ut) (ad_tree ad ut) in
         let typed = zip_tree targets scalars in
@@ -457,49 +493,44 @@ and value_of pre (e : expr) : expr tree =
     | _ -> unsupported "this kind of tuple expression"
 
 (* A call returning a tuple that is not inlined: evaluated once into a
-   temporary of the flat leaf tuple, then read through its projections. *)
-and bind_call pre (e : expr) =
+   temporary of the flat leaf tuple, then read through its projections (or a
+   regular single-value temporary when the tuple has only one leaf). *)
+and bind_call state pre (e : expr) =
   let meta = e.meta in
   let call =
     match e.pattern with
     | FunApp (kind, args) -> (
         match kind with
-        | UserDefined _ -> Expr.Pattern.FunApp (kind, spread pre args)
-        | StanLib _ when higher_order args -> FunApp (kind, spread pre args)
+        | UserDefined _ -> Expr.Pattern.FunApp (kind, spread state pre args)
+        | StanLib _ when higher_order args -> FunApp (kind, spread state pre args)
         | _ when List.exists is_tuple_expr args ->
             unsupported "a library function taking a tuple"
-        | _ -> FunApp (kind, List.map (rewrite pre) args))
+        | _ -> FunApp (kind, List.map (rewrite state pre) args))
     | _ -> unsupported "tuple call" in
   let ft = flat_type meta.type_ and fad = flat_ad meta.adlevel meta.type_ in
-  let name = fresh () in
-  declare pre meta.loc name fad ft;
+  let name = fresh state in
+  declare state pre meta.loc name fad ft;
   emit pre (assign meta.loc name [] ft (mk call ft fad meta.loc));
   let tmp = variable name ft fad meta.loc in
   let typed = zip_tree (type_tree meta.type_) (ad_tree meta.adlevel meta.type_) in
-  let k = ref 0 in
-  map_tree
-    (fun (type_, adlevel) ->
-      incr k;
-      mk (TupleProjection (tmp, !k)) type_ adlevel meta.loc)
-    typed
+  if not (is_tuple ft) then refill typed [tmp]
+  else
+    let k = ref 0 in
+    map_tree
+      (fun (type_, adlevel) ->
+        incr k;
+        mk (TupleProjection (tmp, !k)) type_ adlevel meta.loc)
+      typed
 
 (* Fresh unsized temporaries for a tuple value of e's type. *)
-and temporary_tree pre (e : expr) =
+and temporary_tree state pre (e : expr) =
   let typed = zip_tree (type_tree e.meta.type_) (ad_tree e.meta.adlevel e.meta.type_) in
   map_tree
     (fun (type_, adlevel) ->
-      let name = fresh () in
-      declare pre e.meta.loc name adlevel type_;
+      let name = fresh state in
+      declare state pre e.meta.loc name adlevel type_;
       variable name type_ adlevel e.meta.loc)
     typed
-
-and hoist_value pre (e : expr) value =
-  match value with
-  | Leaf leaf -> Leaf (hoist pre leaf)
-  | Node _ ->
-      let result = temporary_tree pre e in
-      List.iter (emit pre) (assign_leaves e.meta.loc result value);
-      result
 
 (* `target = value` leaf by leaf, each target a leaf variable, possibly
    indexed. *)
@@ -518,7 +549,7 @@ and store loc (target : expr) value =
 
 let is_decl (s : stmt) = match s.pattern with Decl _ -> true | _ -> false
 
-let decl_mentions_temporary (s : stmt) =
+let decl_mentions_temporary state (s : stmt) =
   match s.pattern with
   | Decl {decl_type= Sized st; _} ->
       SizedType.fold
@@ -527,7 +558,7 @@ let decl_mentions_temporary (s : stmt) =
           || exists_expr
                (fun e ->
                  match e.pattern with
-                 | Var name -> Hashtbl.mem temporaries name
+                 | Var name -> Hashtbl.mem state.temporaries name
                  | _ -> false)
                e)
         false st
@@ -544,10 +575,10 @@ let reads_param (s : stmt) =
    temporaries, they and the statement go in a block of their own so a
    temporary never becomes transformed data or outlives its use; a variable
    the statement declares stays outside the block. *)
-let finish loc (pre : stmt list) (main : stmt list) =
+let finish state loc (pre : stmt list) (main : stmt list) =
   if not (List.exists is_decl pre) then pre @ main
   else if not (List.exists is_decl main) then [stmt loc (Block (pre @ main))]
-  else if List.exists (fun s -> decl_mentions_temporary s || reads_param s) main then
+  else if List.exists (fun s -> decl_mentions_temporary state s || reads_param s) main then
     pre @ main
   else
     let outside, inside =
@@ -562,36 +593,37 @@ let finish loc (pre : stmt list) (main : stmt list) =
         ([], []) main in
     List.rev outside @ [stmt loc (Block (pre @ List.rev inside))]
 
-let with_pre loc f =
+let with_pre state loc f =
   let pre = ref [] in
   let main = f pre in
-  finish loc (List.rev !pre) main
+  finish state loc (List.rev !pre) main
 
 let block_of loc = function
   | [s] -> s
   | stmts -> stmt loc (Block stmts)
 
-let rewrite_sized pre (st : expr SizedType.t) = SizedType.map (rewrite pre) st
+let rewrite_sized state pre (st : expr SizedType.t) =
+  SizedType.map (rewrite state pre) st
 
-let rewrite_type pre = function
-  | Type.Sized st -> Type.Sized (rewrite_sized pre st)
+let rewrite_type state pre = function
+  | Type.Sized st -> Type.Sized (rewrite_sized state pre st)
   | Unsized t -> Unsized t
 
 (* The tree of lvalue leaves an assignment's left side names. *)
-let rec target_of pre (lbase, indices) : expr tree =
+let rec target_of state pre (lbase, indices) : expr tree =
   let tree =
     match lbase with
     | Stmt.Pattern.LVariable name -> (
-        match lookup name with
+        match lookup state name with
         | Some tree -> tree
         | None -> unsupported ("tuple variable " ^ name))
     | LTupleProjection (inner, k) -> (
-        match target_of pre inner with
+        match target_of state pre inner with
         | Node parts when k >= 1 && k <= List.length parts -> List.nth parts (k - 1)
         | _ -> unsupported "tuple projection") in
   if List.is_empty indices then tree
   else
-    let indices = rewrite_indices pre indices in
+    let indices = rewrite_indices state pre indices in
     let indices =
       if List.length (leaves tree) > 1 then
         let names = List.filter_map (fun (l : expr) ->
@@ -599,8 +631,8 @@ let rec target_of pre (lbase, indices) : expr tree =
           (leaves tree) in
         List.map
           (Index.map (fun i ->
-               if mentions names i then copy pre i
-               else if effectful i then hoist pre i
+               if mentions names i then copy state pre i
+               else if effectful i then hoist state pre i
                else i))
           indices
       else indices in
@@ -627,18 +659,18 @@ let leaf_name (leaf : expr) =
   | Var n | Indexed ({pattern= Var n; _}, _) -> n
   | _ -> ""
 
-let rewrite_assignment loc pre lvalue ut rhs =
+let rewrite_assignment state loc pre lvalue ut rhs =
   let root = lvalue_root lvalue in
-  match lookup root with
+  match lookup state root with
   | None ->
       if is_projection_lvalue lvalue then unsupported ("tuple variable " ^ root);
       let lbase, indices = lvalue in
-      let indices = rewrite_indices pre indices in
-      let rhs = rewrite pre rhs in
+      let indices = rewrite_indices state pre indices in
+      let rhs = rewrite state pre rhs in
       [stmt loc (Assignment ((lbase, indices), ut, rhs))]
   | Some _ -> (
-      let target = target_of pre lvalue in
-      let value = value_of pre rhs in
+      let target = target_of state pre lvalue in
+      let value = value_of state pre rhs in
       let targets = leaves target and values = leaves value in
       if List.length targets <> List.length values then
         unsupported "tuple assignment of different shapes";
@@ -651,7 +683,7 @@ let rewrite_assignment loc pre lvalue ut rhs =
       let value =
         if List.length targets > 1 && aliased then
           map_tree (fun (v : expr) ->
-              match v.pattern with Lit _ -> v | _ -> copy pre v) value
+              match v.pattern with Lit _ -> v | _ -> copy state pre v) value
         else value in
       match (target, value) with
       | Leaf t, Leaf v -> [store loc t v]
@@ -735,10 +767,10 @@ type proc = {tuple_params: string list}
 
 (* The split tuple variables a statement names: those it reads, assigns or
    loops over that are bound to leaves in this scope. *)
-let split_names (s : stmt) =
+let split_names state (s : stmt) =
   let found = ref [] in
   let note name =
-    match lookup name with
+    match lookup state name with
     | Some _ when not (List.mem name !found) -> found := name :: !found
     | _ -> () in
   let rec expr (e : expr) =
@@ -755,30 +787,28 @@ let split_names (s : stmt) =
 (* A statement the pass cannot rewrite is left as it was, for the runtime to
    refuse, unless it names a tuple already split into leaves: the whole
    variable no longer exists, so that is a compile error. *)
-let rec rewrite_stmt proc (s : stmt) : stmt list =
-  try rewrite_stmt_exn proc s
-  with (Unsupported _ | Invalid_argument _ | Not_found | Failure _) as error ->
+let rec rewrite_stmt state proc (s : stmt) : stmt list =
+  try rewrite_stmt_exn state proc s
+  with Unsupported what ->
     (match s.pattern with
-    | Decl {decl_id; _} -> bind decl_id None
+    | Decl {decl_id; _} -> bind state decl_id None
     | _ -> ());
-    (match split_names s with
+    (match split_names state s with
     | [] -> ()
     | names ->
-        let what =
-          match error with Unsupported what -> what | _ -> "this use of a tuple" in
         raise
           (Portable_mir.Not_supported
              ( "stanli does not support " ^ what ^ " ("
              ^ String.concat ", " names ^ ") yet" )));
     [s]
 
-and rewrite_body proc (s : stmt) : stmt =
-  scoped (fun () ->
+and rewrite_body state proc (s : stmt) : stmt =
+  scoped state (fun () ->
       match s.pattern with
-      | Block body -> {s with pattern= Block (rewrite_block proc body)}
-      | _ -> block_of s.meta (rewrite_stmt proc s))
+      | Block body -> {s with pattern= Block (rewrite_block state proc body)}
+      | _ -> block_of s.meta (rewrite_stmt state proc s))
 
-and rewrite_block proc (stmts : stmt list) : stmt list =
+and rewrite_block state proc (stmts : stmt list) : stmt list =
   match stmts with
   | [] -> []
   | ({pattern= Decl {decl_id; decl_type= Sized st; decl_adtype; decl_annotations; _}; meta}
@@ -795,12 +825,16 @@ and rewrite_block proc (stmts : stmt list) : stmt list =
       match
         try
           Some
-            (with_pre meta (fun pre ->
-                 let st = rewrite_sized pre st in
+            (with_pre state meta (fun pre ->
+                 let st = rewrite_sized state pre st in
                  let t = SizedType.to_unsized st in
-                 let named = bind_tuple decl_id t decl_adtype meta in
+                 let named = bind_tuple state decl_id t decl_adtype meta in
                  let paths = leaves (path_tree t) in
                  let sized = leaves (sized_tree st) in
+                 if
+                   List.length paths <> List.length named
+                   || List.length sized <> List.length named
+                 then unsupported "tuple parameter of different shapes";
                  List.map2
                    (fun (path, (name, _, adlevel)) leaf_st ->
                      let read_constrain, (read_meta : Expr.Typed.Meta.t) =
@@ -808,7 +842,7 @@ and rewrite_block proc (stmts : stmt list) : stmt list =
                        | Some r -> r
                        | None -> unsupported "a parameter component without a read" in
                      let constrain =
-                       Transformation.map (rewrite pre) read_constrain in
+                       Transformation.map (rewrite state pre) read_constrain in
                      let init =
                        mk
                          (FunApp
@@ -828,48 +862,51 @@ and rewrite_block proc (stmts : stmt list) : stmt list =
                           ; initialize= Assign init
                           ; decl_annotations }))
                    (List.combine paths named) sized))
-        with Unsupported _ | Invalid_argument _ | Not_found | Failure _ -> None
+        with Unsupported _ -> None
       with
-      | Some stmts -> stmts @ rewrite_block proc rest'
+      | Some stmts -> stmts @ rewrite_block state proc rest'
       | None ->
-          bind decl_id None;
-          s :: rewrite_block proc rest)
+          bind state decl_id None;
+          s :: rewrite_block state proc rest)
   | s :: rest ->
-      let first = rewrite_stmt proc s in
-      first @ rewrite_block proc rest
+      let first = rewrite_stmt state proc s in
+      first @ rewrite_block state proc rest
 
-and rewrite_stmt_exn proc (s : stmt) : stmt list =
+and rewrite_stmt_exn state proc (s : stmt) : stmt list =
   let loc = s.meta in
   let same pattern = [{s with pattern}] in
   match s.pattern with
   | Decl ({decl_id; decl_type; decl_adtype; initialize; decl_annotations} as d) ->
       let t = Type.to_unsized decl_type in
       if not (is_tuple t) then
-        with_pre loc (fun pre ->
-            let decl_type = rewrite_type pre decl_type in
+        with_pre state loc (fun pre ->
+            let decl_type = rewrite_type state pre decl_type in
             let initialize =
               match initialize with
-              | Assign e -> Stmt.Pattern.Assign (rewrite pre e)
+              | Assign e -> Stmt.Pattern.Assign (rewrite state pre e)
               | i -> i in
-            bind decl_id None;
+            bind state decl_id None;
             [{s with pattern= Decl {d with decl_type; initialize}}])
       else
-        with_pre loc (fun pre ->
+        with_pre state loc (fun pre ->
             let value =
               match initialize with
-              | Assign e -> Some (value_of pre e)
+              | Assign e -> Some (value_of state pre e)
               | _ -> None in
             let types =
-              match rewrite_type pre decl_type with
+              match rewrite_type state pre decl_type with
               | Sized st -> map_tree (fun st -> Type.Sized st) (sized_tree st)
               | Unsized t -> map_tree (fun t -> Type.Unsized t) (type_tree t) in
-            let named = bind_tuple decl_id t decl_adtype loc in
+            let named = bind_tuple state decl_id t decl_adtype loc in
+            let type_leaves = leaves types in
             let inits =
               match value with
               | Some v -> List.map (fun v -> Stmt.Pattern.Assign v) (leaves v)
               | None -> List.map (fun _ -> initialize) named in
-            if List.length inits <> List.length named then
-              unsupported "tuple declaration of different shapes";
+            if
+              List.length inits <> List.length named
+              || List.length type_leaves <> List.length named
+            then unsupported "tuple declaration of different shapes";
             List.map2
               (fun ((name, _, adlevel), decl_type) initialize ->
                 stmt loc
@@ -879,34 +916,38 @@ and rewrite_stmt_exn proc (s : stmt) : stmt list =
                      ; decl_type
                      ; initialize
                      ; decl_annotations }))
-              (List.combine named (leaves types))
+              (List.combine named type_leaves)
               inits)
   | Assignment (lvalue, ut, rhs) ->
-      with_pre loc (fun pre -> rewrite_assignment loc pre lvalue ut rhs)
-  | TargetPE e -> with_pre loc (fun pre -> same (TargetPE (rewrite pre e)))
-  | JacobianPE e -> with_pre loc (fun pre -> same (JacobianPE (rewrite pre e)))
-  | NRFunApp (kind, args) -> with_pre loc (fun pre -> rewrite_nr_call loc pre kind args)
+      with_pre state loc (fun pre -> rewrite_assignment state loc pre lvalue ut rhs)
+  | TargetPE e -> with_pre state loc (fun pre -> same (TargetPE (rewrite state pre e)))
+  | JacobianPE e -> with_pre state loc (fun pre -> same (JacobianPE (rewrite state pre e)))
+  | NRFunApp (kind, args) ->
+      with_pre state loc (fun pre -> rewrite_nr_call state loc pre kind args)
   | Return (Some e) when is_tuple_expr e ->
-      with_pre loc (fun pre ->
-          let value = value_of pre e in
+      with_pre state loc (fun pre ->
+          let value = value_of state pre e in
           let t = e.meta.type_ in
-          same
-            (Return
-               (Some
-                  (make_tuple (leaves value) (flat_type t)
-                     (flat_ad e.meta.adlevel t) e.meta.loc))))
-  | Return (Some e) -> with_pre loc (fun pre -> same (Return (Some (rewrite pre e))))
+          let returned =
+            match leaves value with
+            | [leaf] -> leaf
+            | parts ->
+                make_tuple parts (flat_type t) (flat_ad e.meta.adlevel t)
+                  e.meta.loc in
+          same (Return (Some returned)))
+  | Return (Some e) ->
+      with_pre state loc (fun pre -> same (Return (Some (rewrite state pre e))))
   | Return None | Break | Continue | Skip -> [s]
   | IfElse (cond, a, b) ->
-      with_pre loc (fun pre ->
-          let cond = rewrite pre cond in
-          let a = rewrite_body proc a in
-          let b = Option.map (rewrite_body proc) b in
+      with_pre state loc (fun pre ->
+          let cond = rewrite state pre cond in
+          let a = rewrite_body state proc a in
+          let b = Option.map (rewrite_body state proc) b in
           same (IfElse (cond, a, b)))
   | While (cond, body) ->
       let pre = ref [] in
-      let cond' = rewrite pre cond in
-      let body' = rewrite_body proc body in
+      let cond' = rewrite state pre cond in
+      let body' = rewrite_body state proc body in
       if List.is_empty !pre then same (While (cond', body'))
       else
         (* The condition's statements run at the top of each iteration, so
@@ -916,27 +957,33 @@ and rewrite_stmt_exn proc (s : stmt) : stmt list =
           (While
              (one, stmt loc (Block (List.rev !pre @ [check; body']))))
   | For {loopvar; lower; upper; body} ->
-      with_pre loc (fun pre ->
-          let lower = rewrite pre lower in
-          let upper = rewrite pre upper in
+      with_pre state loc (fun pre ->
+          let lower = rewrite state pre lower in
+          let upper = rewrite state pre upper in
           let body =
-            scoped (fun () ->
-                bind loopvar None;
-                rewrite_body proc body) in
+            scoped state (fun () ->
+                bind state loopvar None;
+                rewrite_body state proc body) in
           same (For {loopvar; lower; upper; body}))
-  | Block body -> scoped (fun () -> same (Block (rewrite_block proc body)))
-  | Profile (name, body) -> scoped (fun () -> same (Profile (name, rewrite_block proc body)))
-  | SList body -> same (SList (rewrite_block proc body))
+  | Block body ->
+      scoped state (fun () -> same (Block (rewrite_block state proc body)))
+  | Profile (name, body) ->
+      scoped state (fun () -> same (Profile (name, rewrite_block state proc body)))
+  | SList body -> same (SList (rewrite_block state proc body))
 
-and rewrite_nr_call loc pre (kind : expr Fun_kind.t) args =
+and rewrite_nr_call state loc pre (kind : expr Fun_kind.t) args =
   let call kind args = [stmt loc (NRFunApp (kind, args))] in
   match (kind, args) with
   | CompilerInternal FnReadData, [({pattern= Var name; _} as v); context; {pattern= Lit (Str, key); meta}]
     when is_tuple_expr v -> (
       (* CmdStan's JSON reader names a tuple's leaves by their slots. *)
-      match lookup name with
+      match lookup state name with
       | None -> unsupported ("tuple variable " ^ name)
       | Some tree ->
+          let tree_leaves = leaves tree in
+          let path_leaves = leaves (path_tree v.meta.type_) in
+          if List.length tree_leaves <> List.length path_leaves then
+            unsupported "tuple read of different shapes";
           List.map2
             (fun (leaf : expr) path ->
               stmt loc
@@ -945,14 +992,14 @@ and rewrite_nr_call loc pre (kind : expr Fun_kind.t) args =
                    , [ leaf; context
                      ; { pattern= Lit (Str, Portable_mir.tuple_leaf_name key path)
                        ; meta= {meta with type_= leaf.meta.type_; adlevel= DataOnly} } ] )))
-            (leaves tree)
-            (leaves (path_tree v.meta.type_)))
+            tree_leaves path_leaves)
   | CompilerInternal (FnPrint | FnReject | FnFatalError), _ ->
       let args =
         List.concat_map
           (fun (a : expr) ->
-            if is_tuple_expr a then spell a.meta.loc a.meta.type_ a.meta.adlevel (value_of pre a)
-            else [rewrite pre a])
+            if is_tuple_expr a then
+              spell a.meta.loc a.meta.type_ a.meta.adlevel (value_of state pre a)
+            else [rewrite state pre a])
           args in
       call kind args
   | CompilerInternal (FnCheck {var; _}), _ when is_tuple_expr var ->
@@ -960,25 +1007,26 @@ and rewrite_nr_call loc pre (kind : expr Fun_kind.t) args =
   | CompilerInternal (FnWriteParam {var; _}), _ when is_tuple_expr var ->
       unsupported "writing a whole tuple"
   | CompilerInternal internal, _ ->
-      let internal = Internal_fun.map (rewrite pre) internal in
+      let internal = Internal_fun.map (rewrite state pre) internal in
       if List.exists is_tuple_expr args then
         unsupported "a compiler function taking a tuple";
-      call (CompilerInternal internal) (List.map (rewrite pre) args)
-  | UserDefined _, _ -> call kind (spread pre args)
-  | StanLib _, _ when higher_order args -> call kind (spread pre args)
+      call (CompilerInternal internal) (List.map (rewrite state pre) args)
+  | UserDefined _, _ -> call kind (spread state pre args)
+  | StanLib _, _ when higher_order args -> call kind (spread state pre args)
   | _, _ when List.exists is_tuple_expr args ->
       unsupported "a library function taking a tuple"
-  | _, _ -> call kind (List.map (rewrite pre) args)
+  | _, _ -> call kind (List.map (rewrite state pre) args)
 
-let rewrite_fundef (fd : stmt Program.fun_def) =
-  scoped (fun () ->
+let rewrite_fundef state (fd : stmt Program.fun_def) =
+  scoped state (fun () ->
       let fdargs =
         List.concat_map
           (fun (ad, name, t) ->
             if is_tuple t then
-              List.map (fun (n, ty, a) -> (a, n, ty)) (bind_tuple name t ad fd.fdloc)
+              List.map (fun (n, ty, a) -> (a, n, ty))
+                (bind_tuple state name t ad fd.fdloc)
             else (
-              bind name None;
+              bind state name None;
               [(ad, name, flat_fun_type t)]))
           fd.fdargs in
       let fdrt =
@@ -986,7 +1034,10 @@ let rewrite_fundef (fd : stmt Program.fun_def) =
         | ReturnType t when is_tuple t -> UnsizedType.ReturnType (flat_type t)
         | rt -> rt in
       let proc = {tuple_params= []} in
-      let fdbody = Option.map (fun (body : stmt) -> block_of body.meta (rewrite_stmt proc body)) fd.fdbody in
+      let fdbody =
+        Option.map
+          (fun (body : stmt) -> block_of body.meta (rewrite_stmt state proc body))
+          fd.fdbody in
       {fd with fdargs; fdrt; fdbody})
 
 exception Found_tuple
@@ -1028,10 +1079,7 @@ let has_tuples (mir : Program.Typed.t) =
 
 let scalarize (mir : Program.Typed.t) : Program.Typed.t =
   if not (has_tuples mir) then mir
-  else (
-    counter := 0;
-    Hashtbl.reset temporaries;
-    scopes := [];
+  else
     let tuple_params =
       List.filter_map
         (fun (name, _, (o : _ Program.outvar)) ->
@@ -1041,22 +1089,28 @@ let scalarize (mir : Program.Typed.t) : Program.Typed.t =
         mir.output_vars in
     let plain = {tuple_params= []} in
     let reading = {tuple_params} in
-    let functions_block = List.map rewrite_fundef mir.functions_block in
-    let result =
-      scoped (fun () ->
-          let prepare_data = rewrite_block plain mir.prepare_data in
-          let section proc stmts = scoped (fun () -> rewrite_block proc stmts) in
-          let log_prob = section reading mir.log_prob in
-          let reverse_mode_log_prob = section reading mir.reverse_mode_log_prob in
-          let generate_quantities = section reading mir.generate_quantities in
-          let transform_inits = section plain mir.transform_inits in
-          let unconstrain_array = section plain mir.unconstrain_array in
-          { mir with
-            functions_block
-          ; prepare_data
-          ; log_prob
-          ; reverse_mode_log_prob
-          ; generate_quantities
-          ; transform_inits
-          ; unconstrain_array }) in
-    result)
+    let functions_block =
+      List.map (fun fd -> rewrite_fundef (make_state ()) fd) mir.functions_block
+    in
+    let data_state = make_state () in
+    scoped data_state (fun () ->
+        let prepare_data = rewrite_block data_state plain mir.prepare_data in
+        let section proc stmts =
+          let proc_state =
+            make_state ~counter:data_state.counter
+              ~temporaries:(Hashtbl.copy data_state.temporaries)
+              ~scopes:data_state.scopes () in
+          scoped proc_state (fun () -> rewrite_block proc_state proc stmts) in
+        let log_prob = section reading mir.log_prob in
+        let reverse_mode_log_prob = section reading mir.reverse_mode_log_prob in
+        let generate_quantities = section reading mir.generate_quantities in
+        let transform_inits = section plain mir.transform_inits in
+        let unconstrain_array = section plain mir.unconstrain_array in
+        { mir with
+          functions_block
+        ; prepare_data
+        ; log_prob
+        ; reverse_mode_log_prob
+        ; generate_quantities
+        ; transform_inits
+        ; unconstrain_array })

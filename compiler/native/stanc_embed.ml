@@ -24,7 +24,13 @@ let compile_tmir ~model_only ~stdlib_mode ?passes ~filename ~include_paths
   (* stanc3 closes an #include file only from a GC finaliser on its lexbuf. A
      one-shot compiler process exits first, but this runtime lives as long as
      its host, and Windows refuses to delete or replace a file that is still
-     open. Collect now so every included file is closed before returning. *)
+     open. On a syntax or type error inside an included file, include_stack
+     still roots the open lexbuf, so drain it before collecting. *)
+  let rec drain_include_stack () =
+    if Frontend.Preprocessor.size () > 0 then (
+      ignore (Frontend.Preprocessor.pop_buffer ());
+      drain_include_stack ()) in
+  drain_include_stack ();
   if Frontend.Preprocessor.included_files () <> [] then Gc.full_major ();
   let warnings =
     Array.of_list
