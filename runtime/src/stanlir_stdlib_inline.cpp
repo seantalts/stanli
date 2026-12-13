@@ -6,7 +6,6 @@
 #include <stanli/density_registry.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
-#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_stage.hpp>
@@ -1087,7 +1086,6 @@ void emit_speculative_checked_block_loop(
   };
 
   auto mark_if_block_ok = [&](OpId loop_oi) {
-    if (!jit_compiled_in()) return;
     const Op loop = b.module().op(loop_oi);
     bool block_ok = loop.kind == OpKind::For && loop.n_out == 0 &&
                     loop.n_regions == 1 &&

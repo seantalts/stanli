@@ -34,8 +34,8 @@ struct student_t_lpdf_family {
   [[gnu::always_inline]] static void check1(const double* x, double idx) {
     const double v9 = (x[0] != x[0]) ? 1.0 : 0.0;
     if (v9 != 0.0) {
-      const double v20 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v20 != 0.0) {
+      const double v16 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v16 != 0.0) {
         reject_scalars(MessageError::Domain, {"student_t_lpdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -51,9 +51,9 @@ struct student_t_lpdf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
     (void)x;
-    return (v26 != 0.0);
+    return (v24 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -65,8 +65,8 @@ struct student_t_lpdf_family {
       const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
       const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-      any |= ((v26 != 0.0)) ? 1 : 0;
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+      any |= ((v24 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -76,10 +76,10 @@ struct student_t_lpdf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-    if (v26 != 0.0) {
-      const double v37 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v37 != 0.0) {
+    const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    if (v24 != 0.0) {
+      const double v31 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v31 != 0.0) {
         reject_scalars(MessageError::Domain, {"student_t_lpdf: Degrees of freedom parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -94,9 +94,9 @@ struct student_t_lpdf_family {
     const double v9 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v11 = (v9 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v13 = (x[2] != x[2]) ? 1.0 : 0.0;
-    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
+    const double v20 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
     (void)x;
-    return (v22 != 0.0);
+    return (v20 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -107,8 +107,8 @@ struct student_t_lpdf_family {
       const double v9 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v11 = (v9 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v13 = (x[2] != x[2]) ? 1.0 : 0.0;
-      const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
-      any |= ((v22 != 0.0)) ? 1 : 0;
+      const double v20 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
+      any |= ((v20 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -117,10 +117,10 @@ struct student_t_lpdf_family {
     const double v9 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v11 = (v9 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v13 = (x[2] != x[2]) ? 1.0 : 0.0;
-    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
-    if (v22 != 0.0) {
-      const double v33 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v33 != 0.0) {
+    const double v20 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
+    if (v20 != 0.0) {
+      const double v27 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v27 != 0.0) {
         reject_scalars(MessageError::Domain, {"student_t_lpdf: Location parameter[", "] is ", ", but must be finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }
@@ -136,9 +136,9 @@ struct student_t_lpdf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
     (void)x;
-    return (v26 != 0.0);
+    return (v24 != 0.0);
   }
   static bool check4_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -150,8 +150,8 @@ struct student_t_lpdf_family {
       const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
       const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
       const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-      any |= ((v26 != 0.0)) ? 1 : 0;
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+      any |= ((v24 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -161,10 +161,10 @@ struct student_t_lpdf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-    if (v26 != 0.0) {
-      const double v37 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v37 != 0.0) {
+    const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    if (v24 != 0.0) {
+      const double v31 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v31 != 0.0) {
         reject_scalars(MessageError::Domain, {"student_t_lpdf: Scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[3]});
       } else {
       }

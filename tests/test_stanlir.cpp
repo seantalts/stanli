@@ -12,6 +12,7 @@
 #include <stanli/rejection.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
@@ -3797,6 +3798,605 @@ void test_block_simd_parity() {
   }
 }
 
+// Unary ops that a block runs as one scalar call per lane (forward and the
+// UnaryRule pullback): with a full block and a partial one, the block loop
+// gives each element's value and adjoint the scalar loop's bits, and the
+// interpreter and the JIT agree on every bit.
+void test_block_lane_call_unary() {
+  const auto same = [](const std::vector<double>& a,
+                       const std::vector<double>& b, size_t from) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data() + from, b.data() + from,
+                       (a.size() - from) * sizeof(double)) == 0;
+  };
+  for (const UnaryOp u :
+       {UnaryOp::Sin, UnaryOp::Cos, UnaryOp::Tan, UnaryOp::Tanh, UnaryOp::Atan,
+        UnaryOp::Erf, UnaryOp::Erfc, UnaryOp::Expm1}) {
+    constexpr int N = 70;  // one block of 64 and a partial block of 6
+    const std::string tag = std::string("lane_call ") + unary_op_name(u);
+    std::vector<double> pt(N + 1);
+    pt[0] = 0.37;
+    for (int k = 0; k < N; ++k) pt[k + 1] = -1.3 + 0.041 * k;
+    std::vector<double> lp(2), g[2][2];
+    for (const bool block : {false, true}) {
+      auto M = std::make_unique<Model>();
+      Builder b(M->m);
+      M->lp = b.begin_function(FunctionRole::LogProb);
+      const ValueId mu = b.param(Type::scalar());
+      const ValueId x = b.param(Type::vec(N));
+      b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId xi = b.extract(x, {iv});
+                   const ValueId v = b.binary(BinaryOp::Mul, xi, mu);
+                   b.target_add(b.unary(u, v));
+                   return std::vector<ValueId>{};
+                 });
+      if (block)
+        for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+          if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+      AdOptions aopt;
+      aopt.joint = true;
+      M->ad = build_reverse_ad(M->m, M->lp, aopt);
+      lower_to_core(M->m);
+      if (block) {
+        bool chunked = false;
+        for (const Function& fn : M->m.functions)
+          for (OpId oi : M->m.region(fn.body).ops)
+            chunked = chunked || (M->m.op(oi).kind == OpKind::For &&
+                                  (M->m.op(oi).law & kForChunkReduce));
+        expect_true(tag + " the plan takes the loop", chunked);
+      }
+      auto r = runner(*M);
+      g[block][0] = gradient(*r, pt, &lp[block]);
+      if (jit_available()) {
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = M->ad.fwdbwd_fn;
+        auto code = JitRunner::compile(M->m, e, pol, tag.c_str());
+        expect_true(tag + " JIT compiles", code && code->compiled());
+        auto rj = runner(*M);
+        rj->set_jit(code);
+        double lj = 0.0;
+        g[block][1] = gradient(*rj, pt, &lj);
+        expect_true(tag + (block ? " block" : " scalar") + " lp interp==JIT",
+                    std::memcmp(&lj, &lp[block], sizeof(double)) == 0);
+        expect_true(tag + (block ? " block" : " scalar") + " grad interp==JIT",
+                    same(g[block][0], g[block][1], 0));
+      }
+    }
+    // The elements' adjoints do not depend on how the loop sums.
+    expect_true(tag + " block x adjoints == scalar", same(g[0][0], g[1][0], 1));
+    expect_true(tag + " block lp close to scalar",
+                std::fabs(lp[0] - lp[1]) <= 1e-13 * (1.0 + std::fabs(lp[0])));
+  }
+}
+
+// Binary ops that a block runs as one scalar call per lane (forward and the
+// BinaryRule pullback): the block loop gives each element's adjoint the
+// scalar loop's bits, and the interpreter and the JIT agree on every bit.
+void test_block_lane_call_binary() {
+  const auto same = [](const std::vector<double>& a,
+                       const std::vector<double>& b, size_t from) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data() + from, b.data() + from,
+                       (a.size() - from) * sizeof(double)) == 0;
+  };
+  for (const BinaryOp op :
+       {BinaryOp::MultiplyLog, BinaryOp::LogSumExp, BinaryOp::LogDiffExp}) {
+    constexpr int N = 70;  // one block of 64 and a partial block of 6
+    const std::string tag = std::string("lane_call ") + binary_op_name(op);
+    std::vector<double> pt(N + 1);
+    pt[0] = 0.37;
+    for (int k = 0; k < N; ++k) pt[k + 1] = -1.3 + 0.041 * k;
+    pt[5] = 0.0;  // multiply_log(0, b)
+    std::vector<double> lp(2), g[2][2];
+    for (const bool block : {false, true}) {
+      auto M = std::make_unique<Model>();
+      Builder b(M->m);
+      M->lp = b.begin_function(FunctionRole::LogProb);
+      const ValueId mu = b.param(Type::scalar());
+      const ValueId x = b.param(Type::vec(N));
+      b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId xi = b.extract(x, {iv});
+                   ValueId l, r;
+                   if (op == BinaryOp::MultiplyLog) {
+                     l = xi;
+                     r = b.binary(BinaryOp::Add,
+                                  b.binary(BinaryOp::Mul, mu, mu),
+                                  b.constant(0.5));
+                   } else if (op == BinaryOp::LogSumExp) {
+                     l = b.binary(BinaryOp::Mul, xi, mu);
+                     r = mu;
+                   } else {
+                     l = b.binary(BinaryOp::Add, mu, b.constant(3.0));
+                     r = xi;
+                   }
+                   b.target_add(b.binary(op, l, r));
+                   return std::vector<ValueId>{};
+                 });
+      if (block)
+        for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+          if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+      AdOptions aopt;
+      aopt.joint = true;
+      M->ad = build_reverse_ad(M->m, M->lp, aopt);
+      lower_to_core(M->m);
+      if (block) {
+        bool chunked = false;
+        for (const Function& fn : M->m.functions)
+          for (OpId oi : M->m.region(fn.body).ops)
+            chunked = chunked || (M->m.op(oi).kind == OpKind::For &&
+                                  (M->m.op(oi).law & kForChunkReduce));
+        expect_true(tag + " the plan takes the loop", chunked);
+      }
+      auto r = runner(*M);
+      g[block][0] = gradient(*r, pt, &lp[block]);
+      if (jit_available()) {
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = M->ad.fwdbwd_fn;
+        auto code = JitRunner::compile(M->m, e, pol, tag.c_str());
+        expect_true(tag + " JIT compiles", code && code->compiled());
+        auto rj = runner(*M);
+        rj->set_jit(code);
+        double lj = 0.0;
+        g[block][1] = gradient(*rj, pt, &lj);
+        expect_true(tag + (block ? " block" : " scalar") + " lp interp==JIT",
+                    std::memcmp(&lj, &lp[block], sizeof(double)) == 0);
+        expect_true(tag + (block ? " block" : " scalar") + " grad interp==JIT",
+                    same(g[block][0], g[block][1], 0));
+      }
+    }
+    expect_true(tag + " block x adjoints == scalar", same(g[0][0], g[1][0], 1));
+    expect_true(tag + " block lp close to scalar",
+                std::fabs(lp[0] - lp[1]) <= 1e-13 * (1.0 + std::fabs(lp[0])));
+  }
+}
+
+// A loop that only sums or Ors one term per trip becomes a block loop that
+// adds into a scalar cell, and its reverse a block loop that recomputes the
+// terms (ReverseAd::plan_reduce_loops). Committed lane by lane in trip
+// order, the forward gives the scalar loop's bits: the compensated TwoSum
+// pair, the plain sum and the Or, for trip counts around the 64-lane block
+// and a non-finite term. The interpreter and the JIT agree bit for bit.
+void test_reduce_loop_block() {
+  const double inf = std::numeric_limits<double>::infinity();
+  constexpr int kMax = 130;
+  for (const int n : {0, 1, 8, 9, 64, 65, 128, 130}) {
+    for (const bool nonfinite : {false, true}) {
+      if (nonfinite && n < 9) continue;
+      const std::string tag =
+          "reduce_loop n=" + std::to_string(n) + (nonfinite ? " inf" : "");
+      std::vector<double> pt(kMax + 1);
+      pt[0] = 1.7;  // mu
+      for (int k = 0; k < kMax; ++k)
+        // Large terms that cancel and small ones that a plain sum would
+        // round away.
+        pt[k + 1] = k % 4 == 1   ? 3.0e15 + 7.0 * k
+                    : k % 4 == 3 ? -3.0e15 - 5.0 * k
+                                 : 0.25 + 0.37 * k;
+      // The Or is true only in the last trip, the tail of a block.
+      if (n > 0) pt[n] = 1000.0;
+      if (nonfinite) pt[n / 2 + 1] = inf;
+      auto M = std::make_unique<Model>();
+      Builder b(M->m);
+      M->lp = b.begin_function(FunctionRole::LogProb);
+      const ValueId mu = b.param(Type::scalar());
+      const ValueId x = b.param(Type::vec(kMax));
+      const ValueId zero = b.constant(0.0), inf_c = b.constant(inf);
+      const ValueId half = b.constant(0.5);
+      Type i1 = Type::scalar(Elem::I1);
+      i1.flags = kData;
+      const uint32_t at = (uint32_t)M->m.pool.size();
+      M->m.pool.push_back(0.0);
+      const ValueId no = b.emit1(OpKind::Const, 0, {}, i1, at);
+      const ValueId r = b.binary(BinaryOp::Add, mu, b.constant(3.0));
+      const auto out = b.for_loop(
+          b.constant_i32(0), b.constant_i32(n - 1), {zero, zero, zero, no},
+          [&](ValueId iv, const std::vector<ValueId>& c) {
+            const ValueId xi = b.extract(x, {iv});
+            // The compensated TwoSum step (emit_twosum_step).
+            const ValueId t = b.binary(BinaryOp::MultiplyLog, xi, r);
+            const ValueId s = b.binary(BinaryOp::Add, c[0], t);
+            const ValueId v = b.binary(BinaryOp::Sub, s, c[0]);
+            const ValueId sv = b.binary(BinaryOp::Sub, s, v);
+            const ValueId e =
+                b.binary(BinaryOp::Add, b.binary(BinaryOp::Sub, c[0], sv),
+                         b.binary(BinaryOp::Sub, t, v));
+            const ValueId fin =
+                b.cmp(CmpOp::Lt, b.unary(UnaryOp::Fabs, s), inf_c);
+            const ValueId cc =
+                b.binary(BinaryOp::Add, c[1], b.select(fin, e, zero));
+            const ValueId p = b.binary(BinaryOp::Add, c[2],
+                                       b.binary(BinaryOp::Sub, mu, half));
+            const ValueId o = b.binary(
+                BinaryOp::Or, c[3], b.cmp(CmpOp::Eq, xi, b.constant(1000.0)));
+            return std::vector<ValueId>{s, cc, p, o};
+          });
+      const ValueId lp =
+          b.binary(BinaryOp::Add,
+                   b.binary(BinaryOp::Add,
+                            b.binary(BinaryOp::Add, out[0], out[1]), out[2]),
+                   b.select(out[3], mu, b.unary(UnaryOp::Neg, mu)));
+      b.target_add(lp);
+      AdOptions aopt;
+      aopt.joint = true;
+      M->ad = build_reverse_ad(M->m, M->lp, aopt);
+      lower_to_core(M->m);
+      // The forward has a block loop and nothing goes on the tape.
+      bool block = false, tape = false;
+      std::function<void(RegionId)> scan = [&](RegionId rg) {
+        for (OpId oi : M->m.region(rg).ops) {
+          const stanli::ir::Op op = M->m.op(oi);
+          block = block || (op.kind == OpKind::For && op.n_out == 0 &&
+                            (op.law & kForBlock));
+          tape = tape || op.kind == OpKind::TapePushF64;
+          for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+        }
+      };
+      scan(M->m.functions[M->ad.fwdbwd_fn].body);
+      // Every engine runs both loops in blocks; a loop shorter than one
+      // block stays a scalar loop (plan_reduce_loops).
+      size_t planned = 0;
+      for (const BlockLoopPlanEntry& e : plan_module_block_loops(M->m))
+        planned += e.fn_idx == M->ad.fwdbwd_fn;
+      if (n >= 64) {
+        expect_true(tag + " block loop", block);
+        expect_true(tag + " no tape", !tape);
+        expect_true(tag + " both loops planned", planned == 2);
+      }
+
+      // The scalar loop's value.
+      double s = 0.0, c = 0.0, p = 0.0, dmu = 0.0, dmu_c = 0.0, scale = 1.0;
+      bool any = false;
+      const double rv = pt[0] + 3.0;
+      for (int k = 0; k < n; ++k) {
+        const double xi = pt[k + 1];
+        const double t = binary_value(BinaryOp::MultiplyLog, xi, rv);
+        const double s2 = s + t, v = s2 - s;
+        const double e = (s - (s2 - v)) + (t - v);
+        c = c + (std::fabs(s2) < inf ? e : 0.0);
+        s = s2;
+        p = p + (pt[0] - 0.5);
+        any = any || xi == 1000.0;
+        const double d = xi / rv + 1.0, d2 = dmu + d, dv = d2 - dmu;
+        dmu_c += (dmu - (d2 - dv)) + (d - dv);
+        dmu = d2;
+        scale += std::fabs(d);
+      }
+      const double want = ((s + c) + p) + (any ? pt[0] : -pt[0]);
+      dmu += dmu_c + (any ? 1.0 : -1.0);
+      // The joint forward and reverse (ad.fwdbwd_fn).
+      auto run = runner(*M);
+      std::vector<double> g(pt.size());
+      const double got = run->gradient(pt.data(), 1.0, g.data());
+      expect_true(tag + " lp == scalar loop",
+                  std::memcmp(&got, &want, sizeof(double)) == 0);
+      if (!nonfinite)
+        expect_true(tag + " d/dmu", std::fabs(g[0] - dmu) <= 1e-14 * scale);
+      if (jit_available()) {
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        JitEntries en;
+        en.fwd = M->ad.fwdbwd_fn;
+        auto code = JitRunner::compile(M->m, en, pol, tag.c_str());
+        expect_true(tag + " JIT compiles", code && code->compiled());
+        auto rj = runner(*M);
+        rj->set_jit(code);
+        std::vector<double> gj(pt.size());
+        const double lj = rj->gradient(pt.data(), 1.0, gj.data());
+        expect_true(tag + " lp interp==JIT",
+                    std::memcmp(&lj, &got, sizeof(double)) == 0);
+        expect_true(tag + " grad interp==JIT",
+                    gj.size() == g.size() &&
+                        std::memcmp(gj.data(), g.data(),
+                                    g.size() * sizeof(double)) == 0);
+      }
+    }
+  }
+}
+
+// A loop that writes one term per trip at the trip's own index (a map)
+// becomes a forward block loop that adds each term into a vector cell
+// holding -0.0, and a reverse block loop that recomputes the terms with the
+// element's adjoint as the seed (ReverseAd::plan_reduce_loops). The vector
+// has the scalar loop's bits, a -0.0 term included, for trip counts around
+// the 64-lane block; the interpreter and the JIT agree bit for bit.
+void test_map_loop_block() {
+  for (const int n : {1, 9, 64, 65, 130}) {
+    const std::string tag = "map_loop n=" + std::to_string(n);
+    std::vector<double> pt((size_t)n + 1);
+    pt[0] = 1.7;  // mu
+    for (int k = 0; k < n; ++k) pt[(size_t)k + 1] = 0.25 + 0.37 * k - 9.0;
+    pt[1] = -0.0;  // a -0.0 term: 1 / out[0] is -inf
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId mu = b.param(Type::scalar());
+    const ValueId x = b.param(Type::vec(n));
+    const ValueId r = b.binary(BinaryOp::Add, mu, b.constant(3.0));
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(n - 1),
+        {b.constant_vec(std::vector<double>((size_t)n, 5.0))},
+        [&](ValueId iv, const std::vector<ValueId>& c) {
+          const ValueId t = b.binary(BinaryOp::Mul, b.extract(x, {iv}), r);
+          return std::vector<ValueId>{b.insert(c[0], {iv}, t)};
+        });
+    ValueId lp = b.constant(0.0);
+    for (int k = 0; k < n; ++k)
+      lp = b.binary(
+          BinaryOp::Add, lp,
+          b.binary(BinaryOp::Mul, b.extract(out[0], {b.constant_i32(k)}),
+                   b.constant(k + 1.0)));
+    const ValueId neg0 = b.cmp(CmpOp::Lt,
+                               b.binary(BinaryOp::Div, b.constant(1.0),
+                                        b.extract(out[0], {b.constant_i32(0)})),
+                               b.constant(0.0));
+    lp = b.binary(BinaryOp::Add, lp, b.select(neg0, mu, b.constant(0.0)));
+    b.target_add(lp);
+    AdOptions aopt;
+    aopt.joint = true;
+    M->ad = build_reverse_ad(M->m, M->lp, aopt);
+    lower_to_core(M->m);
+    bool tape = false;
+    std::function<void(RegionId)> scan = [&](RegionId rg) {
+      for (OpId oi : M->m.region(rg).ops) {
+        const stanli::ir::Op op = M->m.op(oi);
+        tape = tape || op.kind == OpKind::TapePushF64;
+        for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+      }
+    };
+    scan(M->m.functions[M->ad.fwdbwd_fn].body);
+    size_t planned = 0;
+    for (const BlockLoopPlanEntry& e : plan_module_block_loops(M->m))
+      planned += e.fn_idx == M->ad.fwdbwd_fn;
+    if (n >= 64) {  // a shorter loop stays a scalar loop
+      expect_true(tag + " no tape", !tape);
+      expect_true(tag + " both loops planned", planned == 2);
+    }
+
+    const double rv = pt[0] + 3.0;
+    double want = 0.0, dmu = 0.0;
+    for (int k = 0; k < n; ++k) {
+      want = want + (pt[(size_t)k + 1] * rv) * (k + 1.0);
+      dmu += pt[(size_t)k + 1] * (k + 1.0);
+    }
+    want = want + pt[0];  // out[0] is -0.0
+    dmu += 1.0;
+    auto run = runner(*M);
+    std::vector<double> g(pt.size());
+    const double got = run->gradient(pt.data(), 1.0, g.data());
+    // The passes may reassociate the long sum after the loop; a lost sign
+    // of zero would move lp by mu.
+    expect_true(tag + " lp",
+                std::fabs(got - want) <= 1e-15 * n * std::fabs(want));
+    expect_true(tag + " d/dmu", std::fabs(g[0] - dmu) <= 1e-12 * n * n);
+    for (int k = 0; k < n; ++k)
+      expect_true(tag + " d/dx", g[(size_t)k + 1] == rv * (k + 1.0));
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries en;
+      en.fwd = M->ad.fwdbwd_fn;
+      auto code = JitRunner::compile(M->m, en, pol, tag.c_str());
+      expect_true(tag + " JIT compiles", code && code->compiled());
+      auto rj = runner(*M);
+      rj->set_jit(code);
+      std::vector<double> gj(pt.size());
+      const double lj = rj->gradient(pt.data(), 1.0, gj.data());
+      expect_true(tag + " lp interp==JIT",
+                  std::memcmp(&lj, &got, sizeof(double)) == 0);
+      expect_true(
+          tag + " grad interp==JIT",
+          std::memcmp(gj.data(), g.data(), g.size() * sizeof(double)) == 0);
+    }
+  }
+}
+
+// Uniform-arm skipping (plan_arm_skips): where a Select's condition is the
+// same on every lane of a block, the interpreter skips the ops of the arm
+// that no lane takes, and a skipped write to a shadow leaves the bits that
+// it would have written. The JIT never skips, so the two agree bit for bit
+// when every block is uniformly true, uniformly false or mixed, on the
+// partial block at the tail, with a negative invariant and with an infinite
+// one. These fills assume nothing finite; test_block_arm_skip_finite covers
+// a guard whose fill does (ArmGuard::finite).
+void test_block_arm_skip() {
+  constexpr int N = 130;  // two full blocks and a tail of two
+  auto M = std::make_unique<Model>();
+  Builder b(M->m);
+  M->lp = b.begin_function(FunctionRole::LogProb);
+  const ValueId mu = b.param(Type::scalar());
+  const ValueId sg = b.param(Type::scalar());
+  const ValueId x = b.param(Type::vec(N));
+  b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId xi = b.extract(x, {iv});
+               const ValueId cond = b.cmp(CmpOp::Gt, xi, b.constant(0.0));
+               // Each arm does its own work. mu enters the first through an
+               // addition, so a skipped pullback into it adds exactly 0.
+               const ValueId hi = b.binary(
+                   BinaryOp::Add,
+                   b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, xi, xi)), mu);
+               const ValueId w = b.binary(BinaryOp::Mul, xi, sg);
+               const ValueId lo =
+                   b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, w, mu),
+                            b.unary(UnaryOp::Log1pExp, w));
+               b.target_add(b.select(cond, hi, lo));
+               return std::vector<ValueId>{};
+             });
+  for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+    if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+  AdOptions aopt;
+  aopt.joint = true;
+  M->ad = build_reverse_ad(M->m, M->lp, aopt);
+  lower_to_core(M->m);
+  size_t guards = 0, fills = 0;
+  for (const BlockLoopPlanEntry& e : plan_module_block_loops(M->m)) {
+    guards += e.plan.arm_guards.size();
+    for (const auto& sk : e.plan.arm_skips) fills += sk.fill_mask != 0;
+  }
+  expect_true("arm_skip planned guards", guards >= 2);
+  expect_true("arm_skip planned shadow fills", fills >= 1);
+
+  std::shared_ptr<const JitRunner> code;
+  if (jit_available()) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries en;
+    en.fwd = M->ad.fwdbwd_fn;
+    code = JitRunner::compile(M->m, en, pol, "arm_skip");
+    expect_true("arm_skip JIT compiles", code && code->compiled());
+  }
+  const double inf = std::numeric_limits<double>::infinity();
+  struct Case {
+    const char* name;
+    double mu;
+    int pattern;  // 0 true, 1 false, 2 mixed block 0, 3 mixed tail
+  };
+  for (const Case c :
+       {Case{"all true", 0.3, 0}, Case{"all false", 0.3, 1},
+        Case{"mixed first block", 0.3, 2}, Case{"mixed tail", 0.3, 3},
+        Case{"negative mu", -0.7, 1}, Case{"infinite mu", inf, 1}}) {
+    const std::string tag = std::string("arm_skip ") + c.name;
+    std::vector<double> pt(N + 2);
+    pt[0] = c.mu;
+    pt[1] = 1.3;
+    for (int k = 0; k < N; ++k) {
+      const double mag = 0.05 + 0.01 * k;
+      bool pos = c.pattern == 0;
+      if (c.pattern == 2) pos = k < 64 ? (k % 3 == 0) : false;
+      if (c.pattern == 3) pos = k >= 128 && k == 129;
+      pt[(size_t)k + 2] = pos ? mag : -mag;
+    }
+    // The scalar loop's value.
+    double want = 0.0, dmu = 0.0;
+    for (int k = 0; k < N; ++k) {
+      const double xi = pt[(size_t)k + 2];
+      const double w = xi * pt[1];
+      dmu += xi > 0.0 ? 1.0 : w;
+      const double t = xi > 0.0 ? std::exp(xi * xi) + pt[0]
+                                : w * pt[0] + std::log1p(std::exp(w));
+      want += t;
+    }
+    auto run = runner(*M);
+    std::vector<double> g(pt.size());
+    const double got = run->gradient(pt.data(), 1.0, g.data());
+    if (std::isfinite(want)) {
+      expect_true(tag + " lp",
+                  std::fabs(got - want) <= 1e-13 * (1.0 + std::fabs(want)));
+      expect_true(tag + " d/dmu", std::fabs(g[0] - dmu) <= 1e-13 * N);
+    } else
+      expect_true(tag + " lp non-finite", !std::isfinite(got));
+    if (code) {
+      auto rj = runner(*M);
+      rj->set_jit(code);
+      std::vector<double> gj(pt.size());
+      const double lj = rj->gradient(pt.data(), 1.0, gj.data());
+      expect_true(tag + " lp interp==JIT",
+                  std::memcmp(&lj, &got, sizeof(double)) == 0);
+      expect_true(
+          tag + " grad interp==JIT",
+          std::memcmp(gj.data(), g.data(), g.size() * sizeof(double)) == 0);
+    }
+  }
+}
+
+// A skipped arm whose fill holds only while an invariant is finite
+// (ArmGuard::finite): where cond is false on every lane, s is 0, so the
+// untaken arm sg * exp(s * mu) would add t * exp(0 * mu) = t to sg's
+// shadow. That holds for a finite mu; for an infinite one 0 * mu is NaN,
+// the arm's pullback adds NaN, and the guard must not hold. The JIT never
+// skips, so the interpreter must agree with it bit for bit in both cases.
+void test_block_arm_skip_finite() {
+  constexpr int N = 130;
+  auto M = std::make_unique<Model>();
+  Builder b(M->m);
+  M->lp = b.begin_function(FunctionRole::LogProb);
+  const ValueId mu = b.param(Type::scalar());
+  const ValueId sg = b.param(Type::scalar());
+  const ValueId x = b.param(Type::vec(N));
+  b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId xi = b.extract(x, {iv});
+               const ValueId cond = b.cmp(CmpOp::Gt, xi, b.constant(0.0));
+               const ValueId sv = b.select(cond, xi, b.constant(0.0));
+               const ValueId hi = b.binary(
+                   BinaryOp::Mul, sg,
+                   b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, sv, mu)));
+               const ValueId w = b.binary(BinaryOp::Mul, xi, sg);
+               const ValueId lo =
+                   b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, w, mu),
+                            b.unary(UnaryOp::Log1pExp, w));
+               b.target_add(b.select(cond, hi, lo));
+               return std::vector<ValueId>{};
+             });
+  for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+    if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+  AdOptions aopt;
+  aopt.joint = true;
+  M->ad = build_reverse_ad(M->m, M->lp, aopt);
+  lower_to_core(M->m);
+  size_t finite_guards = 0;
+  for (const BlockLoopPlanEntry& e : plan_module_block_loops(M->m))
+    for (const auto& g : e.plan.arm_guards)
+      finite_guards +=
+          std::find(g.finite.begin(), g.finite.end(), mu.v) != g.finite.end();
+  expect_true("arm_skip_finite plans a guard on a finite mu",
+              finite_guards >= 1);
+
+  std::shared_ptr<const JitRunner> code;
+  if (jit_available()) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries en;
+    en.fwd = M->ad.fwdbwd_fn;
+    code = JitRunner::compile(M->m, en, pol, "arm_skip_finite");
+    expect_true("arm_skip_finite JIT compiles", code && code->compiled());
+  }
+  const double inf = std::numeric_limits<double>::infinity();
+  for (const double m0 : {0.4, inf}) {
+    const std::string tag =
+        std::string("arm_skip_finite mu=") + (std::isinf(m0) ? "inf" : "0.4");
+    std::vector<double> pt(N + 2);
+    pt[0] = m0;
+    pt[1] = 1.3;
+    for (int k = 0; k < N; ++k) pt[(size_t)k + 2] = -(0.05 + 0.01 * k);
+    auto run = runner(*M);
+    std::vector<double> g(pt.size());
+    const double got = run->gradient(pt.data(), 1.0, g.data());
+    if (std::isinf(m0)) {
+      // The untaken arm's pullback adds t * exp(0 * inf) = NaN to sg.
+      expect_true(tag + " d/dsg is NaN", std::isnan(g[1]));
+    } else {
+      double want = 0.0, dsg = 0.0;
+      for (int k = 0; k < N; ++k) {
+        const double xi = pt[(size_t)k + 2], w = xi * pt[1];
+        want += w * m0 + std::log1p(std::exp(w));
+        dsg += xi * (m0 + 1.0 / (1.0 + std::exp(-w)));
+      }
+      expect_true(tag + " lp",
+                  std::fabs(got - want) <= 1e-13 * (1.0 + std::fabs(want)));
+      expect_true(tag + " d/dsg",
+                  std::fabs(g[1] - dsg) <= 1e-12 * (1.0 + std::fabs(dsg)));
+    }
+    if (code) {
+      auto rj = runner(*M);
+      rj->set_jit(code);
+      std::vector<double> gj(pt.size());
+      const double lj = rj->gradient(pt.data(), 1.0, gj.data());
+      expect_true(tag + " lp interp==JIT",
+                  std::memcmp(&lj, &got, sizeof(double)) == 0);
+      expect_true(
+          tag + " grad interp==JIT",
+          std::memcmp(gj.data(), g.data(), g.size() * sizeof(double)) == 0);
+    }
+  }
+}
+
 void test_chunk_reduce_64() {
   const auto same_bits = [](double a, double b) {
     uint64_t ba = 0, bb = 0;
@@ -5139,9 +5739,8 @@ void test_chunk_reduce_64() {
         return false;
       };
       expect_true(tag + " plain has kForChunkReduce",
-                  has_chunk_reduce(plain_fn) == jit_compiled_in());
-      expect_true(tag + " fwdbwd has kForChunkReduce",
-                  has_chunk_reduce(fb_fn) == jit_compiled_in());
+                  has_chunk_reduce(plain_fn));
+      expect_true(tag + " fwdbwd has kForChunkReduce", has_chunk_reduce(fb_fn));
       if (force_soa) {
         expect_true(tag + " fwdbwd retains live Log for SoA",
                     has_loop_log(fb_fn));
@@ -5217,9 +5816,10 @@ void test_chunk_reduce_64() {
   }
 
   // 9. Codex R4 Should-Fix #2 & Must-Fix #2: Direct IR law assertions for
-  //    kForChunkReduce pair marking. When one partner is ineligible (sin op,
-  //    top-level explicit non-contracted Fma, or pure-If-arm explicit
-  //    non-contracted Fma), NEITHER LogProb nor FwdBwd may carry
+  //    kForChunkReduce pair marking. Both partners carry kForChunkReduce or
+  //    neither does. Sin (a scalar call per lane) and a top-level explicit
+  //    Fma (one rounding in every engine) are eligible; an explicit Fma in a
+  //    pure If arm is not, and then NEITHER LogProb nor FwdBwd may carry
   //    kForChunkReduce.
   for (const int case_id : {0, 1, 2}) {
     constexpr int N = 128;
@@ -5239,11 +5839,11 @@ void test_chunk_reduce_64() {
                [&](ValueId iv, const std::vector<ValueId>&) {
                  const ValueId xi = b.extract(x, {iv});
                  if (case_id == 0) {
-                   // Ineligible: Sin is not in block_simd_eligible.
+                   // Eligible: Sin runs as a scalar call per lane.
                    b.target_add(b.unary(UnaryOp::Sin,
                                         b.binary(BinaryOp::Mul, xi, theta)));
                  } else if (case_id == 1) {
-                   // Ineligible: top-level explicit non-contracted Fma (aux =
+                   // Eligible: top-level explicit non-contracted Fma (aux =
                    // 0).
                    const ValueId y = b.new_value(Type::scalar());
                    b.emit(OpKind::Ternary, (uint16_t)TernaryOp::Fma,
@@ -5279,10 +5879,11 @@ void test_chunk_reduce_64() {
           return true;
       return false;
     };
-    expect_true(tag + " plain has no kForChunkReduce",
-                !has_chunk_reduce(plain_fn));
-    expect_true(tag + " fwdbwd has no kForChunkReduce",
-                !has_chunk_reduce(fb_fn));
+    const bool want = case_id != 2;
+    expect_true(tag + " plain kForChunkReduce",
+                has_chunk_reduce(plain_fn) == want);
+    expect_true(tag + " fwdbwd kForChunkReduce",
+                has_chunk_reduce(fb_fn) == want);
   }
 }
 
@@ -5507,19 +6108,18 @@ void test_m2_speculative_checked_block_loop() {
 
     PassOptions popt;
     run_stanlir_passes(M->m, M->lp, popt);
-    // 2 runtime vector check loops + Loop 2 are all marked kForBlock when the
-    // JIT is compiled in (0 on no-JIT / WASM builds).
+    // 2 runtime vector check loops + Loop 2 are all marked kForBlock, in
+    // every build: the interpreter runs them as tiles without the JIT.
     expect_true(tag + " check loops + Loop 2 marked kForBlock",
-                count_for_with_law(M->m, M->lp, kForBlock) ==
-                    (jit_compiled_in() ? 3 : 0));
+                count_for_with_law(M->m, M->lp, kForBlock) == 3);
 
     AdOptions aopt;
     aopt.joint = joint;
     M->ad = build_reverse_ad(M->m, M->lp, aopt);
     if (joint && !fast) {
-      expect_true(tag + " check loops + Loop 2 marked kForChunkReduce",
-                  count_for_with_law(M->m, M->ad.fwdbwd_fn, kForChunkReduce) ==
-                      (jit_compiled_in() ? 3 : 0));
+      expect_true(
+          tag + " check loops + Loop 2 marked kForChunkReduce",
+          count_for_with_law(M->m, M->ad.fwdbwd_fn, kForChunkReduce) == 3);
     }
 
     lower_to_core(M->m);
@@ -6358,8 +6958,7 @@ void test_interp_flat_vm_parity() {
           op.sub == (uint16_t)AdjMode::TernaryRule && (op.flags & kCompensated))
         saw_comp_fma = true;
     }
-    expect_true("vm_block_comp saw kForBlock",
-                saw_for_block == jit_compiled_in());
+    expect_true("vm_block_comp saw kForBlock", saw_for_block);
     expect_true("vm_block_comp saw kCompensated TernaryRule", saw_comp_fma);
 
     std::vector<double> ok1(263, 0.01);
@@ -6525,9 +7124,7 @@ void test_block_plan_parity_and_regressions() {
     fi.fns = stanli_jit_default_fns();
     const uint64_t runs_before = interp_block_runs();
     expect_true("p0_1_if_cond interp rc == 0", interpret(m, fn_idx, fi) == 0);
-    if (jit_compiled_in()) {
-      expect_true("p0_1_if_cond blocks ran", interp_block_runs() > runs_before);
-    }
+    expect_true("p0_1_if_cond blocks ran", interp_block_runs() > runs_before);
     expect_true("p0_1_if_cond exact else arm",
                 same_bits(fi.lp, (double)N * 5.0));
     // Also verify P2: final iv updated when trip % B == 0.
@@ -6602,10 +7199,8 @@ void test_block_plan_parity_and_regressions() {
     const uint64_t runs_before = interp_block_runs();
     expect_true("p1_2_nonfinite_flush interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
-    if (jit_compiled_in()) {
-      expect_true("p1_2_nonfinite_flush blocks ran",
-                  interp_block_runs() > runs_before);
-    }
+    expect_true("p1_2_nonfinite_flush blocks ran",
+                interp_block_runs() > runs_before);
     expect_true(
         "p1_2_nonfinite_flush stays finite in trip order",
         std::isfinite(fi.lp) && std::abs(fi.lp - 54.0 * std::exp(0.37)) < 1e-9);
@@ -6665,10 +7260,8 @@ void test_block_plan_parity_and_regressions() {
     const uint64_t runs_before = interp_block_runs();
     expect_true("p1_3_inv_callout interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
-    if (jit_compiled_in()) {
-      expect_true("p1_3_inv_callout blocks ran",
-                  interp_block_runs() > runs_before);
-    }
+    expect_true("p1_3_inv_callout blocks ran",
+                interp_block_runs() > runs_before);
     if (jit_available()) {
       JitPolicy pol;
       pol.mode = JitMode::Force;
@@ -6728,10 +7321,8 @@ void test_block_plan_parity_and_regressions() {
     const uint64_t runs_before = interp_block_runs();
     expect_true("p1_5_planned_fail interp fails",
                 interpret(m, fn_idx, fi) != 0);
-    if (jit_compiled_in()) {
-      expect_true("p1_5_planned_fail blocks ran",
-                  interp_block_runs() > runs_before);
-    }
+    expect_true("p1_5_planned_fail blocks ran",
+                interp_block_runs() > runs_before);
     if (jit_available()) {
       JitPolicy pol;
       pol.mode = JitMode::Force;
@@ -6887,6 +7478,12 @@ int main() {
       {"deferred_adj_zero_and_overwrite", test_deferred_adj_zero_and_overwrite},
       {"block_for_fail_lane", test_block_for_fail_lane},
       {"block_simd_parity", test_block_simd_parity},
+      {"block_lane_call_unary", test_block_lane_call_unary},
+      {"block_lane_call_binary", test_block_lane_call_binary},
+      {"reduce_loop_block", test_reduce_loop_block},
+      {"map_loop_block", test_map_loop_block},
+      {"block_arm_skip", test_block_arm_skip},
+      {"block_arm_skip_finite", test_block_arm_skip_finite},
       {"chunk_reduce_64", test_chunk_reduce_64},
       {"m2_expanded_block_simd_parity", test_m2_expanded_block_simd_parity},
       {"m2_speculative_checked_block_loop",

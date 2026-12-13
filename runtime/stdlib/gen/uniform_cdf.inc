@@ -36,8 +36,8 @@ struct uniform_cdf_family {
   [[gnu::always_inline]] static void check1(const double* x, double idx) {
     const double v8 = (x[0] != x[0]) ? 1.0 : 0.0;
     if (v8 != 0.0) {
-      const double v19 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v19 != 0.0) {
+      const double v15 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v15 != 0.0) {
         reject_scalars(MessageError::Domain, {"uniform_cdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -52,9 +52,9 @@ struct uniform_cdf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = (x[1] != x[1]) ? 1.0 : 0.0;
-    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+    const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
     (void)x;
-    return (v21 != 0.0);
+    return (v19 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -65,8 +65,8 @@ struct uniform_cdf_family {
       const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v12 = (x[1] != x[1]) ? 1.0 : 0.0;
-      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
-      any |= ((v21 != 0.0)) ? 1 : 0;
+      const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+      any |= ((v19 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -75,10 +75,10 @@ struct uniform_cdf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = (x[1] != x[1]) ? 1.0 : 0.0;
-    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
-    if (v21 != 0.0) {
-      const double v32 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v32 != 0.0) {
+    const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+    if (v19 != 0.0) {
+      const double v26 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v26 != 0.0) {
         reject_scalars(MessageError::Domain, {"uniform_cdf: Lower bound parameter[", "] is ", ", but must be finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -93,9 +93,9 @@ struct uniform_cdf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = (x[2] != x[2]) ? 1.0 : 0.0;
-    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+    const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
     (void)x;
-    return (v21 != 0.0);
+    return (v19 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -106,8 +106,8 @@ struct uniform_cdf_family {
       const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v12 = (x[2] != x[2]) ? 1.0 : 0.0;
-      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
-      any |= ((v21 != 0.0)) ? 1 : 0;
+      const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+      any |= ((v19 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -116,10 +116,10 @@ struct uniform_cdf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = (x[2] != x[2]) ? 1.0 : 0.0;
-    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
-    if (v21 != 0.0) {
-      const double v32 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v32 != 0.0) {
+    const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+    if (v19 != 0.0) {
+      const double v26 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v26 != 0.0) {
         reject_scalars(MessageError::Domain, {"uniform_cdf: Upper bound parameter[", "] is ", ", but must be finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }
@@ -153,8 +153,8 @@ struct uniform_cdf_family {
     const double v9 = (x[2] > x[1]) ? 1.0 : 0.0;
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     if (v12 != 0.0) {
-      const double v23 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v23 != 0.0) {
+      const double v19 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v19 != 0.0) {
         reject_scalars(MessageError::Domain, {"uniform_cdf: Upper bound parameter[", "] is ", ", but must be greater than ", ""}, {true, false, false}, {false, false, true}, {idx, x[2], x[1]});
       } else {
       }
@@ -215,40 +215,40 @@ struct uniform_cdf_family {
     (void)pre;
     (void)act;
     const double v7 = (x[0] > x[2]) ? 1.0 : 0.0;
-    const double v12 = (v7 != 0.0) ? x[2] : x[0];
-    const double v13 = (x[0] < x[1]) ? 1.0 : 0.0;
-    const double v18 = (v13 != 0.0) ? x[1] : v12;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)1>(v18, x[1]);
-    const double v20 = ir::binary_value_of<(ir::BinaryOp)1>(x[2], x[1]);
-    const double v21 = ir::binary_value_of<(ir::BinaryOp)3>(v19, v20);
-    const double v28 = (v7 != 0.0) ? 0x1.0000000000000p+0 : v21;
-    const double v35 = (v13 != 0.0) ? 0x0.0p+0 : v28;
+    const double v10 = (v7 != 0.0) ? x[2] : x[0];
+    const double v11 = (x[0] < x[1]) ? 1.0 : 0.0;
+    const double v14 = (v11 != 0.0) ? x[1] : v10;
+    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(v14, x[1]);
+    const double v16 = ir::binary_value_of<(ir::BinaryOp)1>(x[2], x[1]);
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)3>(v15, v16);
+    const double v22 = (v7 != 0.0) ? 0x1.0000000000000p+0 : v17;
+    const double v27 = (v11 != 0.0) ? 0x0.0p+0 : v22;
     if constexpr (kGrad) {
-      double a35 = 0.0;
-      a35 += 1.0;
-      const double v38 = (v13 != 0.0) ? 0x0.0p+0 : a35;
-      const double v40 = (v7 != 0.0) ? 0x0.0p+0 : v38;
-      const double v41 = ir::binary_value_of<(ir::BinaryOp)3>(v40, v20);
-      const double v42 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v21);
-      const double v44 = (v21 == 0x0.0p+0) ? 1.0 : 0.0;
-      const double v45 = (v44 != 0.0) ? v40 : v41;
-      const double v46 = ir::binary_value_of<(ir::BinaryOp)2>(v42, v45);
-      const double v47 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v46);
-      const double v48 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v41);
-      const double v49 = ir::binary_value_of<(ir::BinaryOp)0>(v47, v48);
-      const double v51 = (v13 != 0.0) ? v41 : 0x0.0p+0;
-      const double v52 = ir::binary_value_of<(ir::BinaryOp)0>(v49, v51);
-      const double v54 = (v13 != 0.0) ? 0x0.0p+0 : v41;
-      const double v56 = (v7 != 0.0) ? v54 : 0x0.0p+0;
-      const double v57 = ir::binary_value_of<(ir::BinaryOp)0>(v46, v56);
-      const double v59 = (v7 != 0.0) ? 0x0.0p+0 : v54;
-      g[2] += v57;
-      g[1] += v52;
-      g[0] += v59;
+      double a27 = 0.0;
+      a27 += 1.0;
+      const double v30 = (v11 != 0.0) ? 0x0.0p+0 : a27;
+      const double v32 = (v7 != 0.0) ? 0x0.0p+0 : v30;
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, v16);
+      const double v34 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v17);
+      const double v36 = (v17 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v37 = (v36 != 0.0) ? v32 : v33;
+      const double v38 = ir::binary_value_of<(ir::BinaryOp)2>(v34, v37);
+      const double v39 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v38);
+      const double v40 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v33);
+      const double v41 = ir::binary_value_of<(ir::BinaryOp)0>(v39, v40);
+      const double v43 = (v11 != 0.0) ? v33 : 0x0.0p+0;
+      const double v44 = ir::binary_value_of<(ir::BinaryOp)0>(v41, v43);
+      const double v46 = (v11 != 0.0) ? 0x0.0p+0 : v33;
+      const double v48 = (v7 != 0.0) ? v46 : 0x0.0p+0;
+      const double v49 = ir::binary_value_of<(ir::BinaryOp)0>(v38, v48);
+      const double v51 = (v7 != 0.0) ? 0x0.0p+0 : v46;
+      g[2] += v49;
+      g[1] += v44;
+      g[0] += v51;
     } else {
       (void)g;
     }
-    return v35;
+    return v27;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,

@@ -1539,6 +1539,19 @@ ValueId Lowerer::as_real(const Val& x) { return materialize(to_real(x)); }
 ValueId Lowerer::as_i1(const Val& x) {
   if (!x.scalar()) refuse("a condition must be a scalar");
   const ValueId v = materialize(x);
+  // A comparison's integer (compare: ToI32 of the I1) that was just made
+  // is its I1: x != 0 is the comparison itself.
+  if (x.is_int) {
+    const auto& ops = m_.region(b_.current_region()).ops;
+    if (!ops.empty()) {
+      const Op last = m_.op(ops.back());
+      if (last.kind == OpKind::Cast && (CastOp)last.sub == CastOp::ToI32 &&
+          last.n_out == 1 && m_.out(last, 0) == v &&
+          m_.type(m_.in(last, 0)).elem == Elem::I1 &&
+          m_.type(m_.in(last, 0)).size() == 1)
+        return m_.in(last, 0);
+    }
+  }
   const ValueId zero = x.is_int ? b_.constant_i32(0) : b_.constant(0.0);
   return b_.cmp(CmpOp::Ne, v, zero);
 }

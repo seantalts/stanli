@@ -310,8 +310,9 @@ ValueId Builder::cast(CastOp op, ValueId x) {
       return emit1(OpKind::Cast, (uint16_t)op, {x},
                    plain(t, Elem::F64, static_var_of({x})));
     case CastOp::ToI32:
+      // An I1 (0 or 1) is never NaN or out of range.
       return emit1(OpKind::Cast, (uint16_t)op, {x}, plain(t, Elem::I32, 0), 0,
-                   0, kMayThrow);
+                   0, t.elem == Elem::I1 ? 0 : kMayThrow);
     default:
       return emit1(OpKind::Cast, (uint16_t)op, {x}, plain(t, Elem::I1, 0));
   }

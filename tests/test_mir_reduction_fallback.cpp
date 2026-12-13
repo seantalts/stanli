@@ -1,5 +1,6 @@
-// MIR<double>/MIR<var> reductions, matrix algebra and discrete densities vs the
-// graph kernel table.
+// MIR reductions, matrix algebra and discrete densities vs the graph kernel
+// table; the discrete densities by the default tier's contract against
+// 60-digit values.
 #include <stanli/kernel_call.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
@@ -7,6 +8,7 @@
 
 #include <stan/math.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -151,10 +153,87 @@ double sum_r(const std::vector<double>& r) {
   return s;
 }
 
+// A value and its gradient over the real arguments' elements, in order, to
+// 60 digits (mpmath at mp.dps = 60, differentiating each element's closed form
+// at the same binary inputs).
+struct Truth {
+  const char* name;
+  double lp;
+  std::vector<double> grad;
+};
+const std::vector<Truth> kTruth = {
+    {"bernoulli_lpmf",
+     -2.428148315969391555249393,
+     {-1.428571428571428548770959, 1.666666666666666728345724,
+      1.428571428571428662059022, -1.666666666666666728345724, 2.0}},
+    {"bernoulli_logit_lpmf",
+     -3.017092472031114346522167,
+     {-0.5498339973124779113071385, 0.6224593312018545646389006,
+      0.2497398944048823791482348, -0.4255574831883410155619612,
+      0.3318122278318339033152411}},
+    {"poisson_lpmf",
+     -9.847484484290574720412373,
+     {-1.0, 3.0, -0.5, 2.749999999999999791833183, -1.0}},
+    {"poisson_log_lpmf",
+     -7.664775642929616515490639,
+     {-1.105170918075647630946639, 1.181269246922018150419802,
+      -0.349858807576003088997301, 1.948728903623975957384619,
+      -0.9048374180359595681413924}},
+    {"neg_binomial_2_lpmf",
+     -8.393082432742638242310968,
+     {-0.6451612903225806266768279, 1.266233766233766382913247, -0.3,
+      1.228070175438596433592608, -0.6578947368421052554693696,
+      -0.08341622125373590782168541, 0.09276532350146995816457048,
+      0.02250770956734265012781924, 0.08621628926620172815375637,
+      -0.07660507170029028738066868}},
+    {"neg_binomial_2_log_lpmf",
+     -7.588123888644611696570964,
+     {-0.7583049061879775399988134, 0.6830997640945291858701382,
+      -0.3284798923026996832581579, 0.9000832500842400500659668,
+      -0.6167499068119972085873159, -0.09751727021936192707120729,
+      0.1392496324207644892938127, 0.03917990877930276700211913,
+      0.1888534231755223855230475, -0.03659171194314541638610729}},
+    {"binomial_lpmf",
+     -5.263607191846095179827618,
+     {0.4761904761904763591495298, -3.333333333333333456691447, 0.0,
+      -0.8333333333333331328763983, 5.494505494505495154387084}},
+    {"binomial_logit_lpmf",
+     -5.379860695746480842043512,
+     {-0.3504980080625662660785844, -1.049958374957879974967017,
+      -0.3947506404498080228157556, -0.1488850336233179688760776,
+      0.6248959373946999374175415}},
+};
+const Truth* truth_of(const std::string& name) {
+  for (const Truth& t : kTruth)
+    if (name == t.name) return &t;
+  return nullptr;
+}
+
+// The default tier's contract (tools/hp/contract.py, with A = 0): y passes
+// against the true value t when |y - t| <= max(20 U S, |c - t|), S =
+// max(|t|, floor), or when y is within 10 ULP of the reference c (the
+// kernel, standing in for CmdStan). The floor is 0 for a value and the
+// largest true gradient entry for a gradient entry.
+void expect_contract(const std::string& what, double got, double ref, double t,
+                     double floor) {
+  const double U = std::ldexp(1.0, -53);
+  const double S = std::max(std::fabs(t), floor);
+  const double err = std::fabs(got - t);
+  const uint64_t g = ordered(got), c = ordered(ref);
+  if (err <= std::max(20 * U * S, std::fabs(ref - t)) ||
+      (g > c ? g - c : c - g) <= 10)
+    return;
+  ++failures;
+  std::printf("FAIL %-40s got %.17g kernel %.17g true %.17g\n", what.c_str(),
+              got, ref, t);
+}
+
 // Runs MIR<double>/MIR<var> on name(args...) and compares value and gradient
-// against expected(vals), a generic (std::vector<Val<T>>&) -> Val<T> lambda.
+// against expected(vals), a generic (std::vector<Val<T>>&) -> Val<T> lambda:
+// within 2 ULP, or by the contract against kTruth where it holds the call.
 template <typename Expected>
 void check(const std::string& name, std::vector<Arg> args, Expected expected) {
+  const Truth* truth = truth_of(name);
   FunDef f;
   f.name = "rhs";
   Expr call;
@@ -184,7 +263,11 @@ void check(const std::string& name, std::vector<Arg> args, Expected expected) {
     Val<double> ref = expected(vals);
     MirInterp interp(defs, name + " double");
     auto out = interp.call(f, vals);
-    expect_close(name + " MIR", sum_r(out.r), sum_r(ref.r));
+    if (truth)
+      expect_contract(name + " MIR", sum_r(out.r), sum_r(ref.r), truth->lp,
+                      0.0);
+    else
+      expect_close(name + " MIR", sum_r(out.r), sum_r(ref.r));
   }
 }
 

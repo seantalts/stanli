@@ -38,8 +38,8 @@ struct exponential_lccdf_family {
     const double v8 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v11 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v8);
     if (v11 != 0.0) {
-      const double v22 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v22 != 0.0) {
+      const double v18 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v18 != 0.0) {
         reject_scalars(MessageError::Domain, {"exponential_lccdf: Random variable[", "] is ", ", but must be >= 0!"}, {true, false}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -55,9 +55,9 @@ struct exponential_lccdf_family {
     const double v11 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v8);
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v15);
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v15);
     (void)x;
-    return (v24 != 0.0);
+    return (v22 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -69,8 +69,8 @@ struct exponential_lccdf_family {
       const double v11 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v8);
       const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v15);
-      any |= ((v24 != 0.0)) ? 1 : 0;
+      const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v15);
+      any |= ((v22 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -80,10 +80,10 @@ struct exponential_lccdf_family {
     const double v11 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v8);
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v15);
-    if (v24 != 0.0) {
-      const double v35 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v35 != 0.0) {
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v15);
+    if (v22 != 0.0) {
+      const double v29 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v29 != 0.0) {
         reject_scalars(MessageError::Domain, {"exponential_lccdf: Inverse scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }

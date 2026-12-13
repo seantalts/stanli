@@ -1883,6 +1883,81 @@ int main(int argc, char** argv) {
           "stdlib density propto evaluates full source in MirInterp");
     check(c.r.size() == 1 && c.r[0] == 0.0,
           "stdlib density propto of data only is 0 in MirInterp");
+    // Vectorized scalar stdlib density/LPMF/CDF dispatch through stdlib_mir.inc
+    // including stanli_idx() 1-based indexing in check error messages.
+    DataMap::Entry yv;
+    yv.r = {0.1, -0.4, 1.2};
+    yv.dims = {3};
+    interp.env()["y_vec"] = yv;
+    DataMap::Entry sig_bad;
+    sig_bad.r = {1.0, -2.0, 1.0};
+    sig_bad.dims = {3};
+    interp.env()["sig_bad"] = sig_bad;
+    DataMap::Entry ybin;
+    ybin.is_int = true;
+    ybin.i = {0, 1, 1};
+    ybin.r = {0.0, 1.0, 1.0};
+    ybin.dims = {3};
+    interp.env()["y_bin"] = ybin;
+    DataMap::Entry alpha;
+    alpha.r = {-0.5, 0.25, 1.1};
+    alpha.dims = {3};
+    interp.env()["alpha_vec"] = alpha;
+
+    auto vec_var = [](std::string name, mir::UnsizedLeaf leaf,
+                      uint8_t depth = 0) {
+      mir::Expr e;
+      e.kind = mir::Expr::Var;
+      e.name = std::move(name);
+      e.unsized = {depth, leaf};
+      e.data_only = true;
+      return e;
+    };
+    const DataMap::Entry vn = interp.eval(
+        call("normal_lpdf",
+             {vec_var("y_vec", mir::UnsizedLeaf::Vector), real(0.2), real(1.5)},
+             false));
+    const Eigen::Vector3d y_eig(0.1, -0.4, 1.2);
+    const double want_vn = stan::math::normal_lpdf<false>(y_eig, 0.2, 1.5);
+    check(vn.r.size() == 1 && std::abs(vn.r[0] - want_vn) <= 1e-14,
+          "vectorized normal_lpdf via stdlib_mir.inc in MirInterp");
+
+    const DataMap::Entry vb =
+        interp.eval(call("bernoulli_logit_lpmf",
+                         {vec_var("y_bin", mir::UnsizedLeaf::Int, 1),
+                          vec_var("alpha_vec", mir::UnsizedLeaf::Vector)},
+                         false));
+    const std::vector<int> y_std = {0, 1, 1};
+    const Eigen::Vector3d a_eig(-0.5, 0.25, 1.1);
+    const double want_vb =
+        stan::math::bernoulli_logit_lpmf<false>(y_std, a_eig);
+    check(vb.r.size() == 1 && std::abs(vb.r[0] - want_vb) <= 1e-14,
+          "vectorized bernoulli_logit_lpmf via stdlib_mir.inc in MirInterp");
+
+    const DataMap::Entry vc =
+        interp.eval(call("std_normal_lcdf",
+                         {vec_var("y_vec", mir::UnsizedLeaf::Vector)}, false));
+    const double want_vc = stan::math::std_normal_lcdf(y_eig);
+    check(vc.r.size() == 1 && std::abs(vc.r[0] - want_vc) <= 1e-14,
+          "vectorized std_normal_lcdf via stdlib_mir.inc in MirInterp");
+
+    std::string vec_got, vec_want;
+    try {
+      interp.eval(call("normal_lpdf",
+                       {vec_var("y_vec", mir::UnsizedLeaf::Vector), real(0.2),
+                        vec_var("sig_bad", mir::UnsizedLeaf::Vector)},
+                       false));
+    } catch (const std::domain_error& e) {
+      vec_got = e.what();
+    }
+    try {
+      Eigen::Vector3d sb(1.0, -2.0, 1.0);
+      stan::math::normal_lpdf<false>(y_eig, 0.2, sb);
+    } catch (const std::domain_error& e) {
+      vec_want = e.what();
+    }
+    check(!vec_want.empty() && vec_got == vec_want,
+          "vectorized stdlib check stanli_idx() message: " + vec_got);
   }
 
   // rows()/cols() answer from the MIR type, not from the storage rank.

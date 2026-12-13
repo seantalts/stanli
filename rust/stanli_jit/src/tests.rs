@@ -772,7 +772,9 @@ impl Builder {
                     push_val(&mut p, y, 1);
                 }
                 op::TERNARY
-                    if s1(bo, 3) && bo.sub == ternary::FMA && (bo.aux & FMA_CONTRACTED) != 0 =>
+                    if s1(bo, 3)
+                        && bo.sub == ternary::FMA
+                        && ((bo.aux & FMA_CONTRACTED) != 0 || bo.aux == 0) =>
                 {
                     note_iv(0, 3);
                     push_val(&mut p, outp(bo, 0), 1);
@@ -6282,12 +6284,12 @@ fn for_block_chunk_reduce_outer_twosum_comp_overflow() {
     }
 }
 
-/// Codex R4 Must-Fix #2: Explicit non-contracted `Fma` (aux = 0) must be
-/// refused by `analyze_block_simd` consistently in BOTH top-level ops and pure
-/// `If` arms (including with `native_fma = false`), while contracted `Fma`
-/// (`FMA_CONTRACTED`) is accepted in both.
+/// Explicit non-contracted `Fma` (aux = 0) takes the block path at the top of
+/// a body when the target has a fused multiply-add, is refused in pure `If`
+/// arms, and without native FMA is refused everywhere (the scalar path refuses
+/// it too); contracted `Fma` (`FMA_CONTRACTED`) is accepted in both.
 #[test]
-fn for_block_explicit_fma_refused_without_contracted() {
+fn for_block_explicit_fma_needs_native_fma() {
     use crate::slr1_gen::{ternary, FMA_CONTRACTED, FOR_BLOCK, FOR_CHUNK_REDUCE};
     let n = 64usize;
     for &native_fma in &[false, true] {
@@ -6396,7 +6398,9 @@ fn for_block_explicit_fma_refused_without_contracted() {
                 let n_adj = b.functions[fwd as usize].n_adj;
                 let mut t2 = TestFrame::new(&b, n_adj, data, &table);
                 assert_eq!(t2.run(&j2, 0), 0);
-                let want: f64 = if contracted { 1.0 } else { 0.0 };
+                // An explicit fma at the top of the body takes the block path
+                // with the native instruction; in an If arm it is refused.
+                let want: f64 = if contracted || !in_if { 1.0 } else { 0.0 };
                 assert_eq!(
                     t2.f.lp.to_bits(),
                     want.to_bits(),

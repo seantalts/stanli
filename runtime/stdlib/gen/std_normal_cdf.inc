@@ -36,8 +36,8 @@ struct std_normal_cdf_family {
   [[gnu::always_inline]] static void check1(const double* x, double idx) {
     const double v6 = (x[0] != x[0]) ? 1.0 : 0.0;
     if (v6 != 0.0) {
-      const double v17 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v17 != 0.0) {
+      const double v13 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v13 != 0.0) {
         reject_scalars(MessageError::Domain, {"std_normal_cdf: Random variable[", "] is ", ", but must be not nan!"}, {true, false}, {false, false}, {idx, x[0]});
       } else {
       }

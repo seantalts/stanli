@@ -39,8 +39,8 @@ struct rayleigh_cdf_family {
     const double v8 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v11 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v8);
     if (v11 != 0.0) {
-      const double v22 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v22 != 0.0) {
+      const double v18 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v18 != 0.0) {
         reject_scalars(MessageError::Domain, {"rayleigh_cdf: Random variable[", "] is ", ", but must be >= 0!"}, {true, false}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -74,8 +74,8 @@ struct rayleigh_cdf_family {
     const double v8 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
     const double v11 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v8);
     if (v11 != 0.0) {
-      const double v22 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v22 != 0.0) {
+      const double v18 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v18 != 0.0) {
         reject_scalars(MessageError::Domain, {"rayleigh_cdf: Scale parameter[", "] is ", ", but must be positive!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }

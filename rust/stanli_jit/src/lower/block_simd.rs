@@ -410,6 +410,16 @@ impl<'a, 'b> Lower<'a, 'b> {
         if plan.has_cast_to_i32 && !self.native_round {
             return Ok(false);
         }
+        // An explicit fma() rounds once; without the instruction the block
+        // path has no exact lowering (the scalar path refuses it too).
+        if !self.native_fma
+            && self.m.regions[body as usize].ops.iter().any(|&boi| {
+                let bo = &self.m.ops[boi as usize];
+                bo.kind == op::TERNARY && bo.sub == TERNARY_FMA && bo.aux & FMA_CONTRACTED == 0
+            })
+        {
+            return Ok(false);
+        }
         let chunk_reduce = (o.law & FOR_CHUNK_REDUCE) != 0;
         if !plan.has_block_callout
             && !plan.has_indirect_extract
@@ -2193,26 +2203,75 @@ impl<'a, 'b> Lower<'a, 'b> {
         let o = &self.m.ops[oi as usize];
         match o.kind {
             op::CONST | op::YIELD | op::TARGET_ADD => true,
-            op::UNARY => block_callout::unary_fn_id(o.sub).is_none(),
-            op::BINARY => block_callout::binary_fn_id(o.sub).is_none(),
+            op::UNARY => matches!(
+                o.sub,
+                un::NEG | un::INEG | un::FABS | un::SQRT | un::SQUARE | un::INV | un::NOT
+            ),
+            op::BINARY => {
+                block_callout::binary_fn_id(o.sub).is_none() && !Self::binary_lane_call(o.sub)
+            }
             op::TERNARY | op::CMP | op::SELECT | op::ADJ_ZERO | op::ADJ_READ => true,
             op::CAST => o.sub != CAST_TO_I32,
             op::EXTRACT => plan.affine_iv.contains_key(&self.m.input(o, 1)),
             op::IF => o.n_out > 0,
             op::ADJ_ACCUM => match o.sub {
-                adj::WHOLE
-                | adj::ASSIGN
-                | adj::LP
-                | adj::SELECT_ROUTE
-                | adj::BINARY_RULE
-                | adj::TERNARY_RULE => true,
+                adj::WHOLE | adj::ASSIGN | adj::LP | adj::SELECT_ROUTE | adj::TERNARY_RULE => true,
+                adj::BINARY_RULE => !Self::binary_lane_call((o.aux & 0xFFFF) as u16),
                 adj::INDEX => plan.affine_iv.contains_key(&self.m.input(o, 2)),
-                adj::UNARY_RULE => {
-                    block_callout::adj_unary_slope_fn_id((o.aux & 0xFFFF) as u16).is_none()
-                }
+                adj::UNARY_RULE => matches!(
+                    (o.aux & 0xFFFF) as u16,
+                    un::NEG
+                        | un::EXP
+                        | un::LOG
+                        | un::LOG1P
+                        | un::LOG1M
+                        | un::SQRT
+                        | un::SQUARE
+                        | un::INV
+                        | un::FABS
+                        | un::FLOOR
+                        | un::CEIL
+                        | un::TRUNC
+                        | un::ROUND
+                        | un::INEG
+                        | un::NOT
+                        | un::IABS
+                ),
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    /// Binary ops that a block runs as one scalar call per lane, value and
+    /// pullback (`binary_lane_call_ok` in stanlir_block_plan.hpp).
+    fn binary_lane_call(sub: u16) -> bool {
+        matches!(
+            sub,
+            bin::LOG_SUM_EXP | bin::LOG_DIFF_EXP | bin::MULTIPLY_LOG
+        )
+    }
+
+    /// One lane of a unary op that has no BLOCK_* callout: the call that the
+    /// scalar path (`ops.rs`) makes, so the block gives the scalar bits.
+    fn lane_unary_call(&mut self, sub: u16, aux: u32, xs: Value) -> Value {
+        let fid = match sub {
+            un::SIN => Some(fns::SIN),
+            un::COS => Some(fns::COS),
+            un::TAN => Some(fns::TAN),
+            un::TANH => Some(fns::TANH),
+            un::ATAN => Some(fns::ATAN),
+            un::ERF => Some(fns::ERF),
+            un::ERFC => Some(fns::ERFC),
+            un::EXPM1 => Some(fns::EXPM1),
+            _ => None,
+        };
+        match fid {
+            Some(f) => self.call_un(f, xs),
+            None => {
+                let code = sub as i64 | ((aux as i64 & 0xFFFF) << 16);
+                self.call_value(fns::UNARY_VALUE, code, &[xs])
+            }
         }
     }
 
@@ -2658,22 +2717,47 @@ impl<'a, 'b> Lower<'a, 'b> {
                 } else {
                     let src_ptr =
                         self.block_simd_materialize(x, plan, val_slots, scratch_a, block_n)?;
-                    let fid = block_callout::unary_fn_id(o.sub)
-                        .expect("block SIMD unary barrier must be in block_callout registry");
-                    let f = self.fn_ptr(fid);
-                    let nb = self.b.ins().iconst(I32, block_n);
-                    self.b
-                        .ins()
-                        .call_indirect(self.sigs.block_un, f, &[src_ptr, dst_ptr, nb]);
+                    if let Some(fid) = block_callout::unary_fn_id(o.sub) {
+                        let f = self.fn_ptr(fid);
+                        let nb = self.b.ins().iconst(I32, block_n);
+                        self.b
+                            .ins()
+                            .call_indirect(self.sigs.block_un, f, &[src_ptr, dst_ptr, nb]);
+                    } else {
+                        // No vector form: the scalar call, lane by lane.
+                        let (sub, aux) = (o.sub, o.aux);
+                        self.step_loop(n512, 8, &mut |l, boff| {
+                            let Ix::D(boff) = boff else { unreachable!() };
+                            let sp = l.b.ins().iadd(src_ptr, boff);
+                            let xs = l.b.ins().load(F64, mem().with_aligned(true), sp, 0);
+                            let ys = l.lane_unary_call(sub, aux, xs);
+                            let dp = l.b.ins().iadd(dst_ptr, boff);
+                            l.b.ins().store(mem().with_aligned(true), ys, dp, 0);
+                            Ok(())
+                        })?;
+                    }
                 }
             }
             op::BINARY => {
-                let fid = block_callout::binary_fn_id(o.sub)
-                    .expect("block SIMD binary barrier must be in block_callout registry");
                 let a = self.m.input(&o, 0);
                 let b = self.m.input(&o, 1);
                 let y = self.m.output(&o, 0);
                 let dst_ptr = self.b.ins().stack_addr(PTR, val_slots[&y], 0);
+                let Some(fid) = block_callout::binary_fn_id(o.sub) else {
+                    // No vector form: the scalar path's call, lane by lane.
+                    debug_assert!(Self::binary_lane_call(o.sub));
+                    let sub = o.sub;
+                    self.step_loop(n512, 8, &mut |l, boff| {
+                        let Ix::D(boff) = boff else { unreachable!() };
+                        let xs = l.block_simd_load_scalar(a, boff, plan, val_slots);
+                        let zs = l.block_simd_load_scalar(b, boff, plan, val_slots);
+                        let ys = l.call_value(fns::BINARY_VALUE, sub as i64, &[xs, zs]);
+                        let dp = l.b.ins().iadd(dst_ptr, boff);
+                        l.b.ins().store(mem().with_aligned(true), ys, dp, 0);
+                        Ok(())
+                    })?;
+                    return Ok(());
+                };
                 let pa = self.block_simd_materialize(a, plan, val_slots, scratch_a, block_n)?;
                 let pb = self.block_simd_materialize(b, plan, val_slots, scratch_b, block_n)?;
                 let f = self.fn_ptr(fid);
@@ -2894,6 +2978,66 @@ impl<'a, 'b> Lower<'a, 'b> {
                     })?;
                 }
             }
+            op::ADJ_ACCUM if o.sub == adj::BINARY_RULE => {
+                // A lane-call op's pullback: the scalar path's
+                // binary_pullback (ad.rs), lane by lane, on the cells (an
+                // inactive side reads and drops zero).
+                let bop = (o.aux & 0xFFFF) as u16;
+                debug_assert!(Self::binary_lane_call(bop));
+                let act_a = (o.aux >> 16) & 1 != 0;
+                let act_b = (o.aux >> 17) & 1 != 0;
+                let (a, b, y, seed) = (
+                    self.m.input(&o, 2),
+                    self.m.input(&o, 3),
+                    self.m.input(&o, 4),
+                    self.m.input(&o, 5),
+                );
+                let cpa = act_a.then(|| {
+                    let d = self.m.input(&o, 0);
+                    self.block_simd_cell_ptr(oi, 0, d, cell_slots, shadow_slots, shadow_idx)
+                });
+                let cpb = act_b.then(|| {
+                    let d = self.m.input(&o, 1);
+                    self.block_simd_cell_ptr(oi, 1, d, cell_slots, shadow_slots, shadow_idx)
+                });
+                let law = o.law;
+                self.step_loop(n512, 8, &mut |l, boff| {
+                    let Ix::D(boff) = boff else { unreachable!() };
+                    let av = l.block_simd_load_scalar(a, boff, plan, val_slots);
+                    let bv = l.block_simd_load_scalar(b, boff, plan, val_slots);
+                    let yv = l.block_simd_load_scalar(y, boff, plan, val_slots);
+                    let t = l.block_simd_load_scalar(seed, boff, plan, val_slots);
+                    let slot = l.tmp_slot();
+                    let zero = l.fconst(0.0);
+                    let pa = cpa.map(|c| l.b.ins().iadd(c, boff));
+                    let pb = cpb.map(|c| l.b.ins().iadd(c, boff));
+                    let ra = match pa {
+                        Some(p) => l.b.ins().load(F64, mem().with_aligned(true), p, 0),
+                        None => zero,
+                    };
+                    let rb = match pb {
+                        Some(p) => l.b.ins().load(F64, mem().with_aligned(true), p, 0),
+                        None => zero,
+                    };
+                    l.b.ins().stack_store(PTR, ra, slot, 0);
+                    l.b.ins().stack_store(PTR, rb, slot, 8);
+                    let adjp = l.b.ins().stack_addr(PTR, slot, 0);
+                    let f = l.fn_ptr(fns::BINARY_PULLBACK);
+                    let k = l.b.ins().iconst(I32, bop as i64);
+                    let lw = l.b.ins().iconst(I32, law as i64);
+                    l.b.ins()
+                        .call_indirect(l.sigs.binary_pb, f, &[k, lw, av, bv, yv, t, adjp]);
+                    if let Some(p) = pa {
+                        let x = l.b.ins().stack_load(PTR, F64, slot, 0);
+                        l.b.ins().store(mem().with_aligned(true), x, p, 0);
+                    }
+                    if let Some(p) = pb {
+                        let x = l.b.ins().stack_load(PTR, F64, slot, 8);
+                        l.b.ins().store(mem().with_aligned(true), x, p, 0);
+                    }
+                    Ok(())
+                })?;
+            }
             op::ADJ_ACCUM => {
                 debug_assert_eq!(o.sub, adj::UNARY_RULE);
                 let (dst, x, _y, seed) = (
@@ -2904,11 +3048,45 @@ impl<'a, 'b> Lower<'a, 'b> {
                 );
                 let uop = (o.aux & 0xFFFF) as u16;
                 let cp = self.block_simd_cell_ptr(oi, 0, dst, cell_slots, shadow_slots, shadow_idx);
+                let Some(fid) = block_callout::adj_unary_slope_fn_id(uop) else {
+                    // No slope callout: the scalar path's pullback (ad.rs),
+                    // lane by lane.
+                    let code = o.aux;
+                    let y = self.m.input(&o, 2);
+                    let via_runtime = Self::unary_rule_via_runtime(uop);
+                    self.step_loop(n512, 8, &mut |l, boff| {
+                        let Ix::D(boff) = boff else { unreachable!() };
+                        let xs = l.block_simd_load_scalar(x, boff, plan, val_slots);
+                        let ys = l.block_simd_load_scalar(y, boff, plan, val_slots);
+                        let ts = l.block_simd_load_scalar(seed, boff, plan, val_slots);
+                        let p = l.b.ins().iadd(cp, boff);
+                        let cur = l.b.ins().load(F64, mem().with_aligned(true), p, 0);
+                        let term = if via_runtime {
+                            None
+                        } else {
+                            l.unary_rule_term(uop, ts, xs, ys)
+                        };
+                        let next = match term {
+                            Some(v) => l.b.ins().fadd(cur, v),
+                            None => {
+                                let f = l.fn_ptr(fns::UNARY_PULLBACK);
+                                let k = l.b.ins().iconst(I32, code as i64);
+                                let call = l.b.ins().call_indirect(
+                                    l.sigs.unary_pb,
+                                    f,
+                                    &[k, xs, ys, ts, cur],
+                                );
+                                l.b.inst_results(call)[0]
+                            }
+                        };
+                        l.b.ins().store(mem().with_aligned(true), next, p, 0);
+                        Ok(())
+                    })?;
+                    return Ok(());
+                };
                 let src_ptr =
                     self.block_simd_materialize(x, plan, val_slots, scratch_b, block_n)?;
                 let slope_ptr = self.b.ins().stack_addr(PTR, scratch_a, 0);
-                let fid = block_callout::adj_unary_slope_fn_id(uop)
-                    .expect("block SIMD adj unary barrier must be in block_callout registry");
                 let f = self.fn_ptr(fid);
                 let nb = self.b.ins().iconst(I32, block_n);
                 self.b

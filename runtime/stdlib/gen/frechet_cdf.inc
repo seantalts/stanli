@@ -39,8 +39,8 @@ struct frechet_cdf_family {
     const double v9 = (x[0] > 0x0.0p+0) ? 1.0 : 0.0;
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     if (v12 != 0.0) {
-      const double v23 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v23 != 0.0) {
+      const double v19 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v19 != 0.0) {
         reject_scalars(MessageError::Domain, {"frechet_cdf: Random variable[", "] is ", ", but must be positive!"}, {true, false}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -56,9 +56,9 @@ struct frechet_cdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v25 != 0.0);
+    return (v23 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -70,8 +70,8 @@ struct frechet_cdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v25 != 0.0)) ? 1 : 0;
+      const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v23 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -81,10 +81,10 @@ struct frechet_cdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v25 != 0.0) {
-      const double v36 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v36 != 0.0) {
+    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v23 != 0.0) {
+      const double v30 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v30 != 0.0) {
         reject_scalars(MessageError::Domain, {"frechet_cdf: Shape parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -100,9 +100,9 @@ struct frechet_cdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v25 != 0.0);
+    return (v23 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -114,8 +114,8 @@ struct frechet_cdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v25 != 0.0)) ? 1 : 0;
+      const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v23 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -125,10 +125,10 @@ struct frechet_cdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v25 != 0.0) {
-      const double v36 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v36 != 0.0) {
+    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v23 != 0.0) {
+      const double v30 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v30 != 0.0) {
         reject_scalars(MessageError::Domain, {"frechet_cdf: Scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }
@@ -185,61 +185,61 @@ struct frechet_cdf_family {
     (void)act;
     const double v7 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[0]);
     const double v9 = (v7 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v24 = (v9 != 0.0) ? 0x1.0000000000000p+0 : x[0];
-    const double v25 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
-    const double v26 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v24);
-    const double v27 = ir::binary_value_of<(ir::BinaryOp)1>(v25, v26);
-    const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(x[1], v27);
-    const double v29 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v27);
-    const double v31 = (v29 < 0x1.6200000000000p+9) ? 1.0 : 0.0;
-    const double v40 = (v28 < 0x1.acccccccccccdp+2) ? 1.0 : 0.0;
-    const double v47 = (v40 != 0.0) ? 0x1.0000000000000p+0 : 0x0.0p+0;
-    const double v55 = (v31 != 0.0) ? v47 : 0x0.0p+0;
-    const double v57 = (v55 != 0x0.0p+0) ? 1.0 : 0.0;
-    const double v63 = (v57 != 0.0) ? x[2] : 0x1.0000000000000p+0;
-    const double v71 = (v57 != 0.0) ? v24 : 0x1.0000000000000p+0;
-    const double v72 = ir::binary_value_of<(ir::BinaryOp)3>(v63, v71);
-    const double v73 = ir::binary_value_of<(ir::BinaryOp)4>(v72, x[1]);
-    const double v81 = (v40 != 0.0) ? v28 : 0x1.acccccccccccdp+2;
-    const double v82 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v81);
-    const double v89 = (v57 != 0.0) ? v73 : v82;
-    const double v90 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v89);
-    const double v91 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v90);
-    const double v99 = (v9 != 0.0) ? 0x1.0000000000000p+0 : v91;
+    const double v20 = (v9 != 0.0) ? 0x1.0000000000000p+0 : x[0];
+    const double v21 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
+    const double v22 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v20);
+    const double v23 = ir::binary_value_of<(ir::BinaryOp)1>(v21, v22);
+    const double v24 = ir::binary_value_of<(ir::BinaryOp)2>(x[1], v23);
+    const double v25 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v23);
+    const double v27 = (v25 < 0x1.6200000000000p+9) ? 1.0 : 0.0;
+    const double v34 = (v24 < 0x1.acccccccccccdp+2) ? 1.0 : 0.0;
+    const double v39 = (v34 != 0.0) ? 0x1.0000000000000p+0 : 0x0.0p+0;
+    const double v45 = (v27 != 0.0) ? v39 : 0x0.0p+0;
+    const double v47 = (v45 != 0x0.0p+0) ? 1.0 : 0.0;
+    const double v51 = (v47 != 0.0) ? x[2] : 0x1.0000000000000p+0;
+    const double v57 = (v47 != 0.0) ? v20 : 0x1.0000000000000p+0;
+    const double v58 = ir::binary_value_of<(ir::BinaryOp)3>(v51, v57);
+    const double v59 = ir::binary_value_of<(ir::BinaryOp)4>(v58, x[1]);
+    const double v65 = (v34 != 0.0) ? v24 : 0x1.acccccccccccdp+2;
+    const double v66 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v65);
+    const double v71 = (v47 != 0.0) ? v59 : v66;
+    const double v72 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v71);
+    const double v73 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v72);
+    const double v79 = (v9 != 0.0) ? 0x1.0000000000000p+0 : v73;
     if constexpr (kGrad) {
       double sink = 0.0;
-      double a72 = 0.0;
-      double a99 = 0.0;
-      a99 += 1.0;
-      const double v102 = (v9 != 0.0) ? 0x0.0p+0 : a99;
-      const double v103 = ir::binary_value_of<(ir::BinaryOp)2>(v102, v91);
+      double a58 = 0.0;
+      double a79 = 0.0;
+      a79 += 1.0;
+      const double v82 = (v9 != 0.0) ? 0x0.0p+0 : a79;
+      const double v83 = ir::binary_value_of<(ir::BinaryOp)2>(v82, v73);
+      const double v84 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v83);
+      const double v86 = (v47 != 0.0) ? v84 : 0x0.0p+0;
+      const double v88 = (v47 != 0.0) ? 0x0.0p+0 : v84;
+      const double v89 = ir::binary_value_of<(ir::BinaryOp)2>(v88, v66);
+      const double v91 = (v34 != 0.0) ? v89 : 0x0.0p+0;
+      ir::binary_pullback_of<(ir::BinaryOp)4>(0, v58, x[1], v59, v86, a58, g[1]);
+      const double v93 = ir::binary_value_of<(ir::BinaryOp)3>(a58, v57);
+      const double v94 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v58);
+      const double v96 = (v58 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v97 = (v96 != 0.0) ? a58 : v93;
+      const double v98 = ir::binary_value_of<(ir::BinaryOp)2>(v94, v97);
+      const double v100 = (v47 != 0.0) ? v98 : 0x0.0p+0;
+      const double v102 = (v47 != 0.0) ? v93 : 0x0.0p+0;
+      const double v103 = ir::binary_value_of<(ir::BinaryOp)2>(v91, x[1]);
+      ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[1], v23, v24, v91, g[1], sink);
       const double v104 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v103);
-      const double v106 = (v57 != 0.0) ? v104 : 0x0.0p+0;
-      const double v108 = (v57 != 0.0) ? 0x0.0p+0 : v104;
-      const double v109 = ir::binary_value_of<(ir::BinaryOp)2>(v108, v82);
-      const double v111 = (v40 != 0.0) ? v109 : 0x0.0p+0;
-      ir::binary_pullback_of<(ir::BinaryOp)4>(0, v72, x[1], v73, v106, a72, g[1]);
-      const double v113 = ir::binary_value_of<(ir::BinaryOp)3>(a72, v71);
-      const double v114 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v72);
-      const double v116 = (v72 == 0x0.0p+0) ? 1.0 : 0.0;
-      const double v117 = (v116 != 0.0) ? a72 : v113;
-      const double v118 = ir::binary_value_of<(ir::BinaryOp)2>(v114, v117);
-      const double v120 = (v57 != 0.0) ? v118 : 0x0.0p+0;
-      const double v122 = (v57 != 0.0) ? v113 : 0x0.0p+0;
-      const double v123 = ir::binary_value_of<(ir::BinaryOp)2>(v111, x[1]);
-      ir::binary_pullback_of<(ir::BinaryOp)2>(0, x[1], v27, v28, v111, g[1], sink);
-      const double v124 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v123);
-      const double v125 = ir::binary_value_of<(ir::BinaryOp)3>(v124, v24);
-      const double v126 = ir::binary_value_of<(ir::BinaryOp)0>(v120, v125);
-      const double v127 = ir::binary_value_of<(ir::BinaryOp)3>(v123, x[2]);
-      const double v128 = ir::binary_value_of<(ir::BinaryOp)0>(v122, v127);
-      const double v130 = (v9 != 0.0) ? 0x0.0p+0 : v126;
-      g[2] += v128;
-      g[0] += v130;
+      const double v105 = ir::binary_value_of<(ir::BinaryOp)3>(v104, v20);
+      const double v106 = ir::binary_value_of<(ir::BinaryOp)0>(v100, v105);
+      const double v107 = ir::binary_value_of<(ir::BinaryOp)3>(v103, x[2]);
+      const double v108 = ir::binary_value_of<(ir::BinaryOp)0>(v102, v107);
+      const double v110 = (v9 != 0.0) ? 0x0.0p+0 : v106;
+      g[2] += v108;
+      g[0] += v110;
     } else {
       (void)g;
     }
-    return v99;
+    return v79;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -249,91 +249,91 @@ struct frechet_cdf_family {
     (void)gb;
     (void)act;
     alignas(64) double v9[kB];
+    alignas(64) double v20[kB];
+    alignas(64) double v21[kB];
+    alignas(64) double v22[kB];
+    alignas(64) double v23[kB];
     alignas(64) double v24[kB];
-    alignas(64) double v25[kB];
-    alignas(64) double v26[kB];
-    alignas(64) double v27[kB];
-    alignas(64) double v28[kB];
-    alignas(64) double v40[kB];
+    alignas(64) double v34[kB];
+    alignas(64) double v47[kB];
     alignas(64) double v57[kB];
-    alignas(64) double v71[kB];
+    alignas(64) double v58[kB];
+    alignas(64) double v59[kB];
+    alignas(64) double v65[kB];
+    alignas(64) double v66[kB];
     alignas(64) double v72[kB];
     alignas(64) double v73[kB];
-    alignas(64) double v81[kB];
-    alignas(64) double v82[kB];
-    alignas(64) double v90[kB];
-    alignas(64) double v91[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v7 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[0][i]);
       v9[i] = (v7 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      v24[i] = (v9[i] != 0.0) ? 0x1.0000000000000p+0 : xb[0][i];
+      v20[i] = (v9[i] != 0.0) ? 0x1.0000000000000p+0 : xb[0][i];
     }
-    block_log(xb[2], v25, nb);
-    block_log(v24, v26, nb);
+    block_log(xb[2], v21, nb);
+    block_log(v20, v22, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v27[i] = ir::binary_value_of<(ir::BinaryOp)1>(v25[i], v26[i]);
-      v28[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[1][i], v27[i]);
-      const double v29 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v27[i]);
-      const double v31 = (v29 < 0x1.6200000000000p+9) ? 1.0 : 0.0;
-      v40[i] = (v28[i] < 0x1.acccccccccccdp+2) ? 1.0 : 0.0;
-      const double v47 = (v40[i] != 0.0) ? 0x1.0000000000000p+0 : 0x0.0p+0;
-      const double v55 = (v31 != 0.0) ? v47 : 0x0.0p+0;
-      v57[i] = (v55 != 0x0.0p+0) ? 1.0 : 0.0;
-      const double v63 = (v57[i] != 0.0) ? xb[2][i] : 0x1.0000000000000p+0;
-      v71[i] = (v57[i] != 0.0) ? v24[i] : 0x1.0000000000000p+0;
-      v72[i] = ir::binary_value_of<(ir::BinaryOp)3>(v63, v71[i]);
+      v23[i] = ir::binary_value_of<(ir::BinaryOp)1>(v21[i], v22[i]);
+      v24[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[1][i], v23[i]);
+      const double v25 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v23[i]);
+      const double v27 = (v25 < 0x1.6200000000000p+9) ? 1.0 : 0.0;
+      v34[i] = (v24[i] < 0x1.acccccccccccdp+2) ? 1.0 : 0.0;
+      const double v39 = (v34[i] != 0.0) ? 0x1.0000000000000p+0 : 0x0.0p+0;
+      const double v45 = (v27 != 0.0) ? v39 : 0x0.0p+0;
+      v47[i] = (v45 != 0x0.0p+0) ? 1.0 : 0.0;
+      const double v51 = (v47[i] != 0.0) ? xb[2][i] : 0x1.0000000000000p+0;
+      v57[i] = (v47[i] != 0.0) ? v20[i] : 0x1.0000000000000p+0;
+      v58[i] = ir::binary_value_of<(ir::BinaryOp)3>(v51, v57[i]);
     }
-    block_pow(v72, xb[1], v73, nb);
+    block_pow(v58, xb[1], v59, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v81[i] = (v40[i] != 0.0) ? v28[i] : 0x1.acccccccccccdp+2;
+      v65[i] = (v34[i] != 0.0) ? v24[i] : 0x1.acccccccccccdp+2;
     }
-    block_exp(v81, v82, nb);
+    block_exp(v65, v66, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v89 = (v57[i] != 0.0) ? v73[i] : v82[i];
-      v90[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v89);
+      const double v71 = (v47[i] != 0.0) ? v59[i] : v66[i];
+      v72[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v71);
     }
-    block_exp(v90, v91, nb);
+    block_exp(v72, v73, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v99 = (v9[i] != 0.0) ? 0x1.0000000000000p+0 : v91[i];
-      lpb[i] = v99;
+      const double v79 = (v9[i] != 0.0) ? 0x1.0000000000000p+0 : v73[i];
+      lpb[i] = v79;
     }
     if constexpr (kGrad) {
       for (int i = 0; i < nb; ++i) {
         double g[kArgs] = {};
         double sink = 0.0;
-        double a72 = 0.0;
-        double a99 = 0.0;
-        a99 += 1.0;
-        const double v102 = (v9[i] != 0.0) ? 0x0.0p+0 : a99;
-        const double v103 = ir::binary_value_of<(ir::BinaryOp)2>(v102, v91[i]);
+        double a58 = 0.0;
+        double a79 = 0.0;
+        a79 += 1.0;
+        const double v82 = (v9[i] != 0.0) ? 0x0.0p+0 : a79;
+        const double v83 = ir::binary_value_of<(ir::BinaryOp)2>(v82, v73[i]);
+        const double v84 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v83);
+        const double v86 = (v47[i] != 0.0) ? v84 : 0x0.0p+0;
+        const double v88 = (v47[i] != 0.0) ? 0x0.0p+0 : v84;
+        const double v89 = ir::binary_value_of<(ir::BinaryOp)2>(v88, v66[i]);
+        const double v91 = (v34[i] != 0.0) ? v89 : 0x0.0p+0;
+        ir::binary_pullback_of<(ir::BinaryOp)4>(0, v58[i], xb[1][i], v59[i], v86, a58, g[1]);
+        const double v93 = ir::binary_value_of<(ir::BinaryOp)3>(a58, v57[i]);
+        const double v94 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v58[i]);
+        const double v96 = (v58[i] == 0x0.0p+0) ? 1.0 : 0.0;
+        const double v97 = (v96 != 0.0) ? a58 : v93;
+        const double v98 = ir::binary_value_of<(ir::BinaryOp)2>(v94, v97);
+        const double v100 = (v47[i] != 0.0) ? v98 : 0x0.0p+0;
+        const double v102 = (v47[i] != 0.0) ? v93 : 0x0.0p+0;
+        const double v103 = ir::binary_value_of<(ir::BinaryOp)2>(v91, xb[1][i]);
+        ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], v23[i], v24[i], v91, g[1], sink);
         const double v104 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v103);
-        const double v106 = (v57[i] != 0.0) ? v104 : 0x0.0p+0;
-        const double v108 = (v57[i] != 0.0) ? 0x0.0p+0 : v104;
-        const double v109 = ir::binary_value_of<(ir::BinaryOp)2>(v108, v82[i]);
-        const double v111 = (v40[i] != 0.0) ? v109 : 0x0.0p+0;
-        ir::binary_pullback_of<(ir::BinaryOp)4>(0, v72[i], xb[1][i], v73[i], v106, a72, g[1]);
-        const double v113 = ir::binary_value_of<(ir::BinaryOp)3>(a72, v71[i]);
-        const double v114 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v72[i]);
-        const double v116 = (v72[i] == 0x0.0p+0) ? 1.0 : 0.0;
-        const double v117 = (v116 != 0.0) ? a72 : v113;
-        const double v118 = ir::binary_value_of<(ir::BinaryOp)2>(v114, v117);
-        const double v120 = (v57[i] != 0.0) ? v118 : 0x0.0p+0;
-        const double v122 = (v57[i] != 0.0) ? v113 : 0x0.0p+0;
-        const double v123 = ir::binary_value_of<(ir::BinaryOp)2>(v111, xb[1][i]);
-        ir::binary_pullback_of<(ir::BinaryOp)2>(0, xb[1][i], v27[i], v28[i], v111, g[1], sink);
-        const double v124 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v123);
-        const double v125 = ir::binary_value_of<(ir::BinaryOp)3>(v124, v24[i]);
-        const double v126 = ir::binary_value_of<(ir::BinaryOp)0>(v120, v125);
-        const double v127 = ir::binary_value_of<(ir::BinaryOp)3>(v123, xb[2][i]);
-        const double v128 = ir::binary_value_of<(ir::BinaryOp)0>(v122, v127);
-        const double v130 = (v9[i] != 0.0) ? 0x0.0p+0 : v126;
-        g[2] += v128;
-        g[0] += v130;
+        const double v105 = ir::binary_value_of<(ir::BinaryOp)3>(v104, v20[i]);
+        const double v106 = ir::binary_value_of<(ir::BinaryOp)0>(v100, v105);
+        const double v107 = ir::binary_value_of<(ir::BinaryOp)3>(v103, xb[2][i]);
+        const double v108 = ir::binary_value_of<(ir::BinaryOp)0>(v102, v107);
+        const double v110 = (v9[i] != 0.0) ? 0x0.0p+0 : v106;
+        g[2] += v108;
+        g[0] += v110;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

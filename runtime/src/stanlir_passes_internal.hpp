@@ -217,6 +217,16 @@ struct FnInfo {
   // value_facts, by value. AnalysisCache clears it for each pass, since a
   // pass may read other data.
   mutable std::unordered_map<uint32_t, ValueFacts> facts;
+  // The guards that prove_at reads, by op, built on its first call
+  // (guard_index in stanlir_passes.cpp); AnalysisCache clears it with facts.
+  // guard_kind: kGuardArm0Rejects / kGuardArm1Rejects for an If, kGuardOp
+  // for a For of checks or a kernel call, 0 for any other op. prev_guard:
+  // the position in the op's region of the last guard at or before it, or
+  // -1. guard_region_len: each region's length when indexed; a region that
+  // a pass has since changed is scanned op by op.
+  mutable std::vector<uint8_t> guard_kind;
+  mutable std::vector<int32_t> prev_guard;
+  mutable std::vector<uint32_t> guard_region_len;
 
   OpId def(ValueId v) const {
     return v.v < def_op.size() ? def_op[v.v] : OpId{};
