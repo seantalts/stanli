@@ -37,6 +37,11 @@ std::atomic<bool>& captured_pending() {
   return pending;
 }
 
+// Raw pointer (trivially destructible: zero thread_local destructor, safe on
+// MinGW/Windows TLS). Callers ensure the pointed-to MessageQueue outlives any
+// thread scope that installs it.
+thread_local MessageQueue* t_message_queue = nullptr;
+
 // Never destroyed: a JIT worker thread may print while the process exits.
 std::mutex& diagnostic_mutex() {
   static std::mutex* m = new std::mutex();
@@ -55,7 +60,37 @@ void set_message_sink(MessageSink s) {
   current_sink() = std::move(s);
 }
 
+void MessageQueue::append(const std::string& text) {
+  std::lock_guard<std::mutex> lock(mu_);
+  text_.append(text);
+  text_ += '\n';
+  pending_.store(true, std::memory_order_release);
+}
+
+std::string MessageQueue::take() {
+  if (!pending_.load(std::memory_order_acquire)) return {};
+  std::lock_guard<std::mutex> lock(mu_);
+  std::string out;
+  out.swap(text_);
+  pending_.store(false, std::memory_order_relaxed);
+  return out;
+}
+
+MessageQueue* current_thread_message_queue() noexcept {
+  return t_message_queue;
+}
+
+MessageQueue* set_thread_message_queue(MessageQueue* q) noexcept {
+  MessageQueue* prev = t_message_queue;
+  t_message_queue = q;
+  return prev;
+}
+
 void emit_message(const std::string& text) {
+  if (MessageQueue* q = t_message_queue) {
+    q->append(text);
+    return;
+  }
   std::lock_guard<std::mutex> lock(sink_mutex());
   if (current_sink()) {
     current_sink()(text.data(), text.size());

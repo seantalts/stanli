@@ -863,6 +863,205 @@ def test_show_messages_false_silences_notices_and_changes_no_draws():
             raise AssertionError(f"no TypeError for show_messages={bad!r}")
 
 
+def test_concurrent_threads_isolate_messages():
+    def make_model(tag):
+        code = (
+            "parameters { real mu; }\n"
+            f"model {{ print(\"{tag}_MODEL mu=\", mu); mu ~ std_normal(); }}\n"
+            f"generated quantities {{ print(\"{tag}_GQ mu=\", mu); }}\n"
+        )
+        return stanli.Model(stan_code=code)
+
+    m_a = make_model("THREAD_A")
+    m_b = make_model("THREAD_B")
+    m_c = make_model("THREAD_C")
+
+    class _ThreadLocalStdout:
+        def __init__(self, fallback):
+            self._fallback = fallback
+            self._lock = threading.Lock()
+            self._buffers = {}
+
+        def register(self, tid, buf):
+            with self._lock:
+                self._buffers[tid] = buf
+
+        def write(self, text):
+            tid = threading.get_ident()
+            with self._lock:
+                buf = self._buffers.get(tid)
+            if buf is not None:
+                return buf.write(text)
+            return self._fallback.write(text)
+
+        def flush(self):
+            tid = threading.get_ident()
+            with self._lock:
+                buf = self._buffers.get(tid)
+            if buf is not None:
+                buf.flush()
+            else:
+                self._fallback.flush()
+
+    buf_a, buf_b, buf_c = io.StringIO(), io.StringIO(), io.StringIO()
+    errors = []
+    barrier = threading.Barrier(3)
+    proxy = _ThreadLocalStdout(sys.stdout)
+
+    def worker(model, buf, show, seed):
+        try:
+            proxy.register(threading.get_ident(), buf)
+            barrier.wait()
+            model.sample(chains=2, warmup=20, samples=10, refresh=0, seed=seed,
+                         parallel_chains=2, show_messages=show)
+        except BaseException as exc:
+            errors.append(exc)
+
+    old_stdout = sys.stdout
+    sys.stdout = proxy
+    try:
+        threads = [
+            threading.Thread(target=worker, args=(m_a, buf_a, True, 1)),
+            threading.Thread(target=worker, args=(m_b, buf_b, True, 2)),
+            threading.Thread(target=worker, args=(m_c, buf_c, False, 3)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        sys.stdout = old_stdout
+
+    assert not errors, errors
+    text_a = buf_a.getvalue()
+    text_b = buf_b.getvalue()
+    text_c = buf_c.getvalue()
+    assert "THREAD_A_MODEL" in text_a, text_a
+    assert sum(line.startswith("THREAD_A_GQ ") for line in text_a.splitlines()) == 20
+    assert "THREAD_B" not in text_a and "THREAD_C" not in text_a, text_a
+
+    assert "THREAD_B_MODEL" in text_b, text_b
+    assert sum(line.startswith("THREAD_B_GQ ") for line in text_b.splitlines()) == 20
+    assert "THREAD_A" not in text_b and "THREAD_C" not in text_b, text_b
+
+    assert text_c == "", text_c
+
+
+def test_concurrent_reduce_sum_threads_isolate_messages():
+    def make_rs_model(tag):
+        code = (
+            "functions {\n"
+            "  real psum(array[] real y, int start, int end, real mu) {\n"
+            f"    print(\"{tag}_RS \", start);\n"
+            "    return normal_lpdf(y | mu, 1);\n"
+            "  }\n"
+            "}\n"
+            "data { int<lower=1> N; array[N] real y; }\n"
+            "parameters { real mu; }\n"
+            "model {\n"
+            "  mu ~ std_normal();\n"
+            "  target += reduce_sum(psum, y, 2, mu);\n"
+            "}\n"
+        )
+        return stanli.Model(stan_code=code, data={"N": 8, "y": [0.1 * i for i in range(8)]}, threads_per_chain=2)
+
+    m_a = make_rs_model("RS_A")
+    m_b = make_rs_model("RS_B")
+    buf_a, buf_b = io.StringIO(), io.StringIO()
+    errors = []
+    barrier = threading.Barrier(2)
+
+    class _ThreadLocalStdout:
+        def __init__(self, fallback):
+            self._fallback = fallback
+            self._lock = threading.Lock()
+            self._buffers = {}
+
+        def register(self, tid, buf):
+            with self._lock:
+                self._buffers[tid] = buf
+
+        def write(self, text):
+            with self._lock:
+                buf = self._buffers.get(threading.get_ident())
+            return buf.write(text) if buf is not None else self._fallback.write(text)
+
+        def flush(self):
+            with self._lock:
+                buf = self._buffers.get(threading.get_ident())
+            if buf is not None:
+                buf.flush()
+            else:
+                self._fallback.flush()
+
+    proxy = _ThreadLocalStdout(sys.stdout)
+
+    def worker(model, buf, seed):
+        try:
+            proxy.register(threading.get_ident(), buf)
+            barrier.wait()
+            model.sample(chains=2, warmup=10, samples=10, refresh=0, seed=seed,
+                         parallel_chains=2, show_messages=True)
+        except BaseException as exc:
+            errors.append(exc)
+
+    old_stdout = sys.stdout
+    sys.stdout = proxy
+    try:
+        t1 = threading.Thread(target=worker, args=(m_a, buf_a, 11))
+        t2 = threading.Thread(target=worker, args=(m_b, buf_b, 22))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+    finally:
+        sys.stdout = old_stdout
+
+    assert not errors, errors
+    text_a, text_b = buf_a.getvalue(), buf_b.getvalue()
+    assert "RS_A_RS " in text_a and "RS_B_RS " not in text_a, text_a
+    assert "RS_B_RS " in text_b and "RS_A_RS " not in text_b, text_b
+
+
+def test_import_does_not_enable_global_capture_or_leak_bridgestan():
+    # Importing stanli and running Python models must not leave process-global
+    # message capture enabled, so BridgeStan or direct C API callers sharing
+    # libstanli do not silently accumulate into an unbounded global buffer.
+    m = stanli.Model(stan_code=PRINTING)
+    _capture_stdout(lambda: m.log_prob_grad(np.array([0.25])))
+    assert stanli._lib.stanli_take_messages() is None
+
+    # Direct raw C API call without a thread queue (as BridgeStan does):
+    # should write to stdout (redirected to devnull here), NOT accumulate in
+    # stanli_take_messages().
+    err = ctypes.create_string_buffer(4096)
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    saved_fd1 = os.dup(1)
+    try:
+        os.dup2(devnull, 1)
+        raw = stanli._lib.stanli_model_new_from_stan_named(
+            PRINTING.encode(), b"<bridgestan-sim>", b"{}", None, err, len(err))
+        assert raw, err.value.decode()
+        try:
+            q = np.array([0.5], dtype=np.float64)
+            grad = np.empty(1, dtype=np.float64)
+            lp = ctypes.c_double(0.0)
+            rc = stanli._lib.stanli_grad_err(
+                raw, q.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(lp),
+                grad.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                err, len(err))
+            assert rc == 0, err.value.decode()
+        finally:
+            stanli._lib.stanli_model_free(raw)
+    finally:
+        os.dup2(saved_fd1, 1)
+        os.close(saved_fd1)
+        os.close(devnull)
+
+    assert stanli._lib.stanli_take_messages() is None
+
+
 def test_sampling_warnings_are_automatic_and_shared():
     m = stanli.Model(stan_code=FUNNEL)
     fit, text = _capture_stdout(

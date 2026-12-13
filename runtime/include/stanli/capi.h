@@ -265,6 +265,26 @@ void stanli_string_free(char* p);
 void stanli_capture_messages(int enable);
 char* stanli_take_messages(void);
 
+/* Thread-scoped message queue for hosts that run independent calls on
+ * multiple threads or share this runtime with BridgeStan. When a queue is
+ * installed on the calling thread with stanli_set_thread_message_queue,
+ * every print() and sampler notice emitted by that thread -- and by any
+ * worker threads spawned during its call (multi-chain sampling, reduce_sum,
+ * parallel loops) -- is appended to that queue instead of the process-wide
+ * capture buffer, print callback, or stdout.
+ *
+ * stanli_set_thread_message_queue returns the previously installed queue
+ * (null when none) so callers can nest scopes and restore on exit. Pass
+ * null to uninstall. A queue must outlive every call that uses it (restore
+ * the previous queue before freeing). stanli_message_queue_take returns all
+ * queued lines since the last take, each followed by a newline, or null
+ * when empty; free the result with stanli_string_free. */
+typedef struct stanli_message_queue stanli_message_queue;
+stanli_message_queue* stanli_message_queue_new(void);
+void stanli_message_queue_free(stanli_message_queue* q);
+char* stanli_message_queue_take(stanli_message_queue* q);
+stanli_message_queue* stanli_set_thread_message_queue(stanli_message_queue* q);
+
 /* Identifies this runtime binary: source revision plus the build choices
  * that change what that source produces. Callers caching artifacts beside
  * a particular library (a compiled MIR, a manifest) key them on this and

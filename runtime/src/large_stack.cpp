@@ -1,4 +1,5 @@
 #include <stanli/large_stack.hpp>
+#include <stanli/message_sink.hpp>
 
 #include "x87_control.hpp"
 
@@ -73,6 +74,7 @@ struct Job {
   void* context;
   unsigned limit;
   detail::X87ControlWord fp;
+  MessageQueue* message_queue;
   std::exception_ptr error;
 };
 
@@ -81,6 +83,7 @@ void* run_job(void* p) {
   Job* job = static_cast<Job*>(p);
   job->fp.apply_to_this_thread();
   large_stack_limit = job->limit;
+  const ScopedThreadMessageQueue scoped_message_queue(job->message_queue);
   try {
     job->body(job->context);
   } catch (...) {
@@ -192,10 +195,13 @@ void run_on_large_stack(void (*body)(void*), void* context) {
   }
 #ifndef __EMSCRIPTEN__
   for (size_t bytes = kStackBytes; bytes >= size_t{64} << 20; bytes /= 4) {
-    Job job{body, context,
+    Job job{body,
+            context,
             static_cast<unsigned>(
                 std::min<size_t>(kMaxNesting, bytes / kBytesPerLevel)),
-            detail::X87ControlWord::of_this_thread(), nullptr};
+            detail::X87ControlWord::of_this_thread(),
+            current_thread_message_queue(),
+            nullptr};
     if (!run_on_new_thread(job, bytes)) continue;
     if (job.error) std::rethrow_exception(job.error);
     return;

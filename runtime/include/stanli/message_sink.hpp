@@ -21,8 +21,10 @@
 #ifndef STANLI_MESSAGE_SINK_HPP
 #define STANLI_MESSAGE_SINK_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <functional>
+#include <mutex>
 #include <string>
 
 namespace stanli {
@@ -45,6 +47,49 @@ void emit_message(const std::string& text);
 // the order it was emitted. An installed sink still takes precedence.
 void set_message_capture(bool on);
 std::string take_captured_messages();
+
+// Thread-scoped message queue for isolating concurrent callers sharing one
+// runtime process (e.g. concurrent Python handles or BridgeStan alongside
+// Python). When a queue is installed on the calling thread, emit_message
+// appends to it instead of the process-wide sink, capture buffer, or stdout.
+// Synchronous worker threads (multi-chain sampling, ParForTeam for reduce_sum
+// and parallel loops, large-stack trampoline, LowerWorker) inherit the
+// caller's pointer via ScopedThreadMessageQueue.
+class MessageQueue {
+ public:
+  MessageQueue() = default;
+  MessageQueue(const MessageQueue&) = delete;
+  MessageQueue& operator=(const MessageQueue&) = delete;
+
+  void append(const std::string& text);
+  std::string take();
+
+ private:
+  std::mutex mu_;
+  std::string text_;
+  std::atomic<bool> pending_{false};
+};
+
+// Returns the queue installed on the current thread, or nullptr.
+MessageQueue* current_thread_message_queue() noexcept;
+
+// Installs q on the current thread and returns the previously installed queue.
+// Pass nullptr to uninstall.
+MessageQueue* set_thread_message_queue(MessageQueue* q) noexcept;
+
+// RAII guard that installs q on the current thread and restores the previous
+// queue on scope exit.
+class ScopedThreadMessageQueue {
+ public:
+  explicit ScopedThreadMessageQueue(MessageQueue* q) noexcept
+      : prev_(set_thread_message_queue(q)) {}
+  ~ScopedThreadMessageQueue() { set_thread_message_queue(prev_); }
+  ScopedThreadMessageQueue(const ScopedThreadMessageQueue&) = delete;
+  ScopedThreadMessageQueue& operator=(const ScopedThreadMessageQueue&) = delete;
+
+ private:
+  MessageQueue* prev_;
+};
 
 // Install a sink for emit_diagnostic, or pass nullptr to restore the
 // stderr default.

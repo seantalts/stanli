@@ -412,6 +412,14 @@ def _load_lib():
     lib.stanli_capture_messages.argtypes = [ctypes.c_int]
     lib.stanli_take_messages.restype = ctypes.c_void_p
     lib.stanli_take_messages.argtypes = []
+    lib.stanli_message_queue_new.restype = ctypes.c_void_p
+    lib.stanli_message_queue_new.argtypes = []
+    lib.stanli_message_queue_free.restype = None
+    lib.stanli_message_queue_free.argtypes = [ctypes.c_void_p]
+    lib.stanli_message_queue_take.restype = ctypes.c_void_p
+    lib.stanli_message_queue_take.argtypes = [ctypes.c_void_p]
+    lib.stanli_set_thread_message_queue.restype = ctypes.c_void_p
+    lib.stanli_set_thread_message_queue.argtypes = [ctypes.c_void_p]
     lib.stanli_build_id.restype = ctypes.c_char_p
     lib.stanli_build_id.argtypes = []
     lib.stanli_warnings.restype = ctypes.c_char_p
@@ -541,15 +549,19 @@ def _load_lib():
 
 
 _lib = _load_lib()
-_lib.stanli_capture_messages(1)
+_thread_output = threading.local()
 
 
-def _flush_messages(show=True):
-    """Write the runtime's queued messages to the current sys.stdout.
+def _flush_messages(show=True, queue=None):
+    """Write the active thread's queued messages to the current sys.stdout.
 
     With show false the messages are taken and dropped.
     """
-    p = _lib.stanli_take_messages()
+    if queue is None:
+        queue = getattr(_thread_output, "queue", None)
+    if not queue:
+        return
+    p = _lib.stanli_message_queue_take(queue)
     if not p:
         return
     try:
@@ -565,20 +577,45 @@ def _flush_messages(show=True):
 
 
 class _native_output:
-    """Delivers the runtime's printed messages when a native call ends."""
+    """Routes a native call's printed messages to this thread's stdout.
+
+    Installs a thread-scoped message queue for the duration of the call so
+    concurrent Python handles and BridgeStan callers sharing this runtime
+    never steal, drop, or accumulate each other's messages.
+    """
 
     def __init__(self, show=True):
         self.show = show
+        self._queue = None
+        self._prev_native = None
+        self._prev_py = None
 
     def __enter__(self):
+        q = _lib.stanli_message_queue_new()
+        if not q:
+            raise MemoryError("failed to allocate stanli message queue")
+        self._queue = q
+        self._prev_native = _lib.stanli_set_thread_message_queue(q)
+        self._prev_py = getattr(_thread_output, "queue", None)
+        _thread_output.queue = q
         return self
 
     def __exit__(self, exc_type, *_rest):
+        q = self._queue
+        self._queue = None
         try:
-            _flush_messages(self.show)
-        except Exception:
-            if exc_type is None:
-                raise
+            _lib.stanli_set_thread_message_queue(self._prev_native)
+            _thread_output.queue = self._prev_py
+            self._prev_native = None
+            self._prev_py = None
+            try:
+                _flush_messages(self.show, q)
+            except Exception:
+                if exc_type is None:
+                    raise
+        finally:
+            if q:
+                _lib.stanli_message_queue_free(q)
         return False
 
 # The column names are the ABI's, not ours; the R bridge reads the same

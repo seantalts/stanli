@@ -575,8 +575,10 @@ std::vector<ChainResult> run_nuts_chains(
   std::condition_variable progress_ready;
   std::deque<ProgressEvent> progress_events;
   int live_workers = threads;
+  MessageQueue* const parent_message_queue = current_thread_message_queue();
   for (int t = 0; t < threads; ++t)
     pool.emplace_back([&] {
+      const ScopedThreadMessageQueue scoped_message_queue(parent_message_queue);
       // stan-math REQUIRES this. Under STAN_THREADS its autodiff stack
       // pointer is thread_local and starts null in every new thread;
       // constructing a ChainableStack is what allocates that thread's

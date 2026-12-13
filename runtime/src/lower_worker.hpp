@@ -3,6 +3,8 @@
 
 #include "x87_control.hpp"
 
+#include <stanli/message_sink.hpp>
+
 #include <stan/math/rev/core/chainablestack.hpp>
 
 #include <algorithm>
@@ -36,6 +38,7 @@ class LowerWorker {
   bool start(std::function<void()> body) {
     body_ = std::move(body);
     fp_ = detail::X87ControlWord::of_this_thread();
+    message_queue_ = current_thread_message_queue();
 #ifdef _WIN32
     thread_ = reinterpret_cast<HANDLE>(_beginthreadex(
         nullptr, static_cast<unsigned>(stack_bytes()), &LowerWorker::entry,
@@ -85,6 +88,7 @@ class LowerWorker {
 
   void run() {
     fp_.apply_to_this_thread();
+    const ScopedThreadMessageQueue scoped_message_queue(message_queue_);
     try {
       stan::math::ChainableStack autodiff_stack_of_this_thread;
       body_();
@@ -107,6 +111,7 @@ class LowerWorker {
 #endif
   std::function<void()> body_;
   detail::X87ControlWord fp_;
+  MessageQueue* message_queue_ = nullptr;
   std::exception_ptr error_;
   bool started_ = false;
 };
