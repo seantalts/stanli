@@ -5,7 +5,6 @@ or a bundled compiler executable as a subprocess where it is not), lowers it
 to an op graph in-process, and samples with NUTS. No C++ toolchain, no model
 compilation on this machine.
 """
-import base64
 import contextlib
 import ctypes
 import functools
@@ -422,6 +421,16 @@ def _load_lib():
     lib.stanli_set_thread_message_queue.argtypes = [ctypes.c_void_p]
     lib.stanli_build_id.restype = ctypes.c_char_p
     lib.stanli_build_id.argtypes = []
+    lib.stanli_bridgestan_data.restype = ctypes.c_void_p
+    lib.stanli_bridgestan_data.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_size_t]
+    model_bs_data = getattr(lib, "stanli_model_bridgestan_data", None)
+    if model_bs_data is not None:
+        model_bs_data.restype = ctypes.c_void_p
+        model_bs_data.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_char_p, ctypes.c_size_t]
     lib.stanli_warnings.restype = ctypes.c_char_p
     lib.stanli_warnings.argtypes = [ctypes.c_void_p]
     lib.stanli_transformed_data_rng.restype = ctypes.c_int
@@ -1203,35 +1212,37 @@ def bridgestan_data(stan_file=None, stan_code=None, mir=None, data=None,
     """
     mir, name = _resolve_program(stan_file, stan_code, mir, name, include_paths,
                                  model_only=True)
-    return _bridgestan_payload(mir, name, _data_to_json(data), None)
+    return _call_bridgestan_data(None, _data_to_json(data), mir, name,
+                                 is_whitened=False)
 
 
-def _bridgestan_payload(mir, name, data_json, whitening):
-    payload = json.loads(data_json)
-    if not isinstance(payload, dict):
-        raise ValueError("data must be a JSON object")
-    manifest = {"build_id": build_id(), "mir": mir, "name": name}
-    if whitening is not None:
-        manifest["whiten"] = _whitening_manifest(whitening)
-    payload["__stanli"] = manifest
-    return json.dumps(payload)
-
-
-def _whitening_manifest(whitening):
-    q_hat, perm, col_ptr, row_idx, values, lowrank = whitening
-
-    def pack(a, dtype):
-        raw = np.ascontiguousarray(a, dtype=dtype).tobytes()
-        return base64.b64encode(raw).decode("ascii")
-
-    out = {"q_hat": pack(q_hat, "<f8"), "perm": pack(perm, "<i8"),
-           "col_ptr": pack(col_ptr, "<i8"), "row_idx": pack(row_idx, "<i8"),
-           "values": pack(values, "<f8")}
-    if lowrank is not None:
-        c, b, w = lowrank
-        out.update(k=int(b.shape[1]), c=pack(c, "<f8"), b=pack(b, "<f8"),
-                   w=pack(w, "<f8"))
-    return out
+def _call_bridgestan_data(handle, data_json, mir, name, is_whitened=False):
+    for label, text in (("data", data_json), ("mir", mir), ("name", name)):
+        if "\x00" in text:
+            raise ValueError(f"{label} must not contain NUL bytes")
+    data_b = data_json.encode("utf-8")
+    mir_b = mir.encode("utf-8")
+    name_b = name.encode("utf-8")
+    err = ctypes.create_string_buffer(8192)
+    if handle is not None:
+        fn = getattr(_lib, "stanli_model_bridgestan_data", None)
+        if fn is not None:
+            p = fn(handle, data_b, mir_b, name_b, err, len(err))
+        elif is_whitened:
+            raise RuntimeError(
+                "this stanli runtime does not support bridgestan_data() on a "
+                "whitened model; upgrade or reinstall stanli")
+        else:
+            p = _lib.stanli_bridgestan_data(data_b, mir_b, name_b, err, len(err))
+    else:
+        p = _lib.stanli_bridgestan_data(data_b, mir_b, name_b, err, len(err))
+    if not p:
+        raise ValueError(err.value.decode("utf-8", "replace")
+                         or "bridgestan_data failed")
+    try:
+        return ctypes.cast(p, ctypes.c_char_p).value.decode("utf-8")
+    finally:
+        _lib.stanli_string_free(p)
 
 
 def bridgestan_model(stan_file=None, stan_code=None, mir=None, data=None,
@@ -2100,6 +2111,7 @@ class Model:
             raise ValueError(err.value.decode())
         return m
 
+    @_one_call_at_a_time
     def bridgestan_data(self, name=None):
         """The data argument that makes the runtime serve this model to BridgeStan.
 
@@ -2116,7 +2128,9 @@ class Model:
         if name is None:
             name = (pathlib.Path(self._label).stem if self._label
                     else "stanli_model")
-        return _bridgestan_payload(mir, name, data_json, self._whitening)
+        return _call_bridgestan_data(
+            self._handle, data_json, mir, name,
+            is_whitened=self._whitening is not None)
 
     def bridgestan_model(self, name=None, **kw):
         """A ``bridgestan.StanModel`` over ``bridgestan_data(name)``."""

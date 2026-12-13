@@ -299,6 +299,15 @@ const char* stanli_build_id(void);
 char* stanli_bridgestan_data(const char* data_json, const char* mir,
                              const char* name, char* err, size_t err_len);
 
+/* Like stanli_bridgestan_data, for an existing model: when m is a whitened
+ * model (stanli_model_whiten / stanli_model_whiten_lowrank), the "__stanli"
+ * manifest also carries a "whiten" object encoding the whitening transform
+ * (little-endian base64 arrays) so bs_model_construct reproduces the whitened
+ * model bitwise. Passing m == NULL behaves like stanli_bridgestan_data. */
+char* stanli_model_bridgestan_data(const stanli_model* m, const char* data_json,
+                                   const char* mir, const char* name, char* err,
+                                   size_t err_len);
+
 /* Always 1: every build reproduces CmdStan's lp__ exactly. Kept so callers
  * written against earlier builds keep linking. */
 int stanli_exact_lp(void);

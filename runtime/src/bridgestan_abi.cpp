@@ -310,6 +310,7 @@ std::shared_ptr<const WhitenSpec> read_whiten(
       throw std::runtime_error("whiten.k is not a non-negative integer");
     k = kit->value.GetInt64();
   }
+  const bool has_c = obj.FindMember("c") != obj.MemberEnd();
   const auto c = manifest_array<double>(obj, "c", k > 0);
   const auto b = manifest_array<double>(obj, "b", k > 0);
   const auto w = manifest_array<double>(obj, "w", k > 0);
@@ -317,6 +318,8 @@ std::shared_ptr<const WhitenSpec> read_whiten(
   if ((int64_t)perm.size() != n || (int64_t)col_ptr.size() != n + 1 ||
       row_idx.size() != values.size())
     throw std::runtime_error("whiten arrays disagree on the parameter count");
+  if (has_c && (int64_t)c.size() != n)
+    throw std::runtime_error("whiten low-rank arrays have the wrong sizes");
   if (k > 0) {
     const int64_t nk = checked_size(
         n, k, "the low-rank width k is too large for n parameters");
@@ -326,7 +329,7 @@ std::shared_ptr<const WhitenSpec> read_whiten(
   }
   return make_whiten_spec(
       q_hat.data(), n, perm.data(), col_ptr.data(), row_idx.data(),
-      values.data(), (int64_t)values.size(), k, k > 0 ? c.data() : nullptr,
+      values.data(), (int64_t)values.size(), k, has_c ? c.data() : nullptr,
       k > 0 ? b.data() : nullptr, k > 0 ? w.data() : nullptr);
 }
 

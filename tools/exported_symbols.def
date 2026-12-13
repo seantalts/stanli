@@ -41,6 +41,7 @@ EXPORTS
   stanli_function_call_values
   stanli_build_id
   stanli_bridgestan_data
+  stanli_model_bridgestan_data
   stanli_data_declarations_new
   stanli_parameter_declarations_new
   stanli_data_declarations_n

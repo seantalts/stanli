@@ -18,6 +18,7 @@ extern SEXP stanli_r_exact_lp(void);
 extern SEXP stanli_r_thread_safe(void);
 extern SEXP stanli_r_build_id(void);
 extern SEXP stanli_r_bridgestan_data(SEXP, SEXP, SEXP);
+extern SEXP stanli_r_model_bridgestan_data(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_n_unconstrained(SEXP);
 extern SEXP stanli_r_warnings(SEXP);
 extern SEXP stanli_r_transformed_data_rng(SEXP);
@@ -66,6 +67,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_r_thread_safe", (DL_FUNC)&stanli_r_thread_safe, 0},
     {"stanli_r_build_id", (DL_FUNC)&stanli_r_build_id, 0},
     {"stanli_r_bridgestan_data", (DL_FUNC)&stanli_r_bridgestan_data, 3},
+    {"stanli_r_model_bridgestan_data", (DL_FUNC)&stanli_r_model_bridgestan_data,
+     5},
     {"stanli_r_n_unconstrained", (DL_FUNC)&stanli_r_n_unconstrained, 1},
     {"stanli_r_warnings", (DL_FUNC)&stanli_r_warnings, 1},
     {"stanli_r_transformed_data_rng", (DL_FUNC)&stanli_r_transformed_data_rng,
