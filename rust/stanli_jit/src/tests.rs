@@ -1,6 +1,6 @@
 //! Differential tests of the lowering's loop optimizations.
 //!
-//! Opt level 0 lowers loops plainly: no peeled last iteration, no deferred
+//! Opt level 0 lowers loops plainly: no deferred
 //! Select arms and no loop copies chosen by constant checks. The runtime's
 //! conformance suite checks that lowering against the interpreter. These
 //! tests run the same modules at opt levels 0 and 2 and require the whole
@@ -2870,16 +2870,8 @@ fn kernel_calls_outside_loops_are_capped() {
     assert_eq!(rc, 0, "{msg}");
 }
 
-/// The body sizes of the loops that compiling `b` at opt level 2 peels.
-fn peeled(b: &Builder) -> Vec<usize> {
-    crate::lower::PEELED.with(|p| p.borrow_mut().clear());
-    let (rc, msg) = compile_status(b);
-    assert_eq!(rc, 0, "{msg}");
-    crate::lower::PEELED.with(|p| p.borrow().clone())
-}
-
-/// Peeling copies a loop's body, so only loops that nest no loop are
-/// peeled: a copy of an outer loop would copy the loops it nests. This
+/// Counted loops lower with a single loop body (no peeled last-iteration copy)
+/// and flush dirty promoted scalars once on the `trip > 0` exit block. This
 /// holds inside and outside light regions (a kernel call makes a loop not
 /// light). Every case computes the bits of the plain lowering.
 #[test]
@@ -2910,12 +2902,311 @@ fn only_loops_that_nest_no_loop_are_peeled() {
         });
         b.target_add(out[0]);
         b.entries[0] = fwd;
-        // The inner body: Extract, Mul, Add and Yield.
-        assert_eq!(peeled(&b), vec![4], "light {light}");
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        // Single copy of the inner loop body (one fmul, not two from peeling).
+        assert_eq!(
+            clif.matches("fmul ").count(),
+            1,
+            "light {light}: expected single loop body:\n{clif}"
+        );
         if light {
             let mut data = xs.to_vec();
             data.push((xs.len() - 1) as f64);
             same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+        }
+    }
+}
+
+/// `Select(cond, log1p_checked(x), log1p_checked(-x))` must NEVER be made lazy
+/// (both when `OP_FLAG_MAY_THROW` is set and when a raw SLR1 sets only
+/// `LOG1P_CHECKED`), so `opt_level = 2` matches `opt_level = 0` and throws
+/// when the untaken arm has `x < -1`.
+#[test]
+fn select_log1p_checked_throws_on_untaken_arm() {
+    use crate::slr1_gen::{LOG1P_CHECKED, OP_FLAG_MAY_THROW};
+    for with_flag in [true, false] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(4, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst(3.0);
+        let z = b.konst(0.0);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let cond = b.cmp(C_GT, xi, z);
+            let neg_xi = b.unary(U_NEG, xi);
+            let a = b.scalar();
+            b.emit(op::UNARY, U_LOG1P, 0, &[xi], &[a], 0, 0, LOG1P_CHECKED);
+            if with_flag {
+                b.ops.last_mut().unwrap().flags = OP_FLAG_MAY_THROW;
+            }
+            let bb = b.scalar();
+            b.emit(op::UNARY, U_LOG1P, 0, &[neg_xi], &[bb], 0, 0, LOG1P_CHECKED);
+            if with_flag {
+                b.ops.last_mut().unwrap().flags = OP_FLAG_MAY_THROW;
+            }
+            let s = b.select(cond, a, bb);
+            vec![b.binary(B_ADD, c[0], s)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+
+        // Valid inputs: |x| < 1 so both arms are in domain.
+        let ok_data = [0.25, -0.5, 0.75, -0.1];
+        assert_eq!(same_at_levels(&b, 0, &ok_data, &|_| {}, &[0]), vec![0]);
+
+        // Untaken arm out of domain: x[2] = 2.0 > 0, so cond is true and taken
+        // arm is log1p(2.0) (valid), while untaken arm is log1p(-2.0) (throws!).
+        let bad_data = [0.25, -0.5, 2.0, -0.1];
+        assert_eq!(same_at_levels(&b, 0, &bad_data, &|_| {}, &[0]), vec![1]);
+    }
+}
+
+/// Splits Cranelift text IR into `(block_name, trimmed_lines)` pairs.
+fn clif_block_lines(clif: &str) -> Vec<(String, Vec<&str>)> {
+    let mut blocks = Vec::new();
+    let mut cur: Option<(String, Vec<&str>)> = None;
+    for line in clif.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("block") && trimmed.contains(':') {
+            if let Some(prev) = cur.take() {
+                blocks.push(prev);
+            }
+            let name = trimmed.split(['(', ':']).next().unwrap().to_string();
+            cur = Some((name, Vec::new()));
+        } else if let Some((_, ref mut lines)) = cur {
+            lines.push(trimmed);
+        }
+    }
+    if let Some(prev) = cur {
+        blocks.push(prev);
+    }
+    blocks
+}
+
+/// Regression test for single-body post-loop dirty flush and decoupled
+/// `lazy_select` across:
+/// - `trip = 0, 1, 2, 10` (verifying `trip == 0` leaves memory untouched),
+/// - nested loops,
+/// - conditional `If`-arm writes (both arm-only and loop+arm written slots),
+/// - `>= 256`-op loop bodies (previously excluded by `PEEL_OPS = 256`).
+#[test]
+fn lazy_select_and_postloop_flush_without_peeling() {
+    // 1. Single loop with lazy_select, conditional If-arm writes, and escaping
+    //    scalar slots across trip = 0, 1, 2, 10.
+    {
+        let xs = [0.5, -1.25, 2.0, -0.75, 1.5, -0.25, 0.8, -1.1, 0.3, 1.2];
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let nb = b.arg(1, xs.len() as u32);
+        let lo = b.konst(0.0);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let one = b.konst(1.0);
+        let mut arm_only = 0u32;
+        let mut loop_and_arm = 0u32;
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let pos = b.cmp(C_GT, xi, z);
+            // Lazy select candidate: pure exp on each arm, non-escaping.
+            let neg_xi = b.unary(U_NEG, xi);
+            let ea = b.unary(U_EXP, xi);
+            let eb = b.unary(U_EXP, neg_xi);
+            let sel = b.select(pos, ea, eb);
+            // Escaping scalar written unconditionally in the loop body.
+            let uncond = b.binary(B_ADD, c[0], sel);
+            loop_and_arm = uncond;
+            // Conditional If-arm write to an escaping scalar.
+            let r = b.if_else(
+                pos,
+                1,
+                |b| {
+                    let t = b.binary(B_MUL, xi, xi);
+                    arm_only = t;
+                    vec![b.binary(B_ADD, t, one)]
+                },
+                |b| vec![b.binary(B_ADD, xi, one)],
+            );
+            vec![b.binary(B_ADD, uncond, r[0])]
+        });
+        b.target_add(out[0]);
+        // Second function reads `arm_only` and `loop_and_arm` so neither is
+        // loop-local and both must be flushed to `vals`.
+        let second = b.begin_function();
+        b.target_add(arm_only);
+        b.target_add(loop_and_arm);
+        b.entries[0] = fwd;
+        b.entries[1] = second;
+
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        // Only one copy of the loop body (two exp callouts total: one per arm
+        // of the single lazy_select, NOT four from peeling).
+        let exp_calls = clif_block_lines(&clif)
+            .iter()
+            .filter(|(name, _)| !name.contains("cold"))
+            .flat_map(|(_, lines)| lines.iter())
+            .filter(|l| l.contains("call_indirect sig0,"))
+            .count();
+        assert_eq!(
+            exp_calls, 2,
+            "expected 2 exp callouts (single lazy_select body):\n{clif}"
+        );
+
+        let table = callouts();
+        let j2 = jit(&slr, 2);
+        for trip in [0i64, 1, 2, 10] {
+            let mut data = xs.to_vec();
+            data.push((trip - 1) as f64);
+            assert_eq!(same_at_levels(&b, 0, &data, &|_| {}, &[0, 1]), vec![0, 0]);
+            if trip == 0 {
+                // Verify trip == 0 does NOT overwrite pre-existing memory.
+                let mut t = TestFrame::new(&b, 0, data, &table);
+                let arm_slot = b.types[arm_only as usize].2 as usize;
+                let la_slot = b.types[loop_and_arm as usize].2 as usize;
+                t.vals[arm_slot] = 42.5;
+                t.vals[la_slot] = -99.25;
+                assert_eq!(t.run(&j2, 0), 0);
+                assert_eq!(t.vals[arm_slot], 42.5);
+                assert_eq!(t.vals[la_slot], -99.25);
+            }
+        }
+    }
+
+    // 2. Nested loops with lazy_select and escaping dirty scalar: single body,
+    //    zero in-loop stores for the inner loop's dirty promoted scalar.
+    {
+        let xs = [0.5, -1.25, 2.0, -0.75];
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let nb = b.arg(1, xs.len() as u32);
+        let lo = b.konst(0.0);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let mut inner_esc = 0u32;
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let inner = b.for_loop(lo, hi, &[c[0]], |b, jv, d| {
+                let xj = b.extract(x, jv);
+                let prod = b.binary(B_MUL, xi, xj);
+                let pos = b.cmp(C_GT, prod, z);
+                let neg_p = b.unary(U_NEG, prod);
+                let ea = b.unary(U_EXP, prod);
+                let eb = b.unary(U_EXP, neg_p);
+                let sel = b.select(pos, ea, eb);
+                let acc = b.binary(B_ADD, d[0], sel);
+                inner_esc = acc;
+                vec![acc]
+            });
+            vec![inner[0]]
+        });
+        b.target_add(out[0]);
+        let second = b.begin_function();
+        b.target_add(inner_esc);
+        b.entries[0] = fwd;
+        b.entries[1] = second;
+
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        assert_eq!(
+            clif.matches("fmul ").count(),
+            1,
+            "nested loop must not duplicate inner body:\n{clif}"
+        );
+        // The inner loop's self-branching block must have zero stores (flush
+        // happens only on its post-loop exit block).
+        let blocks = clif_block_lines(&clif);
+        let fmul_blocks: Vec<_> = blocks
+            .iter()
+            .filter(|(_, lines)| lines.iter().any(|l| l.contains("fmul ")))
+            .collect();
+        assert_eq!(fmul_blocks.len(), 1);
+        assert!(
+            !fmul_blocks[0].1.iter().any(|l| l.starts_with("store")),
+            "inner loop body must have zero in-loop stores:\n{clif}"
+        );
+        for trip in [0i64, 1, 2, 4] {
+            let mut data = xs.to_vec();
+            data.push((trip - 1) as f64);
+            assert_eq!(same_at_levels(&b, 0, &data, &|_| {}, &[0, 1]), vec![0, 0]);
+        }
+    }
+
+    // 3. Large (>= 256-op) loop body: single body (no duplication), lazy_select
+    //    still active, zero in-loop stores for dirty promoted scalar.
+    {
+        let xs = [0.25, -0.5, 0.75, -0.1, 0.4, -0.6];
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let nb = b.arg(1, xs.len() as u32);
+        let lo = b.konst(0.0);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let c_small = b.konst(0.001);
+        let mut esc = 0u32;
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let mut acc = xi;
+            // 260 ops in the loop body (>= old PEEL_OPS = 256).
+            for _ in 0..260 {
+                acc = b.binary(B_ADD, acc, c_small);
+            }
+            let pos = b.cmp(C_GT, acc, z);
+            let neg_a = b.unary(U_NEG, acc);
+            let ea = b.unary(U_EXP, acc);
+            let eb = b.unary(U_EXP, neg_a);
+            let sel = b.select(pos, ea, eb);
+            let next = b.binary(B_ADD, c[0], sel);
+            esc = next;
+            vec![next]
+        });
+        b.target_add(out[0]);
+        let second = b.begin_function();
+        b.target_add(esc);
+        b.entries[0] = fwd;
+        b.entries[1] = second;
+
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        // Single copy of the 260-op chain (260 + 1 = 261 fadds, not 522).
+        let fadds = clif.matches("fadd ").count();
+        assert!(
+            fadds <= 265,
+            "expected single copy of >=256-op loop body, got {fadds} fadds"
+        );
+        // lazy_select splits the two exp callouts into separate blocks.
+        let blocks = clif_block_lines(&clif);
+        let call_blocks: Vec<_> = blocks
+            .iter()
+            .filter(|(_, lines)| lines.iter().any(|l| l.contains("call_indirect sig0,")))
+            .collect();
+        assert_eq!(
+            call_blocks.len(),
+            2,
+            "expected lazy_select to place the 2 exp callouts in separate blocks:\n{clif}"
+        );
+        // Zero in-loop stores in the body block (the block with the fadd chain).
+        let body_blk = blocks
+            .iter()
+            .find(|(_, lines)| lines.iter().filter(|l| l.contains("fadd ")).count() > 200)
+            .expect("loop body block");
+        assert!(
+            !body_blk.1.iter().any(|l| l.starts_with("store")),
+            "expected zero in-loop stores in >=256-op loop body"
+        );
+
+        for trip in [0i64, 1, 2, 6] {
+            let mut data = xs.to_vec();
+            data.push((trip - 1) as f64);
+            assert_eq!(same_at_levels(&b, 0, &data, &|_| {}, &[0, 1]), vec![0, 0]);
         }
     }
 }

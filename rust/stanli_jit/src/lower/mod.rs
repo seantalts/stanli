@@ -13,9 +13,10 @@
 //! Inside loops, scalar slots and adjoint cells live in Cranelift variables
 //! (`Promo`), integer values keep native shadows that remove conversions
 //! and bounds checks where a range proves them (`Lower::marks`), the f64
-//! tape fields live in variables, and counted loops get a separate last
-//! iteration (`Lower::counted_loop`) so that earlier iterations store no
-//! slots and run only the taken arm of a Select (`Lower::lazy_plan`). On
+//! tape fields live in variables, and counted loops keep a single body
+//! (`Lower::counted_loop`) that flushes dirty promoted slots once on the
+//! `trip > 0` exit block and runs only the taken arm of a Select
+//! (`Lower::lazy_plan`). On
 //! success, `vals`, `adj`, `lp` and the tape hold exactly what the
 //! interpreter leaves; a failing call leaves promoted slots stale.
 //!
@@ -45,7 +46,8 @@ use crate::slr1_gen::{
     CTX_ADJ_OVERWRITE, CTX_UNIT_SEED, DESCENDING, DIV_SAFE_GROUPING, DYN_FORWARD, DYN_RANGE,
     FMA_CONTRACTED, FMA_NEG_ADDEND, FMA_NEG_PRODUCT, FOR_BLOCK, FOR_CHUNK_REDUCE, FOR_REVERSE,
     GATHER_RUN, IF_PUSH_BIT, INSERT_RUN, INSERT_SAVE_OLD, K_COMPENSATED, LOG1P_CHECKED,
-    LOOP_PUSH_TRIP, OP_FLAG_ADJ_OVERWRITE, OP_FLAG_MAY_THROW, RULE_NEG_ADDEND, RULE_NEG_PRODUCT,
+    LOOP_PUSH_TRIP, OP_FLAG_ADJ_OVERWRITE, OP_FLAG_EFFECT, OP_FLAG_MAY_THROW, RULE_NEG_ADDEND,
+    RULE_NEG_PRODUCT,
 };
 use crate::{fns, Options, ERR_BAD_IR, ERR_INTERNAL, ERR_RELOC, ERR_TOO_LARGE, ERR_UNSUPPORTED};
 use crate::{FLAG_VERIFY_IR, NO_ENTRY};
@@ -135,17 +137,6 @@ const UNROLL: i64 = 4;
 /// many times and the copies hold fewer than `UNROLL_OPS` ops.
 const UNROLL_TRIPS: i128 = 8;
 const UNROLL_OPS: usize = 64;
-/// A counted loop whose body has fewer than `PEEL_OPS` ops and nests no
-/// loop gets a separate last iteration (see `counted_loop`). Peeling an
-/// outer loop would copy the loops it nests as well.
-const PEEL_OPS: usize = 256;
-// The body sizes (ops) of the loops that compiles on this thread peeled,
-// for the tests.
-#[cfg(test)]
-thread_local! {
-    pub(crate) static PEELED: std::cell::RefCell<Vec<usize>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
 /// A function of more Cranelift instructions than this is split into
 /// chunks (see `compile`). Compiling one takes roughly 1.5 KB per
 /// instruction at its peak, and register allocation grows faster than the
@@ -231,8 +222,8 @@ struct Target {
     native_round: bool,
     /// The Fma op has a native, exactly rounded instruction.
     native_fma: bool,
-    /// Peel loops and defer Select arms (opt levels above 0).
-    peel: bool,
+    /// Enable opt-level > 0 lowering optimizations (lazy Selects, foreign const guards, block SIMD).
+    opt: bool,
 }
 
 /// The ISA for `opt`.
@@ -305,7 +296,7 @@ fn make_isa(opt: &Options) -> Result<Target, Fail> {
         isa,
         native_round,
         native_fma,
-        peel: opt.opt_level > 0,
+        opt: opt.opt_level > 0,
     })
 }
 
@@ -982,8 +973,8 @@ fn build(
             tape,
             tape_used: false,
             ghost: false,
-            peel: target.peel,
-            block_simd: target.peel,
+            opt: target.opt,
+            block_simd: target.opt,
             reserved_ahead: false,
             foreign: None,
             guarded: false,
@@ -991,7 +982,6 @@ fn build(
             lazy_plans: Default::default(),
             light_depth: 0,
             held: Vec::new(),
-            peeled_last: false,
             skip_adj_index: false,
             light_base: 0,
             chunks,
@@ -1115,18 +1105,24 @@ struct LazyPlan {
     selects: HashMap<u32, (Vec<u32>, Vec<u32>)>,
 }
 
-/// Whether op `o` computes its output from its inputs alone, cannot fail,
-/// and costs a callout (the second item) or not.
+/// Whether op `o` computes its scalar output from its inputs alone, cannot
+/// fail, and whether lowering it emits a callout (`Some(true)` = callout,
+/// `Some(false)` = inline instructions).
+///
+/// Checks `OP_FLAG_EFFECT` and `OP_FLAG_MAY_THROW` first, and also guards ops
+/// whose lowering can throw (`LOG1P_CHECKED`, `IDIV`/`IMOD`, `CAST_TO_I32`,
+/// and checked Stan Math runtime callouts) in case raw SLR1 omits the flag.
 fn pure_op(o: &Op) -> Option<bool> {
-    if (o.flags & OP_FLAG_MAY_THROW) != 0 {
+    if (o.flags & (OP_FLAG_EFFECT | OP_FLAG_MAY_THROW)) != 0 {
         return None;
     }
     match o.kind {
         op::UNARY => match o.sub {
-            // Callouts that may throw (or saturating integer ops).
+            s if s >= un::COUNT => None,
+            un::LOG1P if o.aux == LOG1P_CHECKED => None,
+            // Checked Stan Math / table runtime callouts that may throw.
             un::INV_LOGIT
             | un::LOGIT
-            | un::INEG
             | un::LOG1M
             | un::IABS
             | un::TABLE
@@ -1134,13 +1130,42 @@ fn pure_op(o: &Op) -> Option<bool> {
             | un::LOG1P_EXP => None,
             un::LOG1P if o.aux == LOG1P_CHECKED => None,
             s if s >= un::COUNT => None,
-            un::NEG | un::SQRT | un::SQUARE | un::FABS | un::INV | un::NOT => Some(false),
-            un::FLOOR | un::CEIL | un::TRUNC => Some(false),
+            // Inline native ops.
+            un::NEG
+            | un::SQRT
+            | un::SQUARE
+            | un::FABS
+            | un::INV
+            | un::NOT
+            | un::INEG
+            | un::FLOOR
+            | un::CEIL
+            | un::TRUNC => Some(false),
+            // Libm callouts (exp, log, unchecked log1p, expm1, trig, lgamma, erf, erfc, round).
             _ => Some(true),
         },
         op::BINARY => match o.sub {
-            bin::ADD | bin::SUB | bin::MUL | bin::DIV => Some(false),
-            bin::POW => Some(true),
+            s if s >= bin::COUNT => None,
+            // Throwing integer div/mod and checked Stan Math runtime callouts.
+            bin::IDIV
+            | bin::IMOD
+            | bin::LOG_SUM_EXP
+            | bin::LOG_DIFF_EXP
+            | bin::MULTIPLY_LOG
+            | bin::LBETA => None,
+            // Libm / non-throwing runtime callouts.
+            bin::POW | bin::FMAX | bin::FMIN | bin::ATAN2 | bin::HYPOT => Some(true),
+            // Inline arithmetic / logic.
+            _ => Some(false),
+        },
+        op::TERNARY => match o.sub {
+            TERNARY_FMA => Some(false),
+            _ => None,
+        },
+        op::CMP => (o.sub <= cmp::NE).then_some(false),
+        op::SELECT => Some(false),
+        op::CAST => match o.sub {
+            CAST_TO_F64 | CAST_TO_I1 => Some(false),
             _ => None,
         },
         _ => None,
@@ -1894,20 +1919,6 @@ fn count_uses(m: &Module, r: u32, uses: &mut [u32], on_stack: &mut Vec<bool>, de
     on_stack[ri] = false;
 }
 
-/// Whether region `r` or a region nested in it holds a For or While.
-fn nests_loop(m: &Module, r: u32, depth: u32) -> bool {
-    m.regions.get(r as usize).is_none_or(|reg| {
-        depth >= MAX_DEPTH
-            || reg.ops.iter().any(|&oi| {
-                let o = m.ops[oi as usize];
-                o.kind == op::FOR
-                    || o.kind == op::WHILE
-                    || (0..o.n_regions as usize)
-                        .any(|k| nests_loop(m, m.region_of(&o, k), depth + 1))
-            })
-    })
-}
-
 /// Ops in region `r` and its nested regions, up to `cap`.
 fn region_size(m: &Module, r: u32, cap: usize, depth: u32) -> usize {
     let ri = r as usize;
@@ -2041,20 +2052,12 @@ fn merge_ranges(mut r: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
 
 /// One level of region nesting during lowering.
 struct Scope {
-    /// A loop body stores its dirty slots at the end of every iteration;
-    /// an `If` arm in a loop stores them when it ends, unless the loop is
-    /// `peeled`: then it passes them to the enclosing scope.
+    /// A loop body defers storing its dirty slots until `flush_loop` (once
+    /// on the post-loop exit block for counted loops, or per-iteration for
+    /// `While`); a non-loop scope (`If` arm, etc.) stores its dirty slots
+    /// when it ends so joins and loops do not carry arm-only slots.
     is_loop: bool,
-    /// An iteration of a loop whose last iteration is a separate copy (see
-    /// `counted_loop`): the fast iterations store nothing, and the last
-    /// one stores every slot that any arm of the body may write.
-    peeled: bool,
-    /// A loop iteration that a final iteration follows (see
-    /// `counted_loop`). It stores nothing: the final iteration's code
-    /// writes every slot that the body may write, so its stores leave each
-    /// slot with its latest value.
-    fast: bool,
-    /// The loop body region of a fast iteration.
+    /// The loop body region of a `For` loop (or `NONE`).
     body: u32,
     /// Promoted slots written since the last store, in first-write order.
     dirty: Vec<(Sp, i64)>,
@@ -2139,12 +2142,12 @@ struct Lower<'a, 'b> {
     tape: [(u32, Variable); 4],
     tape_used: bool,
     /// Writes of a deferred Select arm (see `lazy_select`): they define the
-    /// variables only. The final iteration computes and stores both arms.
+    /// variables only (deferred chain values do not escape their scope).
     ghost: bool,
-    /// Whether peeling and lazy Selects are on (see `Target::peel`).
-    peel: bool,
+    /// Whether opt-level > 0 optimizations (lazy Selects, foreign const guards) are on.
+    opt: bool,
     /// Whether FOR_BLOCK loops may run as SIMD blocks (opt levels above 0).
-    /// Unlike `peel` it stays on inside a guarded loop copy, so the choice
+    /// Unlike `opt` it stays on inside a guarded loop copy, so the choice
     /// matches the interpreter's on every path.
     block_simd: bool,
     /// Skip `AdjAccum::Index` during reg-fused overflow scalar replay (the
@@ -2167,8 +2170,6 @@ struct Lower<'a, 'b> {
     /// One-element cells that a loop of `each_holding` keeps in variables,
     /// as a light loop keeps its promoted slots.
     held: Vec<(Sp, i64)>,
-    /// The next `iteration` is the last one of a peeled loop.
-    peeled_last: bool,
     /// The length of `scopes` when the outermost light loop was entered.
     /// Only the scopes above it defer the stores of promoted slots: code
     /// after that loop reads its slots from memory, even when a loop that
@@ -2672,11 +2673,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         let dirty = std::mem::take(&mut s.dirty);
         s.dirty_set.clear();
-        if s.fast {
-            return;
-        }
+        let local = self.local_slots();
         for key in dirty {
-            if self.is_loop_local(key) {
+            if key.0 == Sp::Vals && local.contains(&key.1) {
                 continue;
             }
             let v = self.var_of(key);
@@ -2834,20 +2833,18 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(Ix::D(self.checked_index(raw, size)?))
     }
 
-    fn push_scope(&mut self, is_loop: bool, fast: bool) {
+    fn push_scope(&mut self, is_loop: bool) {
         self.scopes.push(Scope {
             is_loop,
-            fast,
-            peeled: fast,
             body: NONE,
             dirty: Vec::new(),
             dirty_set: Default::default(),
             marked: Vec::new(),
         });
     }
-    /// Leaves a scope. A loop must have stored its dirty slots; an arm's
-    /// dirty slots pass to the enclosing loop scope inside the outermost
-    /// light loop, or are stored now when there is none. Shadow facts made
+    /// Leaves a scope. A loop must have flushed its dirty slots (`flush_loop`);
+    /// a non-loop scope (`If` arm, etc.) stores its non-local dirty slots now
+    /// so joins and loops do not carry arm-only slots. Shadow facts made
     /// inside the scope end with it.
     fn pop_scope(&mut self) {
         let s = self.scopes.pop().expect("scope stack");
@@ -2855,53 +2852,18 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.marks.remove(&slot);
         }
         debug_assert!(!s.is_loop || s.dirty.is_empty());
-        if s.dirty.is_empty() {
+        if s.dirty.is_empty() || self.ghost {
             return;
         }
-        let base = self.light_base.min(self.scopes.len());
-        // An arm stores what it wrote when it ends. Deferring the stores to
-        // the trip's end would make every join after the arm merge the
-        // variables of those slots, and the loop carry them, even when
-        // nothing after the arm reads them (the arms of a recorded loop,
-        // one per shape, each write their own slots).
-        let peeled = self.scopes[base..]
-            .iter()
-            .rev()
-            .find(|p| p.is_loop)
-            .is_some_and(|p| p.peeled);
-        let (now, defer): (Vec<_>, Vec<_>) = if s.is_loop || peeled {
-            (Vec::new(), s.dirty)
-        } else {
-            (s.dirty, Vec::new())
-        };
-        for key in now {
-            if self.ghost || self.is_loop_local(key) {
+        let local = self.local_slots();
+        for key in s.dirty {
+            if key.0 == Sp::Vals && local.contains(&key.1) {
                 continue;
             }
             let v = self.var_of(key);
             let x = self.b.use_var(v);
             let (p, k) = self.slot_addr(key);
             self.b.ins().store(mem(), x, p, k);
-        }
-        if defer.is_empty() {
-            return;
-        }
-        match self.scopes[base..].iter_mut().rev().find(|p| p.is_loop) {
-            Some(p) => {
-                for key in defer {
-                    if p.dirty_set.insert(key) {
-                        p.dirty.push(key);
-                    }
-                }
-            }
-            None => {
-                for key in defer {
-                    let v = self.var_of(key);
-                    let x = self.b.use_var(v);
-                    let (p, k) = self.slot_addr(key);
-                    self.b.ins().store(mem(), x, p, k);
-                }
-            }
         }
     }
     /// `m[i] += x`, as one load, add and store.
@@ -3608,31 +3570,30 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.check(status);
     }
 
-    /// Lazy Selects apply in iterations that a final iteration follows, to
-    /// the Selects of the loop body itself: the final iteration runs each of
-    /// those, so it computes both arms' chains again. (A Select in an If arm
-    /// might not run then, and its chains would keep deferred values.)
+    /// Lazy Selects apply in light-loop bodies: every deferred chain value
+    /// does not escape its scope (`SlotFacts::escapes`) and has a single use
+    /// inside the Select's arm, so skipping the untaken arm is unobservable.
     fn lazy_on(&self, r: u32) -> bool {
-        self.peel
+        self.opt
             && !self.ghost
+            && self.light_depth > 0
             && self
                 .scopes
                 .iter()
                 .rev()
                 .find(|s| s.is_loop)
-                .is_some_and(|s| s.fast && s.body == r)
+                .is_some_and(|s| s.body == r)
     }
 
     /// Finds the Selects of region `r` whose arms can run only when taken.
     ///
     /// An arm qualifies with the chain of ops of this region that computes
     /// it, where each op is pure (`pure_op`), has one scalar output that one
-    /// op reads (the next op of the chain or the Select) and that lives in a
-    /// promoted slot of its own. No other op between the chain and the
-    /// Select may write a slot that the chain reads. Then skipping the
-    /// untaken arm changes nothing that this iteration observes; the final
-    /// iteration of the loop computes both arms, so memory ends as the
-    /// interpreter leaves it.
+    /// op reads (the next op of the chain or the Select), does not escape
+    /// its scope (`SlotFacts::escapes`), and lives in a promoted slot of its
+    /// own. No other op between the chain and the Select may write a slot
+    /// that the chain reads. Then skipping the untaken arm is completely
+    /// unobservable both within and after the loop.
     fn lazy_plan(&mut self, r: u32) -> std::rc::Rc<LazyPlan> {
         if let Some(p) = self.lazy_plans.get(&r) {
             return p.clone();
@@ -3664,6 +3625,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 && owners.get(&t.off) == Some(&1)
                 && !covered(&self.promo.multi_vals, t.off)
                 && self.promo.slots.contains(&(Sp::Vals, t.off))
+                && !self.facts.escapes.contains(&v)
         };
         let mut plan = LazyPlan::default();
         for (p, &si) in ops.iter().enumerate() {
@@ -3683,9 +3645,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let oi = ops[q];
                     let o = &m.ops[oi as usize];
                     let Some(cost) = pure_op(o) else { continue };
-                    let n_in = if o.kind == op::UNARY { 1 } else { 2 };
+                    let n_in = match o.kind {
+                        op::UNARY | op::CAST => 1,
+                        op::BINARY | op::CMP => 2,
+                        op::TERNARY | op::SELECT => 3,
+                        _ => continue,
+                    };
                     if q >= p
                         || plan.deferred.contains(&oi)
+                        || plan.selects.contains_key(&oi)
                         || o.n_in < n_in
                         || uses[v as usize] != 1
                         || !scalar_own(v)
