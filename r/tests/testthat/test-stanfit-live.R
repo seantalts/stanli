@@ -189,8 +189,8 @@ test_that("constrain_pars works on approximate fits and zero-sized transformed p
     }")
   u <- c(0.25, log(1.5))
   fits <- list(
-    variational = as_stanfit(variational_model(model, seed = 1, iter = 200,
-                                               draws = 10, refresh = 0)),
+    variational = as_stanfit(suppressWarnings(
+      variational_model(model, seed = 1, iter = 200, draws = 10, refresh = 0))),
     pathfinder = as_stanfit(pathfinder_model(model, seed = 1, draws = 10,
                                              refresh = 0)),
     laplace = as_stanfit(laplace_model(model, seed = 1, draws = 10,
