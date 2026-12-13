@@ -23,9 +23,9 @@ The scalar densities of `scalar/` also become C++ kernels: see
 | --- | --- |
 | `common/checks.stanfunctions` | Stan Math's argument checks, with its messages. |
 | `common/matrix_checks.stanfunctions` | The checks of matrix arguments. |
-| `common/math.stanfunctions` | Helpers that several functions share (`lkj_constant`, `symmetric_part`, `log_determinant_chol`). |
+| `common/math.stanfunctions` | Helpers that several functions share (`lkj_constant`, `symmetric_part`, `log_determinant_chol`, `to_col_vectors`). |
 | `common/log_Phi_std.stanfunctions`, `log_erfc_dx.stanfunctions`, `log1m_exp_pos.stanfunctions` | Helpers of the scalar densities. |
-| `matrix/*.stanfunctions` | `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp` and their Cholesky forms. |
+| `matrix/*.stanfunctions` | `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp` and `multi_student_t` and their Cholesky forms; `lkj_cov`, `multi_normal_prec`, `multinomial`, `multinomial_logit` and `dirichlet_multinomial`. |
 | `scalar/*.stanfunctions` | The scalar densities, CDFs and LPMFs: `normal_lpdf`, `gamma_lcdf`, `poisson_lpmf` and 85 more. |
 | `special/*.stanfunctions` | Functions with a hand-written derivative (`@vjp`): `std_normal_lcdf_scaled`, `log_inv_logit_diff`. |
 | `gen/` | Generated. Do not edit it. |

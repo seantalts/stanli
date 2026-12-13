@@ -781,7 +781,15 @@ class Lowerer {
   // A zero-size local's key in local_shapes: its name and how many
   // declarations of that name came before it in this pass. Lowering is
   // deterministic, so the key names the same declaration in every pass.
-  std::map<std::string, std::string> zero_decls_;
+  struct ZeroDecl {
+    std::string key;
+    RegionId region;
+    size_t scope_level = 0;
+    size_t frame_depth = 0;
+    int runtime_ifs = 0;
+    bool read = false;
+  };
+  std::map<std::string, ZeroDecl> zero_decls_;
   // Locals whose size came from local_shapes, not their declaration.
   std::set<std::string> adopted_;
   std::map<std::string, int> decl_count_;
@@ -933,7 +941,8 @@ class Lowerer {
   // --- scopes and flags
   void push_scope() { scopes_.emplace_back(&scope_log_, scopes_.size()); }
   void pop_scope() { scopes_.pop_back(); }
-  Binding* find_local(const std::string& name);
+  Binding* find_local(const std::string& name, size_t* level = nullptr,
+                      bool mark_read = true);
   // Replaces each read of a known integer local with its literal. False
   // when the expression reads any other local.
   bool literalize_locals(mir::Expr* e);
@@ -1320,7 +1329,7 @@ class Lowerer {
     std::vector<Frame> frames;
     std::vector<Val> results;
     std::vector<std::string> assigned_outer;
-    std::map<std::string, std::string> zero_decls;
+    std::map<std::string, ZeroDecl> zero_decls;
     std::set<std::string> adopted;
     std::map<std::string, int> decl_count;
     std::map<std::string, mir::Expr> pending_formal_exprs;
@@ -1354,10 +1363,20 @@ class Lowerer {
 // ---------------------------------------------------------------------------
 // Names
 
-Binding* Lowerer::find_local(const std::string& name) {
+Binding* Lowerer::find_local(const std::string& name, size_t* level,
+                             bool mark_read) {
   for (size_t k = scopes_.size(); k-- > frame().scope_base;) {
     auto it = scopes_[k].find(name);
-    if (it != scopes_[k].end()) return &it->second;
+    if (it != scopes_[k].end()) {
+      if (level) *level = k;
+      if (mark_read && !zero_decls_.empty()) {
+        auto zd = zero_decls_.find(name);
+        if (zd != zero_decls_.end() && zd->second.scope_level == k &&
+            zd->second.frame_depth == frames_.size())
+          zd->second.read = true;
+      }
+      return &it->second;
+    }
   }
   return nullptr;
 }
@@ -3016,7 +3035,12 @@ void Lowerer::declare(const mir::Stmt& s) {
       if (v.len != 0)
         bind(kEmptyStatusPrefix + s.decl_id, known_scalar(1.0, false), false);
     } else {
-      zero_decls_[s.decl_id] = key;
+      zero_decls_[s.decl_id] = ZeroDecl{key,
+                                        b_.current_region(),
+                                        scopes_.size() - 1,
+                                        frames_.size(),
+                                        runtime_ifs_,
+                                        false};
     }
   }
   const bool var_type =
@@ -3146,7 +3170,8 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
   const bool whole = std::all_of(
       s.lhs_idx.begin(), s.lhs_idx.end(),
       [](const mir::Expr& i) { return i.kind == mir::Expr::IndexAll; });
-  Binding* target = find_local(s.lhs);
+  size_t target_level = 0;
+  Binding* target = find_local(s.lhs, &target_level, /*mark_read=*/!whole);
   if (!target && frames_.size() == 1)
     target = extern_binding(s.lhs, !(whole && straight));
   if (!target) refuse("assignment to unknown variable " + s.lhs);
@@ -3170,7 +3195,8 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
       refuse("assignment logical view mismatch for " + s.lhs);
     if (base.len == 0 && !base.scalar() && rhs.len != 0) {
       const bool deferred = outer && opts.deferred_outer.count(s.lhs);
-      const bool local = !outer && zero_decls_.count(s.lhs);
+      const auto zd = outer ? zero_decls_.end() : zero_decls_.find(s.lhs);
+      const bool local = zd != zero_decls_.end();
       // stan::model::assign checks the extents that the destination has
       // before it takes the value's: an array[2] of empty matrices still
       // needs two.
@@ -3180,11 +3206,23 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
         return;
       }
       if (deferred || local) {
-        if (rhs.kind != base.kind || rhs.leaf != base.leaf)
+        if (rhs.kind != base.kind || rhs.leaf != base.leaf ||
+            (base.kind == ViewKind::Array &&
+             rhs.dims.size() != base.dims.size()))
           refuse("assignment to " + s.lhs + " changes its type");
+        if (local && !zd->second.read &&
+            zd->second.scope_level == target_level &&
+            zd->second.frame_depth == frames_.size() &&
+            zd->second.region == b_.current_region() &&
+            zd->second.runtime_ifs == runtime_ifs_) {
+          target->val = rhs;
+          zero_decls_.erase(zd);
+          note_assigned(s.lhs);
+          return;
+        }
         OuterValue view = outer_of(rhs);
         view.static_var = target->var_type;
-        throw AdoptShape{local ? zero_decls_[s.lhs] : s.lhs, view, local};
+        throw AdoptShape{local ? zd->second.key : s.lhs, view, local};
       }
     }
     if (rhs.scalar() != base.scalar())
@@ -6230,34 +6268,24 @@ void runtime_outcome_fwd(KernelCtx& ctx) { run_runtime_outcome(ctx, false); }
 
 namespace {
 
-Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
-  const DensitySpec* spec = &spec_in;
-  mir::Expr rewritten;
-  const mir::Expr* e = &call;
-  if (spec->opcode == OP_MULTINOMIAL_LPMF)
-    if (const mir::Expr* logits = mir::multinomial_softmax_logits(call)) {
-      rewritten = call;
-      rewritten.args[1] = *logits;
-      e = &rewritten;
-      spec = &multinomial_softmax_density();
-    }
-  if ((int)e->args.size() != spec->arity) refuse(e->name + ": wrong arity");
+Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
+  if ((int)e.args.size() != spec.arity) refuse(e.name + ": wrong arity");
   std::vector<Val> args;
   std::vector<DensityCallArgument> plan_arguments;
   try {
-    for (size_t k = 0; k < e->args.size(); ++k) {
-      const mir::Expr& source = e->args[k];
+    for (size_t k = 0; k < e.args.size(); ++k) {
+      const mir::Expr& source = e.args[k];
       DensityCallArgument argument;
-      if (spec->evaluation == DensityEvaluationPolicy::AllInteger ||
-          k < (size_t)spec->integer_args) {
+      if (spec.evaluation == DensityEvaluationPolicy::AllInteger ||
+          k < (size_t)spec.integer_args) {
         const Val v = expr(source);
         if (!v.known && v.is_int && opts.in_write_array &&
-            spec->shape != DensityShape::Categorical)
-          return runtime_int_density(*e, *spec);
+            spec.shape != DensityShape::Categorical)
+          return runtime_int_density(e, spec);
         if (!v.known && v.is_int && !opts.in_write_array && rolled_outcomes_)
-          return runtime_outcome_density(*e, *spec);
+          return runtime_outcome_density(e, spec);
         if (!v.known || !v.is_int)
-          refuse(e->name + ": integer outcomes must be known");
+          refuse(e.name + ": integer outcomes must be known");
         std::vector<int> values;
         for (double x : v.kv) values.push_back((int)x);
         // The MIR type decides, as in lower_funapp.cpp: a known integer
@@ -6276,27 +6304,25 @@ Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
         // parameter's value marked data-only would lose its gradient.
         if (source.data_only && !opts.in_write_array && !args.back().known &&
             args.back().v.valid() && m_.type(args.back().v).has(kStaticVar))
-          refuse(e->name + ": a data-only argument depends on a parameter");
+          refuse(e.name + ": a data-only argument depends on a parameter");
         argument.shape =
             shape_of(args.back(), source.unsized.leaf == mir::UnsizedLeaf::Int);
       }
       plan_arguments.push_back(std::move(argument));
     }
-    const DensityCallPlan plan = density_call_plan(
-        *spec, plan_arguments, e->fn_propto && frame().propto);
+    const DensityCallPlan plan =
+        density_call_plan(spec, plan_arguments, e.fn_propto && frame().propto);
     if (plan.empty_result) return known_scalar(0.0, false);
-    if (plan.data_term) args.push_back(known_scalar(*plan.data_term, false));
     std::vector<int32_t> idata(plan.idata.begin(), plan.idata.end());
-    return kernel(spec->opcode, args, Val{}, plan.variant, plan.activity_mask,
-                  std::move(idata), e->name);
+    return kernel(spec.opcode, args, Val{}, plan.variant, plan.activity_mask,
+                  std::move(idata), e.name);
   } catch (const DensitySizeError& error) {
-    deferred_error(MessageError::InvalidArgument,
-                   e->name + ": " + error.what());
+    deferred_error(MessageError::InvalidArgument, e.name + ": " + error.what());
     return known_scalar(0.0, false);
   } catch (const Refuse&) {
     throw;
   } catch (const std::invalid_argument& error) {
-    refuse(builtin_error_message(e->name, error));
+    refuse(builtin_error_message(e.name, error));
   }
 }
 
@@ -6383,9 +6409,9 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   const DensityCallPlan a = density_call_plan(spec, first, propto);
   const DensityCallPlan b = density_call_plan(spec, second, propto);
   if (a.empty_result && b.empty_result) return known_scalar(0.0, false);
-  if (a.empty_result != b.empty_result || a.data_term || b.data_term ||
-      a.variant != b.variant || a.activity_mask != b.activity_mask ||
-      a.idata.size() != b.idata.size() || args.size() > 5)
+  if (a.empty_result != b.empty_result || a.variant != b.variant ||
+      a.activity_mask != b.activity_mask || a.idata.size() != b.idata.size() ||
+      args.size() > 5)
     refuse(e.name + ": integer outcomes must be known");
   auto call = std::make_shared<RuntimeOutcomeCall>();
   call->opcode = spec.opcode;

@@ -125,3 +125,57 @@ void check_corr_matrix(string fn, string arg, matrix y) {
       reject(fn, ": ", arg, " is not positive definite.");
   }
 }
+
+void check_finite_vector(string fn, string arg, vector x) {
+  for (i in 1:rows(x)) {
+    if (is_inf(x[i]) || is_nan(x[i]))
+      reject(fn, ": ", arg, "[", i, "] is ", x[i], ", but must be finite!");
+  }
+}
+
+void check_not_nan_vector(string fn, string arg, vector x) {
+  for (i in 1:rows(x)) {
+    if (is_nan(x[i]))
+      reject(fn, ": ", arg, "[", i, "] is ", x[i], ", but must be not nan!");
+  }
+}
+
+void check_consistent_sizes_mvt(string fn, string n1, int s1, string n2,
+                                int s2) {
+  if (s1 != s2)
+    fatal_error(fn, ": ", n1, " has size = ", s1, ", but ", n2, " has size ",
+                s2, "; and they must be the same size.");
+}
+
+int first_negative(vector x) {
+  int at = 0;
+  for (i in 1:rows(x)) {
+    if (at == 0 && !(x[i] >= 0)) at = i;
+  }
+  return at;
+}
+
+void check_simplex(string fn, string arg, vector theta) {
+  if (rows(theta) == 0)
+    fatal_error(fn, ": ", arg, " has size 0, but must have a non-zero size");
+  {
+    real s = sum(theta);
+    if (!(abs(1.0 - s) <= 1e-8))
+      reject(fn, ": ", arg, " is not a valid simplex. sum(", arg, ") = ", s,
+             ", but should be 1");
+    if (!(min(theta) >= 0)) {
+      int at = first_negative(theta);
+      if (at > 0)
+        reject(fn, ": ", arg, " is not a valid simplex. ", arg, "[", at,
+               "] = ", theta[at], ", but should be greater than or equal to 0");
+    }
+  }
+}
+
+void check_nonnegative_int_array(string fn, string arg, array[] int ns) {
+  for (i in 1:size(ns)) {
+    if (!(ns[i] >= 0))
+      reject(fn, ": ", arg, "[", i, "] is ", ns[i],
+             ", but must be nonnegative!");
+  }
+}

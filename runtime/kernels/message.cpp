@@ -741,11 +741,11 @@ void runtime_int_density_fwd(KernelCtx& ctx) {
   inner.variant = plan.variant;
   inner.input_adjoint_mask = 0;
   int32_t next = 0;
-  const int reals = ctx.n_in - 1 + (plan.data_term ? 1 : 0);
+  const int reals = ctx.n_in - 1;
   inner.n_in = (int8_t)reals;
   for (int k = 0; k < reals; ++k) {
     inner.in[k] = next;
-    inner.in_len[k] = k + 1 < ctx.n_in ? (int32_t)ctx.in[k + 1].len : 1;
+    inner.in_len[k] = (int32_t)ctx.in[k + 1].len;
     next += inner.in_len[k];
   }
   inner.out = next;
@@ -764,7 +764,6 @@ void runtime_int_density_fwd(KernelCtx& ctx) {
   for (int k = 0; k + 1 < ctx.n_in; ++k)
     std::copy(ctx.in[k + 1].data, ctx.in[k + 1].data + ctx.in[k + 1].len,
               registers.begin() + inner.in[k]);
-  if (plan.data_term) registers[(size_t)inner.in[reals - 1]] = *plan.data_term;
   run_call(inner, registers.data(), ctx.eval_state);
   ctx.out.data[0] = registers[(size_t)inner.out];
 }

@@ -16,6 +16,8 @@ data {
   int R4;
   int C4;
   int N4;
+  int A1;
+  array[A1] int a1_d;
   matrix[R1, C1] m1_d;
   vector[N1] v1_d;
   real r1_d;
@@ -460,4 +462,60 @@ model {
     target += lkj_cov_lpdf(m1_p | v2_p, v3_p, r4_p);
   else if (family == 11 && mask == 15 && propto == 1)
     target += lkj_cov_lupdf(m1_p | v2_p, v3_p, r4_p);
+  else if (family == 12 && mask == 0 && propto == 0)
+    target += multi_normal_prec_lpdf(v1_d | v2_d, m3_d);
+  else if (family == 12 && mask == 0 && propto == 1)
+    target += multi_normal_prec_lupdf(v1_d | v2_d, m3_d);
+  else if (family == 12 && mask == 1 && propto == 0)
+    target += multi_normal_prec_lpdf(v1_p | v2_d, m3_d);
+  else if (family == 12 && mask == 1 && propto == 1)
+    target += multi_normal_prec_lupdf(v1_p | v2_d, m3_d);
+  else if (family == 12 && mask == 2 && propto == 0)
+    target += multi_normal_prec_lpdf(v1_d | v2_p, m3_d);
+  else if (family == 12 && mask == 2 && propto == 1)
+    target += multi_normal_prec_lupdf(v1_d | v2_p, m3_d);
+  else if (family == 12 && mask == 3 && propto == 0)
+    target += multi_normal_prec_lpdf(v1_p | v2_p, m3_d);
+  else if (family == 12 && mask == 3 && propto == 1)
+    target += multi_normal_prec_lupdf(v1_p | v2_p, m3_d);
+  else if (family == 12 && mask == 4 && propto == 0)
+    target += multi_normal_prec_lpdf(v1_d | v2_d, m3_p);
+  else if (family == 12 && mask == 4 && propto == 1)
+    target += multi_normal_prec_lupdf(v1_d | v2_d, m3_p);
+  else if (family == 12 && mask == 5 && propto == 0)
+    target += multi_normal_prec_lpdf(v1_p | v2_d, m3_p);
+  else if (family == 12 && mask == 5 && propto == 1)
+    target += multi_normal_prec_lupdf(v1_p | v2_d, m3_p);
+  else if (family == 12 && mask == 6 && propto == 0)
+    target += multi_normal_prec_lpdf(v1_d | v2_p, m3_p);
+  else if (family == 12 && mask == 6 && propto == 1)
+    target += multi_normal_prec_lupdf(v1_d | v2_p, m3_p);
+  else if (family == 12 && mask == 7 && propto == 0)
+    target += multi_normal_prec_lpdf(v1_p | v2_p, m3_p);
+  else if (family == 12 && mask == 7 && propto == 1)
+    target += multi_normal_prec_lupdf(v1_p | v2_p, m3_p);
+  else if (family == 13 && mask == 0 && propto == 0)
+    target += multinomial_lpmf(a1_d | v2_d);
+  else if (family == 13 && mask == 0 && propto == 1)
+    target += multinomial_lupmf(a1_d | v2_d);
+  else if (family == 13 && mask == 1 && propto == 0)
+    target += multinomial_lpmf(a1_d | v2_p);
+  else if (family == 13 && mask == 1 && propto == 1)
+    target += multinomial_lupmf(a1_d | v2_p);
+  else if (family == 14 && mask == 0 && propto == 0)
+    target += multinomial_logit_lpmf(a1_d | v2_d);
+  else if (family == 14 && mask == 0 && propto == 1)
+    target += multinomial_logit_lupmf(a1_d | v2_d);
+  else if (family == 14 && mask == 1 && propto == 0)
+    target += multinomial_logit_lpmf(a1_d | v2_p);
+  else if (family == 14 && mask == 1 && propto == 1)
+    target += multinomial_logit_lupmf(a1_d | v2_p);
+  else if (family == 15 && mask == 0 && propto == 0)
+    target += dirichlet_multinomial_lpmf(a1_d | v2_d);
+  else if (family == 15 && mask == 0 && propto == 1)
+    target += dirichlet_multinomial_lupmf(a1_d | v2_d);
+  else if (family == 15 && mask == 1 && propto == 0)
+    target += dirichlet_multinomial_lpmf(a1_d | v2_p);
+  else if (family == 15 && mask == 1 && propto == 1)
+    target += dirichlet_multinomial_lupmf(a1_d | v2_p);
 }

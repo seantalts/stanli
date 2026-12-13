@@ -3,8 +3,8 @@
 // STANLI-LIT-DATA: {"N": 2, "K": 3, "Y": [[1, 0, 4], [2, 3, 0]]}
 // Its checks of the legacy graph engine's pass dumps were removed with
 // that engine; the case now checks the result only.
-// A branch on a parameter runs as a StanLIR program, which fuses the
-// softmax into the multinomial and passes the coefficient as a second operand.
+// A branch on a parameter runs as a StanLIR program. multinomial_lpmf runs
+// from runtime/stdlib on the result of softmax.
 data { int N; int K; array[N, K] int Y; }
 parameters { array[N] vector[K] mu; real s; }
 model {

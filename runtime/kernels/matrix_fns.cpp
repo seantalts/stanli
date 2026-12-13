@@ -1081,15 +1081,6 @@ void tail_scatter(KernelCtx& ctx, int k, const std::vector<VarV>& xs) {
       ctx.in_adj[k].data[at++] += x(i).adj();
 }
 
-// Under propto, Stan Math drops the terms whose arguments are all data, so a
-// data argument has to reach it as double. Calls f with x when active, and
-// with its value otherwise.
-template <typename T, typename F>
-stan::math::var bind_active(bool active, const T& x, F&& f) {
-  if (!active) return f(stan::math::value_of(x));
-  return f(x);
-}
-
 // Complete a compact density and return all argument adjoints in slot order.
 template <bool Grad, typename... Args>
 [[gnu::always_inline]] inline double finish_tail_density(
@@ -1186,15 +1177,6 @@ void unit_seed_stash(KernelCtx& ctx, const stan::math::var& density,
   ((s = tail_stash(s, args)), ...);
   ctx.scratch[0] = 1.0;
 }
-// finish_tail_density, with the stash in the forward. Stash = false is the
-// plain finish_tail_density, for an eval that a kernel without this scratch
-// layout shares.
-template <bool Grad, bool Stash = true, typename... Args>
-[[gnu::always_inline]] inline double finish_replayed_density(
-    KernelCtx& ctx, const stan::math::var& density, const Args&... args) {
-  if constexpr (!Grad && Stash) unit_seed_stash(ctx, density, args...);
-  return finish_tail_density<Grad>(ctx, density, args...);
-}
 // The backward's fast path: true when it added the stashed adjoints.
 template <int NArgs>
 bool unit_seed_bwd(KernelCtx& ctx) {
@@ -1214,9 +1196,9 @@ bool unit_seed_bwd(KernelCtx& ctx) {
 // in the FORWARD with a seed of 1, contracted in the backward. That is only
 // bitwise for a density whose reverse sweep multiplies the output adjoint in
 // once per operand -- the partials_propagator family. Densities that reduce
-// through var arithmetic (wishart, lkj, wiener, multi_normal_prec) round the
-// two orders differently and stay on the two-tape form above, except for a
-// seed of exactly 1, which needs no scaling (finish_replayed_density).
+// through var arithmetic (wiener, the tail cdfs) round the two orders
+// differently and stay on the two-tape form above, except for a seed of
+// exactly 1, which needs no scaling (unit_seed_stash).
 template <typename... Args>
 [[gnu::always_inline]] inline double tail_density_fwd(
     KernelCtx& ctx, const stan::math::var& density, const Args&... args) {
@@ -1293,10 +1275,10 @@ int64_t recorded_tail_scratch(const Op& op, const Slot* slots) {
 // the density convention: stan-math drops terms by argument type, so inactive
 // arguments must stay double.
 //
-// multi_normal_prec and multi_normal_cholesky take the same three arguments in
-// the same shapes -- a precision matrix or a Cholesky factor instead of a
-// covariance -- so they are the same kernel with one call swapped.
-enum MnKind { kMnCov, kMnPrec, kMnChol };
+// multi_normal_cholesky takes the same three arguments in the same shapes --
+// a Cholesky factor instead of a covariance -- so it is the same kernel with
+// one call swapped.
+enum MnKind { kMnCov, kMnChol };
 
 template <typename Scalar, typename Input>
 std::vector<Eigen::Matrix<Scalar, Eigen::Dynamic, 1>> mvt_vectors(
@@ -1329,14 +1311,12 @@ double mn_eval(KernelCtx& ctx) {
   // replay retains its original inactive-var scatter contract.
   std::vector<VarV> ys, mus;
   std::vector<VecD> ysd, musd;
-  if (ay || Kind == kMnPrec)
-    ys = mvt_vectors<var>(ctx.in[0], n, layout.count[0]);
+  if (ay) ys = mvt_vectors<var>(ctx.in[0], n, layout.count[0]);
   if (!ay) ysd = mvt_vectors<double>(ctx.in[0], n, layout.count[0]);
-  if (am || Kind == kMnPrec)
-    mus = mvt_vectors<var>(ctx.in[1], n, layout.count[1]);
+  if (am) mus = mvt_vectors<var>(ctx.in[1], n, layout.count[1]);
   if (!am) musd = mvt_vectors<double>(ctx.in[1], n, layout.count[1]);
   VarM S;
-  if (aS || Kind == kMnPrec) {
+  if (aS) {
     S.resize(n, n);
     for (int64_t j = 0; j < n; ++j)
       for (int64_t i = 0; i < n; ++i) S(i, j) = ctx.in[2].data[j * n + i];
@@ -1344,10 +1324,7 @@ double mn_eval(KernelCtx& ctx) {
   CMapM Sd(ctx.in[2].data, n, n);
   // 8 activity combinations x propto; bind each argument var-or-double.
   auto call = [&](auto&& a, auto&& b, auto&& c) {
-    if constexpr (Kind == kMnPrec) {
-      return propto ? stan::math::multi_normal_prec_lpdf<true>(a, b, c)
-                    : stan::math::multi_normal_prec_lpdf<false>(a, b, c);
-    } else if constexpr (Kind == kMnChol) {
+    if constexpr (Kind == kMnChol) {
       return propto ? stan::math::multi_normal_cholesky_lpdf<true>(a, b, c)
                     : stan::math::multi_normal_cholesky_lpdf<false>(a, b, c);
     } else {
@@ -1365,25 +1342,21 @@ double mn_eval(KernelCtx& ctx) {
   var out = ay ? with_mvt_argument(ys, y_array, dispatch_mu)
                : with_mvt_argument(ysd, y_array, dispatch_mu);
 
-  if constexpr (Kind == kMnPrec) {
-    return finish_replayed_density<Grad>(ctx, out, ys, mus, S);
-  } else {
-    if (!values_only(ctx)) {
-      stan::math::grad(out.vi_);
-      double* partial = ctx.scratch;
-      const auto stash = [&](int k, bool active, const auto& operand) {
-        if (active)
-          tail_stash(partial, operand);
-        else
-          std::fill_n(partial, ctx.in[k].len, 0.0);
-        partial += ctx.in[k].len;
-      };
-      stash(0, ay, ys);
-      stash(1, am, mus);
-      stash(2, aS, S);
-    }
-    return out.val();
+  if (!values_only(ctx)) {
+    stan::math::grad(out.vi_);
+    double* partial = ctx.scratch;
+    const auto stash = [&](int k, bool active, const auto& operand) {
+      if (active)
+        tail_stash(partial, operand);
+      else
+        std::fill_n(partial, ctx.in[k].len, 0.0);
+      partial += ctx.in[k].len;
+    };
+    stash(0, ay, ys);
+    stash(1, am, mus);
+    stash(2, aS, S);
   }
+  return out.val();
 }
 bool mn_single_shape(const KernelCtx& ctx) {
   if (ctx.n_in != 3 || ctx.out.len != 1) return false;
@@ -1447,13 +1420,6 @@ void mn_fwd(KernelCtx& ctx) {
       mn_single_shape(ctx) ? mn_single_fwd(ctx) : mn_eval<false>(ctx);
 }
 void mn_bwd(KernelCtx& ctx) { tail_density_bwd<3>(ctx); }
-void mnprec_fwd(KernelCtx& ctx) {
-  unit_seed_clear(ctx);
-  ctx.out.data[0] = mn_eval<false, kMnPrec>(ctx);
-}
-void mnprec_bwd(KernelCtx& ctx) {
-  if (!unit_seed_bwd<3>(ctx)) mn_eval<true, kMnPrec>(ctx);
-}
 
 // The single-vector overload of Stan Math's multi_normal_cholesky_lpdf
 // (prim/prob/multi_normal_cholesky_lpdf.hpp) computes double partials and
@@ -2061,238 +2027,6 @@ void ldlt_d_fwd(KernelCtx& ctx) {
 // `c_vec[i].coeff(0) - lambda_vec[i]`, wiener's `res *= 0.0`) cannot go
 // through it at all. stan::math::var has every operator, so those work
 // here. That is why this file, not densities.cpp, is where the tail goes.
-//
-// Without propto it is one instantiation. Under propto a data argument goes
-// in as double where that changes which terms Stan Math keeps (bind_active);
-// otherwise its partials are computed and dropped.
-// ---- multi_student_t: (vector y, real nu, vector mu, matrix Sigma) ------
-enum MstKind { kMst, kMstChol };
-template <bool Grad, MstKind Kind>
-double mst_eval(KernelCtx& ctx) {
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 2);
-  const int64_t K = layout.width;
-  const bool y_array = layout.is_array(0), mu_array = layout.is_array(1);
-  const bool propto = density_mode(ctx).propto;
-  stan::math::nested_rev_autodiff nested;
-  using stan::math::var;
-  std::vector<VarV> ys = mvt_vectors<var>(ctx.in[0], K, layout.count[0]);
-  var nu = ctx.in[1].data[0];
-  std::vector<VarV> mus = mvt_vectors<var>(ctx.in[2], K, layout.count[1]);
-  VarM S = tail_m(ctx, 3, K, K);
-  const auto call = [&](auto&& yarg, auto&& muarg) {
-    if constexpr (Kind == kMst) {
-      return propto
-                 ? stan::math::multi_student_t_lpdf<true>(yarg, nu, muarg, S)
-                 : stan::math::multi_student_t_lpdf<false>(yarg, nu, muarg, S);
-    } else {
-      return propto ? stan::math::multi_student_t_cholesky_lpdf<true>(yarg, nu,
-                                                                      muarg, S)
-                    : stan::math::multi_student_t_cholesky_lpdf<false>(
-                          yarg, nu, muarg, S);
-    }
-  };
-  const auto dispatch_mu = [&](auto&& yarg) -> var {
-    return with_mvt_argument(
-        mus, mu_array, [&](auto&& muarg) -> var { return call(yarg, muarg); });
-  };
-  var out = with_mvt_argument(ys, y_array, dispatch_mu);
-  const double value = finish_replayed_density<Grad>(ctx, out, ys, nu, mus, S);
-  // Every argument is bound as var, so Stan Math kept the terms it drops
-  // under propto when nu or Sigma is data (activity bits 1 and 3). Take
-  // them back out; with every argument data it keeps nothing.
-  const unsigned active = density_mode(ctx).active & 0xfu;
-  if (!propto) return value;
-  if (active == 0) return 0.0;
-  const double n = static_cast<double>(std::max(ys.size(), mus.size()));
-  const double nu_val = nu.val();
-  double dropped = 0.0;
-  if (!(active & 0x2u))
-    dropped +=
-        n * (stan::math::lgamma(0.5 * (nu_val + K)) -
-             stan::math::lgamma(0.5 * nu_val) - 0.5 * K * std::log(nu_val));
-  if (!(active & 0x8u)) {
-    const Eigen::MatrixXd s = stan::math::value_of(S);
-    if constexpr (Kind == kMst) {
-      auto ldlt = stan::math::make_ldlt_factor(s);
-      dropped -= n * 0.5 * stan::math::log_determinant_ldlt(ldlt);
-    } else {
-      dropped -= n * s.diagonal().array().log().sum();
-    }
-  }
-  return value - dropped;
-}
-
-// ---- multinomial family: (array[] int ns, vector theta) -----------------
-// The counts ride in idata; theta is the only propagator edge.
-enum MultKind { kMultinomialSoftmax, kDirichletMultinomial };
-template <bool Grad, MultKind Kind>
-double mult_eval(KernelCtx& ctx) {
-  const int64_t K = ctx.in[0].len;
-  const bool propto = density_mode(ctx).propto;
-  std::vector<int> ns(ctx.idata, ctx.idata + ctx.n_idata);
-  stan::math::nested_rev_autodiff nested;
-  using stan::math::var;
-  VarV theta = tail_v(ctx, 0, K);
-  const auto call = [&](const auto& t) -> var {
-    if constexpr (Kind == kMultinomialSoftmax) {
-      return propto ? stan::math::multinomial_lpmf<true>(ns,
-                                                         stan::math::softmax(t))
-                    : stan::math::multinomial_lpmf<false>(
-                          ns, stan::math::softmax(t));
-    } else {
-      return propto ? stan::math::dirichlet_multinomial_lpmf<true>(ns, t)
-                    : stan::math::dirichlet_multinomial_lpmf<false>(ns, t);
-    }
-  };
-  var out = bind_active(!propto || density_mode(ctx).is_active(0), theta, call);
-  // The softmax fallback of the multinomial logit kernels shares this eval
-  // but has a scratch layout of its own.
-  return finish_replayed_density<Grad, Kind == kDirichletMultinomial>(ctx, out,
-                                                                      theta);
-}
-
-void check_multinomial_counts(const KernelCtx& ctx, const char* fn,
-                              const char* rows) {
-  stan::math::check_size_match(fn, "Size of number of trials variable",
-                               static_cast<size_t>(ctx.n_idata), rows,
-                               static_cast<Eigen::Index>(ctx.in[0].len));
-  if (std::any_of(ctx.idata, ctx.idata + ctx.n_idata,
-                  [](int count) { return count < 0; }))
-    stan::math::check_nonnegative(
-        fn, "Number of trials variable",
-        std::vector<int>(ctx.idata, ctx.idata + ctx.n_idata));
-}
-
-// A second input is the coefficient, which the plan computed once; otherwise
-// compute it directly.
-double multinomial_coefficient_of(const KernelCtx& ctx, uint16_t opcode) {
-  if (ctx.n_in == 2) return ctx.in[1].data[0];
-  return multinomial_coefficient(opcode, ctx.idata, ctx.n_idata);
-}
-
-// Multinomial has one independent probability edge per count. Preserve the
-// validation and summation order of Stan Math's prim/prob/multinomial_lpmf.hpp.
-// The reverse uses the weighted multiply_log rule (rev/fun/multiply_log.hpp),
-// multiplying before dividing; caching unit partials changes that rounding.
-void multn_fwd(KernelCtx& ctx) {
-  const int* counts = ctx.idata;
-  const CMapV theta(ctx.in[0].data, ctx.in[0].len);
-  constexpr const char* fn = "multinomial_lpmf";
-  check_multinomial_counts(ctx, fn, "rows of probabilities parameter");
-  stan::math::check_simplex(fn, "Probabilities parameter", theta);
-  const DensityMode mode = density_mode(ctx);
-  if (mode.propto && !mode.is_active(0)) {
-    ctx.out.data[0] = 0;
-    return;
-  }
-  double value =
-      mode.propto ? 0.0 : multinomial_coefficient_of(ctx, OP_MULTINOMIAL_LPMF);
-  for (int64_t i = 0; i < ctx.in[0].len; ++i)
-    value += counts[i] == 1 ? std::log(theta(i))
-                            : stan::math::multiply_log(counts[i], theta(i));
-  ctx.out.data[0] = value;
-}
-void multn_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  for (int64_t i = 0; i < ctx.in[0].len; ++i)
-    ctx.in_adj[0].data[i] +=
-        ctx.idata[i] == 1 ? ctx.out_adj / ctx.in[0].data[i]
-                          : ctx.out_adj * ctx.idata[i] / ctx.in[0].data[i];
-}
-
-// multinomial_logit_lpmf follows Stan Math's
-// prim/prob/multinomial_logit_lpmf.hpp and the reverse rules of its var
-// operations.
-//
-// multinomial_lpmf(y | softmax(x)) is computed from the logits x. With
-// m = max(x) and S = sum(exp(x - m)), log softmax(x)_i is (x_i - m) - log(S),
-// and the derivative by x_i is (n_i S - N exp(x_i - m)) / S. Subtracting m
-// first keeps the large part of each logit exact. When a logit is not
-// finite, or there are none, the kernel calls Stan's multinomial_lpmf of
-// softmax(x). That gives Stan's error messages, and Stan's value when a
-// logit is -inf.
-template <bool Softmax>
-bool multinomial_softmax_fallback(const KernelCtx& ctx) {
-  if constexpr (!Softmax) return false;
-  const CMapV x(ctx.in[0].data, ctx.in[0].len);
-  return x.size() == 0 || !x.allFinite();
-}
-
-template <bool Softmax>
-void multinomial_logits_fwd(KernelCtx& ctx) {
-  if (multinomial_softmax_fallback<Softmax>(ctx)) {
-    ctx.out.data[0] = mult_eval<false, kMultinomialSoftmax>(ctx);
-    return;
-  }
-  const CMapV x(ctx.in[0].data, ctx.in[0].len);
-  if constexpr (Softmax) {
-    check_multinomial_counts(ctx, "multinomial_lpmf",
-                             "rows of probabilities parameter");
-  } else {
-    check_multinomial_counts(ctx, "multinomial_logit_lpmf",
-                             "rows of log-probabilities parameter");
-    stan::math::check_finite("multinomial_logit_lpmf",
-                             "log-probabilities parameter", x);
-  }
-  const DensityMode mode = density_mode(ctx);
-  if (mode.propto && !mode.is_active(0)) {
-    ctx.out.data[0] = 0;
-    return;
-  }
-  double value = 0.0;
-  if (!mode.propto)
-    value += multinomial_coefficient_of(
-        ctx, Softmax ? OP_MULTINOMIAL_SOFTMAX_LPMF : OP_MULTINOMIAL_LOGIT_LPMF);
-  if constexpr (Softmax) {
-    const double m = x.maxCoeff();
-    double sum = 0.0;
-    for (int64_t i = 0; i < x.size(); ++i) sum += std::exp(x(i) - m);
-    const double log_sum = std::log(sum);
-    ctx.scratch[0] = m;
-    ctx.scratch[1] = sum;
-    for (int64_t i = 0; i < x.size(); ++i)
-      if (ctx.idata[i] != 0) value += ctx.idata[i] * ((x(i) - m) - log_sum);
-  } else {
-    const double alpha = stan::math::log_sum_exp(x);
-    ctx.scratch[0] = alpha;
-    for (int64_t i = 0; i < x.size(); ++i)
-      if (ctx.idata[i] != 0) value += ctx.idata[i] * (x(i) - alpha);
-  }
-  ctx.out.data[0] = value;
-}
-
-// The logit form adds the adjoints of the terms first, then those of
-// log_sum_exp's callback, which calls std::exp for each element. Eigen's
-// packet exp would change the low bits.
-template <bool Softmax>
-void multinomial_logits_bwd(KernelCtx& ctx) {
-  if (multinomial_softmax_fallback<Softmax>(ctx)) {
-    mult_eval<true, kMultinomialSoftmax>(ctx);
-    return;
-  }
-  double* adj = ctx.in_adj[0].data;
-  if (!adj) return;
-  const double* x = ctx.in[0].data;
-  const int64_t K = ctx.in[0].len;
-  if constexpr (Softmax) {
-    const double m = ctx.scratch[0], sum = ctx.scratch[1];
-    double total = 0.0;
-    for (int64_t i = 0; i < K; ++i) total += ctx.idata[i];
-    for (int64_t i = 0; i < K; ++i)
-      adj[i] +=
-          ctx.out_adj * (ctx.idata[i] * sum - total * std::exp(x[i] - m)) / sum;
-    return;
-  }
-  const double alpha = ctx.scratch[0];
-  double alpha_adj = 0.0;
-  for (int64_t i = K - 1; i >= 0; --i)
-    if (ctx.idata[i] != 0) alpha_adj -= ctx.out_adj * ctx.idata[i];
-  for (int64_t i = 0; i < K; ++i)
-    if (ctx.idata[i] != 0) adj[i] += ctx.out_adj * ctx.idata[i];
-  for (int64_t i = 0; i < K; ++i) adj[i] += alpha_adj * std::exp(x[i] - alpha);
-}
-
-int64_t multinomial_logits_scratch(const Op&, const Slot*) { return 2; }
 
 // ---- the two the recorder cannot take ----------------------------------
 // ordered_probit does `c_vec[i].coeff(0) - lambda_vec[i]` and wiener
@@ -2458,18 +2192,6 @@ double wiener_run(KernelCtx& ctx, unsigned active, WienerPass pass) {
                                  : wiener_run_as<false>(ctx, active, pass);
 }
 
-#define STANLI_TAIL_KERNEL(name, fn, kind, nargs)        \
-  void name##_fwd(KernelCtx& ctx) {                      \
-    unit_seed_clear(ctx);                                \
-    ctx.out.data[0] = fn<false, kind>(ctx);              \
-  }                                                      \
-  void name##_bwd(KernelCtx& ctx) {                      \
-    if (!unit_seed_bwd<nargs>(ctx)) fn<true, kind>(ctx); \
-  }
-STANLI_TAIL_KERNEL(mst, mst_eval, kMst, 4)
-STANLI_TAIL_KERNEL(mstc, mst_eval, kMstChol, 4)
-STANLI_TAIL_KERNEL(dirmult, mult_eval, kDirichletMultinomial, 1)
-#undef STANLI_TAIL_KERNEL
 double* ordered_aligned_tls_work(std::size_t count) {
   thread_local std::vector<double> buf;
   const std::size_t need = count + 8;
@@ -2951,38 +2673,7 @@ int64_t wiener_packed_scratch(const Op& op, const Slot* slots) {
   return slots[op.in[0]].len;
 }
 
-// ---- the last five ------------------------------------------------------
-// lkj_cov(Sigma | mu, sigma, eta): a covariance matrix, two vectors of
-// lognormal hyperparameters for the scales, and the LKJ shape.
-template <bool Grad>
-double lkjcov_eval(KernelCtx& ctx) {
-  const int64_t rows = ctx.idata[0];
-  const int64_t cols = ctx.n_idata >= 2 ? ctx.idata[1] : rows;
-  const bool propto = density_mode(ctx).propto;
-  stan::math::nested_rev_autodiff nested;
-  using stan::math::var;
-  VarM S = tail_m(ctx, 0, rows, cols);
-  VarV mu = tail_v(ctx, 1, ctx.in[1].len);
-  VarV sig = tail_v(ctx, 2, ctx.in[2].len);
-  var eta = ctx.in[3].data[0];
-  const unsigned mask = density_mode(ctx).active & 0xfu;
-  var out;
-  if (!propto) {
-    out = stan::math::lkj_cov_lpdf<false>(S, mu, sig, eta);
-  } else {
-    out = bind_active(mask & 1u, S, [&](const auto& a) {
-      return bind_active(mask & 2u, mu, [&](const auto& b) {
-        return bind_active(mask & 4u, sig, [&](const auto& c) {
-          return bind_active(mask & 8u, eta, [&](const auto& d) {
-            return stan::math::lkj_cov_lpdf<true>(a, b, c, d);
-          });
-        });
-      });
-    });
-  }
-  return finish_replayed_density<Grad>(ctx, out, S, mu, sig, eta);
-}
-
+// ---- the GLMs on the nested tape ----------------------------------------
 // Binomial logit GLM on the nested tape.
 // idata is a GlmLayout over n then N.
 template <typename F>
@@ -3048,13 +2739,6 @@ double blglm_eval(KernelCtx& ctx) {
   return eval(tail_v(ctx, 1, ctx.in[1].len));
 }
 
-void lkjcov_fwd(KernelCtx& ctx) {
-  unit_seed_clear(ctx);
-  ctx.out.data[0] = lkjcov_eval<false>(ctx);
-}
-void lkjcov_bwd(KernelCtx& ctx) {
-  if (!unit_seed_bwd<4>(ctx)) lkjcov_eval<true>(ctx);
-}
 void blglm_fwd(KernelCtx& ctx) { ctx.out.data[0] = blglm_eval(ctx); }
 // Stan Math's categorical_logit_glm_lpmf with every operand active, except
 // for how the log density is summed. Stan Math adds sum(log normalizer),
@@ -3944,26 +3628,15 @@ void register_matrix_kernels() {
   register_kernel(OP_SOFTMAX, softmax);
   register_kernel(OP_GP_COV,
                   Kernel{gp_cov_fwd, gp_cov_bwd, nullptr, make_gp_cov_state});
-  // The wishart, inv_wishart, lkj_corr and multi_gp densities and their
-  // Cholesky forms have no kernel: the MIR lowering inlines them from
-  // runtime/stdlib (stdlib_mir.hpp) before it would emit one. The opcodes
-  // stay so that later ones keep their numbers.
+  // The wishart, inv_wishart, lkj_corr, multi_gp, multi_student_t and
+  // multi_student_t_cholesky densities, lkj_cov, multi_normal_prec,
+  // multinomial, multinomial_logit and dirichlet_multinomial have no kernel:
+  // the MIR lowering inlines them from runtime/stdlib (stdlib_mir.hpp) before
+  // it would emit one, and so does the interpreter. OP_MULTINOMIAL_SOFTMAX_LPMF
+  // has no producer left. The opcodes stay so that later ones keep their
+  // numbers.
   register_kernel(OP_LDLT_D, Kernel{ldlt_d_fwd, nullptr, nullptr});
-  register_kernel(OP_MULTI_STUDENT_T_LPDF,
-                  Kernel{mst_fwd, mst_bwd, unit_seed_scratch<4>});
-  register_kernel(OP_MULTI_STUDENT_T_CHOL_LPDF,
-                  Kernel{mstc_fwd, mstc_bwd, unit_seed_scratch<4>});
-  register_kernel(OP_MULTINOMIAL_LPMF, Kernel{multn_fwd, multn_bwd, nullptr});
-  register_kernel(
-      OP_MULTINOMIAL_LOGIT_LPMF,
-      Kernel{multinomial_logits_fwd<false>, multinomial_logits_bwd<false>,
-             multinomial_logits_scratch});
-  register_kernel(
-      OP_MULTINOMIAL_SOFTMAX_LPMF,
-      Kernel{multinomial_logits_fwd<true>, multinomial_logits_bwd<true>,
-             multinomial_logits_scratch});
-  register_kernel(OP_DIRICHLET_MULTINOMIAL_LPMF,
-                  Kernel{dirmult_fwd, dirmult_bwd, unit_seed_scratch<1>});
+
   register_kernel(OP_ORDERED_LOGISTIC_LPMF, Kernel{ologistic_fwd, ologistic_bwd,
                                                    recorded_tail_scratch<2>});
   register_kernel(OP_ORDERED_PROBIT_LPMF,
@@ -3978,8 +3651,7 @@ void register_matrix_kernels() {
   STANLI_TAIL_CDF_LIST(STANLI_REGISTER_TAIL_CDF)
   STANLI_TAIL_INT_CDF_LIST(STANLI_REGISTER_TAIL_CDF)
 #undef STANLI_REGISTER_TAIL_CDF
-  register_kernel(OP_LKJ_COV_LPDF,
-                  Kernel{lkjcov_fwd, lkjcov_bwd, unit_seed_scratch<4>});
+
   register_kernel(
       OP_BINOMIAL_LOGIT_GLM_LPMF,
       Kernel{blglm_fwd, tail_density_bwd<3>, tail_density_scratch<3>, nullptr,
@@ -4018,8 +3690,7 @@ void register_matrix_kernels() {
   register_kernel(OP_MULTI_NORMAL_LPDF,
                   Kernel{mn_fwd, mn_bwd, tail_density_scratch<3>, nullptr,
                          backward_reads_none});
-  register_kernel(OP_MULTI_NORMAL_PREC_LPDF,
-                  Kernel{mnprec_fwd, mnprec_bwd, unit_seed_scratch<3>});
+
   register_kernel(OP_GEMM, Kernel{gemm_fwd, gemm_bwd, nullptr});
   register_kernel(OP_CROSSPROD, Kernel{crossprod_fwd, crossprod_bwd, nullptr,
                                        nullptr, backward_reads_in0_only});

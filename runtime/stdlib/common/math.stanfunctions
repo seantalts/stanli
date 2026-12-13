@@ -40,3 +40,14 @@ matrix symmetric_part(matrix a) {
 real log_determinant_chol(matrix L) {
   return 2 * sum(log(diagonal(L)));
 }
+
+array[] vector to_col_vectors(array[] row_vector x) {
+  int n = size(x);
+  if (n == 0) {
+    array[0] vector[0] empty;
+    return empty;
+  }
+  array[n] vector[cols(x[1])] out;
+  for (i in 1:n) out[i] = x[i]';
+  return out;
+}

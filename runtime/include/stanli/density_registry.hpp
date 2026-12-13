@@ -150,9 +150,6 @@ struct DensityCallPlan {
   uint8_t variant = 0;
   uint8_t activity_mask = 0;
   bool empty_result = false;
-  // A term of the integer arguments alone, computed once here. Backends
-  // pass it to the kernel as one more real input.
-  std::optional<double> data_term;
 };
 
 struct DensitySpec {
@@ -213,10 +210,6 @@ DensityCallPlan density_call_plan(
     const DensitySpec& spec, const std::vector<DensityCallArgument>& arguments,
     bool propto);
 
-// multinomial_lpmf(y | softmax(x)), called with the logits x in place of
-// softmax(x). Backends select it with mir::multinomial_softmax_logits.
-const DensitySpec& multinomial_softmax_density();
-
 // OP_RUNTIME_INT_DENSITY's payload: a density call whose integer arguments
 // are values that write_array computes as it runs (an RNG draw, an index
 // that a loop or branch picks), so they cannot be packed into idata when
@@ -241,11 +234,6 @@ struct RuntimeIntDensity {
   };
   std::vector<Argument> arguments;
 };
-
-// log(N! / (n_1! ... n_K!)), summed in the order Stan Math uses for the
-// opcode's density.
-double multinomial_coefficient(uint16_t opcode, const int* counts,
-                               int64_t size);
 
 // Stable log binomial coefficient matching
 // stan::math::binomial_coefficient_log.

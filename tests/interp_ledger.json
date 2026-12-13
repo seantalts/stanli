@@ -336,6 +336,7 @@
    "lit/tuples/print_model",
    "lit/udf_names/void_keyword_name",
    "lit/udf_names/void_long_name",
+   "lit/zero_size/multi_student_t_empty_array_invalid_nu",
    "lit/zero_size/ode_rk45_empty_times_function_name",
    "lit/zero_size/wiener_empty_outcome_invalid_bias",
    "lit/zero_size/wiener_empty_outcome_invalid_nondecision_time"

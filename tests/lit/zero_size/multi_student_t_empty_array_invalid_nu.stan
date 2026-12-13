@@ -1,8 +1,6 @@
-// STANLI-LIT: XFAIL
-// STANLI-LIT-EXPECT: OK
+// STANLI-LIT-EXPECT: EVAL_FAIL
 // STANLI-LIT-DATA: {"nu": -1}
 // Stan Math checks nu before it returns 0 for an empty array of outcomes.
-// Lowering folds the call to 0 first (DensityCallPlan::empty_result).
 data {
   array[0] vector[2] y;
   real nu;

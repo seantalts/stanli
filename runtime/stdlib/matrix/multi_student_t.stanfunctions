@@ -1,0 +1,219 @@
+// multi_student_t_lpdf(y | nu, mu, Sigma), after Stan Math's
+// prim/prob/multi_student_t_lpdf.hpp.
+real multi_student_t_lpdf(vector y, real nu, vector mu, matrix Sigma) {
+  check_not_nan("multi_student_t", "Degrees of freedom parameter", nu);
+  check_positive("multi_student_t", "Degrees of freedom parameter", nu);
+  check_finite("multi_student_t", "Degrees of freedom parameter", nu);
+  int K = rows(y);
+  if (K == 0) return 0;
+  if (K != rows(mu))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and size of location parameter (", rows(mu),
+                ") must match in size");
+  if (K != rows(Sigma))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and rows of scale parameter (", rows(Sigma),
+                ") must match in size");
+  if (K != cols(Sigma))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and columns of scale parameter (", cols(Sigma),
+                ") must match in size");
+  check_finite_vector("multi_student_t", "Location parameter", mu);
+  check_not_nan_vector("multi_student_t", "Random variable", y);
+  check_symmetric("multi_student_t", "Scale parameter", Sigma);
+  check_ldlt_factor("multi_student_t", "LDLT_Factor of scale parameter", Sigma);
+  real lp = 0;
+  if (include_summand(nu)) {
+    lp += lgamma(0.5 * (nu + K));
+    lp -= lgamma(0.5 * nu);
+    lp -= 0.5 * K * log(nu);
+  }
+  if (include_summand()) lp -= 0.5 * K * 1.14472988584940017414;
+  if (include_summand(y, nu, mu, Sigma)) {
+    matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+    if (include_summand(Sigma)) lp -= 0.5 * log_determinant_chol(L);
+    vector[K] half = mdivide_left_tri_low(L, y - mu);
+    lp -= 0.5 * (nu + K) * log1p(dot_self(half) / nu);
+  }
+  return lp;
+}
+
+real multi_student_t_lpdf(array[] vector y, real nu, vector mu, matrix Sigma) {
+  check_not_nan("multi_student_t", "Degrees of freedom parameter", nu);
+  check_positive("multi_student_t", "Degrees of freedom parameter", nu);
+  check_finite("multi_student_t", "Degrees of freedom parameter", nu);
+  int N = size(y);
+  if (N == 0) return 0;
+  int K = rows(y[1]);
+  if (K == 0) return 0;
+  if (K != rows(mu))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and size of location parameter (", rows(mu),
+                ") must match in size");
+  if (K != rows(Sigma))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and rows of scale parameter (", rows(Sigma),
+                ") must match in size");
+  if (K != cols(Sigma))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and columns of scale parameter (", cols(Sigma),
+                ") must match in size");
+  check_finite_vector("multi_student_t", "Location parameter", mu);
+  for (i in 1:N)
+    check_not_nan_vector("multi_student_t", "Random variable", y[i]);
+  check_symmetric("multi_student_t", "Scale parameter", Sigma);
+  check_ldlt_factor("multi_student_t", "LDLT_Factor of scale parameter", Sigma);
+  real lp = 0;
+  if (include_summand(nu)) {
+    lp += lgamma(0.5 * (nu + K)) * N;
+    lp -= lgamma(0.5 * nu) * N;
+    lp -= 0.5 * K * log(nu) * N;
+  }
+  if (include_summand()) lp -= 0.5 * K * 1.14472988584940017414 * N;
+  if (include_summand(y, nu, mu, Sigma)) {
+    matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+    if (include_summand(Sigma)) lp -= 0.5 * log_determinant_chol(L) * N;
+    matrix[K, N] diff;
+    for (i in 1:N) diff[, i] = y[i] - mu;
+    row_vector[N] q = columns_dot_self(mdivide_left_tri_low(L, diff));
+    lp -= 0.5 * (nu + K) * sum(log1p(q / nu));
+  }
+  return lp;
+}
+
+real multi_student_t_lpdf(vector y, real nu, array[] vector mu, matrix Sigma) {
+  check_not_nan("multi_student_t", "Degrees of freedom parameter", nu);
+  check_positive("multi_student_t", "Degrees of freedom parameter", nu);
+  check_finite("multi_student_t", "Degrees of freedom parameter", nu);
+  int N = size(mu);
+  if (N == 0) return 0;
+  int K = rows(y);
+  if (K == 0) return 0;
+  if (K != rows(mu[1]))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and size of location parameter (", rows(mu[1]),
+                ") must match in size");
+  if (K != rows(Sigma))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and rows of scale parameter (", rows(Sigma),
+                ") must match in size");
+  if (K != cols(Sigma))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and columns of scale parameter (", cols(Sigma),
+                ") must match in size");
+  for (i in 1:N) {
+    check_finite_vector("multi_student_t", "Location parameter", mu[i]);
+    if (i == 1) check_not_nan_vector("multi_student_t", "Random variable", y);
+  }
+  check_symmetric("multi_student_t", "Scale parameter", Sigma);
+  check_ldlt_factor("multi_student_t", "LDLT_Factor of scale parameter", Sigma);
+  real lp = 0;
+  if (include_summand(nu)) {
+    lp += lgamma(0.5 * (nu + K)) * N;
+    lp -= lgamma(0.5 * nu) * N;
+    lp -= 0.5 * K * log(nu) * N;
+  }
+  if (include_summand()) lp -= 0.5 * K * 1.14472988584940017414 * N;
+  if (include_summand(y, nu, mu, Sigma)) {
+    matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+    if (include_summand(Sigma)) lp -= 0.5 * log_determinant_chol(L) * N;
+    matrix[K, N] diff;
+    for (i in 1:N) diff[, i] = y - mu[i];
+    row_vector[N] q = columns_dot_self(mdivide_left_tri_low(L, diff));
+    lp -= 0.5 * (nu + K) * sum(log1p(q / nu));
+  }
+  return lp;
+}
+
+real multi_student_t_lpdf(array[] vector y, real nu, array[] vector mu,
+                          matrix Sigma) {
+  check_not_nan("multi_student_t", "Degrees of freedom parameter", nu);
+  check_positive("multi_student_t", "Degrees of freedom parameter", nu);
+  check_finite("multi_student_t", "Degrees of freedom parameter", nu);
+  check_consistent_sizes_mvt("multi_student_t", "y", size(y), "mu", size(mu));
+  int N = size(y);
+  if (N == 0) return 0;
+  int K = rows(y[1]);
+  if (K == 0) return 0;
+  if (K != rows(mu[1]))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and size of location parameter (", rows(mu[1]),
+                ") must match in size");
+  if (K != rows(Sigma))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and rows of scale parameter (", rows(Sigma),
+                ") must match in size");
+  if (K != cols(Sigma))
+    fatal_error("multi_student_t: Size of random variable (", K,
+                ") and columns of scale parameter (", cols(Sigma),
+                ") must match in size");
+  for (i in 1:N) {
+    check_finite_vector("multi_student_t", "Location parameter", mu[i]);
+    check_not_nan_vector("multi_student_t", "Random variable", y[i]);
+  }
+  check_symmetric("multi_student_t", "Scale parameter", Sigma);
+  check_ldlt_factor("multi_student_t", "LDLT_Factor of scale parameter", Sigma);
+  real lp = 0;
+  if (include_summand(nu)) {
+    lp += lgamma(0.5 * (nu + K)) * N;
+    lp -= lgamma(0.5 * nu) * N;
+    lp -= 0.5 * K * log(nu) * N;
+  }
+  if (include_summand()) lp -= 0.5 * K * 1.14472988584940017414 * N;
+  if (include_summand(y, nu, mu, Sigma)) {
+    matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+    if (include_summand(Sigma)) lp -= 0.5 * log_determinant_chol(L) * N;
+    matrix[K, N] diff;
+    for (i in 1:N) diff[, i] = y[i] - mu[i];
+    row_vector[N] q = columns_dot_self(mdivide_left_tri_low(L, diff));
+    lp -= 0.5 * (nu + K) * sum(log1p(q / nu));
+  }
+  return lp;
+}
+
+real multi_student_t_lpdf(vector y, real nu, row_vector mu, matrix Sigma) {
+  return multi_student_t_lupdf(y | nu, mu', Sigma);
+}
+real multi_student_t_lpdf(row_vector y, real nu, vector mu, matrix Sigma) {
+  return multi_student_t_lupdf(y' | nu, mu, Sigma);
+}
+real multi_student_t_lpdf(row_vector y, real nu, row_vector mu, matrix Sigma) {
+  return multi_student_t_lupdf(y' | nu, mu', Sigma);
+}
+real multi_student_t_lpdf(vector y, real nu, array[] row_vector mu,
+                          matrix Sigma) {
+  return multi_student_t_lupdf(y | nu, to_col_vectors(mu), Sigma);
+}
+real multi_student_t_lpdf(row_vector y, real nu, array[] vector mu,
+                          matrix Sigma) {
+  return multi_student_t_lupdf(y' | nu, mu, Sigma);
+}
+real multi_student_t_lpdf(row_vector y, real nu, array[] row_vector mu,
+                          matrix Sigma) {
+  return multi_student_t_lupdf(y' | nu, to_col_vectors(mu), Sigma);
+}
+real multi_student_t_lpdf(array[] vector y, real nu, row_vector mu,
+                          matrix Sigma) {
+  return multi_student_t_lupdf(y | nu, mu', Sigma);
+}
+real multi_student_t_lpdf(array[] vector y, real nu, array[] row_vector mu,
+                          matrix Sigma) {
+  return multi_student_t_lupdf(y | nu, to_col_vectors(mu), Sigma);
+}
+real multi_student_t_lpdf(array[] row_vector y, real nu, vector mu,
+                          matrix Sigma) {
+  return multi_student_t_lupdf(to_col_vectors(y) | nu, mu, Sigma);
+}
+real multi_student_t_lpdf(array[] row_vector y, real nu, row_vector mu,
+                          matrix Sigma) {
+  return multi_student_t_lupdf(to_col_vectors(y) | nu, mu', Sigma);
+}
+real multi_student_t_lpdf(array[] row_vector y, real nu, array[] vector mu,
+                          matrix Sigma) {
+  return multi_student_t_lupdf(to_col_vectors(y) | nu, mu, Sigma);
+}
+real multi_student_t_lpdf(array[] row_vector y, real nu, array[] row_vector mu,
+                          matrix Sigma) {
+  return multi_student_t_lupdf(to_col_vectors(y) | nu, to_col_vectors(mu),
+                               Sigma);
+}
