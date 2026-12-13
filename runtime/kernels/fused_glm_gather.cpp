@@ -1086,10 +1086,10 @@ void fused_glm_fwd(KernelCtx& ctx) {
   const bool propto = s.mode.propto;
   const bool beta_sums = record && s.active(s.bits.beta);
   const bool aux_partial = record && s.active(s.bits.aux);
+  ScratchMark scratch(ctx_scratch(ctx));
   // The sums, in Stan Math's order (see Redux4).
-  // Chunk c's column sums are cols[c * ncols, (c + 1) * ncols); chunk 0's
+  // Chunk c's column sums are col_pool[c * ncols, (c + 1) * ncols); chunk 0's
   // end up holding the whole.
-  thread_local std::vector<Pair2> cols;
   const int64_t ncols = beta_sums && K >= 2 ? K : 0;
   Inner8 col1;
   double S = 0.0, dsum_v = 0.0;
@@ -1105,7 +1105,8 @@ void fused_glm_fwd(KernelCtx& ctx) {
   double dg_phi = 0.0;
   // lgamma(y + phi) and digamma(y + phi) per distinct outcome, with a
   // scalar phi (FusedGlmOutcomeData).
-  thread_local std::vector<double> lg_memo, dg_memo;
+  double* lg_memo = nullptr;
+  double* dg_memo = nullptr;
   const int32_t* rank = nullptr;
   if (s.family == GlmFamily::NegBinomial2Log) {
     if (!s.aux_vec) log_phi = std::log(s.aux[0]);
@@ -1118,8 +1119,8 @@ void fused_glm_fwd(KernelCtx& ctx) {
       const std::vector<int>& D = s.outcome->distinct;
       if (!D.empty() && (inc_phi || aux_partial)) {
         rank = s.outcome->rank.data();
-        if (inc_phi) lg_memo.resize(D.size());
-        if (aux_partial) dg_memo.resize(D.size());
+        if (inc_phi) lg_memo = scratch.alloc<double>(D.size());
+        if (aux_partial) dg_memo = scratch.alloc<double>(D.size());
         for (size_t j = 0; j < D.size(); ++j) {
           const double yp = D[j] + phi;
           if (inc_phi) lg_memo[j] = stan::math::lgamma(yp);
@@ -1150,12 +1151,10 @@ void fused_glm_fwd(KernelCtx& ctx) {
   const int64_t sum_cols = beta_sums && K >= 2 ? std::min<int64_t>(K, 4) : 0;
   const BlockSumsFn sums_fn = block_sums_for(sum_cols);
   // Rows [r0, r1) into the sums A. Its locals shadow the caller's sums, so
-  // that they stay in registers, and they read no thread_local storage: a
-  // worker thread may run this.
-  // thread_local lookups cost a call on some systems: only negbin reads these.
-  const bool memo = s.family == GlmFamily::NegBinomial2Log;
-  const double* lg_memo_p = memo ? lg_memo.data() : nullptr;
-  const double* dg_memo_p = memo ? dg_memo.data() : nullptr;
+  // that they stay in registers; all scratch buffers are allocated on the
+  // calling thread's arena before row_for and never touched concurrently.
+  const double* lg_memo_p = lg_memo;
+  const double* dg_memo_p = dg_memo;
   bool part[2] = {false, false};
   // Whether the backward reads d row by row. When it does not, a block
   // keeps its d in L1; the blocks with the last eight rows still store
@@ -1403,8 +1402,9 @@ void fused_glm_fwd(KernelCtx& ctx) {
   const int64_t P = plan.chunks;
   Pair2* col_pool = nullptr;
   if (ncols > 0) {
-    cols.assign((size_t)(P * ncols), Pair2());
-    col_pool = cols.data();
+    const auto n_col_pairs = static_cast<size_t>(P * ncols);
+    col_pool = scratch.alloc<Pair2>(n_col_pairs);
+    std::fill_n(col_pool, n_col_pairs, Pair2());
   }
   // `one` holds the sums of the whole call; with more than one chunk, the
   // chunks' sums are combined into it. Its address is never taken, so
@@ -1414,16 +1414,13 @@ void fused_glm_fwd(KernelCtx& ctx) {
   one.nb_phi = nb_phi;
   FwdSums* all = nullptr;
   if (P > 1) {
-    thread_local std::vector<FwdSums> pool;
-    if ((int64_t)pool.size() < P) pool.resize((size_t)P);
-    all = pool.data();
+    all = scratch.alloc<FwdSums>(static_cast<size_t>(P));
     for (int64_t c = 0; c < P; ++c) {
       all[c] = FwdSums();
       all[c].cols = col_pool + c * ncols;
     }
     all[0].nb_phi = nb_phi;
   }
-  thread_local std::vector<GroupEntry> entries[2];
   if (P > 1 && record && s.active(s.bits.alpha)) {
     for (int k = 0; k < s.n_gathers && k < 2; ++k) {
       const bool sorted =
@@ -1433,9 +1430,9 @@ void fused_glm_fwd(KernelCtx& ctx) {
       const int64_t G = k ? s.G2 : s.G1;
       if (!sorted || N < kGroupRowsMin * G) continue;
       part[k] = true;
-      if ((int64_t)entries[k].size() < N) entries[k].resize((size_t)N);
+      GroupEntry* entry_buf = scratch.alloc<GroupEntry>(static_cast<size_t>(N));
       for (int64_t c = 0; c < P; ++c)
-        all[c].entries[k] = entries[k].data() + plan.begin(c);
+        all[c].entries[k] = entry_buf + plan.begin(c);
     }
   }
   if (P > 1 && record) {
@@ -1492,19 +1489,18 @@ void fused_glm_fwd(KernelCtx& ctx) {
     if (!part[k]) continue;
     const int64_t G = k ? s.G2 : s.G1;
     double* out = k ? sc.part2 : sc.part1;
-    thread_local std::vector<double> err;
-    err.assign((size_t)G, 0.0);
+    double* err = scratch.alloc_zero<double>(static_cast<size_t>(G));
     std::fill(out, out + G, 0.0);
     for (int64_t c = 0; c < P; ++c) {
       const FwdSums& o = all[c];
       for (int64_t e = 0; e < o.n_entries[k]; ++e) {
         const GroupEntry& g = o.entries[k][e];
-        two_sum_into(out[g.group], g.sum, err[(size_t)g.group]);
-        err[(size_t)g.group] += g.err;
+        two_sum_into(out[g.group], g.sum, err[g.group]);
+        err[g.group] += g.err;
       }
     }
     for (int64_t j = 0; j < G; ++j)
-      if (std::isfinite(out[j])) out[j] += err[(size_t)j];
+      if (std::isfinite(out[j])) out[j] += err[j];
     part_valid += k ? 4.0 : 2.0;
   }
   double logp = 0.0;
@@ -1559,7 +1555,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
       double v = 0.0;
       if (beta_sums)
         v = K == 1 ? col1.finish(N, s.X, sc.d)
-                   : cols[(size_t)k].finish(N, s.X + k * N, sc.d);
+                   : col_pool[k].finish(N, s.X + k * N, sc.d);
       sc.xtd[k] = v;
     }
     *sc.dsum = dsum_v;
@@ -1668,7 +1664,8 @@ void fused_glm_bwd(KernelCtx& ctx) {
         return Z ? v(n) * Z[z_vec ? n : 0] : v(n);
       };
       if (N > kPlainSumMax * G) {
-        scatter_add(adj, G, N, [J](int64_t n) { return J[n]; }, g);
+        scatter_add(
+            adj, G, N, [J](int64_t n) { return J[n]; }, g, ctx_scratch(ctx));
       } else {
         int64_t n = 0;
         while (n < N) {

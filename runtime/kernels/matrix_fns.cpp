@@ -2395,17 +2395,6 @@ double ordered_logistic_core_with_bufs(
   return logp;
 }
 
-[[gnu::noinline]] double ordered_logistic_core_heap(
-    const double* loc, const int* y, int64_t N, bool scalar_y,
-    const double* cut, int64_t n_cuts, double* d_loc, double* d_cuts) {
-  const auto nc = static_cast<std::size_t>(n_cuts);
-  std::vector<double> buf(5 * nc);
-  return ordered_logistic_core_with_bufs(
-      loc, y, N, scalar_y, cut, n_cuts, d_loc, d_cuts, buf.data(),
-      buf.data() + nc, buf.data() + 2 * nc, d_cuts, buf.data() + 3 * nc,
-      buf.data() + 4 * nc);
-}
-
 // Single-pass ordered-logistic log-PMF and gradient core shared by
 // ordered_logistic_lpmf_fused and olglm_fwd. Precomputes the n_cuts - 1
 // interior cutpoint terms once using std::expm1 whenever diff > -ln(2)
@@ -2415,25 +2404,23 @@ double ordered_logistic_core_with_bufs(
 // with chunk-compensated summation for N > kPairwiseBlock.
 double ordered_logistic_core(const double* loc, const int* y, int64_t N,
                              bool scalar_y, const double* cut, int64_t n_cuts,
-                             double* d_loc, double* d_cuts) {
+                             double* d_loc, double* d_cuts,
+                             ScratchArena* arena = nullptr) {
   if (n_cuts == 0) {
     if (d_loc != nullptr) std::fill_n(d_loc, static_cast<std::size_t>(N), 0.0);
     return 0.0;
   }
-  constexpr int64_t kStackCuts = 64;
-  if (n_cuts > kStackCuts) {
-    return ordered_logistic_core_heap(loc, y, N, scalar_y, cut, n_cuts, d_loc,
-                                      d_cuts);
-  }
-  double log1m_stack[kStackCuts];
-  double ediff_stack[kStackCuts];
-  double ediff_ratio_stack[kStackCuts];
-  double cut_sum_stack[kStackCuts];
-  double cut_err_stack[kStackCuts];
-  double cut_chunk_stack[kStackCuts];
+  ScratchMark scratch(arena);
+  const auto nc = static_cast<std::size_t>(n_cuts);
+  double* log1m_exp_diff = scratch.alloc<double>(nc);
+  double* ediff_tbl = scratch.alloc<double>(nc);
+  double* ediff_ratio = scratch.alloc<double>(nc);
+  double* cut_sum = d_loc != nullptr ? scratch.alloc<double>(nc) : nullptr;
+  double* cut_err = d_loc != nullptr ? scratch.alloc<double>(nc) : nullptr;
+  double* cut_chunk = d_loc != nullptr ? scratch.alloc<double>(nc) : nullptr;
   return ordered_logistic_core_with_bufs(
-      loc, y, N, scalar_y, cut, n_cuts, d_loc, d_cuts, log1m_stack, ediff_stack,
-      ediff_ratio_stack, cut_sum_stack, cut_err_stack, cut_chunk_stack);
+      loc, y, N, scalar_y, cut, n_cuts, d_loc, d_cuts, log1m_exp_diff,
+      ediff_tbl, ediff_ratio, cut_sum, cut_err, cut_chunk);
 }
 void ordered_logistic_lpmf_fused(KernelCtx& ctx,
                                  const VectorizedLayout& layout) {
@@ -2490,9 +2477,10 @@ void ordered_logistic_lpmf_fused(KernelCtx& ctx,
     stan::math::check_size_match(function, "Integers", n, "Locations", L);
   const int64_t N = scalar_lambda ? 1 : L;
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
-  *o.value = ordered_logistic_core(lambda, y, N, /*scalar_y=*/false, cut, C,
-                                   need_grad ? o.lambda_buf : nullptr,
-                                   need_grad ? o.cut_buf : nullptr);
+  *o.value =
+      ordered_logistic_core(lambda, y, N, /*scalar_y=*/false, cut, C,
+                            need_grad ? o.lambda_buf : nullptr,
+                            need_grad ? o.cut_buf : nullptr, ctx_scratch(ctx));
   if (need_grad) *o.connected = 1.0;
 }
 
@@ -2909,36 +2897,21 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
   // matrix expressions and 0-ULP bitwise parity on partials while vectorizing
   // exp/max/sum along contiguous columns (NEON on arm64, pure baseline SSE2 on
   // x86-64) and skipping inactive parameter derivatives.
-  struct ClglmWorkspace {
-    std::vector<double> lin;
-    std::vector<double> exp_lin;
-    std::vector<double> lin_max;
-    std::vector<double> sum_exp;
-    std::vector<double> inv_sum_exp_lin;
-    std::vector<double> row_lp;
-    std::vector<double> beta_y;
-    std::vector<double> x_prod;
-
-    static double* ensure(std::vector<double>& buf, int64_t need) {
-      if (static_cast<int64_t>(buf.size()) < need)
-        buf.resize(static_cast<size_t>(need));
-      return buf.data();
-    }
-  };
-  thread_local ClglmWorkspace ws;
-  const int64_t rc = rows * classes;
-  Eigen::Map<Array<double, Dynamic, Dynamic>> lin(
-      ClglmWorkspace::ensure(ws.lin, rc), rows, classes);
-  Eigen::Map<Array<double, Dynamic, Dynamic>> exp_lin(
-      ClglmWorkspace::ensure(ws.exp_lin, rc), rows, classes);
-  Eigen::Map<Array<double, Dynamic, 1>> lin_max(
-      ClglmWorkspace::ensure(ws.lin_max, rows), rows);
-  Eigen::Map<Array<double, Dynamic, 1>> sum_exp(
-      ClglmWorkspace::ensure(ws.sum_exp, rows), rows);
+  ScratchMark scratch(ctx_scratch(ctx));
+  const auto rc = static_cast<size_t>(rows * classes);
+  const auto rsz = static_cast<size_t>(rows);
+  Eigen::Map<Array<double, Dynamic, Dynamic>> lin(scratch.alloc<double>(rc),
+                                                  rows, classes);
+  Eigen::Map<Array<double, Dynamic, Dynamic>> exp_lin(scratch.alloc<double>(rc),
+                                                      rows, classes);
+  Eigen::Map<Array<double, Dynamic, 1>> lin_max(scratch.alloc<double>(rsz),
+                                                rows);
+  Eigen::Map<Array<double, Dynamic, 1>> sum_exp(scratch.alloc<double>(rsz),
+                                                rows);
   Eigen::Map<Array<double, Dynamic, 1>> inv_sum_exp_lin(
-      ClglmWorkspace::ensure(ws.inv_sum_exp_lin, rows), rows);
-  Eigen::Map<Array<double, Dynamic, 1>> row_lp(
-      ClglmWorkspace::ensure(ws.row_lp, rows), rows);
+      scratch.alloc<double>(rsz), rows);
+  Eigen::Map<Array<double, Dynamic, 1>> row_lp(scratch.alloc<double>(rsz),
+                                               rows);
 
   lin.matrix().noalias() = x_val * beta_val;
   lin.rowwise() += alpha_val.transpose().array();
@@ -2995,7 +2968,7 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
   if (!values_only(ctx) && ctx.scratch != nullptr) {
     if (active_mask & 1u) {
       Eigen::Map<Eigen::MatrixXd> x_prod(
-          ClglmWorkspace::ensure(ws.x_prod, rows * cols), rows, cols);
+          scratch.alloc<double>(static_cast<size_t>(rows * cols)), rows, cols);
       x_prod.noalias() = exp_lin.matrix() * beta_val.transpose();
       if (cols == 1) {
         double* dx = s.buf[0];
@@ -3012,7 +2985,8 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
       } else {
         Eigen::Map<Eigen::MatrixXd> x_partials(s.buf[0], rows, cols);
         Eigen::Map<Array<double, Dynamic, Dynamic>> beta_y(
-            ClglmWorkspace::ensure(ws.beta_y, rows * cols), rows, cols);
+            scratch.alloc<double>(static_cast<size_t>(rows * cols)), rows,
+            cols);
         if (scalar_y) {
           beta_y.rowwise() = beta_val.col(y_data[0] - 1).transpose().array();
         } else {
@@ -3175,14 +3149,8 @@ void olglm_fwd(KernelCtx& ctx) {
     if (need_grad) ctx.scratch[conn_off] = 0.0;
     return;
   }
-  constexpr int64_t kStackRows = 1024;
-  double loc_stack[kStackRows];
-  std::vector<double> loc_heap;
-  double* loc = loc_stack;
-  if (rows > kStackRows) {
-    loc_heap.resize(static_cast<size_t>(rows));
-    loc = loc_heap.data();
-  }
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* loc = scratch.alloc<double>(static_cast<size_t>(rows));
   const CMapM X(ctx.in[0].data, rows, cols);
   const CMapV beta(ctx.in[1].data, cols);
   Eigen::Map<VecD>(loc, rows) = X * beta;
@@ -3196,8 +3164,8 @@ void olglm_fwd(KernelCtx& ctx) {
   double* dloc = need_grad ? ctx.scratch : nullptr;
   double* d_beta = need_grad ? (ctx.scratch + ctx.in[0].len) : nullptr;
   double* d_cuts = need_grad ? (d_beta + ctx.in[1].len) : nullptr;
-  const double logp =
-      ordered_logistic_core(loc, y, rows, scalar_y, cut, n_cuts, dloc, d_cuts);
+  const double logp = ordered_logistic_core(loc, y, rows, scalar_y, cut, n_cuts,
+                                            dloc, d_cuts, scratch.arena());
   if (need_grad) {
     Eigen::Map<VecD>(d_beta, cols) = X.transpose() * CMapV(dloc, rows);
     ctx.scratch[conn_off] = kOlglmLocationScratch;

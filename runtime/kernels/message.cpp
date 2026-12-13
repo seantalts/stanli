@@ -288,8 +288,10 @@ bool leaf_valid_fast(const double* one, int64_t rows, int64_t cols,
 
 }  // namespace
 
-void check_structured_value(const double* values, int64_t len,
-                            const StructuredCheckSpec& spec) {
+namespace {
+void check_structured_value_with_arena(const double* values, int64_t len,
+                                       const StructuredCheckSpec& spec,
+                                       ScratchArena* arena) {
   const size_t leaf_rank = spec.leaf == StructuredLeaf::Matrix ? 2 : 1;
   if (spec.dims.size() < leaf_rank || len < 0 ||
       (len != 0 && values == nullptr))
@@ -340,22 +342,9 @@ void check_structured_value(const double* values, int64_t len,
     return;
   }
 
-  constexpr int64_t kStackLeaf = 64;
-  double stack_leaf[kStackLeaf];
-  std::vector<double> heap_leaf;
-  double* gathered = stack_leaf;
-  if (leaf_len > kStackLeaf) {
-    heap_leaf.resize((size_t)leaf_len);
-    gathered = heap_leaf.data();
-  }
-  constexpr size_t kStackRank = 8;
-  int64_t stack_idx[kStackRank];
-  std::vector<int64_t> heap_idx;
-  int64_t* index = stack_idx;
-  if (outer_rank > kStackRank) {
-    heap_idx.resize(outer_rank);
-    index = heap_idx.data();
-  }
+  ScratchMark scratch(arena);
+  double* gathered = scratch.alloc<double>(static_cast<size_t>(leaf_len));
+  int64_t* index = scratch.alloc<int64_t>(outer_rank);
   for (int64_t leaf = 0; leaf < batch; ++leaf) {
     int64_t rem = leaf;
     for (size_t d = outer_rank; d-- > 0;) {
@@ -373,6 +362,12 @@ void check_structured_value(const double* values, int64_t len,
     if (!leaf_valid_fast(gathered, rows, cols, spec))
       check_leaf_slow(leaf, gathered);
   }
+}
+}  // namespace
+
+void check_structured_value(const double* values, int64_t len,
+                            const StructuredCheckSpec& spec) {
+  check_structured_value_with_arena(values, len, spec, nullptr);
 }
 
 void check_bound_value(const double* values, int64_t len, const double* bound,
@@ -489,8 +484,9 @@ void print_fwd(KernelCtx& ctx) {
 void check_structured_fwd(KernelCtx& ctx) {
   if (ctx.n_in != 1 || ctx.out.len != 1 || ctx.udata == nullptr)
     throw std::logic_error("malformed structured-check op");
-  check_structured_value(ctx.in[0].data, ctx.in[0].len,
-                         *static_cast<const StructuredCheckSpec*>(ctx.udata));
+  check_structured_value_with_arena(
+      ctx.in[0].data, ctx.in[0].len,
+      *static_cast<const StructuredCheckSpec*>(ctx.udata), ctx_scratch(ctx));
   ctx.out.data[0] = 0.0;
 }
 

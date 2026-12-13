@@ -12,12 +12,12 @@
 #ifndef STANLI_PAIRWISE_SUM_HPP
 #define STANLI_PAIRWISE_SUM_HPP
 
+#include <stanli/kernel_types.hpp>
 #include <stanli/stanli_jit.h>
 
-#include <cmath>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
-#include <vector>
 
 namespace stanli {
 
@@ -196,13 +196,12 @@ inline constexpr int64_t kScatterLaneSlotsMax = 512;
 // lost.
 template <typename Slot, typename Value>
 void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
-                       const Slot& slot, const Value& value) {
-  thread_local std::vector<double> buffer;
+                       const Slot& slot, const Value& value,
+                       ScratchArena* scratch = nullptr) {
+  ScratchMark mark(scratch);
   if (n_slots > kScatterLaneSlotsMax) {
     const auto size = static_cast<size_t>(n_slots);
-    if (buffer.size() < size) buffer.resize(size);
-    double* error = buffer.data();
-    std::fill(error, error + size, 0.0);
+    double* error = mark.alloc_zero<double>(size);
     int64_t k = 0;
     while (k < n) {
       const auto s = static_cast<int64_t>(slot(k));
@@ -219,10 +218,8 @@ void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
   }
   constexpr int L = kScatterLanes;
   const auto size = static_cast<size_t>(2 * L * n_slots);
-  if (buffer.size() < size) buffer.resize(size);
-  double* sum = buffer.data();
+  double* sum = mark.alloc_zero<double>(size);
   double* error = sum + L * n_slots;
-  std::fill(sum, sum + size, 0.0);
   int64_t k = 0;
   while (k + L <= n) {
     int64_t s[L];
@@ -268,7 +265,8 @@ void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
 // scatter calls that target the same adjoint cell.
 template <typename Slot, typename Value>
 void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
-                      const Slot& slot, const Value& value) {
+                      const Slot& slot, const Value& value,
+                      ScratchArena* scratch = nullptr) {
   if (n <= 0 || n_slots <= 0) return;
   constexpr int L = kScatterLanes;
   // Run-structured indices (e.g. sorted group/doc ids, regardless of n_slots):
@@ -341,12 +339,10 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
     return;
   }
   if (n >= kScatterLanes * n_slots && n_slots <= kScatterLaneSlotsMax) {
-    thread_local std::vector<double> buffer;
+    ScratchMark mark(scratch);
     const auto size = static_cast<size_t>(2 * L * n_slots);
-    if (buffer.size() < size) buffer.resize(size);
-    double* sum = buffer.data();
+    double* sum = mark.alloc_zero<double>(size);
     double* error = sum + L * n_slots;
-    std::fill(sum, sum + size, 0.0);
     int64_t k = 0;
     while (k + L <= n) {
       int64_t s[L];
@@ -433,23 +429,22 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
 // fewer ends on the plain running sum. slot(k) must lie in [0, n_slots).
 template <typename Slot, typename Value>
 void scatter_add(double* slots, int64_t n_slots, int64_t n, const Slot& slot,
-                 const Value& value) {
+                 const Value& value, ScratchArena* scratch = nullptr) {
   if (n <= kPairwiseBlock) {  // no slot can receive a long sum
     for (int64_t k = 0; k < n; ++k) slots[slot(k)] += value(k);
     return;
   }
   if (n >= kScatterLanes * n_slots) {
-    scatter_add_dense(slots, n_slots, n, slot, value);
+    scatter_add_dense(slots, n_slots, n, slot, value, scratch);
     return;
   }
   struct Correction {
     double error = 0.0;
     int64_t count = 0;
   };
-  // All zero between calls: finish() clears every entry that was used.
-  thread_local std::vector<Correction> corrections;
-  if (static_cast<int64_t>(corrections.size()) < n_slots)
-    corrections.resize(static_cast<size_t>(n_slots));
+  ScratchMark mark(scratch);
+  Correction* corrections =
+      mark.alloc_zero<Correction>(static_cast<size_t>(n_slots));
   // A run of values for one slot is added in registers.
   for (int64_t k = 0; k < n;) {
     const auto s = static_cast<size_t>(slot(k));
@@ -470,7 +465,7 @@ void scatter_add(double* slots, int64_t n_slots, int64_t n, const Slot& slot,
     Correction& c = corrections[s];
     if (c.count > kPairwiseBlock && std::isfinite(slots[s]))
       slots[s] += c.error;
-    c = Correction{};
+    c.count = 0;
   };
   if (n_slots <= n) {
     for (int64_t s = 0; s < n_slots; ++s) finish(static_cast<size_t>(s));

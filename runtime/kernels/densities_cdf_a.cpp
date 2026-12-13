@@ -27,8 +27,6 @@ namespace dens {
 
 namespace {
 
-constexpr int64_t kBcastStackCap = 64;
-
 // Stan Math parameter labels per legacy CDF, ordered by (int args..., real
 // args...), used only on std::domain_error in mixed scalar/vector calls to
 // strip "[1]" when the failing argument was scalar.
@@ -163,16 +161,13 @@ constexpr bool cdf_checks_after_empty(Opcode code) {
 }
 
 struct RealArgBuf {
-  double stack_in[kBcastStackCap];
-  double stack_grad[kBcastStackCap];
-  std::vector<double> heap_in;
-  std::vector<double> heap_grad;
   const double* in_ptr = nullptr;
   int64_t in_len = 0;
   double* grad_ptr = nullptr;
   bool broadcast = false;
 
-  void prepare(const Desc& d, int64_t target_len, bool collapse_to_zero) {
+  void prepare(ScratchMark& scratch, const Desc& d, int64_t target_len,
+               bool collapse_to_zero) {
     if (collapse_to_zero && d.len == 1) {
       in_ptr = d.data;
       in_len = 0;
@@ -183,17 +178,11 @@ struct RealArgBuf {
     if (d.len == 1 && target_len > 1) {
       broadcast = true;
       in_len = target_len;
-      if (target_len <= kBcastStackCap) {
-        std::fill_n(stack_in, target_len, d.data[0]);
-        std::fill_n(stack_grad, target_len, 0.0);
-        in_ptr = stack_in;
-        grad_ptr = stack_grad;
-      } else {
-        heap_in.assign(static_cast<size_t>(target_len), d.data[0]);
-        heap_grad.assign(static_cast<size_t>(target_len), 0.0);
-        in_ptr = heap_in.data();
-        grad_ptr = heap_grad.data();
-      }
+      const auto n = static_cast<size_t>(target_len);
+      double* in_buf = scratch.alloc<double>(n);
+      std::fill_n(in_buf, target_len, d.data[0]);
+      in_ptr = in_buf;
+      grad_ptr = scratch.alloc_zero<double>(n);
       return;
     }
     in_ptr = d.data;
@@ -209,13 +198,11 @@ struct RealArgBuf {
 };
 
 struct IntArgBuf {
-  int stack_in[kBcastStackCap];
-  std::vector<int> heap_in;
   const int* ptr = nullptr;
   int64_t len = 0;
 
-  void prepare(const int* data, int64_t n, bool can_broadcast,
-               int64_t target_len, bool collapse_to_zero) {
+  void prepare(ScratchMark& scratch, const int* data, int64_t n,
+               bool can_broadcast, int64_t target_len, bool collapse_to_zero) {
     if (collapse_to_zero && can_broadcast && n == 1) {
       ptr = data;
       len = 0;
@@ -223,13 +210,9 @@ struct IntArgBuf {
     }
     if (can_broadcast && n == 1 && target_len > 1) {
       len = target_len;
-      if (target_len <= kBcastStackCap) {
-        std::fill_n(stack_in, target_len, data[0]);
-        ptr = stack_in;
-      } else {
-        heap_in.assign(static_cast<size_t>(target_len), data[0]);
-        ptr = heap_in.data();
-      }
+      int* buf = scratch.alloc<int>(static_cast<size_t>(target_len));
+      std::fill_n(buf, target_len, data[0]);
+      ptr = buf;
       return;
     }
     ptr = data;
@@ -347,11 +330,12 @@ void cdf_fwd_vec_planned(Opcode code, KernelCtx& ctx, const BroadcastPlan& plan,
   if (density_mode(ctx).elementwise)
     throw std::runtime_error("cdf: elementwise variant not implemented");
 
+  ScratchMark scratch(ctx_scratch(ctx));
   std::array<RealArgBuf, NArgs> bufs;
   sink s;
   int64_t off = 0;
   for (int k = 0; k < NArgs; ++k) {
-    bufs[k].prepare(ctx.in[k], plan.target_len, plan.collapse_to_zero);
+    bufs[k].prepare(scratch, ctx.in[k], plan.target_len, plan.collapse_to_zero);
     if (bufs[k].broadcast) {
       s.buf[k] = bufs[k].grad_ptr;
       s.len[k] = bufs[k].in_len;
@@ -435,8 +419,9 @@ STANLI_SCALAR_CDF_LIST_B(STANLI_DEFINE_CDF_FWD_VEC)
           });                                                                  \
         }                                                                      \
       }                                                                        \
+      ScratchMark scratch(ctx_scratch(ctx));                                   \
       IntArgBuf y_buf;                                                         \
-      y_buf.prepare(ctx.idata, ctx.n_idata, true, plan.target_len,             \
+      y_buf.prepare(scratch, ctx.idata, ctx.n_idata, true, plan.target_len,    \
                     plan.collapse_to_zero);                                    \
       const auto y = y_buf.view();                                             \
       std::array<bool, 4> is_scalar = {ctx.n_idata == 1, false, false, false}; \
@@ -479,11 +464,12 @@ STANLI_INT_CDF_LIST(STANLI_DEFINE_INT_CDF_FWD_VEC)
         });                                                                  \
       }                                                                      \
     }                                                                        \
+    ScratchMark scratch(ctx_scratch(ctx));                                   \
     IntArgBuf n_buf, N_buf;                                                  \
-    n_buf.prepare(groups.group[0].values, groups.group[0].count,             \
+    n_buf.prepare(scratch, groups.group[0].values, groups.group[0].count,    \
                   groups.group[0].scalar, plan.target_len,                   \
                   plan.collapse_to_zero);                                    \
-    N_buf.prepare(groups.group[1].values, groups.group[1].count,             \
+    N_buf.prepare(scratch, groups.group[1].values, groups.group[1].count,    \
                   groups.group[1].scalar, plan.target_len,                   \
                   plan.collapse_to_zero);                                    \
     const auto n = n_buf.view();                                             \

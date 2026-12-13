@@ -257,14 +257,8 @@ void prod_vec_bwd(KernelCtx& ctx) {
     return;
   }
 
-  constexpr int64_t kStack = 256;
-  double stack_buf[kStack];
-  std::vector<double> heap_buf;
-  double* buf = stack_buf;
-  if (n > kStack) {
-    heap_buf.resize((size_t)n);
-    buf = heap_buf.data();
-  }
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* buf = scratch.alloc<double>(static_cast<size_t>(n));
 
   double p = 1.0;
   double post_zero_max = 1.0;
@@ -571,12 +565,12 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
       scatter_add_comp(
           in_adj, ctx.scratch, ctx.in[0].len, n,
           [idata](int64_t k) { return idata[k]; },
-          [out_adj](int64_t k) { return out_adj[k]; });
+          [out_adj](int64_t k) { return out_adj[k]; }, ctx_scratch(ctx));
       return;
     }
     scatter_add(
         in_adj, ctx.in[0].len, n, [idata](int64_t k) { return idata[k]; },
-        [out_adj](int64_t k) { return out_adj[k]; });
+        [out_adj](int64_t k) { return out_adj[k]; }, ctx_scratch(ctx));
     return;
   }
   if (ctx.variant == 1 || ctx.variant == 4) {
