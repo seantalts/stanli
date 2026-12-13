@@ -1147,10 +1147,11 @@ static SEXP extract_named_options(SEXP optlist, const char* context,
   if (TYPEOF(optlist) != VECSXP)
     error("%s: options must be a named list", context);
   const R_xlen_t n = XLENGTH(optlist);
-  SEXP names = getAttrib(optlist, R_NamesSymbol);
+  /* Protect before any further call: getAttrib can return a fresh object
+   * (for example on an ALTREP list), and error() unwinds the protect stack. */
+  SEXP names = PROTECT(getAttrib(optlist, R_NamesSymbol));
   if (TYPEOF(names) != STRSXP || XLENGTH(names) != n)
     error("%s: options must be a named list", context);
-  PROTECT(names);
   SEXP resolved = PROTECT(allocVector(VECSXP, n_expected));
   int* seen =
       (int*)R_alloc((size_t)(n_expected > 0 ? n_expected : 1), sizeof(int));
