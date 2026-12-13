@@ -3688,6 +3688,104 @@ def test_to_arviz_mocked_0x_and_1x():
             sys.modules["arviz"] = orig_az
 
 
+def test_model_compiles_stan_once_for_rebuilds_and_bridgestan_data():
+    rng_code = (
+        "transformed data { real x = normal_rng(0, 1); }\n"
+        "parameters { real mu; }\n"
+        "model { mu ~ normal(x, 1); }\n"
+    )
+    model = stanli.Model(stan_code=rng_code, seed=1)
+    with mock.patch("stanli._compile_stan",
+                    side_effect=AssertionError("unexpected recompile")):
+        fit = model.sample(chains=1, warmup=5, samples=5, seed=2, refresh=0)
+    assert fit.draws().shape[:2] == (1, 5)
+
+    warn_code = "parameters { @foo real x; }\nmodel { x ~ normal(0, 1); }\n"
+    built = []
+    seen = _recorded(lambda: built.append(stanli.Model(stan_code=warn_code)))
+    assert len(seen) == 1 and "Unknown annotation '@foo'" in seen[0], seen
+    warn_model = built[0]
+    with mock.patch("stanli._compile_stan",
+                    side_effect=AssertionError("unexpected recompile")):
+        payloads = []
+        re_emitted = _recorded(lambda: payloads.extend((
+            warn_model.bridgestan_data(),
+            warn_model.bridgestan_data(),
+        )))
+    assert re_emitted == [], re_emitted
+    assert payloads[0] == payloads[1]
+
+
+def test_model_only_compilation_prunes_unreachable_udfs_including_includes():
+    import json
+
+    udf_body = (
+        "real never_called_from_the_model(real x) { return 2.0 * x + 1.0; }\n"
+    )
+    direct_code = (
+        "functions {\n" + udf_body + "}\n"
+        "parameters { real mu; }\n"
+        "model { mu ~ normal(0, 1); }\n"
+    )
+
+    # stan_to_mir and Function must keep standalone UDFs (model_only=False).
+    full_mir = stanli.stan_to_mir(direct_code)
+    assert stanli.Function("never_called_from_the_model",
+                           stan_code=direct_code)(x=3.0) == 7.0
+    assert stanli.Function("never_called_from_the_model",
+                           mir=full_mir)(x=3.0) == 7.0
+
+    # Model and module-level bridgestan_data compile with model_only=True,
+    # including when the program uses #include.
+    calls = []
+    real_compile = stanli._compile_stan
+
+    def spy_compile(*args, **kwargs):
+        calls.append(kwargs.get("model_only", False))
+        return real_compile(*args, **kwargs)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        (root / "unused.stanfunctions").write_text(udf_body, encoding="utf-8")
+        inc_code = (
+            "functions {\n#include unused.stanfunctions\n}\n"
+            "parameters { real mu; }\n"
+            "model { mu ~ normal(0, 1); }\n"
+        )
+        inc_file = root / "model.stan"
+        inc_file.write_text(inc_code, encoding="utf-8")
+
+        inc_full_mir = stanli.stan_to_mir(inc_code, include_paths=root)
+        assert stanli.Function("never_called_from_the_model",
+                               stan_file=inc_file)(x=4.0) == 9.0
+
+        with mock.patch("stanli._compile_stan", side_effect=spy_compile):
+            direct_model = stanli.Model(stan_code=direct_code)
+            inc_model = stanli.Model(stan_file=inc_file)
+            bs_direct = stanli.bridgestan_data(stan_code=direct_code)
+            bs_inc = stanli.bridgestan_data(stan_file=inc_file)
+
+        assert calls == [True, True, True, True], calls
+
+        if stanli._lib.stanli_has_embedded_stanc():
+            for pruned_mir, reference_mir in (
+                (json.loads(direct_model.bridgestan_data())["__stanli"]["mir"],
+                 full_mir),
+                (json.loads(bs_direct)["__stanli"]["mir"], full_mir),
+                (json.loads(inc_model.bridgestan_data())["__stanli"]["mir"],
+                 inc_full_mir),
+                (json.loads(bs_inc)["__stanli"]["mir"], inc_full_mir),
+            ):
+                assert len(pruned_mir) < len(reference_mir)
+                try:
+                    stanli.Function("never_called_from_the_model",
+                                    mir=pruned_mir)
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("unreachable UDF was not pruned")
+
+
 def main():
     failed = 0
     for name, fn in sorted(globals().items()):
