@@ -1632,6 +1632,59 @@ void expect_scoped_message_queues() {
                 count_substring(seen_b, "RS_TAG_B ") > 0 &&
                     count_substring(seen_b, "RS_TAG_A ") == 0);
   }
+
+  // Freeing an installed inner queue atomically restores the outer queue even
+  // if the caller did not pop first, and freeing a top-level installed queue
+  // restores nullptr cleanly.
+  {
+    stanli_message_queue* outer = stanli_message_queue_new();
+    stanli_message_queue* inner = stanli_message_queue_new();
+    stanli_message_queue* base = stanli_set_thread_message_queue(outer);
+    stanli_message_queue* prev = stanli_set_thread_message_queue(inner);
+    expect_true("free_restores_outer: prev is outer", prev == outer);
+    stanli_message_queue_free(inner);
+    stanli_message_queue* cur = stanli_set_thread_message_queue(base);
+    expect_true("free_restores_outer: restored outer", cur == outer);
+    stanli_message_queue_free(outer);
+
+    stanli_message_queue* stray = stanli_message_queue_new();
+    stanli_set_thread_message_queue(stray);
+    stanli_message_queue_free(stray);
+    stanli_message_queue* after_free = stanli_set_thread_message_queue(base);
+    expect_true("queue_free detaches installed TLS pointer",
+                after_free == nullptr);
+
+    // Deep nesting (> 32) restores exact outer queue on free without limit.
+    constexpr int kDeep = 40;
+    std::vector<stanli_message_queue*> chain(kDeep, nullptr);
+    for (int i = 0; i < kDeep; ++i) {
+      chain[i] = stanli_message_queue_new();
+      stanli_set_thread_message_queue(chain[i]);
+    }
+    stanli_message_queue_free(chain[kDeep - 1]);
+    chain[kDeep - 1] = nullptr;
+    for (int i = kDeep - 2; i >= 0; --i) {
+      stanli_message_queue* popped =
+          stanli_set_thread_message_queue(i > 0 ? chain[i - 1] : base);
+      expect_true("deep nesting restored exact outer queue",
+                  popped == chain[i]);
+      stanli_message_queue_free(chain[i]);
+    }
+
+    // Temporarily uninstalling with nullptr then restoring B preserves A when B
+    // is later freed while installed.
+    stanli_message_queue* qa = stanli_message_queue_new();
+    stanli_message_queue* qb = stanli_message_queue_new();
+    stanli_set_thread_message_queue(qa);
+    stanli_set_thread_message_queue(qb);
+    stanli_message_queue* was_b = stanli_set_thread_message_queue(nullptr);
+    expect_true("temp uninstall returned B", was_b == qb);
+    stanli_set_thread_message_queue(was_b);
+    stanli_message_queue_free(qb);
+    stanli_message_queue* after_b = stanli_set_thread_message_queue(base);
+    expect_true("free B after temp uninstall restored A", after_b == qa);
+    stanli_message_queue_free(qa);
+  }
 }
 
 void expect_sampling_warnings_api() {

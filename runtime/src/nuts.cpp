@@ -541,8 +541,6 @@ std::vector<ChainResult> run_nuts_chains(
   // still finish at different times (adaptation picks different
   // trajectories), so handing each thread a fixed third leaves cores idle.
   std::atomic<size_t> next{0};
-  std::vector<std::thread> pool;
-  pool.reserve((size_t)threads);
 
   // The caller's poll runs on this thread, between progress events, so a
   // busy progress stream and a silent one both see it about every period.
@@ -574,47 +572,80 @@ std::vector<ChainResult> run_nuts_chains(
   std::mutex progress_mutex;
   std::condition_variable progress_ready;
   std::deque<ProgressEvent> progress_events;
-  int live_workers = threads;
+  int live_workers = 0;
   MessageQueue* const parent_message_queue = current_thread_message_queue();
-  for (int t = 0; t < threads; ++t)
-    pool.emplace_back([&] {
-      const ScopedThreadMessageQueue scoped_message_queue(parent_message_queue);
-      // stan-math REQUIRES this. Under STAN_THREADS its autodiff stack
-      // pointer is thread_local and starts null in every new thread;
-      // constructing a ChainableStack is what allocates that thread's
-      // tape, and the destructor frees it when the thread exits.
-      // CmdStan never writes this line because TBB's scheduler-entry
-      // hook (ad_tape_observer, init_chainablestack.hpp) does it for
-      // every worker -- and this build stubs TBB out. Without it the
-      // first nested_rev_autodiff on a worker dereferences null inside
-      // start_nested(), which is a segfault, not a wrong number.
-      stan::math::ChainableStack ad_tape_for_this_thread;
-      const ParallelChainsScope parallel_chains(threads);
-      for (size_t c = next++; c < n_chains; c = next++) {
-        ProgressObserver one_progress;
-        if (progress)
-          one_progress = [&, c](int64_t i, bool warmup, int64_t ndiv,
-                                int64_t ntd) {
-            if (!should_report_progress(cfg, i, warmup, progress_refresh))
-              return;
-            {
-              std::lock_guard<std::mutex> lock(progress_mutex);
-              progress_events.push_back({(int)c, i, warmup, ndiv, ntd});
-            }
-            progress_ready.notify_one();
-          };
-        const ActiveChainScope running;
-        run_one(c, one_progress, {});
-      }
+
+  // Declared after all shared state so unwinding joins every launched worker
+  // (e.g. if a later std::thread launch or a C++ poll callback throws) before
+  // any captured state or the caller's borrowed MessageQueue is destroyed.
+  struct PoolJoinGuard {
+    std::vector<std::thread>& pool;
+    std::atomic<bool>* stop_flag;
+    bool active = true;
+    ~PoolJoinGuard() {
+      if (!active) return;
+      stop_flag->store(true, std::memory_order_relaxed);
+      for (auto& th : pool)
+        if (th.joinable()) th.join();
+    }
+  };
+  std::vector<std::thread> pool;
+  pool.reserve((size_t)threads);
+  PoolJoinGuard join_guard{pool, stop, true};
+
+  for (int t = 0; t < threads; ++t) {
+    {
+      std::lock_guard<std::mutex> lock(progress_mutex);
+      ++live_workers;
+    }
+    try {
+      pool.emplace_back([&] {
+        const ScopedThreadMessageQueue scoped_message_queue(
+            parent_message_queue);
+        // stan-math REQUIRES this. Under STAN_THREADS its autodiff stack
+        // pointer is thread_local and starts null in every new thread;
+        // constructing a ChainableStack is what allocates that thread's
+        // tape, and the destructor frees it when the thread exits.
+        // CmdStan never writes this line because TBB's scheduler-entry
+        // hook (ad_tape_observer, init_chainablestack.hpp) does it for
+        // every worker -- and this build stubs TBB out. Without it the
+        // first nested_rev_autodiff on a worker dereferences null inside
+        // start_nested(), which is a segfault, not a wrong number.
+        stan::math::ChainableStack ad_tape_for_this_thread;
+        const ParallelChainsScope parallel_chains(threads);
+        for (size_t c = next++; c < n_chains; c = next++) {
+          ProgressObserver one_progress;
+          if (progress)
+            one_progress = [&, c](int64_t i, bool warmup, int64_t ndiv,
+                                  int64_t ntd) {
+              if (!should_report_progress(cfg, i, warmup, progress_refresh))
+                return;
+              {
+                std::lock_guard<std::mutex> lock(progress_mutex);
+                progress_events.push_back({(int)c, i, warmup, ndiv, ntd});
+              }
+              progress_ready.notify_one();
+            };
+          const ActiveChainScope running;
+          run_one(c, one_progress, {});
+        }
+        {
+          // Completion is part of the condition-variable predicate, so mutate
+          // it under the same mutex. Otherwise the final notify can race
+          // between the caller's predicate check and its wait and be lost.
+          std::lock_guard<std::mutex> lock(progress_mutex);
+          --live_workers;
+        }
+        progress_ready.notify_one();
+      });
+    } catch (...) {
       {
-        // Completion is part of the condition-variable predicate, so mutate
-        // it under the same mutex. Otherwise the final notify can race
-        // between the caller's predicate check and its wait and be lost.
         std::lock_guard<std::mutex> lock(progress_mutex);
         --live_workers;
       }
-      progress_ready.notify_one();
-    });
+      throw;
+    }
+  }
 
   std::exception_ptr progress_error;
   if (progress || poll) {
@@ -648,6 +679,7 @@ std::vector<ChainResult> run_nuts_chains(
     }
   }
   for (auto& th : pool) th.join();
+  join_guard.active = false;
   if (progress_error) std::rethrow_exception(progress_error);
   return out;
 }

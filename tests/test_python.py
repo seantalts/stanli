@@ -864,6 +864,8 @@ def test_show_messages_false_silences_notices_and_changes_no_draws():
 
 
 def test_concurrent_threads_isolate_messages():
+    if not stanli.thread_safe():
+        return
     def make_model(tag):
         code = (
             "parameters { real mu; }\n"
@@ -948,6 +950,11 @@ def test_concurrent_threads_isolate_messages():
 
 
 def test_concurrent_reduce_sum_threads_isolate_messages():
+    if not stanli.thread_safe():
+        return
+    tpc = 2
+    pchains = 2
+
     def make_rs_model(tag):
         code = (
             "functions {\n"
@@ -963,7 +970,7 @@ def test_concurrent_reduce_sum_threads_isolate_messages():
             "  target += reduce_sum(psum, y, 2, mu);\n"
             "}\n"
         )
-        return stanli.Model(stan_code=code, data={"N": 8, "y": [0.1 * i for i in range(8)]}, threads_per_chain=2)
+        return stanli.Model(stan_code=code, data={"N": 8, "y": [0.1 * i for i in range(8)]}, threads_per_chain=tpc)
 
     m_a = make_rs_model("RS_A")
     m_b = make_rs_model("RS_B")
@@ -1001,7 +1008,7 @@ def test_concurrent_reduce_sum_threads_isolate_messages():
             proxy.register(threading.get_ident(), buf)
             barrier.wait()
             model.sample(chains=2, warmup=10, samples=10, refresh=0, seed=seed,
-                         parallel_chains=2, show_messages=True)
+                         parallel_chains=pchains, show_messages=True)
         except BaseException as exc:
             errors.append(exc)
 
@@ -1033,14 +1040,15 @@ def test_import_does_not_enable_global_capture_or_leak_bridgestan():
 
     # Direct raw C API call without a thread queue (as BridgeStan does):
     # should write to stdout (redirected to devnull here), NOT accumulate in
-    # stanli_take_messages().
+    # stanli_take_messages(). Use stan_to_mir so external-stanc builds work too.
+    mir = stanli.stan_to_mir(PRINTING)
     err = ctypes.create_string_buffer(4096)
     devnull = os.open(os.devnull, os.O_WRONLY)
     saved_fd1 = os.dup(1)
     try:
         os.dup2(devnull, 1)
-        raw = stanli._lib.stanli_model_new_from_stan_named(
-            PRINTING.encode(), b"<bridgestan-sim>", b"{}", None, err, len(err))
+        raw = stanli._lib.stanli_model_new_with_opts(
+            mir.encode(), b"{}", None, err, len(err))
         assert raw, err.value.decode()
         try:
             q = np.array([0.5], dtype=np.float64)
@@ -1058,6 +1066,59 @@ def test_import_does_not_enable_global_capture_or_leak_bridgestan():
         os.dup2(saved_fd1, 1)
         os.close(saved_fd1)
         os.close(devnull)
+    assert stanli._lib.stanli_take_messages() is None
+
+
+def test_native_output_interrupt_safety():
+    # KeyboardInterrupt inside __enter__ or __exit__ must atomically restore
+    # native TLS and free the queue (no dangling TLS pointer or leak).
+    m = stanli.Model(stan_code=PRINTING)
+    # 1. Interrupt during __exit__ before manual restore runs.
+    ctx = stanli._native_output(show=True)
+    ctx.__enter__()
+    orig_set = stanli._lib.stanli_set_thread_message_queue
+    try:
+        def interrupt_on_restore(_prev):
+            raise KeyboardInterrupt("injected during exit")
+        stanli._lib.stanli_set_thread_message_queue = interrupt_on_restore
+        try:
+            ctx.__exit__(None, None, None)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("expected KeyboardInterrupt")
+    finally:
+        stanli._lib.stanli_set_thread_message_queue = orig_set
+
+    # Native TLS must be cleanly restored (nullptr), not pointing to freed q.
+    assert stanli._lib.stanli_set_thread_message_queue(None) is None
+    assert getattr(stanli._thread_output, "queue", None) is None
+    # Subsequent native print must succeed without crashing.
+    _, out = _capture_stdout(lambda: m.log_prob_grad(np.array([0.25])))
+    assert "model mu=0.25" in out, out
+
+    # 2. Interrupt during __enter__ after native install.
+    ctx2 = stanli._native_output(show=True)
+    orig_thread_out = stanli._thread_output
+    class _FailingLocal:
+        def __setattr__(self, name, value):
+            if name == "queue" and value is not None:
+                raise KeyboardInterrupt("injected during enter")
+            object.__setattr__(self, name, value)
+    stanli._thread_output = _FailingLocal()
+    try:
+        try:
+            ctx2.__enter__()
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("expected KeyboardInterrupt")
+    finally:
+        stanli._thread_output = orig_thread_out
+
+    assert stanli._lib.stanli_set_thread_message_queue(None) is None
+    _, out2 = _capture_stdout(lambda: m.log_prob_grad(np.array([0.5])))
+    assert "model mu=0.5" in out2, out2
 
     assert stanli._lib.stanli_take_messages() is None
 

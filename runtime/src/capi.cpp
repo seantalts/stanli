@@ -1166,8 +1166,6 @@ void stanli_capture_messages(int enable) {
   stanli::set_message_capture(enable != 0);
 }
 
-struct stanli_message_queue : stanli::MessageQueue {};
-
 namespace {
 
 char* copy_message_string(const std::string& text) {
@@ -1188,7 +1186,10 @@ stanli_message_queue* stanli_message_queue_new(void) {
   return new (std::nothrow) stanli_message_queue();
 }
 
-void stanli_message_queue_free(stanli_message_queue* q) { delete q; }
+void stanli_message_queue_free(stanli_message_queue* q) {
+  stanli::detach_thread_message_queue(q);
+  delete q;
+}
 
 char* stanli_message_queue_take(stanli_message_queue* q) {
   if (q == nullptr) return nullptr;
@@ -1196,8 +1197,7 @@ char* stanli_message_queue_take(stanli_message_queue* q) {
 }
 
 stanli_message_queue* stanli_set_thread_message_queue(stanli_message_queue* q) {
-  return static_cast<stanli_message_queue*>(
-      stanli::set_thread_message_queue(q));
+  return stanli::set_thread_message_queue(q);
 }
 
 const char* stanli_build_id(void) { return stanli::runtime_build_id(); }

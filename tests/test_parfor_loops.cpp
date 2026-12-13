@@ -4,6 +4,7 @@
 // and byte-identical MCMC draws across tpc = 1, 2, 4.
 #include "expect.hpp"
 
+#include <stanli/message_sink.hpp>
 #include <stanli/nuts.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/parfor_loop.hpp>
@@ -11,11 +12,13 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/stanlir_parfor.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/threading.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -880,6 +883,130 @@ void check_concurrent_clones() {
   expect_true("concurrent clone B bit-exact", ok_b);
 }
 
+void check_parfor_team_message_queue_propagation() {
+  if (!thread_safe_build()) return;
+  ir::ParForTeam team(2);
+  const std::thread::id main_id = std::this_thread::get_id();
+
+  // First dispatch: run enough chunks with a brief yield/sleep so a helper
+  // worker executes at least one chunk without risking a spin-barrier deadlock.
+  {
+    MessageQueue q1;
+    ScopedThreadMessageQueue scope(&q1);
+    struct State {
+      std::thread::id main_id;
+      std::atomic<int> helper_runs{0};
+      std::atomic<bool> helper_saw_wrong_queue{false};
+      MessageQueue* expected_q;
+    } st{main_id, {0}, {false}, &q1};
+
+    team.run(
+        16, &st,
+        [](void* raw, size_t idx) {
+          auto* s = static_cast<State*>(raw);
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          if (std::this_thread::get_id() != s->main_id) {
+            s->helper_runs.fetch_add(1, std::memory_order_relaxed);
+            if (current_thread_message_queue() != s->expected_q)
+              s->helper_saw_wrong_queue.store(true, std::memory_order_relaxed);
+            emit_message("parfor_helper_q1_" + std::to_string(idx));
+          } else {
+            emit_message("parfor_main_q1_" + std::to_string(idx));
+          }
+        },
+        2);
+
+    const std::string got = q1.take();
+    expect_true("parfor team: helper worker ran", st.helper_runs.load() > 0);
+    expect_true("parfor team: helper inherited caller queue",
+                !st.helper_saw_wrong_queue.load());
+    expect_true("parfor team: helper message captured in q1",
+                got.find("parfor_helper_q1_") != std::string::npos);
+    expect_true("parfor team: main message captured in q1",
+                got.find("parfor_main_q1_") != std::string::npos);
+  }
+
+  // Second dispatch: helper chunk throws; verify exception propagates and the
+  // worker restores its TLS queue before returning to the pool.
+  {
+    MessageQueue q_throw;
+    ScopedThreadMessageQueue scope(&q_throw);
+    struct ThrowState {
+      std::thread::id main_id;
+      std::atomic<bool> helper_threw{false};
+    } st{main_id, {false}};
+    bool caught = false;
+    try {
+      team.run(
+          16, &st,
+          [](void* raw, size_t) {
+            auto* s = static_cast<ThrowState*>(raw);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (std::this_thread::get_id() != s->main_id &&
+                !s->helper_threw.exchange(true, std::memory_order_acq_rel)) {
+              emit_message("parfor_before_throw");
+              throw std::runtime_error("chunk failed");
+            }
+          },
+          2);
+    } catch (const std::runtime_error& e) {
+      caught = (std::string(e.what()) == "chunk failed");
+    }
+    expect_true("parfor team: helper exception rethrown", caught);
+    expect_true("parfor team: helper actually threw", st.helper_threw.load());
+    const std::string got = q_throw.take();
+    expect_true("parfor team: message before throw captured",
+                got.find("parfor_before_throw") != std::string::npos);
+  }
+
+  // Third dispatch after q_throw is destroyed, with NO queue installed on the
+  // caller (nullptr): helper must observe nullptr, proving TLS was restored
+  // after the throwing chunk rather than retaining a dangling pointer.
+  {
+    ScopedThreadMessageQueue scope(nullptr);
+    struct NullState {
+      std::thread::id main_id;
+      std::atomic<int> helper_runs{0};
+      std::atomic<bool> helper_saw_nonnull{false};
+    } st{main_id, {0}, {false}};
+    team.run(
+        16, &st,
+        [](void* raw, size_t) {
+          auto* s = static_cast<NullState*>(raw);
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          if (std::this_thread::get_id() != s->main_id) {
+            s->helper_runs.fetch_add(1, std::memory_order_relaxed);
+            if (current_thread_message_queue() != nullptr)
+              s->helper_saw_nonnull.store(true, std::memory_order_relaxed);
+          }
+        },
+        2);
+    expect_true("parfor team: helper ran with null queue",
+                st.helper_runs.load() > 0);
+    expect_true("parfor team: helper TLS restored to nullptr after throw",
+                !st.helper_saw_nonnull.load());
+  }
+
+  // Directly verify ScopedThreadMessageQueue restores outer queue on throw.
+  {
+    MessageQueue outer;
+    ScopedThreadMessageQueue outer_scope(&outer);
+    bool unwound = false;
+    try {
+      MessageQueue inner;
+      ScopedThreadMessageQueue inner_scope(&inner);
+      expect_true("scoped queue: inner active",
+                  current_thread_message_queue() == &inner);
+      throw std::runtime_error("unwind");
+    } catch (const std::runtime_error&) {
+      unwound = true;
+    }
+    expect_true("scoped queue: unwound cleanly", unwound);
+    expect_true("scoped queue: outer restored after throw",
+                current_thread_message_queue() == &outer);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -892,5 +1019,6 @@ int main() {
   check_non_unit_seed_and_if_branch();
   check_zero_and_mixed_packed_captures();
   check_concurrent_clones();
+  check_parfor_team_message_queue_propagation();
   return finish("test_parfor_loops");
 }

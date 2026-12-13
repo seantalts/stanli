@@ -594,27 +594,49 @@ class _native_output:
         q = _lib.stanli_message_queue_new()
         if not q:
             raise MemoryError("failed to allocate stanli message queue")
-        self._queue = q
-        self._prev_native = _lib.stanli_set_thread_message_queue(q)
-        self._prev_py = getattr(_thread_output, "queue", None)
-        _thread_output.queue = q
-        return self
-
-    def __exit__(self, exc_type, *_rest):
-        q = self._queue
-        self._queue = None
+        prev_py = getattr(_thread_output, "queue", None)
         try:
-            _lib.stanli_set_thread_message_queue(self._prev_native)
-            _thread_output.queue = self._prev_py
+            # Native stanli_set_thread_message_queue records the previous queue
+            # inside q atomically with the swap, so stanli_message_queue_free(q)
+            # restores the exact outer queue even if KeyboardInterrupt fires
+            # before the return value is assigned in Python.
+            prev_native = _lib.stanli_set_thread_message_queue(q)
+            self._queue = q
+            self._prev_native = prev_native
+            self._prev_py = prev_py
+            _thread_output.queue = q
+            return self
+        except BaseException:
+            _thread_output.queue = prev_py
+            self._queue = None
             self._prev_native = None
             self._prev_py = None
+            _lib.stanli_message_queue_free(q)
+            raise
+
+    def __exit__(self, exc_type, *_rest):
+        try:
+            q = self._queue
+            prev_native = self._prev_native
+            prev_py = self._prev_py
+            if not q:
+                return False
+            _lib.stanli_set_thread_message_queue(prev_native)
+            _thread_output.queue = prev_py
             try:
                 _flush_messages(self.show, q)
             except Exception:
                 if exc_type is None:
                     raise
         finally:
+            q = self._queue
+            prev_py = self._prev_py
+            self._queue = None
+            self._prev_native = None
+            self._prev_py = None
             if q:
+                if getattr(_thread_output, "queue", None) == q:
+                    _thread_output.queue = prev_py
                 _lib.stanli_message_queue_free(q)
         return False
 
