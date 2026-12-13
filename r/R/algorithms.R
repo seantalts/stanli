@@ -111,8 +111,9 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
   chains <- as.integer(chains)
   samples <- as.integer(samples)
   thin <- as.integer(thin)
-  opts <- list(as.integer(seed), chains, samples, thin,
-               as.double(init_radius), as.integer(refresh), chain_id)
+  opts <- list(seed = as.integer(seed), chains = chains, samples = samples,
+               thin = thin, init_radius = as.double(init_radius),
+               refresh = as.integer(refresh), chain_id = chain_id)
   res <- .Call("stanli_r_fixed_param", model$ptr, opts,
                algorithm_inits(model, init, chains), keep_cols)
   algorithm_interrupt(res, "sampling")
@@ -198,16 +199,19 @@ variational_model <- function(model, algorithm = c("meanfield", "fullrank"),
   # The runtime checks the ranges. Its options call draws output_samples,
   # and refresh is not one of them, so those two are checked here.
   opts <- list(
-    as.integer(seed), algorithm == "fullrank",
-    sampler_integer(iter, "iter"),
-    sampler_integer(grad_samples, "grad_samples"),
-    sampler_integer(elbo_samples, "elbo_samples"),
-    sampler_number(eta, "eta"), stanfit_flag(adapt_engaged, "adapt_engaged"),
-    sampler_integer(adapt_iter, "adapt_iter"),
-    sampler_number(tol_rel_obj, "tol_rel_obj"),
-    sampler_integer(eval_elbo, "eval_elbo"), algorithm_count(draws, "draws"),
-    sampler_number(init_radius, "init_radius"),
-    algorithm_count(refresh, "refresh", 0L))
+    seed = as.integer(seed),
+    fullrank = algorithm == "fullrank",
+    iter = sampler_integer(iter, "iter"),
+    grad_samples = sampler_integer(grad_samples, "grad_samples"),
+    elbo_samples = sampler_integer(elbo_samples, "elbo_samples"),
+    eta = sampler_number(eta, "eta"),
+    adapt_engaged = stanfit_flag(adapt_engaged, "adapt_engaged"),
+    adapt_iter = sampler_integer(adapt_iter, "adapt_iter"),
+    tol_rel_obj = sampler_number(tol_rel_obj, "tol_rel_obj"),
+    eval_elbo = sampler_integer(eval_elbo, "eval_elbo"),
+    output_samples = algorithm_count(draws, "draws"),
+    init_radius = sampler_number(init_radius, "init_radius"),
+    refresh = algorithm_count(refresh, "refresh", 0L))
   load_runtime()
   model <- with_run_seed(model, seed)
   started <- proc.time()[["elapsed"]]
@@ -285,19 +289,23 @@ pathfinder_model <- function(model, seed = NULL, num_paths = 1, draws = 1000,
   # The runtime's options keep the two multi-path fields (the resampled draw
   # count and the resampling switch); they are filled and not read.
   opts <- list(
-    as.integer(seed), num_paths, draws, draws,
-    sampler_integer(num_elbo_draws, "num_elbo_draws"),
-    sampler_integer(max_lbfgs_iters, "max_lbfgs_iters"),
-    sampler_integer(history_size, "history_size"),
-    sampler_number(init_alpha, "init_alpha"),
-    sampler_number(tol_obj, "tol_obj"),
-    sampler_number(tol_rel_obj, "tol_rel_obj"),
-    sampler_number(tol_grad, "tol_grad"),
-    sampler_number(tol_rel_grad, "tol_rel_grad"),
-    sampler_number(tol_param, "tol_param"),
-    sampler_number(init_radius, "init_radius"),
-    TRUE, stanfit_flag(calculate_lp, "calculate_lp"),
-    sampler_integer(refresh, "refresh"))
+    seed = as.integer(seed),
+    num_paths = num_paths,
+    num_draws = draws,
+    num_psis_draws = draws,
+    num_elbo_draws = sampler_integer(num_elbo_draws, "num_elbo_draws"),
+    max_lbfgs_iters = sampler_integer(max_lbfgs_iters, "max_lbfgs_iters"),
+    history_size = sampler_integer(history_size, "history_size"),
+    init_alpha = sampler_number(init_alpha, "init_alpha"),
+    tol_obj = sampler_number(tol_obj, "tol_obj"),
+    tol_rel_obj = sampler_number(tol_rel_obj, "tol_rel_obj"),
+    tol_grad = sampler_number(tol_grad, "tol_grad"),
+    tol_rel_grad = sampler_number(tol_rel_grad, "tol_rel_grad"),
+    tol_param = sampler_number(tol_param, "tol_param"),
+    init_radius = sampler_number(init_radius, "init_radius"),
+    psis_resample = TRUE,
+    calculate_lp = stanfit_flag(calculate_lp, "calculate_lp"),
+    refresh = sampler_integer(refresh, "refresh"))
   load_runtime()
   model <- with_run_seed(model, seed)
   started <- proc.time()[["elapsed"]]
@@ -367,9 +375,9 @@ laplace_model <- function(model, seed = NULL, draws = 1000, mode = NULL,
       any(!is.finite(mode)))
     stop("mode must be the result of optimize_model() or ",
          model$n_unconstrained, " finite unconstrained values", call. = FALSE)
-  opts <- list(as.integer(seed), draws, jacobian,
-               stanfit_flag(calculate_lp, "calculate_lp"),
-               algorithm_count(refresh, "refresh", 0L))
+  opts <- list(seed = as.integer(seed), draws = draws, jacobian = jacobian,
+               calculate_lp = stanfit_flag(calculate_lp, "calculate_lp"),
+               refresh = algorithm_count(refresh, "refresh", 0L))
   started <- proc.time()[["elapsed"]]
   res <- .Call("stanli_r_laplace", model$ptr, opts, as.double(mode))
   elapsed <- proc.time()[["elapsed"]] - started

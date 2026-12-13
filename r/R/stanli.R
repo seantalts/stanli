@@ -927,8 +927,7 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
   if (is.null(parallel_chains)) parallel_chains <- max(opts$chains, 1L)
   cstan_integer(parallel_chains, "parallel_chains")
   parallel_chains <- as.integer(parallel_chains)
-  opts <- unname(c(opts, list(parallel_chains = parallel_chains,
-                              chain_id = chain_id)))
+  opts <- c(opts, list(num_threads = parallel_chains, chain_id = chain_id))
   .Call("stanli_r_check_sample_options", opts)
   model <- with_run_seed(model, seed, threads_per_chain)
   col_sel <- select_sample_columns(model, pars, include)
@@ -939,7 +938,7 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                            kept_columns = col_sel$columns))
   if (!is.null(pathfinder_init)) {
     init <- .Call("stanli_r_pathfinder_inits", model$ptr, as.integer(seed),
-                  as.integer(chains), unname(pathfinder_init), chain_id)
+                  as.integer(chains), pathfinder_init, chain_id)
     algorithm_interrupt(init, "Pathfinder initialization")
   }
   init_vec <- numeric(0)
@@ -1093,10 +1092,18 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
   load_runtime()
   if (is.null(parallel_chains)) parallel_chains <- fit$chains
   cstan_integer(parallel_chains, "parallel_chains")
-  opts <- list(as.integer(fit$seed), as.integer(fit$chains), 0L,
-               sampler_integer(samples, "samples"), as.integer(fit$thin),
-               as.double(fit$delta), as.integer(fit$max_depth), FALSE, 2,
-               as.integer(parallel_chains), as.integer(fit$chain_id))
+  opts <- list(
+    seed = as.integer(fit$seed),
+    chains = as.integer(fit$chains),
+    warmup = 0L,
+    samples = sampler_integer(samples, "samples"),
+    thin = as.integer(fit$thin),
+    delta = as.double(fit$delta),
+    max_depth = as.integer(fit$max_depth),
+    save_warmup = FALSE,
+    init_radius = 2,
+    num_threads = as.integer(parallel_chains),
+    chain_id = as.integer(fit$chain_id))
   .Call("stanli_r_check_sample_options", opts)
   model <- with_run_seed(model, fit$seed, threads_per_chain)
   metric_opts <- metric_options(
@@ -1202,9 +1209,11 @@ metric_options <- function(metric, inv_metric, step_size, adapt_engaged,
     flat <- unlist(lapply(per_chain, check_inv_metric, metric = metric, n = n),
                    use.names = FALSE)
   }
-  list(unname(metric_kinds[metric]), flat,
-       if (is.null(step_size)) 1 else as.double(step_size),
-       isTRUE(adapt_engaged), isTRUE(adapt_metric))
+  list(metric = unname(metric_kinds[metric]),
+       inv_metric = flat,
+       step_size = if (is.null(step_size)) 1 else as.double(step_size),
+       adapt_engaged = isTRUE(adapt_engaged),
+       adapt_metric = isTRUE(adapt_metric))
 }
 
 split_inv_metric <- function(flat, metric, chains, n) {
@@ -1348,7 +1357,8 @@ optimize_model <- function(model, seed = NULL, iter = 2000, init = NULL,
   jacobian <- stanfit_flag(jacobian, "jacobian")
   load_runtime()
   model <- with_run_seed(model, seed)
-  opts <- list(as.integer(seed), iter, jacobian, init_radius)
+  opts <- list(seed = as.integer(seed), iter = iter, jacobian = jacobian,
+               init_radius = init_radius)
   if (!is.null(init)) check_unconstrained_init(init)
   init_vec <- if (is.null(init)) numeric(0) else as.double(init)
   r <- .Call("stanli_r_optimize", model$ptr, opts, init_vec)
