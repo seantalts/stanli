@@ -561,6 +561,9 @@ const char* kNames[] = {"",
 int compared = 0;
 int propto_lp_diff_checked = 0;
 int propto_nonfinite_data_skipped = 0;
+int g_shard_index = 0;
+int g_shard_count = 1;
+int g_case_seq = 0;
 
 // Relative to the largest magnitude among the values compared: the terms
 // may add in another order than Stan Math's.
@@ -568,6 +571,9 @@ constexpr double kTol = 1e-12;
 
 void compare(const std::string& what, int family, const std::vector<Arg>& args,
              int mask, bool propto) {
+  // Keep each {propto=false, propto=true} pair together in the same shard so
+  // every shard balances full and propto lp_diff checks evenly.
+  if (((g_case_seq++ / 2) % g_shard_count) != g_shard_index) return;
   const std::string at = std::string(kNames[base_family(family)]) + " " + what +
                          " mask " + std::to_string(mask) +
                          (propto ? " propto" : "");
@@ -1532,7 +1538,23 @@ void runtime_counts() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "--shard" && i + 1 < argc) {
+      int idx = -1, count = 0;
+      char extra = 0;
+      if (std::sscanf(argv[++i], "%d/%d%c", &idx, &count, &extra) != 2 ||
+          count <= 0 || idx < 0 || idx >= count) {
+        std::fprintf(stderr, "invalid --shard argument: %s\n", argv[i]);
+        return 2;
+      }
+      g_shard_index = idx;
+      g_shard_count = count;
+    } else {
+      std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
+      return 2;
+    }
+  }
   wisharts();
   lkj_covs();
   multi_student_ts();
@@ -1540,16 +1562,17 @@ int main() {
   multinomials();
   lkjs();
   multi_gps();
-  user_fatal_error();
+  if (g_shard_index == 0) user_fatal_error();
   mv_overloads();
-  runtime_counts();
+  if (g_shard_index == 0) runtime_counts();
   if (propto_lp_diff_checked == 0) {
     ++failures;
     std::printf("FAIL: no propto lp_diff cases were checked\n");
   }
   std::printf(
       "compared %d cases (%d propto lp_diff, %d nonfinite-data propto lp "
-      "omitted)\n",
-      compared, propto_lp_diff_checked, propto_nonfinite_data_skipped);
+      "omitted, shard %d/%d)\n",
+      compared, propto_lp_diff_checked, propto_nonfinite_data_skipped,
+      g_shard_index, g_shard_count);
   return finish("test_stdlib_matrix");
 }

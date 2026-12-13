@@ -1118,6 +1118,9 @@ struct LazyPlan {
 /// Whether op `o` computes its output from its inputs alone, cannot fail,
 /// and costs a callout (the second item) or not.
 fn pure_op(o: &Op) -> Option<bool> {
+    if (o.flags & OP_FLAG_MAY_THROW) != 0 {
+        return None;
+    }
     match o.kind {
         op::UNARY => match o.sub {
             // Callouts that may throw (or saturating integer ops).
@@ -1129,6 +1132,7 @@ fn pure_op(o: &Op) -> Option<bool> {
             | un::TABLE
             | un::DIGAMMA
             | un::LOG1P_EXP => None,
+            un::LOG1P if o.aux == LOG1P_CHECKED => None,
             s if s >= un::COUNT => None,
             un::NEG | un::SQRT | un::SQUARE | un::FABS | un::INV | un::NOT => Some(false),
             un::FLOOR | un::CEIL | un::TRUNC => Some(false),
@@ -2490,7 +2494,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     }
                 }
                 None => {
-                    if key.0 == Sp::Vals && self.unrolled_local(key.1) {
+                    if self.unrolled_local(key) {
                         return;
                     }
                     let (p, k) = self.addr(m, i);
@@ -2643,15 +2647,23 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.local_slots.insert(body, local.clone());
         local
     }
-    /// Whether `slot` is local (`local_slots`) to the body of a loop that
-    /// is being unrolled inside the outermost light loop: a write there
-    /// that no loop scope defers needs no store either.
-    fn unrolled_local(&mut self, slot: i64) -> bool {
+    /// Whether `key` is a `Sp::Vals` slot local to the enclosing loop body.
+    /// `local_slots()` holds `Sp::Vals` offsets only, never `Sp::Adj`/`Sp::Frame`.
+    fn is_loop_local(&mut self, key: (Sp, i64)) -> bool {
+        key.0 == Sp::Vals && self.local_slots().contains(&key.1)
+    }
+    /// Whether `key` is a `Sp::Vals` slot local (`local_slots`) to the body of
+    /// a loop that is being unrolled inside the outermost light loop: a write
+    /// there that no loop scope defers needs no store either.
+    fn unrolled_local(&mut self, key: (Sp, i64)) -> bool {
+        if key.0 != Sp::Vals {
+            return false;
+        }
         let base = self.light_base;
         let Some(&(body, _)) = self.unrolled.iter().find(|u| u.1 >= base) else {
             return false;
         };
-        self.local_set(body).contains(&slot)
+        self.local_set(body).contains(&key.1)
     }
     /// Stores the slots that the innermost loop body has left dirty.
     fn flush_loop(&mut self) {
@@ -2663,9 +2675,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         if s.fast {
             return;
         }
-        let local = self.local_slots();
         for key in dirty {
-            if key.0 == Sp::Vals && local.contains(&key.1) {
+            if self.is_loop_local(key) {
                 continue;
             }
             let v = self.var_of(key);
@@ -2863,13 +2874,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         } else {
             (s.dirty, Vec::new())
         };
-        let local = if now.is_empty() {
-            Default::default()
-        } else {
-            self.local_slots()
-        };
         for key in now {
-            if self.ghost || local.contains(&key.1) {
+            if self.ghost || self.is_loop_local(key) {
                 continue;
             }
             let v = self.var_of(key);

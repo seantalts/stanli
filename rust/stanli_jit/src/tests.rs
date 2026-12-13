@@ -6756,3 +6756,327 @@ fn vector_unary_and_unary_rule_block_callout_parity() {
         }
     }
 }
+
+/// Regression: `pop_scope()` must only skip dirty `Sp::Vals` stores when
+/// checking `local_slots()`, never a promoted `Sp::Adj` cell whose `adj`
+/// offset happens to equal a loop-local `Sp::Vals` offset.
+#[test]
+fn pop_scope_keeps_adj_on_vals_offset_collision() {
+    let table = callouts();
+    for opt in [0, 1, 2] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let lo = b.konst(0.0);
+        let hi = b.konst(4.0);
+        let one = b.konst(1.0);
+        let cond = b.arg(1, 0);
+        let delta = b.arg(1, 1);
+        // Reserve dummy cells so `target` sits at an `adj` offset equal to the
+        // loop-local scalar `tmp` in `Sp::Vals`.
+        let mut pad = Vec::new();
+        let target = b.arg(1, 2);
+        let mut tmp_val_off: Option<i64> = None;
+
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            // Inner 1-trip loop disables peeling (`!nests_loop`), so the outer
+            // light loop executes with `peeled == false` at all opt levels.
+            b.for_loop(lo, one, &[], |_b, _, _| vec![]);
+            // Loop-local scalar in `Sp::Vals` whose offset collides with
+            // `target`'s `Sp::Adj` offset.
+            let tmp = b.binary(bin::ADD, iv, delta);
+            tmp_val_off = Some(b.types[tmp as usize].2);
+            b.if_else(
+                cond,
+                0,
+                |b| {
+                    b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[target, tmp], &[], 0, 0, 0);
+                    vec![]
+                },
+                |_b| vec![],
+            );
+            vec![]
+        });
+
+        let target_off = tmp_val_off.expect("loop-local scalar offset") as usize;
+        for _ in 0..target_off {
+            pad.push(b.scalar());
+        }
+        let mut cell_vals = pad;
+        cell_vals.push(target);
+        b.cells(fwd, &cell_vals);
+        assert_eq!(
+            b.functions[0].cells[target_off], target_off as i64,
+            "target Sp::Adj offset must collide with loop-local Sp::Vals offset"
+        );
+        b.entries[0] = fwd;
+
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, opt);
+        // For bounds [0, 4] are inclusive: sum_{iv=0..=4} (iv + 2.0) = 20.0
+        let mut tf = TestFrame::new(&b, b.functions[0].n_adj, vec![1.0, 2.0, 0.0], &table);
+        tf.adj[target_off] = 0.5;
+        assert_eq!(tf.run(&j, 0), 0);
+        assert_eq!(
+            tf.adj[target_off].to_bits(),
+            (0.5_f64 + 20.0).to_bits(),
+            "opt={opt}: pop_scope dropped promoted Sp::Adj store on vals-offset collision"
+        );
+    }
+}
+
+/// Regression: aliased adjoint cells in `binary_rule` (`via_runtime`, e.g.
+/// `bin::LBETA`) and `TERNARY_LOG_MIX` must accumulate every active operand's
+/// delta via `put_adj` (including `K_COMPENSATED`) instead of overwriting.
+#[test]
+fn aliased_binary_pullback_and_log_mix_accumulate() {
+    use crate::slr1_gen::{ternary, K_COMPENSATED, OP_FLAG_ADJ_OVERWRITE};
+
+    extern "C" fn cb_bin_pb(
+        _op: u32,
+        _law: u32,
+        a: f64,
+        b: f64,
+        _y: f64,
+        seed: f64,
+        adj: *mut f64,
+    ) {
+        unsafe {
+            *adj.add(0) += seed * (a + 1.0);
+            *adj.add(1) += seed * (2.0 * b + 3.0);
+        }
+    }
+    extern "C" fn cb_spec_pb(_id: u32, a: f64, b: f64, c: f64, _y: f64, seed: f64, adj: *mut f64) {
+        unsafe {
+            *adj.add(0) += seed * (a + 0.5);
+            *adj.add(1) += seed * (b - 1.5);
+            *adj.add(2) += seed * (c * 2.0);
+        }
+    }
+
+    let mut table = callouts();
+    table[fns::BINARY_PULLBACK as usize] =
+        cb_bin_pb as extern "C" fn(u32, u32, f64, f64, f64, f64, *mut f64) as usize;
+    table[fns::SPECIAL_PULLBACK as usize] =
+        cb_spec_pb as extern "C" fn(u32, f64, f64, f64, f64, f64, *mut f64) as usize;
+
+    let two_sum = |s: f64, e: f64, x: f64| -> (f64, f64) {
+        let next = s + x;
+        let v = next - s;
+        let err = (s - (next - v)) + (x - v);
+        (next, if next.is_finite() { e + err } else { e })
+    };
+
+    // 1) Aliased bin::LBETA (uncompensated and K_COMPENSATED).
+    for (comp, opt) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(1, 0);
+        let y = b.arg(1, 1);
+        let seed = b.arg(1, 2);
+        let comp_slot = b.scalar();
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::BINARY_RULE,
+            0,
+            &[x, x, x, x, y, seed],
+            &[],
+            0,
+            0,
+            (bin::LBETA as u32) | (1 << 16) | (1 << 17),
+        );
+        if comp {
+            let last = b.ops.len() - 1;
+            b.ops[last].flags |= K_COMPENSATED;
+            b.cells(fwd, &[x, comp_slot]);
+            b.functions[0].comp = vec![1, NONE];
+        } else {
+            b.cells(fwd, &[x]);
+        }
+        b.entries[0] = fwd;
+
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, opt);
+        let (xv, sv) = (1.5, 2.0);
+        let mut tf = TestFrame::new(&b, b.functions[0].n_adj, vec![xv, 0.0, sv], &table);
+        tf.adj[0] = if comp { 1e16 } else { 0.25 };
+        assert_eq!(tf.run(&j, 0), 0);
+
+        let da = sv * (xv + 1.0);
+        let db = sv * (2.0 * xv + 3.0);
+        if comp {
+            let (s1, e1) = two_sum(1e16, 0.0, da);
+            let (s2, e2) = two_sum(s1, e1, db);
+            assert_eq!(tf.adj[0].to_bits(), s2.to_bits(), "lbeta comp s opt={opt}");
+            assert_eq!(tf.adj[1].to_bits(), e2.to_bits(), "lbeta comp e opt={opt}");
+        } else {
+            let want = (0.25 + da) + db;
+            assert_eq!(tf.adj[0].to_bits(), want.to_bits(), "lbeta opt={opt}");
+        }
+    }
+
+    // 2) Aliased TERNARY_LOG_MIX (all 3 operands alias cell `x`, uncompensated
+    // and K_COMPENSATED).
+    for (comp, opt) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(1, 0);
+        let y = b.arg(1, 1);
+        let seed = b.arg(1, 2);
+        let comp_slot = b.scalar();
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::TERNARY_RULE,
+            0,
+            &[x, x, x, x, x, x, y, seed],
+            &[],
+            0,
+            0,
+            (ternary::LOG_MIX as u32) | (1 << 16) | (1 << 17) | (1 << 18),
+        );
+        if comp {
+            let last = b.ops.len() - 1;
+            b.ops[last].flags |= K_COMPENSATED;
+            b.cells(fwd, &[x, comp_slot]);
+            b.functions[0].comp = vec![1, NONE];
+        } else {
+            b.cells(fwd, &[x]);
+        }
+        b.entries[0] = fwd;
+
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, opt);
+        let (xv, sv) = (0.4, 3.0);
+        let mut tf = TestFrame::new(&b, b.functions[0].n_adj, vec![xv, 0.0, sv], &table);
+        tf.adj[0] = if comp { 1e16 } else { -0.5 };
+        assert_eq!(tf.run(&j, 0), 0);
+
+        let d0 = sv * (xv + 0.5);
+        let d1 = sv * (xv - 1.5);
+        let d2 = sv * (xv * 2.0);
+        if comp {
+            let (s1, e1) = two_sum(1e16, 0.0, d0);
+            let (s2, e2) = two_sum(s1, e1, d1);
+            let (s3, e3) = two_sum(s2, e2, d2);
+            assert_eq!(
+                tf.adj[0].to_bits(),
+                s3.to_bits(),
+                "log_mix comp s opt={opt}"
+            );
+            assert_eq!(
+                tf.adj[1].to_bits(),
+                e3.to_bits(),
+                "log_mix comp e opt={opt}"
+            );
+        } else {
+            let want = ((-0.5 + d0) + d1) + d2;
+            assert_eq!(tf.adj[0].to_bits(), want.to_bits(), "log_mix opt={opt}");
+        }
+    }
+
+    // 3) Non-aliased overwrite (`OP_FLAG_ADJ_OVERWRITE`) for both rules.
+    {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let a = b.arg(1, 0);
+        let bb = b.arg(1, 1);
+        let c = b.arg(1, 2);
+        let y = b.arg(1, 3);
+        let seed = b.arg(1, 4);
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::BINARY_RULE,
+            0,
+            &[a, bb, a, bb, y, seed],
+            &[],
+            0,
+            0,
+            (bin::LBETA as u32) | (1 << 16) | (1 << 17),
+        );
+        let oi = b.ops.len() - 1;
+        b.ops[oi].flags |= OP_FLAG_ADJ_OVERWRITE;
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::TERNARY_RULE,
+            0,
+            &[a, bb, c, a, bb, c, y, seed],
+            &[],
+            0,
+            0,
+            (ternary::LOG_MIX as u32) | (1 << 18),
+        );
+        let oi2 = b.ops.len() - 1;
+        b.ops[oi2].flags |= OP_FLAG_ADJ_OVERWRITE;
+        b.cells(fwd, &[a, bb, c]);
+        b.entries[0] = fwd;
+
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, 1);
+        let mut tf = TestFrame::new(
+            &b,
+            b.functions[0].n_adj,
+            vec![1.0, 2.0, 3.0, 0.0, 0.5],
+            &table,
+        );
+        tf.adj[0] = 999.0;
+        tf.adj[1] = 888.0;
+        tf.adj[2] = 777.0;
+        assert_eq!(tf.run(&j, 0), 0);
+        assert_eq!(tf.adj[0].to_bits(), (0.5_f64 * (1.0 + 1.0)).to_bits());
+        assert_eq!(tf.adj[1].to_bits(), (0.5_f64 * (2.0 * 2.0 + 3.0)).to_bits());
+        assert_eq!(tf.adj[2].to_bits(), (0.5_f64 * (3.0 * 2.0)).to_bits());
+    }
+}
+
+/// `lazy_select` must not defer throwing `Unary(LOG1P, LOG1P_CHECKED)` ops in
+/// a peeled counted `For` loop, while unchecked `Unary(LOG1P, 0)` stays lazy.
+#[test]
+fn lazy_select_does_not_defer_checked_log1p() {
+    use crate::slr1_gen::LOG1P_CHECKED;
+    use crate::ERR_RUNTIME;
+
+    let build = |checked: bool| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(3, 0);
+        let cond = b.arg(1, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst(2.0);
+        let z = b.konst(0.0);
+        let fallback = b.konst(42.0);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let y = b.unary(U_LOG1P, xi);
+            if checked {
+                b.ops.last_mut().unwrap().aux = LOG1P_CHECKED;
+            }
+            let v = b.select(cond, fallback, y);
+            vec![b.binary(B_ADD, c[0], v)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        b
+    };
+
+    // Checked LOG1P with x[0] = -2.0 must execute and trap even when cond == 1.
+    {
+        let b = build(true);
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, 1);
+        let table = callouts();
+        let mut tf = TestFrame::new(&b, 0, vec![-2.0, 0.5, 0.5, 1.0], &table);
+        assert_eq!(tf.run(&j, 0), ERR_RUNTIME);
+    }
+
+    // Unchecked LOG1P (aux == 0) remains eligible for lazy_select: when
+    // cond == 1, the dead branch is deferred and never produces NaN/errors.
+    {
+        let b = build(false);
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, 1);
+        let table = callouts();
+        let mut tf = TestFrame::new(&b, 0, vec![-2.0, 0.5, 0.5, 1.0], &table);
+        assert_eq!(tf.run(&j, 0), 0);
+        assert_eq!(tf.f.lp, 126.0);
+        assert!(tf.errors.is_empty());
+    }
+}

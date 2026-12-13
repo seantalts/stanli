@@ -765,17 +765,19 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
     CHECK_CVODES_CALL(CVodeSStolerances(mem, rtol, atol));
 
     if constexpr (YAutodiff || ThetaAutodiff) {
-      if (!cache.sens_initialized) {
-        CHECK_CVODES_CALL(CVodeSensInit(mem, n_sens, CV_STAGGERED,
-                                        &Callbacks::cv_rhs_sens,
-                                        cache.nv_state_sens));
-        cache.sens_initialized = true;
-      } else {
-        CHECK_CVODES_CALL(
-            CVodeSensReInit(mem, CV_STAGGERED, cache.nv_state_sens));
+      if (n_sens > 0) {
+        if (!cache.sens_initialized) {
+          CHECK_CVODES_CALL(CVodeSensInit(mem, n_sens, CV_STAGGERED,
+                                          &Callbacks::cv_rhs_sens,
+                                          cache.nv_state_sens));
+          cache.sens_initialized = true;
+        } else {
+          CHECK_CVODES_CALL(
+              CVodeSensReInit(mem, CV_STAGGERED, cache.nv_state_sens));
+        }
+        CHECK_CVODES_CALL(CVodeSetSensErrCon(mem, SUNTRUE));
+        CHECK_CVODES_CALL(CVodeSensEEtolerances(mem));
       }
-      CHECK_CVODES_CALL(CVodeSetSensErrCon(mem, SUNTRUE));
-      CHECK_CVODES_CALL(CVodeSensEEtolerances(mem));
     }
 
     double t_init = t0;
@@ -793,7 +795,9 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
         stan::math::cvodes_check(
             flag, "CVode(cvodes_mem, t_final, nv_state_, &t_init, CV_NORMAL)");
         if constexpr (YAutodiff || ThetaAutodiff) {
-          CHECK_CVODES_CALL(CVodeGetSens(mem, &t_init, cache.nv_state_sens));
+          if (n_sens > 0) {
+            CHECK_CVODES_CALL(CVodeGetSens(mem, &t_init, cache.nv_state_sens));
+          }
         }
       }
       for (size_t output_state = 0; output_state < states; ++output_state) {

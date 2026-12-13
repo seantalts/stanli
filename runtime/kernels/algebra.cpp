@@ -17,15 +17,19 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace stanli {
 namespace {
 
+// Both solver functors are non-owning and trivially destructible: Stan Math's
+// reverse_pass_callback captures the functor by value in the autodiff arena,
+// where destructors never run. The caller owns the CallbackRunner on the stack.
 struct MirSystem {
   const AlgebraSpec* spec;
   EvalState* eval_state = nullptr;
-  mutable CallbackRunner runner{spec->prog};
+  CallbackRunner* runner = nullptr;
 
   template <typename T_x, typename T_y>
   Eigen::Matrix<stan::return_type_t<typename T_x::Scalar, typename T_y::Scalar>,
@@ -39,18 +43,19 @@ struct MirSystem {
     // installed by lowering. The remaining inputs are exactly unknown,
     // parameters, and real data.
     result.resize((size_t)spec->prog->n_outputs());
-    run_callback<T>(runner, 0.0, x.data(), static_cast<const double*>(nullptr),
+    run_callback<T>(*runner, 0.0, x.data(), static_cast<const double*>(nullptr),
                     y.data(), x_r.data(), result.data());
     Eigen::Matrix<T, Eigen::Dynamic, 1> out((Eigen::Index)result.size());
     for (size_t i = 0; i < result.size(); ++i) out((Eigen::Index)i) = result[i];
     return out;
   }
 };
+static_assert(std::is_trivially_destructible_v<MirSystem>);
 
 struct MirVariadicSystem {
   const AlgebraSpec* spec;
   EvalState* eval_state = nullptr;
-  mutable CallbackRunner runner{spec->prog};
+  CallbackRunner* runner = nullptr;
 
   template <typename T_x, typename T_theta>
   Eigen::Matrix<
@@ -62,7 +67,7 @@ struct MirVariadicSystem {
     std::vector<T> result;
     if (spec->prog) {
       result.resize((size_t)spec->prog->n_outputs());
-      run_callback<T>(runner, 0.0, x.data(),
+      run_callback<T>(*runner, 0.0, x.data(),
                       static_cast<const double*>(nullptr), theta.data(),
                       spec->x_r.data(), result.data());
     } else {
@@ -73,6 +78,7 @@ struct MirVariadicSystem {
     return out;
   }
 };
+static_assert(std::is_trivially_destructible_v<MirVariadicSystem>);
 
 Eigen::VectorXd solve_double(const AlgebraSpec& spec, const Desc& x_desc,
                              const Desc& y_desc, const double* controls,
@@ -83,21 +89,23 @@ Eigen::VectorXd solve_double(const AlgebraSpec& spec, const Desc& x_desc,
       controls ? static_cast<int64_t>(controls[2]) : spec.max_num_steps;
   Eigen::Map<const Eigen::VectorXd> x(x_desc.data, x_desc.len);
   Eigen::Map<const Eigen::VectorXd> y(y_desc.data, y_desc.len);
+  CallbackRunner runner{spec.prog};
   if (spec.variadic) {
     if (spec.solver == AlgebraSpec::Newton)
-      return stan::math::solve_newton_tol(MirVariadicSystem{&spec, state}, x,
-                                          relative, function, steps, nullptr,
-                                          y);
-    return stan::math::solve_powell_tol(MirVariadicSystem{&spec, state}, x,
-                                        relative, function, steps, nullptr, y);
+      return stan::math::solve_newton_tol(
+          MirVariadicSystem{&spec, state, &runner}, x, relative, function,
+          steps, nullptr, y);
+    return stan::math::solve_powell_tol(
+        MirVariadicSystem{&spec, state, &runner}, x, relative, function, steps,
+        nullptr, y);
   }
   if (spec.solver == AlgebraSpec::Newton)
-    return stan::math::algebra_solver_newton(MirSystem{&spec, state}, x, y,
-                                             spec.x_r, spec.x_i, nullptr,
+    return stan::math::algebra_solver_newton(MirSystem{&spec, state, &runner},
+                                             x, y, spec.x_r, spec.x_i, nullptr,
                                              relative, function, steps);
-  return stan::math::algebra_solver(MirSystem{&spec, state}, x, y, spec.x_r,
-                                    spec.x_i, nullptr, relative, function,
-                                    steps);
+  return stan::math::algebra_solver(MirSystem{&spec, state, &runner}, x, y,
+                                    spec.x_r, spec.x_i, nullptr, relative,
+                                    function, steps);
 }
 
 void algebra_fwd(KernelCtx& ctx) {
@@ -129,19 +137,21 @@ void algebra_fwd(KernelCtx& ctx) {
   Eigen::Map<const Eigen::VectorXd> y(ctx.in[1].data, ctx.in[1].len);
   Eigen::VectorXd solved;
   Eigen::MatrixXd jacobian;
-  // Stan's adapter retains a reference to the system for its deferred
-  // reverse-pass callback, so it must outlive the complete Jacobian sweep.
-  const MirSystem system{&spec, ctx.eval_state};
+  // Stan's adapter retains the system (by reference or arena copy) for its
+  // deferred reverse-pass callback, so runner and system must outlive the
+  // complete Jacobian sweep.
+  CallbackRunner runner{spec.prog};
+  const MirSystem system{&spec, ctx.eval_state, &runner};
   stan::math::jacobian(
       [&](const auto& y_var) {
         if (spec.variadic) {
           if (spec.solver == AlgebraSpec::Newton)
             return stan::math::solve_newton_tol(
-                MirVariadicSystem{&spec, ctx.eval_state}, x,
+                MirVariadicSystem{&spec, ctx.eval_state, &runner}, x,
                 spec.relative_tolerance, spec.function_tolerance,
                 spec.max_num_steps, nullptr, y_var);
           return stan::math::solve_powell_tol(
-              MirVariadicSystem{&spec, ctx.eval_state}, x,
+              MirVariadicSystem{&spec, ctx.eval_state, &runner}, x,
               spec.relative_tolerance, spec.function_tolerance,
               spec.max_num_steps, nullptr, y_var);
         }

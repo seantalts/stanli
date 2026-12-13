@@ -692,6 +692,84 @@ void test_compensated_accumulator() {
   }
 }
 
+// Regression: scatter_add sparse path (kPairwiseBlock < n < kScatterLanes *
+// n_slots) must not corrupt +-Inf to NaN when a slot receives > kPairwiseBlock
+// updates and reaches infinity.
+void test_scatter_add_sparse_inf() {
+  const double inf = std::numeric_limits<double>::infinity();
+  // Case 1: n_slots <= n, still sparse (kPairwiseBlock=8, kScatterLanes=4).
+  // n_slots = 16 -> kScatterLanes * n_slots = 64 > n = 44 > 8.
+  {
+    std::vector<double> slots(16, 0.0);
+    std::vector<int64_t> idx;
+    std::vector<double> val;
+    // Slot 0: 11 updates reaching +Inf.
+    for (int i = 0; i < 11; ++i) {
+      idx.push_back(0);
+      val.push_back(1e308);
+    }
+    // Slot 1: 11 updates reaching -Inf.
+    for (int i = 0; i < 11; ++i) {
+      idx.push_back(1);
+      val.push_back(-1e308);
+    }
+    // Slot 2: 11 updates mixing +Inf and -Inf -> NaN.
+    for (int i = 0; i < 6; ++i) {
+      idx.push_back(2);
+      val.push_back(inf);
+    }
+    for (int i = 0; i < 5; ++i) {
+      idx.push_back(2);
+      val.push_back(-inf);
+    }
+    // Slot 3: 11 finite updates with severe cancellation -> sum 9.0.
+    idx.push_back(3);
+    val.push_back(1e16);
+    for (int i = 0; i < 9; ++i) {
+      idx.push_back(3);
+      val.push_back(1.0);
+    }
+    idx.push_back(3);
+    val.push_back(-1e16);
+    const int64_t n = static_cast<int64_t>(idx.size());
+    expect_true("sparse scatter_add n_slots <= n hits sparse path",
+                n > kPairwiseBlock && n < kScatterLanes * 16);
+    scatter_add(
+        slots.data(), 16, n, [&](int64_t k) { return idx[(size_t)k]; },
+        [&](int64_t k) { return val[(size_t)k]; });
+    expect_true("sparse scatter_add +Inf preserved",
+                std::isinf(slots[0]) && slots[0] > 0.0);
+    expect_true("sparse scatter_add -Inf preserved",
+                std::isinf(slots[1]) && slots[1] < 0.0);
+    expect_true("sparse scatter_add +Inf + -Inf is NaN", std::isnan(slots[2]));
+    expect_true("sparse scatter_add finite compensated sum preserved",
+                slots[3] == 9.0);
+    expect_true("sparse scatter_add untouched slot stays 0", slots[4] == 0.0);
+  }
+  // Case 2: n_slots > n (exercises the finish-by-value branch).
+  {
+    std::vector<double> slots(40, 0.0);
+    std::vector<int64_t> idx;
+    std::vector<double> val;
+    for (int i = 0; i < 10; ++i) {
+      idx.push_back(5);
+      val.push_back(inf);
+    }
+    for (int i = 0; i < 10; ++i) {
+      idx.push_back(12);
+      val.push_back(-inf);
+    }
+    const int64_t n = static_cast<int64_t>(idx.size());
+    scatter_add(
+        slots.data(), 40, n, [&](int64_t k) { return idx[(size_t)k]; },
+        [&](int64_t k) { return val[(size_t)k]; });
+    expect_true("sparse scatter_add (n_slots > n) +Inf preserved",
+                std::isinf(slots[5]) && slots[5] > 0.0);
+    expect_true("sparse scatter_add (n_slots > n) -Inf preserved",
+                std::isinf(slots[12]) && slots[12] < 0.0);
+  }
+}
+
 int main() {
   test_broadcast_scalar_adjoints();
   test_gather_adjoints();
@@ -705,5 +783,6 @@ int main() {
   test_sum_and_mean_values();
   test_compensated_sum_edges();
   test_compensated_accumulator();
+  test_scatter_add_sparse_inf();
   return finish("test_sum_accuracy");
 }

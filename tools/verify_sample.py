@@ -233,7 +233,8 @@ def compare(ref, got):
         # above infinity, so the point is recorded with no deviation at
         # all and verify_refs holds it to the clean threshold, where it
         # fails until it is fixed or written into QUARANTINED by hand.
-        return ("MISMATCH", None, worst_ulp, len(rv))
+        finite_ulp = worst_ulp if math.isfinite(worst_ulp) else None
+        return ("MISMATCH", None, finite_ulp, len(rv))
     return ("VERIFIED" if worst < 1e-10 else "MISMATCH", worst, worst_ulp,
             len(rv))
 
@@ -317,11 +318,13 @@ def record_model(model, stan, dj, exe, check_bin, strict=False):
         status, worst, worst_ulp, n = compare(ref, got)
         entry["status"] = status
         entry["max_rel"] = worst
-        entry["max_ulp"] = worst_ulp
+        entry["max_ulp"] = (worst_ulp if worst_ulp is None
+                            or math.isfinite(worst_ulp) else None)
         note = record_wa(stan, entry, ref_out, got_out)
         shown = "no finite deviation" if worst is None else f"{worst:.2e}"
+        shown_ulp = "inf" if entry["max_ulp"] is None else str(entry["max_ulp"])
         lines.append(f"  point {point}: {status}, max rel diff {shown} "
-                     f"({worst_ulp} ulp) over lp + {n - 1} grads{note}")
+                     f"({shown_ulp} ulp) over lp + {n - 1} grads{note}")
         if status == "SHAPE_FAIL":
             continue
         # The primary point: the first one both engines accept and put

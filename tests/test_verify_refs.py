@@ -483,8 +483,9 @@ class PairDevTest(unittest.TestCase):
         nan, inf = float("nan"), float("inf")
         self.assertEqual(verify_refs.pair_dev(nan, nan), (0.0, 0))
         self.assertEqual(verify_refs.pair_dev(inf, inf), (0.0, 0))
-        self.assertEqual(verify_refs.pair_dev(inf, 1.0)[0], math.inf)
-        self.assertEqual(verify_refs.pair_dev(nan, 1.0)[0], math.inf)
+        self.assertEqual(verify_refs.pair_dev(1.0, nan), (math.inf, math.inf))
+        self.assertEqual(verify_refs.pair_dev(nan, 1.0), (math.inf, math.inf))
+        self.assertEqual(verify_refs.pair_dev(inf, 1.0), (math.inf, math.inf))
 
 
 class ScaledUlpTest(unittest.TestCase):
@@ -1262,6 +1263,16 @@ class CorpusOptionsTest(unittest.TestCase):
         body = 'echo "OK -3.5 1.00001e-06 -2"'
         self.assertEqual(self.run_check(body, pt)[1], "OK")
         self.assertEqual(self.run_check(body, pt, scale_floor=1e-3)[1], "GATE")
+
+    def test_an_independent_value_rejects_nan_with_ulp_gate(self):
+        # Finite want vs NaN gv[i] and NaN want vs NaN gv[i] must both fail
+        # INDEPENDENT_VALUES with ULP_GATE rather than passing as 0 ULP.
+        body = 'echo "OK -3.5 nan 0.5"'
+        values = {"values": ["-3.5", "nan", "0.5"]}
+        for want_fn in (lambda outputs: 1.0, lambda outputs: math.nan):
+            result = self.run_check(body, values, independent={1: want_fn})
+            self.assertEqual(result[1], "ULP_GATE", result[5])
+            self.assertIn("not within 2 ULP", result[5])
 
     def test_an_independent_value_holds_a_value_within_2_ulp(self):
         near = 1.0 + 12 * math.ulp(1.0)
