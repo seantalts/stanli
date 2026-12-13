@@ -39,9 +39,8 @@ algorithm_inits <- function(model, init, count) {
   m <- if (is.matrix(init)) init else if (is.numeric(init))
     matrix(rep(as.double(init), count), nrow = count, byrow = TRUE)
   if (!is.numeric(m) || !identical(dim(m), c(count, n)))
-    stop("init must be a length-", n, " vector",
-         if (count > 1L) paste0(" or a ", count, " x ", n, " matrix") else "",
-         " on the unconstrained scale", call. = FALSE)
+    stop("init must be a length-", n, " vector or a ", count, " x ", n,
+         " matrix on the unconstrained scale", call. = FALSE)
   as.double(t(m))
 }
 

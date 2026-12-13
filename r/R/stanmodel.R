@@ -247,6 +247,11 @@ stanmodel_relist <- function(model, par) {
   })
 }
 
+stanmodel_integer <- function(x, name, minimum)
+  check_integer(x, name, min = minimum,
+                msg = paste0(name, " must be a single integer of at least ",
+                             minimum))
+
 # rstan takes one id per chain. The runtime numbers a run's chains from one
 # id, so a vector is accepted only when it lists those same ids.
 stanmodel_chain_id <- function(chain_id, chains) {
@@ -258,9 +263,9 @@ stanmodel_chain_id <- function(chain_id, chains) {
         any(chain_id != floor(chain_id)))
       stop("chain_id must be a positive integer or a vector of them",
            call. = FALSE)
-    if (any(chain_id != as.numeric(chain_id[1L]) + seq_len(chains) - 1))
+    if (any(chain_id != as.numeric(chain_id[1L]) + (seq_len(chains) - 1)))
       stop("chain_id must be consecutive, such as ", chain_id[1L], ":",
-           chain_id[1L] + chains - 1, ". stanli numbers the chains of a run ",
+           chain_id[1L] + (chains - 1), ". stanli numbers the chains of a run ",
            "consecutively from the first id, so the ids must be k, k+1, ...; ",
            "for other ids, run one chain per sampling() call and combine the ",
            "fits with rstan::sflist2stanfit()", call. = FALSE)
@@ -402,9 +407,9 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
   dots <- list(...)
   stanmodel_dots(dots, c("chain_id", "init_r", "refresh", "save_warmup"),
                  "sampling()")
-  iter <- check_integer(iter, "iter", min = 1L)
-  warmup <- check_integer(warmup, "warmup", min = 0L)
-  thin <- check_integer(thin, "thin", min = 1L)
+  iter <- stanmodel_integer(iter, "iter", 1L)
+  warmup <- stanmodel_integer(warmup, "warmup", 0L)
+  thin <- stanmodel_integer(thin, "thin", 1L)
   if (warmup >= iter)
     stop("warmup must be less than iter; stanli needs at least one ",
          "post-warmup iteration", call. = FALSE)
@@ -412,7 +417,7 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
     stop("thin must not exceed iter", call. = FALSE)
   chains <- check_integer(chains, "chains",
                           msg = "chains must be a single integer")
-  cores <- check_integer(cores, "cores", min = 1L)
+  cores <- stanmodel_integer(cores, "cores", 1L)
   seed <- stanmodel_seed(seed)
   chain_id <- if (is.null(dots$chain_id)) 1L else dots$chain_id
   if (chains >= 1L) chain_id <- stanmodel_chain_id(chain_id, chains)
@@ -560,7 +565,7 @@ rstan_init <- function(model, init, chains, seed = 0L, init_r = 2,
          "function", call. = FALSE)
   n <- as.integer(model$n_unconstrained)
   if (n == 0L) return(list(init = NULL, init_radius = radius))
-  ids <- as.integer(chain_id) + seq_len(chains) - 1L
+  ids <- as.integer(chain_id) + (seq_len(chains) - 1L)
   if (is.function(init)) {
     takes_id <- "chain_id" %in% names(formals(init))
     supply <- function(k) if (takes_id) init(chain_id = ids[k]) else init()

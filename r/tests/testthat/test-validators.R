@@ -100,8 +100,71 @@ test_that("sample_cstan rejects malformed init lists and non-list callbacks", {
   expect_error(
     sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
                  refresh = 0L, seed = 1L, init = list(a = 0, a = 1)),
-    "unique parameter names", fixed = TRUE
+    "init must supply a named list of parameters", fixed = TRUE
   )
+  expect_error(
+    sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
+                 refresh = 0L, seed = 1L, init = list()),
+    "init must supply one named list per chain", fixed = TRUE
+  )
+  # An empty unnamed list names no parameters for its chain.
+  for (bad in list(list(list()), function() list())) {
+    expect_error(
+      sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
+                   refresh = 0L, seed = 1L, init = bad),
+      "init must supply a named list of parameters", fixed = TRUE
+    )
+  }
+})
+
+test_that("init_draw_seed keeps seeds exact and distinct up to integer.max", {
+  draw <- stanli:::init_draw_seed
+  top <- .Machine$integer.max
+  expect_identical(draw(top - 1L, 1L), top)
+  expect_identical(draw(top, 1L), 0L)
+  expect_identical(draw(0L, 1L), 1L)
+  expect_false(identical(draw(0L, 1L), draw(top, 1L)))
+  seeds <- c(0L, 1L, top - 2L, top - 1L, top)
+  for (chain in 1:4)
+    expect_false(anyDuplicated(vapply(seeds, draw, integer(1), chain = chain)) > 0)
+})
+
+test_that("chain ids near integer.max do not overflow", {
+  top <- .Machine$integer.max
+  expect_identical(stanli:::fit_chain_ids(list(chain_id = top - 1L), 2L),
+                   c(top - 1L, top))
+  skip_without_runtime()
+  model <- stanli_model(code = "parameters { real mu; } model { mu ~ std_normal(); }",
+                        seed = 1L)
+  seen <- integer(0)
+  expect_no_warning(
+    stanli:::rstan_init(model, function(chain_id) {
+      seen <<- c(seen, chain_id)
+      list(mu = 0)
+    }, chains = 2L, chain_id = top - 1L))
+  expect_identical(seen, c(top - 1L, top))
+  expect_no_warning(
+    fit <- sample_walnuts(model, chains = 2L, seed = 1L, warmup = 10L,
+                          samples = 5L, refresh = 0L, chain_id = top - 1L))
+  expect_identical(stanli:::fit_chain_ids(fit), c(top - 1L, top))
+})
+
+test_that("rstan-style counts and unconstrained inits keep their public wording", {
+  for (case in list(list(iter = 0, msg = "iter must be a single integer of at least 1"),
+                    list(warmup = -1, msg = "warmup must be a single integer of at least 0"),
+                    list(thin = 0, msg = "thin must be a single integer of at least 1"),
+                    list(cores = 0, msg = "cores must be a single integer of at least 1"))) {
+    msg <- case$msg
+    case$msg <- NULL
+    expect_error(do.call(stanli:::stanmodel_sampling, c(list(NULL), case)),
+                 msg, fixed = TRUE)
+  }
+  skip_without_runtime()
+  m <- stanli_model(code = "parameters { real mu; } model { mu ~ std_normal(); }",
+                    seed = 1L)
+  expect_error(variational_model(m, init = c(0, 0)),
+               "init must be a length-1 vector or a 1 x 1 matrix on the unconstrained scale",
+               fixed = TRUE)
 })
 
 test_that("fit_permutations preserves .Random.seed", {

@@ -125,7 +125,7 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
     res <- .Call("stanli_r_walnuts", model$ptr,
                  list(seed = as.integer(seed), warmup = warmup,
                       samples = samples, max_error = max_error,
-                      refresh = refresh, chain_id = chain_id + chain - 1L,
+                      refresh = refresh, chain_id = chain_id + (chain - 1L),
                       init_radius = init_radius), start)
     seconds[chain] <- proc.time()[["elapsed"]] - started
     algorithm_interrupt(res, "sampling")

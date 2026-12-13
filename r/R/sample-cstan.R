@@ -116,13 +116,13 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
       values <- if (is.function(init)) {
         if ("chain_id" %in% names(formals(init))) init(chain_id = chain) else init()
       } else if (per_chain) init[[chain]] else init
-      if (!is.list(values))
+      nm <- names(values)
+      if (!is.list(values) || is.null(nm) || anyNA(nm) || any(!nzchar(nm)) ||
+          anyDuplicated(nm))
         stop("init must supply a named list of parameters", call. = FALSE)
-      check_start_names(values)
       # parameters left out start at random, as in CmdStan
-      draw_seed <- as.integer((as.double(seed) + chain) %% .Machine$integer.max)
       unconstrain(model, values, partial = TRUE, init_radius = init_radius,
-                  seed = draw_seed, ignore_unknown = TRUE)
+                  seed = init_draw_seed(seed, chain), ignore_unknown = TRUE)
     }))
   }
   as_cstanfit(sample_model(model, chains = chains, parallel_chains = min(chains, parallel_chains),
@@ -187,3 +187,9 @@ draws_inits <- function(model, init, chains, seed) {
     })
   })
 }
+
+# The seed for the random parameters that chain `chain`'s init leaves out:
+# seed + chain, wrapped onto 0..integer.max so that every seed in that range
+# maps to a distinct value and none overflows.
+init_draw_seed <- function(seed, chain)
+  as.integer((as.double(seed) + chain) %% (as.double(.Machine$integer.max) + 1))
