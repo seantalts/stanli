@@ -179,11 +179,3 @@ void check_nonnegative_int_array(string fn, string arg, array[] int ns) {
              ", but must be nonnegative!");
   }
 }
-
-void check_positive_vector(string fn, string arg, vector x) {
-  if (rows(x) > 0 && !(min(x) > 0)) {
-    int at = first_nonpositive(x);
-    if (at > 0)
-      reject(fn, ": ", arg, "[", at, "] is ", x[at], ", but must be positive!");
-  }
-}

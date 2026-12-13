@@ -373,13 +373,8 @@ void rejections() {
   Options fast;
   fast.unit = true;
   fast.stale_ready = 1.0;
-  const Run r = run({"stale",
-                     OP_VON_MISES_CDF,
-                     {{0.4}, {0.3}, {-1.6}},
-                     {},
-                     0,
-                     3},
-                    fast);
+  const Run r =
+      run({"stale", OP_VON_MISES_CDF, {{0.4}, {0.3}, {-1.6}}, {}, 0, 3}, fast);
   check(r.ready == 0.0, "rejected forward clears a stale flag");
 }
 
@@ -449,13 +444,9 @@ void executor_tests() {
 
 int main() {
   for (const Case& c : cases()) compare(c);
-  compare_alias({"von_mises y=mu",
-                 OP_VON_MISES_LCDF,
-                 {{0.4}, {0.4}, {1.6}},
-                 {},
-                 0,
-                 3},
-                0, 1);
+  compare_alias(
+      {"von_mises y=mu", OP_VON_MISES_LCDF, {{0.4}, {0.4}, {1.6}}, {}, 0, 3}, 0,
+      1);
   stan_math_oracle();
   rejections();
   executor_tests();

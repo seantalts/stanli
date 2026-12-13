@@ -18,10 +18,13 @@ real multinomial_logit_lpmf(array[] int ns, vector beta) {
     }
     lp += lgamma(total);
   }
-  if (include_summand(beta)) {
-    int total = sum(ns);
-    if (total > 0)
-      lp += dot_product(to_vector(ns), beta) - total * log_sum_exp(beta);
-  }
+  // Each count multiplies its own log probability beta[i] - alpha, as in
+  // Stan Math. Subtracting sum(ns) * alpha from dot(ns, beta) instead
+  // cancels: for logits between 1e6 and 1e9 that form differs from Stan
+  // Math by up to 7e-6 relative. Stan Math skips a zero count; here its
+  // term is 0 * (beta[i] - alpha), exactly 0, because beta was checked
+  // finite, so alpha and the term's derivative are too.
+  if (include_summand(beta))
+    lp += dot_product(to_vector(ns), beta - log_sum_exp(beta));
   return lp;
 }

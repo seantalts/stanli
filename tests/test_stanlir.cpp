@@ -1724,15 +1724,15 @@ void test_release_defs_moving_ops() {
 // ---------------------------------------------------------------------------
 // 13. A kernel call whose output's adjoint is the sweep's seed carries
 // KernelSite::unit_seed (build_reverse_ad), and its forward then keeps the
-// gradient for the backward. dm = dirichlet_multinomial_lpmf({3, 5} | alpha)
-// with alpha = [r, eta]:
-//   direct:  target += dm
-//   chain:   target += dm + r
-//   loop:    for 3 trips, target += dm (each trip)
-//   scaled:  target += 2 * dm          (no mark)
-//   twice:   target += dm; target += dm (no mark)
-//   carried: acc = acc + dm over 3 trips; target += acc (no mark)
-//   one:     target += dm * 1          (no mark; the replay's reference)
+// gradient for the backward. nb = neg_binomial_2_lcdf(3 | r, eta)
+// with r and eta parameters:
+//   direct:  target += nb
+//   chain:   target += nb + r
+//   loop:    for 3 trips, target += nb (each trip)
+//   scaled:  target += 2 * nb          (no mark)
+//   twice:   target += nb; target += nb (no mark)
+//   carried: acc = acc + nb over 3 trips; target += acc (no mark)
+//   one:     target += nb * 1          (no mark; the replay's reference)
 
 enum class SeedShape { Direct, Chain, Loop, Scaled, Twice, Carried, One };
 
@@ -1753,28 +1753,28 @@ SeedModel unit_seed_model(SeedShape shape) {
     out.site = b.add_site(site);
     const ValueId r = b.param(Type::scalar());
     const ValueId eta = b.param(Type::scalar());
-    const auto dm = [&] {
+    const auto nb = [&] {
       return b.call_kernel(out.site, {r, eta}, {Type::scalar()})[0];
     };
     switch (shape) {
       case SeedShape::Direct:
-        b.target_add(dm());
+        b.target_add(nb());
         break;
       case SeedShape::Chain:
-        b.target_add(b.binary(BinaryOp::Add, dm(), r));
+        b.target_add(b.binary(BinaryOp::Add, nb(), r));
         break;
       case SeedShape::Loop:
         b.for_loop(b.constant_i32(1), b.constant_i32(3), {},
                    [&](ValueId, const std::vector<ValueId>&) {
-                     b.target_add(dm());
+                     b.target_add(nb());
                      return std::vector<ValueId>{};
                    });
         break;
       case SeedShape::Scaled:
-        b.target_add(b.binary(BinaryOp::Mul, dm(), b.constant(2.0)));
+        b.target_add(b.binary(BinaryOp::Mul, nb(), b.constant(2.0)));
         break;
       case SeedShape::Twice: {
-        const ValueId t = dm();
+        const ValueId t = nb();
         b.target_add(t);
         b.target_add(t);
         break;
@@ -1783,20 +1783,20 @@ SeedModel unit_seed_model(SeedShape shape) {
         const auto acc = b.for_loop(
             b.constant_i32(1), b.constant_i32(3), {b.constant(0.0)},
             [&](ValueId, const std::vector<ValueId>& c) {
-              return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], dm())};
+              return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], nb())};
             });
         b.target_add(acc[0]);
         break;
       }
       case SeedShape::One:
-        b.target_add(b.binary(BinaryOp::Mul, dm(), b.constant(1.0)));
+        b.target_add(b.binary(BinaryOp::Mul, nb(), b.constant(1.0)));
         break;
     }
   });
   return out;
 }
 
-double dm_reference(double mu, double phi) {
+double nb_reference(double mu, double phi) {
   // neg_binomial_2_lcdf(3 | mu, phi): log sum_{k=0}^3 pmf(k | mu, phi).
   double sum = 0.0;
   for (int k = 0; k <= 3; ++k) {
@@ -1814,7 +1814,7 @@ void test_unit_seed_marking() {
     SeedShape shape;
     const char* name;
     bool marked;
-    double dm_terms;  // the dm terms that the target adds
+    double nb_terms;  // the nb terms that the target adds
     double r_terms;
   };
   const Case cases[] = {
@@ -1869,10 +1869,10 @@ void test_unit_seed_marking() {
       expect_true(t + " tape consumed", r->frame().tape.f64_top == 0 &&
                                             r->frame().tape.trip_top == 0);
       expect_ulp(t + " lp", lp,
-                 c.dm_terms * dm_reference(x[0], x[1]) + c.r_terms * x[0], 64);
+                 c.nb_terms * nb_reference(x[0], x[1]) + c.r_terms * x[0], 64);
       const std::vector<double> fd = finite_diff(
           [&](const std::vector<double>& p) {
-            return c.dm_terms * dm_reference(p[0], p[1]) + c.r_terms * p[0];
+            return c.nb_terms * nb_reference(p[0], p[1]) + c.r_terms * p[0];
           },
           x);
       for (size_t k = 0; k < x.size(); ++k)

@@ -1081,15 +1081,6 @@ void tail_scatter(KernelCtx& ctx, int k, const std::vector<VarV>& xs) {
       ctx.in_adj[k].data[at++] += x(i).adj();
 }
 
-// Under propto, Stan Math drops the terms whose arguments are all data, so a
-// data argument has to reach it as double. Calls f with x when active, and
-// with its value otherwise.
-template <typename T, typename F>
-stan::math::var bind_active(bool active, const T& x, F&& f) {
-  if (!active) return f(stan::math::value_of(x));
-  return f(x);
-}
-
 // Complete a compact density and return all argument adjoints in slot order.
 template <bool Grad, typename... Args>
 [[gnu::always_inline]] inline double finish_tail_density(
@@ -1186,15 +1177,6 @@ void unit_seed_stash(KernelCtx& ctx, const stan::math::var& density,
   ((s = tail_stash(s, args)), ...);
   ctx.scratch[0] = 1.0;
 }
-// finish_tail_density, with the stash in the forward. Stash = false is the
-// plain finish_tail_density, for an eval that a kernel without this scratch
-// layout shares.
-template <bool Grad, bool Stash = true, typename... Args>
-[[gnu::always_inline]] inline double finish_replayed_density(
-    KernelCtx& ctx, const stan::math::var& density, const Args&... args) {
-  if constexpr (!Grad && Stash) unit_seed_stash(ctx, density, args...);
-  return finish_tail_density<Grad>(ctx, density, args...);
-}
 // The backward's fast path: true when it added the stashed adjoints.
 template <int NArgs>
 bool unit_seed_bwd(KernelCtx& ctx) {
@@ -1214,9 +1196,9 @@ bool unit_seed_bwd(KernelCtx& ctx) {
 // in the FORWARD with a seed of 1, contracted in the backward. That is only
 // bitwise for a density whose reverse sweep multiplies the output adjoint in
 // once per operand -- the partials_propagator family. Densities that reduce
-// through var arithmetic (wishart, lkj, wiener, multi_normal_prec) round the
-// two orders differently and stay on the two-tape form above, except for a
-// seed of exactly 1, which needs no scaling (finish_replayed_density).
+// through var arithmetic (wiener, the tail cdfs) round the two orders
+// differently and stay on the two-tape form above, except for a seed of
+// exactly 1, which needs no scaling (unit_seed_stash).
 template <typename... Args>
 [[gnu::always_inline]] inline double tail_density_fwd(
     KernelCtx& ctx, const stan::math::var& density, const Args&... args) {
@@ -1293,9 +1275,9 @@ int64_t recorded_tail_scratch(const Op& op, const Slot* slots) {
 // the density convention: stan-math drops terms by argument type, so inactive
 // arguments must stay double.
 //
-// multi_normal_prec and multi_normal_cholesky take the same three arguments in
-// the same shapes -- a precision matrix or a Cholesky factor instead of a
-// covariance -- so they are the same kernel with one call swapped.
+// multi_normal_cholesky takes the same three arguments in the same shapes --
+// a Cholesky factor instead of a covariance -- so it is the same kernel with
+// one call swapped.
 enum MnKind { kMnCov, kMnChol };
 
 template <typename Scalar, typename Input>
@@ -1329,11 +1311,9 @@ double mn_eval(KernelCtx& ctx) {
   // replay retains its original inactive-var scatter contract.
   std::vector<VarV> ys, mus;
   std::vector<VecD> ysd, musd;
-  if (ay)
-    ys = mvt_vectors<var>(ctx.in[0], n, layout.count[0]);
+  if (ay) ys = mvt_vectors<var>(ctx.in[0], n, layout.count[0]);
   if (!ay) ysd = mvt_vectors<double>(ctx.in[0], n, layout.count[0]);
-  if (am)
-    mus = mvt_vectors<var>(ctx.in[1], n, layout.count[1]);
+  if (am) mus = mvt_vectors<var>(ctx.in[1], n, layout.count[1]);
   if (!am) musd = mvt_vectors<double>(ctx.in[1], n, layout.count[1]);
   VarM S;
   if (aS) {
@@ -1440,7 +1420,6 @@ void mn_fwd(KernelCtx& ctx) {
       mn_single_shape(ctx) ? mn_single_fwd(ctx) : mn_eval<false>(ctx);
 }
 void mn_bwd(KernelCtx& ctx) { tail_density_bwd<3>(ctx); }
-
 
 // The single-vector overload of Stan Math's multi_normal_cholesky_lpdf
 // (prim/prob/multi_normal_cholesky_lpdf.hpp) computes double partials and
@@ -2048,10 +2027,7 @@ void ldlt_d_fwd(KernelCtx& ctx) {
 // `c_vec[i].coeff(0) - lambda_vec[i]`, wiener's `res *= 0.0`) cannot go
 // through it at all. stan::math::var has every operator, so those work
 // here. That is why this file, not densities.cpp, is where the tail goes.
-//
-// Without propto it is one instantiation. Under propto a data argument goes
-// in as double where that changes which terms Stan Math keeps (bind_active);
-// otherwise its partials are computed and dropped.
+
 // ---- the two the recorder cannot take ----------------------------------
 // ordered_probit does `c_vec[i].coeff(0) - lambda_vec[i]` and wiener
 // `res *= 0.0` on the scalar type. var has those operators; rvar
@@ -2216,15 +2192,6 @@ double wiener_run(KernelCtx& ctx, unsigned active, WienerPass pass) {
                                  : wiener_run_as<false>(ctx, active, pass);
 }
 
-#define STANLI_TAIL_KERNEL(name, fn, kind, nargs)        \
-  void name##_fwd(KernelCtx& ctx) {                      \
-    unit_seed_clear(ctx);                                \
-    ctx.out.data[0] = fn<false, kind>(ctx);              \
-  }                                                      \
-  void name##_bwd(KernelCtx& ctx) {                      \
-    if (!unit_seed_bwd<nargs>(ctx)) fn<true, kind>(ctx); \
-  }
-#undef STANLI_TAIL_KERNEL
 double* ordered_aligned_tls_work(std::size_t count) {
   thread_local std::vector<double> buf;
   const std::size_t need = count + 8;
@@ -2706,7 +2673,7 @@ int64_t wiener_packed_scratch(const Op& op, const Slot* slots) {
   return slots[op.in[0]].len;
 }
 
-// ---- the last five ------------------------------------------------------
+// ---- the GLMs on the nested tape ----------------------------------------
 // Binomial logit GLM on the nested tape.
 // idata is a GlmLayout over n then N.
 template <typename F>
@@ -2771,7 +2738,6 @@ double blglm_eval(KernelCtx& ctx) {
   if (ctx.in[1].len == 1) return eval(var(ctx.in[1].data[0]));
   return eval(tail_v(ctx, 1, ctx.in[1].len));
 }
-
 
 void blglm_fwd(KernelCtx& ctx) { ctx.out.data[0] = blglm_eval(ctx); }
 // Stan Math's categorical_logit_glm_lpmf with every operand active, except
@@ -3662,10 +3628,13 @@ void register_matrix_kernels() {
   register_kernel(OP_SOFTMAX, softmax);
   register_kernel(OP_GP_COV,
                   Kernel{gp_cov_fwd, gp_cov_bwd, nullptr, make_gp_cov_state});
-  // The wishart, inv_wishart, lkj_corr and multi_gp densities and their
-  // Cholesky forms have no kernel: the MIR lowering inlines them from
-  // runtime/stdlib (stdlib_mir.hpp) before it would emit one. The opcodes
-  // stay so that later ones keep their numbers.
+  // The wishart, inv_wishart, lkj_corr, multi_gp, multi_student_t and
+  // multi_student_t_cholesky densities, lkj_cov, multi_normal_prec,
+  // multinomial, multinomial_logit and dirichlet_multinomial have no kernel:
+  // the MIR lowering inlines them from runtime/stdlib (stdlib_mir.hpp) before
+  // it would emit one, and so does the interpreter. OP_MULTINOMIAL_SOFTMAX_LPMF
+  // has no producer left. The opcodes stay so that later ones keep their
+  // numbers.
   register_kernel(OP_LDLT_D, Kernel{ldlt_d_fwd, nullptr, nullptr});
 
   register_kernel(OP_ORDERED_LOGISTIC_LPMF, Kernel{ologistic_fwd, ologistic_bwd,

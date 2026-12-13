@@ -6230,34 +6230,24 @@ void runtime_outcome_fwd(KernelCtx& ctx) { run_runtime_outcome(ctx, false); }
 
 namespace {
 
-Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
-  const DensitySpec* spec = &spec_in;
-  mir::Expr rewritten;
-  const mir::Expr* e = &call;
-  if (spec->opcode == OP_MULTINOMIAL_LPMF)
-    if (const mir::Expr* logits = mir::multinomial_softmax_logits(call)) {
-      rewritten = call;
-      rewritten.args[1] = *logits;
-      e = &rewritten;
-      spec = &multinomial_softmax_density();
-    }
-  if ((int)e->args.size() != spec->arity) refuse(e->name + ": wrong arity");
+Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
+  if ((int)e.args.size() != spec.arity) refuse(e.name + ": wrong arity");
   std::vector<Val> args;
   std::vector<DensityCallArgument> plan_arguments;
   try {
-    for (size_t k = 0; k < e->args.size(); ++k) {
-      const mir::Expr& source = e->args[k];
+    for (size_t k = 0; k < e.args.size(); ++k) {
+      const mir::Expr& source = e.args[k];
       DensityCallArgument argument;
-      if (spec->evaluation == DensityEvaluationPolicy::AllInteger ||
-          k < (size_t)spec->integer_args) {
+      if (spec.evaluation == DensityEvaluationPolicy::AllInteger ||
+          k < (size_t)spec.integer_args) {
         const Val v = expr(source);
         if (!v.known && v.is_int && opts.in_write_array &&
-            spec->shape != DensityShape::Categorical)
-          return runtime_int_density(*e, *spec);
+            spec.shape != DensityShape::Categorical)
+          return runtime_int_density(e, spec);
         if (!v.known && v.is_int && !opts.in_write_array && rolled_outcomes_)
-          return runtime_outcome_density(*e, *spec);
+          return runtime_outcome_density(e, spec);
         if (!v.known || !v.is_int)
-          refuse(e->name + ": integer outcomes must be known");
+          refuse(e.name + ": integer outcomes must be known");
         std::vector<int> values;
         for (double x : v.kv) values.push_back((int)x);
         // The MIR type decides, as in lower_funapp.cpp: a known integer
@@ -6276,27 +6266,25 @@ Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
         // parameter's value marked data-only would lose its gradient.
         if (source.data_only && !opts.in_write_array && !args.back().known &&
             args.back().v.valid() && m_.type(args.back().v).has(kStaticVar))
-          refuse(e->name + ": a data-only argument depends on a parameter");
+          refuse(e.name + ": a data-only argument depends on a parameter");
         argument.shape =
             shape_of(args.back(), source.unsized.leaf == mir::UnsizedLeaf::Int);
       }
       plan_arguments.push_back(std::move(argument));
     }
-    const DensityCallPlan plan = density_call_plan(
-        *spec, plan_arguments, e->fn_propto && frame().propto);
+    const DensityCallPlan plan =
+        density_call_plan(spec, plan_arguments, e.fn_propto && frame().propto);
     if (plan.empty_result) return known_scalar(0.0, false);
-    if (plan.data_term) args.push_back(known_scalar(*plan.data_term, false));
     std::vector<int32_t> idata(plan.idata.begin(), plan.idata.end());
-    return kernel(spec->opcode, args, Val{}, plan.variant, plan.activity_mask,
-                  std::move(idata), e->name);
+    return kernel(spec.opcode, args, Val{}, plan.variant, plan.activity_mask,
+                  std::move(idata), e.name);
   } catch (const DensitySizeError& error) {
-    deferred_error(MessageError::InvalidArgument,
-                   e->name + ": " + error.what());
+    deferred_error(MessageError::InvalidArgument, e.name + ": " + error.what());
     return known_scalar(0.0, false);
   } catch (const Refuse&) {
     throw;
   } catch (const std::invalid_argument& error) {
-    refuse(builtin_error_message(e->name, error));
+    refuse(builtin_error_message(e.name, error));
   }
 }
 
@@ -6383,9 +6371,9 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   const DensityCallPlan a = density_call_plan(spec, first, propto);
   const DensityCallPlan b = density_call_plan(spec, second, propto);
   if (a.empty_result && b.empty_result) return known_scalar(0.0, false);
-  if (a.empty_result != b.empty_result || a.data_term || b.data_term ||
-      a.variant != b.variant || a.activity_mask != b.activity_mask ||
-      a.idata.size() != b.idata.size() || args.size() > 5)
+  if (a.empty_result != b.empty_result || a.variant != b.variant ||
+      a.activity_mask != b.activity_mask || a.idata.size() != b.idata.size() ||
+      args.size() > 5)
     refuse(e.name + ": integer outcomes must be known");
   auto call = std::make_shared<RuntimeOutcomeCall>();
   call->opcode = spec.opcode;

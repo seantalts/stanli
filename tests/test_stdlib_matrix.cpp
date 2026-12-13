@@ -8,6 +8,9 @@
 // rejects, the error class (std::domain_error or std::invalid_argument) and
 // the message must be the same. The MIR interpreter (mir_interp.hpp), which
 // runs the same Stan functions, must give the same log density and errors.
+// stdlib_matrix_overloads.stan does the same for the other overloads of the
+// multivariate densities, and stdlib_runtime_counts.stan checks the discrete
+// densities on counts that are known only as the program runs.
 #include "expect.hpp"
 #include "../tools/interp_oracle.hpp"
 
@@ -26,6 +29,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -59,8 +63,33 @@ enum Family {
 };
 constexpr int kSlots = 4;
 
+// The other overloads of kMultiStudentT, kMultiStudentTChol and
+// kMultiNormalPrec, numbered after the families above in
+// gen_stdlib_matrix_fixture.py's order: for each family, y's type, then
+// mu's, over kMvTypes, skipping (V, V). V vector, W row vector, Y array of
+// vectors, Z array of row vectors.
+constexpr int kFirstOverload = kDirichletMultinomial + 1;
+constexpr char kMvTypes[] = "VWYZ";
+constexpr int kOverloadsPerFamily = 15;
+
+int mv_type_index(char t) { return (int)(std::string_view(kMvTypes).find(t)); }
+int overload_family(int base, char ty, char tmu) {
+  const int b = base == kMultiStudentT ? 0 : base == kMultiStudentTChol ? 1 : 2;
+  return kFirstOverload + kOverloadsPerFamily * b + mv_type_index(ty) * 4 +
+         mv_type_index(tmu) - 1;
+}
+int base_family(int family) {
+  if (family < kFirstOverload) return family;
+  constexpr int kBases[] = {kMultiStudentT, kMultiStudentTChol,
+                            kMultiNormalPrec};
+  return kBases[(family - kFirstOverload) / kOverloadsPerFamily];
+}
+
 struct Arg {
-  char type = 'R';  // M matrix, V vector, R real, A int array
+  // M matrix, V vector, R real, A int array; and for the overloads, W a row
+  // vector (held in v), Y an array of vectors and Z an array of row vectors
+  // (one per column of m).
+  char type = 'R';
   MatD m;
   VecD v;
   double r = 0;
@@ -89,6 +118,28 @@ Arg R(double r) {
   a.type = 'R';
   a.r = r;
   return a;
+}
+Arg W(VecD v) {
+  Arg a = V(std::move(v));
+  a.type = 'W';
+  return a;
+}
+Arg Y(MatD m) {
+  Arg a = M(std::move(m));
+  a.type = 'Y';
+  return a;
+}
+Arg Z(MatD m) {
+  Arg a = M(std::move(m));
+  a.type = 'Z';
+  return a;
+}
+// The fixture slot that holds an argument: M for a matrix or an array, V
+// for a vector or a row vector, R for a real.
+char slot_type(char type) {
+  if (type == 'Y' || type == 'Z') return 'M';
+  if (type == 'W') return 'V';
+  return type;
 }
 
 struct Outcome {
@@ -140,13 +191,14 @@ std::string data_json(int family, const std::vector<Arg>& args, int mask,
                   ",\"propto\":" + (propto ? "1" : "0");
   const std::vector<int> a1 =
       (!args.empty() && args[0].type == 'A') ? args[0].a : std::vector<int>{};
-  s += ",\"A1\":" + std::to_string(a1.size()) + ",\"a1_d\":" + int_array_json(a1);
+  s += ",\"A1\":" + std::to_string(a1.size()) +
+       ",\"a1_d\":" + int_array_json(a1);
   for (int k = 0; k < kSlots; ++k) {
     const std::string n = std::to_string(k + 1);
     const bool has = k < (int)args.size();
     const Arg a = has ? args[(size_t)k] : Arg{};
-    const MatD m = a.type == 'M' ? a.m : MatD(0, 0);
-    const VecD v = a.type == 'V' ? a.v : VecD(0);
+    const MatD m = slot_type(a.type) == 'M' ? a.m : MatD(0, 0);
+    const VecD v = slot_type(a.type) == 'V' ? a.v : VecD(0);
     s += ",\"R" + n + "\":" + std::to_string(m.rows());
     s += ",\"C" + n + "\":" + std::to_string(m.cols());
     s += ",\"N" + n + "\":" + std::to_string(v.size());
@@ -164,13 +216,19 @@ std::vector<double> point(const std::vector<Arg>& args) {
   for (int k = 0; k < kSlots; ++k) {
     const bool has = k < (int)args.size();
     const Arg a = has ? args[(size_t)k] : Arg{};
-    if (a.type == 'M')
+    if (slot_type(a.type) == 'M')
       for (Eigen::Index i = 0; i < a.m.size(); ++i) q.push_back(a.m.data()[i]);
-    if (a.type == 'V')
+    if (slot_type(a.type) == 'V')
       for (Eigen::Index i = 0; i < a.v.size(); ++i) q.push_back(a.v(i));
     q.push_back(a.type == 'R' ? a.r : 0.0);
   }
   return q;
+}
+
+// How many values argument a has in point().
+int64_t values(const Arg& a) {
+  const char t = slot_type(a.type);
+  return t == 'M' ? a.m.size() : t == 'V' ? a.v.size() : 1;
 }
 
 // Where argument k's values sit in point().
@@ -178,15 +236,18 @@ int64_t offset(const std::vector<Arg>& args, int k) {
   int64_t at = 0;
   for (int j = 0; j < k; ++j) {
     const Arg& a = args[(size_t)j];
-    at += (a.type == 'M' ? a.m.size() : a.type == 'V' ? a.v.size() : 0) + 1;
+    const char t = slot_type(a.type);
+    at += (t == 'M' || t == 'V' ? values(a) : 0) + 1;
   }
   return at;
 }
 
-const std::string& fixture_mir() {
-  static const std::string mir =
+const std::string& fixture_mir(int family) {
+  static const std::string densities =
       slurp("tests/fixtures/stdlib_matrix_densities.mir");
-  return mir;
+  static const std::string overloads =
+      slurp("tests/fixtures/stdlib_matrix_overloads.mir");
+  return family < kFirstOverload ? densities : overloads;
 }
 
 Outcome run_stanli(int family, const std::vector<Arg>& args, int mask,
@@ -194,7 +255,7 @@ Outcome run_stanli(int family, const std::vector<Arg>& args, int mask,
   Outcome out;
   try {
     stanli::CompiledModel cm = stanli::compile_model(
-        fixture_mir(),
+        fixture_mir(family),
         stanli::DataMap::from_json(data_json(family, args, mask, propto)));
     stanli::Executor ex(std::move(cm.program));
     const std::vector<double> q = point(args);
@@ -224,7 +285,7 @@ Outcome run_interp(int family, const std::vector<Arg>& args, int mask,
   Outcome out;
   try {
     const auto m = stanli::oracle::prepare(
-        fixture_mir(),
+        fixture_mir(family),
         stanli::DataMap::from_json(data_json(family, args, mask, propto)), 1);
     out.lp = stanli::oracle::evaluate(*m, point(args), false).lp;
   } catch (const std::domain_error& e) {
@@ -242,45 +303,65 @@ Outcome run_interp(int family, const std::vector<Arg>& args, int mask,
 
 // ------------------------------------------------------------ the oracle
 
-// Calls f with argument a bound as var (active) or double, collecting the
-// vars in `vars` in storage order.
+// The binders below call f with argument a bound as var (active) or
+// double, collecting the vars in `vars` in storage order. Each instantiates
+// f only for the types that it can pass.
+template <typename F>
+void bind_real(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
+  if (!active) return f(a.r);
+  var x = a.r;
+  vars->push_back(x);
+  f(x);
+}
+template <typename F>
+void bind_vector(const VecD& v, bool active, std::vector<var>* vars, F&& f) {
+  if (!active) return f(v);
+  VecV x(v.size());
+  for (Eigen::Index i = 0; i < x.size(); ++i) {
+    x(i) = v(i);
+    vars->push_back(x(i));
+  }
+  f(x);
+}
+template <typename F>
+void bind_matrix(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
+  if (!active) return f(a.m);
+  MatV x(a.m.rows(), a.m.cols());
+  for (Eigen::Index i = 0; i < x.size(); ++i) {
+    x.data()[i] = a.m.data()[i];
+    vars->push_back(x.data()[i]);
+  }
+  f(x);
+}
+// y or mu of a multivariate density: V and W as a column vector, Y and Z
+// as a std::vector of column vectors, one per column of a.m. Stan Math
+// reads a row vector through the same vector_seq_view as a column vector,
+// so a row-vector overload is compared with the column-vector call.
+template <typename F>
+void bind_mv(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
+  if (a.type == 'V' || a.type == 'W') return bind_vector(a.v, active, vars, f);
+  if (!active) {
+    std::vector<VecD> xs;
+    for (Eigen::Index j = 0; j < a.m.cols(); ++j) xs.push_back(a.m.col(j));
+    return f(xs);
+  }
+  std::vector<VecV> xs;
+  for (Eigen::Index j = 0; j < a.m.cols(); ++j) {
+    VecV x(a.m.rows());
+    for (Eigen::Index i = 0; i < x.size(); ++i) {
+      x(i) = a.m(i, j);
+      vars->push_back(x(i));
+    }
+    xs.push_back(x);
+  }
+  f(xs);
+}
 template <typename F>
 void bind(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
-  if (a.type == 'A') {
-    f(a.a);
-    return;
-  }
-  if (a.type == 'R') {
-    if (active) {
-      var x = a.r;
-      vars->push_back(x);
-      f(x);
-    } else {
-      f(a.r);
-    }
-  } else if (a.type == 'V') {
-    if (active) {
-      VecV x(a.v.size());
-      for (Eigen::Index i = 0; i < x.size(); ++i) {
-        x(i) = a.v(i);
-        vars->push_back(x(i));
-      }
-      f(x);
-    } else {
-      f(a.v);
-    }
-  } else {
-    if (active) {
-      MatV x(a.m.rows(), a.m.cols());
-      for (Eigen::Index i = 0; i < x.size(); ++i) {
-        x.data()[i] = a.m.data()[i];
-        vars->push_back(x.data()[i]);
-      }
-      f(x);
-    } else {
-      f(a.m);
-    }
-  }
+  if (a.type == 'A') return f(a.a);
+  if (a.type == 'R') return bind_real(a, active, vars, f);
+  if (a.type == 'V') return bind_vector(a.v, active, vars, f);
+  bind_matrix(a, active, vars, f);
 }
 
 // The argument types of a signature: M matrix, V vector, R real.
@@ -362,6 +443,19 @@ var call(int family, const T&... x) {
                          types + ")");
 }
 
+// The overloads' Stan Math calls.
+template <bool P, typename T1, typename T2, typename T3>
+var mv_call(int, const T1& y, const T2& mu, const T3& sigma) {
+  return stan::math::multi_normal_prec_lpdf<P>(y, mu, sigma);
+}
+template <bool P, typename T1, typename T2, typename T3, typename T4>
+var mv_call(int base, const T1& y, const T2& nu, const T3& mu,
+            const T4& sigma) {
+  if (base == kMultiStudentT)
+    return stan::math::multi_student_t_lpdf<P>(y, nu, mu, sigma);
+  return stan::math::multi_student_t_cholesky_lpdf<P>(y, nu, mu, sigma);
+}
+
 Outcome run_stan_math(int family, const std::vector<Arg>& args, int mask,
                       bool propto) {
   Outcome out;
@@ -378,7 +472,29 @@ Outcome run_stan_math(int family, const std::vector<Arg>& args, int mask,
       if (has_int_first) return k > 0 && (((mask >> (k - 1)) & 1) != 0);
       return ((mask >> k) & 1) != 0;
     };
-    if (args.size() == 2) {
+    if (family >= kFirstOverload) {
+      const int base = base_family(family);
+      const auto mv = [&](const auto&... x) {
+        lp = propto ? mv_call<true>(base, x...) : mv_call<false>(base, x...);
+      };
+      if (base == kMultiNormalPrec) {
+        bind_mv(a(0), on(0), &vars, [&](const auto& y) {
+          bind_mv(a(1), on(1), &vars, [&](const auto& mu) {
+            bind_matrix(a(2), on(2), &vars,
+                        [&](const auto& sigma) { mv(y, mu, sigma); });
+          });
+        });
+      } else {
+        bind_mv(a(0), on(0), &vars, [&](const auto& y) {
+          bind_real(a(1), on(1), &vars, [&](const auto& nu) {
+            bind_mv(a(2), on(2), &vars, [&](const auto& mu) {
+              bind_matrix(a(3), on(3), &vars,
+                          [&](const auto& sigma) { mv(y, nu, mu, sigma); });
+            });
+          });
+        });
+      }
+    } else if (args.size() == 2) {
       bind(a(0), on(0), &vars, [&](const auto& x0) {
         bind(a(1), on(1), &vars, [&](const auto& x1) { finish(x0, x1); });
       });
@@ -403,10 +519,7 @@ Outcome run_stan_math(int family, const std::vector<Arg>& args, int mask,
     size_t next = 0;
     for (int k = 0; k < (int)args.size(); ++k) {
       if (!on(k)) continue;
-      const Arg& x = args[(size_t)k];
-      const int64_t n = x.type == 'M'   ? x.m.size()
-                        : x.type == 'V' ? x.v.size()
-                                        : 1;
+      const int64_t n = values(args[(size_t)k]);
       // Each slot holds its argument's values first (point()).
       const int64_t at = offset(args, k);
       for (int64_t i = 0; i < n; ++i)
@@ -453,8 +566,9 @@ constexpr double kTol = 1e-12;
 
 void compare(const std::string& what, int family, const std::vector<Arg>& args,
              int mask, bool propto) {
-  const std::string at = std::string(kNames[family]) + " " + what + " mask " +
-                         std::to_string(mask) + (propto ? " propto" : "");
+  const std::string at = std::string(kNames[base_family(family)]) + " " + what +
+                         " mask " + std::to_string(mask) +
+                         (propto ? " propto" : "");
   const Outcome got = run_stanli(family, args, mask, propto);
   const Outcome want = run_stan_math(family, args, mask, propto);
   const Outcome interp = run_interp(family, args, mask, propto);
@@ -504,16 +618,31 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
     }
 }
 
+// Whether the fixture has a branch for this mask. An overload with a row
+// vector only transposes it and calls another overload, so the generator
+// (gen_stdlib_matrix_fixture.py's masks()) gives it the masks with at most
+// one parameter and the one with all of them.
+bool has_mask(const std::vector<Arg>& args, size_t n_bits, int mask) {
+  bool row = false;
+  for (const Arg& a : args) row = row || a.type == 'W' || a.type == 'Z';
+  const int all = (1 << n_bits) - 1;
+  return !row || mask == all || (mask & (mask - 1)) == 0;
+}
+
 void every_mask(const std::string& what, int family,
                 const std::vector<Arg>& args) {
-  const size_t n_bits = args.size() - ((!args.empty() && args[0].type == 'A') ? 1 : 0);
+  const size_t n_bits =
+      args.size() - ((!args.empty() && args[0].type == 'A') ? 1 : 0);
   for (int mask = 0; mask < (1 << n_bits); ++mask)
-    for (bool propto : {false, true}) compare(what, family, args, mask, propto);
+    if (has_mask(args, n_bits, mask))
+      for (bool propto : {false, true})
+        compare(what, family, args, mask, propto);
 }
 
 // Errors: with every argument data and with every argument a parameter.
 void errors(const std::string& what, int family, const std::vector<Arg>& args) {
-  const size_t n_bits = args.size() - ((!args.empty() && args[0].type == 'A') ? 1 : 0);
+  const size_t n_bits =
+      args.size() - ((!args.empty() && args[0].type == 'A') ? 1 : 0);
   for (int mask : {0, (1 << n_bits) - 1})
     for (bool propto : {false, true}) compare(what, family, args, mask, propto);
 }
@@ -846,11 +975,6 @@ void user_fatal_error() {
   run("parameter", 1, 6, "FatalError: checked: L[1, 1] is 1 and eta is 6");
 }
 
-}  // namespace
-
-
-
-
 void multi_normal_precs() {
   for (int k : {1, 2, 3, 4}) {
     every_mask("K=" + std::to_string(k), kMultiNormalPrec,
@@ -858,6 +982,8 @@ void multi_normal_precs() {
                 V(VecD::LinSpaced(k, 0.1, -0.4)), M(spd(k))});
   }
   errors("empty", kMultiNormalPrec, {V(VecD(0)), V(VecD(0)), M(MatD(0, 0))});
+  shape_errors("y empty, mu K=3", kMultiNormalPrec,
+               {V(VecD(0)), V(VecD::Zero(3)), M(spd(3))});
   shape_errors("y/mu mismatch", kMultiNormalPrec,
                {V(VecD::Zero(2)), V(VecD::Zero(3)), M(spd(3))});
   shape_errors("y/P rows", kMultiNormalPrec,
@@ -913,6 +1039,17 @@ void multinomials() {
   VecD bad_logit = logits3;
   bad_logit(1) = kInf;
   errors("logit inf", kMultinomialLogit, {A({1, 2, 3}), V(bad_logit)});
+  // Logits near 1e8: Stan Math adds n_i * (beta_i - log_sum_exp(beta)).
+  // dot(n, beta) - sum(n) * log_sum_exp(beta) differs from that by 3e-9 to
+  // 2e-8 relative here, which the comparison's 1e-12 would catch.
+  VecD big(3);
+  big << 1e8 + 0.3, 1e8 + 1.7, 1e8 - 2.2;
+  every_mask("logits near 1e8", kMultinomialLogit, {A({2, 0, 5}), V(big)});
+  every_mask("logits near 1e8, ones", kMultinomialLogit,
+             {A({1, 1, 1}), V(big)});
+  VecD big_neg(3);
+  big_neg << -3e8 + 0.25, -3e8 + 1.1, -3e8 - 0.6;
+  every_mask("logits near -3e8", kMultinomialLogit, {A({4, 1, 3}), V(big_neg)});
 
   every_mask("K=3", kDirichletMultinomial, {A({2, 0, 5}), V(positive(3))});
   every_mask("K=3 all zero counts", kDirichletMultinomial,
@@ -938,10 +1075,18 @@ void multi_student_ts() {
                  {V(VecD::LinSpaced(k, -0.4, 0.7)), R(4.5),
                   V(VecD::LinSpaced(k, 0.2, -0.3)), M(sig(k))});
     }
-    every_mask("empty", family, {V(VecD(0)), R(4.5), V(VecD(0)), M(MatD(0, 0))});
-    errors("nu<=0", family, {V(VecD::Zero(3)), R(0.0), V(VecD::Zero(3)), M(sig(3))});
-    errors("nu nan", family, {V(VecD::Zero(3)), R(kNaN), V(VecD::Zero(3)), M(sig(3))});
-    errors("nu inf", family, {V(VecD::Zero(3)), R(kInf), V(VecD::Zero(3)), M(sig(3))});
+    every_mask("empty", family,
+               {V(VecD(0)), R(4.5), V(VecD(0)), M(MatD(0, 0))});
+    // multi_student_t takes K from y and returns 0 when it is 0; the
+    // Cholesky form takes it from L and checks the sizes.
+    every_mask("y empty, mu K=3", family,
+               {V(VecD(0)), R(4.5), V(VecD::Zero(3)), M(sig(3))});
+    errors("nu<=0", family,
+           {V(VecD::Zero(3)), R(0.0), V(VecD::Zero(3)), M(sig(3))});
+    errors("nu nan", family,
+           {V(VecD::Zero(3)), R(kNaN), V(VecD::Zero(3)), M(sig(3))});
+    errors("nu inf", family,
+           {V(VecD::Zero(3)), R(kInf), V(VecD::Zero(3)), M(sig(3))});
     shape_errors("y/mu mismatch", family,
                  {V(VecD::Zero(2)), R(3.0), V(VecD::Zero(3)), M(sig(3))});
     shape_errors("y/S rows", family,
@@ -975,14 +1120,37 @@ void multi_student_ts() {
 
 void lkj_covs() {
   for (int k : {1, 2, 3, 4}) {
-    every_mask("K=" + std::to_string(k), kLkjCov,
-               {M(spd(k)), V(VecD::LinSpaced(k, -0.3, 0.5)), V(positive(k)),
-                R(2.5)});
+    every_mask(
+        "K=" + std::to_string(k), kLkjCov,
+        {M(spd(k)), V(VecD::LinSpaced(k, -0.3, 0.5)), V(positive(k)), R(2.5)});
   }
   every_mask("corr eta=1", kLkjCov,
              {M(corr(3)), V(VecD::Zero(3)), V(positive(3)), R(1.0)});
-  every_mask("empty", kLkjCov,
-             {M(MatD(0, 0)), V(VecD(0)), V(VecD(0)), R(2.5)});
+  // With a data eta of 1, Stan Math passes y itself to lkj_corr_lpdf, which
+  // rejects a covariance matrix whose diagonal is not all 1. With eta a
+  // parameter (mask bit 8) it rescales y and accepts it. The stdlib tells
+  // the two apart only under propto (lkj_cov.stanfunctions); without it, a
+  // parameter eta of exactly 1 is rejected too, which the last loop pins.
+  const std::vector<Arg> cov_eta1 = {
+      M(spd(3)), V(VecD::LinSpaced(3, -0.3, 0.5)), V(positive(3)), R(1.0)};
+  for (int mask = 0; mask < 16; ++mask)
+    for (bool propto : {false, true})
+      if (mask < 8 || propto)
+        compare("cov eta=1", kLkjCov, cov_eta1, mask, propto);
+  for (int mask = 8; mask < 16; ++mask) {
+    const Outcome got = run_stanli(kLkjCov, cov_eta1, mask, false);
+    ++compared;
+    if (got.status != 1 ||
+        got.message.find("lkj_corr_lpdf: Correlation matrix is not a valid "
+                         "correlation matrix") != 0) {
+      ++failures;
+      std::printf(
+          "FAIL lkj_cov cov eta=1 parameter mask %d: got status %d "
+          "\"%s\"\n",
+          mask, got.status, got.message.c_str());
+    }
+  }
+  every_mask("empty", kLkjCov, {M(MatD(0, 0)), V(VecD(0)), V(VecD(0)), R(2.5)});
   shape_errors("mu/sigma mismatch", kLkjCov,
                {M(spd(3)), V(VecD::Zero(2)), V(positive(3)), R(2.0)});
   shape_errors("not square", kLkjCov,
@@ -998,22 +1166,214 @@ void lkj_covs() {
   errors("mu inf", kLkjCov, {M(spd(3)), V(bad_mu), V(positive(3)), R(2.0)});
   VecD bad_sig = positive(3);
   bad_sig(2) = -1.0;
-  errors("sigma<=0", kLkjCov, {M(spd(3)), V(VecD::Zero(3)), V(bad_sig), R(2.0)});
+  errors("sigma<=0", kLkjCov,
+         {M(spd(3)), V(VecD::Zero(3)), V(bad_sig), R(2.0)});
   bad_sig(2) = kInf;
-  errors("sigma inf", kLkjCov, {M(spd(3)), V(VecD::Zero(3)), V(bad_sig), R(2.0)});
+  errors("sigma inf", kLkjCov,
+         {M(spd(3)), V(VecD::Zero(3)), V(bad_sig), R(2.0)});
   MatD bad_y = spd(3);
   bad_y(0, 2) = kNaN;
-  errors("y nan", kLkjCov, {M(bad_y), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
+  errors("y nan", kLkjCov,
+         {M(bad_y), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
   MatD asym = spd(3);
   asym(0, 1) += 0.5;
-  errors("asymmetric", kLkjCov, {M(asym), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
+  errors("asymmetric", kLkjCov,
+         {M(asym), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
   MatD indef = spd(3);
   indef(0, 1) = indef(1, 0) = 10.0;
-  errors("indefinite", kLkjCov, {M(indef), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
+  errors("indefinite", kLkjCov,
+         {M(indef), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
   MatD neg_diag = spd(3);
   neg_diag(1, 1) = -1.0;
-  errors("neg diag", kLkjCov, {M(neg_diag), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
+  errors("neg diag", kLkjCov,
+         {M(neg_diag), V(VecD::Zero(3)), V(positive(3)), R(2.0)});
 }
+
+// The other overloads of multi_student_t, multi_student_t_cholesky and
+// multi_normal_prec (stdlib_matrix_overloads.stan): y and mu as row vectors
+// and as arrays of vectors or of row vectors, against Stan Math. The empty
+// cases check Stan Math's order: multi_student_t checks nu and the sizes of
+// two arrays before it returns 0 for an empty one; the Cholesky form returns
+// 0 for an empty array first, after the sizes; multi_normal_prec checks
+// the precision matrix's rows, then returns 0.
+void mv_overloads() {
+  // m holds one vector per column; a vector type takes the first column.
+  const auto arg = [](char t, const MatD& m) {
+    if (t == 'V') return V(m.col(0));
+    if (t == 'W') return W(m.col(0));
+    return t == 'Y' ? Y(m) : Z(m);
+  };
+  const auto is_array = [](char t) { return t == 'Y' || t == 'Z'; };
+  for (int base : {kMultiStudentT, kMultiStudentTChol, kMultiNormalPrec}) {
+    const auto scale = [&](int k) {
+      return base == kMultiStudentTChol ? chol(spd(k)) : spd(k);
+    };
+    for (char ty : {'V', 'W', 'Y', 'Z'}) {
+      for (char tmu : {'V', 'W', 'Y', 'Z'}) {
+        if (ty == 'V' && tmu == 'V') continue;
+        const int family = overload_family(base, ty, tmu);
+        const auto args = [&](const MatD& y, double nu, const MatD& mu,
+                              const MatD& sigma) {
+          if (base == kMultiNormalPrec)
+            return std::vector<Arg>{arg(ty, y), arg(tmu, mu), M(sigma)};
+          return std::vector<Arg>{arg(ty, y), R(nu), arg(tmu, mu), M(sigma)};
+        };
+        const std::string tag = std::string("y ") + ty + " mu " + tmu;
+        for (int k : {1, 3})
+          every_mask(tag + " K=" + std::to_string(k), family,
+                     args(rect(k, 3), 4.5, 0.5 * rect(k, 3), scale(k)));
+        every_mask(tag + " K=0", family,
+                   args(MatD(0, 3), 4.5, MatD(0, 3), MatD(0, 0)));
+        shape_errors(tag + " y/mu sizes", family,
+                     args(rect(2, 3), 4.5, rect(3, 3), scale(3)));
+        if (is_array(ty) && is_array(tmu))
+          shape_errors(tag + " 2 vs 3 vectors", family,
+                       args(rect(3, 2), 4.5, rect(3, 3), scale(3)));
+        // An empty array beside a vector: multi_student_t reads y[0] (or
+        // mu[0]) of the empty array, which is undefined, so Stan Math is
+        // not called there. The stdlib returns 0.
+        const bool reads_empty =
+            base == kMultiStudentT && !(is_array(ty) && is_array(tmu));
+        if (is_array(ty) && !reads_empty) {
+          errors(tag + " y empty", family,
+                 args(MatD(3, 0), 4.5, rect(3, 2), scale(3)));
+          if (base != kMultiNormalPrec)
+            errors(tag + " y empty, nu<=0", family,
+                   args(MatD(3, 0), -1.0, rect(3, 2), scale(3)));
+        }
+        if (is_array(tmu) && !reads_empty)
+          errors(tag + " mu empty", family,
+                 args(rect(3, 2), 4.5, MatD(3, 0), scale(3)));
+        if (is_array(ty) && is_array(tmu))
+          errors(tag + " both empty", family,
+                 args(MatD(3, 0), 4.5, MatD(3, 0), scale(3)));
+        MatD bad_mu = rect(3, 2);
+        bad_mu(2, bad_mu.cols() - 1) = kInf;
+        errors(tag + " mu inf", family,
+               args(rect(3, 2), 4.5, bad_mu, scale(3)));
+        MatD bad_y = rect(3, 2);
+        bad_y(1, bad_y.cols() - 1) = kNaN;
+        errors(tag + " y nan", family, args(bad_y, 4.5, rect(3, 2), scale(3)));
+      }
+    }
+  }
+}
+
+// multinomial, multinomial_logit and dirichlet_multinomial on counts known
+// only as the program runs (stdlib_runtime_counts.stan): the rows of Y in
+// log_prob, whose loop stays rolled, and multinomial_rng draws in
+// write_array, one with no trials. Both against Stan Math.
+void runtime_counts() {
+  namespace sm = stan::math;
+  const std::string mir = slurp("tests/fixtures/stdlib_runtime_counts.mir");
+  const std::string json = slurp("tests/fixtures/stdlib_runtime_counts.json");
+  const stanli::DataMap data = stanli::DataMap::from_json(json);
+  // Y with its first index fastest, as DataMap holds every array.
+  const std::vector<int> ys = data.at("Y").i;
+  const int K = 3;
+  const int N = (int)ys.size() / K;
+  const VecD beta = VecD::LinSpaced(K, -0.7, 0.9);
+  const VecD log_alpha = VecD::LinSpaced(K, 0.4, -0.3);
+  std::vector<double> q(beta.data(), beta.data() + K);
+  q.insert(q.end(), log_alpha.data(), log_alpha.data() + K);
+  const auto row = [&](int n) {
+    std::vector<int> y;
+    for (int i = 0; i < K; ++i) y.push_back(ys[(size_t)(n + N * i)]);
+    return y;
+  };
+  const auto check = [&](const std::string& what, double got, double want,
+                         double scale) {
+    ++compared;
+    if (!(std::fabs(got - want) <= kTol * std::max(1.0, scale))) {
+      ++failures;
+      std::printf("FAIL runtime counts %s: got %.17g want %.17g\n",
+                  what.c_str(), got, want);
+    }
+  };
+
+  // log_prob: each row with and without propto, as the model adds them.
+  VecV b(K), la(K);
+  for (int i = 0; i < K; ++i) {
+    b(i) = beta(i);
+    la(i) = log_alpha(i);
+  }
+  const VecV theta = sm::softmax(b);
+  const VecV alpha = sm::exp(la);
+  var want = 0;
+  for (int n = 0; n < N; ++n) {
+    const std::vector<int> y = row(n);
+    want += sm::multinomial_lpmf<false>(y, theta) +
+            sm::multinomial_logit_lpmf<false>(y, b) +
+            sm::dirichlet_multinomial_lpmf<false>(y, alpha) +
+            sm::multinomial_lpmf<true>(y, theta) +
+            sm::multinomial_logit_lpmf<true>(y, b) +
+            sm::dirichlet_multinomial_lpmf<true>(y, alpha);
+  }
+  want.grad();
+  std::vector<double> want_grad;
+  for (int i = 0; i < K; ++i) want_grad.push_back(b(i).adj());
+  for (int i = 0; i < K; ++i) want_grad.push_back(la(i).adj());
+  double scale = std::fabs(want.val());
+  for (double g : want_grad) scale = std::max(scale, std::fabs(g));
+  stan::math::recover_memory();
+
+  stanli::CompiledModel cm = stanli::compile_model(mir, data);
+  if (!cm.write_array || cm.write_array->truncated) {
+    ++failures;
+    std::printf("FAIL runtime counts: no write_array program\n");
+    return;
+  }
+  stanli::Executor wa(std::move(cm.write_array->program));
+  stanli::Executor ex(std::move(cm.program));
+  std::copy(q.begin(), q.end(), ex.params_data());
+  std::vector<double> grad(q.size());
+  check("lp", ex.gradient(grad.data()), want.val(), scale);
+  for (size_t i = 0; i < grad.size(); ++i)
+    check("gradient " + std::to_string(i), grad[i], want_grad[i], scale);
+  const auto interp = stanli::oracle::prepare(mir, data, 1);
+  check("lp interpreted", stanli::oracle::evaluate(*interp, q, false).lp,
+        want.val(), scale);
+
+  // write_array: the lpmfs of the draws, against Stan Math on the counts
+  // that were drawn.
+  std::copy(q.begin(), q.end(), wa.params_data());
+  stanli::WaRng rng(1234);
+  wa.run_forward_only(stanli::EvalState{&rng});
+  std::vector<double> out;
+  for (const auto& col : cm.write_array->columns) {
+    const double* p = std::as_const(wa).value_ptr(col.slot);
+    out.insert(out.end(), p, p + col.len);
+  }
+  // beta, log_alpha, y_rep, z_rep, then the six lpmfs.
+  if (out.size() != 18) {
+    ++failures;
+    std::printf("FAIL runtime counts: %zu write_array values\n", out.size());
+    return;
+  }
+  const VecD theta_d = sm::softmax(beta);
+  const VecD alpha_d = sm::exp(log_alpha);
+  for (int draw = 0; draw < 2; ++draw) {
+    std::vector<int> y;
+    for (int i = 0; i < K; ++i) y.push_back((int)out[6 + 3 * draw + i]);
+    const int trials = draw == 0 ? 4 : 0;
+    ++compared;
+    if (y[0] + y[1] + y[2] != trials) {
+      ++failures;
+      std::printf("FAIL runtime counts: draw %d has %d trials\n", draw,
+                  y[0] + y[1] + y[2]);
+    }
+    const std::string at = draw == 0 ? "y_rep " : "z_rep ";
+    const double* lp = out.data() + 12 + 3 * draw;
+    const double mn = sm::multinomial_lpmf(y, theta_d);
+    const double ml = sm::multinomial_logit_lpmf(y, beta);
+    const double dm = sm::dirichlet_multinomial_lpmf(y, alpha_d);
+    check(at + "multinomial", lp[0], mn, std::fabs(mn));
+    check(at + "multinomial_logit", lp[1], ml, std::fabs(ml));
+    check(at + "dirichlet_multinomial", lp[2], dm, std::fabs(dm));
+  }
+}
+
+}  // namespace
 
 int main() {
   wisharts();
@@ -1024,6 +1384,8 @@ int main() {
   lkjs();
   multi_gps();
   user_fatal_error();
+  mv_overloads();
+  runtime_counts();
   std::printf("compared %d cases\n", compared);
   return finish("test_stdlib_matrix");
 }

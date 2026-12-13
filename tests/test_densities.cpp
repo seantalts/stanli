@@ -922,6 +922,95 @@ static void check_ordered_density(bool array_cuts, bool scalar_location,
 
 // Compare full/proportional values and weighted gradients with the all-var
 // oracle, including simplex boundaries, inactive edges and invalid inputs.
+static void check_dirichlet_recorder() {
+  using namespace stanli;
+  using stan::math::var;
+  for (unsigned mask : {0u, 1u, 2u, 3u})
+    for (bool propto : {false, true})
+      for (bool arrays : {false, true})
+        for (double weight : {1.0, -2.75, 0.0}) {
+          constexpr int width = 3;
+          const int n = arrays ? 2 : 1;
+          OpList g;
+          const int t = g.add_slot(width * n, true),
+                    a = g.add_slot(width, true);
+          const int w = g.add_slot(1, false), lp = g.add_slot(1, false);
+          const int scaled = g.add_slot(1, false);
+          stanli::testutil::add_density(
+              g, OP_DIRICHLET_LPDF, {t, a}, lp,
+              testutil::vectorized_idata({}, width, {arrays ? n : 1, 1},
+                                         arrays ? 1 : 0));
+          g.ops.back().variant = 0x40u | mask | (propto ? 0x80u : 0u);
+          g.add_op(OP_MUL, {lp, w}, scaled);
+          g.result_slot = scaled;
+          OpListRunner ex(std::move(g));
+          ex.value_ptr(w)[0] = weight;
+          stan::math::nested_rev_autodiff nested;
+          std::vector<Eigen::Matrix<var, -1, 1>> tv(n);
+          std::vector<Eigen::VectorXd> td(n);
+          Eigen::Matrix<var, -1, 1> av(width);
+          Eigen::VectorXd ad(width);
+          for (int j = 0; j < n; ++j) {
+            tv[j].resize(width);
+            td[j].resize(width);
+            for (int k = 0; k < width; ++k)
+              tv[j](k) = td[j](k) = ex.param_ptr(t)[j * width + k] =
+                  (k + 1) / 6.0;
+          }
+          for (int k = 0; k < width; ++k)
+            av(k) = ad(k) = ex.param_ptr(a)[k] = 0.5 + k;
+          var density = 0.0;
+          const auto call = [&](const auto& theta, const auto& alpha) {
+            density = propto ? stan::math::dirichlet_lpdf<true>(theta, alpha)
+                             : stan::math::dirichlet_lpdf<false>(theta, alpha);
+          };
+          const auto alpha = [&](const auto& theta) {
+            if (mask & 2u)
+              call(theta, av);
+            else
+              call(theta, ad);
+          };
+          if (!(propto && mask == 0)) {
+            if (mask & 1u) {
+              if (arrays)
+                alpha(tv);
+              else
+                alpha(tv[0]);
+            } else {
+              if (arrays)
+                alpha(td);
+              else
+                alpha(td[0]);
+            }
+          }
+          var ref = density * weight;
+          stan::math::grad(ref.vi_);
+          std::vector<double> grad(width * (n + 1));
+          expect_eq_or_both_nan("dirichlet recorder value",
+                                ex.gradient(grad.data()), ref.val());
+          for (int j = 0; j < n; ++j)
+            for (int k = 0; k < width; ++k)
+              expect_eq_or_both_nan("dirichlet recorder theta",
+                                    grad[j * width + k], tv[j](k).adj());
+          for (int k = 0; k < width; ++k)
+            expect_eq_or_both_nan("dirichlet recorder alpha",
+                                  grad[n * width + k], av(k).adj());
+          if (!(propto && mask == 0)) {
+            ex.param_ptr(a)[0] = -1;
+            bool threw = false;
+            try {
+              ex.gradient(grad.data());
+            } catch (const std::domain_error&) {
+              threw = true;
+            }
+            expect_eq_or_both_nan("dirichlet recorder validation", threw, true);
+            ex.param_ptr(a)[0] = 0.5;
+            expect_eq_or_both_nan("dirichlet recorder error recovery",
+                                  ex.gradient(grad.data()), ref.val());
+          }
+        }
+}
+
 static void check_probit_alias() {
   using namespace stanli;
   using stan::math::var;
@@ -1841,7 +1930,6 @@ static void check_collapsed_legacy_cdfs() {
   }
 }
 
-
 int main() {
   check_fused_cdf_edge_cases();
   check_neg_binomial_2_cancellation();
@@ -2718,6 +2806,7 @@ int main() {
   for (bool propto : {false, true})
     for (int width : {1, 3})
       check_ordered_density(false, false, propto, 1.0, width, true, 0.0, 150);
+  check_dirichlet_recorder();
   // Pure-double GLM edge cases: scalar Poisson normalization, extreme NB2
   // (phi=1e300, eta=-100 and eta=1000), and scalar intercept NaN diagnostic.
   {
