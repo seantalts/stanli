@@ -603,9 +603,10 @@ class LoadTimeTargetsTest(unittest.TestCase):
         self.assert_malformed(
             self.symbol_dso("bad-noname.so", symbols, bad, bound="section", shstrndx=0),
             "symbol index 2 is out of range")
-        # Neither: only the end of the PT_LOAD bounds the read.
+        # Neither: bounded to the single PT_LOAD segment containing DT_SYMTAB.
         far = [lambda a: pack_rela(a["init"], 1 << 20, check.R_X86_64_64, 0)]
-        self.assert_malformed(self.symbol_dso("far.so", symbols, far), "PT_LOAD")
+        self.assert_malformed(self.symbol_dso("far.so", symbols, far),
+                              "out of range")
 
     def test_symbol_zero_resolves_to_this_module(self):
         # glibc resolves STN_UNDEF to the module itself with value 0, so an

@@ -478,8 +478,9 @@ def _relocation_targets(relas, symbols, slots, relocated):
 
 def _dynamic_symbol_count(elf, dyn):
     """Entries in the DT_SYMTAB table: from the SHT_DYNSYM section at that
-    address, else from DT_HASH's nchain. Without either (DT_GNU_HASH only and
-    no section headers) it is None, and the end of the PT_LOAD bounds reads."""
+    address, else from DT_HASH's nchain, else bounded by the single PT_LOAD
+    segment containing DT_SYMTAB so an out-of-range index cannot land in a
+    later segment."""
     for sec in elf.sections:
         if sec["sh_type"] == SHT_DYNSYM and sec["sh_addr"] == dyn[DT_SYMTAB]:
             if sec["sh_entsize"] != SYM_SIZE or sec["sh_size"] % SYM_SIZE:
@@ -489,7 +490,11 @@ def _dynamic_symbol_count(elf, dyn):
     if DT_HASH in dyn:
         _, nchain = struct.unpack("<II", elf.vread(dyn[DT_HASH], 8, "DT_HASH header"))
         return nchain
-    return None
+    symtab = dyn[DT_SYMTAB]
+    for p_type, _, p_vaddr, p_filesz in elf.segments:
+        if p_type == PT_LOAD and p_vaddr <= symtab < p_vaddr + p_filesz:
+            return (p_vaddr + p_filesz - symtab) // SYM_SIZE
+    raise ValueError(f"DT_SYMTAB at {symtab:#x} is not inside any PT_LOAD segment")
 
 
 def _dynamic_targets(elf, dyn):
