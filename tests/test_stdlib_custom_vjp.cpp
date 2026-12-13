@@ -20,6 +20,7 @@
 // with every program on the JIT (test_stdlib_custom_vjp_jit), both with
 // STANLI_VERIFY_IR=1.
 
+#include "env_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
@@ -96,9 +97,9 @@ struct JitEnv {
   bool had_disable, had_force, had_sync;
   static void put(const char* k, const char* v) {
     if (v)
-      ::setenv(k, v, 1);
+      test_setenv(k, v, 1);
     else
-      ::unsetenv(k);
+      test_unsetenv(k);
   }
   explicit JitEnv(Mode m) : mode(m) {
     const char* d = std::getenv("STANLI_DISABLE_JIT");
