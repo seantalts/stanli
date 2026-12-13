@@ -261,6 +261,8 @@
 "radon_variable_slope_noncentered": "multilevel",
 "rats_model": "multilevel",
 "rbioacc_odetk": "ode",
+"rmsb_ormcon_logistic": "glm",
+"rmsb_ormcon_probit": "glm",
 "rstanarm_glm_gaussian": "linear",
 "rstanarm_glmer_bernoulli": "multilevel",
 "rstanarm_glmer_nb_count": "multilevel",
