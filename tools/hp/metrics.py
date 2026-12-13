@@ -1,4 +1,4 @@
-"""Error metrics, validity and comparison flags for the high-precision reference.
+"""Error metrics and validity for the high-precision reference.
 
 The directional metric is for models too large for full finite differences.
 """
@@ -8,8 +8,6 @@ from decimal import Decimal
 from fractions import Fraction
 
 GATE = 1e-12
-FLOOR = 1e-14
-RATIO = 2.0
 
 
 def finite(x):
@@ -87,14 +85,6 @@ def validity(cmdstan_errs, default_errs, ill):
     if all(e < GATE for e in errs):
         return "valid"
     return "ill_conditioned" if ill else "gate_fail"
-
-
-def compare(default_err, fast_err):
-    if fast_err > RATIO * default_err and fast_err > FLOOR:
-        return "fast_worse"
-    if default_err > RATIO * fast_err and default_err > FLOOR:
-        return "fast_better"
-    return "similar"
 
 
 def percentile(xs, q):

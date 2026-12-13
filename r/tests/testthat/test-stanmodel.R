@@ -723,3 +723,50 @@ test_that("sampling() handles pars filtering on tuple and array-of-tuple models"
                                pars = "tp:1", include = TRUE)
   expect_identical(dimnames(as.array(sf_fp_tp1))$parameters, c("tp:1", "lp__"))
 })
+
+test_that("as_stanmodel caches MIR so sampling compiles once and survives deleted includes", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  root <- include_root()
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+
+  compiles <- 0L
+  real_compile <- stanli:::compile_stan_mir
+  testthat::local_mocked_bindings(
+    compile_stan_mir = function(...) {
+      compiles <<- compiles + 1L
+      real_compile(...)
+    },
+    .package = "stanli"
+  )
+
+  m <- as_stanmodel(include_code, include_paths = root)
+  expect_identical(compiles, 1L)
+  expect_identical(m@model_code, include_code)
+
+  # Deleting the #include file after as_stanmodel() does not break sampling() or RDS round-trip.
+  unlink(file.path(root, "functions", "twice.stan"))
+  fit <- include_sample(m)
+  expect_identical(compiles, 1L)
+  expect_s4_class(fit, "stanli_stanfit")
+
+  rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(rds), add = TRUE)
+  saveRDS(m, rds)
+  m2 <- readRDS(rds)
+  fit2 <- include_sample(m2)
+  expect_identical(compiles, 1L)
+  expect_identical(as.array(fit2), as.array(fit))
+
+  # Renaming without changing include_paths reuses cached MIR.
+  renamed <- as_stanmodel(m, model_name = "renamed_cached")
+  expect_identical(compiles, 1L)
+  expect_identical(renamed@model_name, "renamed_cached")
+
+  # Compiler warnings are emitted once at as_stanmodel(), not repeated on sampling().
+  warn_code <- "parameters { real mu; } model { real half = 1 / 2; mu ~ normal(half, 1); }"
+  wm <- expect_warning(as_stanmodel(warn_code), "integer division")
+  expect_no_warning(
+    rstan::sampling(wm, chains = 1, iter = 30, warmup = 15, seed = 1, refresh = 0)
+  )
+})

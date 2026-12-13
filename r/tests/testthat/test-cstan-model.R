@@ -61,3 +61,51 @@ test_that("model sampling exactly preserves draws, diagnostics, RNG and starts",
   expect_identical(first$draws(),second$draws())
   expect_identical(first$sampler_diagnostics(),second$sampler_diagnostics())
 })
+
+test_that("cstan_model caches MIR across repeated sample calls", {
+  skip_without_runtime()
+  root <- tempfile("cstan-includes")
+  dir.create(file.path(root, "functions"), recursive = TRUE)
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+  writeLines("real twice(real x) { return 2 * x; }",
+             file.path(root, "functions", "twice.stan"))
+  code <- "
+functions {
+#include functions/twice.stan
+}
+parameters { real mu; }
+model { mu ~ normal(twice(1.5), 1); }
+"
+  compiles <- 0L
+  real_compile <- stanli:::compile_stan_mir
+  testthat::local_mocked_bindings(
+    compile_stan_mir = function(...) {
+      compiles <<- compiles + 1L
+      real_compile(...)
+    },
+    .package = "stanli"
+  )
+
+  model <- cstan_model(code, include_paths = root)
+  fit1 <- model$sample(chains = 1, iter_warmup = 20, iter_sampling = 20,
+                       seed = 7, refresh = 0)
+  expect_identical(compiles, 1L)
+
+  # Deleting the #include file does not break subsequent $sample() calls.
+  unlink(file.path(root, "functions", "twice.stan"))
+  fit2 <- model$sample(chains = 1, iter_warmup = 20, iter_sampling = 20,
+                       seed = 7, refresh = 0)
+  expect_identical(compiles, 1L)
+  expect_identical(fit2$draws(), fit1$draws())
+
+  # Compiler warnings are emitted once on first $sample(), not repeated.
+  warn_code <- "parameters { real mu; } model { real half = 1 / 2; mu ~ normal(half, 1); }"
+  wm <- cstan_model(warn_code)
+  expect_warning(
+    wm$sample(chains = 1, iter_warmup = 20, iter_sampling = 20, seed = 1, refresh = 0),
+    "integer division"
+  )
+  expect_no_warning(
+    wm$sample(chains = 1, iter_warmup = 20, iter_sampling = 20, seed = 2, refresh = 0)
+  )
+})

@@ -8,6 +8,7 @@ compilation on this machine.
 import base64
 import ctypes
 import functools
+import inspect
 from collections.abc import Mapping
 import json
 import math
@@ -15,7 +16,6 @@ import numbers
 import operator
 import os
 import pathlib
-import re
 import secrets
 import signal
 import subprocess
@@ -217,9 +217,22 @@ def _check_layouts(lib, mirrors=None):
                 f"{ctypes.sizeof(mirror)} bytes {ours}); reinstall stanli")
 
 
+def _lib_suffix() -> str:
+    return {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
+
+
+def runtime_path() -> pathlib.Path:
+    """Path of the runtime library this package loaded.
+
+    The library a BridgeStan client loads as the model library. The model
+    itself travels in the data argument; see ``bridgestan_data``.
+    """
+    return _BIN / ("libstanli" + _lib_suffix() if sys.platform != "win32"
+                   else "stanli.dll")
+
+
 def _load_lib():
-    names = {"darwin": "libstanli.dylib", "linux": "libstanli.so"}
-    lib = ctypes.CDLL(str(_BIN / names.get(sys.platform, "stanli.dll")))
+    lib = ctypes.CDLL(str(runtime_path()))
     lib.stanli_abi_version.restype = ctypes.c_int
     if lib.stanli_abi_version() != _ABI_VERSION:
         raise ImportError(
@@ -241,12 +254,6 @@ def _load_lib():
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), _SamplePollCallback, ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_model_whiten.restype = ctypes.c_void_p
-    lib.stanli_model_whiten.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int64, ctypes.c_char_p, ctypes.c_size_t]
     lib.stanli_model_whiten_lowrank.restype = ctypes.c_void_p
     lib.stanli_model_whiten_lowrank.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int64,
@@ -678,6 +685,24 @@ _PATHFINDER_INIT_DEFAULTS = {
 }
 
 
+_C_INT_MAX = 2 ** (8 * ctypes.sizeof(ctypes.c_int) - 1) - 1
+
+
+def _bounded_c_int(name, value, *, minimum=1):
+    kind = "positive" if minimum == 1 else "nonnegative"
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a {kind} integer")
+    try:
+        parsed = operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be a {kind} integer") from None
+    if parsed < minimum:
+        raise ValueError(f"{name} must be {kind}")
+    if parsed > _C_INT_MAX:
+        raise OverflowError(f"{name} does not fit in a C int")
+    return parsed
+
+
 def _pathfinder_init_options(value):
     """Validate the small, deliberately separate Pathfinder-init surface."""
     if not isinstance(value, Mapping):
@@ -689,21 +714,9 @@ def _pathfinder_init_options(value):
             + ": " + ", ".join(sorted(map(str, unknown))))
     out = dict(_PATHFINDER_INIT_DEFAULTS)
     out.update(value)
-    int_max = 2 ** (8 * ctypes.sizeof(ctypes.c_int) - 1) - 1
     for name in ("num_iterations", "num_elbo_draws", "history_size"):
-        raw = out[name]
-        if isinstance(raw, (bool, np.bool_)):
-            raise TypeError(f"pathfinder_init {name} must be a positive integer")
-        try:
-            parsed = operator.index(raw)
-        except TypeError:
-            raise TypeError(
-                f"pathfinder_init {name} must be a positive integer") from None
-        if parsed <= 0:
-            raise ValueError(f"pathfinder_init {name} must be positive")
-        if parsed > int_max:
-            raise OverflowError(f"pathfinder_init {name} does not fit in a C int")
-        out[name] = parsed
+        out[name] = _bounded_c_int(f"pathfinder_init {name}", out[name],
+                                   minimum=1)
     radius = out["init_radius"]
     if isinstance(radius, (bool, np.bool_)):
         raise TypeError("pathfinder_init init_radius must be nonnegative")
@@ -752,7 +765,6 @@ def _warn_compiler_messages(kinds_and_texts):
 
 def _read_compiler_messages(path):
     """stanli-compile's --messages-json file as (kind, text) pairs."""
-    import json
     messages = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
     return [(_COMPILER_WARNING, text) for text in messages["warnings"]]
 
@@ -886,23 +898,6 @@ def _compile_stan(stan_code, include_paths, filename=None):
         return mir.decode()
     finally:
         _lib.stanli_compilation_free(c)
-
-
-def _lib_suffix() -> str:
-    return {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
-
-
-def runtime_path() -> pathlib.Path:
-    """Path of the runtime library this package loaded.
-
-    The library a BridgeStan client loads as the model library. The model
-    itself travels in the data argument; see ``bridgestan_data``.
-    """
-    return _BIN / ("libstanli" + _lib_suffix() if sys.platform != "win32"
-                   else "stanli.dll")
-
-
-_runtime_lib_path = runtime_path
 
 
 def _source_label(stan_file, stan_code):
@@ -1438,9 +1433,6 @@ class OptimizeResult(dict):
         return True
 
 
-_C_INT_MAX = 2 ** (8 * ctypes.sizeof(ctypes.c_int) - 1) - 1
-
-
 def _whole_number(value):
     if isinstance(value, (bool, np.bool_)):
         return None
@@ -1530,14 +1522,12 @@ def _inv_metric_buffer(inv_metric, metric, chains, n):
     return np.ascontiguousarray(arr)
 
 
-# What sample(continue_from=) takes from the fit and refuses from the caller,
-# with the defaults that mean "not passed".
-_CONTINUE_FIXED = {
-    "chains": 4, "seed": None, "warmup": 1000, "delta": 0.8, "max_depth": 10,
-    "thin": 1, "save_warmup": False, "inits": None, "init_radius": 2.0,
-    "pathfinder_init": None, "metric": "diag_e", "inv_metric": None,
-    "step_size": None, "adapt_engaged": None, "adapt_metric": True,
-}
+# Parameters allowed alongside sample(continue_from=); every other parameter
+# comes from the fit and is derived into _CONTINUE_FIXED from Model.sample.
+_CONTINUE_ALLOWED = frozenset({
+    "self", "samples", "refresh", "show_messages",
+    "parallel_chains", "threads_per_chain", "continue_from",
+})
 
 
 def _continue_settings(fit, given):
@@ -1595,17 +1585,7 @@ def _one_call_at_a_time(method):
 
 
 def _threads_per_chain(value):
-    if isinstance(value, (bool, np.bool_)):
-        raise TypeError("threads_per_chain must be a positive integer")
-    try:
-        value = operator.index(value)
-    except TypeError:
-        raise TypeError("threads_per_chain must be a positive integer") from None
-    if value < 1:
-        raise ValueError("threads_per_chain must be positive")
-    if value > 2 ** (8 * ctypes.sizeof(ctypes.c_int) - 1) - 1:
-        raise OverflowError("threads_per_chain does not fit in a C int")
-    return value
+    return _bounded_c_int("threads_per_chain", value, minimum=1)
 
 
 class Model:
@@ -2211,14 +2191,7 @@ class Model:
         """
         resume_in = None
         if continue_from is not None:
-            resume_in = _continue_settings(continue_from, {
-                "chains": chains, "seed": seed, "warmup": warmup,
-                "delta": delta, "max_depth": max_depth, "thin": thin,
-                "save_warmup": save_warmup, "inits": inits,
-                "init_radius": init_radius, "pathfinder_init": pathfinder_init,
-                "metric": metric, "inv_metric": inv_metric,
-                "step_size": step_size, "adapt_engaged": adapt_engaged,
-                "adapt_metric": adapt_metric})
+            resume_in = _continue_settings(continue_from, locals())
             chains, seed = continue_from.n_chains, continue_from.seed
             warmup = 0
             thin, delta = continue_from.thin, continue_from.delta
@@ -2250,17 +2223,7 @@ class Model:
             raise TypeError("adapt_metric must be a bool")
         if not isinstance(show_messages, (bool, np.bool_)):
             raise TypeError("show_messages must be a bool")
-        if isinstance(refresh, (bool, np.bool_)):
-            raise TypeError("refresh must be a nonnegative integer")
-        try:
-            refresh = operator.index(refresh)
-        except TypeError:
-            raise TypeError("refresh must be a nonnegative integer") from None
-        if refresh < 0:
-            raise ValueError("refresh must be nonnegative")
-        int_max = 2 ** (8 * ctypes.sizeof(ctypes.c_int) - 1) - 1
-        if refresh > int_max:
-            raise OverflowError("refresh does not fit in a C int")
+        refresh = _bounded_c_int("refresh", refresh, minimum=0)
 
         opts = _SampleOpts()
         _lib.stanli_sample_opts_init(ctypes.byref(opts))
@@ -2424,6 +2387,13 @@ class Model:
         if continue_from is not None:
             return _continued_fit(continue_from, fit)
         return fit
+
+
+_CONTINUE_FIXED = {
+    name: param.default
+    for name, param in inspect.signature(Model.sample).parameters.items()
+    if name not in _CONTINUE_ALLOWED
+}
 
 
 # Kept separate from Model's JSON data path: functions bind typed buffers.

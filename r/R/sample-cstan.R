@@ -85,9 +85,20 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
          "object or an MCMC fit", call. = FALSE)
   metric <- match.arg(metric)
   seed <- resolve_run_seed(seed)
-  model <- stanli_model(code = model_code, data = data, seed = seed,
-                        threads_per_chain = threads_per_chain,
-                        include_paths = include_paths)
+  active <- .cstan_mir_cache$active
+  use_cache <- !is.null(active) && identical(active$code, model_code)
+  if (use_cache && !is.null(active$mir)) {
+    model <- stanli_model(mir = active$mir, data = data, seed = seed,
+                          threads_per_chain = threads_per_chain)
+    model$model_code <- model_code
+  } else {
+    model <- stanli_model(code = model_code, data = data, seed = seed,
+                          threads_per_chain = threads_per_chain,
+                          include_paths = include_paths)
+    if (use_cache && isTRUE(model$source$is_mir) &&
+        is.character(model$source$code) && length(model$source$code) == 1L)
+      active$mir <- model$source$code
+  }
   unconstrained <- NULL
   if (draws_init) init <- draws_inits(model, init, chains, seed)
   if (!is.null(init)) {

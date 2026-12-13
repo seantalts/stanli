@@ -14,9 +14,9 @@
 #'   file name without extension, the name of `x` when it is a `stanmodel`, and
 #'   `"anon_model"` for code.
 #' @param include_paths Directories searched for Stan `#include` files; see
-#'   [stanli_model()]. Resolved when the model object is created, together
-#'   with the working directory, or the directory of `x` when it is a `.stan`
-#'   file; files are read again when `sampling()` or `vb()` builds the model.
+#'   [stanli_model()]. Resolved and read when the model object is created,
+#'   together with the working directory, or the directory of `x` when it is a
+#'   `.stan` file.
 #' @details The code is checked for syntax and type errors here. The model is
 #'   built at each `sampling()` or `vb()` call, when the data is known.
 #'
@@ -84,6 +84,7 @@ as_stanmodel <- function(x, model_name = NULL, include_paths = NULL) {
       (!is.character(model_name) || length(model_name) != 1L ||
        is.na(model_name) || !nzchar(model_name)))
     stop("model_name must be a single nonempty string", call. = FALSE)
+  cached_mir <- NULL
   if (methods::is(x, "stanli_stanmodel")) {
     if (is.null(include_paths) &&
         (is.null(model_name) || identical(model_name, x@model_name)))
@@ -91,6 +92,7 @@ as_stanmodel <- function(x, model_name = NULL, include_paths = NULL) {
     if (is.null(include_paths)) {
       stored <- stanmodel_include_paths(x)
       if (length(stored)) include_paths <- stored
+      cached_mir <- stanmodel_mir(x)
     }
   }
   file <- NULL
@@ -115,16 +117,23 @@ as_stanmodel <- function(x, model_name = NULL, include_paths = NULL) {
   paths <- character()
   if (grepl("#include", code, fixed = TRUE) || !is.null(include_paths))
     paths <- stan_include_paths(include_paths, file)
-  stanli_check_syntax(code, include_paths = if (length(paths)) paths)
+  mir <- if (!is.null(cached_mir)) cached_mir else
+    compile_stan_mir(code, include_paths = paths, file = file,
+                     model_only = TRUE)
   if (is.null(model_name)) model_name <- name
   methods::new("stanli_stanmodel", stanfit_stanmodel(model_name, code),
-               include_paths = paths)
+               include_paths = paths, mir = mir)
 }
 
-# A stanli_stanmodel saved by an older stanli has no include_paths slot.
+# A stanli_stanmodel saved by an older stanli has no include_paths or mir slot.
 stanmodel_include_paths <- function(object) {
   if (methods::.hasSlot(object, "include_paths")) object@include_paths else
     character()
+}
+
+stanmodel_mir <- function(object) {
+  if (methods::.hasSlot(object, "mir") && length(object@mir) == 1L &&
+      !is.na(object@mir) && nzchar(object@mir)) object@mir else NULL
 }
 
 register_stanmodel_class <- function() {
@@ -136,7 +145,8 @@ register_stanmodel_class <- function() {
   parent.env(registry) <- asNamespace("stanli")
   registry$.packageName <- "stanli"
   methods::setClass("stanli_stanmodel", contains = "stanmodel",
-                    slots = c(include_paths = "character"), where = registry)
+                    slots = c(include_paths = "character", mir = "character"),
+                    where = registry)
   implementations <- list(
     sampling = function(object, ...) {
       caller <- parent.frame()
@@ -275,16 +285,22 @@ stanmodel_data <- function(data, caller) {
 
 stanmodel_build <- function(object, data, seed, caller) {
   data <- stanmodel_data(data, caller)
-  include_paths <- stanmodel_include_paths(object)
-  if (!length(include_paths)) include_paths <- NULL
+  mir <- stanmodel_mir(object)
   model <- try(rethrow_message(
-    stanli_model(code = object@model_code, data = data, seed = seed,
-                 include_paths = include_paths)))
+    if (!is.null(mir)) {
+      stanli_model(mir = mir, data = data, seed = seed)
+    } else {
+      include_paths <- stanmodel_include_paths(object)
+      if (!length(include_paths)) include_paths <- NULL
+      stanli_model(code = object@model_code, data = data, seed = seed,
+                   include_paths = include_paths)
+    }))
   if (inherits(model, "try-error")) {
     message("failed to create the sampler; sampling not done")
     return(NULL)
   }
   model$model_name <- object@model_name
+  model$model_code <- object@model_code
   model
 }
 

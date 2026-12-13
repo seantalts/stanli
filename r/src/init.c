@@ -6,8 +6,7 @@
 
 extern SEXP stanli_bridge_load(SEXP);
 extern SEXP stanli_bridge_loaded(void);
-extern SEXP stanli_r_model_new(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
-extern SEXP stanli_r_compiler_messages(SEXP);
+extern SEXP stanli_r_model_new(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_variables(SEXP, SEXP);
 extern SEXP stanli_r_reduce_sum_count(SEXP);
 extern SEXP stanli_r_reduce_sum_fallbacks(SEXP);
@@ -40,7 +39,6 @@ extern SEXP stanli_r_summary(SEXP, SEXP);
 extern SEXP stanli_r_diagnose(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_optimize(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_model_alive(SEXP);
-extern SEXP stanli_r_parameter_columns(SEXP);
 extern SEXP stanli_r_write_array(SEXP, SEXP);
 extern SEXP stanli_r_log_prob(SEXP, SEXP);
 extern SEXP stanli_r_fixed_param(SEXP, SEXP, SEXP, SEXP);
@@ -53,8 +51,7 @@ extern SEXP stanli_r_to_json(SEXP);
 static const R_CallMethodDef CallEntries[] = {
     {"stanli_bridge_load", (DL_FUNC)&stanli_bridge_load, 1},
     {"stanli_bridge_loaded", (DL_FUNC)&stanli_bridge_loaded, 0},
-    {"stanli_r_model_new", (DL_FUNC)&stanli_r_model_new, 8},
-    {"stanli_r_compiler_messages", (DL_FUNC)&stanli_r_compiler_messages, 1},
+    {"stanli_r_model_new", (DL_FUNC)&stanli_r_model_new, 6},
     {"stanli_r_variables", (DL_FUNC)&stanli_r_variables, 2},
     {"stanli_r_reduce_sum_count", (DL_FUNC)&stanli_r_reduce_sum_count, 1},
     {"stanli_r_reduce_sum_fallbacks", (DL_FUNC)&stanli_r_reduce_sum_fallbacks,
@@ -92,7 +89,6 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_r_diagnose", (DL_FUNC)&stanli_r_diagnose, 5},
     {"stanli_r_optimize", (DL_FUNC)&stanli_r_optimize, 3},
     {"stanli_r_model_alive", (DL_FUNC)&stanli_r_model_alive, 1},
-    {"stanli_r_parameter_columns", (DL_FUNC)&stanli_r_parameter_columns, 1},
     {"stanli_r_write_array", (DL_FUNC)&stanli_r_write_array, 2},
     {"stanli_r_log_prob", (DL_FUNC)&stanli_r_log_prob, 2},
     {"stanli_r_fixed_param", (DL_FUNC)&stanli_r_fixed_param, 4},
