@@ -2928,6 +2928,10 @@ def test_all_stanli_ctypes_structures_are_verified_against_runtime():
         ("stanli_function_argument", fn_mod._Argument),
         ("stanli_laplace_whiten_opts", lp_mod._Opts),
         ("stanli_whitening_report", lp_mod._Report),
+        ("stanli_fixed_param_opts", stanli._FixedParamOpts),
+        ("stanli_laplace_opts", stanli._LaplaceOpts),
+        ("stanli_pathfinder_opts", stanli._PathfinderOpts),
+        ("stanli_variational_opts", stanli._VariationalOpts),
     ]:
         fields = list(cls._fields_)
         for idx, (fname, ftype) in enumerate(fields):
@@ -2947,6 +2951,325 @@ def test_all_stanli_ctypes_structures_are_verified_against_runtime():
                 raise AssertionError(
                     f"mutated {c_name}.{fname} was accepted by _check_layouts"
                 )
+
+
+
+def _conjugate_normal_model():
+    """y ~ normal(mu, 1), mu ~ normal(0, 10) with analytic posterior."""
+    y = np.array([2.5, 3.1, 2.9, 3.4, 2.8, 3.3, 3.0, 2.6, 3.2, 3.2])
+    code = """
+    data {
+      int<lower=1> N;
+      vector[N] y;
+    }
+    parameters {
+      real mu;
+    }
+    model {
+      target += normal_lpdf(mu | 0, 10);
+      target += normal_lpdf(y | mu, 1);
+    }
+    """
+    n = len(y)
+    prior_var = 100.0
+    post_var = 1.0 / (1.0 / prior_var + n)
+    post_mean = post_var * float(y.sum())
+    post_sd = math.sqrt(post_var)
+    model = stanli.Model(stan_code=code, data={"N": n, "y": y})
+    return model, post_mean, post_sd
+
+
+def test_fixed_param_parameter_free_and_parameterized():
+    # Parameter-free model: 0 parameters, only generated quantities.
+    gq_only = """
+    generated quantities {
+      real y = normal_rng(3.0, 2.0);
+    }
+    """
+    m0 = stanli.Model(stan_code=gq_only)
+    assert m0.n_unconstrained == 0
+    f1 = m0.fixed_param(chains=3, samples=250, seed=11)
+    f2 = m0.fixed_param(chains=3, samples=250, seed=11)
+    f3 = m0.sample(fixed_param=True, chains=3, samples=250, seed=11, refresh=0)
+    f_diff = m0.fixed_param(chains=3, samples=250, seed=12)
+
+    assert f1.algorithm == "fixed_param"
+    assert f1.sampler_columns == ("lp__", "accept_stat__")
+    assert f1.n_chains == 3
+    assert f1.n_draws == 250
+    assert f1.draws("y").shape == (3, 250)
+    assert f1["y"].shape == (750,)
+    assert np.array_equal(f1.draws(), f2.draws())
+    assert np.array_equal(f1.draws(), f3.draws())
+    assert not np.array_equal(f1.draws(), f_diff.draws())
+    assert np.all(f1["lp__"] == 0.0)
+    assert np.all(f1["accept_stat__"] == 0.0)
+    assert abs(f1["y"].mean() - 3.0) < 0.35
+    assert abs(f1["y"].std() - 2.0) < 0.35
+    s = f1.summary()
+    assert abs(s["y"]["mean"] - f1["y"].mean()) < 1e-12
+
+    # Thinning.
+    f_thin = m0.fixed_param(chains=2, samples=100, thin=4, seed=11)
+    assert f_thin.draws("y").shape == (2, 25)
+    assert f_thin.thin == 4
+
+    # Parameterized model with fixed inits (shared 1-D and per-chain 2-D).
+    param_gq = """
+    parameters {
+      real mu;
+      real<lower=0> sigma;
+    }
+    model {
+      mu ~ normal(0, 1);
+      sigma ~ exponential(1);
+    }
+    generated quantities {
+      real y_rep = normal_rng(mu, sigma);
+    }
+    """
+    m1 = stanli.Model(stan_code=param_gq)
+    q_shared = m1.unconstrain({"mu": 5.0, "sigma": 0.5})
+    fp_shared = m1.fixed_param(chains=2, samples=40, inits=q_shared, seed=5)
+    assert np.allclose(fp_shared.draws("mu"), 5.0)
+    assert np.allclose(fp_shared.draws("sigma"), 0.5)
+    assert fp_shared["y_rep"].std() > 0.1
+
+    q_chain0 = m1.unconstrain({"mu": -2.0, "sigma": 1.0})
+    q_chain1 = m1.unconstrain({"mu": 4.0, "sigma": 2.0})
+    fp_per_chain = m1.fixed_param(
+        chains=2, samples=30, inits=np.vstack([q_chain0, q_chain1]), seed=5)
+    assert np.allclose(fp_per_chain.draws("mu")[0], -2.0)
+    assert np.allclose(fp_per_chain.draws("mu")[1], 4.0)
+    assert np.allclose(fp_per_chain.draws("sigma")[0], 1.0)
+    assert np.allclose(fp_per_chain.draws("sigma")[1], 2.0)
+
+    # sample(fixed_param=True) rejects NUTS-only options.
+    for bad_kw in (
+        {"metric": "dense_e"},
+        {"pathfinder_init": {}},
+        {"save_warmup": True},
+        {"step_size": 0.5},
+        {"adapt_engaged": False},
+    ):
+        try:
+            m1.sample(fixed_param=True, chains=1, samples=5, refresh=0, **bad_kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"sample(fixed_param=True, {bad_kw}) accepted")
+
+
+def test_laplace_normal_and_options():
+    model, true_mean, true_sd = _conjugate_normal_model()
+    fit_auto = model.laplace(seed=101, draws=2000)
+    assert fit_auto.algorithm == "laplace"
+    assert fit_auto.n_chains == 1
+    assert fit_auto.n_draws == 2000
+    assert fit_auto.sampler_columns == ("lp__", "lp_approx__")
+    assert fit_auto.mode.shape == (1,)
+    assert abs(fit_auto["mu"].mean() - true_mean) < 0.05
+    assert abs(fit_auto["mu"].std() - true_sd) < 0.05
+    assert np.all(np.isfinite(fit_auto["lp__"]))
+    assert np.all(np.isfinite(fit_auto["lp_approx__"]))
+    assert abs(fit_auto.summary()["mu"]["mean"] - fit_auto["mu"].mean()) < 1e-12
+
+    # Explicit OptimizeResult mode and raw unconstrained mode give identical draws.
+    opt = model.optimize(seed=101, jacobian=True)
+    assert opt.jacobian is True
+    fit_opt = model.laplace(seed=101, draws=2000, mode=opt, jacobian=True)
+    fit_vec = model.laplace(seed=101, draws=2000, mode=opt.unconstrained,
+                            jacobian=True)
+    assert np.array_equal(fit_auto.draws(), fit_opt.draws())
+    assert np.array_equal(fit_opt.draws(), fit_vec.draws())
+
+    # Mismatched jacobian between OptimizeResult and laplace() raises ValueError.
+    opt_no_jac = model.optimize(seed=101, jacobian=False)
+    assert opt_no_jac.jacobian is False
+    try:
+        model.laplace(seed=101, draws=50, mode=opt_no_jac, jacobian=True)
+    except ValueError as e:
+        assert "jacobian" in str(e)
+    else:
+        raise AssertionError("mismatched jacobian was accepted")
+
+    # jacobian=False with matching OptimizeResult succeeds.
+    fit_no_jac = model.laplace(seed=101, draws=200, mode=opt_no_jac,
+                               jacobian=False)
+    assert fit_no_jac.n_draws == 200
+
+    # calculate_lp=False leaves lp__ as NaN while lp_approx__ stays finite.
+    fit_nolp = model.laplace(seed=101, draws=100, mode=opt, calculate_lp=False)
+    assert np.all(np.isnan(fit_nolp["lp__"]))
+    assert np.all(np.isfinite(fit_nolp["lp_approx__"]))
+
+
+def test_pathfinder_single_path_and_options():
+    model, true_mean, true_sd = _conjugate_normal_model()
+    fit1 = model.pathfinder(seed=202, draws=1000)
+    fit2 = model.pathfinder(seed=202, draws=1000)
+    assert fit1.algorithm == "pathfinder"
+    assert fit1.n_chains == 1
+    assert fit1.n_draws == 1000
+    assert fit1.sampler_columns == ("lp__", "lp_approx__", "path__")
+    assert np.array_equal(fit1.draws(), fit2.draws())
+    assert abs(fit1["mu"].mean() - true_mean) < 0.08
+    assert abs(fit1["mu"].std() - true_sd) < 0.08
+    assert np.all(np.isfinite(fit1["lp__"]))
+    assert np.all(np.isfinite(fit1["lp_approx__"]))
+    assert np.all(fit1["path__"] == 1.0)
+
+    # Custom chain_id reflected in path__, and explicit init works.
+    fit_cid = model.pathfinder(seed=202, draws=100, chain_id=3,
+                               init=np.array([2.0]))
+    assert np.all(fit_cid["path__"] == 3.0)
+
+    # calculate_lp=False leaves lp__ as NaN beyond the first num_elbo_draws.
+    fit_nolp = model.pathfinder(seed=202, draws=100, num_elbo_draws=10,
+                                calculate_lp=False)
+    assert np.all(np.isnan(fit_nolp["lp__"][10:]))
+    assert np.all(np.isfinite(fit_nolp["lp_approx__"]))
+
+    # Multi-path Pathfinder is refused cleanly with ValueError.
+    try:
+        model.pathfinder(seed=202, num_paths=4, draws=100)
+    except ValueError as e:
+        assert "multi-path" in str(e).lower()
+    else:
+        raise AssertionError("num_paths=4 was accepted")
+
+
+def test_variational_meanfield_and_fullrank():
+    model, true_mean, true_sd = _conjugate_normal_model()
+    # Default adapt_engaged=True with meanfield.
+    fit_adapt = model.variational(algorithm="meanfield", seed=1, draws=1000,
+                                  tol_rel_obj=1e-4, show_messages=False)
+    assert fit_adapt.algorithm == "meanfield"
+    assert abs(fit_adapt.mean["mu"] - true_mean) < 0.15
+    assert abs(fit_adapt["mu"].mean() - true_mean) < 0.15
+    assert abs(fit_adapt["mu"].std() - true_sd) < 0.15
+
+    # Both meanfield and fullrank with fixed eta / adapt_engaged=False.
+    for alg in ("meanfield", "fullrank"):
+        fit1 = model.variational(algorithm=alg, seed=1, draws=1000, eta=0.2,
+                                 adapt_engaged=False, tol_rel_obj=1e-4,
+                                 show_messages=False)
+        fit2 = model.variational(algorithm=alg, seed=1, draws=1000, eta=0.2,
+                                 adapt_engaged=False, tol_rel_obj=1e-4,
+                                 show_messages=False)
+        assert fit1.algorithm == alg
+        assert fit1.n_chains == 1
+        assert fit1.n_draws == 1000
+        assert fit1.sampler_columns == ("lp__", "lp_approx__")
+        assert np.array_equal(fit1.draws(), fit2.draws())
+        assert fit1.mean == fit2.mean
+        assert abs(fit1.mean["mu"] - true_mean) < 0.15
+        assert abs(fit1["mu"].mean() - true_mean) < 0.15
+        assert abs(fit1["mu"].std() - true_sd) < 0.15
+        assert np.all(np.isfinite(fit1["lp__"]))
+        assert np.all(np.isfinite(fit1["lp_approx__"]))
+
+    # Unknown algorithm raises ValueError.
+    try:
+        model.variational(algorithm="unknown", seed=303, draws=50)
+    except ValueError as e:
+        assert "meanfield" in str(e) and "fullrank" in str(e)
+    else:
+        raise AssertionError("unknown variational algorithm was accepted")
+
+
+def test_non_nuts_fit_errors_and_validation():
+    model, _, _ = _conjugate_normal_model()
+    fits = [
+        model.fixed_param(chains=2, samples=20, seed=1),
+        model.laplace(seed=1, draws=50),
+        model.pathfinder(seed=1, draws=50),
+        model.variational(seed=1, draws=50, show_messages=False),
+    ]
+    for fit in fits:
+        assert fit.algorithm in repr(fit)
+        # Summary works cleanly on all non-NUTS fits.
+        s = fit.summary()
+        assert "mu" in s.names
+        # Pickle round-trip works.
+        rt = pickle.loads(pickle.dumps(fit))
+        assert rt.algorithm == fit.algorithm
+        assert rt.sampler_columns == fit.sampler_columns
+        assert np.array_equal(rt.draws(), fit.draws())
+        # NUTS-only properties and methods fail clearly.
+        for accessor in (
+            lambda f: f.diagnose(),
+            lambda f: f.divergences,
+            lambda f: f.max_treedepth_hits,
+            lambda f: f.stepsize,
+            lambda f: f.ebfmi(),
+        ):
+            try:
+                accessor(fit)
+            except ValueError as e:
+                assert fit.algorithm in str(e)
+            else:
+                raise AssertionError(
+                    f"NUTS-only accessor succeeded on {fit.algorithm} fit")
+        # continue_from refuses non-NUTS fits.
+        try:
+            model.sample(continue_from=fit, samples=10, refresh=0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"continue_from accepted {fit.algorithm} fit")
+        # Non-existent NUTS sampler column raises ValueError.
+        try:
+            _ = fit["divergent__"]
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"fit['divergent__'] succeeded on {fit.algorithm} fit")
+
+    # Input validation error paths.
+    try:
+        model.fixed_param(chains=1, samples=5, inits={"mu": 0.0})
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("named dict inits accepted by fixed_param")
+
+    try:
+        model.laplace(draws=0, seed=1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("draws=0 accepted by laplace")
+
+    try:
+        model.laplace(draws=10, mode=np.array([float("nan")]), seed=1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("non-finite mode accepted by laplace")
+
+    try:
+        model.pathfinder(draws=10, init=np.array([1.0, 2.0]), seed=1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("wrong-shape init accepted by pathfinder")
+
+    try:
+        model.variational(draws=10, iter=0, seed=1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("iter=0 accepted by variational")
+
+    try:
+        model.variational(draws=10, refresh=-1, seed=1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("refresh=-1 accepted by variational")
 
 
 def main():

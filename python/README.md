@@ -260,6 +260,14 @@ fit.summary(); fit.diagnose(); fit.to_arviz()
 
 r = model.optimize(seed=None, iter=2000, jacobian=False, init=None,
                    init_radius=2.0)
+fp = model.fixed_param(chains=4, seed=None, samples=1000, thin=1, inits=None,
+                       init_radius=2.0, refresh=0)
+lp_fit = model.laplace(seed=None, draws=1000, mode=None, jacobian=True,
+                       calculate_lp=True, refresh=0)
+pf_fit = model.pathfinder(seed=None, num_paths=1, draws=1000,
+                          calculate_lp=True, init=None, refresh=0)
+vi_fit = model.variational(algorithm="meanfield", seed=None, iter=10000,
+                           draws=1000, init=None, refresh=0)
 
 f = stanli.Function("name", stan_file="functions.stan")
 mir = stanli.stan_to_mir(src, include_paths=None)
@@ -299,8 +307,9 @@ wheel embedded the compiler shipped a `stanli-compile.exe` helper instead.
   the posterior mode of the unconstrained parameters. The first
   `jacobian=False` call compiles the model's log density again without
   the Jacobian terms.
-- Standalone Pathfinder, ADVI, Laplace and fixed-parameter sampling are in the
-  R package only.
+- Multi-path Pathfinder (`num_paths > 1`) is not available in this version
+  because Stan 2.40's multi-path service reads past the end of an array while
+  resampling; use `model.pathfinder(num_paths=1)` for single-path Pathfinder.
 - Standalone generated quantities over an earlier fit's draws are not
   available.
 
