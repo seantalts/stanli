@@ -1285,8 +1285,11 @@ as.array.stanli_fit <- function(x, ...) x$draws
 #' @return A data frame, one row per column.
 #' @export
 summary.stanli_fit <- function(object, ...) {
-  d <- dim(object$draws)
-  st <- .Call("stanli_r_summary", object$draws,
+  rows <- post_warmup_rows(object)
+  draws <- if (length(rows) != dim(object$draws)[1L])
+    object$draws[rows, , , drop = FALSE] else object$draws
+  d <- dim(draws)
+  st <- .Call("stanli_r_summary", draws,
               as.integer(c(d[2], d[1], d[3])))
   m <- t(st)
   out <- data.frame(variable = object$columns, mean = m[, "mean"],
@@ -1312,9 +1315,13 @@ summary.stanli_fit <- function(object, ...) {
 #' @export
 stanli_diagnose <- function(fit) {
   require_nuts_fit(fit, "stanli_diagnose()")
-  d <- dim(fit$draws)
-  txt <- .Call("stanli_r_diagnose", fit$draws, as.integer(c(d[2], d[1], d[3])),
-               fit$columns, fit$sampler, as.integer(fit$max_depth))
+  rows <- post_warmup_rows(fit)
+  slice <- length(rows) != dim(fit$draws)[1L]
+  draws <- if (slice) fit$draws[rows, , , drop = FALSE] else fit$draws
+  sampler <- if (slice) fit$sampler[rows, , , drop = FALSE] else fit$sampler
+  d <- dim(draws)
+  txt <- .Call("stanli_r_diagnose", draws, as.integer(c(d[2], d[1], d[3])),
+               fit$columns, sampler, as.integer(fit$max_depth))
   cat(txt)
   invisible(txt)
 }

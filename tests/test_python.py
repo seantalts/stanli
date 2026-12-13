@@ -1382,7 +1382,7 @@ def test_tuples_match_cmdstanpy():
     assert np.array_equal(fit["h.2.1:2.1.2"], fit["h[2,1].2[1,2]"])
     mode = m.optimize(seed=1)
     assert list(mode) == columns
-    for name in ["tp", "g", "h", "w"]:
+    for name in ["tp", "g", "h", "w", "m"]:
         assert _same_value(mode[name], draw[name]), (name, mode[name])
     # CmdStanPy's write_stan_json of the same values.
     assert stanli._data_to_json(
@@ -2758,6 +2758,114 @@ def test_models_construct_concurrently_from_python_threads():
     notes = [str(w.message) for w in caught
              if issubclass(w.category, RuntimeWarning)]
     assert notes == [], notes
+
+
+def test_optimize_2d_3d_and_empty_variables():
+    m = stanli.Model(stan_code="""
+        parameters {
+          matrix[2, 3] M;
+        }
+        transformed parameters {
+          matrix[0, 3] Z;
+        }
+        model {
+          for (i in 1:2)
+            for (j in 1:3)
+              M[i, j] ~ normal(10 * i + j, 1);
+        }
+        generated quantities {
+          array[2, 3, 2] real A;
+          for (i in 1:2)
+            for (j in 1:3)
+              for (k in 1:2)
+                A[i, j, k] = 100 * i + 10 * j + k;
+        }
+        """)
+    mode = m.optimize(seed=1)
+    M = mode["M"]
+    assert M.shape == (2, 3), M.shape
+    for i in range(2):
+        for j in range(3):
+            assert M[i, j] == mode[f"M[{i + 1},{j + 1}]"], (i, j, M[i, j])
+            assert abs(M[i, j] - (10 * (i + 1) + (j + 1))) < 1e-3, (i, j, M[i, j])
+    A = mode["A"]
+    assert A.shape == (2, 3, 2), A.shape
+    for i in range(2):
+        for j in range(3):
+            for k in range(2):
+                want = 100 * (i + 1) + 10 * (j + 1) + (k + 1)
+                assert A[i, j, k] == mode[f"A[{i + 1},{j + 1},{k + 1}]"] == want
+    Z = mode["Z"]
+    assert Z.size == 0 and Z.dtype == np.float64, (Z.shape, Z.dtype)
+    empty_res = stanli.OptimizeResult(
+        {"a": 1.0},
+        {"a": ((), np.int64(0)), "Z": ((0, 3), np.empty((0, 3), dtype=np.int64))},
+    )
+    assert empty_res["Z"].shape == (0, 3) and empty_res["Z"].dtype == np.float64
+
+
+def test_laplace_whiten_transformed_data_resize_and_edge_cases():
+    import stanli.laplace as lp
+
+    # Model whose parameter size changes with transformed-data RNG seed.
+    m = stanli.Model(stan_code="""
+        transformed data {
+          int K = discrete_range_rng(2, 6);
+        }
+        parameters {
+          real mu;
+          vector[K] theta;
+        }
+        model {
+          mu ~ std_normal();
+          theta ~ normal(mu, 1);
+        }
+        """)
+    seen_sizes = set()
+    for seed in range(1, 15):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            whitened, rep = lp.laplace_whiten(m, latent=["theta"], seed=seed)
+        assert rep.n == m.n_unconstrained == whitened.n_unconstrained
+        assert rep.n_latent == rep.n - 1 and rep.n_theta == 1
+        assert rep.L.shape == (rep.n, rep.n)
+        val, grad = whitened.log_prob_grad(np.zeros(rep.n))
+        assert np.isfinite(val) and np.all(np.isfinite(grad))
+        seen_sizes.add(rep.n)
+        if len(seen_sizes) >= 2:
+            break
+    assert len(seen_sizes) >= 2, f"expected parameter resize across seeds, saw {seen_sizes}"
+
+    # n == 0 guard in _pathfinder_mean must not raise ZeroDivisionError.
+    empty = lp._pathfinder_mean(m, 1, 0)
+    assert empty.shape == (0,) and empty.dtype == np.float64
+
+    # Handle returned by stanli_laplace_whiten must be freed if _interruptible raises.
+    freed = []
+    real_free = lp._lib.stanli_whitening_free
+    real_interruptible = lp._interruptible
+
+    def fake_free(h):
+        freed.append(h)
+        real_free(h)
+
+    def interrupt_after_call(call):
+        real_interruptible(call)
+        raise KeyboardInterrupt("simulated interrupt")
+
+    n = m.n_unconstrained
+    iu = np.arange(1, n, dtype=np.int64)
+    opts = lp._Opts(seed=1, max_outer=10, inner_iter=100,
+                    pattern_tolerance=1e-6, threshold=1e-6, repair=0,
+                    clip=1e-8, dense_pattern=0, dense_hessian=0,
+                    keep_precision=0)
+    with mock.patch.object(lp._lib, "stanli_whitening_free", side_effect=fake_free),          mock.patch.object(lp, "_interruptible", side_effect=interrupt_after_call):
+        try:
+            lp._run(m, np.zeros(n), iu, opts)
+            raise AssertionError("expected KeyboardInterrupt")
+        except KeyboardInterrupt:
+            pass
+    assert len(freed) == 1 and freed[0], f"expected handle to be freed, got {freed}"
 
 
 def main():

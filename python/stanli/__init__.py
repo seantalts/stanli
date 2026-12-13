@@ -1409,9 +1409,9 @@ class OptimizeResult(dict):
             return _tuple_values(idx, values[None, :])[0]
         if dims == ():
             return self[self._names[int(idx)]]
-        cols = idx.flatten("F")
-        return np.array([self[self._names[int(c)]] for c in cols]) \
-            .reshape(dims)
+        cols = idx.ravel("C")
+        return np.array([self[self._names[int(c)]] for c in cols],
+                        dtype=np.float64).reshape(dims)
 
     def __contains__(self, key):
         if super().__contains__(key):

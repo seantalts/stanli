@@ -1174,3 +1174,23 @@ test_that("a list of named starting values points to unconstrain()", {
                       init = start, show_messages = FALSE)
   expect_s3_class(fit, "stanli_fit")
 })
+
+test_that("summary() and stanli_diagnose() exclude saved warmup draws", {
+  skip_without_runtime()
+  model <- stanli_model(code = "
+    parameters { real mu; real<lower=0> sigma; }
+    model { mu ~ normal(0, 1); sigma ~ exponential(1); }")
+  for (thin in c(1L, 3L)) {
+    fit_no_w <- sample_model(model, chains = 2, seed = 11, warmup = 60,
+                             samples = 90, thin = thin, save_warmup = FALSE,
+                             refresh = 0, show_messages = FALSE)
+    fit_with_w <- sample_model(model, chains = 2, seed = 11, warmup = 60,
+                               samples = 90, thin = thin, save_warmup = TRUE,
+                               refresh = 0, show_messages = FALSE)
+    expect_gt(fit_with_w$warmup_draws, 0L)
+    expect_identical(summary(fit_with_w), summary(fit_no_w))
+    diag_no_w <- paste(capture.output(stanli_diagnose(fit_no_w)), collapse = "\n")
+    diag_with_w <- paste(capture.output(stanli_diagnose(fit_with_w)), collapse = "\n")
+    expect_identical(diag_with_w, diag_no_w)
+  }
+})

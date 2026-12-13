@@ -104,9 +104,10 @@ stanfit_grad_log_prob <- function(object, upars, adjust_transform = TRUE) {
 stanfit_constrain_pars <- function(object, upars) {
   model <- stanfit_live_model(object)
   values <- .Call("stanli_r_write_array", model$ptr, stanfit_upars(model, upars))
-  parameters <- object@model_pars[object@model_pars != "lp__"]
-  dimensions <- object@par_dims[parameters]
-  sizes <- vapply(dimensions, prod, numeric(1))
+  variables <- if (!is.null(model$variables)) model$variables else
+    runtime_variables(model$ptr, parameters = FALSE)
+  parameters <- names(variables)
+  sizes <- vapply(variables, prod, numeric(1))
   if (sum(sizes) != length(values))
     stop("model output dimensions do not match this fit", call. = FALSE)
   out <- vector("list", length(parameters))
@@ -117,7 +118,7 @@ stanfit_constrain_pars <- function(object, upars) {
   declared <- runtime_variables(model$ptr, parameters = TRUE)
   for (i in seq_along(parameters)) {
     block <- values[end[i] - sizes[i] + seq_len(sizes[i])]
-    dims <- dimensions[[i]]
+    dims <- variables[[i]]
     if (sizes[i] == 0 && !is.null(declared[[parameters[i]]]))
       dims <- declared[[parameters[i]]]
     out[[i]] <- if (length(dims)) array(block, dims) else block

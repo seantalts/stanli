@@ -159,6 +159,8 @@ def _block_index(model, latent):
 
 
 def _pathfinder_mean(model, seed, n):
+    if n <= 0:
+        return np.empty(0, dtype=np.float64)
     num_draws = max(1000, min(20 * n, 20000, 25_000_000 // n))
     mean = np.empty(n, dtype=np.float64)
     err = ctypes.create_string_buffer(4096)
@@ -192,12 +194,12 @@ def _run(model, q_start, iu, opts):
             ctypes.byref(opts), poll, None, interrupted, err, len(err))
         return 0
 
-    with model._lock:
-        _interruptible(call)
-    if not handle:
-        raise RuntimeError("laplace_whiten: "
-                           + err.value.decode(errors="replace"))
     try:
+        with model._lock:
+            _interruptible(call)
+        if not handle:
+            raise RuntimeError("laplace_whiten: "
+                               + err.value.decode(errors="replace"))
         rep = _Report()
         _lib.stanli_whitening_get_report(handle, ctypes.byref(rep))
         n, k = rep.n, rep.rank
@@ -224,7 +226,8 @@ def _run(model, q_start, iu, opts):
             _lib.stanli_whitening_warning(handle, i).decode()
             for i in range(_lib.stanli_whitening_n_warnings(handle))]
     finally:
-        _lib.stanli_whitening_free(handle)
+        if handle:
+            _lib.stanli_whitening_free(handle)
     return rep, out
 
 
@@ -312,37 +315,37 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
         raise ValueError('pattern must be "probe" or "dense"')
     if clip is None:
         clip = 1e-3 if repair == "clip" else 1e-8
-    if latent is None:
-        latent = _annotated_latent(model)
     seed = _resolve_seed(seed)
-    iu = _block_index(model, latent)
-    n = model.n_unconstrained
     with model._lock:
         model._prepare_run(seed)
-    pathfinder_seconds = 0.0
-    if init is None:
-        t = time.time()
-        q_start = _pathfinder_mean(model, seed, n)
-        pathfinder_seconds = time.time() - t
-    else:
-        q_start = np.ascontiguousarray(init, dtype=np.float64)
-        if q_start.shape != (n,):
-            raise ValueError(f"init has shape {q_start.shape}, the model has "
-                             f"{n} unconstrained parameters")
-    opts = _Opts(seed=seed, max_outer=max_outer, inner_iter=inner_iter,
-                 pattern_tolerance=pattern_tolerance, threshold=threshold,
-                 repair=_REPAIRS[repair], clip=clip,
-                 dense_pattern=pattern == "dense",
-                 dense_hessian=hessian == "dense",
-                 keep_precision=bool(keep_precision))
-    rep, out = _run(model, q_start, np.ascontiguousarray(iu, dtype=np.int64),
-                    opts)
+        if latent is None:
+            latent = _annotated_latent(model)
+        iu = _block_index(model, latent)
+        n = model.n_unconstrained
+        pathfinder_seconds = 0.0
+        if init is None:
+            t = time.time()
+            q_start = _pathfinder_mean(model, seed, n)
+            pathfinder_seconds = time.time() - t
+        else:
+            q_start = np.ascontiguousarray(init, dtype=np.float64)
+            if q_start.shape != (n,):
+                raise ValueError(f"init has shape {q_start.shape}, the model has "
+                                 f"{n} unconstrained parameters")
+        opts = _Opts(seed=seed, max_outer=max_outer, inner_iter=inner_iter,
+                     pattern_tolerance=pattern_tolerance, threshold=threshold,
+                     repair=_REPAIRS[repair], clip=clip,
+                     dense_pattern=pattern == "dense",
+                     dense_hessian=hessian == "dense",
+                     keep_precision=bool(keep_precision))
+        rep, out = _run(model, q_start, np.ascontiguousarray(iu, dtype=np.int64),
+                        opts)
+        L = sp.csc_matrix((out["values"], out["row_idx"], out["col_ptr"]),
+                          shape=(n, n))
+        lowrank = (out["c"], out["b"], out["w"]) if rep.rank else None
+        whitened = model.whiten(out["q_hat"], out["perm"], L, lowrank=lowrank)
     for message in out["warnings"]:
         warnings.warn(message, RuntimeWarning, stacklevel=2)
-    L = sp.csc_matrix((out["values"], out["row_idx"], out["col_ptr"]),
-                      shape=(n, n))
-    lowrank = (out["c"], out["b"], out["w"]) if rep.rank else None
-    whitened = model.whiten(out["q_hat"], out["perm"], L, lowrank=lowrank)
     spectrum = rep.has_spectrum
     gradients = {"pattern_hessian": rep.pattern_gradients,
                  "marginal_mode": rep.marginal_gradients,

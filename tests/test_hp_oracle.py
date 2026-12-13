@@ -840,5 +840,70 @@ model { target += integrate_1d(f, 0.0, 1.0, {a}, {0.0}, {0}); }
         mpinterp.check_ode(G, 0, y0, ts, [list(sol(t)) for t in ts])
 
 
+    def test_neg_binomial_2_propto_masks_and_phi_derivative(self):
+        import mpdens
+        mp.dps = 50
+        n = mpf(7)
+        mu = mpf("3.5")
+        eta = mp.log(mu)
+        phi = mpf("2.25")
+        h = mpf("1e-12")
+
+        lchoose = mpdens.lchoose
+        xlogy = mpdens.xlogy
+
+        # neg_binomial_2: all 4 (ads[1], ads[2]) combinations
+        full_nb = mpdens.lpdf("neg_binomial_2", [n, mu, phi], [False, True, True], False)
+        shared_nb = -n * mp.log(mu + phi) + phi * (mp.log(phi) - mp.log(mu + phi))
+        want_nb = {
+            (False, False): mpf(0),
+            (True, False): xlogy(n, mu) + shared_nb,
+            (False, True): lchoose(n + phi - 1, n) + shared_nb,
+            (True, True): full_nb,
+        }
+        for (a1, a2), want in want_nb.items():
+            got = mpdens.lpdf("neg_binomial_2", [n, mu, phi], [False, a1, a2], True)
+            self.assertLess(abs(got - want), mpf(10) ** -45, ("neg_binomial_2", a1, a2))
+            got_full = mpdens.lpdf("neg_binomial_2", [n, mu, phi], [False, a1, a2], False)
+            self.assertLess(abs(got_full - full_nb), mpf(10) ** -45)
+
+        # Finite-difference d/d(phi) with mu data (ads[1]=False, ads[2]=True)
+        dphi_propto = (
+            mpdens.lpdf("neg_binomial_2", [n, mu, phi + h], [False, False, True], True)
+            - mpdens.lpdf("neg_binomial_2", [n, mu, phi - h], [False, False, True], True)
+        ) / (2 * h)
+        dphi_full = (
+            mpdens.lpdf("neg_binomial_2", [n, mu, phi + h], [False, False, True], False)
+            - mpdens.lpdf("neg_binomial_2", [n, mu, phi - h], [False, False, True], False)
+        ) / (2 * h)
+        self.assertLess(abs(dphi_propto - dphi_full), mpf(10) ** -20)
+
+        # neg_binomial_2_log: all 4 (ads[1], ads[2]) combinations
+        full_nbl = mpdens.lpdf("neg_binomial_2_log", [n, eta, phi], [False, True, True], False)
+        shared_nbl = -n * mp.log(mp.exp(eta) + phi) + phi * (mp.log(phi) - mp.log(mp.exp(eta) + phi))
+        want_nbl = {
+            (False, False): mpf(0),
+            (True, False): n * eta + shared_nbl,
+            (False, True): lchoose(n + phi - 1, n) + shared_nbl,
+            (True, True): full_nbl,
+        }
+        for (a1, a2), want in want_nbl.items():
+            got = mpdens.lpdf("neg_binomial_2_log", [n, eta, phi], [False, a1, a2], True)
+            self.assertLess(abs(got - want), mpf(10) ** -45, ("neg_binomial_2_log", a1, a2))
+            got_full = mpdens.lpdf("neg_binomial_2_log", [n, eta, phi], [False, a1, a2], False)
+            self.assertLess(abs(got_full - full_nbl), mpf(10) ** -45)
+
+        # Finite-difference d/d(phi) with eta data (ads[1]=False, ads[2]=True)
+        dphi_log_propto = (
+            mpdens.lpdf("neg_binomial_2_log", [n, eta, phi + h], [False, False, True], True)
+            - mpdens.lpdf("neg_binomial_2_log", [n, eta, phi - h], [False, False, True], True)
+        ) / (2 * h)
+        dphi_log_full = (
+            mpdens.lpdf("neg_binomial_2_log", [n, eta, phi + h], [False, False, True], False)
+            - mpdens.lpdf("neg_binomial_2_log", [n, eta, phi - h], [False, False, True], False)
+        ) / (2 * h)
+        self.assertLess(abs(dphi_log_propto - dphi_log_full), mpf(10) ** -20)
+
+
 if __name__ == "__main__":
     unittest.main()

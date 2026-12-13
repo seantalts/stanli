@@ -134,12 +134,12 @@ select_draw_variables <- function(columns, pars) {
 }
 
 fit_diagnostic <- function(object, pars, column) {
-  object$draws <- object$draws[post_warmup_rows(object), , , drop = FALSE]
   # A deserialized fit needs the runtime for stansummary, but no live model.
   load_runtime()
   s <- summary.stanli_fit(object)
   values <- s[[column]]
-  if (column == "ess_bulk") values <- values / prod(dim(object$draws)[1:2])
+  if (column == "ess_bulk")
+    values <- values / (length(post_warmup_rows(object)) * dim(object$draws)[2L])
   names(values) <- s$variable
   values[select_draw_variables(s$variable, pars)]
 }

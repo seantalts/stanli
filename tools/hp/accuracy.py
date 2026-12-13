@@ -97,7 +97,7 @@ def score_model(model, hp_dir, check, refs, tmp):
         if not h or "lp" not in h:
             why.setdefault("lp", "no 80-digit value")
             continue
-        got = run(check, stan, dj, point, {}, False)
+        got = run(check, stan, dj, point, {})
         if got is None:
             return {kind: {"unscored": "stanli_check failed"} for kind in KINDS}
         rv = [float(x) for x in rp["values"]]

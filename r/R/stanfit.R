@@ -299,12 +299,14 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
       col_vars <- column_variables(variables)
     }
   }
-  kept_columns <- !(col_vars %in% exclude)
+  kept_columns <- !(col_vars %in% exclude | variable_base(col_vars) %in% exclude)
   columns <- x$columns[kept_columns]
   # lp__ closes every fit; an approximation also has the density of the
   # approximation at each draw, as cmdstanr names it.
   special <- if (approximate) c("lp__", "lp_approx__") else "lp__"
-  layout <- variable_layout(c(variables[!names(variables) %in% exclude],
+  kept_vars <- !(names(variables) %in% exclude |
+                 variable_base(names(variables)) %in% exclude)
+  layout <- variable_layout(c(variables[kept_vars],
                               stats::setNames(rep(list(integer(0)),
                                                   length(special)), special)))
   flat_names <- c(columns, special)

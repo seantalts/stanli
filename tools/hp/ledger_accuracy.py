@@ -335,7 +335,7 @@ def add_true_values(a, refs, tmp):
         f = pathlib.Path(a.hp) / (model + ".json")
         h = json.loads(f.read_text()) if f.exists() else None
         stan, dj, ref = load_case(model, tmp, refs)
-        got = ({int(p): run(a.check, stan, dj, int(p), {}, False)
+        got = ({int(p): run(a.check, stan, dj, int(p), {})
                 for p, rp in ref["points"].items() if rp.get("values")}
                if h and not h.get("error") else {})
         entries, refused = new_truth_entries(model, section.get(model, {}), h, ref, got)
@@ -365,7 +365,7 @@ def write_true_values(a, refs, tmp):
         f = pathlib.Path(a.hp) / (model + ".json")
         h = json.loads(f.read_text()) if f.exists() else None
         stan, dj, ref = load_case(model, tmp, refs)
-        got = ({int(p): run(a.check, stan, dj, int(p), {}, False)
+        got = ({int(p): run(a.check, stan, dj, int(p), {})
                 for p, rp in ref["points"].items() if rp.get("values")} if h else {})
         for lab, old in sorted(section[model].items()):
             entry, why = truth_entry(model, lab, old, h, ref, got)

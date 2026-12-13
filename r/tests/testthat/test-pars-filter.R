@@ -291,4 +291,9 @@ test_that("as_stanmodel sampling and as_stanfit work with C-level pars filtering
                    c("alpha", "beta[1]", "beta[2]", "beta[3]", "lp__"))
   expect_equal(rstan::log_prob(sf_sub, rep(0, 8)),
                log_prob_grad(m, rep(0, 8))$lp, tolerance = 1e-12)
+  u <- seq(-0.4, 0.4, length.out = 8)
+  expect_equal(rstan::constrain_pars(sf_excl, u),
+               rstan::constrain_pars(sf_full, u), tolerance = 1e-14)
+  expect_equal(rstan::constrain_pars(sf_sub, u),
+               rstan::constrain_pars(sf_full, u), tolerance = 1e-14)
 })
