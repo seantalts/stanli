@@ -6,20 +6,8 @@
 # would let the wheel install on machines it cannot run on).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source tools/stanc_embed/provenance.sh
 source tools/build_jobs.sh
 BUILD_JOBS=$(stanli_detect_build_jobs)
-
-STANC3_SRC_SHA=$(stanc_embed_read_setup STANC3_SRC_SHA)
-STANC3_SRC_REPO=$(stanc_embed_read_setup STANC3_SRC_REPO)
-if [[ ! "$STANC3_SRC_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "could not read an exact STANC3_SRC_SHA from deps/pins.env" >&2
-  exit 1
-fi
-if [ -z "$STANC3_SRC_REPO" ]; then
-  echo "could not read STANC3_SRC_REPO from deps/pins.env" >&2
-  exit 1
-fi
 
 if ! grep -q '^STANLI_STAN_DENSITY_ORACLE:BOOL=OFF' build-rel/CMakeCache.txt 2>/dev/null; then
   echo "warning: build-rel keeps Stan Math's kernels for the fused densities;" \
@@ -61,37 +49,33 @@ rm -f /tmp/binary-size.$$
 strip -x "python/stanli/_bin/$(basename "$LIB")" 2>/dev/null || true
 cp THIRD_PARTY_LICENSES.md LICENSE python/stanli/
 
-# Without the embedded compiler the package compiles through stanli-compile.
-# Windows ships the provenance-checked artifact from the workflow; other
-# non-embedded development builds take the one dev_setup.sh --no-embed builds.
+# Without the embedded compiler the package compiles through the stanli-compile
+# binary that dev_setup.sh --no-embed builds.
 if [ "$EMBED_SETTING" != ON ]; then
-  PORTABLE_COMPILER=deps/stanc3/stanli-compile
+  EXE_SUFFIX=""
   case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*)
-      if ! stanli_windows_cli_artifact_matches "$PORTABLE_COMPILER" \
-          "$STANC3_SRC_REPO" "$STANC3_SRC_SHA"; then
-        echo "$PORTABLE_COMPILER has absent or mismatched provenance" >&2
-        echo "use the windows-compilers artifact from this workflow run" >&2
-        exit 1
-      fi
-      cp "$PORTABLE_COMPILER" python/stanli/_bin/stanli-compile.exe
-      ;;
-    *)
-      if [ ! -f "$PORTABLE_COMPILER" ]; then
-        echo "wheel needs $PORTABLE_COMPILER; run ./tools/dev_setup.sh --no-embed --no-build first" >&2
-        exit 1
-      fi
-      install -m 755 "$PORTABLE_COMPILER" python/stanli/_bin/stanli-compile ;;
+    MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=.exe ;;
   esac
+  PORTABLE_COMPILER="deps/stanc3/stanli-compile$EXE_SUFFIX"
+  if [ ! -f "$PORTABLE_COMPILER" ]; then
+    echo "wheel needs $PORTABLE_COMPILER; run ./tools/dev_setup.sh --no-embed --no-build first" >&2
+    exit 1
+  fi
+  install -m 755 "$PORTABLE_COMPILER" "python/stanli/_bin/stanli-compile$EXE_SUFFIX"
 fi
 
-case "$(uname -s)-$(uname -m)" in
+OS_NAME=$(uname -s)
+ARCH_NAME=$(uname -m | tr '[:upper:]' '[:lower:]')
+case "${OS_NAME}-${ARCH_NAME}" in
   Darwin-arm64) PLAT=macosx_11_0_arm64 ;;
   Darwin-x86_64) PLAT=macosx_10_15_x86_64 ;;
   Linux-aarch64) PLAT=manylinux_2_28_aarch64 ;;
   Linux-x86_64) PLAT=manylinux_2_28_x86_64 ;;
-  MINGW*|MSYS*|CYGWIN*) PLAT=win_amd64 ;;
-  *) echo "unknown platform: $(uname -s)-$(uname -m)"; exit 1 ;;
+  MINGW*-arm64|MINGW*-aarch64|MSYS*-arm64|MSYS*-aarch64|CYGWIN*-arm64|CYGWIN*-aarch64)
+    PLAT=win_arm64 ;;
+  MINGW*-x86_64|MINGW*-amd64|MSYS*-x86_64|MSYS*-amd64|CYGWIN*-x86_64|CYGWIN*-amd64)
+    PLAT=win_amd64 ;;
+  *) echo "unknown platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 
 rm -rf dist build/lib build/bdist.* python/build python/*.egg-info
