@@ -673,6 +673,176 @@ void test_packet_edges() {
                 " i=" + std::to_string(i));
     }
   }
+  // block_math_prim & in-place (out == in) block_* edge cases:
+  // 1. lgamma_factorial(INT_MAX) must not trigger signed integer overflow UB.
+  {
+    const double lg_max =
+        stanli::block_math::lgamma_factorial(std::numeric_limits<int>::max());
+    const double lg_want =
+        std::lgamma(static_cast<double>(std::numeric_limits<int>::max()) + 1.0);
+    check(ulp_near(lg_max, lg_want, 1), "lgamma_factorial(INT_MAX)");
+    check(stanli::block_math::lgamma_factorial(0) == 0.0,
+          "lgamma_factorial(0)");
+    check(stanli::block_math::lgamma_factorial(1) == 0.0,
+          "lgamma_factorial(1)");
+    check(ulp_near(stanli::block_math::lgamma_factorial(511),
+                   std::lgamma(512.0), 1),
+          "lgamma_factorial(511)");
+    check(ulp_near(stanli::block_math::lgamma_factorial(512),
+                   std::lgamma(513.0), 1),
+          "lgamma_factorial(512)");
+  }
+  // 2. CompensatedSum overflow-safe TwoSum recovery (-0x1.8p971 + DBL_MAX)
+  //    and signed-zero preservation.
+  {
+    stanli::block_math::CompensatedSum cs;
+    cs.add(-0x1.8p971);
+    cs.add(std::numeric_limits<double>::max());
+    check(std::isfinite(cs.value()) && cs.value() == 0x1.ffffffffffffep1023,
+          "CompensatedSum overflow-safe TwoSum (-0x1.8p971 + DBL_MAX)");
+
+    stanli::block_math::CompensatedSum cs_neg0;
+    cs_neg0.add(-0.0);
+    check(cs_neg0.value() == 0.0 && std::signbit(cs_neg0.value()),
+          "CompensatedSum preserves -0.0");
+
+    alignas(64) double chunk[64] = {};
+    chunk[0] = std::numeric_limits<double>::max();
+    chunk[1] = 0x1p972;
+    chunk[2] = 0.0;
+    chunk[3] = -0x1p972;
+    stanli::block_math::CompensatedSum cs_chunk;
+    cs_chunk.add(-0x1.8p971);
+    cs_chunk.add_chunk_64(chunk);
+    check(std::isfinite(cs_chunk.value()) &&
+              cs_chunk.value() == 0x1.ffffffffffffep1023,
+          "CompensatedSum add_chunk_64 finite scaled TwoSum");
+
+    alignas(64) double chunk_neg[64] = {};
+    chunk_neg[0] = -std::numeric_limits<double>::max();
+    chunk_neg[1] = -0x1p972;
+    chunk_neg[2] = 0.0;
+    chunk_neg[3] = 0x1p972;
+    stanli::block_math::CompensatedSum cs_chunk_neg;
+    cs_chunk_neg.add(0x1.8p971);
+    cs_chunk_neg.add_chunk_64(chunk_neg);
+    check(std::isfinite(cs_chunk_neg.value()) &&
+              cs_chunk_neg.value() == -0x1.ffffffffffffep1023,
+          "CompensatedSum add_chunk_64 finite scaled TwoSum (sign-reversed)");
+  }
+  // 3. In-place (out == in) and shifted-overlap (out = in + 1, in = out + 1)
+  //    special-value preservation and checked-throw behavior across block_*.
+  {
+    const double inf = std::numeric_limits<double>::infinity();
+    alignas(64) double buf[10];
+
+    const double log_in[8] = {0.0, 1.0, 2.5, -1.0, inf, 1e-320, 0.5, 10.0};
+    for (int shift : {0, 1, -1}) {
+      const int in_off = shift < 0 ? 1 : 0;
+      const int out_off = shift > 0 ? 1 : 0;
+      std::memcpy(buf + in_off, log_in, sizeof(log_in));
+      stanli::block_math::block_log(buf + in_off, buf + out_off, 8);
+      for (int i = 0; i < 8; ++i)
+        check(ulp_near(buf[out_off + i], std::log(log_in[i]), 2),
+              "overlap block_log shift=" + std::to_string(shift) +
+                  " i=" + std::to_string(i));
+    }
+
+    const double exp_in[8] = {1000.0, -1000.0, 0.0, 1.0, -1.0, inf, -inf, 2.0};
+    for (int shift : {0, 1, -1}) {
+      const int in_off = shift < 0 ? 1 : 0;
+      const int out_off = shift > 0 ? 1 : 0;
+      std::memcpy(buf + in_off, exp_in, sizeof(exp_in));
+      stanli::block_math::block_exp(buf + in_off, buf + out_off, 8);
+      for (int i = 0; i < 8; ++i)
+        check(ulp_near(buf[out_off + i], std::exp(exp_in[i]), 2),
+              "overlap block_exp shift=" + std::to_string(shift) +
+                  " i=" + std::to_string(i));
+    }
+
+    const double log1p_in[8] = {-1.0, 0.0, 0.5, 1.0, 2.0, -0.5, 10.0, inf};
+    for (int shift : {0, 1, -1}) {
+      const int in_off = shift < 0 ? 1 : 0;
+      const int out_off = shift > 0 ? 1 : 0;
+      std::memcpy(buf + in_off, log1p_in, sizeof(log1p_in));
+      stanli::block_math::block_log1p_unchecked(buf + in_off, buf + out_off, 8);
+      for (int i = 0; i < 8; ++i)
+        check(ulp_near(buf[out_off + i], std::log1p(log1p_in[i]), 2),
+              "overlap block_log1p_unchecked shift=" + std::to_string(shift) +
+                  " i=" + std::to_string(i));
+    }
+
+    const double log1m_in[8] = {1.0, 0.0, 0.5, -1.0, -2.0, 0.9, -10.0, -inf};
+    for (int shift : {0, 1, -1}) {
+      const int in_off = shift < 0 ? 1 : 0;
+      const int out_off = shift > 0 ? 1 : 0;
+      std::memcpy(buf + in_off, log1m_in, sizeof(log1m_in));
+      stanli::block_math::block_log1m_unchecked(buf + in_off, buf + out_off, 8);
+      for (int i = 0; i < 8; ++i)
+        check(ulp_near(buf[out_off + i], std::log1p(-log1m_in[i]), 2),
+              "overlap block_log1m_unchecked shift=" + std::to_string(shift) +
+                  " i=" + std::to_string(i));
+    }
+
+    const double lgamma_in[8] = {1.0, 2.0, 3.0, 5.5, 10.0, 511.0, 512.0, 0.5};
+    for (int shift : {0, 1, -1}) {
+      const int in_off = shift < 0 ? 1 : 0;
+      const int out_off = shift > 0 ? 1 : 0;
+      std::memcpy(buf + in_off, lgamma_in, sizeof(lgamma_in));
+      stanli::block_math::block_lgamma(buf + in_off, buf + out_off, 8);
+      for (int i = 0; i < 8; ++i)
+        check(ulp_near(buf[out_off + i], stan::math::lgamma(lgamma_in[i]), 2),
+              "overlap block_lgamma shift=" + std::to_string(shift) +
+                  " i=" + std::to_string(i));
+    }
+
+    const double l1pe_in[8] = {1000.0, -1000.0, 0.0, 1.0, -1.0, inf, -inf, 5.0};
+    for (int shift : {0, 1, -1}) {
+      const int in_off = shift < 0 ? 1 : 0;
+      const int out_off = shift > 0 ? 1 : 0;
+      std::memcpy(buf + in_off, l1pe_in, sizeof(l1pe_in));
+      stanli::block_math::block_log1p_exp(buf + in_off, buf + out_off, 8);
+      for (int i = 0; i < 8; ++i)
+        check(ulp_near(buf[out_off + i], stan::math::log1p_exp(l1pe_in[i]), 3),
+              "overlap block_log1p_exp shift=" + std::to_string(shift) +
+                  " i=" + std::to_string(i));
+    }
+
+    const double invl_in[8] = {-inf, inf, 0.0, 1.0, -1.0, 1000.0, -1000.0, 2.0};
+    for (int shift : {0, 1, -1}) {
+      const int in_off = shift < 0 ? 1 : 0;
+      const int out_off = shift > 0 ? 1 : 0;
+      std::memcpy(buf + in_off, invl_in, sizeof(invl_in));
+      stanli::block_math::block_inv_logit(buf + in_off, buf + out_off, 8);
+      for (int i = 0; i < 8; ++i)
+        check(ulp_near(buf[out_off + i], stan::math::inv_logit(invl_in[i]), 4),
+              "overlap block_inv_logit shift=" + std::to_string(shift) +
+                  " i=" + std::to_string(i));
+    }
+
+    // Checked block_log1p / block_log1m must still throw on right-shifted
+    // overlap (out = in + 1) when an invalid lane follows a valid lane.
+    {
+      double o[4] = {0.0, -2.0, 0.0, 0.0};
+      bool threw = false;
+      try {
+        stanli::block_math::block_log1p(o, o + 1, 2);
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      check(threw, "shifted-overlap block_log1p({0, -2}) throws");
+    }
+    {
+      double o[4] = {0.0, 2.0, 0.0, 0.0};
+      bool threw = false;
+      try {
+        stanli::block_math::block_log1m(o, o + 1, 2);
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      check(threw, "shifted-overlap block_log1m({0, 2}) throws");
+    }
+  }
   // All-false, mixed, and all-true guard blocks (specialize_guards) under
   // both instantiations: kGrad = false through a values-only EvalState
   // (values_only(ctx), as Executor::forward_value_only runs it), and

@@ -35,6 +35,8 @@
 #ifndef STANLI_FUSED_GLM_MATH_HPP
 #define STANLI_FUSED_GLM_MATH_HPP
 
+#include <stanli/block_math_prim.hpp>
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -46,18 +48,8 @@
 namespace stanli {
 namespace fglm {
 
-// A fused multiply-add where the hardware has one. Baseline x86-64 has
-// none, and std::fma is then a library call; the unfused form costs at most
-// about one more rounding in the polynomials.
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
-[[gnu::always_inline]] inline double madd(double a, double b, double c) {
-  return std::fma(a, b, c);
-}
-#else
-[[gnu::always_inline]] inline double madd(double a, double b, double c) {
-  return a * b + c;
-}
-#endif
+using block_math::log1p_unit;
+using block_math::madd;
 
 inline constexpr double kCutoff = 20.0;
 inline constexpr double kLn2HiConst = 6.93147180369123816490e-01;
@@ -66,93 +58,7 @@ inline constexpr double kLn2LoConst = 1.90821492927058770002e-10;
 // exp(-a) for a in [0, 20]. Callers clamp a; outside the range the result
 // is meaningless but finite.
 [[gnu::always_inline]] inline double exp_neg_upto_20(double a) {
-  constexpr double kInvLn2 = 1.44269504088896338700e+00;
-  // fdlibm's split of ln 2: kLn2Hi has 32 trailing zero bits, so k * kLn2Hi
-  // is exact for |k| < 2^20.
-  constexpr double kLn2Hi = 6.93147180369123816490e-01;
-  constexpr double kLn2Lo = 1.90821492927058770002e-10;
-  const double x = -a;
-  const double k = std::rint(x * kInvLn2);         // in [-29, 0]
-  const double r = (x - k * kLn2Hi) - k * kLn2Lo;  // |r| <= 0.3466
-  // Taylor coefficients 1/n!, n = 13 down to 0. The first neglected term
-  // is r^14 / 14! < 5e-18.
-#if defined(__wasm_simd128__)
-  // Estrin evaluation reduces serial dependency depth from 13 to 4 on f64x2
-  // (<= 2 ULP for exp, <= 3 ULP composed with log1p_unit; within k=20).
-  const double r2 = r * r;
-  const double r4 = r2 * r2;
-  const double r8 = r4 * r4;
-  const double p01 = 1.0 + r;
-  const double p23 = 0.5 + r * (1.0 / 6.0);
-  const double p45 = (1.0 / 24.0) + r * (1.0 / 120.0);
-  const double p67 = (1.0 / 720.0) + r * (1.0 / 5040.0);
-  const double p89 = (1.0 / 40320.0) + r * (1.0 / 362880.0);
-  const double p1011 = (1.0 / 3628800.0) + r * (1.0 / 39916800.0);
-  const double p1213 = (1.0 / 479001600.0) + r * (1.0 / 6227020800.0);
-  const double q03 = p01 + r2 * p23;
-  const double q47 = p45 + r2 * p67;
-  const double q811 = p89 + r2 * p1011;
-  const double p = (q03 + r4 * q47) + r8 * (q811 + r4 * p1213);
-#else
-  double p = 1.0 / 6227020800.0;
-  p = madd(p, r, 1.0 / 479001600.0);
-  p = madd(p, r, 1.0 / 39916800.0);
-  p = madd(p, r, 1.0 / 3628800.0);
-  p = madd(p, r, 1.0 / 362880.0);
-  p = madd(p, r, 1.0 / 40320.0);
-  p = madd(p, r, 1.0 / 5040.0);
-  p = madd(p, r, 1.0 / 720.0);
-  p = madd(p, r, 1.0 / 120.0);
-  p = madd(p, r, 1.0 / 24.0);
-  p = madd(p, r, 1.0 / 6.0);
-  p = madd(p, r, 0.5);
-  p = madd(p, r, 1.0);
-  p = madd(p, r, 1.0);
-#endif
-  // 2^k for k in [-29, 0]: build the exponent field directly.
-  const int64_t bits = (static_cast<int64_t>(k) + 1023) << 52;
-  double scale;
-  std::memcpy(&scale, &bits, sizeof scale);
-  return p * scale;
-}
-
-// log1p(u) for u in [0, 1]. fdlibm's s_log1p.c: 1 + u is reduced to
-// m * 2^k with m in [sqrt(2)/2, sqrt(2)), k in {0, 1}, and log(m) comes from
-// s = f / (2 + f) with f = m - 1. When k = 1 the rounding error of 1 + u
-// is carried as c / (1 + u). When k = 0, f = u exactly and c = 0.
-[[gnu::always_inline]] inline double log1p_unit(double u) {
-  constexpr double kLn2Hi = 6.93147180369123816490e-01;
-  constexpr double kLn2Lo = 1.90821492927058770002e-10;
-  constexpr double kSqrt2 = 1.41421356237309514547e+00;
-  constexpr double Lp1 = 6.666666666666735130e-01;
-  constexpr double Lp2 = 3.999999999940941908e-01;
-  constexpr double Lp3 = 2.857142874366239149e-01;
-  constexpr double Lp4 = 2.222219843214978396e-01;
-  constexpr double Lp5 = 1.818357216161805012e-01;
-  constexpr double Lp6 = 1.531383769920937332e-01;
-  constexpr double Lp7 = 1.479819860511658591e-01;
-  const double u1 = 1.0 + u;
-  const bool big = u1 >= kSqrt2;
-  const double k = big ? 1.0 : 0.0;
-  // u1 - 1 is exact (Sterbenz), and so is u - (u1 - 1): it is the rounding
-  // error of 1 + u.
-  const double c = big ? (u - (u1 - 1.0)) / u1 : 0.0;
-  const double f = big ? 0.5 * u1 - 1.0 : u;
-  const double hfsq = 0.5 * f * f;
-  const double s = f / (2.0 + f);
-  const double z = s * s;
-#if defined(__wasm_simd128__)
-  const double w = z * z;
-  const double t1 = w * (Lp2 + w * (Lp4 + w * Lp6));
-  const double t2 = z * (Lp1 + w * (Lp3 + w * (Lp5 + w * Lp7)));
-  const double R = t2 + t1;
-#else
-  const double R =
-      z * (Lp1 +
-           z * (Lp2 + z * (Lp3 + z * (Lp4 + z * (Lp5 + z * (Lp6 + z * Lp7))))));
-#endif
-  // With k = 0 and c = 0 this is fdlibm's f - (hfsq - s * (hfsq + R)).
-  return k * kLn2Hi - ((hfsq - (s * (hfsq + R) + (k * kLn2Lo + c))) - f);
+  return block_math::exp_normal(-a);
 }
 
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)

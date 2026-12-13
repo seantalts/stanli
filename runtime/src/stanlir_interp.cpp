@@ -12,7 +12,7 @@
 #include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_profile.hpp>
-#include "../kernels/stdlib_density.hpp"
+#include <stanli/block_math.hpp>
 
 #include <algorithm>
 #include <array>
@@ -5215,7 +5215,7 @@ struct VmScratch {
     case UnaryOp::Exp:
 #if defined(__wasm_simd128__)
       if (len >= 4) {
-        stanli::stdlib::block_exp(xv, yv, (int)len);
+        stanli::block_math::block_exp(xv, yv, (int)len);
         break;
       }
 #endif
@@ -5224,7 +5224,7 @@ struct VmScratch {
     case UnaryOp::Log:
 #if defined(__wasm_simd128__)
       if (len >= 4) {
-        stanli::stdlib::block_log(xv, yv, (int)len);
+        stanli::block_math::block_log(xv, yv, (int)len);
         break;
       }
 #endif
@@ -5233,14 +5233,14 @@ struct VmScratch {
 #if defined(__wasm_simd128__)
     case UnaryOp::InvLogit:
       if (len >= 4) {
-        stanli::stdlib::block_inv_logit(xv, yv, (int)len);
+        stanli::block_math::block_inv_logit(xv, yv, (int)len);
         break;
       }
       for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::inv_logit(xv[n]);
       break;
     case UnaryOp::Log1pExp:
       if (len >= 4) {
-        stanli::stdlib::block_log1p_exp(xv, yv, (int)len);
+        stanli::block_math::block_log1p_exp(xv, yv, (int)len);
         break;
       }
       for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::log1p_exp(xv[n]);
@@ -7740,7 +7740,7 @@ extern "C" int64_t jit_bulk_scatter_add(double* __restrict dst,
 #define STANLI_DEFINE_JIT_BLOCK_UNARY(ENUM_SUFFIX, WRAPPER, C_FN, UNARY_OP) \
   extern "C" void WRAPPER(const double* in, double* out,                    \
                           int32_t nb) noexcept {                            \
-    stanli::stdlib::C_FN(in, out, nb);                                      \
+    stanli::block_math::C_FN(in, out, nb);                                  \
   }
 STANLI_BLOCK_UNARY_CALLOUTS(STANLI_DEFINE_JIT_BLOCK_UNARY)
 #undef STANLI_DEFINE_JIT_BLOCK_UNARY
@@ -7748,7 +7748,7 @@ STANLI_BLOCK_UNARY_CALLOUTS(STANLI_DEFINE_JIT_BLOCK_UNARY)
 #define STANLI_DEFINE_JIT_BLOCK_BINARY(ENUM_SUFFIX, WRAPPER, C_FN, BINARY_OP) \
   extern "C" void WRAPPER(const double* a, const double* b, double* out,      \
                           int32_t nb) noexcept {                              \
-    stanli::stdlib::C_FN(a, b, out, nb);                                      \
+    stanli::block_math::C_FN(a, b, out, nb);                                  \
   }
 STANLI_BLOCK_BINARY_CALLOUTS(STANLI_DEFINE_JIT_BLOCK_BINARY)
 #undef STANLI_DEFINE_JIT_BLOCK_BINARY
