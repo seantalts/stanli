@@ -211,6 +211,7 @@ STT_GNU_IFUNC = 10
 
 DT_NULL = 0
 DT_PLTRELSZ = 2
+DT_HASH = 4
 DT_SYMTAB = 6
 DT_RELA = 7
 DT_RELASZ = 8
@@ -256,7 +257,7 @@ class Elf64:
         handle.seek(0, 2)
         self.size = handle.tell()
         ehdr = struct.unpack(EHDR_FMT, self.read(0, EHDR_SIZE, "ELF header"))
-        (ident, self.e_type, machine, version, _, phoff, shoff, _, _,
+        (ident, self.e_type, machine, version, _, phoff, shoff, _, ehsize,
          phentsize, phnum, shentsize, shnum, shstrndx) = ehdr
         if ident[:4] != ELF_MAGIC:
             raise ValueError("not an ELF file")
@@ -268,6 +269,12 @@ class Elf64:
             raise ValueError(f"e_machine {machine} is not x86-64 ({EM_X86_64})")
         if self.e_type not in (ET_EXEC, ET_DYN):
             raise ValueError(f"e_type {self.e_type} is not ET_EXEC or ET_DYN")
+        if ehsize < EHDR_SIZE:
+            raise ValueError(f"e_ehsize {ehsize} is smaller than the ELF64 header "
+                             f"({EHDR_SIZE} bytes)")
+        # Section names, or None when e_shstrndx is SHN_UNDEF: a dynamic
+        # binary may drop its section name table, since ld.so never reads it.
+        self.names = None
         self.sections = self._sections(shoff, shentsize, shnum, shstrndx)
         if phnum == PN_XNUM:
             if not self.sections:
@@ -318,7 +325,9 @@ class Elf64:
         keys = ("sh_name", "sh_type", "sh_flags", "sh_addr", "sh_offset",
                 "sh_size", "sh_link", "sh_info", "sh_addralign", "sh_entsize")
         sections = [dict(zip(keys, sh)) for sh in struct.iter_unpack(SHDR_FMT, raw)]
-        if not 0 < shstrndx < shnum or sections[shstrndx]["sh_type"] != SHT_STRTAB:
+        if shstrndx == SHN_UNDEF:
+            return sections
+        if not shstrndx < shnum or sections[shstrndx]["sh_type"] != SHT_STRTAB:
             raise ValueError(f"e_shstrndx {shstrndx} does not name a SHT_STRTAB section")
         strtab = self.section_bytes(sections[shstrndx], "section name table")
         for sec in sections:
@@ -328,6 +337,7 @@ class Elf64:
                 raise ValueError(f"section name offset {start} is not a NUL-terminated "
                                  "string in the section name table")
             sec["name"] = strtab[start:end].decode("utf-8", errors="replace")
+        self.names = True
         return sections
 
     def section_bytes(self, sec, what):
@@ -364,7 +374,7 @@ class Elf64:
 
 
 DYNAMIC_TAGS = {
-    DT_PLTRELSZ, DT_SYMTAB, DT_RELA, DT_RELASZ, DT_RELAENT, DT_SYMENT, DT_INIT,
+    DT_PLTRELSZ, DT_HASH, DT_SYMTAB, DT_RELA, DT_RELASZ, DT_RELAENT, DT_SYMENT, DT_INIT,
     DT_REL, DT_PLTREL, DT_JMPREL, DT_INIT_ARRAY, DT_INIT_ARRAYSZ,
     DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, DT_RELRSZ, DT_RELR, DT_RELRENT,
 }
@@ -407,13 +417,18 @@ def _sized_table(dyn, addr_tag, size_tag, ent_tag, entsize, what):
 
 
 class _Symbols:
-    """Symbol lookups by index, read on demand from one symbol table."""
+    """Symbol lookups by index, read on demand from one symbol table of
+    count entries (None when only the end of its PT_LOAD bounds it)."""
 
-    def __init__(self, read_entry):
+    def __init__(self, read_entry, count):
         self.read_entry = read_entry
+        self.count = count
         self.cache = {}
 
     def __call__(self, index):
+        if self.count is not None and index >= self.count:
+            raise ValueError(f"symbol index {index} is out of range for a "
+                             f"{self.count}-entry symbol table")
         if index not in self.cache:
             _, info, _, shndx, value, _ = struct.unpack(SYM_FMT, self.read_entry(index))
             self.cache[index] = (info & 0xF, shndx, value)
@@ -436,16 +451,23 @@ def _relocation_targets(relas, symbols, slots, relocated):
             # calls the resolver at base + addend.
             if in_slot or r_type == R_X86_64_IRELATIVE:
                 targets.append(r_addend & MASK64)
-        elif r_type in (R_X86_64_64, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT):
+            continue
+        symbol = None
+        if r_sym:
             if symbols is None:
                 raise ValueError(f"relocation type {r_type} at {r_offset:#x} has no "
                                  "symbol table")
-            kind, shndx, value = symbols(r_sym)
-            if shndx == SHN_UNDEF:
-                continue  # an import, defined in another module
-            if kind == STT_GNU_IFUNC:
-                targets.append(value)  # the resolver runs at load time
-            elif in_slot:
+            symbol = symbols(r_sym)
+            # Whatever the relocation type, binding to a defined IFUNC makes
+            # the loader call its resolver at st_value.
+            if symbol[1] != SHN_UNDEF and symbol[0] == STT_GNU_IFUNC:
+                targets.append(symbol[2])
+        if r_type in (R_X86_64_64, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT):
+            # ld.so resolves symbol 0 (STN_UNDEF, local) to this module with
+            # value 0. An import is defined in another module; the slot of an
+            # IFUNC holds whatever its resolver returns.
+            kind, shndx, value = symbol or (None, None, 0)
+            if in_slot and shndx != SHN_UNDEF and kind != STT_GNU_IFUNC:
                 addend = r_addend if r_type == R_X86_64_64 else 0
                 targets.append((value + addend) & MASK64)
         elif in_slot:
@@ -454,17 +476,44 @@ def _relocation_targets(relas, symbols, slots, relocated):
     return targets
 
 
+def _dynamic_symbol_count(elf, dyn):
+    """Entries in the DT_SYMTAB table: from the SHT_DYNSYM section at that
+    address, else from DT_HASH's nchain. Without either (DT_GNU_HASH only and
+    no section headers) it is None, and the end of the PT_LOAD bounds reads."""
+    for sec in elf.sections:
+        if sec["sh_type"] == SHT_DYNSYM and sec["sh_addr"] == dyn[DT_SYMTAB]:
+            if sec["sh_entsize"] != SYM_SIZE or sec["sh_size"] % SYM_SIZE:
+                raise ValueError(f"SHT_DYNSYM section has entry size "
+                                 f"{sec['sh_entsize']} and size {sec['sh_size']}")
+            return sec["sh_size"] // SYM_SIZE
+    if DT_HASH in dyn:
+        _, nchain = struct.unpack("<II", elf.vread(dyn[DT_HASH], 8, "DT_HASH header"))
+        return nchain
+    return None
+
+
 def _dynamic_targets(elf, dyn):
     """Initializers that ld.so runs, found as ld.so finds them: through
     PT_DYNAMIC, whatever the sections are called."""
     if DT_REL in dyn:
         raise ValueError("DT_REL relocations are not used on x86-64")
-    arrays = [_sized_table(dyn, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, None, 8, "DT_INIT_ARRAY")]
-    if elf.e_type == ET_EXEC:  # glibc ignores DT_PREINIT_ARRAY in shared objects
-        arrays.append(_sized_table(dyn, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, None, 8,
-                                   "DT_PREINIT_ARRAY"))
+    for tag, size in ((DT_RELAENT, RELA_SIZE), (DT_RELRENT, RELR_SIZE),
+                      (DT_SYMENT, SYM_SIZE)):
+        if tag in dyn and dyn[tag] != size:
+            raise ValueError(f"dynamic tag {tag} gives entry size {dyn[tag]}, "
+                             f"not {size}")
+    # glibc runs DT_PREINIT_ARRAY only for the main program, which may be
+    # ET_EXEC or a PIE (ET_DYN). ld refuses to put one in a shared library,
+    # so reading it whenever it is present loses nothing.
+    arrays = [
+        _sized_table(dyn, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, None, 8, "DT_INIT_ARRAY"),
+        _sized_table(dyn, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, None, 8,
+                     "DT_PREINIT_ARRAY"),
+    ]
     slots = {}
-    for table in filter(None, arrays):
+    for table in arrays:
+        if not table or not table[1]:
+            continue
         raw = elf.vread(*table, "initializer array")
         for i, (value,) in enumerate(struct.iter_unpack("<Q", raw)):
             slots[table[0] + 8 * i] = value
@@ -480,10 +529,11 @@ def _dynamic_targets(elf, dyn):
             rela_tables.append(plt)
     symbols = None
     if DT_SYMTAB in dyn:
-        if dyn.get(DT_SYMENT) != SYM_SIZE:
-            raise ValueError(f"DT_SYMENT {dyn.get(DT_SYMENT)} is not {SYM_SIZE}")
+        if DT_SYMENT not in dyn:
+            raise ValueError("DT_SYMTAB given without DT_SYMENT")
         symbols = _Symbols(lambda i: elf.vread(dyn[DT_SYMTAB] + i * SYM_SIZE,
-                                               SYM_SIZE, "dynamic symbol"))
+                                               SYM_SIZE, "dynamic symbol"),
+                           _dynamic_symbol_count(elf, dyn))
     relocated = set()
     targets = [dyn[DT_INIT]] if dyn.get(DT_INIT) else []
     for table in filter(None, rela_tables):
@@ -507,6 +557,9 @@ def _static_targets(elf):
         raise ValueError("ET_DYN binary has no PT_DYNAMIC segment")
     if not elf.sections:
         raise ValueError("static executable has no section headers")
+    if elf.names is None:
+        raise ValueError("static executable has no section name table (e_shstrndx "
+                         "is SHN_UNDEF)")
     names = (".init_array", ".preinit_array")
     slots = {}
     targets = []
@@ -557,11 +610,9 @@ def _static_targets(elf):
                                  f"{symtab['sh_entsize']}")
 
             def entry(i, symtab=symtab):
-                if (i + 1) * SYM_SIZE > symtab["sh_size"]:
-                    raise ValueError(f"symbol index {i} is out of range")
                 return elf.read(symtab["sh_offset"] + i * SYM_SIZE, SYM_SIZE, "symbol")
 
-            symbols = _Symbols(entry)
+            symbols = _Symbols(entry, symtab["sh_size"] // SYM_SIZE)
         targets += _relocation_targets(struct.iter_unpack(RELA_FMT, raw), symbols,
                                        slots, relocated)
     return targets, slots, relocated

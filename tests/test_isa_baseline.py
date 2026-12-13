@@ -237,15 +237,16 @@ def section_headers(sections, data_offset, shstrndx_override=None):
     return bytes(body), shdrs, shstrndx
 
 
-def pack_ehdr(e_type, phoff, phnum, shoff, shnum, shstrndx, machine=62):
+def pack_ehdr(e_type, phoff, phnum, shoff, shnum, shstrndx, machine=62, ehsize=64):
     e_ident = b"\x7fELF" + bytes([2, 1, 1]) + b"\x00" * 9
     return struct.pack(
-        "<16sHHIQQQIHHHHHH", e_ident, e_type, machine, 1, 0, phoff, shoff, 0, 64,
+        "<16sHHIQQQIHHHHHH", e_ident, e_type, machine, 1, 0, phoff, shoff, 0, ehsize,
         56 if phnum else 0, phnum, 64, shnum, shstrndx,
     )
 
 
-def build_elf64(sections, e_type=2, machine=62, shstrndx=None, extended=False):
+def build_elf64(sections, e_type=2, machine=62, shstrndx=None, extended=False,
+                ehsize=64):
     """A static ELF64 binary (no program headers) holding the given sections.
 
     With extended=True, e_shnum is 0 and e_shstrndx is SHN_XINDEX, and the
@@ -257,23 +258,28 @@ def build_elf64(sections, e_type=2, machine=62, shstrndx=None, extended=False):
     if extended:
         shdrs[0] = (0, 0, 0, 0, 0, shnum, real_shstrndx, 0, 0, 0)
         shnum, e_shstrndx = 0, check.SHN_XINDEX
-    ehdr = pack_ehdr(e_type, 0, 0, shoff, shnum, e_shstrndx, machine)
+    ehdr = pack_ehdr(e_type, 0, 0, shoff, shnum, e_shstrndx, machine, ehsize)
     return ehdr + body + b"".join(struct.pack("<IIQQQQIIQQ", *s) for s in shdrs)
 
 
+PT_INTERP = 3
+DT_FLAGS_1, DF_1_PIE = 0x6FFFFFFB, 0x08000000  # elf.h
 BASE = 0x10000  # link-time address of file offset 0, so vaddrs differ from offsets
 
 
-def build_dynamic_elf(blobs, dynamic, sections=(), e_type=3, load_filesz=None):
+def build_dynamic_elf(blobs, dynamic, sections=(), e_type=3, load_filesz=None,
+                      shstrndx=None, interp=None):
     """A dynamically linked ELF64 binary: one PT_LOAD mapping the whole file
-    at BASE and a PT_DYNAMIC segment.
+    at BASE and a PT_DYNAMIC segment, plus a PT_INTERP segment over the blob
+    named interp if given.
 
     blobs is a list of (name, make) where make(addr) returns the bytes of
     that blob given the vaddr of every blob; the size must not depend on
     addr. dynamic(addr) returns (tag, value) pairs; DT_NULL is appended.
     Sections refer to blobs by name with "blob" and become section headers.
     """
-    phoff, header = 64, 64 + 2 * 56
+    phnum = 3 if interp else 2
+    phoff, header = 64, 64 + phnum * 56
     sizes = {}
     dummy = {name: 0 for name, _ in blobs}
     dummy["_DYNAMIC"] = 0
@@ -302,7 +308,7 @@ def build_dynamic_elf(blobs, dynamic, sections=(), e_type=3, load_filesz=None):
              sh_size=sizes[s["blob"]], sh_flags=s.get("sh_flags", check.SHF_ALLOC))
         for s in sections
     ]
-    body, shdrs, shstrndx = section_headers(shdr_sections, cursor)
+    body, shdrs, shstrndx = section_headers(shdr_sections, cursor, shstrndx)
     shoff = cursor + len(body)
     total = shoff + len(shdrs) * 64
     filesz = cursor if load_filesz is None else load_filesz
@@ -311,7 +317,10 @@ def build_dynamic_elf(blobs, dynamic, sections=(), e_type=3, load_filesz=None):
         + struct.pack("<IIQQQQQQ", check.PT_DYNAMIC, 6, offsets["_DYNAMIC"],
                       addr["_DYNAMIC"], addr["_DYNAMIC"], ndyn * 16, ndyn * 16, 8)
     )
-    image[0:64] = pack_ehdr(e_type, phoff, 2, shoff, len(shdrs), shstrndx)
+    if interp:
+        phdrs += struct.pack("<IIQQQQQQ", PT_INTERP, 4, offsets[interp], addr[interp],
+                             addr[interp], sizes[interp], sizes[interp], 1)
+    image[0:64] = pack_ehdr(e_type, phoff, phnum, shoff, len(shdrs), shstrndx)
     image[64:header] = phdrs
     image += body + b"".join(struct.pack("<IIQQQQIIQQ", *s) for s in shdrs)
     assert len(image) == total
@@ -338,6 +347,7 @@ def rela_table(dt_rela, dt_relasz=check.DT_RELASZ, entsize=24):
 # Addresses in the linker map that _run_cli_with_map writes: 0x1000-0x1200 is
 # baseline code and 0x2000-0x2100 comes from an AVX2 object.
 CLEAN, AVX2 = 0x1040, 0x2010
+R_X86_64_PC32 = 2
 LEAK_MESSAGE = "1 load-time initializers or IFUNC resolvers point into the AVX2 objects"
 
 
@@ -403,18 +413,21 @@ class LoadTimeTargetsTest(unittest.TestCase):
 
     # Dynamically linked binaries, read through PT_DYNAMIC.
 
-    def relative_dso(self, name, target, e_type=3, init_tags=None):
+    def relative_dso(self, name, target, e_type=3, init_tags=None, pie=False, **kwargs):
         blobs = [
             ("init", qwords(0)),
             ("rela", lambda a: pack_rela(a["init"], 0, check.R_X86_64_RELATIVE, target)),
+            ("interp", lambda a: b"/lib64/ld-linux-x86-64.so.2\x00"),
         ]
 
         def dynamic(a):
             tags = init_tags or (check.DT_INIT_ARRAY, check.DT_INIT_ARRAYSZ)
-            return [(tags[0], a["init"]), (tags[1], 8)] + rela_table(
+            flags = [(DT_FLAGS_1, DF_1_PIE)] if pie else []
+            return [(tags[0], a["init"]), (tags[1], 8)] + flags + rela_table(
                 (check.DT_RELA, a["rela"], 24))
 
-        return self.dynamic_elf(name, blobs, dynamic, e_type=e_type)
+        return self.dynamic_elf(name, blobs, dynamic, e_type=e_type,
+                                interp="interp" if pie else None, **kwargs)
 
     def test_dynamic_relative_clean_and_leak(self):
         self.assert_clean(self.relative_dso("clean.so", CLEAN), [CLEAN])
@@ -425,11 +438,30 @@ class LoadTimeTargetsTest(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn(LEAK_MESSAGE, res.stdout)
 
-    def test_preinit_array_counts_only_for_executables(self):
+    def test_preinit_array_counts_for_every_main_program(self):
         tags = (check.DT_PREINIT_ARRAY, check.DT_PREINIT_ARRAYSZ)
         self.assert_leak(self.relative_dso("exe", AVX2, e_type=2, init_tags=tags), [AVX2])
-        # glibc never runs DT_PREINIT_ARRAY of a shared object.
-        self.assert_clean(self.relative_dso("lib.so", AVX2, e_type=3, init_tags=tags), [])
+        # A PIE is ET_DYN, with PT_INTERP and DF_1_PIE; ld.so runs its
+        # DT_PREINIT_ARRAY like an ET_EXEC's.
+        self.assert_leak(self.relative_dso("pie", AVX2, init_tags=tags, pie=True), [AVX2])
+        # ld refuses DT_PREINIT_ARRAY in a shared library, so any ET_DYN that
+        # has one is read the same way rather than guessed to be a library.
+        self.assert_leak(self.relative_dso("lib.so", AVX2, init_tags=tags), [AVX2])
+
+    def test_empty_preinit_array_is_not_read(self):
+        path = self.dynamic_elf(
+            "empty", [("pad", qwords(0))],
+            lambda a: [(check.DT_PREINIT_ARRAY, BASE + (1 << 30)),
+                       (check.DT_PREINIT_ARRAYSZ, 0)], e_type=2)
+        self.assert_clean(path, [])
+
+    def test_dynamic_without_section_name_table(self):
+        # e_shstrndx is SHN_UNDEF: ld.so never reads section names, so the
+        # binary is still checked through PT_DYNAMIC.
+        dynsym = [{"name": ".dynsym", "sh_type": check.SHT_DYNSYM, "blob": "init",
+                   "sh_entsize": 24}]
+        path = self.relative_dso("noshstr.so", AVX2, sections=dynsym, shstrndx=0)
+        self.assert_leak(path, [AVX2])
 
     def renamed_dso(self, name, renamed_in_dt_init_array):
         # Two SHT_INIT_ARRAY sections whose relocated slots point into AVX2
@@ -481,24 +513,40 @@ class LoadTimeTargetsTest(unittest.TestCase):
         )
         self.assert_clean(path, [CLEAN])
 
-    def symbol_dso(self, name, symbols, relas, jmprel=()):
+    def symbol_dso(self, name, symbols, relas, jmprel=(), bound=None, relaent=24,
+                   shstrndx=None):
+        """bound picks how the size of the dynamic symbol table is known:
+        "section" (a SHT_DYNSYM section), "hash" (DT_HASH) or None. With no
+        relas, DT_RELA is left out and DT_RELAENT is relaent."""
+        hash_words = struct.pack("<4I", 1, len(symbols), 0, 0) + bytes(4 * len(symbols))
         blobs = [
             ("init", qwords(0, 0)),
             ("dynsym", lambda a: b"".join(symbols)),
             ("rela", lambda a: b"".join(r(a) for r in relas)),
             ("plt", lambda a: b"".join(r(a) for r in jmprel)),
+            ("hash", lambda a: hash_words),
         ]
+        sections = []
+        if bound == "section":
+            sections = [{"name": ".dynsym", "sh_type": check.SHT_DYNSYM,
+                         "blob": "dynsym", "sh_entsize": 24}]
 
         def dynamic(a):
             tags = [(check.DT_INIT_ARRAY, a["init"]), (check.DT_INIT_ARRAYSZ, 16),
                     (check.DT_SYMTAB, a["dynsym"]), (check.DT_SYMENT, 24)]
-            tags += rela_table((check.DT_RELA, a["rela"], 24 * len(relas)))
+            if relas:
+                tags += rela_table((check.DT_RELA, a["rela"], 24 * len(relas)))
+            else:
+                tags.append((check.DT_RELAENT, relaent))
+            if bound == "hash":
+                tags.append((check.DT_HASH, a["hash"]))
             if jmprel:
                 tags += [(check.DT_JMPREL, a["plt"]), (check.DT_PLTRELSZ, 24 * len(jmprel)),
                          (check.DT_PLTREL, check.DT_RELA)]
             return tags
 
-        return self.dynamic_elf(name, blobs, dynamic)
+        return self.dynamic_elf(name, blobs, dynamic, sections=sections,
+                                shstrndx=shstrndx)
 
     def test_dynamic_r_x86_64_64_resolves_defined_and_skips_imports(self):
         symbols = [pack_sym(0, st_shndx=0), pack_sym(0x2000), pack_sym(0x2050, st_shndx=0)]
@@ -519,6 +567,61 @@ class LoadTimeTargetsTest(unittest.TestCase):
         jmprel = [lambda a: pack_rela(BASE + 0x8000, 0, check.R_X86_64_IRELATIVE, AVX2)]
         self.assert_leak(
             self.symbol_dso("irel.so", symbols[:1], [], jmprel=jmprel), [AVX2])
+
+    def test_ifunc_resolver_behind_any_symbol_relocation(self):
+        ifunc = 0x10 | check.STT_GNU_IFUNC
+        symbols = [pack_sym(0, st_shndx=0), pack_sym(AVX2, st_info=ifunc)]
+        # R_X86_64_PC32 in DT_RELA (text relocation against a local IFUNC)
+        # and R_X86_64_JUMP_SLOT in DT_JMPREL both bind the IFUNC.
+        relas = [lambda a: pack_rela(BASE + 0x8000, 1, R_X86_64_PC32, 0)]
+        self.assert_leak(self.symbol_dso("pc32.so", symbols, relas), [AVX2])
+        jmprel = [lambda a: pack_rela(BASE + 0x8000, 1, check.R_X86_64_JUMP_SLOT, 0)]
+        self.assert_leak(self.symbol_dso("jslot.so", symbols, [], jmprel=jmprel), [AVX2])
+        # An IFUNC-bound initializer slot holds what the resolver returns,
+        # which cannot be known here; the resolver itself is the target.
+        relas = [lambda a: pack_rela(a["init"], 1, check.R_X86_64_64, 0)]
+        self.assert_leak(self.symbol_dso("slot.so", symbols, relas), [AVX2])
+
+    def test_dynamic_symbol_index_is_bounded(self):
+        symbols = [pack_sym(0, st_shndx=0), pack_sym(CLEAN)]
+        # The rela blob follows dynsym, so an unbounded index 2 would read
+        # the relocation itself as a symbol.
+        for bound in ("section", "hash"):
+            with self.subTest(bound=bound):
+                ok = [lambda a: pack_rela(a["init"], 1, check.R_X86_64_64, 0)]
+                self.assert_clean(
+                    self.symbol_dso(f"ok-{bound}.so", symbols, ok, bound=bound), [CLEAN])
+                bad = [lambda a: pack_rela(a["init"], 2, check.R_X86_64_64, 0)]
+                self.assert_malformed(
+                    self.symbol_dso(f"bad-{bound}.so", symbols, bad, bound=bound),
+                    "symbol index 2 is out of range for a 2-entry")
+        # The SHT_DYNSYM bound needs no section names.
+        ok = [lambda a: pack_rela(a["init"], 1, check.R_X86_64_64, 0)]
+        self.assert_clean(self.symbol_dso("ok-noname.so", symbols, ok, bound="section",
+                                          shstrndx=0), [CLEAN])
+        bad = [lambda a: pack_rela(a["init"], 2, check.R_X86_64_64, 0)]
+        self.assert_malformed(
+            self.symbol_dso("bad-noname.so", symbols, bad, bound="section", shstrndx=0),
+            "symbol index 2 is out of range")
+        # Neither: only the end of the PT_LOAD bounds the read.
+        far = [lambda a: pack_rela(a["init"], 1 << 20, check.R_X86_64_64, 0)]
+        self.assert_malformed(self.symbol_dso("far.so", symbols, far), "PT_LOAD")
+
+    def test_symbol_zero_resolves_to_this_module(self):
+        # glibc resolves STN_UNDEF to the module itself with value 0, so an
+        # R_X86_64_64 slot holds base + addend; outside a slot it is ignored.
+        symbols = [pack_sym(0, st_shndx=0)]
+        relas = [lambda a: pack_rela(a["init"], 0, check.R_X86_64_64, AVX2),
+                 lambda a: pack_rela(BASE + 0x8000, 0, check.R_X86_64_GLOB_DAT, 0)]
+        self.assert_leak(self.symbol_dso("sym0.so", symbols, relas), [AVX2])
+
+    def test_relaent_is_checked_without_dt_rela(self):
+        symbols = [pack_sym(0, st_shndx=0)]
+        jmprel = [lambda a: pack_rela(BASE + 0x8000, 0, check.R_X86_64_IRELATIVE, CLEAN)]
+        self.assert_clean(self.symbol_dso("plt.so", symbols, [], jmprel=jmprel), [CLEAN])
+        self.assert_malformed(
+            self.symbol_dso("relaent.so", symbols, [], jmprel=jmprel, relaent=16),
+            "entry size 16, not 24")
 
     def test_irelative_in_initializer_slot(self):
         symbols = [pack_sym(0, st_shndx=0)]
@@ -619,6 +722,15 @@ class LoadTimeTargetsTest(unittest.TestCase):
         self.assert_malformed(self.write("junk", b"not an elf binary at all"),
                               "lies outside|not an ELF")
         self.assert_malformed(self.write("junk64", b"\0" * 64), "not an ELF")
+
+    def test_header_size(self):
+        self.assert_malformed(self.static_elf("ehsize", [], ehsize=52), "e_ehsize 52")
+
+    def test_static_needs_section_names(self):
+        init = {"name": ".init_array", "sh_type": check.SHT_INIT_ARRAY,
+                "data": struct.pack("<Q", AVX2)}
+        self.assert_malformed(self.static_elf("noshstr", [init], shstrndx=0),
+                              "no section name table")
 
     def test_wrong_machine(self):
         self.assert_malformed(self.static_elf("arm", [], machine=183), "x86-64")
