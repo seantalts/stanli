@@ -57,6 +57,7 @@ EXPORTS
   stanli_model_free
   stanli_n_unconstrained
   stanli_unconstrain_inits
+  stanli_unconstrain_inits_partial
   stanli_grad
   stanli_grad_err
   stanli_hessian

@@ -1194,3 +1194,123 @@ test_that("summary() and stanli_diagnose() exclude saved warmup draws", {
     expect_identical(diag_with_w, diag_no_w)
   }
 })
+
+test_that("partial unconstrain skips transformed parameters/gq and preserves wa_rng and .Random.seed", {
+  skip_without_runtime()
+  code_reject_tp <- "
+    parameters { real a; real<lower=0> b; real<lower=a> c; }
+    transformed parameters {
+      real check_tp = a;
+      reject(\"transformed parameters must not run during partial init\");
+    }
+    model { a ~ std_normal(); b ~ exponential(1); c ~ normal(a, 1); }
+    generated quantities { real g = normal_rng(0, 1); }"
+  m <- stanli_model(code = code_reject_tp, seed = 99)
+
+  # Preserve .Random.seed when seed is given
+  set.seed(12345)
+  seed_before <- .Random.seed
+  drawn <- local({ set.seed(7); stats::runif(3, -2, 2) })
+  set.seed(12345)
+  c_val <- drawn[1L] + exp(0.5)
+  got <- unconstrain(m, list(c = c_val), partial = TRUE, seed = 7)
+  expect_identical(.Random.seed, seed_before)
+  expect_equal(got, c(drawn[1L], drawn[2L], 0.5))
+
+  # Supplying c below omitted a (drawn[1L]) must be rejected
+  expect_error(
+    unconstrain(m, list(c = drawn[1L] - 0.1), partial = TRUE, seed = 7),
+    "c"
+  )
+
+  # Verify wa_rng is not mutated by partial unconstrain
+  code_gq <- "
+    parameters { real a; real<lower=0> b; }
+    model { a ~ std_normal(); b ~ exponential(1); }
+    generated quantities { real g = normal_rng(0, 1); }"
+  m1 <- stanli_model(code = code_gq, seed = 55)
+  m2 <- stanli_model(code = code_gq, seed = 55)
+  q <- unconstrain(m1, list(a = 0.25), partial = TRUE, seed = 13)
+  w1 <- .Call("stanli_r_write_array", m1$ptr, q)
+  w2 <- .Call("stanli_r_write_array", m2$ptr, q)
+  expect_identical(w1, w2)
+})
+
+test_that("partial unconstrain handles arrays of tuples with downstream parameter-dependent bounds", {
+  skip_without_runtime()
+  code <- "
+    parameters {
+      tuple(real, real<lower=0>) t;
+      array[2] tuple(real, vector<lower=0>[2]) at;
+      real<lower=at[2].1> after_at;
+    }
+    model {
+      t.1 ~ std_normal(); t.2 ~ exponential(1);
+      for (i in 1:2) { at[i].1 ~ std_normal(); at[i].2 ~ exponential(1); }
+      after_at ~ normal(at[2].1, 1);
+    }"
+  m <- stanli_model(code = code)
+  drawn <- local({ set.seed(19); stats::runif(9, -2, 2) })
+  after_val <- drawn[6L] + exp(0.4)
+  got <- unconstrain(m, list(after_at = after_val), partial = TRUE, seed = 19)
+  expect_equal(got[1:8], drawn[1:8])
+  expect_equal(got[9L], 0.4)
+  expect_error(
+    unconstrain(m, list(after_at = drawn[6L] - 0.5), partial = TRUE, seed = 19),
+    "after_at"
+  )
+})
+
+test_that("partial unconstrain preserves full-init fast path and enforces whole-tuple R lists", {
+  skip_without_runtime()
+  code <- "
+    parameters {
+      real a;
+      tuple(real, tuple(real, real<lower=0>)) nt;
+    }
+    model {
+      a ~ std_normal();
+      nt.1 ~ std_normal();
+      nt.2.1 ~ std_normal();
+      nt.2.2 ~ exponential(1);
+    }"
+  m <- stanli_model(code = code)
+  full_val <- list(a = 0.25, nt = list("1" = -0.5, "2" = list("1" = 1.25, "2" = 2)))
+  want <- c(0.25, -0.5, 1.25, log(2))
+
+  # Complete list with partial = TRUE skips RNG draw (does not advance .Random.seed
+  # and does not fail on unused seed = NA).
+  set.seed(42)
+  seed_before <- .Random.seed
+  expect_equal(unconstrain(m, full_val, partial = TRUE), want)
+  expect_identical(.Random.seed, seed_before)
+  expect_equal(unconstrain(m, full_val, partial = TRUE, seed = NA), want)
+
+  # Whole-tuple omission draws nt from fallback_q; incomplete tuple list is rejected.
+  drawn <- local({ set.seed(31); stats::runif(4, -2, 2) })
+  expect_equal(unconstrain(m, list(a = 0.25), partial = TRUE, seed = 31),
+               c(0.25, drawn[-1L]))
+  expect_error(
+    unconstrain(m, list(a = 0.25, nt = list("1" = -0.5)), partial = TRUE, seed = 31),
+    "tuple with 2 elements"
+  )
+})
+
+test_that("partial unconstrain treats omitted zero-size parameters as complete", {
+  skip_without_runtime()
+  m <- stanli_model(code = "
+    parameters { real x; vector[0] z; }
+    model { x ~ std_normal(); }")
+  set.seed(101)
+  seed_before <- .Random.seed
+  expect_equal(unconstrain(m, list(x = 1.25), partial = TRUE), 1.25)
+  expect_identical(.Random.seed, seed_before)
+  expect_equal(unconstrain(m, list(x = 1.25), partial = TRUE, seed = NA), 1.25)
+  hopeless <- stanli_model(code = "
+    parameters { real x; vector[0] z; }
+    model { reject(\"always\"); }")
+  expect_error(
+    stanli:::rstan_init(hopeless, list(x = 1.25), chains = 1, seed = 1),
+    "No usable starting values in 1 attempt"
+  )
+})

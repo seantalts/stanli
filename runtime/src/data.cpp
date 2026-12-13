@@ -443,4 +443,16 @@ void unconstrain_inits_json(const CompiledModel& cm, const char* json,
                     out);
 }
 
+void unconstrain_inits_partial_json(const CompiledModel& cm, const char* json,
+                                    const double* fallback_q,
+                                    size_t fallback_len, double* out,
+                                    size_t out_len) {
+  const DataMap supplied = DataMap::from_json(json == nullptr ? "{}" : json);
+  unconstrain_inits_partial(
+      cm,
+      std::map<std::string, DataMap::Entry>(supplied.entries().begin(),
+                                            supplied.entries().end()),
+      fallback_q, fallback_len, out, out_len);
+}
+
 }  // namespace stanli

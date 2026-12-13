@@ -605,7 +605,8 @@ parameter_names <- function(model, scalars = FALSE) {
 #' @param partial `TRUE` allows `values` to leave parameters out. Each one
 #'   left out starts where Stan would start it: at the constrained image of a
 #'   point drawn uniformly in `(-init_radius, init_radius)` on the
-#'   unconstrained scale. Only for a list, not a JSON string.
+#'   unconstrained scale. Only for a list, not a JSON string. A tuple parameter
+#'   is either omitted as a whole or supplied with all of its elements.
 #' @param init_radius Radius of that draw.
 #' @param seed Seed for that draw. `NULL` uses, and advances, R's random
 #'   stream; a number leaves the stream untouched.
@@ -626,9 +627,24 @@ unconstrain <- function(model, values, partial = FALSE, init_radius = 2,
     values <- values[names(values) %in% parameter_names(model)]
   }
   declarations <- if (is.list(values)) parameter_declarations(model)
-  if (partial && is.list(values))
-    values <- complete_partial_inits(model, values, init_radius, seed,
-                                     natural = !is.null(declarations))
+  if (partial && is.list(values)) {
+    check_start_names(values)
+    check_number(init_radius, "init_radius", min = 0,
+                 msg = "init_radius must be finite and nonnegative")
+    if (!all(required_parameter_names(model) %in% names(values))) {
+      fallback_q <- if (is.null(seed)) {
+        stats::runif(model$n_unconstrained, -init_radius, init_radius)
+      } else {
+        preserve_random_seed({
+          set.seed(seed)
+          stats::runif(model$n_unconstrained, -init_radius, init_radius)
+        })
+      }
+      json <- data_to_json(values, declarations)
+      return(.Call("stanli_r_unconstrain_inits_partial", model$ptr, json,
+                   fallback_q))
+    }
+  }
   json <- if (is.character(values) && length(values) == 1) {
     values
   } else {
@@ -654,6 +670,15 @@ parameter_declarations <- function(model) {
 # unconstrained coordinate uniformly in (-init_radius, init_radius), map that
 # point to the constrained scale, and keep its values for the parameters that
 # were not given. The result names every parameter with elements.
+# Declared parameter names that have at least one element (zero-size parameters
+# need no starting value and do not make a list partial).
+required_parameter_names <- function(model) {
+  vars <- runtime_variables(model$ptr, parameters = TRUE)
+  nonzero <- vapply(vars, function(d) length(d) == 0L || prod(d) > 0,
+                    logical(1))
+  unique(variable_base(names(vars)[nonzero]))
+}
+
 check_start_names <- function(values) {
   if (length(values) && (is.null(names(values)) || anyNA(names(values)) ||
       any(!nzchar(names(values))) || anyDuplicated(names(values))))
@@ -701,50 +726,87 @@ tuple_init_value <- function(slots, natural = FALSE) {
   build(seq_along(slots), 1L)
 }
 
-complete_partial_inits <- function(model, values, init_radius, seed,
-                                   natural = FALSE) {
-  check_start_names(values)
-  check_number(init_radius, "init_radius", min = 0,
-               msg = "init_radius must be finite and nonnegative")
-  variables <- runtime_variables(model$ptr, parameters = TRUE)
-  columns <- variable_columns(variables)
-  if (all(variable_base(names(variables)) %in% names(values))) return(values)
-  if (!identical(columns, utils::head(model$columns, length(columns))))
-    stop("this model's outputs do not begin with its parameters; partial ",
-         "starting values are unavailable", call. = FALSE)
-  point <- if (is.null(seed)) {
-    stats::runif(model$n_unconstrained, -init_radius, init_radius)
+# The seed for the random parameters that chain `chain`'s init leaves out:
+# seed + chain (plus an attempt stride when retrying), wrapped onto
+# 0..integer.max so that every seed in that range maps to a distinct value and
+# none overflows.
+init_draw_seed <- function(seed, chain, attempt = 1L)
+  as.integer((as.double(seed) + chain + 1000003 * (attempt - 1)) %%
+               (as.double(.Machine$integer.max) + 1))
+
+# Resolve constrained starting values (single list, per-chain list, or
+# function(chain_id)) into a chains x n_unconstrained matrix. When `retry` is
+# TRUE (rstan's contract), each chain verifies that log_prob and grad are
+# finite and redraws omitted parameters up to `max_attempts` times.
+resolve_constrained_inits <- function(
+    model, init, chains, seed, init_radius = 2, chain_id = 1L,
+    retry = FALSE, max_attempts = 100L, allow_empty_unnamed = FALSE,
+    per_chain_msg = "init must supply one named list per chain",
+    list_msg = "init must supply a named list of parameters") {
+  n <- as.integer(model$n_unconstrained)
+  ids <- as.integer(chain_id) + (seq_len(chains) - 1L)
+  if (is.function(init)) {
+    takes_id <- "chain_id" %in% names(formals(init))
+    supply <- function(k) if (takes_id) init(chain_id = ids[k]) else init()
   } else {
-    preserve_random_seed({
-      set.seed(seed)
-      stats::runif(model$n_unconstrained, -init_radius, init_radius)
-    })
+    per_chain <- is.list(init) && is.null(names(init)) &&
+      (!allow_empty_unnamed ||
+         (length(init) > 0L && all(vapply(init, is.list, logical(1)))))
+    if (per_chain) {
+      if (length(init) != chains || !all(vapply(init, is.list, logical(1))))
+        stop(per_chain_msg, call. = FALSE)
+      supply <- function(k) init[[k]]
+    } else {
+      supply <- function(k) init
+    }
   }
-  drawn <- utils::head(.Call("stanli_r_write_array", model$ptr, point),
-                       length(columns))
-  declared <- column_variables(variables)
-  filled <- split(drawn, factor(declared, levels = names(variables)))
-  # Each drawn value in its declared shape. A zero-size parameter has no
-  # drawn values, so it is left out, but a zero-size part of a tuple is kept
-  # as an empty value, since the tuple needs every part.
-  filled <- Map(function(value, dims, name) {
-    if (length(dims) && prod(dims) == 0) {
-      if (variable_base(name) == name) NULL
-      else array(numeric(0), dim = dims)
-    } else if (length(dims)) array(value, dim = dims) else value
-  }, filled, variables, names(variables))
-  filled <- filled[!vapply(filled, is.null, logical(1))]
-  bases <- variable_base(names(filled))
-  filled <- lapply(stats::setNames(nm = unique(bases)), function(base) {
-    slots <- filled[bases == base]
-    if (identical(names(slots), base)) slots[[1L]] else
-      tuple_init_value(slots, natural)
-  })
-  filled[intersect(names(values), names(filled))] <-
-    values[intersect(names(values), names(filled))]
-  # names that are not parameters are passed on for the usual error or, for
-  # transformed parameters and generated quantities, the usual silence
-  c(filled, values[setdiff(names(values), names(filled))])
+  declared <- if (retry) required_parameter_names(model)
+  starts <- matrix(0, nrow = chains, ncol = n)
+  for (k in seq_len(chains)) {
+    values <- supply(k)
+    nm <- names(values)
+    bad_names <- if (allow_empty_unnamed) {
+      !is.list(values) ||
+        (length(values) > 0L &&
+           (is.null(nm) || anyNA(nm) || any(!nzchar(nm)) || anyDuplicated(nm)))
+    } else {
+      !is.list(values) || is.null(nm) || anyNA(nm) || any(!nzchar(nm)) ||
+        anyDuplicated(nm)
+    }
+    if (bad_names) stop(list_msg, call. = FALSE)
+    if (!retry) {
+      starts[k, ] <- unconstrain(
+        model, values, partial = TRUE, init_radius = init_radius,
+        seed = init_draw_seed(seed, k), ignore_unknown = TRUE)
+    } else {
+      complete <- all(declared %in% nm)
+      attempts <- if (complete || init_radius == 0) 1L else max_attempts
+      reason <- NULL
+      chosen <- NULL
+      for (attempt in seq_len(attempts)) {
+        draw_seed <- init_draw_seed(seed, k, attempt)
+        outcome <- tryCatch({
+          q <- unconstrain(model, values, partial = TRUE,
+                           init_radius = init_radius, seed = draw_seed,
+                           ignore_unknown = TRUE)
+          val <- log_prob_grad(model, q)
+          if (is.finite(val$lp) && all(is.finite(val$grad))) q else
+            "the log density or its gradient is not finite"
+        }, error = function(e) conditionMessage(e))
+        if (is.numeric(outcome)) {
+          chosen <- outcome
+          break
+        }
+        reason <- outcome
+      }
+      if (is.null(chosen))
+        stop("No usable starting values in ", attempts, " attempt",
+             if (attempts != 1L) "s", " for chain ", k, ": ", reason,
+             call. = FALSE)
+      starts[k, ] <- chosen
+    }
+  }
+  starts
 }
 
 #' Sample a model with NUTS

@@ -198,6 +198,7 @@ MirInterp::Value* MirInterp::find(const std::string& n) {
 }
 
 const MirInterp::Value* MirInterp::lookup(const std::string& n) const {
+  if (hooks_.on_var_read) hooks_.on_var_read(n);
   auto it = env_.find(n);
   if (it != env_.end()) return &it->second;
   if (parent_ == nullptr) return nullptr;
@@ -1896,7 +1897,9 @@ MirInterp::Value MirInterp::call_map_rect(const mir::Expr& e) {
 
 MirInterp MirInterp::function_scope(bool propto) {
   if (udf_depth_ > 64) fail("UDF recursion too deep");
-  MirInterp sub(funs_, where_, hooks_);
+  MirHooks sub_hooks = hooks_;
+  sub_hooks.on_var_read = nullptr;
+  MirInterp sub(funs_, where_, std::move(sub_hooks));
   sub.native_extrema_ = native_extrema_;
   sub.target_sink_ = target_sink_;
   sub.jacobian_sink_ = jacobian_sink_;

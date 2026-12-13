@@ -3480,6 +3480,550 @@ void expect_init_shapes_follow_cmdstan() {
   stanli_model_free(model);
 }
 
+void expect_unconstrain_inits_partial() {
+  char err[8192]{};
+
+  // 1. Model whose transformed parameters ALWAYS reject and whose generated
+  // quantities advance wa_rng. Partial unconstrain must NOT execute either
+  // block and must NOT advance wa_rng.
+  {
+    const char* code =
+        "parameters { real a; real<lower=0> b; real<lower=a> c; }\n"
+        "transformed parameters {\n"
+        "  real bad = a;\n"
+        "  reject(\"transformed parameters must not run during partial "
+        "init\");\n"
+        "}\n"
+        "model { a ~ std_normal(); b ~ exponential(1); c ~ normal(a, 1); }\n"
+        "generated quantities { real g = normal_rng(0, 1); }\n";
+    stanli_model* m = from_stan(code);
+    if (m != nullptr) {
+      const size_t n = (size_t)stanli_n_unconstrained(m);
+      const std::vector<double> fb = {1.25, -0.5, 0.3};
+      std::vector<double> out(n, 0.0);
+      stanli_wa_seed_chain(m, 42, 1);
+      const double c_val = 1.25 + std::exp(0.4);
+      char json_buf[128];
+      std::snprintf(json_buf, sizeof json_buf, "{\"c\": %.17g}", c_val);
+      const std::string json = json_buf;
+      if (stanli_unconstrain_inits_partial(m, json.c_str(), fb.data(),
+                                           fb.size(), out.data(), out.size(),
+                                           err, sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL partial unconstrain with rejecting tp: %s\n", err);
+      } else {
+        if (out[0] != fb[0] || out[1] != fb[1] ||
+            std::abs(out[2] - 0.4) > 1e-9) {
+          ++failures;
+          std::printf(
+              "FAIL partial unconstrain values: got [%.17g, %.17g, %.17g]\n",
+              out[0], out[1], out[2]);
+        }
+      }
+
+      if (stanli_unconstrain_inits_partial(
+              m, "{}", fb.data(), n - 1, out.data(), n, err, sizeof err) == 0) {
+        ++failures;
+        std::printf("FAIL partial unconstrain accepted short fallback_len\n");
+      }
+      if (stanli_unconstrain_inits_partial(m, "{}", fb.data(), n, out.data(),
+                                           n - 1, err, sizeof err) == 0) {
+        ++failures;
+        std::printf("FAIL partial unconstrain accepted short out_len\n");
+      }
+      if (stanli_unconstrain_inits_partial(m, R"({"b": -1.0})", fb.data(), n,
+                                           out.data(), n, err,
+                                           sizeof err) == 0) {
+        ++failures;
+        std::printf("FAIL partial unconstrain accepted invalid b=-1\n");
+      }
+      if (stanli_unconstrain_inits_partial(m, R"({"c": 0.5})", fb.data(), n,
+                                           out.data(), n, err,
+                                           sizeof err) == 0) {
+        ++failures;
+        std::printf("FAIL partial unconstrain accepted c < omitted a\n");
+      }
+      stanli_model_free(m);
+    }
+  }
+
+  // 2. Verify wa_rng is untouched by stanli_unconstrain_inits_partial.
+  {
+    const char* code =
+        "parameters { real a; real<lower=0> b; }\n"
+        "model { a ~ std_normal(); b ~ exponential(1); }\n"
+        "generated quantities { real g = normal_rng(0, 1); }\n";
+    stanli_model* m1 = from_stan(code);
+    stanli_model* m2 = from_stan(code);
+    if (m1 != nullptr && m2 != nullptr) {
+      stanli_wa_seed_chain(m1, 777, 1);
+      stanli_wa_seed_chain(m2, 777, 1);
+      const std::vector<double> fb = {0.2, -0.3};
+      std::vector<double> out(2, 0.0);
+      if (stanli_unconstrain_inits_partial(m1, R"({"a": 1.5})", fb.data(), 2,
+                                           out.data(), 2, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL wa_rng test partial unconstrain: %s\n", err);
+      }
+      const int64_t ncols = stanli_wa_n_columns(m1);
+      std::vector<double> r1((size_t)ncols), r2((size_t)ncols);
+      const int rc1 = stanli_wa_row(m1, out.data(), r1.data());
+      const int rc2 = stanli_wa_row(m2, out.data(), r2.data());
+      if (rc1 != 0 || rc2 != 0) {
+        ++failures;
+        std::printf("FAIL wa_rng test stanli_wa_row returned rc1=%d rc2=%d\n",
+                    rc1, rc2);
+      } else if (r1 != r2) {
+        ++failures;
+        std::printf("FAIL stanli_unconstrain_inits_partial mutated wa_rng\n");
+      }
+    }
+    if (m1) stanli_model_free(m1);
+    if (m2) stanli_model_free(m2);
+  }
+
+  // 3. Tuples and arrays of tuples with a downstream parameter-dependent bound
+  // referencing an omitted tuple element.
+  {
+    const char* code =
+        "parameters {\n"
+        "  tuple(real, real<lower=0>) t;\n"
+        "  array[2] tuple(real, vector<lower=0>[2]) at;\n"
+        "  real<lower=at[2].1> after_at;\n"
+        "  simplex[3] s;\n"
+        "  cholesky_factor_corr[3] L;\n"
+        "  ordered[3] o;\n"
+        "  sum_to_zero_vector[3] z;\n"
+        "}\n"
+        "model {\n"
+        "  t.1 ~ std_normal(); t.2 ~ exponential(1);\n"
+        "  for (i in 1:2) { at[i].1 ~ std_normal(); at[i].2 ~ exponential(1); "
+        "}\n"
+        "  after_at ~ normal(at[2].1, 1);\n"
+        "  s ~ dirichlet(rep_vector(1, 3));\n"
+        "  L ~ lkj_corr_cholesky(2);\n"
+        "  o ~ std_normal();\n"
+        "  z ~ std_normal();\n"
+        "}\n";
+    stanli_model* m = from_stan(code);
+    if (m != nullptr) {
+      const size_t n = (size_t)stanli_n_unconstrained(m);
+      std::vector<double> fb(n);
+      for (size_t i = 0; i < n; ++i) fb[i] = 0.1 * (double)(i + 1) - 0.5;
+      const double at2_1 = fb[5];
+      const double after_at_val = at2_1 + std::exp(0.6);
+      char json_buf[256];
+      std::snprintf(json_buf, sizeof json_buf,
+                    "{\"after_at\": %.17g, \"s\": [0.2, 0.3, 0.5]}",
+                    after_at_val);
+      const std::string json = json_buf;
+      std::vector<double> out(n, 0.0);
+      if (stanli_unconstrain_inits_partial(m, json.c_str(), fb.data(), n,
+                                           out.data(), n, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL tuple/structured partial unconstrain: %s\n", err);
+      } else {
+        for (size_t i = 0; i < 8; ++i) {
+          if (out[i] != fb[i]) {
+            ++failures;
+            std::printf("FAIL tuple omitted coord %zu mismatch\n", i);
+          }
+        }
+        if (std::abs(out[8] - 0.6) > 1e-9) {
+          ++failures;
+          std::printf("FAIL after_at got %.17g want 0.6\n", out[8]);
+        }
+        for (size_t i = 11; i < n; ++i) {
+          if (out[i] != fb[i]) {
+            ++failures;
+            std::printf("FAIL structured omitted coord %zu mismatch\n", i);
+          }
+        }
+      }
+      stanli_model_free(m);
+    }
+  }
+
+  // 4. LowerUpper cancellation boundary: omitted a in [-1, 1] with x = 1e-17
+  // reconstructs a = tanh(0.5e-17) = 5e-18 (matching write_array), so
+  // b = 2.5e-18 is rejected and b = 5e-18 + 1e-17 is accepted.
+  {
+    const char* code =
+        "parameters { real<lower=-1, upper=1> a; real<lower=a> b; }\n"
+        "model { a ~ std_normal(); b ~ normal(a, 1); }\n";
+    stanli_model* m = from_stan(code);
+    if (m != nullptr) {
+      const std::vector<double> fb = {1e-17, 0.0};
+      std::vector<double> out(2, 0.0);
+      if (stanli_unconstrain_inits_partial(m, R"({"b": 2.5e-18})", fb.data(), 2,
+                                           out.data(), 2, err,
+                                           sizeof err) == 0) {
+        ++failures;
+        std::printf(
+            "FAIL LowerUpper cancellation: accepted b=2.5e-18 below a=5e-18\n");
+      }
+      if (stanli_unconstrain_inits_partial(m, R"({"b": 1.5e-17})", fb.data(), 2,
+                                           out.data(), 2, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL LowerUpper cancellation: rejected valid b: %s\n",
+                    err);
+      } else if (std::abs(out[1] - std::log(1e-17)) > 1e-9) {
+        ++failures;
+        std::printf("FAIL LowerUpper cancellation: got %.17g want %.17g\n",
+                    out[1], std::log(1e-17));
+      }
+      stanli_model_free(m);
+    }
+  }
+
+  // 5. Unused omitted unit_vector with (0, 0) fallback must not throw.
+  {
+    const char* code =
+        "parameters { real x; unit_vector[2] u; }\n"
+        "model { x ~ std_normal(); u ~ std_normal(); }\n";
+    stanli_model* m = from_stan(code);
+    if (m != nullptr) {
+      const std::vector<double> fb = {0.0, 0.0, 0.0};
+      std::vector<double> out(3, -1.0);
+      if (stanli_unconstrain_inits_partial(m, R"({"x": 1.5})", fb.data(), 3,
+                                           out.data(), 3, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL unused unit_vector(0,0) threw: %s\n", err);
+      } else if (out[0] != 1.5 || out[1] != 0.0 || out[2] != 0.0) {
+        ++failures;
+        std::printf("FAIL unused unit_vector(0,0) values mismatch\n");
+      }
+      stanli_model_free(m);
+    }
+  }
+
+  // 5b. Runtime-guarded bound referencing unit_vector[2] u when branch is
+  // untaken (use_u = 0): lazy constraining must NOT constrain u on (0, 0).
+  {
+    const char* code =
+        "data { int use_u; }\n"
+        "parameters { unit_vector[2] u; real<lower=(use_u ? u[1] : 0)> x; }\n"
+        "model { u ~ std_normal(); x ~ exponential(1); }\n";
+    stanli_model* m = from_stan(code, R"({"use_u": 0})");
+    if (m != nullptr) {
+      const std::vector<double> fb = {0.0, 0.0, 0.0};
+      std::vector<double> out(3, -1.0);
+      if (stanli_unconstrain_inits_partial(m, R"({"x": 1.0})", fb.data(), 3,
+                                           out.data(), 3, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL runtime-guarded unit_vector(0,0) threw: %s\n", err);
+      } else if (out[0] != 0.0 || out[1] != 0.0 ||
+                 std::abs(out[2] - 0.0) > 1e-12) {
+        ++failures;
+        std::printf("FAIL runtime-guarded unit_vector(0,0) values mismatch\n");
+      }
+      stanli_model_free(m);
+    }
+  }
+
+  // 5c. UDF parameter named `u` shadowing omitted unit_vector[2] u (0,0) must
+  // NOT trigger lazy constraining of model parameter u.
+  {
+    const char* code =
+        "functions { real lower_bound(real u) { return u; } }\n"
+        "parameters { unit_vector[2] u; real<lower=lower_bound(0.5)> x; }\n"
+        "model { u ~ std_normal(); x ~ normal(1, 1); }\n";
+    stanli_model* m = from_stan(code);
+    if (m != nullptr) {
+      const std::vector<double> fb = {0.0, 0.0, 0.0};
+      std::vector<double> out(3, -1.0);
+      if (stanli_unconstrain_inits_partial(m, R"({"x": 1.5})", fb.data(), 3,
+                                           out.data(), 3, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL UDF param shadowing omitted u threw: %s\n", err);
+      } else if (out[0] != 0.0 || out[1] != 0.0 ||
+                 std::abs(out[2] - 0.0) > 1e-12) {
+        ++failures;
+        std::printf("FAIL UDF param shadowing omitted u values mismatch\n");
+      }
+      stanli_model_free(m);
+    }
+  }
+
+  // 5d. Omitted zero-size parameter whose bound references omitted
+  // unit_vector[2] u (0,0), even when read by a later parameter via sum(z),
+  // must materialize an empty vector without evaluating its unused bound.
+  {
+    const char* code =
+        "parameters {\n"
+        "  unit_vector[2] u;\n"
+        "  vector<lower=u[1]>[0] z;\n"
+        "  real<lower=sum(z)> x;\n"
+        "}\n"
+        "model { u ~ std_normal(); x ~ exponential(1); }\n";
+    stanli_model* m = from_stan(code);
+    if (m != nullptr) {
+      const std::vector<double> fb = {0.0, 0.0, 0.0};
+      std::vector<double> out(3, -1.0);
+      if (stanli_unconstrain_inits_partial(m, R"({"x": 1.0})", fb.data(), 3,
+                                           out.data(), 3, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL zero-size omitted param sum(z) threw: %s\n", err);
+      } else if (out[0] != 0.0 || out[1] != 0.0 ||
+                 std::abs(out[2] - 0.0) > 1e-12) {
+        ++failures;
+        std::printf("FAIL zero-size omitted param sum(z) values mismatch\n");
+      }
+      stanli_model_free(m);
+    }
+  }
+
+  // 5e. Conditional tuple-returning bound executes in exact program order.
+  {
+    const char* code =
+        "functions {\n"
+        "  tuple(real, real) pair_bound(real a) { return (a, a + 1); }\n"
+        "}\n"
+        "data { int flag; }\n"
+        "parameters {\n"
+        "  unit_vector[2] u;\n"
+        "  real<lower=((flag == 1 && pair_bound(u[1]).1 > 0) ? 2 : 1)> x;\n"
+        "}\n"
+        "model { u ~ std_normal(); x ~ normal(3, 1); }\n";
+    stanli_model* m0 = from_stan(code, R"({"flag": 0})");
+    if (m0 != nullptr) {
+      // flag == 0: short-circuit false => lower bound is 1, u=(0,0) untouched.
+      const std::vector<double> fb0 = {0.0, 0.0, 0.0};
+      std::vector<double> out(3, -1.0);
+      if (stanli_unconstrain_inits_partial(m0, R"({"x": 2.0})", fb0.data(), 3,
+                                           out.data(), 3, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL conditional tuple bound (flag=0) threw: %s\n", err);
+      } else if (out[0] != 0.0 || out[1] != 0.0 ||
+                 std::abs(out[2] - 0.0) > 1e-12) {
+        ++failures;
+        std::printf("FAIL conditional tuple bound (flag=0) got %.17g want 0\n",
+                    out[2]);
+      }
+      stanli_model_free(m0);
+    }
+    stanli_model* m1 = from_stan(code, R"({"flag": 1})");
+    if (m1 != nullptr) {
+      // flag == 1: pair_bound(0.6).1 = 0.6 > 0 => lower bound is 2.
+      const std::vector<double> fb1 = {0.6, 0.8, 0.0};
+      std::vector<double> out(3, -1.0);
+      if (stanli_unconstrain_inits_partial(m1, R"({"x": 3.0})", fb1.data(), 3,
+                                           out.data(), 3, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL conditional tuple bound (flag=1) threw: %s\n", err);
+      } else if (out[0] != 0.6 || out[1] != 0.8 ||
+                 std::abs(out[2] - 0.0) > 1e-12) {
+        ++failures;
+        std::printf("FAIL conditional tuple bound (flag=1) got %.17g want 0\n",
+                    out[2]);
+      }
+      // Whitened {} must still run the transform_inits prelude and reject on
+      // singular u=(0,0) when flag == 1, identically to unwhitened {}.
+      const double zero_q[3] = {0.0, 0.0, 0.0};
+      const int64_t perm3[3] = {0, 1, 2};
+      const int64_t cp3[4] = {0, 1, 2, 3};
+      const int64_t ri3[3] = {0, 1, 2};
+      const double v3[3] = {1.0, 1.0, 1.0};
+      stanli_model* wm1 = stanli_model_whiten(m1, zero_q, 3, perm3, cp3, ri3,
+                                              v3, 3, err, sizeof err);
+      if (wm1 == nullptr) {
+        ++failures;
+        std::printf("FAIL stanli_model_whiten(m1): %s\n", err);
+      } else {
+        const std::vector<double> fb_zero = {0.0, 0.0, 0.0};
+        if (stanli_unconstrain_inits_partial(wm1, "{}", fb_zero.data(), 3,
+                                             out.data(), 3, err,
+                                             sizeof err) == 0) {
+          ++failures;
+          std::printf(
+              "FAIL whitened {} bypassed transform_inits prelude rejection\n");
+        }
+        stanli_model_free(wm1);
+      }
+      stanli_model_free(m1);
+    }
+  }
+
+  // 6. Coupled whitened model: empty {} preserves fallback_q in whitened
+  // coordinates, and partial init merges in base unconstrained coordinates.
+  {
+    const char* code =
+        "parameters { real a; real b; }\n"
+        "model { a ~ std_normal(); b ~ std_normal(); }\n";
+    stanli_model* base = from_stan(code);
+    if (base != nullptr) {
+      // Coupled lower-triangular L = [[2, 0], [1, 3]], q_hat = [0.5, -0.5].
+      const double q_hat[2] = {0.5, -0.5};
+      const int64_t perm[2] = {0, 1};
+      const int64_t col_ptr[3] = {0, 2, 3};
+      const int64_t row_idx[3] = {0, 1, 1};
+      const double vals[3] = {2.0, 1.0, 3.0};
+      stanli_model* wm = stanli_model_whiten(base, q_hat, 2, perm, col_ptr,
+                                             row_idx, vals, 3, err, sizeof err);
+      if (wm == nullptr) {
+        ++failures;
+        std::printf("FAIL stanli_model_whiten: %s\n", err);
+      } else {
+        const std::vector<double> z_fb = {0.4, -0.7};
+        std::vector<double> z_out(2, 0.0);
+        if (stanli_unconstrain_inits_partial(wm, "{}", z_fb.data(), 2,
+                                             z_out.data(), 2, err,
+                                             sizeof err) != 0) {
+          ++failures;
+          std::printf("FAIL whitened empty partial init: %s\n", err);
+        } else if (std::abs(z_out[0] - z_fb[0]) > 1e-12 ||
+                   std::abs(z_out[1] - z_fb[1]) > 1e-12) {
+          ++failures;
+          std::printf("FAIL whitened empty partial init did not preserve z\n");
+        }
+        if (stanli_unconstrain_inits_partial(wm, R"({"a": 2.5})", z_fb.data(),
+                                             2, z_out.data(), 2, err,
+                                             sizeof err) != 0) {
+          ++failures;
+          std::printf("FAIL whitened partial init: %s\n", err);
+          // stanli_model_whiten uses precision factor L: z = L^T (q - q_hat).
+          // At z_fb = [0.4, -0.7], dq1 = -7/30. Supplying a = 2.5 sets dq0
+          // = 2.0, so z_out = [2*2.0 + 1*(-7/30), 3*(-7/30)] = [113/30, -0.7].
+        } else if (std::abs(z_out[0] - (113.0 / 30.0)) > 1e-12 ||
+                   std::abs(z_out[1] - (-0.7)) > 1e-12) {
+          ++failures;
+          std::printf("FAIL whitened partial init got [%.17g, %.17g]\n",
+                      z_out[0], z_out[1]);
+        }
+        stanli_model_free(wm);
+      }
+      // Large q_hat = 2^54: empty {} init must copy fallback_q directly without
+      // a lossy to_q/to_z round-trip (which would round z = 1.0 to 0.0).
+      const double big_q_hat[2] = {18014398509481984.0, 0.0};
+      const int64_t id_col_ptr[3] = {0, 1, 2};
+      const int64_t id_row_idx[2] = {0, 1};
+      const double id_vals[2] = {1.0, 1.0};
+      stanli_model* wm_big =
+          stanli_model_whiten(base, big_q_hat, 2, perm, id_col_ptr, id_row_idx,
+                              id_vals, 2, err, sizeof err);
+      if (wm_big == nullptr) {
+        ++failures;
+        std::printf("FAIL stanli_model_whiten(big q_hat): %s\n", err);
+      } else {
+        const std::vector<double> z_fb = {1.0, -0.5};
+        std::vector<double> z_out(2, 0.0);
+        if (stanli_unconstrain_inits_partial(wm_big, "{}", z_fb.data(), 2,
+                                             z_out.data(), 2, err,
+                                             sizeof err) != 0) {
+          ++failures;
+          std::printf("FAIL whitened big q_hat empty init: %s\n", err);
+        } else if (z_out[0] != 1.0 || z_out[1] != -0.5) {
+          ++failures;
+          std::printf(
+              "FAIL whitened big q_hat empty init lost precision: [%.17g, "
+              "%.17g]\n",
+              z_out[0], z_out[1]);
+        }
+        stanli_model_free(wm_big);
+      }
+      stanli_model_free(base);
+    }
+  }
+
+  // 7. Nested tuple partial-leaf JSON and omitted structured leaves
+  // (sum_to_zero_matrix, stochastic matrices, zero-free-coord simplex[1] /
+  // cholesky_factor_corr[1]) verified against write_array via downstream
+  // bounds.
+  {
+    const char* code =
+        "parameters {\n"
+        "  tuple(real, tuple(real, real<lower=0>)) nt;\n"
+        "  sum_to_zero_matrix[3, 3] szm;\n"
+        "  column_stochastic_matrix[3, 2] csm;\n"
+        "  row_stochastic_matrix[2, 3] rsm;\n"
+        "  simplex[1] s1;\n"
+        "  cholesky_factor_corr[1] L1;\n"
+        "  real<lower=szm[2, 3]> d_szm;\n"
+        "  real<lower=csm[3, 2]> d_csm;\n"
+        "  real<lower=rsm[2, 3]> d_rsm;\n"
+        "  real<lower=s1[1]> d_s1;\n"
+        "  real<lower=L1[1, 1]> d_L1;\n"
+        "}\n"
+        "model {\n"
+        "  nt.1 ~ std_normal(); nt.2.1 ~ std_normal(); nt.2.2 ~ "
+        "exponential(1);\n"
+        "  to_vector(szm) ~ std_normal();\n"
+        "  to_vector(csm) ~ std_normal();\n"
+        "  to_vector(rsm) ~ std_normal();\n"
+        "  d_szm ~ normal(szm[2, 3], 1);\n"
+        "  d_csm ~ normal(csm[3, 2], 1);\n"
+        "  d_rsm ~ normal(rsm[2, 3], 1);\n"
+        "  d_s1 ~ normal(s1[1], 1);\n"
+        "  d_L1 ~ normal(L1[1, 1], 1);\n"
+        "}\n";
+    stanli_model* m = from_stan(code);
+    if (m != nullptr) {
+      const size_t n = (size_t)stanli_n_unconstrained(m);
+      std::vector<double> fb(n);
+      for (size_t i = 0; i < n; ++i) fb[i] = 0.13 * (double)(i + 1) - 0.8;
+      // Get exact constrained values from write_array at fb.
+      const int64_t ncols = stanli_wa_n_columns(m);
+      std::vector<double> wa((size_t)ncols, 0.0);
+      if (stanli_wa_row(m, fb.data(), wa.data()) != 0) {
+        ++failures;
+        std::printf("FAIL structured partial test stanli_wa_row failed\n");
+      } else {
+        auto find_col = [&](const std::string& target) -> double {
+          for (int64_t c = 0; c < ncols; ++c)
+            if (stanli_wa_column_name(m, c) == target) return wa[(size_t)c];
+          ++failures;
+          std::printf("FAIL column not found: %s\n", target.c_str());
+          return 0.0;
+        };
+        const double szm_23 = find_col("szm.2.3");
+        const double csm_32 = find_col("csm.3.2");
+        const double rsm_23 = find_col("rsm.2.3");
+        const double s1_1 = find_col("s1.1");
+        const double L1_11 = find_col("L1.1.1");
+        char jbuf[512];
+        std::snprintf(jbuf, sizeof jbuf,
+                      "{\"nt\": {\"2\": {\"1\": 0.75}}, "
+                      "\"d_szm\": %.17g, \"d_csm\": %.17g, \"d_rsm\": %.17g, "
+                      "\"d_s1\": %.17g, \"d_L1\": %.17g}",
+                      szm_23 + std::exp(0.1), csm_32 + std::exp(0.2),
+                      rsm_23 + std::exp(0.3), s1_1 + std::exp(0.4),
+                      L1_11 + std::exp(0.5));
+        std::vector<double> out(n, 0.0);
+        if (stanli_unconstrain_inits_partial(m, jbuf, fb.data(), n, out.data(),
+                                             n, err, sizeof err) != 0) {
+          ++failures;
+          std::printf("FAIL structured/nested-tuple partial init: %s\n", err);
+        } else {
+          // nt.1 (0) omitted, nt.2.1 (1) supplied = 0.75, nt.2.2 (2) omitted.
+          if (out[0] != fb[0] || out[1] != 0.75 || out[2] != fb[2]) {
+            ++failures;
+            std::printf("FAIL nested tuple partial leaf values mismatch\n");
+          }
+          // Last 5 unconstrained coords are d_szm..d_L1 -> 0.1..0.5.
+          for (size_t k = 0; k < 5; ++k) {
+            const double want = 0.1 * (double)(k + 1);
+            if (std::abs(out[n - 5 + k] - want) > 1e-9) {
+              ++failures;
+              std::printf("FAIL structured bound %zu got %.17g want %.17g\n", k,
+                          out[n - 5 + k], want);
+            }
+          }
+        }
+      }
+      stanli_model_free(m);
+    }
+  }
+}
+
 // R writes a length-1 starting value as a scalar, so a scalar is accepted for
 // a parameter whose extents are all 1 and lands in its one element.
 void expect_scalar_init_for_length_one() {
@@ -5742,6 +6286,7 @@ int main() {
   test_rejecting_write_array_loads();
   expect_unconstrain_inits_round_trip();
   expect_init_shapes_follow_cmdstan();
+  expect_unconstrain_inits_partial();
   expect_scalar_init_for_length_one();
   expect_unit_extent_inits();
   expect_data_declarations();

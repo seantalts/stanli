@@ -109,21 +109,11 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
   unconstrained <- NULL
   if (draws_init) init <- draws_inits(model, init, chains, seed)
   if (!is.null(init)) {
-    per_chain <- is.list(init) && is.null(names(init))
-    if (per_chain && (length(init) != chains || !all(vapply(init, is.list, logical(1)))))
-      stop("init must supply one named list per chain", call. = FALSE)
-    unconstrained <- do.call(rbind, lapply(seq_len(chains), function(chain) {
-      values <- if (is.function(init)) {
-        if ("chain_id" %in% names(formals(init))) init(chain_id = chain) else init()
-      } else if (per_chain) init[[chain]] else init
-      nm <- names(values)
-      if (!is.list(values) || is.null(nm) || anyNA(nm) || any(!nzchar(nm)) ||
-          anyDuplicated(nm))
-        stop("init must supply a named list of parameters", call. = FALSE)
-      # parameters left out start at random, as in CmdStan
-      unconstrain(model, values, partial = TRUE, init_radius = init_radius,
-                  seed = init_draw_seed(seed, chain), ignore_unknown = TRUE)
-    }))
+    unconstrained <- resolve_constrained_inits(
+      model, init, chains = chains, seed = seed, init_radius = init_radius,
+      retry = FALSE, allow_empty_unnamed = FALSE,
+      per_chain_msg = "init must supply one named list per chain",
+      list_msg = "init must supply a named list of parameters")
   }
   as_cstanfit(sample_model(model, chains = chains, parallel_chains = min(chains, parallel_chains),
     warmup = iter_warmup, samples = iter_sampling, seed = seed, init = unconstrained,
@@ -187,9 +177,3 @@ draws_inits <- function(model, init, chains, seed) {
     })
   })
 }
-
-# The seed for the random parameters that chain `chain`'s init leaves out:
-# seed + chain, wrapped onto 0..integer.max so that every seed in that range
-# maps to a distinct value and none overflows.
-init_draw_seed <- function(seed, chain)
-  as.integer((as.double(seed) + chain) %% (as.double(.Machine$integer.max) + 1))
