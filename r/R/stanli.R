@@ -236,6 +236,10 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = NULL, threads_per_chain = 1, include_paths = NULL,
                          allow_interpreter = TRUE,
                          parallel_blas = FALSE) {
+  # Consume any one-shot compile cache hook before compile_stan_mir() so a
+  # warning handler that builds another model cannot steal the outer hook.
+  on_compiled <- .cstan_mir_cache$on_compiled
+  .cstan_mir_cache$on_compiled <- NULL
   seed_omitted <- is.null(seed)
   if (!seed_omitted) cstan_integer(seed, "seed", 0)
   cstan_integer(threads_per_chain, "threads_per_chain")
@@ -263,11 +267,7 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     # bundled JavaScript compiler.
     mir <- compile_stan_mir(code, include_paths = paths, file = source_file,
                             model_only = TRUE)
-    hook <- .cstan_mir_cache$on_compiled
-    if (is.function(hook)) {
-      .cstan_mir_cache$on_compiled <- NULL
-      hook(mir)
-    }
+    if (is.function(on_compiled)) on_compiled(mir)
   }
   data_json <- if (is.null(data)) {
     "{}"

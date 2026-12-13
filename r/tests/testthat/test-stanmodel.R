@@ -154,6 +154,45 @@ test_that("editing @model_code on a stanli_stanmodel invalidates cached MIR", {
   expect_true("b" %in% dimnames(draws_of(fit2))$parameters)
 })
 
+test_that("editing @include_paths invalidates cached MIR and rename survives removed include dir", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  dir_a <- tempfile("sm-inc-a-")
+  dir_b <- tempfile("sm-inc-b-")
+  dir.create(file.path(dir_a, "functions"), recursive = TRUE)
+  dir.create(file.path(dir_b, "functions"), recursive = TRUE)
+  on.exit(unlink(c(dir_a, dir_b), recursive = TRUE), add = TRUE)
+  writeLines("real shift_v() { return 0.0; }", file.path(dir_a, "functions", "s.stan"))
+  writeLines("real shift_v() { return 50.0; }", file.path(dir_b, "functions", "s.stan"))
+  code <- paste(
+    "functions { #include functions/s.stan }",
+    "parameters { real x; }",
+    "model { x ~ normal(shift_v(), 0.01); }",
+    sep = "\n"
+  )
+  m <- as_stanmodel(code, include_paths = dir_a)
+
+  # Editing @include_paths invalidates cached MIR for both as_stanmodel() and sampling().
+  m_edited <- m
+  m_edited@include_paths <- normalizePath(dir_b, winslash = "/")
+  rebuilt <- as_stanmodel(m_edited)
+  expect_identical(attr(rebuilt@mir, "include_paths", exact = TRUE), rebuilt@include_paths)
+  fit_b <- rstan::sampling(rebuilt, chains = 1, iter = 60, warmup = 30,
+                           seed = 1, refresh = 0)
+  expect_gt(mean(draws_of(fit_b)[, , "x"]), 45.0)
+  fit_b_direct <- rstan::sampling(m_edited, chains = 1, iter = 60, warmup = 30,
+                                  seed = 1, refresh = 0)
+  expect_gt(mean(draws_of(fit_b_direct)[, , "x"]), 45.0)
+
+  # Deleting dir_a still allows renaming m and sampling from its cached MIR.
+  unlink(dir_a, recursive = TRUE)
+  renamed <- as_stanmodel(m, model_name = "renamed_after_unlink")
+  expect_identical(renamed@model_name, "renamed_after_unlink")
+  fit_a <- rstan::sampling(renamed, chains = 1, iter = 60, warmup = 30,
+                           seed = 1, refresh = 0)
+  expect_lt(abs(mean(draws_of(fit_a)[, , "x"])), 5.0)
+})
+
 test_that("sampling runs on a stanli_stanmodel and returns a working stanfit", {
   m <- stanmodel_fixture()
   fit <- rstan::sampling(m, data = normal_data(), chains = 2, iter = 200,

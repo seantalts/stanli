@@ -158,4 +158,25 @@ model { mu ~ normal(twice(1.5), 1); }
   )
   expect_gt(inner_mean, 90.0)
   expect_lt(abs(mean(outer_fit$draws()[, , "x"])), 5.0)
+
+  # A warning handler building another model during compilation cannot poison the cache.
+  warn_outer <- "parameters { real outer_x; } model { real half = 1 / 2; outer_x ~ normal(half, 1); }"
+  inner_code <- "parameters { real inner_y; } model { inner_y ~ normal(0, 1); }"
+  wm_reent <- cstan_model(warn_outer)
+  handler_ran <- FALSE
+  withCallingHandlers(
+    wm_reent$sample(chains = 1, iter_warmup = 10, iter_sampling = 10, seed = 1, refresh = 0),
+    warning = function(w) {
+      if (!handler_ran) {
+        handler_ran <<- TRUE
+        stanli_model(code = inner_code)
+      }
+      invokeRestart("muffleWarning")
+    }
+  )
+  expect_true(handler_ran)
+  fit_cached <- wm_reent$sample(chains = 1, iter_warmup = 10, iter_sampling = 10,
+                                seed = 2, refresh = 0)
+  expect_true("outer_x" %in% dimnames(fit_cached$draws())$variable)
+  expect_false("inner_y" %in% dimnames(fit_cached$draws())$variable)
 })
