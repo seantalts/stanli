@@ -1142,7 +1142,7 @@ endif()
 # DEBUG_SWITCHES_ONLY: every case of the test sets a developer switch, so a
 # build without the switches compiles it but does not register it.
 function(stanli_add_test NAME)
-  cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED;DEBUG_SWITCHES_ONLY" ""
+  cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED;DEBUG_SWITCHES_ONLY;NO_REGISTER" ""
                         "ARGS;SOURCES")
   add_executable(${NAME} tests/${NAME}.cpp ${_test_SOURCES}
     $<TARGET_OBJECTS:stanli_tbb_stub>)
@@ -1165,7 +1165,7 @@ function(stanli_add_test NAME)
       VERBATIM)
   endif()
   # Tests run from the repo root so fixture paths are stable.
-  if(_test_DEBUG_SWITCHES_ONLY AND NOT STANLI_DEBUG_SWITCHES)
+  if(_test_NO_REGISTER OR (_test_DEBUG_SWITCHES_ONLY AND NOT STANLI_DEBUG_SWITCHES))
     return()
   endif()
   add_test(NAME ${NAME} COMMAND ${NAME} ${_test_ARGS}
@@ -1722,7 +1722,7 @@ set(STANLI_TESTS
   test_execution_report test_json_writer test_rng
   test_executor test_recorder test_densities test_tile_calls
   test_matvec test_eigen
-  test_mnc test_stan240 test_unit_seed test_stdlib_matrix
+  test_mnc test_stan240 test_unit_seed
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
   test_model_adapter test_sampler_parity
   test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
@@ -1754,6 +1754,18 @@ set(STANLI_TESTS
   test_laplace)
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
+endforeach()
+# Matrix-argument stdlib densities (~2,766 cases across all masks/overloads):
+# shard across 4 parallel CTest entries so slower CI runners and ASan stay well
+# below CTest's per-test timeout.
+stanli_add_test(test_stdlib_matrix NO_REGISTER)
+set(STANLI_STDLIB_MATRIX_SHARDS 4)
+math(EXPR _stdlib_matrix_last "${STANLI_STDLIB_MATRIX_SHARDS} - 1")
+foreach(_shard RANGE ${_stdlib_matrix_last})
+  add_test(NAME test_stdlib_matrix_${_shard}
+           COMMAND $<TARGET_FILE:test_stdlib_matrix>
+                   --shard ${_shard}/${STANLI_STDLIB_MATRIX_SHARDS}
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
 # SUNDIALS, MIR fixtures or the Stan Math test PCH.
@@ -2308,11 +2320,14 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
     # The matrix-argument densities again with every program on the JIT,
     # whose small programs the default policy may leave to the interpreter.
-    add_test(NAME test_stdlib_matrix_jit
-             COMMAND $<TARGET_FILE:test_stdlib_matrix>
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_stdlib_matrix_jit PROPERTIES ENVIRONMENT
-                         "STANLI_JIT_FORCE=1")
+    foreach(_shard RANGE ${_stdlib_matrix_last})
+      add_test(NAME test_stdlib_matrix_jit_${_shard}
+               COMMAND $<TARGET_FILE:test_stdlib_matrix>
+                       --shard ${_shard}/${STANLI_STDLIB_MATRIX_SHARDS}
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(test_stdlib_matrix_jit_${_shard} PROPERTIES
+                           ENVIRONMENT "STANLI_JIT_FORCE=1")
+    endforeach()
     # The generator reads its numbers from its own copy of the header
     # (rust/stanli_jit/src/header.rs), so the copy must be the runtime's.
     add_test(NAME test_jit_header_copy
