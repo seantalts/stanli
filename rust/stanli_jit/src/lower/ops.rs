@@ -757,8 +757,27 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let n = o.n_in as i64;
         let (values, lens) = if n > 0 {
-            let bytes = (24 * n) as u32;
-            let slot = stack_slot(&mut self.b, bytes);
+            let need = 24 * n;
+            if need > MAX_MSG_ARGS_STACK_BUF {
+                return Err((
+                    ERR_UNSUPPORTED,
+                    format!(
+                        "a message of {n} operands exceeds {MAX_MSG_ARGS_STACK_BUF}-byte stack cap"
+                    ),
+                ));
+            }
+            let slot = match self.msg_args_slot {
+                Some((s, size)) if size as i64 >= need => s,
+                _ => {
+                    // One reusable buffer per compiled function/chunk, sized
+                    // for the widest message operand list in this `FnBody`
+                    // (messages are leaf callouts and never nest).
+                    let bytes = (24 * self.max_msg_in).min(MAX_MSG_ARGS_STACK_BUF).max(need) as u32;
+                    let s = stack_slot(&mut self.b, bytes);
+                    self.msg_args_slot = Some((s, bytes));
+                    s
+                }
+            };
             for k in 0..n as usize {
                 let v = self.m.input(o, k);
                 let len = self.len(v);

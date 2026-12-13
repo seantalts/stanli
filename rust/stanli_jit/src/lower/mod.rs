@@ -142,8 +142,10 @@ const UNROLL_OPS: usize = 64;
 /// instruction at its peak, and register allocation grows faster than the
 /// function.
 const CHUNK_INSTS: usize = 2048;
-/// The ops of one measuring build (see `Planner::region`).
-const MEASURE_OPS: usize = 64;
+/// Estimated Cranelift instruction overhead for a chunk's prologue/epilogue.
+const CHUNK_OVERHEAD: usize = 32;
+/// Estimated Cranelift instructions emitted in a parent region per `call_chunk`.
+const CHUNK_CALL_INSTS: usize = 8;
 /// Light loops (see `Promo`) are smaller than this.
 const LIGHT_OPS: usize = 1024;
 /// Joint `FwdBwd` functions hold both forward and reverse sweeps in one body.
@@ -166,8 +168,11 @@ const MAX_DEPTH: u32 = 200;
 /// 1.3 times slower. Loop bodies do not count, so modules with loops still
 /// compile however many iterations they run.
 pub(crate) const MAX_STRAIGHT_KERNEL_CALLS: usize = 16384;
-/// Largest stack buffer (bytes) for a message or a parallel assignment.
+/// Largest stack buffer (bytes) for a message text or a parallel assignment.
 const MAX_STACK_BUF: i64 = 1 << 20;
+/// Largest stack buffer (bytes) for `message_op` operand pointer/length/scalar
+/// arrays per function or chunk (keeps native thread stack usage bounded).
+const MAX_MSG_ARGS_STACK_BUF: i64 = 64 << 10;
 
 /// Creates an explicit stack slot of at least `bytes` bytes. Every explicit
 /// slot is a multiple of 16 bytes at a 16-byte boundary, so the explicit area
@@ -187,7 +192,6 @@ fn stack_slot(b: &mut FunctionBuilder<'_>, bytes: u32) -> cranelift_codegen::ir:
         4,
     ))
 }
-
 /// Largest code buffer that a compile may return.
 const MAX_CODE: usize = 256 << 20;
 
@@ -406,11 +410,12 @@ fn compile_with_target(m: &Module, target: Target) -> Result<Compiled, Fail> {
             chunks: &mut chunks,
             facts: &facts,
             plans: &plans,
+            sizes: vec![None; m.regions.len()],
         };
         // A light body runs inline whole, as a light loop does, and never
         // calls a chunk.
         if !light_body(m, f) {
-            plan.region(f.body, &mut on_stack, 0).map_err(ctx)?;
+            plan.region(f.body, &mut on_stack, 0, false).map_err(ctx)?;
         }
         let bytes =
             compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts, &plans).map_err(ctx)?;
@@ -689,12 +694,15 @@ struct Planner<'p> {
     chunks: &'p mut Chunks,
     facts: &'p SlotFacts,
     plans: &'p Plans,
+    /// Memoized weighted op count per region (capped at `LIGHT_OPS`) so
+    /// `light_loop` and `UNROLL_OPS` checks never rescan nested subtrees.
+    sizes: Vec<Option<usize>>,
 }
 
 /// The promotion plans of one function (see `plan`): one for a range of a
 /// region and for a whole body that is not light, and one for a light
-/// whole body. Every `build` of the function shares them, so the planner's
-/// many measuring builds do not each scan the whole function again.
+/// whole body. Every `build` of the function (chunks and whole body) shares
+/// them so each chunk does not scan the whole function again.
 struct Plans {
     range: std::rc::Rc<Promo>,
     whole: std::rc::Rc<Promo>,
@@ -713,76 +721,106 @@ impl Plans {
 }
 
 impl Planner<'_> {
+    /// Weighted op count of region `r` (capped at `LIGHT_OPS`), memoized so
+    /// each region is scanned at most once.
+    fn region_ops(&mut self, r: u32, on_stack: &mut [bool], depth: u32) -> usize {
+        region_ops_memo(self.m, r, LIGHT_OPS, on_stack, &mut self.sizes, depth)
+    }
+
+    /// Whether loop op `o` is light using memoized `region_ops`.
+    fn is_light_loop(&mut self, o: &Op, on_stack: &mut [bool], depth: u32) -> bool {
+        if o.kind != op::FOR && o.kind != op::WHILE {
+            return false;
+        }
+        let mut n = 0usize;
+        for k in 0..o.n_regions as usize {
+            n = n.saturating_add(self.region_ops(self.m.region_of(o, k), on_stack, depth + 1));
+            if n >= LIGHT_OPS {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Plans the regions nested in region `r`, innermost first, then `r`.
-    fn region(&mut self, r: u32, on_stack: &mut Vec<bool>, depth: u32) -> Result<(), Fail> {
+    /// Returns the estimated Cranelift instruction count that lowering `r`
+    /// inside its parent will emit (either the inline sum if unchunked, or
+    /// `n_chunks * CHUNK_CALL_INSTS` if split into chunks). Each region is
+    /// visited once in O(N) without throwaway Cranelift IR builds.
+    fn region(
+        &mut self,
+        r: u32,
+        on_stack: &mut Vec<bool>,
+        depth: u32,
+        in_guarded: bool,
+    ) -> Result<usize, Fail> {
         let m = self.m;
         let ri = r as usize;
         // Lowering reports a malformed region; this only skips it.
         if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
-            return Ok(());
+            return Ok(0);
         }
-        on_stack[ri] = true;
-        for &oi in &m.regions[ri].ops {
-            let o = m.ops[oi as usize];
-            // A light loop keeps its scalars in variables, so its body
-            // runs inline and never calls a chunk (`Lower::region`).
-            if (o.kind == op::FOR || o.kind == op::WHILE) && light_loop(m, &o) {
-                continue;
-            }
-            for k in 0..o.n_regions as usize {
-                self.region(m.region_of(&o, k), on_stack, depth + 1)?;
-            }
-        }
-        on_stack[ri] = false;
         let ops = &m.regions[ri].ops;
         let end = ops
             .iter()
-            .position(|&oi| m.ops[oi as usize].kind == op::YIELD)
+            .position(|&oi| m.ops.get(oi as usize).is_some_and(|o| o.kind == op::YIELD))
             .unwrap_or(ops.len());
         if end == 0 {
-            return Ok(());
+            return Ok(0);
         }
-        // Builds of windows of `MEASURE_OPS` ops give each op's instruction
-        // count without holding the whole region's IR; ops then fill chunks
-        // greedily up to the budget, and each chunk is built once more.
+        on_stack[ri] = true;
         let mut cost = Vec::with_capacity(end);
-        let mut a = 0;
-        while a < end {
-            let b = (a + MEASURE_OPS).min(end);
-            let (_, after) = build(
-                self.m,
-                self.fi,
-                self.target,
-                FnBody::Range(r, a, b),
-                self.chunks,
-                self.facts,
-                self.plans,
-                true,
-            )?;
-            let mut prev = None;
-            for n in after {
-                // The first op also carries the function's fixed setup.
-                cost.push(n - prev.unwrap_or(0));
-                prev = Some(n);
+        for &oi in &ops[..end] {
+            let Some(&o) = m.ops.get(oi as usize) else {
+                cost.push(0);
+                continue;
+            };
+            let is_light = self.is_light_loop(&o, on_stack, depth);
+            let child_guarded = in_guarded || o.kind == op::FOR;
+            let mut child_costs = [0usize; 4];
+            let mut child_sum = 0usize;
+            for k in 0..o.n_regions as usize {
+                let cr = m.region_of(&o, k);
+                let c = if is_light {
+                    // A light loop keeps its scalars in variables, so its body
+                    // runs inline and never calls a chunk (`Lower::region`).
+                    self.estimate_region(cr, on_stack, depth + 1, child_guarded)
+                } else {
+                    self.region(cr, on_stack, depth + 1, child_guarded)?
+                };
+                if k < child_costs.len() {
+                    child_costs[k] = c;
+                }
+                child_sum = child_sum.saturating_add(c);
             }
-            a = b;
+            let body_ops = if o.kind == op::FOR && o.n_regions >= 1 {
+                self.region_ops(m.region_of(&o, 0), on_stack, depth + 1)
+            } else {
+                0
+            };
+            cost.push(self.estimate_op(&o, &child_costs, child_sum, body_ops, in_guarded));
         }
-        if cost.iter().sum::<usize>() <= CHUNK_INSTS {
-            return Ok(());
+        on_stack[ri] = false;
+
+        let total = cost.iter().copied().fold(0usize, usize::saturating_add);
+        if CHUNK_OVERHEAD.saturating_add(total) <= CHUNK_INSTS {
+            return Ok(total);
         }
+        let budget = CHUNK_INSTS.saturating_sub(CHUNK_OVERHEAD);
         let mut cuts = Vec::new();
-        let (mut start, mut sum) = (0, 0);
+        let (mut start, mut sum) = (0, 0usize);
         for (k, &n) in cost.iter().enumerate() {
-            if k > start && sum + n > CHUNK_INSTS {
+            if k > start && sum.saturating_add(n) > budget {
                 cuts.push((start, k));
                 start = k;
                 sum = 0;
             }
-            sum += n;
+            sum = sum.saturating_add(n);
         }
         cuts.push((start, end));
+        let n_chunks = cuts.len();
         for (a, b) in cuts {
-            let (func, _) = build(
+            let func = build(
                 self.m,
                 self.fi,
                 self.target,
@@ -790,7 +828,6 @@ impl Planner<'_> {
                 self.chunks,
                 self.facts,
                 self.plans,
-                false,
             )?;
             let bytes = finish_fn(func, self.target)?;
             let role = (0..SLR1_ENTRY_COUNT).find(|&k| m.entries[k] == self.fi);
@@ -802,10 +839,360 @@ impl Planner<'_> {
                 offset,
             });
         }
-        Ok(())
+        Ok(n_chunks * CHUNK_CALL_INSTS)
+    }
+
+    /// Estimates the Cranelift instruction count of region `r` when lowered
+    /// inline without chunking (used inside light loops).
+    fn estimate_region(
+        &mut self,
+        r: u32,
+        on_stack: &mut Vec<bool>,
+        depth: u32,
+        in_guarded: bool,
+    ) -> usize {
+        let m = self.m;
+        let ri = r as usize;
+        if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
+            return 0;
+        }
+        on_stack[ri] = true;
+        let mut total = 0usize;
+        for &oi in &m.regions[ri].ops {
+            let Some(&o) = m.ops.get(oi as usize) else {
+                continue;
+            };
+            if o.kind == op::YIELD {
+                break;
+            }
+            let child_guarded = in_guarded || o.kind == op::FOR;
+            let mut child_costs = [0usize; 4];
+            let mut child_sum = 0usize;
+            for k in 0..o.n_regions as usize {
+                let c =
+                    self.estimate_region(m.region_of(&o, k), on_stack, depth + 1, child_guarded);
+                if k < child_costs.len() {
+                    child_costs[k] = c;
+                }
+                child_sum = child_sum.saturating_add(c);
+            }
+            let body_ops = if o.kind == op::FOR && o.n_regions >= 1 {
+                self.region_ops(m.region_of(&o, 0), on_stack, depth + 1)
+            } else {
+                0
+            };
+            total = total.saturating_add(self.estimate_op(
+                &o,
+                &child_costs,
+                child_sum,
+                body_ops,
+                in_guarded,
+            ));
+        }
+        on_stack[ri] = false;
+        total
+    }
+
+    /// Estimates the Cranelift instructions emitted by `Lower::op` for `o`,
+    /// given the already-estimated costs of its nested regions.
+    fn estimate_op(
+        &self,
+        o: &Op,
+        child_costs: &[usize; 4],
+        child_sum: usize,
+        body_ops: usize,
+        in_guarded: bool,
+    ) -> usize {
+        let m = self.m;
+        let vlen = |v: u32| -> i64 { m.types.get(v as usize).map_or(0, |t| t.len) };
+        let out_len = || -> i64 {
+            if o.n_out > 0 {
+                vlen(m.output(o, 0))
+            } else if o.n_in > 0 {
+                vlen(m.input(o, 0))
+            } else {
+                1
+            }
+        };
+        let each = |n: i64, per: usize| -> usize {
+            if n <= 0 {
+                0
+            } else if n <= UNROLL {
+                (n as usize).saturating_mul(per)
+            } else {
+                12 + per
+            }
+        };
+        let copy = |n: i64| -> usize {
+            if n <= 0 {
+                0
+            } else if n >= BULK_MIN {
+                10
+            } else {
+                each(n, 3)
+            }
+        };
+        let assign_outs = || -> usize {
+            (0..o.n_out as usize)
+                .map(|k| copy(vlen(m.output(o, k))))
+                .fold(0usize, usize::saturating_add)
+        };
+        match o.kind {
+            op::CONST => {
+                if o.n_out == 0 {
+                    return 0;
+                }
+                let y = m.output(o, 0);
+                if self.facts.sources.contains_key(&y) {
+                    return 0;
+                }
+                let n = vlen(y);
+                if n <= CONST_IMMEDIATE {
+                    (n.max(0) as usize).saturating_mul(2)
+                } else {
+                    10
+                }
+            }
+            op::ARG => {
+                if o.n_out == 0 {
+                    return 0;
+                }
+                let y = m.output(o, 0);
+                if self.facts.sources.contains_key(&y) {
+                    return 0;
+                }
+                copy(vlen(y))
+            }
+            op::UNARY => {
+                let per = match o.sub {
+                    un::NEG
+                    | un::FABS
+                    | un::SQRT
+                    | un::FLOOR
+                    | un::CEIL
+                    | un::TRUNC
+                    | un::ROUND
+                    | un::NOT
+                    | un::IABS
+                    | un::INEG => 4,
+                    _ => 12,
+                };
+                each(out_len(), per)
+            }
+            op::BINARY => {
+                let per = match o.sub {
+                    bin::ADD | bin::SUB | bin::MUL => 5,
+                    _ => 14,
+                };
+                each(out_len(), per)
+            }
+            op::TERNARY => each(out_len(), 12),
+            op::CMP => each(out_len(), 6),
+            op::SELECT => each(out_len(), 7),
+            op::CAST => each(out_len(), 6),
+            op::EXTRACT => {
+                let n_idx = o.n_in.saturating_sub(1) as usize;
+                6 + 18 * n_idx + copy(out_len())
+            }
+            op::INSERT => {
+                // Operands: (container, idx_0, ..., idx_{k-1}, value).
+                let val_len = if o.n_in >= 2 {
+                    vlen(m.input(o, o.n_in as usize - 1))
+                } else {
+                    1
+                };
+                let n_idx = o.n_in.saturating_sub(2) as usize;
+                let save = o.law & INSERT_SAVE_OLD != 0;
+                let multi_len = if n_idx == 1
+                    && m.types
+                        .get(m.input(o, 1) as usize)
+                        .is_some_and(|t| t.rank >= 1)
+                {
+                    vlen(m.input(o, 1))
+                } else {
+                    1
+                };
+                let idx_cost = if o.law & INSERT_RUN != 0 {
+                    20
+                } else if multi_len > 1 {
+                    each(multi_len, 22 + if save { 26 } else { 0 })
+                } else {
+                    18 * n_idx.max(1)
+                };
+                let copy_whole = if o.n_in > 0 && o.n_out > 0 {
+                    let x = m.input(o, 0);
+                    let y = m.output(o, 0);
+                    if m.types.get(x as usize).map(|t| t.off)
+                        != m.types.get(y as usize).map(|t| t.off)
+                    {
+                        copy(vlen(y))
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let save_old = if save && multi_len <= 1 {
+                    26 + copy(val_len)
+                } else {
+                    0
+                };
+                idx_cost + copy_whole + copy(val_len) + save_old
+            }
+            op::GATHER => {
+                if o.law & GATHER_RUN != 0 {
+                    22
+                } else {
+                    let n = out_len();
+                    if n >= BULK_MIN {
+                        16
+                    } else {
+                        each(n, 16)
+                    }
+                }
+            }
+            op::SCATTER_ADD => {
+                let n = if o.n_in >= 2 { vlen(m.input(o, 1)) } else { 1 };
+                if n >= BULK_MIN {
+                    16
+                } else {
+                    each(n, 18)
+                }
+            }
+            op::BROADCAST | op::RESHAPE => copy(out_len()),
+            op::CONCAT => (0..o.n_in as usize)
+                .map(|k| copy(vlen(m.input(o, k))))
+                .fold(0usize, usize::saturating_add),
+            op::CALL_KERNEL | op::RNG => {
+                if density_pullback(o) {
+                    32
+                } else {
+                    let dyn_fill = m
+                        .sites
+                        .get(o.aux as usize)
+                        .is_some_and(|s| s.dyn_lengths != 0);
+                    let base =
+                        24 + (o.n_in as usize + o.n_out as usize) * if dyn_fill { 6 } else { 2 };
+                    if o.flags & K_COMPENSATED != 0 {
+                        base + 24
+                    } else {
+                        base
+                    }
+                }
+            }
+            op::FOR => {
+                let body_cost = child_costs[0];
+                let carry_once = assign_outs();
+                let push_trip = if o.law & LOOP_PUSH_TRIP != 0 { 22 } else { 0 };
+                let unroll_trips = if o.law & FOR_REVERSE == 0 && o.n_in >= 2 && o.n_regions >= 1 {
+                    let c_of = |v: u32| -> Option<i64> {
+                        let &off = self.facts.consts.get(&v)?;
+                        let c = *m.pool.get(off as usize)?;
+                        (c == c.trunc() && c.abs() <= EXACT_F64_INT as f64).then_some(c as i64)
+                    };
+                    if let (Some(lo), Some(hi)) = (c_of(m.input(o, 0)), c_of(m.input(o, 1))) {
+                        let n = (hi as i128 - lo as i128 + 1).max(0);
+                        (n <= UNROLL_TRIPS && n * (body_ops as i128) < UNROLL_OPS as i128)
+                            .then_some(n as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let loop_cost = if let Some(n) = unroll_trips {
+                    n.saturating_mul(body_cost.saturating_add(carry_once))
+                        .saturating_add(carry_once)
+                        .saturating_add(16)
+                } else if (o.law & FOR_BLOCK) != 0
+                    && (o.law & LOOP_PUSH_TRIP) == 0
+                    && o.n_out == 0
+                    && (self.target.opt || (o.law & FOR_CHUNK_REDUCE) != 0)
+                {
+                    // 4x unrolled F64X2 SIMD block loop + up to 2 cold scalar
+                    // replays + scalar tail (`block_simd.rs`).
+                    body_cost.saturating_mul(7).saturating_add(160)
+                } else {
+                    // `counted_loop` emits one body copy plus loop control and
+                    // init/yield/exit carried assignments.
+                    body_cost
+                        .saturating_add(carry_once.saturating_mul(3))
+                        .saturating_add(push_trip)
+                        .saturating_add(35)
+                };
+                // `lower_for` specializes `foreign_consts` at the outermost `For` only.
+                let dup = if !in_guarded && self.target.opt && self.fi == m.entries[1] {
+                    2
+                } else {
+                    1
+                };
+                loop_cost.saturating_mul(dup)
+            }
+            op::WHILE => {
+                let carry_once = assign_outs();
+                let push_trip = if o.law & LOOP_PUSH_TRIP != 0 { 22 } else { 0 };
+                // `lower_while` emits 4 parallel assignments (init, cond-in, body-in, exit).
+                child_sum
+                    .saturating_add(carry_once.saturating_mul(4))
+                    .saturating_add(push_trip)
+                    .saturating_add(35)
+            }
+            op::IF => {
+                let push_bit = if o.law & IF_PUSH_BIT != 0 { 24 } else { 0 };
+                child_sum
+                    .saturating_add(assign_outs().saturating_mul(2))
+                    .saturating_add(push_bit)
+                    .saturating_add(16)
+            }
+            op::YIELD => 0,
+            op::TARGET_ADD => {
+                let per = if o.flags & K_COMPENSATED != 0 { 14 } else { 5 };
+                each(out_len(), per) + 8
+            }
+            op::REJECT | op::FATAL_ERROR | op::PRINT => 16 + 7 * o.n_in as usize,
+            op::CHECK_INDEX => 18,
+            op::DOT_RUN => 28,
+            op::TAPE_PUSH_F64 => {
+                // `push_f64` emits a separate reserve + address calc + copy per operand.
+                (0..o.n_in as usize)
+                    .map(|k| 26 + copy(vlen(m.input(o, k))))
+                    .fold(0usize, usize::saturating_add)
+            }
+            op::TAPE_POP_F64 | op::TAPE_READ_F64 => {
+                // One `take` + base calc, then a separate copy per output.
+                22 + (0..o.n_out as usize)
+                    .map(|k| 2 + copy(vlen(m.output(o, k))))
+                    .fold(0usize, usize::saturating_add)
+            }
+            op::TAPE_PUSH_BIT
+            | op::TAPE_POP_BIT
+            | op::TAPE_READ_BIT
+            | op::TAPE_PUSH_TRIP
+            | op::TAPE_POP_TRIP
+            | op::TAPE_READ_TRIP => 22,
+            op::ADJ_ACCUM => {
+                let comp = o.flags & K_COMPENSATED != 0;
+                // Broadcast pullbacks have scalar dst but vector value/seed inputs.
+                let width = (0..o.n_in as usize)
+                    .map(|k| vlen(m.input(o, k)))
+                    .max()
+                    .unwrap_or(1);
+                match o.sub {
+                    adj::DOT_RULE => 36,
+                    adj::ASSIGN => copy(width),
+                    adj::WHOLE => each(width, if comp { 14 } else { 5 }),
+                    adj::UNARY_RULE => each(width, 16),
+                    adj::BINARY_RULE => each(width, 22),
+                    adj::TERNARY_RULE => each(width, 26),
+                    _ => each(width, 18),
+                }
+            }
+            op::ADJ_ZERO => 14,
+            op::ADJ_READ => copy(out_len()),
+            _ => child_sum.saturating_add(16),
+        }
     }
 }
-
 struct Sigs {
     un: SigRef,
     bin: SigRef,
@@ -853,16 +1240,10 @@ fn compile_fn(
     facts: &SlotFacts,
     plans: &Plans,
 ) -> Result<Vec<u8>, Fail> {
-    finish_fn(
-        build(m, fi, target, body, chunks, facts, plans, false)?.0,
-        target,
-    )
+    finish_fn(build(m, fi, target, body, chunks, facts, plans)?, target)
 }
 
 /// The Cranelift function for `body` of function `fi`, not yet compiled.
-/// With `measure`, also the function's instruction count after each op
-/// of a `FnBody::Range`.
-#[allow(clippy::too_many_arguments)]
 fn build(
     m: &Module,
     fi: u32,
@@ -871,8 +1252,7 @@ fn build(
     chunks: &Chunks,
     facts: &SlotFacts,
     plans: &Plans,
-    measure: bool,
-) -> Result<(Function, Vec<usize>), Fail> {
+) -> Result<Function, Fail> {
     let isa = &*target.isa;
     let cc: CallConv = isa.default_call_conv();
     let mut sig = Signature::new(cc);
@@ -880,7 +1260,6 @@ fn build(
     sig.params.push(AbiParam::new(PTR));
     sig.returns.push(AbiParam::new(I32));
     let mut func = Function::with_name_signature(UserFuncName::default(), sig);
-    let after;
     let mut fctx = FunctionBuilderContext::new();
     {
         let mut b = FunctionBuilder::new(&mut func, &mut fctx);
@@ -978,6 +1357,8 @@ fn build(
             on_stack: vec![false; m.regions.len()],
             depth: 0,
             msg_slot: None,
+            msg_args_slot: None,
+            max_msg_in: max_msg_in_body(m, f, body, chunks),
             tmp: None,
             fail,
             uses_adj: false,
@@ -1009,7 +1390,6 @@ fn build(
             local_slots: Default::default(),
             unrolled: Vec::new(),
             code_base,
-            op_insts: measure.then(Vec::new),
         };
         l.b.switch_to_block(start);
         let light = light && !l.promo.slots.is_empty();
@@ -1026,7 +1406,6 @@ fn build(
             l.light_depth -= 1;
         }
         debug_assert!(l.scopes.is_empty());
-        after = l.op_insts.take().unwrap_or_default();
         if l.tape_used {
             l.sync_tape();
         }
@@ -1090,7 +1469,7 @@ fn build(
         l.b.seal_all_blocks();
         l.b.finalize(isa.frontend_config());
     }
-    Ok((func, after))
+    Ok(func)
 }
 
 /// Compiles a function that `build` made.
@@ -1188,15 +1567,12 @@ fn pure_op(o: &Op, native_round: bool) -> Option<bool> {
 }
 
 /// Whether op `o` hands the runtime pointers to its operands' slots, so
-/// that `plan` must keep them in memory. A message (Reject, FatalError,
-/// Print) copies its scalar operands to the stack (`message_op`), so only
-/// a longer operand, whose slots are never promoted, is passed in place.
-fn passes_pointers(m: &Module, o: &Op) -> bool {
+/// that `plan` must keep scalar operands in memory. A message (Reject,
+/// FatalError, Print) copies its scalar operands to the stack (`message_op`),
+/// and multi-element values are never promoted, so messages need no pinning.
+fn passes_pointers(o: &Op) -> bool {
     match o.kind {
         op::CALL_KERNEL => !density_pullback(o),
-        op::REJECT | op::FATAL_ERROR | op::PRINT => {
-            (0..o.n_in as usize).any(|k| m.ty(m.input(o, k)).len != 1)
-        }
         op::RNG => true,
         op::ADJ_ACCUM => o.sub == adj::DOT_RULE,
         op::DOT_RUN => true,
@@ -1334,6 +1710,39 @@ fn fixed_values(m: &Module) -> HashMap<u32, (Sp, i64)> {
     out
 }
 
+/// Function `fi` as built after `Planner` chunking, in Cranelift's text form,
+/// for tests of parent-vs-child chunk lowering.
+#[cfg(test)]
+pub(crate) fn planned_function_clif(m: &Module, fi: u32, level: u32) -> Result<String, Fail> {
+    let target = make_isa(&crate::Options {
+        abi_version: crate::slr1::ABI_VERSION,
+        flags: 0,
+        opt_level: level,
+        reserved: 0,
+    })?;
+    let f = &m.functions[fi as usize];
+    let plans = Plans::of(m, f, &multi_vals(m));
+    let facts = slot_facts(m);
+    let mut code = Pieces::default();
+    let mut chunks = Chunks::default();
+    if !light_body(m, f) {
+        let mut on_stack = vec![false; m.regions.len()];
+        let mut plan = Planner {
+            m,
+            fi,
+            target: &target,
+            code: &mut code,
+            chunks: &mut chunks,
+            facts: &facts,
+            plans: &plans,
+            sizes: vec![None; m.regions.len()],
+        };
+        plan.region(f.body, &mut on_stack, 0, false)?;
+    }
+    let func = build(m, fi, &target, FnBody::Whole, &chunks, &facts, &plans)?;
+    Ok(func.display().to_string())
+}
+
 /// Function `fi` as built for a whole-function compile, in Cranelift's
 /// text form, for tests of the code's shape.
 #[cfg(test)]
@@ -1347,7 +1756,7 @@ pub(crate) fn function_clif(m: &Module, fi: u32, level: u32) -> Result<String, F
     let f = &m.functions[fi as usize];
     let plans = Plans::of(m, f, &multi_vals(m));
     let facts = slot_facts(m);
-    let (func, _) = build(
+    let func = build(
         m,
         fi,
         &target,
@@ -1355,7 +1764,6 @@ pub(crate) fn function_clif(m: &Module, fi: u32, level: u32) -> Result<String, F
         &Chunks::default(),
         &facts,
         &plans,
-        false,
     )?;
     Ok(func.display().to_string())
 }
@@ -1552,8 +1960,9 @@ pub(crate) fn straight_kernel_calls(m: &Module) -> usize {
 }
 
 /// Whether For or While `o` is a light loop (see `Promo`): its regions
-/// pass no pointer to a callout other than a kernel and hold fewer than
-/// `LIGHT_OPS` ops.
+/// hold fewer than `LIGHT_OPS` ops (and are well-formed within `MAX_DEPTH`).
+/// Pointer-passing ops (`passes_pointers`) pin their own scalar operands in
+/// `plan`, so they do not disqualify surrounding scalar promotion.
 fn light_loop(m: &Module, o: &Op) -> bool {
     light_regions(m, (0..o.n_regions as usize).map(|k| m.region_of(o, k)))
 }
@@ -1571,32 +1980,21 @@ fn light_body(m: &Module, f: &crate::slr1::Func) -> bool {
     light_regions_limit(m, std::iter::once(f.body), limit)
 }
 
-/// Whether regions `rs` pass no pointer to a callout other than a kernel
-/// and hold fewer than `LIGHT_OPS` ops together.
+/// Whether regions `rs` hold fewer than `LIGHT_OPS` ops together (and are
+/// well-formed within `MAX_DEPTH`).
 fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
     light_regions_limit(m, rs, LIGHT_OPS)
 }
 
 fn light_regions_limit(m: &Module, rs: impl Iterator<Item = u32>, limit: usize) -> bool {
-    fn calls(m: &Module, r: u32, depth: u32) -> bool {
-        let ri = r as usize;
-        if ri >= m.regions.len() || depth >= MAX_DEPTH {
-            return true;
-        }
-        m.regions[ri].ops.iter().any(|&oi| {
-            let io = m.ops[oi as usize];
-            (passes_pointers(m, &io) && io.kind != op::CALL_KERNEL)
-                || (0..io.n_regions as usize).any(|k| calls(m, m.region_of(&io, k), depth + 1))
-        })
-    }
     let mut n = 0;
     for r in rs {
-        if calls(m, r, 0) {
+        n += region_size(m, r, limit - n, 0);
+        if n >= limit {
             return false;
         }
-        n += region_size(m, r, limit, 0);
     }
-    n < limit
+    true
 }
 
 /// Promoted scalar slots of a light `ROLE_FWDBWD` function that never cross
@@ -1707,8 +2105,29 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
         loop_slots: HashSet<(Sp, i64)>,
         pinned: HashSet<(Sp, i64)>,
         on_stack: Vec<bool>,
+        sizes: Vec<Option<usize>>,
     }
     impl Scan<'_> {
+        fn region_ops(&mut self, r: u32, depth: u32) -> usize {
+            region_ops_memo(
+                self.m,
+                r,
+                LIGHT_OPS,
+                &mut self.on_stack,
+                &mut self.sizes,
+                depth,
+            )
+        }
+        fn is_light_loop(&mut self, o: &Op, depth: u32) -> bool {
+            let mut n = 0usize;
+            for k in 0..o.n_regions as usize {
+                n = n.saturating_add(self.region_ops(self.m.region_of(o, k), depth + 1));
+                if n >= LIGHT_OPS {
+                    return false;
+                }
+            }
+            true
+        }
         fn touch(&mut self, v: u32, in_loop: bool, pin: bool) {
             let t = self.m.ty(v);
             let cell = cell_at(self.f, v);
@@ -1737,7 +2156,7 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
             }
             for &oi in &self.m.regions[ri].ops {
                 let o = self.m.ops[oi as usize];
-                let pin = passes_pointers(self.m, &o);
+                let pin = passes_pointers(&o);
                 for k in 0..o.n_in as usize {
                     self.touch(self.m.input(&o, k), in_loop, pin);
                 }
@@ -1763,7 +2182,8 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
                     }
                 }
                 let looping = in_loop
-                    || ((o.kind == op::FOR || o.kind == op::WHILE) && light_loop(self.m, &o));
+                    || ((o.kind == op::FOR || o.kind == op::WHILE)
+                        && self.is_light_loop(&o, depth));
                 for k in 0..o.n_regions as usize {
                     self.region(self.m.region_of(&o, k), looping, depth + 1);
                 }
@@ -1777,6 +2197,7 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
         loop_slots: HashSet::default(),
         pinned: HashSet::default(),
         on_stack: vec![false; m.regions.len()],
+        sizes: vec![None; m.regions.len()],
     };
     s.region(f.body, light, 0);
     let multi_adj = merge_ranges(
@@ -1934,18 +2355,140 @@ fn count_uses(m: &Module, r: u32, uses: &mut [u32], on_stack: &mut Vec<bool>, de
     on_stack[ri] = false;
 }
 
-/// Ops in region `r` and its nested regions, up to `cap`.
+/// Maximum `n_in` among `PRINT`/`REJECT`/`FATAL_ERROR` ops lowered directly in
+/// `body` (skipping child regions that `Lower::region` dispatches via
+/// `call_chunk`, since those chunks allocate their own frame).
+fn max_msg_in_body(m: &Module, f: &crate::slr1::Func, body: FnBody, chunks: &Chunks) -> i64 {
+    fn walk_op(
+        m: &Module,
+        oi: u32,
+        chunks: &Chunks,
+        on_stack: &mut [bool],
+        depth: u32,
+        best: &mut i64,
+    ) {
+        let Some(&o) = m.ops.get(oi as usize) else {
+            return;
+        };
+        if matches!(o.kind, op::PRINT | op::REJECT | op::FATAL_ERROR) {
+            *best = (*best).max(o.n_in as i64);
+        }
+        for k in 0..o.n_regions as usize {
+            walk_region(m, m.region_of(&o, k), chunks, on_stack, depth + 1, best);
+        }
+    }
+    fn walk_region(
+        m: &Module,
+        r: u32,
+        chunks: &Chunks,
+        on_stack: &mut [bool],
+        depth: u32,
+        best: &mut i64,
+    ) {
+        let ri = r as usize;
+        if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH || chunks.contains_key(&r) {
+            return;
+        }
+        on_stack[ri] = true;
+        for &oi in &m.regions[ri].ops {
+            walk_op(m, oi, chunks, on_stack, depth, best);
+        }
+        on_stack[ri] = false;
+    }
+    let mut on_stack = vec![false; m.regions.len()];
+    let mut best = 0i64;
+    match body {
+        FnBody::Whole => walk_region(m, f.body, chunks, &mut on_stack, 0, &mut best),
+        FnBody::Range(r, start, end) => {
+            if let Some(reg) = m.regions.get(r as usize) {
+                on_stack[r as usize] = true;
+                for &oi in &reg.ops[start.min(reg.ops.len())..end.min(reg.ops.len())] {
+                    walk_op(m, oi, chunks, &mut on_stack, 0, &mut best);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Weighted op cost for `light_regions_limit` / `region_size`: wide variadic
+/// ops (`PRINT`/`REJECT`/`FATAL_ERROR`, `TAPE_*_F64`, `CONCAT`, `CALL_KERNEL`,
+/// `RNG`) scale with their emitted instruction cost per operand so a function
+/// of many wide ops cannot bypass `Planner` chunking.
+fn op_weight(o: &Op) -> usize {
+    match o.kind {
+        op::TAPE_PUSH_F64 => 1 + 4 * (o.n_in as usize),
+        op::TAPE_POP_F64 | op::TAPE_READ_F64 => 1 + (o.n_out as usize),
+        op::PRINT | op::REJECT | op::FATAL_ERROR => 1 + (o.n_in as usize),
+        op::CONCAT | op::CALL_KERNEL | op::RNG => 1 + (o.n_in as usize + o.n_out as usize) / 4,
+        _ => 1,
+    }
+}
+
+/// Memoized weighted op count of region `r` (capped at `cap`). Recursively
+/// populates `sizes` for every visited descendant region so each region is
+/// scanned at most once.
+fn region_ops_memo(
+    m: &Module,
+    r: u32,
+    cap: usize,
+    on_stack: &mut [bool],
+    sizes: &mut [Option<usize>],
+    depth: u32,
+) -> usize {
+    let ri = r as usize;
+    if ri >= m.regions.len() || depth >= MAX_DEPTH {
+        return cap;
+    }
+    if let Some(n) = sizes[ri] {
+        return n.min(cap);
+    }
+    if on_stack[ri] {
+        return cap;
+    }
+    on_stack[ri] = true;
+    let mut n = 0usize;
+    for &oi in &m.regions[ri].ops {
+        let Some(&o) = m.ops.get(oi as usize) else {
+            continue;
+        };
+        n = n.saturating_add(op_weight(&o));
+        if n >= cap {
+            n = cap;
+            break;
+        }
+        for k in 0..o.n_regions as usize {
+            let c = region_ops_memo(m, m.region_of(&o, k), cap, on_stack, sizes, depth + 1);
+            n = n.saturating_add(c);
+            if n >= cap {
+                n = cap;
+                break;
+            }
+        }
+        if n >= cap {
+            break;
+        }
+    }
+    on_stack[ri] = false;
+    sizes[ri] = Some(n);
+    n
+}
+
+/// Weighted ops in region `r` and its nested regions, up to `cap`.
 fn region_size(m: &Module, r: u32, cap: usize, depth: u32) -> usize {
     let ri = r as usize;
     if ri >= m.regions.len() || depth >= MAX_DEPTH {
         return cap;
     }
-    let mut n = 0;
+    let mut n = 0usize;
     for &oi in &m.regions[ri].ops {
-        n += 1;
         let o = m.ops[oi as usize];
+        n = n.saturating_add(op_weight(&o));
+        if n >= cap {
+            return cap;
+        }
         for k in 0..o.n_regions as usize {
-            n += region_size(m, m.region_of(&o, k), cap, depth + 1);
+            n = n.saturating_add(region_size(m, m.region_of(&o, k), cap - n, depth + 1));
             if n >= cap {
                 return cap;
             }
@@ -2130,6 +2673,10 @@ struct Lower<'a, 'b> {
     depth: u32,
     /// Stack buffer for message text, and its size.
     msg_slot: Option<(cranelift_codegen::ir::StackSlot, u32)>,
+    /// Reusable stack buffer for `message_op` operand arrays, and its size.
+    msg_args_slot: Option<(cranelift_codegen::ir::StackSlot, u32)>,
+    /// Maximum `n_in` among `PRINT`/`REJECT`/`FATAL_ERROR` ops in this `FnBody`.
+    max_msg_in: i64,
     /// Scratch for callout results (`tmp_slot`).
     tmp: Option<cranelift_codegen::ir::StackSlot>,
     fail: Block,
@@ -2202,9 +2749,6 @@ struct Lower<'a, 'b> {
     unrolled: Vec<(u32, usize)>,
     /// Per loop body, the slots that `local_slots` finds.
     local_slots: HashMap<u32, std::rc::Rc<HashSet<i64>>>,
-    /// With `Some`, `region_range` records the instruction count after
-    /// each op.
-    op_insts: Option<Vec<usize>>,
     /// The address of the code buffer, the second argument.
     code_base: Value,
 }
@@ -3557,9 +4101,6 @@ impl<'a, 'b> Lower<'a, 'b> {
         for &oi in &self.m.regions[ri].ops[start..end] {
             let o = self.m.ops[oi as usize];
             self.op(oi, &o)?;
-            if let Some(v) = &mut self.op_insts {
-                v.push(self.b.func.dfg.num_insts());
-            }
         }
         self.depth -= 1;
         self.on_stack[ri] = false;
