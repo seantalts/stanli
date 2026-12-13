@@ -3017,7 +3017,10 @@ class MirInterp {
       for (size_t i = 0; i < n; ++i)
         r.r[i] = a.r[a.r.size() == 1 ? 0 : i] * b.r[b.r.size() == 1 ? 0 : i];
       r.dims = broadcast_dims(a, b);
-      if (a.is_int && b.is_int && a.i.size() == 1 && b.i.size() == 1) {
+      if ((e.unsized.leaf == mir::UnsizedLeaf::Unknown ||
+           mir::is_unsized(e, mir::UnsizedLeaf::Int)) &&
+          a.is_int && b.is_int && is_scalar(a) && is_scalar(b) &&
+          a.i.size() == 1 && b.i.size() == 1) {
         const int q = int_arith(IntOp::Mul, a.i[0], b.i[0]);
         r.is_int = true;
         r.i = {q};
@@ -3769,7 +3772,9 @@ class MirInterp {
     }
     if (e.name == "FnMakeArray" || e.name == "FnMakeRowVec") {
       Value o;
-      o.is_int = true;
+      // Row-vector/matrix literals in Stan are always real-valued, and an empty
+      // literal carries no integer elements.
+      o.is_int = (e.name == "FnMakeArray") && !e.args.empty();
       bool have_elem = false;
       bool rows_mode = false;
       int64_t row_len = 0;

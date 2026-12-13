@@ -9999,10 +9999,10 @@ int main() {
 
   // MirInterp FnMakeArray / FnMakeRowVec shape validation (no heap OOB read or
   // silent truncation on ragged elements) and valid nested/mixed literals.
+  // Note: Stanli's flat rectangular MirVal cannot represent ragged nested array
+  // temporaries; rejecting them with std::invalid_argument prevents OOB reads.
   {
     namespace pw = stanli::portable_writer;
-    const mir::UnsizedView kInt{0, mir::UnsizedLeaf::Int};
-    const mir::UnsizedView kReal{0, mir::UnsizedLeaf::Real};
     const mir::UnsizedView kRowVec{0, mir::UnsizedLeaf::RowVector};
     const mir::UnsizedView kMat{0, mir::UnsizedLeaf::Matrix};
     const mir::UnsizedView kIntArr1{1, mir::UnsizedLeaf::Int};
@@ -10129,12 +10129,42 @@ int main() {
             "FnMakeRowVec mixed real-then-int matrix literal");
     }
     {
+      set_entry("m2x3_b", {10, 20, 30, 40, 50, 60}, {2, 3});
       const DataMap::Entry v = interp.eval(
           make_internal("FnMakeArray", kMatArr1,
-                        {pw::var("m2x3", kMat), pw::var("m2x3", kMat)}));
+                        {pw::var("m2x3", kMat), pw::var("m2x3_b", kMat)}));
       check(!v.is_int && v.dims == std::vector<int64_t>({2, 2, 3}) &&
-                v.r.size() == 12,
-            "FnMakeArray valid array of 2x3 matrices");
+                v.r == std::vector<double>(
+                           {1, 10, 2, 20, 3, 30, 4, 40, 5, 50, 6, 60}),
+            "FnMakeArray valid array of 2x3 matrices preserves exact cells");
+    }
+    {
+      // Empty [] and matching zero-sized containers {matrix[0, 3], matrix[0,
+      // 3]}.
+      const DataMap::Entry empty_rv =
+          interp.eval(make_internal("FnMakeRowVec", kRowVec, {}));
+      check(!empty_rv.is_int && empty_rv.i.empty() && empty_rv.r.empty() &&
+                empty_rv.dims == std::vector<int64_t>({0}),
+            "FnMakeRowVec empty [] has dims {0} and is real");
+      set_entry("m0x3", {}, {0, 3});
+      const DataMap::Entry zarr = interp.eval(
+          make_internal("FnMakeArray", kMatArr1,
+                        {pw::var("m0x3", kMat), pw::var("m0x3", kMat)}));
+      check(!zarr.is_int && zarr.r.empty() &&
+                zarr.dims == std::vector<int64_t>({2, 0, 3}),
+            "FnMakeArray matching zero-sized matrices preserves dims {2,0,3}");
+    }
+    {
+      // Scaling a 1-element row_vector literal of LitInt must stay real
+      // (2500000000.0), never wrapping via 32-bit integer multiply.
+      mir::Expr rv1 =
+          make_internal("FnMakeRowVec", kRowVec, {pw::lit_int(50000)});
+      mir::Expr scaled =
+          pw::call("Times__", kRowVec, {pw::lit_int(50000), rv1});
+      const DataMap::Entry v = interp.eval(scaled);
+      check(!v.is_int && v.i.empty() && v.dims == std::vector<int64_t>({1}) &&
+                v.r.size() == 1 && v.r[0] == 2500000000.0,
+            "MirInterp 50000 * [50000] stays real 2500000000.0");
     }
   }
 
@@ -10171,6 +10201,18 @@ int main() {
         "50000 * 50000",
         pw::call("Times__", kInt, {pw::lit_int(50000), pw::lit_int(50000)}),
         stanli::int_arith(stanli::IntOp::Mul, 50000, 50000));
+    {
+      // Exercise the untyped Times__ scalar-int fallback directly (clear
+      // operand type metadata so builtin registry lookup returns nullptr).
+      mir::Expr lhs = pw::lit_int(50000);
+      lhs.unsized = mir::UnsizedView{};
+      mir::Expr untyped_mul =
+          pw::call("Times__", mir::UnsizedView{}, {lhs, pw::lit_int(50000)});
+      check(stanli::function_spec(untyped_mul) == nullptr,
+            "untyped Times__ bypasses builtin registry");
+      check_int_val("untyped 50000 * 50000", untyped_mul,
+                    stanli::int_arith(stanli::IntOp::Mul, 50000, 50000));
+    }
     check_int_val("-INT_MIN", pw::call("PMinus__", kInt, {pw::lit_int(kMin)}),
                   kMin);
 
@@ -10186,7 +10228,8 @@ int main() {
                     pw::call("abs", kInt, {pw::var("u", kInt)}), kMin);
     }
 
-    // Constant-folded and runtime abs(INT_MIN) through StanLIR lowering.
+    // Constant-folded and genuinely runtime (branch-selected) abs(INT_MIN)
+    // through StanLIR lowering and execution.
     {
       mir::Program prog;
       mir::SizedType int_st;
@@ -10205,7 +10248,18 @@ int main() {
       mir::Expr theta_e = pw::var("theta", kReal);
       theta_e.data_only = false;
       mir::Expr folded_abs = pw::call("abs", kInt, {pw::lit_int(kMin)});
-      mir::Expr runtime_abs = pw::call("abs", kInt, {pw::var("x_int", kInt)});
+      // Select between x_int and 0 on a parameter condition so the operand to
+      // abs() is genuinely unknown at compile time (must emit UnaryOp::IAbs).
+      mir::Expr cond =
+          pw::call("Greater__", kInt, {theta_e, pw::lit_real(0.0)});
+      cond.data_only = false;
+      mir::Expr dyn_int;
+      dyn_int.kind = mir::Expr::TernaryIf;
+      dyn_int.unsized = kInt;
+      dyn_int.data_only = false;
+      dyn_int.args = {cond, pw::var("x_int", kInt), pw::lit_int(0)};
+      mir::Expr runtime_abs = pw::call("abs", kInt, {std::move(dyn_int)});
+      runtime_abs.data_only = false;
       mir::Expr first = pw::call("Plus__", kReal, {theta_e, folded_abs});
       first.data_only = false;
       mir::Expr sum_e = pw::call("Plus__", kReal, {first, runtime_abs});
@@ -10218,6 +10272,15 @@ int main() {
       DataMap d;
       d.set_int("x_int", kMin);
       CompiledModel cm = compile_model(pw::write_v2(prog), d);
+      bool saw_iabs = false;
+      const auto& mod = *cm.program.program->module;
+      for (uint32_t i = 0; i < mod.num_ops(); ++i) {
+        const auto op = mod.op(stanli::ir::OpId{i});
+        if (op.kind == stanli::ir::OpKind::Unary &&
+            (stanli::ir::UnaryOp)op.sub == stanli::ir::UnaryOp::IAbs)
+          saw_iabs = true;
+      }
+      check(saw_iabs, "runtime abs(INT_MIN) emits UnaryOp::IAbs (not folded)");
       Executor ex(std::move(cm.program));
       ex.params_data()[0] = 0.5;
       double grad = 0.0;
