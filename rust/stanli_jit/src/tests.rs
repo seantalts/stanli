@@ -1216,6 +1216,22 @@ fn callouts() -> Vec<usize> {
         cb_unary_value as extern "C" fn(*mut u8, u32, f64, *mut f64) -> i32 as usize;
     t[fns::BINARY_VALUE as usize] =
         cb_binary_value as extern "C" fn(*mut u8, u32, f64, f64, *mut f64) -> i32 as usize;
+    extern "C" fn cb_dot_value(a: *const f64, b: *const f64, n: i64, _var: i32) -> f64 {
+        let mut s = 0.0;
+        for k in 0..n as isize {
+            s += unsafe { *a.offset(k) * *b.offset(k) };
+        }
+        s
+    }
+    extern "C" fn cb_dot_pullback(dst: *mut f64, other: *const f64, n: i64, seed: f64) {
+        for k in 0..n as isize {
+            unsafe { *dst.offset(k) += seed * *other.offset(k) };
+        }
+    }
+    t[fns::DOT_VALUE as usize] =
+        cb_dot_value as extern "C" fn(*const f64, *const f64, i64, i32) -> f64 as usize;
+    t[fns::DOT_PULLBACK as usize] =
+        cb_dot_pullback as extern "C" fn(*mut f64, *const f64, i64, f64) as usize;
     t[fns::BULK_ZERO as usize] = cb_bulk_zero as extern "C" fn(*mut f64, i64) as usize;
     t[fns::BULK_COPY as usize] = cb_bulk_copy as extern "C" fn(*mut f64, *const f64, i64) as usize;
     t[fns::BULK_FILL as usize] = cb_bulk_fill as extern "C" fn(*mut f64, f64, i64) as usize;
@@ -7600,5 +7616,718 @@ fn for_block_simd_adj_zero_whole_then_lp_accumulates() {
         let want = (n as f64) * (v_val + seed);
         assert_eq!(t0.f.lp, want, "force_soa={force_soa} O0");
         assert_eq!(t2.f.lp, want, "force_soa={force_soa} O2");
+    }
+}
+
+/// Loops containing `DOT_RUN` stay light: `plan` pins the op's own scalar
+/// operands while loop-carried scalars remain promoted in Cranelift SSA
+/// registers and match across O0 and O2 bit-for-bit.
+#[test]
+fn dot_run_keeps_loop_light_and_promotes_carried_scalar() {
+    let n = 4usize;
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let a = b.arg(n as i32, 0);
+    let bv = b.arg(n as i32, n as u32);
+    let lo = b.konst(0.0);
+    let nb = b.arg(1, (2 * n) as u32);
+    let hi = b.extract(nb, lo);
+    let zero = b.konst(0.0);
+    let ys = b.for_loop(lo, hi, &[zero], |b, iv, carried| {
+        let d = b.scalar();
+        b.emit(
+            op::DOT_RUN,
+            0,
+            0,
+            &[a, zero, bv, zero],
+            &[d],
+            0,
+            0,
+            n as u32,
+        );
+        let s = b.binary(B_ADD, carried[0], d);
+        let s = b.binary(B_ADD, s, iv);
+        vec![s]
+    });
+    b.target_add(ys[0]);
+    b.entries[0] = fwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+    assert!(
+        clif.lines()
+            .any(|l| l.starts_with("block") && l.contains(": f64")),
+        "expected promoted f64 SSA loop parameter despite DOT_RUN:\n{clif}"
+    );
+
+    let data = vec![1.0, 2.0, 3.0, 4.0, 0.5, -1.0, 2.5, 1.5, 5.0];
+    let table = callouts();
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let mut t0 = TestFrame::new(&b, 0, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, 0, data, &table);
+    assert_eq!(t0.run(&j0, 0), 0);
+    assert_eq!(t2.run(&j2, 0), 0);
+    let dot = 1.0 * 0.5 + -2.0 + 3.0 * 2.5 + 4.0 * 1.5;
+    let mut want = 0.0f64;
+    for i in 0..6 {
+        want = (want + dot) + (i as f64);
+    }
+    assert_eq!(t0.f.lp.to_bits(), want.to_bits());
+    assert_eq!(t2.f.lp.to_bits(), t0.f.lp.to_bits());
+}
+
+/// Loops containing `ADJ_ACCUM::DOT_RULE` stay light: carried scalars remain
+/// promoted in SSA registers and adjoints match across O0 and O2 bit-for-bit.
+#[test]
+fn dot_rule_keeps_loop_light_and_promotes_carried_scalar() {
+    use crate::slr1_gen::adj;
+    let n = 4usize;
+    let mut b = Builder::new();
+    let bwd = b.begin_function();
+    let a = b.arg(n as i32, 0);
+    let bv = b.arg(n as i32, n as u32);
+    let seed = b.arg(1, (2 * n) as u32);
+    let nb = b.arg(1, (2 * n + 1) as u32);
+    let lo = b.konst(0.0);
+    let hi = b.extract(nb, lo);
+    let zero = b.konst(0.0);
+    b.cells(bwd, &[a, bv]);
+    let ys = b.for_loop(lo, hi, &[zero], |b, iv, carried| {
+        b.emit(
+            op::ADJ_ACCUM,
+            adj::DOT_RULE,
+            3,
+            &[a, bv, a, zero, bv, zero, seed],
+            &[],
+            0,
+            0,
+            n as u32,
+        );
+        let s = b.binary(B_ADD, carried[0], iv);
+        vec![s]
+    });
+    b.target_add(ys[0]);
+    b.entries[1] = bwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let clif = crate::lower::function_clif(&m, bwd, 2).unwrap();
+    assert!(
+        clif.lines()
+            .any(|l| l.starts_with("block") && l.contains(": f64")),
+        "expected promoted f64 SSA loop parameter despite DOT_RULE:\n{clif}"
+    );
+
+    let data = vec![1.0, 2.0, 3.0, 4.0, 0.5, -1.0, 2.5, 1.5, 2.0, 4.0];
+    let table = callouts();
+    let n_adj = b.functions[bwd as usize].n_adj;
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+    assert_eq!(t0.run(&j0, 1), 0);
+    assert_eq!(t2.run(&j2, 1), 0);
+    assert_eq!(t0.f.lp.to_bits(), 10.0f64.to_bits());
+    assert_eq!(t2.f.lp.to_bits(), t0.f.lp.to_bits());
+    assert_eq!(t2.adj.len(), t0.adj.len());
+    let a_vals = [1.0, 2.0, 3.0, 4.0];
+    let b_vals = [0.5, -1.0, 2.5, 1.5];
+    let mut want_adj = vec![0.0f64; 2 * n];
+    for _ in 0..5 {
+        for k in 0..n {
+            want_adj[k] += 2.0 * b_vals[k];
+            want_adj[n + k] += 2.0 * a_vals[k];
+        }
+    }
+    for (k, ((&got2, &got0), &want)) in t2
+        .adj
+        .iter()
+        .zip(t0.adj.iter())
+        .zip(want_adj.iter())
+        .enumerate()
+    {
+        assert_eq!(got0.to_bits(), want.to_bits(), "O0 adj[{k}] mismatch");
+        assert_eq!(got2.to_bits(), got0.to_bits(), "O2 adj[{k}] mismatch");
+    }
+}
+
+/// Loops containing `op::RNG` stay light: `plan` pins the RNG op's own scalar
+/// operands (so a varying per-trip input is visible in memory and the output
+/// written by the callout is read back) while loop-carried scalars remain
+/// promoted in Cranelift SSA registers and match across O0 and O2 bit-for-bit.
+#[test]
+fn rng_keeps_loop_light_and_promotes_carried_scalar() {
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let nb = b.arg(1, 1);
+    let lo = b.konst(0.0);
+    let hi = b.extract(nb, lo);
+    let zero = b.konst(0.0);
+    let ys = b.for_loop(lo, hi, &[zero], |b, iv, carried| {
+        let mu = b.binary(B_ADD, x, iv);
+        let r = b.scalar();
+        b.emit(op::RNG, 0, 0, &[mu], &[r], 0, 0, 0);
+        let s = b.binary(B_ADD, carried[0], r);
+        vec![s]
+    });
+    b.target_add(ys[0]);
+    b.entries[0] = fwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+    assert!(
+        clif.lines()
+            .any(|l| l.starts_with("block") && l.contains(": f64")),
+        "expected promoted f64 SSA loop parameter despite op::RNG:\n{clif}"
+    );
+
+    // Reads ctx.in[0].data[0] (offset 0) and writes 2*in0 + 1 into ctx.out.data[0] (offset 104).
+    extern "C" fn cb_rng_step(ctx: *mut u8, _fn_ptr: *mut u8, _frame: *mut u8) -> i32 {
+        unsafe {
+            let in_ptr = *(ctx as *const *const f64);
+            let out_ptr = *(ctx.add(104) as *const *mut f64);
+            *out_ptr = 2.0 * (*in_ptr) + 1.0;
+        }
+        0
+    }
+    let mut table = callouts();
+    table[fns::CALL_KERNEL as usize] =
+        cb_rng_step as extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32 as usize;
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let mut t0 = TestFrame::new(&b, 0, vec![1.5, 5.0], &table);
+    let mut t2 = TestFrame::new(&b, 0, vec![1.5, 5.0], &table);
+    assert_eq!(t0.run(&j0, 0), 0);
+    assert_eq!(t2.run(&j2, 0), 0);
+    let mut want = 0.0f64;
+    for i in 0..=5 {
+        want += 2.0 * (1.5 + i as f64) + 1.0;
+    }
+    assert_eq!(t0.f.lp.to_bits(), want.to_bits());
+    assert_eq!(t2.f.lp.to_bits(), t0.f.lp.to_bits());
+}
+
+/// Loops containing vector `PRINT`, `REJECT`, and `FATAL_ERROR` stay light:
+/// multi-element values are never promoted and scalar operands are copied to
+/// the stack in `message_op`, so loop-carried scalars remain in SSA registers.
+#[test]
+fn vector_messages_keep_loops_light_and_promote_carried_scalar() {
+    let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
+    let vec_arg = [10.0, 20.0, 30.0];
+    for (kind, k) in [(op::PRINT, 0), (op::REJECT, 1), (op::FATAL_ERROR, 2)] {
+        let mut b = Builder::new();
+        b.messages = vec![b"m".to_vec()];
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let v = b.arg(vec_arg.len() as i32, xs.len() as u32);
+        let lo = b.konst(0.0);
+        let nb = b.arg(1, (xs.len() + vec_arg.len()) as u32);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let limit = b.konst(4.0);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let s = b.binary(B_ADD, c[0], xi);
+            let big = b.cmp(C_GT, s, limit);
+            b.if_else(
+                big,
+                0,
+                |b| {
+                    b.emit(kind, 0, 0, &[v, s], &[], 0, 0, 0);
+                    vec![]
+                },
+                |_| vec![],
+            );
+            vec![s]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        assert!(
+            clif.lines()
+                .any(|l| l.starts_with("block") && l.contains(": f64")),
+            "expected promoted f64 SSA loop parameter despite vector message kind={k}:\n{clif}"
+        );
+        let mut data = xs.to_vec();
+        data.extend_from_slice(&vec_arg);
+        data.push((xs.len() - 1) as f64);
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let mut t0 = TestFrame::new(&b, 0, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, 0, data, &table);
+        let rc0 = t0.run(&j0, 0);
+        let rc2 = t2.run(&j2, 0);
+        assert_eq!(rc2, rc0, "kind={k} rc mismatch");
+        assert_eq!(t2.errors, t0.errors, "kind={k} messages mismatch");
+        assert_eq!(t2.f.lp.to_bits(), t0.f.lp.to_bits(), "kind={k} lp mismatch");
+        assert!(!t2.errors.is_empty(), "kind={k} expected message to fire");
+    }
+}
+
+/// Non-light functions exceeding `CHUNK_INSTS` are partitioned into chunks by
+/// the O(N) `Planner` cost estimator and match across O0 and O2 bit-for-bit.
+#[test]
+fn planner_chunks_large_non_light_function_and_matches_o0_o2() {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let inc = b.konst(0.25);
+    let mut acc = x;
+    // > LIGHT_OPS (1024) ops so the function is non-light and exceeds CHUNK_INSTS.
+    for _ in 0..1100 {
+        acc = b.binary(B_ADD, acc, inc);
+    }
+    b.target_add(acc);
+    b.entries[0] = fwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let compiled = crate::lower::compile(
+        &m,
+        &crate::Options {
+            abi_version: crate::slr1::ABI_VERSION,
+            flags: crate::FLAG_VERIFY_IR,
+            opt_level: 2,
+            reserved: 0,
+        },
+    )
+    .expect("compile chunked function");
+    assert!(
+        compiled
+            .symbols
+            .iter()
+            .any(|(_, _, name)| name.contains("_r")),
+        "expected Planner to emit region chunks, got symbols: {:?}",
+        compiled.symbols.iter().map(|s| &s.2).collect::<Vec<_>>()
+    );
+
+    let table = callouts();
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let mut t0 = TestFrame::new(&b, 0, vec![1.5], &table);
+    let mut t2 = TestFrame::new(&b, 0, vec![1.5], &table);
+    assert_eq!(t0.run(&j0, 0), 0);
+    assert_eq!(t2.run(&j2, 0), 0);
+    assert_eq!(t0.f.lp.to_bits(), (1.5f64 + 1100.0 * 0.25).to_bits());
+    assert_eq!(t2.f.lp.to_bits(), t0.f.lp.to_bits());
+}
+
+/// Mixed vector + promoted-scalar `REJECT` inside a light loop flushes the
+/// observable promoted adjoint prefix accumulated on prior trips before aborting.
+#[test]
+fn vector_reject_flushes_promoted_adjoint_prefix() {
+    use crate::slr1_gen::adj;
+    let xs = [1.0, 2.0, -5.0, 4.0];
+    let vec_arg = [7.0, 8.0, 9.0];
+    let mut b = Builder::new();
+    b.messages = vec![b"bad".to_vec()];
+    let bwd = b.begin_function();
+    let x = b.arg(xs.len() as i32, 0);
+    let v = b.arg(vec_arg.len() as i32, xs.len() as u32);
+    let dst = b.arg(1, (xs.len() + vec_arg.len()) as u32);
+    let nb = b.arg(1, (xs.len() + vec_arg.len() + 1) as u32);
+    let lo = b.konst(0.0);
+    let hi = b.extract(nb, lo);
+    let zero = b.konst(0.0);
+    b.cells(bwd, &[dst]);
+    let out = b.for_loop(lo, hi, &[zero], |b, iv, c| {
+        let xi = b.extract(x, iv);
+        let s = b.binary(B_ADD, c[0], xi);
+        let neg = b.cmp(cmp::LT, xi, zero);
+        b.if_else(
+            neg,
+            0,
+            |b| {
+                b.emit(op::REJECT, 0, 0, &[v, s], &[], 0, 0, 0);
+                vec![]
+            },
+            |_| vec![],
+        );
+        b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[dst, xi], &[], 0, 0, 0);
+        vec![s]
+    });
+    b.target_add(out[0]);
+    b.entries[1] = bwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let clif = crate::lower::function_clif(&m, bwd, 2).unwrap();
+    assert!(
+        clif.lines()
+            .any(|l| l.starts_with("block") && l.contains(": f64")),
+        "expected promoted f64 SSA loop parameter despite vector REJECT:\n{clif}"
+    );
+
+    let mut data = xs.to_vec();
+    data.extend_from_slice(&vec_arg);
+    data.push(0.0); // dst
+    data.push((xs.len() - 1) as f64);
+    let table = callouts();
+    let n_adj = b.functions[bwd as usize].n_adj;
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+    assert_eq!(t0.run(&j0, 1), 1);
+    assert_eq!(t2.run(&j2, 1), 1);
+    assert_eq!(
+        t0.errors,
+        vec!["message kind=1 id=0 [7.0, 8.0, 9.0] [-2.0]"]
+    );
+    assert_eq!(t2.errors, t0.errors);
+    // Trips 0 and 1 accumulated 1.0 + 2.0 = 3.0 into dst's adjoint cell before trip 2 rejected.
+    assert_eq!(t0.adj[0].to_bits(), 3.0f64.to_bits());
+    assert_eq!(t2.adj[0].to_bits(), t0.adj[0].to_bits());
+}
+
+/// 64-operand `TAPE_PUSH_F64` ops emit per-operand reserve/copy code; the
+/// weighted `light_body` gate and `Planner` estimator must chunk sequences of
+/// wide tape pushes rather than underestimating them into one giant function.
+#[test]
+fn planner_chunks_wide_tape_push_f64_accurately() {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let args = vec![x; 64];
+    // 60 ops * (1 + 4*64) > LIGHT_OPS, and each 64-operand push emits ~1800+
+    // Cranelift insts, so Planner must split into many chunks.
+    for _ in 0..60 {
+        b.emit(op::TAPE_PUSH_F64, 0, 0, &args, &[], 0, 0, 0);
+    }
+    b.target_add(x);
+    b.entries[0] = fwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let compiled = crate::lower::compile(
+        &m,
+        &crate::Options {
+            abi_version: crate::slr1::ABI_VERSION,
+            flags: crate::FLAG_VERIFY_IR,
+            opt_level: 2,
+            reserved: 0,
+        },
+    )
+    .expect("compile wide TAPE_PUSH_F64");
+    let n_chunks = compiled
+        .symbols
+        .iter()
+        .filter(|(_, _, name)| name.contains("_r"))
+        .count();
+    assert!(
+        n_chunks >= 40,
+        "expected Planner to split 60x 64-op TAPE_PUSH_F64 into many chunks, got {n_chunks}"
+    );
+
+    let table = callouts();
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let mut t0 = TestFrame::new(&b, 0, vec![2.5], &table);
+    let mut t2 = TestFrame::new(&b, 0, vec![2.5], &table);
+    assert_eq!(t0.run(&j0, 0), 0);
+    assert_eq!(t2.run(&j2, 0), 0);
+    assert_eq!(t0.f.f64_top, 60 * 64);
+    assert_eq!(t2.f.f64_top, t0.f.f64_top);
+    assert_eq!(t2.f.lp.to_bits(), t0.f.lp.to_bits());
+}
+
+/// Repeated `PRINT` ops reuse a single `ExplicitSlot` per function (preventing
+/// O(N) stack-frame blowup), and functions with many wide `PRINT` ops are
+/// disqualified from `light_body` and chunked by `Planner`.
+#[test]
+fn wide_print_reuses_stack_slot_and_chunks_when_large() {
+    // Part A: Light function with 20 PRINT ops x 16 operands allocates only 1 explicit_slot.
+    {
+        let mut b = Builder::new();
+        b.messages = vec![b"m".to_vec()];
+        let fwd = b.begin_function();
+        let x = b.arg(1, 0);
+        let args = vec![x; 16];
+        for _ in 0..20 {
+            b.emit(op::PRINT, 0, 0, &args, &[], 0, 0, 0);
+        }
+        b.target_add(x);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        // 1 slot for `msg_slot` (frame check text) + 1 shared `msg_args_slot`
+        // (24 * 16 = 384 bytes) reused across all 20 PRINT ops.
+        let n_args_slots = clif.matches("explicit_slot 384").count();
+        assert_eq!(
+            n_args_slots, 1,
+            "expected 20 PRINT ops to share 1 384-byte msg_args_slot, got {n_args_slots}:\n{clif}"
+        );
+    }
+
+    // Part B: 120 PRINT ops x 64 operands (< LIGHT_OPS raw ops, > LIGHT_OPS weighted)
+    // must be chunked by Planner rather than compiled as one huge unchunked light body.
+    {
+        let mut b = Builder::new();
+        b.messages = vec![b"m".to_vec()];
+        let fwd = b.begin_function();
+        let x = b.arg(1, 0);
+        let args = vec![x; 64];
+        for _ in 0..120 {
+            b.emit(op::PRINT, 0, 0, &args, &[], 0, 0, 0);
+        }
+        b.target_add(x);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let compiled = crate::lower::compile(
+            &m,
+            &crate::Options {
+                abi_version: crate::slr1::ABI_VERSION,
+                flags: crate::FLAG_VERIFY_IR,
+                opt_level: 2,
+                reserved: 0,
+            },
+        )
+        .expect("compile wide PRINT function");
+        let n_chunks = compiled
+            .symbols
+            .iter()
+            .filter(|(_, _, name)| name.contains("_r"))
+            .count();
+        assert!(
+            n_chunks >= 10,
+            "expected Planner to chunk 120x 64-op PRINT function, got {n_chunks} chunks"
+        );
+        let table = callouts();
+        let j2 = jit(&slr, 2);
+        let mut t2 = TestFrame::new(&b, 0, vec![3.0], &table);
+        assert_eq!(t2.run(&j2, 0), 0);
+        assert_eq!(t2.errors.len(), 120);
+        assert_eq!(t2.f.lp.to_bits(), 3.0f64.to_bits());
+    }
+}
+
+/// Narrow-then-wide `PRINT` ops in one function share a single `msg_args_slot`
+/// sized to that function's widest message (10 operands = 240 bytes), and a
+/// wide `PRINT` (64 operands) in another function does not bloat the narrow
+/// function's stack frame.
+#[test]
+fn message_args_slot_scoped_per_function_and_reuses_narrow_then_wide() {
+    let mut b = Builder::new();
+    b.messages = vec![b"m".to_vec()];
+
+    // Function 0: narrow (2 operands) then wide (10 operands) -> single 240-byte slot.
+    let f0 = b.begin_function();
+    let x0 = b.arg(1, 0);
+    let y0 = b.arg(1, 1);
+    let narrow = vec![x0, y0];
+    let wide10 = vec![x0, y0, x0, y0, x0, y0, x0, y0, x0, y0];
+    b.emit(op::PRINT, 0, 0, &narrow, &[], 0, 0, 0);
+    b.emit(op::PRINT, 0, 0, &wide10, &[], 0, 0, 0);
+    b.target_add(x0);
+    b.entries[0] = f0;
+
+    // Function 1: very wide (64 operands = 1536 bytes) in a separate entry.
+    let f1 = b.begin_function();
+    let x1 = b.arg(1, 0);
+    let wide64 = vec![x1; 64];
+    b.emit(op::PRINT, 0, 0, &wide64, &[], 0, 0, 0);
+    b.target_add(x1);
+    b.entries[1] = f1;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+
+    // f0 must allocate a single 240-byte slot (10*24) — no separate 48-byte
+    // slot for the 2-operand PRINT, and no 1536-byte bloat from f1.
+    let clif0 = crate::lower::function_clif(&m, f0, 2).unwrap();
+    assert_eq!(
+        clif0.matches("explicit_slot 240").count(),
+        1,
+        "expected f0 to reuse one 240-byte msg_args_slot:\n{clif0}"
+    );
+    assert!(
+        !clif0.contains("explicit_slot 48"),
+        "narrow 2-operand PRINT must reuse the 240-byte slot, not allocate a 48-byte slot:\n{clif0}"
+    );
+    assert!(
+        !clif0.contains("explicit_slot 1536"),
+        "f1's 64-operand PRINT must not bloat f0's stack frame:\n{clif0}"
+    );
+
+    let table = callouts();
+    let j2 = jit(&slr, 2);
+    let mut t = TestFrame::new(&b, 0, vec![1.5, 2.5], &table);
+    assert_eq!(t.run(&j2, 0), 0);
+    assert_eq!(
+        t.errors,
+        vec![
+            "message kind=0 id=0 [1.5] [2.5]",
+            "message kind=0 id=0 [1.5] [2.5] [1.5] [2.5] [1.5] [2.5] [1.5] [2.5] [1.5] [2.5]",
+        ]
+    );
+}
+
+/// When a child region is split into chunks by `Planner`, wide `PRINT` ops
+/// inside that child region must not bloat the parent function's own
+/// `msg_args_slot` (the parent only emits `call_chunk` for the child).
+#[test]
+fn parent_message_args_slot_ignores_chunked_child_region() {
+    let mut b = Builder::new();
+    b.messages = vec![b"m".to_vec()];
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let y = b.arg(1, 1);
+    let zero = b.konst(0.0);
+    let cond = b.cmp(C_GT, x, zero);
+    // Parent has only a narrow 2-operand PRINT (48 bytes).
+    b.emit(op::PRINT, 0, 0, &[x, y], &[], 0, 0, 0);
+    // Child `If` arm has 40 wide 64-operand PRINTs -> chunked by Planner.
+    let wide64 = vec![x; 64];
+    b.if_else(
+        cond,
+        0,
+        |b| {
+            for _ in 0..40 {
+                b.emit(op::PRINT, 0, 0, &wide64, &[], 0, 0, 0);
+            }
+            vec![]
+        },
+        |_| vec![],
+    );
+    b.target_add(x);
+    b.entries[0] = fwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let clif = crate::lower::planned_function_clif(&m, fwd, 2).unwrap();
+    assert_eq!(
+        clif.matches("explicit_slot 48").count(),
+        1,
+        "expected parent to allocate only a 48-byte msg_args_slot:\n{clif}"
+    );
+    assert!(
+        !clif.contains("explicit_slot 1536"),
+        "chunked child region's 64-operand PRINT must not bloat parent's stack frame:\n{clif}"
+    );
+
+    let table = callouts();
+    let j2 = jit(&slr, 2);
+    let mut t = TestFrame::new(&b, 0, vec![1.0, 2.0], &table);
+    assert_eq!(t.run(&j2, 0), 0);
+    assert_eq!(t.errors.len(), 41);
+    assert_eq!(t.errors[0], "message kind=0 id=0 [1.0] [2.0]");
+}
+
+#[test]
+fn large_stack_frame_probestack() {
+    // Swapping two carried N-element vectors in a dynamic-trip For loop
+    // triggers an overlapping parallel assignment (`assign`), allocating a
+    // single 2 * N * 8-byte ExplicitSlot in Cranelift (a constant 3-trip loop
+    // would unroll 3x):
+    //   - N = 1024 -> 16,384 B (16 KiB < 20 KiB, x86-64 unrolled inline probe;
+    //     AArch64 unrolls at most three 4 KiB probes)
+    //   - N = 2048 -> 32,768 B (32 KiB >= x86-64 20 KiB cutoff, looped probe)
+    // Well past Windows' 4 KB guard page / 8 KB __chkstk threshold.
+    for &(n, expected_slot_bytes) in &[(1024usize, 16384u32), (2048usize, 32768u32)] {
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let y = b.arg(n as i32, n as u32);
+        let hi = b.arg(1, (2 * n) as u32);
+        let lo = b.konst(1.0);
+        let iv = b.scalar();
+        let ca = b.vec(n as i32);
+        let cb = b.vec(n as i32);
+        let r = b.region(vec![iv, ca, cb]);
+        b.cur.push(r);
+        b.yield_(&[cb, ca]);
+        b.cur.pop();
+        let out_a = b.vec(n as i32);
+        let out_b = b.vec(n as i32);
+        b.emit(op::FOR, 0, 0, &[lo, hi, x, y], &[out_a, out_b], r, 1, 0);
+        let swapped = [out_a, out_b];
+        let zero = b.konst(0.0);
+        let nm1 = b.konst((n - 1) as f64);
+        let sum = b.for_loop(zero, nm1, &[zero], |b, iv, c| {
+            let a = b.extract(swapped[0], iv);
+            let bv = b.extract(swapped[1], iv);
+            let two = b.konst(2.0);
+            let scaled = b.binary(B_MUL, bv, two);
+            let term = b.binary(B_ADD, a, scaled);
+            vec![b.binary(B_ADD, c[0], term)]
+        })[0];
+        b.target_add(sum);
+        b.entries[0] = fwd;
+
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).expect("decode");
+        let clif = crate::lower::function_clif(&m, 0, 1).expect("function_clif");
+        let total_slot_bytes: u32 = clif
+            .lines()
+            .filter_map(|line| {
+                let (_, rest) = line.split_once("explicit_slot ")?;
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .sum();
+        let slot_marker = format!("explicit_slot {expected_slot_bytes}");
+        assert!(
+            clif.contains(&slot_marker),
+            "expected `{slot_marker}` in CLIF for N={n}, got:\n{clif}"
+        );
+        // N = 1024 must stay strictly below Cranelift's x86-64 20 KiB loop
+        // threshold (PROBE_MAX_UNROLL = 4 * 4 KiB; AArch64 unrolls at most
+        // three 4 KiB probes) so x86-64 exercises unrolled inline probes;
+        // N = 2048 must stay >= 32 KiB so both architectures use the loop.
+        let max_expected = if expected_slot_bytes < 20480 {
+            20480
+        } else {
+            expected_slot_bytes + 4096
+        };
+        assert!(
+            total_slot_bytes >= expected_slot_bytes && total_slot_bytes < max_expected,
+            "expected total explicit_slot bytes in [{expected_slot_bytes}, {max_expected}) for N={n}, got {total_slot_bytes}:\n{clif}"
+        );
+
+        let mut data = Vec::with_capacity(2 * n + 1);
+        let mut want = 0.0f64;
+        for i in 0..n {
+            let xi = 0.25 + 0.001 * (i as f64);
+            let yi = -0.5 + 0.002 * (i as f64);
+            data.push(xi);
+            want += yi + xi * 2.0;
+        }
+        for i in 0..n {
+            data.push(-0.5 + 0.002 * (i as f64));
+        }
+        data.push(3.0);
+
+        // Execute on a fresh thread so Windows starts with minimal committed
+        // stack pages and genuinely exercises inline stack probing.
+        for opt_level in [0u32, 1, 2] {
+            let got = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let table = callouts();
+                    let j = jit(&slr, opt_level);
+                    let mut tf = TestFrame::new(&b, 0, data.clone(), &table);
+                    assert_eq!(tf.run(&j, 0), 0);
+                    tf.f.lp
+                })
+                .join()
+                .expect("worker thread panicked")
+            });
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "N={n} opt_level={opt_level}: got {got}, want {want}"
+            );
+        }
     }
 }

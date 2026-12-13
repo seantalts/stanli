@@ -335,6 +335,28 @@ int64_t stanli_n_unconstrained(const stanli_model* m);
 int stanli_unconstrain_inits(stanli_model* m, const char* inits_json, double* q,
                              char* err, size_t err_len);
 
+/* Partial variant of stanli_unconstrain_inits: any parameter (or tuple leaf,
+ * supplied in nested JSON form such as `{"nt":{"2":{"1":0.75}}}` — dotted
+ * names like `"nt.2.1"` are internal flattened keys and are ignored by the
+ * JSON reader) omitted from `inits_json` copies its unconstrained coordinates
+ * from
+ * `fallback_q[0..fallback_len)` and constrains that parameter lazily on first
+ * read (compiler-hoisted prelude expressions for tuple-returning bounds run in
+ * declaration order), without running transformed parameters or generated
+ * quantities or advancing the model's write_array RNG.
+ *
+ * `fallback_q` and `out_q` are in the model's working unconstrained
+ * coordinates. For a whitened model (`stanli_model_whiten*`), `fallback_q` is
+ * mapped to base unconstrained coordinates before merging omitted and supplied
+ * parameters, and the merged point is mapped back to whitened coordinates in
+ * `out_q`. Both `fallback_len` and `out_len` must equal
+ * `stanli_n_unconstrained(m)`. Returns 0 on success, nonzero with a message
+ * in `err` on failure. */
+int stanli_unconstrain_inits_partial(stanli_model* m, const char* inits_json,
+                                     const double* fallback_q,
+                                     size_t fallback_len, double* out_q,
+                                     size_t out_len, char* err, size_t err_len);
+
 /* log_prob (propto=true, jacobian included) and its gradient at
  * unconstrained q[n]. grad may be null for value-only. Returns 0 on success,
  * 1 on a rejected evaluation (domain error; *lp set to -inf). */

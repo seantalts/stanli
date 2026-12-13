@@ -150,6 +150,8 @@ static __typeof__(stanli_param_block_size)* p_param_block_size;
 static __typeof__(stanli_variable_n_annotations)* p_variable_n_annotations;
 static __typeof__(stanli_variable_annotation)* p_variable_annotation;
 static __typeof__(stanli_unconstrain_inits)* p_unconstrain_inits;
+static __typeof__(stanli_unconstrain_inits_partial)*
+    p_unconstrain_inits_partial;
 static __typeof__(stanli_constrain)* p_constrain;
 static __typeof__(stanli_sample_opts_init)* p_sample_opts_init;
 static __typeof__(stanli_n_stored_draws)* p_n_stored_draws;
@@ -419,6 +421,8 @@ SEXP stanli_bridge_load(SEXP path) {
   BIND_OPTIONAL("stanli_variable_n_annotations", p_variable_n_annotations);
   BIND_OPTIONAL("stanli_variable_annotation", p_variable_annotation);
   BIND("stanli_unconstrain_inits", p_unconstrain_inits);
+  BIND_OPTIONAL("stanli_unconstrain_inits_partial",
+                p_unconstrain_inits_partial);
   BIND("stanli_constrain", p_constrain);
   BIND("stanli_sample_opts_init", p_sample_opts_init);
   BIND("stanli_n_stored_draws", p_n_stored_draws);
@@ -824,6 +828,30 @@ SEXP stanli_r_unconstrain_inits(SEXP m, SEXP json) {
   err[0] = '\0';
   const int rc = p_unconstrain_inits(mm, CHAR(STRING_ELT(json, 0)), REAL(q),
                                      err, sizeof err);
+  flush_messages();
+  if (rc != 0) {
+    UNPROTECT(1);
+    error("%s", err);
+  }
+  UNPROTECT(1);
+  return q;
+}
+
+SEXP stanli_r_unconstrain_inits_partial(SEXP m, SEXP json, SEXP fallback_q) {
+  require_loaded();
+  if (p_unconstrain_inits_partial == NULL)
+    error("loaded stanli runtime does not support partial init unconstraining");
+  stanli_model* mm = model_ptr(m);
+  const int64_t n = p_n_unconstrained(mm);
+  if (TYPEOF(fallback_q) != REALSXP)
+    error("fallback_q must be a double vector");
+  const size_t fb_len = (size_t)XLENGTH(fallback_q);
+  SEXP q = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
+  char err[4096];
+  err[0] = '\0';
+  const int rc = p_unconstrain_inits_partial(
+      mm, CHAR(STRING_ELT(json, 0)), fb_len > 0 ? REAL(fallback_q) : NULL,
+      fb_len, n > 0 ? REAL(q) : NULL, (size_t)n, err, sizeof err);
   flush_messages();
   if (rc != 0) {
     UNPROTECT(1);

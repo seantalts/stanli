@@ -1838,6 +1838,7 @@ add_test(NAME test_capi COMMAND test_capi
 # FreeLibrary, as R does).
 if(STANLI_ENABLE_JIT AND STANLI_EMBED_STANC)
   add_executable(test_jit_unload tests/test_jit_unload.cpp)
+  target_include_directories(test_jit_unload PRIVATE runtime/include)
   target_link_libraries(test_jit_unload PRIVATE ${CMAKE_DL_LIBS}
                         Threads::Threads)
   add_dependencies(test_jit_unload stanli_shared)

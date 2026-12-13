@@ -58,7 +58,20 @@ class InitInterp {
   std::vector<double> eval(
       const std::map<std::string, DataMap::Entry>& inits) const;
 
+  // Partial variant of eval(): any parameter (or tuple leaf key, e.g. `t.2`)
+  // omitted from `inits` copies its unconstrained coordinates directly from
+  // `fallback_q[0..fallback_len)` and constrains that parameter lazily on
+  // first read (compiler-hoisted prelude expressions for tuple-returning
+  // bounds run in declaration order). Never runs transformed parameters or
+  // generated quantities.
+  std::vector<double> eval_partial(
+      const std::map<std::string, DataMap::Entry>& inits,
+      const double* fallback_q, size_t fallback_len) const;
+
  private:
+  std::vector<double> eval_impl(
+      const std::map<std::string, DataMap::Entry>& inits,
+      const double* fallback_q, size_t fallback_len, bool partial) const;
   std::shared_ptr<const mir::Program> prog_;
   std::map<std::string, const mir::FunDef*> funs_;
   std::shared_ptr<const std::map<std::string, DataMap::Entry>> base_env_;

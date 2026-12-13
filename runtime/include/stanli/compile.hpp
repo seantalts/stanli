@@ -390,6 +390,13 @@ void unconstrain_inits(const CompiledModel& cm,
                        double* out);
 void unconstrain_inits_json(const CompiledModel& cm, const char* json,
                             double* out);
+void unconstrain_inits_partial(
+    const CompiledModel& cm, const std::map<std::string, DataMap::Entry>& inits,
+    const double* fallback_q, size_t fallback_len, double* out, size_t out_len);
+void unconstrain_inits_partial_json(const CompiledModel& cm, const char* json,
+                                    const double* fallback_q,
+                                    size_t fallback_len, double* out,
+                                    size_t out_len);
 
 }  // namespace stanli
 

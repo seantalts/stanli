@@ -2231,6 +2231,103 @@ void test_large_function() {
   }
 }
 
+// Functions with an explicit Cranelift stack frame well past Windows' 4 KB
+// guard page / 8 KB __chkstk threshold (> 16 KB). Swapping two carried
+// N-element vectors in a dynamic-trip For loop triggers an overlapping
+// parallel assignment, allocating a single 2 * N * 8-byte ExplicitSlot in
+// Cranelift (a constant 3-trip loop would unroll 3x):
+//   - N = 1024 -> 16,384 B (16 KiB < 20 KiB, x86-64 unrolled inline probe;
+//     AArch64 unrolls at most three 4 KiB probes)
+//   - N = 2048 -> 32,768 B (32 KiB >= x86-64 20 KiB cutoff, looped probe)
+// Both forward and backward entries allocate the large frame, run on their own
+// freshly spawned threads (whose stacks start with only the initial committed
+// pages on Windows), and check exact numerical log-density and gradient outputs
+// across opt levels.
+void test_large_stack_frame() {
+  for (int32_t n : {1024, 2048}) {
+    Slr1Builder b;
+    const uint32_t fwd = b.begin_function(1 /*Fwd*/);
+    const uint32_t x = b.arg(vec(n), 0);
+    const uint32_t y = b.arg(vec(n), (uint32_t)n);
+    const uint32_t w = b.arg(vec(n), (uint32_t)(2 * n));
+    const uint32_t hi = b.arg(scalar(kI32), (uint32_t)(3 * n));
+    const uint32_t one = b.konst(1.0);
+    // Dynamic odd trip count (hi == 3 at runtime): avoids loop unrolling so
+    // lowering emits one 2 * N * 8-byte ExplicitSlot; after 3 swaps,
+    // swapped[0] == y and swapped[1] == x.
+    const auto swapped = b.for_loop(
+        b.ki(1), hi, {x, y}, [](uint32_t, const std::vector<uint32_t>& c) {
+          return std::vector<uint32_t>{c[1], c[0]};
+        });
+    const uint32_t lp =
+        b.for_loop(b.ki(0), b.ki(n - 1), {b.konst(0.0)},
+                   [&](uint32_t i, const std::vector<uint32_t>& c) {
+                     const uint32_t wi = b.extract(w, {i});
+                     const uint32_t w2 = b.binary(bAdd, wi, one);
+                     const uint32_t term = b.binary(
+                         bAdd, b.binary(bMul, b.extract(swapped[0], {i}), wi),
+                         b.binary(bMul, b.extract(swapped[1], {i}), w2));
+                     return std::vector<uint32_t>{b.binary(bAdd, c[0], term)};
+                   })[0];
+    b.target_add(lp);
+
+    // Backward pass also swaps two N-element carried vectors with a dynamic
+    // trip count (16 KiB / 32 KiB stack slot) to produce exact gradients
+    // d(lp)/dx = w + 1 and d(lp)/dy = w.
+    const uint32_t bwd = b.begin_function(5 /*Bwd*/);
+    const uint32_t w_plus_1 = b.binary(bAdd, w, b.konst(1.0));
+    const auto grads = b.for_loop(b.ki(1), hi, {w, w_plus_1},
+                                  [](uint32_t, const std::vector<uint32_t>& c) {
+                                    return std::vector<uint32_t>{c[1], c[0]};
+                                  });
+    b.adj(aWhole, {x, grads[0]});
+    b.adj(aWhole, {y, grads[1]});
+    b.cells(bwd, {x, y});
+    b.entries[STANLI_JIT_ENTRY_FWD] = fwd;
+    b.entries[STANLI_JIT_ENTRY_BWD] = bwd;
+
+    std::vector<double> data((size_t)(3 * n + 1));
+    double want_lp = 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+      const double xi = 0.25 + 0.001 * (double)i;
+      const double yi = -0.5 + 0.002 * (double)i;
+      const double wi = 1.125 + 0.0005 * (double)i;
+      data[(size_t)i] = xi;
+      data[(size_t)(n + i)] = yi;
+      data[(size_t)(2 * n + i)] = wi;
+      want_lp = want_lp + (yi * wi + xi * (wi + 1.0));
+    }
+    data[(size_t)(3 * n)] = 3.0;
+
+    const std::vector<uint8_t> slr = b.serialize();
+    for (uint32_t lvl = 0; lvl <= 2; ++lvl) {
+      Jit j;
+      CHECK_EQ_I(compile(j, slr, STANLI_JIT_FLAG_VERIFY_IR, lvl), 0);
+      if (j.rc != 0) continue;
+
+      // Run forward and backward on separate freshly spawned threads so each
+      // independently crosses uncommitted stack guard pages on Windows.
+      Machine m(b);
+      m.set_data(data);
+      m.reset();
+      int32_t fwd_rc = -1, bwd_rc = -1;
+      std::thread fwd_worker([&] { fwd_rc = run(j, m, STANLI_JIT_ENTRY_FWD); });
+      fwd_worker.join();
+      std::thread bwd_worker([&] { bwd_rc = run(j, m, STANLI_JIT_ENTRY_BWD); });
+      bwd_worker.join();
+
+      CHECK_EQ_I(fwd_rc, 0);
+      CHECK_EQ_I(bwd_rc, 0);
+      CHECK_BITS(m.f.lp, want_lp);
+      for (int32_t i = 0; i < n; ++i) {
+        const double wi = data[(size_t)(2 * n + i)];
+        CHECK_BITS(m.adj[(size_t)i], wi + 1.0);
+        CHECK_BITS(m.adj[(size_t)(n + i)], wi);
+      }
+    }
+  }
+}
+
 // Straight-line code far past one chunk's instruction budget compiles to
 // several chunk functions. A tape push in the first chunk is popped in the
 // last, and a kernel that throws from inside a chunk fails the entry.
@@ -3544,6 +3641,7 @@ int main(int argc, char** argv) {
   test_site_fast_paths();
   test_empty_output_adjoint();
   test_large_function();
+  test_large_stack_frame();
   test_chunks();
   test_contracted_fma();
   test_guards();

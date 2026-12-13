@@ -521,29 +521,6 @@ stanmodel_vb <- function(object, data = list(), pars = NA, include = TRUE,
   })
 }
 
-rstan_init_start <- function(model, start, attempts, radius, seed, chain) {
-  if (!is.list(start) || (length(start) && is.null(names(start))))
-    stop("init must supply a named list of parameter values for each chain",
-         call. = FALSE)
-  reason <- NULL
-  for (attempt in seq_len(attempts)) {
-    draw_seed <- as.integer((seed + 1000003 * (chain - 1) + attempt - 1) %%
-                              .Machine$integer.max)
-    outcome <- tryCatch({
-      q <- unconstrain(model, start, partial = TRUE, init_radius = radius,
-                       seed = draw_seed, ignore_unknown = TRUE)
-      value <- log_prob_grad(model, q)
-      if (is.finite(value$lp) && all(is.finite(value$grad))) q else
-        "the log density or its gradient is not finite"
-    }, error = function(e) conditionMessage(e))
-    if (is.numeric(outcome)) return(outcome)
-    reason <- outcome
-  }
-  stop("No usable starting values in ", attempts, " attempt",
-       if (attempts != 1L) "s", " for chain ", chain, ": ", reason,
-       call. = FALSE)
-}
-
 rstan_init <- function(model, init, chains, seed = 0L, init_r = 2,
                        chain_id = 1L) {
   radius <- check_number(init_r, "init_r", min = 0)
@@ -565,29 +542,12 @@ rstan_init <- function(model, init, chains, seed = 0L, init_r = 2,
          "function", call. = FALSE)
   n <- as.integer(model$n_unconstrained)
   if (n == 0L) return(list(init = NULL, init_radius = radius))
-  ids <- as.integer(chain_id) + (seq_len(chains) - 1L)
-  if (is.function(init)) {
-    takes_id <- "chain_id" %in% names(formals(init))
-    supply <- function(k) if (takes_id) init(chain_id = ids[k]) else init()
-  } else if (length(init) && is.null(names(init)) &&
-             all(vapply(init, is.list, logical(1)))) {
-    if (length(init) != chains)
-      stop("init has ", length(init), " sets of initial values for ", chains,
-           " chains", call. = FALSE)
-    supply <- function(k) init[[k]]
-  } else {
-    supply <- function(k) init
-  }
-  declared <- parameter_names(model)
-  starts <- matrix(0, nrow = chains, ncol = n)
-  for (k in seq_len(chains)) {
-    start <- supply(k)
-    if (!is.list(start) || (length(start) && is.null(names(start))))
-      stop("init must supply a named list of parameter values for each ",
-           "chain", call. = FALSE)
-    complete <- all(declared %in% names(start))
-    attempts <- if (complete || radius == 0) 1L else 100L
-    starts[k, ] <- rstan_init_start(model, start, attempts, radius, seed, k)
-  }
+  starts <- resolve_constrained_inits(
+    model, init, chains = chains, seed = seed, init_radius = radius,
+    chain_id = chain_id, retry = TRUE, max_attempts = 100L,
+    allow_empty_unnamed = TRUE,
+    per_chain_msg = paste0("init has ", length(init),
+                           " sets of initial values for ", chains, " chains"),
+    list_msg = "init must supply a named list of parameter values for each chain")
   list(init = starts, init_radius = radius)
 }

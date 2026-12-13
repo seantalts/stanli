@@ -15,6 +15,7 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/init_interp.hpp>
+#include <stanli/unconstrain.hpp>
 
 #include <cmath>
 #include <cstdio>
@@ -168,6 +169,132 @@ void refusals(stanli::CompiledModel& cm) {
   }
 }
 
+void partial_inits(stanli::CompiledModel& cm) {
+  using namespace stanli;
+  if (!cm.transform_inits || !cm.transform_inits->interp) return;
+  const InitInterp& interp = *cm.transform_inits->interp;
+
+  Executor ex(cm.program);
+  const int64_t n = ex.n_params();
+  const std::vector<double> q0 = free_point(n, 0);
+  const std::vector<double> q1 = free_point(n, 1);
+
+  for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = q0[(size_t)i];
+  ex.run_forward_only();
+  const std::map<std::string, DataMap::Entry> con0 = cm.constrained_env(ex);
+
+  // Empty inits must copy fallback_q bit-for-bit.
+  {
+    const std::vector<double> got =
+        interp.eval_partial({}, q1.data(), q1.size());
+    check(got == q1, "partial eval with empty inits returns fallback_q");
+  }
+
+  // Full inits with an unrelated fallback_q must match full eval.
+  {
+    const std::vector<double> got =
+        interp.eval_partial(con0, q1.data(), q1.size());
+    check((int64_t)got.size() == n, "partial eval with full inits size");
+    for (int64_t i = 0; i < n; ++i)
+      check(std::abs(got[(size_t)i] - q0[(size_t)i]) < 1e-9,
+            "partial eval with full inits matches q0");
+  }
+
+  // Mix of supplied and omitted parameters, including omitting `mu` while
+  // supplying `dep` (whose lower bound is `mu`).
+  {
+    std::map<std::string, DataMap::Entry> mix;
+    // Supply sigma, s (simplex), and dep (with value strictly above fallback
+    // mu).
+    mix["sigma"] = con0.at("sigma");
+    mix["s"] = con0.at("s");
+    // Find fallback mu's constrained value (mu is unconstrained, first param).
+    int64_t mu_off = -1, sigma_off = -1, s_off = -1, dep_off = -1;
+    int64_t sigma_len = 0, s_len = 0, dep_len = 0;
+    int64_t at = 0;
+    for (const auto& up : cm.unc_params) {
+      if (up.name == "mu") mu_off = at;
+      if (up.name == "sigma") {
+        sigma_off = at;
+        sigma_len = up.len;
+      }
+      if (up.name == "s") {
+        s_off = at;
+        s_len = up.len;
+      }
+      if (up.name == "dep") {
+        dep_off = at;
+        dep_len = up.len;
+      }
+      at += up.len;
+    }
+    check(mu_off >= 0 && sigma_off >= 0 && s_off >= 0 && dep_off >= 0,
+          "initrt fixture exposes mu, sigma, s, dep");
+    const double fallback_mu = q1[(size_t)mu_off];
+    DataMap::Entry dep_entry = con0.at("dep");
+    dep_entry.r[0] = fallback_mu + std::exp(0.75);
+    mix["dep"] = dep_entry;
+
+    const std::vector<double> got =
+        interp.eval_partial(mix, q1.data(), q1.size());
+    check((int64_t)got.size() == n, "partial mix output size");
+    for (int64_t i = 0; i < n; ++i) {
+      if (i >= sigma_off && i < sigma_off + sigma_len) {
+        check(std::abs(got[(size_t)i] - q0[(size_t)i]) < 1e-9,
+              "partial mix supplied sigma");
+      } else if (i >= s_off && i < s_off + s_len) {
+        check(std::abs(got[(size_t)i] - q0[(size_t)i]) < 1e-9,
+              "partial mix supplied simplex s");
+      } else if (i >= dep_off && i < dep_off + dep_len) {
+        check(std::abs(got[(size_t)i] - 0.75) < 1e-9,
+              "partial mix dep uses omitted mu from fallback_q");
+      } else {
+        check(got[(size_t)i] == q1[(size_t)i],
+              "partial mix omitted param copied verbatim from fallback_q");
+      }
+    }
+
+    // Supplying dep below omitted mu from fallback_q must be refused.
+    auto bad_dep = mix;
+    bad_dep["dep"].r[0] = fallback_mu - 0.5;
+    bool threw = false;
+    try {
+      (void)interp.eval_partial(bad_dep, q1.data(), q1.size());
+    } catch (const std::exception& e) {
+      threw = std::string(e.what()).find("dep") != std::string::npos;
+    }
+    check(threw, "partial mix refuses dep below omitted fallback mu");
+  }
+
+  // Mismatched fallback_len and null fallback_q must be refused.
+  {
+    bool threw_short = false;
+    try {
+      (void)interp.eval_partial({}, q1.data(), q1.size() - 1);
+    } catch (const std::exception&) {
+      threw_short = true;
+    }
+    check(threw_short, "partial eval refuses short fallback_q");
+
+    bool threw_long = false;
+    std::vector<double> big(q1.size() + 1, 0.0);
+    try {
+      (void)interp.eval_partial({}, big.data(), big.size());
+    } catch (const std::exception&) {
+      threw_long = true;
+    }
+    check(threw_long, "partial eval refuses oversized fallback_q");
+
+    bool threw_null = false;
+    try {
+      (void)interp.eval_partial({}, nullptr, q1.size());
+    } catch (const std::exception&) {
+      threw_null = true;
+    }
+    check(threw_null, "partial eval refuses null fallback_q");
+  }
+}
+
 void parameterless_model() {
   using namespace stanli;
   DataMap data;
@@ -182,6 +309,16 @@ void parameterless_model() {
   }
   check(cm.transform_inits->interp->eval({}).empty(),
         "a parameterless model unconstrains to an empty vector");
+  check(cm.transform_inits->interp->eval_partial({}, nullptr, 0).empty(),
+        "a parameterless model partial-unconstrains with empty fallback");
+  bool threw = false;
+  double dummy = 0.0;
+  try {
+    (void)cm.transform_inits->interp->eval_partial({}, &dummy, 1);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  check(threw, "a parameterless model refuses non-empty fallback_q");
 }
 
 }  // namespace
@@ -206,6 +343,17 @@ int main() {
   round_trip(cm, 0);
   round_trip(cm, 1);
   refusals(cm);
+  partial_inits(cm);
+  {
+    // LowerUpper cancellation resistance: [-1, 1] at x = 1e-17 must give
+    // tanh(0.5e-17) = 5e-18 (matching bound_transform::lu_value), not 0.
+    const double lb = -1.0, ub = 1.0, x = 1e-17;
+    double out = 0.0;
+    constrain_leaf(mir::Transform::LowerUpper, {}, &x,
+                   {TransformArg{&lb, 1}, TransformArg{&ub, 1}}, &out);
+    check(std::abs(out - 5e-18) < 1e-30,
+          "constrain_leaf LowerUpper uses cancellation-resistant lu_value");
+  }
   parameterless_model();
 
   return finish("test_init_interp");

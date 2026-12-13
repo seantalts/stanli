@@ -46,6 +46,7 @@ struct MirHooks {
   std::function<bool(const std::string&, long*)> int_var;
   std::function<bool(MirInterp&, const mir::Expr&, DataMap::Entry*)> fun;
   std::function<bool(const mir::Stmt&)> stmt;
+  std::function<void(const std::string&)> on_var_read;
 };
 
 class MirInterp {

@@ -59,6 +59,13 @@ void unconstrain_leaf(mir::Transform::Kind kind,
                       const double* constrained,
                       const std::vector<TransformArg>& args, double* out);
 
+// Forward direction of unconstrain_leaf for one leaf: maps free_leaf_size()
+// unconstrained values in `free` to product(leaf_dims) constrained values in
+// `out`, using the same evaluated bounds and layout convention.
+void constrain_leaf(mir::Transform::Kind kind,
+                    const std::vector<int64_t>& leaf_dims, const double* free,
+                    const std::vector<TransformArg>& args, double* out);
+
 }  // namespace stanli
 
 #endif

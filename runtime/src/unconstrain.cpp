@@ -1,5 +1,6 @@
 #include <stanli/unconstrain.hpp>
 
+#include <stanli/bound_transform.hpp>
 #include <stanli/compile.hpp>
 
 #include "checked_size.hpp"
@@ -300,6 +301,142 @@ void unconstrain_leaf(mir::Transform::Kind kind,
       return;
     default:
       bad_shape("no inverse for this parameter transform");
+  }
+}
+
+void constrain_leaf(mir::Transform::Kind kind,
+                    const std::vector<int64_t>& leaf_dims, const double* free,
+                    const std::vector<TransformArg>& args, double* out) {
+  const int64_t con_len = product(leaf_dims);
+  const int64_t free_len = free_leaf_size(kind, leaf_dims);
+
+  if (elementwise(kind)) {
+    double jac = 0.0;
+    const auto check_len = [&](const TransformArg& a, const char* what) {
+      if (a.len != 1 && a.len < con_len)
+        bad_shape(std::string(what) + " bound is shorter than the value");
+    };
+    switch (kind) {
+      case mir::Transform::Identity:
+        for (int64_t i = 0; i < con_len; ++i) out[i] = free[i];
+        return;
+      case mir::Transform::Lower: {
+        need_args(args, 1, "lower bound");
+        check_len(args[0], "lower");
+        std::vector<double> scratch((size_t)con_len);
+        bound::lower_forward({con_len, free, args[0].data, args[0].len, nullptr,
+                              0, out, &jac, scratch.data()});
+        return;
+      }
+      case mir::Transform::Upper: {
+        need_args(args, 1, "upper bound");
+        check_len(args[0], "upper");
+        std::vector<double> scratch((size_t)con_len);
+        bound::upper_forward({con_len, free, args[0].data, args[0].len, nullptr,
+                              0, out, &jac, scratch.data()});
+        return;
+      }
+      case mir::Transform::LowerUpper: {
+        need_args(args, 2, "lower and upper bounds");
+        check_len(args[0], "lower");
+        check_len(args[1], "upper");
+        std::vector<double> scratch((size_t)con_len);
+        bound::lower_upper_forward({con_len, free, args[0].data, args[0].len,
+                                    args[1].data, args[1].len, out, &jac,
+                                    scratch.data()});
+        return;
+      }
+      case mir::Transform::Offset:
+      case mir::Transform::Multiplier:
+      case mir::Transform::OffsetMultiplier: {
+        const double zero = 0.0;
+        const double one = 1.0;
+        TransformArg mu{&zero, 1};
+        TransformArg sigma{&one, 1};
+        if (kind == mir::Transform::Offset) {
+          need_args(args, 1, "offset");
+          check_len(args[0], "offset");
+          mu = args[0];
+        } else if (kind == mir::Transform::Multiplier) {
+          need_args(args, 1, "multiplier");
+          check_len(args[0], "multiplier");
+          sigma = args[0];
+        } else {
+          need_args(args, 2, "offset and multiplier");
+          check_len(args[0], "offset");
+          check_len(args[1], "multiplier");
+          mu = args[0];
+          sigma = args[1];
+        }
+        const int64_t mu_n = mu.len == 1 ? 1 : con_len;
+        const int64_t sg_n = sigma.len == 1 ? 1 : con_len;
+        for (int64_t i = 0; i < mu_n; ++i)
+          stan::math::check_finite("offset_multiplier_constrain", "offset",
+                                   mu.data[i]);
+        for (int64_t i = 0; i < sg_n; ++i)
+          stan::math::check_positive_finite("offset_multiplier_constrain",
+                                            "multiplier", sigma.data[i]);
+        bound::offset_multiplier_forward({con_len, free, mu.data, mu.len,
+                                          sigma.data, sigma.len, out, &jac,
+                                          nullptr});
+        return;
+      }
+      default:
+        break;
+    }
+  }
+
+  need_args(args, 0, "a structured transform");
+  const auto write = [&](const auto& constrained) {
+    for (int64_t i = 0; i < con_len; ++i) out[i] = constrained.data()[i];
+  };
+
+  switch (kind) {
+    case mir::Transform::Simplex:
+      write(stan::math::simplex_constrain(MapVec(free, free_len)));
+      return;
+    case mir::Transform::Ordered:
+      write(stan::math::ordered_constrain(MapVec(free, free_len)));
+      return;
+    case mir::Transform::PositiveOrdered:
+      write(stan::math::positive_ordered_constrain(MapVec(free, free_len)));
+      return;
+    case mir::Transform::UnitVector:
+      write(stan::math::unit_vector_constrain(MapVec(free, free_len)));
+      return;
+    case mir::Transform::SumToZero:
+      if (leaf_dims.size() == 1)
+        write(stan::math::sum_to_zero_constrain(MapVec(free, free_len)));
+      else
+        write(stan::math::sum_to_zero_constrain(
+            MapMat(free, leaf_dims[0] - 1, leaf_dims[1] - 1)));
+      return;
+    case mir::Transform::CholeskyCorr:
+      write(stan::math::cholesky_corr_constrain(MapVec(free, free_len),
+                                                leaf_dims[0]));
+      return;
+    case mir::Transform::Correlation:
+      write(stan::math::corr_matrix_constrain(MapVec(free, free_len),
+                                              leaf_dims[0]));
+      return;
+    case mir::Transform::Covariance:
+      write(stan::math::cov_matrix_constrain(MapVec(free, free_len),
+                                             leaf_dims[0]));
+      return;
+    case mir::Transform::CholeskyCov:
+      write(stan::math::cholesky_factor_constrain(MapVec(free, free_len),
+                                                  leaf_dims[0], leaf_dims[1]));
+      return;
+    case mir::Transform::StochasticColumn:
+      write(stan::math::stochastic_column_constrain(
+          MapMat(free, leaf_dims[0] - 1, leaf_dims[1])));
+      return;
+    case mir::Transform::StochasticRow:
+      write(stan::math::stochastic_row_constrain(
+          MapMat(free, leaf_dims[0], leaf_dims[1] - 1)));
+      return;
+    default:
+      bad_shape("no forward transform for this parameter");
   }
 }
 

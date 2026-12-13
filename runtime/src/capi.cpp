@@ -1266,6 +1266,57 @@ int stanli_unconstrain_inits(stanli_model* m, const char* inits_json, double* q,
   }
 }
 
+int stanli_unconstrain_inits_partial(stanli_model* m, const char* inits_json,
+                                     const double* fallback_q,
+                                     size_t fallback_len, double* out_q,
+                                     size_t out_len, char* err,
+                                     size_t err_len) {
+  try {
+    if (m == nullptr || inits_json == nullptr)
+      throw std::invalid_argument(
+          "null argument to stanli_unconstrain_inits_partial");
+    const size_t n = (size_t)m->ex->n_params();
+    if (fallback_len != n)
+      throw std::invalid_argument(
+          "fallback_q length " + std::to_string(fallback_len) +
+          " does not match unconstrained parameter count " + std::to_string(n));
+    if (out_len != n)
+      throw std::invalid_argument(
+          "out_q length " + std::to_string(out_len) +
+          " does not match unconstrained parameter count " + std::to_string(n));
+    if (n > 0 && (fallback_q == nullptr || out_q == nullptr))
+      throw std::invalid_argument(
+          "null argument to stanli_unconstrain_inits_partial");
+    if (m->whiten) {
+      const stanli::DataMap supplied = stanli::DataMap::from_json(inits_json);
+      std::vector<double> inner_fallback((size_t)m->whiten->n);
+      std::vector<double> inner_out((size_t)m->whiten->n);
+      if (m->whiten->n > 0) m->whiten->to_q(fallback_q, inner_fallback.data());
+      stanli::unconstrain_inits_partial(
+          m->cm,
+          std::map<std::string, stanli::DataMap::Entry>(
+              supplied.entries().begin(), supplied.entries().end()),
+          inner_fallback.data(), inner_fallback.size(), inner_out.data(),
+          inner_out.size());
+      if (supplied.entries().empty()) {
+        if (n > 0) std::copy_n(fallback_q, n, out_q);
+      } else if (m->whiten->n > 0) {
+        m->whiten->to_z(inner_out.data(), out_q);
+      }
+    } else {
+      stanli::unconstrain_inits_partial_json(m->cm, inits_json, fallback_q,
+                                             fallback_len, out_q, out_len);
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    put_err(err, err_len, e.what());
+    return 1;
+  } catch (...) {
+    put_err(err, err_len, "unknown error in stanli_unconstrain_inits_partial");
+    return 1;
+  }
+}
+
 stanli_model* stanli_model_whiten(const stanli_model* inner,
                                   const double* q_hat, int64_t n,
                                   const int64_t* perm, const int64_t* col_ptr,
