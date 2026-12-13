@@ -247,8 +247,10 @@ mode. In order, they remove dead code, split the sums that are added to the
 target, forward stores to the loads that follow them, fold constants and
 data and hoist loop-invariant values, eliminate repeated work, fuse a GP
 covariance kernel with the jitter that is added to its diagonal, share one eigendecomposition between
-its values and vectors, select Accelerate kernels for large dense calls on
-Apple silicon in builds with Accelerate, and remove dead code again. In the log density, the
+its values and vectors, and remove dead code again. (On Apple silicon running
+macOS 15+ in builds with Accelerate, the six canonical dense kernels dispatch
+directly to BLAS and LAPACK above their size thresholds.) In the log density,
+the
 fused GLM pass follows. The archived
 [op-graph optimization notes](internal/archive/graph-engine-optimizations.md)
 describe the passes of the engine that StanLIR replaced, with their

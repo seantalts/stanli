@@ -9,7 +9,6 @@
 // stated relative tolerance where it may regroup sums or fuse into an FMA.
 #include "expect.hpp"
 
-#include <stanli/dense_blas.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
@@ -3853,7 +3852,6 @@ void test_full_pipeline_complex_model() {
     pass_fuse_gp_diagonal_updates(q.m, q.fn, st);
     pass_eigen_share(q.m, q.fn, st);
     pass_vectorize_for_interp(q.m, q.fn, st);
-    pass_dense_blas(q.m, q.fn, st);
     pass_dce_and_cleanup(q.m, q.fn, st);
   };
   Prog with = before, without = before;
@@ -3865,38 +3863,6 @@ void test_full_pipeline_complex_model() {
   dump_region(without.m, without.m.functions[without.fn].body, 0, b);
   expect_true("same program without stats", a == b);
   expect_true("passes did something", total_ops(with) < total_ops(before));
-
-  // Dense BLAS: a small product keeps its plain kernel; a large one gets
-  // the accelerated kernel where this build and system enable it.
-  for (int n : {2, 40}) {
-    KernelSite mm;
-    if (!bind_kernel_site(OP_GEMM, 0, {n * n, n * n}, n * n, {n, n, n}, nullptr,
-                          &mm)) {
-      expect_true("gemm kernel registered", false);
-      break;
-    }
-    std::vector<double> bv, x;
-    for (int k = 0; k < n * n; ++k) {
-      bv.push_back(0.01 * (k % 7) - 0.02);
-      x.push_back(0.1 * ((k * 3) % 11) - 0.5);
-    }
-    const Prog prod = build([&](Builder& b) {
-      const ValueId a = b.param(Type::mat(n, n));
-      const uint32_t s = b.add_site(mm);
-      const ValueId c =
-          b.call_kernel(s, {a, b.constant_vec(bv)}, {Type::mat(n, n)})[0];
-      b.target_add(b.reduce(ReduceOp::Sum, mul(b, c, c)));
-    });
-    Prog q = prod;
-    PassStats st;
-    pass_dense_blas(q.m, q.fn, &st);
-    const int want = n >= 32 && accelerated_kernels_active() ? 1 : 0;
-    expect_count("dense blas rewrites n=" + std::to_string(n),
-                 st.dense_blas_rewrites, want);
-    // BLAS may group the products differently from Eigen.
-    check_parity("dense blas n=" + std::to_string(n), prod, q, {x},
-                 want ? 1e-12 : 0.0);
-  }
 }
 
 }  // namespace

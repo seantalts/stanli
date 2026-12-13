@@ -1034,26 +1034,12 @@ bool IrGlmFuser::fuse_one(OpId oi) {
     return false;
   for (int k = 0; k < glm.n_in; ++k)
     if (m_.type(m_.in(glm, k)).elem != Elem::F64) return false;
-#ifdef STANLI_ACCELERATE
-  // A large normal_id_glm goes to the BLAS kernel; keep it there.
-  if (family == GlmFamily::NormalId && accelerated_kernels_active()) {
-    stanli::Op gop;
-    gop.opcode = site.opcode;
-    gop.variant = site.variant;
-    gop.n_in = glm.n_in;
-    std::vector<Slot> slots((size_t)glm.n_in + 1);
-    for (int k = 0; k < glm.n_in; ++k) {
-      gop.in[k] = k;
-      slots[(size_t)k].len = len(m_.in(glm, k));
-    }
-    gop.out = glm.n_in;
-    slots.back().len = 1;
-    gop.idata = site.idata.data();
-    gop.n_idata = (int64_t)site.idata.size();
-    if (blas::accelerated_opcode(gop, slots.data()) != site.opcode)
-      return false;
-  }
-#endif
+  // A large normal_id_glm dispatches to BLAS inside the direct kernel; keep it
+  // there rather than fusing.
+  if (family == GlmFamily::NormalId &&
+      blas::prefers_direct_normal_glm(N, K, mode.is_active(0),
+                                      mode.is_active(1), mode.is_active(3)))
+    return false;
 
   IrPeel P;
   if (!peel_loop(alpha, N, &P) && !peel_vector(alpha, N, &P)) {

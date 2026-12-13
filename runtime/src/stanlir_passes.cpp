@@ -24,7 +24,6 @@
 // the adjoint of a loop-invariant scalar that a vectorized loop reads on
 // every trip, or of an element that it gathers on two trips
 // (pass_vectorize_for_interp).
-#include <stanli/dense_blas.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
@@ -9456,49 +9455,6 @@ void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
   }
 }
 
-void pass_dense_blas(Module& m, uint32_t fn_idx, PassStats* stats) {
-#ifdef STANLI_ACCELERATE
-  if (!accelerated_kernels_active()) return;
-  const FnInfo I = analyze(m, fn_idx);
-  int n = 0;
-  for (OpId oi : I.ops) {
-    const Op op = m.op(oi);
-    if (op.kind != OpKind::CallKernel ||
-        (KernelCall)op.sub != KernelCall::Forward || op.n_in > 6 ||
-        op.n_out < 1)
-      continue;
-    const KernelSite& site = m.sites[op.aux];
-    stanli::Op g;
-    g.opcode = site.opcode;
-    g.variant = site.variant;
-    g.n_in = op.n_in;
-    for (int k = 0; k < op.n_in; ++k) g.in[k] = k;
-    g.out = op.n_in;
-    g.idata = site.idata.empty() ? nullptr : site.idata.data();
-    g.n_idata = (int64_t)site.idata.size();
-    g.udata = site.udata.get();
-    vector<Slot> slots((size_t)op.n_in + 1);
-    for (int k = 0; k < op.n_in; ++k)
-      slots[(size_t)k].len = len(m, m.in(op, k));
-    slots.back().len = len(m, m.out(op, 0));
-    const uint16_t to = blas::accelerated_opcode(g, slots.data());
-    if (to == site.opcode) continue;
-    KernelSite s;
-    if (!rebind(site, to, site.variant, operand_lengths(m, op),
-                len(m, m.out(op, 0)), &s))
-      continue;
-    m.sites.push_back(std::move(s));
-    m.set_op_aux(oi, (uint32_t)m.sites.size() - 1);
-    ++n;
-  }
-  if (stats) stats->dense_blas_rewrites += n;
-#else
-  (void)m;
-  (void)fn_idx;
-  (void)stats;
-#endif
-}
-
 namespace {
 
 // A Unary op on at least this many elements runs as its vector kernel.
@@ -13063,10 +13019,6 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   if (opt.vectorize_for_interp) {
     vectorize_for_interp(m, fn_idx, &st);
     check("vectorize_for_interp");
-  }
-  if (opt.dense_blas) {
-    pass_dense_blas(m, fn_idx, &st);
-    check("dense_blas");
   }
   if (opt.dce) {
     pass_dce_and_cleanup(m, fn_idx, &st);

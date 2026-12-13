@@ -1,5 +1,6 @@
 // Native elementwise / structural ops with hand-written vjps.
 #include "add_n_fold.hpp"
+#include <stanli/dense_blas.hpp>
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
@@ -37,9 +38,25 @@ void add_n_bwd(KernelCtx& ctx) {
 // convention), idata = {rows, cols}. X as a parameter is out of scope.
 // With dynamic lengths the output may carry a live row count below the
 // capacity in idata, with X's live entries packed at the front.
+#ifdef STANLI_ACCELERATE
+bool use_blas_gemv(int64_t rows, int64_t cols) {
+  const blas::Thresholds& t = blas::thresholds();
+  return ((rows >= t.gemv_min_rows && cols >= t.gemv_min_cols) ||
+          (rows >= t.gemv_tall_min_rows && cols >= t.gemv_tall_min_cols)) &&
+         blas::active();
+}
+#endif
+
 void matvec_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.dyn_lengths ? ctx.out.len : ctx.idata[0];
   const int64_t cols = live_product_cols(ctx, 2);
+#ifdef STANLI_ACCELERATE
+  if (!ctx.dyn_lengths && use_blas_gemv(rows, cols)) {
+    blas::gemv(false, rows, cols, 1.0, ctx.in[0].data, rows, ctx.in[1].data,
+               0.0, ctx.out.data);
+    return;
+  }
+#endif
   Eigen::Map<const Eigen::MatrixXd> Xm(ctx.in[0].data, rows, cols);
   Eigen::Map<const Eigen::VectorXd> bm(ctx.in[1].data, cols);
   Eigen::Map<Eigen::VectorXd> outm(ctx.out.data, rows);
@@ -49,6 +66,13 @@ void matvec_bwd(KernelCtx& ctx) {
   const int64_t rows = ctx.dyn_lengths ? ctx.out_adj_vec.len : ctx.idata[0];
   const int64_t cols = live_product_cols(ctx, 2);
   if (ctx.in_adj[1].data != nullptr) {
+#ifdef STANLI_ACCELERATE
+    if (!ctx.dyn_lengths && use_blas_gemv(rows, cols)) {
+      blas::gemv(true, rows, cols, 1.0, ctx.in[0].data, rows,
+                 ctx.out_adj_vec.data, 1.0, ctx.in_adj[1].data);
+      return;
+    }
+#endif
     Eigen::Map<const Eigen::MatrixXd> Xm(ctx.in[0].data, rows, cols);
     Eigen::Map<const Eigen::VectorXd> doutm(ctx.out_adj_vec.data, rows);
     Eigen::Map<Eigen::VectorXd> adjm(ctx.in_adj[1].data, cols);

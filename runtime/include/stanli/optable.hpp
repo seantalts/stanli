@@ -834,18 +834,6 @@ inline double erfc_slope(double x) {
 // (stdlib_mir.hpp). OP_LDLT_D: ldlt_d(matrix), values only.
 #define STANLI_STDLIB_OPCODE_LIST(X) X(OP_LDLT_D)
 
-// The large-size forms of dense kernels, which call the system BLAS and
-// LAPACK in a STANLI_ACCELERATE build (stanli/dense_blas.hpp). Only
-// accelerate_dense_ops emits them, and only in that build. Last, so that the
-// other opcodes keep their numbers.
-#define STANLI_ACCELERATED_OPCODE_LIST(X) \
-  X(OP_GEMM_BLAS)                         \
-  X(OP_MATVEC_BLAS)                       \
-  X(OP_CHOLESKY_BLAS)                     \
-  X(OP_MULTI_NORMAL_CHOL_LPDF_BLAS)       \
-  X(OP_MULTI_NORMAL_LPDF_BLAS)            \
-  X(OP_NORMAL_ID_GLM_LPDF_BLAS)
-
 // Every opcode list, in enum order, named once. The enum and the name
 // table both expand this, so a list added to one cannot be forgotten in
 // the other. PLAIN takes (name), DENSITY takes (code, fn, n) and, for a
@@ -862,8 +850,7 @@ inline double erfc_slope(double x) {
   STANLI_TAIL_INT_CDF_LIST(DENSITY)               \
   STANLI_SCALAR_UNARY_LIST(UNARY)                 \
   STANLI_PASS_OPCODE_LIST(PLAIN)                  \
-  STANLI_STDLIB_OPCODE_LIST(PLAIN)                \
-  STANLI_ACCELERATED_OPCODE_LIST(PLAIN)
+  STANLI_STDLIB_OPCODE_LIST(PLAIN)
 
 enum Opcode : uint16_t {
   OP_NONE_ = 0,
@@ -987,9 +974,7 @@ constexpr uint8_t op_traits(uint16_t opcode) {
 
     case OP_MUL:
     case OP_GEMM:
-    case OP_GEMM_BLAS:
     case OP_MATVEC:
-    case OP_MATVEC_BLAS:
     case OP_DIAG_MULTIPLY:
     case OP_GROUP_DOT:
       return op_trait::kBilinearPrimalReads;

@@ -45,7 +45,6 @@ struct PassOptions {
   // Counts the Inserts that build_reverse_ad's coalesce_versions can update
   // in place; the IR is not changed (see pass_forward_stores_and_inplace).
   bool inplace_coalesce = true;
-  bool dense_blas = true;
   bool vectorize_for_interp = false;
   bool dce = true;
   // Data for folding values that depend only on constants and data (Arg).
@@ -78,7 +77,6 @@ struct PassStats {
   int stores_forwarded = 0;
   int dead_stores_elided = 0;
   int inplace_coalesced = 0;
-  int dense_blas_rewrites = 0;
   int loops_vectorized = 0;
   int branches_folded = 0;
   int loops_unswitched = 0;
@@ -168,11 +166,6 @@ void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats = nullptr);
 void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
                                      const PassOptions& opt,
                                      PassStats* stats = nullptr);
-
-// accelerate_dense_ops on CallKernel sites: a large dense op gets the
-// kernel that calls Accelerate. Does nothing in a build without
-// STANLI_ACCELERATE or where the accelerated kernels are off.
-void pass_dense_blas(Module& m, uint32_t fn_idx, PassStats* stats = nullptr);
 
 // A For loop with constant bounds whose body maps elements of loop-invariant
 // containers to the elements of a carried container (or to one TargetAdd)
