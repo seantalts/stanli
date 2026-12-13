@@ -2057,7 +2057,43 @@ let streaming_encoder_edge_tests () =
        "depth-128 nested blocks allocated %.2f MiB (> 2.00 MiB)"
        (alloc_bytes /. (1024.0 *. 1024.0)));
   require (String.length encoded > 128 * 1024)
-    "depth-128 nested blocks encoded output unexpectedly short"
+    "depth-128 nested blocks encoded output unexpectedly short";
+
+  (* 5. Depth-128 nested else-chain with tuple decl in every then and 128 KiB
+        string in deepest else does not copy quadratically. *)
+  let rec wrap_else_chain n leaf : Stmt.Located.t =
+    if n = 0 then leaf
+    else
+      { pattern= IfElse (cond, tmp_decl, Some (wrap_else_chain (n - 1) leaf))
+      ; meta= loc } in
+  let deep_else_prog = mk_prog [wrap_else_chain 128 (print_stmt big_str)] in
+  Gc.compact ();
+  let before_else = Gc.allocated_bytes () in
+  let encoded_else = encode deep_else_prog in
+  let after_else = Gc.allocated_bytes () in
+  let alloc_else = after_else -. before_else in
+  require (alloc_else <= 2.5 *. 1024.0 *. 1024.0)
+    (Printf.sprintf
+       "depth-128 nested else-chain with tuple then allocated %.2f MiB (> 2.50 MiB)"
+       (alloc_else /. (1024.0 *. 1024.0)));
+  require (String.length encoded_else > 128 * 1024)
+    "depth-128 nested else-chain encoded output unexpectedly short";
+
+  (* 6. Depth-512 nested then-chain of IfElse encodes in linear time. *)
+  let skip_stmt : Stmt.Located.t = {pattern= Skip; meta= loc} in
+  let rec wrap_then_chain n leaf : Stmt.Located.t =
+    if n = 0 then leaf
+    else
+      { pattern= IfElse (cond, wrap_then_chain (n - 1) leaf, Some skip_stmt)
+      ; meta= loc } in
+  let deep_then_prog = mk_prog [wrap_then_chain 512 skip_stmt] in
+  let t0 = Sys.time () in
+  let encoded_then = encode deep_then_prog in
+  let dt = Sys.time () -. t0 in
+  require (dt <= 0.5)
+    (Printf.sprintf "depth-512 nested then-chain took %.3fs (> 0.5s)" dt);
+  require (String.length encoded_then > 0)
+    "depth-512 nested then-chain encoded output empty"
 
 let () =
   vjp_tests ();

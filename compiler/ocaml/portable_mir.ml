@@ -307,12 +307,16 @@ let create_writer capacity =
   {buf= Stdlib.Bytes.create (Int.max 16 capacity); len= 0}
 
 let ensure_space w extra =
+  let max_len = Sys.max_string_length in
+  if extra < 0 || extra > max_len - w.len then
+    invalid_arg "portable MIR: payload exceeds maximum buffer size";
   let needed = w.len + extra in
   let cap = Stdlib.Bytes.length w.buf in
   if needed > cap then (
+    let half_max = max_len / 2 in
     let new_cap = ref cap in
     while !new_cap < needed do
-      new_cap := !new_cap * 2
+      new_cap := if !new_cap >= half_max then max_len else !new_cap * 2
     done;
     let next = Stdlib.Bytes.create !new_cap in
     Stdlib.Bytes.blit w.buf 0 next 0 w.len;
@@ -412,12 +416,6 @@ let add_string w string =
     w.len <- w.len + n)
 
 let add_empty_string w = add_u32 w 0
-
-let add_writer w src =
-  if src.len > 0 then (
-    ensure_space w src.len;
-    Stdlib.Bytes.blit src.buf 0 w.buf w.len src.len;
-    w.len <- w.len + src.len)
 
 let add_bool w value = add_u8 w (if value then 1 else 0)
 
@@ -1020,44 +1018,101 @@ let single_stmt_expands (stmt : Stmt.Located.t) =
       | None -> false)
   | _ -> false
 
-let rec stmt_has_tuple_decl (s : Stmt.Located.t) =
-  match s.pattern with
-  | Stmt.Pattern.Decl {decl_type; _} -> has_tuple (Type.to_unsized decl_type)
-  | _ ->
-      Stmt.Pattern.fold
-        (fun acc _ -> acc)
-        (fun acc child -> acc || stmt_has_tuple_decl child)
-        false s.pattern
+(* Single O(N) pre-allocation pass for tuple-leaf names. Allocates fresh names
+   in the exact order of the original encoder (else before then in IfElse,
+   left-to-right in statement lists) and flattens them into emit order (then
+   before else) so emission streams directly into one writer with zero
+   temporary buffers or repeated subtree scans. Allocates nothing when there
+   are no tuple temporary declarations. *)
+type leaf_chunk =
+  | Empty
+  | One of string list
+  | Concat of leaf_chunk * leaf_chunk
 
-let rec write_stmts_into w names env stmts =
+let concat_chunks a b =
+  match (a, b) with Empty, x | x, Empty -> x | a, b -> Concat (a, b)
+
+let flatten_chunks chunk =
+  let rec go acc = function
+    | [] -> List.rev acc
+    | Empty :: stack -> go acc stack
+    | One leaves :: stack -> go (leaves :: acc) stack
+    | Concat (a, b) :: stack -> go acc (a :: b :: stack) in
+  go [] [chunk]
+
+let rec collect_stmts_leaves names stmts =
+  List.fold_left stmts ~init:Empty ~f:(fun acc stmt ->
+      concat_chunks acc (collect_stmt_leaves names stmt))
+
+and collect_stmt_leaves names (stmt : Stmt.Located.t) =
+  let open Stmt.Pattern in
+  match stmt.pattern with
+  | Decl {decl_id; decl_type; initialize; _}
+    when has_tuple (Type.to_unsized decl_type) -> (
+      match flat_tuple_components decl_type with
+      | Some components ->
+          let valid_init =
+            match initialize with
+            | Assign expr -> Option.is_some (tuple_call_parts expr)
+            | Uninit | Unfilled | Default -> true in
+          if valid_init then
+            One
+              (List.mapi components ~f:(fun i _ ->
+                   fresh_name names decl_id (i + 1)))
+          else Empty
+      | None -> Empty)
+  | Block body | SList body | Profile (_, body) ->
+      collect_stmts_leaves names body
+  | For {body; _} | While (_, body) -> collect_stmt_leaves names body
+  | IfElse (_, if_true, None) -> collect_stmt_leaves names if_true
+  | IfElse (_, if_true, Some if_false) ->
+      let else_chunk = collect_stmt_leaves names if_false in
+      let then_chunk = collect_stmt_leaves names if_true in
+      concat_chunks then_chunk else_chunk
+  | Decl _ | Assignment _ | TargetPE _ | Return _ | Break | Continue | Skip
+   |NRFunApp _ | JacobianPE _ ->
+      Empty
+
+let prealloc_stmts names stmts = ref (flatten_chunks (collect_stmts_leaves names stmts))
+
+let prealloc_stmt names stmt = ref (flatten_chunks (collect_stmt_leaves names stmt))
+
+let next_leaves plan =
+  match !plan with
+  | leaves :: rest ->
+      plan := rest;
+      leaves
+  | [] -> assert false
+
+let rec write_stmts_into w plan env stmts =
   List.fold_left stmts ~init:(env, 0) ~f:(fun (env, count) stmt ->
-      let env, emitted = write_stmt w names env stmt in
+      let env, emitted = write_stmt w plan env stmt in
       (env, count + emitted))
 
-and write_stmts w names env = function
+and write_stmts w plan env = function
   | [] ->
       add_u32 w 0;
       env
   | stmts ->
       let count_pos = reserve_u32 w in
-      let env, count = write_stmts_into w names env stmts in
+      let env, count = write_stmts_into w plan env stmts in
       patch_u32 w count_pos count;
       env
 
-and write_scoped_stmts w names env stmts = ignore (write_stmts w names env stmts)
+and write_scoped_stmts w plan env stmts = ignore (write_stmts w plan env stmts)
 
 (* A body that takes one statement: a declaration of a tuple temporary becomes
    several, kept together in an SList. *)
-and write_single_stmt w names env (stmt : Stmt.Located.t) =
+and write_single_stmt w plan env (stmt : Stmt.Located.t) =
   if single_stmt_expands stmt then (
     add_u8 w 4;
     let count_pos = reserve_u32 w in
-    let _, count = write_stmt w names env stmt in
+    let _, count = write_stmt w plan env stmt in
     patch_u32 w count_pos count;
     add_empty_string w)
-  else ignore (write_stmt w names env stmt)
+  else ignore (write_stmt w plan env stmt)
 
-and write_stmt w names (env : env) (stmt : Stmt.Located.t) : env * int =
+and write_stmt w plan (env : env) (stmt : Stmt.Located.t) : env * int =
   let open Stmt.Pattern in
   match stmt.pattern with
   | Decl {decl_adtype; decl_id; decl_type; initialize; _}
@@ -1083,9 +1138,7 @@ and write_stmt w names (env : env) (stmt : Stmt.Located.t) : env * int =
                   when List.length levels = List.length components ->
                     List.map levels ~f:scalar_ad
                 | level -> List.map components ~f:(fun _ -> scalar_ad level) in
-              let leaves =
-                List.mapi components ~f:(fun i _ ->
-                    fresh_name names decl_id (i + 1)) in
+              let leaves = next_leaves plan in
               let rec emit_decls ls cs lvls =
                 match (ls, cs, lvls) with
                 | leaf :: ls, component :: cs, level :: lvls ->
@@ -1176,13 +1229,13 @@ and write_stmt w names (env : env) (stmt : Stmt.Located.t) : env * int =
       (env, 1)
   | Block body ->
       add_u8 w 3;
-      write_scoped_stmts w names env body;
+      write_scoped_stmts w plan env body;
       add_empty_string w;
       (env, 1)
   | SList body ->
       (* An SList is not a scope: its declarations stay visible after it. *)
       add_u8 w 4;
-      let env = write_stmts w names env body in
+      let env = write_stmts w plan env body in
       add_empty_string w;
       (env, 1)
   | For {loopvar; lower; upper; body} ->
@@ -1191,36 +1244,22 @@ and write_stmt w names (env : env) (stmt : Stmt.Located.t) : env * int =
       write_expr w env lower;
       write_expr w env upper;
       add_u32 w 1;
-      write_single_stmt w names (String.Map.remove loopvar env) body;
+      write_single_stmt w plan (String.Map.remove loopvar env) body;
       add_empty_string w;
       (env, 1)
   | IfElse (cond, if_true, if_false) ->
       add_u8 w 6;
       write_expr w env cond;
-      (match if_false with
-      | None ->
-          add_u32 w 1;
-          write_single_stmt w names env if_true
-      | Some else_stmt ->
-          add_u32 w 2;
-          (* Preserve else-before-then tuple-leaf name allocation when the then
-             branch may allocate fresh leaf names, while still emitting then
-             before else. *)
-          if stmt_has_tuple_decl if_true then (
-            let else_w = create_writer 64 in
-            write_single_stmt else_w names env else_stmt;
-            write_single_stmt w names env if_true;
-            add_writer w else_w)
-          else (
-            write_single_stmt w names env if_true;
-            write_single_stmt w names env else_stmt));
+      add_u32 w (if Option.is_some if_false then 2 else 1);
+      write_single_stmt w plan env if_true;
+      Option.iter if_false ~f:(write_single_stmt w plan env);
       add_empty_string w;
       (env, 1)
   | While (cond, body) ->
       add_u8 w 7;
       write_expr w env cond;
       add_u32 w 1;
-      write_single_stmt w names env body;
+      write_single_stmt w plan env body;
       add_empty_string w;
       (env, 1)
   | Return None ->
@@ -1253,7 +1292,7 @@ and write_stmt w names (env : env) (stmt : Stmt.Located.t) : env * int =
       (* The profile name is only for stanc's own timing output, which stanli
          does not produce; unwrap to the plain block it wraps. *)
       add_u8 w 3;
-      write_scoped_stmts w names env body;
+      write_scoped_stmts w plan env body;
       add_empty_string w;
       (env, 1)
   | JacobianPE expr ->
@@ -1280,7 +1319,7 @@ let write_fun w (definition : Stmt.Located.t Program.fun_def) =
   | None -> add_u32 w 0
   | Some body ->
       add_u32 w 1;
-      write_single_stmt w names String.Map.empty body);
+      write_single_stmt w (prealloc_stmt names body) String.Map.empty body);
   add_list
     (fun b (a : Annotation.t) ->
       add_string b a.name;
@@ -1374,15 +1413,16 @@ let encode (program : Program.Typed.t) =
   let base_ids = lazy (prepare_data_identifiers program) in
   let proc_names stmts =
     {taken= lazy (stmts_identifiers (Lazy.force base_ids) stmts)} in
+  let proc_plan stmts = prealloc_stmts (proc_names stmts) stmts in
   let w = create_writer 32768 in
   add_list
     (fun b (name, _, sized) ->
       add_string b name;
       write_sized b String.Map.empty sized)
     w program.input_vars;
-  write_scoped_stmts w (proc_names program.prepare_data) String.Map.empty
+  write_scoped_stmts w (proc_plan program.prepare_data) String.Map.empty
     program.prepare_data;
-  write_scoped_stmts w (proc_names program.log_prob) String.Map.empty
+  write_scoped_stmts w (proc_plan program.log_prob) String.Map.empty
     program.log_prob;
   let write_array, tp_begin, gq_begin =
     write_array_sections program.generate_quantities in
@@ -1390,11 +1430,11 @@ let encode (program : Program.Typed.t) =
      on its own, the declarations of one staying visible in the next. *)
   let before_tp, rest = List.split_n write_array tp_begin in
   let tp, gq = List.split_n rest (gq_begin - tp_begin) in
-  let gq_names = proc_names write_array in
+  let gq_plan = proc_plan write_array in
   let gq_count_pos = reserve_u32 w in
-  let env, n_before = write_stmts_into w gq_names String.Map.empty before_tp in
-  let env, n_tp = write_stmts_into w gq_names env tp in
-  let _, n_gq = write_stmts_into w gq_names env gq in
+  let env, n_before = write_stmts_into w gq_plan String.Map.empty before_tp in
+  let env, n_tp = write_stmts_into w gq_plan env tp in
+  let _, n_gq = write_stmts_into w gq_plan env gq in
   patch_u32 w gq_count_pos (n_before + n_tp + n_gq);
   add_u32 w n_before;
   add_u32 w (n_before + n_tp);
@@ -1412,7 +1452,7 @@ let encode (program : Program.Typed.t) =
         b out_annotations)
     w program.output_vars;
   write_scoped_stmts w
-    (proc_names program.transform_inits)
+    (proc_plan program.transform_inits)
     String.Map.empty program.transform_inits;
   (* The leaves of each tuple input and output variable, depth first. Each slot
      records the array dimensions of the tuple variable before it and the
