@@ -11,8 +11,7 @@
 // the inner activation never touches the outer frame, and an exception in
 // the inner one unwinds through its own runner only.
 //
-// The engine: a registered native backend when one accepts the program,
-// otherwise the interpreter, which switches to the program's Cranelift code
+// The engine: the interpreter, which switches to the program's Cranelift code
 // (JitRunner, rust/stanli_jit). The program compiles once it has run a
 // number of times that its static work decides (estimate_work,
 // jit_compile_after): once for a solver callback, a loop of unknown length
@@ -111,133 +110,59 @@ struct StanLirProgram {
 
 enum class Engine : uint8_t { Interp, Native };
 
-// What a runner does; the interpreter and the JIT each provide one.
-class RunnerBackend {
- public:
-  virtual ~RunnerBackend() = default;
-  virtual Engine engine() const = 0;
-  // Fwd with the tape. Writes the outputs, returns the target delta.
-  virtual double forward(const double* in, double* out) = 0;
-  // One reverse sweep after forward: out_adj seeds the outputs (null:
-  // zero), lp_adj the target. Writes d/d(in) into in_adj (overwrites).
-  virtual void reverse(const double* out_adj, double lp_adj,
-                       double* in_adj) = 0;
-  // The same sweep, continuing from the caller's adjoints: in_adj holds
-  // each input's adjoint so far on entry and its total on return, and the
-  // sweep adds into it in the program's own order (as a var's adjoint
-  // accumulates in CmdStan) rather than adding one rounded subtotal at the
-  // end. The default adds the subtotal; the interpreter continues exactly.
-  virtual void reverse_continue(const double* out_adj, double lp_adj,
-                                double* in_adj) {
-    std::vector<double> fresh(static_cast<size_t>(n_inputs()));
-    reverse(out_adj, lp_adj, fresh.data());
-    for (size_t k = 0; k < fresh.size(); ++k) in_adj[k] += fresh[k];
-  }
-  virtual int64_t n_inputs() const = 0;
-  // The plain function on values only (log_prob<double>).
-  virtual double forward_values(const double* in, double* out) = 0;
-  // The forward-only generated-quantities function.
-  virtual void write_array(const double* in, double* out, WaRng* rng) = 0;
-  virtual void set_print_sink(std::string* sink) = 0;
-  // The outputs of the last forward, again (a gradient leaves them unread).
-  virtual void read_outputs(double* out) const = 0;
-  // A callback's outputs and Jacobian rows d out / d in, as `io` says
-  // (InterpRunner::callback_jacobian). Returns false when the backend
-  // leaves that to forward and reverse.
-  virtual bool jacobian(const JacobianIo& io) {
-    (void)io;
-    return false;
-  }
-  // The team that the program's reduce_sum kernels run their children on.
-  virtual void set_reduce_context(ReduceExecutionContext* context) {
-    (void)context;
-  }
-  // set_reduce_context, forward and reverse(nullptr, 1, grad) in one call,
-  // with the same results.
-  virtual double gradient(ReduceExecutionContext* context, const double* in,
-                          double* out, double* grad) {
-    set_reduce_context(context);
-    const double lp = forward(in, out);
-    reverse(nullptr, 1.0, grad);
-    return lp;
-  }
-};
-
-// A JIT backend registers a factory. It returns null to decline a program,
-// and the runner then interprets it. The factory must decide from the
-// program alone.
-using NativeBackendFactory = std::unique_ptr<RunnerBackend> (*)(
-    const std::shared_ptr<const StanLirProgram>&);
-void set_native_backend_factory(NativeBackendFactory factory);
-NativeBackendFactory native_backend_factory();
-
 class StanLirRunner {
  public:
   explicit StanLirRunner(std::shared_ptr<const StanLirProgram> program,
                          bool allow_native = true);
+  ~StanLirRunner();
   StanLirRunner(const StanLirRunner&) = delete;
   StanLirRunner& operator=(const StanLirRunner&) = delete;
-  StanLirRunner(StanLirRunner&&) = default;
-  StanLirRunner& operator=(StanLirRunner&&) = default;
+  StanLirRunner(StanLirRunner&&) noexcept;
+  StanLirRunner& operator=(StanLirRunner&&) noexcept;
 
   // Native once this runner runs generated code.
-  Engine engine() const { return backend_->engine(); }
-  const StanLirProgram& program() const { return *program_; }
-  void set_print_sink(std::string* sink) { backend_->set_print_sink(sink); }
-  void set_reduce_context(ReduceExecutionContext* context) {
-    backend_->set_reduce_context(context);
-  }
+  Engine engine() const;
+  const StanLirProgram& program() const;
+  void set_print_sink(std::string* sink);
+  // The team that the program's reduce_sum kernels run their children on.
+  void set_reduce_context(ReduceExecutionContext* context);
 
   // Islands and region maps.
-  double forward(const double* in, double* out) {
-    return backend_->forward(in, out);
-  }
+  // Fwd with the tape. Writes the outputs, returns the target delta.
+  double forward(const double* in, double* out);
   // A forward and a reverse sweep seeded with lp_adj = 1, as
   // set_reduce_context(context), forward(in, out), reverse(nullptr, 1, grad).
   double gradient(ReduceExecutionContext* context, const double* in,
-                  double* out, double* grad) {
-    return backend_->gradient(context, in, out, grad);
-  }
-  void reverse(const double* out_adj, double lp_adj, double* in_adj) {
-    backend_->reverse(out_adj, lp_adj, in_adj);
-  }
-  void read_outputs(double* out) const { backend_->read_outputs(out); }
-  void reverse_continue(const double* out_adj, double lp_adj, double* in_adj) {
-    backend_->reverse_continue(out_adj, lp_adj, in_adj);
-  }
-  double forward_values(const double* in, double* out) {
-    return backend_->forward_values(in, out);
-  }
-  void write_array(const double* in, double* out, WaRng* rng = nullptr) {
-    backend_->write_array(in, out, rng);
-  }
+                  double* out, double* grad);
+  // One reverse sweep after forward: out_adj seeds the outputs (null:
+  // zero), lp_adj the target. Writes d/d(in) into in_adj (overwrites).
+  void reverse(const double* out_adj, double lp_adj, double* in_adj);
+  // The outputs of the last forward, again (a gradient leaves them unread).
+  void read_outputs(double* out) const;
+  // The same sweep, continuing from the caller's adjoints: in_adj holds
+  // each input's adjoint so far on entry and its total on return, and the
+  // sweep adds into it in the program's own order (as a var's adjoint
+  // accumulates in CmdStan).
+  void reverse_continue(const double* out_adj, double lp_adj, double* in_adj);
+  // The plain function on values only (log_prob<double>).
+  double forward_values(const double* in, double* out);
+  // The forward-only generated-quantities function.
+  void write_array(const double* in, double* out, WaRng* rng = nullptr);
 
   // Callbacks: one forward, then any number of vector-Jacobian products.
-  void callback_forward(const double* in, double* out) {
-    backend_->forward(in, out);
-  }
+  void callback_forward(const double* in, double* out) { forward(in, out); }
   void callback_backward(const double* seeds, double* grad) {
-    backend_->reverse(seeds, 0.0, grad);
+    reverse(seeds, 0.0, grad);
   }
   // The outputs and the Jacobian rows d out / d in from one forward and one
   // reverse sweep per output, as `io` says (InterpRunner::
   // callback_jacobian); its parameters are the program's inputs.
-  void callback_jacobian(const JacobianIo& io) {
-    if (!backend_->jacobian(io)) jacobian_by_sweeps(io);
-  }
+  void callback_jacobian(const JacobianIo& io);
 
  private:
-  // callback_jacobian for a backend without its own.
-  void jacobian_by_sweeps(const JacobianIo& io);
-
-  std::shared_ptr<const StanLirProgram> program_;
-  std::unique_ptr<RunnerBackend> backend_;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
-
-// The interpreter backend, for tests and for callers that must not use
-// native code.
-std::unique_ptr<RunnerBackend> make_interp_backend(
-    std::shared_ptr<const StanLirProgram> program);
 
 // Whether this build and process compile in the background
 // (JitCompile::Background): a JIT build on a platform other than
