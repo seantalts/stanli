@@ -3347,8 +3347,26 @@ void ReverseAd::plan_reduce_loops() {
     reduce_idx_[oi.v] = reduce_.size();
     reduce_.push_back(std::move(rl));
   }
-  tape_repeated_.resize(m_.regions.size(), 0);
-  needed_.resize(m_.types.size(), 0);
+  const size_t nv = m_.types.size();
+  const size_t no = m_.num_ops();
+  const size_t nr = m_.regions.size();
+  tape_repeated_.resize(nr, 0);
+  fused_body_.resize(nr, 0);
+  needed_.resize(nv, 0);
+  remat_.resize(nv, 0);
+  versioned_.resize(nv, 0);
+  overwriter_.resize(nv, OpId{});
+  va_.resize(nv, 0);
+  fused_outer_.resize(nv, 0);
+  in_place_.resize(no, 0);
+  save_old_.resize(no, 0);
+  scratch_push_.resize(no, 0);
+  push_flag_.resize(no, 0);
+  pb_.resize(no, 0);
+  rev_.resize(no, 0);
+  if_remat_.resize(no, 0);
+  fused_for_.resize(no, 0);
+  op_recip_.resize(no, ValueId{});
 }
 
 // The reduction cells, after assign_cells: one per carry, and a TwoSum
