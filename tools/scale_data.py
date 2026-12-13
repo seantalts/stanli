@@ -10,8 +10,8 @@ replicating every group together with the rows that point into it, with
 the same noise on the real values of each copy in resample mode. Shrinking
 truncates. Anything this cannot keep consistent is refused with a reason.
 
-  scale.py MODEL.stan DATA.json --list
-  scale.py MODEL.stan DATA.json --set N=1000 [--set J=64] [--mode tile] --out OUT.json
+  scale_data.py MODEL.stan DATA.json --list
+  scale_data.py MODEL.stan DATA.json --set N=1000 [--set J=64] [--mode tile] --out OUT.json
 """
 from __future__ import annotations
 

@@ -2069,6 +2069,25 @@ void test_int_guards() {
   data = {(double)INT_MIN, -1};
   expect_eq("INT_MIN / -1 wraps", r->forward_double(&th),
             0.5 + (double)INT_MIN + 0);
+  {
+    auto Mabs = make([](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId a = b.cast(CastOp::ToI32, b.data(Type::scalar(), 0));
+      const ValueId ab = b.unary(UnaryOp::IAbs, a);
+      b.target_add(b.binary(BinaryOp::Add, th, b.cast(CastOp::ToF64, ab)));
+    });
+    auto rabs = runner(*Mabs);
+    double d_in = (double)INT_MIN;
+    rabs->set_data(&d_in);
+    expect_eq("IAbs(INT_MIN) wraps", rabs->forward_double(&th),
+              0.5 + (double)INT_MIN);
+    d_in = -7.0;
+    expect_eq("IAbs(-7)", rabs->forward_double(&th), 0.5 + 7.0);
+    d_in = 0.0;
+    expect_eq("IAbs(0)", rabs->forward_double(&th), 0.5);
+    d_in = 7.0;
+    expect_eq("IAbs(7)", rabs->forward_double(&th), 0.5 + 7.0);
+  }
   data = {std::numeric_limits<double>::quiet_NaN(), 1};
   expect_true("NaN to int",
               throws<std::domain_error>([&] { r->forward_double(&th); }));

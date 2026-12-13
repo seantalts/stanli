@@ -1,19 +1,18 @@
-// OP_FUSED_GLM_GATHER, build_fused_glm_stanlir_program, pass_fuse_glm_gather
-// and, for the rating scale models of tests/fixtures, the prepared programs
-// that pass_fuse_categorical_glm gives.
+// OP_FUSED_GLM_GATHER, pass_fuse_glm_gather and, for the rating scale models
+// of tests/fixtures, the prepared programs that pass_fuse_categorical_glm
+// gives.
 //
 // Each kernel case builds the op list that lowering produces for a brms GLM
-// (ADD, GATHER and MUL ops for alpha, then the GLM op) and compares three
+// (ADD, GATHER and MUL ops for alpha, then the GLM op) and compares two
 // evaluations of it:
 //   - the unfused list, whose GLM op is Stan Math's own function;
 //   - a list with one OP_FUSED_GLM_GATHER op in place of the GLM op and the
-//     ops that build alpha, laid out as pass_fuse_glm_gather lays it out;
-//   - the StanLIR program of the same site, on the interpreter.
-// The fused kernel and the StanLIR loop add their terms in other orders than
-// Stan Math, so the log density is compared with the default tier's bound,
-// 20 * 2^-53 * S with S the sum of the absolute values of the terms, and
-// gradients relative to the largest gradient entry. Rejections must carry
-// the same message as the unfused op.
+//     ops that build alpha, laid out as pass_fuse_glm_gather lays it out.
+// The fused kernel adds its terms in another order than Stan Math, so the log
+// density is compared with the default tier's bound, 20 * 2^-53 * S with S the
+// sum of the absolute values of the terms, and gradients relative to the
+// largest gradient entry. Rejections must carry the same message as the
+// unfused op.
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
@@ -525,101 +524,11 @@ void expect_grad(const std::string& what, const std::vector<double>& got,
     }
 }
 
-// ---- the StanLIR program
-// -----------------------------------------------------
-FusedGlmSpec spec_of(const Case& c, const Values& v) {
-  FusedGlmSpec s;
-  s.family = c.fam;
-  s.N = c.N;
-  s.K = c.K;
-  s.n_gathers = c.gathers;
-  s.has_a = c.has_a;
-  s.has_Z1 = c.gathers >= 1 && c.z1 != kNoZ;
-  s.has_Z2 = c.gathers >= 2 && c.z2 != kNoZ;
-  s.grouped_terms = c.grouped;
-  s.scalar_base = !c.base_vec;
-  s.scalar_Z1 = c.z1 == kScalarZ;
-  s.scalar_Z2 = c.z2 == kScalarZ;
-  s.scalar_aux = !c.aux_vec;
-  s.propto = c.propto;
-  s.n_groups1 = c.G1;
-  s.n_groups2 = c.G2;
-  s.x_active = c.x_param;
-  s.beta_active = c.beta_param;
-  s.base_active = c.base_param || !c.base_vec;
-  s.a_active = true;
-  s.r1_active = s.r2_active = true;
-  s.Z1_active = c.z1_param;
-  s.Z2_active = c.z2_param;
-  s.aux_active = c.aux_param;
-  s.y_active = c.y_param;
-  s.y_int = v.y_int;
-  s.J1 = v.J1;
-  s.J2 = v.J2;
-  return s;
-}
-
-// The program's inputs, in its order, and the list slot of each.
-std::vector<double> program_inputs(
-    const Case& c, const Values& v, const Built& b,
-    std::vector<std::pair<int, int64_t>>* where) {
-  std::vector<double> in;
-  const auto add = [&](int slot, const std::vector<double>& x) {
-    where->push_back({slot, (int64_t)in.size()});
-    in.insert(in.end(), x.begin(), x.end());
-  };
-  add(b.X, v.X);
-  add(b.beta, v.beta);
-  add(b.base, v.base);
-  if (c.has_a) add(b.a, v.a);
-  if (c.gathers >= 1) {
-    add(b.r1, v.r1);
-    if (c.z1 != kNoZ) add(b.Z1, v.Z1);
-  }
-  if (c.gathers >= 2) {
-    add(b.r2, v.r2);
-    if (c.z2 != kNoZ) add(b.Z2, v.Z2);
-  }
-  if (has_aux(c.fam)) add(b.aux, v.aux);
-  if (c.fam == GlmFamily::NormalId) add(b.y, v.y_real);
-  return in;
-}
-
 struct IrRun {
   double lp = 0;
   std::vector<double> adj;
   std::string error;
 };
-
-IrRun run_program(const std::shared_ptr<ir::StanLirProgram>& p,
-                  const std::vector<double>& in) {
-  IrRun out;
-  try {
-    ir::StanLirRunner r(p, false);
-    out.lp = r.forward(in.data(), nullptr);
-    out.adj.assign(in.size(), 0.0);
-    r.reverse(nullptr, 1.0, out.adj.data());
-  } catch (const std::exception& e) {
-    out.error = e.what();
-  }
-  return out;
-}
-
-// The program's adjoints rearranged like the runner's gradient.
-std::vector<double> as_gradient(const Case& c, const Values& v, const Built& b,
-                                const OpList& g, const std::vector<double>& adj,
-                                int64_t n_params) {
-  std::vector<std::pair<int, int64_t>> where;
-  program_inputs(c, v, b, &where);
-  std::vector<double> grad((size_t)n_params, 0.0);
-  for (const auto& [slot, at] : where) {
-    if (!g.slots[(size_t)slot].is_param) continue;
-    const int64_t off = param_offset(g, slot);
-    for (int64_t k = 0; k < g.slots[(size_t)slot].len; ++k)
-      grad[(size_t)(off + k)] = adj[(size_t)(at + k)];
-  }
-  return grad;
-}
 
 // ---- one case ---------------------------------------------------------------
 int cases_run = 0;
@@ -629,8 +538,8 @@ bool chunked = false;
 
 // The largest finite distance from Stan Math per family and path, with
 // the case that reached it, how many cases were beyond 20 ULP and how many
-// differed at all. Paths: the fused kernel's lp, the StanLIR form's lp, and
-// the fused kernel's gradient (its worst entry).
+// differed at all. Paths: the fused kernel's lp and the fused kernel's
+// gradient (its worst entry).
 struct UlpStat {
   uint64_t worst = 0;
   std::string where;
@@ -638,8 +547,8 @@ struct UlpStat {
   int differ = 0;
   int n = 0;
 };
-constexpr int kUlpPaths = 3;
-const char* const kUlpPathName[kUlpPaths] = {"fused", "StanLIR", "grad"};
+constexpr int kUlpPaths = 2;
+const char* const kUlpPathName[kUlpPaths] = {"fused", "grad"};
 UlpStat ulp_stats[4][kUlpPaths];
 
 void record_ulp(const Case& c, int path, double got, double want) {
@@ -676,27 +585,9 @@ void check(const Case& c) {
   const OpList plain_list = plain.g;
   const Run a = run(std::move(plain.g), plain, v);
   const Run f = run(fused.g, fused, v);
-  const auto program = [&]() -> std::shared_ptr<ir::StanLirProgram> {
-    try {
-      return build_fused_glm_stanlir_program(spec_of(c, v));
-    } catch (const std::exception& e) {
-      return nullptr;
-    }
-  }();
   if (!a.error.empty() || !f.error.empty()) {
     expect_true(c.name + ": same rejection (" + a.error + " | " + f.error + ")",
                 a.error == f.error && !a.error.empty());
-    if (c.bad == kBadY || c.bad == kBadAux) {
-      // The StanLIR form checks the outcomes and the scale. A non-finite
-      // real outcome gives a non-finite log density there instead.
-      std::vector<std::pair<int, int64_t>> where;
-      const std::vector<double> in = program_inputs(c, v, plain, &where);
-      const IrRun ir = program ? run_program(program, in) : IrRun{};
-      const bool ir_rejects = !program || !ir.error.empty() ||
-                              (c.fam == GlmFamily::NormalId && c.bad == kBadY &&
-                               !std::isfinite(ir.lp));
-      expect_true(c.name + ": StanLIR rejects too", ir_rejects);
-    }
     return;
   }
   {
@@ -707,7 +598,6 @@ void check(const Case& c) {
     expect_lp(c.name + ": value-only lp", fe.forward_value_only(),
               pe.forward_value_only(), term_scale(c, v));
   }
-  expect_true(c.name + ": a program", program != nullptr);
   const double S = term_scale(c, v);
   expect_lp(c.name + ": fused lp", f.lp, a.lp, S);
   expect_grad(c.name + ": fused", f.grad, a.grad);
@@ -732,20 +622,8 @@ void check(const Case& c) {
         want = a.grad[i];
       }
     }
-    record_ulp(c, 2, got, want);
+    record_ulp(c, 1, got, want);
   }
-  if (!program) return;
-  std::vector<std::pair<int, int64_t>> where;
-  const std::vector<double> in = program_inputs(c, v, plain, &where);
-  const IrRun ir = run_program(program, in);
-  expect_true(c.name + ": StanLIR runs (" + ir.error + ")", ir.error.empty());
-  if (!ir.error.empty()) return;
-  expect_lp(c.name + ": StanLIR lp vs Stan Math", ir.lp, a.lp, S);
-  record_ulp(c, 1, ir.lp, a.lp);
-  expect_lp(c.name + ": StanLIR lp vs fused", ir.lp, f.lp, S);
-  const std::vector<double> g =
-      as_gradient(c, v, plain, plain_list, ir.adj, (int64_t)a.grad.size());
-  expect_grad(c.name + ": StanLIR", g, a.grad);
 }
 
 // Central differences of the fused op's log density.
@@ -1141,8 +1019,6 @@ struct GlmFn {
   std::vector<double> x;
 };
 
-int native_loop_runs = 0;
-
 double unit(uint64_t* s) {
   *s = *s * 6364136223846793005ULL + 1442695040888963407ULL;
   return (double)(*s >> 11) * 0x1.0p-53;
@@ -1418,62 +1294,31 @@ void check_ir(const IrCase& c, int want_gathers) {
   const IrRun ref = run_ir(program_of(plain), plain.x, false);
   const uint16_t glm = opcode_of(c.fam);
   const int loops = count_kind(plain, OpKind::For);
-  for (FusedGlmForm form : {FusedGlmForm::Kernel, FusedGlmForm::Loop}) {
-    const std::string tag =
-        c.name + (form == FusedGlmForm::Kernel ? " [kernel]" : " [loop]");
-    GlmFn f = plain;
-    FuseGlmOptions o;
-    o.form = form;
-    expect_true(tag + ": one site", pass_fuse_glm_gather(f.m, f.fn, o) == 1);
-    expect_true(tag + ": GLM call gone", count_sites(f, glm) == 0);
-    // The loop form applies without propto and with outcomes that Stan
-    // Math accepts; elsewhere the kernel form stands in.
-    const bool loop_form = form == FusedGlmForm::Loop && !c.propto && !c.bad_y;
-    expect_true(tag + ": fused kernel",
-                count_sites(f, OP_FUSED_GLM_GATHER) == (loop_form ? 0 : 1));
-    // A matched alpha loop goes; the loop form adds its own row loop (and
-    // one for a vector scale).
-    const int alpha_loops = want_gathers > 0 ? 0 : loops;
-    const int own = loop_form ? 1 + (has_aux_arg(c.fam) && c.aux_vec) : 0;
-    expect_true(tag + ": loops " + std::to_string(count_kind(f, OpKind::For)),
-                count_kind(f, OpKind::For) == alpha_loops + own);
-    if (!loop_form) {
-      // The gathers that the kernel reads.
-      int n_gathers = -1;
-      for (const ir::KernelSite& s : f.m.sites)
-        if (s.opcode == OP_FUSED_GLM_GATHER)
-          n_gathers = fused_glm_layout(s.idata.data(), (int64_t)s.idata.size())
-                          .n_gathers;
-      expect_true(tag + ": gathers " + std::to_string(n_gathers),
-                  n_gathers == want_gathers);
-    }
-    const auto p = program_of(f);
-    const IrRun got = run_ir(p, f.x, false);
-    if (!ref.error.empty()) {
-      if (loop_form) {
-        // The loop form does not repeat Stan Math's finiteness checks of
-        // X, alpha and beta (stanlir_fuse_glm.hpp): a non-finite value
-        // gives a non-finite log density instead of the error.
-        expect_true(tag + ": rejects or is not finite (" + got.error + ")",
-                    !got.error.empty() || !std::isfinite(got.lp));
-      } else {
-        expect_true(
-            tag + ": same rejection (" + got.error + " | " + ref.error + ")",
-            got.error == ref.error);
-      }
-      continue;
-    }
-    expect_close(tag, got, ref, (double)c.N);
-    if (loop_form && ir::jit_available()) {
-      bool native = false;
-      const IrRun jit = run_ir(p, f.x, true, &native);
-      const char* env = std::getenv("STANLI_DISABLE_JIT");
-      if (!(env && env[0] == '1'))
-        expect_true(tag + ": the JIT runs the loop form", native);
-      native_loop_runs += native;
-      expect_close(tag + " native", jit, ref, (double)c.N);
-    }
+  const std::string& tag = c.name;
+  GlmFn f = plain;
+  expect_true(tag + ": one site",
+              pass_fuse_glm_gather(f.m, f.fn, FuseGlmOptions{}) == 1);
+  expect_true(tag + ": GLM call gone", count_sites(f, glm) == 0);
+  expect_true(tag + ": fused kernel", count_sites(f, OP_FUSED_GLM_GATHER) == 1);
+  const int alpha_loops = want_gathers > 0 ? 0 : loops;
+  expect_true(tag + ": loops " + std::to_string(count_kind(f, OpKind::For)),
+              count_kind(f, OpKind::For) == alpha_loops);
+  int n_gathers = -1;
+  for (const ir::KernelSite& s : f.m.sites)
+    if (s.opcode == OP_FUSED_GLM_GATHER)
+      n_gathers =
+          fused_glm_layout(s.idata.data(), (int64_t)s.idata.size()).n_gathers;
+  expect_true(tag + ": gathers " + std::to_string(n_gathers),
+              n_gathers == want_gathers);
+  const auto p = program_of(f);
+  const IrRun got = run_ir(p, f.x, false);
+  if (!ref.error.empty()) {
+    expect_true(
+        tag + ": same rejection (" + got.error + " | " + ref.error + ")",
+        got.error == ref.error);
+    return;
   }
+  expect_close(tag, got, ref, (double)c.N);
 }
 
 // The whole-model passes vectorize loops before the GLM fusion
@@ -1602,8 +1447,6 @@ void check_stanlir_pass() {
     c.name = "stanlir near miss " + std::to_string((int)miss);
     check_ir(c, 0);
   }
-  std::printf("stanlir pass: %d loop-form cases ran native code\n",
-              native_loop_runs);
   // Off, and functions after AD, are left alone.
   {
     IrCase c;

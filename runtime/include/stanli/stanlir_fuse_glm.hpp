@@ -11,18 +11,15 @@
 // family's terms, and the sums for the reverse pass in one blocked pass over
 // X, so the reverse pass never reads X again.
 //
-// build_fused_glm_stanlir_program writes the same computation as a StanLIR
-// For loop, for the StanLIR interpreter and JIT. pass_fuse_categorical_glm
-// writes the rows of a rating scale model as categorical_logit_glm calls.
+// pass_fuse_categorical_glm writes the rows of a rating scale model as
+// categorical_logit_glm calls.
 #ifndef STANLI_STANLIR_FUSE_GLM_HPP
 #define STANLI_STANLIR_FUSE_GLM_HPP
 
 #include <stanli/kernel_types.hpp>
 #include <stanli/stanlir.hpp>
-#include <stanli/stanlir_runner.hpp>
 
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 namespace stanli {
@@ -149,80 +146,16 @@ FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
                                            int64_t N);
 
 // ---- options --------------------------------------------------------------
-// What pass_fuse_glm_gather emits for a site.
-enum class FusedGlmForm : uint8_t {
-  // One CallKernel of OP_FUSED_GLM_GATHER: the
-  // interpreter and WebAssembly run its blocked kernel.
-  Kernel,
-  // A StanLIR For loop over the rows (build_fused_glm_module's), for the
-  // JIT. Taken only where it applies (see pass_fuse_glm_gather); other
-  // sites get the kernel form.
-  Loop,
-};
-
 struct FuseGlmOptions {
   bool enabled = true;
   // Print one line per fused site to stderr.
   bool diagnostics = false;
-  // pass_fuse_glm_gather only.
-  FusedGlmForm form = FusedGlmForm::Kernel;
 };
 
 // The options the environment selects: STANLI_DISABLE_FUSED_GLM=1 turns
 // this pass and pass_fuse_categorical_glm off; STANLI_FUSED_GLM_DIAG=1
 // prints each site. Both are developer switches.
 FuseGlmOptions fuse_glm_options_from_env();
-
-// ---- the StanLIR form ------------------------------------------------------
-// One fused site as a StanLIR program. Inputs, in order: X (N x K,
-// column-major), beta (K), base (1 or N), then a (1) if has_a, r1, Z1 (1 or
-// N) if has_Z1, r2, Z2 if has_Z2, aux (1 or N) for normal and negative
-// binomial, and y (N) for normal. Integer data (y for the count families,
-// J1, J2) is baked into the module. The program has no outputs; its target
-// is the GLM's log density.
-struct FusedGlmSpec {
-  GlmFamily family = GlmFamily::BernoulliLogit;
-  int64_t N = 0;
-  int64_t K = 0;
-  int n_gathers = 0;
-  bool has_a = false;
-  bool has_Z1 = false;
-  bool has_Z2 = false;
-  bool grouped_terms = false;
-  bool scalar_base = false;
-  bool scalar_Z1 = false;
-  bool scalar_Z2 = false;
-  bool scalar_aux = true;
-  bool propto = false;
-  int64_t n_groups1 = 0;
-  int64_t n_groups2 = 0;
-  // Activity of the arguments of the original Stan call. alpha is active
-  // when any of base, a, r1, Z1, r2, Z2 is.
-  bool x_active = false;
-  bool beta_active = true;
-  bool base_active = true;
-  bool a_active = true;
-  bool r1_active = true;
-  bool Z1_active = false;
-  bool r2_active = true;
-  bool Z2_active = false;
-  bool aux_active = true;
-  bool y_active = false;   // normal only
-  std::vector<int> y_int;  // count families: N outcomes
-  std::vector<int> J1;     // 0-based group of each row
-  std::vector<int> J2;
-};
-
-std::shared_ptr<ir::StanLirProgram> build_fused_glm_stanlir_program(
-    const FusedGlmSpec& spec);
-
-// The plain (pre-AD) module and function of the same program.
-struct FusedGlmModule {
-  std::shared_ptr<ir::Module> module;
-  uint32_t fn = ir::kNone;
-  std::vector<ir::LiveIn> ins;
-};
-FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec);
 
 // ---- the StanLIR pass ------------------------------------------------------
 // fuse_glm_gather on StanLIR, in function fn (before AD; Fwd, Bwd and Jvp
@@ -243,14 +176,9 @@ FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec);
 // J is a constant index vector in range for r, Z has length N or 1, and
 // every value between alpha and the leaves has no other reader. A site
 // whose alpha matches neither form fuses with no gathers, with
-// alpha as its base. The kernel form adds the terms in the fused kernel's
-// order and the loop form in build_fused_glm_module's, so neither gives the
-// GLM op's bits. The loop form applies
-// without propto, when the GLM's value goes only to a TargetAdd with no
-// effect between them, X is a matrix and Stan Math accepts the integer
-// outcomes. Like build_fused_glm_module it does not repeat Stan Math's
-// checks for non-finite X, alpha or beta, which the kernel form keeps.
-// Returns the number of sites fused.
+// alpha as its base. The fused kernel adds the terms in its own order, so it
+// does not give the GLM op's bits, while keeping Stan Math's checks for
+// non-finite X, alpha or beta. Returns the number of sites fused.
 int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
                          const FuseGlmOptions& options);
 

@@ -143,8 +143,7 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   } else if constexpr (op == UnaryOp::Log1m) {
     return special_value(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0);
   } else if constexpr (op == UnaryOp::IAbs) {
-    const int v = to_int(x);
-    return (double)(v < 0 ? -v : v);
+    return (double)int_abs(to_int(x));
   } else if constexpr (op == UnaryOp::Table) {
     return table_value(aux, x);
   } else if constexpr (op == UnaryOp::Digamma) {

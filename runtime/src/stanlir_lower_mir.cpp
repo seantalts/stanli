@@ -5726,8 +5726,7 @@ Val Lowerer::elementwise_unary(UnaryOp op, uint32_t aux, const Val& a,
       const int x = (int)a.kv[0];
       if (op == UnaryOp::INeg)
         return fold_or_defer([&] { return (double)int_negate(x); }, true);
-      if (op == UnaryOp::IAbs)
-        return known_scalar(x < 0 ? -(double)x : x, true);
+      if (op == UnaryOp::IAbs) return known_scalar((double)int_abs(x), true);
     }
     r.v = b_.emit1(OpKind::Unary, (uint16_t)op, {materialize(a)},
                    Type::scalar(Elem::I32), aux);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for tools/perturb/scale.py on small hand-written models and data.
+"""Tests for tools/scale_data.py on small hand-written models and data.
 Nothing here runs a compiler."""
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ import tempfile
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO / "tools" / "perturb"))
+sys.path.insert(0, str(REPO / "tools"))
 
-import scale  # noqa: E402
+import scale_data as scale  # noqa: E402
 
 
 def decls(text):
