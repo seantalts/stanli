@@ -6841,16 +6841,6 @@ extern "C" int32_t jit_reject(stanli_jit_frame* frame, const char* text,
     return store_error(frame, std::current_exception());
   }
 }
-extern "C" int32_t jit_print(stanli_jit_frame* frame, const char* text,
-                             size_t len) noexcept {
-  try {
-    IrFrame* f = as_frame(frame);
-    if (f->print_sink) f->print_sink->append(text, len).append("\n");
-    return 0;
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-}
 extern "C" int32_t jit_div_zero(stanli_jit_frame* frame) noexcept {
   try {
     (void)stanli::int_arith(stanli::IntOp::Div, 1, 0);
@@ -6876,7 +6866,6 @@ extern "C" int32_t jit_index_err(stanli_jit_frame* frame, int64_t index,
   X(sin, std::sin)                   \
   X(cos, std::cos)                   \
   X(tan, std::tan)                   \
-  X(sqrt, std::sqrt)                 \
   X(lgamma, stan::math::lgamma)      \
   X(erf, std::erf)                   \
   X(erfc, std::erfc)                 \
@@ -6884,7 +6873,6 @@ extern "C" int32_t jit_index_err(stanli_jit_frame* frame, int64_t index,
   X(ceil, std::ceil)                 \
   X(trunc, std::trunc)               \
   X(round, std::round)               \
-  X(fabs, std::fabs)                 \
   X(tanh, std::tanh)                 \
   X(sinh, std::sinh)                 \
   X(cosh, std::cosh)                 \
@@ -6901,26 +6889,6 @@ extern "C" double jit_pow(double x, double y) noexcept {
   return std::pow(x, y);
 }
 
-extern "C" int32_t jit_table_value(stanli_jit_frame* frame, uint32_t opcode,
-                                   double x, double* y) noexcept {
-  try {
-    *y = stanli::ir::table_value(opcode, x);
-    return 0;
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-}
-// The pullbacks have no frame: a throw can only be a bad opcode or id, which
-// the generator never emits, so it poisons the adjoint with NaN.
-extern "C" double jit_table_pullback(uint32_t opcode, double x, double y,
-                                     double seed, double acc) noexcept {
-  try {
-    stanli::ir::table_pullback(opcode, x, y, seed, acc);
-  } catch (...) {
-    acc = std::numeric_limits<double>::quiet_NaN();
-  }
-  return acc;
-}
 extern "C" int32_t jit_special_value(stanli_jit_frame* frame, uint32_t id,
                                      double a, double b, double c,
                                      double* y) noexcept {
@@ -7129,13 +7097,10 @@ const void* fn_ptr(F* f) {
 STANLI_JIT_CHECK_FN(jit_call_kernel, stanli_jit_call_kernel_fn);
 STANLI_JIT_CHECK_FN(jit_tape_grow, stanli_jit_tape_grow_fn);
 STANLI_JIT_CHECK_FN(jit_reject, stanli_jit_message_fn);
-STANLI_JIT_CHECK_FN(jit_print, stanli_jit_message_fn);
 STANLI_JIT_CHECK_FN(jit_div_zero, stanli_jit_div_zero_fn);
 STANLI_JIT_CHECK_FN(jit_index_err, stanli_jit_index_err_fn);
 STANLI_JIT_CHECK_FN(jit_exp, stanli_jit_unary_fn);
 STANLI_JIT_CHECK_FN(jit_pow, stanli_jit_binary_fn);
-STANLI_JIT_CHECK_FN(jit_table_value, stanli_jit_table_value_fn);
-STANLI_JIT_CHECK_FN(jit_table_pullback, stanli_jit_table_pullback_fn);
 STANLI_JIT_CHECK_FN(jit_special_value, stanli_jit_special_value_fn);
 STANLI_JIT_CHECK_FN(jit_special_pullback, stanli_jit_special_pullback_fn);
 STANLI_JIT_CHECK_FN(jit_message_spec, stanli_jit_message_spec_fn);
@@ -7158,18 +7123,18 @@ STANLI_JIT_CHECK_FN(jit_bulk_scatter_add, stanli_jit_bulk_index_fn);
 STANLI_BLOCK_CALLOUTS(STANLI_JIT_CHECK_BLOCK_FN)
 #undef STANLI_JIT_CHECK_BLOCK_FN
 #undef STANLI_JIT_CHECK_FN
-static_assert(STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
-                  STANLI_JIT_FN_MESSAGE_SPEC == 33 &&
-                  STANLI_JIT_FN_CALL_KERNEL_DYN == 34 &&
-                  STANLI_JIT_FN_DOT_PULLBACK == 41 &&
-                  STANLI_JIT_FN_BULK_ZERO == 42 &&
-                  STANLI_JIT_FN_BULK_ADD_ADJ == 45 &&
-                  STANLI_JIT_FN_BULK_SCATTER_ADD == 47 &&
-                  STANLI_JIT_FN_BLOCK_LOG == 48 &&
-                  STANLI_JIT_FN_BLOCK_POW == 51 &&
-                  STANLI_JIT_FN_BLOCK_LOG1M == 52 &&
-                  STANLI_JIT_FN_BLOCK_INV_LOGIT == 57 &&
-                  STANLI_JIT_FN_BLOCK_LBETA == 58 && STANLI_JIT_FN_COUNT == 59,
+static_assert(STANLI_JIT_FN_ACOS == 25 && STANLI_JIT_FN_SPECIAL_VALUE == 26 &&
+                  STANLI_JIT_FN_MESSAGE_SPEC == 28 &&
+                  STANLI_JIT_FN_CALL_KERNEL_DYN == 29 &&
+                  STANLI_JIT_FN_DOT_PULLBACK == 36 &&
+                  STANLI_JIT_FN_BULK_ZERO == 37 &&
+                  STANLI_JIT_FN_BULK_ADD_ADJ == 40 &&
+                  STANLI_JIT_FN_BULK_SCATTER_ADD == 42 &&
+                  STANLI_JIT_FN_BLOCK_LOG == 43 &&
+                  STANLI_JIT_FN_BLOCK_POW == 46 &&
+                  STANLI_JIT_FN_BLOCK_LOG1M == 47 &&
+                  STANLI_JIT_FN_BLOCK_INV_LOGIT == 52 &&
+                  STANLI_JIT_FN_BLOCK_LBETA == 53 && STANLI_JIT_FN_COUNT == 54,
               "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "frame offsets changed: update rust/stanli_jit/src/slr1.rs");
@@ -7189,7 +7154,6 @@ extern "C" const void* const* stanli_jit_default_fns() noexcept {
       fn_ptr(&jit_call_kernel),
       fn_ptr(&jit_tape_grow),
       fn_ptr(&jit_reject),
-      fn_ptr(&jit_print),
       fn_ptr(&jit_div_zero),
       fn_ptr(&jit_index_err),
       fn_ptr(&jit_exp),
@@ -7199,7 +7163,6 @@ extern "C" const void* const* stanli_jit_default_fns() noexcept {
       fn_ptr(&jit_sin),
       fn_ptr(&jit_cos),
       fn_ptr(&jit_tan),
-      fn_ptr(&jit_sqrt),
       fn_ptr(&jit_pow),
       fn_ptr(&jit_lgamma),
       fn_ptr(&jit_erf),
@@ -7208,15 +7171,12 @@ extern "C" const void* const* stanli_jit_default_fns() noexcept {
       fn_ptr(&jit_ceil),
       fn_ptr(&jit_trunc),
       fn_ptr(&jit_round),
-      fn_ptr(&jit_fabs),
       fn_ptr(&jit_tanh),
       fn_ptr(&jit_sinh),
       fn_ptr(&jit_cosh),
       fn_ptr(&jit_atan),
       fn_ptr(&jit_asin),
       fn_ptr(&jit_acos),
-      fn_ptr(&jit_table_value),
-      fn_ptr(&jit_table_pullback),
       fn_ptr(&jit_special_value),
       fn_ptr(&jit_special_pullback),
       fn_ptr(&jit_message_spec),

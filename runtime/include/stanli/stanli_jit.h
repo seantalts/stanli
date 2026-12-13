@@ -22,7 +22,7 @@
 extern "C" {
 #endif
 
-#define STANLI_JIT_ABI_VERSION 8u
+#define STANLI_JIT_ABI_VERSION 9u
 /* "SLR1" read as a little-endian uint32_t. */
 #define STANLI_SLR1_MAGIC 0x31524C53u
 #define STANLI_SLR1_VERSION 4u
@@ -49,7 +49,6 @@ extern "C" {
 #define STANLI_JIT_SITE_DIRECT_COMP 0xFFFCu
 
 /* stanli_jit_options.flags */
-#define STANLI_JIT_FLAG_VECTORIZE (1u << 1)
 #define STANLI_JIT_FLAG_VERIFY_IR (1u << 2)
 
 /* Status codes. An entry point returns only OK or ERR_RUNTIME. */
@@ -92,15 +91,6 @@ typedef struct stanli_jit_options {
   uint32_t opt_level;   /* 0 = none, 1 = speed, 2 = speed and size */
   uint32_t reserved;    /* zero */
 } stanli_jit_options;
-
-typedef struct stanli_jit_policy {
-  uint64_t min_ops;      /* compile modules of at least this many ops */
-  uint64_t max_ir_bytes; /* never compile an SLR1 buffer larger than this */
-  /* Nonzero: the developer switches are read once per process, not per
-   * evaluation, so a switch cannot change the path mid-run. */
-  int32_t deterministic_switch_eval;
-  int32_t force_interp; /* nonzero: always use the interpreter */
-} stanli_jit_policy;
 
 /* Machine code from one compile. `code` holds every entry; entry k starts at
  * code + entry_offset[k] for k < n_entries. `unwind` is the platform unwind
@@ -202,9 +192,8 @@ typedef enum stanli_jit_fn_id {
   STANLI_JIT_FN_CALL_KERNEL = 0, /* stanli_jit_call_kernel_fn */
   STANLI_JIT_FN_TAPE_GROW = 1,   /* stanli_jit_tape_grow_fn */
   STANLI_JIT_FN_REJECT = 2,      /* stanli_jit_message_fn */
-  STANLI_JIT_FN_PRINT = 3,       /* stanli_jit_message_fn */
-  STANLI_JIT_FN_DIV_ZERO = 4,    /* stanli_jit_div_zero_fn */
-  STANLI_JIT_FN_INDEX_ERR = 5,   /* stanli_jit_index_err_fn */
+  STANLI_JIT_FN_DIV_ZERO = 3,    /* stanli_jit_div_zero_fn */
+  STANLI_JIT_FN_INDEX_ERR = 4,   /* stanli_jit_index_err_fn */
   /* stanli_jit_unary_fn, except POW (stanli_jit_binary_fn) */
   STANLI_JIT_FN_EXP,
   STANLI_JIT_FN_LOG,
@@ -213,7 +202,6 @@ typedef enum stanli_jit_fn_id {
   STANLI_JIT_FN_SIN,
   STANLI_JIT_FN_COS,
   STANLI_JIT_FN_TAN,
-  STANLI_JIT_FN_SQRT,
   STANLI_JIT_FN_POW,
   STANLI_JIT_FN_LGAMMA,
   STANLI_JIT_FN_ERF,
@@ -222,17 +210,12 @@ typedef enum stanli_jit_fn_id {
   STANLI_JIT_FN_CEIL,
   STANLI_JIT_FN_TRUNC,
   STANLI_JIT_FN_ROUND,
-  STANLI_JIT_FN_FABS,
   STANLI_JIT_FN_TANH,
   STANLI_JIT_FN_SINH,
   STANLI_JIT_FN_COSH,
   STANLI_JIT_FN_ATAN,
   STANLI_JIT_FN_ASIN,
   STANLI_JIT_FN_ACOS,
-  /* ABI 2. UnaryOp::Table: the value and pullback of a row of
-   * STANLI_SCALAR_UNARY_LIST, selected by its graph opcode. */
-  STANLI_JIT_FN_TABLE_VALUE,    /* stanli_jit_table_value_fn */
-  STANLI_JIT_FN_TABLE_PULLBACK, /* stanli_jit_table_pullback_fn */
   /* Log1m, LogSumExp, LogDiffExp, MultiplyLog, LogMix: values and partials
    * through Stan Math, selected by stanli_jit_special_id. */
   STANLI_JIT_FN_SPECIAL_VALUE,    /* stanli_jit_special_value_fn */
@@ -291,8 +274,7 @@ typedef int32_t (*stanli_jit_call_kernel_fn)(void* ctx, const void* fn,
 /* Grows tape stack `which` (0 f64, 1 bits, 2 trips) to hold `need` items. */
 typedef int32_t (*stanli_jit_tape_grow_fn)(stanli_jit_frame* frame,
                                            int32_t which, int64_t need);
-/* Reject (stores a std::domain_error, returns 1) or print (appends to the
- * frame's print sink, returns 0) a message of `len` bytes. */
+/* Reject (stores a std::domain_error, returns 1) a message of `len` bytes. */
 typedef int32_t (*stanli_jit_message_fn)(stanli_jit_frame* frame,
                                          const char* text, size_t len);
 /* Stores the error of an integer division by zero; returns 1. */
@@ -302,16 +284,6 @@ typedef int32_t (*stanli_jit_div_zero_fn)(stanli_jit_frame* frame);
 typedef int32_t (*stanli_jit_index_err_fn)(stanli_jit_frame* frame,
                                            int64_t index, int64_t size);
 typedef double (*stanli_jit_unary_fn)(double x);
-/* Value callouts that may fail return 0 with the result in *y, or 1 with
- * the exception stored in the frame (the interpreter's throw). */
-typedef int32_t (*stanli_jit_table_value_fn)(stanli_jit_frame* frame,
-                                             uint32_t opcode, double x,
-                                             double* y);
-/* Returns acc plus the row's pullback (acc unchanged for a disconnected
- * row; NaN where the row assigns NaN). */
-typedef double (*stanli_jit_table_pullback_fn)(uint32_t opcode, double x,
-                                               double y, double seed,
-                                               double acc);
 typedef enum stanli_jit_special_id {
   STANLI_JIT_SPECIAL_LOG1M = 0,
   STANLI_JIT_SPECIAL_LOG_SUM_EXP = 1,

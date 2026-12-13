@@ -676,8 +676,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                 return Ok(());
             }
         }
-        // kTwoOverSqrtPi (1.12837916709551257390) rounds to this double.
-        const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
         self.each(n, &mut |l, i| {
             let t = l.ld(sm, i);
             let xv = l.ld(xm, i);
@@ -708,13 +706,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let one = l.fconst(1.0);
                     let d = l.b.ins().fadd(one, xv);
                     let v = l.b.ins().fdiv(t, d);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::EXPM1 => {
-                    let yv = l.ld(ym, i);
-                    let one = l.fconst(1.0);
-                    let d = l.b.ins().fadd(yv, one);
-                    let v = l.b.ins().fmul(t, d);
                     l.put_adj(ow, c, i, v);
                 }
                 un::SIN => {
@@ -805,46 +796,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                 un::COSH => {
                     let sh = l.call_un(fns::SINH, xv);
                     let v = l.b.ins().fmul(t, sh);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::ATAN => {
-                    let xx = l.b.ins().fmul(xv, xv);
-                    let one = l.fconst(1.0);
-                    let d = l.b.ins().fadd(one, xx);
-                    let v = l.b.ins().fdiv(t, d);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::ASIN | un::ACOS => {
-                    let xx = l.b.ins().fmul(xv, xv);
-                    let one = l.fconst(1.0);
-                    let d = l.b.ins().fsub(one, xx);
-                    let s = l.b.ins().sqrt(d);
-                    let s = if op_ == un::ACOS {
-                        l.b.ins().fneg(s)
-                    } else {
-                        s
-                    };
-                    let v = l.b.ins().fdiv(t, s);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::ERF | un::ERFC => {
-                    let k = if op_ == un::ERF {
-                        TWO_OVER_SQRT_PI
-                    } else {
-                        -TWO_OVER_SQRT_PI
-                    };
-                    let kc = l.fconst(k);
-                    let tk = l.b.ins().fmul(t, kc);
-                    let xx = l.b.ins().fmul(xv, xv);
-                    let nxx = l.b.ins().fneg(xx);
-                    let e = l.call_un(fns::EXP, nxx);
-                    let v = l.b.ins().fmul(tk, e);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::INV => {
-                    let nt = l.b.ins().fneg(t);
-                    let xx = l.b.ins().fmul(xv, xv);
-                    let v = l.b.ins().fdiv(nt, xx);
                     l.put_adj(ow, c, i, v);
                 }
                 un::LOGIT => {
