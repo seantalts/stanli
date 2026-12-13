@@ -5,12 +5,17 @@
 #ifndef STANLI_KERNEL_TYPES_HPP
 #define STANLI_KERNEL_TYPES_HPP
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace stanli {
@@ -28,12 +33,231 @@ struct KernelState {
   virtual bool clone_from(const KernelState&) { return false; }
 };
 
+// Reusable 64-byte-aligned bump allocator for kernel scratch buffers.
+// Backed by chunked slab blocks so earlier pointers returned within a scope
+// never invalidate when subsequent allocations grow the arena. Owned per
+// runner / evaluator (one per chain/worker, never shared across threads) and
+// freed deterministically on teardown.
+class ScratchArena {
+ public:
+  static constexpr size_t kAlign = 64;
+  static constexpr size_t kMinBlockBytes = 64 * 1024;
+  static constexpr size_t kMaxRegularBlockBytes = size_t{1} << 20;
+
+  struct Mark {
+    size_t block = 0;
+    size_t off = 0;
+  };
+
+  struct ScatterCorrection {
+    double error = 0.0;
+    int64_t count = 0;
+  };
+
+  ScratchArena() = default;
+  ~ScratchArena() = default;
+  ScratchArena(const ScratchArena&) = delete;
+  ScratchArena& operator=(const ScratchArena&) = delete;
+  ScratchArena(ScratchArena&& o) noexcept
+      : blocks_(std::move(o.blocks_)),
+        cur_block_(o.cur_block_),
+        cur_off_(o.cur_off_),
+        next_regular_cap_(o.next_regular_cap_),
+        scatter_corr_(std::move(o.scatter_corr_)) {
+    o.cur_block_ = 0;
+    o.cur_off_ = 0;
+    o.next_regular_cap_ = kMinBlockBytes;
+  }
+  ScratchArena& operator=(ScratchArena&& o) noexcept {
+    if (this != &o) {
+      blocks_ = std::move(o.blocks_);
+      cur_block_ = o.cur_block_;
+      cur_off_ = o.cur_off_;
+      next_regular_cap_ = o.next_regular_cap_;
+      scatter_corr_ = std::move(o.scatter_corr_);
+      o.cur_block_ = 0;
+      o.cur_off_ = 0;
+      o.next_regular_cap_ = kMinBlockBytes;
+    }
+    return *this;
+  }
+
+  Mark save() const noexcept { return {cur_block_, cur_off_}; }
+  void restore(Mark m) noexcept {
+    cur_block_ = m.block;
+    cur_off_ = m.off;
+  }
+  void reset() noexcept {
+    cur_block_ = 0;
+    cur_off_ = 0;
+  }
+
+  void* alloc_raw(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    const size_t aligned = (bytes + (kAlign - 1)) & ~(kAlign - 1);
+    if (aligned < bytes) throw std::bad_alloc();
+    if (cur_block_ < blocks_.size()) {
+      Block& b = blocks_[cur_block_];
+      if (aligned <= b.cap - cur_off_) {
+        void* p = b.ptr + cur_off_;
+        cur_off_ += aligned;
+        return p;
+      }
+    }
+    return alloc_slow_(aligned);
+  }
+
+  template <typename T>
+  T* alloc(size_t n) {
+    static_assert(std::is_trivially_destructible_v<T>,
+                  "ScratchArena only supports trivially destructible types");
+    static_assert(alignof(T) <= kAlign, "ScratchArena alignment exceeded by T");
+    if (n == 0) return nullptr;
+    if (n > (static_cast<size_t>(-1) / sizeof(T))) throw std::bad_alloc();
+    return ::new (alloc_raw(n * sizeof(T))) T[n];
+  }
+
+  template <typename T>
+  T* alloc_zero(size_t n) {
+    static_assert(std::is_trivially_destructible_v<T>,
+                  "ScratchArena only supports trivially destructible types");
+    static_assert(alignof(T) <= kAlign, "ScratchArena alignment exceeded by T");
+    if (n == 0) return nullptr;
+    if (n > (static_cast<size_t>(-1) / sizeof(T))) throw std::bad_alloc();
+    return ::new (alloc_raw(n * sizeof(T))) T[n]();
+  }
+
+  // Reusable zeroed correction table for sparse scatter_add so warm calls clear
+  // only visited entries (O(n) instead of O(n_slots)). Guarded by
+  // scatter_in_use_ so reentrant callbacks safely fall back to bump allocation.
+  bool scatter_in_use() const noexcept { return scatter_in_use_; }
+  void set_scatter_in_use(bool on) noexcept { scatter_in_use_ = on; }
+  std::vector<ScatterCorrection>& scatter_corrections(size_t n_slots) {
+    if (scatter_corr_.size() < n_slots) scatter_corr_.resize(n_slots);
+    return scatter_corr_;
+  }
+
+  size_t block_count() const noexcept { return blocks_.size(); }
+  size_t total_capacity_bytes() const noexcept {
+    size_t total = 0;
+    for (const Block& b : blocks_) total += b.cap;
+    return total;
+  }
+
+ private:
+  struct Block {
+    std::byte* ptr = nullptr;
+    size_t cap = 0;
+    Block() = default;
+    Block(std::byte* p, size_t c) noexcept : ptr(p), cap(c) {}
+    ~Block() {
+      if (ptr != nullptr) ::operator delete(ptr, std::align_val_t{kAlign});
+    }
+    Block(const Block&) = delete;
+    Block& operator=(const Block&) = delete;
+    Block(Block&& o) noexcept : ptr(o.ptr), cap(o.cap) {
+      o.ptr = nullptr;
+      o.cap = 0;
+    }
+    Block& operator=(Block&& o) noexcept {
+      if (this != &o) {
+        if (ptr != nullptr) ::operator delete(ptr, std::align_val_t{kAlign});
+        ptr = o.ptr;
+        cap = o.cap;
+        o.ptr = nullptr;
+        o.cap = 0;
+      }
+      return *this;
+    }
+  };
+
+  [[gnu::noinline]] void* alloc_slow_(size_t aligned) {
+    if (cur_block_ < blocks_.size()) {
+      ++cur_block_;
+      cur_off_ = 0;
+      while (cur_block_ < blocks_.size()) {
+        if (aligned <= blocks_[cur_block_].cap) {
+          void* p = blocks_[cur_block_].ptr;
+          cur_off_ = aligned;
+          return p;
+        }
+        ++cur_block_;
+      }
+    }
+    size_t cap = aligned;
+    if (aligned <= next_regular_cap_) {
+      cap = next_regular_cap_;
+      next_regular_cap_ = next_regular_cap_ <= kMaxRegularBlockBytes / 2
+                              ? next_regular_cap_ * 2
+                              : kMaxRegularBlockBytes;
+    }
+    cap = (cap + (kAlign - 1)) & ~(kAlign - 1);
+    if (cap < aligned) throw std::bad_alloc();
+    Block owned(
+        static_cast<std::byte*>(::operator new(cap, std::align_val_t{kAlign})),
+        cap);
+    std::byte* raw = owned.ptr;
+    blocks_.push_back(std::move(owned));
+    cur_block_ = blocks_.size() - 1;
+    cur_off_ = aligned;
+    return raw;
+  }
+
+  std::vector<Block> blocks_;
+  size_t cur_block_ = 0;
+  size_t cur_off_ = 0;
+  size_t next_regular_cap_ = kMinBlockBytes;
+  std::vector<ScatterCorrection> scatter_corr_;
+  bool scatter_in_use_ = false;
+};
+
+// RAII scope guard for ScratchArena. Rewinds the bump watermark in O(1) on
+// scope exit (including when a kernel throws). When constructed with nullptr
+// (e.g. standalone unit tests without EvalState), falls back to a lazily
+// allocated local ScratchArena freed at scope exit.
+class ScratchMark {
+ public:
+  explicit ScratchMark(ScratchArena* arena) noexcept
+      : arena_(arena), mark_(arena ? arena->save() : ScratchArena::Mark{}) {}
+  ~ScratchMark() {
+    if (arena_ != nullptr) arena_->restore(mark_);
+  }
+  ScratchMark(const ScratchMark&) = delete;
+  ScratchMark& operator=(const ScratchMark&) = delete;
+
+  template <typename T>
+  T* alloc(size_t n) {
+    if (n == 0) return nullptr;
+    return ensure_arena_()->alloc<T>(n);
+  }
+
+  template <typename T>
+  T* alloc_zero(size_t n) {
+    if (n == 0) return nullptr;
+    return ensure_arena_()->alloc_zero<T>(n);
+  }
+
+  ScratchArena* arena() { return ensure_arena_(); }
+
+ private:
+  ScratchArena* ensure_arena_() {
+    if (arena_ != nullptr) return arena_;
+    if (!fallback_) fallback_ = std::make_unique<ScratchArena>();
+    return fallback_.get();
+  }
+
+  ScratchArena* arena_;
+  ScratchArena::Mark mark_;
+  std::unique_ptr<ScratchArena> fallback_;
+};
+
 // Per-evaluation resources that are neither graph structure nor arena state.
 // The caller owns every pointed-to resource. In particular, an RNG stream
 // belongs to one chain/drawing thread, never to a compiled model or executor.
 struct EvalState {
   WaRng* wa_rng = nullptr;
   ReduceExecutionContext* reduce = nullptr;
+  ScratchArena* work = nullptr;
   // Executor::forward_value_only(), CmdStan's log_prob<double>: a kernel may
   // skip work whose only consumer is its own backward, and takes the double
   // overload where Stan Math's double and var overloads differ.
@@ -205,6 +429,10 @@ inline constexpr uint8_t kCtxAdjOverwrite = 1u << 1;
 // evaluation (no EvalState) is a full forward.
 inline bool values_only(const KernelCtx& ctx) {
   return ctx.eval_state != nullptr && ctx.eval_state->values_only;
+}
+
+inline ScratchArena* ctx_scratch(const KernelCtx& ctx) noexcept {
+  return ctx.eval_state != nullptr ? ctx.eval_state->work : nullptr;
 }
 
 // Both are copied per call on hot paths; the typed views above decode the

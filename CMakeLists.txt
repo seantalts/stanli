@@ -1798,8 +1798,8 @@ if(STANLI_EMBED_OBJECT)
                          "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
   endif()
   # runtime/stdlib's @vjp functions (std_normal_lcdf, log_inv_logit_diff)
-  # against Stan Math and finite differences, on the interpreter, on the
-  # JIT and in MirInterp<var>.
+  # against Stan Math and finite differences, on the interpreter and on
+  # the JIT.
   stanli_add_test(test_stdlib_custom_vjp)
   stanli_embed_stanc(test_stdlib_custom_vjp)
   set_tests_properties(test_stdlib_custom_vjp PROPERTIES ENVIRONMENT

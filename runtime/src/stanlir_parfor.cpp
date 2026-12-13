@@ -1,4 +1,5 @@
 #include <stanli/stanlir_parfor.hpp>
+#include <stanli/message_sink.hpp>
 
 #include <stanli/dense_blas.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -175,6 +176,7 @@ struct ParForTeam::Impl {
     errors_.assign(count, nullptr);
     state_ = state;
     work_ = work;
+    message_queue_ = current_thread_message_queue();
     helpers_.store(helpers, std::memory_order_relaxed);
     finished_.store(0, std::memory_order_relaxed);
     const ParForClaim open = parfor_post(closed, (uint32_t)count);
@@ -223,6 +225,7 @@ struct ParForTeam::Impl {
       // The chunk is ours, so the run cannot finish before it does: its
       // fields stay put.
       try {
+        const ScopedThreadMessageQueue scoped_message_queue(message_queue_);
         run_chunk(work_, state_, chunk);
       } catch (...) {
         errors_[chunk] = std::current_exception();
@@ -294,6 +297,7 @@ struct ParForTeam::Impl {
   // The current run; see run().
   void* state_ = nullptr;
   void (*work_)(void*, size_t) = nullptr;
+  MessageQueue* message_queue_ = nullptr;
   // How many workers a run may take, adapted to how runs went: two runs in
   // a row in which the workers did not help (the machine is busy with
   // other work) take one fewer, and after kProbe runs that went well, or

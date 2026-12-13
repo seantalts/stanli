@@ -163,8 +163,7 @@ takes `f`'s arguments, then `f`'s results, then one adjoint `dy` per
 result. It returns one value per argument that takes an adjoint, in
 order, as a tuple when there are several. The lowering emits a
 `CustomVjp` op: the forward pass runs `f`'s body, and the reverse sweep
-runs `g` and never differentiates `f`'s body. The interpreter
-`MirInterp<var>` does the same with one `reverse_pass_callback`.
+runs `g` and never differentiates `f`'s body.
 
 A pullback runs once per gradient and may only compute: a `print`,
 `reject` or `fatal_error` that can run there is refused. A solver callback
@@ -186,5 +185,5 @@ used here loses none.
 - `tests/test_stdlib_custom_vjp.cpp`: the `@vjp` functions against Stan
   Math, closed forms and finite differences. It checks linearity in `dy`,
   every activity mask and shape, and that the interpreter and the JIT give
-  the same bits. It also runs them in `MirInterp<var>`.
+  the same bits.
 - `test_stdlib_mir_generated`: the committed `gen/` files are current.

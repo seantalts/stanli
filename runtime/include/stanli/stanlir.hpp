@@ -1271,6 +1271,7 @@ class SiteStorage {
   std::vector<std::unique_ptr<KernelState>> states_;
   std::vector<KernelState*> state_ptrs_;
   std::vector<const void*> site_fns_;
+  ScratchArena scratch_;
 };
 
 // Runs a module at IrStage::Core; the constructor verifies the stage.

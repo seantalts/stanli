@@ -1,4 +1,4 @@
-// StanLirRunner and the interpreter backend (stanlir_runner.hpp).
+// StanLirRunner implementation (stanlir_runner.hpp).
 #include <stanli/stanlir_runner.hpp>
 
 #include <stanli/stanlir_jit_runner.hpp>
@@ -51,8 +51,6 @@ int64_t StanLirProgram::n_outputs() const {
 }
 
 namespace {
-
-std::atomic<NativeBackendFactory> g_native_factory{nullptr};
 
 // The run of a program at which StanLirRunner compiles it under
 // JitMode::Auto (every program compiles on its first run under
@@ -488,161 +486,6 @@ bool queue_compile(std::shared_ptr<JitSlot>, JitGroup) { return false; }
 
 #endif
 
-class InterpBackend final : public RunnerBackend {
- public:
-  InterpBackend(std::shared_ptr<const StanLirProgram> program, bool jit)
-      : program_(std::move(program)),
-        interp_(*program_->module, program_->ad, program_->plain_fn,
-                program_->wa_fn),
-        slot_(jit ? jit_slot(*program_) : nullptr),
-        values_group_(separate_values(*program_) ? kValuesGroup : kMainGroup) {
-    // Without a separate values group, the main group's code serves both.
-    attached_[kValuesGroup] = values_group_ == kMainGroup;
-    if (slot_) slot_->runners.fetch_add(1, std::memory_order_relaxed);
-    if (profiling())
-      interp_.set_profile(profile_open(program_->module,
-                                       kind_name(program_->kind), program_->ad,
-                                       program_->plain_fn, program_->wa_fn));
-  }
-  ~InterpBackend() override { release_slot(); }
-
-  Engine engine() const override {
-    return interp_.jit() ? Engine::Native : Engine::Interp;
-  }
-
-  double forward(const double* in, double* out) override {
-    if (program_->ad.fwdbwd_fn != kNone) {
-      on_run(values_group_);
-      const double lp = interp_.forward(in);
-      if (out)
-        interp_.read_results(program_->plain_fn != kNone
-                                 ? program_->plain_fn
-                                 : program_->ad.fwdbwd_fn,
-                             out);
-      return lp;
-    }
-    if (program_->ad.fwd_fn == kNone)
-      throw std::logic_error("StanLIR: the program has no gradient function");
-    on_run();
-    const double lp = interp_.forward(in);
-    if (out) interp_.read_results(program_->ad.fwd_fn, out);
-    return lp;
-  }
-
-  void reverse(const double* out_adj, double lp_adj, double* in_adj) override {
-    if (program_->ad.fwdbwd_fn != kNone) {
-      on_run();
-      interp_.reverse(out_adj, lp_adj, in_adj);
-      return;
-    }
-    if (program_->ad.bwd_fn == kNone)
-      throw std::logic_error("StanLIR: the program has no reverse function");
-    interp_.reverse(out_adj, lp_adj, in_adj);
-  }
-
-  double gradient(ReduceExecutionContext* context, const double* in,
-                  double* out, double* grad) override {
-    if (program_->ad.fwdbwd_fn != kNone) {
-      interp_.set_reduce_context(context);
-      if (slot_) on_run();
-      const double lp = interp_.gradient(in, 1.0, grad);
-      if (out) interp_.read_results(program_->ad.fwdbwd_fn, out);
-      return lp;
-    }
-    if (program_->ad.fwd_fn == kNone)
-      throw std::logic_error("StanLIR: the program has no gradient function");
-    if (program_->ad.bwd_fn == kNone)
-      throw std::logic_error("StanLIR: the program has no reverse function");
-    interp_.set_reduce_context(context);
-    if (slot_) on_run();
-    const double lp = interp_.forward(in);
-    if (out) interp_.read_results(program_->ad.fwd_fn, out);
-    interp_.reverse(nullptr, 1.0, grad);
-    return lp;
-  }
-
-  void reverse_continue(const double* out_adj, double lp_adj,
-                        double* in_adj) override {
-    if (program_->ad.bwd_fn == kNone)
-      throw std::logic_error("StanLIR: the program has no reverse function");
-    interp_.reverse_continue(out_adj, lp_adj, in_adj);
-  }
-
-  int64_t n_inputs() const override { return program_->n_inputs(); }
-
-  double forward_values(const double* in, double* out) override {
-    const uint32_t fn = program_->plain_fn != kNone ? program_->plain_fn
-                        : program_->ad.fwdbwd_fn != kNone
-                            ? program_->ad.fwdbwd_fn
-                            : program_->ad.fwd_fn;
-    if (fn == kNone)
-      throw std::logic_error("StanLIR: the program has no value function");
-    on_run(values_group_);
-    const double lp = interp_.forward_double(in);
-    if (out) interp_.read_results(fn, out);
-    return lp;
-  }
-
-  void write_array(const double* in, double* out, WaRng* rng) override {
-    on_run();
-    interp_.write_array(in, out, rng);
-  }
-
-  void set_print_sink(std::string* sink) override {
-    interp_.set_print_sink(sink);
-  }
-
-  void read_outputs(double* out) const override {
-    interp_.read_results(program_->ad.fwdbwd_fn != kNone
-                             ? program_->ad.fwdbwd_fn
-                             : program_->ad.fwd_fn,
-                         out);
-  }
-
-  void set_reduce_context(ReduceExecutionContext* context) override {
-    interp_.set_reduce_context(context);
-  }
-
-  bool jacobian(const JacobianIo& io) override {
-    if (program_->ad.fwd_fn == kNone || program_->ad.bwd_fn == kNone)
-      throw std::logic_error("StanLIR: the program has no gradient function");
-    on_run();
-    interp_.callback_jacobian(io);
-    return true;
-  }
-
- private:
-  // Counts a run of group g, and attaches the group's compiled code once
-  // there is some. Reverse sweeps follow a forward, so only forwards count.
-  // Only the start of an evaluation calls it, so a runner never switches
-  // within one, and a reverse sweep reads the tape of its own forward.
-  void on_run(JitGroup g = kMainGroup) {
-    if (!slot_ || attached_[g]) return;
-    const JitResult* r = slot_->on_run(g);
-    if (!r) return;
-    if (r->jit) {
-      if (g == kMainGroup)
-        interp_.set_jit(r->jit);
-      else
-        interp_.set_values_jit(r->jit);
-    }
-    attached_[g] = true;
-    if (attached_[kMainGroup] && attached_[kValuesGroup]) release_slot();
-  }
-
-  void release_slot() {
-    if (!slot_) return;
-    slot_->runners.fetch_sub(1, std::memory_order_relaxed);
-    slot_.reset();
-  }
-
-  std::shared_ptr<const StanLirProgram> program_;
-  InterpRunner interp_;
-  std::shared_ptr<JitSlot> slot_;
-  JitGroup values_group_;
-  bool attached_[2] = {false, false};
-};
-
 }  // namespace
 
 int jit_cores_available() noexcept {
@@ -688,56 +531,171 @@ void hold_background_jit(bool hold) {
 #endif
 }
 
-void set_native_backend_factory(NativeBackendFactory factory) {
-  g_native_factory.store(factory);
-}
+struct StanLirRunner::Impl {
+  Impl(std::shared_ptr<const StanLirProgram> prog, bool jit)
+      : program(std::move(prog)),
+        interp(*program->module, program->ad, program->plain_fn,
+               program->wa_fn),
+        slot(jit ? jit_slot(*program) : nullptr),
+        values_group(separate_values(*program) ? kValuesGroup : kMainGroup) {
+    // Without a separate values group, the main group's code serves both.
+    attached[kValuesGroup] = values_group == kMainGroup;
+    if (slot) slot->runners.fetch_add(1, std::memory_order_relaxed);
+    if (profiling())
+      interp.set_profile(profile_open(program->module, kind_name(program->kind),
+                                      program->ad, program->plain_fn,
+                                      program->wa_fn));
+  }
+  ~Impl() { release_slot(); }
 
-NativeBackendFactory native_backend_factory() {
-  return g_native_factory.load();
-}
+  // Counts a run of group g, and attaches the group's compiled code once
+  // there is some. Reverse sweeps follow a forward, so only forwards count.
+  // Only the start of an evaluation calls it, so a runner never switches
+  // within one, and a reverse sweep reads the tape of its own forward.
+  void on_run(JitGroup g = kMainGroup) {
+    if (!slot || attached[g]) return;
+    const JitResult* r = slot->on_run(g);
+    if (!r) return;
+    if (r->jit) {
+      if (g == kMainGroup)
+        interp.set_jit(r->jit);
+      else
+        interp.set_values_jit(r->jit);
+    }
+    attached[g] = true;
+    if (attached[kMainGroup] && attached[kValuesGroup]) release_slot();
+  }
 
-std::unique_ptr<RunnerBackend> make_interp_backend(
-    std::shared_ptr<const StanLirProgram> program) {
-  return std::make_unique<InterpBackend>(std::move(program), false);
-}
+  void release_slot() {
+    if (!slot) return;
+    slot->runners.fetch_sub(1, std::memory_order_relaxed);
+    slot.reset();
+  }
+
+  std::shared_ptr<const StanLirProgram> program;
+  InterpRunner interp;
+  std::shared_ptr<JitSlot> slot;
+  JitGroup values_group;
+  bool attached[2] = {false, false};
+};
 
 StanLirRunner::StanLirRunner(std::shared_ptr<const StanLirProgram> program,
-                             bool allow_native)
-    : program_(std::move(program)) {
-  if (!program_ || !program_->module)
+                             bool allow_native) {
+  if (!program || !program->module)
     throw std::logic_error("StanLIR: a runner needs a program");
   // The profiler counts the interpreter's ops, so it keeps native code out.
   if (profiling()) allow_native = false;
-  if (allow_native)
-    if (const NativeBackendFactory factory = native_backend_factory())
-      backend_ = factory(program_);
-  // The default: the interpreter, which runs the program's Cranelift code
-  // once the program has compiled (JitRunner).
-  if (!backend_)
-    backend_ = std::make_unique<InterpBackend>(program_, allow_native);
+  impl_ = std::make_unique<Impl>(std::move(program), allow_native);
 }
 
-void StanLirRunner::jacobian_by_sweeps(const JacobianIo& io) {
-  const int64_t n_in = program_->n_inputs();
-  const int64_t n_out = program_->n_outputs();
-  std::vector<double> in, out((size_t)n_out), seed((size_t)n_out, 0.0),
-      grad((size_t)n_in);
-  for (size_t p = 0; p < program_->ins.size(); ++p)
-    in.insert(in.end(), io.inputs[p], io.inputs[p] + program_->ins[p].len);
-  callback_forward(in.data(), out.data());
-  if (io.results) std::copy(out.begin(), out.end(), io.results);
-  for (int64_t r = 0; r < n_out; ++r) {
-    seed[(size_t)r] = 1.0;
-    callback_backward(seed.data(), grad.data());
-    seed[(size_t)r] = 0.0;
-    const double* g = grad.data();
-    for (size_t p = 0; p < program_->ins.size(); ++p) {
-      const int64_t len = program_->ins[p].len;
-      if (double* dst = io.cols[p])
-        std::copy(g, g + len, dst + r * io.row_stride[p]);
-      g += len;
-    }
+StanLirRunner::~StanLirRunner() = default;
+StanLirRunner::StanLirRunner(StanLirRunner&&) noexcept = default;
+StanLirRunner& StanLirRunner::operator=(StanLirRunner&&) noexcept = default;
+
+Engine StanLirRunner::engine() const {
+  return impl_->interp.jit() ? Engine::Native : Engine::Interp;
+}
+
+const StanLirProgram& StanLirRunner::program() const { return *impl_->program; }
+
+void StanLirRunner::set_print_sink(std::string* sink) {
+  impl_->interp.set_print_sink(sink);
+}
+
+void StanLirRunner::set_reduce_context(ReduceExecutionContext* context) {
+  impl_->interp.set_reduce_context(context);
+}
+
+double StanLirRunner::forward(const double* in, double* out) {
+  const StanLirProgram& p = *impl_->program;
+  if (p.ad.fwdbwd_fn != kNone) {
+    impl_->on_run(impl_->values_group);
+    const double lp = impl_->interp.forward(in);
+    if (out)
+      impl_->interp.read_results(
+          p.plain_fn != kNone ? p.plain_fn : p.ad.fwdbwd_fn, out);
+    return lp;
   }
+  if (p.ad.fwd_fn == kNone)
+    throw std::logic_error("StanLIR: the program has no gradient function");
+  impl_->on_run();
+  const double lp = impl_->interp.forward(in);
+  if (out) impl_->interp.read_results(p.ad.fwd_fn, out);
+  return lp;
+}
+
+void StanLirRunner::reverse(const double* out_adj, double lp_adj,
+                            double* in_adj) {
+  const StanLirProgram& p = *impl_->program;
+  if (p.ad.fwdbwd_fn != kNone) {
+    impl_->on_run();
+    impl_->interp.reverse(out_adj, lp_adj, in_adj);
+    return;
+  }
+  if (p.ad.bwd_fn == kNone)
+    throw std::logic_error("StanLIR: the program has no reverse function");
+  impl_->interp.reverse(out_adj, lp_adj, in_adj);
+}
+
+double StanLirRunner::gradient(ReduceExecutionContext* context,
+                               const double* in, double* out, double* grad) {
+  const StanLirProgram& p = *impl_->program;
+  if (p.ad.fwdbwd_fn != kNone) {
+    impl_->interp.set_reduce_context(context);
+    if (impl_->slot) impl_->on_run();
+    const double lp = impl_->interp.gradient(in, 1.0, grad);
+    if (out) impl_->interp.read_results(p.ad.fwdbwd_fn, out);
+    return lp;
+  }
+  if (p.ad.fwd_fn == kNone)
+    throw std::logic_error("StanLIR: the program has no gradient function");
+  if (p.ad.bwd_fn == kNone)
+    throw std::logic_error("StanLIR: the program has no reverse function");
+  impl_->interp.set_reduce_context(context);
+  if (impl_->slot) impl_->on_run();
+  const double lp = impl_->interp.forward(in);
+  if (out) impl_->interp.read_results(p.ad.fwd_fn, out);
+  impl_->interp.reverse(nullptr, 1.0, grad);
+  return lp;
+}
+
+void StanLirRunner::reverse_continue(const double* out_adj, double lp_adj,
+                                     double* in_adj) {
+  if (impl_->program->ad.bwd_fn == kNone)
+    throw std::logic_error("StanLIR: the program has no reverse function");
+  impl_->interp.reverse_continue(out_adj, lp_adj, in_adj);
+}
+
+double StanLirRunner::forward_values(const double* in, double* out) {
+  const StanLirProgram& p = *impl_->program;
+  const uint32_t fn = p.plain_fn != kNone       ? p.plain_fn
+                      : p.ad.fwdbwd_fn != kNone ? p.ad.fwdbwd_fn
+                                                : p.ad.fwd_fn;
+  if (fn == kNone)
+    throw std::logic_error("StanLIR: the program has no value function");
+  impl_->on_run(impl_->values_group);
+  const double lp = impl_->interp.forward_double(in);
+  if (out) impl_->interp.read_results(fn, out);
+  return lp;
+}
+
+void StanLirRunner::write_array(const double* in, double* out, WaRng* rng) {
+  impl_->on_run();
+  impl_->interp.write_array(in, out, rng);
+}
+
+void StanLirRunner::read_outputs(double* out) const {
+  const StanLirProgram& p = *impl_->program;
+  impl_->interp.read_results(
+      p.ad.fwdbwd_fn != kNone ? p.ad.fwdbwd_fn : p.ad.fwd_fn, out);
+}
+
+void StanLirRunner::callback_jacobian(const JacobianIo& io) {
+  const StanLirProgram& p = *impl_->program;
+  if (p.ad.fwd_fn == kNone || p.ad.bwd_fn == kNone)
+    throw std::logic_error("StanLIR: the program has no gradient function");
+  impl_->on_run();
+  impl_->interp.callback_jacobian(io);
 }
 
 }  // namespace ir

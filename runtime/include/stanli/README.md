@@ -20,9 +20,7 @@ Three kinds of file, and the reason each is a header:
   ([`mir.hpp`](mir.hpp)), and one small header per pass or subsystem
   ([`stanlir_passes.hpp`](stanlir_passes.hpp), [`nuts.hpp`](nuts.hpp), ...)
   declaring what its `.cpp` in `runtime/src/` defines.
-- **Templates that must instantiate in more than one TU.** The MIR
-  interpreter ([`mir_interp.hpp`](mir_interp.hpp)) is templated on the
-  scalar and runs on both `double` and stan-math's `var`; the recording
+- **Templates that must instantiate in more than one TU.** The recording
   scalar ([`recorder.hpp`](recorder.hpp)) and the X-macro op tables
   ([`optable.hpp`](optable.hpp)) generate code into whichever TU
   includes them. Header-only is not a style choice for these; it is

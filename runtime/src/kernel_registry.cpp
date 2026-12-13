@@ -96,11 +96,9 @@ void bind_call_fwd_ctx(const KernelCall& call, double* reg, KernelCtx& ctx,
 
 bool bind_call(KernelCall& call) {
   call.forward = nullptr;
-  call.backward = nullptr;
   const Kernel* k = find_kernel(call.opcode);
   if (k == nullptr || k->forward == nullptr) return false;
   call.forward = k->forward;
-  call.backward = k->backward;
   return true;
 }
 
@@ -125,115 +123,6 @@ int64_t kernel_call_scratch(int64_t (*scratch_size)(const Op&, const Slot*),
   }
   slots.back().len = out_len;
   return scratch_size(op, slots.data());
-}
-
-void run_call_var(const KernelCall& call, stan::math::var* reg) {
-  using ArenaDoubles = stan::arena_t<std::vector<double>>;
-  using ArenaVaris = stan::arena_t<std::vector<stan::math::vari*>>;
-  if (call.forward == nullptr || call.backward == nullptr)
-    throw std::logic_error("unbound kernel call var replay");
-
-  std::array<int32_t, 6> in_offset{};
-  int32_t total = 0;
-  for (int k = 0; k < call.n_in; ++k) {
-    in_offset[(size_t)k] = total;
-    total += call.in_len[k];
-  }
-  const int32_t out_offset = total;
-  total += call.out_len;
-  const int32_t scratch_offset = total;
-  total += call.scratch_len;
-
-  ArenaDoubles values((size_t)total, 0.0);
-  ArenaVaris input_varis;
-  const bool active = call.input_adjoint_mask != 0;
-  if (active) input_varis.reserve((size_t)out_offset);
-  for (int k = 0; k < call.n_in; ++k) {
-    for (int i = 0; i < call.in_len[k]; ++i) {
-      const stan::math::var& x = reg[(size_t)(call.in[k] + i)];
-      values[(size_t)(in_offset[(size_t)k] + i)] = x.val();
-      if (active) input_varis.push_back(x.vi_);
-    }
-  }
-
-  KernelCtx ctx;
-  double* const value_base = values.empty() ? nullptr : values.data();
-  ctx.n_in = call.n_in;
-  for (int k = 0; k < call.n_in; ++k)
-    ctx.in[k] = Desc{value_base ? value_base + in_offset[(size_t)k] : nullptr,
-                     call.in_len[k]};
-  ctx.out = Desc{value_base ? value_base + out_offset : nullptr, call.out_len};
-  ctx.variant = call.variant;
-  ctx.scratch = value_base ? value_base + scratch_offset : nullptr;
-  ctx.idata = call.idata.data();
-  ctx.n_idata = (int64_t)call.idata.size();
-  ctx.udata = call.udata_owner.get();
-  call.forward(ctx);
-
-  ArenaVaris output_varis(active ? (size_t)call.out_len : 0);
-  for (int i = 0; i < call.out_len; ++i) {
-    reg[(size_t)(call.out + i)] =
-        stan::math::var(values[(size_t)(out_offset + i)]);
-    if (active) output_varis[(size_t)i] = reg[(size_t)(call.out + i)].vi_;
-  }
-  // Inactive calls still perform their forward computation and validation.
-  // Their fresh constant outputs have no reverse edges to retain.
-  if (!active) return;
-
-  ArenaDoubles adjoints((size_t)total, 0.0);
-  const KernelFn backward = call.backward;
-  const uint8_t variant = call.variant;
-  const uint8_t input_adjoint_mask = call.input_adjoint_mask;
-  const int8_t n_in = call.n_in;
-  std::array<int32_t, 6> in_len{};
-  for (int k = 0; k < n_in; ++k) in_len[(size_t)k] = call.in_len[k];
-  const int32_t out_len = call.out_len;
-  const stan::arena_t<std::vector<int>> idata(call.idata.begin(),
-                                              call.idata.end());
-  const void* const udata = call.udata_owner.get();
-  stan::math::reverse_pass_callback([backward, variant, input_adjoint_mask,
-                                     n_in, in_len, out_len, idata, udata,
-                                     values, adjoints, input_varis,
-                                     output_varis, in_offset, out_offset,
-                                     scratch_offset]() mutable {
-    std::fill(adjoints.begin(), adjoints.end(), 0.0);
-    KernelCtx reverse;
-    double* const value_base = values.empty() ? nullptr : values.data();
-    double* const adjoint_base = adjoints.empty() ? nullptr : adjoints.data();
-    reverse.n_in = n_in;
-    for (int k = 0; k < n_in; ++k) {
-      reverse.in[k] =
-          Desc{value_base ? value_base + in_offset[(size_t)k] : nullptr,
-               in_len[(size_t)k]};
-      reverse.in_adj[k] =
-          (input_adjoint_mask & (uint8_t)(1u << k))
-              ? Desc{adjoint_base ? adjoint_base + in_offset[(size_t)k]
-                                  : nullptr,
-                     in_len[(size_t)k]}
-              : Desc{nullptr, in_len[(size_t)k]};
-    }
-    reverse.out = Desc{value_base ? value_base + out_offset : nullptr, out_len};
-    reverse.variant = variant;
-    reverse.scratch = value_base ? value_base + scratch_offset : nullptr;
-    reverse.idata = idata.data();
-    reverse.n_idata = (int64_t)idata.size();
-    reverse.udata = udata;
-    for (int i = 0; i < out_len; ++i)
-      adjoints[(size_t)(out_offset + i)] = output_varis[(size_t)i]->adj_;
-    reverse.out_adj_vec =
-        Desc{adjoint_base ? adjoint_base + out_offset : nullptr, out_len};
-    reverse.out_adj = out_len == 1 ? output_varis[0]->adj_ : 0.0;
-    backward(reverse);
-
-    size_t vari_at = input_varis.size();
-    for (int k = n_in; k-- > 0;) {
-      vari_at -= (size_t)in_len[(size_t)k];
-      if (!(input_adjoint_mask & (uint8_t)(1u << k))) continue;
-      for (int i = in_len[(size_t)k]; i-- > 0;)
-        input_varis[vari_at + (size_t)i]->adj_ +=
-            adjoints[(size_t)(in_offset[(size_t)k] + i)];
-    }
-  });
 }
 
 void run_call(const KernelCall& call, double* reg, KernelCtx& ctx,

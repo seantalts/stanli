@@ -26,6 +26,8 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <atomic>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1351,6 +1353,338 @@ void expect_captured_messages() {
 
   stanli_capture_messages(0);
   expect_true("nothing is left over", stanli_take_messages() == nullptr);
+}
+
+void expect_scoped_message_queues() {
+  expect_true("null queue take returns null",
+              stanli_message_queue_take(nullptr) == nullptr);
+  stanli_message_queue_free(nullptr);
+
+  auto take_q = [](stanli_message_queue* q) -> std::string {
+    char* raw = stanli_message_queue_take(q);
+    if (raw == nullptr) return {};
+    std::string text(raw);
+    stanli_string_free(raw);
+    return text;
+  };
+
+  // Nesting and restoration on a single thread.
+  {
+    stanli_message_queue* q1 = stanli_message_queue_new();
+    stanli_message_queue* q2 = stanli_message_queue_new();
+    expect_true("scoped queue new succeeds", q1 != nullptr && q2 != nullptr);
+    const std::string print_mir = slurp("tests/fixtures/rejectprint.mir");
+    char err[8192]{};
+
+    expect_true("install q1 returns null prev",
+                stanli_set_thread_message_queue(q1) == nullptr);
+    expect_true("install q2 returns q1 prev",
+                stanli_set_thread_message_queue(q2) == q1);
+    stanli_model* m2 = stanli_model_new_with_opts(
+        print_mir.c_str(), R"({"N":2,"lim":1.0})", nullptr, err, sizeof err);
+    expect_true("nested q2 model builds", m2 != nullptr);
+    expect_eq("nested q2 receives print", take_q(q2), "compiled with N = 2\n");
+    expect_true("outer q1 untouched while q2 active", take_q(q1).empty());
+    stanli_model_free(m2);
+
+    expect_true("restore q1 returns q2 prev",
+                stanli_set_thread_message_queue(q1) == q2);
+    stanli_model* m1 = stanli_model_new_with_opts(
+        print_mir.c_str(), R"({"N":1,"lim":1.0})", nullptr, err, sizeof err);
+    expect_true("restored q1 model builds", m1 != nullptr);
+    expect_eq("restored q1 receives print", take_q(q1),
+              "compiled with N = 1\n");
+    expect_true("q2 untouched after restore", take_q(q2).empty());
+    stanli_model_free(m1);
+
+    expect_true("uninstall q1 returns q1",
+                stanli_set_thread_message_queue(nullptr) == q1);
+    stanli_message_queue_free(q2);
+    stanli_message_queue_free(q1);
+  }
+
+  // Concurrent multi-thread isolation: two threads with independent
+  // stanli_message_queue instances (each running multi-chain sampling) plus a
+  // third unscoped thread routed through BridgeStan's bs_set_print_callback.
+  if (stanli_thread_safe()) {
+    static std::mutex bs_mu;
+    static std::string bs_seen;
+    {
+      std::lock_guard<std::mutex> lock(bs_mu);
+      bs_seen.clear();
+    }
+    auto bs_cb = [](const char* text, size_t len) {
+      std::lock_guard<std::mutex> lock(bs_mu);
+      bs_seen.append(text, len);
+      bs_seen += '\n';
+    };
+    char* bs_err = nullptr;
+    expect_true("scoped concurrent: bs_set_print_callback installs",
+                bs_set_print_callback(bs_cb, &bs_err) == 0);
+    if (bs_err) bs_free_error_msg(bs_err);
+
+    const std::string print_mir = slurp("tests/fixtures/rejectprint.mir");
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::string seen_a, seen_b;
+    bool ok_a = false, ok_b = false, ok_c = false;
+
+    auto run_scoped = [&](int n_val, double q_val, int seed,
+                          std::string* out_seen, bool* out_ok) {
+      stanli_message_queue* q = stanli_message_queue_new();
+      stanli_message_queue* prev = stanli_set_thread_message_queue(q);
+      char err[8192]{};
+      const std::string data =
+          "{\"N\":" + std::to_string(n_val) + ",\"lim\":1.0}";
+      ready.fetch_add(1, std::memory_order_release);
+      while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+
+      stanli_model* m = stanli_model_new_with_opts(
+          print_mir.c_str(), data.c_str(), nullptr, err, sizeof err);
+      bool ok = (m != nullptr) && (prev == nullptr);
+      if (m != nullptr) {
+        std::vector<double> x((size_t)stanli_n_unconstrained(m), q_val);
+        std::vector<double> g(x.size());
+        double lp = 0;
+        ok = ok && stanli_grad(m, x.data(), &lp, g.data()) == 0;
+        *out_seen += take_q(q);
+
+        stanli_sample_opts opts;
+        stanli_sample_opts_init(&opts);
+        opts.seed = seed;
+        opts.chains = 4;
+        opts.warmup = 15;
+        opts.samples = 15;
+        opts.num_threads = 2;
+        const int64_t n = stanli_n_unconstrained(m);
+        const int64_t rows = stanli_n_stored_draws(&opts);
+        std::vector<double> draws((size_t)(opts.chains * rows * n));
+        struct PollCtx {
+          stanli_message_queue* q;
+          std::string* seen;
+        } pctx{q, out_seen};
+        auto poll = [](void* u) -> int {
+          auto* c = static_cast<PollCtx*>(u);
+          if (char* raw = stanli_message_queue_take(c->q)) {
+            *c->seen += raw;
+            stanli_string_free(raw);
+          }
+          return 0;
+        };
+        const int rc = stanli_sample_multi_metric(
+            m, &opts, nullptr, 0, draws.data(), nullptr, nullptr, nullptr,
+            nullptr, poll, &pctx, nullptr, nullptr, err, sizeof err);
+        ok = ok && (rc == 0);
+        stanli_model_free(m);
+      }
+      stanli_set_thread_message_queue(prev);
+      *out_seen += take_q(q);
+      stanli_message_queue_free(q);
+      *out_ok = ok;
+    };
+
+    std::thread ta(run_scoped, 3, 0.25, 11, &seen_a, &ok_a);
+    std::thread tb(run_scoped, 5, -0.75, 22, &seen_b, &ok_b);
+    std::thread tc([&] {
+      char err[8192]{};
+      ready.fetch_add(1, std::memory_order_release);
+      while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+      stanli_model* m = stanli_model_new_with_opts(
+          print_mir.c_str(), R"({"N":7,"lim":1.0})", nullptr, err, sizeof err);
+      bool ok = (m != nullptr);
+      if (m != nullptr) {
+        std::vector<double> x((size_t)stanli_n_unconstrained(m), 1.5);
+        std::vector<double> g(x.size());
+        double lp = 0;
+        ok = ok && stanli_grad(m, x.data(), &lp, g.data()) == 0;
+        stanli_model_free(m);
+      }
+      ok_c = ok;
+    });
+
+    while (ready.load(std::memory_order_acquire) < 3) std::this_thread::yield();
+    go.store(true, std::memory_order_release);
+    ta.join();
+    tb.join();
+    tc.join();
+
+    bs_err = nullptr;
+    expect_true("scoped concurrent: bs_set_print_callback clears",
+                bs_set_print_callback(nullptr, &bs_err) == 0);
+    if (bs_err) bs_free_error_msg(bs_err);
+
+    expect_true("scoped concurrent: all threads succeeded",
+                ok_a && ok_b && ok_c);
+    expect_true("scoped concurrent: thread A got only A prints",
+                seen_a.find("compiled with N = 3\n") != std::string::npos &&
+                    seen_a.find("drawing at x = 0.25 v = [0.25,0.25]\n") !=
+                        std::string::npos &&
+                    seen_a.find("N = 5") == std::string::npos &&
+                    seen_a.find("N = 7") == std::string::npos);
+    expect_true("scoped concurrent: thread B got only B prints",
+                seen_b.find("compiled with N = 5\n") != std::string::npos &&
+                    seen_b.find("drawing at x = -0.75 v = [-0.75,-0.75]\n") !=
+                        std::string::npos &&
+                    seen_b.find("N = 3") == std::string::npos &&
+                    seen_b.find("N = 7") == std::string::npos);
+    std::string bs_copy;
+    {
+      std::lock_guard<std::mutex> lock(bs_mu);
+      bs_copy = bs_seen;
+    }
+    expect_true(
+        "scoped concurrent: BridgeStan callback got only unscoped C prints",
+        bs_copy.find("compiled with N = 7\n") != std::string::npos &&
+            bs_copy.find("drawing at x = 1.5 v = [1.5,1.5]\n") !=
+                std::string::npos &&
+            bs_copy.find("N = 3") == std::string::npos &&
+            bs_copy.find("N = 5") == std::string::npos);
+    expect_true("scoped concurrent: global capture queue stayed empty",
+                stanli_take_messages() == nullptr);
+  }
+
+  // Concurrent reduce_sum with parallel worker teams: prints inside
+  // partial_sum on ParForTeam workers must route only to their caller's queue.
+  if (stanli_thread_safe() && stanli_has_embedded_stanc()) {
+    const std::string code_a = R"(
+      functions {
+        real psum(array[] real y, int start, int end, real mu) {
+          print("RS_TAG_A ", start);
+          return normal_lpdf(y | mu, 1);
+        }
+      }
+      data { int<lower=1> N; array[N] real y; }
+      parameters { real mu; }
+      model {
+        mu ~ std_normal();
+        target += reduce_sum(psum, y, 2, mu);
+      }
+    )";
+    const std::string code_b = R"(
+      functions {
+        real psum(array[] real y, int start, int end, real mu) {
+          print("RS_TAG_B ", start);
+          return normal_lpdf(y | mu, 1);
+        }
+      }
+      data { int<lower=1> N; array[N] real y; }
+      parameters { real mu; }
+      model {
+        mu ~ std_normal();
+        target += reduce_sum(psum, y, 2, mu);
+      }
+    )";
+    const char* data = R"({"N":8,"y":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]})";
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::string seen_a, seen_b;
+    bool ok_a = false, ok_b = false;
+
+    auto run_rs = [&](const std::string& code, int seed, std::string* out_seen,
+                      bool* out_ok) {
+      stanli_message_queue* q = stanli_message_queue_new();
+      stanli_message_queue* prev = stanli_set_thread_message_queue(q);
+      char err[8192]{};
+      stanli_model_opts mopts;
+      stanli_model_opts_init(&mopts);
+      mopts.threads_per_chain = 2;
+      stanli_model* m = stanli_model_new_from_stan_with_opts(
+          code.c_str(), data, &mopts, err, sizeof err);
+      ready.fetch_add(1, std::memory_order_release);
+      while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+      bool ok = (m != nullptr);
+      if (m != nullptr) {
+        double x = 0.5, lp = 0.0, g = 0.0;
+        ok = ok && stanli_grad(m, &x, &lp, &g) == 0;
+        stanli_sample_opts opts;
+        stanli_sample_opts_init(&opts);
+        opts.seed = seed;
+        opts.chains = 2;
+        opts.warmup = 10;
+        opts.samples = 10;
+        opts.num_threads = 2;
+        std::vector<double> draws(
+            (size_t)(opts.chains * stanli_n_stored_draws(&opts)));
+        const int rc = stanli_sample_multi_metric(
+            m, &opts, nullptr, 0, draws.data(), nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+        ok = ok && (rc == 0);
+        stanli_model_free(m);
+      }
+      stanli_set_thread_message_queue(prev);
+      *out_seen = take_q(q);
+      stanli_message_queue_free(q);
+      *out_ok = ok;
+    };
+
+    std::thread ta(run_rs, code_a, 31, &seen_a, &ok_a);
+    std::thread tb(run_rs, code_b, 42, &seen_b, &ok_b);
+    while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+    go.store(true, std::memory_order_release);
+    ta.join();
+    tb.join();
+
+    expect_true("scoped reduce_sum: both threads succeeded", ok_a && ok_b);
+    expect_true("scoped reduce_sum: thread A got only RS_TAG_A",
+                count_substring(seen_a, "RS_TAG_A ") > 0 &&
+                    count_substring(seen_a, "RS_TAG_B ") == 0);
+    expect_true("scoped reduce_sum: thread B got only RS_TAG_B",
+                count_substring(seen_b, "RS_TAG_B ") > 0 &&
+                    count_substring(seen_b, "RS_TAG_A ") == 0);
+  }
+
+  // Freeing an installed inner queue atomically restores the outer queue even
+  // if the caller did not pop first, and freeing a top-level installed queue
+  // restores nullptr cleanly.
+  {
+    stanli_message_queue* outer = stanli_message_queue_new();
+    stanli_message_queue* inner = stanli_message_queue_new();
+    stanli_message_queue* base = stanli_set_thread_message_queue(outer);
+    stanli_message_queue* prev = stanli_set_thread_message_queue(inner);
+    expect_true("free_restores_outer: prev is outer", prev == outer);
+    stanli_message_queue_free(inner);
+    stanli_message_queue* cur = stanli_set_thread_message_queue(base);
+    expect_true("free_restores_outer: restored outer", cur == outer);
+    stanli_message_queue_free(outer);
+
+    stanli_message_queue* stray = stanli_message_queue_new();
+    stanli_set_thread_message_queue(stray);
+    stanli_message_queue_free(stray);
+    stanli_message_queue* after_free = stanli_set_thread_message_queue(base);
+    expect_true("queue_free detaches installed TLS pointer",
+                after_free == nullptr);
+
+    // Deep nesting (> 32) restores exact outer queue on free without limit.
+    constexpr int kDeep = 40;
+    std::vector<stanli_message_queue*> chain(kDeep, nullptr);
+    for (int i = 0; i < kDeep; ++i) {
+      chain[i] = stanli_message_queue_new();
+      stanli_set_thread_message_queue(chain[i]);
+    }
+    stanli_message_queue_free(chain[kDeep - 1]);
+    chain[kDeep - 1] = nullptr;
+    for (int i = kDeep - 2; i >= 0; --i) {
+      stanli_message_queue* popped =
+          stanli_set_thread_message_queue(i > 0 ? chain[i - 1] : base);
+      expect_true("deep nesting restored exact outer queue",
+                  popped == chain[i]);
+      stanli_message_queue_free(chain[i]);
+    }
+
+    // Temporarily uninstalling with nullptr then restoring B preserves A when B
+    // is later freed while installed.
+    stanli_message_queue* qa = stanli_message_queue_new();
+    stanli_message_queue* qb = stanli_message_queue_new();
+    stanli_set_thread_message_queue(qa);
+    stanli_set_thread_message_queue(qb);
+    stanli_message_queue* was_b = stanli_set_thread_message_queue(nullptr);
+    expect_true("temp uninstall returned B", was_b == qb);
+    stanli_set_thread_message_queue(was_b);
+    stanli_message_queue_free(qb);
+    stanli_message_queue* after_b = stanli_set_thread_message_queue(base);
+    expect_true("free B after temp uninstall restored A", after_b == qa);
+    stanli_message_queue_free(qa);
+  }
 }
 
 void expect_sampling_warnings_api() {
@@ -5462,6 +5796,7 @@ int main() {
   expect_resume();
   expect_sampling_messages();
   expect_captured_messages();
+  expect_scoped_message_queues();
   expect_sampling_warnings_api();
   expect_streaming_stats();
   expect_walnuts_chain_and_stats();

@@ -814,12 +814,9 @@ void invlogit_bwd(KernelCtx& ctx) {
   // the tail where x needs it. The indices of those are gathered without a
   // branch, so that a mix of the two mispredicts no branch.
   const int64_t n = ctx.out.len;
-  thread_local std::vector<double> slope;
-  thread_local std::vector<int64_t> tail;
-  if (static_cast<int64_t>(slope.size()) < n) {
-    slope.resize(static_cast<size_t>(n));
-    tail.resize(static_cast<size_t>(n));
-  }
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* slope = scratch.alloc<double>(static_cast<size_t>(n));
+  int64_t* tail = scratch.alloc<int64_t>(static_cast<size_t>(n));
   int64_t tails = 0;
   for (int64_t i = 0; i < n; ++i) {
     slope[i] = y[i] * (1.0 - y[i]);

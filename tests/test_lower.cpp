@@ -8,6 +8,7 @@
 #include "stdout_capture.hpp"
 #include <stanli/compile.hpp>
 #include <stanli/mir_interp.hpp>
+#include <stanli/int_arith.hpp>
 #include <stanli/dae.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/function_registry.hpp>
@@ -10010,7 +10011,7 @@ int main() {
     const mir::UnsizedView kMatArr1{1, mir::UnsizedLeaf::Matrix};
 
     std::map<std::string, const mir::FunDef*> funcs;
-    MirInterp<double> interp(funcs, "fn_make_array_validation");
+    MirInterp interp(funcs, "fn_make_array_validation");
 
     auto make_internal = [](const std::string& name, mir::UnsizedView view,
                             std::vector<mir::Expr> args) {
@@ -10179,7 +10180,7 @@ int main() {
     const int kMax = std::numeric_limits<int>::max();
 
     std::map<std::string, const mir::FunDef*> funcs;
-    MirInterp<double> interp(funcs, "int_arith_wrap");
+    MirInterp interp(funcs, "int_arith_wrap");
 
     auto check_int_val = [&](const char* label, const mir::Expr& e, int want) {
       const DataMap::Entry v = interp.eval(e);

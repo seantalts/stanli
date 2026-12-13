@@ -28,10 +28,9 @@ std::vector<int> callback_integer_values(const RhsArg& arg, const T* theta,
 
 // Preserve complete geometry and convert graph buffers to the interpreter's
 // serialized order at the call boundary. Simple positional calls stay cheap.
-template <typename T>
-std::vector<T> interpret_retained_callback(
-    MirInterp<T>& interpreter, const mir::FunDef& function,
-    const std::vector<std::vector<T>>& reals,
+inline std::vector<double> interpret_retained_callback(
+    MirInterp& interpreter, const mir::FunDef& function,
+    const std::vector<std::vector<double>>& reals,
     const std::vector<std::vector<int>>& ints,
     const std::vector<RhsArg>& bindings,
     const std::vector<bool>* autodiff = nullptr) {
@@ -45,12 +44,12 @@ std::vector<T> interpret_retained_callback(
       bindings.size() > function.arg_names.size())
     throw std::invalid_argument("callback argument metadata is incomplete");
   const size_t prefix = function.arg_names.size() - bindings.size();
-  std::vector<typename MirInterp<T>::Value> values;
+  std::vector<MirInterp::Value> values;
   values.reserve(function.arg_names.size());
   size_t ri = 0, ii = 0;
   for (size_t k = 0; k < function.arg_names.size(); ++k) {
     const auto& view = function.arg_views[k];
-    typename MirInterp<T>::Value value;
+    MirInterp::Value value;
     value.is_int = view.leaf == mir::UnsizedLeaf::Int;
     if (value.is_int) {
       if (ii >= ints.size())

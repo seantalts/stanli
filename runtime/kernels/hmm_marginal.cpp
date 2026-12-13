@@ -19,9 +19,6 @@ using stan::math::var;
 using CMapMat = Eigen::Map<const Eigen::MatrixXd>;
 using CMapVec = Eigen::Map<const Eigen::VectorXd>;
 
-constexpr int64_t kStackStates = 64;
-constexpr int64_t kStackMatrixDim = 8;
-
 int64_t hmm_marginal_scratch(const Op& op, const Slot*) {
   if (op.n_idata < 2) return 0;
   const int64_t states = op.idata[0];
@@ -95,11 +92,10 @@ void hmm_marginal_fwd(KernelCtx& ctx) {
   const CMapVec rho_map(rho_ptr, K);
   stan::math::hmm_check(log_omega_map, gamma_map, rho_map, "hmm_marginal");
 
+  ScratchMark scratch(ctx_scratch(ctx));
   double* alpha_buf = nullptr;
   double* omega_buf = nullptr;
   double* log_norm_buf = nullptr;
-  double stack_alpha[2 * kStackStates];
-  std::vector<double> heap_buf;
   double* alpha_prev = nullptr;
   double* alpha_cur = nullptr;
 
@@ -109,16 +105,9 @@ void hmm_marginal_fwd(KernelCtx& ctx) {
     log_norm_buf = ctx.scratch + 2 * K * T;
     alpha_cur = alpha_buf;
   } else {
-    heap_buf.resize(
-        static_cast<size_t>(K * T + (K > kStackStates ? 2 * K : 0)));
-    omega_buf = heap_buf.data();
-    if (K <= kStackStates) {
-      alpha_prev = stack_alpha;
-      alpha_cur = stack_alpha + K;
-    } else {
-      alpha_prev = heap_buf.data() + K * T;
-      alpha_cur = alpha_prev + K;
-    }
+    omega_buf = scratch.alloc<double>(static_cast<size_t>(K * T));
+    alpha_prev = scratch.alloc<double>(static_cast<size_t>(K));
+    alpha_cur = scratch.alloc<double>(static_cast<size_t>(K));
   }
 
   // Address-independent scalar exp: avoids Eigen's alignment-dependent
@@ -227,34 +216,14 @@ void hmm_marginal_bwd(KernelCtx& ctx) {
   for (int64_t j = 0; j < K; ++j) unnormed_marginal += alpha_last[j];
   const double norm_norm = log_norm_buf[n_transitions];
 
-  double stack_buf[3 * kStackStates];
-  std::vector<double> heap_buf;
-  double* kappa = nullptr;
-  double* tmp = nullptr;
-  double* next_kappa = nullptr;
-  if (K <= kStackStates) {
-    kappa = stack_buf;
-    tmp = stack_buf + K;
-    next_kappa = stack_buf + 2 * K;
-  } else {
-    heap_buf.resize(static_cast<size_t>(3 * K));
-    kappa = heap_buf.data();
-    tmp = heap_buf.data() + K;
-    next_kappa = heap_buf.data() + 2 * K;
-  }
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* kappa = scratch.alloc<double>(static_cast<size_t>(K));
+  double* tmp = scratch.alloc<double>(static_cast<size_t>(K));
+  double* next_kappa = scratch.alloc<double>(static_cast<size_t>(K));
 
-  double stack_dg[kStackMatrixDim * kStackMatrixDim];
-  std::vector<double> heap_dg;
   double* dg = nullptr;
   if (d_gamma_out != nullptr) {
-    const int64_t kk = K * K;
-    if (K <= kStackMatrixDim) {
-      dg = stack_dg;
-      std::fill_n(dg, kk, 0.0);
-    } else {
-      heap_dg.assign(static_cast<size_t>(kk), 0.0);
-      dg = heap_dg.data();
-    }
+    dg = scratch.alloc_zero<double>(static_cast<size_t>(K * K));
   }
 
   // Backward sweep matching Stan Math's kappa recursion and accumulation order.

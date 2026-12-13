@@ -29,6 +29,7 @@ from conformance.compare import (Expectation, Gate, Observation,
                                  compare_numeric, compare_observations,
                                  ulp_distance)
 from conformance.construct_runner import (_apply_divergent_points,
+                                          _compare_construct_point,
                                           _construction_outcome,
                                           _profile_points,
                                           _stanli_transport_outcome)
@@ -532,6 +533,106 @@ class ConstructCatalogTests(unittest.TestCase):
         crashed = _apply_divergent_points(case, [
             outcome(1, ResultStatus.CRASHED)])
         self.assertEqual(crashed[0].status, ResultStatus.CRASHED)
+
+    def test_catalog_validates_propto_value_offset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "m.stan").write_text("parameters { real x; }\n")
+            (root / "d.json").write_text("{}")
+            catalog = root / "c.toml"
+            head = (
+                'schema_version = 1\ncatalog_version = "t"\n'
+                '[[case]]\nid = "c"\ncategory = "k"\n'
+                'description = "d"\nsource = "m.stan"\n'
+                'data = "d.json"\noracle_gate = "write_array"\n'
+                'expected_accept = true\n'
+                'point_profile = "zeros-and-asymmetric"\n')
+            for extra, message in (
+                ('propto_value_offset = 0.0\n'
+                 'propto_value_offset_reason = "zero"\n', "finite nonzero"),
+                ('propto_value_offset = true\n'
+                 'propto_value_offset_reason = "bool"\n', "finite nonzero"),
+                (f'propto_value_offset = {"9" * 401}\n'
+                 'propto_value_offset_reason = "huge"\n', "finite nonzero"),
+                ('propto_value_offset = 1.5\n', "requires propto_value_offset_reason"),
+                ('propto_value_offset = 1.5\n'
+                 'propto_value_offset_reason = "   "\n',
+                 "requires propto_value_offset_reason"),
+                ('propto_value_offset_reason = "dangling"\n',
+                 "requires propto_value_offset"),
+                ('propto_value_offset = 1.5\n'
+                 'propto_value_offset_reason = "shift"\n'
+                 'divergent_points = { "0" = "waiver" }\n',
+                 "cannot be combined with divergent_points"),
+            ):
+                catalog.write_text(head + extra, encoding="utf-8")
+                with self.assertRaisesRegex(CatalogError, message):
+                    load_construct_catalog(catalog, root)
+
+            catalog.write_text(
+                'schema_version = 1\ncatalog_version = "t"\n'
+                '[[case]]\nid = "c"\ncategory = "k"\n'
+                'description = "d"\nsource = "m.stan"\n'
+                'data = "d.json"\noracle_gate = "semantic"\n'
+                'expected_accept = false\nexpected_phase = "evaluation"\n'
+                'point_profile = "zeros-and-asymmetric"\n'
+                'propto_value_offset = 1.5\n'
+                'propto_value_offset_reason = "wrong gate"\n',
+                encoding="utf-8")
+            with self.assertRaisesRegex(CatalogError, "accepted numeric or write_array"):
+                load_construct_catalog(catalog, root)
+
+    def test_propto_value_offset_comparison(self):
+        catalog = load_construct_catalog(DEFAULT_CONSTRUCTS, REPO)
+        case = next(case for case in catalog.cases
+                    if case.id == "callback.modern-variadic-ode")
+        self.assertAlmostEqual(case.propto_value_offset, 5.513631199228036)
+        self.assertIn("lognormal", case.propto_value_offset_reason)
+
+        gate = Gate(max_ulp=None, abs_tol=1e-9, rel_tol=1e-6)
+        expectation = Expectation(should_accept=True)
+        shift = case.propto_value_offset
+
+        def obs(val, grad, out):
+            return Observation(accepted=True, value=val, gradient=grad,
+                               outputs=out, output_names=("a",))
+
+        # Exact cataloged offset passes and keeps raw unshifted observation.
+        ok = _compare_construct_point(
+            case, obs(43.38636880077196 + shift, (1.0,), [2.0]),
+            obs(43.38636880077196, (1.0,), [2.0]), expectation, gate)
+        self.assertEqual(ok.status, ResultStatus.VERIFIED)
+        self.assertAlmostEqual(ok.details["propto_value_offset"], shift)
+        self.assertAlmostEqual(ok.details["stanli"]["value"],
+                               43.38636880077196 + shift)
+
+        # Unrelated log-density bug (e.g. -5.0) is NEVER hidden.
+        unrelated = _compare_construct_point(
+            case, obs(43.38636880077196 + shift - 5.0, (1.0,), [2.0]),
+            obs(43.38636880077196, (1.0,), [2.0]), expectation, gate)
+        self.assertEqual(unrelated.status, ResultStatus.MISMATCH)
+
+        # Stale cataloged offset (if reference also dropped constant) fails.
+        stale = _compare_construct_point(
+            case, obs(43.38636880077196, (1.0,), [2.0]),
+            obs(43.38636880077196, (1.0,), [2.0]), expectation, gate)
+        self.assertEqual(stale.status, ResultStatus.MISMATCH)
+
+        # Gradient, write_array, and nonfinite mismatches still fail.
+        bad_grad = _compare_construct_point(
+            case, obs(43.3 + shift, (2.0,), [2.0]),
+            obs(43.3, (1.0,), [2.0]), expectation, gate)
+        self.assertEqual(bad_grad.status, ResultStatus.MISMATCH)
+
+        bad_out = _compare_construct_point(
+            case, obs(43.3 + shift, (1.0,), [3.0]),
+            obs(43.3, (1.0,), [2.0]), expectation, gate)
+        self.assertEqual(bad_out.status, ResultStatus.MISMATCH)
+
+        bad_inf = _compare_construct_point(
+            case, obs(float("inf"), (1.0,), [2.0]),
+            obs(43.3, (1.0,), [2.0]), expectation, gate)
+        self.assertEqual(bad_inf.status, ResultStatus.MISMATCH)
 
     def test_catalog_rejects_divergent_points_without_a_cause(self):
         with tempfile.TemporaryDirectory() as tmp:

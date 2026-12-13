@@ -770,6 +770,263 @@ void test_scatter_add_sparse_inf() {
   }
 }
 
+void test_scratch_arena_and_scatter_exception_safety() {
+  using stanli::ctx_scratch;
+  using stanli::EvalState;
+  using stanli::KernelCtx;
+  using stanli::kPairwiseBlock;
+  using stanli::kScatterLanes;
+  using stanli::scatter_add;
+  using stanli::scatter_add_dense;
+  using stanli::ScratchArena;
+  using stanli::ScratchMark;
+
+  // 1. 64-byte alignment + multi-allocation pointer stability across slab
+  // growth.
+  {
+    ScratchArena arena;
+    ScratchMark outer(&arena);
+    double* first = outer.alloc<double>(1);
+    first[0] = 42.5;
+    int32_t* second = outer.alloc<int32_t>(3);
+    second[0] = 7;
+    second[1] = 11;
+    second[2] = 13;
+    // Force growth across multiple new slabs (each > kMinBlockBytes = 64 KiB).
+    double* big1 = outer.alloc<double>(20000);  // 160 KiB
+    double* big2 = outer.alloc<double>(40000);  // 320 KiB
+    for (size_t i = 0; i < 20000; ++i) big1[i] = static_cast<double>(i);
+    for (size_t i = 0; i < 40000; ++i) big2[i] = -static_cast<double>(i);
+
+    expect_true("ScratchArena first 64-byte aligned",
+                reinterpret_cast<uintptr_t>(first) % 64 == 0);
+    expect_true("ScratchArena second 64-byte aligned",
+                reinterpret_cast<uintptr_t>(second) % 64 == 0);
+    expect_true("ScratchArena big1 64-byte aligned",
+                reinterpret_cast<uintptr_t>(big1) % 64 == 0);
+    expect_true("ScratchArena big2 64-byte aligned",
+                reinterpret_cast<uintptr_t>(big2) % 64 == 0);
+    expect_true("ScratchArena grew across multiple blocks",
+                arena.block_count() >= 3);
+    // Earlier pointers must remain valid and intact after growth.
+    expect_true("ScratchArena pointer stability first", first[0] == 42.5);
+    expect_true("ScratchArena pointer stability second",
+                second[0] == 7 && second[1] == 11 && second[2] == 13);
+    expect_true("ScratchArena pointer stability big1",
+                big1[0] == 0.0 && big1[19999] == 19999.0);
+    expect_true("ScratchArena pointer stability big2",
+                big2[0] == 0.0 && big2[39999] == -39999.0);
+
+    // Nested mark rewinds without invalidating outer allocations, and a
+    // subsequent nested mark reuses the same blocks without growing.
+    {
+      ScratchMark inner(&arena);
+      double* tmp = inner.alloc_zero<double>(100);
+      expect_true("ScratchArena alloc_zero zeroed",
+                  tmp[0] == 0.0 && tmp[99] == 0.0);
+      expect_true("ScratchArena inner 64-byte aligned",
+                  reinterpret_cast<uintptr_t>(tmp) % 64 == 0);
+      tmp[0] = 999.0;
+    }
+    expect_true("ScratchArena outer intact after inner rewind",
+                first[0] == 42.5 && big2[39999] == -39999.0);
+    const size_t blocks_after_inner1 = arena.block_count();
+    {
+      ScratchMark inner2(&arena);
+      double* tmp2 = inner2.alloc_zero<double>(100);
+      expect_true("ScratchArena inner2 zeroed on reuse",
+                  tmp2[0] == 0.0 && tmp2[99] == 0.0);
+    }
+    expect_true("ScratchArena reused existing blocks in inner2",
+                arena.block_count() == blocks_after_inner1);
+  }
+
+  // 2. Exception safety: ScratchMark rewinds watermark on throw & reuses
+  // blocks.
+  {
+    ScratchArena arena;
+    {
+      ScratchMark warm(&arena);
+      double* p = warm.alloc<double>(10000);
+      p[0] = 1.0;
+    }
+    const auto saved = arena.save();
+    const size_t blocks_after_warm = arena.block_count();
+    bool caught = false;
+    try {
+      ScratchMark guard(&arena);
+      double* p = guard.alloc<double>(5000);
+      p[0] = 123.0;
+      throw std::domain_error("simulated kernel throw");
+    } catch (const std::domain_error&) {
+      caught = true;
+    }
+    expect_true("ScratchMark exception caught", caught);
+    const auto after_throw = arena.save();
+    expect_true(
+        "ScratchMark rewound block on throw",
+        after_throw.block == saved.block && after_throw.off == saved.off);
+    expect_true("ScratchMark reused blocks after throw",
+                arena.block_count() == blocks_after_warm);
+  }
+
+  // 3. Standalone ctx.eval_state == nullptr fallback.
+  {
+    KernelCtx ctx{};
+    expect_true("ctx_scratch nullptr when eval_state null",
+                ctx_scratch(ctx) == nullptr);
+    EvalState es{};
+    ctx.eval_state = &es;
+    expect_true("ctx_scratch nullptr when eval_state->work null",
+                ctx_scratch(ctx) == nullptr);
+    ScratchMark fallback_mark(ctx_scratch(ctx));
+    double* a = fallback_mark.alloc<double>(128);
+    double* b = fallback_mark.alloc_zero<double>(20000);
+    a[0] = 3.25;
+    expect_true("ScratchMark nullptr fallback aligned",
+                reinterpret_cast<uintptr_t>(a) % 64 == 0 &&
+                    reinterpret_cast<uintptr_t>(b) % 64 == 0);
+    expect_true("ScratchMark nullptr fallback stable across growth",
+                a[0] == 3.25 && b[0] == 0.0 && b[19999] == 0.0);
+  }
+
+  // 4. scatter_add exception safety: throwing mid-scatter leaves zero dirty
+  //    state for the subsequent call (both with arena and nullptr fallback).
+  for (int use_arena = 0; use_arena < 2; ++use_arena) {
+    ScratchArena arena;
+    ScratchArena* ptr = use_arena ? &arena : nullptr;
+    constexpr int64_t n_slots = 16;
+    constexpr int64_t n = 32;  // kPairwiseBlock < n < kScatterLanes * n_slots
+    expect_true("scatter_add throw test hits sparse path",
+                n > kPairwiseBlock && n < kScatterLanes * n_slots);
+
+    std::vector<double> slots_throw(static_cast<size_t>(n_slots), 0.0);
+    bool threw = false;
+    try {
+      scatter_add(
+          slots_throw.data(), n_slots, n,
+          [](int64_t k) { return k < 12 ? int64_t{3} : int64_t{4}; },
+          [](int64_t k) -> double {
+            if (k == 15) throw std::domain_error("boom mid-scatter");
+            return k == 0 ? 1e16 : 1.0;
+          },
+          ptr);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("scatter_add mid-call exception propagated", threw);
+
+    // Next call must see completely clean state (no leaked error/count from
+    // the aborted call).
+    std::vector<double> slots_clean(static_cast<size_t>(n_slots), 0.0);
+    std::vector<int64_t> idx;
+    std::vector<double> val;
+    idx.push_back(3);
+    val.push_back(1e16);
+    for (int i = 0; i < 20; ++i) {
+      idx.push_back(3);
+      val.push_back(1.0);
+    }
+    idx.push_back(3);
+    val.push_back(-1e16);
+    scatter_add(
+        slots_clean.data(), n_slots, static_cast<int64_t>(idx.size()),
+        [&](int64_t k) { return idx[static_cast<size_t>(k)]; },
+        [&](int64_t k) { return val[static_cast<size_t>(k)]; }, ptr);
+    expect_true("scatter_add clean compensated sum after prior throw",
+                slots_clean[3] == 20.0);
+    expect_true("scatter_add untouched slot 4 remains 0 after prior throw",
+                slots_clean[4] == 0.0);
+
+    // Also exercise scatter_add_dense with explicit arena vs nullptr.
+    std::vector<double> dense_slots(4, 0.0);
+    scatter_add_dense(
+        dense_slots.data(), 4, 40, [](int64_t k) { return k % 4; },
+        [](int64_t k) {
+          if (k < 4) return 1e16;
+          if (k >= 36) return -1e16;
+          return 1.0;
+        },
+        ptr);
+    expect_true("scatter_add_dense exact with ScratchArena",
+                dense_slots[0] == 8.0 && dense_slots[1] == 8.0 &&
+                    dense_slots[2] == 8.0 && dense_slots[3] == 8.0);
+  }
+
+  // Oversized slab followed by small allocation must not double the oversized
+  // slab capacity.
+  {
+    ScratchArena large_arena;
+    ScratchMark m(&large_arena);
+    double* big = m.alloc<double>(256 * 1024);  // 2 MiB
+    double* tiny = m.alloc<double>(4);          // 32 B
+    expect_true("oversized + tiny both non-null",
+                big != nullptr && tiny != nullptr);
+    expect_true("oversized + tiny does not double 2 MiB slab",
+                large_arena.total_capacity_bytes() < size_t{3} * 1024 * 1024);
+  }
+
+  // Zero-count requests on ScratchMark(nullptr) return nullptr without error.
+  {
+    ScratchMark null_mark(nullptr);
+    expect_true("null mark alloc(0) is nullptr",
+                null_mark.alloc<double>(0) == nullptr);
+    expect_true("null mark alloc_zero(0) is nullptr",
+                null_mark.alloc_zero<int>(0) == nullptr);
+  }
+
+  // Rewound storage reused across different types (double -> int).
+  {
+    ScratchArena reuse;
+    {
+      ScratchMark m1(&reuse);
+      double* d = m1.alloc_zero<double>(8);
+      d[0] = 3.5;
+      expect_true("reuse double write", d[0] == 3.5);
+    }
+    {
+      ScratchMark m2(&reuse);
+      int* iv = m2.alloc_zero<int>(16);
+      expect_true("reuse int zero-initialized", iv[0] == 0 && iv[15] == 0);
+      iv[0] = 42;
+      expect_true("reuse int write", iv[0] == 42);
+    }
+  }
+
+  // Reentrant sparse scatter_add on the same ScratchArena must not alias or
+  // invalidate the outer call's correction buffer (even if inner grows slots).
+  {
+    ScratchArena reentrant_arena;
+    std::vector<double> outer_slots(64, 0.0);
+    std::vector<double> inner_slots(512, 0.0);
+    bool ran_inner = false;
+    scatter_add(
+        outer_slots.data(), 64, 24, [](int64_t) { return int64_t{5}; },
+        [&](int64_t k) {
+          if (k == 10 && !ran_inner) {
+            ran_inner = true;
+            scatter_add(
+                inner_slots.data(), 512, 24,
+                [](int64_t) { return int64_t{400}; },
+                [](int64_t j) {
+                  if (j == 0) return 1e16;
+                  if (j == 23) return -1e16;
+                  return 1.0;
+                },
+                &reentrant_arena);
+          }
+          if (k == 0) return 1e16;
+          if (k == 23) return -1e16;
+          return 1.0;
+        },
+        &reentrant_arena);
+    expect_true("reentrant scatter_add outer exact", outer_slots[5] == 22.0);
+    expect_true("reentrant scatter_add inner exact", inner_slots[400] == 22.0);
+    expect_true("reentrant scatter_add released in-use flag",
+                !reentrant_arena.scatter_in_use());
+  }
+}
+
 int main() {
   test_broadcast_scalar_adjoints();
   test_gather_adjoints();
@@ -784,5 +1041,6 @@ int main() {
   test_compensated_sum_edges();
   test_compensated_accumulator();
   test_scatter_add_sparse_inf();
+  test_scratch_arena_and_scatter_exception_safety();
   return finish("test_sum_accuracy");
 }

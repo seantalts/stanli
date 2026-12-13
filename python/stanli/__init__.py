@@ -374,6 +374,10 @@ def _load_lib():
     lib.stanli_compile_stan.argtypes = [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p),
         ctypes.c_size_t]
+    lib.stanli_compile_stan_for_model.restype = ctypes.c_void_p
+    lib.stanli_compile_stan_for_model.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p),
+        ctypes.c_size_t]
     lib.stanli_compilation_mir.restype = ctypes.c_char_p
     lib.stanli_compilation_mir.argtypes = [ctypes.c_void_p]
     lib.stanli_compilation_error.restype = ctypes.c_char_p
@@ -387,14 +391,6 @@ def _load_lib():
     lib.stanli_compilation_message.argtypes = [ctypes.c_void_p,
                                                ctypes.c_int64]
     lib.stanli_compilation_free.argtypes = [ctypes.c_void_p]
-    lib.stanli_model_n_compiler_messages.restype = ctypes.c_int64
-    lib.stanli_model_n_compiler_messages.argtypes = [ctypes.c_void_p]
-    lib.stanli_model_compiler_message_kind.restype = ctypes.c_int
-    lib.stanli_model_compiler_message_kind.argtypes = [ctypes.c_void_p,
-                                                       ctypes.c_int64]
-    lib.stanli_model_compiler_message.restype = ctypes.c_char_p
-    lib.stanli_model_compiler_message.argtypes = [ctypes.c_void_p,
-                                                  ctypes.c_int64]
     lib.stanli_n_variables.restype = ctypes.c_int64
     lib.stanli_n_variables.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.stanli_variable_name.restype = ctypes.c_char_p
@@ -412,14 +408,18 @@ def _load_lib():
     lib.stanli_variable_annotation.restype = ctypes.c_char_p
     lib.stanli_variable_annotation.argtypes = [ctypes.c_void_p, ctypes.c_int,
                                                ctypes.c_int64, ctypes.c_int64]
-    lib.stanli_model_new_from_stan_named.restype = ctypes.c_void_p
-    lib.stanli_model_new_from_stan_named.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-        ctypes.POINTER(_ModelOpts), ctypes.c_char_p, ctypes.c_size_t]
     lib.stanli_string_free.argtypes = [ctypes.c_void_p]
     lib.stanli_capture_messages.argtypes = [ctypes.c_int]
     lib.stanli_take_messages.restype = ctypes.c_void_p
     lib.stanli_take_messages.argtypes = []
+    lib.stanli_message_queue_new.restype = ctypes.c_void_p
+    lib.stanli_message_queue_new.argtypes = []
+    lib.stanli_message_queue_free.restype = None
+    lib.stanli_message_queue_free.argtypes = [ctypes.c_void_p]
+    lib.stanli_message_queue_take.restype = ctypes.c_void_p
+    lib.stanli_message_queue_take.argtypes = [ctypes.c_void_p]
+    lib.stanli_set_thread_message_queue.restype = ctypes.c_void_p
+    lib.stanli_set_thread_message_queue.argtypes = [ctypes.c_void_p]
     lib.stanli_build_id.restype = ctypes.c_char_p
     lib.stanli_build_id.argtypes = []
     lib.stanli_warnings.restype = ctypes.c_char_p
@@ -549,15 +549,19 @@ def _load_lib():
 
 
 _lib = _load_lib()
-_lib.stanli_capture_messages(1)
+_thread_output = threading.local()
 
 
-def _flush_messages(show=True):
-    """Write the runtime's queued messages to the current sys.stdout.
+def _flush_messages(show=True, queue=None):
+    """Write the active thread's queued messages to the current sys.stdout.
 
     With show false the messages are taken and dropped.
     """
-    p = _lib.stanli_take_messages()
+    if queue is None:
+        queue = getattr(_thread_output, "queue", None)
+    if not queue:
+        return
+    p = _lib.stanli_message_queue_take(queue)
     if not p:
         return
     try:
@@ -573,20 +577,67 @@ def _flush_messages(show=True):
 
 
 class _native_output:
-    """Delivers the runtime's printed messages when a native call ends."""
+    """Routes a native call's printed messages to this thread's stdout.
+
+    Installs a thread-scoped message queue for the duration of the call so
+    concurrent Python handles and BridgeStan callers sharing this runtime
+    never steal, drop, or accumulate each other's messages.
+    """
 
     def __init__(self, show=True):
         self.show = show
+        self._queue = None
+        self._prev_native = None
+        self._prev_py = None
 
     def __enter__(self):
-        return self
+        q = _lib.stanli_message_queue_new()
+        if not q:
+            raise MemoryError("failed to allocate stanli message queue")
+        prev_py = getattr(_thread_output, "queue", None)
+        try:
+            # Native stanli_set_thread_message_queue records the previous queue
+            # inside q atomically with the swap, so stanli_message_queue_free(q)
+            # restores the exact outer queue even if KeyboardInterrupt fires
+            # before the return value is assigned in Python.
+            prev_native = _lib.stanli_set_thread_message_queue(q)
+            self._queue = q
+            self._prev_native = prev_native
+            self._prev_py = prev_py
+            _thread_output.queue = q
+            return self
+        except BaseException:
+            _thread_output.queue = prev_py
+            self._queue = None
+            self._prev_native = None
+            self._prev_py = None
+            _lib.stanli_message_queue_free(q)
+            raise
 
     def __exit__(self, exc_type, *_rest):
         try:
-            _flush_messages(self.show)
-        except Exception:
-            if exc_type is None:
-                raise
+            q = self._queue
+            prev_native = self._prev_native
+            prev_py = self._prev_py
+            if not q:
+                return False
+            _lib.stanli_set_thread_message_queue(prev_native)
+            _thread_output.queue = prev_py
+            try:
+                _flush_messages(self.show, q)
+            except Exception:
+                if exc_type is None:
+                    raise
+        finally:
+            q = self._queue
+            prev_py = self._prev_py
+            self._queue = None
+            self._prev_native = None
+            self._prev_py = None
+            if q:
+                if getattr(_thread_output, "queue", None) == q:
+                    _thread_output.queue = prev_py
+                _lib.stanli_message_queue_free(q)
         return False
 
 # The column names are the ABI's, not ours; the R bridge reads the same
@@ -920,7 +971,7 @@ def _pathfinder_init_options(value):
 
 
 def _compiler_command(model_path: pathlib.Path, include_paths=(),
-                      filename=None, messages_json=None):
+                      filename=None, messages_json=None, model_only=False):
     """The argv for the packaged stanli-compile."""
     suffix = ".exe" if sys.platform == "win32" else ""
     portable = _BIN / ("stanli-compile" + suffix)
@@ -928,6 +979,8 @@ def _compiler_command(model_path: pathlib.Path, include_paths=(),
         raise RuntimeError("the bundled Stan compiler is missing "
                            f"(expected {portable.name} in {_BIN})")
     flags = [arg for path in include_paths for arg in ("--include-path", path)]
+    if model_only:
+        flags.append("--model-only")
     if filename is not None:
         flags.extend(["--filename", filename])
     if messages_json is not None:
@@ -957,12 +1010,13 @@ def _read_compiler_messages(path):
 
 
 def _stanc_mir(model_path: pathlib.Path, include_paths=(),
-               filename=None) -> str:
+               filename=None, model_only=False):
+    """(mir, messages) from the packaged stanli-compile; raises on failure."""
     import tempfile
     with tempfile.TemporaryDirectory(prefix="stanli-messages-") as tmpdir:
         messages = pathlib.Path(tmpdir) / "messages.json"
         argv = _compiler_command(model_path, include_paths,
-                                 filename, messages)
+                                 filename, messages, model_only)
         try:
             r = subprocess.run(argv, capture_output=True, text=True,
                                encoding="utf-8")
@@ -987,12 +1041,11 @@ def _stanc_mir(model_path: pathlib.Path, include_paths=(),
                 "2. If it still fails, check whether security or antivirus "
                 f"software on this machine blocked or removed {argv[0]}, "
                 "and allow it.")
-        _warn_compiler_messages(_read_compiler_messages(messages))
-    return r.stdout
+        return r.stdout, _read_compiler_messages(messages)
 
 
 def _subprocess_mir(stan_code: str, include_paths=(),
-                    filename=None) -> str:
+                    filename=None, model_only=False):
     """Compile source in an isolated directory and remove every side effect."""
     import tempfile
     with tempfile.TemporaryDirectory(prefix="stanli-compile-") as tmpdir:
@@ -1001,6 +1054,8 @@ def _subprocess_mir(stan_code: str, include_paths=(),
         # of text-mode files on Windows.
         source.write_bytes(stan_code.encode("utf-8"))
         extra = {} if filename is None else {"filename": filename}
+        if model_only:
+            extra["model_only"] = True
         return (_stanc_mir(source, include_paths, **extra) if include_paths
                 else _stanc_mir(source, **extra))
 
@@ -1060,43 +1115,70 @@ def stan_to_mir(stan_code: str, include_paths=None) -> str:
     return _compile_stan(stan_code, paths)
 
 
-def _compile_stan(stan_code, include_paths, filename=None):
+def _compile_stan(stan_code, include_paths, filename=None, model_only=False,
+                  emit_warnings=True):
+    """Stan source to MIR, raising on a compile error before any warning.
+
+    With ``emit_warnings=False`` it returns ``(mir, messages)`` instead, so
+    that a caller can warn only once its own later steps have succeeded.
+    """
     include_paths = include_paths if "#include" in stan_code else []
-    if not _lib.stanli_has_embedded_stanc():
+    if _lib.stanli_has_embedded_stanc():
+        mir, messages = _embedded_mir(stan_code, include_paths, filename,
+                                      model_only)
+    else:
         extra = {} if filename is None else {"filename": filename}
-        return (_subprocess_mir(stan_code, include_paths, **extra)
-                if include_paths else _subprocess_mir(stan_code, **extra))
+        if model_only:
+            extra["model_only"] = True
+        mir, messages = (_subprocess_mir(stan_code, include_paths, **extra)
+                         if include_paths
+                         else _subprocess_mir(stan_code, **extra))
+    if not emit_warnings:
+        return mir, messages
+    _warn_compiler_messages(messages)
+    return mir
+
+
+def _embedded_mir(stan_code, include_paths, filename, model_only):
+    """(mir, messages) from the compiler linked into the runtime."""
     paths = (ctypes.c_char_p * len(include_paths))(
         *(path.encode("utf-8") for path in include_paths))
-    with _native_output():
-        c = _lib.stanli_compile_stan(
-            stan_code.encode(), None if filename is None else filename.encode(),
-            paths, len(paths))
-    if not c:
-        raise MemoryError("stanli could not allocate a compilation")
+    compile_fn = (_lib.stanli_compile_stan_for_model if model_only
+                  else _lib.stanli_compile_stan)
+    comp = None
     try:
-        _warn_compiler_messages(
-            (_lib.stanli_compilation_message_kind(c, i),
-             _lib.stanli_compilation_message(c, i).decode())
-            for i in range(_lib.stanli_compilation_n_messages(c)))
-        mir = _lib.stanli_compilation_mir(c)
+        # Free the compilation even if delivering its printed output raises.
+        with _native_output():
+            comp = compile_fn(
+                stan_code.encode(),
+                None if filename is None else filename.encode(),
+                paths, len(paths))
+        if not comp:
+            raise MemoryError("stanli could not allocate a compilation")
+        mir = _lib.stanli_compilation_mir(comp)
         if mir is None:
-            raise RuntimeError(_lib.stanli_compilation_error(c).decode())
-        return mir.decode()
+            raise RuntimeError(_lib.stanli_compilation_error(comp).decode())
+        return mir.decode(), [
+            (_lib.stanli_compilation_message_kind(comp, i),
+             _lib.stanli_compilation_message(comp, i).decode())
+            for i in range(_lib.stanli_compilation_n_messages(comp))]
     finally:
-        _lib.stanli_compilation_free(c)
+        if comp:
+            _lib.stanli_compilation_free(comp)
 
 
 def _source_label(stan_file, stan_code):
     return None if stan_code is not None or stan_file is None else os.fspath(stan_file)
 
 
-def _resolve_program(stan_file, stan_code, mir, name, include_paths=None):
+def _resolve_program(stan_file, stan_code, mir, name, include_paths=None,
+                     model_only=False):
     """(mir, name) from whichever form the caller has, compiling if needed."""
     if mir is None:
         label = _source_label(stan_file, stan_code)
         stan_code, paths = _read_stan_source(stan_file, stan_code, include_paths)
-        mir = _compile_stan(stan_code, paths, filename=label)
+        mir = _compile_stan(stan_code, paths, filename=label,
+                            model_only=model_only)
     if name is None:
         name = pathlib.Path(stan_file).stem if stan_file else "stanli_model"
     return mir, name
@@ -1119,7 +1201,8 @@ def bridgestan_data(stan_file=None, stan_code=None, mir=None, data=None,
     text as the data. ``include_paths`` has the same search order as
     ``Model``.
     """
-    mir, name = _resolve_program(stan_file, stan_code, mir, name, include_paths)
+    mir, name = _resolve_program(stan_file, stan_code, mir, name, include_paths,
+                                 model_only=True)
     return _bridgestan_payload(mir, name, _data_to_json(data), None)
 
 
@@ -1916,21 +1999,22 @@ class Model:
             raise TypeError("parallel_blas must be True or False")
         self._parallel_blas = parallel_blas
         self._label = None
+        compiler_messages = []
         if mir is None:
             self._label = _source_label(stan_file, stan_code)
             stan_code, paths = _read_stan_source(stan_file, stan_code, include_paths)
-            if "#include" in stan_code or not _lib.stanli_has_embedded_stanc():
-                mir = _compile_stan(stan_code, paths, self._label)
-        self._source = (mir, stan_code, _data_to_json(data))
+            mir, compiler_messages = _compile_stan(
+                stan_code, paths, self._label, model_only=True,
+                emit_warnings=False)
+        self._source = (mir, _data_to_json(data))
         self._whitening = None
         self._m = None
         self._err_buf = ctypes.create_string_buffer(4096)
         self._lp_buf = ctypes.c_double()
         self._adopt(self._construct(seed, threads_per_chain), seed, threads_per_chain)
-        _warn_compiler_messages(
-            (_lib.stanli_model_compiler_message_kind(self._m, i),
-             _lib.stanli_model_compiler_message(self._m, i).decode())
-            for i in range(_lib.stanli_model_n_compiler_messages(self._m)))
+        # Compiler warnings wait for construction, so that a construction
+        # error is not hidden when warnings are turned into errors.
+        _warn_compiler_messages(compiler_messages)
         note = _lib.stanli_warnings(self._m)
         if note:
             warnings.warn(note.decode(), RuntimeWarning, stacklevel=2)
@@ -1964,7 +2048,7 @@ class Model:
             self._column_shapes(_CONSTRAINED_COLUMNS))
 
     def _construct(self, seed, threads_per_chain, *, show_messages=True):
-        mir, stan_code, data_json = self._source
+        mir, data_json = self._source
         err = ctypes.create_string_buffer(8192)
         opts = _ModelOpts()
         _lib.stanli_model_opts_init(ctypes.byref(opts))
@@ -1976,15 +2060,9 @@ class Model:
         m = None
         try:
             with self._native_call(), _native_output(show_messages):
-                if mir is not None:
-                    m = _lib.stanli_model_new_with_opts(
-                        mir.encode(), data_json.encode(), ctypes.byref(opts),
-                        err, len(err))
-                else:
-                    m = _lib.stanli_model_new_from_stan_named(
-                        stan_code.encode(),
-                        None if self._label is None else self._label.encode(),
-                        data_json.encode(), ctypes.byref(opts), err, len(err))
+                m = _lib.stanli_model_new_with_opts(
+                    mir.encode(), data_json.encode(), ctypes.byref(opts),
+                    err, len(err))
         except BaseException:
             if m:
                 _lib.stanli_model_free(m)
@@ -2034,9 +2112,7 @@ class Model:
         Unconstrained parameter names are ``z.1``, ``z.2``, ... for a
         whitened model.
         """
-        mir, stan_code, data_json = self._source
-        if mir is None:
-            mir = _compile_stan(stan_code, [], self._label)
+        mir, data_json = self._source
         if name is None:
             name = (pathlib.Path(self._label).stem if self._label
                     else "stanli_model")

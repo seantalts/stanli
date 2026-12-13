@@ -33,8 +33,6 @@
 namespace stanli {
 namespace {
 
-constexpr int64_t kStackN = 1024;
-
 // Knuth TwoSum compensated accumulator, matching stdlib_density.hpp:
 // returns the plain sum once any non-finite term appears.
 struct GlmCompensatedSum {
@@ -379,25 +377,12 @@ void bernoulli_logit_glm_fwd(KernelCtx& ctx) {
   const bool d_in_s_alpha =
       need_grad && ((mask & 2u) != 0) && ctx.in[1].len == N && N > 1;
 
-  double eta_stack[kStackN];
-  double d_stack[kStackN];
-  std::vector<double> eta_heap;
-  std::vector<double> d_heap;
-  double* eta_buf = eta_stack;
-  if (N > kStackN) {
-    eta_heap.resize(static_cast<size_t>(N));
-    eta_buf = eta_heap.data();
-  }
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* eta_buf = scratch.alloc<double>(static_cast<size_t>(N));
   double* d_buf = nullptr;
   if (need_grad) {
-    if (d_in_s_alpha) {
-      d_buf = ctx.scratch + ctx.in[0].len;
-    } else if (N <= kStackN) {
-      d_buf = d_stack;
-    } else {
-      d_heap.resize(static_cast<size_t>(N));
-      d_buf = d_heap.data();
-    }
+    d_buf = d_in_s_alpha ? (ctx.scratch + ctx.in[0].len)
+                         : scratch.alloc<double>(static_cast<size_t>(N));
   }
 
   compute_linear_predictor(s, ctx.in[0].data, ctx.in[1].data, ctx.in[1].len,
@@ -496,24 +481,12 @@ void poisson_log_glm_fwd(KernelCtx& ctx) {
   const bool d_in_s_alpha =
       need_grad && ((mask & 2u) != 0) && ctx.in[1].len == N && N > 1;
 
-  alignas(64) double theta_stack[kStackN];
-  alignas(64) double d_stack[kStackN];
-  Eigen::ArrayXd theta_heap, d_heap;
-  double* theta_buf = theta_stack;
-  if (N > kStackN) {
-    theta_heap.resize(N);
-    theta_buf = theta_heap.data();
-  }
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* theta_buf = scratch.alloc<double>(static_cast<size_t>(N));
   double* d_buf = nullptr;
   if (need_grad) {
-    if (d_in_s_alpha) {
-      d_buf = ctx.scratch + ctx.in[0].len;
-    } else if (N <= kStackN) {
-      d_buf = d_stack;
-    } else {
-      d_heap.resize(N);
-      d_buf = d_heap.data();
-    }
+    d_buf = d_in_s_alpha ? (ctx.scratch + ctx.in[0].len)
+                         : scratch.alloc<double>(static_cast<size_t>(N));
   }
 
   compute_linear_predictor(s, ctx.in[0].data, ctx.in[1].data, ctx.in[1].len,
@@ -624,25 +597,12 @@ void neg_binomial_2_log_glm_fwd(KernelCtx& ctx) {
   const bool d_in_s_alpha =
       need_xab_grad && ((mask & 2u) != 0) && ctx.in[1].len == N && N > 1;
 
-  double theta_stack[kStackN];
-  double d_stack[kStackN];
-  std::vector<double> theta_heap;
-  std::vector<double> d_heap;
-  double* theta_buf = theta_stack;
-  if (N > kStackN) {
-    theta_heap.resize(static_cast<size_t>(N));
-    theta_buf = theta_heap.data();
-  }
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* theta_buf = scratch.alloc<double>(static_cast<size_t>(N));
   double* d_buf = nullptr;
   if (need_xab_grad) {
-    if (d_in_s_alpha) {
-      d_buf = ctx.scratch + ctx.in[0].len;
-    } else if (N <= kStackN) {
-      d_buf = d_stack;
-    } else {
-      d_heap.resize(static_cast<size_t>(N));
-      d_buf = d_heap.data();
-    }
+    d_buf = d_in_s_alpha ? (ctx.scratch + ctx.in[0].len)
+                         : scratch.alloc<double>(static_cast<size_t>(N));
   }
 
   compute_linear_predictor(s, ctx.in[0].data, ctx.in[1].data, ctx.in[1].len,
@@ -666,25 +626,11 @@ void neg_binomial_2_log_glm_fwd(KernelCtx& ctx) {
           ? (ctx.scratch + ctx.in[0].len + ctx.in[1].len + ctx.in[2].len)
           : nullptr;
 
-  alignas(64) double lse_term_stack[kStackN];
-  alignas(64) double lph_stack[kStackN];
-  alignas(64) double te_stack[kStackN];
-  Eigen::ArrayXd lse_heap, lph_heap, te_heap;
-  double* lse_term = lse_term_stack;
-  double* lph_buf = lph_stack;
-  double* te_buf = te_stack;
-  if (N > kStackN) {
-    lse_heap.resize(N);
-    lse_term = lse_heap.data();
-    if (!phi_scalar) {
-      lph_heap.resize(N);
-      lph_buf = lph_heap.data();
-    }
-    if (need_grad) {
-      te_heap.resize(N);
-      te_buf = te_heap.data();
-    }
-  }
+  double* lse_term = scratch.alloc<double>(static_cast<size_t>(N));
+  double* lph_buf =
+      !phi_scalar ? scratch.alloc<double>(static_cast<size_t>(N)) : nullptr;
+  double* te_buf =
+      need_grad ? scratch.alloc<double>(static_cast<size_t>(N)) : nullptr;
   if (!phi_scalar) {
     Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(lph_buf, N) =
         Eigen::Map<const Eigen::ArrayXd>(phi_ptr, N).log();

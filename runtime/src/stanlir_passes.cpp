@@ -1061,6 +1061,66 @@ bool match_mul_unit_const(const Module& m, const FnInfo& I, ValueId v,
   return false;
 }
 
+bool loop_idx_in_range(const Module& m, const FnInfo& I, ValueId idx,
+                       int64_t lo1, int64_t hi1);
+
+bool checked_idx_in_range(const Module& m, const FnInfo& I, ValueId idx,
+                          int64_t lo, int64_t hi, int depth = 0) {
+  if (depth > 8 || lo > hi) return false;
+  if (loop_idx_in_range(m, I, idx, lo, hi)) return true;
+  const OpId id = I.def(idx);
+  if (!id.valid()) return false;
+  const Op op = m.op(id);
+  if (op.kind == OpKind::Copy && op.n_in == 1)
+    return checked_idx_in_range(m, I, m.in(op, 0), lo, hi, depth + 1);
+  if (op.kind == OpKind::CheckIndex && op.n_in == 1) {
+    const int64_t extent = (int64_t)op.aux;
+    return extent >= 1 && lo <= 1 && extent <= hi;
+  }
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    const auto bop = (BinaryOp)op.sub;
+    auto int_const = [&](ValueId v, int64_t* out) -> bool {
+      double c = 0.0;
+      if (!const_scalar(m, I, v, &c) || !std::isfinite(c) ||
+          c != std::trunc(c) || std::abs(c) > 1e12)
+        return false;
+      *out = (int64_t)c;
+      return true;
+    };
+    int64_t k = 0;
+    if (bop == BinaryOp::ISub && int_const(m.in(op, 1), &k))
+      return checked_idx_in_range(m, I, m.in(op, 0), lo + k, hi + k, depth + 1);
+    if (bop == BinaryOp::IAdd) {
+      if (int_const(m.in(op, 1), &k))
+        return checked_idx_in_range(m, I, m.in(op, 0), lo - k, hi - k,
+                                    depth + 1);
+      if (int_const(m.in(op, 0), &k))
+        return checked_idx_in_range(m, I, m.in(op, 1), lo - k, hi - k,
+                                    depth + 1);
+    }
+  }
+  return false;
+}
+
+bool extract_idx_in_bounds(const Module& m, const FnInfo& I, const Op& op) {
+  if (op.n_in < 2) return false;
+  const Type& t = m.type(m.in(op, 0));
+  const int64_t lv = t.size();
+  if (lv <= 0) return false;
+  const int count = op.n_in - 1;
+  if (count == 1) {
+    if (t.rank != 1 && len(m, m.in(op, 1)) != 1) return false;
+    return checked_idx_in_range(m, I, m.in(op, 1), 0, lv - 1);
+  }
+  if (count != t.rank) return false;
+  for (int d = 0; d < count; ++d) {
+    const int64_t dim = t.dims[(size_t)d];
+    if (dim <= 0 || !checked_idx_in_range(m, I, m.in(op, 1 + d), 0, dim - 1))
+      return false;
+  }
+  return true;
+}
+
 bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
                            ValueId v, bool is_lower, double bound,
                            bool strict = false, int depth = 0,
@@ -1234,7 +1294,8 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       op.n_in == 1) {
     return rec(m.in(op, 0), is_lower, bound, strict);
   }
-  if ((op.kind == OpKind::Extract && op.n_in >= 2) ||
+  if ((op.kind == OpKind::Extract && op.n_in >= 2 &&
+       extract_idx_in_bounds(m, I, op)) ||
       (op.kind == OpKind::Gather && op.n_in >= 2) ||
       ((op.kind == OpKind::Reshape || op.kind == OpKind::Broadcast ||
         op.kind == OpKind::Copy) &&
@@ -1308,52 +1369,172 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
   return false;
 }
 
-bool cond_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
-                        bool want_true, ValueId x, bool is_lower, double bound,
-                        bool strict = false, int depth = 0) {
+// ---------------------------------------------------------------------------
+// Guard proof goals: bounds (on every non-NaN element), NotNan, Finite,
+// and split-goal second halves (Neq, NotInf).
+
+enum class ValProp : uint8_t { NotNan = 0, Finite = 1 };
+
+bool prove_prop_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                   ValProp prop, int depth = 0);
+
+// A Goal is one fact about x: a bound on every non-NaN element
+// (prove_bound_at), not NaN, finite (prove_prop_at), or one of the two
+// second-half facts (x != bound, x is not Inf) used when two guards combine.
+struct Goal {
+  enum Kind : uint8_t { Bound, NotNan, Finite, Neq, NotInf };
+  Kind kind = NotNan;
+  bool is_lower = false;
+  double bound = 0.0;
+  bool strict = false;
+
+  static Goal of(ValProp p) {
+    Goal g;
+    g.kind = p == ValProp::Finite ? Finite : NotNan;
+    return g;
+  }
+  static Goal make_bound(bool is_lower, double bound, bool strict = false) {
+    Goal g;
+    g.kind = Bound;
+    g.is_lower = is_lower;
+    g.bound = bound;
+    g.strict = strict;
+    return g;
+  }
+  static Goal not_nan() { return Goal{NotNan}; }
+  static Goal not_inf() { return Goal{NotInf}; }
+  static Goal neq(double val) {
+    Goal g;
+    g.kind = Neq;
+    g.bound = val;
+    return g;
+  }
+  ValProp prop() const {
+    return kind == Finite ? ValProp::Finite : ValProp::NotNan;
+  }
+  // Whether the goal is the meet of two weaker facts: a strict bound of the
+  // bound and x != bound, finite of not NaN and not Inf.
+  bool splits() const { return kind == Finite || (kind == Bound && strict); }
+  // The first of the two: the bound without strictness, or not NaN.
+  Goal half() const {
+    Goal h = *this;
+    if (kind == Finite) h.kind = NotNan;
+    h.strict = false;
+    return h;
+  }
+  // The second of the two: x != bound, or x is not Inf.
+  Goal other_half() const { return kind == Bound ? neq(bound) : not_inf(); }
+};
+
+// Matches `fabs(x) == +Inf` (in either operand order).
+bool match_is_inf_cmp(const Module& m, const FnInfo& I, const Op& op,
+                      ValueId* x_out) {
+  if (op.kind != OpKind::Cmp || (CmpOp)op.sub != CmpOp::Eq || op.n_in != 2)
+    return false;
+  for (int side = 0; side < 2; ++side) {
+    const double* cp = const_data(m, I, m.in(op, 1 - side));
+    if (!cp || len(m, m.in(op, 1 - side)) != 1 || !std::isinf(*cp) ||
+        !(*cp > 0.0))
+      continue;
+    const OpId fd = I.def(m.in(op, side));
+    if (!fd.valid()) continue;
+    const Op fop = m.op(fd);
+    if (fop.kind == OpKind::Unary && (UnaryOp)fop.sub == UnaryOp::Fabs &&
+        fop.n_in == 1) {
+      if (x_out) *x_out = m.in(fop, 0);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
+                       bool want_true, ValueId x, const Goal& g,
+                       int depth = 0) {
   if (depth > 8) return false;
+  if (len(m, cond) != 1 || len(m, x) != 1) return false;
+  if (g.kind == Goal::Neq && std::isnan(g.bound)) return false;
   const OpId d = I.def(cond);
   if (!d.valid()) return false;
   const Op op = m.op(d);
+  if (op.kind == OpKind::Copy && op.n_in == 1)
+    return cond_implies_goal(m, I, m.in(op, 0), want_true, x, g, depth + 1);
   if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not &&
       op.n_in == 1)
-    return cond_implies_bound(m, I, m.in(op, 0), !want_true, x, is_lower, bound,
-                              strict, depth + 1);
+    return cond_implies_goal(m, I, m.in(op, 0), !want_true, x, g, depth + 1);
+
+  auto check_conj = [&](ValueId c1, ValueId c2, bool c_want) -> bool {
+    if (cond_implies_goal(m, I, c1, c_want, x, g, depth + 1) ||
+        cond_implies_goal(m, I, c2, c_want, x, g, depth + 1))
+      return true;
+    if (g.splits()) {
+      const Goal half = g.half();
+      const Goal other = g.other_half();
+      if ((cond_implies_goal(m, I, c1, c_want, x, half, depth + 1) &&
+           cond_implies_goal(m, I, c2, c_want, x, other, depth + 1)) ||
+          (cond_implies_goal(m, I, c2, c_want, x, half, depth + 1) &&
+           cond_implies_goal(m, I, c1, c_want, x, other, depth + 1)))
+        return true;
+    }
+    if (g.kind == Goal::Finite) {
+      // Finite lower & upper bounds + !isnan(x) -> finite(x).
+      const Goal lo = Goal::make_bound(true, -1e300);
+      const Goal hi = Goal::make_bound(false, 1e300);
+      if ((cond_implies_goal(m, I, c1, c_want, x, lo, depth + 1) ||
+           cond_implies_goal(m, I, c2, c_want, x, lo, depth + 1)) &&
+          (cond_implies_goal(m, I, c1, c_want, x, hi, depth + 1) ||
+           cond_implies_goal(m, I, c2, c_want, x, hi, depth + 1)) &&
+          (cond_implies_goal(m, I, c1, c_want, x, Goal::not_nan(), depth + 1) ||
+           cond_implies_goal(m, I, c2, c_want, x, Goal::not_nan(), depth + 1)))
+        return true;
+    }
+    return false;
+  };
+
   if (op.kind == OpKind::Binary && op.n_in == 2) {
     const auto bop = (BinaryOp)op.sub;
     if (bop == BinaryOp::Or && !want_true)
-      return cond_implies_bound(m, I, m.in(op, 0), false, x, is_lower, bound,
-                                strict, depth + 1) ||
-             cond_implies_bound(m, I, m.in(op, 1), false, x, is_lower, bound,
-                                strict, depth + 1);
+      return check_conj(m.in(op, 0), m.in(op, 1), false);
     if (bop == BinaryOp::And && want_true)
-      return cond_implies_bound(m, I, m.in(op, 0), true, x, is_lower, bound,
-                                strict, depth + 1) ||
-             cond_implies_bound(m, I, m.in(op, 1), true, x, is_lower, bound,
-                                strict, depth + 1);
+      return check_conj(m.in(op, 0), m.in(op, 1), true);
   }
   if (op.kind == OpKind::Cmp && op.n_in == 2) {
     const ValueId lhs = m.in(op, 0), rhs = m.in(op, 1);
     CmpOp cmp = (CmpOp)op.sub;
+    // Unwrap short-circuit Select + Eq/Ne(0) patterns from stdlib checks.
     if (cmp == CmpOp::Eq || cmp == CmpOp::Ne) {
       const bool is_ne = cmp == CmpOp::Ne;
       const bool eff_true = is_ne ? want_true : !want_true;
+      auto strip_copy = [&](ValueId w) -> ValueId {
+        for (int k = 0; k < 4; ++k) {
+          if (len(m, w) != 1) return ValueId{};
+          const OpId wd = I.def(w);
+          if (!wd.valid()) break;
+          const Op wop = m.op(wd);
+          if (wop.kind != OpKind::Copy || wop.n_in != 1) break;
+          w = m.in(wop, 0);
+        }
+        return len(m, w) == 1 ? w : ValueId{};
+      };
       auto unwrap_i1 = [&](ValueId w) -> ValueId {
-        const OpId wd = I.def(w);
+        const ValueId s = strip_copy(w);
+        if (!s.valid()) return ValueId{};
+        const OpId wd = I.def(s);
         if (!wd.valid()) return ValueId{};
         const Op wop = m.op(wd);
         if (wop.kind == OpKind::Cast && (CastOp)wop.sub == CastOp::ToI32 &&
-            wop.n_in == 1 && m.type(m.in(wop, 0)).elem == Elem::I1)
+            wop.n_in == 1 && len(m, m.in(wop, 0)) == 1 &&
+            m.type(m.in(wop, 0)).elem == Elem::I1)
           return m.in(wop, 0);
         return ValueId{};
       };
       for (int side = 0; side < 2; ++side) {
-        const ValueId val = side == 0 ? lhs : rhs;
+        const ValueId val = strip_copy(side == 0 ? lhs : rhs);
         const ValueId zero = side == 0 ? rhs : lhs;
-        if (!const_all(m, I, zero, 0.0)) continue;
+        if (!val.valid() || len(m, zero) != 1 || !const_all(m, I, zero, 0.0))
+          continue;
         if (const ValueId b = unwrap_i1(val); b.valid()) {
-          if (cond_implies_bound(m, I, b, eff_true, x, is_lower, bound, strict,
-                                 depth + 1))
+          if (cond_implies_goal(m, I, b, eff_true, x, g, depth + 1))
             return true;
           continue;
         }
@@ -1362,77 +1543,112 @@ bool cond_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
         const Op vop = m.op(vd);
         if (vop.kind == OpKind::Select && vop.n_in == 3) {
           const ValueId sc = m.in(vop, 0), st = m.in(vop, 1), sf = m.in(vop, 2);
+          if (len(m, sc) != 1 || len(m, st) != 1 || len(m, sf) != 1) continue;
           // Short-circuit And: Select(c1, Cast<ToI32>(c2), 0)
           if (eff_true && const_all(m, I, sf, 0.0)) {
             if (const ValueId c2 = unwrap_i1(st); c2.valid()) {
-              if (cond_implies_bound(m, I, sc, true, x, is_lower, bound, strict,
-                                     depth + 1) ||
-                  cond_implies_bound(m, I, c2, true, x, is_lower, bound, strict,
-                                     depth + 1))
-                return true;
+              if (check_conj(sc, c2, true)) return true;
             }
           }
           // Short-circuit Or: Select(c1, 1, Cast<ToI32>(c2))
           if (!eff_true && const_all(m, I, st, 1.0)) {
             if (const ValueId c2 = unwrap_i1(sf); c2.valid()) {
-              if (cond_implies_bound(m, I, sc, false, x, is_lower, bound,
-                                     strict, depth + 1) ||
-                  cond_implies_bound(m, I, c2, false, x, is_lower, bound,
-                                     strict, depth + 1))
-                return true;
+              if (check_conj(sc, c2, false)) return true;
             }
           }
         }
       }
     }
-    const double* cp = nullptr;
-    if (lhs == x && len(m, rhs) == 1) {
-      cp = const_data(m, I, rhs);
-    } else if (rhs == x && len(m, lhs) == 1) {
-      cp = const_data(m, I, lhs);
-      switch (cmp) {
-        case CmpOp::Lt:
-          cmp = CmpOp::Gt;
-          break;
-        case CmpOp::Le:
-          cmp = CmpOp::Ge;
-          break;
-        case CmpOp::Gt:
-          cmp = CmpOp::Lt;
-          break;
-        case CmpOp::Ge:
-          cmp = CmpOp::Le;
-          break;
-        default:
-          break;
+    switch (g.kind) {
+      case Goal::Bound: {
+        const double* cp = nullptr;
+        if (lhs == x && len(m, rhs) == 1) {
+          cp = const_data(m, I, rhs);
+        } else if (rhs == x && len(m, lhs) == 1) {
+          cp = const_data(m, I, lhs);
+          switch (cmp) {
+            case CmpOp::Lt:
+              cmp = CmpOp::Gt;
+              break;
+            case CmpOp::Le:
+              cmp = CmpOp::Ge;
+              break;
+            case CmpOp::Gt:
+              cmp = CmpOp::Lt;
+              break;
+            case CmpOp::Ge:
+              cmp = CmpOp::Le;
+              break;
+            default:
+              break;
+          }
+        }
+        if (!cp || std::isnan(*cp)) return false;
+        const double c = *cp;
+        if (g.is_lower) {
+          if (g.strict) {
+            if (want_true)
+              return (cmp == CmpOp::Gt && c >= g.bound) ||
+                     ((cmp == CmpOp::Ge || cmp == CmpOp::Eq) && c > g.bound);
+            return (cmp == CmpOp::Le && c >= g.bound) ||
+                   (cmp == CmpOp::Lt && c > g.bound);
+          }
+          if (want_true)
+            return (cmp == CmpOp::Ge || cmp == CmpOp::Gt || cmp == CmpOp::Eq) &&
+                   c >= g.bound;
+          return (cmp == CmpOp::Lt || cmp == CmpOp::Le) && c >= g.bound;
+        } else {
+          if (g.strict) {
+            if (want_true)
+              return (cmp == CmpOp::Lt && c <= g.bound) ||
+                     ((cmp == CmpOp::Le || cmp == CmpOp::Eq) && c < g.bound);
+            return (cmp == CmpOp::Ge && c <= g.bound) ||
+                   (cmp == CmpOp::Gt && c < g.bound);
+          }
+          if (want_true)
+            return (cmp == CmpOp::Le || cmp == CmpOp::Lt || cmp == CmpOp::Eq) &&
+                   c <= g.bound;
+          return (cmp == CmpOp::Gt || cmp == CmpOp::Ge) && c <= g.bound;
+        }
       }
-    }
-    if (!cp || std::isnan(*cp)) return false;
-    const double c = *cp;
-    if (is_lower) {
-      if (strict) {
-        if (want_true)
-          return (cmp == CmpOp::Gt && c >= bound) ||
-                 ((cmp == CmpOp::Ge || cmp == CmpOp::Eq) && c > bound);
-        return (cmp == CmpOp::Le && c >= bound) ||
-               (cmp == CmpOp::Lt && c > bound);
+      case Goal::Neq: {
+        const bool matches_op =
+            (!want_true && cmp == CmpOp::Eq) || (want_true && cmp == CmpOp::Ne);
+        if (matches_op) {
+          for (int side = 0; side < 2; ++side) {
+            if (m.in(op, side) != x) continue;
+            const double* cp = const_data(m, I, m.in(op, 1 - side));
+            if (cp && len(m, m.in(op, 1 - side)) == 1 && *cp == g.bound)
+              return true;
+          }
+        }
+        return false;
       }
-      if (want_true)
-        return (cmp == CmpOp::Ge || cmp == CmpOp::Gt || cmp == CmpOp::Eq) &&
-               c >= bound;
-      return (cmp == CmpOp::Lt || cmp == CmpOp::Le) && c >= bound;
-    } else {
-      if (strict) {
-        if (want_true)
-          return (cmp == CmpOp::Lt && c <= bound) ||
-                 ((cmp == CmpOp::Le || cmp == CmpOp::Eq) && c < bound);
-        return (cmp == CmpOp::Ge && c <= bound) ||
-               (cmp == CmpOp::Gt && c < bound);
+      case Goal::NotInf: {
+        ValueId ix{};
+        return !want_true && match_is_inf_cmp(m, I, op, &ix) && ix == x;
       }
-      if (want_true)
-        return (cmp == CmpOp::Le || cmp == CmpOp::Lt || cmp == CmpOp::Eq) &&
-               c <= bound;
-      return (cmp == CmpOp::Gt || cmp == CmpOp::Ge) && c <= bound;
+      case Goal::NotNan: {
+        if (lhs == x && rhs == x) {
+          if (cmp == CmpOp::Ne && !want_true) return true;
+          if (cmp == CmpOp::Eq && want_true) return true;
+        }
+        // Any true ordered comparison `x <cmp> c` (with non-NaN c) implies
+        // !isnan(x).
+        if (want_true &&
+            (cmp == CmpOp::Lt || cmp == CmpOp::Le || cmp == CmpOp::Gt ||
+             cmp == CmpOp::Ge || cmp == CmpOp::Eq)) {
+          const double* cp = nullptr;
+          if (lhs == x && len(m, rhs) == 1)
+            cp = const_data(m, I, rhs);
+          else if (rhs == x && len(m, lhs) == 1)
+            cp = const_data(m, I, lhs);
+          if (cp && !std::isnan(*cp)) return true;
+        }
+        return false;
+      }
+      case Goal::Finite:
+        return false;
     }
   }
   return false;
@@ -1466,9 +1682,21 @@ bool loop_idx_in_range(const Module& m, const FnInfo& I, ValueId idx,
   return true;
 }
 
-bool for_or_guard_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
-                                ValueId x, bool is_lower, double bound,
-                                bool strict) {
+bool for_extracts_imply_goal(const Module& m, const FnInfo& I, const Region& r1,
+                             ValueId vec, ValueId iv1, ValueId cond,
+                             bool want_true, const Goal& g) {
+  for (OpId oi : r1.ops) {
+    const Op eop = m.op(oi);
+    if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
+        m.in(eop, 0) == vec && m.in(eop, 1) == iv1 &&
+        cond_implies_goal(m, I, cond, want_true, m.out(eop, 0), g))
+      return true;
+  }
+  return false;
+}
+
+bool for_or_guard_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
+                               ValueId x, const Goal& g) {
   const OpId fd = I.def(cond);
   if (!fd.valid()) return false;
   const Op fop = m.op(fd);
@@ -1499,7 +1727,12 @@ bool for_or_guard_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
 
   // Scalar value checked directly inside Loop 1 (ran at least 1 trip since
   // lo1 <= hi1).
-  if (cond_implies_bound(m, I, bad_i, false, x, is_lower, bound, strict))
+  if (cond_implies_goal(m, I, bad_i, false, x, g)) return true;
+
+  // Whole-vector check: For(0..len(x)-1) checking Extract(x, iv1).
+  const int64_t lx = len(m, x);
+  if (lx >= 1 && lo1 == 0 && hi1 == lx - 1 &&
+      for_extracts_imply_goal(m, I, r1, x, iv1, bad_i, false, g))
     return true;
 
   // Element Extract(vec, idx) where idx is proven to be an integer in
@@ -1510,20 +1743,11 @@ bool for_or_guard_implies_bound(const Module& m, const FnInfo& I, ValueId cond,
   if (xop.kind != OpKind::Extract || xop.n_in != 2) return false;
   const ValueId vec = m.in(xop, 0), idx = m.in(xop, 1);
   if (!loop_idx_in_range(m, I, idx, lo1, hi1)) return false;
-  for (OpId oi : r1.ops) {
-    const Op eop = m.op(oi);
-    if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
-        m.in(eop, 0) == vec && m.in(eop, 1) == iv1 &&
-        cond_implies_bound(m, I, bad_i, false, m.out(eop, 0), is_lower, bound,
-                           strict))
-      return true;
-  }
-  return false;
+  return for_extracts_imply_goal(m, I, r1, vec, iv1, bad_i, false, g);
 }
 
-bool for_reject_guard_implies_bound(const Module& m, const FnInfo& I,
-                                    const Op& fop, ValueId x, bool is_lower,
-                                    double bound, bool strict) {
+bool for_reject_guard_implies_goal(const Module& m, const FnInfo& I,
+                                   const Op& fop, ValueId x, const Goal& g) {
   if (fop.kind != OpKind::For || fop.n_out != 0 || fop.n_regions != 1)
     return false;
   int64_t lo1 = 0, hi1 = -1;
@@ -1535,413 +1759,6 @@ bool for_reject_guard_implies_bound(const Module& m, const FnInfo& I,
   // Collect top-level rejecting If guards in the check loop body.
   // Because StanLIR For loops have no break/continue, every top-level If runs
   // for every iv1 in [lo1, hi1] unless an earlier guard already rejected.
-  bool checked_extract = false;
-  ValueId vec{};
-  bool idx_ok = false;
-  auto init_extract = [&]() {
-    if (checked_extract) return;
-    checked_extract = true;
-    const OpId xd = I.def(x);
-    if (!xd.valid()) return;
-    const Op xop = m.op(xd);
-    if (xop.kind != OpKind::Extract || xop.n_in != 2) return;
-    vec = m.in(xop, 0);
-    idx_ok = loop_idx_in_range(m, I, m.in(xop, 1), lo1, hi1);
-  };
-
-  for (OpId oi : r1.ops) {
-    const Op g = m.op(oi);
-    if (g.kind != OpKind::If || g.n_in != 1 || g.n_regions != 2) continue;
-    const ValueId cond = m.in(g, 0);
-    bool want_true = false;
-    if (region_always_rejects(m, g.region_id(0))) {
-      want_true = false;
-    } else if (region_always_rejects(m, g.region_id(1))) {
-      want_true = true;
-    } else {
-      continue;
-    }
-    if (cond_implies_bound(m, I, cond, want_true, x, is_lower, bound, strict))
-      return true;
-    init_extract();
-    if (!idx_ok) continue;
-    for (OpId eoi : r1.ops) {
-      const Op eop = m.op(eoi);
-      if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
-          m.in(eop, 0) == vec && m.in(eop, 1) == iv1 &&
-          cond_implies_bound(m, I, cond, want_true, m.out(eop, 0), is_lower,
-                             bound, strict))
-        return true;
-    }
-  }
-  return false;
-}
-
-// Returns true only if a Forward CallKernel density site is statically
-// non-empty and guaranteed to execute its Stan Math domain checks rather than
-// early-returning on zero-size or propto-with-no-active-args.
-bool density_kernel_always_checks(const Module& m, const Op& g) {
-  if (g.kind != OpKind::CallKernel ||
-      (KernelCall)g.sub != KernelCall::Forward || g.aux >= m.sites.size())
-    return false;
-  const KernelSite& site = m.sites[g.aux];
-  if (site.dyn_lengths != 0 || site.dyn_extent_in >= 0 || site.out_len <= 0)
-    return false;
-  for (int k = 0; k < site.n_in; ++k) {
-    if (k >= (int)site.in_len.size() || site.in_len[(size_t)k] <= 0)
-      return false;
-  }
-  const DensityMode dm = DensityMode::of(site.variant);
-  if (dm.propto && dm.active == 0) return false;
-  return true;
-}
-
-// Checks whether a dominating Forward CallKernel density op `g` already
-// validated a bound on `x` (either directly as an operand, or via
-// Extract/Gather of that operand).
-bool call_kernel_implies_bound(const Module& m, const FnInfo& I, const Op& g,
-                               ValueId x, bool is_lower, double bound,
-                               bool strict) {
-  if (!density_kernel_always_checks(m, g)) return false;
-  if (!is_lower) return false;
-  auto matches_arg = [&](int k) -> bool {
-    if (k >= g.n_in) return false;
-    const ValueId a = m.in(g, k);
-    if (a == x) return true;
-    const OpId xd = I.def(x);
-    if (xd.valid()) {
-      const Op xop = m.op(xd);
-      if ((xop.kind == OpKind::Extract || xop.kind == OpKind::Gather) &&
-          xop.n_in >= 2 && m.in(xop, 0) == a)
-        return true;
-    }
-    return false;
-  };
-  const bool want_pos = bound <= 0.0;
-  const bool want_nonneg = strict ? bound < 0.0 : bound <= 0.0;
-  switch (m.sites[g.aux].opcode) {
-    case OP_NORMAL_LPDF:
-    case OP_CAUCHY_LPDF:
-      return want_pos && matches_arg(2);
-    case OP_STUDENT_T_LPDF:
-      return want_pos && (matches_arg(1) || matches_arg(3));
-    case OP_EXPONENTIAL_LPDF:
-      return (want_nonneg && matches_arg(0)) || (want_pos && matches_arg(1));
-    case OP_GAMMA_LPDF:
-      // gamma_lpdf runs check_positive_finite on y, alpha, beta.
-      return want_pos && (matches_arg(0) || matches_arg(1) || matches_arg(2));
-    case OP_INV_GAMMA_LPDF:
-      // inv_gamma_lpdf only runs check_not_nan on y (returns -inf for y <= 0);
-      // alpha and beta are check_positive_finite.
-      return want_pos && (matches_arg(1) || matches_arg(2));
-    case OP_LOGNORMAL_LPDF:
-      return (want_nonneg && matches_arg(0)) || (want_pos && matches_arg(2));
-    case OP_BETA_LPDF:
-      return want_pos && (matches_arg(1) || matches_arg(2));
-    default:
-      return false;
-  }
-}
-
-bool cond_implies_neq(const Module& m, const FnInfo& I, ValueId cond,
-                      bool want_true, ValueId x, double val, int depth = 0) {
-  if (depth > 8 || std::isnan(val)) return false;
-  const OpId d = I.def(cond);
-  if (!d.valid()) return false;
-  const Op op = m.op(d);
-  if (op.kind == OpKind::Copy && op.n_in == 1)
-    return cond_implies_neq(m, I, m.in(op, 0), want_true, x, val, depth + 1);
-  if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not &&
-      op.n_in == 1)
-    return cond_implies_neq(m, I, m.in(op, 0), !want_true, x, val, depth + 1);
-  if (op.kind == OpKind::Binary && op.n_in == 2) {
-    const auto bop = (BinaryOp)op.sub;
-    if (bop == BinaryOp::Or && !want_true)
-      return cond_implies_neq(m, I, m.in(op, 0), false, x, val, depth + 1) ||
-             cond_implies_neq(m, I, m.in(op, 1), false, x, val, depth + 1);
-    if (bop == BinaryOp::And && want_true)
-      return cond_implies_neq(m, I, m.in(op, 0), true, x, val, depth + 1) ||
-             cond_implies_neq(m, I, m.in(op, 1), true, x, val, depth + 1);
-  }
-  if (op.kind == OpKind::Cmp && op.n_in == 2) {
-    const CmpOp cmp = (CmpOp)op.sub;
-    const bool matches_op =
-        (!want_true && cmp == CmpOp::Eq) || (want_true && cmp == CmpOp::Ne);
-    if (matches_op) {
-      for (int side = 0; side < 2; ++side) {
-        if (m.in(op, side) != x) continue;
-        const double* cp = const_data(m, I, m.in(op, 1 - side));
-        if (cp && len(m, m.in(op, 1 - side)) == 1 && *cp == val) return true;
-      }
-    }
-  }
-  return false;
-}
-
-// ---------------------------------------------------------------------------
-// Non-NaN and finiteness proofs (orthogonal to non-NaN bound proofs above).
-//
-// `prove_bound_at` proves a bound holds for every non-NaN element of `x`.
-// Folding domain checks (e.g. `x >= 0`, `x != x`, `fabs(x) == +Inf`) also
-// requires knowing whether `x` can be NaN or +/-Inf.
-
-enum class ValProp : uint8_t { NotNan = 0, Finite = 1 };
-
-bool prove_prop_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
-                   ValProp prop, int depth = 0);
-
-// Matches `fabs(x) == +Inf` (in either operand order).
-bool match_is_inf_cmp(const Module& m, const FnInfo& I, const Op& op,
-                      ValueId* x_out) {
-  if (op.kind != OpKind::Cmp || (CmpOp)op.sub != CmpOp::Eq || op.n_in != 2)
-    return false;
-  for (int side = 0; side < 2; ++side) {
-    const double* cp = const_data(m, I, m.in(op, 1 - side));
-    if (!cp || len(m, m.in(op, 1 - side)) != 1 || !std::isinf(*cp) ||
-        !(*cp > 0.0))
-      continue;
-    const OpId fd = I.def(m.in(op, side));
-    if (!fd.valid()) continue;
-    const Op fop = m.op(fd);
-    if (fop.kind == OpKind::Unary && (UnaryOp)fop.sub == UnaryOp::Fabs &&
-        fop.n_in == 1) {
-      if (x_out) *x_out = m.in(fop, 0);
-      return true;
-    }
-  }
-  return false;
-}
-
-bool cond_implies_not_inf(const Module& m, const FnInfo& I, ValueId cond,
-                          bool want_true, ValueId x, int depth = 0) {
-  if (depth > 8) return false;
-  const OpId d = I.def(cond);
-  if (!d.valid()) return false;
-  const Op op = m.op(d);
-  if (op.kind == OpKind::Copy && op.n_in == 1)
-    return cond_implies_not_inf(m, I, m.in(op, 0), want_true, x, depth + 1);
-  if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not &&
-      op.n_in == 1)
-    return cond_implies_not_inf(m, I, m.in(op, 0), !want_true, x, depth + 1);
-  if (op.kind == OpKind::Binary && op.n_in == 2) {
-    const auto bop = (BinaryOp)op.sub;
-    if (bop == BinaryOp::Or && !want_true)
-      return cond_implies_not_inf(m, I, m.in(op, 0), false, x, depth + 1) ||
-             cond_implies_not_inf(m, I, m.in(op, 1), false, x, depth + 1);
-    if (bop == BinaryOp::And && want_true)
-      return cond_implies_not_inf(m, I, m.in(op, 0), true, x, depth + 1) ||
-             cond_implies_not_inf(m, I, m.in(op, 1), true, x, depth + 1);
-  }
-  if (op.kind == OpKind::Cmp && op.n_in == 2) {
-    ValueId ix{};
-    if (!want_true && match_is_inf_cmp(m, I, op, &ix) && ix == x) return true;
-  }
-  return false;
-}
-
-bool cond_implies_prop(const Module& m, const FnInfo& I, ValueId cond,
-                       bool want_true, ValueId x, ValProp prop, int depth = 0) {
-  if (depth > 8) return false;
-  const OpId d = I.def(cond);
-  if (!d.valid()) return false;
-  const Op op = m.op(d);
-  if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not &&
-      op.n_in == 1)
-    return cond_implies_prop(m, I, m.in(op, 0), !want_true, x, prop, depth + 1);
-  if (op.kind == OpKind::Binary && op.n_in == 2) {
-    const auto bop = (BinaryOp)op.sub;
-    const ValueId a = m.in(op, 0), b = m.in(op, 1);
-    if (bop == BinaryOp::Or && !want_true) {
-      if (cond_implies_prop(m, I, a, false, x, prop, depth + 1) ||
-          cond_implies_prop(m, I, b, false, x, prop, depth + 1))
-        return true;
-      if (prop == ValProp::Finite) {
-        // !(is_inf(x) || isnan(x)) or !(!(x > 0) || is_inf(x)) -> finite(x).
-        if ((cond_implies_not_inf(m, I, a, false, x, depth + 1) &&
-             cond_implies_prop(m, I, b, false, x, ValProp::NotNan,
-                               depth + 1)) ||
-            (cond_implies_not_inf(m, I, b, false, x, depth + 1) &&
-             cond_implies_prop(m, I, a, false, x, ValProp::NotNan, depth + 1)))
-          return true;
-      }
-      return false;
-    }
-    if (bop == BinaryOp::And && want_true) {
-      if (cond_implies_prop(m, I, a, true, x, prop, depth + 1) ||
-          cond_implies_prop(m, I, b, true, x, prop, depth + 1))
-        return true;
-      if (prop == ValProp::Finite) {
-        // Finite lower & upper bounds both true -> finite(x).
-        if (cond_implies_bound(m, I, cond, true, x, true, -1e300, false,
-                               depth + 1) &&
-            cond_implies_bound(m, I, cond, true, x, false, 1e300, false,
-                               depth + 1) &&
-            (cond_implies_prop(m, I, a, true, x, ValProp::NotNan, depth + 1) ||
-             cond_implies_prop(m, I, b, true, x, ValProp::NotNan, depth + 1)))
-          return true;
-      }
-      return false;
-    }
-  }
-  if (op.kind == OpKind::Cmp && op.n_in == 2) {
-    const ValueId lhs = m.in(op, 0), rhs = m.in(op, 1);
-    const CmpOp cmp = (CmpOp)op.sub;
-    // Unwrap short-circuit Select + Eq/Ne(0) patterns from stdlib checks.
-    if (cmp == CmpOp::Eq || cmp == CmpOp::Ne) {
-      const bool is_ne = cmp == CmpOp::Ne;
-      const bool eff_true = is_ne ? want_true : !want_true;
-      auto unwrap_i1 = [&](ValueId w) -> ValueId {
-        const OpId wd = I.def(w);
-        if (!wd.valid()) return ValueId{};
-        const Op wop = m.op(wd);
-        if (wop.kind == OpKind::Cast && (CastOp)wop.sub == CastOp::ToI32 &&
-            wop.n_in == 1 && m.type(m.in(wop, 0)).elem == Elem::I1)
-          return m.in(wop, 0);
-        return ValueId{};
-      };
-      for (int side = 0; side < 2; ++side) {
-        const ValueId val = side == 0 ? lhs : rhs;
-        const ValueId zero = side == 0 ? rhs : lhs;
-        if (!const_all(m, I, zero, 0.0)) continue;
-        if (const ValueId b = unwrap_i1(val); b.valid()) {
-          if (cond_implies_prop(m, I, b, eff_true, x, prop, depth + 1))
-            return true;
-          continue;
-        }
-        const OpId vd = I.def(val);
-        if (!vd.valid()) continue;
-        const Op vop = m.op(vd);
-        if (vop.kind == OpKind::Select && vop.n_in == 3) {
-          const ValueId sc = m.in(vop, 0), st = m.in(vop, 1), sf = m.in(vop, 2);
-          // Short-circuit And: Select(c1, Cast<ToI32>(c2), 0)
-          if (eff_true && const_all(m, I, sf, 0.0)) {
-            if (const ValueId c2 = unwrap_i1(st); c2.valid()) {
-              if (cond_implies_prop(m, I, sc, true, x, prop, depth + 1) ||
-                  cond_implies_prop(m, I, c2, true, x, prop, depth + 1))
-                return true;
-              if (prop == ValProp::Finite &&
-                  cond_implies_bound(m, I, cond, want_true, x, true, -1e300,
-                                     false, depth + 1) &&
-                  cond_implies_bound(m, I, cond, want_true, x, false, 1e300,
-                                     false, depth + 1) &&
-                  (cond_implies_prop(m, I, sc, true, x, ValProp::NotNan,
-                                     depth + 1) ||
-                   cond_implies_prop(m, I, c2, true, x, ValProp::NotNan,
-                                     depth + 1)))
-                return true;
-            }
-          }
-          // Short-circuit Or: Select(c1, 1, Cast<ToI32>(c2))
-          if (!eff_true && const_all(m, I, st, 1.0)) {
-            if (const ValueId c2 = unwrap_i1(sf); c2.valid()) {
-              if (cond_implies_prop(m, I, sc, false, x, prop, depth + 1) ||
-                  cond_implies_prop(m, I, c2, false, x, prop, depth + 1))
-                return true;
-              if (prop == ValProp::Finite &&
-                  ((cond_implies_not_inf(m, I, sc, false, x, depth + 1) &&
-                    cond_implies_prop(m, I, c2, false, x, ValProp::NotNan,
-                                      depth + 1)) ||
-                   (cond_implies_not_inf(m, I, c2, false, x, depth + 1) &&
-                    cond_implies_prop(m, I, sc, false, x, ValProp::NotNan,
-                                      depth + 1))))
-                return true;
-            }
-          }
-        }
-      }
-    }
-    if (prop == ValProp::NotNan) {
-      if (lhs == x && rhs == x) {
-        if (cmp == CmpOp::Ne && !want_true) return true;
-        if (cmp == CmpOp::Eq && want_true) return true;
-      }
-      // Any true ordered comparison `x <cmp> c` (with non-NaN c) implies
-      // !isnan(x).
-      if (want_true &&
-          (cmp == CmpOp::Lt || cmp == CmpOp::Le || cmp == CmpOp::Gt ||
-           cmp == CmpOp::Ge || cmp == CmpOp::Eq)) {
-        const double* cp = nullptr;
-        if (lhs == x && len(m, rhs) == 1)
-          cp = const_data(m, I, rhs);
-        else if (rhs == x && len(m, lhs) == 1)
-          cp = const_data(m, I, lhs);
-        if (cp && !std::isnan(*cp)) return true;
-      }
-    }
-  }
-  return false;
-}
-
-bool for_or_guard_implies_prop(const Module& m, const FnInfo& I, ValueId cond,
-                               ValueId x, ValProp prop) {
-  const OpId fd = I.def(cond);
-  if (!fd.valid()) return false;
-  const Op fop = m.op(fd);
-  if (fop.kind != OpKind::For || fop.n_out != 1 || fop.n_in != 3 ||
-      fop.n_regions != 1)
-    return false;
-  int64_t lo1 = 0, hi1 = -1;
-  if (!for_bounds(m, I, fop, &lo1, &hi1) || lo1 > hi1) return false;
-  if (!const_all(m, I, m.in(fop, 2), 0.0)) return false;
-  const Region& r1 = m.region(fop.region_id(0));
-  if (r1.args.size() != 2 || r1.ops.empty()) return false;
-  const ValueId iv1 = r1.args[0], acc = r1.args[1];
-  const Op yop = m.op(r1.ops.back());
-  if (yop.kind != OpKind::Yield || yop.n_in != 1) return false;
-  const OpId ord = I.def(m.in(yop, 0));
-  if (!ord.valid()) return false;
-  const Op orop = m.op(ord);
-  if (orop.kind != OpKind::Binary || (BinaryOp)orop.sub != BinaryOp::Or ||
-      orop.n_in != 2)
-    return false;
-  ValueId bad_i{};
-  if (m.in(orop, 0) == acc)
-    bad_i = m.in(orop, 1);
-  else if (m.in(orop, 1) == acc)
-    bad_i = m.in(orop, 0);
-  else
-    return false;
-
-  if (cond_implies_prop(m, I, bad_i, false, x, prop)) return true;
-
-  // Whole-vector check: For(0..len(x)-1) checking Extract(x, iv1).
-  const int64_t lx = len(m, x);
-  if (lx >= 1 && lo1 == 0 && hi1 == lx - 1) {
-    for (OpId oi : r1.ops) {
-      const Op eop = m.op(oi);
-      if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
-          m.in(eop, 0) == x && m.in(eop, 1) == iv1 &&
-          cond_implies_prop(m, I, bad_i, false, m.out(eop, 0), prop))
-        return true;
-    }
-  }
-
-  const OpId xd = I.def(x);
-  if (!xd.valid()) return false;
-  const Op xop = m.op(xd);
-  if (xop.kind != OpKind::Extract || xop.n_in != 2) return false;
-  const ValueId vec = m.in(xop, 0), idx = m.in(xop, 1);
-  if (!loop_idx_in_range(m, I, idx, lo1, hi1)) return false;
-  for (OpId oi : r1.ops) {
-    const Op eop = m.op(oi);
-    if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
-        m.in(eop, 0) == vec && m.in(eop, 1) == iv1 &&
-        cond_implies_prop(m, I, bad_i, false, m.out(eop, 0), prop))
-      return true;
-  }
-  return false;
-}
-
-bool for_reject_guard_implies_prop(const Module& m, const FnInfo& I,
-                                   const Op& fop, ValueId x, ValProp prop) {
-  if (fop.kind != OpKind::For || fop.n_out != 0 || fop.n_regions != 1)
-    return false;
-  int64_t lo1 = 0, hi1 = -1;
-  if (!for_bounds(m, I, fop, &lo1, &hi1) || lo1 > hi1) return false;
-  const Region& r1 = m.region(fop.region_id(0));
-  if (r1.args.size() != 1 || r1.ops.empty()) return false;
-  const ValueId iv1 = r1.args[0];
-
   const int64_t lx = len(m, x);
   const bool whole_vec = lx >= 1 && lo1 == 0 && hi1 == lx - 1;
   bool checked_extract = false;
@@ -1959,80 +1776,134 @@ bool for_reject_guard_implies_prop(const Module& m, const FnInfo& I,
   };
 
   for (OpId oi : r1.ops) {
-    const Op g = m.op(oi);
-    if (g.kind != OpKind::If || g.n_in != 1 || g.n_regions != 2) continue;
-    const ValueId cond = m.in(g, 0);
+    const Op if_op = m.op(oi);
+    if (if_op.kind != OpKind::If || if_op.n_in != 1 || if_op.n_regions != 2)
+      continue;
+    const ValueId cond = m.in(if_op, 0);
     bool want_true = false;
-    if (region_always_rejects(m, g.region_id(0)))
+    if (region_always_rejects(m, if_op.region_id(0)))
       want_true = false;
-    else if (region_always_rejects(m, g.region_id(1)))
+    else if (region_always_rejects(m, if_op.region_id(1)))
       want_true = true;
     else
       continue;
-    if (cond_implies_prop(m, I, cond, want_true, x, prop)) return true;
-    if (whole_vec) {
-      for (OpId eoi : r1.ops) {
-        const Op eop = m.op(eoi);
-        if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
-            m.in(eop, 0) == x && m.in(eop, 1) == iv1 &&
-            cond_implies_prop(m, I, cond, want_true, m.out(eop, 0), prop))
-          return true;
-      }
-    }
+    if (cond_implies_goal(m, I, cond, want_true, x, g)) return true;
+    if (whole_vec &&
+        for_extracts_imply_goal(m, I, r1, x, iv1, cond, want_true, g))
+      return true;
     init_extract();
     if (!idx_ok) continue;
-    for (OpId eoi : r1.ops) {
-      const Op eop = m.op(eoi);
-      if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
-          m.in(eop, 0) == vec && m.in(eop, 1) == iv1 &&
-          cond_implies_prop(m, I, cond, want_true, m.out(eop, 0), prop))
-        return true;
-    }
+    if (for_extracts_imply_goal(m, I, r1, vec, iv1, cond, want_true, g))
+      return true;
   }
   return false;
 }
 
-bool call_kernel_implies_prop(const Module& m, const FnInfo& I, const Op& g,
-                              ValueId x, ValProp prop) {
-  if (!density_kernel_always_checks(m, g)) return false;
-  auto matches_arg = [&](int k) -> bool {
-    if (k >= g.n_in) return false;
-    const ValueId a = m.in(g, k);
-    if (a == x) return true;
-    const OpId xd = I.def(x);
-    if (xd.valid()) {
-      const Op xop = m.op(xd);
-      if ((xop.kind == OpKind::Extract || xop.kind == OpKind::Gather) &&
-          xop.n_in >= 2 && m.in(xop, 0) == a)
-        return true;
-    }
+// Returns true only if a Forward CallKernel density site is statically
+// non-empty and guaranteed to execute its Stan Math domain checks rather than
+// early-returning on zero-size or propto-with-no-active-args.
+bool density_kernel_always_checks(const Module& m, const Op& g) {
+  if (g.kind != OpKind::CallKernel ||
+      (KernelCall)g.sub != KernelCall::Forward || g.aux >= m.sites.size())
     return false;
-  };
-  const bool want_nn = prop == ValProp::NotNan;
-  switch (m.sites[g.aux].opcode) {
-    case OP_NORMAL_LPDF:
-      // normal_lpdf runs check_not_nan(y), check_finite(mu),
-      // check_positive(sigma) (accepts sigma = +Inf -> NOT Finite!).
-      return (want_nn && (matches_arg(0) || matches_arg(2))) || matches_arg(1);
-    case OP_CAUCHY_LPDF:
-    case OP_LOGNORMAL_LPDF:
-      return (want_nn && matches_arg(0)) || matches_arg(1) || matches_arg(2);
-    case OP_STD_NORMAL_LPDF:
-      return want_nn && matches_arg(0);
-    case OP_STUDENT_T_LPDF:
-      return (want_nn && matches_arg(0)) || matches_arg(1) || matches_arg(2) ||
-             matches_arg(3);
-    case OP_EXPONENTIAL_LPDF:
-      return (want_nn && matches_arg(0)) || matches_arg(1);
-    case OP_UNIFORM_LPDF:
-    case OP_INV_GAMMA_LPDF:
-    case OP_BETA_LPDF:
-      return (want_nn && matches_arg(0)) || matches_arg(1) || matches_arg(2);
-    case OP_GAMMA_LPDF:
-      return matches_arg(0) || matches_arg(1) || matches_arg(2);
-    default:
+  const KernelSite& site = m.sites[g.aux];
+  if (site.dyn_lengths != 0 || site.dyn_extent_in >= 0 || site.out_len <= 0 ||
+      g.n_out < 1 || len(m, m.out(g, 0)) <= 0)
+    return false;
+  for (int k = 0; k < site.n_in; ++k) {
+    if (k >= (int)site.in_len.size() || site.in_len[(size_t)k] <= 0)
       return false;
   }
+  for (int k = 0; k < g.n_in; ++k) {
+    if (len(m, m.in(g, k)) <= 0) return false;
+  }
+  const DensityMode dm = DensityMode::of(site.variant);
+  if (dm.propto && dm.active == 0) return false;
+  return true;
+}
+
+// Checks whether a dominating Forward CallKernel density op `g` already
+// validated `goal` on `x` (either directly as an operand, or via
+// Extract/Gather of that operand).
+bool call_kernel_implies_goal(const Module& m, const FnInfo& I, const Op& g,
+                              ValueId x, const Goal& goal) {
+  if (!density_kernel_always_checks(m, g)) return false;
+  if (goal.kind == Goal::Bound && !goal.is_lower) return false;
+  enum : uint8_t {
+    kNone = 0,
+    kNN = 1 << 0,      // check_not_nan
+    kFin = 1 << 1,     // check_finite (implies kNN)
+    kNonNeg = 1 << 2,  // x >= 0 (non-NaN)
+    kPos = 1 << 3,     // x > 0 (implies kNonNeg)
+  };
+  struct DensityChecks {
+    uint16_t opcode;
+    uint8_t arg[4];
+  };
+  static constexpr DensityChecks kTable[] = {
+      // normal_lpdf: check_not_nan(y), check_finite(mu), check_positive(sigma)
+      // (accepts sigma = +Inf -> NOT kFin!).
+      {OP_NORMAL_LPDF, {kNN, kFin, kNN | kPos, kNone}},
+      {OP_STD_NORMAL_LPDF, {kNN, kNone, kNone, kNone}},
+      {OP_CAUCHY_LPDF, {kNN, kFin, kFin | kPos, kNone}},
+      {OP_LOGNORMAL_LPDF, {kNN | kNonNeg, kFin, kFin | kPos, kNone}},
+      {OP_STUDENT_T_LPDF, {kNN, kFin | kPos, kFin, kFin | kPos}},
+      {OP_EXPONENTIAL_LPDF, {kNN | kNonNeg, kFin | kPos, kNone, kNone}},
+      {OP_UNIFORM_LPDF, {kNN, kFin, kFin, kNone}},
+      // gamma_lpdf runs check_positive_finite on y, alpha, beta.
+      {OP_GAMMA_LPDF, {kFin | kPos, kFin | kPos, kFin | kPos, kNone}},
+      // inv_gamma_lpdf only runs check_not_nan on y (returns -inf for y <= 0);
+      // alpha and beta are check_positive_finite.
+      {OP_INV_GAMMA_LPDF, {kNN, kFin | kPos, kFin | kPos, kNone}},
+      {OP_BETA_LPDF, {kNN, kFin | kPos, kFin | kPos, kNone}},
+  };
+  const uint16_t opc = m.sites[g.aux].opcode;
+  const DensityChecks* entry = nullptr;
+  for (const auto& row : kTable) {
+    if (row.opcode == opc) {
+      entry = &row;
+      break;
+    }
+  }
+  if (!entry) return false;
+  uint8_t need = kNone;
+  switch (goal.kind) {
+    case Goal::NotNan:
+      need = kNN | kFin;
+      break;
+    case Goal::Finite:
+      need = kFin;
+      break;
+    case Goal::Bound: {
+      if (goal.bound <= 0.0) need |= kPos;
+      if (goal.strict ? goal.bound < 0.0 : goal.bound <= 0.0) need |= kNonNeg;
+      if (need == kNone) return false;
+      break;
+    }
+    case Goal::Neq:
+    case Goal::NotInf:
+      return false;
+  }
+  ValueId x_src{};
+  if (const OpId xd = I.def(x); xd.valid()) {
+    const Op xop = m.op(xd);
+    if ((xop.kind == OpKind::Extract || xop.kind == OpKind::Gather) &&
+        xop.n_in >= 2)
+      x_src = m.in(xop, 0);
+  }
+  const DensityMode dm = DensityMode::of(m.sites[g.aux].variant);
+  const int64_t out_len = len(m, m.out(g, 0));
+  const int n = std::min<int>(g.n_in, 4);
+  for (int k = 0; k < n; ++k) {
+    if ((entry->arg[k] & need) == 0) continue;
+    const ValueId a = m.in(g, k);
+    if (dm.elementwise) {
+      const int64_t alen = len(m, a);
+      if (alen != 1 && alen != out_len) continue;
+    }
+    if (a == x || (x_src.valid() && a == x_src)) return true;
+  }
+  return false;
 }
 
 bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
@@ -2054,7 +1925,8 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
     const Elem src = m.type(m.in(op, 0)).elem;
     if (src == Elem::I32 || src == Elem::I1) return true;
   }
-  if ((op.kind == OpKind::Extract && op.n_in >= 2) ||
+  if ((op.kind == OpKind::Extract && op.n_in >= 2 &&
+       extract_idx_in_bounds(m, I, op)) ||
       (op.kind == OpKind::Gather && op.n_in >= 2) ||
       ((op.kind == OpKind::Reshape || op.kind == OpKind::Broadcast ||
         op.kind == OpKind::Copy) &&
@@ -2197,41 +2069,6 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
 // ---------------------------------------------------------------------------
 // Facts at a program point.
 //
-// A Goal is one fact about x: a bound on every non-NaN element
-// (prove_bound_at), not NaN, or finite (prove_prop_at). prove_at proves it
-// from the definition of x (value_satisfies_bound, value_satisfies_prop) or
-// from a guard that dominates `at`: an If whose arm always rejects, the If
-// whose arm holds `at`, a For of rejecting checks, or a density kernel that
-// checks its arguments. Two guards may each prove half of a goal: x >= c
-// from one and x != c from another give x > c, and not NaN and not Inf give
-// finite. The rest of an If condition proves the second half only.
-struct Goal {
-  enum Kind : uint8_t { Bound, NotNan, Finite };
-  Kind kind = NotNan;
-  bool is_lower = false;
-  double bound = 0.0;
-  bool strict = false;
-
-  static Goal of(ValProp p) {
-    Goal g;
-    g.kind = p == ValProp::Finite ? Finite : NotNan;
-    return g;
-  }
-  ValProp prop() const {
-    return kind == Finite ? ValProp::Finite : ValProp::NotNan;
-  }
-  // Whether the goal is the meet of two weaker facts: a strict bound of the
-  // bound and x != bound, finite of not NaN and not Inf.
-  bool splits() const { return kind == Finite || (kind == Bound && strict); }
-  // The first of the two: the bound without strictness, or not NaN.
-  Goal half() const {
-    Goal h = *this;
-    if (kind == Finite) h.kind = NotNan;
-    h.strict = false;
-    return h;
-  }
-};
-
 bool goal_by_value(const Module& m, const FnInfo& I, OpId at, ValueId x,
                    const Goal& g, int depth, OpId hoist_root, OpId hoist_to) {
   if (g.kind == Goal::Bound)
@@ -2243,34 +2080,16 @@ bool goal_by_value(const Module& m, const FnInfo& I, OpId at, ValueId x,
 // Whether `cond` having the value want_true proves g.
 bool goal_by_cond(const Module& m, const FnInfo& I, ValueId cond,
                   bool want_true, ValueId x, const Goal& g) {
-  if (g.kind == Goal::Bound)
-    return cond_implies_bound(m, I, cond, want_true, x, g.is_lower, g.bound,
-                              g.strict) ||
-           (!want_true && for_or_guard_implies_bound(m, I, cond, x, g.is_lower,
-                                                     g.bound, g.strict));
-  return cond_implies_prop(m, I, cond, want_true, x, g.prop()) ||
-         (!want_true && for_or_guard_implies_prop(m, I, cond, x, g.prop()));
-}
-
-// The second half of a goal that splits: x != bound, or x is not Inf.
-bool other_half_by_cond(const Module& m, const FnInfo& I, ValueId cond,
-                        bool want_true, ValueId x, const Goal& g) {
-  if (g.kind == Goal::Bound)
-    return cond_implies_neq(m, I, cond, want_true, x, g.bound);
-  return cond_implies_not_inf(m, I, cond, want_true, x);
+  return cond_implies_goal(m, I, cond, want_true, x, g) ||
+         (!want_true && for_or_guard_implies_goal(m, I, cond, x, g));
 }
 
 // Whether a For of rejecting checks, or a checking kernel call, proves g.
 bool goal_by_op(const Module& m, const FnInfo& I, const Op& guard, ValueId x,
                 const Goal& g) {
-  const bool is_for = guard.kind == OpKind::For;
-  if (g.kind == Goal::Bound)
-    return is_for ? for_reject_guard_implies_bound(m, I, guard, x, g.is_lower,
-                                                   g.bound, g.strict)
-                  : call_kernel_implies_bound(m, I, guard, x, g.is_lower,
-                                              g.bound, g.strict);
-  return is_for ? for_reject_guard_implies_prop(m, I, guard, x, g.prop())
-                : call_kernel_implies_prop(m, I, guard, x, g.prop());
+  return guard.kind == OpKind::For
+             ? for_reject_guard_implies_goal(m, I, guard, x, g)
+             : call_kernel_implies_goal(m, I, guard, x, g);
 }
 
 // With hoist_root and hoist_to, the walk up from `at` continues at hoist_to
@@ -2290,7 +2109,7 @@ bool prove_at(const Module& m, const FnInfo& I, OpId at, ValueId x,
     if (!splits) return false;
     if (!have_half && goal_by_cond(m, I, cond, want_true, x, half))
       have_half = true;
-    if (!have_other && other_half_by_cond(m, I, cond, want_true, x, g))
+    if (!have_other && goal_by_cond(m, I, cond, want_true, x, g.other_half()))
       have_other = true;
     return have_half && have_other;
   };

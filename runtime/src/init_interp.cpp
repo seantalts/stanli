@@ -154,7 +154,7 @@ std::vector<double> InitInterp::eval(
   std::map<std::string, const InitParam*> by_name;
   for (const InitParam& p : params_) by_name[p.name] = &p;
 
-  MirInterp<double>* cur = nullptr;
+  MirInterp* cur = nullptr;
   MirHooks h;
   // FnReadData names a parameter here, never model data. Bare variables a
   // bound refers to come from env() instead, so these never collide.
@@ -250,7 +250,7 @@ std::vector<double> InitInterp::eval(
     return true;
   };
 
-  MirInterp<double> in(funs_, "transform_inits", std::move(h));
+  MirInterp in(funs_, "transform_inits", std::move(h));
   cur = &in;
   in.set_parent_env(base_env_.get());
   in.run(prog_->transform_inits);

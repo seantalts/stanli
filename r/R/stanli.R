@@ -241,14 +241,10 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
   on_compiled <- .cstan_mir_cache$on_compiled
   .cstan_mir_cache$on_compiled <- NULL
   seed_omitted <- is.null(seed)
-  if (!seed_omitted) cstan_integer(seed, "seed", 0)
-  cstan_integer(threads_per_chain, "threads_per_chain")
-  if (!is.logical(allow_interpreter) || length(allow_interpreter) != 1L ||
-      is.na(allow_interpreter))
-    stop("allow_interpreter must be TRUE or FALSE", call. = FALSE)
-  if (!is.logical(parallel_blas) || length(parallel_blas) != 1L ||
-      is.na(parallel_blas))
-    stop("parallel_blas must be TRUE or FALSE", call. = FALSE)
+  if (!seed_omitted) check_integer(seed, "seed", min = 0L)
+  check_integer(threads_per_chain, "threads_per_chain", min = 1L)
+  check_flag(allow_interpreter, "allow_interpreter")
+  check_flag(parallel_blas, "parallel_blas")
   load_runtime()
   source_file <- NULL
   if (is.null(mir)) {
@@ -387,7 +383,7 @@ build_model <- function(mir, data_json, seed,
 # sample_model() or sample_more() is deprecated but still rebuilds the model.
 run_threads <- function(model, threads_per_chain, caller) {
   if (is.null(threads_per_chain)) return(model$threads_per_chain)
-  cstan_integer(threads_per_chain, "threads_per_chain")
+  check_integer(threads_per_chain, "threads_per_chain", min = 1L)
   if (threads_per_chain != model$threads_per_chain)
     warning(warningCondition(paste0(
       "threads_per_chain in ", caller, "() is deprecated. Build the model ",
@@ -403,7 +399,7 @@ run_threads <- function(model, threads_per_chain, caller) {
 # reproducible); an explicit seed is validated without touching .Random.seed.
 resolve_run_seed <- function(seed) {
   if (is.null(seed)) return(sample.int(.Machine$integer.max, 1L))
-  cstan_integer(seed, "seed", 0)
+  check_integer(seed, "seed", min = 0L)
   seed
 }
 
@@ -579,8 +575,7 @@ log_prob_hessian <- function(model, q) {
 parameter_names <- function(model, scalars = FALSE) {
   if (!inherits(model, "stanli_model"))
     stop("model must be a stanli_model", call. = FALSE)
-  if (!is.logical(scalars) || length(scalars) != 1L || is.na(scalars))
-    stop("scalars must be TRUE or FALSE", call. = FALSE)
+  check_flag(scalars, "scalars")
   variables <- runtime_variables(model$ptr, parameters = TRUE)
   if (scalars) variable_columns(variables) else unique(variable_base(names(variables)))
 }
@@ -622,11 +617,8 @@ parameter_names <- function(model, scalars = FALSE) {
 #' @export
 unconstrain <- function(model, values, partial = FALSE, init_radius = 2,
                         seed = NULL, ignore_unknown = FALSE) {
-  if (!is.logical(partial) || length(partial) != 1L || is.na(partial))
-    stop("partial must be TRUE or FALSE", call. = FALSE)
-  if (!is.logical(ignore_unknown) || length(ignore_unknown) != 1L ||
-      is.na(ignore_unknown))
-    stop("ignore_unknown must be TRUE or FALSE", call. = FALSE)
+  check_flag(partial, "partial")
+  check_flag(ignore_unknown, "ignore_unknown")
   if (ignore_unknown) {
     if (!is.list(values))
       stop("ignore_unknown needs values as a list", call. = FALSE)
@@ -712,9 +704,8 @@ tuple_init_value <- function(slots, natural = FALSE) {
 complete_partial_inits <- function(model, values, init_radius, seed,
                                    natural = FALSE) {
   check_start_names(values)
-  if (length(init_radius) != 1L || !is.numeric(init_radius) ||
-      !is.finite(init_radius) || init_radius < 0)
-    stop("init_radius must be finite and nonnegative", call. = FALSE)
+  check_number(init_radius, "init_radius", min = 0,
+               msg = "init_radius must be finite and nonnegative")
   variables <- runtime_variables(model$ptr, parameters = TRUE)
   columns <- variable_columns(variables)
   if (all(variable_base(names(variables)) %in% names(values))) return(values)
@@ -882,23 +873,24 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                          pars = NULL, include = TRUE) {
   threads_per_chain <- run_threads(model, threads_per_chain, "sample_model")
   seed <- resolve_run_seed(seed)
-  check_chain_id(chain_id, chains)
-  chain_id <- as.integer(chain_id)
+  chain_id <- check_chain_id(chain_id, chains)
   opts <- list(
-    seed = as.integer(seed), chains = sampler_integer(chains, "chains"),
-    warmup = sampler_integer(warmup, "warmup"),
-    samples = sampler_integer(samples, "samples"),
-    thin = sampler_integer(thin, "thin"),
-    delta = sampler_number(delta, "delta"),
-    max_depth = sampler_integer(max_depth, "max_depth"),
+    seed = as.integer(seed), chains = check_integer(chains, "chains"),
+    warmup = check_integer(warmup, "warmup"),
+    samples = check_integer(samples, "samples"),
+    thin = check_integer(thin, "thin"),
+    delta = check_number(delta, "delta", finite = FALSE),
+    max_depth = check_integer(max_depth, "max_depth"),
     save_warmup = isTRUE(save_warmup),
-    init_radius = sampler_number(init_radius, "init_radius"))
-  stanfit_flag(fixed_param, "fixed_param")
+    init_radius = check_number(init_radius, "init_radius", finite = FALSE))
+  check_flag(fixed_param, "fixed_param")
   metric <- match.arg(metric)
-  if (!is.null(adapt_engaged)) stanfit_flag(adapt_engaged, "adapt_engaged")
-  stanfit_flag(adapt_metric, "adapt_metric")
-  stanfit_flag(show_messages, "show_messages")
-  check_step_size(step_size)
+  if (!is.null(adapt_engaged)) check_flag(adapt_engaged, "adapt_engaged")
+  check_flag(adapt_metric, "adapt_metric")
+  check_flag(show_messages, "show_messages")
+  if (!is.null(step_size))
+    check_number(step_size, "step_size", min = 0, strict = TRUE,
+                 msg = "step_size must be a single positive finite number")
   if (fixed_param && (metric != "diag_e" || !is.null(inv_metric) ||
                       !is.null(step_size) || isFALSE(adapt_engaged) ||
                       !adapt_metric))
@@ -914,19 +906,12 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
   if (fixed_param && !is.null(pathfinder_init))
     stop("pathfinder_init does not apply with fixed_param = TRUE",
          call. = FALSE)
-  if (length(refresh) != 1L || !is.numeric(refresh) || is.na(refresh) ||
-      !is.finite(refresh) || refresh < 0 || refresh != floor(refresh) ||
-      refresh > .Machine$integer.max)
-    stop("refresh must be a single nonnegative integer", call. = FALSE)
-  refresh <- as.integer(refresh)
-  if (!is.null(init) && !is.null(pathfinder_init))
-    stop("init and pathfinder_init are mutually exclusive", call. = FALSE)
-  if (!is.null(pathfinder_init))
-    pathfinder_init <- .pathfinder_init_options(pathfinder_init)
+  refresh <- check_integer(refresh, "refresh", min = 0L,
+                           msg = "refresh must be a single nonnegative integer")
+  pathfinder_init <- check_pathfinder_init(init, pathfinder_init)
   load_runtime()
   if (is.null(parallel_chains)) parallel_chains <- max(opts$chains, 1L)
-  cstan_integer(parallel_chains, "parallel_chains")
-  parallel_chains <- as.integer(parallel_chains)
+  parallel_chains <- check_integer(parallel_chains, "parallel_chains", min = 1L)
   opts <- c(opts, list(num_threads = parallel_chains, chain_id = chain_id))
   .Call("stanli_r_check_sample_options", opts)
   model <- with_run_seed(model, seed, threads_per_chain)
@@ -936,23 +921,9 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                            init_radius, refresh, chain_id,
                            keep_cols = col_sel$indices,
                            kept_columns = col_sel$columns))
-  if (!is.null(pathfinder_init)) {
-    init <- .Call("stanli_r_pathfinder_inits", model$ptr, as.integer(seed),
-                  as.integer(chains), pathfinder_init, chain_id)
-    algorithm_interrupt(init, "Pathfinder initialization")
-  }
-  init_vec <- numeric(0)
-  if (!is.null(init)) {
-    check_unconstrained_init(init)
-    m <- if (is.matrix(init)) init else
-      matrix(rep(as.double(init), chains), nrow = chains, byrow = TRUE)
-    if (!identical(dim(m), c(as.integer(chains),
-                             as.integer(model$n_unconstrained))))
-      stop("init must be a length-", model$n_unconstrained, " vector or a ",
-           chains, " x ", model$n_unconstrained, " matrix", call. = FALSE)
-    # The C side reads chain-major rows, so transpose before flattening.
-    init_vec <- as.double(t(m))
-  }
+  if (!is.null(pathfinder_init))
+    init <- pathfinder_inits(model, seed, chains, pathfinder_init, chain_id)
+  init_vec <- algorithm_inits(model, init, chains)
   metric_opts <- metric_options(metric, inv_metric, step_size, adapt_engaged,
                                 adapt_metric, as.integer(chains),
                                 model$n_unconstrained)
@@ -982,7 +953,7 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
 # Resolve optional `pars` / `include` column filtering before sampling so
 # dropped columns are never allocated in the returned R draws array.
 select_sample_columns <- function(model, pars, include) {
-  stanfit_flag(include, "include")
+  check_flag(include, "include")
   columns <- model$columns
   if (is.null(pars)) {
     if (!include)
@@ -1082,21 +1053,19 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
   if (!is.list(fit$resume) || length(fit$resume) != fit$chains)
     stop("this fit has no resume record to continue from; fits made by ",
          "earlier stanli versions carry none", call. = FALSE)
-  if (length(refresh) != 1L || !is.numeric(refresh) || is.na(refresh) ||
-      !is.finite(refresh) || refresh < 0 || refresh != floor(refresh) ||
-      refresh > .Machine$integer.max)
-    stop("refresh must be a single nonnegative integer", call. = FALSE)
-  stanfit_flag(show_messages, "show_messages")
+  refresh <- check_integer(refresh, "refresh", min = 0L,
+                           msg = "refresh must be a single nonnegative integer")
+  check_flag(show_messages, "show_messages")
   model <- fit$model
   threads_per_chain <- run_threads(model, threads_per_chain, "sample_more")
   load_runtime()
   if (is.null(parallel_chains)) parallel_chains <- fit$chains
-  cstan_integer(parallel_chains, "parallel_chains")
+  parallel_chains <- check_integer(parallel_chains, "parallel_chains", min = 1L)
   opts <- list(
     seed = as.integer(fit$seed),
     chains = as.integer(fit$chains),
     warmup = 0L,
-    samples = sampler_integer(samples, "samples"),
+    samples = check_integer(samples, "samples"),
     thin = as.integer(fit$thin),
     delta = as.double(fit$delta),
     max_depth = as.integer(fit$max_depth),
@@ -1135,37 +1104,57 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
   out
 }
 
-sampler_integer <- function(x, name) {
-  if (length(x) != 1L || !is.numeric(x) || is.na(x) || !is.finite(x) ||
-      x != floor(x) || abs(x) > .Machine$integer.max)
-    stop(name, " must be an integer", call. = FALSE)
-  as.integer(x)
+check_flag <- function(value, name) {
+  if (!is.logical(value) || length(value) != 1L || is.na(value))
+    stop(name, " must be TRUE or FALSE", call. = FALSE)
+  value
 }
 
-sampler_number <- function(x, name) {
-  if (length(x) != 1L || !is.numeric(x) || is.na(x))
-    stop(name, " must be a number", call. = FALSE)
+check_integer <- function(x, name, min = NULL, max = .Machine$integer.max,
+                          msg = NULL) {
+  lo <- if (is.null(min)) -.Machine$integer.max else min
+  if (length(x) != 1L || !is.numeric(x) || is.logical(x) || is.na(x) ||
+      !is.finite(x) || x != floor(x) || x < lo || x > max) {
+    if (is.null(msg)) {
+      msg <- if (!is.null(min)) {
+        paste0(name, " must be an integer >= ", min)
+      } else {
+        paste0(name, " must be an integer")
+      }
+    }
+    stop(msg, call. = FALSE)
+  }
+  if (max <= .Machine$integer.max) as.integer(x) else as.double(x)
+}
+
+check_number <- function(x, name, min = NULL, max = NULL, strict = FALSE,
+                         finite = TRUE, msg = NULL) {
+  bad <- length(x) != 1L || !is.numeric(x) || is.logical(x) || is.na(x) ||
+    (finite && !is.finite(x)) ||
+    (!is.null(min) && if (strict) x <= min else x < min) ||
+    (!is.null(max) && if (strict) x >= max else x > max)
+  if (bad) {
+    if (is.null(msg)) {
+      msg <- if (!is.null(min) && min == 0 && is.null(max)) {
+        paste0(name, " must be a single ",
+               if (strict) "positive" else "nonnegative", " number")
+      } else {
+        paste0(name, " must be a number")
+      }
+    }
+    stop(msg, call. = FALSE)
+  }
   as.double(x)
 }
 
 check_chain_id <- function(chain_id, chains) {
-  if (length(chain_id) != 1L || !is.numeric(chain_id) || is.na(chain_id) ||
-      !is.finite(chain_id) || chain_id < 1 || chain_id != floor(chain_id) ||
-      (is.numeric(chains) && length(chains) == 1L && is.finite(chains) &&
-       chain_id + chains - 1 > .Machine$integer.max) ||
-      chain_id > .Machine$integer.max)
-    stop("chain_id must be a positive integer, and chain_id + chains - 1 ",
-         "must fit in an integer", call. = FALSE)
-  invisible(NULL)
-}
-
-check_step_size <- function(step_size) {
-  if (is.null(step_size)) return(invisible(NULL))
-  if (!is.numeric(step_size) || length(step_size) != 1L ||
-      !is.finite(step_size) || step_size <= 0)
-    stop("step_size must be a single positive finite number",
-         call. = FALSE)
-  invisible(NULL)
+  msg <- paste("chain_id must be a positive integer, and chain_id + chains - 1",
+               "must fit in an integer")
+  id <- check_integer(chain_id, "chain_id", min = 1L, msg = msg)
+  if (is.numeric(chains) && length(chains) == 1L && is.finite(chains) &&
+      as.double(id) + chains - 1 > .Machine$integer.max)
+    stop(msg, call. = FALSE)
+  id
 }
 
 metric_kinds <- c(unit_e = 0L, diag_e = 1L, dense_e = 2L)
@@ -1241,21 +1230,28 @@ split_inv_metric <- function(flat, metric, chains, n) {
   }
   out <- utils::modifyList(defaults, x)
   for (name in c("num_iterations", "num_elbo_draws", "history_size")) {
-    value <- out[[name]]
-    if (length(value) != 1L || !is.numeric(value) || is.logical(value) ||
-        is.na(value) || !is.finite(value) || value <= 0 ||
-        value != floor(value) || value > .Machine$integer.max)
-      stop("pathfinder_init ", name, " must be a positive integer",
-           call. = FALSE)
-    out[[name]] <- as.integer(value)
+    out[[name]] <- check_integer(
+      out[[name]], name, min = 1L,
+      msg = paste0("pathfinder_init ", name, " must be a positive integer"))
   }
-  radius <- out$init_radius
-  if (length(radius) != 1L || !is.numeric(radius) || is.logical(radius) ||
-      is.na(radius) || !is.finite(radius) || radius < 0)
-    stop("pathfinder_init init_radius must be finite and nonnegative",
-         call. = FALSE)
-  out$init_radius <- as.double(radius)
+  out$init_radius <- check_number(
+    out$init_radius, "init_radius", min = 0,
+    msg = "pathfinder_init init_radius must be finite and nonnegative")
   out
+}
+
+check_pathfinder_init <- function(init, pathfinder_init) {
+  if (is.null(pathfinder_init)) return(NULL)
+  if (!is.null(init))
+    stop("init and pathfinder_init are mutually exclusive", call. = FALSE)
+  .pathfinder_init_options(pathfinder_init)
+}
+
+pathfinder_inits <- function(model, seed, chains, options, chain_id) {
+  init <- .Call("stanli_r_pathfinder_inits", model$ptr, as.integer(seed),
+                as.integer(chains), options, as.integer(chain_id))
+  algorithm_interrupt(init, "Pathfinder initialization")
+  init
 }
 
 #' @export
@@ -1352,9 +1348,9 @@ stanli_diagnose <- function(fit) {
 optimize_model <- function(model, seed = NULL, iter = 2000, init = NULL,
                            init_radius = 2, jacobian = FALSE) {
   seed <- resolve_run_seed(seed)
-  iter <- sampler_integer(iter, "iter")
-  init_radius <- sampler_number(init_radius, "init_radius")
-  jacobian <- stanfit_flag(jacobian, "jacobian")
+  iter <- check_integer(iter, "iter")
+  init_radius <- check_number(init_radius, "init_radius", finite = FALSE)
+  jacobian <- check_flag(jacobian, "jacobian")
   load_runtime()
   model <- with_run_seed(model, seed)
   opts <- list(seed = as.integer(seed), iter = iter, jacobian = jacobian,

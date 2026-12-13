@@ -661,7 +661,7 @@ First decide where the function needs to run.
 **Interpreter only.** A function that appears only in transformed
 data never needs a kernel, because transformed data runs once, in the
 MIR interpreter, and needs no gradient. Add a branch to `eval_fun` in
-[`mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp), or for
+[`mir_interp.cpp`](../runtime/src/mir_interp.cpp), or for
 `_rng` functions to
 [`rng_draw.cpp`](../runtime/src/rng_draw.cpp). Generated quantities
 and solver callbacks (ODE right-hand sides, for example) have no

@@ -12,9 +12,7 @@
 //  - every activity mask of log_inv_logit_diff's two arguments, in every
 //    argument shape (real, vector, row vector, matrix, array, and the
 //    broadcasts of a real);
-//  - the interpreter's bits with the JIT's, on the same prepared program,
-//    and both with MirInterp<var>, which runs the pullback as a
-//    reverse_pass_callback.
+//  - the interpreter's bits with the JIT's, on the same prepared program.
 //
 // ctest runs this file with the interpreter (test_stdlib_custom_vjp) and
 // with every program on the JIT (test_stdlib_custom_vjp_jit), both with
@@ -273,7 +271,7 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
   expect_true("std_normal_lcdf: derivative within 1e-4 of finite differences",
               max_fd <= 1e-4);
 
-  // Values point by point, through MirInterp<double>, against Stan Math,
+  // Values point by point, through MirInterp, against Stan Math,
   // which runs the same operations in the same order (measured: 0 ULP).
   {
     mir::Expr call;
@@ -287,7 +285,7 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
     arg.unsized = {0, mir::UnsizedLeaf::Real};
     call.args = {arg};
     const std::map<std::string, const mir::FunDef*> none;
-    MirInterp<double> interp(none, "std_normal_lcdf values");
+    MirInterp interp(none, "std_normal_lcdf values");
     for (double y : x) {
       DataMap::Entry e;
       e.r = {y};
@@ -296,26 +294,8 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
       max_val_ulp =
           std::max(max_val_ulp, ulps(got, stan::math::std_normal_lcdf(y)));
     }
-    // And through MirInterp<var>: the pullback runs in the reverse pass.
-    uint64_t max_var_ulp = 0;
-    for (size_t k = 0; k < K; ++k) {
-      stan::math::nested_rev_autodiff nested;
-      MirInterp<stan::math::var> rev(none, "std_normal_lcdf gradient");
-      MirVal<stan::math::var> yv;
-      yv.r = {stan::math::var(x[k])};
-      rev.env()["y"] = yv;
-      MirVal<stan::math::var> out = rev.eval(call);
-      stan::math::var scaled = 3.7 * out.r.at(0);
-      scaled.grad();
-      const double g = rev.env().at("y").r[0].adj();
-      max_var_ulp = std::max(max_var_ulp, ulps(g / 3.7, one.grad[k]));
-      near("MirInterp<var> std_normal_lcdf'(" + std::to_string(x[k]) + ")", g,
-           3.7 * one.grad[k], 4e-16 * 4);
-    }
-    std::printf(
-        "std_normal_lcdf: values max %llu ULP from Stan Math; "
-        "MirInterp<var> gradients max %llu ULP from the program's\n",
-        (unsigned long long)max_val_ulp, (unsigned long long)max_var_ulp);
+    std::printf("std_normal_lcdf: values max %llu ULP from Stan Math\n",
+                (unsigned long long)max_val_ulp);
     expect_true("std_normal_lcdf: values within 2 ULP of Stan Math",
                 max_val_ulp <= 2);
   }
@@ -719,8 +699,7 @@ model { for (n in 1:N) target += cl_lpmf(Y[n] | b * x[n], c); }
     parity("log_inv_logit_diff in a data loop", mir, json, q);
   }
 
-  // MirInterp<var>: the vector form's pullback as a reverse_pass_callback,
-  // against the compiled program, with c = 3.7 and both arguments active.
+  // MirInterp: the vector form's values against Stan Math.
   {
     mir::Expr call;
     call.kind = mir::Expr::FunApp;
@@ -734,36 +713,28 @@ model { for (n in 1:N) target += cl_lpmf(Y[n] | b * x[n], c); }
     a.unsized = b.unsized = {0, mir::UnsizedLeaf::Vector};
     call.args = {a, b};
     const std::map<std::string, const mir::FunDef*> none;
-    stan::math::nested_rev_autodiff nested;
-    MirInterp<stan::math::var> rev(none, "log_inv_logit_diff gradient");
-    MirVal<stan::math::var> av, bv;
+    MirInterp interp(none, "log_inv_logit_diff values");
+    DataMap::Entry av, bv;
     av.dims = bv.dims = {6};
-    for (double v : a6) av.r.emplace_back(v);
-    for (double v : b6) bv.r.emplace_back(v);
-    rev.env()["a"] = av;
-    rev.env()["b"] = bv;
-    MirVal<stan::math::var> out = rev.eval(call);
-    stan::math::var sum = 0;
-    for (const stan::math::var& v : out.r) sum += 3.7 * v;
-    sum.grad();
+    av.r = a6;
+    bv.r = b6;
+    interp.env()["a"] = av;
+    interp.env()["b"] = bv;
+    DataMap::Entry out = interp.eval(call);
     for (size_t k = 0; k < 6; ++k) {
-      near("MirInterp<var> log_inv_logit_diff d/da",
-           rev.env().at("a").r[k].adj(), 3.7 * lild_da(a6[k], b6[k]), 1e-14);
-      near("MirInterp<var> log_inv_logit_diff d/db",
-           rev.env().at("b").r[k].adj(), 3.7 * lild_db(a6[k], b6[k]), 1e-14);
-      near("MirInterp<var> log_inv_logit_diff value", out.r[k].val(),
+      near("MirInterp log_inv_logit_diff value", out.r[k],
            stan::math::log_inv_logit_diff(a6[k], b6[k]), 1e-14);
     }
   }
 }
 
-// ---------------------------------------------------------------- user @vjp in
-// MirInterp<var>
+// ---------------------------------------------------------------- user @vjp
 
-// A user function with @vjp, called from another user function, in
-// MirInterp<var> (udf_vjp) and in the compiled program. Each pullback is 3
-// times the true derivative, so a gradient that matches shows that the
-// pullback ran. k takes an int actual for a real formal; p returns a tuple.
+// A user function with @vjp, called from another user function, evaluated for
+// values in MirInterp and for gradients in the compiled StanLIR program. Each
+// pullback is 3 times the true derivative, so a gradient that matches shows
+// that the pullback ran. k takes an int actual for a real formal; p returns a
+// tuple.
 void user_vjp_in_mir_interp() {
   const std::string src = R"(
 functions {
@@ -800,16 +771,11 @@ model { target += caller(theta); }
     const double g = 3 * 2 + 3 * 2 * t + 3 * (2 * t + std::cos(t));
     const std::string at = "user @vjp at " + std::to_string(t);
     {
-      stan::math::nested_rev_autodiff nested;
-      MirInterp<stan::math::var> rev(funs, "user @vjp");
-      MirVal<stan::math::var> tv;
-      tv.r = {stan::math::var(t)};
-      const std::vector<bool> active{true};
-      MirVal<stan::math::var> out = rev.call(*caller, {tv}, &active);
-      stan::math::var y = out.r.at(0);
-      y.grad();
-      near(at + ": MirInterp<var> value", y.val(), lp, 1e-15);
-      near(at + ": MirInterp<var> gradient", tv.r[0].adj(), g, 1e-15);
+      MirInterp interp(funs, "user @vjp");
+      DataMap::Entry tv;
+      tv.r = {t};
+      DataMap::Entry out = interp.call(*caller, {tv});
+      near(at + ": MirInterp value", out.r.at(0), lp, 1e-15);
     }
     const Run r = run(mir, "{}", {t});
     near(at + ": program value", r.lp, lp, 1e-15);

@@ -29,6 +29,10 @@ EXPORTS
   stanli_string_free
   stanli_capture_messages
   stanli_take_messages
+  stanli_message_queue_new
+  stanli_message_queue_free
+  stanli_message_queue_take
+  stanli_set_thread_message_queue
   stanli_function_new_from_stan
   stanli_function_new_from_mir
   stanli_function_free

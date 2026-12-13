@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 import pathlib
 import re
 from typing import Dict, Mapping, Optional, Tuple
@@ -27,6 +28,8 @@ CASE_FIELDS = frozenset({
     "numeric_policy",
     "divergent_points",
     "expected_refusal",
+    "propto_value_offset",
+    "propto_value_offset_reason",
 })
 
 
@@ -50,6 +53,8 @@ class ConstructCase:
     divergent_points: Mapping[int, str] = dataclasses.field(
         default_factory=dict)
     expected_refusal: Optional[str] = None
+    propto_value_offset: Optional[float] = None
+    propto_value_offset_reason: Optional[str] = None
 
     @property
     def case_id(self) -> str:
@@ -84,6 +89,8 @@ class ConstructCase:
             "divergent_points": {str(index): cause for index, cause
                                  in sorted(self.divergent_points.items())},
             "expected_refusal": self.expected_refusal,
+            "propto_value_offset": self.propto_value_offset,
+            "propto_value_offset_reason": self.propto_value_offset_reason,
             "source_sha256": self.source_sha256,
             "data_sha256": self.data_sha256,
         }
@@ -263,6 +270,50 @@ def load_construct_catalog(path: pathlib.Path,
             raise CatalogError(
                 f"construct case {case_id}: divergent_points requires a "
                 "numeric or write_array gate")
+        raw_offset = row.get("propto_value_offset")
+        propto_value_offset: Optional[float] = None
+        if raw_offset is not None:
+            if isinstance(raw_offset, bool) or not isinstance(
+                    raw_offset, (int, float)):
+                raise CatalogError(
+                    f"construct case {case_id}: propto_value_offset must be "
+                    "a finite nonzero number")
+            try:
+                propto_value_offset = float(raw_offset)
+            except OverflowError as exc:
+                raise CatalogError(
+                    f"construct case {case_id}: propto_value_offset must be "
+                    "a finite nonzero number") from exc
+            if (not math.isfinite(propto_value_offset)
+                    or propto_value_offset == 0.0):
+                raise CatalogError(
+                    f"construct case {case_id}: propto_value_offset must be "
+                    "a finite nonzero number")
+            if gate not in {"numeric", "write_array"} or not expected_accept:
+                raise CatalogError(
+                    f"construct case {case_id}: propto_value_offset requires "
+                    "an accepted numeric or write_array gate")
+            if divergent:
+                raise CatalogError(
+                    f"construct case {case_id}: propto_value_offset cannot "
+                    "be combined with divergent_points")
+        raw_offset_reason = row.get("propto_value_offset_reason")
+        if raw_offset_reason is not None and not isinstance(
+                raw_offset_reason, str):
+            raise CatalogError(
+                f"construct case {case_id}: propto_value_offset_reason must "
+                "be a non-empty string")
+        propto_value_offset_reason = (raw_offset_reason.strip()
+                                      if raw_offset_reason is not None
+                                      else None)
+        if propto_value_offset is not None and not propto_value_offset_reason:
+            raise CatalogError(
+                f"construct case {case_id}: propto_value_offset requires "
+                "propto_value_offset_reason")
+        if propto_value_offset is None and propto_value_offset_reason is not None:
+            raise CatalogError(
+                f"construct case {case_id}: propto_value_offset_reason "
+                "requires propto_value_offset")
         expected_refusal = (str(row["expected_refusal"]).strip()
                             if row.get("expected_refusal") is not None else None)
         if expected_refusal == "":
@@ -308,7 +359,8 @@ def load_construct_catalog(path: pathlib.Path,
         cases.append(ConstructCase(
             case_id, category, description, source_path, data_path, gate,
             expected_accept, phase, exception, points, profile, census_reason,
-            numeric_policy, source_sha, data_sha, divergent, expected_refusal))
+            numeric_policy, source_sha, data_sha, divergent, expected_refusal,
+            propto_value_offset, propto_value_offset_reason))
     ids = [case.id for case in cases]
     duplicates = sorted(case_id for case_id in set(ids)
                         if ids.count(case_id) > 1)

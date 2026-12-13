@@ -6,7 +6,24 @@
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
+#include <new>
 #include <utility>
+
+void stanli_message_queue::append(const std::string& text) {
+  std::lock_guard<std::mutex> lock(mu_);
+  text_.append(text);
+  text_ += '\n';
+  pending_.store(true, std::memory_order_release);
+}
+
+std::string stanli_message_queue::take() {
+  if (!pending_.load(std::memory_order_acquire)) return {};
+  std::lock_guard<std::mutex> lock(mu_);
+  std::string out;
+  out.swap(text_);
+  pending_.store(false, std::memory_order_relaxed);
+  return out;
+}
 
 namespace stanli {
 
@@ -37,6 +54,18 @@ std::atomic<bool>& captured_pending() {
   return pending;
 }
 
+// Raw pointer + unbounded POD linked-list prev stack (trivially destructible:
+// zero thread_local destructor, safe on MinGW/Windows TLS, and zero shared
+// state across threads). Callers ensure the pointed-to MessageQueue outlives
+// any thread scope that installs it.
+struct PrevQueueNode {
+  MessageQueue* key;
+  MessageQueue* val;
+  PrevQueueNode* next;
+};
+thread_local MessageQueue* t_message_queue = nullptr;
+thread_local PrevQueueNode* t_prev_head = nullptr;
+
 // Never destroyed: a JIT worker thread may print while the process exits.
 std::mutex& diagnostic_mutex() {
   static std::mutex* m = new std::mutex();
@@ -55,7 +84,64 @@ void set_message_sink(MessageSink s) {
   current_sink() = std::move(s);
 }
 
+MessageQueue* current_thread_message_queue() noexcept {
+  return t_message_queue;
+}
+
+MessageQueue* swap_thread_message_queue_raw(MessageQueue* q) noexcept {
+  MessageQueue* prev = t_message_queue;
+  t_message_queue = q;
+  return prev;
+}
+
+MessageQueue* set_thread_message_queue(MessageQueue* q) noexcept {
+  MessageQueue* prev = t_message_queue;
+  if (q == prev) return prev;
+  if (t_prev_head != nullptr && t_prev_head->key == prev &&
+      t_prev_head->val == q) {
+    PrevQueueNode* done = t_prev_head;
+    t_prev_head = done->next;
+    delete done;
+  } else {
+    if (auto* node = new (std::nothrow) PrevQueueNode{q, prev, t_prev_head})
+      t_prev_head = node;
+  }
+  t_message_queue = q;
+  return prev;
+}
+
+void detach_thread_message_queue(MessageQueue* q) noexcept {
+  if (q == nullptr) return;
+  if (t_message_queue == q) {
+    MessageQueue* restore = nullptr;
+    if (t_prev_head != nullptr && t_prev_head->key == q) {
+      PrevQueueNode* done = t_prev_head;
+      restore = done->val;
+      t_prev_head = done->next;
+      delete done;
+    }
+    t_message_queue = restore;
+  }
+  // Unlink any stale node referencing q so freed pointers are never restored
+  // if a queue is freed out-of-order or after a permanent uninstall.
+  PrevQueueNode** cur = &t_prev_head;
+  while (*cur != nullptr) {
+    if ((*cur)->key == q || ((*cur)->key == nullptr && (*cur)->val == q)) {
+      PrevQueueNode* dead = *cur;
+      *cur = dead->next;
+      delete dead;
+    } else {
+      if ((*cur)->val == q) (*cur)->val = nullptr;
+      cur = &(*cur)->next;
+    }
+  }
+}
+
 void emit_message(const std::string& text) {
+  if (MessageQueue* q = t_message_queue) {
+    q->append(text);
+    return;
+  }
   std::lock_guard<std::mutex> lock(sink_mutex());
   if (current_sink()) {
     current_sink()(text.data(), text.size());

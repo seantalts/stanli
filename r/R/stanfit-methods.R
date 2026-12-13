@@ -65,17 +65,11 @@ stanfit_upars <- function(model, upars) {
   as.double(upars)
 }
 
-stanfit_flag <- function(value, name) {
-  if (!is.logical(value) || length(value) != 1L || is.na(value))
-    stop(name, " must be TRUE or FALSE", call. = FALSE)
-  value
-}
-
 # RStan's public density contract is propto=true with a Jacobian by default.
 # The runtime's BridgeStan adapter makes the same restriction (see
 # runtime/src/bridgestan_abi.cpp). Never ignore an unsupported density flag.
 stanfit_density_model <- function(object, adjust_transform) {
-  if (!stanfit_flag(adjust_transform, "adjust_transform"))
+  if (!check_flag(adjust_transform, "adjust_transform"))
     stop("adjust_transform = FALSE is unsupported: stanli's compiled graph ",
          "includes the parameter-transform Jacobian", call. = FALSE)
   model <- stanfit_live_model(object)
@@ -89,7 +83,7 @@ stanfit_density_model <- function(object, adjust_transform) {
 stanfit_log_prob <- function(object, upars, adjust_transform = TRUE, gradient = FALSE) {
   model <- stanfit_density_model(object, adjust_transform)
   q <- stanfit_upars(model, upars)
-  if (!stanfit_flag(gradient, "gradient"))
+  if (!check_flag(gradient, "gradient"))
     return(.Call("stanli_r_log_prob", model$ptr, q))
   evaluated <- log_prob_grad(model, q)
   structure(evaluated$lp, gradient = evaluated$grad)

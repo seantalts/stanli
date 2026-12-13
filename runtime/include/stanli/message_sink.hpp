@@ -21,11 +21,38 @@
 #ifndef STANLI_MESSAGE_SINK_HPP
 #define STANLI_MESSAGE_SINK_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <functional>
+#include <mutex>
 #include <string>
 
+// Thread-safe message buffer used by thread-scoped message capture (C API
+// stanli_message_queue). Owned by the calling scope; installed on the current
+// thread via set_thread_message_queue() / ScopedThreadMessageQueue.
+// Synchronous worker threads (multi-chain sampling, ParForTeam for reduce_sum
+// and parallel loops, large-stack trampoline, LowerWorker) inherit the
+// caller's pointer via ScopedThreadMessageQueue.
+// Defined in the global namespace as struct stanli_message_queue so the C ABI
+// and C++ runtime share one concrete type with no downcasting.
+struct stanli_message_queue {
+ public:
+  stanli_message_queue() = default;
+  stanli_message_queue(const stanli_message_queue&) = delete;
+  stanli_message_queue& operator=(const stanli_message_queue&) = delete;
+
+  void append(const std::string& text);
+  std::string take();
+
+ private:
+  std::mutex mu_;
+  std::string text_;
+  std::atomic<bool> pending_{false};
+};
+
 namespace stanli {
+
+using MessageQueue = ::stanli_message_queue;
 
 // text is NOT null-terminated and carries no trailing newline: a sink
 // writing to a stream adds one, a sink collecting lines does not have to
@@ -45,6 +72,35 @@ void emit_message(const std::string& text);
 // the order it was emitted. An installed sink still takes precedence.
 void set_message_capture(bool on);
 std::string take_captured_messages();
+
+// Returns the queue installed on the current thread, or nullptr.
+MessageQueue* current_thread_message_queue() noexcept;
+
+// Installs q on the current thread and returns the previously installed queue.
+// Pass nullptr to uninstall.
+MessageQueue* set_thread_message_queue(MessageQueue* q) noexcept;
+
+// Raw thread-local pointer swap without prev-link tracking, used by C++ RAII
+// ScopedThreadMessageQueue (whose destructor unconditionally restores prev_).
+MessageQueue* swap_thread_message_queue_raw(MessageQueue* q) noexcept;
+
+// If q is currently installed on the current thread, restores the queue that
+// was active immediately before q was installed on this thread (or nullptr).
+void detach_thread_message_queue(MessageQueue* q) noexcept;
+
+// RAII guard that installs q on the current thread and restores the previous
+// queue on scope exit.
+class ScopedThreadMessageQueue {
+ public:
+  explicit ScopedThreadMessageQueue(MessageQueue* q) noexcept
+      : prev_(swap_thread_message_queue_raw(q)) {}
+  ~ScopedThreadMessageQueue() { swap_thread_message_queue_raw(prev_); }
+  ScopedThreadMessageQueue(const ScopedThreadMessageQueue&) = delete;
+  ScopedThreadMessageQueue& operator=(const ScopedThreadMessageQueue&) = delete;
+
+ private:
+  MessageQueue* prev_;
+};
 
 // Install a sink for emit_diagnostic, or pass nullptr to restore the
 // stderr default.

@@ -49,8 +49,9 @@ as_cstanfit <- function(x) {
   if (!all(required %in% names(x)))
     stop("fit lacks sampling metadata; sample with the current Stanli version", call. = FALSE)
   for (name in c("warmup", "samples", "thin", "chains", "warmup_draws"))
-    cstan_integer(x[[name]], name, if (name %in% c("warmup", "warmup_draws")) 0 else 1)
-  stanfit_flag(x$save_warmup, "save_warmup")
+    check_integer(x[[name]], name,
+                  min = if (name %in% c("warmup", "warmup_draws")) 0L else 1L)
+  check_flag(x$save_warmup, "save_warmup")
   warmup <- if (x$save_warmup) ceiling(x$warmup / x$thin) else 0L
   dims <- c(warmup + ceiling(x$samples / x$thin), x$chains, length(x$columns))
   diagnostics <- cstan_diagnostic_names(x)
@@ -140,7 +141,7 @@ cstan_metadata <- function(x) {
 }
 
 cstan_inv_metric <- function(x, matrix = TRUE) {
-  stanfit_flag(matrix, "matrix")
+  check_flag(matrix, "matrix")
   if (identical(x$sampler_backend, "nutpie"))
     stop("a fit from sample_nutpie() has no Stan inverse metric: nutpie's ",
          "mass matrix is not one another run can start from", call. = FALSE)
@@ -174,14 +175,14 @@ cstan_time <- function(x) {
 }
 
 cstan_loo <- function(x, variables = "log_lik", r_eff = TRUE, moment_match = FALSE, ...) {
-  stanfit_flag(moment_match, "moment_match")
+  check_flag(moment_match, "moment_match")
   if (moment_match) stop("moment matching is not supported by as_cstanfit()", call. = FALSE)
   if (!requireNamespace("loo", quietly = TRUE)) stop("LOO needs the loo package", call. = FALSE)
   if (!is.character(variables) || length(variables) != 1L || is.na(variables))
     stop("variables must be one log-likelihood variable", call. = FALSE)
   ll <- cstan_draws(x, variables)
   if (is.logical(r_eff)) {
-    stanfit_flag(r_eff, "r_eff")
+    check_flag(r_eff, "r_eff")
     r_eff <- if (r_eff) {
       # Scaling cancels in relative efficiency and prevents exp underflow.
       likelihood <- exp(sweep(ll, 3L, apply(ll, 3L, max), "-"))
@@ -193,7 +194,7 @@ cstan_loo <- function(x, variables = "log_lik", r_eff = TRUE, moment_match = FAL
 }
 
 cstan_rows <- function(x, inc_warmup) {
-  stanfit_flag(inc_warmup, "inc_warmup")
+  check_flag(inc_warmup, "inc_warmup")
   if (inc_warmup && !x$save_warmup)
     stop("warmup draws were not saved; sample with save_warmup = TRUE", call. = FALSE)
   post_warmup_rows(x, inc_warmup)
@@ -209,12 +210,6 @@ cstan_format <- function(arr, format) {
   getExportedValue("posterior", paste0("as_", format))(arr)
 }
 
-cstan_integer <- function(x, name, minimum = 1) {
-  if (length(x) != 1L || !is.numeric(x) || !is.finite(x) ||
-      x < minimum || x != floor(x) || x > .Machine$integer.max)
-    stop(name, " must be an integer >= ", minimum, call. = FALSE)
-}
-
 #' @rdname as_cstanfit
 #' @param object A `stanli_cstanfit`.
 #' @param variables Variables to summarize.
@@ -228,7 +223,7 @@ summary.stanli_cstanfit <- function(object, variables = NULL, ...) {
 #' @param n Maximum number of summary rows to print (default 10).
 #' @export
 print.stanli_cstanfit <- function(x, variables = NULL, n = 10L, ...) {
-  cstan_integer(n, "n")
+  check_integer(n, "n", min = 1L)
   cat("Stanli fit with", x$num_chains(), "chains\n")
   if (!requireNamespace("posterior", quietly = TRUE)) {
     cat("Install posterior for a draw summary.\n")

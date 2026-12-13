@@ -11,6 +11,7 @@
 #endif
 #include <stanli/container_shape.hpp>
 #include <stanli/mir_decode.hpp>
+#include <stanli/execution_report.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -584,8 +585,8 @@ int stanli_function_call(const stanli_function* function,
 
     if (selected->results.size() > 1) {
       // A function returning a tuple: one result per leaf, depth first.
-      stanli::MirInterp<double> interpreter(
-          function->functions, "function " + function->requested_name);
+      stanli::MirInterp interpreter(function->functions,
+                                    "function " + function->requested_name);
       if (function->report_execution)
         stanli::report_execution_function(selected->name, false,
                                           "a function returning a tuple", 0);
@@ -616,8 +617,8 @@ int stanli_function_call(const stanli_function* function,
       // Execution errors propagate. Never repeat effects through a fallback.
       result = run_function(*plan, values);
     } else {
-      stanli::MirInterp<double> interpreter(
-          function->functions, "function " + function->requested_name);
+      stanli::MirInterp interpreter(function->functions,
+                                    "function " + function->requested_name);
       result = interpreter.call(*selected, values);
     }
     if (function->real_returns.count(selected)) {

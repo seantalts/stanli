@@ -25,7 +25,7 @@ using namespace stanli;
 // dispatches through the registry's own bridge now, so this harness
 // lives with the test that needs a registry-independent baseline.
 template <typename T>
-void call_kernel(uint16_t opcode, uint8_t variant, uint8_t input_adjoint_mask,
+void call_kernel(uint16_t opcode, uint8_t variant, uint8_t /*unused_mask*/,
                  std::vector<int> idata,
                  const std::vector<const std::vector<T>*>& in,
                  std::vector<T>& out) {
@@ -36,7 +36,6 @@ void call_kernel(uint16_t opcode, uint8_t variant, uint8_t input_adjoint_mask,
   KernelCall call;
   call.opcode = opcode;
   call.variant = variant;
-  call.input_adjoint_mask = input_adjoint_mask;
   call.n_in = (int8_t)in.size();
   int32_t total = 0;
   for (size_t k = 0; k < in.size(); ++k) {
@@ -63,11 +62,7 @@ void call_kernel(uint16_t opcode, uint8_t variant, uint8_t input_adjoint_mask,
     for (size_t i = 0; i < in[k]->size(); ++i)
       reg[(size_t)(call.in[k] + i)] = (*in[k])[i];
 
-  if constexpr (std::is_same_v<T, double>) {
-    run_call(call, reg.data(), nullptr);
-  } else {
-    run_call_var(call, reg.data());
-  }
+  run_call(call, reg.data(), nullptr);
   for (int i = 0; i < call.out_len; ++i)
     out[(size_t)i] = reg[(size_t)(call.out + i)];
 }
@@ -80,7 +75,7 @@ using stanli::mir::Stmt;
 int failures = 0;
 
 template <typename T>
-using Val = typename MirInterp<T>::Value;
+using Val = MirInterp::Value;
 
 // One test argument: a real/int scalar, vector or (with explicit dims) matrix.
 struct Arg {
@@ -187,47 +182,9 @@ void check(const std::string& name, std::vector<Arg> args, Expected expected) {
     std::vector<Val<double>> vals;
     for (auto& a : args) vals.push_back(to_val<double>(a));
     Val<double> ref = expected(vals);
-    MirInterp<double> interp(defs, name + " double");
+    MirInterp interp(defs, name + " double");
     auto out = interp.call(f, vals);
-    expect_close(name + " MIR<double>", sum_r(out.r), sum_r(ref.r));
-  }
-  // Two independent nested scopes: grad() sweeps every vari created since
-  // the scope began, so a leftover ref vari still on a shared stack would
-  // get re-chained (and its adjoint re-accumulated) by the second grad().
-  double ref_val;
-  std::vector<std::vector<double>> ref_grad(args.size());
-  {
-    stan::math::nested_rev_autodiff nested;
-    std::vector<Val<stan::math::var>> ref_vals;
-    for (auto& a : args) ref_vals.push_back(to_val<stan::math::var>(a));
-    Val<stan::math::var> ref = expected(ref_vals);
-    stan::math::var ref_sum = 0;
-    for (auto& x : ref.r) ref_sum += x;
-    stan::math::grad(ref_sum.vi_);
-    ref_val = ref_sum.val();
-    for (size_t k = 0; k < args.size(); ++k) {
-      ref_grad[k].resize(args[k].vals.size());
-      for (size_t i = 0; i < args[k].vals.size(); ++i)
-        ref_grad[k][i] = ref_vals[k].r[i].adj();
-    }
-  }
-  {
-    stan::math::nested_rev_autodiff nested;
-    std::vector<Val<stan::math::var>> mir_vals;
-    for (auto& a : args) mir_vals.push_back(to_val<stan::math::var>(a));
-    MirInterp<stan::math::var> interp(defs, name + " var");
-    auto out = interp.call(f, mir_vals);
-    stan::math::var sum = 0;
-    for (auto& x : out.r) sum += x;
-    stan::math::grad(sum.vi_);
-    expect_close(name + " MIR<var> value", sum.val(), ref_val);
-    for (size_t k = 0; k < args.size(); ++k) {
-      if (args[k].is_int) continue;
-      for (size_t i = 0; i < args[k].vals.size(); ++i)
-        expect_close(
-            name + " MIR<var> g" + std::to_string(k) + "_" + std::to_string(i),
-            mir_vals[k].r[i].adj(), ref_grad[k][i]);
-    }
+    expect_close(name + " MIR", sum_r(out.r), sum_r(ref.r));
   }
 }
 

@@ -18,22 +18,6 @@ require_nuts_fit <- function(fit, what) {
   invisible(fit)
 }
 
-algorithm_count <- function(x, name, minimum = 1L) {
-  if (length(x) != 1L || !is.numeric(x) || is.logical(x) || is.na(x) ||
-      !is.finite(x) || x < minimum || x != floor(x) ||
-      x > .Machine$integer.max)
-    stop(name, " must be an integer >= ", minimum, call. = FALSE)
-  as.integer(x)
-}
-
-algorithm_number <- function(x, name, positive = TRUE) {
-  if (length(x) != 1L || !is.numeric(x) || is.logical(x) || is.na(x) ||
-      !is.finite(x) || (positive && x <= 0) || (!positive && x < 0))
-    stop(name, " must be a single ", if (positive) "positive" else "nonnegative",
-         " number", call. = FALSE)
-  as.double(x)
-}
-
 # A named list of constrained values would otherwise be flattened and read
 # on the unconstrained scale whenever its length happened to match.
 check_unconstrained_init <- function(init) {
@@ -51,12 +35,12 @@ algorithm_inits <- function(model, init, count) {
   if (is.null(init)) return(numeric(0))
   check_unconstrained_init(init)
   n <- as.integer(model$n_unconstrained)
-  m <- if (is.matrix(init)) init else
+  count <- as.integer(count)
+  m <- if (is.matrix(init)) init else if (is.numeric(init))
     matrix(rep(as.double(init), count), nrow = count, byrow = TRUE)
-  if (!is.numeric(m) || !identical(dim(m), c(as.integer(count), n)))
-    stop("init must be a length-", n, " vector",
-         if (count > 1L) paste0(" or a ", count, " x ", n, " matrix") else "",
-         " on the unconstrained scale", call. = FALSE)
+  if (!is.numeric(m) || !identical(dim(m), c(count, n)))
+    stop("init must be a length-", n, " vector or a ", count, " x ", n,
+         " matrix on the unconstrained scale", call. = FALSE)
   as.double(t(m))
 }
 
@@ -201,17 +185,17 @@ variational_model <- function(model, algorithm = c("meanfield", "fullrank"),
   opts <- list(
     seed = as.integer(seed),
     fullrank = algorithm == "fullrank",
-    iter = sampler_integer(iter, "iter"),
-    grad_samples = sampler_integer(grad_samples, "grad_samples"),
-    elbo_samples = sampler_integer(elbo_samples, "elbo_samples"),
-    eta = sampler_number(eta, "eta"),
-    adapt_engaged = stanfit_flag(adapt_engaged, "adapt_engaged"),
-    adapt_iter = sampler_integer(adapt_iter, "adapt_iter"),
-    tol_rel_obj = sampler_number(tol_rel_obj, "tol_rel_obj"),
-    eval_elbo = sampler_integer(eval_elbo, "eval_elbo"),
-    output_samples = algorithm_count(draws, "draws"),
-    init_radius = sampler_number(init_radius, "init_radius"),
-    refresh = algorithm_count(refresh, "refresh", 0L))
+    iter = check_integer(iter, "iter"),
+    grad_samples = check_integer(grad_samples, "grad_samples"),
+    elbo_samples = check_integer(elbo_samples, "elbo_samples"),
+    eta = check_number(eta, "eta", finite = FALSE),
+    adapt_engaged = check_flag(adapt_engaged, "adapt_engaged"),
+    adapt_iter = check_integer(adapt_iter, "adapt_iter"),
+    tol_rel_obj = check_number(tol_rel_obj, "tol_rel_obj", finite = FALSE),
+    eval_elbo = check_integer(eval_elbo, "eval_elbo"),
+    output_samples = check_integer(draws, "draws", min = 1L),
+    init_radius = check_number(init_radius, "init_radius", finite = FALSE),
+    refresh = check_integer(refresh, "refresh", min = 0L))
   load_runtime()
   model <- with_run_seed(model, seed)
   started <- proc.time()[["elapsed"]]
@@ -278,14 +262,14 @@ pathfinder_model <- function(model, seed = NULL, num_paths = 1, draws = 1000,
                              tol_param = 1e-8, calculate_lp = TRUE,
                              init = NULL, init_radius = 2, refresh = 0) {
   seed <- resolve_run_seed(seed)
-  num_paths <- algorithm_count(num_paths, "num_paths")
+  num_paths <- check_integer(num_paths, "num_paths", min = 1L)
   if (num_paths != 1L)
     stop("multi-path Pathfinder is not available in this version: Stan ",
          "2.40's multi-path service reads past the end of an array while ",
          "resampling. Use num_paths = 1 for single-path Pathfinder.",
          call. = FALSE)
   # The runtime checks the ranges; its options call draws num_draws.
-  draws <- algorithm_count(draws, "draws")
+  draws <- check_integer(draws, "draws", min = 1L)
   # The runtime's options keep the two multi-path fields (the resampled draw
   # count and the resampling switch); they are filled and not read.
   opts <- list(
@@ -293,19 +277,19 @@ pathfinder_model <- function(model, seed = NULL, num_paths = 1, draws = 1000,
     num_paths = num_paths,
     num_draws = draws,
     num_psis_draws = draws,
-    num_elbo_draws = sampler_integer(num_elbo_draws, "num_elbo_draws"),
-    max_lbfgs_iters = sampler_integer(max_lbfgs_iters, "max_lbfgs_iters"),
-    history_size = sampler_integer(history_size, "history_size"),
-    init_alpha = sampler_number(init_alpha, "init_alpha"),
-    tol_obj = sampler_number(tol_obj, "tol_obj"),
-    tol_rel_obj = sampler_number(tol_rel_obj, "tol_rel_obj"),
-    tol_grad = sampler_number(tol_grad, "tol_grad"),
-    tol_rel_grad = sampler_number(tol_rel_grad, "tol_rel_grad"),
-    tol_param = sampler_number(tol_param, "tol_param"),
-    init_radius = sampler_number(init_radius, "init_radius"),
+    num_elbo_draws = check_integer(num_elbo_draws, "num_elbo_draws"),
+    max_lbfgs_iters = check_integer(max_lbfgs_iters, "max_lbfgs_iters"),
+    history_size = check_integer(history_size, "history_size"),
+    init_alpha = check_number(init_alpha, "init_alpha", finite = FALSE),
+    tol_obj = check_number(tol_obj, "tol_obj", finite = FALSE),
+    tol_rel_obj = check_number(tol_rel_obj, "tol_rel_obj", finite = FALSE),
+    tol_grad = check_number(tol_grad, "tol_grad", finite = FALSE),
+    tol_rel_grad = check_number(tol_rel_grad, "tol_rel_grad", finite = FALSE),
+    tol_param = check_number(tol_param, "tol_param", finite = FALSE),
+    init_radius = check_number(init_radius, "init_radius", finite = FALSE),
     psis_resample = TRUE,
-    calculate_lp = stanfit_flag(calculate_lp, "calculate_lp"),
-    refresh = sampler_integer(refresh, "refresh"))
+    calculate_lp = check_flag(calculate_lp, "calculate_lp"),
+    refresh = check_integer(refresh, "refresh"))
   load_runtime()
   model <- with_run_seed(model, seed)
   started <- proc.time()[["elapsed"]]
@@ -357,9 +341,9 @@ laplace_model <- function(model, seed = NULL, draws = 1000, mode = NULL,
                           jacobian = TRUE, iter = 2000, init = NULL,
                           init_radius = 2, calculate_lp = TRUE, refresh = 0) {
   seed <- resolve_run_seed(seed)
-  jacobian <- stanfit_flag(jacobian, "jacobian")
+  jacobian <- check_flag(jacobian, "jacobian")
   # Checked here because a NULL mode runs the optimizer first.
-  draws <- algorithm_count(draws, "draws")
+  draws <- check_integer(draws, "draws", min = 1L)
   load_runtime()
   model <- with_run_seed(model, seed)
   if (is.null(mode))
@@ -376,8 +360,8 @@ laplace_model <- function(model, seed = NULL, draws = 1000, mode = NULL,
     stop("mode must be the result of optimize_model() or ",
          model$n_unconstrained, " finite unconstrained values", call. = FALSE)
   opts <- list(seed = as.integer(seed), draws = draws, jacobian = jacobian,
-               calculate_lp = stanfit_flag(calculate_lp, "calculate_lp"),
-               refresh = algorithm_count(refresh, "refresh", 0L))
+               calculate_lp = check_flag(calculate_lp, "calculate_lp"),
+               refresh = check_integer(refresh, "refresh", min = 0L))
   started <- proc.time()[["elapsed"]]
   res <- .Call("stanli_r_laplace", model$ptr, opts, as.double(mode))
   elapsed <- proc.time()[["elapsed"]] - started

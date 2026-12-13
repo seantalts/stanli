@@ -1,8 +1,8 @@
 // One graph-kernel call over a flat buffer, and one callable constraint
-// transform over a flat buffer: the two adapters that the MIR interpreter
-// (mir_interp.hpp) uses to reach the same kernels and transforms as the
-// graph. Values are laid out in one buffer of T (double or var); a call
-// names where each input, its output and its scratch live in it.
+// transform over a flat buffer: the adapters that the MIR interpreter
+// (mir_interp.hpp) and constraint kernels use to reach the same kernels
+// and transforms as the graph. Values are laid out in one flat buffer;
+// a call names where each input, its output and its scratch live in it.
 #ifndef STANLI_KERNEL_CALL_HPP
 #define STANLI_KERNEL_CALL_HPP
 
@@ -22,13 +22,9 @@ using KernelFn = void (*)(KernelCtx&);
 struct KernelCall {
   uint16_t opcode = 0;
   uint8_t variant = 0;
-  // Inputs that receive derivatives when the call runs over var. Integer
-  // lanes are values in the buffer but are never autodiff operands.
-  uint8_t input_adjoint_mask = 0x3f;
   int8_t n_in = 0;
   // Resolved once by bind_call.
   KernelFn forward = nullptr;
-  KernelFn backward = nullptr;
   int32_t in[6] = {0, 0, 0, 0, 0, 0};
   int32_t in_len[6] = {0, 0, 0, 0, 0, 0};
   int32_t out = 0;
@@ -80,10 +76,6 @@ int64_t kernel_call_scratch(int64_t (*scratch_size)(const Op&, const Slot*),
                             const int32_t* in_len, int32_t out_len,
                             const int* idata, int64_t n_idata,
                             const void* udata);
-
-// Run a graph-kernel call on a var buffer. The kernel still owns its value
-// and pullback; this adapter only gathers and scatters the vari pointers.
-void run_call_var(const KernelCall& call, stan::math::var* reg);
 
 // Run one call forward through its resolved function. `state` is the
 // caller's evaluation state (the draw stream for OP_RNG), or null.
