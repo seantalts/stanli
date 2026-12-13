@@ -889,17 +889,17 @@ deviation of the paired speedup, as a fraction of the speedup:
 
 | Model | Why it is a control | Spread |
 | --- | --- | ---: |
-| `i319_pois_re` | brms Poisson model with random effects; slowed in PR #600 with an identical program | 0.99% |
-| `sw_ar` | brms autoregressive model; a short loop in which each step reads the previous residuals | 0.83% |
-| `eight_schools_noncentered` | tiny model, where fixed per-gradient costs dominate | 2.07% |
-| `hmm_example` | hidden Markov model with a forward-algorithm loop | 1.99% |
-| `one_comp_mm_elim_abs` | ODE solver | 0.75% |
-| `gpcm_latent_reg_irt` | 530 parameters and large data | 0.44% |
-| `cm_lba2` | cogmod model whose user functions branch on parameters | 0.16% |
-| `mlumr_survival_mspline_relaxed` | mlumr model whose user functions run loops of 300 trips | 0.18% |
-| `hierarchical_gp` | Gaussian process covariance with Cholesky factors, 933 parameters | 3.59% |
-| `kronecker_gp` | dense linear algebra: symmetric eigendecomposition and matrix products | 0.37% |
-| `oncobayes2_blrm_exnex_combo3` | oncobayes2 model: CRAN package code with `multi_normal_cholesky` | 0.30% |
+| `i319_pois_re2` | brms Poisson model with random effects (replaces `i319_pois_re`, which hit 4.59% CmdStan spread in the `7ae88bc23` run) | 1.44% |
+| `sw_ar` | brms autoregressive model; a short loop in which each step reads the previous residuals | 1.22% |
+| `eight_schools_noncentered` | tiny model, where fixed per-gradient costs dominate | 1.91% |
+| `hmm_example` | hidden Markov model with a forward-algorithm loop | 0.94% |
+| `one_comp_mm_elim_abs` | ODE solver | 1.90% |
+| `gpcm_latent_reg_irt` | 530 parameters and large data | 0.64% |
+| `cm_lba2` | cogmod model whose user functions branch on parameters | 0.83% |
+| `mlumr_survival_mspline_relaxed` | mlumr model whose user functions run loops of 300 trips | 1.92% |
+| `hierarchical_gp` | Gaussian process covariance with Cholesky factors, 933 parameters | 1.46% |
+| `kronecker_gp` | dense linear algebra: symmetric eigendecomposition and matrix products | 1.81% |
+| `oncobayes2_blrm_exnex_combo3` | oncobayes2 model: CRAN package code with `multi_normal_cholesky` | 1.24% |
 
 A control is only useful if its own timing is steadier than the shift it has
 to expose. The first version of this table used `arma11`, a short scalar
