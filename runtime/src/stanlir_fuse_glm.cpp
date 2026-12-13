@@ -1,5 +1,4 @@
-// fuse_glm_gather, the StanLIR form of a fused GLM site, and the
-// categorical GLM rows (stanli/stanlir_fuse_glm.hpp).
+// fuse_glm_gather and the categorical GLM rows (stanli/stanlir_fuse_glm.hpp).
 #include <stanli/message_sink.hpp>
 #include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
@@ -7,10 +6,8 @@
 #include <stanli/density_layout.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
-#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
 
-#include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 
 #include <algorithm>
@@ -168,326 +165,16 @@ FuseGlmOptions fuse_glm_options_from_env() {
 }
 
 // ===========================================================================
-// The StanLIR form
+// The StanLIR pass
 
 namespace {
 
 using ir::BinaryOp;
 using ir::Builder;
-using ir::CmpOp;
 using ir::Elem;
 using ir::Type;
 using ir::UnaryOp;
 using ir::ValueId;
-
-bool has_aux(GlmFamily f) {
-  return f == GlmFamily::NormalId || f == GlmFamily::NegBinomial2Log;
-}
-
-}  // namespace
-
-namespace {
-
-// Throws std::invalid_argument for a malformed spec and std::domain_error
-// for an outcome that Stan Math rejects.
-void check_fused_glm_spec(const FusedGlmSpec& spec) {
-  const int64_t N = spec.N, K = spec.K;
-  if (N <= 0 || K <= 0 || spec.n_gathers < 0 || spec.n_gathers > 2)
-    throw std::invalid_argument("fused GLM program: bad shape");
-  const bool normal = spec.family == GlmFamily::NormalId;
-  if (!normal && (int64_t)spec.y_int.size() != N)
-    throw std::invalid_argument("fused GLM program: outcome count");
-  if (spec.n_gathers >= 1 &&
-      ((int64_t)spec.J1.size() != N || spec.n_groups1 <= 0))
-    throw std::invalid_argument("fused GLM program: J1");
-  if (spec.n_gathers >= 2 &&
-      ((int64_t)spec.J2.size() != N || spec.n_groups2 <= 0))
-    throw std::invalid_argument("fused GLM program: J2");
-  const auto check_groups = [](const std::vector<int>& J, int64_t G) {
-    for (int j : J)
-      if (j < 0 || j >= G)
-        throw std::invalid_argument("fused GLM program: group out of range");
-  };
-  if (spec.n_gathers >= 1) check_groups(spec.J1, spec.n_groups1);
-  if (spec.n_gathers >= 2) check_groups(spec.J2, spec.n_groups2);
-  // The outcome checks Stan Math makes before any arithmetic; the values
-  // are baked into the program, so they are checked once, here.
-  const char* fn = glm_function_name(spec.family);
-  for (int y : spec.y_int) {
-    if (spec.family == GlmFamily::BernoulliLogit && (y < 0 || y > 1))
-      throw std::domain_error(
-          std::string(fn) + ": Vector of dependent variables is " +
-          std::to_string(y) + ", but must be in the interval [0, 1]");
-    if (y < 0)
-      throw std::domain_error(std::string(fn) +
-                              ": Vector of dependent variables is " +
-                              std::to_string(y) + ", but must be nonnegative!");
-  }
-}
-
-// The values a fused site reads, wherever they come from (parameters of a
-// standalone program, or values of the function the site sits in).
-struct FusedGlmValues {
-  ValueId X, beta, base, a, r1, Z1, r2, Z2, aux, yr;
-};
-
-// Whether the site adds nothing: Stan Math returns 0 when propto drops
-// every term. Sets *xab to whether X, alpha or beta is active.
-bool fused_glm_none(const FusedGlmSpec& spec, bool* xab) {
-  const bool normal = spec.family == GlmFamily::NormalId;
-  const bool alpha_active =
-      spec.base_active || (spec.has_a && spec.a_active) ||
-      (spec.n_gathers >= 1 &&
-       (spec.r1_active || (spec.has_Z1 && spec.Z1_active))) ||
-      (spec.n_gathers >= 2 &&
-       (spec.r2_active || (spec.has_Z2 && spec.Z2_active)));
-  *xab = spec.x_active || alpha_active || spec.beta_active;
-  const bool aux_active = has_aux(spec.family) && spec.aux_active;
-  return spec.propto && !*xab && !aux_active && !(normal && spec.y_active);
-}
-
-// Whether Stan Math adds a term outside its sums.
-bool fused_glm_has_constant(const FusedGlmSpec& spec) {
-  return !spec.propto && spec.family != GlmFamily::BernoulliLogit;
-}
-
-// The term that Stan Math adds outside its sums.
-double fused_glm_constant(const FusedGlmSpec& spec) {
-  if (spec.family == GlmFamily::NormalId)
-    return stan::math::NEG_LOG_SQRT_TWO_PI * (double)spec.N;
-  return -fused_glm_outcome_data(spec.family, spec.y_int.data(), spec.N)
-              .lgamma_y_sum;
-}
-
-// The scale must be positive and finite.
-void emit_fused_glm_aux_check(Builder& b, const FusedGlmSpec& spec,
-                              ValueId aux) {
-  if (!has_aux(spec.family)) return;
-  const bool normal = spec.family == GlmFamily::NormalId;
-  const char* fn = glm_function_name(spec.family);
-  const std::string what = normal ? "Scale vector" : "Precision parameter";
-  const auto check = [&](ValueId v) {
-    const ValueId ok = b.cmp(
-        CmpOp::Lt, v, b.constant(std::numeric_limits<double>::infinity()));
-    const ValueId pos = b.cmp(CmpOp::Gt, v, b.constant(0.0));
-    const ValueId bad = b.unary(UnaryOp::Not, b.binary(BinaryOp::And, ok, pos));
-    b.if_else(
-        bad,
-        [&] {
-          b.reject(std::string(fn) + ": " + what +
-                       " must be positive finite, but is ",
-                   {v});
-          return std::vector<ValueId>{};
-        },
-        [&] { return std::vector<ValueId>{}; });
-  };
-  if (spec.scalar_aux) {
-    check(aux);
-  } else {
-    b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)spec.N - 1), {},
-               [&](ValueId n, const std::vector<ValueId>&) {
-                 check(b.extract(aux, {n}));
-                 return std::vector<ValueId>{};
-               });
-  }
-}
-
-// The integer data of a site, baked into the module.
-struct FusedGlmConstants {
-  ValueId yv, J1c, J2c, signs;
-};
-
-FusedGlmConstants emit_fused_glm_constants(Builder& b,
-                                           const FusedGlmSpec& spec) {
-  FusedGlmConstants c;
-  std::vector<double> yd(spec.y_int.begin(), spec.y_int.end());
-  if (spec.family != GlmFamily::NormalId) c.yv = b.constant_vec(yd);
-  if (spec.n_gathers >= 1)
-    c.J1c =
-        b.constant_ivec(std::vector<int32_t>(spec.J1.begin(), spec.J1.end()));
-  if (spec.n_gathers >= 2)
-    c.J2c =
-        b.constant_ivec(std::vector<int32_t>(spec.J2.begin(), spec.J2.end()));
-  if (spec.family == GlmFamily::BernoulliLogit) {
-    std::vector<double> sg(yd.size());
-    for (size_t n = 0; n < sg.size(); ++n) sg[n] = 2.0 * yd[n] - 1.0;
-    c.signs = b.constant_vec(sg);
-  }
-  return c;
-}
-
-// Row n's log density (0-based n), as build_fused_glm_module adds it.
-ValueId emit_fused_glm_row(Builder& b, const FusedGlmSpec& spec,
-                           const FusedGlmValues& v, const FusedGlmConstants& c,
-                           bool xab, ValueId n) {
-  const int64_t K = spec.K;
-  const bool propto = spec.propto;
-  const auto pick = [&](ValueId x, bool scalar) {
-    return scalar ? x : b.extract(x, {n});
-  };
-  // eta = X[n] * beta, columns in order.
-  ValueId eta;
-  for (int64_t k = 0; k < K; ++k) {
-    const ValueId ck = b.constant_i32((int32_t)k);
-    const ValueId term =
-        b.binary(BinaryOp::Mul, b.extract(v.X, {n, ck}),
-                 b.extract(v.beta, {b.constant_i32((int32_t)k)}));
-    eta = k == 0 ? term : b.binary(BinaryOp::Add, eta, term);
-  }
-  // alpha, in the order of the graph's ops.
-  ValueId alpha = pick(v.base, spec.scalar_base);
-  if (spec.has_a) alpha = b.binary(BinaryOp::Add, alpha, v.a);
-  if (spec.n_gathers >= 1) {
-    ValueId t1 = b.extract(v.r1, {b.extract(c.J1c, {n})});
-    if (spec.has_Z1)
-      t1 = b.binary(BinaryOp::Mul, t1, pick(v.Z1, spec.scalar_Z1));
-    if (spec.n_gathers == 1) {
-      alpha = b.binary(BinaryOp::Add, alpha, t1);
-    } else {
-      ValueId t2 = b.extract(v.r2, {b.extract(c.J2c, {n})});
-      if (spec.has_Z2)
-        t2 = b.binary(BinaryOp::Mul, t2, pick(v.Z2, spec.scalar_Z2));
-      alpha =
-          spec.grouped_terms
-              ? b.binary(BinaryOp::Add, alpha, b.binary(BinaryOp::Add, t1, t2))
-              : b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, alpha, t1), t2);
-    }
-  }
-  switch (spec.family) {
-    case GlmFamily::BernoulliLogit: {
-      // Stan Math's cutoff at |ytheta| = 20. The exponent is clamped below
-      // at -20 so that the branch not taken stays finite.
-      const ValueId theta = b.binary(BinaryOp::Add, eta, alpha);
-      const ValueId yt =
-          b.binary(BinaryOp::Mul, b.extract(c.signs, {n}), theta);
-      const ValueId lo = b.cmp(CmpOp::Lt, yt, b.constant(-20.0));
-      const ValueId hi = b.cmp(CmpOp::Gt, yt, b.constant(20.0));
-      const ValueId clamped = b.select(lo, b.constant(-20.0), yt);
-      const ValueId em = b.unary(UnaryOp::Exp, b.unary(UnaryOp::Neg, clamped));
-      const ValueId mid = b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log1p, em));
-      return b.select(hi, b.unary(UnaryOp::Neg, em), b.select(lo, yt, mid));
-    }
-    case GlmFamily::PoissonLog: {
-      const ValueId theta = b.binary(BinaryOp::Add, eta, alpha);
-      return b.binary(BinaryOp::Sub,
-                      b.binary(BinaryOp::Mul, b.extract(c.yv, {n}), theta),
-                      b.unary(UnaryOp::Exp, theta));
-    }
-    case GlmFamily::NormalId: {
-      const ValueId sg = pick(v.aux, spec.scalar_aux);
-      const ValueId inv = b.binary(BinaryOp::Div, b.constant(1.0), sg);
-      const ValueId ys = b.binary(
-          BinaryOp::Mul,
-          b.binary(BinaryOp::Sub,
-                   b.binary(BinaryOp::Sub, b.extract(v.yr, {n}), eta), alpha),
-          inv);
-      ValueId lp = b.binary(BinaryOp::Mul, b.constant(-0.5),
-                            b.binary(BinaryOp::Mul, ys, ys));
-      if (!propto || spec.aux_active)
-        lp = b.binary(BinaryOp::Sub, lp, b.unary(UnaryOp::Log, sg));
-      return lp;
-    }
-    case GlmFamily::NegBinomial2Log: {
-      const ValueId theta = b.binary(BinaryOp::Add, eta, alpha);
-      const ValueId phi = pick(v.aux, spec.scalar_aux);
-      const ValueId log_phi = b.unary(UnaryOp::Log, phi);
-      const ValueId lse = b.binary(BinaryOp::LogSumExp, theta, log_phi);
-      const ValueId y = b.extract(c.yv, {n});
-      const ValueId yp = b.binary(BinaryOp::Add, y, phi);
-      ValueId lp = b.unary(UnaryOp::Neg, b.binary(BinaryOp::Mul, yp, lse));
-      if (!propto || xab)
-        lp = b.binary(BinaryOp::Add, lp, b.binary(BinaryOp::Mul, y, theta));
-      if (!propto || spec.aux_active) {
-        lp = b.binary(BinaryOp::Add, lp, b.unary(UnaryOp::Lgamma, yp));
-        // multiply_log(phi, phi) is phi * log(phi) for phi > 0. Not
-        // BinaryOp::MultiplyLog: with one value in both operands the
-        // interpreter's pullback keeps only the second partial.
-        lp = b.binary(
-            BinaryOp::Add, lp,
-            b.binary(BinaryOp::Sub, b.binary(BinaryOp::Mul, phi, log_phi),
-                     b.unary(UnaryOp::Lgamma, phi)));
-      }
-      return lp;
-    }
-  }
-  throw std::logic_error("fused GLM program: family");
-}
-
-}  // namespace
-
-FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec) {
-  check_fused_glm_spec(spec);
-  const int64_t N = spec.N, K = spec.K;
-  const bool normal = spec.family == GlmFamily::NormalId;
-
-  FusedGlmModule out;
-  out.module = std::make_shared<ir::Module>();
-  Builder b(*out.module);
-  out.fn = b.begin_function(ir::FunctionRole::LogProb);
-  const auto param = [&](const char* name, Type t, bool active) {
-    out.ins.push_back({name, t.size(), active, active});
-    return b.param(t, active, active);
-  };
-  const auto vec_or_scalar = [](bool scalar, int64_t n) {
-    return scalar ? Type::scalar() : Type::vec((int32_t)n);
-  };
-  FusedGlmValues v;
-  v.X = param("X", Type::mat((int32_t)N, (int32_t)K), spec.x_active);
-  v.beta = param("beta", Type::vec((int32_t)K), spec.beta_active);
-  v.base = param("base", vec_or_scalar(spec.scalar_base, N), spec.base_active);
-  if (spec.has_a) v.a = param("a", Type::scalar(), spec.a_active);
-  if (spec.n_gathers >= 1) {
-    v.r1 = param("r1", Type::vec((int32_t)spec.n_groups1), spec.r1_active);
-    if (spec.has_Z1)
-      v.Z1 = param("Z1", vec_or_scalar(spec.scalar_Z1, N), spec.Z1_active);
-  }
-  if (spec.n_gathers >= 2) {
-    v.r2 = param("r2", Type::vec((int32_t)spec.n_groups2), spec.r2_active);
-    if (spec.has_Z2)
-      v.Z2 = param("Z2", vec_or_scalar(spec.scalar_Z2, N), spec.Z2_active);
-  }
-  if (has_aux(spec.family))
-    v.aux = param(normal ? "sigma" : "phi", vec_or_scalar(spec.scalar_aux, N),
-                  spec.aux_active);
-  if (normal) v.yr = param("y", Type::vec((int32_t)N), spec.y_active);
-
-  bool xab = false;
-  if (fused_glm_none(spec, &xab)) return out;
-  const FusedGlmConstants c = emit_fused_glm_constants(b, spec);
-  if (fused_glm_has_constant(spec))
-    b.target_add(b.constant(fused_glm_constant(spec)));
-  emit_fused_glm_aux_check(b, spec, v.aux);
-  b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)N - 1), {},
-             [&](ValueId n, const std::vector<ValueId>&) {
-               b.target_add(emit_fused_glm_row(b, spec, v, c, xab, n));
-               return std::vector<ValueId>{};
-             });
-  return out;
-}
-
-std::shared_ptr<ir::StanLirProgram> build_fused_glm_stanlir_program(
-    const FusedGlmSpec& spec) {
-  FusedGlmModule fm = build_fused_glm_module(spec);
-  auto p = std::make_shared<ir::StanLirProgram>();
-  p->kind = ir::ProgramKind::Island;
-  p->plain_fn = fm.fn;
-  p->ad = ir::build_reverse_ad(*fm.module, fm.fn);
-  ir::lower_to_core(*fm.module);
-  p->ins = std::move(fm.ins);
-  p->has_target = true;
-  for (uint32_t oi = 0; oi < fm.module->num_ops(); ++oi) {
-    const ir::Op op = fm.module->op(ir::OpId{oi});
-    if (op.kind == ir::OpKind::Reject && (op.flags & ir::kEffect))
-      p->has_effect = true;
-  }
-  p->module = std::move(fm.module);
-  return p;
-}
-
-// ===========================================================================
-// The StanLIR pass
-
-namespace {
 
 using ir::KernelCall;
 using ir::KernelSite;
@@ -1291,9 +978,6 @@ class IrGlmFuser {
 
   bool fuse_rows(OpId oi);
   bool fuse_one(OpId oi);
-  bool emit_loop_form(OpId glm_oi, const IrPeel& P, GlmFamily family,
-                      const GlmArgs& A, const GlmLayout& layout,
-                      const DensityMode& mode);
 
   ir::Module& m_;
   const uint32_t fn_;
@@ -1376,16 +1060,7 @@ bool IrGlmFuser::fuse_one(OpId oi) {
     P = IrPeel{};
     P.base = alpha;
   }
-  if (opt_.form != FusedGlmForm::Loop) peel_scalar_add(N, &P);
-  if (opt_.form == FusedGlmForm::Loop &&
-      emit_loop_form(oi, P, family, A, layout, mode)) {
-    if (opt_.diagnostics)
-      ::stanli::emit_diagnosticf(
-          "[fused_glm] stanlir loop family=%s gathers=%d N=%lld K=%lld",
-          glm_family_name(family), P.n_gathers, static_cast<long long>(N),
-          static_cast<long long>(K));
-    return true;
-  }
+  peel_scalar_add(N, &P);
 
   // The kernel form: OP_FUSED_GLM_GATHER with its idata layout.
   ValueId role[kFusedGlmRoles];
@@ -1538,106 +1213,6 @@ bool IrGlmFuser::fuse_one(OpId oi) {
         "K=%lld flags=%d inputs=%d",
         glm_family_name(family), P.n_gathers, static_cast<long long>(N),
         static_cast<long long>(K), flags, (int)ins.size());
-  return true;
-}
-
-// The loop form: build_fused_glm_module's rows, in place of the GLM op and
-// the one TargetAdd that reads it. Only without propto (the kernel form
-// decides what propto drops from the activity of its inputs at run time),
-// and only when the GLM's value goes nowhere else.
-bool IrGlmFuser::emit_loop_form(OpId glm_oi, const IrPeel& P, GlmFamily family,
-                                const GlmArgs& A, const GlmLayout& layout,
-                                const DensityMode& mode) {
-  if (mode.propto) return false;
-  const ir::Op glm = m_.op(glm_oi);
-  const ValueId out = m_.out(glm, 0);
-  const RegionId r = op_region_[glm_oi.v];
-  if (uses_[out.v] != 1) return false;
-  // The TargetAdd that reads it, with no effect or check between them.
-  const std::vector<OpId>& ops = m_.region(r).ops;
-  const auto at = std::find(ops.begin(), ops.end(), glm_oi);
-  OpId ta;
-  for (auto it = at + 1; it != ops.end(); ++it) {
-    const ir::Op o = m_.op(*it);
-    if (o.kind == OpKind::TargetAdd && o.n_in == 1 && m_.in(o, 0) == out) {
-      ta = *it;
-      break;
-    }
-    if (ir::op_is_pinned(o) || o.n_regions != 0 || o.kind == OpKind::TargetAdd)
-      return false;
-  }
-  if (!ta.valid()) return false;
-  const ValueId X = m_.in(glm, A.x);
-  if (m_.type(X).rank != 2 || m_.type(X).dims[0] != layout.rows) return false;
-
-  FusedGlmSpec spec;
-  spec.family = family;
-  spec.N = layout.rows;
-  spec.K = layout.cols;
-  spec.n_gathers = P.n_gathers;
-  spec.has_Z1 = P.n_gathers >= 1 && P.Z[0].v != ir::kNone;
-  spec.has_Z2 = P.n_gathers >= 2 && P.Z[1].v != ir::kNone;
-  spec.grouped_terms = P.grouped;
-  spec.scalar_base = len(P.base) == 1;
-  spec.scalar_Z1 = spec.has_Z1 && len(P.Z[0]) == 1;
-  spec.scalar_Z2 = spec.has_Z2 && len(P.Z[1]) == 1;
-  spec.propto = false;
-  if (P.n_gathers >= 1) {
-    spec.n_groups1 = len(P.r[0]);
-    spec.J1 = P.J[0];
-  }
-  if (P.n_gathers >= 2) {
-    spec.n_groups2 = len(P.r[1]);
-    spec.J2 = P.J[1];
-  }
-  if (has_aux(family)) spec.scalar_aux = len(m_.in(glm, A.aux)) == 1;
-  if (family != GlmFamily::NormalId)
-    spec.y_int.assign(layout.outcomes, layout.outcomes + layout.n_outcomes);
-  try {
-    check_fused_glm_spec(spec);
-  } catch (const std::exception&) {
-    // An outcome that Stan Math rejects: the kernel form rejects it at run
-    // time, as the GLM op does.
-    return false;
-  }
-  FusedGlmValues v;
-  v.X = X;
-  v.beta = m_.in(glm, A.beta);
-  v.base = P.base;
-  if (P.n_gathers >= 1) {
-    v.r1 = P.r[0];
-    v.Z1 = P.Z[0];
-  }
-  if (P.n_gathers >= 2) {
-    v.r2 = P.r[1];
-    v.Z2 = P.Z[1];
-  }
-  if (A.aux >= 0) v.aux = m_.in(glm, A.aux);
-  if (A.y >= 0) v.yr = m_.in(glm, A.y);
-
-  const RegionId tmp{(uint32_t)m_.regions.size()};
-  m_.regions.emplace_back();
-  Builder b(m_);
-  b.set_region(tmp);
-  const FusedGlmConstants c = emit_fused_glm_constants(b, spec);
-  if (fused_glm_has_constant(spec))
-    b.target_add(b.constant(fused_glm_constant(spec)));
-  emit_fused_glm_aux_check(b, spec, v.aux);
-  b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)spec.N - 1), {},
-             [&](ValueId n, const std::vector<ValueId>&) {
-               b.target_add(emit_fused_glm_row(b, spec, v, c, true, n));
-               return std::vector<ValueId>{};
-             });
-  // The scratch region stays, empty: the loops' regions follow it.
-  std::vector<OpId> with = std::move(m_.region(tmp).ops);
-  m_.region(tmp).ops.clear();
-  splice(m_, r, ta, with);
-  splice(m_, r, glm_oi, {});
-  if (P.loop.valid()) splice(m_, op_region_[P.loop.v], P.loop, {});
-  // The add that `a` was peeled from has no reader left. Adding a scalar to
-  // a vector of fixed length cannot throw, so dead code removal may drop
-  // it, as it drops the rest of the old alpha.
-  if (P.base_op.valid()) m_.clear_op_flags(P.base_op, ir::kMayThrow);
   return true;
 }
 
