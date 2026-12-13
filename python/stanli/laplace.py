@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import _lib, _dptr, _native_output, _interruptible, _SamplePollCallback
+from . import (_lib, _dptr, _native_output, _interruptible,
+               _register_mirror, _SamplePollCallback)
 from . import _experimental, _LAPLACE_WHITENING_ADVICE, _resolve_seed
 
 _lib.stanli_pathfinder_mean_with_poll.restype = ctypes.c_int
@@ -24,6 +25,7 @@ _lib.stanli_pathfinder_mean_with_poll.argtypes = [
 _REPAIRS = {"abs": 0, "abs_dense": 1, "clip": 2}
 
 
+@_register_mirror("stanli_laplace_whiten_opts")
 class _Opts(ctypes.Structure):
     _fields_ = [("seed", ctypes.c_uint32), ("max_outer", ctypes.c_int),
                 ("inner_iter", ctypes.c_int),
@@ -34,6 +36,7 @@ class _Opts(ctypes.Structure):
                 ("keep_precision", ctypes.c_int)]
 
 
+@_register_mirror("stanli_whitening_report")
 class _Report(ctypes.Structure):
     _fields_ = [(name, ctypes.c_int64) for name in (
         "n", "n_latent", "n_theta", "nnz", "rank", "n_clipped")] + [
@@ -48,6 +51,8 @@ class _Report(ctypes.Structure):
 
 _I64 = ctypes.POINTER(ctypes.c_int64)
 _F64 = ctypes.POINTER(ctypes.c_double)
+_lib.stanli_laplace_whiten_opts_init.restype = None
+_lib.stanli_laplace_whiten_opts_init.argtypes = [ctypes.POINTER(_Opts)]
 _lib.stanli_laplace_whiten.restype = ctypes.c_void_p
 _lib.stanli_laplace_whiten.argtypes = [
     ctypes.c_void_p, _F64, ctypes.c_int64, _I64, ctypes.POINTER(_Opts),
@@ -159,6 +164,8 @@ def _block_index(model, latent):
 
 
 def _pathfinder_mean(model, seed, n):
+    if n <= 0:
+        return np.empty(0, dtype=np.float64)
     num_draws = max(1000, min(20 * n, 20000, 25_000_000 // n))
     mean = np.empty(n, dtype=np.float64)
     err = ctypes.create_string_buffer(4096)
@@ -192,12 +199,12 @@ def _run(model, q_start, iu, opts):
             ctypes.byref(opts), poll, None, interrupted, err, len(err))
         return 0
 
-    with model._lock:
-        _interruptible(call)
-    if not handle:
-        raise RuntimeError("laplace_whiten: "
-                           + err.value.decode(errors="replace"))
     try:
+        with model._lock:
+            _interruptible(call)
+        if not handle:
+            raise RuntimeError("laplace_whiten: "
+                               + err.value.decode(errors="replace"))
         rep = _Report()
         _lib.stanli_whitening_get_report(handle, ctypes.byref(rep))
         n, k = rep.n, rep.rank
@@ -224,7 +231,8 @@ def _run(model, q_start, iu, opts):
             _lib.stanli_whitening_warning(handle, i).decode()
             for i in range(_lib.stanli_whitening_n_warnings(handle))]
     finally:
-        _lib.stanli_whitening_free(handle)
+        if handle:
+            _lib.stanli_whitening_free(handle)
     return rep, out
 
 
@@ -312,37 +320,43 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
         raise ValueError('pattern must be "probe" or "dense"')
     if clip is None:
         clip = 1e-3 if repair == "clip" else 1e-8
-    if latent is None:
-        latent = _annotated_latent(model)
     seed = _resolve_seed(seed)
-    iu = _block_index(model, latent)
-    n = model.n_unconstrained
     with model._lock:
         model._prepare_run(seed)
-    pathfinder_seconds = 0.0
-    if init is None:
-        t = time.time()
-        q_start = _pathfinder_mean(model, seed, n)
-        pathfinder_seconds = time.time() - t
-    else:
-        q_start = np.ascontiguousarray(init, dtype=np.float64)
-        if q_start.shape != (n,):
-            raise ValueError(f"init has shape {q_start.shape}, the model has "
-                             f"{n} unconstrained parameters")
-    opts = _Opts(seed=seed, max_outer=max_outer, inner_iter=inner_iter,
-                 pattern_tolerance=pattern_tolerance, threshold=threshold,
-                 repair=_REPAIRS[repair], clip=clip,
-                 dense_pattern=pattern == "dense",
-                 dense_hessian=hessian == "dense",
-                 keep_precision=bool(keep_precision))
-    rep, out = _run(model, q_start, np.ascontiguousarray(iu, dtype=np.int64),
-                    opts)
+        if latent is None:
+            latent = _annotated_latent(model)
+        iu = _block_index(model, latent)
+        n = model.n_unconstrained
+        pathfinder_seconds = 0.0
+        if init is None:
+            t = time.time()
+            q_start = _pathfinder_mean(model, seed, n)
+            pathfinder_seconds = time.time() - t
+        else:
+            q_start = np.ascontiguousarray(init, dtype=np.float64)
+            if q_start.shape != (n,):
+                raise ValueError(f"init has shape {q_start.shape}, the model has "
+                                 f"{n} unconstrained parameters")
+        opts = _Opts()
+        _lib.stanli_laplace_whiten_opts_init(ctypes.byref(opts))
+        opts.seed = seed
+        opts.max_outer = max_outer
+        opts.inner_iter = inner_iter
+        opts.pattern_tolerance = pattern_tolerance
+        opts.threshold = threshold
+        opts.repair = _REPAIRS[repair]
+        opts.clip = clip
+        opts.dense_pattern = int(pattern == "dense")
+        opts.dense_hessian = int(hessian == "dense")
+        opts.keep_precision = int(bool(keep_precision))
+        rep, out = _run(model, q_start, np.ascontiguousarray(iu, dtype=np.int64),
+                        opts)
+        L = sp.csc_matrix((out["values"], out["row_idx"], out["col_ptr"]),
+                          shape=(n, n))
+        lowrank = (out["c"], out["b"], out["w"]) if rep.rank else None
+        whitened = model.whiten(out["q_hat"], out["perm"], L, lowrank=lowrank)
     for message in out["warnings"]:
         warnings.warn(message, RuntimeWarning, stacklevel=2)
-    L = sp.csc_matrix((out["values"], out["row_idx"], out["col_ptr"]),
-                      shape=(n, n))
-    lowrank = (out["c"], out["b"], out["w"]) if rep.rank else None
-    whitened = model.whiten(out["q_hat"], out["perm"], L, lowrank=lowrank)
     spectrum = rep.has_spectrum
     gradients = {"pattern_hessian": rep.pattern_gradients,
                  "marginal_mode": rep.marginal_gradients,

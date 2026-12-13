@@ -5,6 +5,7 @@
 #include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/execution_report.hpp>
+#include <stanli/function.hpp>
 #include <stanli/diagnose.hpp>
 #include <stanli/estimate.hpp>
 #include <stanli/stanlir_model_runner.hpp>
@@ -3113,6 +3114,40 @@ const stanli_field_layout kFieldLayouts[] = {
     STANLI_FIELD(stanli_variational_opts, output_samples),
     STANLI_FIELD(stanli_variational_opts, init_radius),
     STANLI_FIELD(stanli_variational_opts, init),
+    STANLI_FIELD(stanli_laplace_whiten_opts, seed),
+    STANLI_FIELD(stanli_laplace_whiten_opts, max_outer),
+    STANLI_FIELD(stanli_laplace_whiten_opts, inner_iter),
+    STANLI_FIELD(stanli_laplace_whiten_opts, pattern_tolerance),
+    STANLI_FIELD(stanli_laplace_whiten_opts, threshold),
+    STANLI_FIELD(stanli_laplace_whiten_opts, repair),
+    STANLI_FIELD(stanli_laplace_whiten_opts, clip),
+    STANLI_FIELD(stanli_laplace_whiten_opts, dense_pattern),
+    STANLI_FIELD(stanli_laplace_whiten_opts, dense_hessian),
+    STANLI_FIELD(stanli_laplace_whiten_opts, keep_precision),
+    STANLI_FIELD(stanli_whitening_report, n),
+    STANLI_FIELD(stanli_whitening_report, n_latent),
+    STANLI_FIELD(stanli_whitening_report, n_theta),
+    STANLI_FIELD(stanli_whitening_report, nnz),
+    STANLI_FIELD(stanli_whitening_report, rank),
+    STANLI_FIELD(stanli_whitening_report, n_clipped),
+    STANLI_FIELD(stanli_whitening_report, has_spectrum),
+    STANLI_FIELD(stanli_whitening_report, min_eigenvalue),
+    STANLI_FIELD(stanli_whitening_report, max_eigenvalue),
+    STANLI_FIELD(stanli_whitening_report, n_colors),
+    STANLI_FIELD(stanli_whitening_report, pattern_gradients),
+    STANLI_FIELD(stanli_whitening_report, marginal_gradients),
+    STANLI_FIELD(stanli_whitening_report, final_gradients),
+    STANLI_FIELD(stanli_whitening_report, outer_iterations),
+    STANLI_FIELD(stanli_whitening_report, outer_evaluations),
+    STANLI_FIELD(stanli_whitening_report, pattern_fallback),
+    STANLI_FIELD(stanli_whitening_report, has_precision),
+    STANLI_FIELD(stanli_function_argument, name),
+    STANLI_FIELD(stanli_function_argument, is_int),
+    STANLI_FIELD(stanli_function_argument, reals),
+    STANLI_FIELD(stanli_function_argument, ints),
+    STANLI_FIELD(stanli_function_argument, size),
+    STANLI_FIELD(stanli_function_argument, dims),
+    STANLI_FIELD(stanli_function_argument, dim_size),
 };
 }  // namespace
 

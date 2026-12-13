@@ -167,3 +167,41 @@ test_that("unconstrain_pars takes back what constrain_pars gives for tuples", {
   expect_identical(dim(constrained$m0), c(0L, 3L))
   expect_equal(rstan::unconstrain_pars(sf, constrained), u, tolerance = 1e-14)
 })
+
+test_that("constrain_pars works on approximate fits and zero-sized transformed parameters", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  model <- stanli_model(code = "
+    parameters {
+      real mu;
+      real<lower=0> sigma;
+    }
+    transformed parameters {
+      matrix[0, 3] ztp;
+      real mu2 = 2 * mu;
+    }
+    model {
+      mu ~ normal(0, 1);
+      sigma ~ exponential(1);
+    }
+    generated quantities {
+      matrix[0, 2] zgq;
+    }")
+  u <- c(0.25, log(1.5))
+  fits <- list(
+    variational = as_stanfit(suppressWarnings(
+      variational_model(model, seed = 1, iter = 200, draws = 10, refresh = 0))),
+    pathfinder = as_stanfit(pathfinder_model(model, seed = 1, draws = 10,
+                                             refresh = 0)),
+    laplace = as_stanfit(laplace_model(model, seed = 1, draws = 10,
+                                       refresh = 0))
+  )
+  for (nm in names(fits)) {
+    constrained <- rstan::constrain_pars(fits[[nm]], u)
+    expect_equal(constrained$mu, 0.25, tolerance = 1e-14, info = nm)
+    expect_equal(constrained$sigma, 1.5, tolerance = 1e-14, info = nm)
+    expect_equal(constrained$mu2, 0.5, tolerance = 1e-14, info = nm)
+    expect_identical(length(constrained$ztp), 0L, info = nm)
+    expect_identical(length(constrained$zgq), 0L, info = nm)
+  }
+})

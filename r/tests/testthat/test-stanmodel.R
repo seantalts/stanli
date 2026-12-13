@@ -679,3 +679,47 @@ test_that("sampling() drops a NULL data element with RStan's warning", {
                             data = list(x = 1, d = NULL)),
                "Variable 'd' is NULL.", fixed = TRUE)
 })
+
+test_that("sampling() handles pars filtering on tuple and array-of-tuple models", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  code <- "
+    parameters {
+      real mu;
+      tuple(real, real) tp;
+      array[2] tuple(real, vector[2]) g;
+    }
+    model {
+      mu ~ normal(0, 1);
+      tp.1 ~ normal(0, 1);
+      tp.2 ~ normal(0, 1);
+      for (i in 1:2) {
+        g[i].1 ~ normal(0, 1);
+        g[i].2 ~ normal(0, 1);
+      }
+    }"
+  sm <- as_stanmodel(code)
+
+  sf_mu <- rstan::sampling(sm, chains = 1, iter = 30, warmup = 15, seed = 1,
+                           refresh = 0, pars = "mu")
+  expect_identical(dimnames(as.array(sf_mu))$parameters, c("mu", "lp__"))
+
+  sf_no_tp <- rstan::sampling(sm, chains = 1, iter = 30, warmup = 15, seed = 1,
+                              refresh = 0, pars = "tp", include = FALSE)
+  expect_false(any(startsWith(dimnames(as.array(sf_no_tp))$parameters, "tp")))
+  expect_true("mu" %in% dimnames(as.array(sf_no_tp))$parameters)
+
+  sf_tp1 <- rstan::sampling(sm, chains = 1, iter = 30, warmup = 15, seed = 1,
+                            refresh = 0, pars = "tp:1", include = TRUE)
+  expect_identical(dimnames(as.array(sf_tp1))$parameters, c("tp:1", "lp__"))
+
+  sf_fp_no_tp <- rstan::sampling(sm, chains = 1, iter = 10, warmup = 0, seed = 1,
+                                 refresh = 0, algorithm = "Fixed_param",
+                                 pars = "tp", include = FALSE)
+  expect_false(any(startsWith(dimnames(as.array(sf_fp_no_tp))$parameters, "tp")))
+
+  sf_fp_tp1 <- rstan::sampling(sm, chains = 1, iter = 10, warmup = 0, seed = 1,
+                               refresh = 0, algorithm = "Fixed_param",
+                               pars = "tp:1", include = TRUE)
+  expect_identical(dimnames(as.array(sf_fp_tp1))$parameters, c("tp:1", "lp__"))
+})

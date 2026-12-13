@@ -85,9 +85,7 @@ test_that("saved, thinned warmup is excluded consistently", {
   expect_equal(unname(dim(as_draws_array(fit, inc_warmup = TRUE))[1L]), 101L)
   expect_equal(nrow(bayesplot::log_posterior(fit)), 67L * 2L)
   expect_equal(nrow(bayesplot::log_posterior(fit, inc_warmup = TRUE)), 101L * 2L)
-  post <- fit
-  post$draws <- fit$draws[-seq_len(34L), , , drop = FALSE]
-  s <- summary(post)
+  s <- summary(fit)
   expect_equal(bayesplot::neff_ratio(fit),
                setNames(s$ess_bulk / (67 * 2), s$variable))
   expect_equal(bayesplot::rhat(fit), setNames(s$rhat, s$variable))

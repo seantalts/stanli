@@ -1382,7 +1382,7 @@ def test_tuples_match_cmdstanpy():
     assert np.array_equal(fit["h.2.1:2.1.2"], fit["h[2,1].2[1,2]"])
     mode = m.optimize(seed=1)
     assert list(mode) == columns
-    for name in ["tp", "g", "h", "w"]:
+    for name in ["tp", "g", "h", "w", "m"]:
         assert _same_value(mode[name], draw[name]), (name, mode[name])
     # CmdStanPy's write_stan_json of the same values.
     assert stanli._data_to_json(
@@ -2758,6 +2758,195 @@ def test_models_construct_concurrently_from_python_threads():
     notes = [str(w.message) for w in caught
              if issubclass(w.category, RuntimeWarning)]
     assert notes == [], notes
+
+
+def test_optimize_2d_3d_and_empty_variables():
+    m = stanli.Model(stan_code="""
+        parameters {
+          matrix[2, 3] M;
+        }
+        transformed parameters {
+          matrix[0, 3] Z;
+        }
+        model {
+          for (i in 1:2)
+            for (j in 1:3)
+              M[i, j] ~ normal(10 * i + j, 1);
+        }
+        generated quantities {
+          array[2, 3, 2] real A;
+          for (i in 1:2)
+            for (j in 1:3)
+              for (k in 1:2)
+                A[i, j, k] = 100 * i + 10 * j + k;
+        }
+        """)
+    mode = m.optimize(seed=1)
+    M = mode["M"]
+    assert M.shape == (2, 3), M.shape
+    for i in range(2):
+        for j in range(3):
+            assert M[i, j] == mode[f"M[{i + 1},{j + 1}]"], (i, j, M[i, j])
+            assert abs(M[i, j] - (10 * (i + 1) + (j + 1))) < 1e-3, (i, j, M[i, j])
+    A = mode["A"]
+    assert A.shape == (2, 3, 2), A.shape
+    for i in range(2):
+        for j in range(3):
+            for k in range(2):
+                want = 100 * (i + 1) + 10 * (j + 1) + (k + 1)
+                assert A[i, j, k] == mode[f"A[{i + 1},{j + 1},{k + 1}]"] == want
+    Z = mode["Z"]
+    assert Z.size == 0 and Z.dtype == np.float64, (Z.shape, Z.dtype)
+    empty_res = stanli.OptimizeResult(
+        {"a": 1.0},
+        {"a": ((), np.int64(0)), "Z": ((0, 3), np.empty((0, 3), dtype=np.int64))},
+    )
+    assert empty_res["Z"].shape == (0, 3) and empty_res["Z"].dtype == np.float64
+
+
+def test_laplace_whiten_edge_cases_without_scipy():
+    import stanli.laplace as lp
+
+    m = stanli.Model(stan_code="""
+        parameters {
+          real mu;
+          vector[3] theta;
+        }
+        model {
+          mu ~ std_normal();
+          theta ~ normal(mu, 1);
+        }
+        """)
+
+    # n == 0 guard in _pathfinder_mean must not raise ZeroDivisionError.
+    empty = lp._pathfinder_mean(m, 1, 0)
+    assert empty.shape == (0,) and empty.dtype == np.float64
+
+    # Handle returned by stanli_laplace_whiten must be freed if _interruptible raises.
+    freed = []
+    real_free = lp._lib.stanli_whitening_free
+    real_interruptible = lp._interruptible
+
+    def fake_free(h):
+        freed.append(h)
+        real_free(h)
+
+    def interrupt_after_call(call):
+        real_interruptible(call)
+        raise KeyboardInterrupt("simulated interrupt")
+
+    n = m.n_unconstrained
+    iu = np.arange(1, n, dtype=np.int64)
+    opts = lp._Opts(seed=1, max_outer=10, inner_iter=100,
+                    pattern_tolerance=1e-6, threshold=1e-6, repair=0,
+                    clip=1e-8, dense_pattern=0, dense_hessian=0,
+                    keep_precision=0)
+    with mock.patch.object(lp._lib, "stanli_whitening_free", side_effect=fake_free), \
+         mock.patch.object(lp, "_interruptible", side_effect=interrupt_after_call):
+        try:
+            lp._run(m, np.zeros(n), iu, opts)
+            raise AssertionError("expected KeyboardInterrupt")
+        except KeyboardInterrupt:
+            pass
+    assert len(freed) == 1 and freed[0], f"expected handle to be freed, got {freed}"
+
+
+def test_fit_getitem_and_stan_variables_on_zero_sized_variables():
+    m = stanli.Model(stan_code="""
+        parameters {
+          real mu;
+          vector[0] v0;
+        }
+        transformed parameters {
+          matrix[0, 3] m0;
+        }
+        model {
+          mu ~ std_normal();
+        }
+        generated quantities {
+          vector[0] g0;
+        }
+        """)
+    fit = m.sample(chains=2, warmup=20, samples=5, seed=1)
+    assert fit["v0"].shape == (10, *fit.variables["v0"])
+    assert fit["m0"].shape == (10, *fit.variables["m0"])
+    assert fit["g0"].shape == (10, *fit.variables["g0"])
+    for k in ("v0", "m0", "g0"):
+        assert fit[k].size == 0 and fit[k].dtype == np.float64
+    m0 = fit.stan_variable("m0")
+    assert m0.shape == (10, *fit.variables["m0"]) and m0.dtype == np.float64
+    sv = fit.stan_variables()
+    assert set(sv) == {"mu", "v0", "m0", "g0"}
+    assert sv["mu"].shape == (10,) and sv["mu"].dtype == np.float64
+    for k in ("v0", "m0", "g0"):
+        assert sv[k].shape == (10, *fit.variables[k])
+        assert sv[k].dtype == np.float64
+
+    # Explicit multi-dimensional zero-sized variable (0, 3) keeps trailing dims.
+    fit._variables["m0_2d"] = ((0, 3), np.empty((0, 3), dtype=np.int64))
+    assert fit["m0_2d"].shape == (10, 0, 3) and fit["m0_2d"].dtype == np.float64
+    assert fit.stan_variable("m0_2d").shape == (10, 0, 3)
+
+    empty = m.sample(chains=2, warmup=20, samples=0, save_warmup=False, seed=1)
+    assert empty.n_draws == 0
+    assert empty["mu"].shape == (0,) and empty["mu"].dtype == np.float64
+    for k in ("v0", "m0", "g0"):
+        assert empty[k].shape == (0, *empty.variables[k])
+        assert empty[k].dtype == np.float64
+    em0 = empty.stan_variable("m0")
+    assert em0.shape == (0, *empty.variables["m0"]) and em0.dtype == np.float64
+    esv = empty.stan_variables()
+    assert set(esv) == {"mu", "v0", "m0", "g0"}
+    assert esv["mu"].shape == (0,)
+    for k in ("v0", "m0", "g0"):
+        assert esv[k].shape == (0, *empty.variables[k])
+        assert esv[k].dtype == np.float64
+    empty._variables["m0_2d"] = ((0, 3), np.empty((0, 3), dtype=np.int64))
+    assert empty["m0_2d"].shape == (0, 0, 3) and empty["m0_2d"].dtype == np.float64
+
+
+def test_all_stanli_ctypes_structures_are_verified_against_runtime():
+    import stanli._function as fn_mod
+    import stanli.laplace as lp_mod
+
+    stanli_structs = {
+        cls for cls in ctypes.Structure.__subclasses__()
+        if (cls.__module__ == "stanli"
+            or cls.__module__.startswith("stanli."))
+        and cls is not stanli._FieldLayout
+    }
+    registered = set(stanli._MIRRORS.values())
+    assert stanli_structs == registered, (
+        f"unregistered or extra mirrors: "
+        f"missing={stanli_structs - registered}, "
+        f"extra={registered - stanli_structs}"
+    )
+    assert {fn_mod._Argument, lp_mod._Opts, lp_mod._Report} <= registered
+    stanli._check_layouts(stanli._lib)
+
+    for c_name, cls in [
+        ("stanli_function_argument", fn_mod._Argument),
+        ("stanli_laplace_whiten_opts", lp_mod._Opts),
+        ("stanli_whitening_report", lp_mod._Report),
+    ]:
+        fields = list(cls._fields_)
+        for idx, (fname, ftype) in enumerate(fields):
+            bad_type = (ctypes.c_uint8 if ftype is not ctypes.c_uint8
+                        else ctypes.c_uint64)
+            mutated_fields = fields[:idx] + [(fname, bad_type)] + fields[idx + 1:]
+            mutated = type(
+                f"_Mutated_{c_name}_{fname}",
+                (ctypes.Structure,),
+                {"_fields_": mutated_fields},
+            )
+            try:
+                stanli._check_layouts(stanli._lib, {c_name: mutated})
+            except ImportError as e:
+                assert c_name in str(e), str(e)
+            else:
+                raise AssertionError(
+                    f"mutated {c_name}.{fname} was accepted by _check_layouts"
+                )
 
 
 def main():

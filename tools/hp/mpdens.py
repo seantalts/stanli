@@ -84,11 +84,14 @@ def _terms():
       ((0, 1), lambda y, n: (n / 2 - 1) * mp.log(y)), ((0,), lambda y, n: -y / 2))
     d("inv_chi_square", ((1,), lambda y, n: -(n / 2) * mp.log(2) - lg(n / 2)),
       ((0, 1), lambda y, n: -(n / 2 + 1) * mp.log(y)), ((0,), lambda y, n: -1 / (2 * y)))
-    d("neg_binomial_2", ((1,), lambda n, m, p: lchoose(n + p - 1, n)),
-      ((1, 2), lambda n, m, p: xlogy(n, m) - n * mp.log(m + p) + p * (mp.log(p) - mp.log(m + p))))
+    d("neg_binomial_2",
+      ((2,), lambda n, m, p: lchoose(n + p - 1, n)),
+      ((1,), lambda n, m, p: xlogy(n, m)),
+      ((1, 2), lambda n, m, p: -n * mp.log(m + p) + p * (mp.log(p) - mp.log(m + p))))
     d("neg_binomial_2_log",
       ((2,), lambda n, e, p: lchoose(n + p - 1, n)),
-      ((1, 2), lambda n, e, p: n * e - n * mp.log(mp.exp(e) + p)
+      ((1,), lambda n, e, p: n * e),
+      ((1, 2), lambda n, e, p: -n * mp.log(mp.exp(e) + p)
                                + p * (mp.log(p) - mp.log(mp.exp(e) + p))))
     return T
 

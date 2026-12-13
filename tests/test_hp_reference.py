@@ -750,5 +750,60 @@ class HpOracleFixes(unittest.TestCase):
         self.assertEqual(fn_neg({}), -1)
 
 
+    def test_ledger_accuracy_and_accuracy_run_call_signatures(self):
+        import argparse
+        import inspect
+        import json
+        import tempfile
+        from unittest import mock
+        import accuracy
+        import ledger_accuracy
+
+        self.assertEqual(len(inspect.signature(ledger_accuracy.run).parameters), 5)
+
+        calls = []
+
+        def fake_run(check, stan, dj, pt, env_extra):
+            calls.append((check, stan, dj, pt, env_extra))
+            return [1.0, 2.0, {"a": 1.0}]
+
+        ref = {"points": {"0": {"values": [1.0, 2.0]}}}
+        hp = {"points": {"0": {"lp": "1.0", "grad": ["2.0"], "method": "fd"}}}
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            hp_dir = td_path / "hp"
+            hp_dir.mkdir()
+            (hp_dir / "m1.json").write_text(json.dumps(hp))
+            ledger_path = td_path / "ledger.json"
+            ledger_path.write_text(json.dumps({
+                "version": 1,
+                "true_values": {"main": {"m1": {}}},
+            }))
+            stan_path = td_path / "m1.stan"
+            stan_path.write_text("parameters { real a; } model { a ~ std_normal(); }")
+
+            fake_load = lambda model, tmp, refs: (stan_path, None, ref)
+
+            # Exercise accuracy.score_model
+            with mock.patch.object(accuracy, "load_case", side_effect=fake_load), \
+                 mock.patch.object(accuracy, "run", side_effect=fake_run):
+                scored = accuracy.score_model("m1", hp_dir, "check_bin", {}, td_path)
+            self.assertIn("lp", scored)
+
+            # Exercise ledger_accuracy.add_true_values and write_true_values
+            args = argparse.Namespace(
+                ledger=str(ledger_path), hp=str(hp_dir), check="check_bin", only=["m1"]
+            )
+            with mock.patch.object(ledger_accuracy, "load_case", side_effect=fake_load), \
+                 mock.patch.object(ledger_accuracy, "run", side_effect=fake_run), \
+                 mock.patch.object(ledger_accuracy.v, "load_ulp_ledger",
+                                   side_effect=lambda p: json.loads(pathlib.Path(p).read_text())):
+                ledger_accuracy.add_true_values(args, {}, td_path)
+                ledger_accuracy.write_true_values(args, {}, td_path)
+
+            self.assertEqual(len(calls), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -267,3 +267,34 @@ test_that("as_stanfit leaves the random stream alone and permutes by seed", {
   expect_false(identical(as_stanfit(other)@sim$permutation,
                          sf@sim$permutation))
 })
+
+test_that("as_stanfit(exclude = ...) drops tuple variables by base name", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  model <- stanli_model(code = "
+    parameters {
+      real mu;
+      tuple(real, real) tp;
+      array[2] tuple(real, vector[2]) g;
+    }
+    model {
+      mu ~ normal(0, 1);
+      tp.1 ~ normal(0, 1);
+      tp.2 ~ normal(0, 1);
+      for (i in 1:2) {
+        g[i].1 ~ normal(0, 1);
+        g[i].2 ~ normal(0, 1);
+      }
+    }")
+  fit <- sample_model(model, chains = 1, seed = 1, warmup = 15, samples = 10,
+                      refresh = 0, show_messages = FALSE)
+  sf_no_tp <- as_stanfit(fit, exclude = "tp")
+  expect_false(any(startsWith(sf_no_tp@model_pars, "tp")))
+  expect_false(any(startsWith(dimnames(as.array(sf_no_tp))$parameters, "tp")))
+  expect_true("mu" %in% sf_no_tp@model_pars)
+  expect_true(any(startsWith(sf_no_tp@model_pars, "g.")))
+
+  sf_only_mu <- as_stanfit(fit, exclude = c("tp", "g"))
+  expect_identical(sf_only_mu@model_pars, c("mu", "lp__"))
+  expect_identical(dimnames(as.array(sf_only_mu))$parameters, c("mu", "lp__"))
+})
