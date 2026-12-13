@@ -236,6 +236,12 @@ oracle_gate = "write_array"
 expected_accept = true
 point_profile = "zeros-and-asymmetric"
 numeric_policy = "iterative-ode-solvers"
+# a, b, p[2], and y0[2] (6 scalar parameters) use ~ lognormal(0, 1). Under
+# propto=true, automatic Stage::Data pruning drops lognormal's constant
+# -0.5 * log(2 * pi) that Stan Math's include_summand retains:
+# +6 * 0.5 * log(2 * pi) = 5.513631199228036.
+propto_value_offset = 5.513631199228036
+propto_value_offset_reason = "Automatic Stage::Data propto pruning drops 6 * (-0.5 * log(2 * pi)) from ~ lognormal(0, 1) that Stan Math's include_summand retains."
 
 [[case]]
 id = "stanc3.multi-declaration-blocks"

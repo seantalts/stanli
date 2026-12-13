@@ -93,6 +93,31 @@ def _apply_divergent_points(case: ConstructCase,
     return result
 
 
+def _compare_construct_point(case: ConstructCase, stanli: Observation,
+                             reference: Observation, expectation: Expectation,
+                             gate: Gate) -> OutcomeComparison:
+    """Compare one construct point, subtracting a cataloged propto offset.
+
+    When a construct declares a reviewed propto_value_offset (an analytical
+    additive constant dropped under propto=true that the reference retains),
+    subtract that exact constant from stanli's finite accepted log-density
+    before comparison while keeping gradients, write_array outputs, non-finite
+    checks, and rejections exact.
+    """
+    offset = case.propto_value_offset
+    if (offset is not None and stanli.accepted and stanli.value is not None
+            and math.isfinite(stanli.value)):
+        shifted = dataclasses.replace(stanli, value=stanli.value - offset)
+        comparison = compare_observations(shifted, reference, expectation, gate)
+        details = dict(comparison.details)
+        details["stanli"] = stanli.to_dict()
+        details["propto_value_offset"] = offset
+        details["propto_value_offset_reason"] = case.propto_value_offset_reason
+        details["stanli_shifted_value"] = shifted.value
+        return dataclasses.replace(comparison, details=details)
+    return compare_observations(stanli, reference, expectation, gate)
+
+
 def _observation(response: Mapping[str, object]) -> Observation:
     if response.get("protocol_error"):
         raise ProtocolError(str(response.get("message", "protocol error")))
@@ -325,7 +350,8 @@ def _evaluate_case(case: ConstructCase, reference: ReferenceBuild,
                          "point_index": index,
                          "point": list(point),
                          **dict(transport.details)}, repro, started)
-                comparison = compare_observations(
+                comparison = _compare_construct_point(
+                    case,
                     _observation(stanli_response),
                     _observation(reference_response),
                     Expectation(
