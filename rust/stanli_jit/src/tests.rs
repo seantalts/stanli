@@ -3045,6 +3045,67 @@ fn clif_block_lines(clif: &str) -> Vec<(String, Vec<&str>)> {
     blocks
 }
 
+/// Finds the natural loop blocks containing `seed_idx` from actual CFG edges
+/// (`jump`/`brif` targets) in `blocks`: returns the block indices reachable
+/// backwards from the innermost backedge latch to its loop header (always
+/// containing both the header and the latch).
+fn clif_natural_loop_blocks(blocks: &[(String, Vec<&str>)], seed_idx: usize) -> Vec<usize> {
+    use std::collections::{HashMap, HashSet};
+    let name_to_idx: HashMap<&str, usize> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| (name.as_str(), i))
+        .collect();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    for (i, (_, lines)) in blocks.iter().enumerate() {
+        for line in lines {
+            if !(line.starts_with("jump ") || line.starts_with("brif ")) {
+                continue;
+            }
+            for tok in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if let Some(&dst) = name_to_idx.get(tok) {
+                    if !succs[i].contains(&dst) {
+                        succs[i].push(dst);
+                        preds[dst].push(i);
+                    }
+                }
+            }
+        }
+    }
+    // Collect every backedge `(latch -> header)` (edge to a lower-or-equal
+    // block index in RPO/layout order) whose natural loop contains `seed_idx`,
+    // and pick the smallest (innermost) one.
+    let mut best: Option<Vec<usize>> = None;
+    for (latch, latch_succs) in succs.iter().enumerate() {
+        for &header in latch_succs {
+            if header > latch {
+                continue;
+            }
+            let mut in_loop: HashSet<usize> = [header, latch].into_iter().collect();
+            let mut stack = vec![latch];
+            while let Some(cur) = stack.pop() {
+                if cur == header {
+                    continue;
+                }
+                for &p in &preds[cur] {
+                    if in_loop.insert(p) {
+                        stack.push(p);
+                    }
+                }
+            }
+            if in_loop.contains(&seed_idx) {
+                let mut sorted: Vec<usize> = in_loop.into_iter().collect();
+                sorted.sort_unstable();
+                if best.as_ref().is_none_or(|b| sorted.len() < b.len()) {
+                    best = Some(sorted);
+                }
+            }
+        }
+    }
+    best.expect("expected natural loop containing seed block")
+}
+
 /// Regression test for single-body post-loop dirty flush and decoupled
 /// `lazy_select` across:
 /// - `trip = 0, 1, 2, 10` (verifying `trip == 0` leaves memory untouched),
@@ -3178,19 +3239,21 @@ fn lazy_select_and_postloop_flush_without_peeling() {
             1,
             "nested loop must not duplicate inner body:\n{clif}"
         );
-        // Every block inside the inner loop CFG (from its header up to its
-        // backedge) must have zero stores; the store lives on after_loop.
+        // Every block in the inner natural loop (found via real CFG edges,
+        // including header and latch) must have zero stores; the store lives
+        // on after_loop.
         let blocks = clif_block_lines(&clif);
         let fmul_idx = blocks
             .iter()
             .position(|(_, lines)| lines.iter().any(|l| l.contains("fmul ")))
-            .expect("inner loop header block");
-        let inner_hdr = &blocks[fmul_idx].0;
-        let backedge_idx = blocks
-            .iter()
-            .rposition(|(_, lines)| lines.iter().any(|l| l.contains(inner_hdr.as_str())))
-            .expect("inner loop backedge block");
-        for (name, lines) in &blocks[fmul_idx..=backedge_idx] {
+            .expect("inner loop fmul block");
+        let loop_blks = clif_natural_loop_blocks(&blocks, fmul_idx);
+        assert!(
+            loop_blks.len() >= 2,
+            "expected natural loop with header and latch, got {loop_blks:?}:\n{clif}"
+        );
+        for &bi in &loop_blks {
+            let (name, lines) = &blocks[bi];
             assert!(
                 !lines.iter().any(|l| l.starts_with("store")),
                 "inner loop block {name} must have zero in-loop stores:\n{clif}"
@@ -3258,17 +3321,19 @@ fn lazy_select_and_postloop_flush_without_peeling() {
             2,
             "expected lazy_select to place the 2 exp callouts in separate blocks:\n{clif}"
         );
-        // Every block inside the >=256-op loop CFG must have zero in-loop stores.
+        // Every block in the >=256-op natural loop CFG (including header and
+        // latch) must have zero in-loop stores.
         let body_idx = blocks
             .iter()
             .position(|(_, lines)| lines.iter().filter(|l| l.contains("fadd ")).count() > 200)
             .expect("loop body block");
-        let body_hdr = &blocks[body_idx].0;
-        let backedge_idx = blocks
-            .iter()
-            .rposition(|(_, lines)| lines.iter().any(|l| l.contains(body_hdr.as_str())))
-            .expect("loop backedge block");
-        for (name, lines) in &blocks[body_idx..=backedge_idx] {
+        let loop_blks = clif_natural_loop_blocks(&blocks, body_idx);
+        assert!(
+            loop_blks.len() >= 2,
+            "expected natural loop with header and latch, got {loop_blks:?}"
+        );
+        for &bi in &loop_blks {
+            let (name, lines) = &blocks[bi];
             assert!(
                 !lines.iter().any(|l| l.starts_with("store")),
                 "expected zero in-loop stores in >=256-op loop block {name}"
@@ -6413,6 +6478,69 @@ fn failing_callout_before_adj_accum_flushes_prior_trips() {
     assert_eq!(
         t2.adj[0], 10.0,
         "completed prior trips' adjoint updates must equal 10.0 on fail"
+    );
+}
+
+/// Regression test for Codex R2 P1: an earlier light loop leaves a promoted
+/// `Adj` variable in `self.vars`. A subsequent non-light loop (containing a
+/// `CALL_KERNEL` that updates the same adjoint in memory before failing on
+/// trip 2) must NOT flush the stale SSA variable from the earlier light loop
+/// over the newer in-memory adjoint updates.
+#[test]
+fn non_light_loop_fail_does_not_clobber_adj_with_prior_light_loop_ssa() {
+    use crate::slr1_gen::{adj, LOG1P_CHECKED, OP_FLAG_MAY_THROW};
+    let n = 4usize;
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x1 = b.arg(n as i32, 0);
+    let x2 = b.arg(n as i32, n as u32);
+    let dst = b.arg(1, (2 * n) as u32);
+    let hi_arg = b.arg(1, (2 * n + 1) as u32);
+    let lo = b.konst(0.0);
+    let hi = b.extract(hi_arg, lo);
+    // Loop 1 (light): promotes `dst`'s adjoint cell into `self.vars` and adds
+    // 1.0 + 1.0 + 1.0 + 1.0 = 4.0, flushed on after_loop.
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let v = b.extract(x1, iv);
+        b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[dst, v], &[], 0, 0, 0);
+        vec![]
+    });
+    // Loop 2 (non-light: >= LIGHT_OPS = 1024 ops in its body): updates `dst`'s
+    // adjoint directly in memory (+10.0 on trips 0 and 1 -> 24.0), then fails
+    // on trip 2 via LOG1P_CHECKED(-2.0). Must keep 24.0, NOT clobber back to
+    // 4.0 from Loop 1's stale SSA variable in `self.vars`!
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let v = b.extract(x2, iv);
+        let mut pad = v;
+        for _ in 0..1030 {
+            pad = b.binary(B_ADD, pad, lo);
+        }
+        let z = b.scalar();
+        b.emit(op::UNARY, U_LOG1P, 0, &[pad], &[z], 0, 0, LOG1P_CHECKED);
+        b.ops.last_mut().unwrap().flags = OP_FLAG_MAY_THROW;
+        b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[dst, pad], &[], 0, 0, 0);
+        vec![]
+    });
+    b.cells(fwd, &[dst]);
+    b.entries[0] = fwd;
+    // x1 = [1, 1, 1, 1] (sum = 4.0)
+    // x2 = [10, 10, -2, 10] (trips 0..2 add +20.0 -> 24.0; trip 2 fails)
+    let data = vec![1.0, 1.0, 1.0, 1.0, 10.0, 10.0, -2.0, 10.0, 0.0, 3.0];
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let n_adj = b.functions[fwd as usize].n_adj;
+    let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+    assert_eq!(t0.run(&j0, 0), 1);
+    assert_eq!(t2.run(&j2, 0), 1);
+    assert_eq!(t0.adj[0], 24.0);
+    assert_eq!(
+        t2.adj[0].to_bits(),
+        t0.adj[0].to_bits(),
+        "non-light loop fail must preserve 24.0, not clobber with stale 4.0"
     );
 }
 

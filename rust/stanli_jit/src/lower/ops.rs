@@ -1381,10 +1381,16 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.switch_to_block(bodyb);
         self.push_scope(true);
         self.scopes.last_mut().unwrap().body = body_region;
-        // Pre-seed promoted `Adj` keys touched anywhere in the body so a cold
-        // failure edge positioned before an adjoint write in program order
-        // still flushes updates carried around the backedge from prior trips.
-        if body_region != NONE && (body_region as usize) < self.m.regions.len() {
+        // Pre-seed actively promoted `Adj` keys touched anywhere in the body
+        // so a cold failure edge positioned before an adjoint write in program
+        // order still flushes updates carried around the backedge from prior
+        // trips. Gated on active promotion (`light_depth > 0` or `held`) so a
+        // later non-light loop never flushes a stale SSA variable left over in
+        // `self.vars` from an earlier light loop.
+        if (self.light_depth > 0 || !self.held.is_empty())
+            && body_region != NONE
+            && (body_region as usize) < self.m.regions.len()
+        {
             let mut keys = Vec::new();
             let mut seen = HashSet::default();
             let mut on_stack = vec![false; self.m.regions.len()];
@@ -1398,7 +1404,12 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             let fail_adj: Vec<(Sp, i64)> = keys
                 .into_iter()
-                .filter(|k| k.0 == Sp::Adj && self.vars.contains_key(k))
+                .filter(|k| {
+                    k.0 == Sp::Adj
+                        && self.vars.contains_key(k)
+                        && ((self.light_depth > 0 && self.promo.slots.contains(k))
+                            || self.held.contains(k))
+                })
                 .collect();
             self.scopes.last_mut().unwrap().fail_adj_keys = fail_adj;
         }
