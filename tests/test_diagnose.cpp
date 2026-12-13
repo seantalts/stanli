@@ -292,9 +292,7 @@ int main() {
 
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const std::vector<double> mixed = {
-        1.0, 2.0,
-        nan, 4.0,
-        3.0, 6.0,
+        1.0, 2.0, nan, 4.0, 3.0, 6.0,
     };
     const DrawSet d_nan{mixed.data(), 1, 3, 2};
     const auto sn = summarize(d_nan, {"has_nan", "finite"});
