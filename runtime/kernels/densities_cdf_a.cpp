@@ -15,12 +15,22 @@
 #include "densities_impl.hpp"
 
 #include <stanli/density_layout.hpp>
+#include <stanli/recorder.hpp>
 
+// Included after <stanli/recorder.hpp> so rvar overloads (e.g. value_of_rec)
+// are visible to two-phase lookup inside Stan Math headers.
+#include <stan/math/prim.hpp>
+
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace stanli {
 namespace dens {
@@ -381,6 +391,63 @@ void cdf_fwd_dispatch(Opcode code, KernelCtx& ctx, F&& f) {
   std::array<bool, 4> is_scalar = {false, false, false, false};
   for (int k = 0; k < NArgs; ++k) is_scalar[k] = (ctx.in[k].len == 1);
   cdf_fwd_vec_planned<NArgs>(code, ctx, plan, is_scalar, std::forward<F>(f));
+}
+
+void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
+  static constexpr const char* fn = "poisson_lcdf";
+  const DensityMode mode = density_mode(ctx);
+  if (mode.elementwise)
+    throw std::runtime_error("cdf: elementwise variant not implemented");
+  const int64_t nn = ctx.n_idata, nl = ctx.in[0].len;
+  const int* nv = ctx.idata;
+  const double* lam = ctx.in[0].data;
+  if (nn != 1 && nl != 1 && nn != nl) {
+    stan::math::check_consistent_sizes(
+        fn, "Random variable", Eigen::Map<const Eigen::VectorXi>(nv, nn),
+        "Rate parameter", Eigen::Map<const Eigen::VectorXd>(lam, nl));
+  }
+  for (int64_t i = 0; i < nl; ++i)
+    stan::math::check_nonnegative(fn, "Rate parameter", lam[i]);
+  double* dlam = ctx.scratch;
+  double* connected = dlam + nl;
+  if (nn == 0 || nl == 0) {
+    ctx.out.data[0] = 0.0;
+    *connected = 0.0;
+    return;
+  }
+  for (int64_t i = 0; i < nn; ++i) {
+    if (nv[i] < 0) {
+      if (!values_only(ctx) && mode.is_active(0)) std::fill_n(dlam, nl, 0.0);
+      ctx.out.data[0] = stan::math::NEGATIVE_INFTY;
+      *connected = 1.0;
+      return;
+    }
+  }
+  const int64_t N = std::max(nn, nl);
+  const bool l_act = !values_only(ctx) && mode.is_active(0);
+  const int64_t sn = nn == 1 ? 0 : 1;
+  const int64_t sl = nl == 1 ? 0 : 1;
+  double P = 0.0;
+  double dlam_sum = 0.0;
+  for (int64_t i = 0; i < N; ++i) {
+    const double n_val = static_cast<double>(nv[i * sn]);
+    const double l_val = lam[i * sl];
+    const double log_p = std::log(stan::math::gamma_q(n_val + 1.0, l_val));
+    P += log_p;
+    if (l_act) {
+      // Match Stan Math's exact formula (using stan::math::lgamma for MinGW
+      // parity), preserving bitwise parity with stan::math::poisson_lcdf.
+      const double g = -std::exp(n_val * std::log(l_val) - l_val -
+                                 stan::math::lgamma(n_val + 1.0) - log_p);
+      if (nl > 1)
+        dlam[i] = g;
+      else
+        dlam_sum += g;
+    }
+  }
+  if (l_act && nl == 1) dlam[0] = dlam_sum;
+  ctx.out.data[0] = P;
+  *connected = 1.0;
 }
 
 }  // namespace

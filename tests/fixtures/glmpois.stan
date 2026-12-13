@@ -1,5 +1,5 @@
 // The GLM fast paths brms and rstanarm emit directly. These bind their
-// arguments explicitly instead of through mask_dispatch, so they are the
+// arguments explicitly instead of through the scalar density kernels, so they are the
 // one density shape whose propto bit and activity mask travel a different
 // route -- and the route was missing, which cost poisson_log_glm's lp
 // sum(log(y!)) against CmdStan while its gradients were already exact.

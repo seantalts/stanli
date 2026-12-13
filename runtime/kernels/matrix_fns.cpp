@@ -1050,8 +1050,7 @@ VarV tail_v(const KernelCtx& ctx, int k, int64_t n) {
 }
 // A length-1 slot enters stan-math as a scalar rather than a
 // one-element vector: the sequence views broadcast a scalar but require
-// vectors to match sizes. That is the same rule bind_args_m follows in
-// densities_impl.hpp, and getting it wrong is not a size error -- it is
+// vectors to match sizes. Getting it wrong is not a size error -- it is
 // every observation evaluated with element 0's parameters, which is what
 // the sweep caught in the old scalar-only wiener tail.
 using TailArg = std::variant<stan::math::var, VarV>;
