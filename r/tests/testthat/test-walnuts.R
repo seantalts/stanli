@@ -148,7 +148,7 @@ test_that("sample_walnuts uses Pathfinder starts with the requested seed and cha
     a <- walnuts_fit(model, chains = 2, seed = 303, chain_id = 5,
                      warmup = 30, samples = 10, pathfinder_init = options)
     starts <- .Call("stanli_r_pathfinder_inits", a$model$ptr, 303L, 2L,
-                     unname(stanli:::.pathfinder_init_options(options)), 5L)
+                     stanli:::.pathfinder_init_options(options), 5L)
     explicit <- walnuts_fit(model, chains = 2, seed = 303, chain_id = 5,
                             warmup = 30, samples = 10, init = starts)
     expect_identical(a$unconstrained, explicit$unconstrained)
@@ -177,7 +177,7 @@ test_that("sample_walnuts runs Pathfinder after rebuilding random transformed da
   a <- walnuts_fit(model, chains = 2, seed = 12, warmup = 30,
                    samples = 10, pathfinder_init = list())
   starts <- .Call("stanli_r_pathfinder_inits", a$model$ptr, 12L, 2L,
-                   unname(stanli:::.pathfinder_init_options(list())), 1L)
+                   stanli:::.pathfinder_init_options(list()), 1L)
   explicit <- walnuts_fit(a$model, chains = 2, seed = 12, warmup = 30,
                            samples = 10, init = starts)
   expect_identical(a$draws, explicit$draws)

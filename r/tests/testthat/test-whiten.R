@@ -347,7 +347,9 @@ test_that("laplace_whiten validates uint32 seeds and passes large seeds through"
       .Call("stanli_r_pathfinder_mean", m$ptr, s, 100L, 1L, PACKAGE = "stanli"),
       "seed"
     )
-    opts <- list(s, 1L, 10L, 1e-6, 1e-6, 0L, 1e-8, FALSE, FALSE)
+    opts <- list(seed = s, max_outer = 1L, inner_iter = 10L,
+                 pattern_tolerance = 1e-6, threshold = 1e-6, repair = 0L,
+                 clip = 1e-8, dense_pattern = FALSE, dense_hessian = FALSE)
     expect_error(
       .Call("stanli_r_laplace_whiten", m$ptr, numeric(n), iu0, opts,
             PACKAGE = "stanli"),

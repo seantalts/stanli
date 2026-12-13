@@ -266,11 +266,16 @@ laplace_whiten <- function(model, latent = NULL, init = NULL, seed = NULL,
       stop("init must be a numeric vector of length ", n, call. = FALSE)
     q_start <- as.double(init)
   }
-  options <- list(seed, as.integer(max_outer),
-                  as.integer(inner_iter), as.double(pattern_tolerance),
-                  as.double(threshold),
-                  match(repair, c("abs", "abs_dense", "clip")) - 1L,
-                  as.double(clip), pattern == "dense", hessian == "dense")
+  options <- list(
+    seed = seed,
+    max_outer = as.integer(max_outer),
+    inner_iter = as.integer(inner_iter),
+    pattern_tolerance = as.double(pattern_tolerance),
+    threshold = as.double(threshold),
+    repair = match(repair, c("abs", "abs_dense", "clip")) - 1L,
+    clip = as.double(clip),
+    dense_pattern = pattern == "dense",
+    dense_hessian = hessian == "dense")
   r <- .Call("stanli_r_laplace_whiten", model$ptr, q_start, iu - 1, options)
   algorithm_interrupt(r, "laplace_whiten")
   for (w in r$warnings) warning(w, call. = FALSE)

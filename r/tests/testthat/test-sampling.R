@@ -919,7 +919,7 @@ test_that("Pathfinder starts are keyed on the first chain id", {
   fit <- sample_model(m, chains = 1, chain_id = 2, seed = 5, warmup = 30,
                       samples = 10, refresh = 0, pathfinder_init = list())
   starts <- .Call("stanli_r_pathfinder_inits", m$ptr, 5L, 1L,
-                  unname(stanli:::.pathfinder_init_options(list())), 2L)
+                  stanli:::.pathfinder_init_options(list()), 2L)
   explicit <- sample_model(m, chains = 1, chain_id = 2, seed = 5, warmup = 30,
                            samples = 10, refresh = 0, init = starts)
   expect_identical(fit$draws, explicit$draws)

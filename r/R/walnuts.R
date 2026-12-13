@@ -113,7 +113,7 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
   n <- model$n_unconstrained
   if (!is.null(pathfinder_init)) {
     init <- .Call("stanli_r_pathfinder_inits", model$ptr, as.integer(seed),
-                  as.integer(chains), unname(pathfinder_init), chain_id)
+                  as.integer(chains), pathfinder_init, chain_id)
     algorithm_interrupt(init, "Pathfinder initialization")
   }
   starts <- algorithm_inits(model, init, chains)
@@ -130,8 +130,10 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
       numeric(0)
     started <- proc.time()[["elapsed"]]
     res <- .Call("stanli_r_walnuts", model$ptr,
-                 list(as.integer(seed), warmup, samples, max_error, refresh,
-                      chain_id + chain - 1L, init_radius), start)
+                 list(seed = as.integer(seed), warmup = warmup,
+                      samples = samples, max_error = max_error,
+                      refresh = refresh, chain_id = chain_id + chain - 1L,
+                      init_radius = init_radius), start)
     seconds[chain] <- proc.time()[["elapsed"]] - started
     algorithm_interrupt(res, "sampling")
     # C fills rows column-fastest; see sample_model().

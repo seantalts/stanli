@@ -143,23 +143,21 @@ let compile_with_settings ?include_source ?stdlib_mode
     | Error error, _ -> Error error
     | Ok mir, None -> split mir
     | Ok mir, Some settings -> (
-      (* Tuples are split before pruning, so pruned and unpruned compiles
-         name their temporaries alike. *)
-      match split mir with
-      | Error error -> Error error
-      | Ok split -> (
-          let candidate =
-            if prune_unused_sections then
-              if model_only then prune_portable_procedures split
-              else {split with reverse_mode_log_prob= []; unconstrain_array= []}
-            else split in
-          match
-            Common.ICE.with_exn_message (fun () ->
-                Analysis_and_optimization.Optimize.optimization_suite ~settings
-                  candidate)
-          with
-          | Error internal -> Error (Internal_error internal)
-          | Ok optimized -> Ok optimized ) ) in
+        let pruned =
+          if prune_unused_sections then
+            if model_only then prune_portable_procedures mir
+            else {mir with reverse_mode_log_prob= []; unconstrain_array= []}
+          else mir in
+        match split pruned with
+        | Error error -> Error error
+        | Ok candidate -> (
+            match
+              Common.ICE.with_exn_message (fun () ->
+                  Analysis_and_optimization.Optimize.optimization_suite
+                    ~settings candidate)
+            with
+            | Error internal -> Error (Internal_error internal)
+            | Ok optimized -> Ok optimized ) ) in
   {result; warnings= compiled.warnings}
 
 let compile_mir_with_passes_uncached ?include_source ?stdlib_mode

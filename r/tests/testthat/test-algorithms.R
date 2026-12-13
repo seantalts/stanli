@@ -146,8 +146,12 @@ test_that("multi-path Pathfinder is refused", {
     expect_error(pathfinder_model(model, num_paths = paths),
                  "multi-path Pathfinder is not available.*num_paths = 1")
   # the runtime refuses it too, for callers that do not come through here
-  opts <- list(1L, 2L, 100L, 100L, 25L, 1000L, 5L, 0.001, 1e-12, 1e4, 1e-8,
-               1e7, 1e-8, 2, TRUE, TRUE, 0L)
+  opts <- list(seed = 1L, num_paths = 2L, num_draws = 100L,
+               num_psis_draws = 100L, num_elbo_draws = 25L,
+               max_lbfgs_iters = 1000L, history_size = 5L, init_alpha = 0.001,
+               tol_obj = 1e-12, tol_rel_obj = 1e4, tol_grad = 1e-8,
+               tol_rel_grad = 1e7, tol_param = 1e-8, init_radius = 2,
+               psis_resample = TRUE, calculate_lp = TRUE, refresh = 0L)
   expect_error(.Call("stanli_r_pathfinder", model$ptr, opts, numeric(0)),
                "num_paths must be 1")
   expect_false("single_path_draws" %in% names(formals(pathfinder_model)))
