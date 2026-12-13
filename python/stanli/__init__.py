@@ -2498,7 +2498,7 @@ class Model:
                     "pathfinder_init does not apply with fixed_param=True")
             if metric not in _METRICS:
                 raise ValueError(
-                    f"metric must be one of {", ".join(_METRICS)}, got {metric!r}")
+                    f"metric must be one of {', '.join(_METRICS)}, got {metric!r}")
             _check_step_size(step_size)
             w = _int_arg("warmup", warmup)
             if w < 0:
