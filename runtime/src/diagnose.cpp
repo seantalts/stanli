@@ -64,14 +64,32 @@ double ebfmi(const double* energy, int64_t n, int64_t stride) {
 std::vector<ParamSummary> summarize(const DrawSet& d,
                                     const std::vector<std::string>& names) {
   std::vector<ParamSummary> out;
+  if (d.n_cols <= 0) return out;
   out.reserve((size_t)d.n_cols);
-  const int64_t n_total = d.n_chains * d.n_draws;
+  const int64_t n_total =
+      (d.n_chains > 0 && d.n_draws > 0) ? d.n_chains * d.n_draws : 0;
+  const auto fill_nan = [](ParamSummary& s) {
+    s.mean = s.sd = s.mcse_mean = s.mcse_sd = kNaN;
+    s.q5 = s.q50 = s.q95 = kNaN;
+    s.ess_bulk = s.ess_tail = kNaN;
+    s.rhat = s.rhat_bulk = s.rhat_tail = kNaN;
+  };
   for (int64_t j = 0; j < d.n_cols; ++j) {
     ParamSummary s;
     if (j < (int64_t)names.size()) s.name = names[(size_t)j];
+    if (n_total <= 0 || d.draws == nullptr) {
+      fill_nan(s);
+      out.push_back(std::move(s));
+      continue;
+    }
 
     const Eigen::MatrixXd m = column_of(d, j);
     const Eigen::VectorXd flat = m.reshaped();
+    if (flat.hasNaN()) {
+      fill_nan(s);
+      out.push_back(std::move(s));
+      continue;
+    }
 
     s.mean = flat.mean();
     // Sample sd (n-1), matching stansummary.
@@ -110,13 +128,14 @@ FitDiagnostics diagnose(const DrawSet& d,
   fd.n_draws = d.n_draws;
   fd.max_depth = max_depth;
 
-  if (stats != nullptr) {
+  if (stats != nullptr && d.n_chains > 0) {
     fd.divergent_by_chain.assign((size_t)d.n_chains, 0);
     fd.max_treedepth_by_chain.assign((size_t)d.n_chains, 0);
     fd.ebfmi_by_chain.assign((size_t)d.n_chains, kNaN);
     fd.stepsize_by_chain.assign((size_t)d.n_chains, kNaN);
     fd.accept_stat_by_chain.assign((size_t)d.n_chains, kNaN);
     for (int64_t c = 0; c < d.n_chains; ++c) {
+      if (d.n_draws <= 0) continue;
       const double* base = stats + c * d.n_draws * N_SAMPLER_COLS;
       double acc = 0;
       for (int64_t i = 0; i < d.n_draws; ++i) {

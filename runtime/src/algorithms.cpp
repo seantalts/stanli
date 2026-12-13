@@ -43,6 +43,7 @@ AlgorithmResult run_fixed_param(Executor& ex, const AlgorithmHost& host,
   });
   if (out.return_code != 0 || out.interrupted) return out;
   out.n_columns = (int64_t)model.n_columns();
+  out.n_rows = (int64_t)rows.rows();
   out.values = std::move(rows.values());
   return out;
 }
@@ -73,6 +74,7 @@ AlgorithmResult run_laplace(Executor& ex, const AlgorithmHost& host,
   });
   if (out.return_code != 0 || out.interrupted) return out;
   out.n_columns = (int64_t)model.n_columns();
+  out.n_rows = (int64_t)rows.rows();
   out.lp.resize(rows.rows());
   out.lp_approx.resize(rows.rows());
   for (size_t i = 0; i < rows.rows(); ++i) {
@@ -117,6 +119,7 @@ AlgorithmResult run_variational(Executor& ex, const AlgorithmHost& host,
   out.n_columns = (int64_t)model.n_columns();
   const size_t width = model.n_columns();
   const size_t draws = rows.rows() - 1;
+  out.n_rows = (int64_t)draws;
   std::vector<double>& all = rows.values();
   out.mean.assign(all.begin(), all.begin() + (std::ptrdiff_t)width);
   out.values.assign(all.begin() + (std::ptrdiff_t)width, all.end());

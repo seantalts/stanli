@@ -3272,6 +3272,422 @@ def test_non_nuts_fit_errors_and_validation():
         raise AssertionError("refresh=-1 accepted by variational")
 
 
+
+def test_laplace_constrained_jacobian_difference():
+    code = """
+    parameters {
+      real<lower=0> sigma;
+    }
+    model {
+      sigma ~ gamma(2, 1);
+    }
+    """
+    model = stanli.Model(stan_code=code)
+    fit_jac = model.laplace(seed=11, draws=400, jacobian=True)
+    fit_nojac = model.laplace(seed=11, draws=400, jacobian=False)
+    # Without Jacobian: mode of gamma(2, 1) is sigma = 1 -> log(sigma) = 0.
+    # With Jacobian (+log(sigma)): mode is sigma = 2 -> log(sigma) = log(2).
+    assert abs(fit_nojac.mode[0] - 0.0) < 1e-3, fit_nojac.mode
+    assert abs(fit_jac.mode[0] - np.log(2.0)) < 1e-3, fit_jac.mode
+    assert abs(fit_jac.mode[0] - fit_nojac.mode[0]) > 0.5
+    assert fit_jac["sigma"].mean() > fit_nojac["sigma"].mean() + 0.5
+
+
+def test_variational_correlated_meanfield_vs_fullrank():
+    code = """
+    parameters {
+      vector[2] x;
+    }
+    model {
+      matrix[2, 2] Sigma = [[1.0, 0.9], [0.9, 1.0]];
+      x ~ multi_normal([0.0, 0.0]', Sigma);
+    }
+    """
+    model = stanli.Model(stan_code=code)
+    mf = model.variational(algorithm="meanfield", seed=21, draws=2000,
+                           show_messages=False)
+    fr = model.variational(algorithm="fullrank", seed=21, draws=2000,
+                           show_messages=False)
+    corr_mf = np.corrcoef(mf["x[1]"], mf["x[2]"])[0, 1]
+    corr_fr = np.corrcoef(fr["x[1]"], fr["x[2]"])[0, 1]
+    assert abs(corr_mf) < 0.15, f"expected ~0 meanfield corr, got {corr_mf}"
+    assert corr_fr > 0.6, f"expected strong fullrank corr, got {corr_fr}"
+
+
+def test_calculate_lp_false_column_order_and_values():
+    model, _, _ = _conjugate_normal_model()
+    lp_with = model.laplace(seed=31, draws=40, calculate_lp=True)
+    lp_without = model.laplace(seed=31, draws=40, calculate_lp=False)
+    assert lp_without.sampler_columns == ("lp__", "lp_approx__")
+    assert np.all(np.isnan(lp_without["lp__"]))
+    assert np.all(np.isfinite(lp_without["lp_approx__"]))
+    assert np.allclose(lp_without["lp_approx__"], lp_with["lp_approx__"])
+
+    # In single-path Pathfinder, the first num_elbo_draws already have lp__
+    # evaluated for the ELBO; calculate_lp=False skips lp__ for the rest.
+    pf_with = model.pathfinder(seed=31, draws=40, num_elbo_draws=10,
+                               calculate_lp=True)
+    pf_without = model.pathfinder(seed=31, draws=40, num_elbo_draws=10,
+                                  calculate_lp=False)
+    assert pf_without.sampler_columns == ("lp__", "lp_approx__", "path__")
+    assert np.all(np.isfinite(pf_without["lp__"][:10]))
+    assert np.all(np.isnan(pf_without["lp__"][10:]))
+    assert np.all(np.isfinite(pf_without["lp_approx__"]))
+    assert np.allclose(pf_without["lp__"][:10], pf_with["lp__"][:10])
+    assert np.allclose(pf_without["lp_approx__"], pf_with["lp_approx__"])
+    assert np.all(pf_without["path__"] == 1.0)
+
+
+def test_fixed_param_edge_cases_and_summary():
+    # 1. samples=0 + summary() does not segfault and returns NaN stats.
+    model, _, _ = _conjugate_normal_model()
+    zero = model.fixed_param(chains=2, samples=0, seed=1)
+    assert zero.draws().shape == (2, 0, len(zero.names))
+    s_zero = zero.summary()
+    assert s_zero.names == zero.names
+    assert np.all(np.isnan(s_zero.stats))
+    assert "mu" in str(s_zero)
+
+    # 2. Rejected GQ rows produce NaNs; summary() handles them cleanly.
+    rej_code = """
+    generated quantities {
+      real y = normal_rng(0, 1);
+      real ok = 1.0;
+      if (y < 0) reject("negative y");
+    }
+    """
+    rej_model = stanli.Model(stan_code=rej_code)
+    rej_fit = rej_model.fixed_param(chains=1, samples=40, seed=1,
+                                    show_messages=False)
+    assert np.any(np.isnan(rej_fit["y"]))
+    s_rej = rej_fit.summary()
+    assert np.all(np.isnan(s_rej.stats[s_rej.names.index("y")]))
+    assert "y" in str(s_rej)
+
+    # 3. chain_id matches corresponding chain in multi-chain fixed_param and sample.
+    gq_model = stanli.Model(
+        stan_code="generated quantities { real y = normal_rng(0, 1); }"
+    )
+    two = gq_model.fixed_param(chains=2, samples=8, seed=7, chain_id=1)
+    second = gq_model.fixed_param(chains=1, samples=8, seed=7, chain_id=2)
+    assert np.array_equal(two.draws("y")[1], second.draws("y")[0])
+
+    s_two = model.sample(chains=2, warmup=20, samples=10, seed=7, chain_id=1,
+                         refresh=0)
+    s_second = model.sample(chains=1, warmup=20, samples=10, seed=7, chain_id=2,
+                            refresh=0)
+    assert np.array_equal(s_two.draws("mu")[1], s_second.draws("mu")[0])
+
+    # 4. Non-divisible thin count: ceil(10 / 3) == 4.
+    thinned = gq_model.fixed_param(chains=1, samples=10, thin=3, seed=5)
+    assert thinned.n_draws == 4
+
+    # 5. Zero-column model `model {}` preserves draw count across algorithms.
+    empty = stanli.Model(stan_code="model {}")
+    fp0 = empty.fixed_param(chains=2, samples=6, seed=1)
+    assert fp0.draws().shape == (2, 6, 0)
+    assert len(fp0.summary()) == 0
+    lp0 = empty.laplace(draws=6, seed=1)
+    assert lp0.draws().shape == (1, 6, 0)
+    pf0 = empty.pathfinder(draws=6, seed=1)
+    assert pf0.draws().shape == (1, 6, 0)
+    vi0 = empty.variational(draws=6, seed=1, adapt_engaged=False,
+                            show_messages=False)
+    assert vi0.draws().shape == (1, 6, 0)
+    # Default ADVI adaptation on a 0-parameter model fails in Stan's adapt_eta.
+    try:
+        empty.variational(draws=6, seed=1, show_messages=False)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("default ADVI unexpectedly succeeded on model {}")
+
+
+def test_sample_fixed_param_validation_and_threads():
+    gq = stanli.Model(
+        stan_code="generated quantities { real y = normal_rng(0, 1); }"
+    )
+    # Invalid / NUTS-only options must be rejected even with fixed_param=True.
+    for bad_kw in (
+        {"warmup": -1},
+        {"warmup": 500},
+        {"delta": -0.1},
+        {"delta": 0.9},
+        {"max_depth": 0},
+        {"max_depth": 12},
+        {"parallel_chains": 0},
+        {"save_warmup": True},
+        {"metric": "dense_e"},
+    ):
+        try:
+            gq.sample(fixed_param=True, chains=1, samples=5, seed=1, **bad_kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"sample(fixed_param=True, {bad_kw}) was accepted")
+
+    # warmup=0 is allowed as a CmdStan idiom, and chain_id is forwarded.
+    f1 = gq.sample(fixed_param=True, warmup=0, chains=1, samples=6, seed=9,
+                   chain_id=3, refresh=0)
+    f2 = gq.fixed_param(chains=1, samples=6, seed=9, chain_id=3, refresh=0)
+    assert np.array_equal(f1.draws(), f2.draws())
+
+    # threads_per_chain triggers DeprecationWarning and rebuilds model handle.
+    assert gq.threads_per_chain == 1
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        f_thr = gq.sample(fixed_param=True, chains=1, samples=4, seed=9,
+                          threads_per_chain=2, refresh=0)
+    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
+    assert gq.threads_per_chain == 2
+    assert f_thr.threads_per_chain == 2
+
+
+def test_boolean_int_args_and_laplace_mode_validation():
+    model, _, _ = _conjugate_normal_model()
+    bool_calls = [
+        lambda: model.fixed_param(chains=True, samples=5, seed=1),
+        lambda: model.fixed_param(chains=1, samples=True, seed=1),
+        lambda: model.fixed_param(chains=1, samples=5, thin=True, seed=1),
+        lambda: model.fixed_param(chains=1, samples=5, chain_id=True, seed=1),
+        lambda: model.laplace(draws=True, seed=1),
+        lambda: model.pathfinder(draws=True, seed=1),
+        lambda: model.pathfinder(num_paths=True, draws=5, seed=1),
+        lambda: model.pathfinder(chain_id=True, draws=5, seed=1),
+        lambda: model.variational(draws=True, seed=1),
+        lambda: model.variational(iter=True, draws=5, seed=1),
+        lambda: model.variational(chain_id=True, draws=5, seed=1),
+        lambda: model.sample(chains=True, warmup=10, samples=5, seed=1,
+                             refresh=0),
+        lambda: model.sample(chain_id=True, chains=1, warmup=10, samples=5,
+                             seed=1, refresh=0),
+    ]
+    for fn in bool_calls:
+        try:
+            fn()
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError("boolean accepted for integer argument")
+
+    # Laplace mode validation: reject scalar, 2-D, bool, complex.
+    for bad_mode, expected in (
+        (0.5, ValueError),
+        (np.array([[0.5]]), ValueError),
+        (np.array([True]), TypeError),
+        (np.array([1.0 + 0.0j]), TypeError),
+    ):
+        try:
+            model.laplace(draws=5, mode=bad_mode, seed=1)
+        except expected:
+            pass
+        else:
+            raise AssertionError(
+                f"laplace accepted invalid mode {bad_mode!r}")
+
+
+def test_model_reentrancy_guard_via_stdout():
+    model, _, _ = _conjugate_normal_model()
+    reenter_attempted = []
+
+    class ReenteringStdout:
+        def write(self, text):
+            if not reenter_attempted:
+                reenter_attempted.append(text)
+                model.log_prob_grad(np.array([0.0]))
+            return len(text)
+
+        def flush(self):
+            pass
+
+    old_stdout = sys.stdout
+    sys.stdout = ReenteringStdout()
+    try:
+        try:
+            model.fixed_param(chains=1, samples=5, seed=1, refresh=1,
+                              show_messages=True)
+        except RuntimeError as e:
+            assert "re-entered" in str(e)
+        else:
+            raise AssertionError("re-entrant Model call was not blocked")
+    finally:
+        sys.stdout = old_stdout
+    assert reenter_attempted
+    # Model remains healthy and usable afterwards.
+    lp, grad = model.log_prob_grad(np.array([0.0]))
+    assert np.isfinite(lp) and np.all(np.isfinite(grad))
+
+
+def test_interrupt_watch_tripped_after_native_return():
+    orig_cls = stanli._InterruptWatch
+
+    class TrippingWatch(orig_cls):
+        pass
+
+    created = []
+    def make_watch(show_messages=True):
+        w = TrippingWatch(show_messages)
+        created.append(w)
+        return w
+
+    stanli._InterruptWatch = make_watch
+    try:
+        # _run_service_call raises KeyboardInterrupt when watch.tripped is True
+        # even if native interrupted flag remained 0.
+        try:
+            stanli._run_service_call(
+                lambda _log, _poll, _intr: (
+                    setattr(created[-1], "tripped", True), 0)[1],
+                show_messages=False)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError(
+                "_run_service_call swallowed watch.tripped")
+
+        # _interruptible does the same.
+        try:
+            stanli._interruptible(
+                lambda _poll, _intr: (
+                    setattr(created[-1], "tripped", True), 0)[1],
+                show_messages=False)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("_interruptible swallowed watch.tripped")
+    finally:
+        stanli._InterruptWatch = orig_cls
+
+
+def test_show_messages_false_suppresses_rebuild_and_laplace_optimize():
+    code = """
+    transformed data {
+      real u = normal_rng(0, 1);
+      print("TD_REBUILD_MSG");
+    }
+    parameters {
+      real mu;
+    }
+    model {
+      print("MODEL_EVAL_MSG");
+      mu ~ normal(u, 1);
+    }
+    """
+    buf = io.StringIO()
+    old_stdout = sys.stdout
+    try:
+        model = stanli.Model(stan_code=code, seed=1)
+        sys.stdout = buf
+        # Different seed triggers transformed_data_rng rebuild.
+        model.fixed_param(chains=1, samples=2, seed=2, show_messages=False)
+        # Different seed + mode=None triggers rebuild AND auto-optimize.
+        model.laplace(seed=3, draws=5, mode=None, show_messages=False)
+    finally:
+        sys.stdout = old_stdout
+    output = buf.getvalue()
+    assert "TD_REBUILD_MSG" not in output, f"leaked rebuild output: {output!r}"
+    assert "MODEL_EVAL_MSG" not in output, f"leaked optimize output: {output!r}"
+
+
+def test_unaligned_numpy_inputs():
+    model, _, _ = _conjugate_normal_model()
+    raw = np.zeros(1 + 8, dtype=np.uint8)
+    unaligned = raw[1:].view(np.float64)
+    unaligned[0] = 0.25
+    assert not unaligned.flags.aligned
+    aligned = np.array([0.25], dtype=np.float64)
+
+    fp_u = model.fixed_param(chains=1, samples=5, seed=1, inits=unaligned)
+    fp_a = model.fixed_param(chains=1, samples=5, seed=1, inits=aligned)
+    assert np.array_equal(fp_u.draws(), fp_a.draws())
+
+    opt_u = model.optimize(seed=1, init=unaligned, jacobian=True)
+    opt_a = model.optimize(seed=1, init=aligned, jacobian=True)
+    assert np.array_equal(opt_u.unconstrained, opt_a.unconstrained)
+
+    lp_u = model.laplace(seed=1, draws=10, mode=unaligned)
+    lp_a = model.laplace(seed=1, draws=10, mode=aligned)
+    assert np.array_equal(lp_u.draws(), lp_a.draws())
+
+    pf_u = model.pathfinder(seed=1, draws=10, init=unaligned)
+    pf_a = model.pathfinder(seed=1, draws=10, init=aligned)
+    assert np.array_equal(pf_u.draws(), pf_a.draws())
+
+    vi_u = model.variational(seed=1, draws=10, init=unaligned,
+                             show_messages=False)
+    vi_a = model.variational(seed=1, draws=10, init=aligned,
+                             show_messages=False)
+    assert np.array_equal(vi_u.draws(), vi_a.draws())
+
+    s_u = model.sample(chains=1, warmup=10, samples=5, seed=1, inits=unaligned,
+                       refresh=0)
+    s_a = model.sample(chains=1, warmup=10, samples=5, seed=1, inits=aligned,
+                       refresh=0)
+    assert np.array_equal(s_u.draws(), s_a.draws())
+
+
+def test_legacy_nuts_fit_unpickle_compat():
+    model, _, _ = _conjugate_normal_model()
+    fit = model.sample(chains=2, warmup=20, samples=20, seed=1, refresh=0)
+    # Strip post-branch attributes to simulate a pre-branch pickled NUTS Fit.
+    legacy = pickle.loads(pickle.dumps(fit))
+    for attr in ("algorithm", "sampler_columns", "mode", "mean"):
+        del legacy.__dict__[attr]
+    restored = pickle.loads(pickle.dumps(legacy))
+    assert restored.algorithm == "sampling"
+    assert restored.sampler_columns == stanli.SAMPLER_COLUMNS
+    assert restored.mode is None
+    assert restored.mean is None
+    assert restored["lp__"].shape == (40,)
+    assert "stanli.Fit" in repr(restored)
+    assert isinstance(restored.diagnose(), str)
+    assert "mu" in restored.summary().names
+
+
+def test_to_arviz_mocked_0x_and_1x():
+    import types
+
+    model, _, _ = _conjugate_normal_model()
+    fits = [
+        model.sample(chains=2, warmup=15, samples=10, seed=1, refresh=0),
+        model.fixed_param(chains=2, samples=10, seed=1),
+        model.laplace(seed=1, draws=10),
+        model.pathfinder(seed=1, draws=10),
+        model.variational(seed=1, draws=10, show_messages=False),
+    ]
+
+    # Mock ArviZ 0.x: from_dict(posterior=..., sample_stats=...)
+    az0 = types.ModuleType("arviz")
+    az0.from_dict = lambda posterior=None, sample_stats=None: (
+        "0.x", posterior, sample_stats)
+
+    # Mock ArviZ 1.x: from_dict(data, *, coords=None)
+    az1 = types.ModuleType("arviz")
+    def from_dict_1x(data, *, coords=None):
+        return ("1.x", data["posterior"], data.get("sample_stats"))
+    az1.from_dict = from_dict_1x
+
+    orig_az = sys.modules.get("arviz")
+    try:
+        for tag, mod in (("0.x", az0), ("1.x", az1)):
+            sys.modules["arviz"] = mod
+            for fit in fits:
+                got_tag, posterior, sample_stats = fit.to_arviz()
+                assert got_tag == tag
+                assert "mu" in posterior
+                assert posterior["mu"].shape == (fit.n_chains, fit.n_draws)
+                expected_stats = {c.rstrip("_") for c in fit.sampler_columns}
+                assert set(sample_stats) == expected_stats
+                for arr in sample_stats.values():
+                    assert arr.shape == (fit.n_chains, fit.n_draws)
+    finally:
+        if orig_az is None:
+            sys.modules.pop("arviz", None)
+        else:
+            sys.modules["arviz"] = orig_az
+
+
 def main():
     failed = 0
     for name, fn in sorted(globals().items()):

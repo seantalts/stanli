@@ -42,6 +42,7 @@ struct AlgorithmHost {
 
 struct AlgorithmResult {
   int64_t n_columns = 0;
+  int64_t n_rows = 0;
   // Row-major, n_columns per draw.
   std::vector<double> values;
   // Per draw, where the algorithm has them: the model's log density at the
@@ -56,7 +57,7 @@ struct AlgorithmResult {
   std::string message;
 
   int64_t rows() const {
-    return n_columns > 0 ? (int64_t)values.size() / n_columns : 0;
+    return n_columns > 0 ? (int64_t)values.size() / n_columns : n_rows;
   }
 };
 

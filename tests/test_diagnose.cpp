@@ -281,6 +281,30 @@ int main() {
                    see);
   }
 
+  // Zero-draw and NaN-row draw sets must never crash and must report NaN.
+  {
+    const DrawSet empty_draws{nullptr, 2, 0, 2};
+    const auto s0 = summarize(empty_draws, {"a", "b"});
+    expect("zero draws preserves column count", s0.size() == 2);
+    expect("zero draws reports NaN mean/q50/rhat",
+           std::isnan(s0[0].mean) && std::isnan(s0[0].q50) &&
+               std::isnan(s0[0].rhat) && std::isnan(s0[1].sd));
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<double> mixed = {
+        1.0, 2.0,
+        nan, 4.0,
+        3.0, 6.0,
+    };
+    const DrawSet d_nan{mixed.data(), 1, 3, 2};
+    const auto sn = summarize(d_nan, {"has_nan", "finite"});
+    expect("NaN column reports NaN stats without throwing",
+           sn.size() == 2 && std::isnan(sn[0].mean) && std::isnan(sn[0].q50));
+    expect("finite sibling column still summarizes accurately",
+           std::fabs(sn[1].mean - 4.0) < 1e-12 &&
+               std::fabs(sn[1].q50 - 4.0) < 1e-12);
+  }
+
   if (failures == 0) std::printf("test_diagnose: all checks passed\n");
   return failures == 0 ? 0 : 1;
 }

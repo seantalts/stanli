@@ -252,22 +252,23 @@ fit = model.sample(chains=4, seed=None, warmup=1000, samples=1000, delta=0.8,
                    init_radius=2.0, pathfinder_init=None,
                    parallel_chains=None, refresh=100, show_messages=True,
                    metric="diag_e", inv_metric=None, step_size=None,
-                   adapt_engaged=None, adapt_metric=True, continue_from=None)
+                   adapt_engaged=None, adapt_metric=True, continue_from=None,
+                   fixed_param=False, chain_id=1)
 fit["theta"]                        # (chains*draws, 8), declared shape
 fit["theta[1]"]                     # one column, chains concatenated
 fit["lp__"]                         # sampler columns by name too
 fit.summary(); fit.diagnose(); fit.to_arviz()
 
 r = model.optimize(seed=None, iter=2000, jacobian=False, init=None,
-                   init_radius=2.0)
+                   init_radius=2.0, show_messages=True)
 fp = model.fixed_param(chains=4, seed=None, samples=1000, thin=1, inits=None,
-                       init_radius=2.0, refresh=0)
+                       init_radius=2.0, chain_id=1, refresh=0)
 lp_fit = model.laplace(seed=None, draws=1000, mode=None, jacobian=True,
-                       calculate_lp=True, refresh=0)
+                       calculate_lp=True, refresh=0)  # lp_fit.mode is the mode
 pf_fit = model.pathfinder(seed=None, num_paths=1, draws=1000,
-                          calculate_lp=True, init=None, refresh=0)
+                          calculate_lp=True, init=None, chain_id=1, refresh=0)
 vi_fit = model.variational(algorithm="meanfield", seed=None, iter=10000,
-                           draws=1000, init=None, refresh=0)
+                           draws=1000, init=None, chain_id=1, refresh=0)  # vi_fit.mean
 
 f = stanli.Function("name", stan_file="functions.stan")
 mir = stanli.stan_to_mir(src, include_paths=None)
@@ -278,7 +279,17 @@ lib, text = stanli.runtime_path(), stanli.bridgestan_data(stan_file="model.stan"
 `sample` returns every column that CmdStan's CSV would contain. These are
 the parameters, transformed parameters and generated quantities. Columns are
 named the way CmdStanPy names them (`theta[1]` through `theta[8]` for a
-`vector[8] theta`). Chain `c` uses CmdStan's RNG stream for `(seed, c + 1)`.
+`vector[8] theta`). Chain `c` uses CmdStan's RNG stream for `(seed, chain_id + c)`
+(default `chain_id=1`).
+
+Passing `fixed_param=True` to `sample()` delegates to `fixed_param()` and
+rejects NUTS-only options (`warmup` other than `0`/default, `delta`,
+`max_depth`, `save_warmup`, `metric`, `inv_metric`, `step_size`,
+`adapt_engaged`, `adapt_metric`, `pathfinder_init`, `continue_from`).
+`laplace()` attaches the unconstrained mode as `fit.mode`, `variational()`
+attaches the variational mean per column as `fit.mean`, and passing
+`calculate_lp=False` to `laplace()` or `pathfinder()` skips target log-density
+evaluation (leaving `fit["lp__"]` as `NaN` while keeping `fit["lp_approx__"]`).
 
 `inits` are on the unconstrained scale: one vector for every chain, or one row
 per chain. Pass constrained values through `model.unconstrain()` first.
