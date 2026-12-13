@@ -189,9 +189,8 @@ let is_pure_stanlib name suffix args =
   match (suffix, name) with
   | ( Fun_kind.FnPlain
     , ( "square" | "abs" | "fabs" | "exp" | "exp2" | "expm1" | "sin" | "cos"
-      | "sinh" | "cosh" | "tanh" | "atan" | "erf" | "erfc" | "Phi"
-      | "Phi_approx" | "inv_logit" | "cbrt" | "floor" | "ceil" | "round"
-      | "trunc" ) ) ->
+      | "sinh" | "cosh" | "tanh" | "atan" | "erf" | "erfc" | "inv_logit"
+      | "cbrt" | "floor" | "ceil" | "round" | "trunc" ) ) ->
       List.for_all
         (fun (a : expr) ->
           match a.meta.type_ with UnsizedType.UInt | UReal -> true | _ -> false)
