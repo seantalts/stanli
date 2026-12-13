@@ -7715,10 +7715,11 @@ int main() {
     acc += stan::math::ordered_logistic_lpmf<true>(y, lambda, c);
     acc.grad();
 
-    bool grads_ok = true;
+    // ordered_logistic_core computes d_loc = inv2 - inv1_pos directly rather
+    // than through Stan Math's nested var tape (0-2 ULP vs Stan Math).
     for (int i = 0; i < 4; ++i)
-      if (grad[i] != lambda(i).adj()) grads_ok = false;
-    check(grads_ok, "ordered_logistic: lambda gradients bitwise");
+      expect_ulp("ordered_logistic: lambda grad " + std::to_string(i), grad[i],
+                 lambda(i).adj(), 4);
     check(std::abs(lp - acc.val()) <=
               8 * 2.220446049250313e-16 * std::abs(acc.val()),
           "ordered_logistic: lp matches the var path");
