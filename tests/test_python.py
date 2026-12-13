@@ -72,7 +72,8 @@ def test_function_source_file_and_cached_mir():
         cached = stanli.Function("constant", mir=mir)
         assert cached() == 3.5
     with mock.patch.object(stanli._lib, "stanli_has_embedded_stanc", return_value=0), \
-            mock.patch.object(stanli, "_subprocess_mir", return_value=mir) as compiler:
+            mock.patch.object(stanli, "_subprocess_mir",
+                              return_value=(mir, [])) as compiler:
         fallback = stanli.Function("constant", stan_code=FUNCTION_SOURCE)
         assert fallback() == fallback() == 3.5
         compiler.assert_called_once_with(FUNCTION_SOURCE)
@@ -1882,15 +1883,32 @@ def test_subprocess_compiler_contract():
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 got = stanli._stanc_mir(source)
-        assert got == "STANLI6:ZmFrZQ=="
-        assert [(w.category, str(w.message)) for w in caught] == [
-            (RuntimeWarning, "a successful frontend warning")]
+        assert got == ("STANLI6:ZmFrZQ==", [
+            (stanli._COMPILER_WARNING, "a successful frontend warning")])
+        # _stanc_mir returns its warnings; _compile_stan emits them.
+        assert caught == []
         argv = calls[0][0]
         assert argv[0] == str(portable) and argv[-1] == str(source)
         assert argv[1] == "--messages-json" and len(argv) == 4
         assert not pathlib.Path(argv[2]).exists()
         assert calls[0][1]["encoding"] == "utf-8"
         assert calls[0][1]["capture_output"] is True
+
+        # _compile_stan forwards model_only as --model-only and warns once.
+        for model_only in (False, True):
+            calls.clear()
+            with mock.patch.object(stanli, "_BIN", compiler_dir), \
+                    mock.patch.object(stanli.subprocess, "run", run), \
+                    mock.patch.object(stanli._lib, "stanli_has_embedded_stanc",
+                                      return_value=0):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    got = stanli._compile_stan("model {}", [],
+                                               model_only=model_only)
+            assert got == "STANLI6:ZmFrZQ=="
+            assert [(w.category, str(w.message)) for w in caught] == [
+                (RuntimeWarning, "a successful frontend warning")]
+            assert ("--model-only" in calls[0][0]) is model_only, calls[0][0]
 
         calls.clear()
 
@@ -1988,7 +2006,7 @@ def test_windows_wheel_compiler_executes():
             shutil.copy2(packaged_portable, portable)
 
             with mock.patch.object(stanli, "_BIN", compiler_dir):
-                mir = stanli._subprocess_mir(code)
+                mir, _messages = stanli._subprocess_mir(code)
                 payload = _portable_payload(mir)
                 assert not mir.endswith(("\n", "\r"))
                 assert unicode_text.encode("utf-8") in payload
@@ -3694,11 +3712,22 @@ def test_model_compiles_stan_once_for_rebuilds_and_bridgestan_data():
         "parameters { real mu; }\n"
         "model { mu ~ normal(x, 1); }\n"
     )
-    model = stanli.Model(stan_code=rng_code, seed=1)
-    with mock.patch("stanli._compile_stan",
-                    side_effect=AssertionError("unexpected recompile")):
+    compile_calls = []
+    real_compile = stanli._compile_stan
+
+    def counting_compile(*args, **kwargs):
+        compile_calls.append(kwargs.get("model_only", False))
+        return real_compile(*args, **kwargs)
+
+    with mock.patch("stanli._compile_stan", side_effect=counting_compile):
+        model = stanli.Model(stan_code=rng_code, seed=1)
+        old_handle = model._m
+        # transformed data draws from the RNG, so another seed rebuilds.
         fit = model.sample(chains=1, warmup=5, samples=5, seed=2, refresh=0)
+        new_handle = model._m
     assert fit.draws().shape[:2] == (1, 5)
+    assert old_handle != new_handle, "the seed change did not rebuild"
+    assert compile_calls == [True], compile_calls
 
     warn_code = "parameters { @foo real x; }\nmodel { x ~ normal(0, 1); }\n"
     built = []
@@ -3767,15 +3796,8 @@ def test_model_only_compilation_prunes_unreachable_udfs_including_includes():
 
         assert calls == [True, True, True, True], calls
 
-        if stanli._lib.stanli_has_embedded_stanc():
-            for pruned_mir, reference_mir in (
-                (json.loads(direct_model.bridgestan_data())["__stanli"]["mir"],
-                 full_mir),
-                (json.loads(bs_direct)["__stanli"]["mir"], full_mir),
-                (json.loads(inc_model.bridgestan_data())["__stanli"]["mir"],
-                 inc_full_mir),
-                (json.loads(bs_inc)["__stanli"]["mir"], inc_full_mir),
-            ):
+        def assert_pruned(pairs):
+            for pruned_mir, reference_mir in pairs:
                 assert len(pruned_mir) < len(reference_mir)
                 try:
                     stanli.Function("never_called_from_the_model",
@@ -3784,6 +3806,140 @@ def test_model_only_compilation_prunes_unreachable_udfs_including_includes():
                     pass
                 else:
                     raise AssertionError("unreachable UDF was not pruned")
+
+        if stanli._lib.stanli_has_embedded_stanc():
+            assert_pruned((
+                (json.loads(direct_model.bridgestan_data())["__stanli"]["mir"],
+                 full_mir),
+                (json.loads(bs_direct)["__stanli"]["mir"], full_mir),
+                (json.loads(inc_model.bridgestan_data())["__stanli"]["mir"],
+                 inc_full_mir),
+                (json.loads(bs_inc)["__stanli"]["mir"], inc_full_mir),
+            ))
+
+        # The subprocess compiler gets --model-only exactly when the
+        # embedded one would compile for a model. Use the real stanli-compile
+        # when it is here, and a stand-in that writes fake MIR otherwise.
+        argvs = []
+        real_run = stanli.subprocess.run
+        portable = stanli._BIN / ("stanli-compile"
+                                  + (".exe" if sys.platform == "win32" else ""))
+        compiler_dir = stanli._BIN
+        if not portable.is_file():
+            compiler_dir = root / "bin"
+            compiler_dir.mkdir()
+            (compiler_dir / portable.name).touch()
+
+        def recording_run(argv, **kwargs):
+            argvs.append(list(argv))
+            if portable.is_file():
+                return real_run(argv, **kwargs)
+            return _fake_compiler_run([])(argv, **kwargs)
+
+        with mock.patch.object(stanli._lib, "stanli_has_embedded_stanc",
+                               return_value=0), \
+                mock.patch.object(stanli, "_BIN", compiler_dir), \
+                mock.patch.object(stanli.subprocess, "run", recording_run):
+            sub_full = stanli.stan_to_mir(direct_code)
+            sub_bs = stanli.bridgestan_data(stan_code=direct_code)
+            sub_inc_full = stanli.stan_to_mir(inc_code, include_paths=root)
+            sub_bs_inc = stanli.bridgestan_data(stan_file=inc_file)
+        assert ["--model-only" in argv for argv in argvs] == [
+            False, True, False, True], argvs
+        if portable.is_file():
+            assert_pruned((
+                (json.loads(sub_bs)["__stanli"]["mir"], sub_full),
+                (json.loads(sub_bs_inc)["__stanli"]["mir"], sub_inc_full),
+            ))
+
+
+def _fake_embedded_compilation(mir, error=b"", messages=()):
+    """Patches that make the embedded compiler return one fake compilation."""
+    handle = 0x5EED
+    freed = []
+    messages = [text.encode() for text in messages]
+    patches = [
+        mock.patch.object(stanli._lib, "stanli_has_embedded_stanc",
+                          return_value=1),
+        mock.patch.object(stanli._lib, "stanli_compile_stan",
+                          return_value=handle),
+        mock.patch.object(stanli._lib, "stanli_compile_stan_for_model",
+                          return_value=handle),
+        mock.patch.object(stanli._lib, "stanli_compilation_mir",
+                          return_value=mir),
+        mock.patch.object(stanli._lib, "stanli_compilation_error",
+                          return_value=error),
+        mock.patch.object(stanli._lib, "stanli_compilation_n_messages",
+                          return_value=len(messages)),
+        mock.patch.object(stanli._lib, "stanli_compilation_message_kind",
+                          return_value=stanli._COMPILER_WARNING),
+        mock.patch.object(stanli._lib, "stanli_compilation_message",
+                          side_effect=lambda _c, i: messages[i]),
+        mock.patch.object(stanli._lib, "stanli_compilation_free",
+                          side_effect=freed.append),
+    ]
+    stack = contextlib.ExitStack()
+    for patch in patches:
+        stack.enter_context(patch)
+    return stack, handle, freed
+
+
+def test_compiler_warnings_as_errors_do_not_hide_build_errors():
+    # With RuntimeWarning turned into an error, a compile error or a
+    # construction error must still raise as itself, not as the compiler's
+    # warning.
+    stack, handle, freed = _fake_embedded_compilation(
+        None, error=b"the real compile error", messages=["a warning"])
+    with stack, warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for build in (lambda: stanli.Model(stan_code="model {}"),
+                      lambda: stanli.stan_to_mir("model {}")):
+            try:
+                build()
+            except RuntimeError as exc:
+                assert not isinstance(exc, RuntimeWarning), exc
+                assert "the real compile error" in str(exc), exc
+            else:
+                raise AssertionError("the compile error was not raised")
+    assert freed == [handle, handle], freed
+
+    needs_data = ("data { int N; }\n"
+                  "parameters { @foo real x; }\n"
+                  "model { x ~ normal(0, 1); }\n")
+    for path in _compiler_paths():
+        with path(), warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            try:
+                stanli.Model(stan_code=needs_data)
+            except RuntimeWarning as exc:
+                raise AssertionError(
+                    f"a compiler warning hid the missing data: {exc}")
+            except RuntimeError as exc:
+                assert "N" in str(exc), exc
+            else:
+                raise AssertionError("missing data was not reported")
+        # With the data present, the compiler warning still reaches the
+        # caller's line.
+        with path(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            stanli.Model(stan_code=needs_data, data={"N": 1})
+        compiler = [w for w in caught if "Unknown annotation" in str(w.message)]
+        assert len(compiler) == 1, [str(w.message) for w in caught]
+        assert compiler[0].filename == __file__, compiler[0].filename
+
+
+def test_embedded_compilation_is_freed_when_output_delivery_fails():
+    stack, handle, freed = _fake_embedded_compilation(b"(fake MIR)")
+    with stack, mock.patch.object(
+            stanli, "_flush_messages",
+            side_effect=OSError("stdout is closed")):
+        try:
+            stanli.stan_to_mir("model {}")
+        except OSError as exc:
+            assert "stdout is closed" in str(exc), exc
+        else:
+            raise AssertionError("the flush error was not raised")
+    assert freed == [handle], freed
 
 
 def main():
