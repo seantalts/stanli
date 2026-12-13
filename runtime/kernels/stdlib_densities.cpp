@@ -523,12 +523,9 @@ void register_stdlib_cdf_b_kernels();
 
 void register_stdlib_density_kernels() {
 #define STANLI_REGISTER_STDLIB(code, fn, n, tier)                              \
-  register_kernel(                                                             \
-      code,                                                                    \
-      with_cached_micro(Kernel{stdlib::density_fwd<stdlib::fn##_family>,       \
+  register_kernel(code, Kernel{stdlib::density_fwd<stdlib::fn##_family>,       \
                                dens::density_bwd<n>, dens::density_scratch<n>, \
-                               nullptr, backward_reads_none},                  \
-                        dens::density_micro<n>));
+                               nullptr, backward_reads_none});
   STANLI_STDLIB_DENSITY_LIST_A(STANLI_REGISTER_STDLIB)
 #undef STANLI_REGISTER_STDLIB
   register_stdlib_density_b_kernels();

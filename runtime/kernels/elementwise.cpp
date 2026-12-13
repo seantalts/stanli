@@ -396,13 +396,6 @@ void index_fwd(KernelCtx& ctx) {
 void index_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data) ctx.in_adj[0].data[ctx.idata[0]] += ctx.out_adj;
 }
-bool index_micro(const KernelCtx& ctx, std::vector<BwdMicro>& out) {
-  if (ctx.out.len != 1) return false;
-  if (ctx.in_adj[0].data)
-    out.push_back(bwd_micro(kMicroAdd, ctx.in_adj[0].data + ctx.idata[0],
-                            ctx.out_adj_vec.data));
-  return true;
-}
 
 // OP_SET_INDEX: out = copy(in[0]) with out[flat] = in[1] (scalar).
 void set_index_fwd(KernelCtx& ctx) {
@@ -730,9 +723,7 @@ void register_elementwise_kernels() {
                                       nullptr, backward_reads_in0_only});
   register_kernel(OP_EXTREMA_VEC,
                   Kernel{extrema_vec_fwd, extrema_vec_bwd, extrema_scratch});
-  register_kernel(
-      OP_INDEX,
-      with_cached_micro(Kernel{index_fwd, index_bwd, nullptr}, index_micro));
+  register_kernel(OP_INDEX, Kernel{index_fwd, index_bwd, nullptr});
   register_kernel(OP_SET_INDEX, Kernel{set_index_fwd, set_index_bwd, nullptr});
   register_kernel(OP_SET_INDEX_INPLACE, Kernel{set_index_inplace_fwd,
                                                set_index_inplace_bwd, nullptr});

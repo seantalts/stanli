@@ -1235,32 +1235,12 @@ struct Kernel {
   // Diagnostic description owned by this implementation, not the opcode.
   // Unclassified is intentional: missing metadata never proves tape freedom.
   const char* derivative_mechanism = "unclassified";
-  CachedMicroFn cached_micro = nullptr;
-  // The scalar forward as one micro-op (kernel_types.hpp); null for none.
-  CachedFwdMicroFn fwd_micro = nullptr;
-  // The forward and backward that fwd_micro and cached_micro describe. A
-  // caller that replaces only `forward` or `backward` in a copy of an entry
-  // keeps the old description; comparing these exposes the mismatch.
-  void (*fwd_micro_forward)(KernelCtx&) = nullptr;
-  void (*cached_micro_backward)(KernelCtx&) = nullptr;
   // A row-separable kernel (row_kernel.hpp) declares its rows and cost per
   // row from a call's idata and input lengths; its forward and backward cut
   // the rows by row_plan of the same. Null for every other kernel.
   RowCost (*row_cost)(const int* idata, int64_t n_idata, const int64_t* in_len,
                       int n_in) = nullptr;
 };
-
-inline Kernel with_cached_micro(Kernel k, CachedMicroFn micro) {
-  k.cached_micro = micro;
-  k.cached_micro_backward = k.backward;
-  return k;
-}
-
-inline Kernel with_fwd_micro(Kernel k, CachedFwdMicroFn micro) {
-  k.fwd_micro = micro;
-  k.fwd_micro_forward = k.forward;
-  return k;
-}
 
 inline BackwardPrimalReads backward_primal_reads(const Kernel* kernel,
                                                  uint8_t variant) {

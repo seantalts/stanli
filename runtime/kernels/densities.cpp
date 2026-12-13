@@ -28,11 +28,10 @@ void register_density_kernels() {
                  nullptr, backward_reads_none};
   nb2_glm.derivative_mechanism = "closed form";
   register_kernel(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, nb2_glm);
-#define STANLI_REGISTER_CDF(code, fn, n)                                       \
-  register_kernel(code, with_cached_micro(Kernel{fn##_fwd_gen, density_bwd<n>, \
-                                                 density_scratch<n>, nullptr,  \
-                                                 backward_reads_none},         \
-                                          density_micro<n>));
+#define STANLI_REGISTER_CDF(code, fn, n)                                      \
+  register_kernel(                                                            \
+      code, Kernel{fn##_fwd_gen, density_bwd<n>, density_scratch<n>, nullptr, \
+                   backward_reads_none});
   STANLI_GRID_CDF_LIST(STANLI_REGISTER_CDF)
   STANLI_INT_CDF_LIST(STANLI_REGISTER_CDF)
   // Field 3 is the real-argument count for the two-group cdfs as well,

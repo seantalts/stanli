@@ -5,7 +5,6 @@
 // both forms on random and edge inputs and compares bits.
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/tile_call.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -152,7 +151,7 @@ void test_kernel(const Entry& e, uint8_t scalar_variant, int lanes, Rng& rng) {
   }
   const int n = e.nargs;
   const int n_scratch = n + 1;
-  const uint8_t eltv = tile_call_variant(TileCallKind::Density, scalar_variant);
+  const uint8_t eltv = elementwise_density(scalar_variant);
 
   std::vector<std::vector<double>> in((size_t)n);
   std::vector<bool> shared((size_t)n);
@@ -280,10 +279,6 @@ void test_density_kernels() {
   const std::vector<Entry> entries = density_entries();
   check(entries.size() >= 27, "the scalar density list has its entries");
   for (const Entry& e : entries) {
-    check(stanli::tile_call_kind(e.opcode) == stanli::TileCallKind::Density,
-          std::string(e.name) + " is marked for tile calls");
-    if (stanli::tile_call_kind(e.opcode) != stanli::TileCallKind::Density)
-      continue;
     Rng rng(0x9e3779b97f4a7c15ull ^ e.opcode);
     std::vector<uint8_t> variants;
     for (unsigned m = 0; m < (1u << e.nargs); ++m) {
@@ -309,16 +304,6 @@ void test_clean_tiles() {
           for (int trial = 0; trial < 4; ++trial) test_kernel(e, v, lanes, rng);
   }
   clean_inputs = false;
-}
-
-void test_unmarked_kernels() {
-  using stanli::TileCallKind;
-  check(stanli::tile_call_kind(stanli::OP_POISSON_LPMF) == TileCallKind::None,
-        "an integer-outcome density is not marked");
-  check(stanli::tile_call_kind(stanli::OP_NORMAL_LCDF) == TileCallKind::None,
-        "a cdf is not marked");
-  check(stanli::tile_call_kind(stanli::OP_ADD) == TileCallKind::None,
-        "a shape-dispatched arithmetic op is not marked");
 }
 
 std::vector<Entry> unary_candidates() {
@@ -390,22 +375,22 @@ bool unary_trial(const Entry& e, int lanes, bool want_adj, Rng& rng) {
 }
 
 void test_unary_kernels() {
-  int marked = 0;
+  int equal = 0;
   for (const Entry& e : unary_candidates()) {
     Rng rng(0x2545f4914f6cdd1dull ^ e.opcode);
     bool ok = true;
     for (int lanes : {1, 5, 64})
       for (int trial = 0; trial < 100; ++trial)
         ok = unary_trial(e, lanes, trial % 4 != 0, rng) && ok;
-    const bool is_marked =
-        stanli::tile_call_kind(e.opcode) == stanli::TileCallKind::Unary;
-    marked += is_marked;
-    check(is_marked == ok,
-          std::string(e.name) + (ok ? " is bitwise equal in both forms but not "
-                                      "marked"
-                                    : " differs between forms but is marked"));
+    const bool expect_equal =
+        e.opcode != stanli::OP_INV_LOGIT && e.opcode != stanli::OP_LOGV;
+    equal += expect_equal;
+    check(expect_equal == ok,
+          std::string(e.name) +
+              (ok ? " is bitwise equal in both forms unexpectedly"
+                  : " differs between batched and scalar forms"));
   }
-  check(marked >= 20, "most scalar unary kernels are marked");
+  check(equal >= 20, "most scalar unary kernels match bitwise");
 }
 
 }  // namespace
@@ -417,7 +402,7 @@ void test_nan_adjoints() {
   const Kernel* k = find_kernel(OP_NORMAL_LPDF);
   const int n = 3;
   const uint8_t all = DensityMode::all_active(n).byte();
-  const uint8_t eltv = tile_call_variant(TileCallKind::Density, all);
+  const uint8_t eltv = elementwise_density(all);
   for (int lanes : {1, 5}) {
     for (uint64_t pa : payloads)
       for (uint64_t pb : payloads)
@@ -480,7 +465,6 @@ int main() {
   test_nan_adjoints();
   test_density_kernels();
   test_clean_tiles();
-  test_unmarked_kernels();
   test_unary_kernels();
   check(threw_trials > 100 && clean_trials > 1000,
         "inputs cover both throwing and clean cases (" +
