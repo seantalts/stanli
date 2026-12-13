@@ -2647,11 +2647,6 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.local_slots.insert(body, local.clone());
         local
     }
-    /// Whether `key` is a `Sp::Vals` slot local to the enclosing loop body.
-    /// `local_slots()` holds `Sp::Vals` offsets only, never `Sp::Adj`/`Sp::Frame`.
-    fn is_loop_local(&mut self, key: (Sp, i64)) -> bool {
-        key.0 == Sp::Vals && self.local_slots().contains(&key.1)
-    }
     /// Whether `key` is a `Sp::Vals` slot local (`local_slots`) to the body of
     /// a loop that is being unrolled inside the outermost light loop: a write
     /// there that no loop scope defers needs no store either.
