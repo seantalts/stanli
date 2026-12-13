@@ -247,3 +247,89 @@ test_that("swapped-order named option lists produce identical results", {
   expect_identical(lw1$q_hat, lw2$q_hat)
   expect_identical(lw1$values, lw2$values)
 })
+
+test_that("distinct option values reach the right fields in any order", {
+  skip_without_runtime()
+  model <- stanli_model(code = "
+    parameters { real theta; real y; }
+    model {
+      theta ~ normal(0, 1);
+      y ~ normal(theta, 1);
+    }
+  ")
+  # Every count differs, so reading one field from another's slot changes
+  # the shape of the result.
+  sample_opts <- list(
+    seed = 23L, chains = 2L, warmup = 11L, samples = 6L, thin = 3L,
+    delta = 0.85, max_depth = 4L, save_warmup = FALSE, init_radius = 1.5,
+    num_threads = 1L, chain_id = 5L
+  )
+  metric_opts <- list(
+    metric = 2L, inv_metric = numeric(0), step_size = 0.5,
+    adapt_engaged = TRUE, adapt_metric = FALSE
+  )
+  s1 <- .Call("stanli_r_sample", model$ptr, sample_opts, numeric(0), 0L,
+              metric_opts, NULL, FALSE, NULL, PACKAGE = "stanli")
+  s2 <- .Call("stanli_r_sample", model$ptr, rev(sample_opts), numeric(0), 0L,
+              rev(metric_opts), NULL, FALSE, NULL, PACKAGE = "stanli")
+  expect_identical(s1$chains, 2L)
+  expect_identical(s1$draws, 2L)
+  # Dense metric: one 2 x 2 matrix per chain.
+  expect_length(s1$inv_metric, 2L * 4L)
+  expect_identical(s1$values, s2$values)
+  expect_identical(s1$stats, s2$stats)
+  expect_identical(s1$inv_metric, s2$inv_metric)
+
+  fp_opts <- list(
+    seed = 23L, chains = 3L, samples = 8L, thin = 2L,
+    init_radius = 1.5, refresh = 0L, chain_id = 4L
+  )
+  f1 <- .Call("stanli_r_fixed_param", model$ptr, fp_opts, numeric(0), NULL,
+              PACKAGE = "stanli")
+  f2 <- .Call("stanli_r_fixed_param", model$ptr, rev(fp_opts), numeric(0),
+              NULL, PACKAGE = "stanli")
+  expect_identical(f1$values, f2$values)
+  expect_identical(dim(f1$values)[1:2], c(4L, 3L))
+})
+
+test_that("option lists stay valid under gctorture", {
+  skip_without_runtime()
+  model <- stanli_model(code = "
+    parameters { real theta; real y; }
+    model {
+      theta ~ normal(0, 1);
+      y ~ normal(theta, 1);
+    }
+  ")
+  sample_opts <- list(
+    seed = 29L, chains = 1L, warmup = 3L, samples = 2L, thin = 1L,
+    delta = 0.8, max_depth = 3L, save_warmup = FALSE, init_radius = 2,
+    num_threads = 1L, chain_id = 1L
+  )
+  # A supplied inverse metric checks that the REAL() pointer into the list
+  # element stays live while the sampler runs.
+  metric_opts <- list(
+    metric = 1L, inv_metric = c(0.5, 2), step_size = 0.3,
+    adapt_engaged = FALSE, adapt_metric = FALSE
+  )
+  opt_opts <- list(seed = 29L, iter = 20L, jacobian = FALSE, init_radius = 2)
+  ref_s <- .Call("stanli_r_sample", model$ptr, sample_opts, numeric(0), 0L,
+                 metric_opts, NULL, FALSE, NULL, PACKAGE = "stanli")
+  ref_o <- .Call("stanli_r_optimize", model$ptr, opt_opts, numeric(0),
+                 PACKAGE = "stanli")
+
+  gctorture(TRUE)
+  on.exit(gctorture(FALSE), add = TRUE)
+  chk <- .Call("stanli_r_check_sample_options", rev(sample_opts),
+               PACKAGE = "stanli")
+  s <- .Call("stanli_r_sample", model$ptr, rev(sample_opts), numeric(0), 0L,
+             rev(metric_opts), NULL, FALSE, NULL, PACKAGE = "stanli")
+  o <- .Call("stanli_r_optimize", model$ptr, rev(opt_opts), numeric(0),
+             PACKAGE = "stanli")
+  gctorture(FALSE)
+
+  expect_null(chk)
+  expect_identical(s$values, ref_s$values)
+  expect_identical(s$step_size, ref_s$step_size)
+  expect_identical(o, ref_o)
+})

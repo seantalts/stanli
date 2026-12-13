@@ -1137,18 +1137,24 @@ static uint32_t check_uint32_seed(SEXP s, const char* name) {
 
 /* Validate that `optlist` is a named VECSXP containing exactly `expected`
  * (in any order, rejecting unnamed/empty/NA/duplicate/unexpected/missing
- * names) and resolve each slot into `out[0..n_expected-1]` in `expected`
- * order. */
-static void extract_named_options(SEXP optlist, const char* context,
+ * names) and return a new VECSXP holding each value in `expected` order.
+ * VECTOR_ELT on an ALTREP list can allocate a fresh element that `optlist`
+ * does not retain, so the result owns every element. The caller protects the
+ * result until its last use of any element, including pointers from REAL(). */
+static SEXP extract_named_options(SEXP optlist, const char* context,
                                   const char* const* expected,
-                                  R_xlen_t n_expected, SEXP* out) {
+                                  R_xlen_t n_expected) {
   if (TYPEOF(optlist) != VECSXP)
     error("%s: options must be a named list", context);
   const R_xlen_t n = XLENGTH(optlist);
   SEXP names = getAttrib(optlist, R_NamesSymbol);
   if (TYPEOF(names) != STRSXP || XLENGTH(names) != n)
     error("%s: options must be a named list", context);
-  for (R_xlen_t j = 0; j < n_expected; ++j) out[j] = NULL;
+  PROTECT(names);
+  SEXP resolved = PROTECT(allocVector(VECSXP, n_expected));
+  int* seen =
+      (int*)R_alloc((size_t)(n_expected > 0 ? n_expected : 1), sizeof(int));
+  for (R_xlen_t j = 0; j < n_expected; ++j) seen[j] = 0;
   for (R_xlen_t i = 0; i < n; ++i) {
     SEXP nm = STRING_ELT(names, i);
     if (nm == NA_STRING)
@@ -1165,13 +1171,16 @@ static void extract_named_options(SEXP optlist, const char* context,
       }
     }
     if (match < 0) error("%s: unexpected option '%s'", context, key);
-    if (out[match] != NULL) error("%s: duplicate option '%s'", context, key);
-    out[match] = VECTOR_ELT(optlist, i);
+    if (seen[match]) error("%s: duplicate option '%s'", context, key);
+    seen[match] = 1;
+    SET_VECTOR_ELT(resolved, match, VECTOR_ELT(optlist, i));
   }
   for (R_xlen_t j = 0; j < n_expected; ++j) {
-    if (out[j] == NULL)
+    if (!seen[j])
       error("%s: missing required option '%s'", context, expected[j]);
   }
+  UNPROTECT(2);
+  return resolved;
 }
 
 /* stanli_laplace_whiten. options is a named list of {seed, max_outer,
@@ -1190,20 +1199,21 @@ SEXP stanli_r_laplace_whiten(SEXP m, SEXP q_start, SEXP latent, SEXP options) {
   static const char* const keys[] = {
       "seed",   "max_outer", "inner_iter",    "pattern_tolerance", "threshold",
       "repair", "clip",      "dense_pattern", "dense_hessian"};
-  SEXP opt_fields[sizeof(keys) / sizeof(keys[0])];
-  extract_named_options(options, "stanli_r_laplace_whiten", keys,
-                        (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), opt_fields);
+  SEXP opt_fields = PROTECT(
+      extract_named_options(options, "stanli_r_laplace_whiten", keys,
+                            (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
   stanli_laplace_whiten_opts o;
   p_laplace_whiten_opts_init(&o);
-  o.seed = check_uint32_seed(opt_fields[0], "seed");
-  o.max_outer = asInteger(opt_fields[1]);
-  o.inner_iter = asInteger(opt_fields[2]);
-  o.pattern_tolerance = asReal(opt_fields[3]);
-  o.threshold = asReal(opt_fields[4]);
-  o.repair = asInteger(opt_fields[5]);
-  o.clip = asReal(opt_fields[6]);
-  o.dense_pattern = asLogical(opt_fields[7]);
-  o.dense_hessian = asLogical(opt_fields[8]);
+  o.seed = check_uint32_seed(VECTOR_ELT(opt_fields, 0), "seed");
+  o.max_outer = asInteger(VECTOR_ELT(opt_fields, 1));
+  o.inner_iter = asInteger(VECTOR_ELT(opt_fields, 2));
+  o.pattern_tolerance = asReal(VECTOR_ELT(opt_fields, 3));
+  o.threshold = asReal(VECTOR_ELT(opt_fields, 4));
+  o.repair = asInteger(VECTOR_ELT(opt_fields, 5));
+  o.clip = asReal(VECTOR_ELT(opt_fields, 6));
+  o.dense_pattern = asLogical(VECTOR_ELT(opt_fields, 7));
+  o.dense_hessian = asLogical(VECTOR_ELT(opt_fields, 8));
+  UNPROTECT(1);
   char err[4096];
   err[0] = '\0';
   int interrupted = 0;
@@ -1300,21 +1310,21 @@ static void fill_sample_opts(stanli_sample_opts* o, SEXP l) {
       "seed",        "chains",      "warmup",    "samples",
       "thin",        "delta",       "max_depth", "save_warmup",
       "init_radius", "num_threads", "chain_id"};
-  SEXP fields[sizeof(keys) / sizeof(keys[0])];
-  extract_named_options(l, "sample options", keys,
-                        (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
+  SEXP fields = PROTECT(extract_named_options(
+      l, "sample options", keys, (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
   p_sample_opts_init(o);
-  o->seed = (uint32_t)asInteger(fields[0]);
-  o->chains = asInteger(fields[1]);
-  o->warmup = asInteger(fields[2]);
-  o->samples = asInteger(fields[3]);
-  o->thin = asInteger(fields[4]);
-  o->delta = asReal(fields[5]);
-  o->max_depth = asInteger(fields[6]);
-  o->save_warmup = asLogical(fields[7]);
-  o->init_radius = asReal(fields[8]);
-  o->num_threads = asInteger(fields[9]);
-  o->chain_id = asInteger(fields[10]);
+  o->seed = (uint32_t)asInteger(VECTOR_ELT(fields, 0));
+  o->chains = asInteger(VECTOR_ELT(fields, 1));
+  o->warmup = asInteger(VECTOR_ELT(fields, 2));
+  o->samples = asInteger(VECTOR_ELT(fields, 3));
+  o->thin = asInteger(VECTOR_ELT(fields, 4));
+  o->delta = asReal(VECTOR_ELT(fields, 5));
+  o->max_depth = asInteger(VECTOR_ELT(fields, 6));
+  o->save_warmup = asLogical(VECTOR_ELT(fields, 7));
+  o->init_radius = asReal(VECTOR_ELT(fields, 8));
+  o->num_threads = asInteger(VECTOR_ELT(fields, 9));
+  o->chain_id = asInteger(VECTOR_ELT(fields, 10));
+  UNPROTECT(1);
 }
 
 /* The runtime guarantees this is called on the thread that entered
@@ -1374,14 +1384,18 @@ SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
   int interrupted = 0;
   static const char* const keys[] = {"num_iterations", "num_elbo_draws",
                                      "history_size", "init_radius"};
-  SEXP fields[sizeof(keys) / sizeof(keys[0])];
-  extract_named_options(options, "stanli_r_pathfinder_inits", keys,
-                        (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
+  SEXP fields = PROTECT(
+      extract_named_options(options, "stanli_r_pathfinder_inits", keys,
+                            (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
+  const int num_iterations = asInteger(VECTOR_ELT(fields, 0));
+  const int num_elbo_draws = asInteger(VECTOR_ELT(fields, 1));
+  const int history_size = asInteger(VECTOR_ELT(fields, 2));
+  const double init_radius = asReal(VECTOR_ELT(fields, 3));
+  UNPROTECT(1);
   const int rc = p_pathfinder_inits_with_poll(
       mm, (uint32_t)asInteger(seed), asInteger(chain_id), nchain,
-      asInteger(fields[0]), asInteger(fields[1]), asInteger(fields[2]),
-      asReal(fields[3]), raw, NULL, NULL, sample_poll, NULL, &interrupted, err,
-      sizeof err);
+      num_iterations, num_elbo_draws, history_size, init_radius, raw, NULL,
+      NULL, sample_poll, NULL, &interrupted, err, sizeof err);
   flush_messages();
   if (rc != 0)
     error("Pathfinder initialization failed: %s",
@@ -1636,17 +1650,18 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
 
   static const char* const metric_keys[] = {"metric", "inv_metric", "step_size",
                                             "adapt_engaged", "adapt_metric"};
-  SEXP metric_fields[sizeof(metric_keys) / sizeof(metric_keys[0])];
-  extract_named_options(
+  /* mo.inv_metric points into an element of metric_fields, so it stays
+   * protected until the function returns; every UNPROTECT below counts it. */
+  SEXP metric_fields = PROTECT(extract_named_options(
       metric_list, "stanli_r_sample metric options", metric_keys,
-      (R_xlen_t)(sizeof(metric_keys) / sizeof(metric_keys[0])), metric_fields);
+      (R_xlen_t)(sizeof(metric_keys) / sizeof(metric_keys[0]))));
   stanli_metric_opts mo;
-  mo.metric = asInteger(metric_fields[0]);
-  SEXP inv_metric_in = metric_fields[1];
+  mo.metric = asInteger(VECTOR_ELT(metric_fields, 0));
+  SEXP inv_metric_in = VECTOR_ELT(metric_fields, 1);
   mo.inv_metric = XLENGTH(inv_metric_in) > 0 ? REAL(inv_metric_in) : NULL;
-  mo.step_size = asReal(metric_fields[2]);
-  mo.adapt_engaged = asLogical(metric_fields[3]);
-  mo.adapt_metric = asLogical(metric_fields[4]);
+  mo.step_size = asReal(VECTOR_ELT(metric_fields, 2));
+  mo.adapt_engaged = asLogical(VECTOR_ELT(metric_fields, 3));
+  mo.adapt_metric = asLogical(VECTOR_ELT(metric_fields, 4));
   const int64_t metric_len = mo.metric == 0 ? 0 : mo.metric == 2 ? n * n : n;
   if (XLENGTH(inv_metric_in) > 0 &&
       (int64_t)XLENGTH(inv_metric_in) != nchain * metric_len) {
@@ -1675,7 +1690,7 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
     free(raw_buf);
     free(stats_buf);
     free(vals_buf);
-    UNPROTECT(2);
+    UNPROTECT(3);
     error("stanli: out of memory allocating draw buffers");
   }
 
@@ -1691,14 +1706,14 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
     free(raw_buf);
     free(stats_buf);
     free(vals_buf);
-    UNPROTECT(2);
+    UNPROTECT(3);
     error("%s", err[0] ? err : "stanli: sampling could not start");
   }
   if (failed) {
     free(raw_buf);
     free(stats_buf);
     free(vals_buf);
-    UNPROTECT(2);
+    UNPROTECT(3);
     error("%d of %d chains failed; first: %s", failed, (int)nchain,
           err[0] ? err : "(no message)");
   }
@@ -1706,7 +1721,7 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
     free(raw_buf);
     free(stats_buf);
     free(vals_buf);
-    UNPROTECT(2);
+    UNPROTECT(3);
     return interrupted_result();
   }
   if (refresh_rate > 0) print_sample_reports(&o, nchain, reports, stats_buf);
@@ -1768,7 +1783,7 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   SET_STRING_ELT(nm, 10, mkChar("inv_metric"));
   SET_STRING_ELT(nm, 11, mkChar("resume"));
   setAttrib(out, R_NamesSymbol, nm);
-  UNPROTECT(12);
+  UNPROTECT(13);
   return out;
 }
 
@@ -1843,15 +1858,16 @@ SEXP stanli_r_optimize(SEXP m, SEXP optlist, SEXP init) {
   poll_reset();
   stanli_model* mm = model_ptr(m);
   static const char* const keys[] = {"seed", "iter", "jacobian", "init_radius"};
-  SEXP fields[sizeof(keys) / sizeof(keys[0])];
-  extract_named_options(optlist, "stanli_r_optimize", keys,
-                        (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
+  SEXP fields = PROTECT(
+      extract_named_options(optlist, "stanli_r_optimize", keys,
+                            (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
   stanli_optimize_opts o;
   p_optimize_opts_init(&o);
-  o.seed = (uint32_t)asInteger(fields[0]);
-  o.iter = asInteger(fields[1]);
-  o.jacobian = asLogical(fields[2]);
-  o.init_radius = asReal(fields[3]);
+  o.seed = (uint32_t)asInteger(VECTOR_ELT(fields, 0));
+  o.iter = asInteger(VECTOR_ELT(fields, 1));
+  o.jacobian = asLogical(VECTOR_ELT(fields, 2));
+  o.init_radius = asReal(VECTOR_ELT(fields, 3));
+  UNPROTECT(1);
   if (XLENGTH(init) > 0) o.init = REAL(init);
 
   const int64_t n = p_n_unconstrained(mm);
@@ -1951,18 +1967,19 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   static const char* const keys[] = {"seed",    "chains",      "samples",
                                      "thin",    "init_radius", "refresh",
                                      "chain_id"};
-  SEXP fields[sizeof(keys) / sizeof(keys[0])];
-  extract_named_options(optlist, "stanli_r_fixed_param", keys,
-                        (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
+  SEXP fields = PROTECT(
+      extract_named_options(optlist, "stanli_r_fixed_param", keys,
+                            (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
   stanli_fixed_param_opts o;
   p_fixed_param_opts_init(&o);
-  o.seed = (uint32_t)asInteger(fields[0]);
-  o.chains = asInteger(fields[1]);
-  o.samples = asInteger(fields[2]);
-  o.thin = asInteger(fields[3]);
-  o.init_radius = asReal(fields[4]);
-  o.refresh = asInteger(fields[5]);
-  o.chain_id = asInteger(fields[6]);
+  o.seed = (uint32_t)asInteger(VECTOR_ELT(fields, 0));
+  o.chains = asInteger(VECTOR_ELT(fields, 1));
+  o.samples = asInteger(VECTOR_ELT(fields, 2));
+  o.thin = asInteger(VECTOR_ELT(fields, 3));
+  o.init_radius = asReal(VECTOR_ELT(fields, 4));
+  o.refresh = asInteger(VECTOR_ELT(fields, 5));
+  o.chain_id = asInteger(VECTOR_ELT(fields, 6));
+  UNPROTECT(1);
   if (XLENGTH(inits) > 0) o.inits = REAL(inits);
   char err[4096];
   err[0] = '\0';
@@ -2051,17 +2068,18 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP init) {
   static const char* const keys[] = {"seed",       "warmup",  "samples",
                                      "max_error",  "refresh", "chain_id",
                                      "init_radius"};
-  SEXP fields[sizeof(keys) / sizeof(keys[0])];
-  extract_named_options(optlist, "stanli_r_walnuts", keys,
-                        (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
-  const uint32_t seed = (uint32_t)asInteger(fields[0]);
+  SEXP fields = PROTECT(
+      extract_named_options(optlist, "stanli_r_walnuts", keys,
+                            (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
+  const uint32_t seed = (uint32_t)asInteger(VECTOR_ELT(fields, 0));
   walnuts_run run;
-  run.warmup = asInteger(fields[1]);
-  run.samples = asInteger(fields[2]);
-  const double max_error = asReal(fields[3]);
-  run.refresh = asInteger(fields[4]);
-  run.chain = asInteger(fields[5]);
-  const double init_radius = asReal(fields[6]);
+  run.warmup = asInteger(VECTOR_ELT(fields, 1));
+  run.samples = asInteger(VECTOR_ELT(fields, 2));
+  const double max_error = asReal(VECTOR_ELT(fields, 3));
+  run.refresh = asInteger(VECTOR_ELT(fields, 4));
+  run.chain = asInteger(VECTOR_ELT(fields, 5));
+  const double init_radius = asReal(VECTOR_ELT(fields, 6));
+  UNPROTECT(1);
   run.interrupted = 0;
   run.polled = clock();
   if (run.warmup < 0 || run.samples < 1)
@@ -2118,16 +2136,17 @@ SEXP stanli_r_laplace(SEXP m, SEXP optlist, SEXP mode) {
   stanli_model* mm = model_ptr(m);
   static const char* const keys[] = {"seed", "draws", "jacobian",
                                      "calculate_lp", "refresh"};
-  SEXP fields[sizeof(keys) / sizeof(keys[0])];
-  extract_named_options(optlist, "stanli_r_laplace", keys,
-                        (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
+  SEXP fields = PROTECT(
+      extract_named_options(optlist, "stanli_r_laplace", keys,
+                            (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
   stanli_laplace_opts o;
   p_laplace_opts_init(&o);
-  o.seed = (uint32_t)asInteger(fields[0]);
-  o.draws = asInteger(fields[1]);
-  o.jacobian = asLogical(fields[2]);
-  o.calculate_lp = asLogical(fields[3]);
-  o.refresh = asInteger(fields[4]);
+  o.seed = (uint32_t)asInteger(VECTOR_ELT(fields, 0));
+  o.draws = asInteger(VECTOR_ELT(fields, 1));
+  o.jacobian = asLogical(VECTOR_ELT(fields, 2));
+  o.calculate_lp = asLogical(VECTOR_ELT(fields, 3));
+  o.refresh = asInteger(VECTOR_ELT(fields, 4));
+  UNPROTECT(1);
   char err[4096];
   err[0] = '\0';
   check_opts(p_laplace_opts_check(&o, err, sizeof err), err);
@@ -2180,28 +2199,29 @@ SEXP stanli_r_pathfinder(SEXP m, SEXP optlist, SEXP inits) {
       "tol_obj",        "tol_rel_obj",     "tol_grad",      "tol_rel_grad",
       "tol_param",      "init_radius",     "psis_resample", "calculate_lp",
       "refresh"};
-  SEXP fields[sizeof(keys) / sizeof(keys[0])];
-  extract_named_options(optlist, "stanli_r_pathfinder", keys,
-                        (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
+  SEXP fields = PROTECT(
+      extract_named_options(optlist, "stanli_r_pathfinder", keys,
+                            (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
   stanli_pathfinder_opts o;
   p_pathfinder_opts_init(&o);
-  o.seed = (uint32_t)asInteger(fields[0]);
-  o.num_paths = asInteger(fields[1]);
-  o.num_draws = asInteger(fields[2]);
-  o.num_psis_draws = asInteger(fields[3]);
-  o.num_elbo_draws = asInteger(fields[4]);
-  o.max_lbfgs_iters = asInteger(fields[5]);
-  o.history_size = asInteger(fields[6]);
-  o.init_alpha = asReal(fields[7]);
-  o.tol_obj = asReal(fields[8]);
-  o.tol_rel_obj = asReal(fields[9]);
-  o.tol_grad = asReal(fields[10]);
-  o.tol_rel_grad = asReal(fields[11]);
-  o.tol_param = asReal(fields[12]);
-  o.init_radius = asReal(fields[13]);
-  o.psis_resample = asLogical(fields[14]);
-  o.calculate_lp = asLogical(fields[15]);
-  o.refresh = asInteger(fields[16]);
+  o.seed = (uint32_t)asInteger(VECTOR_ELT(fields, 0));
+  o.num_paths = asInteger(VECTOR_ELT(fields, 1));
+  o.num_draws = asInteger(VECTOR_ELT(fields, 2));
+  o.num_psis_draws = asInteger(VECTOR_ELT(fields, 3));
+  o.num_elbo_draws = asInteger(VECTOR_ELT(fields, 4));
+  o.max_lbfgs_iters = asInteger(VECTOR_ELT(fields, 5));
+  o.history_size = asInteger(VECTOR_ELT(fields, 6));
+  o.init_alpha = asReal(VECTOR_ELT(fields, 7));
+  o.tol_obj = asReal(VECTOR_ELT(fields, 8));
+  o.tol_rel_obj = asReal(VECTOR_ELT(fields, 9));
+  o.tol_grad = asReal(VECTOR_ELT(fields, 10));
+  o.tol_rel_grad = asReal(VECTOR_ELT(fields, 11));
+  o.tol_param = asReal(VECTOR_ELT(fields, 12));
+  o.init_radius = asReal(VECTOR_ELT(fields, 13));
+  o.psis_resample = asLogical(VECTOR_ELT(fields, 14));
+  o.calculate_lp = asLogical(VECTOR_ELT(fields, 15));
+  o.refresh = asInteger(VECTOR_ELT(fields, 16));
+  UNPROTECT(1);
   if (XLENGTH(inits) > 0) o.inits = REAL(inits);
   char err[4096];
   err[0] = '\0';
@@ -2256,24 +2276,25 @@ SEXP stanli_r_variational(SEXP m, SEXP optlist, SEXP init) {
       "elbo_samples", "eta",       "adapt_engaged",  "adapt_iter",
       "tol_rel_obj",  "eval_elbo", "output_samples", "init_radius",
       "refresh"};
-  SEXP fields[sizeof(keys) / sizeof(keys[0])];
-  extract_named_options(optlist, "stanli_r_variational", keys,
-                        (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
+  SEXP fields = PROTECT(
+      extract_named_options(optlist, "stanli_r_variational", keys,
+                            (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
   stanli_variational_opts o;
   p_variational_opts_init(&o);
-  o.seed = (uint32_t)asInteger(fields[0]);
-  o.algorithm = asLogical(fields[1]) ? 1 : 0;
-  o.iter = asInteger(fields[2]);
-  o.grad_samples = asInteger(fields[3]);
-  o.elbo_samples = asInteger(fields[4]);
-  o.eta = asReal(fields[5]);
-  o.adapt_engaged = asLogical(fields[6]);
-  o.adapt_iter = asInteger(fields[7]);
-  o.tol_rel_obj = asReal(fields[8]);
-  o.eval_elbo = asInteger(fields[9]);
-  o.output_samples = asInteger(fields[10]);
-  o.init_radius = asReal(fields[11]);
-  const int refresh = asInteger(fields[12]);
+  o.seed = (uint32_t)asInteger(VECTOR_ELT(fields, 0));
+  o.algorithm = asLogical(VECTOR_ELT(fields, 1)) ? 1 : 0;
+  o.iter = asInteger(VECTOR_ELT(fields, 2));
+  o.grad_samples = asInteger(VECTOR_ELT(fields, 3));
+  o.elbo_samples = asInteger(VECTOR_ELT(fields, 4));
+  o.eta = asReal(VECTOR_ELT(fields, 5));
+  o.adapt_engaged = asLogical(VECTOR_ELT(fields, 6));
+  o.adapt_iter = asInteger(VECTOR_ELT(fields, 7));
+  o.tol_rel_obj = asReal(VECTOR_ELT(fields, 8));
+  o.eval_elbo = asInteger(VECTOR_ELT(fields, 9));
+  o.output_samples = asInteger(VECTOR_ELT(fields, 10));
+  o.init_radius = asReal(VECTOR_ELT(fields, 11));
+  const int refresh = asInteger(VECTOR_ELT(fields, 12));
+  UNPROTECT(1);
   if (XLENGTH(init) > 0) o.init = REAL(init);
   char err[4096];
   err[0] = '\0';
