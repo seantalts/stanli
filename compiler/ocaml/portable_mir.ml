@@ -208,11 +208,27 @@ let unsized_view_and_raw typ =
   if String.equal view.leaf "Unknown" then (view, raw_unsized typ)
   else (view, "")
 
-(* The views of a function's results: one per leaf of a tuple, depth first,
-   or the one view of any other type. *)
-let rec result_views = function
-  | UnsizedType.UTuple types -> List.concat_map types ~f:result_views
-  | typ -> [unsized_view typ]
+let rec wrap_array depth t =
+  if depth = 0 then t else UnsizedType.UArray (wrap_array (depth - 1) t)
+
+let rec tuple_leaf_unsized ?(depth = 0) = function
+  | UnsizedType.UArray inner when has_tuple inner ->
+      tuple_leaf_unsized ~depth:(depth + 1) inner
+  | UnsizedType.UTuple types ->
+      List.concat_map types ~f:(tuple_leaf_unsized ~depth)
+  | typ -> [wrap_array depth typ]
+
+let rec scalar_ad = function
+  | UnsizedType.TupleAD levels ->
+      if List.exists levels ~f:(fun l ->
+             match scalar_ad l with UnsizedType.AutoDiffable -> true | _ -> false)
+      then UnsizedType.AutoDiffable
+      else DataOnly
+  | level -> level
+
+(* The views of a function's results: one per leaf of a tuple (including
+   arrays of tuples), depth first, or the one view of any other type. *)
+let result_views typ = List.map (tuple_leaf_unsized typ) ~f:unsized_view
 
 let canonical_int32 spelling =
   try Int32.of_string spelling |> Int32.to_string
@@ -301,7 +317,31 @@ let unsupported_expr (expr : Expr.Typed.t) =
   ; e_data_only= is_data_only expr.meta.adlevel
   ; e_raw= raw_expr_pattern expr.pattern }
 
-let rec expr_of_t (env : env) (expr : Expr.Typed.t) =
+let rec unwrap_single_leaf_proj (env : env) (expr : Expr.Typed.t) =
+  match expr.pattern with
+  | Expr.Pattern.Var name -> (
+      match String.Map.find_opt name env with
+      | Some [(leaf, leaf_type)] ->
+          Some
+            (with_meta
+               {expr with meta= {expr.meta with type_= leaf_type}}
+               {(default_expr ()) with e_kind= "Var"; e_name= leaf})
+      | _ -> None)
+  | TupleProjection (inner, 1) -> unwrap_single_leaf_proj env inner
+  | Indexed (base, indices) ->
+      Option.map (unwrap_single_leaf_proj env base) ~f:(fun base_wire ->
+          let leaf_type =
+            match tuple_leaf_unsized expr.meta.type_ with
+            | [t] -> t
+            | _ -> expr.meta.type_ in
+          with_meta
+            {expr with meta= {expr.meta with type_= leaf_type}}
+            { (default_expr ()) with
+              e_kind= "Indexed"
+            ; e_args= base_wire :: List.map ~f:(index_of_t env) indices })
+  | _ -> None
+
+and expr_of_t (env : env) (expr : Expr.Typed.t) =
   let open Expr.Pattern in
   match expr.pattern with
   | TupleProjection ({pattern= Var name; _}, component) -> (
@@ -312,6 +352,10 @@ let rec expr_of_t (env : env) (expr : Expr.Typed.t) =
               e_kind= "Var"
             ; e_name= fst (List.nth leaves (component - 1)) }
       | _ -> unsupported_expr expr)
+  | TupleProjection (_, 1) when not (has_tuple expr.meta.type_) -> (
+      match unwrap_single_leaf_proj env expr with
+      | Some wire -> wire
+      | None -> unsupported_expr expr)
   | TupleProjection _ -> unsupported_expr expr
   | _ when has_tuple expr.meta.type_ -> unsupported_expr expr
   | Var name ->
@@ -521,8 +565,23 @@ let read_param_fields env (expr : Expr.Typed.t) =
 
 let unsupported_stmt stmt = {(default_stmt ()) with st_raw= raw_stmt stmt}
 
-(* The component types of a tuple whose components hold no tuple, the only
-   tuple a temporary for a call's results may have. *)
+let wrap_sized dims st =
+  List.fold_right dims ~init:st ~f:(fun dim inner ->
+      SizedType.SArray (inner, dim))
+
+let rec tuple_leaf_sized ?(dims = []) (st : Expr.Typed.t SizedType.t) =
+  if not (SizedType.contains_tuple st) then Some [wrap_sized dims st]
+  else
+    match st with
+    | SizedType.SArray (inner, dim) ->
+        tuple_leaf_sized ~dims:(dims @ [dim]) inner
+    | STuple ((_ :: _) as parts) ->
+        Option.map ~f:List.concat
+          (Option.all (List.map parts ~f:(tuple_leaf_sized ~dims)))
+    | _ -> None
+
+(* The component types of a flat tuple temporary, or the single leaf type of a
+   1-leaf nested tuple or array of 1-tuples. *)
 let flat_tuple_components = function
   | Type.Sized (SizedType.STuple ((_ :: _) as components))
     when not (List.exists components ~f:SizedType.contains_tuple) ->
@@ -530,15 +589,40 @@ let flat_tuple_components = function
   | Unsized (UnsizedType.UTuple ((_ :: _) as components))
     when not (List.exists components ~f:has_tuple) ->
       Some (List.map components ~f:(fun c -> Type.Unsized c))
+  | Type.Sized st when SizedType.contains_tuple st -> (
+      match tuple_leaf_sized st with
+      | Some [single] -> Some [Type.Sized single]
+      | _ -> None)
+  | Unsized t when has_tuple t -> (
+      match tuple_leaf_unsized t with
+      | [single] when not (has_tuple single) -> Some [Type.Unsized single]
+      | _ -> None)
   | _ -> None
 
-(* The leaves of a returned tuple value written with tuple syntax, depth first;
-   None when some leaf is still a tuple. *)
+(* The leaves of a returned tuple value written with tuple syntax (including
+   arrays of 1-leaf tuples), depth first; None when some leaf is still a
+   tuple. *)
 let rec return_leaves (expr : Expr.Typed.t) =
   match (expr.pattern, expr.meta.type_) with
   | FunApp (CompilerInternal FnMakeTuple, components), UTuple _ ->
       Option.map ~f:List.concat
         (Option.all (List.map components ~f:return_leaves))
+  | FunApp (CompilerInternal FnMakeArray, elements), UArray inner
+    when has_tuple inner -> (
+      match tuple_leaf_unsized expr.meta.type_ with
+      | [leaf_type] when not (has_tuple leaf_type) ->
+          Option.bind
+            (Option.all
+               (List.map elements ~f:(fun el ->
+                    match return_leaves el with
+                    | Some [single] -> Some single
+                    | _ -> None)))
+            ~f:(fun leaves ->
+              Some
+                [ ({ pattern= FunApp (CompilerInternal FnMakeArray, leaves)
+                   ; meta= {expr.meta with type_= leaf_type} }
+                    : Expr.Typed.t) ])
+      | _ -> None)
   | _ when has_tuple expr.meta.type_ -> None
   | _ -> Some [expr]
 
@@ -653,8 +737,8 @@ and stmt_of_t names (env : env) (stmt : Stmt.Located.t) : env * wire_stmt list
                 match decl_adtype with
                 | UnsizedType.TupleAD levels
                   when List.length levels = List.length components ->
-                    levels
-                | level -> List.map components ~f:(fun _ -> level) in
+                    List.map levels ~f:scalar_ad
+                | level -> List.map components ~f:(fun _ -> scalar_ad level) in
               let leaves =
                 List.mapi components ~f:(fun i _ ->
                     fresh_name names decl_id (i + 1)) in

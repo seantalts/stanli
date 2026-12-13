@@ -16,22 +16,27 @@ type embed_result =
 let compile_tmir ~model_only ~stdlib_mode ?passes ~filename ~include_paths
     (code : string) : embed_result =
   let printed_filename = if filename = "" then None else Some filename in
-  let compilation =
-    Stanli_pipeline.compile_portable ~model_only ~stdlib_mode ?passes
-      ~model_name:"embedded_model" code
-      ~include_source:
-        (Frontend.Include_files.FileSystemPaths (Array.to_list include_paths)) in
   (* stanc3 closes an #include file only from a GC finaliser on its lexbuf. A
      one-shot compiler process exits first, but this runtime lives as long as
      its host, and Windows refuses to delete or replace a file that is still
      open. On a syntax or type error inside an included file, include_stack
-     still roots the open lexbuf, so drain it before collecting. *)
+     still roots the open lexbuf, so drain it before collecting — even if
+     compilation raises. *)
   let rec drain_include_stack () =
     if Frontend.Preprocessor.size () > 0 then (
       ignore (Frontend.Preprocessor.pop_buffer ());
       drain_include_stack ()) in
-  drain_include_stack ();
-  if Frontend.Preprocessor.included_files () <> [] then Gc.full_major ();
+  let compilation =
+    Fun.protect
+      ~finally:(fun () ->
+        drain_include_stack ();
+        if Frontend.Preprocessor.included_files () <> [] then Gc.full_major ())
+      (fun () ->
+        Stanli_pipeline.compile_portable ~model_only ~stdlib_mode ?passes
+          ~model_name:"embedded_model" code
+          ~include_source:
+            (Frontend.Include_files.FileSystemPaths
+               (Array.to_list include_paths))) in
   let warnings =
     Array.of_list
       (List.map

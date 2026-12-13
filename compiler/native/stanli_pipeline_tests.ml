@@ -1331,29 +1331,43 @@ let tuple_correctness_tests () =
     [ ("O0", Stanli_pipeline.No_passes)
     ; ("O1", Stanli_pipeline.Shipping) ];
 
-  (* Direct Portable_mir.encode on unsplit O0 MIR containing a 1-component
-     flat tuple Decl+Assign and Decl(Uninit)+Assignment. *)
+  (* Direct Portable_mir.encode on unsplit O0 MIR containing 1-leaf tuple
+     Decl+Assign and Decl(Uninit)+Assignment across all three shapes:
+     tuple(real,), tuple(tuple(real,),), and array[] tuple(real,). *)
   let unsplit_1tuple : Program.Typed.t =
     let loc = Location_span.empty in
     let meta type_ =
       Expr.Typed.Meta.create ~type_ ~adlevel:AutoDiffable ~loc () in
     let t1 = UnsizedType.UTuple [UReal] in
+    let t_nested = UnsizedType.UTuple [t1] in
+    let t_arr = UnsizedType.UArray t1 in
     let mk_e pattern type_ : Expr.Typed.t = {pattern; meta= meta type_} in
-    let call =
+    let lit15 = mk_e (Lit (Real, "1.5")) UReal in
+    let call_f1 = mk_e (FunApp (UserDefined ("f1", FnPlain), [lit15])) t1 in
+    let call_f2 =
+      mk_e (FunApp (UserDefined ("f2", FnPlain), [lit15])) t_nested in
+    let call_f3 = mk_e (FunApp (UserDefined ("f3", FnPlain), [lit15])) t_arr in
+    let proj1 name = mk_e (TupleProjection (mk_e (Var name) t1, 1)) UReal in
+    let proj_nested name =
       mk_e
-        (FunApp
-           ( UserDefined ("f1", FnPlain)
-           , [mk_e (Lit (Real, "1.5")) UReal] ))
-        t1 in
-    let proj name =
-      mk_e (TupleProjection (mk_e (Var name) t1, 1)) UReal in
+        (TupleProjection
+           (mk_e (TupleProjection (mk_e (Var name) t_nested, 1)) t1, 1))
+        UReal in
+    let proj_arr name =
+      mk_e
+        (TupleProjection
+           ( mk_e
+               (Indexed (mk_e (Var name) t_arr, [Single (mk_e (Lit (Int, "1")) UInt)]))
+               t1
+           , 1 ))
+        UReal in
     let stmts : Stmt.Located.t list =
       [ { pattern=
             Decl
               { decl_adtype= AutoDiffable
               ; decl_id= "t1"
               ; decl_type= Unsized t1
-              ; initialize= Assign call
+              ; initialize= Assign call_f1
               ; decl_annotations= [] }
         ; meta= loc }
       ; { pattern=
@@ -1364,15 +1378,65 @@ let tuple_correctness_tests () =
               ; initialize= Uninit
               ; decl_annotations= [] }
         ; meta= loc }
-      ; { pattern= Assignment ((LVariable "t2", []), t1, call)
+      ; {pattern= Assignment ((LVariable "t2", []), t1, call_f1); meta= loc}
+      ; { pattern=
+            Decl
+              { decl_adtype= TupleAD [TupleAD [AutoDiffable]]
+              ; decl_id= "n1"
+              ; decl_type= Unsized t_nested
+              ; initialize= Assign call_f2
+              ; decl_annotations= [] }
         ; meta= loc }
-      ; { pattern= TargetPE (proj "t1"); meta= loc }
-      ; { pattern= TargetPE (proj "t2"); meta= loc } ] in
+      ; { pattern=
+            Decl
+              { decl_adtype= TupleAD [TupleAD [AutoDiffable]]
+              ; decl_id= "n2"
+              ; decl_type= Unsized t_nested
+              ; initialize= Uninit
+              ; decl_annotations= [] }
+        ; meta= loc }
+      ; { pattern= Assignment ((LVariable "n2", []), t_nested, call_f2)
+        ; meta= loc }
+      ; { pattern=
+            Decl
+              { decl_adtype= TupleAD [AutoDiffable]
+              ; decl_id= "a1"
+              ; decl_type= Unsized t_arr
+              ; initialize= Assign call_f3
+              ; decl_annotations= [] }
+        ; meta= loc }
+      ; { pattern=
+            Decl
+              { decl_adtype= TupleAD [AutoDiffable]
+              ; decl_id= "a2"
+              ; decl_type= Unsized t_arr
+              ; initialize= Uninit
+              ; decl_annotations= [] }
+        ; meta= loc }
+      ; {pattern= Assignment ((LVariable "a2", []), t_arr, call_f3); meta= loc}
+      ; {pattern= TargetPE (proj1 "t1"); meta= loc}
+      ; {pattern= TargetPE (proj1 "t2"); meta= loc}
+      ; {pattern= TargetPE (proj_nested "n1"); meta= loc}
+      ; {pattern= TargetPE (proj_nested "n2"); meta= loc}
+      ; {pattern= TargetPE (proj_arr "a1"); meta= loc}
+      ; {pattern= TargetPE (proj_arr "a2"); meta= loc} ] in
+    let mk_t1 x =
+      mk_e (FunApp (CompilerInternal FnMakeTuple, [x])) t1 in
     { Program.functions_block=
         [ { fdname= "f1"
           ; fdsuffix= Fun_kind.FnPlain
           ; fdargs= [(AutoDiffable, "x", UReal)]
           ; fdrt= ReturnType t1
+          ; fdbody=
+              Some
+                { pattern= Return (Some (mk_t1 (mk_e (Var "x") UReal)))
+                ; meta= loc }
+          ; fdloc= loc
+          ; fdannotations= [] }
+        ; { fdname= "f2"
+          ; fdsuffix= Fun_kind.FnPlain
+          ; fdargs= [(AutoDiffable, "x", UReal)]
+          ; fdrt= ReturnType t_nested
           ; fdbody=
               Some
                 { pattern=
@@ -1381,8 +1445,25 @@ let tuple_correctness_tests () =
                          (mk_e
                             (FunApp
                                ( CompilerInternal FnMakeTuple
-                               , [mk_e (Var "x") UReal] ))
-                            t1))
+                               , [mk_t1 (mk_e (Var "x") UReal)] ))
+                            t_nested))
+                ; meta= loc }
+          ; fdloc= loc
+          ; fdannotations= [] }
+        ; { fdname= "f3"
+          ; fdsuffix= Fun_kind.FnPlain
+          ; fdargs= [(AutoDiffable, "x", UReal)]
+          ; fdrt= ReturnType t_arr
+          ; fdbody=
+              Some
+                { pattern=
+                    Return
+                      (Some
+                         (mk_e
+                            (FunApp
+                               ( CompilerInternal FnMakeArray
+                               , [mk_t1 (mk_e (Var "x") UReal)] ))
+                            t_arr))
                 ; meta= loc }
           ; fdloc= loc
           ; fdannotations= [] } ]
@@ -1399,14 +1480,30 @@ let tuple_correctness_tests () =
   let unsplit_prog = Wire.read (encode unsplit_1tuple) in
   require (not (Wire.has_unsupported unsplit_prog))
     "direct encode of unsplit 1-tuple MIR left an unsupported node";
-  let unsplit_assigns =
+  let unsplit_multi =
     List.filter
-      (function
-        | Wire.Assign (_, {kind= 4; name= "f1"; view= (0, 2); _}) -> true
-        | _ -> false)
+      (function Wire.Multi _ -> true | _ -> false)
       (Wire.all_stmts unsplit_prog) in
-  require (List.length unsplit_assigns = 2)
-    "direct encode of unsplit 1-tuple calls did not emit Assignment with Real view";
+  require (unsplit_multi = [])
+    "direct encode of unsplit 1-leaf tuples emitted MultiAssign";
+  let check_unsplit_fn name expected_view =
+    let f = find_function unsplit_prog name in
+    require (f.results = [expected_view])
+      ("direct encode: wrong result view for " ^ name);
+    let assigns =
+      List.filter
+        (function
+          | Wire.Assign (_, {kind= 4; name= n; view; _})
+            when n = name && view = expected_view ->
+              true
+          | _ -> false)
+        (Wire.all_stmts unsplit_prog) in
+    require (List.length assigns = 2)
+      ("direct encode: " ^ name ^ " did not emit 2 Assignments with expected view")
+  in
+  check_unsplit_fn "f1" (0, 2);
+  check_unsplit_fn "f2" (0, 2);
+  check_unsplit_fn "f3" (1, 2);
 
   (* 2. Side-effect retention in size(), indexed array projection, Promotion
         projection, and row-major hoisting in FnMakeArray. *)
@@ -1620,7 +1717,7 @@ let tuple_correctness_tests () =
    with
   | Error (Stanli_pipeline.Unsupported _) -> ()
   | _ -> failwith "unpruned compile did not reject unreachable colliding overloads");
-  match
+  (match
     (Stanli_pipeline.compile_portable ~model_only:true
        ~model_name:"bad_model_only" unreachable_unsupported)
       .result
@@ -1629,7 +1726,115 @@ let tuple_correctness_tests () =
       require (not (Wire.has_unsupported (Wire.read encoded)))
         "--model-only left an unsupported node"
   | Error _ ->
-      failwith "--model-only did not prune unreachable unsupported tuple function"
+      failwith "--model-only did not prune unreachable unsupported tuple function");
+
+  (* 4. Strict left-to-right evaluation order when a later child emits into
+        [pre] (1-col array, 1-row nested tuple, 2-row array, Indexed base vs
+        index), and preservation of may-fail expressions (OOB Indexed, rejecting
+        StanLib) in projection and size(). *)
+  let collect_call_order stmts =
+    let calls = ref [] in
+    let rec expr (e : Expr.Typed.t) =
+      Expr.Pattern.fold (fun () e -> expr e) () e.pattern;
+      match e.pattern with
+      | FunApp (UserDefined (fn, _), _) -> calls := fn :: !calls
+      | FunApp (StanLib (fn, _), _)
+        when fn = "normal_rng" || fn = "normal_lpdf" ->
+          calls := fn :: !calls
+      | _ -> () in
+    let rec stmt (s : Stmt.Located.t) =
+      Stmt.Pattern.fold (fun () e -> expr e) (fun () s -> stmt s) () s.pattern
+    in
+    List.iter stmt stmts;
+    List.rev !calls in
+  let order_model = {|
+    functions {
+      tuple(real,) f_rng() { return (normal_rng(0, 1),); }
+      tuple(real, real) f2_rng() { return (normal_rng(0, 1), normal_rng(0, 1)); }
+      int idx_rng() {
+        real r = normal_rng(0, 1);
+        return r > 0 ? 1 : 1;
+      }
+    }
+    parameters { real x; }
+    model { x ~ std_normal(); }
+    generated quantities {
+      array[2] tuple(real,) a1 = {(normal_rng(0, 1),), f_rng()};
+      array[1] tuple(tuple(real, real),) a2 = {((normal_rng(0, 1), f_rng().1),)};
+      array[2] tuple(real, real) a3 = {(normal_rng(0, 1), normal_rng(0, 1)), f2_rng()};
+      real v1 = {(normal_rng(0, 1), 1.0), (2.0, 3.0)}[idx_rng()].1;
+      real v2 = {(normal_rng(0, 1),), (2.0,)}[idx_rng()].1;
+    }
+  |} in
+  let order_mir =
+    match
+      (Stanli_pipeline.compile_mir ~passes:Stanli_pipeline.No_passes
+         ~model_name:"tuple_order_r1" order_model)
+        .result
+    with
+    | Ok mir -> mir
+    | Error _ -> failwith "tuple_order_r1 failed to compile" in
+  let order_calls = collect_call_order order_mir.generate_quantities in
+  let expected_order =
+    [ "normal_rng"; "f_rng"
+    ; "normal_rng"; "f_rng"
+    ; "normal_rng"; "normal_rng"; "f2_rng"
+    ; "normal_rng"; "idx_rng"
+    ; "normal_rng"; "idx_rng" ] in
+  require (order_calls = expected_order)
+    ("tuple_order_r1 wrong call order: " ^ String.concat ", " order_calls);
+
+  let may_fail_model = {|
+    data { array[1] real y; }
+    parameters { real x; }
+    model {
+      real a = (x, y[2]).1;
+      real b = (x, normal_lpdf(0 | 0, -1)).1;
+      for (el in {(x, y[2])}) {
+        a += el.1;
+      }
+      for (el in {(x, normal_lpdf(0 | 0, -1))}) {
+        b += el.1;
+      }
+      target += -0.5 * square(x) + 0.0 * (a + b);
+    }
+  |} in
+  let count_indexed_y stmts =
+    let n = ref 0 in
+    let rec expr (e : Expr.Typed.t) =
+      (match e.pattern with
+      | Indexed ({pattern= Var "y"; _}, _) -> incr n
+      | _ -> ());
+      Expr.Pattern.fold (fun () e -> expr e) () e.pattern in
+    let rec stmt (s : Stmt.Located.t) =
+      Stmt.Pattern.fold (fun () e -> expr e) (fun () s -> stmt s) () s.pattern
+    in
+    List.iter stmt stmts;
+    !n in
+  let mf_mir =
+    match
+      (Stanli_pipeline.compile_mir ~passes:Stanli_pipeline.No_passes
+         ~model_name:"tuple_may_fail" may_fail_model)
+        .result
+    with
+    | Ok mir -> mir
+    | Error (Stanli_pipeline.Internal_error m | Unsupported m) ->
+        failwith ("tuple_may_fail failed: " ^ m)
+    | Error (Stanli_pipeline.Frontend_error e) ->
+        failwith
+          ("tuple_may_fail frontend error: "
+          ^ Fmt.str "%a"
+              (Frontend.Errors.pp ~printed_filename:"tuple_may_fail"
+                 ~code:may_fail_model)
+              e) in
+  require (count_indexed_y mf_mir.log_prob >= 2)
+    "projection or size() dropped OOB indexed component";
+  let mf_lpdf =
+    List.length
+      (List.filter (fun s -> s = "normal_lpdf")
+         (collect_call_order mf_mir.log_prob)) in
+  require (mf_lpdf >= 2)
+    "projection or size() dropped rejecting normal_lpdf component"
 
 let () =
   vjp_tests ();
