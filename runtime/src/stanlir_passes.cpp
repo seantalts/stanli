@@ -1064,11 +1064,61 @@ bool match_mul_unit_const(const Module& m, const FnInfo& I, ValueId v,
 bool loop_idx_in_range(const Module& m, const FnInfo& I, ValueId idx,
                        int64_t lo1, int64_t hi1);
 
+bool checked_idx_in_range(const Module& m, const FnInfo& I, ValueId idx,
+                          int64_t lo, int64_t hi, int depth = 0) {
+  if (depth > 8 || lo > hi) return false;
+  if (loop_idx_in_range(m, I, idx, lo, hi)) return true;
+  const OpId id = I.def(idx);
+  if (!id.valid()) return false;
+  const Op op = m.op(id);
+  if (op.kind == OpKind::Copy && op.n_in == 1)
+    return checked_idx_in_range(m, I, m.in(op, 0), lo, hi, depth + 1);
+  if (op.kind == OpKind::CheckIndex && op.n_in == 1) {
+    const int64_t extent = (int64_t)op.aux;
+    return extent >= 1 && lo <= 1 && extent <= hi;
+  }
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    const auto bop = (BinaryOp)op.sub;
+    auto int_const = [&](ValueId v, int64_t* out) -> bool {
+      double c = 0.0;
+      if (!const_scalar(m, I, v, &c) || !std::isfinite(c) ||
+          c != std::trunc(c) || std::abs(c) > 1e12)
+        return false;
+      *out = (int64_t)c;
+      return true;
+    };
+    int64_t k = 0;
+    if (bop == BinaryOp::ISub && int_const(m.in(op, 1), &k))
+      return checked_idx_in_range(m, I, m.in(op, 0), lo + k, hi + k, depth + 1);
+    if (bop == BinaryOp::IAdd) {
+      if (int_const(m.in(op, 1), &k))
+        return checked_idx_in_range(m, I, m.in(op, 0), lo - k, hi - k,
+                                    depth + 1);
+      if (int_const(m.in(op, 0), &k))
+        return checked_idx_in_range(m, I, m.in(op, 1), lo - k, hi - k,
+                                    depth + 1);
+    }
+  }
+  return false;
+}
+
 bool extract_idx_in_bounds(const Module& m, const FnInfo& I, const Op& op) {
-  if (op.n_in != 2) return true;
-  const int64_t lv = len(m, m.in(op, 0));
-  if (lv <= 0) return true;
-  return loop_idx_in_range(m, I, m.in(op, 1), 0, lv - 1);
+  if (op.n_in < 2) return false;
+  const Type& t = m.type(m.in(op, 0));
+  const int64_t lv = t.size();
+  if (lv <= 0) return false;
+  const int count = op.n_in - 1;
+  if (count == 1) {
+    if (t.rank != 1 && len(m, m.in(op, 1)) != 1) return false;
+    return checked_idx_in_range(m, I, m.in(op, 1), 0, lv - 1);
+  }
+  if (count != t.rank) return false;
+  for (int d = 0; d < count; ++d) {
+    const int64_t dim = t.dims[(size_t)d];
+    if (dim <= 0 || !checked_idx_in_range(m, I, m.in(op, 1 + d), 0, dim - 1))
+      return false;
+  }
+  return true;
 }
 
 bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
@@ -1373,9 +1423,7 @@ struct Goal {
     return h;
   }
   // The second of the two: x != bound, or x is not Inf.
-  Goal other_half() const {
-    return kind == Bound ? neq(bound) : not_inf();
-  }
+  Goal other_half() const { return kind == Bound ? neq(bound) : not_inf(); }
 };
 
 // Matches `fabs(x) == +Inf` (in either operand order).
@@ -1404,6 +1452,7 @@ bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
                        bool want_true, ValueId x, const Goal& g,
                        int depth = 0) {
   if (depth > 8) return false;
+  if (len(m, cond) != 1 || len(m, x) != 1) return false;
   if (g.kind == Goal::Neq && std::isnan(g.bound)) return false;
   const OpId d = I.def(cond);
   if (!d.valid()) return false;
@@ -1458,27 +1507,32 @@ bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
       const bool eff_true = is_ne ? want_true : !want_true;
       auto strip_copy = [&](ValueId w) -> ValueId {
         for (int k = 0; k < 4; ++k) {
+          if (len(m, w) != 1) return ValueId{};
           const OpId wd = I.def(w);
           if (!wd.valid()) break;
           const Op wop = m.op(wd);
           if (wop.kind != OpKind::Copy || wop.n_in != 1) break;
           w = m.in(wop, 0);
         }
-        return w;
+        return len(m, w) == 1 ? w : ValueId{};
       };
       auto unwrap_i1 = [&](ValueId w) -> ValueId {
-        const OpId wd = I.def(strip_copy(w));
+        const ValueId s = strip_copy(w);
+        if (!s.valid()) return ValueId{};
+        const OpId wd = I.def(s);
         if (!wd.valid()) return ValueId{};
         const Op wop = m.op(wd);
         if (wop.kind == OpKind::Cast && (CastOp)wop.sub == CastOp::ToI32 &&
-            wop.n_in == 1 && m.type(m.in(wop, 0)).elem == Elem::I1)
+            wop.n_in == 1 && len(m, m.in(wop, 0)) == 1 &&
+            m.type(m.in(wop, 0)).elem == Elem::I1)
           return m.in(wop, 0);
         return ValueId{};
       };
       for (int side = 0; side < 2; ++side) {
         const ValueId val = strip_copy(side == 0 ? lhs : rhs);
         const ValueId zero = side == 0 ? rhs : lhs;
-        if (!const_all(m, I, zero, 0.0)) continue;
+        if (!val.valid() || len(m, zero) != 1 || !const_all(m, I, zero, 0.0))
+          continue;
         if (const ValueId b = unwrap_i1(val); b.valid()) {
           if (cond_implies_goal(m, I, b, eff_true, x, g, depth + 1))
             return true;
@@ -1489,6 +1543,7 @@ bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
         const Op vop = m.op(vd);
         if (vop.kind == OpKind::Select && vop.n_in == 3) {
           const ValueId sc = m.in(vop, 0), st = m.in(vop, 1), sf = m.in(vop, 2);
+          if (len(m, sc) != 1 || len(m, st) != 1 || len(m, sf) != 1) continue;
           // Short-circuit And: Select(c1, Cast<ToI32>(c2), 0)
           if (eff_true && const_all(m, I, sf, 0.0)) {
             if (const ValueId c2 = unwrap_i1(st); c2.valid()) {
@@ -1627,9 +1682,9 @@ bool loop_idx_in_range(const Module& m, const FnInfo& I, ValueId idx,
   return true;
 }
 
-bool for_extracts_imply_goal(const Module& m, const FnInfo& I,
-                             const Region& r1, ValueId vec, ValueId iv1,
-                             ValueId cond, bool want_true, const Goal& g) {
+bool for_extracts_imply_goal(const Module& m, const FnInfo& I, const Region& r1,
+                             ValueId vec, ValueId iv1, ValueId cond,
+                             bool want_true, const Goal& g) {
   for (OpId oi : r1.ops) {
     const Op eop = m.op(oi);
     if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
@@ -1752,11 +1807,15 @@ bool density_kernel_always_checks(const Module& m, const Op& g) {
       (KernelCall)g.sub != KernelCall::Forward || g.aux >= m.sites.size())
     return false;
   const KernelSite& site = m.sites[g.aux];
-  if (site.dyn_lengths != 0 || site.dyn_extent_in >= 0 || site.out_len <= 0)
+  if (site.dyn_lengths != 0 || site.dyn_extent_in >= 0 || site.out_len <= 0 ||
+      g.n_out < 1 || len(m, m.out(g, 0)) <= 0)
     return false;
   for (int k = 0; k < site.n_in; ++k) {
     if (k >= (int)site.in_len.size() || site.in_len[(size_t)k] <= 0)
       return false;
+  }
+  for (int k = 0; k < g.n_in; ++k) {
+    if (len(m, m.in(g, k)) <= 0) return false;
   }
   const DensityMode dm = DensityMode::of(site.variant);
   if (dm.propto && dm.active == 0) return false;
@@ -1832,10 +1891,16 @@ bool call_kernel_implies_goal(const Module& m, const FnInfo& I, const Op& g,
         xop.n_in >= 2)
       x_src = m.in(xop, 0);
   }
+  const DensityMode dm = DensityMode::of(m.sites[g.aux].variant);
+  const int64_t out_len = len(m, m.out(g, 0));
   const int n = std::min<int>(g.n_in, 4);
   for (int k = 0; k < n; ++k) {
     if ((entry->arg[k] & need) == 0) continue;
     const ValueId a = m.in(g, k);
+    if (dm.elementwise) {
+      const int64_t alen = len(m, a);
+      if (alen != 1 && alen != out_len) continue;
+    }
     if (a == x || (x_src.valid() && a == x_src)) return true;
   }
   return false;

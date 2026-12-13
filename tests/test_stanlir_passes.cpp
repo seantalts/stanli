@@ -10327,11 +10327,12 @@ void test_unified_goal_guards() {
                    Type::scalar(Elem::I32));
   };
 
-  // 1. Copy-wrapped conditions prove split strict bound (x >= 0 + x != 0 -> x > 0)
+  // 1. Copy-wrapped conditions prove split strict bound (x >= 0 + x != 0 -> x >
+  // 0)
   //    and Finite (!isnan + !isinf -> finite).
   for (const bool bound_goal : {true, false}) {
-    const std::string what = bound_goal ? "copy-wrapped strict bound"
-                                        : "copy-wrapped finite";
+    const std::string what =
+        bound_goal ? "copy-wrapped strict bound" : "copy-wrapped finite";
     const Prog before = build([&](Builder& b) {
       const ValueId x = b.param(Type::scalar());
       ValueId probe;
@@ -10342,11 +10343,10 @@ void test_unified_goal_guards() {
         probe = b.cmp(CmpOp::Gt, x, b.constant(0.0));
       } else {
         reject_if(b, copy_i1(b, b.cmp(CmpOp::Ne, x, x)), "nan");
-        reject_if(
-            b,
-            copy_i1(b, b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, x),
-                             b.constant(kInf))),
-            "inf");
+        reject_if(b,
+                  copy_i1(b, b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, x),
+                                   b.constant(kInf))),
+                  "inf");
         probe = b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, x), b.constant(kInf));
       }
       b.target_add(b.select(probe, b.constant(1.0), x));
@@ -10356,15 +10356,35 @@ void test_unified_goal_guards() {
     expect_count(what + ": probe folded", count(after, OpKind::Cmp),
                  bound_goal ? 3 : 2);
     check_parity(what, before, after,
-                 {{0.5}, {3.0}, {-1.0}, {0.0}, {kInf}, {-kInf}, {kNan}}, 0.0);
+                 {{0.5}, {3.0}, {-1.0}, {0.0}, {-0.0}, {kInf}, {-kInf}, {kNan}},
+                 0.0);
+  }
+
+  // 1b. NaN-only guard does NOT prove NotInf/Finite: both +Inf and -Inf reach
+  //     the infinity probe and it must remain intact.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::scalar());
+      reject_if(b, copy_i1(b, b.cmp(CmpOp::Ne, x, x)), "nan");
+      const ValueId probe =
+          b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, x), b.constant(kInf));
+      b.target_add(b.select(probe, b.constant(1.0), x));
+    });
+    Prog after = before;
+    pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+    expect_count("copy-wrapped nan-only: keeps inf probe",
+                 count(after, OpKind::Cmp), 2);
+    check_parity("copy-wrapped nan-only", before, after,
+                 {{0.5}, {kInf}, {-kInf}, {kNan}}, 0.0);
   }
 
   // 2. Short-circuit Select + Eq/Ne(0) unwrapping:
-  //    (a) Short-circuit Or: Select(x != x, 1, ToI32(|x| == Inf)) != 0 -> Finite
-  //    (b) Short-circuit And: Select(x >= 0, ToI32(x <= 1), 0) == 0 -> Finite & [0, 1]
+  //    (a) Short-circuit Or: Select(x != x, 1, ToI32(|x| == Inf)) != 0 ->
+  //    Finite (b) Short-circuit And: Select(x >= 0, ToI32(x <= 1), 0) == 0 ->
+  //    Finite & [0, 1]
   for (const bool sc_and : {false, true}) {
-    const std::string what = sc_and ? "short-circuit And select"
-                                    : "short-circuit Or select";
+    const std::string what =
+        sc_and ? "short-circuit And select" : "short-circuit Or select";
     const Prog before = build([&](Builder& b) {
       const ValueId x = b.param(Type::scalar());
       const ValueId i0 = b.constant_i32(0);
@@ -10377,8 +10397,8 @@ void test_unified_goal_guards() {
         const ValueId p1 =
             b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, x), b.constant(kInf));
         const ValueId p2 = b.cmp(CmpOp::Lt, x, b.constant(0.0));
-        b.target_add(b.select(b.binary(BinaryOp::Or, p1, p2), b.constant(9.0),
-                              x));
+        b.target_add(
+            b.select(b.binary(BinaryOp::Or, p1, p2), b.constant(9.0), x));
       } else {
         const ValueId is_nan = b.cmp(CmpOp::Ne, x, x);
         const ValueId is_inf =
@@ -10388,8 +10408,8 @@ void test_unified_goal_guards() {
         const ValueId p1 =
             b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, x), b.constant(kInf));
         const ValueId p2 = b.cmp(CmpOp::Ne, x, x);
-        b.target_add(b.select(b.binary(BinaryOp::Or, p1, p2), b.constant(9.0),
-                              x));
+        b.target_add(
+            b.select(b.binary(BinaryOp::Or, p1, p2), b.constant(9.0), x));
       }
     });
     Prog after = before;
@@ -10397,46 +10417,126 @@ void test_unified_goal_guards() {
     // Both downstream probes fold out, and Eq/Ne(Select, 0) folds into
     // Not(And)/Or, leaving only the 2 leaf guard comparisons.
     expect_count(what + ": probes folded", count(after, OpKind::Cmp), 2);
-    check_parity(what, before, after,
-                 {{0.5}, {0.0}, {1.0}, {-0.5}, {2.0}, {kInf}, {-kInf}, {kNan}},
-                 0.0);
+    check_parity(
+        what, before, after,
+        {{0.5}, {0.0}, {-0.0}, {1.0}, {-0.5}, {2.0}, {kInf}, {-kInf}, {kNan}},
+        0.0);
   }
 
-  // 3. Negative NaN soundness: without NotNan, `if (x < 0 || x > 1) reject`
-  //    does NOT fold `x >= 0` or `|x| == Inf` (NaN survives the guard!).
+  // 2b. Scalar Select with a vector selector only reads lane 0 and must NOT
+  //     establish a whole-vector fact on v (so v[1] != v[1] must stay intact).
   {
     const Prog before = build([&](Builder& b) {
-      const ValueId x = b.param(Type::scalar());
-      const ValueId bad = b.binary(BinaryOp::Or,
-                                   b.cmp(CmpOp::Lt, x, b.constant(0.0)),
-                                   b.cmp(CmpOp::Gt, x, b.constant(1.0)));
-      reject_if(b, bad, "oob");
-      const ValueId p1 = b.cmp(CmpOp::Ge, x, b.constant(0.0));
-      const ValueId p2 =
-          b.cmp(CmpOp::Eq, b.unary(UnaryOp::Fabs, x), b.constant(kInf));
-      b.target_add(b.select(p1, b.select(p2, b.constant(7.0), x),
-                            b.constant(3.0)));
+      const ValueId v = b.param(Type::vec(2));
+      const ValueId z = b.param(Type::scalar());
+      const ValueId v_nan = b.cmp(CmpOp::Ne, v, v);
+      const ValueId z_pos = b.cmp(CmpOp::Gt, z, b.constant(0.0));
+      const ValueId sel = b.select(v_nan, b.constant_i32(1), to_i32(b, z_pos));
+      reject_if(b, copy_i1(b, b.cmp(CmpOp::Ne, sel, b.constant_i32(0))), "bad");
+      const ValueId v1 = b.extract(v, {b.constant_i32(1)});
+      const ValueId probe = b.cmp(CmpOp::Ne, v1, v1);
+      b.target_add(b.select(probe, b.constant(7.0), b.constant(2.0)));
     });
     Prog after = before;
     pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
-    // Both p1 (false on NaN) and p2 (requires Finite, not proven without NotNan)
-    // must remain intact.
+    expect_count("scalar select vector selector: keeps probe",
+                 count(after, OpKind::Cmp), 4);
+    check_parity(
+        "scalar select vector selector", before, after,
+        {{1.0, kNan, 0.0}, {1.0, 2.0, 0.0}, {kNan, 2.0, 0.0}, {1.0, kNan, 1.0}},
+        0.0);
+  }
+
+  // 2c. Elementwise density with out_len < in_len checks only the first
+  //     out_len lanes and must NOT prove NotNan for Extract(v, 1).
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId v = b.param(Type::vec(2));
+      const DensityMode mode{1, true, false};
+      KernelSite site;
+      if (!bind_kernel_site(OP_STD_NORMAL_LPDF, mode.byte(), {2}, 1, {},
+                            nullptr, &site))
+        throw std::logic_error("missing std_normal_lpdf kernel");
+      site.adjoint_mask = mode.active;
+      const uint32_t s = b.add_site(site);
+      const ValueId lp0 = b.call_kernel(s, {v}, {Type::scalar()})[0];
+      b.target_add(lp0);
+      const ValueId v1 = b.extract(v, {b.constant_i32(1)});
+      const ValueId probe = b.cmp(CmpOp::Ne, v1, v1);
+      b.target_add(b.select(probe, b.constant(5.0), b.constant(1.0)));
+    });
+    Prog after = before;
+    pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+    expect_count("partial elementwise density: keeps v[1] nan probe",
+                 count(after, OpKind::Cmp), 1);
+    check_parity("partial elementwise density", before, after,
+                 {{1.0, kNan}, {1.0, 2.0}, {kNan, 2.0}}, 0.0);
+  }
+
+  // 3. Negative NaN soundness: without NotNan, `if (x < 0 || x > 1) reject`
+  //    does NOT fold `x >= 0` or `x != x` (NaN survives the guard, and both
+  //    predicates are observable on NaN).
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::scalar());
+      const ValueId bad =
+          b.binary(BinaryOp::Or, b.cmp(CmpOp::Lt, x, b.constant(0.0)),
+                   b.cmp(CmpOp::Gt, x, b.constant(1.0)));
+      reject_if(b, bad, "oob");
+      const ValueId p1 = b.cmp(CmpOp::Ge, x, b.constant(0.0));
+      const ValueId p2 = b.cmp(CmpOp::Ne, x, x);
+      b.target_add(b.select(p1, b.constant(1.0), b.constant(2.0)));
+      b.target_add(b.select(p2, b.constant(4.0), b.constant(8.0)));
+    });
+    Prog after = before;
+    pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+    // Both p1 (false on NaN) and p2 (true on NaN) must remain intact.
     expect_count("nan soundness: keeps both probes", count(after, OpKind::Cmp),
                  4);
     check_parity("nan soundness", before, after,
                  {{0.5}, {-1.0}, {2.0}, {kInf}, {kNan}}, 0.0);
   }
 
+  // 3b. Checked runtime Extract inherits source whole-vector bound while
+  //     preserving CheckIndex throws on out-of-range indices.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId v = b.param(Type::vec(4));
+      const ValueId j = to_i32(b, b.param(Type::scalar()));
+      const ValueId idx =
+          b.binary(BinaryOp::ISub, b.check_index(j, 4), b.constant_i32(1));
+      const ValueId sq = b.unary(UnaryOp::Square, v);
+      const ValueId e = b.extract(sq, {idx});
+      const ValueId p = b.cmp(CmpOp::Lt, e, b.constant(0.0));
+      b.target_add(b.select(p, b.constant(9.0), e));
+    });
+    Prog after = before;
+    pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+    pass_dce_and_cleanup(after.m, after.fn);
+    expect_count("checked extract of square: cmp folded",
+                 count(after, OpKind::Cmp), 0);
+    expect_count("checked extract of square: check_index kept",
+                 count(after, OpKind::CheckIndex), 1);
+    check_parity("checked extract of square", before, after,
+                 {{1.0, -2.0, 0.0, 3.0, 1.0},
+                  {1.0, -2.0, 0.0, 3.0, 4.0},
+                  {1.0, -2.0, 0.0, 3.0, 0.0},
+                  {1.0, -2.0, 0.0, 3.0, 5.0}},
+                 0.0);
+  }
+
   // 4. Whole-vector For OR-reduction and rejecting-If guards:
-  //    Full range [0..3] proves bound & NotNan on vec[3] and whole vec;
-  //    Partial range [0..2] must NOT prove bound or NotNan on vec[3] (OOB).
+  //    Full range [0..3] proves bound & NotNan via whole-vector proof on a
+  //    runtime CheckIndex extract (which the direct element matcher cannot
+  //    match) while preserving runtime OOB errors; partial [0..2] must NOT.
   for (const bool use_or_loop : {true, false}) {
     for (const bool full_range : {true, false}) {
       const std::string what =
           std::string(use_or_loop ? "for-or " : "for-reject ") +
-          (full_range ? "whole-vec [0..3]" : "partial [0..2] OOB");
+          (full_range ? "whole-vec [0..3]" : "partial [0..2]");
       const Prog before = build([&](Builder& b) {
         const ValueId v = b.param(Type::vec(4));
+        const ValueId j = to_i32(b, b.param(Type::scalar()));
         const ValueId i0 = b.constant_i32(0);
         const ValueId hi = b.constant_i32(full_range ? 3 : 2);
         if (use_or_loop) {
@@ -10447,9 +10547,9 @@ void test_unified_goal_guards() {
           auto scan = b.for_loop(
               i0, hi, {f0}, [&](ValueId iv, const std::vector<ValueId>& acc) {
                 const ValueId vi = b.extract(v, {iv});
-                const ValueId bad = b.binary(
-                    BinaryOp::Or, b.cmp(CmpOp::Ne, vi, vi),
-                    b.cmp(CmpOp::Le, vi, b.constant(0.0)));
+                const ValueId bad =
+                    b.binary(BinaryOp::Or, b.cmp(CmpOp::Ne, vi, vi),
+                             b.cmp(CmpOp::Le, vi, b.constant(0.0)));
                 return std::vector<ValueId>{
                     b.binary(BinaryOp::Or, acc[0], bad)};
               });
@@ -10457,33 +10557,65 @@ void test_unified_goal_guards() {
         } else {
           b.for_loop(i0, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
             const ValueId vi = b.extract(v, {iv});
-            const ValueId bad = b.binary(
-                BinaryOp::Or, b.cmp(CmpOp::Ne, vi, vi),
-                b.cmp(CmpOp::Le, vi, b.constant(0.0)));
+            const ValueId bad = b.binary(BinaryOp::Or, b.cmp(CmpOp::Ne, vi, vi),
+                                         b.cmp(CmpOp::Le, vi, b.constant(0.0)));
             reject_if(b, bad, "non-positive");
             return std::vector<ValueId>{};
           });
         }
-        // Probe element 3: covered iff full_range == true.
-        const ValueId v3 = b.extract(v, {b.constant_i32(3)});
-        const ValueId p_bound = b.cmp(CmpOp::Gt, v3, b.constant(0.0));
-        const ValueId p_nan = b.cmp(CmpOp::Ne, v3, v3);
-        b.target_add(b.select(b.binary(BinaryOp::And, p_bound,
-                                       b.unary(UnaryOp::Not, p_nan)),
-                              v3, b.constant(-5.0)));
+        // Runtime CheckIndex extract requires the whole-vector proof.
+        const ValueId idx =
+            b.binary(BinaryOp::ISub, b.check_index(j, 4), b.constant_i32(1));
+        const ValueId vj = b.extract(v, {idx});
+        const ValueId p_bound = b.cmp(CmpOp::Gt, vj, b.constant(0.0));
+        const ValueId p_nan = b.cmp(CmpOp::Ne, vj, vj);
+        b.target_add(b.select(
+            b.binary(BinaryOp::And, p_bound, b.unary(UnaryOp::Not, p_nan)), vj,
+            b.constant(-5.0)));
       });
       Prog after = before;
       pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
-      // Guard loop has 2 Cmp ops; full_range folds both probes, partial keeps both.
+      pass_dce_and_cleanup(after.m, after.fn);
+      // Guard loop has 2 Cmp ops; full_range folds both probes via whole-vec,
+      // partial keeps both. CheckIndex stays intact on all cases.
       expect_count(what + ": cmps left", count(after, OpKind::Cmp),
                    full_range ? 2 : 4);
+      expect_count(what + ": check_index kept",
+                   count(after, OpKind::CheckIndex), 1);
       check_parity(what, before, after,
-                   {{1.0, 2.0, 3.0, 4.0},
-                    {1.0, 2.0, 3.0, -2.0},
-                    {1.0, 2.0, 3.0, kNan},
-                    {-1.0, 2.0, 3.0, 4.0}},
+                   {{1.0, 2.0, 3.0, 4.0, 4.0},
+                    {1.0, 2.0, 3.0, -2.0, 4.0},
+                    {1.0, 2.0, 3.0, kNan, 4.0},
+                    {-1.0, 2.0, 3.0, 4.0, 4.0},
+                    {1.0, 2.0, 3.0, 4.0, 0.0},
+                    {1.0, 2.0, 3.0, 4.0, 5.0}},
                    0.0);
     }
+  }
+
+  // 4b. Constant out-of-bounds Extract after a whole-vector guard preserves
+  //     the original index out-of-bounds error.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId v = b.param(Type::vec(4));
+      b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId vi = b.extract(v, {iv});
+                   const ValueId bad =
+                       b.binary(BinaryOp::Or, b.cmp(CmpOp::Ne, vi, vi),
+                                b.cmp(CmpOp::Le, vi, b.constant(0.0)));
+                   reject_if(b, bad, "non-positive");
+                   return std::vector<ValueId>{};
+                 });
+      const ValueId voob = b.extract(v, {b.constant_i32(4)});
+      const ValueId p = b.cmp(CmpOp::Gt, voob, b.constant(0.0));
+      b.target_add(b.select(p, b.constant(1.0), b.constant(-5.0)));
+    });
+    Prog after = before;
+    pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+    pass_dce_and_cleanup(after.m, after.fn);
+    check_parity("for-reject const OOB extract", before, after,
+                 {{1.0, 2.0, 3.0, 4.0}, {-1.0, 2.0, 3.0, 4.0}}, 0.0);
   }
 }
 
