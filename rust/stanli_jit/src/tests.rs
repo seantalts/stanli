@@ -7026,3 +7026,57 @@ fn aliased_binary_pullback_and_log_mix_accumulate() {
         assert_eq!(tf.adj[2].to_bits(), (0.5_f64 * (3.0 * 2.0)).to_bits());
     }
 }
+
+/// `lazy_select` must not defer throwing `Unary(LOG1P, LOG1P_CHECKED)` ops in
+/// a peeled counted `For` loop, while unchecked `Unary(LOG1P, 0)` stays lazy.
+#[test]
+fn lazy_select_does_not_defer_checked_log1p() {
+    use crate::slr1_gen::LOG1P_CHECKED;
+    use crate::ERR_RUNTIME;
+
+    let build = |checked: bool| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(3, 0);
+        let cond = b.arg(1, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst(2.0);
+        let z = b.konst(0.0);
+        let fallback = b.konst(42.0);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let y = b.unary(U_LOG1P, xi);
+            if checked {
+                b.ops.last_mut().unwrap().aux = LOG1P_CHECKED;
+            }
+            let v = b.select(cond, fallback, y);
+            vec![b.binary(B_ADD, c[0], v)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        b
+    };
+
+    // Checked LOG1P with x[0] = -2.0 must execute and trap even when cond == 1.
+    {
+        let b = build(true);
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, 1);
+        let table = callouts();
+        let mut tf = TestFrame::new(&b, 0, vec![-2.0, 0.5, 0.5, 1.0], &table);
+        assert_eq!(tf.run(&j, 0), ERR_RUNTIME);
+    }
+
+    // Unchecked LOG1P (aux == 0) remains eligible for lazy_select: when
+    // cond == 1, the dead branch is deferred and never produces NaN/errors.
+    {
+        let b = build(false);
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, 1);
+        let table = callouts();
+        let mut tf = TestFrame::new(&b, 0, vec![-2.0, 0.5, 0.5, 1.0], &table);
+        assert_eq!(tf.run(&j, 0), 0);
+        assert_eq!(tf.f.lp, 126.0);
+        assert!(tf.errors.is_empty());
+    }
+}

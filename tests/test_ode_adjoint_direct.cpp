@@ -236,6 +236,24 @@ void check_vjp(const Site& s) {
   expect_eq("vector-Jacobian product bits differ", differ, 0);
 }
 
+// Direct CVODES solvers (BDF and Adams) with data y0 and parameter
+// array[0] real theta (YAutodiff == false, ThetaAutodiff == true, n_sens == 0)
+// must skip CVodeSensInit/CVodeGetSens and match the analytic solution.
+void check_cvodes_empty_theta() {
+  CompiledModel cm =
+      compile_model(slurp("tests/fixtures/ode_empty_theta.mir"),
+                    DataMap::from_json("{\"y0\": [2.0], \"ts\": [1.0]}"));
+  Executor ex(std::move(cm.program));
+  expect_eq("cvodes empty theta num_params", ex.n_params(), 0);
+  const double want = 4.0 * std::exp(-0.5);
+  const double lp_grad = ex.gradient(nullptr);
+  const double lp_val = ex.forward_value_only();
+  expect_true("cvodes empty theta gradient value",
+              std::fabs(lp_grad - want) <= 1e-6);
+  expect_true("cvodes empty theta value-only",
+              std::fabs(lp_val - want) <= 1e-6);
+}
+
 }  // namespace
 
 int main() {
@@ -264,5 +282,6 @@ int main() {
   s.slots[4].len = s.site->out_len;
   check_direct(s);
   check_vjp(s);
+  check_cvodes_empty_theta();
   return finish("test_ode_adjoint_direct");
 }

@@ -6744,6 +6744,95 @@ void test_block_plan_parity_and_regressions() {
   }
 }
 
+// End-to-end Exec vs Cranelift JIT vs analytic truth for aliased lbeta(x, x)
+// and log_mix(w, x, x) through the real stanlir_semantics + stanlir_interp +
+// Rust JIT paths.
+void test_aliased_lbeta_log_mix_exec_vs_jit() {
+  const auto check_model = [&](Model& M, const char* label,
+                               const std::vector<double>& theta,
+                               const std::vector<double>& want_grad) {
+    run_stanlir_passes(M.m, M.lp);
+    M.ad = build_reverse_ad(M.m, M.lp);
+    lower_to_core(M.m);
+
+    auto r_exec = runner(M);
+    double lp_exec = 0.0;
+    const std::vector<double> g_exec = gradient(*r_exec, theta, &lp_exec);
+
+    for (size_t i = 0; i < want_grad.size(); ++i) {
+      const double err = std::abs(g_exec[i] - want_grad[i]);
+      expect_true(
+          std::string(label) + " exec analytic[" + std::to_string(i) + "]",
+          err <= 1e-13 * (1.0 + std::abs(want_grad[i])));
+    }
+
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M.ad.fwd_fn;
+      e.bwd = M.ad.bwd_fn;
+      auto code = JitRunner::compile(M.m, e, pol, label);
+      expect_true(std::string(label) + " JIT compiles",
+                  code && code->compiled());
+      auto r_jit = runner(M);
+      r_jit->set_jit(code);
+      double lp_jit = 0.0;
+      const std::vector<double> g_jit = gradient(*r_jit, theta, &lp_jit);
+      expect_true(std::string(label) + " lp bits match",
+                  same_bits(lp_exec, lp_jit));
+      for (size_t i = 0; i < want_grad.size(); ++i) {
+        expect_true(
+            std::string(label) + " grad[" + std::to_string(i) + "] bits match",
+            same_bits(g_exec[i], g_jit[i]));
+      }
+    }
+  };
+
+  // 1) lbeta(x, x), both standalone and with an extra term on x.
+  for (bool with_prior : {false, true}) {
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    ValueId lp = b.binary(BinaryOp::Lbeta, x, x);
+    if (with_prior) {
+      lp = b.binary(BinaryOp::Add, lp,
+                    b.binary(BinaryOp::Mul, b.constant(0.5), x));
+    }
+    b.target_add(lp);
+    const double xv = 1.75;
+    const double d_lbeta =
+        2.0 * (stan::math::digamma(xv) - stan::math::digamma(2.0 * xv));
+    const double want = d_lbeta + (with_prior ? 0.5 : 0.0);
+    check_model(*M, with_prior ? "lbeta_alias_accum" : "lbeta_alias", {xv},
+                {want});
+  }
+
+  // 2) log_mix(w, x, x), both standalone and with extra terms on w and x.
+  for (bool with_prior : {false, true}) {
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId w = b.param(Type::scalar());
+    const ValueId x = b.param(Type::scalar());
+    ValueId lp =
+        b.emit1(OpKind::Ternary, static_cast<uint16_t>(TernaryOp::LogMix),
+                {w, x, x}, Type::scalar());
+    if (with_prior) {
+      const ValueId pw = b.binary(BinaryOp::Mul, b.constant(0.1), w);
+      const ValueId px = b.binary(BinaryOp::Mul, b.constant(0.25), x);
+      lp = b.binary(BinaryOp::Add, lp, b.binary(BinaryOp::Add, pw, px));
+    }
+    b.target_add(lp);
+    // log_mix(w, x, x) == x identically -> d/dw = 0, d/dx = 1.
+    const double want_w = with_prior ? 0.1 : 0.0;
+    const double want_x = 1.0 + (with_prior ? 0.25 : 0.0);
+    check_model(*M, with_prior ? "log_mix_alias_accum" : "log_mix_alias",
+                {0.3, -1.25}, {want_w, want_x});
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -6788,6 +6877,8 @@ int main() {
       {"interp_flat_vm_parity", test_interp_flat_vm_parity},
       {"block_plan_parity_and_regressions",
        test_block_plan_parity_and_regressions},
+      {"aliased_lbeta_log_mix_exec_vs_jit",
+       test_aliased_lbeta_log_mix_exec_vs_jit},
   };
   for (const auto& c : cases) {
     const int before = failures;

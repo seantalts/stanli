@@ -419,9 +419,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let (ia, ib) = (bix(la, i), bix(lb, i));
                     if top == TERNARY_LOG_MIX {
                         // Compute pure per-operand deltas through
-                        // special_pullback, then apply each via put_adj so
-                        // aliased cells accumulate rather than overwrite and
-                        // kCompensated folds each term.
+                        // special_pullback (seeding -0.0 when accumulating so
+                        // -0.0 + d == d, or 0.0 on overwrite), then apply each
+                        // via put_adj so aliased cells accumulate rather than
+                        // overwrite and kCompensated folds each term (ld reads
+                        // -0.0 and st calls fold_add).
                         let ic = bix(lc, i);
                         let slot = l.tmp_slot();
                         let init = l.fconst(if ow { 0.0 } else { -0.0 });
@@ -942,10 +944,12 @@ impl<'a, 'b> Lower<'a, 'b> {
             let bv = l.ld(bm, ib);
             let t = l.ld(sm, i);
             if via_runtime {
-                // Compute pure per-operand deltas through binary_pullback,
-                // then apply each via put_adj so aliased cells (e.g.
-                // lbeta(x, x)) accumulate rather than overwrite and
-                // kCompensated folds each term.
+                // Compute pure per-operand deltas through binary_pullback
+                // (seeding -0.0 when accumulating so -0.0 + d == d, or 0.0 on
+                // overwrite), then apply each via put_adj so aliased cells
+                // (e.g. lbeta(x, x)) accumulate rather than overwrite and
+                // kCompensated folds each term (ld reads -0.0 and st calls
+                // fold_add).
                 let slot = l.tmp_slot();
                 let init = l.fconst(if ow { 0.0 } else { -0.0 });
                 l.b.ins().stack_store(PTR, init, slot, 0);

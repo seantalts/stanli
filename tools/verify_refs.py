@@ -455,7 +455,7 @@ def pair_dev(a, b, floor=1.0):
     if a == b:
         return (0.0, 0)
     if not (a - a == 0.0 and b - b == 0.0):
-        return (float("inf"), ulp_distance(a, b) if a == a and b == b else 0)
+        return (float("inf"), math.inf)
     scale = max(abs(a), abs(b), floor)
     return (abs(a - b) / scale, ulp_distance(a, b))
 
@@ -1225,7 +1225,8 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         label = density_label(i, opts)
         wa = parse_wa(proc.stdout)
         want = expected([float(x) for x in wa[1]]) if wa else None
-        apart = math.inf if want is None else pair_dev(want, gv[i])[1]
+        apart = (math.inf if want is None or not math.isfinite(want)
+                 else scaled_ulp(want, gv[i], 0))
         if apart > 2:
             failed.append(GateFailure(
                 "ULP_GATE", apart, label,
