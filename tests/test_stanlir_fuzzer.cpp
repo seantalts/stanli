@@ -454,11 +454,10 @@ ValueId emit_random_unary(Builder& b, Rng& rng, ValueId x) {
       op == UnaryOp::Digamma) {
     ValueId base = (op == UnaryOp::Lgamma) ? b.unary(UnaryOp::Tanh, x) : x;
     ValueId pos = b.unary(UnaryOp::Log1pExp, base);
-    return b.unary(
-        op, b.binary(BinaryOp::Add, pos,
-                     b.module().type(x).rank == 0
-                         ? b.constant(0.25)
-                         : b.broadcast(b.constant(0.25), b.module().type(x))));
+    const Type tx = b.module().type(x);
+    ValueId eps =
+        tx.rank == 0 ? b.constant(0.25) : b.broadcast(b.constant(0.25), tx);
+    return b.unary(op, b.binary(BinaryOp::Add, pos, eps));
   } else if (op == UnaryOp::Exp || op == UnaryOp::Expm1 ||
              op == UnaryOp::Square) {
     // Keep deep DAG chains from overflowing unread ops to +inf at smooth
@@ -468,11 +467,11 @@ ValueId emit_random_unary(Builder& b, Rng& rng, ValueId x) {
     ValueId pos = b.unary(UnaryOp::InvLogit, x);
     return b.unary(op, pos);
   } else if (op == UnaryOp::Log1m) {
-    ValueId scaled =
-        b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, x),
-                 b.module().type(x).rank == 0
-                     ? b.constant(0.8)
-                     : b.broadcast(b.constant(0.8), b.module().type(x)));
+    const Type tx = b.module().type(x);
+    ValueId scale =
+        tx.rank == 0 ? b.constant(0.8) : b.broadcast(b.constant(0.8), tx);
+    ValueId scaled = b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, x),
+                              scale);
     return b.unary(op, scaled);
   }
   return b.unary(op, x);
