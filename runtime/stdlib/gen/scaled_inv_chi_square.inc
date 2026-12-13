@@ -51,9 +51,9 @@ struct scaled_inv_chi_square_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v23 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -65,8 +65,8 @@ struct scaled_inv_chi_square_lpdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v23 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -76,10 +76,10 @@ struct scaled_inv_chi_square_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v23 != 0.0) {
-      const double v30 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v30 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"scaled_inv_chi_square_lpdf: Degrees of freedom parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -95,9 +95,9 @@ struct scaled_inv_chi_square_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v23 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -109,8 +109,8 @@ struct scaled_inv_chi_square_lpdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v23 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -120,10 +120,10 @@ struct scaled_inv_chi_square_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v23 != 0.0) {
-      const double v30 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v30 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"scaled_inv_chi_square_lpdf: Scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }

@@ -1539,17 +1539,22 @@ ValueId Lowerer::as_real(const Val& x) { return materialize(to_real(x)); }
 ValueId Lowerer::as_i1(const Val& x) {
   if (!x.scalar()) refuse("a condition must be a scalar");
   const ValueId v = materialize(x);
-  // A comparison's integer (compare: ToI32 of the I1) that was just made
-  // is its I1: x != 0 is the comparison itself.
+  // A comparison's integer (compare: ToI32 of the I1) defined in this region
+  // is its I1: x != 0 is the comparison itself. Scan backward in the current
+  // region so intervening ops (such as lowering the RHS of &&/||) never depend
+  // on compiler argument-evaluation order.
   if (x.is_int) {
     const auto& ops = m_.region(b_.current_region()).ops;
-    if (!ops.empty()) {
-      const Op last = m_.op(ops.back());
-      if (last.kind == OpKind::Cast && (CastOp)last.sub == CastOp::ToI32 &&
-          last.n_out == 1 && m_.out(last, 0) == v &&
-          m_.type(m_.in(last, 0)).elem == Elem::I1 &&
-          m_.type(m_.in(last, 0)).size() == 1)
-        return m_.in(last, 0);
+    const size_t limit = ops.size() > 64 ? ops.size() - 64 : 0;
+    for (size_t k = ops.size(); k-- > limit;) {
+      const Op def = m_.op(ops[k]);
+      if (def.n_out == 1 && m_.out(def, 0) == v) {
+        if (def.kind == OpKind::Cast && (CastOp)def.sub == CastOp::ToI32 &&
+            m_.type(m_.in(def, 0)).elem == Elem::I1 &&
+            m_.type(m_.in(def, 0)).size() == 1)
+          return m_.in(def, 0);
+        break;
+      }
     }
   }
   const ValueId zero = x.is_int ? b_.constant_i32(0) : b_.constant(0.0);
@@ -4047,9 +4052,10 @@ Val Lowerer::expr(const mir::Expr& e) {
         }
         r = Val{};
         r.is_int = true;
+        const ValueId ai = as_i1(a);
+        const ValueId ci = as_i1(c);
         r.v = b_.cast(CastOp::ToI32,
-                      b_.binary(is_and ? BinaryOp::And : BinaryOp::Or, as_i1(a),
-                                as_i1(c)));
+                      b_.binary(is_and ? BinaryOp::And : BinaryOp::Or, ai, ci));
         break;
       }
       if (is_and)

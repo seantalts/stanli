@@ -55,9 +55,9 @@ struct normal_lccdf_family {
     const double v9 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v8);
     const double v11 = (v9 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v13 = (v8 != v8) ? 1.0 : 0.0;
-    const double v20 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
+    const double v18 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
     (void)x;
-    return (v20 != 0.0);
+    return (v18 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -69,8 +69,8 @@ struct normal_lccdf_family {
       const double v9 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v8);
       const double v11 = (v9 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v13 = (v8 != v8) ? 1.0 : 0.0;
-      const double v20 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
-      any |= ((v20 != 0.0)) ? 1 : 0;
+      const double v18 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
+      any |= ((v18 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -80,10 +80,10 @@ struct normal_lccdf_family {
     const double v9 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v8);
     const double v11 = (v9 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v13 = (v8 != v8) ? 1.0 : 0.0;
-    const double v20 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
-    if (v20 != 0.0) {
-      const double v27 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v27 != 0.0) {
+    const double v18 = ir::binary_value_of<(ir::BinaryOp)15>(v11, v13);
+    if (v18 != 0.0) {
+      const double v25 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v25 != 0.0) {
         reject_scalars(MessageError::Domain, {"normal_lccdf: Location parameter[", "] is ", ", but must be finite!"}, {true, false}, {false, false}, {idx, v8});
       } else {
       }

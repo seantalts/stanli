@@ -52,9 +52,9 @@ struct uniform_cdf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = (x[1] != x[1]) ? 1.0 : 0.0;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
     (void)x;
-    return (v19 != 0.0);
+    return (v17 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -65,8 +65,8 @@ struct uniform_cdf_family {
       const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v12 = (x[1] != x[1]) ? 1.0 : 0.0;
-      const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
-      any |= ((v19 != 0.0)) ? 1 : 0;
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+      any |= ((v17 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -75,10 +75,10 @@ struct uniform_cdf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = (x[1] != x[1]) ? 1.0 : 0.0;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
-    if (v19 != 0.0) {
-      const double v26 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v26 != 0.0) {
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+    if (v17 != 0.0) {
+      const double v24 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v24 != 0.0) {
         reject_scalars(MessageError::Domain, {"uniform_cdf: Lower bound parameter[", "] is ", ", but must be finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -93,9 +93,9 @@ struct uniform_cdf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = (x[2] != x[2]) ? 1.0 : 0.0;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
     (void)x;
-    return (v19 != 0.0);
+    return (v17 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -106,8 +106,8 @@ struct uniform_cdf_family {
       const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v12 = (x[2] != x[2]) ? 1.0 : 0.0;
-      const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
-      any |= ((v19 != 0.0)) ? 1 : 0;
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+      any |= ((v17 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -116,10 +116,10 @@ struct uniform_cdf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = (x[2] != x[2]) ? 1.0 : 0.0;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
-    if (v19 != 0.0) {
-      const double v26 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v26 != 0.0) {
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+    if (v17 != 0.0) {
+      const double v24 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v24 != 0.0) {
         reject_scalars(MessageError::Domain, {"uniform_cdf: Upper bound parameter[", "] is ", ", but must be finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }

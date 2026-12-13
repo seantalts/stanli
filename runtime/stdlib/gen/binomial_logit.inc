@@ -20,10 +20,10 @@ struct binomial_logit_lpmf_family {
     const double v15 = (v13 >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v17 = x[1];
     const double v19 = (v13 <= v17) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
-    const double v29 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v26);
+    const double v24 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
+    const double v27 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v24);
     (void)x;
-    return (v29 != 0.0);
+    return (v27 != 0.0);
   }
   static bool check1_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -35,9 +35,9 @@ struct binomial_logit_lpmf_family {
       const double v15 = (v13 >= 0x0.0p+0) ? 1.0 : 0.0;
       const double v17 = x[1];
       const double v19 = (v13 <= v17) ? 1.0 : 0.0;
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
-      const double v29 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v26);
-      any |= ((v29 != 0.0)) ? 1 : 0;
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
+      const double v27 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v24);
+      any |= ((v27 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -47,11 +47,11 @@ struct binomial_logit_lpmf_family {
     const double v15 = (v13 >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v17 = x[1];
     const double v19 = (v13 <= v17) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
-    const double v29 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v26);
-    if (v29 != 0.0) {
-      const double v32 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v32 != 0.0) {
+    const double v24 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
+    const double v27 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v24);
+    if (v27 != 0.0) {
+      const double v30 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v30 != 0.0) {
         reject_scalars(MessageError::Domain, {"binomial_logit_lpmf: Successes variable[", "] is ", ", but must be in the interval [", ", ", "]"}, {true, true, false, false}, {false, false, false, false}, {idx, x[0], 0x0.0p+0, v17});
       } else {
       }
@@ -101,9 +101,9 @@ struct binomial_logit_lpmf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = (x[2] != x[2]) ? 1.0 : 0.0;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
     (void)x;
-    return (v19 != 0.0);
+    return (v17 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -114,8 +114,8 @@ struct binomial_logit_lpmf_family {
       const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v12 = (x[2] != x[2]) ? 1.0 : 0.0;
-      const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
-      any |= ((v19 != 0.0)) ? 1 : 0;
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+      any |= ((v17 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -124,10 +124,10 @@ struct binomial_logit_lpmf_family {
     const double v8 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v10 = (v8 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = (x[2] != x[2]) ? 1.0 : 0.0;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
-    if (v19 != 0.0) {
-      const double v26 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v26 != 0.0) {
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)15>(v10, v12);
+    if (v17 != 0.0) {
+      const double v24 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v24 != 0.0) {
         reject_scalars(MessageError::Domain, {"binomial_logit_lpmf: Probability parameter[", "] is ", ", but must be finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }

@@ -120,10 +120,10 @@ struct poisson_log_lpmf_family {
     const double v10 = (x[1] == -std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v12 = v3;
     const double v14 = (v12 != 0x0.0p+0) ? 1.0 : 0.0;
-    const double v21 = ir::binary_value_of<(ir::BinaryOp)14>(v10, v14);
-    const double v28 = ir::binary_value_of<(ir::BinaryOp)15>(v7, v21);
-    const double v34 = (v28 != 0.0) ? -std::numeric_limits<double>::infinity() : 0x0.0p+0;
-    return v34;
+    const double v19 = ir::binary_value_of<(ir::BinaryOp)14>(v10, v14);
+    const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v7, v19);
+    const double v30 = (v24 != 0.0) ? -std::numeric_limits<double>::infinity() : 0x0.0p+0;
+    return v30;
   }
   static bool outside_support_block(const double* const* xb, int nb) {
     int any = 0;
@@ -136,10 +136,10 @@ struct poisson_log_lpmf_family {
       const double v10 = (x[1] == -std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
       const double v12 = v3;
       const double v14 = (v12 != 0x0.0p+0) ? 1.0 : 0.0;
-      const double v21 = ir::binary_value_of<(ir::BinaryOp)14>(v10, v14);
-      const double v28 = ir::binary_value_of<(ir::BinaryOp)15>(v7, v21);
-      const double v34 = (v28 != 0.0) ? -std::numeric_limits<double>::infinity() : 0x0.0p+0;
-      any |= ((v34 == -std::numeric_limits<double>::infinity())) ? 1 : 0;
+      const double v19 = ir::binary_value_of<(ir::BinaryOp)14>(v10, v14);
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)15>(v7, v19);
+      const double v30 = (v24 != 0.0) ? -std::numeric_limits<double>::infinity() : 0x0.0p+0;
+      any |= ((v30 == -std::numeric_limits<double>::infinity())) ? 1 : 0;
     }
     return any != 0;
   }

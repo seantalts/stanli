@@ -19,9 +19,9 @@ struct beta_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v23 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check1_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -33,8 +33,8 @@ struct beta_lpdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v23 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -44,10 +44,10 @@ struct beta_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v23 != 0.0) {
-      const double v30 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v30 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"beta_lpdf: First shape parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -63,9 +63,9 @@ struct beta_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v23 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -77,8 +77,8 @@ struct beta_lpdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v23 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -88,10 +88,10 @@ struct beta_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v23 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v23 != 0.0) {
-      const double v30 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v30 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"beta_lpdf: Second shape parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }
@@ -105,10 +105,10 @@ struct beta_lpdf_family {
   [[gnu::always_inline]] static bool check3_fails(const double* x) {
     const double v9 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v12 = (x[0] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
-    const double v22 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v19);
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
+    const double v20 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v17);
     (void)x;
-    return (v22 != 0.0);
+    return (v20 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -118,9 +118,9 @@ struct beta_lpdf_family {
       for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
       const double v9 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
       const double v12 = (x[0] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-      const double v19 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
-      const double v22 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v19);
-      any |= ((v22 != 0.0)) ? 1 : 0;
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
+      const double v20 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v17);
+      any |= ((v20 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -128,11 +128,11 @@ struct beta_lpdf_family {
   [[gnu::always_inline]] static void check3(const double* x, double idx) {
     const double v9 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v12 = (x[0] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
-    const double v22 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v19);
-    if (v22 != 0.0) {
-      const double v33 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v33 != 0.0) {
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
+    const double v20 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v17);
+    if (v20 != 0.0) {
+      const double v31 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v31 != 0.0) {
         reject_scalars(MessageError::Domain, {"beta_lpdf: Random variable[", "] is ", ", but must be in the interval [", ", ", "]"}, {true, false, false, false}, {false, false, false, false}, {idx, x[0], 0x0.0p+0, 0x1.0000000000000p+0});
       } else {
       }

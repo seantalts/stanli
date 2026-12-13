@@ -20,10 +20,10 @@ struct binomial_lpmf_family {
     const double v15 = (v13 >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v17 = x[1];
     const double v19 = (v13 <= v17) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
-    const double v29 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v26);
+    const double v24 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
+    const double v27 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v24);
     (void)x;
-    return (v29 != 0.0);
+    return (v27 != 0.0);
   }
   static bool check1_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -35,9 +35,9 @@ struct binomial_lpmf_family {
       const double v15 = (v13 >= 0x0.0p+0) ? 1.0 : 0.0;
       const double v17 = x[1];
       const double v19 = (v13 <= v17) ? 1.0 : 0.0;
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
-      const double v29 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v26);
-      any |= ((v29 != 0.0)) ? 1 : 0;
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
+      const double v27 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v24);
+      any |= ((v27 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -47,11 +47,11 @@ struct binomial_lpmf_family {
     const double v15 = (v13 >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v17 = x[1];
     const double v19 = (v13 <= v17) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
-    const double v29 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v26);
-    if (v29 != 0.0) {
-      const double v32 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v32 != 0.0) {
+    const double v24 = ir::binary_value_of<(ir::BinaryOp)14>(v15, v19);
+    const double v27 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v24);
+    if (v27 != 0.0) {
+      const double v30 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v30 != 0.0) {
         reject_scalars(MessageError::Domain, {"binomial_lpmf: Successes variable[", "] is ", ", but must be in the interval [", ", ", "]"}, {true, true, false, false}, {false, false, false, false}, {idx, x[0], 0x0.0p+0, v17});
       } else {
       }
@@ -100,10 +100,10 @@ struct binomial_lpmf_family {
   [[gnu::always_inline]] static bool check3_fails(const double* x) {
     const double v9 = (x[2] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v12 = (x[2] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
-    const double v22 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v19);
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
+    const double v20 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v17);
     (void)x;
-    return (v22 != 0.0);
+    return (v20 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -113,9 +113,9 @@ struct binomial_lpmf_family {
       for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;
       const double v9 = (x[2] >= 0x0.0p+0) ? 1.0 : 0.0;
       const double v12 = (x[2] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-      const double v19 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
-      const double v22 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v19);
-      any |= ((v22 != 0.0)) ? 1 : 0;
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
+      const double v20 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v17);
+      any |= ((v20 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -123,11 +123,11 @@ struct binomial_lpmf_family {
   [[gnu::always_inline]] static void check3(const double* x, double idx) {
     const double v9 = (x[2] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v12 = (x[2] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
-    const double v22 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v19);
-    if (v22 != 0.0) {
-      const double v33 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v33 != 0.0) {
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)14>(v9, v12);
+    const double v20 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v17);
+    if (v20 != 0.0) {
+      const double v31 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v31 != 0.0) {
         reject_scalars(MessageError::Domain, {"binomial_lpmf: Probability parameter[", "] is ", ", but must be in the interval [", ", ", "]"}, {true, false, false, false}, {false, false, false, false}, {idx, x[2], 0x0.0p+0, 0x1.0000000000000p+0});
       } else {
       }

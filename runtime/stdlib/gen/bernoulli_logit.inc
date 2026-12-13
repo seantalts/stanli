@@ -19,10 +19,10 @@ struct bernoulli_logit_lpmf_family {
     const double v9 = x[0];
     const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v9 <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-    const double v22 = ir::binary_value_of<(ir::BinaryOp)14>(v11, v15);
-    const double v25 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v22);
+    const double v20 = ir::binary_value_of<(ir::BinaryOp)14>(v11, v15);
+    const double v23 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v20);
     (void)x;
-    return (v25 != 0.0);
+    return (v23 != 0.0);
   }
   static bool check1_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -33,9 +33,9 @@ struct bernoulli_logit_lpmf_family {
       const double v9 = x[0];
       const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
       const double v15 = (v9 <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-      const double v22 = ir::binary_value_of<(ir::BinaryOp)14>(v11, v15);
-      const double v25 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v22);
-      any |= ((v25 != 0.0)) ? 1 : 0;
+      const double v20 = ir::binary_value_of<(ir::BinaryOp)14>(v11, v15);
+      const double v23 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v20);
+      any |= ((v23 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -44,11 +44,11 @@ struct bernoulli_logit_lpmf_family {
     const double v9 = x[0];
     const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v9 <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-    const double v22 = ir::binary_value_of<(ir::BinaryOp)14>(v11, v15);
-    const double v25 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v22);
-    if (v25 != 0.0) {
-      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v28 != 0.0) {
+    const double v20 = ir::binary_value_of<(ir::BinaryOp)14>(v11, v15);
+    const double v23 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v20);
+    if (v23 != 0.0) {
+      const double v26 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v26 != 0.0) {
         reject_scalars(MessageError::Domain, {"bernoulli_logit_lpmf: n[", "] is ", ", but must be in the interval [", ", ", "]"}, {true, true, false, false}, {false, false, false, false}, {idx, x[0], 0x0.0p+0, 0x1.0000000000000p+0});
       } else {
       }
