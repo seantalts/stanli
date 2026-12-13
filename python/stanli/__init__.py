@@ -2877,20 +2877,18 @@ class Model:
                 raise ValueError(
                     f"mode was found with jacobian={mode.jacobian}; pass "
                     f"the same jacobian to laplace()")
-            q_mode = _as_aligned_f64(mode.unconstrained)
+            raw_mode = np.asarray(mode.unconstrained)
         else:
             _reject_named_start("mode", mode)
             raw_mode = np.asarray(mode)
-            if raw_mode.ndim != 1:
-                raise ValueError(
-                    f"mode must be an OptimizeResult or 1-D real array of "
-                    f"length {self.n_unconstrained}, got shape {raw_mode.shape}")
-            if (raw_mode.dtype == np.bool_
-                    or not (np.issubdtype(raw_mode.dtype, np.floating)
-                            or np.issubdtype(raw_mode.dtype, np.integer))):
-                raise TypeError(
-                    f"mode must contain real numbers, got dtype {raw_mode.dtype}")
-            q_mode = _as_aligned_f64(raw_mode)
+        if raw_mode.ndim != 1:
+            raise ValueError(
+                f"mode must be an OptimizeResult or 1-D real array of "
+                f"length {self.n_unconstrained}, got shape {raw_mode.shape}")
+        if raw_mode.dtype.kind not in ("i", "u", "f"):
+            raise TypeError(
+                f"mode must contain real numbers, got dtype {raw_mode.dtype}")
+        q_mode = _as_aligned_f64(raw_mode)
         n = self.n_unconstrained
         if q_mode.shape != (n,) or not np.all(np.isfinite(q_mode)):
             raise ValueError(
