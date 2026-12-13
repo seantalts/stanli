@@ -19,34 +19,6 @@
 
 namespace stanli {
 
-// Replays f on a varmat operand -- `var_value<VectorXd>`, one vari over a
-// contiguous value/adjoint pair -- rather than `Matrix<var>`, which is N
-// separate varis reached through N pointers. This is stan-math's own SoA
-// representation, the one `stanc --O1` exists to reach, and its rev
-// overloads are the vectorized implementations. Measured on log_sum_exp:
-// 3.39 ns/element against 6.68 for the AoS form (Apple M-series).
-//
-// F: var_value<VectorXd> -> var (scalar out) or a var vector (vector out).
-template <typename F>
-void legacy_bwd_vec_in(KernelCtx& ctx, F&& f) {
-  if (ctx.in_adj[0].data == nullptr) return;
-  stan::math::nested_rev_autodiff nested;
-  using stan::math::var;
-  stan::math::var_value<Eigen::VectorXd> x(
-      Eigen::Map<const Eigen::VectorXd>(ctx.in[0].data, ctx.in[0].len));
-  auto out = f(x);
-  var j;
-  if constexpr (std::is_same_v<std::decay_t<decltype(out)>, var>) {
-    j = out * ctx.out_adj;
-  } else {
-    Eigen::Map<const Eigen::VectorXd> seed(ctx.out_adj_vec.data,
-                                           ctx.out_adj_vec.len);
-    j = stan::math::dot_product(seed, out);
-  }
-  stan::math::grad(j.vi_);
-  Eigen::Map<Eigen::VectorXd>(ctx.in_adj[0].data, ctx.in[0].len) += x.adj();
-}
-
 // Promote every input to var on a nested tape, call f, seed the output
 // adjoints, and copy back the adjoints of inputs that carry one. Inputs
 // arrive as flat vectors; f reshapes what it needs.

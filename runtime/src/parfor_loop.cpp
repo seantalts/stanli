@@ -107,7 +107,6 @@ bool is_disallowed_kernel(uint16_t opcode) {
   switch (opcode) {
     case OP_REDUCE_SUM:
     case OP_PAR_FOR:
-    case OP_PRINT:
     case OP_RNG:
     case OP_ODE:
     case OP_ODE_ADJOINT:

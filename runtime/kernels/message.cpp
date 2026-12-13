@@ -457,30 +457,6 @@ void check_bound_value(const double* values, int64_t len, const double* bound,
 
 namespace {
 
-// Build the message: chunk 0, then input 0, then chunk 1, then input 1,
-// ... Trailing chunks with no matching input are appended as-is, which is
-// what a call ending in a string literal produces.
-std::string render(const KernelCtx& ctx) {
-  const auto* msg = static_cast<const MessageSpec*>(ctx.udata);
-  if (msg == nullptr) throw std::logic_error("message op has no template");
-  return render_message(
-      *msg, static_cast<size_t>(ctx.n_in),
-      [&](size_t k) -> const MessageShape& { return msg->shapes.at(k); },
-      [&](size_t k, int64_t i) { return ctx.in[k].data[i]; });
-}
-
-void reject_fwd(KernelCtx& ctx) {
-  // std::domain_error, not a stanli-specific type: this is the exception
-  // stan-math's own reject throws, and it is what the executor's callers
-  // and the sampler already treat as "this draw is not valid" rather than
-  // as a failure of the run.
-  throw_message(static_cast<const MessageSpec*>(ctx.udata)->error, render(ctx));
-}
-
-void print_fwd(KernelCtx& ctx) {
-  execute_message(MessageAction::Print, render(ctx));
-}
-
 void check_structured_fwd(KernelCtx& ctx) {
   if (ctx.n_in != 1 || ctx.out.len != 1 || ctx.udata == nullptr)
     throw std::logic_error("malformed structured-check op");
@@ -779,8 +755,6 @@ void register_message_kernels() {
       Kernel{all_integer_density_fwd, all_integer_density_bwd, nullptr});
   register_kernel(OP_RUNTIME_INT_DENSITY,
                   Kernel{runtime_int_density_fwd, nullptr, nullptr});
-  register_kernel(OP_REJECT, Kernel{reject_fwd, nullptr, nullptr});
-  register_kernel(OP_PRINT, Kernel{print_fwd, nullptr, nullptr});
 }
 
 }  // namespace stanli

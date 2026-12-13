@@ -756,7 +756,7 @@ void test_print_callback() {
 
   // rejectprint prints from transformed data (at construction, through the
   // MIR interpreter) and from the model block (at evaluation, through the
-  // OP_PRINT kernel). Both have to arrive.
+  // StanLIR Message op). Both have to arrive.
   const std::string mir = slurp("tests/fixtures/rejectprint.mir");
   g_printed.clear();
   bs_model* m =

@@ -317,10 +317,6 @@ struct Op {
   // take its gradient in the forward, but it must still check out_adj and
   // fall back when the seed is not 1. Zero everywhere else.
   uint8_t unit_seed = 0;
-  // CSE may share a pure forward value and scratch while retaining each
-  // source pullback and its separate adjoint. Names the surviving output;
-  // the survivor names itself. Fits the existing tail padding of Op.
-  int32_t primal_source = -1;
 };
 
 // Op::variant of the general density kernels. Encoders write every field;

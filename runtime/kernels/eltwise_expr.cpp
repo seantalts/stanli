@@ -574,19 +574,11 @@ void dot_bwd(KernelCtx& ctx) {
 // below reference-CSV precision. Self forms pass the one input twice and the
 // backward accumulates both terms, the same convention OP_DOT's dot_self
 // call relies on.
-// Variant kGroupDotAsDot reduces each contiguous group with OP_DOT's own
-// expression, so a vectorized run of scalar dots keeps their values.
 void group_dot_fwd(KernelCtx& ctx) {
   const int64_t groups = ctx.idata[0], width = ctx.idata[1];
   const int64_t gs = ctx.idata[2], cs = ctx.idata[3];
   const double* a = ctx.in[0].data;
   const double* b = ctx.in[1].data;
-  if ((ctx.variant & kGroupDotAsDot) && cs == 1) {
-    for (int64_t g = 0; g < groups; ++g)
-      ctx.out.data[g] =
-          (CMapA(a + g * gs, width) * CMapA(b + g * gs, width)).sum();
-    return;
-  }
   for (int64_t g = 0; g < groups; ++g) {
     double sum = 0.0;
     for (int64_t k = 0; k < width; ++k)
@@ -976,37 +968,6 @@ int64_t dispersion_scratch(const Op& op, const Slot* slots) {
   return slots[op.in[0]].len;
 }
 
-// rep_vector(x, n): out[i] = x; scalar adjoint accumulates ascending.
-void repv_fwd(KernelCtx& ctx) {
-  for (int64_t i = 0; i < ctx.out.len; ++i) ctx.out.data[i] = ctx.in[0].data[0];
-}
-void repv_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  for (int64_t i = 0; i < ctx.out.len; ++i)
-    ctx.in_adj[0].data[0] += ctx.out_adj_vec.data[i];
-}
-
-int64_t repv_extent(const KernelCtx& ctx) {
-  if (ctx.n_in != 2 || ctx.in[1].len != 1)
-    throw std::logic_error("dynamic rep_vector extent is not scalar");
-  const double raw = ctx.in[1].data[0];
-  if (!std::isfinite(raw) || std::trunc(raw) != raw || raw < 0 ||
-      raw > static_cast<double>(ctx.out.len))
-    throw std::domain_error("dynamic rep_vector extent exceeds capacity");
-  return static_cast<int64_t>(raw);
-}
-void repv_dynamic_fwd(KernelCtx& ctx) {
-  const int64_t n = repv_extent(ctx);
-  for (int64_t i = 0; i < n; ++i) ctx.out.data[i] = ctx.in[0].data[0];
-  std::fill(ctx.out.data + n, ctx.out.data + ctx.out.len, 0.0);
-}
-void repv_dynamic_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  const int64_t n = repv_extent(ctx);
-  for (int64_t i = 0; i < n; ++i)
-    ctx.in_adj[0].data[0] += ctx.out_adj_vec.data[i];
-}
-
 // Generated from STANLI_SCALAR_UNARY_LIST (optable.hpp): the value in the
 // forward, the ordered delta and its pullback topology in the backward.
 // Shape-preserving and elementwise, so a vectorized loop arrives here as one
@@ -1085,11 +1046,6 @@ void register_eltwise_kernels() {
   register_kernel(OP_VARIANCE,
                   Kernel{dispersion_fwd<false>, dispersion_bwd,
                          dispersion_scratch, nullptr, backward_reads_none});
-  register_kernel(OP_REP_VEC, Kernel{repv_fwd, repv_bwd, nullptr, nullptr,
-                                     backward_reads_none});
-  register_kernel(OP_REP_VEC_DYNAMIC,
-                  Kernel{repv_dynamic_fwd, repv_dynamic_bwd, nullptr, nullptr,
-                         backward_reads_in1_only});
 }
 
 namespace ir {
