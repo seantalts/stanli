@@ -1,0 +1,21 @@
+// binomial_logit_lpmf(n | N, alpha), after Stan Math's
+// prim/prob/binomial_logit_lpmf.hpp.
+real binomial_logit_lpmf(int n, int N, real alpha) {
+  check_bounded_int("binomial_logit_lpmf", "Successes variable", n, 0, N);
+  check_greater_or_equal_zero_int("binomial_logit_lpmf", "Population size parameter",
+                              N);
+  check_finite("binomial_logit_lpmf", "Probability parameter", alpha);
+  if (any_empty()) return 0;
+  if (!include_summand(alpha)) return 0;
+  real lp = 0;
+  if (include_summand()) lp += lchoose(N, n);
+  if (include_summand(alpha)) {
+    real neg_alpha = -alpha;
+    real neg_abs = alpha < 0.0 ? alpha : neg_alpha;
+    real l1pe = log1p(exp(neg_abs));
+    real n_minus_N = n - N;
+    real coef = alpha < 0.0 ? n : n_minus_N;
+    lp += coef * alpha - N * l1pe;
+  }
+  return lp;
+}

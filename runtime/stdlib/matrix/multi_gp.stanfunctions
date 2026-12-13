@@ -1,0 +1,46 @@
+// multi_gp_lpdf(y | Sigma, w), after Stan Math's
+// prim/prob/multi_gp_lpdf.hpp. Stan Math factors Sigma with LDLT_factor; a
+// Cholesky factor of its symmetric part gives the same values and
+// derivatives.
+real multi_gp_lpdf(matrix y, matrix Sigma, vector w) {
+  if (rows(y) != rows(w))
+    fatal_error("multi_gp_lpdf: Size of random variable (rows y) (", rows(y),
+                ") and Size of kernel scales (w) (", rows(w),
+                ") must match in size");
+  if (cols(y) != rows(Sigma))
+    fatal_error("multi_gp_lpdf: Size of random variable (", cols(y),
+                ") and rows of covariance parameter (", rows(Sigma),
+                ") must match in size");
+  if (rows(Sigma) == 0)
+    reject("multi_gp_lpdf: Kernel rows is 0, but must be positive!");
+  check_finite_rows("multi_gp_lpdf", "Kernel", Sigma);
+  check_square("multi_gp_lpdf", "Kernel", Sigma);
+  check_symmetric("multi_gp_lpdf", "Kernel", Sigma);
+  check_positive_finite_vector("multi_gp_lpdf", "Kernel scales", w);
+  // check_finite of y': the elements of y in storage order, named by their
+  // place in y'.
+  for (k in 1:rows(y)) {
+    for (n in 1:cols(y)) {
+      if (is_inf(y[k, n]) || is_nan(y[k, n]))
+        reject("multi_gp_lpdf: Random variable[", n, ", ", k, "] is ",
+               y[k, n], ", but must be finite!");
+    }
+  }
+  check_ldlt_factor("multi_gp_lpdf", "LDLT_Factor of Sigma", Sigma);
+  if (rows(y) == 0) return 0;
+  real lp = 0;
+  // -0.9189... is Stan Math's NEG_LOG_SQRT_TWO_PI.
+  if (include_summand()) lp += -0.91893853320467274178 * (rows(y) * cols(y));
+  if (include_summand(y, w, Sigma)) {
+    matrix[rows(Sigma), cols(Sigma)] L
+        = cholesky_decompose(symmetric_part(Sigma));
+    if (include_summand(Sigma))
+      lp -= 0.5 * log_determinant_chol(L) * rows(y);
+    if (include_summand(w)) lp += (0.5 * cols(y)) * sum(log(w));
+    // trace_gen_inv_quad_form_ldlt(w, Sigma, y'): the sum over the rows y_i
+    // of w_i y_i Sigma^-1 y_i', the squared norms of the columns of L \ y'.
+    if (include_summand(y, w, Sigma))
+      lp -= 0.5 * dot_product(w, columns_dot_self(mdivide_left_tri_low(L, y')));
+  }
+  return lp;
+}

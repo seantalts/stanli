@@ -1,0 +1,7 @@
+// rayleigh_cdf(y | sigma), after Stan Math's prim/prob/rayleigh_cdf.hpp.
+real rayleigh_cdf(real y, real sigma) {
+  check_greater_or_equal_zero("rayleigh_cdf", "Random variable", y);
+  check_positive("rayleigh_cdf", "Scale parameter", sigma);
+  if (any_empty()) return 1;
+  return -expm1(-0.5 * square(y / sigma));
+}

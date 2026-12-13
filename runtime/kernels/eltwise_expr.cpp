@@ -9,7 +9,6 @@
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
-#include <stanli/std_normal_lcdf.hpp>
 
 #include <stan/math/prim.hpp>
 
@@ -1113,7 +1112,6 @@ bool unary_list_micro(const KernelCtx& ctx, std::vector<BwdMicro>& out) {
     }                                                                        \
   }
 STANLI_SCALAR_UNARY_LIST(STANLI_DEFINE_UNARY)
-STANLI_INTERNAL_UNARY_LIST(STANLI_DEFINE_UNARY)
 #undef STANLI_DEFINE_UNARY
 
 // ---- forward micro-ops
@@ -1178,7 +1176,6 @@ void register_eltwise_kernels() {
                                   unary_list_micro<name##_udelta, topology>), \
                 fn1_fwd_micro<name##_uval>));
   STANLI_SCALAR_UNARY_LIST(STANLI_REGISTER_UNARY)
-  STANLI_INTERNAL_UNARY_LIST(STANLI_REGISTER_UNARY)
 #undef STANLI_REGISTER_UNARY
   register_kernel(
       OP_ADD,

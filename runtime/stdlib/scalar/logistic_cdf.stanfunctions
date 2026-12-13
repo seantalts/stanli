@@ -1,0 +1,12 @@
+// logistic_cdf(y | mu, sigma), after Stan Math's prim/prob/logistic_cdf.hpp.
+real logistic_cdf(real y, real mu, real sigma) {
+  check_not_nan("logistic_cdf", "Random variable", y);
+  check_finite("logistic_cdf", "Location parameter", mu);
+  check_positive_finite("logistic_cdf", "Scale parameter", sigma);
+  if (any_empty()) return 1;
+  real y_safe = is_inf(y) ? 0.0 : y;
+  real z = (y_safe - mu) / sigma;
+  real f = inv_logit(z);
+  real inf_val = y > 0.0 ? 1.0 : 0.0;
+  return is_inf(y) ? inf_val : f;
+}

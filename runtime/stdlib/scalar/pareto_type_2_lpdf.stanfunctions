@@ -1,0 +1,22 @@
+// pareto_type_2_lpdf(y | mu, lambda, alpha), after Stan Math's
+// prim/prob/pareto_type_2_lpdf.hpp.
+real pareto_type_2_lpdf(real y, real mu, real lambda, real alpha) {
+  if (any_empty()) return 0;
+  check_greater_or_equal("pareto_type_2_lpdf", "Random variable", y, mu);
+  check_positive_finite("pareto_type_2_lpdf", "Scale parameter", lambda);
+  check_positive_finite("pareto_type_2_lpdf", "Shape parameter", alpha);
+  if (!include_summand(y, mu, lambda, alpha)) return 0;
+  real lp = 0;
+  if (include_summand(alpha)) lp += log(alpha);
+  if (include_summand(lambda)) lp += -log(lambda);
+  if (include_summand(y, mu, lambda, alpha)) {
+    real d = y - mu;
+    real dbl_max = 1.7976931348623157e308;
+    real u_raw = d / lambda;
+    real d_norm = u_raw > dbl_max ? lambda : d;
+    real lp_norm = log1p(d_norm / lambda);
+    real lp_ovf = log(lambda + d) - log(lambda);
+    lp += -(alpha + 1) * (u_raw > dbl_max ? lp_ovf : lp_norm);
+  }
+  return lp;
+}

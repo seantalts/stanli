@@ -5,6 +5,8 @@
 // propto, the elementwise mode, the support and the argument checks.
 #include "test_stdlib_density_common.hpp"
 
+#include <stanli/stdlib_mir.hpp>
+
 namespace stdlib_density_test {
 
 void test_weibull_overflow() {
@@ -757,6 +759,19 @@ void test_registered() {
         std::find(std::begin(kStdlibLpmfOps), std::end(kStdlibLpmfOps), op) !=
             std::end(kStdlibLpmfOps),
         "opcode " + std::to_string(op) + " is a standard-library LPMF kernel");
+  // Every stdlib kernel has a scalar definition in runtime/stdlib/scalar
+  // that splits into its parts (stdlib_density throws if one does not).
+  size_t n = 0;
+  const auto has_density = [&](uint16_t op) {
+    ++n;
+    check(stanli::stdlib_density(op) != nullptr,
+          "opcode " + std::to_string(op) + " has a runtime/stdlib density");
+  };
+  for (uint16_t op : kStdlibOps) has_density(op);
+  for (uint16_t op : kStdlibLpmfOps) has_density(op);
+  for (uint16_t op : kStdlibCdfOps) has_density(op);
+  check(stanli::stdlib_densities().size() == n,
+        "runtime/stdlib defines a density for each stdlib kernel");
 }
 
 Call run_lpmf_kernel(uint16_t opcode, const std::vector<int32_t>& idata,

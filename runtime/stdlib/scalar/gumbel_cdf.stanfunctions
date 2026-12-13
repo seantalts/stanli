@@ -1,0 +1,8 @@
+// gumbel_cdf(y | mu, beta), after Stan Math's prim/prob/gumbel_cdf.hpp.
+real gumbel_cdf(real y, real mu, real beta) {
+  check_not_nan("gumbel_cdf", "Random variable", y);
+  check_finite("gumbel_cdf", "Location parameter", mu);
+  check_positive("gumbel_cdf", "Scale parameter", beta);
+  if (any_empty()) return 1;
+  return exp(-exp(-(y - mu) / beta));
+}

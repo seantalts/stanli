@@ -1,0 +1,15 @@
+// beta_lpdf(y | alpha, beta), after Stan Math's prim/prob/beta_lpdf.hpp.
+real beta_lpdf(real y, real alpha, real beta) {
+  if (any_empty()) return 0;
+  check_positive_finite("beta_lpdf", "First shape parameter", alpha);
+  check_positive_finite("beta_lpdf", "Second shape parameter", beta);
+  check_bounded("beta_lpdf", "Random variable", y, 0, 1);
+  if (!include_summand(y, alpha, beta)) return 0;
+  real lp = 0;
+  if (include_summand(alpha)) lp += -lgamma(alpha);
+  if (include_summand(beta)) lp += -lgamma(beta);
+  if (include_summand(y, alpha)) lp += (alpha - 1) * log(y);
+  if (include_summand(y, beta)) lp += (beta - 1) * log1m(y);
+  if (include_summand(alpha, beta)) lp += lgamma(alpha + beta);
+  return lp;
+}

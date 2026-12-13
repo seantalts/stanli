@@ -1,64 +1,30 @@
 // inv_wishart_cholesky_lpdf(L_W | nu, L_S), after Stan Math's
 // prim/prob/inv_wishart_cholesky_lpdf.hpp.
-// runtime/include/stanli/stdlib_matrix.hpp says what each function name
-// means.
-void inv_wishart_cholesky_check(matrix L_W, real nu, matrix L_S) {
+real inv_wishart_cholesky_lpdf(matrix L_W, real nu, matrix L_S) {
   int k = rows(L_W);
-  if (!(nu > k - 1))
-    reject("inv_wishart_cholesky_lpdf: Degrees of freedom parameter is ",
-           nu, ", but must be greater than ", k - 1, ".000000");
-  if (rows(L_W) != cols(L_W))
-    fatal_error("inv_wishart_cholesky_lpdf: Expecting a square matrix; ",
-                "rows of Cholesky random variable (", rows(L_W),
-                ") and columns of Cholesky random variable (", cols(L_W),
-                ") must match in size");
-  if (rows(L_S) != cols(L_S))
-    fatal_error("inv_wishart_cholesky_lpdf: Expecting a square matrix; ",
-                "rows of Cholesky Scale parameter (", rows(L_S),
-                ") and columns of Cholesky Scale parameter (", cols(L_S),
-                ") must match in size");
+  check_greater("inv_wishart_cholesky_lpdf", "Degrees of freedom parameter",
+                nu, k - 1);
+  check_square("inv_wishart_cholesky_lpdf", "Cholesky random variable", L_W);
+  check_square("inv_wishart_cholesky_lpdf", "Cholesky Scale parameter", L_S);
   if (rows(L_W) != rows(L_S))
-    fatal_error("inv_wishart_cholesky_lpdf: side length of random ",
-                "variable (", rows(L_W),
-                ") and side length of scale parameter (", rows(L_S),
-                ") must match in size");
-  if (k == 0)
-    reject("inv_wishart_cholesky_lpdf: columns of Cholesky factor is 0, ",
-           "but must be positive!");
-  {
-    array[2] int at = stdlib_upper_nonzero(L_W);
-    if (at[1] > 0)
-      reject("inv_wishart_cholesky_lpdf: Cholesky random variable is not ",
-             "lower triangular; Cholesky random variable[", at[1], ",",
-             at[2], "]=", L_W[at[1], at[2]]);
-    at[1] = stdlib_first_nonpositive(diagonal(L_W));
-    if (at[1] > 0)
-      reject("inv_wishart_cholesky_lpdf: Cholesky random variable[", at[1],
-             "] is ", L_W[at[1], at[1]], ", but must be positive!");
-    at = stdlib_upper_nonzero(L_S);
-    if (at[1] > 0)
-      reject("inv_wishart_cholesky_lpdf: Cholesky Scale matrix is not ",
-             "lower triangular; Cholesky Scale matrix[", at[1], ",", at[2],
-             "]=", L_S[at[1], at[2]]);
-    at[1] = stdlib_first_nonpositive(diagonal(L_S));
-    if (at[1] > 0)
-      reject("inv_wishart_cholesky_lpdf: Cholesky Scale matrix[", at[1],
-             "] is ", L_S[at[1], at[1]], ", but must be positive!");
+    fatal_error("inv_wishart_cholesky_lpdf: side length of random variable (",
+                rows(L_W), ") and side length of scale parameter (",
+                rows(L_S), ") must match in size");
+  check_cholesky_factor("inv_wishart_cholesky_lpdf",
+                        "Cholesky random variable", L_W);
+  check_cholesky_factor("inv_wishart_cholesky_lpdf", "Cholesky Scale matrix",
+                        L_S);
+  real lp = 0;
+  if (include_summand(nu))
+    lp += k * 0.69314718055994530942 * (1 - 0.5 * nu) - lmgamma(k, 0.5 * nu);
+  if (include_summand(L_W, nu, L_S)) {
+    // L_S is lower triangular, so L_W \ L_S is too, and the sum of the
+    // squares of its lower triangle is that of all of it.
+    matrix[k, k] a = mdivide_left_tri_low(L_W, L_S);
+    vector[k] linspaced = nu + 1 + linspaced_vector(k, 0, k - 1);
+    lp += -0.5 * dot_self(to_vector(a))
+          - dot_product(linspaced, log(diagonal(L_W)))
+          + nu * sum(log(diagonal(L_S)));
   }
-}
-
-real inv_wishart_cholesky_term_2(matrix L_W, real nu, matrix L_S) {
-  int k = rows(L_W);
-  return k * 0.69314718055994530942 * (1 - 0.5 * nu) - lmgamma(k, 0.5 * nu);
-}
-
-real inv_wishart_cholesky_term_1_2_3(matrix L_W, real nu, matrix L_S) {
-  int k = rows(L_W);
-  // L_S is lower triangular, so L_W \ L_S is too, and the sum of the
-  // squares of its lower triangle is that of all of it.
-  matrix[k, k] a = mdivide_left_tri_low(L_W, L_S);
-  vector[k] linspaced = nu + 1 + linspaced_vector(k, 0, k - 1);
-  return -0.5 * dot_self(to_vector(a))
-         - dot_product(linspaced, log(diagonal(L_W)))
-         + nu * sum(log(diagonal(L_S)));
+  return lp;
 }

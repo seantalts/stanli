@@ -1,0 +1,27 @@
+// skew_double_exponential_lpdf(y | mu, sigma, tau), after Stan Math's
+// prim/prob/skew_double_exponential_lpdf.hpp.
+real skew_double_exponential_lpdf(real y, real mu, real sigma, real tau) {
+  if (any_empty()) return 0;
+  if (!include_summand(y, mu, sigma, tau)) return 0;
+  check_not_nan("skew_double_exponential_lpdf", "Random variable", y);
+  check_finite("skew_double_exponential_lpdf", "Location parameter", mu);
+  check_positive_finite("skew_double_exponential_lpdf", "Scale parameter",
+                        sigma);
+  check_bounded("skew_double_exponential_lpdf", "Skewness parameter",
+                tau, 0, 1);
+  real lp = 0;
+  if (include_summand())
+    lp += 0.693147180559945309417232121458176568;  // log(2)
+  if (include_summand(sigma)) lp += -log(sigma);
+  if (include_summand(tau)) lp += log(tau) + log1m(tau);
+  if (include_summand(y, mu, sigma, tau)) {
+    // Stan Math's (step(-sign(d)) + sign(d) tau) |d|, d = y - mu, without a
+    // branch: with s = 1 where d >= 0 (step(d); the checks exclude NaN), the
+    // factor is tau above mu and 1 - tau below it, each with Stan Math's one
+    // rounding, and at d = 0 the partials of y, mu and tau are 0, as there.
+    real d = y - mu;
+    real s = d >= 0;
+    lp += -2 * ((1 - s) + (2 * s - 1) * tau) * (abs(d) / sigma);
+  }
+  return lp;
+}

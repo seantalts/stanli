@@ -335,154 +335,6 @@ namespace stanli {
   X(OP_YULE_SIMON_LPMF, yule_simon_lpmf, 1, 1, 2)                 \
   X(OP_BETA_BINOMIAL_LPMF, beta_binomial_lpmf, 2, 2, 2)
 
-// For each standard-library density: where Stan Math runs its argument
-// checks relative to its early returns of 0, for an empty argument and for
-// a propto call with no autodiff argument (StdlibChecks), and the arguments
-// by the names that its runtime/stdlib source gives them, in Stan's order.
-// tools/stdlib_emit/gen_stdlib.py reads this table (execution_manifest
-// --stdlib-table) and fails on any mismatch with the functions in the
-// source.
-#define STANLI_STDLIB_DENSITY_ARGS(X)                           \
-  X(weibull_lpdf, First, y, alpha, sigma)                       \
-  X(inv_gamma_lpdf, First, y, alpha, beta)                      \
-  X(skew_double_exponential_lpdf, AfterBoth, y, mu, sigma, tau) \
-  X(pareto_type_2_lpdf, AfterEmpty, y, mu, lambda, alpha)       \
-  X(exponential_lpdf, First, y, beta)                           \
-  X(double_exponential_lpdf, AfterBoth, y, mu, sigma)           \
-  X(logistic_lpdf, First, y, mu, sigma)                         \
-  X(uniform_lpdf, First, y, alpha, beta)                        \
-  X(exp_mod_normal_lpdf, First, y, mu, sigma, lambda)           \
-  X(skew_normal_lpdf, First, y, mu, sigma, alpha)               \
-  X(normal_lpdf, First, y, mu, sigma)                           \
-  X(std_normal_lpdf, First, y)                                  \
-  X(student_t_lpdf, First, y, nu, mu, sigma)                    \
-  X(gamma_lpdf, First, y, alpha, beta)                          \
-  X(beta_lpdf, AfterEmpty, y, alpha, beta)                      \
-  X(lognormal_lpdf, First, y, mu, sigma)                        \
-  X(cauchy_lpdf, AfterBoth, y, mu, sigma)                       \
-  X(chi_square_lpdf, First, y, nu)                              \
-  X(inv_chi_square_lpdf, First, y, nu)                          \
-  X(scaled_inv_chi_square_lpdf, First, y, nu, s)                \
-  X(frechet_lpdf, First, y, alpha, sigma)                       \
-  X(gumbel_lpdf, First, y, mu, beta)                            \
-  X(loglogistic_lpdf, First, y, alpha, beta)                    \
-  X(pareto_lpdf, AfterEmpty, y, y_min, alpha)                   \
-  X(rayleigh_lpdf, First, y, sigma)                             \
-  X(beta_proportion_lpdf, AfterEmpty, y, mu, kappa)             \
-  X(von_mises_lpdf, First, y, mu, kappa)                        \
-  X(bernoulli_lpmf, First, y, theta)                            \
-  X(bernoulli_logit_lpmf, AfterEmpty, y, alpha)                 \
-  X(poisson_lpmf, First, y, lambda)                             \
-  X(poisson_log_lpmf, First, y, alpha)                          \
-  X(neg_binomial_2_lpmf, First, y, mu, phi)                     \
-  X(neg_binomial_2_log_lpmf, First, y, eta, phi)                \
-  X(neg_binomial_lpmf, First, y, alpha, beta)                   \
-  X(beta_neg_binomial_lpmf, AfterEmpty, y, r, alpha, beta)      \
-  X(yule_simon_lpmf, AfterEmpty, y, alpha)                      \
-  X(binomial_lpmf, First, n, N, theta)                          \
-  X(binomial_logit_lpmf, First, n, N, alpha)                    \
-  X(beta_binomial_lpmf, AfterEmpty, n, N, alpha, beta)          \
-  X(std_normal_cdf, First, y)                                   \
-  X(std_normal_lcdf, First, y)                                  \
-  X(std_normal_lccdf, First, y)                                 \
-  X(normal_cdf, First, y, mu, sigma)                            \
-  X(normal_lcdf, First, y, mu, sigma)                           \
-  X(normal_lccdf, First, y, mu, sigma)                          \
-  X(exp_mod_normal_cdf, First, y, mu, sigma, lambda)            \
-  X(exp_mod_normal_lcdf, First, y, mu, sigma, lambda)           \
-  X(exp_mod_normal_lccdf, First, y, mu, sigma, lambda)          \
-  X(exponential_cdf, First, y, beta)                            \
-  X(exponential_lcdf, First, y, beta)                           \
-  X(exponential_lccdf, First, y, beta)                          \
-  X(weibull_cdf, First, y, alpha, sigma)                        \
-  X(weibull_lcdf, First, y, alpha, sigma)                       \
-  X(weibull_lccdf, First, y, alpha, sigma)                      \
-  X(logistic_cdf, First, y, mu, sigma)                          \
-  X(logistic_lcdf, First, y, mu, sigma)                         \
-  X(logistic_lccdf, First, y, mu, sigma)                        \
-  X(lognormal_cdf, First, y, mu, sigma)                         \
-  X(lognormal_lcdf, First, y, mu, sigma)                        \
-  X(lognormal_lccdf, First, y, mu, sigma)                       \
-  X(pareto_type_2_cdf, AfterEmpty, y, mu, lambda, alpha)        \
-  X(pareto_type_2_lcdf, AfterEmpty, y, mu, lambda, alpha)       \
-  X(pareto_type_2_lccdf, AfterEmpty, y, mu, lambda, alpha)      \
-  X(skew_double_exponential_cdf, First, y, mu, sigma, tau)      \
-  X(skew_double_exponential_lcdf, First, y, mu, sigma, tau)     \
-  X(skew_double_exponential_lccdf, First, y, mu, sigma, tau)    \
-  X(gumbel_cdf, First, y, mu, beta)                             \
-  X(gumbel_lcdf, First, y, mu, beta)                            \
-  X(gumbel_lccdf, First, y, mu, beta)                           \
-  X(frechet_cdf, First, y, alpha, sigma)                        \
-  X(frechet_lcdf, First, y, alpha, sigma)                       \
-  X(frechet_lccdf, First, y, alpha, sigma)                      \
-  X(cauchy_cdf, First, y, mu, sigma)                            \
-  X(cauchy_lcdf, First, y, mu, sigma)                           \
-  X(cauchy_lccdf, First, y, mu, sigma)                          \
-  X(uniform_cdf, First, y, alpha, beta)                         \
-  X(uniform_lcdf, First, y, alpha, beta)                        \
-  X(uniform_lccdf, First, y, alpha, beta)                       \
-  X(pareto_cdf, AfterEmpty, y, y_min, alpha)                    \
-  X(pareto_lcdf, AfterEmpty, y, y_min, alpha)                   \
-  X(pareto_lccdf, AfterEmpty, y, y_min, alpha)                  \
-  X(rayleigh_cdf, First, y, sigma)                              \
-  X(rayleigh_lcdf, First, y, sigma)                             \
-  X(rayleigh_lccdf, First, y, sigma)                            \
-  X(loglogistic_cdf, First, y, alpha, beta)                     \
-  X(double_exponential_cdf, First, y, mu, sigma)                \
-  X(double_exponential_lcdf, First, y, mu, sigma)               \
-  X(double_exponential_lccdf, First, y, mu, sigma)
-
-// First: before both returns. AfterEmpty: after the return for an empty
-// argument, before the propto one. AfterBoth: after both.
-enum class StdlibChecks : uint8_t { First, AfterEmpty, AfterBoth };
-struct StdlibDensityArgs {
-  const char* fn;
-  StdlibChecks checks;
-  const char* names;  // "y, alpha, sigma"
-  constexpr int count() const {
-    int n = 1;
-    for (const char* c = names; *c; ++c) n += *c == ',';
-    return n;
-  }
-};
-#define STANLI_STDLIB_ARGS_ROW(fn, checks, ...) \
-  StdlibDensityArgs{#fn, StdlibChecks::checks, #__VA_ARGS__},
-inline constexpr StdlibDensityArgs kStdlibDensityArgs[] = {
-    STANLI_STDLIB_DENSITY_ARGS(STANLI_STDLIB_ARGS_ROW)};
-#undef STANLI_STDLIB_ARGS_ROW
-// How a standard-library check's reject formats its last operand, the bound
-// it compares against, where Stan Math's message does not print it as a
-// Stan reject prints a real: check_greater_or_equal and its kin format the
-// bound with std::to_string ("0.750000"). One row per such check of a
-// family, by the check's number k (<family>_check<k> in its source).
-enum class StdlibBoundFormat : uint8_t { ToString };
-// A row may name a family whose source waits in runtime/stdlib/pending.
-#define STANLI_STDLIB_CHECK_BOUND_FORMATS(X) \
-  X(pareto_type_2_lpdf, 1, ToString)         \
-  X(uniform_lpdf, 4, ToString)               \
-  X(pareto_type_2_cdf, 4, ToString)          \
-  X(pareto_type_2_lcdf, 4, ToString)         \
-  X(pareto_type_2_lccdf, 4, ToString)        \
-  X(uniform_cdf, 4, ToString)                \
-  X(uniform_lcdf, 4, ToString)               \
-  X(uniform_lccdf, 4, ToString)
-struct StdlibCheckBoundFormat {
-  const char* fn;
-  int check;
-  StdlibBoundFormat format;
-};
-#define STANLI_STDLIB_BOUND_ROW(fn, check, format) \
-  StdlibCheckBoundFormat{#fn, check, StdlibBoundFormat::format},
-inline constexpr StdlibCheckBoundFormat kStdlibCheckBoundFormats[] = {
-    STANLI_STDLIB_CHECK_BOUND_FORMATS(STANLI_STDLIB_BOUND_ROW)};
-#undef STANLI_STDLIB_BOUND_ROW
-
-constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
-  for (const StdlibDensityArgs& r : kStdlibDensityArgs)
-    if (fn == r.fn) return &r;
-  return nullptr;
-}
-
 #define STANLI_SCALAR_DENSITY_LIST(X) STANLI_STDLIB_DENSITY_LIST(X)
 
 // Discrete densities: an integer outcome that rides in idata instead of
@@ -1028,14 +880,9 @@ inline double erfc_slope(double x) {
   X(OP_POW_INT)                    \
   X(OP_PAR_FOR)
 
-// Internal UnaryOp::Table rows emitted by stdlib / lowering, not exposed as
-// Stan language builtins. Placed after STANLI_PASS_OPCODE_LIST (shifting the
-// trailing *_BLAS opcodes up by one; moving CDF rows into
-// STANLI_STDLIB_CDF_LIST_A also shifts CDF opcodes between them).
-#define STANLI_INTERNAL_UNARY_LIST(X)                  \
-  X(OP_STD_NORMAL_LCDF_SCALAR, std_normal_lcdf_scalar, \
-    std_normal_lcdf_val_scaled(x, x* x),               \
-    seed* std_normal_lcdf_dncdf_scaled(x, x* x), UnaryTopology::Chained)
+// Kernels that only a runtime/stdlib function's intrinsic emits
+// (stdlib_mir.hpp). OP_LDLT_D: ldlt_d(matrix), values only.
+#define STANLI_STDLIB_OPCODE_LIST(X) X(OP_LDLT_D)
 
 // The large-size forms of dense kernels, which call the system BLAS and
 // LAPACK in a STANLI_ACCELERATE build (stanli/dense_blas.hpp). Only
@@ -1065,7 +912,7 @@ inline double erfc_slope(double x) {
   STANLI_TAIL_INT_CDF_LIST(DENSITY)               \
   STANLI_SCALAR_UNARY_LIST(UNARY)                 \
   STANLI_PASS_OPCODE_LIST(PLAIN)                  \
-  STANLI_INTERNAL_UNARY_LIST(UNARY)               \
+  STANLI_STDLIB_OPCODE_LIST(PLAIN)                \
   STANLI_ACCELERATED_OPCODE_LIST(PLAIN)
 
 enum Opcode : uint16_t {
@@ -1237,7 +1084,6 @@ constexpr uint8_t op_traits(uint16_t opcode) {
 #define STANLI_SCALAR_UNARY_WIDENABLE(code, fn, value, delta, topology) \
   case code:
       STANLI_SCALAR_UNARY_LIST(STANLI_SCALAR_UNARY_WIDENABLE)
-      STANLI_INTERNAL_UNARY_LIST(STANLI_SCALAR_UNARY_WIDENABLE)
 #undef STANLI_SCALAR_UNARY_WIDENABLE
 #define STANLI_SCALAR_BINARY_WIDENABLE(code, fn, name) case code:
       STANLI_SCALAR_BINARY_LIST(STANLI_SCALAR_BINARY_WIDENABLE)

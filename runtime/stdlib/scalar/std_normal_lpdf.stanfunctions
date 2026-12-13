@@ -1,0 +1,11 @@
+// std_normal_lpdf(y), after Stan Math's prim/prob/std_normal_lpdf.hpp.
+real std_normal_lpdf(real y) {
+  check_not_nan("std_normal_lpdf", "Random variable", y);
+  if (any_empty()) return 0;
+  if (!include_summand(y)) return 0;
+  real lp = 0;
+  if (include_summand())
+    lp += -0.918938533204672741780329736405617639;  // -log(2 pi) / 2
+  if (include_summand(y)) lp += -0.5 * square(y);
+  return lp;
+}

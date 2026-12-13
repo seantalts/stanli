@@ -1,0 +1,20 @@
+// bernoulli_logit_lpmf(y | alpha), after Stan Math's
+// prim/prob/bernoulli_logit_lpmf.hpp.
+real bernoulli_logit_lpmf(int y, real alpha) {
+  if (any_empty()) return 0;
+  check_bounded_int("bernoulli_logit_lpmf", "n", y, 0, 1);
+  check_not_nan("bernoulli_logit_lpmf", "Logit transformed probability parameter",
+                alpha);
+  if (!include_summand(alpha)) return 0;
+  real lp = 0;
+  if (include_summand(alpha)) {
+    // log(inv_logit(z)) = min(z, 0) - log1p(exp(-|z|)): one exp and one log1p,
+    // exact for all z including |z| > 20 and +-inf without overflow.
+    real z = (2.0 * y - 1.0) * alpha;
+    real neg_z = -z;
+    real neg_abs_z = z < 0.0 ? z : neg_z;
+    real base = z < 0.0 ? z : 0.0;
+    lp += base - log1p(exp(neg_abs_z));
+  }
+  return lp;
+}

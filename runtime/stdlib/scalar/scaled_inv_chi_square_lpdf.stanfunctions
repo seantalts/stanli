@@ -1,0 +1,20 @@
+// scaled_inv_chi_square_lpdf(y | nu, s), after Stan Math's
+// prim/prob/scaled_inv_chi_square_lpdf.hpp.
+real scaled_inv_chi_square_lpdf(real y, real nu, real s) {
+  check_not_nan("scaled_inv_chi_square_lpdf", "Random variable", y);
+  check_positive_finite("scaled_inv_chi_square_lpdf", "Degrees of freedom parameter",
+                        nu);
+  check_positive_finite("scaled_inv_chi_square_lpdf", "Scale parameter", s);
+  if (any_empty()) return 0;
+  if (!include_summand(y, nu, s)) return 0;
+  if (y <= 0) return negative_infinity();
+  real lp = 0;
+  if (include_summand(nu)) {
+    real half_nu = 0.5 * nu;
+    lp += half_nu * log(half_nu) - lgamma(half_nu);
+  }
+  if (include_summand(nu, s)) lp += nu * log(s);
+  if (include_summand(y, nu)) lp += -(0.5 * nu + 1.0) * log(y);
+  if (include_summand(y, nu, s)) lp += -nu * ((0.5 * square(s)) / y);
+  return lp;
+}

@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """Focused unit tests for tools/stdlib_emit/gen_stdlib.py.
 
-Tests private helper parsing, dumb 1-to-1 C++ emission (emit_variant and
-emit_any_lane), and verifies legacy Python optimization heuristics stay removed
-without needing a C++ build.
+Tests the parsing of `execution_manifest --stdlib-table`, dumb 1-to-1 C++
+emission (emit_variant and emit_any_lane), and verifies legacy Python
+optimization heuristics stay removed, without needing a C++ build.
 """
 from __future__ import annotations
 
 import pathlib
 import sys
-import tempfile
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -18,49 +17,50 @@ sys.path.insert(0, str(REPO / "tools" / "stdlib_emit"))
 import gen_stdlib as g  # noqa: E402
 
 
-class ParsePrivateHelpersTest(unittest.TestCase):
-    def _table(self):
-        return {
-            "foo_lpdf": {
-                "opcode": "OP_FOO_LPDF",
-                "inline_only": False,
-                "args": ["y", "mu"],
-                "n_int": 0,
-                "no_propto": False,
-                "checks": [1],
-                "bounds": {},
-            }
-        }
+class ParseTableTest(unittest.TestCase):
+    TABLE = (
+        "family neg_binomial_2_lpmf opcode=OP_NEG_BINOMIAL_2_LPMF n_int=1 "
+        "no_propto=0 multiplicative=0 order=First propto=6 args=y,mu,phi\n"
+        "check neg_binomial_2_lpmf args=1 named=0\n"
+        "check neg_binomial_2_lpmf args=2 named=1\n"
+        "check neg_binomial_2_lpmf args=4 named=2\n"
+        "gate neg_binomial_2_lpmf args=4 reads=1\n"
+        "gate neg_binomial_2_lpmf args=6 reads=1\n"
+        "gate neg_binomial_2_lpmf args=2 reads=1\n"
+        "statement neg_binomial_2_lpmf gates=1\n"
+        "statement neg_binomial_2_lpmf gates=6\n"
+        "family normal_cdf opcode=OP_NORMAL_CDF n_int=0 no_propto=1 "
+        "multiplicative=1 order=AfterEmpty propto=0 args=y,mu,sigma\n"
+        "support normal_cdf args=1\n"
+        "gate normal_cdf args=7 reads=0\n"
+        "statement normal_cdf gates=1\n"
+        "opcode OP_NORMAL_CDF=7\n"
+    )
 
-    def test_private_real_helper_preserved(self):
-        src = (
-            "functions {\n"
-            "  real helper(real x) { return x * x; }\n"
-            "  void foo_check1(real y, int idx) { if (is_nan(y)) reject(\"nan\"); }\n"
-            "  real foo_t1(real y, real mu) { return helper(y - mu); }\n"
-            "}\n"
-        )
-        with tempfile.TemporaryDirectory() as td:
-            p = pathlib.Path(td) / "foo.stan"
-            p.write_text(src)
-            fam = g.parse_source(p, self._table())
-        self.assertEqual(fam["terms"], [("foo_t1", ["y", "mu"])])
-        self.assertEqual(fam["checks"], [("foo_check1", ["y"])])
-        self.assertIn("real helper(real x)", fam["functions"])
+    def test_gates_and_statements(self):
+        t = g.parse_table(self.TABLE)
+        nb = t["neg_binomial_2_lpmf"]
+        self.assertEqual(nb["base"], "neg_binomial_2")
+        self.assertEqual(nb["args"], ["y", "mu", "phi"])
+        self.assertEqual(nb["checks"], [(1, 0), (2, 1), (4, 2)])
+        self.assertIsNone(nb["support"])
+        # A gate's terms read its arguments and the ints that they name.
+        self.assertEqual(nb["gate_args"], [4, 6, 2])
+        self.assertEqual(nb["masks"], [5, 7, 3])
+        # The statement that holds two gates runs whole or not at all.
+        self.assertEqual(nb["combined"], [6])
 
-    def test_void_non_check_rejected(self):
-        src = (
-            "functions {\n"
-            "  void helper(real x) { }\n"
-            "  void foo_check1(real y, int idx) { }\n"
-            "  real foo_t1(real y, real mu) { return y - mu; }\n"
-            "}\n"
-        )
-        with tempfile.TemporaryDirectory() as td:
-            p = pathlib.Path(td) / "foo.stan"
-            p.write_text(src)
-            with self.assertRaises(SystemExit):
-                g.parse_source(p, self._table())
+    def test_cdf(self):
+        cdf = g.parse_table(self.TABLE)["normal_cdf"]
+        self.assertEqual(cdf["base"], "normal_cdf")
+        self.assertTrue(cdf["no_propto"] and cdf["multiplicative"])
+        self.assertEqual(cdf["order"], "AfterEmpty")
+        self.assertEqual(cdf["support"], 1)
+        self.assertEqual(g.opcode_name(7), "OP_NORMAL_CDF")
+
+    def test_unknown_line_rejected(self):
+        with self.assertRaises(SystemExit):
+            g.parse_table("check nobody args=1 named=0\n")
 
 
 class DumbCppEmitterTest(unittest.TestCase):

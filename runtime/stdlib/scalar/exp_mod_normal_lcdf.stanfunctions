@@ -1,0 +1,23 @@
+// exp_mod_normal_lcdf(y | mu, sigma, lambda), after Stan Math's
+// prim/prob/exp_mod_normal_lcdf.hpp.
+real exp_mod_normal_lcdf(real y, real mu, real sigma, real lambda) {
+  check_not_nan("exp_mod_normal_lcdf", "Random variable", y);
+  check_finite("exp_mod_normal_lcdf", "Location parameter", mu);
+  check_positive_finite("exp_mod_normal_lcdf", "Scale parameter", sigma);
+  check_positive_finite("exp_mod_normal_lcdf", "Inv_scale parameter", lambda);
+  if (any_empty()) return 0;
+  if (y == negative_infinity()) return negative_infinity();
+  real is_pos_inf = y == positive_infinity() ? 1.0 : 0.0;
+  real ys = is_pos_inf != 0.0 ? mu : y;
+  real inv_sqrt2 = 0.707106781186547524400844362104849039;
+  real inv_sigma = inv(sigma);
+  real diff = ys - mu;
+  real v = lambda * sigma;
+  real scaled_diff = diff * inv_sqrt2 * inv_sigma;
+  real scaled_diff_diff = scaled_diff - v * inv_sqrt2;
+  real erf_calc = 0.5 * (1.0 + erf(scaled_diff_diff));
+  real exp_term = exp(0.5 * square(v) - lambda * diff);
+  real cdf_n = 0.5 + 0.5 * erf(scaled_diff) - exp_term * erf_calc;
+  real lp = log(cdf_n);
+  return is_pos_inf != 0.0 ? 0.0 : lp;
+}

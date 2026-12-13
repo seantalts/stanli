@@ -1,0 +1,14 @@
+// lognormal_lcdf(y | mu, sigma), after Stan Math's
+// prim/prob/lognormal_lcdf.hpp.
+real lognormal_lcdf(real y, real mu, real sigma) {
+  check_greater_or_equal_zero("lognormal_lcdf", "Random variable", y);
+  check_finite("lognormal_lcdf", "Location parameter", mu);
+  check_positive_finite("lognormal_lcdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (y == 0.0) return negative_infinity();
+  // At y = inf the value is 0, and the guard keeps d/dsigma from forming
+  // 0 * inf.
+  real ys = is_inf(y) ? 1.0 : y;
+  real lp = log_Phi_std((log(ys) - mu) / sigma);
+  return is_inf(y) ? 0.0 : lp;
+}

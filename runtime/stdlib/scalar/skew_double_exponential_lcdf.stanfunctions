@@ -1,0 +1,18 @@
+// skew_double_exponential_lcdf(y | mu, sigma, tau), after Stan Math's
+// prim/prob/skew_double_exponential_lcdf.hpp.
+real skew_double_exponential_lcdf(real y, real mu, real sigma, real tau) {
+  check_not_nan("skew_double_exponential_lcdf", "Random variable", y);
+  check_finite("skew_double_exponential_lcdf", "Location parameter", mu);
+  check_positive_finite("skew_double_exponential_lcdf", "Scale parameter",
+                        sigma);
+  check_bounded("skew_double_exponential_lcdf", "Skewness parameter",
+                tau, 0, 1);
+  if (any_empty()) return 0;
+  if (y == negative_infinity()) return negative_infinity();
+  real d = (y - mu) / sigma;
+  real dl = d < 0.0 ? d : 0.0;
+  real dr = d < 0.0 ? 0.0 : d;
+  real fl = log(tau) + 2.0 * (1.0 - tau) * dl;
+  real fr = log1p(-(1.0 - tau) * exp(-2.0 * tau * dr));
+  return d < 0.0 ? fl : fr;
+}

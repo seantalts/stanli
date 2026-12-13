@@ -1,0 +1,9 @@
+// gumbel_lcdf(y | mu, beta), after Stan Math's prim/prob/gumbel_lcdf.hpp.
+real gumbel_lcdf(real y, real mu, real beta) {
+  check_not_nan("gumbel_lcdf", "Random variable", y);
+  check_finite("gumbel_lcdf", "Location parameter", mu);
+  check_positive("gumbel_lcdf", "Scale parameter", beta);
+  if (any_empty()) return 0;
+  if (y == negative_infinity()) return negative_infinity();
+  return -exp(-(y - mu) / beta);
+}

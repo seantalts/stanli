@@ -1,0 +1,11 @@
+// exponential_lpdf(y | beta), after Stan Math's prim/prob/exponential_lpdf.hpp.
+real exponential_lpdf(real y, real beta) {
+  check_nonnegative("exponential_lpdf", "Random variable", y);
+  check_positive_finite("exponential_lpdf", "Inverse scale parameter", beta);
+  if (any_empty()) return 0;
+  if (!include_summand(y, beta)) return 0;
+  real lp = 0;
+  if (include_summand(beta)) lp += log(beta);
+  if (include_summand(y, beta)) lp += -beta * y;
+  return lp;
+}

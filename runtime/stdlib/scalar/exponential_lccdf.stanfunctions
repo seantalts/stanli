@@ -1,0 +1,9 @@
+// exponential_lccdf(y | beta), after Stan Math's
+// prim/prob/exponential_lccdf.hpp.
+real exponential_lccdf(real y, real beta) {
+  check_greater_or_equal_zero("exponential_lccdf", "Random variable", y);
+  check_positive_finite("exponential_lccdf", "Inverse scale parameter", beta);
+  if (any_empty()) return 0;
+  if (is_inf(y)) return negative_infinity();
+  return -beta * y;
+}

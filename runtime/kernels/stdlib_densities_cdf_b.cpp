@@ -31,9 +31,8 @@ namespace stdlib {
 #include "../stdlib/gen/uniform_lccdf.inc"
 #include "../stdlib/gen/uniform_lcdf.inc"
 
-#define STANLI_CHECK_STDLIB_CDF(code, fn, n)                          \
-  static_assert(stdlib_args(#fn) && stdlib_args(#fn)->count() == n && \
-                fn##_family::kArgs == n);
+#define STANLI_CHECK_STDLIB_CDF(code, fn, n) \
+  static_assert(fn##_family::kArgs == n);
 STANLI_STDLIB_CDF_LIST_B(STANLI_CHECK_STDLIB_CDF)
 #undef STANLI_CHECK_STDLIB_CDF
 

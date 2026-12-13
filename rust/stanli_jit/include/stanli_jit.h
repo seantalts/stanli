@@ -230,8 +230,7 @@ typedef enum stanli_jit_fn_id {
   STANLI_JIT_FN_ASIN,
   STANLI_JIT_FN_ACOS,
   /* ABI 2. UnaryOp::Table: the value and pullback of a row of
-   * STANLI_SCALAR_UNARY_LIST or STANLI_INTERNAL_UNARY_LIST, selected by its
-   * graph opcode. */
+   * STANLI_SCALAR_UNARY_LIST, selected by its graph opcode. */
   STANLI_JIT_FN_TABLE_VALUE,    /* stanli_jit_table_value_fn */
   STANLI_JIT_FN_TABLE_PULLBACK, /* stanli_jit_table_pullback_fn */
   /* Log1m, LogSumExp, LogDiffExp, MultiplyLog, LogMix: values and partials

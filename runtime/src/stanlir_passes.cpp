@@ -9584,7 +9584,7 @@ constexpr int64_t kKnownLanesMax = int64_t{1} << 16;
 // OP_INV_LOGIT and OP_LOGIT take their kUnaryScalarExact variants, which
 // compute the Unary op's value and pullback. A table row (UnaryOp::Table,
 // the opcode in aux) takes its own kernel, which the same
-// STANLI_SCALAR_UNARY_LIST / STANLI_INTERNAL_UNARY_LIST row generates.
+// STANLI_SCALAR_UNARY_LIST row generates.
 struct UnaryKernel {
   uint16_t opcode;
   uint8_t reads;

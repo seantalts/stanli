@@ -1,0 +1,17 @@
+// normal_lpdf(y | mu, sigma), after Stan Math's prim/prob/normal_lpdf.hpp.
+real normal_lpdf(real y, real mu, real sigma) {
+  check_not_nan("normal_lpdf", "Random variable", y);
+  check_finite("normal_lpdf", "Location parameter", mu);
+  check_positive("normal_lpdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (!include_summand(y, mu, sigma)) return 0;
+  real lp = 0;
+  if (include_summand())
+    lp += -0.918938533204672741780329736405617639;  // -log(2 pi) / 2
+  if (include_summand(sigma)) lp += -log(sigma);
+  if (include_summand(y, mu, sigma)) {
+    real z = (y - mu) / sigma;
+    lp += -0.5 * square(z);
+  }
+  return lp;
+}

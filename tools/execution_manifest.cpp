@@ -22,6 +22,7 @@
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stdlib_mir.hpp>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -30,6 +31,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -185,6 +189,9 @@ std::string program_text(const char* name, const stanli::ModelProgram& mp) {
           throw std::runtime_error("--messages: only scalar operands");
         o << (j ? "," : "") << (int)sh.integer;
       }
+      o << " fixed6=";
+      for (size_t j = 0; j < spec.shapes.size(); ++j)
+        o << (j ? "," : "") << (int)spec.shapes[j].fixed6;
       o << " chunks=[";
       for (size_t j = 0; j < spec.chunks.size(); ++j)
         o << (j ? "," : "") << json_string(spec.chunks[j]);
@@ -217,10 +224,6 @@ int print_programs(const char* mir, const stanli::DataMap& data,
 }
 
 }  // namespace
-
-// The standard-library densities, for tools/stdlib_emit/gen_stdlib.py: a
-// line per STANLI_STDLIB_DENSITY_LIST entry, its row of
-// STANLI_STDLIB_DENSITY_ARGS, and a line per row that the list lacks.
 
 std::string module_program_text(
     const char* name, const std::shared_ptr<stanli::ir::StanLirProgram>& sp) {
@@ -264,7 +267,7 @@ stanli::ir::OpId clone_straight_op(
       vmap[v.v] = nv;
       return nv;
     }
-    throw std::runtime_error("stdlib-bcast: unresolved value %" +
+    throw std::runtime_error("stdlib-probe: unresolved value %" +
                              std::to_string(v.v));
   };
   const Op op = src.op(oi);
@@ -313,18 +316,15 @@ stanli::ir::OpId clone_straight_op(
   return noi;
 }
 
-int print_stdlib_bcast(const char* mir, const stanli::DataMap& data, int n_int,
-                       unsigned scalar_mask,
-                       const stanli::CompileOptions& options) {
+// The element of a stdlib density's terms (probe_element) with `scalar_mask`
+// the arguments that a vectorized call broadcasts: with no mask, the element
+// alone; otherwise the scalar arguments' work hoisted out of a loop over the
+// others, as a prologue and the element that reads it.
+int print_stdlib_bcast(const stanli::ir::Module& src, uint32_t plain_idx, int K,
+                       int n_int, unsigned scalar_mask) {
   using namespace stanli::ir;
   try {
-    const auto cm = stanli::compile_model(mir, data, 1, options);
-    if (!cm.program.program || !cm.program.program->module)
-      throw std::runtime_error("stdlib-bcast: no log_prob program");
-    const Module& src = *cm.program.program->module;
-    const uint32_t plain_idx = cm.program.program->plain_fn;
     const Function& fn0 = src.functions[plain_idx];
-    const int K = static_cast<int>(cm.program.slot_lens[0]);
 
     std::unordered_map<uint32_t, OpId> src_consts;
     collect_consts_rec(src, fn0.body, src_consts);
@@ -753,56 +753,37 @@ int print_stdlib_bcast(const char* mir, const stanli::DataMap& data, int n_int,
   }
 }
 
+// The scalar densities of runtime/stdlib (stdlib_mir.hpp: StdlibDensity),
+// for tools/stdlib_emit/gen_stdlib.py: a line per density with its
+// arguments, and lines for its checks, support, gates and term statements,
+// as bits of its arguments (or, for a statement, of its gates).
 int print_stdlib_table() {
-  static const char* const kChecks[] = {"First", "AfterEmpty", "AfterBoth"};
-  std::vector<std::string> listed;
-#define STANLI_PRINT_STDLIB(code, fn, n, tier)                              \
-  {                                                                         \
-    const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);          \
-    listed.push_back(#fn);                                                  \
-    if (r)                                                                  \
-      std::printf("family %s opcode=%s arity=%d checks=%s args=%s\n", #fn,  \
-                  #code, n, kChecks[(int)r->checks], r->names);             \
-    else                                                                    \
-      std::printf("family %s opcode=%s arity=%d no-args-row\n", #fn, #code, \
-                  n);                                                       \
+  static const char* const kOrder[] = {"First", "AfterEmpty", "AfterBoth"};
+  try {
+    for (const stanli::StdlibDensity* d : stanli::stdlib_densities()) {
+      const char* fn = d->f->name.c_str();
+      std::string args;
+      for (const std::string& a : d->f->arg_names)
+        args += (args.empty() ? "" : ",") + a;
+      std::printf(
+          "family %s opcode=%s n_int=%d no_propto=%d multiplicative=%d "
+          "order=%s propto=%u args=%s\n",
+          fn, stanli::opcode_name(d->opcode), d->n_int, (int)d->no_propto,
+          (int)d->multiplicative, kOrder[(int)d->order], d->propto_args,
+          args.c_str());
+      for (const stanli::StdlibDensity::Check& c : d->checks)
+        std::printf("check %s args=%u named=%d\n", fn, c.args, c.named);
+      if (d->support) std::printf("support %s args=%u\n", fn, d->support_args);
+      for (size_t g = 0; g < d->gates.size(); ++g)
+        std::printf("gate %s args=%u reads=%u\n", fn, d->gates[g],
+                    d->gate_reads[g]);
+      for (uint32_t st : d->statements)
+        std::printf("statement %s gates=%u\n", fn, st);
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
   }
-  STANLI_STDLIB_DENSITY_LIST(STANLI_PRINT_STDLIB)
-#undef STANLI_PRINT_STDLIB
-#define STANLI_PRINT_STDLIB_LPMF(code, fn, n_int, n_real, tier)                \
-  {                                                                            \
-    const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);             \
-    listed.push_back(#fn);                                                     \
-    if (r)                                                                     \
-      std::printf("family %s opcode=%s arity=%d n_int=%d checks=%s args=%s\n", \
-                  #fn, #code, (n_int) + (n_real), n_int,                       \
-                  kChecks[(int)r->checks], r->names);                          \
-    else                                                                       \
-      std::printf("family %s opcode=%s arity=%d n_int=%d no-args-row\n", #fn,  \
-                  #code, (n_int) + (n_real), n_int);                           \
-  }
-  STANLI_STDLIB_LPMF_LIST(STANLI_PRINT_STDLIB_LPMF)
-#undef STANLI_PRINT_STDLIB_LPMF
-#define STANLI_PRINT_STDLIB_CDF(code, fn, n)                                   \
-  {                                                                            \
-    const stanli::StdlibDensityArgs* r = stanli::stdlib_args(#fn);             \
-    listed.push_back(#fn);                                                     \
-    if (r)                                                                     \
-      std::printf(                                                             \
-          "family %s opcode=%s arity=%d no_propto=1 checks=%s args=%s\n", #fn, \
-          #code, n, kChecks[(int)r->checks], r->names);                        \
-    else                                                                       \
-      std::printf("family %s opcode=%s arity=%d no_propto=1 no-args-row\n",    \
-                  #fn, #code, n);                                              \
-  }
-  STANLI_STDLIB_CDF_LIST(STANLI_PRINT_STDLIB_CDF)
-#undef STANLI_PRINT_STDLIB_CDF
-  for (const stanli::StdlibDensityArgs& r : stanli::kStdlibDensityArgs)
-    if (std::find(listed.begin(), listed.end(), r.fn) == listed.end())
-      std::printf("unlisted %s\n", r.fn);
-  for (const stanli::StdlibCheckBoundFormat& r :
-       stanli::kStdlibCheckBoundFormats)
-    std::printf("bound %s check=%d format=ToString\n", r.fn, r.check);
   // Every opcode's number in this build, so that the generator can name an
   // opcode that a program holds only as a number (a table row's aux).
   for (uint16_t c = 1; c < stanli::OP_COUNT_; ++c)
@@ -810,9 +791,149 @@ int print_stdlib_table() {
   return 0;
 }
 
+// A program that runs one part of a stdlib density, for gen_stdlib.py to
+// print as C++: a log_prob function whose one parameter vector holds the
+// arguments in `params` (bits, in argument order), each an Extract. An int
+// argument is a real cast to int, as the kernel holds every argument as a
+// double. With `int_data`, the layout of a kernel's element: argument k is
+// element k of the parameter vector, or of a second, data parameter for an
+// int. The other arguments are 0.
+struct StdlibProbe {
+  std::shared_ptr<stanli::ir::Module> m =
+      std::make_shared<stanli::ir::Module>();
+  stanli::ir::Builder b{*m};
+  uint32_t fn = b.begin_function(stanli::ir::FunctionRole::LogProb);
+  stanli::ir::StdlibPartCall call;
+
+  StdlibProbe(const stanli::StdlibDensity& d, uint32_t params,
+              bool int_data = false) {
+    using namespace stanli::ir;
+    const int K = (int)d.f->arg_names.size();
+    const uint32_t ints = int_data ? (1u << d.n_int) - 1u : 0u;
+    int n = 0;
+    for (int k = 0; k < K; ++k) n += params >> k & 1u;
+    if (ints) n = K;
+    const ValueId p = b.param(Type::vec(n, Elem::F64), true, true);
+    const ValueId p_int =
+        ints ? b.param(Type::vec(d.n_int, Elem::F64), false, false) : ValueId{};
+    call.funs = d.funs;
+    int j = 0;
+    for (int k = 0; k < K; ++k) {
+      const bool is_int = k < d.n_int;
+      if (!((params >> k) & 1u)) {
+        call.args.push_back(is_int ? b.constant_i32(0) : b.constant(0.0));
+        continue;
+      }
+      ValueId x;
+      if ((ints >> k) & 1u) {
+        x = b.extract(p_int, {b.constant_i32(k)});
+        m->types[x.v].flags = kData;
+      } else {
+        x = b.extract(p, {b.constant_i32(ints ? k : j++)});
+      }
+      call.args.push_back(is_int ? b.cast(CastOp::ToI32, x) : x);
+      if (!is_int) call.autodiff |= 1u << k;
+    }
+  }
+
+  // The program after the passes that a model's log_prob runs.
+  std::string text() {
+    using namespace stanli::ir;
+    ModelPasses passes;
+    passes.cse_regroup = true;
+    run_model_pipeline(*m, fn, passes, false, false);
+    return module_program_text("log_prob", make_program(m, fn, true, false));
+  }
+};
+
+const stanli::StdlibDensity& density_named(const char* name) {
+  const stanli::StdlibDensity* d =
+      stanli::stdlib_density(std::string_view(name));
+  if (!d)
+    throw std::runtime_error(std::string(name) + " is not a stdlib density");
+  return *d;
+}
+
+// execution_manifest --stdlib-probe NAME check C | support |
+// element KEEP SCALARS: check C in a loop over its stanli_idx() from 0 to
+// 1000 and over each int argument that it reads from -10 to 1000, so that
+// no value is known; the support's outside as -inf or 0; the terms with the
+// gates in KEEP (bits of StdlibDensity::gates) included.
+int print_stdlib_probe(int argc, char** argv) {
+  using namespace stanli::ir;
+  g_messages = true;
+  try {
+    const stanli::StdlibDensity& d = density_named(argv[2]);
+    const std::string kind = argv[3];
+    const int K = (int)d.f->arg_names.size();
+    const uint32_t ints = (1u << d.n_int) - 1u;
+    if (kind == "check" && argc == 5) {
+      const stanli::StdlibDensity::Check& c = d.checks.at(std::stoul(argv[4]));
+      StdlibProbe pr(d, c.args & ~ints);
+      Builder& b = pr.b;
+      std::function<void(int)> loop = [&](int k) {
+        while (k < d.n_int && !((c.args >> k) & 1u)) ++k;
+        if (k >= d.n_int) {
+          lower_stdlib_part(b, pr.fn, c.fn, pr.call);
+          return;
+        }
+        b.for_loop(b.constant_i32(-10), b.constant_i32(1000), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     pr.call.args[(size_t)k] = iv;
+                     loop(k + 1);
+                     return std::vector<ValueId>{};
+                   });
+      };
+      b.for_loop(b.constant_i32(0), b.constant_i32(1000), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   pr.call.idx = iv;
+                   loop(0);
+                   return std::vector<ValueId>{};
+                 });
+      std::fputs(pr.text().c_str(), stdout);
+      return 0;
+    }
+    if (kind == "support" && argc == 4 && d.support) {
+      StdlibProbe pr(d, d.support_args);
+      Builder& b = pr.b;
+      ValueId out = lower_stdlib_part(b, pr.fn, *d.support, pr.call);
+      out = b.cmp(CmpOp::Ne, out, b.constant_i32(0));
+      b.target_add(
+          b.select(out, b.constant(-std::numeric_limits<double>::infinity()),
+                   b.constant(0.0)));
+      std::fputs(pr.text().c_str(), stdout);
+      return 0;
+    }
+    if (kind == "element" && argc == 6) {
+      const unsigned scalars = (unsigned)std::stoul(argv[5]);
+      StdlibProbe pr(d, (1u << K) - 1u, scalars == 0);
+      pr.call.gates = &d.gates;
+      pr.call.keep = (uint32_t)std::stoul(argv[4]);
+      pr.b.target_add(lower_stdlib_part(pr.b, pr.fn, d.terms, pr.call));
+      if (scalars == 0) {
+        std::fputs(pr.text().c_str(), stdout);
+        return 0;
+      }
+      ModelPasses passes;
+      passes.cse_regroup = true;
+      run_model_pipeline(*pr.m, pr.fn, passes, false, false);
+      return print_stdlib_bcast(*pr.m, pr.fn, K, d.n_int, scalars);
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+  }
+  std::fprintf(stderr,
+               "usage: execution_manifest --stdlib-probe NAME check C | "
+               "support | element KEEP SCALARS\n");
+  return 2;
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--stdlib-table")
     return print_stdlib_table();
+  if (argc >= 4 && std::string(argv[1]) == "--stdlib-probe")
+    return print_stdlib_probe(argc, argv);
   if (argc < 3) {
     std::fprintf(stderr,
                  "usage: execution_manifest model.mir data.json "
@@ -821,15 +942,6 @@ int main(int argc, char** argv) {
     return 2;
   }
   stanli::DataMap data = stanli::DataMap::from_json(slurp(argv[2]));
-  if (argc >= 6 && std::string(argv[3]) == "--stdlib-bcast") {
-    const int n_int = std::stoi(argv[4]);
-    const unsigned scalar_mask = static_cast<unsigned>(std::stoul(argv[5]));
-    stanli::CompileOptions options;
-    options.cse_regroup = true;
-    options.stdlib_emit_primitives = true;
-    return print_stdlib_bcast(slurp(argv[1]).c_str(), data, n_int, scalar_mask,
-                              options);
-  }
   if (argc >= 4 && std::string(argv[3]) == "--program") {
     stanli::CompileOptions options;
     for (int i = 4; i < argc; ++i) {
@@ -840,12 +952,10 @@ int main(int argc, char** argv) {
         options.cse_regroup = true;
       } else if (flag == "--adj-cells") {
         g_adj_cells = true;
-      } else if (flag == "--stdlib-primitives") {
-        options.stdlib_emit_primitives = true;
       } else {
         std::fprintf(stderr,
                      "execution_manifest --program accepts only --messages, "
-                     "--cse-regroup, --adj-cells, and --stdlib-primitives\n");
+                     "--cse-regroup and --adj-cells\n");
         return 2;
       }
     }

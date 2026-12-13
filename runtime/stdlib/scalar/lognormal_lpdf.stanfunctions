@@ -1,0 +1,20 @@
+// lognormal_lpdf(y | mu, sigma), after Stan Math's
+// prim/prob/lognormal_lpdf.hpp.
+real lognormal_lpdf(real y, real mu, real sigma) {
+  check_nonnegative("lognormal_lpdf", "Random variable", y);
+  check_finite("lognormal_lpdf", "Location parameter", mu);
+  check_positive_finite("lognormal_lpdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (!include_summand(y, mu, sigma)) return 0;
+  if (y == 0) return negative_infinity();
+  real lp = 0;
+  if (include_summand(y, mu, sigma)) {
+    // Stan Math adds -log(sqrt(2 pi)) whenever an argument is autodiff, even
+    // propto, which is exactly when this term is kept.
+    lp += -0.918938533204672741780329736405617639
+         - 0.5 * square((log(y) - mu) / sigma);
+  }
+  if (include_summand(sigma)) lp += -log(sigma);
+  if (include_summand(y)) lp += -log(y);
+  return lp;
+}

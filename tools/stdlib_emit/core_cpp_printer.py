@@ -96,13 +96,16 @@ def parse_core_program(text):
         k, rest = int(m.group(1)), m.group(2)
         t = re.match(r'text=(".*")$', rest)
         if t:
-            messages[k] = dict(error=0, integer=[], chunks=[json.loads(t.group(1))])
+            messages[k] = dict(error=0, integer=[], fixed6=[],
+                               chunks=[json.loads(t.group(1))])
         else:
-            t = re.match(r'error=(\d+) integer=([\d,]*) chunks=(\[.*\])$', rest)
+            t = re.match(r'error=(\d+) integer=([\d,]*) fixed6=([\d,]*) '
+                         r'chunks=(\[.*\])$', rest)
             messages[k] = dict(
                 error=int(t.group(1)),
                 integer=[int(i) for i in t.group(2).split(",") if i],
-                chunks=json.loads(t.group(3)))
+                fixed6=[int(i) for i in t.group(3).split(",") if i],
+                chunks=json.loads(t.group(4)))
     sites = {
         int(m.group(1)): dict(opc=m.group(2), variant=int(m.group(3)),
                               mask=int(m.group(4)), unit=int(m.group(5)),
@@ -491,8 +494,10 @@ class CoreCppPrinter:
                 msg = self.prog["messages"][op["aux"]]
                 chunks = ", ".join(json.dumps(c, ensure_ascii=True) for c in msg["chunks"])
                 ints = ", ".join("true" if i else "false" for i in msg["integer"])
+                f6 = ", ".join("true" if i else "false" for i in msg["fixed6"])
                 vals = ", ".join(self._v(i) for i in op["ins"])
-                L.append(f"{ind}reject(MessageError::{MSG_ERR[msg['error']]}, {{{chunks}}}, {{{ints}}}, {{{vals}}});")
+                L.append(f"{ind}reject_scalars(MessageError::{MSG_ERR[msg['error']]}, "
+                         f"{{{chunks}}}, {{{ints}}}, {{{f6}}}, {{{vals}}});")
             elif k == "AdjZero":
                 if op["law"] & 4:
                     L.append(f"{ind}if (ctx.any_oos) {{ *lp_out = -std::numeric_limits<double>::infinity(); return; }}")

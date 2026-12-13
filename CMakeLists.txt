@@ -570,7 +570,7 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_loop_tables.cpp
   runtime/src/stanlir_stdlib_inline.cpp
   runtime/src/stanlir_lower_mir.cpp
-  runtime/src/stdlib_matrix.cpp
+  runtime/src/stdlib_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
   runtime/src/stanlir_fuse_glm.cpp
@@ -1785,6 +1785,19 @@ if(STANLI_EMBED_OBJECT)
     set_tests_properties(test_custom_vjp_jit PROPERTIES ENVIRONMENT
                          "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
   endif()
+  # runtime/stdlib's @vjp functions (std_normal_lcdf, log_inv_logit_diff)
+  # against Stan Math and finite differences, on the interpreter, on the
+  # JIT and in MirInterp<var>.
+  stanli_add_test(test_stdlib_custom_vjp)
+  stanli_embed_stanc(test_stdlib_custom_vjp)
+  set_tests_properties(test_stdlib_custom_vjp PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
+  if(STANLI_ENABLE_JIT)
+    add_test(NAME test_stdlib_custom_vjp_jit COMMAND test_stdlib_custom_vjp
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_stdlib_custom_vjp_jit PROPERTIES ENVIRONMENT
+                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
+  endif()
 endif()
 # The parts of these two that check the environment switches themselves,
 # which only a build that reads the switches can run.
@@ -2325,13 +2338,13 @@ if(Python3_Interpreter_FOUND)
                            DIRECTORY)
     set_tests_properties(test_stdlib_generated PROPERTIES ENVIRONMENT
       "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
-    # The same for the matrix-argument densities (runtime/stdlib/matrix),
-    # whose portable MIR the build embeds as it is.
-    add_test(NAME test_stdlib_matrix_generated
+    # The same for the Stan functions of runtime/stdlib, whose portable MIR
+    # the build embeds as it is (runtime/stdlib/gen).
+    add_test(NAME test_stdlib_mir_generated
              COMMAND ${Python3_EXECUTABLE}
-                     tools/stdlib_emit/gen_stdlib_matrix.py --check
+                     tools/stdlib_emit/gen_stdlib_mir.py --check
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_stdlib_matrix_generated PROPERTIES ENVIRONMENT
+    set_tests_properties(test_stdlib_mir_generated PROPERTIES ENVIRONMENT
       "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
     if(STANLI_STAN_DENSITY_ORACLE)
       # The driver links what a stanli_add_test executable links. The
@@ -2476,10 +2489,11 @@ set(STANLI_SAN_PR_TESTS
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
   test_wa_parallel
-  # These two exist only with STANLI_EMBED_STANC (the second also needs the
+  # These exist only with STANLI_EMBED_STANC (the _jit ones also need the
   # JIT). The CI sanitizer jobs do not set it, so only a local sanitizer
   # build with the embedded stanc3 runs them.
-  test_custom_vjp test_custom_vjp_jit)
+  test_custom_vjp test_custom_vjp_jit
+  test_stdlib_custom_vjp test_stdlib_custom_vjp_jit)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY

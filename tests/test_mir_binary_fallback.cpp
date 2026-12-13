@@ -27,20 +27,30 @@ int failures = 0;
 template <typename T>
 using Val = typename MirInterp<T>::Value;
 
-Expr variable(std::string name) {
+// A variable of n reals: a real, or a vector of n. The types are the ones
+// stanc3 gives, which choose the overload of a runtime/stdlib function.
+Expr variable(std::string name, size_t n, bool is_int = false) {
   Expr e;
   e.kind = Expr::Var;
   e.name = std::move(name);
-  e.unsized = {0, stanli::mir::UnsizedLeaf::Real};
+  e.unsized =
+      n == 1
+          ? stanli::mir::UnsizedView{0, is_int ? stanli::mir::UnsizedLeaf::Int
+                                               : stanli::mir::UnsizedLeaf::Real}
+          : stanli::mir::UnsizedView{is_int ? uint8_t(1) : uint8_t(0),
+                                     is_int ? stanli::mir::UnsizedLeaf::Int
+                                            : stanli::mir::UnsizedLeaf::Vector};
   return e;
 }
 
-Expr call_expr(std::string name, std::vector<Expr> args) {
+Expr call_expr(std::string name, std::vector<Expr> args, size_t n) {
   Expr e;
   e.kind = Expr::FunApp;
   e.name = std::move(name);
   e.args = std::move(args);
-  e.unsized = {0, stanli::mir::UnsizedLeaf::Real};
+  e.unsized =
+      n == 1 ? stanli::mir::UnsizedView{0, stanli::mir::UnsizedLeaf::Real}
+             : stanli::mir::UnsizedView{0, stanli::mir::UnsizedLeaf::Vector};
   e.fn_lib = Expr::Lib::StanLib;
   return e;
 }
@@ -53,11 +63,16 @@ Stmt returning(Expr value) {
   return s;
 }
 
-FunDef binary_fun(const std::string& name) {
+// A function that returns name(a, b), for a of na values and b of nb (an
+// int array where `int_a` or `int_b` says so).
+FunDef binary_fun(const std::string& name, size_t na, size_t nb,
+                  bool int_a = false, bool int_b = false) {
   FunDef f;
   f.name = "binary_rhs";
   f.arg_names = {"a", "b"};
-  f.body = {returning(call_expr(name, {variable("a"), variable("b")}))};
+  f.body = {returning(
+      call_expr(name, {variable("a", na, int_a), variable("b", nb, int_b)},
+                std::max(na, nb)))};
   return f;
 }
 
@@ -109,7 +124,7 @@ void check_shape(const std::string& tag, const std::string& name,
   const int64_t n = std::max((int64_t)av.size(), (int64_t)bv.size());
   const auto ref =
       stanli::testutil::run_op_sum(opcode, n, {av, bv}, {true, true});
-  FunDef f = binary_fun(name);
+  FunDef f = binary_fun(name, av.size(), bv.size());
   const std::map<std::string, const FunDef*> defs{{f.name, &f}};
 
   {
@@ -157,7 +172,8 @@ void check_int_shape(const std::string& tag, const std::string& name,
       IntFirst
           ? stanli::testutil::run_op_sum(opcode, n, {idbl, rv}, {false, true})
           : stanli::testutil::run_op_sum(opcode, n, {rv, idbl}, {true, false});
-  FunDef f = binary_fun(name);
+  FunDef f = IntFirst ? binary_fun(name, iv.size(), rv.size(), true, false)
+                      : binary_fun(name, rv.size(), iv.size(), false, true);
   const std::map<std::string, const FunDef*> defs{{f.name, &f}};
 
   {

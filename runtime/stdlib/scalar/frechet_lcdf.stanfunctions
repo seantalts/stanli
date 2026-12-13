@@ -1,0 +1,11 @@
+// frechet_lcdf(y | alpha, sigma), after Stan Math's prim/prob/frechet_lcdf.hpp.
+real frechet_lcdf(real y, real alpha, real sigma) {
+  check_positive("frechet_lcdf", "Random variable", y);
+  check_positive_finite("frechet_lcdf", "Shape parameter", alpha);
+  check_positive_finite("frechet_lcdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  real y_inf = abs(y) == positive_infinity() ? 1.0 : 0.0;
+  real ys = y_inf != 0.0 ? 1.0 : y;
+  real neg_u = -exp(alpha * (log(sigma) - log(ys)));
+  return y_inf != 0.0 ? 0.0 : neg_u;
+}

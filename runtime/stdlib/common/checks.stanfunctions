@@ -1,0 +1,150 @@
+// Stan Math's argument checks, written once for every stdlib function.
+//
+// A check helper is a void function whose first parameters are strings: the
+// calling function's name and the argument's name. stanc --stdlib expands
+// each call in place and joins the strings into the message, so these
+// helpers leave no function and no runtime cost in the MIR. A message must
+// match Stan Math's word for word (tests/test_stdlib_matrix.cpp compares
+// them); reject() raises std::domain_error and fatal_error()
+// std::invalid_argument, as Stan Math's checks do.
+//
+// stanli_idx() is the 1-based element that a vectorized call checks, or 0
+// for a scalar argument; fixed6(x) prints x as std::to_string does (six
+// decimals), as Stan Math prints the bound of check_greater and
+// check_less_or_equal.
+
+void check_not_nan(string fn, string arg, real x) {
+  if (is_nan(x)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be not nan!");
+    reject(fn, ": ", arg, " is ", x, ", but must be not nan!");
+  }
+}
+
+void check_positive(string fn, string arg, real x) {
+  if (!(x > 0)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be positive!");
+    reject(fn, ": ", arg, " is ", x, ", but must be positive!");
+  }
+}
+
+void check_greater(string fn, string arg, real x, real low) {
+  if (!(x > low)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be greater than ", fixed6(low));
+    reject(fn, ": ", arg, " is ", x, ", but must be greater than ",
+           fixed6(low));
+  }
+}
+
+void check_finite(string fn, string arg, real x) {
+  if (is_inf(x) || is_nan(x)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be finite!");
+    reject(fn, ": ", arg, " is ", x, ", but must be finite!");
+  }
+}
+
+void check_positive_finite(string fn, string arg, real x) {
+  if (!(x > 0) || is_inf(x)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be positive finite!");
+    reject(fn, ": ", arg, " is ", x, ", but must be positive finite!");
+  }
+}
+
+void check_nonnegative(string fn, string arg, real x) {
+  if (!(x >= 0)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be nonnegative!");
+    reject(fn, ": ", arg, " is ", x, ", but must be nonnegative!");
+  }
+}
+
+// Stan Math words this check two ways: "nonnegative!" (check_nonnegative)
+// and ">= 0!" (the checks of the counts of an LPMF, and of y in
+// exponential_cdf and the other CDFs that take y >= 0).
+void check_greater_or_equal_zero(string fn, string arg, real x) {
+  if (!(x >= 0)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be >= 0!");
+    reject(fn, ": ", arg, " is ", x, ", but must be >= 0!");
+  }
+}
+
+// The same for a count. An int argument needs its own helper: stanc gives
+// an argument the type of the helper's parameter, which a message prints.
+void check_greater_or_equal_zero_int(string fn, string arg, int x) {
+  if (!(x >= 0)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be >= 0!");
+    reject(fn, ": ", arg, " is ", x, ", but must be >= 0!");
+  }
+}
+
+// The bounds print as the caller writes them: check_bounded(..., 0, 1)
+// prints [0, 1], as Stan Math prints integer bounds.
+void check_bounded(string fn, string arg, real x, real low, real high) {
+  if (!(x >= low && x <= high)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be in the interval [",
+             low, ", ", high, "]");
+    reject(fn, ": ", arg, " is ", x, ", but must be in the interval [",
+             low, ", ", high, "]");
+  }
+}
+
+// The same for an int argument.
+void check_bounded_int(string fn, string arg, int x, real low, real high) {
+  if (!(x >= low && x <= high)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be in the interval [",
+             low, ", ", high, "]");
+    reject(fn, ": ", arg, " is ", x, ", but must be in the interval [",
+             low, ", ", high, "]");
+  }
+}
+
+void check_greater_or_equal(string fn, string arg, real x, real low) {
+  if (!(x >= low)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be greater than or equal to ",
+             fixed6(low));
+    reject(fn, ": ", arg, " is ", x, ", but must be greater than or equal to ",
+             fixed6(low));
+  }
+}
+
+// check_greater_or_equal of an int argument and bound, which Stan Math
+// prints without decimals.
+void check_greater_or_equal_int(string fn, string arg, int x, int low) {
+  if (!(x >= low)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be greater than or equal to ",
+             low);
+    reject(fn, ": ", arg, " is ", x, ", but must be greater than or equal to ",
+             low);
+  }
+}
+
+void check_less(string fn, string arg, real x, real high) {
+  if (!(x < high)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be less than ", fixed6(high));
+    reject(fn, ": ", arg, " is ", x, ", but must be less than ", fixed6(high));
+  }
+}

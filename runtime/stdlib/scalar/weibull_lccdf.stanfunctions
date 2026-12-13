@@ -1,0 +1,12 @@
+// weibull_lccdf(y | alpha, sigma), after Stan Math's
+// prim/prob/weibull_lccdf.hpp.
+real weibull_lccdf(real y, real alpha, real sigma) {
+  check_greater_or_equal_zero("weibull_lccdf", "Random variable", y);
+  check_positive_finite("weibull_lccdf", "Shape parameter", alpha);
+  check_positive_finite("weibull_lccdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (is_inf(y)) return negative_infinity();
+  real ys = y == 0.0 ? 1.0 : y;
+  real neg_u = -exp(alpha * (log(ys) - log(sigma)));
+  return y == 0.0 ? 0.0 : neg_u;
+}

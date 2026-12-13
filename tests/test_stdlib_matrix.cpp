@@ -541,7 +541,51 @@ void wisharts() {
     MatD nan_w = spd(2);
     nan_w(1, 1) = kNaN;
     errors("W nan", family, {M(nan_w), R(5), M(spd(2))});
+    // check_symmetric reads only the entries off the diagonal and these
+    // densities have no check_finite: a non-finite diagonal entry reaches
+    // check_ldlt_factor (ldlt_d), in the matrix's first or last row.
+    for (double bad : {kInf, -kInf, kNaN})
+      for (int at : {0, 2}) {
+        MatD m = spd(3);
+        m(at, at) = bad;
+        const std::string what = std::string(bad > 0   ? "inf"
+                                             : bad < 0 ? "-inf"
+                                                       : "nan") +
+                                 " diagonal " + std::to_string(at);
+        errors("W " + what, family, {M(m), R(5), M(spd(3))});
+        errors("S " + what, family, {M(spd(3)), R(5), M(m)});
+      }
     errors("empty", family, {M(MatD(0, 0)), R(5), M(MatD(0, 0))});
+    // Every way that the two matrices' shapes can disagree. Stan Math
+    // checks that the row counts match first. wishart_lpdf then checks nu,
+    // W square and S square; inv_wishart_lpdf checks W square, S square and
+    // then nu. The messages differ, so a case that fails two checks pins
+    // the order: W 2x3 with S 3x3 fails the size check and W's square check.
+    struct Shapes {
+      int wr, wc, sr, sc;
+    };
+    for (const Shapes c :
+         {Shapes{3, 3, 2, 2}, Shapes{2, 2, 3, 3}, Shapes{2, 3, 2, 2},
+          Shapes{3, 2, 3, 3}, Shapes{2, 2, 2, 3}, Shapes{3, 3, 3, 2},
+          Shapes{2, 3, 3, 3}, Shapes{3, 3, 2, 3}, Shapes{2, 3, 2, 3}}) {
+      const auto mat = [](int r, int c) {
+        return r == c ? spd(r) : rect(r, c);
+      };
+      shape_errors("W " + std::to_string(c.wr) + "x" + std::to_string(c.wc) +
+                       " S " + std::to_string(c.sr) + "x" +
+                       std::to_string(c.sc),
+                   family, {M(mat(c.wr, c.wc)), R(5), M(mat(c.sr, c.sc))});
+    }
+    // A nu at or below k - 1 together with a shape error. With a size
+    // mismatch both families report the sizes. With matching row counts
+    // but a W that is not square, wishart_lpdf reports nu and
+    // inv_wishart_lpdf reports W's shape.
+    shape_errors("nu small size mismatch", family,
+                 {M(spd(2)), R(0.5), M(spd(3))});
+    shape_errors("nu small W not square", family,
+                 {M(rect(2, 3)), R(0.5), M(spd(2))});
+    shape_errors("nu small S not square", family,
+                 {M(spd(2)), R(0.5), M(rect(2, 3))});
   }
   for (int family : {kWishartChol, kInvWishartChol}) {
     for (int k : {1, 2, 3, 4})
@@ -606,6 +650,9 @@ void lkjs() {
     errors("eta nan", family, {M(good), R(kNaN)});
     errors("empty", family, {M(MatD(0, 0)), R(2)});
     shape_errors("not square", family, {M(rect(2, 3)), R(2)});
+    shape_errors("3x2", family, {M(rect(3, 2)), R(2)});
+    shape_errors("0x2", family, {M(rect(0, 2)), R(2)});
+    shape_errors("2x0", family, {M(rect(2, 0)), R(2)});
   }
   MatD c = corr(3);
   c(1, 1) = 1.5;
@@ -663,6 +710,25 @@ void multi_gps() {
     errors("w inf", family, {M(rect(2, 3)), M(s3), V(w)});
     errors("no rows", family, {M(MatD(0, 3)), M(s3), V(VecD(0))});
     errors("empty", family, {M(MatD(2, 0)), M(MatD(0, 0)), V(positive(2))});
+    // y's columns against Sigma, Sigma not square, and y's rows against w.
+    const auto sig = [&](int r, int c) {
+      if (r != c) return rect(r, c);
+      return family == kMultiGp ? spd(r) : chol(spd(r));
+    };
+    struct Shapes {
+      int yr, yc, sr, sc, wn;
+    };
+    for (const Shapes c :
+         {Shapes{2, 3, 2, 2, 2}, Shapes{2, 2, 3, 3, 2}, Shapes{2, 3, 3, 2, 2},
+          Shapes{2, 3, 3, 4, 2}, Shapes{3, 2, 2, 2, 2}, Shapes{2, 2, 2, 2, 3},
+          Shapes{2, 0, 0, 0, 2}})
+      shape_errors(
+          "y " + std::to_string(c.yr) + "x" + std::to_string(c.yc) + " Sigma " +
+              std::to_string(c.sr) + "x" + std::to_string(c.sc) + " w " +
+              std::to_string(c.wn),
+          family, {M(rect(c.yr, c.yc)), M(sig(c.sr, c.sc)), V(positive(c.wn))});
+    // No rows: a value, 0.
+    every_mask("y 0x2", family, {M(rect(0, 2)), M(sig(2, 2)), V(VecD(0))});
   }
   MatD asym = spd(3);
   asym(0, 1) += 0.5;
@@ -689,7 +755,7 @@ void multi_gps() {
 
 // A user function's fatal_error() in an argument of a stdlib density stays
 // a FatalError in both engines: only the density's own fatal_error() is
-// std::invalid_argument (stdlib_matrix.hpp).
+// std::invalid_argument (stdlib_mir.hpp).
 void user_fatal_error() {
   const std::string mir = slurp("tests/fixtures/stdlib_matrix_fatal_error.mir");
   const auto run = [&](const char* what, double l11, double eta,

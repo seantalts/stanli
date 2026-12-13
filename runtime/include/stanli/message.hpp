@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -55,6 +56,9 @@ struct MessageShape {
   bool matrix_leaf = false;
   bool column_major = false;
   bool integer = false;
+  // Printed as std::to_string prints it, with six decimals: a stdlib
+  // function's fixed6(x), as Stan Math prints the bound of check_greater.
+  bool fixed6 = false;
 };
 
 // A printed array of tuples whose leaves are separate values: `depth` array
@@ -129,7 +133,9 @@ std::string render_message(const MessageSpec& spec, std::size_t value_count,
     std::copy(prefix.begin(), prefix.end(), index.begin());
     const auto scalar = [&] {
       const double x = value(k, message_offset(s, index));
-      if (s.integer)
+      if (s.fixed6)
+        out << std::to_string(x);
+      else if (s.integer)
         out << static_cast<int64_t>(x);
       else
         out << x;
@@ -200,6 +206,32 @@ std::string render_message(const MessageSpec& spec, std::size_t value_count,
 // print writes one line to the configured sink; reject terminates evaluation
 // with the exception class samplers already recognize as a rejected proposal.
 void execute_message(MessageAction action, const std::string& message);
+
+// A reject() of scalar operands in C++ that tools/stdlib_emit prints from a
+// stdlib function: its message rendered as the interpreter renders it (an
+// operand flagged fixed6 with six decimals), thrown as the interpreter
+// throws it.
+[[noreturn]] inline void reject_scalars(
+    MessageError error, std::initializer_list<const char*> chunks,
+    std::initializer_list<bool> integer, std::initializer_list<bool> fixed6,
+    std::initializer_list<double> values) {
+  MessageSpec spec;
+  spec.error = error;
+  for (const char* c : chunks) spec.chunks.emplace_back(c);
+  for (bool i : integer) {
+    spec.shapes.emplace_back();
+    spec.shapes.back().integer = i;
+  }
+  size_t k = 0;
+  for (bool f : fixed6) spec.shapes[k++].fixed6 = f;
+  const std::vector<double> v(values);
+  throw_message(error, render_message(
+                           spec, v.size(),
+                           [&](size_t j) -> const MessageShape& {
+                             return spec.shapes[j];
+                           },
+                           [&](size_t j, int64_t) { return v[j]; }));
+}
 
 }  // namespace stanli
 

@@ -1,0 +1,9 @@
+// cauchy_cdf(y | mu, sigma), after Stan Math's prim/prob/cauchy_cdf.hpp.
+real cauchy_cdf(real y, real mu, real sigma) {
+  check_not_nan("cauchy_cdf", "Random variable", y);
+  check_finite("cauchy_cdf", "Location parameter", mu);
+  check_positive_finite("cauchy_cdf", "Scale parameter", sigma);
+  if (any_empty()) return 1;
+  real z = (y - mu) / sigma;
+  return atan2(1.0, -z) * 0.318309886183790671537767526745028724;
+}

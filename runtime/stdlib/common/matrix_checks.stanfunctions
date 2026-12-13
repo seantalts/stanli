@@ -1,0 +1,127 @@
+// Stan Math's checks of matrix and vector arguments, written once for the
+// stdlib's matrix functions. checks.stanfunctions describes check helpers;
+// a program includes this file when it calls one of these.
+
+// The scans below run to the end rather than return from inside a loop:
+// with an early return the lowering copies the loop body once per entry
+// (kronecker_gp, a 30 x 30 factor: 13,435 ops instead of 881).
+
+// The first entry above the diagonal of y that is not zero, in the order of
+// Stan Math's check_lower_triangular (column by column), or {0, 0}.
+array[] int upper_nonzero(matrix y) {
+  array[2] int at = {0, 0};
+  for (n in 2:cols(y)) {
+    for (m in 1:min(n - 1, rows(y))) {
+      if (at[1] == 0 && y[m, n] != 0) at = {m, n};
+    }
+  }
+  return at;
+}
+
+// The first i with !(x[i] > 0), or 0 (check_positive).
+int first_nonpositive(vector x) {
+  int at = 0;
+  for (i in 1:rows(x)) {
+    if (at == 0 && !(x[i] > 0)) at = i;
+  }
+  return at;
+}
+
+// The first m < n, row by row, with !(|y[m, n] - y[n, m]| <= 1e-8), or
+// {0, 0} (check_symmetric with Stan Math's CONSTRAINT_TOLERANCE). The sum
+// of the absolute differences is at least each of them, and NaN when one is,
+// so it tells whether the scan can find anything.
+array[] int asymmetric(matrix y) {
+  int k = rows(y);
+  array[2] int at = {0, 0};
+  if (sum(abs(y - y')) <= 1e-8) return at;
+  for (m in 1:k) {
+    for (n in (m + 1):k) {
+      if (at[1] == 0 && !(abs(y[m, n] - y[n, m]) <= 1e-8)) at = {m, n};
+    }
+  }
+  return at;
+}
+
+void check_square(string fn, string arg, matrix y) {
+  if (rows(y) != cols(y))
+    fatal_error(fn, ": Expecting a square matrix; rows of ", arg, " (",
+                rows(y), ") and columns of ", arg, " (", cols(y),
+                ") must match in size");
+}
+
+// Every element, row by row (check_finite of a matrix).
+void check_finite_rows(string fn, string arg, matrix y) {
+  for (i in 1:rows(y)) {
+    for (j in 1:cols(y)) {
+      if (is_inf(y[i, j]) || is_nan(y[i, j]))
+        reject(fn, ": ", arg, "[", i, ", ", j, "] is ", y[i, j],
+               ", but must be finite!");
+    }
+  }
+}
+
+void check_positive_finite_vector(string fn, string arg, vector x) {
+  for (i in 1:rows(x)) {
+    if (!(x[i] > 0 && !is_inf(x[i])))
+      reject(fn, ": ", arg, "[", i, "] is ", x[i],
+             ", but must be positive finite!");
+  }
+}
+
+// check_cholesky_factor: no more columns than rows, at least one column,
+// lower triangular, and a positive diagonal.
+void check_cholesky_factor(string fn, string arg, matrix y) {
+  if (!(cols(y) <= rows(y)))
+    reject(fn, ": columns and rows of Cholesky factor is ", cols(y),
+           ", but must be less than or equal to ", fixed6(rows(y)));
+  if (cols(y) == 0)
+    reject(fn, ": columns of Cholesky factor is 0, but must be positive!");
+  {
+    array[2] int at = upper_nonzero(y);
+    if (at[1] > 0)
+      reject(fn, ": ", arg, " is not lower triangular; ", arg, "[", at[1],
+             ",", at[2], "]=", y[at[1], at[2]]);
+    at[1] = first_nonpositive(diagonal(y));
+    if (at[1] > 0)
+      reject(fn, ": ", arg, "[", at[1], "] is ", y[at[1], at[1]],
+             ", but must be positive!");
+  }
+}
+
+// check_symmetric of a square matrix.
+void check_symmetric(string fn, string arg, matrix y) {
+  array[2] int at = asymmetric(y);
+  if (at[1] > 0)
+    reject(fn, ": ", arg, " is not symmetric. ", arg, "[", at[1], ",",
+           at[2], "] = ", y[at[1], at[2]], ", but ", arg, "[", at[2], ",",
+           at[1], "] = ", y[at[2], at[1]]);
+}
+
+// check_ldlt_factor of make_ldlt_factor(y): Eigen's pivoted LDLT of y must
+// have a positive D (ldlt_d), and the message names D's last element.
+void check_ldlt_factor(string fn, string arg, matrix y) {
+  vector[rows(y)] d = ldlt_d(y);
+  if (first_nonpositive(d) > 0)
+    reject(fn, ": ", arg,
+           " is not positive definite.  last conditional variance is ",
+           d[rows(d)], ".");
+}
+
+// check_corr_matrix: square, a unit diagonal, then check_pos_definite,
+// whose NaN check and 1 x 1 test cannot fail once the diagonal is near 1
+// and y is symmetric.
+void check_corr_matrix(string fn, string arg, matrix y) {
+  int k = rows(y);
+  check_square(fn, arg, y);
+  for (i in 1:k) {
+    if (!(abs(y[i, i] - 1.0) <= 1e-8))
+      reject(fn, ": ", arg, " is not a valid correlation matrix. ", arg, "(",
+             i, ",", i, ") is ", y[i, i], ", but should be near 1.0");
+  }
+  if (k > 0) {
+    check_symmetric(fn, arg, y);
+    if (first_nonpositive(ldlt_d(y)) > 0)
+      reject(fn, ": ", arg, " is not positive definite.");
+  }
+}

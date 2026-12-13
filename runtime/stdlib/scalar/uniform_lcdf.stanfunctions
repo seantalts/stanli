@@ -1,0 +1,12 @@
+// uniform_lcdf(y | alpha, beta), after Stan Math's prim/prob/uniform_lcdf.hpp.
+real uniform_lcdf(real y, real alpha, real beta) {
+  check_not_nan("uniform_lcdf", "Random variable", y);
+  check_finite("uniform_lcdf", "Lower bound parameter", alpha);
+  check_finite("uniform_lcdf", "Upper bound parameter", beta);
+  check_greater("uniform_lcdf", "Upper bound parameter", beta, alpha);
+  if (any_empty()) return 0;
+  if (y <= alpha) return negative_infinity();
+  real yc = y > beta ? beta : y;
+  real lp = log(yc - alpha) - log(beta - alpha);
+  return y > beta ? 0.0 : lp;
+}

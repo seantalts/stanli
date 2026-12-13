@@ -1,0 +1,10 @@
+// cauchy_lcdf(y | mu, sigma), after Stan Math's prim/prob/cauchy_lcdf.hpp.
+real cauchy_lcdf(real y, real mu, real sigma) {
+  check_not_nan("cauchy_lcdf", "Random variable", y);
+  check_finite("cauchy_lcdf", "Location parameter", mu);
+  check_positive_finite("cauchy_lcdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (y == negative_infinity()) return negative_infinity();
+  real z = (y - mu) / sigma;
+  return log(atan2(1.0, -z) * 0.318309886183790671537767526745028724);
+}

@@ -1,0 +1,6 @@
+// std_normal_lccdf(y), after Stan Math's prim/prob/std_normal_lccdf.hpp.
+real std_normal_lccdf(real y) {
+  check_not_nan("std_normal_lccdf", "Random variable", -y);
+  if (any_empty()) return 0;
+  return std_normal_lcdf_scaled((-y) * 0.707106781186547524400844362104849039);
+}

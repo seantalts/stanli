@@ -37,7 +37,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/kernel_call.hpp>
-#include <stanli/stdlib_matrix.hpp>
+#include <stanli/stdlib_mir.hpp>
 #include <stanli/structured_check.hpp>
 
 #include <stan/math.hpp>
@@ -104,6 +104,10 @@ struct MirHooks {
 
 template <typename T>
 class MirInterp {
+  // A var interpreter runs a @vjp function's primal and pullback on doubles.
+  template <typename U>
+  friend class MirInterp;
+
  public:
   using Value = typename MirValFor<T>::type;
 
@@ -708,9 +712,19 @@ class MirInterp {
           std::vector<Value> values;
           std::vector<MessageShape> shapes;
           const MessageSpec spec = lower_message_arguments(
-              st.fn_args, st.print_layout, [&](const mir::Expr& argument) {
+              st.fn_args, st.print_layout,
+              [&](const mir::Expr& message_argument) {
+                // A stdlib message prints fixed6(x) as std::to_string(x).
+                const bool fixed6 =
+                    stdlib_ && message_argument.kind == mir::Expr::FunApp &&
+                    message_argument.fn_lib == mir::Expr::Lib::StanLib &&
+                    message_argument.name == "fixed6" &&
+                    message_argument.args.size() == 1;
+                const mir::Expr& argument =
+                    fixed6 ? message_argument.args[0] : message_argument;
                 values.push_back(eval(argument));
                 MessageShape shape;
+                shape.fixed6 = fixed6;
                 shape.column_major = true;
                 shape.integer = message_integer(argument);
                 if (!message_scalar(argument))
@@ -981,12 +995,6 @@ class MirInterp {
       result.r = {T(0.0)};
       return result;
     }
-    if (const StdlibMatrixFamily* family = stdlib_matrix_family(e.name)) {
-      if (spec.integer_args != 0 || plan.data_term)
-        fail(e.name + ": a stdlib density with integer arguments", e.raw);
-      return stdlib_density_eval(e, *family, values, plan_arguments, propto(e));
-    }
-
     std::vector<std::vector<T>> inputs;
     inputs.reserve(e.args.size() - (size_t)spec.integer_args);
     for (size_t k = (size_t)spec.integer_args; k < e.args.size(); ++k) {
@@ -1011,53 +1019,265 @@ class MirInterp {
     return result;
   }
 
-  // A density of runtime/stdlib/matrix, as Lowerer::stdlib_density lowers
-  // it: the family's check, then the sum of the terms that propto keeps
-  // given which arguments are autodiff.
-  Value stdlib_density_eval(const mir::Expr& e,
-                            const StdlibMatrixFamily& family,
-                            const std::vector<Value>& values,
-                            const std::vector<DensityCallArgument>& arguments,
-                            bool propto) {
+  // A call of a Stan function that runtime/stdlib defines, as
+  // Lowerer::stdlib_call lowers it; nothing for any other call.
+  std::optional<Value> stdlib_call(const mir::Expr& e) {
     std::vector<mir::UnsizedView> views;
+    for (const mir::Expr& a : e.args) views.push_back(a.unsized);
+    bool elementwise = false;
+    const mir::FunDef* f = stdlib_overload(e.name, views, &elementwise);
+    if (f == nullptr) return std::nullopt;
+    if (e.args.size() != f->arg_names.size())
+      fail(e.name + " arity mismatch", e.raw);
+    std::vector<Value> values;
     std::vector<bool> types;
-    uint32_t active = 0;
+    bool any_empty = false;
+    // For an elementwise call, the containers' shape, which the result
+    // takes.
+    std::optional<std::vector<int64_t>> shape;
+    std::optional<size_t> count;
     for (size_t k = 0; k < e.args.size(); ++k) {
-      views.push_back(e.args[k].unsized);
-      types.push_back(arguments[k].active);
-      if (arguments[k].active) active |= 1u << k;
+      Value v = eval(e.args[k]);
+      const mir::UnsizedView& view = e.args[k].unsized;
+      if (view.depth > 0 || (view.leaf != mir::UnsizedLeaf::Int &&
+                             view.leaf != mir::UnsizedLeaf::Real)) {
+        const size_t n = v.is_int ? v.i.size() : v.r.size();
+        any_empty = any_empty || n == 0;
+        if (elementwise) {
+          // Containers of different extents: Stan Math's size check
+          // rejects the call (stdlib_overload).
+          if (shape && (*shape != v.dims || *count != n)) return std::nullopt;
+          if (!shape) shape = v.dims, count = n;
+          v.dims = {(int64_t)n};
+        }
+      }
+      if (v.is_int && f->arg_views[k].leaf != mir::UnsizedLeaf::Int) {
+        v.r.clear();
+        for (int x : v.i) v.r.push_back(T((double)x));
+        v.i.clear();
+        v.is_int = false;
+      }
+      types.push_back(autodiff(e.args[k]));
+      values.push_back(std::move(v));
     }
-    const auto run = [&](const std::vector<const mir::FunDef*>& overloads) {
-      const mir::FunDef* f = stdlib_matrix_overload(overloads, views);
-      if (f == nullptr)
-        fail(e.name + ": no stdlib function takes these argument types", e.raw);
-      // The family's functions call each other, not the model's.
-      MirInterp sub(*family.funs, where_, hooks_);
-      sub.native_extrema_ = native_extrema_;
-      sub.udf_depth_ = udf_depth_ + 1;
-      sub.propto_ctx_ = false;
-      sub.model_types_ = model_types_;
-      sub.stdlib_ = true;
-      sub.bind_argument_types(*f, &types);
-      for (size_t i = 0; i < values.size(); ++i)
-        sub.env_[f->arg_names[i]] = values[i];
-      if (sub.exec_all(f->body) == Flow::Return)
-        return std::move(sub.returned_);
-      return Value{};
+    // The stdlib's functions call each other, not the model's.
+    MirInterp sub(stdlib_functions(e.name), where_, hooks_);
+    sub.native_extrema_ = native_extrema_;
+    sub.udf_depth_ = udf_depth_ + 1;
+    sub.propto_ctx_ = propto(e);
+    sub.refuse_propto_ = refuse_propto_;
+    sub.model_types_ = model_types_;
+    sub.stdlib_ = true;
+    sub.stdlib_any_empty_ = any_empty;
+    std::vector<Value> out = sub.invoke(*f, std::move(values), types);
+    if (out.size() != 1) fail(e.name + " returned no value", e.raw);
+    if (shape) out[0].dims = *shape;
+    return std::move(out[0]);
+  }
+
+  // A stdlib intrinsic, called inside a stdlib function.
+  Value stdlib_intrinsic_eval(const mir::Expr& e) {
+    Value r;
+    const auto integer = [&](bool b) {
+      r.is_int = true;
+      r.i = {b ? 1 : 0};
+      r.r = {T(b ? 1.0 : 0.0)};
+      return r;
     };
-    if (!family.check.empty()) run(family.check);
-    Value result;
-    for (const StdlibMatrixFamily::Term& term : family.terms) {
-      if (propto && (term.gate & active) == 0) continue;
-      const Value value = run(term.overloads);
-      if (value.r.size() != 1) fail(e.name + ": a term returned no real");
-      if (result.r.empty())
-        result.r = value.r;
-      else
-        result.r[0] = result.r[0] + value.r[0];
+    if (e.name == "include_summand") {
+      // Stan Math's include_summand<propto, T...>.
+      bool keep = !propto_ctx_;
+      for (const mir::Expr& a : e.args) keep = keep || autodiff(a);
+      return integer(keep);
     }
-    if (result.r.empty()) result.r = {T(0.0)};
-    return result;
+    if (e.name == "any_empty") return integer(stdlib_any_empty_);
+    // Nothing here vectorizes a check yet: every argument is a scalar.
+    if (e.name == "stanli_idx") return integer(false);
+    // fixed6 formats its argument in a message; elsewhere it is the value.
+    if (e.name == "fixed6" && e.args.size() == 1) {
+      Value v = eval(e.args[0]);
+      if (v.is_int) {
+        v.r = {T((double)v.i.at(0))};
+        v.i.clear();
+        v.is_int = false;
+      }
+      return v;
+    }
+    if (e.name == "ldlt_d" && e.args.size() == 1) {
+      const Value a = eval(e.args[0]);
+      if (a.dims.size() != 2 || a.dims[0] != a.dims[1])
+        fail("ldlt_d of a matrix that is not square", e.raw);
+      const int64_t n = a.dims[0];
+      Eigen::MatrixXd m(n, n);
+      for (int64_t k = 0; k < n * n; ++k) m.data()[k] = val(a.r.at(k));
+      const Eigen::VectorXd d = stdlib_ldlt_d(m);
+      r.dims = {n};
+      for (int64_t k = 0; k < n; ++k) r.r.push_back(T(d[k]));
+      return r;
+    }
+    fail("stdlib intrinsic " + e.name, e.raw);
+  }
+
+  // f's results for these arguments (`types`: which are autodiff), in this
+  // scope: through its pullback where vjp_eval applies, otherwise by
+  // running its body.
+  std::vector<Value> invoke(const mir::FunDef& f, std::vector<Value> values,
+                            const std::vector<bool>& types) {
+    if (std::optional<std::vector<Value>> out =
+            vjp_eval(f, values, types, propto_ctx_))
+      return std::move(*out);
+    bind_argument_types(f, &types);
+    for (size_t i = 0; i < values.size(); ++i)
+      env_[f.arg_names[i]] = std::move(values[i]);
+    const Flow flow = exec_all(f.body);
+    if (f.results.size() > 1) {
+      if (flow != Flow::Return || returned_values_.size() != f.results.size())
+        fail(f.name + " returned no values");
+      return std::move(returned_values_);
+    }
+    if (flow != Flow::Return) fail(f.name + " returned no value");
+    return {std::move(returned_)};
+  }
+
+  // A call of f, which has @vjp(g), on var arguments of which one that
+  // takes an adjoint is autodiff: f's body on the arguments' values, its
+  // results as new vars, and one callback in the reverse pass that runs g
+  // on the values, the results and their adjoints, and adds what g returns
+  // to the arguments' adjoints. Nothing differentiates f's body, as in the
+  // lowering's CustomVjp. Nothing for any other call or scalar type.
+  std::optional<std::vector<Value>> vjp_eval(const mir::FunDef& f,
+                                             const std::vector<Value>& values,
+                                             const std::vector<bool>& types,
+                                             bool propto) {
+    if constexpr (!std::is_same_v<T, stan::math::var>) {
+      return std::nullopt;
+    } else {
+      const std::string* g_name = f.vjp_fn();
+      if (g_name == nullptr || f.results.empty()) return std::nullopt;
+      // stanc3's rule: the arguments that are neither data nor integers
+      // take an adjoint, and g returns one per such argument, in order.
+      std::vector<size_t> diff;
+      bool any = false;
+      for (size_t k = 0; k < f.arg_views.size(); ++k) {
+        if (f.arg_data_only[k] || f.arg_views[k].leaf == mir::UnsizedLeaf::Int)
+          continue;
+        diff.push_back(k);
+        any = any || (types[k] && !values[k].is_int);
+      }
+      if (!any) return std::nullopt;
+      std::vector<mir::UnsizedView> g_views = f.arg_views;
+      g_views.insert(g_views.end(), f.results.begin(), f.results.end());
+      g_views.insert(g_views.end(), f.results.begin(), f.results.end());
+      const mir::FunDef* g = nullptr;
+      for (const auto& [key, def] : funs_) {
+        if (def->name != *g_name || def->arg_views.size() != g_views.size())
+          continue;
+        bool same = true;
+        for (size_t k = 0; same && k < g_views.size(); ++k)
+          same = def->arg_views[k].depth == g_views[k].depth &&
+                 def->arg_views[k].leaf == g_views[k].leaf;
+        if (same) g = def;
+      }
+      if (g == nullptr || g->results.size() != diff.size())
+        fail(f.name + ": no definition of its @vjp function " + *g_name +
+             " takes these argument types");
+      const auto entry = [](const Value& v) {
+        DataMap::Entry d;
+        d.is_int = v.is_int;
+        d.i = v.i;
+        d.dims = v.dims;
+        for (const T& x : v.r) d.r.push_back(val(x));
+        return d;
+      };
+      std::vector<DataMap::Entry> x;
+      for (const Value& v : values) x.push_back(entry(v));
+      MirInterp<double> primal(funs_, where_);
+      primal.native_extrema_ = native_extrema_;
+      primal.udf_depth_ = udf_depth_ + 1;
+      primal.propto_ctx_ = propto;
+      // include_summand in f's body sees the actual argument types.
+      primal.model_types_ = true;
+      primal.stdlib_ = stdlib_;
+      primal.stdlib_any_empty_ = stdlib_any_empty_;
+      const std::vector<DataMap::Entry> y = primal.invoke(f, x, types);
+      // What the callback keeps lives in the arena, which recover_memory
+      // frees: each value of g's arguments x... and y... in order, then per
+      // argument whether it is an int, its value count, its rank and its
+      // extents.
+      stan::arena_t<std::vector<double>> data;
+      stan::arena_t<std::vector<int64_t>> meta;
+      const auto pack = [&](const DataMap::Entry& d) {
+        meta.push_back(d.is_int ? 1 : 0);
+        if (d.is_int) {
+          meta.push_back((int64_t)d.i.size());
+          for (int v : d.i) data.push_back(v);
+        } else {
+          meta.push_back((int64_t)d.r.size());
+          data.insert(data.end(), d.r.begin(), d.r.end());
+        }
+        meta.push_back((int64_t)d.dims.size());
+        meta.insert(meta.end(), d.dims.begin(), d.dims.end());
+      };
+      for (const DataMap::Entry& d : x) pack(d);
+      for (const DataMap::Entry& d : y) pack(d);
+      // The adjoints that g's results go to, one per value of each
+      // argument that takes one; null where the argument is not autodiff.
+      stan::arena_t<std::vector<stan::math::vari*>> xs;
+      for (size_t k : diff)
+        for (size_t i = 0; i < x[k].r.size() || i < x[k].i.size(); ++i)
+          xs.push_back(types[k] && !values[k].is_int ? values[k].r[i].vi_
+                                                     : nullptr);
+      std::vector<Value> out;
+      stan::arena_t<std::vector<stan::math::vari*>> ys;
+      for (const DataMap::Entry& d : y) {
+        Value o;
+        o.dims = d.dims;
+        for (double v : d.r) {
+          o.r.push_back(stan::math::var(v));
+          ys.push_back(o.r.back().vi_);
+        }
+        out.push_back(std::move(o));
+      }
+      const std::map<std::string, const mir::FunDef*>* funs = &funs_;
+      const bool stdlib = stdlib_;
+      const size_t n_args = x.size();
+      stan::math::reverse_pass_callback([g, funs, stdlib, n_args, data, meta,
+                                         xs, ys]() {
+        std::vector<DataMap::Entry> args;
+        size_t at = 0, m = 0;
+        while (m < meta.size()) {
+          DataMap::Entry d;
+          d.is_int = meta[m++] != 0;
+          const int64_t n = meta[m++];
+          for (int64_t i = 0; i < n; ++i, ++at) {
+            d.r.push_back(data[at]);
+            if (d.is_int) d.i.push_back((int)data[at]);
+          }
+          const int64_t rank = meta[m++];
+          for (int64_t i = 0; i < rank; ++i) d.dims.push_back(meta[m++]);
+          args.push_back(std::move(d));
+        }
+        // dy: each result's shape, with its adjoints.
+        size_t next = 0;
+        const size_t n_results = args.size() - n_args;
+        for (size_t j = 0; j < n_results; ++j) {
+          DataMap::Entry dy = args[n_args + j];
+          for (double& v : dy.r) v = ys[next++]->adj_;
+          args.push_back(std::move(dy));
+        }
+        MirInterp<double> pullback(*funs, "@vjp pullback");
+        pullback.stdlib_ = stdlib;
+        const std::vector<DataMap::Entry> dx = pullback.invoke(
+            *g, std::move(args), std::vector<bool>(g->arg_names.size(), false));
+        size_t k = 0;
+        for (const DataMap::Entry& d : dx)
+          for (double v : d.r) {
+            if (k < xs.size() && xs[k] != nullptr) xs[k]->adj_ += v;
+            ++k;
+          }
+      });
+      return out;
+    }
   }
 
   Value wiener_packed_eval(const mir::Expr& e, const WienerForm& form) {
@@ -1686,9 +1906,12 @@ class MirInterp {
   bool propto_ctx_ = true;
   bool refuse_propto_ = false;
   bool model_types_ = false;
-  // Inside a runtime/stdlib/matrix function: fatal_error() there is Stan
-  // Math's std::invalid_argument (stdlib_matrix.hpp).
+  // Inside a runtime/stdlib function: fatal_error() there is Stan Math's
+  // std::invalid_argument (stdlib_mir.hpp), and the stdlib intrinsics are
+  // defined.
   bool stdlib_ = false;
+  // any_empty() in the stdlib call being evaluated.
+  bool stdlib_any_empty_ = false;
   bool propto(const mir::Expr& e) const {
     const bool on = e.fn_propto && propto_ctx_;
     if (on && refuse_propto_)
@@ -2213,14 +2436,43 @@ class MirInterp {
   }
 
   Value call_udf(const mir::Expr& e) {
+    if (std::optional<std::vector<Value>> out = udf_vjp(e)) {
+      if (out->size() != 1) fail(e.name + " returned no value", e.raw);
+      return std::move(out->front());
+    }
     const mir::FunDef* f = nullptr;
     MirInterp sub = udf_scope(e, f);
     if (sub.exec_all(f->body) == Flow::Return) return std::move(sub.returned_);
     return Value{};
   }
 
+  // A call of a user function with @vjp, through its pullback (vjp_eval);
+  // nothing where that does not apply.
+  std::optional<std::vector<Value>> udf_vjp(const mir::Expr& e) {
+    if constexpr (!std::is_same_v<T, stan::math::var>) {
+      return std::nullopt;
+    } else {
+      const auto it = funs_.find(mir::function_key(e));
+      if (it == funs_.end() || it->second->vjp_fn() == nullptr) return {};
+      const mir::FunDef& f = *it->second;
+      if (e.args.size() != f.arg_names.size()) fail(e.name + " arity mismatch");
+      std::vector<Value> values;
+      std::vector<bool> types;
+      for (const mir::Expr& arg : e.args) {
+        values.push_back(eval(arg));
+        types.push_back(autodiff(arg));
+      }
+      return vjp_eval(f, values, types, propto_ctx_ && mir::inherits_propto(e));
+    }
+  }
+
   // A call of a function with several results: one value per result.
   std::vector<Value> call_udf_values(const mir::Expr& e) {
+    if (std::optional<std::vector<Value>> out = udf_vjp(e)) {
+      if (out->size() != funs_.at(mir::function_key(e))->results.size())
+        fail(e.name + " returned no values", e.raw);
+      return std::move(*out);
+    }
     const mir::FunDef* f = nullptr;
     MirInterp sub = udf_scope(e, f);
     if (sub.exec_all(f->body) != Flow::Return ||
@@ -2505,6 +2757,10 @@ class MirInterp {
     if (const auto value = mir::nullary_constant(e)) {
       r.r = {T(*value)};
       return r;
+    }
+    if (e.fn_lib == mir::Expr::Lib::StanLib) {
+      if (stdlib_ && stdlib_intrinsic(e.name)) return stdlib_intrinsic_eval(e);
+      if (std::optional<Value> out = stdlib_call(e)) return std::move(*out);
     }
     if (e.fn_lib == mir::Expr::Lib::UserDefined) return call_udf(e);
     if (mir::is_reduce_sum(e)) return call_reduce_sum(e);

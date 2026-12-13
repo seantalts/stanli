@@ -1,0 +1,16 @@
+// von_mises_lpdf(y | mu, kappa), after Stan Math's
+// prim/prob/von_mises_lpdf.hpp.
+real von_mises_lpdf(real y, real mu, real kappa) {
+  check_finite("von_mises_lpdf", "Random variable", y);
+  check_finite("von_mises_lpdf", "Location parameter", mu);
+  check_nonnegative("von_mises_lpdf", "Scale parameter", kappa);
+  check_finite("von_mises_lpdf", "Scale parameter", kappa);
+  if (any_empty()) return 0;
+  if (!include_summand(y, mu, kappa)) return 0;
+  real lp = 0;
+  if (include_summand(y, mu, kappa)) lp += kappa * cos(mu - y);
+  if (include_summand())
+    lp += -1.837877066409345483560659472811235279723;  // -log(2 * pi)
+  if (include_summand(kappa)) lp += -log_modified_bessel_first_kind(0, kappa);
+  return lp;
+}

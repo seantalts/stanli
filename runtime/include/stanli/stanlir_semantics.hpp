@@ -25,8 +25,7 @@
 namespace stanli {
 namespace ir {
 
-// Table rows of STANLI_SCALAR_UNARY_LIST and STANLI_INTERNAL_UNARY_LIST
-// (stanlir_interp.cpp).
+// Table rows of STANLI_SCALAR_UNARY_LIST (stanlir_interp.cpp).
 double table_value(uint32_t opcode, double x);
 // table_value and table_pullback for an opcode known at compile time (the
 // emitted kernels of runtime/stdlib): the same row, inlined.

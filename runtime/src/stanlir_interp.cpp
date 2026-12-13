@@ -233,7 +233,6 @@ double table_value(uint32_t opcode, double x) {
   case code:                                                    \
     return (VAL);
     STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_VALUE)
-    STANLI_INTERNAL_UNARY_LIST(STANLI_IR_TABLE_VALUE)
 #undef STANLI_IR_TABLE_VALUE
     default:
       break;
@@ -250,7 +249,6 @@ bool is_table_unary(uint32_t opcode) {
   switch (opcode) {
 #define STANLI_IR_TABLE_CASE(code, name, VAL, DELTA, TOPOLOGY) case code:
     STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_CASE)
-    STANLI_INTERNAL_UNARY_LIST(STANLI_IR_TABLE_CASE)
 #undef STANLI_IR_TABLE_CASE
     return true;
     default:
@@ -267,7 +265,6 @@ void table_pullback(uint32_t opcode, double x, double y, double seed,
       acc += UnaryRule<code>::delta(x, y, seed);                   \
     return;
     STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_PULLBACK)
-    STANLI_INTERNAL_UNARY_LIST(STANLI_IR_TABLE_PULLBACK)
 #undef STANLI_IR_TABLE_PULLBACK
     default:
       break;
