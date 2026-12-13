@@ -1664,20 +1664,35 @@ static SEXP transpose_draws_3d(double* src, int64_t nchain, int64_t rows,
   return transpose_draws_3d_free(src, nchain, rows, ncol, NULL, ncol);
 }
 
-static double* transpose_3d_to_packed(const double* src, int64_t nchain,
-                                      int64_t rows, int64_t ncol) {
+static double* try_transpose_3d_to_packed(const double* src, int64_t nchain,
+                                          int64_t rows, int64_t ncol) {
   const size_t total = (size_t)(nchain * rows * ncol);
   double* dst = (double*)malloc((total > 0 ? total : 1) * sizeof(double));
-  if (dst == NULL) error("stanli: out of memory");
+  if (dst == NULL) return NULL;
   const int64_t rc = rows * nchain;
+  const int64_t kBlock = 32;
   for (int64_t c = 0; c < nchain; ++c) {
     double* chain_dst = dst + c * rows * ncol;
-    for (int64_t d = 0; d < rows; ++d) {
-      double* row_dst = chain_dst + d * ncol;
-      const int64_t base = d + c * rows;
-      for (int64_t k = 0; k < ncol; ++k) row_dst[k] = src[base + k * rc];
+    const double* chain_src = src + c * rows;
+    for (int64_t kb = 0; kb < ncol; kb += kBlock) {
+      const int64_t ke = kb + kBlock < ncol ? kb + kBlock : ncol;
+      for (int64_t db = 0; db < rows; db += kBlock) {
+        const int64_t de = db + kBlock < rows ? db + kBlock : rows;
+        for (int64_t k = kb; k < ke; ++k) {
+          const double* col_src = chain_src + k * rc;
+          for (int64_t d = db; d < de; ++d)
+            chain_dst[d * ncol + k] = col_src[d];
+        }
+      }
     }
   }
+  return dst;
+}
+
+static double* transpose_3d_to_packed(const double* src, int64_t nchain,
+                                      int64_t rows, int64_t ncol) {
+  double* dst = try_transpose_3d_to_packed(src, nchain, rows, ncol);
+  if (dst == NULL) error("stanli: out of memory");
   return dst;
 }
 
@@ -1905,24 +1920,44 @@ SEXP stanli_r_diagnose(SEXP draws, SEXP dims, SEXP names, SEXP stats,
   const int64_t nchain = INTEGER(dims)[0];
   const int64_t ndraw = INTEGER(dims)[1];
   const int64_t ncol = INTEGER(dims)[2];
+  if (XLENGTH(names) < ncol)
+    error("stanli: names length (%lld) is less than column count (%lld)",
+          (long long)XLENGTH(names), (long long)ncol);
   const char** nm = (const char**)R_alloc((size_t)ncol, sizeof(const char*));
   for (int64_t i = 0; i < ncol; ++i) nm[i] = CHAR(STRING_ELT(names, i));
   const int64_t n_sampler_cols = p_n_sampler_columns();
   double* packed_draws =
-      transpose_3d_to_packed(REAL(draws), nchain, ndraw, ncol);
+      try_transpose_3d_to_packed(REAL(draws), nchain, ndraw, ncol);
+  if (packed_draws == NULL) error("stanli: out of memory");
   double* packed_stats =
-      transpose_3d_to_packed(REAL(stats), nchain, ndraw, n_sampler_cols);
-  const int64_t need =
-      p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm, packed_stats,
-                      asInteger(max_depth), NULL, 0);
-  char* buf = (char*)malloc((size_t)(need > 0 ? need : 1));
+      try_transpose_3d_to_packed(REAL(stats), nchain, ndraw, n_sampler_cols);
+  if (packed_stats == NULL) {
+    free(packed_draws);
+    error("stanli: out of memory");
+  }
+  const int depth = asInteger(max_depth);
+  size_t cap = 65536;
+  char* buf = (char*)malloc(cap);
   if (buf == NULL) {
     free(packed_draws);
     free(packed_stats);
     error("stanli: out of memory");
   }
-  p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm, packed_stats,
-                  asInteger(max_depth), buf, (size_t)(need > 0 ? need : 1));
+  buf[0] = '\0';
+  const int64_t need = p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm,
+                                       packed_stats, depth, buf, cap);
+  if (need > (int64_t)cap) {
+    char* grown = (char*)realloc(buf, (size_t)need);
+    if (grown == NULL) {
+      free(buf);
+      free(packed_draws);
+      free(packed_stats);
+      error("stanli: out of memory");
+    }
+    buf = grown;
+    p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm, packed_stats, depth,
+                    buf, (size_t)need);
+  }
   free(packed_draws);
   free(packed_stats);
   SEXP out = PROTECT(mkString(buf));

@@ -2168,6 +2168,28 @@ void expect_diagnose_text() {
   expect_true("a short buffer is truncated and terminated",
               need == (int64_t)split.size() + 1 &&
                   std::string(small) == split.substr(0, sizeof small - 1));
+
+  // Long parameter name (> 64 KiB) forces callers with a 64 KiB initial
+  // buffer to retry with the returned required length without truncation.
+  {
+    const std::string long_name = "param_" + std::string(70000, 'x');
+    const char* long_names[] = {long_name.c_str()};
+    std::vector<char> init_buf(65536, '\0');
+    const int64_t long_need =
+        stanli_diagnose_text(d.data(), C, N, 1, long_names, nullptr, 10,
+                             init_buf.data(), init_buf.size());
+    expect_true("long parameter name exceeds 64 KiB",
+                long_need > (int64_t)init_buf.size());
+    std::vector<char> full_buf((size_t)long_need, '\0');
+    const int64_t long_need2 =
+        stanli_diagnose_text(d.data(), C, N, 1, long_names, nullptr, 10,
+                             full_buf.data(), full_buf.size());
+    const std::string full_text(full_buf.data());
+    expect_true("long parameter name retry succeeds untruncated",
+                long_need2 == long_need &&
+                    full_text.size() + 1 == (size_t)long_need &&
+                    full_text.find(long_name) != std::string::npos);
+  }
 }
 
 void expect_null_and_worker_safety() {

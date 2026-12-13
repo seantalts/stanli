@@ -2657,14 +2657,7 @@ int64_t stanli_diagnose_text(const double* draws, int64_t n_chains,
   if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 0;
   try {
     stanli::DrawSet d{draws, n_chains, n_draws, n_cols};
-    std::vector<std::string> nm;
-    if (names != nullptr) {
-      nm.reserve((size_t)n_cols);
-      for (int64_t j = 0; j < n_cols; ++j)
-        nm.push_back(names[j] ? names[j] : "");
-    }
-    const auto summary = stanli::summarize(d, nm);
-    const auto fd = stanli::diagnose(d, summary, stats, max_depth);
+    const auto fd = stanli::diagnose_draws(d, names, stats, max_depth);
     const std::string text = stanli::format_diagnostics(fd);
     if (out != nullptr && out_len > 0) {
       const size_t k = std::min(text.size(), out_len - 1);
@@ -2685,9 +2678,8 @@ int stanli_diagnose_counts(const double* draws, int64_t n_chains,
   if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 1;
   try {
     stanli::DrawSet d{draws, n_chains, n_draws, n_cols};
-    const auto summary = stanli::summarize(d, {});
-    const auto report = stanli::diagnostic_report(
-        stanli::diagnose(d, summary, stats, max_depth));
+    const auto report = stanli::diagnostic_report(stanli::diagnose_draws(
+        d, static_cast<const char* const*>(nullptr), stats, max_depth));
     *n_failed = report.failed;
     *n_unavailable = report.unavailable;
     return 0;

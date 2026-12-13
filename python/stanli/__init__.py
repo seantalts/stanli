@@ -1662,14 +1662,17 @@ class Fit:
         st = _as_aligned_f64(self.sampler_stats)
         n_chains, n_draws, n_cols = d.shape
         arr = (ctypes.c_char_p * n_cols)(*[n.encode() for n in self.names])
-        # Two calls: the first sizes the text, the second fills it. The C
-        # side returns the length it needs either way.
+        # Pass an initial 64 KiB buffer so the common case computes diagnostics
+        # in a single pass; retry only if the formatted text exceeds it.
+        init_cap = 65536
+        buf = ctypes.create_string_buffer(init_cap)
         need = _lib.stanli_diagnose_text(_dptr(d), n_chains, n_draws, n_cols,
                                          arr, _dptr(st), self.max_depth,
-                                         None, 0)
-        buf = ctypes.create_string_buffer(max(int(need), 1))
-        _lib.stanli_diagnose_text(_dptr(d), n_chains, n_draws, n_cols, arr,
-                                  _dptr(st), self.max_depth, buf, len(buf))
+                                         buf, init_cap)
+        if need > init_cap:
+            buf = ctypes.create_string_buffer(int(need))
+            _lib.stanli_diagnose_text(_dptr(d), n_chains, n_draws, n_cols, arr,
+                                      _dptr(st), self.max_depth, buf, len(buf))
         return buf.value.decode()
 
     def to_arviz(self):

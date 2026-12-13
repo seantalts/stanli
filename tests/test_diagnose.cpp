@@ -7,6 +7,11 @@
 // degenerate columns, and the worst-parameter attribution.
 #include <stanli/diagnose.hpp>
 
+#include <stan/analyze/mcmc/mcse.hpp>
+#include <stan/analyze/mcmc/split_rank_normalized_ess.hpp>
+#include <stan/analyze/mcmc/split_rank_normalized_rhat.hpp>
+#include <stan/math/prim/fun/quantile.hpp>
+
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -301,6 +306,214 @@ int main() {
     expect("finite sibling column still summarizes accurately",
            std::fabs(sn[1].mean - 4.0) < 1e-12 &&
                std::fabs(sn[1].q50 - 4.0) < 1e-12);
+  }
+
+  // ---- Exact numerical parity against Stan's reference estimators --------
+  {
+    const auto expect_same = [](const std::string& what, double got,
+                                double want) {
+      if (std::isnan(want)) {
+        expect(what + " is NaN", std::isnan(got));
+      } else {
+        // Exact bit-for-bit parity (0 ULP) against Stan's estimators.
+        if (got != want) {
+          ++failures;
+          std::printf("FAIL %-45s got %.17g want %.17g (diff %.3e)\n",
+                      what.c_str(), got, want, std::fabs(got - want));
+        }
+      }
+    };
+
+    const auto check_parity = [&](const std::string& label, const DrawSet& ds,
+                                  const std::vector<std::string>& names) {
+      const auto sum = summarize(ds, names);
+      expect(label + ": summary size", (int64_t)sum.size() == ds.n_cols);
+      const int64_t n_total =
+          (ds.n_chains > 0 && ds.n_draws > 0) ? ds.n_chains * ds.n_draws : 0;
+      for (int64_t j = 0; j < ds.n_cols; ++j) {
+        const std::string col_lbl = label + "[" + std::to_string(j) + "]";
+        if (n_total <= 0 || ds.draws == nullptr) {
+          expect(col_lbl + " empty NaN", std::isnan(sum[(size_t)j].rhat));
+          continue;
+        }
+        Eigen::MatrixXd m(ds.n_draws, ds.n_chains);
+        for (int64_t c = 0; c < ds.n_chains; ++c)
+          for (int64_t i = 0; i < ds.n_draws; ++i) m(i, c) = ds.at(c, i)[j];
+        const Eigen::VectorXd flat = m.reshaped();
+        if (flat.hasNaN()) {
+          expect_same(col_lbl + " mean", sum[(size_t)j].mean,
+                      std::numeric_limits<double>::quiet_NaN());
+          expect_same(col_lbl + " rhat", sum[(size_t)j].rhat,
+                      std::numeric_limits<double>::quiet_NaN());
+          expect_same(col_lbl + " ess_bulk", sum[(size_t)j].ess_bulk,
+                      std::numeric_limits<double>::quiet_NaN());
+          expect_same(col_lbl + " ess_tail", sum[(size_t)j].ess_tail,
+                      std::numeric_limits<double>::quiet_NaN());
+          continue;
+        }
+        const double ref_mean = flat.mean();
+        const double ref_sd =
+            n_total > 1 ? std::sqrt((flat.array() - ref_mean).square().sum() /
+                                    (double)(n_total - 1))
+                        : 0.0;
+        const double ref_q5 = stan::math::quantile(flat, 0.05);
+        const double ref_q50 = stan::math::quantile(flat, 0.50);
+        const double ref_q95 = stan::math::quantile(flat, 0.95);
+        const auto ref_rh = stan::analyze::split_rank_normalized_rhat(m);
+        const double ref_rhat =
+            (std::isnan(ref_rh.first) || std::isnan(ref_rh.second))
+                ? std::numeric_limits<double>::quiet_NaN()
+                : std::max(ref_rh.first, ref_rh.second);
+        const auto ref_es = stan::analyze::split_rank_normalized_ess(m);
+        const double ref_mcse_mean = stan::analyze::mcse_mean(m);
+        const double ref_mcse_sd = stan::analyze::mcse_sd(m);
+
+        expect_same(col_lbl + " mean", sum[(size_t)j].mean, ref_mean);
+        expect_same(col_lbl + " sd", sum[(size_t)j].sd, ref_sd);
+        expect_same(col_lbl + " q5", sum[(size_t)j].q5, ref_q5);
+        expect_same(col_lbl + " q50", sum[(size_t)j].q50, ref_q50);
+        expect_same(col_lbl + " q95", sum[(size_t)j].q95, ref_q95);
+        expect_same(col_lbl + " rhat_bulk", sum[(size_t)j].rhat_bulk,
+                    ref_rh.first);
+        expect_same(col_lbl + " rhat_tail", sum[(size_t)j].rhat_tail,
+                    ref_rh.second);
+        expect_same(col_lbl + " rhat", sum[(size_t)j].rhat, ref_rhat);
+        expect_same(col_lbl + " ess_bulk", sum[(size_t)j].ess_bulk,
+                    ref_es.first);
+        expect_same(col_lbl + " ess_tail", sum[(size_t)j].ess_tail,
+                    ref_es.second);
+        expect_same(col_lbl + " mcse_mean", sum[(size_t)j].mcse_mean,
+                    ref_mcse_mean);
+        expect_same(col_lbl + " mcse_sd", sum[(size_t)j].mcse_sd, ref_mcse_sd);
+      }
+
+      // diagnose_draws() must match diagnose(ds, sum, ...) identically.
+      const auto fd_ref = diagnose(ds, sum, nullptr, 10);
+      const auto fd_fast = diagnose_draws(ds, names, nullptr, 10);
+      expect_same(label + " max_rhat", fd_fast.max_rhat, fd_ref.max_rhat);
+      expect_same(label + " min_ess_bulk", fd_fast.min_ess_bulk,
+                  fd_ref.min_ess_bulk);
+      expect_same(label + " min_ess_tail", fd_fast.min_ess_tail,
+                  fd_ref.min_ess_tail);
+      expect(label + " max_rhat_param",
+             fd_fast.max_rhat_param == fd_ref.max_rhat_param);
+      expect(label + " min_ess_bulk_param",
+             fd_fast.min_ess_bulk_param == fd_ref.min_ess_bulk_param);
+      expect(label + " min_ess_tail_param",
+             fd_fast.min_ess_tail_param == fd_ref.min_ess_tail_param);
+      expect(label + " formatted report",
+             format_diagnostics(fd_fast) == format_diagnostics(fd_ref));
+    };
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    // Mixed edge-case columns: normal, heavy-tailed (Cauchy), heavy ties,
+    // constant, NaN, middle-draw NaN, Inf, middle-draw Inf, offset chains.
+    for (int64_t C : {1, 4}) {
+      for (int64_t N : {1, 2, 4, 5, 8, 9, 100, 101}) {
+        const int64_t P = 9;
+        std::vector<double> buf((size_t)(C * N * P));
+        std::mt19937_64 rng((uint64_t)(1000 * C + N));
+        std::normal_distribution<double> nd(0.0, 1.0);
+        std::cauchy_distribution<double> cd(0.0, 1.0);
+        std::uniform_int_distribution<int> id(-3, 3);
+        for (int64_t c = 0; c < C; ++c) {
+          for (int64_t i = 0; i < N; ++i) {
+            double* row = &buf[(size_t)((c * N + i) * P)];
+            row[0] = nd(rng);                                  // normal
+            row[1] = cd(rng);                                  // heavy-tailed
+            row[2] = (double)id(rng);                          // heavy ties
+            row[3] = 42.0;                                     // constant
+            row[4] = (c == 0 && i == 0) ? nan : nd(rng);       // NaN at start
+            row[5] = (c == 0 && i == N / 2) ? nan : nd(rng);   // NaN at middle
+            row[6] = (c == 0 && i == 0) ? inf : nd(rng);       // Inf at start
+            row[7] = (c == 0 && i == N / 2) ? -inf : nd(rng);  // -Inf middle
+            row[8] = nd(rng) + 3.0 * (double)c;                // offset chains
+          }
+        }
+        std::vector<std::string> nms = {"norm",  "cauchy",   "ties",
+                                        "const", "nan0",     "nan_mid",
+                                        "inf0",  "ninf_mid", "offset"};
+        DrawSet ds{buf.data(), C, N, P};
+        check_parity("C" + std::to_string(C) + "_N" + std::to_string(N), ds,
+                     nms);
+      }
+    }
+
+    // Wide parallel parity (256 cols x 4 chains x 80 draws) with mixed random,
+    // constant, and NaN columns across many tiles and worker slices.
+    {
+      const int64_t C = 4, N = 80, P = 256;
+      std::vector<double> buf((size_t)(C * N * P));
+      std::mt19937_64 rng(999);
+      std::normal_distribution<double> nd(0.0, 1.0);
+      std::vector<std::string> nms((size_t)P);
+      for (int64_t j = 0; j < P; ++j) nms[(size_t)j] = "p" + std::to_string(j);
+      for (int64_t c = 0; c < C; ++c) {
+        for (int64_t i = 0; i < N; ++i) {
+          double* row = &buf[(size_t)((c * N + i) * P)];
+          for (int64_t j = 0; j < P; ++j) {
+            row[j] = nd(rng);
+          }
+          row[33] = 7.0;
+          if (c == 1 && i == 10) row[99] = nan;
+        }
+      }
+      DrawSet ds{buf.data(), C, N, P};
+      check_parity("wide_256", ds, nms);
+    }
+
+    // Odd-n_draws wide parallel parity (128 cols x 4 chains x 81 draws),
+    // exercising the middle-draw NaN/Inf path across multiple tiles & threads.
+    {
+      const int64_t C = 4, N = 81, P = 128;
+      std::vector<double> buf((size_t)(C * N * P));
+      std::mt19937_64 rng(2026);
+      std::normal_distribution<double> nd(0.0, 1.0);
+      std::vector<std::string> nms((size_t)P);
+      for (int64_t j = 0; j < P; ++j) nms[(size_t)j] = "q" + std::to_string(j);
+      for (int64_t c = 0; c < C; ++c) {
+        for (int64_t i = 0; i < N; ++i) {
+          double* row = &buf[(size_t)((c * N + i) * P)];
+          for (int64_t j = 0; j < P; ++j) row[j] = nd(rng);
+          row[11] = 3.0;                             // constant
+          if (c == 0 && i == N / 2) row[45] = nan;   // middle-draw NaN
+          if (c == 2 && i == N / 2) row[77] = -inf;  // middle-draw -Inf
+        }
+      }
+      DrawSet ds{buf.data(), C, N, P};
+      check_parity("wide_odd_128", ds, nms);
+    }
+
+    // Deterministic tie-breaking across thread slices and column tiles:
+    // columns 0..16 are constant (NaN diagnostics, skipped), and columns
+    // 17..255 are identical copies of one finite varying column, so p17 must
+    // win max_rhat, min_ess_bulk, and min_ess_tail regardless of thread count.
+    {
+      const int64_t C = 4, N = 80, P = 256;
+      std::vector<double> buf((size_t)(C * N * P));
+      std::mt19937_64 rng(12345);
+      std::normal_distribution<double> nd(0.0, 1.0);
+      std::vector<std::string> nms((size_t)P);
+      for (int64_t j = 0; j < P; ++j) nms[(size_t)j] = "p" + std::to_string(j);
+      for (int64_t c = 0; c < C; ++c) {
+        for (int64_t i = 0; i < N; ++i) {
+          const double v = nd(rng);
+          double* row = &buf[(size_t)((c * N + i) * P)];
+          for (int64_t j = 0; j < 17; ++j) row[j] = 7.0;
+          for (int64_t j = 17; j < P; ++j) row[j] = v;
+        }
+      }
+      DrawSet ds{buf.data(), C, N, P};
+      const auto fd = diagnose_draws(ds, nms, nullptr, 10);
+      expect("tie-breaking picks lowest column index for max_rhat",
+             fd.max_rhat_param == "p17");
+      expect("tie-breaking picks lowest column index for min_ess_bulk",
+             fd.min_ess_bulk_param == "p17");
+      expect("tie-breaking picks lowest column index for min_ess_tail",
+             fd.min_ess_tail_param == "p17");
+    }
   }
 
   if (failures == 0) std::printf("test_diagnose: all checks passed\n");
