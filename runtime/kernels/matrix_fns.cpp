@@ -2892,14 +2892,20 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
                               outcome, 1, static_cast<int>(classes));
   }
 
-  // Capacity-backed thread-local buffers (never shrink, so alternating GLM
-  // shapes on the same thread never reallocate) preserve Stan Math's exact
-  // matrix expressions and 0-ULP bitwise parity on partials while vectorizing
-  // exp/max/sum along contiguous columns (NEON on arm64, pure baseline SSE2 on
-  // x86-64) and skipping inactive parameter derivatives.
+  // Arena-backed scratch buffers preserve Stan Math's exact matrix expressions
+  // and 0-ULP bitwise parity on partials while vectorizing exp/max/sum along
+  // contiguous columns (NEON on arm64, pure baseline SSE2 on x86-64) and
+  // skipping inactive parameter derivatives.
+  if (rows < 0 || classes < 0 ||
+      static_cast<uint64_t>(rows) > std::numeric_limits<size_t>::max() ||
+      (classes > 0 &&
+       static_cast<uint64_t>(rows) > std::numeric_limits<size_t>::max() /
+                                         static_cast<uint64_t>(classes))) {
+    throw std::bad_alloc();
+  }
   ScratchMark scratch(ctx_scratch(ctx));
-  const auto rc = static_cast<size_t>(rows * classes);
-  const auto rsz = static_cast<size_t>(rows);
+  const size_t rc = static_cast<size_t>(rows) * static_cast<size_t>(classes);
+  const size_t rsz = static_cast<size_t>(rows);
   Eigen::Map<Array<double, Dynamic, Dynamic>> lin(scratch.alloc<double>(rc),
                                                   rows, classes);
   Eigen::Map<Array<double, Dynamic, Dynamic>> exp_lin(scratch.alloc<double>(rc),

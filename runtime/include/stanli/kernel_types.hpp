@@ -42,31 +42,42 @@ class ScratchArena {
  public:
   static constexpr size_t kAlign = 64;
   static constexpr size_t kMinBlockBytes = 64 * 1024;
+  static constexpr size_t kMaxRegularBlockBytes = size_t{1} << 20;
 
   struct Mark {
     size_t block = 0;
     size_t off = 0;
   };
 
+  struct ScatterCorrection {
+    double error = 0.0;
+    int64_t count = 0;
+  };
+
   ScratchArena() = default;
-  ~ScratchArena() { release(); }
+  ~ScratchArena() = default;
   ScratchArena(const ScratchArena&) = delete;
   ScratchArena& operator=(const ScratchArena&) = delete;
   ScratchArena(ScratchArena&& o) noexcept
       : blocks_(std::move(o.blocks_)),
         cur_block_(o.cur_block_),
-        cur_off_(o.cur_off_) {
+        cur_off_(o.cur_off_),
+        next_regular_cap_(o.next_regular_cap_),
+        scatter_corr_(std::move(o.scatter_corr_)) {
     o.cur_block_ = 0;
     o.cur_off_ = 0;
+    o.next_regular_cap_ = kMinBlockBytes;
   }
   ScratchArena& operator=(ScratchArena&& o) noexcept {
     if (this != &o) {
-      release();
       blocks_ = std::move(o.blocks_);
       cur_block_ = o.cur_block_;
       cur_off_ = o.cur_off_;
+      next_regular_cap_ = o.next_regular_cap_;
+      scatter_corr_ = std::move(o.scatter_corr_);
       o.cur_block_ = 0;
       o.cur_off_ = 0;
+      o.next_regular_cap_ = kMinBlockBytes;
     }
     return *this;
   }
@@ -103,37 +114,62 @@ class ScratchArena {
     static_assert(alignof(T) <= kAlign, "ScratchArena alignment exceeded by T");
     if (n == 0) return nullptr;
     if (n > (static_cast<size_t>(-1) / sizeof(T))) throw std::bad_alloc();
-    return static_cast<T*>(alloc_raw(n * sizeof(T)));
+    return ::new (alloc_raw(n * sizeof(T))) T[n];
   }
 
   template <typename T>
   T* alloc_zero(size_t n) {
-    T* p = alloc<T>(n);
-    if (p != nullptr) {
-      if constexpr (std::is_trivially_copyable_v<T>)
-        std::memset(p, 0, n * sizeof(T));
-      else
-        std::fill_n(p, n, T{});
-    }
-    return p;
+    static_assert(std::is_trivially_destructible_v<T>,
+                  "ScratchArena only supports trivially destructible types");
+    static_assert(alignof(T) <= kAlign, "ScratchArena alignment exceeded by T");
+    if (n == 0) return nullptr;
+    if (n > (static_cast<size_t>(-1) / sizeof(T))) throw std::bad_alloc();
+    return ::new (alloc_raw(n * sizeof(T))) T[n]();
+  }
+
+  // Reusable zeroed correction table for sparse scatter_add so warm calls clear
+  // only visited entries (O(n) instead of O(n_slots)). Guarded by
+  // scatter_in_use_ so reentrant callbacks safely fall back to bump allocation.
+  bool scatter_in_use() const noexcept { return scatter_in_use_; }
+  void set_scatter_in_use(bool on) noexcept { scatter_in_use_ = on; }
+  std::vector<ScatterCorrection>& scatter_corrections(size_t n_slots) {
+    if (scatter_corr_.size() < n_slots) scatter_corr_.resize(n_slots);
+    return scatter_corr_;
   }
 
   size_t block_count() const noexcept { return blocks_.size(); }
+  size_t total_capacity_bytes() const noexcept {
+    size_t total = 0;
+    for (const Block& b : blocks_) total += b.cap;
+    return total;
+  }
 
  private:
   struct Block {
     std::byte* ptr = nullptr;
     size_t cap = 0;
-  };
-
-  void release() noexcept {
-    for (Block& b : blocks_) {
-      if (b.ptr != nullptr) ::operator delete(b.ptr, std::align_val_t{kAlign});
+    Block() = default;
+    Block(std::byte* p, size_t c) noexcept : ptr(p), cap(c) {}
+    ~Block() {
+      if (ptr != nullptr) ::operator delete(ptr, std::align_val_t{kAlign});
     }
-    blocks_.clear();
-    cur_block_ = 0;
-    cur_off_ = 0;
-  }
+    Block(const Block&) = delete;
+    Block& operator=(const Block&) = delete;
+    Block(Block&& o) noexcept : ptr(o.ptr), cap(o.cap) {
+      o.ptr = nullptr;
+      o.cap = 0;
+    }
+    Block& operator=(Block&& o) noexcept {
+      if (this != &o) {
+        if (ptr != nullptr) ::operator delete(ptr, std::align_val_t{kAlign});
+        ptr = o.ptr;
+        cap = o.cap;
+        o.ptr = nullptr;
+        o.cap = 0;
+      }
+      return *this;
+    }
+  };
 
   [[gnu::noinline]] void* alloc_slow_(size_t aligned) {
     if (cur_block_ < blocks_.size()) {
@@ -148,16 +184,20 @@ class ScratchArena {
         ++cur_block_;
       }
     }
-    const size_t prev_cap = blocks_.empty() ? 0 : blocks_.back().cap;
-    size_t cap = prev_cap != 0
-                     ? (prev_cap < (static_cast<size_t>(-1) / 2) ? prev_cap * 2
-                                                                 : prev_cap)
-                     : kMinBlockBytes;
-    if (cap < aligned) cap = aligned;
+    size_t cap = aligned;
+    if (aligned <= next_regular_cap_) {
+      cap = next_regular_cap_;
+      next_regular_cap_ = next_regular_cap_ <= kMaxRegularBlockBytes / 2
+                              ? next_regular_cap_ * 2
+                              : kMaxRegularBlockBytes;
+    }
     cap = (cap + (kAlign - 1)) & ~(kAlign - 1);
-    auto* raw =
-        static_cast<std::byte*>(::operator new(cap, std::align_val_t{kAlign}));
-    blocks_.push_back(Block{raw, cap});
+    if (cap < aligned) throw std::bad_alloc();
+    Block owned(
+        static_cast<std::byte*>(::operator new(cap, std::align_val_t{kAlign})),
+        cap);
+    std::byte* raw = owned.ptr;
+    blocks_.push_back(std::move(owned));
     cur_block_ = blocks_.size() - 1;
     cur_off_ = aligned;
     return raw;
@@ -166,6 +206,9 @@ class ScratchArena {
   std::vector<Block> blocks_;
   size_t cur_block_ = 0;
   size_t cur_off_ = 0;
+  size_t next_regular_cap_ = kMinBlockBytes;
+  std::vector<ScatterCorrection> scatter_corr_;
+  bool scatter_in_use_ = false;
 };
 
 // RAII scope guard for ScratchArena. Rewinds the bump watermark in O(1) on
@@ -184,11 +227,13 @@ class ScratchMark {
 
   template <typename T>
   T* alloc(size_t n) {
+    if (n == 0) return nullptr;
     return ensure_arena_()->alloc<T>(n);
   }
 
   template <typename T>
   T* alloc_zero(size_t n) {
+    if (n == 0) return nullptr;
     return ensure_arena_()->alloc_zero<T>(n);
   }
 

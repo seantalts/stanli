@@ -438,18 +438,42 @@ void scatter_add(double* slots, int64_t n_slots, int64_t n, const Slot& slot,
     scatter_add_dense(slots, n_slots, n, slot, value, scratch);
     return;
   }
-  struct Correction {
-    double error = 0.0;
-    int64_t count = 0;
-  };
+  using Correction = ScratchArena::ScatterCorrection;
   ScratchMark mark(scratch);
-  Correction* corrections =
-      mark.alloc_zero<Correction>(static_cast<size_t>(n_slots));
+  Correction* corrections = nullptr;
+  size_t* touched = nullptr;
+  size_t n_touched = 0;
+  const bool use_reusable = scratch != nullptr && !scratch->scatter_in_use();
+  if (use_reusable) {
+    corrections =
+        scratch->scatter_corrections(static_cast<size_t>(n_slots)).data();
+    touched = mark.alloc<size_t>(static_cast<size_t>(n));
+    scratch->set_scatter_in_use(true);
+  } else {
+    corrections = mark.alloc_zero<Correction>(static_cast<size_t>(n_slots));
+  }
+  // Ensure every touched correction entry is reset to zero and the in-use flag
+  // is released on scope exit even if slot(k) or value(k) throws mid-loop.
+  struct TouchGuard {
+    ScratchArena* arena;
+    bool owned_reusable;
+    Correction* corr;
+    const size_t* idx;
+    size_t* count;
+    ~TouchGuard() {
+      if (idx != nullptr) {
+        for (size_t j = 0; j < *count; ++j) corr[idx[j]] = {};
+      }
+      if (owned_reusable) arena->set_scatter_in_use(false);
+    }
+  } guard{scratch, use_reusable, corrections, touched, &n_touched};
+
   // A run of values for one slot is added in registers.
   for (int64_t k = 0; k < n;) {
     const auto s = static_cast<size_t>(slot(k));
     double sum = slots[s];
     Correction c = corrections[s];
+    const bool first_touch = (c.count == 0);
     do {
       const double b = value(k), next = sum + b;
       c.error +=
@@ -459,15 +483,19 @@ void scatter_add(double* slots, int64_t n_slots, int64_t n, const Slot& slot,
     } while (++k < n && static_cast<size_t>(slot(k)) == s);
     slots[s] = sum;
     corrections[s] = c;
+    if (first_touch && touched != nullptr) touched[n_touched++] = s;
   }
-  // Visit each used entry once more, by slot or by value, whichever is fewer.
+  // Apply accumulated errors to slots with long sums and reset visited entries.
   const auto finish = [&](size_t s) {
     Correction& c = corrections[s];
     if (c.count > kPairwiseBlock && std::isfinite(slots[s]))
       slots[s] += c.error;
-    c.count = 0;
+    c = {};
   };
-  if (n_slots <= n) {
+  if (touched != nullptr) {
+    for (size_t j = 0; j < n_touched; ++j) finish(touched[j]);
+    n_touched = 0;
+  } else if (n_slots <= n) {
     for (int64_t s = 0; s < n_slots; ++s) finish(static_cast<size_t>(s));
   } else {
     for (int64_t k = 0; k < n; ++k) finish(static_cast<size_t>(slot(k)));

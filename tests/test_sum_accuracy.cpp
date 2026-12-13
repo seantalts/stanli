@@ -952,6 +952,79 @@ void test_scratch_arena_and_scatter_exception_safety() {
                 dense_slots[0] == 8.0 && dense_slots[1] == 8.0 &&
                     dense_slots[2] == 8.0 && dense_slots[3] == 8.0);
   }
+
+  // Oversized slab followed by small allocation must not double the oversized
+  // slab capacity.
+  {
+    ScratchArena large_arena;
+    ScratchMark m(&large_arena);
+    double* big = m.alloc<double>(256 * 1024);  // 2 MiB
+    double* tiny = m.alloc<double>(4);          // 32 B
+    expect_true("oversized + tiny both non-null",
+                big != nullptr && tiny != nullptr);
+    expect_true("oversized + tiny does not double 2 MiB slab",
+                large_arena.total_capacity_bytes() < size_t{3} * 1024 * 1024);
+  }
+
+  // Zero-count requests on ScratchMark(nullptr) return nullptr without error.
+  {
+    ScratchMark null_mark(nullptr);
+    expect_true("null mark alloc(0) is nullptr",
+                null_mark.alloc<double>(0) == nullptr);
+    expect_true("null mark alloc_zero(0) is nullptr",
+                null_mark.alloc_zero<int>(0) == nullptr);
+  }
+
+  // Rewound storage reused across different types (double -> int).
+  {
+    ScratchArena reuse;
+    {
+      ScratchMark m1(&reuse);
+      double* d = m1.alloc_zero<double>(8);
+      d[0] = 3.5;
+      expect_true("reuse double write", d[0] == 3.5);
+    }
+    {
+      ScratchMark m2(&reuse);
+      int* iv = m2.alloc_zero<int>(16);
+      expect_true("reuse int zero-initialized", iv[0] == 0 && iv[15] == 0);
+      iv[0] = 42;
+      expect_true("reuse int write", iv[0] == 42);
+    }
+  }
+
+  // Reentrant sparse scatter_add on the same ScratchArena must not alias or
+  // invalidate the outer call's correction buffer (even if inner grows slots).
+  {
+    ScratchArena reentrant_arena;
+    std::vector<double> outer_slots(64, 0.0);
+    std::vector<double> inner_slots(512, 0.0);
+    bool ran_inner = false;
+    scatter_add(
+        outer_slots.data(), 64, 24, [](int64_t) { return int64_t{5}; },
+        [&](int64_t k) {
+          if (k == 10 && !ran_inner) {
+            ran_inner = true;
+            scatter_add(
+                inner_slots.data(), 512, 24,
+                [](int64_t) { return int64_t{400}; },
+                [](int64_t j) {
+                  if (j == 0) return 1e16;
+                  if (j == 23) return -1e16;
+                  return 1.0;
+                },
+                &reentrant_arena);
+          }
+          if (k == 0) return 1e16;
+          if (k == 23) return -1e16;
+          return 1.0;
+        },
+        &reentrant_arena);
+    expect_true("reentrant scatter_add outer exact", outer_slots[5] == 22.0);
+    expect_true("reentrant scatter_add inner exact", inner_slots[400] == 22.0);
+    expect_true("reentrant scatter_add released in-use flag",
+                !reentrant_arena.scatter_in_use());
+  }
 }
 
 int main() {
