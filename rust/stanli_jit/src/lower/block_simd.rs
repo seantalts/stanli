@@ -3057,7 +3057,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.step_loop(n512, 8, &mut |l, boff| {
                         let Ix::D(boff) = boff else { unreachable!() };
                         let xs = l.block_simd_load_scalar(x, boff, plan, val_slots);
-                        let ys = l.block_simd_load_scalar(y, boff, plan, val_slots);
+                        let ys = if via_runtime || matches!(uop, un::EXP | un::TAN) {
+                            l.block_simd_load_scalar(y, boff, plan, val_slots)
+                        } else {
+                            xs
+                        };
                         let ts = l.block_simd_load_scalar(seed, boff, plan, val_slots);
                         let p = l.b.ins().iadd(cp, boff);
                         let cur = l.b.ins().load(F64, mem().with_aligned(true), p, 0);

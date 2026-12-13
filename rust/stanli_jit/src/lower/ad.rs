@@ -769,7 +769,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 | un::SINH
                 | un::COSH
                 | un::LOGIT => {
-                    let yv = l.ld(ym, i);
+                    let yv = if matches!(op_, un::EXP | un::TAN) {
+                        l.ld(ym, i)
+                    } else {
+                        xv
+                    };
                     let v = l.unary_rule_term(op_, t, xv, yv).expect("listed above");
                     l.put_adj(ow, c, i, v);
                 }

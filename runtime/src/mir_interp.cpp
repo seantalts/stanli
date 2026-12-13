@@ -1046,7 +1046,25 @@ MirInterp::Value MirInterp::stdlib_density_eval(
   arg_types.reserve(n_args);
   for (size_t k = 0; k < n_args; ++k) arg_types.push_back(autodiff(e.args[k]));
 
+  // Build one sub-interpreter and rebind its environment per element so
+  // hooks_ (four std::functions) are copied once per density call.
+  MirInterp sub(*d.funs, where_, hooks_);
+  sub.native_extrema_ = native_extrema_;
+  sub.udf_depth_ = udf_depth_ + 1;
+  sub.propto_ctx_ = false;
+  sub.refuse_propto_ = refuse_propto_;
+  sub.model_types_ = model_types_;
+  sub.stdlib_ = true;
+  auto reset_sub = [&]() {
+    sub.env_.clear();
+    sub.decl_dims_.clear();
+    sub.assign_shape_.clear();
+    sub.returned_ = Value{};
+    sub.returned_values_.clear();
+  };
+
   auto run_checks = [&]() {
+    sub.stdlib_any_empty_ = any_empty;
     for (const StdlibDensity::Check& chk : d.checks) {
       size_t M = 1;
       bool chk_empty = false;
@@ -1060,17 +1078,10 @@ MirInterp::Value MirInterp::stdlib_density_eval(
       const bool is_vec = chk.named >= 0 &&
                           static_cast<size_t>(chk.named) < n_args &&
                           arg_is_vec(static_cast<size_t>(chk.named));
+      sub.bind_argument_types(chk.fn, &arg_types);
       for (size_t idx = 0; idx < M; ++idx) {
-        MirInterp sub(*d.funs, where_, hooks_);
-        sub.native_extrema_ = native_extrema_;
-        sub.udf_depth_ = udf_depth_ + 1;
-        sub.propto_ctx_ = false;
-        sub.refuse_propto_ = refuse_propto_;
-        sub.model_types_ = model_types_;
-        sub.stdlib_ = true;
-        sub.stdlib_any_empty_ = any_empty;
+        reset_sub();
         sub.stdlib_idx_ = is_vec ? static_cast<int64_t>(idx + 1) : 0;
-        sub.bind_argument_types(chk.fn, &arg_types);
         for (size_t k = 0; k < chk.fn.arg_names.size() && k < n_args; ++k) {
           if (((chk.args >> k) & 1u) == 0) continue;
           sub.env_[chk.fn.arg_names[k]] = make_scalar_arg(k, idx);
@@ -1097,20 +1108,15 @@ MirInterp::Value MirInterp::stdlib_density_eval(
     run_checks();
   }
 
+  sub.stdlib_any_empty_ = false;
+  sub.stdlib_idx_ = 0;
   if (d.support) {
     for (size_t idx = 0; idx < N; ++idx) {
+      reset_sub();
       std::vector<Value> sargs;
       sargs.reserve(n_args);
       for (size_t k = 0; k < n_args; ++k)
         sargs.push_back(make_scalar_arg(k, idx));
-      MirInterp sub(*d.funs, where_, hooks_);
-      sub.native_extrema_ = native_extrema_;
-      sub.udf_depth_ = udf_depth_ + 1;
-      sub.propto_ctx_ = false;
-      sub.refuse_propto_ = refuse_propto_;
-      sub.model_types_ = model_types_;
-      sub.stdlib_ = true;
-      sub.stdlib_any_empty_ = false;
       std::vector<Value> out =
           sub.invoke(*d.support, std::move(sargs), arg_types);
       const bool outside =
@@ -1127,18 +1133,11 @@ MirInterp::Value MirInterp::stdlib_density_eval(
 
   double acc = d.multiplicative ? 1.0 : 0.0;
   for (size_t idx = 0; idx < N; ++idx) {
+    reset_sub();
     std::vector<Value> targs;
     targs.reserve(n_args);
     for (size_t k = 0; k < n_args; ++k)
       targs.push_back(make_scalar_arg(k, idx));
-    MirInterp sub(*d.funs, where_, hooks_);
-    sub.native_extrema_ = native_extrema_;
-    sub.udf_depth_ = udf_depth_ + 1;
-    sub.propto_ctx_ = false;
-    sub.refuse_propto_ = refuse_propto_;
-    sub.model_types_ = model_types_;
-    sub.stdlib_ = true;
-    sub.stdlib_any_empty_ = false;
     std::vector<Value> out = sub.invoke(d.terms, std::move(targs), arg_types);
     if (out.empty() || out[0].r.empty())
       fail(e.name + " returned no value", e.raw);

@@ -632,6 +632,12 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
               if (m.in(x, k) == iv_val) iv_used_non_affine = true;
             const bool act_a = ((x.aux >> 16) & 1u) != 0;
             const bool act_b = ((x.aux >> 17) & 1u) != 0;
+            if (act_a && act_b &&
+                (bop == BinaryOp::Div || binary_lane_call_ok(bop))) {
+              const int64_t ca = adj_offset(m.in(x, 0));
+              const int64_t cb = adj_offset(m.in(x, 1));
+              if (ca != kNo && ca == cb) return false;
+            }
             if (act_a && !reg_dst(m.in(x, 0), 0)) return false;
             if (act_b && !reg_dst(m.in(x, 1), 1)) return false;
             break;

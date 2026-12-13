@@ -574,10 +574,12 @@ set(STANLI_IR_SOURCES
   runtime/src/stdlib_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
-  runtime/src/stanlir_wasm_emit.cpp
   runtime/src/stanlir_fuse_glm.cpp
   runtime/src/stanlir_reroll.cpp
   runtime/src/stanlir_profile.cpp)
+if(EMSCRIPTEN)
+  list(APPEND STANLI_IR_SOURCES runtime/src/stanlir_wasm_emit.cpp)
+endif()
 if(MSVC)
   set_source_files_properties(${STANLI_IR_SOURCES}
     PROPERTIES COMPILE_OPTIONS "/we4062")
@@ -987,7 +989,7 @@ if(EMSCRIPTEN)
     "SHELL:-s MAXIMUM_MEMORY=4GB"
     "SHELL:-s STACK_SIZE=8MB"
     "SHELL:-s ENVIRONMENT=web,worker,node"
-    "SHELL:-s EXPORTED_FUNCTIONS=${STANLI_CAPI_EXPORTS},_malloc,_free,_stanli_wasm_math_unary,_stanli_wasm_math_binary,_stanli_wasm_math_ternary,_stanli_wasm_table_value,_stanli_wasm_table_pullback,_stanli_wasm_binary_value,_stanli_wasm_binary_pullback,_stanli_wasm_ternary_pullback,_stanli_wasm_call_kernel,_stanli_wasm_block_unary,_stanli_wasm_block_binary,_stanli_wasm_tape_grow,_stanli_wasm_message,_stanli_wasm_check_index,_stanli_wasm_dot_value,_stanli_wasm_dot_pullback,_stanli_wasm_cast_i32_fail,_stanli_wasm_tape_underflow"
+    "SHELL:-s EXPORTED_FUNCTIONS=${STANLI_CAPI_EXPORTS},_malloc,_free,_stanli_wasm_math_unary,_stanli_wasm_math_ternary,_stanli_wasm_table_value,_stanli_wasm_table_pullback,_stanli_wasm_binary_value,_stanli_wasm_binary_pullback,_stanli_wasm_ternary_pullback,_stanli_wasm_call_kernel,_stanli_wasm_block_unary,_stanli_wasm_block_binary,_stanli_wasm_tape_grow,_stanli_wasm_message,_stanli_wasm_check_index,_stanli_wasm_dot_value,_stanli_wasm_dot_pullback,_stanli_wasm_cast_i32_fail,_stanli_wasm_tape_underflow"
     "SHELL:-s EXPORTED_RUNTIME_METHODS=cwrap,UTF8ToString,stringToNewUTF8,HEAPF64,addFunction,removeFunction,ENV"
     "SHELL:-s ALLOW_TABLE_GROWTH=1")
 
@@ -1769,6 +1771,9 @@ foreach(_shard RANGE ${_stdlib_matrix_last})
                    --shard ${_shard}/${STANLI_STDLIB_MATRIX_SHARDS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
+if(NOT EMSCRIPTEN)
+  target_sources(test_stanlir_wasm_emit PRIVATE runtime/src/stanlir_wasm_emit.cpp)
+endif()
 stanli_embed_stanc(test_stanlir_wasm_emit)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
 # SUNDIALS, MIR fixtures or the Stan Math test PCH.

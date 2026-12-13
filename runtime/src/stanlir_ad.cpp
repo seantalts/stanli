@@ -3240,7 +3240,7 @@ void ReverseAd::plan_reduce_loops() {
       ok = const_value(m_.in(op, 2 + k), &x) && x == 0.0 && !std::signbit(x);
       if (c.kind == ReduceCarry::kOr) {
         ok = ok && !active(m_, c.term);
-      } else if (c.kind != ReduceCarry::kSum && active(m_, o)) {
+      } else if (c.kind != ReduceCarry::kSum) {
         // The pair's sum and compensation meet in one addition and nowhere
         // else, so both have that addition's adjoint.
         ok = ok && info_.uses[o.v].size() == 1;
@@ -4065,8 +4065,8 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       // Stan Math's chain() adds a's partial and then b's to one adjoint.
       const BinaryOp bop = (BinaryOp)op.sub;
       if (active == 3u && in(0) == in(1) &&
-          (bop == BinaryOp::LogSumExp || bop == BinaryOp::LogDiffExp ||
-           bop == BinaryOp::MultiplyLog)) {
+          (bop == BinaryOp::Div || bop == BinaryOp::LogSumExp ||
+           bop == BinaryOp::LogDiffExp || bop == BinaryOp::MultiplyLog)) {
         accum(AdjMode::BinaryRule, ins, (uint32_t)op.sub | 1u << 16, op.law);
         active = 2u;
       }

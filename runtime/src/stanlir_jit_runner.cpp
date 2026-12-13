@@ -78,7 +78,6 @@ EM_JS(int32_t, stanli_wasm_jit_instantiate,
       env: {
         memory: wasmMemory,
         math_unary: _stanli_wasm_math_unary,
-        math_binary: _stanli_wasm_math_binary,
         math_ternary: _stanli_wasm_math_ternary,
         table_value: _stanli_wasm_table_value,
         table_pullback: _stanli_wasm_table_pullback,
@@ -794,7 +793,19 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
         which = 4;
       if (which >= 0) {
         if (!frame.module) frame.module = &m;
-        thread_local std::vector<double> scratch;
+        // Depth-indexed scratch stack so nested WASM runs (e.g. reduce_sum or
+        // solver callbacks) never reallocate an outer frame's scratch buffer.
+        thread_local std::vector<std::vector<double> > scratch_stack;
+        thread_local size_t scratch_depth = 0;
+        struct ScratchDepthGuard {
+          size_t& depth;
+          explicit ScratchDepthGuard(size_t& d) : depth(d) { ++depth; }
+          ~ScratchDepthGuard() { --depth; }
+        };
+        const size_t depth = scratch_depth;
+        ScratchDepthGuard depth_guard(scratch_depth);
+        if (scratch_stack.size() <= depth) scratch_stack.resize(depth + 1);
+        std::vector<double>& scratch = scratch_stack[depth];
         if (static_cast<int64_t>(scratch.size()) < I.wasm_scratch_doubles) {
           scratch.resize(static_cast<size_t>(I.wasm_scratch_doubles), 0.0);
         }
@@ -811,12 +822,17 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
           rc = stanli_wasm_jit_run_wa(I.wasm_handle, ctx_ptr);
         }
         if (rc < 0) {
-          // A trap ran part of the entry. The interpreter starts again from
-          // the frame, and this runner interprets from now on.
+          // A trap may have partially mutated vals/adj/tape/lp, so re-running
+          // the interpreter on this frame is unsafe. Fail this run and disable
+          // WASM execution for subsequent runs on this runner.
           if (!I.wasm_broken.exchange(true, std::memory_order_acq_rel) &&
               I.stats)
             emit_diagnostic("stanli_jit: " + I.label +
-                            " wasm trap, interpreting");
+                            " wasm trap, failing run");
+          if (!frame.exception)
+            frame.exception = std::make_exception_ptr(std::runtime_error(
+                "StanLIR: WebAssembly trap during execution"));
+          return 1;
         } else {
           sync_wasm_ctx_to_frame(ctx, &frame);
           if (ctx.status != 0 || frame.exception) rc = 1;

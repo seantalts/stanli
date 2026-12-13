@@ -2177,6 +2177,10 @@ bool prove_at(const Module& m, const FnInfo& I, OpId at, ValueId x,
       if (indexed) {
         const int32_t g = I.prev_guard[rops[p - 1].v];
         if (g < (int32_t)start_p) break;
+        if (g >= (int32_t)p) {
+          indexed = false;
+          continue;
+        }
         p = (uint32_t)g;
         kind = rops[p].v < I.guard_kind.size() ? I.guard_kind[rops[p].v] : 0;
         if (!kind) continue;

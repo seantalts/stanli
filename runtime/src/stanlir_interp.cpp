@@ -2586,12 +2586,28 @@ int32_t Exec::exec_for(OpId oi, const Op& op) {
     auto& cache = block_cache_ ? *block_cache_ : local_block_cache_;
     const CachedBlockPlan& cp = find_or_plan_block_loop(m_, fn_, oi, op, cache);
     if (cp.eligible) {
-      // Full blocks where Cranelift runs them (block_simd.rs); the rest of
-      // the trips run as one partial block with scalar semantics.
-      int64_t B = (cp.const_bounds && trip < 64) ? (trip & ~int64_t{3}) : 64;
-      if (trip < kMinBlockTrips || trip < B) B = 0;
-      const bool chunk_reduce = B == 64 && (op.law & kForChunkReduce) != 0;
-      return exec_block_plan_for(oi, op, cp, lo, trip, B, chunk_reduce);
+      // Verify affine index bounds before entering the block loop so skipped
+      // uniform-arm Extracts never drop an out-of-range check.
+      bool contig_ok = true;
+      for (const auto& cc : cp.plan.contig_checks) {
+        const int64_t size = L(ValueId{cc.base});
+        const int64_t first =
+            cc.wrapped
+                ? (int64_t)(int32_t)((uint32_t)(int32_t)lo + (uint32_t)cc.off)
+                : lo + (int64_t)cc.off;
+        if (size < trip || first < 0 || first > size - trip) {
+          contig_ok = false;
+          break;
+        }
+      }
+      if (contig_ok) {
+        // Full blocks where Cranelift runs them (block_simd.rs); the rest of
+        // the trips run as one partial block with scalar semantics.
+        int64_t B = (cp.const_bounds && trip < 64) ? (trip & ~int64_t{3}) : 64;
+        if (trip < kMinBlockTrips || trip < B) B = 0;
+        const bool chunk_reduce = B == 64 && (op.law & kForChunkReduce) != 0;
+        return exec_block_plan_for(oi, op, cp, lo, trip, B, chunk_reduce);
+      }
     }
   }
   count_trips(oi, trip);
@@ -2962,10 +2978,16 @@ int32_t Exec::exec_block_plan_for(OpId loop_oi, const Op& op,
         double* __restrict y = tile(I.y);
         switch ((BinaryOp)I.sub) {
           case BinaryOp::Add:
-            for (int64_t l = 0; l < n; ++l) y[l] = v[l] + sc0;
+            if (vs)
+              for (int64_t l = 0; l < n; ++l) y[l] = v[l] + sc0;
+            else
+              for (int64_t l = 0; l < n; ++l) y[l] = sc0 + v[l];
             break;
           case BinaryOp::Mul:
-            for (int64_t l = 0; l < n; ++l) y[l] = v[l] * sc0;
+            if (vs)
+              for (int64_t l = 0; l < n; ++l) y[l] = v[l] * sc0;
+            else
+              for (int64_t l = 0; l < n; ++l) y[l] = sc0 * v[l];
             break;
           case BinaryOp::Sub:
             if (vs)

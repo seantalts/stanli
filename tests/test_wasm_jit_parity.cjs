@@ -160,6 +160,70 @@ model {
     data: { N: 4, v: [1.0, 2.0, 3.0, 4.0], k: 7 },
     expectThrow: true,
   },
+  {
+    // Aliased v / v inside a fused 64-lane block loop.
+    name: "block_loop_aliased_div",
+    code: `data { int N; vector[N] x; }
+parameters { real a; real<lower=0.1> b; }
+model {
+  a ~ normal(0, 1);
+  b ~ exponential(1);
+  for (i in 1:N) {
+    real v = a * x[i] + b;
+    target += -0.5 * (v / v + v * v);
+  }
+}`,
+    data: {
+      N: 130,
+      x: Array.from({ length: 130 }, (_, i) => ((i % 13) - 6) * 0.15 + 0.05),
+    },
+  },
+  {
+    // Compensated dot_product regression loop.
+    name: "compensated_dot_product",
+    code: `data { int N; int K; matrix[N, K] X; vector[N] y; }
+parameters { vector[K] beta; real<lower=0> s; }
+model {
+  beta ~ normal(0, 1);
+  s ~ exponential(1);
+  for (i in 1:N)
+    target += normal_lpdf(y[i] | dot_product(X[i], beta), s);
+}`,
+    data: {
+      N: 80,
+      K: 5,
+      X: Array.from({ length: 80 }, (_, i) =>
+        Array.from({ length: 5 }, (_, j) => Math.sin(0.3 * i + 0.7 * j))),
+      y: Array.from({ length: 80 }, (_, i) => Math.cos(0.2 * i)),
+    },
+  },
+  {
+    // Nested reduce_sum whose partial-sum function runs a block loop.
+    name: "nested_reduce_sum_block_loop",
+    code: `functions {
+  real partial_sum(array[] real y_slice, int start, int end,
+                   real mu, real sigma) {
+    real acc = 0;
+    int n = num_elements(y_slice);
+    for (i in 1:n) {
+      real z = (y_slice[i] - mu) / sigma;
+      acc += -0.5 * z * z - log(sigma);
+    }
+    return acc;
+  }
+}
+data { int N; array[N] real y; }
+parameters { real mu; real<lower=0> sigma; }
+model {
+  mu ~ normal(0, 1);
+  sigma ~ exponential(1);
+  target += reduce_sum(partial_sum, y, 70, mu, sigma);
+}`,
+    data: {
+      N: 140,
+      y: Array.from({ length: 140 }, (_, i) => Math.sin(0.17 * i) * 1.5),
+    },
+  },
 ];
 
 // posteriordb models, and the two rmsb fixtures that the repository keeps.

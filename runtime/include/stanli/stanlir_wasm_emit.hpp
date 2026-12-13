@@ -139,8 +139,6 @@ void sync_wasm_ctx_to_frame(const WasmExecCtx& ctx, IrFrame* frame) noexcept;
 extern "C" {
 double stanli_wasm_math_unary(stanli::ir::WasmExecCtx* ctx, int32_t op,
                               double x) noexcept;
-double stanli_wasm_math_binary(stanli::ir::WasmExecCtx* ctx, int32_t op,
-                               double a, double b) noexcept;
 double stanli_wasm_math_ternary(stanli::ir::WasmExecCtx* ctx, int32_t op,
                                 double a, double b, double c) noexcept;
 int32_t stanli_wasm_table_value(stanli::ir::WasmExecCtx* ctx,

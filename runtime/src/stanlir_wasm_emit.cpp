@@ -370,13 +370,13 @@ struct WasmBuf {
     u8(kOpEnd);
     --depth;
   }
-  void br(uint32_t depth) {
+  void br(uint32_t d) {
     u8(kOpBr);
-    u32(depth);
+    u32(d);
   }
-  void br_if(uint32_t depth) {
+  void br_if(uint32_t d) {
     u8(kOpBrIf);
-    u32(depth);
+    u32(d);
   }
 };
 
@@ -385,7 +385,6 @@ struct WasmBuf {
 
 enum class ImportId : uint8_t {
   MathUnary = 0,
-  MathBinary,
   MathTernary,
   TableValue,
   TablePullback,
@@ -424,7 +423,6 @@ struct ImportSpec {
 const ImportSpec& import_spec(ImportId id) {
   static const ImportSpec kSpecs[kImportCount] = {
       {"math_unary", {kValI32, kValI32, kValF64}, {kValF64}},
-      {"math_binary", {kValI32, kValI32, kValF64, kValF64}, {kValF64}},
       {"math_ternary",
        {kValI32, kValI32, kValF64, kValF64, kValF64},
        {kValF64}},
@@ -568,24 +566,16 @@ class FuncEmitter {
     spill_lp();
     if (ret_kind_ == RetKind::F64Lp) {
       c.local_get(l_ctx_);
+      c.local_get(l_ctx_);
       c.f64_load(kOffLp);
-      c.local_set(l_f0_);
       c.local_get(l_ctx_);
       c.f64_load(kOffLpComp);
-      c.local_tee(l_f1_);
-      c.f64_const(0.0);
-      c.u8(kOpF64Ne);
-      c.if_();
-      c.local_get(l_ctx_);
-      c.local_get(l_f0_);
-      c.local_get(l_f1_);
       c.u8(kOpF64Add);
       c.local_tee(l_f0_);
       c.f64_store(kOffLp);
       c.local_get(l_ctx_);
       c.f64_const(0.0);
       c.f64_store(kOffLpComp);
-      c.end();
       c.local_get(l_f0_);
     } else if (ret_kind_ == RetKind::I32Status) {
       c.i32_const(0);
@@ -645,7 +635,6 @@ class FuncEmitter {
   static bool reads_no_target(ImportId id) {
     switch (id) {
       case ImportId::MathUnary:
-      case ImportId::MathBinary:
       case ImportId::MathTernary:
       case ImportId::TableValue:
       case ImportId::TablePullback:
@@ -1225,13 +1214,15 @@ class FuncEmitter {
     c.u8(kOpI32Mul);
     c.u8(kOpI32Eqz);
     c.if_();
+    // Pass raw 0-based index with sentinel sub=UINT32_MAX so
+    // stanli_wasm_check_index throws std::domain_error for non-integer / NaN
+    // indices and std::out_of_range for out-of-bounds integers (matching
+    // checked_index in stanlir_interp.cpp).
     emit_check_failed(ImportId::CheckIndex, [&] {
       c.local_get(l_ctx_);
       c.local_get(l_f0_);
-      c.f64_const(1.0);
-      c.u8(kOpF64Add);
       c.i64_const(size);
-      c.i32_const(0);
+      c.i32_const(static_cast<int32_t>(0xFFFFFFFFu));
     });
     c.end();
     c.local_get(l_f0_);
@@ -1358,7 +1349,8 @@ class FuncEmitter {
     c.i32_const(0);
     c.local_set(acc);
     int64_t stride = 1;
-    for (int d = 0; d < n_idx; ++d) {
+    for (int j = 0; j < n_idx; ++j) {
+      const int d = t.layout == 0 ? j : n_idx - 1 - j;
       const int64_t dim = d < t.rank ? t.dims[static_cast<size_t>(d)] : 1;
       index(m_.in(op, first_idx + d), dim);
       if (stride != 1) {
@@ -1638,7 +1630,6 @@ class FuncEmitter {
     WasmBuf& c = out_->code;
     switch (uop) {
       case UnaryOp::Neg:
-      case UnaryOp::INeg:
         c.simd(kSimdF64x2Neg);
         break;
       case UnaryOp::Sqrt:
@@ -1650,7 +1641,6 @@ class FuncEmitter {
         c.simd(kSimdF64x2Mul);
         break;
       case UnaryOp::Fabs:
-      case UnaryOp::IAbs:
         c.simd(kSimdF64x2Abs);
         break;
       case UnaryOp::Floor:
@@ -1689,15 +1679,12 @@ class FuncEmitter {
     WasmBuf& c = out_->code;
     switch (bop) {
       case BinaryOp::Add:
-      case BinaryOp::IAdd:
         c.simd(kSimdF64x2Add);
         break;
       case BinaryOp::Sub:
-      case BinaryOp::ISub:
         c.simd(kSimdF64x2Sub);
         break;
       case BinaryOp::Mul:
-      case BinaryOp::IMul:
         c.simd(kSimdF64x2Mul);
         break;
       case BinaryOp::Div:
@@ -2624,6 +2611,8 @@ class FuncEmitter {
           // cells or from -0.0 (an inactive side goes to a sink).
           LocalGuard oa0(this, kValF64), oa1(this, kValF64), ob0(this, kValF64),
               ob1(this, kValF64);
+          const bool aliased_cells = act_a && act_b && da.tile < 0 &&
+                                     db.tile < 0 && da.cell == db.cell;
           const uint32_t oa[2] = {oa0, oa1}, ob[2] = {ob0, ob1};
           for (uint8_t k = 0; k < L.W; ++k) {
             c.local_get(l_scratch_);
@@ -2633,7 +2622,7 @@ class FuncEmitter {
               c.f64_const(-0.0);
             c.f64_store(0);
             c.local_get(l_scratch_);
-            if (act_b && db.tile < 0)
+            if (act_b && db.tile < 0 && !aliased_cells)
               lane_extract(L, db.cell, k);
             else
               c.f64_const(-0.0);
@@ -2648,10 +2637,17 @@ class FuncEmitter {
             emit_call(ImportId::BinaryPullback);
             c.local_get(l_scratch_);
             c.f64_load(0);
+            if (aliased_cells) {
+              c.local_get(l_scratch_);
+              c.f64_load(8);
+              c.u8(kOpF64Add);
+            }
             c.local_set(oa[k]);
-            c.local_get(l_scratch_);
-            c.f64_load(8);
-            c.local_set(ob[k]);
+            if (!aliased_cells) {
+              c.local_get(l_scratch_);
+              c.f64_load(8);
+              c.local_set(ob[k]);
+            }
           }
           auto finish = [&](bool act, const Dst& d, const uint32_t* o) {
             if (!act) return;
@@ -2668,7 +2664,7 @@ class FuncEmitter {
               c.local_set(d.cell);
           };
           finish(act_a, da, oa);
-          finish(act_b, db, ob);
+          if (!aliased_cells) finish(act_b, db, ob);
           return true;
         }
         // Add: ca += t, cb += t. Sub: ca += t, cb -= t. Mul: ca += t * b,
@@ -2889,15 +2885,15 @@ class FuncEmitter {
   // count is at least kMinBlockTrips and the indices fit in int32, the trips
   // run in blocks of B lanes, B = 64 unless both bounds are constants and
   // the trip count is below 64 (then B = trip & ~3); the trips past the last
-  // full block run one at a time. Within a block each lane computes what the
-  // interpreter's lane computes (see BlockPass) and stores its target,
-  // shadow and indexed terms in tiles. After the block, a kForChunkReduce
-  // loop with B = 64 folds each tile into the target or its cell with
-  // chunk_reduce_64_plain and the tentative combine; otherwise, or when a
-  // combine overflows, the lanes fold one at a time in lane order. The
-  // indexed terms are added last, lane by lane. The interpreter replays a
-  // block that fails a check trip by trip, which throws at the first failing
-  // trip; the lanes here run in trip order and throw at the same trip.
+  // full block run in SIMD pairs (with a final scalar lane if odd). Within a
+  // block each lane computes what the interpreter's lane computes (see
+  // BlockPass) and stores its target, shadow and indexed terms in tiles. After
+  // the block, a kForChunkReduce loop with B = 64 folds each tile into the
+  // target or its cell with chunk_reduce_64_plain and the tentative combine;
+  // otherwise, or when a combine overflows, the lanes fold one at a time in
+  // lane order. The indexed terms are added last, lane by lane. The interpreter
+  // replays a block that fails a check trip by trip, which throws at the first
+  // failing trip; the lanes here run in trip order and throw at the same trip.
   // Returns false only on an emission error; *emitted tells whether the
   // loop was emitted here.
   bool try_emit_block_for(const Op& op, uint32_t lo, uint32_t trip,
@@ -3474,7 +3470,7 @@ class FuncEmitter {
             depth = 1;
           }
           emit_chunk_tree(shadow_tiles[k], cs);
-          emit_chunk_combine(tents[ti].s, tents[ti].e, tents[ti].coff >= 0, cs,
+          emit_chunk_combine(tents[ti].s, tents[ti].e, sw.compensated, cs,
                              depth);
           if (depth) c.end();
         }
@@ -5341,22 +5337,51 @@ class FuncEmitter {
         emit_checked_run_start(n, val_len(b));
         LocalGuard sb_i(this, kValI32);
         c.local_set(sb_i);
+        LocalGuard seed_l(this, kValF64);
         load_val_scalar(seed);
-        c.local_set(l_f0_);
-        if ((op.law & 1u) && adj_off(dst_a) >= 0) {
-          push_addr_idx(l_adj_, adj_off(dst_a), sa_i);
-          push_addr_idx(l_vals_, val_off(b), sb_i);
-          c.i64_const(n);
-          c.local_get(l_f0_);
-          emit_call(ImportId::DotPullback);
-        }
-        if ((op.law & 2u) && adj_off(dst_b) >= 0) {
-          push_addr_idx(l_adj_, adj_off(dst_b), sb_i);
-          push_addr_idx(l_vals_, val_off(a), sa_i);
-          c.i64_const(n);
-          c.local_get(l_f0_);
-          emit_call(ImportId::DotPullback);
-        }
+        c.local_set(seed_l);
+        auto emit_dot_side = [&](ValueId dst, uint32_t s_dst, ValueId other,
+                                 uint32_t s_other) {
+          if (adj_off(dst) < 0) return;
+          if (comp && comp_off(dst) >= 0) {
+            if (scratch_doubles_ < n) scratch_doubles_ = n;
+            {
+              LocalGuard k(this, kValI32);
+              loop_begin(k, n);
+              push_addr_idx(l_scratch_, 0, k);
+              c.f64_const(-0.0);
+              c.f64_store();
+              loop_end(k, n);
+            }
+            c.local_get(l_scratch_);
+            push_addr_idx(l_vals_, val_off(other), s_other);
+            c.i64_const(n);
+            c.local_get(seed_l);
+            emit_call(ImportId::DotPullback);
+            {
+              LocalGuard k(this, kValI32), dst_idx(this, kValI32),
+                  term_l(this, kValF64);
+              loop_begin(k, n);
+              push_addr_idx(l_scratch_, 0, k);
+              c.f64_load();
+              c.local_set(term_l);
+              c.local_get(s_dst);
+              c.local_get(k);
+              c.u8(kOpI32Add);
+              c.local_set(dst_idx);
+              emit_adj_update_elem(dst, dst_idx, term_l, false, true);
+              loop_end(k, n);
+            }
+          } else {
+            push_addr_idx(l_adj_, adj_off(dst), s_dst);
+            push_addr_idx(l_vals_, val_off(other), s_other);
+            c.i64_const(n);
+            c.local_get(seed_l);
+            emit_call(ImportId::DotPullback);
+          }
+        };
+        if (op.law & 1u) emit_dot_side(dst_a, sa_i, b, sb_i);
+        if (op.law & 2u) emit_dot_side(dst_b, sb_i, a, sa_i);
         return true;
       }
       case AdjMode::ReduceRule:
@@ -5831,24 +5856,6 @@ double stanli_wasm_math_unary(stanli::ir::WasmExecCtx* ctx, int32_t op,
   }
 }
 
-double stanli_wasm_math_binary(stanli::ir::WasmExecCtx* ctx, int32_t op,
-                               double a, double b) noexcept {
-  const void* const* fns = stanli_jit_default_fns();
-  double y = 0.0;
-  stanli::ir::IrFrame* fr = frame_of(ctx);
-  if (!fr) {
-    if (ctx) ctx->status = 1;
-    return 0.0;
-  }
-  auto bval = reinterpret_cast<stanli_jit_binary_value_fn>(
-      const_cast<void*>(fns[STANLI_JIT_FN_BINARY_VALUE]));
-  auto* f = reinterpret_cast<stanli_jit_frame*>(fr);
-  if (bval(f, static_cast<uint32_t>(op), a, b, &y) != 0 && ctx) {
-    ctx->status = 1;
-  }
-  return y;
-}
-
 double stanli_wasm_math_ternary(stanli::ir::WasmExecCtx* ctx, int32_t op,
                                 double a, double b, double c) noexcept {
   using stanli::ir::TernaryOp;
@@ -5874,10 +5881,15 @@ double stanli_wasm_math_ternary(stanli::ir::WasmExecCtx* ctx, int32_t op,
 int32_t stanli_wasm_table_value(stanli::ir::WasmExecCtx* ctx,
                                 uint32_t op_and_table, double x,
                                 double* out) noexcept {
+  stanli::ir::IrFrame* fr = frame_of(ctx);
+  if (!fr) {
+    if (ctx) ctx->status = 1;
+    return 1;
+  }
   const void* const* fns = stanli_jit_default_fns();
   auto uval = reinterpret_cast<stanli_jit_unary_value_fn>(
       const_cast<void*>(fns[STANLI_JIT_FN_UNARY_VALUE]));
-  auto* f = reinterpret_cast<stanli_jit_frame*>(frame_of(ctx));
+  auto* f = reinterpret_cast<stanli_jit_frame*>(fr);
   const int32_t rc = uval(f, op_and_table, x, out);
   if (rc != 0 && ctx) ctx->status = 1;
   return rc;
@@ -5893,10 +5905,15 @@ double stanli_wasm_table_pullback(uint32_t op_and_table, double x, double y,
 
 int32_t stanli_wasm_binary_value(stanli::ir::WasmExecCtx* ctx, uint32_t op,
                                  double a, double b, double* out) noexcept {
+  stanli::ir::IrFrame* fr = frame_of(ctx);
+  if (!fr) {
+    if (ctx) ctx->status = 1;
+    return 1;
+  }
   const void* const* fns = stanli_jit_default_fns();
   auto bval = reinterpret_cast<stanli_jit_binary_value_fn>(
       const_cast<void*>(fns[STANLI_JIT_FN_BINARY_VALUE]));
-  auto* f = reinterpret_cast<stanli_jit_frame*>(frame_of(ctx));
+  auto* f = reinterpret_cast<stanli_jit_frame*>(fr);
   const int32_t rc = bval(f, op, a, b, out);
   if (rc != 0 && ctx) ctx->status = 1;
   return rc;
@@ -5992,10 +6009,25 @@ int32_t stanli_wasm_message(stanli::ir::WasmExecCtx* ctx, uint32_t fn_idx,
 
 int32_t stanli_wasm_check_index(stanli::ir::WasmExecCtx* ctx, double raw,
                                 int64_t size, uint32_t sub) noexcept {
+  stanli::ir::IrFrame* fr = frame_of(ctx);
+  if (!fr) {
+    if (ctx) ctx->status = 1;
+    return 1;
+  }
+  if (sub == 0xFFFFFFFFu) {
+    if (!(raw >= -9.0e15 && raw <= 9.0e15) || raw != std::trunc(raw)) {
+      fr->exception = std::make_exception_ptr(
+          std::domain_error("StanLIR: index is not an integer"));
+      if (ctx) ctx->status = 1;
+      return 1;
+    }
+    raw += 1.0;
+    sub = 0;
+  }
   const void* const* fns = stanli_jit_default_fns();
   auto ci = reinterpret_cast<stanli_jit_check_index_fn>(
       const_cast<void*>(fns[STANLI_JIT_FN_CHECK_INDEX]));
-  auto* f = reinterpret_cast<stanli_jit_frame*>(frame_of(ctx));
+  auto* f = reinterpret_cast<stanli_jit_frame*>(fr);
   const int32_t rc = ci(f, raw, size, sub);
   if (ctx) ctx->status = 1;
   return rc;

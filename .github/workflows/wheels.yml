@@ -3084,6 +3084,8 @@ jobs:
             browser-compilers/stanli-compiler.js
           node tests/test_wasm_smoke.cjs build-wasm/stanli.js \
             browser-compilers/stanli-compiler.js
+          node tests/test_wasm_jit_parity.cjs build-wasm/stanli.js \
+            browser-compilers/stanli-compiler.js --no-pdb
       - uses: actions/upload-artifact@v4
         with:
           name: wasm
