@@ -472,8 +472,8 @@ void ode_adjoint_fwd(KernelCtx& ctx) {
       return;
     }
   }
-  const auto solution = solve(spec, y0, t0, ts, theta,
-                              ctx.n_in == 5 ? ctx.in[4].data : nullptr);
+  const auto solution =
+      solve(spec, y0, t0, ts, theta, ctx.n_in == 5 ? ctx.in[4].data : nullptr);
   if ((int64_t)solution.size() * S != ctx.out.len)
     throw std::runtime_error(
         "ode_adjoint_tol_ctl: result shape disagrees with output times");

@@ -91,9 +91,8 @@ auto dispatch_algebra_solve(const AlgebraSpec& spec, const MirSystem& system,
                                         steps, nullptr, y);
   }
   if (spec.solver == AlgebraSpec::Newton)
-    return stan::math::algebra_solver_newton(system, x, y, spec.x_r, spec.x_i,
-                                             nullptr, relative, function,
-                                             steps);
+    return stan::math::algebra_solver_newton(
+        system, x, y, spec.x_r, spec.x_i, nullptr, relative, function, steps);
   return stan::math::algebra_solver(system, x, y, spec.x_r, spec.x_i, nullptr,
                                     relative, function, steps);
 }
@@ -140,10 +139,9 @@ void algebra_fwd(KernelCtx& ctx) {
   Eigen::MatrixXd jacobian;
   stan::math::jacobian(
       [&](const auto& y_var) {
-        return dispatch_algebra_solve(spec, system, variadic_system, x, y_var,
-                                      spec.relative_tolerance,
-                                      spec.function_tolerance,
-                                      spec.max_num_steps);
+        return dispatch_algebra_solve(
+            spec, system, variadic_system, x, y_var, spec.relative_tolerance,
+            spec.function_tolerance, spec.max_num_steps);
       },
       y, solved, jacobian);
   if (solved.size() != ctx.out.len || jacobian.rows() != ctx.out.len ||

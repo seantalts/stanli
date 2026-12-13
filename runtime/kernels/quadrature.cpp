@@ -410,109 +410,109 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
     ctx.out.data[0] = run_integrator(eval_f_plain);
     if constexpr (ActiveA || ActiveB) write_endpoint_partials();
     return;
-  }
-
-  // ws.row[j] holds parameter j's partial.
-  const bool use_cache = spec.parameter_count > 0 &&
-                         n_th <= QuadratureWorkspace::kNodeCacheMaxParams &&
-                         !spec.direct_adj->has_effect;
-  ws.row.resize(n_th);
-  // f at (x, xc), leaving d f / d theta in ws.row.
-  auto eval_gradient = [&](double x, double xc) -> double {
-    const double* inputs[4] = {&x, &xc, nullptr, nullptr};
-    size_t n_inputs = 2;
-    if (n_th) inputs[n_inputs++] = theta;
-    if (!spec.x_r.empty()) inputs[n_inputs++] = x_r;
-    double fx = 0.0;
-    double* cols[4] = {nullptr, nullptr, n_th ? ws.row.data() : nullptr,
-                       nullptr};
-    const int64_t stride[4] = {0, 0, static_cast<int64_t>(n_th), 0};
-    cb.jacobian(ir::JacobianIo{inputs, &fx, cols, stride});
-    return fx;
-  };
-  auto integrate_param_grads = [&](auto&& make_grad_fn) {
-    write_endpoint_partials();
-    for (size_t j = 0; j < n_th; ++j) {
-      const double adj_j = run_integrator(make_grad_fn(j));
-      if (stan::math::is_nan(adj_j)) {
-        stan::math::throw_domain_error("gradient_of_f", "The gradient of f",
-                                       j, "is nan for parameter ", "");
-      }
-      ctx.scratch[2 + static_cast<int64_t>(j)] = adj_j;
-    }
-  };
-
-  if (use_cache) {
-    ws.reset_node_cache(n_th);
-    const uint32_t gen = ws.node_cache_gen;
-    auto eval_node = [&](double x, double xc, double* out_f,
-                         const double** out_g) -> bool {
-      const uint64_t xb = QuadratureWorkspace::double_bits(x);
-      const uint64_t xcb = QuadratureWorkspace::double_bits(xc);
-      const size_t start = QuadratureWorkspace::hash_node(xb, xcb);
-      size_t empty_slot = QuadratureWorkspace::kNodeCacheSize;
-      for (size_t probe = 0; probe < QuadratureWorkspace::kNodeCacheMaxProbe;
-           ++probe) {
-        const size_t slot =
-            (start + probe) & QuadratureWorkspace::kNodeCacheMask;
-        const auto& entry = ws.node_cache[slot];
-        if (entry.gen != gen) {
-          empty_slot = slot;
-          break;
+  } else {
+    // ws.row[j] holds parameter j's partial.
+    const bool use_cache = spec.parameter_count > 0 &&
+                           n_th <= QuadratureWorkspace::kNodeCacheMaxParams &&
+                           !spec.direct_adj->has_effect;
+    ws.row.resize(n_th);
+    // f at (x, xc), leaving d f / d theta in ws.row.
+    auto eval_gradient = [&](double x, double xc) -> double {
+      const double* inputs[4] = {&x, &xc, nullptr, nullptr};
+      size_t n_inputs = 2;
+      if (n_th) inputs[n_inputs++] = theta;
+      if (!spec.x_r.empty()) inputs[n_inputs++] = x_r;
+      double fx = 0.0;
+      double* cols[4] = {nullptr, nullptr, n_th ? ws.row.data() : nullptr,
+                         nullptr};
+      const int64_t stride[4] = {0, 0, static_cast<int64_t>(n_th), 0};
+      cb.jacobian(ir::JacobianIo{inputs, &fx, cols, stride});
+      return fx;
+    };
+    auto integrate_param_grads = [&](auto&& make_grad_fn) {
+      write_endpoint_partials();
+      for (size_t j = 0; j < n_th; ++j) {
+        const double adj_j = run_integrator(make_grad_fn(j));
+        if (stan::math::is_nan(adj_j)) {
+          stan::math::throw_domain_error("gradient_of_f", "The gradient of f",
+                                         j, "is nan for parameter ", "");
         }
-        if (entry.x_bits == xb && entry.xc_bits == xcb) {
-          *out_f = entry.f_val;
-          *out_g = ws.node_grads.data() + slot * n_th;
+        ctx.scratch[2 + static_cast<int64_t>(j)] = adj_j;
+      }
+    };
+
+    if (use_cache) {
+      ws.reset_node_cache(n_th);
+      const uint32_t gen = ws.node_cache_gen;
+      auto eval_node = [&](double x, double xc, double* out_f,
+                           const double** out_g) -> bool {
+        const uint64_t xb = QuadratureWorkspace::double_bits(x);
+        const uint64_t xcb = QuadratureWorkspace::double_bits(xc);
+        const size_t start = QuadratureWorkspace::hash_node(xb, xcb);
+        size_t empty_slot = QuadratureWorkspace::kNodeCacheSize;
+        for (size_t probe = 0; probe < QuadratureWorkspace::kNodeCacheMaxProbe;
+             ++probe) {
+          const size_t slot =
+              (start + probe) & QuadratureWorkspace::kNodeCacheMask;
+          const auto& entry = ws.node_cache[slot];
+          if (entry.gen != gen) {
+            empty_slot = slot;
+            break;
+          }
+          if (entry.x_bits == xb && entry.xc_bits == xcb) {
+            *out_f = entry.f_val;
+            *out_g = ws.node_grads.data() + slot * n_th;
+            return true;
+          }
+        }
+        const double fx = eval_gradient(x, xc);
+        *out_f = fx;
+        if (empty_slot < QuadratureWorkspace::kNodeCacheSize) {
+          auto& entry = ws.node_cache[empty_slot];
+          entry.x_bits = xb;
+          entry.xc_bits = xcb;
+          entry.f_val = fx;
+          entry.gen = gen;
+          double* gdst = ws.node_grads.data() + empty_slot * n_th;
+          for (size_t p = 0; p < n_th; ++p) {
+            double g = ws.row[p];
+            if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
+            gdst[p] = g;
+          }
+          *out_g = gdst;
           return true;
         }
-      }
-      const double fx = eval_gradient(x, xc);
-      *out_f = fx;
-      if (empty_slot < QuadratureWorkspace::kNodeCacheSize) {
-        auto& entry = ws.node_cache[empty_slot];
-        entry.x_bits = xb;
-        entry.xc_bits = xcb;
-        entry.f_val = fx;
-        entry.gen = gen;
-        double* gdst = ws.node_grads.data() + empty_slot * n_th;
-        for (size_t p = 0; p < n_th; ++p) {
-          double g = ws.row[p];
-          if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
-          gdst[p] = g;
-        }
-        *out_g = gdst;
-        return true;
-      }
-      return false;
-    };
-    ctx.out.data[0] = run_integrator([&](double x, double xc) -> double {
-      double fx = 0.0;
-      const double* g = nullptr;
-      eval_node(x, xc, &fx, &g);
-      return fx;
-    });
-    integrate_param_grads([&](size_t j) {
-      return [&, j](double x, double xc) -> double {
+        return false;
+      };
+      ctx.out.data[0] = run_integrator([&](double x, double xc) -> double {
         double fx = 0.0;
         const double* g = nullptr;
-        if (eval_node(x, xc, &fx, &g)) return g[j];
-        double gj = ws.row[j];
-        if (stan::math::is_nan(gj) && fx == 0.0) gj = 0.0;
-        return gj;
+        eval_node(x, xc, &fx, &g);
+        return fx;
+      });
+      integrate_param_grads([&](size_t j) {
+        return [&, j](double x, double xc) -> double {
+          double fx = 0.0;
+          const double* g = nullptr;
+          if (eval_node(x, xc, &fx, &g)) return g[j];
+          double gj = ws.row[j];
+          if (stan::math::is_nan(gj) && fx == 0.0) gj = 0.0;
+          return gj;
+        };
+      });
+      return;
+    }
+
+    ctx.out.data[0] = run_integrator(eval_f_plain);
+    integrate_param_grads([&](size_t j) {
+      return [&, j](double x, double xc) -> double {
+        const double fx = eval_gradient(x, xc);
+        double g = ws.row[j];
+        if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
+        return g;
       };
     });
-    return;
   }
-
-  ctx.out.data[0] = run_integrator(eval_f_plain);
-  integrate_param_grads([&](size_t j) {
-    return [&, j](double x, double xc) -> double {
-      const double fx = eval_gradient(x, xc);
-      double g = ws.row[j];
-      if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
-      return g;
-    };
-  });
 }
 
 template <bool ActiveA, bool ActiveB, bool ActiveTheta>

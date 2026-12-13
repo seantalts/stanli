@@ -345,9 +345,9 @@ class DirectRkSystem {
       if constexpr (ThetaAutodiff) {
         for (size_t lane = 0; lane < theta_source_; ++lane) {
           const size_t off = states_ + states_ * (y_lanes + lane);
-          dz[off + output] = sens_rhs_dot(
-              jy_row, z.data() + off, states_,
-              workspace_.J_theta[output * theta_source_ + lane]);
+          dz[off + output] =
+              sens_rhs_dot(jy_row, z.data() + off, states_,
+                           workspace_.J_theta[output * theta_source_ + lane]);
         }
       }
     }
@@ -455,8 +455,8 @@ DirectSolveSetup prepare_direct_solve(KernelCtx& ctx, const OdeSpec& spec,
     std::fill(ctx.scratch,
               ctx.scratch + static_cast<size_t>(ctx.out.len) * width, 0.0);
   }
-  return DirectSolveSetup{states, theta_source, y_lanes, num_sens,
-                          function_name, rtol, atol, max_steps};
+  return DirectSolveSetup{states,        theta_source, y_lanes, num_sens,
+                          function_name, rtol,         atol,    max_steps};
 }
 
 template <bool YAutodiff, bool ThetaAutodiff>
@@ -475,9 +475,8 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
   DirectRkWorkspace& workspace =
       ctx.state ? static_cast<OdeState*>(ctx.state)->direct_rk
                 : local_workspace;
-  const DirectSolveSetup setup =
-      prepare_direct_solve<YAutodiff, ThetaAutodiff>(
-          ctx, spec, t0, ts_values, n_ts, width, controls, workspace);
+  const DirectSolveSetup setup = prepare_direct_solve<YAutodiff, ThetaAutodiff>(
+      ctx, spec, t0, ts_values, n_ts, width, controls, workspace);
   const size_t states = setup.states;
   const size_t theta_source = setup.theta_source;
   const size_t y_lanes = setup.y_lanes;
@@ -604,9 +603,9 @@ struct DirectCvodesCallbacks {
           const double* s_in = NV_DATA_S(yS[y_lanes + lane]);
           double* s_out = NV_DATA_S(ySdot[y_lanes + lane]);
           for (size_t output = 0; output < n; ++output)
-            s_out[output] = sens_rhs_dot(
-                jy + output * n, s_in, n,
-                jth[output * self->theta_source + lane]);
+            s_out[output] =
+                sens_rhs_dot(jy + output * n, s_in, n,
+                             jth[output * self->theta_source + lane]);
         }
       }
       return 0;
@@ -635,9 +634,8 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
   DirectCvodesCache& cache =
       ctx.state ? static_cast<OdeState*>(ctx.state)->direct_cvodes
                 : local_cache;
-  const DirectSolveSetup setup =
-      prepare_direct_solve<YAutodiff, ThetaAutodiff>(
-          ctx, spec, t0, ts_values, n_ts, width, controls, workspace);
+  const DirectSolveSetup setup = prepare_direct_solve<YAutodiff, ThetaAutodiff>(
+      ctx, spec, t0, ts_values, n_ts, width, controls, workspace);
   const size_t states = setup.states;
   const size_t theta_source = setup.theta_source;
   const size_t y_lanes = setup.y_lanes;
@@ -822,8 +820,7 @@ void ode_fwd_typed(KernelCtx& ctx, const OdeSpec& s) {
     std::vector<T_y0> z0(ctx.in[0].data, ctx.in[0].data + S);
     std::vector<T_theta> th(ctx.in[1].data, ctx.in[1].data + P);
     const std::vector<double> ts(ts_values, ts_values + N);
-    const auto solv =
-        solve(s, z0, th, t0_value, ts, ode_runtime_controls(ctx));
+    const auto solv = solve(s, z0, th, t0_value, ts, ode_runtime_controls(ctx));
     for (size_t n = 0; n < solv.size(); ++n)
       for (int64_t k = 0; k < S; ++k)
         ctx.out.data[(int64_t)n * S + k] = solv[n][k];
@@ -900,8 +897,7 @@ void ode_bwd(KernelCtx& ctx) {
   // Input 4 (when n_in == 5) is runtime controls and never carries adjoints.
   const int end_in = ctx.n_in >= 4 ? 4 : 2;
   scatter_jacobian_bwd(
-      ctx, 0, end_in,
-      static_cast<uint8_t>(solver_activity(ctx).byte() & 0xfu));
+      ctx, 0, end_in, static_cast<uint8_t>(solver_activity(ctx).byte() & 0xfu));
 }
 
 int64_t ode_scratch(const Op& op, const Slot* slots) {
