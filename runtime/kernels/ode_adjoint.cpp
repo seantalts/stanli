@@ -13,7 +13,6 @@
 // right-hand side) runs stan-math's solve instead, which raises its error.
 #include <stanli/fixed_nvector.hpp>
 #include <stanli/stanlir_model_runner.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
 
@@ -40,7 +39,6 @@ using stan::math::var;
 
 struct AdjointRhs {
   const OdeAdjointSpec* spec;
-  EvalState* eval_state = nullptr;
   mutable CallbackRunner runner{spec->prog};
 
   template <typename T_time, typename T_y, typename T_param>
@@ -77,12 +75,11 @@ class DirectAdjoint {
   // run instead (it then raises the error).
   bool forward(const OdeAdjointSpec& spec, const double* y0, int64_t S,
                double t0, const double* ts, int64_t N, const double* theta,
-               int64_t P, EvalState* eval_state) {
+               int64_t P) {
     valid_ = false;
     if (!spec.prog || !arguments_valid(spec, y0, S, t0, ts, N, theta, P))
       return false;
     spec_ = &spec;
-    eval_state_ = eval_state;
     S_ = S;
     N_ = N;
     P_ = P;
@@ -397,7 +394,6 @@ class DirectAdjoint {
   }
 
   const OdeAdjointSpec* spec_ = nullptr;
-  EvalState* eval_state_ = nullptr;
   CallbackRunner cb_;
   int64_t S_ = 0, N_ = 0, P_ = 0, n_in_ = 0;
   double t0_ = 0;
@@ -427,7 +423,7 @@ KernelState* make_ode_adjoint_state(const Op&, const Slot*) {
 template <typename T_y0, typename T_t0, typename T_ts, typename T_theta>
 auto solve(const OdeAdjointSpec& spec, const T_y0& y0, const T_t0& t0,
            const std::vector<T_ts>& ts, const std::vector<T_theta>& theta,
-           const double* controls, EvalState* state) {
+           const double* controls) {
   const Eigen::Index S = y0.size();
   Eigen::Map<const Eigen::VectorXd> atol_forward(
       controls ? controls + 1 : spec.absolute_tolerance_forward.data(),
@@ -436,7 +432,7 @@ auto solve(const OdeAdjointSpec& spec, const T_y0& y0, const T_t0& t0,
       controls ? controls + S + 2 : spec.absolute_tolerance_backward.data(),
       controls ? S : (Eigen::Index)spec.absolute_tolerance_backward.size());
   return stan::math::ode_adjoint_tol_ctl(
-      AdjointRhs{&spec, state}, y0, t0, ts,
+      AdjointRhs{&spec}, y0, t0, ts,
       controls ? controls[0] : spec.relative_tolerance_forward, atol_forward,
       controls ? controls[S + 1] : spec.relative_tolerance_backward,
       atol_backward,
@@ -466,8 +462,8 @@ void ode_adjoint_fwd(KernelCtx& ctx) {
   if (ctx.n_in != 5 && ctx.state && solver_activity(ctx).any()) {
     DirectAdjoint& direct = static_cast<OdeAdjointState*>(ctx.state)->direct;
     if (direct.forward(spec, ctx.in[0].data, S, t0, ts.data(),
-                       (int64_t)ts.size(), theta.data(), (int64_t)theta.size(),
-                       ctx.eval_state)) {
+                       (int64_t)ts.size(), theta.data(),
+                       (int64_t)theta.size())) {
       if ((int64_t)ts.size() * S != ctx.out.len)
         throw std::runtime_error(
             "ode_adjoint_tol_ctl: result shape disagrees with output times");
@@ -477,8 +473,7 @@ void ode_adjoint_fwd(KernelCtx& ctx) {
     }
   }
   const auto solution =
-      solve(spec, y0, t0, ts, theta, ctx.n_in == 5 ? ctx.in[4].data : nullptr,
-            ctx.eval_state);
+      solve(spec, y0, t0, ts, theta, ctx.n_in == 5 ? ctx.in[4].data : nullptr);
   if ((int64_t)solution.size() * S != ctx.out.len)
     throw std::runtime_error(
         "ode_adjoint_tol_ctl: result shape disagrees with output times");
@@ -502,7 +497,7 @@ void ode_adjoint_bwd(KernelCtx& ctx) {
     const double* tsv = ctx.in[2].data;
     const double* thv = ctx.in[3].data;
     if (direct.holds(y0v, S, t0v, tsv, N, thv, P) ||
-        direct.forward(spec, y0v, S, t0v, tsv, N, thv, P, ctx.eval_state)) {
+        direct.forward(spec, y0v, S, t0v, tsv, N, thv, P)) {
       std::vector<double>& a = direct.adjoint_buffer(S + 1 + N + P);
       if (direct.backward(ctx.out_adj_vec.data, a.data(), a.data() + S,
                           a.data() + S + 1, a.data() + S + 1 + N)) {
@@ -532,7 +527,7 @@ void ode_adjoint_bwd(KernelCtx& ctx) {
   theta.reserve((size_t)P);
   for (int64_t i = 0; i < P; ++i) theta.emplace_back(ctx.in[3].data[i]);
 
-  const auto solution = solve(spec, y0, t0, ts, theta, nullptr, ctx.eval_state);
+  const auto solution = solve(spec, y0, t0, ts, theta, nullptr);
   var weighted = 0.0;
   for (int64_t n = 0; n < N; ++n)
     for (int64_t i = 0; i < S; ++i)

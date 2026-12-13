@@ -2237,15 +2237,6 @@ double wiener_run(KernelCtx& ctx, unsigned active, WienerPass pass) {
                                  : wiener_run_as<false>(ctx, active, pass);
 }
 
-double* ordered_aligned_tls_work(std::size_t count) {
-  thread_local std::vector<double> buf;
-  const std::size_t need = count + 8;
-  if (buf.size() < need) buf.resize(need);
-  double* p = buf.data();
-  while (reinterpret_cast<std::uintptr_t>(p) % 64 != 0) ++p;
-  return p;
-}
-
 struct OrderedOut {
   double* lambda_buf;
   int64_t lambda_len;
@@ -2264,94 +2255,186 @@ void zero_ordered(const OrderedOut& o) {
   }
 }
 
-template <typename Lambda>
-void ordered_logistic_summed(const Lambda& lambda_val, const int* y,
-                             Eigen::Index N, int K, const double* cut,
-                             double* work, const OrderedOut& o) {
-  using Arr = Eigen::Map<Eigen::ArrayXd, Eigen::Aligned64>;
-  using OutView = Eigen::Map<Eigen::Array<double, -1, 1>>;
-  const Eigen::Index S = (N + 7) & ~Eigen::Index{7};
-  Arr cuts_y1(work, N), cuts_y2(work + S, N), cut1(work + 2 * S, N),
-      cut2(work + 3 * S, N), exp_m_abs_cut1(work + 4 * S, N),
-      exp_m_abs_cut2(work + 5 * S, N), exp_cuts_diff(work + 6 * S, N),
-      inv_logit_neg_cut2(work + 7 * S, N), inv_logit_neg_cut1(work + 8 * S, N),
-      d1(work + 9 * S, N), d2(work + 10 * S, N);
-  for (Eigen::Index i = 0; i < N; ++i) {
-    const int c = y[i];
-    cuts_y1(i) = c != K ? cut[c - 1] : INFINITY;
-    cuts_y2(i) = c != 1 ? cut[c - 2] : -INFINITY;
-  }
-  cut2 = lambda_val - cuts_y2;
-  cut1 = lambda_val - cuts_y1;
-  auto m_log_1p_exp_cut1 =
-      (cut1 > 0.0).select(-cut1, 0) - (-cut1.abs()).exp().log1p();
-  auto m_log_1p_exp_m_cut2 =
-      (cut2 <= 0.0).select(cut2, 0) - (-cut2.abs()).exp().log1p();
-  Eigen::Map<const Eigen::Matrix<int, Eigen::Dynamic, 1>> y_vec(y, N);
-  auto log1m_exp_cuts_diff = stan::math::log1m_exp(cut1 - cut2);
-  d1 = y_vec.cwiseEqual(1).select(
-      m_log_1p_exp_cut1,
-      y_vec.cwiseEqual(K).select(
-          m_log_1p_exp_m_cut2,
-          m_log_1p_exp_m_cut2 + log1m_exp_cuts_diff + m_log_1p_exp_cut1));
-  for (Eigen::Index i = 0; i < N; ++i) {
-    if (y[i] != 1 && y[i] != K && cut1(i) == cut2(i) &&
-        cuts_y2(i) < cuts_y1(i)) {
-      const double delta = cuts_y2(i) - cuts_y1(i);
-      const double em1 = std::expm1(delta);
-      const double l1m = std::log(-em1);
-      d1(i) = (cut2(i) <= 0.0 ? cut2(i) : 0.0) -
-              std::log1p(std::exp(-std::abs(cut2(i)))) + l1m +
-              (cut1(i) > 0.0 ? -cut1(i) : 0.0) -
-              std::log1p(std::exp(-std::abs(cut1(i))));
+template <bool NeedGrad, bool UseComp, bool ScalarY>
+double ordered_logistic_loop(
+    const double* __restrict loc, const int* __restrict y, int64_t N,
+    const double* __restrict cut, int64_t n_cuts,
+    const double* __restrict log1m_exp_diff, const double* __restrict ediff_tbl,
+    const double* __restrict ediff_ratio, double* __restrict d_loc,
+    double* __restrict cut_sum, double* __restrict cut_err,
+    double* __restrict cut_chunk) {
+  const int n_classes = static_cast<int>(n_cuts) + 1;
+  double logp_sum = 0.0;
+  double logp_err = 0.0;
+  constexpr int64_t kChunk = 64;
+  for (int64_t base = 0; base < N; base += kChunk) {
+    const int64_t end = std::min(base + kChunk, N);
+    double lp_blk = 0.0;
+    if constexpr (NeedGrad && UseComp) {
+      std::fill_n(cut_chunk, static_cast<std::size_t>(n_cuts), 0.0);
+    }
+    double* __restrict dst_cuts = (NeedGrad && UseComp) ? cut_chunk : cut_sum;
+    for (int64_t i = base; i < end; ++i) {
+      const int c = ScalarY ? y[0] : y[i];
+      const double li = loc[i];
+      if (c == 1) {
+        const double cut1 = li - cut[0];
+        const double e1 = std::exp(-std::fabs(cut1));
+        lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
+        if constexpr (NeedGrad) {
+          const double d2 = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
+          d_loc[i] = -d2;
+          dst_cuts[0] += d2;
+        }
+      } else if (c == n_classes) {
+        const double cut2 = li - cut[n_cuts - 1];
+        const double e2 = std::exp(-std::fabs(cut2));
+        lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
+        if constexpr (NeedGrad) {
+          const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+          d_loc[i] = inv2;
+          dst_cuts[n_cuts - 1] -= inv2;
+        }
+      } else {
+        const int64_t k = static_cast<int64_t>(c - 2);
+        const double cut1 = li - cut[c - 1];
+        const double cut2 = li - cut[c - 2];
+        double e1, e2, m_lin;
+        if (cut1 >= 0.0) {
+          e1 = std::exp(-cut1);
+          e2 = e1 * ediff_tbl[k];
+          m_lin = -cut1;
+        } else if (cut2 <= 0.0) {
+          e2 = std::exp(cut2);
+          e1 = e2 * ediff_tbl[k];
+          m_lin = cut2;
+        } else {
+          e1 = std::exp(cut1);
+          e2 = std::exp(-cut2);
+          m_lin = 0.0;
+        }
+        lp_blk += (m_lin - std::log1p(e2)) + log1m_exp_diff[k] - std::log1p(e1);
+        if constexpr (NeedGrad) {
+          const double inv1_pos = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
+          const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+          const double r = ediff_ratio[k];
+          const double d1 = inv2 + r;
+          const double d2 = inv1_pos + r;
+          d_loc[i] = inv2 - inv1_pos;
+          dst_cuts[c - 1] += d2;
+          dst_cuts[c - 2] -= d1;
+        }
+      }
+    }
+    if constexpr (UseComp) {
+      two_sum_finite_into(logp_sum, lp_blk, logp_err);
+      if constexpr (NeedGrad) {
+        for (int64_t k = 0; k < n_cuts; ++k) {
+          two_sum_finite_into(cut_sum[k], cut_chunk[k], cut_err[k]);
+        }
+      }
+    } else {
+      logp_sum += lp_blk;
     }
   }
-  const double logp = pairwise_sum(d1.data(), N);
-  exp_m_abs_cut1 = (-cut1.abs()).exp();
-  exp_m_abs_cut2 = (-cut2.abs()).exp();
-  exp_cuts_diff = stan::math::exp(cuts_y2 - cuts_y1);
-  inv_logit_neg_cut2 = (cut2 > 0).select(exp_m_abs_cut2 / (1 + exp_m_abs_cut2),
-                                         1 / (1 + exp_m_abs_cut2));
-  inv_logit_neg_cut1 = (cut1 > 0).select(exp_m_abs_cut1 / (1 + exp_m_abs_cut1),
-                                         1 / (1 + exp_m_abs_cut1));
-  d1 = inv_logit_neg_cut2 - exp_cuts_diff / (exp_cuts_diff - 1);
-  d2 = 1 / (1 - exp_cuts_diff) - inv_logit_neg_cut1;
-  bool close_cuts = false;
-  for (Eigen::Index i = 0; i < N; ++i) {
-    if (exp_cuts_diff(i) == 1.0 && cuts_y2(i) < cuts_y1(i)) {
-      close_cuts = true;
-      const double em1 = std::expm1(cuts_y2(i) - cuts_y1(i));
-      d1(i) = inv_logit_neg_cut2(i) - (1.0 + em1) / em1;
-      d2(i) = -1.0 / em1 - inv_logit_neg_cut1(i);
-    }
+  if constexpr (UseComp) {
+    return std::isfinite(logp_sum) ? (logp_sum + logp_err) : logp_sum;
   }
-  if (o.lambda_len == 1) {
-    o.lambda_buf[0] = close_cuts ? inv_logit_neg_cut2.coeff(0) +
-                                       inv_logit_neg_cut1.coeff(0) - 1.0
-                                 : d1.coeff(0) - d2.coeff(0);
-  } else if (close_cuts) {
-    for (Eigen::Index i = 0; i < N; ++i) {
-      o.lambda_buf[i] =
-          (exp_cuts_diff(i) == 1.0 && cuts_y2(i) < cuts_y1(i))
-              ? inv_logit_neg_cut2(i) + inv_logit_neg_cut1(i) - 1.0
-              : d1(i) - d2(i);
-    }
-  } else {
-    OutView(o.lambda_buf, o.lambda_len) = d1 - d2;
-  }
-  thread_local std::vector<double> sums;
-  sums.assign(static_cast<std::size_t>(K) + 1, 0.0);
-  scatter_add(
-      sums.data(), K + 1, 2 * N,
-      [y](Eigen::Index k) { return y[k / 2] - k % 2; },
-      [&](Eigen::Index k) {
-        return k % 2 == 0 ? d2.coeff(k / 2) : -d1.coeff(k / 2);
-      });
-  std::copy(sums.begin() + 1, sums.begin() + K, o.cut_buf);
-  *o.value = logp;
-  *o.connected = 1.0;
+  return logp_sum;
 }
 
+double ordered_logistic_core_with_bufs(
+    const double* loc, const int* y, int64_t N, bool scalar_y,
+    const double* cut, int64_t n_cuts, double* d_loc, double* d_cuts,
+    double* log1m_exp_diff, double* ediff_tbl, double* ediff_ratio,
+    double* cut_sum, double* cut_err, double* cut_chunk) {
+  const bool need_grad = d_loc != nullptr;
+  constexpr double kNegLn2 = -0.693147180559945309417232121458176568;
+  for (int64_t k = 0; k < n_cuts - 1; ++k) {
+    const double diff = cut[k] - cut[k + 1];
+    if (diff > kNegLn2) {
+      const double em1 = std::expm1(diff);
+      log1m_exp_diff[k] = std::log(-em1);
+      ediff_tbl[k] = 1.0 + em1;
+      ediff_ratio[k] = -(1.0 + em1) / em1;
+    } else {
+      const double ediff = std::exp(diff);
+      log1m_exp_diff[k] = std::log1p(-ediff);
+      ediff_tbl[k] = ediff;
+      ediff_ratio[k] = ediff / (1.0 - ediff);
+    }
+  }
+  const bool use_comp = N > kPairwiseBlock;
+  if (need_grad) {
+    std::fill_n(cut_sum, static_cast<std::size_t>(n_cuts), 0.0);
+    if (use_comp) std::fill_n(cut_err, static_cast<std::size_t>(n_cuts), 0.0);
+  }
+  auto dispatch_scalar = [&](auto ng, auto uc) {
+    if (scalar_y) {
+      return ordered_logistic_loop<ng, uc, true>(
+          loc, y, N, cut, n_cuts, log1m_exp_diff, ediff_tbl, ediff_ratio, d_loc,
+          cut_sum, cut_err, cut_chunk);
+    }
+    return ordered_logistic_loop<ng, uc, false>(
+        loc, y, N, cut, n_cuts, log1m_exp_diff, ediff_tbl, ediff_ratio, d_loc,
+        cut_sum, cut_err, cut_chunk);
+  };
+  double logp = 0.0;
+  if (need_grad) {
+    logp = use_comp ? dispatch_scalar(std::true_type{}, std::true_type{})
+                    : dispatch_scalar(std::true_type{}, std::false_type{});
+    for (int64_t k = 0; k < n_cuts; ++k) {
+      d_cuts[k] = (use_comp && std::isfinite(cut_sum[k]))
+                      ? (cut_sum[k] + cut_err[k])
+                      : cut_sum[k];
+    }
+  } else {
+    logp = use_comp ? dispatch_scalar(std::false_type{}, std::true_type{})
+                    : dispatch_scalar(std::false_type{}, std::false_type{});
+  }
+  return logp;
+}
+
+[[gnu::noinline]] double ordered_logistic_core_heap(
+    const double* loc, const int* y, int64_t N, bool scalar_y,
+    const double* cut, int64_t n_cuts, double* d_loc, double* d_cuts) {
+  const auto nc = static_cast<std::size_t>(n_cuts);
+  std::vector<double> buf(5 * nc);
+  return ordered_logistic_core_with_bufs(
+      loc, y, N, scalar_y, cut, n_cuts, d_loc, d_cuts, buf.data(),
+      buf.data() + nc, buf.data() + 2 * nc, d_cuts, buf.data() + 3 * nc,
+      buf.data() + 4 * nc);
+}
+
+// Single-pass ordered-logistic log-PMF and gradient core shared by
+// ordered_logistic_lpmf_fused and olglm_fwd. Precomputes the n_cuts - 1
+// interior cutpoint terms once using std::expm1 whenever diff > -ln(2)
+// (matching log1m_exp so close cutpoints avoid cancellation), reuses
+// exp(cut[k] - cut[k+1]) to halve exp calls on same-sign interior terms,
+// computes d_loc directly from inv_logit terms, and accumulates logp / d_cuts
+// with chunk-compensated summation for N > kPairwiseBlock.
+double ordered_logistic_core(const double* loc, const int* y, int64_t N,
+                             bool scalar_y, const double* cut, int64_t n_cuts,
+                             double* d_loc, double* d_cuts) {
+  if (n_cuts == 0) {
+    if (d_loc != nullptr) std::fill_n(d_loc, static_cast<std::size_t>(N), 0.0);
+    return 0.0;
+  }
+  constexpr int64_t kStackCuts = 64;
+  if (n_cuts > kStackCuts) {
+    return ordered_logistic_core_heap(loc, y, N, scalar_y, cut, n_cuts, d_loc,
+                                      d_cuts);
+  }
+  double log1m_stack[kStackCuts];
+  double ediff_stack[kStackCuts];
+  double ediff_ratio_stack[kStackCuts];
+  double cut_sum_stack[kStackCuts];
+  double cut_err_stack[kStackCuts];
+  double cut_chunk_stack[kStackCuts];
+  return ordered_logistic_core_with_bufs(
+      loc, y, N, scalar_y, cut, n_cuts, d_loc, d_cuts, log1m_stack, ediff_stack,
+      ediff_ratio_stack, cut_sum_stack, cut_err_stack, cut_chunk_stack);
+}
 void ordered_logistic_lpmf_fused(KernelCtx& ctx,
                                  const VectorizedLayout& layout) {
   static constexpr const char* function = "ordered_logistic";
@@ -2405,23 +2488,12 @@ void ordered_logistic_lpmf_fused(KernelCtx& ctx,
   }
   if (n != (scalar_lambda ? 1 : L))
     stan::math::check_size_match(function, "Integers", n, "Locations", L);
-  const Eigen::Index N = scalar_lambda ? 1 : static_cast<Eigen::Index>(L);
-  constexpr Eigen::Index kStack = 512;
-  const Eigen::Index stride = (N + 7) & ~Eigen::Index{7};
-  const auto run = [&](const auto& lambda_val) {
-    if (N <= kStack) {
-      alignas(64) double work[11 * kStack];
-      ordered_logistic_summed(lambda_val, y, N, K, cut, work, o);
-    } else {
-      ordered_logistic_summed(
-          lambda_val, y, N, K, cut,
-          ordered_aligned_tls_work(static_cast<std::size_t>(11 * stride)), o);
-    }
-  };
-  if (scalar_lambda)
-    run(lambda[0]);
-  else
-    run(lambda_vec);
+  const int64_t N = scalar_lambda ? 1 : L;
+  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
+  *o.value = ordered_logistic_core(lambda, y, N, /*scalar_y=*/false, cut, C,
+                                   need_grad ? o.lambda_buf : nullptr,
+                                   need_grad ? o.cut_buf : nullptr);
+  if (need_grad) *o.connected = 1.0;
 }
 
 void ologistic_fwd(KernelCtx& ctx) {
@@ -3079,7 +3151,7 @@ void olglm_fwd(KernelCtx& ctx) {
   // exp(-|cut|) once per active bound.
   const bool scalar_y = layout.scalar_outcome(0);
   const int64_t n_y = scalar_y ? 1 : rows;
-  if (rows <= 0 || cols <= 0 || n_cuts <= 0 || n_cuts > 64 ||
+  if (rows <= 0 || cols <= 0 || n_cuts <= 0 ||
       (layout.flags & kGlmRowVectorDesign) != 0 || layout.n_outcomes != n_y ||
       ctx.in[1].len != cols || ctx.in[0].len != rows * cols) {
     olglm_slow(ctx, layout);
@@ -3122,61 +3194,10 @@ void olglm_fwd(KernelCtx& ctx) {
   }
   // X's partials hold rows * cols >= rows cells.
   double* dloc = need_grad ? ctx.scratch : nullptr;
-  double log1m_exp_diff[64];
-  double inv_ediff_m1[64];
-  double inv_1m_ediff[64];
-  for (int64_t k = 0; k < n_cuts - 1; ++k) {
-    const double diff = cut[k] - cut[k + 1];
-    const double ediff = std::exp(diff);
-    log1m_exp_diff[k] = stan::math::log1m_exp(diff);
-    inv_ediff_m1[k] = ediff / (ediff - 1.0);
-    inv_1m_ediff[k] = 1.0 / (1.0 - ediff);
-  }
   double* d_beta = need_grad ? (ctx.scratch + ctx.in[0].len) : nullptr;
   double* d_cuts = need_grad ? (d_beta + ctx.in[1].len) : nullptr;
-  if (need_grad) std::fill_n(d_cuts, n_cuts, 0.0);
-  double logp = 0.0;
-  for (int64_t i = 0; i < rows; ++i) {
-    const int c = scalar_y ? y[0] : y[i];
-    const double li = loc[i];
-    if (c == 1) {
-      const double cut1 = li - cut[0];
-      const double e1 = std::exp(-std::fabs(cut1));
-      logp += (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
-      if (need_grad) {
-        const double inv1 = (cut1 > 0.0 ? e1 : 1.0) / (1.0 + e1);
-        const double d2 = 1.0 - inv1;
-        dloc[i] = -d2;
-        d_cuts[0] += d2;
-      }
-    } else if (c == n_classes) {
-      const double cut2 = li - cut[n_cuts - 1];
-      const double e2 = std::exp(-std::fabs(cut2));
-      logp += (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
-      if (need_grad) {
-        const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
-        dloc[i] = inv2;
-        d_cuts[n_cuts - 1] -= inv2;
-      }
-    } else {
-      const double cut1 = li - cut[c - 1];
-      const double cut2 = li - cut[c - 2];
-      const double e1 = std::exp(-std::fabs(cut1));
-      const double e2 = std::exp(-std::fabs(cut2));
-      const double m1 = (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
-      const double m2 = (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
-      logp += m2 + log1m_exp_diff[c - 2] + m1;
-      if (need_grad) {
-        const double inv1 = (cut1 > 0.0 ? e1 : 1.0) / (1.0 + e1);
-        const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
-        const double d1 = inv2 - inv_ediff_m1[c - 2];
-        const double d2 = inv_1m_ediff[c - 2] - inv1;
-        dloc[i] = d1 - d2;
-        d_cuts[c - 1] += d2;
-        d_cuts[c - 2] -= d1;
-      }
-    }
-  }
+  const double logp =
+      ordered_logistic_core(loc, y, rows, scalar_y, cut, n_cuts, dloc, d_cuts);
   if (need_grad) {
     Eigen::Map<VecD>(d_beta, cols) = X.transpose() * CMapV(dloc, rows);
     ctx.scratch[conn_off] = kOlglmLocationScratch;

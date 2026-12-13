@@ -887,7 +887,13 @@ static void check_ordered_density(bool array_cuts, bool scalar_location,
         scalar_location ? call(location(0), cuts[0]) : call(location, cuts[0]);
   var ref = density * weight;
   stan::math::grad(ref.vi_);
-  expect_eq_or_both_nan("ordered value", got, ref.val());
+  // ordered_logistic_core evaluates log1m_exp(cut[k] - cut[k+1]) directly
+  // instead of (lambda - c1) - (lambda - c2) and d_loc without d1 - d2
+  // cancellation; measured max vs Stan Math is 3 ULP val, 8 ULP loc, 6 ULP cut.
+  if (!probit && std::isfinite(ref.val()))
+    expect_ulp("ordered value", got, ref.val(), 10);
+  else
+    expect_eq_or_both_nan("ordered value", got, ref.val());
   const auto compare_gradient = [&](const char* name, double actual,
                                     double expected) {
     // The recorder and var CDF instantiations can differ in the far-tail
@@ -897,6 +903,8 @@ static void check_ordered_density(bool array_cuts, bool scalar_location,
       expect_eq_or_both_nan(
           name, std::abs(actual - expected) <= 1e-12 * (1 + std::abs(expected)),
           true);
+    else if (!probit && std::isfinite(expected))
+      expect_ulp(name, actual, expected, 10);
     else
       expect_eq_or_both_nan(name, actual, expected);
   };
@@ -2948,10 +2956,13 @@ int main() {
                                       weight, width, true, shift);
           }
   // Shared cutpoints with more observations than ordered_probit's chunk
-  // of 64, so that chunks end on each outcome kind.
-  for (bool propto : {false, true})
-    for (int width : {1, 3})
-      check_ordered_density(false, false, propto, 1.0, width, true, 0.0, 150);
+  // of 64 and ordered_logistic's compensated threshold (kPairwiseBlock = 8),
+  // so that chunks end on each outcome kind and compensated summation runs.
+  for (bool probit : {false, true})
+    for (bool propto : {false, true})
+      for (int width : {1, 3})
+        check_ordered_density(false, false, propto, 1.0, width, probit, 0.0,
+                              150);
   check_dirichlet_recorder();
   // Pure-double GLM edge cases: scalar Poisson normalization, extreme NB2
   // (phi=1e300, eta=-100 and eta=1000), and scalar intercept NaN diagnostic.

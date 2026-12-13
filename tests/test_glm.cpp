@@ -308,17 +308,23 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
   }
   var scaled = ref * seed;
   stan::math::grad(scaled.vi_);
-  expect_eq_or_both_nan(tag + " total", got, scaled.val());
+  // ordered_logistic_core computes d_loc = inv2 - inv1_pos directly without
+  // Stan Math's d1 - d2 subtraction cancellation (~15 ULP worst measured gap
+  // vs Stan Math on close cutpoints, while within 1 ULP of 50-digit truth).
+  const auto check_val = [&](const std::string& name, double a, double b) {
+    if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && std::isfinite(b))
+      expect_ulp(name, a, b, 16);
+    else
+      expect_eq_or_both_nan(name, a, b);
+  };
+  check_val(tag + " total", got, scaled.val());
   size_t at = 0;
   for (size_t i = 0; i < X.size(); ++i)
-    expect_eq_or_both_nan(tag + " dX" + std::to_string(i), grad[at++],
-                          Xv.data()[i].adj());
+    check_val(tag + " dX" + std::to_string(i), grad[at++], Xv.data()[i].adj());
   for (int i = 0; i < alpha_len; ++i)
-    expect_eq_or_both_nan(tag + " da" + std::to_string(i), grad[at++],
-                          av(i).adj());
+    check_val(tag + " da" + std::to_string(i), grad[at++], av(i).adj());
   for (int i = 0; i < beta_len; ++i)
-    expect_eq_or_both_nan(tag + " db" + std::to_string(i), grad[at++],
-                          bv(i).adj());
+    check_val(tag + " db" + std::to_string(i), grad[at++], bv(i).adj());
 }
 
 static void check_tail_glms() {
@@ -1196,6 +1202,199 @@ static void test_ordered_logistic_glm_data_x_edges() {
   }
 }
 
+static void test_ordered_logistic_glm_many_cutpoints() {
+  using namespace stanli;
+  using stan::math::var;
+
+  // C = 70 (> 64) exercises the heap-allocated cutpoint table path in
+  // ordered_logistic_core, and N = 20 (> kPairwiseBlock = 8) exercises
+  // compensated summation with mixed boundary, interior, and close cutpoints.
+  const int rows = 20, cols = 3, n_cuts = 70;
+  std::vector<int> y((size_t)rows);
+  for (int i = 0; i < rows; ++i) {
+    if (i == 0)
+      y[(size_t)i] = 1;
+    else if (i == rows - 1)
+      y[(size_t)i] = n_cuts + 1;
+    else
+      y[(size_t)i] = 2 + (i * 7) % (n_cuts - 1);
+  }
+  std::vector<int> idata = y;
+  append_glm_layout(idata, rows, cols, 0);
+
+  std::vector<double> X((size_t)(rows * cols));
+  for (int j = 0; j < cols; ++j)
+    for (int i = 0; i < rows; ++i)
+      X[(size_t)(j * rows + i)] = -0.8 + 0.17 * ((i + 3 * j) % 11);
+  const std::vector<double> beta = {0.35, -0.45, 0.2};
+  std::vector<double> cuts((size_t)n_cuts);
+  for (int k = 0; k < n_cuts; ++k) cuts[(size_t)k] = -3.5 + 0.1 * k;
+
+  OpList g;
+  const int xs = g.add_slot(rows * cols, true);
+  const int bs = g.add_slot(cols, true);
+  const int cs = g.add_slot(n_cuts, true);
+  const int lp = g.add_slot(1, false);
+  const int op =
+      g.add_op(OP_ORDERED_LOGISTIC_GLM_LPMF, {xs, bs, cs}, lp, idata);
+  g.ops[(size_t)op].variant = static_cast<uint8_t>(0x80u | 0x7u);
+  g.result_slot = lp;
+
+  OpListRunner ex(std::move(g));
+  std::copy(X.begin(), X.end(), ex.param_ptr(xs));
+  std::copy(beta.begin(), beta.end(), ex.param_ptr(bs));
+  std::copy(cuts.begin(), cuts.end(), ex.param_ptr(cs));
+
+  const int n_params = rows * cols + cols + n_cuts;
+  std::vector<double> grad((size_t)n_params, 0.0);
+  const double got = ex.gradient(grad.data());
+  const double got_vo = ex.forward_value_only();
+  expect_eq_or_both_nan("olglm many-cuts val-only", got_vo, got);
+
+  stan::math::nested_rev_autodiff nested;
+  Eigen::Matrix<var, -1, -1> Xv(rows, cols);
+  for (size_t i = 0; i < X.size(); ++i) Xv.data()[i] = X[i];
+  Eigen::Matrix<var, -1, 1> bv(cols), cv(n_cuts);
+  for (int j = 0; j < cols; ++j) bv(j) = beta[(size_t)j];
+  for (int k = 0; k < n_cuts; ++k) cv(k) = cuts[(size_t)k];
+  Eigen::Matrix<var, -1, 1> eta = Xv * bv;
+  var ref = stan::math::ordered_logistic_lpmf<true>(y, eta, cv);
+  stan::math::grad(ref.vi_);
+
+  const double val_tol = 1e-12 * (1.0 + std::abs(ref.val()));
+  if (!(std::abs(got - ref.val()) <= val_tol)) {
+    ++failures;
+    std::printf("FAIL olglm many-cuts val got %.17g want %.17g\n", got,
+                ref.val());
+  }
+  int at = 0;
+  for (size_t i = 0; i < X.size(); ++i, ++at) {
+    const double want = Xv.data()[i].adj();
+    const double tol = 1e-11 * (1.0 + std::abs(want));
+    if (!(std::abs(grad[(size_t)at] - want) <= tol)) {
+      ++failures;
+      std::printf("FAIL olglm many-cuts dX[%zu] got %.17g want %.17g\n", i,
+                  grad[(size_t)at], want);
+    }
+  }
+  for (int j = 0; j < cols; ++j, ++at) {
+    const double want = bv(j).adj();
+    const double tol = 1e-11 * (1.0 + std::abs(want));
+    if (!(std::abs(grad[(size_t)at] - want) <= tol)) {
+      ++failures;
+      std::printf("FAIL olglm many-cuts dbeta[%d] got %.17g want %.17g\n", j,
+                  grad[(size_t)at], want);
+    }
+  }
+  for (int k = 0; k < n_cuts; ++k, ++at) {
+    const double want = cv(k).adj();
+    const double tol = 1e-11 * (1.0 + std::abs(want));
+    if (!(std::abs(grad[(size_t)at] - want) <= tol)) {
+      ++failures;
+      std::printf("FAIL olglm many-cuts dcuts[%d] got %.17g want %.17g\n", k,
+                  grad[(size_t)at], want);
+    }
+  }
+}
+
+static void test_ordered_logistic_glm_close_cutpoints() {
+  using namespace stanli;
+  using stan::math::var;
+
+  // Strictly ordered cutpoints within < 1e-16 so std::exp(c[0] - c[1]) == 1.0.
+  // Before unifying with the expm1-guarded core, olglm_fwd divided by
+  // (ediff - 1.0) and emitted +-Inf / NaN derivatives for interior outcomes.
+  const int rows = 4, cols = 2, n_cuts = 3;
+  const std::vector<int> y = {1, 2, 3, 4};
+  std::vector<int> idata = y;
+  append_glm_layout(idata, rows, cols, 0);
+
+  const std::vector<double> X = {0.3, 1.0, 1.2, -0.4, 0.5, -0.4, -0.6, 0.8};
+  const std::vector<double> beta = {0.4, -0.25};
+  const double c0 = 0.5;
+  const double c1 = std::nextafter(c0, 1.0);
+  const std::vector<double> cuts = {c0, c1, 1.5};
+
+  OpList g;
+  const int xs = g.add_slot(rows * cols, true);
+  const int bs = g.add_slot(cols, true);
+  const int cs = g.add_slot(n_cuts, true);
+  const int lp = g.add_slot(1, false);
+  const int op =
+      g.add_op(OP_ORDERED_LOGISTIC_GLM_LPMF, {xs, bs, cs}, lp, idata);
+  g.ops[(size_t)op].variant = static_cast<uint8_t>(0x80u | 0x7u);
+  g.result_slot = lp;
+
+  OpListRunner ex(std::move(g));
+  std::copy(X.begin(), X.end(), ex.param_ptr(xs));
+  std::copy(beta.begin(), beta.end(), ex.param_ptr(bs));
+  std::copy(cuts.begin(), cuts.end(), ex.param_ptr(cs));
+
+  const int n_params = rows * cols + cols + n_cuts;
+  std::vector<double> grad((size_t)n_params, 0.0);
+  const double got = ex.gradient(grad.data());
+  const double got_vo = ex.forward_value_only();
+  expect_eq_or_both_nan("olglm close-cuts val-only", got_vo, got);
+  if (!std::isfinite(got)) {
+    ++failures;
+    std::printf("FAIL olglm close-cuts val not finite: %.17g\n", got);
+  }
+  for (int i = 0; i < n_params; ++i) {
+    if (!std::isfinite(grad[(size_t)i])) {
+      ++failures;
+      std::printf("FAIL olglm close-cuts grad[%d] not finite: %.17g\n", i,
+                  grad[(size_t)i]);
+    }
+  }
+
+  // Reference via Stan Math ordered_logistic_lpmf(y, X * beta, cuts), which
+  // uses log_diff_exp / expm1 and produces finite derivatives for close cuts.
+  stan::math::nested_rev_autodiff nested;
+  Eigen::Matrix<var, -1, -1> Xv(rows, cols);
+  for (size_t i = 0; i < X.size(); ++i) Xv.data()[i] = X[i];
+  Eigen::Matrix<var, -1, 1> bv(cols), cv(n_cuts);
+  for (int j = 0; j < cols; ++j) bv(j) = beta[(size_t)j];
+  for (int k = 0; k < n_cuts; ++k) cv(k) = cuts[(size_t)k];
+  Eigen::Matrix<var, -1, 1> eta = Xv * bv;
+  var ref = stan::math::ordered_logistic_lpmf<true>(y, eta, cv);
+  stan::math::grad(ref.vi_);
+
+  const double val_tol = 1e-12 * (1.0 + std::abs(ref.val()));
+  if (!(std::abs(got - ref.val()) <= val_tol)) {
+    ++failures;
+    std::printf("FAIL olglm close-cuts val got %.17g want %.17g\n", got,
+                ref.val());
+  }
+  int at = 0;
+  for (size_t i = 0; i < X.size(); ++i, ++at) {
+    const double want = Xv.data()[i].adj();
+    const double tol = 1e-11 * (1.0 + std::abs(want));
+    if (!(std::abs(grad[(size_t)at] - want) <= tol)) {
+      ++failures;
+      std::printf("FAIL olglm close-cuts dX[%zu] got %.17g want %.17g\n", i,
+                  grad[(size_t)at], want);
+    }
+  }
+  for (int j = 0; j < cols; ++j, ++at) {
+    const double want = bv(j).adj();
+    const double tol = 1e-11 * (1.0 + std::abs(want));
+    if (!(std::abs(grad[(size_t)at] - want) <= tol)) {
+      ++failures;
+      std::printf("FAIL olglm close-cuts dbeta[%d] got %.17g want %.17g\n", j,
+                  grad[(size_t)at], want);
+    }
+  }
+  for (int k = 0; k < n_cuts; ++k, ++at) {
+    const double want = cv(k).adj();
+    const double tol = 1e-11 * (1.0 + std::abs(want));
+    if (!(std::abs(grad[(size_t)at] - want) <= tol)) {
+      ++failures;
+      std::printf("FAIL olglm close-cuts dcuts[%d] got %.17g want %.17g\n", k,
+                  grad[(size_t)at], want);
+    }
+  }
+}
+
 int main() {
   using namespace stanli;
   auto m = testmodels::logistic_glm();
@@ -1237,6 +1436,8 @@ int main() {
   test_categorical_glm_long_sum();
   test_categorical_glm_alternating_shapes();
   test_ordered_logistic_glm_data_x_edges();
+  test_ordered_logistic_glm_close_cutpoints();
+  test_ordered_logistic_glm_many_cutpoints();
 
   return finish("test_glm");
 }
