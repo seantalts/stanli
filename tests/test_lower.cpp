@@ -9996,7 +9996,6 @@ int main() {
     }
   }
 
-
   // MirInterp FnMakeArray / FnMakeRowVec shape validation (no heap OOB read or
   // silent truncation on ragged elements) and valid nested/mixed literals.
   // Note: Stanli's flat rectangular MirVal cannot represent ragged nested array
