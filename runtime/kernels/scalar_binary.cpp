@@ -158,8 +158,11 @@ void extremum_bwd(KernelCtx& ctx) {
 
 // The selection functions take the direct backward; the discarded branch
 // keeps their nested-tape instantiation out of the binary. A model's
-// log_inv_logit_diff runs runtime/stdlib's @vjp function; the opcode is left
-// for a call whose sizes Stan Math's check rejects.
+// log_inv_logit_diff runs runtime/stdlib's @vjp function. The opcode is
+// left for two cases: a call whose sizes Stan Math's check rejects, and a
+// call in a solver callback, which calls Stan Math's function because the
+// solver's AD cannot run a pullback (stdlib_reaches_vjp). The callback's
+// gradient comes from the generic nested-tape backward below.
 template <uint16_t Code, typename F>
 void binary_bwd_for(KernelCtx& ctx, F&& f) {
   if constexpr (Code == OP_FMAX)

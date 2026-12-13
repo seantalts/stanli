@@ -6677,9 +6677,10 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
   // a pullback. Differentiating the primal instead would give f different
   // derivatives in different places.
   if (m_.functions[fn_].role == FunctionRole::Callback) {
-    // A stdlib function's primal is the function itself, so the solver's
-    // AD may differentiate it there: a model that calls std_normal_lcdf in
-    // an ODE right-hand side compiles as it did with Stan Math's kernel.
+    // Lowerer::call does not inline a stdlib function that reaches @vjp
+    // in a callback (stdlib_reaches_vjp): it calls Stan Math's function,
+    // for the reason that its comment gives. So a stdlib @vjp is not
+    // expected here, and this return is only a fallback.
     if (stdlib_depth_ > 0) return std::nullopt;
     refuse("@vjp function '" + f.name +
            "' is not supported inside solver callbacks");

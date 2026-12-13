@@ -1,6 +1,8 @@
 // The Stan standard library that stanli runs in place of Stan Math:
-// runtime/stdlib, Stan functions that stanc --stdlib compiled to one
-// portable MIR program (tools/stdlib_emit/gen_stdlib_mir.py). The MIR
+// runtime/stdlib, Stan functions that stanc --stdlib compiled to portable
+// MIR, one program per file (tools/stdlib_emit/gen_stdlib_mir.py), each
+// decoded lazily the first time that a call names one of its functions. The
+// MIR
 // lowering (Lowerer::stdlib_call) and the MIR interpreter
 // (MirInterp::stdlib_call) inline a stdlib function where a model calls the
 // Stan function of the same name with arguments that one of its overloads
@@ -68,8 +70,8 @@ bool stdlib_intrinsic(std::string_view name);
 // parts. A vectorized call runs each check over every element, in argument
 // order, before the terms, as Stan Math does.
 //
-// The function's statements must come in this order, which split_density
-// checks:
+// The function's statements must come in this order, which the splitter in
+// stdlib_mir.cpp checks when it first decodes the density:
 //   1. Stan Math's argument checks (calls of the helpers in
 //      common/checks.stanfunctions), and the two returns of 0, for an empty
 //      argument (`if (any_empty()) return 0;`) and for a propto call with

@@ -46,8 +46,9 @@ The scalar densities of `scalar/` also become C++ kernels: see
    helper) only needs a name that no model function uses.
 
 Every function in these directories that has no string parameter is in
-`gen/stdlib_names.inc`. At startup `stdlib_mir.cpp` checks that the
-decoded program defines exactly those names.
+`gen/stdlib_names.inc`. When `stdlib_mir.cpp` decodes a program, it
+checks that the program defines the name that led to it, and the build
+checks that the names are sorted.
 
 ## Choosing an overload
 
@@ -89,6 +90,34 @@ Stan Math's word for word; `tests/test_stdlib_matrix.cpp` compares them.
 Write the scans in a check to run to the end of the loop. With a
 `return` inside the loop, the lowering copies the loop body once per
 entry.
+
+## Conditional expressions
+
+Inside this library the lowering evaluates both arms of `c ? a : b` and
+then selects one (`Lowerer::stdlib_select`), whenever neither arm can
+throw or has an effect. This keeps a density's terms straight-line, which
+a vectorized call needs. A model's own ternary keeps its branch.
+
+So write each arm to be safe to evaluate for every input, including the
+inputs for which `c` picks the other arm. The untaken arm still runs and
+still takes part in the reverse sweep with an adjoint of 0. If it gives
+an infinite value or derivative there, `0 * inf` makes the gradient NaN,
+and no test of the value shows it. Clamp the arm's input or use a
+literal, as `common/log_erfc_dx.stanfunctions` does: in
+`real xa = x >= c15 ? x : c15;` the arm that reads `x` gets a value of at
+least `c15`, so the terms computed from `xa` stay finite for any `x`.
+
+## Dense matrices near singular
+
+`wishart`, `inv_wishart` and `multi_gp` check their matrices as Stan Math
+does, with the pivoted LDLT that `ldlt_d` computes. Stan Math then uses
+the same LDLT for the log determinant and the solves. This library uses
+`cholesky_decompose` of the symmetric part for those instead. For a
+well-conditioned matrix the two give the same values and derivatives.
+A matrix whose condition number is near `1e16` can pass the LDLT check
+and then fail in `cholesky_decompose`. That call is rejected with
+`cholesky_decompose`'s message, while Stan Math accepts it or rejects it
+with a different message.
 
 ## Scalar densities
 

@@ -53,6 +53,23 @@ std::string stanc(const std::string& name, const std::string& src) {
   return *r.mir;
 }
 
+// Print every NaN in an error message as "nan". The sign of a NaN is not
+// part of Stan's semantics, and IEEE 754 does not fix the sign that `+`,
+// `-` or `*` give a NaN result, so a reassociated check may print a
+// different sign from Stan Math. The C libraries also spell NaN
+// differently: glibc prints "-nan" and MSVC prints "-nan(ind)".
+std::string normalize_nan(std::string s) {
+  for (const char* from : {"-nan(ind)", "nan(ind)", "-nan"}) {
+    const size_t n = std::strlen(from);
+    for (size_t at = s.find(from); at != std::string::npos;
+         at = s.find(from, at)) {
+      s.replace(at, n, "nan");
+      at += 3;
+    }
+  }
+  return s;
+}
+
 std::string json_vector(const std::vector<double>& v) {
   std::string s = "[";
   char buf[40];
@@ -385,16 +402,22 @@ model { target += std_normal_lccdf(y + z); }
                 run(m1, "{\"y\": Infinity}", {0.0}).lp == -INFINITY);
     expect_true("std_normal_lccdf(-inf) = 0",
                 run(m1, "{\"y\": -Infinity}", {0.0}).lp == 0.0);
+    // macOS prints "nan" for either sign, so check the spellings of the
+    // other C libraries directly.
+    for (const char* s : {"is -nan, but", "is nan(ind), but",
+                          "is -nan(ind), but", "is nan, but"})
+      expect_true(std::string("normalize_nan('") + s + "')",
+                  normalize_nan(s) == "is nan, but");
     std::string want, got;
     try {
       stan::math::std_normal_lccdf(std::numeric_limits<double>::quiet_NaN());
     } catch (const std::domain_error& e) {
-      want = e.what();
+      want = normalize_nan(e.what());
     }
     try {
       run(m1, "{\"y\": NaN}", {0.0});
     } catch (const std::domain_error& e) {
-      got = e.what();
+      got = normalize_nan(e.what());
     } catch (const std::exception& e) {
       got = std::string("not a domain_error: ") + e.what();
     }

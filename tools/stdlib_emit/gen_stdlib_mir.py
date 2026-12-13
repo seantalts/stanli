@@ -163,6 +163,8 @@ def main():
     for f, payload in zip(programs, payloads):
         rows += [(n, offset, len(payload)) for n in sorted(set(kept[f]))]
         offset += len(payload)
+    # Sorted by name: stdlib_mir.cpp bisects the table and static_asserts
+    # the order. The owner check above makes the names unique.
     outputs = {OUT: emit(payloads), NAMES: emit_names(sorted(rows))}
     if a.check:
         stale = [p for p, t in outputs.items()

@@ -2042,6 +2042,14 @@ int64_t eigvals_scratch(const Op& op, const Slot*) {
 
 int64_t eigvecs_scratch(const Op& op, const Slot*) { return op.idata[0]; }
 
+// ---- ldlt_d(matrix): the D of Eigen's pivoted LDLT (stdlib_ldlt_d) -----
+// in = {a}, idata = {rows}. A runtime/stdlib check reads it: values only.
+void ldlt_d_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.idata[0];
+  Eigen::Map<VecD>(ctx.out.data, n) =
+      stdlib_ldlt_d(CMapM(ctx.in[0].data, n, n));
+}
+
 // ---- tail densities: one nested var tape, no hand-written derivative ----
 // Everything below binds its arguments as var, calls the unmodified
 // stan-math template, grads, and scatters the adjoints back. Two
@@ -2057,14 +2065,6 @@ int64_t eigvecs_scratch(const Op& op, const Slot*) { return op.idata[0]; }
 // Without propto it is one instantiation. Under propto a data argument goes
 // in as double where that changes which terms Stan Math keeps (bind_active);
 // otherwise its partials are computed and dropped.
-// ---- ldlt_d(matrix): the D of Eigen's pivoted LDLT (stdlib_ldlt_d) -----
-// in = {a}, idata = {rows}. A runtime/stdlib check reads it: values only.
-void ldlt_d_fwd(KernelCtx& ctx) {
-  const int64_t n = ctx.idata[0];
-  Eigen::Map<VecD>(ctx.out.data, n) =
-      stdlib_ldlt_d(CMapM(ctx.in[0].data, n, n));
-}
-
 // ---- multi_student_t: (vector y, real nu, vector mu, matrix Sigma) ------
 enum MstKind { kMst, kMstChol };
 template <bool Grad, MstKind Kind>

@@ -1,7 +1,7 @@
 # 2026-12-12 · The scalar densities as stdlib Stan functions
 
-Stage 2B-2 of the unified stdlib (`stanc --stdlib`) work. Base: `61f3c17f1`
-(Stage 2B-1, [one stdlib program](2026-12-12-stdlib-unified-mir.md)).
+The second step of the unified stdlib (`stanc --stdlib`) work. Base: the
+first step, [one stdlib program](2026-12-12-stdlib-unified-mir.md).
 Machine: Apple M-series laptop, release build with the JIT and the
 embedded stanc3. Timings are medians of `bench_grad --timed` over two or
 four interleaved rounds, base and candidate binaries side by side.
@@ -89,9 +89,13 @@ four interleaved rounds, base and candidate binaries side by side.
   `optable.hpp` (`stdlib_density_n_int`, which the splitter checks against
   the signature) and decodes only for a call that can inline. vlcdf
   decoded five programs and now decodes one.
-- **Opcode numbers.** Deleting `STANLI_INTERNAL_UNARY_LIST` renumbers the
-  three accelerate BLAS opcodes that follow it, so `lowering_digest`
-  hashes change.
+- **Opcode numbers.** Against main, no opcode renumbers: `OP_LDLT_D`
+  (`STANLI_STDLIB_OPCODE_LIST`) takes the slot of
+  `OP_STD_NORMAL_LCDF_SCALAR`, the only entry of the deleted
+  `STANLI_INTERNAL_UNARY_LIST`, so the `*_BLAS` opcodes after it keep
+  their numbers. Against the first step, which had both lists, the
+  `*_BLAS` opcodes move down by one, so `lowering_digest` hashes differ
+  between the two commits.
 - **Core printer hooks.** `test_core_cpp_printer.py` drops its binomial
   hook (an elementwise call with two int arguments stays a kernel call, in
   the base too) and checks lognormal's support instead of uniform's.

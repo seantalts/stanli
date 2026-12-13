@@ -556,14 +556,18 @@ void wisharts() {
         errors("S " + what, family, {M(spd(3)), R(5), M(m)});
       }
     errors("empty", family, {M(MatD(0, 0)), R(5), M(MatD(0, 0))});
-    // Every way that the two matrices' shapes can disagree, in the order
-    // that Stan Math checks them (W square, then sizes, then S square).
+    // Every way that the two matrices' shapes can disagree. Stan Math
+    // checks that the row counts match first. wishart_lpdf then checks nu,
+    // W square and S square; inv_wishart_lpdf checks W square, S square and
+    // then nu. The messages differ, so a case that fails two checks pins
+    // the order: W 2x3 with S 3x3 fails the size check and W's square check.
     struct Shapes {
       int wr, wc, sr, sc;
     };
     for (const Shapes c :
          {Shapes{3, 3, 2, 2}, Shapes{2, 2, 3, 3}, Shapes{2, 3, 2, 2},
-          Shapes{3, 2, 3, 3}, Shapes{2, 2, 2, 3}, Shapes{3, 3, 3, 2}}) {
+          Shapes{3, 2, 3, 3}, Shapes{2, 2, 2, 3}, Shapes{3, 3, 3, 2},
+          Shapes{2, 3, 3, 3}, Shapes{3, 3, 2, 3}, Shapes{2, 3, 2, 3}}) {
       const auto mat = [](int r, int c) {
         return r == c ? spd(r) : rect(r, c);
       };
@@ -572,6 +576,16 @@ void wisharts() {
                        std::to_string(c.sc),
                    family, {M(mat(c.wr, c.wc)), R(5), M(mat(c.sr, c.sc))});
     }
+    // A nu at or below k - 1 together with a shape error. With a size
+    // mismatch both families report the sizes. With matching row counts
+    // but a W that is not square, wishart_lpdf reports nu and
+    // inv_wishart_lpdf reports W's shape.
+    shape_errors("nu small size mismatch", family,
+                 {M(spd(2)), R(0.5), M(spd(3))});
+    shape_errors("nu small W not square", family,
+                 {M(rect(2, 3)), R(0.5), M(spd(2))});
+    shape_errors("nu small S not square", family,
+                 {M(spd(2)), R(0.5), M(rect(2, 3))});
   }
   for (int family : {kWishartChol, kInvWishartChol}) {
     for (int k : {1, 2, 3, 4})

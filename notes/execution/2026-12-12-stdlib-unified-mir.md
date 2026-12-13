@@ -1,12 +1,13 @@
 # 2026-12-12 · One stdlib MIR program, the dense matrix densities, and `@vjp` special functions
 
-> Stage 2B-2 ([scalar densities](2026-12-12-stdlib-scalar-migration.md))
+> The next step ([scalar densities](2026-12-12-stdlib-scalar-migration.md))
 > replaced the single program with one program per function and removed
 > `OP_STD_NORMAL_LCDF_SCALAR`, `std_normal_lcdf.hpp` and
-> `stdlib_inline.inc`. This record describes the code as of `61f3c17f1`.
+> `stdlib_inline.inc`. This record describes the code as it was before that
+> step.
 
-Stage 2B-1 of the unified stdlib (`stanc --stdlib`) and custom-VJP (`@vjp`)
-work. Base: `1d3f87526` (Step 2A, `@vjp` in user functions). Machine: Apple
+The first step of the unified stdlib (`stanc --stdlib`) and custom-VJP
+(`@vjp`) work. Base: `@vjp` in user functions (#811). Machine: Apple
 M-series laptop, release build with the JIT and the embedded stanc3.
 
 ## What changed
@@ -89,7 +90,7 @@ approximation; the program matches Stan Math to 1e-9.
 The scalar density pipeline (`gen_stdlib.py`) still uses it, for the
 vectorized `std_normal_lcdf`/`lccdf` (which return a sum) and for every
 `normal_lcdf`/`normal_lccdf`. Removing it means migrating those families
-to stdlib Stan functions, which is Stage 2B-2's job. A model's scalar
+to stdlib Stan functions, which is the next step's job. A model's scalar
 `std_normal_lcdf(real)` and `std_normal_lccdf(real)` now run the stdlib
 `@vjp` function.
 
@@ -174,9 +175,9 @@ peak RSS 4–5 MB more. Of that:
 - **`loop_data_tables` dropped the region of a `CustomVjp` op.** It copied
   every op that it could not evaluate as an instance without regions, so a
   `@vjp` call in a loop over data (brms's `cumulative_logit_lpmf`, corpus
-  model `sw_cumulative_cs`) failed IR verification. That was a Step 2A bug,
-  which this stage exposed because `log_inv_logit_diff` became a `@vjp`
-  call. The pass now copies a `CustomVjp` whole, as it copies a control op.
+  model `sw_cumulative_cs`) failed IR verification. That was a bug from
+  the `@vjp` work (#811), which this stage exposed because
+  `log_inv_logit_diff` became a `@vjp` call. The pass now copies a `CustomVjp` whole, as it copies a control op.
   `test_stdlib_custom_vjp` has a regression case for it, which fails
   without the fix.
 - **`test_mir_binary_fallback` gave the interpreter false types.** It
@@ -235,7 +236,7 @@ gzipped: 10,203,305 → 10,179,050 (−24 KB). The four deleted kernels
 outweigh the 54 KB of extra embedded MIR and the generic nested-tape
 backward that `OP_LOG_INV_LOGIT_DIFF` now instantiates.
 
-## Left for Stage 2B-2 (scalar migration)
+## Left for the scalar migration
 
 - Move the scalar families of `gen_stdlib.py` to stdlib Stan functions.
   `normal_lcdf`/`lccdf` can call `std_normal_lcdf_scaled` with

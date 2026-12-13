@@ -1,5 +1,6 @@
-// The runtime/stdlib program, decoded once from the portable MIR that
-// tools/stdlib_emit/gen_stdlib_mir.py committed.
+// The runtime/stdlib programs, one for each file, from the portable MIR that
+// tools/stdlib_emit/gen_stdlib_mir.py committed. Each program is decoded
+// lazily, the first time that a call names one of its functions.
 #include <stanli/stdlib_mir.hpp>
 
 #include <stanli/mir_decode.hpp>
@@ -34,10 +35,19 @@ constexpr NameEntry kNames[] = {
 #include "../stdlib/gen/stdlib_names.inc"
 };
 
+// gen_stdlib_mir.py sorts the names, so that a lookup can bisect them.
+constexpr bool names_sorted() {
+  for (size_t k = 1; k < std::size(kNames); ++k)
+    if (!(kNames[k - 1].name < kNames[k].name)) return false;
+  return true;
+}
+static_assert(names_sorted(), "stdlib_names.inc must be sorted and unique");
+
 const NameEntry* entry(std::string_view name) {
-  for (const NameEntry& e : kNames)
-    if (e.name == name) return &e;
-  return nullptr;
+  const NameEntry* e = std::lower_bound(
+      std::begin(kNames), std::end(kNames), name,
+      [](const NameEntry& a, std::string_view b) { return a.name < b; });
+  return e != std::end(kNames) && e->name == name ? e : nullptr;
 }
 
 // One program, decoded the first time that a call names one of its
