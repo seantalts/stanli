@@ -213,22 +213,6 @@ let is_tuple_item = function
   | Print_arg -> false
   | Print_tuple _ -> true
 
-(* The layout of an array of tuples of type [typ] whose leaves [expr] lists
-   with tuple syntax, nested tuples nesting. *)
-let rec tuple_layout typ (expr : Expr.Typed.t) =
-  match (strip_arrays 0 typ, expr.pattern) with
-  | (depth, UTuple types), FunApp (CompilerInternal FnMakeTuple, components)
-    when List.length components = List.length types ->
-      let parts =
-        List.map2 types components ~f:(fun component_type component ->
-            if has_tuple component_type then
-              tuple_layout component_type component
-            else Some ([component], Print_arg)) in
-      Option.map (Option.all parts) ~f:(fun parts ->
-          ( List.concat_map parts ~f:fst
-          , Print_tuple (depth, List.map parts ~f:snd) ))
-  | _ -> None
-
 let fresh_name names base component =
   let first = tuple_leaf_name base [component] in
   let rec pick n =
@@ -317,29 +301,70 @@ let check_split_overloads (functions : Stmt.Located.t Program.fun_def list) =
    carry uint32 byte/item counts, and sum types carry one-byte tags followed
    only by fields active for that tag. *)
 
-let add_u8 buffer value =
-  if value < 0 || value > 0xff then invalid_arg "portable MIR: invalid u8";
-  Buffer.add_char buffer (Stdlib.Char.chr value)
+type writer = {mutable buf: bytes; mutable len: int}
 
-let add_u32 buffer value =
+let create_writer capacity =
+  {buf= Stdlib.Bytes.create (Int.max 16 capacity); len= 0}
+
+let ensure_space w extra =
+  let needed = w.len + extra in
+  let cap = Stdlib.Bytes.length w.buf in
+  if needed > cap then (
+    let new_cap = ref cap in
+    while !new_cap < needed do
+      new_cap := !new_cap * 2
+    done;
+    let next = Stdlib.Bytes.create !new_cap in
+    Stdlib.Bytes.blit w.buf 0 next 0 w.len;
+    w.buf <- next)
+
+let add_u8 w value =
+  if value < 0 || value > 0xff then invalid_arg "portable MIR: invalid u8";
+  ensure_space w 1;
+  Stdlib.Bytes.set w.buf w.len (Stdlib.Char.chr value);
+  w.len <- w.len + 1
+
+let write_u32_at buf pos value =
   if value < 0 || Int64.of_int value > 0xffff_ffffL then
     invalid_arg "portable MIR: invalid u32";
-  for shift = 0 to 3 do
-    add_u8 buffer ((value lsr (shift * 8)) land 0xff)
-  done
+  Stdlib.Bytes.set buf pos (Stdlib.Char.chr (value land 0xff));
+  Stdlib.Bytes.set buf (pos + 1) (Stdlib.Char.chr ((value lsr 8) land 0xff));
+  Stdlib.Bytes.set buf (pos + 2) (Stdlib.Char.chr ((value lsr 16) land 0xff));
+  Stdlib.Bytes.set buf (pos + 3) (Stdlib.Char.chr ((value lsr 24) land 0xff))
 
-let add_i32 buffer value =
-  for shift = 0 to 3 do
-    add_u8 buffer
-      Int32.(to_int (logand (shift_right_logical value (shift * 8)) 0xffl))
-  done
+let add_u32 w value =
+  ensure_space w 4;
+  write_u32_at w.buf w.len value;
+  w.len <- w.len + 4
 
-let add_i64_bits buffer value =
+let reserve_u32 w =
+  let pos = w.len in
+  ensure_space w 4;
+  w.len <- pos + 4;
+  pos
+
+let patch_u32 w pos value = write_u32_at w.buf pos value
+
+let add_i32 w value =
+  ensure_space w 4;
+  let pos = w.len in
+  for shift = 0 to 3 do
+    Stdlib.Bytes.set w.buf (pos + shift)
+      (Stdlib.Char.chr
+         Int32.(to_int (logand (shift_right_logical value (shift * 8)) 0xffl)))
+  done;
+  w.len <- pos + 4
+
+let add_i64_bits w value =
   let value = Int64.bits_of_float value in
+  ensure_space w 8;
+  let pos = w.len in
   for shift = 0 to 7 do
-    add_u8 buffer
-      Int64.(to_int (logand (shift_right_logical value (shift * 8)) 0xffL))
-  done
+    Stdlib.Bytes.set w.buf (pos + shift)
+      (Stdlib.Char.chr
+         Int64.(to_int (logand (shift_right_logical value (shift * 8)) 0xffL)))
+  done;
+  w.len <- pos + 8
 
 let validate_utf8 string =
   let length = String.length string in
@@ -377,24 +402,34 @@ let validate_utf8 string =
       else invalid_arg "portable MIR: invalid UTF-8" in
   loop 0
 
-let add_string buffer string =
+let add_string w string =
   validate_utf8 string;
-  add_u32 buffer (String.length string);
-  Buffer.add_string buffer string
+  let n = String.length string in
+  add_u32 w n;
+  if n > 0 then (
+    ensure_space w n;
+    Stdlib.Bytes.blit_string string 0 w.buf w.len n;
+    w.len <- w.len + n)
 
-let add_empty_string buffer = add_u32 buffer 0
+let add_empty_string w = add_u32 w 0
 
-let add_bool buffer value = add_u8 buffer (if value then 1 else 0)
+let add_writer w src =
+  if src.len > 0 then (
+    ensure_space w src.len;
+    Stdlib.Bytes.blit src.buf 0 w.buf w.len src.len;
+    w.len <- w.len + src.len)
 
-let add_list add_item buffer items =
-  add_u32 buffer (List.length items);
-  List.iter items ~f:(add_item buffer)
+let add_bool w value = add_u8 w (if value then 1 else 0)
 
-let add_optional add_value buffer = function
-  | None -> add_u8 buffer 0
+let add_list add_item w items =
+  add_u32 w (List.length items);
+  List.iter items ~f:(add_item w)
+
+let add_optional add_value w = function
+  | None -> add_u8 w 0
   | Some value ->
-      add_u8 buffer 1;
-      add_value buffer value
+      add_u8 w 1;
+      add_value w value
 
 (* A tuple type is written as Unknown (tag 0): after the compiler splits
    tuples, a procedure holds none, and the expression's raw spells the stanc3
@@ -420,51 +455,52 @@ let unsized_depth_and_tag typ =
     | leaf -> (depth, unsized_leaf_tag leaf) in
   unwind 0 typ
 
-let write_unsized_view buffer typ =
+let write_unsized_view w typ =
   let depth, tag = unsized_depth_and_tag typ in
-  add_u8 buffer depth;
-  add_u8 buffer tag
+  add_u8 w depth;
+  add_u8 w tag
 
-let raw_if_unknown typ =
-  let _, tag = unsized_depth_and_tag typ in
-  if tag = 0 then Some (raw_unsized typ) else None
+let write_default_meta w =
+  add_u8 w 0;
+  add_u8 w 0;
+  add_bool w false;
+  add_bool w false;
+  add_empty_string w
 
-let write_default_meta buffer =
-  add_u8 buffer 0;
-  add_u8 buffer 0;
-  add_bool buffer false;
-  add_bool buffer false;
-  add_empty_string buffer
-
-let write_meta buffer ~outer_meta ~promoted ~override_raw ~inner_type
-    ~inner_adlevel ~base_raw =
-  let meta_type, meta_adlevel =
-    match outer_meta with
-    | Some (meta : Expr.Typed.Meta.t) -> (meta.type_, meta.adlevel)
-    | None -> (inner_type, inner_adlevel) in
-  write_unsized_view buffer meta_type;
-  add_bool buffer (is_data_only meta_adlevel);
-  add_bool buffer promoted;
+let write_meta w ~outer_meta ~promoted ~override_raw ~inner_type ~inner_adlevel
+    ~base_raw =
+  let inner_depth, inner_tag = unsized_depth_and_tag inner_type in
+  (match outer_meta with
+  | Some (meta : Expr.Typed.Meta.t) ->
+      write_unsized_view w meta.type_;
+      add_bool w (is_data_only meta.adlevel)
+  | None ->
+      add_u8 w inner_depth;
+      add_u8 w inner_tag;
+      add_bool w (is_data_only inner_adlevel));
+  add_bool w promoted;
   match override_raw with
-  | Some raw -> add_string buffer raw
-  | None -> (
-      match raw_if_unknown inner_type with
-      | Some raw -> add_string buffer raw
-      | None -> add_string buffer base_raw)
+  | Some raw -> add_string w raw
+  | None ->
+      if inner_tag = 0 then add_string w (raw_unsized inner_type)
+      else add_string w base_raw
 
-let write_unsupported_expr buffer ~outer_meta ~promoted ~override_raw
+let write_unsupported_expr w ~outer_meta ~promoted ~override_raw
     (expr : Expr.Typed.t) =
-  add_u8 buffer 10;
-  let meta_type, meta_adlevel =
-    match outer_meta with
-    | Some (meta : Expr.Typed.Meta.t) -> (meta.type_, meta.adlevel)
-    | None -> (expr.meta.type_, expr.meta.adlevel) in
-  write_unsized_view buffer meta_type;
-  add_bool buffer (is_data_only meta_adlevel);
-  add_bool buffer promoted;
+  add_u8 w 10;
+  let inner_depth, inner_tag = unsized_depth_and_tag expr.meta.type_ in
+  (match outer_meta with
+  | Some (meta : Expr.Typed.Meta.t) ->
+      write_unsized_view w meta.type_;
+      add_bool w (is_data_only meta.adlevel)
+  | None ->
+      add_u8 w inner_depth;
+      add_u8 w inner_tag;
+      add_bool w (is_data_only expr.meta.adlevel));
+  add_bool w promoted;
   match override_raw with
-  | Some raw -> add_string buffer raw
-  | None -> add_string buffer (raw_expr_pattern expr.pattern)
+  | Some raw -> add_string w raw
+  | None -> add_string w (raw_expr_pattern expr.pattern)
 
 let rec can_unwrap_single_leaf_proj (env : env) (expr : Expr.Typed.t) =
   match expr.pattern with
@@ -474,207 +510,205 @@ let rec can_unwrap_single_leaf_proj (env : env) (expr : Expr.Typed.t) =
   | Indexed (base, _) -> can_unwrap_single_leaf_proj env base
   | _ -> false
 
-let rec write_single_leaf_proj buffer (env : env) ~outer_meta ~promoted
-    ~override_raw (expr : Expr.Typed.t) =
+let rec write_single_leaf_proj w (env : env) ~outer_meta ~promoted ~override_raw
+    (expr : Expr.Typed.t) =
   match expr.pattern with
   | Expr.Pattern.Var name -> (
       match String.Map.find_opt name env with
       | Some [(leaf, leaf_type)] ->
-          add_u8 buffer 0;
-          add_string buffer leaf;
-          add_u8 buffer 0;
-          write_meta buffer ~outer_meta ~promoted ~override_raw
-            ~inner_type:leaf_type ~inner_adlevel:expr.meta.adlevel ~base_raw:""
+          add_u8 w 0;
+          add_string w leaf;
+          add_u8 w 0;
+          write_meta w ~outer_meta ~promoted ~override_raw ~inner_type:leaf_type
+            ~inner_adlevel:expr.meta.adlevel ~base_raw:""
       | _ -> assert false)
   | TupleProjection (inner, 1) ->
-      write_single_leaf_proj buffer env ~outer_meta ~promoted ~override_raw
-        inner
+      write_single_leaf_proj w env ~outer_meta ~promoted ~override_raw inner
   | Indexed (base, indices) ->
-      add_u8 buffer 6;
-      add_u32 buffer (1 + List.length indices);
-      write_single_leaf_proj buffer env ~outer_meta:None ~promoted:false
+      add_u8 w 6;
+      add_u32 w (1 + List.length indices);
+      write_single_leaf_proj w env ~outer_meta:None ~promoted:false
         ~override_raw:None base;
-      List.iter indices ~f:(write_index buffer env);
+      List.iter indices ~f:(write_index w env);
       let leaf_type =
         match tuple_leaf_unsized expr.meta.type_ with
         | [t] -> t
         | _ -> expr.meta.type_ in
-      write_meta buffer ~outer_meta ~promoted ~override_raw
-        ~inner_type:leaf_type ~inner_adlevel:expr.meta.adlevel ~base_raw:""
+      write_meta w ~outer_meta ~promoted ~override_raw ~inner_type:leaf_type
+        ~inner_adlevel:expr.meta.adlevel ~base_raw:""
   | _ -> assert false
 
-and write_fun_app_body buffer (env : env) kind args =
-  add_u8 buffer 4;
+and write_fun_app_body w (env : env) kind args =
+  add_u8 w 4;
   let base_raw =
     match kind with
     | Fun_kind.StanLib (name, suffix) ->
-        add_u8 buffer 0;
-        add_string buffer name;
-        add_u8 buffer (suffix_tag suffix);
-        add_bool buffer (propto suffix);
+        add_u8 w 0;
+        add_string w name;
+        add_u8 w (suffix_tag suffix);
+        add_bool w (propto suffix);
         ""
     | Operator op ->
-        add_u8 buffer 0;
-        add_string buffer (operator_name op);
-        add_u8 buffer 0;
-        add_bool buffer false;
+        add_u8 w 0;
+        add_string w (operator_name op);
+        add_u8 w 0;
+        add_bool w false;
         ""
     | CompilerInternal internal ->
-        add_u8 buffer 1;
-        add_string buffer (internal_name internal);
-        add_u8 buffer 0;
-        add_bool buffer false;
+        add_u8 w 1;
+        add_string w (internal_name internal);
+        add_u8 w 0;
+        add_bool w false;
         if internal_has_payload internal then raw_internal internal else ""
     | UserDefined (name, suffix) ->
-        add_u8 buffer 2;
-        add_string buffer name;
-        add_u8 buffer (suffix_tag suffix);
-        add_bool buffer (propto suffix);
+        add_u8 w 2;
+        add_string w name;
+        add_u8 w (suffix_tag suffix);
+        add_bool w (propto suffix);
         "" in
-  add_list (fun b arg -> write_expr b env arg) buffer args;
+  add_list (fun b arg -> write_expr b env arg) w args;
   base_raw
 
-and write_expr_inner buffer (env : env) ~outer_meta ~promoted ~override_raw
+and write_expr_inner w (env : env) ~outer_meta ~promoted ~override_raw
     (expr : Expr.Typed.t) =
   let open Expr.Pattern in
   match expr.pattern with
   | TupleProjection ({pattern= Var name; _}, component) -> (
       match String.Map.find_opt name env with
       | Some leaves when component >= 1 && component <= List.length leaves ->
-          add_u8 buffer 0;
-          add_string buffer (fst (List.nth leaves (component - 1)));
-          add_u8 buffer 0;
-          write_meta buffer ~outer_meta ~promoted ~override_raw
+          add_u8 w 0;
+          add_string w (fst (List.nth leaves (component - 1)));
+          add_u8 w 0;
+          write_meta w ~outer_meta ~promoted ~override_raw
             ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
             ~base_raw:""
-      | _ ->
-          write_unsupported_expr buffer ~outer_meta ~promoted ~override_raw expr)
+      | _ -> write_unsupported_expr w ~outer_meta ~promoted ~override_raw expr)
   | TupleProjection (_, 1) when not (has_tuple expr.meta.type_) ->
       if can_unwrap_single_leaf_proj env expr then
-        write_single_leaf_proj buffer env ~outer_meta ~promoted ~override_raw
-          expr
-      else
-        write_unsupported_expr buffer ~outer_meta ~promoted ~override_raw expr
+        write_single_leaf_proj w env ~outer_meta ~promoted ~override_raw expr
+      else write_unsupported_expr w ~outer_meta ~promoted ~override_raw expr
   | TupleProjection _ ->
-      write_unsupported_expr buffer ~outer_meta ~promoted ~override_raw expr
+      write_unsupported_expr w ~outer_meta ~promoted ~override_raw expr
   | _ when has_tuple expr.meta.type_ ->
-      write_unsupported_expr buffer ~outer_meta ~promoted ~override_raw expr
+      write_unsupported_expr w ~outer_meta ~promoted ~override_raw expr
   | Promotion (inner, _, _) ->
+      let _, tag = unsized_depth_and_tag expr.meta.type_ in
       let outer_meta =
         match outer_meta with Some _ -> outer_meta | None -> Some expr.meta in
       let override_raw =
         match override_raw with
         | Some _ -> override_raw
-        | None -> raw_if_unknown expr.meta.type_ in
-      write_expr_inner buffer env ~outer_meta ~promoted:true ~override_raw inner
+        | None -> if tag = 0 then Some (raw_unsized expr.meta.type_) else None
+      in
+      write_expr_inner w env ~outer_meta ~promoted:true ~override_raw inner
   | Var name ->
       (* A density passed as `foo_lupdf` names the definition foo_lpdf and
          asks for its unnormalized form, as stanc3's C++ generation reads
          it. *)
-      add_u8 buffer 0;
+      add_u8 w 0;
       (match expr.meta.type_ with
       | UnsizedType.UFun (args, _, suffix, _) ->
           let unnormalized = propto suffix in
-          add_string buffer
+          add_string w
             (if unnormalized then Utils.normalized_name name else name);
-          add_u8 buffer 1;
-          add_list (fun b (_, typ) -> write_unsized_view b typ) buffer args;
-          add_u8 buffer (suffix_tag suffix);
-          add_bool buffer unnormalized
+          add_u8 w 1;
+          add_list (fun b (_, typ) -> write_unsized_view b typ) w args;
+          add_u8 w (suffix_tag suffix);
+          add_bool w unnormalized
       | UInt | UReal | UComplex | UVector | URowVector | UMatrix
        |UComplexVector | UComplexRowVector | UComplexMatrix | UArray _
        |UTuple _ | UMathLibraryFunction ->
-          add_string buffer name;
-          add_u8 buffer 0);
-      write_meta buffer ~outer_meta ~promoted ~override_raw
+          add_string w name;
+          add_u8 w 0);
+      write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | Lit (Int, spelling) ->
-      add_u8 buffer 1;
-      add_i32 buffer (parse_int32 spelling);
-      write_meta buffer ~outer_meta ~promoted ~override_raw
+      add_u8 w 1;
+      add_i32 w (parse_int32 spelling);
+      write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | Lit (Real, spelling) ->
-      add_u8 buffer 2;
-      add_i64_bits buffer (float_of_literal spelling);
-      write_meta buffer ~outer_meta ~promoted ~override_raw
+      add_u8 w 2;
+      add_i64_bits w (float_of_literal spelling);
+      write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | Lit ((Imaginary | Str), spelling) ->
-      add_u8 buffer 3;
-      add_string buffer spelling;
-      write_meta buffer ~outer_meta ~promoted ~override_raw
+      add_u8 w 3;
+      add_string w spelling;
+      write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | FunApp (kind, args) ->
-      let base_raw = write_fun_app_body buffer env kind args in
-      write_meta buffer ~outer_meta ~promoted ~override_raw
+      let base_raw = write_fun_app_body w env kind args in
+      write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel ~base_raw
   | TernaryIf (cond, if_true, if_false) ->
-      add_u8 buffer 7;
-      add_u32 buffer 3;
-      write_expr buffer env cond;
-      write_expr buffer env if_true;
-      write_expr buffer env if_false;
-      write_meta buffer ~outer_meta ~promoted ~override_raw
+      add_u8 w 7;
+      add_u32 w 3;
+      write_expr w env cond;
+      write_expr w env if_true;
+      write_expr w env if_false;
+      write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | EOr (lhs, rhs) ->
-      add_u8 buffer 8;
-      add_u32 buffer 2;
-      write_expr buffer env lhs;
-      write_expr buffer env rhs;
-      write_meta buffer ~outer_meta ~promoted ~override_raw
+      add_u8 w 8;
+      add_u32 w 2;
+      write_expr w env lhs;
+      write_expr w env rhs;
+      write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | EAnd (lhs, rhs) ->
-      add_u8 buffer 9;
-      add_u32 buffer 2;
-      write_expr buffer env lhs;
-      write_expr buffer env rhs;
-      write_meta buffer ~outer_meta ~promoted ~override_raw
+      add_u8 w 9;
+      add_u32 w 2;
+      write_expr w env lhs;
+      write_expr w env rhs;
+      write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | Indexed (base, indices) ->
-      add_u8 buffer 6;
-      add_u32 buffer (1 + List.length indices);
-      write_expr buffer env base;
-      List.iter indices ~f:(write_index buffer env);
-      write_meta buffer ~outer_meta ~promoted ~override_raw
+      add_u8 w 6;
+      add_u32 w (1 + List.length indices);
+      write_expr w env base;
+      List.iter indices ~f:(write_index w env);
+      write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
 
-and write_expr buffer env expr =
-  write_expr_inner buffer env ~outer_meta:None ~promoted:false
-    ~override_raw:None expr
+and write_expr w env expr =
+  write_expr_inner w env ~outer_meta:None ~promoted:false ~override_raw:None
+    expr
 
-and write_index buffer env = function
+and write_index w env = function
   | Index.All ->
-      add_u8 buffer 11;
-      add_u32 buffer 0;
-      write_default_meta buffer
+      add_u8 w 11;
+      add_u32 w 0;
+      write_default_meta w
   | Single expr ->
-      add_u8 buffer 12;
-      add_u32 buffer 1;
-      write_expr buffer env expr;
-      write_default_meta buffer
+      add_u8 w 12;
+      add_u32 w 1;
+      write_expr w env expr;
+      write_default_meta w
   | Upfrom expr ->
-      add_u8 buffer 13;
-      add_u32 buffer 1;
-      write_expr buffer env expr;
-      write_default_meta buffer
+      add_u8 w 13;
+      add_u32 w 1;
+      write_expr w env expr;
+      write_default_meta w
   | Between (lower, upper) ->
-      add_u8 buffer 14;
-      add_u32 buffer 2;
-      write_expr buffer env lower;
-      write_expr buffer env upper;
-      write_default_meta buffer
+      add_u8 w 14;
+      add_u32 w 2;
+      write_expr w env lower;
+      write_expr w env upper;
+      write_default_meta w
   | MultiIndex expr ->
-      add_u8 buffer 15;
-      add_u32 buffer 1;
-      write_expr buffer env expr;
-      write_default_meta buffer
+      add_u8 w 15;
+      add_u32 w 1;
+      write_expr w env expr;
+      write_default_meta w
 
 (* A call returning a tuple: for >= 2 components it keeps its Unknown view as
    the right side of a MultiAssign; for a 1-component tuple it carries the
@@ -686,25 +720,25 @@ let tuple_call_parts (expr : Expr.Typed.t) =
       Some (kind, args)
   | _ -> None
 
-let write_tuple_call buffer ?leaf_type env (expr : Expr.Typed.t) kind args =
-  let base_raw = write_fun_app_body buffer env kind args in
+let write_tuple_call w ?leaf_type env (expr : Expr.Typed.t) kind args =
+  let base_raw = write_fun_app_body w env kind args in
   let typ = Option.value leaf_type ~default:expr.meta.type_ in
-  write_meta buffer ~outer_meta:None ~promoted:false ~override_raw:None
+  write_meta w ~outer_meta:None ~promoted:false ~override_raw:None
     ~inner_type:typ ~inner_adlevel:expr.meta.adlevel ~base_raw
 
-let rec write_sized buffer env sized =
+let rec write_sized w env sized =
   let write_simple base dims raw =
-    add_string buffer base;
-    add_list (fun b d -> write_expr b env d) buffer dims;
-    add_empty_string buffer;
-    add_string buffer raw in
+    add_string w base;
+    add_list (fun b d -> write_expr b env d) w dims;
+    add_empty_string w;
+    add_string w raw in
   match sized with
   | SizedType.STuple components ->
-      add_string buffer "STuple";
-      add_u32 buffer 0;
-      add_empty_string buffer;
-      add_empty_string buffer;
-      add_list (fun b c -> write_sized b env c) buffer components
+      add_string w "STuple";
+      add_u32 w 0;
+      add_empty_string w;
+      add_empty_string w;
+      add_list (fun b c -> write_sized b env c) w components
   | SInt -> write_simple "SInt" [] ""
   | SReal -> write_simple "SReal" [] ""
   | SComplex -> write_simple "SComplex" [] ""
@@ -729,14 +763,14 @@ let rec write_sized buffer env sized =
         | SComplexRowVector _ -> ("SComplexRowVector", [], None)
         | SComplexMatrix _ -> ("SComplexMatrix", [], None)
         | SArray _ -> assert false in
-      add_string buffer "SArray";
-      add_u32 buffer (List.length array_dims + List.length elem_dims);
-      List.iter array_dims ~f:(write_expr buffer env);
-      List.iter elem_dims ~f:(write_expr buffer env);
-      add_string buffer elem_base;
-      add_empty_string buffer;
+      add_string w "SArray";
+      add_u32 w (List.length array_dims + List.length elem_dims);
+      List.iter array_dims ~f:(write_expr w env);
+      List.iter elem_dims ~f:(write_expr w env);
+      add_string w elem_base;
+      add_empty_string w;
       Option.iter elem_components ~f:(fun components ->
-          add_list (fun b c -> write_sized b env c) buffer components)
+          add_list (fun b c -> write_sized b env c) w components)
   | (SComplexVector _ | SComplexRowVector _ | SComplexMatrix _) as unsupported
     ->
       let base =
@@ -747,22 +781,22 @@ let rec write_sized buffer env sized =
         | _ -> assert false in
       write_simple base [] (raw_sized unsupported)
 
-let write_transform buffer env transform =
+let write_transform w env transform =
   let atom tag raw =
-    add_u8 buffer tag;
-    add_u32 buffer 0;
-    add_string buffer raw in
+    add_u8 w tag;
+    add_u32 w 0;
+    add_string w raw in
   let unary tag arg =
-    add_u8 buffer tag;
-    add_u32 buffer 1;
-    write_expr buffer env arg;
-    add_empty_string buffer in
+    add_u8 w tag;
+    add_u32 w 1;
+    write_expr w env arg;
+    add_empty_string w in
   let binary tag first second =
-    add_u8 buffer tag;
-    add_u32 buffer 2;
-    write_expr buffer env first;
-    write_expr buffer env second;
-    add_empty_string buffer in
+    add_u8 w tag;
+    add_u32 w 2;
+    write_expr w env first;
+    write_expr w env second;
+    add_empty_string w in
   match transform with
   | Transformation.Identity -> atom 0 "Identity"
   | Lower arg -> unary 1 arg
@@ -791,26 +825,61 @@ let read_param_fields (expr : Expr.Typed.t) =
       (Some fields.constrain, fields.dims)
   | _ -> (None, [])
 
-let rec add_print_item buffer = function
-  | Print_arg -> add_u8 buffer 0
+let rec add_print_item w = function
+  | Print_arg -> add_u8 w 0
   | Print_tuple (depth, components) ->
-      add_u8 buffer 1;
-      add_u8 buffer depth;
-      add_list add_print_item buffer components
+      add_u8 w 1;
+      add_u8 w depth;
+      add_list add_print_item w components
 
-(* Write the flattened arguments for one printed value into [args_buf],
+(* Emit the leaves of an array of tuples of type [typ] written with tuple
+   syntax directly into [w], validating every eligible leaf eagerly as visited.
+   Returns None if any component defeats layout discovery (caller rewinds
+   [w.len]). *)
+let rec write_tuple_layout w env typ (expr : Expr.Typed.t) =
+  match (strip_arrays 0 typ, expr.pattern) with
+  | (depth, UTuple types), FunApp (CompilerInternal FnMakeTuple, components)
+    when List.length components = List.length types ->
+      let count = ref 0 in
+      let ok = ref true in
+      let items =
+        List.map2 types components ~f:(fun component_type component ->
+            if has_tuple component_type then
+              match write_tuple_layout w env component_type component with
+              | Some (n, item) ->
+                  count := !count + n;
+                  Some item
+              | None ->
+                  ok := false;
+                  None
+            else (
+              write_expr w env component;
+              incr count;
+              Some Print_arg)) in
+      if !ok then
+        Some
+          ( !count
+          , Print_tuple
+              ( depth
+              , List.map items ~f:(function
+                  | Some item -> item
+                  | None -> assert false) ) )
+      else None
+  | _ -> None
+
+(* Write the flattened arguments for one printed value directly into [w],
    returning the number of arguments emitted and their layout items. A tuple
    outside any array is spelled with string literals, as stan_print writes it;
    an array of tuples becomes one tuple item over its leaves. A tuple of
    another shape is unsupported. *)
-let rec write_print_value args_buf env (expr : Expr.Typed.t) =
+let rec write_print_value w env (expr : Expr.Typed.t) =
   match (expr.pattern, strip_arrays 0 expr.meta.type_) with
   | _ when not (has_tuple expr.meta.type_) ->
-      write_expr args_buf env expr;
+      write_expr w env expr;
       (1, [Print_arg])
   | FunApp (CompilerInternal FnMakeTuple, components), (0, UTuple types)
     when List.length components = List.length types ->
-      let write_lit text = write_expr args_buf env (string_literal text) in
+      let write_lit text = write_expr w env (string_literal text) in
       write_lit "(";
       let count, rev_layout =
         List.fold_left
@@ -822,158 +891,173 @@ let rec write_print_value args_buf env (expr : Expr.Typed.t) =
               else (
                 write_lit ",";
                 (count + 1, Print_arg :: rev_layout)) in
-            let n, layout = write_print_value args_buf env component in
+            let n, layout = write_print_value w env component in
             (count + n, List.rev_append layout rev_layout)) in
       write_lit ")";
       (count + 1, List.rev (Print_arg :: rev_layout))
   | _ -> (
-      match tuple_layout expr.meta.type_ expr with
-      | Some (leaf_exprs, item) ->
-          List.iter leaf_exprs ~f:(write_expr args_buf env);
-          (List.length leaf_exprs, [item])
+      let saved_len = w.len in
+      match write_tuple_layout w env expr.meta.type_ expr with
+      | Some (n, item) -> (n, [item])
       | None ->
-          write_unsupported_expr args_buf ~outer_meta:None ~promoted:false
+          w.len <- saved_len;
+          write_unsupported_expr w ~outer_meta:None ~promoted:false
             ~override_raw:None expr;
           (1, [Print_arg]))
 
-let write_unsupported_stmt buffer stmt =
-  add_u8 buffer 13;
-  add_string buffer (raw_stmt stmt)
+let write_unsupported_stmt w stmt =
+  add_u8 w 13;
+  add_string w (raw_stmt stmt)
 
 (* stanc3 declares optimizer temporaries, such as an inlined function's result,
    without sizes; the first whole assignment gives them a shape. *)
-let write_decl_type buffer env = function
+let write_decl_type w env = function
   | Type.Sized sized ->
-      add_u8 buffer 0;
-      write_sized buffer env sized
+      add_u8 w 0;
+      write_sized w env sized
   | Unsized unsized ->
-      add_u8 buffer 1;
+      add_u8 w 1;
       let depth, tag = unsized_depth_and_tag unsized in
-      add_u8 buffer depth;
-      add_u8 buffer tag;
-      if tag = 0 then add_string buffer (raw_unsized unsized)
-      else add_empty_string buffer
+      add_u8 w depth;
+      add_u8 w tag;
+      if tag = 0 then add_string w (raw_unsized unsized)
+      else add_empty_string w
 
-let write_decl_stmt buffer env ~decl_id ~decl_type ~data_only ~init
-    ~read_transform ~read_dims =
-  add_u8 buffer 0;
-  add_string buffer decl_id;
-  write_decl_type buffer env decl_type;
-  add_bool buffer data_only;
+let write_decl_stmt w env ~decl_id ~decl_type ~data_only ~init ~read_transform
+    ~read_dims =
+  add_u8 w 0;
+  add_string w decl_id;
+  write_decl_type w env decl_type;
+  add_bool w data_only;
   (match init with
-  | None -> add_bool buffer false
+  | None -> add_bool w false
   | Some expr ->
-      add_bool buffer true;
-      write_expr buffer env expr);
-  add_optional (fun b tr -> write_transform b env tr) buffer read_transform;
-  add_list (fun b d -> write_expr b env d) buffer read_dims;
-  add_empty_string buffer
+      add_bool w true;
+      write_expr w env expr);
+  add_optional (fun b tr -> write_transform b env tr) w read_transform;
+  add_list (fun b d -> write_expr b env d) w read_dims;
+  add_empty_string w
 
-let write_nr_fun_app buffer env kind args =
-  add_u8 buffer 8;
+let write_nr_fun_app w env kind args =
+  add_u8 w 8;
   match kind with
   | Fun_kind.CompilerInternal ((FnPrint | FnReject | FnFatalError) as internal)
     ->
-      add_u8 buffer 1;
-      add_string buffer (internal_name internal);
-      add_u8 buffer 0;
-      let args_buf = Buffer.create 128 in
+      add_u8 w 1;
+      add_string w (internal_name internal);
+      add_u8 w 0;
+      let count_pos = reserve_u32 w in
       let count, rev_layout =
         List.fold_left args ~init:(0, []) ~f:(fun (count, rev_layout) arg ->
-            let n, layout = write_print_value args_buf env arg in
+            let n, layout = write_print_value w env arg in
             (count + n, List.rev_append layout rev_layout)) in
-      add_u32 buffer count;
-      Buffer.add_buffer buffer args_buf;
+      patch_u32 w count_pos count;
       let layout = List.rev rev_layout in
       if List.exists layout ~f:is_tuple_item then (
-        add_u8 buffer 3;
-        add_list add_print_item buffer layout)
-      else add_u8 buffer 0;
-      add_empty_string buffer
+        add_u8 w 3;
+        add_list add_print_item w layout)
+      else add_u8 w 0;
+      add_empty_string w
   | Fun_kind.CompilerInternal internal ->
-      add_u8 buffer 1;
-      add_string buffer (internal_name internal);
-      add_u8 buffer 0;
-      add_list (fun b a -> write_expr b env a) buffer args;
+      add_u8 w 1;
+      add_string w (internal_name internal);
+      add_u8 w 0;
+      add_list (fun b a -> write_expr b env a) w args;
       (* transform_inits' FnWriteParam names the transform to INVERT, turning an
          already-constrained value into a free one; write_array's own carries
          none, its value being constrained already. *)
       (match internal with
       | Internal_fun.FnCheck {trans; var_name; var} ->
-          add_u8 buffer 1;
-          write_transform buffer env trans;
-          add_string buffer var_name;
-          write_expr buffer env var
+          add_u8 w 1;
+          write_transform w env trans;
+          add_string w var_name;
+          write_expr w env var
       | FnWriteParam {var; unconstrain_opt} ->
-          add_u8 buffer 2;
-          add_optional (fun b tr -> write_transform b env tr) buffer
-            unconstrain_opt;
-          write_expr buffer env var
+          add_u8 w 2;
+          add_optional (fun b tr -> write_transform b env tr) w unconstrain_opt;
+          write_expr w env var
       | FnLength | FnMakeArray | FnMakeTuple | FnMakeRowVec | FnNegInf
        |FnReadData | FnReadDeserializer | FnReadParam _ | FnValidateSize
        |FnValidateSizePositive | FnValidateSizeUnitVector | FnPrint | FnReject
        |FnFatalError | FnResizeToMatch | FnNaN | FnDeepCopy
        |FnReadWriteEventsOpenCL _ | FnToRef | FnReturnSoA _ ->
-          add_u8 buffer 0);
-      add_empty_string buffer
+          add_u8 w 0);
+      add_empty_string w
   | StanLib (name, suffix) ->
-      add_u8 buffer 0;
-      add_string buffer name;
-      add_u8 buffer (suffix_tag suffix);
-      add_list (fun b a -> write_expr b env a) buffer args;
-      add_u8 buffer 0;
-      add_empty_string buffer
+      add_u8 w 0;
+      add_string w name;
+      add_u8 w (suffix_tag suffix);
+      add_list (fun b a -> write_expr b env a) w args;
+      add_u8 w 0;
+      add_empty_string w
   | Operator op ->
-      add_u8 buffer 0;
-      add_string buffer (operator_name op);
-      add_u8 buffer 0;
-      add_list (fun b a -> write_expr b env a) buffer args;
-      add_u8 buffer 0;
-      add_empty_string buffer
+      add_u8 w 0;
+      add_string w (operator_name op);
+      add_u8 w 0;
+      add_list (fun b a -> write_expr b env a) w args;
+      add_u8 w 0;
+      add_empty_string w
   | UserDefined (name, suffix) ->
-      add_u8 buffer 2;
-      add_string buffer name;
-      add_u8 buffer (suffix_tag suffix);
-      add_list (fun b a -> write_expr b env a) buffer args;
-      add_u8 buffer 0;
-      add_empty_string buffer
+      add_u8 w 2;
+      add_string w name;
+      add_u8 w (suffix_tag suffix);
+      add_list (fun b a -> write_expr b env a) w args;
+      add_u8 w 0;
+      add_empty_string w
 
-let rec write_stmts_into buffer names env stmts =
+let single_stmt_expands (stmt : Stmt.Located.t) =
+  match stmt.pattern with
+  | Stmt.Pattern.Decl {decl_type; initialize; _}
+    when has_tuple (Type.to_unsized decl_type) -> (
+      match flat_tuple_components decl_type with
+      | Some components -> (
+          match initialize with
+          | Assign expr -> (
+              match tuple_call_parts expr with
+              | Some _ -> List.length components + 1 > 1
+              | None -> false)
+          | Uninit | Unfilled | Default -> List.length components > 1)
+      | None -> false)
+  | _ -> false
+
+let rec stmt_has_tuple_decl (s : Stmt.Located.t) =
+  match s.pattern with
+  | Stmt.Pattern.Decl {decl_type; _} -> has_tuple (Type.to_unsized decl_type)
+  | _ ->
+      Stmt.Pattern.fold
+        (fun acc _ -> acc)
+        (fun acc child -> acc || stmt_has_tuple_decl child)
+        false s.pattern
+
+let rec write_stmts_into w names env stmts =
   List.fold_left stmts ~init:(env, 0) ~f:(fun (env, count) stmt ->
-      let env, emitted = write_stmt buffer names env stmt in
+      let env, emitted = write_stmt w names env stmt in
       (env, count + emitted))
 
-and write_stmts buffer names env = function
+and write_stmts w names env = function
   | [] ->
-      add_u32 buffer 0;
+      add_u32 w 0;
       env
   | stmts ->
-      let scratch = Buffer.create 256 in
-      let env, count = write_stmts_into scratch names env stmts in
-      add_u32 buffer count;
-      Buffer.add_buffer buffer scratch;
+      let count_pos = reserve_u32 w in
+      let env, count = write_stmts_into w names env stmts in
+      patch_u32 w count_pos count;
       env
 
-and write_scoped_stmts buffer names env stmts =
-  ignore (write_stmts buffer names env stmts)
+and write_scoped_stmts w names env stmts = ignore (write_stmts w names env stmts)
 
 (* A body that takes one statement: a declaration of a tuple temporary becomes
    several, kept together in an SList. *)
-and write_single_stmt buffer names env (stmt : Stmt.Located.t) =
-  match stmt.pattern with
-  | Stmt.Pattern.Decl {decl_type; _} when has_tuple (Type.to_unsized decl_type)
-    ->
-      let scratch = Buffer.create 128 in
-      let _, count = write_stmt scratch names env stmt in
-      if count = 1 then Buffer.add_buffer buffer scratch
-      else (
-        add_u8 buffer 4;
-        add_u32 buffer count;
-        Buffer.add_buffer buffer scratch;
-        add_empty_string buffer)
-  | _ -> ignore (write_stmt buffer names env stmt)
+and write_single_stmt w names env (stmt : Stmt.Located.t) =
+  if single_stmt_expands stmt then (
+    add_u8 w 4;
+    let count_pos = reserve_u32 w in
+    let _, count = write_stmt w names env stmt in
+    patch_u32 w count_pos count;
+    add_empty_string w)
+  else ignore (write_stmt w names env stmt)
 
-and write_stmt buffer names (env : env) (stmt : Stmt.Located.t) : env * int =
+and write_stmt w names (env : env) (stmt : Stmt.Located.t) : env * int =
   let open Stmt.Pattern in
   match stmt.pattern with
   | Decl {decl_adtype; decl_id; decl_type; initialize; _}
@@ -1005,9 +1089,9 @@ and write_stmt buffer names (env : env) (stmt : Stmt.Located.t) : env * int =
               let rec emit_decls ls cs lvls =
                 match (ls, cs, lvls) with
                 | leaf :: ls, component :: cs, level :: lvls ->
-                    write_decl_stmt buffer env ~decl_id:leaf
-                      ~decl_type:component ~data_only:(is_data_only level)
-                      ~init:None ~read_transform:None ~read_dims:[];
+                    write_decl_stmt w env ~decl_id:leaf ~decl_type:component
+                      ~data_only:(is_data_only level) ~init:None
+                      ~read_transform:None ~read_dims:[];
                     emit_decls ls cs lvls
                 | [], [], [] -> ()
                 | _ -> assert false in
@@ -1018,16 +1102,16 @@ and write_stmt buffer names (env : env) (stmt : Stmt.Located.t) : env * int =
                 | Some (expr, (kind, args)) ->
                     (match leaves with
                     | [leaf] ->
-                        add_u8 buffer 1;
-                        add_string buffer leaf;
-                        add_u32 buffer 0;
-                        write_tuple_call buffer ?leaf_type env expr kind args;
-                        add_empty_string buffer
+                        add_u8 w 1;
+                        add_string w leaf;
+                        add_u32 w 0;
+                        write_tuple_call w ?leaf_type env expr kind args;
+                        add_empty_string w
                     | _ ->
-                        add_u8 buffer 15;
-                        add_list add_string buffer leaves;
-                        write_tuple_call buffer ?leaf_type env expr kind args;
-                        add_empty_string buffer);
+                        add_u8 w 15;
+                        add_list add_string w leaves;
+                        write_tuple_call w ?leaf_type env expr kind args;
+                        add_empty_string w);
                     1 in
               let bound =
                 List.map2 leaves components ~f:(fun leaf component ->
@@ -1035,10 +1119,10 @@ and write_stmt buffer names (env : env) (stmt : Stmt.Located.t) : env * int =
               ( String.Map.add ~key:decl_id ~data:bound env
               , List.length leaves + assign_count )
           | None ->
-              write_unsupported_stmt buffer stmt;
+              write_unsupported_stmt w stmt;
               (env, 1))
       | None ->
-          write_unsupported_stmt buffer stmt;
+          write_unsupported_stmt w stmt;
           (env, 1))
   | Decl {decl_adtype; decl_id; decl_type; initialize; _} ->
       let init, read_transform, read_dims =
@@ -1047,7 +1131,7 @@ and write_stmt buffer names (env : env) (stmt : Stmt.Located.t) : env * int =
             let read_transform, read_dims = read_param_fields expr in
             (Some expr, read_transform, read_dims)
         | Uninit | Unfilled | Default -> (None, None, []) in
-      write_decl_stmt buffer env ~decl_id ~decl_type
+      write_decl_stmt w env ~decl_id ~decl_type
         ~data_only:(is_data_only decl_adtype) ~init ~read_transform ~read_dims;
       (String.Map.remove decl_id env, 1)
   | Assignment ((LVariable lhs, []), _, rhs) when String.Map.mem lhs env ->
@@ -1056,140 +1140,152 @@ and write_stmt buffer names (env : env) (stmt : Stmt.Located.t) : env * int =
       | [(leaf, leaf_type)] -> (
           match tuple_call_parts rhs with
           | Some (kind, args) ->
-              add_u8 buffer 1;
-              add_string buffer leaf;
-              add_u32 buffer 0;
-              write_tuple_call buffer ~leaf_type env rhs kind args;
-              add_empty_string buffer
-          | None -> write_unsupported_stmt buffer stmt)
+              add_u8 w 1;
+              add_string w leaf;
+              add_u32 w 0;
+              write_tuple_call w ~leaf_type env rhs kind args;
+              add_empty_string w
+          | None -> write_unsupported_stmt w stmt)
       | _ -> (
           match tuple_call_parts rhs with
           | Some (kind, args) ->
-              add_u8 buffer 15;
-              add_list add_string buffer (List.map ~f:fst targets);
-              write_tuple_call buffer env rhs kind args;
-              add_empty_string buffer
-          | None -> write_unsupported_stmt buffer stmt));
+              add_u8 w 15;
+              add_list add_string w (List.map ~f:fst targets);
+              write_tuple_call w env rhs kind args;
+              add_empty_string w
+          | None -> write_unsupported_stmt w stmt));
       (env, 1)
   | Assignment ((LVariable _, _), lhs_type, rhs)
     when has_tuple lhs_type || has_tuple rhs.meta.type_ ->
-      write_unsupported_stmt buffer stmt;
+      write_unsupported_stmt w stmt;
       (env, 1)
   | Assignment ((LVariable lhs, indices), _, rhs) ->
-      add_u8 buffer 1;
-      add_string buffer lhs;
-      add_list (fun b idx -> write_index b env idx) buffer indices;
-      write_expr buffer env rhs;
-      add_empty_string buffer;
+      add_u8 w 1;
+      add_string w lhs;
+      add_list (fun b idx -> write_index b env idx) w indices;
+      write_expr w env rhs;
+      add_empty_string w;
       (env, 1)
   | Assignment ((LTupleProjection _, _), _, _) ->
-      write_unsupported_stmt buffer stmt;
+      write_unsupported_stmt w stmt;
       (env, 1)
   | TargetPE expr ->
-      add_u8 buffer 2;
-      write_expr buffer env expr;
-      add_empty_string buffer;
+      add_u8 w 2;
+      write_expr w env expr;
+      add_empty_string w;
       (env, 1)
   | Block body ->
-      add_u8 buffer 3;
-      write_scoped_stmts buffer names env body;
-      add_empty_string buffer;
+      add_u8 w 3;
+      write_scoped_stmts w names env body;
+      add_empty_string w;
       (env, 1)
   | SList body ->
       (* An SList is not a scope: its declarations stay visible after it. *)
-      add_u8 buffer 4;
-      let env = write_stmts buffer names env body in
-      add_empty_string buffer;
+      add_u8 w 4;
+      let env = write_stmts w names env body in
+      add_empty_string w;
       (env, 1)
   | For {loopvar; lower; upper; body} ->
-      add_u8 buffer 5;
-      add_string buffer loopvar;
-      write_expr buffer env lower;
-      write_expr buffer env upper;
-      add_u32 buffer 1;
-      write_single_stmt buffer names (String.Map.remove loopvar env) body;
-      add_empty_string buffer;
+      add_u8 w 5;
+      add_string w loopvar;
+      write_expr w env lower;
+      write_expr w env upper;
+      add_u32 w 1;
+      write_single_stmt w names (String.Map.remove loopvar env) body;
+      add_empty_string w;
       (env, 1)
   | IfElse (cond, if_true, if_false) ->
-      add_u8 buffer 6;
-      write_expr buffer env cond;
-      add_u32 buffer (if Option.is_some if_false then 2 else 1);
-      write_single_stmt buffer names env if_true;
-      Option.iter if_false ~f:(write_single_stmt buffer names env);
-      add_empty_string buffer;
+      add_u8 w 6;
+      write_expr w env cond;
+      (match if_false with
+      | None ->
+          add_u32 w 1;
+          write_single_stmt w names env if_true
+      | Some else_stmt ->
+          add_u32 w 2;
+          (* Preserve else-before-then tuple-leaf name allocation when the then
+             branch may allocate fresh leaf names, while still emitting then
+             before else. *)
+          if stmt_has_tuple_decl if_true then (
+            let else_w = create_writer 64 in
+            write_single_stmt else_w names env else_stmt;
+            write_single_stmt w names env if_true;
+            add_writer w else_w)
+          else (
+            write_single_stmt w names env if_true;
+            write_single_stmt w names env else_stmt));
+      add_empty_string w;
       (env, 1)
   | While (cond, body) ->
-      add_u8 buffer 7;
-      write_expr buffer env cond;
-      add_u32 buffer 1;
-      write_single_stmt buffer names env body;
-      add_empty_string buffer;
+      add_u8 w 7;
+      write_expr w env cond;
+      add_u32 w 1;
+      write_single_stmt w names env body;
+      add_empty_string w;
       (env, 1)
   | Return None ->
-      add_u8 buffer 9;
-      add_u32 buffer 0;
-      add_empty_string buffer;
+      add_u8 w 9;
+      add_u32 w 0;
+      add_empty_string w;
       (env, 1)
   | Return (Some expr) ->
       (match return_leaves expr with
       | Some values ->
-          add_u8 buffer 9;
-          add_list (fun b v -> write_expr b env v) buffer values;
-          add_empty_string buffer
-      | None -> write_unsupported_stmt buffer stmt);
+          add_u8 w 9;
+          add_list (fun b v -> write_expr b env v) w values;
+          add_empty_string w
+      | None -> write_unsupported_stmt w stmt);
       (env, 1)
   | Break ->
-      add_u8 buffer 10;
+      add_u8 w 10;
       (env, 1)
   | Continue ->
-      add_u8 buffer 11;
+      add_u8 w 11;
       (env, 1)
   | Skip ->
-      add_u8 buffer 12;
-      add_empty_string buffer;
+      add_u8 w 12;
+      add_empty_string w;
       (env, 1)
   | NRFunApp (kind, args) ->
-      write_nr_fun_app buffer env kind args;
+      write_nr_fun_app w env kind args;
       (env, 1)
   | Profile (_, body) ->
       (* The profile name is only for stanc's own timing output, which stanli
          does not produce; unwrap to the plain block it wraps. *)
-      add_u8 buffer 3;
-      write_scoped_stmts buffer names env body;
-      add_empty_string buffer;
+      add_u8 w 3;
+      write_scoped_stmts w names env body;
+      add_empty_string w;
       (env, 1)
   | JacobianPE expr ->
-      add_u8 buffer 14;
-      write_expr buffer env expr;
-      add_empty_string buffer;
+      add_u8 w 14;
+      write_expr w env expr;
+      add_empty_string w;
       (env, 1)
 
-let write_fun buffer (definition : Stmt.Located.t Program.fun_def) =
+let write_fun w (definition : Stmt.Located.t Program.fun_def) =
   let names = {taken= lazy (fun_identifiers definition)} in
-  add_string buffer definition.fdname;
+  add_string w definition.fdname;
   let n_args = List.length definition.fdargs in
-  add_u32 buffer n_args;
-  List.iter definition.fdargs ~f:(fun (_, name, _) -> add_string buffer name);
-  add_u32 buffer n_args;
-  List.iter definition.fdargs ~f:(fun (_, _, typ) ->
-      write_unsized_view buffer typ);
-  add_u32 buffer n_args;
+  add_u32 w n_args;
+  List.iter definition.fdargs ~f:(fun (_, name, _) -> add_string w name);
+  add_u32 w n_args;
+  List.iter definition.fdargs ~f:(fun (_, _, typ) -> write_unsized_view w typ);
+  add_u32 w n_args;
   List.iter definition.fdargs ~f:(fun (adlevel, _, _) ->
-      add_bool buffer (is_data_only adlevel));
+      add_bool w (is_data_only adlevel));
   (match definition.fdrt with
-  | Void -> add_u32 buffer 0
-  | ReturnType typ ->
-      add_list write_unsized_view buffer (tuple_leaf_unsized typ));
+  | Void -> add_u32 w 0
+  | ReturnType typ -> add_list write_unsized_view w (tuple_leaf_unsized typ));
   (match definition.fdbody with
-  | None -> add_u32 buffer 0
+  | None -> add_u32 w 0
   | Some body ->
-      add_u32 buffer 1;
-      write_single_stmt buffer names String.Map.empty body);
+      add_u32 w 1;
+      write_single_stmt w names String.Map.empty body);
   add_list
-    (fun buffer (a : Annotation.t) ->
-      add_string buffer a.name;
-      add_list add_string buffer a.args)
-    buffer definition.fdannotations
+    (fun b (a : Annotation.t) ->
+      add_string b a.name;
+      add_list add_string b a.args)
+    w definition.fdannotations
 
 let block_tag = function
   | Program.Parameters -> 0
@@ -1199,36 +1295,42 @@ let block_tag = function
 let base64_alphabet =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-let encode_envelope input =
-  let length = String.length input in
+let encode_envelope (w : writer) =
+  let length = w.len in
   if length > 201_326_586 then
     invalid_arg "portable MIR: payload exceeds envelope limit";
-  let output = Buffer.create (8 + ((length + 2) / 3 * 4)) in
-  Buffer.add_string output "STANLI6:";
-  let emit value = Buffer.add_char output base64_alphabet.[value] in
+  let input = w.buf in
+  let out_len = 8 + ((length + 2) / 3 * 4) in
+  let output = Stdlib.Bytes.create out_len in
+  Stdlib.Bytes.blit_string "STANLI6:" 0 output 0 8;
+  let pos = ref 8 in
+  let emit value =
+    Stdlib.Bytes.set output !pos base64_alphabet.[value];
+    incr pos in
   let rec loop offset =
     if offset + 3 <= length then (
-      let a = Char.code input.[offset] in
-      let b = Char.code input.[offset + 1] in
-      let c = Char.code input.[offset + 2] in
+      let a = Char.code (Stdlib.Bytes.get input offset) in
+      let b = Char.code (Stdlib.Bytes.get input (offset + 1)) in
+      let c = Char.code (Stdlib.Bytes.get input (offset + 2)) in
       emit (a lsr 2);
       emit (((a land 0x03) lsl 4) lor (b lsr 4));
       emit (((b land 0x0f) lsl 2) lor (c lsr 6));
       emit (c land 0x3f);
       loop (offset + 3))
     else if offset < length then (
-      let a = Char.code input.[offset] in
+      let a = Char.code (Stdlib.Bytes.get input offset) in
       emit (a lsr 2);
       if offset + 1 < length then (
-        let b = Char.code input.[offset + 1] in
+        let b = Char.code (Stdlib.Bytes.get input (offset + 1)) in
         emit (((a land 0x03) lsl 4) lor (b lsr 4));
         emit ((b land 0x0f) lsl 2);
-        Buffer.add_char output '=')
+        Stdlib.Bytes.set output !pos '=')
       else (
         emit ((a land 0x03) lsl 4);
-        Buffer.add_string output "==")) in
+        Stdlib.Bytes.set output !pos '=';
+        Stdlib.Bytes.set output (!pos + 1) '=')) in
   loop 0;
-  Buffer.contents output
+  Stdlib.Bytes.unsafe_to_string output
 
 (* stanc3 separates write_array's three sections with top-level early-return
    guards on its emit flags, which it recognizes with these predicates
@@ -1272,15 +1374,15 @@ let encode (program : Program.Typed.t) =
   let base_ids = lazy (prepare_data_identifiers program) in
   let proc_names stmts =
     {taken= lazy (stmts_identifiers (Lazy.force base_ids) stmts)} in
-  let buffer = Buffer.create 32768 in
+  let w = create_writer 32768 in
   add_list
-    (fun buffer (name, _, sized) ->
-      add_string buffer name;
-      write_sized buffer String.Map.empty sized)
-    buffer program.input_vars;
-  write_scoped_stmts buffer (proc_names program.prepare_data) String.Map.empty
+    (fun b (name, _, sized) ->
+      add_string b name;
+      write_sized b String.Map.empty sized)
+    w program.input_vars;
+  write_scoped_stmts w (proc_names program.prepare_data) String.Map.empty
     program.prepare_data;
-  write_scoped_stmts buffer (proc_names program.log_prob) String.Map.empty
+  write_scoped_stmts w (proc_names program.log_prob) String.Map.empty
     program.log_prob;
   let write_array, tp_begin, gq_begin =
     write_array_sections program.generate_quantities in
@@ -1289,35 +1391,33 @@ let encode (program : Program.Typed.t) =
   let before_tp, rest = List.split_n write_array tp_begin in
   let tp, gq = List.split_n rest (gq_begin - tp_begin) in
   let gq_names = proc_names write_array in
-  let gq_buf = Buffer.create 1024 in
-  let env, n_before =
-    write_stmts_into gq_buf gq_names String.Map.empty before_tp in
-  let env, n_tp = write_stmts_into gq_buf gq_names env tp in
-  let _, n_gq = write_stmts_into gq_buf gq_names env gq in
-  add_u32 buffer (n_before + n_tp + n_gq);
-  Buffer.add_buffer buffer gq_buf;
-  add_u32 buffer n_before;
-  add_u32 buffer (n_before + n_tp);
-  add_list write_fun buffer program.functions_block;
+  let gq_count_pos = reserve_u32 w in
+  let env, n_before = write_stmts_into w gq_names String.Map.empty before_tp in
+  let env, n_tp = write_stmts_into w gq_names env tp in
+  let _, n_gq = write_stmts_into w gq_names env gq in
+  patch_u32 w gq_count_pos (n_before + n_tp + n_gq);
+  add_u32 w n_before;
+  add_u32 w (n_before + n_tp);
+  add_list write_fun w program.functions_block;
   add_list
-    (fun buffer
+    (fun b
          ( name
          , _
          , Program.{out_block; out_constrained_st; out_annotations; _} ) ->
-      add_string buffer name;
-      add_u8 buffer (block_tag out_block);
-      write_sized buffer String.Map.empty out_constrained_st;
+      add_string b name;
+      add_u8 b (block_tag out_block);
+      write_sized b String.Map.empty out_constrained_st;
       add_list
-        (fun buffer (a : Annotation.t) -> add_string buffer a.name)
-        buffer out_annotations)
-    buffer program.output_vars;
-  write_scoped_stmts buffer
+        (fun b (a : Annotation.t) -> add_string b a.name)
+        b out_annotations)
+    w program.output_vars;
+  write_scoped_stmts w
     (proc_names program.transform_inits)
     String.Map.empty program.transform_inits;
   (* The leaves of each tuple input and output variable, depth first. Each slot
      records the array dimensions of the tuple variable before it and the
      component it selects. *)
-  let leaves_buf = Buffer.create 0 in
+  let leaves_count_pos = reserve_u32 w in
   let leaves_count = ref 0 in
   let emit_tuple_leaves name sized =
     if SizedType.contains_tuple sized then
@@ -1333,19 +1433,18 @@ let encode (program : Program.Typed.t) =
         | _ ->
             let path = List.rev path in
             incr leaves_count;
-            add_string leaves_buf (tuple_leaf_name name (List.map path ~f:snd));
-            add_string leaves_buf name;
+            add_string w (tuple_leaf_name name (List.map path ~f:snd));
+            add_string w name;
             add_list
               (fun b (before, component) ->
                 add_u32 b before;
                 add_u32 b component)
-              leaves_buf path in
+              w path in
       leaves 0 [] sized in
   List.iter program.input_vars ~f:(fun (name, _, sized) ->
       emit_tuple_leaves name sized);
   List.iter program.output_vars
     ~f:(fun (name, _, Program.{out_constrained_st; _}) ->
       emit_tuple_leaves name out_constrained_st);
-  add_u32 buffer !leaves_count;
-  Buffer.add_buffer buffer leaves_buf;
-  encode_envelope (Buffer.contents buffer)
+  patch_u32 w leaves_count_pos !leaves_count;
+  encode_envelope w
