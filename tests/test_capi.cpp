@@ -3867,15 +3867,16 @@ void test_tuple_eval_order_pre_and_index() {
 void test_tuple_projection_preserves_errors() {
   if (!stanli_has_embedded_stanc()) return;
 
-  auto expect_log_density_rejects = [](const char* label, const char* stan,
-                                       const char* data_json) {
+  auto run_log_density = [](const char* label, const char* stan,
+                            const char* data_json, double* out_lp,
+                            std::string* out_err) -> int {
     const Compilation c = compile(stan, label);
     char message[256] = "";
     char* payload = stanli_bridgestan_data(data_json, c.mir.c_str(), label,
                                            message, sizeof message);
     expect_true(std::string(label) + " payload: " + message,
                 payload != nullptr);
-    if (payload == nullptr) return;
+    if (payload == nullptr) return -999;
     char* err = nullptr;
     bs_model* m = bs_model_construct(payload, 1, &err);
     stanli_string_free(payload);
@@ -3883,16 +3884,60 @@ void test_tuple_projection_preserves_errors() {
                 m != nullptr);
     bs_free_error_msg(err);
     err = nullptr;
-    if (m != nullptr) {
-      const double q[1] = {0.5};
-      double lp = 0.0;
-      const int rc = bs_log_density(m, false, false, q, &lp, &err);
-      expect_true(std::string(label) + " must reject/throw at runtime",
-                  rc != 0 && err != nullptr);
-      bs_free_error_msg(err);
-      bs_model_destruct(m);
+    if (m == nullptr) return -999;
+    const double q[1] = {0.5};
+    double lp = 0.0;
+    const int rc = bs_log_density(m, true, true, q, &lp, &err);
+    if (out_lp) *out_lp = lp;
+    if (out_err) *out_err = err ? std::string(err) : std::string();
+    bs_free_error_msg(err);
+    bs_model_destruct(m);
+    return rc;
+  };
+
+  auto expect_log_density_rejects =
+      [&](const char* label, const char* stan, const char* data_json,
+          const std::vector<std::string>& expected_any) {
+        std::string err;
+        const int rc = run_log_density(label, stan, data_json, nullptr, &err);
+        bool matched = false;
+        for (const auto& sub : expected_any) {
+          if (err.find(sub) != std::string::npos) {
+            matched = true;
+            break;
+          }
+        }
+        expect_true(
+            std::string(label) + " must reject with expected error, got rc=" +
+                std::to_string(rc) + " err=" + err,
+            rc != 0 && !err.empty() && matched);
+      };
+
+  auto expect_log_density_near = [&](const char* label, const char* stan,
+                                     const char* data_json,
+                                     double expected_lp) {
+    double lp = 0.0;
+    std::string err;
+    const int rc = run_log_density(label, stan, data_json, &lp, &err);
+    expect_true(
+        std::string(label) + " must succeed, got rc=" + std::to_string(rc) +
+            " err=" + err,
+        rc == 0 && std::isfinite(lp));
+    if (rc == 0) {
+      expect_near(label, lp, expected_lp);
     }
   };
+
+  // Sanity check: valid input succeeds with the exact same bs_log_density call.
+  expect_log_density_near(
+      "tuple proj valid",
+      "data { array[1] real y; }\n"
+      "parameters { real x; }\n"
+      "model {\n"
+      "  real a = (x, y[1]).1;\n"
+      "  target += -0.5 * square(a);\n"
+      "}\n",
+      "{\"y\": [1.0]}", -0.125);
 
   expect_log_density_rejects(
       "tuple proj OOB",
@@ -3902,7 +3947,7 @@ void test_tuple_projection_preserves_errors() {
       "  real a = (x, y[2]).1;\n"
       "  target += -0.5 * square(a);\n"
       "}\n",
-      "{\"y\": [1.0]}");
+      "{\"y\": [1.0]}", {"out of range", "index"});
 
   expect_log_density_rejects(
       "tuple proj rejecting lpdf",
@@ -3911,7 +3956,7 @@ void test_tuple_projection_preserves_errors() {
       "  real a = (x, normal_lpdf(0 | 0, -1)).1;\n"
       "  target += -0.5 * square(a);\n"
       "}\n",
-      "{}");
+      "{}", {"scale", "normal_lpdf", "positive"});
 
   expect_log_density_rejects(
       "tuple foreach/FnLength OOB",
@@ -3922,7 +3967,7 @@ void test_tuple_projection_preserves_errors() {
       "  for (el in {(x, y[2])}) { a += el.1; }\n"
       "  target += -0.5 * square(a);\n"
       "}\n",
-      "{\"y\": [1.0]}");
+      "{\"y\": [1.0]}", {"out of range", "index"});
 
   expect_log_density_rejects(
       "tuple foreach/FnLength rejecting lpdf",
@@ -3932,7 +3977,93 @@ void test_tuple_projection_preserves_errors() {
       "  for (el in {(x, normal_lpdf(0 | 0, -1))}) { a += el.1; }\n"
       "  target += -0.5 * square(a);\n"
       "}\n",
-      "{}");
+      "{}", {"scale", "normal_lpdf", "positive"});
+
+  // Nested hoisted OOB in discarded tuple component must survive O1 DCE.
+  expect_log_density_rejects(
+      "tuple nested hoisted OOB",
+      "functions {\n"
+      "  tuple(real, real) pair(real v) { return (v, v); }\n"
+      "}\n"
+      "data { array[1] real y; }\n"
+      "parameters { real x; }\n"
+      "model {\n"
+      "  real a = ((y[2], pair(x)), x).2;\n"
+      "  target += -0.5 * square(a);\n"
+      "}\n",
+      "{\"y\": [1.0]}", {"out of range", "index"});
+
+  // Slice bounds a[lo():hi()] must evaluate lo() strictly before hi() even
+  // when hoisted by a later tuple expression.
+  expect_log_density_rejects(
+      "slice bounds lo before hi",
+      "functions {\n"
+      "  int lo_fn() { reject(\"lo_first\"); return 1; }\n"
+      "  int hi_fn() { reject(\"hi_second\"); return 2; }\n"
+      "  tuple(real, real) pair(real v) { return (v, v); }\n"
+      "}\n"
+      "parameters { real x; }\n"
+      "model {\n"
+      "  array[3] real a = {1.0, 2.0, 3.0};\n"
+      "  real v = (a[lo_fn():hi_fn()][1], pair(x).1).2;\n"
+      "  target += -0.5 * square(v);\n"
+      "}\n",
+      "{}", {"lo_first"});
+
+  // Indexed assignment a[idx()] = rhs().1 must evaluate rhs() before idx(),
+  // matching scalar Stanli runtime evaluation order.
+  expect_log_density_rejects(
+      "indexed assign rhs tuple before idx",
+      "functions {\n"
+      "  int idx_fn() { reject(\"idx_second\"); return 1; }\n"
+      "  tuple(real, real) rhs_tup() { reject(\"rhs_first\"); return (1.0, 2.0); }\n"
+      "}\n"
+      "parameters { real x; }\n"
+      "model {\n"
+      "  array[2] real a = {1.0, 2.0};\n"
+      "  a[idx_fn()] = rhs_tup().1;\n"
+      "  target += -0.5 * square(x) + 0.0 * a[1];\n"
+      "}\n",
+      "{}", {"rhs_first"});
+
+  expect_log_density_rejects(
+      "indexed assign rhs scalar before idx tuple",
+      "functions {\n"
+      "  tuple(int,) idx_tup() { reject(\"idx_second\"); return (1,); }\n"
+      "  real rhs_fn() { reject(\"rhs_first\"); return 1.0; }\n"
+      "}\n"
+      "parameters { real x; }\n"
+      "model {\n"
+      "  array[2] real a = {1.0, 2.0};\n"
+      "  a[idx_tup().1] = rhs_fn();\n"
+      "  target += -0.5 * square(x) + 0.0 * a[1];\n"
+      "}\n",
+      "{}", {"rhs_first"});
+
+  // For loop with tuple upper bound must re-evaluate upper on each iteration
+  // (matching scalar Stan) and handle continue properly.
+  expect_log_density_near(
+      "for loop dynamic tuple upper bound",
+      "functions {\n"
+      "  tuple(int, int) cap(int n) { return (n, n); }\n"
+      "}\n"
+      "parameters { real x; }\n"
+      "model {\n"
+      "  int n = 3;\n"
+      "  real iters = 0.0;\n"
+      "  for (i in 1:cap(n).1) {\n"
+      "    iters += 1.0;\n"
+      "    n = 1;\n"
+      "  }\n"
+      "  int m = 3;\n"
+      "  real cont_sum = 0.0;\n"
+      "  for (i in 1:cap(m).1) {\n"
+      "    if (i == 2) continue;\n"
+      "    cont_sum += i;\n"
+      "  }\n"
+      "  target += -0.5 * square(x) + iters + cont_sum;\n"
+      "}\n",
+      "{}", -0.125 + 1.0 + 4.0);
 }
 
 void test_include_error_no_fd_leak() {

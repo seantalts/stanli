@@ -185,12 +185,26 @@ let is_pure_internal = function
    and total scalar arithmetic return false. Recurses into TernaryIf/EAnd/EOr
    so callers hoist the whole conditional rather than pulling work out of a
    branch. *)
+let is_pure_stanlib name suffix args =
+  match (suffix, name) with
+  | ( Fun_kind.FnPlain
+    , ( "square" | "abs" | "fabs" | "exp" | "exp2" | "expm1" | "sin" | "cos"
+      | "sinh" | "cosh" | "tanh" | "atan" | "erf" | "erfc" | "Phi"
+      | "Phi_approx" | "inv_logit" | "cbrt" | "floor" | "ceil" | "round"
+      | "trunc" ) ) ->
+      List.for_all
+        (fun (a : expr) ->
+          match a.meta.type_ with UnsizedType.UInt | UReal -> true | _ -> false)
+        args
+  | _ -> false
+
 let has_observable_effect =
   exists_expr (fun e ->
       match e.pattern with
       | Indexed _ -> true
       | FunApp (UserDefined _, _) -> true
-      | FunApp (StanLib _, _) -> true
+      | FunApp (StanLib (name, suffix), args) ->
+          not (is_pure_stanlib name suffix args)
       | FunApp (Operator op, args) -> not (is_pure_operator op args)
       | FunApp (CompilerInternal internal, _) -> not (is_pure_internal internal)
       | Var _ | Lit _ | TupleProjection _ | TernaryIf _ | EAnd _ | EOr _
@@ -261,16 +275,68 @@ let copy state pre (e : expr) =
 let hoist state pre (e : expr) =
   match e.pattern with Var _ | Lit _ -> e | _ -> copy state pre e
 
+let map_index_ltr f = function
+  | Index.All -> Index.All
+  | Single i -> Single (f i)
+  | Upfrom i -> Upfrom (f i)
+  | Between (l, u) ->
+      let l' = f l in
+      let u' = f u in
+      Between (l', u')
+  | MultiIndex i -> MultiIndex (f i)
+
 let hoist_observable_expr state pre (e : expr) =
   if has_observable_effect e then hoist state pre e else e
 
 let hoist_observable_index state pre (index : expr Index.t) =
-  Index.map (hoist_observable_expr state pre) index
+  map_index_ltr (hoist_observable_expr state pre) index
 
 (* Hoist every observable-effect leaf in left-to-right tree order into [pre],
    leaving pure leaves and already-hoisted variables untouched. *)
 let hoist_observable state pre tree =
   map_tree (hoist_observable_expr state pre) tree
+
+let scalar_sized_type = function
+  | UnsizedType.UInt -> Some SizedType.SInt
+  | UReal -> Some SReal
+  | UComplex -> Some SComplex
+  | _ -> None
+
+let mentions_temporary state =
+  exists_expr (fun e ->
+      match e.pattern with
+      | Var name -> Hashtbl.mem state.temporaries name
+      | _ -> false)
+
+(* Evaluate a discarded leaf for its observable effects (bounds checks, domain
+   checks, RNG/target updates). For scalar types, stanc3 O1 dead-code
+   elimination drops unindexed assignments to unread temporaries when it does
+   not recognize the RHS as throwing (notably [Indexed] reads). Storing into a
+   1-element array sets [lvalue_has_index] so O1 DCE preserves the evaluation
+   (and keeps any referenced hoisted temporary live), while containers already
+   have [type_has_size = true]. *)
+let discard_observable_expr state pre (e : expr) =
+  if not (has_observable_effect e || mentions_temporary state e) then e
+  else
+    match scalar_sized_type e.meta.type_ with
+    | Some st ->
+        let name = fresh state in
+        Hashtbl.replace state.temporaries name ();
+        emit pre
+          (stmt e.meta.loc
+             (Decl
+                { decl_adtype= e.meta.adlevel
+                ; decl_id= name
+                ; decl_type= Sized (SArray (st, one))
+                ; initialize= Uninit
+                ; decl_annotations= [] }));
+        emit pre
+          (assign e.meta.loc name [Index.Single one] e.meta.type_ e);
+        e
+    | None -> copy state pre e
+
+let discard_observable state pre tree =
+  map_tree (discard_observable_expr state pre) tree
 
 (* Evaluate [items] left-to-right, each into its own local [pre_i]. If any
    strictly later item emits into its [pre_j], hoist every observable-effect
@@ -463,14 +529,24 @@ and rewrite_call state pre (e : expr) kind args =
     | kind -> kind in
   match kind with
   | (CompilerInternal FnLength | StanLib ("size", _)) when has_tuple_arg -> (
-      (* An array of tuples is as long as each of its leaves; hoist observable
-         leaves before discarding the tail so side effects and errors are
-         preserved. *)
+      (* An array of tuples is as long as each of its leaves; preserve
+         observable leaves in the discarded tail so side effects and errors
+         survive O1 dead-code elimination. *)
       match args with
       | [a] -> (
-          let tree = hoist_observable state pre (value_of state pre a) in
+          let tree = value_of state pre a in
           match leaves tree with
-          | first :: _ -> {e with pattern= FunApp (kind', [first])}
+          | first :: rest ->
+              let pre_rest = ref [] in
+              List.iter
+                (fun leaf -> ignore (discard_observable_expr state pre_rest leaf))
+                rest;
+              let first =
+                if not (List.is_empty !pre_rest) then
+                  hoist_observable_expr state pre first
+                else first in
+              append_pre pre !pre_rest;
+              {e with pattern= FunApp (kind', [first])}
           | [] -> unsupported "empty tuple")
       | _ -> unsupported "size of a tuple")
   | UserDefined _ -> {e with pattern= FunApp (kind', spread state pre args)}
@@ -493,7 +569,7 @@ and project_tree state pre tree = function
             eval_ordered ~hoist_item:(hoist_observable state) pre indexed_parts
               (fun local (i, p) ->
                 if i = k - 1 then project_tree state local p rest
-                else hoist_observable state local p) in
+                else discard_observable state local p) in
           List.nth kept (k - 1)
       | _ -> unsupported "tuple projection")
 
@@ -539,7 +615,7 @@ and project_path state pre (inner : expr) path : expr tree =
             eval_ordered ~hoist_item:(hoist_observable state) pre indexed_parts
               (fun local (i, part) ->
                 if i = k - 1 then project_path state local part rest
-                else hoist_observable state local (value_of state local part))
+                else discard_observable state local (value_of state local part))
           in
           List.nth values (k - 1)
       | _ -> project_tree state pre (value_of state pre inner) path)
@@ -777,7 +853,7 @@ let rec target_of state pre (lbase, indices) : expr tree =
           match l.pattern with Var n | Indexed ({pattern= Var n; _}, _) -> Some n | _ -> None)
           (leaves tree) in
         List.map
-          (Index.map (fun i ->
+          (map_index_ltr (fun i ->
                if mentions names i then copy state pre i
                else if has_observable_effect i then hoist state pre i
                else i))
@@ -806,44 +882,34 @@ let leaf_name (leaf : expr) =
   | Var n | Indexed ({pattern= Var n; _}, _) -> n
   | _ -> ""
 
-let hoist_target_indices state pre target =
-  map_tree
-    (fun (leaf : expr) ->
-      match leaf.pattern with
-      | Indexed (base, indices) ->
-          let indices = List.map (hoist_observable_index state pre) indices in
-          {leaf with pattern= Indexed (base, indices)}
-      | _ -> leaf)
-    target
-
 let rewrite_assignment state loc pre lvalue ut rhs =
   let root = lvalue_root lvalue in
   match lookup state root with
   | None ->
       if is_projection_lvalue lvalue then unsupported ("tuple variable " ^ root);
       let lbase, indices = lvalue in
-      let pre_lhs = ref [] in
-      let indices = rewrite_indices state pre_lhs indices in
       let pre_rhs = ref [] in
       let rhs = rewrite state pre_rhs rhs in
-      let indices =
-        if not (List.is_empty !pre_rhs) then
-          List.map (hoist_observable_index state pre_lhs) indices
-        else indices in
-      append_pre pre !pre_lhs;
+      let pre_lhs = ref [] in
+      let indices = rewrite_indices state pre_lhs indices in
+      let rhs =
+        if not (List.is_empty !pre_lhs) then
+          hoist_observable_expr state pre_rhs rhs
+        else rhs in
       append_pre pre !pre_rhs;
+      append_pre pre !pre_lhs;
       [stmt loc (Assignment ((lbase, indices), ut, rhs))]
   | Some _ -> (
-      let pre_lhs = ref [] in
-      let target = target_of state pre_lhs lvalue in
       let pre_rhs = ref [] in
       let value = value_of state pre_rhs rhs in
-      let target =
-        if not (List.is_empty !pre_rhs) then
-          hoist_target_indices state pre_lhs target
-        else target in
-      append_pre pre !pre_lhs;
+      let pre_lhs = ref [] in
+      let target = target_of state pre_lhs lvalue in
+      let value =
+        if not (List.is_empty !pre_lhs) then
+          hoist_observable state pre_rhs value
+        else value in
       append_pre pre !pre_rhs;
+      append_pre pre !pre_lhs;
       let targets = leaves target and values = leaves value in
       if List.length targets <> List.length values then
         unsupported "tuple assignment of different shapes";
@@ -1130,19 +1196,47 @@ and rewrite_stmt_exn state proc (s : stmt) : stmt list =
           (While
              (one, stmt loc (Block (List.rev !pre @ [check; body']))))
   | For {loopvar; lower; upper; body} ->
-      with_pre state loc (fun pre ->
-          let lower, upper =
-            match
-              eval_ordered ~hoist_item:(hoist_observable_expr state) pre
-                [lower; upper] (fun local x -> rewrite state local x)
-            with
-            | [l; u] -> (l, u)
-            | _ -> assert false in
-          let body =
-            scoped state (fun () ->
-                bind state loopvar None;
-                rewrite_body state proc body) in
-          same (For {loopvar; lower; upper; body}))
+      let pre_lower = ref [] in
+      let lower' = rewrite state pre_lower lower in
+      let pre_upper = ref [] in
+      let upper' = rewrite state pre_upper upper in
+      let body' =
+        scoped state (fun () ->
+            bind state loopvar None;
+            rewrite_body state proc body) in
+      if List.is_empty !pre_upper then
+        let loop = stmt loc (For {loopvar; lower= lower'; upper= upper'; body= body'}) in
+        if List.is_empty !pre_lower then [loop]
+        else [stmt loc (Block (List.rev !pre_lower @ [loop]))]
+      else
+        (* Re-evaluate [upper] on every iteration, matching Stan's [for]
+           semantics while keeping [lower] evaluated once at loop entry and
+           preserving [continue]/[break] behavior. *)
+        let ctr = fresh state in
+        declare state pre_lower loc ctr DataOnly UInt;
+        emit pre_lower (assign loc ctr [] UInt lower');
+        let ctr_var = variable ctr UInt DataOnly loc in
+        let done_cond =
+          mk (FunApp (Operator Greater, [ctr_var; upper'])) UInt DataOnly loc in
+        let check = stmt loc (IfElse (done_cond, stmt loc Break, None)) in
+        let decl_lv =
+          stmt loc
+            (Decl
+               { decl_adtype= DataOnly
+               ; decl_id= loopvar
+               ; decl_type= Unsized UInt
+               ; initialize= Uninit
+               ; decl_annotations= [] }) in
+        let init_lv = assign loc loopvar [] UInt ctr_var in
+        let step_ctr =
+          assign loc ctr [] UInt
+            (mk (FunApp (Operator Plus, [ctr_var; one])) UInt DataOnly loc) in
+        let iter_body = stmt loc (Block [decl_lv; init_lv; step_ctr; body']) in
+        let loop =
+          stmt loc
+            (While
+               (one, stmt loc (Block (List.rev !pre_upper @ [check; iter_body])))) in
+        [stmt loc (Block (List.rev !pre_lower @ [loop]))]
   | Block body ->
       scoped state (fun () -> same (Block (rewrite_block state proc body)))
   | Profile (name, body) ->

@@ -1834,7 +1834,123 @@ let tuple_correctness_tests () =
       (List.filter (fun s -> s = "normal_lpdf")
          (collect_call_order mf_mir.log_prob)) in
   require (mf_lpdf >= 2)
-    "projection or size() dropped rejecting normal_lpdf component"
+    "projection or size() dropped rejecting normal_lpdf component";
+
+  (* Verify OOB indexed reads and rejecting calls in discarded tuple/array
+     components also survive Shipping (O1) dead-code elimination. *)
+  let mf_opt_mir =
+    match
+      (Stanli_pipeline.compile_mir ~passes:Stanli_pipeline.Shipping
+         ~model_name:"tuple_may_fail_o1" may_fail_model)
+        .result
+    with
+    | Ok mir -> mir
+    | Error (Stanli_pipeline.Internal_error m | Unsupported m) ->
+        failwith ("tuple_may_fail_o1 failed: " ^ m)
+    | Error (Stanli_pipeline.Frontend_error e) ->
+        failwith
+          ("tuple_may_fail_o1 frontend error: "
+          ^ Fmt.str "%a"
+              (Frontend.Errors.pp ~printed_filename:"tuple_may_fail_o1"
+                 ~code:may_fail_model)
+              e) in
+  require (count_indexed_y mf_opt_mir.log_prob >= 2)
+    "O1 DCE dropped OOB indexed component in projection or size()";
+  let mf_opt_lpdf =
+    List.length
+      (List.filter (fun s -> s = "normal_lpdf")
+         (collect_call_order mf_opt_mir.log_prob)) in
+  require (mf_opt_lpdf >= 2)
+    "O1 DCE dropped rejecting normal_lpdf component";
+
+  (* 5. Slice bounds left-to-right order (a[lo():hi()]), indexed assignment
+        RHS-before-LHS order (a[idx()] = rhs().1 and a[idx().1] = rhs()),
+        For loop dynamic upper bound (for (i in 1:cap(n).1)), and no hoisting
+        for pure StanLib math ops (square(x)). *)
+  let r2_order_model = {|
+    functions {
+      int lo_fn() { return 1; }
+      int hi_fn() { return 2; }
+      int idx_fn() { return 1; }
+      tuple(int,) idx_tup() { return (1,); }
+      real rhs_fn() { return 1.0; }
+      tuple(real, real) rhs_tup() { return (1.0, 2.0); }
+      tuple(int, int) cap_tup(int n) { return (n, n); }
+    }
+    parameters { real x; }
+    model {
+      array[3] real a = {1.0, 2.0, 3.0};
+      array[2] real s = a[lo_fn():hi_fn()];
+      a[idx_fn()] = rhs_tup().1;
+      a[idx_tup().1] = rhs_fn();
+      int n = 3;
+      real acc = 0.0;
+      for (i in 1:cap_tup(n).1) {
+        n = 1;
+        acc += i;
+      }
+      real pure_proj = (x, square(x)).1;
+      target += -0.5 * square(pure_proj) + 0.0 * (s[1] + a[1] + acc);
+    }
+  |} in
+  let r2_mir =
+    match
+      (Stanli_pipeline.compile_mir ~passes:Stanli_pipeline.No_passes
+         ~model_name:"tuple_order_r2" r2_order_model)
+        .result
+    with
+    | Ok mir -> mir
+    | Error (Stanli_pipeline.Internal_error m | Unsupported m) ->
+        failwith ("tuple_order_r2 failed: " ^ m)
+    | Error (Stanli_pipeline.Frontend_error e) ->
+        failwith
+          ("tuple_order_r2 frontend error: "
+          ^ Fmt.str "%a"
+              (Frontend.Errors.pp ~printed_filename:"tuple_order_r2"
+                 ~code:r2_order_model)
+              e) in
+  let r2_calls = collect_call_order r2_mir.log_prob in
+  let pos_of fn =
+    let rec go i = function
+      | [] -> failwith ("missing call " ^ fn)
+      | x :: xs -> if x = fn then i else go (i + 1) xs in
+    go 0 r2_calls in
+  require (pos_of "lo_fn" < pos_of "hi_fn")
+    ("slice bounds wrong order: " ^ String.concat ", " r2_calls);
+  require (pos_of "rhs_tup" < pos_of "idx_fn")
+    ("indexed assignment a[idx()] = rhs().1 wrong order: "
+    ^ String.concat ", " r2_calls);
+  require (pos_of "rhs_fn" < pos_of "idx_tup")
+    ("indexed assignment a[idx().1] = rhs() wrong order: "
+    ^ String.concat ", " r2_calls);
+  (* cap_tup must be called inside a While loop (re-evaluated each iteration),
+     not hoisted before a For loop. *)
+  let has_while_with_cap =
+    let rec check_stmt (s : Stmt.Located.t) =
+      match s.pattern with
+      | While (_, body) ->
+          List.mem "cap_tup" (collect_call_order [body])
+      | _ ->
+          Stmt.Pattern.fold (fun acc _ -> acc) (fun acc s -> acc || check_stmt s)
+            false s.pattern in
+    List.exists check_stmt r2_mir.log_prob in
+  require has_while_with_cap
+    "for (i in 1:cap_tup(n).1) did not re-evaluate cap_tup inside loop";
+  (* Pure square(x) in (x, square(x)).1 must not be hoisted into a discarded
+     1-element array temp. *)
+  let count_square_stmts stmts =
+    let n = ref 0 in
+    let rec expr (e : Expr.Typed.t) =
+      (match e.pattern with
+      | FunApp (StanLib ("square", _), _) -> incr n
+      | _ -> ());
+      Expr.Pattern.fold (fun () e -> expr e) () e.pattern in
+    let rec stmt (s : Stmt.Located.t) =
+      Stmt.Pattern.fold (fun () e -> expr e) (fun () s -> stmt s) () s.pattern in
+    List.iter stmt stmts;
+    !n in
+  require (count_square_stmts r2_mir.log_prob = 1)
+    "pure square(x) in discarded tuple component was unnecessarily hoisted"
 
 let () =
   vjp_tests ();
