@@ -25,7 +25,7 @@ using namespace stanli;
 // dispatches through the registry's own bridge now, so this harness
 // lives with the test that needs a registry-independent baseline.
 template <typename T>
-void call_kernel(uint16_t opcode, uint8_t variant, uint8_t input_adjoint_mask,
+void call_kernel(uint16_t opcode, uint8_t variant, uint8_t /*unused_mask*/,
                  std::vector<int> idata,
                  const std::vector<const std::vector<T>*>& in,
                  std::vector<T>& out) {
@@ -36,7 +36,6 @@ void call_kernel(uint16_t opcode, uint8_t variant, uint8_t input_adjoint_mask,
   KernelCall call;
   call.opcode = opcode;
   call.variant = variant;
-  call.input_adjoint_mask = input_adjoint_mask;
   call.n_in = (int8_t)in.size();
   int32_t total = 0;
   for (size_t k = 0; k < in.size(); ++k) {

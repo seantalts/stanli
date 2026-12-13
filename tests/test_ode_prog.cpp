@@ -8,8 +8,8 @@
 // and anything else is a bug, not rounding. The values and a weighted
 // reverse sweep of the outputs are both checked.
 //
-// The other half is the fallback: return paths with incompatible logical
-// shapes and malformed geometry still refuse, with a reason.
+// The other half is refusal: return paths with incompatible logical shapes and
+// malformed geometry are rejected by the callback compiler, with a reason.
 #include "callback_oracle.hpp"
 #include "expect.hpp"
 
@@ -135,7 +135,7 @@ void check(const std::string& name, const stanli::mir::FunDef& f,
       ++failures;
       std::printf("FAIL %s: refused without saying why\n", name.c_str());
     }
-    return;  // the interpreter still serves it; the ODE kernel falls back
+    return;  // refused by the callback compiler as expected
   }
 
   for (int trial = 0; trial < 12; ++trial) {
@@ -188,7 +188,9 @@ void check(const std::string& name, const stanli::mir::FunDef& f,
       const double fd = fd_dot(eval_vec(yp, th), eval_vec(ym, th), h);
       double g = 0.0;
       std::memcpy(&g, &got.gradient[k], sizeof g);
-      if (std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd))) grad_ok = false;
+      if (!std::isfinite(g) || !std::isfinite(fd) ||
+          std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd)))
+        grad_ok = false;
     }
     for (size_t k = 0; grad_ok && k < th.size(); ++k) {
       const double h = 1e-6 * std::max(1.0, std::abs(th[k]));
@@ -198,7 +200,9 @@ void check(const std::string& name, const stanli::mir::FunDef& f,
       const double fd = fd_dot(eval_vec(y, tp), eval_vec(y, tm), h);
       double g = 0.0;
       std::memcpy(&g, &got.gradient[y.size() + k], sizeof g);
-      if (std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd))) grad_ok = false;
+      if (!std::isfinite(g) || !std::isfinite(fd) ||
+          std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd)))
+        grad_ok = false;
     }
     expect_true(name + ": weighted callback gradient matches FD", grad_ok);
   }
@@ -334,7 +338,9 @@ void check_matrix_callbacks() {
           const double fd = (eval_w(yp, theta) - eval_w(ym, theta)) / (2 * h);
           double g = 0.0;
           std::memcpy(&g, &got.gradient[k], sizeof g);
-          if (std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd))) grad_ok = false;
+          if (!std::isfinite(g) || !std::isfinite(fd) ||
+              std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd)))
+            grad_ok = false;
         }
         for (size_t k = 0; grad_ok && k < theta.size(); ++k) {
           const double h = 1e-6 * std::max(1.0, std::abs(theta[k]));
@@ -344,7 +350,9 @@ void check_matrix_callbacks() {
           const double fd = (eval_w(y, tp) - eval_w(y, tm)) / (2 * h);
           double g = 0.0;
           std::memcpy(&g, &got.gradient[y.size() + k], sizeof g);
-          if (std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd))) grad_ok = false;
+          if (!std::isfinite(g) || !std::isfinite(fd) ||
+              std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd)))
+            grad_ok = false;
         }
         expect_true(
             std::string(name) + ": compiled weighted gradients match FD",
@@ -507,7 +515,9 @@ void check_nested_callbacks() {
         const double fd = (eval_w(yp, av) - eval_w(ym, av)) / (2 * h);
         double g = 0.0;
         std::memcpy(&g, &got.gradient[k], sizeof g);
-        if (std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd))) grad_ok = false;
+        if (!std::isfinite(g) || !std::isfinite(fd) ||
+            std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd)))
+          grad_ok = false;
       }
       for (size_t k = 0; grad_ok && k < av.size(); ++k) {
         const double h = 1e-6 * std::max(1.0, std::abs(av[k]));
@@ -515,7 +525,8 @@ void check_nested_callbacks() {
         ap[k] += h;
         am[k] -= h;
         const double fd = (eval_w(y0, ap) - eval_w(y0, am)) / (2 * h);
-        if (std::abs(source_adj[k] - fd) > 1e-5 * (1.0 + std::abs(fd)))
+        if (!std::isfinite(source_adj[k]) || !std::isfinite(fd) ||
+            std::abs(source_adj[k] - fd) > 1e-5 * (1.0 + std::abs(fd)))
           grad_ok = false;
       }
       expect_true("nested compiled gradients match FD", grad_ok);

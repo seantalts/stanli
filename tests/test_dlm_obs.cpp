@@ -849,7 +849,6 @@ void test_program_call_var_replay() {
     KernelCall call;
     call.opcode = OP_GAUSSIAN_DLM_OBS_LPDF;
     call.variant = 0;
-    call.input_adjoint_mask = 3u;
     call.n_in = 2;
     call.in[0] = 0;
     call.in_len[0] = y_len;

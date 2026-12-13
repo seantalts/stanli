@@ -12,9 +12,7 @@
 //  - every activity mask of log_inv_logit_diff's two arguments, in every
 //    argument shape (real, vector, row vector, matrix, array, and the
 //    broadcasts of a real);
-//  - the interpreter's bits with the JIT's, on the same prepared program,
-//    and both with MirInterp<var>, which runs the pullback as a
-//    reverse_pass_callback.
+//  - the interpreter's bits with the JIT's, on the same prepared program.
 //
 // ctest runs this file with the interpreter (test_stdlib_custom_vjp) and
 // with every program on the JIT (test_stdlib_custom_vjp_jit), both with
@@ -730,13 +728,13 @@ model { for (n in 1:N) target += cl_lpmf(Y[n] | b * x[n], c); }
   }
 }
 
-// ---------------------------------------------------------------- user @vjp in
-// MirInterp<var>
+// ---------------------------------------------------------------- user @vjp
 
-// A user function with @vjp, called from another user function, in
-// MirInterp<var> (udf_vjp) and in the compiled program. Each pullback is 3
-// times the true derivative, so a gradient that matches shows that the
-// pullback ran. k takes an int actual for a real formal; p returns a tuple.
+// A user function with @vjp, called from another user function, evaluated for
+// values in MirInterp and for gradients in the compiled StanLIR program. Each
+// pullback is 3 times the true derivative, so a gradient that matches shows
+// that the pullback ran. k takes an int actual for a real formal; p returns a
+// tuple.
 void user_vjp_in_mir_interp() {
   const std::string src = R"(
 functions {

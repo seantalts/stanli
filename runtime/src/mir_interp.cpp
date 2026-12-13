@@ -986,7 +986,7 @@ MirInterp::Value MirInterp::density_eval(const mir::Expr& e,
   }
 
   Value result;
-  result.r = {run_kernel_call(e, spec.opcode, plan.variant, plan.activity_mask,
+  result.r = {run_kernel_call(e, spec.opcode, plan.variant,
                               std::move(plan.idata), std::move(inputs), 1)[0]};
   return result;
 }
@@ -1134,7 +1134,7 @@ MirInterp::Value MirInterp::wiener_packed_eval(const mir::Expr& e,
   inputs.push_back({precision});
   Value result;
   result.r = {run_kernel_call(
-      e, OP_WIENER_PACKED_LPDF, 0, active ? 0x1 : 0,
+      e, OP_WIENER_PACKED_LPDF, 0,
       {nargs, (int)lanes, active, propto ? 1 : 0, (int)form.kind},
       std::move(inputs), 1)[0]};
   return result;
@@ -1173,13 +1173,12 @@ MirInterp::Value MirInterp::gp_cross_cov(const mir::Expr& e, GpCov family) {
 }
 
 std::vector<double> MirInterp::run_kernel_call(
-    const mir::Expr& e, uint16_t opcode, uint8_t variant, uint8_t adjoint_mask,
+    const mir::Expr& e, uint16_t opcode, uint8_t variant,
     std::vector<int> idata, std::vector<std::vector<double>> inputs,
     int64_t out_len) {
   KernelCall call;
   call.opcode = opcode;
   call.variant = variant;
-  call.input_adjoint_mask = adjoint_mask;
   call.n_in = (int8_t)inputs.size();
   int32_t next = 0;
   for (size_t k = 0; k < inputs.size(); ++k) {
@@ -1223,7 +1222,6 @@ MirInterp::Value MirInterp::builtin_kernel_eval(const mir::Expr& e,
   }
   std::vector<std::vector<double>> inputs;
   inputs.reserve(values.size());
-  uint8_t activity = 0;
   for (size_t k = 0; k < values.size(); ++k) {
     Value& v = values[k];
     if (v.is_int && v.r.size() != v.i.size()) {
@@ -1233,7 +1231,6 @@ MirInterp::Value MirInterp::builtin_kernel_eval(const mir::Expr& e,
     }
     inputs.push_back(std::move(v.r));
   }
-  activity &= spec.activity_mask;
   uint8_t variant =
       spec.opcode == OP_POW
           ? mir::pow_zero_base_law(e.args[0], e.args[1], !e.args[1].data_only)
@@ -1246,7 +1243,7 @@ MirInterp::Value MirInterp::builtin_kernel_eval(const mir::Expr& e,
   if (layout.groups >= 0)
     idata = {static_cast<int>(layout.groups),
              static_cast<int>(layout.group_width), 1};
-  o.r = run_kernel_call(e, spec.opcode, variant, activity, std::move(idata),
+  o.r = run_kernel_call(e, spec.opcode, variant, std::move(idata),
                         std::move(inputs), layout.lanes);
   if (spec.shape == BuiltinShapePolicy::Reduction) return o;
   o.dims = values[layout.result_argument].dims;
@@ -1318,7 +1315,6 @@ MirInterp::Value MirInterp::paired_reduction_eval(const mir::Expr& e,
       fail_builtin(e.name, error, e.raw);
     }
   }
-  uint8_t activity = 0;
   std::vector<double> lhs = a.r;
   std::vector<double> rhs = spec.arity == 2 ? b.r : a.r;
   if (spec.difference) {
@@ -1329,7 +1325,7 @@ MirInterp::Value MirInterp::paired_reduction_eval(const mir::Expr& e,
   inputs.push_back(std::move(lhs));
   inputs.push_back(std::move(rhs));
   Value o;
-  o.r = run_kernel_call(e, OP_DOT, 0, activity, {}, std::move(inputs), 1);
+  o.r = run_kernel_call(e, OP_DOT, 0, {}, std::move(inputs), 1);
   return o;
 }
 
@@ -1345,12 +1341,11 @@ MirInterp::Value MirInterp::grouped_dot_eval(const mir::Expr& e,
   } catch (const std::invalid_argument& error) {
     fail_builtin(e.name, error, e.raw);
   }
-  uint8_t activity = 0;
   std::vector<std::vector<double>> inputs;
   inputs.push_back(a.r);
   inputs.push_back(spec.arity == 2 ? std::move(b.r) : std::move(a.r));
   Value o;
-  o.r = run_kernel_call(e, spec.opcode, 0, activity,
+  o.r = run_kernel_call(e, spec.opcode, 0,
                         {(int)map.groups, (int)map.width, (int)map.group_stride,
                          (int)map.cell_stride},
                         std::move(inputs), map.groups);
@@ -1374,9 +1369,6 @@ MirInterp::Value MirInterp::matrix_op_eval(const mir::Expr& e,
   } catch (const std::invalid_argument& error) {
     fail_builtin(e.name, error, e.raw);
   }
-  uint8_t activity = 0;
-  bool active = false;
-  activity &= spec.activity_mask;
   std::vector<std::vector<double>> inputs;
   inputs.reserve(values.size());
   for (size_t k = 0; k < values.size(); ++k) {
@@ -1391,10 +1383,8 @@ MirInterp::Value MirInterp::matrix_op_eval(const mir::Expr& e,
   idata.reserve(map.idata.size());
   for (const int64_t value : map.idata) idata.push_back((int)value);
   Value o;
-  o.r = run_kernel_call(
-      e, spec.opcode,
-      (uint8_t)(map.variant | (active ? map.active_variant : 0u)), activity,
-      std::move(idata), std::move(inputs), map.result.storage_size);
+  o.r = run_kernel_call(e, spec.opcode, map.variant, std::move(idata),
+                        std::move(inputs), map.result.storage_size);
   if (map.result.container != FunctionContainerKind::Scalar)
     o.dims = map.result.dimensions;
   if (map_out) *map_out = std::move(map);
@@ -2929,11 +2919,6 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
                        grouping.second) /
            static_cast<double>(a.r.size())};
     return r;
-    const BuiltinSpec* reduction = reduction_builtin_spec(e.name, 1);
-    if (reduction == nullptr) fail("mean: missing reduction descriptor", e.raw);
-    std::vector<Value> values;
-    values.push_back(std::move(a));
-    return builtin_kernel_eval(e, *reduction, std::move(values));
   }
   // Registered slice/view selections: the shared resolver maps result
   // cells to source cells over this interpreter's first-index-fast
@@ -3471,7 +3456,7 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
     inputs.push_back(std::move(a[0].r));
     inputs.push_back(std::move(packed));
     r.r = {run_kernel_call(
-        e, OP_GAUSSIAN_DLM_OBS_LPDF, variant, activity,
+        e, OP_GAUSSIAN_DLM_OBS_LPDF, variant,
         {(int)a[0].dims[0], (int)a[0].dims[1], (int)a[2].dims[0],
          e.args[3].unsized.leaf == mir::UnsizedLeaf::Matrix ? 1 : 0},
         std::move(inputs), 1)[0]};
@@ -3491,15 +3476,13 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
     }
     const int m = idata[0], n = idata[1];
     std::vector<std::vector<double>> inputs;
-    uint8_t activity = 0;
     inputs.push_back(eval(e.args[2]).r);
     if (product) {
       inputs.push_back(eval(e.args[5]).r);
     }
     r.r = run_kernel_call(
         e, product ? OP_CSR_MATRIX_TIMES_VECTOR : OP_CSR_TO_DENSE_MATRIX, 0,
-        activity, std::move(idata), std::move(inputs),
-        product ? m : (int64_t)m * n);
+        std::move(idata), std::move(inputs), product ? m : (int64_t)m * n);
     if (product)
       r.dims = {(int64_t)m};
     else

@@ -22,13 +22,9 @@ using KernelFn = void (*)(KernelCtx&);
 struct KernelCall {
   uint16_t opcode = 0;
   uint8_t variant = 0;
-  // Inputs that receive derivatives when the call runs over var. Integer
-  // lanes are values in the buffer but are never autodiff operands.
-  uint8_t input_adjoint_mask = 0x3f;
   int8_t n_in = 0;
   // Resolved once by bind_call.
   KernelFn forward = nullptr;
-  KernelFn backward = nullptr;
   int32_t in[6] = {0, 0, 0, 0, 0, 0};
   int32_t in_len[6] = {0, 0, 0, 0, 0, 0};
   int32_t out = 0;

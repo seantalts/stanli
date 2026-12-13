@@ -132,8 +132,7 @@ class MirInterp {
   Value wiener_packed_eval(const mir::Expr& e, const WienerForm& form);
   Value gp_cross_cov(const mir::Expr& e, GpCov family);
   std::vector<double> run_kernel_call(const mir::Expr& e, uint16_t opcode,
-                                      uint8_t variant, uint8_t adjoint_mask,
-                                      std::vector<int> idata,
+                                      uint8_t variant, std::vector<int> idata,
                                       std::vector<std::vector<double>> inputs,
                                       int64_t out_len);
   Value builtin_kernel_eval(const mir::Expr& e, const BuiltinSpec& spec,

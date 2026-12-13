@@ -440,7 +440,7 @@ void expect_close(const std::string& name, double got, double want,
   std::printf("FAIL %-35s got %.17g want %.17g\n", name.c_str(), got, want);
 }
 
-void test_vector_jacobian() {
+void test_vector_sin_values() {
   FunDef f;
   f.name = "vector_rhs";
   f.arg_names = {"t", "y", "theta", "x_r", "x_i"};
@@ -454,7 +454,13 @@ void test_vector_jacobian() {
   const std::vector<double> theta{-0.4, 0.2, 0.7};
   MirInterp interp(defs, "vector unary");
   auto out = interp.call(f, {{0.0}, {1.0}, theta, {1.25}}, {{2}});
-  for (size_t row = 0; row < out.size(); ++row)
+  if (out.size() != theta.size()) {
+    ++failures;
+    std::printf("FAIL vector unary sin size: got %zu want %zu\n", out.size(),
+                theta.size());
+    return;
+  }
+  for (size_t row = 0; row < theta.size(); ++row)
     expect_close("vector unary sin", out[row], std::sin(theta[row]));
 }
 
@@ -673,7 +679,7 @@ int main() {
   test_manual_unaries();
   test_program_and_topology();
   test_blocker_edges();
-  test_vector_jacobian();
+  test_vector_sin_values();
   test_ode_program();
   test_own_formula_true_values();
   if (failures == 0) std::printf("test_mir_unary_fallback: all cases passed\n");

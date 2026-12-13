@@ -96,11 +96,9 @@ void bind_call_fwd_ctx(const KernelCall& call, double* reg, KernelCtx& ctx,
 
 bool bind_call(KernelCall& call) {
   call.forward = nullptr;
-  call.backward = nullptr;
   const Kernel* k = find_kernel(call.opcode);
   if (k == nullptr || k->forward == nullptr) return false;
   call.forward = k->forward;
-  call.backward = k->backward;
   return true;
 }
 

@@ -739,7 +739,6 @@ void runtime_int_density_fwd(KernelCtx& ctx) {
   KernelCall inner;
   inner.opcode = spec.opcode;
   inner.variant = plan.variant;
-  inner.input_adjoint_mask = 0;
   int32_t next = 0;
   const int reals = ctx.n_in - 1;
   inner.n_in = (int8_t)reals;
