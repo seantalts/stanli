@@ -125,13 +125,33 @@ test_that("as_stanmodel keeps the include directories of its creation", {
                "include_paths directory does not exist")
 })
 
-test_that("a stanli_stanmodel saved before include_paths existed still samples", {
+test_that("a stanli_stanmodel saved before include_paths and mir existed still samples and upgrades", {
   m <- stanmodel_fixture()
   attr(m, "include_paths") <- NULL
+  attr(m, "mir") <- NULL
   expect_false(methods::.hasSlot(m, "include_paths"))
+  expect_false(methods::.hasSlot(m, "mir"))
   fit <- rstan::sampling(m, data = normal_data(), chains = 1, iter = 200,
                          seed = 3, refresh = 0)
   expect_identical(dim(draws_of(fit)), c(100L, 1L, 4L))
+  upgraded <- as_stanmodel(m)
+  expect_true(methods::.hasSlot(upgraded, "mir"))
+  expect_true(nzchar(upgraded@mir))
+})
+
+test_that("editing @model_code on a stanli_stanmodel invalidates cached MIR", {
+  skip_without_runtime()
+  m <- as_stanmodel("parameters { real a; } model { a ~ normal(0, 1); }")
+  m@model_code <- "parameters { real b; } model { b ~ normal(10, 1); }"
+  fit <- rstan::sampling(m, chains = 1, iter = 100, warmup = 50,
+                         seed = 1, refresh = 0)
+  expect_true("b" %in% dimnames(draws_of(fit))$parameters)
+  expect_false("a" %in% dimnames(draws_of(fit))$parameters)
+  rebuilt <- as_stanmodel(m)
+  expect_identical(attr(rebuilt@mir, "model_code", exact = TRUE), m@model_code)
+  fit2 <- rstan::sampling(rebuilt, chains = 1, iter = 100, warmup = 50,
+                          seed = 1, refresh = 0)
+  expect_true("b" %in% dimnames(draws_of(fit2))$parameters)
 })
 
 test_that("sampling runs on a stanli_stanmodel and returns a working stanfit", {

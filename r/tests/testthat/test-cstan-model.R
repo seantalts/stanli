@@ -108,4 +108,54 @@ model { mu ~ normal(twice(1.5), 1); }
   expect_no_warning(
     wm$sample(chains = 1, iter_warmup = 20, iter_sampling = 20, seed = 2, refresh = 0)
   )
+
+  # Failed data validation after compilation preserves cached MIR on retry.
+  dir2 <- tempfile("cstan-retry-")
+  dir.create(file.path(dir2, "functions"), recursive = TRUE)
+  on.exit(unlink(dir2, recursive = TRUE), add = TRUE)
+  writeLines("real shift_x(real x) { return x + 2.0; }",
+             file.path(dir2, "functions", "shift.stan"))
+  data_code <- paste(
+    "functions { #include functions/shift.stan }",
+    "data { real mu; }",
+    "parameters { real x; }",
+    "model { x ~ normal(shift_x(mu), 1); }",
+    sep = "\n"
+  )
+  dm <- cstan_model(data_code, include_paths = dir2)
+  expect_error(dm$sample(data = list(), chains = 1, iter_warmup = 10,
+                         iter_sampling = 10, seed = 1, refresh = 0))
+  unlink(file.path(dir2, "functions", "shift.stan"))
+  fit_retry <- dm$sample(data = list(mu = 1.0), chains = 1, iter_warmup = 10,
+                         iter_sampling = 10, seed = 1, refresh = 0)
+  expect_identical(dim(fit_retry$draws())[1L], 10L)
+
+  # Nested sample_cstan() inside an init callback uses its own include_paths.
+  dir_a <- tempfile("cstan-inc-a-")
+  dir_b <- tempfile("cstan-inc-b-")
+  dir.create(file.path(dir_a, "functions"), recursive = TRUE)
+  dir.create(file.path(dir_b, "functions"), recursive = TRUE)
+  on.exit(unlink(c(dir_a, dir_b), recursive = TRUE), add = TRUE)
+  writeLines("real val() { return 0.0; }", file.path(dir_a, "functions", "v.stan"))
+  writeLines("real val() { return 100.0; }", file.path(dir_b, "functions", "v.stan"))
+  nested_code <- paste(
+    "functions { #include functions/v.stan }",
+    "parameters { real x; }",
+    "model { x ~ normal(val(), 0.01); }",
+    sep = "\n"
+  )
+  outer_m <- cstan_model(nested_code, include_paths = dir_a)
+  inner_mean <- NULL
+  outer_fit <- outer_m$sample(
+    chains = 1, iter_warmup = 20, iter_sampling = 20, seed = 1, refresh = 0,
+    init = function() {
+      inner_fit <- sample_cstan(nested_code, include_paths = dir_b,
+                                chains = 1, iter_warmup = 20, iter_sampling = 20,
+                                seed = 2, refresh = 0)
+      inner_mean <<- mean(inner_fit$draws()[, , "x"])
+      list(x = 0.0)
+    }
+  )
+  expect_gt(inner_mean, 90.0)
+  expect_lt(abs(mean(outer_fit$draws()[, , "x"])), 5.0)
 })

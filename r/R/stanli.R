@@ -263,6 +263,11 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     # bundled JavaScript compiler.
     mir <- compile_stan_mir(code, include_paths = paths, file = source_file,
                             model_only = TRUE)
+    hook <- .cstan_mir_cache$on_compiled
+    if (is.function(hook)) {
+      .cstan_mir_cache$on_compiled <- NULL
+      hook(mir)
+    }
   }
   data_json <- if (is.null(data)) {
     "{}"
@@ -314,14 +319,6 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
 #' @return `TRUE`, invisibly. An invalid program is an error carrying the
 #'   compiler's message.
 #' @export
-compile_stan_mir <- function(code, include_paths = character(), file = NULL,
-                             model_only = FALSE) {
-  load_runtime()
-  with_commit_note(if (.Call("stanli_r_has_embedded_stanc"))
-    embedded_mir(code, include_paths, file, model_only = model_only) else
-    stanc_mir(code, include_paths = include_paths, file = file))
-}
-
 stanli_check_syntax <- function(code, include_paths = NULL) {
   if (!is.character(code) || length(code) != 1L || is.na(code))
     stop("code must be a single string of Stan source", call. = FALSE)
@@ -330,6 +327,14 @@ stanli_check_syntax <- function(code, include_paths = NULL) {
     paths <- stan_include_paths(include_paths, NULL)
   compile_stan_mir(code, include_paths = paths)
   invisible(TRUE)
+}
+
+compile_stan_mir <- function(code, include_paths = character(), file = NULL,
+                             model_only = FALSE) {
+  load_runtime()
+  with_commit_note(if (.Call("stanli_r_has_embedded_stanc"))
+    embedded_mir(code, include_paths, file, model_only = model_only) else
+    stanc_mir(code, include_paths = include_paths, file = file))
 }
 
 embedded_mir <- function(code, paths, file, model_only = FALSE) {

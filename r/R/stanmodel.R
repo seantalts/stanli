@@ -86,13 +86,13 @@ as_stanmodel <- function(x, model_name = NULL, include_paths = NULL) {
     stop("model_name must be a single nonempty string", call. = FALSE)
   cached_mir <- NULL
   if (methods::is(x, "stanli_stanmodel")) {
-    if (is.null(include_paths) &&
-        (is.null(model_name) || identical(model_name, x@model_name)))
-      return(x)
     if (is.null(include_paths)) {
+      cached_mir <- stanmodel_mir(x)
+      if (!is.null(cached_mir) &&
+          (is.null(model_name) || identical(model_name, x@model_name)))
+        return(x)
       stored <- stanmodel_include_paths(x)
       if (length(stored)) include_paths <- stored
-      cached_mir <- stanmodel_mir(x)
     }
   }
   file <- NULL
@@ -117,9 +117,12 @@ as_stanmodel <- function(x, model_name = NULL, include_paths = NULL) {
   paths <- character()
   if (grepl("#include", code, fixed = TRUE) || !is.null(include_paths))
     paths <- stan_include_paths(include_paths, file)
-  mir <- if (!is.null(cached_mir)) cached_mir else
-    compile_stan_mir(code, include_paths = paths, file = file,
-                     model_only = TRUE)
+  mir <- if (!is.null(cached_mir)) cached_mir else {
+    compiled <- compile_stan_mir(code, include_paths = paths, file = file,
+                                 model_only = TRUE)
+    attr(compiled, "model_code") <- code
+    compiled
+  }
   if (is.null(model_name)) model_name <- name
   methods::new("stanli_stanmodel", stanfit_stanmodel(model_name, code),
                include_paths = paths, mir = mir)
@@ -132,8 +135,12 @@ stanmodel_include_paths <- function(object) {
 }
 
 stanmodel_mir <- function(object) {
-  if (methods::.hasSlot(object, "mir") && length(object@mir) == 1L &&
-      !is.na(object@mir) && nzchar(object@mir)) object@mir else NULL
+  if (!methods::.hasSlot(object, "mir")) return(NULL)
+  mir <- object@mir
+  if (length(mir) != 1L || is.na(mir) || !nzchar(mir)) return(NULL)
+  if (!identical(attr(mir, "model_code", exact = TRUE), object@model_code))
+    return(NULL)
+  mir
 }
 
 register_stanmodel_class <- function() {

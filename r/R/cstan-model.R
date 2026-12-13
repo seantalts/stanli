@@ -24,8 +24,6 @@
 #'                                    iter_sampling = 20, seed = 1, refresh = 0)
 #' @md
 #' @export
-.cstan_mir_cache <- new.env(parent = emptyenv())
-
 cstan_model <- function(model_code, include_paths = NULL) {
   if (!is.character(model_code) || length(model_code) != 1L ||
       is.na(model_code) || !nzchar(trimws(model_code)))
@@ -34,6 +32,7 @@ cstan_model <- function(model_code, include_paths = NULL) {
     stan_include_paths(include_paths) else NULL
   cache <- new.env(parent = emptyenv())
   cache$code <- model_code
+  cache$paths <- paths
   cache$mir <- NULL
   structure(list(
     code = function() model_code,
@@ -55,3 +54,5 @@ print.stanli_cstanmodel <- function(x, ...) {
   cat("<stanli CmdStanR-style model:", x$model_name(), ">\n")
   invisible(x)
 }
+
+.cstan_mir_cache <- new.env(parent = emptyenv())
