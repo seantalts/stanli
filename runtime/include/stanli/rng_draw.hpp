@@ -23,7 +23,6 @@
 
 namespace stanli {
 
-template <typename T>
 class MirInterp;
 
 // The generated-quantities RNG stream. The CALLER owns it, because a
@@ -84,7 +83,7 @@ RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
 // can draw, evaluated with `in` and advancing `rng`. Returns false for a name
 // outside the vocabulary; the caller then falls through to its remaining hooks
 // and finally to "unsupported".
-bool interpreted_rng_call(MirInterp<double>& in, const mir::Expr& e,
+bool interpreted_rng_call(MirInterp& in, const mir::Expr& e,
                           DataMap::Entry* out, WaRng& rng);
 
 }  // namespace stanli

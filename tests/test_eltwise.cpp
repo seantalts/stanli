@@ -768,7 +768,7 @@ static void test_product_exact_grouping() {
   }
 
   std::map<std::string, const mir::FunDef*> funs;
-  MirInterp<double> interp(funs, "product grouping test");
+  MirInterp interp(funs, "product grouping test");
   mir::Expr variable;
   variable.kind = mir::Expr::Var;
   variable.name = "x";
@@ -1215,7 +1215,7 @@ static void test_extrema_exact_grouping() {
   // direct write_array surface, except that Stan's defined empty-container
   // results/errors must not become an out_of_range accident.
   std::map<std::string, const mir::FunDef*> funs;
-  MirInterp<double> interp(funs, "empty extrema legacy test");
+  MirInterp interp(funs, "empty extrema legacy test");
   mir::Expr arg;
   arg.kind = mir::Expr::Var;
   arg.name = "a";
@@ -1281,7 +1281,7 @@ void test_extrema_rule_is_not_the_label() {
   values.r = {1, nan, 3, 2, 5, nan, 0, 4};
   values.dims = {8};
   const auto run = [&](const char* label, bool native) {
-    MirInterp<double> interp(funs, label);
+    MirInterp interp(funs, label);
     interp.set_native_extrema(native);
     interp.env()["a"] = values;
     return reduction_bits(interp.eval(call).r.at(0));

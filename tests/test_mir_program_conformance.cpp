@@ -9,6 +9,8 @@
 
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
+
+#include <stan/math.hpp>
 #include <stanli/callback_runner.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/rhs_arg.hpp>
@@ -286,7 +288,7 @@ Observation observe_interpreter(
   const std::vector<double> x_r{1.25};
   const std::vector<int> x_i{2};
   return observe_execution([&] {
-    MirInterp<double> interp(functions, "semantic conformance");
+    MirInterp interp(functions, "semantic conformance");
     return interp.call(entry, {{t}, y, theta, x_r}, {x_i});
   });
 }

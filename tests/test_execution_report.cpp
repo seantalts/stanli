@@ -79,7 +79,7 @@ int main() {
     {
       ExecutionTraceScope b(inner);
       try {
-        MirInterp<double> in(funs, "quoted\"context\n");
+        MirInterp in(funs, "quoted\"context\n");
       } catch (const std::runtime_error&) {
       }  // speculative refusal must not hide it
     }
@@ -92,11 +92,11 @@ int main() {
       refused = true;
     }
     check(refused, "sticky strict check after a swallowed exception");
-    std::thread worker([&] { MirInterp<double> in(funs, "other_thread"); });
+    std::thread worker([&] { MirInterp in(funs, "other_thread"); });
     worker.join();
     check(outer.events.size() == 1, "thread-local trace isolation");
   }
-  MirInterp<double> unobserved(funs, "outside_scope");
+  MirInterp unobserved(funs, "outside_scope");
   check(outer.events.size() == 1 && inner.events.size() == 1,
         "scope restoration");
   auto escaped = parse(execution_trace_report(outer));

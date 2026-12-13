@@ -876,29 +876,9 @@ void test_program_call_var_replay() {
     std::copy(packed.begin(), packed.end(), regs_d.begin() + y_len);
     run_call(call, regs_d.data());
 
-    // Var path (run_call_var)
-    stan::math::nested_rev_autodiff scope;
-    std::vector<Var> regs_v(n_regs, Var(0.0));
-    for (int32_t i = 0; i < y_len; ++i)
-      regs_v[static_cast<size_t>(i)] = d.y.data()[i];
-    for (int32_t i = 0; i < p_len; ++i)
-      regs_v[static_cast<size_t>(y_len + i)] = packed[static_cast<size_t>(i)];
-    run_call_var(call, regs_v.data());
-    stan::math::grad(regs_v[static_cast<size_t>(call.out)].vi_);
-
     const OracleResult oracle = run_stan_oracle(d, /*propto=*/false, 1.0);
     check_close("run_call lp", regs_d[static_cast<size_t>(call.out)], oracle.lp,
                 1e-12);
-    check_close("run_call_var lp", regs_v[static_cast<size_t>(call.out)].val(),
-                oracle.lp, 1e-12);
-    for (int32_t i = 0; i < y_len; ++i)
-      check_close("run_call_var y_adj", regs_v[static_cast<size_t>(i)].adj(),
-                  oracle.y_adj[static_cast<size_t>(i)], 1e-11);
-    std::vector<double> got_p_adj(static_cast<size_t>(p_len));
-    for (int32_t i = 0; i < p_len; ++i)
-      got_p_adj[static_cast<size_t>(i)] =
-          regs_v[static_cast<size_t>(y_len + i)].adj();
-    check_packed_adjoints(d, got_p_adj, oracle.packed_adj, 0.0, "run_call_var");
   }
 }
 

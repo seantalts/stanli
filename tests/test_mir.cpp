@@ -6,6 +6,8 @@
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
 
+#include <stan/math.hpp>
+
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -73,9 +75,9 @@ DataMap::Entry values(std::vector<double> x, std::vector<int64_t> dims) {
   return e;
 }
 
-MirInterp<double> interp() {
+MirInterp interp() {
   static const std::map<std::string, const stanli::mir::FunDef*> no_funs;
-  return MirInterp<double>(no_funs, "FnCheck test");
+  return MirInterp(no_funs, "FnCheck test");
 }
 
 void run() {
@@ -225,7 +227,7 @@ static void probe_mode_tests() {
   x.dims = {3};
 
   auto evaluate = [&](bool probe) {
-    MirInterp<double> m(no_funs, "probe mode test");
+    MirInterp m(no_funs, "probe mode test");
     m.env()["x"] = x;
     std::optional<double> lo, hi;
     for (long i = -1; i <= 5; ++i) {
@@ -272,14 +274,14 @@ static void probe_mode_tests() {
         "in-bounds combinations still contribute");
 
   const mir::Expr unknown = var_expr("y", mir::UnsizedLeaf::Real);
-  MirInterp<double> probing(no_funs, "probe mode test");
+  MirInterp probing(no_funs, "probe mode test");
   probing.set_probe(true);
   probing.eval(unknown);
   check(probing.probe_failed(), "unresolved variable sets the probe flag");
   probing.clear_probe_failed();
 
   bool threw = false;
-  MirInterp<double> throwing(no_funs, "probe mode test");
+  MirInterp throwing(no_funs, "probe mode test");
   try {
     throwing.eval(unknown);
   } catch (const std::exception&) {
@@ -440,7 +442,7 @@ int main(int argc, char** argv) {
   // vector has zero or one element.
   {
     std::map<std::string, const mir::FunDef*> functions;
-    MirInterp<double> interp(functions, "broadcast test");
+    MirInterp interp(functions, "broadcast test");
     auto real_value = [&](const std::string& name, std::vector<double> values,
                           std::vector<int64_t> dims) {
       DataMap::Entry value;
@@ -807,7 +809,7 @@ int main(int argc, char** argv) {
     hooks.data = [&](const std::string& name) {
       return name == "scale_data" ? &scale_data : nullptr;
     };
-    MirInterp<double> read_interp(functions, "scalar data read", hooks);
+    MirInterp read_interp(functions, "scalar data read", hooks);
     mir::Stmt scale_decl;
     scale_decl.kind = mir::Stmt::Decl;
     scale_decl.decl_id = "scale_data";
@@ -830,7 +832,7 @@ int main(int argc, char** argv) {
     // declaration. Keep the destination's declared type so consumers such
     // as higher-order solvers see a real vector, as in mother.stan's
     // `vector[2] x; x = [0, 0]';`.
-    MirInterp<double> promotion_interp(functions, "assignment promotion");
+    MirInterp promotion_interp(functions, "assignment promotion");
     mir::Expr two;
     two.kind = mir::Expr::LitInt;
     two.lit_i = 2;
@@ -882,7 +884,7 @@ int main(int argc, char** argv) {
     add.kind = mir::Stmt::TargetPE;
     add.target = call;
     double target = 0.0, jacobian = 0.0;
-    MirInterp<double> with(functions, "jacobian sink test");
+    MirInterp with(functions, "jacobian sink test");
     with.set_target_sink(&target);
     with.set_jacobian_sink(&jacobian);
     with.run({increment, add});
@@ -891,7 +893,7 @@ int main(int argc, char** argv) {
     check(std::abs(jacobian - 2.0) < 1e-15,
           "jacobian += and a _jacobian transform add to the Jacobian sink");
     double plain = 0.0;
-    MirInterp<double> without(functions, "jacobian sink test");
+    MirInterp without(functions, "jacobian sink test");
     without.set_target_sink(&plain);
     without.run({increment, add});
     check(std::abs(plain - std::exp(0.5)) < 1e-15,
@@ -906,7 +908,7 @@ int main(int argc, char** argv) {
     std::map<std::string, DataMap::Entry> parent;
     parent["x"].r = {1.0, 2.0};
     parent["x"].dims = {2};
-    MirInterp<double> interp(functions, "parent environment test");
+    MirInterp interp(functions, "parent environment test");
     interp.set_parent_env(&parent);
     mir::Expr x;
     x.kind = mir::Expr::Var;
@@ -946,7 +948,7 @@ int main(int argc, char** argv) {
   // matrix's column-major row/column pair.
   {
     std::map<std::string, const mir::FunDef*> functions;
-    MirInterp<double> interp(functions, "leading index slice test");
+    MirInterp interp(functions, "leading index slice test");
     DataMap::Entry x;
     x.dims = {4, 5, 2, 3};
     for (int col = 1; col <= 3; ++col)
@@ -1718,7 +1720,7 @@ int main(int argc, char** argv) {
         stan::math::multi_normal_cholesky_lpdf<false>(ys, mu, L);
 
     std::map<std::string, const mir::FunDef*> functions;
-    MirInterp<double> interp(functions, "multi-normal Cholesky value test");
+    MirInterp interp(functions, "multi-normal Cholesky value test");
     DataMap::Entry y;
     y.dims = {2, 2};
     y.r = {1.0, 3.0, 2.0, 4.0};
@@ -1762,54 +1764,6 @@ int main(int argc, char** argv) {
     check(empty_result.r.size() == 1 && empty_result.r[0] == 0.0,
           "multi-normal Cholesky empty observation array");
     interp.env()["y"] = y;
-
-    using stan::math::var;
-    stan::math::nested_rev_autodiff nested;
-    MirInterp<var> rev(functions, "multi-normal Cholesky gradient test");
-    MirVal<var> yv;
-    yv.dims = {2, 2};
-    for (double v : y.r) yv.r.emplace_back(v);
-    rev.env()["y"] = yv;
-    MirVal<var> muv;
-    muv.dims = {2, 2};
-    for (double v : locations.r) muv.r.emplace_back(v);
-    rev.env()["mu_many"] = muv;
-    MirVal<var> Lv;
-    Lv.dims = {2, 2};
-    for (double v : factor.r) Lv.r.emplace_back(v);
-    rev.env()["L"] = Lv;
-    MirVal<var> rev_got = rev.eval(vectorized_density);
-    rev_got.r[0].grad();
-    std::vector<double> got_adj;
-    for (const var& v : rev.env().at("y").r) got_adj.push_back(v.adj());
-    for (const var& v : rev.env().at("mu_many").r) got_adj.push_back(v.adj());
-    for (const var& v : rev.env().at("L").r) got_adj.push_back(v.adj());
-
-    std::vector<var> yr, mur, Lr;
-    for (double v : y.r) yr.emplace_back(v);
-    for (double v : locations.r) mur.emplace_back(v);
-    for (double v : factor.r) Lr.emplace_back(v);
-    std::vector<Eigen::Matrix<var, Eigen::Dynamic, 1>> yref(
-        2, Eigen::Matrix<var, Eigen::Dynamic, 1>(2));
-    for (int k = 0; k < 2; ++k)
-      for (int i = 0; i < 2; ++i) yref[k](i) = yr[(size_t)(i * 2 + k)];
-    std::vector<Eigen::Matrix<var, Eigen::Dynamic, 1>> muref(
-        2, Eigen::Matrix<var, Eigen::Dynamic, 1>(2));
-    for (int k = 0; k < 2; ++k)
-      for (int i = 0; i < 2; ++i) muref[k](i) = mur[(size_t)(i * 2 + k)];
-    Eigen::Matrix<var, Eigen::Dynamic, Eigen::Dynamic> Lref(2, 2);
-    for (int j = 0; j < 2; ++j)
-      for (int i = 0; i < 2; ++i) Lref(i, j) = Lr[(size_t)(j * 2 + i)];
-    var rev_want =
-        stan::math::multi_normal_cholesky_lpdf<false>(yref, muref, Lref);
-    stan::math::set_zero_all_adjoints();
-    rev_want.grad();
-    std::vector<double> want_adj;
-    for (const var& v : yr) want_adj.push_back(v.adj());
-    for (const var& v : mur) want_adj.push_back(v.adj());
-    for (const var& v : Lr) want_adj.push_back(v.adj());
-    check(rev_got.r[0].val() == rev_want.val() && got_adj == want_adj,
-          "multi-normal Cholesky interpreter gradients");
   }
 
   // Probability functions in interpreted sections use the same registered
@@ -1844,7 +1798,7 @@ int main(int argc, char** argv) {
     density.args = {integer(1), integer(4), alpha, beta};
 
     std::map<std::string, const mir::FunDef*> functions;
-    MirInterp<double> interp(functions, "shared density value test");
+    MirInterp interp(functions, "shared density value test");
     DataMap::Entry av;
     av.r = {1.7};
     interp.env()["alpha"] = av;
@@ -1853,25 +1807,6 @@ int main(int argc, char** argv) {
     check(got.r.size() == 1 &&
               std::abs(got.r[0] - want) <= 1e-14 * (1.0 + std::abs(want)),
           "shared density interpreter value");
-
-    using stan::math::var;
-    stan::math::nested_rev_autodiff nested;
-    MirInterp<var> rev(functions, "shared density gradient test");
-    MirVal<var> arv;
-    arv.r = {var(1.7)};
-    rev.env()["alpha"] = arv;
-    MirVal<var> rev_got = rev.eval(density);
-    rev_got.r[0].grad();
-    const double got_adj = rev.env().at("alpha").r[0].adj();
-    stan::math::set_zero_all_adjoints();
-    var alpha_ref = 1.7;
-    var want_var = stan::math::beta_binomial_lpmf<false>(1, 4, alpha_ref, 2.2);
-    want_var.grad();
-    check(std::abs(rev_got.r[0].val() - want_var.val()) <=
-                  1e-14 * (1.0 + std::abs(want_var.val())) &&
-              std::abs(got_adj - alpha_ref.adj()) <=
-                  1e-14 * (1.0 + std::abs(alpha_ref.adj())),
-          "shared density interpreter gradient");
   }
 
   // A scalar density that runtime/stdlib/scalar defines runs in MirInterp
@@ -1902,7 +1837,7 @@ int main(int argc, char** argv) {
       return e;
     };
     std::map<std::string, const mir::FunDef*> functions;
-    MirInterp<double> interp(functions, "stdlib scalar density test");
+    MirInterp interp(functions, "stdlib scalar density test");
     interp.set_model_types(true);
     interp.set_propto_context(true);
     DataMap::Entry mv;
@@ -1958,7 +1893,7 @@ int main(int argc, char** argv) {
   // transformed-data `int r = rows(rv)` it is a wrong log density.
   {
     std::map<std::string, const mir::FunDef*> functions;
-    MirInterp<double> interp(functions, "rows/cols orientation test");
+    MirInterp interp(functions, "rows/cols orientation test");
     auto real_value = [&](const std::string& name, std::vector<double> values,
                           std::vector<int64_t> dims) {
       DataMap::Entry value;
@@ -2013,7 +1948,7 @@ int main(int argc, char** argv) {
   // min(rows, cols), while storage always advances by rows+1.
   {
     std::map<std::string, const mir::FunDef*> functions;
-    MirInterp<double> interp(functions, "diagonal test");
+    MirInterp interp(functions, "diagonal test");
     auto set_real = [&](const std::string& name, std::vector<double> values,
                         std::vector<int64_t> dims) {
       DataMap::Entry value;

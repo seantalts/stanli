@@ -24,8 +24,7 @@ using stanli::mir::Stmt;
 
 int failures = 0;
 
-template <typename T>
-using Val = typename MirInterp<T>::Value;
+using Val = MirInterp::Value;
 
 // A variable of n reals: a real, or a vector of n. The types are the ones
 // stanc3 gives, which choose the overload of a runtime/stdlib function.
@@ -76,17 +75,15 @@ FunDef binary_fun(const std::string& name, size_t na, size_t nb,
   return f;
 }
 
-template <typename T>
-Val<T> real_val(const std::vector<double>& xs) {
-  Val<T> v;
+Val real_val(const std::vector<double>& xs) {
+  Val v;
   v.r.assign(xs.begin(), xs.end());
   if (xs.size() != 1) v.dims = {(int64_t)xs.size()};
   return v;
 }
 
-template <typename T>
-Val<T> int_val(const std::vector<int>& xs) {
-  Val<T> v;
+Val int_val(const std::vector<int>& xs) {
+  Val v;
   v.is_int = true;
   v.i = xs;
   v.r.assign(xs.begin(), xs.end());
@@ -128,28 +125,11 @@ void check_shape(const std::string& tag, const std::string& name,
   const std::map<std::string, const FunDef*> defs{{f.name, &f}};
 
   {
-    MirInterp<double> interp(defs, tag + " double");
-    auto out = interp.call(f, {real_val<double>(av), real_val<double>(bv)});
+    MirInterp interp(defs, tag + " double");
+    auto out = interp.call(f, {real_val(av), real_val(bv)});
     double sum = 0;
     for (double x : out.r) sum += x;
-    expect_close(tag + " MIR<double>", sum, ref.value);
-  }
-  {
-    stan::math::nested_rev_autodiff nested;
-    MirInterp<stan::math::var> interp(defs, tag + " var");
-    auto va = real_val<stan::math::var>(av);
-    auto vb = real_val<stan::math::var>(bv);
-    auto out = interp.call(f, {va, vb});
-    stan::math::var sum = 0;
-    for (auto& x : out.r) sum += x;
-    stan::math::grad(sum.vi_);
-    expect_close(tag + " MIR<var> value", sum.val(), ref.value);
-    for (size_t i = 0; i < va.r.size(); ++i)
-      expect_close(tag + " MIR<var> ga" + std::to_string(i), va.r[i].adj(),
-                   ref.grad[i]);
-    for (size_t i = 0; i < vb.r.size(); ++i)
-      expect_close(tag + " MIR<var> gb" + std::to_string(i), vb.r[i].adj(),
-                   ref.grad[av.size() + i]);
+    expect_close(tag + " MIR", sum, ref.value);
   }
 }
 
@@ -177,30 +157,14 @@ void check_int_shape(const std::string& tag, const std::string& name,
   const std::map<std::string, const FunDef*> defs{{f.name, &f}};
 
   {
-    MirInterp<double> interp(defs, tag + " double");
-    auto vi = int_val<double>(iv);
-    auto vr = real_val<double>(rv);
-    auto out = interp.call(f, IntFirst ? std::vector<Val<double>>{vi, vr}
-                                       : std::vector<Val<double>>{vr, vi});
+    MirInterp interp(defs, tag + " double");
+    auto vi = int_val(iv);
+    auto vr = real_val(rv);
+    auto out = interp.call(
+        f, IntFirst ? std::vector<Val>{vi, vr} : std::vector<Val>{vr, vi});
     double sum = 0;
     for (double x : out.r) sum += x;
-    expect_close(tag + " MIR<double>", sum, ref.value);
-  }
-  {
-    stan::math::nested_rev_autodiff nested;
-    MirInterp<stan::math::var> interp(defs, tag + " var");
-    auto vi = int_val<stan::math::var>(iv);
-    auto vr = real_val<stan::math::var>(rv);
-    auto out =
-        interp.call(f, IntFirst ? std::vector<Val<stan::math::var>>{vi, vr}
-                                : std::vector<Val<stan::math::var>>{vr, vi});
-    stan::math::var sum = 0;
-    for (auto& x : out.r) sum += x;
-    stan::math::grad(sum.vi_);
-    expect_close(tag + " MIR<var> value", sum.val(), ref.value);
-    for (size_t i = 0; i < vr.r.size(); ++i)
-      expect_close(tag + " MIR<var> gr" + std::to_string(i), vr.r[i].adj(),
-                   ref.grad[i]);
+    expect_close(tag + " MIR", sum, ref.value);
   }
 }
 

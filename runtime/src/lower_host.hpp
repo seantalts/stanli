@@ -367,32 +367,31 @@ struct Lowering {
   // Compile-time folding of model and generated-quantities expressions
   // goes through try_eval_interpreter, which refuses anything
   // expr_effectful (every `_rng`), so those draws cannot reach this stream.
-  MirInterp<double> td{
+  MirInterp td{
       fun_defs, "prepare_data",
-      MirHooks{[this](const std::string& n) -> const DataMap::Entry* {
-                 return data_entry(n);
-               },
-               [this](const std::string& n, long* value) {
-                 auto it = int_env.find(n);
-                 if (it == int_env.end()) return false;
-                 *value = it->second;
-                 return true;
-               },
-               [this](MirInterp<double>& in, const mir::Expr& e,
-                      DataMap::Entry* result) {
-                 if (interpreted_rng_call(in, e, result, td_rng)) {
-                   out.transformed_data_draws = true;
-                   return true;
-                 }
-                 return evaluate_retained_higher_order(
-                     fun_defs, e,
-                     [&in](const mir::Expr& arg) { return in.eval(arg); },
-                     result);
-               },
-               [this](const mir::Stmt& st) {
-                 return data_extent_scope && st.kind == mir::Stmt::NRFunApp &&
-                        message_action(st.fn_name) == MessageAction::Print;
-               }}};
+      MirHooks{
+          [this](const std::string& n) -> const DataMap::Entry* {
+            return data_entry(n);
+          },
+          [this](const std::string& n, long* value) {
+            auto it = int_env.find(n);
+            if (it == int_env.end()) return false;
+            *value = it->second;
+            return true;
+          },
+          [this](MirInterp& in, const mir::Expr& e, DataMap::Entry* result) {
+            if (interpreted_rng_call(in, e, result, td_rng)) {
+              out.transformed_data_draws = true;
+              return true;
+            }
+            return evaluate_retained_higher_order(
+                fun_defs, e,
+                [&in](const mir::Expr& arg) { return in.eval(arg); }, result);
+          },
+          [this](const mir::Stmt& st) {
+            return data_extent_scope && st.kind == mir::Stmt::NRFunApp &&
+                   message_action(st.fn_name) == MessageAction::Print;
+          }}};
   // The parameter views, tuple parameter leaves and transformed data's
   // draws that the host records for the compiled model.
   CompiledModel out;

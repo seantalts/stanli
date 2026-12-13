@@ -146,7 +146,7 @@ void check(const std::string& name, const stanli::mir::FunDef& f,
     for (int i = 0; i < n_th; ++i) th[(size_t)i] = probe(trial * 11 + i) + 0.2;
     if (trial % 2 == 0 && !y.empty()) y[0] = -y[0];
 
-    MirInterp<double> ev(funs, "ODE function");
+    MirInterp ev(funs, "ODE function");
     std::vector<double> tv{t}, xrv(x_r.begin(), x_r.end());
     const std::vector<double> want = ev.call(f, {tv, y, th, xrv}, {x_i});
     std::vector<double> seed;
@@ -167,23 +167,40 @@ void check(const std::string& name, const stanli::mir::FunDef& f,
         return;
       }
     }
-    std::vector<uint64_t> reference;
-    {
-      stan::math::nested_rev_autodiff nested;
-      using stan::math::var;
-      std::vector<var> yv(y.begin(), y.end()), tv2(th.begin(), th.end());
-      MirInterp<var> interp(funs, "callback gradient reference");
-      std::vector<var> xr(x_r.begin(), x_r.end());
-      const std::vector<var> values =
-          interp.call(f, {{var(t)}, yv, tv2, xr}, {x_i});
-      var target = 0;
-      for (size_t k = 0; k < values.size(); ++k) target += values[k] * seed[k];
-      target.grad();
-      for (auto v : yv) reference.push_back(bits(v.adj()));
-      for (auto v : tv2) reference.push_back(bits(v.adj()));
+    auto eval_vec = [&](const std::vector<double>& y_in,
+                        const std::vector<double>& th_in) {
+      MirInterp interp(funs, "callback gradient fd");
+      return interp.call(f, {tv, y_in, th_in, xrv}, {x_i});
+    };
+    auto fd_dot = [&](const std::vector<double>& vp,
+                      const std::vector<double>& vm, double h) {
+      double total = 0.0;
+      for (size_t j = 0; j < vp.size(); ++j)
+        total += seed[j] * ((vp[j] - vm[j]) / (2 * h));
+      return total;
+    };
+    bool grad_ok = got.gradient.size() == y.size() + th.size();
+    for (size_t k = 0; grad_ok && k < y.size(); ++k) {
+      const double h = 1e-6 * std::max(1.0, std::abs(y[k]));
+      auto yp = y, ym = y;
+      yp[k] += h;
+      ym[k] -= h;
+      const double fd = fd_dot(eval_vec(yp, th), eval_vec(ym, th), h);
+      double g = 0.0;
+      std::memcpy(&g, &got.gradient[k], sizeof g);
+      if (std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd))) grad_ok = false;
     }
-    expect_true(name + ": weighted callback gradient bits",
-                got.gradient == reference);
+    for (size_t k = 0; grad_ok && k < th.size(); ++k) {
+      const double h = 1e-6 * std::max(1.0, std::abs(th[k]));
+      auto tp = th, tm = th;
+      tp[k] += h;
+      tm[k] -= h;
+      const double fd = fd_dot(eval_vec(y, tp), eval_vec(y, tm), h);
+      double g = 0.0;
+      std::memcpy(&g, &got.gradient[y.size() + k], sizeof g);
+      if (std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd))) grad_ok = false;
+    }
+    expect_true(name + ": weighted callback gradient matches FD", grad_ok);
   }
 }
 
@@ -212,19 +229,19 @@ void check_interpreted_density_activity() {
   call.unsized = {0, mir::UnsizedLeaf::Real};
   call.args = {real_var("x", false), real_var("mu", true), real_var("s", true)};
   {
-    stan::math::nested_rev_autodiff nested;
-    MirInterp<var> interp(funs, "interpreted density activity");
+    MirInterp interp(funs, "interpreted density activity");
+    interp.set_model_types(true);
     for (const auto& [name, value] :
          {std::pair<const char*, double>{"x", 0.7}, {"mu", 1.0}, {"s", 3.0}}) {
-      MirVal<var> bound;
-      bound.r = {var(value)};
+      DataMap::Entry bound;
+      bound.r = {value};
       interp.env()[name] = bound;
     }
     // MirInterp evaluates the full textbook normal_lpdf (propto=true differs
     // from Stan Math by an additive constant independent of active params).
     const double want_full = stan::math::normal_lpdf<false>(0.7, 1.0, 3.0);
-    expect_ulp("interpreted density call", interp.eval(call).r.at(0).val(),
-               want_full, 2);
+    expect_ulp("interpreted density call", interp.eval(call).r.at(0), want_full,
+               2);
   }
 }
 
@@ -259,55 +276,79 @@ void check_matrix_callbacks() {
       std::vector<double> y{trial % 2 ? -0.4 : 0.4, 0.8};
       std::vector<double> theta;
       for (int k = 0; k < 6; ++k) theta.push_back(probe(trial * 6 + k));
-      const auto run = [&](int mode) {
-        stan::math::nested_rev_autodiff nested;
-        using stan::math::var;
-        std::vector<var> yv(y.begin(), y.end()), av(theta.begin(), theta.end());
-        std::vector<var> bv(xr.begin(), xr.end()), out;
-        MirInterp<var> interp(funs, "matrix callback test");
+      const auto run_vals = [&](int mode, const std::vector<double>& y_in,
+                                const std::vector<double>& th_in,
+                                bool check_msgs) {
+        MirInterp interp(funs, "matrix callback test");
         std::vector<std::string> messages;
         set_message_sink([&](const char* text, size_t len) {
           messages.emplace_back(text, len);
         });
+        std::vector<double> out;
         if (mode == 1) {
-          out = interpret_retained_callback(interp, f, {{var(t)}, yv, av, bv},
+          out = interpret_retained_callback(interp, f, {{t}, y_in, th_in, xr},
                                             {}, args);
         } else {
-          std::vector<MirInterp<var>::Value> values(4);
-          values[0].r = {var(t)};
-          values[1].r = yv;
+          std::vector<MirInterp::Value> values(4);
+          values[0].r = {t};
+          values[1].r = y_in;
           values[1].dims = {2};
-          values[2].r = av;
+          values[2].r = th_in;
           values[2].dims = {2, 3};
-          values[3].r = bv;
+          values[3].r = xr;
           values[3].dims = {2, 3};
           out = interp.call(f, values).r;
         }
         set_message_sink(nullptr);
-        expect_true(
-            "matrix callback effects happen exactly once",
-            messages ==
-                (dynamic ? std::vector<std::string>{"matrix callback effect"}
-                         : std::vector<std::string>{}));
-        var root = out[0] * 0.37 + out[1] * -0.29;
-        root.grad();
-        std::vector<uint64_t> result;
-        for (const auto& v : out) result.push_back(bits(v.val()));
-        for (const auto& v : yv) result.push_back(bits(v.adj()));
-        for (const auto& v : av) result.push_back(bits(v.adj()));
-        return result;
+        if (check_msgs) {
+          expect_true(
+              "matrix callback effects happen exactly once",
+              messages ==
+                  (dynamic ? std::vector<std::string>{"matrix callback effect"}
+                           : std::vector<std::string>{}));
+        }
+        return out;
       };
-      const auto reference = run(2);
-      expect_true(
-          std::string(name) + ": fallback values and weighted gradients exact",
-          run(1) == reference);
+      const auto ref_v = run_vals(2, y, theta, true);
+      const auto mode1_v = run_vals(1, y, theta, true);
+      std::vector<uint64_t> ref_bits, mode1_bits;
+      for (double v : ref_v) ref_bits.push_back(bits(v));
+      for (double v : mode1_v) mode1_bits.push_back(bits(v));
+      expect_true(std::string(name) + ": fallback values exact",
+                  mode1_bits == ref_bits);
       if (compiled) {
         const Run got = run_compiled(compiled, t, y, theta, xr, {0.37, -0.29});
-        std::vector<uint64_t> result = got.values;
-        result.insert(result.end(), got.gradient.begin(), got.gradient.end());
-        expect_true(std::string(name) +
-                        ": compiled values and weighted gradients exact",
-                    result == reference);
+        expect_true(std::string(name) + ": compiled values exact",
+                    got.values == ref_bits);
+        auto eval_w = [&](const std::vector<double>& y_in,
+                          const std::vector<double>& th_in) {
+          const auto v = run_vals(2, y_in, th_in, false);
+          return v[0] * 0.37 + v[1] * -0.29;
+        };
+        bool grad_ok = got.gradient.size() == y.size() + theta.size();
+        for (size_t k = 0; grad_ok && k < y.size(); ++k) {
+          const double h = 1e-6 * std::max(1.0, std::abs(y[k]));
+          auto yp = y, ym = y;
+          yp[k] += h;
+          ym[k] -= h;
+          const double fd = (eval_w(yp, theta) - eval_w(ym, theta)) / (2 * h);
+          double g = 0.0;
+          std::memcpy(&g, &got.gradient[k], sizeof g);
+          if (std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd))) grad_ok = false;
+        }
+        for (size_t k = 0; grad_ok && k < theta.size(); ++k) {
+          const double h = 1e-6 * std::max(1.0, std::abs(theta[k]));
+          auto tp = theta, tm = theta;
+          tp[k] += h;
+          tm[k] -= h;
+          const double fd = (eval_w(y, tp) - eval_w(y, tm)) / (2 * h);
+          double g = 0.0;
+          std::memcpy(&g, &got.gradient[y.size() + k], sizeof g);
+          if (std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd))) grad_ok = false;
+        }
+        expect_true(
+            std::string(name) + ": compiled weighted gradients match FD",
+            grad_ok);
         expect_true(
             std::string(name) + ": compiled effects happen once",
             got.printed == (dynamic ? std::string("matrix callback effect\n")
@@ -326,7 +367,7 @@ void check_matrix_callbacks() {
           if (compiled_path && program)
             (void)run_compiled(program, t, y, a, xr, {});
           else {
-            MirInterp<double> interp(funs, "matrix bounds test");
+            MirInterp interp(funs, "matrix bounds test");
             out = interpret_retained_callback(interp, bounds, {{t}, y, a, xr},
                                               {}, args);
           }
@@ -353,7 +394,7 @@ void check_matrix_callbacks() {
       expect_true(
           "matrix geometry stays distinct at equal flattened length",
           run_compiled(compiled, 0.0, y, theta, {}, {}).values == want_bits);
-    MirInterp<double> interp(funs, "matrix shape test");
+    MirInterp interp(funs, "matrix shape test");
     expect_true("matrix fallback preserves empty axes",
                 interpret_retained_callback(interp, f, {{0.0}, y, theta}, {},
                                             {arg}) == want);
@@ -370,7 +411,7 @@ void check_matrix_callbacks() {
                 !compile(f, funs, 2, {arg}));
     bool refused = false;
     try {
-      MirInterp<double> interp(funs, "invalid matrix test");
+      MirInterp interp(funs, "invalid matrix test");
       interpret_retained_callback(
           interp, f, {{0.0}, {0.2, 0.8}, std::vector<double>(6)}, {}, {arg});
     } catch (const std::invalid_argument&) {
@@ -410,63 +451,74 @@ void check_nested_callbacks() {
     for (int k = 0; k < 12; ++k) av.push_back(probe(trial * 12 + k));
     for (int k = 0; k < 6; ++k) bv.push_back(probe(trial * 6 + 19 + k));
     const auto xr = graph_container_order(bv, data.dims, 2);
-    const auto run = [&](int mode) {
-      stan::math::nested_rev_autodiff nested;
-      using stan::math::var;
-      std::vector<var> y{0.4, -0.8}, a(av.begin(), av.end());
-      const auto packed = graph_container_order(a, active.dims, 1);
-      std::vector<var> b(xr.begin(), xr.end()), out;
-      MirInterp<var> interp(funs, "nested callback test");
+    const std::vector<double> y0{0.4, -0.8};
+    const auto run_vals = [&](int mode, const std::vector<double>& y_in,
+                              const std::vector<double>& a_in) {
+      MirInterp interp(funs, "nested callback test");
       if (mode == 1) {
-        out = interpret_retained_callback(interp, f, {{var(0.2)}, y, packed, b},
-                                          {integers.ints}, args);
-      } else {
-        std::vector<MirInterp<var>::Value> values(5);
-        values[0].r = {var(0.2)};
-        values[1].r = y;
-        values[1].dims = {2};
-        values[2].r = a;
-        values[2].dims = active.dims;
-        values[3].r.assign(bv.begin(), bv.end());
-        values[3].dims = data.dims;
-        values[4].is_int = true;
-        values[4].i = integers.ints;
-        values[4].r.assign(integers.ints.begin(), integers.ints.end());
-        values[4].dims = integers.dims;
-        out = interp.call(f, values).r;
+        const auto packed = graph_container_order(a_in, active.dims, 1);
+        return interpret_retained_callback(interp, f, {{0.2}, y_in, packed, xr},
+                                           {integers.ints}, args);
       }
-      var root = out[0] * 0.37 + out[1] * -0.29;
-      root.grad();
-      std::vector<uint64_t> result;
-      for (const auto& v : out) result.push_back(bits(v.val()));
-      for (const auto& v : y) result.push_back(bits(v.adj()));
-      for (const auto& v : a) result.push_back(bits(v.adj()));
-      return result;
+      std::vector<MirInterp::Value> values(5);
+      values[0].r = {0.2};
+      values[1].r = y_in;
+      values[1].dims = {2};
+      values[2].r = a_in;
+      values[2].dims = active.dims;
+      values[3].r = bv;
+      values[3].dims = data.dims;
+      values[4].is_int = true;
+      values[4].i = integers.ints;
+      values[4].r.assign(integers.ints.begin(), integers.ints.end());
+      values[4].dims = integers.dims;
+      return interp.call(f, values).r;
     };
-    const auto reference = run(2);
-    expect_true("nested fallback values and gradients exact",
-                run(1) == reference);
+    const auto ref_v = run_vals(2, y0, av);
+    const auto mode1_v = run_vals(1, y0, av);
+    std::vector<uint64_t> ref_bits, mode1_bits;
+    for (double v : ref_v) ref_bits.push_back(bits(v));
+    for (double v : mode1_v) mode1_bits.push_back(bits(v));
+    expect_true("nested fallback values exact", mode1_bits == ref_bits);
     if (compiled) {
       const auto packed = graph_container_order(av, active.dims, 1);
-      const std::vector<double> theta(packed.begin(), packed.end());
       const Run got =
-          run_compiled(compiled, 0.2, {0.4, -0.8}, theta, xr, {0.37, -0.29});
-      // The reference's gradient is in source order; the compiled one in
-      // the packed order of the callback's theta.
-      std::vector<uint64_t> result = got.values;
-      result.insert(result.end(), got.gradient.begin(),
-                    got.gradient.begin() + 2);
+          run_compiled(compiled, 0.2, y0, packed, xr, {0.37, -0.29});
+      expect_true("nested compiled values exact", got.values == ref_bits);
+      auto eval_w = [&](const std::vector<double>& y_in,
+                        const std::vector<double>& a_in) {
+        const auto v = run_vals(2, y_in, a_in);
+        return v[0] * 0.37 + v[1] * -0.29;
+      };
       std::vector<double> packed_adj;
       for (size_t k = 2; k < got.gradient.size(); ++k) {
         double v;
         std::memcpy(&v, &got.gradient[k], sizeof v);
         packed_adj.push_back(v);
       }
-      const auto source =
+      const auto source_adj =
           serialized_container_order(packed_adj, active.dims, 1);
-      for (double v : source) result.push_back(bits(v));
-      expect_true("nested compiled values and gradients exact",
-                  result == reference);
+      bool grad_ok = got.gradient.size() == 2 + av.size();
+      for (size_t k = 0; grad_ok && k < y0.size(); ++k) {
+        const double h = 1e-6 * std::max(1.0, std::abs(y0[k]));
+        auto yp = y0, ym = y0;
+        yp[k] += h;
+        ym[k] -= h;
+        const double fd = (eval_w(yp, av) - eval_w(ym, av)) / (2 * h);
+        double g = 0.0;
+        std::memcpy(&g, &got.gradient[k], sizeof g);
+        if (std::abs(g - fd) > 1e-5 * (1.0 + std::abs(fd))) grad_ok = false;
+      }
+      for (size_t k = 0; grad_ok && k < av.size(); ++k) {
+        const double h = 1e-6 * std::max(1.0, std::abs(av[k]));
+        auto ap = av, am = av;
+        ap[k] += h;
+        am[k] -= h;
+        const double fd = (eval_w(y0, ap) - eval_w(y0, am)) / (2 * h);
+        if (std::abs(source_adj[k] - fd) > 1e-5 * (1.0 + std::abs(fd)))
+          grad_ok = false;
+      }
+      expect_true("nested compiled gradients match FD", grad_ok);
     }
   }
   const auto& shape = *funs.at("nested_shape");
@@ -484,7 +536,7 @@ void check_nested_callbacks() {
       expect_true("array geometry keeps empty and equal-size extents",
                   run_compiled(p, 0.0, y, theta, {}, {}).values ==
                       std::vector<uint64_t>{bits(want[0]), bits(want[1])});
-    MirInterp<double> interp(funs, "nested shape test");
+    MirInterp interp(funs, "nested shape test");
     expect_true("nested fallback keeps empty axes",
                 interpret_retained_callback(interp, shape, {{0.0}, y, theta},
                                             {}, {a}) == want);
@@ -497,7 +549,7 @@ void check_nested_callbacks() {
                 !compile(f, funs, 2, {bad, data, integers}));
     bool refused = false;
     try {
-      MirInterp<double> interp(funs, "invalid nested test");
+      MirInterp interp(funs, "invalid nested test");
       interpret_retained_callback(
           interp, f,
           {{0.0}, {0.2, 0.8}, std::vector<double>(12), std::vector<double>(6)},
@@ -654,7 +706,7 @@ int main() {
             std::string(name) + ": compiled path selects the executed return",
             compiled && run_compiled(compiled, t, y, theta, x_r, {}).values ==
                             want_bits);
-        MirInterp<double> interp(funs, "early-return oracle");
+        MirInterp interp(funs, "early-return oracle");
         expect_true(
             std::string(name) + ": interpreter selects the executed return",
             interp.call(*funs.at(name), {{t}, y, theta, x_r}, {x_i}) ==

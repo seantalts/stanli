@@ -3,6 +3,8 @@
 // below mirrors the production OCaml layout for malformed-input coverage.
 #include <stanli/compile.hpp>
 #include <stanli/mir_interp.hpp>
+
+#include <stan/math.hpp>
 #include <stanli/mir_decode.hpp>
 #include <stanli/rng_draw.hpp>
 
@@ -1139,7 +1141,7 @@ void check_multi_results() {
   std::map<std::string, const mir::FunDef*> functions;
   for (const mir::FunDef& f : decoded.fun_defs)
     functions[mir::function_key(f)] = &f;
-  MirInterp<double> interpreter(functions, "test");
+  MirInterp interpreter(functions, "test");
   DataMap::Entry x;
   x.r = {3.0};
   const std::vector<DataMap::Entry> results =

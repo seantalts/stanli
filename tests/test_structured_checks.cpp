@@ -89,9 +89,9 @@ Stmt structured_check(Transform::Kind kind, UnsizedLeaf leaf,
   return s;
 }
 
-MirInterp<double> interp() {
+MirInterp interp() {
   static const std::map<std::string, const stanli::mir::FunDef*> no_funs;
-  return MirInterp<double>(no_funs, "structured FnCheck test");
+  return MirInterp(no_funs, "structured FnCheck test");
 }
 
 struct LeafCase {

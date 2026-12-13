@@ -656,7 +656,7 @@ bool interpreted_library_rng(const LibraryRngSpec& spec, const mir::Expr& e,
 }
 }  // namespace
 
-bool interpreted_rng_call(MirInterp<double>& in, const mir::Expr& e,
+bool interpreted_rng_call(MirInterp& in, const mir::Expr& e,
                           DataMap::Entry* out, WaRng& rng) {
   stan::rng_t& g = rng.gen();
   const std::string& f = e.name;

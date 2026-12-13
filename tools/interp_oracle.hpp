@@ -2,8 +2,8 @@
 // doubles, as the reference evaluator for the compiled path.
 //
 // Data are bound and checked as the lowering binds and checks them, and
-// transformed data runs on MirInterp<double> with the lowering's hooks. The
-// log density runs on MirInterp<double> as well. Each parameter is read
+// transformed data runs on MirInterp with the lowering's hooks. The
+// log density runs on MirInterp as well. Each parameter is read
 // through Stan's deserializer with the Jacobian, in CmdStan's unconstrained
 // order, as the declared container type with its bounds. The gradient is a
 // central finite difference of that value, so no derivative comes from
@@ -46,7 +46,7 @@
 namespace stanli::oracle {
 
 using Entry = DataMap::Entry;
-using Value = MirInterp<double>::Value;
+using Value = MirInterp::Value;
 // The log density reads its parameters as CmdStan's does: with Stan Math's
 // var overloads, which check bounds, name elements and treat a unit_vector
 // of norm 0 differently from the double ones. Only the values and the
@@ -89,7 +89,7 @@ struct ParamGeom {
   int64_t free_len() const { return n_leaves * free_leaf; }
 };
 
-inline ParamGeom geometry(MirInterp<double>& in, const mir::SizedType& type,
+inline ParamGeom geometry(MirInterp& in, const mir::SizedType& type,
                           const mir::Transform& tr) {
   if (mir::is_complex(type))
     throw Refused("oracle: complex parameters are not supported");
@@ -457,7 +457,7 @@ void read_structured(stan::io::deserializer<S>& d, const mir::Transform& tr,
 // Read one parameter declaration: constrain it with the Jacobian into `lp`,
 // bind it in `in`, and record its value for write_array.
 template <typename S>
-void read_param(MirInterp<double>& in, const mir::Stmt& st,
+void read_param(MirInterp& in, const mir::Stmt& st,
                 stan::io::deserializer<S>& d, S& lp,
                 std::map<std::string, Entry>* record) {
   const mir::Transform& tr = *st.read_transform;
@@ -518,7 +518,7 @@ class DataBinder {
   void bind(const std::map<std::string, const mir::FunDef*>& funs) {
     MirHooks quiet;
     quiet.stmt = [](const mir::Stmt& st) { return is_print(st); };
-    MirInterp<double> shapes(funs, "data shapes", quiet);
+    MirInterp shapes(funs, "data shapes", quiet);
     for (const auto& [name, type] : p_.input_vars) {
       const std::string& key = mir::detail::data_key(p_, name);
       const mir::detail::TupleLeaf* leaf = mir::detail::tuple_leaf(p_, name);
@@ -552,7 +552,7 @@ class DataBinder {
   }
   bool quiet = false;
 
-  void check(const std::string& name, MirInterp<double>& in) {
+  void check(const std::string& name, MirInterp& in) {
     if (!checked_.insert(name).second) return;
     const std::string& key = mir::detail::data_key(p_, name);
     if (!entry(key)) report_missing();
@@ -575,7 +575,7 @@ class DataBinder {
                         int_declared(t));
   }
 
-  void check_all(MirInterp<double>& in) {
+  void check_all(MirInterp& in) {
     for (const auto& input : p_.input_vars) check(input.first, in);
   }
 
@@ -603,7 +603,7 @@ class DataBinder {
 // tuple_leaf_free).
 inline void lay_out_parameters(Model& m) {
   const mir::Program& p = *m.prog;
-  MirInterp<double> sizes(m.funs, "parameter sizes");
+  MirInterp sizes(m.funs, "parameter sizes");
   sizes.set_parent_env(m.shared_env.get());
   struct Block {
     std::map<std::string, std::vector<int64_t>> positions;
@@ -700,16 +700,16 @@ inline std::unique_ptr<Model> prepare(const std::string& mir_text,
   h.stmt = [&](const mir::Stmt& st) {
     return binder.quiet && DataBinder::is_print(st);
   };
-  h.fun = [&](MirInterp<double>& in, const mir::Expr& e, Entry* out) {
+  h.fun = [&](MirInterp& in, const mir::Expr& e, Entry* out) {
     if (interpreted_rng_call(in, e, out, td_rng)) return true;
     return evaluate_retained_higher_order(
         m->funs, e, [&in](const mir::Expr& a) { return in.eval(a); }, out);
   };
-  MirInterp<double> td(m->funs, "prepare_data", h);
+  MirInterp td(m->funs, "prepare_data", h);
   for (const auto& st : prog->prepare_data) {
     if (st.kind == mir::Stmt::Decl && binder.is_input(st.decl_id))
       binder.check(st.decl_id, td);
-    if (td.exec(st) != MirInterp<double>::Flow::Next) break;
+    if (td.exec(st) != MirInterp::Flow::Next) break;
   }
   binder.check_all(td);
   // The interpreter keeps a block's locals after the block ends; only the
@@ -747,14 +747,14 @@ inline double log_density(const Model& m, const std::vector<double>& theta,
   stan::io::deserializer<var> d(th, ints);
   var reads = 0.0;
   double jacobian = 0.0, target = 0.0;
-  MirInterp<double>* current = nullptr;
+  MirInterp* current = nullptr;
   MirHooks h;
   h.stmt = [&](const mir::Stmt& st) {
     if (st.kind != mir::Stmt::Decl || !st.read_transform) return false;
     read_param(*current, st, d, reads, nullptr);
     return true;
   };
-  h.fun = [&](MirInterp<double>& in, const mir::Expr& e, Entry* out) {
+  h.fun = [&](MirInterp& in, const mir::Expr& e, Entry* out) {
     if (mir::stateful_intrinsic_kind(e)) {
       out->r = {reads.val() + jacobian + target};
       return true;
@@ -762,7 +762,7 @@ inline double log_density(const Model& m, const std::vector<double>& theta,
     return evaluate_retained_higher_order(
         m.funs, e, [&in](const mir::Expr& a) { return in.eval(a); }, out);
   };
-  MirInterp<double> in(m.funs, "log_prob", std::move(h));
+  MirInterp in(m.funs, "log_prob", std::move(h));
   current = &in;
   in.set_native_extrema(true);
   in.set_model_types(true);
@@ -786,7 +786,7 @@ inline std::map<std::string, Entry> constrained(
   std::vector<int> ints;
   stan::io::deserializer<double> d(th, ints);
   double lp = 0.0;
-  MirInterp<double> in(m.funs, "write_array parameters");
+  MirInterp in(m.funs, "write_array parameters");
   in.set_parent_env(m.shared_env.get());
   // The statements among the reads compute bounds (a tuple temporary for
   // `lower=foo().1`); those after the last read are the model's.
@@ -807,7 +807,7 @@ inline std::map<std::string, Entry> constrained(
   for (size_t k = 0; k < end; ++k) {
     if (flat[k]->read_transform)
       read_param(in, *flat[k], d, lp, &out);
-    else if (in.exec(*flat[k]) != MirInterp<double>::Flow::Next)
+    else if (in.exec(*flat[k]) != MirInterp::Flow::Next)
       break;
   }
   return out;

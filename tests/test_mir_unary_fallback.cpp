@@ -171,28 +171,9 @@ Observation mir_double(const std::string& name, double x,
   return capture([&] {
     FunDef f = unary_rhs(name, seed);
     const std::map<std::string, const FunDef*> defs{{f.name, &f}};
-    MirInterp<double> interp(defs, "unary double");
+    MirInterp interp(defs, "unary double");
     const auto out = interp.call(f, {{0}, {1}, {x}, {1.25}}, {{2}});
     return std::pair{out.at(0), 0.0};
-  });
-}
-
-Observation mir_var(const std::string& name, double x,
-                    std::optional<double> seed = {}) {
-  return capture([&] {
-    stan::math::nested_rev_autodiff nested;
-    stan::math::var theta = x;
-    FunDef f = unary_rhs(name, seed);
-    const std::map<std::string, const FunDef*> defs{{f.name, &f}};
-    MirInterp<stan::math::var> interp(defs, "unary var");
-    auto out = interp.call(f,
-                           {{stan::math::var(0)},
-                            {stan::math::var(1)},
-                            {theta},
-                            {stan::math::var(1.25)}},
-                           {{2}});
-    stan::math::grad(out.at(0).vi_);
-    return std::pair{out[0].val(), theta.adj()};
   });
 }
 
@@ -298,7 +279,6 @@ void check_row(const std::string& name, uint16_t opcode, double x,
   Observation want_double = want;
   want_double.gradient = 0;
   expect_same(name + " MIR<double>", mir_double(name, x, seed), want_double);
-  expect_same(name + " MIR<var>", mir_var(name, x, seed), want);
   expect_same(name + " graph", graph(opcode, x, seed), want);
 }
 
@@ -345,7 +325,6 @@ void check_program(const std::string& label, const std::string& name,
   expect_same(label + " Program", program(name, x, 0.7), want);
   if (!all_routes) return;
   expect_same(label + " graph", graph(opcode, x, 0.7), want);
-  expect_same(label + " MIR", mir_var(name, x, 0.7), want);
 }
 
 void expect_disconnected(const std::string& name, const Observation& got) {
@@ -376,7 +355,6 @@ void test_program_and_topology() {
   for (double zero : {0.0, -0.0}) {
     expect_disconnected("abs Program", program("abs", zero, inf));
     expect_disconnected("abs graph", graph(stanli::OP_ABS, zero, inf));
-    expect_disconnected("abs MIR", mir_var("abs", zero, inf));
   }
   const std::pair<const char*, uint16_t> discrete[] = {
       {"floor", stanli::OP_FLOOR},
@@ -388,8 +366,6 @@ void test_program_and_topology() {
     for (double seed : {inf, std::numeric_limits<double>::quiet_NaN()}) {
       expect_disconnected(std::string(item.first) + " graph",
                           graph(item.second, 0.37, seed));
-      expect_disconnected(std::string(item.first) + " MIR",
-                          mir_var(item.first, 0.37, seed));
     }
 }
 
@@ -419,7 +395,6 @@ void test_manual_unaries() {
     want_double.gradient = 0;
     expect_same("plus MIR<double>", mir_double("plus", 0.37, seed),
                 want_double);
-    expect_same("plus MIR<var>", mir_var("plus", 0.37, seed), want);
   }
 }
 
@@ -476,22 +451,11 @@ void test_vector_jacobian() {
                  {1, UnsizedLeaf::Int}};
   f.body = {returning(call("sin", {variable("theta", kVector)}, kVector))};
   const std::map<std::string, const FunDef*> defs{{f.name, &f}};
-  stan::math::nested_rev_autodiff nested;
-  const std::vector<stan::math::var> theta{-0.4, 0.2, 0.7};
-  MirInterp<stan::math::var> interp(defs, "vector unary");
-  auto out = interp.call(f,
-                         {{stan::math::var(0)},
-                          {stan::math::var(1)},
-                          theta,
-                          {stan::math::var(1.25)}},
-                         {{2}});
-  for (size_t row = 0; row < out.size(); ++row) {
-    stan::math::set_zero_all_adjoints_nested();
-    stan::math::grad(out[row].vi_);
-    for (size_t col = 0; col < theta.size(); ++col)
-      expect_close("vector Jacobian", theta[col].adj(),
-                   row == col ? std::cos(theta[col].val()) : 0.0);
-  }
+  const std::vector<double> theta{-0.4, 0.2, 0.7};
+  MirInterp interp(defs, "vector unary");
+  auto out = interp.call(f, {{0.0}, {1.0}, theta, {1.25}}, {{2}});
+  for (size_t row = 0; row < out.size(); ++row)
+    expect_close("vector unary sin", out[row], std::sin(theta[row]));
 }
 
 void test_ode_program() {
@@ -671,7 +635,6 @@ void test_own_formula_true_values() {
   for (const UnaryTruth& r : rows) {
     const std::string tag = std::string(r.name) + " x=" + std::to_string(r.x);
     const Observation g = graph(r.opcode, r.x);
-    expect_same(tag + " MIR<var> matches graph", mir_var(r.name, r.x), g);
     Observation g_double = g;
     g_double.gradient = 0;
     expect_same(tag + " MIR<double> matches graph", mir_double(r.name, r.x),

@@ -74,7 +74,7 @@ struct RetainedCallback {
   std::vector<double> x_r;
   std::vector<int> x_i;
   // The compiled callback (callback_runner.hpp), or null when the compiler
-  // refused it; `prog_why` then says why, and the kernels interpret the MIR.
+  // refused it; `prog_why` then says why.
   std::shared_ptr<const ir::StanLirProgram> prog;
   std::string prog_why;
 
@@ -117,8 +117,7 @@ std::shared_ptr<const ir::StanLirProgram> direct_callback_program(
 const RetainedCallback* solver_callback(uint16_t opcode, const void* udata);
 
 // Whether a solver kernel's callback may print or reject. A callback that
-// did not compile runs in the interpreter, whose effects are not known, so
-// it counts as one that may.
+// did not compile has unknown effects, so it counts as one that may.
 bool solver_callback_has_effect(uint16_t opcode, const void* udata);
 
 // Backend-neutral classification and packing of retained callback arguments.
