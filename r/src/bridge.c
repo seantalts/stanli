@@ -1152,8 +1152,7 @@ static void extract_named_options(SEXP optlist, const char* context,
   for (R_xlen_t i = 0; i < n; ++i) {
     SEXP nm = STRING_ELT(names, i);
     if (nm == NA_STRING)
-      error("%s: option name at index %lld is NA", context,
-            (long long)(i + 1));
+      error("%s: option name at index %lld is NA", context, (long long)(i + 1));
     const char* key = CHAR(nm);
     if (key[0] == '\0')
       error("%s: option name at index %lld is empty", context,
@@ -1166,8 +1165,7 @@ static void extract_named_options(SEXP optlist, const char* context,
       }
     }
     if (match < 0) error("%s: unexpected option '%s'", context, key);
-    if (out[match] != NULL)
-      error("%s: duplicate option '%s'", context, key);
+    if (out[match] != NULL) error("%s: duplicate option '%s'", context, key);
     out[match] = VECTOR_ELT(optlist, i);
   }
   for (R_xlen_t j = 0; j < n_expected; ++j) {
@@ -1190,9 +1188,8 @@ SEXP stanli_r_laplace_whiten(SEXP m, SEXP q_start, SEXP latent, SEXP options) {
           (long long)n);
   const int64_t* iu = index_array(latent, "the latent index");
   static const char* const keys[] = {
-      "seed",          "max_outer",  "inner_iter",   "pattern_tolerance",
-      "threshold",     "repair",     "clip",         "dense_pattern",
-      "dense_hessian"};
+      "seed",   "max_outer", "inner_iter",    "pattern_tolerance", "threshold",
+      "repair", "clip",      "dense_pattern", "dense_hessian"};
   SEXP opt_fields[sizeof(keys) / sizeof(keys[0])];
   extract_named_options(options, "stanli_r_laplace_whiten", keys,
                         (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), opt_fields);
@@ -1300,8 +1297,8 @@ SEXP stanli_r_laplace_whiten(SEXP m, SEXP q_start, SEXP latent, SEXP options) {
 
 static void fill_sample_opts(stanli_sample_opts* o, SEXP l) {
   static const char* const keys[] = {
-      "seed",        "chains",      "warmup",      "samples",
-      "thin",        "delta",       "max_depth",   "save_warmup",
+      "seed",        "chains",      "warmup",    "samples",
+      "thin",        "delta",       "max_depth", "save_warmup",
       "init_radius", "num_threads", "chain_id"};
   SEXP fields[sizeof(keys) / sizeof(keys[0])];
   extract_named_options(l, "sample options", keys,
@@ -1375,8 +1372,8 @@ SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
   char err[4096];
   err[0] = '\0';
   int interrupted = 0;
-  static const char* const keys[] = {
-      "num_iterations", "num_elbo_draws", "history_size", "init_radius"};
+  static const char* const keys[] = {"num_iterations", "num_elbo_draws",
+                                     "history_size", "init_radius"};
   SEXP fields[sizeof(keys) / sizeof(keys[0])];
   extract_named_options(options, "stanli_r_pathfinder_inits", keys,
                         (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
@@ -1637,8 +1634,8 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   char err[4096];
   err[0] = '\0';
 
-  static const char* const metric_keys[] = {
-      "metric", "inv_metric", "step_size", "adapt_engaged", "adapt_metric"};
+  static const char* const metric_keys[] = {"metric", "inv_metric", "step_size",
+                                            "adapt_engaged", "adapt_metric"};
   SEXP metric_fields[sizeof(metric_keys) / sizeof(metric_keys[0])];
   extract_named_options(
       metric_list, "stanli_r_sample metric options", metric_keys,
@@ -1951,9 +1948,9 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   require_loaded();
   poll_reset();
   stanli_model* mm = model_ptr(m);
-  static const char* const keys[] = {
-      "seed",        "chains",  "samples", "thin",
-      "init_radius", "refresh", "chain_id"};
+  static const char* const keys[] = {"seed",    "chains",      "samples",
+                                     "thin",    "init_radius", "refresh",
+                                     "chain_id"};
   SEXP fields[sizeof(keys) / sizeof(keys[0])];
   extract_named_options(optlist, "stanli_r_fixed_param", keys,
                         (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
@@ -2051,8 +2048,8 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP init) {
     error(
         "this stanli runtime cannot run WALNUTS from R. " OLDER_RUNTIME_ADVICE);
   stanli_model* mm = model_ptr(m);
-  static const char* const keys[] = {"seed",    "warmup",   "samples",
-                                     "max_error", "refresh", "chain_id",
+  static const char* const keys[] = {"seed",       "warmup",  "samples",
+                                     "max_error",  "refresh", "chain_id",
                                      "init_radius"};
   SEXP fields[sizeof(keys) / sizeof(keys[0])];
   extract_named_options(optlist, "stanli_r_walnuts", keys,
@@ -2119,8 +2116,8 @@ SEXP stanli_r_laplace(SEXP m, SEXP optlist, SEXP mode) {
   require_loaded();
   poll_reset();
   stanli_model* mm = model_ptr(m);
-  static const char* const keys[] = {
-      "seed", "draws", "jacobian", "calculate_lp", "refresh"};
+  static const char* const keys[] = {"seed", "draws", "jacobian",
+                                     "calculate_lp", "refresh"};
   SEXP fields[sizeof(keys) / sizeof(keys[0])];
   extract_named_options(optlist, "stanli_r_laplace", keys,
                         (R_xlen_t)(sizeof(keys) / sizeof(keys[0])), fields);
@@ -2178,10 +2175,10 @@ SEXP stanli_r_pathfinder(SEXP m, SEXP optlist, SEXP inits) {
   poll_reset();
   stanli_model* mm = model_ptr(m);
   static const char* const keys[] = {
-      "seed",           "num_paths",       "num_draws",      "num_psis_draws",
-      "num_elbo_draws", "max_lbfgs_iters", "history_size",   "init_alpha",
-      "tol_obj",        "tol_rel_obj",     "tol_grad",       "tol_rel_grad",
-      "tol_param",      "init_radius",     "psis_resample",  "calculate_lp",
+      "seed",           "num_paths",       "num_draws",     "num_psis_draws",
+      "num_elbo_draws", "max_lbfgs_iters", "history_size",  "init_alpha",
+      "tol_obj",        "tol_rel_obj",     "tol_grad",      "tol_rel_grad",
+      "tol_param",      "init_radius",     "psis_resample", "calculate_lp",
       "refresh"};
   SEXP fields[sizeof(keys) / sizeof(keys[0])];
   extract_named_options(optlist, "stanli_r_pathfinder", keys,
@@ -2255,9 +2252,9 @@ SEXP stanli_r_variational(SEXP m, SEXP optlist, SEXP init) {
   poll_reset();
   stanli_model* mm = model_ptr(m);
   static const char* const keys[] = {
-      "seed",          "fullrank",       "iter",           "grad_samples",
-      "elbo_samples",  "eta",            "adapt_engaged",  "adapt_iter",
-      "tol_rel_obj",   "eval_elbo",      "output_samples", "init_radius",
+      "seed",         "fullrank",  "iter",           "grad_samples",
+      "elbo_samples", "eta",       "adapt_engaged",  "adapt_iter",
+      "tol_rel_obj",  "eval_elbo", "output_samples", "init_radius",
       "refresh"};
   SEXP fields[sizeof(keys) / sizeof(keys[0])];
   extract_named_options(optlist, "stanli_r_variational", keys,
