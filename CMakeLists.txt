@@ -2392,11 +2392,9 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} tests/test_interp_assign_shapes.py
                    $<TARGET_FILE:stanli_check>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  foreach(_perturb_test scale ladder datavary)
-    add_test(NAME test_perturb_${_perturb_test}
-             COMMAND ${Python3_EXECUTABLE} tests/test_perturb_${_perturb_test}.py
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  endforeach()
+  add_test(NAME test_scale_data
+           COMMAND ${Python3_EXECUTABLE} tests/test_scale_data.py
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # It picks the passes, so it needs the compiler executable.
   set(_stanli_compile
       "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanli-compile${CMAKE_EXECUTABLE_SUFFIX}")

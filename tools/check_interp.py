@@ -56,7 +56,6 @@ sys.path.insert(0, str(REPO / "tools"))
 from corpus_inventory import corpus_cases, materialize_data  # noqa: E402
 import check_stanc3_good as good  # noqa: E402
 import check_status  # noqa: E402
-from check_compare import ABS_TOL, printed_lines  # noqa: E402
 
 LEDGER = REPO / "tests" / "interp_ledger.json"
 TEST_CORPORA = ("fixtures", "lit", "regressions")
@@ -79,11 +78,30 @@ POINTS = "0,1,2,3,4"
 GRAD_POINTS = ("3", "4")
 GRAD_MAX = 200
 TOLS = (1e-10, 1e-8)
+ABS_TOL = 1e-12
+STATUS_HEADS = ("OK", "EVAL_FAIL", "COMPILE_FAIL", "DATA_FAIL", "WANAMES",
+                "WAVALS", "POINT")
 # A gradient component agrees when |compiled - interp| is within
 # GRAD_ERR_FACTOR times the interpreter's error estimate plus
 # GRAD_REL_TOL * max(1, |compiled|).
 GRAD_ERR_FACTOR = 10.0
 GRAD_REL_TOL = 1e-6
+
+
+def printed_lines(text):
+    """{section: [line, ...]} of the lines stanli_check did not write itself:
+    the model's print statements, and reject messages that print."""
+    sections, current = {"pre": []}, "pre"
+    for line in text.splitlines():
+        head, _, tail = line.partition(" ")
+        if head == "POINT" and tail.strip().isdigit():
+            current = int(tail)
+            sections[current] = []
+        elif head in STATUS_HEADS or line in ("WANAMES", "WAVALS"):
+            continue
+        else:
+            sections[current].append(line)
+    return sections
 
 
 def worst_rel(xs, ys):
