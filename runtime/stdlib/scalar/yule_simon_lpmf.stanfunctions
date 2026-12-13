@@ -3,12 +3,9 @@ real yule_simon_lpmf(int y, real alpha) {
   if (any_empty()) return 0;
   check_greater_or_equal_int("yule_simon_lpmf", "Outcome variable", y, 1);
   check_positive_finite("yule_simon_lpmf", "Shape parameter", alpha);
-  if (!include_summand(alpha)) return 0;
   real lp = 0;
-  if (include_summand()) lp += lgamma(y);
-  if (include_summand(alpha)) {
-    real a1 = alpha + 1.0;
-    lp += log(alpha) + lgamma(a1) - lgamma(y + a1);
-  }
+  lp += lgamma(y);
+  real a1 = alpha + 1.0;
+  lp += log(alpha) + lgamma(a1) - lgamma(y + a1);
   return lp;
 }

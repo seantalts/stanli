@@ -9,11 +9,9 @@ real beta_neg_binomial_lpmf(int y, real r, real alpha, real beta) {
                         alpha);
   check_positive_finite("beta_neg_binomial_lpmf", "Prior failure parameter",
                         beta);
-  if (!include_summand(r, alpha, beta)) return 0;
   real lp = 0;
-  if (include_summand()) lp += -lgamma(y + 1.0);
-  if (include_summand(r, alpha, beta))
-    lp += lbeta(y + r, alpha + beta) + lgamma(y + beta) - lbeta(r, alpha)
-          - lgamma(beta);
+  lp += -lgamma(y + 1.0);
+  lp += lbeta(y + r, alpha + beta) + lgamma(y + beta) - lbeta(r, alpha)
+        - lgamma(beta);
   return lp;
 }

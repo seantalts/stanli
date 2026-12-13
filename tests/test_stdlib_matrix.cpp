@@ -559,6 +559,8 @@ const char* kNames[] = {"",
                         "dirichlet_multinomial"};
 
 int compared = 0;
+int propto_lp_diff_checked = 0;
+int propto_nonfinite_data_skipped = 0;
 
 // Relative to the largest magnitude among the values compared: the terms
 // may add in another order than Stan Math's.
@@ -600,15 +602,115 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
       return a == b || (std::isnan(a) && std::isnan(b));
     return std::fabs(a - b) <= kTol * scale;
   };
-  if (!near(got.lp, want.lp)) {
-    ++failures;
-    std::printf("FAIL %s: lp got %.17g want %.17g\n", at.c_str(), got.lp,
-                want.lp);
-  }
-  if (interp.status == 0 && !near(interp.lp, want.lp)) {
-    ++failures;
-    std::printf("FAIL %s interpreted: lp got %.17g want %.17g\n", at.c_str(),
-                interp.lp, want.lp);
+  const auto nonfinite_match = [](double a, double b) {
+    if (std::isfinite(a) && std::isfinite(b)) return true;
+    return a == b || (std::isnan(a) && std::isnan(b));
+  };
+  // For propto=false, require exact lp parity on both engines. For propto=true,
+  // always check non-finite lp parity (isfinite/sign/NaN), exact lp when
+  // mask==0, and lp(pt1) - lp(pt0) parity across two distinct points when
+  // mask!=0; exact gradients are always checked below.
+  if (!propto) {
+    if (!near(got.lp, want.lp)) {
+      ++failures;
+      std::printf("FAIL %s: lp got %.17g want %.17g\n", at.c_str(), got.lp,
+                  want.lp);
+    }
+    if (interp.status == 0 && !near(interp.lp, want.lp)) {
+      ++failures;
+      std::printf("FAIL %s interpreted: lp got %.17g want %.17g\n", at.c_str(),
+                  interp.lp, want.lp);
+    }
+  } else {
+    // When a data-only argument contains NaN/Inf (e.g. wishart_cholesky
+    // below-diagonal NaN/Inf with only nu active), Stage::Data pruning may
+    // drop a pure-data summand that Stan Math evaluates unconditionally.
+    bool has_nonfinite_data = false;
+    for (size_t k = 0; k < args.size(); ++k) {
+      if (((mask >> k) & 1) != 0) continue;
+      const Arg& a = args[k];
+      if (a.type == 'R') {
+        has_nonfinite_data = has_nonfinite_data || !std::isfinite(a.r);
+      } else if (a.type == 'V' || a.type == 'W') {
+        for (Eigen::Index i = 0; i < a.v.size(); ++i)
+          has_nonfinite_data = has_nonfinite_data || !std::isfinite(a.v(i));
+      } else if (a.type == 'M' || a.type == 'Y' || a.type == 'Z') {
+        for (Eigen::Index i = 0; i < a.m.size(); ++i)
+          has_nonfinite_data = has_nonfinite_data || !std::isfinite(a.m(i));
+      }
+    }
+    if (!has_nonfinite_data) {
+      if (!nonfinite_match(got.lp, want.lp)) {
+        ++failures;
+        std::printf("FAIL %s: propto nonfinite lp got %.17g want %.17g\n",
+                    at.c_str(), got.lp, want.lp);
+      }
+      if (interp.status == 0 && !nonfinite_match(interp.lp, want.lp)) {
+        ++failures;
+        std::printf(
+            "FAIL %s interpreted: propto nonfinite lp got %.17g want "
+            "%.17g\n",
+            at.c_str(), interp.lp, want.lp);
+      }
+    } else {
+      ++propto_nonfinite_data_skipped;
+    }
+    if (mask == 0) {
+      if (!near(got.lp, want.lp)) {
+        ++failures;
+        std::printf("FAIL %s: propto mask=0 lp got %.17g want %.17g\n",
+                    at.c_str(), got.lp, want.lp);
+      }
+    } else if (std::isfinite(got.lp) && std::isfinite(want.lp)) {
+      std::vector<Arg> args2 = args;
+      for (size_t k = 0; k < args2.size(); ++k) {
+        if (((mask >> k) & 1) == 0) continue;
+        Arg& a = args2[k];
+        if (a.type == 'R') {
+          a.r += 0.37;
+        } else if (a.type == 'V' || a.type == 'W') {
+          if (family == kMultinomial && a.v.size() > 0) {
+            a.v = 0.9 * a.v +
+                  VecD::Constant(a.v.size(), 0.1 / double(a.v.size()));
+          } else {
+            a.v = 1.07 * a.v + VecD::Constant(a.v.size(), 0.05);
+          }
+        } else if (a.type == 'M') {
+          if (family == kLkjCorr && k == 0 && a.m.rows() > 0) {
+            a.m = 0.9 * a.m + 0.1 * MatD::Identity(a.m.rows(), a.m.cols());
+          } else if (family == kLkjCorrChol && k == 0 &&
+                     a.m.rows() == a.m.cols() && a.m.rows() > 0) {
+            MatD c = 0.9 * (a.m * a.m.transpose()) +
+                     0.1 * MatD::Identity(a.m.rows(), a.m.cols());
+            a.m = c.llt().matrixL();
+          } else if ((family == kWishart || family == kInvWishart ||
+                      family == kLkjCov || family == kMultiGp ||
+                      family == kMultiStudentT || family == kMultiNormalPrec) &&
+                     a.m.rows() == a.m.cols() && a.m.rows() > 0) {
+            a.m = 1.07 * a.m + 0.05 * MatD::Identity(a.m.rows(), a.m.cols());
+          } else {
+            a.m = 1.07 * a.m;
+          }
+        } else if (a.type == 'Y' || a.type == 'Z') {
+          a.m = 1.07 * a.m + MatD::Constant(a.m.rows(), a.m.cols(), 0.05);
+        }
+      }
+      const Outcome want2 = run_stan_math(family, args2, mask, true);
+      if (want2.status == 0 && std::isfinite(want2.lp)) {
+        const Outcome got2 = run_stanli(family, args2, mask, true);
+        ++propto_lp_diff_checked;
+        const double dscale = std::max(
+            {scale, std::fabs(want2.lp), std::fabs(want2.lp - want.lp)});
+        const double gdiff = got2.lp - got.lp;
+        const double wdiff = want2.lp - want.lp;
+        if (got2.status != 0 || !std::isfinite(gdiff) ||
+            std::fabs(gdiff - wdiff) > kTol * dscale) {
+          ++failures;
+          std::printf("FAIL %s: propto lp_diff got %.17g want %.17g\n",
+                      at.c_str(), gdiff, wdiff);
+        }
+      }
+    }
   }
   for (size_t i = 0; i < want.grad.size() && i < got.grad.size(); ++i)
     if (!near(got.grad[i], want.grad[i])) {
@@ -1126,28 +1228,57 @@ void lkj_covs() {
   }
   every_mask("corr eta=1", kLkjCov,
              {M(corr(3)), V(VecD::Zero(3)), V(positive(3)), R(1.0)});
-  // With a data eta of 1, Stan Math passes y itself to lkj_corr_lpdf, which
-  // rejects a covariance matrix whose diagonal is not all 1. With eta a
-  // parameter (mask bit 8) it rescales y and accepts it. The stdlib tells
-  // the two apart only under propto (lkj_cov.stanfunctions); without it, a
-  // parameter eta of exactly 1 is rejected too, which the last loop pins.
+  // With a parameter eta of 1 (mask bit 8), Stan Math rescales y into a
+  // correlation matrix and accepts any valid covariance matrix. With a data
+  // eta of 1 (masks 0..7), Stan Math's deprecated lkj_cov_lpdf skips
+  // rescaling and passes y directly to lkj_corr_lpdf, which rejects non-unit
+  // diagonals; stanli always rescales y consistently for both data and
+  // parameter eta.
   const std::vector<Arg> cov_eta1 = {
       M(spd(3)), V(VecD::LinSpaced(3, -0.3, 0.5)), V(positive(3)), R(1.0)};
-  for (int mask = 0; mask < 16; ++mask)
+  for (int mask = 8; mask < 16; ++mask)
     for (bool propto : {false, true})
-      if (mask < 8 || propto)
-        compare("cov eta=1", kLkjCov, cov_eta1, mask, propto);
-  for (int mask = 8; mask < 16; ++mask) {
-    const Outcome got = run_stanli(kLkjCov, cov_eta1, mask, false);
-    ++compared;
-    if (got.status != 1 ||
-        got.message.find("lkj_corr_lpdf: Correlation matrix is not a valid "
-                         "correlation matrix") != 0) {
-      ++failures;
-      std::printf(
-          "FAIL lkj_cov cov eta=1 parameter mask %d: got status %d "
-          "\"%s\"\n",
-          mask, got.status, got.message.c_str());
+      compare("cov eta=1", kLkjCov, cov_eta1, mask, propto);
+  for (int mask = 0; mask < 8; ++mask) {
+    for (bool propto : {false, true}) {
+      const Outcome got = run_stanli(kLkjCov, cov_eta1, mask, propto);
+      const Outcome want = run_stan_math(kLkjCov, cov_eta1, mask | 8, propto);
+      ++compared;
+      if (got.status != 0) {
+        ++failures;
+        std::printf(
+            "FAIL lkj_cov cov eta=1 data mask %d propto=%d: got status %d "
+            "\"%s\"\n",
+            mask, int(propto), got.status, got.message.c_str());
+        continue;
+      }
+      const auto close = [](double a, double b) {
+        return std::fabs(a - b) <=
+               kTol * std::max({1.0, std::fabs(a), std::fabs(b)});
+      };
+      if (!propto && !close(got.lp, want.lp)) {
+        ++failures;
+        std::printf(
+            "FAIL lkj_cov cov eta=1 data mask %d: lp %.17g want %.17g\n", mask,
+            got.lp, want.lp);
+      }
+      // Index 18 (the last element) is eta, which is data for masks 0..7.
+      for (size_t i = 0; i + 1 < got.grad.size(); ++i) {
+        if (!close(got.grad[i], want.grad[i])) {
+          ++failures;
+          std::printf(
+              "FAIL lkj_cov cov eta=1 data mask %d propto=%d grad[%zu]: %.17g "
+              "want %.17g\n",
+              mask, int(propto), i, got.grad[i], want.grad[i]);
+        }
+      }
+      if (got.grad.back() != 0.0) {
+        ++failures;
+        std::printf(
+            "FAIL lkj_cov cov eta=1 data mask %d propto=%d grad[eta]: %.17g "
+            "want 0\n",
+            mask, int(propto), got.grad.back());
+      }
     }
   }
   every_mask("empty", kLkjCov, {M(MatD(0, 0)), V(VecD(0)), V(VecD(0)), R(2.5)});
@@ -1313,7 +1444,8 @@ void runtime_counts() {
   std::vector<double> want_grad;
   for (int i = 0; i < K; ++i) want_grad.push_back(b(i).adj());
   for (int i = 0; i < K; ++i) want_grad.push_back(la(i).adj());
-  double scale = std::fabs(want.val());
+  const double want_val = want.val();
+  double scale = std::fabs(want_val);
   for (double g : want_grad) scale = std::max(scale, std::fabs(g));
   stan::math::recover_memory();
 
@@ -1327,12 +1459,37 @@ void runtime_counts() {
   stanli::Executor ex(std::move(cm.program));
   std::copy(q.begin(), q.end(), ex.params_data());
   std::vector<double> grad(q.size());
-  check("lp", ex.gradient(grad.data()), want.val(), scale);
+  check("lp", ex.gradient(grad.data()), want_val, scale);
   for (size_t i = 0; i < grad.size(); ++i)
     check("gradient " + std::to_string(i), grad[i], want_grad[i], scale);
+  // MirInterp evaluates matrix densities without Stage::Data propto pruning,
+  // so verify its lp difference across two parameter points matches Stan Math.
   const auto interp = stanli::oracle::prepare(mir, data, 1);
-  check("lp interpreted", stanli::oracle::evaluate(*interp, q, false).lp,
-        want.val(), scale);
+  std::vector<double> q2 = q;
+  for (double& x : q2) x += 0.1;
+  VecV b2(K), la2(K);
+  for (int i = 0; i < K; ++i) {
+    b2(i) = q2[(size_t)i];
+    la2(i) = q2[(size_t)(K + i)];
+  }
+  const VecV theta2 = sm::softmax(b2);
+  const VecV alpha2 = sm::exp(la2);
+  var want2 = 0;
+  for (int n = 0; n < N; ++n) {
+    const std::vector<int> y = row(n);
+    want2 += sm::multinomial_lpmf<false>(y, theta2) +
+             sm::multinomial_logit_lpmf<false>(y, b2) +
+             sm::dirichlet_multinomial_lpmf<false>(y, alpha2) +
+             sm::multinomial_lpmf<true>(y, theta2) +
+             sm::multinomial_logit_lpmf<true>(y, b2) +
+             sm::dirichlet_multinomial_lpmf<true>(y, alpha2);
+  }
+  const double want2_val = want2.val();
+  stan::math::recover_memory();
+  const double ilp1 = stanli::oracle::evaluate(*interp, q, false).lp;
+  const double ilp2 = stanli::oracle::evaluate(*interp, q2, false).lp;
+  check("lp interpreted diff", ilp2 - ilp1, want2_val - want_val,
+        std::max(scale, std::fabs(want2_val)));
 
   // write_array: the lpmfs of the draws, against Stan Math on the counts
   // that were drawn.
@@ -1386,6 +1543,13 @@ int main() {
   user_fatal_error();
   mv_overloads();
   runtime_counts();
-  std::printf("compared %d cases\n", compared);
+  if (propto_lp_diff_checked == 0) {
+    ++failures;
+    std::printf("FAIL: no propto lp_diff cases were checked\n");
+  }
+  std::printf(
+      "compared %d cases (%d propto lp_diff, %d nonfinite-data propto lp "
+      "omitted)\n",
+      compared, propto_lp_diff_checked, propto_nonfinite_data_skipped);
   return finish("test_stdlib_matrix");
 }

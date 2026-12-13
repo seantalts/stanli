@@ -599,6 +599,16 @@ inline bool same_call(const Call& got, const Call& want, unsigned active) {
   return true;
 }
 
+inline bool same_grads(const Call& got, const Call& want, unsigned active) {
+  if (got.error != want.error) return false;
+  if (!got.error.empty()) return true;
+  for (size_t k = 0; k < want.grad.size(); ++k)
+    if ((active >> k) & 1)
+      for (size_t i = 0; i < want.grad[k].size(); ++i)
+        if (!close(got.grad[k][i], want.grad[k][i], 1e-12)) return false;
+  return true;
+}
+
 // The opcodes whose kernel is written once in Stan (runtime/stdlib).
 #define STANLI_STDLIB_OPCODE(op, ...) op,
 inline constexpr uint16_t kStdlibOps[] = {

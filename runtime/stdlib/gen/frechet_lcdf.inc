@@ -9,9 +9,6 @@ struct frechet_lcdf_family {
   // autodiff.
   static constexpr StdlibDensity::Order kChecksOrder = StdlibDensity::Order::First;
   static constexpr unsigned kProptoArgs = 0x0u;
-  static constexpr int kTerms = 1;
-  // The arguments that each term's include_summand names.
-  static constexpr unsigned kTermArgs[1] = {0x7};
   static constexpr int kChecks = 3;
   // The arguments that each check reads, and the one it names.
   static constexpr unsigned kCheckArgs[3] = {0x1, 0x2, 0x4};
@@ -179,7 +176,7 @@ struct frechet_lcdf_family {
   }
   static double support(const double*) { return 0.0; }
   static bool outside_support_block(const double* const*, int) { return false; }
-  // frechet_lcdf_element_1
+  // frechet_lcdf_element_8
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -275,14 +272,16 @@ struct frechet_lcdf_family {
   static constexpr unsigned kNone = 65535;
   static unsigned base_variant(unsigned keep) {
     switch (keep) {
-      case 1u:
+      case 8u:
         return 0u;
     }
     return kNone;
   }
   static unsigned variant(unsigned keep, unsigned scalars) {
+    unsigned bv = base_variant(keep);
+    if (bv == kNone) return kNone;
     (void)scalars;
-    return base_variant(keep);
+    return bv;
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

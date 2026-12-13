@@ -4,12 +4,9 @@ real gumbel_lpdf(real y, real mu, real beta) {
   check_finite("gumbel_lpdf", "Location parameter", mu);
   check_positive("gumbel_lpdf", "Scale parameter", beta);
   if (any_empty()) return 0;
-  if (!include_summand(y, mu, beta)) return 0;
   real lp = 0;
-  if (include_summand(beta)) lp += -log(beta);
-  if (include_summand(y, mu, beta)) {
-    real z = (y - mu) / beta;
-    lp += -z - exp(-z);
-  }
+  lp += -log(beta);
+  real z = (y - mu) / beta;
+  lp += -z - exp(-z);
   return lp;
 }

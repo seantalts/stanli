@@ -2,18 +2,14 @@
 // prim/prob/double_exponential_lpdf.hpp.
 real double_exponential_lpdf(real y, real mu, real sigma) {
   if (any_empty()) return 0;
-  if (!include_summand(y, mu, sigma)) return 0;
   check_finite("double_exponential_lpdf", "Random variable", y);
   check_finite("double_exponential_lpdf", "Location parameter", mu);
   check_positive_finite("double_exponential_lpdf", "Scale parameter", sigma);
   real lp = 0;
-  if (include_summand())
-    lp += -0.693147180559945309417232121458176568;  // -log(2)
-  if (include_summand(sigma)) lp += -log(sigma);
-  if (include_summand(y, mu, sigma)) {
-    // |y - mu| * (1 / sigma), as Stan Math; the pullback of abs is 0 at
-    // y == mu, where Stan Math's sign(y - mu) is.
-    lp += -abs(y - mu) / sigma;
-  }
+  lp += -0.693147180559945309417232121458176568;  // -log(2)
+  lp += -log(sigma);
+  // |y - mu| * (1 / sigma), as Stan Math; the pullback of abs is 0 at
+  // y == mu, where Stan Math's sign(y - mu) is.
+  lp += -abs(y - mu) / sigma;
   return lp;
 }

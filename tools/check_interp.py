@@ -211,7 +211,7 @@ def summarize(proc, status_path=None):
                 "message": f"killed above {MAX_RSS_KB // 1024 // 1024} GB RSS"}
     parsed = good.parse_output(out)
     pre = parsed["pre"]
-    res = {"wall": wall, "code": code}
+    res = {"wall": wall, "code": code, "has_propto": records.has_propto}
     if pre and pre[0] == "COMPILE_FAIL":
         res.update(state="compile_fail", message=pre[1][:300],
                    error=(records.compile or {}).get("error"))
@@ -321,6 +321,8 @@ def compare(c, i):
     if c["state"] != "points" or i["state"] != "points":
         return v
     lp_w, g_w, wa_w = [], [], []
+    lp_pairs = []
+    lp_nonfinite_mismatch = False
     g_bad, g_gap = [], 0.0
     shape = []
     msgs = []
@@ -328,7 +330,17 @@ def compare(c, i):
     for k, cp in c["points"].items():
         ip = i["points"].get(k, {"status": "none"})
         if cp["status"] == "ok" and ip["status"] == "ok":
-            lp_w.append(worst_rel([cp["lp"]], [ip["lp"]]))
+            rel = worst_rel([cp["lp"]], [ip["lp"]])
+            lp_w.append(rel)
+            try:
+                cl, il = float(cp["lp"]), float(ip["lp"])
+                if math.isfinite(cl) and math.isfinite(il):
+                    lp_pairs.append((cl, il))
+                elif rel != 0.0:
+                    lp_nonfinite_mismatch = True
+            except (TypeError, ValueError):
+                if rel != 0.0:
+                    lp_nonfinite_mismatch = True
             if len(cp["grad"]) != len(ip["grad"]):
                 shape.append(f"grad width {len(cp['grad'])} vs {len(ip['grad'])}")
                 g_w.append(math.inf)
@@ -399,6 +411,13 @@ def compare(c, i):
             return "agree_1e-8"
         return "disagree"
     order = ("identical", "same_class", "differ")
+    if (c.get("has_propto") and lp_w and max(lp_w) > TOLS[1]
+            and not lp_nonfinite_mismatch and len(lp_pairs) >= 2
+            and len({b for _, b in lp_pairs}) >= 2):
+        off = lp_pairs[0][0] - lp_pairs[0][1]
+        shifted = [worst_rel([repr(a - off)], [repr(b)]) for a, b in lp_pairs]
+        if max(shifted) <= TOLS[1]:
+            lp_w = shifted
     v = {"lp": verdict(lp_w), "wa": verdict(wa_w),
          "grad": "n/a" if not g_w else (
              "agree" if not g_bad else

@@ -24,13 +24,10 @@ real multi_normal_prec_lpdf(vector y, vector mu, matrix Sigma) {
                     "LDLT_Factor of precision parameter", Sigma);
   if (K == 0) return 0;
   real lp = 0;
-  if (include_summand(Sigma))
-    lp += 0.5 * log_determinant_chol(cholesky_decompose(symmetric_part(Sigma)));
-  if (include_summand()) lp += -0.91893853320467274178 * K;
-  if (include_summand(y, mu, Sigma)) {
-    vector[K] d = y - mu;
-    lp -= 0.5 * dot_product(d, Sigma * d);
-  }
+  lp += 0.5 * log_determinant_chol(cholesky_decompose(symmetric_part(Sigma)));
+  lp += -0.91893853320467274178 * K;
+  vector[K] d = y - mu;
+  lp -= 0.5 * dot_product(d, Sigma * d);
   return lp;
 }
 
@@ -61,15 +58,12 @@ real multi_normal_prec_lpdf(array[] vector y, vector mu, matrix Sigma) {
                     "LDLT_Factor of precision parameter", Sigma);
   if (K == 0) return 0;
   real lp = 0;
-  if (include_summand(Sigma))
-    lp += 0.5 * log_determinant_chol(cholesky_decompose(symmetric_part(Sigma)))
-          * N;
-  if (include_summand()) lp += -0.91893853320467274178 * K * N;
-  if (include_summand(y, mu, Sigma)) {
-    matrix[K, N] diff;
-    for (i in 1:N) diff[, i] = y[i] - mu;
-    lp -= 0.5 * sum(diff .* (Sigma * diff));
-  }
+  lp += 0.5 * log_determinant_chol(cholesky_decompose(symmetric_part(Sigma)))
+        * N;
+  lp += -0.91893853320467274178 * K * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y[i] - mu;
+  lp -= 0.5 * sum(diff .* (Sigma * diff));
   return lp;
 }
 
@@ -102,15 +96,12 @@ real multi_normal_prec_lpdf(vector y, array[] vector mu, matrix Sigma) {
                     "LDLT_Factor of precision parameter", Sigma);
   if (K == 0) return 0;
   real lp = 0;
-  if (include_summand(Sigma))
-    lp += 0.5 * log_determinant_chol(cholesky_decompose(symmetric_part(Sigma)))
-          * N;
-  if (include_summand()) lp += -0.91893853320467274178 * K * N;
-  if (include_summand(y, mu, Sigma)) {
-    matrix[K, N] diff;
-    for (i in 1:N) diff[, i] = y - mu[i];
-    lp -= 0.5 * sum(diff .* (Sigma * diff));
-  }
+  lp += 0.5 * log_determinant_chol(cholesky_decompose(symmetric_part(Sigma)))
+        * N;
+  lp += -0.91893853320467274178 * K * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y - mu[i];
+  lp -= 0.5 * sum(diff .* (Sigma * diff));
   return lp;
 }
 
@@ -144,15 +135,12 @@ real multi_normal_prec_lpdf(array[] vector y, array[] vector mu, matrix Sigma) {
                     "LDLT_Factor of precision parameter", Sigma);
   if (K == 0) return 0;
   real lp = 0;
-  if (include_summand(Sigma))
-    lp += 0.5 * log_determinant_chol(cholesky_decompose(symmetric_part(Sigma)))
-          * ny;
-  if (include_summand()) lp += -0.91893853320467274178 * K * ny;
-  if (include_summand(y, mu, Sigma)) {
-    matrix[K, ny] diff;
-    for (i in 1:ny) diff[, i] = y[i] - mu[i];
-    lp -= 0.5 * sum(diff .* (Sigma * diff));
-  }
+  lp += 0.5 * log_determinant_chol(cholesky_decompose(symmetric_part(Sigma)))
+        * ny;
+  lp += -0.91893853320467274178 * K * ny;
+  matrix[K, ny] diff;
+  for (i in 1:ny) diff[, i] = y[i] - mu[i];
+  lp -= 0.5 * sum(diff .* (Sigma * diff));
   return lp;
 }
 

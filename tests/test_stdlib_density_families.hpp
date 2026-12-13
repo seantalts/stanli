@@ -150,8 +150,30 @@ void test_family() {
           const Call got = run_kernel(R::kOp, in, mode);
           const Call want = stan_call<R>(in, active, propto);
           check(got.error.empty() && want.error.empty(), tag + " runs");
-          check(same_call(got, want, active),
-                tag + ": " + show(got) + " want " + show(want));
+          if (!propto) {
+            check(same_call(got, want, active),
+                  tag + ": " + show(got) + " want " + show(want));
+          } else {
+            check(same_grads(got, want, active),
+                  tag + " grads: " + show(got) + " want " + show(want));
+            if (active == 0u || n == 0) {
+              check(close(got.lp, want.lp, 1e-13),
+                    tag + " lp0: " + show(got) + " want " + show(want));
+            } else {
+              In in2 = in;
+              for (int k = 0; k < K; ++k) {
+                if (!((active >> k) & 1u)) continue;
+                std::uniform_real_distribution<double> u(R::lo[k], R::hi[k]);
+                for (double& x : in2[(size_t)k]) x = u(rng);
+              }
+              const Call got2 = run_kernel(R::kOp, in2, mode);
+              const Call want2 = stan_call<R>(in2, active, true);
+              check(got2.error.empty() && want2.error.empty() &&
+                        close(got2.lp - got.lp, want2.lp - want.lp, 1e-11),
+                    tag + " lp_diff: got " + std::to_string(got2.lp - got.lp) +
+                        " want " + std::to_string(want2.lp - want.lp));
+            }
+          }
           // Elementwise: element i is the scalar density at element i.
           if (n == 0 || propto || shape == 0) continue;
           mode.elementwise = true;
@@ -265,7 +287,16 @@ void test_ieee_edges() {
           const Call got = run_kernel(
               R::kOp, in, DensityMode{(uint8_t)active, false, propto});
           const Call want = stan_call<R>(in, active, propto);
-          bool ok = same_call(got, want, active);
+          auto same_nonfinite_lp = [](double a, double b) {
+            if (std::isfinite(a) && std::isfinite(b)) return true;
+            return a == b || (std::isnan(a) && std::isnan(b));
+          };
+          bool ok = propto
+                        ? (same_grads(got, want, active) &&
+                           (!got.error.empty() ||
+                            (same_nonfinite_lp(got.lp, want.lp) &&
+                             (active != 0u || close(got.lp, want.lp, 1e-13)))))
+                        : same_call(got, want, active);
           if (!ok && got.error.empty() && want.error.empty()) {
             const std::string lbl(label);
             auto check_grads = [&](auto component_ok) {

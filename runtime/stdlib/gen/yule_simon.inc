@@ -9,9 +9,6 @@ struct yule_simon_lpmf_family {
   // autodiff.
   static constexpr StdlibDensity::Order kChecksOrder = StdlibDensity::Order::AfterEmpty;
   static constexpr unsigned kProptoArgs = 0x2u;
-  static constexpr int kTerms = 2;
-  // The arguments that each term's include_summand names.
-  static constexpr unsigned kTermArgs[2] = {0x0, 0x2};
   static constexpr int kChecks = 2;
   // The arguments that each check reads, and the one it names.
   static constexpr unsigned kCheckArgs[2] = {0x1, 0x2};
@@ -137,31 +134,31 @@ struct yule_simon_lpmf_family {
     (void)pre;
     (void)act;
     const double v4 = x[0];
-    const double v8 = ir::binary_value_of<(ir::BinaryOp)0>(x[1], 0x1.0000000000000p+0);
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
-    const double v10 = ir::table_value_of<OP_LGAMMA>(v8);
-    const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9, v10);
-    const double v12 = v4;
-    const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(v12, v8);
-    const double v14 = ir::table_value_of<OP_LGAMMA>(v13);
-    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(v11, v14);
+    const double v10 = ir::binary_value_of<(ir::BinaryOp)0>(x[1], 0x1.0000000000000p+0);
+    const double v11 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
+    const double v12 = ir::table_value_of<OP_LGAMMA>(v10);
+    const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(v11, v12);
+    const double v14 = v4;
+    const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(v14, v10);
+    const double v16 = ir::table_value_of<OP_LGAMMA>(v15);
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(v13, v16);
     if constexpr (kGrad) {
       double sink = 0.0;
-      double a8 = 0.0;
-      double a13 = 0.0;
+      double a10 = 0.0;
       double a15 = 0.0;
-      a15 += 1.0;
-      const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
-      ir::table_pullback_of<OP_LGAMMA>(v13, v14, v17, a13);
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v12, v8, v13, a13, sink, a8);
-      ir::table_pullback_of<OP_LGAMMA>(v8, v10, a15, a8);
-      const double v19 = ir::binary_value_of<(ir::BinaryOp)3>(a15, x[1]);
-      const double v21 = ir::binary_value_of<(ir::BinaryOp)0>(v19, a8);
-      g[1] += v21;
+      double a17 = 0.0;
+      a17 += 1.0;
+      const double v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a17);
+      ir::table_pullback_of<OP_LGAMMA>(v15, v16, v20, a15);
+      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v14, v10, v15, a15, sink, a10);
+      ir::table_pullback_of<OP_LGAMMA>(v10, v12, a17, a10);
+      const double v22 = ir::binary_value_of<(ir::BinaryOp)3>(a17, x[1]);
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v22, a10);
+      g[1] += v24;
     } else {
       (void)g;
     }
-    return v15;
+    return v17;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -171,52 +168,52 @@ struct yule_simon_lpmf_family {
     (void)gb;
     (void)act;
     alignas(64) double v4[kB];
-    alignas(64) double v8[kB];
-    alignas(64) double v9[kB];
     alignas(64) double v10[kB];
     alignas(64) double v11[kB];
     alignas(64) double v12[kB];
     alignas(64) double v13[kB];
     alignas(64) double v14[kB];
+    alignas(64) double v15[kB];
+    alignas(64) double v16[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       v4[i] = xb[0][i];
-      v8[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[1][i], 0x1.0000000000000p+0);
+      v10[i] = ir::binary_value_of<(ir::BinaryOp)0>(xb[1][i], 0x1.0000000000000p+0);
     }
-    block_log(xb[1], v9, nb);
-    block_lgamma(v8, v10, nb);
+    block_log(xb[1], v11, nb);
+    block_lgamma(v10, v12, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v11[i] = ir::binary_value_of<(ir::BinaryOp)0>(v9[i], v10[i]);
-      v12[i] = v4[i];
-      v13[i] = ir::binary_value_of<(ir::BinaryOp)0>(v12[i], v8[i]);
+      v13[i] = ir::binary_value_of<(ir::BinaryOp)0>(v11[i], v12[i]);
+      v14[i] = v4[i];
+      v15[i] = ir::binary_value_of<(ir::BinaryOp)0>(v14[i], v10[i]);
     }
-    block_lgamma(v13, v14, nb);
+    block_lgamma(v15, v16, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(v11[i], v14[i]);
-      lpb[i] = v15;
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(v13[i], v16[i]);
+      lpb[i] = v17;
     }
     if constexpr (kGrad) {
       for (int i = 0; i < nb; ++i) {
         double g[kArgs] = {};
         double sink = 0.0;
-        double a8 = 0.0;
-        double a13 = 0.0;
+        double a10 = 0.0;
         double a15 = 0.0;
-        a15 += 1.0;
-        const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a15);
-        ir::table_pullback_of<OP_LGAMMA>(v13[i], v14[i], v17, a13);
-        ir::binary_pullback_of<(ir::BinaryOp)0>(0, v12[i], v8[i], v13[i], a13, sink, a8);
-        ir::table_pullback_of<OP_LGAMMA>(v8[i], v10[i], a15, a8);
-        const double v19 = ir::binary_value_of<(ir::BinaryOp)3>(a15, xb[1][i]);
-        const double v21 = ir::binary_value_of<(ir::BinaryOp)0>(v19, a8);
-        g[1] += v21;
+        double a17 = 0.0;
+        a17 += 1.0;
+        const double v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a17);
+        ir::table_pullback_of<OP_LGAMMA>(v15[i], v16[i], v20, a15);
+        ir::binary_pullback_of<(ir::BinaryOp)0>(0, v14[i], v10[i], v15[i], a15, sink, a10);
+        ir::table_pullback_of<OP_LGAMMA>(v10[i], v12[i], a17, a10);
+        const double v22 = ir::binary_value_of<(ir::BinaryOp)3>(a17, xb[1][i]);
+        const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(v22, a10);
+        g[1] += v24;
         for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
-  // yule_simon_element_3
+  // yule_simon_element_4
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -315,14 +312,16 @@ struct yule_simon_lpmf_family {
     switch (keep) {
       case 2u:
         return 0u;
-      case 3u:
+      case 4u:
         return 1u;
     }
     return kNone;
   }
   static unsigned variant(unsigned keep, unsigned scalars) {
+    unsigned bv = base_variant(keep);
+    if (bv == kNone) return kNone;
     (void)scalars;
-    return base_variant(keep);
+    return bv;
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

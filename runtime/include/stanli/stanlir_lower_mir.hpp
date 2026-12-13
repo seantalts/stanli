@@ -409,16 +409,16 @@ struct StdlibPartCall {
   const std::map<std::string, const mir::FunDef*>* funs = nullptr;
   // One value per formal: an I32 for an int, an F64 for a real.
   std::vector<ValueId> args;
-  // The arguments that are autodiff, as bits (include_summand).
+  // The arguments that are autodiff, as bits (for Stage::Data propto pruning).
   uint32_t autodiff = 0;
   bool propto = false;
   // stanli_idx(): an I32 value, or invalid for 0.
   ValueId idx;
-  // When not null, include_summand(G) is bit g of `keep`, where G is
-  // (*gates)[g]: a C++ kernel's variant keeps a set of terms that no
-  // activity alone may give.
-  const std::vector<uint32_t>* gates = nullptr;
-  uint32_t keep = 0;
+  // Optional scalar-broadcast split for AOT kernel emission (gen_stdlib.py):
+  //   0 = none, 1 = keep only terms depending exclusively on split_scalars
+  //   (once), 2 = drop terms depending exclusively on split_scalars (loop).
+  uint8_t split_mode = 0;
+  uint32_t split_scalars = 0;
 };
 
 // Lowers the body of `f`, a stdlib function or a part of one, into the
@@ -427,6 +427,21 @@ struct StdlibPartCall {
 // stdlib function, which throws std::logic_error.
 ValueId lower_stdlib_part(Builder& b, uint32_t fn, const mir::FunDef& f,
                           const StdlibPartCall& call);
+
+enum class AdditivePruneMode : uint8_t {
+  DropIfDisjoint = 0,
+  DropIfTouches = 1,
+};
+
+// Prunes top-level additive sub-expressions from scalar F64 `result` over the
+// ops emitted in `b.current_region()` from `start_op` onward.
+// - DropIfDisjoint: drops finite terms with (dep & mask) == 0.
+// - DropIfTouches: drops terms with (dep & mask) != 0.
+// Returns invalid ValueId{} if all additive terms were pruned (meaning 0.0).
+ValueId prune_additive_terms(
+    Module& m, Builder& b, size_t start_op, ValueId result,
+    const std::vector<std::pair<ValueId, uint32_t>>& seed_deps, uint32_t mask,
+    AdditivePruneMode mode);
 
 }  // namespace ir
 }  // namespace stanli

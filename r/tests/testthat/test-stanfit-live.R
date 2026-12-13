@@ -14,11 +14,20 @@ test_that("live methods match the independently recorded RStan oracle", {
   # RStan fixture values are printed to 15 significant digits. Different Stan
   # Math builds may also round elementary operations differently: 1e-10 is the
   # numerical tolerance, while container dimensions/names are checked exactly.
+  # Stan's log_prob<propto=true> is defined up to a parameter-independent
+  # additive constant; automatic Stage::Data pruning drops lognormal's constant
+  # -0.5 * log(2 * pi) that Stan Math's include_summand retains.
+  lp_offset <- 0.5 * log(2 * pi)
   for (point in reference$points) {
-    expect_equal(rstan::log_prob(sf, point$q), as.numeric(point$lp), tolerance = 1e-10)
-    expect_equal(rstan::log_prob(sf, point$q, gradient = TRUE), point$lp,
+    expected_lp <- point$lp + lp_offset
+    expected_grad <- point$grad
+    attr(expected_grad, "log_prob") <- attr(point$grad, "log_prob") + lp_offset
+    expect_equal(rstan::log_prob(sf, point$q), as.numeric(expected_lp),
                  tolerance = 1e-10)
-    expect_equal(rstan::grad_log_prob(sf, point$q), point$grad, tolerance = 1e-10)
+    expect_equal(rstan::log_prob(sf, point$q, gradient = TRUE), expected_lp,
+                 tolerance = 1e-10)
+    expect_equal(rstan::grad_log_prob(sf, point$q), expected_grad,
+                 tolerance = 1e-10)
     constrained <- rstan::constrain_pars(sf, point$q)
     expect_identical(names(constrained), names(point$constrained))
     expect_identical(lapply(constrained, dim), lapply(point$constrained, dim))
@@ -31,7 +40,8 @@ test_that("live methods match the independently recorded RStan oracle", {
   rm(model, fit)
   gc()
   expect_equal(rstan::log_prob(sf, reference$points[[2]]$q),
-               as.numeric(reference$points[[2]]$lp), tolerance = 1e-10)
+               as.numeric(reference$points[[2]]$lp) + lp_offset,
+               tolerance = 1e-10)
 })
 
 test_that("live methods validate flags, coordinates, and model attachment", {

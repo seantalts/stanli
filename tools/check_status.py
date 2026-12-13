@@ -5,7 +5,8 @@ the records it finished:
 
   {"record": "compile", "ok": false, "stage": "stanc" | "data" | "model",
    "error": KIND, "message": str}
-  {"record": "compile", "ok": true, "interpreter_fallbacks": [str, ...],
+  {"record": "compile", "ok": true, "has_propto": bool,
+   "interpreter_fallbacks": [str, ...],
    "write_array": {"section": "none"}
                 | {"section": "graph" | "interpreted", "columns": int,
                    "truncated": null | str}}
@@ -42,6 +43,11 @@ class CheckStatus:
         c = self.compile or {}
         return bool(c.get("interpreter_fallbacks")) or (
             c.get("write_array", {}).get("section") == "interpreted")
+
+    @property
+    def has_propto(self):
+        """Does the model MIR contain any propto (~ / _lupdf / _lupmf) call?"""
+        return bool((self.compile or {}).get("has_propto", False))
 
     def write_array(self):
         return (self.compile or {}).get("write_array", {"section": "none"})

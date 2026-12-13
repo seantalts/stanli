@@ -99,9 +99,9 @@ def parse_table(out):
                 n_int=int(m.group(3)), no_propto=m.group(4) == "1",
                 multiplicative=m.group(5) == "1", order=m.group(6),
                 propto=int(m.group(7)), args=m.group(8).split(","),
-                checks=[], support=None, gates=[], statements=[])
+                checks=[], support=None)
             continue
-        m = re.match(r'(check|support|gate|statement) (\w+) (.*)$', line)
+        m = re.match(r'(check|support) (\w+) (.*)$', line)
         if not m or m.group(2) not in table:
             die(f"unexpected table line: {line}")
         fam = table[m.group(2)]
@@ -110,17 +110,6 @@ def parse_table(out):
             fam["checks"].append((int(f["args"]), int(f["named"])))
         elif m.group(1) == "support":
             fam["support"] = int(f["args"])
-        elif m.group(1) == "gate":
-            fam["gates"].append((int(f["args"]), int(f["reads"])))
-        else:
-            fam["statements"].append(int(f["gates"]))
-    for fam in table.values():
-        # A gate's terms read its arguments and the ints in `reads`; a
-        # statement that holds several gates runs whole or not at all.
-        fam["masks"] = [a | r for a, r in fam["gates"]]
-        fam["gate_args"] = [a for a, _ in fam["gates"]]
-        fam["combined"] = sorted({s_ for s_ in fam["statements"]
-                                  if bin(s_).count("1") > 1})
     return table
 
 
@@ -600,18 +589,33 @@ def _extract_elem_dict(name, keep, prog, fam, n_pre=0, grad_slots=None,
                 bcast_mask=bcast_mask)
 
 
-def lower_element(fam, keep, env):
-    """The terms of the gates in `keep`, one element."""
-    name = f"{fam['base']}_element_{keep}"
-    prog = parse_program(probe(fam, env, "element", keep, 0))
-    return _extract_elem_dict(name, keep, prog, fam)
+def is_zero_elem(el):
+    """Whether a lowered element program adds nothing (or literal 0.0)."""
+    tas = [op for op in el["fwd"] if op["kind"] == "TargetAdd"]
+    if not tas:
+        return True
+    if len(tas) == 1:
+        in_v = tas[0]["ins"][0]
+        if in_v in el["consts"] and el["prog"]["pool"][el["consts"][in_v]] == 0.0:
+            return True
+    return False
+
+
+def lower_element_text(fam, keep, env, scalars=0, split=None):
+    """Probe text and parsed element dict for (keep, scalars, split)."""
+    tag = f"{keep}" if not split else f"{keep}_{split}_{scalars}"
+    name = f"{fam['base']}_element_{tag}"
+    args = ("element", keep, scalars) if not split else ("element", keep, scalars, split)
+    text = probe(fam, env, *args)
+    prog = parse_program(text)
+    return text, _extract_elem_dict(name, keep, prog, fam)
 
 
 def lower_element_bcast(fam, keep, smask, env):
-    """The terms of `keep` with the arguments in `smask` broadcast, their
+    """The loop terms of `keep` with the arguments in `smask` broadcast, their
     work hoisted by the build's passes, or None."""
     name = f"{fam['base']}_element_{keep}"
-    text = probe(fam, env, "element", keep, smask)
+    text = probe(fam, env, "element", keep, smask, "bcast")
     if text.strip() == "no_hoist":
         return None
     # Split sections: bcast_meta + program prologue_val + (bcast_grad_slot* + program prologue_grad_j)* + program log_prob
@@ -1090,13 +1094,7 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     L.append(f"  static constexpr StdlibDensity::Order kChecksOrder = "
              f"StdlibDensity::Order::{fam['order']};")
     L.append(f"  static constexpr unsigned kProptoArgs = {hex(fam['propto'])}u;")
-    # A term is the statements of one include_summand set (a gate): masks
-    # are the arguments that they read, gate_args those that the set names.
-    masks = fam["masks"]
-    L.append(f"  static constexpr int kTerms = {len(masks)};")
-    L.append("  // The arguments that each term's include_summand names.")
-    L.append(f"  static constexpr unsigned kTermArgs[{len(masks)}] = {{"
-             + ", ".join(hex(m) for m in fam["gate_args"]) + "};")
+
     nc = len(fam["checks"])
     L.append(f"  static constexpr int kChecks = {nc};")
     L.append("  // The arguments that each check reads, and the one it names.")
@@ -1149,23 +1147,16 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
         L.append("  static bool outside_support_block(const double* const*, int) { return false; }")
     if sup_out is not None:
         sup_out.append(sup)
-    # The sets of terms that a call keeps: all of them, or with propto the
-    # terms whose include_summand names an autodiff argument, for every
-    # activity mask.
-    all_terms = (1 << len(masks)) - 1
+    # The modes that a call dispatches on: full_keep (propto=false / no_propto),
+    # or with propto=true the active real-argument bitmask. Identical pruned IRs
+    # deduplicate into a single emitted variant v<n>.
+    full_keep = 1 << K
     if fam["no_propto"]:
-        keeps = [all_terms]
+        keeps = [full_keep]
     else:
-        keeps = {all_terms}
-        for real_act in range(1 << (K - n_int)):
-            active = real_act << n_int
-            keeps.add(sum(1 << t for t, m in enumerate(fam["gate_args"])
-                          if m & active))
-        keeps = sorted(k for k in keeps if k)
-    # Restrict scalar-broadcast hoisting (once_keeps + C++ LICM/div-hoist
-    # variants) to the 18 high-ROI Stan LPDF/LPMF families: trims libstanli.a
-    # growth from +1.68 MB (all 36 families) to +467 KB while retaining 3.4x-8.5x
-    # broadcast speedups on normal/student_t/exponential/gamma/poisson.
+        keeps = [real_act << n_int for real_act in range(1, 1 << (K - n_int))]
+        keeps.append(full_keep)
+
     BCAST_FAMILIES = frozenset({
         "normal", "std_normal", "student_t", "exponential", "gamma", "beta",
         "lognormal", "cauchy", "poisson", "poisson_log", "bernoulli",
@@ -1175,125 +1166,147 @@ def emit_family(fam, env, lowered_out=None, sup_out=None):
     enable_bcast = (not fam["no_propto"]) and K > 1 and (fam["base"] in BCAST_FAMILIES)
     is_mult = fam["multiplicative"]
     all_scalar = (1 << K) - 1
-    combined_masks = fam["combined"]
-    # Collect reachable once_keeps and loop_keeps when scalar-only parameter
-    # terms hoist out of the block loop via call_variant (y=arg 0 is vector,
-    # i.e. (sc & 1) == 0). Never split a cancellation-sensitive combined term.
-    once_keeps, loop_keeps = set(), set()
-    if enable_bcast and not is_mult:
-        for keep in keeps:
-            for sc in range(0, all_scalar, 2):  # (sc & 1) == 0: y is vector
-                ko = sum(1 << t for t, m in enumerate(masks)
-                         if ((keep >> t) & 1) and (m & ~sc) == 0)
-                for cm in combined_masks:
-                    if (keep & cm) == cm and (ko & cm) != cm:
-                        ko &= ~cm
-                kl = keep & ~ko
-                if ko:
-                    once_keeps.add(ko)
-                if kl:
-                    loop_keeps.add(kl)
-    all_keeps = sorted(set(keeps) | once_keeps | loop_keeps)
 
     NONE = 0xFFFF
-    lowered, variants = {}, {}
+    lowered = {}
+    ir_to_vid = {}
+    base_vid = {}      # keep -> vid (or NONE)
+    rep_keep = {}      # base_vid -> representative keep
     next_vid = 0
-    for keep in all_keeps:
-        el = lower_element(fam, keep, env)
-        lowered[keep] = el
+
+    def intern_elem(text, el):
+        nonlocal next_vid
+        if is_zero_elem(el):
+            return NONE
+        vid = ir_to_vid.get(text)
+        if vid is not None:
+            return vid
         vid = next_vid
         next_vid += 1
-        variants[keep] = vid
+        ir_to_vid[text] = vid
+        lowered[vid] = el
         L.append(f"  // {el['name']}")
         emit_variant(fam, el, vid, L)
+        return vid
 
-    # C++-pass-driven broadcast-hoisted variants for loop_keeps (high-ROI LPDF/LPMF).
-    bcast_variants = {}  # keep -> list of (used_sc, vid)
+    for keep in keeps:
+        text, el = lower_element_text(fam, keep, env)
+        vid = intern_elem(text, el)
+        base_vid[keep] = vid
+        if vid != NONE and vid not in rep_keep:
+            rep_keep[vid] = keep
+
+    # Scalar-broadcast once/loop split and C++ prologue-hoisted variants for
+    # high-ROI LPDF/LPMF families when y (arg 0) is vector.
+    once_map = {}      # (bvid, sc) -> once_vid
+    loop_map = {}      # (bvid, sc) -> loop_vid (or NONE)
+    loop_rep = {}      # loop_vid -> representative (keep, sc)
+    bcast_variants = {}  # target_vid -> list of (used_sc, vid)
     fallbacks = {}       # vid -> base_vid
     prologues = []       # list of vid with prologue_fn
     max_pre = 1
-    if enable_bcast:
-        cand_keeps = sorted(loop_keeps) if loop_keeps else list(keeps)
-        for keep in cand_keeps:
-            keep_args = 0
-            for t, m in enumerate(masks):
-                if (keep >> t) & 1:
-                    keep_args |= m
-            param_bits = keep_args & ~1  # parameters 1..K-1 (y=arg 0 is vector)
-            if not param_bits:
+
+    if enable_bcast and not is_mult:
+        for bvid, rkeep in sorted(rep_keep.items()):
+            for sc in range(2, all_scalar, 2):  # (sc & 1) == 0, sc != 0
+                otext, oel = lower_element_text(fam, rkeep, env, sc, "once")
+                ovid = intern_elem(otext, oel)
+                if ovid != NONE:
+                    once_map[(bvid, sc)] = ovid
+                    ltext, lel = lower_element_text(fam, rkeep, env, sc, "loop")
+                    lvid = intern_elem(ltext, lel)
+                    # Guarantee exact once/loop partition: if `once` took all
+                    # terms (ovid == bvid), `loop` must be empty; and whenever
+                    # `once` is non-empty, `loop` must differ from `base`.
+                    if ovid == bvid:
+                        assert lvid == NONE, (
+                            f"{fam['base']} keep={rkeep} sc={sc}: once==base "
+                            f"but loop is non-empty (vid {lvid})")
+                    else:
+                        assert lvid != bvid, (
+                            f"{fam['base']} keep={rkeep} sc={sc}: once is "
+                            f"non-empty (vid {ovid}) but loop==base")
+                    loop_map[(bvid, sc)] = lvid
+                    if lvid != NONE and lvid not in loop_rep:
+                        loop_rep[lvid] = (rkeep, sc)
+        # Probe C++ broadcast prologue hoisting for every reachable loop variant
+        # (including unsplit base variants when no once terms exist).
+        cand_vids = {}
+        for lvid, (rkeep, sc) in loop_rep.items():
+            cand_vids[lvid] = (rkeep, sc)
+        for bvid, rkeep in rep_keep.items():
+            if bvid not in cand_vids and (bvid, all_scalar & ~1) not in once_map:
+                cand_vids[bvid] = (rkeep, all_scalar & ~1)
+        for tvid, (rkeep, smask) in sorted(cand_vids.items()):
+            bel = lower_element_bcast(fam, rkeep, smask, env)
+            if bel is None:
                 continue
-            # Probe the full parameter-broadcast mask; C++ DCE shrinks
-            # bel["bcast_mask"] to the exact subset of scalar params actually
-            # hoisted (e.g. sigma alone for normal/cauchy/logistic, nu+sigma
-            # for student_t), covering both all-scalar and regression patterns
-            # without emitting redundant partial-subset variants.
-            seen_sc = set()
-            for smask in (param_bits,):
-                if any(((keep >> t) & 1) and (m & ~smask) == 0
-                       for t, m in enumerate(masks)):
-                    continue
-                bel = lower_element_bcast(fam, keep, smask, env)
-                if bel is None:
-                    continue
-                usc = bel["bcast_mask"]
-                if usc == 0 or usc in seen_sc:
-                    continue
-                seen_sc.add(usc)
-                vid = next_vid
-                next_vid += 1
-                max_pre = max(max_pre, bel["prologue"]["n_slots"])
-                L.append(f"  // {bel['name']} (broadcast-hoisted via C++ StanLIR)")
-                emit_prologue(fam, bel, vid, L)
-                emit_variant(fam, bel, vid, L)
-                bcast_variants.setdefault(keep, []).append((usc, vid))
-                fallbacks[vid] = variants[keep]
-                prologues.append(vid)
+            usc = bel["bcast_mask"]
+            if usc == 0:
+                continue
+            vid = next_vid
+            next_vid += 1
+            max_pre = max(max_pre, bel["prologue"]["n_slots"])
+            L.append(f"  // {bel['name']} (broadcast-hoisted via C++ StanLIR)")
+            emit_prologue(fam, bel, vid, L)
+            emit_variant(fam, bel, vid, L)
+            bcast_variants.setdefault(tvid, []).append((usc, vid))
+            fallbacks[vid] = tvid
+            prologues.append(vid)
 
     L.append(f"  static constexpr int kPre = {max_pre};")
     L.append(f"  static constexpr unsigned kNone = {NONE};")
     L.append("  static unsigned base_variant(unsigned keep) {")
     L.append("    switch (keep) {")
-    for keep, vid in variants.items():
-        L.append(f"      case {keep}u:")
-        L.append(f"        return {vid}u;")
+    for keep in keeps:
+        vid = base_vid[keep]
+        if vid != NONE:
+            L.append(f"      case {keep}u:")
+            L.append(f"        return {vid}u;")
     L.append("    }")
     L.append("    return kNone;")
     L.append("  }")
     L.append("  static unsigned variant(unsigned keep, unsigned scalars) {")
-    if not is_mult and once_keeps:
+    L.append("    unsigned bv = base_variant(keep);")
+    L.append("    if (bv == kNone) return kNone;")
+    if once_map:
+        assert K < 9, f"{fam['base']}: K={K} overflows 8-bit scalars key"
         L.append(f"    if ((scalars & 1u) == 0u && scalars != 0u && scalars != {all_scalar}u) {{")
-        L.append("      unsigned ko = 0u;")
-        for t, m in enumerate(masks):
-            L.append(f"      if (((keep >> {t}) & 1u) && ({hex(m)}u & ~scalars) == 0u) ko |= {1 << t}u;")
-        for cm in combined_masks:
-            L.append(f"      if ((keep & {hex(cm)}u) == {hex(cm)}u && (ko & {hex(cm)}u) != {hex(cm)}u) ko &= ~{hex(cm)}u;")
-        L.append("      keep &= ~ko;")
-        L.append("      if (keep == 0u) return kNone;")
+        L.append("      switch ((bv << 8) | scalars) {")
+        for (bvid, sc), lvid in sorted(loop_map.items()):
+            if lvid != bvid:
+                ret = "kNone" if lvid == NONE else f"{lvid}u"
+                L.append(f"        case {(bvid << 8) | sc}u:")
+                L.append(f"          bv = {ret};")
+                L.append("          break;")
+        L.append("      }")
+        L.append("      if (bv == kNone) return kNone;")
         L.append("    }")
-    else:
-        L.append("    (void)scalars;")
     if bcast_variants:
         L.append(f"    if ((scalars & 1u) == 0u && scalars != 0u && scalars != {all_scalar}u) {{")
-        L.append("      switch (keep) {")
-        for keep, items in sorted(bcast_variants.items()):
-            L.append(f"        case {keep}u:")
-            # Match highest-popcount used_sc subset of scalars first.
+        L.append("      switch (bv) {")
+        for tvid, items in sorted(bcast_variants.items()):
+            L.append(f"        case {tvid}u:")
             for usc, vid in sorted(items, key=lambda kv: (-bin(kv[0]).count("1"), kv[0])):
                 L.append(f"          if ((scalars & {hex(usc)}u) == {hex(usc)}u) return {vid}u;")
             L.append("          break;")
         L.append("      }")
         L.append("    }")
-    L.append("    return base_variant(keep);")
+    if not once_map and not bcast_variants:
+        L.append("    (void)scalars;")
+    L.append("    return bv;")
     L.append("  }")
-    if not is_mult and once_keeps:
+    if once_map:
         L.append("  static unsigned call_variant(unsigned keep, unsigned scalars) {")
         L.append(f"    if ((scalars & 1u) != 0u || scalars == 0u || scalars == {all_scalar}u) return kNone;")
-        L.append("    unsigned ko = 0u;")
-        for t, m in enumerate(masks):
-            L.append(f"    if (((keep >> {t}) & 1u) && ({hex(m)}u & ~scalars) == 0u) ko |= {1 << t}u;")
-        for cm in combined_masks:
-            L.append(f"    if ((keep & {hex(cm)}u) == {hex(cm)}u && (ko & {hex(cm)}u) != {hex(cm)}u) ko &= ~{hex(cm)}u;")
-        L.append("    return ko ? base_variant(ko) : kNone;")
+        L.append("    const unsigned bv = base_variant(keep);")
+        L.append("    if (bv == kNone) return kNone;")
+        L.append("    switch ((bv << 8) | scalars) {")
+        for (bvid, sc), ovid in sorted(once_map.items()):
+            L.append(f"      case {(bvid << 8) | sc}u:")
+            L.append(f"        return {ovid}u;")
+        L.append("    }")
+        L.append("    return kNone;")
         L.append("  }")
     else:
         L.append("  static unsigned call_variant(unsigned, unsigned) { return kNone; }")

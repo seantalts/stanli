@@ -8,23 +8,20 @@ real multinomial_lpmf(array[] int ns, vector theta) {
   check_nonnegative_int_array("multinomial_lpmf",
                               "Number of trials variable", ns);
   check_simplex("multinomial_lpmf", "Probabilities parameter", theta);
-  real lp = 0;
-  if (include_summand()) {
-    real total = 1.0;
+  real lp_const = 0;
+  real total = 1.0;
+  for (i in 1:size(ns)) {
+    total += ns[i];
+    lp_const -= lgamma(ns[i] + 1.0);
+  }
+  lp_const += lgamma(total);
+  real lp_theta = 0;
+  if (min(theta) > 0) {
+    lp_theta = dot_product(to_vector(ns), log(theta));
+  } else {
     for (i in 1:size(ns)) {
-      total += ns[i];
-      lp -= lgamma(ns[i] + 1.0);
-    }
-    lp += lgamma(total);
-  }
-  if (include_summand(theta)) {
-    if (min(theta) > 0) {
-      lp += dot_product(to_vector(ns), log(theta));
-    } else {
-      for (i in 1:size(ns)) {
-        lp += lmultiply(ns[i], theta[i]);
-      }
+      lp_theta += lmultiply(ns[i], theta[i]);
     }
   }
-  return lp;
+  return lp_const + lp_theta;
 }

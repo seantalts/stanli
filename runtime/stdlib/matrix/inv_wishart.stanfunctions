@@ -17,20 +17,15 @@ real inv_wishart_lpdf(matrix W, real nu, matrix S) {
   check_ldlt_factor("inv_wishart_lpdf", "LDLT_Factor of random variable", W);
   check_ldlt_factor("inv_wishart_lpdf", "LDLT_Factor of scale parameter", S);
   real lp = 0;
-  if (include_summand(nu)) lp -= lmgamma(k, 0.5 * nu);
-  if (include_summand(nu, S))
-    lp += 0.5 * nu
-          * log_determinant_chol(cholesky_decompose(symmetric_part(S)));
-  if (include_summand(W, nu, S)) {
-    matrix[k, k] L_W = cholesky_decompose(symmetric_part(W));
-    if (include_summand(W, nu, S))
-      lp -= 0.5 * (nu + k + 1.0) * log_determinant_chol(L_W);
-    // trace(W \ S) = trace(L_W \ (L_W \ S)') for W = L_W L_W'.
-    if (include_summand(W, S))
-      lp -= 0.5 * trace(mdivide_left_tri_low(L_W,
-                                             mdivide_left_tri_low(L_W, S)'));
-  }
+  lp -= lmgamma(k, 0.5 * nu);
+  lp += 0.5 * nu
+        * log_determinant_chol(cholesky_decompose(symmetric_part(S)));
+  matrix[k, k] L_W = cholesky_decompose(symmetric_part(W));
+  lp -= 0.5 * (nu + k + 1.0) * log_determinant_chol(L_W);
+  // trace(W \ S) = trace(L_W \ (L_W \ S)') for W = L_W L_W'.
+  lp -= 0.5 * trace(mdivide_left_tri_low(L_W,
+                                         mdivide_left_tri_low(L_W, S)'));
   // 0.3465... is Stan Math's HALF_LOG_TWO.
-  if (include_summand(nu, S)) lp -= nu * k * 0.34657359027997265471;
+  lp -= nu * k * 0.34657359027997265471;
   return lp;
 }

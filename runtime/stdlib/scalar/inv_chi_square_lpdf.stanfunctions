@@ -5,11 +5,10 @@ real inv_chi_square_lpdf(real y, real nu) {
                         nu);
   check_not_nan("inv_chi_square_lpdf", "Random variable", y);
   if (any_empty()) return 0;
-  if (!include_summand(y, nu)) return 0;
   if (y <= 0) return negative_infinity();
   real lp = 0;
-  if (include_summand(nu)) lp += -nu * (0.5 * log(2.0)) - lgamma(0.5 * nu);
-  if (include_summand(y, nu)) lp += -(0.5 * nu + 1.0) * log(y);
-  if (include_summand(y)) lp += -0.5 / y;
+  lp += -nu * (0.5 * log(2.0)) - lgamma(0.5 * nu);
+  lp += -(0.5 * nu + 1.0) * log(y);
+  lp += -0.5 / y;
   return lp;
 }

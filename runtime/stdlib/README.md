@@ -72,7 +72,6 @@ lowering and the interpreter define them.
 
 | Intrinsic | Meaning |
 | --- | --- |
-| `include_summand(x...)` | Stan Math's `include_summand<propto, T...>`: true without `propto`, or when any argument is an autodiff variable at this call. The lowering knows the answer when it lowers the call, so a term that `propto` drops costs nothing. |
 | `any_empty()` | True when a container argument of the outermost stdlib call is empty. |
 | `stanli_idx()` | The 1-based element that a vectorized call's check is checking, or 0 for a scalar argument. A scalar density's message prints it as Stan Math prints the element (`y[3]`). |
 | `fixed6(x)` | `x` itself. Inside a `reject`/`fatal_error` message it prints as `std::to_string` does (six decimals), as Stan Math prints the bound in `check_greater`. |
@@ -129,18 +128,18 @@ with a C++ kernel (`STANLI_STDLIB_DENSITY_LIST`, `_LPMF_LIST` and
       check_positive_finite("gamma_lpdf", "Random variable", y);
       ...
       if (any_empty()) return 0;
-      if (!include_summand(y, alpha, beta)) return 0;
-      real lp = 0;
-      if (include_summand(alpha)) lp += -lgamma(alpha);
-      ...
+      real lp = -lgamma(alpha) + alpha * log(beta)
+                + (alpha - 1.0) * log(y) - beta * y;
       return lp;
     }
 
 Its statements come in the order that `StdlibDensity` in
-`runtime/include/stanli/stdlib_mir.hpp` states: the checks and the two
-returns of 0 in Stan Math's order, then the support guards
-(`if (cond) return negative_infinity();`), then the terms, each under the
-`include_summand` of the arguments that it reads. `stdlib_mir.cpp` splits
+`runtime/include/stanli/stdlib_mir.hpp` states: the checks and optional
+`if (any_empty()) return 0;` in Stan Math's order, then the support guards
+(`if (cond) return negative_infinity();`), then the textbook-math terms.
+Explicit `include_summand` guards are not needed: for `propto = true` calls,
+StanLIR automatically prunes top-level additive `Stage::Data` terms (while
+preserving every term exact for `propto = false`). `stdlib_mir.cpp` splits
 the function into those parts, and two consumers read them:
 
 - `pass_inline_stdlib_densities` (`runtime/src/stanlir_stdlib_inline.cpp`)

@@ -8,9 +8,6 @@ struct exponential_lpdf_family {
   // autodiff.
   static constexpr StdlibDensity::Order kChecksOrder = StdlibDensity::Order::First;
   static constexpr unsigned kProptoArgs = 0x3u;
-  static constexpr int kTerms = 2;
-  // The arguments that each term's include_summand names.
-  static constexpr unsigned kTermArgs[2] = {0x2, 0x3};
   static constexpr int kChecks = 2;
   // The arguments that each check reads, and the one it names.
   static constexpr unsigned kCheckArgs[2] = {0x1, 0x2};
@@ -135,65 +132,23 @@ struct exponential_lpdf_family {
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v5 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
+    const double v6 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[1]);
+    const double v7 = ir::binary_value_of<(ir::BinaryOp)2>(v6, x[0]);
     if constexpr (kGrad) {
-      double a5 = 0.0;
-      a5 += 1.0;
-      const double v7 = ir::binary_value_of<(ir::BinaryOp)3>(a5, x[1]);
-      g[1] += v7;
+      double a7 = 0.0;
+      a7 += 1.0;
+      const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(a7, x[0]);
+      const double v11 = ir::binary_value_of<(ir::BinaryOp)2>(a7, v6);
+      const double v12 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10);
+      g[1] += v12;
+      g[0] += v11;
     } else {
       (void)g;
     }
-    return v5;
+    return v7;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
-                         double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act, int nb) {
-    (void)pre;
-    (void)gb;
-    (void)act;
-    alignas(64) double v5[kB];
-    block_log(xb[1], v5, nb);
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      lpb[i] = v5[i];
-    }
-    if constexpr (kGrad) {
-      STANLI_LANES
-      for (int i = 0; i < nb; ++i) {
-        double g[kArgs] = {};
-        double a5 = 0.0;
-        a5 += 1.0;
-        const double v7 = ir::binary_value_of<(ir::BinaryOp)3>(a5, xb[1][i]);
-        g[1] += v7;
-        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
-      }
-    }
-  }
-  // exponential_element_2
-  template <bool kGrad>
-  [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
-                                                 double* g, unsigned act) {
-    (void)pre;
-    (void)act;
-    const double v5 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[1]);
-    const double v6 = ir::binary_value_of<(ir::BinaryOp)2>(v5, x[0]);
-    if constexpr (kGrad) {
-      double a6 = 0.0;
-      a6 += 1.0;
-      const double v8 = ir::binary_value_of<(ir::BinaryOp)2>(a6, x[0]);
-      const double v9 = ir::binary_value_of<(ir::BinaryOp)2>(a6, v5);
-      const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8);
-      g[1] += v10;
-      g[0] += v9;
-    } else {
-      (void)g;
-    }
-    return v6;
-  }
-  template <bool kGrad>
-  static void v1_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -204,15 +159,15 @@ struct exponential_lpdf_family {
       double x[kArgs];
       for (int k = 0; k < kArgs; ++k) x[k] = xb[k][i];
       double g[kArgs] = {};
-      lpb[i] = v1<kGrad>(x, pre, g, act);
+      lpb[i] = v0<kGrad>(x, pre, g, act);
       if constexpr (kGrad) {
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
-  // exponential_element_3
+  // exponential_element_2
   template <bool kGrad>
-  [[gnu::always_inline]] static inline double v2(const double* x, const double* pre,
+  [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
@@ -235,7 +190,7 @@ struct exponential_lpdf_family {
     return v8;
   }
   template <bool kGrad>
-  static void v2_block(const double* const* xb, const double* pre,
+  static void v1_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -267,6 +222,48 @@ struct exponential_lpdf_family {
       }
     }
   }
+  // exponential_element_2_once_2
+  template <bool kGrad>
+  [[gnu::always_inline]] static inline double v2(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
+    (void)pre;
+    (void)act;
+    const double v5 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
+    if constexpr (kGrad) {
+      double a5 = 0.0;
+      a5 += 1.0;
+      const double v10 = ir::binary_value_of<(ir::BinaryOp)3>(a5, x[1]);
+      g[1] += v10;
+    } else {
+      (void)g;
+    }
+    return v5;
+  }
+  template <bool kGrad>
+  static void v2_block(const double* const* xb, const double* pre,
+                         double* __restrict lpb, double (*__restrict gb)[kB],
+                         unsigned act, int nb) {
+    (void)pre;
+    (void)gb;
+    (void)act;
+    alignas(64) double v5[kB];
+    block_log(xb[1], v5, nb);
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      lpb[i] = v5[i];
+    }
+    if constexpr (kGrad) {
+      STANLI_LANES
+      for (int i = 0; i < nb; ++i) {
+        double g[kArgs] = {};
+        double a5 = 0.0;
+        a5 += 1.0;
+        const double v10 = ir::binary_value_of<(ir::BinaryOp)3>(a5, xb[1][i]);
+        g[1] += v10;
+        for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
+      }
+    }
+  }
   static constexpr int kPre = 1;
   static constexpr unsigned kNone = 65535;
   static unsigned base_variant(unsigned keep) {
@@ -276,26 +273,34 @@ struct exponential_lpdf_family {
       case 2u:
         return 1u;
       case 3u:
-        return 2u;
+        return 1u;
+      case 4u:
+        return 1u;
     }
     return kNone;
   }
   static unsigned variant(unsigned keep, unsigned scalars) {
+    unsigned bv = base_variant(keep);
+    if (bv == kNone) return kNone;
     if ((scalars & 1u) == 0u && scalars != 0u && scalars != 3u) {
-      unsigned ko = 0u;
-      if (((keep >> 0) & 1u) && (0x2u & ~scalars) == 0u) ko |= 1u;
-      if (((keep >> 1) & 1u) && (0x3u & ~scalars) == 0u) ko |= 2u;
-      keep &= ~ko;
-      if (keep == 0u) return kNone;
+      switch ((bv << 8) | scalars) {
+        case 258u:
+          bv = 0u;
+          break;
+      }
+      if (bv == kNone) return kNone;
     }
-    return base_variant(keep);
+    return bv;
   }
   static unsigned call_variant(unsigned keep, unsigned scalars) {
     if ((scalars & 1u) != 0u || scalars == 0u || scalars == 3u) return kNone;
-    unsigned ko = 0u;
-    if (((keep >> 0) & 1u) && (0x2u & ~scalars) == 0u) ko |= 1u;
-    if (((keep >> 1) & 1u) && (0x3u & ~scalars) == 0u) ko |= 2u;
-    return ko ? base_variant(ko) : kNone;
+    const unsigned bv = base_variant(keep);
+    if (bv == kNone) return kNone;
+    switch ((bv << 8) | scalars) {
+      case 258u:
+        return 2u;
+    }
+    return kNone;
   }
   template <bool kGrad>
   static bool prologue(unsigned, const double*, double*) { return true; }

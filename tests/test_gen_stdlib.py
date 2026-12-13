@@ -24,31 +24,20 @@ class ParseTableTest(unittest.TestCase):
         "check neg_binomial_2_lpmf args=1 named=0\n"
         "check neg_binomial_2_lpmf args=2 named=1\n"
         "check neg_binomial_2_lpmf args=4 named=2\n"
-        "gate neg_binomial_2_lpmf args=4 reads=1\n"
-        "gate neg_binomial_2_lpmf args=6 reads=1\n"
-        "gate neg_binomial_2_lpmf args=2 reads=1\n"
-        "statement neg_binomial_2_lpmf gates=1\n"
-        "statement neg_binomial_2_lpmf gates=6\n"
         "family normal_cdf opcode=OP_NORMAL_CDF n_int=0 no_propto=1 "
         "multiplicative=1 order=AfterEmpty propto=0 args=y,mu,sigma\n"
         "support normal_cdf args=1\n"
-        "gate normal_cdf args=7 reads=0\n"
-        "statement normal_cdf gates=1\n"
         "opcode OP_NORMAL_CDF=7\n"
     )
 
-    def test_gates_and_statements(self):
+    def test_family_and_checks(self):
         t = g.parse_table(self.TABLE)
         nb = t["neg_binomial_2_lpmf"]
         self.assertEqual(nb["base"], "neg_binomial_2")
         self.assertEqual(nb["args"], ["y", "mu", "phi"])
         self.assertEqual(nb["checks"], [(1, 0), (2, 1), (4, 2)])
         self.assertIsNone(nb["support"])
-        # A gate's terms read its arguments and the ints that they name.
-        self.assertEqual(nb["gate_args"], [4, 6, 2])
-        self.assertEqual(nb["masks"], [5, 7, 3])
-        # The statement that holds two gates runs whole or not at all.
-        self.assertEqual(nb["combined"], [6])
+        self.assertEqual(nb["propto"], 6)
 
     def test_cdf(self):
         cdf = g.parse_table(self.TABLE)["normal_cdf"]

@@ -1007,7 +1007,22 @@ void test_lpmfs() {
                 " p=" + std::to_string(propto);
             bool ok = got.error == want.error;
             if (ok && got.error.empty()) {
-              ok = close(got.lp, want.lp, 1e-13);
+              if (!propto || act == 0u || n == 0) {
+                ok = close(got.lp, want.lp, 1e-13);
+              } else {
+                In rin2 = rin;
+                for (int r = 0; r < kR; ++r) {
+                  if (!((act >> r) & 1u)) continue;
+                  std::uniform_real_distribution<double> u(
+                      rbounds[(size_t)r].first, rbounds[(size_t)r].second);
+                  for (double& x : rin2[(size_t)r]) x = u(rng);
+                }
+                const Call got2 = run_lpmf_kernel(op, y, rin2, dm);
+                const Call want2 =
+                    stan_lpmf_1int<kR>(y, rin2, act, true, stan_fn);
+                ok = got2.error.empty() && want2.error.empty() &&
+                     close(got2.lp - got.lp, want2.lp - want.lp, 1e-11);
+              }
               for (size_t k = 0; ok && k < want.grad.size(); ++k)
                 if ((act >> k) & 1)
                   for (size_t i = 0; ok && i < want.grad[k].size(); ++i)
@@ -1108,7 +1123,22 @@ void test_lpmfs() {
                 " p=" + std::to_string(propto);
             bool ok = got.error == want.error;
             if (ok && got.error.empty()) {
-              ok = close(got.lp, want.lp, 1e-13);
+              if (!propto || act == 0u || len == 0) {
+                ok = close(got.lp, want.lp, 1e-13);
+              } else {
+                In rin2 = rin;
+                for (int r = 0; r < kR; ++r) {
+                  if (!((act >> r) & 1u)) continue;
+                  std::uniform_real_distribution<double> u(
+                      rbounds[(size_t)r].first, rbounds[(size_t)r].second);
+                  for (double& x : rin2[(size_t)r]) x = u(rng);
+                }
+                const Call got2 = run_lpmf_kernel(op, idata, rin2, dm);
+                const Call want2 =
+                    stan_lpmf_2int<kR>(n, N, rin2, act, true, stan_fn);
+                ok = got2.error.empty() && want2.error.empty() &&
+                     close(got2.lp - got.lp, want2.lp - want.lp, 1e-11);
+              }
               for (size_t k = 0; ok && k < want.grad.size(); ++k)
                 if ((act >> k) & 1)
                   for (size_t i = 0; ok && i < want.grad[k].size(); ++i)

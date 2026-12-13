@@ -15,16 +15,13 @@ real wishart_cholesky_lpdf(matrix L_W, real nu, matrix L_S) {
   check_cholesky_factor("wishart_cholesky_lpdf", "Cholesky scale matrix",
                         L_S);
   real lp = 0;
-  if (include_summand(nu))
-    lp += k * 0.69314718055994530942 * (1 - 0.5 * nu) - lmgamma(k, 0.5 * nu);
-  if (include_summand(L_W, nu, L_S)) {
-    // L_W is lower triangular, so L_S \ L_W is too, and the sum of the
-    // squares of its lower triangle is that of all of it.
-    matrix[k, k] a = mdivide_left_tri_low(L_S, L_W);
-    vector[k] linspaced = nu - 1 - linspaced_vector(k, 0, k - 1);
-    lp += -0.5 * dot_self(to_vector(a))
-          + dot_product(linspaced, log(diagonal(L_W)))
-          - nu * sum(log(diagonal(L_S)));
-  }
+  lp += k * 0.69314718055994530942 * (1 - 0.5 * nu) - lmgamma(k, 0.5 * nu);
+  // L_W is lower triangular, so L_S \ L_W is too, and the sum of the
+  // squares of its lower triangle is that of all of it.
+  matrix[k, k] a = mdivide_left_tri_low(L_S, L_W);
+  vector[k] linspaced = nu - 1 - linspaced_vector(k, 0, k - 1);
+  lp += -0.5 * dot_self(to_vector(a))
+        + dot_product(linspaced, log(diagonal(L_W)))
+        - nu * sum(log(diagonal(L_S)));
   return lp;
 }

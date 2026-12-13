@@ -618,8 +618,6 @@ struct DensityCheckDesc {
 
 struct DensityDesc {
   const char* name;
-  int n_terms;
-  const unsigned* term_args;
   int n_checks;
   DensityCheckDesc checks[kMaxChecks];
   bool has_support;
@@ -661,8 +659,6 @@ constexpr DensityDesc make_density_desc_impl(
   static_assert(F::kPre <= kMaxPre, "increase kMaxPre");
   DensityDesc d{};
   d.name = F::kName;
-  d.n_terms = F::kTerms;
-  d.term_args = F::kTermArgs;
   d.n_checks = F::kChecks;
   ((d.checks[cs] =
         DensityCheckDesc{
@@ -739,13 +735,8 @@ template <int K, int kI>
   }
   const bool grad = !values_only(ctx);
   const unsigned fam_active = static_cast<unsigned>(mode.active) << kI;
-  unsigned keep = 0;
-  if (d.no_propto) {
-    keep = (1u << d.n_terms) - 1u;
-  } else {
-    for (int t = 0; t < d.n_terms; ++t)
-      if (!mode.propto || (d.term_args[t] & fam_active) != 0) keep |= 1u << t;
-  }
+  constexpr unsigned kFullKeep = 1u << K;
+  const unsigned keep = (d.no_propto || !mode.propto) ? kFullKeep : fam_active;
   // Stan Math returns 0 for a propto call with no autodiff argument among
   // these, before the support and the terms.
   const bool had_keep =

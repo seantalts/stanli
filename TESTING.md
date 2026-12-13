@@ -1098,6 +1098,19 @@ does not need CmdStan. The replay fails if a point is missing, or if a model
 or data file changed. It also fails if someone recorded a reference with a
 CmdStan, Stan or Stan Math version other than the pinned one.
 
+For models whose MIR contains `propto` density calls (`~`, `_lupdf`, or
+`_lupmf`, reported as `has_propto` by `stanli_check`), `log_prob<propto=true>`
+is defined only up to an additive constant independent of the parameters. When
+such a model's `lp` differs from CmdStan's by a constant offset because
+automatic `Stage::Data` pruning drops a different set of data-only summands
+than Stan Math's `include_summand`, the replay checks that one single constant
+offset across all evaluated points (requiring at least two distinct reference
+`lp` values) brings every point within the same gate while gradients remain
+unshifted. Models with `has_propto == false` always compare `lp` directly with
+no offset. Note that `has_propto` is conservative at the MIR level (any
+`fn_propto` expression in `log_prob` or a user function sets it, even if a
+model also contains normalized `*_lpdf` terms).
+
 Linux x86-64 has its own recording of the brms models, and a second one for
 GCC. A CmdStan gradient can differ by hundreds of ULP between platforms and
 compilers. The replay chooses the recording from the platform and compiler of
