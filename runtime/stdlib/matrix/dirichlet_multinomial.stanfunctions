@@ -9,19 +9,15 @@ real dirichlet_multinomial_lpmf(array[] int ns, vector alpha) {
                               "Number of trials variable", ns);
   check_positive_finite_vector("dirichlet_multinomial_lpmf",
                                "Prior size parameter", alpha);
-  if (!include_summand(alpha)) return 0;
   int n_sum = sum(ns);
   if (n_sum == 0) return 0;
-  real lp = 0;
-  if (include_summand()) {
-    lp += log(n_sum);
-    for (i in 1:size(ns)) {
-      if (ns[i] > 0) lp -= log(ns[i]);
-    }
-  }
-  lp += lbeta(sum(alpha), n_sum);
+  real lp_const = log(n_sum);
   for (i in 1:size(ns)) {
-    if (ns[i] > 0) lp -= lbeta(alpha[i], ns[i]);
+    if (ns[i] > 0) lp_const -= log(ns[i]);
   }
-  return lp;
+  real lp_alpha = lbeta(sum(alpha), n_sum);
+  for (i in 1:size(ns)) {
+    if (ns[i] > 0) lp_alpha -= lbeta(alpha[i], ns[i]);
+  }
+  return lp_const + lp_alpha;
 }

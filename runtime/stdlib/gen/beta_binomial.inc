@@ -9,9 +9,6 @@ struct beta_binomial_lpmf_family {
   // autodiff.
   static constexpr StdlibDensity::Order kChecksOrder = StdlibDensity::Order::AfterEmpty;
   static constexpr unsigned kProptoArgs = 0xcu;
-  static constexpr int kTerms = 2;
-  // The arguments that each term's include_summand names.
-  static constexpr unsigned kTermArgs[2] = {0x0, 0xc};
   static constexpr int kChecks = 3;
   // The arguments that each check reads, and the one it names.
   static constexpr unsigned kCheckArgs[3] = {0x2, 0x4, 0x8};
@@ -205,7 +202,7 @@ struct beta_binomial_lpmf_family {
     }
     return any != 0;
   }
-  // beta_binomial_element_2
+  // beta_binomial_element_4
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -213,47 +210,47 @@ struct beta_binomial_lpmf_family {
     (void)act;
     const double v4 = x[0];
     const double v7 = x[1];
-    const double v12 = v4;
-    const double v13 = ir::binary_value_of<(ir::BinaryOp)0>(v12, x[2]);
-    const double v14 = ir::binary_value_of<(ir::BinaryOp)10>(v7, v4);
-    const double v15 = v14;
-    const double v16 = ir::binary_value_of<(ir::BinaryOp)0>(v15, x[3]);
-    const double v17 = ir::binary_value_of<(ir::BinaryOp)20>(v13, v16);
-    const double v18 = ir::binary_value_of<(ir::BinaryOp)20>(x[2], x[3]);
-    const double v19 = ir::binary_value_of<(ir::BinaryOp)1>(v17, v18);
+    const double v13 = v4;
+    const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v13, x[2]);
+    const double v15 = ir::binary_value_of<(ir::BinaryOp)10>(v7, v4);
+    const double v16 = v15;
+    const double v17 = ir::binary_value_of<(ir::BinaryOp)0>(v16, x[3]);
+    const double v18 = ir::binary_value_of<(ir::BinaryOp)20>(v14, v17);
+    const double v19 = ir::binary_value_of<(ir::BinaryOp)20>(x[2], x[3]);
+    const double v20 = ir::binary_value_of<(ir::BinaryOp)1>(v18, v19);
     if constexpr (kGrad) {
       double sink = 0.0;
-      double a13 = 0.0;
-      double a16 = 0.0;
-      double a19 = 0.0;
-      a19 += 1.0;
-      const double v21 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a19);
-      const double v22 = ir::binary_value_of<(ir::BinaryOp)0>(x[2], x[3]);
-      const double v23 = ir::unary_value_of<(ir::UnaryOp)32>(0u, v22);
-      const double v24 = ir::unary_value_of<(ir::UnaryOp)32>(0u, x[2]);
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)1>(v24, v23);
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v21, v25);
-      g[2] += v26;
-      const double v27 = ir::unary_value_of<(ir::UnaryOp)32>(0u, x[3]);
-      const double v28 = ir::binary_value_of<(ir::BinaryOp)1>(v27, v23);
-      const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(v21, v28);
-      g[3] += v29;
-      const double v30 = ir::binary_value_of<(ir::BinaryOp)0>(v13, v16);
-      const double v31 = ir::unary_value_of<(ir::UnaryOp)32>(0u, v30);
-      const double v32 = ir::unary_value_of<(ir::UnaryOp)32>(0u, v13);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)1>(v32, v31);
-      const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(a19, v33);
-      a13 += v34;
-      const double v35 = ir::unary_value_of<(ir::UnaryOp)32>(0u, v16);
-      const double v36 = ir::binary_value_of<(ir::BinaryOp)1>(v35, v31);
-      const double v37 = ir::binary_value_of<(ir::BinaryOp)2>(a19, v36);
-      a16 += v37;
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v15, x[3], v16, a16, sink, g[3]);
-      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v12, x[2], v13, a13, sink, g[2]);
+      double a14 = 0.0;
+      double a17 = 0.0;
+      double a20 = 0.0;
+      a20 += 1.0;
+      const double v23 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a20);
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)0>(x[2], x[3]);
+      const double v25 = ir::unary_value_of<(ir::UnaryOp)32>(0u, v24);
+      const double v26 = ir::unary_value_of<(ir::UnaryOp)32>(0u, x[2]);
+      const double v27 = ir::binary_value_of<(ir::BinaryOp)1>(v26, v25);
+      const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(v23, v27);
+      g[2] += v28;
+      const double v29 = ir::unary_value_of<(ir::UnaryOp)32>(0u, x[3]);
+      const double v30 = ir::binary_value_of<(ir::BinaryOp)1>(v29, v25);
+      const double v31 = ir::binary_value_of<(ir::BinaryOp)2>(v23, v30);
+      g[3] += v31;
+      const double v32 = ir::binary_value_of<(ir::BinaryOp)0>(v14, v17);
+      const double v33 = ir::unary_value_of<(ir::UnaryOp)32>(0u, v32);
+      const double v34 = ir::unary_value_of<(ir::UnaryOp)32>(0u, v14);
+      const double v35 = ir::binary_value_of<(ir::BinaryOp)1>(v34, v33);
+      const double v36 = ir::binary_value_of<(ir::BinaryOp)2>(a20, v35);
+      a14 += v36;
+      const double v37 = ir::unary_value_of<(ir::UnaryOp)32>(0u, v17);
+      const double v38 = ir::binary_value_of<(ir::BinaryOp)1>(v37, v33);
+      const double v39 = ir::binary_value_of<(ir::BinaryOp)2>(a20, v38);
+      a17 += v39;
+      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v16, x[3], v17, a17, sink, g[3]);
+      ir::binary_pullback_of<(ir::BinaryOp)0>(0, v13, x[2], v14, a14, sink, g[2]);
     } else {
       (void)g;
     }
-    return v19;
+    return v20;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -272,7 +269,7 @@ struct beta_binomial_lpmf_family {
       }
     }
   }
-  // beta_binomial_element_3
+  // beta_binomial_element_16
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -345,16 +342,22 @@ struct beta_binomial_lpmf_family {
   static constexpr unsigned kNone = 65535;
   static unsigned base_variant(unsigned keep) {
     switch (keep) {
-      case 2u:
+      case 4u:
         return 0u;
-      case 3u:
+      case 8u:
+        return 0u;
+      case 12u:
+        return 0u;
+      case 16u:
         return 1u;
     }
     return kNone;
   }
   static unsigned variant(unsigned keep, unsigned scalars) {
+    unsigned bv = base_variant(keep);
+    if (bv == kNone) return kNone;
     (void)scalars;
-    return base_variant(keep);
+    return bv;
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

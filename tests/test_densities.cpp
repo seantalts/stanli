@@ -1218,8 +1218,20 @@ static void check_neg_binomial_2_cancellation() {
     stan::math::var phi = c.phi;
     stan::math::var lp = stan::math::neg_binomial_2_lpmf<true>(c.n, c.mu, phi);
     lp.grad();
-    expect_ulp(tag + " propto phi-only value", p.value, lp.val(), 2);
     expect_ulp(tag + " propto phi-only dphi", p.grad[0], phi.adj(), 64);
+    const double phi2_val = c.phi * 1.1;
+    const auto p2 = stanli::testutil::run_one_op(
+        OP_NEG_BINOMIAL_2_LPMF, {{c.mu}, {phi2_val}}, {false, true}, {c.n},
+        DensityMode{0b10, false, true}.byte());
+    const double lp2_ref =
+        stan::math::neg_binomial_2_lpmf<true>(c.n, c.mu, stan::math::var(phi2_val)).val();
+    const double lp_scale = std::max(1.0, std::fabs(lp.val()));
+    if (std::fabs((p2.value - p.value) - (lp2_ref - lp.val())) >
+        1e-12 * lp_scale) {
+      ++failures;
+      std::printf("FAIL %s propto phi-only lp diff got %.17g want %.17g\n",
+                  tag.c_str(), p2.value - p.value, lp2_ref - lp.val());
+    }
     stan::math::recover_memory();
   }
 }

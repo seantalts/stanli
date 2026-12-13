@@ -4,11 +4,10 @@ real pareto_lpdf(real y, real y_min, real alpha) {
   check_not_nan("pareto_lpdf", "Random variable", y);
   check_positive_finite("pareto_lpdf", "Scale parameter", y_min);
   check_positive_finite("pareto_lpdf", "Shape parameter", alpha);
-  if (!include_summand(y, y_min, alpha)) return 0;
   if (y < y_min) return negative_infinity();
   real lp = 0;
-  if (include_summand(alpha)) lp += log(alpha);
-  if (include_summand(y, alpha)) lp += -(alpha + 1.0) * log(y);
-  if (include_summand(y_min, alpha)) lp += alpha * log(y_min);
+  lp += log(alpha);
+  lp += -(alpha + 1.0) * log(y);
+  lp += alpha * log(y_min);
   return lp;
 }

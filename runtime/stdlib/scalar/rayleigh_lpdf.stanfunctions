@@ -3,10 +3,9 @@ real rayleigh_lpdf(real y, real sigma) {
   check_positive("rayleigh_lpdf", "Scale parameter", sigma);
   check_positive("rayleigh_lpdf", "Random variable", y);
   if (any_empty()) return 0;
-  if (!include_summand(y, sigma)) return 0;
   real lp = 0;
-  if (include_summand(y)) lp += log(y);
-  if (include_summand(sigma)) lp += -2.0 * log(sigma);
-  if (include_summand(y, sigma)) lp += -0.5 * square(y / sigma);
+  lp += log(y);
+  lp += -2.0 * log(sigma);
+  lp += -0.5 * square(y / sigma);
   return lp;
 }

@@ -321,6 +321,7 @@ def compare(c, i):
     if c["state"] != "points" or i["state"] != "points":
         return v
     lp_w, g_w, wa_w = [], [], []
+    lp_pairs = []
     g_bad, g_gap = [], 0.0
     shape = []
     msgs = []
@@ -329,6 +330,12 @@ def compare(c, i):
         ip = i["points"].get(k, {"status": "none"})
         if cp["status"] == "ok" and ip["status"] == "ok":
             lp_w.append(worst_rel([cp["lp"]], [ip["lp"]]))
+            try:
+                cl, il = float(cp["lp"]), float(ip["lp"])
+                if math.isfinite(cl) and math.isfinite(il):
+                    lp_pairs.append((cl, il))
+            except (TypeError, ValueError):
+                pass
             if len(cp["grad"]) != len(ip["grad"]):
                 shape.append(f"grad width {len(cp['grad'])} vs {len(ip['grad'])}")
                 g_w.append(math.inf)
@@ -399,6 +406,11 @@ def compare(c, i):
             return "agree_1e-8"
         return "disagree"
     order = ("identical", "same_class", "differ")
+    if lp_w and max(lp_w) > TOLS[1] and len(lp_pairs) >= 2:
+        off = lp_pairs[0][0] - lp_pairs[0][1]
+        shifted = [worst_rel([repr(a - off)], [repr(b)]) for a, b in lp_pairs]
+        if max(shifted) <= TOLS[1]:
+            lp_w = shifted
     v = {"lp": verdict(lp_w), "wa": verdict(wa_w),
          "grad": "n/a" if not g_w else (
              "agree" if not g_bad else

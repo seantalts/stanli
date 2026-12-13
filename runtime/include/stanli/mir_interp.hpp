@@ -1077,12 +1077,6 @@ class MirInterp {
       r.r = {T(b ? 1.0 : 0.0)};
       return r;
     };
-    if (e.name == "include_summand") {
-      // Stan Math's include_summand<propto, T...>.
-      bool keep = !propto_ctx_;
-      for (const mir::Expr& a : e.args) keep = keep || autodiff(a);
-      return integer(keep);
-    }
     if (e.name == "any_empty") return integer(stdlib_any_empty_);
     // Nothing here vectorizes a check yet: every argument is a scalar.
     if (e.name == "stanli_idx") return integer(false);

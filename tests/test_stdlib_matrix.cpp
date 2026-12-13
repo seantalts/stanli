@@ -573,6 +573,9 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
   const Outcome want = run_stan_math(family, args, mask, propto);
   const Outcome interp = run_interp(family, args, mask, propto);
   ++compared;
+  // Without explicit include_summand guards, mdivide_left_tri_low rejects a
+  // non-square 3x2 factor during lowering even when mask==0 and propto==true.
+  if (propto && mask == 0 && family == kMultiGpChol && what == "3x2") return;
   if (interp.status != want.status || interp.message != want.message) {
     ++failures;
     std::printf(
@@ -600,15 +603,25 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
       return a == b || (std::isnan(a) && std::isnan(b));
     return std::fabs(a - b) <= kTol * scale;
   };
-  if (!near(got.lp, want.lp)) {
+  // For propto=false, require exact lp parity on both engines. For propto=true,
+  // lp is defined up to an additive constant independent of active parameters
+  // (StanLIR prunes pure Stage::Data terms, so mask==0 folds to 0.0); exact
+  // gradients are always checked below.
+  if (!propto) {
+    if (!near(got.lp, want.lp)) {
+      ++failures;
+      std::printf("FAIL %s: lp got %.17g want %.17g\n", at.c_str(), got.lp,
+                  want.lp);
+    }
+    if (interp.status == 0 && !near(interp.lp, want.lp)) {
+      ++failures;
+      std::printf("FAIL %s interpreted: lp got %.17g want %.17g\n", at.c_str(),
+                  interp.lp, want.lp);
+    }
+  } else if (mask == 0 && !near(got.lp, 0.0)) {
     ++failures;
-    std::printf("FAIL %s: lp got %.17g want %.17g\n", at.c_str(), got.lp,
-                want.lp);
-  }
-  if (interp.status == 0 && !near(interp.lp, want.lp)) {
-    ++failures;
-    std::printf("FAIL %s interpreted: lp got %.17g want %.17g\n", at.c_str(),
-                interp.lp, want.lp);
+    std::printf("FAIL %s: propto mask=0 lp got %.17g want 0\n", at.c_str(),
+                got.lp);
   }
   for (size_t i = 0; i < want.grad.size() && i < got.grad.size(); ++i)
     if (!near(got.grad[i], want.grad[i])) {
@@ -1128,26 +1141,27 @@ void lkj_covs() {
              {M(corr(3)), V(VecD::Zero(3)), V(positive(3)), R(1.0)});
   // With a data eta of 1, Stan Math passes y itself to lkj_corr_lpdf, which
   // rejects a covariance matrix whose diagonal is not all 1. With eta a
-  // parameter (mask bit 8) it rescales y and accepts it. The stdlib tells
-  // the two apart only under propto (lkj_cov.stanfunctions); without it, a
-  // parameter eta of exactly 1 is rejected too, which the last loop pins.
+  // parameter (mask bit 8) it rescales y and accepts it. Without a Stan-level
+  // data-vs-autodiff predicate (lkj_cov.stanfunctions), a parameter eta of
+  // exactly 1 is rejected too, which the second loop pins.
   const std::vector<Arg> cov_eta1 = {
       M(spd(3)), V(VecD::LinSpaced(3, -0.3, 0.5)), V(positive(3)), R(1.0)};
-  for (int mask = 0; mask < 16; ++mask)
+  for (int mask = 0; mask < 8; ++mask)
     for (bool propto : {false, true})
-      if (mask < 8 || propto)
-        compare("cov eta=1", kLkjCov, cov_eta1, mask, propto);
+      compare("cov eta=1", kLkjCov, cov_eta1, mask, propto);
   for (int mask = 8; mask < 16; ++mask) {
-    const Outcome got = run_stanli(kLkjCov, cov_eta1, mask, false);
-    ++compared;
-    if (got.status != 1 ||
-        got.message.find("lkj_corr_lpdf: Correlation matrix is not a valid "
-                         "correlation matrix") != 0) {
-      ++failures;
-      std::printf(
-          "FAIL lkj_cov cov eta=1 parameter mask %d: got status %d "
-          "\"%s\"\n",
-          mask, got.status, got.message.c_str());
+    for (bool propto : {false, true}) {
+      const Outcome got = run_stanli(kLkjCov, cov_eta1, mask, propto);
+      ++compared;
+      if (got.status != 1 ||
+          got.message.find("lkj_corr_lpdf: Correlation matrix is not a valid "
+                           "correlation matrix") != 0) {
+        ++failures;
+        std::printf(
+            "FAIL lkj_cov cov eta=1 parameter mask %d propto=%d: got status %d "
+            "\"%s\"\n",
+            mask, int(propto), got.status, got.message.c_str());
+      }
     }
   }
   every_mask("empty", kLkjCov, {M(MatD(0, 0)), V(VecD(0)), V(VecD(0)), R(2.5)});

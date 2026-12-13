@@ -275,7 +275,7 @@ def with_status(got, status, k):
     return got
 
 
-def point_verdict(want, got, cmdstan_nan_zero_indices=None):
+def point_verdict(want, got, cmdstan_nan_zero_indices=None, lp_offset=0.0):
     """(verdict, details) for one point. want is the reference entry."""
     status = got["status"] if got else None
     if "threw" not in want and not accepted(("OK", want["lp_grad"])):
@@ -297,8 +297,11 @@ def point_verdict(want, got, cmdstan_nan_zero_indices=None):
     if not accepted(status):
         return "one_side_threw", ["stanli returned all-NaN",
                                   "CmdStan returned values"]
+    got_lp_grad = status[1]
+    if lp_offset != 0.0 and got_lp_grad and math.isfinite(float(got_lp_grad[0])):
+        got_lp_grad = [repr(float(got_lp_grad[0]) - lp_offset)] + list(got_lp_grad[1:])
     details = compare_values(
-        want["lp_grad"], status[1], "lp_grad",
+        want["lp_grad"], got_lp_grad, "lp_grad",
         cmdstan_nan_zero_indices=cmdstan_nan_zero_indices)
     wa_want, wa_got = want.get("wa"), got.get("wa")
     if wa_want is not None:
@@ -386,6 +389,29 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
         return "one_side_threw", {}, [
             f"CmdStan rejects the data: {ref['message']}",
             "stanli accepted it"]
+    # Stan's log_prob<propto=true> is defined up to an additive constant.
+    # If >= 2 accepted points with distinct reference lp share a constant
+    # offset (e.g. Stage::Data pruning dropping -log(sqrt(2*pi)) in
+    # lognormal_lupdf), verify lp(p) - lp(0) against ref_lp(p) - ref_lp(0).
+    lp_pairs = []
+    for k in POINTS:
+        w = ref["points"][str(k)]
+        g = parsed["points"].get(k) or {}
+        st = g.get("status")
+        if ("threw" not in w and w.get("lp_grad")
+                and accepted(("OK", w["lp_grad"]))
+                and st and st[0] == "OK" and accepted(st) and st[1]):
+            wl, gl = float(w["lp_grad"][0]), float(st[1][0])
+            if math.isfinite(wl) and math.isfinite(gl):
+                lp_pairs.append((wl, gl))
+    lp_offset = 0.0
+    if len(lp_pairs) >= 2 and len({w for w, _ in lp_pairs}) >= 2:
+        w0, g0 = lp_pairs[0]
+        if abs(g0 - w0) / max(1.0, abs(w0)) > 1e-9:
+            cand = g0 - w0
+            if all(not compare_values([repr(w)], [repr(g - cand)], "lp_grad")
+                   for w, g in lp_pairs[1:]):
+                lp_offset = cand
     verdicts, details = {}, []
     for k in POINTS:
         want = ref["points"][str(k)]
@@ -395,7 +421,7 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
                     if cmdstan_nan_grad else None)
         verdict, why = point_verdict(
             want, with_status(parsed["points"].get(k), records, k),
-            cmdstan_nan_zero_indices=nan_zero)
+            cmdstan_nan_zero_indices=nan_zero, lp_offset=lp_offset)
         if verdict == "mismatch" and str(k) in unstable:
             verdict, why = "ok", []
         verdicts[k] = verdict

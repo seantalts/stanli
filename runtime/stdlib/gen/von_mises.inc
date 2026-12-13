@@ -8,9 +8,6 @@ struct von_mises_lpdf_family {
   // autodiff.
   static constexpr StdlibDensity::Order kChecksOrder = StdlibDensity::Order::First;
   static constexpr unsigned kProptoArgs = 0x7u;
-  static constexpr int kTerms = 3;
-  // The arguments that each term's include_summand names.
-  static constexpr unsigned kTermArgs[3] = {0x7, 0x0, 0x4};
   static constexpr int kChecks = 4;
   // The arguments that each check reads, and the one it names.
   static constexpr unsigned kCheckArgs[4] = {0x1, 0x2, 0x4, 0x4};
@@ -231,13 +228,13 @@ struct von_mises_lpdf_family {
       double a7 = 0.0;
       double a9 = 0.0;
       a9 += 1.0;
-      const double v11 = ir::binary_value_of<(ir::BinaryOp)2>(a9, v8);
-      const double v12 = ir::binary_value_of<(ir::BinaryOp)2>(a9, x[2]);
-      ir::unary_pullback_of<(ir::UnaryOp)6>(0u, v7, v8, v12, a7);
-      const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a7);
-      g[2] += v11;
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)2>(a9, v8);
+      const double v18 = ir::binary_value_of<(ir::BinaryOp)2>(a9, x[2]);
+      ir::unary_pullback_of<(ir::UnaryOp)6>(0u, v7, v8, v18, a7);
+      const double v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a7);
+      g[2] += v17;
       g[1] += a7;
-      g[0] += v14;
+      g[0] += v20;
     } else {
       (void)g;
     }
@@ -260,7 +257,7 @@ struct von_mises_lpdf_family {
       }
     }
   }
-  // von_mises_element_5
+  // von_mises_element_4
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -268,28 +265,28 @@ struct von_mises_lpdf_family {
     (void)act;
     const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], x[0]);
     const double v8 = ir::unary_value_of<(ir::UnaryOp)6>(0u, v7);
-    const double v11 = stan::math::log_modified_bessel_first_kind(0x0.0p+0, x[2]);
-    const double v12 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v11);
-    const double v13 = (x[2]) * (v8) + (v12);
+    const double v13 = stan::math::log_modified_bessel_first_kind(0x0.0p+0, x[2]);
+    const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v13);
+    const double v16 = (x[2]) * (v8) + (v14);
     if constexpr (kGrad) {
       double a7 = 0.0;
       double a8 = 0.0;
-      double a11 = 0.0;
-      double a12 = 0.0;
       double a13 = 0.0;
-      a13 += 1.0;
-      const double v15 = ir::binary_value_of<(ir::BinaryOp)2>(a13, x[2]);
-      g[2] += a13 * v8;
-      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, v11, v12, a13, a11);
-      if (a11 != 0.0) { g[2] += a11 * stanli::log_bessel_i0_deriv(x[2]); }
-      ir::unary_pullback_of<(ir::UnaryOp)6>(0u, v7, v8, v15, a7);
-      const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a7);
+      double a14 = 0.0;
+      double a16 = 0.0;
+      a16 += 1.0;
+      const double v18 = ir::binary_value_of<(ir::BinaryOp)2>(a16, x[2]);
+      g[2] += a16 * v8;
+      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, v13, v14, a16, a13);
+      if (a13 != 0.0) { g[2] += a13 * stanli::log_bessel_i0_deriv(x[2]); }
+      ir::unary_pullback_of<(ir::UnaryOp)6>(0u, v7, v8, v18, a7);
+      const double v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a7);
       g[1] += a7;
-      g[0] += v17;
+      g[0] += v20;
     } else {
       (void)g;
     }
-    return v13;
+    return v16;
   }
   template <bool kGrad>
   static void v1_block(const double* const* xb, const double* pre,
@@ -308,7 +305,7 @@ struct von_mises_lpdf_family {
       }
     }
   }
-  // von_mises_element_7
+  // von_mises_element_8
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v2(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -363,16 +360,28 @@ struct von_mises_lpdf_family {
     switch (keep) {
       case 1u:
         return 0u;
+      case 2u:
+        return 0u;
+      case 3u:
+        return 0u;
+      case 4u:
+        return 1u;
       case 5u:
         return 1u;
+      case 6u:
+        return 1u;
       case 7u:
+        return 1u;
+      case 8u:
         return 2u;
     }
     return kNone;
   }
   static unsigned variant(unsigned keep, unsigned scalars) {
+    unsigned bv = base_variant(keep);
+    if (bv == kNone) return kNone;
     (void)scalars;
-    return base_variant(keep);
+    return bv;
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

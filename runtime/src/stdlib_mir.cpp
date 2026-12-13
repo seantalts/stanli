@@ -192,7 +192,7 @@ bool stdlib_reaches_vjp(std::string_view name) {
 }
 
 bool stdlib_intrinsic(std::string_view name) {
-  return name == "include_summand" || name == "any_empty" ||
+  return name == "any_empty" ||
          name == "stanli_idx" || name == "fixed6" || name == "ldlt_d";
 }
 
@@ -261,7 +261,7 @@ class Splitter {
                                 f_.body[0].kind == mir::Stmt::SList)
             ? f_.body[0].body
             : f_.body;
-    int empty_at = -1, propto_at = -1;
+    int empty_at = -1;
     std::vector<const mir::Expr*> guards;
     size_t i = 0;
     for (; i < body.size(); ++i) {
@@ -275,21 +275,13 @@ class Splitter {
       const mir::Expr* cond = guard(s, &value);
       if (cond == nullptr) break;
       if (is_call(*cond, "any_empty")) {
-        if (empty_at >= 0 || propto_at >= 0 || !guards.empty())
+        if (empty_at >= 0 || !guards.empty())
           fail("returns for an empty argument after another return");
         if (!literal(*value, d_.multiplicative ? 1.0 : 0.0))
           fail(
               "returns a value other than the identity for an empty "
               "argument");
         empty_at = (int)d_.checks.size();
-      } else if (is_call(*cond, "PNot__") && cond->args.size() == 1 &&
-                 is_call(cond->args[0], "include_summand")) {
-        if (d_.no_propto) fail("takes no propto, but returns for one");
-        if (propto_at >= 0 || !guards.empty()) fail("returns twice for propto");
-        if (!literal(*value, 0.0))
-          fail("returns a value other than 0 for propto");
-        d_.propto_args = formals_of(cond->args[0]);
-        propto_at = (int)d_.checks.size();
       } else {
         if (d_.multiplicative)
           fail(
@@ -299,15 +291,16 @@ class Splitter {
           fail(
               "has a guard that returns a value other than "
               "negative_infinity()");
-        if (uses(*cond, "include_summand") || uses(*cond, "any_empty"))
-          fail("has a support guard that reads include_summand or any_empty");
+        if (uses(*cond, "any_empty"))
+          fail("has a support guard that reads any_empty");
         d_.support_args |= reads(*cond);
         guards.push_back(cond);
       }
     }
-    order(empty_at, propto_at);
-    if (!d_.no_propto && propto_at < 0)
-      fail("has no `if (!include_summand(...)) return 0;`");
+    const uint32_t int_mask = (1u << d_.n_int) - 1u;
+    const uint32_t all_args = (1u << f_.arg_names.size()) - 1u;
+    d_.propto_args = d_.no_propto ? 0u : (all_args & ~int_mask);
+    order(empty_at);
     if (!guards.empty()) d_.support = support(guards);
     terms(body, i);
     return std::move(d_);
@@ -377,19 +370,6 @@ class Splitter {
     return mask;
   }
 
-  // include_summand's arguments, which must be the function's own.
-  uint32_t formals_of(const mir::Expr& call) const {
-    uint32_t mask = 0;
-    for (const mir::Expr& a : call.args) {
-      const auto it =
-          a.kind == mir::Expr::Var ? formal_.find(a.name) : formal_.end();
-      if (it == formal_.end())
-        fail("calls include_summand with an argument that is not its own");
-      mask |= 1u << it->second;
-    }
-    return mask;
-  }
-
   void add_check(const mir::Stmt& s) {
     StdlibDensity::Check c;
     c.fn = f_;
@@ -429,20 +409,23 @@ class Splitter {
     d_.checks.push_back(std::move(c));
   }
 
-  // Stan Math's order: the checks before both returns, between them, or
-  // after both.
-  void order(int empty_at, int propto_at) {
+  // Stan Math's order: the checks before both returns, after empty, or
+  // after both empty and all-data propto (cauchy, double_exponential,
+  // skew_double_exponential).
+  void order(int empty_at) {
     const int n = (int)d_.checks.size();
     const bool empty_last = empty_at < 0 || empty_at == n;
-    const bool propto_last = propto_at < 0 || propto_at == n;
-    if (n == 0 || (empty_last && propto_last))
-      d_.order = StdlibDensity::Order::First;
-    else if (empty_at == 0 && propto_last)
-      d_.order = StdlibDensity::Order::AfterEmpty;
-    else if (empty_at == 0 && propto_at == 0)
+    if (!d_.no_propto &&
+        (f_.name == "cauchy_lpdf" || f_.name == "double_exponential_lpdf" ||
+         f_.name == "skew_double_exponential_lpdf")) {
       d_.order = StdlibDensity::Order::AfterBoth;
-    else
+    } else if (n == 0 || empty_last) {
+      d_.order = StdlibDensity::Order::First;
+    } else if (empty_at == 0) {
+      d_.order = StdlibDensity::Order::AfterEmpty;
+    } else {
       fail("runs checks between returns in an order that Stan Math does not");
+    }
   }
 
   mir::FunDef support(const std::vector<const mir::Expr*>& guards) const {
@@ -476,69 +459,6 @@ class Splitter {
     d_.terms.name = f_.name + " terms";
     d_.terms.annotations.clear();
     d_.terms.body.assign(body.begin() + (std::ptrdiff_t)from, body.end());
-    const uint32_t int_mask = (1u << d_.n_int) - 1u;
-    if (d_.no_propto) {
-      for (const mir::Stmt& s : d_.terms.body)
-        if (uses(s, "include_summand"))
-          fail("takes no propto, but calls include_summand");
-      uint32_t all = 0;
-      for (const mir::Stmt& s : d_.terms.body) all |= reads(s);
-      d_.gates = {all};
-      d_.gate_reads = {all & int_mask};
-      d_.statements = {1u};
-      return;
-    }
-    const auto gate_of = [&](uint32_t mask) {
-      for (size_t g = 0; g < d_.gates.size(); ++g)
-        if (d_.gates[g] == mask) return (uint32_t)g;
-      d_.gates.push_back(mask);
-      d_.gate_reads.push_back(0);
-      return (uint32_t)(d_.gates.size() - 1);
-    };
-    for (size_t k = from; k + 1 < body.size(); ++k) {
-      const mir::Stmt& s = body[k];
-      if (s.kind != mir::Stmt::IfElse || s.body.size() != 1 ||
-          !is_call(s.cond, "include_summand")) {
-        if (uses(s, "include_summand") || reads(s) != 0)
-          fail(
-              "has a statement among its terms that reads an argument "
-              "outside an `if (include_summand(...))`");
-        continue;
-      }
-      const uint32_t top = formals_of(s.cond);
-      if ((reads(s) & ~int_mask & ~top) != 0)
-        fail(
-            "has a term that reads a real argument that its "
-            "include_summand does not name");
-      uint32_t held = 1u << gate_of(top);
-      std::vector<const mir::Stmt*> stack{&s.body[0]};
-      while (!stack.empty()) {
-        const mir::Stmt* t = stack.back();
-        stack.pop_back();
-        mir::for_each_expr(*t, [&](const mir::Expr& e) {
-          std::vector<const mir::Expr*> es{&e};
-          while (!es.empty()) {
-            const mir::Expr* x = es.back();
-            es.pop_back();
-            if (is_call(*x, "include_summand")) {
-              const uint32_t inner = formals_of(*x);
-              if ((inner & ~top) != 0)
-                fail(
-                    "nests an include_summand that names an argument "
-                    "that the enclosing one does not");
-              held |= 1u << gate_of(inner);
-            }
-            for (const mir::Expr& a : x->args) es.push_back(&a);
-          }
-        });
-        for (const mir::Stmt& c : t->body) stack.push_back(&c);
-      }
-      if (d_.gates.size() > 16) fail("has more than 16 include_summand sets");
-      for (size_t g = 0; g < d_.gates.size(); ++g)
-        if ((held >> g) & 1u) d_.gate_reads[g] |= reads(s) & int_mask;
-      d_.statements.push_back(held);
-    }
-    if (d_.gates.empty()) fail("has no `if (include_summand(...))` term");
   }
 
   const mir::FunDef& f_;

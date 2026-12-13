@@ -1139,12 +1139,6 @@ class Lowerer {
   struct StdlibContext {
     bool any_empty = false;
     Val idx;
-    // lower_stdlib_part's include_summand by bits (StdlibPartCall::keep),
-    // with the function's formals, by which include_summand names its
-    // arguments.
-    const std::vector<uint32_t>* gates = nullptr;
-    uint32_t keep = 0;
-    const std::vector<std::string>* formals = nullptr;
   };
   std::vector<StdlibContext> stdlib_context_;
   // A density whose integer arguments write_array computes as it runs
@@ -6475,6 +6469,503 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   return out;
 }
 
+namespace {
+
+enum class AdditivePruneMode : uint8_t {
+  DropIfDisjoint = 0,
+  DropIfTouches = 1,
+};
+
+// Prunes top-level additive sub-expressions from scalar F64 `result` over the
+// ops emitted in `b.current_region()` from `start_op` onward.
+// - DropIfDisjoint: drops finite pure terms with (dep & mask) == 0.
+//   Used for Stage::Data propto pruning (mask = active formal bits) and for
+//   loop split (mask = non-scalar formal bits).
+// - DropIfTouches: drops terms with (dep & mask) != 0.
+//   Used for once split (mask = non-scalar formal bits).
+// Returns invalid ValueId{} if all additive terms were pruned (meaning 0.0).
+ValueId prune_additive_terms(
+    Module& m, Builder& b, size_t start_op, ValueId result,
+    const std::vector<std::pair<ValueId, uint32_t>>& seed_deps, uint32_t mask,
+    AdditivePruneMode mode) {
+  if (!result.valid()) return result;
+  const RegionId root_r = b.current_region();
+  const size_t n_ops_init = m.region(root_r).ops.size();
+
+  std::unordered_map<uint32_t, uint32_t> dep;
+  std::unordered_map<uint32_t, bool> nonfinite;
+  std::unordered_map<uint32_t, OpId> def_op;
+  std::unordered_map<uint32_t, RegionId> def_reg;
+  std::unordered_map<uint32_t, int> def_out;
+  std::unordered_map<uint32_t, uint32_t> use_count;
+
+  for (const auto& [v, bits] : seed_deps) {
+    if (v.valid()) dep[v.v] |= bits;
+  }
+
+  auto dep_of = [&](ValueId v) -> uint32_t {
+    const auto it = dep.find(v.v);
+    return it == dep.end() ? 0u : it->second;
+  };
+  auto nf_of = [&](ValueId v) -> bool {
+    const auto it = nonfinite.find(v.v);
+    return it != nonfinite.end() && it->second;
+  };
+  auto join_val = [&](ValueId to, uint32_t d, bool nf, bool& changed) {
+    uint32_t& td = dep[to.v];
+    if ((td | d) != td) {
+      td |= d;
+      changed = true;
+    }
+    if (nf && !nonfinite[to.v]) {
+      nonfinite[to.v] = true;
+      changed = true;
+    }
+  };
+
+  // First pass: record def_op, def_reg, def_out, use_count.
+  std::function<void(RegionId, size_t)> index_region = [&](RegionId r,
+                                                           size_t from) {
+    const auto& ops = m.region(r).ops;
+    for (size_t i = from; i < ops.size(); ++i) {
+      const OpId oi = ops[i];
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) ++use_count[m.in(op, k).v];
+      for (int j = 0; j < op.n_out; ++j) {
+        const ValueId out = m.out(op, j);
+        def_op[out.v] = oi;
+        def_reg[out.v] = r;
+        def_out[out.v] = j;
+      }
+      for (int k = 0; k < op.n_regions; ++k) index_region(op.region_id(k), 0);
+    }
+  };
+  index_region(root_r, start_op);
+
+  // Second pass: propagate dep and nonfinite (with fixpoint on For/While).
+  std::function<void(RegionId, size_t, bool&)> analyze_region =
+      [&](RegionId r, size_t from, bool& changed) {
+        const auto& ops = m.region(r).ops;
+        for (size_t i = from; i < ops.size(); ++i) {
+          const OpId oi = ops[i];
+          const Op op = m.op(oi);
+          switch (op.kind) {
+            case OpKind::Const: {
+              const ValueId out = m.out(op, 0);
+              const bool nf =
+                  op.aux < m.pool.size() && !std::isfinite(m.pool[op.aux]);
+              join_val(out, 0u, nf, changed);
+              break;
+            }
+            case OpKind::Rng: {
+              for (int j = 0; j < op.n_out; ++j)
+                join_val(m.out(op, j), ~0u, false, changed);
+              break;
+            }
+            case OpKind::If: {
+              for (int k = 0; k < op.n_regions; ++k)
+                analyze_region(op.region_id(k), 0, changed);
+              const uint32_t cd = dep_of(m.in(op, 0));
+              const bool cnf = nf_of(m.in(op, 0));
+              for (int j = 0; j < op.n_out; ++j) {
+                uint32_t d = cd;
+                bool nf = cnf;
+                for (int k = 0; k < op.n_regions; ++k) {
+                  const Region& arm = m.region(op.region_id(k));
+                  if (!arm.ops.empty()) {
+                    const Op y = m.op(arm.ops.back());
+                    if (y.kind == OpKind::Yield && j < y.n_in) {
+                      d |= dep_of(m.in(y, j));
+                      nf = nf || nf_of(m.in(y, j));
+                    }
+                  }
+                }
+                join_val(m.out(op, j), d, nf, changed);
+              }
+              break;
+            }
+            case OpKind::For: {
+              const Region& body = m.region(op.region_id(0));
+              const uint32_t bd = dep_of(m.in(op, 0)) | dep_of(m.in(op, 1));
+              const bool bnf = nf_of(m.in(op, 0)) || nf_of(m.in(op, 1));
+              if (!body.args.empty()) join_val(body.args[0], bd, bnf, changed);
+              for (size_t k = 1; k < body.args.size(); ++k) {
+                const ValueId init = m.in(op, 2 + (int)(k - 1));
+                join_val(body.args[k], dep_of(init), nf_of(init), changed);
+              }
+              for (;;) {
+                bool loop_changed = false;
+                analyze_region(op.region_id(0), 0, loop_changed);
+                if (!body.ops.empty()) {
+                  const Op y = m.op(body.ops.back());
+                  if (y.kind == OpKind::Yield) {
+                    for (size_t k = 1; k < body.args.size(); ++k) {
+                      if ((int)(k - 1) < y.n_in) {
+                        const ValueId w = m.in(y, (int)(k - 1));
+                        join_val(body.args[k], dep_of(w), nf_of(w),
+                                 loop_changed);
+                      }
+                    }
+                  }
+                }
+                if (!loop_changed) break;
+                changed = true;
+              }
+              for (int j = 0; j < op.n_out; ++j) {
+                const ValueId init = m.in(op, 2 + j);
+                uint32_t d = bd | dep_of(init);
+                bool nf = bnf || nf_of(init);
+                if ((size_t)(j + 1) < body.args.size()) {
+                  d |= dep_of(body.args[(size_t)j + 1]);
+                  nf = nf || nf_of(body.args[(size_t)j + 1]);
+                }
+                join_val(m.out(op, j), d, nf, changed);
+              }
+              break;
+            }
+            case OpKind::While: {
+              const Region& r0 = m.region(op.region_id(0));
+              const Region& r1 = m.region(op.region_id(1));
+              for (size_t k = 0; k < r0.args.size() && (int)k < op.n_in; ++k) {
+                const ValueId init = m.in(op, (int)k);
+                join_val(r0.args[k], dep_of(init), nf_of(init), changed);
+              }
+              for (;;) {
+                bool loop_changed = false;
+                analyze_region(op.region_id(0), 0, loop_changed);
+                analyze_region(op.region_id(1), 0, loop_changed);
+                const Op yb = m.op(r0.ops.back());
+                const Op ya = m.op(r1.ops.back());
+                for (size_t k = 0; k < r1.args.size(); ++k) {
+                  if ((int)(k + 1) < yb.n_in) {
+                    const ValueId w = m.in(yb, (int)(k + 1));
+                    join_val(r1.args[k], dep_of(w), nf_of(w), loop_changed);
+                  }
+                }
+                for (size_t k = 0; k < r0.args.size(); ++k) {
+                  if ((int)k < ya.n_in) {
+                    const ValueId w = m.in(ya, (int)k);
+                    join_val(r0.args[k], dep_of(w), nf_of(w), loop_changed);
+                  }
+                }
+                if (!loop_changed) break;
+                changed = true;
+              }
+              const Op yb = m.op(r0.ops.back());
+              const uint32_t cd = yb.n_in > 0 ? dep_of(m.in(yb, 0)) : 0u;
+              const bool cnf = yb.n_in > 0 && nf_of(m.in(yb, 0));
+              for (int j = 0; j < op.n_out; ++j) {
+                uint32_t d = cd;
+                bool nf = cnf;
+                if (j + 1 < yb.n_in) {
+                  d |= dep_of(m.in(yb, j + 1));
+                  nf = nf || nf_of(m.in(yb, j + 1));
+                }
+                join_val(m.out(op, j), d, nf, changed);
+              }
+              break;
+            }
+            default: {
+              uint32_t d = 0u;
+              bool nf = false;
+              for (int k = 0; k < op.n_in; ++k) {
+                d |= dep_of(m.in(op, k));
+                nf = nf || nf_of(m.in(op, k));
+              }
+              for (int j = 0; j < op.n_out; ++j)
+                join_val(m.out(op, j), d, nf, changed);
+              break;
+            }
+          }
+        }
+      };
+  bool dummy_changed = false;
+  analyze_region(root_r, start_op, dummy_changed);
+
+  auto is_drop = [&](ValueId v) -> bool {
+    if (mode == AdditivePruneMode::DropIfDisjoint) {
+      return !nf_of(v) && (dep_of(v) & mask) == 0u;
+    }
+    return (dep_of(v) & mask) != 0u;
+  };
+  auto cond_allows = [&](ValueId c) -> bool {
+    return (dep_of(c) & mask) == 0u;
+  };
+
+  // Emit an op in `ins_r` right before `before_op` (or at the end of `ins_r`
+  // when `!before_op.valid()`).
+  auto insert_op_in = [&](RegionId ins_r, OpId before_op,
+                          auto&& emit_fn) -> ValueId {
+    const RegionId saved = b.current_region();
+    b.set_region(ins_r);
+    const size_t before_sz = m.region(ins_r).ops.size();
+    const ValueId out = emit_fn();
+    const size_t after_sz = m.region(ins_r).ops.size();
+    b.set_region(saved);
+    if (before_op.valid() && after_sz > before_sz) {
+      auto& rops = m.region(ins_r).ops;
+      std::vector<OpId> added(rops.begin() + (ptrdiff_t)before_sz, rops.end());
+      rops.resize(before_sz);
+      const auto pos = std::find(rops.begin(), rops.end(), before_op);
+      if (pos != rops.end()) {
+        rops.insert(pos, added.begin(), added.end());
+      } else {
+        rops.insert(rops.end(), added.begin(), added.end());
+      }
+    }
+    return out;
+  };
+
+  // Key: (v.v << 32) | ins_r.r
+  std::unordered_map<uint64_t, ValueId> memo;
+
+  std::function<ValueId(ValueId, RegionId, OpId)> prune =
+      [&](ValueId v, RegionId ins_r, OpId before_op) -> ValueId {
+    if (!v.valid()) return ValueId{};
+    if (mode == AdditivePruneMode::DropIfDisjoint && is_drop(v))
+      return ValueId{};
+    const auto dit = def_op.find(v.v);
+    if (dit == def_op.end()) return is_drop(v) ? ValueId{} : v;
+    // If v is defined in root_r while we are inside a nested region, hoist
+    // its pruned version into root_r right before the enclosing root op so
+    // both arms of an If share the exact same ValueId.
+    const RegionId vr = def_reg[v.v];
+    if (vr == root_r && ins_r != root_r && before_op.valid()) {
+      ins_r = root_r;
+    }
+    const uint64_t mkey = (uint64_t(v.v) << 32) | uint64_t(ins_r.v);
+    const auto mit = memo.find(mkey);
+    if (mit != memo.end()) return mit->second;
+
+    const OpId oi = dit->second;
+    const Op op = m.op(oi);
+    const OpId child_before = (ins_r == root_r) ? before_op : before_op;
+    ValueId res = v;
+
+    if (op.kind == OpKind::Binary &&
+        ((BinaryOp)op.sub == BinaryOp::Add ||
+         (BinaryOp)op.sub == BinaryOp::Sub) &&
+        m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
+      const ValueId lhs = m.in(op, 0);
+      const ValueId rhs = m.in(op, 1);
+      const ValueId pl = prune(lhs, ins_r, child_before);
+      const ValueId pr = prune(rhs, ins_r, child_before);
+      if ((BinaryOp)op.sub == BinaryOp::Add) {
+        if (!pl.valid() && !pr.valid())
+          res = ValueId{};
+        else if (!pl.valid())
+          res = pr;
+        else if (!pr.valid())
+          res = pl;
+        else if (pl == lhs && pr == rhs)
+          res = v;
+        else
+          res = insert_op_in(ins_r, child_before,
+                             [&] { return b.binary(BinaryOp::Add, pl, pr); });
+      } else {
+        if (!pl.valid() && !pr.valid())
+          res = ValueId{};
+        else if (!pr.valid())
+          res = pl;
+        else if (!pl.valid())
+          res = insert_op_in(ins_r, child_before,
+                             [&] { return b.unary(UnaryOp::Neg, pr); });
+        else if (pl == lhs && pr == rhs)
+          res = v;
+        else
+          res = insert_op_in(ins_r, child_before,
+                             [&] { return b.binary(BinaryOp::Sub, pl, pr); });
+      }
+    } else if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Neg &&
+               m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
+      const ValueId arg = m.in(op, 0);
+      const ValueId pa = prune(arg, ins_r, child_before);
+      if (!pa.valid())
+        res = ValueId{};
+      else if (pa == arg)
+        res = v;
+      else
+        res = insert_op_in(ins_r, child_before,
+                           [&] { return b.unary(UnaryOp::Neg, pa); });
+    } else if (op.kind == OpKind::Select && m.type(v).size() == 1 &&
+               m.type(v).elem == Elem::F64) {
+      const ValueId cond = m.in(op, 0);
+      if (cond_allows(cond)) {
+        const ValueId tv = m.in(op, 1);
+        const ValueId fv = m.in(op, 2);
+        const ValueId pt = prune(tv, ins_r, child_before);
+        const ValueId pf = prune(fv, ins_r, child_before);
+        if (!pt.valid() && !pf.valid())
+          res = ValueId{};
+        else if (pt == tv && pf == fv)
+          res = v;
+        else
+          res = insert_op_in(ins_r, child_before, [&] {
+            const ValueId z = b.constant(0.0);
+            return b.select(cond, pt.valid() ? pt : z, pf.valid() ? pf : z);
+          });
+      }
+    } else if (op.kind == OpKind::If && op.n_regions == 2 &&
+               m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
+      const ValueId cond = m.in(op, 0);
+      if (cond_allows(cond)) {
+        const int j = def_out[v.v];
+        const RegionId r0 = op.region_id(0);
+        const RegionId r1 = op.region_id(1);
+        const OpId y0_oi = m.region(r0).ops.back();
+        const OpId y1_oi = m.region(r1).ops.back();
+        const ValueId yt = m.in(m.op(y0_oi), j);
+        const ValueId yf = m.in(m.op(y1_oi), j);
+        // For outer values defined in root_r, place hoisted ops before oi.
+        const OpId hoist_before = (vr == root_r) ? oi : before_op;
+        const ValueId pt =
+            prune(yt, (def_reg.count(yt.v) && def_reg[yt.v] == root_r) ? root_r
+                                                                       : r0,
+                  (def_reg.count(yt.v) && def_reg[yt.v] == root_r)
+                      ? hoist_before
+                      : y0_oi);
+        const ValueId pf =
+            prune(yf, (def_reg.count(yf.v) && def_reg[yf.v] == root_r) ? root_r
+                                                                       : r1,
+                  (def_reg.count(yf.v) && def_reg[yf.v] == root_r)
+                      ? hoist_before
+                      : y1_oi);
+        if (!pt.valid() && !pf.valid()) {
+          res = ValueId{};
+        } else if (pt == pf) {
+          res = pt;
+        } else if (pt == yt && pf == yf) {
+          res = v;
+        } else if (use_count[v.v] <= 1) {
+          const ValueId nt =
+              pt.valid() ? pt
+                         : insert_op_in(r0, y0_oi, [&] { return b.constant(0.0); });
+          const ValueId nf =
+              pf.valid() ? pf
+                         : insert_op_in(r1, y1_oi, [&] { return b.constant(0.0); });
+          m.operands[m.op(y0_oi).first_in + (uint32_t)j] = nt;
+          m.operands[m.op(y1_oi).first_in + (uint32_t)j] = nf;
+          res = v;
+        }
+      }
+    } else if (op.kind == OpKind::For && op.n_regions == 1 &&
+               mode == AdditivePruneMode::DropIfDisjoint &&
+               m.type(v).size() == 1 && m.type(v).elem == Elem::F64 &&
+               use_count[v.v] <= 1) {
+      const int j = def_out[v.v];
+      const RegionId r_body = op.region_id(0);
+      const ValueId init = m.in(op, 2 + j);
+      const ValueId acc = m.region(r_body).args[(size_t)j + 1];
+      const OpId y_oi = m.region(r_body).ops.back();
+      const ValueId next = m.in(m.op(y_oi), j);
+      // Check if `next` is `acc +/- delta` with `acc` used only once.
+      const auto nit = def_op.find(next.v);
+      if (use_count[acc.v] == 1 && nit != def_op.end()) {
+        const Op nop = m.op(nit->second);
+        if (nop.kind == OpKind::Binary &&
+            ((BinaryOp)nop.sub == BinaryOp::Add ||
+             (BinaryOp)nop.sub == BinaryOp::Sub)) {
+          const bool is_sub = (BinaryOp)nop.sub == BinaryOp::Sub;
+          const ValueId n0 = m.in(nop, 0), n1 = m.in(nop, 1);
+          ValueId delta{};
+          if (n0 == acc)
+            delta = n1;
+          else if (!is_sub && n1 == acc)
+            delta = n0;
+          if (delta.valid()) {
+            const ValueId p_init =
+                prune(init, root_r, (vr == root_r) ? oi : before_op);
+            const ValueId p_delta = prune(delta, r_body, y_oi);
+            if (!p_init.valid() && !p_delta.valid()) {
+              res = ValueId{};
+            } else if (!p_delta.valid()) {
+              res = p_init;
+            } else {
+              if (p_init != init) {
+                const ValueId ni =
+                    p_init.valid()
+                        ? p_init
+                        : insert_op_in(root_r, (vr == root_r) ? oi : before_op,
+                                       [&] { return b.constant(0.0); });
+                m.operands[op.first_in + (uint32_t)(2 + j)] = ni;
+              }
+              if (p_delta != delta) {
+                const ValueId new_next = insert_op_in(r_body, y_oi, [&] {
+                  return b.binary(is_sub ? BinaryOp::Sub : BinaryOp::Add, acc,
+                                  p_delta);
+                });
+                m.operands[m.op(y_oi).first_in + (uint32_t)j] = new_next;
+              }
+              res = v;
+            }
+          }
+        }
+      }
+    } else if (is_drop(v)) {
+      res = ValueId{};
+    }
+
+    if (res == v && mode == AdditivePruneMode::DropIfTouches &&
+        (op.kind == OpKind::Select || op.kind == OpKind::If) &&
+        !cond_allows(m.in(op, 0))) {
+      res = ValueId{};
+    }
+
+    memo[mkey] = res;
+    return res;
+  };
+
+  (void)n_ops_init;
+  const ValueId final_res = prune(result, root_r, OpId{});
+
+  // Sweep ops in root_r[start_op..) that became dead after additive pruning
+  // (including pure math ops marked kTraitMayThrow such as log1m or
+  // mdivide_left_tri_low whose checks already ran). Never remove any op with
+  // kTraitSideEffect (Reject, FatalError, Print, TargetAdd, Rng).
+  std::function<bool(OpId)> has_side_effect = [&](OpId oi) -> bool {
+    const Op op = m.op(oi);
+    if ((op_traits(op.kind).traits & kTraitSideEffect) != 0) return true;
+    for (int k = 0; k < op.n_regions; ++k) {
+      for (OpId sub : m.region(op.region_id(k)).ops) {
+        if (has_side_effect(sub)) return true;
+      }
+    }
+    return false;
+  };
+  std::set<uint32_t> live;
+  if (final_res.valid()) live.insert(final_res.v);
+  std::function<void(OpId)> mark_inputs = [&](OpId oi) {
+    const Op op = m.op(oi);
+    for (int k = 0; k < op.n_in; ++k) live.insert(m.in(op, k).v);
+    for (int k = 0; k < op.n_regions; ++k) {
+      for (OpId sub : m.region(op.region_id(k)).ops) mark_inputs(sub);
+    }
+  };
+  auto& rops = m.region(root_r).ops;
+  std::vector<uint8_t> keep_op(rops.size() - start_op, 0);
+  for (size_t i = rops.size(); i > start_op; --i) {
+    const OpId oi = rops[i - 1];
+    const Op op = m.op(oi);
+    bool needed = has_side_effect(oi);
+    for (int j = 0; !needed && j < op.n_out; ++j) {
+      if (live.count(m.out(op, j).v)) needed = true;
+    }
+    if (needed) {
+      keep_op[i - 1 - start_op] = 1;
+      mark_inputs(oi);
+    }
+  }
+  size_t w = start_op;
+  for (size_t i = start_op; i < rops.size(); ++i) {
+    if (keep_op[i - start_op]) rops[w++] = rops[i];
+  }
+  rops.resize(w);
+
+  return final_res;
+}
+
+}  // namespace
+
 std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
                                         const mir::FunDef& f,
                                         bool elementwise) {
@@ -6527,9 +7018,32 @@ std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
     }
   } scope(*this, std::move(context), f.name);
   pending_formal_exprs_.clear();
+  const size_t start_op = m_.region(b_.current_region()).ops.size();
   std::optional<Val> out = custom_vjp_call(f, args, vars, propto);
   if (!out) out = function_body(f, args, vars, propto);
   if (!out) refuse(f.name + " returned no value");
+  if (propto && !shape && out->scalar() && !out->is_int) {
+    if (out->known) {
+      if (!out->kv.empty() && std::isfinite(out->kv[0])) {
+        *out = known_scalar(0.0, false);
+      }
+    } else if (out->v.valid()) {
+      std::vector<std::pair<ValueId, uint32_t>> seed_deps;
+      uint32_t active_mask = 0u;
+      for (size_t k = 0; k < args.size() && k < 32; ++k) {
+        if (args[k].v.valid()) seed_deps.push_back({args[k].v, 1u << k});
+        if (vars[k]) active_mask |= 1u << k;
+      }
+      const ValueId pruned = prune_additive_terms(
+          m_, b_, start_op, out->v, seed_deps, active_mask,
+          AdditivePruneMode::DropIfDisjoint);
+      if (!pruned.valid()) {
+        *out = known_scalar(0.0, false);
+      } else {
+        out->v = pruned;
+      }
+    }
+  }
   if (!shape) return *out;
   Val r = *shape;
   r.v = out->v;
@@ -6549,9 +7063,6 @@ ValueId Lowerer::stdlib_part(const mir::FunDef& f, const StdlibPartCall& call) {
     context.idx.is_int = true;
     context.idx.v = call.idx;
   }
-  context.gates = call.gates;
-  context.keep = call.keep;
-  context.formals = &f.arg_names;
   std::vector<Val> args;
   std::vector<bool> vars;
   for (size_t k = 0; k < call.args.size(); ++k) {
@@ -6573,41 +7084,43 @@ ValueId Lowerer::stdlib_part(const mir::FunDef& f, const StdlibPartCall& call) {
   ++stdlib_depth_;
   stdlib_context_.push_back(std::move(context));
   pending_formal_exprs_.clear();
+  const size_t start_op = m_.region(b_.current_region()).ops.size();
   const std::optional<Val> out = function_body(f, args, vars, call.propto);
   stdlib_context_.pop_back();
   --stdlib_depth_;
   if (f.results.empty()) return ValueId{};
   if (!out) refuse(f.name + " returned no value");
-  return materialize(*out);
+  ValueId res = materialize(*out);
+  if ((call.propto || call.split_mode != 0) && m_.type(res).size() == 1 &&
+      m_.type(res).elem == Elem::F64) {
+    std::vector<std::pair<ValueId, uint32_t>> seed_deps;
+    for (size_t k = 0; k < args.size() && k < 32; ++k) {
+      if (args[k].v.valid()) seed_deps.push_back({args[k].v, 1u << k});
+      if (call.args[k].valid()) seed_deps.push_back({call.args[k], 1u << k});
+    }
+    if (call.propto) {
+      res = prune_additive_terms(m_, b_, start_op, res, seed_deps,
+                                 call.autodiff,
+                                 AdditivePruneMode::DropIfDisjoint);
+      if (!res.valid()) return b_.constant(0.0);
+    }
+    if (call.split_mode != 0) {
+      const uint32_t all_bits = (1u << args.size()) - 1u;
+      const uint32_t vec_mask = all_bits & ~call.split_scalars;
+      const AdditivePruneMode smode =
+          call.split_mode == 1 ? AdditivePruneMode::DropIfTouches
+                               : AdditivePruneMode::DropIfDisjoint;
+      res = prune_additive_terms(m_, b_, start_op, res, seed_deps, vec_mask,
+                                 smode);
+      if (!res.valid()) return b_.constant(0.0);
+    }
+  }
+  return res;
 }
 
 Val Lowerer::stdlib_intrinsic_call(const mir::Expr& e) {
   const StdlibContext* context =
       stdlib_context_.empty() ? nullptr : &stdlib_context_.back();
-  if (e.name == "include_summand" && context && context->gates) {
-    uint32_t mask = 0;
-    for (const mir::Expr& a : e.args) {
-      const auto at =
-          std::find(context->formals->begin(), context->formals->end(), a.name);
-      if (a.kind != mir::Expr::Var || at == context->formals->end())
-        refuse("include_summand of an expression that is not an argument");
-      mask |= 1u << (at - context->formals->begin());
-    }
-    const auto g =
-        std::find(context->gates->begin(), context->gates->end(), mask);
-    if (g == context->gates->end())
-      refuse("include_summand of arguments that no term names");
-    return known_scalar((context->keep >> (g - context->gates->begin())) & 1u,
-                        true);
-  }
-  if (e.name == "include_summand") {
-    // Stan Math's include_summand<propto, T...>: without propto, or when
-    // any of the arguments is autodiff. Known now, so the branch that it
-    // guards is lowered only where it runs.
-    bool keep = !frame().propto;
-    for (const mir::Expr& a : e.args) keep = keep || autodiff(a);
-    return known_scalar(keep ? 1 : 0, true);
-  }
   if (e.name == "any_empty")
     return known_scalar(context && context->any_empty ? 1 : 0, true);
   if (e.name == "stanli_idx")

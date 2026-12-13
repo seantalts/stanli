@@ -30,17 +30,13 @@ real multi_gp_lpdf(matrix y, matrix Sigma, vector w) {
   if (rows(y) == 0) return 0;
   real lp = 0;
   // -0.9189... is Stan Math's NEG_LOG_SQRT_TWO_PI.
-  if (include_summand()) lp += -0.91893853320467274178 * (rows(y) * cols(y));
-  if (include_summand(y, w, Sigma)) {
-    matrix[rows(Sigma), cols(Sigma)] L
-        = cholesky_decompose(symmetric_part(Sigma));
-    if (include_summand(Sigma))
-      lp -= 0.5 * log_determinant_chol(L) * rows(y);
-    if (include_summand(w)) lp += (0.5 * cols(y)) * sum(log(w));
-    // trace_gen_inv_quad_form_ldlt(w, Sigma, y'): the sum over the rows y_i
-    // of w_i y_i Sigma^-1 y_i', the squared norms of the columns of L \ y'.
-    if (include_summand(y, w, Sigma))
-      lp -= 0.5 * dot_product(w, columns_dot_self(mdivide_left_tri_low(L, y')));
-  }
+  lp += -0.91893853320467274178 * (rows(y) * cols(y));
+  matrix[rows(Sigma), cols(Sigma)] L
+      = cholesky_decompose(symmetric_part(Sigma));
+  lp -= 0.5 * log_determinant_chol(L) * rows(y);
+  lp += (0.5 * cols(y)) * sum(log(w));
+  // trace_gen_inv_quad_form_ldlt(w, Sigma, y'): the sum over the rows y_i
+  // of w_i y_i Sigma^-1 y_i', the squared norms of the columns of L \ y'.
+  lp -= 0.5 * dot_product(w, columns_dot_self(mdivide_left_tri_low(L, y')));
   return lp;
 }

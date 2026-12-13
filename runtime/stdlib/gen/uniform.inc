@@ -8,9 +8,6 @@ struct uniform_lpdf_family {
   // autodiff.
   static constexpr StdlibDensity::Order kChecksOrder = StdlibDensity::Order::First;
   static constexpr unsigned kProptoArgs = 0x7u;
-  static constexpr int kTerms = 1;
-  // The arguments that each term's include_summand names.
-  static constexpr unsigned kTermArgs[1] = {0x6};
   static constexpr int kChecks = 4;
   // The arguments that each check reads, and the one it names.
   static constexpr unsigned kCheckArgs[4] = {0x1, 0x2, 0x4, 0x6};
@@ -229,7 +226,7 @@ struct uniform_lpdf_family {
     }
     return any != 0;
   }
-  // uniform_element_1
+  // uniform_element_2
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -289,14 +286,28 @@ struct uniform_lpdf_family {
   static constexpr unsigned kNone = 65535;
   static unsigned base_variant(unsigned keep) {
     switch (keep) {
-      case 1u:
+      case 2u:
+        return 0u;
+      case 3u:
+        return 0u;
+      case 4u:
+        return 0u;
+      case 5u:
+        return 0u;
+      case 6u:
+        return 0u;
+      case 7u:
+        return 0u;
+      case 8u:
         return 0u;
     }
     return kNone;
   }
   static unsigned variant(unsigned keep, unsigned scalars) {
+    unsigned bv = base_variant(keep);
+    if (bv == kNone) return kNone;
     (void)scalars;
-    return base_variant(keep);
+    return bv;
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

@@ -18,35 +18,33 @@ real lkj_cov_lpdf(matrix y, vector mu, vector sigma, real eta) {
   check_finite_rows("lkj_cov_lpdf", "Covariance matrix", y);
   int K = rows(y);
   real lp = 0;
+  int any_zero = 0;
   vector[K] sds = sqrt(diagonal(y));
   for (k in 1:K) {
     check_nonnegative("lognormal_lpdf", "Random variable", sds[k]);
     check_positive_finite("lognormal_lpdf", "Scale parameter", sigma[k]);
-    if (include_summand(y, mu, sigma)) {
-      if (sds[k] == 0) {
-        lp += negative_infinity();
-      } else {
-        real log_sd = log(sds[k]);
-        lp += -0.918938533204672741780329736405617639
-              - 0.5 * square((log_sd - mu[k]) / sigma[k]);
-        if (include_summand(sigma)) lp -= log(sigma[k]);
-        if (include_summand(y)) lp -= log_sd;
-      }
+    if (sds[k] == 0) {
+      any_zero = 1;
+    } else {
+      real log_sd = log(sds[k]);
+      lp += -0.918938533204672741780329736405617639
+            - 0.5 * square((log_sd - mu[k]) / sigma[k])
+            - log(sigma[k]) - log_sd;
     }
   }
   // With a data eta equal to 1, Stan Math passes y itself to lkj_corr_lpdf,
   // which rejects a covariance matrix whose diagonal is not all 1. That
   // check passes only when sds are all 1, so R below equals y and the rest
-  // is unchanged. Under propto, include_summand(eta) tells a data eta from
-  // an autodiff one. Without propto nothing does, so an autodiff eta of
-  // exactly 1 also gets the check, where Stan Math rescales y instead.
-  if (eta == 1.0 && (include_summand() || !include_summand(eta)))
+  // is unchanged. Without a Stan-level data-vs-autodiff predicate, an
+  // autodiff eta of exactly 1 also gets the check, where Stan Math rescales
+  // y instead.
+  if (eta == 1.0)
     check_corr_matrix("lkj_corr_lpdf", "Correlation matrix", y);
   matrix[K, K] R = quad_form_diag(y, inv(sds));
   check_corr_matrix("lkj_corr_lpdf", "Correlation matrix", R);
+  if (any_zero) return negative_infinity();
   if (K == 0) return lp;
-  if (include_summand(eta)) lp += lkj_constant(eta, K);
-  if (include_summand(y, eta))
-    lp += (eta - 1.0) * log_determinant_chol(cholesky_decompose(R));
+  lp += lkj_constant(eta, K);
+  lp += (eta - 1.0) * log_determinant_chol(cholesky_decompose(R));
   return lp;
 }

@@ -6,42 +6,19 @@ real neg_binomial_2_log_lpmf(int y, real eta, real phi) {
   check_finite("neg_binomial_2_log_lpmf", "Log location parameter", eta);
   check_positive_finite("neg_binomial_2_log_lpmf", "Precision parameter", phi);
   if (any_empty()) return 0;
-  if (!include_summand(eta, phi)) return 0;
-  real lp = 0;
-  if (include_summand(phi)) {
-    real zero = 0.0;
-    real one = 1.0;
-    real y_safe = y == zero ? one : y;
-    real lb = -lbeta(phi, y_safe + one) - log(y_safe + phi);
-    lp += y == zero ? zero : lb;
-  }
-  if (include_summand(eta, phi)) {
-    // eta too: one form of the two terms.
-    if (include_summand(eta)) {
-      // Combined cancellation-free form of t2 + t3: avoids +y*eta - y*eta
-      // cancellation in both value and d/deta when eta >= log(phi).
-      real log_phi = log(phi);
-      real d = eta - log_phi;
-      real neg_d = -d;
-      real neg_abs_d = d < 0.0 ? d : neg_d;
-      real l1pe = log1p(exp(neg_abs_d));
-      real log_mu_term = (d < 0.0 ? d : 0.0) - l1pe;
-      real log_phi_term = (d < 0.0 ? 0.0 : neg_d) - l1pe;
-      real y_term = y * log_mu_term;
-      lp += (y == 0.0 ? 0.0 : y_term) + phi * log_phi_term;
-    } else   {
-      // Let d = eta - log(phi). Both log_sum_exp(eta, log(phi)) and
-      // log(phi) - log_sum_exp(eta, log(phi)) share one exp(-|d|) and log1p.
-      real log_phi = log(phi);
-      real d = eta - log_phi;
-      real neg_d = -d;
-      real neg_abs_d = d < 0.0 ? d : neg_d;
-      real l1pe = log1p(exp(neg_abs_d));
-      real log_mp = (d < 0.0 ? log_phi : eta) + l1pe;
-      real log_phi_term = (d < 0.0 ? 0.0 : neg_d) - l1pe;
-      real y_mp = y * log_mp;
-      lp += phi * log_phi_term - (y == 0.0 ? 0.0 : y_mp);
-    }
-  }
-  return lp;
+  real zero = 0.0;
+  real one = 1.0;
+  real y_safe = y == zero ? one : y;
+  real lb = -lbeta(phi, y_safe + one) - log(y_safe + phi);
+  // Combined cancellation-free form: avoids +y*eta - y*eta cancellation in
+  // both value and d/deta when eta >= log(phi).
+  real log_phi = log(phi);
+  real d = eta - log_phi;
+  real neg_d = -d;
+  real neg_abs_d = d < 0.0 ? d : neg_d;
+  real l1pe = log1p(exp(neg_abs_d));
+  real log_mu_term = (d < 0.0 ? d : 0.0) - l1pe;
+  real log_phi_term = (d < 0.0 ? 0.0 : neg_d) - l1pe;
+  real y_term = y * log_mu_term;
+  return (y == zero ? zero : lb) + (y == 0.0 ? 0.0 : y_term) + phi * log_phi_term;
 }

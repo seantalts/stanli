@@ -4,15 +4,12 @@ real poisson_log_lpmf(int y, real alpha) {
   check_greater_or_equal_zero_int("poisson_log_lpmf", "Random variable", y);
   check_not_nan("poisson_log_lpmf", "Log rate parameter", alpha);
   if (any_empty()) return 0;
-  if (!include_summand(alpha)) return 0;
   if (alpha == positive_infinity() || (alpha == negative_infinity() && y != 0.0))
     return negative_infinity();
   real lp = 0;
-  if (include_summand(alpha)) {
-    real a_safe = y == 0.0 ? 0.0 : alpha;
-    real prod = y * a_safe;
-    lp += (y == 0.0 ? 0.0 : prod) - exp(alpha);
-  }
-  if (include_summand()) lp += -lgamma(y + 1.0);
+  real a_safe = y == 0.0 ? 0.0 : alpha;
+  real prod = y * a_safe;
+  lp += (y == 0.0 ? 0.0 : prod) - exp(alpha);
+  lp += -lgamma(y + 1.0);
   return lp;
 }

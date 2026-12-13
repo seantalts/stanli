@@ -8,10 +8,9 @@ real lkj_corr_lpdf(matrix y, real eta) {
   int k = rows(y);
   if (k == 0) return 0;
   real lp = 0;
-  if (include_summand(eta)) lp += lkj_constant(eta, k);
+  lp += lkj_constant(eta, k);
   // Stan Math leaves this out when eta is data and 1, where it is zero:
   // the log determinant of a matrix that passed the check is finite.
-  if (include_summand(y, eta))
-    lp += (eta - 1.0) * log_determinant_chol(cholesky_decompose(y));
+  lp += (eta - 1.0) * log_determinant_chol(cholesky_decompose(y));
   return lp;
 }

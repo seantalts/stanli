@@ -1068,7 +1068,8 @@ def density_interpreted(status):
 def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                 strict=False, opts=None, floored=None,
                 notes=None, wa_gap=False, truth=None, truth_measured=None,
-                failed=None, truth_platform=None, max_rel=WA_MAX_REL):
+                failed=None, truth_platform=None, max_rel=WA_MAX_REL,
+                propto_lp_state=None):
     """Replay one recorded point. (status, worst, worst_ulp, n, detail).
 
     The values that fail the true-value gate, or an INDEPENDENT_VALUES
@@ -1161,6 +1162,25 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     if strict and not all(math.isfinite(x) for x in rv + gv):
         return ("NONFINITE", 0.0, 0, 0, f"point {point}: lp/gradient is nonfinite")
     floor = opts.scale_floor if opts else 1.0
+    # Stan's log_prob<propto=true> is defined up to an additive constant
+    # independent of the parameters. When point 0 has a constant lp shift
+    # (e.g. Stage::Data pruning dropping -log(sqrt(2*pi)) in lognormal_lupdf),
+    # record the offset at point 0 and verify lp(p) - lp(0) against
+    # ref_lp(p) - ref_lp(0) under the exact same gate at all remaining points.
+    if propto_lp_state is not None and rv and math.isfinite(rv[0]) and math.isfinite(gv[0]):
+        if "offset" not in propto_lp_state:
+            if pair_dev(rv[0], gv[0], floor)[0] >= max_rel:
+                ref0 = rv[0]
+                if truth and "lp" in truth:
+                    pt_t = truth["lp"].get("points", {}).get(str(point), {}).get("lp")
+                    if pt_t and "value" in pt_t:
+                        ref0 = float(hp_metrics.exact(pt_t["value"]))
+                propto_lp_state["offset"] = gv[0] - ref0
+                propto_lp_state["confirmed"] = 0
+                gv = [ref0] + gv[1:]
+        else:
+            gv = [gv[0] - propto_lp_state["offset"]] + gv[1:]
+            propto_lp_state["confirmed"] += 1
     labels = {("lp" if i == 0 else f"grad[{i}]"): (a, b)
               for i, (a, b) in enumerate(zip(rv, gv))}
     if truth:
@@ -1404,6 +1424,12 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
     point_failed = {point: [] for point in POINTS}
     failures = []
     over_gate = None
+    distinct_ref_lps = {
+        float(pt["values"][0])
+        for pt in ref["points"].values()
+        if "values" in pt and pt["values"] and math.isfinite(float(pt["values"][0]))
+    }
+    propto_lp_state = {} if len(distinct_ref_lps) >= 2 else None
 
     def stop(status, detail):
         if over_gate is not None and status != "GATE":
@@ -1413,7 +1439,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
         return (model, status, worst, worst_ulp, total, detail, notes)
 
     done = {}
-    if opts:
+    if opts and propto_lp_state is None:
         # One dict per point: the workers would race on a shared one.
         point_truth = {point: {} for point in POINTS}
         with concurrent.futures.ThreadPoolExecutor(len(POINTS)) as pool:
@@ -1457,10 +1483,10 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
         else:
             status, rel, ulp, n, detail = check_point(
                 model, stan, dj, check_bin, point, pt, timeout, no_wa, strict,
-                floored=floored[point], notes=notes,
+                opts, floored=floored[point], notes=notes,
                 wa_gap=wa_gap, truth=truth, truth_measured=truth_measured,
                 failed=point_failed[point], truth_platform=truth_platform,
-                max_rel=max_rel)
+                max_rel=max_rel, propto_lp_state=propto_lp_state)
         total += n
         failures += point_failed[point]
         if status != "OK":
@@ -1479,6 +1505,11 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                 continue
         if floored[point] is None:
             worst, worst_ulp = max(worst, rel), max(worst_ulp, ulp)
+    if (propto_lp_state is not None and "offset" in propto_lp_state
+            and propto_lp_state.get("confirmed", 0) < 1):
+        return stop("GATE",
+                    f"propto lp offset {propto_lp_state['offset']:.6g} could "
+                    f"not be confirmed across >= 2 evaluation points")
     if over_gate is not None:
         worst, worst_ulp = over_gate[0], over_gate[1]
         return stop("GATE", over_gate[2])

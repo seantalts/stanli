@@ -8,9 +8,6 @@ struct gumbel_lpdf_family {
   // autodiff.
   static constexpr StdlibDensity::Order kChecksOrder = StdlibDensity::Order::First;
   static constexpr unsigned kProptoArgs = 0x7u;
-  static constexpr int kTerms = 2;
-  // The arguments that each term's include_summand names.
-  static constexpr unsigned kTermArgs[2] = {0x4, 0x7};
   static constexpr int kChecks = 3;
   // The arguments that each check reads, and the one it names.
   static constexpr unsigned kCheckArgs[3] = {0x1, 0x2, 0x4};
@@ -163,37 +160,37 @@ struct gumbel_lpdf_family {
   }
   static double support(const double*) { return 0.0; }
   static bool outside_support_block(const double* const*, int) { return false; }
-  // gumbel_element_2
+  // gumbel_element_1
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
                                                  double* g, unsigned act) {
     (void)pre;
     (void)act;
-    const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
-    const double v8 = ir::binary_value_of<(ir::BinaryOp)3>(v7, x[2]);
-    const double v9 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8);
-    const double v11 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v9);
-    const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(v9, v11);
+    const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
+    const double v10 = ir::binary_value_of<(ir::BinaryOp)3>(v9, x[2]);
+    const double v11 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10);
+    const double v13 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v11);
+    const double v14 = ir::binary_value_of<(ir::BinaryOp)1>(v11, v13);
     if constexpr (kGrad) {
-      double a12 = 0.0;
-      a12 += 1.0;
-      const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a12);
-      const double v15 = ir::binary_value_of<(ir::BinaryOp)2>(v14, v11);
-      const double v16 = ir::binary_value_of<(ir::BinaryOp)0>(a12, v15);
-      const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16);
-      const double v18 = ir::binary_value_of<(ir::BinaryOp)3>(v17, x[2]);
-      const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8);
-      const double v21 = (v8 == 0x0.0p+0) ? 1.0 : 0.0;
-      const double v22 = (v21 != 0.0) ? v17 : v18;
-      const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(v19, v22);
-      const double v24 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v18);
-      g[2] += v23;
-      g[1] += v24;
-      g[0] += v18;
+      double a14 = 0.0;
+      a14 += 1.0;
+      const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a14);
+      const double v18 = ir::binary_value_of<(ir::BinaryOp)2>(v17, v13);
+      const double v19 = ir::binary_value_of<(ir::BinaryOp)0>(a14, v18);
+      const double v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19);
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)3>(v20, x[2]);
+      const double v22 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10);
+      const double v24 = (v10 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v25 = (v24 != 0.0) ? v20 : v21;
+      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v22, v25);
+      const double v27 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v21);
+      g[2] += v26;
+      g[1] += v27;
+      g[0] += v21;
     } else {
       (void)g;
     }
-    return v12;
+    return v14;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -202,45 +199,45 @@ struct gumbel_lpdf_family {
     (void)pre;
     (void)gb;
     (void)act;
-    alignas(64) double v8[kB];
-    alignas(64) double v9[kB];
+    alignas(64) double v10[kB];
     alignas(64) double v11[kB];
+    alignas(64) double v13[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v7 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
-      v8[i] = ir::binary_value_of<(ir::BinaryOp)3>(v7, xb[2][i]);
-      v9[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8[i]);
+      const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
+      v10[i] = ir::binary_value_of<(ir::BinaryOp)3>(v9, xb[2][i]);
+      v11[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10[i]);
     }
-    block_exp(v9, v11, nb);
+    block_exp(v11, v13, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(v9[i], v11[i]);
-      lpb[i] = v12;
+      const double v14 = ir::binary_value_of<(ir::BinaryOp)1>(v11[i], v13[i]);
+      lpb[i] = v14;
     }
     if constexpr (kGrad) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         double g[kArgs] = {};
-        double a12 = 0.0;
-        a12 += 1.0;
-        const double v14 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a12);
-        const double v15 = ir::binary_value_of<(ir::BinaryOp)2>(v14, v11[i]);
-        const double v16 = ir::binary_value_of<(ir::BinaryOp)0>(a12, v15);
-        const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16);
-        const double v18 = ir::binary_value_of<(ir::BinaryOp)3>(v17, xb[2][i]);
-        const double v19 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v8[i]);
-        const double v21 = (v8[i] == 0x0.0p+0) ? 1.0 : 0.0;
-        const double v22 = (v21 != 0.0) ? v17 : v18;
-        const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(v19, v22);
-        const double v24 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v18);
-        g[2] += v23;
-        g[1] += v24;
-        g[0] += v18;
+        double a14 = 0.0;
+        a14 += 1.0;
+        const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a14);
+        const double v18 = ir::binary_value_of<(ir::BinaryOp)2>(v17, v13[i]);
+        const double v19 = ir::binary_value_of<(ir::BinaryOp)0>(a14, v18);
+        const double v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19);
+        const double v21 = ir::binary_value_of<(ir::BinaryOp)3>(v20, xb[2][i]);
+        const double v22 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v10[i]);
+        const double v24 = (v10[i] == 0x0.0p+0) ? 1.0 : 0.0;
+        const double v25 = (v24 != 0.0) ? v20 : v21;
+        const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(v22, v25);
+        const double v27 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v21);
+        g[2] += v26;
+        g[1] += v27;
+        g[0] += v21;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }
   }
-  // gumbel_element_3
+  // gumbel_element_4
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -335,16 +332,30 @@ struct gumbel_lpdf_family {
   static constexpr unsigned kNone = 65535;
   static unsigned base_variant(unsigned keep) {
     switch (keep) {
+      case 1u:
+        return 0u;
       case 2u:
         return 0u;
       case 3u:
+        return 0u;
+      case 4u:
+        return 1u;
+      case 5u:
+        return 1u;
+      case 6u:
+        return 1u;
+      case 7u:
+        return 1u;
+      case 8u:
         return 1u;
     }
     return kNone;
   }
   static unsigned variant(unsigned keep, unsigned scalars) {
+    unsigned bv = base_variant(keep);
+    if (bv == kNone) return kNone;
     (void)scalars;
-    return base_variant(keep);
+    return bv;
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

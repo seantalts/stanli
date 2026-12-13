@@ -15,11 +15,9 @@ real multi_gp_cholesky_lpdf(matrix y, matrix L, vector w) {
   check_positive_finite_vector("multi_gp_cholesky_lpdf", "Kernel scales", w);
   if (rows(y) == 0) return 0;
   real lp = 0;
-  if (include_summand())
-    lp += -0.91893853320467274178 * (rows(y) * cols(y));
-  if (include_summand(L)) lp += -sum(log(diagonal(L))) * rows(y);
-  if (include_summand(w)) lp += 0.5 * cols(y) * sum(log(w));
-  if (include_summand(y, L, w))
-    lp += -0.5 * dot_product(w, columns_dot_self(mdivide_left_tri_low(L, y')));
+  lp += -0.91893853320467274178 * (rows(y) * cols(y));
+  lp += -sum(log(diagonal(L))) * rows(y);
+  lp += 0.5 * cols(y) * sum(log(w));
+  lp += -0.5 * dot_product(w, columns_dot_self(mdivide_left_tri_low(L, y')));
   return lp;
 }

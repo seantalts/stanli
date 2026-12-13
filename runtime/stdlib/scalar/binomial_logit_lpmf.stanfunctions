@@ -6,16 +6,13 @@ real binomial_logit_lpmf(int n, int N, real alpha) {
                               N);
   check_finite("binomial_logit_lpmf", "Probability parameter", alpha);
   if (any_empty()) return 0;
-  if (!include_summand(alpha)) return 0;
   real lp = 0;
-  if (include_summand()) lp += lchoose(N, n);
-  if (include_summand(alpha)) {
-    real neg_alpha = -alpha;
-    real neg_abs = alpha < 0.0 ? alpha : neg_alpha;
-    real l1pe = log1p(exp(neg_abs));
-    real n_minus_N = n - N;
-    real coef = alpha < 0.0 ? n : n_minus_N;
-    lp += coef * alpha - N * l1pe;
-  }
+  lp += lchoose(N, n);
+  real neg_alpha = -alpha;
+  real neg_abs = alpha < 0.0 ? alpha : neg_alpha;
+  real l1pe = log1p(exp(neg_abs));
+  real n_minus_N = n - N;
+  real coef = alpha < 0.0 ? n : n_minus_N;
+  lp += coef * alpha - N * l1pe;
   return lp;
 }

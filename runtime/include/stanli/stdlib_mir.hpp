@@ -7,7 +7,7 @@
 // (MirInterp::stdlib_call) inline a stdlib function where a model calls the
 // Stan function of the same name with arguments that one of its overloads
 // takes. runtime/stdlib/README.md says how the functions are written: their
-// intrinsics (include_summand, any_empty, stanli_idx, fixed6, ldlt_d), their
+// intrinsics (any_empty, stanli_idx, fixed6, ldlt_d), their
 // check helpers and @vjp.
 #ifndef STANLI_STDLIB_MIR_HPP
 #define STANLI_STDLIB_MIR_HPP
@@ -73,15 +73,11 @@ bool stdlib_intrinsic(std::string_view name);
 // The function's statements must come in this order, which the splitter in
 // stdlib_mir.cpp checks when it first decodes the density:
 //   1. Stan Math's argument checks (calls of the helpers in
-//      common/checks.stanfunctions), and the two returns of 0, for an empty
-//      argument (`if (any_empty()) return 0;`) and for a propto call with
-//      no autodiff argument (`if (!include_summand(...)) return 0;`), in
-//      the order in which Stan Math runs them;
+//      common/checks.stanfunctions) and optional `if (any_empty()) return 0;`
+//      in the order in which Stan Math runs them;
 //   2. support guards, `if (cond) return negative_infinity();`;
-//   3. the terms: `real lp = 0;`, then statements
-//      `if (include_summand(args...)) { ... lp += ...; }`, then
-//      `return lp;`. A _cdf, _lcdf or _lccdf takes no propto, so its
-//      terms are any statements that end in a return.
+//   3. the terms: any statements that end in a return. For propto calls,
+//      StanLIR automatically prunes top-level additive Stage::Data terms.
 struct StdlibDensity {
   const mir::FunDef* f = nullptr;
   // The functions that its parts' calls name (stdlib_functions).
@@ -108,7 +104,8 @@ struct StdlibDensity {
     int named = 0;
   };
   std::vector<Check> checks;
-  // The arguments of `if (!include_summand(...)) return 0;`.
+  // All real arguments (0 for _cdf/_lcdf/_lccdf): a propto call with none
+  // of these autodiff returns 0 without running support or terms.
   uint32_t propto_args = 0;
   // int(args): whether the element is outside the support, the guards'
   // conditions joined by ||. Null without a guard.
@@ -116,18 +113,6 @@ struct StdlibDensity {
   uint32_t support_args = 0;
   // real(args): the terms, with the statements before them.
   mir::FunDef terms;
-  // The distinct include_summand argument sets in the terms, in order of
-  // first appearance, as bits of the arguments, and with each the int
-  // arguments that its statements read. A call keeps include_summand(G)
-  // when it has no propto or an argument in G is autodiff. A _cdf, _lcdf or
-  // _lccdf has one set, every argument that the terms read.
-  std::vector<uint32_t> gates;
-  std::vector<uint32_t> gate_reads;
-  // Each top-level term statement, as bits of `gates`: the ones that it
-  // holds. A call's terms are a sum of these statements, so a statement
-  // whose arguments are all scalars can run once per call; one whose gates
-  // differ in what the call keeps runs whole or not at all.
-  std::vector<uint32_t> statements;
 };
 
 // Whether the stdlib defines a scalar density of this Stan name, answered

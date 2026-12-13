@@ -8,9 +8,6 @@ struct std_normal_lpdf_family {
   // autodiff.
   static constexpr StdlibDensity::Order kChecksOrder = StdlibDensity::Order::First;
   static constexpr unsigned kProptoArgs = 0x1u;
-  static constexpr int kTerms = 2;
-  // The arguments that each term's include_summand names.
-  static constexpr unsigned kTermArgs[2] = {0x0, 0x1};
   static constexpr int kChecks = 1;
   // The arguments that each check reads, and the one it names.
   static constexpr unsigned kCheckArgs[1] = {0x1};
@@ -77,7 +74,7 @@ struct std_normal_lpdf_family {
   }
   static double support(const double*) { return 0.0; }
   static bool outside_support_block(const double* const*, int) { return false; }
-  // std_normal_element_2
+  // std_normal_element_1
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -88,10 +85,10 @@ struct std_normal_lpdf_family {
     if constexpr (kGrad) {
       double a5 = 0.0;
       a5 += 1.0;
-      const double v7 = ir::binary_value_of<(ir::BinaryOp)2>(a5, -0x1.0000000000000p-1);
-      const double v9 = ir::binary_value_of<(ir::BinaryOp)2>(v7, 0x1.0000000000000p+1);
-      const double v10 = ir::binary_value_of<(ir::BinaryOp)2>(v9, x[0]);
-      g[0] += v10;
+      const double v9 = ir::binary_value_of<(ir::BinaryOp)2>(a5, -0x1.0000000000000p-1);
+      const double v11 = ir::binary_value_of<(ir::BinaryOp)2>(v9, 0x1.0000000000000p+1);
+      const double v12 = ir::binary_value_of<(ir::BinaryOp)2>(v11, x[0]);
+      g[0] += v12;
     } else {
       (void)g;
     }
@@ -115,7 +112,7 @@ struct std_normal_lpdf_family {
       }
     }
   }
-  // std_normal_element_3
+  // std_normal_element_2
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
                                                  double* g, unsigned act) {
@@ -157,16 +154,18 @@ struct std_normal_lpdf_family {
   static constexpr unsigned kNone = 65535;
   static unsigned base_variant(unsigned keep) {
     switch (keep) {
-      case 2u:
+      case 1u:
         return 0u;
-      case 3u:
+      case 2u:
         return 1u;
     }
     return kNone;
   }
   static unsigned variant(unsigned keep, unsigned scalars) {
+    unsigned bv = base_variant(keep);
+    if (bv == kNone) return kNone;
     (void)scalars;
-    return base_variant(keep);
+    return bv;
   }
   static unsigned call_variant(unsigned, unsigned) { return kNone; }
   template <bool kGrad>

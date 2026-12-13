@@ -23,18 +23,14 @@ real multi_student_t_lpdf(vector y, real nu, vector mu, matrix Sigma) {
   check_symmetric("multi_student_t", "Scale parameter", Sigma);
   check_ldlt_factor("multi_student_t", "LDLT_Factor of scale parameter", Sigma);
   real lp = 0;
-  if (include_summand(nu)) {
-    lp += lgamma(0.5 * (nu + K));
-    lp -= lgamma(0.5 * nu);
-    lp -= 0.5 * K * log(nu);
-  }
-  if (include_summand()) lp -= 0.5 * K * 1.14472988584940017414;
-  if (include_summand(y, nu, mu, Sigma)) {
-    matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
-    if (include_summand(Sigma)) lp -= 0.5 * log_determinant_chol(L);
-    vector[K] half = mdivide_left_tri_low(L, y - mu);
-    lp -= 0.5 * (nu + K) * log1p(dot_self(half) / nu);
-  }
+  lp += lgamma(0.5 * (nu + K));
+  lp -= lgamma(0.5 * nu);
+  lp -= 0.5 * K * log(nu);
+  lp -= 0.5 * K * 1.14472988584940017414;
+  matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+  lp -= 0.5 * log_determinant_chol(L);
+  vector[K] half = mdivide_left_tri_low(L, y - mu);
+  lp -= 0.5 * (nu + K) * log1p(dot_self(half) / nu);
   return lp;
 }
 
@@ -64,20 +60,16 @@ real multi_student_t_lpdf(array[] vector y, real nu, vector mu, matrix Sigma) {
   check_symmetric("multi_student_t", "Scale parameter", Sigma);
   check_ldlt_factor("multi_student_t", "LDLT_Factor of scale parameter", Sigma);
   real lp = 0;
-  if (include_summand(nu)) {
-    lp += lgamma(0.5 * (nu + K)) * N;
-    lp -= lgamma(0.5 * nu) * N;
-    lp -= 0.5 * K * log(nu) * N;
-  }
-  if (include_summand()) lp -= 0.5 * K * 1.14472988584940017414 * N;
-  if (include_summand(y, nu, mu, Sigma)) {
-    matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
-    if (include_summand(Sigma)) lp -= 0.5 * log_determinant_chol(L) * N;
-    matrix[K, N] diff;
-    for (i in 1:N) diff[, i] = y[i] - mu;
-    row_vector[N] q = columns_dot_self(mdivide_left_tri_low(L, diff));
-    lp -= 0.5 * (nu + K) * sum(log1p(q / nu));
-  }
+  lp += lgamma(0.5 * (nu + K)) * N;
+  lp -= lgamma(0.5 * nu) * N;
+  lp -= 0.5 * K * log(nu) * N;
+  lp -= 0.5 * K * 1.14472988584940017414 * N;
+  matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+  lp -= 0.5 * log_determinant_chol(L) * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y[i] - mu;
+  row_vector[N] q = columns_dot_self(mdivide_left_tri_low(L, diff));
+  lp -= 0.5 * (nu + K) * sum(log1p(q / nu));
   return lp;
 }
 
@@ -108,20 +100,16 @@ real multi_student_t_lpdf(vector y, real nu, array[] vector mu, matrix Sigma) {
   check_symmetric("multi_student_t", "Scale parameter", Sigma);
   check_ldlt_factor("multi_student_t", "LDLT_Factor of scale parameter", Sigma);
   real lp = 0;
-  if (include_summand(nu)) {
-    lp += lgamma(0.5 * (nu + K)) * N;
-    lp -= lgamma(0.5 * nu) * N;
-    lp -= 0.5 * K * log(nu) * N;
-  }
-  if (include_summand()) lp -= 0.5 * K * 1.14472988584940017414 * N;
-  if (include_summand(y, nu, mu, Sigma)) {
-    matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
-    if (include_summand(Sigma)) lp -= 0.5 * log_determinant_chol(L) * N;
-    matrix[K, N] diff;
-    for (i in 1:N) diff[, i] = y - mu[i];
-    row_vector[N] q = columns_dot_self(mdivide_left_tri_low(L, diff));
-    lp -= 0.5 * (nu + K) * sum(log1p(q / nu));
-  }
+  lp += lgamma(0.5 * (nu + K)) * N;
+  lp -= lgamma(0.5 * nu) * N;
+  lp -= 0.5 * K * log(nu) * N;
+  lp -= 0.5 * K * 1.14472988584940017414 * N;
+  matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+  lp -= 0.5 * log_determinant_chol(L) * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y - mu[i];
+  row_vector[N] q = columns_dot_self(mdivide_left_tri_low(L, diff));
+  lp -= 0.5 * (nu + K) * sum(log1p(q / nu));
   return lp;
 }
 
@@ -154,20 +142,16 @@ real multi_student_t_lpdf(array[] vector y, real nu, array[] vector mu,
   check_symmetric("multi_student_t", "Scale parameter", Sigma);
   check_ldlt_factor("multi_student_t", "LDLT_Factor of scale parameter", Sigma);
   real lp = 0;
-  if (include_summand(nu)) {
-    lp += lgamma(0.5 * (nu + K)) * N;
-    lp -= lgamma(0.5 * nu) * N;
-    lp -= 0.5 * K * log(nu) * N;
-  }
-  if (include_summand()) lp -= 0.5 * K * 1.14472988584940017414 * N;
-  if (include_summand(y, nu, mu, Sigma)) {
-    matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
-    if (include_summand(Sigma)) lp -= 0.5 * log_determinant_chol(L) * N;
-    matrix[K, N] diff;
-    for (i in 1:N) diff[, i] = y[i] - mu[i];
-    row_vector[N] q = columns_dot_self(mdivide_left_tri_low(L, diff));
-    lp -= 0.5 * (nu + K) * sum(log1p(q / nu));
-  }
+  lp += lgamma(0.5 * (nu + K)) * N;
+  lp -= lgamma(0.5 * nu) * N;
+  lp -= 0.5 * K * log(nu) * N;
+  lp -= 0.5 * K * 1.14472988584940017414 * N;
+  matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+  lp -= 0.5 * log_determinant_chol(L) * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y[i] - mu[i];
+  row_vector[N] q = columns_dot_self(mdivide_left_tri_low(L, diff));
+  lp -= 0.5 * (nu + K) * sum(log1p(q / nu));
   return lp;
 }
 

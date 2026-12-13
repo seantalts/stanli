@@ -3,14 +3,11 @@ real poisson_lpmf(int y, real lambda) {
   check_greater_or_equal_zero_int("poisson_lpmf", "Random variable", y);
   check_nonnegative("poisson_lpmf", "Rate parameter", lambda);
   if (any_empty()) return 0;
-  if (!include_summand(lambda)) return 0;
   if (is_inf(lambda) || (lambda == 0.0 && y != 0.0)) return negative_infinity();
   real lp = 0;
-  if (include_summand(lambda)) {
-    // Use lmultiply (scalar libm log) so large counts y ~ 1000 do not
-    // amplify packet block_log's 1-2 ULP error against -lgamma(y + 1).
-    lp += lmultiply(y, lambda) - lambda;
-  }
-  if (include_summand()) lp += -lgamma(y + 1.0);
+  // Use lmultiply (scalar libm log) so large counts y ~ 1000 do not
+  // amplify packet block_log's 1-2 ULP error against -lgamma(y + 1).
+  lp += lmultiply(y, lambda) - lambda;
+  lp += -lgamma(y + 1.0);
   return lp;
 }

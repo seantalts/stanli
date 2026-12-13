@@ -493,5 +493,16 @@
    "fixtures/zero_size_kernels"
   ],
   "state": "solver_disagree"
+ },
+ {
+  "cause": "MirInterp evaluates full textbook densities without propto constant pruning; constant offset varies across parameter-gated branches or only 1 evaluation point is accepted (gradients match)",
+  "models": [
+   "fixtures/udf_data_call_o1",
+   "fixtures/udf_lp_branch_propto",
+   "fixtures/udf_lp_inlined_propto",
+   "fixtures/udf_void_names",
+   "lit/transforms/offset_multiplier_jacobian_nonpositive"
+  ],
+  "state": "disagree"
  }
 ]

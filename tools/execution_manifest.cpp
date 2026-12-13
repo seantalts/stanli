@@ -774,11 +774,6 @@ int print_stdlib_table() {
       for (const stanli::StdlibDensity::Check& c : d->checks)
         std::printf("check %s args=%u named=%d\n", fn, c.args, c.named);
       if (d->support) std::printf("support %s args=%u\n", fn, d->support_args);
-      for (size_t g = 0; g < d->gates.size(); ++g)
-        std::printf("gate %s args=%u reads=%u\n", fn, d->gates[g],
-                    d->gate_reads[g]);
-      for (uint32_t st : d->statements)
-        std::printf("statement %s gates=%u\n", fn, st);
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
@@ -904,13 +899,28 @@ int print_stdlib_probe(int argc, char** argv) {
       std::fputs(pr.text().c_str(), stdout);
       return 0;
     }
-    if (kind == "element" && argc == 6) {
+    if (kind == "element" && (argc == 6 || argc == 7)) {
+      const unsigned mode = (unsigned)std::stoul(argv[4]);
       const unsigned scalars = (unsigned)std::stoul(argv[5]);
-      StdlibProbe pr(d, (1u << K) - 1u, scalars == 0);
-      pr.call.gates = &d.gates;
-      pr.call.keep = (uint32_t)std::stoul(argv[4]);
+      const std::string split = argc == 7 ? argv[6] : "";
+      const bool do_bcast = (split == "bcast") || (split.empty() && scalars != 0);
+      StdlibProbe pr(d, (1u << K) - 1u, !do_bcast);
+      const unsigned full_keep = 1u << K;
+      if (d.no_propto || mode == full_keep) {
+        pr.call.propto = false;
+      } else {
+        pr.call.propto = true;
+        pr.call.autodiff = mode;
+      }
+      if (split == "once") {
+        pr.call.split_mode = 1;
+        pr.call.split_scalars = scalars;
+      } else if (split == "loop" || split == "bcast") {
+        pr.call.split_mode = 2;
+        pr.call.split_scalars = scalars;
+      }
       pr.b.target_add(lower_stdlib_part(pr.b, pr.fn, d.terms, pr.call));
-      if (scalars == 0) {
+      if (!do_bcast) {
         std::fputs(pr.text().c_str(), stdout);
         return 0;
       }

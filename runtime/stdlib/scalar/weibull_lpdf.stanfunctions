@@ -4,35 +4,32 @@ real weibull_lpdf(real y, real alpha, real sigma) {
   check_positive_finite("weibull_lpdf", "Shape parameter", alpha);
   check_positive_finite("weibull_lpdf", "Scale parameter", sigma);
   if (any_empty()) return 0;
-  if (!include_summand(y, alpha, sigma)) return 0;
   if (y < 0) return negative_infinity();
   real lp = 0;
-  if (include_summand(alpha)) lp += log(alpha);
-  if (include_summand(y, alpha)) lp += (alpha - 1) * log(y);
-  if (include_summand(alpha, sigma)) lp += -alpha * log(sigma);
-  if (include_summand(y, alpha, sigma)) {
-    // (y / sigma)^alpha. The quotient z rounds, and the power multiplies
-    // that rounding by alpha. y - z sigma is exact in one fma, so
-    // c = alpha (y - z sigma) / y is alpha times z's relative error, and
-    // (z (1 + dz/z))^alpha = z^alpha (1 + c) to within a rounding while
-    // alpha is below about 1e8. Clamping c to [-0.5, 0.5] keeps (1 + c)
-    // positive and finite even if z overflows to +inf (making fma -inf),
-    // and multiplying p * (1 + c) keeps p = +inf with c = 0 at -inf rather
-    // than NaN. At y = 0 the remainder is 0 and fmax avoids dividing by 0.
-    real z = y / sigma;
-    real c = alpha * (fma(-z, sigma, y) / fmax(y, 4.9406564584124654e-324));
-    real p = pow(z, alpha);
-    // A positive y with z below DBL_MIN leaves z with few or no digits (or
-    // 0), which the power can raise to a large share of the density
-    // (alpha = 0.001); there p = exp(alpha (log y - log sigma)). The other
-    // arm's exponent is 0 and y = 0 reads log(1), so that neither arm
-    // overflows or divides 0 by 0 where it is not taken.
-    real z_sub = y > 0 ? z : 1.0;
-    real lz_all = log(y > 0 ? y : 1.0) - log(sigma);
-    real lz = z_sub < 2.2250738585072014e-308 ? lz_all : 0.0;
-    real p_sub = exp(alpha * lz);
-    real p_norm = p * (1.0 + fmin(fmax(c, -0.5), 0.5));
-    lp += -(z_sub < 2.2250738585072014e-308 ? p_sub : p_norm);
-  }
+  lp += log(alpha);
+  lp += (alpha - 1) * log(y);
+  lp += -alpha * log(sigma);
+  // (y / sigma)^alpha. The quotient z rounds, and the power multiplies
+  // that rounding by alpha. y - z sigma is exact in one fma, so
+  // c = alpha (y - z sigma) / y is alpha times z's relative error, and
+  // (z (1 + dz/z))^alpha = z^alpha (1 + c) to within a rounding while
+  // alpha is below about 1e8. Clamping c to [-0.5, 0.5] keeps (1 + c)
+  // positive and finite even if z overflows to +inf (making fma -inf),
+  // and multiplying p * (1 + c) keeps p = +inf with c = 0 at -inf rather
+  // than NaN. At y = 0 the remainder is 0 and fmax avoids dividing by 0.
+  real z = y / sigma;
+  real c = alpha * (fma(-z, sigma, y) / fmax(y, 4.9406564584124654e-324));
+  real p = pow(z, alpha);
+  // A positive y with z below DBL_MIN leaves z with few or no digits (or
+  // 0), which the power can raise to a large share of the density
+  // (alpha = 0.001); there p = exp(alpha (log y - log sigma)). The other
+  // arm's exponent is 0 and y = 0 reads log(1), so that neither arm
+  // overflows or divides 0 by 0 where it is not taken.
+  real z_sub = y > 0 ? z : 1.0;
+  real lz_all = log(y > 0 ? y : 1.0) - log(sigma);
+  real lz = z_sub < 2.2250738585072014e-308 ? lz_all : 0.0;
+  real p_sub = exp(alpha * lz);
+  real p_norm = p * (1.0 + fmin(fmax(c, -0.5), 0.5));
+  lp += -(z_sub < 2.2250738585072014e-308 ? p_sub : p_norm);
   return lp;
 }

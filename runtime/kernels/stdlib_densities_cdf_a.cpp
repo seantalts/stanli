@@ -52,7 +52,7 @@ void register_stdlib_cdf_a_kernels() {
 void stdlib_std_normal_lcdf(const double* x, int64_t n, double* val,
                             double* deriv) {
   using F = stdlib::std_normal_lcdf_family;
-  const unsigned v = F::variant(1u, 0u);
+  const unsigned v = F::variant(1u << F::kArgs, 0u);
   for (int64_t k = 0; k < n; ++k) {
     if (!deriv) {
       val[k] = F::element<false>(v, x + k, nullptr, nullptr, 1u);
