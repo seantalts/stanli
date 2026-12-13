@@ -786,7 +786,8 @@ class HpOracleFixes(unittest.TestCase):
             fake_load = lambda model, tmp, refs: (stan_path, None, ref)
 
             # Exercise accuracy.score_model
-            with mock.patch.object(accuracy, "load_case", side_effect=fake_load),                  mock.patch.object(accuracy, "run", side_effect=fake_run):
+            with mock.patch.object(accuracy, "load_case", side_effect=fake_load), \
+                 mock.patch.object(accuracy, "run", side_effect=fake_run):
                 scored = accuracy.score_model("m1", hp_dir, "check_bin", {}, td_path)
             self.assertIn("lp", scored)
 
@@ -794,7 +795,9 @@ class HpOracleFixes(unittest.TestCase):
             args = argparse.Namespace(
                 ledger=str(ledger_path), hp=str(hp_dir), check="check_bin", only=["m1"]
             )
-            with mock.patch.object(ledger_accuracy, "load_case", side_effect=fake_load),                  mock.patch.object(ledger_accuracy, "run", side_effect=fake_run),                  mock.patch.object(ledger_accuracy.v, "load_ulp_ledger",
+            with mock.patch.object(ledger_accuracy, "load_case", side_effect=fake_load), \
+                 mock.patch.object(ledger_accuracy, "run", side_effect=fake_run), \
+                 mock.patch.object(ledger_accuracy.v, "load_ulp_ledger",
                                    side_effect=lambda p: json.loads(pathlib.Path(p).read_text())):
                 ledger_accuracy.add_true_values(args, {}, td_path)
                 ledger_accuracy.write_true_values(args, {}, td_path)

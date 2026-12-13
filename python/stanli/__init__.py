@@ -74,6 +74,21 @@ _LAPLACE_WHITENING_ADVICE = (
     "against one fit with the default sampler. See docs/laplace-whitening.md.")
 
 
+_MIRRORS = {}
+
+
+def _register_mirror(c_type_name):
+    """Register a ctypes.Structure mirror and verify its ABI layout."""
+    def decorator(cls):
+        _MIRRORS[c_type_name] = cls
+        lib = globals().get("_lib")
+        if lib is not None:
+            _check_layouts(lib, {c_type_name: cls})
+        return cls
+    return decorator
+
+
+@_register_mirror("stanli_optimize_opts")
 class _OptimizeOpts(ctypes.Structure):
     """Mirrors stanli_optimize_opts in runtime/include/stanli/capi.h."""
     _fields_ = [
@@ -93,6 +108,7 @@ class _OptimizeOpts(ctypes.Structure):
     ]
 
 
+@_register_mirror("stanli_sample_opts")
 class _SampleOpts(ctypes.Structure):
     """Mirrors stanli_sample_opts in runtime/include/stanli/capi.h.
 
@@ -120,6 +136,7 @@ class _SampleOpts(ctypes.Structure):
     ]
 
 
+@_register_mirror("stanli_sample_report")
 class _SampleReport(ctypes.Structure):
     """Mirrors stanli_sample_report in runtime/include/stanli/capi.h."""
     _fields_ = [
@@ -136,6 +153,7 @@ _SampleProgressCallback = ctypes.CFUNCTYPE(
 _SamplePollCallback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
 
 
+@_register_mirror("stanli_metric_opts")
 class _MetricOpts(ctypes.Structure):
     """Mirrors stanli_metric_opts in runtime/include/stanli/capi.h."""
     _fields_ = [
@@ -152,6 +170,7 @@ class _MetricOpts(ctypes.Structure):
 _METRICS = ("unit_e", "diag_e", "dense_e")
 
 
+@_register_mirror("stanli_model_opts")
 class _ModelOpts(ctypes.Structure):
     """Mirrors stanli_model_opts in runtime/include/stanli/capi.h."""
     _fields_ = [("seed", ctypes.c_uint32),
@@ -170,13 +189,6 @@ class _FieldLayout(ctypes.Structure):
     _fields_ = [("type", ctypes.c_char_p), ("field", ctypes.c_char_p),
                 ("offset", ctypes.c_size_t), ("size", ctypes.c_size_t),
                 ("type_size", ctypes.c_size_t)]
-
-
-_MIRRORS = {"stanli_optimize_opts": _OptimizeOpts,
-            "stanli_sample_opts": _SampleOpts,
-            "stanli_sample_report": _SampleReport,
-            "stanli_metric_opts": _MetricOpts,
-            "stanli_model_opts": _ModelOpts}
 
 
 def _check_layouts(lib, mirrors=None):
@@ -261,6 +273,8 @@ def _load_lib():
     lib.stanli_n_reduce_sum_fallbacks.argtypes = [ctypes.c_void_p]
     lib.stanli_reduce_sum_fallback.restype = ctypes.c_char_p
     lib.stanli_reduce_sum_fallback.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+    lib.stanli_model_opts_init.restype = None
+    lib.stanli_model_opts_init.argtypes = [ctypes.POINTER(_ModelOpts)]
     lib.stanli_model_new_with_opts.restype = ctypes.c_void_p
     lib.stanli_model_new_with_opts.argtypes = [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_ModelOpts),
@@ -1234,7 +1248,8 @@ class Fit:
         if not isinstance(idx, np.ndarray):
             return _tuple_values(
                 idx, self._draws.reshape(-1, self._draws.shape[2]))
-        return self._draws[:, :, idx].reshape(-1, *dims)
+        return self._draws[:, :, idx].reshape(
+            self.n_chains * self.n_draws, *dims)
 
     def stan_variable(self, name):
         """One declared variable's draws, chains concatenated, as
@@ -1696,9 +1711,13 @@ class Model:
     def _construct(self, seed, threads_per_chain):
         mir, stan_code, data_json = self._source
         err = ctypes.create_string_buffer(8192)
-        opts = _ModelOpts(seed, threads_per_chain,
-                          int(self._allow_interpreter), 0,
-                          self._parallel_write_array, int(self._parallel_blas))
+        opts = _ModelOpts()
+        _lib.stanli_model_opts_init(ctypes.byref(opts))
+        opts.seed = seed
+        opts.threads_per_chain = threads_per_chain
+        opts.allow_interpreter = int(self._allow_interpreter)
+        opts.parallel_write_array = self._parallel_write_array
+        opts.parallel_blas = int(self._parallel_blas)
         with _native_output():
             if mir is not None:
                 m = _lib.stanli_model_new_with_opts(

@@ -4,13 +4,14 @@ from collections.abc import Mapping
 
 import numpy as np
 
-from . import _lib, _native_output, _resolve_program
+from . import _lib, _native_output, _register_mirror, _resolve_program
 
 
 _INT_MIN = np.iinfo(np.intc).min
 _INT_MAX = np.iinfo(np.intc).max
 
 
+@_register_mirror("stanli_function_argument")
 class _Argument(ctypes.Structure):
     """Mirrors stanli_function_argument in stanli/function.hpp."""
     _fields_ = [
