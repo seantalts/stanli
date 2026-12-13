@@ -2611,6 +2611,10 @@ class FuncEmitter {
           // cells or from -0.0 (an inactive side goes to a sink).
           LocalGuard oa0(this, kValF64), oa1(this, kValF64), ob0(this, kValF64),
               ob1(this, kValF64);
+          // Defensive guard: AD splits aliased in(0) == in(1) rules and
+          // plan_block_loop refuses distinct values sharing a cell, so
+          // aliased_cells is currently unreachable but preserves sequential
+          // (cell + da) + db semantics if reached.
           const bool aliased_cells = act_a && act_b && da.tile < 0 &&
                                      db.tile < 0 && da.cell == db.cell;
           const uint32_t oa[2] = {oa0, oa1}, ob[2] = {ob0, ob1};
@@ -3470,8 +3474,8 @@ class FuncEmitter {
             depth = 1;
           }
           emit_chunk_tree(shadow_tiles[k], cs);
-          emit_chunk_combine(tents[ti].s, tents[ti].e, sw.compensated, cs,
-                             depth);
+          emit_chunk_combine(tents[ti].s, tents[ti].e,
+                             sw.compensated && tents[ti].coff >= 0, cs, depth);
           if (depth) c.end();
         }
         if (!plan.target_adds.empty()) {

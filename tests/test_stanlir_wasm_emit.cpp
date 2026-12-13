@@ -785,6 +785,59 @@ void test_loop_carried_swap_and_compensated_rules() {
     const WasmValidation v = validate_wasm_binary(res.wasm_bytes, false);
     check(v.ok, "compensated BinaryRule/TernaryRule valid: " + v.error);
   }
+
+  // Compensated DotRule inside a reverse loop (outer parameter accumulated
+  // across loop trips via DotRun -> AD marks AdjMode::DotRule with
+  // kCompensated).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(4096), false, false);
+    const ValueId beta = b.param(Type::vec(4), true, true);
+    const ValueId lo = b.constant_i32(0);
+    const ValueId hi = b.constant_i32(1023);
+    const ValueId zero = b.constant_i32(0);
+    const ValueId stride = b.constant_i32(4);
+    b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+      const ValueId off = b.binary(BinaryOp::IMul, iv, stride);
+      const ValueId d =
+          b.emit1(OpKind::DotRun, 0, {x, off, beta, zero}, Type::scalar(), 4);
+      b.target_add(d);
+      return std::vector<ValueId>{};
+    });
+    b.set_results({});
+
+    compute_activity(m, fn);
+    const AdResult ad = build_reverse_ad(m, fn);
+    bool saw_compensated_dot = false;
+    std::function<void(RegionId)> scan = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const ir::Op& o = m.op(oi);
+        if (o.kind == OpKind::AdjAccum &&
+            static_cast<AdjMode>(o.sub) == AdjMode::DotRule &&
+            (o.flags & kCompensated) != 0) {
+          saw_compensated_dot = true;
+        }
+        for (uint16_t k = 0; k < o.n_regions; ++k) scan(o.region_id(k));
+      }
+    };
+    scan(m.functions[ad.bwd_fn].body);
+    check(saw_compensated_dot,
+          "reverse AD emits kCompensated DotRule for loop dot product");
+    layout_values(m);
+
+    WasmEmitOptions opt;
+    opt.emit_simd128 = false;
+    opt.fwd_fn = ad.fwd_fn;
+    opt.bwd_fn = ad.bwd_fn;
+    const WasmEmitResult res = emit_stanlir_wasm(m, opt);
+    check(res.ok, "compensated DotRule emit ok: " + res.reason);
+    check(res.scratch_doubles >= 4,
+          "compensated DotRule reserves scratch >= dot length");
+    const WasmValidation v = validate_wasm_binary(res.wasm_bytes, false);
+    check(v.ok, "compensated DotRule valid: " + v.error);
+  }
 }
 
 // ---------------------------------------------------------------------------

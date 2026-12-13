@@ -1773,6 +1773,13 @@ foreach(_shard RANGE ${_stdlib_matrix_last})
 endforeach()
 if(NOT EMSCRIPTEN)
   target_sources(test_stanlir_wasm_emit PRIVATE runtime/src/stanlir_wasm_emit.cpp)
+  if(MSVC)
+    set_source_files_properties(runtime/src/stanlir_wasm_emit.cpp
+      PROPERTIES COMPILE_OPTIONS "/we4062")
+  else()
+    set_source_files_properties(runtime/src/stanlir_wasm_emit.cpp
+      PROPERTIES COMPILE_OPTIONS "-Werror=switch")
+  endif()
 endif()
 stanli_embed_stanc(test_stanlir_wasm_emit)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,

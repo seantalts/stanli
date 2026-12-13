@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <mutex>
 #include <string>
@@ -793,9 +794,10 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
         which = 4;
       if (which >= 0) {
         if (!frame.module) frame.module = &m;
-        // Depth-indexed scratch stack so nested WASM runs (e.g. reduce_sum or
+        // Depth-indexed scratch stack (std::deque keeps element references
+        // stable across nested growth) so nested WASM runs (e.g. reduce_sum or
         // solver callbacks) never reallocate an outer frame's scratch buffer.
-        thread_local std::vector<std::vector<double> > scratch_stack;
+        thread_local std::deque<std::vector<double> > scratch_stack;
         thread_local size_t scratch_depth = 0;
         struct ScratchDepthGuard {
           size_t& depth;

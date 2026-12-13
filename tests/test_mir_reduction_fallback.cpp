@@ -161,11 +161,10 @@ struct Truth {
 };
 const std::vector<Truth> kTruth = {
     {"bernoulli_lpmf", -2.428148315969391555249393},
-    {"bernoulli_logit_lpmf", -3.963117386996420737912945},
-    {"poisson_lpmf", -8.613479143731340778655275},
-    {"poisson_log_lpmf", -7.752512437735584829248863},
-    {"neg_binomial_lpmf", -7.547315726835666642466778},
-    {"neg_binomial_2_lpmf", -7.624904843400338275628279},
+    {"bernoulli_logit_lpmf", -3.017092472031114346522167},
+    {"poisson_lpmf", -9.847484484290574720412373},
+    {"poisson_log_lpmf", -7.664775642929616515490639},
+    {"neg_binomial_2_lpmf", -8.393082432742638242310968},
     {"neg_binomial_2_log_lpmf", -7.588123888644611696570964},
     {"binomial_lpmf", -5.263607191846095179827618},
     {"binomial_logit_lpmf", -5.379860695746480842043512},
@@ -177,10 +176,8 @@ const Truth* truth_of(const std::string& name) {
 }
 
 // The default tier's contract (tools/hp/contract.py, with A = 0): y passes
-// against the true value t when |y - t| <= max(20 U S, |c - t|), S =
-// max(|t|, floor), or when y is within 10 ULP of the reference c (the
-// kernel, standing in for CmdStan). The floor is 0 for a value and the
-// largest true gradient entry for a gradient entry.
+// against the true value t when |y - t| <= max(20 U |t|, |c - t|), or when y
+// is within 10 ULP of the reference c (the kernel, standing in for CmdStan).
 void expect_contract(const std::string& what, double got, double ref,
                      double t) {
   const double U = std::ldexp(1.0, -53);

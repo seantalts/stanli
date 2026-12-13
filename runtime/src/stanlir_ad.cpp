@@ -4059,10 +4059,10 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
                                      val(y, reads(op, kReadsY)),
                                      seed};
       // The rules that run through binary_pullback (log_sum_exp,
-      // log_diff_exp, lmultiply) read both cells before they write either,
-      // so when both operands are one value, the second write would drop
-      // the first partial. Each side then gets its own rule, a's first, as
-      // Stan Math's chain() adds a's partial and then b's to one adjoint.
+      // log_diff_exp, lmultiply) and Div (whose WASM lane helper reads both
+      // cells before writing either) would drop the first partial when both
+      // operands are one value. Each side then gets its own rule, a's first,
+      // as Stan Math's chain() adds a's partial and then b's to one adjoint.
       const BinaryOp bop = (BinaryOp)op.sub;
       if (active == 3u && in(0) == in(1) &&
           (bop == BinaryOp::Div || bop == BinaryOp::LogSumExp ||

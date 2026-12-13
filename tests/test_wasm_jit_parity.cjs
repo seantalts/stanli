@@ -161,27 +161,34 @@ model {
     expectThrow: true,
   },
   {
-    // Aliased v / v inside a fused 64-lane block loop.
+    // Aliased v / v inside a fused 64-lane block loop (array[] real keeps
+    // stanc from vectorizing the loop away so StanLIR emits real FOR_BLOCKs).
     name: "block_loop_aliased_div",
-    code: `data { int N; vector[N] x; }
+    minBlocks: 2,
+    code: `data { int N; array[N] real x; }
 parameters { real a; real<lower=0.1> b; }
 model {
   a ~ normal(0, 1);
   b ~ exponential(1);
+  real acc = 0;
   for (i in 1:N) {
-    real v = a * x[i] + b;
-    target += -0.5 * (v / v + v * v);
+    real v = (x[i] - a) / b;
+    acc += -0.5 * (v / v + v * v) - log(b);
   }
+  target += acc;
 }`,
     data: {
       N: 130,
-      x: Array.from({ length: 130 }, (_, i) => ((i % 13) - 6) * 0.15 + 0.05),
+      x: Array.from({ length: 130 }, (_, i) => i * 0.1 + 0.5),
     },
   },
   {
-    // Compensated dot_product regression loop.
+    // Compensated dot_product regression loop: N=800 >= kFoldMinTerms(256)*K(3)
+    // and array[] vector keeps dot_product inside the loop so ReverseAd marks
+    // AdjMode::DotRule with kCompensated.
     name: "compensated_dot_product",
-    code: `data { int N; int K; matrix[N, K] X; vector[N] y; }
+    minCompiled: 1,
+    code: `data { int N; int K; array[N] vector[K] X; array[N] real y; }
 parameters { vector[K] beta; real<lower=0> s; }
 model {
   beta ~ normal(0, 1);
@@ -190,38 +197,51 @@ model {
     target += normal_lpdf(y[i] | dot_product(X[i], beta), s);
 }`,
     data: {
-      N: 80,
-      K: 5,
-      X: Array.from({ length: 80 }, (_, i) =>
-        Array.from({ length: 5 }, (_, j) => Math.sin(0.3 * i + 0.7 * j))),
-      y: Array.from({ length: 80 }, (_, i) => Math.cos(0.2 * i)),
+      N: 800,
+      K: 3,
+      X: Array.from({ length: 800 }, (_, i) =>
+        Array.from({ length: 3 }, (_, j) => Math.sin(0.3 * i + 0.7 * j))),
+      y: Array.from({ length: 800 }, (_, i) => Math.cos(0.2 * i)),
     },
   },
   {
-    // Nested reduce_sum whose partial-sum function runs a block loop.
-    name: "nested_reduce_sum_block_loop",
+    // Nested integrate_1d callback executing compiled WASM inside an outer
+    // compiled WASM model that also runs 64-lane block loops (tests depth-
+    // indexed scratch stack across same-thread re-entry).
+    name: "nested_integrate_1d_block_loop",
+    minCompiled: 2,
+    minBlocks: 2,
     code: `functions {
-  real partial_sum(array[] real y_slice, int start, int end,
-                   real mu, real sigma) {
+  real integrand(real u, real xc, array[] real theta, array[] real x_r,
+                 array[] int x_i) {
+    real a = theta[1];
+    real b = theta[2];
     real acc = 0;
-    int n = num_elements(y_slice);
-    for (i in 1:n) {
-      real z = (y_slice[i] - mu) / sigma;
-      acc += -0.5 * z * z - log(sigma);
+    for (i in 1:300) {
+      real v = (x_r[i] - a - u) / b;
+      acc += -0.5 * (v * v) - log(b);
     }
-    return acc;
+    return exp(0.001 * acc);
   }
 }
-data { int N; array[N] real y; }
-parameters { real mu; real<lower=0> sigma; }
+data { int N; array[N] real x; }
+parameters { real a; real<lower=0.1> b; }
 model {
-  mu ~ normal(0, 1);
-  sigma ~ exponential(1);
-  target += reduce_sum(partial_sum, y, 70, mu, sigma);
+  a ~ normal(0, 1);
+  b ~ exponential(1);
+  array[2] real th = {a, b};
+  array[0] int xi;
+  real q = integrate_1d(integrand, 0.0, 1.0, th, x, xi, 1e-4);
+  real outer_acc = 0;
+  for (k in 1:N) {
+    real v = (x[k] - a) / b;
+    outer_acc += -0.5 * (v * v) - log(b);
+  }
+  target += outer_acc + log(q);
 }`,
     data: {
-      N: 140,
-      y: Array.from({ length: 140 }, (_, i) => Math.sin(0.17 * i) * 1.5),
+      N: 300,
+      x: Array.from({ length: 300 }, (_, i) => Math.sin(0.17 * i) * 0.5),
     },
   },
 ];
@@ -256,7 +276,9 @@ function loadModels() {
   const out = [];
   for (const c of INLINE)
     out.push({ name: c.name, code: c.code, data: JSON.stringify(c.data),
-               expectThrow: !!c.expectThrow });
+               expectThrow: !!c.expectThrow,
+               minCompiled: c.minCompiled || 1,
+               minBlocks: c.minBlocks || 0 });
   for (const [name, stan, data] of LOCAL)
     out.push({ name, code: fs.readFileSync(path.join(repo, stan), "utf8"),
                data: fs.readFileSync(path.join(repo, data), "utf8") });
@@ -484,8 +506,12 @@ function jitSummary(diag) {
             failures.push(model.name + " [csp] expected fallback=wasm_compile_disabled, got " +
                           js.compiled + " compiled; " + js.fallback.join("; "));
         } else {
-          if (js.compiled === 0)
-            failures.push(model.name + " [" + mode + "] nothing compiled");
+          if (js.compiled < (model.minCompiled || 1))
+            failures.push(model.name + " [" + mode + "] expected at least " +
+                          (model.minCompiled || 1) + " compiled island(s), got " + js.compiled);
+          if (model.minBlocks && js.blocks < model.minBlocks)
+            failures.push(model.name + " [" + mode + "] expected at least " +
+                          model.minBlocks + " block loop(s), got " + js.blocks);
           if (js.ran === 0)
             failures.push(model.name + " [" + mode + "] compiled code never ran");
           if (mode === "scalar" && js.simd !== 0)
