@@ -49,9 +49,9 @@
 
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "52 offset words");
-static_assert(STANLI_JIT_FN_COUNT == 59, "59 callouts");
-static_assert(STANLI_JIT_ABI_VERSION == 8 && STANLI_SLR1_VERSION == 4,
-              "ABI 8, SLR1 v4");
+static_assert(STANLI_JIT_FN_COUNT == 54, "54 callouts");
+static_assert(STANLI_JIT_ABI_VERSION == 9 && STANLI_SLR1_VERSION == 4,
+              "ABI 9, SLR1 v4");
 
 namespace {
 
@@ -313,11 +313,6 @@ extern "C" int32_t cb_reject(stanli_jit_frame* f, const char* text,
   return store(
       f, std::make_exception_ptr(std::domain_error(std::string(text, len))));
 }
-extern "C" int32_t cb_print(stanli_jit_frame* f, const char* text,
-                            size_t len) noexcept {
-  static_cast<Owner*>(as_test(f)->owner)->print.append(text, len).append("\n");
-  return 0;
-}
 extern "C" int32_t cb_div_zero(stanli_jit_frame* f) noexcept {
   return store(f, std::make_exception_ptr(
                       std::domain_error("integer division by zero")));
@@ -342,7 +337,6 @@ SJ_DEFINE(expm1)
 SJ_DEFINE(sin)
 SJ_DEFINE(cos)
 SJ_DEFINE(tan)
-SJ_DEFINE(sqrt)
 SJ_DEFINE(lgamma)
 SJ_DEFINE(erf)
 SJ_DEFINE(erfc)
@@ -350,7 +344,6 @@ SJ_DEFINE(floor)
 SJ_DEFINE(ceil)
 SJ_DEFINE(trunc)
 SJ_DEFINE(round)
-SJ_DEFINE(fabs)
 SJ_DEFINE(tanh)
 SJ_DEFINE(sinh)
 SJ_DEFINE(cosh)
@@ -588,10 +581,6 @@ extern "C" void cb_block_lbeta(const double* a, const double* b, double* out,
     out[i] = std::lgamma(a[i]) + std::lgamma(b[i]) - std::lgamma(a[i] + b[i]);
 }
 
-extern "C" int32_t cb_value_unused(stanli_jit_frame* f) noexcept {
-  return store(f, std::make_exception_ptr(std::logic_error("unused")));
-}
-
 template <typename F>
 const void* fp(F* f) {
   return reinterpret_cast<const void*>(f);
@@ -599,25 +588,23 @@ const void* fp(F* f) {
 
 const void* const* test_fns() {
   static const void* const table[] = {
-      fp(&cb_call_kernel), fp(&cb_tape_grow), fp(&cb_reject), fp(&cb_print),
-      fp(&cb_div_zero), fp(&cb_index_err), fp(&cb_exp), fp(&cb_log),
-      fp(&cb_log1p), fp(&cb_expm1), fp(&cb_sin), fp(&cb_cos), fp(&cb_tan),
-      fp(&cb_sqrt), fp(&cb_pow), fp(&cb_lgamma), fp(&cb_erf), fp(&cb_erfc),
-      fp(&cb_floor), fp(&cb_ceil), fp(&cb_trunc), fp(&cb_round), fp(&cb_fabs),
-      fp(&cb_tanh), fp(&cb_sinh), fp(&cb_cosh), fp(&cb_atan), fp(&cb_asin),
-      fp(&cb_acos),
-      // TABLE_VALUE, TABLE_PULLBACK unused; SPECIAL_VALUE / SPECIAL_PULLBACK
-      // used by log_mix tests.
-      fp(&cb_value_unused), fp(&cb_value_unused), fp(&cb_special_value),
-      fp(&cb_special_pullback), fp(&cb_message_spec), fp(&cb_call_kernel_dyn),
-      fp(&cb_check_index), fp(&cb_unary_value), fp(&cb_unary_pullback),
-      fp(&cb_binary_value), fp(&cb_binary_pullback), fp(&cb_dot_value),
-      fp(&cb_dot_pullback), fp(&cb_bulk_zero), fp(&cb_bulk_copy),
-      fp(&cb_bulk_fill), fp(&cb_bulk_add_adj), fp(&cb_bulk_gather),
-      fp(&cb_bulk_scatter_add), fp(&cb_block_log), fp(&cb_block_exp),
-      fp(&cb_block_log1p), fp(&cb_block_pow), fp(&cb_block_log1m),
-      fp(&cb_block_lgamma), fp(&cb_block_digamma), fp(&cb_block_erfc),
-      fp(&cb_block_log1p_exp), fp(&cb_block_inv_logit), fp(&cb_block_lbeta)};
+      fp(&cb_call_kernel), fp(&cb_tape_grow), fp(&cb_reject), fp(&cb_div_zero),
+      fp(&cb_index_err), fp(&cb_exp), fp(&cb_log), fp(&cb_log1p), fp(&cb_expm1),
+      fp(&cb_sin), fp(&cb_cos), fp(&cb_tan), fp(&cb_pow), fp(&cb_lgamma),
+      fp(&cb_erf), fp(&cb_erfc), fp(&cb_floor), fp(&cb_ceil), fp(&cb_trunc),
+      fp(&cb_round), fp(&cb_tanh), fp(&cb_sinh), fp(&cb_cosh), fp(&cb_atan),
+      fp(&cb_asin), fp(&cb_acos),
+      // SPECIAL_VALUE / SPECIAL_PULLBACK used by log_mix tests.
+      fp(&cb_special_value), fp(&cb_special_pullback), fp(&cb_message_spec),
+      fp(&cb_call_kernel_dyn), fp(&cb_check_index), fp(&cb_unary_value),
+      fp(&cb_unary_pullback), fp(&cb_binary_value), fp(&cb_binary_pullback),
+      fp(&cb_dot_value), fp(&cb_dot_pullback), fp(&cb_bulk_zero),
+      fp(&cb_bulk_copy), fp(&cb_bulk_fill), fp(&cb_bulk_add_adj),
+      fp(&cb_bulk_gather), fp(&cb_bulk_scatter_add), fp(&cb_block_log),
+      fp(&cb_block_exp), fp(&cb_block_log1p), fp(&cb_block_pow),
+      fp(&cb_block_log1m), fp(&cb_block_lgamma), fp(&cb_block_digamma),
+      fp(&cb_block_erfc), fp(&cb_block_log1p_exp), fp(&cb_block_inv_logit),
+      fp(&cb_block_lbeta)};
   static_assert(sizeof(table) / sizeof(table[0]) == STANLI_JIT_FN_COUNT,
                 "test_fns table must cover every STANLI_JIT_FN_* entry");
   return table;
@@ -1315,7 +1302,12 @@ struct Single {
 // ---- Tests -----------------------------------------------------------------
 
 void test_abi() {
-  CHECK(std::strlen(stanli_jit_version()) > 0);
+  {
+    const std::string ver = stanli_jit_version();
+    const std::string want = "SLR1 " + std::to_string(STANLI_SLR1_VERSION) +
+                             ", ABI " + std::to_string(STANLI_JIT_ABI_VERSION);
+    CHECK(ver.find(want) != std::string::npos);
+  }
   CHECK_EQ_I(stanli_jit_available(), 1);
   Single s([](Slr1Builder& b) { b.target_add(b.konst(2.5)); });
   std::vector<uint8_t> slr = s.b.serialize();
@@ -1357,7 +1349,7 @@ void test_abi() {
   bad[4] = 1;
   CHECK_EQ_I(status(bad), STANLI_JIT_ERR_BAD_ABI);  // SLR1 version 1
   bad = slr;
-  bad[8] = 9;
+  bad[8] = STANLI_JIT_ABI_VERSION + 1;
   CHECK_EQ_I(status(bad), STANLI_JIT_ERR_BAD_ABI);  // ABI version
   CHECK_EQ_I(status(slr, 1), STANLI_JIT_ERR_BAD_ABI);
   bad = slr;

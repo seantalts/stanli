@@ -242,40 +242,14 @@ namespace stanli {
 
 // Scalar densities, one line each: this list generates the opcode, the
 // name, the kernel, its registration, and the lowering table entry
-// (densities.cpp, lower.cpp). They are all the same shape --
-// density_fwd_v<N> over stan-math's propto-true/false pair, with
-// density_bwd<N> contracting the stashed partials -- so the only
-// things that vary are the stan-math name and the argument count.
-// Discrete densities are not here: an integer outcome needs idata
-// plumbing that differs per distribution.
+// (stdlib_densities*.cpp, lower.cpp). They share the same summed and
+// elementwise scratch contract -- with density_bwd<N> contracting the
+// stashed partials -- so the only things that vary are the function name
+// and argument count. Discrete densities are not here: an integer outcome
+// needs idata plumbing that differs per distribution.
 //
-// The last field is the instantiation tier, two independent bits over
-// what CmdStan gets for free by instantiating only the one combination
-// your model uses. A density instantiates stan-math's template once per
-// activity mask and per scalar-or-vector shape of its arguments, for propto
-// and again for the full form, then once per mask for each of those in the
-// elementwise form: about 2 * 4^N + 2 * 2^N copies for N arguments, and about
-// 630 KB of object for a 3-argument density.
-//
-//   bit 1 (2): instantiate the propto family. Term-dropping is keyed on
-//              the argument TYPES, so propto only means anything with the
-//              per-mask dispatch; the two always come together. Without
-//              this bit, `y ~ foo(...)` evaluates the full density: same
-//              gradient, lp off by a constant.
-//   bit 0 (1): instantiate the mask dispatch for the full form. Without
-//              it one all-active binding covers every mask -- the value
-//              does not depend on the mask with propto off -- but data
-//              arguments bind as recorder scalars, so their partials are
-//              computed and thrown away. On radon_pooled (a vectorized
-//              normal over 919 data points) that cost 30-40%.
-//
-// So: 3 is the whole ladder, for the densities models lean on; 2 keeps
-// exact propto lp and pays the collapse only on an explicit
-// `target += foo_lpdf(...)`; 1 is fast but constant-shifted lp; 0 binds every
-// argument as autodiff for the full form only, 2^N shapes plus one
-// elementwise copy, and is how the long tail gets to exist at all.
-#define STANLI_DENSITY_FULL_MASKS 1
-#define STANLI_DENSITY_PROPTO 2
+// The trailing integer field is a legacy tier tag kept for macro arity
+// compatibility; all entries below are implemented by runtime/stdlib/.
 // The densities whose kernel comes from the Stan standard library
 // (runtime/stdlib, kernels/stdlib_densities*.cpp) rather than from an
 // instantiation of Stan Math. They keep every other property of the list.
@@ -1011,7 +985,7 @@ constexpr int64_t outcome_idata_header(uint16_t opcode) {
 constexpr uint8_t op_traits(uint16_t opcode) {
   switch (opcode) {
     // Every real-argument lpdf in the scalar list has the same summed and
-    // elementwise density_fwd_v contract. Generate the rewrite trait from
+    // elementwise density_bwd contract. Generate the rewrite trait from
     // that list too, so adding a scalar kernel cannot leave the vectorizing
     // passes silently narrower. Ordered/vector-argument and special
     // density shapes live outside this list and remain excluded.

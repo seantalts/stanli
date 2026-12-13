@@ -1,0 +1,5 @@
+# Explicit stack slots go through lower::stack_slot, which keeps the explicit
+# area a multiple of 16 bytes so that 16-byte spills stay aligned.
+disallowed-methods = [
+    { path = "cranelift_frontend::FunctionBuilder::create_sized_stack_slot", reason = "use lower::stack_slot, which keeps 16-byte spills aligned" },
+]

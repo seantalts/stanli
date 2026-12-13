@@ -469,9 +469,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         // Allocate 64-lane aligned stack slots (512 bytes, 16-byte aligned)
         // ONLY for SSA values live across a stage boundary / TargetAdd / barrier.
         let mut val_slots: HashMap<u32, cranelift_codegen::ir::StackSlot> = HashMap::default();
-        let alloc_tile = |b: &mut FunctionBuilder<'_>| {
-            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 512, 4))
-        };
+        let alloc_tile = |b: &mut FunctionBuilder<'_>| stack_slot(b, 512);
         for &v in &plan.val_tiles {
             if live_tiles.contains(&v) {
                 val_slots.insert(v, alloc_tile(&mut self.b));

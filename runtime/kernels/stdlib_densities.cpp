@@ -3,6 +3,13 @@
 #include "densities_impl.hpp"
 #include "stdlib_density.hpp"
 
+#include <stan/math/prim/fun/log_modified_bessel_first_kind.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <utility>
+
 #if defined(__wasm_simd128__)
 #include <wasm_simd128.h>
 #endif

@@ -168,6 +168,26 @@ const MAX_DEPTH: u32 = 200;
 pub(crate) const MAX_STRAIGHT_KERNEL_CALLS: usize = 16384;
 /// Largest stack buffer (bytes) for a message or a parallel assignment.
 const MAX_STACK_BUF: i64 = 1 << 20;
+
+/// Creates an explicit stack slot of at least `bytes` bytes. Every explicit
+/// slot is a multiple of 16 bytes at a 16-byte boundary, so the explicit area
+/// ends on 16 bytes. Cranelift 0.138 starts the spill area right after it,
+/// rounded only to 8 bytes, and regalloc2 aligns each 16-byte float or vector
+/// spill relative to the start of that area. When the explicit area ended at
+/// 8 mod 16, every q-register spill sat at 8 mod 16: one in four crossed a
+/// 64-byte line, and at one stack position per page a spill crossed the page
+/// boundary. On Apple M-series (16 KB pages) a loop-carried spill across that
+/// boundary made a whole gradient up to 7x slower, depending only on how many
+/// bytes of environment and argv the process started with.
+#[allow(clippy::disallowed_methods)]
+fn stack_slot(b: &mut FunctionBuilder<'_>, bytes: u32) -> cranelift_codegen::ir::StackSlot {
+    b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        bytes.next_multiple_of(16),
+        4,
+    ))
+}
+
 /// Largest code buffer that a compile may return.
 const MAX_CODE: usize = 256 << 20;
 
@@ -3431,11 +3451,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 "a parallel assignment of overlapping values is too large",
             );
         }
-        let slot = self.b.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            (n_tmp * 8) as u32,
-            3,
-        ));
+        let slot = stack_slot(&mut self.b, (n_tmp * 8) as u32);
         let tmp = self.b.ins().stack_addr(PTR, slot, 0);
         let mut at = 0;
         for &(sp, a, _, n) in &segs {

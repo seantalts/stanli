@@ -1952,6 +1952,149 @@ let tuple_correctness_tests () =
   require (count_square_stmts r2_mir.log_prob = 1)
     "pure square(x) in discarded tuple component was unnecessarily hoisted"
 
+let streaming_encoder_edge_tests () =
+  let loc = Location_span.empty in
+  let meta ?(adlevel = UnsizedType.DataOnly) type_ =
+    Expr.Typed.Meta.create ~type_ ~adlevel ~loc () in
+  let mk_e ?adlevel pattern type_ : Expr.Typed.t =
+    {pattern; meta= meta ?adlevel type_} in
+  let mk_prog log_prob : Program.Typed.t =
+    { Program.functions_block= []
+    ; input_vars= []
+    ; prepare_data= []
+    ; log_prob
+    ; generate_quantities= []
+    ; transform_inits= []
+    ; output_vars= []
+    ; prog_name= "streaming_edge_test"
+    ; prog_path= ""
+    ; reverse_mode_log_prob= []
+    ; unconstrain_array= [] } in
+  let expect_invalid_arg label expected_prefix fn =
+    match fn () with
+    | _ -> failwith (label ^ ": expected Invalid_argument")
+    | exception Invalid_argument msg ->
+        require
+          (String.length msg >= String.length expected_prefix
+           && String.sub msg 0 (String.length expected_prefix) = expected_prefix)
+          (label ^ ": unexpected Invalid_argument: " ^ msg) in
+
+  (* 1. IfElse tuple-leaf name allocation preserves else-before-then order
+        while emitting then before else. *)
+  let t1 = UnsizedType.UTuple [UReal] in
+  let tmp_decl : Stmt.Located.t =
+    { pattern=
+        Decl
+          { decl_adtype= DataOnly
+          ; decl_id= "tmp"
+          ; decl_type= Unsized t1
+          ; initialize= Uninit
+          ; decl_annotations= [] }
+    ; meta= loc } in
+  let cond = mk_e (Lit (Int, "1")) UInt in
+  let ifelse_prog =
+    mk_prog
+      [ { pattern= IfElse (cond, tmp_decl, Some tmp_decl)
+        ; meta= loc } ] in
+  let ifelse_wire = Wire.read (encode ifelse_prog) in
+  let decl_names =
+    List.filter_map
+      (function Wire.Decl {id= name; _} -> Some name | _ -> None)
+      (Wire.all_stmts ifelse_wire) in
+  require (decl_names = ["tmp.1_1"; "tmp.1"])
+    ("IfElse tuple-leaf decl order changed: " ^ String.concat ", " decl_names);
+
+  (* 2. Promotion with Unknown outer type still validates inner array depth. *)
+  let rec nest_array n t =
+    if n = 0 then t else nest_array (n - 1) (UnsizedType.UArray t) in
+  let deep_var = mk_e (Var "x") (nest_array 256 UReal) in
+  let promoted_deep =
+    mk_e
+      (Promotion (deep_var, UComplexVector, DataOnly))
+      UComplexVector in
+  expect_invalid_arg "promotion over depth-256 array"
+    "portable MIR: unsized array nesting exceeds 255" (fun () ->
+      ignore (encode (mk_prog [{pattern= TargetPE promoted_deep; meta= loc}])));
+
+  (* 3. Failed array-of-tuples print layout still validates eligible leaves
+        eagerly, regardless of sibling order. *)
+  let bad_int = mk_e (Lit (Int, "2147483648")) UInt in
+  let bad_inner_tuple = mk_e (Var "opaque") (UTuple [UReal; UReal]) in
+  let arr_tuple_t1 = UnsizedType.UArray (UTuple [UInt; UTuple [UReal; UReal]]) in
+  let arr_tuple_t2 = UnsizedType.UArray (UTuple [UTuple [UReal; UReal]; UInt]) in
+  let print_stmt arg : Stmt.Located.t =
+    { pattern= NRFunApp (CompilerInternal FnPrint, [arg])
+    ; meta= loc } in
+  let arg_bad_first =
+    mk_e
+      (FunApp (CompilerInternal FnMakeTuple, [bad_int; bad_inner_tuple]))
+      arr_tuple_t1 in
+  let arg_bad_second =
+    mk_e
+      (FunApp (CompilerInternal FnMakeTuple, [bad_inner_tuple; bad_int]))
+      arr_tuple_t2 in
+  expect_invalid_arg "failed tuple print layout (bad int first)"
+    "portable MIR: invalid int32 literal 2147483648" (fun () ->
+      ignore (encode (mk_prog [print_stmt arg_bad_first])));
+  expect_invalid_arg "failed tuple print layout (bad int second)"
+    "portable MIR: invalid int32 literal 2147483648" (fun () ->
+      ignore (encode (mk_prog [print_stmt arg_bad_second])));
+
+  (* 4. Deeply nested Blocks around a 128 KiB string do not copy quadratically. *)
+  let big_str = mk_e (Lit (Str, String.make (128 * 1024) 'a')) UReal in
+  let rec wrap_blocks n stmt : Stmt.Located.t =
+    if n = 0 then stmt
+    else wrap_blocks (n - 1) {pattern= Block [stmt]; meta= loc} in
+  let deep_prog =
+    mk_prog [wrap_blocks 128 (print_stmt big_str)] in
+  Gc.compact ();
+  let before = Gc.allocated_bytes () in
+  let encoded = encode deep_prog in
+  let after = Gc.allocated_bytes () in
+  let alloc_bytes = after -. before in
+  require (alloc_bytes <= 2.0 *. 1024.0 *. 1024.0)
+    (Printf.sprintf
+       "depth-128 nested blocks allocated %.2f MiB (> 2.00 MiB)"
+       (alloc_bytes /. (1024.0 *. 1024.0)));
+  require (String.length encoded > 128 * 1024)
+    "depth-128 nested blocks encoded output unexpectedly short";
+
+  (* 5. Depth-128 nested else-chain with tuple decl in every then and 128 KiB
+        string in deepest else does not copy quadratically. *)
+  let rec wrap_else_chain n leaf : Stmt.Located.t =
+    if n = 0 then leaf
+    else
+      { pattern= IfElse (cond, tmp_decl, Some (wrap_else_chain (n - 1) leaf))
+      ; meta= loc } in
+  let deep_else_prog = mk_prog [wrap_else_chain 128 (print_stmt big_str)] in
+  Gc.compact ();
+  let before_else = Gc.allocated_bytes () in
+  let encoded_else = encode deep_else_prog in
+  let after_else = Gc.allocated_bytes () in
+  let alloc_else = after_else -. before_else in
+  require (alloc_else <= 2.5 *. 1024.0 *. 1024.0)
+    (Printf.sprintf
+       "depth-128 nested else-chain with tuple then allocated %.2f MiB (> 2.50 MiB)"
+       (alloc_else /. (1024.0 *. 1024.0)));
+  require (String.length encoded_else > 128 * 1024)
+    "depth-128 nested else-chain encoded output unexpectedly short";
+
+  (* 6. Depth-4096 nested then-chain of IfElse encodes in linear time. *)
+  let skip_stmt : Stmt.Located.t = {pattern= Skip; meta= loc} in
+  let rec wrap_then_chain n leaf : Stmt.Located.t =
+    if n = 0 then leaf
+    else
+      { pattern= IfElse (cond, wrap_then_chain (n - 1) leaf, Some skip_stmt)
+      ; meta= loc } in
+  let deep_then_prog = mk_prog [wrap_then_chain 4096 skip_stmt] in
+  let t0 = Sys.time () in
+  let encoded_then = encode deep_then_prog in
+  let dt = Sys.time () -. t0 in
+  require (dt <= 0.25)
+    (Printf.sprintf "depth-4096 nested then-chain took %.3fs (> 0.25s)" dt);
+  require (String.length encoded_then > 0)
+    "depth-4096 nested then-chain encoded output empty"
+
 let () =
   vjp_tests ();
   pass_override_tests ();
@@ -1960,4 +2103,5 @@ let () =
   tuple_print_source_test ();
   split_overload_test ();
   tuple_phase_a_tests ();
-  tuple_correctness_tests ()
+  tuple_correctness_tests ();
+  streaming_encoder_edge_tests ()

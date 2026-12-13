@@ -32,7 +32,6 @@ pub const ERR_RELOC: i32 = define("STANLI_JIT_ERR_RELOC") as i32;
 pub const ERR_UNSUPPORTED: i32 = define("STANLI_JIT_ERR_UNSUPPORTED") as i32;
 pub const ERR_INTERNAL: i32 = define("STANLI_JIT_ERR_INTERNAL") as i32;
 
-pub const FLAG_VECTORIZE: u32 = define("STANLI_JIT_FLAG_VECTORIZE") as u32;
 pub const FLAG_VERIFY_IR: u32 = define("STANLI_JIT_FLAG_VERIFY_IR") as u32;
 
 // stanli_jit_fn_id (generated from tools/ir_schema/ops.py).
@@ -108,11 +107,22 @@ fn empty_code() -> Code {
 
 #[no_mangle]
 pub extern "C" fn stanli_jit_version() -> *const c_char {
-    #[cfg(target_arch = "aarch64")]
-    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 4, ABI 7, cranelift 0.138.1, aarch64)";
-    #[cfg(target_arch = "x86_64")]
-    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 4, ABI 7, cranelift 0.138.1, x86_64)";
-    guard_or(c"".as_ptr(), || S.as_ptr())
+    use std::ffi::CString;
+    use std::sync::OnceLock;
+    static VERSION: OnceLock<CString> = OnceLock::new();
+    guard_or(c"".as_ptr(), || {
+        VERSION
+            .get_or_init(|| {
+                let s = format!(
+                    "stanli_jit 0.3.0 (SLR1 {}, ABI {}, cranelift 0.138.1, {})",
+                    slr1::SLR1_VERSION,
+                    slr1::ABI_VERSION,
+                    std::env::consts::ARCH,
+                );
+                CString::new(s).expect("version string contains no interior NUL")
+            })
+            .as_ptr()
+    })
 }
 
 /// Compiles an SLR1 buffer (see `stanli_jit_compile` in stanli_jit.h).

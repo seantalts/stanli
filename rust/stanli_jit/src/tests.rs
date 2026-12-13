@@ -1194,7 +1194,6 @@ fn callouts() -> Vec<usize> {
     t[fns::TAPE_GROW as usize] = cb_grow as extern "C" fn(*mut u8, i32, i64) -> i32 as usize;
     let msg = cb_msg as extern "C" fn(*mut u8, *const u8, i64) -> i32 as usize;
     t[fns::REJECT as usize] = msg;
-    t[fns::PRINT as usize] = msg;
     t[fns::DIV_ZERO as usize] = cb_div0 as extern "C" fn(*mut u8) -> i32 as usize;
     t[fns::INDEX_ERR as usize] = cb_index as extern "C" fn(*mut u8, i64, i64) -> i32 as usize;
     t[fns::LOG as usize] = un(cb_log);
@@ -2059,11 +2058,10 @@ fn abi_matches_the_header() {
         "} stanli_jit_fn_id;",
         "STANLI_JIT_FN_",
     );
-    let want: [(&str, u32); 60] = [
+    let want: [(&str, u32); 55] = [
         ("CALL_KERNEL", fns::CALL_KERNEL),
         ("TAPE_GROW", fns::TAPE_GROW),
         ("REJECT", fns::REJECT),
-        ("PRINT", fns::PRINT),
         ("DIV_ZERO", fns::DIV_ZERO),
         ("INDEX_ERR", fns::INDEX_ERR),
         ("EXP", fns::EXP),
@@ -2073,7 +2071,6 @@ fn abi_matches_the_header() {
         ("SIN", fns::SIN),
         ("COS", fns::COS),
         ("TAN", fns::TAN),
-        ("SQRT", fns::SQRT),
         ("POW", fns::POW),
         ("LGAMMA", fns::LGAMMA),
         ("ERF", fns::ERF),
@@ -2082,15 +2079,12 @@ fn abi_matches_the_header() {
         ("CEIL", fns::CEIL),
         ("TRUNC", fns::TRUNC),
         ("ROUND", fns::ROUND),
-        ("FABS", fns::FABS),
         ("TANH", fns::TANH),
         ("SINH", fns::SINH),
         ("COSH", fns::COSH),
         ("ATAN", fns::ATAN),
         ("ASIN", fns::ASIN),
         ("ACOS", fns::ACOS),
-        ("TABLE_VALUE", fns::TABLE_VALUE),
-        ("TABLE_PULLBACK", fns::TABLE_PULLBACK),
         ("SPECIAL_VALUE", fns::SPECIAL_VALUE),
         ("SPECIAL_PULLBACK", fns::SPECIAL_PULLBACK),
         ("MESSAGE_SPEC", fns::MESSAGE_SPEC),
@@ -2126,6 +2120,25 @@ fn abi_matches_the_header() {
         assert_eq!(ids[k], *name, "callout {k}");
         assert_eq!(*id as usize, k, "fns::{name}");
     }
+}
+
+#[test]
+fn version_string_matches_slr1_and_abi() {
+    let raw = crate::stanli_jit_version();
+    assert!(!raw.is_null());
+    let ver = unsafe { std::ffi::CStr::from_ptr(raw) }
+        .to_str()
+        .expect("version string must be valid UTF-8");
+    let expected = format!("SLR1 {}, ABI {}", SLR1_VERSION, ABI_VERSION);
+    assert!(
+        ver.contains(&expected),
+        "stanli_jit_version() = {ver:?} does not contain {expected:?}"
+    );
+    assert!(
+        ver.contains(std::env::consts::ARCH),
+        "stanli_jit_version() = {ver:?} does not contain arch {}",
+        std::env::consts::ARCH
+    );
 }
 
 #[test]
@@ -3986,6 +3999,42 @@ fn broadcast_adjoint_is_summed_in_a_variable() {
             want += ts[i] * zs[i];
         }
         assert_eq!(t.adj[0].to_bits(), want.to_bits(), "level {level}");
+    }
+}
+
+/// Every explicit stack slot is a multiple of 16 bytes at a 16-byte
+/// boundary, so Cranelift's spill area, which follows the explicit slots,
+/// starts on 16 bytes and no 16-byte float spill crosses a line or a page.
+/// A message with one scalar operand asks for a 24-byte operand buffer.
+#[test]
+fn explicit_stack_slots_keep_spills_aligned() {
+    let mut b = Builder::new();
+    b.messages = vec![b"m".to_vec()];
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let i = b.konst(0.0);
+    let xi = b.extract(x, i);
+    b.emit(op::PRINT, 0, 0, &[xi], &[], 0, 0, 0);
+    b.target_add(xi);
+    b.entries[0] = fwd;
+    let m = crate::slr1::decode(&b.serialize(&offsets())).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+    let slots: Vec<&str> = clif
+        .lines()
+        .filter(|l| l.contains("explicit_slot"))
+        .collect();
+    assert!(!slots.is_empty(), "no explicit slot:\n{clif}");
+    for l in slots {
+        let size: u32 = l
+            .split("explicit_slot ")
+            .nth(1)
+            .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|d| d.parse().ok())
+            .unwrap_or_else(|| panic!("unparsed slot: {l}"));
+        assert!(
+            size.is_multiple_of(16) && l.contains("align = 16"),
+            "misaligned slot: {l}"
+        );
     }
 }
 

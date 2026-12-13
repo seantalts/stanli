@@ -115,4 +115,79 @@ rm "$tree/deps/stanc3/stanc.src"
 expect_refused 'tools/dev_setup.sh --no-build' -DSTANLI_EMBED_STANC=OFF
 expect_configures -DSTANLI_EMBED_STANC=OFF -DSTANLI_STANC_EXECUTABLE=/bin/true
 
+# Cached native embed objects must take the live-switch validation path even
+# when opam uses Windows CRLF line endings, and reject a changed compiler or
+# source pin.
+(
+  cd "$tree"
+  source tools/stanc_embed/provenance.sh
+  configured_version=$(stanc_embed_read_setup OCAML_VERSION)
+  src_sha=$(stanc_embed_read_setup STANC3_SRC_SHA)
+  test_ocaml_version=$configured_version
+  test_ocaml_target=x86_64-w64-mingw32
+  test_dune_version=3.24.2
+
+  opam() {
+    local command=${1:-}
+    local final_argument=${!#}
+    local value=
+    case "$command:$final_argument" in
+      list:dune)
+        value=$test_dune_version
+        ;;
+      switch:--short)
+        value=crlf-test
+        ;;
+      exec:-version)
+        printf '%s\r\n' "$test_ocaml_version"
+        return
+        ;;
+      exec:target)
+        printf '%s\r\n' "$test_ocaml_target"
+        return
+        ;;
+      *)
+        printf 'unexpected opam query: %s\n' "$*" >&2
+        return 2
+        ;;
+    esac
+    if [[ ${CLICOLOR_FORCE:-} == 1 && " $* " != *' --color=never '* ]]; then
+      printf '\033[01;35m%s\033[0m\n' "$value"
+    else
+      # Native Windows opam emits CRLF; cached stamps must stay canonical.
+      printf '%s\r\n' "$value"
+    fi
+  }
+
+  # setup-ocaml sets this in CI. The mock deliberately contaminates output from
+  # any opam query that fails to request machine-clean text.
+  CLICOLOR_FORCE=1
+  _stanc_embed_switch_exists crlf-test ||
+    fail "CRLF opam switch listing did not match"
+  [[ "$(_stanc_embed_ocaml_version crlf-test)" == "$configured_version" ]] ||
+    fail "CRLF opam ocaml version was not stripped"
+  [[ "$(_stanc_embed_ocaml_target crlf-test)" == "$test_ocaml_target" ]] ||
+    fail "CRLF opam ocaml target was not stripped"
+
+  embedded="$work/crlf-stanc_embed.o"
+  : > "$embedded"
+  stanc_embed_expected_stamp "$src_sha" crlf-test > "$embedded.stamp"
+  grep -Fqx "ocaml_version=$configured_version" "$embedded.stamp" ||
+    fail "CRLF stamp did not record exact ocaml_version"
+  grep -Fqx "ocaml_target=$test_ocaml_target" "$embedded.stamp" ||
+    fail "CRLF stamp did not record exact ocaml_target"
+  grep -Fqx "dune_version=$test_dune_version" "$embedded.stamp" ||
+    fail "CRLF stamp did not record exact dune_version"
+  stanc_embed_artifact_matches "$embedded" "$src_sha" crlf-test ||
+    fail "CRLF opam live-switch embed validation failed"
+  if stanc_embed_artifact_matches "$embedded" stale-source-pin crlf-test; then
+    fail "cached embed accepted a different source pin"
+  fi
+
+  test_ocaml_version=0.0.0
+  if stanc_embed_artifact_matches "$embedded" "$src_sha" crlf-test; then
+    fail "cached embed accepted a different OCaml version"
+  fi
+)
+
 echo 'stanc embed key tests passed'
