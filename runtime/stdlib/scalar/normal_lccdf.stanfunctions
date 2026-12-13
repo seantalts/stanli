@@ -1,0 +1,9 @@
+// normal_lccdf(y | mu, sigma), after Stan Math's prim/prob/normal_lccdf.hpp.
+real normal_lccdf(real y, real mu, real sigma) {
+  check_not_nan("normal_lccdf", "Random variable", -y);
+  check_finite("normal_lccdf", "Location parameter", -mu);
+  check_positive("normal_lccdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  return std_normal_lcdf_scaled(
+      (mu - y) / (sigma * 1.414213562373095048801688724209698079));
+}

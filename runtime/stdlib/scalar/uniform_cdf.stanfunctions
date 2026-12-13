@@ -1,0 +1,13 @@
+// uniform_cdf(y | alpha, beta), after Stan Math's prim/prob/uniform_cdf.hpp.
+real uniform_cdf(real y, real alpha, real beta) {
+  check_not_nan("uniform_cdf", "Random variable", y);
+  check_finite("uniform_cdf", "Lower bound parameter", alpha);
+  check_finite("uniform_cdf", "Upper bound parameter", beta);
+  check_greater("uniform_cdf", "Upper bound parameter", beta, alpha);
+  if (any_empty()) return 1;
+  real yc1 = y > beta ? beta : y;
+  real yc = y < alpha ? alpha : yc1;
+  real p = (yc - alpha) / (beta - alpha);
+  real mid_or_hi = y > beta ? 1.0 : p;
+  return y < alpha ? 0.0 : mid_or_hi;
+}

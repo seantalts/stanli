@@ -228,7 +228,6 @@ struct MirIslandOptions {
   // transforms' terms. False gives the density that CmdStan's optimize
   // maximizes by default. write_array never adds them.
   bool include_jacobian = true;
-  bool stdlib_emit_primitives = false;
   // The caller's propto__, which `_lupdf` calls inherit.
   bool propto = true;
   // Inside a user function body that the caller is lowering: whether each
@@ -401,6 +400,33 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
 // outside the core list, no fmax/fmin, and in-order reductions only. Fails
 // closed; `why` names the first op refused.
 bool exact_direct_callback(const StanLirProgram& program, std::string* why);
+
+// A part of a stdlib density (stdlib_mir.hpp: StdlibDensity) that a pass
+// or a tool lowers into a function that it is building: the arguments, and
+// what the stdlib intrinsics give.
+struct StdlibPartCall {
+  // The functions that the part's calls name (StdlibDensity::funs).
+  const std::map<std::string, const mir::FunDef*>* funs = nullptr;
+  // One value per formal: an I32 for an int, an F64 for a real.
+  std::vector<ValueId> args;
+  // The arguments that are autodiff, as bits (include_summand).
+  uint32_t autodiff = 0;
+  bool propto = false;
+  // stanli_idx(): an I32 value, or invalid for 0.
+  ValueId idx;
+  // When not null, include_summand(G) is bit g of `keep`, where G is
+  // (*gates)[g]: a C++ kernel's variant keeps a set of terms that no
+  // activity alone may give.
+  const std::vector<uint32_t>* gates = nullptr;
+  uint32_t keep = 0;
+};
+
+// Lowers the body of `f`, a stdlib function or a part of one, into the
+// current region of `b`, in function `fn`, and returns its result (invalid
+// for a void function). What the lowering refuses is a defect of the
+// stdlib function, which throws std::logic_error.
+ValueId lower_stdlib_part(Builder& b, uint32_t fn, const mir::FunDef& f,
+                          const StdlibPartCall& call);
 
 }  // namespace ir
 }  // namespace stanli

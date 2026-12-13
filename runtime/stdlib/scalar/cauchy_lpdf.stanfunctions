@@ -1,0 +1,14 @@
+// cauchy_lpdf(y | mu, sigma), after Stan Math's prim/prob/cauchy_lpdf.hpp.
+real cauchy_lpdf(real y, real mu, real sigma) {
+  if (any_empty()) return 0;
+  if (!include_summand(y, mu, sigma)) return 0;
+  check_not_nan("cauchy_lpdf", "Random variable", y);
+  check_finite("cauchy_lpdf", "Location parameter", mu);
+  check_positive_finite("cauchy_lpdf", "Scale parameter", sigma);
+  real lp = 0;
+  if (include_summand(y, mu, sigma)) lp += -log1p(square((y - mu) / sigma));
+  if (include_summand())
+    lp += -1.14472988584940017414342735135305871165;  // -log(pi)
+  if (include_summand(sigma)) lp += -log(sigma);
+  return lp;
+}

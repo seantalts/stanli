@@ -1,0 +1,11 @@
+// pareto_type_2_cdf(y | mu, lambda, alpha), after Stan Math's
+// prim/prob/pareto_type_2_cdf.hpp.
+real pareto_type_2_cdf(real y, real mu, real lambda, real alpha) {
+  if (any_empty()) return 1;
+  check_nonnegative("pareto_type_2_cdf", "Random variable", y);
+  check_positive_finite("pareto_type_2_cdf", "Scale parameter", lambda);
+  check_positive_finite("pareto_type_2_cdf", "Shape parameter", alpha);
+  check_greater_or_equal("pareto_type_2_cdf", "Random variable", y, mu);
+  real u = (y - mu) / lambda;
+  return -expm1(-alpha * log1p(u));
+}

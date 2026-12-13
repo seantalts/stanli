@@ -1061,7 +1061,7 @@ class MirInterp {
       values.push_back(std::move(v));
     }
     // The stdlib's functions call each other, not the model's.
-    MirInterp sub(stdlib_functions(), where_, hooks_);
+    MirInterp sub(stdlib_functions(e.name), where_, hooks_);
     sub.native_extrema_ = native_extrema_;
     sub.udf_depth_ = udf_depth_ + 1;
     sub.propto_ctx_ = propto(e);

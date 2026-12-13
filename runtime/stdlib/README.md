@@ -1,37 +1,39 @@
 # runtime/stdlib: Stan functions that stanli runs in place of Stan Math
 
-This directory holds two libraries.
+Each `.stanfunctions` file under `matrix/`, `scalar/` and `special/`
+defines one Stan function, with its overloads and any pullback, under the
+name of the Stan Math function that it replaces. `tools/stdlib_emit/gen_stdlib_mir.py`
+compiles each file with `stanc --stdlib`, together with the helpers of
+`common/` and `special/` that it calls, to its own portable MIR program,
+and the build embeds those programs (`gen/stdlib_mir.inc`).
+`gen/stdlib_names.inc` names the functions of each program, so a model
+decodes only the programs of the functions that it calls
+(`runtime/src/stdlib_mir.cpp`). When a model calls a function that this
+library defines, the MIR lowering (`Lowerer::stdlib_call` in
+`runtime/src/stanlir_lower_mir.cpp`) and the MIR interpreter
+(`MirInterp::stdlib_call` in `runtime/include/stanli/mir_interp.hpp`)
+inline it at the call.
 
-- **`stdlib.stan`** and the directories `common/`, `matrix/` and
-  `special/`. These are Stan functions that `stanc --stdlib` compiles to
-  one portable MIR program, which the build embeds
-  (`gen/stdlib_mir.inc`). When a model calls a Stan function that this
-  library defines, the MIR lowering (`Lowerer::stdlib_call` in
-  `runtime/src/stanlir_lower_mir.cpp`) and the MIR interpreter
-  (`MirInterp::stdlib_call` in `runtime/include/stanli/mir_interp.hpp`)
-  inline the stdlib function at the call. `runtime/src/stdlib_mir.cpp`
-  decodes the program and chooses the overload.
-- **The `*.stan` files at the top level** (`normal.stan`, `gamma_lcdf.stan`
-  and the like). These are the scalar density families that
-  `tools/stdlib_emit/gen_stdlib.py` turns into C++ (`gen/*.inc`). That
-  pipeline is separate and is not described here.
+The scalar densities of `scalar/` also become C++ kernels: see
+[Scalar densities](#scalar-densities).
 
 ## Layout
 
 | Path | What it holds |
 | --- | --- |
-| `stdlib.stan` | A `functions` block that `#include`s every file below. |
 | `common/checks.stanfunctions` | Stan Math's argument checks, with its messages. |
+| `common/matrix_checks.stanfunctions` | The checks of matrix arguments. |
 | `common/math.stanfunctions` | Helpers that several functions share (`lkj_constant`, `symmetric_part`, `log_determinant_chol`). |
-| `matrix/*.stanfunctions` | `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp` and their Cholesky forms, one density per file. |
-| `special/*.stanfunctions` | Functions with a hand-written derivative (`@vjp`): `std_normal_lcdf`, `std_normal_lccdf`, `log_inv_logit_diff`. |
-| `gen/stdlib_mir.inc`, `gen/stdlib_names.inc` | Generated. Do not edit them. |
+| `common/log_Phi_std.stanfunctions`, `log_erfc_dx.stanfunctions`, `log1m_exp_pos.stanfunctions` | Helpers of the scalar densities. |
+| `matrix/*.stanfunctions` | `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp` and their Cholesky forms. |
+| `scalar/*.stanfunctions` | The scalar densities, CDFs and LPMFs: `normal_lpdf`, `gamma_lcdf`, `poisson_lpmf` and 85 more. |
+| `special/*.stanfunctions` | Functions with a hand-written derivative (`@vjp`): `std_normal_lcdf_scaled`, `log_inv_logit_diff`. |
+| `gen/` | Generated. Do not edit it. |
 
 ## Adding or changing a function
 
-1. Write it in a `.stanfunctions` file under `common/`, `matrix/`,
-   `scalar/` or `special/`, and `#include` that file from `stdlib.stan`.
-   The generator fails if `stdlib.stan` leaves out a file.
+1. Write it in its own `.stanfunctions` file under `matrix/`, `scalar/`
+   or `special/`, or as a helper under `common/`.
 2. Regenerate the embedded program:
 
        python3 tools/stdlib_emit/gen_stdlib_mir.py
@@ -71,7 +73,7 @@ lowering and the interpreter define them.
 | --- | --- |
 | `include_summand(x...)` | Stan Math's `include_summand<propto, T...>`: true without `propto`, or when any argument is an autodiff variable at this call. The lowering knows the answer when it lowers the call, so a term that `propto` drops costs nothing. |
 | `any_empty()` | True when a container argument of the outermost stdlib call is empty. |
-| `stanli_idx()` | The 1-based element that a vectorized check is checking, or 0 for a scalar argument. No function vectorizes a check yet, so it is always 0. |
+| `stanli_idx()` | The 1-based element that a vectorized call's check is checking, or 0 for a scalar argument. A scalar density's message prints it as Stan Math prints the element (`y[3]`). |
 | `fixed6(x)` | `x` itself. Inside a `reject`/`fatal_error` message it prints as `std::to_string` does (six decimals), as Stan Math prints the bound in `check_greater`. |
 | `ldlt_d(A)` | The diagonal `D` of Eigen's `LDLT` of `A`, as Stan Math's `check_ldlt_factor` and `check_pos_definite` compute it. It has no derivative: only checks read it. |
 
@@ -87,6 +89,43 @@ Stan Math's word for word; `tests/test_stdlib_matrix.cpp` compares them.
 Write the scans in a check to run to the end of the loop. With a
 `return` inside the loop, the lowering copies the loop body once per
 entry.
+
+## Scalar densities
+
+A file in `scalar/` defines one density, CDF or LPMF of scalar arguments
+with a C++ kernel (`STANLI_STDLIB_DENSITY_LIST`, `_LPMF_LIST` and
+`_CDF_LIST` in `optable.hpp`). `gamma_lpdf.stanfunctions` is typical:
+
+    real gamma_lpdf(real y, real alpha, real beta) {
+      check_positive_finite("gamma_lpdf", "Random variable", y);
+      ...
+      if (any_empty()) return 0;
+      if (!include_summand(y, alpha, beta)) return 0;
+      real lp = 0;
+      if (include_summand(alpha)) lp += -lgamma(alpha);
+      ...
+      return lp;
+    }
+
+Its statements come in the order that `StdlibDensity` in
+`runtime/include/stanli/stdlib_mir.hpp` states: the checks and the two
+returns of 0 in Stan Math's order, then the support guards
+(`if (cond) return negative_infinity();`), then the terms, each under the
+`include_summand` of the arguments that it reads. `stdlib_mir.cpp` splits
+the function into those parts, and two consumers read them:
+
+- `pass_inline_stdlib_densities` (`runtime/src/stanlir_stdlib_inline.cpp`)
+  lowers a model's call in place when its terms are small enough. It
+  drops the terms that `propto` excludes for the call's arguments.
+- `tools/stdlib_emit/gen_stdlib.py build-rel` prints each family's C++
+  kernel (`gen/<family>.inc`) from the parts, as `execution_manifest
+  --stdlib-table` lists them, and from the StanLIR of probe programs. Run
+  it after changing a file in `scalar/`; `--check` (the
+  `test_stdlib_generated` ctest) fails if a kernel is out of date.
+
+A scalar density takes its messages, check order and support from Stan
+Math, so `verify_refs` and `tests/test_stdlib_density.cpp` compare it with
+CmdStan and Stan Math.
 
 ## Custom derivatives (`@vjp`)
 

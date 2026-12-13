@@ -1,5 +1,10 @@
 # 2026-12-12 · One stdlib MIR program, the dense matrix densities, and `@vjp` special functions
 
+> Stage 2B-2 ([scalar densities](2026-12-12-stdlib-scalar-migration.md))
+> replaced the single program with one program per function and removed
+> `OP_STD_NORMAL_LCDF_SCALAR`, `std_normal_lcdf.hpp` and
+> `stdlib_inline.inc`. This record describes the code as of `61f3c17f1`.
+
 Stage 2B-1 of the unified stdlib (`stanc --stdlib`) and custom-VJP (`@vjp`)
 work. Base: `1d3f87526` (Step 2A, `@vjp` in user functions). Machine: Apple
 M-series laptop, release build with the JIT and the embedded stanc3.

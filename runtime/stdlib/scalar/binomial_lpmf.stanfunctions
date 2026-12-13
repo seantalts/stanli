@@ -1,0 +1,19 @@
+// binomial_lpmf(n | N, theta), after Stan Math's prim/prob/binomial_lpmf.hpp.
+real binomial_lpmf(int n, int N, real theta) {
+  check_bounded_int("binomial_lpmf", "Successes variable", n, 0, N);
+  check_greater_or_equal_zero_int("binomial_lpmf", "Population size parameter", N);
+  check_bounded("binomial_lpmf", "Probability parameter", theta, 0, 1);
+  if (any_empty()) return 0;
+  if (!include_summand(theta)) return 0;
+  real lp = 0;
+  if (include_summand()) lp += lchoose(N, n);
+  if (include_summand(theta)) {
+    // Clamp untaken log/log1m arms away from 0/1 to avoid 0 / 0 in AD.
+    real t1 = n == 0.0 ? 1.0 : theta;
+    real t2 = n == N ? 0.0 : theta;
+    real p1 = n * log(t1);
+    real p2 = (N - n) * log1m(t2);
+    lp += (n == 0.0 ? 0.0 : p1) + (n == N ? 0.0 : p2);
+  }
+  return lp;
+}

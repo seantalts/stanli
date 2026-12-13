@@ -98,14 +98,9 @@ def lower_stan(tool, manifest, work, name, stan_src, data_dict):
         check=True)
     res = subprocess.run(
         [str(manifest), str(sexp), str(dj), "--program", "--messages",
-         "--cse-regroup", "--adj-cells", "--stdlib-primitives"],
+         "--cse-regroup", "--adj-cells"],
         check=True, capture_output=True, text=True)
     return res.stdout
-
-
-def load_funcs(stem):
-    txt = (REPO / "runtime" / "stdlib" / f"{stem}.stan").read_text()
-    return txt[txt.index("functions {"):]
 
 
 def build_models(tool, manifest, work, n_elems=65):
@@ -113,46 +108,33 @@ def build_models(tool, manifest, work, n_elems=65):
     emitted = []
 
     # 1. normal(y[N], mu[N], sigma) — mixed vector + scalar
-    normal_stan = load_funcs("normal") + """
+    normal_stan = """
 data { int<lower=1> N; }
 parameters { vector[N] y; vector[N] mu; real sigma; }
 model {
-  for (n in 1:N) normal_check1(y[n], n);
-  for (n in 1:N) normal_check2(mu[n], n);
-  normal_check3(sigma, 0);
-  for (n in 1:N) target += normal_t1() + normal_t2(sigma) + normal_t3(y[n], mu[n], sigma);
+  for (n in 1:N) target += normal_lpdf(y[n] | mu[n], sigma);
 }
 """
     ir_txt = lower_stan(tool, manifest, work, "normal", normal_stan, {"N": n_elems})
     emitted.append(core_cpp_printer.print_core_cpp(ir_txt, fn_name="core_normal"))
 
     # 2. gamma(y[N], alpha[N], beta_p) — kForBlock + lgamma + comp_cell
-    gamma_stan = load_funcs("gamma") + """
+    gamma_stan = """
 data { int<lower=1> N; }
 parameters { vector[N] y; vector[N] alpha; real beta_p; }
 model {
-  for (n in 1:N) gamma_check1(y[n], n);
-  for (n in 1:N) gamma_check2(alpha[n], n);
-  gamma_check3(beta_p, 0);
-  for (n in 1:N)
-    target += gamma_t1(alpha[n]) + gamma_t2(alpha[n], beta_p)
-            + gamma_t3(y[n], alpha[n]) + gamma_t4(y[n], beta_p);
+  for (n in 1:N) target += gamma_lpdf(y[n] | alpha[n], beta_p);
 }
 """
     ir_txt = lower_stan(tool, manifest, work, "gamma", gamma_stan, {"N": n_elems})
     emitted.append(core_cpp_printer.print_core_cpp(ir_txt, fn_name="core_gamma"))
 
     # 3. beta(y[N], alpha[N], beta_p) — kForBlock without kForChunkReduce
-    beta_stan = load_funcs("beta") + """
+    beta_stan = """
 data { int<lower=1> N; }
 parameters { vector[N] y; vector[N] alpha; real beta_p; }
 model {
-  for (n in 1:N) beta_check1(alpha[n], n);
-  beta_check2(beta_p, 0);
-  for (n in 1:N) beta_check3(y[n], n);
-  for (n in 1:N)
-    target += beta_t1(alpha[n]) + beta_t2(beta_p) + beta_t3(y[n], alpha[n])
-            + beta_t4(y[n], beta_p) + beta_t5(alpha[n], beta_p);
+  for (n in 1:N) target += beta_lpdf(y[n] | alpha[n], beta_p);
 }
 """
     ir_txt = lower_stan(tool, manifest, work, "beta", beta_stan, {"N": n_elems})
@@ -163,17 +145,11 @@ model {
     emitted.append(beta_cpp)
 
     # 4. student_t(y[N], nu, mu[N], sigma) — sqrt + log1p + lgamma
-    st_stan = load_funcs("student_t") + """
+    st_stan = """
 data { int<lower=1> N; }
 parameters { vector[N] y; real nu; vector[N] mu; real sigma; }
 model {
-  for (n in 1:N) student_t_check1(y[n], n);
-  student_t_check2(nu, 0);
-  for (n in 1:N) student_t_check3(mu[n], n);
-  student_t_check4(sigma, 0);
-  for (n in 1:N)
-    target += student_t_t1(y[n], nu, mu[n], sigma) + student_t_t2()
-            + student_t_t3(nu) + student_t_t4(sigma);
+  for (n in 1:N) target += student_t_lpdf(y[n] | nu, mu[n], sigma);
 }
 """
     ir_txt = lower_stan(tool, manifest, work, "student_t", st_stan, {"N": n_elems})
@@ -181,13 +157,11 @@ model {
 
     # 5. bernoulli_logit(y[N], alpha[N]) — Select + exp + log1p + SelectRoute
     bl_y = [i % 2 for i in range(n_elems)]
-    bl_stan = load_funcs("bernoulli_logit") + """
+    bl_stan = """
 data { int<lower=1> N; array[N] int y; }
 parameters { vector[N] alpha; }
 model {
-  for (n in 1:N) bernoulli_logit_check1(y[n], n);
-  for (n in 1:N) bernoulli_logit_check2(alpha[n], n);
-  for (n in 1:N) target += bernoulli_logit_t1(y[n], alpha[n]);
+  for (n in 1:N) target += bernoulli_logit_lpmf(y[n] | alpha[n]);
 }
 """
     ir_txt = lower_stan(tool, manifest, work, "bernoulli_logit", bl_stan,
@@ -195,13 +169,13 @@ model {
     emitted.append(core_cpp_printer.print_core_cpp(ir_txt, fn_name="core_bernoulli_logit"))
 
     # 6. exponential(y[N], beta_p) — log + N*inv hoist + kForBlock
-    exp_stan = load_funcs("exponential") + """
+    exp_stan = """
 data { int<lower=1> N; }
 parameters { vector[N] y; real beta_p; }
 model {
-  for (n in 1:N) exponential_check1(y[n], n);
-  exponential_check2(beta_p, 0);
-  for (n in 1:N) target += exponential_t1(beta_p) + exponential_t2(y[n], beta_p);
+  // Its terms written out: a vectorized exponential_lpdf stays a kernel
+  // call (it is not in stdlib_vec_inline_graduated).
+  for (n in 1:N) target += log(beta_p) - beta_p * y[n];
 }
 """
     ir_txt = lower_stan(tool, manifest, work, "exponential", exp_stan, {"N": n_elems})
@@ -234,23 +208,24 @@ model {
     emitted.append(core_cpp_printer.print_core_cpp(bl1_ir, fn_name="core_bernoulli_logit_1"))
 
     # 9. P1 #1 / P1 #3 / P2 #6: gen_stdlib.py --core-printer end-to-end on
-    #    uniform (with support predicate), gamma (65 elems), poisson
-    #    (OP_SPECIAL_ELEMENTWISE multiply_log), and binomial (N/n arg names).
+    #    lognormal (with support predicate), gamma (65 elems), poisson
+    #    (MultiplyLog). An elementwise binomial_lpmf call of two int arrays
+    #    stays a kernel call, which the core printer does not print.
     table = gen_stdlib.read_table(manifest)
     env = (tool, manifest, work)
-    for stem, n_e, idata, fname in (
-        ("uniform", 4, None, "core_hook_uniform"),
-        ("gamma", n_elems, None, "core_hook_gamma"),
-        ("poisson", n_elems, {"y": [(i % 5) for i in range(n_elems)]}, "core_hook_poisson"),
-        ("binomial", n_elems,
-         {"n": [i % 4 for i in range(n_elems)], "N": [4 + (i % 3) for i in range(n_elems)]},
-         "core_hook_binomial"),
+    for name, n_e, idata, fname in (
+        ("lognormal_lpdf", 4, None, "core_hook_lognormal"),
+        ("gamma_lpdf", n_elems, None, "core_hook_gamma"),
+        ("poisson_lpmf", n_elems, {"y": [(i % 5) for i in range(n_elems)]}, "core_hook_poisson"),
     ):
-        fam = gen_stdlib.parse_source(REPO / "runtime" / "stdlib" / f"{stem}.stan", table)
+        fam = table[name]
+        stem = fam["base"]
         cpp = gen_stdlib.emit_family_core(fam, env, n_elems=n_e, int_data=idata, fn_name=fname)
         if stem == "poisson":
-            assert "ir::special_value" in cpp and "ir::special_pullback" in cpp, (
-                "expected OP_SPECIAL_ELEMENTWISE special_value/special_pullback in poisson")
+            # lmultiply(y, lambda) is BinaryOp::MultiplyLog (19).
+            assert ("binary_value_of<(ir::BinaryOp)19>" in cpp and
+                    "binary_pullback_of<(ir::BinaryOp)19>" in cpp), (
+                "expected MultiplyLog value and pullback in poisson")
         emitted.append(cpp)
 
     return "\n".join(emitted)
@@ -558,40 +533,38 @@ int main() {
                  lp, g, ref_lp, ref_g);
     }
 
-    // 9. P1 #3: gen_stdlib --core-printer on uniform (in-support + out-of-support with prior)
+    // 9. P1 #3: gen_stdlib --core-printer on lognormal (in-support +
+    //    out-of-support with prior)
     {
       constexpr int U = 4;
-      // In-support: y in (alpha, beta)
       std::vector<double> x(3 * U);
       for (int i = 0; i < U; ++i) {
         x[i] = 0.25 + 0.1 * i;           // y
-        x[U + i] = 0.0;                  // alpha
-        x[2 * U + i] = 1.0 + 0.5 * i;    // beta
+        x[U + i] = -0.5 + 0.25 * i;      // mu
+        x[2 * U + i] = 1.0 + 0.5 * i;    // sigma
       }
       auto [ref_lp, ref_g] = stan_math_ad(x, [&](const auto& v) {
-        Eigen::Matrix<stan::math::var, -1, 1> y(U), a(U), b(U);
-        for (int i = 0; i < U; ++i) { y[i] = v[i]; a[i] = v[U + i]; b[i] = v[2 * U + i]; }
-        return stan::math::uniform_lpdf(y, a, b);
+        Eigen::Matrix<stan::math::var, -1, 1> y(U), mu(U), sigma(U);
+        for (int i = 0; i < U; ++i) { y[i] = v[i]; mu[i] = v[U + i]; sigma[i] = v[2 * U + i]; }
+        return stan::math::lognormal_lpdf(y, mu, sigma);
       });
       double lp = 0.0;
       std::vector<double> g(3 * U, 0.0);
-      core_hook_uniform(x.data(), &lp, g.data());
-      check_pair("hook_uniform_in",
+      core_hook_lognormal(x.data(), &lp, g.data());
+      check_pair("hook_lognormal_in",
                  lp, g, ref_lp, ref_g);
 
-      // Out-of-support: y[0] = 2.0, alpha[0] = 0.0, beta[0] = 1.0 with active prior!
+      // Out of the support: y[0] = 0 with an active prior.
       auto x_oos = x;
-      x_oos[0] = 2.0;
-      x_oos[U] = 0.0;
-      x_oos[2 * U] = 1.0;
+      x_oos[0] = 0.0;
       double lp_prior = 9.5;
       std::vector<double> g_prior(3 * U, 2.75);
-      core_hook_uniform(x_oos.data(), &lp_prior, g_prior.data());
+      core_hook_lognormal(x_oos.data(), &lp_prior, g_prior.data());
       check(std::isinf(lp_prior) && lp_prior < 0.0,
-            "hook_uniform out-of-support sets lp = -inf");
+            "hook_lognormal out-of-support sets lp = -inf");
       bool preserved = true;
       for (double gi : g_prior) preserved &= (gi == 2.75);
-      check(preserved, "hook_uniform out-of-support preserves prior grad");
+      check(preserved, "hook_lognormal out-of-support preserves prior grad");
     }
 
     // 10. P1 #1: gen_stdlib --core-printer on gamma (65 elems, all vector params)
@@ -634,28 +607,7 @@ int main() {
                  lp, g, ref_lp, ref_g);
     }
 
-    // 12. P2 #6: gen_stdlib --core-printer on binomial (N / n parameter name collision)
-    {
-      std::vector<int> ns(N), Ns(N);
-      std::vector<double> x(N);
-      for (int i = 0; i < N; ++i) {
-        ns[i] = i % 4;
-        Ns[i] = 4 + (i % 3);
-        x[i] = 0.1 + 0.8 * (double)i / (double)N;
-      }
-      auto [ref_lp, ref_g] = stan_math_ad(x, [&](const auto& v) {
-        Eigen::Matrix<stan::math::var, -1, 1> th(N);
-        for (int i = 0; i < N; ++i) th[i] = v[i];
-        return stan::math::binomial_lpmf(ns, Ns, th);
-      });
-      double lp = 0.0;
-      std::vector<double> g(N, 0.0);
-      core_hook_binomial(x.data(), &lp, g.data());
-      check_pair("hook_binomial",
-                 lp, g, ref_lp, ref_g);
-    }
-
-  std::printf("[PASS] all 12 models + edge cases\n");
+  std::printf("[PASS] all 11 models + edge cases\n");
 
   return g_fail ? 1 : 0;
 }

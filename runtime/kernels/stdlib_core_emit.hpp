@@ -269,37 +269,6 @@ STANLI_CORE_NOINLINE inline void block_inv_logit(const double* in, double* out,
   for (int i = 0; i < nb; ++i) out[i] = stan::math::inv_logit(in[i]);
 }
 
-// Reject / FatalError helper preserving exact Stan MessageSpec formatting and
-// 1-based indices.
-[[noreturn]] inline void reject(MessageError error,
-                                std::initializer_list<const char*> chunks,
-                                std::initializer_list<bool> integer,
-                                std::initializer_list<double> values,
-                                bool bound_to_string = false) {
-  MessageSpec spec;
-  spec.error = error;
-  for (const char* c : chunks) spec.chunks.emplace_back(c);
-  for (bool i : integer) {
-    spec.shapes.emplace_back();
-    spec.shapes.back().integer = i;
-  }
-  std::vector<double> v(values);
-  std::string tail;
-  if (bound_to_string && !v.empty()) {
-    tail = std::to_string(v.back()) + spec.chunks.back();
-    v.pop_back();
-    spec.shapes.pop_back();
-    spec.chunks.pop_back();
-  }
-  throw_message(error, render_message(
-                           spec, v.size(),
-                           [&](size_t k) -> const MessageShape& {
-                             return spec.shapes[k];
-                           },
-                           [&](size_t k, int64_t) { return v[k]; }) +
-                           tail);
-}
-
 // Execution context for generated StanLIR-Core C++ functions.
 // Accumulates into local `lp`/`lp_comp` so a thrown Reject leaves the caller's
 // `frame.lp` and gradient completely untouched. When `any_oos` is set, the

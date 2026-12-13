@@ -27,7 +27,6 @@
 #include <stanli/mir_interp.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir_runner.hpp>
-#include <stanli/std_normal_lcdf.hpp>
 
 #include <stan/math.hpp>
 
@@ -136,6 +135,17 @@ uint64_t ulps(double a, double b) {
   return x > y ? x - y : y - x;
 }
 
+// Stan Math's std_normal_lcdf(x) and its derivative.
+double stan_math_lcdf(double x, double* deriv) {
+  stan::math::var xv = x;
+  stan::math::var yv = stan::math::std_normal_lcdf(xv);
+  stan::math::grad(yv.vi_);
+  *deriv = xv.adj();
+  const double v = yv.val();
+  stan::math::recover_memory();
+  return v;
+}
+
 bool same_or_nan(double a, double b) {
   return same_bits(a, b) || both_nan(a, b);
 }
@@ -201,30 +211,29 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
   };
   const Run one = run(mir, data_for(1.0), x);
 
-  // Against stanli's C++ reference (std_normal_lcdf.hpp), which the
-  // retired table op computed, and Stan Math.
+  // Against Stan Math, whose std_normal_lcdf and derivative the stdlib
+  // function follows formula for formula.
   uint64_t max_val_ulp = 0, max_grad_ulp = 0;
   double lp = 0, worst = 0, max_fd = 0, worst_fd = 0;
   for (size_t k = 0; k < K; ++k) {
-    double deriv = 0;
-    const double v = std_normal_lcdf_val_deriv(x[k], &deriv);
-    lp += v;
+    stan::math::var xv = x[k];
+    stan::math::var yv = stan::math::std_normal_lcdf(xv);
+    stan::math::grad(yv.vi_);
+    const double deriv = xv.adj();
+    lp += yv.val();
+    stan::math::recover_memory();
     if (ulps(one.grad[k], deriv) > max_grad_ulp) {
       max_grad_ulp = ulps(one.grad[k], deriv);
       worst = x[k];
     }
-    stan::math::var xv = x[k];
-    stan::math::var yv = stan::math::std_normal_lcdf(xv);
-    stan::math::grad(yv.vi_);
     const std::string at = "std_normal_lcdf'(" + std::to_string(x[k]) + ")";
-    near(at + " vs Stan Math", one.grad[k], xv.adj(), 1e-9);
-    stan::math::recover_memory();
+    near(at + " vs Stan Math", one.grad[k], deriv, 1e-9);
     // Central differences where the value is smooth and not saturated.
     if (std::fabs(x[k]) < 30 && x[k] < 8) {
       const double h = 1e-5 * std::max(1.0, std::fabs(x[k]));
-      const double fd =
-          (std_normal_lcdf_val(x[k] + h) - std_normal_lcdf_val(x[k] - h)) /
-          (2 * h);
+      const double fd = (stan::math::std_normal_lcdf(x[k] + h) -
+                         stan::math::std_normal_lcdf(x[k] - h)) /
+                        (2 * h);
       const double rel = std::fabs(one.grad[k] - fd) / std::fabs(fd);
       if (rel > max_fd) max_fd = rel, worst_fd = x[k];
     }
@@ -232,14 +241,13 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
   near("std_normal_lcdf: log density", one.lp, lp, 1e-13);
   std::printf(
       "std_normal_lcdf: %zu points, max %llu ULP from "
-      "std_normal_lcdf.hpp's derivative (at %.17g); max relative "
+      "Stan Math's derivative (at %.17g); max relative "
       "difference %.3g from finite differences (at %.17g)\n",
       K, (unsigned long long)max_grad_ulp, worst, max_fd, worst_fd);
-  // Measured: 7 ULP, at y = -1.125, in A&S 7.1.26's alternating
-  // polynomial. The program contracts it into FMAs and the reference does
-  // not; a 50-digit evaluation of the same formula puts each 3.6 ULP from
-  // the exact result, on opposite sides.
-  expect_true("std_normal_lcdf: derivative within 8 ULP of the reference",
+  // Measured: 7 ULP, at y = -1.5625, in A&S 7.1.26's alternating
+  // polynomial, which the program contracts into FMAs and Stan Math does
+  // not.
+  expect_true("std_normal_lcdf: derivative within 8 ULP of Stan Math",
               max_grad_ulp <= 8);
   // Measured: 6.0e-5, at y = 4.10 (s = 2.9, where the derivative's pieces
   // meet). Stan Math's derivative is an approximation with this method
@@ -247,8 +255,8 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
   expect_true("std_normal_lcdf: derivative within 1e-4 of finite differences",
               max_fd <= 1e-4);
 
-  // Values point by point, through MirInterp<double>, against the
-  // reference: the same operations in the same order.
+  // Values point by point, through MirInterp<double>, against Stan Math,
+  // which runs the same operations in the same order (measured: 0 ULP).
   {
     mir::Expr call;
     call.kind = mir::Expr::FunApp;
@@ -267,7 +275,8 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
       e.r = {y};
       interp.env()["y"] = e;
       const double got = interp.eval(call).r.at(0);
-      max_val_ulp = std::max(max_val_ulp, ulps(got, std_normal_lcdf_val(y)));
+      max_val_ulp =
+          std::max(max_val_ulp, ulps(got, stan::math::std_normal_lcdf(y)));
     }
     // And through MirInterp<var>: the pullback runs in the reverse pass.
     uint64_t max_var_ulp = 0;
@@ -286,10 +295,10 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
            3.7 * one.grad[k], 4e-16 * 4);
     }
     std::printf(
-        "std_normal_lcdf: values max %llu ULP from the reference; "
+        "std_normal_lcdf: values max %llu ULP from Stan Math; "
         "MirInterp<var> gradients max %llu ULP from the program's\n",
         (unsigned long long)max_val_ulp, (unsigned long long)max_var_ulp);
-    expect_true("std_normal_lcdf: values within 2 ULP of the reference",
+    expect_true("std_normal_lcdf: values within 2 ULP of Stan Math",
                 max_val_ulp <= 2);
   }
 
@@ -338,10 +347,10 @@ model { target += std_normal_lcdf(y + z); }
 
   parity("std_normal_lcdf", mir, data_for(-2.5), x);
 
-  // std_normal_lccdf(y) is the same function of -y, as the scalar pipeline
-  // that it replaces computed it: its value and gradient against the
-  // reference at -y, out past y = 8.25, where the value is far below the
-  // smallest normal number, and its errors.
+  // std_normal_lccdf(y) is std_normal_lcdf(-y). Test its value and
+  // gradient against Stan Math's std_normal_lcdf at -y, out past
+  // y = 8.25, where the value is far below the smallest normal number, and
+  // test its errors (measured: 7 ULP).
   {
     const std::string lsrc = R"(
 data { int K; }
@@ -356,15 +365,15 @@ model { for (k in 1:K) target += std_normal_lccdf(x[k]); }
     double lp = 0;
     for (size_t k = 0; k < y.size(); ++k) {
       double deriv = 0;
-      lp += std_normal_lcdf_val_deriv(-y[k], &deriv);
+      lp += stan_math_lcdf(-y[k], &deriv);
       worst = std::max(worst, ulps(r.grad[k], -deriv));
     }
     near("std_normal_lccdf: log density", r.lp, lp, 1e-13);
     std::printf(
         "std_normal_lccdf: %zu points, max %llu ULP from the "
-        "reference's derivative\n",
+        "derivative of Stan Math's std_normal_lcdf at -y\n",
         y.size(), (unsigned long long)worst);
-    expect_true("std_normal_lccdf: derivative within 8 ULP of the reference",
+    expect_true("std_normal_lccdf: derivative within 8 ULP of Stan Math",
                 worst <= 8);
     const std::string one_src = R"(
 data { real y; }

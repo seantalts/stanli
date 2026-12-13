@@ -2338,8 +2338,8 @@ if(Python3_Interpreter_FOUND)
                            DIRECTORY)
     set_tests_properties(test_stdlib_generated PROPERTIES ENVIRONMENT
       "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
-    # The same for the Stan functions of runtime/stdlib/stdlib.stan, whose
-    # portable MIR the build embeds as it is (runtime/stdlib/gen).
+    # The same for the Stan functions of runtime/stdlib, whose portable MIR
+    # the build embeds as it is (runtime/stdlib/gen).
     add_test(NAME test_stdlib_mir_generated
              COMMAND ${Python3_EXECUTABLE}
                      tools/stdlib_emit/gen_stdlib_mir.py --check

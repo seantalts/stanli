@@ -1,0 +1,8 @@
+// rayleigh_lccdf(y | sigma), after Stan Math's prim/prob/rayleigh_lccdf.hpp.
+real rayleigh_lccdf(real y, real sigma) {
+  check_greater_or_equal_zero("rayleigh_lccdf", "Random variable", y);
+  check_positive("rayleigh_lccdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (is_inf(y)) return negative_infinity();
+  return -0.5 * square(y / sigma);
+}

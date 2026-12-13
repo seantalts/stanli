@@ -1,0 +1,11 @@
+// loglogistic_cdf(y | alpha, beta), after Stan Math's
+// prim/prob/loglogistic_cdf.hpp.
+real loglogistic_cdf(real y, real alpha, real beta) {
+  check_greater_or_equal_zero("loglogistic_cdf", "Random variable", y);
+  check_positive_finite("loglogistic_cdf", "Scale parameter", alpha);
+  check_positive_finite("loglogistic_cdf", "Shape parameter", beta);
+  if (any_empty()) return 1;
+  real ys = y == 0.0 ? 1.0 : y;
+  real p = inv(1.0 + pow(alpha / ys, beta));
+  return y == 0.0 ? 0.0 : p;
+}

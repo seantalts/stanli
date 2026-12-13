@@ -1,0 +1,10 @@
+// pareto_cdf(y | y_min, alpha), after Stan Math's prim/prob/pareto_cdf.hpp.
+real pareto_cdf(real y, real y_min, real alpha) {
+  if (any_empty()) return 1;
+  check_greater_or_equal_zero("pareto_cdf", "Random variable", y);
+  check_positive_finite("pareto_cdf", "Scale parameter", y_min);
+  check_positive_finite("pareto_cdf", "Shape parameter", alpha);
+  real ys = y <= y_min ? y_min : y;
+  real p = -expm1(alpha * (log(y_min) - log(ys)));
+  return y <= y_min ? 0.0 : p;
+}

@@ -70,7 +70,11 @@ The dense densities first waited for a values-only LDLT
 ([2026-12-12, matrix densities](../../../notes/execution/2026-12-12-stdlib-matrix-densities.md));
 with it they prepare in 2–5 ms, and their gradients are level or faster
 ([2026-12-12, one stdlib program](../../../notes/execution/2026-12-12-stdlib-unified-mir.md)).
-The scalar density families of `gen_stdlib.py` are next.
+The 88 scalar densities, CDFs and LPMFs are one Stan function per file in
+`runtime/stdlib/scalar`; the inline pass and `gen_stdlib.py`'s kernels
+both read their parts, and models that call several CDF families prepare
+about 1 ms slower for it
+([2026-12-12, scalar densities](../../../notes/execution/2026-12-12-stdlib-scalar-migration.md)).
 
 Dynamic storage, general call frames/recursion, some active-density solver
 inputs, and preparation/initialization remain distinct contracts. Verify exact

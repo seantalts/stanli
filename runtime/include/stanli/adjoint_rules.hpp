@@ -2,7 +2,6 @@
 #define STANLI_ADJOINT_RULES_HPP
 
 #include <stanli/optable.hpp>
-#include <stanli/std_normal_lcdf.hpp>
 
 #include <stan/math.hpp>
 
@@ -321,7 +320,6 @@ struct UnaryRule;
     static double delta(double x, double y, double seed) { return (DELTA); } \
   };
 STANLI_SCALAR_UNARY_LIST(STANLI_DEFINE_UNARY_RULE)
-STANLI_INTERNAL_UNARY_LIST(STANLI_DEFINE_UNARY_RULE)
 #undef STANLI_DEFINE_UNARY_RULE
 
 // The values that a register-program unary's pullback reads: its argument x,

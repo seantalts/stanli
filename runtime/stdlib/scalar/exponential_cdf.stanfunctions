@@ -1,0 +1,7 @@
+// exponential_cdf(y | beta), after Stan Math's prim/prob/exponential_cdf.hpp.
+real exponential_cdf(real y, real beta) {
+  check_greater_or_equal_zero("exponential_cdf", "Random variable", y);
+  check_positive_finite("exponential_cdf", "Inverse scale parameter", beta);
+  if (any_empty()) return 1;
+  return -expm1(-beta * y);
+}

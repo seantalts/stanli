@@ -1,0 +1,23 @@
+// frechet_cdf(y | alpha, sigma), after Stan Math's prim/prob/frechet_cdf.hpp.
+real frechet_cdf(real y, real alpha, real sigma) {
+  check_positive("frechet_cdf", "Random variable", y);
+  check_positive_finite("frechet_cdf", "Shape parameter", alpha);
+  check_positive_finite("frechet_cdf", "Scale parameter", sigma);
+  if (any_empty()) return 1;
+  real y_inf = abs(y) == positive_infinity() ? 1.0 : 0.0;
+  real ys = y_inf != 0.0 ? 1.0 : y;
+  real log_r = log(sigma) - log(ys);
+  real log_u = alpha * log_r;
+  real abs_lr_ok = abs(log_r) < 708.0 ? 1.0 : 0.0;
+  real lu_lt = log_u < 6.7 ? 1.0 : 0.0;
+  real use_pow = abs_lr_ok != 0.0 ? lu_lt : 0.0;
+  real sig_p = use_pow != 0.0 ? sigma : 1.0;
+  real ys_p = use_pow != 0.0 ? ys : 1.0;
+  real r_pow = sig_p / ys_p;
+  real u_pow = pow(r_pow, alpha);
+  real log_u_c = log_u < 6.7 ? log_u : 6.7;
+  real u_exp = exp(log_u_c);
+  real u = use_pow != 0.0 ? u_pow : u_exp;
+  real p = exp(-u);
+  return y_inf != 0.0 ? 1.0 : p;
+}

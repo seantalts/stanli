@@ -18,10 +18,8 @@ namespace stdlib {
 #include "../stdlib/gen/poisson_log.inc"
 #include "../stdlib/gen/yule_simon.inc"
 
-#define STANLI_CHECK_STDLIB_LPMF(code, fn, n_int, n_real, tier)    \
-  static_assert(stdlib_args(#fn) &&                                \
-                stdlib_args(#fn)->count() == (n_int) + (n_real) && \
-                fn##_family::kArgs == (n_int) + (n_real) &&        \
+#define STANLI_CHECK_STDLIB_LPMF(code, fn, n_int, n_real, tier) \
+  static_assert(fn##_family::kArgs == (n_int) + (n_real) &&     \
                 fn##_family::kIntArgs == (n_int));
 STANLI_STDLIB_LPMF_LIST(STANLI_CHECK_STDLIB_LPMF)
 #undef STANLI_CHECK_STDLIB_LPMF

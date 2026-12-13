@@ -1,0 +1,15 @@
+// double_exponential_lcdf(y | mu, sigma), after Stan Math's
+// prim/prob/double_exponential_lcdf.hpp.
+real double_exponential_lcdf(real y, real mu, real sigma) {
+  check_not_nan("double_exponential_lcdf", "Random variable", y);
+  check_finite("double_exponential_lcdf", "Location parameter", mu);
+  check_positive_finite("double_exponential_lcdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (y == negative_infinity()) return negative_infinity();
+  real z = (y - mu) / sigma;
+  real zl = z < 0.0 ? z : 0.0;
+  real zr = z < 0.0 ? 0.0 : z;
+  real fl = zl - 0.693147180559945309417232121458176568;
+  real fr = log1p(-0.5 * exp(-zr));
+  return z < 0.0 ? fl : fr;
+}

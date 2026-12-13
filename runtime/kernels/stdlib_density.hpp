@@ -28,6 +28,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_semantics.hpp>
+#include <stanli/stdlib_mir.hpp>
 
 #include <stan/math/prim/err.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
@@ -71,24 +72,6 @@ struct IntArgsTrait<F, std::void_t<decltype(F::kIntArgs)>> {
 };
 
 template <class F, class = void>
-struct NormTermsTrait {
-  static constexpr unsigned value = 0u;
-};
-template <class F>
-struct NormTermsTrait<F, std::void_t<decltype(F::kNormTerms)>> {
-  static constexpr unsigned value = F::kNormTerms;
-};
-
-template <class F, class = void>
-struct NormSignTrait {
-  static constexpr double value = 1.0;
-};
-template <class F>
-struct NormSignTrait<F, std::void_t<decltype(F::kNormSign)>> {
-  static constexpr double value = F::kNormSign;
-};
-
-template <class F, class = void>
 struct NoProptoTrait {
   static constexpr bool value = false;
 };
@@ -106,41 +89,6 @@ struct MultiplicativeTrait<F, std::void_t<decltype(F::kMultiplicative)>> {
   static constexpr bool value = F::kMultiplicative;
 };
 }  // namespace detail
-
-// A reject() of the family's Stan source: its message rendered as the
-// interpreter renders it, thrown as the interpreter throws it; with
-// bound_to_string, the last operand is formatted as Stan Math formats a
-// bound (std::to_string, StdlibBoundFormat::ToString).
-[[noreturn]] inline void reject(MessageError error,
-                                std::initializer_list<const char*> chunks,
-                                std::initializer_list<bool> integer,
-                                std::initializer_list<double> values,
-                                bool bound_to_string = false) {
-  MessageSpec spec;
-  spec.error = error;
-  for (const char* c : chunks) spec.chunks.emplace_back(c);
-  for (bool i : integer) {
-    spec.shapes.emplace_back();
-    spec.shapes.back().integer = i;
-  }
-  std::vector<double> v(values);
-  std::string tail;
-  if (bound_to_string && !v.empty()) {
-    // The bound and the chunk after it, formatted here; the rest renders
-    // as the interpreter renders it.
-    tail = std::to_string(v.back()) + spec.chunks.back();
-    v.pop_back();
-    spec.shapes.pop_back();
-    spec.chunks.pop_back();
-  }
-  throw_message(error, render_message(
-                           spec, v.size(),
-                           [&](size_t k) -> const MessageShape& {
-                             return spec.shapes[k];
-                           },
-                           [&](size_t k, int64_t) { return v[k]; }) +
-                           tail);
-}
 
 // A sum with Knuth's two-sum error term, added in order. The plain sum
 // alongside it decides once a term is not finite (the error term is then
@@ -677,9 +625,8 @@ struct DensityDesc {
   bool has_support;
   bool no_propto;
   bool multiplicative;
-  unsigned norm_terms;
-  double norm_sign;
-  StdlibChecks checks_order;
+  StdlibDensity::Order checks_order;
+  unsigned propto_args;
   unsigned none_variant;
   void (*check_scalar)(const double* x);
   double (*support)(const double* x);
@@ -729,9 +676,8 @@ constexpr DensityDesc make_density_desc_impl(
   d.has_support = F::kSupport;
   d.no_propto = detail::NoProptoTrait<F>::value;
   d.multiplicative = detail::MultiplicativeTrait<F>::value;
-  d.norm_terms = detail::NormTermsTrait<F>::value;
-  d.norm_sign = detail::NormSignTrait<F>::value;
-  d.checks_order = stdlib_args(F::kName)->checks;
+  d.checks_order = F::kChecksOrder;
+  d.propto_args = F::kProptoArgs;
   d.none_variant = F::kNone;
   d.check_scalar = &check_all_scalar<F>;
   d.support = &F::support;
@@ -800,7 +746,10 @@ template <int K, int kI>
     for (int t = 0; t < d.n_terms; ++t)
       if (!mode.propto || (d.term_args[t] & fam_active) != 0) keep |= 1u << t;
   }
-  const bool had_keep = keep != 0;
+  // Stan Math returns 0 for a propto call with no autodiff argument among
+  // these, before the support and the terms.
+  const bool had_keep =
+      d.no_propto || !mode.propto || (d.propto_args & fam_active) != 0;
   double x[K], g[K];
   const auto load_k = [&](int k, int64_t n) {
     if (k < kI)
@@ -812,8 +761,9 @@ template <int K, int kI>
     for (int k = 0; k < K; ++k) load_k(k, n);
   };
   const bool run_checks =
-      d.checks_order == StdlibChecks::First ||
-      (!empty && (d.checks_order == StdlibChecks::AfterEmpty || had_keep));
+      d.checks_order == StdlibDensity::Order::First ||
+      (!empty &&
+       (d.checks_order == StdlibDensity::Order::AfterEmpty || had_keep));
   constexpr double kNegInf = -std::numeric_limits<double>::infinity();
   if (!mode.elementwise && N == 1 && !empty) {
     load(0);

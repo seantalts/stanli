@@ -1,0 +1,31 @@
+// skew_normal_lpdf(y | mu, sigma, alpha), after Stan Math's
+// prim/prob/skew_normal_lpdf.hpp.
+real skew_normal_lpdf(real y, real mu, real sigma, real alpha) {
+  check_not_nan("skew_normal_lpdf", "Random variable", y);
+  check_finite("skew_normal_lpdf", "Location parameter", mu);
+  check_finite("skew_normal_lpdf", "Shape parameter", alpha);
+  check_positive("skew_normal_lpdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (!include_summand(y, mu, sigma, alpha)) return 0;
+  real lp = 0;
+  if (include_summand())
+    lp += -0.918938533204672741780329736405617639;  // -log(2 pi) / 2
+  if (include_summand(sigma)) lp += -log(sigma);
+  if (include_summand(y, mu, sigma)) lp += -0.5 * square((y - mu) / sigma);
+  if (include_summand(y, mu, sigma, alpha)) {
+    real d = y - mu;
+    real q = d / sigma;
+    real u = alpha * q;
+    real inv_sqrt2_hi = 0.70710678118654757273731092936941422522068023681640625;
+    real inv_sqrt2_lo = -4.8336466567264567255e-17;
+    real x = -u * inv_sqrt2_hi;
+    real dbl_max = 1.7976931348623157e308;
+    real sigma_fin = sigma > dbl_max ? alpha : sigma;
+    real r_q = fma(-q, sigma_fin, d);
+    real r_u = fma(alpha, q, -u) + alpha * (r_q / sigma);
+    real dx = -(fma(u, inv_sqrt2_hi, x) + u * inv_sqrt2_lo
+                + r_u * inv_sqrt2_hi);
+    lp += log_erfc_dx(x, dx);
+  }
+  return lp;
+}

@@ -1,0 +1,26 @@
+// student_t_lpdf(y | nu, mu, sigma), after Stan Math's
+// prim/prob/student_t_lpdf.hpp.
+real student_t_lpdf(real y, real nu, real mu, real sigma) {
+  check_not_nan("student_t_lpdf", "Random variable", y);
+  check_positive_finite("student_t_lpdf", "Degrees of freedom parameter", nu);
+  check_finite("student_t_lpdf", "Location parameter", mu);
+  check_positive_finite("student_t_lpdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (!include_summand(y, nu, mu, sigma)) return 0;
+  real lp = 0;
+  if (include_summand(y, nu, mu, sigma)) {
+    // Scale z by sqrt(nu) before squaring so subnormal nu cannot overflow
+    // the division pullback before the square pullback multiplies by 0.
+    real z = (y - mu) / sigma;
+    real u = z / sqrt(nu);
+    lp += -(0.5 * nu + 0.5) * log1p(square(u));
+  }
+  if (include_summand())
+    lp += -0.572364942924700087071713675676529355824;  // -log(sqrt(pi))
+  if (include_summand(nu)) {
+    real half_nu = 0.5 * nu;
+    lp += lgamma(half_nu + 0.5) - lgamma(half_nu) - 0.5 * log(nu);
+  }
+  if (include_summand(sigma)) lp += -log(sigma);
+  return lp;
+}

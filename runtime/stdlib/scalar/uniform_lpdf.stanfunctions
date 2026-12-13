@@ -1,0 +1,13 @@
+// uniform_lpdf(y | alpha, beta), after Stan Math's prim/prob/uniform_lpdf.hpp.
+real uniform_lpdf(real y, real alpha, real beta) {
+  check_not_nan("uniform_lpdf", "Random variable", y);
+  check_finite("uniform_lpdf", "Lower bound parameter", alpha);
+  check_finite("uniform_lpdf", "Upper bound parameter", beta);
+  check_greater("uniform_lpdf", "Upper bound parameter", beta, alpha);
+  if (any_empty()) return 0;
+  if (!include_summand(y, alpha, beta)) return 0;
+  if (y < alpha || y > beta) return negative_infinity();
+  real lp = 0;
+  if (include_summand(alpha, beta)) lp += -log(beta - alpha);
+  return lp;
+}

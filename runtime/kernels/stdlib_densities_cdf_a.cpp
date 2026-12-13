@@ -30,9 +30,8 @@ namespace stdlib {
 #include "../stdlib/gen/weibull_lccdf.inc"
 #include "../stdlib/gen/weibull_lcdf.inc"
 
-#define STANLI_CHECK_STDLIB_CDF(code, fn, n)                          \
-  static_assert(stdlib_args(#fn) && stdlib_args(#fn)->count() == n && \
-                fn##_family::kArgs == n);
+#define STANLI_CHECK_STDLIB_CDF(code, fn, n) \
+  static_assert(fn##_family::kArgs == n);
 STANLI_STDLIB_CDF_LIST_A(STANLI_CHECK_STDLIB_CDF)
 #undef STANLI_CHECK_STDLIB_CDF
 
@@ -48,6 +47,20 @@ void register_stdlib_cdf_a_kernels() {
                         dens::density_micro<n>));
   STANLI_STDLIB_CDF_LIST_A(STANLI_REGISTER_STDLIB_CDF)
 #undef STANLI_REGISTER_STDLIB_CDF
+}
+
+void stdlib_std_normal_lcdf(const double* x, int64_t n, double* val,
+                            double* deriv) {
+  using F = stdlib::std_normal_lcdf_family;
+  const unsigned v = F::variant(1u, 0u);
+  for (int64_t k = 0; k < n; ++k) {
+    if (!deriv) {
+      val[k] = F::element<false>(v, x + k, nullptr, nullptr, 1u);
+      continue;
+    }
+    deriv[k] = 0.0;
+    val[k] = F::element<true>(v, x + k, nullptr, deriv + k, 1u);
+  }
 }
 
 }  // namespace stanli

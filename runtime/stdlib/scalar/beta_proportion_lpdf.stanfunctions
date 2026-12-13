@@ -1,0 +1,23 @@
+// beta_proportion_lpdf(y | mu, kappa), after Stan Math's
+// prim/prob/beta_proportion_lpdf.hpp.
+real beta_proportion_lpdf(real y, real mu, real kappa) {
+  if (any_empty()) return 0;
+  check_positive("beta_proportion_lpdf", "Location parameter", mu);
+  check_less("beta_proportion_lpdf", "Location parameter", mu, 1.0);
+  check_positive_finite("beta_proportion_lpdf", "Precision parameter", kappa);
+  check_bounded("beta_proportion_lpdf", "Random variable", y, 0, 1);
+  if (!include_summand(y, mu, kappa)) return 0;
+  real lp = 0;
+  if (include_summand(kappa)) lp += lgamma(kappa);
+  if (include_summand(mu, kappa)) {
+    real a = mu * kappa;
+    real b = (1.0 - mu) * kappa;
+    lp += -lgamma(a) - lgamma(b);
+  }
+  if (include_summand(y, mu, kappa)) {
+    real a = mu * kappa;
+    real b = (1.0 - mu) * kappa;
+    lp += (a - 1.0) * log(y) + (b - 1.0) * log1m(y);
+  }
+  return lp;
+}

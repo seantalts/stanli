@@ -1,0 +1,37 @@
+// frechet_lpdf(y | alpha, sigma), after Stan Math's prim/prob/frechet_lpdf.hpp.
+real frechet_lpdf(real y, real alpha, real sigma) {
+  check_positive("frechet_lpdf", "Random variable", y);
+  check_positive_finite("frechet_lpdf", "Shape parameter", alpha);
+  check_positive_finite("frechet_lpdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (!include_summand(y, alpha, sigma)) return 0;
+  real lp = 0;
+  if (include_summand(alpha)) lp += log(alpha);
+  if (include_summand(y, alpha)) lp += -(alpha + 1.0) * log(y);
+  if (include_summand(alpha, sigma)) lp += alpha * log(sigma);
+  if (include_summand(y, alpha, sigma)) {
+    // (sigma / y)^alpha. The quotient z rounds, and the power multiplies that
+    // rounding by alpha. sigma - z y is exact in one fma, so
+    // c = alpha (sigma - z y) / sigma is alpha times z's relative error, and
+    // (z (1 + dz/z))^alpha = z^alpha (1 + c) to within a rounding while alpha
+    // is below about 1e8. Clamping c to [-0.5, 0.5] keeps (1 + c) positive and
+    // finite even if z overflows to +inf or y = +inf (making fma NaN), and
+    // multiplying p * (1 + c) keeps p = +inf at -inf rather than NaN.
+    real z = sigma / y;
+    real dbl_max = 1.7976931348623157e308;
+    real y_fin = y > dbl_max ? sigma : y;
+    real c = alpha * (fma(-z, y_fin, sigma) / sigma);
+    real p = pow(z, alpha);
+    // A finite y with z below DBL_MIN leaves z with few or no digits (or 0),
+    // which the power can raise to a large share of the density
+    // (alpha = 0.001); there p = exp(alpha (log sigma - log y)). The other
+    // arm's exponent is 0, so that neither overflows where it is not taken.
+    real z_sub = y > dbl_max ? 1.0 : z;
+    real lz_all = log(sigma) - log(y_fin);
+    real lz = z_sub < 2.2250738585072014e-308 ? lz_all : 0.0;
+    real p_sub = exp(alpha * lz);
+    real p_norm = p * (1.0 + fmin(fmax(c, -0.5), 0.5));
+    lp += -(z_sub < 2.2250738585072014e-308 ? p_sub : p_norm);
+  }
+  return lp;
+}

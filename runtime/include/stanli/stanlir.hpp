@@ -591,8 +591,7 @@ struct KernelSite {
   bool rematerializable = false;
 };
 
-// Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST or
-// STANLI_INTERNAL_UNARY_LIST (UnaryOp::Table).
+// Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
 bool is_table_unary(uint32_t opcode);
 
 // How many blocks of trips the interpreter has run (kForBlock), process-wide.

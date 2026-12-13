@@ -1,0 +1,19 @@
+// beta_neg_binomial_lpmf(y | r, alpha, beta), after Stan Math's
+// prim/prob/beta_neg_binomial_lpmf.hpp.
+real beta_neg_binomial_lpmf(int y, real r, real alpha, real beta) {
+  if (any_empty()) return 0;
+  check_greater_or_equal_zero_int("beta_neg_binomial_lpmf", "Failures variable", y);
+  check_positive_finite("beta_neg_binomial_lpmf", "Number of successes parameter",
+                        r);
+  check_positive_finite("beta_neg_binomial_lpmf", "Prior success parameter",
+                        alpha);
+  check_positive_finite("beta_neg_binomial_lpmf", "Prior failure parameter",
+                        beta);
+  if (!include_summand(r, alpha, beta)) return 0;
+  real lp = 0;
+  if (include_summand()) lp += -lgamma(y + 1.0);
+  if (include_summand(r, alpha, beta))
+    lp += lbeta(y + r, alpha + beta) + lgamma(y + beta) - lbeta(r, alpha)
+          - lgamma(beta);
+  return lp;
+}

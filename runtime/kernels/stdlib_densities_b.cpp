@@ -16,9 +16,8 @@ namespace stdlib {
 #include "../stdlib/gen/skew_normal.inc"
 #include "../stdlib/gen/student_t.inc"
 
-#define STANLI_CHECK_STDLIB(code, fn, n, tier)                        \
-  static_assert(stdlib_args(#fn) && stdlib_args(#fn)->count() == n && \
-                fn##_family::kArgs == n);
+#define STANLI_CHECK_STDLIB(code, fn, n, tier) \
+  static_assert(fn##_family::kArgs == n);
 STANLI_STDLIB_DENSITY_LIST_B(STANLI_CHECK_STDLIB)
 #undef STANLI_CHECK_STDLIB
 
