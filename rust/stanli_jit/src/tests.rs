@@ -2911,6 +2911,8 @@ fn only_loops_that_nest_no_loop_are_peeled() {
             1,
             "light {light}: expected single loop body:\n{clif}"
         );
+        // End-to-end compile check for both light and kernel-containing cases.
+        let _compiled = jit(&slr, 2);
         if light {
             let mut data = xs.to_vec();
             data.push((xs.len() - 1) as f64);
@@ -2919,31 +2921,53 @@ fn only_loops_that_nest_no_loop_are_peeled() {
     }
 }
 
-/// `Select(cond, log1p_checked(x), log1p_checked(-x))` must NEVER be made lazy
-/// (both when `OP_FLAG_MAY_THROW` is set and when a raw SLR1 sets only
-/// `LOG1P_CHECKED`), so `opt_level = 2` matches `opt_level = 0` and throws
-/// when the untaken arm has `x < -1`.
+/// `Select(cond, log1p_checked(x), log1p_checked(-x))` inside a non-unrolled
+/// loop must NEVER be made lazy (both when `OP_FLAG_MAY_THROW` is set and
+/// when a raw SLR1 sets only `LOG1P_CHECKED`), so `opt_level = 2` matches
+/// `opt_level = 0` and throws when the untaken arm has `x < -1`.
+/// Also verifies that swapping `LOG1P_CHECKED` for pure unchecked `LOG1P`
+/// in the exact same loop shape DOES trigger `lazy_select`.
 #[test]
 fn select_log1p_checked_throws_on_untaken_arm() {
     use crate::slr1_gen::{LOG1P_CHECKED, OP_FLAG_MAY_THROW};
-    for with_flag in [true, false] {
+    let build_case = |checked: bool, with_flag: bool| {
         let mut b = Builder::new();
         let fwd = b.begin_function();
         let x = b.arg(4, 0);
+        // Runtime upper bound prevents constant-trip unrolling so lazy_plan runs.
+        let hi_arg = b.arg(1, 4);
         let lo = b.konst(0.0);
-        let hi = b.konst(3.0);
+        let hi = b.extract(hi_arg, lo);
         let z = b.konst(0.0);
         let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
             let xi = b.extract(x, iv);
             let cond = b.cmp(C_GT, xi, z);
             let neg_xi = b.unary(U_NEG, xi);
             let a = b.scalar();
-            b.emit(op::UNARY, U_LOG1P, 0, &[xi], &[a], 0, 0, LOG1P_CHECKED);
+            b.emit(
+                op::UNARY,
+                U_LOG1P,
+                0,
+                &[xi],
+                &[a],
+                0,
+                0,
+                if checked { LOG1P_CHECKED } else { 0 },
+            );
             if with_flag {
                 b.ops.last_mut().unwrap().flags = OP_FLAG_MAY_THROW;
             }
             let bb = b.scalar();
-            b.emit(op::UNARY, U_LOG1P, 0, &[neg_xi], &[bb], 0, 0, LOG1P_CHECKED);
+            b.emit(
+                op::UNARY,
+                U_LOG1P,
+                0,
+                &[neg_xi],
+                &[bb],
+                0,
+                0,
+                if checked { LOG1P_CHECKED } else { 0 },
+            );
             if with_flag {
                 b.ops.last_mut().unwrap().flags = OP_FLAG_MAY_THROW;
             }
@@ -2952,14 +2976,49 @@ fn select_log1p_checked_throws_on_untaken_arm() {
         });
         b.target_add(out[0]);
         b.entries[0] = fwd;
+        (b, fwd)
+    };
+
+    // Positive control: unchecked log1p in this exact non-unrolled loop IS
+    // split across two separate lazy_select arm blocks (no eager `op::SELECT`).
+    let lazy_selects = {
+        let (b, fwd) = build_case(false, false);
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        let call_blocks = clif_block_lines(&clif)
+            .into_iter()
+            .filter(|(name, lines)| {
+                !name.contains("cold") && lines.iter().any(|l| l.contains("call_indirect sig0,"))
+            })
+            .count();
+        assert_eq!(
+            call_blocks, 2,
+            "positive control: unchecked log1p should trigger lazy_select:\n{clif}"
+        );
+        clif.matches("= select ").count()
+    };
+
+    for with_flag in [true, false] {
+        let (b, fwd) = build_case(true, with_flag);
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        // Checked log1p must stay eager: one extra `= select ` instruction
+        // compared to the lazy positive control.
+        assert_eq!(
+            clif.matches("= select ").count(),
+            lazy_selects + 1,
+            "with_flag={with_flag}: checked log1p must stay eager:\n{clif}"
+        );
 
         // Valid inputs: |x| < 1 so both arms are in domain.
-        let ok_data = [0.25, -0.5, 0.75, -0.1];
+        let ok_data = [0.25, -0.5, 0.75, -0.1, 3.0];
         assert_eq!(same_at_levels(&b, 0, &ok_data, &|_| {}, &[0]), vec![0]);
 
         // Untaken arm out of domain: x[2] = 2.0 > 0, so cond is true and taken
         // arm is log1p(2.0) (valid), while untaken arm is log1p(-2.0) (throws!).
-        let bad_data = [0.25, -0.5, 2.0, -0.1];
+        let bad_data = [0.25, -0.5, 2.0, -0.1, 3.0];
         assert_eq!(same_at_levels(&b, 0, &bad_data, &|_| {}, &[0]), vec![1]);
     }
 }
@@ -3119,18 +3178,24 @@ fn lazy_select_and_postloop_flush_without_peeling() {
             1,
             "nested loop must not duplicate inner body:\n{clif}"
         );
-        // The inner loop's self-branching block must have zero stores (flush
-        // happens only on its post-loop exit block).
+        // Every block inside the inner loop CFG (from its header up to its
+        // backedge) must have zero stores; the store lives on after_loop.
         let blocks = clif_block_lines(&clif);
-        let fmul_blocks: Vec<_> = blocks
+        let fmul_idx = blocks
             .iter()
-            .filter(|(_, lines)| lines.iter().any(|l| l.contains("fmul ")))
-            .collect();
-        assert_eq!(fmul_blocks.len(), 1);
-        assert!(
-            !fmul_blocks[0].1.iter().any(|l| l.starts_with("store")),
-            "inner loop body must have zero in-loop stores:\n{clif}"
-        );
+            .position(|(_, lines)| lines.iter().any(|l| l.contains("fmul ")))
+            .expect("inner loop header block");
+        let inner_hdr = &blocks[fmul_idx].0;
+        let backedge_idx = blocks
+            .iter()
+            .rposition(|(_, lines)| lines.iter().any(|l| l.contains(inner_hdr.as_str())))
+            .expect("inner loop backedge block");
+        for (name, lines) in &blocks[fmul_idx..=backedge_idx] {
+            assert!(
+                !lines.iter().any(|l| l.starts_with("store")),
+                "inner loop block {name} must have zero in-loop stores:\n{clif}"
+            );
+        }
         for trip in [0i64, 1, 2, 4] {
             let mut data = xs.to_vec();
             data.push((trip - 1) as f64);
@@ -3193,15 +3258,22 @@ fn lazy_select_and_postloop_flush_without_peeling() {
             2,
             "expected lazy_select to place the 2 exp callouts in separate blocks:\n{clif}"
         );
-        // Zero in-loop stores in the body block (the block with the fadd chain).
-        let body_blk = blocks
+        // Every block inside the >=256-op loop CFG must have zero in-loop stores.
+        let body_idx = blocks
             .iter()
-            .find(|(_, lines)| lines.iter().filter(|l| l.contains("fadd ")).count() > 200)
+            .position(|(_, lines)| lines.iter().filter(|l| l.contains("fadd ")).count() > 200)
             .expect("loop body block");
-        assert!(
-            !body_blk.1.iter().any(|l| l.starts_with("store")),
-            "expected zero in-loop stores in >=256-op loop body"
-        );
+        let body_hdr = &blocks[body_idx].0;
+        let backedge_idx = blocks
+            .iter()
+            .rposition(|(_, lines)| lines.iter().any(|l| l.contains(body_hdr.as_str())))
+            .expect("loop backedge block");
+        for (name, lines) in &blocks[body_idx..=backedge_idx] {
+            assert!(
+                !lines.iter().any(|l| l.starts_with("store")),
+                "expected zero in-loop stores in >=256-op loop block {name}"
+            );
+        }
 
         for trip in [0i64, 1, 2, 6] {
             let mut data = xs.to_vec();
@@ -6275,6 +6347,72 @@ fn failing_callout_flushes_promoted_adjoints() {
     assert_ne!(
         t2.adj[0], 0.0,
         "promoted adjoint prefix must be flushed on fail"
+    );
+}
+
+/// Regression test for backedge-carried promoted adjoints: when a failing
+/// check/callout appears BEFORE `ADJ_ACCUM` in a non-unrolled counted loop
+/// body, failing on trip 5 must still flush the adjoint updates accumulated on
+/// completed trips 0..5 bit-for-bit.
+#[test]
+fn failing_callout_before_adj_accum_flushes_prior_trips() {
+    use crate::slr1_gen::{adj, K_COMPENSATED, LOG1P_CHECKED, OP_FLAG_MAY_THROW};
+    let n = 10usize;
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.arg(n as i32, 0);
+    let dst = b.arg(1, n as u32);
+    let hi_arg = b.arg(1, (n + 1) as u32);
+    let lo = b.konst(0.0);
+    let hi = b.extract(hi_arg, lo);
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let xi = b.extract(x, iv);
+        // Failing check runs BEFORE the adjoint accumulation in body order!
+        let y = b.scalar();
+        b.emit(op::UNARY, U_LOG1P, 0, &[xi], &[y], 0, 0, LOG1P_CHECKED);
+        b.ops.last_mut().unwrap().flags = OP_FLAG_MAY_THROW;
+        let oi = b.ops.len();
+        b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[dst, xi], &[], 0, 0, 0);
+        b.ops[oi].flags |= K_COMPENSATED;
+        b.target_add(y);
+        vec![]
+    });
+    b.cells(fwd, &[dst]);
+    {
+        let f = &mut b.functions[fwd as usize];
+        let comp_cell = f.cells.len() as u32;
+        f.cells.push(f.n_adj);
+        f.n_adj += 1;
+        f.comp = vec![u32::MAX; f.cells.len()];
+        f.comp[0] = comp_cell;
+    }
+    b.entries[0] = fwd;
+    let mut data = vec![0.0; n + 2];
+    for (k, d) in data[..n].iter_mut().enumerate() {
+        *d = if k == 5 {
+            -2.0
+        } else {
+            1.5 + 0.25 * (k as f64)
+        };
+    }
+    data[n + 1] = (n - 1) as f64;
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j0 = jit(&slr, 0);
+    let j2 = jit(&slr, 2);
+    let n_adj = b.functions[fwd as usize].n_adj;
+    let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+    let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+    assert_eq!(t0.run(&j0, 0), 1);
+    assert_eq!(t2.run(&j2, 0), 1);
+    // Completed trips 0..5 accumulated 1.5 + 1.75 + 2.0 + 2.25 + 2.5 = 10.0
+    // after LOG1P_CHECKED; failing on trip 5 (x[5] = -2.0) must flush those
+    // backedge-carried updates bit-for-bit.
+    assert_eq!(t2.adj[0].to_bits(), t0.adj[0].to_bits());
+    assert_eq!(t2.adj[1].to_bits(), t0.adj[1].to_bits());
+    assert_eq!(
+        t2.adj[0], 10.0,
+        "completed prior trips' adjoint updates must equal 10.0 on fail"
     );
 }
 

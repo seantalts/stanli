@@ -1381,6 +1381,27 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.switch_to_block(bodyb);
         self.push_scope(true);
         self.scopes.last_mut().unwrap().body = body_region;
+        // Pre-seed promoted `Adj` keys touched anywhere in the body so a cold
+        // failure edge positioned before an adjoint write in program order
+        // still flushes updates carried around the backedge from prior trips.
+        if body_region != NONE && (body_region as usize) < self.m.regions.len() {
+            let mut keys = Vec::new();
+            let mut seen = HashSet::default();
+            let mut on_stack = vec![false; self.m.regions.len()];
+            on_stack[body_region as usize] = true;
+            for &a in &self.m.regions[body_region as usize].args {
+                self.touched_value(a, &mut keys, &mut seen);
+            }
+            for &qi in &self.m.regions[body_region as usize].ops {
+                let q = self.m.ops[qi as usize];
+                self.touched(&q, &mut keys, &mut seen, &mut on_stack, 1);
+            }
+            let fail_adj: Vec<(Sp, i64)> = keys
+                .into_iter()
+                .filter(|k| k.0 == Sp::Adj && self.vars.contains_key(k))
+                .collect();
+            self.scopes.last_mut().unwrap().fail_adj_keys = fail_adj;
+        }
         let i = self.b.use_var(var);
         body(self, i)?;
         let next = self.b.ins().iadd_imm_s(i, 1);

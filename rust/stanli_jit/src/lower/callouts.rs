@@ -22,7 +22,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let has_dirty = self
             .scopes
             .iter()
-            .any(|s| s.dirty.iter().any(|key| key.0 != Sp::Vals));
+            .any(|s| !s.fail_adj_keys.is_empty() || s.dirty.iter().any(|key| key.0 != Sp::Vals));
         let cont = self.b.create_block();
         if !has_dirty {
             self.b.ins().brif(status, self.fail, &[], cont, &[]);

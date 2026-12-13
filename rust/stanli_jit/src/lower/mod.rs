@@ -1112,7 +1112,7 @@ struct LazyPlan {
 /// Checks `OP_FLAG_EFFECT` and `OP_FLAG_MAY_THROW` first, and also guards ops
 /// whose lowering can throw (`LOG1P_CHECKED`, `IDIV`/`IMOD`, `CAST_TO_I32`,
 /// and checked Stan Math runtime callouts) in case raw SLR1 omits the flag.
-fn pure_op(o: &Op) -> Option<bool> {
+fn pure_op(o: &Op, native_round: bool) -> Option<bool> {
     if (o.flags & (OP_FLAG_EFFECT | OP_FLAG_MAY_THROW)) != 0 {
         return None;
     }
@@ -1131,16 +1131,11 @@ fn pure_op(o: &Op) -> Option<bool> {
             un::LOG1P if o.aux == LOG1P_CHECKED => None,
             s if s >= un::COUNT => None,
             // Inline native ops.
-            un::NEG
-            | un::SQRT
-            | un::SQUARE
-            | un::FABS
-            | un::INV
-            | un::NOT
-            | un::INEG
-            | un::FLOOR
-            | un::CEIL
-            | un::TRUNC => Some(false),
+            un::NEG | un::SQRT | un::SQUARE | un::FABS | un::INV | un::NOT | un::INEG => {
+                Some(false)
+            }
+            // Inline on targets with native rounding; indirect callout otherwise.
+            un::FLOOR | un::CEIL | un::TRUNC => Some(!native_round),
             // Libm callouts (exp, log, unchecked log1p, expm1, trig, lgamma, erf, erfc, round).
             _ => Some(true),
         },
@@ -2062,6 +2057,10 @@ struct Scope {
     /// Promoted slots written since the last store, in first-write order.
     dirty: Vec<(Sp, i64)>,
     dirty_set: HashSet<(Sp, i64)>,
+    /// Promoted `Adj` keys live in SSA across a counted loop's backedge that
+    /// may be written later in the body than a failing check/callout, so cold
+    /// failure edges must flush them even before their first body write.
+    fail_adj_keys: Vec<(Sp, i64)>,
     /// Slots given an integer shadow fact in this scope.
     marked: Vec<i64>,
 }
@@ -2690,7 +2689,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn flush_dirty_for_fail(&mut self) {
         let mut keys: Vec<(Sp, i64)> = Vec::new();
         for s in &self.scopes {
-            for &key in &s.dirty {
+            for &key in s.dirty.iter().chain(s.fail_adj_keys.iter()) {
                 if key.0 != Sp::Vals && !keys.contains(&key) {
                     keys.push(key);
                 }
@@ -2839,6 +2838,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             body: NONE,
             dirty: Vec::new(),
             dirty_set: Default::default(),
+            fail_adj_keys: Vec::new(),
             marked: Vec::new(),
         });
     }
@@ -3626,6 +3626,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 && !covered(&self.promo.multi_vals, t.off)
                 && self.promo.slots.contains(&(Sp::Vals, t.off))
                 && !self.facts.escapes.contains(&v)
+                && !self.f.results.contains(&v)
         };
         let mut plan = LazyPlan::default();
         for (p, &si) in ops.iter().enumerate() {
@@ -3644,7 +3645,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let Some(&q) = def.get(&v) else { continue };
                     let oi = ops[q];
                     let o = &m.ops[oi as usize];
-                    let Some(cost) = pure_op(o) else { continue };
+                    let Some(cost) = pure_op(o, self.native_round) else {
+                        continue;
+                    };
                     let n_in = match o.kind {
                         op::UNARY | op::CAST => 1,
                         op::BINARY | op::CMP => 2,
