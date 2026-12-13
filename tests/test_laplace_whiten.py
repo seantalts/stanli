@@ -356,5 +356,36 @@ def test_default_seed_is_random_and_recorded():
     assert np_after[2:] == np_before[2:]
 
 
+def test_transformed_data_resize_across_seeds():
+    # Model whose parameter size changes with transformed-data RNG seed.
+    m = stanli.Model(stan_code="""
+        transformed data {
+          int K = discrete_range_rng(2, 6);
+        }
+        parameters {
+          real mu;
+          vector[K] theta;
+        }
+        model {
+          mu ~ std_normal();
+          theta ~ normal(mu, 1);
+        }
+        """)
+    seen_sizes = set()
+    for seed in range(1, 15):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            whitened, rep = stanli.laplace_whiten(m, latent=["theta"], seed=seed)
+        assert rep.n == m.n_unconstrained == whitened.n_unconstrained
+        assert rep.n_latent == rep.n - 1 and rep.n_theta == 1
+        assert rep.L.shape == (rep.n, rep.n)
+        val, grad = whitened.log_prob_grad(np.zeros(rep.n))
+        assert np.isfinite(val) and np.all(np.isfinite(grad))
+        seen_sizes.add(rep.n)
+        if len(seen_sizes) >= 2:
+            break
+    assert len(seen_sizes) >= 2, f"expected parameter resize across seeds, saw {seen_sizes}"
+
+
 if __name__ == "__main__":
     sys.exit(main())

@@ -2804,37 +2804,19 @@ def test_optimize_2d_3d_and_empty_variables():
     assert empty_res["Z"].shape == (0, 3) and empty_res["Z"].dtype == np.float64
 
 
-def test_laplace_whiten_transformed_data_resize_and_edge_cases():
+def test_laplace_whiten_edge_cases_without_scipy():
     import stanli.laplace as lp
 
-    # Model whose parameter size changes with transformed-data RNG seed.
     m = stanli.Model(stan_code="""
-        transformed data {
-          int K = discrete_range_rng(2, 6);
-        }
         parameters {
           real mu;
-          vector[K] theta;
+          vector[3] theta;
         }
         model {
           mu ~ std_normal();
           theta ~ normal(mu, 1);
         }
         """)
-    seen_sizes = set()
-    for seed in range(1, 15):
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            whitened, rep = lp.laplace_whiten(m, latent=["theta"], seed=seed)
-        assert rep.n == m.n_unconstrained == whitened.n_unconstrained
-        assert rep.n_latent == rep.n - 1 and rep.n_theta == 1
-        assert rep.L.shape == (rep.n, rep.n)
-        val, grad = whitened.log_prob_grad(np.zeros(rep.n))
-        assert np.isfinite(val) and np.all(np.isfinite(grad))
-        seen_sizes.add(rep.n)
-        if len(seen_sizes) >= 2:
-            break
-    assert len(seen_sizes) >= 2, f"expected parameter resize across seeds, saw {seen_sizes}"
 
     # n == 0 guard in _pathfinder_mean must not raise ZeroDivisionError.
     empty = lp._pathfinder_mean(m, 1, 0)
