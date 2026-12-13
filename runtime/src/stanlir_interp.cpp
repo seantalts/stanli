@@ -879,14 +879,16 @@ class Exec {
     case OpKind::Const: {
       if (filled(oi)) return 0;
       const ValueId y = out(op);
-      std::memcpy(V(y), m_.pool.data() + op.aux, (size_t)L(y) * sizeof(double));
+      if (const int64_t n = L(y); n > 0)
+        std::memcpy(V(y), m_.pool.data() + op.aux, (size_t)n * sizeof(double));
       return 0;
     }
     case OpKind::Arg: {
       if (!f_.data) throw std::logic_error("StanLIR: no data bound");
       if (f_.data == skips_.data && filled(oi)) return 0;
       const ValueId y = out(op);
-      std::memcpy(V(y), f_.data + op.aux, (size_t)L(y) * sizeof(double));
+      if (const int64_t n = L(y); n > 0)
+        std::memcpy(V(y), f_.data + op.aux, (size_t)n * sizeof(double));
       return 0;
     }
     case OpKind::Unary: {

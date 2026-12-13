@@ -7,6 +7,7 @@
 #include "portable_mir_writer.hpp"
 #include "stdout_capture.hpp"
 #include <stanli/compile.hpp>
+#include <stanli/mir_interp.hpp>
 #include <stanli/dae.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/function_registry.hpp>
@@ -9995,6 +9996,237 @@ int main() {
     }
   }
 
+
+  // MirInterp FnMakeArray / FnMakeRowVec shape validation (no heap OOB read or
+  // silent truncation on ragged elements) and valid nested/mixed literals.
+  {
+    namespace pw = stanli::portable_writer;
+    const mir::UnsizedView kInt{0, mir::UnsizedLeaf::Int};
+    const mir::UnsizedView kReal{0, mir::UnsizedLeaf::Real};
+    const mir::UnsizedView kRowVec{0, mir::UnsizedLeaf::RowVector};
+    const mir::UnsizedView kMat{0, mir::UnsizedLeaf::Matrix};
+    const mir::UnsizedView kIntArr1{1, mir::UnsizedLeaf::Int};
+    const mir::UnsizedView kIntArr2{2, mir::UnsizedLeaf::Int};
+    const mir::UnsizedView kMatArr1{1, mir::UnsizedLeaf::Matrix};
+
+    std::map<std::string, const mir::FunDef*> funcs;
+    MirInterp<double> interp(funcs, "fn_make_array_validation");
+
+    auto make_internal = [](const std::string& name, mir::UnsizedView view,
+                            std::vector<mir::Expr> args) {
+      mir::Expr e = pw::call(name, view, std::move(args));
+      e.fn_lib = mir::Expr::Lib::Internal;
+      return e;
+    };
+    auto set_entry = [&](const std::string& name, std::vector<double> r,
+                         std::vector<int64_t> dims, bool is_int = false) {
+      DataMap::Entry v;
+      v.is_int = is_int;
+      v.r = std::move(r);
+      if (is_int) {
+        v.i.reserve(v.r.size());
+        for (double x : v.r) v.i.push_back((int)x);
+      }
+      v.dims = std::move(dims);
+      interp.env()[name] = std::move(v);
+    };
+    auto throws_invalid_arg = [&](const mir::Expr& e) {
+      try {
+        (void)interp.eval(e);
+      } catch (const std::invalid_argument&) {
+        return true;
+      }
+      return false;
+    };
+
+    set_entry("rv2", {1.0, 2.0}, {2});
+    set_entry("rv3", {3.0, 4.0, 5.0}, {3});
+    set_entry("m2x3", {1, 2, 3, 4, 5, 6}, {2, 3});
+    set_entry("m3x2", {1, 2, 3, 4, 5, 6}, {3, 2});
+
+    // (1) [a, b] with size(a) < size(b) (previously heap OOB read)
+    check(throws_invalid_arg(make_internal(
+              "FnMakeRowVec", kMat,
+              {pw::var("rv2", kRowVec), pw::var("rv3", kRowVec)})),
+          "FnMakeRowVec rejects ragged rows (shorter then longer)");
+
+    // (2) [a, b] with size(a) > size(b) (previously silent truncation)
+    check(throws_invalid_arg(make_internal(
+              "FnMakeRowVec", kMat,
+              {pw::var("rv3", kRowVec), pw::var("rv2", kRowVec)})),
+          "FnMakeRowVec rejects ragged rows (longer then shorter)");
+
+    // (3) Ragged int array literals {{1, 2}, {3, 4, 5}} and {{1, 2, 3}, {4, 5}}
+    mir::Expr iarr2 = make_internal("FnMakeArray", kIntArr1,
+                                    {pw::lit_int(1), pw::lit_int(2)});
+    mir::Expr iarr3 =
+        make_internal("FnMakeArray", kIntArr1,
+                      {pw::lit_int(3), pw::lit_int(4), pw::lit_int(5)});
+    check(throws_invalid_arg(
+              make_internal("FnMakeArray", kIntArr2, {iarr2, iarr3})),
+          "FnMakeArray rejects ragged int array {{1, 2}, {3, 4, 5}}");
+    check(throws_invalid_arg(
+              make_internal("FnMakeArray", kIntArr2, {iarr3, iarr2})),
+          "FnMakeArray rejects ragged int array {{3, 4, 5}, {1, 2}}");
+
+    // (4) {M_2x3, M_3x2} equal element count but mismatched shapes
+    check(throws_invalid_arg(
+              make_internal("FnMakeArray", kMatArr1,
+                            {pw::var("m2x3", kMat), pw::var("m3x2", kMat)})),
+          "FnMakeArray rejects {M_2x3, M_3x2} shape mismatch");
+
+    // (4b) Mixed scalar and non-scalar elements
+    check(throws_invalid_arg(
+              make_internal("FnMakeArray", kIntArr2, {pw::lit_int(1), iarr2})),
+          "FnMakeArray rejects mixed scalar then container");
+    check(throws_invalid_arg(
+              make_internal("FnMakeArray", kIntArr2, {iarr2, pw::lit_int(1)})),
+          "FnMakeArray rejects mixed container then scalar");
+
+    // (5) Positive tests: valid rectangular nested int array, matrix, and mixed
+    // int/real matrix literals.
+    {
+      mir::Expr row0 =
+          make_internal("FnMakeArray", kIntArr1,
+                        {pw::lit_int(1), pw::lit_int(2), pw::lit_int(3)});
+      mir::Expr row1 =
+          make_internal("FnMakeArray", kIntArr1,
+                        {pw::lit_int(4), pw::lit_int(5), pw::lit_int(6)});
+      const DataMap::Entry v =
+          interp.eval(make_internal("FnMakeArray", kIntArr2, {row0, row1}));
+      check(v.is_int && v.dims == std::vector<int64_t>({2, 3}) &&
+                v.i == std::vector<int>({1, 4, 2, 5, 3, 6}) &&
+                v.r == std::vector<double>({1, 4, 2, 5, 3, 6}),
+            "FnMakeArray rectangular int array preserves dims and col-major "
+            "order");
+    }
+    {
+      set_entry("rv2b", {3.5, 4.5}, {2});
+      const DataMap::Entry v = interp.eval(
+          make_internal("FnMakeRowVec", kMat,
+                        {pw::var("rv2", kRowVec), pw::var("rv2b", kRowVec)}));
+      check(!v.is_int && v.i.empty() &&
+                v.dims == std::vector<int64_t>({2, 2}) &&
+                v.r == std::vector<double>({1.0, 3.5, 2.0, 4.5}),
+            "FnMakeRowVec valid matrix literal");
+    }
+    {
+      mir::Expr irow = make_internal("FnMakeRowVec", kRowVec,
+                                     {pw::lit_int(1), pw::lit_int(2)});
+      mir::Expr rrow = make_internal("FnMakeRowVec", kRowVec,
+                                     {pw::lit_real(3.5), pw::lit_real(4.5)});
+      const DataMap::Entry v1 =
+          interp.eval(make_internal("FnMakeRowVec", kMat, {irow, rrow}));
+      check(!v1.is_int && v1.i.empty() &&
+                v1.dims == std::vector<int64_t>({2, 2}) &&
+                v1.r == std::vector<double>({1.0, 3.5, 2.0, 4.5}),
+            "FnMakeRowVec mixed int-then-real matrix literal");
+      const DataMap::Entry v2 =
+          interp.eval(make_internal("FnMakeRowVec", kMat, {rrow, irow}));
+      check(!v2.is_int && v2.i.empty() &&
+                v2.dims == std::vector<int64_t>({2, 2}) &&
+                v2.r == std::vector<double>({3.5, 1.0, 4.5, 2.0}),
+            "FnMakeRowVec mixed real-then-int matrix literal");
+    }
+    {
+      const DataMap::Entry v = interp.eval(
+          make_internal("FnMakeArray", kMatArr1,
+                        {pw::var("m2x3", kMat), pw::var("m2x3", kMat)}));
+      check(!v.is_int && v.dims == std::vector<int64_t>({2, 2, 3}) &&
+                v.r.size() == 12,
+            "FnMakeArray valid array of 2x3 matrices");
+    }
+  }
+
+  // Signed-overflow-free integer arithmetic in MirInterp and StanLIR lowering
+  // (constant-folded and runtime): abs(INT_MIN), INT_MAX + 1, INT_MIN - 1,
+  // 50000 * 50000, -INT_MIN.
+  {
+    namespace pw = stanli::portable_writer;
+    const mir::UnsizedView kInt{0, mir::UnsizedLeaf::Int};
+    const mir::UnsizedView kReal{0, mir::UnsizedLeaf::Real};
+    const int kMin = std::numeric_limits<int>::min();
+    const int kMax = std::numeric_limits<int>::max();
+
+    std::map<std::string, const mir::FunDef*> funcs;
+    MirInterp<double> interp(funcs, "int_arith_wrap");
+
+    auto check_int_val = [&](const char* label, const mir::Expr& e, int want) {
+      const DataMap::Entry v = interp.eval(e);
+      check(
+          v.is_int && v.i.size() == 1 && v.r.size() == 1 && v.i[0] == want &&
+              v.r[0] == (double)want,
+          std::string("MirInterp ") + label + " wraps cleanly with synced r/i");
+    };
+
+    check_int_val("abs(INT_MIN)", pw::call("abs", kInt, {pw::lit_int(kMin)}),
+                  kMin);
+    check_int_val("INT_MAX + 1",
+                  pw::call("Plus__", kInt, {pw::lit_int(kMax), pw::lit_int(1)}),
+                  kMin);
+    check_int_val(
+        "INT_MIN - 1",
+        pw::call("Minus__", kInt, {pw::lit_int(kMin), pw::lit_int(1)}), kMax);
+    check_int_val(
+        "50000 * 50000",
+        pw::call("Times__", kInt, {pw::lit_int(50000), pw::lit_int(50000)}),
+        stanli::int_arith(stanli::IntOp::Mul, 50000, 50000));
+    check_int_val("-INT_MIN", pw::call("PMinus__", kInt, {pw::lit_int(kMin)}),
+                  kMin);
+
+    // Uninitialized int local defaults to INT_MIN in MirInterp; abs(uninit)
+    // must wrap cleanly without UB.
+    {
+      mir::Stmt decl;
+      decl.kind = mir::Stmt::Decl;
+      decl.decl_id = "u";
+      decl.decl_type.base = "SInt";
+      (void)interp.exec(decl);
+      check_int_val("abs(uninit int local)",
+                    pw::call("abs", kInt, {pw::var("u", kInt)}), kMin);
+    }
+
+    // Constant-folded and runtime abs(INT_MIN) through StanLIR lowering.
+    {
+      mir::Program prog;
+      mir::SizedType int_st;
+      int_st.base = "SInt";
+      prog.input_vars.push_back({"x_int", int_st});
+
+      mir::Stmt pdecl;
+      pdecl.kind = mir::Stmt::Decl;
+      pdecl.decl_id = "theta";
+      pdecl.decl_type.base = "SReal";
+      pdecl.decl_data_only = false;
+      pdecl.has_init = true;
+      pdecl.read_transform = mir::Transform{mir::Transform::Identity, {}};
+      prog.log_prob.push_back(std::move(pdecl));
+
+      mir::Expr theta_e = pw::var("theta", kReal);
+      theta_e.data_only = false;
+      mir::Expr folded_abs = pw::call("abs", kInt, {pw::lit_int(kMin)});
+      mir::Expr runtime_abs = pw::call("abs", kInt, {pw::var("x_int", kInt)});
+      mir::Expr first = pw::call("Plus__", kReal, {theta_e, folded_abs});
+      first.data_only = false;
+      mir::Expr sum_e = pw::call("Plus__", kReal, {first, runtime_abs});
+      sum_e.data_only = false;
+      mir::Stmt st;
+      st.kind = mir::Stmt::TargetPE;
+      st.target = std::move(sum_e);
+      prog.log_prob.push_back(std::move(st));
+
+      DataMap d;
+      d.set_int("x_int", kMin);
+      CompiledModel cm = compile_model(pw::write_v2(prog), d);
+      Executor ex(std::move(cm.program));
+      ex.params_data()[0] = 0.5;
+      double grad = 0.0;
+      const double lp = ex.gradient(&grad);
+      expect_eq("StanLIR folded + runtime abs(INT_MIN)", lp,
+                0.5 + (double)kMin + (double)kMin);
+      expect_eq("StanLIR folded + runtime abs(INT_MIN) grad", grad, 1.0);
+    }
+  }
   if (failures == 0) std::printf("test_lower OK\n");
   return failures == 0 ? 0 : 1;
 }

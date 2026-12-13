@@ -2932,10 +2932,11 @@ class MirInterp {
     };
     if ((e.name == "Plus__" || e.name == "Minus__") &&
         mir::is_unsized(e, mir::UnsizedLeaf::Int)) {
-      const long x = as_int(e.args[0]), y = as_int(e.args[1]);
-      const long q = e.name == "Plus__" ? x + y : x - y;
+      const int x = (int)as_int(e.args[0]), y = (int)as_int(e.args[1]);
+      const int q =
+          int_arith(e.name == "Plus__" ? IntOp::Add : IntOp::Sub, x, y);
       r.is_int = true;
-      r.i = {(int)q};
+      r.i = {q};
       r.r = {T((double)q)};
       return r;
     }
@@ -3017,8 +3018,10 @@ class MirInterp {
         r.r[i] = a.r[a.r.size() == 1 ? 0 : i] * b.r[b.r.size() == 1 ? 0 : i];
       r.dims = broadcast_dims(a, b);
       if (a.is_int && b.is_int && a.i.size() == 1 && b.i.size() == 1) {
+        const int q = int_arith(IntOp::Mul, a.i[0], b.i[0]);
         r.is_int = true;
-        r.i = {a.i[0] * b.i[0]};
+        r.i = {q};
+        r.r = {T((double)q)};
       }
       return r;
     }
@@ -3767,6 +3770,7 @@ class MirInterp {
     if (e.name == "FnMakeArray" || e.name == "FnMakeRowVec") {
       Value o;
       o.is_int = true;
+      bool have_elem = false;
       bool rows_mode = false;
       int64_t row_len = 0;
       std::vector<int64_t> elem_dims;  // shape of one element, once known
@@ -3776,11 +3780,24 @@ class MirInterp {
         // nested singleton arrays and length-one Eigen leaves still add a
         // logical axis; treating them as scalars collapses the dimensions
         // later consumed by graph and register-program lowering.
-        if (!is_scalar(v2) || rows_mode) {
-          // Row-vector elements: build a matrix, row-major.
-          rows_mode = true;
-          row_len = (int64_t)v2.r.size();
-          elem_dims = v2.dims;
+        const bool is_container = !is_scalar(v2);
+        if (!have_elem) {
+          have_elem = true;
+          rows_mode = is_container;
+          if (rows_mode) {
+            row_len = (int64_t)v2.r.size();
+            elem_dims = v2.dims;
+          }
+        } else if (is_container != rows_mode) {
+          throw std::invalid_argument(
+              e.name + ": cannot mix scalar and non-scalar elements");
+        } else if (rows_mode &&
+                   ((int64_t)v2.r.size() != row_len || v2.dims != elem_dims)) {
+          throw std::invalid_argument(
+              e.name + ": all elements must have identical shape");
+        }
+        if (rows_mode) {
+          // Row-vector / container elements: collect row-major, then transpose.
           o.r.insert(o.r.end(), v2.r.begin(), v2.r.end());
           if (o.is_int && v2.is_int && v2.i.size() == v2.r.size())
             o.i.insert(o.i.end(), v2.i.begin(), v2.i.end());
@@ -3789,7 +3806,7 @@ class MirInterp {
           continue;
         }
         o.r.push_back(v2.r.at(0));
-        if (v2.is_int && !v2.i.empty())
+        if (o.is_int && v2.is_int && !v2.i.empty())
           o.i.push_back(v2.i[0]);
         else
           o.is_int = false;
@@ -3801,15 +3818,20 @@ class MirInterp {
         // j*R+i makes the whole result first-index-fastest over {R} ++ the
         // element's extents, at any rank.
         const int64_t R = (int64_t)e.args.size(), C = row_len;
-        std::vector<T> cm(R * C);
+        if (o.r.size() != (size_t)R * (size_t)C ||
+            (o.is_int && o.i.size() != (size_t)R * (size_t)C))
+          throw std::invalid_argument(e.name +
+                                      ": inconsistent element storage size");
+        std::vector<T> cm((size_t)R * (size_t)C);
         for (int64_t i = 0; i < R; ++i)
-          for (int64_t j = 0; j < C; ++j) cm[j * R + i] = o.r[i * C + j];
+          for (int64_t j = 0; j < C; ++j)
+            cm[(size_t)(j * R + i)] = o.r[(size_t)(i * C + j)];
         o.r = std::move(cm);
         if (o.is_int) {
-          std::vector<int> cm_i(R * C);
+          std::vector<int> cm_i((size_t)R * (size_t)C);
           for (int64_t i = 0; i < R; ++i)
             for (int64_t j = 0; j < C; ++j)
-              cm_i[j * R + i] = o.i[(size_t)(i * C + j)];
+              cm_i[(size_t)(j * R + i)] = o.i[(size_t)(i * C + j)];
           o.i = std::move(cm_i);
         }
       }

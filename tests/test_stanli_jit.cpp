@@ -1521,6 +1521,10 @@ double un_ref(uint16_t op, double x) {
       return 1.0 / x;
     case uNot:
       return x == 0.0 ? 1.0 : 0.0;
+    case 30: {  // uIAbs
+      const int v = (int)x;
+      return (double)(v < 0 ? (int)(0u - (uint32_t)v) : v);
+    }
   }
   return NAN;
 }
@@ -1633,12 +1637,14 @@ void test_arithmetic(uint32_t opt_level) {
   const int32_t ni = (int32_t)ia.size();
   std::vector<uint32_t> iout;
   const std::vector<uint16_t> iops = {bIAdd, bISub, bIMul, bIDiv, bIMod};
-  uint32_t neg = 0, land = 0, lor = 0, trip = 0;
+  constexpr uint16_t uIAbs = 30;
+  uint32_t neg = 0, iabs = 0, land = 0, lor = 0, trip = 0;
   Single s3([&](Slr1Builder& b) {
     const uint32_t a = b.arg(vec(ni, kI32), 0);
     const uint32_t c = b.arg(vec(ni, kI32), (uint32_t)ni);
     for (uint16_t o : iops) iout.push_back(b.binary(o, a, c));
     neg = b.unary(uINeg, a, kI32);
+    iabs = b.unary(uIAbs, a, kI32);
     land = b.binary(bAnd, a, c);
     lor = b.binary(bOr, a, b.konst(0.0));
     trip = b.binary(bTripCount, a, c);
@@ -1657,6 +1663,7 @@ void test_arithmetic(uint32_t opt_level) {
     for (size_t k = 0; k < iops.size(); ++k)
       bad += !same_bits(m3.v(iout[k], i), (double)int_ref(iops[k], a, c));
     bad += !same_bits(m3.v(neg, i), (double)wrap(-(int64_t)a));
+    bad += !same_bits(m3.v(iabs, i), (double)(a < 0 ? wrap(-(int64_t)a) : a));
     bad += !same_bits(m3.v(land, i), (a != 0 && c != 0) ? 1.0 : 0.0);
     bad += !same_bits(m3.v(lor, i), a != 0 ? 1.0 : 0.0);
     bad += !same_bits(m3.v(trip, i),
@@ -1664,6 +1671,7 @@ void test_arithmetic(uint32_t opt_level) {
   }
   CHECK_EQ_I(bad, 0);
   CHECK_BITS(m3.v(iout[3], 3), (double)INT_MIN);  // INT_MIN / -1 wraps
+  CHECK_BITS(m3.v(iabs, 3), (double)INT_MIN);     // abs(INT_MIN) wraps
   CHECK_BITS(m3.v(iout[4], 3), 0.0);              // INT_MIN % -1 is 0
   CHECK_BITS(m3.v(iout[3], 1), -3.0);             // -7 / 2 truncates
   CHECK_BITS(m3.v(iout[4], 1), -1.0);             // -7 % 2
