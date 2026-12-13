@@ -16,6 +16,7 @@ import argparse
 import bisect
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -183,29 +184,243 @@ def split_hits(hits, ranges):
     return allowed, leaks
 
 
+ELF_MAGIC = b"\x7fELF"
+ELFCLASS64 = 2
+ELFDATA2LSB = 1
+SHN_UNDEF = 0
+SHN_XINDEX = 0xFFFF
+SHT_SYMTAB = 2
+SHT_RELA = 4
+SHT_NOBITS = 8
+SHT_DYNSYM = 11
+SHT_INIT_ARRAY = 14
+SHT_PREINIT_ARRAY = 16
+SHT_RELR = 19
+
+R_X86_64_NONE = 0
+R_X86_64_64 = 1
+R_X86_64_RELATIVE = 8
+R_X86_64_IRELATIVE = 37
+
+EHDR_FMT = "<16sHHIQQQIHHHHHH"
+SHDR_FMT = "<IIQQQQIIQQ"
+RELA_FMT = "<QQq"
+SYM_FMT = "<IBBHQQ"
+
+
+def _read_exact(handle, offset, size, what):
+    if offset < 0 or size < 0:
+        raise ValueError(f"invalid {what} bounds")
+    handle.seek(offset)
+    data = handle.read(size)
+    if len(data) != size:
+        raise ValueError(f"truncated ELF while reading {what}")
+    return data
+
+
+def _parse_elf64_sections(handle):
+    ehdr = struct.unpack(EHDR_FMT, _read_exact(handle, 0, 64, "ELF header"))
+    ident = ehdr[0]
+    if ident[:4] != ELF_MAGIC:
+        raise ValueError("not an ELF file")
+    if ident[4] != ELFCLASS64 or ident[5] != ELFDATA2LSB:
+        raise ValueError("expected little-endian ELF64 binary")
+    shoff, shentsize, shnum, shstrndx = ehdr[6], ehdr[11], ehdr[12], ehdr[13]
+    if shoff == 0:
+        raise ValueError("ELF binary has no section header table")
+    if shentsize < 64:
+        raise ValueError(f"invalid ELF64 section header size {shentsize}")
+    if shnum == 0 or shstrndx == SHN_XINDEX:
+        sh0 = struct.unpack(SHDR_FMT, _read_exact(handle, shoff, 64, "section header 0"))
+        if shnum == 0:
+            shnum = sh0[5]
+        if shstrndx == SHN_XINDEX:
+            shstrndx = sh0[6]
+    if shnum == 0 or shstrndx >= shnum:
+        raise ValueError("invalid ELF64 section header table metadata")
+    raw_shdrs = _read_exact(handle, shoff, shnum * shentsize, "section header table")
+    sections = []
+    for i in range(shnum):
+        base = i * shentsize
+        sh = struct.unpack(SHDR_FMT, raw_shdrs[base : base + 64])
+        sections.append({
+            "sh_name": sh[0],
+            "sh_type": sh[1],
+            "sh_flags": sh[2],
+            "sh_addr": sh[3],
+            "sh_offset": sh[4],
+            "sh_size": sh[5],
+            "sh_link": sh[6],
+            "sh_info": sh[7],
+            "sh_addralign": sh[8],
+            "sh_entsize": sh[9],
+        })
+    shstr_sec = sections[shstrndx]
+    shstrtab = _read_exact(
+        handle, shstr_sec["sh_offset"], shstr_sec["sh_size"], ".shstrtab"
+    )
+    for sec in sections:
+        off = sec["sh_name"]
+        if off >= len(shstrtab):
+            sec["name"] = ""
+        else:
+            end = shstrtab.find(b"\x00", off)
+            raw_name = shstrtab[off:] if end == -1 else shstrtab[off:end]
+            sec["name"] = raw_name.decode("utf-8", errors="replace")
+    return sections
+
+
+def _is_init_array_section(sec):
+    name = sec["name"]
+    if name in (".init_array", ".preinit_array"):
+        return True
+    if name.startswith((".init_array.", ".preinit_array.")):
+        return True
+    if sec["sh_type"] == SHT_PREINIT_ARRAY:
+        return True
+    return False
+
+
+def _load_symtab(handle, sections, symtab_idx, cache):
+    if symtab_idx in cache:
+        return cache[symtab_idx]
+    if symtab_idx <= 0 or symtab_idx >= len(sections):
+        symtab_idx = next(
+            (i for i, s in enumerate(sections) if s["sh_type"] == SHT_DYNSYM),
+            None,
+        )
+        if symtab_idx is None:
+            symtab_idx = next(
+                (i for i, s in enumerate(sections) if s["sh_type"] == SHT_SYMTAB),
+                None,
+            )
+        if symtab_idx is None:
+            raise ValueError("R_X86_64_64 relocation has no associated symbol table")
+    sec = sections[symtab_idx]
+    entsize = sec["sh_entsize"] or 24
+    if entsize < 24 or sec["sh_size"] % entsize != 0:
+        raise ValueError(f"invalid symbol table entry size {entsize}")
+    data = _read_exact(handle, sec["sh_offset"], sec["sh_size"], sec["name"] or "symtab")
+    entry = (data, entsize, sec["sh_size"] // entsize)
+    cache[symtab_idx] = entry
+    return entry
+
+
 def init_array_targets(path):
-    """Addresses the load-time initializers of a shared object point at, or
-    None when readelf is unavailable (the check is then not performed)."""
-    readelf = shutil.which("readelf")
-    if not readelf:
-        return None
-    sections = subprocess.run([readelf, "-S", "-W", path], capture_output=True,
-                              text=True).stdout
-    found = re.search(r"\.init_array\s+INIT_ARRAY\s+([0-9a-f]+)\s+[0-9a-f]+\s+"
-                      r"([0-9a-f]+)", sections)
-    if not found:
-        return []
-    low = int(found.group(1), 16)
-    high = low + int(found.group(2), 16)
-    relocs = subprocess.run([readelf, "-r", "-W", path], capture_output=True,
-                            text=True).stdout
-    targets = []
-    for line in relocs.splitlines():
-        fields = line.split()
-        if (len(fields) >= 4 and fields[2].startswith("R_X86_64_RELATIVE")
-                and low <= int(fields[0], 16) < high):
-            targets.append(int(fields[3], 16))
-    return targets
+    """Return addresses that load-time initializers (.init_array, .preinit_array)
+    point at, parsed directly from the ELF64 binary.
+
+    Handles .rela.dyn (R_X86_64_RELATIVE, R_X86_64_IRELATIVE, R_X86_64_64),
+    .relr.dyn (SHT_RELR packed relative relocations), and static non-PIE
+    entries stored directly in the initializer section bytes. Raises ValueError
+    or OSError if the ELF64 binary cannot be read or parsed.
+    """
+    with open(path, "rb") as handle:
+        sections = _parse_elf64_sections(handle)
+        init_sections = [
+            sec for sec in sections
+            if _is_init_array_section(sec) and sec["sh_size"] > 0
+        ]
+        if not init_sections:
+            return []
+
+        slot_raw = {}
+        init_ranges = []
+        for sec in init_sections:
+            size = sec["sh_size"]
+            if size % 8 != 0:
+                raise ValueError(
+                    f"section {sec['name']!r} size {size} is not a multiple of 8"
+                )
+            if sec["sh_type"] == SHT_NOBITS:
+                raw = b"\x00" * size
+            else:
+                raw = _read_exact(handle, sec["sh_offset"], size, sec["name"])
+            base = sec["sh_addr"]
+            for i, (val,) in enumerate(struct.iter_unpack("<Q", raw)):
+                slot_raw[base + i * 8] = val
+            init_ranges.append((base, base + size))
+
+        min_init = min(low for low, _ in init_ranges)
+        max_init = max(high for _, high in init_ranges)
+        targets = []
+        relocated_slots = set()
+        symtab_cache = {}
+
+        for sec in sections:
+            if sec["sh_type"] == SHT_RELA and sec["sh_size"] > 0:
+                entsize = sec["sh_entsize"] or 24
+                if entsize < 24 or sec["sh_size"] % entsize != 0:
+                    raise ValueError(f"invalid RELA entry size {entsize}")
+                raw = _read_exact(handle, sec["sh_offset"], sec["sh_size"], sec["name"] or "RELA")
+                if entsize == 24:
+                    entries = struct.iter_unpack(RELA_FMT, raw)
+                else:
+                    entries = (
+                        struct.unpack(RELA_FMT, raw[off : off + 24])
+                        for off in range(0, len(raw), entsize)
+                    )
+                for r_offset, r_info, r_addend in entries:
+                    if not (min_init <= r_offset < max_init and r_offset in slot_raw):
+                        continue
+                    r_type = r_info & 0xFFFFFFFF
+                    if r_type == R_X86_64_NONE:
+                        continue
+                    relocated_slots.add(r_offset)
+                    if r_type in (R_X86_64_RELATIVE, R_X86_64_IRELATIVE):
+                        targets.append(r_addend & 0xFFFFFFFFFFFFFFFF)
+                    elif r_type == R_X86_64_64:
+                        r_sym = r_info >> 32
+                        sym_data, sym_entsize, sym_count = _load_symtab(
+                            handle, sections, sec["sh_link"], symtab_cache
+                        )
+                        if r_sym >= sym_count:
+                            raise ValueError(
+                                f"R_X86_64_64 symbol index {r_sym} out of range ({sym_count})"
+                            )
+                        sym_off = r_sym * sym_entsize
+                        _, _, _, st_shndx, st_value, _ = struct.unpack(
+                            SYM_FMT, sym_data[sym_off : sym_off + 24]
+                        )
+                        if st_shndx != SHN_UNDEF:
+                            targets.append((st_value + r_addend) & 0xFFFFFFFFFFFFFFFF)
+                    else:
+                        raise ValueError(
+                            f"unsupported relocation type {r_type} at 0x{r_offset:x} "
+                            "in load-time initializer section"
+                        )
+            elif sec["sh_type"] == SHT_RELR and sec["sh_size"] > 0:
+                entsize = sec["sh_entsize"] or 8
+                if entsize != 8 or sec["sh_size"] % 8 != 0:
+                    raise ValueError(f"invalid RELR entry size {entsize}")
+                raw = _read_exact(handle, sec["sh_offset"], sec["sh_size"], sec["name"] or "RELR")
+                where = 0
+                for (entry,) in struct.iter_unpack("<Q", raw):
+                    if (entry & 1) == 0:
+                        where = entry
+                        if min_init <= where < max_init and where in slot_raw:
+                            relocated_slots.add(where)
+                            targets.append(slot_raw[where])
+                        where += 8
+                    else:
+                        bitmap = entry >> 1
+                        if where + 63 * 8 > min_init and where < max_init:
+                            bit_idx = 0
+                            while bitmap:
+                                if bitmap & 1:
+                                    addr = where + bit_idx * 8
+                                    if addr in slot_raw:
+                                        relocated_slots.add(addr)
+                                        targets.append(slot_raw[addr])
+                                bitmap >>= 1
+                                bit_idx += 1
+                        where += 63 * 8
+
+        for addr, val in slot_raw.items():
+            if addr not in relocated_slots and val not in (0, 0xFFFFFFFFFFFFFFFF):
+                targets.append(val)
+
+        return targets
 
 
 def main(argv=None):
@@ -236,9 +451,11 @@ def main(argv=None):
             count = sum(len(rows) for rows in allowed.values())
             print(f"{path}: {count} instructions beyond the baseline, all inside "
                   f"objects matching {args.allow_object!r}")
-            targets = init_array_targets(path)
-            if targets is None:
-                print("  load-time initializer check skipped: no readelf")
+            try:
+                targets = init_array_targets(path)
+            except (OSError, ValueError) as exc:
+                failed = True
+                print(f"  load-time initializer check failed: {exc}")
             else:
                 bad = [t for t in targets if in_ranges(ranges, t)]
                 if bad:
