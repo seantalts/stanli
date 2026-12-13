@@ -758,11 +758,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let n = o.n_in as i64;
         let (values, lens) = if n > 0 {
             let bytes = (24 * n) as u32;
-            let slot = self.b.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                bytes,
-                3,
-            ));
+            let slot = stack_slot(&mut self.b, bytes);
             for k in 0..n as usize {
                 let v = self.m.input(o, k);
                 let len = self.len(v);
@@ -828,9 +824,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         if let Some(s) = self.tmp {
             return s;
         }
-        let s =
-            self.b
-                .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 3));
+        let s = stack_slot(&mut self.b, 32);
         self.tmp = Some(s);
         s
     }

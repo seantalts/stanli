@@ -3989,6 +3989,42 @@ fn broadcast_adjoint_is_summed_in_a_variable() {
     }
 }
 
+/// Every explicit stack slot is a multiple of 16 bytes at a 16-byte
+/// boundary, so Cranelift's spill area, which follows the explicit slots,
+/// starts on 16 bytes and no 16-byte float spill crosses a line or a page.
+/// A message with one scalar operand asks for a 24-byte operand buffer.
+#[test]
+fn explicit_stack_slots_keep_spills_aligned() {
+    let mut b = Builder::new();
+    b.messages = vec![b"m".to_vec()];
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let i = b.konst(0.0);
+    let xi = b.extract(x, i);
+    b.emit(op::PRINT, 0, 0, &[xi], &[], 0, 0, 0);
+    b.target_add(xi);
+    b.entries[0] = fwd;
+    let m = crate::slr1::decode(&b.serialize(&offsets())).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+    let slots: Vec<&str> = clif
+        .lines()
+        .filter(|l| l.contains("explicit_slot"))
+        .collect();
+    assert!(!slots.is_empty(), "no explicit slot:\n{clif}");
+    for l in slots {
+        let size: u32 = l
+            .split("explicit_slot ")
+            .nth(1)
+            .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|d| d.parse().ok())
+            .unwrap_or_else(|| panic!("unparsed slot: {l}"));
+        assert!(
+            size.is_multiple_of(16) && l.contains("align = 16"),
+            "misaligned slot: {l}"
+        );
+    }
+}
+
 /// A message copies its scalar operands to the stack, so a loop with an
 /// argument check in it stays light: the carried sum is a variable, and
 /// the check reads its current value, not the slot that the loop stores

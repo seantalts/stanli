@@ -51,11 +51,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 // One buffer, sized for the longest message of the module.
                 let longest = self.m.messages.iter().map(|s| s.len()).max().unwrap_or(0);
                 let size = ((longest.max(text.len()).max(64) + 7) & !7) as u32;
-                let s = self.b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    size,
-                    3,
-                ));
+                let s = stack_slot(&mut self.b, size);
                 self.msg_slot = Some((s, size));
                 s
             }

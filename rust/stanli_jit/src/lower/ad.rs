@@ -602,11 +602,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 } else {
                     self.b.ins().iadd_imm_s(cp, cd as i64)
                 };
-                let slope_slot = self.b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    512,
-                    4,
-                ));
+                let slope_slot = stack_slot(&mut self.b, 512);
                 let slope_ptr = self.b.ins().stack_addr(PTR, slope_slot, 0);
                 let f = self.fn_ptr(fid);
 
