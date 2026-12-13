@@ -3788,8 +3788,10 @@ void test_tuple_eval_order_pre_and_index() {
       "model { x ~ std_normal(); }\n"
       "generated quantities {\n"
       "  array[2] tuple(real,) a1 = {(normal_rng(0, 1),), f_rng()};\n"
-      "  array[1] tuple(tuple(real, real),) a2 = {((normal_rng(0, 1), f_rng().1),)};\n"
-      "  array[2] tuple(real, real) a3 = {(normal_rng(0, 1), normal_rng(0, 1)), f2_rng()};\n"
+      "  array[1] tuple(tuple(real, real),) a2 = {((normal_rng(0, 1), "
+      "f_rng().1),)};\n"
+      "  array[2] tuple(real, real) a3 = {(normal_rng(0, 1), normal_rng(0, "
+      "1)), f2_rng()};\n"
       "  real v1 = {(normal_rng(0, 1), 1.0), (2.0, 3.0)}[idx_rng()].1;\n"
       "  real v2 = {(normal_rng(0, 1),), (2.0,)}[idx_rng()].1;\n"
       "}\n",
@@ -3907,10 +3909,10 @@ void test_tuple_projection_preserves_errors() {
             break;
           }
         }
-        expect_true(
-            std::string(label) + " must reject with expected error, got rc=" +
-                std::to_string(rc) + " err=" + err,
-            rc != 0 && !err.empty() && matched);
+        expect_true(std::string(label) +
+                        " must reject with expected error, got rc=" +
+                        std::to_string(rc) + " err=" + err,
+                    rc != 0 && !err.empty() && matched);
       };
 
   auto expect_log_density_near = [&](const char* label, const char* stan,
@@ -3919,55 +3921,50 @@ void test_tuple_projection_preserves_errors() {
     double lp = 0.0;
     std::string err;
     const int rc = run_log_density(label, stan, data_json, &lp, &err);
-    expect_true(
-        std::string(label) + " must succeed, got rc=" + std::to_string(rc) +
-            " err=" + err,
-        rc == 0 && std::isfinite(lp));
+    expect_true(std::string(label) + " must succeed, got rc=" +
+                    std::to_string(rc) + " err=" + err,
+                rc == 0 && std::isfinite(lp));
     if (rc == 0) {
       expect_near(label, lp, expected_lp);
     }
   };
 
   // Sanity check: valid input succeeds with the exact same bs_log_density call.
-  expect_log_density_near(
-      "tuple proj valid",
-      "data { array[1] real y; }\n"
-      "parameters { real x; }\n"
-      "model {\n"
-      "  real a = (x, y[1]).1;\n"
-      "  target += -0.5 * square(a);\n"
-      "}\n",
-      "{\"y\": [1.0]}", -0.125);
+  expect_log_density_near("tuple proj valid",
+                          "data { array[1] real y; }\n"
+                          "parameters { real x; }\n"
+                          "model {\n"
+                          "  real a = (x, y[1]).1;\n"
+                          "  target += -0.5 * square(a);\n"
+                          "}\n",
+                          "{\"y\": [1.0]}", -0.125);
 
-  expect_log_density_rejects(
-      "tuple proj OOB",
-      "data { array[1] real y; }\n"
-      "parameters { real x; }\n"
-      "model {\n"
-      "  real a = (x, y[2]).1;\n"
-      "  target += -0.5 * square(a);\n"
-      "}\n",
-      "{\"y\": [1.0]}", {"out of range", "index"});
+  expect_log_density_rejects("tuple proj OOB",
+                             "data { array[1] real y; }\n"
+                             "parameters { real x; }\n"
+                             "model {\n"
+                             "  real a = (x, y[2]).1;\n"
+                             "  target += -0.5 * square(a);\n"
+                             "}\n",
+                             "{\"y\": [1.0]}", {"out of range", "index"});
 
-  expect_log_density_rejects(
-      "tuple proj rejecting lpdf",
-      "parameters { real x; }\n"
-      "model {\n"
-      "  real a = (x, normal_lpdf(0 | 0, -1)).1;\n"
-      "  target += -0.5 * square(a);\n"
-      "}\n",
-      "{}", {"scale", "normal_lpdf", "positive"});
+  expect_log_density_rejects("tuple proj rejecting lpdf",
+                             "parameters { real x; }\n"
+                             "model {\n"
+                             "  real a = (x, normal_lpdf(0 | 0, -1)).1;\n"
+                             "  target += -0.5 * square(a);\n"
+                             "}\n",
+                             "{}", {"scale", "normal_lpdf", "positive"});
 
-  expect_log_density_rejects(
-      "tuple foreach/FnLength OOB",
-      "data { array[1] real y; }\n"
-      "parameters { real x; }\n"
-      "model {\n"
-      "  real a = 0.0;\n"
-      "  for (el in {(x, y[2])}) { a += el.1; }\n"
-      "  target += -0.5 * square(a);\n"
-      "}\n",
-      "{\"y\": [1.0]}", {"out of range", "index"});
+  expect_log_density_rejects("tuple foreach/FnLength OOB",
+                             "data { array[1] real y; }\n"
+                             "parameters { real x; }\n"
+                             "model {\n"
+                             "  real a = 0.0;\n"
+                             "  for (el in {(x, y[2])}) { a += el.1; }\n"
+                             "  target += -0.5 * square(a);\n"
+                             "}\n",
+                             "{\"y\": [1.0]}", {"out of range", "index"});
 
   expect_log_density_rejects(
       "tuple foreach/FnLength rejecting lpdf",
@@ -4016,7 +4013,8 @@ void test_tuple_projection_preserves_errors() {
       "indexed assign rhs tuple before idx",
       "functions {\n"
       "  int idx_fn() { reject(\"idx_second\"); return 1; }\n"
-      "  tuple(real, real) rhs_tup() { reject(\"rhs_first\"); return (1.0, 2.0); }\n"
+      "  tuple(real, real) rhs_tup() { reject(\"rhs_first\"); return (1.0, "
+      "2.0); }\n"
       "}\n"
       "parameters { real x; }\n"
       "model {\n"
@@ -4042,28 +4040,27 @@ void test_tuple_projection_preserves_errors() {
 
   // For loop with tuple upper bound must re-evaluate upper on each iteration
   // (matching scalar Stan) and handle continue properly.
-  expect_log_density_near(
-      "for loop dynamic tuple upper bound",
-      "functions {\n"
-      "  tuple(int, int) cap(int n) { return (n, n); }\n"
-      "}\n"
-      "parameters { real x; }\n"
-      "model {\n"
-      "  int n = 3;\n"
-      "  real iters = 0.0;\n"
-      "  for (i in 1:cap(n).1) {\n"
-      "    iters += 1.0;\n"
-      "    n = 1;\n"
-      "  }\n"
-      "  int m = 3;\n"
-      "  real cont_sum = 0.0;\n"
-      "  for (i in 1:cap(m).1) {\n"
-      "    if (i == 2) continue;\n"
-      "    cont_sum += i;\n"
-      "  }\n"
-      "  target += -0.5 * square(x) + iters + cont_sum;\n"
-      "}\n",
-      "{}", -0.125 + 1.0 + 4.0);
+  expect_log_density_near("for loop dynamic tuple upper bound",
+                          "functions {\n"
+                          "  tuple(int, int) cap(int n) { return (n, n); }\n"
+                          "}\n"
+                          "parameters { real x; }\n"
+                          "model {\n"
+                          "  int n = 3;\n"
+                          "  real iters = 0.0;\n"
+                          "  for (i in 1:cap(n).1) {\n"
+                          "    iters += 1.0;\n"
+                          "    n = 1;\n"
+                          "  }\n"
+                          "  int m = 3;\n"
+                          "  real cont_sum = 0.0;\n"
+                          "  for (i in 1:cap(m).1) {\n"
+                          "    if (i == 2) continue;\n"
+                          "    cont_sum += i;\n"
+                          "  }\n"
+                          "  target += -0.5 * square(x) + iters + cont_sum;\n"
+                          "}\n",
+                          "{}", -0.125 + 1.0 + 4.0);
 }
 
 void test_include_error_no_fd_leak() {
@@ -4128,16 +4125,16 @@ void test_include_error_no_fd_leak() {
   const size_t base_fds = count_open_fds();
   compile_failing_include();
   const size_t after_one = count_open_fds();
-  expect_true("single failing #include leaked FDs: base=" +
-                  std::to_string(base_fds) +
-                  " after_one=" + std::to_string(after_one),
-              after_one == base_fds);
+  expect_true(
+      "single failing #include leaked FDs: base=" + std::to_string(base_fds) +
+          " after_one=" + std::to_string(after_one),
+      after_one == base_fds);
   for (int i = 0; i < 40; ++i) compile_failing_include();
   const size_t after_many = count_open_fds();
-  expect_true("repeated failing #include leaked FDs: base=" +
-                  std::to_string(base_fds) +
-                  " after_many=" + std::to_string(after_many),
-              after_many == base_fds);
+  expect_true(
+      "repeated failing #include leaked FDs: base=" + std::to_string(base_fds) +
+          " after_many=" + std::to_string(after_many),
+      after_many == base_fds);
 #elif defined(_WIN32)
   compile_failing_include();
   std::error_code rm_ec;
