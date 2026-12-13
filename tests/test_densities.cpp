@@ -836,10 +836,11 @@ static void check_wiener_single_evaluation() {
 // Per-observation cutpoints exercise the deliberately retained fallback.
 static void check_ordered_density(bool array_cuts, bool scalar_location,
                                   bool propto, double weight, int width,
-                                  bool probit = false, double shift = 0) {
+                                  bool probit = false, double shift = 0,
+                                  int n_obs = 4) {
   using namespace stanli;
   using stan::math::var;
-  const int n = scalar_location ? 1 : 4;
+  const int n = scalar_location ? 1 : n_obs;
   const int nc = array_cuts ? n : 1;
   std::vector<int> y;
   for (int i = 0; i < n; ++i) y.push_back(1 + i % (width + 1));
@@ -860,7 +861,7 @@ static void check_ordered_density(bool array_cuts, bool scalar_location,
   Eigen::Matrix<var, -1, 1> location(n);
   std::vector<Eigen::Matrix<var, -1, 1>> cuts(nc);
   for (int i = 0; i < n; ++i)
-    location(i) = ex.param_ptr(ls)[i] = shift - 0.6 + 0.7 * i;
+    location(i) = ex.param_ptr(ls)[i] = shift - 0.6 + 0.7 * (i % 7);
   for (int j = 0; j < nc; ++j) {
     cuts[j].resize(width);
     for (int k = 0; k < width; ++k)
@@ -3109,6 +3110,11 @@ int main() {
                 check_ordered_density(array_cuts, scalar_location, propto,
                                       weight, width, true, shift);
           }
+  // Shared cutpoints with more observations than ordered_probit's chunk
+  // of 64, so that chunks end on each outcome kind.
+  for (bool propto : {false, true})
+    for (int width : {1, 3})
+      check_ordered_density(false, false, propto, 1.0, width, true, 0.0, 150);
   check_multinomial_density();
   check_multinomial_logit_densities();
   check_dirichlet_recorder();

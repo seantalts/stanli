@@ -41,6 +41,10 @@ four interleaved rounds, base and candidate binaries side by side.
 - **Messages.** `reject_scalars` in `message.hpp` formats a kernel's
   reject, with `fixed6` operands printed as `std::to_string` prints them.
   `stanli_idx()` now names the element in a vectorized call's message.
+- **MirInterp.** A scalar call of a scalar density runs its Stan function
+  in `MirInterp`; `test_mir` checks a failing check's message, the
+  support guard and propto against Stan Math. A vectorized call finds no
+  overload there and runs Stan Math's function.
 
 ## Decisions
 
@@ -61,18 +65,30 @@ four interleaved rounds, base and candidate binaries side by side.
   arms only compute values as a select inside a check (so that a check's
   loop has no branch), but as a branch inside an element. Only the four
   `@vjp` families have such `If`s, and their kernels run one element at
-  a time. Selecting the four derivative corrections cost 1.5 ns of 18
-  per call for y in [-1, -0.6].
+  a time. Printing the four derivative corrections as selects cost 1.5 ns
+  per call (value and derivative) for y in [-1, -0.6]: 19.9 ns against
+  18.4 ns.
 - **One guard for the corrections.** `std_normal_lcdf_scaled_vjp` tests
   `s < -2.1` once before its four cubic corrections. As a chain of four
   tests, Clang computed two corrections for every s in [-3.9, 0.1] and
-  selected: 19.9 ns against 15.4 ns per call (value and derivative) for y
-  in [-1, -0.6]. With the guard: 15.2 ns, level with the deleted C++ in
-  every range from -6 to 4.8.
-- **Batched ordered_probit.** A call of `stdlib_std_normal_lcdf()` per
-  probability cost 0.08 µs of 1.6 µs per gradient on
-  `tests/brms/s2_cumulative_probit` (N = 40); the deleted header was
-  inlined. One call per chunk of 64 elements removes that cost.
+  selected: 18.4 ns per call for y in [-1, -0.6], against 15.4 ns for the
+  deleted C++. With the guard: 15.2 ns, and level with the deleted C++
+  within 0.5 ns in every range from -6 to 4.8, and on inputs mixed across
+  [-4, 4].
+- **Batched ordered_probit.** A call per probability cost 0.08 µs of the
+  kernel's 1.6 µs per gradient on `tests/brms/s2_cumulative_probit`
+  (N = 40), where the deleted header was inlined: the old header behind
+  `noinline` took 1.62 µs against 1.54 µs inlined. One call per chunk of
+  64 elements removes that cost; the kernel now takes 1.42–1.49 µs.
+  `test_densities` covers 150 observations, so that chunks end on each
+  outcome kind.
+- **Decode only what inlines.** `pass_inline_stdlib_densities` asked for a
+  density's parts before it knew whether a call could inline, so a
+  vectorized call of a density off the graduated list decoded and split
+  its program for nothing. It now counts the int arguments from
+  `optable.hpp` (`stdlib_density_n_int`, which the splitter checks against
+  the signature) and decodes only for a call that can inline. vlcdf
+  decoded five programs and now decodes one.
 - **Opcode numbers.** Deleting `STANLI_INTERNAL_UNARY_LIST` renumbers the
   three accelerate BLAS opcodes that follow it, so `lowering_digest`
   hashes change.
@@ -86,38 +102,44 @@ Gradient time, µs (base / candidate, two rounds):
 
 | Model | Round 1 | Round 2 |
 | --- | --- | --- |
-| rmsb_ormcon_probit | 95.0 / 87.6 | 91.1 / 88.7 |
-| rmsb_ormcon_logistic | 59.1 / 59.1 | 59.1 / 59.2 |
-| brms s2_cumulative_probit | 1.80 / 1.69 | 1.79 / 1.71 |
-| brms s2_cumulative_cloglog (control) | 1.71 / 1.73 | 1.71 / 1.69 |
-| vlcdf | 79.4 / 79.8 | 80.5 / 78.7 |
-| sw_cens | 0.86 / 0.84 | 0.85 / 0.83 |
-| cm_weibull | 18.6 / 18.1 | 19.0 / 19.0 |
-| epinow2_estimate_infections | 38.9 / 38.5 | 37.3 / 37.1 |
-| epinow2_estimate_secondary | 13.0 / 12.8 | 12.7 / 12.8 |
+| rmsb_ormcon_probit | 91.8 / 83.8 | 91.7 / 88.0 |
+| rmsb_ormcon_logistic | 58.6 / 58.1 | 58.0 / 58.2 |
+| brms s2_cumulative_probit | 1.73 / 1.70 | 1.79 / 1.69 |
+| brms s2_cumulative_cloglog (control) | 1.65 / 1.74 | 1.63 / 1.69 |
+| vlcdf | 77.8 / 77.0 | 76.1 / 77.8 |
+| sw_cens | 0.85 / 0.80 | 0.83 / 0.79 |
+| cm_weibull | 19.2 / 18.2 | 19.2 / 17.6 |
+| epinow2_estimate_infections | 38.9 / 39.0 | 38.3 / 36.1 |
+| epinow2_estimate_secondary | 12.7 / 12.4 | 12.4 / 12.6 |
+
+Four more rounds of the two brms models: probit 1.82/1.69, 1.77/1.70,
+1.76/1.67, 1.78/1.72; the cloglog control 1.76/1.72, 1.63/1.67, 1.73/1.73,
+1.68/1.70, so its first two rounds above are noise.
 
 Preparation (best of five) and peak RSS:
 
 | Model | Prep, ms (base / candidate) | Peak RSS, MB |
 | --- | --- | --- |
-| vlcdf | 1.32 / 2.17 | 12.1 / 13.9 |
-| sw_cens | 1.93 / 3.13 | 18.0 / 19.6 |
-| cm_weibull | 3.55 / 4.18 | 19.2 / 19.5 |
-| brms s2_cumulative_probit | 1.59 / 1.78 | 12.9 / 13.0 |
-| rmsb_ormcon_probit | 29.1 / 20.7 | 35.6 / 34.7 |
-| rmsb_ormcon_logistic | 9.26 / 8.88 | 42.0 / 39.7 |
-| epinow2_estimate_infections | 31.3 / 32.9 | 35.3 / 36.1 |
-| epinow2_estimate_secondary | 19.4 / 20.6 | 28.3 / 29.2 |
+| vlcdf | 1.31 / 1.66 | 12.1 / 12.4 |
+| sw_cens | 1.92 / 2.30 | 18.0 / 18.2 |
+| cm_weibull | 3.57 / 4.13 | 19.2 / 19.5 |
+| brms s2_cumulative_probit | 1.74 / 1.79 | 12.8 / 13.0 |
+| rmsb_ormcon_probit | 28.5 / 20.2 | 35.4 / 34.3 |
+| rmsb_ormcon_logistic | 9.23 / 8.91 | 41.7 / 39.6 |
+| epinow2_estimate_infections | 31.3 / 32.8 | 35.4 / 35.9 |
+| epinow2_estimate_secondary | 19.3 / 20.6 | 28.3 / 28.8 |
 
-The small CDF models prepare 0.6–1.2 ms slower and hold 1.6–1.8 MB more.
-The inline lowering now decodes and splits each density's program, which
-the deleted generated code did not need: 0.1–0.3 ms per family, once per
-process, plus about 1 ms of cold pages on the first decode. Their
-prepared programs are unchanged.
+Models whose scalar density calls inline prepare 0.3–1.5 ms slower and
+hold up to 0.5 MB more. Each density that inlines is decoded from MIR and
+split, which the deleted generated C++ did not need: 0.1–0.3 ms per
+density, once per process. The prepared programs of vlcdf, sw_cens and
+the brms probit model have as many lines as the base's; they differ only
+in message numbers and the order of two ops. Before the change under
+"Decode only what inlines", vlcdf took 2.17 ms and 13.9 MB.
 
-Size: stripped `libstanli.dylib` 27,238,888 → 26,642,472 bytes (−596 KB),
-gzipped 10,179,052 → 10,063,747 (−115 KB); `libstanli.a` (`strip -S`)
-47,417,448 → 43,604,024.
+Size: stripped `libstanli.dylib` 27,238,888 → 26,642,488 bytes (−596 KB),
+gzipped 10,179,052 → 10,064,134 (−115 KB); `libstanli.a` (`strip -S`)
+47,417,448 → 43,605,808.
 
 Accuracy: `verify_refs` 418/418 within 1e-9 of CmdStan (worst
 hbayesdm_dd_hyperbolic, 5.3e-10). `test_stdlib_custom_vjp`: values 0 ULP
@@ -128,10 +150,11 @@ derivative within 7 ULP.
 ## Limits
 
 - `build-nojit` (JIT and embedded stanc3 off) compiles every object
-  without a diagnostic, but its tests did not run: generating the MIR
-  fixtures needs a `stanli-compile`, and building one writes under
-  `deps/`.
-- The preparation and memory cost above remains for models that call
-  several CDF families. A faster MIR decoder would remove most of it.
+  without a diagnostic, and `test_densities`, `test_lower`,
+  `test_stdlib_density` and `test_stdlib_matrix` linked from its objects
+  pass. Its ctest did not run: generating the MIR fixtures needs a
+  `stanli-compile`, and building one writes under `deps/`.
+- The preparation cost above remains for models whose scalar density
+  calls inline. A faster MIR decoder would remove most of it.
 - No corpus benchmark or `bench_select` run backs these numbers; the
   table above covers the models that the change targets and two controls.

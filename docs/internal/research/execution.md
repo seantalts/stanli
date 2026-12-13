@@ -72,8 +72,8 @@ with it they prepare in 2–5 ms, and their gradients are level or faster
 ([2026-12-12, one stdlib program](../../../notes/execution/2026-12-12-stdlib-unified-mir.md)).
 The 88 scalar densities, CDFs and LPMFs are one Stan function per file in
 `runtime/stdlib/scalar`; the inline pass and `gen_stdlib.py`'s kernels
-both read their parts, and models that call several CDF families prepare
-about 1 ms slower for it
+both read their parts, and a model whose scalar density calls inline
+prepares 0.3–1.5 ms slower for it
 ([2026-12-12, scalar densities](../../../notes/execution/2026-12-12-stdlib-scalar-migration.md)).
 
 Dynamic storage, general call frames/recursion, some active-density solver

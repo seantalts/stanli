@@ -418,10 +418,11 @@ void emit_mir_density_vec(const StdlibDensity& d, Builder& b, uint32_t fn,
 }
 
 // The density of `opcode` that the pass inlines: the stdlib's Stan
-// function.
+// function. density_n_int does not decode it, so that a call that cannot
+// inline (a vectorized call of a density off the graduated list) decodes
+// nothing: decoding and splitting cost 0.1-0.3 ms per density.
 int density_n_int(uint16_t opcode) {
-  const StdlibDensity* d = stdlib_density(opcode);
-  return d ? d->n_int : 0;
+  return std::max(stdlib_density_n_int(opcode), 0);
 }
 bool density_inline(uint16_t opcode) { return stdlib_density(opcode); }
 // Whether `sites` scalar calls of `opcode` in one function inline.
@@ -571,19 +572,17 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         if (is_active(in_v) && ((site.adjoint_mask >> k) & 1u) == 0) return 0;
       }
       if (N == 1) return density_inline(call.opcode) ? 1 : 0;
-      if (!allow_vec || !density_vec_inline(call.opcode) ||
+      if (!allow_vec ||
           (!opt.inline_all_vec_stdlib &&
-           !stdlib_vec_inline_graduated(call.opcode)))
+           !stdlib_vec_inline_graduated(call.opcode)) ||
+          !density_vec_inline(call.opcode))
         return 0;
       return N;
     }
 
-    if (DensityMode::of(site.variant).elementwise) return 0;
-    const bool ok_scalar = density_inline(site.opcode);
-    const bool ok_vec =
-        allow_vec && density_vec_inline(site.opcode) &&
-        (opt.inline_all_vec_stdlib || stdlib_vec_inline_graduated(site.opcode));
-    if (!ok_scalar && !ok_vec) return 0;
+    if (DensityMode::of(site.variant).elementwise ||
+        stdlib_density_n_int(site.opcode) < 0)
+      return 0;
 
     int64_t N = 1;
     const int n_int = density_n_int(site.opcode);
@@ -627,8 +626,13 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       // active operands.
       if (is_active(in_v) && ((site.adjoint_mask >> k) & 1u) == 0) return 0;
     }
-    if (N == 1) return ok_scalar ? 1 : 0;
-    return ok_vec ? N : 0;
+    if (N == 1) return density_inline(site.opcode) ? 1 : 0;
+    return allow_vec &&
+                   (opt.inline_all_vec_stdlib ||
+                    stdlib_vec_inline_graduated(site.opcode)) &&
+                   density_vec_inline(site.opcode)
+               ? N
+               : 0;
   };
   // The density that a call computes.
   auto call_opcode = [&](const Op& op) -> uint16_t {

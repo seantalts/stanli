@@ -189,16 +189,27 @@ bool stdlib_intrinsic(std::string_view name) {
 namespace {
 
 // The Stan Math functions with a stdlib kernel, by opcode.
+// Each density's opcode, Stan name and int arguments, from its row in
+// optable.hpp. The splitter checks n_int against the signature.
 struct DensityName {
   uint16_t opcode;
   const char* name;
+  int n_int;
 };
-#define STANLI_DENSITY_NAME(code, fn, ...) DensityName{code, #fn},
+#define STANLI_DENSITY_NAME(code, fn, ...) DensityName{code, #fn, 0},
+#define STANLI_LPMF_NAME(code, fn, n_int, ...) DensityName{code, #fn, n_int},
 constexpr DensityName kDensityNames[] = {
     STANLI_STDLIB_DENSITY_LIST(STANLI_DENSITY_NAME)
-        STANLI_STDLIB_LPMF_LIST(STANLI_DENSITY_NAME)
+        STANLI_STDLIB_LPMF_LIST(STANLI_LPMF_NAME)
             STANLI_STDLIB_CDF_LIST(STANLI_DENSITY_NAME)};
+#undef STANLI_LPMF_NAME
 #undef STANLI_DENSITY_NAME
+
+const DensityName* density_name(uint16_t opcode) {
+  for (const DensityName& n : kDensityNames)
+    if (n.opcode == opcode) return &n;
+  return nullptr;
+}
 
 bool ends_with(std::string_view s, std::string_view suffix) {
   return s.size() >= suffix.size() &&
@@ -558,10 +569,13 @@ bool stdlib_density_name(std::string_view name) {
   return false;
 }
 
+int stdlib_density_n_int(uint16_t opcode) {
+  const DensityName* dn = density_name(opcode);
+  return dn != nullptr && entry(dn->name) != nullptr ? dn->n_int : -1;
+}
+
 const StdlibDensity* stdlib_density(uint16_t opcode) {
-  const DensityName* dn = nullptr;
-  for (const DensityName& n : kDensityNames)
-    if (n.opcode == opcode) dn = &n;
+  const DensityName* dn = density_name(opcode);
   if (dn == nullptr || entry(dn->name) == nullptr) return nullptr;
   Densities& all = densities();
   const std::lock_guard<std::mutex> guard(all.lock);
@@ -574,6 +588,9 @@ const StdlibDensity* stdlib_density(uint16_t opcode) {
     return nullptr;
   }
   auto d = std::make_unique<StdlibDensity>(Splitter(*f, opcode).split());
+  if (d->n_int != dn->n_int)
+    throw std::logic_error(std::string(dn->name) +
+                           ": its int arguments differ from optable.hpp");
   d->funs = &library(dn->name)->funs;
   return all.built.emplace(opcode, std::move(d)).first->second.get();
 }

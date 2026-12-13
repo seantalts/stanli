@@ -132,6 +132,9 @@ struct StdlibDensity {
 // without decoding the program. A model's call of one lowers to the
 // density's kernel call, which pass_inline_stdlib_densities replaces.
 bool stdlib_density_name(std::string_view name);
+// The int arguments of the scalar density of this opcode, or -1 when the
+// stdlib defines none, answered without decoding the program.
+int stdlib_density_n_int(uint16_t opcode);
 // The scalar density of this opcode, or of this Stan name, or null. Built
 // on first use; a function that does not have the shape above throws
 // std::logic_error, naming it.

@@ -1874,6 +1874,78 @@ int main(int argc, char** argv) {
           "shared density interpreter gradient");
   }
 
+  // A scalar density that runtime/stdlib/scalar defines runs in MirInterp
+  // as its Stan function: its checks with Stan Math's message, its support
+  // guard, and the terms that propto drops for data arguments.
+  {
+    auto real = [](double value) {
+      mir::Expr e;
+      e.kind = mir::Expr::LitReal;
+      e.lit = value;
+      e.unsized = {0, mir::UnsizedLeaf::Real};
+      e.data_only = true;
+      return e;
+    };
+    mir::Expr mu;
+    mu.kind = mir::Expr::Var;
+    mu.name = "mu";
+    mu.unsized = {0, mir::UnsizedLeaf::Real};
+    mu.data_only = false;
+    auto call = [](const char* name, std::vector<mir::Expr> args, bool propto) {
+      mir::Expr e;
+      e.kind = mir::Expr::FunApp;
+      e.fn_lib = mir::Expr::Lib::StanLib;
+      e.name = name;
+      e.unsized = {0, mir::UnsizedLeaf::Real};
+      e.fn_propto = propto;
+      e.args = std::move(args);
+      return e;
+    };
+    std::map<std::string, const mir::FunDef*> functions;
+    MirInterp<double> interp(functions, "stdlib scalar density test");
+    interp.set_model_types(true);
+    interp.set_propto_context(true);
+    DataMap::Entry mv;
+    mv.r = {0.2};
+    interp.env()["mu"] = mv;
+
+    std::string got_msg, want_msg;
+    try {
+      interp.eval(call("normal_lpdf", {real(0), real(0), real(-1)}, false));
+    } catch (const std::domain_error& e) {
+      got_msg = e.what();
+    }
+    try {
+      stan::math::normal_lpdf<false>(0.0, 0.0, -1.0);
+    } catch (const std::domain_error& e) {
+      want_msg = e.what();
+    }
+    check(!want_msg.empty() && got_msg == want_msg,
+          "stdlib density check message in MirInterp: '" + got_msg + "'");
+
+    const DataMap::Entry outside =
+        interp.eval(call("lognormal_lpdf", {real(0), real(0), real(1)}, false));
+    check(outside.r.size() == 1 && outside.r[0] == -INFINITY &&
+              stan::math::lognormal_lpdf<false>(0.0, 0.0, 1.0) == -INFINITY,
+          "stdlib density support guard in MirInterp");
+
+    const double full = stan::math::normal_lpdf<false>(0.3, 0.2, 1.5);
+    using stan::math::var;
+    const double kept = stan::math::normal_lpdf<true>(0.3, var(0.2), 1.5).val();
+    const DataMap::Entry a =
+        interp.eval(call("normal_lpdf", {real(0.3), mu, real(1.5)}, false));
+    const DataMap::Entry b =
+        interp.eval(call("normal_lpdf", {real(0.3), mu, real(1.5)}, true));
+    const DataMap::Entry c = interp.eval(
+        call("normal_lpdf", {real(0.3), real(0.2), real(1.5)}, true));
+    check(a.r.size() == 1 && std::abs(a.r[0] - full) <= 1e-15,
+          "stdlib density without propto in MirInterp");
+    check(b.r.size() == 1 && std::abs(b.r[0] - kept) <= 1e-15 && kept != full,
+          "stdlib density propto drops the data terms in MirInterp");
+    check(c.r.size() == 1 && c.r[0] == 0.0,
+          "stdlib density propto of data only is 0 in MirInterp");
+  }
+
   // rows()/cols() answer from the MIR type, not from the storage rank.
   // Both vector kinds are stored rank-1 -- orientation is type-level here
   // exactly as it is in the graph, where it lives in the slot view and not
