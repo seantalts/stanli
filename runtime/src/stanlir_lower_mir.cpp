@@ -781,7 +781,15 @@ class Lowerer {
   // A zero-size local's key in local_shapes: its name and how many
   // declarations of that name came before it in this pass. Lowering is
   // deterministic, so the key names the same declaration in every pass.
-  std::map<std::string, std::string> zero_decls_;
+  struct ZeroDecl {
+    std::string key;
+    RegionId region;
+    size_t scope_level = 0;
+    size_t frame_depth = 0;
+    int runtime_ifs = 0;
+    bool read = false;
+  };
+  std::map<std::string, ZeroDecl> zero_decls_;
   // Locals whose size came from local_shapes, not their declaration.
   std::set<std::string> adopted_;
   std::map<std::string, int> decl_count_;
@@ -933,7 +941,8 @@ class Lowerer {
   // --- scopes and flags
   void push_scope() { scopes_.emplace_back(&scope_log_, scopes_.size()); }
   void pop_scope() { scopes_.pop_back(); }
-  Binding* find_local(const std::string& name);
+  Binding* find_local(const std::string& name, size_t* level = nullptr,
+                      bool mark_read = true);
   // Replaces each read of a known integer local with its literal. False
   // when the expression reads any other local.
   bool literalize_locals(mir::Expr* e);
@@ -1320,7 +1329,7 @@ class Lowerer {
     std::vector<Frame> frames;
     std::vector<Val> results;
     std::vector<std::string> assigned_outer;
-    std::map<std::string, std::string> zero_decls;
+    std::map<std::string, ZeroDecl> zero_decls;
     std::set<std::string> adopted;
     std::map<std::string, int> decl_count;
     std::map<std::string, mir::Expr> pending_formal_exprs;
@@ -1354,10 +1363,20 @@ class Lowerer {
 // ---------------------------------------------------------------------------
 // Names
 
-Binding* Lowerer::find_local(const std::string& name) {
+Binding* Lowerer::find_local(const std::string& name, size_t* level,
+                             bool mark_read) {
   for (size_t k = scopes_.size(); k-- > frame().scope_base;) {
     auto it = scopes_[k].find(name);
-    if (it != scopes_[k].end()) return &it->second;
+    if (it != scopes_[k].end()) {
+      if (level) *level = k;
+      if (mark_read && !zero_decls_.empty()) {
+        auto zd = zero_decls_.find(name);
+        if (zd != zero_decls_.end() && zd->second.scope_level == k &&
+            zd->second.frame_depth == frames_.size())
+          zd->second.read = true;
+      }
+      return &it->second;
+    }
   }
   return nullptr;
 }
@@ -3016,7 +3035,12 @@ void Lowerer::declare(const mir::Stmt& s) {
       if (v.len != 0)
         bind(kEmptyStatusPrefix + s.decl_id, known_scalar(1.0, false), false);
     } else {
-      zero_decls_[s.decl_id] = key;
+      zero_decls_[s.decl_id] = ZeroDecl{key,
+                                        b_.current_region(),
+                                        scopes_.size() - 1,
+                                        frames_.size(),
+                                        runtime_ifs_,
+                                        false};
     }
   }
   const bool var_type =
@@ -3146,7 +3170,8 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
   const bool whole = std::all_of(
       s.lhs_idx.begin(), s.lhs_idx.end(),
       [](const mir::Expr& i) { return i.kind == mir::Expr::IndexAll; });
-  Binding* target = find_local(s.lhs);
+  size_t target_level = 0;
+  Binding* target = find_local(s.lhs, &target_level, /*mark_read=*/!whole);
   if (!target && frames_.size() == 1)
     target = extern_binding(s.lhs, !(whole && straight));
   if (!target) refuse("assignment to unknown variable " + s.lhs);
@@ -3170,7 +3195,8 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
       refuse("assignment logical view mismatch for " + s.lhs);
     if (base.len == 0 && !base.scalar() && rhs.len != 0) {
       const bool deferred = outer && opts.deferred_outer.count(s.lhs);
-      const bool local = !outer && zero_decls_.count(s.lhs);
+      const auto zd = outer ? zero_decls_.end() : zero_decls_.find(s.lhs);
+      const bool local = zd != zero_decls_.end();
       // stan::model::assign checks the extents that the destination has
       // before it takes the value's: an array[2] of empty matrices still
       // needs two.
@@ -3180,11 +3206,23 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
         return;
       }
       if (deferred || local) {
-        if (rhs.kind != base.kind || rhs.leaf != base.leaf)
+        if (rhs.kind != base.kind || rhs.leaf != base.leaf ||
+            (base.kind == ViewKind::Array &&
+             rhs.dims.size() != base.dims.size()))
           refuse("assignment to " + s.lhs + " changes its type");
+        if (local && !zd->second.read &&
+            zd->second.scope_level == target_level &&
+            zd->second.frame_depth == frames_.size() &&
+            zd->second.region == b_.current_region() &&
+            zd->second.runtime_ifs == runtime_ifs_) {
+          target->val = rhs;
+          zero_decls_.erase(zd);
+          note_assigned(s.lhs);
+          return;
+        }
         OuterValue view = outer_of(rhs);
         view.static_var = target->var_type;
-        throw AdoptShape{local ? zero_decls_[s.lhs] : s.lhs, view, local};
+        throw AdoptShape{local ? zd->second.key : s.lhs, view, local};
       }
     }
     if (rhs.scalar() != base.scalar())

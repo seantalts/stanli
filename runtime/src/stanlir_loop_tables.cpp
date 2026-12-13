@@ -1705,11 +1705,21 @@ AliasClasses build_alias_classes(const Module& m, uint32_t fn_idx,
 // accesses across the loop body; and active scalar ops are not copied across
 // trips. Ops that may throw or call checked Stan Math functions stay in the
 // loop.
-int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi) {
-  const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
+int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
+                      std::optional<AliasClasses>& alias_cache) {
   if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
     return 0;
-  const AliasClasses alias = build_alias_classes(m, fn_idx, I);
+  const Op fo = m.op(for_oi);
+  int64_t lo = 0, hi = 0;
+  if ((fo.law & kForReverse) || !for_bounds(m, I, fo, &lo, &hi) || hi < lo ||
+      fo.n_regions != 1)
+    return 0;
+  const int64_t T = hi - lo + 1;
+  if (T < 2 || T > INT32_MAX) return 0;
+  const RegionId body = fo.region_id(0);
+  if (m.region(body).args.empty()) return 0;
+  if (!alias_cache) alias_cache = build_alias_classes(m, fn_idx, I);
+  const AliasClasses& alias = *alias_cache;
   const FunctionRole fn_role = m.functions[fn_idx].role;
   bool in_enclosing_loop = false;
   for (RegionId r = I.op_region[for_oi.v]; r.valid();
@@ -1721,15 +1731,6 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi) {
       break;
     }
   }
-  const Op fo = m.op(for_oi);
-  int64_t lo = 0, hi = 0;
-  if ((fo.law & kForReverse) || !for_bounds(m, I, fo, &lo, &hi) || hi < lo ||
-      fo.n_regions != 1)
-    return 0;
-  const int64_t T = hi - lo + 1;
-  if (T < 2 || T > INT32_MAX) return 0;
-  const RegionId body = fo.region_id(0);
-  if (m.region(body).args.empty()) return 0;
   const ValueId iv = m.region(body).args[0];
   const auto invariant = [&](ValueId v) {
     const RegionId r = I.region_of(v);
@@ -2189,10 +2190,9 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi) {
 // then replaces the loop by one Gather (or identity if trivial). Keeps the
 // loop if it throws, exceeds the shared evaluation/table budget, or (in
 // Default mode) if any active source element feeds two outputs.
-int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi,
+int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
                      const PassOptions& opt, int64_t* rem_evals,
                      int64_t* rem_doubles) {
-  const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
     return 0;
   const Op fo = m.op(for_oi);
@@ -2742,15 +2742,27 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
       if (m.op(oi).kind == OpKind::For) fors.push_back(oi);
     });
     int slice_changes = 0;
+    std::optional<FnInfo> cached_I;
+    std::optional<AliasClasses> cached_alias;
+    const auto ensure_I = [&]() -> const FnInfo& {
+      if (!cached_I) cached_I = analyze(m, fn_idx, /*activity=*/true);
+      return *cached_I;
+    };
     for (auto it = fors.rbegin(); it != fors.rend(); ++it) {
-      const int h = hoist_trip_slices(m, fn_idx, *it);
+      const int h = hoist_trip_slices(m, fn_idx, *it, ensure_I(), cached_alias);
       if (h) {
         dead_code(m, fn_idx);
+        cached_I.reset();
+        cached_alias.reset();
         slice_changes += h;
       }
-      const int g =
-          gather_copy_loop(m, fn_idx, *it, opt, &rem_evals, &rem_doubles);
-      if (g) slice_changes += g;
+      const int g = gather_copy_loop(m, fn_idx, *it, ensure_I(), opt,
+                                     &rem_evals, &rem_doubles);
+      if (g) {
+        cached_I.reset();
+        cached_alias.reset();
+        slice_changes += g;
+      }
       if (h || g) {
         const auto sit = spec_by_op.find(it->v);
         if (sit != spec_by_op.end()) spec_helped.insert(sit->second);
