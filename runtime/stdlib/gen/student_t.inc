@@ -617,9 +617,9 @@ struct student_t_lpdf_family {
     const double v29 = ir::binary_value_of<(ir::BinaryOp)1>(v27, v28);
     const double v30 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
     const double v33 = (-(0x1.0000000000000p-1)) * (v30) + (v29);
+    const double v38 = (v17) * (v19) + (v33);
     const double v35 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
     const double v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v35);
-    const double v38 = (v17) * (v19) + (v33);
     const double v39 = ir::binary_value_of<(ir::BinaryOp)0>(v38, v36);
     if constexpr (kGrad) {
       double sink = 0.0;
@@ -627,10 +627,10 @@ struct student_t_lpdf_family {
       double a16 = 0.0;
       double a39 = 0.0;
       a39 += 1.0;
-      const double v41 = ir::binary_value_of<(ir::BinaryOp)2>(a39, v19);
-      const double v42 = ir::binary_value_of<(ir::BinaryOp)2>(a39, v17);
-      const double v43 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a39);
-      const double v44 = ir::binary_value_of<(ir::BinaryOp)3>(v43, x[3]);
+      const double v41 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a39);
+      const double v42 = ir::binary_value_of<(ir::BinaryOp)3>(v41, x[3]);
+      const double v43 = ir::binary_value_of<(ir::BinaryOp)2>(a39, v19);
+      const double v44 = ir::binary_value_of<(ir::BinaryOp)2>(a39, v17);
       const double v45 = ir::binary_value_of<(ir::BinaryOp)2>(a39, 0x1.0000000000000p-1);
       const double v46 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v45);
       ir::unary_pullback_of<(ir::UnaryOp)2>(0u, x[1], v30, v46, g[1]);
@@ -638,10 +638,10 @@ struct student_t_lpdf_family {
       ir::table_pullback_of<OP_LGAMMA>(v14, v28, v47, a14);
       ir::table_pullback_of<OP_LGAMMA>(v16, v27, a39, a16);
       const double v49 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.0000000000000p+0, v18);
-      const double v50 = ir::binary_value_of<(ir::BinaryOp)3>(v42, v49);
+      const double v50 = ir::binary_value_of<(ir::BinaryOp)3>(v44, v49);
       const double v52 = ir::binary_value_of<(ir::BinaryOp)2>(v50, 0x1.0000000000000p+1);
       const double v53 = ir::binary_value_of<(ir::BinaryOp)2>(v52, v12);
-      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, v16, v17, v41, a16);
+      ir::unary_pullback_of<(ir::UnaryOp)0>(0u, v16, v17, v43, a16);
       ir::binary_pullback_of<(ir::BinaryOp)0>(0, v14, 0x1.0000000000000p-1, v16, a16, a14, sink);
       ir::binary_pullback_of<(ir::BinaryOp)2>(0, 0x1.0000000000000p-1, x[1], v14, a14, sink, g[1]);
       const double v56 = ir::binary_value_of<(ir::BinaryOp)3>(v53, v11);
@@ -655,7 +655,7 @@ struct student_t_lpdf_family {
       const double v65 = (v10 == 0x0.0p+0) ? 1.0 : 0.0;
       const double v66 = (v65 != 0.0) ? v56 : v62;
       const double v67 = ir::binary_value_of<(ir::BinaryOp)2>(v63, v66);
-      const double v68 = ir::binary_value_of<(ir::BinaryOp)0>(v44, v67);
+      const double v68 = ir::binary_value_of<(ir::BinaryOp)0>(v42, v67);
       const double v69 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v62);
       g[3] += v68;
       g[2] += v69;
@@ -684,8 +684,8 @@ struct student_t_lpdf_family {
     alignas(64) double v28[kB];
     alignas(64) double v29[kB];
     alignas(64) double v30[kB];
-    alignas(64) double v33[kB];
     alignas(64) double v35[kB];
+    alignas(64) double v38[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[2][i]);
@@ -707,14 +707,14 @@ struct student_t_lpdf_family {
     block_log(xb[1], v30, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v33[i] = (-(0x1.0000000000000p-1)) * (v30[i]) + (v29[i]);
+      const double v33 = (-(0x1.0000000000000p-1)) * (v30[i]) + (v29[i]);
+      v38[i] = (v17[i]) * (v19[i]) + (v33);
     }
     block_log(xb[3], v35, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v35[i]);
-      const double v38 = (v17[i]) * (v19[i]) + (v33[i]);
-      const double v39 = ir::binary_value_of<(ir::BinaryOp)0>(v38, v36);
+      const double v39 = ir::binary_value_of<(ir::BinaryOp)0>(v38[i], v36);
       lpb[i] = v39;
     }
     if constexpr (kGrad) {
@@ -725,10 +725,10 @@ struct student_t_lpdf_family {
         double a16 = 0.0;
         double a39 = 0.0;
         a39 += 1.0;
-        const double v41 = ir::binary_value_of<(ir::BinaryOp)2>(a39, v19[i]);
-        const double v42 = ir::binary_value_of<(ir::BinaryOp)2>(a39, v17[i]);
-        const double v43 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a39);
-        const double v44 = ir::binary_value_of<(ir::BinaryOp)3>(v43, xb[3][i]);
+        const double v41 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a39);
+        const double v42 = ir::binary_value_of<(ir::BinaryOp)3>(v41, xb[3][i]);
+        const double v43 = ir::binary_value_of<(ir::BinaryOp)2>(a39, v19[i]);
+        const double v44 = ir::binary_value_of<(ir::BinaryOp)2>(a39, v17[i]);
         const double v45 = ir::binary_value_of<(ir::BinaryOp)2>(a39, 0x1.0000000000000p-1);
         const double v46 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v45);
         ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[1][i], v30[i], v46, g[1]);
@@ -736,10 +736,10 @@ struct student_t_lpdf_family {
         ir::table_pullback_of<OP_LGAMMA>(v14[i], v28[i], v47, a14);
         ir::table_pullback_of<OP_LGAMMA>(v16[i], v27[i], a39, a16);
         const double v49 = ir::binary_value_of<(ir::BinaryOp)0>(0x1.0000000000000p+0, v18[i]);
-        const double v50 = ir::binary_value_of<(ir::BinaryOp)3>(v42, v49);
+        const double v50 = ir::binary_value_of<(ir::BinaryOp)3>(v44, v49);
         const double v52 = ir::binary_value_of<(ir::BinaryOp)2>(v50, 0x1.0000000000000p+1);
         const double v53 = ir::binary_value_of<(ir::BinaryOp)2>(v52, v12[i]);
-        ir::unary_pullback_of<(ir::UnaryOp)0>(0u, v16[i], v17[i], v41, a16);
+        ir::unary_pullback_of<(ir::UnaryOp)0>(0u, v16[i], v17[i], v43, a16);
         ir::binary_pullback_of<(ir::BinaryOp)0>(0, v14[i], 0x1.0000000000000p-1, v16[i], a16, a14, sink);
         ir::binary_pullback_of<(ir::BinaryOp)2>(0, 0x1.0000000000000p-1, xb[1][i], v14[i], a14, sink, g[1]);
         const double v56 = ir::binary_value_of<(ir::BinaryOp)3>(v53, v11[i]);
@@ -753,7 +753,7 @@ struct student_t_lpdf_family {
         const double v65 = (v10[i] == 0x0.0p+0) ? 1.0 : 0.0;
         const double v66 = (v65 != 0.0) ? v56 : v62;
         const double v67 = ir::binary_value_of<(ir::BinaryOp)2>(v63, v66);
-        const double v68 = ir::binary_value_of<(ir::BinaryOp)0>(v44, v67);
+        const double v68 = ir::binary_value_of<(ir::BinaryOp)0>(v42, v67);
         const double v69 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v62);
         g[3] += v68;
         g[2] += v69;
@@ -1968,9 +1968,9 @@ struct student_t_lpdf_family {
     const double v29 = ir::binary_value_of<(ir::BinaryOp)1>(v27, v28);
     const double v30 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
     const double v33 = (-(0x1.0000000000000p-1)) * (v30) + (v29);
+    const double v38 = ir::binary_value_of<(ir::BinaryOp)0>(-0x1.250d048e7a1bdp-1, v33);
     const double v35 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
     const double v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v35);
-    const double v38 = ir::binary_value_of<(ir::BinaryOp)0>(-0x1.250d048e7a1bdp-1, v33);
     const double v39 = ir::binary_value_of<(ir::BinaryOp)0>(v38, v36);
     if constexpr (kGrad) {
       double sink = 0.0;
@@ -2009,8 +2009,8 @@ struct student_t_lpdf_family {
     alignas(64) double v28[kB];
     alignas(64) double v29[kB];
     alignas(64) double v30[kB];
-    alignas(64) double v33[kB];
     alignas(64) double v35[kB];
+    alignas(64) double v38[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       v24[i] = ir::binary_value_of<(ir::BinaryOp)2>(0x1.0000000000000p-1, xb[1][i]);
@@ -2025,14 +2025,14 @@ struct student_t_lpdf_family {
     block_log(xb[1], v30, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v33[i] = (-(0x1.0000000000000p-1)) * (v30[i]) + (v29[i]);
+      const double v33 = (-(0x1.0000000000000p-1)) * (v30[i]) + (v29[i]);
+      v38[i] = ir::binary_value_of<(ir::BinaryOp)0>(-0x1.250d048e7a1bdp-1, v33);
     }
     block_log(xb[3], v35, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v35[i]);
-      const double v38 = ir::binary_value_of<(ir::BinaryOp)0>(-0x1.250d048e7a1bdp-1, v33[i]);
-      const double v39 = ir::binary_value_of<(ir::BinaryOp)0>(v38, v36);
+      const double v39 = ir::binary_value_of<(ir::BinaryOp)0>(v38[i], v36);
       lpb[i] = v39;
     }
     if constexpr (kGrad) {

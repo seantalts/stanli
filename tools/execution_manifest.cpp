@@ -903,7 +903,8 @@ int print_stdlib_probe(int argc, char** argv) {
       const unsigned mode = (unsigned)std::stoul(argv[4]);
       const unsigned scalars = (unsigned)std::stoul(argv[5]);
       const std::string split = argc == 7 ? argv[6] : "";
-      const bool do_bcast = (split == "bcast") || (split.empty() && scalars != 0);
+      const bool do_bcast =
+          (split == "bcast") || (split.empty() && scalars != 0);
       StdlibProbe pr(d, (1u << K) - 1u, !do_bcast);
       const unsigned full_keep = 1u << K;
       if (d.no_propto || mode == full_keep) {

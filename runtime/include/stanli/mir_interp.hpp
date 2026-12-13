@@ -2753,18 +2753,6 @@ class MirInterp {
     }
     if (e.fn_lib == mir::Expr::Lib::StanLib) {
       if (stdlib_ && stdlib_intrinsic(e.name)) return stdlib_intrinsic_eval(e);
-      if (!stdlib_) {
-        const DensitySpec* dspec =
-            registered != nullptr ? registered->density() : nullptr;
-        if (dspec == nullptr && registered == nullptr) {
-          if (const FunctionSpec* named =
-                  function_spec(e.name, e.args.size(), FunctionFamily::Density);
-              named != nullptr)
-            dspec = named->density();
-        }
-        if (dspec != nullptr && find_kernel(dspec->opcode) != nullptr)
-          return density_eval(e, *dspec);
-      }
       if (std::optional<Value> out = stdlib_call(e)) return std::move(*out);
     }
     if (e.fn_lib == mir::Expr::Lib::UserDefined) return call_udf(e);

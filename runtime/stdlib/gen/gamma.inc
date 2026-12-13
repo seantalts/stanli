@@ -521,24 +521,24 @@ struct gamma_lpdf_family {
     const double v13 = ir::binary_value_of<(ir::BinaryOp)1>(x[1], 0x1.0000000000000p+0);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[0]);
     const double v15 = ir::binary_value_of<(ir::BinaryOp)2>(v13, v14);
-    const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[2]);
     const double v20 = (x[1]) * (v9) + (v15);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, x[2]);
     const double v21 = (v17) * (x[0]) + (v20);
     if constexpr (kGrad) {
       double a21 = 0.0;
       a21 += 1.0;
       const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(a21, x[0]);
       const double v24 = ir::binary_value_of<(ir::BinaryOp)2>(a21, v17);
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(a21, v9);
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(a21, x[1]);
-      const double v27 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v23);
+      const double v25 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v23);
+      const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(a21, v9);
+      const double v27 = ir::binary_value_of<(ir::BinaryOp)2>(a21, x[1]);
       const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(a21, v14);
       const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(a21, v13);
       const double v30 = ir::binary_value_of<(ir::BinaryOp)3>(v29, x[0]);
       const double v31 = ir::binary_value_of<(ir::BinaryOp)0>(v24, v30);
-      const double v32 = ir::binary_value_of<(ir::BinaryOp)0>(v25, v28);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v26, x[2]);
-      const double v34 = ir::binary_value_of<(ir::BinaryOp)0>(v27, v33);
+      const double v32 = ir::binary_value_of<(ir::BinaryOp)0>(v26, v28);
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v27, x[2]);
+      const double v34 = ir::binary_value_of<(ir::BinaryOp)0>(v25, v33);
       g[2] += v34;
       g[1] += v32;
       g[0] += v31;
@@ -567,8 +567,8 @@ struct gamma_lpdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v15 = ir::binary_value_of<(ir::BinaryOp)2>(v13[i], v14[i]);
-      v17[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[2][i]);
       const double v20 = (xb[1][i]) * (v9[i]) + (v15);
+      v17[i] = ir::unary_value_of<(ir::UnaryOp)0>(0u, xb[2][i]);
       const double v21 = (v17[i]) * (xb[0][i]) + (v20);
       lpb[i] = v21;
     }
@@ -580,16 +580,16 @@ struct gamma_lpdf_family {
         a21 += 1.0;
         const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(a21, xb[0][i]);
         const double v24 = ir::binary_value_of<(ir::BinaryOp)2>(a21, v17[i]);
-        const double v25 = ir::binary_value_of<(ir::BinaryOp)2>(a21, v9[i]);
-        const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(a21, xb[1][i]);
-        const double v27 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v23);
+        const double v25 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v23);
+        const double v26 = ir::binary_value_of<(ir::BinaryOp)2>(a21, v9[i]);
+        const double v27 = ir::binary_value_of<(ir::BinaryOp)2>(a21, xb[1][i]);
         const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(a21, v14[i]);
         const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(a21, v13[i]);
         const double v30 = ir::binary_value_of<(ir::BinaryOp)3>(v29, xb[0][i]);
         const double v31 = ir::binary_value_of<(ir::BinaryOp)0>(v24, v30);
-        const double v32 = ir::binary_value_of<(ir::BinaryOp)0>(v25, v28);
-        const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v26, xb[2][i]);
-        const double v34 = ir::binary_value_of<(ir::BinaryOp)0>(v27, v33);
+        const double v32 = ir::binary_value_of<(ir::BinaryOp)0>(v26, v28);
+        const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v27, xb[2][i]);
+        const double v34 = ir::binary_value_of<(ir::BinaryOp)0>(v25, v33);
         g[2] += v34;
         g[1] += v32;
         g[0] += v31;

@@ -192,8 +192,8 @@ bool stdlib_reaches_vjp(std::string_view name) {
 }
 
 bool stdlib_intrinsic(std::string_view name) {
-  return name == "any_empty" ||
-         name == "stanli_idx" || name == "fixed6" || name == "ldlt_d";
+  return name == "any_empty" || name == "stanli_idx" || name == "fixed6" ||
+         name == "ldlt_d";
 }
 
 namespace {

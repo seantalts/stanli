@@ -560,6 +560,7 @@ const char* kNames[] = {"",
 
 int compared = 0;
 int propto_lp_diff_checked = 0;
+int propto_nonfinite_data_skipped = 0;
 
 // Relative to the largest magnitude among the values compared: the terms
 // may add in another order than Stan Math's.
@@ -646,10 +647,13 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
       }
       if (interp.status == 0 && !nonfinite_match(interp.lp, want.lp)) {
         ++failures;
-        std::printf("FAIL %s interpreted: propto nonfinite lp got %.17g want "
-                    "%.17g\n",
-                    at.c_str(), interp.lp, want.lp);
+        std::printf(
+            "FAIL %s interpreted: propto nonfinite lp got %.17g want "
+            "%.17g\n",
+            at.c_str(), interp.lp, want.lp);
       }
+    } else {
+      ++propto_nonfinite_data_skipped;
     }
     if (mask == 0) {
       if (!near(got.lp, want.lp)) {
@@ -673,8 +677,7 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
           }
         } else if (a.type == 'M') {
           if (family == kLkjCorr && k == 0 && a.m.rows() > 0) {
-            a.m = 0.9 * a.m +
-                  0.1 * MatD::Identity(a.m.rows(), a.m.cols());
+            a.m = 0.9 * a.m + 0.1 * MatD::Identity(a.m.rows(), a.m.cols());
           } else if (family == kLkjCorrChol && k == 0 &&
                      a.m.rows() == a.m.cols() && a.m.rows() > 0) {
             MatD c = 0.9 * (a.m * a.m.transpose()) +
@@ -682,26 +685,22 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
             a.m = c.llt().matrixL();
           } else if ((family == kWishart || family == kInvWishart ||
                       family == kLkjCov || family == kMultiGp ||
-                      family == kMultiStudentT ||
-                      family == kMultiNormalPrec) &&
+                      family == kMultiStudentT || family == kMultiNormalPrec) &&
                      a.m.rows() == a.m.cols() && a.m.rows() > 0) {
-            a.m = 1.07 * a.m +
-                  0.05 * MatD::Identity(a.m.rows(), a.m.cols());
+            a.m = 1.07 * a.m + 0.05 * MatD::Identity(a.m.rows(), a.m.cols());
           } else {
             a.m = 1.07 * a.m;
           }
         } else if (a.type == 'Y' || a.type == 'Z') {
-          a.m = 1.07 * a.m +
-                MatD::Constant(a.m.rows(), a.m.cols(), 0.05);
+          a.m = 1.07 * a.m + MatD::Constant(a.m.rows(), a.m.cols(), 0.05);
         }
       }
       const Outcome want2 = run_stan_math(family, args2, mask, true);
       if (want2.status == 0 && std::isfinite(want2.lp)) {
         const Outcome got2 = run_stanli(family, args2, mask, true);
         ++propto_lp_diff_checked;
-        const double dscale =
-            std::max({scale, std::fabs(want2.lp),
-                      std::fabs(want2.lp - want.lp)});
+        const double dscale = std::max(
+            {scale, std::fabs(want2.lp), std::fabs(want2.lp - want.lp)});
         const double gdiff = got2.lp - got.lp;
         const double wdiff = want2.lp - want.lp;
         if (got2.status != 0 || !std::isfinite(gdiff) ||
@@ -1520,7 +1519,9 @@ int main() {
     ++failures;
     std::printf("FAIL: no propto lp_diff cases were checked\n");
   }
-  std::printf("compared %d cases (%d propto lp_diff)\n", compared,
-              propto_lp_diff_checked);
+  std::printf(
+      "compared %d cases (%d propto lp_diff, %d nonfinite-data propto lp "
+      "omitted)\n",
+      compared, propto_lp_diff_checked, propto_nonfinite_data_skipped);
   return finish("test_stdlib_matrix");
 }

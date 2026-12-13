@@ -736,8 +736,7 @@ template <int K, int kI>
   const bool grad = !values_only(ctx);
   const unsigned fam_active = static_cast<unsigned>(mode.active) << kI;
   constexpr unsigned kFullKeep = 1u << K;
-  const unsigned keep =
-      (d.no_propto || !mode.propto) ? kFullKeep : fam_active;
+  const unsigned keep = (d.no_propto || !mode.propto) ? kFullKeep : fam_active;
   // Stan Math returns 0 for a propto call with no autodiff argument among
   // these, before the support and the terms.
   const bool had_keep =

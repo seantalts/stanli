@@ -176,16 +176,16 @@ static std::string read_mir(const std::string& path) {
 
 // True if any expression in log_prob or user functions carries fn_propto
 // (i.e. a ~ statement, _lupdf/_lupmf call, or propto callback reference).
-bool expr_has_propto(const stanli::mir::Expr& e) {
+static bool expr_has_propto(const stanli::mir::Expr& e) {
   if (e.fn_propto) return true;
   for (const auto& a : e.args)
     if (expr_has_propto(a)) return true;
   return false;
 }
 
-bool stmts_has_propto(const std::vector<stanli::mir::Stmt>& stmts);
+static bool stmts_has_propto(const std::vector<stanli::mir::Stmt>& stmts);
 
-bool stmt_has_propto(const stanli::mir::Stmt& s) {
+static bool stmt_has_propto(const stanli::mir::Stmt& s) {
   if (expr_has_propto(s.init) || expr_has_propto(s.rhs) ||
       expr_has_propto(s.target) || expr_has_propto(s.lower) ||
       expr_has_propto(s.upper) || expr_has_propto(s.cond))
@@ -199,13 +199,13 @@ bool stmt_has_propto(const stanli::mir::Stmt& s) {
   return stmts_has_propto(s.body);
 }
 
-bool stmts_has_propto(const std::vector<stanli::mir::Stmt>& stmts) {
+static bool stmts_has_propto(const std::vector<stanli::mir::Stmt>& stmts) {
   for (const auto& s : stmts)
     if (stmt_has_propto(s)) return true;
   return false;
 }
 
-bool mir_has_propto(const stanli::mir::Program& p) {
+static bool mir_has_propto(const stanli::mir::Program& p) {
   if (stmts_has_propto(p.log_prob)) return true;
   for (const auto& f : p.fun_defs)
     if (stmts_has_propto(f.body)) return true;

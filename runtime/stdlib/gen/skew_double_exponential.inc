@@ -497,6 +497,7 @@ struct skew_double_exponential_lpdf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[3]);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)29>(0u, x[3]);
     const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(v13, v14);
+    const double v36 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v15);
     const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
     const double v19 = (v17 >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v20 = v19;
@@ -507,7 +508,6 @@ struct skew_double_exponential_lpdf_family {
     const double v31 = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v29);
     const double v32 = ir::unary_value_of<(ir::UnaryOp)10>(0u, v17);
     const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, x[2]);
-    const double v36 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v15);
     const double v37 = (v31) * (v33) + (v36);
     if constexpr (kGrad) {
       double a17 = 0.0;
@@ -565,6 +565,7 @@ struct skew_double_exponential_lpdf_family {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v15 = ir::binary_value_of<(ir::BinaryOp)0>(v13[i], v14[i]);
+      const double v36 = ir::binary_value_of<(ir::BinaryOp)0>(v10[i], v15);
       v17[i] = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
       const double v19 = (v17[i] >= 0x0.0p+0) ? 1.0 : 0.0;
       const double v20 = v19;
@@ -575,7 +576,6 @@ struct skew_double_exponential_lpdf_family {
       v31[i] = ir::binary_value_of<(ir::BinaryOp)2>(-0x1.0000000000000p+1, v29);
       v32[i] = ir::unary_value_of<(ir::UnaryOp)10>(0u, v17[i]);
       v33[i] = ir::binary_value_of<(ir::BinaryOp)3>(v32[i], xb[2][i]);
-      const double v36 = ir::binary_value_of<(ir::BinaryOp)0>(v10[i], v15);
       const double v37 = (v31[i]) * (v33[i]) + (v36);
       lpb[i] = v37;
     }

@@ -1168,7 +1168,6 @@ class OutputCursor {
   std::optional<size_t> part_taken_;
 };
 
-
 inline bool is_density_name(std::string_view name) {
   auto ends = [&](std::string_view suf) {
     return name.size() > suf.size() &&
@@ -1217,8 +1216,8 @@ inline std::optional<FunDef> density_check_only_prefix(const FunDef& f) {
   if (!is_density_name(f.name) || f.body.empty()) return std::nullopt;
   const std::vector<Stmt>* stmts = &f.body;
   bool wrapped = false;
-  if (stmts->size() == 1 && ((*stmts)[0].kind == Stmt::Block ||
-                             (*stmts)[0].kind == Stmt::SList)) {
+  if (stmts->size() == 1 &&
+      ((*stmts)[0].kind == Stmt::Block || (*stmts)[0].kind == Stmt::SList)) {
     stmts = &(*stmts)[0].body;
     wrapped = true;
   }

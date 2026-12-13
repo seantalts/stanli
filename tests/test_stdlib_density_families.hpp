@@ -170,9 +170,8 @@ void test_family() {
               const Call want2 = stan_call<R>(in2, active, true);
               check(got2.error.empty() && want2.error.empty() &&
                         close(got2.lp - got.lp, want2.lp - want.lp, 1e-11),
-                    tag + " lp_diff: got " +
-                        std::to_string(got2.lp - got.lp) + " want " +
-                        std::to_string(want2.lp - want.lp));
+                    tag + " lp_diff: got " + std::to_string(got2.lp - got.lp) +
+                        " want " + std::to_string(want2.lp - want.lp));
             }
           }
           // Elementwise: element i is the scalar density at element i.

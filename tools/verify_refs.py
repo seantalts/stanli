@@ -1569,8 +1569,13 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
             if all_ok:
                 worst, worst_ulp = new_worst, new_ulp
                 failures, over_gate = new_failures, new_over
+                for k in [
+                    k for k in truth_measured
+                    if k == "lp" or k.startswith("grad[")
+                ]:
+                    del truth_measured[k]
                 for label, got in new_truth.items():
-                    truth_measured[label] = max(truth_measured.get(label, 0.0), got)
+                    truth_measured[label] = got
     if over_gate is not None:
         worst, worst_ulp = over_gate[0], over_gate[1]
         return stop("GATE", over_gate[2])

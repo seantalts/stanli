@@ -154,18 +154,18 @@ struct poisson_log_lpmf_family {
     const double v9 = (v7 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = (v9 != 0.0) ? 0x0.0p+0 : x[1];
     const double v17 = ir::binary_value_of<(ir::BinaryOp)2>(v7, v15);
-    const double v27 = ir::unary_value_of<(ir::UnaryOp)1>(0u, x[1]);
     const double v36 = (v9 != 0.0) ? 0x0.0p+0 : v17;
+    const double v27 = ir::unary_value_of<(ir::UnaryOp)1>(0u, x[1]);
     const double v37 = ir::binary_value_of<(ir::BinaryOp)1>(v36, v27);
     if constexpr (kGrad) {
       double a37 = 0.0;
       a37 += 1.0;
       const double v39 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a37);
-      const double v41 = (v9 != 0.0) ? 0x0.0p+0 : a37;
-      const double v42 = ir::binary_value_of<(ir::BinaryOp)2>(v39, v27);
-      const double v43 = ir::binary_value_of<(ir::BinaryOp)2>(v41, v7);
+      const double v40 = ir::binary_value_of<(ir::BinaryOp)2>(v39, v27);
+      const double v42 = (v9 != 0.0) ? 0x0.0p+0 : a37;
+      const double v43 = ir::binary_value_of<(ir::BinaryOp)2>(v42, v7);
       const double v45 = (v9 != 0.0) ? 0x0.0p+0 : v43;
-      const double v46 = ir::binary_value_of<(ir::BinaryOp)0>(v42, v45);
+      const double v46 = ir::binary_value_of<(ir::BinaryOp)0>(v40, v45);
       g[1] += v46;
     } else {
       (void)g;
@@ -181,21 +181,21 @@ struct poisson_log_lpmf_family {
     (void)act;
     alignas(64) double v7[kB];
     alignas(64) double v9[kB];
-    alignas(64) double v17[kB];
     alignas(64) double v27[kB];
+    alignas(64) double v36[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       const double v4 = xb[0][i];
       v7[i] = v4;
       v9[i] = (v7[i] == 0x0.0p+0) ? 1.0 : 0.0;
       const double v15 = (v9[i] != 0.0) ? 0x0.0p+0 : xb[1][i];
-      v17[i] = ir::binary_value_of<(ir::BinaryOp)2>(v7[i], v15);
+      const double v17 = ir::binary_value_of<(ir::BinaryOp)2>(v7[i], v15);
+      v36[i] = (v9[i] != 0.0) ? 0x0.0p+0 : v17;
     }
     block_exp(xb[1], v27, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v36 = (v9[i] != 0.0) ? 0x0.0p+0 : v17[i];
-      const double v37 = ir::binary_value_of<(ir::BinaryOp)1>(v36, v27[i]);
+      const double v37 = ir::binary_value_of<(ir::BinaryOp)1>(v36[i], v27[i]);
       lpb[i] = v37;
     }
     if constexpr (kGrad) {
@@ -205,11 +205,11 @@ struct poisson_log_lpmf_family {
         double a37 = 0.0;
         a37 += 1.0;
         const double v39 = ir::unary_value_of<(ir::UnaryOp)0>(0u, a37);
-        const double v41 = (v9[i] != 0.0) ? 0x0.0p+0 : a37;
-        const double v42 = ir::binary_value_of<(ir::BinaryOp)2>(v39, v27[i]);
-        const double v43 = ir::binary_value_of<(ir::BinaryOp)2>(v41, v7[i]);
+        const double v40 = ir::binary_value_of<(ir::BinaryOp)2>(v39, v27[i]);
+        const double v42 = (v9[i] != 0.0) ? 0x0.0p+0 : a37;
+        const double v43 = ir::binary_value_of<(ir::BinaryOp)2>(v42, v7[i]);
         const double v45 = (v9[i] != 0.0) ? 0x0.0p+0 : v43;
-        const double v46 = ir::binary_value_of<(ir::BinaryOp)0>(v42, v45);
+        const double v46 = ir::binary_value_of<(ir::BinaryOp)0>(v40, v45);
         g[1] += v46;
         for (int k = 1; k < kArgs; ++k) gb[k][i] = g[k];
       }

@@ -9794,8 +9794,7 @@ int main() {
       const ir::ValueId lo = b.constant_i32(1);
       const ir::ValueId hi = b.constant_i32(3);
       const auto outs = b.for_loop(
-          lo, hi, {init},
-          [&](ir::ValueId, const std::vector<ir::ValueId>& c) {
+          lo, hi, {init}, [&](ir::ValueId, const std::vector<ir::ValueId>& c) {
             const ir::ValueId d_term = b.binary(ir::BinaryOp::Mul, d, d);
             const ir::ValueId p_term = b.binary(ir::BinaryOp::Mul, p, p);
             const ir::ValueId delta =
@@ -9803,9 +9802,9 @@ int main() {
             return std::vector<ir::ValueId>{
                 b.binary(ir::BinaryOp::Add, c[0], delta)};
           });
-      const ir::ValueId pruned = ir::prune_additive_terms(
-          m, b, start, outs[0], {{p, 1u}, {d, 2u}}, 1u,
-          ir::AdditivePruneMode::DropIfDisjoint);
+      const ir::ValueId pruned =
+          ir::prune_additive_terms(m, b, start, outs[0], {{p, 1u}, {d, 2u}}, 1u,
+                                   ir::AdditivePruneMode::DropIfDisjoint);
       check(pruned.valid(), "prune For: result valid");
       b.set_results({pruned});
       ir::VerifyError err;
@@ -9829,18 +9828,18 @@ int main() {
       const auto outs = b.if_else(
           cond,
           [&]() {
-            return std::vector<ir::ValueId>{b.binary(
-                ir::BinaryOp::Add, b.binary(ir::BinaryOp::Mul, d, d),
-                b.binary(ir::BinaryOp::Mul, p, b.constant(2.0)))};
+            return std::vector<ir::ValueId>{
+                b.binary(ir::BinaryOp::Add, b.binary(ir::BinaryOp::Mul, d, d),
+                         b.binary(ir::BinaryOp::Mul, p, b.constant(2.0)))};
           },
           [&]() {
-            return std::vector<ir::ValueId>{b.binary(
-                ir::BinaryOp::Add, d,
-                b.binary(ir::BinaryOp::Mul, p, b.constant(3.0)))};
+            return std::vector<ir::ValueId>{
+                b.binary(ir::BinaryOp::Add, d,
+                         b.binary(ir::BinaryOp::Mul, p, b.constant(3.0)))};
           });
-      const ir::ValueId pruned = ir::prune_additive_terms(
-          m, b, start, outs[0], {{p, 1u}, {d, 2u}}, 1u,
-          ir::AdditivePruneMode::DropIfDisjoint);
+      const ir::ValueId pruned =
+          ir::prune_additive_terms(m, b, start, outs[0], {{p, 1u}, {d, 2u}}, 1u,
+                                   ir::AdditivePruneMode::DropIfDisjoint);
       check(pruned.valid(), "prune If: result valid");
       b.set_results({pruned});
       ir::VerifyError err;
@@ -9903,9 +9902,9 @@ int main() {
           b.constant(-std::numeric_limits<double>::infinity());
       const ir::ValueId sum =
           b.binary(ir::BinaryOp::Add, b.binary(ir::BinaryOp::Add, ninf, d), p);
-      const ir::ValueId pruned = ir::prune_additive_terms(
-          m, b, start, sum, {{p, 1u}, {d, 2u}}, 1u,
-          ir::AdditivePruneMode::DropIfDisjoint);
+      const ir::ValueId pruned =
+          ir::prune_additive_terms(m, b, start, sum, {{p, 1u}, {d, 2u}}, 1u,
+                                   ir::AdditivePruneMode::DropIfDisjoint);
       check(pruned.valid(), "prune nonfinite: result valid");
       b.set_results({pruned});
       ir::VerifyError err;
@@ -9914,6 +9913,85 @@ int main() {
       const double got = eval_fn(m, fn, {2.0, 10.0});
       check(std::isinf(got) && got < 0.0,
             "prune nonfinite: -inf kept (got " + std::to_string(got) + ")");
+    }
+
+    // (e) Exact complement partition for For: once (DropIfTouches) + loop
+    // (DropIfDisjoint) == base for lp = a_once + b_loop; for (...) lp +=
+    // c_loop.
+    {
+      auto run_for_case = [&](std::optional<ir::AdditivePruneMode> mode) {
+        ir::Module m;
+        ir::Builder b(m);
+        const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
+        const ir::ValueId a_once = b.param(ir::Type::scalar(), false, false);
+        const ir::ValueId b_loop = b.param(ir::Type::scalar(), true, true);
+        const ir::ValueId c_loop = b.param(ir::Type::scalar(), true, true);
+        const size_t start = m.region(b.current_region()).ops.size();
+        const ir::ValueId init = b.binary(ir::BinaryOp::Add, a_once, b_loop);
+        const auto outs = b.for_loop(
+            b.constant_i32(1), b.constant_i32(4), {init},
+            [&](ir::ValueId, const std::vector<ir::ValueId>& carried) {
+              return std::vector<ir::ValueId>{
+                  b.binary(ir::BinaryOp::Add, carried[0], c_loop)};
+            });
+        ir::ValueId out = outs[0];
+        if (mode) {
+          out = ir::prune_additive_terms(
+              m, b, start, out, {{a_once, 1u}, {b_loop, 2u}, {c_loop, 4u}}, 6u,
+              *mode);
+          check(out.valid(), "prune for partition: result valid");
+        }
+        b.set_results({out});
+        ir::VerifyError err;
+        check(ir::verify_module(m, ir::IrStage::High, &err),
+              "prune for partition: verify OK (" + err.message + ")");
+        return eval_fn(m, fn, {7.0, 3.0, 2.0});
+      };
+      const double base = run_for_case(std::nullopt);
+      const double loop = run_for_case(ir::AdditivePruneMode::DropIfDisjoint);
+      const double once = run_for_case(ir::AdditivePruneMode::DropIfTouches);
+      // base = 7 + 3 + 4*2 = 18; loop = 3 + 4*2 = 11; once = 7.
+      check(std::abs(loop - 11.0) < 1e-12 && std::abs(once - 7.0) < 1e-12 &&
+                std::abs((once + loop) - base) < 1e-12,
+            "prune for partition: once=" + std::to_string(once) + " loop=" +
+                std::to_string(loop) + " base=" + std::to_string(base));
+    }
+
+    // (f) Dominance when a root value is pruned both at root (after an If) and
+    // inside an If arm: rebuilt op is placed directly after its original def.
+    {
+      ir::Module m;
+      ir::Builder b(m);
+      const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
+      const ir::ValueId p = b.param(ir::Type::scalar(), true, true);
+      const ir::ValueId p2 = b.param(ir::Type::scalar(), true, true);
+      const ir::ValueId d = b.param(ir::Type::scalar(), false, false);
+      const size_t start = m.region(b.current_region()).ops.size();
+      const ir::ValueId shared =
+          b.binary(ir::BinaryOp::Sub, b.binary(ir::BinaryOp::Add, p, d), p2);
+      const ir::ValueId cond = b.cmp(ir::CmpOp::Gt, d, b.constant(0.0));
+      const auto outs = b.if_else(
+          cond,
+          [&]() {
+            return std::vector<ir::ValueId>{
+                b.binary(ir::BinaryOp::Add, shared, p)};
+          },
+          [&]() { return std::vector<ir::ValueId>{shared}; });
+      const ir::ValueId total = b.binary(ir::BinaryOp::Add, shared, outs[0]);
+      const ir::ValueId pruned = ir::prune_additive_terms(
+          m, b, start, total, {{p, 1u}, {p2, 2u}, {d, 4u}}, 3u,
+          ir::AdditivePruneMode::DropIfDisjoint);
+      check(pruned.valid(), "prune shared dominance: result valid");
+      b.set_results({pruned});
+      ir::VerifyError err;
+      check(ir::verify_module(m, ir::IrStage::High, &err),
+            "prune shared dominance: verify OK (" + err.message + ")");
+      const double got_t = eval_fn(m, fn, {5.0, 2.0, 10.0});
+      const double got_f = eval_fn(m, fn, {5.0, 2.0, -10.0});
+      // shared' = 5 - 2 = 3. True: 3 + (3 + 5) = 11. False: 3 + 3 = 6.
+      check(std::abs(got_t - 11.0) < 1e-12 && std::abs(got_f - 6.0) < 1e-12,
+            "prune shared dominance: got_t=" + std::to_string(got_t) +
+                " got_f=" + std::to_string(got_f));
     }
   }
 

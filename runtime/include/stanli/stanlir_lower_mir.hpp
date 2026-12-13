@@ -428,7 +428,6 @@ struct StdlibPartCall {
 ValueId lower_stdlib_part(Builder& b, uint32_t fn, const mir::FunDef& f,
                           const StdlibPartCall& call);
 
-
 enum class AdditivePruneMode : uint8_t {
   DropIfDisjoint = 0,
   DropIfTouches = 1,
