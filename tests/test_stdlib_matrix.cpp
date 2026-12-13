@@ -1228,28 +1228,56 @@ void lkj_covs() {
   }
   every_mask("corr eta=1", kLkjCov,
              {M(corr(3)), V(VecD::Zero(3)), V(positive(3)), R(1.0)});
-  // With a data eta of 1, Stan Math passes y itself to lkj_corr_lpdf, which
-  // rejects a covariance matrix whose diagonal is not all 1. With eta a
-  // parameter (mask bit 8) it rescales y and accepts it. Without a Stan-level
-  // data-vs-autodiff predicate (lkj_cov.stanfunctions), a parameter eta of
-  // exactly 1 is rejected too, which the second loop pins.
+  // With a parameter eta of 1 (mask bit 8), Stan Math rescales y into a
+  // correlation matrix and accepts any valid covariance matrix. With a data
+  // eta of 1 (masks 0..7), Stan Math's deprecated lkj_cov_lpdf skips
+  // rescaling and passes y directly to lkj_corr_lpdf, which rejects non-unit
+  // diagonals; stanli always rescales y consistently for both data and
+  // parameter eta.
   const std::vector<Arg> cov_eta1 = {
       M(spd(3)), V(VecD::LinSpaced(3, -0.3, 0.5)), V(positive(3)), R(1.0)};
-  for (int mask = 0; mask < 8; ++mask)
+  for (int mask = 8; mask < 16; ++mask)
     for (bool propto : {false, true})
       compare("cov eta=1", kLkjCov, cov_eta1, mask, propto);
-  for (int mask = 8; mask < 16; ++mask) {
+  for (int mask = 0; mask < 8; ++mask) {
     for (bool propto : {false, true}) {
       const Outcome got = run_stanli(kLkjCov, cov_eta1, mask, propto);
+      const Outcome want = run_stan_math(kLkjCov, cov_eta1, mask | 8, propto);
       ++compared;
-      if (got.status != 1 ||
-          got.message.find("lkj_corr_lpdf: Correlation matrix is not a valid "
-                           "correlation matrix") != 0) {
+      if (got.status != 0) {
         ++failures;
         std::printf(
-            "FAIL lkj_cov cov eta=1 parameter mask %d propto=%d: got status %d "
+            "FAIL lkj_cov cov eta=1 data mask %d propto=%d: got status %d "
             "\"%s\"\n",
             mask, int(propto), got.status, got.message.c_str());
+        continue;
+      }
+      const auto close = [](double a, double b) {
+        return std::fabs(a - b) <=
+               kTol * std::max({1.0, std::fabs(a), std::fabs(b)});
+      };
+      if (!propto && !close(got.lp, want.lp)) {
+        ++failures;
+        std::printf(
+            "FAIL lkj_cov cov eta=1 data mask %d: lp %.17g want %.17g\n", mask,
+            got.lp, want.lp);
+      }
+      // Index 18 (the last element) is eta, which is data for masks 0..7.
+      for (size_t i = 0; i + 1 < got.grad.size(); ++i) {
+        if (!close(got.grad[i], want.grad[i])) {
+          ++failures;
+          std::printf(
+              "FAIL lkj_cov cov eta=1 data mask %d propto=%d grad[%zu]: %.17g "
+              "want %.17g\n",
+              mask, int(propto), i, got.grad[i], want.grad[i]);
+        }
+      }
+      if (got.grad.back() != 0.0) {
+        ++failures;
+        std::printf(
+            "FAIL lkj_cov cov eta=1 data mask %d propto=%d grad[eta]: %.17g "
+            "want 0\n",
+            mask, int(propto), got.grad.back());
       }
     }
   }
