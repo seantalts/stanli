@@ -528,7 +528,49 @@ impl Builder {
             FOR_REVERSE, IF_PUSH_BIT, K_COMPENSATED, LOOP_PUSH_TRIP, OP_FLAG_ADJ_OVERWRITE,
             OP_FLAG_MAY_THROW,
         };
-        use std::collections::HashSet;
+        use std::collections::{HashMap, HashSet};
+
+        const IN_UN: &[u16] = &[
+            un::NEG,
+            un::FABS,
+            un::SQRT,
+            un::SQUARE,
+            un::INV,
+            un::INEG,
+            un::NOT,
+        ];
+        const IN_BIN: &[u16] = &[
+            bin::ADD,
+            bin::SUB,
+            bin::MUL,
+            bin::DIV,
+            bin::IADD,
+            bin::ISUB,
+            bin::IMUL,
+            bin::AND,
+            bin::OR,
+        ];
+        const ADJ_UN_OK: &[u16] = &[
+            un::NEG,
+            un::EXP,
+            un::LOG,
+            un::LOG1P,
+            un::LOG1M,
+            un::LGAMMA,
+            un::LOG1P_EXP,
+            un::SQRT,
+            un::SQUARE,
+            un::INV,
+            un::FABS,
+            un::FLOOR,
+            un::CEIL,
+            un::TRUNC,
+            un::ROUND,
+            un::INEG,
+            un::NOT,
+            un::IABS,
+        ];
+        const ADJ_BIN_OK: &[u16] = &[bin::ADD, bin::SUB, bin::MUL, bin::DIV];
 
         let o = &self.ops[oi as usize];
         if o.kind != op::FOR
@@ -544,70 +586,72 @@ impl Builder {
             &self.regions[o.first_region as usize].1,
         );
         let len = |v: u32| self.types[v as usize].1 as i64;
-        if bops.is_empty() || bargs.len() != 1 || len(bargs[0]) != 1 {
+        if bops.is_empty() || bops.len() > 256 || bargs.len() != 1 || len(bargs[0]) != 1 {
             return None;
         }
         let inp = |x: &OpRec, k: usize| self.operands[x.first_in as usize + k];
         let outp = |x: &OpRec, k: usize| self.operands[x.first_out as usize + k];
+        let has_cell = |v: u32| f.val_to_cell.get(v as usize).is_some_and(|&c| c != NONE);
         let adj_off = |v: u32| -> Option<i64> {
             let &c = f.val_to_cell.get(v as usize)?;
             let &at = (c != NONE).then(|| f.cells.get(c as usize)).flatten()?;
             (at >= 0 && at + len(v) <= f.n_adj).then_some(at)
         };
-        let is_in_un = |s: u16| {
-            matches!(
-                s,
-                un::NEG | un::FABS | un::SQRT | un::SQUARE | un::INV | un::INEG | un::NOT
-            )
-        };
-        let is_in_bin = |s: u16| {
-            matches!(
-                s,
-                bin::ADD
-                    | bin::SUB
-                    | bin::MUL
-                    | bin::DIV
-                    | bin::IADD
-                    | bin::ISUB
-                    | bin::IMUL
-                    | bin::AND
-                    | bin::OR
-            )
+        let comp_off = |v: u32| -> Option<i64> {
+            let &ci = f.val_to_cell.get(v as usize)?;
+            let &ec = (ci != NONE).then(|| f.comp.get(ci as usize)).flatten()?;
+            (ec != NONE)
+                .then(|| f.cells.get(ec as usize).copied())
+                .flatten()
         };
         let exact_i32 = |c: f64| {
             (c.is_finite() && c == c.trunc() && c >= i32::MIN as f64 && c <= i32::MAX as f64)
                 .then_some(c as i32)
         };
+        let sc = |x: &OpRec, from: usize, to: usize| (from..to).all(|k| len(inp(x, k)) == 1);
+        let s1 = |x: &OpRec, ni: u16| x.n_in == ni && x.n_out == 1 && sc(x, 0, ni as usize);
 
         let iv = bargs[0];
         let mut p = BlockSimdPlan::default();
         let (mut defined, mut cells) = (HashSet::new(), HashSet::new());
+        let mut note_outs = |x: &OpRec| -> bool {
+            (0..x.n_out as usize).all(|k| {
+                let y = outp(x, k);
+                if len(y) != 1 {
+                    return false;
+                }
+                defined.insert(y);
+                !has_cell(y)
+                    || adj_off(y).is_some_and(|off| {
+                        cells.insert(off);
+                        true
+                    })
+            })
+        };
         for &boi in bops {
             let bo = &self.ops[boi as usize];
-            for k in 0..bo.n_out as usize {
-                let y = outp(bo, k);
-                defined.insert(y);
-                if let Some(off) = adj_off(y) {
-                    cells.insert(off);
-                }
+            if !note_outs(bo) {
+                return None;
             }
-            if bo.kind == op::IF && bo.n_out > 0 {
-                for r in bo.first_region..bo.first_region + bo.n_regions as u32 {
-                    for &roi in &self.regions[r as usize].1 {
-                        let ro = &self.ops[roi as usize];
-                        for k in 0..ro.n_out as usize {
-                            let y = outp(ro, k);
-                            defined.insert(y);
-                            if let Some(off) = adj_off(y) {
-                                cells.insert(off);
-                            }
-                        }
+            if bo.kind == op::IF && bo.n_regions == 2 && bo.n_out > 0 {
+                for r in bo.first_region..bo.first_region + 2 {
+                    if !self.regions[r as usize]
+                        .1
+                        .iter()
+                        .all(|&roi| note_outs(&self.ops[roi as usize]))
+                    {
+                        return None;
                     }
                 }
-            } else if bo.kind == op::ADJ_ZERO {
-                if let Some(off) = adj_off(inp(bo, 0)) {
-                    cells.insert(off);
+            }
+        }
+        for &boi in bops {
+            let bo = &self.ops[boi as usize];
+            if bo.kind == op::ADJ_ZERO {
+                if bo.n_in != 1 || len(inp(bo, 0)) != 1 || !defined.contains(&inp(bo, 0)) {
+                    return None;
                 }
+                cells.insert(adj_off(inp(bo, 0))?);
             }
         }
         p.cell_tiles = cells.iter().copied().collect();
@@ -615,7 +659,8 @@ impl Builder {
         p.body_vals.insert(iv);
         p.affine_iv.insert(iv, (0, false));
 
-        let (mut iv_na, mut seen_outer) = (false, false);
+        let (mut iv_na, mut seen_outer, mut work) = (false, false, 0usize);
+        let mut sh_comp: HashMap<i64, Option<i64>> = HashMap::new();
         let mut idx_ranges: Vec<(i64, i64, Option<i64>)> = Vec::new();
         let mut checked_idx: Vec<(u32, i64)> = Vec::new();
         let is_rej = |r: u32| {
@@ -623,37 +668,44 @@ impl Builder {
             rops.iter()
                 .any(|&i| self.ops[i as usize].kind == op::REJECT)
                 && rops.iter().all(|&i| {
-                    matches!(
-                        self.ops[i as usize].kind,
-                        op::REJECT | op::CONST | op::YIELD
-                    )
+                    let ro = &self.ops[i as usize];
+                    matches!(ro.kind, op::REJECT | op::CONST)
+                        || (ro.kind == op::YIELD && ro.n_in == 0)
                 })
         };
         let is_empty = |r: u32| {
-            self.regions[r as usize]
-                .1
-                .iter()
-                .all(|&i| self.ops[i as usize].kind == op::YIELD)
+            let rops = &self.regions[r as usize].1;
+            rops.is_empty()
+                || (rops.len() == 1
+                    && self.ops[rops[0] as usize].kind == op::YIELD
+                    && self.ops[rops[0] as usize].n_in == 0)
         };
         let check_pure = |r: u32, p: &mut BlockSimdPlan, iv_na: &mut bool| -> bool {
-            for &roi in &self.regions[r as usize].1 {
+            let rops = &self.regions[r as usize].1;
+            if rops.is_empty() || rops.len() > 32 {
+                return false;
+            }
+            for (i, &roi) in rops.iter().enumerate() {
                 let ro = &self.ops[roi as usize];
                 *iv_na |= (0..ro.n_in as usize).any(|k| inp(ro, k) == iv);
                 if ro.kind == op::YIELD {
-                    return true;
+                    return i + 1 == rops.len();
                 }
                 if ro.flags & OP_FLAG_MAY_THROW != 0 || ro.n_out != 1 {
                     return false;
                 }
                 let y = outp(ro, 0);
+                if len(y) != 1 || !sc(ro, 0, ro.n_in as usize) {
+                    return false;
+                }
                 let ok = match ro.kind {
                     op::CONST => {
                         p.body_vals.insert(y);
                         p.const_vals.insert(y, self.pool[ro.aux as usize]);
                         continue;
                     }
-                    op::UNARY => is_in_un(ro.sub),
-                    op::BINARY => is_in_bin(ro.sub),
+                    op::UNARY => IN_UN.contains(&ro.sub),
+                    op::BINARY => IN_BIN.contains(&ro.sub),
                     op::TERNARY => ro.sub == ternary::FMA && (ro.aux & FMA_CONTRACTED) != 0,
                     op::CMP => ro.sub <= cmp::NE,
                     op::SELECT => true,
@@ -671,64 +723,71 @@ impl Builder {
 
         for &boi in bops {
             let bo = &self.ops[boi as usize];
+            let mut push_val = |p: &mut BlockSimdPlan, y: u32, w: usize| {
+                p.body_vals.insert(y);
+                p.val_tiles.push(y);
+                work += w;
+            };
             let mut note_iv = |from: usize, to: usize| {
                 iv_na |= (from..to).any(|k| inp(bo, k) == iv);
             };
             match bo.kind {
-                op::CONST => {
+                op::CONST if bo.n_out == 1 => {
                     let y = outp(bo, 0);
                     p.body_vals.insert(y);
                     p.const_vals.insert(y, self.pool[bo.aux as usize]);
                 }
-                op::YIELD => {}
-                op::UNARY if (bo.flags & OP_FLAG_MAY_THROW) == 0 => {
-                    if !is_in_un(bo.sub) && !block_callout::unary_for_block_ok(bo.sub, bo.aux) {
+                op::YIELD if bo.n_in == 0 => {}
+                op::UNARY if s1(bo, 1) && (bo.flags & OP_FLAG_MAY_THROW) == 0 => {
+                    if !IN_UN.contains(&bo.sub)
+                        && !block_callout::unary_for_block_ok(bo.sub, bo.aux)
+                    {
                         return None;
                     }
                     p.has_block_callout |= block_callout::unary_fn_id(bo.sub).is_some();
                     note_iv(0, 1);
-                    let y = outp(bo, 0);
-                    p.body_vals.insert(y);
-                    p.val_tiles.push(y);
+                    push_val(&mut p, outp(bo, 0), 1);
                 }
-                op::BINARY if (bo.flags & OP_FLAG_MAY_THROW) == 0 => {
+                op::BINARY if s1(bo, 2) && (bo.flags & OP_FLAG_MAY_THROW) == 0 => {
                     let call = block_callout::binary_fn_id(bo.sub).is_some();
-                    if !call && !is_in_bin(bo.sub) {
+                    if !call && !IN_BIN.contains(&bo.sub) {
                         return None;
                     }
                     p.has_block_callout |= call;
                     let (a, b, y) = (inp(bo, 0), inp(bo, 1), outp(bo, 0));
-                    let aff_const = |v: u32| p.const_vals.get(&v).and_then(|&c| exact_i32(c));
+                    let aff_c = |v: u32| p.const_vals.get(&v).and_then(|&c| exact_i32(c));
                     if bo.sub == bin::IADD {
-                        if let (Some(&(off, _)), Some(ci)) = (p.affine_iv.get(&a), aff_const(b)) {
+                        if let (Some(&(off, _)), Some(ci)) = (p.affine_iv.get(&a), aff_c(b)) {
                             p.affine_iv.insert(y, (off.wrapping_add(ci), true));
-                        } else if let (Some(ci), Some(&(off, _))) =
-                            (aff_const(a), p.affine_iv.get(&b))
+                        } else if let (Some(ci), Some(&(off, _))) = (aff_c(a), p.affine_iv.get(&b))
                         {
                             p.affine_iv.insert(y, (ci.wrapping_add(off), true));
                         }
                     } else if bo.sub == bin::ISUB {
-                        if let (Some(&(off, _)), Some(ci)) = (p.affine_iv.get(&a), aff_const(b)) {
+                        if let (Some(&(off, _)), Some(ci)) = (p.affine_iv.get(&a), aff_c(b)) {
                             p.affine_iv.insert(y, (off.wrapping_sub(ci), true));
                         }
                     }
                     note_iv(0, 2);
-                    p.body_vals.insert(y);
-                    p.val_tiles.push(y);
+                    push_val(&mut p, y, 1);
                 }
-                op::TERNARY if bo.sub == ternary::FMA && (bo.aux & FMA_CONTRACTED) != 0 => {
+                op::TERNARY
+                    if s1(bo, 3) && bo.sub == ternary::FMA && (bo.aux & FMA_CONTRACTED) != 0 =>
+                {
                     note_iv(0, 3);
-                    let y = outp(bo, 0);
-                    p.body_vals.insert(y);
-                    p.val_tiles.push(y);
+                    push_val(&mut p, outp(bo, 0), 1);
                 }
-                op::CMP | op::SELECT => {
-                    note_iv(0, bo.n_in as usize);
-                    let y = outp(bo, 0);
-                    p.body_vals.insert(y);
-                    p.val_tiles.push(y);
+                op::CMP if s1(bo, 2) && bo.sub <= cmp::NE => {
+                    note_iv(0, 2);
+                    push_val(&mut p, outp(bo, 0), 1);
                 }
-                op::CAST if matches!(bo.sub, cast::TO_F64 | cast::TO_I1 | cast::TO_I32) => {
+                op::SELECT if s1(bo, 3) => {
+                    note_iv(0, 3);
+                    push_val(&mut p, outp(bo, 0), 1);
+                }
+                op::CAST
+                    if s1(bo, 1) && matches!(bo.sub, cast::TO_F64 | cast::TO_I1 | cast::TO_I32) =>
+                {
                     if bo.sub == cast::TO_I32 {
                         if seen_outer {
                             return None;
@@ -737,12 +796,13 @@ impl Builder {
                         p.has_cast_to_i32 = true;
                     }
                     note_iv(0, 1);
-                    let y = outp(bo, 0);
-                    p.body_vals.insert(y);
-                    p.val_tiles.push(y);
+                    push_val(&mut p, outp(bo, 0), 1);
                 }
-                op::EXTRACT if !seen_outer => {
+                op::EXTRACT if !seen_outer && bo.n_in == 2 && bo.n_out == 1 => {
                     let (base, idx, y) = (inp(bo, 0), inp(bo, 1), outp(bo, 0));
+                    if p.body_vals.contains(&base) || len(idx) != 1 || len(base) > i32::MAX as i64 {
+                        return None;
+                    }
                     checked_idx.push((idx, len(base)));
                     if let Some(&(off, wr)) = p.affine_iv.get(&idx) {
                         p.contig_checks.push((base, off, wr));
@@ -750,17 +810,19 @@ impl Builder {
                         p.has_indirect_extract = true;
                         iv_na |= idx == iv;
                     }
-                    p.body_vals.insert(y);
-                    p.val_tiles.push(y);
+                    push_val(&mut p, y, 1);
                 }
-                op::CHECK_INDEX if !seen_outer => {
+                op::CHECK_INDEX if !seen_outer && s1(bo, 1) => {
                     p.has_check_index = true;
                     note_iv(0, 1);
-                    let y = outp(bo, 0);
-                    p.body_vals.insert(y);
-                    p.val_tiles.push(y);
+                    push_val(&mut p, outp(bo, 0), 0);
                 }
-                op::IF if (bo.law & IF_PUSH_BIT) == 0 => {
+                op::IF
+                    if bo.n_in == 1
+                        && bo.n_regions == 2
+                        && (bo.law & IF_PUSH_BIT) == 0
+                        && sc(bo, 0, 1) =>
+                {
                     note_iv(0, 1);
                     let (rt, re) = (bo.first_region, bo.first_region + 1);
                     if bo.n_out == 0 {
@@ -779,28 +841,31 @@ impl Builder {
                         && check_pure(re, &mut p, &mut iv_na)
                     {
                         for k in 0..bo.n_out as usize {
-                            let y = outp(bo, k);
-                            p.body_vals.insert(y);
-                            p.val_tiles.push(y);
+                            push_val(&mut p, outp(bo, k), 0);
                         }
+                        work += 1;
                     } else {
                         return None;
                     }
                 }
-                op::TARGET_ADD => {
+                op::TARGET_ADD if bo.n_in == 1 && sc(bo, 0, 1) => {
                     note_iv(0, 1);
                     p.target_adds
                         .push((inp(bo, 0), (bo.flags & K_COMPENSATED) != 0));
+                    work += 1;
                 }
-                op::ADJ_ZERO => p.uses_adj = true,
-                op::ADJ_READ => {
-                    let y = outp(bo, 0);
-                    p.body_vals.insert(y);
-                    p.val_tiles.push(y);
+                op::ADJ_ZERO if bo.n_in == 1 => p.uses_adj = true,
+                op::ADJ_READ
+                    if bo.n_in == 1
+                        && bo.n_out == 1
+                        && adj_off(inp(bo, 0)).is_some_and(|off| cells.contains(&off)) =>
+                {
+                    push_val(&mut p, outp(bo, 0), 0);
                     p.uses_adj = true;
                 }
                 op::ADJ_ACCUM if (bo.flags & OP_FLAG_ADJ_OVERWRITE) == 0 => {
                     p.uses_adj = true;
+                    work += 1;
                     let comp = (bo.flags & K_COMPENSATED) != 0;
                     let mut reg_dst = |dst: u32, occ: u8| -> bool {
                         let Some(off) = adj_off(dst) else {
@@ -812,6 +877,12 @@ impl Builder {
                         if bo.sub == adj::ASSIGN || len(dst) != 1 {
                             return false;
                         }
+                        if comp {
+                            let coff = comp_off(dst);
+                            if *sh_comp.entry(off).or_insert(coff) != coff {
+                                return false;
+                            }
+                        }
                         p.shadow_writes.push(ShadowWrite {
                             op_idx: boi,
                             occ,
@@ -822,18 +893,25 @@ impl Builder {
                         true
                     };
                     let ok = match bo.sub {
-                        adj::WHOLE | adj::ASSIGN => {
+                        adj::WHOLE | adj::ASSIGN if bo.n_in == 2 && sc(bo, 1, 2) => {
                             note_iv(1, 2);
                             reg_dst(inp(bo, 0), 0)
                         }
-                        adj::LP => reg_dst(inp(bo, 0), 0),
-                        adj::SELECT_ROUTE => {
+                        adj::LP if bo.n_in == 1 => reg_dst(inp(bo, 0), 0),
+                        adj::SELECT_ROUTE if bo.n_in == 3 && sc(bo, 1, 3) => {
                             note_iv(1, 3);
                             reg_dst(inp(bo, 0), 0)
                         }
-                        adj::INDEX if !comp => {
+                        adj::INDEX if bo.n_in == 3 && !comp => {
                             let (dst, val, idx) = (inp(bo, 0), inp(bo, 1), inp(bo, 2));
                             let doff = adj_off(dst)?;
+                            if len(dst) <= 1
+                                || len(dst) > i32::MAX as i64
+                                || len(idx) != 1
+                                || len(val) != 1
+                            {
+                                return None;
+                            }
                             iv_na |= val == iv;
                             if let Some(&(off, wr)) = p.affine_iv.get(&idx) {
                                 p.contig_checks.push((dst, off, wr));
@@ -856,20 +934,30 @@ impl Builder {
                             p.has_adj_index = true;
                             true
                         }
-                        adj::UNARY_RULE => {
+                        adj::UNARY_RULE if bo.n_in >= 4 && sc(bo, 1, 4) => {
                             let uop = (bo.aux & 0xFFFF) as u16;
+                            if !ADJ_UN_OK.contains(&uop) {
+                                return None;
+                            }
                             p.has_block_callout |=
                                 block_callout::adj_unary_slope_fn_id(uop).is_some();
                             note_iv(1, 4);
                             reg_dst(inp(bo, 0), 0)
                         }
-                        adj::BINARY_RULE => {
+                        adj::BINARY_RULE if bo.n_in >= 6 && sc(bo, 2, 6) => {
+                            if !ADJ_BIN_OK.contains(&((bo.aux & 0xFFFF) as u16)) {
+                                return None;
+                            }
                             note_iv(2, 6);
                             (0..2u8).all(|k| {
                                 (bo.aux >> (16 + k)) & 1 == 0 || reg_dst(inp(bo, k as usize), k)
                             })
                         }
-                        adj::TERNARY_RULE if (bo.aux & 0xFFFF) as u16 == ternary::FMA => {
+                        adj::TERNARY_RULE
+                            if bo.n_in >= 8
+                                && (bo.aux & 0xFFFF) as u16 == ternary::FMA
+                                && sc(bo, 3, 8) =>
+                        {
                             note_iv(3, 8);
                             (0..3u8).all(|k| {
                                 (bo.aux >> (16 + k)) & 1 == 0 || reg_dst(inp(bo, k as usize), k)
@@ -883,6 +971,9 @@ impl Builder {
                 }
                 _ => return None,
             }
+        }
+        if work == 0 {
+            return None;
         }
         // Reject overlapping AdjAccum::Index ranges at distinct offsets.
         let overlaps = idx_ranges.iter().enumerate().any(|(ia, &(io, il, iaff))| {
@@ -902,6 +993,11 @@ impl Builder {
         }
         if iv_na {
             p.val_tiles.push(iv);
+        }
+        let n_vals = p.val_tiles.iter().filter(|&&v| v != iv).count();
+        let n_sh = p.shadow_writes.len();
+        if (n_vals + 1 + p.cell_tiles.len() + n_sh + 2) * 512 > 512 * 1024 {
+            return None;
         }
         Some(p)
     }
@@ -6833,5 +6929,70 @@ fn for_block_op_flag_may_throw_uses_bit1_not_bit0() {
                 tf.f.lp
             );
         }
+    }
+}
+
+/// Regression test for `zero_cells` invalidation: `ADJ_ZERO c; ADJ_ACCUM WHOLE c += v;
+/// ADJ_ACCUM LP c` must yield `v + seed` (not `seed` alone) on both the register-fused
+/// and tile-stage SIMD paths.
+#[test]
+fn for_block_simd_adj_zero_whole_then_lp_accumulates() {
+    use crate::slr1_gen::{adj, FOR_CHUNK_REDUCE};
+    let n = 64usize;
+    let seed = 2.5_f64;
+    let v_val = 3.0_f64;
+    for &force_soa in &[false, true] {
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let from = b.ops.len();
+        let mut cell_v = 0u32;
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            if force_soa {
+                let _l = b.unary(un::LOG, one);
+            }
+            let xi = b.extract(x, iv);
+            let c = b.binary(B_MUL, xi, one);
+            cell_v = c;
+            b.emit(op::ADJ_ZERO, 0, 0, &[c], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[c, xi], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, adj::LP, 0, &[c], &[], 0, 0, 0);
+            let d = b.value(1, 0);
+            b.emit(op::ADJ_READ, 0, 0, &[c], &[d], 0, 0, 0);
+            b.target_add(d);
+            vec![]
+        });
+        b.cells(fwd, &[cell_v]);
+        mark_for_block(&mut b, from);
+        for oi in from..b.ops.len() {
+            if b.ops[oi].kind == op::FOR {
+                b.ops[oi].law |= FOR_CHUNK_REDUCE;
+            }
+        }
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).expect("decode");
+        let clif = crate::lower::function_clif(&m, 0, 2).expect("function_clif");
+        assert!(
+            clif.contains("f64x2"),
+            "force_soa={force_soa} should use SIMD"
+        );
+        let data = vec![v_val; n];
+        let table = callouts();
+        let j0 = jit(&slr, 0);
+        let j2 = jit(&slr, 2);
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data, &table);
+        t0.f.lp_adj = seed;
+        t2.f.lp_adj = seed;
+        assert_eq!(t0.run(&j0, 0), 0);
+        assert_eq!(t2.run(&j2, 0), 0);
+        let want = (n as f64) * (v_val + seed);
+        assert_eq!(t0.f.lp, want, "force_soa={force_soa} O0");
+        assert_eq!(t2.f.lp, want, "force_soa={force_soa} O2");
     }
 }

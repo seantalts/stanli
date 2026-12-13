@@ -309,6 +309,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         SimdConsts {
             zero_x2,
             nz_x2,
+            one_v,
             one_x2,
             two_x2,
             inf_x2,
@@ -950,8 +951,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let zero_i = self.iconst(0);
         let viz = self.b.ins().splat(types::I64X2, zero_i);
         let consts = self.make_simd_consts(plan.uses_adj);
-        let one_v = self.fconst(1.0);
-        let step01 = self.b.ins().insertlane(consts.zero_x2, one_v, 1);
+        let step01 = self.b.ins().insertlane(consts.zero_x2, consts.one_v, 1);
 
         // Map (op_idx, occ) -> (shadow_writes index k, compensated) so each op
         // gets its own 4xF64X2 chunk accumulator matching stanlir_interp.cpp.
@@ -1425,13 +1425,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         let (extract_bases, index_bases) = self.precompute_affine_bases(&ops, plan, lo)?;
 
         let consts = self.make_simd_consts(plan.uses_adj);
-        let one_v = self.fconst(1.0);
         let k_var = self.b.declare_var(I64);
         let iv_x2_var = self.b.declare_var(F64X2);
         self.b.def_var(k_var, zero_i);
         let lo_f = self.i_to_f(lo);
         let vlo = self.b.ins().splat(F64X2, lo_f);
-        let step01 = self.b.ins().insertlane(consts.zero_x2, one_v, 1);
+        let step01 = self.b.ins().insertlane(consts.zero_x2, consts.one_v, 1);
         let iv0 = self.b.ins().fadd(vlo, step01);
         self.b.def_var(iv_x2_var, iv0);
         let pairs_bytes = self.b.ins().ishl_imm_s(pairs, 3);
@@ -1584,8 +1583,10 @@ impl<'a, 'b> Lower<'a, 'b> {
             match o.kind {
                 op::CONST | op::YIELD => {}
                 op::TARGET_ADD => {
-                    let v = st.get_val(self, self.m.input(&o, 0));
-                    st.on_target_add(v, o.flags & K_COMPENSATED != 0);
+                    if st.tracks_target_add() {
+                        let v = st.get_val(self, self.m.input(&o, 0));
+                        st.on_target_add(v, o.flags & K_COMPENSATED != 0);
+                    }
                 }
                 op::EXTRACT => {
                     let v = st.load_extract(self, oi);
@@ -2951,6 +2952,7 @@ enum SimdStage {
 struct SimdConsts {
     zero_x2: Value,
     nz_x2: Value,
+    one_v: Value,
     one_x2: Value,
     two_x2: Value,
     inf_x2: Value,
@@ -3055,6 +3057,9 @@ trait SimdLaneStorage {
         z: Value,
     );
     fn accum_index(&mut self, l: &mut Lower<'_, '_>, oi: u32, val: Value);
+    fn tracks_target_add(&self) -> bool {
+        false
+    }
     fn on_target_add(&mut self, _v: Value, _comp: bool) {}
     fn on_cast_to_i32_check(&mut self, _l: &mut Lower<'_, '_>, _bad: Value) {
         unreachable!("CAST_TO_I32 is a barrier in tile-stage mode")
@@ -3231,6 +3236,10 @@ impl SimdLaneStorage for RegFusedStorage<'_> {
         let cur = l.b.ins().load(F64X2, mem().with_aligned(false), p, 0);
         let out = l.b.ins().fadd(cur, val);
         l.b.ins().store(mem().with_aligned(false), out, p, 0);
+    }
+
+    fn tracks_target_add(&self) -> bool {
+        true
     }
 
     fn on_target_add(&mut self, v: Value, comp: bool) {
