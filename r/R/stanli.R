@@ -1,27 +1,5 @@
 # The user-facing API: compile a model, sample it, summarize it.
 
-json_escape <- function(s) {
-  s <- gsub("\\", "\\\\", s, fixed = TRUE)
-  s <- gsub("\"", "\\\"", s, fixed = TRUE)
-  s <- gsub("\b", "\\b", s, fixed = TRUE)
-  s <- gsub("\f", "\\f", s, fixed = TRUE)
-  s <- gsub("\n", "\\n", s, fixed = TRUE)
-  s <- gsub("\r", "\\r", s, fixed = TRUE)
-  gsub("\t", "\\t", s, fixed = TRUE)
-}
-
-json_scalar <- function(x) {
-  if (is.character(x)) {
-    if (is.na(x)) stop("data cannot contain NA", call. = FALSE)
-    return(paste0("\"", json_escape(x), "\""))
-  }
-  if (is.logical(x) && !is.na(x)) return(if (x) "1" else "0")
-  if (is.nan(x)) return("\"NaN\"")
-  if (is.na(x)) stop("data cannot contain NA", call. = FALSE)
-  if (is.infinite(x)) return(if (x > 0) "\"Infinity\"" else "\"-Infinity\"")
-  sprintf("%.17g", as.double(x))
-}
-
 prep_data_frames <- function(x) {
   if (is.data.frame(x)) return(data.matrix(x))
   if (is.list(x)) {
@@ -258,6 +236,10 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = NULL, threads_per_chain = 1, include_paths = NULL,
                          allow_interpreter = TRUE,
                          parallel_blas = FALSE) {
+  # Consume any one-shot compile cache hook before compile_stan_mir() so a
+  # warning handler that builds another model cannot steal the outer hook.
+  on_compiled <- .cstan_mir_cache$on_compiled
+  .cstan_mir_cache$on_compiled <- NULL
   seed_omitted <- is.null(seed)
   if (!seed_omitted) cstan_integer(seed, "seed", 0)
   cstan_integer(threads_per_chain, "threads_per_chain")
@@ -283,9 +265,9 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     # declarations; the model is then built from that MIR. A runtime
     # without the embedded compiler uses stanli-compile beside it or the
     # bundled JavaScript compiler.
-    mir <- with_commit_note(if (.Call("stanli_r_has_embedded_stanc"))
-      embedded_mir(code, paths, source_file, model_only = TRUE) else
-      stanc_mir(code, include_paths = paths, file = source_file))
+    mir <- compile_stan_mir(code, include_paths = paths, file = source_file,
+                            model_only = TRUE)
+    if (is.function(on_compiled)) on_compiled(mir)
   }
   data_json <- if (is.null(data)) {
     "{}"
@@ -297,7 +279,6 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
   } else {
     data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
   }
-  is_mir <- TRUE
   if (seed_omitted) {
     has_r_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
     old_r_seed <- if (has_r_seed) {
@@ -308,12 +289,12 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     initial_seed <- seed
   }
   model <- with_commit_note(build_model(
-    if (is_mir) mir else code, data_json, is_mir, initial_seed,
+    mir, data_json, initial_seed,
     model_name = if (is.null(file)) "stanli_model" else
       tools::file_path_sans_ext(basename(file)),
     model_code = if (is.null(code)) character(0) else code,
     threads_per_chain = threads_per_chain,
-    allow_interpreter = allow_interpreter, file = source_file,
+    allow_interpreter = allow_interpreter,
     parallel_blas = parallel_blas))
   if (seed_omitted && !.Call("stanli_r_transformed_data_rng", model$ptr)) {
     if (has_r_seed) {
@@ -322,7 +303,6 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
       rm(".Random.seed", envir = .GlobalEnv)
     }
   }
-  warn_compiler_messages(.Call("stanli_r_compiler_messages", model$ptr))
   note <- .Call("stanli_r_warnings", model$ptr)
   if (nzchar(note)) warning(note, call. = FALSE)
   model
@@ -342,14 +322,19 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
 stanli_check_syntax <- function(code, include_paths = NULL) {
   if (!is.character(code) || length(code) != 1L || is.na(code))
     stop("code must be a single string of Stan source", call. = FALSE)
-  load_runtime()
   paths <- character()
   if (grepl("#include", code, fixed = TRUE) || !is.null(include_paths))
     paths <- stan_include_paths(include_paths, NULL)
-  if (.Call("stanli_r_has_embedded_stanc"))
-    embedded_mir(code, paths, NULL) else
-    stanc_mir(code, include_paths = paths)
+  compile_stan_mir(code, include_paths = paths)
   invisible(TRUE)
+}
+
+compile_stan_mir <- function(code, include_paths = character(), file = NULL,
+                             model_only = FALSE) {
+  load_runtime()
+  with_commit_note(if (.Call("stanli_r_has_embedded_stanc"))
+    embedded_mir(code, include_paths, file, model_only = model_only) else
+    stanc_mir(code, include_paths = include_paths, file = file))
 }
 
 embedded_mir <- function(code, paths, file, model_only = FALSE) {
@@ -369,14 +354,14 @@ looks_like_path <- function(x) {
 # seed must recompute all of it. Transformed data can size a parameter
 # (`int k = poisson_rng(3);` then `vector[k] mu;`), which changes the free
 # vector length and the columns along with the draws.
-build_model <- function(code, data_json, is_mir, seed,
+build_model <- function(mir, data_json, seed,
                         model_name = "stanli_model", model_code = character(0),
                         threads_per_chain = 1,
-                        allow_interpreter = TRUE, file = NULL,
+                        allow_interpreter = TRUE,
                         whitening = NULL, parallel_blas = FALSE) {
-  ptr <- .Call("stanli_r_model_new", code, data_json, is_mir,
+  ptr <- .Call("stanli_r_model_new", mir, data_json,
                as.numeric(seed), as.integer(threads_per_chain),
-               allow_interpreter, file, parallel_blas)
+               allow_interpreter, parallel_blas)
   if (!is.null(whitening)) ptr <- apply_whitening(ptr, whitening)
   variables <- runtime_variables(ptr, parameters = FALSE)
   structure(list(ptr = ptr,
@@ -385,8 +370,8 @@ build_model <- function(code, data_json, is_mir, seed,
                  variables = variables,
                  model_name = model_name,
                  model_code = model_code,
-                 source = list(code = code, data_json = data_json,
-                               is_mir = is_mir),
+                 source = list(code = mir, data_json = data_json,
+                               is_mir = TRUE),
                  seed = seed, threads_per_chain = threads_per_chain,
                  allow_interpreter = allow_interpreter,
                  parallel_blas = parallel_blas,
@@ -432,7 +417,7 @@ with_run_seed <- function(model, seed, threads_per_chain = model$threads_per_cha
   if (seed == model$seed && threads_per_chain == model$threads_per_chain)
     return(model)
   build_model(model$source$code, model$source$data_json,
-              model$source$is_mir, seed, model$model_name, model$model_code,
+              seed, model$model_name, model$model_code,
               threads_per_chain,
               !isFALSE(model$allow_interpreter), whitening = model$whitening,
               parallel_blas = isTRUE(model$parallel_blas))

@@ -83,6 +83,7 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
   });
   if (out.return_code != 0 || out.interrupted) return out;
   out.n_columns = (int64_t)model.n_columns();
+  out.n_rows = (int64_t)rows.rows();
   out.lp.resize(rows.rows());
   out.lp_approx.resize(rows.rows());
   out.path.resize(rows.rows());

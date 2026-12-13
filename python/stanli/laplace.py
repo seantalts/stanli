@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import (_lib, _dptr, _native_output, _interruptible,
+from . import (_lib, _dptr, _interruptible,
                _register_mirror, _SamplePollCallback)
 from . import _experimental, _LAPLACE_WHITENING_ADVICE, _resolve_seed
 
@@ -171,10 +171,9 @@ def _pathfinder_mean(model, seed, n):
     err = ctypes.create_string_buffer(4096)
 
     def call(poll, interrupted):
-        with _native_output():
-            return _lib.stanli_pathfinder_mean_with_poll(
-                model._handle, seed, 1, num_draws, _dptr(mean), poll, None,
-                interrupted, err, len(err))
+        return _lib.stanli_pathfinder_mean_with_poll(
+            model._handle, seed, 1, num_draws, _dptr(mean), poll, None,
+            interrupted, err, len(err))
 
     with model._lock:
         rc = _interruptible(call)

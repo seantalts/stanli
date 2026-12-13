@@ -65,8 +65,6 @@ order = [k for k, _ in cnt2.most_common()]
 print("distinct items (functions+operators+constraints):", len(order))
 coverage(order, "frequency order, functions+operators+densities+constraints", allf)
 
-nonop = {n: {x for x in s if kind(x) != "operator"} if not x.startswith("C:") else x for n, s in allf.items() for x in [None]} if False else None
-
 greedy = []
 remaining = dict(allf)
 done = set()

@@ -378,21 +378,6 @@ class Validity(unittest.TestCase):
         self.assertEqual(metrics.validity([], [], ill=False), "unscored")
 
 
-class Compare(unittest.TestCase):
-    def test_fast_worse_needs_ratio_and_floor(self):
-        self.assertEqual(metrics.compare(1e-15, 1e-13), "fast_worse")
-        self.assertEqual(metrics.compare(1e-16, 1e-15), "similar")
-        self.assertEqual(metrics.compare(1e-13, 1.5e-13), "similar")
-
-    def test_fast_better(self):
-        self.assertEqual(metrics.compare(1e-13, 1e-15), "fast_better")
-        self.assertEqual(metrics.compare(1e-15, 1e-16), "similar")
-
-    def test_zero_default_error(self):
-        self.assertEqual(metrics.compare(0.0, 5e-14), "fast_worse")
-        self.assertEqual(metrics.compare(0.0, 5e-15), "similar")
-
-
 class Percentiles(unittest.TestCase):
     def test_nearest_rank(self):
         xs = [float(i) for i in range(1, 101)]

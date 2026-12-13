@@ -56,6 +56,10 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
                          inv_metric = NULL, step_size = NULL,
                          adapt_engaged = NULL, adapt_metric = TRUE,
                          show_messages = TRUE, ...) {
+  # Consume any per-model cache handoff immediately so nested sample_cstan()
+  # calls inside user init callbacks never inherit the outer model's cache.
+  active <- .cstan_mir_cache$active
+  .cstan_mir_cache$active <- NULL
   if (length(list(...))) stop("unsupported sample_cstan arguments: ",
                              paste(names(list(...)), collapse = ", "), call. = FALSE)
   for (name in c("chains", "parallel_chains", "threads_per_chain", "iter_sampling", "max_treedepth", "thin"))
@@ -85,9 +89,24 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
          "object or an MCMC fit", call. = FALSE)
   metric <- match.arg(metric)
   seed <- resolve_run_seed(seed)
-  model <- stanli_model(code = model_code, data = data, seed = seed,
-                        threads_per_chain = threads_per_chain,
-                        include_paths = include_paths)
+  use_cache <- !is.null(active) && identical(active$code, model_code) &&
+    identical(active$paths, include_paths)
+  if (use_cache && !is.null(active$mir)) {
+    model <- stanli_model(mir = active$mir, data = data, seed = seed,
+                          threads_per_chain = threads_per_chain)
+    model$model_code <- model_code
+  } else {
+    if (use_cache) {
+      prev_hook <- .cstan_mir_cache$on_compiled
+      .cstan_mir_cache$on_compiled <- function(m) {
+        active$mir <- m
+      }
+      on.exit(.cstan_mir_cache$on_compiled <- prev_hook, add = TRUE)
+    }
+    model <- stanli_model(code = model_code, data = data, seed = seed,
+                          threads_per_chain = threads_per_chain,
+                          include_paths = include_paths)
+  }
   unconstrained <- NULL
   if (draws_init) init <- draws_inits(model, init, chains, seed)
   if (!is.null(init)) {

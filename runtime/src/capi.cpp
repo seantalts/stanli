@@ -2394,6 +2394,9 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
 
 int stanli_summary_stats(const double* draws, int64_t n_chains, int64_t n_draws,
                          int64_t n_cols, double* out) {
+  if (n_chains < 0 || n_draws < 0 || n_cols < 0) return 1;
+  if (n_cols > 0 && out == nullptr) return 1;
+  if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 1;
   try {
     stanli::DrawSet d{draws, n_chains, n_draws, n_cols};
     const auto s = stanli::summarize(d, {});
@@ -2455,6 +2458,8 @@ int64_t stanli_diagnose_text(const double* draws, int64_t n_chains,
                              int64_t n_draws, int64_t n_cols,
                              const char* const* names, const double* stats,
                              int max_depth, char* out, size_t out_len) {
+  if (n_chains < 0 || n_draws < 0 || n_cols < 0) return 0;
+  if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 0;
   try {
     stanli::DrawSet d{draws, n_chains, n_draws, n_cols};
     std::vector<std::string> nm;
@@ -2481,6 +2486,8 @@ int stanli_diagnose_counts(const double* draws, int64_t n_chains,
                            int64_t n_draws, int64_t n_cols, const double* stats,
                            int max_depth, int* n_failed, int* n_unavailable) {
   if (n_failed == nullptr || n_unavailable == nullptr) return 1;
+  if (n_chains < 0 || n_draws < 0 || n_cols < 0) return 1;
+  if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 1;
   try {
     stanli::DrawSet d{draws, n_chains, n_draws, n_cols};
     const auto summary = stanli::summarize(d, {});

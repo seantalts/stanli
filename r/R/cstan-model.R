@@ -30,10 +30,19 @@ cstan_model <- function(model_code, include_paths = NULL) {
     stop("model_code must be a single nonempty string of Stan source", call. = FALSE)
   paths <- if (!is.null(include_paths) || grepl("#include", model_code, fixed = TRUE))
     stan_include_paths(include_paths) else NULL
+  cache <- new.env(parent = emptyenv())
+  cache$code <- model_code
+  cache$paths <- paths
+  cache$mir <- NULL
   structure(list(
     code = function() model_code,
     model_name = function() "stanli_model",
     sample = function(..., include_paths = paths) {
+      if (identical(include_paths, paths)) {
+        prev <- .cstan_mir_cache$active
+        .cstan_mir_cache$active <- cache
+        on.exit(.cstan_mir_cache$active <- prev, add = TRUE)
+      }
       if (is.null(include_paths)) sample_cstan(model_code = model_code, ...) else
         sample_cstan(model_code = model_code, include_paths = include_paths, ...)
     }
@@ -45,3 +54,5 @@ print.stanli_cstanmodel <- function(x, ...) {
   cat("<stanli CmdStanR-style model:", x$model_name(), ">\n")
   invisible(x)
 }
+
+.cstan_mir_cache <- new.env(parent = emptyenv())

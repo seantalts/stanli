@@ -125,13 +125,72 @@ test_that("as_stanmodel keeps the include directories of its creation", {
                "include_paths directory does not exist")
 })
 
-test_that("a stanli_stanmodel saved before include_paths existed still samples", {
+test_that("a stanli_stanmodel saved before include_paths and mir existed still samples and upgrades", {
   m <- stanmodel_fixture()
   attr(m, "include_paths") <- NULL
+  attr(m, "mir") <- NULL
   expect_false(methods::.hasSlot(m, "include_paths"))
+  expect_false(methods::.hasSlot(m, "mir"))
   fit <- rstan::sampling(m, data = normal_data(), chains = 1, iter = 200,
                          seed = 3, refresh = 0)
   expect_identical(dim(draws_of(fit)), c(100L, 1L, 4L))
+  upgraded <- as_stanmodel(m)
+  expect_true(methods::.hasSlot(upgraded, "mir"))
+  expect_true(nzchar(upgraded@mir))
+})
+
+test_that("editing @model_code on a stanli_stanmodel invalidates cached MIR", {
+  skip_without_runtime()
+  m <- as_stanmodel("parameters { real a; } model { a ~ normal(0, 1); }")
+  m@model_code <- "parameters { real b; } model { b ~ normal(10, 1); }"
+  fit <- rstan::sampling(m, chains = 1, iter = 100, warmup = 50,
+                         seed = 1, refresh = 0)
+  expect_true("b" %in% dimnames(draws_of(fit))$parameters)
+  expect_false("a" %in% dimnames(draws_of(fit))$parameters)
+  rebuilt <- as_stanmodel(m)
+  expect_identical(attr(rebuilt@mir, "model_code", exact = TRUE), m@model_code)
+  fit2 <- rstan::sampling(rebuilt, chains = 1, iter = 100, warmup = 50,
+                          seed = 1, refresh = 0)
+  expect_true("b" %in% dimnames(draws_of(fit2))$parameters)
+})
+
+test_that("editing @include_paths invalidates cached MIR and rename survives removed include dir", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  dir_a <- tempfile("sm-inc-a-")
+  dir_b <- tempfile("sm-inc-b-")
+  dir.create(file.path(dir_a, "functions"), recursive = TRUE)
+  dir.create(file.path(dir_b, "functions"), recursive = TRUE)
+  on.exit(unlink(c(dir_a, dir_b), recursive = TRUE), add = TRUE)
+  writeLines("real shift_v() { return 0.0; }", file.path(dir_a, "functions", "s.stan"))
+  writeLines("real shift_v() { return 50.0; }", file.path(dir_b, "functions", "s.stan"))
+  code <- paste(
+    "functions { #include functions/s.stan }",
+    "parameters { real x; }",
+    "model { x ~ normal(shift_v(), 0.01); }",
+    sep = "\n"
+  )
+  m <- as_stanmodel(code, include_paths = dir_a)
+
+  # Editing @include_paths invalidates cached MIR for both as_stanmodel() and sampling().
+  m_edited <- m
+  m_edited@include_paths <- normalizePath(dir_b, winslash = "/")
+  rebuilt <- as_stanmodel(m_edited)
+  expect_identical(attr(rebuilt@mir, "include_paths", exact = TRUE), rebuilt@include_paths)
+  fit_b <- rstan::sampling(rebuilt, chains = 1, iter = 60, warmup = 30,
+                           seed = 1, refresh = 0)
+  expect_gt(mean(draws_of(fit_b)[, , "x"]), 45.0)
+  fit_b_direct <- rstan::sampling(m_edited, chains = 1, iter = 60, warmup = 30,
+                                  seed = 1, refresh = 0)
+  expect_gt(mean(draws_of(fit_b_direct)[, , "x"]), 45.0)
+
+  # Deleting dir_a still allows renaming m and sampling from its cached MIR.
+  unlink(dir_a, recursive = TRUE)
+  renamed <- as_stanmodel(m, model_name = "renamed_after_unlink")
+  expect_identical(renamed@model_name, "renamed_after_unlink")
+  fit_a <- rstan::sampling(renamed, chains = 1, iter = 60, warmup = 30,
+                           seed = 1, refresh = 0)
+  expect_lt(abs(mean(draws_of(fit_a)[, , "x"])), 5.0)
 })
 
 test_that("sampling runs on a stanli_stanmodel and returns a working stanfit", {
@@ -722,4 +781,51 @@ test_that("sampling() handles pars filtering on tuple and array-of-tuple models"
                                refresh = 0, algorithm = "Fixed_param",
                                pars = "tp:1", include = TRUE)
   expect_identical(dimnames(as.array(sf_fp_tp1))$parameters, c("tp:1", "lp__"))
+})
+
+test_that("as_stanmodel caches MIR so sampling compiles once and survives deleted includes", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  root <- include_root()
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+
+  compiles <- 0L
+  real_compile <- stanli:::compile_stan_mir
+  testthat::local_mocked_bindings(
+    compile_stan_mir = function(...) {
+      compiles <<- compiles + 1L
+      real_compile(...)
+    },
+    .package = "stanli"
+  )
+
+  m <- as_stanmodel(include_code, include_paths = root)
+  expect_identical(compiles, 1L)
+  expect_identical(m@model_code, include_code)
+
+  # Deleting the #include file after as_stanmodel() does not break sampling() or RDS round-trip.
+  unlink(file.path(root, "functions", "twice.stan"))
+  fit <- include_sample(m)
+  expect_identical(compiles, 1L)
+  expect_s4_class(fit, "stanli_stanfit")
+
+  rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(rds), add = TRUE)
+  saveRDS(m, rds)
+  m2 <- readRDS(rds)
+  fit2 <- include_sample(m2)
+  expect_identical(compiles, 1L)
+  expect_identical(as.array(fit2), as.array(fit))
+
+  # Renaming without changing include_paths reuses cached MIR.
+  renamed <- as_stanmodel(m, model_name = "renamed_cached")
+  expect_identical(compiles, 1L)
+  expect_identical(renamed@model_name, "renamed_cached")
+
+  # Compiler warnings are emitted once at as_stanmodel(), not repeated on sampling().
+  warn_code <- "parameters { real mu; } model { real half = 1 / 2; mu ~ normal(half, 1); }"
+  wm <- expect_warning(as_stanmodel(warn_code), "integer division")
+  expect_no_warning(
+    rstan::sampling(wm, chains = 1, iter = 30, warmup = 15, seed = 1, refresh = 0)
+  )
 })
