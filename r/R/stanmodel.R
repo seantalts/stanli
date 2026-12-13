@@ -211,8 +211,8 @@ stanmodel_optimizing <- function(object, data = list(),
     stop("draws other than 0 are not supported", call. = FALSE)
   if (!identical(importance_resampling, FALSE))
     stop("importance_resampling is not supported", call. = FALSE)
-  as_vector <- stanfit_flag(as_vector, "as_vector")
-  constrained <- stanfit_flag(constrained, "constrained")
+  as_vector <- check_flag(as_vector, "as_vector")
+  constrained <- check_flag(constrained, "constrained")
   dots <- list(...)
   stanmodel_dots(dots, c("iter", "refresh"), "optimizing()")
   iter <- if (is.null(dots$iter)) 2000 else dots$iter
@@ -247,13 +247,6 @@ stanmodel_relist <- function(model, par) {
   })
 }
 
-stanmodel_integer <- function(x, name, minimum) {
-  if (length(x) != 1L || !is.numeric(x) || is.na(x) || !is.finite(x) ||
-      x < minimum || x != floor(x) || x > .Machine$integer.max)
-    stop(name, " must be a single integer of at least ", minimum, call. = FALSE)
-  as.integer(x)
-}
-
 # rstan takes one id per chain. The runtime numbers a run's chains from one
 # id, so a vector is accepted only when it lists those same ids.
 stanmodel_chain_id <- function(chain_id, chains) {
@@ -273,7 +266,6 @@ stanmodel_chain_id <- function(chain_id, chains) {
            "fits with rstan::sflist2stanfit()", call. = FALSE)
   }
   check_chain_id(chain_id[1L], chains)
-  as.integer(chain_id[1L])
 }
 
 stanmodel_data <- function(data, caller) {
@@ -326,17 +318,13 @@ rethrow_message <- function(expr)
   tryCatch(expr, error = function(e) stop(conditionMessage(e), call. = FALSE))
 
 stanmodel_seed <- function(seed) {
-  if (length(seed) != 1L || !is.numeric(seed) || is.na(seed) ||
-      !is.finite(seed) || seed < 0 || seed != floor(seed) ||
-      seed > .Machine$integer.max)
-    stop("seed must be a single integer from 0 to ", .Machine$integer.max,
-         call. = FALSE)
-  as.integer(seed)
+  check_integer(seed, "seed", min = 0L,
+                msg = paste0("seed must be a single integer from 0 to ",
+                             .Machine$integer.max))
 }
 
 stanmodel_exclude <- function(model, pars, include) {
-  if (!is.logical(include) || length(include) != 1L || is.na(include))
-    stop("include must be TRUE or FALSE", call. = FALSE)
+  check_flag(include, "include")
   names <- names(model_variables(model))
   pars <- unlist(pars)
   if (is.null(pars) || (length(pars) == 1L && is.na(pars)))
@@ -414,26 +402,24 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
   dots <- list(...)
   stanmodel_dots(dots, c("chain_id", "init_r", "refresh", "save_warmup"),
                  "sampling()")
-  iter <- stanmodel_integer(iter, "iter", 1L)
-  warmup <- stanmodel_integer(warmup, "warmup", 0L)
-  thin <- stanmodel_integer(thin, "thin", 1L)
+  iter <- check_integer(iter, "iter", min = 1L)
+  warmup <- check_integer(warmup, "warmup", min = 0L)
+  thin <- check_integer(thin, "thin", min = 1L)
   if (warmup >= iter)
     stop("warmup must be less than iter; stanli needs at least one ",
          "post-warmup iteration", call. = FALSE)
   if (thin > iter)
     stop("thin must not exceed iter", call. = FALSE)
-  if (length(chains) != 1L || !is.numeric(chains) || is.na(chains) ||
-      chains != floor(chains) || chains > .Machine$integer.max)
-    stop("chains must be a single integer", call. = FALSE)
-  chains <- as.integer(chains)
-  cores <- stanmodel_integer(cores, "cores", 1L)
+  chains <- check_integer(chains, "chains",
+                          msg = "chains must be a single integer")
+  cores <- check_integer(cores, "cores", min = 1L)
   seed <- stanmodel_seed(seed)
   chain_id <- if (is.null(dots$chain_id)) 1L else dots$chain_id
   if (chains >= 1L) chain_id <- stanmodel_chain_id(chain_id, chains)
   init_r <- if (is.null(dots$init_r)) 2 else dots$init_r
   refresh <- if (is.null(dots$refresh)) max(iter %/% 10L, 1L) else dots$refresh
   save_warmup <- if (is.null(dots$save_warmup)) TRUE else dots$save_warmup
-  stanfit_flag(save_warmup, "save_warmup")
+  check_flag(save_warmup, "save_warmup")
 
   preserve_random_seed({
     model <- stanmodel_build(object, data, seed, .caller)
@@ -530,13 +516,6 @@ stanmodel_vb <- function(object, data = list(), pars = NA, include = TRUE,
   })
 }
 
-rstan_init_radius <- function(value, what) {
-  if (length(value) != 1L || !is.numeric(value) || is.na(value) ||
-      !is.finite(value) || value < 0)
-    stop(what, " must be a single nonnegative number", call. = FALSE)
-  as.double(value)
-}
-
 rstan_init_start <- function(model, start, attempts, radius, seed, chain) {
   if (!is.list(start) || (length(start) && is.null(names(start))))
     stop("init must supply a named list of parameter values for each chain",
@@ -562,7 +541,7 @@ rstan_init_start <- function(model, start, attempts, radius, seed, chain) {
 
 rstan_init <- function(model, init, chains, seed = 0L, init_r = 2,
                        chain_id = 1L) {
-  radius <- rstan_init_radius(init_r, "init_r")
+  radius <- check_number(init_r, "init_r", min = 0)
   if (is.character(init) && length(init) == 1L && !is.na(init)) {
     if (identical(init, "random"))
       return(list(init = NULL, init_radius = radius))
@@ -574,7 +553,7 @@ rstan_init <- function(model, init, chains, seed = 0L, init_r = 2,
   }
   if (is.numeric(init)) {
     return(list(init = NULL,
-                init_radius = rstan_init_radius(init, "a numeric init")))
+                init_radius = check_number(init, "a numeric init", min = 0)))
   }
   if (!is.list(init) && !is.function(init))
     stop("init must be \"random\", a nonnegative radius, a list or a ",

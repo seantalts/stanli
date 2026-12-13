@@ -160,11 +160,8 @@ lw_latent_index <- function(model, latent) {
 
 lw_check_seed <- function(seed) {
   if (is.null(seed)) return(as.double(resolve_run_seed(NULL)))
-  if ((!is.numeric(seed) && !is.integer(seed)) || length(seed) != 1L ||
-      !is.finite(seed) || seed < 0 || seed > 4294967295 || floor(seed) != seed)
-    stop("seed must be a single finite integer in [0, 4294967295]",
-         call. = FALSE)
-  as.double(seed)
+  check_integer(seed, "seed", min = 0, max = 4294967295,
+                msg = "seed must be a single finite integer in [0, 4294967295]")
 }
 
 lw_pathfinder_mean <- function(model, seed, n) {

@@ -63,15 +63,14 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
   if (length(list(...))) stop("unsupported sample_cstan arguments: ",
                              paste(names(list(...)), collapse = ", "), call. = FALSE)
   for (name in c("chains", "parallel_chains", "threads_per_chain", "iter_sampling", "max_treedepth", "thin"))
-    cstan_integer(get(name), name)
-  cstan_integer(iter_warmup, "iter_warmup", 0)
-  cstan_integer(refresh, "refresh", 0)
-  stanfit_flag(save_warmup, "save_warmup")
-  if (length(adapt_delta) != 1L || !is.numeric(adapt_delta) || !is.finite(adapt_delta) ||
-      adapt_delta <= 0 || adapt_delta >= 1)
-    stop("adapt_delta must be between 0 and 1", call. = FALSE)
-  if (length(init_radius) != 1L || !is.numeric(init_radius) || !is.finite(init_radius) || init_radius < 0)
-    stop("init_radius must be finite and nonnegative", call. = FALSE)
+    check_integer(get(name), name, min = 1L)
+  check_integer(iter_warmup, "iter_warmup", min = 0L)
+  check_integer(refresh, "refresh", min = 0L)
+  check_flag(save_warmup, "save_warmup")
+  check_number(adapt_delta, "adapt_delta", min = 0, max = 1, strict = TRUE,
+               msg = "adapt_delta must be between 0 and 1")
+  check_number(init_radius, "init_radius", min = 0,
+               msg = "init_radius must be finite and nonnegative")
   if (!is.null(init) && !is.null(pathfinder_init))
     stop("init and pathfinder_init cannot be combined", call. = FALSE)
   # A number is a radius, as in cmdstanr.
@@ -110,7 +109,6 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
   unconstrained <- NULL
   if (draws_init) init <- draws_inits(model, init, chains, seed)
   if (!is.null(init)) {
-    declared <- parameter_names(model)
     per_chain <- is.list(init) && is.null(names(init))
     if (per_chain && (length(init) != chains || !all(vapply(init, is.list, logical(1)))))
       stop("init must supply one named list per chain", call. = FALSE)
@@ -118,13 +116,13 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
       values <- if (is.function(init)) {
         if ("chain_id" %in% names(formals(init))) init(chain_id = chain) else init()
       } else if (per_chain) init[[chain]] else init
-      if (!is.list(values) || is.null(names(values)) || anyNA(names(values)) || any(!nzchar(names(values))) ||
-          anyDuplicated(names(values)))
+      if (!is.list(values))
         stop("init must supply a named list of parameters", call. = FALSE)
-      values <- values[intersect(names(values), declared)]
+      check_start_names(values)
       # parameters left out start at random, as in CmdStan
+      draw_seed <- as.integer((as.double(seed) + chain) %% .Machine$integer.max)
       unconstrain(model, values, partial = TRUE, init_radius = init_radius,
-                  seed = seed + chain)
+                  seed = draw_seed, ignore_unknown = TRUE)
     }))
   }
   as_cstanfit(sample_model(model, chains = chains, parallel_chains = min(chains, parallel_chains),

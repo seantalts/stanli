@@ -95,27 +95,20 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
          "model, chains, seed, warmup, samples, max_error, init, init_radius, ",
          "chain_id, refresh and pathfinder_init", call. = FALSE)
   seed <- resolve_run_seed(seed)
-  chains <- algorithm_count(chains, "chains")
-  check_chain_id(chain_id, chains)
-  chain_id <- as.integer(chain_id)
-  warmup <- algorithm_count(warmup, "warmup", 0L)
-  samples <- algorithm_count(samples, "samples")
-  max_error <- algorithm_number(max_error, "max_error")
-  init_radius <- algorithm_number(init_radius, "init_radius", positive = FALSE)
-  refresh <- algorithm_count(refresh, "refresh", 0L)
-  if (!is.null(init) && !is.null(pathfinder_init))
-    stop("init and pathfinder_init are mutually exclusive", call. = FALSE)
-  if (!is.null(pathfinder_init))
-    pathfinder_init <- .pathfinder_init_options(pathfinder_init)
+  chains <- check_integer(chains, "chains", min = 1L)
+  chain_id <- check_chain_id(chain_id, chains)
+  warmup <- check_integer(warmup, "warmup", min = 0L)
+  samples <- check_integer(samples, "samples", min = 1L)
+  max_error <- check_number(max_error, "max_error", min = 0, strict = TRUE)
+  init_radius <- check_number(init_radius, "init_radius", min = 0)
+  refresh <- check_integer(refresh, "refresh", min = 0L)
+  pathfinder_init <- check_pathfinder_init(init, pathfinder_init)
   load_runtime()
   model <- with_run_seed(model, seed)
   ncol <- length(model$columns)
   n <- model$n_unconstrained
-  if (!is.null(pathfinder_init)) {
-    init <- .Call("stanli_r_pathfinder_inits", model$ptr, as.integer(seed),
-                  as.integer(chains), pathfinder_init, chain_id)
-    algorithm_interrupt(init, "Pathfinder initialization")
-  }
+  if (!is.null(pathfinder_init))
+    init <- pathfinder_inits(model, seed, chains, pathfinder_init, chain_id)
   starts <- algorithm_inits(model, init, chains)
   draws <- array(NA_real_, c(samples, chains, ncol),
                  dimnames = list(NULL, NULL, model$columns))

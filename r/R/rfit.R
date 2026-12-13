@@ -96,7 +96,7 @@ rfit_variables <- function(variables, columns, pars, include = TRUE) {
 extract <- function(object, pars = NULL, permuted = TRUE, inc_warmup = FALSE,
                     include = TRUE, ...) {
   if (length(list(...))) stop("unsupported extract arguments", call. = FALSE)
-  for (flag in c("permuted", "inc_warmup", "include")) stanfit_flag(get(flag), flag)
+  for (flag in c("permuted", "inc_warmup", "include")) check_flag(get(flag), flag)
   if (permuted && !inherits(object, "stanli_rfit")) object <- as_rfit(object)
   arr <- rfit_array(object, inc_warmup = !permuted && inc_warmup)
   columns <- dimnames(arr)[[3L]]
@@ -178,7 +178,7 @@ summary.stanli_rfit <- function(object, pars = NULL,
 #' @rdname as_rfit
 #' @export
 get_sampler_params <- function(object, inc_warmup = TRUE) {
-  stanfit_flag(inc_warmup, "inc_warmup")
+  check_flag(inc_warmup, "inc_warmup")
   require_nuts_fit(object, "get_sampler_params()")
   rows <- post_warmup_rows(object, inc_warmup)
   pars <- c("accept_stat__", "treedepth__", "stepsize__", "divergent__",
