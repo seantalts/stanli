@@ -248,16 +248,22 @@ struct QuadSums {
 // terms are large (near the mode for large a and b), so it is summed as
 //   v c1 + (a-1) (log(t/t0) - v/t0) + (b-1) (log((1-t)/u0) + v/u0)
 // with v = t - t0, the brackets from log1pmx, and c1 = (a-1)/t0 - (b-1)/u0
-// (the slope at t0) with a numerator formed with one rounding.
+// (the slope at t0) with a numerator formed with one rounding. 1 - t0 is
+// exact at or above 1/2. Below that u0 is rounded, which the relative
+// terms above tolerate, but log_u0 is taken from t0: the partials in b
+// add it to E[log((1-t)/u0)], and at t0 = 1e-15 the rounding of u0
+// (5e-17) is a 5% error in log u0.
 struct BetaIntegrand {
-  double t0, u0, log_t0, log_u0, am1, bm1, c1;
-  BetaIntegrand(double a, double b, double t0_, double u0_)
-      : t0(t0_),
-        u0(u0_),
+  double a, b, t0, u0, log_t0, log_u0, am1, bm1, c1;
+  BetaIntegrand(double a_, double b_, double t0_)
+      : a(a_),
+        b(b_),
+        t0(t0_),
+        u0(1.0 - t0_),
         log_t0(std::log(t0_)),
-        log_u0(std::log(u0_)),
-        am1(a - 1.0),
-        bm1(b - 1.0) {
+        log_u0(t0_ < 0.5 ? std::log1p(-t0_) : std::log(1.0 - t0_)),
+        am1(a_ - 1.0),
+        bm1(b_ - 1.0) {
     const double bt = bm1 * t0, bt_err = std::fma(bm1, t0, -bt);
     c1 = (std::fma(am1, u0, -bt) - bt_err) / (t0 * u0);
   }
@@ -286,27 +292,70 @@ struct BetaIntegrand {
   }
 };
 
-// Adds to `out` the QuadSums over t0 + [v_lo, v_hi] by tanh-sinh. t_lo is
-// t at v_lo and u_hi is 1 - t at v_hi, as exactly as the caller has them
-// (0 at an end of [0, 1]). Each node is placed by its distance from the
-// nearer end, so t (near the low end) and 1 - t (near the high end) keep
-// their relative precision. Returns false if the sums did not converge or
-// are not finite.
+// Adds to `out` the QuadSums over t0 + [v_lo, v_hi] by tanh-sinh. t_lo is t
+// at v_lo and u_hi is 1 - t at v_hi, as exactly as the caller has them (0
+// at an end of [0, 1]). Each node is placed by its distance from the nearer
+// end, so t (near the low end) and 1 - t (near the high end) keep their
+// relative precision. Returns false if the sums did not converge or are not
+// finite.
 inline bool tanh_sinh_interval(const BetaIntegrand& f, double v_lo, double v_hi,
                                double t_lo, double u_hi, QuadSums& out) {
+  if (!(v_hi - v_lo > 0.0)) return true;
+  // Where a < 1 at t = 0 (b < 1 at t = 1) the density is unbounded there,
+  // and the share of the integral within s of that end falls only as s^a:
+  // at a = 0.05, 1e-15 of it lies within 1e-300 of the length, beyond the
+  // last node. That end's first c is integrated exactly instead. With
+  // c <= 2^-56 / |b - 1|, the factor (1 - t)^(b-1) changes by at most 2^-56
+  // over [0, c], so the integral is that of the power law,
+  //   int_0^c (t/t0)^(a-1) dt = w(c) c / a,
+  // with w l1 adding the factor l1(c) - 1/a and w l2 the factor l2(c)
+  // (likewise at t = 1 with a and b, l1 and l2 swapped). With c <= 2^-56
+  // times the length, l2 changes over [0, c] by at most 2^-56 of its change
+  // over the interval.
+  QuadSums ends;
+  const auto power_end = [&](bool low, double shape, double other_m1) {
+    const double c =
+        0x1p-56 * std::fmin(v_hi - v_lo, 1.0 / std::fabs(other_m1));
+    if (!(c > 0.0)) return;
+    double log_w, l1, l2;
+    f.at(low ? v_lo + c : v_hi - c, low ? c : -1.0, low ? -1.0 : c, log_w, l1,
+         l2);
+    QuadSums e;
+    e.w = std::exp(log_w) * c / shape;
+    e.w_l1 = e.w * (low ? l1 - 1.0 / shape : l1);
+    e.w_l2 = e.w * (low ? l2 : l2 - 1.0 / shape);
+    e.abs_l1 = std::fabs(e.w_l1);
+    e.abs_l2 = std::fabs(e.w_l2);
+    ends.add(e, 1.0, 1.0);
+    if (low) {
+      v_lo += c;
+      t_lo = c;
+    } else {
+      v_hi -= c;
+      u_hi = c;
+    }
+  };
+  if (t_lo == 0.0 && f.am1 < 0.0) power_end(true, f.a, f.bm1);
+  if (u_hi == 0.0 && f.bm1 < 0.0) power_end(false, f.b, f.am1);
   const double L = v_hi - v_lo;
-  if (!(L > 0.0)) return true;
   // Nodes tau = k h map to s = L (1 + tanh(pi/2 sinh tau)) / 2 from the low
   // end. With q = exp(-pi |sinh tau|), the distance to the nearer end is
   // L q/(1+q), and ds/dtau = L pi/2 cosh tau * 2 q / (1 + q)^2.
+  // log_term(tau, log_w) is the log of the node's term w ds/dtau, which
+  // does not underflow.
   constexpr double kHalfPi = 1.5707963267948966;
-  const auto at = [&](double tau) {
+  const auto log_term = [L](double tau, double log_w) {
+    const double log_q = -2.0 * kHalfPi * std::fabs(std::sinh(tau));
+    return log_w + std::log(L * kHalfPi * std::cosh(tau) * 2.0) + log_q -
+           2.0 * std::log1p(std::exp(log_q));
+  };
+  const auto at = [&](double tau, double& log_w) {
     const double q = std::exp(-2.0 * kHalfPi * std::fabs(std::sinh(tau)));
     const double to_near_end = L * q / (1.0 + q), to_far_end = L / (1.0 + q);
     const double s = tau < 0 ? to_near_end : to_far_end;
     const double r = tau < 0 ? to_far_end : to_near_end;
     const double v = s <= r ? v_lo + s : v_hi - r;
-    double log_w, l1, l2;
+    double l1, l2;
     f.at(v, s <= r ? t_lo + s : -1.0, r < s ? u_hi + r : -1.0, log_w, l1, l2);
     QuadSums n;
     n.w = std::exp(log_w) *
@@ -319,7 +368,7 @@ inline bool tanh_sinh_interval(const BetaIntegrand& f, double v_lo, double v_hi,
   };
   // At |tau| = 6.5 the distance to the nearer end is below L * 1e-300. A
   // term that is not negligible there means the integrand is too singular at
-  // that end for this rule.
+  // that end for this rule (power_end above takes the power-law ends).
   constexpr double kTauMax = 6.5;
   constexpr double kNegligible = 0x1p-60;
   QuadSums total;
@@ -329,11 +378,25 @@ inline bool tanh_sinh_interval(const BetaIntegrand& f, double v_lo, double v_hi,
     QuadSums add;
     const double step = level == 0 ? h : 2.0 * h;
     for (int dir = -1; dir <= 1; dir += 2) {
+      // The previous term in this direction, and the log of its w.
+      double prev_w = INFINITY, prev_log_w = 0.0;
       for (double tau = (level == 0 && dir < 0) ? 0.0 : h;; tau += step) {
-        const QuadSums n = at(dir * tau);
+        double log_w;
+        const QuadSums n = at(dir * tau, log_w);
         add.add(n, 1.0, 1.0);
-        // A zero term (exp underflow, as in a far tail) is negligible too.
-        if (tau > 3.0 &&
+        // The direction stops at a negligible term only where the terms
+        // fall. Where w has a layer much thinner than L next to the end
+        // (of width 1/b at z = 1e-15, a = 1, b = 1e16 on [z, 1]), the
+        // terms before it are negligible but rising, and stopping there
+        // misses the layer. A zero term (exp underflow, as in a far tail)
+        // is negligible too; between two of them the logs decide.
+        bool falling = n.w < prev_w;
+        if (n.w == 0.0 && prev_w == 0.0 && tau > 3.0)
+          falling = log_term(dir * tau, log_w) <
+                    log_term(dir * (tau - step), prev_log_w);
+        prev_w = n.w;
+        prev_log_w = log_w;
+        if (tau > 3.0 && falling &&
             (n.w == 0.0 ||
              (n.w < kNegligible * (total.w + add.w) &&
               n.abs_l1 <= kNegligible * (total.abs_l1 + add.abs_l1) &&
@@ -353,6 +416,7 @@ inline bool tanh_sinh_interval(const BetaIntegrand& f, double v_lo, double v_hi,
         std::fabs(next.w_l2 - total.w_l2) <= 0x1p-30 * next.abs_l2;
     total = next;
     if (done) {
+      total.add(ends, 1.0, 1.0);
       if (!(std::isfinite(total.w) && std::isfinite(total.w_l1) &&
             std::isfinite(total.w_l2)))
         return false;
@@ -387,8 +451,7 @@ inline bool quadrature_log_grad(double a, double b, double z, bool upper,
     t0 = std::fmin(z, 1.0 / (b - 1.0));
   }
   if (!(t0 > 0.0 && t0 < 1.0)) return false;
-  // 1 - t0 and 1 - z are exact at or above 1/2.
-  const BetaIntegrand f0(a, b, t0, 1.0 - t0), fz(a, b, z, 1.0 - z);
+  const BetaIntegrand f0(a, b, t0), fz(a, b, z);
   const double vz = z - t0;
   // log of w(z)/w(t0), the ratio of the two normalizations.
   double log_wz = 0.0;
@@ -554,17 +617,15 @@ inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
     err_b = scale_by_ratio(err_b, V, P);
   }
   // 1e-9 is the corpus gate's bound on relative error, and each partial
-  // must meet it on its own. err_a and err_b are estimates, not bounds.
-  // A test against the larger of the two partials let through 2.6e-9
-  // relative error in d_a at z = 0.99995798, a = 215486.5, b = 0.0104,
-  // where d_b is 2e3 times larger; there the estimate for d_a is 1.6e-9,
-  // so the series is refused and Stan Math's partials stay (4.3e-11). On
-  // 52 random points that the earlier test accepted, the measured error
-  // (against mpmath) reached 1.2e-9 of the larger partial. At z = 1e-15,
-  // a = 1, b = 1e16 the estimates are 3.1e-12 in d_a and 4.4e-12 in d_b
-  // (measured: 1.6e-12 and 2.6e-11); at z = 1 - 7.8e-8, a = 3.6e9,
-  // b = 0.0015, where V / P is 1e122, they are about 1e3 times the
-  // partials, which come out near 1e110.
+  // must meet it on its own. err_a and err_b are estimates, not bounds,
+  // and they do not order the errors: at z = 0.99995798, a = 215486.5,
+  // b = 0.0104 the estimate for d_a was 1.6e-9 with 2.6e-9 measured, and
+  // at z = 1.1e-13, a = 0.05, b = 1e14 the estimate for d_b was 2.5e-9
+  // with 4.5e-10 measured (both points now take quadrature). A test
+  // against the larger of the two partials let through 2.6e-9 relative
+  // error in d_a at the first point, where d_b is 2e3 times larger. On 52
+  // random points that the earlier test accepted, the measured error
+  // (against mpmath) reached 1.2e-9 of the larger partial.
   constexpr double kLateRelErr = 1e-9;
   if (late && !(err_a <= kLateRelErr * std::fabs(ga) &&
                 err_b <= kLateRelErr * std::fabs(gb)))
@@ -601,25 +662,21 @@ inline bool log_inc_beta_grad(double a, double b, double z, bool upper,
   //   1. the series where its mean term index is at most kSeriesMeanTerms;
   //   2. quadrature (large a and b near the mean of the distribution);
   //   3. the series where its terms decay from the start and it provably
-  //      stops within kMaxTerms (quadrature cannot resolve a shape below
-  //      about 0.05 at an end where the density is unbounded);
+  //      stops within kMaxTerms;
   //   4. the series where it stops within kMaxTerms after its terms first
   //      grow, accepting a partial in z that overflows.
   // The first three require all three partials finite: a non-finite one
-  // marks a method that has failed (quadrature at z = 6.4e-5,
-  // a = 0.00118, b = 1.08e7 gives a non-finite d_z with d_a = -1.4e-14,
-  // where the true d_a is about -1e-303, and the series of step 3 gives it).
+  // marks a method that has failed (quadrature, before it integrated
+  // power-law ends exactly, gave a non-finite d_z with d_a = -1.4e-14 at
+  // z = 6.4e-5, a = 0.00118, b = 1.08e7, where the true d_a is about
+  // -1e-303).
   // Step 4 runs only where the others fail, which would otherwise leave
-  // Stan Math's partials:
-  //   * at z = 1e-15, a = 1, b = 1e16, quadrature misses the layer of
-  //     width 1/b next to z, and Stan Math gives d/d(log b) = -10 for
-  //     beta_lcdf, against 4.54e-4. The I side's series stops within 75
-  //     terms; I is 1 - e^-10 there and the partials of log I are
-  //     differences of terms about e^10 times larger, so they keep only
-  //     about 11 digits (1.6e-12 and 2.6e-11 relative error in d_a, d_b).
-  //     Growing series are not taken earlier for that reason: at z = 1e-3,
-  //     a = 1, b = 1e4 the I side's series gives d log I / db to 4.9e-12
-  //     relative error, quadrature to 1.5e-15.
+  // Stan Math's partials. Growing series are not taken earlier: at z = 1e-3,
+  // a = 1, b = 1e4 the I side's series gives d log I / db to 4.9e-12
+  // relative error, quadrature to 1.5e-15, and at z = 1e-15, a = 1,
+  // b = 1e16, where I is 1 - e^-10 and the partials of log I are
+  // differences of terms about e^10 times larger, the series keeps about 11
+  // digits and quadrature 14. Step 4 still serves where d_z overflows:
   //   * at z = 1e-310, a = b = 1, d log I / dz = 1/z overflows, while
   //     d_a = log z and d_b = 1 are finite and needed whether or not z is a
   //     parameter.

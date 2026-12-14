@@ -69,18 +69,20 @@ Which method runs:
    with the integrand normalized at the mode and split there, its exponent
    summed as v c1 + (a-1) log1pmx(v/t0) + (b-1) log1pmx(-v/u0) so that it
    does not cancel for large a and b, and the smaller region's integral used
-   (E over [0, 1] is 0) where the larger one's would cancel. It returns
-   false if a sum does not converge in 10 halvings of the step or a term at
-   the end of the node range is not negligible: it cannot resolve a shape
-   below about 0.05 at an end where the density is unbounded;
+   (E over [0, 1] is 0) where the larger one's would cancel. Where a < 1
+   at t = 0 (or b < 1 at t = 1) the first 2^-56 of the interval next to
+   that end is integrated exactly as a power law (round 5). A direction of
+   nodes stops only at a negligible term that is smaller than the one
+   before it. It returns false if a sum does not converge in 10 halvings
+   of the step or a term at the end of the node range is not negligible;
 3. otherwise the series on a side whose ratio bound proves that it stops
    within 1e6 terms with its terms decaying from the first;
 4. otherwise the series on a side whose terms first grow (first ratio
    A x / P1 >= 1) but provably stop within 1e6 terms once the ratio has
    fallen to (1 + x)/2. Here a non-finite partial in y does not reject the
    partials in a and b, and the result is kept only where the estimated
-   rounding error, 2^-53 (|lead| + |series part|) V/P, is within 1e-9 of the
-   larger shape partial;
+   rounding error, 2^-53 (|lead| + |series part|) V/P, is within 1e-9 of
+   each shape partial (round 4);
 5. otherwise, and at y = 0 and y = 1, Stan Math's formulas
    (`grad_reg_inc_beta` and its y partial), so the endpoints keep CmdStan's
    values, including -inf in beta at y = 1 and NaN in alpha at y = 0.
@@ -394,15 +396,92 @@ The other models are within run-to-run noise: their CmdStan times moved by
 as much as their stanli times. The preparation path is unchanged; the binaries
 grew by 752 bytes.
 
+### Round 5 fixes (against `84da4b114`)
+
+Round 4 refused the late series at `beta_lcdf(1.1e-13 | 0.05, 1e14)`
+(estimated error 2.5e-9 in d beta, measured 4.5e-10) and so left Stan
+Math's beta d beta = -1.508, against +9.6708e-7. The estimate does not order
+the errors: at `beta_lcdf(0.99995798 | 215486.5, 0.0104)` it was 1.6e-9
+with 2.6e-9 measured. Rather than tune it, quadrature now takes all three
+of these points:
+
+- The node scan past |tau| = 3 stopped at the first negligible term. On
+  [z, 1] at y = 1e-15, a = 1, b = 1e16, w has a layer of width 1/b next to
+  z, and the terms before it are negligible but rising, so the scan
+  stopped before the layer and each halving of the step halved the sum.
+  It now stops only where the terms fall (comparing logs where both
+  underflow).
+- Where a < 1 at t = 0 (b < 1 at t = 1) the share of the integral within s
+  of that end falls as s^a, so at a = 0.05 a term 1e-300 of the length
+  from the end is still not negligible. The first
+  c = 2^-56 min(length, 1/|b - 1|) next to such an end is integrated
+  exactly as a power law. Results do not depend on c below that (2^-48 to
+  2^-64 agree to 5e-16 on [t0, 1] at y = 0.99944, a = 767062, b = 0.0252,
+  which matches the 2F1 form to 1.4e-15).
+- log(1 - t0) was taken from the rounded 1 - t0. The partials in b add it
+  to E[log((1 - t)/(1 - t0))], so for t0 below 1/2 the rounding of 1 - t0,
+  up to 5.5e-17, is an absolute error in d beta. At t0 = 1e-15 that is 5%
+  of log(1 - t0). It is now log1p(-t0).
+
+Measured against mpmath (60 digits; the series forms of I and 1 - I, and
+d log P = -(Q/P) d log Q where the complement Q is the smaller):
+
+| point | before | after |
+|---|---|---|
+| `beta_lcdf(1e-15 \| 1, 1e16)` | late series, 1.6e-12 / 2.6e-11 | 4.7e-15 / 4.7e-15 |
+| `beta_lcdf(1.1e-13 \| 0.05, 1e14)` | Stan Math, wrong sign in d beta | 2.7e-15 / 5.4e-15 |
+| `beta_lcdf(0.99995798 \| 215486.5, 0.0104)` | Stan Math, 4.3e-11 | 2.3e-16 / 3e-16 |
+
+(relative errors in d alpha / d beta).
+
+Random sweep of 837 points, each as CDF and CCDF (small y with b from 1e3
+to 1e17; shapes from 1e-4; b < 1 near y = 1 with a up to 1e9; generic):
+109 results changed. 69 of them were checked against mpmath; on 2 more its
+`hyp2f1` raised an error, and on the other 38 it did not finish. Of the
+69, 26 that took Stan Math's partials or missed 1e-9 now meet it. The
+largest new error is 1.95e-13, leaving out one point where the true
+partials (about 1e-938) underflow and the kernel returns -0 and 0. 7 are 2
+to 6 times worse than before, all at most 9.7e-14. At one of them
+(y = 0.99944, a = 767062, b = 0.0252, CCDF) every interval matches the 2F1
+form to 1.4e-15, and w(z)/w(t0) is about e^-416: the absolute error of its
+log becomes the relative error of the partials (see Open), and the old
+result was closer only because two errors cancelled. Of the 40 unchecked,
+17 took Stan Math's partials before. Five of those, and the -0 point above,
+are CDFs with b y from 2e3 to 5e8, where I rounds to 1 (the value is 0)
+and the true shape partials underflow: the kernel now returns -0 and 0,
+where Stan Math gave d alpha from 8.2 to 18.8 and d beta = -y. The other
+23 changed by up to 3.3e-7 relative in d beta. With log(1 - t0) restored,
+17 of them give the old bits again. The other 6 (three points, a below
+0.04) took the series of step 3 before and now take quadrature; the two
+agree to 1.1e-13, and at y = 9.7e-16, a = 0.039, b = 1.6e15 an earlier
+mpmath run put quadrature at 6.9e-15 against 1.1e-13. An mpmath series
+check at
+y = 2.77e-9, a = 3.41, b = 1.8e10 gives the new d beta to 8e-15 and the
+old one to 1.5e-8.
+
+On 800 points near the mean with a and b from 300 to 1e9, 296 results
+changed, by up to 2.8e-10 relative. The 30 that changed most had d beta
+errors from 2.8e-11 to 2.8e-10 before and at most 6e-14 after.
+
+Timing (`log_inc_beta_grad` alone, same flags, arm64): on the 800 points
+near the mean, which all take quadrature, the node counts are the same and
+the time is 43.9 ms against 44.6 ms; on the 1674 sweep inputs 27.2 to 27.4
+ms for both. Computing the log of every term to decide where the terms
+fall cost 7%; it is computed only where two terms in a row underflow.
+
 ## Open
 
 - The values stay Stan Math's: log(1 - I) for `beta_lccdf` is -inf where I
   rounds to 1 even though `ibetac` is finite, and Boost's `inc_beta` is off
   by 1e-5 at a = b = 1e12, y = 0.5 (0.311 at 1e16, against 0.5). The
   partials there are right for the true function, not for that value.
-- Quadrature returns false for a shape below about 0.05 at an end where the
-  density is unbounded; then the series must converge within 1e6 terms or
-  the partials are Stan Math's. No point of the sweeps reached that step.
+- The error estimate of step 4 does not order the errors (round 5 has two
+  points where it points the wrong way). Since round 5 the points that
+  reached step 4 on the sweeps take quadrature, so it matters less.
+- Quadrature normalizes the region that does not hold t0 at z, and the log
+  of w(z)/w(t0) can be several hundred; its absolute error then becomes the
+  relative error of the partials that it scales (about 5e-14 at
+  z = 0.99944, a = 767062, b = 0.0252, where it is -416).
 - `ibetac` is the larger part of a call on the complement side. Deriving
   the complement from the series and a log-beta would remove it, at the cost
   of about one ULP per unit of the exponent.

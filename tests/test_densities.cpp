@@ -2124,27 +2124,33 @@ static void check_beta_log_cdf_partials() {
        5.8197670686932641453e-17, kNoY, true},
       {true, 1e-16, 1.0, 1e16, 1.1735630272247269023,
        -1.0000000000000000291e-16, kNoY, true},
-      // The first term ratios of the I side's series exceed 1 (the first is
-      // 5), but they fall below 1/2 by the 18th term, so the series provably
-      // stops (after at most 75 terms) where quadrature fails: not Stan
-      // Math's grad_reg_inc_beta, which gives d/d(log beta) = -10 for the
-      // CDF and +220254.66 for the CCDF. Here d/d(log beta) is
-      // 10 e^-10 / (1 - e^-10) = 4.5402e-4 for the CDF and -10 for the CCDF.
-      // I = 1 - e^-10, and the partials of log I are differences of terms
-      // about e^10 times larger (d log I / db = log(1 - y) + psi(a + b)
-      // - psi(b) + d log F / d(a + b), each term about 1e-15): measured
-      // relative errors are 1.6e-12 in d_alpha and 2.6e-11 in d_beta (on
-      // arm64), against 1e-9, the corpus gate's relative bound.
+      // w has a layer of width 1/b next to z on [z, 1]: quadrature once
+      // stopped before its nodes reached it, and the late series took the
+      // point (1.6e-12 and 2.6e-11 relative error in d_alpha, d_beta),
+      // where Stan Math's grad_reg_inc_beta gives d/d(log beta) = -10 for
+      // the CDF and +220254.66 for the CCDF. Here d/d(log beta) is
+      // 10 e^-10 / (1 - e^-10) = 4.5402e-4 for the CDF and -10 for the
+      // CCDF. Quadrature measures 4.7e-15 relative error in both (arm64).
       {false, 1e-15, 1.0, 1e16, -1.349058457840175979222e-4,
-       4.540199100968753225627e-20, kNoY, false, 1e-9},
+       4.540199100968753225627e-20, kNoY, false, 1e-12},
       {true, 1e-15, 1.0, 1e16, 2.971364091835366655467,
-       -1.000000000000000577705e-15, kNoY, false, 1e-9},
-      // d_alpha is 2e3 times smaller than d_beta. Each one must meet 1e-9
-      // relative error on its own: a bound on the larger of the two once
-      // took the late series here with 2.6e-9 relative error in d_alpha.
+       -1.000000000000000577705e-15, kNoY, false, 1e-12},
+      // The same layer, and the density is unbounded at t = 0 (alpha =
+      // 0.05): quadrature once failed there, and the late series, refused
+      // on its error estimate, left Stan Math's beta d_beta = -1.508, with
+      // the wrong sign. beta d_beta = 9.6708025028931508802e-7 and
+      // alpha d_alpha = -9.3504363436396715905e-8 (mpmath, 60 digits);
+      // measured relative errors 5.4e-15 and 2.7e-15.
+      {false, 1.1e-13, 0.05, 1e14, -1.870087268727934214297e-6,
+       9.670802502893150880220e-21, kNoY, false, 1e-12},
+      // d_alpha is 2e3 times smaller than d_beta, and each one must be
+      // accurate on its own: a bound on the larger of the two once took
+      // the late series here with 2.6e-9 relative error in d_alpha. The
+      // density is unbounded at t = 1 (beta = 0.0104), and quadrature
+      // gives both to 3e-16.
       // alpha d_alpha = -9.960304187736327336 (mpmath, 90 digits).
       {false, 0.99995798, 215486.5, 0.0104, -4.62224045948879736614e-5,
-       99.00984677007817315288, kNoY, false, 1e-9},
+       99.00984677007817315288, kNoY, false, 1e-12},
       // Neither series converges within its term limit (rho is 1 - 1e-12):
       // quadrature.
       {false, 0.5, 1e12, 1e12, -5.6418958354787382644e-7,
