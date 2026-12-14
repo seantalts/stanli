@@ -1999,22 +1999,14 @@ fn c_names(text: &str, start: &str, end: &str, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-/// The crate's header is the runtime's, and FrameOffsets and `fns` follow
-/// its field and callout order word for word.
+/// FrameOffsets and `fns` follow the header's field and callout order word
+/// for word.
 #[test]
 fn abi_matches_the_header() {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let ours = std::fs::read_to_string(format!("{dir}/include/stanli_jit.h")).unwrap();
-    let runtime = format!("{dir}/../../runtime/include/stanli/stanli_jit.h");
-    if let Ok(theirs) = std::fs::read_to_string(&runtime) {
-        assert!(
-            ours == theirs,
-            "include/stanli_jit.h differs from {runtime}"
-        );
-    }
+    let ours = std::str::from_utf8(crate::header::HEADER).unwrap();
 
     let fields = c_names(
-        &ours,
+        ours,
         "typedef struct stanli_jit_frame_offsets {",
         "} stanli_jit_frame_offsets;",
         "uint32_t ",
@@ -2087,7 +2079,7 @@ fn abi_matches_the_header() {
     }
 
     let ids = c_names(
-        &ours,
+        ours,
         "typedef enum stanli_jit_fn_id {",
         "} stanli_jit_fn_id;",
         "STANLI_JIT_FN_",

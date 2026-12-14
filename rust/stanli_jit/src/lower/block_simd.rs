@@ -1928,16 +1928,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                             );
                             let d_dst = dst(self, 0, dst_v);
                             let uop = (o.aux & 0xFFFF) as u16;
-                            if matches!(
-                                uop,
-                                un::FLOOR
-                                    | un::CEIL
-                                    | un::TRUNC
-                                    | un::ROUND
-                                    | un::INEG
-                                    | un::NOT
-                                    | un::IABS
-                            ) {
+                            if !un::has_pullback(uop) {
                                 continue;
                             }
                             let t = st.get_val(self, seed);
@@ -3520,7 +3511,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     // lane by lane.
                     let code = o.aux;
                     let y = self.m.input(&o, 2);
-                    let via_runtime = Self::unary_rule_via_runtime(uop);
+                    let via_runtime = un::pullback_via_runtime(uop);
                     self.step_loop(n512, 8, &mut |l, boff| {
                         let Ix::D(boff) = boff else { unreachable!() };
                         let xs = l.block_simd_load_scalar(x, boff, plan, val_slots);

@@ -313,8 +313,8 @@ if(EMSCRIPTEN AND STANLI_WASM_SIDE)
 endif()
 
 # The Cranelift JIT (rust/stanli_jit, StanLIR milestone 0B): a Rust static
-# library behind the runtime's C ABI (rust/stanli_jit/include/stanli_jit.h, a
-# copy of runtime/include/stanli/stanli_jit.h, and stanli_jit_exec.h). The
+# library behind the runtime's C ABI (runtime/include/stanli/stanli_jit.h,
+# which the crate reads in place, and rust/stanli_jit's stanli_jit_exec.h). The
 # browser builds have no JIT. It defaults to ON when cargo and rustc are on
 # the PATH and to OFF otherwise. On Windows that default needs MinGW GCC
 # with GNU binutils (MSYS2 UCRT64) as well, the only Windows toolchain it
@@ -1378,6 +1378,9 @@ if(STANLI_ENABLE_JIT)
   # fuses a multiply-add.
   add_executable(test_stanli_jit tests/test_stanli_jit.cpp)
   target_link_libraries(test_stanli_jit PRIVATE stanli_jit)
+  # Not through stanli_jit's interface: an imported target's include
+  # directories become -isystem, which would hide warnings in our headers.
+  target_include_directories(test_stanli_jit PRIVATE runtime/include)
   target_compile_options(test_stanli_jit PRIVATE -ffp-contract=off)
   add_test(NAME test_stanli_jit COMMAND test_stanli_jit)
 endif()
@@ -2360,13 +2363,6 @@ if(Python3_Interpreter_FOUND)
       set_tests_properties(test_stdlib_matrix_jit_${_shard} PROPERTIES
                            ENVIRONMENT "STANLI_JIT_FORCE=1")
     endforeach()
-    # The generator reads its numbers from its own copy of the header
-    # (rust/stanli_jit/src/header.rs), so the copy must be the runtime's.
-    add_test(NAME test_jit_header_copy
-             COMMAND ${CMAKE_COMMAND} -E compare_files
-                     runtime/include/stanli/stanli_jit.h
-                     rust/stanli_jit/include/stanli_jit.h
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
   add_test(NAME test_ir_schema_generated
            COMMAND ${Python3_EXECUTABLE} tools/ir_schema/gen_ir.py --check

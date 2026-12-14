@@ -268,6 +268,7 @@ paths and hashes in raw records unchanged.
 | [2026-11-26 · Thresholds for the Accelerate dense kernels](../../notes/performance/2026-11-26-accelerate-thresholds.md) | Crossover sweep of the plain and Accelerate dense kernels on one thread, the size rules chosen from it, and which BLAS and LAPACK routines keep their single-threaded bits with Accelerate's threads. |
 | [2026-12-11 · Windows x86_64: the Cranelift JIT on and off](../../notes/performance/2026-12-11-windows-jit-on-off.md) | Dated results: JIT against interpreter on the fixture models with inline and background compiles, the one inline regression, and the limits (no corpus run). |
 | [2026-12-05 · Streaming Hessian, shared eigendecomposition, matrix-cell index path](../../notes/performance/2026-12-05-hessian-eigen-cells.md) | Dated results: three bit-preserving speedups, their proof obligations, and the deferred and dropped items of the audit's workstream 6. |
+| [2026-12-14 · Mixture, capture-recapture and HMM models after StanLIR](../../notes/performance/2026-12-14-mixture-hmm-densities.md) | Dated results: why eight mixture and HMM models were slower than before StanLIR, what was fixed, and three causes that remain. The timings predate #835, which retired the AOT density kernels. |
 
 ## Parallel reductions
 

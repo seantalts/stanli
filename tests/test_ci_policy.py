@@ -927,13 +927,14 @@ class CiPolicyTest(unittest.TestCase):
     def test_cargo_target_caches_align_across_readers_and_savers(self):
         build_cargo = self.cache_step(self.jobs["build"]["steps"],
                                       "Restore the JIT's cargo target directory")
-        # Every exact cargo-target-v2 key must cover the header embedded via
-        # include_bytes! and the CMake scripts that prelink/isolate the archive,
+        # Every exact cargo-target-v2 key must cover the runtime header that
+        # the crate embeds via include_bytes! and the CMake scripts that prelink/isolate the archive,
         # because exact hits skip invoking cargo on Unix Make builds.
         for required in (
             "'rust/stanli_jit/Cargo.toml'",
             "'rust/stanli_jit/src/**'",
             "'rust/stanli_jit/include/**'",
+            "'runtime/include/stanli/stanli_jit.h'",
             "'cmake/StanliJit.cmake'",
             "'cmake/StanliJitCoffArchive.cmake'",
         ):
@@ -952,13 +953,17 @@ class CiPolicyTest(unittest.TestCase):
                                      self.render(build_cargo["with"][field], linux_ctx))
         win_cargo = self.cache_step(self.jobs["windows"]["steps"],
                                     "Restore the JIT's cargo target directory")
-        for required in ("'rust/stanli_jit/include/**'", "'cmake/StanliJit.cmake'"):
+        for required in ("'rust/stanli_jit/include/**'",
+                         "'runtime/include/stanli/stanli_jit.h'",
+                         "'cmake/StanliJit.cmake'"):
             self.assertIn(required, win_cargo["with"]["key"])
         tsan_cargo = self.cache_step(self.jobs["tsan"]["steps"],
                                      "Restore the JIT's cargo target directory")
         pr_tsan_cargo = self.cache_step(self.jobs["san-pr-tsan"]["steps"],
                                         "Restore the JIT's cargo target directory")
-        for required in ("'rust/stanli_jit/include/**'", "'cmake/StanliJit.cmake'"):
+        for required in ("'rust/stanli_jit/include/**'",
+                         "'runtime/include/stanli/stanli_jit.h'",
+                         "'cmake/StanliJit.cmake'"):
             self.assertIn(required, tsan_cargo["with"]["key"])
         self.assertEqual(pr_tsan_cargo["with"]["path"], tsan_cargo["with"]["path"])
         for field in ("key", "restore-keys"):

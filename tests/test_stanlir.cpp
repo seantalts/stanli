@@ -6092,6 +6092,246 @@ void test_m2_expanded_block_simd_parity() {
   }
 }
 
+// log1m outside a loop: the JIT computes log1p(-x) itself and calls the
+// runtime only for x > 1, where Stan Math's log1m throws. Its value and
+// pullback must have the interpreter's bits.
+//
+// The model is target += sum(log1m(x .* w) .* (s .* v)) with w = v = 1, so
+// u = x .* w is an intermediate whose adjoint the log1m rule writes first
+// (kAdjOverwrite), and s sets the seed t of that rule lane by lane. The
+// test checks that t = -0.0 reaches the rule as -0.0. The interpreter
+// overwrites a cell with 0.0 + t / (u - 1), so t = ±0.0 at u = 0.0 or
+// u = -inf gives +0.0, not the -0.0 of t / (u - 1) alone. The points also
+// cover u = 1.0 and NaN, where t = 0 gives NaN. The test reads log1m's
+// value and the adjoints of u and y from the frame, since adding into x's
+// adjoint would turn -0.0 into +0.0. A vector of 70 runs the JIT's block
+// path, and a scalar its element-by-element rule.
+void test_jit_vector_log1m() {
+  const auto bits = [](double a) {
+    uint64_t u;
+    std::memcpy(&u, &a, sizeof(double));
+    return u;
+  };
+  const auto same_bits = [&](double a, double b) { return bits(a) == bits(b); };
+  for (const int N : {70, 1})
+    for (const bool joint : {false, true}) {
+      const std::string tag = std::string("jit log1m n") + std::to_string(N) +
+                              (joint ? " joint" : " split");
+      auto M = std::make_unique<Model>();
+      Builder b(M->m);
+      M->lp = b.begin_function(FunctionRole::LogProb);
+      const Type ty = N == 1 ? Type::scalar() : Type::vec(N);
+      const ValueId x = b.param(ty);
+      const ValueId w = b.param(ty);
+      const ValueId s = b.param(ty);
+      const ValueId v = b.param(ty);
+      const ValueId u = b.binary(BinaryOp::Mul, x, w);
+      const ValueId y = b.unary(UnaryOp::Log1m, u);
+      const ValueId sc = b.binary(BinaryOp::Mul, s, v);
+      const ValueId ys = b.binary(BinaryOp::Mul, y, sc);
+      b.target_add(N == 1 ? ys : b.reduce(ReduceOp::Sum, ys));
+      AdOptions aopt;
+      aopt.joint = joint;
+      M->ad = build_reverse_ad(M->m, M->lp, aopt);
+      lower_to_core(M->m);
+      // The log1m rule overwrites u's adjoint rather than adding to it. Find
+      // that adjoint's offset in the frame, to read its raw bits, and the
+      // offset of the rule's seed t (operand 3), which a vector reads from
+      // y's adjoint and a scalar keeps as a value.
+      int64_t u_off = -1, t_off = -1;
+      for (const uint32_t fn : {M->ad.bwd_fn, M->ad.fwdbwd_fn}) {
+        if (fn == kNone) continue;
+        const Function& f = M->m.functions[fn];
+        for (OpId oi : M->m.region(f.body).ops) {
+          const ir::Op& op = M->m.op(oi);
+          if (op.kind != OpKind::AdjAccum ||
+              (AdjMode)op.sub != AdjMode::UnaryRule ||
+              (UnaryOp)(op.aux & 0xFFFFu) != UnaryOp::Log1m ||
+              (op.flags & kAdjOverwrite) == 0)
+            continue;
+          const ValueId dst = M->m.in(op, 0);
+          const uint32_t c = dst.v < f.val_to_adj_cell.size()
+                                 ? f.val_to_adj_cell[dst.v]
+                                 : kNone;
+          if (c != kNone) u_off = f.adj_cell_offset[c];
+          t_off = M->m.val_offset[M->m.in(op, 3).v];
+        }
+      }
+      expect_true(tag + " log1m rule overwrites a cell", u_off >= 0);
+      // y's adjoint is the log1m rule's seed t. The Mul rule of ys = y * sc
+      // must overwrite it with 1.0 * sc, so that s = -0.0 gives t = -0.0. An
+      // add into a zeroed cell would give 0.0 + -0.0 = +0.0 instead. The
+      // rule overwrites only when every cell that it writes is fresh, and a
+      // parameter's cell is always zeroed, hence sc = s .* v and not s. A
+      // scalar y's adjoint is a value, not a cell, and needs no overwrite.
+      for (const uint32_t fn : {M->ad.bwd_fn, M->ad.fwdbwd_fn}) {
+        if (fn == kNone) continue;
+        const Function& f = M->m.functions[fn];
+        const uint32_t c =
+            y.v < f.val_to_adj_cell.size() ? f.val_to_adj_cell[y.v] : kNone;
+        if (c == kNone) continue;
+        bool y_overwritten = false;
+        for (OpId oi : M->m.region(f.body).ops) {
+          const ir::Op& op = M->m.op(oi);
+          if (op.kind != OpKind::AdjAccum ||
+              (AdjMode)op.sub != AdjMode::BinaryRule)
+            continue;
+          for (int k = 0; k < 2; ++k)
+            if (M->m.in(op, k) == y && (op.flags & kAdjOverwrite))
+              y_overwritten = true;
+        }
+        expect_true(tag + " Mul rule overwrites y's adjoint", y_overwritten);
+      }
+      expect_true(tag + " log1m rule has a seed", t_off >= 0);
+      const int64_t y_off = M->m.val_offset[y.v];
+      auto r_i = runner(*M);
+      if (!jit_available()) continue;
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      if (joint) {
+        e.fwd = M->ad.fwdbwd_fn;
+      } else {
+        e.fwd = M->ad.fwd_fn;
+        e.bwd = M->ad.bwd_fn;
+      }
+      auto code = JitRunner::compile(M->m, e, pol, tag.c_str());
+      expect_true(tag + " compiles", code && code->compiled());
+      auto r_j = runner(*M);
+      r_j->set_jit(code);
+      // Parameters: x[0, N), w[N, 2N), s[2N, 3N), v[3N, 4N).
+      std::vector<double> base(4 * N);
+      for (int k = 0; k < N; ++k) {
+        base[k] = -2.0 + 0.04 * k;  // up to 0.76
+        base[N + k] = 1.0;
+        base[2 * N + k] = 1.25;
+        base[3 * N + k] = 1.0;
+      }
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      const double inf = std::numeric_limits<double>::infinity();
+      struct Pt {
+        std::vector<double> v;
+        int lane;  // -1: none
+        double x, seed;
+      };
+      std::vector<Pt> pts{{base, -1, 0.0, 0.0}};
+      const std::vector<int> lanes =
+          N == 1 ? std::vector<int>{0} : std::vector<int>{0, 63, N - 1};
+      for (const double ev :
+           {0.0, -0.0, 1.0, 0.999999, -1e300, -inf, qnan, -qnan})
+        for (const double sv : {1.25, 0.0, -0.0})
+          for (const int lane : lanes) {
+            std::vector<double> pt = base;
+            pt[lane] = ev;
+            pt[2 * N + lane] = sv;
+            pts.push_back({pt, lane, ev, sv});
+          }
+      // A NaN payload that no rule computes marks u's adjoint cell, y's
+      // value and the seed t before each JIT call. The scalar joint function
+      // keeps them in registers and never stores them; every other case
+      // must store them.
+      double unwritten;
+      const uint64_t unwritten_bits = 0x7FF4DEADBEEF0001ull;
+      std::memcpy(&unwritten, &unwritten_bits, sizeof(double));
+      bool stored = true, y_stored = true, t_stored = true;
+      // Joint mode compares the lp that the joint gradient entry returns; a
+      // separate forward() would run a different function.
+      const auto grad = [&](InterpRunner& r, const std::vector<double>& v,
+                            double* lp) {
+        if (!joint) return gradient(r, v, lp);
+        std::vector<double> g(v.size());
+        *lp = r.gradient(v.data(), 1.0, g.data());
+        return g;
+      };
+      for (size_t pi = 0; pi < pts.size(); ++pi) {
+        const Pt& p = pts[pi];
+        const std::string at = tag + " pt" + std::to_string(pi);
+        double lp_i = 0.0, lp_j = 0.0;
+        const std::vector<double> g_i = grad(*r_i, p.v, &lp_i);
+        if (u_off >= 0) std::fill_n(r_j->frame().adj + u_off, N, unwritten);
+        if (t_off >= 0) std::fill_n(r_j->frame().vals + t_off, N, unwritten);
+        std::fill_n(r_j->frame().vals + y_off, N, unwritten);
+        const std::vector<double> g_j = grad(*r_j, p.v, &lp_j);
+        expect_true(at + " lp bits", same_bits(lp_i, lp_j));
+        for (int k = 0; k < 4 * N; ++k)
+          expect_true(at + " g[" + std::to_string(k) + "] bits",
+                      same_bits(g_i[k], g_j[k]));
+        // log1m's raw output: +0.0 -> -0.0, -0.0 -> +0.0, and a NaN keeps
+        // its payload with the sign flipped, since log1m(x) is log1p(-x).
+        const double* y_i = r_i->frame().vals + y_off;
+        const double* y_j = r_j->frame().vals + y_off;
+        const auto check_y = [&](const char* who, const double* yv) {
+          if (p.lane < 0) return;
+          const double yl = yv[p.lane];
+          const std::string w =
+              at + " " + who + " log1m(" + std::to_string(p.x) + ") bits";
+          if (p.x == 0.0)
+            expect_true(w, bits(yl) == bits(-p.x));
+          else if (std::isnan(p.x))
+            expect_true(
+                w, std::isnan(yl) && std::signbit(yl) != std::signbit(p.x));
+        };
+        check_y("interpreter", y_i);
+        if (same_bits(y_j[0], unwritten)) {
+          y_stored = false;
+        } else {
+          for (int k = 0; k < N; ++k)
+            expect_true(at + " y[" + std::to_string(k) + "] bits",
+                        same_bits(y_i[k], y_j[k]));
+          check_y("JIT", y_j);
+        }
+        // The seed that reaches log1m's rule is s itself, -0.0 included.
+        if (t_off >= 0 && p.lane >= 0) {
+          const double* t_i = r_i->frame().vals + t_off;
+          const double* t_j = r_j->frame().vals + t_off;
+          expect_true(at + " interpreter log1m seed bits",
+                      bits(t_i[p.lane]) == bits(p.seed));
+          if (same_bits(t_j[0], unwritten))
+            t_stored = false;
+          else
+            expect_true(at + " JIT log1m seed bits",
+                        bits(t_j[p.lane]) == bits(p.seed));
+        }
+        if (u_off < 0) continue;
+        const double* adj_i = r_i->frame().adj + u_off;
+        const double* adj_j = r_j->frame().adj + u_off;
+        if (same_bits(adj_j[0], unwritten)) {
+          stored = false;
+          continue;
+        }
+        for (int k = 0; k < N; ++k)
+          expect_true(at + " adj u[" + std::to_string(k) + "] bits",
+                      same_bits(adj_i[k], adj_j[k]));
+        if (p.lane < 0 || p.seed != 0.0) continue;
+        // A zero seed: +0.0 at u = 0 and u = -inf whatever the seed's sign,
+        // and NaN at u = 1 and u = NaN.
+        const double au = adj_j[p.lane];
+        if (p.x == 0.0 || p.x == -inf)
+          expect_true(at + " adj u is +0.0", bits(au) == bits(0.0));
+        else if (p.x == 1.0 || std::isnan(p.x))
+          expect_true(at + " adj u is NaN", std::isnan(au));
+      }
+      if (N != 1 || !joint) {
+        expect_true(tag + " JIT stores u's adjoint", stored);
+        expect_true(tag + " JIT stores y", y_stored);
+        expect_true(tag + " JIT stores log1m's seed", t_stored);
+      }
+      // x > 1 must raise log1m's error from the gradient entry, which runs
+      // the compiled joint function in joint mode.
+      std::vector<double> above = base;
+      above[N - 1] = 1.5;
+      std::vector<double> g_above(4 * N);
+      expect_true(tag + " interpreter gradient raises above 1",
+                  throws<std::domain_error>(
+                      [&] { r_i->gradient(above.data(), 1.0, g_above.data()); },
+                      "log1m"));
+      expect_true(tag + " JIT gradient raises above 1",
+                  throws<std::domain_error>(
+                      [&] { r_j->gradient(above.data(), 1.0, g_above.data()); },
+                      "log1m"));
+    }
+}
+
 void test_m2_speculative_checked_block_loop() {
   constexpr int N = 131;
   const auto jit_runner_for = [&](Model& M, bool joint, const char* label) {
@@ -7955,6 +8195,7 @@ int main() {
       {"block_arm_skip_finite", test_block_arm_skip_finite},
       {"chunk_reduce_64", test_chunk_reduce_64},
       {"m2_expanded_block_simd_parity", test_m2_expanded_block_simd_parity},
+      {"jit_vector_log1m", test_jit_vector_log1m},
       {"m2_speculative_checked_block_loop",
        test_m2_speculative_checked_block_loop},
       {"m2_prove_no_throw_e2e", test_m2_prove_no_throw_e2e},

@@ -7,7 +7,7 @@ Run `python3 tools/ir_schema/gen_ir.py` to regenerate:
 """
 
 from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple
+from typing import NamedTuple, Optional, Sequence, Tuple
 
 # Pipeline legality stages (bit positions).
 STAGES: Tuple[Tuple[str, str, int], ...] = (
@@ -102,71 +102,100 @@ OPS: Tuple[OpDef, ...] = (
     OpDef(41, "CustomVjp", "CUSTOM_VJP", ("High",), ("HasRegions",), 2, None, 1, None, regions=1),
 )
 
-# Sub-op enumerations: (id, C++ name, Rust const name).
-UNARY_OPS: Tuple[Tuple[int, str, str], ...] = (
-    (0, "Neg", "NEG"),
-    (1, "Exp", "EXP"),
-    (2, "Log", "LOG"),
-    (3, "Log1p", "LOG1P"),
-    (4, "Expm1", "EXPM1"),
-    (5, "Sin", "SIN"),
-    (6, "Cos", "COS"),
-    (7, "Tan", "TAN"),
-    (8, "Sqrt", "SQRT"),
-    (9, "Square", "SQUARE"),
-    (10, "Fabs", "FABS"),
-    (11, "Tanh", "TANH"),
-    (12, "Sinh", "SINH"),
-    (13, "Cosh", "COSH"),
-    (14, "Atan", "ATAN"),
-    (15, "Asin", "ASIN"),
-    (16, "Acos", "ACOS"),
-    (17, "Lgamma", "LGAMMA"),
-    (18, "Erf", "ERF"),
-    (19, "Erfc", "ERFC"),
-    (20, "Floor", "FLOOR"),
-    (21, "Ceil", "CEIL"),
-    (22, "Trunc", "TRUNC"),
-    (23, "Round", "ROUND"),
-    (24, "Inv", "INV"),
-    (25, "InvLogit", "INV_LOGIT"),
-    (26, "Logit", "LOGIT"),
-    (27, "INeg", "INEG"),
-    (28, "Not", "NOT"),
-    (29, "Log1m", "LOG1M"),
-    (30, "IAbs", "IABS"),
-    (31, "Table", "TABLE"),
-    (32, "Digamma", "DIGAMMA"),
-    (33, "Log1pExp", "LOG1P_EXP"),
+class SubOp(NamedTuple):
+  """A sub-op: its wire id, C++ enumerator, Rust constant, and the facts
+  about its reverse-mode rule that the passes, the interpreter and the JIT
+  share. gen_ir.py turns the facts into unary_reads, unary_has_pullback and
+  so on in C++, and into un::has_pullback and so on in Rust."""
+  id: int
+  name: str
+  rust: str
+  # The primal values that the pullback reads: "a" the first operand, "b"
+  # the second, "c" the third, "y" the result. AD tapes exactly these.
+  reads: str = ""
+  # Whether the op has a pullback. Integer, logical and rounding ops have
+  # none: Stan's derivative is 0, and a disconnected operand must not turn
+  # an infinite adjoint into NaN.
+  pullback: bool = False
+  # Whether the pullback writes the cell of every active operand, so that an
+  # AdjAccum rule may store its result (kAdjOverwrite) instead of adding it.
+  # fmax and fmin write only the operand that they select.
+  writes_all: bool = True
+  # How the JIT (rust/stanli_jit) schedules the op: True calls the runtime's
+  # unary_value / binary_value (or *_pullback) callout, False emits inline
+  # code. The runtime holds the Stan Math functions and the graph's table
+  # rows, whose arithmetic groups differently from the textbook form, so the
+  # callout gives the interpreter's bits.
+  value_via_runtime: bool = False
+  pullback_via_runtime: bool = False
+
+
+# Sub-op enumerations. Wire ids must stay stable (SLR1).
+UNARY_OPS: Tuple[SubOp, ...] = (
+    SubOp(0, "Neg", "NEG", pullback=True),
+    SubOp(1, "Exp", "EXP", "y", pullback=True),
+    SubOp(2, "Log", "LOG", "a", pullback=True),
+    SubOp(3, "Log1p", "LOG1P", "a", pullback=True),
+    SubOp(4, "Expm1", "EXPM1", "ay", pullback=True, pullback_via_runtime=True),
+    SubOp(5, "Sin", "SIN", "a", pullback=True),
+    SubOp(6, "Cos", "COS", "a", pullback=True),
+    SubOp(7, "Tan", "TAN", "y", pullback=True),
+    SubOp(8, "Sqrt", "SQRT", "y", pullback=True),
+    SubOp(9, "Square", "SQUARE", "a", pullback=True),
+    SubOp(10, "Fabs", "FABS", "a", pullback=True),
+    SubOp(11, "Tanh", "TANH", "a", pullback=True),
+    SubOp(12, "Sinh", "SINH", "a", pullback=True),
+    SubOp(13, "Cosh", "COSH", "a", pullback=True),
+    SubOp(14, "Atan", "ATAN", "a", pullback=True),
+    SubOp(15, "Asin", "ASIN", "a", pullback=True, pullback_via_runtime=True),
+    SubOp(16, "Acos", "ACOS", "a", pullback=True, pullback_via_runtime=True),
+    SubOp(17, "Lgamma", "LGAMMA", "a", pullback=True, pullback_via_runtime=True),
+    SubOp(18, "Erf", "ERF", "a", pullback=True, pullback_via_runtime=True),
+    SubOp(19, "Erfc", "ERFC", "a", pullback=True, pullback_via_runtime=True),
+    SubOp(20, "Floor", "FLOOR"),
+    SubOp(21, "Ceil", "CEIL"),
+    SubOp(22, "Trunc", "TRUNC"),
+    SubOp(23, "Round", "ROUND"),
+    SubOp(24, "Inv", "INV", "a", pullback=True, pullback_via_runtime=True),
+    SubOp(25, "InvLogit", "INV_LOGIT", "ay", pullback=True, value_via_runtime=True, pullback_via_runtime=True),
+    SubOp(26, "Logit", "LOGIT", "a", pullback=True, value_via_runtime=True),
+    SubOp(27, "INeg", "INEG"),
+    SubOp(28, "Not", "NOT"),
+    SubOp(29, "Log1m", "LOG1M", "a", pullback=True),
+    SubOp(30, "IAbs", "IABS", value_via_runtime=True),
+    SubOp(31, "Table", "TABLE", "ay", pullback=True, value_via_runtime=True, pullback_via_runtime=True),
+    SubOp(32, "Digamma", "DIGAMMA", "a", pullback=True, value_via_runtime=True, pullback_via_runtime=True),
+    SubOp(33, "Log1pExp", "LOG1P_EXP", "a", pullback=True, value_via_runtime=True, pullback_via_runtime=True),
 )
 
-BINARY_OPS: Tuple[Tuple[int, str, str], ...] = (
-    (0, "Add", "ADD"),
-    (1, "Sub", "SUB"),
-    (2, "Mul", "MUL"),
-    (3, "Div", "DIV"),
-    (4, "Pow", "POW"),
-    (5, "Fmax", "FMAX"),
-    (6, "Fmin", "FMIN"),
-    (7, "Atan2", "ATAN2"),
-    (8, "Hypot", "HYPOT"),
-    (9, "IAdd", "IADD"),
-    (10, "ISub", "ISUB"),
-    (11, "IMul", "IMUL"),
-    (12, "IDiv", "IDIV"),
-    (13, "IMod", "IMOD"),
-    (14, "And", "AND"),
-    (15, "Or", "OR"),
-    (16, "TripCount", "TRIP_COUNT"),
-    (17, "LogSumExp", "LOG_SUM_EXP"),
-    (18, "LogDiffExp", "LOG_DIFF_EXP"),
-    (19, "MultiplyLog", "MULTIPLY_LOG"),
-    (20, "Lbeta", "LBETA"),
+BINARY_OPS: Tuple[SubOp, ...] = (
+    SubOp(0, "Add", "ADD", pullback=True),
+    SubOp(1, "Sub", "SUB", pullback=True),
+    SubOp(2, "Mul", "MUL", "ab", pullback=True),
+    SubOp(3, "Div", "DIV", "aby", pullback=True),
+    SubOp(4, "Pow", "POW", "aby", pullback=True),
+    SubOp(5, "Fmax", "FMAX", "ab", pullback=True, writes_all=False, value_via_runtime=True),
+    SubOp(6, "Fmin", "FMIN", "ab", pullback=True, writes_all=False, value_via_runtime=True),
+    SubOp(7, "Atan2", "ATAN2", "ab", pullback=True, value_via_runtime=True),
+    SubOp(8, "Hypot", "HYPOT", "aby", pullback=True, value_via_runtime=True),
+    SubOp(9, "IAdd", "IADD"),
+    SubOp(10, "ISub", "ISUB"),
+    SubOp(11, "IMul", "IMUL"),
+    SubOp(12, "IDiv", "IDIV"),
+    SubOp(13, "IMod", "IMOD"),
+    SubOp(14, "And", "AND"),
+    SubOp(15, "Or", "OR"),
+    SubOp(16, "TripCount", "TRIP_COUNT"),
+    SubOp(17, "LogSumExp", "LOG_SUM_EXP", "ab", pullback=True, value_via_runtime=True, pullback_via_runtime=True),
+    SubOp(18, "LogDiffExp", "LOG_DIFF_EXP", "ab", pullback=True, value_via_runtime=True, pullback_via_runtime=True),
+    SubOp(19, "MultiplyLog", "MULTIPLY_LOG", "ab", pullback=True),
+    SubOp(20, "Lbeta", "LBETA", "ab", pullback=True, value_via_runtime=True, pullback_via_runtime=True),
 )
 
-TERNARY_OPS: Tuple[Tuple[int, str, str], ...] = (
-    (0, "Fma", "FMA"),
-    (1, "LogMix", "LOG_MIX"),
+# fma's partials are seed * b, seed * a and seed; log_mix reads all three.
+TERNARY_OPS: Tuple[SubOp, ...] = (
+    SubOp(0, "Fma", "FMA", "ab", pullback=True),
+    SubOp(1, "LogMix", "LOG_MIX", "abc", pullback=True),
 )
 
 CMP_OPS: Tuple[Tuple[int, str, str], ...] = (
@@ -178,11 +207,11 @@ CMP_OPS: Tuple[Tuple[int, str, str], ...] = (
     (5, "Ne", "NE"),
 )
 
-REDUCE_OPS: Tuple[Tuple[int, str, str], ...] = (
-    (0, "Sum", "SUM"),
-    (1, "Max", "MAX"),
-    (2, "Min", "MIN"),
-    (3, "LogSumExp", "LOG_SUM_EXP"),
+REDUCE_OPS: Tuple[SubOp, ...] = (
+    SubOp(0, "Sum", "SUM", pullback=True),
+    SubOp(1, "Max", "MAX", "ay", pullback=True),
+    SubOp(2, "Min", "MIN", "ay", pullback=True),
+    SubOp(3, "LogSumExp", "LOG_SUM_EXP", "ay", pullback=True),
 )
 
 CAST_OPS: Tuple[Tuple[int, str, str], ...] = (
@@ -200,21 +229,32 @@ KERNEL_CALLS: Tuple[Tuple[int, str, str], ...] = (
     (5, "DensityBackwardRead", "DENSITY_BACKWARD_READ"),
 )
 
-ADJ_MODES: Tuple[Tuple[int, str, str], ...] = (
-    (0, "Whole", "WHOLE"),
-    (1, "Assign", "ASSIGN"),
-    (2, "Index", "INDEX"),
-    (3, "Slice", "SLICE"),
-    (4, "Scatter", "SCATTER"),
-    (5, "GatherFrom", "GATHER_FROM"),
-    (6, "InsertPull", "INSERT_PULL"),
-    (7, "Lp", "LP"),
-    (8, "SelectRoute", "SELECT_ROUTE"),
-    (9, "UnaryRule", "UNARY_RULE"),
-    (10, "BinaryRule", "BINARY_RULE"),
-    (11, "TernaryRule", "TERNARY_RULE"),
-    (12, "ReduceRule", "REDUCE_RULE"),
-    (13, "DotRule", "DOT_RULE"),
+class AdjModeDef(NamedTuple):
+  """An AdjAccum mode. `overwrite` says whether the op may store its result
+  in full (kAdjOverwrite) instead of adding it: "always", "never", or "rule"
+  when the rule's sub-op in aux bits 0..15 decides (SubOp.pullback and
+  SubOp.writes_all)."""
+  id: int
+  name: str
+  rust: str
+  overwrite: str = "never"
+
+
+ADJ_MODES: Tuple[AdjModeDef, ...] = (
+    AdjModeDef(0, "Whole", "WHOLE", "always"),
+    AdjModeDef(1, "Assign", "ASSIGN"),
+    AdjModeDef(2, "Index", "INDEX"),
+    AdjModeDef(3, "Slice", "SLICE", "always"),
+    AdjModeDef(4, "Scatter", "SCATTER"),
+    AdjModeDef(5, "GatherFrom", "GATHER_FROM"),
+    AdjModeDef(6, "InsertPull", "INSERT_PULL"),
+    AdjModeDef(7, "Lp", "LP", "always"),
+    AdjModeDef(8, "SelectRoute", "SELECT_ROUTE"),
+    AdjModeDef(9, "UnaryRule", "UNARY_RULE", "rule"),
+    AdjModeDef(10, "BinaryRule", "BINARY_RULE", "rule"),
+    AdjModeDef(11, "TernaryRule", "TERNARY_RULE", "always"),
+    AdjModeDef(12, "ReduceRule", "REDUCE_RULE"),
+    AdjModeDef(13, "DotRule", "DOT_RULE"),
 )
 
 @dataclass(frozen=True)
@@ -428,6 +468,25 @@ def validate_schema() -> None:
       ("JIT_SPECIAL", JIT_SPECIAL),
   ):
     check_seq(seq, name)
+
+  for name, seq in (
+      ("UNARY_OPS", UNARY_OPS),
+      ("BINARY_OPS", BINARY_OPS),
+      ("TERNARY_OPS", TERNARY_OPS),
+      ("REDUCE_OPS", REDUCE_OPS),
+  ):
+    for so in seq:
+      if set(so.reads) - set("abcy") or len(set(so.reads)) != len(so.reads):
+        raise ValueError(f"{name} {so.name}: bad reads {so.reads!r}")
+      if so.reads and not so.pullback:
+        raise ValueError(f"{name} {so.name}: reads without a pullback")
+      if so.pullback_via_runtime and not so.pullback:
+        raise ValueError(f"{name} {so.name}: pullback_via_runtime without a pullback")
+  for m in ADJ_MODES:
+    if m.overwrite not in ("always", "never", "rule"):
+      raise ValueError(f"ADJ_MODES {m.name}: bad overwrite {m.overwrite!r}")
+    if m.overwrite == "rule" and m.name not in ("UnaryRule", "BinaryRule"):
+      raise ValueError(f"ADJ_MODES {m.name}: only UnaryRule and BinaryRule keep a rule in aux")
 
   # Validate BLOCK_CALLOUTS consistency against UNARY_OPS, BINARY_OPS, JIT_FNS.
   unary_names = {u[1] for u in UNARY_OPS}

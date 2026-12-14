@@ -12,7 +12,7 @@
 //   test_stanli_jit          run the tests (N = 10000 for the GLM timing)
 //   test_stanli_jit --bench  also time N = 100000 and compile latency
 
-#include <stanli_jit.h>
+#include <stanli/stanli_jit.h>
 #include <stanli_jit_exec.h>
 
 #include <algorithm>

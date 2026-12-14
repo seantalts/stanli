@@ -29,8 +29,8 @@ def _fmt_mask(names, mapping, empty_lit):
 
 def _fmt_cpp_enum(enum_name, items, include_count=True):
   lines = [f"enum class {enum_name} : uint16_t {{"]
-  for idx, cpp_name, _ in items:
-    lines.append(f"  {cpp_name} = {idx},")
+  for item in items:
+    lines.append(f"  {item[1]} = {item[0]},")
   if include_count:
     lines.append("  Count_,")
   lines.append("};")
@@ -42,9 +42,9 @@ def _fmt_cpp_name_fn(fn_name, enum_name, items):
       f"inline constexpr const char* {fn_name}({enum_name} v) {{",
       "  switch (v) {",
   ]
-  for _, cpp_name, _ in items:
-    lines.append(f"    case {enum_name}::{cpp_name}:")
-    lines.append(f'      return "{cpp_name}";')
+  for item in items:
+    lines.append(f"    case {enum_name}::{item[1]}:")
+    lines.append(f'      return "{item[1]}";')
   lines.append(f"    case {enum_name}::Count_:")
   lines.append("      break;")
   lines.append("  }")
@@ -67,6 +67,101 @@ def _fmt_u8_expr(v):
   if v & (v - 1) == 0:
     return f"1u << {v.bit_length() - 1}"
   return str(v)
+
+
+_READ_BITS = (("a", "kReadsA"), ("b", "kReadsB"), ("y", "kReadsY"),
+              ("c", "kReadsC"))
+
+
+def _cpp_reads(reads):
+  names = [c for r, c in _READ_BITS if r in reads]
+  if not names:
+    return "0"
+  if len(names) == 1:
+    return names[0]
+  return "static_cast<uint8_t>(" + " | ".join(names) + ")"
+
+
+def _fmt_cpp_switch(sig, enum_name, items, value, count_val, default_val):
+  """A constexpr switch over a sub-op enum with one case per line, grouped
+  by the value that `value(item)` gives, in first-seen order. Count_ gives
+  count_val and a value outside the enum gives default_val."""
+  groups = {}
+  for item in items:
+    groups.setdefault(value(item), []).append(item[1])
+  groups.setdefault(count_val, []).append("Count_")
+  lines = [f"inline constexpr {sig} {{", "  switch (op) {"]
+  for val, names in groups.items():
+    for n in names:
+      lines.append(f"    case {enum_name}::{n}:")
+    lines.append(f"      return {val};")
+  lines.extend(["  }", f"  return {default_val};", "}"])
+  return "\n".join(lines)
+
+
+def _cpp_bool(b):
+  return "true" if b else "false"
+
+
+def gen_cpp_ad() -> str:
+  """What each sub-op's reverse-mode rule reads and writes (SubOp)."""
+  rule_mode = {"UnaryRule": ("UnaryOp", "unary_rule_overwrites"),
+               "BinaryRule": ("BinaryOp", "binary_rule_overwrites")}
+  parts = [
+      "// The primal values that a pullback reads: bit 0 the first operand (x or",
+      "// a), bit 1 the second (b), bit 2 the result, bit 3 a third operand (c).",
+      "inline constexpr uint8_t kReadsA = 1, kReadsB = 2, kReadsY = 4, kReadsC = 8;",
+      _fmt_cpp_switch("uint8_t unary_reads(UnaryOp op)", "UnaryOp", ops.UNARY_OPS,
+                      lambda u: _cpp_reads(u.reads), "0", "kReadsA"),
+      _fmt_cpp_switch("bool unary_has_pullback(UnaryOp op)", "UnaryOp",
+                      ops.UNARY_OPS, lambda u: _cpp_bool(u.pullback), "false",
+                      "true"),
+      _fmt_cpp_switch("uint8_t binary_reads(BinaryOp op)", "BinaryOp",
+                      ops.BINARY_OPS, lambda b: _cpp_reads(b.reads), "0",
+                      _cpp_reads("aby")),
+      _fmt_cpp_switch("bool binary_has_pullback(BinaryOp op)", "BinaryOp",
+                      ops.BINARY_OPS, lambda b: _cpp_bool(b.pullback), "false",
+                      "false"),
+      _fmt_cpp_switch("uint8_t ternary_reads(TernaryOp op)", "TernaryOp",
+                      ops.TERNARY_OPS, lambda t: _cpp_reads(t.reads),
+                      _cpp_reads("abc"), _cpp_reads("abc")),
+      _fmt_cpp_switch("uint8_t reduce_reads(ReduceOp op)", "ReduceOp",
+                      ops.REDUCE_OPS, lambda r: _cpp_reads(r.reads),
+                      _cpp_reads("ay"), _cpp_reads("ay")),
+      "// Whether a UnaryRule or BinaryRule AdjAccum may store its result in",
+      "// full (kAdjOverwrite): the rule has a pullback that writes every",
+      "// active operand's cell.",
+      _fmt_cpp_switch("bool unary_rule_overwrites(UnaryOp op)", "UnaryOp",
+                      ops.UNARY_OPS,
+                      lambda u: _cpp_bool(u.pullback and u.writes_all),
+                      "false", "true"),
+      _fmt_cpp_switch("bool binary_rule_overwrites(BinaryOp op)", "BinaryOp",
+                      ops.BINARY_OPS,
+                      lambda b: _cpp_bool(b.pullback and b.writes_all),
+                      "false", "false"),
+      "// Whether an AdjAccum in `mode`, with the op's aux, may store its",
+      "// result in full (kAdjOverwrite) instead of adding it.",
+      "inline constexpr bool adj_supports_overwrite(AdjMode mode, uint32_t aux) {",
+      "  switch (mode) {",
+  ]
+  groups = {"true": [], "false": []}
+  rules = []
+  for m in ops.ADJ_MODES:
+    if m.overwrite == "rule":
+      rules.append(m.name)
+    else:
+      groups[_cpp_bool(m.overwrite == "always")].append(m.name)
+  groups["false"].append("Count_")
+  for name in rules:
+    enum, fn = rule_mode[name]
+    parts.append(f"    case AdjMode::{name}:")
+    parts.append(f"      return {fn}(static_cast<{enum}>(aux & 0xFFFFu));")
+  for val in ("true", "false"):
+    for name in groups[val]:
+      parts.append(f"    case AdjMode::{name}:")
+    parts.append(f"      return {val};")
+  parts.extend(["  }", "  return false;", "}"])
+  return "\n".join(parts)
 
 
 def gen_cpp() -> str:
@@ -117,6 +212,8 @@ def gen_cpp() -> str:
       "",
       _fmt_cpp_enum("AdjMode", ops.ADJ_MODES),
       _fmt_cpp_name_fn("adj_mode_name", "AdjMode", ops.ADJ_MODES),
+      "",
+      gen_cpp_ad(),
       "",
       "enum ForLaw : uint8_t {",
   ]
@@ -315,10 +412,7 @@ def gen_cpp() -> str:
 def _fmt_rs_mod(mod_name, items, ty="u16", with_count=True):
   lines = [f"pub mod {mod_name} {{"]
   for item in items:
-    if len(item) == 3:
-      idx, _, rust_name = item
-    else:
-      idx, rust_name = item
+    idx, rust_name = item[0], item[1] if len(item) == 2 else item[2]
     lines.append(f"    pub const {rust_name}: {ty} = {idx};")
   if with_count:
     lines.append(f"    pub const COUNT: {ty} = {len(items)};")
@@ -335,6 +429,49 @@ def _fmt_rs_bit(v):
       return "1 << 0"
     return f"1 << {shift}"
   return str(v)
+
+
+def _fmt_rs_sub_mod(mod_name, items):
+  """A sub-op module: the ids, COUNT, and the rule facts of SubOp as a
+  table with one commented row per op, which rustfmt leaves as it is."""
+  lines = _fmt_rs_mod(mod_name, items).splitlines()[:-1]
+  b = lambda v: "true" if v else "false"
+  lines += [
+      "",
+      "    /// Per op: has a pullback, the JIT computes the value with the",
+      "    /// runtime's callout, the JIT computes the pullback with the runtime's",
+      "    /// callout (SubOp.pullback, .value_via_runtime, .pullback_via_runtime).",
+      "    const RULES: [[bool; 3]; COUNT as usize] = [",
+  ]
+  rows = ["[" + ", ".join(b(v) for v in (o.pullback, o.value_via_runtime,
+                                          o.pullback_via_runtime)) + "],"
+          for o in items]
+  width = max(len(r) for r in rows)  # rustfmt aligns the comments
+  for o, row in zip(items, rows):
+    lines.append(f"        {row.ljust(width)} // {o.rust}")
+  lines += [
+      "    ];",
+      "",
+      "    const fn rule(sub: u16, k: usize) -> bool {",
+      "        (sub as usize) < RULES.len() && RULES[sub as usize][k]",
+      "    }",
+  ]
+  for k, (fn, doc) in enumerate((
+      ("has_pullback", "Whether the op has a pullback."),
+      ("value_via_runtime",
+       "Whether the JIT computes the value with the runtime's callout."),
+      ("pullback_via_runtime",
+       "Whether the JIT computes the pullback with the runtime's callout."),
+  )):
+    lines += [
+        "",
+        f"    /// {doc}",
+        f"    pub const fn {fn}(sub: u16) -> bool {{",
+        f"        rule(sub, {k})",
+        "    }",
+    ]
+  lines.append("}")
+  return "\n".join(lines)
 
 
 def gen_rust() -> str:
@@ -372,9 +509,9 @@ def gen_rust() -> str:
   parts.append("];")
   parts.append("")
 
-  parts.append(_fmt_rs_mod("un", ops.UNARY_OPS))
+  parts.append(_fmt_rs_sub_mod("un", ops.UNARY_OPS))
   parts.append("")
-  parts.append(_fmt_rs_mod("bin", ops.BINARY_OPS))
+  parts.append(_fmt_rs_sub_mod("bin", ops.BINARY_OPS))
   parts.append("")
   parts.append(_fmt_rs_mod("ternary", ops.TERNARY_OPS))
   parts.append("")
@@ -393,8 +530,8 @@ def gen_rust() -> str:
   parts.append(_fmt_rs_mod("special", ops.JIT_SPECIAL, ty="u32"))
   parts.append("")
 
-  unary_rust = {cpp: rs for _, cpp, rs in ops.UNARY_OPS}
-  binary_rust = {cpp: rs for _, cpp, rs in ops.BINARY_OPS}
+  unary_rust = {u.name: u.rust for u in ops.UNARY_OPS}
+  binary_rust = {b.name: b.rust for b in ops.BINARY_OPS}
   parts.extend([
       "pub mod block_callout {",
       "    use super::{bin, fns, op, un};",

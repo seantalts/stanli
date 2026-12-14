@@ -92,7 +92,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-rel/rust
-          key: cargo-target-v2-manylinux_2_28_x86_64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
+          key: cargo-target-v2-manylinux_2_28_x86_64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
           restore-keys: cargo-target-v2-manylinux_2_28_x86_64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
 
       - name: Refresh exact-hit prelinked JIT archive timestamp

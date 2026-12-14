@@ -1,9 +1,11 @@
-//! The numbers that this crate shares with the runtime, read from
-//! include/stanli_jit.h when the crate is built, so that the crate holds no
-//! copy of them. A name the header does not define, or a value this reader
-//! does not understand, fails the build.
+//! The numbers that this crate shares with the runtime, read from the
+//! runtime's runtime/include/stanli/stanli_jit.h when the crate is built, so
+//! that the crate holds no copy of them. A name the header does not define,
+//! or a value this reader does not understand, fails the build.
 
-const HEADER: &[u8] = include_bytes!("../include/stanli_jit.h");
+/// The C ABI header. The crate builds only inside the stanli tree
+/// (`publish = false`), so it reads the runtime's file and keeps no copy.
+pub(crate) const HEADER: &[u8] = include_bytes!("../../../runtime/include/stanli/stanli_jit.h");
 
 /// The value of `#define NAME VALUE` in the header. VALUE is a number,
 /// decimal or 0x hexadecimal with an optional `u`, or such numbers joined by

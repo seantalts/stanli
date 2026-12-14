@@ -236,12 +236,13 @@ stanli_jit_frame_offsets make_frame_offsets() {
 // The interpreter
 
 // The rows of STANLI_SCALAR_UNARY_LIST, by graph opcode: the same value and
-// pullback expressions the graph kernels and the register programs use.
+// pullback expressions the graph kernels and the register programs use
+// (UnaryRule, through table_value_of and table_pullback_of).
 double table_value(uint32_t opcode, double x) {
   switch (opcode) {
 #define STANLI_IR_TABLE_VALUE(code, name, VAL, DELTA, TOPOLOGY) \
   case code:                                                    \
-    return (VAL);
+    return table_value_of<code>(x);
     STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_VALUE)
 #undef STANLI_IR_TABLE_VALUE
     default:
@@ -271,8 +272,7 @@ void table_pullback(uint32_t opcode, double x, double y, double seed,
   switch (opcode) {
 #define STANLI_IR_TABLE_PULLBACK(code, name, VAL, DELTA, TOPOLOGY) \
   case code:                                                       \
-    if (unary_has_pullback(UnaryRule<code>::topology, x))          \
-      acc += UnaryRule<code>::delta(x, y, seed);                   \
+    table_pullback_of<code>(x, y, seed, acc);                      \
     return;
     STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_PULLBACK)
 #undef STANLI_IR_TABLE_PULLBACK
@@ -286,13 +286,13 @@ void table_pullback(uint32_t opcode, double x, double y, double seed,
 double special_value(uint32_t id, double a, double b, double c) {
   switch (id) {
     case STANLI_JIT_SPECIAL_LOG1M:
-      return stan::math::log1m(a);
+      return unary_value_of<UnaryOp::Log1m>(0, a);
     case STANLI_JIT_SPECIAL_LOG_SUM_EXP:
-      return stan::math::log_sum_exp(a, b);
+      return binary_value_of<BinaryOp::LogSumExp>(a, b);
     case STANLI_JIT_SPECIAL_LOG_DIFF_EXP:
-      return stan::math::log_diff_exp(a, b);
+      return binary_value_of<BinaryOp::LogDiffExp>(a, b);
     case STANLI_JIT_SPECIAL_MULTIPLY_LOG:
-      return stan::math::multiply_log(a, b);
+      return binary_value_of<BinaryOp::MultiplyLog>(a, b);
     case STANLI_JIT_SPECIAL_LOG_MIX:
       return stan::math::log_mix(a, b, c);
     default:
@@ -301,23 +301,22 @@ double special_value(uint32_t id, double a, double b, double c) {
   throw std::logic_error("StanLIR: bad special function");
 }
 
-// The partials of special_value, times t, into adj[0..2]. Each is the rule
-// in adjoint_rules.hpp.
+// The partials of special_value, times t, into adj[0..2]: the pullbacks of
+// stanlir_semantics.hpp, and log_mix's rule in adjoint_rules.hpp.
 void special_pullback(uint32_t id, double a, double b, double c, double y,
                       double t, double* adj) {
-  (void)y;
   switch (id) {
     case STANLI_JIT_SPECIAL_LOG1M:
-      adj[0] += t / (a - 1.0);
+      unary_pullback_of<UnaryOp::Log1m>(0, a, y, t, adj[0]);
       return;
     case STANLI_JIT_SPECIAL_LOG_SUM_EXP:
-      lse2_rule(t, a, b, adj[0], adj[1]);
+      binary_pullback_of<BinaryOp::LogSumExp>(0, a, b, y, t, adj[0], adj[1]);
       return;
     case STANLI_JIT_SPECIAL_LOG_DIFF_EXP:
-      log_diff_exp_rule(t, a, b, adj[0], adj[1]);
+      binary_pullback_of<BinaryOp::LogDiffExp>(0, a, b, y, t, adj[0], adj[1]);
       return;
     case STANLI_JIT_SPECIAL_MULTIPLY_LOG:
-      lmultiply_rule(t, a, b, adj[0], adj[1]);
+      binary_pullback_of<BinaryOp::MultiplyLog>(0, a, b, y, t, adj[0], adj[1]);
       return;
     case STANLI_JIT_SPECIAL_LOG_MIX:
       log_mix_rule(t, a, b, c, adj[0], adj[1], adj[2]);

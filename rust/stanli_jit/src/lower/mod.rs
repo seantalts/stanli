@@ -1520,16 +1520,10 @@ fn pure_op(o: &Op, native_round: bool) -> Option<bool> {
         op::UNARY => match o.sub {
             s if s >= un::COUNT => None,
             un::LOG1P if o.aux == LOG1P_CHECKED => None,
+            // Inline log1m throws for x > 1.
+            un::LOG1M => None,
             // Checked Stan Math / table runtime callouts that may throw.
-            un::INV_LOGIT
-            | un::LOGIT
-            | un::LOG1M
-            | un::IABS
-            | un::TABLE
-            | un::DIGAMMA
-            | un::LOG1P_EXP => None,
-            un::LOG1P if o.aux == LOG1P_CHECKED => None,
-            s if s >= un::COUNT => None,
+            s if un::value_via_runtime(s) => None,
             // Inline native ops.
             un::NEG | un::SQRT | un::SQUARE | un::FABS | un::INV | un::NOT | un::INEG => {
                 Some(false)

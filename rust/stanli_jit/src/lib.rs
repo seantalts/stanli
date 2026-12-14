@@ -1,8 +1,8 @@
 //! Cranelift code generator for post-AD StanLIR modules.
 //!
-//! The C ABI is `include/stanli_jit.h` (a byte-for-byte copy of the
-//! runtime's locked header) plus `include/stanli_jit_exec.h` (executable
-//! memory). `stanli_jit_compile` decodes an SLR1 buffer (`slr1.rs`), lowers
+//! The C ABI is the runtime's `runtime/include/stanli/stanli_jit.h`, which
+//! the crate reads in place (`header.rs`), plus `include/stanli_jit_exec.h`
+//! (executable memory). `stanli_jit_compile` decodes an SLR1 buffer (`slr1.rs`), lowers
 //! every present entry function (`lower.rs`) and returns position-independent
 //! machine code with no relocations. Every `extern "C"` function catches
 //! panics, so a Rust panic never unwinds into C or C++.

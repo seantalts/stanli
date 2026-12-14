@@ -11759,45 +11759,23 @@ bool calls_checked_math(const Op& op) {
 namespace {
 
 // An op whose pullback multiplies the adjoint by a partial that depends on
-// the operands' values, and so may be infinite or NaN. Additions,
-// subtractions, negation, rounding, comparisons and the ops that only move
-// elements pass the adjoint on unchanged (or drop it).
+// the operands' values, and so may be infinite or NaN: a scalar rule that
+// reads a primal value (unary_reads and so on, from tools/ir_schema/ops.py).
+// Additions, subtractions, negation, rounding, comparisons and the ops that
+// only move elements pass the adjoint on unchanged (or drop it).
 bool value_dependent_pullback(const Module& m, const Op& op) {
   switch (op.kind) {
+    // An opcode at or past Count_ is malformed; keep the conservative answer.
     case OpKind::Unary:
-      switch ((UnaryOp)op.sub) {
-        case UnaryOp::Neg:
-        case UnaryOp::Floor:
-        case UnaryOp::Ceil:
-        case UnaryOp::Trunc:
-        case UnaryOp::Round:
-        case UnaryOp::INeg:
-        case UnaryOp::Not:
-        case UnaryOp::IAbs:
-          return false;
-        default:
-          return true;
-      }
+      return op.sub >= static_cast<uint32_t>(UnaryOp::Count_) ||
+             unary_reads((UnaryOp)op.sub) != 0;
     case OpKind::Binary:
-      switch ((BinaryOp)op.sub) {
-        case BinaryOp::Add:
-        case BinaryOp::Sub:
-        case BinaryOp::IAdd:
-        case BinaryOp::ISub:
-        case BinaryOp::IMul:
-        case BinaryOp::IDiv:
-        case BinaryOp::IMod:
-        case BinaryOp::And:
-        case BinaryOp::Or:
-        case BinaryOp::TripCount:
-          return false;
-        default:
-          return true;
-      }
+      return op.sub >= static_cast<uint32_t>(BinaryOp::Count_) ||
+             binary_reads((BinaryOp)op.sub) != 0;
     case OpKind::Ternary:
-      return true;
+      return ternary_reads((TernaryOp)op.sub) != 0;
     case OpKind::Reduce:
-      return (ReduceOp)op.sub != ReduceOp::Sum;
+      return reduce_reads((ReduceOp)op.sub) != 0;
     case OpKind::CallKernel:
       return (KernelCall)op.sub == KernelCall::Forward &&
              m.sites[op.aux].backward != nullptr;
@@ -13276,6 +13254,12 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           break;
         case OpKind::Unary: {
           const ValueId out = m.out(uop, 0);
+          // An invalid opcode (Count_ or past it) falls through to +Inf.
+          if (uop.sub < static_cast<uint32_t>(UnaryOp::Count_) &&
+              !unary_has_pullback((UnaryOp)uop.sub)) {
+            contrib = 0.0;  // no adjoint reaches the operand
+            break;
+          }
           switch ((UnaryOp)uop.sub) {
             case UnaryOp::Neg:
             case UnaryOp::Fabs:
@@ -13285,15 +13269,6 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             case UnaryOp::Atan:
             case UnaryOp::InvLogit:
               contrib = bound_of(out, depth + 1);
-              break;
-            case UnaryOp::Floor:
-            case UnaryOp::Ceil:
-            case UnaryOp::Trunc:
-            case UnaryOp::Round:
-            case UnaryOp::Not:
-            case UnaryOp::INeg:
-            case UnaryOp::IAbs:
-              contrib = 0.0;
               break;
             default:
               contrib = kInf;

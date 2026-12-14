@@ -139,8 +139,11 @@ if(WIN32)
 endif()
 file(GLOB_RECURSE _stanli_jit_sources CONFIGURE_DEPENDS
      ${_stanli_jit_dir}/src/*.rs)
+# The crate reads the runtime's stanli_jit.h at build time (src/header.rs).
 file(GLOB _stanli_jit_headers CONFIGURE_DEPENDS
      ${_stanli_jit_dir}/include/*.h)
+list(APPEND _stanli_jit_headers
+     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include/stanli/stanli_jit.h)
 add_custom_command(
   OUTPUT ${_stanli_jit_final}
   COMMAND ${STANLI_CARGO} ${_stanli_jit_config} ${_stanli_jit_args}
@@ -172,7 +175,7 @@ else()
 endif()
 set_target_properties(stanli_jit PROPERTIES
   IMPORTED_LOCATION ${_stanli_jit_final}
-  INTERFACE_INCLUDE_DIRECTORIES ${_stanli_jit_dir}/include
+  INTERFACE_INCLUDE_DIRECTORIES "${_stanli_jit_dir}/include"
   INTERFACE_LINK_LIBRARIES "${_stanli_jit_native}")
 add_dependencies(stanli_jit stanli_jit_cargo)
 message(STATUS "STANLI_ENABLE_JIT: ON (${STANLI_CARGO})")

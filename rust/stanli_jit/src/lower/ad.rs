@@ -537,6 +537,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let d = self.b.ins().fadd(one, xv);
                 self.b.ins().fdiv(t, d)
             }
+            un::LOG1M => {
+                let one = self.fconst(1.0);
+                let d = self.b.ins().fsub(xv, one);
+                self.b.ins().fdiv(t, d)
+            }
             un::SIN => {
                 let cs = self.call_un(fns::COS, xv);
                 self.b.ins().fmul(t, cs)
@@ -592,25 +597,6 @@ impl<'a, 'b> Lower<'a, 'b> {
         })
     }
 
-    /// Whether the scalar UnaryRule calls the runtime's unary_pullback.
-    pub(super) fn unary_rule_via_runtime(op_: u16) -> bool {
-        matches!(
-            op_,
-            un::LGAMMA
-                | un::DIGAMMA
-                | un::LOG1P_EXP
-                | un::INV_LOGIT
-                | un::LOG1M
-                | un::TABLE
-                | un::INV
-                | un::EXPM1
-                | un::ERF
-                | un::ERFC
-                | un::ASIN
-                | un::ACOS
-        )
-    }
-
     pub(super) fn unary_rule(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
         if o.n_in < 4 {
             return bad(oi, o, "UnaryRule needs (dst, x, y, seed)");
@@ -628,17 +614,14 @@ impl<'a, 'b> Lower<'a, 'b> {
             return bad(oi, o, format!("unknown unary op {op_}"));
         }
         let op_ = op_ as u16;
-        match op_ {
-            un::FLOOR | un::CEIL | un::TRUNC | un::ROUND | un::INEG | un::NOT | un::IABS => {
-                return Ok(())
-            }
-            _ => {}
+        if !un::has_pullback(op_) {
+            return Ok(());
         }
         // The interpreter's unary_pullback for the rules that are Stan Math
-        // functions (digamma, logistic_slope, log1m's rule) or graph table
+        // functions (digamma, logistic_slope) or graph table
         // rows (Inv, Expm1, Erf, Erfc, Atan, Asin, Acos and Table), whose
         // arithmetic groups differently from the textbook form.
-        let via_runtime = Self::unary_rule_via_runtime(op_);
+        let via_runtime = un::pullback_via_runtime(op_);
         let n = self.len(seed);
         for v in [dst, x, y] {
             if self.len(v) < n {
@@ -777,6 +760,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 un::EXP
                 | un::LOG
                 | un::LOG1P
+                | un::LOG1M
                 | un::SIN
                 | un::COS
                 | un::TAN
@@ -792,6 +776,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                         xv
                     };
                     let v = l.unary_rule_term(op_, t, xv, yv).expect("listed above");
+                    // The interpreter overwrites a cell with 0.0 + term, so a
+                    // -0.0 term (t = 0 and x = 0 for log1m, for one) stores
+                    // +0.0. Storing the term as is would keep its sign.
+                    let v = if ow {
+                        let z = l.fconst(0.0);
+                        l.b.ins().fadd(z, v)
+                    } else {
+                        v
+                    };
                     l.put_adj(ow, c, i, v);
                 }
                 un::SQRT => {
@@ -867,24 +860,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         if bop >= bin::COUNT {
             return bad(oi, o, format!("unknown binary op {bop}"));
         }
-        let via_runtime = matches!(bop, bin::LOG_SUM_EXP | bin::LOG_DIFF_EXP | bin::LBETA);
-        if !via_runtime
-            && !matches!(
-                bop,
-                bin::ADD
-                    | bin::SUB
-                    | bin::MUL
-                    | bin::DIV
-                    | bin::POW
-                    | bin::MULTIPLY_LOG
-                    | bin::FMAX
-                    | bin::FMIN
-                    | bin::ATAN2
-                    | bin::HYPOT
-            )
-        {
+        if !bin::has_pullback(bop) {
             return Ok(()); // integer and logical ops have no pullback
         }
+        let via_runtime = bin::pullback_via_runtime(bop);
         let n = self.len(seed);
         self.bcast(oi, o, &[a, b], n)?;
         if self.len(y) < n {
