@@ -155,77 +155,11 @@ CORPUS_INTERPRETED = {}
 # reference records those nonfinite values and stanli reproduces them.
 NONFINITE_GRAD_OK = {}
 
-# Models whose gradient entries are held to ILL_CONDITIONED_GATE instead of
-# the clean gate, off the platforms whose recordings they match. lp and
-# write_array keep the clean gate. Every entry factors an
-# exponentiated-quadratic covariance that brms holds up with a 1e-12 jitter
-# on the diagonal, and the smallest Cholesky pivot at the evaluation points
-# is 3.7e-12 for i320_gp_expquad, 1.1e-12 for sw_gp and 1.8e-12 for
-# s2_gp_by_gr against a diagonal of 1, so the factorization is singular to
-# machine precision. Moving the GP covariates by one ulp on arm64 moves the
-# latent-GP gradients at point 2 by 1.9e-7 and 4.7e-8 relative. stanli
-# matches the arm64 recording to 4.4e-16 on arm64, and the Linux x86-64
-# recording within 10 ULP there.
-ILL_CONDITIONED = {
-    "i320_gp_expquad": "cholesky_decompose of a jittered exp-quad "
-                       "covariance whose smallest pivot is 3.7e-12",
-    "s2_gp_by_gr": "cholesky_decompose of five jittered exp-quad "
-                   "covariances whose smallest pivot is 1.8e-12",
-    "sw_gp": "cholesky_decompose of a jittered exp-quad covariance whose "
-             "smallest pivot is 1.1e-12",
-    "examplemodels_gp_fit_multi_output":
-        "cholesky_decompose of an exp-quad covariance of 101 points with a "
-        "1e-9 jitter, condition number 5.6e10 at point 0",
-}
-# About 4x the largest gradient deviation measured against the arm64
-# recording on another platform: 3.58e-7 for s2_gp_by_gr on macOS x86-64
-# (main run 44727913083), and 4.15e-7 for it before the CmdStan 2.40
-# refresh (tests/brms/README.md). The others: sw_gp 1.72e-7 on Linux
-# aarch64, i320_gp_expquad 1.03e-7 on Linux x86-64 before that platform
-# had its own recording.
-# The Linux x86-64 CmdStan recording is within 5.7e-11 of the arm64 one on
-# lp and 1.6e-16 on write_array for all three models.
-ILL_CONDITIONED_GATE = 1.5e-6
-# ILL_CONDITIONED models whose log density is held to its own gate as well,
-# because the likelihood reads the ill-conditioned factor. For
-# examplemodels_gp_fit_multi_output, 89 of the covariance's 101 eigenvalues
-# sit at the jitter. At point 0, against an 80-digit evaluation, the macOS
-# arm64 log density (stanli and CmdStan alike) is 7.3e-9 off and grad[1]
-# 6.6e-8 off; Linux x86-64 measured grad[1] 3.9e-7 from the arm64 recording.
-# Moving log(rho) by up to 2.4e-15 on arm64 moves the log density by up to
-# 1.1e-8 and the gradient by up to 6.2e-7 (point 1) from the recording; Stan
-# Math's true change over that step is below 1e-14. The lp gate is about 4x
-# the largest of these.
-ILL_CONDITIONED_LP_GATE = {"examplemodels_gp_fit_multi_output": 5e-8}
-
-@dataclasses.dataclass(frozen=True)
-class Mismatch:
-    """The lp/gradient value indices of a MISMATCH model that disagree with
-    CmdStan, why, and the smallest gate they get (see gate_for)."""
-    indices: tuple
-    reason: str
-    floor: float = 0.0
-
-
-# For each model with a point recorded MISMATCH, the values that disagree
-# with CmdStan. Only these values get the MISMATCH gate of gate_for; the
-# rest of the point keeps the clean gate.
-MISMATCH_OUTPUTS = {
-    # The floor is 4x the largest deviation measured on another platform,
-    # 8.2e-3 at point 2 on x86_64 (CI run 32637919029), because the
-    # amplification is not proportional to the deviation that arm64
-    # recorded (1.05e-3 at that point).
-    "kronecker_gp": Mismatch(
-        (1, 2), "the two gradient entries that flow through eigenvectors_sym "
-                "of a covariance with eigenvalue gaps down to 6.5e-17",
-        floor=4.0 * 8.2e-3),
-    "stanguide_ode_adjoint": Mismatch(
-        (1, 2, 5), "the gradient entries of y0 and theta come from the "
-                   "adjoint ODE solve at the guide's tolerances of 1e-6; "
-                   "solved at 1e-11 the two engines agree to 1e-10, and "
-                   "at 1e-6 both are up to 4.4e-5 from that solution "
-                   "(NOTES in tools/corpus.py)"),
-}
+# Model-specific ill-conditioning and MISMATCH exceptions are declared once in
+# tools/numerical_gates.py and re-exported here for callers and tests.
+from numerical_gates import (ILL_CONDITIONED, ILL_CONDITIONED_GATE,
+                             ILL_CONDITIONED_LP_GATE, MISMATCH_OUTPUTS,
+                             Mismatch)
 
 
 @dataclasses.dataclass(frozen=True)

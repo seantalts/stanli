@@ -2,13 +2,14 @@
 
 Every cell comes from what the corpus replay reads: the recorded CmdStan
 references, the true values in tests/ulp_ledger.json and the limits in
-tools/verify_refs.py.
+tools/numerical_gates.py.
 Nothing here runs a model, so tools/gen_docs.py can check the tables without
 a build or a posteriordb checkout.
 """
 import collections
 import json
 
+import numerical_gates as ng
 import verify_refs as v
 from corpus_inventory import COLLECTIONS, local_cases
 
@@ -91,13 +92,13 @@ def _note(model, ref):
         notes.append("CmdStan rejects point "
                      + " and ".join(map(str, rejected))
                      + ", and stanli must too")
-    if model in v.ILL_CONDITIONED:
-        lp_gate = v.ILL_CONDITIONED_LP_GATE.get(model)
+    if model in ng.ILL_CONDITIONED:
+        lp_gate = ng.ILL_CONDITIONED_LP_GATE.get(model)
         notes.append("ill-conditioned, so the 1e-9 limit is "
-                     f"{_sci(v.ILL_CONDITIONED_GATE)} for the gradient"
+                     f"{_sci(ng.ILL_CONDITIONED_GATE)} for the gradient"
                      + (f" and {_sci(lp_gate)} for lp" if lp_gate else ""))
-    if model in v.MISMATCH_OUTPUTS:
-        indices = v.MISMATCH_OUTPUTS[model].indices
+    if model in ng.MISMATCH_OUTPUTS:
+        indices = ng.MISMATCH_OUTPUTS[model].indices
         notes.append("known mismatch in "
                      + ", ".join(f"grad[{i}]" for i in indices)
                      + ", which have their own relative limit")
@@ -237,7 +238,6 @@ def stats():
         **accuracy_stats(rows),
         "testing_accuracy_date": recorded["date"],
         "testing_accuracy_source": f"`{recorded['stanli_source'][:8]}`",
-        "testing_floored_models": str(len(set(v.ILL_CONDITIONED)
-                                          | set(v.MISMATCH_OUTPUTS))),
+        "testing_floored_models": str(len(ng.floored_models())),
         "testing_brms_models": str(len(v.BRMS_FIXTURES & set(refs))),
     }
