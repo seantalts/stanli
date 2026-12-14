@@ -1548,8 +1548,10 @@ class Reroller {
     ++vector_ops_;
     if (w > 1) {
       KernelSite r;
-      if (!bind_kernel_site(OP_SUM_ROWS, 0, {total}, (int64_t)n, {(int32_t)w},
-                            nullptr, &r))
+      if (!bind_kernel_site(
+              OP_REDUCE_ROWS, (uint8_t)ReduceOp::Sum, {total}, (int64_t)n,
+              {(int32_t)w, (int32_t)SumGrouping::InOrder, 0, (int32_t)w, 1},
+              nullptr, &r))
         return Lanes{};
       // Activity analysis prunes the pullback where nothing needs it;
       // kStaticVar, the MIR's type, is not set on every active value.

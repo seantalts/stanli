@@ -2,6 +2,7 @@
 // stan-math REV overloads' forward Eigen expressions and their backward
 // accumulation shapes (see constrain.cpp for why: packet math vs libm).
 // Shape dispatch is runtime: len==1 broadcasts.
+#include <stanli/adjoint_rules.hpp>
 #include <stanli/builtin_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/stanlir.hpp>
@@ -92,13 +93,9 @@ void add_bwd_vector(KernelCtx& ctx) {
     if (!ctx.in_adj[k].data) continue;
     if (scal(ctx, k)) {
       if (ow) ctx.in_adj[k].data[0] = 0.0;
-      if (ctx.out.len == 1) {
-        ctx.in_adj[k].data[0] += ctx.out_adj;
-      } else {
-        const double* __restrict dout = ctx.out_adj_vec.data;
-        add_sum(ctx.in_adj[k].data[0], ctx.out.len,
-                [dout](int64_t i) { return dout[i]; });
-      }
+      const double* __restrict dout = ctx.out_adj_vec.data;
+      add_sum(ctx.in_adj[k].data[0], ctx.out.len,
+              [dout](int64_t i) { return dout[i]; });
     } else if (ow) {
       dx_a(ctx, k) = dout_a(ctx);
     } else {
@@ -139,13 +136,9 @@ void sub_bwd_vector(KernelCtx& ctx) {
   if (ctx.in_adj[0].data) {
     if (scal(ctx, 0)) {
       if (ow) ctx.in_adj[0].data[0] = 0.0;
-      if (ctx.out.len == 1) {
-        ctx.in_adj[0].data[0] += ctx.out_adj;
-      } else {
-        const double* __restrict dout = ctx.out_adj_vec.data;
-        add_sum(ctx.in_adj[0].data[0], ctx.out.len,
-                [dout](int64_t i) { return dout[i]; });
-      }
+      const double* __restrict dout = ctx.out_adj_vec.data;
+      add_sum(ctx.in_adj[0].data[0], ctx.out.len,
+              [dout](int64_t i) { return dout[i]; });
     } else if (ow) {
       dx_a(ctx, 0) = dout_a(ctx);
     } else {
@@ -155,48 +148,14 @@ void sub_bwd_vector(KernelCtx& ctx) {
   if (ctx.in_adj[1].data) {
     if (scal(ctx, 1)) {
       if (ow) ctx.in_adj[1].data[0] = 0.0;
-      if (ctx.out.len == 1) {
-        ctx.in_adj[1].data[0] -= ctx.out_adj;
-      } else {
-        const double* __restrict dout = ctx.out_adj_vec.data;
-        add_sum(ctx.in_adj[1].data[0], ctx.out.len,
-                [dout](int64_t i) { return -dout[i]; });
-      }
+      const double* __restrict dout = ctx.out_adj_vec.data;
+      add_sum(ctx.in_adj[1].data[0], ctx.out.len,
+              [dout](int64_t i) { return -dout[i]; });
     } else if (ow) {
       dx_a(ctx, 1) = -dout_a(ctx);
     } else {
       dx_a(ctx, 1) -= dout_a(ctx);
     }
-  }
-}
-
-// fma(a, b, c) elementwise with scalar broadcast on any argument, FUSED
-// (std::fma, one rounding) -- the arithmetic stanc3's --O1 partial
-// evaluator asks for and what CmdStan computes for an explicit fma().
-void fma_fwd(KernelCtx& ctx) {
-  const auto v = [&](int k, int64_t i) {
-    return ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i];
-  };
-  for (int64_t i = 0; i < ctx.out.len; ++i)
-    ctx.out.data[i] = std::fma(v(0, i), v(1, i), v(2, i));
-}
-void fma_bwd(KernelCtx& ctx) {
-  const auto v = [&](int k, int64_t i) {
-    return ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i];
-  };
-  const auto adj = [&](int64_t i) {
-    return ctx.out.len == 1 ? ctx.out_adj : ctx.out_adj_vec.data[i];
-  };
-  for (int k = 0; k < 3; ++k) {
-    if (!ctx.in_adj[k].data) continue;
-    const auto term = [&](int64_t i) {
-      return k == 2 ? adj(i) : adj(i) * v(1 - k, i);
-    };
-    if (ctx.in[k].len == 1 && ctx.out.len > 1)
-      add_sum(ctx.in_adj[k].data[0], ctx.out.len, term);
-    else
-      for (int64_t i = 0; i < ctx.out.len; ++i)
-        ctx.in_adj[k].data[i] += term(i);
   }
 }
 
@@ -269,13 +228,6 @@ void mul_bwd_vector(KernelCtx& ctx) {
 }
 
 void div_fwd(KernelCtx& ctx) {
-  if ((ctx.variant & kDivMatrixScalar) &&
-      (ctx.variant & (kDivMatrixActive | kDivScalarActive))) {
-    const double inv = 1.0 / ctx.in[1].data[0];
-    for (int64_t i = 0; i < ctx.out.len; ++i)
-      ctx.out.data[i] = inv * ctx.in[0].data[i];
-    return;
-  }
   if (scal(ctx, 0) && scal(ctx, 1))
     ctx.out.data[0] = ctx.in[0].data[0] / ctx.in[1].data[0];
   else if (scal(ctx, 1))
@@ -285,97 +237,60 @@ void div_fwd(KernelCtx& ctx) {
   else
     out_a(ctx) = in_a(ctx, 0) / in_a(ctx, 1);  // elt_divide
 }
+static inline double div_bwd_db(double a, double b, double u) {
+  constexpr double kMinNormal = std::numeric_limits<double>::min();
+  const double b2 = b * b;
+  const double ua = u * a;
+  if (std::fabs(b2) >= kMinNormal && std::isfinite(b2) &&
+      (a == 0.0 || u == 0.0 ||
+       (std::fabs(ua) >= kMinNormal && std::isfinite(ua)))) {
+    return -ua / b2;
+  }
+  if (std::isfinite(a) && std::isfinite(b) && std::isfinite(u) && a != 0.0 &&
+      b != 0.0 && u != 0.0) {
+    int ea = 0, eb = 0, eu = 0;
+    const double ma = std::frexp(a, &ea);
+    const double mb = std::frexp(b, &eb);
+    const double mu = std::frexp(u, &eu);
+    return std::ldexp(-(mu * ma) / (mb * mb), eu + ea - 2 * eb);
+  }
+  if (std::isinf(u) && std::isfinite(a) && std::isfinite(b) && a != 0.0 &&
+      b != 0.0) {
+    return -(u * std::copysign(1.0, a));
+  }
+  if ((a == 0.0 || u == 0.0) && std::isfinite(a) && std::isfinite(u) &&
+      std::isfinite(b) && b != 0.0) {
+    return -(u * a);
+  }
+  if (std::isinf(b) && std::isfinite(a) && std::isfinite(u)) {
+    return -(std::copysign(1.0, u) * std::copysign(1.0, a)) /
+           std::numeric_limits<double>::infinity();
+  }
+  return -(u * (a / b)) / b;
+}
+
 void div_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data && !ctx.in_adj[1].data) return;
   const bool s0 = scal(ctx, 0), s1 = scal(ctx, 1);
-  if (ctx.variant & kDivMatrixScalar) {
-    const double inv = 1.0 / ctx.in[1].data[0];
-    double scalar_partial = 0.0;
-    for (int64_t i = 0; i < ctx.out.len; ++i) {
-      const double seed =
-          ctx.out.len == 1 ? ctx.out_adj : ctx.out_adj_vec.data[i];
-      const double scaled_seed = inv * seed;
-      if (ctx.in_adj[0].data) ctx.in_adj[0].data[i] += scaled_seed;
-      if (ctx.in_adj[1].data) {
-        if (ctx.variant & kDivMatrixActive)
-          scalar_partial += scaled_seed * ctx.out.data[i];
-        else
-          scalar_partial += seed * ctx.out.data[i];
-      }
-    }
-    if (ctx.in_adj[1].data)
-      ctx.in_adj[1].data[0] -= (ctx.variant & kDivMatrixActive)
-                                   ? scalar_partial
-                                   : inv * scalar_partial;
+  const double* dout = ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  if (!ctx.in_adj[1].data) {
+    for (int64_t i = 0; i < ctx.out.len; ++i)
+      ctx.in_adj[0].data[s0 ? 0 : i] += dout[i] / ctx.in[1].data[s1 ? 0 : i];
     return;
   }
-  if (ctx.out.len == 1) {
-    const double b = ctx.in[1].data[0];
-    if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += ctx.out_adj / b;
-    if (ctx.in_adj[1].data) {
-      const double a = ctx.in[0].data[0];
-      const double b2 = b * b;
-      ctx.in_adj[1].data[0] -= (std::isfinite(b2) && b2 != 0.0)
-                                   ? ctx.out_adj * a / b2
-                                   : (ctx.out_adj / b) * ctx.out.data[0];
-    }
-    return;
-  }
-  if (ctx.variant & kDivScalarLanes) {
-    for (int64_t i = ctx.out.len; i-- > 0;) {
-      const int64_t ai = s0 ? 0 : i, bi = s1 ? 0 : i;
-      const double b = ctx.in[1].data[bi];
-      const double seed = ctx.out_adj_vec.data[i];
-      if (ctx.in_adj[0].data) ctx.in_adj[0].data[ai] += seed / b;
-      if (ctx.in_adj[1].data) {
-        const double a = ctx.in[0].data[ai];
-        const double b2 = b * b;
-        ctx.in_adj[1].data[bi] -= (std::isfinite(b2) && b2 != 0.0)
-                                      ? seed * a / b2
-                                      : (seed / b) * ctx.out.data[i];
-      }
-    }
-    return;
-  }
-  if (!s0 && !s1) {
-    if (!ctx.in_adj[1].data) {
-      for (int64_t i = 0; i < ctx.out.len; ++i)
-        ctx.in_adj[0].data[i] += ctx.out_adj_vec.data[i] / ctx.in[1].data[i];
-      return;
-    }
-    for (int64_t i = 0; i < ctx.out.len; ++i) {
-      double da, db;
-      div_partials(ctx.out_adj_vec.data[i], ctx.in[1].data[i], ctx.out.data[i],
-                   &da, &db);
-      if (ctx.in_adj[0].data) ctx.in_adj[0].data[i] += da;
-      ctx.in_adj[1].data[i] += db;
-    }
-    return;
-  }
-  CMapA out_v(ctx.out.data, ctx.out.len);
-  if (ctx.in_adj[0].data) {
-    if (s0) {
-      for (int64_t i = 0; i < ctx.out.len; ++i)
-        ctx.in_adj[0].data[0] += ctx.out_adj_vec.data[i] / ctx.in[1].data[i];
-    } else {
-      dx_a(ctx, 0) += dout_a(ctx) / ctx.in[1].data[0];
-    }
-  }
-  if (ctx.in_adj[1].data) {
-    if (s1) {
-      for (int64_t i = 0; i < ctx.out.len; ++i)
-        ctx.in_adj[1].data[0] +=
-            -ctx.out_adj_vec.data[i] * ctx.out.data[i] / ctx.in[1].data[0];
-    } else {
-      dx_a(ctx, 1) += -dout_a(ctx) * out_v / in_a(ctx, 1);
-    }
+  for (int64_t i = 0; i < ctx.out.len; ++i) {
+    const int64_t ai = s0 ? 0 : i, bi = s1 ? 0 : i;
+    const double a = ctx.in[0].data[ai];
+    const double b = ctx.in[1].data[bi];
+    const double u = dout[i];
+    if (ctx.in_adj[0].data) ctx.in_adj[0].data[ai] += u / b;
+    ctx.in_adj[1].data[bi] += div_bwd_db(a, b, u);
   }
 }
 
 // Scalar libm per element, like the transcendental unaries: stan-math's
 // vectorized pow applies its scalar op elementwise, so packet math would
-// break bitwise parity. Partials keep the scalar grouping (b*v/a and
-// log(a)*v), which is what the ss case has always matched.
+// break bitwise parity. Partials route through adjoint_rules.hpp::pow_rule.
 void pow_fwd(KernelCtx& ctx) {
   const bool s0 = scal(ctx, 0), s1 = scal(ctx, 1);
   for (int64_t i = 0; i < ctx.out.len; ++i)
@@ -383,38 +298,26 @@ void pow_fwd(KernelCtx& ctx) {
         std::pow(ctx.in[0].data[s0 ? 0 : i], ctx.in[1].data[s1 ? 0 : i]);
 }
 void pow_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data && !ctx.in_adj[1].data) return;
   const bool s0 = scal(ctx, 0), s1 = scal(ctx, 1);
-  if (ctx.out.len == 1) {
-    const double a = ctx.in[0].data[0], b = ctx.in[1].data[0];
-    const double v = ctx.out.data[0];
-    if (a == 0.0) {
-      if (ctx.in_adj[0].data)
-        ctx.in_adj[0].data[0] +=
-            pow_zero_base_partial(ctx.variant, ctx.out_adj, a, b);
-      return;
-    }
-    const double scaled_value = ctx.out_adj * v;
-    if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += scaled_value * b / a;
-    if (ctx.in_adj[1].data) ctx.in_adj[1].data[0] += scaled_value * std::log(a);
-    return;
-  }
+  const double* dout = ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
   for (int64_t i = 0; i < ctx.out.len; ++i) {
-    const double a = ctx.in[0].data[s0 ? 0 : i];
-    const double b = ctx.in[1].data[s1 ? 0 : i];
-    const double v = ctx.out.data[i];
-    const double dout = ctx.out_adj_vec.data[i];
-    if (a == 0.0) {
-      if (ctx.in_adj[0].data)
-        ctx.in_adj[0].data[s0 ? 0 : i] +=
-            pow_zero_base_partial(ctx.variant, dout, a, b);
-      continue;
-    }
-    const double scaled_value = dout * v;
-    if (ctx.in_adj[0].data)
-      ctx.in_adj[0].data[s0 ? 0 : i] += scaled_value * b / a;
-    if (ctx.in_adj[1].data)
-      ctx.in_adj[1].data[s1 ? 0 : i] += scaled_value * std::log(a);
+    double sink0 = 0.0, sink1 = 0.0;
+    double& adj_a = ctx.in_adj[0].data ? ctx.in_adj[0].data[s0 ? 0 : i] : sink0;
+    double& adj_b = ctx.in_adj[1].data ? ctx.in_adj[1].data[s1 ? 0 : i] : sink1;
+    pow_rule(ctx.variant, dout[i], ctx.in[0].data[s0 ? 0 : i],
+             ctx.in[1].data[s1 ? 0 : i], ctx.out.data[i], adj_a, adj_b);
   }
+}
+
+static inline double pow_int_pos(double base, int e) {
+  double res = 1.0;
+  while (e > 0) {
+    if (e & 1) res *= base;
+    e >>= 1;
+    if (e > 0) base *= base;
+  }
+  return res;
 }
 
 void pow_int_fwd(KernelCtx& ctx) {
@@ -422,42 +325,12 @@ void pow_int_fwd(KernelCtx& ctx) {
   const double* a = ctx.in[0].data;
   double* out = ctx.out.data;
   const int* exps = ctx.idata;
-  if ((ctx.variant & 1) != 0) {
-    const int e0 = exps[0];
-    for (int64_t i = 0; i < n; ++i) {
-      int e = e0;
-      double base = a[i];
-      double res = 1.0;
-      while (e > 0) {
-        if (e & 1) res *= base;
-        e >>= 1;
-        if (e > 0) base *= base;
-      }
-      out[i] = res;
-    }
-    return;
-  }
-  for (int64_t i = 0; i < n; ++i) {
-    int e = exps[i];
-    double base = a[i];
-    double res = 1.0;
-    while (e > 0) {
-      if (e & 1) res *= base;
-      e >>= 1;
-      if (e > 0) base *= base;
-    }
-    out[i] = res;
-  }
+  const bool scalar_e = (ctx.variant & 1) != 0;
+  for (int64_t i = 0; i < n; ++i)
+    out[i] = pow_int_pos(a[i], scalar_e ? exps[0] : exps[i]);
 }
 static inline double pow_int_scaled_deriv(double dout, double a, int e0) {
-  int e = e0 - 1;
-  double base = a;
-  double p = 1.0;
-  while (e > 0) {
-    if (e & 1) p *= base;
-    e >>= 1;
-    if (e > 0) base *= base;
-  }
+  const double p = pow_int_pos(a, e0 - 1);
   const double scaled = dout * static_cast<double>(e0);
   const double fast = scaled * p;
   constexpr double kMinNormal = std::numeric_limits<double>::min();
@@ -475,14 +348,7 @@ static inline double pow_int_scaled_deriv(double dout, double a, int e0) {
   int ed = 0;
   const double ma = std::frexp(a, &ea);
   const double md = std::frexp(dout, &ed);
-  e = e0 - 1;
-  base = ma;
-  double mp = 1.0;
-  while (e > 0) {
-    if (e & 1) mp *= base;
-    e >>= 1;
-    if (e > 0) base *= base;
-  }
+  const double mp = pow_int_pos(ma, e0 - 1);
   const double m_res = (md * static_cast<double>(e0)) * mp;
   return std::ldexp(m_res, ed + (e0 - 1) * ea);
 }
@@ -988,6 +854,9 @@ int64_t dispersion_scratch(const Op& op, const Slot* slots) {
       const double x = ctx.in[0].data[i];                                    \
       const double y = ctx.out.data[i];                                      \
       const double seed = dout[i];                                           \
+      (void)x;                                                               \
+      (void)y;                                                               \
+      (void)seed;                                                            \
       if (unary_has_pullback(TOPOLOGY, x)) ctx.in_adj[0].data[i] += (DELTA); \
     }                                                                        \
   }
@@ -1006,7 +875,6 @@ void register_eltwise_kernels() {
   register_kernel(
       OP_SUB, Kernel{sub_fwd, sub_bwd, nullptr, nullptr, backward_reads_none});
   register_kernel(OP_MUL, Kernel{mul_fwd, mul_bwd, nullptr});
-  register_kernel(OP_FMA, Kernel{fma_fwd, fma_bwd, nullptr});
   register_kernel(OP_DIV, Kernel{div_fwd, div_bwd, nullptr});
   register_kernel(OP_POW, Kernel{pow_fwd, pow_bwd, nullptr});
   register_kernel(OP_POW_INT, Kernel{pow_int_fwd, pow_int_bwd, nullptr, nullptr,

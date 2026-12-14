@@ -52,35 +52,6 @@ void lse_bwd(KernelCtx& ctx) {
       ctx.out_adj * Eigen::Map<const Eigen::ArrayXd>(ctx.scratch, n);
 }
 
-// ---- log_sum_exp over packed rows -----------------------------------------
-// One flat row-major input, idata[0] = row width K, and one scalar output per
-// row. Each row takes the exact scalar OP_LOG_SUM_EXP path above. Reduction is
-// deliberately a separate op: this kernel maps rows and does not choose how
-// the caller groups their target terms.
-void lse_rows_fwd(KernelCtx& ctx) {
-  assert(ctx.n_idata == 1);
-  const int64_t K = ctx.idata[0];
-  assert(K > 0 && ctx.in[0].len == ctx.out.len * K);
-  for (int64_t r = 0; r < ctx.out.len; ++r) {
-    const int64_t off = r * K;
-    ctx.out.data[r] =
-        lse_fwd_partials(ctx.in[0].data + off, K, ctx.scratch + off);
-  }
-}
-
-void lse_rows_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  assert(ctx.n_idata == 1);
-  const int64_t K = ctx.idata[0];
-  assert(K > 0 && ctx.in[0].len == ctx.out.len * K);
-  for (int64_t r = 0; r < ctx.out.len; ++r) {
-    const int64_t off = r * K;
-    const double scale = ctx.out_adj_vec.data[r];
-    Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[0].data + off, K) +=
-        scale * Eigen::Map<const Eigen::ArrayXd>(ctx.scratch + off, K);
-  }
-}
-
 // ---- a StanLIR reduction over rows ---------------------------------------
 // variant = the ReduceOp; idata = {K, law, aux, row_stride, col_stride}:
 // out.len rows of K elements, element k of row r at r * row_stride +
@@ -165,6 +136,14 @@ void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
 
 void rows_bwd(const RowsOf w, const double* in, const double* out,
               const double* out_adj, double* in_adj, int64_t lo, int64_t hi) {
+  if (w.op == ir::ReduceOp::Sum) {
+    for (int64_t r = lo; r < hi; ++r) {
+      const double scale = out_adj[r];
+      double* row = in_adj + r * w.rs;
+      for (int64_t k = 0; k < w.K; ++k) row[k * w.cs] += scale;
+    }
+    return;
+  }
   if (w.cs == 1) {
     for (int64_t r = lo; r < hi; ++r)
       ir::reduce_row_pullback(w.op, in + r * w.rs, w.K, out[r], out_adj[r],
@@ -207,120 +186,39 @@ void reduce_rows_bwd(KernelCtx& ctx) {
   });
 }
 
-// ---- plain sum over packed rows -------------------------------------------
-// The same packing, without the exponential: idata[0] = row width K, one
-// output per row. Each row is summed as an in-order OP_SUM_VEC sums it, so a
-// row is bit-identical to the OP_SUM_VEC a fused lane replaces.
-void sum_rows_fwd(KernelCtx& ctx) {
-  assert(ctx.n_idata == 1);
-  const int64_t K = ctx.idata[0];
-  assert(K > 0 && ctx.in[0].len == ctx.out.len * K);
-  for (int64_t r = 0; r < ctx.out.len; ++r)
-    ctx.out.data[r] =
-        sum_grouped(ctx.in[0].data + r * K, K, SumGrouping::InOrder, 0);
-}
-
-void sum_rows_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  assert(ctx.n_idata == 1);
-  const int64_t K = ctx.idata[0];
-  assert(K > 0 && ctx.in[0].len == ctx.out.len * K);
-  for (int64_t r = 0; r < ctx.out.len; ++r) {
-    double* row = ctx.in_adj[0].data + r * K;
-    const double scale = ctx.out_adj_vec.data[r];
-    for (int64_t k = 0; k < K; ++k) row[k] += scale;
-  }
-}
-
-// ---- log_sum_exp(a, b) / log_mix(theta, a, b) -----------------------------
+// ---- log_sum_exp(a, b) / log_diff_exp(a, b) --------------------------------
 // Shape dispatch matches the elementwise binaries: each argument is len 1
-// (broadcast) or len N, out is len N, out[n] applies the scalar stan-math
-// function to element n. N == 1 is exactly the old scalar kernel; the len-N
-// form is the vectorized body of a per-observation mixture loop.
-//
-// Scratch is NArgs partials per element, [n * NArgs + k]. `f` writes that
-// element's partials and returns its value.
-template <int NArgs>
-int64_t mix_scratch(const Op& op, const Slot* slots) {
-  return NArgs * slots[op.out].len;
-}
-
-template <int NArgs, typename F>
-void mix_fwd(KernelCtx& ctx, F&& f) {
+// (broadcast) or len N, out is len N. Delegates forward and pullback to
+// ir::special_value / ir::special_pullback. Backward sweeps descending i so
+// broadcast-scalar accumulation matches an unrolled loop's reverse sweep.
+template <uint32_t SpecialId>
+void special_binary_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.out.len;
-  for (int64_t i = 0; i < n; ++i) {
-    double a[NArgs];
-    for (int k = 0; k < NArgs; ++k)
-      a[k] = ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i];
-    ctx.out.data[i] = f(a, ctx.scratch + i * NArgs);
-  }
+  const bool s0 = ctx.in[0].len == 1, s1 = ctx.in[1].len == 1;
+  for (int64_t i = 0; i < n; ++i)
+    ctx.out.data[i] = ir::special_value(SpecialId, ctx.in[0].data[s0 ? 0 : i],
+                                        ctx.in[1].data[s1 ? 0 : i], 0.0);
 }
 
-template <int NArgs>
-void mix_bwd(KernelCtx& ctx) {
+template <uint32_t SpecialId>
+void special_binary_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data && !ctx.in_adj[1].data) return;
   const int64_t n = ctx.out.len;
-  for (int k = 0; k < NArgs; ++k) {
-    if (!ctx.in_adj[k].data) continue;
-    if (ctx.in_adj[k].len == 1 && n > 1) {
-      // Broadcast argument: every element contributes. Accumulate with i
-      // descending -- the order N scalar ops would add to this adjoint in
-      // the executor's reverse sweep -- so the fused op is bit-identical
-      // to the loop it replaces.
-      double acc = 0;
-      for (int64_t i = n; i-- > 0;)
-        acc += ctx.out_adj_vec.data[i] * ctx.scratch[i * NArgs + k];
-      ctx.in_adj[k].data[0] += acc;
-    } else {
-      for (int64_t i = 0; i < n; ++i)
-        ctx.in_adj[k].data[i] +=
-            ctx.out_adj_vec.data[i] * ctx.scratch[i * NArgs + k];
-    }
+  const bool s0 = ctx.in[0].len == 1, s1 = ctx.in[1].len == 1;
+  const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  for (int64_t i = n; i-- > 0;) {
+    double* p0 = ctx.in_adj[0].data
+                     ? ctx.in_adj[0].data + (ctx.in_adj[0].len == 1 ? 0 : i)
+                     : nullptr;
+    double* p1 = ctx.in_adj[1].data
+                     ? ctx.in_adj[1].data + (ctx.in_adj[1].len == 1 ? 0 : i)
+                     : nullptr;
+    double adj[3] = {0.0, 0.0, 0.0};
+    ir::special_pullback(SpecialId, ctx.in[0].data[s0 ? 0 : i],
+                         ctx.in[1].data[s1 ? 0 : i], 0.0, 0.0, dout[i], adj);
+    if (p0) *p0 += adj[0];
+    if (p1) *p1 += adj[1];
   }
-}
-
-void lse2_fwd(KernelCtx& ctx) {
-  mix_fwd<2>(ctx, [](const double* a, double* p) {
-    p[0] = stan::math::inv_logit(a[0] - a[1]);
-    p[1] = stan::math::inv_logit(a[1] - a[0]);
-    return stan::math::log_sum_exp(a[0], a[1]);
-  });
-}
-
-// log_diff_exp(a, b) = log(exp(a) - exp(b)). Truncation is what wants
-// it: stanc3 lowers `y ~ foo(...) T[l, u]` into the density minus
-// log_diff_exp(foo_lcdf(u|...), foo_lcdf(l|...)).
-void log_diff_exp_fwd(KernelCtx& ctx) {
-  mix_fwd<2>(ctx, [](const double* a, double* p) {
-    p[0] = -1.0 / stan::math::expm1(a[1] - a[0]);
-    p[1] = -1.0 / stan::math::expm1(a[0] - a[1]);
-    return stan::math::log_diff_exp(a[0], a[1]);
-  });
-}
-
-void log_mix_fwd(KernelCtx& ctx) {
-  mix_fwd<3>(ctx, [](const double* a, double* p) {
-    const double value = stan::math::log_mix(a[0], a[1], a[2]);
-    double theta = a[0];
-    double one_m_exp_lam2_m_lam1 = 0.0;
-    double one_m_t_prod_exp_lam2_m_lam1 = 0.0;
-    double one_d = 0.0;
-    if (a[1] > a[2]) {
-      stan::math::log_mix_partial_helper(theta, a[1], a[2],
-                                         one_m_exp_lam2_m_lam1,
-                                         one_m_t_prod_exp_lam2_m_lam1, one_d);
-    } else {
-      stan::math::log_mix_partial_helper(1.0 - theta, a[2], a[1],
-                                         one_m_exp_lam2_m_lam1,
-                                         one_m_t_prod_exp_lam2_m_lam1, one_d);
-      one_m_exp_lam2_m_lam1 = -one_m_exp_lam2_m_lam1;
-      theta = one_m_t_prod_exp_lam2_m_lam1;
-      one_m_t_prod_exp_lam2_m_lam1 = 1.0 - a[0];
-    }
-    p[0] = one_m_exp_lam2_m_lam1 * one_d;
-    p[1] = theta * one_d;
-    p[2] = one_m_t_prod_exp_lam2_m_lam1 * one_d;
-    return value;
-  });
 }
 
 // ---- StanLIR specials on containers -----------------------------------------
@@ -456,16 +354,17 @@ void register_mixture_kernels() {
   register_kernel(OP_SPECIAL_ELEMENTWISE,
                   Kernel{special_ew_fwd, special_ew_bwd, nullptr});
   register_kernel(OP_LOG_SUM_EXP, Kernel{lse_fwd, lse_bwd, lse_scratch});
-  register_kernel(OP_LOG_SUM_EXP_ROWS,
-                  Kernel{lse_rows_fwd, lse_rows_bwd, lse_scratch});
-  register_kernel(OP_SUM_ROWS, Kernel{sum_rows_fwd, sum_rows_bwd, nullptr});
   Kernel reduce_rows{reduce_rows_fwd, reduce_rows_bwd, nullptr};
   reduce_rows.row_cost = reduce_rows_cost;
   register_kernel(OP_REDUCE_ROWS, reduce_rows);
-  register_kernel(OP_LSE2, Kernel{lse2_fwd, mix_bwd<2>, mix_scratch<2>});
-  register_kernel(OP_LOG_DIFF_EXP,
-                  Kernel{log_diff_exp_fwd, mix_bwd<2>, mix_scratch<2>});
-  register_kernel(OP_LOG_MIX, Kernel{log_mix_fwd, mix_bwd<3>, mix_scratch<3>});
+  register_kernel(
+      OP_LSE2,
+      Kernel{special_binary_fwd<STANLI_JIT_SPECIAL_LOG_SUM_EXP>,
+             special_binary_bwd<STANLI_JIT_SPECIAL_LOG_SUM_EXP>, nullptr});
+  register_kernel(
+      OP_LOG_DIFF_EXP,
+      Kernel{special_binary_fwd<STANLI_JIT_SPECIAL_LOG_DIFF_EXP>,
+             special_binary_bwd<STANLI_JIT_SPECIAL_LOG_DIFF_EXP>, nullptr});
 }
 
 }  // namespace stanli

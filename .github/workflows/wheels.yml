@@ -2257,7 +2257,7 @@ jobs:
       - name: Install the Clang C/C++ compiler
         run: |
           tools/with_retry.sh sh -c \
-            'sudo apt-get update && sudo apt-get install -y clang'
+            'sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources && sudo apt-get update && sudo apt-get install -y clang'
       - name: Fingerprint the Clang C++ compiler
         id: toolchain
         run: |
@@ -2483,7 +2483,7 @@ jobs:
       - name: Install the Clang C/C++ compiler
         run: |
           tools/with_retry.sh sh -c \
-            'sudo apt-get update && sudo apt-get install -y clang ccache'
+            'sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources && sudo apt-get update && sudo apt-get install -y clang ccache'
       - name: Fingerprint the Clang C++ compiler
         id: toolchain
         run: |
@@ -2636,7 +2636,7 @@ jobs:
       - name: Install the Clang C/C++ compiler
         run: |
           tools/with_retry.sh sh -c \
-            'sudo apt-get update && sudo apt-get install -y clang ccache'
+            'sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources && sudo apt-get update && sudo apt-get install -y clang ccache'
       - name: Fingerprint the Clang C++ compiler
         id: toolchain
         run: |
@@ -2771,7 +2771,7 @@ jobs:
       - name: Install the Clang C/C++ compiler
         run: |
           tools/with_retry.sh sh -c \
-            'sudo apt-get update && sudo apt-get install -y clang ccache'
+            'sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources && sudo apt-get update && sudo apt-get install -y clang ccache'
       - name: Fingerprint the Clang C++ compiler
         id: toolchain
         run: |
@@ -2925,7 +2925,7 @@ jobs:
       - name: Install the Clang C/C++ compiler
         run: |
           tools/with_retry.sh sh -c \
-            'sudo apt-get update && sudo apt-get install -y clang ccache'
+            'sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources && sudo apt-get update && sudo apt-get install -y clang ccache'
       - name: Fingerprint the Clang C++ compiler
         id: toolchain
         run: |

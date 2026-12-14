@@ -1,4 +1,4 @@
-// Batched OP_LSE2 / OP_LOG_MIX: any argument len 1 (broadcast) or len N,
+// Batched OP_LSE2 / OP_LOG_DIFF_EXP: any argument len 1 (broadcast) or len N,
 // out len N, out[n] = f(args at n). Two obligations:
 //
 //  1. Value and gradient match the stan-math var reference (the C++ stanc3
@@ -30,10 +30,9 @@ static void expect_ulp_or_both_nan(const std::string& what, double got,
 
 using stan::math::var;
 
-static const std::vector<double> TH{0.35, 0.62, 0.18, 0.91};
 static const std::vector<double> A{-1.3, 0.4, 2.1, -0.7};
 static const std::vector<double> B{0.9, -2.2, 1.5, 0.1};
-static const double S = 0.55, U = -0.8, W = 1.2;
+static const double S = 0.55, U = -0.8;
 // log_diff_exp(a, b) is real only for a > b.
 static const std::vector<double> HI{3.2, 1.7, 4.5, 0.6};
 static const std::vector<double> LO{-0.4, 1.1, 2.0, -3.3};
@@ -227,290 +226,6 @@ static void check_bitwise(const std::string& tag, uint16_t opcode, int64_t n,
     expect_eq_or_both_nan(tag + " g" + std::to_string(i), f.grad[i], u.grad[i]);
 }
 
-// ---- 3. Packed row-wise log_sum_exp ---------------------------------------
-struct RowsRun {
-  double value;
-  std::vector<double> out;
-  std::vector<double> grad;
-};
-
-static RowsRun run_rows(const std::vector<double>& x, int K,
-                        const std::vector<double>& weights = {}) {
-  const int64_t R = (int64_t)x.size() / K;
-  OpList g;
-  const int in = g.add_slot((int64_t)x.size(), true);
-  const int out = g.add_slot(R, false);
-  const int lp = g.add_slot(1, false);
-  g.add_op(OP_LOG_SUM_EXP_ROWS, {in}, out, {K});
-  int weight_slot = -1;
-  if (weights.empty()) {
-    g.add_op(OP_SUM_VEC, {out}, lp);
-  } else {
-    weight_slot = g.add_slot(R, false);
-    g.add_op(OP_DOT, {out, weight_slot}, lp);
-  }
-  g.result_slot = lp;
-
-  OpListRunner ex(std::move(g));
-  for (size_t i = 0; i < x.size(); ++i) ex.param_ptr(in)[i] = x[i];
-  for (size_t i = 0; i < weights.size(); ++i)
-    ex.value_ptr(weight_slot)[i] = weights[i];
-  RowsRun r;
-  r.grad.resize(x.size());
-  r.value = ex.gradient(r.grad.data());
-  r.out.assign(ex.value_ptr(out), ex.value_ptr(out) + R);
-  return r;
-}
-
-static void check_row_edge(const std::string& tag,
-                           const std::vector<double>& x) {
-  const RowsRun got = run_rows(x, (int)x.size());
-  Eigen::Matrix<var, -1, 1> xv((int)x.size());
-  for (int i = 0; i < (int)x.size(); ++i) xv(i) = x[(size_t)i];
-  var want = stan::math::log_sum_exp(xv);
-  want.grad();
-  expect_eq_or_both_nan(tag + " value", got.value, want.val());
-  expect_eq_or_both_nan(tag + " row value", got.out[0], want.val());
-  for (int i = 0; i < (int)x.size(); ++i)
-    expect_ulp_or_both_nan(tag + " g" + std::to_string(i), got.grad[(size_t)i],
-                           xv(i).adj(), 1);
-  stan::math::recover_memory();
-}
-
-static void check_rows() {
-  const int K = 5;
-  const std::vector<double> x{-1.3,
-                              0.4,
-                              2.1,
-                              -0.7,
-                              0.2,  // ordinary
-                              1000.0,
-                              999.0,
-                              998.0,
-                              997.0,
-                              996.0,  // stable at large magnitudes
-                              -std::numeric_limits<double>::infinity(),
-                              -2.0,
-                              -3.0,
-                              -4.0,
-                              -5.0,
-                              0.1,
-                              0.1,
-                              0.1,
-                              0.1,
-                              0.1};  // ties
-  const int R = (int)x.size() / K;
-  const RowsRun got = run_rows(x, K);
-
-  Eigen::Matrix<var, -1, 1> xv((int)x.size());
-  for (int i = 0; i < (int)x.size(); ++i) xv(i) = x[(size_t)i];
-  std::vector<var> row_lp;
-  row_lp.reserve((size_t)R);
-  var lp = 0.0;
-  for (int r = 0; r < R; ++r) {
-    Eigen::Matrix<var, -1, 1> row(K);
-    for (int k = 0; k < K; ++k) row(k) = xv(r * K + k);
-    row_lp.push_back(stan::math::log_sum_exp(row));
-    lp += row_lp.back();
-  }
-  lp.grad();
-
-  expect_eq_or_both_nan("rows lp", got.value, lp.val());
-  for (int r = 0; r < R; ++r)
-    expect_eq_or_both_nan("rows out" + std::to_string(r), got.out[(size_t)r],
-                          row_lp[(size_t)r].val());
-  for (int i = 0; i < (int)x.size(); ++i)
-    expect_ulp_or_both_nan("rows g" + std::to_string(i), got.grad[(size_t)i],
-                           xv(i).adj(), 1);
-  stan::math::recover_memory();
-
-  // A nonuniform consumer verifies that backward uses each row's own output
-  // adjoint rather than treating the rows as an implicit sum.
-  const std::vector<double> weights{0.5, -1.25, 2.0, 0.0};
-  const RowsRun weighted = run_rows(x, K, weights);
-  Eigen::Matrix<var, -1, 1> wx((int)x.size());
-  for (int i = 0; i < (int)x.size(); ++i) wx(i) = x[(size_t)i];
-  var weighted_lp = 0.0;
-  for (int r = 0; r < R; ++r) {
-    Eigen::Matrix<var, -1, 1> row(K);
-    for (int k = 0; k < K; ++k) row(k) = wx(r * K + k);
-    weighted_lp += weights[(size_t)r] * stan::math::log_sum_exp(row);
-  }
-  weighted_lp.grad();
-  for (int i = 0; i < (int)x.size(); ++i)
-    expect_ulp_or_both_nan("weighted rows g" + std::to_string(i),
-                           weighted.grad[(size_t)i], wx(i).adj(), 1);
-  stan::math::recover_memory();
-
-  OpList shape;
-  const int in = shape.add_slot((int64_t)x.size(), true);
-  const int out = shape.add_slot(R, false);
-  const int oi = shape.add_op(OP_LOG_SUM_EXP_ROWS, {in}, out, {K});
-  const Kernel* kernel = find_kernel(OP_LOG_SUM_EXP_ROWS);
-  expect_true("rows kernel registered", kernel != nullptr);
-  if (kernel) {
-    expect_true("rows scratch callback", kernel->scratch_size != nullptr);
-    if (kernel->scratch_size)
-      expect_true(
-          "rows scratch=input len",
-          kernel->scratch_size(shape.ops[(size_t)oi], shape.slots.data()) ==
-              (int64_t)x.size());
-  }
-  expect_true("rows backward is value-free",
-              has_op_trait(OP_LOG_SUM_EXP_ROWS, op_trait::kBackwardValueFree));
-  expect_true(
-      "rows opcode name",
-      std::string(opcode_name(OP_LOG_SUM_EXP_ROWS)) == "OP_LOG_SUM_EXP_ROWS");
-
-  // Widths past Eigen's packet boundary, and one that is not a multiple of
-  // it.
-  std::vector<double> wide(16), odd(7);
-  for (size_t i = 0; i < wide.size(); ++i)
-    wide[i] = 0.37 * (double)i - 2.1 + 0.05 * (double)(i % 3);
-  for (size_t i = 0; i < odd.size(); ++i) odd[i] = 1.9 - 0.61 * (double)i;
-  check_row_edge("rows K=16", wide);
-  check_row_edge("rows K=7", odd);
-  {
-    std::vector<double> many;
-    for (int r = 0; r < 5; ++r)
-      many.insert(many.end(), wide.begin(), wide.begin() + 9);
-    for (size_t i = 0; i < many.size(); ++i) many[i] += 0.011 * (double)i;
-    const RowsRun g9 = run_rows(many, 9);
-    Eigen::Matrix<var, -1, 1> xv((int)many.size());
-    for (int i = 0; i < (int)many.size(); ++i) xv(i) = many[(size_t)i];
-    var lp9 = 0.0;
-    std::vector<var> rows9;
-    for (int r = 0; r < 5; ++r) {
-      Eigen::Matrix<var, -1, 1> row(9);
-      for (int k = 0; k < 9; ++k) row(k) = xv(r * 9 + k);
-      rows9.push_back(stan::math::log_sum_exp(row));
-      lp9 += rows9.back();
-    }
-    lp9.grad();
-    for (int r = 0; r < 5; ++r)
-      expect_eq_or_both_nan("rows9 out" + std::to_string(r), g9.out[(size_t)r],
-                            rows9[(size_t)r].val());
-    for (int i = 0; i < (int)many.size(); ++i)
-      expect_ulp_or_both_nan("rows9 g" + std::to_string(i), g9.grad[(size_t)i],
-                             xv(i).adj(), 1);
-    stan::math::recover_memory();
-  }
-
-  const double inf = std::numeric_limits<double>::infinity();
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-  check_row_edge("rows K=1", {-3.25});
-  check_row_edge("rows all -inf", {-inf, -inf, -inf});
-  check_row_edge("rows +inf", {inf, 0.5, inf});
-  check_row_edge("rows nan", {-1.0, nan, 2.0});
-}
-
-// ---- 4. Packed row-wise plain sum ------------------------------------------
-// The per-lane reduction a partitioned bucket needs: L lanes' width-W windows
-// arrive as one gathered vector, and this maps them back to one value per
-// lane. Row r must equal the OP_SUM_VEC it replaces, bit for bit.
-static RowsRun run_sum_rows(const std::vector<double>& x, int K,
-                            const std::vector<double>& weights = {}) {
-  const int64_t R = (int64_t)x.size() / K;
-  OpList g;
-  const int in = g.add_slot((int64_t)x.size(), true);
-  const int out = g.add_slot(R, false);
-  const int lp = g.add_slot(1, false);
-  g.add_op(OP_SUM_ROWS, {in}, out, {K});
-  int weight_slot = -1;
-  if (weights.empty()) {
-    g.add_op(OP_SUM_VEC, {out}, lp);
-  } else {
-    weight_slot = g.add_slot(R, false);
-    g.add_op(OP_DOT, {out, weight_slot}, lp);
-  }
-  g.result_slot = lp;
-
-  OpListRunner ex(std::move(g));
-  for (size_t i = 0; i < x.size(); ++i) ex.param_ptr(in)[i] = x[i];
-  for (size_t i = 0; i < weights.size(); ++i)
-    ex.value_ptr(weight_slot)[i] = weights[i];
-  RowsRun r;
-  r.grad.resize(x.size());
-  r.value = ex.gradient(r.grad.data());
-  r.out.assign(ex.value_ptr(out), ex.value_ptr(out) + R);
-  return r;
-}
-
-// One row through OP_SUM_VEC, which is the scalar op the fused form replaces.
-static double sum_vec_value(const std::vector<double>& row) {
-  OpList g;
-  const int in = g.add_slot((int64_t)row.size(), false);
-  const int out = g.add_slot(1, false);
-  g.add_op(OP_SUM_VEC, {in}, out);
-  g.result_slot = out;
-  OpListRunner ex(std::move(g));
-  for (size_t i = 0; i < row.size(); ++i) ex.value_ptr(in)[i] = row[i];
-  return ex.forward();
-}
-
-static void check_sum_rows() {
-  const int K = 5;
-  const std::vector<double> x{-1.3,  0.4, 2.1,   -0.7, 0.2,   1e16, 1.0,
-                              -1e16, 0.5, 0.25,  -0.0, 0.0,   -3.0, 4.0,
-                              -5.5,  0.1, 0.125, 0.25, 0.375, 0.5};
-  const int R = (int)x.size() / K;
-  const RowsRun got = run_sum_rows(x, K);
-
-  double want_lp = 0.0;
-  for (int r = 0; r < R; ++r) {
-    const std::vector<double> row(x.begin() + r * K, x.begin() + (r + 1) * K);
-    const double want = sum_vec_value(row);
-    expect_eq_or_both_nan("sum_rows out" + std::to_string(r),
-                          got.out[(size_t)r], want);
-    want_lp += want;
-  }
-  expect_eq_or_both_nan("sum_rows lp", got.value, want_lp);
-  for (size_t i = 0; i < x.size(); ++i)
-    expect_eq_or_both_nan("sum_rows g" + std::to_string(i), got.grad[i], 1.0);
-
-  // Each row's own output adjoint reaches its elements, rather than the rows
-  // being treated as one implicit sum.
-  const std::vector<double> weights{0.5, -1.25, 2.0, 0.0};
-  const RowsRun weighted = run_sum_rows(x, K, weights);
-  for (size_t i = 0; i < x.size(); ++i)
-    expect_eq_or_both_nan("weighted sum_rows g" + std::to_string(i),
-                          weighted.grad[i], weights[i / (size_t)K]);
-
-  OpList shape;
-  const int in = shape.add_slot((int64_t)x.size(), true);
-  const int out = shape.add_slot(R, false);
-  shape.add_op(OP_SUM_ROWS, {in}, out, {K});
-  const Kernel* kernel = find_kernel(OP_SUM_ROWS);
-  expect_true("sum_rows kernel registered", kernel != nullptr);
-  if (kernel)
-    expect_true("sum_rows needs no scratch", kernel->scratch_size == nullptr);
-  expect_true("sum_rows backward is value-free",
-              has_op_trait(OP_SUM_ROWS, op_trait::kBackwardValueFree));
-  expect_true("sum_rows opcode name",
-              std::string(opcode_name(OP_SUM_ROWS)) == "OP_SUM_ROWS");
-
-  // Widths either side of Eigen's packet boundary, and one row per element.
-  for (int width : {1, 7, 16}) {
-    std::vector<double> wide((size_t)width * 3);
-    for (size_t i = 0; i < wide.size(); ++i)
-      wide[i] = 0.37 * (double)i - 2.1 + 0.05 * (double)(i % 3);
-    const RowsRun w = run_sum_rows(wide, width);
-    for (int r = 0; r < 3; ++r) {
-      const std::vector<double> row(wide.begin() + r * width,
-                                    wide.begin() + (r + 1) * width);
-      expect_eq_or_both_nan(
-          "sum_rows K=" + std::to_string(width) + " out" + std::to_string(r),
-          w.out[(size_t)r], sum_vec_value(row));
-    }
-  }
-
-  const double inf = std::numeric_limits<double>::infinity();
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-  const RowsRun edge = run_sum_rows({inf, -inf, 1.0, nan, 0.0, 2.0}, 3);
-  expect_true("sum_rows inf row", std::isnan(edge.out[0]));
-  expect_true("sum_rows nan row", std::isnan(edge.out[1]));
-}
-
 // Legacy nested-tape ops: unmodified stan-math functions behind the op
 // interface. Scalar output: lp = log_sum_exp(v).
 static void check_log_sum_exp() {
@@ -649,6 +364,43 @@ static void check_reduce_rows() {
         for (size_t i = 0; i < adj.size(); ++i)
           expect_eq_or_both_nan(tag + " adj", adj[i], want_adj[i]);
       }
+
+  // NaN and mixed-infinity rows for OP_REDUCE_ROWS(ReduceOp::Sum), plus
+  // value-free backward verification (null in/out pointers).
+  {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> x = {inf, -inf, 1.0, nan, 0.0, 2.0};
+    std::vector<double> y(2, 0.0);
+    std::vector<double> seed = {0.5, -1.25};
+    std::vector<double> adj(6, 0.25);
+    const int32_t idata[5] = {3, 0 /* InOrder */, 0, 3, 1};
+    KernelCtx c{};
+    c.variant = (uint8_t)ReduceOp::Sum;
+    c.idata = idata;
+    c.n_idata = 5;
+    c.n_in = 1;
+    c.in[0] = Desc{x.data(), 6};
+    c.out = Desc{y.data(), 2};
+    k->forward(c);
+    expect_true("reduce_rows sum inf row is nan", std::isnan(y[0]));
+    expect_true("reduce_rows sum nan row is nan", std::isnan(y[1]));
+    expect_eq_or_both_nan(
+        "reduce_rows sum inf row matches scalar", y[0],
+        stanli::ir::reduce_row_value(ReduceOp::Sum, 0, 0, x.data(), 3));
+    expect_eq_or_both_nan(
+        "reduce_rows sum nan row matches scalar", y[1],
+        stanli::ir::reduce_row_value(ReduceOp::Sum, 0, 0, x.data() + 3, 3));
+    // Value-free backward: null primal pointers must not be dereferenced.
+    c.in[0] = Desc{nullptr, 6};
+    c.out = Desc{nullptr, 2};
+    c.in_adj[0] = Desc{adj.data(), 6};
+    c.out_adj_vec = Desc{seed.data(), 2};
+    k->backward(c);
+    for (int i = 0; i < 6; ++i)
+      expect_eq_or_both_nan("reduce_rows sum value-free adj", adj[(size_t)i],
+                            0.25 + seed[(size_t)(i / 3)]);
+  }
 }
 
 // A short log_sum_exp (up to 8 elements) is the maximum plus the log of the
@@ -699,14 +451,6 @@ int main() {
   check_ref("lse2 sv", OP_LSE2, N, {{S}, B}, lse2);
   check_ref("lse2 ss", OP_LSE2, 1, {{S}, {U}}, lse2);
 
-  auto lmix = [](const std::vector<var>& a) {
-    return stan::math::log_mix(a[0], a[1], a[2]);
-  };
-  check_ref("log_mix vvv", OP_LOG_MIX, N, {TH, A, B}, lmix);
-  check_ref("log_mix svv", OP_LOG_MIX, N, {{S}, A, B}, lmix);
-  check_ref("log_mix vss", OP_LOG_MIX, N, {TH, {U}, {W}}, lmix);
-  check_ref("log_mix sss", OP_LOG_MIX, 1, {{S}, {U}, {W}}, lmix);
-
   auto ldiff = [](const std::vector<var>& a) {
     return stan::math::log_diff_exp(a[0], a[1]);
   };
@@ -724,23 +468,6 @@ int main() {
                  lse2);
   check_partials("lse2 tie", OP_LSE2, N, {A, A}, lse2);
 
-  check_partials("log_mix vvv", OP_LOG_MIX, N, {TH, A, B}, lmix);
-  check_partials("log_mix svv", OP_LOG_MIX, N, {{S}, A, B}, lmix);
-  check_partials("log_mix vsv", OP_LOG_MIX, N, {TH, {U}, B}, lmix);
-  check_partials("log_mix vvs", OP_LOG_MIX, N, {TH, A, {W}}, lmix);
-  check_partials("log_mix vss", OP_LOG_MIX, N, {TH, {U}, {W}}, lmix);
-  check_partials("log_mix ssv", OP_LOG_MIX, N, {{S}, {U}, B}, lmix);
-  check_partials("log_mix svs", OP_LOG_MIX, N, {{S}, A, {W}}, lmix);
-  check_partials("log_mix sss", OP_LOG_MIX, 1, {{S}, {U}, {W}}, lmix);
-  // theta at the ends of its bound, and lambda1 <= lambda2 (the other arm of
-  // stan-math's partial helper).
-  check_partials("log_mix edge", OP_LOG_MIX, N,
-                 {{0.0, 1.0, 1e-12, 1.0 - 1e-12}, A, B}, lmix);
-  check_partials("log_mix ordered", OP_LOG_MIX, N, {TH, B, A}, lmix);
-  check_partials("log_mix tie", OP_LOG_MIX, N, {TH, A, A}, lmix);
-
-  // stan-math's log_diff_exp chain divides the output adjoint rather than
-  // scaling a partial, so a non-unit adjoint rounds one step differently.
   check_partials("log_diff_exp vv", OP_LOG_DIFF_EXP, N, {HI, LO}, ldiff, 1);
   check_partials("log_diff_exp vs", OP_LOG_DIFF_EXP, N, {HI, {U}}, ldiff, 1);
   check_partials("log_diff_exp sv", OP_LOG_DIFF_EXP, N, {{SHI}, LO}, ldiff, 1);
@@ -749,12 +476,8 @@ int main() {
   // -- bit-identical to the unrolled loop it replaces --
   check_bitwise("unroll lse2 vv", OP_LSE2, N, {A, B});
   check_bitwise("unroll lse2 vs", OP_LSE2, N, {A, {S}});
-  check_bitwise("unroll lmix svv", OP_LOG_MIX, N, {{S}, A, B});
-  check_bitwise("unroll lmix vvv", OP_LOG_MIX, N, {TH, A, B});
 
-  check_rows();
   check_reduce_rows();
-  check_sum_rows();
 
   check_log_sum_exp();
   check_softmax(4);

@@ -283,7 +283,7 @@ void test_vector_argument() {
   expect_count("vector argument calls",
                kernel_calls(p, OP_NORMAL_LPDF, &elements), 1);
   expect_count("vector argument elements", (int)elements, n * len);
-  expect_count("vector argument row sums", kernel_calls(p, OP_SUM_ROWS), 1);
+  expect_count("vector argument row sums", kernel_calls(p, OP_REDUCE_ROWS), 1);
   // y and the lanes' locations spread over the rows: Gathers at constant
   // indices in range, which cannot throw.
   int gathers = 0, throwing = 0;
@@ -609,7 +609,7 @@ void test_compound_terms() {
     expect_count(tag + "bernoulli_logit calls",
                  kernel_calls(p, OP_BERNOULLI_LOGIT_LPMF, &len), 1);
     expect_count(tag + "bernoulli_logit elements", (int)len, 5 * n / 2);
-    expect_count(tag + "row sums", kernel_calls(p, OP_SUM_ROWS, &len), 1);
+    expect_count(tag + "row sums", kernel_calls(p, OP_REDUCE_ROWS, &len), 1);
     expect_count(tag + "row sum lanes", (int)len, n / 2);
     // The terms and the shared bernoulli's adjoint are summed in another
     // order.
@@ -702,8 +702,8 @@ void test_insert_chain_density_reroll() {
                  kernel_calls(after, OP_BINOMIAL_LPMF, &len), 1);
     expect_count("partial density chain: elementwise len M*5", (int)len,
                  M * (int)ks.size());
-    expect_count("partial density chain: one OP_SUM_ROWS",
-                 kernel_calls(after, OP_SUM_ROWS, &len), 1);
+    expect_count("partial density chain: one OP_REDUCE_ROWS",
+                 kernel_calls(after, OP_REDUCE_ROWS, &len), 1);
     expect_count("partial density chain: one Insert (kInsertRun)",
                  count(after, OpKind::Insert), 1);
     check_parity("partial density insert chain", before, after,

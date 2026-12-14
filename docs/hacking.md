@@ -353,9 +353,9 @@ The tools you will reach for most:
   lists the build- and data-stage ops that run at gradient rate and the ops
   in a loop deeper than their stage's. `STANLI_PROFILE_OUT=<file>` also
   writes the profile as JSON lines. A runner without the switch runs the
-  code it ran before: the interpreter has a second instantiation of its
-  dispatch loop, which `InterpRunner::run_or_throw` picks once per
-  evaluation. Times come from the CPU's counter (the TSC on x86-64,
+  code it ran before: the bytecode VM emits profiling instructions only when
+  profiling is enabled, so unprofiled runs pay zero overhead. Times come from
+  the CPU's counter (the TSC on x86-64,
   `cntvct_el0` on arm64, 1 GHz on an M3 Ultra), and each op's time
   includes the profiler's own cost, which the first line of each table
   states (about 5 ns on an M3 Ultra; a sub-microsecond model runs about

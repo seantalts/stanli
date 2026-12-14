@@ -7,10 +7,12 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_profile.hpp>
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/stanlir_verify.hpp>
 
 #include <cstring>
 #include <functional>
@@ -266,6 +268,194 @@ void test_compiled_model() {
     expect_true("compiled grad bits", same_bits(grad_on[k], grad_off[k]));
 }
 
+// Zero-trip While loop and exception thrown during block-loop scalar replay:
+// verifies exact zero-trip counter accounting and that unwound replay scopes
+// propagate child ticks to the enclosing For frame without losing scopes.
+void test_zero_trip_while_and_block_replay_exception() {
+  // 1. Zero-trip While loop: cond is false on first check -> 0 trips, 0 body.
+  {
+    auto M = make([](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId z = b.constant_i32(0);
+      auto wh = b.while_loop(
+          {z, th},
+          [&](const std::vector<ValueId>& args)
+              -> std::pair<ValueId, std::vector<ValueId>> {
+            ValueId cond = b.cmp(CmpOp::Lt, args[0], z);
+            return {cond, {args[0], args[1]}};
+          },
+          [&](const std::vector<ValueId>& args) -> std::vector<ValueId> {
+            ValueId ni = b.binary(BinaryOp::IAdd, args[0], b.constant_i32(1));
+            ValueId ns = b.unary(UnaryOp::Sin, args[1]);
+            return {ni, ns};
+          });
+      b.target_add(wh[1]);
+    });
+    profile_reset();
+    auto prof = runner(M, true);
+    const std::vector<double> x{0.5};
+    (void)gradient(*prof, x);
+    const auto fns = profile_snapshot();
+    const ProfileFunction* fwd = role(fns, "forward");
+    expect_true("zero-trip while forward ran", fwd != nullptr);
+    if (fwd) {
+      expect_true("zero-trip while count", count(fwd, "While") == 1);
+      expect_true("zero-trip while trips == {0}",
+                  trips(fwd) == std::vector<uint64_t>{0});
+      expect_true("zero-trip while body Sin == 0",
+                  count(fwd, "Unary.Sin") == 0);
+      for (const ProfileRow& r : fwd->ops)
+        expect_true("zero-trip while self <= incl", r.self_ns <= r.incl_ns);
+    }
+  }
+
+  // 2. Exception thrown during block-loop scalar replay: 16-trip kForBlock
+  // loop where lane 5 hits Reject, so the tile fails and replays scalar trips
+  // 0..5, throwing domain_error on trip 5.
+  {
+    auto M = make(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          b.for_loop(b.constant_i32(0), b.constant_i32(15), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId fi = b.cast(CastOp::ToF64, iv);
+                       const ValueId bad =
+                           b.cmp(CmpOp::Eq, iv, b.constant_i32(5));
+                       b.if_else(
+                           bad,
+                           [&] {
+                             b.reject("lane 5 reject", {th});
+                             return std::vector<ValueId>{};
+                           },
+                           [&] { return std::vector<ValueId>{}; });
+                       b.target_add(b.unary(UnaryOp::Square,
+                                            b.binary(BinaryOp::Add, th, fi)));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        true);
+    // Confirm the plain logprob loop has a valid block plan so
+    // exec_block_plan_for runs and falls back to scalar replay when lane 5
+    // fails.
+    bool has_block_plan = false;
+    const Function& val_fn = M->m.functions[M->lp];
+    for (OpId oi : M->m.region(val_fn.body).ops) {
+      const ir::Op op = M->m.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForBlock)) {
+        has_block_plan =
+            has_block_plan ||
+            plan_block_loop(M->m, val_fn, op.first_region, nullptr);
+      }
+    }
+    expect_true("block replay exception has block plan", has_block_plan);
+    profile_reset();
+    auto prof = runner(M, true);
+    const std::vector<double> x{0.5};
+    const uint64_t blocks_before = interp_block_runs();
+    bool threw = false;
+    try {
+      (void)prof->forward_double(x.data());
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("block replay exception threw domain_error", threw);
+    expect_true("block replay exception ran block path",
+                interp_block_runs() > blocks_before);
+    const auto fns = profile_snapshot();
+    const ProfileFunction* val = role(fns, "values");
+    expect_true("block replay exception values recorded", val != nullptr);
+    if (val) {
+      expect_true("block replay exception runs == 1", val->runs == 1);
+      expect_true("block replay exception For count == 1",
+                  count(val, "For") == 1);
+      // Lane 5 threw in Reject (counted once via unwound scope); trips 0..4
+      // completed Square (5 times).
+      expect_true("block replay exception Reject count == 1",
+                  count(val, "Reject") == 1);
+      expect_true("block replay exception Square count == 5",
+                  count(val, "Unary.Square") == 5);
+      const ProfileRow* for_row = nullptr;
+      for (const ProfileRow& r : val->ops) {
+        expect_true("block replay exception self <= incl",
+                    r.self_ns <= r.incl_ns);
+        if (r.key == "For") for_row = &r;
+      }
+      expect_true("block replay exception For child ticks attributed",
+                  for_row != nullptr && for_row->incl_ns > for_row->self_ns);
+    }
+  }
+
+  // 3. ColdCtx control-flow profiling regression: valid Core IR kForBlock |
+  // kForChunkReduce loop (>256 body ops so plan_block_loop rejects it) with
+  // lane-5 Reject executes via ColdCtx::exec_for_64 and must record child op
+  // counts, trip count, and parent tick attribution after rejection.
+  {
+    auto M = make([](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId zero = b.constant(0.0);
+      b.for_loop(b.constant_i32(0), b.constant_i32(9), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId fi = b.cast(CastOp::ToF64, iv);
+                   ValueId v = b.binary(BinaryOp::Add, th, fi);
+                   for (int k = 0; k < 260; ++k)
+                     v = b.binary(BinaryOp::Add, v, zero);
+                   const ValueId bad = b.cmp(CmpOp::Eq, iv, b.constant_i32(5));
+                   b.if_else(
+                       bad,
+                       [&] {
+                         b.reject("cold lane 5 reject", {th});
+                         return std::vector<ValueId>{};
+                       },
+                       [&] { return std::vector<ValueId>{}; });
+                   b.target_add(b.unary(UnaryOp::Square, v));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    const Function& val_fn = M->m.functions[M->lp];
+    for (OpId oi : M->m.region(val_fn.body).ops) {
+      const ir::Op op = M->m.op(oi);
+      if (op.kind == OpKind::For) {
+        M->m.set_op_law(oi, op.law | kForBlock | kForChunkReduce);
+        expect_true("cold_for not block-eligible",
+                    !plan_block_loop(M->m, val_fn, op.first_region, nullptr));
+      }
+    }
+    expect_true("cold_for valid Core IR", verify_module(M->m, IrStage::Core));
+    profile_reset();
+    auto prof = runner(M, true);
+    const std::vector<double> x{0.5};
+    const uint64_t cold_blocks_before = interp_block_runs();
+    bool threw = false;
+    try {
+      (void)prof->forward_double(x.data());
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("cold_for reject threw domain_error", threw);
+    expect_true("cold_for bypassed block executor",
+                interp_block_runs() == cold_blocks_before);
+    const auto fns = profile_snapshot();
+    const ProfileFunction* val = role(fns, "values");
+    expect_true("cold_for values recorded", val != nullptr);
+    if (val) {
+      expect_true("cold_for runs == 1", val->runs == 1);
+      expect_true("cold_for For count == 1", count(val, "For") == 1);
+      expect_true("cold_for trips == {10}",
+                  trips(val) == std::vector<uint64_t>{10});
+      expect_true("cold_for Reject count == 1", count(val, "Reject") == 1);
+      expect_true("cold_for Square count == 5",
+                  count(val, "Unary.Square") == 5);
+      const ProfileRow* for_row = nullptr;
+      for (const ProfileRow& r : val->ops) {
+        expect_true("cold_for self <= incl", r.self_ns <= r.incl_ns);
+        if (r.key == "For") for_row = &r;
+      }
+      expect_true("cold_for For child ticks attributed",
+                  for_row != nullptr && for_row->incl_ns > for_row->self_ns);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -277,6 +467,7 @@ int main() {
   test_scalar_loop();
   test_block_loop();
   test_compiled_model();
+  test_zero_trip_while_and_block_replay_exception();
   profile_reset();
   return finish("test_stanlir_profile");
 }

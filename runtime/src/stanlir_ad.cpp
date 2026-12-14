@@ -101,7 +101,9 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
   s.backward = k->backward;
   s.primal_reads = k->primal_reads;
   if (s.primal_reads == nullptr &&
-      has_op_trait(opcode, op_trait::kBackwardValueFree))
+      (has_op_trait(opcode, op_trait::kBackwardValueFree) ||
+       (opcode == OP_REDUCE_ROWS &&
+        variant == static_cast<uint8_t>(ReduceOp::Sum))))
     s.primal_read_mask = 0;
   s.idata = std::move(idata);
   s.udata = std::move(udata);

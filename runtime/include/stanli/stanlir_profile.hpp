@@ -4,10 +4,13 @@
 // When profiling is on (set_profiling, or the developer switch
 // STANLI_PROFILE=1), every StanLirRunner built afterwards interprets (no
 // JIT) and counts, for each op of its module, how often it ran, its time
-// with and without the ops nested in it, and the tape elements it pushed and
-// popped; for each loop, its trips. The interpreter runs a second
-// instantiation of its dispatch loop for this, chosen once per evaluation,
-// so a runner without a profile runs the same code as before.
+// with and without the ops nested in it (for scalar-executed ops; block-loop
+// body ops record lane counts while timing accrues to the enclosing For), and
+// the tape elements it pushed and popped; for each loop, its trips. The
+// bytecode VM emits profiling opcodes only when profiling is enabled, so
+// unprofiled bytecode contains no profiling opcodes (runtime checks prof_
+// at runner entry/exit, in planned block loops, and on the cold 64-bit
+// fallback path).
 //
 // Counters live per runner (OpProfile) and are merged per program when a
 // report is made, so chains and solver copies profile without locks. A

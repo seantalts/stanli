@@ -1921,7 +1921,7 @@ class FuncEmitter {
 
   // ---- Block lanes. One step of a block pass runs W consecutive lanes
   // (W = 2 with SIMD128, else 1) of the loop body, computing for each lane
-  // what Exec::exec_block_plan_for computes. Every value of the body and
+  // what exec_block_plan_for computes. Every value of the body and
   // every cell of the body lives in a local (f64, or v128 holding lanes
   // e and e + 1); the values that the body reads from outside are loaded
   // into locals before the block. The planner (plan_block_loop) admits
@@ -2746,7 +2746,7 @@ class FuncEmitter {
     return fail("block lanes: AdjAccum outside the block plan");
   }
 
-  // ---- Block loops: the interpreter's schedule (Exec::exec_block_plan_for).
+  // ---- Block loops: the interpreter's schedule (exec_block_plan_for).
   // Scratch while a block runs: the first kBlockScratchBase doubles stay free
   // for the helpers that the body calls, then 64-lane tiles.
   static constexpr uint32_t kBlockScratchBase = 64;
@@ -2884,7 +2884,7 @@ class FuncEmitter {
   }
 
   // A forward kForBlock loop that the interpreter runs in blocks
-  // (Exec::exec_for, Exec::exec_block_plan_for), with the same schedule so
+  // (vm_run_block_for, exec_block_plan_for), with the same schedule so
   // that both give the same bits. When the plan accepts the body, the trip
   // count is at least kMinBlockTrips and the indices fit in int32, the trips
   // run in blocks of B lanes, B = 64 unless both bounds are constants and
@@ -3239,7 +3239,7 @@ class FuncEmitter {
                     kBlockLanes, l_f0_);
     }
 
-    // B and the conditions of Exec::exec_for.
+    // B and the conditions of vm_run_block_for.
     if (const_bounds) {
       c.local_get(trip);
       c.i64_const(~int64_t{3});
@@ -3326,7 +3326,7 @@ class FuncEmitter {
     // One block pass over nb lanes from trip t, then t += nb. A failed check
     // leaves the pass's block before any term is added, and the caller runs
     // those trips one at a time. A full pass (B lanes) runs the callouts once
-    // over the block and may sum by chunks, as Exec::exec_block_plan_for
+    // over the block and may sum by chunks, as exec_block_plan_for
     // does. The tail pass covers the trips after the last full block, which
     // the interpreter runs one at a time: its lanes call the scalar functions
     // (unary_value, unary_pullback) in place of the callouts, and it adds
@@ -3539,8 +3539,8 @@ class FuncEmitter {
       // The indexed terms, lane by lane in body order. A term at iv + off
       // into a cell that no other indexed term of the loop writes goes W
       // lanes at a time: its lanes write distinct elements, so the order
-      // does not matter. The trips of the tail pass add as Exec does for
-      // one trip: compensated for a kCompensated op.
+      // does not matter. The trips of the tail pass add as the interpreter does
+      // for one trip: compensated for a kCompensated op.
       std::vector<OpId> idx_scalar, idx_vec;
       for (OpId ioi : index_ops) {
         const Op io = m_.op(ioi);

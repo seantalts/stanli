@@ -799,10 +799,16 @@ inline BackwardPrimalReads kernel_primal_reads(const Module& m, const Op& op,
           out_mask = 0;
         }
         break;
-      case OP_FMA:
-        if (n_fwd_in == 3) {
-          in_mask = static_cast<uint8_t>(((in_active & 1u) ? 2u : 0u) |
-                                         ((in_active & 2u) ? 1u : 0u));
+      case OP_REDUCE_ROWS:
+        if (s.variant == static_cast<uint8_t>(ReduceOp::Sum)) {
+          in_mask = 0;
+          out_mask = 0;
+        }
+        break;
+      case OP_LSE2:
+      case OP_LOG_DIFF_EXP:
+        if (n_fwd_in == 2) {
+          in_mask = in_active ? 3u : 0u;
           out_mask = 0;
         }
         break;
@@ -815,8 +821,8 @@ inline BackwardPrimalReads kernel_primal_reads(const Module& m, const Op& op,
             in_mask = 2u;
             out_mask = 0;
           } else {
-            in_mask = (s.variant & kDivMatrixScalar) ? 2u : 3u;
-            out_mask = 1u;
+            in_mask = 3u;
+            out_mask = 0;
           }
         }
         break;
@@ -1353,10 +1359,6 @@ class InterpRunner {
   // which must come from profile_open for this runner's module. Generated
   // code is not profiled: a profiled runner must not have set_jit's code.
   void set_profile(std::shared_ptr<OpProfile> prof);
-  // Forces the reference StanLIR-Core tree-walker instead of the flat bytecode
-  // VM (also enabled by STANLI_INTERP_REF=1).
-  void set_use_reference_interp(bool ref) { use_ref_interp_ = ref; }
-  bool use_reference_interp() const { return use_ref_interp_; }
   int64_t n_params() const;
   int64_t n_results() const;
 
@@ -1416,7 +1418,6 @@ class InterpRunner {
   // Lazily compiled flat bytecode per function (stanlir_interp.cpp).
   struct VmCache;
   std::shared_ptr<VmCache> vm_cache_;
-  bool use_ref_interp_ = false;
 };
 
 }  // namespace ir
