@@ -184,7 +184,7 @@ backward() -> gradient
 
 | Path | Owns |
 | --- | --- |
-| [`runtime/include/stanli/`](../runtime/include/stanli/README.md) | Public and internal headers: `capi.h` (stable C ABI), `stanlir.hpp` (IR), `stanlir_ops_gen.hpp` (generated op enums), `kernel_types.hpp` (`Slot`, `Op`, `KernelCtx`, `ScratchArena`), `optable.hpp` (opcodes). |
+| [`runtime/include/stanli/`](../runtime/include/stanli/README.md) | Public and internal headers: `capi.h` (stable C ABI), `stanlir.hpp` (IR), `stanlir_ops_gen.hpp` (generated op enums), `kernel_types.hpp` (`KernelShape`, `KernelCtx`, `ScratchArena`), `optable.hpp` (opcodes). |
 | [`compiler/ocaml/`](../compiler/ocaml/), [`compiler/native/`](../compiler/native/), [`compiler/js/`](../compiler/js/) | Shared OCaml O1 + `vectorize_loops` pipeline, portable MIR encoder, native embed callback, and `js_of_ocaml` / CLI wrappers. |
 | [`runtime/src/mir_decode.cpp`](../runtime/src/mir_decode.cpp), [`mir_reader.cpp`](../runtime/src/mir_reader.cpp) | Compact portable MIR decoder, name resolution, and validation. |
 | [`runtime/src/lower.cpp`](../runtime/src/lower.cpp), [`lower_direct.cpp`](../runtime/src/lower_direct.cpp), [`lower_host.cpp`](../runtime/src/lower_host.cpp), [`lower_solver_hooks.cpp`](../runtime/src/lower_solver_hooks.cpp) | `compile_model`: data binding, transformed data, parameter layout, solver hooks. |
@@ -211,9 +211,11 @@ The kernel-facing types in
 [`kernel_types.hpp`](../runtime/include/stanli/kernel_types.hpp) are kept
 minimal:
 
-- `Slot`: a flat buffer with a length.
-- `Op`: opcode, up to six inputs, one (or two) outputs, integer immediates
-  (`idata`), and an opaque payload (`udata`, e.g. ODE specs).
+- `KernelShape`: one call's opcode, variant, input and output lengths
+  (up to six inputs), integer immediates (`idata`), and opaque payload
+  (`udata`, e.g. ODE specs). Kernels size their scratch and state from it.
+  For a call with dynamic extents, the lengths are the bound capacities,
+  not the live lengths of one evaluation.
 - `KernelCtx`: raw `double*` and length for each input, output, adjoint, and
   private scratch, plus a pointer to `EvalState` / `ScratchArena` for
   O(1) bump-allocated temporary buffers (`ScratchMark`).
@@ -226,15 +228,19 @@ is elementwise, and whether `~`-style `propto` constant dropping is enabled.
 only a direct `lp__` comparison against CmdStan catches them.)
 
 A kernel in [`optable.hpp`](../runtime/include/stanli/optable.hpp) provides
-three function pointers:
+these function pointers, among other optional metadata:
 
 ```cpp
 struct Kernel {
   void (*forward)(KernelCtx&);                     // writes ctx.out, stashes partials
   void (*backward)(KernelCtx&);                    // accumulates into ctx.in_adj[k]
-  int64_t (*scratch_size)(const Op&, const Slot*); // doubles needed
+  int64_t (*scratch_size)(const KernelShape&);     // doubles needed
+  KernelState* (*make_state)(const KernelShape&);  // optional mutable state
 };
 ```
+
+`make_state` may be null. When it is set, each runner calls it once per
+kernel site and passes the result to every call as `ctx.state`.
 
 Rules every kernel and pass must uphold:
 

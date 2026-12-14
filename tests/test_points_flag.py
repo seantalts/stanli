@@ -1,50 +1,73 @@
 #!/usr/bin/env python3
-"""stanli_check --points: one compile, same numbers as separate --point runs."""
+"""stanli_check --points: one compile, same numbers as separate --point runs.
+
+Usage: tests/test_points_flag.py [STANLI_CHECK]. Without the argument the
+test runs build-rel/stanli_check or build/stanli_check (or $STANLI_CHECK),
+and skips when none is built.
+"""
+import os
 import pathlib
 import subprocess
 import sys
+import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from cmdstan_ref import split_points  # noqa: E402
+from check_status import eval_point, split_points  # noqa: E402
 
-check = str(pathlib.Path(sys.argv[1]).resolve())
 FIX = ROOT / "tests" / "fixtures"
 
 
-def run(model, *flags):
-    proc = subprocess.run(
-        [check, str(FIX / (model + ".stan")), str(FIX / (model + ".json")),
-         "--mir", str(FIX / (model + ".mir")), "--wa-values", *flags],
-        capture_output=True, text=True, timeout=120)
-    assert proc.returncode == 0, (model, proc.stdout, proc.stderr)
-    return proc.stdout
+def find_check():
+    if os.environ.get("STANLI_CHECK"):
+        return pathlib.Path(os.environ["STANLI_CHECK"]).resolve()
+    for build in ("build-rel", "build"):
+        path = ROOT / build / "stanli_check"
+        if path.exists():
+            return path
+    return None
 
 
-def splitmix_u(i):
-    mask = (1 << 64) - 1
-    z = (i + 0x9E3779B97F4A7C15) & mask
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
-    z ^= z >> 31
-    return (z >> 11) * 2.0 ** -53
+# ctest passes the binary; `python3 -m unittest` passes test files instead.
+if __name__ == "__main__" and len(sys.argv) > 1 \
+        and not sys.argv[1].startswith("-"):
+    CHECK = pathlib.Path(sys.argv.pop(1)).resolve()
+else:
+    CHECK = find_check()
 
 
-# gq_scalar_rng_complete draws RNG columns, alg_noparam has no parameters at
-# all, ar1 has 24 of them.
-for model in ("gq_scalar_rng_complete", "alg_noparam", "ar1"):
-    together = split_points(run(model, "--points", "0,3,1"))
-    assert list(together) == [0, 3, 1], (model, list(together))
-    for k, text in together.items():
-        alone = run(model, "--point", str(k))
-        assert text == alone, (model, k, text, alone)
+@unittest.skipIf(CHECK is None, "no stanli_check built")
+class PointsFlag(unittest.TestCase):
+    def run_check(self, model, *flags):
+        proc = subprocess.run(
+            [str(CHECK), str(FIX / (model + ".stan")),
+             str(FIX / (model + ".json")),
+             "--mir", str(FIX / (model + ".mir")), "--wa-values", *flags],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, (model, proc.stdout, proc.stderr))
+        return proc.stdout
 
-for variant, low, width in ((3, -1.5, 3.0), (4, 0.1, 0.8)):
-    ar1 = run("ar1", "--point", str(variant))
-    wavals = [l for l in ar1.splitlines()
-              if l.startswith("WAVALS")][0].split()[1:]
-    got = [float(v) for v in wavals]
-    assert got == [low + width * splitmix_u(i) for i in range(len(got))], \
-        (variant, got)
+    def test_points_print_what_each_point_prints_alone(self):
+        # gq_scalar_rng_complete draws RNG columns, alg_noparam has no
+        # parameters at all, ar1 has 24 of them.
+        for model in ("gq_scalar_rng_complete", "alg_noparam", "ar1"):
+            together = split_points(self.run_check(model, "--points", "0,3,1"))
+            self.assertEqual(list(together), [0, 3, 1], model)
+            for k, text in together.items():
+                alone = self.run_check(model, "--point", str(k))
+                self.assertEqual(text, alone, (model, k))
 
-print("points flag: framing, per-point equality, RNG reseed, variants 3, 4")
+    def test_variants_3_and_4_are_the_shared_points(self):
+        # ar1's parameters are unconstrained, so write_array prints the point.
+        for variant in (3, 4):
+            ar1 = self.run_check("ar1", "--point", str(variant))
+            wavals = [line for line in ar1.splitlines()
+                      if line.startswith("WAVALS")][0].split()[1:]
+            got = [float(v) for v in wavals]
+            self.assertEqual(
+                got, [eval_point(i, variant) for i in range(len(got))],
+                variant)
+
+
+if __name__ == "__main__":
+    unittest.main()

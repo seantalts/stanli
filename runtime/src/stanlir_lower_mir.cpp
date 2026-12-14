@@ -8260,7 +8260,7 @@ std::optional<Val> Lowerer::matrix_function(const mir::Expr& e) {
     }
     if (a[0].kind != ViewKind::Matrix || a[2].kind != ViewKind::Matrix)
       refuse(e.name + ": y and G must be matrices");
-    // Op::in holds six inputs, so the six model matrices travel as one.
+    // A kernel call takes six inputs, so the six model matrices travel as one.
     std::vector<ValueId> parts;
     int64_t len = 0;
     for (size_t k = 1; k < 7; ++k) {

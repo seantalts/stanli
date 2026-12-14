@@ -46,14 +46,15 @@ import tempfile
 import threading
 
 from corpus_inventory import corpus_cases, source_digest
-from cmdstan_ref import compile_cmd
+from cmdstan_ref import compile_cmd, driver_digest
 import toolchain
 # The deviation arithmetic and the reference format live in the replay
 # script, not here, so a change to either cannot land in the recorder
 # without landing in the CI gate.
-from verify_refs import (CORPORA, POINTS, REFS_PATH, SCHEMA, accepted,
+from check_status import accepted, parse_status, parse_wa
+from verify_refs import (CORPORA, POINTS, REFS_PATH, SCHEMA,
                          default_check_bin, fixture_models, load_refs,
-                         model_files, pair_dev, parse_status, parse_wa)
+                         model_files, pair_dev)
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 # Everything the recorded numbers depend on, by revision. Read from the
@@ -181,7 +182,7 @@ def build_ref(cs, work, model, stan, cxx="clang++"):
     from another source or rig would falsify the reference provenance.
     """
     identity = {"source": source_digest(stan),
-                "driver": source_digest(REPO / "tools/ref_driver.cpp"),
+                "driver": driver_digest(REPO / "tools/ref_driver.cpp"),
                 "rig": provenance(cs, cxx)}
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
     exe = work / f"{model}_{key}_ref"

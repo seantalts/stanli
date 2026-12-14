@@ -209,9 +209,9 @@ Case make_case(int n1, int n2, int d, const std::string& tag,
 
 std::unique_ptr<stanli::KernelState> new_state(const Case& c) {
   const stanli::Kernel& k = *stanli::find_kernel(stanli::OP_GP_COV);
-  stanli::Op op{};
   (void)c;
-  return std::unique_ptr<stanli::KernelState>(k.make_state(op, nullptr));
+  return std::unique_ptr<stanli::KernelState>(
+      k.make_state(stanli::KernelShape{}));
 }
 
 void sweep(const Case& c) {

@@ -447,10 +447,10 @@ void solve_bwd(KernelCtx& ctx) {
   solve_bwd_t<Left, Kind, kDyn, kDyn>(ctx);
 }
 
-int64_t left_solve_scratch(const Op& op, const Slot*) {
-  const int64_t n = op.idata[0];
+int64_t left_solve_scratch(const KernelShape& shape) {
+  const int64_t n = shape.idata[0];
   // Inactive/value-only plain solves use LU and have no QR to retain.
-  return (op.variant & 1u) && n > 0 ? n * (n + 1) : 0;
+  return (shape.variant & 1u) && n > 0 ? n * (n + 1) : 0;
 }
 
 template <bool Left>

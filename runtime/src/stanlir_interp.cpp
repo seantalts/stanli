@@ -6997,22 +6997,7 @@ SiteStorage::SiteStorage(const Module& m) {
     site_fns_.push_back(reinterpret_cast<const void*>(s.forward));
     site_fns_.push_back(reinterpret_cast<const void*>(s.backward));
     if (s.make_state) {
-      // The Op and slot lengths that make_state sizes its state from.
-      stanli::Op op;
-      op.opcode = s.opcode;
-      op.variant = s.variant;
-      op.n_in = s.n_in;
-      op.out = s.n_in;
-      op.idata = s.idata.empty() ? nullptr : s.idata.data();
-      op.n_idata = (int64_t)s.idata.size();
-      op.udata = s.udata.get();
-      std::vector<Slot> slots((size_t)s.n_in + 1);
-      for (int j = 0; j < s.n_in; ++j) {
-        op.in[j] = j;
-        slots[(size_t)j].len = s.in_len[(size_t)j];
-      }
-      slots.back().len = s.out_len;
-      states_[k].reset(s.make_state(op, slots.data()));
+      states_[k].reset(s.make_state(kernel_shape(s)));
       state_ptrs_[k] = states_[k].get();
     }
   }

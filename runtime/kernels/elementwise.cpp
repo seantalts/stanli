@@ -413,9 +413,8 @@ void extrema_vec_bwd(KernelCtx& ctx) {
 
 // One selected coefficient for reverse mode. Phased reductions are emitted
 // only for the forward double path.
-int64_t extrema_scratch(const Op& op, const Slot* slots) {
-  (void)slots;
-  if ((op.variant & 4u) != 0) return 0;
+int64_t extrema_scratch(const KernelShape& shape) {
+  if ((shape.variant & 4u) != 0) return 0;
   return 1;
 }
 

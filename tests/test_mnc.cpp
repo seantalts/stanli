@@ -301,22 +301,17 @@ int64_t scratch_for(uint8_t variant, int n, int m, int64_t y_len,
   if (!kernel || !kernel->scratch_size) return -1;
   const std::vector<int> dims =
       testutil::vectorized_idata({}, n, {m, 1}, m > 1 ? 1 : 0);
-  Slot slots[4];
-  slots[0].len = y_len;
-  slots[1].len = mu_len;
-  slots[2].len = L_len;
-  slots[3].len = 1;
-  Op op;
+  KernelShape op;
+  op.in_len[0] = y_len;
+  op.in_len[1] = mu_len;
+  op.in_len[2] = L_len;
+  op.out_len = 1;
   op.opcode = OP_MULTI_NORMAL_CHOL_LPDF;
   op.variant = variant;
-  op.in[0] = 0;
-  op.in[1] = 1;
-  op.in[2] = 2;
   op.n_in = 3;
-  op.out = 3;
   op.idata = dims.data();
   op.n_idata = (int64_t)dims.size();
-  return kernel->scratch_size(op, slots);
+  return kernel->scratch_size(op);
 }
 
 template <typename F>

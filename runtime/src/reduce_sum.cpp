@@ -51,20 +51,19 @@ struct ReductionState : KernelState {
   KernelCtx* context = nullptr;
   bool values_only = false, ready = false;
 
-  explicit ReductionState(const ReduceSumSpec& spec, const Op& op,
-                          const Slot* slots) {
+  explicit ReductionState(const ReduceSumSpec& spec, const KernelShape& shape) {
     if (spec.children.empty())
       throw std::logic_error("empty retained reduction");
     for (size_t c = 0; c < spec.children.size(); ++c) {
       const auto& program = spec.children[c];
       if (!program.program)
         throw std::logic_error("reduction child has no StanLIR program");
-      children.push_back(program_child(program, op, slots));
+      children.push_back(program_child(program, shape));
     }
-    partials.resize(size_t(op.n_in));
-    touched.assign(size_t(op.n_in), {0, 0});
-    for (int k = 0; k < op.n_in; ++k) {
-      int64_t lo = slots[op.in[k]].len, hi = 0;
+    partials.resize(size_t(shape.n_in));
+    touched.assign(size_t(shape.n_in), {0, 0});
+    for (int k = 0; k < shape.n_in; ++k) {
+      int64_t lo = shape.in_len[k], hi = 0;
       for (const auto& child : children)
         for (const auto& in : child.bindings)
           if (in.gradient >= 0 && in.input == k && in.len) {
@@ -73,12 +72,12 @@ struct ReductionState : KernelState {
           }
       if (lo >= hi) continue;
       touched[size_t(k)] = {lo, hi};
-      partials[size_t(k)].assign(size_t(slots[op.in[k]].len), 0.0);
+      partials[size_t(k)].assign(size_t(shape.in_len[k]), 0.0);
     }
   }
   // A child's runner, its windows as bindings.
-  static Child program_child(const ReduceSumSpec::Child& program, const Op& op,
-                             const Slot* slots) {
+  static Child program_child(const ReduceSumSpec::Child& program,
+                             const KernelShape& shape) {
     Child child;
     const ir::StanLirProgram& p = *program.program;
     if (p.n_outputs() != 1 || p.has_target)
@@ -87,9 +86,9 @@ struct ReductionState : KernelState {
     child.input.assign(size_t(p.n_inputs()), 0.0);
     child.gradient.assign(child.input.size(), 0.0);
     for (const auto& w : program.windows) {
-      if (w.input < 0 || w.input >= op.n_in || w.offset < 0 || w.len < 0 ||
-          w.at < 0 || w.offset > slots[op.in[w.input]].len ||
-          w.len > slots[op.in[w.input]].len - w.offset ||
+      if (w.input < 0 || w.input >= shape.n_in || w.offset < 0 || w.len < 0 ||
+          w.at < 0 || w.offset > shape.in_len[w.input] ||
+          w.len > shape.in_len[w.input] - w.offset ||
           w.at > int64_t(child.input.size()) ||
           w.len > int64_t(child.input.size()) - w.at)
         throw std::logic_error("invalid reduction window");
@@ -203,10 +202,10 @@ void backward(KernelCtx& c) {
     for (int64_t j = begin; j < end; ++j) adj[j] += seed * partial[j];
   }
 }
-KernelState* make_state(const Op& op, const Slot* slots) {
-  if (!op.udata) throw std::logic_error("missing reduction program");
-  return new ReductionState(*static_cast<const ReduceSumSpec*>(op.udata), op,
-                            slots);
+KernelState* make_state(const KernelShape& shape) {
+  if (!shape.udata) throw std::logic_error("missing reduction program");
+  return new ReductionState(*static_cast<const ReduceSumSpec*>(shape.udata),
+                            shape);
 }
 }  // namespace
 void register_reduce_sum_kernel() {

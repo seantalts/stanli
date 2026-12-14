@@ -35,9 +35,9 @@ import time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
-from cmdstan_ref import compile_cmd, point_results  # noqa: E402
+from check_status import parse_status, point_results  # noqa: E402
+from cmdstan_ref import compile_cmd, driver_digest  # noqa: E402
 from corpus_inventory import stanc3_good_models  # noqa: E402
-from verify_refs import parse_status  # noqa: E402
 import toolchain  # noqa: E402
 
 CORPUS = REPO / "deps" / "stanc3-src" / "test" / "integration" / "good"
@@ -87,7 +87,7 @@ def last_line(text, limit=200):
 
 def stamp():
     head = run(["git", "-C", CMDSTAN, "rev-parse", "HEAD"], 30)
-    return {"driver_sha256": sha256(DRIVER.read_bytes()),
+    return {"driver_sha256": driver_digest(DRIVER),
             "stanc_sha256": sha256(STANC.read_bytes()),
             "cmdstan_head": head.stdout.strip() if head else "unknown",
             "stanc_flags": STANC_FLAGS, "opt": OPT}
@@ -130,7 +130,7 @@ def build(model, model_sha, want, objs):
 def driver_object(objs):
     """ref_driver.cpp compiled once with the prebuilt objects' flags."""
     flags = json.loads((objs / "FLAGS").read_text())
-    out = CACHE / f"driver-{sha256(DRIVER.read_bytes())[:16]}.o"
+    out = CACHE / f"driver-{driver_digest(DRIVER)[:16]}.o"
     if not out.exists():
         CACHE.mkdir(exist_ok=True)
         tmp = out.with_suffix(f".{os.getpid()}.tmp")

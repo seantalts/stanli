@@ -76,7 +76,7 @@ void test_broadcast_scalar_adjoints() {
     const int s = g.add_slot(1, true);
     const int xs = g.add_slot(kN, false), ws = g.add_slot(kN, false);
     const int t = g.add_slot(kN, false);
-    Op op;
+    OpListOp op;
     op.opcode = c.opcode;
     op.out = t;
     op.n_in = c.n_in;

@@ -74,12 +74,12 @@ void compare(Kind kind, Mat a, Mat b, int fixture) {
     ctx.in[bi] = {b.data(), b.size()};
     ctx.out = {result.data(), result.size()};
     const Kernel& kernel = *find_kernel(op);
-    Op shape;
+    KernelShape shape;
     shape.variant = ctx.variant;
     shape.idata = dims;
     shape.n_idata = 2;
-    std::vector<double> scratch(
-        kernel.scratch_size ? kernel.scratch_size(shape, nullptr) : 0);
+    std::vector<double> scratch(kernel.scratch_size ? kernel.scratch_size(shape)
+                                                    : 0);
     ctx.scratch = scratch.empty() ? nullptr : scratch.data();
     kernel.forward(ctx);
     return result;

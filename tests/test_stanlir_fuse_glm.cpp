@@ -288,13 +288,13 @@ Built build(const Case& c, const Values& v) {
 Built build_fused(const Case& c, const Values& v) {
   Built b = build(c, v);
   OpList& g = b.g;
-  const Op glm = [&] {
-    for (const Op& op : g.ops)
+  const OpListOp glm = [&] {
+    for (const OpListOp& op : g.ops)
       if (op.opcode == opcode_of(c.fam)) return op;
     throw std::logic_error("no GLM op");
   }();
   // The outputs of the replaced ops are no longer written.
-  for (const Op& op : g.ops)
+  for (const OpListOp& op : g.ops)
     if (op.out != b.lp) g.slots[(size_t)op.out].len = 0;
   g.ops.clear();
   const auto slot_len = [&](int s) { return g.slots[(size_t)s].len; };
@@ -384,7 +384,7 @@ Built build_fused(const Case& c, const Values& v) {
     idata.push_back(role_slot[r] >= 0 ? static_cast<int>(slot_len(role_slot[r]))
                                       : 0);
   }
-  Op fused;
+  OpListOp fused;
   fused.opcode = OP_FUSED_GLM_GATHER;
   fused.out = b.lp;
   fused.n_in = 0;

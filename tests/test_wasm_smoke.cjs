@@ -35,9 +35,10 @@ function readRepo(rel) {
   return fs.readFileSync(path.join(repo, rel), "utf8");
 }
 
-// Deterministic non-zero evaluation point matching tools/wasm_check.cjs point 0.
+// Deterministic non-zero evaluation point: stanli_check's point 0.
+const checkProtocol = require(path.join(repo, "tools", "check_protocol.cjs"));
 function evalPoint(i) {
-  return 0.1 + 0.05 * (i % 7) - 0.15 * (i % 3);
+  return checkProtocol.evalPoint(i, 0);
 }
 
 // Diverse model suite covering StanLIR features without external downloads:

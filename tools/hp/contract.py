@@ -38,8 +38,13 @@ never from the engine under test, so a wrong value cannot widen its own
 bound.
 """
 import math
+import pathlib
 import random
+import sys
 from fractions import Fraction
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from check_status import eval_point as point_value  # noqa: E402,F401
 
 U = 2.0 ** -53
 K = 20
@@ -201,30 +206,8 @@ def nudge_scale(value, nudged_values):
 
 # --- evaluation points -------------------------------------------------------
 
-def _mix(i):
-    """stanli_check's splitmix64 hash of index i, as a double in [0, 1)
-    (check_point in tests/cross_path.hpp)."""
-    m = (1 << 64) - 1
-    z = (i + 0x9E3779B97F4A7C15) & m
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & m
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & m
-    z ^= z >> 31
-    return float(z >> 11) * 2.0 ** -53
-
-
-def point_value(i, variant):
-    """Coordinate i of stanli_check's point `variant` (check_point in
-    tests/cross_path.hpp): 0 to 2 are the recorded CmdStan points, 3 and 4
-    are stanli_check's extra variants."""
-    if variant == 1:
-        return 0.02 * float((i % 5) - 2)
-    if variant == 2:
-        return 0.0
-    if variant in (3, 4):
-        u = _mix(i)
-        return -1.5 + 3.0 * u if variant == 3 else 0.1 + 0.8 * u
-    return 0.1 + 0.05 * float(i % 7) - 0.15 * float(i % 3)
-
+# point_value(i, variant), imported above, is check_status.eval_point:
+# stanli_check's point `variant` (tools/check_protocol.hpp).
 
 NEAR_DELTA = 1e-3
 NEAR_COUNT = 3

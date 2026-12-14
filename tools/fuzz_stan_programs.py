@@ -30,6 +30,8 @@ import sys
 import tempfile
 import time
 
+import check_status
+
 try:
     import mpmath
 except ImportError:
@@ -66,48 +68,7 @@ def run_check(check_bin: str, stan_path: pathlib.Path, data_path: pathlib.Path,
         return None, f"{context} [{arm}]: launch error: {exc}"
 
 
-def parse_points_output(stdout: str,
-                        expected_points: list[int]) -> tuple[dict[int, tuple[str, list[float], str]], str | None]:
-    """Parse POINT <k> + OK/EVAL_FAIL blocks from stanli_check --points."""
-    parsed: dict[int, tuple[str, list[float], str]] = {}
-    cur_pt: int | None = None
-    for raw in stdout.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith("POINT "):
-            toks = line.split()
-            if len(toks) != 2 or not toks[1].lstrip("-").isdigit():
-                return parsed, f"malformed POINT line: {line!r}"
-            cur_pt = int(toks[1])
-            continue
-        if line.startswith("OK "):
-            pt_key = cur_pt if cur_pt is not None else (
-                expected_points[0] if len(expected_points) == 1 else None)
-            if pt_key is None:
-                return parsed, f"OK line without preceding POINT header: {line!r}"
-            if pt_key in parsed:
-                return parsed, f"duplicate result for point {pt_key}"
-            try:
-                vals = [float(tok) for tok in line.split()[1:]]
-            except ValueError as exc:
-                return parsed, f"non-numeric OK line for point {pt_key}: {exc}"
-            parsed[pt_key] = ("OK", vals, "")
-        elif line.startswith("EVAL_FAIL"):
-            pt_key = cur_pt if cur_pt is not None else (
-                expected_points[0] if len(expected_points) == 1 else None)
-            if pt_key is None:
-                return parsed, f"EVAL_FAIL without preceding POINT header: {line!r}"
-            if pt_key in parsed:
-                return parsed, f"duplicate result for point {pt_key}"
-            parsed[pt_key] = ("EVAL_FAIL", [], line[len("EVAL_FAIL"):].strip())
-    missing = [p for p in expected_points if p not in parsed]
-    if missing:
-        return parsed, f"missing evaluation rows for points {missing} (stdout={stdout.strip()[:200]!r})"
-    extra = [p for p in parsed if p not in expected_points]
-    if extra:
-        return parsed, f"unexpected point rows {extra}"
-    return parsed, None
+parse_points_output = check_status.parse_points_strict
 
 
 def verify_jit_executed(stderr: str, context: str) -> str | None:

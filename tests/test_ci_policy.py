@@ -693,6 +693,7 @@ class CiPolicyTest(unittest.TestCase):
               "tools/publish_corpus_bench.py"], "false", "false", "false"),
             (["output/other/file.json"], "true", "false", "false"),
             (["tools/bench_select.py"], "true", "false", "false"),
+            (["tests/test_check_protocol.py"], "false", "false", "false"),
         ]
         # Every path that can change a value of the macOS arm64 replay, or
         # the replay itself.

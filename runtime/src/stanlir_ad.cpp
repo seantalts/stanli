@@ -61,27 +61,10 @@ namespace ir {
 
 namespace {
 
-// The kernel's scratch_size for a call with the site's sizes; the kernel
-// reads them from an Op and its slots, so describe the call that way. With
-// `unit_seed`, the call carries Op::unit_seed. -1: the kernel refuses.
+// The kernel's scratch_size for a call with the site's sizes. With
+// `unit_seed`, the call carries the unit-seed mark. -1: the kernel refuses.
 int64_t site_scratch_len(const Kernel& k, const KernelSite& s, bool unit_seed) {
-  if (!k.scratch_size) return 0;
-  stanli::Op op;
-  op.opcode = s.opcode;
-  op.variant = s.variant;
-  op.n_in = s.n_in;
-  op.out = s.n_in;
-  op.idata = s.idata.empty() ? nullptr : s.idata.data();
-  op.n_idata = (int64_t)s.idata.size();
-  op.udata = s.udata.get();
-  op.unit_seed = unit_seed ? 1 : 0;
-  std::vector<Slot> slots((size_t)s.n_in + 1);
-  for (int j = 0; j < s.n_in; ++j) {
-    op.in[j] = j;
-    slots[(size_t)j].len = s.in_len[(size_t)j];
-  }
-  slots.back().len = s.out_len;
-  return k.scratch_size(op, slots.data());
+  return k.scratch_size ? k.scratch_size(kernel_shape(s, unit_seed)) : 0;
 }
 
 }  // namespace

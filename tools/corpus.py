@@ -19,9 +19,9 @@ import tempfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 from corpus_inventory import corpus_cases, materialize_data  # noqa: E402
+from check_status import parse_status  # noqa: E402
 from numerical_gates import NOTES  # noqa: E402
-from verify_refs import (REFS_PATH, default_check_bin, load_refs,
-                         parse_status)  # noqa: E402
+from verify_refs import REFS_PATH, default_check_bin, load_refs  # noqa: E402
 
 CHECK = default_check_bin()
 

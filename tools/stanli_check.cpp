@@ -35,6 +35,7 @@
 //   --cross   the cross-path agreement matrix: recompile once per engine
 //             configuration and demand the answers agree bitwise
 #include "../tests/cross_path.hpp"
+#include "check_protocol.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/mir_decode.hpp>
@@ -59,7 +60,9 @@
 #include <string>
 #include <vector>
 
-using stanli::cross::check_point;
+using stanli::check_protocol::eval_point;
+using stanli::check_protocol::one_line;
+using stanli::check_protocol::parse_points;
 using Json = nlohmann::json;
 
 // The JSON-lines status file. Every record is flushed when written, so a
@@ -115,36 +118,6 @@ static Json failure(const char* stage, const std::exception& e) {
           {"stage", stage},
           {"error", error_kind(e)},
           {"message", e.what()}};
-}
-
-static std::string one_line(std::string s) {
-  while (!s.empty() &&
-         (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
-    s.pop_back();
-  std::string out;
-  for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
-    if (s[i] == '\n' || s[i] == '\r')
-      out += " | ";
-    else
-      out += s[i];
-  }
-  return out;
-}
-
-static bool parse_points(const std::string& list, std::vector<int>* out) {
-  size_t pos = 0;
-  while (pos <= list.size()) {
-    size_t comma = list.find(',', pos);
-    if (comma == std::string::npos) comma = list.size();
-    const std::string tok = list.substr(pos, comma - pos);
-    char* end = nullptr;
-    const long v = std::strtol(tok.c_str(), &end, 10);
-    if (tok.empty() || *end != '\0' || v < 0) return false;
-    out->push_back(static_cast<int>(v));
-    pos = comma + 1;
-  }
-  return true;
 }
 
 // MSVC's printf writes NaN as -nan(ind), which no reader parses.
@@ -502,7 +475,7 @@ int main(int argc, char** argv) {
         try {
           std::vector<double> theta((size_t)m->n_free);
           for (int64_t i = 0; i < m->n_free; ++i)
-            theta[(size_t)i] = check_point(i, v);
+            theta[(size_t)i] = eval_point(i, v);
           Clock::time_point lp_end;
           stanli::oracle::PointResult r = stanli::oracle::evaluate(
               *m, theta,
@@ -636,7 +609,7 @@ int main(int argc, char** argv) {
       stanli::Executor& ex = *ex_store;
       const int64_t n = ex.n_params();
       for (int64_t i = 0; i < n; ++i)
-        ex.params_data()[i] = check_point(i, variant);
+        ex.params_data()[i] = eval_point(i, variant);
       std::vector<double> grad(n, 0.0);
       const double lp = ex.gradient(grad.data());
       // A nonfinite value is reported, not refused. ref_driver.cpp -- the
@@ -705,7 +678,7 @@ int main(int argc, char** argv) {
           }
           stanli::Executor& wex = *wex_store;
           for (int64_t i = 0; i < wex.n_params(); ++i)
-            wex.params_data()[i] = check_point(i, variant);
+            wex.params_data()[i] = eval_point(i, variant);
           stanli::WaRng rng(1234);
           wex.run_forward_only(stanli::EvalState{&rng});
           int64_t width = 0, bad = 0;
@@ -738,7 +711,7 @@ int main(int argc, char** argv) {
         int evaluated = 0;
         for (int k = 1; k <= sweep; ++k) {
           for (int64_t i = 0; i < n; ++i)
-            ex.params_data()[i] = check_point(i, variant) +
+            ex.params_data()[i] = eval_point(i, variant) +
                                   0.6 * std::sin(1.9 * k + 2.3 * i + 0.4) +
                                   0.2 * (k - sweep / 2);
           try {
@@ -751,7 +724,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "SWEEP %d points, %d evaluated\n", sweep,
                      evaluated);
         for (int64_t i = 0; i < n; ++i)
-          ex.params_data()[i] = check_point(i, variant);
+          ex.params_data()[i] = eval_point(i, variant);
         std::fill(grad.begin(), grad.end(), 0.0);
         print_sweep_point(0, ex.gradient(grad.data()), grad);
       }

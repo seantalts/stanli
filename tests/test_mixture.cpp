@@ -83,7 +83,7 @@ static std::vector<double> run_weighted(
   const int out = g.add_slot(out_len, false);
   const int ws = g.add_slot(out_len, false);
   const int lp = g.add_slot(1, false);
-  stanli::Op op;
+  stanli::OpListOp op;
   op.opcode = opcode;
   op.out = out;
   for (int s : slots) op.in[op.n_in++] = s;
@@ -150,7 +150,7 @@ static OpRun run_fused(uint16_t opcode, int64_t n,
   }
   const int out = g.add_slot(n, false);
   const int lp = g.add_slot(1, false);
-  stanli::Op op;
+  stanli::OpListOp op;
   op.opcode = opcode;
   op.out = out;
   for (int s : slots) op.in[op.n_in++] = s;
@@ -191,7 +191,7 @@ static OpRun run_unrolled(uint16_t opcode, int64_t n,
       }
     }
     const int fi = g.add_slot(1, false);
-    stanli::Op op;
+    stanli::OpListOp op;
     op.opcode = opcode;
     op.out = fi;
     for (int s : args) op.in[op.n_in++] = s;

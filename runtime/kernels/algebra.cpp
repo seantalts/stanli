@@ -24,9 +24,18 @@
 namespace stanli {
 namespace {
 
+struct AlgebraState : KernelState {
+  CallbackRunner runner;
+};
+
+KernelState* make_algebra_state(const KernelShape&) {
+  return new AlgebraState();
+}
+
 // Both solver functors are non-owning and trivially destructible: Stan Math's
 // reverse_pass_callback captures the functor by value in the autodiff arena,
-// where destructors never run. The caller owns the CallbackRunner on the stack.
+// where destructors never run. CallbackRunner lives in AlgebraState (or a
+// caller-owned fallback frame that outlives the solve and Jacobian sweep).
 struct MirSystem {
   const AlgebraSpec* spec;
   CallbackRunner* runner = nullptr;
@@ -105,9 +114,12 @@ void algebra_fwd(KernelCtx& ctx) {
   Eigen::Map<const Eigen::VectorXd> y(ctx.in[1].data, ctx.in[1].len);
 
   // Stan's adapter retains the system by reference or arena copy for its
-  // deferred reverse-pass callback, so runner and both functors must outlive
-  // the complete solve and Jacobian sweep.
-  CallbackRunner runner{spec.prog};
+  // deferred reverse-pass callback, so runner must outlive the complete solve
+  // and Jacobian sweep.
+  CallbackRunner local_runner;
+  CallbackRunner& runner =
+      ctx.state ? static_cast<AlgebraState*>(ctx.state)->runner : local_runner;
+  if (spec.prog) runner.bind(spec.prog);
   const MirSystem system{&spec, &runner};
   const MirVariadicSystem variadic_system{&spec, &runner};
 
@@ -158,15 +170,16 @@ void algebra_bwd(KernelCtx& ctx) {
   scatter_jacobian_bwd(ctx, 1, 2, static_cast<uint8_t>(ctx.variant & 0x1u));
 }
 
-int64_t algebra_scratch(const Op& op, const Slot* slots) {
-  return jacobian_scratch(op, slots, 1, 2, (op.variant & 0x1u) != 0);
+int64_t algebra_scratch(const KernelShape& shape) {
+  return jacobian_scratch(shape, 1, 2, (shape.variant & 0x1u) != 0);
 }
 
 }  // namespace
 
 void register_algebra_kernels() {
-  register_kernel(OP_ALGEBRA_SOLVER,
-                  Kernel{algebra_fwd, algebra_bwd, algebra_scratch});
+  register_kernel(
+      OP_ALGEBRA_SOLVER,
+      Kernel{algebra_fwd, algebra_bwd, algebra_scratch, make_algebra_state});
 }
 
 }  // namespace stanli

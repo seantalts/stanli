@@ -457,12 +457,11 @@ static void solve_case(bool left, SolveKindTag kind, uint16_t opcode, int n,
   const uint8_t detail = static_cast<uint8_t>(activity);
   ctx.variant = 1u | (vec ? 2u : 0u) | (detail << 2);
   const Kernel& kern = *find_kernel(opcode);
-  Op shape;
+  KernelShape shape;
   shape.variant = ctx.variant;
   shape.idata = dims;
   shape.n_idata = 2;
-  std::vector<double> scratch(
-      kern.scratch_size ? kern.scratch_size(shape, nullptr) : 0);
+  std::vector<double> scratch(kern.scratch_size ? kern.scratch_size(shape) : 0);
   ctx.scratch = scratch.empty() ? nullptr : scratch.data();
   kern.forward(ctx);
   kern.backward(ctx);
@@ -670,13 +669,13 @@ static Outcome run_problem(const Problem& p, bool fixed) {
   ctx.out_adj = seed[0];
   ctx.out_adj_vec = {seed.data(), p.out_len};
   const Kernel& kern = *find_kernel(p.opcode);
-  Op shape;
+  KernelShape shape;
   shape.variant = p.variant;
   shape.idata = dims;
   shape.n_idata = p.n_idata;
   Buf scratch(256);
   if (kern.scratch_size && p.opcode != OP_MULTI_NORMAL_CHOL_LPDF)
-    scratch.resize(std::max<int64_t>(1, kern.scratch_size(shape, nullptr)));
+    scratch.resize(std::max<int64_t>(1, kern.scratch_size(shape)));
   ctx.scratch = scratch.data();
   Outcome result;
   try {

@@ -246,14 +246,13 @@ void check_differential(const DlmInputs& d, bool propto, bool active_flag,
   const uint8_t variant = static_cast<uint8_t>(
       (propto ? 1u : 0u) | (propto && active_flag ? kMatrixActiveForward : 0u));
 
-  Op op;
+  KernelShape op;
   op.opcode = OP_GAUSSIAN_DLM_OBS_LPDF;
   op.variant = variant;
   op.n_in = 2;
   op.idata = idata;
   op.n_idata = 4;
-  const int64_t need_scratch =
-      k->scratch_size ? k->scratch_size(op, nullptr) : 0;
+  const int64_t need_scratch = k->scratch_size ? k->scratch_size(op) : 0;
   std::vector<double> scratch(static_cast<size_t>(need_scratch), -999.0);
 
   KernelCtx ctx;
@@ -448,14 +447,13 @@ void test_differential_grid() {
     int idata[4] = {base.r, base.T, base.n, 0};
     using namespace stanli;
     const Kernel* k = find_kernel(OP_GAUSSIAN_DLM_OBS_LPDF);
-    Op op;
+    KernelShape op;
     op.opcode = OP_GAUSSIAN_DLM_OBS_LPDF;
     op.variant = 0;
     op.n_in = 2;
     op.idata = idata;
     op.n_idata = 4;
-    std::vector<double> scratch(
-        static_cast<size_t>(k->scratch_size(op, nullptr)), 0.0);
+    std::vector<double> scratch(static_cast<size_t>(k->scratch_size(op)), 0.0);
 
     auto eval_lp = [&](const DlmInputs& x) {
       std::vector<double> xp = x.pack();
@@ -544,13 +542,13 @@ void run_fwd_only(const DlmInputs& d, bool propto = false,
   int idata[4] = {d.r, d.T, d.n, d.v_matrix ? 1 : 0};
   const uint8_t variant = static_cast<uint8_t>(
       (propto ? 1u : 0u) | (propto && active_flag ? kMatrixActiveForward : 0u));
-  Op op;
+  KernelShape op;
   op.opcode = OP_GAUSSIAN_DLM_OBS_LPDF;
   op.variant = variant;
   op.n_in = 2;
   op.idata = idata;
   op.n_idata = 4;
-  const int64_t need = k->scratch_size ? k->scratch_size(op, nullptr) : 0;
+  const int64_t need = k->scratch_size ? k->scratch_size(op) : 0;
   std::vector<double> scratch(static_cast<size_t>(need), 0.0);
 
   KernelCtx ctx;
@@ -862,10 +860,8 @@ void test_program_call_var_replay() {
       std::printf("FAIL bind_call failed\n");
       return;
     }
-    call.scratch_len = static_cast<int32_t>(kernel_call_scratch(
-        k->scratch_size, call.opcode, call.variant, call.n_in, call.in_len,
-        call.out_len, call.idata.data(),
-        static_cast<int64_t>(call.idata.size()), nullptr));
+    call.scratch_len = static_cast<int32_t>(
+        k->scratch_size ? k->scratch_size(call_shape(call)) : 0);
     call.scratch = call.out + 1;
     const size_t n_regs = static_cast<size_t>(call.scratch + call.scratch_len);
 

@@ -585,9 +585,7 @@ void sort_bwd(KernelCtx& ctx) {
   for (int64_t k = 0; k < n; ++k)
     ctx.in_adj[0].data[static_cast<int64_t>(order[k])] += radj[k];
 }
-int64_t sort_scratch(const Op& op, const Slot* slots) {
-  return slots[op.in[0]].len;
-}
+int64_t sort_scratch(const KernelShape& shape) { return shape.in_len[0]; }
 
 void ordering_fwd(KernelCtx& ctx) {
   const double* x = ctx.in[0].data;
@@ -830,9 +828,7 @@ void dispersion_bwd(KernelCtx& ctx) {
     ctx.in_adj[0].data[i] += ctx.out_adj * ctx.scratch[i];
 }
 
-int64_t dispersion_scratch(const Op& op, const Slot* slots) {
-  return slots[op.in[0]].len;
-}
+int64_t dispersion_scratch(const KernelShape& shape) { return shape.in_len[0]; }
 
 // Generated from STANLI_SCALAR_UNARY_LIST (optable.hpp): the value in the
 // forward, the ordered delta and its pullback topology in the backward.

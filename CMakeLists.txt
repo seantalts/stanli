@@ -1361,6 +1361,14 @@ add_executable(bench_grad tools/bench_grad.cpp
 add_executable(test_benchmark_timer tests/test_benchmark_timer.cpp)
 target_compile_options(test_benchmark_timer PRIVATE -ffp-contract=off)
 add_test(NAME test_benchmark_timer COMMAND test_benchmark_timer)
+# The evaluation points of tools/check_protocol.hpp, compared bit for bit
+# with the Python and JavaScript copies.
+add_executable(check_protocol_points tests/check_protocol_points.cpp)
+target_compile_options(check_protocol_points PRIVATE -ffp-contract=off)
+add_test(NAME test_check_protocol
+  COMMAND ${Python3_EXECUTABLE} tests/test_check_protocol.py
+          $<TARGET_FILE:check_protocol_points>
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 if(STANLI_ENABLE_JIT)
   # Self-contained: the JIT crate's C ABI only, no Stan runtime. No FP
   # contraction, so the scalar GLM reference rounds like the JIT, which never
@@ -1755,7 +1763,8 @@ set(STANLI_TESTS
   test_stanlir_background_jit
   test_stanlir_reroll test_stanlir_profile test_stanlir_wasm_emit
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
-  test_odevariadic test_callback_values test_algebra test_brmsmono
+  test_odevariadic test_callback_values test_algebra
+  test_callback_runner_lifetime test_brmsmono
   test_udf_activity
   test_reduce_sum test_row_kernel test_parfor_loops
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
@@ -2528,7 +2537,7 @@ set(STANLI_SAN_PR_TESTS
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile test_stanlir_wasm_emit
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
-  test_wa_parallel
+  test_wa_parallel test_callback_runner_lifetime
   # These exist only with STANLI_EMBED_STANC (the _jit ones also need the
   # JIT). The CI sanitizer jobs do not set it, so only a local sanitizer
   # build with the embedded stanc3 runs them.

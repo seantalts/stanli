@@ -12,10 +12,26 @@ subprocesses, so those stay per-caller parameters.
 it); without it the reference binary forms FMAs and drifts a few ULP from
 what CmdStan actually computes, which is the whole point of the binary.
 """
-import re
+import hashlib
+import pathlib
 import subprocess
 
-from verify_refs import parse_status
+from check_status import (accepted, parse_status,  # noqa: F401
+                          point_results, split_points)
+
+# ref_driver.cpp includes this header, so a reference binary depends on it.
+PROTOCOL = pathlib.Path(__file__).resolve().parent / "check_protocol.hpp"
+
+
+def driver_digest(driver):
+    """sha256 of a driver's source together with tools/check_protocol.hpp,
+    independent of Git's Windows newline conversion. A cache of compiled
+    drivers keys on this, so that a change to the shared header rebuilds."""
+    h = hashlib.sha256()
+    for path in (pathlib.Path(driver), PROTOCOL):
+        h.update(path.read_bytes().replace(b"\r\n", b"\n"))
+    return h.hexdigest()
+
 
 SUNDIALS_LIBS = ("cvodes", "idas", "kinsol", "nvecserial")
 
@@ -54,33 +70,6 @@ def _plain(cmd):
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
-_POINT_HEADER = re.compile(r"POINT (\d+)")
-
-
-def split_points(out):
-    """Split `--points` output of stanli_check or ref_driver per point.
-
-    Returns {point: text} in the order the points ran, where text is
-    exactly what `--point k` would have printed. A failure that precedes
-    every point (COMPILE_FAIL, DATA_FAIL) leaves the result empty; read it
-    with parse_status on the whole output.
-    """
-    blocks, current = {}, None
-    for line in out.splitlines(keepends=True):
-        m = _POINT_HEADER.fullmatch(line.rstrip("\r\n"))
-        if m and (current is None or int(m.group(1)) not in blocks):
-            current = int(m.group(1))
-            blocks[current] = ""
-        elif current is not None:
-            blocks[current] += line
-    return blocks
-
-
-def point_results(out):
-    """{point: result fields} for `--points` output; see parse_status."""
-    return {k: parse_status(text) for k, text in split_points(out).items()}
-
-
 def build_reference(cs, workdir, stan, driver, stanc, name="ref", opt="-O1",
                     sundials=True, run=_plain, trim=90):
     """stanc + compile in workdir; returns (exe, None) or (None, reason)."""
@@ -116,10 +105,12 @@ def compare_points(ref_exe, check_bin, stan, data, metric, n=3,
                    str(point)])
         rf = parse_status(ref.stdout)
         gf = parse_status(got.stdout)
-        if rf[:1] == ["OK"] and all(x != x for x in
-                                    (float(v) for v in rf[1:])):
-            rf = []
-        ref_ok, got_ok = rf[:1] == ["OK"], gf[:1] == ["OK"]
+        # An all-nan row, or a bare OK line, counts as a rejection. all()
+        # stops at the first value that is not nan, so a word after it is
+        # never parsed; accepted() would parse every value first.
+        ref_ok = rf[:1] == ["OK"] and len(rf) > 1 and not all(
+            v != v for v in (float(x) for x in rf[1:]))
+        got_ok = gf[:1] == ["OK"]
         if not ref_ok or not got_ok:
             if ref_ok != got_ok:
                 return worst, n_cmp, ("one_side_threw", f"point {point}")

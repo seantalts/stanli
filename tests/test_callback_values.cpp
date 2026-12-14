@@ -21,7 +21,7 @@ bool solver(uint16_t opcode) {
   return opcode == OP_ODE || opcode == OP_DAE || opcode == OP_ALGEBRA_SOLVER ||
          opcode == OP_QUADRATURE || opcode == OP_ODE_ADJOINT;
 }
-void check(const stanli::Op& op) {
+void check(const stanli::KernelShape& op) {
   using namespace stanli;
   const std::vector<double> theta{0.1,  0.02, 0.01, 0.01,
                                   0.01, 0.01, 0.01, 0.01};
@@ -71,28 +71,22 @@ void check(const stanli::Op& op) {
   expect_true(
       "scratch callback is registered except for adjoint ODE",
       (kernel->scratch_size != nullptr) == (op.opcode != OP_ODE_ADJOINT));
-  Op shape = op;
-  std::vector<Slot> slots(inputs.size() + 1);
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    shape.in[i] = static_cast<int>(i);
-    slots[i].len = inputs[i].size();
-  }
-  shape.out = static_cast<int>(inputs.size());
-  slots.back().len = 1;
+  KernelShape shape = op;
+  for (size_t i = 0; i < inputs.size(); ++i)
+    shape.in_len[i] = static_cast<int64_t>(inputs[i].size());
+  shape.out_len = 1;
   if (op.opcode == OP_ODE || op.opcode == OP_DAE) {
-    Op active = shape;
+    KernelShape active = shape;
     active.variant = SolverActivity{0x1u}.byte();
     expect_true("an active solver keeps derivative scratch",
-                kernel->scratch_size(active, slots.data()) > 0);
+                kernel->scratch_size(active) > 0);
   }
-  expect_true(
-      "inactive solver needs zero derivative scratch",
-      !kernel->scratch_size || kernel->scratch_size(shape, slots.data()) == 0);
+  expect_true("inactive solver needs zero derivative scratch",
+              !kernel->scratch_size || kernel->scratch_size(shape) == 0);
   // The sizing proof must remain independent of the number of runtime reals.
-  for (size_t i = 0; i < inputs.size(); ++i) slots[i].len = 1000000;
-  expect_true(
-      "large inactive solver still needs zero derivative scratch",
-      !kernel->scratch_size || kernel->scratch_size(shape, slots.data()) == 0);
+  for (size_t i = 0; i < inputs.size(); ++i) shape.in_len[i] = 1000000;
+  expect_true("large inactive solver still needs zero derivative scratch",
+              !kernel->scratch_size || kernel->scratch_size(shape) == 0);
   KernelCtx ctx;
   ctx.n_in = static_cast<int>(inputs.size());
   ctx.variant = op.variant;
@@ -142,7 +136,7 @@ int main() {
                 call->scratch_len == 0);
     expect_true("value-only CALL has no differentiated inputs",
                 call->adjoint_mask == 0);
-    Op nested;
+    KernelShape nested;
     nested.opcode = call->opcode;
     nested.variant = call->variant;
     nested.n_in = call->n_in;

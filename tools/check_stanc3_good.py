@@ -22,6 +22,7 @@ import json
 import lzma
 import math
 import os
+import platform
 import pathlib
 import re
 import subprocess
@@ -124,47 +125,9 @@ def data_bytes(obj):
 
 
 # ---------------------------------------------------------------------------
-# Parsing driver output.
+# Parsing driver output: check_status.parse_sections.
 
-_STATUS = ("OK", "EVAL_FAIL", "COMPILE_FAIL", "DATA_FAIL")
-
-
-def parse_output(text):
-    """{'pre': status, 'points': {k: {'status', 'wa'}}} from --points output.
-
-    A status is (kind, payload). For OK the payload is the value strings,
-    otherwise the message. 'wa' is ('ok', names, values), ('threw', msg) or
-    None. The last status line of a section wins, so a Stan print earlier
-    in the section cannot shadow it.
-    """
-    sections = {"pre": {"status": None, "wa": None}}
-    order, current = [], "pre"
-    names = None
-    for line in text.splitlines():
-        head, _, tail = line.partition(" ")
-        if head == "POINT" and tail.strip().isdigit():
-            current = int(tail)
-            sections[current] = {"status": None, "wa": None}
-            order.append(current)
-            names = None
-        elif head in _STATUS:
-            sections[current]["status"] = (
-                head, tail.split() if head == "OK" else tail.strip())
-        elif head == "WANAMES":
-            if tail.startswith("FAIL"):
-                sections[current]["wa"] = ("threw", tail[4:].strip())
-                names = None
-            else:
-                names = tail.split(",") if tail else []
-        elif head == "WAVALS" and names is not None:
-            values = tail.split()
-            sections[current]["wa"] = ("ok", names, values)
-        elif line == "WANAMES":
-            names = []
-        elif line == "WAVALS" and names is not None:
-            sections[current]["wa"] = ("ok", names, [])
-    return {"pre": sections["pre"]["status"],
-            "points": {k: sections[k] for k in order}}
+parse_output = check_status.parse_sections
 
 
 def run_process(argv, timeout):
@@ -219,11 +182,10 @@ def messages_agree(cmdstan, stanli):
 
 
 def accepted(status):
-    """Did this side return values? An all-NaN row counts as a refusal."""
-    if not status or status[0] != "OK":
-        return False
-    values = [float(x) for x in status[1]]
-    return not (values and all(v != v for v in values))
+    """Did this side return values? An all-NaN row counts as a refusal.
+    `status` is a (kind, payload) pair from parse_output."""
+    return (bool(status) and status[0] == "OK"
+            and check_status.accepted(["OK", *status[1]]))
 
 
 def compare_values(want, got, field, labels=None,
@@ -584,7 +546,22 @@ def update_ledger(ledger, results):
 # Recording. Only this path touches CmdStan.
 
 
+def check_record_scope(same_driver, args, recorded):
+    """Exit unless this recording may keep the models it does not record.
+
+    The references hold one ref_driver_sha256 for the whole corpus. When
+    the driver changed, a recording of part of the corpus would stamp the
+    new digest on rows that the old driver recorded, so --filter and
+    --shard both need the whole corpus then.
+    """
+    if not same_driver and (args.filter or args.shard) and recorded:
+        raise SystemExit("ref_driver.cpp or check_protocol.hpp changed: "
+                         "re-record the whole corpus, without --filter "
+                         "or --shard")
+
+
 def record(models, ctx, args):
+    import cmdstan_ref  # only --record touches CmdStan
     toolchain.require_pinned_toolchain(args.cmdstan, args.stanc)
     flags_file = args.ref_objs / "FLAGS"
     if flags_file.exists():
@@ -592,7 +569,6 @@ def record(models, ctx, args):
         compile_flags = flags["compile"]
         link_tail = flags["link_tail"][:-2]  # drop the "-o ref" placeholder
     else:
-        import cmdstan_ref  # only --record touches CmdStan
         whole = cmdstan_ref.compile_cmd(args.cmdstan, "M", "D", "E")
         compile_flags = whole[:whole.index("-include")]
         link_tail = whole[whole.index("D") + 1:whole.index("-o")]
@@ -602,7 +578,7 @@ def record(models, ctx, args):
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     driver = REPO / "tools" / "ref_driver.cpp"
-    driver_sha = source_digest(driver)[:16]
+    driver_sha = cmdstan_ref.driver_digest(driver)[:16]
     driver_o = work / f"ref_driver-{driver_sha}.o"
     if not driver_o.exists():
         must([*compile_flags, "-c", driver, "-o", str(driver_o) + ".part"])
@@ -705,9 +681,8 @@ def record(models, ctx, args):
     known = set(corpus_models())
     models_out = {p: e for p, e in ctx["refs"]["models"].items() if p in known}
     same_driver = (ctx["refs"].get("toolchain", {}).get("ref_driver_sha256")
-                   == source_digest(driver))
-    if not same_driver and args.filter and ctx["refs"]["models"]:
-        raise SystemExit("ref_driver.cpp changed: re-record the whole corpus")
+                   == cmdstan_ref.driver_digest(driver))
+    check_record_scope(same_driver, args, ctx["refs"]["models"])
     if same_driver and not args.all:
         models = [m for m in models if stale(m, ctx)]
     print(f"recording {len(models)} models", flush=True)
@@ -729,6 +704,17 @@ def record(models, ctx, args):
             done += 1
             if done % 50 == 0:
                 print(f"recorded {done}/{len(models)}", flush=True)
+    if errors and not same_driver and ctx["refs"]["models"]:
+        # A model that failed keeps the row that the old driver recorded.
+        # Writing the new ref_driver_sha256 beside that row would make a
+        # retry treat it as current and skip it, so keep the old file and
+        # let the retry record the whole corpus again. A first recording
+        # has no old rows, so it writes the rows that succeeded.
+        print(f"left {REFERENCES.name} untouched: ref_driver.cpp or "
+              "check_protocol.hpp changed and some models were not "
+              "recorded; fix them and record the whole corpus again",
+              flush=True)
+        return errors
     stanc = pathlib.Path(args.stanc)
     provenance = {
         "stanc_sha256": toolchain.sha256_file(stanc),
@@ -738,8 +724,8 @@ def record(models, ctx, args):
         "compiler": run_process(["clang++", "--version"], 30)[1].splitlines()[0],
         "flags": [f for f in compile_flags[1:]
                   if not f.startswith(("-I", "-O"))],
-        "ref_driver_sha256": source_digest(driver),
-        "platform": f"{os.uname().sysname} {os.uname().machine}",
+        "ref_driver_sha256": cmdstan_ref.driver_digest(driver),
+        "platform": f"{platform.system()} {platform.machine()}",
     }
     for key, sub in (("cmdstan", ""), ("stan", "stan"),
                      ("math", "stan/lib/stan_math")):

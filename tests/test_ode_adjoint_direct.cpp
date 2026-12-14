@@ -43,8 +43,7 @@ struct Run {
 struct Site {
   const ir::KernelSite* site = nullptr;
   const Kernel* kernel = nullptr;
-  Op op;
-  std::vector<Slot> slots;
+  KernelShape shape;
 };
 
 KernelCtx context(const Site& s, Inputs& in, Run& r,
@@ -93,7 +92,7 @@ Run run(const Site& s, Inputs in, const std::vector<double>& weights,
 // The right-hand side as the op hands it to stan-math.
 struct Rhs {
   const OdeAdjointSpec* spec;
-  mutable CallbackRunner runner{spec->prog};
+  CallbackRunner* runner = nullptr;
   template <typename T_t, typename T_y, typename T_p>
   Eigen::Matrix<stan::return_type_t<T_t, typename T_y::Scalar, T_p>, -1, 1>
   operator()(const T_t& t, const T_y& y, std::ostream*,
@@ -102,15 +101,17 @@ struct Rhs {
     using T = stan::return_type_t<T_t, typename T_y::Scalar, T_p>;
     const auto& state = stan::math::to_ref(y);
     Eigen::Matrix<T, -1, 1> out(state.size());
-    run_callback<T>(runner, t, state.data(),
+    run_callback<T>(*runner, t, state.data(),
                     static_cast<const double*>(nullptr), theta.data(),
                     x_r.data(), out.data());
     return out;
   }
 };
+static_assert(std::is_trivially_destructible_v<Rhs>);
 
 // stan-math's adjoint solve with var y0 and theta: its values.
 std::vector<double> var_solution(const OdeAdjointSpec& spec, const Inputs& in) {
+  CallbackRunner runner(spec.prog);
   stan::math::nested_rev_autodiff nested;
   Eigen::Matrix<stan::math::var, -1, 1> y0((Eigen::Index)in.y0.size());
   for (size_t i = 0; i < in.y0.size(); ++i) y0((Eigen::Index)i) = in.y0[i];
@@ -118,7 +119,7 @@ std::vector<double> var_solution(const OdeAdjointSpec& spec, const Inputs& in) {
   std::vector<stan::math::var> ts(in.ts.begin(), in.ts.end());
   stan::math::var t0 = in.t0[0];
   const auto sol = stan::math::ode_adjoint_tol_ctl(
-      Rhs{&spec}, y0, t0, ts, spec.relative_tolerance_forward,
+      Rhs{&spec, &runner}, y0, t0, ts, spec.relative_tolerance_forward,
       Eigen::Map<const Eigen::VectorXd>(
           spec.absolute_tolerance_forward.data(),
           (Eigen::Index)spec.absolute_tolerance_forward.size()),
@@ -149,8 +150,7 @@ void check_direct(const Site& s) {
 
   expect_true("the adjoint ODE kernel keeps a state", s.kernel->make_state);
   if (!s.kernel->make_state) return;
-  std::unique_ptr<KernelState> state(
-      s.kernel->make_state(s.op, s.slots.data()));
+  std::unique_ptr<KernelState> state(s.kernel->make_state(s.shape));
   const Run want = run(s, in, weights, nullptr);
   expect_true("stan-math solve runs: " + want.error, want.error.empty());
   const Run got = run(s, in, weights, state.get());
@@ -269,17 +269,7 @@ int main() {
               SolverActivity::of(s.site->variant).is_active(0) &&
                   SolverActivity::of(s.site->variant).is_active(3));
   s.kernel = find_kernel(OP_ODE_ADJOINT);
-  s.op.opcode = OP_ODE_ADJOINT;
-  s.op.variant = s.site->variant;
-  s.op.n_in = 4;
-  s.op.udata = s.site->udata.get();
-  s.slots.resize(5);
-  for (int k = 0; k < 4; ++k) {
-    s.op.in[k] = k;
-    s.slots[(size_t)k].len = s.site->in_len[(size_t)k];
-  }
-  s.op.out = 4;
-  s.slots[4].len = s.site->out_len;
+  s.shape = ir::kernel_shape(*s.site);
   check_direct(s);
   check_vjp(s);
   check_cvodes_empty_theta();

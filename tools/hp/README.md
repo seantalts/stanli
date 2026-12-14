@@ -108,7 +108,7 @@ measured against CmdStan on MIR from stanc3 `1083383`, not the pinned
 | profile | points |
 | --- | --- |
 | `default` | 0, 1, 2: the points of the CmdStan references |
-| `extended` | also 3 and 4, stanli_check's other points (`contract.point_value` ports `check_point` from `tests/cross_path.hpp`) |
+| `extended` | also 3 and 4, stanli_check's other points (`contract.point_value` is `check_status.eval_point`, the Python copy of `eval_point` in `tools/check_protocol.hpp`) |
 | `near-mode` | `near0` to `near2`: a centre plus 1e-3 times a seeded random sign in each coordinate. The centre is `--center FILE`, a JSON list of unconstrained values such as a posterior mode; without it, zero, which is not a mode |
 | `tail` | `tail4`, `tail8`: point 3's coordinates scaled to at most 4 and 8 |
 | `all` | all of these |

@@ -68,9 +68,7 @@ void clu_bwd(KernelCtx& ctx) {
   bound::lower_upper_backward(bound_args(ctx), bound_adjoints(ctx));
 }
 
-int64_t constrain_scratch(const Op& op, const Slot* slots) {
-  return slots[op.in[0]].len;
-}
+int64_t constrain_scratch(const KernelShape& shape) { return shape.in_len[0]; }
 
 // Every transform below has the same execution protocol: prim forward, then
 // a nested REV replay seeded by constrained-value and jacobian adjoints,
@@ -317,8 +315,9 @@ void cholesky_corr_bwd_batch(KernelCtx& ctx, int64_t b, int64_t raw,
   }
 }
 
-int64_t cholesky_corr_scratch(const Op& op, const Slot*) {
-  return 1 + int64_t(op.idata[0]) * (3 * int64_t(op.idata[1]) + op.idata[2]);
+int64_t cholesky_corr_scratch(const KernelShape& shape) {
+  return 1 + int64_t(shape.idata[0]) *
+                 (3 * int64_t(shape.idata[1]) + shape.idata[2]);
 }
 
 bool cov_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,

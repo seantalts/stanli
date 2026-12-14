@@ -31,9 +31,9 @@ sys.path.insert(0, str(REPO / "tools"))
 
 from verify_refs import (ILL_CONDITIONED, KNOWN_GAPS,  # noqa: E402
                          POINTS, QUARANTINED, SCHEMA,
-                         check_model, load_refs, model_files, parse_status,
-                         probe_point)
-from cmdstan_ref import point_results, split_points  # noqa: E402
+                         check_model, load_refs, model_files, probe_point)
+from check_status import (parse_status, point_results,  # noqa: E402
+                          split_points)
 import verify_sample  # noqa: E402
 import toolchain  # noqa: E402
 import verify_refs  # noqa: E402
@@ -137,6 +137,35 @@ class MultiPointOutputTest(unittest.TestCase):
     def test_a_printed_point_prefix_is_not_a_header(self):
         out = "POINT 0\nPOINT lies\nOK 1 2\n"
         self.assertEqual(point_results(out), {0: ["OK", "1", "2"]})
+
+
+class ComparePointsTest(unittest.TestCase):
+    """cmdstan_ref.compare_points, with canned output for both engines."""
+
+    @staticmethod
+    def compare(ref_out, got_out):
+        import cmdstan_ref
+
+        def run(cmd):
+            out = got_out if "--point" in cmd else ref_out
+            return unittest.mock.Mock(stdout=out)
+        return cmdstan_ref.compare_points("ref", "check", "m.stan", "d.json",
+                                          lambda a, b: abs(a - b), n=1,
+                                          run=run)
+
+    def test_a_stray_word_after_a_number_is_still_one_side_threw(self):
+        # all() stops at 1, the first value that is not nan, so "bogus"
+        # is never parsed.
+        self.assertEqual(self.compare("OK 1 bogus\n", "EVAL_FAIL rejected\n"),
+                         (0, 0, ("one_side_threw", "point 0")))
+
+    def test_an_all_nan_reference_is_a_rejection(self):
+        self.assertEqual(self.compare("OK nan nan\n", "EVAL_FAIL rejected\n"),
+                         (0, 0, None))
+
+    def test_a_bare_ok_reference_is_a_rejection(self):
+        self.assertEqual(self.compare("OK\n", "EVAL_FAIL rejected\n"),
+                         (0, 0, None))
 
 
 class ProbePointTest(unittest.TestCase):

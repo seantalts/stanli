@@ -19,10 +19,10 @@ using stan::math::var;
 using CMapMat = Eigen::Map<const Eigen::MatrixXd>;
 using CMapVec = Eigen::Map<const Eigen::VectorXd>;
 
-int64_t hmm_marginal_scratch(const Op& op, const Slot*) {
-  if (op.n_idata < 2) return 0;
-  const int64_t states = op.idata[0];
-  const int64_t steps = op.idata[1];
+int64_t hmm_marginal_scratch(const KernelShape& shape) {
+  if (shape.n_idata < 2) return 0;
+  const int64_t states = shape.idata[0];
+  const int64_t steps = shape.idata[1];
   if (states <= 0 || steps <= 0) return 0;
   if (steps > std::numeric_limits<int64_t>::max() / 2) return 0;
   const int64_t two_steps = 2 * steps;
