@@ -1,7 +1,7 @@
 // The densities that reduce through var arithmetic run one nested tape in the
 // forward and another in the backward. When an op's output reaches the target
-// through plain additions (Op::unit_seed), the forward grads its own tape
-// with a seed of 1 and the backward adds the kept adjoints if out_adj is
+// through plain additions (KernelSite::unit_seed), the forward grads its own
+// tape with a seed of 1 and the backward adds the kept adjoints if out_adj is
 // exactly 1; any other seed replays. These tests pin
 //  - the fast path against the replay, bit for bit, for every converted
 //    opcode, over seeds, activity masks, disconnected and aliased adjoints,
@@ -116,20 +116,15 @@ Run run(const Case& c, const Options& o) {
   if (!kernel) throw std::runtime_error("kernel missing: " + c.name);
   // Size scratch through the registered callback, from a marked or unmarked
   // op, as the executor does.
-  Op op;
-  op.opcode = c.opcode;
-  op.variant = c.variant;
-  op.n_in = (int)c.in.size();
-  op.unit_seed = o.unit ? 1 : 0;
-  std::vector<Slot> slots(c.in.size() + 1);
-  for (size_t k = 0; k < c.in.size(); ++k) {
-    op.in[k] = (int)k;
-    slots[k].len = (int64_t)c.in[k].size();
-  }
-  op.out = (int)c.in.size();
-  slots.back().len = 1;
-  const int64_t need =
-      kernel->scratch_size ? kernel->scratch_size(op, slots.data()) : 0;
+  KernelShape shape;
+  shape.opcode = c.opcode;
+  shape.variant = c.variant;
+  shape.n_in = (int)c.in.size();
+  shape.unit_seed = o.unit ? 1 : 0;
+  for (size_t k = 0; k < c.in.size(); ++k)
+    shape.in_len[k] = (int64_t)c.in[k].size();
+  shape.out_len = 1;
+  const int64_t need = kernel->scratch_size ? kernel->scratch_size(shape) : 0;
   check(o.unit ? need > 0 : need == 0, c.name + " scratch size follows mark");
   std::vector<double> scratch((size_t)std::max<int64_t>(need, 1), kNaN);
   scratch[0] = o.stale_ready;
@@ -150,7 +145,7 @@ Run run(const Case& c, const Options& o) {
   if (o.alias_a >= 0) ctx.in[o.alias_b].data = in[(size_t)o.alias_a].data();
   ctx.out = Desc{&r.value, 1};
   ctx.variant = c.variant;
-  ctx.unit_seed = op.unit_seed;
+  ctx.unit_seed = shape.unit_seed;
   ctx.scratch = scratch.data();
   ctx.idata = c.idata.empty() ? nullptr : c.idata.data();
   ctx.n_idata = (int64_t)c.idata.size();

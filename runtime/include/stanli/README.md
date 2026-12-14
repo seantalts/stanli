@@ -14,7 +14,7 @@ Three kinds of file, and the reason each is a header:
   freely.
 - **Shared types and entry points.** The IR
   ([`stanlir.hpp`](stanlir.hpp)), the kernel calling convention
-  ([`kernel_types.hpp`](kernel_types.hpp): `Slot`, `Op` and `KernelCtx`),
+  ([`kernel_types.hpp`](kernel_types.hpp): `KernelShape` and `KernelCtx`),
   a compiled model's program and its runner
   ([`stanlir_model_runner.hpp`](stanlir_model_runner.hpp)), the MIR types
   ([`mir.hpp`](mir.hpp)), and one small header per pass or subsystem

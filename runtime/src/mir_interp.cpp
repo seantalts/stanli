@@ -1340,6 +1340,10 @@ std::vector<double> MirInterp::run_kernel_call(
     const mir::Expr& e, uint16_t opcode, uint8_t variant,
     std::vector<int> idata, std::vector<std::vector<double>> inputs,
     int64_t out_len) {
+  if (inputs.size() > (size_t)KernelShape::kMaxInputs)
+    fail(e.name + ": too many kernel inputs (" + std::to_string(inputs.size()) +
+             " > " + std::to_string(KernelShape::kMaxInputs) + ")",
+         e.raw);
   KernelCall call;
   call.opcode = opcode;
   call.variant = variant;
@@ -1358,9 +1362,9 @@ std::vector<double> MirInterp::run_kernel_call(
   const Kernel* kernel = find_kernel(opcode);
   if (kernel == nullptr || !bind_call(call))
     fail(e.name + ": graph kernel is unavailable", e.raw);
-  call.scratch_len = (int32_t)kernel_call_scratch(
-      kernel->scratch_size, opcode, call.variant, call.n_in, call.in_len,
-      call.out_len, call.idata.data(), (int64_t)call.idata.size(), nullptr);
+  call.scratch_len = kernel->scratch_size
+                         ? (int32_t)kernel->scratch_size(call_shape(call))
+                         : 0;
   call.scratch = next;
   next += call.scratch_len;
   std::vector<double> registers((size_t)next, 0.0);

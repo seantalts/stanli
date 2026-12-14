@@ -28,9 +28,7 @@ namespace stanli {
 namespace {
 
 // ---- log_sum_exp over a vector --------------------------------------------
-int64_t lse_scratch(const Op& op, const Slot* slots) {
-  return slots[op.in[0]].len;
-}
+int64_t lse_scratch(const KernelShape& shape) { return shape.in_len[0]; }
 
 // Packet exp rounds up to a last bit away from the scalar-libm var reference.
 double lse_fwd_partials(const double* data, int64_t len, double* partials) {

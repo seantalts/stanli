@@ -9,7 +9,9 @@ from __future__ import annotations
 import contextlib
 import io
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -75,7 +77,14 @@ def replay_stub(overrides, ref, ledger_entry, run):
 
 class ImportTest(unittest.TestCase):
     def test_replay_does_not_import_cmdstan_ref(self):
-        self.assertNotIn("cmdstan_ref", sys.modules)
+        # A fresh interpreter: another test module in the same run may
+        # have imported cmdstan_ref itself.
+        probe = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                 "import check_stanc3_good; "
+                 "sys.exit('cmdstan_ref' in sys.modules)")
+        r = subprocess.run([sys.executable, "-c", probe, str(REPO / "tools")],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class ParseTest(unittest.TestCase):
@@ -422,6 +431,136 @@ class ShardTest(unittest.TestCase):
 
     def test_no_shard_selects_every_model(self):
         self.assertEqual(g.shard_models(["a", "b"], ""), ["a", "b"])
+
+
+class RecordScopeTest(unittest.TestCase):
+    """A new ref_driver_sha256 covers the whole corpus, so only a whole
+    recording may write it."""
+
+    @staticmethod
+    def args(filter="", shard=""):
+        return mock.Mock(filter=filter, shard=shard)
+
+    def test_a_new_driver_rejects_a_shard_or_a_filter(self):
+        for args in (self.args(shard="0/4"), self.args(filter="brms")):
+            with self.subTest(filter=args.filter, shard=args.shard), \
+                    self.assertRaises(SystemExit):
+                g.check_record_scope(False, args, {"a.stan": {}})
+
+    def test_a_new_driver_allows_the_whole_corpus(self):
+        g.check_record_scope(False, self.args(), {"a.stan": {}})
+
+    def test_the_same_driver_allows_a_shard_or_a_filter(self):
+        g.check_record_scope(True, self.args(shard="0/4"), {"a.stan": {}})
+        g.check_record_scope(True, self.args(filter="brms"), {"a.stan": {}})
+
+    def test_a_first_recording_may_be_partial(self):
+        g.check_record_scope(False, self.args(shard="0/4"), {})
+
+
+class RecordWriteTest(unittest.TestCase):
+    """record() writes the new ref_driver_sha256 only when every row in
+    the file comes from that driver."""
+
+    MODELS = ["good.stan", "bad.stan"]
+    NEW = "new" * 8
+
+    def refs(self, driver, source="old"):
+        """A references file that `driver` recorded for every model."""
+        return {"toolchain": {"ref_driver_sha256": driver},
+                "models": {m: {"outcome": "ok", "source_sha256": source}
+                           for m in self.MODELS}}
+
+    def record(self, refs, fail, real_stale=False):
+        """Record both models over `refs`; return what record() wrote, the
+        models that it tried, its errors and its output."""
+        ctx = {"overrides": {}, "data": {"models": {}}, "refs": refs}
+        tried = []
+
+        def model_input(path, *a):
+            tried.append(path)
+            if fail and path == "bad.stan":
+                raise RuntimeError(f"{path}: CmdStan build failed: cc_fail")
+            return pathlib.Path(path), None
+
+        cmdstan_ref = mock.Mock()
+        cmdstan_ref.driver_digest.return_value = self.NEW
+        cmdstan_ref.compile_cmd.return_value = [
+            "clang++", "-O3", "-include", "h", "M", "D", "-lx", "-o", "E"]
+        written = []
+        stale = g.stale if real_stale else (lambda m, c: True)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = pathlib.Path(tmp)
+            (work / f"ref_driver-{self.NEW[:16]}.o").touch()
+            args = mock.Mock(cmdstan=work, stanc=work / "stanc",
+                             ref_objs=work / "objs", work=work, jobs=1,
+                             all=False, build_objects=False, filter="",
+                             shard="")
+            with mock.patch.dict(sys.modules, cmdstan_ref=cmdstan_ref), \
+                    mock.patch.object(g, "toolchain"), \
+                    mock.patch.object(g, "corpus_models",
+                                      lambda: list(self.MODELS)), \
+                    mock.patch.object(g, "stale", stale), \
+                    mock.patch.object(g, "model_input", model_input), \
+                    mock.patch.object(g, "source_digest", lambda p: "new"), \
+                    mock.patch.object(g, "run_process",
+                                      lambda *a: (0, "v\n", "")), \
+                    mock.patch.object(g, "write_xz",
+                                      lambda p, v: written.append(v)), \
+                    mock.patch.object(g, "load_gz",
+                                      lambda p: written[-1]), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                errors = g.record(list(self.MODELS), ctx, args)
+        return written, sorted(tried), errors, out.getvalue()
+
+    def test_a_new_driver_with_a_failure_leaves_the_file_untouched(self):
+        # Every row matches the current sources, so only the driver
+        # decides whether a retry records them again.
+        refs = self.refs("old", source="new")
+        written, tried, errors, out = self.record(refs, fail=True)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("untouched", out)
+        # The retry starts from whatever the file now holds. It still
+        # names the old driver, so the real stale() check records every
+        # model again rather than none.
+        on_disk = written[-1] if written else refs
+        self.assertEqual(on_disk, self.refs("old", source="new"))
+        written, _, errors, out = self.record(on_disk, fail=False,
+                                              real_stale=True)
+        self.assertEqual(errors, [])
+        # stale() also calls model_input(), so count what record() chose.
+        self.assertIn("recording 2 models", out)
+        self.assertEqual(written[0]["toolchain"]["ref_driver_sha256"],
+                         self.NEW)
+
+    def test_a_first_recording_with_a_failure_writes_the_rest(self):
+        refs = {"toolchain": {}, "models": {}}
+        written, _, errors, out = self.record(refs, fail=True)
+        self.assertEqual(len(errors), 1)
+        self.assertNotIn("untouched", out)
+        self.assertEqual(len(written), 1)
+        self.assertEqual(list(written[0]["models"]), ["good.stan"])
+        self.assertEqual(written[0]["toolchain"]["ref_driver_sha256"],
+                         self.NEW)
+
+    def test_a_new_driver_without_failures_writes_the_file(self):
+        written, _, errors, _ = self.record(self.refs("old"), fail=False)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(written), 1)
+        self.assertEqual(written[0]["toolchain"]["ref_driver_sha256"],
+                         self.NEW)
+        self.assertEqual(written[0]["models"]["bad.stan"]["outcome"],
+                         "no_data")
+
+    def test_the_same_driver_keeps_a_partial_recording(self):
+        written, _, errors, _ = self.record(self.refs(self.NEW), fail=True)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(len(written), 1)
+        models = written[0]["models"]
+        self.assertEqual(models["good.stan"]["outcome"], "no_data")
+        # The failed model keeps its old row; its stale source_sha256
+        # makes the next recording try it again.
+        self.assertEqual(models["bad.stan"]["source_sha256"], "old")
 
 
 if __name__ == "__main__":

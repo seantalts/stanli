@@ -1812,6 +1812,76 @@ double nb_reference(double mu, double phi) {
   return std::log(sum);
 }
 
+// What a stateful site's make_state last saw.
+int g_state_unit_seed = -1;
+const void* g_state_udata = nullptr;
+KernelState* record_state_shape(const KernelShape& shape) {
+  g_state_unit_seed = shape.unit_seed;
+  g_state_udata = shape.udata;
+  return nullptr;
+}
+
+// kernel_shape fills KernelShape's fixed in_len array, so it accepts
+// KernelShape::kMaxInputs inputs and rejects one more before it indexes
+// the array. It carries the site's udata, and kernel_shape(site) follows
+// the site's unit_seed mark unless the caller overrides it.
+// test_mir_reduction_fallback checks call_shape the same way.
+void test_kernel_shape_bounds() {
+  auto rejects = [](const std::function<void()>& f) {
+    try {
+      f();
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  const int max = KernelShape::kMaxInputs;
+  expect_true("six kernel inputs", max == 6);
+
+  KernelSite site;
+  site.opcode = OP_ADD;
+  site.n_in = (uint8_t)max;
+  for (int k = 0; k < max; ++k) site.in_len[(size_t)k] = 10 + k;
+  site.out_len = 3;
+  int payload = 7;
+  site.udata = std::shared_ptr<const void>(&payload, [](const void*) {});
+  const KernelShape full = kernel_shape(site);
+  expect_true("kernel_shape keeps six inputs",
+              full.n_in == max && full.in_len[max - 1] == 10 + max - 1);
+  expect_true("kernel_shape carries udata", full.udata == &payload);
+  expect_true("kernel_shape unmarked site", full.unit_seed == 0);
+  site.unit_seed = true;
+  expect_true("kernel_shape follows the unit-seed mark",
+              kernel_shape(site).unit_seed == 1);
+  expect_true("kernel_shape override clears the mark",
+              kernel_shape(site, false).unit_seed == 0);
+  site.unit_seed = false;
+  expect_true("kernel_shape override sets the mark",
+              kernel_shape(site, true).unit_seed == 1);
+  site.n_in = (uint8_t)(max + 1);
+  expect_true("kernel_shape rejects seven inputs",
+              rejects([&] { kernel_shape(site); }));
+  expect_true("kernel_shape(unit_seed) rejects seven inputs",
+              rejects([&] { kernel_shape(site, true); }));
+
+  // SiteStorage sizes each stateful site's state from kernel_shape(site).
+  Module m;
+  site.n_in = (uint8_t)max;
+  site.unit_seed = true;
+  site.make_state = record_state_shape;
+  site.stateful = true;
+  m.sites.push_back(site);
+  {
+    SiteStorage storage(m);
+  }
+  expect_true("SiteStorage state sees the unit-seed mark",
+              g_state_unit_seed == 1);
+  expect_true("SiteStorage state sees udata", g_state_udata == &payload);
+  m.sites[0].n_in = (uint8_t)(max + 1);
+  expect_true("SiteStorage rejects seven inputs",
+              rejects([&] { SiteStorage storage(m); }));
+}
+
 void test_unit_seed_marking() {
   const std::vector<double> x = {0.3, 1.7};
   struct Case {
@@ -7855,6 +7925,7 @@ int main() {
       {"cleanup_and_slr1", test_cleanup_and_slr1},
       {"while_version_coalescing", test_while_version_coalescing},
       {"release_defs_moving_ops", test_release_defs_moving_ops},
+      {"kernel_shape_bounds", test_kernel_shape_bounds},
       {"unit_seed_marking", test_unit_seed_marking},
       {"density_pullback_inline", test_density_pullback_inline},
       {"density_pullback_long", test_density_pullback_long},

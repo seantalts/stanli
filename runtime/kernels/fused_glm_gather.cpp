@@ -1692,8 +1692,8 @@ void fused_glm_bwd(KernelCtx& ctx) {
                valid_bits & 4 ? sc.part2 : nullptr, z_data[1]);
 }
 
-int64_t fused_glm_scratch(const Op& op, const Slot*) {
-  const FusedGlmLayout L = fused_glm_layout(op.idata, op.n_idata);
+int64_t fused_glm_scratch(const KernelShape& shape) {
+  const FusedGlmLayout L = fused_glm_layout(shape.idata, shape.n_idata);
   const GlmLayout glm = glm_layout(L.glm_idata, L.n_glm_idata);
   return glm.rows + glm.cols + 1 + aux_len(L) + 1 + group_len(L, kRoleR1) +
          group_len(L, kRoleR2);

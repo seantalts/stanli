@@ -18,9 +18,15 @@ namespace {
 
 using stan::math::var;
 
+struct DaeState : KernelState {
+  CallbackRunner runner;
+};
+
+KernelState* make_dae_state(const KernelShape&) { return new DaeState(); }
+
 struct DaeResidual {
   const DaeSpec* spec;
-  mutable CallbackRunner runner{spec->prog};
+  CallbackRunner* runner = nullptr;
 
   template <typename T_y, typename T_yp, typename T_param>
   Eigen::Matrix<stan::return_type_t<T_y, T_yp, T_param>, Eigen::Dynamic, 1>
@@ -31,18 +37,19 @@ struct DaeResidual {
     using T = stan::return_type_t<T_y, T_yp, T_param>;
     Eigen::Matrix<T, Eigen::Dynamic, 1> out(y.size());
     if (spec->prog) {
-      run_callback<T>(runner, t, y.data(), yp.data(), theta.data(), x_r.data(),
+      run_callback<T>(*runner, t, y.data(), yp.data(), theta.data(), x_r.data(),
                       out.data());
       return out;
     }
     missing_callback_program("DAE residual");
   }
 };
+static_assert(std::is_trivially_destructible_v<DaeResidual>);
 
 template <typename T_y0, typename T_yp0, typename T_theta>
-auto solve(const DaeSpec& spec, const double* y_values, const double* yp_values,
-           int64_t states, const double* theta_values, int64_t parameters,
-           const double* controls) {
+auto solve(const DaeSpec& spec, CallbackRunner* runner, const double* y_values,
+           const double* yp_values, int64_t states, const double* theta_values,
+           int64_t parameters, const double* controls) {
   Eigen::Matrix<T_y0, Eigen::Dynamic, 1> y0(states);
   Eigen::Matrix<T_yp0, Eigen::Dynamic, 1> yp0(states);
   for (int64_t i = 0; i < states; ++i) {
@@ -51,17 +58,17 @@ auto solve(const DaeSpec& spec, const double* y_values, const double* yp_values,
   }
   std::vector<T_theta> theta(theta_values, theta_values + parameters);
   return stan::math::dae_tol(
-      DaeResidual{&spec}, y0, yp0, spec.t0, spec.ts,
+      DaeResidual{&spec, runner}, y0, yp0, spec.t0, spec.ts,
       controls ? controls[0] : spec.rtol, controls ? controls[1] : spec.atol,
       controls ? static_cast<long>(controls[2]) : spec.max_steps, nullptr,
       theta, spec.x_r, spec.x_i);
 }
 
-void dae_fwd_data(KernelCtx& ctx, const DaeSpec& spec) {
+void dae_fwd_data(KernelCtx& ctx, const DaeSpec& spec, CallbackRunner* runner) {
   const int64_t S = ctx.in[0].len;
   const int64_t P = ctx.in[2].len;
   const auto solution = solve<double, double, double>(
-      spec, ctx.in[0].data, ctx.in[1].data, S, ctx.in[2].data, P,
+      spec, runner, ctx.in[0].data, ctx.in[1].data, S, ctx.in[2].data, P,
       ctx.n_in == 4 ? ctx.in[3].data : nullptr);
   for (size_t n = 0; n < solution.size(); ++n)
     for (int64_t i = 0; i < S; ++i)
@@ -70,7 +77,8 @@ void dae_fwd_data(KernelCtx& ctx, const DaeSpec& spec) {
 
 // Keep the typed input containers alive while harvesting their adjoints.
 template <bool YAutodiff, bool YpAutodiff, bool ThetaAutodiff>
-void dae_fwd_active(KernelCtx& ctx, const DaeSpec& spec) {
+void dae_fwd_active(KernelCtx& ctx, const DaeSpec& spec,
+                    CallbackRunner* runner) {
   using T_y0 = std::conditional_t<YAutodiff, var, double>;
   using T_yp0 = std::conditional_t<YpAutodiff, var, double>;
   using T_theta = std::conditional_t<ThetaAutodiff, var, double>;
@@ -84,8 +92,8 @@ void dae_fwd_active(KernelCtx& ctx, const DaeSpec& spec) {
   std::vector<T_theta> theta(ctx.in[2].data, ctx.in[2].data + P);
   stan::math::nested_rev_autodiff nested;
   const auto solution = stan::math::dae_tol(
-      DaeResidual{&spec}, y0, yp0, spec.t0, spec.ts, spec.rtol, spec.atol,
-      spec.max_steps, nullptr, theta, spec.x_r, spec.x_i);
+      DaeResidual{&spec, runner}, y0, yp0, spec.t0, spec.ts, spec.rtol,
+      spec.atol, spec.max_steps, nullptr, theta, spec.x_r, spec.x_i);
   for (size_t n = 0; n < solution.size(); ++n)
     for (int64_t i = 0; i < S; ++i)
       ctx.out.data[static_cast<int64_t>(n) * S + i] = solution[n][i].val();
@@ -117,13 +125,17 @@ void dae_fwd(KernelCtx& ctx) {
       values_only(ctx)
           ? 0
           : static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u);
+  CallbackRunner local_runner;
+  CallbackRunner& runner =
+      ctx.state ? static_cast<DaeState*>(ctx.state)->runner : local_runner;
+  if (spec.prog) runner.bind(spec.prog);
   if (mask == 0) {
-    dae_fwd_data(ctx, spec);
+    dae_fwd_data(ctx, spec, &runner);
     return;
   }
   dispatch_bool_mask<3>(mask, [&](auto y, auto yp, auto th) {
     if constexpr (y.value || yp.value || th.value)
-      dae_fwd_active<y.value, yp.value, th.value>(ctx, spec);
+      dae_fwd_active<y.value, yp.value, th.value>(ctx, spec, &runner);
   });
 }
 
@@ -132,14 +144,15 @@ void dae_bwd(KernelCtx& ctx) {
       ctx, 0, 3, static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u));
 }
 
-int64_t dae_scratch(const Op& op, const Slot* slots) {
-  return jacobian_scratch(op, slots, 0, 3, solver_activity(op).any());
+int64_t dae_scratch(const KernelShape& shape) {
+  return jacobian_scratch(shape, 0, 3, solver_activity(shape).any());
 }
 
 }  // namespace
 
 void register_dae_kernels() {
-  register_kernel(OP_DAE, Kernel{dae_fwd, dae_bwd, dae_scratch});
+  register_kernel(OP_DAE,
+                  Kernel{dae_fwd, dae_bwd, dae_scratch, make_dae_state});
 }
 
 }  // namespace stanli

@@ -102,22 +102,17 @@ void run_oracle_check(const std::string& name, const HmmCase& c,
   if (!k) return;
 
   int idata[2] = {c.K, c.T};
-  Op op;
+  KernelShape op;
   op.opcode = OP_HMM_MARGINAL;
   op.n_in = 3;
   op.idata = idata;
   op.n_idata = 2;
-  Slot slots[4];
-  slots[0].len = c.K * c.T;
-  slots[1].len = c.K * c.K;
-  slots[2].len = c.K;
-  slots[3].len = 1;
-  op.in[0] = 0;
-  op.in[1] = 1;
-  op.in[2] = 2;
-  op.out = 3;
+  op.in_len[0] = c.K * c.T;
+  op.in_len[1] = c.K * c.K;
+  op.in_len[2] = c.K;
+  op.out_len = 1;
 
-  const int64_t scratch_len = k->scratch_size ? k->scratch_size(op, slots) : 0;
+  const int64_t scratch_len = k->scratch_size ? k->scratch_size(op) : 0;
   std::vector<double> scratch(static_cast<size_t>(scratch_len), 0.0);
 
   std::vector<double> lo = c.log_omega;
@@ -590,21 +585,16 @@ void test_scratch_alignment_invariance() {
   if (!k) return;
   const HmmCase c = make_random_hmm(3, 15, 901, -4.0, 0.5, true);
   int idata[2] = {c.K, c.T};
-  Op op;
+  KernelShape op;
   op.opcode = OP_HMM_MARGINAL;
   op.n_in = 3;
   op.idata = idata;
   op.n_idata = 2;
-  Slot slots[4];
-  slots[0].len = c.K * c.T;
-  slots[1].len = c.K * c.K;
-  slots[2].len = c.K;
-  slots[3].len = 1;
-  op.in[0] = 0;
-  op.in[1] = 1;
-  op.in[2] = 2;
-  op.out = 3;
-  const int64_t slen = k->scratch_size(op, slots);
+  op.in_len[0] = c.K * c.T;
+  op.in_len[1] = c.K * c.K;
+  op.in_len[2] = c.K;
+  op.out_len = 1;
+  const int64_t slen = k->scratch_size(op);
 
   std::vector<double> scratch_buf(static_cast<size_t>(slen + 1), 0.0);
   auto run_at = [&](int offset) {

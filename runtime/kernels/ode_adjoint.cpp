@@ -39,7 +39,7 @@ using stan::math::var;
 
 struct AdjointRhs {
   const OdeAdjointSpec* spec;
-  mutable CallbackRunner runner{spec->prog};
+  CallbackRunner* runner = nullptr;
 
   template <typename T_time, typename T_y, typename T_param>
   Eigen::Matrix<
@@ -55,7 +55,7 @@ struct AdjointRhs {
     const auto& state = stan::math::to_ref(y);
     Eigen::Matrix<T, Eigen::Dynamic, 1> out(state.size());
     if (spec->prog) {
-      run_callback<T>(runner, t, state.data(),
+      run_callback<T>(*runner, t, state.data(),
                       static_cast<const double*>(nullptr), theta.data(),
                       x_r.data(), out.data());
       return out;
@@ -63,6 +63,7 @@ struct AdjointRhs {
     missing_callback_program("adjoint ODE function");
   }
 };
+static_assert(std::is_trivially_destructible_v<AdjointRhs>);
 
 // stan-math's cvodes_integrator_adjoint_vari, for y0, t0, ts and theta all
 // vars and the right-hand side a compiled callback, with CVODES' memory and
@@ -414,16 +415,17 @@ class DirectAdjoint {
 
 struct OdeAdjointState : KernelState {
   DirectAdjoint direct;
+  CallbackRunner fallback_runner;
 };
 
-KernelState* make_ode_adjoint_state(const Op&, const Slot*) {
+KernelState* make_ode_adjoint_state(const KernelShape&) {
   return new OdeAdjointState();
 }
 
 template <typename T_y0, typename T_t0, typename T_ts, typename T_theta>
-auto solve(const OdeAdjointSpec& spec, const T_y0& y0, const T_t0& t0,
-           const std::vector<T_ts>& ts, const std::vector<T_theta>& theta,
-           const double* controls) {
+auto solve(const OdeAdjointSpec& spec, CallbackRunner* runner, const T_y0& y0,
+           const T_t0& t0, const std::vector<T_ts>& ts,
+           const std::vector<T_theta>& theta, const double* controls) {
   const Eigen::Index S = y0.size();
   Eigen::Map<const Eigen::VectorXd> atol_forward(
       controls ? controls + 1 : spec.absolute_tolerance_forward.data(),
@@ -432,7 +434,7 @@ auto solve(const OdeAdjointSpec& spec, const T_y0& y0, const T_t0& t0,
       controls ? controls + S + 2 : spec.absolute_tolerance_backward.data(),
       controls ? S : (Eigen::Index)spec.absolute_tolerance_backward.size());
   return stan::math::ode_adjoint_tol_ctl(
-      AdjointRhs{&spec}, y0, t0, ts,
+      AdjointRhs{&spec, runner}, y0, t0, ts,
       controls ? controls[0] : spec.relative_tolerance_forward, atol_forward,
       controls ? controls[S + 1] : spec.relative_tolerance_backward,
       atol_backward,
@@ -472,8 +474,13 @@ void ode_adjoint_fwd(KernelCtx& ctx) {
       return;
     }
   }
-  const auto solution =
-      solve(spec, y0, t0, ts, theta, ctx.n_in == 5 ? ctx.in[4].data : nullptr);
+  CallbackRunner local_runner;
+  CallbackRunner& runner =
+      ctx.state ? static_cast<OdeAdjointState*>(ctx.state)->fallback_runner
+                : local_runner;
+  if (spec.prog) runner.bind(spec.prog);
+  const auto solution = solve(spec, &runner, y0, t0, ts, theta,
+                              ctx.n_in == 5 ? ctx.in[4].data : nullptr);
   if ((int64_t)solution.size() * S != ctx.out.len)
     throw std::runtime_error(
         "ode_adjoint_tol_ctl: result shape disagrees with output times");
@@ -516,6 +523,11 @@ void ode_adjoint_bwd(KernelCtx& ctx) {
     }
   }
 
+  CallbackRunner local_runner;
+  CallbackRunner& runner =
+      ctx.state ? static_cast<OdeAdjointState*>(ctx.state)->fallback_runner
+                : local_runner;
+  if (spec.prog) runner.bind(spec.prog);
   stan::math::nested_rev_autodiff nested;
   Eigen::Matrix<var, Eigen::Dynamic, 1> y0(S);
   for (int64_t i = 0; i < S; ++i) y0(i) = ctx.in[0].data[i];
@@ -527,7 +539,7 @@ void ode_adjoint_bwd(KernelCtx& ctx) {
   theta.reserve((size_t)P);
   for (int64_t i = 0; i < P; ++i) theta.emplace_back(ctx.in[3].data[i]);
 
-  const auto solution = solve(spec, y0, t0, ts, theta, nullptr);
+  const auto solution = solve(spec, &runner, y0, t0, ts, theta, nullptr);
   var weighted = 0.0;
   for (int64_t n = 0; n < N; ++n)
     for (int64_t i = 0; i < S; ++i)

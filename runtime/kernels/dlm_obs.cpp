@@ -1036,14 +1036,14 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
 
 }  // namespace
 
-int64_t gaussian_dlm_obs_scratch_size(const Op& op, const Slot*) {
-  if (op.n_idata < 4 || op.idata == nullptr) return 0;
-  const int64_t r = op.idata[0];
-  const int64_t T = op.idata[1];
-  const int64_t n = op.idata[2];
-  const bool v_matrix = op.idata[3] != 0;
-  const bool propto = (op.variant & 1u) != 0;
-  const bool active = (op.variant & kMatrixActiveForward) != 0;
+int64_t gaussian_dlm_obs_scratch_size(const KernelShape& shape) {
+  if (shape.n_idata < 4 || shape.idata == nullptr) return 0;
+  const int64_t r = shape.idata[0];
+  const int64_t T = shape.idata[1];
+  const int64_t n = shape.idata[2];
+  const bool v_matrix = shape.idata[3] != 0;
+  const bool propto = (shape.variant & 1u) != 0;
+  const bool active = (shape.variant & kMatrixActiveForward) != 0;
   const bool include_body = !propto || active;
   if (!include_body || r <= 0 || T <= 0 || n <= 0) return 0;
 

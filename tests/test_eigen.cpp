@@ -190,32 +190,29 @@ void check_full_solver_value_parity(const MatD& a, const std::string& name) {
 void check_scratch_sizes() {
   using namespace stanli;
   int n_data[] = {3};
-  Slot slots[] = {{0, 9, true}, {0, 3, false}, {0, 9, false}};
-  Op vals;
+  KernelShape vals;
   vals.opcode = OP_EIGENVALUES_SYM;
-  vals.in[0] = 0;
   vals.n_in = 1;
-  vals.out = 1;
+  vals.in_len[0] = 9;
+  vals.out_len = 3;
   vals.idata = n_data;
   vals.n_idata = 1;
-  Op vecs = vals;
+  KernelShape vecs = vals;
   vecs.opcode = OP_EIGENVECTORS_SYM;
-  vecs.out = 2;
+  vecs.out_len = 9;
   const Kernel* kv = find_kernel(OP_EIGENVALUES_SYM);
   const Kernel* kV = find_kernel(OP_EIGENVECTORS_SYM);
   check(kv && kv->scratch_size, "eigenvalues scratch callback");
   check(kV && kV->scratch_size, "eigenvectors scratch callback");
   if (kv && kv->scratch_size)
-    check(kv->scratch_size(vals, slots) == 9,
-          "eigenvalues retain n*n eigenvectors");
+    check(kv->scratch_size(vals) == 9, "eigenvalues retain n*n eigenvectors");
   if (kV && kV->scratch_size)
-    check(kV->scratch_size(vecs, slots) == 3,
-          "eigenvectors retain n eigenvalues");
+    check(kV->scratch_size(vecs) == 3, "eigenvectors retain n eigenvalues");
   n_data[0] = 0;
   if (kv && kv->scratch_size)
-    check(kv->scratch_size(vals, slots) == 0, "zero eigenvalues scratch");
+    check(kv->scratch_size(vals) == 0, "zero eigenvalues scratch");
   if (kV && kV->scratch_size)
-    check(kV->scratch_size(vecs, slots) == 0, "zero eigenvectors scratch");
+    check(kV->scratch_size(vecs) == 0, "zero eigenvectors scratch");
 }
 
 // ---- one decomposition shared by a pair (pass_eigen_share) ---------------

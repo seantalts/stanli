@@ -65,12 +65,12 @@ decltype(auto) dispatch_bool_mask(uint8_t mask, F&& fn) {
 
 // Dense Jacobian scratch size (out.len * sum(in[begin_in..end_in).len)) for
 // solver kernels that stash forward sensitivities for reverse-mode pullback.
-inline int64_t jacobian_scratch(const Op& op, const Slot* slots, int begin_in,
+inline int64_t jacobian_scratch(const KernelShape& shape, int begin_in,
                                 int end_in, bool active) {
   if (!active) return 0;
   int64_t width = 0;
-  for (int k = begin_in; k < end_in; ++k) width += slots[op.in[k]].len;
-  return slots[op.out].len * width;
+  for (int k = begin_in; k < end_in; ++k) width += shape.in_len[k];
+  return shape.out_len * width;
 }
 
 // Reverse-mode vector-Jacobian product for solver kernels. Preserves exact

@@ -559,10 +559,10 @@ CategoricalRows categorical_rows(const KernelCtx& ctx) {
   return {rows, ctx.in[1].len / rows};
 }
 
-int64_t categorical_scratch(const Op& op, const Slot* slots) {
+int64_t categorical_scratch(const KernelShape& shape) {
   constexpr uint8_t logit_scalar =
       kCategoricalScalarOutcome | kCategoricalLogit | kCategoricalArgAutodiff;
-  return (op.variant & logit_scalar) == logit_scalar ? slots[op.in[0]].len : 0;
+  return (shape.variant & logit_scalar) == logit_scalar ? shape.in_len[0] : 0;
 }
 
 // The logit form spells out categorical_logit_lpmf<false>'s double body so
@@ -725,10 +725,10 @@ void runtime_int_density_fwd(KernelCtx& ctx) {
   inner.idata = std::move(plan.idata);
   if (!bind_call(inner))
     throw std::logic_error(call.name + ": graph kernel is unavailable");
-  inner.scratch_len = (int32_t)kernel_call_scratch(
-      find_kernel(spec.opcode)->scratch_size, inner.opcode, inner.variant,
-      inner.n_in, inner.in_len, inner.out_len, inner.idata.data(),
-      (int64_t)inner.idata.size(), nullptr);
+  const Kernel* kernel = find_kernel(spec.opcode);
+  inner.scratch_len = kernel->scratch_size
+                          ? (int32_t)kernel->scratch_size(call_shape(inner))
+                          : 0;
   inner.scratch = next;
   next += inner.scratch_len;
   std::vector<double> registers((size_t)next, 0.0);

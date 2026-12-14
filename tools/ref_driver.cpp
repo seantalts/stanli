@@ -16,6 +16,8 @@
 #include <stan/services/util/create_rng.hpp>
 #include <stan/math.hpp>
 
+#include "check_protocol.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,60 +29,9 @@
 stan::model::model_base& new_model(stan::io::var_context& data_context,
                                    unsigned int seed, std::ostream* msg_stream);
 
-// Same points as tools/stanli_check.cpp; see the note there on why more
-// than one exists.
-static double eval_point(int64_t i, int variant) {
-  switch (variant) {
-    case 1:
-      return 0.02 * static_cast<double>((i % 5) - 2);
-    case 2:
-      return 0.0;
-    case 3:
-    case 4: {
-      uint64_t z = static_cast<uint64_t>(i) + 0x9E3779B97F4A7C15ull;
-      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-      z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-      z ^= z >> 31;
-      const double u = static_cast<double>(z >> 11) * 0x1.0p-53;
-      // Variant 4 keeps every component in (0.1, 0.9), where an
-      // unconstrained real used as a scale or a probability is valid.
-      return variant == 3 ? -1.5 + 3.0 * u : 0.1 + 0.8 * u;
-    }
-    default:
-      return 0.1 + 0.05 * static_cast<double>(i % 7) -
-             0.15 * static_cast<double>(i % 3);
-  }
-}
-
-static std::string one_line(std::string s) {
-  while (!s.empty() &&
-         (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
-    s.pop_back();
-  std::string out;
-  for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
-    if (s[i] == '\n' || s[i] == '\r')
-      out += " | ";
-    else
-      out += s[i];
-  }
-  return out;
-}
-
-static bool parse_points(const std::string& list, std::vector<int>* out) {
-  size_t pos = 0;
-  while (pos <= list.size()) {
-    size_t comma = list.find(',', pos);
-    if (comma == std::string::npos) comma = list.size();
-    const std::string tok = list.substr(pos, comma - pos);
-    char* end = nullptr;
-    const long v = std::strtol(tok.c_str(), &end, 10);
-    if (tok.empty() || *end != '\0' || v < 0) return false;
-    out->push_back(static_cast<int>(v));
-    pos = comma + 1;
-  }
-  return true;
-}
+using stanli::check_protocol::eval_point;
+using stanli::check_protocol::one_line;
+using stanli::check_protocol::parse_points;
 
 static int eval_at(stan::model::model_base& model, int variant, bool multi) {
   const auto msg = [multi](const std::string& s) {

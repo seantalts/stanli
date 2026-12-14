@@ -33,6 +33,7 @@
 #define STANLI_TESTS_CROSS_PATH_HPP
 
 #include "env_helpers.hpp"
+#include "../tools/check_protocol.hpp"
 #include "../runtime/ext/nlohmann_json.hpp"
 
 #include <stanli/compile.hpp>
@@ -140,32 +141,9 @@ inline double sweep_point(int64_t i, int variant, int k) {
   return base + 0.6 * (2.0 * u - 1.0) + 0.2 * (k - 1);
 }
 
-// stanli_check's evaluation points, shared with tools/ref_driver.cpp. Some
-// models are invalid at a given point (an ODE solution dips below a declared
-// lower bound, say) and both engines reject it; the harness then retries the
-// next variant so those models still get a real comparison.
-inline double check_point(int64_t i, int variant) {
-  switch (variant) {
-    case 1:
-      return 0.02 * static_cast<double>((i % 5) - 2);
-    case 2:
-      return 0.0;
-    case 3:
-    case 4: {
-      uint64_t z = static_cast<uint64_t>(i) + 0x9E3779B97F4A7C15ull;
-      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-      z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-      z ^= z >> 31;
-      const double u = static_cast<double>(z >> 11) * 0x1.0p-53;
-      // Variant 4 keeps every component in (0.1, 0.9), where an
-      // unconstrained real used as a scale or a probability is valid.
-      return variant == 3 ? -1.5 + 3.0 * u : 0.1 + 0.8 * u;
-    }
-    default:
-      return 0.1 + 0.05 * static_cast<double>(i % 7) -
-             0.15 * static_cast<double>(i % 3);
-  }
-}
+// stanli_check's evaluation points, shared with tools/ref_driver.cpp; see
+// tools/check_protocol.hpp.
+using check_protocol::eval_point;
 
 // ---- environment -----------------------------------------------------------
 
@@ -459,7 +437,7 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
     }
   }
   if (with_check) {
-    r.check = at([](int64_t i) { return check_point(i, 0); });
+    r.check = at([](int64_t i) { return eval_point(i, 0); });
     r.has_check = true;
   }
   r.paths.table_calls = diagnostics.sum("data_only_calls=");

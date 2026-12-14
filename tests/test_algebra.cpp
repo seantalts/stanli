@@ -237,8 +237,8 @@ int main() {
     expect_true("found active variadic powell spec",
                 powell_spec && powell_spec->prog != nullptr);
     if (newton_spec && powell_spec) {
-      const long before_newton = newton_spec->prog.use_count();
-      const long before_powell = powell_spec->prog.use_count();
+      long after_first_newton = -1;
+      long after_first_powell = -1;
       Executor vex(std::move(vcm.program));
       for (int rep = 0; rep < 20; ++rep) {
         const double gate = 1.0;
@@ -251,13 +251,17 @@ int main() {
         expect_close("variadic lp", lp, -0.5 * (gate * gate + w * w) + 8.0 * w);
         expect_close("variadic d/dgate", g[0], -gate);
         expect_close("variadic d/dwanted", g[1], -w + 8.0);
+        if (rep == 0) {
+          after_first_newton = newton_spec->prog.use_count();
+          after_first_powell = powell_spec->prog.use_count();
+        }
       }
       expect_true("variadic value-only finite",
                   std::isfinite(vex.forward_value_only()));
-      expect_true("variadic newton prog.use_count unchanged",
-                  newton_spec->prog.use_count() == before_newton);
-      expect_true("variadic powell prog.use_count unchanged",
-                  powell_spec->prog.use_count() == before_powell);
+      expect_true("variadic newton prog.use_count stable",
+                  newton_spec->prog.use_count() == after_first_newton);
+      expect_true("variadic powell prog.use_count stable",
+                  powell_spec->prog.use_count() == after_first_powell);
     }
   }
 

@@ -484,9 +484,14 @@ static int64_t categorical_scratch_len(uint8_t variant, int32_t rows,
                                        int32_t width) {
   using namespace stanli;
   const Kernel* kernel = find_kernel(OP_CATEGORICAL);
-  const int32_t lens[2] = {rows, rows * width};
-  return kernel_call_scratch(kernel->scratch_size, OP_CATEGORICAL, variant, 2,
-                             lens, 1, nullptr, 0, nullptr);
+  KernelShape shape;
+  shape.opcode = OP_CATEGORICAL;
+  shape.variant = variant;
+  shape.n_in = 2;
+  shape.in_len[0] = rows;
+  shape.in_len[1] = int64_t(rows) * width;
+  shape.out_len = 1;
+  return kernel->scratch_size ? kernel->scratch_size(shape) : 0;
 }
 
 // Direct kernel edges for the same rule. A scalar categorical log only

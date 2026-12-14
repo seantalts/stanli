@@ -54,7 +54,7 @@ using stan::math::var;
 // scalar type the integrator instantiates via its compiled StanLIR program.
 struct VarRhs {
   const OdeSpec* spec;
-  mutable CallbackRunner runner{spec->prog};
+  CallbackRunner* runner = nullptr;
 
   template <typename T_y, typename T_param>
   Eigen::Matrix<stan::return_type_t<T_y, T_param>, Eigen::Dynamic, 1>
@@ -65,11 +65,12 @@ struct VarRhs {
     if (!spec->prog) missing_callback_program("ODE function");
     Eigen::Matrix<T, Eigen::Dynamic, 1> out(
         static_cast<Eigen::Index>(spec->prog->n_outputs()));
-    run_callback<T>(runner, t, y.data(), static_cast<const double*>(nullptr),
+    run_callback<T>(*runner, t, y.data(), static_cast<const double*>(nullptr),
                     theta.data(), x_r.data(), out.data());
     return out;
   }
 };
+static_assert(std::is_trivially_destructible_v<VarRhs>);
 
 long checked_max_steps(const char* function_name, const double* controls,
                        int64_t fallback) {
@@ -119,7 +120,7 @@ const char* direct_rk_function_name(const OdeSpec& spec) {
 // array[N, S] layout.
 template <typename T_y0, typename T_theta, typename T_t0, typename T_ts>
 std::vector<std::vector<stan::return_type_t<T_y0, T_theta, T_t0, T_ts>>> solve(
-    const OdeSpec& s, const std::vector<T_y0>& z0,
+    const OdeSpec& s, CallbackRunner* runner, const std::vector<T_y0>& z0,
     const std::vector<T_theta>& theta, const T_t0& t0,
     const std::vector<T_ts>& ts, const double* controls) {
   using T = stan::return_type_t<T_y0, T_theta, T_t0, T_ts>;
@@ -127,7 +128,7 @@ std::vector<std::vector<stan::return_type_t<T_y0, T_theta, T_t0, T_ts>>> solve(
   const double atol = controls ? controls[1] : s.atol;
   const long max_steps = checked_max_steps(s.legacy ? "integrate_ode" : "ode",
                                            controls, s.max_steps);
-  VarRhs f{&s};
+  VarRhs f{&s, runner};
   Eigen::Matrix<T_y0, Eigen::Dynamic, 1> y0((Eigen::Index)z0.size());
   for (size_t i = 0; i < z0.size(); ++i) y0((Eigen::Index)i) = z0[i];
 
@@ -246,9 +247,10 @@ struct DirectCvodesCache {
 struct OdeState : KernelState {
   DirectRkWorkspace direct_rk;
   DirectCvodesCache direct_cvodes;
+  CallbackRunner fallback_runner;
 };
 
-KernelState* make_ode_state(const Op&, const Slot*) { return new OdeState(); }
+KernelState* make_ode_state(const KernelShape&) { return new OdeState(); }
 
 // Evaluate f, J_y and (when needed) J_theta without constructing a nested
 // autodiff tape: one forward of the compiled right-hand side, then one
@@ -817,10 +819,16 @@ void ode_fwd_typed(KernelCtx& ctx, const OdeSpec& s) {
       return;
     }
     // A data-only solve has no reason to construct a nested reverse-mode tape.
+    CallbackRunner local_runner;
+    CallbackRunner& runner =
+        ctx.state ? static_cast<OdeState*>(ctx.state)->fallback_runner
+                  : local_runner;
+    if (s.prog) runner.bind(s.prog);
     std::vector<T_y0> z0(ctx.in[0].data, ctx.in[0].data + S);
     std::vector<T_theta> th(ctx.in[1].data, ctx.in[1].data + P);
     const std::vector<double> ts(ts_values, ts_values + N);
-    const auto solv = solve(s, z0, th, t0_value, ts, ode_runtime_controls(ctx));
+    const auto solv =
+        solve(s, &runner, z0, th, t0_value, ts, ode_runtime_controls(ctx));
     for (size_t n = 0; n < solv.size(); ++n)
       for (int64_t k = 0; k < S; ++k)
         ctx.out.data[(int64_t)n * S + k] = solv[n][k];
@@ -846,12 +854,18 @@ void ode_fwd_typed(KernelCtx& ctx, const OdeSpec& s) {
         }
       }
     }
+    CallbackRunner local_runner;
+    CallbackRunner& runner =
+        ctx.state ? static_cast<OdeState*>(ctx.state)->fallback_runner
+                  : local_runner;
+    if (s.prog) runner.bind(s.prog);
     stan::math::nested_rev_autodiff nested;
     std::vector<T_y0> z0(ctx.in[0].data, ctx.in[0].data + S);
     std::vector<T_theta> th(ctx.in[1].data, ctx.in[1].data + P);
     T_t0 t0 = t0_value;
     std::vector<T_ts> ts(ts_values, ts_values + N);
-    const auto solv = solve(s, z0, th, t0, ts, ode_runtime_controls(ctx));
+    const auto solv =
+        solve(s, &runner, z0, th, t0, ts, ode_runtime_controls(ctx));
     for (size_t n = 0; n < solv.size(); ++n)
       for (int64_t k = 0; k < S; ++k)
         ctx.out.data[(int64_t)n * S + k] = solv[n][k].val();
@@ -900,9 +914,9 @@ void ode_bwd(KernelCtx& ctx) {
       ctx, 0, end_in, static_cast<uint8_t>(solver_activity(ctx).byte() & 0xfu));
 }
 
-int64_t ode_scratch(const Op& op, const Slot* slots) {
-  const int end_in = op.n_in >= 4 ? 4 : 2;
-  return jacobian_scratch(op, slots, 0, end_in, solver_activity(op).any());
+int64_t ode_scratch(const KernelShape& shape) {
+  const int end_in = shape.n_in >= 4 ? 4 : 2;
+  return jacobian_scratch(shape, 0, end_in, solver_activity(shape).any());
 }
 
 }  // namespace

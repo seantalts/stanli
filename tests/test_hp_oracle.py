@@ -191,7 +191,7 @@ class ConditionScale(unittest.TestCase):
 
 
 class Points(unittest.TestCase):
-    # stanli_check's check_point (tests/cross_path.hpp), printed by C++ with
+    # stanli_check's eval_point (tools/check_protocol.hpp), printed by C++ with
     # %.17g and built with -ffp-contract=off as CMakeLists.txt builds stanli.
     # (With contraction, clang fuses -1.5 + 3.0 * u into an FMA and variant 3
     # moves by an ULP.)

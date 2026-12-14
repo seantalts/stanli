@@ -12,9 +12,11 @@
 // then that sweep with a unit seed, as the direct (double) Jacobian paths of
 // the solvers take it, so the two give the same numbers.
 //
-// A CallbackRunner is the state of one activation. Copying one (stan-math
-// copies functors) gives the copy a runner of its own; the program is
-// immutable and shared.
+// A CallbackRunner is the state of one activation. It is non-copyable and
+// non-movable so its address stays pinned across Stan Math autodiff arena
+// boundaries: solver functors passed by value to stan-math must hold only a
+// non-owning CallbackRunner* pointing into KernelState (or a caller frame that
+// outlives the reverse pass), keeping them trivially destructible.
 #ifndef STANLI_CALLBACK_RUNNER_HPP
 #define STANLI_CALLBACK_RUNNER_HPP
 
@@ -36,21 +38,26 @@ class CallbackRunner {
   CallbackRunner() = default;
   explicit CallbackRunner(std::shared_ptr<const ir::StanLirProgram> program)
       : program_(std::move(program)) {}
-  CallbackRunner(const CallbackRunner& other) : program_(other.program_) {}
-  CallbackRunner& operator=(const CallbackRunner& other) {
-    if (this != &other) {
-      program_ = other.program_;
-      runner_.reset();
-    }
-    return *this;
-  }
-  CallbackRunner(CallbackRunner&&) = default;
-  CallbackRunner& operator=(CallbackRunner&&) = default;
+  CallbackRunner(const CallbackRunner&) = delete;
+  CallbackRunner& operator=(const CallbackRunner&) = delete;
+  CallbackRunner(CallbackRunner&&) = delete;
+  CallbackRunner& operator=(CallbackRunner&&) = delete;
 
   void reset(std::shared_ptr<const ir::StanLirProgram> program) {
+    ++bind_gen_;
     program_ = std::move(program);
     runner_.reset();
+    forwards = 0;
   }
+  void bind(const std::shared_ptr<const ir::StanLirProgram>& program) {
+    if (!program_) {
+      reset(program);
+    } else if (program_.get() != program.get()) {
+      throw std::logic_error(
+          "CallbackRunner cannot be rebound to a different program");
+    }
+  }
+  uint64_t bind_generation() const { return bind_gen_; }
   explicit operator bool() const { return program_ != nullptr; }
   const ir::StanLirProgram& program() const { return *program_; }
   ir::StanLirRunner& runner() {
@@ -99,6 +106,7 @@ class CallbackRunner {
  private:
   std::shared_ptr<const ir::StanLirProgram> program_;
   std::optional<ir::StanLirRunner> runner_;
+  uint64_t bind_gen_ = 0;
 };
 
 namespace detail {
@@ -110,12 +118,15 @@ namespace detail {
 // keeps is in the autodiff arena; the sweep's buffers are the runner's.
 class CallbackVjpVari final : public stan::math::vari_base {
  public:
+  CallbackVjpVari(CallbackRunner&&, int64_t, int64_t, int64_t) = delete;
+  CallbackVjpVari(const CallbackRunner&&, int64_t, int64_t, int64_t) = delete;
   CallbackVjpVari(CallbackRunner& cb, int64_t n_in, int64_t n_out,
                   int64_t n_operands)
       : cb_(cb),
         n_in_(n_in),
         n_out_(n_out),
         n_operands_(n_operands),
+        bind_gen_(cb.bind_generation()),
         forward_(cb.forwards),
         in_(alloc<double>(n_in)),
         outputs_(alloc<stan::math::vari*>(n_out)),
@@ -129,6 +140,9 @@ class CallbackVjpVari final : public stan::math::vari_base {
   int64_t* index() { return index_; }
 
   void chain() override {
+    if (cb_.bind_generation() != bind_gen_)
+      throw std::logic_error(
+          "CallbackRunner was reset while a CallbackVjpVari was live");
     cb_.seed.resize((size_t)n_out_);
     cb_.grad.resize((size_t)n_in_);
     cb_.out.resize((size_t)n_out_);
@@ -153,6 +167,7 @@ class CallbackVjpVari final : public stan::math::vari_base {
   }
   CallbackRunner& cb_;
   int64_t n_in_, n_out_, n_operands_;
+  uint64_t bind_gen_;
   uint64_t forward_;
   double* in_;
   stan::math::vari** outputs_;
@@ -179,6 +194,13 @@ double callback_value(const S& x) {
 // inputs may mix doubles and vars. `yp` is null unless the program is a DAE
 // residual. `th` holds at least program.callback.n_theta values; values
 // past that are lowering's unread placeholders.
+template <typename T, typename TT, typename TY, typename TYP, typename TTh>
+void run_callback(CallbackRunner&&, const TT&, const TY*, const TYP*,
+                  const TTh*, const double*, T*) = delete;
+template <typename T, typename TT, typename TY, typename TYP, typename TTh>
+void run_callback(const CallbackRunner&&, const TT&, const TY*, const TYP*,
+                  const TTh*, const double*, T*) = delete;
+
 template <typename T, typename TT, typename TY, typename TYP, typename TTh>
 void run_callback(CallbackRunner& cb, const TT& t, const TY* y, const TYP* yp,
                   const TTh* th, const double* xr, T* out) {

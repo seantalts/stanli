@@ -30,6 +30,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -545,7 +546,7 @@ struct Function {
   std::vector<uint32_t> comp_cell;
 };
 
-using MakeStateFn = KernelState* (*)(const stanli::Op&, const Slot*);
+using MakeStateFn = KernelState* (*)(const KernelShape&);
 
 // One CallKernel's kernel and its fixed contract.
 struct KernelSite {
@@ -574,7 +575,7 @@ struct KernelSite {
   MakeStateFn make_state = nullptr;
   std::array<int64_t, 6> in_len{};
   int64_t out_len = 0;
-  // Op::dyn_lengths, dyn_extent_in and dyn_capacity: operands that are
+  // dyn_lengths, dyn_extent_in and dyn_capacity name the operands that are
   // logical views into a fixed capacity. Each call applies
   // apply_dynamic_length to its own context; a forward zeroes the output's
   // tail past the live length.
@@ -586,6 +587,34 @@ struct KernelSite {
   // instead of saving its result on the tape.
   bool rematerializable = false;
 };
+
+// The shape that Kernel::scratch_size and make_state size a site's call
+// from, with `unit_seed` in place of KernelSite::unit_seed: a pass may size
+// the scratch for the mark before it sets the mark on the site. Throws
+// std::invalid_argument when n_in is above KernelShape::kMaxInputs.
+inline KernelShape kernel_shape(const KernelSite& s, bool unit_seed) {
+  if (s.n_in > KernelShape::kMaxInputs)
+    throw std::invalid_argument("kernel_shape: too many kernel inputs (" +
+                                std::to_string(s.n_in) + " > " +
+                                std::to_string(KernelShape::kMaxInputs) + ")");
+  KernelShape shape;
+  shape.opcode = s.opcode;
+  shape.variant = s.variant;
+  shape.unit_seed = unit_seed ? 1 : 0;
+  shape.n_in = s.n_in;
+  for (int j = 0; j < s.n_in; ++j) shape.in_len[j] = s.in_len[(size_t)j];
+  shape.out_len = s.out_len;
+  shape.idata = s.idata.empty() ? nullptr : s.idata.data();
+  shape.n_idata = (int64_t)s.idata.size();
+  shape.udata = s.udata.get();
+  return shape;
+}
+
+// The shape of a site's call as the site is marked, with
+// KernelSite::unit_seed.
+inline KernelShape kernel_shape(const KernelSite& s) {
+  return kernel_shape(s, s.unit_seed);
+}
 
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
 bool is_table_unary(uint32_t opcode);

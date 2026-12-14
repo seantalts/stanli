@@ -79,8 +79,7 @@ GRAD_POINTS = ("3", "4")
 GRAD_MAX = 200
 TOLS = (1e-10, 1e-8)
 ABS_TOL = 1e-12
-STATUS_HEADS = ("OK", "EVAL_FAIL", "COMPILE_FAIL", "DATA_FAIL", "WANAMES",
-                "WAVALS", "POINT")
+STATUS_HEADS = (*check_status.STATUS_KINDS, "WANAMES", "WAVALS", "POINT")
 # A gradient component agrees when |compiled - interp| is within
 # GRAD_ERR_FACTOR times the interpreter's error estimate plus
 # GRAD_REL_TOL * max(1, |compiled|).
@@ -93,9 +92,10 @@ def printed_lines(text):
     the model's print statements, and reject messages that print."""
     sections, current = {"pre": []}, "pre"
     for line in text.splitlines():
-        head, _, tail = line.partition(" ")
-        if head == "POINT" and tail.strip().isdigit():
-            current = int(tail)
+        head = line.partition(" ")[0]
+        k = check_status.point_header(line)
+        if k is not None:
+            current = k
             sections[current] = []
         elif head in STATUS_HEADS or line in ("WANAMES", "WAVALS"):
             continue
@@ -211,8 +211,9 @@ def grad_errors(out):
     errs, current = {}, "pre"
     for line in out.splitlines():
         head, _, tail = line.partition(" ")
-        if head == "POINT" and tail.strip().isdigit():
-            current = str(int(tail))
+        k = check_status.point_header(line)
+        if k is not None:
+            current = str(k)
         elif head == "GRAD_ERR":
             errs[current] = tail.split()
     return errs

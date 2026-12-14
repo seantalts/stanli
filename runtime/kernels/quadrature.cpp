@@ -239,21 +239,19 @@ struct QuadratureState : KernelState {
   QuadratureWorkspace workspace;
 };
 
-KernelState* make_quadrature_state(const Op&, const Slot*) {
+KernelState* make_quadrature_state(const KernelShape&) {
   return new QuadratureState();
 }
 
 struct MirIntegrand {
   const QuadratureSpec* spec;
-  mutable CallbackRunner* workspace = nullptr;
-  mutable CallbackRunner local_workspace;
+  CallbackRunner* runner = nullptr;
 
   template <typename Theta>
   auto operator()(double x, double xc, std::ostream*,
                   const Theta& theta_expr) const {
     using DecayedTheta = std::decay_t<Theta>;
     using T = typename DecayedTheta::Scalar;
-    CallbackRunner& ws = workspace ? *workspace : local_workspace;
     const T* theta_ptr = nullptr;
     Eigen::Matrix<T, Eigen::Dynamic, 1> theta_copy;
     if constexpr (std::is_base_of_v<Eigen::PlainObjectBase<DecayedTheta>,
@@ -268,15 +266,15 @@ struct MirIntegrand {
     if (spec->prog) {
       if (spec->prog->n_outputs() != 1)
         throw std::runtime_error("quadrature: integrand must return one real");
-      if (!ws) ws.reset(spec->prog);
       T out;
-      run_callback<T>(ws, x, &xc, static_cast<const double*>(nullptr),
+      run_callback<T>(*runner, x, &xc, static_cast<const double*>(nullptr),
                       theta_ptr, spec->x_r.data(), &out);
       return out;
     }
     missing_callback_program("quadrature integrand");
   }
 };
+static_assert(std::is_trivially_destructible_v<MirIntegrand>);
 
 template <typename T_a, typename T_b, typename T_theta>
 auto integrate(const QuadratureSpec& spec, const T_a& a, const T_b& b,
@@ -522,16 +520,18 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
       quadrature_eval_direct<false, false, false>(ctx, spec);
       return;
     }
-    CallbackRunner* ws =
-        ctx.state
-            ? &static_cast<QuadratureState*>(ctx.state)->workspace.fallback
-            : nullptr;
+    CallbackRunner local_runner;
+    CallbackRunner& runner =
+        ctx.state ? static_cast<QuadratureState*>(ctx.state)->workspace.fallback
+                  : local_runner;
+    if (spec.prog) runner.bind(spec.prog);
     const double a = ctx.in[0].data[0];
     const double b = ctx.in[1].data[0];
     Eigen::Matrix<double, Eigen::Dynamic, 1> theta(spec.parameter_count);
     for (int i = 0; i < spec.parameter_count; ++i) theta(i) = ctx.in[2].data[i];
-    ctx.out.data[0] = integrate(spec, a, b, theta,
-                                ctx.n_in == 4 ? ctx.in[3].data : nullptr, ws);
+    ctx.out.data[0] =
+        integrate(spec, a, b, theta, ctx.n_in == 4 ? ctx.in[3].data : nullptr,
+                  &runner);
     return;
   } else {
     if (spec.direct_adj_enabled &&
@@ -542,10 +542,11 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
     using A = std::conditional_t<ActiveA, stan::math::var, double>;
     using B = std::conditional_t<ActiveB, stan::math::var, double>;
     using T = std::conditional_t<ActiveTheta, stan::math::var, double>;
-    CallbackRunner* ws =
-        ctx.state
-            ? &static_cast<QuadratureState*>(ctx.state)->workspace.fallback
-            : nullptr;
+    CallbackRunner local_runner;
+    CallbackRunner& runner =
+        ctx.state ? static_cast<QuadratureState*>(ctx.state)->workspace.fallback
+                  : local_runner;
+    if (spec.prog) runner.bind(spec.prog);
     stan::math::nested_rev_autodiff nested;
     const A a = A(ctx.in[0].data[0]);
     const B b = B(ctx.in[1].data[0]);
@@ -553,8 +554,9 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
     for (int i = 0; i < spec.parameter_count; ++i)
       theta(i) = T(ctx.in[2].data[i]);
 
-    auto integral = integrate(spec, a, b, theta,
-                              ctx.n_in == 4 ? ctx.in[3].data : nullptr, ws);
+    auto integral =
+        integrate(spec, a, b, theta, ctx.n_in == 4 ? ctx.in[3].data : nullptr,
+                  &runner);
     ctx.out.data[0] = stan::math::value_of(integral);
     const int64_t scratch_len = 2 + ctx.in[2].len;
     std::fill(ctx.scratch, ctx.scratch + scratch_len, 0.0);
@@ -592,9 +594,9 @@ void quadrature_bwd(KernelCtx& ctx) {
       static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u));
 }
 
-int64_t quadrature_scratch(const Op& op, const Slot* slots) {
-  return jacobian_scratch(op, slots, 0, std::min<int>(op.n_in, 3),
-                          solver_activity(op).any());
+int64_t quadrature_scratch(const KernelShape& shape) {
+  return jacobian_scratch(shape, 0, std::min<int>(shape.n_in, 3),
+                          solver_activity(shape).any());
 }
 
 }  // namespace

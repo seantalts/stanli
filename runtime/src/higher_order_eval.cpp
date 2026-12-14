@@ -115,32 +115,29 @@ Entry invoke(uint16_t opcode, uint8_t variant,
                        ": runtime kernel is unavailable");
   if (inputs.size() > 6) throw CompileError("too many kernel inputs");
 
-  Op op;
-  op.opcode = opcode;
-  op.variant = variant;
-  op.n_in = (int)inputs.size();
-  std::vector<Slot> slots(inputs.size() + 1);
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    op.in[i] = (int)i;
-    slots[i].len = (int64_t)inputs[i].size();
-  }
-  op.out = (int)inputs.size();
-  slots.back().len = out_len;
+  KernelShape shape;
+  shape.opcode = opcode;
+  shape.variant = variant;
+  shape.n_in = (int)inputs.size();
+  for (size_t i = 0; i < inputs.size(); ++i)
+    shape.in_len[i] = (int64_t)inputs[i].size();
+  shape.out_len = out_len;
+  shape.udata = owner.get();
   const int64_t scratch_len =
-      kernel->scratch_size ? kernel->scratch_size(op, slots.data()) : 0;
+      kernel->scratch_size ? kernel->scratch_size(shape) : 0;
   std::vector<double> output((size_t)out_len);
   std::vector<double> scratch((size_t)std::max<int64_t>(scratch_len, 1));
   KernelCtx ctx;
-  ctx.n_in = op.n_in;
-  for (int i = 0; i < op.n_in; ++i)
-    ctx.in[i] = Desc{inputs[(size_t)i].data(), slots[(size_t)i].len};
+  ctx.n_in = shape.n_in;
+  for (int i = 0; i < shape.n_in; ++i)
+    ctx.in[i] = Desc{inputs[(size_t)i].data(), shape.in_len[i]};
   ctx.out = Desc{output.data(), out_len};
   ctx.variant = variant;
   ctx.scratch = scratch.data();
-  ctx.udata = owner.get();
+  ctx.udata = shape.udata;
   std::unique_ptr<KernelState> state;
   if (kernel->make_state) {
-    state.reset(kernel->make_state(op, slots.data()));
+    state.reset(kernel->make_state(shape));
     ctx.state = state.get();
   }
   kernel->forward(ctx);

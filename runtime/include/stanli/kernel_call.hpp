@@ -13,6 +13,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace stanli {
@@ -68,14 +70,25 @@ void bind_call_fwd_ctx(const KernelCall& call, double* reg, KernelCtx& ctx,
 // unavailable opcodes fail closed.
 bool bind_call(KernelCall& call);
 
-// A kernel's scratch_size takes an Op/Slot pair, not a call site, so a
-// caller assembling a KernelCall by hand has to reconstruct that shape
-// first. Null `scratch_size` means zero.
-int64_t kernel_call_scratch(int64_t (*scratch_size)(const Op&, const Slot*),
-                            uint16_t opcode, uint8_t variant, int8_t n_in,
-                            const int32_t* in_len, int32_t out_len,
-                            const int* idata, int64_t n_idata,
-                            const void* udata);
+// The shape that a kernel's scratch_size and make_state read for `call`,
+// with the same udata that the call's forward receives. Throws
+// std::invalid_argument when n_in is outside [0, KernelShape::kMaxInputs].
+inline KernelShape call_shape(const KernelCall& call) {
+  if (call.n_in < 0 || call.n_in > KernelShape::kMaxInputs)
+    throw std::invalid_argument("call_shape: kernel input count " +
+                                std::to_string(call.n_in) + " is outside [0, " +
+                                std::to_string(KernelShape::kMaxInputs) + "]");
+  KernelShape shape;
+  shape.opcode = call.opcode;
+  shape.variant = call.variant;
+  shape.n_in = call.n_in;
+  for (int k = 0; k < call.n_in; ++k) shape.in_len[k] = call.in_len[k];
+  shape.out_len = call.out_len;
+  shape.idata = call.idata.empty() ? nullptr : call.idata.data();
+  shape.n_idata = (int64_t)call.idata.size();
+  shape.udata = call.udata_owner.get();
+  return shape;
+}
 
 // Run one call forward through its resolved function. `state` is the
 // caller's evaluation state (the draw stream for OP_RNG), or null.

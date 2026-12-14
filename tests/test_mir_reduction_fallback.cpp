@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -49,9 +51,8 @@ void call_kernel(uint16_t opcode, uint8_t variant, uint8_t /*unused_mask*/,
   call.out_len = (int32_t)out.size();
   total += call.out_len;
   call.idata = std::move(idata);
-  const int64_t scratch = kernel_call_scratch(
-      kernel->scratch_size, opcode, variant, call.n_in, call.in_len,
-      call.out_len, call.idata.data(), (int64_t)call.idata.size(), nullptr);
+  const int64_t scratch =
+      kernel->scratch_size ? kernel->scratch_size(call_shape(call)) : 0;
   call.scratch = total;
   call.scratch_len = (int32_t)scratch;
   total += call.scratch_len;
@@ -190,6 +191,38 @@ void expect_contract(const std::string& what, double got, double ref,
   ++failures;
   std::printf("FAIL %-40s got %.17g kernel %.17g true %.17g\n", what.c_str(),
               got, ref, t);
+}
+
+// call_shape fills KernelShape's fixed in_len array, so it accepts
+// KernelShape::kMaxInputs inputs and rejects one more before it indexes
+// the array. It carries the udata that the call's forward receives.
+void check_call_shape() {
+  auto expect = [](const char* what, bool ok) {
+    if (ok) return;
+    std::printf("FAIL call_shape: %s\n", what);
+    ++failures;
+  };
+  const int max = KernelShape::kMaxInputs;
+  int payload = 7;
+  KernelCall call;
+  call.opcode = OP_ADD;
+  call.n_in = (int8_t)max;
+  for (int k = 0; k < max; ++k) call.in_len[k] = 20 + k;
+  call.out_len = 2;
+  call.udata_owner = std::shared_ptr<void>(&payload, [](void*) {});
+  const KernelShape shape = call_shape(call);
+  expect("keeps six inputs",
+         shape.n_in == max && shape.in_len[max - 1] == 20 + max - 1);
+  expect("carries udata",
+         shape.udata == call.udata_owner.get() && shape.udata == &payload);
+  call.n_in = (int8_t)(max + 1);
+  bool rejected = false;
+  try {
+    call_shape(call);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  expect("rejects seven inputs", rejected);
 }
 
 // Runs MIR<double>/MIR<var> on name(args...) and compares value and gradient
@@ -418,6 +451,8 @@ int main() {
         {ints({1, 0, 2, 1, 3}), ints({3, 2, 4, 2, 5}),
          real({-0.2, 0.1, 0.4, 0.3, -0.1})},
         lpmf2(OP_BINOMIAL_LOGIT_LPMF));
+
+  check_call_shape();
 
   if (failures == 0)
     std::printf("test_mir_reduction_fallback: all cases passed\n");

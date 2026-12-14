@@ -996,8 +996,7 @@ struct ParForState : KernelState {
   bool values_only = false;
   bool ready = false;
 
-  ParForState(const ParForSpec& s, const stanli::Op& op, const Slot* slots)
-      : spec(s) {
+  ParForState(const ParForSpec& s, const KernelShape& shape) : spec(s) {
     if (!spec.program)
       throw std::logic_error("OP_PAR_FOR missing child program");
     if (spec.chunks < 1 || spec.hi < spec.lo)
@@ -1006,10 +1005,10 @@ struct ParForState : KernelState {
     base_input.assign((size_t)n_inputs, 0.0);
     chunk_values.assign((size_t)spec.chunks, 0.0);
 
-    partials.resize((size_t)op.n_in);
-    touched.assign((size_t)op.n_in, {0, 0});
-    for (int k = 0; k < op.n_in; ++k) {
-      int64_t lo = slots[op.in[k]].len, hi = 0;
+    partials.resize((size_t)shape.n_in);
+    touched.assign((size_t)shape.n_in, {0, 0});
+    for (int k = 0; k < shape.n_in; ++k) {
+      int64_t lo = shape.in_len[k], hi = 0;
       for (const auto& b : spec.bindings) {
         if (b.active && b.input == k && b.len > 0) {
           lo = std::min(lo, b.offset);
@@ -1019,7 +1018,7 @@ struct ParForState : KernelState {
       if (lo >= hi) continue;
       has_active = true;
       touched[(size_t)k] = {lo, hi};
-      partials[(size_t)k].assign((size_t)slots[op.in[k]].len, 0.0);
+      partials[(size_t)k].assign((size_t)shape.in_len[k], 0.0);
     }
 
     ensure_workers(1);
@@ -1223,9 +1222,9 @@ void parfor_backward(KernelCtx& c) {
   }
 }
 
-KernelState* parfor_make_state(const stanli::Op& op, const Slot* slots) {
-  if (!op.udata) throw std::logic_error("missing OP_PAR_FOR spec");
-  return new ParForState(*static_cast<const ParForSpec*>(op.udata), op, slots);
+KernelState* parfor_make_state(const KernelShape& shape) {
+  if (!shape.udata) throw std::logic_error("missing OP_PAR_FOR spec");
+  return new ParForState(*static_cast<const ParForSpec*>(shape.udata), shape);
 }
 
 }  // namespace

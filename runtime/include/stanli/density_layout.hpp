@@ -1,6 +1,6 @@
-// The integer immediates (Op::idata) of densities whose arguments need more
-// than a flat outcome array. Each layout is written by one encoder and read
-// by one decoder; outcomes come first so passes that concatenate them keep
+// The integer immediates (KernelCtx::idata) of densities whose arguments need
+// more than a flat outcome array. Each layout is written by one encoder and
+// read by one decoder; outcomes come first so passes that concatenate them keep
 // their offsets, and a fixed-size header ends the array.
 #ifndef STANLI_DENSITY_LAYOUT_HPP
 #define STANLI_DENSITY_LAYOUT_HPP

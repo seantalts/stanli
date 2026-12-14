@@ -18,7 +18,7 @@ namespace testutil {
 // an op with such an input.
 inline bool slot_active(const OpList& g, int s) {
   if (g.slots[(size_t)s].is_param) return true;
-  for (const Op& op : g.ops)
+  for (const OpListOp& op : g.ops)
     if (op.out == s || op.out2 == s)
       for (int j = 0; j < op.n_in; ++j)
         if (slot_active(g, op.in[j])) return true;

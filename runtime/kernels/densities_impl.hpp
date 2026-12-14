@@ -111,9 +111,9 @@ void density_bwd(KernelCtx& ctx) {
 // Elementwise ops need one partial per argument per element, even for
 // broadcast scalars (each element scales by its own adjoint).
 template <int NArgs>
-int64_t density_scratch(const Op& op, const Slot* slots) {
-  if (density_mode(op).elementwise) return (NArgs + 1) * slots[op.out].len;
-  return sum_in_lens(op, slots) + 1;
+int64_t density_scratch(const KernelShape& shape) {
+  if (density_mode(shape).elementwise) return (NArgs + 1) * shape.out_len;
+  return sum_in_lens(shape) + 1;
 }
 
 // Declarations of everything the shards define, so registration in

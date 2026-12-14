@@ -711,11 +711,10 @@ int main() {
       direct_spec.direct_rk_enabled = true;
       OdeSpec oracle_spec = *cv_spec;
       oracle_spec.direct_rk_enabled = false;
-      Op op;
+      KernelShape op;
       op.opcode = OP_ODE;
       op.variant = 0x3u;
-      std::unique_ptr<KernelState> reused_state(
-          ode_kernel->make_state(op, nullptr));
+      std::unique_ptr<KernelState> reused_state(ode_kernel->make_state(op));
       const size_t states = test_y0.size();
       const size_t n_ts = direct_spec.ts.size();
       const size_t width = states + test_theta.size();
@@ -893,9 +892,9 @@ int main() {
       QuadratureSpec oracle_sp = base_spec;
       oracle_sp.method = method;
       oracle_sp.direct_adj_enabled = false;
-      Op op;
+      KernelShape op;
       op.opcode = OP_QUADRATURE;
-      std::unique_ptr<KernelState> state(qk->make_state(op, nullptr));
+      std::unique_ptr<KernelState> state(qk->make_state(op));
 
       // Exercise all 8 activity masks and all bound geometries with state reuse
       // across multiple (mu, sigma) points.
@@ -967,9 +966,9 @@ int main() {
       for (int tid = 0; tid < 4; ++tid) {
         workers.emplace_back([&, tid]() {
           stan::math::ChainableStack tape;
-          Op op;
+          KernelShape op;
           op.opcode = OP_QUADRATURE;
-          std::unique_ptr<KernelState> local_state(qk->make_state(op, nullptr));
+          std::unique_ptr<KernelState> local_state(qk->make_state(op));
           for (int iter = 0; iter < 12; ++iter) {
             const double a = -0.4 + 0.13 * tid + 0.03 * iter;
             const std::vector<double> th = {0.1 * tid - 0.05 * iter,

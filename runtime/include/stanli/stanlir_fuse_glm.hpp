@@ -103,7 +103,7 @@ inline constexpr int64_t kFusedGlmTrailer =
     kFusedGlmHeader + 3 * kFusedGlmRoles;
 
 struct FusedGlmRoleRef {
-  int input = -1;  // index into Op::in / KernelCtx::in, or -1
+  int input = -1;  // index into KernelCtx::in, or -1
   int64_t offset = 0;
   int64_t len = 0;
   bool present() const { return input >= 0; }

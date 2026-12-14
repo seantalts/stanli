@@ -384,9 +384,7 @@ void gp_cross_exp_quad_bwd(KernelCtx& ctx) {
   if (l_active) ctx.in_adj[3].data[0] += l_adj;
 }
 
-KernelState* make_gp_cov_state(const Op&, const Slot*) {
-  return new GpCovState();
-}
+KernelState* make_gp_cov_state(const KernelShape&) { return new GpCovState(); }
 
 const char* gp_cov_fn_name(GpCov family) {
   switch (family) {
@@ -1177,8 +1175,8 @@ double* tail_stash(double* s, const std::vector<VarV>& xs) {
 // The densities that reduce through var arithmetic evaluate on a nested var
 // tape in the forward, drop it, and build it again in the backward to grad
 // `density * out_adj` (finish_tail_density). When preparation proved that
-// the output's adjoint is the sweep's seed (Op::unit_seed), the forward also
-// grads its own tape with a seed of 1 and keeps every argument's adjoint.
+// the output's adjoint is the sweep's seed (KernelSite::unit_seed), the forward
+// also grads its own tape with a seed of 1 and keeps every argument's adjoint.
 // The backward adds those adjoints only when out_adj is exactly 1, and
 // otherwise replays as before. With out_adj == 1 the replay runs the same
 // tape from the same seed, so it computes the same adjoints, and the
@@ -1196,12 +1194,11 @@ double* tail_stash(double* s, const std::vector<VarV>& xs) {
 // covers every call that does not carry the mark, such as a call in a nested
 // program.
 template <int NArgs>
-int64_t unit_seed_scratch(const Op& op, const Slot* slots) {
-  if (!op.unit_seed || op.n_in < NArgs) return 0;
+int64_t unit_seed_scratch(const KernelShape& shape) {
+  if (!shape.unit_seed || shape.n_in < NArgs) return 0;
   int64_t t = 1;
   for (int k = 0; k < NArgs; ++k) {
-    if (op.in[k] < 0) return 0;
-    t += slots[op.in[k]].len;
+    t += shape.in_len[k];
   }
   return t;
 }
@@ -1293,11 +1290,10 @@ void tail_density_bwd(KernelCtx& ctx) {
 }
 
 template <int NArgs>
-int64_t tail_density_scratch(const Op& op, const Slot* slots) {
+int64_t tail_density_scratch(const KernelShape& shape) {
   int64_t t = 0;
-  for (int k = 0; k < NArgs && k < op.n_in; ++k) {
-    if (op.in[k] < 0) return 0;
-    t += slots[op.in[k]].len;
+  for (int k = 0; k < NArgs && k < shape.n_in; ++k) {
+    t += shape.in_len[k];
   }
   return t;
 }
@@ -1327,8 +1323,8 @@ void recorded_tail_bwd(KernelCtx& ctx) {
   }
 }
 template <int NArgs>
-int64_t recorded_tail_scratch(const Op& op, const Slot* slots) {
-  return tail_density_scratch<NArgs>(op, slots) + 1;
+int64_t recorded_tail_scratch(const KernelShape& shape) {
+  return tail_density_scratch<NArgs>(shape) + 1;
 }
 
 // ---- multi_normal_lpdf(y | mu, Sigma) -------------------------------------
@@ -2045,11 +2041,11 @@ double nid_glm_eval(KernelCtx& ctx) {
   return s.value;
 }
 
-int64_t nid_glm_scratch(const Op& op, const Slot* slots) {
-  const DensityMode mode = density_mode(op);
-  int64_t n = slots[op.in[2]].len + slots[op.in[3]].len + slots[op.in[4]].len;
-  if (mode.is_active(0)) n += slots[op.in[0]].len;
-  if (mode.is_active(1)) n += slots[op.in[1]].len;
+int64_t nid_glm_scratch(const KernelShape& shape) {
+  const DensityMode mode = density_mode(shape);
+  int64_t n = shape.in_len[2] + shape.in_len[3] + shape.in_len[4];
+  if (mode.is_active(0)) n += shape.in_len[0];
+  if (mode.is_active(1)) n += shape.in_len[1];
   return n;
 }
 
@@ -2306,12 +2302,12 @@ void eigvecs_bwd(KernelCtx& ctx) {
       eigenvecs.transpose();
 }
 
-int64_t eigvals_scratch(const Op& op, const Slot*) {
-  const int64_t n = op.idata[0];
+int64_t eigvals_scratch(const KernelShape& shape) {
+  const int64_t n = shape.idata[0];
   return n * n;
 }
 
-int64_t eigvecs_scratch(const Op& op, const Slot*) { return op.idata[0]; }
+int64_t eigvecs_scratch(const KernelShape& shape) { return shape.idata[0]; }
 
 // ---- ldlt_d(matrix): the D of Eigen's pivoted LDLT (stdlib_ldlt_d) -----
 // in = {a}, idata = {rows}. A runtime/stdlib check reads it: values only.
@@ -2958,8 +2954,8 @@ void oprobit_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[1].data)
     for (int64_t i = 0; i < width; ++i) ctx.in_adj[1].data[i] += cuts[i];
 }
-int64_t oprobit_scratch(const Op& op, const Slot* slots) {
-  return 5 * slots[op.in[0]].len + slots[op.in[1]].len;
+int64_t oprobit_scratch(const KernelShape& shape) {
+  return 5 * shape.in_len[0] + shape.in_len[1];
 }
 void wiener_fwd(KernelCtx& ctx) {
   // Under propto with every argument data, Stan Math keeps no term.
@@ -2997,9 +2993,9 @@ void wiener_bwd(KernelCtx& ctx) {
     stash += ctx.in[k].len;
   }
 }
-int64_t wiener_scratch(const Op& op, const Slot* slots) {
+int64_t wiener_scratch(const KernelShape& shape) {
   int64_t total = 0;
-  for (int k = 0; k < 5; ++k) total += slots[op.in[k]].len;
+  for (int k = 0; k < 5; ++k) total += shape.in_len[k];
   return total;
 }
 
@@ -3095,8 +3091,8 @@ void wiener_packed_bwd(KernelCtx& ctx) {
   for (int64_t i = 0; i < ctx.in[0].len; ++i)
     ctx.in_adj[0].data[i] += ctx.out_adj * ctx.scratch[i];
 }
-int64_t wiener_packed_scratch(const Op& op, const Slot* slots) {
-  return slots[op.in[0]].len;
+int64_t wiener_packed_scratch(const KernelShape& shape) {
+  return shape.in_len[0];
 }
 
 // ---- the GLMs on the nested tape ----------------------------------------

@@ -77,7 +77,7 @@ static EltRun run_elt_fused(uint16_t opcode, uint8_t variant, int64_t n,
   }
   const int out = g.add_slot(n, false);
   const int lp = g.add_slot(1, false);
-  stanli::Op op;
+  stanli::OpListOp op;
   op.opcode = opcode;
   op.variant = (uint8_t)(variant | 0x40u);
   op.out = out;
@@ -128,7 +128,7 @@ static EltRun run_elt_lanes(
       }
     }
     const int fi = g.add_slot(1, false);
-    stanli::Op op;
+    stanli::OpListOp op;
     op.opcode = opcode;
     op.variant = variant;
     op.out = fi;
@@ -259,7 +259,7 @@ static stanli::testutil::RunResult run_bernoulli_variant(
   OpList g;
   const int theta_slot = g.add_slot((int64_t)theta.size(), true);
   const int lp = g.add_slot(1, false);
-  Op op;
+  OpListOp op;
   op.opcode = opcode;
   op.variant = variant;
   op.out = lp;
@@ -289,7 +289,7 @@ static stanli::testutil::RunResult run_bernoulli_scaled(
   const int scale_slot = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
   const int result = g.add_slot(1, false);
-  Op op;
+  OpListOp op;
   op.opcode = opcode;
   op.variant = variant;
   op.out = lp;
@@ -710,7 +710,7 @@ static stanli::OpListRunner wiener_executor(const WienerValues& vals,
     slots[k] = g.add_slot((int64_t)vals[(size_t)k].size(), (active >> k) & 1u);
   const int out = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
-  Op op;
+  OpListOp op;
   op.opcode = OP_WIENER_LPDF;
   op.variant = (uint8_t)(active | (propto ? 0x80u : 0u));
   op.out = out;
@@ -1130,8 +1130,8 @@ static void check_wiener_fixed_observation() {
         }
 }
 
-// The typed views over Op::variant: every byte decodes to one mode and back,
-// and a lone propto or elementwise bit marks no argument active.
+// The typed views over a call's variant: every byte decodes to one mode and
+// back, and a lone propto or elementwise bit marks no argument active.
 static void check_density_modes() {
   using namespace stanli;
   bool round_trip = true;
@@ -2272,7 +2272,7 @@ int main() {
     const int lp = g.add_slot(3, false);
     const int squared = g.add_slot(3, false);
     const int total = g.add_slot(1, false);
-    Op density;
+    OpListOp density;
     density.opcode = OP_INV_GAMMA_LPDF;
     density.variant = 0x41;
     density.out = lp;

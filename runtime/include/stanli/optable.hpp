@@ -1137,11 +1137,11 @@ struct Kernel {
   // Reads ctx.out_adj / out_adj_vec (+ values, scratch), accumulates into
   // ctx.in_adj entries whose data is non-null.
   void (*backward)(KernelCtx&) = nullptr;
-  // Scratch doubles needed, given bound slot shapes. Null means zero.
-  int64_t (*scratch_size)(const Op&, const Slot* slots) = nullptr;
+  // Scratch doubles needed for a call of this shape. Null means zero.
+  int64_t (*scratch_size)(const KernelShape&) = nullptr;
   // Optional mutable state, created once per runner and kernel site. The
   // site's udata remains immutable and safely shared by runner copies.
-  KernelState* (*make_state)(const Op&, const Slot* slots) = nullptr;
+  KernelState* (*make_state)(const KernelShape&) = nullptr;
   // Null is the conservative default: backward may read every primal. The
   // callback lives on the registered implementation so replacing a kernel
   // cannot accidentally inherit an opcode-only promise.
@@ -1168,9 +1168,9 @@ inline BackwardPrimalReads backward_primal_reads(
 
 // The most common Kernel::scratch_size shape: one scratch double per
 // element of every input.
-inline int64_t sum_in_lens(const Op& op, const Slot* slots) {
+inline int64_t sum_in_lens(const KernelShape& shape) {
   int64_t t = 0;
-  for (int i = 0; i < op.n_in; ++i) t += slots[op.in[i]].len;
+  for (int i = 0; i < shape.n_in; ++i) t += shape.in_len[i];
   return t;
 }
 

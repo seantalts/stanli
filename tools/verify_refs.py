@@ -57,6 +57,7 @@ from corpus_inventory import (CorpusCase, corpus_cases, local_cases, materialize
                               source_digest)
 import toolchain
 import check_status
+from check_status import accepted, parse_status, parse_wa  # noqa: F401
 import gen_fixtures
 import importlib.util
 
@@ -83,7 +84,7 @@ REFS_PATH = REPO / "docs" / "internal" / "artifacts" / "corpus-refs.json.gz"
 # that matters. Schema 1 held one point per model; see load_refs.
 SCHEMA = 2
 # The deterministic unconstrained points stanli_check and ref_driver both
-# know (eval_point, defined identically in each). Every model carries a
+# know (eval_point in tools/check_protocol.hpp). Every model carries a
 # recorded CmdStan reference at every one of them.
 #
 # It did not always: schema 1 recorded exactly one point per model,
@@ -748,53 +749,6 @@ def run_check(cmd, timeout=None):
         return proc, check_status.read(path)
     finally:
         pathlib.Path(path).unlink(missing_ok=True)
-
-
-def parse_wa(out):
-    """(names_csv, value_strings) from WANAMES/WAVALS lines, or None."""
-    names, vals = None, None
-    for line in out.splitlines():
-        if line.startswith("WANAMES "):
-            names = line[8:]
-        elif line.startswith("WAVALS"):
-            vals = line[6:].split()
-    if names is None or vals is None or names.startswith("FAIL"):
-        return None
-    if vals and vals[0] == "FAIL":
-        return None
-    return (names, vals)
-
-
-def parse_status(out):
-    """Fields of the final machine-readable result line, or [].
-
-    stanli_check and ref_driver both print it after any Stan print output,
-    and a user `print("OK ...")` must not shadow it, so read backwards.
-    """
-    for line in reversed(out.splitlines()):
-        fields = line.split()
-        if fields and fields[0] in ("OK", "COMPILE_FAIL", "EVAL_FAIL", "DATA_FAIL"):
-            return fields
-    return []
-
-
-def accepted(fields):
-    """Did this engine accept the point, per its own way of saying no?
-
-    The two spell a rejection differently. stanli_check prints EVAL_FAIL
-    and no OK line when evaluation threw, and prints the values when it
-    did not, so a point it cannot evaluate also arrives as OK with a row
-    of nan. CmdStan's log_prob hands back that same row and only throws
-    later, out of write_array, so ref_driver prints OK first. A
-    unit_vector at the origin is one; s2_invgaussian is another, since
-    its inverse-square link takes inv_sqrt of a linear predictor that no
-    evaluation point keeps positive. Reading the all-nan row as a value
-    would record a reference no engine can be held to.
-    """
-    if not fields or fields[0] != "OK":
-        return False
-    values = [float(x) for x in fields[1:]]
-    return not (values and all(v != v for v in values))
 
 
 def corpus_models(pdb, wanted=(), contains="", excluded=()):

@@ -171,7 +171,7 @@ static void run_case(const std::string& tag, uint16_t opcode, int n,
   const int s = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
   {
-    Op op;
+    OpListOp op;
     op.opcode = opcode;
     op.out = con;
     op.out2 = jac;
@@ -249,7 +249,7 @@ static void run_bound_case(const std::string& tag, uint16_t opcode, int n,
   const int s = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
   {
-    Op op;
+    OpListOp op;
     op.opcode = opcode;
     op.out = con;
     op.out2 = jac;
@@ -338,7 +338,7 @@ static void run_mixed_lu_case(const std::string& tag, int n, const double* x0,
   const int s = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
   {
-    Op op;
+    OpListOp op;
     op.opcode = OP_CONSTRAIN_LU;
     op.out = con;
     op.out2 = jac;
@@ -406,7 +406,7 @@ static void test_out2_is_result() {
   const int lb = g.add_slot(1, false);
   const int constrained = g.add_slot(1, false);
   const int jac = g.add_slot(1, false);
-  Op op;
+  OpListOp op;
   op.opcode = OP_CONSTRAIN_LOWER;
   op.out = constrained;
   op.out2 = jac;

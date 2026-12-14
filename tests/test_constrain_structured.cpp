@@ -133,12 +133,15 @@ void check_cholesky_reverse(int size, int batches, double magnitude,
   for (int i = 0; i < batches * width; ++i)
     seed[i] = value_seed * std::cos(0.31 * i);
   const int dims[] = {batches, raw, size, size};
-  Op op;
-  op.in[0] = 0;
-  op.idata = dims;
-  const Slot slot{0, batches * raw, true};
+  KernelShape shape;
+  shape.opcode = OP_CONSTRAIN_CHOL_CORR;
+  shape.n_in = 1;
+  shape.in_len[0] = batches * raw;
+  shape.out_len = batches * width;
+  shape.idata = dims;
+  shape.n_idata = 4;
   const auto* kernel = find_kernel(OP_CONSTRAIN_CHOL_CORR);
-  std::vector<double> scratch(kernel->scratch_size(op, &slot), 999.0);
+  std::vector<double> scratch(kernel->scratch_size(shape), 999.0);
   double jacobian = 0;
   KernelCtx ctx;
   ctx.n_in = 1;
@@ -242,7 +245,7 @@ int main() {
     const int jac = g.add_slot(1, false);
     const int sum = g.add_slot(1, false);
     const int lp = g.add_slot(1, false);
-    Op op;
+    OpListOp op;
     op.opcode = OP_CONSTRAIN_CHOL_CORR;
     op.in[0] = input;
     op.n_in = 1;

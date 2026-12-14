@@ -267,7 +267,7 @@ struct EvalState {
   bool no_reverse = false;
   // Executor::gradient(): a reverse sweep seeded with 1 follows this
   // forward. A kernel may then take an op's gradient in the forward when
-  // the op is marked Op::unit_seed. Other forwards leave it false, so a
+  // the call site is marked unit_seed. Other forwards leave it false, so a
   // value-only caller of forward() pays nothing for that work.
   bool unit_reverse_follows = false;
 };
@@ -278,48 +278,35 @@ struct Desc {
   int64_t len;
 };
 
-// A value in the graph. Slots with is_param are the unconstrained parameter
-// vector, in declaration order; everything else is data or an intermediate.
-struct Slot {
-  int64_t offset = 0;  // within its bound value buffer (filled at bind)
-  int64_t len = 0;
-  bool is_param = false;
-  // Read from outside the graph after a forward run, such as a write_array
-  // column, or filled once at bind. A forward-only executor never gives a
-  // pinned slot's storage to another slot.
-  bool pinned = false;
-};
-
-struct Op {
+// The bound shape of one kernel call, which Kernel::scratch_size and
+// Kernel::make_state size from. Input k of the call has in_len[k] doubles
+// and the output has out_len. When a call has dynamic extents, these are the
+// bound capacities, not the live lengths of one evaluation. Callers build
+// one on the stack.
+struct KernelShape {
+  // A call has at most this many inputs.
+  static constexpr int kMaxInputs = 6;
   uint16_t opcode = 0;
-  // Opcode-specific compact mode, read and written through the opcode
-  // family's typed view (DensityMode, SolverActivity, ...); other kernels use
-  // it for contracts such as an RNG family.
+  // Opcode-specific compact mode, read through the opcode family's typed
+  // view (DensityMode, SolverActivity, ...).
   uint8_t variant = 0;
-  int out = -1;
-  int out2 = -1;  // optional second output (e.g. constrain jacobian term)
-  int in[6] = {-1, -1, -1, -1, -1, -1};
+  // KernelSite::unit_seed: every reverse sweep gives the call's scalar
+  // output the adjoint that the sweep seeds the result with, which is 1 in
+  // a log-density gradient. A kernel may then take its gradient in the
+  // forward, which can need more scratch, but it must still check out_adj
+  // and fall back when the seed is not 1.
+  uint8_t unit_seed = 0;
   int n_in = 0;
+  int64_t in_len[kMaxInputs] = {0, 0, 0, 0, 0, 0};
+  int64_t out_len = 0;
   const int* idata = nullptr;  // integer immediates (outcome counts, dims)
   int64_t n_idata = 0;
-  // Opaque per-op payload for kernels that need compile-time structure the
-  // integer immediates cannot carry (ODEs, messages, declaration checks).
+  // Opaque per-call payload for kernels that need compile-time structure
+  // that the integer immediates cannot carry (ODEs, messages, checks).
   const void* udata = nullptr;
-  // Operands that are logical views into a fixed capacity. dyn_extent_in
-  // names the input holding the live length; dyn_lengths names the operands
-  // it applies to. Storage stays at dyn_capacity throughout.
-  int64_t dyn_capacity = 0;
-  int8_t dyn_extent_in = -1;
-  uint8_t dyn_lengths = 0;
-  // Mirrors KernelSite::unit_seed: every reverse sweep gives this op's
-  // scalar output the adjoint that the sweep seeds the result with, which is
-  // 1 in a log-density gradient. A kernel may then
-  // take its gradient in the forward, but it must still check out_adj and
-  // fall back when the seed is not 1. Zero everywhere else.
-  uint8_t unit_seed = 0;
 };
 
-// Op::variant of the general density kernels. Encoders write every field;
+// The variant of the general density kernels. Encoders write every field;
 // a zero byte means no argument is autodiff, the summed lp, and no propto.
 struct DensityMode {
   uint8_t active = 0;        // bit k: in[k] is autodiff (k < 6)
@@ -360,7 +347,7 @@ enum class SumGrouping : uint8_t {
   Pairwise = 3
 };
 
-// Op::variant of OP_ODE, OP_ODE_ADJOINT, OP_DAE and OP_QUADRATURE: bit k says
+// The variant of OP_ODE, OP_ODE_ADJOINT, OP_DAE and OP_QUADRATURE: bit k says
 // in[k] is autodiff. Runtime-control inputs are never active.
 struct SolverActivity {
   uint8_t inputs = 0;
@@ -371,7 +358,7 @@ struct SolverActivity {
   static constexpr SolverActivity of(uint8_t byte) { return {byte}; }
 };
 
-// Op::variant of OP_EIGENVALUES_SYM and OP_EIGENVECTORS_SYM. Set by
+// The variant of OP_EIGENVALUES_SYM and OP_EIGENVECTORS_SYM. Set by
 // pass_eigen_share (stanli/stanlir_passes.hpp) on the second op of a
 // pair over one matrix: in = {A, vectors, values} holds the decomposition that
 // the first op computed, and the forward copies it instead of solving again,
@@ -386,7 +373,7 @@ inline constexpr uint8_t kDynamicLengthOutput = 1u << 6;
 // elements lo..hi, empty when hi < lo. The lowering has already checked
 // the bounds in Stan's order.
 inline constexpr uint8_t kDynamicRange = 1u << 7;
-static_assert(sizeof(Op::in) / sizeof(Op::in[0]) == 6,
+static_assert(sizeof(KernelShape::in_len) / sizeof(int64_t) == 6,
               "a dynamic-length mask has one bit per input");
 
 // Per-call view handed to kernels. Assembled by the executor; kernels never
@@ -411,9 +398,9 @@ struct KernelCtx {
   int64_t dyn_capacity = 0;
   int8_t dyn_extent_in = -1;
   uint8_t dyn_lengths = 0;
-  // Bit 0: Op::unit_seed (copied by the executor).
+  // Bit 0: KernelSite::unit_seed (copied by the executor).
   // Bit 1 (kCtxAdjOverwrite): backward call's first-write overwrite flag
-  // (Op::flags & kAdjOverwrite); kernels that support overwrite may store
+  // (the op's kAdjOverwrite flag); kernels that support overwrite may store
   // directly into in_adj instead of accumulating (+=).
   uint8_t unit_seed = 0;
 };
@@ -431,16 +418,15 @@ inline ScratchArena* ctx_scratch(const KernelCtx& ctx) noexcept {
   return ctx.eval_state != nullptr ? ctx.eval_state->work : nullptr;
 }
 
-// Both are copied per call on hot paths; the typed views above decode the
-// existing byte rather than widening either struct.
-static_assert(sizeof(void*) != 8 || sizeof(Op) == 80, "Op grew");
+// Copied per call on hot paths; the typed views above decode the existing
+// byte rather than widening the struct.
 static_assert(sizeof(void*) != 8 || sizeof(KernelCtx) == 336, "KernelCtx grew");
 
 inline DensityMode density_mode(const KernelCtx& c) {
   return DensityMode::of(c.variant);
 }
-inline DensityMode density_mode(const Op& op) {
-  return DensityMode::of(op.variant);
+inline DensityMode density_mode(const KernelShape& shape) {
+  return DensityMode::of(shape.variant);
 }
 // The same density call writing one lp per element.
 inline uint8_t elementwise_density(uint8_t variant) {
@@ -451,8 +437,8 @@ inline uint8_t elementwise_density(uint8_t variant) {
 inline SolverActivity solver_activity(const KernelCtx& c) {
   return SolverActivity::of(c.variant);
 }
-inline SolverActivity solver_activity(const Op& op) {
-  return SolverActivity::of(op.variant);
+inline SolverActivity solver_activity(const KernelShape& shape) {
+  return SolverActivity::of(shape.variant);
 }
 
 inline void apply_dynamic_range(KernelCtx& c, bool forward) {

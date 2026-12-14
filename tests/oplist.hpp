@@ -1,7 +1,7 @@
 // A test-only list of kernel calls over flat slots, run through StanLIR.
 //
 // Kernel tests describe a computation as slots (flat double buffers) and
-// kernel ops between them (stanli/kernel_types.hpp), set the data slots,
+// kernel ops between them (OpListSlot and OpListOp below), set the data slots,
 // and take a gradient. OpList holds that description. lower_oplist turns it
 // into a whole-model StanLIR program in the shape that compile_model
 // produces: one input with the parameter slots in slot order, every op a
@@ -35,10 +35,50 @@ namespace stanli {
 
 void ensure_kernels_registered();  // kernel_registry.cpp
 
+// A flat value of a test graph: the parameter vector's slots (is_param),
+// in declaration order, or a data or intermediate buffer.
+struct OpListSlot {
+  int64_t len = 0;
+  bool is_param = false;
+};
+
+// A kernel call between slots of a test graph.
+struct OpListOp {
+  uint16_t opcode = 0;
+  uint8_t variant = 0;
+  int out = -1;
+  int out2 = -1;  // optional second output (e.g. constrain jacobian term)
+  int in[6] = {-1, -1, -1, -1, -1, -1};
+  int n_in = 0;
+  const int* idata = nullptr;
+  int64_t n_idata = 0;
+  const void* udata = nullptr;
+  // KernelSite::dyn_capacity, dyn_extent_in and dyn_lengths.
+  int64_t dyn_capacity = 0;
+  int8_t dyn_extent_in = -1;
+  uint8_t dyn_lengths = 0;
+  uint8_t unit_seed = 0;
+};
+
+// The KernelShape of `op`, reading input and output lengths from `slots`.
+inline KernelShape op_shape(const OpListOp& op, const OpListSlot* slots) {
+  KernelShape shape;
+  shape.opcode = op.opcode;
+  shape.variant = op.variant;
+  shape.unit_seed = op.unit_seed;
+  shape.n_in = op.n_in;
+  for (int k = 0; k < op.n_in; ++k) shape.in_len[k] = slots[op.in[k]].len;
+  if (op.out >= 0) shape.out_len = slots[op.out].len;
+  shape.idata = op.idata;
+  shape.n_idata = op.n_idata;
+  shape.udata = op.udata;
+  return shape;
+}
+
 struct OpList {
-  std::vector<Slot> slots;
-  std::vector<Op> ops;
-  // Owners of Op::idata and Op::udata.
+  std::vector<OpListSlot> slots;
+  std::vector<OpListOp> ops;
+  // Owners of OpListOp::idata and OpListOp::udata.
   std::vector<std::vector<int>> idata_pool;
   std::vector<std::shared_ptr<void>> udata_pool;
   int result_slot = -1;
@@ -50,7 +90,7 @@ struct OpList {
   OpList() = default;
   OpList(OpList&&) = default;
   OpList& operator=(OpList&&) = default;
-  // A copy owns its own immediates: each Op::idata that points into the
+  // A copy owns its own immediates: each OpListOp::idata that points into the
   // source's pool points into the copy's.
   OpList(const OpList& src)
       : slots(src.slots),
@@ -59,7 +99,7 @@ struct OpList {
         udata_pool(src.udata_pool),
         result_slot(src.result_slot),
         adjoint_masks(src.adjoint_masks) {
-    for (Op& op : ops) {
+    for (OpListOp& op : ops) {
       if (op.idata == nullptr) continue;
       for (size_t k = 0; k < src.idata_pool.size(); ++k) {
         const std::vector<int>& from = src.idata_pool[k];
@@ -77,7 +117,7 @@ struct OpList {
   }
 
   int add_slot(int64_t len, bool is_param) {
-    Slot s;
+    OpListSlot s;
     s.len = len;
     s.is_param = is_param;
     slots.push_back(s);
@@ -85,7 +125,7 @@ struct OpList {
   }
   int add_op(uint16_t opcode, std::initializer_list<int> ins, int out,
              std::vector<int> idata = {}) {
-    Op op;
+    OpListOp op;
     op.opcode = opcode;
     op.out = out;
     op.n_in = 0;
@@ -125,7 +165,7 @@ inline OpListLayout oplist_layout(const OpList& g) {
     l.kind[(size_t)s] = OpListLayout::Kind::Output;
     l.at[(size_t)s] = next++;
   };
-  for (const Op& op : g.ops) {
+  for (const OpListOp& op : g.ops) {
     mark(op.out);
     mark(op.out2);
   }
@@ -142,7 +182,7 @@ inline ModelProgram lower_oplist(const OpList& g,
   ir::Builder b(*m);
   const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
   int64_t n_par = 0;
-  for (const Slot& s : g.slots)
+  for (const OpListSlot& s : g.slots)
     if (s.is_param) n_par += s.len;
   std::vector<ir::ValueId> value(g.slots.size(), ir::ValueId{ir::kNone});
   std::vector<bool> active(g.slots.size(), false);
@@ -172,7 +212,7 @@ inline ModelProgram lower_oplist(const OpList& g,
       value[s] = b.constant_vec(v);
     }
   }
-  for (const Op& op : g.ops) {
+  for (const OpListOp& op : g.ops) {
     std::vector<ir::ValueId> ins;
     std::vector<int64_t> lens;
     uint8_t mask = 0;
@@ -210,18 +250,8 @@ inline ModelProgram lower_oplist(const OpList& g,
     // need more for the forward gradient that a unit seed allows.
     if (site.unit_seed) {
       const Kernel* k = find_kernel(op.opcode);
-      if (k && k->scratch_size) {
-        std::vector<Slot> lens(ins.size() + 1);
-        Op sized = op;
-        for (size_t j = 0; j < ins.size(); ++j) {
-          sized.in[j] = (int)j;
-          lens[j].len = g.slots[(size_t)op.in[j]].len;
-        }
-        sized.out = (int)ins.size();
-        sized.out2 = -1;
-        lens.back().len = g.slots[(size_t)op.out].len;
-        site.scratch_len = k->scratch_size(sized, lens.data());
-      }
+      if (k && k->scratch_size)
+        site.scratch_len = k->scratch_size(op_shape(op, g.slots.data()));
     }
     site.dyn_lengths = op.dyn_lengths;
     site.dyn_extent_in = op.dyn_extent_in;
@@ -273,7 +303,7 @@ class OpListRunner {
   explicit OpListRunner(OpList g)
       : g_(std::move(g)), layout_(oplist_layout(g_)) {
     int64_t n_par = 0;
-    for (const Slot& s : g_.slots)
+    for (const OpListSlot& s : g_.slots)
       if (s.is_param) n_par += s.len;
     params_.assign((size_t)n_par, 0.0);
     data_.resize(g_.slots.size());
@@ -367,7 +397,7 @@ class OpListRunner {
 
 namespace testutil {
 
-// Slot fills for data and constant slots, applied after construction.
+// Fills for data and constant slots, applied after construction.
 using Fills = std::vector<std::pair<int, std::vector<double>>>;
 
 // Executes gradient at fixed params; returns {lp, grads...}. `fill_at(i)`
@@ -439,7 +469,7 @@ inline RunResult run_one_op(uint16_t opcode,
     if (params[i]) n_par += (int64_t)vals[i].size();
   }
   const int lp = g.add_slot(1, false);
-  Op op;
+  OpListOp op;
   op.opcode = opcode;
   op.out = lp;
   op.n_in = 0;
@@ -487,7 +517,7 @@ inline RunResult run_op_sum(uint16_t opcode, int64_t out_len,
   }
   const int out = g.add_slot(out_len, false);
   const int lp = g.add_slot(1, false);
-  Op op;
+  OpListOp op;
   op.opcode = opcode;
   op.variant = variant;
   op.out = out;

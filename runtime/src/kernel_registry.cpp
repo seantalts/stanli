@@ -102,29 +102,6 @@ bool bind_call(KernelCall& call) {
   return true;
 }
 
-int64_t kernel_call_scratch(int64_t (*scratch_size)(const Op&, const Slot*),
-                            uint16_t opcode, uint8_t variant, int8_t n_in,
-                            const int32_t* in_len, int32_t out_len,
-                            const int* idata, int64_t n_idata,
-                            const void* udata) {
-  if (scratch_size == nullptr) return 0;
-  Op op;
-  op.opcode = opcode;
-  op.variant = variant;
-  op.n_in = n_in;
-  op.out = n_in;
-  op.idata = idata;
-  op.n_idata = n_idata;
-  op.udata = udata;
-  std::vector<Slot> slots((size_t)n_in + 1);
-  for (int k = 0; k < n_in; ++k) {
-    op.in[k] = k;
-    slots[(size_t)k].len = in_len[k];
-  }
-  slots.back().len = out_len;
-  return scratch_size(op, slots.data());
-}
-
 void run_call(const KernelCall& call, double* reg, KernelCtx& ctx,
               EvalState* state) {
   if (call.forward == nullptr)

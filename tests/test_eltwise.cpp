@@ -313,7 +313,7 @@ static std::vector<double> run_gather_dot(const std::vector<int>& idx,
   const int weight = g.add_slot((int64_t)weights.size(), false);
   const int gathered = g.add_slot((int64_t)idx.size(), false);
   g.idata_pool.push_back(idx);
-  Op gop;
+  OpListOp gop;
   gop.opcode = OP_GATHER;
   gop.out = gathered;
   gop.in[0] = src;
