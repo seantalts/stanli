@@ -405,16 +405,16 @@ def render_time_saved(rows):
     pct = (100 * tot_saved / tot_cs) if tot_cs > 0 else 0.0
     max_item = max(items, key=lambda x: (x[0], x[5]))
 
-    cw, ch = 388, 80
+    cw, ch = 398, 80
     cx = width - right - cw - 8
     cy = top + 8
     body.append(f'<rect class="card" x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="6"/>')
     body.append(f'<text class="ink" x="{cx + 12}" y="{cy + 22}" font-size="12.5" font-weight="600">'
-                f'Total across all {len(items)} models: {format_duration(tot_saved)} saved '
-                f'({pct:.0f}%)</text>')
+                f'All {len(items)} models: {format_duration(tot_cs)} → {format_duration(tot_st)}'
+                f' ({format_duration(tot_saved)} saved, {pct:.0f}%)</text>')
     if has_setup:
-        line2 = (f'CmdStan {format_duration(tot_cs)} → Stanli {format_duration(tot_st)} '
-                 f'({format_duration(tot_comp)} compile + {format_duration(tot_samp)} sampling)')
+        line2 = (f'Time saved: {format_duration(tot_comp)} from skipping compile'
+                 f' + {format_duration(tot_samp)} from faster sampling')
     else:
         line2 = f'CmdStan {format_duration(tot_cs)} → Stanli {format_duration(tot_st)}'
     body.append(f'<text class="ink2" x="{cx + 12}" y="{cy + 43}" font-size="11.5">'
