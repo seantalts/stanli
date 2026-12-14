@@ -341,6 +341,12 @@ inline ExpressionLayout source_expression_layout(const Expr& e) {
   if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::UserDefined &&
       reduction_container(e))
     return ExpressionLayout::direct();
+  // An array or row vector literal is a new owning container, which Stan
+  // Math reduces as it reduces a named one.
+  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::Internal &&
+      (e.name == "FnMakeArray" || e.name == "FnMakeRowVec") &&
+      reduction_container(e))
+    return ExpressionLayout::direct();
   if (is_matrix_row_value(e)) return ExpressionLayout::scalar();
   if (e.kind == Expr::Indexed && reduction_container(e) && !e.args.empty()) {
     const Expr& base = e.args[0];

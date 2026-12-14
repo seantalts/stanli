@@ -27,6 +27,7 @@
 #include <stanli/data.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir_model_runner.hpp>
+#include "stanlir_census.hpp"
 #endif
 
 #include <algorithm>
@@ -16316,6 +16317,62 @@ double model_lp(const std::string& name, const std::string& code,
   return ex.gradient(g.data());
 }
 
+// A reduction of an array or row vector literal that reads the loop variable
+// keeps a loop with known trips rolled: the literal is a new owning
+// container, whose grouping in Stan Math is that of a named one. The values
+// are Stan Math's, ties of +0 and -0 and a packet-grouped row sum included.
+void test_literal_reduction_keeps_loop_rolled() {
+  const std::vector<double> x = {1.0, -0.0, 0.0, 2.5,  0.3,  -1.2,
+                                 1.0, 3.75, 0.5, -0.0, 1e-3, 7.0};
+  std::string xs = "[";
+  for (size_t k = 0; k < x.size(); ++k) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%s%.17g", k ? "," : "", x[k]);
+    xs += buf;
+  }
+  xs += "]";
+  const std::string data =
+      "{\"N\": " + std::to_string(x.size()) + ", \"x\": " + xs + "}";
+  const StancResult sr =
+      embedded_stanc_compile(R"(
+data { int N; array[N] real x; }
+parameters { real mu; }
+model {
+  for (i in 1:N) {
+    real q = max({x[i] - 1.0, 0});
+    real r = min([x[i], 0.5]);
+    real s = sum([x[i], 0.1, 0.2, 0.3, 0.4]);
+    if (q > 0) target += normal_lpdf(q | mu, 1);
+    else target += -square(mu - r) * s;
+  }
+}
+)",
+                             "literal_reduction.stan", nullptr, 0, 0);
+  if (!sr.mir) throw std::runtime_error("literal_reduction: " + sr.error);
+  CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+  int loops = 0;
+  for (const ir::Op& op : testutil::direct_ops(cm.program))
+    loops += op.kind == ir::OpKind::For;
+  expect_true("literal reduction: the loop stays rolled", loops >= 1);
+  const double mu = 0.375;
+  double want = 0.0;
+  for (double xi : x) {
+    const double q = stan::math::max(std::vector<double>{xi - 1.0, 0.0});
+    Eigen::RowVectorXd rv(2);
+    rv << xi, 0.5;
+    const double r = stan::math::min(rv);
+    Eigen::RowVectorXd sv(5);
+    sv << xi, 0.1, 0.2, 0.3, 0.4;
+    const double sum = stan::math::sum(sv);
+    want += q > 0 ? stan::math::normal_lpdf(q, mu, 1.0)
+                  : -stan::math::square(mu - r) * sum;
+  }
+  Executor ex(std::move(cm.program));
+  ex.params_data()[0] = mu;
+  double g = 0.0;
+  expect_ulp("literal reduction: log density", ex.gradient(&g), want, 4);
+}
+
 // pass_sink_target_add_twosum moves the terms of a user-defined *_lpdf
 // wrapper into the live target. A finite target must not become infinite
 // (or an infinite one finite) because of that move: the wrapper sums its
@@ -16559,6 +16616,8 @@ int main() {
 #ifdef STANLI_EMBED_STANC
       {"sink_target_add_twosum_keeps_nonfinite_class",
        test_sink_target_add_twosum_keeps_nonfinite_class},
+      {"literal_reduction_keeps_loop_rolled",
+       test_literal_reduction_keeps_loop_rolled},
 #endif
   };
   for (const auto& c : cases) {

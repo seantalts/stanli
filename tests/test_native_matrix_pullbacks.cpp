@@ -295,6 +295,81 @@ static void chol(int n) {
   k.backward(ctx);
 }
 
+// OP_CHOLESKY's forward factors in its output and its backward works in the
+// scratch arena. Both give Stan Math's bits, whatever the alignment of the
+// output, and its error message for a matrix that it rejects.
+static void chol_in_place(int n, int misalign) {
+  using namespace stanli;
+  Mat m(n, n);
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < n; ++j) m(i, j) = std::sin(0.37 * (i + 3) * (j + 1));
+  Mat a = (m * m.transpose()).eval();
+  a.diagonal().array() += 0.5;
+  std::vector<double> out(n * n + 1), seed(n * n + 1), adj(n * n + 1, -0.0);
+  for (int k = 0; k < n * n; ++k) seed[k + misalign] = std::cos(0.11 * (k + 1));
+  KernelCtx ctx;
+  int dims[] = {n};
+  ctx.n_in = 1;
+  ctx.idata = dims;
+  ctx.n_idata = 1;
+  ctx.in[0] = {a.data(), n * n};
+  ctx.in_adj[0] = {adj.data() + misalign, n * n};
+  ctx.out = {out.data() + misalign, n * n};
+  ctx.out_adj_vec = {seed.data() + misalign, n * n};
+  const Kernel& k = *find_kernel(OP_CHOLESKY);
+  k.forward(ctx);
+  k.backward(ctx);
+  stan::math::nested_rev_autodiff scope;
+  stan::math::var_value<Mat> av(a);
+  auto factor = stan::math::cholesky_decompose(av);
+  Var objective = stan::math::sum(stan::math::elt_multiply(
+      factor, Eigen::Map<const Mat>(seed.data() + misalign, n, n)));
+  stan::math::grad(objective.vi_);
+#ifdef STANLI_ACCELERATE
+  const bool exact = !(stanli::blas::active() &&
+                       n >= stanli::blas::thresholds().cholesky_min_n);
+#else
+  const bool exact = true;
+#endif
+  for (int i = 0; i < n * n; ++i) {
+    check(out[i + misalign], factor.val().data()[i], "Cholesky in place value",
+          exact);
+    // The unblocked pullback (n <= 35) adds a whole matrix, zeros included,
+    // so even the sign of a zero adjoint is Stan Math's.
+    const double want = -0.0 + av.adj().data()[i];
+    if (n > 35) {
+      check(adj[i + misalign], want, "Cholesky blocked adjoint", exact);
+    } else if (exact &&
+               std::memcmp(&adj[i + misalign], &want, sizeof want) != 0 &&
+               ++failures < 12)
+      std::printf("FAIL Cholesky scratch adjoint n=%d [%d] %.17g != %.17g\n", n,
+                  i, adj[i + misalign], want);
+  }
+  // A NaN, an asymmetric and an indefinite matrix: Stan Math's messages.
+  for (int bad = 0; bad < 3 && n >= 2; ++bad) {
+    Mat b = a;
+    if (bad == 0) b(n - 1, 0) = b(0, n - 1) = std::nan("");
+    if (bad == 1) b(n - 1, 0) += 1.0;
+    if (bad == 2) b(n - 1, n - 1) = -1.0;
+    ctx.in[0] = {b.data(), n * n};
+    std::string got, want;
+    try {
+      k.forward(ctx);
+    } catch (const std::exception& e) {
+      got = e.what();
+    }
+    try {
+      stan::math::cholesky_decompose(b);
+    } catch (const std::exception& e) {
+      want = e.what();
+    }
+    if ((got != want || want.empty()) && ++failures < 12)
+      std::printf(
+          "FAIL Cholesky n=%d case %d message\n  got:  %s\n  want: %s\n", n,
+          bad, got.c_str(), want.c_str());
+  }
+}
+
 // A scaling-and-squaring matrix exponential coded independently of
 // stan-math, in long double, as a finite-difference oracle for matrix_exp's
 // block-identity backward. On this toolchain long double equals double, so
@@ -1570,6 +1645,9 @@ int main(int argc, char** argv) {
   gp(4, 2, 6, stanli::kGpExpQuad, false, 0.7, 1e150, 1e100);
   for (int n : {0, 1, 5, 35, 36, 80})
     if (!unblocked_only || n <= 35) chol(n);
+  for (int n : {1, 2, 3, 4, 7, 11, 16, 17, 31, 32, 33, 35, 36, 40, 64})
+    for (int misalign : {0, 1})
+      if (!unblocked_only || n <= 35) chol_in_place(n, misalign);
   for (int n : {0, 1, 2, 5, 10, 20})
     for (bool active : {false, true})
       for (unsigned seed_val = 1; seed_val <= 4; ++seed_val)

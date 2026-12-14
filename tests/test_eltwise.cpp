@@ -234,6 +234,22 @@ static void test_expression_layout_policy() {
   between.args = {start, count};
   Expr inner_range = inner;
   inner_range.args = {array_vector, single, between};
+  // `{a, b}` builds a new std::vector and `[a, b]` a new row vector, so
+  // Stan Math reduces either one as it reduces a named container.
+  Expr real_value;
+  real_value.kind = Expr::Var;
+  real_value.unsized.leaf = UnsizedLeaf::Real;
+  Expr array_literal;
+  array_literal.kind = Expr::FunApp;
+  array_literal.fn_lib = Expr::Lib::Internal;
+  array_literal.name = "FnMakeArray";
+  array_literal.unsized.leaf = UnsizedLeaf::Real;
+  array_literal.unsized.depth = 1;
+  array_literal.args = {real_value, real_value};
+  Expr row_literal = array_literal;
+  row_literal.name = "FnMakeRowVec";
+  row_literal.unsized.leaf = UnsizedLeaf::RowVector;
+  row_literal.unsized.depth = 0;
   if (stanli::mir::source_expression_layout(exp_gather) !=
           ExpressionLayout::scalar() ||
       stanli::mir::source_expression_layout(segment_gather) !=
@@ -244,7 +260,11 @@ static void test_expression_layout_policy() {
       stanli::mir::source_expression_layout(inner) !=
           ExpressionLayout::direct() ||
       stanli::mir::source_expression_layout(inner_range) !=
-          ExpressionLayout::direct(1)) {
+          ExpressionLayout::direct(1) ||
+      stanli::mir::source_expression_layout(array_literal) !=
+          ExpressionLayout::direct() ||
+      stanli::mir::source_expression_layout(row_literal) !=
+          ExpressionLayout::direct()) {
     ++failures;
     std::printf("FAIL MIR source expression layout policy\n");
   }
