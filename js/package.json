@@ -1,7 +1,7 @@
 {
   "name": "@seantalts/stanli",
-  "version": "0.35.0",
-  "description": "Full Stan in the browser: stanc3 compiles the model in JS, a WASM runtime lowers it to an op graph and runs NUTS. No server, no C++ toolchain.",
+  "version": "0.36.0",
+  "description": "Full Stan in the browser: stanc3 compiles the model in JS, and a WASM runtime lowers it through StanLIR with a WASM SIMD128 JIT and runs NUTS. No server, no C++ toolchain.",
   "type": "module",
   "main": "index.mjs",
   "exports": {
