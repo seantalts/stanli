@@ -299,7 +299,7 @@ compiles hot programs to native x86-64 or AArch64 machine code:
 
 ### 2. WASM SIMD128 JIT (`stanlir_wasm_emit.cpp`)
 
-For browser, Node.js, and webR builds,
+For browser and Node.js WebAssembly builds,
 [`stanlir_wasm_emit.cpp`](../runtime/src/stanlir_wasm_emit.cpp) is a
 zero-dependency C++ emitter that compiles StanLIR-Core directly into a compact
 WebAssembly binary module:
@@ -310,6 +310,7 @@ WebAssembly binary module:
 - **WASM SIMD128 (`f64x2`) with clean fallback:** `kForBlock` loops and vector
   ops emit `v128` / `f64x2` instructions when SIMD128 is enabled, falling back
   cleanly to scalar `f64` emission or `VmFunc` on runtimes without SIMD128.
+  (webR builds compile with JIT disabled and execute directly on `VmFunc`.)
 
 ## Staging, loop-table recorder, and automatic within-chain parallelism
 

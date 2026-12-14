@@ -115,8 +115,9 @@ the `cmdstanr` backend across the brms corpus formulas.
 
 ### rmsb and RStan-based packages
 
-stanli provides `as_stanfit()`, `as_rfit()`, and `rstan`-compatible wrappers
-(`stan_model()`, `sampling()`) so packages and course scripts built on `rstan` —
+stanli provides `as_stanfit()`, `as_rfit()`, and `as_stanmodel()` (for use
+with `rstan::sampling()`, `rstan::vb()`, and `rstan::optimizing()`) so
+packages and course scripts built on `rstan` —
 such as `rmsb` ordinal regression models — can run without a C++ compiler. See
 [rstan-style code](../r/README.md#rstan-style-code) for details.
 
@@ -189,4 +190,5 @@ Students without a local install can use the
 Stan models directly in the browser using stanli's WASM SIMD128 JIT, with
 built-in model presets, plots, and diagnostics. stanli also runs in
 [webR](https://docs.r-wasm.org/webr/latest/) for browser-based R sessions,
-using the bundled JavaScript compiler alongside the WebAssembly runtime.
+using the bundled JavaScript compiler alongside the WebAssembly runtime
+(built with JIT disabled, running on the StanLIR bytecode interpreter).

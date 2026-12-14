@@ -39,7 +39,8 @@ also verifies all 256 `student_t_qf` overloads).
 
 In `0.36.0`, stanli's probability and math library is unified into a single
 embedded Stan standard library ([`runtime/stdlib/`](../runtime/stdlib/), 111
-`.stanfunctions` files compiled with stanc3 `--stdlib` into one MIR program),
+`.stanfunctions` files compiled with stanc3 `--stdlib` into per-function
+Portable MIR programs bundled with their required helpers in `stdlib_mir.inc`),
 paired with `@vjp(...)` custom reverse-mode pullbacks for special functions such
 as `std_normal_lcdf` and `log_inv_logit_diff`.
 
@@ -97,9 +98,6 @@ constants automatically; see [lp__ and dropped constants](lp-constant.md).
   during lowering. Unbounded recursion is explicitly refused with a clear
   diagnostic (`"recursive user-defined function '...' is not supported beyond
   inlining depth ..."`).
-- **Extended `wiener_lpdf`:** The 5-argument form is supported; the 6- to
-  9-argument forms and all-real `wiener_lcdf_unnorm` / `wiener_lccdf_unnorm`
-  are refused.
 - **`gp_dot_prod_cov`:** Refused. The other five GP kernels work in every Stan
   square and cross-covariance form: exponentiated quadratic, Matern 3/2,
   Matern 5/2, exponential, and periodic.
@@ -151,10 +149,9 @@ target -= log_diff_exp(normal_lcdf(upper | mu, sigma),
                        normal_lcdf(lower | mu, sigma));
 ```
 
-stanli supports scalar and vectorized truncation on data variates
-(`tests/fixtures/trunc.stan`, `tests/fixtures/truncvec.stan`). Truncating a
-parameter variate requires a parameter-dependent support check that is not yet
-supported.
+stanli supports scalar and vectorized truncation on both data and parameter
+variates (`tests/fixtures/trunc.stan`, `tests/fixtures/truncvec.stan`, and
+parameter-truncation tests in `tests/test_lower.cpp`).
 
 Explicit censoring works wherever stanli supports the CDFs and surrounding
 control flow:
@@ -181,8 +178,8 @@ target += log_diff_exp(normal_lcdf(upper | mu, sigma),
 Parameter-dependent `if` statements and ternary expressions are lowered to
 StanLIR regions. `for` loops with static bounds lower to rolled or unrolled
 StanLIR loops, with `break` and `continue` inside parameter-dependent branches
-supported. `while` loops work when their condition can be evaluated during
-lowering. Probability functions (scalar, vectorized, discrete, CDFs, GLMs, and
+supported. `while` loops—including loops with runtime parameter-dependent conditions—are
+lowered directly to structured StanLIR `While` ops. Probability functions (scalar, vectorized, discrete, CDFs, GLMs, and
 matrix densities) work inside parameter-dependent control the same way as
 outside.
 
@@ -190,8 +187,9 @@ outside.
 
 Most probability functions, distribution functions, and math helpers live as
 plain Stan code in [`runtime/stdlib/`](../runtime/stdlib/) (with `@vjp(...)`
-custom pullbacks where needed). At build time they compile to one embedded MIR
-program; at model compile time StanLIR lowers, prunes `Stage::Data` `propto`
+custom pullbacks where needed). At build time `stdlib_mir.inc` embeds separate Portable MIR programs per
+stdlib function alongside their required helpers; at model compile time
+StanLIR decodes only the functions a model calls, lowers, prunes `Stage::Data` `propto`
 terms, optimizes, and JIT-compiles them natively (or to WASM SIMD128).
 Specialized C++ kernels remain only for operations that need external libraries
 or custom numerical routines (ODE/DAE/algebra solvers, fused GLMs, and special

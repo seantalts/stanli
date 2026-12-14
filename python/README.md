@@ -182,7 +182,7 @@ model = stanli.Model(
 
 model.n_unconstrained                         # length of unconstrained vector
 model.constrained_names                       # ['mu', 'tau', 'theta[1]', ...]
-model.unconstrain({"mu": 0.5})                # constrained dict -> unconstrained vector
+model.unconstrain({"mu": 0.0, "tau": 1.0, "theta": [0.0] * 8})  # full constrained dict -> q
 lp, grad = model.log_prob_grad(q)             # log density and gradient at q
 lp, grad, hess = model.log_prob_hessian(q)    # and (n, n) Hessian at q
 

@@ -24,11 +24,15 @@ automatically during lowering:
    before any pruning, so invalid inputs reject identically whether `propto` is
    `true` or `false`.
 
-For `propto = true` calls, this guarantees:
+For `propto = true` calls, this preserves:
 
-- **Exact gradients** matching CmdStan.
-- **Exact `lp__` differences** between any two parameter points (matching
-  CmdStan up to a parameter-independent additive constant).
+- **The mathematical gradient** (verified against CmdStan within the
+  floating-point tolerances documented in
+  [TESTING.md](../TESTING.md#numerical-policy), rather than bit-exactness
+  across platforms).
+- **The mathematical `lp__` differences** between any two parameter points
+  (agreeing with CmdStan up to a parameter-independent additive constant
+  within those same tolerances).
 - **Zero extra template instantiations** for different data/parameter argument
   splits, because pruning happens in StanLIR rather than via combinatorial C++
   template instantiations.

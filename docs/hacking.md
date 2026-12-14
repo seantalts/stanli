@@ -370,7 +370,11 @@ Diagnostic and override environment variables (`STANLI_NO_DATA_PRELOAD`,
 `STANLI_PROFILE`) are read through `debug_env()` in
 [`debug_switch.hpp`](../runtime/include/stanli/debug_switch.hpp). They are
 compiled out when `STANLI_DEBUG_SWITCHES=OFF` (the release default) and enabled
-when `ON` (set by `dev_setup.sh`). Tests that require switches carry the CTest
+when `ON` (set by `dev_setup.sh`).
+
+### Tests that need developer switches
+
+Tests that require switches carry the CTest
 label `debug_switches` (`STANLI_DEBUG_SWITCH_TESTS` in `CMakeLists.txt`, or
 `DEBUG_SWITCHES_ONLY` on `stanli_add_test`) and skip in OFF builds via
 `SKIP_WITHOUT_DEBUG_SWITCHES()` in
@@ -404,9 +408,11 @@ compiled in and work in every build.
 - **`bench_grad`** ([`tools/bench_grad.cpp`](../tools/bench_grad.cpp)):
   measures warm gradient time, or file-to-bound-executor prep time and peak RSS
   with `--prep` (`STANLI_PROFILE_PREP=1` prints per-stage compile timings).
-- **Op-level profiling (`STANLI_PROFILE=1`)**: forces the bytecode interpreter
+- **Op-level profiling (`STANLI_PROFILE=1`)**: forces the `VmFunc` bytecode VM
   and records per-op counts, self/total CPU-counter times, tape pushes/pops,
   and loop trips ([`stanlir_profile.hpp`](../runtime/include/stanli/stanlir_profile.hpp)).
+  The bytecode VM emits profiling instructions only when profiling is enabled,
+  so unprofiled runs pay zero overhead.
   Use [`tools/profile_report.py`](../tools/profile_report.py) to compare before
   and after:
   ```sh
@@ -515,12 +521,14 @@ python3 tools/check_isa_baseline.py build-rel/libstanli.so
 git checkout -b my-change
 git push -u origin my-change
 gh pr create --fill
-gh pr merge --auto --rebase
+gh pr merge --auto --merge
 ```
 
-Pull requests run the Linux native build, CTest, recorded CmdStan replay,
-installed Python/R checks, lint (`clang-format`, `rustfmt`, `clippy`, Rust unit
-tests), and native/JS compiler parity. Full multi-platform wheels, WASM,
+Pull requests run the Linux (`manylinux_2_28_x86_64`) and Windows (`win_amd64`)
+native builds, CTest, recorded CmdStan replay (plus conditional macOS replay
+when runtime/JIT paths change), installed Python/R checks, lint
+(`clang-format`, `rustfmt`, `clippy`, Rust unit tests), and native/JS compiler
+parity. Full multi-platform wheels, WASM,
 benchmarks, ASan, and the R-version matrix run after merge (or on demand via
 `gh workflow run wheels.yml --ref my-change`). See
 [`TESTING.md`](../TESTING.md#the-checks) and [`AGENTS.md`](../AGENTS.md) for

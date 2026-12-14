@@ -13,10 +13,12 @@ on engines without SIMD128. Live demo:
 npm install @seantalts/stanli
 ```
 
-The npm package runs in browsers that support module Web Workers. The same
-WebAssembly runtime also powers Node.js workflows (via the bundled
-`stanli.js` / `stanli.wasm` Emscripten module) and [webR](../r/README.md) in
-in-browser R notebooks.
+The npm package entry point (`js/index.mjs`) targets browsers that support
+module Web Workers (`sample()` spawns a browser `Worker` and does not run
+directly in stock Node.js). Node.js workflows can invoke the compiled
+`stanli.js` / `stanli.wasm` Emscripten module directly (as the WASM test
+harness does), and [webR](../r/README.md) builds the WebAssembly runtime with
+JIT disabled, executing on the StanLIR bytecode interpreter.
 
 ## Quick start
 

@@ -16,7 +16,7 @@ Then download the matching prebuilt runtime once per machine (and again after
 upgrading `stanli`):
 
 ```r
-stanli_install()
+stanli::stanli_install()
 ```
 
 This downloads the ~30 MB StanLIR runtime (with embedded `stanc3`, Stan Math,
@@ -161,9 +161,11 @@ reparameterize random effects around a Laplace mode
 preserves the whitening transform, so `sample_nutpie()` and other BridgeStan
 clients see the whitened parameter space.
 
+<a id="fit-adapters"></a>
+
 ## RStan and CmdStanR adapters
 
-Three adapters let existing `rstan`, `brms`, `rmsb`, or `cmdstanr` code work
+Four adapters let existing `rstan`, `brms`, `rmsb`, or `cmdstanr` code work
 with `stanli` fits:
 
 | Adapter | Returns | Notes |
@@ -173,8 +175,20 @@ with `stanli` fits:
 | `as_rfit(fit)` | S3 object with `stanli::extract()`, `summary()$summary`, `get_sampler_params()`, `get_elapsed_time()` | Never loads `rstan`. |
 | `as_cstanfit(fit)`, `sample_cstan()`, `cstan_model(code)$sample()` | `CmdStanMCMC`-style `$draws()`, `$summary()`, `$sampler_diagnostics()`, `$metadata()`, `$inv_metric()`, `$time()`, `$loo()` | Drop-in for most `cmdstanr` sampling calls (in-memory, no CSV files). |
 
-`saveRDS()` saves the draws but not the native model pointer; after
-`readRDS()`, rebuild the model and reattach it with
+<a id="rstan-style-code"></a>
+
+To run `rstan`-style code without compiling C++, wrap the Stan source with
+`as_stanmodel()` and pass it to `rstan::sampling()`:
+
+```r
+sm <- stanli::as_stanmodel(code)
+sf <- rstan::sampling(sm, data = data, chains = 4, seed = 1)
+```
+
+<a id="as_stanfit"></a>
+
+`saveRDS()` saves the draws of an `as_stanfit()` object but not the native
+model pointer; after `readRDS()`, rebuild the model and reattach it with
 `as_stanfit(saved, model = m)` if you need live density or transform methods.
 
 ## API reference
@@ -225,12 +239,14 @@ sample_cstan(model_code, data, ...); cstan_model(model_code, include_paths = NUL
 
 Run `?sample_model` (or any function's help page) for full argument details.
 
+<a id="limits"></a>
+
 ## Platforms and limits
 
 - **Platforms:** Prebuilt R-universe binaries and runtimes for macOS (arm64,
   x86_64), Windows x86_64, and Linux (x86_64, arm64; see
   [Teaching](../docs/teaching.md#linux-labs)), plus **webR** in the browser
-  (using the WASM SIMD128 JIT with scalar/interpreter fallback). Native
+  (built with JIT disabled, running on the StanLIR bytecode interpreter). Native
   runtimes embed `stanc3` in-process; source builds without an embedded
   compiler can use an external [stanli-compile](../docs/stanli-compile.md) or
   V8 / QuickJSR.

@@ -12,7 +12,8 @@ combinatorial C++ density templates:
 
 - **Unified Stan stdlib MIR:** Scalar and matrix densities live as plain Stan
   code in [`runtime/stdlib/`](../runtime/stdlib/) (111 `.stanfunctions` files),
-  compiled once at build time into a compact embedded MIR program rather than
+  compiled once at build time into compact per-function Portable MIR programs
+  (each bundled with its required helpers in `stdlib_mir.inc`) rather than
   pre-instantiated across every data/parameter and scalar/vector C++ template
   combination. Automatic `Stage::Data` `propto` pruning eliminates the need for
   separate `propto` and full C++ template instantiations.

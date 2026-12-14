@@ -31,7 +31,7 @@ installed.
 Code written against CmdStanR methods can use `sample_cstan()`, `cstan_model()`,
 or `as_cstanfit()` without rewriting. Code written against RStan — including
 downstream packages such as `rmsb` and `brms` — can use `as_stanfit()`,
-`as_rfit()`, or `stan_model()` / `sampling()`. See the
+`as_rfit()`, or `as_stanmodel()` followed by `rstan::sampling()`. See the
 [fit adapters table](../r/README.md#fit-adapters) and
 [rstan-style code](../r/README.md#rstan-style-code) for details.
 

@@ -4,9 +4,10 @@ Stanli is a Stan Language Interpreter. It runs upstream Stan (the `stanc3`
 compiler, Stan Math, and Stan's algorithms and services) with **no C++
 toolchain** on your machine. Across <!--gen:benchmark_models-->404<!--/gen-->
 real models, median gradients are **<!--gen:corpus_median-->2.69x<!--/gen-->**
-faster than CmdStan's and total end-to-end compile+sample time is
-**<!--gen:corpus_total_median-->28x<!--/gen-->** faster
-([benchmarks](docs/benchmarks.md)).
+faster than CmdStan's, with an estimated
+**<!--gen:corpus_total_median-->28x<!--/gen-->** speedup in total
+compile+sample time (model setup plus warm gradient time over a fixed
+gradient budget; see [total sampling estimate](docs/benchmarks.md#total-sampling-estimate)).
 
 [![PyPI](https://img.shields.io/pypi/v/stanli.svg)](https://pypi.org/project/stanli/)
 [![npm](https://img.shields.io/npm/v/@seantalts/stanli.svg)](https://www.npmjs.com/package/@seantalts/stanli)
@@ -20,14 +21,14 @@ samples Stan models directly in a browser tab via WebAssembly.
 
 ## Install
 
-Every language package wraps the same StanLIR runtime, so a model gives the
-same draws from Python, R, or JavaScript.
+Every language package wraps the same StanLIR runtime and Stan algorithms
+(see [TESTING.md](TESTING.md) for cross-platform numerical tolerances).
 
 | Language | Install | Guide |
 | --- | --- | --- |
 | **Python** | `pip install stanli` | [python/README.md](python/README.md), [PyPI](https://pypi.org/project/stanli/) |
 | **R** | `install.packages("stanli", repos = "https://seantalts.r-universe.dev")` then `stanli_install()` | [r/README.md](r/README.md) |
-| **Browser / Node** | `npm install @seantalts/stanli` | [js/README.md](js/README.md), [npm](https://www.npmjs.com/package/@seantalts/stanli) |
+| **Browser (WASM)** | `npm install @seantalts/stanli` | [js/README.md](js/README.md), [npm](https://www.npmjs.com/package/@seantalts/stanli) |
 
 The Python wheel depends only on NumPy and bundles the compiler and runtime.
 In R, `stanli_install()` downloads the matching prebuilt runtime once per
@@ -68,8 +69,8 @@ guides for full language examples.
 - **Within-chain parallelism:** Multi-threaded `reduce_sum` and
   `reduce_sum_static` ([docs/native-reduce-sum.md](docs/native-reduce-sum.md)).
 - **Platforms:** Prebuilt binaries for macOS (arm64, x86_64), Linux
-  (manylinux_2_28 x86_64, aarch64), and Windows x86_64, plus WebAssembly for
-  browsers, Node, and webR.
+  (manylinux_2_28 x86_64, aarch64), and Windows x86_64, plus WebAssembly
+  (browser npm package, standalone Emscripten module for Node.js, and webR).
 
 ## Verified correctness and speed
 
@@ -88,9 +89,9 @@ guides for full language examples.
 - **Language & distribution coverage:** We test stanc3's own language suite
   ([tests/stanc3_good/README.md](tests/stanc3_good/README.md)), all
   of the <!--gen:lang_verified-->14/14<!--/gen--> regression models
-  ([tests/regressions/README.md](tests/regressions/README.md)), 71 of 72
-  densities, and all 105 CDF/LCDF/LCCDF functions
-  ([docs/coverage.md](docs/coverage.md)).
+  ([tests/regressions/README.md](tests/regressions/README.md)), 73/73
+  densities, and 108/108 CDF/LCDF/LCCDF functions (name metric: zero
+  unexpected unsupported signatures; [docs/coverage.md](docs/coverage.md)).
 - **Testing & install size:** See [TESTING.md](TESTING.md) for the full
   verification contract and [docs/install-size.md](docs/install-size.md) for
   the ~11 MB wheel / ~30 MB shared library breakdown.
@@ -109,8 +110,9 @@ guides for full language examples.
 - **Two zero-C++-compiler JITs:** a **Cranelift native JIT** compiles hot
   programs asynchronously in the background with bit-identical mid-sampling
   handoff, 64-lane SIMD register fusion, and native `BLOCK_*` transcendentals;
-  in browsers, Node, and webR, a zero-dependency **WASM SIMD128 JIT** compiles
-  StanLIR-Core directly into WebAssembly sharing linear memory zero-copy.
+  in browsers and Node.js, a zero-dependency **WASM SIMD128 JIT** compiles
+  StanLIR-Core directly into WebAssembly sharing linear memory zero-copy
+  (while webR builds run with JIT disabled on the `VmFunc` interpreter).
 - **Stan-Math-in-Stan (`runtime/stdlib/` + `@vjp`):** 110+ distributions are
   written in ordinary readable Stan `.stanfunctions` (getting staging,
   automatic `propto` pruning, SIMD, and JIT compilation for free) on top of
