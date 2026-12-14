@@ -24,6 +24,12 @@
 //
 // Without a posteriordb checkout the posteriordb models are reported as not
 // run and the test fails, unless --no-pdb says that is intended.
+//
+// After the modes, a trap check replaces the exports of every JIT child
+// module with real WebAssembly functions that execute `unreachable`. The
+// first evaluation must return an error (the runner's JavaScript boundary
+// turns the trap into STANLI_EVAL_FAILED), not throw a RuntimeError, and
+// the next one must give the interpreter's bits.
 "use strict";
 const { execFileSync } = require("child_process");
 const fs = require("fs");
@@ -133,6 +139,23 @@ model {
       N: 60,
       y: Array.from({ length: 60 }, (_, i) => (i * 7) % 3 === 0 ? 1 : 0),
       x: Array.from({ length: 60 }, (_, i) => Math.sin(i)),
+    },
+  },
+  {
+    // A 32-trip density loop inside a branch: its bounds are not top-level
+    // Consts, so it runs with B = 64 and needs the tail pass, which the
+    // emitter once dropped (the loop then added nothing to the target).
+    name: "branch_local_short_density_loop",
+    code: `data { int N; array[N] int<lower=0, upper=1> y; vector[N] x; }
+parameters { real a; }
+model {
+  a ~ normal(0, 1);
+  if (a > -10) target += bernoulli_logit_lpmf(head(y, 32) | head(x, 32) + a);
+}`,
+    data: {
+      N: 40,
+      y: Array.from({ length: 40 }, (_, i) => (i * 5) % 3 === 0 ? 1 : 0),
+      x: Array.from({ length: 40 }, (_, i) => Math.cos(0.4 * i)),
     },
   },
   {
@@ -325,6 +348,7 @@ const REPEATS = 3;
 function realWasm() {
   return {
     Module: WebAssembly.Module,
+    Instance: WebAssembly.Instance,
     compile: WebAssembly.compile,
     instantiate: WebAssembly.instantiate,
   };
@@ -333,6 +357,7 @@ const REAL = realWasm();
 
 function restoreWasm() {
   WebAssembly.Module = REAL.Module;
+  WebAssembly.Instance = REAL.Instance;
   WebAssembly.compile = REAL.compile;
   WebAssembly.instantiate = REAL.instantiate;
   delete globalThis.window;
@@ -460,6 +485,91 @@ function jitSummary(diag) {
   return s;
 }
 
+// ---- Trap boundary ------------------------------------------------------
+
+// A module whose functions have the signatures of a JIT child module's
+// exports and execute `unreachable`: run_forward, run_fwd_bwd and run_plain
+// (i32) -> f64, run_backward (i32, f64) -> (), run_write_array (i32) -> i32.
+function trapModuleBytes() {
+  const u = (n) => { const o = []; do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; o.push(b); } while (n); return o; };
+  const section = (id, body) => [id, ...u(body.length), ...body];
+  const name = (s) => [...u(s.length), ...Buffer.from(s, "utf8")];
+  const I32 = 0x7f, F64 = 0x7c;
+  const types = [3, 0x60, 1, I32, 1, F64, 0x60, 2, I32, F64, 0, 0x60, 1, I32, 1, I32];
+  const funcs = [3, 0, 1, 2];
+  const exps = [["run_forward", 0], ["run_fwd_bwd", 0], ["run_plain", 0],
+                ["run_backward", 1], ["run_write_array", 2]];
+  const exportBody = [exps.length];
+  for (const [n, f] of exps) exportBody.push(...name(n), 0, f);
+  const body = [3, 0, 0x00, 0x0b];  // no locals; unreachable; end
+  const code = [3, ...body, ...body, ...body];
+  return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+                         ...section(1, types), ...section(3, funcs),
+                         ...section(7, exportBody), ...section(10, code)]);
+}
+
+async function checkTrapBoundary(model, mir, want, failures) {
+  const inst = await newInstance("simd128");
+  const trapExports = new REAL.Instance(new REAL.Module(trapModuleBytes()), {}).exports;
+  let swapped = 0;
+  WebAssembly.Instance = function (mod, imports) {
+    const real = new REAL.Instance(mod, imports);
+    if (typeof real.exports.run_forward !== "function" &&
+        typeof real.exports.run_plain !== "function")
+      return real;
+    ++swapped;
+    return { exports: trapExports };
+  };
+  const { M } = inst;
+  const errLen = 4096;
+  const errPtr = M._malloc(errLen);
+  const mirPtr = M.stringToNewUTF8(mir);
+  const dataPtr = M.stringToNewUTF8(model.data);
+  const h = M._stanli_model_new_with_opts(mirPtr, dataPtr, 0, errPtr, errLen);
+  M._free(mirPtr);
+  M._free(dataPtr);
+  if (!h) fail(model.name + " [trap] model_new: " + M.UTF8ToString(errPtr));
+  const n = Number(M._stanli_n_unconstrained(h));
+  const qPtr = M._malloc(8 * Math.max(n, 1));
+  const lpPtr = M._malloc(8);
+  const gPtr = M._malloc(8 * Math.max(n, 1));
+  for (let i = 0; i < n; ++i) M.HEAPF64[qPtr / 8 + i] = point(i, 0);
+  const runs = [];
+  try {
+    for (let r = 0; r < 2; ++r) {
+      new Uint8Array(M.HEAPF64.buffer)[errPtr] = 0;
+      const rc = M._stanli_grad_err(h, qPtr, lpPtr, gPtr, errPtr, errLen);
+      runs.push({
+        rc, lp: M.HEAPF64[lpPtr / 8],
+        g: rc === 0 ? Float64Array.from(M.HEAPF64.subarray(gPtr / 8, gPtr / 8 + n))
+                    : new Float64Array(0),
+        msg: rc === 0 ? "" : M.UTF8ToString(errPtr),
+      });
+    }
+  } catch (e) {
+    failures.push(model.name + " [trap] a child module trap escaped the evaluation API: " +
+                  (e && e.stack || e));
+  } finally {
+    restoreWasm();
+  }
+  if (swapped === 0)
+    failures.push(model.name + " [trap] no JIT child module was instantiated");
+  if (runs.length === 2) {
+    if (runs[0].rc === 0 || !/WebAssembly trap/.test(runs[0].msg))
+      failures.push(model.name + " [trap] first run: expected a WebAssembly trap error, got rc " +
+                    runs[0].rc + " '" + runs[0].msg + "'");
+    if (!sameResult(want, runs[1]))
+      failures.push(model.name + " [trap] after the trap the interpreter must run: " +
+                    describe(want, runs[1]));
+  }
+  M._free(qPtr);
+  M._free(lpPtr);
+  M._free(gPtr);
+  M._free(errPtr);
+  M._stanli_model_free(h);
+  console.log("  trap    " + model.name.padEnd(42) + " swapped=" + swapped);
+}
+
 // ---- Main ---------------------------------------------------------------
 
 (async () => {
@@ -528,6 +638,10 @@ function jitSummary(diag) {
     }
   }
   restoreWasm();
+  const trapAt = models.findIndex((m) => m.name === "scalar_math");
+  if (modes.includes("simd128") && trapAt >= 0 && ref.has("scalar_math"))
+    await checkTrapBoundary(models[trapAt], mirs[trapAt],
+                            ref.get("scalar_math").results[0], failures);
   if (failures.length) {
     for (const f of failures) console.error("FAIL " + f);
     process.exit(1);

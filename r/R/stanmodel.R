@@ -123,11 +123,8 @@ as_stanmodel <- function(x, model_name = NULL, include_paths = NULL) {
     paths <- stanmodel_include_paths(x)
     mir <- cached_mir
   } else {
-    paths <- character()
-    if (grepl("#include", code, fixed = TRUE) || !is.null(include_paths))
-      paths <- stan_include_paths(include_paths, file)
-    mir <- compile_stan_mir(code, include_paths = paths, file = file,
-                            model_only = TRUE)
+    paths <- resolve_include_paths(code, include_paths, file)
+    mir <- compile_stan_mir(code, file = file, model_only = TRUE, paths = paths)
     attr(mir, "model_code") <- code
     attr(mir, "include_paths") <- paths
   }

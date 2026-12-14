@@ -88,7 +88,7 @@ Everything in stanli obeys three design principles from
   +-------------------------------------------------------------------------+
   | KERNELS & RUNTIME                                                       |
   |  Pure-double BLAS/LAPACK primitives (Apple Accelerate on Apple silicon  |
-  |  for selected dense kernels), AOT stdlib .inc kernels, fused GLMs,      |
+  |  for selected dense kernels), fused GLMs, recording-scalar kernels,     |
   |  & legacy.hpp fallback, per-runner EvalState + 64B-aligned ScratchArena |
   +-------------------------------------------------------------------------+
 ```
@@ -208,11 +208,9 @@ stanli draws a sharp boundary between **distributions (in Stan)** and
     `gamma(y | alpha, a + b * x)` substitute straight into the density loop,
     eliminating temporary value and adjoint buffers without hardcoded density
     tables.
-- **Build-time 1-to-1 C++17 `.inc` kernels:** for non-inlined calls and WASM
-  vectorized densities, the C++ StanLIR compiler optimizes stdlib functions
-  (including scalar broadcast hoisting) and hands verified `StanLIR-Core` to
-  [`gen_stdlib.py`](../tools/stdlib_emit/gen_stdlib.py) as a simple 1-to-1
-  C++17 printer ([`stdlib_densities.cpp`](../runtime/kernels/stdlib_densities.cpp)).
+- **No generated C++ density kernels:** the scalar densities, CDFs and LPMFs
+  of `runtime/stdlib/scalar/` run only as the StanLIR that the inline pass
+  makes, on the interpreter, the Cranelift JIT and the WASM JIT alike.
 - **Pure-double BLAS/LAPACK primitives underneath:** matrix multiplication,
   Cholesky decompositions, triangular solves, QR/SVD, and eigendecompositions
   stay as pure-double C++ kernels under [`runtime/kernels/`](../runtime/kernels/)—

@@ -7,7 +7,7 @@ Run `python3 tools/ir_schema/gen_ir.py` to regenerate:
 """
 
 from dataclasses import dataclass
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 # Pipeline legality stages (bit positions).
 STAGES: Tuple[Tuple[str, str, int], ...] = (
@@ -225,14 +225,11 @@ class BlockCalloutDef:
   sub: str                             # C++ sub-op name in UNARY_OPS / BINARY_OPS
   jit_fn_id: int                       # Stable numeric ID in stanli_jit_fn_id
   arity: int                           # 1 (block_unary_fn) or 2 (block_binary_fn)
-  c_fn: str                            # Unchecked C++ stdlib fn name (stanli::stdlib::*)
+  c_fn: str                            # C++ fn name (stanli::block_math::*, block_math.hpp)
   jit_wrapper: str                     # C++ extern "C" wrapper in stanlir_interp.cpp
-  checked_c_fn: Optional[str] = None   # Checked C++ stdlib fn name, if any
-  checked_cond: Optional[str] = None   # None | "aux_log1p_checked" | "may_throw"
   for_block_req_aux0: bool = False     # True if JIT kForBlock requires o.aux == 0
   vec_callout: bool = False            # True if bit-exact scalar-vector callout (ops.rs)
   adj_slope_fn: Optional[str] = None   # BLOCK_* name for UnaryRule pullback slope
-  emit_core_cpp: bool = True           # True if stdlib_core_emit.hpp / gen_stdlib emits it
 
 
 # Single-source BLOCK_* callout registry.
@@ -246,7 +243,6 @@ BLOCK_CALLOUTS: Tuple[BlockCalloutDef, ...] = (
     ),
     BlockCalloutDef(
         "BLOCK_LOG1P", "Unary", "Log1p", 45, 1, "block_log1p_unchecked", "jit_block_log1p",
-        checked_c_fn="block_log1p", checked_cond="aux_log1p_checked",
         for_block_req_aux0=True,
     ),
     BlockCalloutDef(
@@ -254,7 +250,6 @@ BLOCK_CALLOUTS: Tuple[BlockCalloutDef, ...] = (
     ),
     BlockCalloutDef(
         "BLOCK_LOG1M", "Unary", "Log1m", 47, 1, "block_log1m_unchecked", "jit_block_log1m",
-        checked_c_fn="block_log1m", checked_cond="may_throw",
     ),
     BlockCalloutDef(
         "BLOCK_LGAMMA", "Unary", "Lgamma", 48, 1, "block_lgamma", "jit_block_lgamma",
@@ -278,7 +273,6 @@ BLOCK_CALLOUTS: Tuple[BlockCalloutDef, ...] = (
     ),
     BlockCalloutDef(
         "BLOCK_LBETA", "Binary", "Lbeta", 53, 2, "block_lbeta", "jit_block_lbeta",
-        emit_core_cpp=False,
     ),
 )
 
@@ -392,45 +386,6 @@ CTX_FLAGS: Tuple[Tuple[str, str, int], ...] = (
 )
 
 
-UNARY_ID_BY_NAME: Dict[str, int] = {name: idx for idx, name, _ in UNARY_OPS}
-BINARY_ID_BY_NAME: Dict[str, int] = {name: idx for idx, name, _ in BINARY_OPS}
-BLOCK_UNARY_BY_SUB: Dict[int, BlockCalloutDef] = {
-    UNARY_ID_BY_NAME[bc.sub]: bc
-    for bc in BLOCK_CALLOUTS
-    if bc.op_kind == "Unary" and bc.emit_core_cpp
-}
-BLOCK_BINARY_BY_SUB: Dict[int, BlockCalloutDef] = {
-    BINARY_ID_BY_NAME[bc.sub]: bc
-    for bc in BLOCK_CALLOUTS
-    if bc.op_kind == "Binary" and bc.emit_core_cpp
-}
-
-
-def resolve_block_cpp_fn(
-    op_kind: str,
-    sub: int,
-    aux: int,
-    flags: int,
-    *,
-    check_may_throw_for_log1p: bool = True,
-) -> Optional[str]:
-  """Resolve the C++ `block_*` stdlib helper name for a core-emit op, or None."""
-  if op_kind == "Unary":
-    bc = BLOCK_UNARY_BY_SUB.get(sub)
-  elif op_kind == "Binary":
-    bc = BLOCK_BINARY_BY_SUB.get(sub)
-  else:
-    return None
-  if bc is None:
-    return None
-  if bc.checked_cond == "aux_log1p_checked":
-    is_checked = (aux == 1 and bool(flags & 2)) if check_may_throw_for_log1p else (aux == 1)
-    return bc.checked_c_fn if is_checked else bc.c_fn
-  if bc.checked_cond == "may_throw":
-    return bc.checked_c_fn if (flags & 2) else bc.c_fn
-  return bc.c_fn
-
-
 def validate_schema() -> None:
   """Sanity-check contiguous IDs, unique names, and valid stage/trait refs."""
   stage_names = {s[0] for s in STAGES}
@@ -500,10 +455,6 @@ def validate_schema() -> None:
     if key in seen_sub:
       raise ValueError(f"BLOCK_CALLOUTS {bc.name}: duplicate (op_kind, sub) {key}")
     seen_sub.add(key)
-    if (bc.checked_c_fn is None) != (bc.checked_cond is None):
-      raise ValueError(f"BLOCK_CALLOUTS {bc.name}: checked_c_fn and checked_cond must both be set or None")
-    if bc.checked_cond not in (None, "aux_log1p_checked", "may_throw"):
-      raise ValueError(f"BLOCK_CALLOUTS {bc.name}: unknown checked_cond {bc.checked_cond}")
     if bc.adj_slope_fn is not None:
       if bc.op_kind != "Unary":
         raise ValueError(f"BLOCK_CALLOUTS {bc.name}: adj_slope_fn only valid for Unary")

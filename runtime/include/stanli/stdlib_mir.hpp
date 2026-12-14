@@ -60,15 +60,15 @@ bool stdlib_reaches_vjp(std::string_view name);
 bool stdlib_intrinsic(std::string_view name);
 
 // A density, CDF or LPMF of scalar arguments that runtime/stdlib/scalar
-// defines under the name of a Stan Math function with a stdlib kernel
-// (STANLI_STDLIB_DENSITY_LIST, _LPMF_LIST and _CDF_LIST in optable.hpp).
+// defines under the name of a Stan Math function (STANLI_STDLIB_DENSITY_LIST,
+// _LPMF_LIST and _CDF_LIST in optable.hpp). It has no kernel.
 //
 // A model's call of one stays a kernel call through the passes that match
 // density calls (pass_reroll_densities and the sums of density runs).
-// pass_inline_stdlib_densities then lowers the call from the parts below,
-// and tools/stdlib_emit/gen_stdlib.py prints the kernel's C++ from the same
-// parts. A vectorized call runs each check over every element, in argument
-// order, before the terms, as Stan Math does.
+// pass_inline_stdlib_densities then lowers every call from the parts below,
+// and MirInterp::stdlib_density_eval runs the same parts. A vectorized call
+// runs each check over every element, in argument order, before the terms,
+// as Stan Math does.
 //
 // The function's statements must come in this order, which the splitter in
 // stdlib_mir.cpp checks when it first decodes the density:
@@ -127,6 +127,13 @@ int stdlib_density_n_int(uint16_t opcode);
 // std::logic_error, naming it.
 const StdlibDensity* stdlib_density(uint16_t opcode);
 const StdlibDensity* stdlib_density(std::string_view name);
+// The terms of `d` for a propto call whose autodiff arguments are `active`
+// (bits over d's arguments), as the MIR interpreter runs them: each
+// additive term of the result that reads none of them becomes 0. These are
+// the terms that pass_inline_stdlib_densities drops (prune_additive_terms
+// with DropIfDisjoint). Built on first use for each mask.
+const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
+                                               uint32_t active);
 // Every scalar density that runtime/stdlib defines, in opcode order.
 std::vector<const StdlibDensity*> stdlib_densities();
 
@@ -135,13 +142,6 @@ std::vector<const StdlibDensity*> stdlib_densities();
 // check_pos_definite compute, in pivot order. Values only: a check reads it,
 // and it has no derivative. Both engines call this one function.
 Eigen::VectorXd stdlib_ldlt_d(const Eigen::MatrixXd& a);
-
-// val[k] = std_normal_lcdf(x[k]) for k < n, and its derivative in
-// deriv[k] when deriv is not null, from the kernel that
-// runtime/stdlib/scalar/std_normal_lcdf.stanfunctions generates, so that
-// one source defines the function for ordered_probit too.
-void stdlib_std_normal_lcdf(const double* x, int64_t n, double* val,
-                            double* deriv);
 
 }  // namespace stanli
 

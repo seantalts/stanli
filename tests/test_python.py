@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 import warnings
 from unittest import mock
 
@@ -1410,6 +1411,542 @@ def test_one_model_shared_by_threads_gives_the_serial_answers():
     for want, got in zip(serial, threaded):
         for a, b in zip(want, got):
             np.testing.assert_array_equal(a, b)
+
+
+# The child of a fork has only the thread that called fork(). These tests
+# fork inside a fresh interpreter, so that the child can exit through normal
+# interpreter shutdown (which runs Model.__del__) without running the rest of
+# this file, and so that a hung child cannot hang the suite. BEFORE_IMPORT
+# is replaced with code that runs before stanli is imported.
+_FORK_PRELUDE = r"""
+import gc, os, pathlib, sys, threading, time, traceback, warnings
+import numpy as np
+BEFORE_IMPORT
+import stanli
+# Python 3.12 warns about forking a process that has other threads.
+warnings.simplefilter("ignore", DeprecationWarning)
+FIXTURES = pathlib.Path(FIXTURES_DIR)
+FORK_ERROR = "in use when the process forked"
+NATIVE_IN_CHILD = sys.platform.startswith("linux")
+
+
+def es():
+    return stanli.Model(stan_file=FIXTURES / "es.stan",
+                        data=FIXTURES / "eight_schools.json")
+
+
+def expect_fork_error(call):
+    try:
+        call()
+    except RuntimeError as exc:
+        assert FORK_ERROR in str(exc), str(exc)
+    else:
+        raise AssertionError("a Model in use at the fork still ran")
+
+
+def acquire_on_new_thread(lock):
+    # A thread that the child starts did not exist at the fork, so only a
+    # lock that the child reset lets it in. The forking thread would get
+    # into the old reentrant lock even if it was still held.
+    got = []
+
+    def take():
+        ok = lock._rlock.acquire(timeout=5)
+        got.append(ok)
+        if ok:
+            lock._rlock.release()
+
+    t = threading.Thread(target=take)
+    t.start()
+    t.join(10)
+    assert got == [True], "a new thread could not take the Model lock"
+
+
+def hold_lock(lock):
+    # Hold a lock on another thread until release is set.
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with lock:
+            held.set()
+            release.wait()
+
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    assert held.wait(30), "the holding thread never took the lock"
+    return t, release
+
+
+def wait_until(event, thread, timeout=30):
+    deadline = time.monotonic() + timeout
+    while not event.wait(0.01):
+        assert thread.is_alive(), "the worker thread ended early"
+        assert time.monotonic() < deadline, f"no event in {timeout} s"
+
+
+def wait_for_child(pid, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            code = os.waitstatus_to_exitcode(status)
+            assert code == 0, f"the child exited with {code}"
+            return
+        time.sleep(0.02)
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+    raise AssertionError(f"the child did not finish in {timeout} s")
+"""
+
+
+def _run_fork_script(body, *, before_import="", timeout=120):
+    """Run body after _FORK_PRELUDE in a new interpreter."""
+    if not hasattr(os, "fork"):
+        raise unittest.SkipTest("os.fork is not available on this platform")
+    env = dict(os.environ)
+    package_root = str(pathlib.Path(stanli.__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [package_root] + [p for p in [env.get("PYTHONPATH")] if p])
+    script = (_FORK_PRELUDE.replace("BEFORE_IMPORT", before_import)
+              .replace("FIXTURES_DIR", repr(str(FIXTURES))) + body)
+    result = subprocess.run([sys.executable, "-c", script], env=env,
+                            capture_output=True, text=True, timeout=timeout)
+    output = result.stdout[-4000:] + result.stderr[-4000:]
+    assert result.returncode == 0, output
+    assert "parent ok" in result.stdout, output
+    # The child shares stderr, so this also catches an error that a child
+    # printed, or one that a fork hook or __del__ reported and ignored.
+    for text in ("Exception ignored", "Traceback"):
+        assert text not in result.stderr, output
+
+
+def test_fork_while_another_thread_holds_the_model_lock():
+    # Without the fork handlers the child waits forever for a lock that a
+    # thread it does not have holds.
+    _run_fork_script(r"""
+m = es()
+q = np.zeros(m.n_unconstrained)
+want = m.log_prob_grad(q)
+old_lock = m._lock
+t, release = hold_lock(old_lock)
+pid = os.fork()
+if pid == 0:
+    assert old_lock.depth == 1 and m._lock is not old_lock
+    acquire_on_new_thread(m._lock)
+    expect_fork_error(lambda: m.log_prob_grad(q))
+    expect_fork_error(lambda: m.sample(chains=1, warmup=10, samples=10,
+                                       refresh=0))
+    expect_fork_error(lambda: m.reduce_sum_count)
+    expect_fork_error(lambda: m._handle)
+    expect_fork_error(lambda: m._column_names())
+    expect_fork_error(lambda: m.parameter_annotations())
+    # The child leaks the native model rather than freeing it.
+    assert m._m is None
+    del m
+    gc.collect()
+    sys.exit(0)
+wait_for_child(pid)
+release.set()
+t.join(30)
+assert not t.is_alive()
+got = m.log_prob_grad(q)
+assert got[0] == want[0]
+np.testing.assert_array_equal(got[1], want[1])
+print("parent ok")
+""")
+
+
+def test_fork_while_another_thread_holds_the_lock_without_the_count():
+    # The depth count misses a thread that takes the underlying lock
+    # directly, so the child also tries the old lock.
+    _run_fork_script(r"""
+m = es()
+q = np.zeros(m.n_unconstrained)
+old_lock = m._lock
+t, release = hold_lock(old_lock._rlock)
+pid = os.fork()
+if pid == 0:
+    assert old_lock.depth == 0 and not m._in_native_call
+    assert m._lock is not old_lock
+    acquire_on_new_thread(m._lock)
+    expect_fork_error(lambda: m.log_prob_grad(q))
+    assert m._m is None
+    sys.exit(0)
+wait_for_child(pid)
+release.set()
+t.join(30)
+assert not t.is_alive()
+m.log_prob_grad(q)
+print("parent ok")
+""")
+
+
+def test_close_and_with_on_a_model_marked_at_fork():
+    # In the child, close() and the end of a with block do nothing to a
+    # marked Model: they neither raise nor free its native model.
+    _run_fork_script(r"""
+q = None
+with es() as m:
+    q = np.zeros(m.n_unconstrained)
+    t, release = hold_lock(m._lock)
+    pid = os.fork()
+    if pid == 0:
+        m.close()
+        m.close()
+        expect_fork_error(lambda: m.log_prob_grad(q))
+    else:
+        try:
+            wait_for_child(pid)
+        finally:
+            # The end of the with block waits for this lock, so release it
+            # even when the child failed.
+            release.set()
+            t.join(30)
+        assert not t.is_alive()
+        m.log_prob_grad(q)
+if pid == 0:
+    assert m._m is None and m._fork_error is not None
+    del m
+    gc.collect()
+    sys.exit(0)
+# In the parent, the end of the with block freed the native model.
+assert m._m is None and m._fork_error is None
+m.close()
+try:
+    m.log_prob_grad(q)
+except RuntimeError as exc:
+    assert "no longer valid" in str(exc), exc
+else:
+    raise AssertionError("a closed Model still ran")
+print("parent ok")
+""")
+
+
+def test_fork_from_the_thread_that_holds_the_model_lock():
+    # The forking thread owns the lock in the child too, and a reentrant
+    # lock would let it in again, so a depth count tells the child that
+    # the Model was in use.
+    _run_fork_script(r"""
+m = es()
+q = np.zeros(m.n_unconstrained)
+old_lock = m._lock
+with old_lock:
+    pid = os.fork()
+    if pid == 0:
+        assert old_lock.depth == 1 and m._lock is not old_lock
+        acquire_on_new_thread(m._lock)
+        expect_fork_error(lambda: m.log_prob_grad(q))
+if pid == 0:
+    # Leaving the with statement released the old lock without an error,
+    # and the Model stays unusable in this process.
+    assert old_lock.depth == 0
+    expect_fork_error(lambda: m.log_prob_grad(q))
+    acquire_on_new_thread(m._lock)
+    sys.exit(0)
+wait_for_child(pid)
+m.log_prob_grad(q)
+print("parent ok")
+""")
+
+
+def test_fork_from_a_progress_callback_during_sample():
+    # Progress output runs on the thread that called sample(), in the
+    # middle of the native run, so a fork there comes from inside the
+    # call. The child cannot return into that run, so it reports through a
+    # pipe and leaves with os._exit.
+    _run_fork_script(r"""
+import contextlib, io
+m = es()
+q = np.zeros(m.n_unconstrained)
+read_end, write_end = os.pipe()
+forked = []
+
+class ForkingStream(io.StringIO):
+    def write(self, text):
+        if not forked and "Iteration" in text:
+            old_lock = m._lock
+            forked.append(os.fork())
+            if forked[0] == 0:
+                code = 1
+                try:
+                    assert old_lock.depth == 1 and m._lock is not old_lock
+                    assert m._lock.depth == 0 and m._fork_error is not None
+                    expect_fork_error(lambda: m.log_prob_grad(q))
+                    os.write(write_end, b"ok")
+                    code = 0
+                except BaseException:
+                    traceback.print_exc()
+                finally:
+                    sys.stderr.flush()
+                    os._exit(code)
+        return super().write(text)
+
+with contextlib.redirect_stdout(ForkingStream()):
+    fit = m.sample(chains=2, seed=3, warmup=200, samples=100, refresh=50)
+os.close(write_end)
+wait_for_child(forked[0])
+assert os.read(read_end, 16) == b"ok"
+assert fit.n_draws == 100
+m.log_prob_grad(q)
+print("parent ok")
+""")
+
+
+def test_fork_during_sample_on_another_thread():
+    # The worker thread stops inside its own progress output, so the fork
+    # comes while it is certainly inside sample().
+    _run_fork_script(r"""
+busy, idle = es(), es()
+q = np.zeros(busy.n_unconstrained)
+run = dict(chains=2, seed=7, warmup=200, samples=100, refresh=50)
+inside, resume = threading.Event(), threading.Event()
+real_stdout = sys.stdout
+worker = None
+
+
+class GateStream:
+    # Stops the worker thread at its first progress line.
+    def write(self, text):
+        if (threading.current_thread() is worker
+                and "Iteration" in text and not inside.is_set()):
+            inside.set()
+            resume.wait()
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+sys.stdout = GateStream()
+pid = None
+try:
+    reference = busy.sample(**run)
+    idle_reference = idle.sample(chains=2, seed=5, warmup=100, samples=50,
+                                 refresh=0)
+    fits = []
+    worker = threading.Thread(target=lambda: fits.append(busy.sample(**run)))
+    worker.start()
+    wait_until(inside, worker)
+    old_lock = busy._lock
+    pid = os.fork()
+    if pid == 0:
+        sys.stdout = real_stdout
+        assert old_lock.depth == 1 and busy._lock is not old_lock
+        acquire_on_new_thread(busy._lock)
+        expect_fork_error(lambda: busy.log_prob_grad(q))
+        expect_fork_error(lambda: busy.sample(chains=1, warmup=10,
+                                              samples=10, refresh=0))
+        if NATIVE_IN_CHILD:
+            # A Model that no thread was using still works, and gives the
+            # parent's answer.
+            again = idle.sample(chains=2, seed=5, warmup=100, samples=50,
+                                refresh=0)
+            np.testing.assert_array_equal(again.draws(),
+                                          idle_reference.draws())
+            es().log_prob_grad(q)
+        del busy
+        gc.collect()
+        sys.exit(0)
+    wait_for_child(pid)
+    resume.set()
+    worker.join(60)
+    assert not worker.is_alive()
+finally:
+    # The child has no worker thread to resume.
+    if pid != 0:
+        resume.set()
+    sys.stdout = real_stdout
+np.testing.assert_array_equal(fits[0].draws(), reference.draws())
+busy.log_prob_grad(q)
+print("parent ok")
+""")
+
+
+def test_fork_with_an_idle_model():
+    # The fork handlers leave alone a Model that no thread was using, and
+    # the registry lock works in the child.
+    _run_fork_script(r"""
+m = es()
+q = np.linspace(-1, 1, m.n_unconstrained)
+want = m.log_prob_grad(q)
+fit = m.sample(chains=2, seed=11, warmup=100, samples=50, refresh=0)
+pid = os.fork()
+if pid == 0:
+    assert m._fork_error is None and m._m is not None
+    assert stanli._MODELS_LOCK.acquire(timeout=5)
+    stanli._MODELS_LOCK.release()
+    acquire_on_new_thread(m._lock)
+    if NATIVE_IN_CHILD:
+        got = m.log_prob_grad(q)
+        assert got[0] == want[0]
+        np.testing.assert_array_equal(got[1], want[1])
+        again = m.sample(chains=2, seed=11, warmup=100, samples=50,
+                         refresh=0)
+        np.testing.assert_array_equal(again.draws(), fit.draws())
+        assert es() in stanli._MODELS
+    sys.exit(0)
+wait_for_child(pid)
+assert m in stanli._MODELS
+assert m.log_prob_grad(q)[0] == want[0]
+print("parent ok")
+""")
+
+
+def test_fork_seen_first_by_an_earlier_after_in_child_hook():
+    # A hook registered before stanli was imported runs in the child before
+    # stanli's own hook. Calling the busy Model there, on Linux after
+    # building a new one, must reset the Models first rather than wait on
+    # the old lock.
+    _run_fork_script(r"""
+m = es()
+q = np.zeros(m.n_unconstrained)
+EARLY["model"] = m
+t, release = hold_lock(m._lock)
+pid = os.fork()
+if pid == 0:
+    assert EARLY.get("result", "").find(FORK_ERROR) >= 0, EARLY
+    assert EARLY.get("new_model_ok") or not NATIVE_IN_CHILD, EARLY
+    acquire_on_new_thread(m._lock)
+    expect_fork_error(lambda: m.log_prob_grad(q))
+    sys.exit(0)
+wait_for_child(pid)
+release.set()
+t.join(30)
+assert not t.is_alive()
+m.log_prob_grad(q)
+print("parent ok")
+""", before_import=r"""
+EARLY = {}
+
+
+def early_hook():
+    # Records rather than raises: an exception here would only be printed.
+    model = EARLY.get("model")
+    if model is None:
+        return
+    try:
+        if NATIVE_IN_CHILD:
+            fresh = es()
+            EARLY["new_model_ok"] = fresh._fork_error is None
+        model.log_prob_grad(np.zeros(model.n_unconstrained))
+        EARLY["result"] = "the busy Model ran"
+    except BaseException as exc:
+        EARLY["result"] = repr(exc)
+
+
+os.register_at_fork(after_in_child=early_hook)
+""")
+
+
+def test_fork_while_a_model_is_being_built():
+    # A print in transformed data reaches sys.stdout while Model() still
+    # holds the new Model's lock, so a fork there comes from inside the
+    # build. The child must not keep the half-built Model: on Linux, Model()
+    # raises there and a new Model works. Elsewhere the child checks the
+    # state inside the callback and leaves with os._exit, so that it runs
+    # no more native code.
+    _run_fork_script(r"""
+import contextlib, io
+code = ('transformed data { print("td hello"); } '
+        'parameters { real mu; } model { mu ~ normal(0, 1); }')
+read_end, write_end = os.pipe()
+forked = []
+
+
+class ForkingStream(io.StringIO):
+    def write(self, text):
+        if not forked and "td hello" in text:
+            # The Model has no name yet, so find it in the registry.
+            busy = [x for x in list(stanli._MODELS) if x._in_native_call]
+            assert len(busy) == 1, busy
+            old_lock = busy[0]._lock
+            forked.append(os.fork())
+            if forked[0] == 0:
+                try:
+                    assert old_lock.depth == 1
+                    assert busy[0]._lock is not old_lock
+                    assert busy[0]._fork_error == stanli._FORK_ERROR
+                    try:
+                        busy[0].log_prob_grad(np.zeros(1))
+                    except RuntimeError as exc:
+                        assert FORK_ERROR in str(exc), str(exc)
+                    else:
+                        raise AssertionError("a marked Model ran a call")
+                    # close() returns quietly and leaves the Model marked.
+                    assert busy[0].close() is None
+                    assert busy[0]._fork_error == stanli._FORK_ERROR
+                except BaseException:
+                    traceback.print_exc()
+                    sys.stderr.flush()
+                    os._exit(1)
+                if not NATIVE_IN_CHILD:
+                    os.write(write_end, b"ok")
+                    os._exit(0)
+        return super().write(text)
+
+
+m = None
+with contextlib.redirect_stdout(ForkingStream()):
+    try:
+        m = stanli.Model(stan_code=code)
+    except RuntimeError as exc:
+        if forked[0] != 0:
+            raise
+        assert FORK_ERROR in str(exc), str(exc)
+if forked[0] == 0:
+    # Only a Linux child gets here.
+    assert m is None, "the child kept a Model built across the fork"
+    fresh = es()
+    fresh.log_prob_grad(np.zeros(fresh.n_unconstrained))
+    os.write(write_end, b"ok")
+    sys.exit(0)
+os.close(write_end)
+wait_for_child(forked[0])
+assert os.read(read_end, 16) == b"ok"
+assert m._fork_error is None
+m.log_prob_grad(np.zeros(m.n_unconstrained))
+print("parent ok")
+""")
+
+
+def test_close_leaves_whitened_models_and_fits_usable():
+    # A whitened Model owns its own native model, and a Fit holds copies,
+    # so neither depends on the Model that made it once that is closed.
+    import gc
+    m = _es()
+    n = m.n_unconstrained
+    q = np.zeros(n)
+    fit = m.sample(chains=1, seed=2, warmup=50, samples=20, refresh=0,
+                   show_messages=False)
+    want = fit.draws().copy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", stanli.ExperimentalWarning)
+        w = m.whiten(q, np.arange(n),
+                     (np.arange(n + 1), np.arange(n), np.ones(n)))
+    expected = w.log_prob_grad(q)
+    m.close()
+    m.close()
+    gc.collect()
+    for call in (lambda: m.log_prob_grad(q), lambda: m.reduce_sum_count,
+                 m.bridgestan_data, m.parameter_annotations,
+                 lambda: m.sample(chains=1, warmup=10, samples=10,
+                                  refresh=0)):
+        try:
+            call()
+        except RuntimeError as exc:
+            assert "no longer valid" in str(exc), exc
+        else:
+            raise AssertionError("a closed Model still ran")
+    got = w.log_prob_grad(q)
+    assert got[0] == expected[0]
+    np.testing.assert_array_equal(got[1], expected[1])
+    assert w.sample(chains=1, seed=3, warmup=20, samples=10, refresh=0,
+                    show_messages=False).n_draws == 10
+    np.testing.assert_array_equal(fit.draws(), want)
+    assert np.isfinite(fit["mu"].mean())
+    assert fit.summary() is not None
+    assert fit.diagnose()
+    w.close()
 
 
 def test_sampling_off_the_main_thread_still_works():
@@ -3809,6 +4346,49 @@ def test_model_reentrancy_guard_via_stdout():
     assert np.isfinite(lp) and np.all(np.isfinite(grad))
 
 
+def test_close_from_a_callback_during_a_run_raises():
+    # Progress output reaches sys.stdout while sample() is in native code.
+    # close() from there must raise rather than free the model under the run.
+    model, _, _ = _conjugate_normal_model()
+    errors = []
+
+    class ClosingStdout:
+        def write(self, text):
+            if not errors:
+                try:
+                    model.close()
+                except RuntimeError as exc:
+                    errors.append(exc)
+                else:
+                    errors.append(None)
+            return len(text)
+
+        def flush(self):
+            pass
+
+    old_stdout = sys.stdout
+    sys.stdout = ClosingStdout()
+    try:
+        fit = model.sample(chains=1, seed=1, warmup=20, samples=20,
+                           refresh=1)
+    finally:
+        sys.stdout = old_stdout
+    assert errors, "no output reached sys.stdout during the run"
+    assert errors[0] is not None, "close() succeeded during a native call"
+    assert "native call is active" in str(errors[0]), str(errors[0])
+    assert fit.draws("mu").shape == (1, 20)
+    # The run left the model open, and close() now works.
+    lp, grad = model.log_prob_grad(np.array([0.0]))
+    assert np.isfinite(lp) and np.all(np.isfinite(grad))
+    model.close()
+    try:
+        model.log_prob_grad(np.array([0.0]))
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("a closed Model ran a call")
+
+
 def test_interrupt_watch_tripped_after_native_return():
     orig_cls = stanli._InterruptWatch
 
@@ -4222,6 +4802,8 @@ def main():
         try:
             fn()
             print(f"ok   {name}")
+        except unittest.SkipTest as e:
+            print(f"skip {name}: {e}")
         except Exception as e:  # noqa: BLE001 - report and count everything
             failed += 1
             print(f"FAIL {name}: {e}")

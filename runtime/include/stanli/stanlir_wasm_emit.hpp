@@ -18,10 +18,12 @@
 #define STANLI_STANLIR_WASM_EMIT_HPP
 
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_runner.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -119,6 +121,46 @@ struct WasmEmitResult {
 
 // Emit a WebAssembly binary module for the requested functions of `m`.
 WasmEmitResult emit_stanlir_wasm(const Module& m, const WasmEmitOptions& opts);
+
+// Which passes of a kForBlock loop with a known trip count the emitter must
+// keep, and the block width B that the loop uses at run time. One function
+// gives both answers so that the emitter never omits a pass that the run
+// time dispatch can reach. B follows vm_run_block_for in stanlir_interp.cpp:
+// B = trip & ~3 for a loop with fewer than 64 trips whose bounds are both
+// top-level Consts, else 64. A loop that int_range proves has 32 trips but
+// whose bounds are defined inside a branch therefore keeps B = 64, runs no
+// full block, and needs the tail pass.
+struct WasmBlockTripPlan {
+  bool known = false;   // the trip count is a compile-time constant
+  int64_t trip = -1;    // trip count when known
+  int64_t B = 64;       // block width when known
+  bool i32_ok = false;  // the indices fit in int32 (when known)
+  bool need_full = true;
+  bool need_tail = true;
+  // The scalar pass is needed for trips that the full and tail passes leave
+  // (the emitter also keeps it when the body can fail or for other reasons).
+  bool need_scalar = true;
+};
+
+inline WasmBlockTripPlan wasm_block_trip_plan(bool known, int64_t lo,
+                                              int64_t hi, bool const_bounds,
+                                              int lane_width) {
+  constexpr int64_t kMinTrips = 9;  // kMinBlockTrips in stanlir_interp.cpp
+  WasmBlockTripPlan p;
+  if (!known) return p;
+  p.known = true;
+  p.trip = hi >= lo ? hi - lo + 1 : 0;
+  p.i32_ok = lo >= std::numeric_limits<int32_t>::min() &&
+             lo <= std::numeric_limits<int32_t>::max() &&
+             p.trip <= int64_t{std::numeric_limits<int32_t>::max()} + 1 - lo;
+  p.B = (const_bounds && p.trip < kBlockLanes) ? (p.trip & ~int64_t{3})
+                                               : kBlockLanes;
+  p.need_full = p.i32_ok && p.trip >= kMinTrips && p.trip >= p.B;
+  p.need_tail =
+      p.i32_ok && ((p.need_full ? p.trip % p.B : p.trip) >= lane_width);
+  p.need_scalar = !p.i32_ok || (p.trip % lane_width) != 0;
+  return p;
+}
 
 // Convenience overload emitting all present entry functions of `program`.
 WasmEmitResult emit_stanlir_wasm(const StanLirProgram& program,

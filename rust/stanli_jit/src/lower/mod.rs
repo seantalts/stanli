@@ -148,8 +148,9 @@ const CHUNK_OVERHEAD: usize = 32;
 const CHUNK_CALL_INSTS: usize = 8;
 /// Light loops (see `Promo`) are smaller than this.
 const LIGHT_OPS: usize = 1024;
-/// Joint `FwdBwd` functions hold both forward and reverse sweeps in one body.
-const LIGHT_OPS_FWDBWD: usize = 2048;
+/// Joint `FwdBwd` functions hold both forward and reverse sweeps in one body,
+/// including inlined stdlib density block loops.
+const LIGHT_OPS_FWDBWD: usize = 3072;
 /// Constants up to this many elements become immediates; longer ones are
 /// copied from `IrFrame::pool`.
 const CONST_IMMEDIATE: i64 = 16;

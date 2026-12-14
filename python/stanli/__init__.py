@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import warnings
+import weakref
 
 import numpy as np
 
@@ -1925,6 +1926,117 @@ def _continued_fit(old, new):
     return fit
 
 
+class _ModelLock:
+    """A Model's reentrant lock, which counts how deeply it is held.
+
+    Only the thread that holds the lock changes the count, so after a fork
+    the child can tell that some thread, possibly the one that forked, was
+    inside a call on the model. The lock alone cannot show that, because
+    the forking thread still owns it in the child and can take it again.
+    """
+
+    __slots__ = ("_rlock", "depth")
+
+    def __init__(self):
+        self._rlock = threading.RLock()
+        self.depth = 0
+
+    def __enter__(self):
+        self._rlock.acquire()
+        self.depth += 1
+        return self
+
+    def __exit__(self, *_exc):
+        self.depth -= 1
+        self._rlock.release()
+        return False
+
+
+# Every live Model, so that the child of a fork can reset their locks. A
+# fork copies only the thread that called it, so a lock that another thread
+# held stays held forever in the child, and the native state that the
+# thread was changing may be half changed. A WeakSet needs its members to be
+# hashable and weakly referenceable, so Model must keep the default
+# __hash__ (no __eq__ without one) and must not use __slots__ without
+# __weakref__.
+_MODELS = weakref.WeakSet()
+_MODELS_LOCK = threading.RLock()
+# The process whose Models are known to be reset. The after_in_child hook
+# below resets them right after a fork. Some code runs in the child before
+# that hook, such as an after_in_child hook that was registered before this
+# module was imported, and a fork made directly from C runs no hooks at all.
+# The package then sees a pid that differs from this one and resets the
+# Models before it uses any of them.
+_LAST_PID = os.getpid()
+# One lock per process for that reset. Any lock that existed before the
+# fork may be held by a thread that the child does not have, so the child
+# makes a new one under its own pid.
+_RESET_LOCKS = {}
+
+_FORK_ERROR = ("this stanli Model was in use when the process forked, so "
+               "its native state may be inconsistent in the child process; "
+               "build a new Model in the child")
+
+
+def _reset_after_fork():
+    """Reset every Model once in a process that a fork created."""
+    global _LAST_PID, _MODELS_LOCK
+    pid = os.getpid()
+    if pid == _LAST_PID:
+        return
+    with _RESET_LOCKS.setdefault(pid, threading.RLock()):
+        if pid == _LAST_PID:
+            return
+        # A new lock, never the old one: the old one may be held by a
+        # thread that the child does not have.
+        _MODELS_LOCK = threading.RLock()
+        # _after_fork_in_child catches its own errors, so one Model cannot
+        # stop the others from being reset. CPython would only report an
+        # exception from a fork hook as ignored and run the next hook.
+        for model in list(_MODELS):
+            model._after_fork_in_child()
+        _LAST_PID = pid
+        for old in [key for key in _RESET_LOCKS if key != pid]:
+            _RESET_LOCKS.pop(old, None)
+
+
+def _register_model(model):
+    # Reset first, so that a Model built in the child of a fork does not
+    # hide the fork from the Models that were inherited.
+    _reset_after_fork()
+    model._lock = _ModelLock()
+    model._in_native_call = False
+    with _MODELS_LOCK:
+        _MODELS.add(model)
+
+
+def _before_fork():
+    # Only the registry lock: taking a Model's lock here would make fork()
+    # wait for any run that another thread has in progress. A process that
+    # is itself an unreset child resets first, so that it never waits for
+    # a registry lock that a lost thread holds.
+    _reset_after_fork()
+    _MODELS_LOCK.acquire()
+
+
+def _after_fork_in_parent():
+    _MODELS_LOCK.release()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=_before_fork,
+                        after_in_parent=_after_fork_in_parent,
+                        after_in_child=_reset_after_fork)
+
+
+def _check_not_forked(model):
+    # The pid test is inline because every native call runs this check.
+    if os.getpid() != _LAST_PID:
+        _reset_after_fork()
+    if model._fork_error is not None:
+        raise RuntimeError(model._fork_error)
+
+
 def _one_call_at_a_time(method):
     """Hold the Model's lock for the call.
 
@@ -1933,7 +2045,12 @@ def _one_call_at_a_time(method):
     """
     @functools.wraps(method)
     def call(self, *args, **kwargs):
+        _check_not_forked(self)
         with self._lock:
+            # The pid was checked just above; a fork while this thread
+            # waited for the lock marks the Model in the child.
+            if self._fork_error is not None:
+                raise RuntimeError(self._fork_error)
             if getattr(self, "_in_native_call", False):
                 raise RuntimeError(
                     "Model cannot be re-entered while a native call is active")
@@ -1992,14 +2109,42 @@ class Model:
     ``allow_interpreter=False`` makes construction raise, naming the parts,
     when parts of the model have no compiled path and would run through the
     much slower MIR interpreter.
+
+    ``close()`` frees the native model at once rather than when the Model
+    is garbage collected, and ``with Model(...) as m:`` closes it at the
+    end of the block. A closed Model's native calls raise ``RuntimeError``.
+
+    If the process forks while a thread is in a call on a Model, such as
+    ``sample``, the child process inherits that Model marked unusable:
+    native calls on it in the child raise ``RuntimeError``, ``close`` does
+    nothing, and the child never frees its native model. Build a new Model
+    in the child. A child that forks from inside a callback of a run, such
+    as progress output during ``sample``, cannot return into that run, so
+    it must leave with ``os._exit()`` or replace itself with ``exec()``.
+    The child does not mark a Model that no thread was using at the fork.
+    On Linux such a Model keeps working in the child. Other platforms do
+    not promise that native code works in the child of a fork (macOS
+    system libraries, for example, do not), so there build Models only
+    after ``exec()``, such as with the "spawn" start method of
+    ``multiprocessing``.
+
+    The child resets only this package's own locks: each Model's lock and
+    the module's registry of Models. The native runtime also has locks
+    that the whole process shares, such as the one that lets only one
+    thread at a time compile Stan source and the one around native
+    diagnostic output, and a fork does not reset them. If another thread
+    held one of them at the fork, a call in the child that needs the same
+    lock can wait forever.
     """
+
+    # Set in the child of a fork that happened during a call on this Model.
+    _fork_error = None
 
     def __init__(self, stan_file=None, data=None, stan_code=None, mir=None,
                  seed=None, threads_per_chain=1, include_paths=None,
                  allow_interpreter=True,
                  parallel_blas=False, _parallel_write_array="auto"):
-        self._lock = threading.RLock()
-        self._in_native_call = False
+        _register_model(self)
         threads_per_chain = _threads_per_chain(threads_per_chain)
         if _parallel_write_array not in _PARALLEL_WRITE_ARRAY:
             raise ValueError("_parallel_write_array must be one of "
@@ -2025,11 +2170,17 @@ class Model:
         self._m = None
         self._err_buf = ctypes.create_string_buffer(4096)
         self._lp_buf = ctypes.c_double()
-        self._adopt(self._construct(seed, threads_per_chain), seed, threads_per_chain)
+        # Held so that a fork during construction leaves this Model unusable
+        # in the child rather than half built.
+        with self._lock:
+            self._adopt(self._construct(seed, threads_per_chain), seed,
+                        threads_per_chain)
+            # Read under the lock, so that no other thread can close the
+            # Model between reading the handle and using it.
+            note = _lib.stanli_warnings(self._handle)
         # Compiler warnings wait for construction, so that a construction
         # error is not hidden when warnings are turned into errors.
         _warn_compiler_messages(compiler_messages)
-        note = _lib.stanli_warnings(self._m)
         if note:
             warnings.warn(note.decode(), RuntimeWarning, stacklevel=2)
 
@@ -2048,6 +2199,9 @@ class Model:
         if getattr(self, "_in_native_call", False):
             raise RuntimeError(
                 "Model cannot be re-entered while a native call is active")
+        # If the process forked while m was being built, m may be half
+        # built, and the child neither keeps nor frees it.
+        _check_not_forked(self)
         # Everything this object caches about its model is derived from the
         # handle, so a rebuild under another seed must refresh all of it:
         # transformed data can size a parameter (`int k = poisson_rng(3);`
@@ -2078,16 +2232,25 @@ class Model:
                     mir.encode(), data_json.encode(), ctypes.byref(opts),
                     err, len(err))
         except BaseException:
-            if m:
+            # In the child of a fork made during the build, m may be half
+            # built, so the child leaks it rather than free it.
+            _reset_after_fork()
+            if m and self._fork_error is None:
                 _lib.stanli_model_free(m)
             raise
         if not m:
             raise RuntimeError(err.value.decode())
         if self._whitening is not None:
+            # A sys.stdout that forks while the build flushes its messages
+            # brings this thread into the child, so check before more
+            # native work. The child leaks m rather than free it.
+            _check_not_forked(self)
             try:
                 whitened = self._apply_whitening(m)
             finally:
-                _lib.stanli_model_free(m)
+                _reset_after_fork()
+                if self._fork_error is None:
+                    _lib.stanli_model_free(m)
             m = whitened
         return m
 
@@ -2209,8 +2372,7 @@ class Model:
                                  f"shape ({n},) and B, W of shape ({n}, k)")
             lowrank = (c.copy(), B.copy(), W.copy())
         out = Model.__new__(Model)
-        out._lock = threading.RLock()
-        out._in_native_call = False
+        _register_model(out)
         out._allow_interpreter = self._allow_interpreter
         out._parallel_write_array = self._parallel_write_array
         out._parallel_blas = self._parallel_blas
@@ -2221,12 +2383,41 @@ class Model:
         out._m = None
         out._err_buf = ctypes.create_string_buffer(4096)
         out._lp_buf = ctypes.c_double()
-        out._adopt(out._apply_whitening(self._handle), self._seed,
-                   self._threads_per_chain)
+        # Held, as in __init__, so that a fork during the build leaves the
+        # new Model unusable in the child rather than half built.
+        with out._lock:
+            out._adopt(out._apply_whitening(self._handle), self._seed,
+                       self._threads_per_chain)
         return out
+
+    def _after_fork_in_child(self):
+        # Runs once in the child of a fork, where only the forking thread
+        # is alive. A thread that was inside a call on this Model, the
+        # forking thread included, may have left the native model half
+        # changed, so the child marks the Model unusable and never frees
+        # its handle. The child always gets a fresh lock. A call that the
+        # forking thread was making still unwinds, because its with
+        # statement releases the old lock object that it holds.
+        try:
+            lock = self._lock
+            in_use = lock.depth > 0 or self._in_native_call
+            if not in_use:
+                # A thread may hold the lock without the count, for
+                # example one that took lock._rlock directly.
+                if lock._rlock.acquire(blocking=False):
+                    lock._rlock.release()
+                else:
+                    in_use = True
+        except Exception:  # noqa: BLE001 - unknown state counts as in use
+            in_use = True
+        self._lock = _ModelLock()
+        if in_use:
+            self._fork_error = _FORK_ERROR
+            self._m = None
 
     @property
     def _handle(self):
+        _check_not_forked(self)
         m = getattr(self, "_m", None)
         if not m:
             raise RuntimeError("stanli model handle is no longer valid")
@@ -2276,10 +2467,47 @@ class Model:
                                 show_messages=show_messages)
             self._adopt(m, construction_seed, threads_per_chain)
 
+    def close(self):
+        """Free the native model now. Later native calls raise.
+
+        Closing again does nothing. On a Model that the child of a fork
+        marked unusable, closing does nothing either: the child never frees
+        that native model.
+        """
+        _reset_after_fork()
+        if self._fork_error is not None:
+            return
+        with self._lock:
+            if self._fork_error is not None:
+                return
+            if self._in_native_call:
+                raise RuntimeError(
+                    "Model cannot be closed while a native call is active")
+            m, self._m = self._m, None
+            if m:
+                _lib.stanli_model_free(m)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
+
     def __del__(self):
-        if getattr(self, "_m", None):
-            _lib.stanli_model_free(self._m)
+        # Never takes a lock. In a process that a fork created and that has
+        # not reset its Models yet, a thread that the child does not have
+        # may have been using this Model, so the child leaks the native
+        # model rather than free state that may be torn.
+        try:
+            if self._fork_error is not None or os.getpid() != _LAST_PID:
+                return
+        except Exception:  # noqa: BLE001 - e.g. at interpreter shutdown
+            return
+        m = getattr(self, "_m", None)
+        if m:
             self._m = None
+            _lib.stanli_model_free(m)
 
     @_one_call_at_a_time
     def log_prob_grad(self, q):
@@ -2383,7 +2611,7 @@ class Model:
 
     def _column_shapes(self, which):
         """The runtime's (CmdStan name, dims) for one set of columns."""
-        m = self._m
+        m = self._handle
         shapes = []
         for i in range(_lib.stanli_n_variables(m, which)):
             dims = tuple(_lib.stanli_variable_dim(m, which, i, k) for k in
@@ -2401,7 +2629,7 @@ class Model:
         gives {"a": ["latent"]}. Transformed parameters and generated
         quantities are not listed; an annotation on one has no effect.
         """
-        m = self._m
+        m = self._handle
         found = {}
         for i in range(_lib.stanli_n_variables(m, _CONSTRAINED_COLUMNS)):
             count = _lib.stanli_variable_n_annotations(

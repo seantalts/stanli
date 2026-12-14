@@ -570,6 +570,19 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let sh = self.call_un(fns::SINH, xv);
                 self.b.ins().fmul(t, sh)
             }
+            un::ATAN => {
+                // Match table_pullback(OP_ATAN):
+                // std::isfinite(x * x) ? seed / (1.0 + (x * x)) : (seed / x) / x
+                let xx = self.b.ins().fmul(xv, xv);
+                let dmax = self.fconst(f64::MAX);
+                let fin = self.b.ins().fcmp(FloatCC::LessThanOrEqual, xx, dmax);
+                let one = self.fconst(1.0);
+                let denom = self.b.ins().fadd(one, xx);
+                let fin_term = self.b.ins().fdiv(t, denom);
+                let tx = self.b.ins().fdiv(t, xv);
+                let nonfin_term = self.b.ins().fdiv(tx, xv);
+                self.b.ins().select(fin, fin_term, nonfin_term)
+            }
             un::LOGIT => {
                 let xx = self.b.ins().fmul(xv, xv);
                 let d = self.b.ins().fsub(xv, xx);
@@ -593,7 +606,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                 | un::EXPM1
                 | un::ERF
                 | un::ERFC
-                | un::ATAN
                 | un::ASIN
                 | un::ACOS
         )
@@ -640,7 +652,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         // callout on uncompensated `n >= 4` vectors: computes 64 slopes per C++
         // call into stack scratch and accumulates
         // `c[i] = (ow ? 0 : c[i]) + seed[i] * slope[i]` in `F64X2` pairs.
-        let block_slope_fid = block_callout::adj_unary_slope_fn_id(op_);
+        let block_slope_fid = if op_ == un::LOG1P_EXP {
+            None
+        } else {
+            block_callout::adj_unary_slope_fn_id(op_)
+        };
         if n >= 4
             && n <= i32::MAX as i64
             && self.fold_comp(c).is_none()
@@ -768,6 +784,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 | un::TANH
                 | un::SINH
                 | un::COSH
+                | un::ATAN
                 | un::LOGIT => {
                     let yv = if matches!(op_, un::EXP | un::TAN) {
                         l.ld(ym, i)
@@ -850,10 +867,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         if bop >= bin::COUNT {
             return bad(oi, o, format!("unknown binary op {bop}"));
         }
-        let via_runtime = matches!(
-            bop,
-            bin::LOG_SUM_EXP | bin::LOG_DIFF_EXP | bin::MULTIPLY_LOG | bin::LBETA
-        );
+        let via_runtime = matches!(bop, bin::LOG_SUM_EXP | bin::LOG_DIFF_EXP | bin::LBETA);
         if !via_runtime
             && !matches!(
                 bop,
@@ -862,6 +876,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     | bin::MUL
                     | bin::DIV
                     | bin::POW
+                    | bin::MULTIPLY_LOG
                     | bin::FMAX
                     | bin::FMIN
                     | bin::ATAN2
@@ -960,6 +975,18 @@ impl<'a, 'b> Lower<'a, 'b> {
                     add_a(l, t);
                     if let Some(c) = cb {
                         l.put_adj_neg(ow, c, ib, t);
+                    }
+                }
+                bin::MULTIPLY_LOG => {
+                    if ca.is_some() {
+                        let lb = l.call_un(fns::LOG, bv);
+                        let da = l.b.ins().fmul(t, lb);
+                        add_a(l, da);
+                    }
+                    if cb.is_some() {
+                        let ta = l.b.ins().fmul(t, av);
+                        let db = l.b.ins().fdiv(ta, bv);
+                        add_b(l, db);
                     }
                 }
                 bin::MUL => {
@@ -1162,7 +1189,14 @@ impl<'a, 'b> Lower<'a, 'b> {
             let one = self.fconst(1.0);
             let dbl_min = self.fconst(f64::MIN_POSITIVE);
             let y_abs = self.b.ins().fabs(yv);
-            let y_sub = self.b.ins().fcmp(FloatCC::LessThan, y_abs, dbl_min);
+            let y_tiny = self.b.ins().fcmp(FloatCC::LessThan, y_abs, dbl_min);
+            // As adjoint_rules.hpp's pow_rule: a nonzero t * y that is
+            // subnormal also takes t * b * pow(a, b - 1).
+            let m_abs = self.b.ins().fabs(m);
+            let m_tiny = self.b.ins().fcmp(FloatCC::LessThan, m_abs, dbl_min);
+            let t_nz = self.b.ins().fcmp(FloatCC::NotEqual, t, z);
+            let m_uf = self.b.ins().band(m_tiny, t_nz);
+            let y_sub = self.b.ins().bor(y_tiny, m_uf);
             let a_pos = self.b.ins().fcmp(FloatCC::GreaterThan, av, z);
             let a_lt1 = self.b.ins().fcmp(FloatCC::LessThan, av, one);
             let b_abs = self.b.ins().fabs(bv);
@@ -1184,8 +1218,33 @@ impl<'a, 'b> Lower<'a, 'b> {
             let t_bp = self.b.ins().fmul(t, bp);
             let tp = self.b.ins().fmul(t, p);
             let tp_b = self.b.ins().fmul(tp, bv);
-            let x_uf = self.b.ins().select(bp_fin, t_bp, tp_b);
-            self.put_adj(ow, c, ia, x_uf);
+            let x_fin = self.b.ins().select(bp_fin, t_bp, tp_b);
+            // As adjoint_rules.hpp's pow_rule: when pow(a, b - 1) overflows,
+            // b == 0 gives t * b (the partial is 0), and any other b splits
+            // the power into two equal factors q and scales t and b by one
+            // each: (t * q) * (b * q). Neither product underflows or
+            // overflows unless the partial does.
+            let p_abs = self.b.ins().fabs(p);
+            let p_fin = self.b.ins().fcmp(FloatCC::LessThan, p_abs, inf);
+            let fin_blk = self.b.create_block();
+            let ovf_blk = self.b.create_block();
+            self.b.ins().brif(p_fin, fin_blk, &[], ovf_blk, &[]);
+
+            self.b.switch_to_block(fin_blk);
+            self.put_adj(ow, c, ia, x_fin);
+            self.b.ins().jump(ca_done, &[]);
+
+            self.b.switch_to_block(ovf_blk);
+            let half = self.fconst(0.5);
+            let hb = self.b.ins().fmul(half, bm1);
+            let q = self.call_bin(fns::POW, av, hb);
+            let tq = self.b.ins().fmul(t, q);
+            let bq = self.b.ins().fmul(bv, q);
+            let split = self.b.ins().fmul(tq, bq);
+            let t_b = self.b.ins().fmul(t, bv);
+            let b_zero = self.b.ins().fcmp(FloatCC::Equal, bv, z);
+            let x_ovf = self.b.ins().select(b_zero, t_b, split);
+            self.put_adj(ow, c, ia, x_ovf);
             self.b.ins().jump(ca_done, &[]);
 
             self.b.switch_to_block(norm_blk);

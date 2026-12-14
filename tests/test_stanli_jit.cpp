@@ -50,8 +50,8 @@
 static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "52 offset words");
 static_assert(STANLI_JIT_FN_COUNT == 54, "54 callouts");
-static_assert(STANLI_JIT_ABI_VERSION == 9 && STANLI_SLR1_VERSION == 4,
-              "ABI 9, SLR1 v4");
+static_assert(STANLI_JIT_ABI_VERSION == 9 && STANLI_SLR1_VERSION == 5,
+              "ABI 9, SLR1 v5");
 
 namespace {
 
@@ -2936,12 +2936,22 @@ void binary_pullback_ref(uint16_t op, uint8_t law, double a, double b, double y,
         }
         ca += p;
       } else {
+        // As adjoint_rules.hpp's pow_rule.
         const double m = t * y;
-        if (std::fabs(y) < std::numeric_limits<double>::min() && a > 0.0 &&
-            a < 1.0 && std::isfinite(b)) {
+        const bool tiny =
+            std::fabs(y) < std::numeric_limits<double>::min() ||
+            (t != 0.0 && std::fabs(m) < std::numeric_limits<double>::min());
+        if (tiny && a > 0.0 && a < 1.0 && std::isfinite(b)) {
           const double p = std::pow(a, b - 1.0);
-          const double bp = b * p;
-          ca += std::isfinite(bp) ? t * bp : (t * p) * b;
+          if (std::isfinite(p)) {
+            const double bp = b * p;
+            ca += std::isfinite(bp) ? t * bp : (t * p) * b;
+          } else if (b == 0.0) {
+            ca += t * b;
+          } else {
+            const double q = std::pow(a, 0.5 * (b - 1.0));
+            ca += (t * q) * (b * q);
+          }
         } else {
           ca += m * b / a;
         }
@@ -3080,17 +3090,43 @@ void test_rules() {
   CHECK_EQ_I(bad, 0);
 }
 
+// pow_rule(t = 1e-320, a = 2^-1074, b = 0.01): the bits of d/da on every
+// engine (test_adjoint.cpp checks the C++ rule against the same pattern).
+constexpr unsigned long long kPowSplitBits = 0x3f883ca9ffc9a724ULL;
+// The same with b = 1e-200 and t = 1e-320: 2024e-200 (t = -1e-320 sets the
+// sign bit).
+constexpr unsigned long long kPowTinyBBits = 0x171835165f0f0ac5ULL;
+
 void test_pow_underflow_jit() {
   // Directly exercise the JIT's pow_rule underflow, subnormal, and
   // overflow-scale boundary branches.
   const double sub_y = std::pow(1e-160, 2.0);
   const double sub_big_a = std::pow(1e155, -2.0);
-  const std::vector<double> as = {0.5, 1e-160, 1e-301, 1e-160, 0.5,
-                                  0.5, 0.0,    0.5,    -2.0,   1e155};
-  const std::vector<double> bs = {1e308, 2.0, 2.0, 1e308, 1e308,
-                                  1e308, 2.0, 0.0, 3.0,   -2.0};
-  const std::vector<double> ys = {0.0, sub_y, 0.0, 0.0,  0.0,
-                                  0.0, 0.0,   1.0, -8.0, sub_big_a};
+  // Lanes 10 and 11: a subnormal seed at the smallest subnormal base, where
+  // pow(a, b - 1) overflows but the partial t * b * a^(b - 1) does not.
+  const double min_sub = std::numeric_limits<double>::denorm_min();
+  // Lanes 12 and 13: the same base with b = 1e-200 and t = +-1e-320, where
+  // ((t * q) * b) * q would underflow to 0 at (t * q) * b.
+  const std::vector<double> as = {0.5,     1e-160,  1e-301,  1e-160, 0.5,
+                                  0.5,     0.0,     0.5,     -2.0,   1e155,
+                                  min_sub, min_sub, min_sub, min_sub};
+  const std::vector<double> bs = {1e308, 2.0,  2.0,    1e308, 1e308,
+                                  1e308, 2.0,  0.0,    3.0,   -2.0,
+                                  0.0,   0.01, 1e-200, 1e-200};
+  const std::vector<double> ys = {0.0,
+                                  sub_y,
+                                  0.0,
+                                  0.0,
+                                  0.0,
+                                  0.0,
+                                  0.0,
+                                  1.0,
+                                  -8.0,
+                                  sub_big_a,
+                                  1.0,
+                                  std::pow(min_sub, 0.01),
+                                  std::pow(min_sub, 1e-200),
+                                  std::pow(min_sub, 1e-200)};
   const std::vector<double> ts = {2.0,
                                   1.0,
                                   1.0,
@@ -3100,7 +3136,11 @@ void test_pow_underflow_jit() {
                                   1.0,
                                   1.0,
                                   1.0,
-                                  1e300};
+                                  1e300,
+                                  1e-320,
+                                  1e-320,
+                                  1e-320,
+                                  -1e-320};
   const int32_t n = (int32_t)as.size();
   Slr1Builder b;
   const uint32_t fn = b.begin_function();
@@ -3151,6 +3191,20 @@ void test_pow_underflow_jit() {
   CHECK(m.adj[off(ca, 3)] == 0.0 && m.adj[off(cb, 3)] == 0.0);
   CHECK(std::isnan(m.adj[off(ca, 4)]) && std::isnan(m.adj[off(cb, 4)]));
   CHECK(std::isnan(m.adj[off(ca, 5)]) && std::isnan(m.adj[off(cb, 5)]));
+  // b = 0: the partial is 0, not 0 * pow(2^-1074, -1) = NaN.
+  CHECK(m.adj[off(ca, 10)] == 0.0);
+  // b = 0.01: about 0.0133, not +Inf; the same bits as adjoint_rules.hpp's
+  // pow_rule gives (test_adjoint checks the same pattern).
+  CHECK(bits_of(m.adj[off(ca, 11)]) == kPowSplitBits);
+  // b = 1e-200: +-2024e-200 (about 2.024e-197), not 0. The loop above
+  // checked that the bits match adjoint_rules.hpp's pow_rule.
+  for (int k : {12, 13}) {
+    const double want = (ts[k] > 0.0 ? 2024.0 : -2024.0) * 1e-200;
+    const double got = m.adj[off(ca, k)];
+    CHECK(got != 0.0 && std::fabs(got - want) <= 4e-16 * std::fabs(want));
+    CHECK(bits_of(got) ==
+          (kPowTinyBBits | (ts[k] < 0.0 ? 0x8000000000000000ULL : 0ULL)));
+  }
 }
 
 void test_threads() {

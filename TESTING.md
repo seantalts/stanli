@@ -1044,7 +1044,7 @@ To run the post-merge jobs on a branch, use
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
 | [installed clients](#installed-clients) | the built wheel, R package and BridgeStan transport | API tests and R ecosystem consumers. A skip fails | PR: wheel on Linux x86-64 and Windows x64, R on Linux. Post-merge: wheel on macOS and Linux aarch64, R ecosystem subset on macOS arm64 and Windows x64 | the R suite with a runtime on macOS and Windows |
-| browser runtime | `tests/test_wasm.cjs` and `tests/test_worker_diagnostics.cjs`: compile, evaluate and sample Eight Schools through the browser build and its worker | expected values and API behavior | pushes to `main`, and `test_wasm.cjs` again on release tags | pull requests and nightly runs |
+| browser runtime | `tests/test_wasm.cjs` and `tests/test_worker_diagnostics.cjs`: compile, evaluate and sample Eight Schools through the browser build and its worker. `tests/test_worker_progress.cjs`: the worker reports live progress by elapsed time, with a clock that the test controls | expected values and API behavior | pushes to `main`, and `test_wasm.cjs` again on release tags | pull requests and nightly runs |
 | webR load | the WebAssembly side module | webR's loader and the C API symbols | post-merge | the R package flow |
 | downstream `stanr` | `stanr` built against this runtime, its backend tests | its own expectations | on demand only | other R consumers |
 | no-stdio build | undefined symbols of the runtime objects (via [`tools/check_no_stdio.sh`](tools/check_no_stdio.sh)) | the stdout, `printf`, `abort` and `exit` symbols `R CMD check` rejects | post-merge | |

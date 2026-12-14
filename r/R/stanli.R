@@ -253,15 +253,11 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
       code <- read_utf8_file(file)
       source_file <- file
     }
-    has_includes <- grepl("#include", code, fixed = TRUE)
-    paths <- character()
-    if (has_includes || !is.null(include_paths))
-      paths <- stan_include_paths(include_paths, source_file)
     # Compile once, to MIR, so that the data can be written from its
     # declarations; the model is then built from that MIR. A runtime
     # without the embedded compiler uses stanli-compile beside it or the
     # bundled JavaScript compiler.
-    mir <- compile_stan_mir(code, include_paths = paths, file = source_file,
+    mir <- compile_stan_mir(code, include_paths, file = source_file,
                             model_only = TRUE)
     if (is.function(on_compiled)) on_compiled(mir)
   }
@@ -318,19 +314,22 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
 stanli_check_syntax <- function(code, include_paths = NULL) {
   if (!is.character(code) || length(code) != 1L || is.na(code))
     stop("code must be a single string of Stan source", call. = FALSE)
-  paths <- character()
-  if (grepl("#include", code, fixed = TRUE) || !is.null(include_paths))
-    paths <- stan_include_paths(include_paths, NULL)
-  compile_stan_mir(code, include_paths = paths)
+  compile_stan_mir(code, include_paths)
   invisible(TRUE)
 }
 
-compile_stan_mir <- function(code, include_paths = character(), file = NULL,
-                             model_only = FALSE) {
+# Stan source to MIR, through the embedded compiler when the runtime has one
+# and stanc_mir() otherwise. include_paths are the caller's, unresolved;
+# a caller that has already resolved them passes the result as `paths`.
+compile_stan_mir <- function(code, include_paths = NULL, file = NULL,
+                             model_only = FALSE,
+                             paths = resolve_include_paths(code, include_paths,
+                                                           file)) {
+  force(paths)
   load_runtime()
   with_commit_note(if (.Call("stanli_r_has_embedded_stanc"))
-    embedded_mir(code, include_paths, file, model_only = model_only) else
-    stanc_mir(code, include_paths = include_paths, file = file))
+    embedded_mir(code, paths, file, model_only = model_only) else
+    stanc_mir(code, include_paths = paths, file = file))
 }
 
 embedded_mir <- function(code, paths, file, model_only = FALSE) {

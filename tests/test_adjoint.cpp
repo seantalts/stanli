@@ -543,6 +543,41 @@ void test_pow_underflow_and_scale() {
                std::isfinite(db),
            "pow_rule(1e300, 1e155, -2, subnormal)");
   }
+  {
+    // A subnormal seed at the smallest subnormal base: pow(a, b - 1)
+    // overflows, but t * b * a^(b - 1) does not.
+    const double a = std::numeric_limits<double>::denorm_min();
+    // b = 0: the partial is 0, not 0 * pow(a, -1) = 0 * inf = NaN.
+    auto [da0, db0] = eval_rule(1e-320, a, 0.0, 1.0);
+    expect(da0 == 0.0 && std::isfinite(db0), "pow_rule(1e-320, 2^-1074, 0)");
+    // b = 0.01: about 0.0118345, not (t * inf) * b = +Inf. The bits are the
+    // ones that test_stanli_jit.cpp requires of the Cranelift rule.
+    auto [da1, db1] = eval_rule(1e-320, a, 0.01, std::pow(a, 0.01));
+    uint64_t bits = 0;
+    std::memcpy(&bits, &da1, sizeof bits);
+    expect(bits == 0x3f883ca9ffc9a724ULL &&
+               std::fabs(da1 - 0.011834457510491754) <= 1e-13 &&
+               std::isfinite(db1),
+           "pow_rule(1e-320, 2^-1074, 0.01)");
+    // b = 1e-200: t * b * a^(b - 1) = 2024 * 2^-1074 * 1e-200 * 2^1074 =
+    // 2024e-200, about 2.024e-197. Applying t and b to one factor q before
+    // the other, ((t * q) * b) * q, underflows to 0 at (t * q) * b (about
+    // 2.3e-359). The sign follows t * b.
+    for (const double t : {1e-320, -1e-320}) {
+      auto [da2, db2] = eval_rule(t, a, 1e-200, std::pow(a, 1e-200));
+      const double want2 = (t > 0.0 ? 2024.0 : -2024.0) * 1e-200;
+      // The bits that test_stanli_jit.cpp requires of the Cranelift rule.
+      uint64_t bits2 = 0;
+      std::memcpy(&bits2, &da2, sizeof bits2);
+      const uint64_t want_bits =
+          0x171835165f0f0ac5ULL | (t < 0.0 ? 0x8000000000000000ULL : 0ULL);
+      expect(bits2 == want_bits && std::signbit(da2) == std::signbit(t) &&
+                 std::fabs(da2 - want2) <= 4e-16 * std::fabs(want2) &&
+                 std::isfinite(db2),
+             t > 0.0 ? "pow_rule(1e-320, 2^-1074, 1e-200)"
+                     : "pow_rule(-1e-320, 2^-1074, 1e-200)");
+    }
+  }
 }
 
 }  // namespace

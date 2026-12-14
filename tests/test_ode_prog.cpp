@@ -241,11 +241,7 @@ void check_interpreted_density_activity() {
       bound.r = {value};
       interp.env()[name] = bound;
     }
-    // MirInterp evaluates the full textbook normal_lpdf (propto=true differs
-    // from Stan Math by an additive constant independent of active params).
-    const double want_full = stan::math::normal_lpdf<false>(0.7, 1.0, 3.0);
-    expect_ulp("interpreted density call", interp.eval(call).r.at(0), want_full,
-               2);
+    expect_ulp("interpreted density call", interp.eval(call).r.at(0), want, 2);
   }
 }
 

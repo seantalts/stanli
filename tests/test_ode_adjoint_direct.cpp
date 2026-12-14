@@ -17,6 +17,7 @@
 #include <stan/math.hpp>
 
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -163,10 +164,18 @@ void check_direct(const Site& s) {
   for (int k = 0; k < 4; ++k)
     expect_true("adjoint bits of input " + std::to_string(k),
                 same_bits_all(got.adj[(size_t)k], want.adj[(size_t)k]));
+  const auto expect_counts = [&](const std::string& what, int64_t created,
+                                 int64_t reused) {
+    const OdeAdjointMemoryCounts c = ode_adjoint_memory_counts(*state);
+    expect_eq(what + ": created", (double)c.created, (double)created);
+    expect_eq(what + ": reused", (double)c.reused, (double)reused);
+  };
+  expect_counts("first call creates CVODES' memory", 1, 0);
   // Again on the same state, and with another forward in between.
   const Run again = run(s, in, weights, state.get());
   expect_true("solution bits, state reused",
               same_bits_all(again.value, checkpointed));
+  expect_counts("second call reuses CVODES' memory", 1, 1);
   Inputs other = in;
   other.y0 = {0.4, 0.6};
   other.theta[0] = 0.5;
@@ -175,6 +184,9 @@ void check_direct(const Site& s) {
     expect_true(
         "adjoint bits after another forward, input " + std::to_string(k),
         same_bits_all(interleaved.adj[(size_t)k], want.adj[(size_t)k]));
+  // Its own forward, the one in between, and the backward pass's new
+  // forward solve of its own inputs.
+  expect_counts("an interleaved call reuses CVODES' memory", 1, 4);
 
   // An invalid call raises stan-math's error.
   Inputs bad = in;
@@ -183,6 +195,85 @@ void check_direct(const Site& s) {
   const Run bad_got = run(s, bad, weights, state.get());
   expect_true("unsorted times throw", !bad_want.error.empty());
   expect_true("same error: " + bad_got.error, bad_got.error == bad_want.error);
+
+  // The state keeps CVODES' memory from call to call. A call gives the bits
+  // of the same call on a new state, whatever ran on the state before it:
+  // solves of other inputs, an invalid call, a forward without its backward,
+  // and CVODES failures in the forward and in the backward integration, after
+  // which the state frees its memory and the next call creates it again.
+  Inputs later = in;
+  later.ts = {0.25, 1.5, 2.5, 4.0};
+  later.theta[0] = 2.3;
+  // y0[0]^2 overflows in the right-hand side, so the forward integration
+  // fails at its first step.
+  Inputs overflow = in;
+  overflow.y0 = {1e200, 1.0};
+  // NaN output adjoints make every error test of the backward integration
+  // fail, after a forward integration that succeeds.
+  const std::vector<double> nan_weights(
+      weights.size(), std::numeric_limits<double>::quiet_NaN());
+  struct Step {
+    const Inputs* in;
+    const std::vector<double>* weights;
+    // Changes of the used state's counts over the call and the forward
+    // without a backward after it.
+    int64_t created, reused;
+  };
+  const std::vector<Step> history = {
+      {&other, &weights, 1, 1}, {&bad, &weights, 0, 0},
+      {&later, &weights, 0, 2}, {&overflow, &weights, 1, 1},
+      {&in, &weights, 1, 1},    {&in, &nan_weights, 1, 1},
+      {&other, &weights, 0, 2}, {&later, &weights, 0, 2},
+  };
+  std::unique_ptr<KernelState> used(s.kernel->make_state(s.shape));
+  // A forward with no backward pass after it: its error, or its values.
+  const auto forward_only = [&](const Inputs& x, KernelState* st) {
+    Inputs y = x;
+    Run r;
+    KernelCtx ctx = context(s, y, r, weights);
+    ctx.state = st;
+    try {
+      s.kernel->forward(ctx);
+    } catch (const std::exception& e) {
+      r.error = e.what();
+    }
+    return r;
+  };
+  for (size_t h = 0; h < history.size(); ++h) {
+    const Step& step = history[h];
+    const Inputs& x = *step.in;
+    const std::string at = "call " + std::to_string(h) + " on a used state";
+    std::unique_ptr<KernelState> fresh(s.kernel->make_state(s.shape));
+    const Run want_h = run(s, x, *step.weights, fresh.get());
+    const OdeAdjointMemoryCounts before = ode_adjoint_memory_counts(*used);
+    const Run got_h = run(s, x, *step.weights, used.get());
+    expect_true(at + ": same error: " + got_h.error,
+                got_h.error == want_h.error);
+    expect_true(at + ": solution bits",
+                same_bits_all(got_h.value, want_h.value));
+    for (int k = 0; k < 4; ++k)
+      expect_true(at + ": adjoint bits of input " + std::to_string(k),
+                  same_bits_all(got_h.adj[(size_t)k], want_h.adj[(size_t)k]));
+    std::unique_ptr<KernelState> fresh_forward(s.kernel->make_state(s.shape));
+    const Run want_f = forward_only(x, fresh_forward.get());
+    const Run got_f = forward_only(x, used.get());
+    expect_true(at + ": same forward-only error: " + got_f.error,
+                got_f.error == want_f.error);
+    expect_true(at + ": forward-only solution bits",
+                same_bits_all(got_f.value, want_f.value));
+    const OdeAdjointMemoryCounts after = ode_adjoint_memory_counts(*used);
+    expect_eq(at + ": memory created", (double)(after.created - before.created),
+              (double)step.created);
+    expect_eq(at + ": memory reused", (double)(after.reused - before.reused),
+              (double)step.reused);
+  }
+  // Which calls fail, so that the history above runs the cases it names.
+  expect_true("an invalid call throws",
+              !forward_only(bad, nullptr).error.empty());
+  expect_true("an overflowing forward integration throws",
+              !forward_only(overflow, nullptr).error.empty());
+  expect_true("other inputs solve", forward_only(other, nullptr).error.empty());
+  expect_true("later inputs solve", forward_only(later, nullptr).error.empty());
   (void)spec;
 }
 

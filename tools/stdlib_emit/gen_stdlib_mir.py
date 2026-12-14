@@ -32,8 +32,19 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from gen_stdlib import REPO, probe_tool  # noqa: E402
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def probe_tool():
+    """The embedded stanc3's stanli-compile, or $STANLI_COMPILE."""
+    named = os.environ.get("STANLI_COMPILE")
+    if named:
+        return pathlib.Path(named)
+    out = subprocess.check_output(
+        ["bash", "-c", "source tools/stanc_embed/provenance.sh && stanc_embed_dir"],
+        cwd=REPO, text=True).strip()
+    return pathlib.Path(out) / "stanli-compile"
+
 
 STDLIB = REPO / "runtime" / "stdlib"
 OUT = STDLIB / "gen" / "stdlib_mir.inc"

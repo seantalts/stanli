@@ -493,16 +493,5 @@
    "fixtures/zero_size_kernels"
   ],
   "state": "solver_disagree"
- },
- {
-  "cause": "MirInterp interprets unpruned textbook .stanfunctions source independently of StanLIR kernels; propto constant offset differs across parameter-gated branches (udf_data_call_o1, udf_lp_branch_propto, udf_lp_inlined_propto) or only 1 finite evaluation point is accepted (udf_void_names, offset_multiplier_jacobian_nonpositive) while gradients agree",
-  "models": [
-   "fixtures/udf_data_call_o1",
-   "fixtures/udf_lp_branch_propto",
-   "fixtures/udf_lp_inlined_propto",
-   "fixtures/udf_void_names",
-   "lit/transforms/offset_multiplier_jacobian_nonpositive"
-  ],
-  "state": "disagree"
  }
 ]

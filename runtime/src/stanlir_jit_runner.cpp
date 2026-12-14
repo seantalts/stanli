@@ -491,6 +491,9 @@ struct JitRunner::Impl {
   uint32_t wasm_wa_fn = kNone;
   uint32_t wasm_plain_fn = kNone;
   bool wasm_simd128 = false;
+  // The child module's state once it is known (1 ready, -1 failed), so
+  // that a run after the first does not ask JavaScript again.
+  mutable std::atomic<int32_t> wasm_ready{0};
   mutable std::atomic<bool> wasm_broken{false};
 
   ~Impl() {
@@ -775,7 +778,15 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
 #elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
   if (I.fallback.empty() && I.wasm_handle >= 0 &&
       !I.wasm_broken.load(std::memory_order_acquire)) {
-    const int32_t st = stanli_wasm_jit_state(I.wasm_handle);
+    int32_t st = I.wasm_ready.load(std::memory_order_acquire);
+    if (st == 0) {
+      st = stanli_wasm_jit_state(I.wasm_handle);
+      if (st > 0) {
+        I.wasm_ready.store(1, std::memory_order_release);
+      } else if (st < 0) {
+        I.wasm_ready.store(-1, std::memory_order_release);
+      }
+    }
     if (st < 0) {
       if (!I.wasm_broken.exchange(true, std::memory_order_acq_rel) && I.stats)
         emit_diagnostic("stanli_jit: " + I.label +
@@ -815,6 +826,10 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
         sync_frame_to_wasm_ctx(frame, scratch.data(), &ctx);
         const int32_t ctx_ptr =
             static_cast<int32_t>(reinterpret_cast<uintptr_t>(&ctx));
+        // Every call into the child module goes through JavaScript, whose
+        // try/catch turns a WebAssembly trap into rc = -1. A direct call
+        // through the function table would let the trap unwind through the
+        // C++ frames above (WebAssembly code cannot catch a trap).
         int32_t rc = 0;
         if (which == 0 || which == 2 || which == 4) {
           rc = stanli_wasm_jit_run_f64(I.wasm_handle, which, ctx_ptr);

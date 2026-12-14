@@ -1,8 +1,9 @@
 // Shared backward and scratch machinery for the density and CDF
 // kernel shards.
 //
-// Elementary continuous densities and CDFs live in runtime/stdlib/
-// (stdlib_densities*.cpp). The remaining Stan Math-backed special-function
+// Elementary continuous densities and CDFs are Stan functions in
+// runtime/stdlib, inlined as StanLIR. The remaining Stan Math-backed
+// special-function
 // and discrete CDFs live in densities_cdf_a.cpp (2 instantiations per CDF:
 // all-scalar fast path and all-vector broadcast path).
 //

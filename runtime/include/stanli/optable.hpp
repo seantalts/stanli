@@ -229,11 +229,9 @@ namespace stanli {
 //
 // The trailing integer field is a legacy tier tag kept for macro arity
 // compatibility; all entries below are implemented by runtime/stdlib/.
-// The densities whose kernel comes from the Stan standard library
-// (runtime/stdlib, kernels/stdlib_densities*.cpp) rather than from an
-// instantiation of Stan Math. They keep every other property of the list.
-// Split across two TUs (_A and _B) so Clang ASan/UBSan builds stay fast and
-// within 16 GB CI runner memory.
+// They have no kernel: pass_inline_stdlib_densities lowers every call of
+// one to StanLIR (kernels/densities.cpp registers a placeholder). They keep
+// every other property of the list.
 #define STANLI_STDLIB_DENSITY_LIST_A(X)                                  \
   X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)                             \
   X(OP_NORMAL_LPDF, normal_lpdf, 3, 3)                                   \
@@ -269,8 +267,8 @@ namespace stanli {
   STANLI_STDLIB_DENSITY_LIST_A(X)     \
   STANLI_STDLIB_DENSITY_LIST_B(X)
 
-// Discrete densities (LPMFs) whose kernel comes from the Stan standard library
-// (runtime/stdlib, kernels/stdlib_densities_lpmf.cpp). Each entry carries
+// Discrete densities (LPMFs) that the Stan standard library defines
+// (runtime/stdlib), with no kernel, as above. Each entry carries
 // (opcode, fn, n_int, n_real, tier): n_int leading integer arguments ride in
 // idata (flat for 1-int, IntGroups for 2-int) and n_real real arguments ride
 // in ctx.in[0..n_real-1].
@@ -369,8 +367,8 @@ namespace stanli {
   X(OP_STUDENT_T_LCCDF, student_t_lccdf, 4)                         \
   X(OP_STUDENT_T_LCDF, student_t_lcdf, 4)
 
-// Elementary CDF/LCDF/LCCDFs whose kernel comes from the Stan standard library
-// (runtime/stdlib/*_{cdf,lcdf,lccdf}.stan, kernels/stdlib_densities_cdf_*.cpp).
+// Elementary CDF/LCDF/LCCDFs that the Stan standard library defines
+// (runtime/stdlib/scalar), with no kernel, as above.
 #define STANLI_STDLIB_CDF_LIST_A(X)                   \
   X(OP_STD_NORMAL_CDF, std_normal_cdf, 1)             \
   X(OP_STD_NORMAL_LCDF, std_normal_lcdf, 1)           \

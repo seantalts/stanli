@@ -75,10 +75,53 @@ bool cpu_has_native_round() noexcept {
 #endif
 }
 
+// A map from ValueId to T that reads `def` for a value that it does not
+// hold. The planner keeps its per-value facts here, not in vectors sized to
+// the module, so that planning one loop body costs time in the size of the
+// body. A function with thousands of inlined block loops would otherwise
+// clear arrays the size of the module once per loop.
+template <class T>
+class ValMap {
+ public:
+  explicit ValMap(T def = T{}) : def_(std::move(def)) {}
+  T& operator[](uint32_t v) { return map_.try_emplace(v, def_).first->second; }
+  const T& operator[](uint32_t v) const {
+    const auto it = map_.find(v);
+    return it == map_.end() ? def_ : it->second;
+  }
+  void clear() { map_.clear(); }
+
+ private:
+  T def_;
+  std::unordered_map<uint32_t, T> map_;
+};
+
 }  // namespace
 
+FnConsts collect_fn_consts(const Module& m, const Function& fn) {
+  FnConsts c;
+  if (fn.body.v >= m.regions.size()) return c;
+  for (OpId oi : m.region(fn.body).ops) {
+    const Op x = m.op(oi);
+    if (x.kind == OpKind::Const && x.n_out == 1)
+      c.top_level.insert(m.out(x, 0).v);
+  }
+  std::vector<RegionId> stack{fn.body};
+  while (!stack.empty()) {
+    const RegionId r = stack.back();
+    stack.pop_back();
+    for (OpId oi : m.region(r).ops) {
+      const Op x = m.op(oi);
+      if (x.kind == OpKind::Const && x.n_out == 1 && x.aux < m.pool.size())
+        c.vals[m.out(x, 0).v] = m.pool[x.aux];
+      for (int k = 0; k < x.n_regions; ++k) stack.push_back(x.region_id(k));
+    }
+  }
+  return c;
+}
+
 bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
-                     BlockLoopPlan* out) {
+                     BlockLoopPlan* out, const FnConsts* consts) {
   constexpr int64_t kNo = std::numeric_limits<int64_t>::min();
   if (body_reg >= m.regions.size()) return false;
   const Region& body = m.regions[body_reg];
@@ -129,12 +172,11 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   };
 
   BlockLoopPlan plan;
-  const size_t n_types = m.types.size();
-  std::vector<uint8_t> body_vals(n_types, 0);
-  std::vector<uint8_t> defined(n_types, 0);
-  std::vector<int64_t> aff(n_types, kNo);
-  std::vector<uint8_t> aff_wrapped(n_types, 0);
-  std::vector<int64_t> cint(n_types, kNo);
+  ValMap<uint8_t> body_vals(0);
+  ValMap<uint8_t> defined(0);
+  ValMap<int64_t> aff(kNo);
+  ValMap<uint8_t> aff_wrapped(0);
+  ValMap<int64_t> cint(kNo);
   std::vector<int64_t> cells;
 
   const auto is_cell = [&](int64_t off) {
@@ -625,13 +667,14 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
                 bop != BinaryOp::Mul && bop != BinaryOp::Div &&
                 !binary_lane_call_ok(bop))
               return false;
-            if (binary_lane_call_ok(bop))
+            const bool act_a = ((x.aux >> 16) & 1u) != 0;
+            const bool act_b = ((x.aux >> 17) & 1u) != 0;
+            if (binary_lane_call_ok(bop) &&
+                !(bop == BinaryOp::MultiplyLog && !act_a))
               plan.flags |= BlockLoopPlan::kHasBlockCallout;
             if (!lens(x, 2, 4)) return false;
             for (int k = 2; k < 6; ++k)
               if (m.in(x, k) == iv_val) iv_used_non_affine = true;
-            const bool act_a = ((x.aux >> 16) & 1u) != 0;
-            const bool act_b = ((x.aux >> 17) & 1u) != 0;
             if (act_a && act_b &&
                 (bop == BinaryOp::Div || binary_lane_call_ok(bop))) {
               const int64_t ca = adj_offset(m.in(x, 0));
@@ -693,7 +736,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
 
   if (out) {
     *out = std::move(plan);
-    plan_arm_skips(m, fn, body_reg, out);
+    plan_arm_skips(m, fn, body_reg, out, consts);
   }
   return true;
 }
@@ -966,10 +1009,8 @@ ArmFact arm_join(const ArmFact& a, const ArmFact& b) {
 class ArmAnalysis {
  public:
   ArmAnalysis(const Module& m, const Function& fn, const Region& body,
-              const BlockLoopPlan& plan)
-      : m_(m), fn_(fn), body_(body), plan_(plan) {
-    const size_t n_types = m.types.size();
-    def_pos_.assign(n_types, -1);
+              const BlockLoopPlan& plan, const FnConsts& consts)
+      : m_(m), fn_(fn), body_(body), plan_(plan), consts_(consts) {
     for (size_t i = 0; i < body.ops.size(); ++i) {
       const Op x = m.op(body.ops[i]);
       for (int k = 0; k < x.n_out; ++k) def_pos_[m.out(x, k).v] = (int64_t)i;
@@ -981,24 +1022,17 @@ class ArmAnalysis {
               def_pos_[m.out(y, k).v] = (int64_t)i;
           }
     }
-    is_const_.assign(n_types, 0);
-    const_val_.assign(n_types, 0.0);
-    std::vector<RegionId> stack{fn.body};
-    while (!stack.empty()) {
-      const RegionId r = stack.back();
-      stack.pop_back();
-      for (OpId oi : m.region(r).ops) {
-        const Op x = m.op(oi);
-        if (x.kind == OpKind::Const && x.n_out == 1 && x.aux < m.pool.size()) {
-          is_const_[m.out(x, 0).v] = 1;
-          const_val_[m.out(x, 0).v] = m.pool[x.aux];
-        }
-        for (int k = 0; k < x.n_regions; ++k) stack.push_back(x.region_id(k));
-      }
-    }
   }
 
   int64_t def_pos(ValueId v) const { return def_pos_[v.v]; }
+  const double* const_of(ValueId v) const {
+    const auto it = consts_.vals.find(v.v);
+    return it == consts_.vals.end() ? nullptr : &it->second;
+  }
+  bool is_inf_const(ValueId v) const {
+    const double* c = const_of(v);
+    return c && std::isinf(*c);
+  }
 
   // The body-local cell (an index into plan.cell_tiles) of v's adjoint, or
   // -1 for a shadow.
@@ -1049,7 +1083,7 @@ class ArmAnalysis {
 
   // Facts about every body value while `cond` is `pol` on every lane.
   void compute_facts(ValueId cond, bool pol) {
-    facts_.assign(m_.types.size(), ArmFact{});
+    facts_.clear();
     for (OpId oi : body_.ops) {
       const Op x = m_.op(oi);
       if (x.n_out != 1) continue;
@@ -1091,7 +1125,7 @@ class ArmAnalysis {
   ArmFact fact(ValueId v) const {
     if (def_pos_[v.v] >= 0) return facts_[v.v];
     if (v == body_.args[0]) return arm_fact(ArmFact::kFinite);
-    if (is_const_[v.v]) return arm_fact(ArmFact::kExact, const_val_[v.v]);
+    if (const double* c = const_of(v)) return arm_fact(ArmFact::kExact, *c);
     ArmFact r = arm_fact(ArmFact::kFinite);
     r.finite.push_back(v.v);
     return r;
@@ -1158,7 +1192,7 @@ class ArmAnalysis {
       res.live.assign(n, 0);
       res.fill_mask.assign(n, 0);
       res.fill.assign(n, {0.0, 0.0, 0.0});
-      std::vector<uint8_t> need(m_.types.size(), 0);
+      ValMap<uint8_t> need(0);
       for (size_t i = n; i-- > 0;) {
         const Op x = m_.op(body_.ops[i]);
         bool live = false;
@@ -1267,10 +1301,9 @@ class ArmAnalysis {
   const Function& fn_;
   const Region& body_;
   const BlockLoopPlan& plan_;
-  std::vector<int64_t> def_pos_;
-  std::vector<uint8_t> is_const_;
-  std::vector<double> const_val_;
-  std::vector<ArmFact> facts_;
+  const FnConsts& consts_;
+  ValMap<int64_t> def_pos_{-1};
+  ValMap<ArmFact> facts_;
 };
 
 }  // namespace
@@ -1285,11 +1318,13 @@ class ArmAnalysis {
 // run. Only ops after c's definition are listed, so an engine knows c when
 // it reaches them.
 void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
-                    BlockLoopPlan* plan) {
+                    BlockLoopPlan* plan, const FnConsts* consts) {
   plan->arm_guards.clear();
   plan->arm_skips.clear();
   const Region& body = m.regions[body_reg];
-  ArmAnalysis an(m, fn, body, *plan);
+  std::optional<FnConsts> own;
+  if (!consts) consts = &own.emplace(collect_fn_consts(m, fn));
+  ArmAnalysis an(m, fn, body, *plan, *consts);
 
   std::vector<ValueId> conds;
   for (OpId oi : body.ops) {
@@ -1302,7 +1337,7 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
       c = m.in(x, 1);
     else
       continue;
-    if (an.def_pos(c) < 0) continue;  // loop-invariant
+    if (c == body.args[0]) continue;
     if (std::find(conds.begin(), conds.end(), c) == conds.end())
       conds.push_back(c);
   }
@@ -1314,7 +1349,18 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
   };
   std::vector<Cand> cands;
   for (ValueId c : conds) {
-    const size_t after = (size_t)an.def_pos(c) + 1;
+    const int64_t dp = an.def_pos(c);
+    // Skip `is_inf(x)` conditions (`Cmp::Eq` against +-inf): the `when_true`
+    // arm ("all 64 lanes are +-inf") never fires on finite data, so scanning
+    // 64 lanes per block is pure overhead.
+    if (dp >= 0) {
+      const Op def = m.op(body.ops[(size_t)dp]);
+      if (def.kind == OpKind::Cmp && (CmpOp)def.sub == CmpOp::Eq &&
+          def.n_in == 2 &&
+          (an.is_inf_const(m.in(def, 0)) || an.is_inf_const(m.in(def, 1))))
+        continue;
+    }
+    const size_t after = dp < 0 ? 0 : (size_t)dp + 1;
     for (bool pol : {false, true}) {
       an.compute_facts(c, pol);
       const ArmAnalysis::Result r = an.liveness(c, pol);
@@ -1352,7 +1398,7 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
       plan->arm_skips.push_back(s);
     }
   }
-  std::vector<uint32_t> pos(m.num_ops(), 0);
+  ValMap<uint32_t> pos(0);
   for (size_t i = 0; i < body.ops.size(); ++i) pos[body.ops[i].v] = (uint32_t)i;
   std::stable_sort(plan->arm_skips.begin(), plan->arm_skips.end(),
                    [&](const auto& a, const auto& b) {
@@ -1365,6 +1411,7 @@ std::vector<BlockLoopPlanEntry> plan_module_block_loops(const Module& m) {
   for (uint32_t fi = 0; fi < (uint32_t)m.functions.size(); ++fi) {
     const Function& fn = m.functions[fi];
     if (fn.body.v >= m.regions.size()) continue;
+    std::optional<FnConsts> consts;
     std::vector<RegionId> stack{fn.body};
     while (!stack.empty()) {
       const RegionId r = stack.back();
@@ -1374,8 +1421,9 @@ std::vector<BlockLoopPlanEntry> plan_module_block_loops(const Module& m) {
         if (op.kind == OpKind::For && (op.law & kForBlock) &&
             !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
             op.n_regions == 1) {
+          if (!consts) consts = collect_fn_consts(m, fn);
           BlockLoopPlan plan;
-          if (plan_block_loop(m, fn, op.first_region, &plan)) {
+          if (plan_block_loop(m, fn, op.first_region, &plan, &*consts)) {
             entries.push_back({fi, oi.v, std::move(plan)});
           }
         }

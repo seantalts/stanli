@@ -7,6 +7,7 @@
 // produces: one input with the parameter slots in slot order, every op a
 // CallKernel bound with bind_kernel_site, data slots as constants, the
 // result slot added to the target, and every op output as a program output.
+// A stdlib density's call is then inlined, as in every compiled model.
 // OpListRunner runs it with the shipped Executor, so a test exercises the
 // same kernel binding, AD and runner as a compiled model.
 #ifndef STANLI_TESTS_OPLIST_HPP
@@ -17,6 +18,7 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
 
 #include <algorithm>
@@ -285,6 +287,9 @@ inline ModelProgram lower_oplist(const OpList& g,
     outs.push_back(ir::LiveOut{"s" + std::to_string(s), len, false});
   }
   b.set_results(results);
+  // A stdlib density has no kernel: its calls become StanLIR here, as every
+  // compiled model's do.
+  ir::pass_inline_stdlib_densities(*m, fn, ir::PassOptions{});
   auto p = ir::make_program(m, fn, gradient, false);
   p->kind = ir::ProgramKind::Function;
   if (n_par > 0) p->ins = {ir::LiveIn{"params", n_par, true, true}};

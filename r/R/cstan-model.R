@@ -28,8 +28,8 @@ cstan_model <- function(model_code, include_paths = NULL) {
   if (!is.character(model_code) || length(model_code) != 1L ||
       is.na(model_code) || !nzchar(trimws(model_code)))
     stop("model_code must be a single nonempty string of Stan source", call. = FALSE)
-  paths <- if (!is.null(include_paths) || grepl("#include", model_code, fixed = TRUE))
-    stan_include_paths(include_paths) else NULL
+  paths <- resolve_include_paths(model_code, include_paths)
+  if (!length(paths)) paths <- NULL
   cache <- new.env(parent = emptyenv())
   cache$code <- model_code
   cache$paths <- paths

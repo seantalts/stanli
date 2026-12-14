@@ -218,6 +218,7 @@ bs  = model.bridgestan_model()
 lib, text = stanli.runtime_path(), model.bridgestan_data()
 fn  = stanli.Function("name", stan_file="functions.stan")
 mir = stanli.stan_to_mir(src, include_paths=None)
+model.close()        # free the native model now; with Model(...) as m: does it too
 ```
 
 `inits` are on the unconstrained scale (one vector for all chains, or one row
@@ -234,6 +235,16 @@ use `init_radius=0` for CmdStan's `init=0`.
   `num_paths=1`.
 - **Standalone generated quantities:** Not yet available over an earlier
   fit's draws.
+- **fork():** If the process forks while a thread is in a call on a Model,
+  native calls on that Model in the child raise `RuntimeError`; build a new
+  Model there. A child that forks from inside a callback, such as progress
+  output, must leave with `os._exit()` or `exec()`. A Model that no thread
+  was using keeps working in the child on Linux. Other platforms, macOS among
+  them, do not promise that native code works after fork(), so there build
+  Models after `exec()`, for example with the `"spawn"` start method of
+  `multiprocessing`. The child does not reset the native runtime's own
+  locks, so a fork while another thread compiles Stan source or writes a
+  native diagnostic can leave a call in the child waiting forever.
 - **Jacobian toggle:** The first `optimize(jacobian=False)` call compiles a
   second log-density program without Jacobian terms.
 

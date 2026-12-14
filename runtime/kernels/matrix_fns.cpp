@@ -18,6 +18,8 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stdlib_mir.hpp>
 
+#include "std_normal_lcdf.hpp"
+
 #include <stan/math.hpp>
 #include <stanli/adjoint_rules.hpp>
 
@@ -2871,9 +2873,8 @@ void oprobit_fwd(KernelCtx& ctx) {
   }
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
   const bool scalar_y = layout.n_outcomes == 1;
-  // The cumulative probabilities come from the std_normal_lcdf kernel,
-  // one call per chunk of elements: a call per probability cost 0.08 us
-  // of 1.6 per gradient on tests/brms/s2_cumulative_probit (N = 40).
+  // The cumulative probabilities, a chunk of elements at a time, from
+  // std_normal_lcdf.hpp (Stan Math's value and dncdf derivative).
   constexpr int64_t kChunk = 64;
   double xs[2 * kChunk], vs[2 * kChunk], ds[2 * kChunk];
   double value = 0;
@@ -2892,7 +2893,8 @@ void oprobit_fwd(KernelCtx& ctx) {
         xs[m++] = cut[outcome - 2] - location;
       }
     }
-    stdlib_std_normal_lcdf(xs, m, vs, need_grad ? ds : nullptr);
+    for (int64_t k = 0; k < m; ++k)
+      vs[k] = std_normal_lcdf_val_deriv(xs[k], need_grad ? ds + k : nullptr);
     m = 0;
     for (int64_t i = i0; i < i1; ++i) {
       double* state = need_grad ? (ctx.scratch + 4 * i) : nullptr;

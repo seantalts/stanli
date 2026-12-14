@@ -26,7 +26,6 @@
 // names are part of the dump format: keep them stable.
 #include <stanli/parfor_loop.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
-#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
@@ -42,9 +41,7 @@ namespace {
 class ModelPipeline {
  public:
   ModelPipeline(Module& m, uint32_t fn, const ModelPasses& passes)
-      : m_(m), fn_(fn), passes_(passes) {
-    opt_.cse_regroup = passes.cse_regroup;
-  }
+      : m_(m), fn_(fn), passes_(passes) {}
 
   void run(bool forward_only, bool outline_parfor) {
     stage("lower");
@@ -55,6 +52,8 @@ class ModelPipeline {
     if (forward_only) {
       run_stanlir_passes(m_, fn_, opt_);
       stage("stanlir_passes");
+      pass_inline_stdlib_densities(m_, fn_, opt_);
+      stage("inline_stdlib_densities");
       pass_fuse_run_dots(m_, fn_, false);
       stage("fuse_run_dots");
       return;
@@ -145,29 +144,16 @@ class ModelPipeline {
 
   // 4. Stdlib-Inline. Returns the number of densities inlined.
   int stdlib_inline() {
-    JitPolicy jit_pol;
-    jit_pol.apply_env();
-    // When the Cranelift JIT is unavailable at runtime (no-JIT builds, WASM,
-    // or processes that cannot map executable memory), keep vectorized
-    // (N > 1) stdlib densities as AOT-compiled C++ SIMD kernel calls rather
-    // than expanding them into interpreted kForBlock loops. The WASM JIT
-    // keeps them too: its block loops ran them slower than the SIMD128
-    // kernels (Node, 13-model suite: radon_pooled 25.3 -> 41.3 us,
-    // election88_full 254 -> 441 us). Under STANLI_DISABLE_JIT=1
-    // (JitMode::Off) in a JIT-compiled build, avoid probing executable
-    // memory (preserving a probe-free opt-out for seccomp) while keeping the
-    // same IR as JIT-on so check_jit_bits verifies exact interpreter-vs-JIT
-    // bit parity.
-#ifdef STANLI_HAS_JIT
-    opt_.inline_vec_stdlib = jit_pol.mode == JitMode::Off || jit_available();
-#else
-    opt_.inline_vec_stdlib = false;
-#endif
     const int n_inlined = pass_inline_stdlib_densities(m_, fn_, opt_);
     stage("inline_stdlib_densities");
     if (n_inlined == 0) return 0;
     if (hoist_and_spec()) stage("loop_data_hoist_and_spec_post_stdlib");
     pass_const_fold_and_licm(m_, fn_, opt_);
+    if (opt_.target_sums && m_.functions[fn_].role == FunctionRole::LogProb &&
+        pass_sink_target_add_twosum(m_, fn_) > 0) {
+      pass_dce_and_cleanup(m_, fn_);
+      stage("sink_target_add_twosum");
+    }
     pass_dce_and_cleanup(m_, fn_);
     stage("licm_post_stdlib_hoist");
     if (partition_data_selects()) {

@@ -205,10 +205,9 @@ y ~ normal(alpha[group], sigma);
   (`alpha[group]`) to be allocated beforehand.
 - **What stanli does instead:** Distribution inlining
   (`pass_inline_stdlib_densities`) expands distribution calls into StanLIR loops
-  before differentiation. Vectorized densities inline on native JIT-capable
-  builds (including under `STANLI_DISABLE_JIT=1`, which keeps the same IR for
-  bit-parity testing), while WebAssembly and no-JIT builds keep them as
-  AOT-compiled C++ SIMD kernels.
+  before differentiation. The scalar densities, CDFs and LPMFs in
+  `runtime/stdlib` inline this way on the interpreter, the native JIT and the
+  WebAssembly JIT; their generated C++ kernels are gone.
 - **Why it's still safe:** Domain checks preserve Stan's exact argument order;
   eligible vector densities run a fast check scan first and only replay checks
   in exact Stan argument order on a cold failure path

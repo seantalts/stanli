@@ -1014,7 +1014,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                 | bin::HYPOT
                 | bin::LOG_SUM_EXP
                 | bin::LOG_DIFF_EXP
-                | bin::MULTIPLY_LOG
                 | bin::LBETA
         );
         if n == 1
@@ -1040,6 +1039,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 bin::MUL => l.b.ins().fmul(x, z),
                 bin::DIV => l.b.ins().fdiv(x, z),
                 bin::POW => l.call_bin(fns::POW, x, z),
+                bin::MULTIPLY_LOG => l.emit_multiply_log(x, z),
                 bin::IADD | bin::ISUB | bin::IMUL => {
                     let p = l.b.ins().fcvt_to_sint_sat(I32, x);
                     let q = l.b.ins().fcvt_to_sint_sat(I32, z);
@@ -1081,6 +1081,47 @@ impl<'a, 'b> Lower<'a, 'b> {
             l.st(ym, i, r);
             Ok(())
         })
+    }
+
+    /// Exact inline `stan::math::multiply_log(a, b)`:
+    /// `if b == 0.0 && a == 0.0 { 0.0 } else { a * std::log(b) }`,
+    /// skipping the `libm::log` call when `a == 0.0` and `b` is zero or
+    /// positive finite (preserving the signed zero of `a * log(b)`).
+    pub(super) fn emit_multiply_log(&mut self, a: Value, b: Value) -> Value {
+        let zero = self.fconst(0.0);
+        let a_zero = self.b.ins().fcmp(FloatCC::Equal, a, zero);
+        let zero_blk = self.b.create_block();
+        let call_blk = self.b.create_block();
+        let done_blk = self.b.create_block();
+        self.b.append_block_param(done_blk, F64);
+        self.b.ins().brif(a_zero, zero_blk, &[], call_blk, &[]);
+
+        self.b.switch_to_block(zero_blk);
+        let b_zero = self.b.ins().fcmp(FloatCC::Equal, b, zero);
+        let b_pos = self.b.ins().fcmp(FloatCC::GreaterThan, b, zero);
+        let inf = self.fconst(f64::INFINITY);
+        let b_lt_inf = self.b.ins().fcmp(FloatCC::LessThan, b, inf);
+        let b_pos_fin = self.b.ins().band(b_pos, b_lt_inf);
+        let fast_ok = self.b.ins().bor(b_zero, b_pos_fin);
+        let fast_blk = self.b.create_block();
+        self.b.ins().brif(fast_ok, fast_blk, &[], call_blk, &[]);
+
+        self.b.switch_to_block(fast_blk);
+        let one = self.fconst(1.0);
+        let neg_one = self.fconst(-1.0);
+        let b_lt_one = self.b.ins().fcmp(FloatCC::LessThan, b, one);
+        let sign = self.b.ins().select(b_lt_one, neg_one, one);
+        let signed_z = self.b.ins().fmul(a, sign);
+        let res_z = self.b.ins().select(b_zero, zero, signed_z);
+        self.b.ins().jump(done_blk, &[res_z.into()]);
+
+        self.b.switch_to_block(call_blk);
+        let lb = self.call_un(fns::LOG, b);
+        let prod = self.b.ins().fmul(a, lb);
+        self.b.ins().jump(done_blk, &[prod.into()]);
+
+        self.b.switch_to_block(done_blk);
+        self.b.block_params(done_blk)[0]
     }
 
     /// A scalar integer op (IAdd to TripCount) on native integers: the

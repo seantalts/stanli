@@ -246,6 +246,21 @@ pub struct ShadowWrite {
     pub compensated: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct ArmGuard {
+    pub cond: u32,
+    pub when_true: bool,
+    pub finite: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArmSkip {
+    pub op_idx: u32,
+    pub guard: u32,
+    pub fill_mask: u8,
+    pub fill: [f64; 3],
+}
+
 /// Verified 64-lane SIMD plan for one forward `FOR_BLOCK` loop, computed in
 /// C++ (`plan_block_loop`) and carried in SLR1's trailing `PLN1` section.
 #[derive(Clone, Debug, Default)]
@@ -266,6 +281,8 @@ pub struct BlockSimdPlan {
     pub has_adj_index: bool,
     pub has_indirect_adj_index: bool,
     pub proven_indirect_adj_idx: HashSet<u32>,
+    pub arm_guards: Vec<ArmGuard>,
+    pub arm_skips: Vec<ArmSkip>,
     pub has_in_body_throw: bool,
     pub has_cast_to_i32: bool,
 }
@@ -980,6 +997,47 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
                 check_op(poi, "proven_indirect_adj_idx")?;
                 proven_indirect_adj_idx.insert(poi);
             }
+            let n_guards = r.count(9, "block plan arm_guards")?;
+            if n_guards > 16 {
+                return bad(format!("block plan has {n_guards} arm guards (max 16)"));
+            }
+            let mut arm_guards = Vec::with_capacity(n_guards);
+            for _ in 0..n_guards {
+                let cond = r.u32("block plan arm guard cond")?;
+                let when_true = r.u8("block plan arm guard when_true")? != 0;
+                let finite = r.u32s("block plan arm guard finite")?;
+                check_val(cond, "arm_guards")?;
+                for &fv in &finite {
+                    check_val(fv, "arm_guards.finite")?;
+                }
+                arm_guards.push(ArmGuard {
+                    cond,
+                    when_true,
+                    finite,
+                });
+            }
+            let n_skips = r.count(33, "block plan arm_skips")?;
+            let mut arm_skips = Vec::with_capacity(n_skips);
+            for _ in 0..n_skips {
+                let soi = r.u32("block plan arm skip op")?;
+                let guard = r.u32("block plan arm skip guard")?;
+                let fill_mask = r.u8("block plan arm skip fill_mask")?;
+                let fill = [
+                    r.f64("block plan arm skip fill0")?,
+                    r.f64("block plan arm skip fill1")?,
+                    r.f64("block plan arm skip fill2")?,
+                ];
+                check_op(soi, "arm_skips")?;
+                if (guard as usize) >= arm_guards.len() {
+                    return bad(format!("block plan arm skip guard {guard} out of range"));
+                }
+                arm_skips.push(ArmSkip {
+                    op_idx: soi,
+                    guard,
+                    fill_mask,
+                    fill,
+                });
+            }
             block_plans.insert(
                 (fn_idx, op_idx),
                 BlockSimdPlan {
@@ -999,6 +1057,8 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
                     has_adj_index: (flags & (1 << 4)) != 0,
                     has_indirect_adj_index: (flags & (1 << 5)) != 0,
                     proven_indirect_adj_idx,
+                    arm_guards,
+                    arm_skips,
                     has_in_body_throw: (flags & (1 << 6)) != 0,
                     has_cast_to_i32: (flags & (1 << 7)) != 0,
                 },

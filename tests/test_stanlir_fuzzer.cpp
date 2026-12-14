@@ -163,7 +163,6 @@ struct GeneratedCase {
   std::vector<double> smooth_lo;
   std::vector<double> smooth_hi;
   std::vector<uint8_t> param_active;
-  bool inline_all_vec_stdlib = false;
   bool use_joint_ad = false;
   // Relative tolerance for unopt vs opt agreement (tight by default).
   double opt_rtol = 1e-9;
@@ -250,11 +249,9 @@ struct FuzzStats {
 // ---------------------------------------------------------------------------
 // Optimization pipeline mirroring run_model_passes (stanlir_lower_mir.cpp)
 
-void run_full_optimization_pipeline(Module& m, uint32_t fn,
-                                    bool inline_all_vec_stdlib,
-                                    FuzzStats& stats, bool verbose) {
+void run_full_optimization_pipeline(Module& m, uint32_t fn, FuzzStats& stats,
+                                    bool verbose) {
   PassOptions opt;
-  opt.inline_all_vec_stdlib = inline_all_vec_stdlib;
   int64_t hoist_table_bytes = 0;
   int64_t hoist_eval_ops = 0;
 
@@ -900,7 +897,11 @@ std::vector<int32_t> pack_two_int_groups(const std::vector<int32_t>& n,
 GeneratedCase gen_stdlib_densities(Rng& rng, int /*max_ops*/) {
   GeneratedCase gc;
   gc.archetype = "stdlib_densities";
-  gc.inline_all_vec_stdlib = rng.coin(0.5);
+  // This draw chose between inlining only some vectorized families and all
+  // of them, which the pass no longer distinguishes. It stays so that seed
+  // 42 generates the same cases: the smoke coverage needs one of them to
+  // fire pass_partition_data_select_loops.
+  (void)rng.coin(0.5);
 
   Builder b(gc.m);
   gc.fn = b.begin_function(FunctionRole::LogProb);
@@ -1497,8 +1498,14 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
   }
   mark_unread_ops(gc.m, gc.fn, false);
   Module opt_mod = gc.m;
-  run_full_optimization_pipeline(opt_mod, gc.fn, gc.inline_all_vec_stdlib,
-                                 stats, cfg.verbose);
+  run_full_optimization_pipeline(opt_mod, gc.fn, stats, cfg.verbose);
+  // A stdlib density has no kernel, so the reference inlines its calls too,
+  // with every optimization off.
+  {
+    PassOptions none;
+    none.const_fold = none.licm = none.cse = none.dce = false;
+    pass_inline_stdlib_densities(gc.m, gc.fn, none);
+  }
   if (!verify_or_report(opt_mod, IrStage::High, "opt:post_passes", err)) {
     return fail_case(err, nullptr, &opt_mod);
   }

@@ -5,8 +5,11 @@
 #include <stanli/density_registry.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/block_math.hpp>
 #include <stanli/stanlir.hpp>
-#include "../runtime/kernels/stdlib_density.hpp"
+#include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_passes.hpp>
+#include <stanli/stdlib_mir.hpp>
 
 #include <stan/math.hpp>
 
@@ -51,65 +54,109 @@ struct Call {
   std::string error;
 };
 
-// The registered kernel of `opcode` over arguments `in`, with the variant's
-// activity mask, propto and elementwise bits, then its pullback with seed 1.
-// `values_only` runs the forward under an EvalState with values_only set
-// (CmdStan's log_prob<double>, the kernels' kGrad = false) and no pullback.
+// A call of the stdlib density `opcode` as a model runs it: a StanLIR
+// program whose active arguments are parameters and the others data,
+// with the integer arguments in idata (flat for one, IntGroups for two),
+// after pass_inline_stdlib_densities, reverse AD and the interpreter. With
+// the variant's activity mask, propto and elementwise bits; the gradient
+// takes seed 1 (on each element of an elementwise call). `values_only`
+// runs only the forward on doubles (CmdStan's log_prob<double>). `out_len`
+// is the length of an elementwise result. A density has no kernel, so this
+// is the only way to run one.
+inline Call run_density(uint16_t opcode, const std::vector<int32_t>& idata,
+                        const std::vector<std::vector<double>>& in,
+                        DensityMode mode, int64_t out_len,
+                        bool values_only = false) {
+  Call c;
+  std::vector<int64_t> lens;
+  for (const auto& v : in) lens.push_back((int64_t)v.size());
+  if (!mode.elementwise) out_len = 1;
+  // An elementwise call's values are the program's result, and its
+  // target is their sum.
+  const auto build = [&](std::vector<double>* params, ir::Module* m,
+                         uint32_t* fn) {
+    ir::Builder b(*m);
+    *fn = b.begin_function(ir::FunctionRole::LogProb);
+    std::vector<ir::ValueId> args;
+    for (size_t k = 0; k < in.size(); ++k) {
+      const ir::Type t =
+          lens[k] == 1 ? ir::Type::scalar() : ir::Type::vec((int32_t)lens[k]);
+      if (mode.is_active((int)k)) {
+        args.push_back(b.param(t, true, true));
+        params->insert(params->end(), in[k].begin(), in[k].end());
+      } else {
+        args.push_back(b.data(t, (int64_t)m->data_pool.size()));
+        m->data_pool.insert(m->data_pool.end(), in[k].begin(), in[k].end());
+      }
+    }
+    ir::KernelSite site;
+    if (!ir::bind_kernel_site(opcode, mode.byte(), lens, out_len,
+                              std::vector<int32_t>(idata), nullptr, &site))
+      return false;
+    site.adjoint_mask = mode.active;
+    const uint32_t sid = b.add_site(std::move(site));
+    const ir::Type out_t =
+        mode.elementwise ? ir::Type::vec((int32_t)out_len) : ir::Type::scalar();
+    const ir::ValueId lp = b.call_kernel(sid, args, {out_t})[0];
+    if (!mode.elementwise) {
+      b.target_add(lp);
+    } else {
+      b.target_add(b.reduce(ir::ReduceOp::Sum, lp));
+      b.set_results({lp});
+    }
+    return true;
+  };
+  const auto run = [&](bool grad, double* lp) {
+    ir::Module m;
+    uint32_t fn = 0;
+    std::vector<double> params;
+    if (!build(&params, &m, &fn)) throw std::logic_error("no site");
+    ir::pass_inline_stdlib_densities(m, fn, ir::PassOptions{});
+    const ir::AdResult ad = ir::build_reverse_ad(m, fn);
+    ir::lower_to_core(m);
+    ir::InterpRunner r(m, ad, fn);
+    if (!grad && !mode.elementwise) {
+      *lp = r.forward_double(params.data());
+      return std::vector<double>{};
+    }
+    *lp = r.forward(params.data());
+    if (mode.elementwise) {
+      c.elt.resize((size_t)out_len);
+      r.read_results(r.fwd_fn(), c.elt.data());
+    }
+    if (!grad) return std::vector<double>{};
+    std::vector<double> g(params.size(), 0.0);
+    r.backward(g.data());
+    return g;
+  };
+  try {
+    double lp = 0;
+    const std::vector<double> g = run(!values_only, &lp);
+    c.lp = mode.elementwise ? 0.0 : lp;
+    if (!mode.elementwise) c.elt = {lp};
+    if (values_only) return c;
+    c.grad.resize(in.size());
+    size_t at = 0;
+    for (size_t k = 0; k < in.size(); ++k) {
+      c.grad[k].assign(in[k].size(), 0.0);
+      if (!mode.is_active((int)k)) continue;
+      for (size_t i = 0; i < in[k].size(); ++i) c.grad[k][i] = g[at++];
+    }
+  } catch (const std::exception& e) {
+    c = Call{};
+    c.error = e.what();
+  }
+  return c;
+}
+
+// A density of real arguments (run_density); an elementwise call has the
+// length of its longest argument.
 inline Call run_kernel(uint16_t opcode,
                        const std::vector<std::vector<double>>& in,
                        DensityMode mode, bool values_only = false) {
-  Call c;
-  std::vector<int64_t> lens;
   int64_t N = 1;
-  for (const auto& v : in) {
-    lens.push_back((int64_t)v.size());
-    N = std::max<int64_t>(N, (int64_t)v.size());
-  }
-  ir::KernelSite site;
-  const int64_t out_len = mode.elementwise ? N : 1;
-  if (!ir::bind_kernel_site(opcode, mode.byte(), lens, out_len, {}, nullptr,
-                            &site)) {
-    c.error = "no kernel";
-    return c;
-  }
-  KernelCtx ctx;
-  ctx.n_in = (int)in.size();
-  for (size_t k = 0; k < in.size(); ++k)
-    ctx.in[k] = {const_cast<double*>(in[k].data()), lens[k]};
-  std::vector<double> out((size_t)out_len),
-      scratch((size_t)std::max<int64_t>(1, mode.elementwise
-                                               ? ((int64_t)in.size() + 1) * N
-                                               : site.scratch_len));
-  ctx.out = {out.data(), out_len};
-  ctx.variant = mode.byte();
-  ctx.scratch = scratch.data();
-  EvalState es;
-  es.values_only = values_only;
-  if (values_only) ctx.eval_state = &es;
-  try {
-    site.forward(ctx);
-  } catch (const std::exception& e) {
-    c.error = e.what();
-    return c;
-  }
-  if (values_only) {
-    c.lp = mode.elementwise ? 0.0 : out[0];
-    c.elt = out;
-    return c;
-  }
-  c.grad.resize(in.size());
-  for (size_t k = 0; k < in.size(); ++k) {
-    c.grad[k].assign(in[k].size(), 0.0);
-    ctx.in_adj[k] = {mode.is_active((int)k) ? c.grad[k].data() : nullptr,
-                     lens[k]};
-  }
-  std::vector<double> seeds((size_t)out_len, 1.0);
-  ctx.out_adj = 1.0;
-  ctx.out_adj_vec = {seeds.data(), out_len};
-  site.backward(ctx);
-  c.lp = mode.elementwise ? 0.0 : out[0];
-  c.elt = out;
-  return c;
+  for (const auto& v : in) N = std::max<int64_t>(N, (int64_t)v.size());
+  return run_density(opcode, {}, in, mode, N, values_only);
 }
 
 using In = std::vector<std::vector<double>>;
