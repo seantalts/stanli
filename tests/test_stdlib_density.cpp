@@ -615,6 +615,13 @@ bool ulp_near(double y, double t, double ulps) {
   return ulps_from(y, t) <= ulps;
 }
 
+// x, hidden from the compiler so that it calls libm for a reference value
+// rather than folding the call.
+double opaque(double x) {
+  volatile double v = x;
+  return v;
+}
+
 // exp_normal and log_normal round and convert with kRoundShift so that SSE2
 // can run them on two lanes at once; they must give the bits of the
 // std::rint and integer-cast forms that they replaced, ties included. And
@@ -720,8 +727,143 @@ void test_block_poly_bits() {
     if (i != 40)
       check(same(all[i], mixed[i]), "block_log1p_unchecked mixed block" + at);
   }
-  check(same(mixed[40], std::log1p(3.0)), "block_log1p_unchecked libm lane");
+#if STANLI_BLOCK_POLY
+  // The polynomial build sends a lane outside [0, 1] to libm; the Eigen
+  // build computes every lane with its packet log1p.
+  check(same(mixed[40], std::log1p(opaque(3.0))),
+        "block_log1p_unchecked libm lane");
+#endif
   check(same(all[5], -0.0) && same(all[9], 0.0), "block_log1p_unchecked zeros");
+}
+
+// Direct tests of the block wrappers block_log, block_exp,
+// block_log1p_unchecked, block_inv_logit and block_log1p_exp on partial and
+// full blocks (nb = 1, 3, 7, 17, 64) whose lanes mix ordinary values, signed
+// zeros, subnormals, and the values on both sides of each libm fallback
+// boundary. Each lane must be within `ulps` ULP of the reference; the lanes
+// past nb must not change. Where a wrapper computes each lane on its own
+// (always for block_inv_logit and block_log1p_exp; with STANLI_BLOCK_POLY for
+// the others, which use Eigen's packet functions otherwise), a lane must
+// also give the same bits in a mixed block as in a block of its own, and a
+// lane past the fallback boundary must give the fallback's exact bits.
+void test_block_wrappers() {
+  using namespace stanli::block_math;
+  using Fn = void (*)(const double*, double*, int) noexcept;
+  constexpr double kDenorm = std::numeric_limits<double>::denorm_min();
+  constexpr double kMinNorm = std::numeric_limits<double>::min();
+  constexpr double kMax = std::numeric_limits<double>::max();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const auto same = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof a) == 0;
+  };
+  const double above700 = std::nextafter(700.0, kInf);
+  const double below700 = std::nextafter(-700.0, -kInf);
+  struct Case {
+    const char* name;
+    Fn fn;
+    double (*ref)(double);
+    double ulps;
+    // Whether each lane is computed on its own, and whether x takes the
+    // exact fallback `ref` (nullptr: never).
+    bool lane_exact;
+    bool (*fallback)(double);
+    std::vector<double> vals;
+  };
+  const std::vector<Case> cases = {
+      {"block_exp",
+       block_exp,
+       [](double x) { return std::exp(opaque(x)); },
+       2,
+       STANLI_BLOCK_POLY != 0,
+       [](double x) { return !(std::fabs(x) <= 700.0); },
+       {-0.0, 0.0, kDenorm, -kDenorm, 0.5 * kMinNorm, 1.0, -1.0, 0.5, 700.0,
+        -700.0, above700, below700, 709.0, 710.0, -740.0, -1000.0, kInf, -kInf,
+        kNaN}},
+      {"block_log",
+       block_log,
+       [](double x) { return std::log(opaque(x)); },
+       1,
+       STANLI_BLOCK_POLY != 0,
+       [](double x) { return !(x >= kMinNorm && x <= kMax); },
+       {-0.0, 0.0, kDenorm, 1e-310, kMinNorm, std::nextafter(kMinNorm, 0.0),
+        0.5, 1.0, 2.0, 1e300, kMax, kInf, -1.0, -kDenorm, -kInf, kNaN}},
+      {"block_log1p_unchecked",
+       block_log1p_unchecked,
+       [](double x) { return std::log1p(opaque(x)); },
+       2,
+       STANLI_BLOCK_POLY != 0,
+       [](double x) { return !(x >= 0.0 && x <= 1.0); },
+       {-0.0, 0.0, kDenorm, -kDenorm, 1e-310, 1e-300, 0.25, 0.5, 1.0,
+        std::nextafter(1.0, 2.0), -0.5, -1.0, -2.0, 3.0, 1e10, kInf, kNaN}},
+      {"block_inv_logit",
+       block_inv_logit,
+       [](double x) { return stan::math::inv_logit(opaque(x)); },
+       4,
+       true,
+       [](double x) { return !(std::fabs(x) <= 700.0); },
+       {-0.0, 0.0, kDenorm, -kDenorm, 1.0, -1.0, 36.0, -36.0, 700.0, -700.0,
+        above700, below700, 710.0, -710.0, -745.0, -800.0, kInf, -kInf, kNaN}},
+      {"block_log1p_exp",
+       block_log1p_exp,
+       [](double x) { return stan::math::log1p_exp(opaque(x)); },
+       4,
+       true,
+       [](double x) { return !(std::fabs(x) <= 700.0); },
+       {-0.0, 0.0, kDenorm, -kDenorm, 1.0, -1.0, 36.0, -36.0, 700.0, -700.0,
+        above700, below700, 710.0, -710.0, -745.0, -800.0, kInf, -kInf, kNaN}},
+  };
+  constexpr double kSentinel = 12345.0;
+  for (const Case& c : cases) {
+    const int nv = static_cast<int>(c.vals.size());
+    for (int nb : {1, 3, 7, 17, 64}) {
+      // Each offset puts every value in a lane of some block of this size.
+      for (int first = 0; first < nv; first += nb) {
+        alignas(64) double in[64], out[64];
+        for (int i = 0; i < 64; ++i) {
+          in[i] = c.vals[(first + i) % nv];
+          out[i] = kSentinel;
+        }
+        c.fn(in, out, nb);
+        for (int i = 0; i < 64; ++i) {
+          char msg[192];
+          const double x = in[i];
+          if (i >= nb) {
+            std::snprintf(msg, sizeof msg, "%s nb=%d lane %d past the block",
+                          c.name, nb, i);
+            check(same(out[i], kSentinel), msg);
+            continue;
+          }
+          const double want = c.ref(x);
+          std::snprintf(msg, sizeof msg,
+                        "%s(%.17g) nb=%d lane %d: %.17g want %.17g", c.name, x,
+                        nb, i, out[i], want);
+          check(ulp_near(out[i], want, c.ulps), msg);
+          if (!c.lane_exact) continue;
+          alignas(64) double alone_in[1] = {x}, alone[1];
+          c.fn(alone_in, alone, 1);
+          check(same(out[i], alone[0]),
+                std::string(msg) + ": not the bits of a block of its own");
+          if (c.fallback(x))
+            check(same(out[i], want),
+                  std::string(msg) + ": not the exact fallback bits");
+        }
+      }
+    }
+  }
+  // Signed zeros, bit for bit.
+  {
+    alignas(64) double in[2] = {-0.0, 0.0}, out[2];
+    block_log1p_unchecked(in, out, 2);
+    check(same(out[0], -0.0) && same(out[1], 0.0),
+          "block_log1p_unchecked keeps the sign of zero");
+    block_exp(in, out, 2);
+    check(out[0] == 1.0 && out[1] == 1.0, "block_exp(+-0) is 1");
+    block_log(in, out, 2);
+    check(out[0] == -kInf && out[1] == -kInf, "block_log(+-0) is -inf");
+    block_inv_logit(in, out, 2);
+    check(out[0] == 0.5 && out[1] == 0.5, "block_inv_logit(+-0) is 0.5");
+  }
 }
 
 void test_packet_edges() {
@@ -2851,6 +2993,7 @@ int main() {
   test_codex_r2_regressions();
   test_packet_edges();
   test_block_poly_bits();
+  test_block_wrappers();
   test_lpmfs();
   test_cdfs();
   test_codex_batch3_regressions();

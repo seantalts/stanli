@@ -160,7 +160,11 @@ target_compile_options(stanmath INTERFACE -ffp-contract=off)
 # scalar ("control flow in loop"): the shipped SSE2 build ran
 # block_inv_logit and block_log1p_exp one lane at a time. No stanli code or
 # dependency reads the exception flags, the computed values do not change,
-# and clang already defaults to -fno-trapping-math.
+# and clang already defaults to -fno-trapping-math. This assumes the default
+# floating-point environment, in which every exception is masked: code that
+# unmasks an exception to trap on it could see traps from arms that the
+# source does not evaluate. The flag is an INTERFACE option of stanmath, so
+# every target that links stanmath compiles with it too.
 target_compile_options(stanmath INTERFACE -fno-trapping-math)
 
 # Clang can speculate every pow() in the recorder's piecewise CDF formulas,

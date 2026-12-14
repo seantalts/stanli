@@ -169,7 +169,11 @@ STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
 
 // Adding kRoundShift (1.5 * 2^52) to a double t with |t| < 2^51 rounds t to
 // the nearest integer k, ties to even, as std::rint does in the default
-// rounding mode. The sum's bits minus kRoundShift's bits are k as a
+// rounding mode. This assumes that default mode, IEEE 754 round to nearest
+// with ties to even, which C++ programs start in and WebAssembly always
+// uses. Under another mode (set with std::fesetround) the sum rounds t in
+// that mode, so |t - k| can exceed 1/2 and the error bounds of exp_normal
+// below do not hold. The sum's bits minus kRoundShift's bits are k as a
 // two's-complement integer, and subtracting kRoundShift gives k as a double
 // exactly. exp_normal and log_normal round and convert this way because SSE2
 // has no packed rint, and neither SSE2 nor AVX2 has a packed conversion

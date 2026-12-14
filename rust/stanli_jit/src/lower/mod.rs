@@ -1388,6 +1388,7 @@ fn build(
             light_base: 0,
             chunks,
             facts,
+            unchecked_gathers: Default::default(),
             local_slots: Default::default(),
             unrolled: Vec::new(),
             code_base,
@@ -1830,6 +1831,21 @@ fn table_reads(m: &Module, consts: &HashMap<u32, i64>) -> HashMap<u32, Range> {
         .into_iter()
         .filter_map(|(v, r)| r.map(|r| (v, r)))
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The SIMD block gathers lowered without index checks on this thread.
+    static UNCHECKED_SIMD_GATHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The gathers in the SIMD blocks of function `fi` of `m` that skip their
+/// index checks, at opt level 2, for tests.
+#[cfg(test)]
+pub(crate) fn unchecked_simd_gathers(m: &Module, fi: u32) -> usize {
+    UNCHECKED_SIMD_GATHERS.with(|n| n.set(0));
+    function_clif(m, fi, 2).unwrap();
+    UNCHECKED_SIMD_GATHERS.with(|n| n.get())
 }
 
 /// `SlotFacts::table_reads` of `m` by value, for tests.
@@ -2819,6 +2835,9 @@ struct Lower<'a, 'b> {
     /// The chunks of this function's regions (see `compile`).
     chunks: &'a Chunks,
     facts: &'a SlotFacts,
+    /// Within a SIMD block: the gathers that need no index checks (see
+    /// `unchecked_table_gathers`).
+    unchecked_gathers: HashSet<u32>,
     /// Loop bodies being unrolled (`lower_for_body`), outermost first, with
     /// the length of `scopes` at each.
     unrolled: Vec<(u32, usize)>,
