@@ -53,9 +53,9 @@ static_assert(!std::is_copy_constructible_v<CallbackRunner>);
 static_assert(!std::is_copy_assignable_v<CallbackRunner>);
 static_assert(!std::is_move_constructible_v<CallbackRunner>);
 static_assert(!std::is_move_assignable_v<CallbackRunner>);
-static_assert(!std::is_constructible_v<stanli::detail::CallbackVjpVari,
-                                       CallbackRunner&&, int64_t, int64_t,
-                                       int64_t>);
+static_assert(
+    !std::is_constructible_v<stanli::detail::CallbackVjpVari, CallbackRunner&&,
+                             int64_t, int64_t, int64_t>);
 static_assert(!std::is_constructible_v<stanli::detail::CallbackVjpVari,
                                        const CallbackRunner&&, int64_t, int64_t,
                                        int64_t>);
@@ -65,14 +65,14 @@ struct CanRunCallbackVar : std::false_type {};
 
 template <typename RunnerRef>
 struct CanRunCallbackVar<
-    RunnerRef,
-    std::void_t<decltype(stanli::run_callback<stan::math::var>(
-        std::declval<RunnerRef>(), 0.0,
-        static_cast<const stan::math::var*>(nullptr),
-        static_cast<const double*>(nullptr),
-        static_cast<const stan::math::var*>(nullptr),
-        static_cast<const double*>(nullptr),
-        static_cast<stan::math::var*>(nullptr)))>> : std::true_type {};
+    RunnerRef, std::void_t<decltype(stanli::run_callback<stan::math::var>(
+                   std::declval<RunnerRef>(), 0.0,
+                   static_cast<const stan::math::var*>(nullptr),
+                   static_cast<const double*>(nullptr),
+                   static_cast<const stan::math::var*>(nullptr),
+                   static_cast<const double*>(nullptr),
+                   static_cast<stan::math::var*>(nullptr)))>> : std::true_type {
+};
 
 static_assert(CanRunCallbackVar<CallbackRunner&>::value);
 static_assert(!CanRunCallbackVar<CallbackRunner&&>::value);
@@ -94,9 +94,8 @@ struct NonOwningFunctor {
   stan::math::var eval_scalar(double t, const stan::math::var& y,
                               const stan::math::var& theta) const {
     stan::math::var out = 0.0;
-    stanli::run_callback<stan::math::var>(*runner, t, &y,
-                                          static_cast<const double*>(nullptr),
-                                          &theta, x_r, &out);
+    stanli::run_callback<stan::math::var>(
+        *runner, t, &y, static_cast<const double*>(nullptr), &theta, x_r, &out);
     return out;
   }
 };
@@ -107,8 +106,8 @@ static_assert(std::is_trivially_destructible_v<NonOwningFunctor>);
 // the first call's forward pass during chain(). Also verify bind() and reset()
 // lifetime invariants.
 void test_temporary_functor_and_bind_invariants() {
-  CompiledModel cm = compile_model(
-      slurp("tests/fixtures/quadrature_region.mir"), DataMap{});
+  CompiledModel cm =
+      compile_model(slurp("tests/fixtures/quadrature_region.mir"), DataMap{});
   const stanli::QuadratureSpec* spec_a = nullptr;
   const stanli::QuadratureSpec* spec_b = nullptr;
   for (const stanli::ir::KernelSite* site :
@@ -278,10 +277,10 @@ void test_dae_lifetime_and_gradients() {
       double g[3] = {0.0, 0.0, 0.0};
       const double lp = ex.gradient(g);
       const double y = initial + 0.2 * rate;
-      expect_close("dae lp", lp,
-                   -0.5 * (gate * gate + initial * initial + rate * rate) +
-                       2.0 * y,
-                   1e-6);
+      expect_close(
+          "dae lp", lp,
+          -0.5 * (gate * gate + initial * initial + rate * rate) + 2.0 * y,
+          1e-6);
       expect_close("dae d/dgate", g[0], -gate, 1e-6);
       expect_close("dae d/dinitial", g[1], -initial + 2.0, 1e-6);
       expect_close("dae d/drate", g[2], -rate + 0.4, 1e-6);

@@ -529,9 +529,8 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
     const double b = ctx.in[1].data[0];
     Eigen::Matrix<double, Eigen::Dynamic, 1> theta(spec.parameter_count);
     for (int i = 0; i < spec.parameter_count; ++i) theta(i) = ctx.in[2].data[i];
-    ctx.out.data[0] =
-        integrate(spec, a, b, theta, ctx.n_in == 4 ? ctx.in[3].data : nullptr,
-                  &runner);
+    ctx.out.data[0] = integrate(
+        spec, a, b, theta, ctx.n_in == 4 ? ctx.in[3].data : nullptr, &runner);
     return;
   } else {
     if (spec.direct_adj_enabled &&
@@ -554,9 +553,8 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
     for (int i = 0; i < spec.parameter_count; ++i)
       theta(i) = T(ctx.in[2].data[i]);
 
-    auto integral =
-        integrate(spec, a, b, theta, ctx.n_in == 4 ? ctx.in[3].data : nullptr,
-                  &runner);
+    auto integral = integrate(
+        spec, a, b, theta, ctx.n_in == 4 ? ctx.in[3].data : nullptr, &runner);
     ctx.out.data[0] = stan::math::value_of(integral);
     const int64_t scratch_len = 2 + ctx.in[2].len;
     std::fill(ctx.scratch, ctx.scratch + scratch_len, 0.0);
