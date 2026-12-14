@@ -3269,6 +3269,17 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let dst_ptr = self.b.ins().stack_addr(PTR, val_slots[&y], 0);
                 let bm = self.vm(base);
                 let blen = self.len(base);
+                // An index read from a table of data indices that all lie in
+                // [0, blen) needs no check here (`SlotFacts::table_reads`).
+                // Every lane of a block is a real trip (the scalar epilogue
+                // runs the rest), and a failed read of the table branches to
+                // cold_replay before this op runs, so each lane holds a
+                // table entry.
+                let checked = !self
+                    .facts
+                    .table_reads
+                    .get(&idx)
+                    .is_some_and(|&(lo, hi)| lo >= 0 && hi < blen);
                 let blen_f = self.fconst(blen as f64);
                 let zero_f = self.fconst(0.0);
                 let (base_p, base_d) = self.addr(bm, Ix::C(0));
@@ -3283,6 +3294,13 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let mut vals = [zero_f; 2];
                     for (k, bo) in [boff, boff1].into_iter().enumerate() {
                         let raw = l.block_simd_load_scalar(idx, bo, plan, val_slots);
+                        if !checked {
+                            let ii = l.b.ins().fcvt_to_sint_sat(I64, raw);
+                            let byte_i = l.b.ins().ishl_imm_s(ii, 3);
+                            let ep = l.b.ins().iadd(base_addr, byte_i);
+                            vals[k] = l.b.ins().load(F64, mem().with_aligned(false), ep, 0);
+                            continue;
+                        }
                         let ge0 = l.b.ins().fcmp(FloatCC::GreaterThanOrEqual, raw, zero_f);
                         let lt_n = l.b.ins().fcmp(FloatCC::LessThan, raw, blen_f);
                         let ok_rng = l.b.ins().band(ge0, lt_n);

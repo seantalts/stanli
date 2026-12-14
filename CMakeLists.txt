@@ -154,6 +154,14 @@ endif()
 # between the kernels and the var-path references (measured: 2 ULP on
 # eight-schools d/dmu). Cost is well inside the performance budget.
 target_compile_options(stanmath INTERFACE -ffp-contract=off)
+# Let the compiler evaluate both arms of a floating-point select. Under
+# GCC's default -ftrapping-math, a comparison such as `x <= 700.0 ? a : b`
+# may raise an exception flag, so GCC keeps the branch and leaves the loop
+# scalar ("control flow in loop"): the shipped SSE2 build ran
+# block_inv_logit and block_log1p_exp one lane at a time. No stanli code or
+# dependency reads the exception flags, the computed values do not change,
+# and clang already defaults to -fno-trapping-math.
+target_compile_options(stanmath INTERFACE -fno-trapping-math)
 
 # Clang can speculate every pow() in the recorder's piecewise CDF formulas,
 # evaluating unused tail approximations on ordinary inputs. Preserve libm's

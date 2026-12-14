@@ -1616,6 +1616,12 @@ struct SlotFacts {
     /// Const values of any length that hold their pool elements wherever
     /// they are read, by the same rules as `sources`: value -> pool offset.
     consts: HashMap<u32, i64>,
+    /// Scalars that only Extracts from such Consts of integers write:
+    /// value -> the least and greatest element of those tables. Whatever
+    /// element an Extract reads, the value lies in that range, so an index
+    /// that is in range for every element needs no check where it is used
+    /// (see `table_reads`).
+    table_reads: HashMap<u32, Range>,
     /// Per op, the index of its own KernelCtx among the frame's contexts
     /// after the per-site ones: CallKernel and Rng ops count from 0 in op
     /// order, as the runtime lays them out (`IrFrame::ctxs`).
@@ -1763,6 +1769,77 @@ pub(crate) fn function_clif(m: &Module, fi: u32, level: u32) -> Result<String, F
     Ok(func.display().to_string())
 }
 
+/// `SlotFacts::table_reads`: the scalars whose every writer is an Extract
+/// from a Const of `consts` whose elements are all integers that a double
+/// holds exactly, with the least and greatest element over those writers.
+/// A value that any other op, region argument, function parameter or result
+/// writes is left out, so that every read of a value here sees an element of
+/// one of its tables. (The Fwd and FwdBwd functions of a model each read the
+/// same table into the same value.) Preparation stores a data index (`y[i]`,
+/// `g[i]`) this way.
+fn table_reads(m: &Module, consts: &HashMap<u32, i64>) -> HashMap<u32, Range> {
+    let mut table_range: HashMap<u32, Option<Range>> = HashMap::default();
+    // None marks a value with a writer of another kind.
+    let mut found: HashMap<u32, Option<Range>> = HashMap::default();
+    for r in &m.regions {
+        for &a in &r.args {
+            found.insert(a, None);
+        }
+    }
+    for f in &m.functions {
+        for &v in f.params.iter().chain(f.results.iter()) {
+            found.insert(v, None);
+        }
+    }
+    for o in &m.ops {
+        let read = if o.kind == op::EXTRACT && o.n_in == 2 && o.n_out == 1 {
+            let (base, y) = (m.input(o, 0), m.output(o, 0));
+            let range = consts.get(&base).and_then(|&at| {
+                *table_range.entry(base).or_insert_with(|| {
+                    let n = m.ty(base).len;
+                    let xs = m.pool.get(at as usize..(at + n) as usize)?;
+                    let ok = |x: f64| x == x.trunc() && x.abs() <= EXACT_F64_INT as f64;
+                    if n < 1 || !xs.iter().all(|&x| ok(x)) {
+                        return None;
+                    }
+                    let lo = xs.iter().fold(f64::INFINITY, |a, &x| a.min(x));
+                    let hi = xs.iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
+                    Some((lo as i64, hi as i64))
+                })
+            });
+            (m.ty(y).len == 1)
+                .then_some(range)
+                .flatten()
+                .map(|r| (y, r))
+        } else {
+            None
+        };
+        match read {
+            Some((y, r)) => {
+                let e = found.entry(y).or_insert(Some(r));
+                *e = e.map(|(lo, hi)| (lo.min(r.0), hi.max(r.1)));
+            }
+            None => {
+                for k in 0..o.n_out as usize {
+                    found.insert(m.output(o, k), None);
+                }
+            }
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(v, r)| r.map(|r| (v, r)))
+        .collect()
+}
+
+/// `SlotFacts::table_reads` of `m` by value, for tests.
+#[cfg(test)]
+pub(crate) fn table_read_ranges(m: &Module) -> Vec<(u32, Range)> {
+    let mut v: Vec<(u32, Range)> = slot_facts(m).table_reads.into_iter().collect();
+    v.sort();
+    v
+}
+
 /// The values that `sources` reads in place, for tests.
 #[cfg(test)]
 pub(crate) fn sourced_values(m: &Module) -> Vec<u32> {
@@ -1843,11 +1920,14 @@ fn slot_facts(m: &Module) -> SlotFacts {
         .into_iter()
         .filter_map(|(v, (sp, at))| (sp == Sp::Pool).then_some((v, at)))
         .collect();
+    let table_reads = table_reads(m, &consts);
+
     SlotFacts {
         escapes: w.escapes,
         in_slot,
         sources: sources(m),
         consts,
+        table_reads,
         op_ctx,
         n_op_ctxs,
     }

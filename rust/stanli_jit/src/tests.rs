@@ -8343,3 +8343,129 @@ fn large_stack_frame_probestack() {
         }
     }
 }
+
+/// A gather whose index an Extract reads from a Const table of integers (as
+/// preparation stores a data index such as `y[i]` or `g[i]`) runs without
+/// the index checks when every entry of the table is in range, in both the
+/// FOR_BLOCK and the scalar lowering, and keeps them otherwise: the results
+/// and errors are those of the same loop reading its indices from data.
+#[test]
+fn table_read_indices_skip_checks_only_when_every_entry_fits() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
+    let n_trips = 70usize;
+    let p_len = 40usize;
+    // from_table: the indices are a Const of `entries`; otherwise an Arg
+    // after p in the data.
+    let build = |entries: &[f64], from_table: bool, law: u8| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let p = b.arg(p_len as i32, 0);
+        let idx = if from_table {
+            b.konst_vec(entries)
+        } else {
+            b.arg(entries.len() as i32, p_len as u32)
+        };
+        let lo = b.konst(0.0);
+        let hi = b.konst((n_trips - 1) as f64);
+        let mut k_v = 0u32;
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let k = b.extract(idx, iv);
+            k_v = k;
+            let pi = b.extract(p, k);
+            let l = b.unary(un::LOG, pi);
+            b.target_add(l);
+            vec![]
+        });
+        let loop_oi = b.ops.len() - 1;
+        assert_eq!(b.ops[loop_oi].kind, op::FOR);
+        b.ops[loop_oi].law |= law;
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        (b, fwd, k_v, slr)
+    };
+    let fits: Vec<f64> = (0..n_trips).map(|k| ((k * 7) % p_len) as f64).collect();
+    let mut past = fits.clone();
+    past[65] = p_len as f64;
+    let mut half = fits.clone();
+    half[3] = 2.5;
+    // Every entry fits, but the loop reads past the end of the table: the
+    // failed read of the table must stop the loop before the unchecked
+    // gather uses its result.
+    let short = fits[..50].to_vec();
+    let p: Vec<f64> = (0..p_len).map(|i| 0.5 + 0.01 * i as f64).collect();
+    let table = callouts();
+    let conversions = |clif: &str| clif.matches("fcvt_from_sint").count();
+
+    for law in [FOR_BLOCK | FOR_CHUNK_REDUCE, 0] {
+        // Only a table whose every entry is in range drops the checks.
+        let mut counts = Vec::new();
+        for (entries, in_range) in [
+            (&fits, true),
+            (&past, false),
+            (&half, false),
+            (&short, false),
+        ] {
+            let (bt, ft, k, slr_t) = build(entries, true, law);
+            let (ba, _, _, slr_a) = build(entries, false, law);
+            let mt = crate::slr1::decode(&slr_t).unwrap();
+            let ma = crate::slr1::decode(&slr_a).unwrap();
+            let ranges = crate::lower::table_read_ranges(&mt);
+            let range_of = |v: u32| ranges.iter().find(|r| r.0 == v).map(|r| r.1);
+            let whole = entries.iter().all(|&x| x == x.trunc());
+            let want = whole.then(|| (0, entries.iter().fold(0.0f64, |a, &x| a.max(x)) as i64));
+            assert_eq!(range_of(k), want, "law={law}");
+            assert!(crate::lower::table_read_ranges(&ma).is_empty());
+            let ct = crate::lower::function_clif(&mt, ft, 2).unwrap();
+            counts.push(conversions(&ct));
+            for level in [0, 2] {
+                let jt = jit(&slr_t, level);
+                let ja = jit(&slr_a, level);
+                let mut tt = TestFrame::new(&bt, 0, p.clone(), &table);
+                let data = [p.clone(), entries.clone()].concat();
+                let mut ta = TestFrame::new(&ba, 0, data, &table);
+                let (rt, ra) = (tt.run(&jt, 0), ta.run(&ja, 0));
+                assert_eq!(rt, ra, "law={law} level={level}");
+                assert_eq!(rt == 0, in_range, "law={law} level={level}");
+                assert_eq!(
+                    tt.f.lp.to_bits(),
+                    ta.f.lp.to_bits(),
+                    "law={law} level={level}"
+                );
+                assert_eq!(tt.errors, ta.errors, "law={law} level={level}");
+            }
+        }
+        assert!(
+            counts[0] < counts[1],
+            "law={law}: the index checks stayed {counts:?}"
+        );
+        assert!(
+            counts[0] < counts[2],
+            "law={law}: the index checks stayed {counts:?}"
+        );
+    }
+
+    // Two Extracts from the table may write the value (the Fwd and FwdBwd
+    // functions of a model do); any other writer removes it.
+    for other in [false, true] {
+        let mut b = Builder::new();
+        let f0 = b.begin_function();
+        let t = b.konst_vec(&fits);
+        let i0 = b.konst(3.0);
+        let k = b.extract(t, i0);
+        b.target_add(k);
+        let f1 = b.begin_function();
+        if other {
+            b.emit(op::CONST, 0, 0, &[], &[k], 0, 0, 0);
+        } else {
+            b.emit(op::EXTRACT, 0, 0, &[t, i0], &[k], 0, 0, 0);
+        }
+        b.target_add(k);
+        b.entries[0] = f0;
+        b.entries[1] = f1;
+        let m = crate::slr1::decode(&b.serialize(&offsets())).unwrap();
+        let ranges = crate::lower::table_read_ranges(&m);
+        let got = ranges.iter().find(|r| r.0 == k).map(|r| r.1);
+        let want = (!other).then_some((0, (p_len - 1) as i64));
+        assert_eq!(got, want, "other={other}");
+    }
+}

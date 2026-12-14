@@ -615,6 +615,115 @@ bool ulp_near(double y, double t, double ulps) {
   return ulps_from(y, t) <= ulps;
 }
 
+// exp_normal and log_normal round and convert with kRoundShift so that SSE2
+// can run them on two lanes at once; they must give the bits of the
+// std::rint and integer-cast forms that they replaced, ties included. And
+// block_log1p_unchecked gives a lane in [0, 1] the same bits (log1p_unit's)
+// whether or not another lane of its block takes libm's log1p.
+void test_block_poly_bits() {
+  using namespace stanli::block_math;
+  const auto exp_rint = [](double x) {
+    constexpr double kInvLn2 = 1.44269504088896338700e+00;
+    constexpr double kLn2Hi = 6.93147180369123816490e-01;
+    constexpr double kLn2Lo = 1.90821492927058770002e-10;
+    const double k = std::rint(x * kInvLn2);
+    const double r = (x - k * kLn2Hi) - k * kLn2Lo;
+    const double r2 = r * r;
+    const double r4 = r2 * r2;
+    const double r8 = r4 * r4;
+    const double p01 = 1.0 + r;
+    const double p23 = madd(1.0 / 6.0, r, 0.5);
+    const double p45 = madd(1.0 / 120.0, r, 1.0 / 24.0);
+    const double p67 = madd(1.0 / 5040.0, r, 1.0 / 720.0);
+    const double p89 = madd(1.0 / 362880.0, r, 1.0 / 40320.0);
+    const double p1011 = madd(1.0 / 39916800.0, r, 1.0 / 3628800.0);
+    const double p1213 = madd(1.0 / 6227020800.0, r, 1.0 / 479001600.0);
+    const double q03 = madd(r2, p23, p01);
+    const double q47 = madd(r2, p67, p45);
+    const double q811 = madd(r2, p1011, p89);
+    const double p = madd(r8, madd(r4, p1213, q811), madd(r4, q47, q03));
+    const int64_t bits = (static_cast<int64_t>(k) + 1023) << 52;
+    double scale;
+    std::memcpy(&scale, &bits, sizeof scale);
+    return p * scale;
+  };
+  const auto log_cast = [](double x) {
+    constexpr double kLn2Hi = 6.93147180369123816490e-01;
+    constexpr double kLn2Lo = 1.90821492927058770002e-10;
+    constexpr double Lg1 = 6.666666666666735130e-01;
+    constexpr double Lg2 = 3.999999999940941908e-01;
+    constexpr double Lg3 = 2.857142874366239149e-01;
+    constexpr double Lg4 = 2.222219843214978396e-01;
+    constexpr double Lg5 = 1.818357216161805012e-01;
+    constexpr double Lg6 = 1.531383769920937332e-01;
+    constexpr double Lg7 = 1.479819860511658591e-01;
+    uint64_t ix;
+    std::memcpy(&ix, &x, sizeof ix);
+    const int64_t k =
+        static_cast<int64_t>((ix + 0x00095f619980c433ULL) >> 52) - 1023;
+    const uint64_t mbits = ix - (static_cast<uint64_t>(k) << 52);
+    double m;
+    std::memcpy(&m, &mbits, sizeof m);
+    const double f = m - 1.0;
+    const double s = f / (2.0 + f);
+    const double z = s * s;
+    const double w = z * z;
+    const double t1 = w * (Lg2 + w * (Lg4 + w * Lg6));
+    const double t2 = z * (Lg1 + w * (Lg3 + w * (Lg5 + w * Lg7)));
+    const double R = t2 + t1;
+    const double hfsq = 0.5 * f * f;
+    const double dk = static_cast<double>(k);
+    return dk * kLn2Hi - ((hfsq - (s * (hfsq + R) + dk * kLn2Lo)) - f);
+  };
+  const auto same = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof a) == 0;
+  };
+  // A fixed linear congruential sequence: the same inputs on every platform.
+  uint64_t state = 0x9e3779b97f4a7c15ULL;
+  const auto next = [&state]() {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<double>(state >> 11) * 0x1.0p-53;  // [0, 1)
+  };
+  int exp_bad = 0, log_bad = 0;
+  for (int t = 0; t < 200000; ++t) {
+    double x = (2.0 * next() - 1.0) * 700.0;
+    if (t % 4 == 0) {
+      // Near a tie of x / ln 2 at a half-integer.
+      const double h = std::floor(x * 1.4426950408889634) + 0.5;
+      x = h / 1.4426950408889634;
+      if (t % 8 == 0) x = std::nextafter(x, 0.0);
+    }
+    exp_bad += !same(exp_normal(x), exp_rint(x));
+    uint64_t b = (state >> 12) | (uint64_t(1 + (state % 2046)) << 52);
+    double y;
+    std::memcpy(&y, &b, sizeof y);  // a positive normal double
+    log_bad += !same(log_normal(y), log_cast(y));
+  }
+  check(exp_bad == 0, "exp_normal bits differ from std::rint's on " +
+                          std::to_string(exp_bad) + " inputs");
+  check(log_bad == 0, "log_normal bits differ from the cast's on " +
+                          std::to_string(log_bad) + " inputs");
+
+  alignas(64) double in[64], all[64], mixed[64];
+  for (int i = 0; i < 64; ++i) in[i] = next();
+  in[5] = -0.0;
+  in[9] = 0.0;
+  in[13] = 1.0;
+  block_log1p_unchecked(in, all, 64);
+  double out_of_range[64];
+  std::memcpy(out_of_range, in, sizeof in);
+  out_of_range[40] = 3.0;
+  block_log1p_unchecked(out_of_range, mixed, 64);
+  for (int i = 0; i < 64; ++i) {
+    const std::string at = " lane " + std::to_string(i);
+    check(ulp_near(all[i], std::log1p(in[i]), 1), "block_log1p_unchecked" + at);
+    if (i != 40)
+      check(same(all[i], mixed[i]), "block_log1p_unchecked mixed block" + at);
+  }
+  check(same(mixed[40], std::log1p(3.0)), "block_log1p_unchecked libm lane");
+  check(same(all[5], -0.0) && same(all[9], 0.0), "block_log1p_unchecked zeros");
+}
+
 void test_packet_edges() {
   // Direct unit tests for block_exp and block_log1m (block_math.hpp) across
   // partial and full block widths (nb = 1, 4, 7, kB) and IEEE edges, in ULP
@@ -2741,6 +2850,7 @@ int main() {
   test_codex_regressions();
   test_codex_r2_regressions();
   test_packet_edges();
+  test_block_poly_bits();
   test_lpmfs();
   test_cdfs();
   test_codex_batch3_regressions();
