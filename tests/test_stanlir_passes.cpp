@@ -3254,6 +3254,82 @@ void test_vectorize_rating_scale_loops() {
   }
 }
 
+// Trips lo..hi of a loop that reads row i + shift of a parameter laid out
+// as `rows` rows of w (an array of vectors), w elements at i * w + shift *
+// w, and adds categorical_logit of an outcome given that row: brms's
+// `target += categorical_logit_lpmf(Y[n] | mu[n])`.
+Prog strided_rows_program(int rows, int w, int lo, int hi, int shift) {
+  return build([&](Builder& b) {
+    const ValueId mu = b.param(Type::vec(rows * w));
+    std::vector<int32_t> ys;
+    for (int r = 0; r < rows; ++r) ys.push_back(1 + (r * 5) % w);
+    const ValueId yv = b.constant_ivec(ys);
+    KernelSite cat;
+    if (!bind_kernel_site(
+            OP_CATEGORICAL,
+            (uint8_t)(kCategoricalArgAutodiff | kCategoricalScalarOutcome |
+                      kCategoricalLogit),
+            {1, w}, 1, {}, nullptr, &cat))
+      throw std::runtime_error("no categorical kernel");
+    cat.adjoint_mask = 2;
+    const uint32_t s_cat = b.add_site(cat);
+    b.for_loop(
+        i32(b, lo), i32(b, hi), {},
+        [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId at =
+              b.binary(BinaryOp::IAdd, b.binary(BinaryOp::IMul, i, i32(b, w)),
+                       i32(b, shift * w));
+          const ValueId row = b.gather_run(mu, at, w);
+          const ValueId y = b.cast(CastOp::ToF64, b.extract(yv, {i}));
+          b.target_add(b.call_kernel(s_cat, {y, row}, {Type::scalar()})[0]);
+          return std::vector<ValueId>{};
+        });
+  });
+}
+
+// vectorize_loops takes the rows that the trips read at stride w from a
+// loop-invariant container as one run of it: the container itself when
+// the trips read all of it, else one Gather of the trips' rows. A trip
+// whose row would run past the end keeps the loop, which then throws as
+// before.
+void test_vectorize_strided_rows() {
+  const int rows = 9, w = 3;
+  std::vector<std::vector<double>> pts(2);
+  for (int k = 0; k < rows * w; ++k) {
+    pts[0].push_back(0.4 * std::sin(1.7 * k));
+    pts[1].push_back(1.3 * std::cos(0.9 * k) - 0.1);
+  }
+  const auto vectorized = [&](const Prog& before, Prog* out) {
+    *out = before;
+    PassOptions o = PassOptions{};
+    o.vectorize_for_interp = true;
+    return run_stanlir_passes(out->m, out->fn, o).loops_vectorized;
+  };
+  struct Case {
+    const char* name;
+    int lo, hi, shift, gathers;
+  };
+  for (const Case& c : {Case{"all rows", 0, rows - 1, 0, 0},
+                        Case{"later rows", 2, rows - 1, 0, 1},
+                        Case{"shifted rows", 0, rows - 3, 2, 1}}) {
+    const std::string tag = c.name;
+    const Prog before = strided_rows_program(rows, w, c.lo, c.hi, c.shift);
+    Prog p;
+    expect_count(tag + " vectorized", vectorized(before, &p), 1);
+    expect_count(tag + " no loop", count(p, OpKind::For), 0);
+    expect_count(tag + " rows call", count_categorical_rows(p), 1);
+    expect_count(tag + " gathers", count(p, OpKind::Gather), c.gathers);
+    // The rows call adds the rows' terms before the target does.
+    check_parity(tag, before, p, pts, 1e-13, true);
+  }
+  {
+    const Prog before = strided_rows_program(rows, w, 0, rows - 1, 1);
+    Prog p;
+    expect_count("past the end keeps loop", vectorized(before, &p), 0);
+    check_parity("past the end", before, p, pts);
+  }
+}
+
 // A trip that builds a fixed-width row element by element
 // and reduces it (ldaK's `gamma[k] = log(theta[doc[n], k]) + log(phi[k,
 // w[n]]); target += log_sum_exp(gamma)`) becomes rows: the trips' rows
@@ -15828,6 +15904,7 @@ int main() {
       {"vectorize_unroll_rejected", test_vectorize_unroll_rejected},
       {"vectorize_mixture_loops", test_vectorize_mixture_loops},
       {"vectorize_rating_scale_loops", test_vectorize_rating_scale_loops},
+      {"vectorize_strided_rows", test_vectorize_strided_rows},
       {"categorical_glm_rows", test_categorical_glm_rows},
       {"vectorize_attempt_leaves_nothing",
        test_vectorize_attempt_leaves_nothing},

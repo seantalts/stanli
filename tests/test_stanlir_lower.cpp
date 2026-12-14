@@ -1409,8 +1409,9 @@ void test_special_functions() {
   Island is = lower(s, ext, vals, outs);
   if (!lowered("special_functions", is)) return;
   const Module& m = *is.res.program->module;
-  expect_true("lgamma is a table row",
-              count_ops(m, OpKind::Unary, (int)UnaryOp::Table) > 0);
+  // Its table row's value and pullback are the native op's, bit for bit.
+  expect_true("lgamma is native",
+              count_ops(m, OpKind::Unary, (int)UnaryOp::Lgamma) > 0);
   expect_true("log1m is native",
               count_ops(m, OpKind::Unary, (int)UnaryOp::Log1m) > 0);
   expect_true("log_sum_exp",

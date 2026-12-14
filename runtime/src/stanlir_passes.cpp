@@ -10130,6 +10130,35 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
           vec[out0.v] = r;
           return 1;
         }
+        if (op.kind == OpKind::Gather && (op.law & kGatherRun) &&
+            op.n_in == 2 && !tiled) {
+          // Trip k's w elements of a loop-invariant container at stride w
+          // (an array of vectors read row by row): the trips' rows lie end
+          // to end in it, so they are one contiguous run, which the bounds
+          // below keep inside the container.
+          const ValueId base = m.in(op, 0);
+          const int64_t w = len(m, out0);
+          Affine a;
+          if (!outside(base) || !f64(m, base) || w < 2 || ot.rank != 1 ||
+              !affine_of(m, I, m.in(op, 1), &a) || a.iv != iv.v || a.coef != w)
+            return -1;
+          const int64_t start = w * (lo + static_off) + a.off;
+          if (start < 0 || start + tile_len * w > len(m, base)) return 0;
+          const Type rt = row_type(ot, w);
+          if (start == 0 && len(m, base) == tile_len * w &&
+              same_shape(m.type(base), rt)) {
+            rows[out0.v] = base;
+            return 1;
+          }
+          const double start_d = (double)start;
+          const auto sc = new_const(m, Type::scalar(Elem::I32), &start_d);
+          emitted.push_back(sc.first);
+          const ValueId g = add_value(m, rt);
+          emitted.push_back(add_op(m, OpKind::Gather, 0, {base, sc.second}, {g},
+                                   0, kGatherRun));
+          rows[out0.v] = g;
+          return 1;
+        }
         KernelSite rs;
         if (op.kind == OpKind::CallKernel &&
             (KernelCall)op.sub == KernelCall::Forward &&

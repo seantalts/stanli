@@ -8785,6 +8785,8 @@ Val Lowerer::call(const mir::Expr& e) {
           return elementwise_unary(UnaryOp::Erf, 0, a, false);
         case OP_ERFC:
           return elementwise_unary(UnaryOp::Erfc, 0, a, false);
+        case OP_LGAMMA:
+          return elementwise_unary(UnaryOp::Lgamma, 0, a, false);
         case OP_DIGAMMA:
           return elementwise_unary(UnaryOp::Digamma, 0, a, false);
         case OP_LOG1P_EXP:
