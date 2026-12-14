@@ -2058,7 +2058,267 @@ static void check_collapsed_legacy_cdfs() {
   }
 }
 
+// beta_lcdf and beta_lccdf take their partials from log_inc_beta_grad
+// (runtime/kernels/inc_beta_grad.hpp). Their values must stay Stan Math's
+// bit for bit, and the partials must meet the default tier against mpmath
+// values at 40 to 400 digits (|g - t| <= 20 * 2^-53 * the larger of the two
+// shape partials; the partial in y against 20 * 2^-53 * itself). The points
+// cover both sides of the series, the side-choice cases, the quadrature
+// (a = b = 1e12) and the inputs where an earlier version overflowed, lost
+// the offset in psi(b + a) - psi(b), returned an unconverged series, or took
+// 1 - I or 1/P, or scaled by a complement that Boost gave as 0
+// (notes/performance/2026-12-14-beta-lcdf-gradient.md). At 1 - 2^-40, Stan
+// Math's grad_reg_inc_beta stops at its 1e6-term limit.
+static void check_beta_log_cdf_partials() {
+  using namespace stanli;
+  constexpr double kNoY = std::numeric_limits<double>::quiet_NaN();
+  struct Case {
+    bool complement;
+    double y, alpha, beta, d_alpha, d_beta;
+    double d_y = kNoY;  // checked, with y a parameter, where given
+    // d_beta against 20 * 2^-53 * itself, as on the scale of log(beta)
+    // (beta d_beta), where it is not small next to d_alpha.
+    bool beta_relative = false;
+    // Where nonzero, each shape partial against rel_tol * itself instead.
+    double rel_tol = 0.0;
+  };
+  const Case cases[] = {
+      {false, 0.9, 2.8, 1.2, -8.206390602736292212e-2,
+       3.7101186130368407735e-1},
+      {false, 0.3, 2.8, 1.2, -1.1507256011798132072, 1.2935958730316084391},
+      {false, 0.9987217363043253, 591.4121969875139, 0.013241373826147172,
+       -2.3441748681770150853e-3, 7.6317367379001035133e+1},
+      {false, 0.0001, 0.05, 1.2, -8.9399670550401656643,
+       6.1581601233452429322e-2},
+      {false, 0.5, 0.001, 0.001, -5.0000082036806428614e+2,
+       5.0000082036806428614e+2},
+      {false, 1.0 - 0x1p-40, 3.0, 3.0, -5.8931450121092264251e-36,
+       2.0520096859872535165e-34},
+      {false, 0.9, 0.0279, 10.33, -5.7883276668771062628e-12,
+       3.5955941056023607103e-13},
+      {true, 0.3, 2.8, 1.2, 5.4813852643027487112e-2,
+       -6.1619358682281637503e-2},
+      {true, 0.9, 2.8, 1.2, 3.6060784012832100211e-1, -1.6303121852632704037},
+      {true, 0.5, 0.001, 0.001, 5.0000082036806428614e+2,
+       -5.0000082036806428614e+2},
+      {true, 0.01, 0.3, 80.0, 3.8257340196880807647, -1.5506782293538711423e-2},
+      // (A + k)^2 overflowed in the series and gave NaN.
+      {false, 1e-155, 1.0, 1e155, -0.68298634588784423784,
+       5.8197670686932641293e-156, kNoY, true},
+      {true, 1e-155, 1.0, 1e155, 1.1735630272247269478,
+       -1.0000000000000000143e-155, kNoY, true},
+      // x y underflowed in the digamma difference; ibetac gives 0 here.
+      // (The CCDF's value is -inf here, as 1 - I rounds to 0; see below.)
+      {false, 0.5, 1e-200, 1e-150, -9.999999999999999937e+149,
+       9.9999999999999996951e+99},
+      // ibetac is 0 here too, and P's own series is long (rho = 0.995):
+      // the complement's series may not be scaled by that 0.
+      {false, 0.995, 1e-200, 1e-150, -9.999999999999999937e+149,
+       9.9999999999999996951e+99},
+      {true, 0.005, 1e-150, 1e-200, 9.9999999999999996951e+99,
+       -9.999999999999999937e+149},
+      // b + a rounds to b: psi(b + a) - psi(b) must keep a. In d/dt at
+      // beta = 1e16 exp(t) the dropped a/b is O(1): +0.58198 for the CDF,
+      // -1 for the CCDF.
+      {false, 1e-16, 1.0, 1e16, -0.68298634588784420316,
+       5.8197670686932641453e-17, kNoY, true},
+      {true, 1e-16, 1.0, 1e16, 1.1735630272247269023,
+       -1.0000000000000000291e-16, kNoY, true},
+      // w has a layer of width 1/b next to z on [z, 1]: quadrature once
+      // stopped before its nodes reached it, and the late series took the
+      // point (1.6e-12 and 2.6e-11 relative error in d_alpha, d_beta),
+      // where Stan Math's grad_reg_inc_beta gives d/d(log beta) = -10 for
+      // the CDF and +220254.66 for the CCDF. Here d/d(log beta) is
+      // 10 e^-10 / (1 - e^-10) = 4.5402e-4 for the CDF and -10 for the
+      // CCDF. Quadrature measures 4.7e-15 relative error in both (arm64).
+      {false, 1e-15, 1.0, 1e16, -1.349058457840175979222e-4,
+       4.540199100968753225627e-20, kNoY, false, 1e-12},
+      {true, 1e-15, 1.0, 1e16, 2.971364091835366655467,
+       -1.000000000000000577705e-15, kNoY, false, 1e-12},
+      // The same layer, and the density is unbounded at t = 0 (alpha =
+      // 0.05): quadrature once failed there, and the late series, refused
+      // on its error estimate, left Stan Math's beta d_beta = -1.508, with
+      // the wrong sign. beta d_beta = 9.6708025028931508802e-7 and
+      // alpha d_alpha = -9.3504363436396715905e-8 (mpmath, 60 digits);
+      // measured relative errors 5.4e-15 and 2.7e-15.
+      {false, 1.1e-13, 0.05, 1e14, -1.870087268727934214297e-6,
+       9.670802502893150880220e-21, kNoY, false, 1e-12},
+      // d_alpha is 2e3 times smaller than d_beta, and each one must be
+      // accurate on its own: a bound on the larger of the two once took
+      // the late series here with 2.6e-9 relative error in d_alpha. The
+      // density is unbounded at t = 1 (beta = 0.0104), and quadrature
+      // gives both to 3e-16.
+      // alpha d_alpha = -9.960304187736327336 (mpmath, 90 digits).
+      {false, 0.99995798, 215486.5, 0.0104, -4.62224045948879736614e-5,
+       99.00984677007817315288, kNoY, false, 1e-12},
+      // Neither series converges within its term limit (rho is 1 - 1e-12):
+      // quadrature.
+      {false, 0.5, 1e12, 1e12, -5.6418958354787382644e-7,
+       5.6418958354787382644e-7, 2256758.334190743053001},
+      {true, 0.5, 1e12, 1e12, 5.6418958354787382644e-7,
+       -5.6418958354787382644e-7},
+      // The first term ratio A z / (a + 1) rounds to 1, so neither series
+      // has a bound: quadrature.
+      {false, 0.5, 1e16, 1e16, -5.641895835477562987e-9,
+       5.641895835477562987e-9, 225675833.41910251196},
+      {true, 0.5, 1e16, 1e16, 5.641895835477562987e-9, -5.641895835477562987e-9,
+       -225675833.41910251196},
+      // The CCDF's denominator is ibetac, not 1 - I.
+      {true, 0.99999, 3.0, 3.0, 0.7833258333108333133, -11.062926714985529527,
+       -299998.49999086524037},
+      {false, 0.99999, 3.0, 3.0, -7.8331408345964643849e-15,
+       1.1062760771597650985e-13, 2.999940000272724660794e-9},
+      {false, 1.0 - 0x1p-53, 2.0, 3.0, -5.9299739701245504573e-48,
+       1.9972225627505616643e-46},
+      // P = I is subnormal: no 1/P, and no partial passes through a
+      // subnormal product. d/dy = a/y = 3 * 2^350.
+      {false, 0x1p-350, 3.0, 1.0, -242.6015131959808583, 1.8333333333333333333,
+       6.8804958479702145348e+105},
+      // A symmetric pair: 1 - 0.75 = 0.25 exactly, and
+      // beta_lcdf(y | a, b) = beta_lccdf(1 - y | b, a).
+      {false, 0.75, 2.5, 4.0, -0.022512070824971101508,
+       0.028969502020227429529},
+      {true, 0.25, 4.0, 2.5, 0.028969502020227429529, -0.022512070824971101508},
+  };
+  for (const Case& c : cases) {
+    const uint16_t op = c.complement ? OP_BETA_LCCDF : OP_BETA_LCDF;
+    const bool with_y = !std::isnan(c.d_y);
+    auto r = testutil::run_density(op, {{c.y}, {c.alpha}, {c.beta}},
+                                   {with_y, true, true});
+    const double value = c.complement
+                             ? stan::math::beta_lccdf(c.y, c.alpha, c.beta)
+                             : stan::math::beta_lcdf(c.y, c.alpha, c.beta);
+    char tag[160];
+    std::snprintf(tag, sizeof tag, "beta_%s(%.17g | %.17g, %.17g)",
+                  c.complement ? "lccdf" : "lcdf", c.y, c.alpha, c.beta);
+    expect_eq(std::string(tag) + " value", r.value, value);
+    const size_t k = with_y ? 1 : 0;
+    const double bound =
+        20 * 0x1p-53 * std::max(std::fabs(c.d_alpha), std::fabs(c.d_beta));
+    expect_true(std::string(tag) + " d_alpha",
+                std::fabs(r.grad[k] - c.d_alpha) <=
+                    (c.rel_tol > 0 ? c.rel_tol * std::fabs(c.d_alpha) : bound));
+    expect_true(std::string(tag) + " d_beta",
+                std::fabs(r.grad[k + 1] - c.d_beta) <=
+                    (c.rel_tol > 0     ? c.rel_tol * std::fabs(c.d_beta)
+                     : c.beta_relative ? 20 * 0x1p-53 * std::fabs(c.d_beta)
+                                       : bound));
+    if (with_y)
+      expect_true(
+          std::string(tag) + " d_y",
+          std::fabs(r.grad[0] - c.d_y) <= 20 * 0x1p-53 * std::fabs(c.d_y));
+  }
+  // At y = 0 and y = 1, and where the value is -inf, the value and every
+  // partial stay Stan Math's, including its infinities and NaNs. The CCDF
+  // is log(1 - I), which is -inf where I rounds to 1: at 1 - 2^-53 with
+  // a = 2, b = 3, and at 0.5 with a = 1e-200, b = 1e-150 (where 1 - I is
+  // about 1e-50, so the true partials are finite).
+  struct Point {
+    bool complement;
+    double y, a0, b0;
+  };
+  std::vector<Point> points;
+  for (bool complement : {false, true})
+    for (double y : {0.0, 1.0})
+      for (auto [a0, b0] : {std::pair{2.0, 3.0}, std::pair{0.5, 0.7}})
+        points.push_back({complement, y, a0, b0});
+  points.push_back({true, 1.0 - 0x1p-53, 2.0, 3.0});
+  points.push_back({true, 0.5, 1e-200, 1e-150});
+  for (const auto& [complement, y, a0, b0] : points) {
+    const uint16_t op = complement ? OP_BETA_LCCDF : OP_BETA_LCDF;
+    auto r = testutil::run_density(op, {{y}, {a0}, {b0}}, {true, true, true});
+    stan::math::var yv = y, a = a0, b = b0;
+    stan::math::var lp = complement ? stan::math::beta_lccdf(yv, a, b)
+                                    : stan::math::beta_lcdf(yv, a, b);
+    lp.grad();
+    char tag[96];
+    std::snprintf(tag, sizeof tag, "beta_%s(%.17g | %g, %g)",
+                  complement ? "lccdf" : "lcdf", y, a0, b0);
+    expect_eq_or_both_nan(std::string(tag) + " value", r.value, lp.val());
+    if (y > 0.0 && y < 1.0)
+      expect_true(std::string(tag) + " value is -inf",
+                  r.value == -std::numeric_limits<double>::infinity());
+    expect_eq_or_both_nan(std::string(tag) + " d_y", r.grad[0], yv.adj());
+    expect_eq_or_both_nan(std::string(tag) + " d_alpha", r.grad[1], a.adj());
+    expect_eq_or_both_nan(std::string(tag) + " d_beta", r.grad[2], b.adj());
+    stan::math::recover_memory();
+  }
+  // At y = 1e-310 with a = b = 1 the partial in y is 1/y for the CDF, which
+  // overflows, and -1/(1 - y) for the CCDF; the shape partials are finite
+  // either way (the CDF's d_alpha = log y, d_beta = 1; the CCDF's
+  // -y log y and -y), whether or not y is a parameter.
+  for (bool complement : {false, true}) {
+    const uint16_t op = complement ? OP_BETA_LCCDF : OP_BETA_LCDF;
+    const double y = 1e-310;
+    const double d_alpha = complement ? -y * std::log(y) : std::log(y);
+    const double d_beta = complement ? -y : 1.0;
+    const double d_y =
+        complement ? -1.0 : std::numeric_limits<double>::infinity();
+    for (bool with_y : {false, true}) {
+      auto r =
+          testutil::run_density(op, {{y}, {1.0}, {1.0}}, {with_y, true, true});
+      const size_t k = with_y ? 1 : 0;
+      std::string tag = std::string(complement ? "beta_lccdf" : "beta_lcdf") +
+                        "(1e-310 | 1, 1)" + (with_y ? " with y" : "");
+      expect_true(tag + " d_alpha", std::fabs(r.grad[k] - d_alpha) <=
+                                        20 * 0x1p-53 * std::fabs(d_alpha));
+      expect_true(tag + " d_beta", std::fabs(r.grad[k + 1] - d_beta) <=
+                                       20 * 0x1p-53 * std::fabs(d_beta));
+      if (with_y) expect_eq(tag + " d_y", r.grad[0], d_y);
+    }
+  }
+  // A vector y and beta with a scalar alpha, scaled by a seed. alpha's
+  // partial sums over the elements, so one non-finite element would turn it
+  // into NaN even under a zero seed. Each partial must be the seed times the
+  // scalar kernel's.
+  const std::vector<double> ys{1e-155, 0.3, 1e-16}, betas{1e155, 2.5, 1e16};
+  const double alpha = 1.0;
+  for (uint16_t op : {OP_BETA_LCDF, OP_BETA_LCCDF}) {
+    double sum_alpha = 0.0;
+    std::vector<double> d_beta;
+    for (size_t i = 0; i < ys.size(); ++i) {
+      auto r = testutil::run_density(op, {{ys[i]}, {alpha}, {betas[i]}},
+                                     {false, true, true});
+      sum_alpha += r.grad[0];
+      d_beta.push_back(r.grad[1]);
+    }
+    for (double weight : {1.0, -2.75, 0.0}) {
+      OpList g;
+      const int y_slot = g.add_slot((int64_t)ys.size(), false);
+      const int a_slot = g.add_slot(1, true);
+      const int b_slot = g.add_slot((int64_t)betas.size(), true);
+      const int w = g.add_slot(1, false), lp = g.add_slot(1, false);
+      const int scaled = g.add_slot(1, false);
+      testutil::add_density(g, op, {y_slot, a_slot, b_slot}, lp);
+      g.add_op(OP_MUL, {lp, w}, scaled);
+      g.result_slot = scaled;
+      OpListRunner ex(std::move(g));
+      for (size_t i = 0; i < ys.size(); ++i) {
+        ex.value_ptr(y_slot)[i] = ys[i];
+        ex.param_ptr(b_slot)[i] = betas[i];
+      }
+      ex.param_ptr(a_slot)[0] = alpha;
+      ex.value_ptr(w)[0] = weight;
+      std::vector<double> grad(1 + betas.size());
+      ex.gradient(grad.data());
+      char tag[96];
+      std::snprintf(tag, sizeof tag, "beta_%s vector seed %g",
+                    op == OP_BETA_LCCDF ? "lccdf" : "lcdf", weight);
+      // Equal as numbers (the adjoint sum may turn -0 into +0) and finite.
+      const auto same = [](double got, double want) {
+        return std::isfinite(got) && got == want;
+      };
+      expect_true(std::string(tag) + " d_alpha",
+                  same(grad[0], weight * sum_alpha));
+      for (size_t i = 0; i < betas.size(); ++i)
+        expect_true(std::string(tag) + " d_beta[" + std::to_string(i) + "]",
+                    same(grad[1 + i], weight * d_beta[i]));
+    }
+  }
+}
+
 int main() {
+  check_beta_log_cdf_partials();
   check_fused_cdf_edge_cases();
   check_neg_binomial_2_cancellation();
   check_bernoulli_logit_tails();
